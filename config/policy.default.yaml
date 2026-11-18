@@ -1,0 +1,46 @@
+# Savalet 默认安全与忽略策略（供 Rust savalet-security 与 TS policy-core 加载）
+# 注意：本文件仅可收紧，不可通过插件机制关闭核心拦截规则（D011）。
+
+policy_version: savalet-policy-v1
+
+# 默认忽略目录（扫描边界直接阻断，不浪费算力与索引空间）
+ignored_dirs:
+  - .git
+  - node_modules
+  - target
+  - dist
+  - build
+  - .next
+  - .nuxt
+  - .savalet
+  - __pycache__
+  - .venv
+
+# 默认禁止读取与索引的敏感文件模式（PATH_FORBIDDEN）
+forbidden_file_patterns:
+  - ".env"
+  - ".env.*"
+  - "*.pem"
+  - "*.key"
+  - "*.p12"
+  - "*.pfx"
+  - "*id_rsa*"
+  - "*id_ed25519*"
+  - "credentials.json"
+  - "secrets.*"
+
+# 角色能力矩阵（D012：公开访客严格只读；本地主人仅受控写笔记，禁止删除与 Shell）
+roles:
+  guest:
+    allowed_scopes:
+      - blog-public
+    allow_read_user_profile: false
+    allow_note_write: false
+    allow_delete: false
+    allow_shell: false
+
+  owner:
+    allow_read_user_profile: true
+    allow_note_write_with_approval: true
+    allow_delete: false
+    allow_shell: false

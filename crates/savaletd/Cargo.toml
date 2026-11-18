@@ -1,0 +1,14 @@
+[package]
+name = "savaletd"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Savalet Rust 常驻守护进程入口：装配各底层 crate 并暴露 Local IPC v1 服务"
+
+[dependencies]
+savalet-protocol.workspace = true
+savalet-security.workspace = true
+savalet-catalog.workspace = true
+savalet-index.workspace = true
+savalet-watcher.workspace = true
+serde_json.workspace = true

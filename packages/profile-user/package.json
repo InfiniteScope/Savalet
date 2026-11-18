@@ -1,0 +1,14 @@
+{
+  "name": "@savalet/profile-user",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@savalet/contracts": "workspace:*",
+    "@savalet/llm-gateway": "workspace:*",
+    "@savalet/policy-core": "workspace:*"
+  }
+}

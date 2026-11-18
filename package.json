@@ -1,0 +1,20 @@
+{
+  "name": "savalet",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Savalet（知侍）：高速、低 Token 消费、权限可控的目录知识与局部画像 Agent Harness",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/InfiniteScope/savalet.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "pnpm -r test",
+    "test:rust": "cargo test --workspace",
+    "test:ts": "pnpm -r --if-present test",
+    "typecheck": "pnpm -r --if-present typecheck"
+  }
+}

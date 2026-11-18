@@ -1,0 +1,10 @@
+[package]
+name = "savalet-security"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "路径规范化、工作区边界防逃逸与敏感文件默认拒绝（不可关闭安全核）"
+
+[dependencies]
+savalet-protocol.workspace = true
+thiserror.workspace = true

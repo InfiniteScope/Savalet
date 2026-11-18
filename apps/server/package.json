@@ -1,0 +1,14 @@
+{
+  "name": "@savalet/app-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@savalet/contracts": "workspace:*",
+    "@savalet/orchestrator": "workspace:*",
+    "@savalet/policy-core": "workspace:*"
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "savalet-protocol"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Savalet Rust 数据面与 TypeScript 控制面共享 IPC 协议与数据结构（零业务逻辑）"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

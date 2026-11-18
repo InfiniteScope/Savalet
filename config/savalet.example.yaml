@@ -1,0 +1,67 @@
+# Savalet 运行时配置模板
+# 复制为 config/savalet.local.yaml 后按需修改；请勿将真实 API Key 提交到 Git。
+
+server:
+  host: 127.0.0.1
+  port: 8787
+  # 公开访客接口限流默认值（对应 decisions.md O006）
+  guest_rate_limit:
+    requests_per_minute: 20
+    daily_token_budget: 200000
+
+ipc:
+  # Rust 常驻守护进程 savaletd 与 TypeScript 控制面的本地通信方式
+  # Windows 默认可用 named_pipe 或 loopback_http；Linux/macOS 推荐 unix_socket
+  transport: loopback_http
+  endpoint: http://127.0.0.1:8788
+
+storage:
+  data_dir: ./.savalet/data
+  sqlite_path: ./.savalet/data/savalet.sqlite
+
+# 受控工作区白名单（D002：仅管理明确登记的目录，绝不托管整个家目录）
+workspaces:
+  - id: ws_blog_public
+    name: InfBlog 公开博客
+    path: ./eval/datasets/infblog-snapshot
+    visibility: blog-public
+    default_depth: deep-index
+    allow_owner_write: false
+
+  # 本地电脑受控工作区示例（默认禁用，按本机实际路径开启）
+  # - id: ws_local_notes
+  #   name: 本地笔记库
+  #   path: D:/Notes
+  #   visibility: owner-private
+  #   default_depth: deep-index
+  #   allow_owner_write: true
+
+# OpenAI-compatible 双档模型调度（D009）
+llm:
+  base_url: https://api.openai.com/v1
+  api_key_env: SAVALET_LLM_API_KEY
+  fast_model: deepseek-chat
+  main_model: deepseek-reasoner
+  prompt_cache_stable_prefix: true
+
+# Embedding 配置（支持本地 Ollama / ONNX 或远程 API 切换）
+embedding:
+  provider: remote_openai_compat   # remote_openai_compat | ollama | disabled
+  model: text-embedding-3-small
+  base_url: https://api.openai.com/v1
+  api_key_env: SAVALET_EMBED_API_KEY
+  dimensions: 1536
+
+# 轻量联网工具配置（D014：OpenCode 风格 webfetch，内置防 SSRF）
+web_tools:
+  enabled: true
+  timeout_ms: 10000
+  max_response_bytes: 524288
+  block_private_networks: true
+
+# 仓库内置插件启用开关（D010：变更后重启生效）
+plugins:
+  blog-public:
+    enabled: true
+  local-notes:
+    enabled: true

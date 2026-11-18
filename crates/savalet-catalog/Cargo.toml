@@ -1,0 +1,11 @@
+[package]
+name = "savalet-catalog"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "文件扫描、内容哈希、SQLite 清单与双时态变更记录（source_time vs detected_at）"
+
+[dependencies]
+savalet-protocol.workspace = true
+savalet-security.workspace = true
+thiserror.workspace = true

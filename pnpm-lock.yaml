@@ -1,0 +1,164 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  apps/cli:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@savalet/orchestrator':
+        specifier: workspace:*
+        version: link:../../packages/orchestrator
+      '@savalet/profile-user':
+        specifier: workspace:*
+        version: link:../../packages/profile-user
+
+  apps/mcp-server:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@savalet/profile-user':
+        specifier: workspace:*
+        version: link:../../packages/profile-user
+
+  apps/server:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@savalet/orchestrator':
+        specifier: workspace:*
+        version: link:../../packages/orchestrator
+      '@savalet/policy-core':
+        specifier: workspace:*
+        version: link:../../packages/policy-core
+
+  apps/web-console:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+
+  eval:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../packages/contracts
+      '@savalet/orchestrator':
+        specifier: workspace:*
+        version: link:../packages/orchestrator
+
+  packages/contracts: {}
+
+  packages/llm-gateway:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/orchestrator:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@savalet/llm-gateway':
+        specifier: workspace:*
+        version: link:../llm-gateway
+      '@savalet/policy-core':
+        specifier: workspace:*
+        version: link:../policy-core
+      '@savalet/router':
+        specifier: workspace:*
+        version: link:../router
+      '@savalet/tool-runtime':
+        specifier: workspace:*
+        version: link:../tool-runtime
+
+  packages/plugin-host:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@savalet/policy-core':
+        specifier: workspace:*
+        version: link:../policy-core
+      '@savalet/tool-runtime':
+        specifier: workspace:*
+        version: link:../tool-runtime
+
+  packages/policy-core:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/profile-corpus:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@savalet/llm-gateway':
+        specifier: workspace:*
+        version: link:../llm-gateway
+
+  packages/profile-user:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@savalet/llm-gateway':
+        specifier: workspace:*
+        version: link:../llm-gateway
+      '@savalet/policy-core':
+        specifier: workspace:*
+        version: link:../policy-core
+
+  packages/router:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@savalet/llm-gateway':
+        specifier: workspace:*
+        version: link:../llm-gateway
+
+  packages/tool-runtime:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@savalet/policy-core':
+        specifier: workspace:*
+        version: link:../policy-core
+
+  packages/web-tools:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  plugins/blog-public:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@savalet/plugin-host':
+        specifier: workspace:*
+        version: link:../../packages/plugin-host
+
+  plugins/local-notes:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@savalet/plugin-host':
+        specifier: workspace:*
+        version: link:../../packages/plugin-host

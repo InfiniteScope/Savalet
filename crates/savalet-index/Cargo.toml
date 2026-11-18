@@ -1,0 +1,12 @@
+[package]
+name = "savalet-index"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "分块索引、FTS5/词法与向量混合检索、RRF 重排与精确行号切片读取"
+
+[dependencies]
+savalet-protocol.workspace = true
+savalet-security.workspace = true
+savalet-catalog.workspace = true
+thiserror.workspace = true

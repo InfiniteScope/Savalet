@@ -1,0 +1,373 @@
+/**
+ * Savalet 控制面共享契约（TypeScript 侧）。
+ *
+ * 严格对齐 `docs/init/interface-contracts.md` 与 Rust `crates/savalet-protocol`，
+ * 仅包含类型定义、IPC 客户端接口与零业务逻辑的契约校验辅助函数。
+ */
+
+export const IPC_PROTOCOL_VERSION = "v1" as const;
+
+export type ViewerRole = "guest" | "owner";
+export type LocationKind = "web" | "local";
+export type ModelTier = "none" | "fast" | "main";
+export type RouteKind =
+  | "DIRECT_QUERY"
+  | "LOCAL_RAG"
+  | "CORPUS_PROFILE"
+  | "WEB_SEARCH"
+  | "AGENT_LOOP";
+
+export type PlannerKind = "rule" | "model";
+
+export type ProcessingDepth =
+  | "catalog-only"
+  | "metadata"
+  | "deep-index"
+  | "code-aware"
+  | "manifest-only";
+
+export type IndexState = "pending" | "indexed" | "skipped" | "failed" | "deleted";
+
+export type EvidenceSourceType = "article" | "code" | "note" | "profile" | "web";
+
+export type ChangeType = "added" | "modified" | "renamed" | "deleted";
+
+export type ProfileState = "fresh" | "stale" | "building";
+
+export type UserProfileCategory =
+  | "communication"
+  | "coding_style"
+  | "interest"
+  | "workflow"
+  | "constraint";
+
+export type UserProfileStatus = "active" | "draft" | "rejected";
+export type UserProfileOrigin = "explicit" | "inferred";
+
+export type PolicyReasonCode =
+  | "ALLOWED"
+  | "AUTH_REQUIRED"
+  | "SCOPE_FORBIDDEN"
+  | "ACTION_FORBIDDEN"
+  | "PATH_FORBIDDEN"
+  | "RATE_LIMITED"
+  | "APPROVAL_REQUIRED"
+  | "POLICY_ERROR";
+
+export type ToolStatus =
+  | "success"
+  | "denied"
+  | "failed"
+  | "cancelled"
+  | "pending_approval";
+
+export type SearchMode = "hybrid" | "lexical" | "vector";
+export type ScanMode = "incremental" | "full";
+export type PathOperation = "read" | "write_note";
+
+// ---------- 1. 请求上下文与预算 ----------
+
+export interface ViewerIdentity {
+  role: ViewerRole;
+  user_id: string;
+  visible_scopes: string[];
+}
+
+export interface RequestLocation {
+  kind: LocationKind;
+  page_url?: string;
+  workspace_id?: string;
+  workspace_path?: string;
+}
+
+export interface SessionWindow {
+  recent_turns: number;
+  summary?: string;
+}
+
+export interface RequestContext {
+  request_id: string;
+  session_id: string;
+  message: string;
+  received_at: string;
+  viewer: ViewerIdentity;
+  location: RequestLocation;
+  session_window?: SessionWindow;
+}
+
+export interface ExecutionBudget {
+  model_tier: ModelTier;
+  max_steps: number;
+  max_input_tokens: number;
+  max_output_tokens: number;
+  timeout_ms: number;
+}
+
+export interface RouteDecision {
+  route: RouteKind;
+  reason: string;
+  planner: PlannerKind;
+  needs_web: boolean;
+  budget: ExecutionBudget;
+}
+
+// ---------- 2. 文件清单、证据、画像与变化 ----------
+
+export interface FileRecord {
+  file_id: string;
+  doc_id: string;
+  workspace_id: string;
+  rel_path: string;
+  mime: string;
+  size_bytes: number;
+  content_hash: string;
+  processing_depth: ProcessingDepth;
+  visibility: string;
+  index_state: IndexState;
+  source_updated_at: string | null;
+  indexed_at: string | null;
+  error_message: string | null;
+}
+
+export interface EvidenceLocator {
+  workspace_id?: string | null;
+  path?: string | null;
+  start_line?: number | null;
+  end_line?: number | null;
+  url?: string | null;
+}
+
+export interface Evidence {
+  evidence_id: string;
+  doc_id: string;
+  source_type: EvidenceSourceType;
+  source_id: string;
+  title: string;
+  locator: EvidenceLocator;
+  text: string;
+  content_version: string;
+  visibility: string;
+  score?: number | null;
+}
+
+export interface CorpusTheme {
+  name: string;
+  evidence_doc_ids: string[];
+  confidence: number;
+}
+
+export interface StyleObservation {
+  claim: string;
+  evidence_doc_ids: string[];
+}
+
+export interface CorpusProfile {
+  scope: string;
+  workspace_id: string;
+  profile_version: string;
+  source_snapshot: string;
+  state: ProfileState;
+  summary: string;
+  themes: CorpusTheme[];
+  style_observations: StyleObservation[];
+  representative_doc_ids: string[];
+  generated_at: string;
+  generator_model: string;
+  visibility: string;
+}
+
+export interface ChangeRecord {
+  change_id: string;
+  workspace_id: string;
+  file_id: string;
+  rel_path: string;
+  change_type: ChangeType;
+  old_hash: string | null;
+  new_hash: string | null;
+  source_time: string | null;
+  detected_at: string;
+  visibility: string;
+}
+
+export interface UserProfileEvidence {
+  source_session_id: string;
+  excerpt: string;
+}
+
+export interface UserProfileEntry {
+  entry_id: string;
+  user_id: string;
+  scope: string;
+  category: UserProfileCategory;
+  key: string;
+  value: string;
+  status: UserProfileStatus;
+  origin: UserProfileOrigin;
+  confidence: number;
+  evidence: UserProfileEvidence;
+  created_at: string;
+  updated_at: string;
+  visibility: "owner-private";
+}
+
+export interface UserProfileExport {
+  schema_version: "savalet.user_profile.v1";
+  exported_at: string;
+  user_id: string;
+  scope_filter: string[];
+  include_drafts: boolean;
+  entries: UserProfileEntry[];
+  markdown_snippet: string;
+}
+
+// ---------- 3. 工具、权限与回答 ----------
+
+export interface ToolCall {
+  call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface PolicyDecision {
+  allowed: boolean;
+  reason_code: PolicyReasonCode;
+  policy_version: string;
+  approval_prompt?: string;
+}
+
+export interface ToolResult {
+  call_id: string;
+  status: ToolStatus;
+  content: Record<string, unknown>;
+  evidence_ids: string[];
+  truncated: boolean;
+  next_cursor?: string;
+}
+
+export interface AnswerUsage {
+  model_calls: number;
+  model_tier: ModelTier;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  latency_ms: number;
+}
+
+export interface Answer {
+  text: string;
+  route: RouteKind;
+  evidence_ids: string[];
+  content_version: string;
+  warnings: string[];
+  usage: AnswerUsage;
+}
+
+export interface PluginHookSpec {
+  event: string;
+  matcher: string;
+  priority: number;
+}
+
+export interface PluginManifest {
+  id: string;
+  version: string;
+  provides: {
+    routes: RouteKind[];
+    tools: string[];
+  };
+  requires: {
+    services: string[];
+  };
+  hooks: PluginHookSpec[];
+}
+
+// ---------- 4. Rust savaletd Local IPC v1 接口 ----------
+
+export interface HealthResult {
+  version: string;
+  workspaces_ready: number;
+  index_queue_depth: number;
+}
+
+export interface WorkspaceScanParams {
+  workspace_id: string;
+  mode: ScanMode;
+}
+
+export interface WorkspaceScanResult {
+  scanned_files: number;
+  changes_count: number;
+  dirty_dirs: string[];
+}
+
+export interface CatalogListParams {
+  visible_scopes: string[];
+  workspace_id?: string;
+  limit: number;
+  offset: number;
+}
+
+export interface CatalogListResult {
+  files: FileRecord[];
+  total: number;
+}
+
+export interface ChangesRecentParams {
+  visible_scopes: string[];
+  workspace_id?: string;
+  since?: string;
+  limit: number;
+}
+
+export interface ChangesRecentResult {
+  changes: ChangeRecord[];
+  pending_count: number;
+}
+
+export interface IndexSearchParams {
+  visible_scopes: string[];
+  workspace_id?: string;
+  query: string;
+  mode: SearchMode;
+  top_k: number;
+}
+
+export interface IndexSearchResult {
+  hits: Evidence[];
+}
+
+export interface IndexSliceParams {
+  visible_scopes: string[];
+  doc_id: string;
+  start_line: number;
+  end_line: number;
+}
+
+export interface IndexSliceResult {
+  evidence: Evidence;
+  truncated: boolean;
+  next_cursor?: string;
+}
+
+export interface SecurityCheckPathParams {
+  visible_scopes: string[];
+  workspace_id: string;
+  rel_path: string;
+  op: PathOperation;
+}
+
+export interface SecurityCheckPathResult {
+  allowed: boolean;
+  resolved_rel_path?: string;
+  reason_code: PolicyReasonCode;
+}
+
+export interface SavaletdClient {
+  health(): Promise<HealthResult>;
+  scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult>;
+  listCatalog(params: CatalogListParams): Promise<CatalogListResult>;
+  recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;
+  searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;
+  sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult>;
+  checkPath(params: SecurityCheckPathParams): Promise<SecurityCheckPathResult>;
+}

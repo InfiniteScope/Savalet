@@ -1,0 +1,13 @@
+{
+  "name": "@savalet/eval",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@savalet/contracts": "workspace:*",
+    "@savalet/orchestrator": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test \"runners/**/*.test.ts\""
+  }
+}

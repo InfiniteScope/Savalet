@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/savalet-protocol",
+    "crates/savalet-security",
+    "crates/savalet-catalog",
+    "crates/savalet-index",
+    "crates/savalet-watcher",
+    "crates/savaletd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+repository = "https://github.com/InfiniteScope/savalet"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+savalet-protocol = { path = "crates/savalet-protocol" }
+savalet-security = { path = "crates/savalet-security" }
+savalet-catalog = { path = "crates/savalet-catalog" }
+savalet-index = { path = "crates/savalet-index" }
+savalet-watcher = { path = "crates/savalet-watcher" }
