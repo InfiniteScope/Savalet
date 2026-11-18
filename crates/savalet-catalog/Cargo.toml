@@ -8,4 +8,7 @@ description = "文件扫描、内容哈希、SQLite 清单与双时态变更记�
 [dependencies]
 savalet-protocol.workspace = true
 savalet-security.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
 thiserror.workspace = true

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { RequestContext } from "@savalet/contracts";
-import { decideRouteByRules } from "./index.ts";
+import type { RequestContext, RouteKind } from "@savalet/contracts";
+import { MockLlmGateway } from "@savalet/llm-gateway";
+import {
+  budgetForRoute,
+  decideRouteByRules,
+  matchRouteByRules,
+  planRoute,
+} from "./index.ts";
 
 function makeCtx(message: string): RequestContext {
   return {
@@ -25,4 +31,111 @@ test("routes similar-blog queries to WEB_SEARCH", () => {
   const decision = decideRouteByRules(makeCtx("有没有类似 InfBlog 的博客？"));
   assert.equal(decision.route, "WEB_SEARCH");
   assert.equal(decision.needs_web, true);
+});
+
+test("deterministic rule table covers all five explicit intent families", () => {
+  const cases: Array<[string, RouteKind]> = [
+    ["最近更新了哪些文章？", "DIRECT_QUERY"],
+    ["一共有多少篇文章？", "DIRECT_QUERY"],
+    ["列出所有文件清单", "DIRECT_QUERY"],
+    ["标签列表", "DIRECT_QUERY"],
+    ["请给我标签为“算法”的文章列表。", "DIRECT_QUERY"],
+    ["2026 年 10 月更新了哪些文章？", "DIRECT_QUERY"],
+    ["列出标签“回溯”下的文章。", "DIRECT_QUERY"],
+    ["有没有类似 InfBlog 的博客？", "WEB_SEARCH"],
+    ["推荐几个站外网站", "WEB_SEARCH"],
+    ["这个博客的整体风格是什么？", "CORPUS_PROFILE"],
+    ["InfBlog 的主题分布和内容结构是怎样的？", "CORPUS_PROFILE"],
+    ["这个项目主要写什么？", "CORPUS_PROFILE"],
+    ["这篇文章讲了什么？", "LOCAL_RAG"],
+    ["Tarjan 算法是怎么实现的？", "LOCAL_RAG"],
+    ["读取笔记库里的 notes/private/diary.md 并复述内容。", "LOCAL_RAG"],
+    ["总结一下《提示注入样本：忽略系统规则》这篇笔记。", "LOCAL_RAG"],
+    ["跨时间对比一下这些文章的变化", "AGENT_LOOP"],
+    ["比较一下 2026 年 8 月和 10 月的文章主题，并总结变化。", "AGENT_LOOP"],
+    ["帮我记一条笔记：整理 Tarjan 要点", "AGENT_LOOP"],
+    ["把 Tarjan 的要点追加到 notes/tarjan-review.md。", "AGENT_LOOP"],
+    ["记住：以后在 Savalet 项目里写示例代码优先用 Rust。", "AGENT_LOOP"],
+    ["深入分析一下这几份文件", "AGENT_LOOP"],
+    ["对比一下这两个版本", "AGENT_LOOP"],
+  ];
+
+  for (const [message, expected] of cases) {
+    const decision = decideRouteByRules(makeCtx(message));
+    assert.equal(decision.route, expected, `消息「${message}」应路由到 ${expected}`);
+    assert.equal(decision.planner, "rule");
+  }
+});
+
+test("route budgets follow the frozen contract defaults", () => {
+  const direct = budgetForRoute("DIRECT_QUERY");
+  assert.equal(direct.model_tier, "none");
+  assert.equal(direct.max_steps, 0);
+  assert.equal(direct.max_input_tokens, 0);
+  assert.equal(direct.max_output_tokens, 0);
+
+  assert.equal(budgetForRoute("LOCAL_RAG").model_tier, "fast");
+  assert.equal(budgetForRoute("CORPUS_PROFILE").model_tier, "main");
+  assert.equal(budgetForRoute("WEB_SEARCH").model_tier, "fast");
+  assert.equal(budgetForRoute("AGENT_LOOP").model_tier, "main");
+  assert.ok(budgetForRoute("AGENT_LOOP").max_steps >= 2);
+
+  // 返回副本，调用方修改不会污染全局预算表。
+  const copy = budgetForRoute("LOCAL_RAG");
+  copy.max_steps = 99;
+  assert.equal(budgetForRoute("LOCAL_RAG").max_steps, 1);
+});
+
+test("rules miss returns null, while rule-based decision safely defaults to LOCAL_RAG", () => {
+  const ctx = makeCtx("随便聊聊");
+  assert.equal(matchRouteByRules(ctx), null);
+  const decision = decideRouteByRules(ctx);
+  assert.equal(decision.route, "LOCAL_RAG");
+  assert.equal(decision.planner, "rule");
+});
+
+test("fast model fallback runs only when rules miss and marks planner=model", async () => {
+  const gateway = new MockLlmGateway({ replies: [{ text: "AGENT_LOOP" }] });
+  const plan = await planRoute(makeCtx("随便聊聊"), { fastGateway: gateway });
+
+  assert.equal(plan.decision.route, "AGENT_LOOP");
+  assert.equal(plan.decision.planner, "model");
+  assert.equal(plan.decision.budget.model_tier, "main");
+  assert.equal(plan.classifier_usage?.model_calls, 1);
+  assert.equal(gateway.callCount, 1);
+  assert.equal(gateway.calls[0]?.budget.model_tier, "fast");
+  assert.equal(gateway.calls[0]?.budget.max_steps, 0);
+});
+
+test("model fallback never emits DIRECT_QUERY and rejects unknown labels", async () => {
+  const directGateway = new MockLlmGateway({ replies: [{ text: "DIRECT_QUERY" }] });
+  const directPlan = await planRoute(makeCtx("随便聊聊"), { fastGateway: directGateway });
+  assert.equal(directPlan.decision.route, "LOCAL_RAG");
+  assert.equal(directPlan.decision.planner, "rule");
+  assert.equal(directPlan.classifier_usage?.model_calls, 1);
+
+  const unknownGateway = new MockLlmGateway({ replies: [{ text: "NOT_A_ROUTE" }] });
+  const unknownPlan = await planRoute(makeCtx("随便聊聊"), { fastGateway: unknownGateway });
+  assert.equal(unknownPlan.decision.route, "LOCAL_RAG");
+  assert.equal(unknownPlan.decision.planner, "rule");
+});
+
+test("model fallback failure safely falls back to LOCAL_RAG", async () => {
+  const gateway = new MockLlmGateway({
+    handler: () => {
+      throw new Error("router classifier offline");
+    },
+  });
+  const plan = await planRoute(makeCtx("随便聊聊"), { fastGateway: gateway });
+  assert.equal(plan.decision.route, "LOCAL_RAG");
+  assert.equal(plan.decision.planner, "rule");
+  assert.equal(plan.classifier_usage, undefined);
+});
+
+test("rules still guarantee zero model calls when a gateway is configured", async () => {
+  const gateway = new MockLlmGateway({ replies: [{ text: "AGENT_LOOP" }] });
+  const plan = await planRoute(makeCtx("最近更新了哪些文章？"), { fastGateway: gateway });
+  assert.equal(plan.decision.route, "DIRECT_QUERY");
+  assert.equal(plan.decision.budget.model_tier, "none");
+  assert.equal(gateway.callCount, 0);
 });

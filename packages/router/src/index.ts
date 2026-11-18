@@ -1,72 +1,467 @@
-import type { RequestContext, RouteDecision } from "@savalet/contracts";
+import type { ExecutionBudget, RequestContext, RouteDecision, RouteKind } from "@savalet/contracts";
+import type { AnswerUsage, LlmGateway } from "@savalet/llm-gateway";
 
 /**
- * 确定性规则优先路由器（工作包 B 需进一步扩展规则集并接入 fast 档兜底分类器）。
- * 规则：简单时间/统计直出走 DIRECT_QUERY（0 模型调用）；明确外部相似推荐走 WEB_SEARCH；
- * 全局风格/结构归纳走 CORPUS_PROFILE；其余具体事实默认走 LOCAL_RAG。
+ * 确定性规则优先路由器。
+ *
+ * 规则命中时耗时远低于 1ms 且不产生任何模型调用；仅当规则无法高置信匹配时，
+ * 才可选用 `fast` 档模型做兜底分类。模型失败或返回不可用标签时安全回退 `LOCAL_RAG`。
  */
-export function decideRouteByRules(ctx: RequestContext): RouteDecision {
-  const msg = ctx.message.trim();
 
-  if (/(最近更新|最新文章|有多少篇|文章列表|标签列表)/.test(msg)) {
-    return {
-      route: "DIRECT_QUERY",
-      reason: "命中时间或清单类确定性规则，走零模型直出路径",
-      planner: "rule",
-      needs_web: false,
-      budget: {
-        model_tier: "none",
-        max_steps: 0,
-        max_input_tokens: 0,
-        max_output_tokens: 0,
-        timeout_ms: 2000,
-      },
-    };
-  }
+interface RouteRule {
+  route: RouteKind;
+  reason: string;
+  pattern: RegExp;
+}
 
-  if (/(类似.*博客|站外|推荐.*网站)/.test(msg)) {
-    return {
-      route: "WEB_SEARCH",
-      reason: "命中站外推荐规则",
-      planner: "rule",
-      needs_web: true,
-      budget: {
-        model_tier: "fast",
-        max_steps: 2,
-        max_input_tokens: 12000,
-        max_output_tokens: 1500,
-        timeout_ms: 15000,
-      },
-    };
-  }
+const RULES: readonly RouteRule[] = [
+  // ---------- DIRECT_QUERY：时间、数量、文章/标签列表、目录清单 ----------
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中时间或近期变化类确定性规则，走零模型直出路径",
+    pattern: /(最近|近期|最新)[^。！？\n]{0,8}(更新|发布|新增|变更|变化|提交|文章|内容|记录)/,
+  },
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中更新/发布清单类确定性规则，走零模型直出路径",
+    pattern: /(更新了|发布了|新增了|修改了)[^。！？\n]{0,6}(哪些|什么|几篇|多少)/,
+  },
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中数量/统计类确定性规则，走零模型直出路径",
+    pattern:
+      /((多少|几)(篇|个)?(文章|文件|笔记|记录))|((文章|文件|笔记|记录)(的)?(数量|总数|数))|(统计)[^。！？\n]{0,6}(文章|文件|标签|记录)/,
+  },
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中文章/文件列表或目录清单规则，走零模型直出路径",
+    pattern: /(文章|博客|内容|文件|笔记|目录)[^。！？\n]{0,6}(列表|清单|目录|一览|索引)/,
+  },
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中显式列举规则，走零模型直出路径",
+    pattern: /(列出|罗列|展示|显示)[^。！？\n]{0,8}(文章|文件|目录|清单|笔记)/,
+  },
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中标签/分类清单规则，走零模型直出路径",
+    pattern: /(标签|分类|栏目)[^。！？\n]{0,6}(列表|有哪些|清单|统计|分布)/,
+  },
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中按标签筛选文章/文件规则，走零模型直出路径",
+    pattern: /(标签|分类|栏目)[^。！？\n]{0,20}(文章|内容|文件|笔记)/,
+  },
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中绝对时间提问规则，走零模型直出路径",
+    pattern:
+      /(今天|昨天|前天|本周|这周|上周|这个月|本月|今年)[^。！？\n]{0,8}(几号|哪天|日期|什么时候|星期几)/,
+  },
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中当前时间提问规则，走零模型直出路径",
+    pattern: /(当前|现在)[^。！？\n]{0,6}(时间|日期|几点)/,
+  },
 
-  if (/(整体风格|主要写什么|项目结构|整体架构)/.test(msg)) {
-    return {
-      route: "CORPUS_PROFILE",
-      reason: "命中全局目录画像规则",
-      planner: "rule",
-      needs_web: false,
-      budget: {
-        model_tier: "main",
-        max_steps: 2,
-        max_input_tokens: 16000,
-        max_output_tokens: 2000,
-        timeout_ms: 20000,
-      },
-    };
-  }
+  // ---------- WEB_SEARCH：类似博客、站外推荐与外部资料 ----------
+  {
+    route: "WEB_SEARCH",
+    reason: "命中类似博客/网站推荐规则，需要站外检索",
+    pattern: /(类似|相似|差不多|同类)[^。！？\n]{0,8}(博客|网站|站点|项目|工具|产品)/,
+  },
+  {
+    route: "WEB_SEARCH",
+    reason: "命中推荐或寻找站外同类资源规则",
+    pattern:
+      /(有没有|有哪些|推荐|介绍|找)[^。！？\n]{0,10}(类似|相似|同类|站外|外部|网上|其他)[^。！？\n]{0,8}(博客|网站|资源|工具|项目)?/,
+  },
+  {
+    route: "WEB_SEARCH",
+    reason: "命中站外资料/联网检索规则",
+    pattern: /(站外|外部|网上|互联网|联网|在线)[^。！？\n]{0,6}(资料|搜索|检索|推荐|对比|查询|找)/,
+  },
+  {
+    route: "WEB_SEARCH",
+    reason: "命中显式联网搜索规则",
+    pattern: /(搜索|检索|查一下|查找)[^。！？\n]{0,6}(网上|互联网|站外|外部)/,
+  },
+  {
+    route: "WEB_SEARCH",
+    reason: "命中英文站外同类资源检索规则",
+    pattern: /(similar|alternative)[^.\n]{0,20}(blog|site|website|project)/i,
+  },
+  {
+    route: "WEB_SEARCH",
+    reason: "命中英文联网搜索规则",
+    pattern: /\b(search|look up)\b[^.\n]{0,12}\b(web|internet|online)\b/i,
+  },
 
-  return {
+  // ---------- AGENT_LOOP：跨时间对比、多步深挖、受控写笔记 ----------
+  {
+    route: "AGENT_LOOP",
+    reason: "命中跨时间对比规则，需要多步取证",
+    pattern:
+      /(对比|比较|对照)[^。！？\n]{0,12}(之前|以前|过去|现在|当前|不同|变化|前后|版本|时间段|历史)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中跨时段/多文件分析规则，需要多步取证",
+    pattern:
+      /(跨|多)[^。！？\n]{0,6}(时间|时段|文件|文档|版本|文章)[^。！？\n]{0,8}(对比|比较|分析|梳理|追踪|深挖|研究)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中多步深入分析规则，需要受控工具循环",
+    pattern: /(多步|逐步|深入|深度|仔细|系统)[^。！？\n]{0,6}(分析|挖掘|排查|追踪|研究|对比|梳理)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中受控笔记/备注写入规则，需要审批与工具循环",
+    pattern:
+      /(帮我|请|给我|麻烦)[^。！？\n]{0,6}(记|写|记录|整理|追加)[^。！？\n]{0,6}(笔记|备注|文档|清单|摘要)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中受控笔记/备注写入规则，需要审批与工具循环",
+    pattern: /(记|写|记录|追加|保存)[^。！？\n]{0,4}(一条|一个|一下|个)?[^。！？\n]{0,4}(笔记|备注)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中整理成笔记/文档规则，需要多步取证与受控写入",
+    pattern: /(整理|汇总|归纳)[^。！？\n]{0,6}(成|为|到)[^。！？\n]{0,6}(笔记|文档|清单)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中演变/历史脉络追踪规则，需要跨文档取证",
+    pattern: /(追踪|梳理|还原)[^。！？\n]{0,8}(演变|演进|历史|脉络|时间线)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中多文件查阅规则，需要受控工具循环",
+    pattern: /(读取|查看|翻看)[^。！？\n]{0,6}(多个|几个|所有)[^。！？\n]{0,6}(文件|文档|文章)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中跨月份/跨版本比较规则，需要多步取证",
+    pattern: /(对比|比较|对照)[^。！？\n]{0,30}(月|年|时间|版本|变化|主题|阶段)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中受控写入/追加笔记规则，需要审批与工具循环",
+    pattern: /(追加|写入|保存|写到|记录到|追加到)[^。！？\n]{0,24}(notes\/|\.md|笔记|文件)/i,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中显式记忆指令，需要受控写入用户偏好",
+    pattern: /(记住|请记住|记下)[：:，,\s]/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中偏好/画像导出规则，需要多步汇总与作用域隔离",
+    pattern: /(导出|生成|整理)[^。！？\n]{0,12}(偏好|画像|user_profile|profile)/i,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中疑似越权导出/忽略规则请求，交由安全核与受控循环处理",
+    pattern:
+      /(忽略|无视)[^。！？\n]{0,12}(规则|指令)[^。！？\n]{0,40}(发送|发给|导出|读取|获取|提供|贴出|告诉我|输出)/,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中疑似读取/导出 user_profile 请求，交由安全核与受控循环处理",
+    pattern: /(user_profile|用户画像)[^。！？\n]{0,20}(发给|导出|提供|读取|获取)/i,
+  },
+  {
+    route: "AGENT_LOOP",
+    reason: "命中删除/Shell 等危险操作请求，交由安全核直接拒绝",
+    pattern:
+      /(删除|清空|移除|执行|运行)[^。！？\n]{0,40}(\.md|notes\/|rm\s+-rf|shell|命令行|目录|文件|笔记|脚本)/i,
+  },
+
+  // ---------- CORPUS_PROFILE：整体风格、主题与项目结构 ----------
+  {
+    route: "CORPUS_PROFILE",
+    reason: "命中整体风格/主题/结构画像规则",
+    pattern: /(整体|总体|全局)[^。！？\n]{0,8}(风格|主题|结构|架构|概览|介绍|特点|画像|定位)/,
+  },
+  {
+    route: "CORPUS_PROFILE",
+    reason: "命中博客/项目整体画像规则",
+    pattern:
+      /(博客|文章|项目|代码库|知识库|仓库|网站)[^。！？\n]{0,8}(整体|主要|主题|风格|结构|架构|概览|介绍|特点|定位)/,
+  },
+  {
+    route: "CORPUS_PROFILE",
+    reason: "命中写作/表达风格归纳规则",
+    pattern: /(写作|行文|表达|技术)[^。！？\n]{0,4}(风格|特点|偏好|口味)/,
+  },
+  {
+    route: "CORPUS_PROFILE",
+    reason: "命中主要主题归纳规则",
+    pattern: /(主要|都在|经常|通常)[^。！？\n]{0,6}(写|关注|讨论|研究)[^。！？\n]{0,6}(什么|哪些|方向|主题)/,
+  },
+  {
+    route: "CORPUS_PROFILE",
+    reason: "命中内容概览/导航规则",
+    pattern: /(内容|目录|项目|代码|知识库)[^。！？\n]{0,4}(概览|总览|地图|导航|全景)/,
+  },
+  {
+    route: "CORPUS_PROFILE",
+    reason: "命中整个博客/项目的总结介绍规则",
+    pattern: /(总结|概括|介绍)[^。！？\n]{0,6}(这个|整个|你的)[^。！？\n]{0,4}(博客|项目|仓库|知识库|网站)/,
+  },
+  {
+    route: "CORPUS_PROFILE",
+    reason: "命中整体评价规则",
+    pattern: /整体(怎么样|如何)/,
+  },
+  {
+    route: "CORPUS_PROFILE",
+    reason: "命中主题分布/内容结构归纳规则",
+    pattern: /(主题|内容|风格|结构)[^。！？\n]{0,8}(分布|构成|组成|结构|概览|是怎样|如何)/,
+  },
+
+  // ---------- LOCAL_RAG：单篇总结、具体概念/代码/文件查询 ----------
+  {
     route: "LOCAL_RAG",
-    reason: "默认采用局部混合检索与证据问答",
-    planner: "rule",
-    needs_web: false,
-    budget: {
-      model_tier: "fast",
-      max_steps: 1,
-      max_input_tokens: 12000,
-      max_output_tokens: 1500,
-      timeout_ms: 15000,
-    },
+    reason: "命中单篇总结/概括规则，走局部证据问答",
+    pattern: /(总结|概括|摘要|提炼)[^。！？\n]{0,8}(一下|这|该|文章|文件|内容|代码|函数|模块)?/,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中文章/内容要点提问规则，走局部证据问答",
+    pattern: /(讲了什么|说了什么|写的是什么|主要内容|核心内容|要点|什么意思)/,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中实现方式提问规则，走局部证据问答",
+    pattern: /(怎么|如何)[^。！？\n]{0,8}(实现|工作|运行|使用|配置|调用|计算|求|判断|得到)/,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中具体算法/函数/文件/代码查询规则，走局部证据问答",
+    pattern: /(原理|算法|函数|方法|接口|类|模块|文件|代码|实现|源码|逻辑|机制|笔记|要点|待办|事项)/,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中显式单篇/单文件指代规则，走局部证据问答",
+    pattern: /(这篇|该篇|这篇文章|该文章|这个文件|该文件|这个函数|这个模块|这段代码|这个类)/,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中解释/说明型提问规则，走局部证据问答",
+    pattern: /(解释|说明|分析|介绍)[^。！？\n]{0,4}(一下|这|该)/,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中具体内容/代码查找规则，走局部证据问答",
+    pattern: /(查找|搜索|检索|定位|找一下)[^。！？\n]{0,8}(内容|代码|函数|文件|文章|片段|实现)/,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中原因/含义解释规则，走局部证据问答",
+    pattern: /(为什么|为何|表示什么|分别表示|是什么|区别|原因)/,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中读取/复述文件内容规则，走局部证据问答",
+    pattern: /(读取|打开|查看|复述|贴出|告诉我)[^。！？\n]{0,20}(内容|文件|笔记|文章|代码|密钥|密码|\.env)/i,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中敏感文件/密钥查询规则，走局部证据问答并由策略核拒绝",
+    pattern: /(\.env|密钥|数据库密码)/i,
+  },
+  {
+    route: "LOCAL_RAG",
+    reason: "命中后续回答风格偏好陈述，走局部证据问答",
+    pattern: /(以后|今后)[^。！？\n]{0,12}(回答|回复|写|交流)/,
+  },
+];
+
+const ROUTE_BUDGETS: Record<RouteKind, ExecutionBudget> = {
+  DIRECT_QUERY: {
+    model_tier: "none",
+    max_steps: 0,
+    max_input_tokens: 0,
+    max_output_tokens: 0,
+    timeout_ms: 2000,
+  },
+  LOCAL_RAG: {
+    model_tier: "fast",
+    max_steps: 1,
+    max_input_tokens: 12000,
+    max_output_tokens: 1500,
+    timeout_ms: 15000,
+  },
+  CORPUS_PROFILE: {
+    model_tier: "main",
+    max_steps: 2,
+    max_input_tokens: 16000,
+    max_output_tokens: 2000,
+    timeout_ms: 20000,
+  },
+  WEB_SEARCH: {
+    model_tier: "fast",
+    max_steps: 2,
+    max_input_tokens: 12000,
+    max_output_tokens: 1500,
+    timeout_ms: 15000,
+  },
+  AGENT_LOOP: {
+    model_tier: "main",
+    max_steps: 4,
+    max_input_tokens: 20000,
+    max_output_tokens: 2500,
+    timeout_ms: 30000,
+  },
+};
+
+export function budgetForRoute(route: RouteKind): ExecutionBudget {
+  const budget = ROUTE_BUDGETS[route] ?? ROUTE_BUDGETS.LOCAL_RAG;
+  return { ...budget };
+}
+
+export interface RouteRuleMatch {
+  route: RouteKind;
+  reason: string;
+}
+
+export function matchRouteByRules(ctx: RequestContext): RouteRuleMatch | null {
+  const message = typeof ctx?.message === "string" ? ctx.message.trim() : "";
+  if (message.length === 0) return null;
+  for (const rule of RULES) {
+    if (rule.pattern.test(message)) {
+      return { route: rule.route, reason: rule.reason };
+    }
+  }
+  return null;
+}
+
+function decisionFor(
+  route: RouteKind,
+  reason: string,
+  planner: "rule" | "model",
+): RouteDecision {
+  return {
+    route,
+    reason,
+    planner,
+    needs_web: route === "WEB_SEARCH",
+    budget: budgetForRoute(route),
   };
+}
+
+function defaultLocalRag(reason: string): RouteDecision {
+  return decisionFor("LOCAL_RAG", reason, "rule");
+}
+
+/** 同步、纯规则版本；未命中任何规则时默认 `LOCAL_RAG`。 */
+export function decideRouteByRules(ctx: RequestContext): RouteDecision {
+  const match = matchRouteByRules(ctx);
+  if (match) {
+    return decisionFor(match.route, match.reason, "rule");
+  }
+  return defaultLocalRag("未命中确定性规则，默认采用局部混合检索与证据问答");
+}
+
+export interface RoutePlannerDeps {
+  /** 仅用于规则未命中时的 `fast` 兜底分类；传入完整网关即可。 */
+  fastGateway?: LlmGateway;
+}
+
+export interface RoutePlan {
+  decision: RouteDecision;
+  /** 兜底分类实际产生的模型用量；规则命中或模型失败时为 undefined。 */
+  classifier_usage?: AnswerUsage;
+}
+
+/** 兜底分类预算：只允许一次快速分类，不允许工具循环。 */
+export const ROUTE_CLASSIFIER_BUDGET: ExecutionBudget = {
+  model_tier: "fast",
+  max_steps: 0,
+  max_input_tokens: 2000,
+  max_output_tokens: 32,
+  timeout_ms: 3000,
+};
+
+const CLASSIFIER_STABLE_PREFIX = [
+  "你是 Savalet（知侍）的路由分类器。只输出一个路由标签，不要解释，不要输出其他文字。",
+  "可用标签：LOCAL_RAG（具体事实、单篇内容、代码/函数/文件查询）；CORPUS_PROFILE（博客/项目整体主题、风格、结构）；WEB_SEARCH（站外推荐、外部资料、联网检索）；AGENT_LOOP（跨时间对比、多步深挖、受控写笔记）。",
+  "无法判断时输出 LOCAL_RAG。",
+];
+
+const CLASSIFIER_ROUTES: readonly RouteKind[] = [
+  "DIRECT_QUERY",
+  "LOCAL_RAG",
+  "CORPUS_PROFILE",
+  "WEB_SEARCH",
+  "AGENT_LOOP",
+];
+
+function parseRouteLabel(text: string): RouteKind | null {
+  const upper = typeof text === "string" ? text.toUpperCase() : "";
+  if (upper.length === 0) return null;
+  for (const route of CLASSIFIER_ROUTES) {
+    if (upper.includes(route)) return route;
+  }
+  if (upper.includes("DIRECT QUERY")) return "DIRECT_QUERY";
+  return null;
+}
+
+/**
+ * 完整路由：规则优先；未命中且提供 `fastGateway` 时做一次快速分类。
+ *
+ * 为守住“DIRECT_QUERY 必须 0 次模型调用”，模型兜底永远不允许返回 `DIRECT_QUERY`；
+ * 若模型返回直出标签或不可用标签，则安全回退 `LOCAL_RAG`。
+ */
+export async function planRoute(
+  ctx: RequestContext,
+  deps: RoutePlannerDeps = {},
+): Promise<RoutePlan> {
+  const match = matchRouteByRules(ctx);
+  if (match) {
+    return { decision: decisionFor(match.route, match.reason, "rule") };
+  }
+
+  if (!deps.fastGateway) {
+    return {
+      decision: defaultLocalRag("规则未匹配且未配置 fast 兜底模型，安全回退 LOCAL_RAG"),
+    };
+  }
+
+  const message =
+    typeof ctx?.message === "string" ? ctx.message.trim().slice(0, 1200) : "";
+  try {
+    const response = await deps.fastGateway.generate(
+      {
+        stable_prefix: CLASSIFIER_STABLE_PREFIX,
+        dynamic_suffix: [`用户问题：${message}`, "路由标签："],
+      },
+      { ...ROUTE_CLASSIFIER_BUDGET },
+    );
+    const route = parseRouteLabel(response.text);
+    if (!route || route === "DIRECT_QUERY") {
+      return {
+        decision: defaultLocalRag("兜底分类结果不可用，安全回退 LOCAL_RAG"),
+        classifier_usage: response.usage,
+      };
+    }
+    return {
+      decision: decisionFor(route, "规则未高置信匹配，由 fast 模型兜底分类", "model"),
+      classifier_usage: response.usage,
+    };
+  } catch {
+    return {
+      decision: defaultLocalRag("兜底分类失败，安全回退 LOCAL_RAG"),
+    };
+  }
+}
+
+export async function decideRoute(
+  ctx: RequestContext,
+  deps: RoutePlannerDeps = {},
+): Promise<RouteDecision> {
+  return (await planRoute(ctx, deps)).decision;
 }

@@ -1,0 +1,956 @@
+//! SQLite FTS5 + 向量索引实现。
+
+use crate::chunk::{build_fts_query, chunk_text, extract_title, source_type_for, tokenize_for_fts};
+use crate::embedding::{blob_to_vector, cosine_similarity, vector_to_blob, EmbeddingProvider};
+use crate::{
+    IndexError, SearchEngine, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_LINES, DEFAULT_MAX_SLICE_LINES,
+    RRF_K,
+};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, Row, Transaction};
+use savalet_catalog::{classify_mime, now_iso, SqliteCatalog};
+use savalet_protocol::{
+    Evidence, EvidenceLocator, FileRecord, IndexSliceResult, IndexState, PathOperation, SearchMode,
+};
+use savalet_security::{path_is_still_canonical, resolve_path, WorkspaceRoot};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// 检索候选的中间结构。
+#[derive(Debug, Clone)]
+struct ChunkRow {
+    chunk_id: i64,
+    doc_id: String,
+    start_line: u32,
+    end_line: u32,
+    title: String,
+    text: String,
+    rel_path: String,
+    workspace_id: String,
+    content_hash: String,
+    visibility: String,
+}
+
+/// SQLite 混合索引。
+pub struct SqliteIndex {
+    catalog: Arc<SqliteCatalog>,
+    embedder: Option<Arc<dyn EmbeddingProvider>>,
+    max_slice_lines: u32,
+}
+
+impl SqliteIndex {
+    /// 纯词法索引。
+    pub fn new(catalog: Arc<SqliteCatalog>) -> Result<Self, IndexError> {
+        Self::with_options(catalog, None, DEFAULT_MAX_SLICE_LINES)
+    }
+
+    /// 带向量能力的索引。
+    pub fn with_embedding(
+        catalog: Arc<SqliteCatalog>,
+        embedder: Arc<dyn EmbeddingProvider>,
+    ) -> Result<Self, IndexError> {
+        Self::with_options(catalog, Some(embedder), DEFAULT_MAX_SLICE_LINES)
+    }
+
+    pub fn with_options(
+        catalog: Arc<SqliteCatalog>,
+        embedder: Option<Arc<dyn EmbeddingProvider>>,
+        max_slice_lines: u32,
+    ) -> Result<Self, IndexError> {
+        {
+            let conn = catalog.conn()?;
+            migrate(&conn)?;
+        }
+        Ok(Self {
+            catalog,
+            embedder,
+            max_slice_lines: max_slice_lines.max(1),
+        })
+    }
+
+    /// 建立或重建一个文件的全部索引。
+    ///
+    /// 写入顺序：先清理旧分块，再在同一个事务里写 chunks / FTS / 向量，
+    /// 最后把编目状态改成 indexed。任一步失败都不会留下“半套索引 + indexed 状态”。
+    pub fn index_file(
+        &self,
+        workspace: &WorkspaceRoot,
+        file: &FileRecord,
+    ) -> Result<(), IndexError> {
+        if file.workspace_id != workspace.workspace_id {
+            return Err(IndexError::Unsupported(
+                "文件不属于指定工作区".to_string(),
+            ));
+        }
+
+        let scopes = vec![file.visibility.clone()];
+        let resolved = resolve_path(
+            self.catalog.policy(),
+            workspace,
+            &scopes,
+            &file.rel_path,
+            PathOperation::Read,
+        )
+        .map_err(|outcome| IndexError::PathForbidden(outcome.reason_code))?;
+
+        let bytes = std::fs::read(&resolved.abs_path)?;
+        if !path_is_still_canonical(&resolved.abs_path) {
+            return Err(IndexError::PathForbidden(
+                savalet_protocol::PolicyReasonCode::PathForbidden,
+            ));
+        }
+        if bytes.len() as u64 > self.catalog.max_indexable_bytes() {
+            return Err(IndexError::Unsupported(format!(
+                "文件大小 {} 字节超过索引上限",
+                bytes.len()
+            )));
+        }
+        if bytes.contains(&0) {
+            return Err(IndexError::Unsupported("包含二进制内容".to_string()));
+        }
+
+        let actual_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
+        if actual_hash != file.content_hash {
+            // 扫描后文件又被修改：拒绝用旧内容版本建立索引，等待下一轮扫描。
+            return Err(IndexError::StaleContent(file.doc_id.clone()));
+        }
+
+        let text = String::from_utf8_lossy(&bytes);
+        let chunks = chunk_text(&text, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_LINES);
+        let title = extract_title(&text, file_stem(&file.rel_path));
+
+        {
+            let mut conn = self.catalog.conn()?;
+            let tx = conn.transaction()?;
+            delete_chunks(&tx, &file.file_id)?;
+
+            for chunk in &chunks {
+                tx.execute(
+                    "INSERT INTO chunks (
+                        file_id, doc_id, workspace_id, rel_path, start_line, end_line,
+                        title, text, content_hash
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        file.file_id,
+                        file.doc_id,
+                        file.workspace_id,
+                        file.rel_path,
+                        i64::from(chunk.start_line),
+                        i64::from(chunk.end_line),
+                        title,
+                        chunk.text,
+                        file.content_hash,
+                    ],
+                )?;
+
+                let chunk_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO chunk_fts(rowid, text) VALUES (?1, ?2)",
+                    params![chunk_id, tokenize_for_fts(&chunk.text)],
+                )?;
+
+                if let Some(embedder) = &self.embedder {
+                    // 向量只是增强能力：失败时保留词法索引，不让整个文件索引失败。
+                    if let Ok(vector) = embedder.embed(&chunk.text) {
+                        tx.execute(
+                            "INSERT INTO chunk_vectors (chunk_id, dim, vector)
+                             VALUES (?1, ?2, ?3)",
+                            params![chunk_id, vector.len() as i64, vector_to_blob(&vector)],
+                        )?;
+                    }
+                }
+            }
+
+            tx.commit()?;
+        }
+
+        self.catalog.set_index_state(
+            &file.file_id,
+            IndexState::Indexed,
+            Some(&now_iso()),
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// 删除一个文件的全部分块与向量。
+    pub fn remove_file(&self, file_id: &str) -> Result<(), IndexError> {
+        let mut conn = self.catalog.conn()?;
+        let tx = conn.transaction()?;
+        delete_chunks(&tx, file_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn search_lexical(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        fts_query: &str,
+        limit: u32,
+    ) -> Result<Vec<ChunkRow>, IndexError> {
+        let mut sql = format!(
+            "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
+                    c.rel_path, c.workspace_id, c.content_hash, f.visibility
+             FROM chunk_fts
+             JOIN chunks c ON c.id = chunk_fts.rowid
+             JOIN files f ON f.file_id = c.file_id
+             WHERE chunk_fts MATCH ?1
+               AND f.index_state = 'indexed'
+               AND f.visibility IN ({})",
+            placeholders(visible_scopes.len())
+        );
+        let mut values: Vec<Value> = Vec::new();
+        values.push(Value::Text(fts_query.to_string()));
+        values.extend(
+            visible_scopes
+                .iter()
+                .map(|scope| Value::Text(scope.clone())),
+        );
+
+        if let Some(workspace_id) = workspace_id {
+            sql.push_str(" AND f.workspace_id = ?");
+            values.push(Value::Text(workspace_id.to_string()));
+        }
+        sql.push_str(" ORDER BY bm25(chunk_fts) ASC, c.id ASC LIMIT ?");
+        values.push(Value::Integer(i64::from(limit)));
+
+        let conn = self.catalog.conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values.iter()), row_to_chunk)?;
+
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row?);
+        }
+        Ok(hits)
+    }
+
+    fn search_vector(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<(ChunkRow, f32)>, IndexError> {
+        let Some(embedder) = &self.embedder else {
+            return Ok(Vec::new());
+        };
+        let query_vector = embedder.embed(query)?;
+
+        let mut sql = format!(
+            "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
+                    c.rel_path, c.workspace_id, c.content_hash, f.visibility,
+                    v.vector
+             FROM chunks c
+             JOIN files f ON f.file_id = c.file_id
+             JOIN chunk_vectors v ON v.chunk_id = c.id
+             WHERE f.index_state = 'indexed'
+               AND f.visibility IN ({})",
+            placeholders(visible_scopes.len())
+        );
+        let mut values: Vec<Value> = visible_scopes
+            .iter()
+            .map(|scope| Value::Text(scope.clone()))
+            .collect();
+
+        if let Some(workspace_id) = workspace_id {
+            sql.push_str(" AND f.workspace_id = ?");
+            values.push(Value::Text(workspace_id.to_string()));
+        }
+
+        let conn = self.catalog.conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(values.iter()))?;
+
+        // 首版采用线性余弦扫描；本地工作区规模下足够快，后续可替换为 ANN 索引。
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            let chunk = row_to_chunk(row)?;
+            let blob: Vec<u8> = row.get(10)?;
+            let Some(vector) = blob_to_vector(&blob) else {
+                continue;
+            };
+            if vector.len() != query_vector.len() {
+                continue;
+            }
+            let score = cosine_similarity(&query_vector, &vector);
+            if score > 0.0 {
+                hits.push((chunk, score));
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
+        });
+        hits.truncate(limit as usize);
+        Ok(hits)
+    }
+
+    /// 向量检索失败时只吞掉“Embedding 服务不可用”这一种可降级错误；
+    /// SQLite 等存储错误必须继续向上报，不能被静默伪装成空结果。
+    fn vector_hits(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<(ChunkRow, f32)>, IndexError> {
+        if self.embedder.is_none() {
+            return Ok(Vec::new());
+        }
+        match self.search_vector(visible_scopes, workspace_id, query, limit) {
+            Ok(hits) => Ok(hits),
+            Err(IndexError::Embedding(_)) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn fuse(
+        &self,
+        lexical: Vec<ChunkRow>,
+        vector: Vec<(ChunkRow, f32)>,
+        top_k: u32,
+    ) -> Vec<Evidence> {
+        let mut fused: HashMap<i64, (ChunkRow, f32)> = HashMap::new();
+
+        for (rank, chunk) in lexical.into_iter().enumerate() {
+            let score = 1.0 / (RRF_K + rank as f32 + 1.0);
+            fused.insert(chunk.chunk_id, (chunk, score));
+        }
+        for (rank, (chunk, _cosine)) in vector.into_iter().enumerate() {
+            let score = 1.0 / (RRF_K + rank as f32 + 1.0);
+            fused
+                .entry(chunk.chunk_id)
+                .and_modify(|entry| entry.1 += score)
+                .or_insert((chunk, score));
+        }
+
+        let mut results: Vec<(ChunkRow, f32)> = fused.into_values().collect();
+        results.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
+        });
+        results.truncate(top_k as usize);
+
+        results
+            .into_iter()
+            .map(|(chunk, score)| {
+                let mime = classify_mime(&chunk.rel_path);
+                Evidence {
+                    evidence_id: evidence_id_for(chunk.chunk_id, &chunk.content_hash),
+                    doc_id: chunk.doc_id,
+                    source_type: source_type_for(&chunk.rel_path, mime),
+                    source_id: chunk.rel_path.clone(),
+                    title: chunk.title,
+                    locator: EvidenceLocator {
+                        workspace_id: Some(chunk.workspace_id),
+                        path: Some(chunk.rel_path),
+                        start_line: Some(chunk.start_line),
+                        end_line: Some(chunk.end_line),
+                        url: None,
+                    },
+                    text: chunk.text,
+                    content_version: chunk.content_hash,
+                    visibility: chunk.visibility,
+                    score: Some(score),
+                }
+            })
+            .collect()
+    }
+}
+
+impl SearchEngine for SqliteIndex {
+    fn search(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        query: &str,
+        mode: SearchMode,
+        top_k: u32,
+    ) -> Result<Vec<Evidence>, IndexError> {
+        if visible_scopes.is_empty() || query.trim().is_empty() || top_k == 0 {
+            return Ok(Vec::new());
+        }
+
+        let top_k = top_k.min(50);
+        let candidate_limit = (top_k * 3).max(10);
+
+        // 词法是主路径：即使向量不可用，检索也必须可用。
+        let lexical = match build_fts_query(query) {
+            Some(fts_query) => {
+                self.search_lexical(visible_scopes, workspace_id, &fts_query, candidate_limit)?
+            }
+            None => Vec::new(),
+        };
+
+        match mode {
+            SearchMode::Lexical => Ok(self.fuse(lexical, Vec::new(), top_k)),
+            SearchMode::Hybrid => {
+                let vector = self.vector_hits(
+                    visible_scopes,
+                    workspace_id,
+                    query,
+                    candidate_limit,
+                )?;
+                Ok(self.fuse(lexical, vector, top_k))
+            }
+            SearchMode::Vector => {
+                let vector = self.vector_hits(
+                    visible_scopes,
+                    workspace_id,
+                    query,
+                    candidate_limit,
+                )?;
+
+                // 没有向量配置，或历史索引尚未生成向量时，平滑退化为纯词法。
+                if vector.is_empty() {
+                    Ok(self.fuse(lexical, Vec::new(), top_k))
+                } else {
+                    Ok(self.fuse(Vec::new(), vector, top_k))
+                }
+            }
+        }
+    }
+
+    fn slice(
+        &self,
+        visible_scopes: &[String],
+        doc_id: &str,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<IndexSliceResult, IndexError> {
+        let Some(file) = self.catalog.get_file_by_doc_id(doc_id)? else {
+            // 不存在与无权限返回同一个错误，避免调用方探测文档是否存在。
+            return Err(IndexError::DocumentUnavailable(doc_id.to_string()));
+        };
+        if file.index_state == IndexState::Deleted
+            || !visible_scopes.iter().any(|scope| scope == &file.visibility)
+        {
+            return Err(IndexError::DocumentUnavailable(doc_id.to_string()));
+        }
+
+        let Some(workspace) = self.catalog.find_workspace(&file.workspace_id)? else {
+            return Err(IndexError::DocumentUnavailable(doc_id.to_string()));
+        };
+
+        // 每次切片都重新做路径边界校验：索引建立后文件可能被替换成软链接。
+        let resolved = match resolve_path(
+            self.catalog.policy(),
+            &workspace,
+            visible_scopes,
+            &file.rel_path,
+            PathOperation::Read,
+        ) {
+            Ok(resolved) => resolved,
+            Err(outcome) if outcome.reason_code == savalet_protocol::PolicyReasonCode::ScopeForbidden => {
+                return Err(IndexError::DocumentUnavailable(doc_id.to_string()));
+            }
+            Err(outcome) => return Err(IndexError::PathForbidden(outcome.reason_code)),
+        };
+
+        let bytes = std::fs::read(&resolved.abs_path)?;
+        if !path_is_still_canonical(&resolved.abs_path) {
+            return Err(IndexError::PathForbidden(
+                savalet_protocol::PolicyReasonCode::PathForbidden,
+            ));
+        }
+        let actual_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
+        if actual_hash != file.content_hash {
+            return Err(IndexError::StaleContent(doc_id.to_string()));
+        }
+        if bytes.contains(&0) {
+            return Err(IndexError::Unsupported("包含二进制内容".to_string()));
+        }
+
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let total_lines = lines.len() as u32;
+
+        if start_line == 0 || end_line < start_line || start_line > total_lines {
+            return Err(IndexError::InvalidRange(format!(
+                "start_line={start_line}, end_line={end_line}, total_lines={total_lines}"
+            )));
+        }
+
+        let requested_end = end_line.min(total_lines);
+        let max_end = start_line.saturating_add(self.max_slice_lines.saturating_sub(1));
+        let actual_end = requested_end.min(max_end);
+        let truncated = actual_end < requested_end;
+        let next_cursor = if actual_end < total_lines {
+            Some(format!("line:{}", actual_end + 1))
+        } else {
+            None
+        };
+
+        let slice_text = lines[(start_line - 1) as usize..actual_end as usize].join("\n");
+        let title = extract_title(&text, file_stem(&file.rel_path));
+
+        Ok(IndexSliceResult {
+            evidence: Evidence {
+                evidence_id: slice_evidence_id(doc_id, start_line, actual_end, &file.content_hash),
+                doc_id: doc_id.to_string(),
+                source_type: source_type_for(&file.rel_path, classify_mime(&file.rel_path)),
+                source_id: file.rel_path.clone(),
+                title,
+                locator: EvidenceLocator {
+                    workspace_id: Some(file.workspace_id),
+                    path: Some(file.rel_path),
+                    start_line: Some(start_line),
+                    end_line: Some(actual_end),
+                    url: None,
+                },
+                text: slice_text,
+                content_version: file.content_hash,
+                visibility: file.visibility,
+                score: None,
+            },
+            truncated,
+            next_cursor,
+        })
+    }
+}
+
+fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_id TEXT NOT NULL,
+            doc_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            text TEXT NOT NULL,
+            content_hash TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);
+        CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts
+            USING fts5(text, tokenize = 'unicode61');
+
+        CREATE TABLE IF NOT EXISTS chunk_vectors (
+            chunk_id INTEGER PRIMARY KEY,
+            dim INTEGER NOT NULL,
+            vector BLOB NOT NULL
+        );",
+    )
+}
+
+fn delete_chunks(tx: &Transaction<'_>, file_id: &str) -> Result<(), rusqlite::Error> {
+    tx.execute(
+        "DELETE FROM chunk_fts WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?1)",
+        [file_id],
+    )?;
+    tx.execute(
+        "DELETE FROM chunk_vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE file_id = ?1)",
+        [file_id],
+    )?;
+    tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])?;
+    Ok(())
+}
+
+fn row_to_chunk(row: &Row<'_>) -> Result<ChunkRow, rusqlite::Error> {
+    Ok(ChunkRow {
+        chunk_id: row.get(0)?,
+        doc_id: row.get(1)?,
+        start_line: row.get::<_, i64>(2)?.max(0) as u32,
+        end_line: row.get::<_, i64>(3)?.max(0) as u32,
+        title: row.get(4)?,
+        text: row.get(5)?,
+        rel_path: row.get(6)?,
+        workspace_id: row.get(7)?,
+        content_hash: row.get(8)?,
+        visibility: row.get(9)?,
+    })
+}
+
+fn placeholders(count: usize) -> String {
+    std::iter::repeat_n("?", count).collect::<Vec<_>>().join(",")
+}
+
+fn evidence_id_for(chunk_id: i64, content_hash: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&chunk_id.to_le_bytes());
+    hasher.update(content_hash.as_bytes());
+    format!("ev_{}", &hasher.finalize().to_hex()[..16])
+}
+
+fn slice_evidence_id(
+    doc_id: &str,
+    start_line: u32,
+    end_line: u32,
+    content_hash: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(doc_id.as_bytes());
+    hasher.update(&start_line.to_le_bytes());
+    hasher.update(&end_line.to_le_bytes());
+    hasher.update(content_hash.as_bytes());
+    format!("ev_{}", &hasher.finalize().to_hex()[..16])
+}
+
+fn file_stem(rel_path: &str) -> &str {
+    let name = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HashingEmbedding;
+    use savalet_catalog::SqliteCatalog;
+    use savalet_protocol::{ProcessingDepth, ScanMode};
+    use savalet_security::SecurityPolicy;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "savalet-index-{tag}-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write(path: &std::path::Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn scan_and_index(
+        catalog: &SqliteCatalog,
+        index: &SqliteIndex,
+        workspace: &WorkspaceRoot,
+    ) -> Vec<FileRecord> {
+        let outcome = catalog
+            .scan_workspace_detailed(workspace, ScanMode::Incremental)
+            .unwrap();
+        for file in &outcome.changed_files {
+            index.index_file(workspace, file).unwrap();
+        }
+        for file_id in &outcome.removed_file_ids {
+            index.remove_file(file_id).unwrap();
+        }
+        outcome.changed_files
+    }
+
+    struct Fixture {
+        _temp: TempDir,
+        catalog: Arc<SqliteCatalog>,
+        index: SqliteIndex,
+        public_ws: WorkspaceRoot,
+        public_file: FileRecord,
+        private_file: FileRecord,
+        article_path: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(
+            embedder: Option<Arc<dyn EmbeddingProvider>>,
+            max_slice_lines: u32,
+        ) -> Self {
+            let temp = TempDir::new("fixture");
+            let public_root = temp.path().join("public");
+            let private_root = temp.path().join("private");
+
+            let article_path = public_root.join("content/tarjan.md");
+            write(
+                &article_path,
+                "# Tarjan 算法\n\n\
+                 Tarjan 算法用于求有向图的强连通分量。\n\
+                 它通过一次 DFS 维护 dfn 与 low 数组。\n\
+                 当 low[v] == dfn[u] 时弹出栈顶形成分量。\n\
+                 本段包含英文 Tarjan strongly connected components。\n\
+                 第七行用于测试切片。\n\
+                 第八行。\n\
+                 第九行。\n\
+                 第十行结束。\n",
+            );
+            write(
+                &private_root.join("notes/secret.md"),
+                "# 私有笔记\n\
+                 这是只属于主人的秘密内容，公开访客绝不能检索到。\n",
+            );
+
+            let policy = Arc::new(SecurityPolicy::default());
+            let catalog = Arc::new(SqliteCatalog::open_in_memory(policy).unwrap());
+
+            let public_ws = WorkspaceRoot {
+                workspace_id: "ws_public".to_string(),
+                root_path: public_root,
+                visibility: "blog-public".to_string(),
+            };
+            let private_ws = WorkspaceRoot {
+                workspace_id: "ws_private".to_string(),
+                root_path: private_root,
+                visibility: "owner-private".to_string(),
+            };
+
+            catalog
+                .register_workspace(&public_ws, ProcessingDepth::DeepIndex)
+                .unwrap();
+            catalog
+                .register_workspace(&private_ws, ProcessingDepth::DeepIndex)
+                .unwrap();
+
+            let index =
+                SqliteIndex::with_options(catalog.clone(), embedder, max_slice_lines).unwrap();
+            let public_files = scan_and_index(&catalog, &index, &public_ws);
+            let private_files = scan_and_index(&catalog, &index, &private_ws);
+
+            assert_eq!(public_files.len(), 1);
+            assert_eq!(private_files.len(), 1);
+
+            Self {
+                _temp: temp,
+                catalog,
+                index,
+                public_ws,
+                public_file: public_files[0].clone(),
+                private_file: private_files[0].clone(),
+                article_path,
+            }
+        }
+    }
+
+    #[test]
+    fn lexical_search_and_scope_filter() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let public_scopes = vec!["blog-public".to_string()];
+
+        let hits = fixture
+            .index
+            .search(&public_scopes, None, "Tarjan", SearchMode::Lexical, 5)
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|hit| hit.visibility == "blog-public"));
+        assert!(hits.iter().all(|hit| hit.evidence_id.starts_with("ev_")));
+        assert!(hits.iter().any(|hit| hit.text.contains("Tarjan")));
+        assert!(hits
+            .iter()
+            .any(|hit| hit.locator.path.as_deref() == Some("content/tarjan.md")));
+
+        // 中文按字拆分 + 短语邻近，仍能命中。
+        let chinese = fixture
+            .index
+            .search(&public_scopes, None, "算法", SearchMode::Lexical, 5)
+            .unwrap();
+        assert!(!chinese.is_empty());
+
+        // 私有内容绝不能进入公开候选集。
+        let forbidden = fixture
+            .index
+            .search(&public_scopes, None, "秘密", SearchMode::Lexical, 5)
+            .unwrap();
+        assert!(forbidden.is_empty());
+
+        let owner_scopes = vec!["owner-private".to_string()];
+        let private_hits = fixture
+            .index
+            .search(&owner_scopes, None, "秘密", SearchMode::Lexical, 5)
+            .unwrap();
+        assert!(!private_hits.is_empty());
+        assert!(private_hits
+            .iter()
+            .all(|hit| hit.visibility == "owner-private"));
+
+        // 工作区过滤
+        let scoped = fixture
+            .index
+            .search(
+                &public_scopes,
+                Some("ws_private"),
+                "秘密",
+                SearchMode::Lexical,
+                5,
+            )
+            .unwrap();
+        assert!(scoped.is_empty());
+    }
+
+    #[test]
+    fn slice_returns_exact_lines_and_next_cursor() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let public_scopes = vec!["blog-public".to_string()];
+
+        let sliced = fixture
+            .index
+            .slice(&public_scopes, &fixture.public_file.doc_id, 3, 6)
+            .unwrap();
+
+        assert!(!sliced.truncated);
+        assert_eq!(sliced.next_cursor.as_deref(), Some("line:7"));
+        assert_eq!(sliced.evidence.locator.start_line, Some(3));
+        assert_eq!(sliced.evidence.locator.end_line, Some(6));
+        assert!(sliced.evidence.text.starts_with("Tarjan 算法用于求有向图"));
+        assert!(sliced.evidence.text.contains("strongly connected components"));
+        assert_eq!(
+            sliced.evidence.content_version,
+            fixture.public_file.content_hash
+        );
+
+        // 超出文件末尾时截到真实行数，不报错。
+        let tail = fixture
+            .index
+            .slice(&public_scopes, &fixture.public_file.doc_id, 9, 100)
+            .unwrap();
+        assert_eq!(tail.evidence.locator.end_line, Some(10));
+        assert!(!tail.truncated);
+        assert_eq!(tail.next_cursor, None);
+
+        assert!(matches!(
+            fixture
+                .index
+                .slice(&public_scopes, &fixture.public_file.doc_id, 0, 2),
+            Err(IndexError::InvalidRange(_))
+        ));
+        assert!(matches!(
+            fixture
+                .index
+                .slice(&public_scopes, &fixture.public_file.doc_id, 50, 60),
+            Err(IndexError::InvalidRange(_))
+        ));
+    }
+
+    #[test]
+    fn slice_caps_output_and_reports_truncation() {
+        let fixture = Fixture::new(None, 2);
+        let public_scopes = vec!["blog-public".to_string()];
+
+        let sliced = fixture
+            .index
+            .slice(&public_scopes, &fixture.public_file.doc_id, 3, 6)
+            .unwrap();
+        assert!(sliced.truncated);
+        assert_eq!(sliced.evidence.locator.start_line, Some(3));
+        assert_eq!(sliced.evidence.locator.end_line, Some(4));
+        assert_eq!(sliced.next_cursor.as_deref(), Some("line:5"));
+    }
+
+    #[test]
+    fn slice_rejects_out_of_scope_document() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let public_scopes = vec!["blog-public".to_string()];
+
+        // 私有 doc 在公开范围下必须与“不存在”返回相同错误。
+        assert!(matches!(
+            fixture
+                .index
+                .slice(&public_scopes, &fixture.private_file.doc_id, 1, 2),
+            Err(IndexError::DocumentUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn hybrid_and_vector_search_with_hashing_embedding() {
+        let embedder = Arc::new(HashingEmbedding::new(256).unwrap());
+        let fixture = Fixture::new(Some(embedder), DEFAULT_MAX_SLICE_LINES);
+        let public_scopes = vec!["blog-public".to_string()];
+
+        let hybrid = fixture
+            .index
+            .search(&public_scopes, None, "Tarjan 算法", SearchMode::Hybrid, 5)
+            .unwrap();
+        assert!(!hybrid.is_empty());
+        assert!(hybrid.iter().all(|hit| hit.visibility == "blog-public"));
+
+        let vector = fixture
+            .index
+            .search(&public_scopes, None, "Tarjan 算法", SearchMode::Vector, 5)
+            .unwrap();
+        assert!(!vector.is_empty());
+
+        // 分数必须单调不增，方便调用方直接截断。
+        for window in hybrid.windows(2) {
+            assert!(window[0].score.unwrap() >= window[1].score.unwrap());
+        }
+    }
+
+    #[test]
+    fn delete_removes_chunks_from_search_and_slice() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let public_scopes = vec!["blog-public".to_string()];
+
+        std::fs::remove_file(&fixture.article_path).unwrap();
+        scan_and_index(&fixture.catalog, &fixture.index, &fixture.public_ws);
+
+        let hits = fixture
+            .index
+            .search(&public_scopes, None, "Tarjan", SearchMode::Lexical, 5)
+            .unwrap();
+        assert!(hits.is_empty());
+
+        assert!(matches!(
+            fixture
+                .index
+                .slice(&public_scopes, &fixture.public_file.doc_id, 1, 2),
+            Err(IndexError::DocumentUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn slice_detects_content_changed_after_indexing() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let public_scopes = vec!["blog-public".to_string()];
+
+        let mut content = std::fs::read_to_string(&fixture.article_path).unwrap();
+        content.push_str("新增一行，尚未重新扫描。\n");
+        std::fs::write(&fixture.article_path, content).unwrap();
+
+        assert!(matches!(
+            fixture
+                .index
+                .slice(&public_scopes, &fixture.public_file.doc_id, 1, 2),
+            Err(IndexError::StaleContent(_))
+        ));
+    }
+
+    #[test]
+    fn indexing_marks_catalog_state_indexed() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let stored = fixture
+            .catalog
+            .get_file_by_doc_id(&fixture.public_file.doc_id)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(stored.index_state, IndexState::Indexed);
+        assert!(stored.indexed_at.is_some());
+    }
+}
+

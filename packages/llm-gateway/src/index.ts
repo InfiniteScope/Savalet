@@ -8,13 +8,84 @@ export interface PromptEnvelope {
   dynamic_suffix: string[];
 }
 
+export interface LlmToolCall {
+  call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface GatewayToolSpec {
+  name: string;
+  description: string;
+  /** OpenAI-compatible function parameters JSON Schema。 */
+  parameters: Record<string, unknown>;
+}
+
+export interface GatewayRequestOptions {
+  tools?: GatewayToolSpec[];
+  tool_choice?: "auto" | "none";
+  temperature?: number;
+  signal?: AbortSignal;
+}
+
 export interface GatewayResponse {
   text: string;
   usage: AnswerUsage;
+  /** 仅在模型请求调用工具时存在。 */
+  tool_calls?: LlmToolCall[];
 }
 
 export interface LlmGateway {
-  generate(envelope: PromptEnvelope, budget: ExecutionBudget): Promise<GatewayResponse>;
+  generate(
+    envelope: PromptEnvelope,
+    budget: ExecutionBudget,
+    options?: GatewayRequestOptions,
+  ): Promise<GatewayResponse>;
+}
+
+export type LlmGatewayErrorCode =
+  | "MODEL_TIER_NONE"
+  | "INPUT_BUDGET_EXCEEDED"
+  | "OUTPUT_BUDGET_EXCEEDED"
+  | "TIMEOUT"
+  | "ABORTED"
+  | "UPSTREAM_ERROR"
+  | "INVALID_RESPONSE"
+  | "CONFIG_ERROR";
+
+export interface LlmGatewayErrorOptions {
+  status?: number;
+  cause?: unknown;
+}
+
+/** 模型网关规范错误，调用方据此附加 `warnings`，不得静默吞掉。 */
+export class LlmGatewayError extends Error {
+  readonly code: LlmGatewayErrorCode;
+  readonly status: number | undefined;
+
+  constructor(
+    code: LlmGatewayErrorCode,
+    message: string,
+    options: LlmGatewayErrorOptions = {},
+  ) {
+    super(message);
+    this.name = "LlmGatewayError";
+    this.code = code;
+    this.status = options.status;
+    if (options.cause !== undefined) {
+      this.cause = options.cause;
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonNegativeInteger(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
 }
 
 /**
@@ -27,8 +98,94 @@ export function assemblePromptMessages(envelope: PromptEnvelope): { system: stri
   };
 }
 
+/** 粗略但保守的 Token 估算：英文约 4 字符 / Token，CJK 约 1.5 字符 / Token。 */
+export function estimateTokens(text: string): number {
+  if (typeof text !== "string" || text.length === 0) return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (const character of text) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    if (codePoint < 128) {
+      ascii += 1;
+    } else {
+      nonAscii += 1;
+    }
+  }
+  return Math.ceil(ascii / 4 + nonAscii / 1.5);
+}
+
+export function estimateEnvelopeTokens(
+  envelope: PromptEnvelope,
+  options: GatewayRequestOptions = {},
+): number {
+  const stable = Array.isArray(envelope?.stable_prefix) ? envelope.stable_prefix : [];
+  const dynamic = Array.isArray(envelope?.dynamic_suffix) ? envelope.dynamic_suffix : [];
+  let textTokens = 0;
+  for (const segment of [...stable, ...dynamic]) {
+    textTokens += estimateTokens(typeof segment === "string" ? segment : "");
+  }
+  let toolTokens = 0;
+  if (Array.isArray(options.tools) && options.tools.length > 0) {
+    try {
+      toolTokens = estimateTokens(JSON.stringify(options.tools));
+    } catch {
+      toolTokens = 0;
+    }
+  }
+  const messageOverhead = (stable.length + dynamic.length) * 4 + 8;
+  return textTokens + toolTokens + messageOverhead;
+}
+
+export interface BudgetCheckResult {
+  input_tokens: number;
+}
+
 /**
- * 构建零模型调用的占位用量统计（供 DIRECT_QUERY 使用）。
+ * 单次模型调用的预算闸门。
+ *
+ * - `model_tier: none` 永远不进入模型网关；
+ * - 输入估算超过上限时在发请求前拒绝；
+ * - 输出上限与超时小于等于 0 视为配置错误。
+ */
+export function assertBudget(
+  envelope: PromptEnvelope,
+  budget: ExecutionBudget,
+  options: GatewayRequestOptions = {},
+): BudgetCheckResult {
+  if (!budget || typeof budget !== "object") {
+    throw new LlmGatewayError("CONFIG_ERROR", "缺少 ExecutionBudget");
+  }
+  if (!envelope || typeof envelope !== "object") {
+    throw new LlmGatewayError("CONFIG_ERROR", "缺少 PromptEnvelope");
+  }
+  if (budget.model_tier === "none") {
+    throw new LlmGatewayError("MODEL_TIER_NONE", "当前预算禁止模型调用（model_tier=none）");
+  }
+  if (budget.model_tier !== "fast" && budget.model_tier !== "main") {
+    throw new LlmGatewayError("CONFIG_ERROR", `未知模型档位：${String(budget.model_tier)}`);
+  }
+  if (!Number.isFinite(budget.max_input_tokens) || budget.max_input_tokens <= 0) {
+    throw new LlmGatewayError("INPUT_BUDGET_EXCEEDED", "max_input_tokens 未配置或小于等于 0");
+  }
+  if (!Number.isFinite(budget.max_output_tokens) || budget.max_output_tokens <= 0) {
+    throw new LlmGatewayError("OUTPUT_BUDGET_EXCEEDED", "max_output_tokens 未配置或小于等于 0");
+  }
+  if (!Number.isFinite(budget.timeout_ms) || budget.timeout_ms <= 0) {
+    throw new LlmGatewayError("TIMEOUT", "timeout_ms 未配置或小于等于 0");
+  }
+
+  const inputTokens = estimateEnvelopeTokens(envelope, options);
+  if (inputTokens > budget.max_input_tokens) {
+    throw new LlmGatewayError(
+      "INPUT_BUDGET_EXCEEDED",
+      `输入估算 ${inputTokens} tokens，超过上限 ${budget.max_input_tokens}`,
+    );
+  }
+  return { input_tokens: inputTokens };
+}
+
+/**
+ * 构建零模型调用的用量统计（供 DIRECT_QUERY 使用）。
  */
 export function zeroModelUsage(latencyMs: number, tier: ModelTier = "none"): AnswerUsage {
   return {
@@ -37,6 +194,492 @@ export function zeroModelUsage(latencyMs: number, tier: ModelTier = "none"): Ans
     input_tokens: 0,
     output_tokens: 0,
     cached_tokens: 0,
-    latency_ms: latencyMs,
+    latency_ms: Math.max(0, Math.floor(latencyMs)),
   };
+}
+
+const TIER_RANK: Record<ModelTier, number> = { none: 0, fast: 1, main: 2 };
+
+function higherTier(a: ModelTier, b: ModelTier): ModelTier {
+  return TIER_RANK[a] >= TIER_RANK[b] ? a : b;
+}
+
+export function mergeUsage(a: AnswerUsage, b: AnswerUsage): AnswerUsage {
+  return {
+    model_calls: a.model_calls + b.model_calls,
+    model_tier: higherTier(a.model_tier, b.model_tier),
+    input_tokens: a.input_tokens + b.input_tokens,
+    output_tokens: a.output_tokens + b.output_tokens,
+    cached_tokens: a.cached_tokens + b.cached_tokens,
+    latency_ms: a.latency_ms + b.latency_ms,
+  };
+}
+
+/** 汇总一次请求内多次模型调用的用量。 */
+export class UsageMeter {
+  private modelCalls = 0;
+  private inputTokens = 0;
+  private outputTokens = 0;
+  private cachedTokens = 0;
+  private tier: ModelTier = "none";
+
+  record(usage: AnswerUsage): void {
+    if (!usage) return;
+    this.modelCalls += nonNegativeInteger(usage.model_calls);
+    this.inputTokens += nonNegativeInteger(usage.input_tokens);
+    this.outputTokens += nonNegativeInteger(usage.output_tokens);
+    this.cachedTokens += nonNegativeInteger(usage.cached_tokens);
+    this.tier = higherTier(this.tier, usage.model_tier);
+  }
+
+  get calls(): number {
+    return this.modelCalls;
+  }
+
+  total(latencyMs: number, fallbackTier: ModelTier = "none"): AnswerUsage {
+    return {
+      model_calls: this.modelCalls,
+      model_tier: this.modelCalls > 0 ? this.tier : fallbackTier,
+      input_tokens: this.inputTokens,
+      output_tokens: this.outputTokens,
+      cached_tokens: this.cachedTokens,
+      latency_ms: Math.max(0, Math.floor(latencyMs)),
+    };
+  }
+}
+
+// ---------- Mock 网关（离线单测） ----------
+
+export interface MockGatewayCall {
+  envelope: PromptEnvelope;
+  budget: ExecutionBudget;
+  options: GatewayRequestOptions;
+  call_index: number;
+}
+
+export interface MockGatewayReply {
+  text?: string;
+  tool_calls?: LlmToolCall[];
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
+  latency_ms?: number;
+}
+
+export type MockGatewayHandler = (
+  call: MockGatewayCall,
+) => MockGatewayReply | Promise<MockGatewayReply>;
+
+export interface MockGatewayOptions {
+  handler?: MockGatewayHandler;
+  /** 按调用序号返回固定回复；超出后复用最后一条。 */
+  replies?: MockGatewayReply[];
+  /** 默认仍执行预算闸门，避免测试绕过真实约束。 */
+  enforce_budget?: boolean;
+  latency_ms?: number;
+}
+
+export class MockLlmGateway implements LlmGateway {
+  readonly calls: MockGatewayCall[] = [];
+  private readonly options: MockGatewayOptions;
+
+  constructor(options: MockGatewayOptions = {}) {
+    this.options = options;
+  }
+
+  get callCount(): number {
+    return this.calls.length;
+  }
+
+  async generate(
+    envelope: PromptEnvelope,
+    budget: ExecutionBudget,
+    options: GatewayRequestOptions = {},
+  ): Promise<GatewayResponse> {
+    if (this.options.enforce_budget !== false) {
+      assertBudget(envelope, budget, options);
+    }
+
+    const callIndex = this.calls.length;
+    const call: MockGatewayCall = { envelope, budget, options, call_index: callIndex };
+    this.calls.push(call);
+
+    let reply: MockGatewayReply;
+    if (this.options.handler) {
+      reply = (await this.options.handler(call)) ?? {};
+    } else if (Array.isArray(this.options.replies) && this.options.replies.length > 0) {
+      reply = this.options.replies[Math.min(callIndex, this.options.replies.length - 1)] ?? {};
+    } else {
+      reply = { text: `mock-response-${callIndex + 1}` };
+    }
+
+    const text = typeof reply.text === "string" ? reply.text : "";
+    const toolCalls = Array.isArray(reply.tool_calls) ? reply.tool_calls : [];
+    const estimatedInput = estimateEnvelopeTokens(envelope, options);
+    const inputTokens =
+      reply.input_tokens !== undefined ? nonNegativeInteger(reply.input_tokens) : estimatedInput;
+    const outputTokens =
+      reply.output_tokens !== undefined
+        ? nonNegativeInteger(reply.output_tokens)
+        : estimateTokens(text + (toolCalls.length > 0 ? JSON.stringify(toolCalls) : ""));
+
+    if (inputTokens > budget.max_input_tokens) {
+      throw new LlmGatewayError(
+        "INPUT_BUDGET_EXCEEDED",
+        `输入 ${inputTokens} tokens，超过上限 ${budget.max_input_tokens}`,
+      );
+    }
+    if (outputTokens > budget.max_output_tokens) {
+      throw new LlmGatewayError(
+        "OUTPUT_BUDGET_EXCEEDED",
+        `输出 ${outputTokens} tokens，超过上限 ${budget.max_output_tokens}`,
+      );
+    }
+
+    return {
+      text,
+      usage: {
+        model_calls: 1,
+        model_tier: budget.model_tier,
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        cached_tokens: nonNegativeInteger(reply.cached_tokens),
+        latency_ms: nonNegativeInteger(reply.latency_ms ?? this.options.latency_ms),
+      },
+      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+    };
+  }
+}
+
+export function createMockLlmGateway(options: MockGatewayOptions = {}): MockLlmGateway {
+  return new MockLlmGateway(options);
+}
+
+// ---------- OpenAI-compatible 双档适配器 ----------
+
+export interface OpenAiCompatibleConfig {
+  /** 例如 `https://api.openai.com/v1`，也接受已经带 `/chat/completions` 的完整地址。 */
+  baseUrl: string;
+  apiKey?: string;
+  fastModel: string;
+  mainModel: string;
+  timeout_ms?: number;
+  temperature?: number;
+  organization?: string;
+  extra_headers?: Record<string, string>;
+  /** 便于离线单测注入；默认使用 Node.js 原生 `fetch`。 */
+  fetch_impl?: typeof fetch;
+}
+
+function sanitizeErrorMessage(message: string): string {
+  return message
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "<redacted-secret>")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/\-=]{8,}/gi, "$1 <redacted-secret>")
+    .slice(0, 400);
+}
+
+function resolveChatCompletionsUrl(baseUrl: string): string {
+  if (typeof baseUrl !== "string" || baseUrl.trim().length === 0) {
+    throw new LlmGatewayError("CONFIG_ERROR", "OpenAI-compatible baseUrl 不能为空");
+  }
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  try {
+    new URL(trimmed);
+  } catch {
+    throw new LlmGatewayError("CONFIG_ERROR", `OpenAI-compatible baseUrl 不是合法 URL：${baseUrl}`);
+  }
+  return trimmed.endsWith("/chat/completions") ? trimmed : `${trimmed}/chat/completions`;
+}
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (isRecord(part) && typeof part.text === "string") return part.text;
+        return "";
+      })
+      .join("");
+  }
+  return "";
+}
+
+function parseToolCalls(raw: unknown, callIndex: number): LlmToolCall[] {
+  if (!Array.isArray(raw)) return [];
+  const calls: LlmToolCall[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = raw[index];
+    if (!isRecord(entry)) continue;
+    const fn: Record<string, unknown> = isRecord(entry.function) ? entry.function : {};
+    const name = typeof fn.name === "string" ? fn.name : "";
+    if (name.length === 0) continue;
+
+    let args: Record<string, unknown> = {};
+    if (typeof fn.arguments === "string" && fn.arguments.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(fn.arguments);
+        if (isRecord(parsed)) args = parsed;
+      } catch {
+        args = {};
+      }
+    } else if (isRecord(fn.arguments)) {
+      args = fn.arguments;
+    }
+
+    calls.push({
+      call_id:
+        typeof entry.id === "string" && entry.id.length > 0
+          ? entry.id
+          : `call_${callIndex}_${index}`,
+      tool_name: name,
+      arguments: args,
+    });
+  }
+  return calls;
+}
+
+/**
+ * OpenAI-compatible 双档模型适配器。
+ *
+ * 按 `ExecutionBudget.model_tier` 在 `fastModel` / `mainModel` 之间自动选档，
+ * 使用原生 `fetch`，不引入重型 SDK；所有错误转换为 `LlmGatewayError`。
+ */
+export class OpenAiCompatibleGateway implements LlmGateway {
+  private readonly config: OpenAiCompatibleConfig;
+  private readonly endpoint: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(config: OpenAiCompatibleConfig) {
+    if (!config || typeof config !== "object") {
+      throw new LlmGatewayError("CONFIG_ERROR", "缺少 OpenAI-compatible 配置");
+    }
+    if (typeof config.fastModel !== "string" || config.fastModel.length === 0) {
+      throw new LlmGatewayError("CONFIG_ERROR", "缺少 fastModel");
+    }
+    if (typeof config.mainModel !== "string" || config.mainModel.length === 0) {
+      throw new LlmGatewayError("CONFIG_ERROR", "缺少 mainModel");
+    }
+    const fetchImpl = config.fetch_impl ?? globalThis.fetch;
+    if (typeof fetchImpl !== "function") {
+      throw new LlmGatewayError("CONFIG_ERROR", "当前 Node.js 运行时不支持原生 fetch");
+    }
+    this.config = config;
+    this.endpoint = resolveChatCompletionsUrl(config.baseUrl);
+    this.fetchImpl = fetchImpl;
+  }
+
+  async generate(
+    envelope: PromptEnvelope,
+    budget: ExecutionBudget,
+    options: GatewayRequestOptions = {},
+  ): Promise<GatewayResponse> {
+    const estimate = assertBudget(envelope, budget, options);
+    const model = budget.model_tier === "main" ? this.config.mainModel : this.config.fastModel;
+    if (typeof model !== "string" || model.length === 0) {
+      throw new LlmGatewayError("CONFIG_ERROR", `未配置 ${budget.model_tier} 档模型`);
+    }
+
+    const messages = assemblePromptMessages(envelope);
+    const requestBody: Record<string, unknown> = {
+      model,
+      messages: [
+        ...(messages.system.length > 0
+          ? [{ role: "system", content: messages.system }]
+          : []),
+        { role: "user", content: messages.user.length > 0 ? messages.user : "（空输入）" },
+      ],
+      max_tokens: budget.max_output_tokens,
+      stream: false,
+    };
+    const temperature = options.temperature ?? this.config.temperature;
+    if (typeof temperature === "number" && Number.isFinite(temperature)) {
+      requestBody.temperature = temperature;
+    }
+    if (Array.isArray(options.tools) && options.tools.length > 0) {
+      requestBody.tools = options.tools.map((tool) => ({
+        type: "function",
+        function: {
+          name: tool.name,
+          description: tool.description ?? "",
+          parameters: tool.parameters ?? { type: "object", properties: {} },
+        },
+      }));
+      requestBody.tool_choice = options.tool_choice ?? "auto";
+    }
+
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+    };
+    if (typeof this.config.apiKey === "string" && this.config.apiKey.length > 0) {
+      headers.authorization = `Bearer ${this.config.apiKey}`;
+    }
+    if (typeof this.config.organization === "string" && this.config.organization.length > 0) {
+      headers["openai-organization"] = this.config.organization;
+    }
+    if (this.config.extra_headers) {
+      for (const [key, value] of Object.entries(this.config.extra_headers)) {
+        if (typeof value === "string") headers[key] = value;
+      }
+    }
+
+    const budgetTimeout = Math.max(1, Math.floor(budget.timeout_ms));
+    const configuredTimeout =
+      typeof this.config.timeout_ms === "number" && this.config.timeout_ms > 0
+        ? Math.floor(this.config.timeout_ms)
+        : budgetTimeout;
+    const timeoutMs = Math.max(1, Math.min(budgetTimeout, configuredTimeout));
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let abortedExternally = false;
+    let rejectTimeout: ((reason?: unknown) => void) | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      rejectTimeout = reject;
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      rejectTimeout?.(
+        new LlmGatewayError(
+          "TIMEOUT",
+          `模型请求超时（>${timeoutMs}ms，档位 ${budget.model_tier}）`,
+        ),
+      );
+    }, timeoutMs);
+    const onExternalAbort = () => {
+      abortedExternally = true;
+      controller.abort();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        clearTimeout(timer);
+        throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消");
+      }
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const startedAt = Date.now();
+    try {
+      let response: Response;
+      try {
+        response = await Promise.race([
+          this.fetchImpl(this.endpoint, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(requestBody),
+            signal: controller.signal,
+          }),
+          timeoutPromise,
+        ]);
+      } catch (cause) {
+        if (cause instanceof LlmGatewayError) throw cause;
+        if (timedOut) {
+          throw new LlmGatewayError(
+            "TIMEOUT",
+            `模型请求超时（>${timeoutMs}ms，档位 ${budget.model_tier}）`,
+            { cause },
+          );
+        }
+        if (abortedExternally) {
+          throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", { cause });
+        }
+        throw new LlmGatewayError("UPSTREAM_ERROR", "无法连接模型服务", { cause });
+      }
+
+      const latencyMs = Date.now() - startedAt;
+      let data: unknown;
+      try {
+        data = await response.json();
+      } catch (cause) {
+        throw new LlmGatewayError("INVALID_RESPONSE", "模型服务返回了非 JSON 响应", {
+          status: response.status,
+          cause,
+        });
+      }
+      if (!isRecord(data)) {
+        throw new LlmGatewayError("INVALID_RESPONSE", "模型服务响应不是 JSON 对象", {
+          status: response.status,
+        });
+      }
+
+      if (!response.ok) {
+        const errorBody: Record<string, unknown> = isRecord(data.error) ? data.error : {};
+        const upstreamMessage =
+          typeof errorBody.message === "string"
+            ? sanitizeErrorMessage(errorBody.message)
+            : `模型服务请求失败（HTTP ${response.status}）`;
+        throw new LlmGatewayError("UPSTREAM_ERROR", upstreamMessage, {
+          status: response.status,
+        });
+      }
+
+      const choices = Array.isArray(data.choices) ? data.choices : [];
+      const firstChoice: Record<string, unknown> = isRecord(choices[0]) ? choices[0] : {};
+      const message: Record<string, unknown> = isRecord(firstChoice.message)
+        ? firstChoice.message
+        : {};
+      const text = extractMessageText(message.content);
+      const toolCalls = parseToolCalls(message.tool_calls, Date.now());
+      if (text.length === 0 && toolCalls.length === 0) {
+        throw new LlmGatewayError("INVALID_RESPONSE", "模型响应既没有正文也没有工具调用", {
+          status: response.status,
+        });
+      }
+
+      const usageBody: Record<string, unknown> = isRecord(data.usage) ? data.usage : {};
+      const promptDetails: Record<string, unknown> = isRecord(usageBody.prompt_tokens_details)
+        ? usageBody.prompt_tokens_details
+        : {};
+      let cachedTokens = nonNegativeInteger(promptDetails.cached_tokens);
+      if (cachedTokens === 0) {
+        cachedTokens = nonNegativeInteger(usageBody.cache_read_input_tokens);
+      }
+      const inputTokens = nonNegativeInteger(usageBody.prompt_tokens, estimate.input_tokens);
+      const outputTokens = nonNegativeInteger(
+        usageBody.completion_tokens,
+        estimateTokens(text + (toolCalls.length > 0 ? JSON.stringify(toolCalls) : "")),
+      );
+
+      if (inputTokens > budget.max_input_tokens) {
+        throw new LlmGatewayError(
+          "INPUT_BUDGET_EXCEEDED",
+          `模型报告输入 ${inputTokens} tokens，超过上限 ${budget.max_input_tokens}`,
+          { status: response.status },
+        );
+      }
+      if (outputTokens > budget.max_output_tokens) {
+        throw new LlmGatewayError(
+          "OUTPUT_BUDGET_EXCEEDED",
+          `模型报告输出 ${outputTokens} tokens，超过上限 ${budget.max_output_tokens}`,
+          { status: response.status },
+        );
+      }
+
+      return {
+        text,
+        usage: {
+          model_calls: 1,
+          model_tier: budget.model_tier,
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          cached_tokens: cachedTokens,
+          latency_ms: latencyMs,
+        },
+        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      };
+    } finally {
+      clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  }
+}
+
+export function createOpenAiCompatibleGateway(
+  config: OpenAiCompatibleConfig,
+): OpenAiCompatibleGateway {
+  return new OpenAiCompatibleGateway(config);
 }

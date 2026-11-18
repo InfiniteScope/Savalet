@@ -1,0 +1,427 @@
+import { randomUUID } from "node:crypto";
+import { IPC_PROTOCOL_VERSION } from "./types.ts";
+import type {
+  CatalogListParams,
+  CatalogListResult,
+  ChangesRecentParams,
+  ChangesRecentResult,
+  HealthResult,
+  IndexSearchParams,
+  IndexSearchResult,
+  IndexSliceParams,
+  IndexSliceResult,
+  PolicyReasonCode,
+  SavaletdClient,
+  SecurityCheckPathParams,
+  SecurityCheckPathResult,
+  WorkspaceScanParams,
+  WorkspaceScanResult,
+} from "./types.ts";
+
+/**
+ * 本地 IPC 客户端错误。
+ *
+ * `code` 保留 savaletd 返回的业务错误码；`reason_code` 与 `PolicyReasonCode` 对齐，
+ * 便于控制面直接映射权限拒绝原因，而不需要解析自然语言错误消息。
+ */
+export class IpcClientError extends Error {
+  readonly code: string;
+  readonly reason_code: PolicyReasonCode | undefined;
+  readonly http_status: number | undefined;
+
+  constructor(
+    code: string,
+    message: string,
+    options: {
+      reason_code?: PolicyReasonCode;
+      http_status?: number;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(message);
+    this.name = "IpcClientError";
+    this.code = code;
+    this.reason_code = options.reason_code;
+    this.http_status = options.http_status;
+    if (options.cause !== undefined) {
+      this.cause = options.cause;
+    }
+  }
+}
+
+export interface HttpSavaletdClientOptions {
+  /** 单次 IPC 请求超时，默认 10 秒。 */
+  timeout_ms?: number;
+  /** 便于离线测试注入；默认使用 Node.js 原生 `fetch`。 */
+  fetch_impl?: typeof fetch;
+  /** 默认只允许本机回环地址，避免把私人数据误发到远端。 */
+  allow_non_loopback?: boolean;
+}
+
+const POLICY_REASON_CODES: ReadonlySet<string> = new Set([
+  "ALLOWED",
+  "AUTH_REQUIRED",
+  "SCOPE_FORBIDDEN",
+  "ACTION_FORBIDDEN",
+  "PATH_FORBIDDEN",
+  "RATE_LIMITED",
+  "APPROVAL_REQUIRED",
+  "POLICY_ERROR",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asPolicyReasonCode(value: unknown): PolicyReasonCode | undefined {
+  return typeof value === "string" && POLICY_REASON_CODES.has(value)
+    ? (value as PolicyReasonCode)
+    : undefined;
+}
+
+function reasonCodeForHttpStatus(status: number): PolicyReasonCode | undefined {
+  if (status === 401) return "AUTH_REQUIRED";
+  if (status === 403) return "ACTION_FORBIDDEN";
+  if (status === 429) return "RATE_LIMITED";
+  return undefined;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    /^127\./.test(host)
+  );
+}
+
+function normalizeBaseUrl(baseUrl: string): URL {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new IpcClientError("INVALID_BASE_URL", `savaletd IPC 地址不是合法 URL：${baseUrl}`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new IpcClientError(
+      "INVALID_BASE_URL",
+      `savaletd IPC 仅支持 http/https，收到：${url.protocol}`,
+    );
+  }
+  url.hash = "";
+  return url;
+}
+
+function filterByVisibleScopes<T extends { visibility: string }>(
+  items: readonly T[],
+  visibleScopes: readonly string[],
+): T[] {
+  const allowed = new Set(visibleScopes);
+  return items.filter((item) => allowed.has(item.visibility));
+}
+
+function normalizeVisibleScopes(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((scope): scope is string => typeof scope === "string")
+    : [];
+}
+
+/** 本地提前拒绝明显非法路径；最终判定仍以 Rust `savalet-security` 为准。 */
+function isForbiddenRelPath(relPath: unknown): boolean {
+  if (typeof relPath !== "string" || relPath.length === 0) return true;
+  if (/[\u0000-\u001f\u007f]/.test(relPath)) return true;
+  let decoded = relPath;
+  try {
+    decoded = decodeURIComponent(relPath);
+  } catch {
+    return true;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(decoded)) return true;
+  const normalized = decoded.replace(/\\/g, "/");
+  if (
+    normalized.startsWith("/") ||
+    normalized.startsWith("//") ||
+    /^[A-Za-z]:\//.test(normalized)
+  ) {
+    return true;
+  }
+  const segments = normalized.split("/").filter((segment) => segment.length > 0);
+  if (segments.length === 0 || segments.includes("..")) return true;
+  for (const segment of segments) {
+    if (segment.includes(":")) return true;
+    const lower = segment.toLowerCase();
+    if (
+      lower === ".env" ||
+      lower.startsWith(".env.") ||
+      lower === ".git" ||
+      lower === ".savalet" ||
+      lower === ".ssh" ||
+      lower === ".aws" ||
+      lower === ".kube" ||
+      lower === ".gnupg" ||
+      lower === "credentials.json" ||
+      lower.startsWith("secrets.") ||
+      lower.startsWith("id_rsa") ||
+      lower.startsWith("id_ed25519") ||
+      /\.(pem|key|p12|pfx|sqlite|sqlite3)$/.test(lower)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface IpcResponseEnvelope {
+  protocol_version?: unknown;
+  request_id?: unknown;
+  ok?: unknown;
+  result?: unknown;
+  error?: unknown;
+}
+
+/**
+ * 创建真实 `savaletd` 本地 IPC v1 HTTP 客户端。
+ *
+ * 传输格式与 `crates/savalet-protocol` 保持一致：
+ * 请求 `{ protocol_version, request_id, method, params }`，
+ * 响应 `{ protocol_version, request_id, ok, result, error }`。
+ *
+ * 客户端会再次按 `visible_scopes` 过滤读检索结果，作为对 Rust 数据面的纵深防御；
+ * 它与 `createMockSavaletdClient` 保持相同的 `SavaletdClient` 接口语义。
+ */
+export function createHttpSavaletdClient(
+  baseUrl: string,
+  options: HttpSavaletdClientOptions = {},
+): SavaletdClient {
+  const endpoint = normalizeBaseUrl(baseUrl);
+  if (!options.allow_non_loopback && !isLoopbackHost(endpoint.hostname)) {
+    throw new IpcClientError(
+      "INVALID_BASE_URL",
+      `savaletd IPC 默认只允许本机回环地址，收到：${endpoint.hostname}`,
+    );
+  }
+
+  const timeoutMs =
+    typeof options.timeout_ms === "number" && Number.isFinite(options.timeout_ms) && options.timeout_ms > 0
+      ? options.timeout_ms
+      : 10_000;
+  const fetchImpl = options.fetch_impl ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    throw new IpcClientError("IPC_HTTP_ERROR", "当前 Node.js 运行时不支持原生 fetch");
+  }
+
+  const href = endpoint.toString().replace(/\/+$/, "");
+
+  async function request<T>(method: string, params: unknown): Promise<T> {
+    const requestId = `req_${randomUUID()}`;
+    const controller = new AbortController();
+    let timedOut = false;
+    let rejectTimeout: ((reason?: unknown) => void) | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      rejectTimeout = reject;
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      rejectTimeout?.(
+        new IpcClientError(
+          "IPC_TIMEOUT",
+          `savaletd IPC 请求超时（>${timeoutMs}ms）：${method}`,
+        ),
+      );
+    }, timeoutMs);
+
+    try {
+      const response = await Promise.race([
+        fetchImpl(href, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: requestId,
+            method,
+            params,
+          }),
+          signal: controller.signal,
+        }),
+        timeoutPromise,
+      ]);
+
+      const rawText = await response.text();
+      let payload: unknown = null;
+      if (rawText.length > 0) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch (cause) {
+          if (!response.ok) {
+            throw new IpcClientError(
+              "IPC_HTTP_ERROR",
+              `savaletd IPC 返回非 JSON 错误响应（HTTP ${response.status}）`,
+              {
+                http_status: response.status,
+                reason_code: reasonCodeForHttpStatus(response.status),
+                cause,
+              },
+            );
+          }
+          throw new IpcClientError("IPC_PROTOCOL_ERROR", "savaletd IPC 返回了非 JSON 响应", {
+            http_status: response.status,
+            cause,
+          });
+        }
+      }
+
+      if (!isRecord(payload)) {
+        if (!response.ok) {
+          throw new IpcClientError("IPC_HTTP_ERROR", `savaletd IPC 请求失败（HTTP ${response.status}）`, {
+            http_status: response.status,
+            reason_code: reasonCodeForHttpStatus(response.status),
+          });
+        }
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "savaletd IPC 响应缺少 JSON 信封");
+      }
+
+      const envelope = payload as IpcResponseEnvelope;
+      const looksLikeEnvelope = "protocol_version" in envelope || "ok" in envelope;
+      if (!looksLikeEnvelope) {
+        if (!response.ok) {
+          throw new IpcClientError("IPC_HTTP_ERROR", `savaletd IPC 请求失败（HTTP ${response.status}）`, {
+            http_status: response.status,
+            reason_code: reasonCodeForHttpStatus(response.status),
+          });
+        }
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "savaletd IPC 响应不是 v1 信封");
+      }
+
+      if (envelope.protocol_version !== IPC_PROTOCOL_VERSION) {
+        throw new IpcClientError(
+          "IPC_PROTOCOL_ERROR",
+          `savaletd IPC 协议版本不匹配：期望 ${IPC_PROTOCOL_VERSION}，收到 ${String(envelope.protocol_version)}`,
+          { http_status: response.status },
+        );
+      }
+      if (envelope.request_id !== requestId) {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "savaletd IPC 响应 request_id 与请求不一致", {
+          http_status: response.status,
+        });
+      }
+      if (typeof envelope.ok !== "boolean") {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "savaletd IPC 响应缺少 ok 字段", {
+          http_status: response.status,
+        });
+      }
+
+      if (!envelope.ok || envelope.error != null) {
+        const errorBody = isRecord(envelope.error) ? envelope.error : {};
+        const errorCode =
+          typeof errorBody.code === "string" && errorBody.code.length > 0
+            ? errorBody.code
+            : response.ok
+              ? "IPC_ERROR"
+              : "IPC_HTTP_ERROR";
+        const errorMessage =
+          typeof errorBody.message === "string" && errorBody.message.length > 0
+            ? errorBody.message
+            : `savaletd IPC 调用失败：${method}（HTTP ${response.status}）`;
+        throw new IpcClientError(
+          errorCode,
+          errorMessage.slice(0, 500),
+          {
+            reason_code:
+              asPolicyReasonCode(errorBody.reason_code) ?? reasonCodeForHttpStatus(response.status),
+            http_status: response.status,
+          },
+        );
+      }
+
+      if (envelope.result === undefined || envelope.result === null) {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", `savaletd IPC 成功响应缺少 result：${method}`, {
+          http_status: response.status,
+        });
+      }
+      return envelope.result as T;
+    } catch (cause) {
+      if (cause instanceof IpcClientError) throw cause;
+      if (timedOut) {
+        throw new IpcClientError(
+          "IPC_TIMEOUT",
+          `savaletd IPC 请求超时（>${timeoutMs}ms）：${method}`,
+          { cause },
+        );
+      }
+      throw new IpcClientError("IPC_NETWORK_ERROR", `无法连接 savaletd IPC：${method}`, { cause });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    async health(): Promise<HealthResult> {
+      return request<HealthResult>("system.health", {});
+    },
+
+    async scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult> {
+      return request<WorkspaceScanResult>("workspace.scan", params);
+    },
+
+    async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {
+      const result = await request<CatalogListResult>("catalog.list", params);
+      const files = Array.isArray(result.files) ? result.files : [];
+      const scopes = normalizeVisibleScopes(params.visible_scopes);
+      const filtered = filterByVisibleScopes(files, scopes);
+      const total =
+        filtered.length === files.length
+          ? typeof result.total === "number"
+            ? result.total
+            : filtered.length
+          : filtered.length;
+      return { files: filtered, total };
+    },
+
+    async recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult> {
+      const result = await request<ChangesRecentResult>("changes.recent", params);
+      const changes = Array.isArray(result.changes) ? result.changes : [];
+      return {
+        changes: filterByVisibleScopes(changes, normalizeVisibleScopes(params.visible_scopes)),
+        pending_count: typeof result.pending_count === "number" ? result.pending_count : 0,
+      };
+    },
+
+    async searchIndex(params: IndexSearchParams): Promise<IndexSearchResult> {
+      const result = await request<IndexSearchResult>("index.search", params);
+      const hits = Array.isArray(result.hits) ? result.hits : [];
+      return { hits: filterByVisibleScopes(hits, normalizeVisibleScopes(params.visible_scopes)) };
+    },
+
+    async sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult> {
+      const result = await request<IndexSliceResult>("index.slice", params);
+      if (!isRecord(result) || !isRecord(result.evidence)) {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "index.slice 响应缺少 evidence");
+      }
+      if (!normalizeVisibleScopes(params.visible_scopes).includes(String(result.evidence.visibility))) {
+        throw new IpcClientError(
+          "SCOPE_FORBIDDEN",
+          `证据不属于当前可见范围：${params.doc_id}`,
+          { reason_code: "SCOPE_FORBIDDEN" },
+        );
+      }
+      return result;
+    },
+
+    async checkPath(params: SecurityCheckPathParams): Promise<SecurityCheckPathResult> {
+      // 本地快速拒绝，减少把明显非法目标发送到数据面的机会；最终判定仍以 Rust 为准。
+      if (normalizeVisibleScopes(params.visible_scopes).length === 0) {
+        return { allowed: false, reason_code: "SCOPE_FORBIDDEN" };
+      }
+      if (isForbiddenRelPath(params.rel_path)) {
+        return { allowed: false, reason_code: "PATH_FORBIDDEN" };
+      }
+      return request<SecurityCheckPathResult>("security.check_path", params);
+    },
+  };
+}

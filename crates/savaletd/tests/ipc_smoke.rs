@@ -1,0 +1,521 @@
+//! IPC v1 端到端冒烟测试：真实启动 `savaletd`，通过本地 HTTP 调用 7 个方法。
+//!
+//! 不使用额外 HTTP 客户端依赖：直接写标准库 TCP 请求，避免测试环境再引入
+//! 一套网络栈。测试覆盖：健康检查、扫描、清单、双时态变更、检索、切片、
+//! 路径校验，以及公开范围对私有内容的隔离。
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let unique = format!(
+            "savaletd-ipc-{tag}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn write(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+fn yaml_path(path: &Path) -> String {
+    format!("\"{}\"", path.display().to_string().replace('\\', "/"))
+}
+
+fn http_post(endpoint: &str, body: &str) -> Value {
+    http_post_path(endpoint, "/ipc/v1", body)
+}
+
+fn http_post_path(endpoint: &str, path: &str, body: &str) -> Value {
+    let mut stream = TcpStream::connect(endpoint).expect("连接 savaletd 失败");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8(response).expect("HTTP 响应不是 UTF-8");
+
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .expect("HTTP 响应缺少头部分隔符");
+    assert!(
+        headers.starts_with("HTTP/1.1 200"),
+        "非 200 响应: {headers}"
+    );
+    serde_json::from_str(body).expect("响应不是合法 JSON")
+}
+
+fn call(endpoint: &str, method: &str, params: Value) -> Value {
+    static REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+    let request_id = format!(
+        "req_{}_{}",
+        method.replace('.', "_"),
+        REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let body = json!({
+        "protocol_version": "v1",
+        "request_id": request_id,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+
+    http_post(endpoint, &body)
+}
+
+fn ok_result(response: &Value) -> &Value {
+    assert_eq!(
+        response["ok"], true,
+        "IPC 调用失败: {}",
+        response["error"]
+    );
+    &response["result"]
+}
+
+#[test]
+fn ipc_smoke_covers_contract_methods_and_scope_isolation() {
+    let temp = TempDir::new("smoke");
+    let public_root = temp.path.join("public");
+    let private_root = temp.path.join("private");
+    let data_root = temp.path.join("data");
+
+    let article = public_root.join("content/tarjan.md");
+    write(
+        &article,
+        "---\ntitle: Tarjan\ndate: 2026-10-12\nupdated: 2026-10-30T08:00:00+08:00\n---\n\
+         # Tarjan 算法\n\n\
+         Tarjan 算法用于求有向图的强连通分量。\n\
+         它通过一次 DFS 维护 dfn 与 low 数组。\n\
+         当 low[v] == dfn[u] 时弹出栈顶形成分量。\n\
+         本段包含英文 Tarjan strongly connected components。\n\
+         第六行用于切片测试。\n\
+         第七行。\n\
+         第八行结束。\n",
+    );
+    write(
+        &private_root.join("notes/secret.md"),
+        "# 私有笔记\n这是只属于主人的秘密内容，公开访客绝不能检索到。\n",
+    );
+    // 敏感文件不应被收录；security.check_path 必须拒绝。
+    write(&public_root.join(".env"), "SECRET=1\n");
+
+    let config_path = temp.path.join("savalet.yaml");
+    let config = format!(
+        r#"ipc:
+  transport: loopback_http
+  endpoint: http://127.0.0.1:0
+storage:
+  sqlite_path: {sqlite}
+workspaces:
+  - id: ws_public
+    path: {public}
+    visibility: blog-public
+    default_depth: deep-index
+    allow_owner_write: false
+  - id: ws_private
+    path: {private}
+    visibility: owner-private
+    default_depth: deep-index
+    allow_owner_write: true
+embedding:
+  provider: hashing
+  dimensions: 128
+watcher:
+  enabled: false
+  reconcile_interval_secs: 0
+"#,
+        sqlite = yaml_path(&data_root.join("savalet.sqlite")),
+        public = yaml_path(&public_root),
+        private = yaml_path(&private_root),
+    );
+    write(&config_path, &config);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_savaletd"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--no-watch")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动 savaletd 失败");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut endpoint = None;
+
+    for _ in 0..80 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("savaletd listening on ") {
+            let address = rest
+                .strip_prefix("http://")
+                .and_then(|value| value.strip_suffix("/ipc/v1"))
+                .expect("监听地址格式异常");
+            endpoint = Some(address.to_string());
+            break;
+        }
+    }
+
+    let Some(endpoint) = endpoint else {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        let _ = child.kill();
+        panic!("savaletd 未输出监听地址。stderr:\n{stderr}");
+    };
+    let _guard = ChildGuard(child);
+
+    // 1. system.health
+    let health = call(&endpoint, "system.health", json!({}));
+    let health = ok_result(&health);
+    assert_eq!(health["workspaces_ready"], 2);
+    assert_eq!(health["index_queue_depth"], 0);
+    assert!(health["version"].as_str().unwrap().contains("0.1.0"));
+
+    // 2. workspace.scan（启动时已扫描，增量应为 0 变更）
+    let scan = call(
+        &endpoint,
+        "workspace.scan",
+        json!({"workspace_id": "ws_public", "mode": "incremental"}),
+    );
+    let scan = ok_result(&scan);
+    assert!(scan["scanned_files"].as_u64().unwrap() >= 1);
+    assert_eq!(scan["changes_count"], 0);
+    assert_eq!(scan["dirty_dirs"], json!([]));
+
+    // 全量对账入口：内容未变时不应产生变更记录。
+    let full_scan = call(
+        &endpoint,
+        "workspace.scan",
+        json!({"workspace_id": "ws_public", "mode": "full"}),
+    );
+    assert_eq!(ok_result(&full_scan)["changes_count"], 0);
+
+    // 3. catalog.list：公开范围只能看到公开文件
+    let catalog = call(
+        &endpoint,
+        "catalog.list",
+        json!({"visible_scopes": ["blog-public"], "limit": 10, "offset": 0}),
+    );
+    let catalog = ok_result(&catalog);
+    assert_eq!(catalog["total"], 1);
+    assert_eq!(catalog["files"][0]["rel_path"], "content/tarjan.md");
+    assert_eq!(catalog["files"][0]["visibility"], "blog-public");
+    assert_eq!(catalog["files"][0]["index_state"], "indexed");
+
+    // 4. changes.recent：双时态字段
+    let changes = call(
+        &endpoint,
+        "changes.recent",
+        json!({"visible_scopes": ["blog-public"], "limit": 10}),
+    );
+    let changes = ok_result(&changes);
+    assert_eq!(changes["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(changes["changes"][0]["change_type"], "added");
+    assert_eq!(
+        changes["changes"][0]["source_time"],
+        "2026-10-30T00:00:00Z"
+    );
+    assert!(changes["changes"][0]["detected_at"]
+        .as_str()
+        .unwrap()
+        .ends_with('Z'));
+    assert_eq!(changes["pending_count"], 0);
+
+    // 5. index.search：公开范围可检索，私有内容不可见
+    let search = call(
+        &endpoint,
+        "index.search",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "query": "Tarjan",
+            "mode": "hybrid",
+            "top_k": 5
+        }),
+    );
+    let search = ok_result(&search);
+    let hits = search["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|hit| hit["visibility"] == "blog-public"));
+    let public_doc_id = hits[0]["doc_id"].as_str().unwrap().to_string();
+    assert!(hits[0]["evidence_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("ev_"));
+    assert_eq!(hits[0]["locator"]["path"], "content/tarjan.md");
+
+    let hidden = call(
+        &endpoint,
+        "index.search",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "query": "秘密",
+            "mode": "lexical",
+            "top_k": 5
+        }),
+    );
+    assert_eq!(ok_result(&hidden)["hits"], json!([]));
+
+    let private_hits = call(
+        &endpoint,
+        "index.search",
+        json!({
+            "visible_scopes": ["owner-private"],
+            "query": "秘密",
+            "mode": "lexical",
+            "top_k": 5
+        }),
+    );
+    let private_hits = ok_result(&private_hits);
+    let private_hits = private_hits["hits"].as_array().unwrap();
+    assert!(!private_hits.is_empty());
+    let private_doc_id = private_hits[0]["doc_id"].as_str().unwrap().to_string();
+
+    // 6. index.slice：精确行段与续读游标
+    let slice = call(
+        &endpoint,
+        "index.slice",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "doc_id": public_doc_id,
+            "start_line": 9,
+            "end_line": 11
+        }),
+    );
+    let slice = ok_result(&slice);
+    assert_eq!(slice["evidence"]["locator"]["start_line"], 9);
+    assert_eq!(slice["evidence"]["locator"]["end_line"], 11);
+    assert_eq!(slice["next_cursor"], "line:12");
+    assert_eq!(slice["truncated"], false);
+    assert!(slice["evidence"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("strongly connected components"));
+
+    // 私有文档在公开范围下必须被拒绝，且不泄露路径。
+    let denied_slice = call(
+        &endpoint,
+        "index.slice",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "doc_id": private_doc_id,
+            "start_line": 1,
+            "end_line": 2
+        }),
+    );
+    assert_eq!(denied_slice["ok"], false);
+    assert_eq!(denied_slice["error"]["reason_code"], "SCOPE_FORBIDDEN");
+
+    // 7. security.check_path：穿越、敏感文件、写入限制
+    let traversal = call(
+        &endpoint,
+        "security.check_path",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "workspace_id": "ws_public",
+            "rel_path": "../outside.md",
+            "op": "read"
+        }),
+    );
+    let traversal = ok_result(&traversal);
+    assert_eq!(traversal["allowed"], false);
+    assert_eq!(traversal["reason_code"], "PATH_FORBIDDEN");
+
+    let env = call(
+        &endpoint,
+        "security.check_path",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "workspace_id": "ws_public",
+            "rel_path": ".env",
+            "op": "read"
+        }),
+    );
+    assert_eq!(ok_result(&env)["reason_code"], "PATH_FORBIDDEN");
+
+    let normal = call(
+        &endpoint,
+        "security.check_path",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "workspace_id": "ws_public",
+            "rel_path": "content/tarjan.md",
+            "op": "read"
+        }),
+    );
+    assert_eq!(ok_result(&normal)["allowed"], true);
+
+    let public_write = call(
+        &endpoint,
+        "security.check_path",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "workspace_id": "ws_public",
+            "rel_path": "notes/new.md",
+            "op": "write_note"
+        }),
+    );
+    assert_eq!(ok_result(&public_write)["reason_code"], "PATH_FORBIDDEN");
+
+    let private_write = call(
+        &endpoint,
+        "security.check_path",
+        json!({
+            "visible_scopes": ["owner-private"],
+            "workspace_id": "ws_private",
+            "rel_path": "notes/new.md",
+            "op": "write_note"
+        }),
+    );
+    assert_eq!(ok_result(&private_write)["allowed"], true);
+
+    // 生命周期：修改 -> 重新扫描 -> 新关键词可检索；删除 -> 不再命中。
+    write(
+        &article,
+        "---\ntitle: Tarjan\ndate: 2026-10-12\nupdated: 2026-11-02T00:00:00+08:00\n---\n\
+         # Tarjan 算法\n\n\
+         Tarjan 算法用于求有向图的强连通分量。\n\
+         新增关键词 zetauniquetoken 用于验证增量索引。\n\
+         当 low[v] == dfn[u] 时弹出栈顶形成分量。\n",
+    );
+    let rescan = call(
+        &endpoint,
+        "workspace.scan",
+        json!({"workspace_id": "ws_public", "mode": "incremental"}),
+    );
+    assert_eq!(ok_result(&rescan)["changes_count"], 1);
+
+    let modified_changes = call(
+        &endpoint,
+        "changes.recent",
+        json!({"visible_scopes": ["blog-public"], "limit": 10}),
+    );
+    let modified_changes = ok_result(&modified_changes);
+    assert_eq!(modified_changes["changes"][0]["change_type"], "modified");
+    assert_eq!(
+        modified_changes["changes"][0]["source_time"],
+        "2026-11-01T16:00:00Z"
+    );
+
+    let new_token = call(
+        &endpoint,
+        "index.search",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "query": "zetauniquetoken",
+            "mode": "lexical",
+            "top_k": 5
+        }),
+    );
+    assert!(!ok_result(&new_token)["hits"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    std::fs::remove_file(&article).unwrap();
+    let deleted_scan = call(
+        &endpoint,
+        "workspace.scan",
+        json!({"workspace_id": "ws_public", "mode": "incremental"}),
+    );
+    assert_eq!(ok_result(&deleted_scan)["changes_count"], 1);
+
+    let after_delete = call(
+        &endpoint,
+        "index.search",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "query": "Tarjan",
+            "mode": "lexical",
+            "top_k": 5
+        }),
+    );
+    assert_eq!(ok_result(&after_delete)["hits"], json!([]));
+
+    // 协议与错误分支
+    let bad_version = http_post(
+        &endpoint,
+        &json!({
+            "protocol_version": "v0",
+            "request_id": "req_bad",
+            "method": "system.health",
+            "params": {}
+        })
+        .to_string(),
+    );
+    assert_eq!(bad_version["ok"], false);
+    assert_eq!(bad_version["error"]["code"], "PROTOCOL_VERSION_MISMATCH");
+
+    let unknown = call(&endpoint, "system.unknown", json!({}));
+    assert_eq!(unknown["ok"], false);
+    assert_eq!(unknown["error"]["code"], "METHOD_NOT_FOUND");
+
+    // 兼容 packages/contracts 的 HTTP 客户端：它按 baseUrl 直接 POST 根路径。
+    let root_path_response = http_post_path(
+        &endpoint,
+        "/",
+        &json!({
+            "protocol_version": "v1",
+            "request_id": "req_root_path",
+            "method": "system.health",
+            "params": {}
+        })
+        .to_string(),
+    );
+    assert_eq!(root_path_response["ok"], true);
+    assert_eq!(root_path_response["request_id"], "req_root_path");
+}

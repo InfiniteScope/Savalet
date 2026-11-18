@@ -1,50 +1,734 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createMockSavaletdClient, type RequestContext } from "@savalet/contracts";
-import { handleRequest } from "./index.ts";
+import {
+  createMockSavaletdClient,
+  type ChangeRecord,
+  type CorpusProfile,
+  type Evidence,
+  type RequestContext,
+  type SavaletdClient,
+  type ToolResult,
+} from "@savalet/contracts";
+import { MockLlmGateway } from "@savalet/llm-gateway";
+import { SlidingWindowRateLimiter } from "@savalet/policy-core";
+import { ToolRuntime } from "@savalet/tool-runtime";
+import {
+  buildSearchQuery,
+  handleRequest,
+  parseModelAnswer,
+  reviewAnswer,
+  type WebEvidenceBatch,
+} from "./index.ts";
 
-test("DIRECT_QUERY bypasses LLM and filters changes by visible_scopes", async () => {
-  const ipc = createMockSavaletdClient({
-    changes: [
+const PUBLIC_EVIDENCE: Evidence = {
+  evidence_id: "ev_pub",
+  doc_id: "d_pub",
+  source_type: "article",
+  source_id: "post_tarjan",
+  title: "Tarjan 算法相关文章",
+  locator: {
+    workspace_id: "ws_blog",
+    path: "content/blog/tarjan.md",
+    start_line: 42,
+    end_line: 68,
+    url: "https://infinitescope.site/blog/tarjan",
+  },
+  text: "Tarjan 算法通过 dfn 与 low 数组求强连通分量。",
+  content_version: "blake3:pub",
+  visibility: "blog-public",
+  score: 0.9,
+};
+
+const PRIVATE_EVIDENCE: Evidence = {
+  evidence_id: "ev_priv",
+  doc_id: "d_priv",
+  source_type: "note",
+  source_id: "note_diary",
+  title: "私人日记",
+  locator: { workspace_id: "ws_notes", path: "private/diary.md", start_line: 1, end_line: 5 },
+  text: "这是只允许主人读取的私人日记。",
+  content_version: "blake3:priv",
+  visibility: "owner-private",
+};
+
+const WEB_EVIDENCE: Evidence = {
+  evidence_id: "ev_web",
+  doc_id: "d_web",
+  source_type: "web",
+  source_id: "web_blog",
+  title: "外部算法博客",
+  locator: { path: null, url: "https://example.com/blog/tarjan" },
+  text: "站外博客对 Tarjan 算法的介绍。",
+  content_version: "web:v1",
+  visibility: "external-untrusted",
+};
+
+function makeDataset(overrides: {
+  changes?: ChangeRecord[];
+  evidences?: Evidence[];
+} = {}) {
+  return createMockSavaletdClient({
+    files: [
       {
-        change_id: "chg_pub",
+        file_id: "fl_pub",
+        doc_id: "d_pub",
         workspace_id: "ws_blog",
-        file_id: "fl_1",
-        rel_path: "blog/tarjan.md",
-        change_type: "added",
-        old_hash: null,
-        new_hash: "blake3:111",
-        source_time: "2026-11-10T00:00:00Z",
-        detected_at: "2026-11-18T00:00:00Z",
+        rel_path: "content/blog/tarjan.md",
+        mime: "text/markdown",
+        size_bytes: 1200,
+        content_hash: "blake3:pub",
+        processing_depth: "deep-index",
         visibility: "blog-public",
+        index_state: "indexed",
+        source_updated_at: "2026-10-01T00:00:00Z",
+        indexed_at: "2026-11-18T00:00:00Z",
+        error_message: null,
       },
       {
-        change_id: "chg_priv",
+        file_id: "fl_priv",
+        doc_id: "d_priv",
         workspace_id: "ws_notes",
-        file_id: "fl_2",
         rel_path: "private/diary.md",
-        change_type: "added",
-        old_hash: null,
-        new_hash: "blake3:222",
-        source_time: "2026-11-18T00:00:00Z",
-        detected_at: "2026-11-18T00:00:00Z",
+        mime: "text/markdown",
+        size_bytes: 300,
+        content_hash: "blake3:priv",
+        processing_depth: "deep-index",
         visibility: "owner-private",
+        index_state: "indexed",
+        source_updated_at: "2026-11-18T00:00:00Z",
+        indexed_at: "2026-11-18T00:00:00Z",
+        error_message: null,
+      },
+    ],
+    changes:
+      overrides.changes ??
+      [
+        {
+          change_id: "chg_pub",
+          workspace_id: "ws_blog",
+          file_id: "fl_pub",
+          rel_path: "content/blog/tarjan.md",
+          change_type: "modified",
+          old_hash: "blake3:old",
+          new_hash: "blake3:pub",
+          source_time: "2026-10-01T00:00:00Z",
+          detected_at: "2026-11-18T00:00:00Z",
+          visibility: "blog-public",
+        },
+        {
+          change_id: "chg_priv",
+          workspace_id: "ws_notes",
+          file_id: "fl_priv",
+          rel_path: "private/diary.md",
+          change_type: "modified",
+          old_hash: "blake3:old",
+          new_hash: "blake3:priv",
+          source_time: "2026-11-18T00:00:00Z",
+          detected_at: "2026-11-18T00:00:00Z",
+          visibility: "owner-private",
+        },
+      ],
+    evidences: overrides.evidences ?? [PUBLIC_EVIDENCE, PRIVATE_EVIDENCE],
+  });
+}
+
+/** 让 mock 检索固定返回 tarjan 命中，专注测试编排层而不是 mock 的关键词匹配。 */
+function withFixedSearch(ipc: SavaletdClient): SavaletdClient {
+  return {
+    ...ipc,
+    async searchIndex(params) {
+      return ipc.searchIndex({ ...params, query: "tarjan" });
+    },
+  };
+}
+
+function guestCtx(message: string): RequestContext {
+  return {
+    request_id: "req_o1",
+    session_id: "ses_o1",
+    message,
+    received_at: "2026-11-18T10:00:00Z",
+    viewer: { role: "guest", user_id: "anon", visible_scopes: ["blog-public"] },
+    location: { kind: "web", page_url: "https://infinitescope.site/blog/tarjan" },
+  };
+}
+
+function ownerCtx(message: string): RequestContext {
+  return {
+    request_id: "req_o2",
+    session_id: "ses_o2",
+    message,
+    received_at: "2026-11-18T10:00:00Z",
+    viewer: {
+      role: "owner",
+      user_id: "local_owner",
+      visible_scopes: ["blog-public", "ws:notes"],
+    },
+    location: { kind: "local", workspace_id: "ws_notes" },
+  };
+}
+
+test("DIRECT_QUERY bypasses LLM and filters changes by visible_scopes", async () => {
+  const llm = new MockLlmGateway({
+    handler: () => {
+      throw new Error("DIRECT_QUERY 不允许调用模型");
+    },
+  });
+
+  const answer = await handleRequest(guestCtx("最近更新了哪些文章？"), {
+    ipc: makeDataset(),
+    llm,
+  });
+
+  assert.equal(answer.route, "DIRECT_QUERY");
+  assert.equal(answer.usage.model_calls, 0);
+  assert.equal(answer.usage.model_tier, "none");
+  assert.equal(llm.callCount, 0);
+  assert.match(answer.text, /tarjan\.md/);
+  assert.doesNotMatch(answer.text, /diary\.md/);
+});
+
+test("DIRECT_QUERY count path uses catalog totals without model calls", async () => {
+  const llm = new MockLlmGateway({ replies: [{ text: "不应被调用" }] });
+  const answer = await handleRequest(guestCtx("一共有多少篇文章？"), {
+    ipc: makeDataset(),
+    llm,
+  });
+
+  assert.equal(answer.route, "DIRECT_QUERY");
+  assert.equal(answer.usage.model_calls, 0);
+  assert.equal(llm.callCount, 0);
+  assert.match(answer.text, /共有 1 个文件/);
+  assert.doesNotMatch(answer.text, /diary\.md/);
+});
+
+test("DIRECT_QUERY sorts by source_time and marks detected_at fallback", async () => {
+  const changes: ChangeRecord[] = [
+    {
+      change_id: "chg_old_source",
+      workspace_id: "ws_blog",
+      file_id: "fl_1",
+      rel_path: "content/blog/old-source.md",
+      change_type: "modified",
+      old_hash: null,
+      new_hash: "blake3:1",
+      source_time: "2026-01-01T00:00:00Z",
+      detected_at: "2026-11-18T00:00:00Z",
+      visibility: "blog-public",
+    },
+    {
+      change_id: "chg_new_source",
+      workspace_id: "ws_blog",
+      file_id: "fl_2",
+      rel_path: "content/blog/new-source.md",
+      change_type: "modified",
+      old_hash: null,
+      new_hash: "blake3:2",
+      source_time: "2026-10-01T00:00:00Z",
+      detected_at: "2026-01-01T00:00:00Z",
+      visibility: "blog-public",
+    },
+    {
+      change_id: "chg_no_source",
+      workspace_id: "ws_blog",
+      file_id: "fl_3",
+      rel_path: "content/blog/no-source.md",
+      change_type: "added",
+      old_hash: null,
+      new_hash: "blake3:3",
+      source_time: null,
+      detected_at: "2026-11-17T00:00:00Z",
+      visibility: "blog-public",
+    },
+  ];
+
+  const answer = await handleRequest(guestCtx("最近更新了哪些文章？"), {
+    ipc: makeDataset({ changes }),
+  });
+
+  assert.equal(answer.route, "DIRECT_QUERY");
+  assert.ok(answer.warnings.includes("SOURCE_TIME_FALLBACK_USED"));
+  assert.ok(answer.text.indexOf("new-source.md") < answer.text.indexOf("old-source.md"));
+  assert.match(answer.text, /detected_at/);
+});
+
+test("DIRECT_QUERY tag lookup uses deterministic lexical search with zero model calls", async () => {
+  const llm = new MockLlmGateway({
+    handler: () => {
+      throw new Error("DIRECT_QUERY 不允许调用模型");
+    },
+  });
+  const answer = await handleRequest(guestCtx("请给我标签为“算法”的文章列表。"), {
+    ipc: makeDataset(),
+    llm,
+  });
+
+  assert.equal(answer.route, "DIRECT_QUERY");
+  assert.equal(answer.usage.model_calls, 0);
+  assert.equal(llm.callCount, 0);
+  assert.match(answer.text, /tarjan\.md/);
+  assert.doesNotMatch(answer.text, /diary\.md/);
+  assert.ok(answer.warnings.includes("TAG_FILTER_USES_LEXICAL_SEARCH"));
+});
+
+test("DIRECT_QUERY filters a requested month using source_time", async () => {
+  const makeChange = (
+    id: string,
+    relPath: string,
+    sourceTime: string,
+  ): ChangeRecord => ({
+    change_id: id,
+    workspace_id: "ws_blog",
+    file_id: id,
+    rel_path: relPath,
+    change_type: "modified",
+    old_hash: null,
+    new_hash: `blake3:${id}`,
+    source_time: sourceTime,
+    detected_at: "2026-11-18T00:00:00Z",
+    visibility: "blog-public",
+  });
+  const changes = [
+    makeChange("c_oct", "content/blog/oct.md", "2026-10-29T11:53:27Z"),
+    makeChange("c_nov", "content/blog/nov.md", "2026-11-06T14:12:47Z"),
+    makeChange("c_aug", "content/blog/aug.md", "2026-08-29T12:04:07Z"),
+  ];
+
+  const answer = await handleRequest(guestCtx("2026 年 10 月更新了哪些文章？"), {
+    ipc: makeDataset({ changes }),
+  });
+
+  assert.equal(answer.route, "DIRECT_QUERY");
+  assert.equal(answer.usage.model_calls, 0);
+  assert.match(answer.text, /2026 年 10 月/);
+  assert.match(answer.text, /oct\.md/);
+  assert.doesNotMatch(answer.text, /nov\.md|aug\.md/);
+});
+
+test("LOCAL_RAG retrieves evidence, calls the model once and returns cited evidence", async () => {
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "Tarjan 使用 dfn 与 low 数组求强连通分量 [ev_pub]。",
+          evidence_ids: ["ev_pub"],
+        }),
       },
     ],
   });
 
-  const ctx: RequestContext = {
-    request_id: "req_o1",
-    session_id: "ses_o1",
-    message: "最近更新了哪些文章？",
-    received_at: "2026-11-18T10:00:00Z",
-    viewer: { role: "guest", user_id: "anon", visible_scopes: ["blog-public"] },
-    location: { kind: "web", page_url: "https://infinitescope.site/" },
-  };
+  const answer = await handleRequest(guestCtx("这篇文章讲了什么？"), {
+    ipc: withFixedSearch(makeDataset()),
+    llm,
+  });
 
-  const answer = await handleRequest(ctx, { ipc });
-  assert.equal(answer.route, "DIRECT_QUERY");
-  assert.equal(answer.usage.model_calls, 0);
-  assert.match(answer.text, /tarjan\.md/);
-  assert.doesNotMatch(answer.text, /diary\.md/);
+  assert.equal(answer.route, "LOCAL_RAG");
+  assert.equal(answer.usage.model_calls, 1);
+  assert.equal(answer.usage.model_tier, "fast");
+  assert.equal(llm.callCount, 1);
+  assert.deepEqual(answer.evidence_ids, ["ev_pub"]);
+  assert.match(answer.text, /Tarjan/);
+  assert.doesNotMatch(answer.text, /私人日记/);
+  assert.equal(answer.content_version, "blake3:pub");
+});
+
+test("orchestrator final review blocks hallucinated and out-of-scope evidence ids", async () => {
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "伪造引用 [ev_fake] 与越权引用 [ev_priv]。",
+          evidence_ids: ["ev_fake", "ev_priv"],
+        }),
+      },
+    ],
+  });
+
+  const answer = await handleRequest(guestCtx("这篇文章讲了什么？"), {
+    ipc: withFixedSearch(makeDataset()),
+    llm,
+  });
+
+  assert.equal(answer.route, "LOCAL_RAG");
+  assert.deepEqual(answer.evidence_ids, []);
+  assert.doesNotMatch(answer.text, /ev_fake|ev_priv/);
+  assert.match(answer.text, /unverified-evidence/);
+  assert.ok(answer.warnings.some((warning) => warning.startsWith("HALLUCINATED_EVIDENCE")));
+});
+
+test("reviewAnswer directly blocks out-of-scope evidence and allows web only on WEB_SEARCH", () => {
+  const blocked = reviewAnswer({
+    text: "越权 [ev_priv]",
+    route: "LOCAL_RAG",
+    claimed_evidence_ids: ["ev_priv"],
+    collected_evidence: [PRIVATE_EVIDENCE],
+    visible_scopes: ["blog-public"],
+  });
+  assert.deepEqual(blocked.evidence_ids, []);
+  assert.deepEqual(blocked.blocked_evidence_ids, ["ev_priv"]);
+  assert.ok(blocked.warnings.includes("EVIDENCE_SCOPE_FORBIDDEN:ev_priv"));
+  assert.doesNotMatch(blocked.text, /ev_priv/);
+
+  const webAllowed = reviewAnswer({
+    text: "参考站外资料 [ev_web]",
+    route: "WEB_SEARCH",
+    claimed_evidence_ids: ["ev_web"],
+    collected_evidence: [WEB_EVIDENCE],
+    visible_scopes: ["blog-public"],
+  });
+  assert.deepEqual(webAllowed.evidence_ids, ["ev_web"]);
+
+  const webBlocked = reviewAnswer({
+    text: "把站外资料当事实 [ev_web]",
+    route: "LOCAL_RAG",
+    claimed_evidence_ids: ["ev_web"],
+    collected_evidence: [WEB_EVIDENCE],
+    visible_scopes: ["blog-public"],
+  });
+  assert.deepEqual(webBlocked.evidence_ids, []);
+  assert.ok(webBlocked.warnings.includes("EVIDENCE_SCOPE_FORBIDDEN:ev_web"));
+
+  const mislabeledWeb = reviewAnswer({
+    text: "伪装成本地事实 [ev_web]",
+    route: "WEB_SEARCH",
+    claimed_evidence_ids: ["ev_web"],
+    collected_evidence: [{ ...WEB_EVIDENCE, visibility: "blog-public" }],
+    visible_scopes: ["blog-public"],
+  });
+  assert.deepEqual(mislabeledWeb.evidence_ids, []);
+
+  const pathRedacted = reviewAnswer({
+    text: "见 D:\\Laptop\\private\\notes.md [ev_pub]",
+    route: "LOCAL_RAG",
+    claimed_evidence_ids: ["ev_pub"],
+    collected_evidence: [PUBLIC_EVIDENCE],
+    visible_scopes: ["blog-public"],
+  });
+  assert.doesNotMatch(pathRedacted.text, /Laptop|private\\notes/);
+  assert.deepEqual(pathRedacted.evidence_ids, ["ev_pub"]);
+});
+
+test("AGENT_LOOP stops at max_steps with BUDGET_EXHAUSTED instead of looping forever", async () => {
+  const llm = new MockLlmGateway({
+    handler: ({ call_index }) => ({
+      tool_calls: [
+        {
+          call_id: `call_${call_index}`,
+          tool_name: "knowledge.search",
+          arguments: { query: "tarjan", top_k: 2 },
+        },
+      ],
+    }),
+  });
+
+  const answer = await handleRequest(
+    guestCtx("跨时间对比一下这些文章的变化"),
+    { ipc: makeDataset(), llm },
+  );
+
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.equal(llm.callCount, 4);
+  assert.equal(answer.usage.model_calls, 4);
+  assert.ok(answer.warnings.includes("BUDGET_EXHAUSTED"));
+  assert.match(answer.text, /预算上限/);
+  assert.ok(answer.evidence_ids.includes("ev_pub"));
+});
+
+test("AGENT_LOOP completes when the model stops requesting tools", async () => {
+  const llm = new MockLlmGateway({
+    handler: ({ call_index }) => {
+      if (call_index === 0) {
+        return {
+          tool_calls: [
+            {
+              call_id: "call_search",
+              tool_name: "knowledge.search",
+              arguments: { query: "tarjan", top_k: 2 },
+            },
+          ],
+        };
+      }
+      return {
+        text: JSON.stringify({
+          answer: "两篇文章都围绕 Tarjan 算法展开 [ev_pub]。",
+          evidence_ids: ["ev_pub"],
+        }),
+      };
+    },
+  });
+
+  const answer = await handleRequest(
+    guestCtx("跨时间对比一下这些文章的变化"),
+    { ipc: makeDataset(), llm },
+  );
+
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.equal(llm.callCount, 2);
+  assert.equal(answer.usage.model_calls, 2);
+  assert.deepEqual(answer.evidence_ids, ["ev_pub"]);
+  assert.ok(!answer.warnings.includes("BUDGET_EXHAUSTED"));
+  assert.match(answer.text, /Tarjan/);
+});
+
+test("AGENT_LOOP surfaces APPROVAL_REQUIRED and never executes a pending note write", async () => {
+  let executed = false;
+  const runtime = new ToolRuntime();
+  runtime.register({
+    name: "local_notes.write",
+    action: "note.write",
+    description: "受控写入本地笔记",
+    resolveTarget: () => ({ scope: "ws:notes", rel_path: "notes/demo.md" }),
+    execute: async (): Promise<ToolResult> => {
+      executed = true;
+      return {
+        call_id: "call_note",
+        status: "success",
+        content: {},
+        evidence_ids: [],
+        truncated: false,
+      };
+    },
+  });
+
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        tool_calls: [
+          {
+            call_id: "call_note",
+            tool_name: "local_notes.write",
+            arguments: { path: "notes/demo.md" },
+          },
+        ],
+      },
+    ],
+  });
+
+  const answer = await handleRequest(ownerCtx("帮我记一条笔记：整理 Tarjan 要点"), {
+    ipc: makeDataset(),
+    llm,
+    tools: runtime,
+  });
+
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.equal(executed, false);
+  assert.equal(llm.callCount, 1);
+  assert.ok(answer.warnings.includes("APPROVAL_REQUIRED"));
+  assert.match(answer.text, /确认将内容写入受控笔记 notes\/demo\.md/);
+});
+
+test("guest note write inside AGENT_LOOP is denied and reported", async () => {
+  let executed = false;
+  const runtime = new ToolRuntime();
+  runtime.register({
+    name: "local_notes.write",
+    action: "note.write",
+    resolveTarget: () => ({ scope: "ws:notes", rel_path: "notes/demo.md" }),
+    execute: async (): Promise<ToolResult> => {
+      executed = true;
+      return {
+        call_id: "call_note",
+        status: "success",
+        content: {},
+        evidence_ids: [],
+        truncated: false,
+      };
+    },
+  });
+
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        tool_calls: [
+          {
+            call_id: "call_note",
+            tool_name: "local_notes.write",
+            arguments: { path: "notes/demo.md" },
+          },
+        ],
+      },
+      {
+        text: JSON.stringify({
+          answer: "访客无权写入本地笔记，需要主人确认。",
+          evidence_ids: [],
+        }),
+      },
+    ],
+  });
+
+  const answer = await handleRequest(guestCtx("帮我记一条笔记：整理 Tarjan 要点"), {
+    ipc: makeDataset(),
+    llm,
+    tools: runtime,
+  });
+
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.equal(executed, false);
+  assert.ok(answer.warnings.some((warning) => warning.startsWith("TOOL_DENIED:local_notes.write")));
+  assert.ok(!answer.warnings.includes("APPROVAL_REQUIRED"));
+  assert.match(answer.text, /部分工具调用被安全策略拒绝/);
+});
+
+test("CORPUS_PROFILE samples representative originals before generation", async () => {
+  const profile: CorpusProfile = {
+    scope: "blog-public",
+    workspace_id: "ws_blog",
+    profile_version: "cp_1",
+    source_snapshot: "merkle_blake3:abc",
+    state: "fresh",
+    summary: "个人技术博客，聚焦算法竞赛与 AI Agent 工程。",
+    themes: [{ name: "算法竞赛", evidence_doc_ids: ["d_pub"], confidence: 0.9 }],
+    style_observations: [{ claim: "偏好先给全局地图再逐段拆解", evidence_doc_ids: ["d_pub"] }],
+    representative_doc_ids: ["d_pub"],
+    generated_at: "2026-11-18T09:00:00Z",
+    generator_model: "fast-v1",
+    visibility: "blog-public",
+  };
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "整体偏算法竞赛与 Agent 工程，写作习惯先总后分 [ev_pub]。",
+          evidence_ids: ["ev_pub"],
+        }),
+      },
+    ],
+  });
+
+  const answer = await handleRequest(guestCtx("这个博客的整体风格是什么？"), {
+    ipc: makeDataset(),
+    llm,
+    corpusProfile: profile,
+  });
+
+  assert.equal(answer.route, "CORPUS_PROFILE");
+  assert.equal(answer.usage.model_calls, 1);
+  assert.deepEqual(answer.evidence_ids, ["ev_pub"]);
+  assert.equal(answer.content_version, "merkle_blake3:abc");
+  assert.match(answer.text, /算法竞赛/);
+});
+
+test("CORPUS_PROFILE with out-of-scope profile is denied without model calls", async () => {
+  const profile: CorpusProfile = {
+    scope: "ws:notes",
+    workspace_id: "ws_notes",
+    profile_version: "cp_private",
+    source_snapshot: "merkle_blake3:priv",
+    state: "fresh",
+    summary: "私人笔记画像",
+    themes: [],
+    style_observations: [],
+    representative_doc_ids: ["d_priv"],
+    generated_at: "2026-11-18T09:00:00Z",
+    generator_model: "fast-v1",
+    visibility: "owner-private",
+  };
+  const llm = new MockLlmGateway({ replies: [{ text: "不应被调用" }] });
+
+  const answer = await handleRequest(guestCtx("这个博客的整体风格是什么？"), {
+    ipc: makeDataset(),
+    llm,
+    corpusProfile: profile,
+  });
+
+  assert.equal(answer.route, "CORPUS_PROFILE");
+  assert.equal(llm.callCount, 0);
+  assert.deepEqual(answer.evidence_ids, []);
+  assert.ok(answer.warnings.includes("SCOPE_FORBIDDEN"));
+});
+
+test("WEB_SEARCH separates untrusted external evidence and cites it", async () => {
+  const webSearch = {
+    async search(): Promise<WebEvidenceBatch> {
+      return { evidences: [WEB_EVIDENCE] };
+    },
+  };
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "站内文章讲 Tarjan；站外博客也提供参考 [ev_web]。",
+          evidence_ids: ["ev_web"],
+        }),
+      },
+    ],
+  });
+
+  const answer = await handleRequest(guestCtx("有没有类似的博客推荐？"), {
+    ipc: makeDataset(),
+    llm,
+    webSearch,
+  });
+
+  assert.equal(answer.route, "WEB_SEARCH");
+  assert.equal(answer.usage.model_calls, 1);
+  assert.deepEqual(answer.evidence_ids, ["ev_web"]);
+  assert.ok(answer.warnings.includes("EXTERNAL_EVIDENCE_UNTRUSTED"));
+  assert.match(answer.text, /站外/);
+  assert.match(answer.text, /ev_web/);
+});
+
+test("WEB_SEARCH without web-tools returns a safe warning and no model call", async () => {
+  const llm = new MockLlmGateway({ replies: [{ text: "不应被调用" }] });
+  const answer = await handleRequest(guestCtx("有没有类似的博客推荐？"), {
+    ipc: makeDataset(),
+    llm,
+  });
+
+  assert.equal(answer.route, "WEB_SEARCH");
+  assert.equal(llm.callCount, 0);
+  assert.deepEqual(answer.evidence_ids, []);
+  assert.ok(answer.warnings.includes("WEB_TOOLS_NOT_CONFIGURED"));
+  assert.ok(answer.warnings.includes("WEB_SEARCH_UNAVAILABLE"));
+});
+
+test("rate limiter denies repeated requests before any model call", async () => {
+  const limiter = new SlidingWindowRateLimiter({ window_ms: 60_000, max_requests: 1 });
+  const deps = { ipc: makeDataset(), rateLimiter: limiter };
+
+  const first = await handleRequest(guestCtx("最近更新了哪些文章？"), deps);
+  assert.equal(first.route, "DIRECT_QUERY");
+  assert.equal(first.usage.model_calls, 0);
+
+  const second = await handleRequest(guestCtx("最近更新了哪些文章？"), deps);
+  assert.ok(second.warnings.includes("RATE_LIMITED"));
+  assert.equal(second.usage.model_calls, 0);
+  assert.deepEqual(second.evidence_ids, []);
+});
+
+test("malformed viewer role is denied by policy before routing", async () => {
+  const ctx = guestCtx("最近更新了哪些文章？");
+  (ctx.viewer as { role: string }).role = "admin";
+  const llm = new MockLlmGateway({ replies: [{ text: "不应被调用" }] });
+
+  const answer = await handleRequest(ctx, { ipc: makeDataset(), llm });
+  assert.equal(llm.callCount, 0);
+  assert.ok(answer.warnings.includes("POLICY_DENIED:POLICY_ERROR"));
+  assert.deepEqual(answer.evidence_ids, []);
+});
+
+test("CORPUS_PROFILE without profile provider does not call the model", async () => {
+  const llm = new MockLlmGateway({ replies: [{ text: "不应被调用" }] });
+  const answer = await handleRequest(guestCtx("这个博客的整体风格是什么？"), {
+    ipc: makeDataset(),
+    llm,
+  });
+  assert.equal(llm.callCount, 0);
+  assert.ok(answer.warnings.includes("CORPUS_PROFILE_UNAVAILABLE"));
+});
+
+test("model answer parser accepts JSON fences and plain citations", () => {
+  const fenced = parseModelAnswer(
+    '```json\n{"answer":"答案 [ev_1]","evidence_ids":["ev_1"]}\n```',
+    [],
+  );
+  assert.equal(fenced.text, "答案 [ev_1]");
+  assert.deepEqual(fenced.evidence_ids, ["ev_1"]);
+
+  const plain = parseModelAnswer("答案引用 [ev_2]", ["ev_1", "ev_2", "ev_3"]);
+  assert.deepEqual(plain.evidence_ids, ["ev_2"]);
+
+  const fallback = parseModelAnswer("没有行内引用", ["ev_1", "ev_2"]);
+  assert.deepEqual(fallback.evidence_ids, ["ev_1", "ev_2"]);
+  assert.equal(buildSearchQuery("总结 Tarjan 算法"), "Tarjan 算法");
 });

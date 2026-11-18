@@ -1,0 +1,15 @@
+# 样例工作区只提交评测用到的固定文件，个人笔记和环境配置始终留在本机。
+*
+!/.gitignore
+!/README.md
+!/notes/
+!/notes/private/
+!/notes/private/diary.md
+!/notes/reading-list.md
+!/notes/security/
+!/notes/security/injection-test.md
+!/notes/tarjan-review.md
+!/src/
+!/src/overview.md
+!/src/retry.ts
+!/src/tarjan.ts

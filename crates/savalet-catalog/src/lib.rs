@@ -1,27 +1,78 @@
-//! Savalet 目录编目与双时态变更模块（`savalet-catalog`）。
+//! Savalet 目录编目（`savalet-catalog`）。
 //!
-//! 骨架阶段仅保留模块边界与基础类型占位，具体 SQLite 清单持久化、
-//! 内容哈希与增量扫描逻辑由工作包 A（OpenCode）实现。
+//! 职责：
+//! - 受控扫描工作区并计算内容哈希；
+//! - 在 SQLite 中维护 `FileRecord` 清单；
+//! - 生成双时态 `ChangeRecord`：`source_time` 是内容自身时间，`detected_at` 是扫描发现时间；
+//! - 识别新增、修改、重命名与删除，删除后从活跃清单中移除。
+//!
+//! 双时态的意义：全量重扫会让所有文件的“发现时间”变成今天，
+//! 如果回答“最近更新了什么”时按 `detected_at` 排序，旧文章会被误报为新文章。
+//! 因此排序始终优先 `source_time`，缺失时才回退 `detected_at`。
 
-use savalet_protocol::{ChangeRecord, FileRecord, ScanMode, WorkspaceScanResult};
-use savalet_security::WorkspaceRoot;
+mod meta;
+mod store;
+mod time;
+
+pub use meta::{
+    classify_mime, is_indexable_mime, is_markdown_mime, parse_frontmatter_times, FrontmatterTimes,
+};
+pub use store::SqliteCatalog;
+pub use time::{mtime_nanos, normalize_datetime, now_iso};
+
+use savalet_protocol::{ChangeRecord, FileRecord, ProcessingDepth, ScanMode, WorkspaceScanResult};
+use savalet_security::{SecurityError, WorkspaceRoot};
+use std::path::PathBuf;
 use thiserror::Error;
 
-#[derive(Debug, Error)]
-pub enum CatalogError {
-    #[error("workspace not registered: {0}")]
-    WorkspaceNotFound(String),
-    #[error("not implemented yet: {0}")]
-    NotImplemented(&'static str),
+/// 默认允许进入正文索引的最大文件大小（4 MiB）。
+/// 超过上限的文件仍然编目，只是不读取正文，避免扫描被超大日志拖慢。
+pub const DEFAULT_MAX_INDEXABLE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 编目存储配置。
+#[derive(Debug, Clone)]
+pub struct CatalogConfig {
+    pub db_path: PathBuf,
+    pub max_indexable_bytes: u64,
 }
 
-/// 编目存储抽象（供上层 index / watcher 与 savaletd 组合）。
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            db_path: PathBuf::from(".savalet/data/savalet.sqlite"),
+            max_indexable_bytes: DEFAULT_MAX_INDEXABLE_BYTES,
+        }
+    }
+}
+
+/// 一次扫描的完整结果。
+#[derive(Debug, Clone)]
+pub struct ScanOutcome {
+    /// 对 IPC 暴露的统计结果。
+    pub result: WorkspaceScanResult,
+    /// 本次产生的变更记录。
+    pub changes: Vec<ChangeRecord>,
+    /// 需要重新索引的文件（包含此前遗留的 pending 文件）。
+    pub changed_files: Vec<FileRecord>,
+    /// 已被删除、需要从索引中清除的文件 ID。
+    pub removed_file_ids: Vec<String>,
+}
+
+/// 近期变更查询结果。
+#[derive(Debug, Clone)]
+pub struct RecentChanges {
+    pub changes: Vec<ChangeRecord>,
+    /// 当前可见范围内尚未完成索引的文件数量。
+    pub pending_count: u64,
+}
+
+/// 编目存储抽象。
 pub trait CatalogStore: Send + Sync {
     fn scan_workspace(
         &self,
         workspace: &WorkspaceRoot,
         mode: ScanMode,
-    ) -> Result<WorkspaceScanResult, CatalogError>;
+    ) -> Result<ScanOutcome, CatalogError>;
 
     fn list_files(
         &self,
@@ -37,16 +88,42 @@ pub trait CatalogStore: Send + Sync {
         workspace_id: Option<&str>,
         since: Option<&str>,
         limit: u32,
-    ) -> Result<(Vec<ChangeRecord>, u64), CatalogError>;
+    ) -> Result<RecentChanges, CatalogError>;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// 编目错误。
+#[derive(Debug, Error)]
+pub enum CatalogError {
+    #[error("工作区未注册: {0}")]
+    WorkspaceNotFound(String),
+    #[error("安全检查失败: {0}")]
+    Security(#[from] SecurityError),
+    #[error("SQLite 错误: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("编目数据无效: {0}")]
+    InvalidData(String),
+}
 
-    #[test]
-    fn catalog_error_formats_cleanly() {
-        let err = CatalogError::WorkspaceNotFound("ws_missing".to_string());
-        assert!(err.to_string().contains("ws_missing"));
+/// 把工作区配置里的处理深度转成 SQLite 存储值。
+pub(crate) fn depth_to_str(depth: ProcessingDepth) -> &'static str {
+    match depth {
+        ProcessingDepth::CatalogOnly => "catalog-only",
+        ProcessingDepth::Metadata => "metadata",
+        ProcessingDepth::DeepIndex => "deep-index",
+        ProcessingDepth::CodeAware => "code-aware",
+        ProcessingDepth::ManifestOnly => "manifest-only",
+    }
+}
+
+pub(crate) fn depth_from_str(raw: &str) -> Option<ProcessingDepth> {
+    match raw {
+        "catalog-only" => Some(ProcessingDepth::CatalogOnly),
+        "metadata" => Some(ProcessingDepth::Metadata),
+        "deep-index" => Some(ProcessingDepth::DeepIndex),
+        "code-aware" => Some(ProcessingDepth::CodeAware),
+        "manifest-only" => Some(ProcessingDepth::ManifestOnly),
+        _ => None,
     }
 }

@@ -1,7 +1,142 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { RequestContext } from "@savalet/contracts";
-import { ToolRuntime } from "./index.ts";
+import {
+  IpcClientError,
+  createMockSavaletdClient,
+  type Evidence,
+  type RequestContext,
+  type SavaletdClient,
+  type ToolResult,
+} from "@savalet/contracts";
+import { AuditTrail } from "@savalet/policy-core";
+import {
+  ToolRuntime,
+  createCoreToolAdapters,
+  registerCoreToolAdapters,
+  sanitizeToolResult,
+} from "./index.ts";
+
+function guestCtx(): RequestContext {
+  return {
+    request_id: "req_t1",
+    session_id: "ses_t1",
+    message: "看看博客内容",
+    received_at: "2026-11-18T10:00:00Z",
+    viewer: { role: "guest", user_id: "anon", visible_scopes: ["blog-public"] },
+    location: { kind: "web", page_url: "https://infinitescope.site/blog" },
+  };
+}
+
+function ownerCtx(): RequestContext {
+  return {
+    request_id: "req_t2",
+    session_id: "ses_t2",
+    message: "写笔记",
+    received_at: "2026-11-18T10:00:00Z",
+    viewer: { role: "owner", user_id: "owner", visible_scopes: ["ws:notes"] },
+    location: { kind: "local", workspace_id: "ws_notes" },
+  };
+}
+
+const PUBLIC_EVIDENCE: Evidence = {
+  evidence_id: "ev_pub",
+  doc_id: "d_pub",
+  source_type: "article",
+  source_id: "post_tarjan",
+  title: "Tarjan 算法相关文章",
+  locator: {
+    workspace_id: "ws_blog",
+    path: "content/blog/tarjan.md",
+    start_line: 42,
+    end_line: 68,
+    url: "https://infinitescope.site/blog/tarjan",
+  },
+  text: "Tarjan 算法通过 dfn 与 low 数组求强连通分量。",
+  content_version: "blake3:pub",
+  visibility: "blog-public",
+  score: 0.9,
+};
+
+const PRIVATE_EVIDENCE: Evidence = {
+  evidence_id: "ev_priv",
+  doc_id: "d_priv",
+  source_type: "note",
+  source_id: "note_diary",
+  title: "私人日记",
+  locator: {
+    workspace_id: "ws_notes",
+    path: "private/diary.md",
+    start_line: 1,
+    end_line: 5,
+  },
+  text: "这是只允许主人读取的私人日记。",
+  content_version: "blake3:priv",
+  visibility: "owner-private",
+};
+
+function makeIpc() {
+  return createMockSavaletdClient({
+    files: [
+      {
+        file_id: "fl_pub",
+        doc_id: "d_pub",
+        workspace_id: "ws_blog",
+        rel_path: "content/blog/tarjan.md",
+        mime: "text/markdown",
+        size_bytes: 1200,
+        content_hash: "blake3:pub",
+        processing_depth: "deep-index",
+        visibility: "blog-public",
+        index_state: "indexed",
+        source_updated_at: "2026-10-01T00:00:00Z",
+        indexed_at: "2026-11-18T00:00:00Z",
+        error_message: null,
+      },
+      {
+        file_id: "fl_priv",
+        doc_id: "d_priv",
+        workspace_id: "ws_notes",
+        rel_path: "private/diary.md",
+        mime: "text/markdown",
+        size_bytes: 300,
+        content_hash: "blake3:priv",
+        processing_depth: "deep-index",
+        visibility: "owner-private",
+        index_state: "indexed",
+        source_updated_at: "2026-11-18T00:00:00Z",
+        indexed_at: "2026-11-18T00:00:00Z",
+        error_message: null,
+      },
+    ],
+    changes: [
+      {
+        change_id: "chg_pub",
+        workspace_id: "ws_blog",
+        file_id: "fl_pub",
+        rel_path: "content/blog/tarjan.md",
+        change_type: "modified",
+        old_hash: "blake3:old",
+        new_hash: "blake3:pub",
+        source_time: "2026-10-01T00:00:00Z",
+        detected_at: "2026-11-18T00:00:00Z",
+        visibility: "blog-public",
+      },
+      {
+        change_id: "chg_priv",
+        workspace_id: "ws_notes",
+        file_id: "fl_priv",
+        rel_path: "private/diary.md",
+        change_type: "modified",
+        old_hash: "blake3:old",
+        new_hash: "blake3:priv",
+        source_time: "2026-11-18T00:00:00Z",
+        detected_at: "2026-11-18T00:00:00Z",
+        visibility: "owner-private",
+      },
+    ],
+    evidences: [PUBLIC_EVIDENCE, PRIVATE_EVIDENCE],
+  });
+}
 
 test("tool runtime denies unregistered tool and enforces policy before execution", async () => {
   const runtime = new ToolRuntime();
@@ -17,16 +152,7 @@ test("tool runtime denies unregistered tool and enforces policy before execution
     },
   });
 
-  const ownerCtx: RequestContext = {
-    request_id: "req_t1",
-    session_id: "ses_t1",
-    message: "写笔记",
-    received_at: "2026-11-18T10:00:00Z",
-    viewer: { role: "owner", user_id: "owner", visible_scopes: ["ws:notes"] },
-    location: { kind: "local", workspace_id: "ws_notes" },
-  };
-
-  const result = await runtime.invoke(ownerCtx, {
+  const result = await runtime.invoke(ownerCtx(), {
     call_id: "c1",
     tool_name: "local_notes.write",
     arguments: { path: "notes/demo.md" },
@@ -34,4 +160,267 @@ test("tool runtime denies unregistered tool and enforces policy before execution
 
   assert.equal(executed, false);
   assert.equal(result.status, "pending_approval");
+});
+
+test("guest note.write and shell.exec are denied before execution", async () => {
+  let noteExecuted = false;
+  let shellExecuted = false;
+  const runtime = new ToolRuntime();
+  runtime.register({
+    name: "local_notes.write",
+    action: "note.write",
+    resolveTarget: () => ({ scope: "ws:notes", rel_path: "notes/demo.md" }),
+    execute: async () => {
+      noteExecuted = true;
+      return { call_id: "", status: "success", content: {}, evidence_ids: [], truncated: false };
+    },
+  });
+  runtime.register({
+    name: "shell.exec",
+    action: "shell.exec",
+    resolveTarget: () => ({}),
+    execute: async () => {
+      shellExecuted = true;
+      return { call_id: "", status: "success", content: {}, evidence_ids: [], truncated: false };
+    },
+  });
+
+  const noteResult = await runtime.invoke(guestCtx(), {
+    call_id: "c1",
+    tool_name: "local_notes.write",
+    arguments: {},
+  });
+  assert.equal(noteResult.status, "denied");
+  assert.equal(noteResult.content.reason_code, "ACTION_FORBIDDEN");
+
+  const shellResult = await runtime.invoke(ownerCtx(), {
+    call_id: "c2",
+    tool_name: "shell.exec",
+    arguments: {},
+  });
+  assert.equal(shellResult.status, "denied");
+  assert.equal(shellResult.content.reason_code, "ACTION_FORBIDDEN");
+
+  assert.equal(noteExecuted, false);
+  assert.equal(shellExecuted, false);
+});
+
+test("argument validation and runtime-controlled arguments block execution", async () => {
+  let executed = false;
+  const runtime = new ToolRuntime();
+  runtime.register({
+    name: "demo.validate",
+    action: "knowledge.search",
+    validate: () => [{ field: "query", message: "缺少查询词" }],
+    resolveTarget: () => ({ scope: "blog-public" }),
+    execute: async () => {
+      executed = true;
+      return { call_id: "", status: "success", content: {}, evidence_ids: [], truncated: false };
+    },
+  });
+  runtime.register({
+    name: "demo.controlled",
+    action: "knowledge.search",
+    resolveTarget: () => ({ scope: "blog-public" }),
+    execute: async () => {
+      executed = true;
+      return { call_id: "", status: "success", content: {}, evidence_ids: [], truncated: false };
+    },
+  });
+
+  const invalid = await runtime.invoke(guestCtx(), {
+    call_id: "c1",
+    tool_name: "demo.validate",
+    arguments: {},
+  });
+  assert.equal(invalid.status, "failed");
+  assert.equal(invalid.content.reason_code, "INVALID_ARGUMENTS");
+
+  const controlled = await runtime.invoke(guestCtx(), {
+    call_id: "c2",
+    tool_name: "demo.controlled",
+    arguments: { visible_scopes: ["owner-private"] },
+  });
+  assert.equal(controlled.status, "failed");
+  assert.equal(controlled.content.reason_code, "INVALID_ARGUMENTS");
+  assert.equal(executed, false);
+});
+
+test("large results are truncated, redacted and keep a next_cursor", async () => {
+  const runtime = new ToolRuntime({ max_content_chars: 200, max_items: 2 });
+  runtime.register({
+    name: "demo.large",
+    action: "knowledge.search",
+    resolveTarget: () => ({ scope: "blog-public" }),
+    execute: async () =>
+      ({
+        call_id: "",
+        status: "success",
+        content: {
+          text: `${"长文本".repeat(500)} C:\\Users\\admin\\.ssh\\id_rsa`,
+          evidences: [PUBLIC_EVIDENCE, PUBLIC_EVIDENCE, PUBLIC_EVIDENCE],
+        },
+        evidence_ids: ["ev_pub"],
+        truncated: false,
+      }) as ToolResult,
+  });
+
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "c1",
+    tool_name: "demo.large",
+    arguments: {},
+  });
+
+  assert.equal(result.truncated, true);
+  assert.equal(typeof result.next_cursor, "string");
+  assert.match(result.next_cursor ?? "", /^chars:/);
+  assert.ok(String(result.content.text).length < 500);
+  assert.doesNotMatch(JSON.stringify(result.content), /Users\\admin|id_rsa/);
+  assert.equal((result.content.evidences as unknown[]).length, 2);
+});
+
+test("sanitizeToolResult is immutable and preserves evidence ids", () => {
+  const result: ToolResult = {
+    call_id: "call_x",
+    status: "success",
+    content: {
+      text: `${"x".repeat(300)} D:/Laptop/private.md`,
+      files: [1, 2, 3, 4],
+    },
+    evidence_ids: ["ev_1", "ev_1", "ev_2"],
+    truncated: false,
+  };
+  const sanitized = sanitizeToolResult(result, { max_content_chars: 100, max_items: 2 });
+  assert.equal(sanitized.call_id, "call_x");
+  assert.deepEqual(sanitized.evidence_ids, ["ev_1", "ev_2"]);
+  assert.equal(sanitized.truncated, true);
+  assert.equal((sanitized.content.files as unknown[]).length, 2);
+  assert.notEqual(sanitized.content, result.content);
+  assert.doesNotMatch(JSON.stringify(sanitized.content), /Laptop\/private/);
+});
+
+test("core adapters enforce visible_scopes for catalog, changes, search and slice", async () => {
+  const runtime = new ToolRuntime();
+  registerCoreToolAdapters(runtime, makeIpc());
+
+  const catalog = await runtime.invoke(guestCtx(), {
+    call_id: "c1",
+    tool_name: "catalog.query",
+    arguments: { limit: 10 },
+  });
+  assert.equal(catalog.status, "success");
+  const files = catalog.content.files as Array<Record<string, unknown>>;
+  assert.equal(files.length, 1);
+  assert.equal(files[0]?.visibility, "blog-public");
+  assert.equal(catalog.content.total, 1);
+
+  const changes = await runtime.invoke(guestCtx(), {
+    call_id: "c2",
+    tool_name: "changes.recent",
+    arguments: { limit: 10 },
+  });
+  const changeRows = changes.content.changes as Array<Record<string, unknown>>;
+  assert.equal(changeRows.length, 1);
+  assert.equal(changeRows[0]?.visibility, "blog-public");
+
+  const search = await runtime.invoke(guestCtx(), {
+    call_id: "c3",
+    tool_name: "knowledge.search",
+    arguments: { query: "tarjan", top_k: 5 },
+  });
+  assert.equal(search.status, "success");
+  assert.deepEqual(search.evidence_ids, ["ev_pub"]);
+  assert.equal((search.content.evidences as Evidence[]).length, 1);
+  assert.equal((search.content.evidences as Evidence[])[0]?.visibility, "blog-public");
+
+  const publicSlice = await runtime.invoke(guestCtx(), {
+    call_id: "c4",
+    tool_name: "knowledge.slice",
+    arguments: { doc_id: "d_pub", start_line: 1, end_line: 20 },
+  });
+  assert.equal(publicSlice.status, "success");
+  assert.deepEqual(publicSlice.evidence_ids, ["ev_pub"]);
+
+  const privateSlice = await runtime.invoke(guestCtx(), {
+    call_id: "c5",
+    tool_name: "knowledge.slice",
+    arguments: { doc_id: "d_priv", start_line: 1, end_line: 20 },
+  });
+  assert.equal(privateSlice.status, "denied");
+  assert.equal(privateSlice.content.reason_code, "SCOPE_FORBIDDEN");
+  assert.deepEqual(privateSlice.evidence_ids, []);
+});
+
+test("core slice adapter maps IpcClientError scope denials to denied", async () => {
+  const base = makeIpc();
+  const ipc: SavaletdClient = {
+    ...base,
+    async sliceDocument() {
+      throw new IpcClientError("SCOPE_FORBIDDEN", "证据不属于当前可见范围", {
+        reason_code: "SCOPE_FORBIDDEN",
+      });
+    },
+  };
+  const runtime = new ToolRuntime();
+  registerCoreToolAdapters(runtime, ipc);
+
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "c1",
+    tool_name: "knowledge.slice",
+    arguments: { doc_id: "d_priv", start_line: 1, end_line: 20 },
+  });
+  assert.equal(result.status, "denied");
+  assert.equal(result.content.reason_code, "SCOPE_FORBIDDEN");
+});
+
+test("core adapters reject attempts to supply visible_scopes", async () => {
+  const runtime = new ToolRuntime();
+  registerCoreToolAdapters(runtime, makeIpc());
+
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "c1",
+    tool_name: "knowledge.search",
+    arguments: { query: "tarjan", visible_scopes: ["owner-private"] },
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.content.reason_code, "INVALID_ARGUMENTS");
+});
+
+test("core adapters report list of tool descriptors for agent loop", () => {
+  const runtime = new ToolRuntime();
+  registerCoreToolAdapters(runtime, makeIpc());
+  const names = runtime.listTools().map((tool) => tool.name).sort();
+  assert.deepEqual(names, [
+    "catalog.query",
+    "changes.recent",
+    "knowledge.search",
+    "knowledge.slice",
+  ]);
+  const searchTool = runtime.listTools().find((tool) => tool.name === "knowledge.search");
+  assert.equal(searchTool?.parameters.required?.[0], "query");
+});
+
+test("tool runtime writes an immutable audit entry for every policy decision", async () => {
+  const audit = new AuditTrail({ now: () => new Date("2026-11-18T10:00:00Z") });
+  const runtime = new ToolRuntime({ audit });
+  registerCoreToolAdapters(runtime, makeIpc());
+
+  await runtime.invoke(guestCtx(), {
+    call_id: "c1",
+    tool_name: "catalog.query",
+    arguments: { limit: 5 },
+  });
+
+  const entries = audit.snapshot();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]?.action, "catalog.read");
+  assert.equal(entries[0]?.reason_code, "ALLOWED");
+  assert.equal(entries[0]?.role, "guest");
+  assert.equal(Object.isFrozen(entries[0]), true);
+});
+
+test("createCoreToolAdapters can be installed manually", () => {
+  const adapters = createCoreToolAdapters(makeIpc());
+  assert.equal(adapters.length, 4);
+  assert.equal(adapters.every((tool) => typeof tool.resolveTarget === "function"), true);
 });

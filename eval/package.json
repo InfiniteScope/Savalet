@@ -8,6 +8,7 @@
     "@savalet/orchestrator": "workspace:*"
   },
   "scripts": {
-    "test": "node --test \"runners/**/*.test.ts\""
+    "test": "node --test \"runners/**/*.test.ts\"",
+    "baseline": "node runners/run-baseline-compare.ts"
   }
 }

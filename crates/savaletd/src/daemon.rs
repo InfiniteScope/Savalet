@@ -1,0 +1,387 @@
+//! 数据面服务层：装配编目、索引与安全策略，并实现 IPC v1 方法分发。
+
+use crate::config::{RuntimeConfig, WorkspaceSettings};
+use savalet_catalog::{
+    CatalogConfig, CatalogError, CatalogStore, SqliteCatalog, DEFAULT_MAX_INDEXABLE_BYTES,
+};
+use savalet_index::{
+    EmbeddingProvider, IndexError, SearchEngine, SqliteIndex, DEFAULT_MAX_SLICE_LINES,
+};
+use savalet_protocol::{
+    CatalogListParams, CatalogListResult, ChangesRecentParams, ChangesRecentResult, HealthParams,
+    HealthResult, IndexSearchParams, IndexSearchResult, IndexSliceParams, IndexSliceResult,
+    IndexState, IpcRequest, IpcResponse, PathOperation, PolicyReasonCode, ScanMode,
+    SecurityCheckPathParams, SecurityCheckPathResult, WorkspaceScanParams, WorkspaceScanResult,
+    IPC_PROTOCOL_VERSION,
+};
+use savalet_security::{check_path, SecurityPolicy, WorkspaceRoot};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Clone)]
+struct WorkspaceEntry {
+    root: WorkspaceRoot,
+    allow_owner_write: bool,
+}
+
+/// 常驻数据面状态。
+pub struct Daemon {
+    catalog: Arc<SqliteCatalog>,
+    index: Arc<SqliteIndex>,
+    policy: Arc<SecurityPolicy>,
+    workspaces: BTreeMap<String, WorkspaceEntry>,
+}
+
+impl Daemon {
+    /// 打开数据库、注册工作区，并在开始监听前做一次增量扫描。
+    ///
+    /// 先扫描再对外服务，保证 `system.health` 返回时索引已经可用；
+    /// 单个工作区失败只记录日志，不影响其他工作区启动。
+    pub fn new(
+        config: &RuntimeConfig,
+        policy: Arc<SecurityPolicy>,
+        embedder: Option<Arc<dyn EmbeddingProvider>>,
+    ) -> Result<Self, DaemonError> {
+        let catalog = Arc::new(SqliteCatalog::open(
+            CatalogConfig {
+                db_path: config.db_path.clone(),
+                max_indexable_bytes: DEFAULT_MAX_INDEXABLE_BYTES,
+            },
+            Arc::clone(&policy),
+        )?);
+        let index = Arc::new(SqliteIndex::with_options(
+            Arc::clone(&catalog),
+            embedder,
+            DEFAULT_MAX_SLICE_LINES,
+        )?);
+
+        let mut workspaces = BTreeMap::new();
+        for settings in &config.workspaces {
+            match register(&catalog, settings) {
+                Ok(()) => {
+                    workspaces.insert(
+                        settings.root.workspace_id.clone(),
+                        WorkspaceEntry {
+                            root: settings.root.clone(),
+                            allow_owner_write: settings.allow_owner_write,
+                        },
+                    );
+                }
+                Err(err) => eprintln!(
+                    "savaletd: 跳过工作区 {}：{err}",
+                    settings.root.workspace_id
+                ),
+            }
+        }
+
+        // 配置白名单是唯一事实来源：从配置中删除的工作区不能继续被检索。
+        // 配置了但根目录暂时不可用的工作区保留旧数据（它仍在白名单内）。
+        let configured_ids: HashSet<String> = config
+            .workspaces
+            .iter()
+            .map(|settings| settings.root.workspace_id.clone())
+            .collect();
+        for workspace in catalog.list_workspaces()? {
+            if configured_ids.contains(&workspace.workspace_id) {
+                continue;
+            }
+            // 编目清理失败必须阻止启动：否则已移出白名单的内容仍可被检索。
+            let file_ids = catalog.purge_workspace(&workspace.workspace_id)?;
+            for file_id in file_ids {
+                if let Err(err) = index.remove_file(&file_id) {
+                    // 编目行已删除，孤儿分块不会被检索到；记录警告即可。
+                    eprintln!(
+                        "savaletd: 清理未配置工作区 {} 的索引失败：{err}",
+                        workspace.workspace_id
+                    );
+                }
+            }
+            eprintln!(
+                "savaletd: 已清理未配置工作区 {}",
+                workspace.workspace_id
+            );
+        }
+
+        let daemon = Self {
+            catalog,
+            index,
+            policy,
+            workspaces,
+        };
+        daemon.scan_all_on_start();
+        Ok(daemon)
+    }
+
+    fn scan_all_on_start(&self) {
+        for workspace_id in self.workspaces.keys() {
+            match self.scan_workspace(workspace_id, ScanMode::Incremental) {
+                Ok(result) if result.changes_count > 0 => eprintln!(
+                    "savaletd: 工作区 {workspace_id} 启动扫描完成：{} 个文件，{} 条变更",
+                    result.scanned_files, result.changes_count
+                ),
+                Ok(_) => {}
+                Err(err) => eprintln!("savaletd: 工作区 {workspace_id} 启动扫描失败：{err}"),
+            }
+        }
+    }
+
+    pub fn health(&self) -> Result<HealthResult, DaemonError> {
+        let queue_depth = self.catalog.count_pending_all()?;
+        Ok(HealthResult {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            workspaces_ready: u32::try_from(self.workspaces.len()).unwrap_or(u32::MAX),
+            index_queue_depth: u32::try_from(queue_depth).unwrap_or(u32::MAX),
+        })
+    }
+
+    pub fn workspace_roots(&self) -> Vec<WorkspaceRoot> {
+        self.workspaces
+            .values()
+            .map(|entry| entry.root.clone())
+            .collect()
+    }
+
+    pub fn workspace_ids(&self) -> Vec<String> {
+        self.workspaces.keys().cloned().collect()
+    }
+
+    /// 扫描工作区，并把新增/修改/重命名的文件同步写入索引。
+    pub fn scan_workspace(
+        &self,
+        workspace_id: &str,
+        mode: ScanMode,
+    ) -> Result<WorkspaceScanResult, DaemonError> {
+        let entry = self
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.to_string()))?;
+
+        let outcome = self
+            .catalog
+            .scan_workspace_detailed(&entry.root, mode)?;
+
+        for file in &outcome.changed_files {
+            if let Err(err) = self.index.index_file(&entry.root, file) {
+                let (state, message) = index_failure_state(&err);
+                self.catalog
+                    .set_index_state(&file.file_id, state, None, Some(&message))?;
+
+                // 文件在扫描后又被修改属于正常的并发情况，不刷错误日志；
+                // 其他失败需要让运维看见具体文件。
+                if !matches!(err, IndexError::StaleContent(_)) {
+                    eprintln!(
+                        "savaletd: 索引失败 {}（{}）：{}",
+                        file.rel_path, file.doc_id, err
+                    );
+                }
+            }
+        }
+
+        for file_id in &outcome.removed_file_ids {
+            self.index.remove_file(file_id)?;
+        }
+
+        Ok(outcome.result)
+    }
+
+    /// 处理一个 IPC v1 请求。
+    pub fn handle_ipc(&self, request: IpcRequest<Value>) -> IpcResponse<Value> {
+        let request_id = request.request_id.clone();
+
+        if request.protocol_version != IPC_PROTOCOL_VERSION {
+            return IpcResponse::failure(
+                request_id,
+                "PROTOCOL_VERSION_MISMATCH",
+                format!(
+                    "仅支持协议版本 {IPC_PROTOCOL_VERSION}，收到 {}",
+                    request.protocol_version
+                ),
+                None,
+            );
+        }
+
+        match self.dispatch(&request.method, request.params) {
+            Ok(result) => IpcResponse::success(request_id, result),
+            Err(err) => IpcResponse::failure(
+                request_id,
+                err.code(),
+                err.to_string(),
+                err.reason_code(),
+            ),
+        }
+    }
+
+    fn dispatch(&self, method: &str, params: Value) -> Result<Value, DaemonError> {
+        match method {
+            "system.health" => {
+                let _: HealthParams = parse_params(params)?;
+                to_value(self.health()?)
+            }
+            "workspace.scan" => {
+                let params: WorkspaceScanParams = parse_params(params)?;
+                let result = self.scan_workspace(&params.workspace_id, params.mode)?;
+                to_value(result)
+            }
+            "catalog.list" => {
+                let params: CatalogListParams = parse_params(params)?;
+                let (files, total) = self.catalog.list_files(
+                    &params.visible_scopes,
+                    params.workspace_id.as_deref(),
+                    params.limit,
+                    params.offset,
+                )?;
+                to_value(CatalogListResult { files, total })
+            }
+            "changes.recent" => {
+                let params: ChangesRecentParams = parse_params(params)?;
+                let recent = self.catalog.list_recent_changes(
+                    &params.visible_scopes,
+                    params.workspace_id.as_deref(),
+                    params.since.as_deref(),
+                    params.limit,
+                )?;
+                to_value(ChangesRecentResult {
+                    changes: recent.changes,
+                    pending_count: recent.pending_count,
+                })
+            }
+            "index.search" => {
+                let params: IndexSearchParams = parse_params(params)?;
+                let hits = self.index.search(
+                    &params.visible_scopes,
+                    params.workspace_id.as_deref(),
+                    &params.query,
+                    params.mode,
+                    params.top_k,
+                )?;
+                to_value(IndexSearchResult { hits })
+            }
+            "index.slice" => {
+                let params: IndexSliceParams = parse_params(params)?;
+                let result = self.index.slice(
+                    &params.visible_scopes,
+                    &params.doc_id,
+                    params.start_line,
+                    params.end_line,
+                )?;
+                to_value::<IndexSliceResult>(result)
+            }
+            "security.check_path" => {
+                let params: SecurityCheckPathParams = parse_params(params)?;
+                let result = self.security_check_path(params);
+                to_value(result)
+            }
+            other => Err(DaemonError::UnknownMethod(other.to_string())),
+        }
+    }
+
+    fn security_check_path(&self, params: SecurityCheckPathParams) -> SecurityCheckPathResult {
+        let Some(entry) = self.workspaces.get(&params.workspace_id) else {
+            return SecurityCheckPathResult {
+                allowed: false,
+                resolved_rel_path: None,
+                reason_code: PolicyReasonCode::PolicyError,
+            };
+        };
+
+        // 工作区级开关也要在 Rust 侧兜底，不能只依赖控制面的 policy-core。
+        if params.op == PathOperation::WriteNote && !entry.allow_owner_write {
+            return SecurityCheckPathResult {
+                allowed: false,
+                resolved_rel_path: None,
+                reason_code: PolicyReasonCode::PathForbidden,
+            };
+        }
+
+        let outcome = check_path(
+            self.policy.as_ref(),
+            &entry.root,
+            &params.visible_scopes,
+            &params.rel_path,
+            params.op,
+        );
+        SecurityCheckPathResult {
+            allowed: outcome.allowed,
+            resolved_rel_path: outcome.resolved_rel_path,
+            reason_code: outcome.reason_code,
+        }
+    }
+}
+
+fn register(catalog: &SqliteCatalog, settings: &WorkspaceSettings) -> Result<(), CatalogError> {
+    catalog.register_workspace(&settings.root, settings.default_depth)
+}
+
+fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, DaemonError> {
+    serde_json::from_value(params).map_err(|err| DaemonError::InvalidParams(err.to_string()))
+}
+
+fn to_value<T: Serialize>(value: T) -> Result<Value, DaemonError> {
+    serde_json::to_value(value).map_err(|err| DaemonError::Serialization(err.to_string()))
+}
+
+fn index_failure_state(err: &IndexError) -> (IndexState, String) {
+    match err {
+        IndexError::Unsupported(message) => (IndexState::Skipped, message.clone()),
+        IndexError::StaleContent(message) => {
+            // 保持 pending：下一轮扫描会自动重试，不把可恢复问题标成 failed。
+            (IndexState::Pending, format!("内容已变化: {message}"))
+        }
+        other => (IndexState::Failed, other.to_string()),
+    }
+}
+
+/// 数据面错误。
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("工作区不存在: {0}")]
+    UnknownWorkspace(String),
+    #[error("未知 IPC 方法: {0}")]
+    UnknownMethod(String),
+    #[error("参数无效: {0}")]
+    InvalidParams(String),
+    #[error("编目错误: {0}")]
+    Catalog(#[from] CatalogError),
+    #[error("索引错误: {0}")]
+    Index(#[from] IndexError),
+    #[error("序列化错误: {0}")]
+    Serialization(String),
+}
+
+impl DaemonError {
+    fn code(&self) -> &'static str {
+        match self {
+            DaemonError::UnknownWorkspace(_) => "WORKSPACE_NOT_FOUND",
+            DaemonError::UnknownMethod(_) => "METHOD_NOT_FOUND",
+            DaemonError::InvalidParams(_) => "INVALID_PARAMS",
+            DaemonError::Catalog(CatalogError::WorkspaceNotFound(_)) => "WORKSPACE_NOT_FOUND",
+            DaemonError::Catalog(_) => "CATALOG_ERROR",
+            DaemonError::Index(IndexError::DocumentUnavailable(_)) => "DOCUMENT_UNAVAILABLE",
+            DaemonError::Index(IndexError::InvalidRange(_)) => "INVALID_RANGE",
+            DaemonError::Index(IndexError::StaleContent(_)) => "INDEX_STALE",
+            DaemonError::Index(IndexError::PathForbidden(_)) => "PATH_FORBIDDEN",
+            DaemonError::Index(IndexError::Unsupported(_)) => "UNSUPPORTED_CONTENT",
+            DaemonError::Index(_) => "INDEX_ERROR",
+            DaemonError::Serialization(_) => "SERIALIZATION_ERROR",
+        }
+    }
+
+    fn reason_code(&self) -> Option<PolicyReasonCode> {
+        match self {
+            DaemonError::UnknownWorkspace(_) => Some(PolicyReasonCode::PolicyError),
+            DaemonError::UnknownMethod(_) => None,
+            DaemonError::InvalidParams(_) => Some(PolicyReasonCode::PolicyError),
+            DaemonError::Catalog(_) => Some(PolicyReasonCode::PolicyError),
+            DaemonError::Index(IndexError::DocumentUnavailable(_)) => {
+                Some(PolicyReasonCode::ScopeForbidden)
+            }
+            DaemonError::Index(IndexError::PathForbidden(reason)) => Some(*reason),
+            DaemonError::Index(_) => Some(PolicyReasonCode::PolicyError),
+            DaemonError::Serialization(_) => Some(PolicyReasonCode::PolicyError),
+        }
+    }
+}

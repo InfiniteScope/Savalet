@@ -1,19 +1,252 @@
 //! Savalet 常驻数据面守护进程（`savaletd`）。
 //!
-//! 本可执行入口只负责装配底层 crates 与暴露 Local IPC v1 接口，
-//! 具体监听循环、SQLite 初始化与本地 IPC Server 监听由工作包 A（OpenCode）实现。
+//! 装配 `savalet-security` / `savalet-catalog` / `savalet-index` / `savalet-watcher`，
+//! 并通过本地回环 HTTP 暴露 `interface-contracts.md` 第 10 节定义的 IPC v1 方法。
 
-use savalet_protocol::{HealthResult, IpcResponse, IPC_PROTOCOL_VERSION};
+mod config;
+mod daemon;
+mod server;
 
-fn main() {
-    let health = IpcResponse::success(
-        "boot_check",
-        HealthResult {
-            version: format!("0.1.0-skeleton ({IPC_PROTOCOL_VERSION})"),
-            workspaces_ready: 0,
-            index_queue_depth: 0,
-        },
+use crate::config::RuntimeConfig;
+use crate::daemon::Daemon;
+use savalet_index::{EmbeddingProvider, HashingEmbedding};
+use savalet_protocol::ScanMode;
+use std::error::Error;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("savaletd: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
+    let args = parse_args(std::env::args().skip(1))?;
+
+    if args.help {
+        print_help();
+        return Ok(());
+    }
+    if args.version {
+        println!("savaletd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    let config_path = args
+        .config
+        .clone()
+        .or_else(config::default_config_path)
+        .ok_or("找不到配置文件；请用 --config 指定，或创建 config/savalet.local.yaml")?;
+
+    let mut runtime = config::load(&config_path, args.port)?;
+    if args.no_watch {
+        runtime.watcher_enabled = false;
+    }
+
+    let policy = config::load_policy(args.policy.as_deref())?;
+    let embedder = build_embedder(&runtime)?;
+
+    // 先绑定端口拿到实际地址（支持 port=0 的测试场景），再初始化数据库与索引。
+    let listener = tokio::net::TcpListener::bind(runtime.bind_addr).await?;
+    let bound = listener.local_addr()?;
+
+    let daemon = Arc::new(Daemon::new(&runtime, Arc::clone(&policy), embedder)?);
+
+    // 启动脚本与集成测试依赖这一行拿到真实端口。
+    println!("savaletd listening on http://{bound}/ipc/v1");
+    std::io::stdout().flush()?;
+
+    if runtime.watcher_enabled {
+        start_watcher(Arc::clone(&daemon), Arc::clone(&policy), &runtime);
+    }
+    start_reconciler(Arc::clone(&daemon), &runtime);
+
+    server::serve(daemon, listener).await?;
+    Ok(())
+}
+
+fn start_watcher(
+    daemon: Arc<Daemon>,
+    policy: Arc<savalet_security::SecurityPolicy>,
+    runtime: &RuntimeConfig,
+) {
+    match savalet_watcher::start_watcher(
+        daemon.workspace_roots(),
+        policy,
+        runtime.debounce_ms,
+    ) {
+        Ok(handle) => {
+            for warning in handle.watch_errors() {
+                eprintln!("savaletd: 文件监听警告：{warning}");
+            }
+
+            let result = std::thread::Builder::new()
+                .name("savalet-watcher-consumer".to_string())
+                .spawn(move || {
+                    while let Some(event) = handle.recv() {
+                        // 监听只负责标脏；真正扫描与索引在这里串行执行。
+                        if let Err(err) = daemon.scan_workspace(
+                            &event.workspace_id,
+                            ScanMode::Incremental,
+                        ) {
+                            eprintln!(
+                                "savaletd: 监听事件触发扫描失败 {}: {err}",
+                                event.workspace_id
+                            );
+                        }
+                    }
+                });
+
+            if let Err(err) = result {
+                eprintln!("savaletd: 无法启动监听消费线程：{err}");
+            }
+        }
+        Err(err) => {
+            eprintln!("savaletd: 文件监听未启动，将依赖手动/定期对账：{err}");
+        }
+    }
+}
+
+fn start_reconciler(daemon: Arc<Daemon>, runtime: &RuntimeConfig) {
+    if runtime.reconcile_interval_secs == 0 {
+        return;
+    }
+
+    let workspace_ids = daemon.workspace_ids();
+    let interval = Duration::from_secs(runtime.reconcile_interval_secs);
+
+    let result = std::thread::Builder::new()
+        .name("savalet-reconciler".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(interval);
+            for workspace_id in &workspace_ids {
+                // 全量对账负责兜住监听漏事件、进程重启与手工改动。
+                if let Err(err) = daemon.scan_workspace(workspace_id, ScanMode::Full) {
+                    eprintln!("savaletd: 定期对账失败 {workspace_id}: {err}");
+                }
+            }
+        });
+
+    if let Err(err) = result {
+        eprintln!("savaletd: 无法启动定期对账线程：{err}");
+    }
+}
+
+fn build_embedder(
+    runtime: &RuntimeConfig,
+) -> Result<Option<Arc<dyn EmbeddingProvider>>, Box<dyn Error>> {
+    match runtime.embedding_provider.to_lowercase().as_str() {
+        "" | "disabled" => Ok(None),
+        "hashing" => Ok(Some(Arc::new(HashingEmbedding::new(
+            runtime.embedding_dimensions,
+        )?))),
+        other => {
+            // 数据面首版不直接调用远端 Embedding 服务，避免把本地数据面变成网络客户端。
+            eprintln!(
+                "savaletd: embedding provider `{other}` 未在 Rust 数据面实现，降级为纯词法检索；\
+                 如需本地验证混合检索可配置 provider: hashing"
+            );
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Args {
+    config: Option<PathBuf>,
+    policy: Option<PathBuf>,
+    port: Option<u16>,
+    no_watch: bool,
+    help: bool,
+    version: bool,
+}
+
+fn parse_args<I>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut parsed = Args::default();
+    let mut iter = args.into_iter();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--config" => {
+                parsed.config = Some(PathBuf::from(
+                    iter.next().ok_or("--config 缺少路径参数")?,
+                ));
+            }
+            "--policy" => {
+                parsed.policy = Some(PathBuf::from(
+                    iter.next().ok_or("--policy 缺少路径参数")?,
+                ));
+            }
+            "--port" => {
+                let value = iter.next().ok_or("--port 缺少端口参数")?;
+                parsed.port = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--port 端口无效: {value}"))?,
+                );
+            }
+            "--no-watch" => parsed.no_watch = true,
+            "--help" | "-h" => parsed.help = true,
+            "--version" | "-V" => parsed.version = true,
+            other => return Err(format!("未知参数: {other}（使用 --help 查看用法）")),
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn print_help() {
+    println!(
+        "savaletd {} — Savalet 本地数据面守护进程\n\
+         \n\
+         用法: savaletd [选项]\n\
+         \n\
+         选项:\n\
+           --config <路径>   主配置文件（默认 config/savalet.local.yaml，其次示例配置）\n\
+           --policy <路径>   安全策略文件（默认 config/policy.default.yaml）\n\
+           --port <端口>     覆盖 ipc.endpoint 中的端口，0 表示随机可用端口\n\
+           --no-watch        关闭 OS 文件监听，仅保留手动/定期对账\n\
+           -h, --help        显示帮助\n\
+           -V, --version     显示版本",
+        env!("CARGO_PKG_VERSION")
     );
-    let output = serde_json::to_string_pretty(&health).expect("serialize health response");
-    println!("{output}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_flags() {
+        let args = parse_args(
+            vec![
+                "--config".to_string(),
+                "a.yaml".to_string(),
+                "--policy".to_string(),
+                "p.yaml".to_string(),
+                "--port".to_string(),
+                "0".to_string(),
+                "--no-watch".to_string(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(args.config.unwrap(), PathBuf::from("a.yaml"));
+        assert_eq!(args.policy.unwrap(), PathBuf::from("p.yaml"));
+        assert_eq!(args.port, Some(0));
+        assert!(args.no_watch);
+    }
+
+    #[test]
+    fn rejects_unknown_flag() {
+        assert!(parse_args(vec!["--nope".to_string()]).is_err());
+    }
 }
