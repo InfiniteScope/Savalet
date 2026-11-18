@@ -195,8 +195,10 @@ pub fn resolve_path(
         .ok_or_else(|| deny(PolicyReasonCode::PathForbidden))?;
 
     if op == PathOperation::WriteNote {
-        // 只允许主人私有的 owner-private 工作区，且仅限文本类扩展名。
-        if workspace.visibility != "owner-private" || !is_note_extension(file_name) {
+        // 禁止对公开作用域写笔记；仅允许主人私有（owner-private）或工作区作用域（ws:*），且仅限文本扩展名。
+        let writable_scope =
+            workspace.visibility == "owner-private" || workspace.visibility.starts_with("ws:");
+        if !writable_scope || !is_note_extension(file_name) {
             return Err(deny(PolicyReasonCode::PathForbidden));
         }
     }

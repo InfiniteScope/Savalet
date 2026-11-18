@@ -198,6 +198,21 @@ mod tests {
         );
         assert!(allowed.allowed, "私有笔记应允许写入: {allowed:?}");
 
+        // ws:* 作用域的工作区同样允许受控写入笔记（实际写前仍受 daemon allow_owner_write 开关约束）
+        let ws_scoped = WorkspaceRoot {
+            workspace_id: "ws_notes".to_string(),
+            root_path: private_ws.root_path.clone(),
+            visibility: "ws:notes".to_string(),
+        };
+        let ws_allowed = check_path(
+            &policy,
+            &ws_scoped,
+            &["ws:notes".to_string()],
+            "notes/new.md",
+            PathOperation::WriteNote,
+        );
+        assert!(ws_allowed.allowed, "ws:* 笔记工作区应允许写入: {ws_allowed:?}");
+
         // 非文本扩展名拒绝
         let exe = check_path(
             &policy,
