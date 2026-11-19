@@ -50,6 +50,22 @@ test("mock client filters catalog and search by visible_scopes", async () => {
   assert.equal(guestCatalog.total, 1);
   assert.equal(guestCatalog.files[0]?.doc_id, "d_pub");
 
+  const filteredCatalog = await client.listCatalog({
+    visible_scopes: ["blog-public"],
+    filters: { processing_depth: "deep-index", index_state: "indexed", path_prefix: "blog/" },
+    limit: 10,
+    offset: 0,
+  });
+  assert.equal(filteredCatalog.total, 1);
+
+  const emptyFiltered = await client.listCatalog({
+    visible_scopes: ["blog-public"],
+    filters: { path_prefix: "other/" },
+    limit: 10,
+    offset: 0,
+  });
+  assert.equal(emptyFiltered.total, 0);
+
   const pathCheck = await client.checkPath({
     visible_scopes: ["blog-public"],
     workspace_id: "ws_blog",

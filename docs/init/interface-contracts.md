@@ -313,7 +313,7 @@ hooks:
 |---|---|---|
 | `system.health` | `{}` | `{ version, workspaces_ready, index_queue_depth }` |
 | `workspace.scan` | `{ workspace_id, mode: "incremental" \| "full" }` | `{ scanned_files, changes_count, dirty_dirs[] }` |
-| `catalog.list` | `{ visible_scopes, workspace_id?, filters?, limit, offset }` | `{ files: FileRecord[], total }` |
+| `catalog.list` | `{ visible_scopes, workspace_id?, filters?: { processing_depth?, index_state?, path_prefix? }, limit, offset }` | `{ files: FileRecord[], total }` |
 | `changes.recent` | `{ visible_scopes, workspace_id?, since?, limit }` | `{ changes: ChangeRecord[], pending_count }` |
 | `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k }` | `{ hits: Evidence[] }` |
 | `index.slice` | `{ visible_scopes, doc_id, start_line, end_line }` | `{ evidence: Evidence, truncated, next_cursor? }` |

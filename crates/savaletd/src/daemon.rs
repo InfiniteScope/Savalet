@@ -228,9 +228,10 @@ impl Daemon {
             }
             "catalog.list" => {
                 let params: CatalogListParams = parse_params(params)?;
-                let (files, total) = self.catalog.list_files(
+                let (files, total) = self.catalog.list_files_filtered(
                     &params.visible_scopes,
                     params.workspace_id.as_deref(),
+                    params.filters.as_ref(),
                     params.limit,
                     params.offset,
                 )?;

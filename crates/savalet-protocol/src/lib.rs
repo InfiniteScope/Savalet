@@ -257,10 +257,19 @@ pub struct WorkspaceScanResult {
     pub dirty_dirs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogFilters {
+    pub processing_depth: Option<ProcessingDepth>,
+    pub index_state: Option<IndexState>,
+    pub path_prefix: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogListParams {
     pub visible_scopes: Vec<String>,
     pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub filters: Option<CatalogFilters>,
     pub limit: u32,
     pub offset: u32,
 }

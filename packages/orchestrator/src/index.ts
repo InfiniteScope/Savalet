@@ -35,7 +35,13 @@ export type {
 } from "./review.ts";
 export { buildSearchQuery } from "./routes/rag.ts";
 export { detectUserProfileIntent, handleUserProfileDirectQuery } from "./routes/profile.ts";
-export { resolveUserProfileScopeFilter, resolveWorkspaceScope } from "./profile-context.ts";
+export {
+  isExplicitRememberMessage,
+  resolveUserProfileScopeFilter,
+  resolveWorkspaceScope,
+  saveExplicitUserPreference,
+} from "./profile-context.ts";
+import { isExplicitRememberMessage } from "./profile-context.ts";
 
 const ENTRY_ACTIONS: Record<RouteKind, PolicyAction> = {
   DIRECT_QUERY: "catalog.read",
@@ -119,6 +125,21 @@ export async function handleRequest(
 
   try {
     const outcome = await dispatchRoute(ctx, deps, decision, meter, start);
+
+    // 仅在主人非直出且非显式记忆对话后，基于主人原始输入提炼隐式偏好草稿（绝不传入网页/文章原文）。
+    if (
+      ctx.viewer.role === "owner" &&
+      decision.route !== "DIRECT_QUERY" &&
+      !isExplicitRememberMessage(ctx.message) &&
+      deps.userProfile?.extractImplicitDrafts
+    ) {
+      try {
+        await deps.userProfile.extractImplicitDrafts(ctx, ctx.message);
+      } catch {
+        // 隐式提炼失败不得阻塞主问答交付。
+      }
+    }
+
     return {
       text: outcome.text,
       route: decision.route,

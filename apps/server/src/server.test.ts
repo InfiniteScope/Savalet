@@ -658,15 +658,14 @@ test("export defaults to active-only and owner non-direct chat triggers implicit
 
   const { base } = await startServer(t, {
     profile,
-    handler: async (ctx) => answer({ text: `ok:${ctx.viewer.role}`, route: "LOCAL_RAG" }),
   });
 
   // 访客对话绝不能触发画像提炼
-  const guestRes = await postJson(base, "/api/chat", { message: "以后回答用简洁条目" });
+  const guestRes = await postJson(base, "/api/chat", { message: "Tarjan 算法讲了什么" });
   assert.equal(guestRes.status, 200);
   assert.equal(extracted.length, 0);
 
-  // 主人非直出对话应触发隐式偏好提炼，且仅传入主人消息文本
+  // 主人非直出对话经真实 orchestrator 触发隐式偏好提炼，且仅传入主人消息文本
   const ownerRes = await postJson(
     base,
     "/api/chat",
@@ -686,4 +685,23 @@ test("export defaults to active-only and owner non-direct chat triggers implicit
   const payload = (await exported.json()) as { include_drafts: boolean; entries: Array<{ status: string }> };
   assert.equal(payload.include_drafts, false);
   assert.equal(payload.entries.every((entry) => entry.status === "active"), true);
+});
+
+test("disabling local-notes also blocks /api/admin/notes/confirm endpoint", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-"));
+  const config = makeConfig(notesRoot, {
+    plugins: {
+      "blog-public": { enabled: true },
+      "local-notes": { enabled: false },
+    },
+  });
+  const { base } = await startServer(t, { notesRoot, config });
+  const res = await postJson(
+    base,
+    "/api/admin/notes/confirm",
+    { workspace_id: "ws_notes", rel_path: "notes/blocked.md", content: "x", mode: "create" },
+    { Authorization: `Bearer ${OWNER_TOKEN}` },
+  );
+  assert.equal(res.status, 403);
+  assert.equal(((await res.json()) as Record<string, unknown>).error, "ACTION_FORBIDDEN");
 });

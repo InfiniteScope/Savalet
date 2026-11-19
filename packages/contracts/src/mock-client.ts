@@ -53,10 +53,15 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
     },
 
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {
+      const filters = params.filters;
+      const prefix = filters?.path_prefix?.replace(/\\/g, "/");
       const scoped = files.filter(
         (f) =>
           params.visible_scopes.includes(f.visibility) &&
-          (!params.workspace_id || f.workspace_id === params.workspace_id),
+          (!params.workspace_id || f.workspace_id === params.workspace_id) &&
+          (!filters?.processing_depth || f.processing_depth === filters.processing_depth) &&
+          (!filters?.index_state || f.index_state === filters.index_state) &&
+          (!prefix || f.rel_path.startsWith(prefix)),
       );
       const sliced = scoped.slice(params.offset, params.offset + params.limit);
       return { files: sliced, total: scoped.length };

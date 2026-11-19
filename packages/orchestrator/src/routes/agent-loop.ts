@@ -1,4 +1,11 @@
-import type { Evidence, RequestContext, RouteDecision, ToolResult } from "@savalet/contracts";
+import type {
+  Evidence,
+  RequestContext,
+  RouteDecision,
+  ToolCall,
+  ToolResult,
+  UserProfileCategory,
+} from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import {
   LlmGatewayError,
@@ -6,8 +13,17 @@ import {
   type PromptEnvelope,
   type UsageMeter,
 } from "@savalet/llm-gateway";
-import { ToolRuntime, createCoreToolAdapters } from "@savalet/tool-runtime";
-import { loadUserProfilePrefix } from "../profile-context.ts";
+import {
+  ToolRuntime,
+  createCoreToolAdapters,
+  type ToolDescriptor,
+} from "@savalet/tool-runtime";
+import {
+  buildExplicitPreferenceInput,
+  isExplicitRememberMessage,
+  loadUserProfilePrefix,
+  saveExplicitUserPreference,
+} from "../profile-context.ts";
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
 import {
   JSON_INSTRUCTION,
@@ -28,6 +44,15 @@ import {
   withTimeout,
 } from "../shared.ts";
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
+
+const USER_PROFILE_REMEMBER_TOOL = "user_profile.remember";
+const VALID_CATEGORIES: ReadonlySet<string> = new Set([
+  "communication",
+  "coding_style",
+  "interest",
+  "workflow",
+  "constraint",
+]);
 
 function collectToolEvidence(
   result: ToolResult,
@@ -68,7 +93,7 @@ function formatToolObservation(call: { tool_name: string }, result: ToolResult):
   return `工具 ${call.tool_name} 返回：${redactText(truncate(serialized, MAX_AGENT_OBSERVATION_CHARS))}`;
 }
 
-function resolveToolRuntime(deps: OrchestratorDeps): ToolRuntime {
+function resolveBaseRuntime(deps: OrchestratorDeps): ToolRuntime {
   if (deps.tools) return deps.tools;
   const runtime = new ToolRuntime({
     audit: deps.audit,
@@ -79,6 +104,93 @@ function resolveToolRuntime(deps: OrchestratorDeps): ToolRuntime {
     runtime.register(tool);
   }
   return runtime;
+}
+
+/**
+ * 构建带请求级 `user_profile.remember` 工具的运行时视图：
+ * 既复用上层传入的 `deps.tools`（如 ApprovalCapturingRuntime），又不污染共享实例。
+ */
+function buildAgentToolRuntime(
+  ctx: RequestContext,
+  deps: OrchestratorDeps,
+  onExplicitSaved: () => void,
+): { listTools: () => ToolDescriptor[]; invoke: (ctx: RequestContext, call: ToolCall) => Promise<ToolResult> } {
+  const base = resolveBaseRuntime(deps);
+  const canRemember =
+    ctx.viewer.role === "owner" && typeof deps.userProfile?.upsertEntry === "function";
+  if (!canRemember || base.has(USER_PROFILE_REMEMBER_TOOL)) {
+    return base;
+  }
+
+  const localOverlay = new ToolRuntime({ audit: deps.audit });
+  localOverlay.register({
+    name: USER_PROFILE_REMEMBER_TOOL,
+    action: "profile.user.write",
+    description:
+      "将主人明确陈述的长期偏好写入局部用户画像并立即生效（origin=explicit, status=active）。",
+    parameters: {
+      type: "object",
+      properties: {
+        scope: { type: "string" },
+        category: { type: "string" },
+        key: { type: "string" },
+        value: { type: "string" },
+      },
+      required: ["value"],
+      additionalProperties: false,
+    },
+    resolveTarget: (args) => {
+      const prepared = buildExplicitPreferenceInput(ctx, {
+        ...(typeof args.scope === "string" ? { scope: args.scope } : {}),
+      });
+      return prepared ? { scope: prepared.scope } : { scope: "owner-private" };
+    },
+    execute: async (callCtx, args) => {
+      const category =
+        typeof args.category === "string" && VALID_CATEGORIES.has(args.category)
+          ? (args.category as UserProfileCategory)
+          : undefined;
+      const saved = await saveExplicitUserPreference(callCtx, deps, {
+        ...(typeof args.scope === "string" ? { scope: args.scope } : {}),
+        ...(category ? { category } : {}),
+        ...(typeof args.key === "string" ? { key: args.key } : {}),
+        ...(typeof args.value === "string" ? { value: args.value } : {}),
+      });
+      if (!saved.ok) {
+        return {
+          call_id: "",
+          status: "denied",
+          content: { reason_code: saved.reason_code },
+          evidence_ids: [],
+          truncated: false,
+        };
+      }
+      onExplicitSaved();
+      return {
+        call_id: "",
+        status: "success",
+        content: {
+          entry_id: saved.entry.entry_id,
+          scope: saved.entry.scope,
+          category: saved.entry.category,
+          key: saved.entry.key,
+          value: saved.entry.value,
+          status: saved.entry.status,
+          origin: saved.entry.origin,
+        },
+        evidence_ids: [],
+        truncated: false,
+      };
+    },
+  });
+
+  return {
+    listTools: () => [...base.listTools(), ...localOverlay.listTools()],
+    invoke: (callCtx, call) =>
+      call.tool_name === USER_PROFILE_REMEMBER_TOOL
+        ? localOverlay.invoke(callCtx, call)
+        : base.invoke(callCtx, call),
+  };
 }
 
 export async function handleAgentLoop(
@@ -93,6 +205,7 @@ export async function handleAgentLoop(
   const collected = new Map<string, Evidence>();
   const deniedCounts = new Map<string, number>();
   const budget = decision.budget;
+  const explicitInstruction = isExplicitRememberMessage(ctx.message);
 
   if (budget.model_tier === "none" || budget.max_steps <= 0) {
     return {
@@ -102,17 +215,34 @@ export async function handleAgentLoop(
       warnings: ["BUDGET_EXHAUSTED"],
     };
   }
+
+  // 未配置 LLM 时，如果为主人显式偏好指令且画像服务就绪，走确定性策略校验与显式写入闭环。
   if (!deps.llm) {
+    if (explicitInstruction && ctx.viewer.role === "owner" && deps.userProfile?.upsertEntry) {
+      const saved = await saveExplicitUserPreference(ctx, deps);
+      if (saved.ok) {
+        return {
+          text: `已记录到局部用户画像（作用域 ${saved.entry.scope}，状态 ${saved.entry.status}）：[${saved.entry.category}] ${saved.entry.key} = ${saved.entry.value}`,
+          evidence_ids: [],
+          content_version: `user-profile:${saved.entry.entry_id}`,
+          warnings,
+        };
+      }
+      warnings.push(`USER_PROFILE_WRITE_DENIED:${saved.reason_code}`);
+    }
     return {
       text: "未配置模型网关，无法执行多步循环。",
       evidence_ids: [],
       content_version: "none",
-      warnings: ["LLM_GATEWAY_NOT_CONFIGURED"],
+      warnings: uniqueStrings([...warnings, "LLM_GATEWAY_NOT_CONFIGURED"]),
     };
   }
 
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
-  const runtime = resolveToolRuntime(deps);
+  let explicitSaved = false;
+  const runtime = buildAgentToolRuntime(ctx, deps, () => {
+    explicitSaved = true;
+  });
   const toolSpecs = runtime.listTools().map((tool) => ({
     name: tool.name,
     description: tool.description,
@@ -227,6 +357,23 @@ export async function handleAgentLoop(
       warnings.push("TOOL_DENIED_REPEATED");
       stoppedEarly = true;
       break;
+    }
+  }
+
+  // 若主人下达了明确的“请记住：...”指令但模型未调用写入工具，兜底走策略核并显式写入 active。
+  if (
+    explicitInstruction &&
+    !explicitSaved &&
+    ctx.viewer.role === "owner" &&
+    deps.userProfile?.upsertEntry
+  ) {
+    const fallbackSaved = await saveExplicitUserPreference(ctx, deps);
+    if (fallbackSaved.ok) {
+      explicitSaved = true;
+      if (!completed || finalText.length === 0) {
+        finalText = `已记录到局部用户画像（作用域 ${fallbackSaved.entry.scope}，状态 ${fallbackSaved.entry.status}）：[${fallbackSaved.entry.category}] ${fallbackSaved.entry.key} = ${fallbackSaved.entry.value}`;
+        completed = true;
+      }
     }
   }
 

@@ -49,10 +49,23 @@ export async function resolveCorpusProfile(
   }
 
   if (deps.corpusProfileService) {
-    const workspaceId =
-      typeof ctx.location?.workspace_id === "string" ? ctx.location.workspace_id : "";
     const scope = resolveWorkspaceScope(ctx) ?? effectiveVisibleScopes(ctx)[0] ?? "";
-    if (workspaceId.length === 0 || scope.length === 0) return null;
+    if (scope.length === 0) return null;
+    let workspaceId =
+      typeof ctx.location?.workspace_id === "string" ? ctx.location.workspace_id : "";
+    if (workspaceId.length === 0) {
+      try {
+        const listed = await deps.ipc.listCatalog({
+          visible_scopes: [scope],
+          limit: 1,
+          offset: 0,
+        });
+        workspaceId = listed.files?.[0]?.workspace_id ?? "";
+      } catch {
+        workspaceId = "";
+      }
+    }
+    if (workspaceId.length === 0) return null;
     return await deps.corpusProfileService.getOrCompile(ctx, workspaceId, scope);
   }
   return null;

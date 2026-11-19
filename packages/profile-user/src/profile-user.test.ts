@@ -410,3 +410,16 @@ test("owner cannot write another user's profile or export an invisible scope", a
     );
   });
 });
+
+test("extractImplicitDrafts preserves ws: prefixed workspace_id as ws scope", async () => {
+  await withService(async (service) => {
+    const ctx = ownerCtx("ws:savalet");
+    const drafts = await service.extractImplicitDrafts(
+      ctx,
+      "以后回答技术问题，先给结论再展开推导。",
+    );
+    assert.equal(drafts.length, 1);
+    assert.equal(drafts[0]?.scope, "ws:savalet");
+    assert.equal(drafts[0]?.status, "draft");
+  });
+});

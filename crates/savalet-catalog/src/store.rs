@@ -9,7 +9,7 @@ use crate::{
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 use savalet_protocol::{
-    ChangeRecord, ChangeType, FileRecord, IndexState, ProcessingDepth, ScanMode,
+    CatalogFilters, ChangeRecord, ChangeType, FileRecord, IndexState, ProcessingDepth, ScanMode,
     WorkspaceScanResult,
 };
 use savalet_security::{
@@ -667,6 +667,17 @@ impl CatalogStore for SqliteCatalog {
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<FileRecord>, u64), CatalogError> {
+        self.list_files_filtered(visible_scopes, workspace_id, None, limit, offset)
+    }
+
+    fn list_files_filtered(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        filters: Option<&CatalogFilters>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<(Vec<FileRecord>, u64), CatalogError> {
         if visible_scopes.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -683,6 +694,28 @@ impl CatalogStore for SqliteCatalog {
         if let Some(workspace_id) = workspace_id {
             where_clause.push_str(" AND workspace_id = ?");
             values.push(Value::Text(workspace_id.to_string()));
+        }
+
+        if let Some(filters) = filters {
+            if let Some(depth) = filters.processing_depth {
+                where_clause.push_str(" AND processing_depth = ?");
+                values.push(Value::Text(depth_to_str(depth).to_string()));
+            }
+            if let Some(state) = filters.index_state {
+                where_clause.push_str(" AND index_state = ?");
+                values.push(Value::Text(index_state_to_str(state).to_string()));
+            }
+            if let Some(prefix) = filters.path_prefix.as_deref() {
+                let normalized = prefix.replace('\\', "/");
+                if !normalized.is_empty() {
+                    let escaped = normalized
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_");
+                    where_clause.push_str(" AND rel_path LIKE ? ESCAPE '\\'");
+                    values.push(Value::Text(format!("{escaped}%")));
+                }
+            }
         }
 
         let conn = self.conn()?;
@@ -1405,6 +1438,34 @@ mod tests {
             .unwrap();
         assert_eq!(recent.changes.len(), 1);
         assert_eq!(recent.changes[0].rel_path, "content/new.md");
+    }
+
+    #[test]
+    fn list_files_filtered_applies_optional_filters() {
+        let temp = TempDir::new("filters");
+        let root = temp.path().join("workspace");
+        let ws = workspace(&root, "blog-public");
+        let catalog = open_catalog();
+        catalog
+            .register_workspace(&ws, ProcessingDepth::DeepIndex)
+            .unwrap();
+
+        write(&root.join("content/blog/a.md"), "# A\n");
+        write(&root.join("assets/logo.png"), "png-bytes");
+        catalog
+            .scan_workspace_detailed(&ws, ScanMode::Incremental)
+            .unwrap();
+
+        let filters = CatalogFilters {
+            processing_depth: Some(ProcessingDepth::DeepIndex),
+            index_state: Some(IndexState::Pending),
+            path_prefix: Some("content/blog/".to_string()),
+        };
+        let (files, total) = catalog
+            .list_files_filtered(&["blog-public".to_string()], None, Some(&filters), 10, 0)
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(files[0].rel_path, "content/blog/a.md");
     }
 }
 

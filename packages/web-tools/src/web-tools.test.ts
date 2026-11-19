@@ -70,8 +70,14 @@ test("SSRF guard rejects loopback, link-local, private, reserved and non-http UR
     "http://172.16.0.1/",
     "http://0.0.0.0/",
     "http://[::1]/",
+    "http://[::]/",
+    "http://[::127.0.0.1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://[fec0::1]/",
     "http://[fe80::1]/",
     "http://[fc00::1]/",
+    "http://[64:ff9b::127.0.0.1]/",
+    "http://[100::1]/",
     "file:///etc/passwd",
     "ftp://example.com/file",
   ];
@@ -92,6 +98,9 @@ test("SSRF guard rejects loopback, link-local, private, reserved and non-http UR
   assert.equal(isBlockedAddress("127.0.0.1"), true);
   assert.equal(isBlockedAddress("93.184.216.34"), false);
   assert.equal(isBlockedAddress("::ffff:127.0.0.1"), true);
+  assert.equal(isBlockedAddress("::127.0.0.1"), true);
+  assert.equal(isBlockedAddress("fec0::1"), true);
+  assert.equal(isBlockedAddress("2606:2800:220:1:248:1893:25c8:1946"), false);
 });
 
 test("DNS resolution to private address is rejected", async () => {

@@ -20,7 +20,9 @@ pub use meta::{
 pub use store::SqliteCatalog;
 pub use time::{mtime_nanos, normalize_datetime, now_iso};
 
-use savalet_protocol::{ChangeRecord, FileRecord, ProcessingDepth, ScanMode, WorkspaceScanResult};
+use savalet_protocol::{
+    CatalogFilters, ChangeRecord, FileRecord, ProcessingDepth, ScanMode, WorkspaceScanResult,
+};
 use savalet_security::{SecurityError, WorkspaceRoot};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -81,6 +83,17 @@ pub trait CatalogStore: Send + Sync {
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<FileRecord>, u64), CatalogError>;
+
+    fn list_files_filtered(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        _filters: Option<&CatalogFilters>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<(Vec<FileRecord>, u64), CatalogError> {
+        self.list_files(visible_scopes, workspace_id, limit, offset)
+    }
 
     fn list_recent_changes(
         &self,

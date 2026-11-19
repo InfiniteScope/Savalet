@@ -300,9 +300,16 @@ export interface WorkspaceScanResult {
   dirty_dirs: string[];
 }
 
+export interface CatalogFilters {
+  processing_depth?: ProcessingDepth;
+  index_state?: IndexState;
+  path_prefix?: string;
+}
+
 export interface CatalogListParams {
   visible_scopes: string[];
   workspace_id?: string;
+  filters?: CatalogFilters;
   limit: number;
   offset: number;
 }

@@ -438,15 +438,6 @@ export async function createSavaletServer(
       addGuestTokens(answer.usage.input_tokens + answer.usage.output_tokens);
     }
 
-    // 仅在主人非直出对话后，只对主人原始输入（不含不可信网页/文章内容）提炼隐式偏好草稿。
-    if (owner && services.profile_user && answer.route !== "DIRECT_QUERY") {
-      try {
-        await services.profile_user.extractImplicitDrafts(ctx, message);
-      } catch {
-        // 画像提炼失败不得影响主问答返回。
-      }
-    }
-
     if (!stream) {
       sendJson(res, 200, {
         request_id: ctx.request_id,
@@ -641,6 +632,10 @@ export async function createSavaletServer(
 
     if (path === "/api/admin/notes/confirm") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!runtime.plugin_host.isEnabled("local-notes")) {
+        sendFailure(res, 403, "ACTION_FORBIDDEN");
+        return;
+      }
       const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
       if (!body.ok || !body.value) {
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");

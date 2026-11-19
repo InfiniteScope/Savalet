@@ -4,7 +4,10 @@ import type {
   RequestContext,
   RouteDecision,
   SavaletdClient,
+  UserProfileCategory,
+  UserProfileEntry,
   UserProfileExport,
+  UserProfileOrigin,
 } from "@savalet/contracts";
 import type { AuditTrail, SlidingWindowRateLimiter } from "@savalet/policy-core";
 import type { LlmGateway, UsageMeter } from "@savalet/llm-gateway";
@@ -32,6 +35,18 @@ export type WebSearchSource =
   | WebSearchProvider
   | ((ctx: RequestContext) => Promise<WebEvidenceBatch>);
 
+export interface UpsertUserProfileInput {
+  user_id: string;
+  scope: string;
+  category: UserProfileCategory;
+  key: string;
+  value: string;
+  origin: UserProfileOrigin;
+  source_session_id: string;
+  excerpt: string;
+  confidence?: number;
+}
+
 /**
  * 与 `@savalet/profile-user` 的 `UserProfileService` 结构化兼容的最小接口。
  *
@@ -43,6 +58,11 @@ export interface UserProfileService {
     ctx: RequestContext,
     options: { scope_filter: string[]; include_drafts?: boolean },
   ): Promise<UserProfileExport>;
+  upsertEntry?(ctx: RequestContext, input: UpsertUserProfileInput): Promise<UserProfileEntry>;
+  extractImplicitDrafts?(
+    ctx: RequestContext,
+    conversationSnippet: string,
+  ): Promise<UserProfileEntry[]>;
 }
 
 /** 与 `@savalet/profile-corpus` 的 `CorpusProfileService` 结构化兼容的最小接口。 */

@@ -329,22 +329,23 @@ export function isBlockedAddress(address: string): boolean {
   if (family === 6) {
     const groups = parseIpv6(normalized);
     if (!groups) return true;
-    const allZero = groups.every((group) => group === 0);
-    if (allZero) return true;
-    if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return true;
+    // IPv4-compatible（::/96，含 ::、::1 与 ::127.0.0.1）：全部拒绝。
+    if (groups.slice(0, 6).every((group) => group === 0)) return true;
+    // IPv4-mapped（::ffff:0:0/96）：提取内嵌 IPv4 并按 IPv4 规则校验。
     if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
       const ipv4 = `${groups[6]! >> 8}.${groups[6]! & 0xff}.${groups[7]! >> 8}.${groups[7]! & 0xff}`;
       return isBlockedAddress(ipv4);
     }
+
+    // 仅允许明确分配的公网单播段 2000::/3；其余 fec0::/10（site-local）、fc00::/7、fe80::/10、ff00::/8、64:ff9b::/96、100::/64 等保留/私网/未来段默认全拒。
     const first = groups[0]!;
-    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
-    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    if (first === 0x2001 && groups[1] === 0x0db8) return true; // documentation
-    if (first === 0x2001 && (groups[1]! & 0xfff0) === 0x0010) return true; // ORCHID
-    if (first === 0x2001 && groups[1] === 0x0000) return true; // Teredo
-    if (first === 0x2002) return true; // 6to4
-    if (first === 0x0064 && groups[1] === 0xff9b) return true; // NAT64
+    if ((first & 0xe000) !== 0x2000) return true;
+
+    // 2000::/3 内仍需剔除文档、IETF 特殊用途（含 Teredo/ORCHID/基准测试）、6to4 与废弃 6bone。
+    if (first === 0x2001 && groups[1] === 0x0db8) return true; // 2001:db8::/32 documentation
+    if (first === 0x2001 && (groups[1]! & 0xfe00) === 0x0000) return true; // 2001:0::/23 IETF protocol assignments (Teredo/ORCHID/benchmarking)
+    if (first === 0x2002) return true; // 2002::/16 6to4
+    if (first === 0x3ffe) return true; // 3ffe::/16 deprecated 6bone
     return false;
   }
 

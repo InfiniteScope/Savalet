@@ -561,9 +561,13 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
 
     const created: UserProfileEntry[] = [];
     const seen = new Set<string>();
+    const rawWorkspaceId =
+      typeof ctx.location?.workspace_id === "string" ? ctx.location.workspace_id.trim() : "";
     const workspaceScope = normalizeScope(
-      ctx.location?.workspace_id
-        ? `ws:${ctx.location.workspace_id.replace(/^ws[_-]/, "")}`
+      rawWorkspaceId.length > 0
+        ? rawWorkspaceId.startsWith("ws:")
+          ? rawWorkspaceId
+          : `ws:${rawWorkspaceId.replace(/^ws[_-]/, "")}`
         : "global",
     );
     if (workspaceScope && workspaceScope !== "global" && !isVisibleScope(ctx, workspaceScope)) {

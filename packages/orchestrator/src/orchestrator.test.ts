@@ -962,3 +962,108 @@ test("webTools and corpusProfileService can be injected without changing route c
   assert.equal(corpusCalls, 1);
   assert.deepEqual(corpusAnswer.evidence_ids, ["ev_pub"]);
 });
+
+test("explicit remember instruction writes active explicit user_profile entry via production AGENT_LOOP", async () => {
+  const upserted: Array<{
+    origin: string;
+    scope: string;
+    category: string;
+    key: string;
+    value: string;
+  }> = [];
+  const savedEntry = makeProfileEntry({
+    entry_id: "up_explicit_1",
+    scope: "ws:notes",
+    category: "communication",
+    key: "response_conciseness",
+    value: "以后回答尽量简洁。",
+    status: "active",
+    origin: "explicit",
+  });
+  let implicitCalls = 0;
+
+  const userProfile = {
+    async exportProfile(
+      _ctx: RequestContext,
+      options: { scope_filter: string[]; include_drafts?: boolean },
+    ) {
+      return {
+        schema_version: "savalet.user_profile.v1" as const,
+        exported_at: "2026-11-19T00:00:00Z",
+        user_id: "local_owner",
+        scope_filter: options.scope_filter,
+        include_drafts: options.include_drafts === true,
+        entries: upserted.length > 0 ? [savedEntry] : [],
+        markdown_snippet: upserted.length > 0 ? "- [communication] response_conciseness: 以后回答尽量简洁。" : "",
+      };
+    },
+    async upsertEntry(_ctx: RequestContext, input: {
+      origin: string;
+      scope: string;
+      category: string;
+      key: string;
+      value: string;
+    }) {
+      upserted.push({
+        origin: input.origin,
+        scope: input.scope,
+        category: input.category,
+        key: input.key,
+        value: input.value,
+      });
+      return savedEntry;
+    },
+    async extractImplicitDrafts() {
+      implicitCalls += 1;
+      return [];
+    },
+  };
+
+  // 1) 无 LLM 时仍可通过确定性策略校验直写 explicit/active，且不误触发隐式草稿
+  const noLlmAnswer = await handleRequest(ownerCtx("请记住：以后回答尽量简洁。"), {
+    ipc: makeDataset(),
+    userProfile,
+  });
+  assert.equal(noLlmAnswer.route, "AGENT_LOOP");
+  assert.equal(upserted.length, 1);
+  assert.equal(upserted[0]?.origin, "explicit");
+  assert.equal(upserted[0]?.scope, "ws:notes");
+  assert.equal(implicitCalls, 0);
+
+  // 2) 有 LLM 时通过 user_profile.remember 工具写入
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: "",
+        tool_calls: [
+          {
+            call_id: "call_rem_1",
+            tool_name: "user_profile.remember",
+            arguments: { value: "以后回答尽量简洁。", category: "communication" },
+          },
+        ],
+      },
+      {
+        text: JSON.stringify({ answer: "已记住：以后回答尽量简洁。", evidence_ids: [] }),
+      },
+    ],
+  });
+  const llmAnswer = await handleRequest(ownerCtx("请记住：以后回答尽量简洁。"), {
+    ipc: makeDataset(),
+    llm,
+    userProfile,
+  });
+  assert.equal(llmAnswer.route, "AGENT_LOOP");
+  assert.equal(upserted.length, 2);
+  assert.equal(upserted[1]?.origin, "explicit");
+  assert.equal(implicitCalls, 0);
+
+  // 3) 访客发“请记住：...”绝不能写入 user_profile
+  const guestRemember = await handleRequest(guestCtx("请记住：以后回答尽量简洁。"), {
+    ipc: makeDataset(),
+    llm,
+    userProfile,
+  });
+  assert.equal(guestRemember.route, "AGENT_LOOP");
+  assert.equal(upserted.length, 2);
+});
