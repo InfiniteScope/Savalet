@@ -6,8 +6,15 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "bin": {
+    "savalet-mcp": "./src/main.ts"
+  },
   "dependencies": {
     "@savalet/contracts": "workspace:*",
+    "@savalet/policy-core": "workspace:*",
     "@savalet/profile-user": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\""
   }
 }

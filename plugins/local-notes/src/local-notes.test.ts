@@ -1,0 +1,451 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type {
+  RequestContext,
+  SavaletdClient,
+  SecurityCheckPathParams,
+} from "@savalet/contracts";
+import { createMockSavaletdClient } from "@savalet/contracts";
+import { PluginHost } from "@savalet/plugin-host";
+import { ToolRuntime } from "@savalet/tool-runtime";
+import {
+  LOCAL_NOTES_TOOL_NAME,
+  createLocalNotesPlugin,
+  executeApprovedNoteWrite,
+  localNotesManifest,
+  type LocalNoteAuditEntry,
+  type LocalNotesWriteParams,
+} from "./index.ts";
+
+function ownerCtx(scopes: string[] = ["ws:notes"]): RequestContext {
+  return {
+    request_id: "req_notes_1",
+    session_id: "ses_notes_1",
+    message: "把总结记到笔记里",
+    received_at: "2026-11-18T10:00:00Z",
+    viewer: { role: "owner", user_id: "owner", visible_scopes: scopes },
+    location: { kind: "local", workspace_id: "ws_notes" },
+  };
+}
+
+function guestCtx(): RequestContext {
+  return {
+    request_id: "req_notes_guest",
+    session_id: "ses_notes_guest",
+    message: "帮我写笔记",
+    received_at: "2026-11-18T10:00:00Z",
+    viewer: { role: "guest", user_id: "anon", visible_scopes: ["blog-public"] },
+    location: { kind: "web", page_url: "https://infinitescope.site/blog" },
+  };
+}
+
+function makeIpc() {
+  const calls: SecurityCheckPathParams[] = [];
+  const base = createMockSavaletdClient();
+  const ipc: SavaletdClient = {
+    ...base,
+    async checkPath(params) {
+      calls.push(params);
+      return base.checkPath(params);
+    },
+  };
+  return { ipc, calls };
+}
+
+function makeTempRoot(): string {
+  return mkdtempSync(join(tmpdir(), "savalet-notes-"));
+}
+
+function baseParams(overrides: Partial<LocalNotesWriteParams> = {}): LocalNotesWriteParams {
+  return {
+    workspace_id: "ws_notes",
+    scope: "ws:notes",
+    rel_path: "notes/tarjan-review.md",
+    content: "# Tarjan 复盘\n\n- dfn/low\n",
+    mode: "create",
+    confirmed_by: "owner",
+    confirmed_at: "2026-11-18T10:01:00Z",
+    ...overrides,
+  };
+}
+
+test("local-notes manifest only declares the approval-gated note tool", () => {
+  assert.equal(localNotesManifest.id, "local-notes");
+  assert.deepEqual(localNotesManifest.provides.tools, [LOCAL_NOTES_TOOL_NAME]);
+  assert.deepEqual(localNotesManifest.hooks, []);
+  assert.deepEqual(localNotesManifest.requires.services, ["ipc_client", "policy_core"]);
+});
+
+test("local_notes.write always returns pending_approval and never writes", async () => {
+  const root = makeTempRoot();
+  try {
+    const { ipc, calls } = makeIpc();
+    const runtime = new ToolRuntime();
+    const host = new PluginHost({ tool_runtime: runtime, ipc });
+    host.register(createLocalNotesPlugin());
+    assert.equal(await host.enable("local-notes"), true);
+    assert.equal(runtime.has(LOCAL_NOTES_TOOL_NAME), true);
+
+    const result = await runtime.invoke(ownerCtx(), {
+      call_id: "call_note",
+      tool_name: LOCAL_NOTES_TOOL_NAME,
+      arguments: {
+        workspace_id: "ws_notes",
+        scope: "ws:notes",
+        rel_path: "notes/pending.md",
+        content: "未确认内容",
+      },
+    });
+    assert.equal(result.status, "pending_approval");
+    assert.equal(result.content.reason_code, "APPROVAL_REQUIRED");
+    assert.match(String(result.content.approval_prompt), /notes\/pending\.md/);
+    assert.equal(calls.length, 0);
+    assert.throws(() => readFileSync(join(root, "notes/pending.md")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("guest cannot use local_notes.write", async () => {
+  const { ipc } = makeIpc();
+  const runtime = new ToolRuntime();
+  const host = new PluginHost({ tool_runtime: runtime, ipc });
+  host.register(createLocalNotesPlugin());
+  await host.enable("local-notes");
+
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "call_note_guest",
+    tool_name: LOCAL_NOTES_TOOL_NAME,
+    arguments: {
+      workspace_id: "ws_notes",
+      scope: "ws:notes",
+      rel_path: "notes/pending.md",
+      content: "guest",
+    },
+  });
+  assert.equal(result.status, "denied");
+  assert.equal(result.content.reason_code, "ACTION_FORBIDDEN");
+});
+
+test("disabling local-notes removes local_notes.write from ToolRuntime", async () => {
+  const { ipc } = makeIpc();
+  const runtime = new ToolRuntime();
+  const host = new PluginHost({ tool_runtime: runtime, ipc });
+  host.register(createLocalNotesPlugin());
+  await host.enable("local-notes");
+  assert.equal(runtime.has(LOCAL_NOTES_TOOL_NAME), true);
+
+  assert.equal(await host.disable("local-notes"), true);
+  assert.equal(runtime.has(LOCAL_NOTES_TOOL_NAME), false);
+  const result = await runtime.invoke(ownerCtx(), {
+    call_id: "call_note_disabled",
+    tool_name: LOCAL_NOTES_TOOL_NAME,
+    arguments: {
+      workspace_id: "ws_notes",
+      scope: "ws:notes",
+      rel_path: "notes/a.md",
+      content: "x",
+    },
+  });
+  assert.equal(result.status, "denied");
+});
+
+test("executeApprovedNoteWrite requires the authenticated owner confirmation", async () => {
+  const root = makeTempRoot();
+  try {
+    const { ipc, calls } = makeIpc();
+    const audits: LocalNoteAuditEntry[] = [];
+    const deps = {
+      workspace_root: root,
+      audit: (entry: Readonly<LocalNoteAuditEntry>) => audits.push({ ...entry }),
+    };
+
+    const missing = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ confirmed_by: "" }),
+      deps,
+    );
+    assert.equal(missing.status, "denied");
+    assert.equal(missing.reason_code, "CONFIRMATION_REQUIRED");
+
+    const forged = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ confirmed_by: "somebody-else" }),
+      deps,
+    );
+    assert.equal(forged.status, "denied");
+    assert.equal(forged.reason_code, "CONFIRMATION_REQUIRED");
+
+    const guest = await executeApprovedNoteWrite(guestCtx(), ipc, baseParams(), deps);
+    assert.equal(guest.status, "denied");
+    assert.equal(guest.reason_code, "ACTION_FORBIDDEN");
+    assert.equal(calls.length, 0);
+    assert.equal(audits.length, 3);
+    assert.ok(audits.every((entry) => entry.allowed === false));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("executeApprovedNoteWrite forbids blog-public and out-of-scope targets", async () => {
+  const root = makeTempRoot();
+  try {
+    const { ipc, calls } = makeIpc();
+    const deps = { workspace_root: root };
+
+    const blogScope = await executeApprovedNoteWrite(
+      ownerCtx(["blog-public", "ws:notes"]),
+      ipc,
+      baseParams({ scope: "blog-public" }),
+      deps,
+    );
+    assert.equal(blogScope.status, "denied");
+    assert.equal(blogScope.reason_code, "SCOPE_FORBIDDEN");
+
+    const blogWorkspace = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ workspace_id: "ws_blog_public" }),
+      deps,
+    );
+    assert.equal(blogWorkspace.status, "denied");
+    assert.equal(blogWorkspace.reason_code, "SCOPE_FORBIDDEN");
+
+    const otherScope = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ scope: "ws:other" }),
+      deps,
+    );
+    assert.equal(otherScope.status, "denied");
+    assert.equal(otherScope.reason_code, "SCOPE_FORBIDDEN");
+
+    const globalScope = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ scope: "global" }),
+      deps,
+    );
+    assert.equal(globalScope.status, "denied");
+    assert.equal(globalScope.reason_code, "SCOPE_FORBIDDEN");
+
+    assert.equal(calls.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("executeApprovedNoteWrite rejects traversal, absolute paths, .env and non-text suffixes", async () => {
+  const root = makeTempRoot();
+  try {
+    const { ipc, calls } = makeIpc();
+    const deps = { workspace_root: root };
+    const cases = [
+      "../escape.md",
+      "notes/../../escape.md",
+      "D:/notes/escape.md",
+      "/etc/passwd",
+      "notes/.env",
+      "notes/run.sh",
+      "notes/binary.exe",
+    ];
+    for (const relPath of cases) {
+      const result = await executeApprovedNoteWrite(
+        ownerCtx(),
+        ipc,
+        baseParams({ rel_path: relPath }),
+        deps,
+      );
+      assert.equal(result.status, "denied", relPath);
+      assert.equal(result.reason_code, "PATH_FORBIDDEN", relPath);
+    }
+    assert.equal(calls.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("executeApprovedNoteWrite calls checkPath(write_note) before writing", async () => {
+  const root = makeTempRoot();
+  try {
+    const { ipc, calls } = makeIpc();
+    const audits: LocalNoteAuditEntry[] = [];
+    const result = await executeApprovedNoteWrite(ownerCtx(), ipc, baseParams(), {
+      workspace_root: root,
+      audit: (entry) => audits.push({ ...entry }),
+    });
+
+    assert.equal(result.status, "success");
+    assert.equal(result.reason_code, "ALLOWED");
+    assert.equal(result.bytes_written, Buffer.byteLength(baseParams().content, "utf8"));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.op, "write_note");
+    assert.equal(calls[0]?.workspace_id, "ws_notes");
+    assert.deepEqual(calls[0]?.visible_scopes, ["ws:notes"]);
+    assert.equal(
+      readFileSync(join(root, "notes/tarjan-review.md"), "utf8"),
+      baseParams().content,
+    );
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0]?.allowed, true);
+    assert.equal(audits[0]?.path_check, "allowed");
+    assert.equal(audits[0]?.reason_code, "ALLOWED");
+    assert.equal(audits[0]?.confirmed_by, "owner");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("executeApprovedNoteWrite refuses when checkPath denies", async () => {
+  const root = makeTempRoot();
+  try {
+    const base = createMockSavaletdClient();
+    const ipc: SavaletdClient = {
+      ...base,
+      async checkPath() {
+        return { allowed: false, reason_code: "PATH_FORBIDDEN" };
+      },
+    };
+    const result = await executeApprovedNoteWrite(ownerCtx(), ipc, baseParams(), {
+      workspace_root: root,
+    });
+    assert.equal(result.status, "denied");
+    assert.equal(result.reason_code, "PATH_FORBIDDEN");
+    assert.equal(result.audit.path_check, "denied");
+    assert.throws(() => readFileSync(join(root, "notes/tarjan-review.md")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("executeApprovedNoteWrite refuses a resolved path that escapes the workspace", async () => {
+  const root = makeTempRoot();
+  try {
+    const base = createMockSavaletdClient();
+    const ipc: SavaletdClient = {
+      ...base,
+      async checkPath() {
+        return { allowed: true, resolved_rel_path: "../outside.md", reason_code: "ALLOWED" };
+      },
+    };
+    const result = await executeApprovedNoteWrite(ownerCtx(), ipc, baseParams(), {
+      workspace_root: root,
+    });
+    assert.equal(result.status, "denied");
+    assert.equal(result.reason_code, "PATH_FORBIDDEN");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("create mode refuses to overwrite; append mode appends to existing notes", async () => {
+  const root = makeTempRoot();
+  try {
+    const { ipc } = makeIpc();
+    const deps = { workspace_root: root };
+    const first = await executeApprovedNoteWrite(ownerCtx(), ipc, baseParams(), deps);
+    assert.equal(first.status, "success");
+
+    const again = await executeApprovedNoteWrite(ownerCtx(), ipc, baseParams(), deps);
+    assert.equal(again.status, "failed");
+    assert.equal(again.reason_code, "TARGET_EXISTS");
+
+    const appended = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ mode: "append", content: "追加一行\n" }),
+      deps,
+    );
+    assert.equal(appended.status, "success");
+    assert.equal(
+      readFileSync(join(root, "notes/tarjan-review.md"), "utf8"),
+      `${baseParams().content}追加一行\n`,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("executeApprovedNoteWrite refuses symlinked targets and parent directories", async (t) => {
+  const root = makeTempRoot();
+  const outside = makeTempRoot();
+  try {
+    writeFileSync(join(outside, "outside.md"), "outside", "utf8");
+    try {
+      symlinkSync(join(outside, "outside.md"), join(root, "link.md"), "file");
+      symlinkSync(outside, join(root, "linkdir"), "dir");
+    } catch (error) {
+      t.skip(`当前环境无法创建软链接：${String(error)}`);
+      return;
+    }
+
+    const { ipc } = makeIpc();
+    const deps = { workspace_root: root };
+    const linkedFile = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ rel_path: "link.md" }),
+      deps,
+    );
+    assert.equal(linkedFile.status, "denied");
+    assert.equal(linkedFile.reason_code, "PATH_FORBIDDEN");
+
+    const linkedDir = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ rel_path: "linkdir/escape.md" }),
+      deps,
+    );
+    assert.equal(linkedDir.status, "denied");
+    assert.equal(linkedDir.reason_code, "PATH_FORBIDDEN");
+    assert.equal(readFileSync(join(outside, "outside.md"), "utf8"), "outside");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("executeApprovedNoteWrite rejects oversized content and missing workspace root", async () => {
+  const root = makeTempRoot();
+  try {
+    const { ipc } = makeIpc();
+    const tooLarge = await executeApprovedNoteWrite(
+      ownerCtx(),
+      ipc,
+      baseParams({ content: "x".repeat(64) }),
+      { workspace_root: root, max_content_bytes: 10 },
+    );
+    assert.equal(tooLarge.status, "denied");
+    assert.equal(tooLarge.reason_code, "INVALID_ARGUMENTS");
+
+    const missingRoot = await executeApprovedNoteWrite(ownerCtx(), ipc, baseParams(), {
+      workspace_root: join(root, "does-not-exist"),
+    });
+    assert.equal(missingRoot.status, "failed");
+    assert.equal(missingRoot.reason_code, "WORKSPACE_UNAVAILABLE");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("audit sink failure never changes the write result", async () => {
+  const root = makeTempRoot();
+  try {
+    const { ipc } = makeIpc();
+    const result = await executeApprovedNoteWrite(ownerCtx(), ipc, baseParams(), {
+      workspace_root: root,
+      audit: () => {
+        throw new Error("audit sink down");
+      },
+    });
+    assert.equal(result.status, "success");
+    assert.equal(readFileSync(join(root, "notes/tarjan-review.md"), "utf8"), baseParams().content);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

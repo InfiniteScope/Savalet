@@ -32,3 +32,16 @@ export interface WebToolsService {
     localTopics: readonly string[],
   ): Promise<{ evidences: Evidence[]; warnings: string[] }>;
 }
+
+export {
+  createWebToolsService,
+  htmlToMarkdown,
+  isBlockedAddress,
+  WebToolsError,
+} from "./service.ts";
+export type {
+  WebDnsLookup,
+  WebDnsRecord,
+  WebToolsErrorCode,
+  WebToolsOptions,
+} from "./service.ts";

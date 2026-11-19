@@ -10,5 +10,8 @@
     "@savalet/contracts": "workspace:*",
     "@savalet/llm-gateway": "workspace:*",
     "@savalet/policy-core": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\""
   }
 }

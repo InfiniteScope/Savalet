@@ -1,0 +1,412 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { RequestContext } from "@savalet/contracts";
+import { MockLlmGateway } from "@savalet/llm-gateway";
+import {
+  createUserProfileService,
+  UserProfileError,
+  type UserProfileService,
+} from "./index.ts";
+
+function ownerCtx(workspaceId = "ws_savalet"): RequestContext {
+  return {
+    request_id: "req_profile",
+    session_id: "ses_profile",
+    message: "记住：以后在这个项目里示例代码优先用 Rust。",
+    received_at: "2026-11-18T10:30:00Z",
+    viewer: {
+      role: "owner",
+      user_id: "local_owner",
+      visible_scopes: ["blog-public", "ws:savalet", "ws:notes"],
+    },
+    location: { kind: "local", workspace_id: workspaceId },
+  };
+}
+
+function guestCtx(): RequestContext {
+  return {
+    request_id: "req_guest",
+    session_id: "ses_guest",
+    message: "我的偏好是什么？",
+    received_at: "2026-11-18T10:30:00Z",
+    viewer: { role: "guest", user_id: "anon", visible_scopes: ["blog-public"] },
+    location: { kind: "web", page_url: "https://infinitescope.site/" },
+  };
+}
+
+function isProfileError(code: string) {
+  return (error: unknown) => error instanceof UserProfileError && error.code === code;
+}
+
+async function withService<T>(
+  run: (service: UserProfileService, storagePath: string) => Promise<T>,
+  options: { llm?: MockLlmGateway } = {},
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-user-profile-"));
+  const storagePath = join(dir, "user-profile.json");
+  try {
+    const service = createUserProfileService({ storage_path: storagePath, llm: options.llm });
+    return await run(service, storagePath);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("guest is denied for every user profile operation without leaking entries", async () => {
+  await withService(async (service) => {
+    await assert.rejects(
+      () =>
+        service.upsertEntry(guestCtx(), {
+          user_id: "local_owner",
+          scope: "ws:savalet",
+          category: "coding_style",
+          key: "preferred_language",
+          value: "Rust",
+          origin: "explicit",
+          source_session_id: "ses_guest",
+          excerpt: "我的偏好是 Rust",
+        }),
+      isProfileError("ACTION_FORBIDDEN"),
+    );
+    await assert.rejects(() => service.listEntries(guestCtx()), isProfileError("ACTION_FORBIDDEN"));
+    await assert.rejects(
+      () => service.exportProfile(guestCtx(), { scope_filter: ["global"] }),
+      isProfileError("ACTION_FORBIDDEN"),
+    );
+    await assert.rejects(
+      () => service.reviewDraft(guestCtx(), "up_x", "active"),
+      isProfileError("ACTION_FORBIDDEN"),
+    );
+    await assert.rejects(
+      () => service.extractImplicitDrafts(guestCtx(), "以后回答尽量简洁。"),
+      isProfileError("ACTION_FORBIDDEN"),
+    );
+  });
+});
+
+test("explicit entries are active, inferred entries stay draft with source session", async () => {
+  await withService(async (service, storagePath) => {
+    const explicit = await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "ws:savalet",
+      category: "coding_style",
+      key: "preferred_language",
+      value: "Rust，示例保持简洁",
+      origin: "explicit",
+      source_session_id: "ses_profile",
+      excerpt: "以后在这个项目里示例代码优先用 Rust。",
+    });
+    assert.equal(explicit.status, "active");
+    assert.equal(explicit.origin, "explicit");
+    assert.equal(explicit.confidence, 1);
+    assert.equal(explicit.visibility, "owner-private");
+
+    const inferred = await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "ws:savalet",
+      category: "communication",
+      key: "answer_structure",
+      value: "先给结论再展开推导",
+      origin: "inferred",
+      source_session_id: "ses_profile",
+      excerpt: "以后回答技术问题，先给结论再展开推导。",
+      confidence: 0.72,
+    });
+    assert.equal(inferred.status, "draft");
+    assert.equal(inferred.origin, "inferred");
+    assert.equal(inferred.evidence.source_session_id, "ses_profile");
+    assert.match(inferred.evidence.excerpt, /先给结论/);
+
+    const listed = await service.listEntries(ownerCtx());
+    assert.equal(listed.length, 2);
+    assert.ok(listed.some((entry) => entry.status === "draft"));
+
+    const raw = JSON.parse(await readFile(storagePath, "utf8")) as { entries: unknown[] };
+    assert.equal(raw.entries.length, 2, "画像必须原子持久化到独立存储文件");
+
+    // 隐式提炼不能把 explicit active 降级。
+    const protectedEntry = await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "ws:savalet",
+      category: "coding_style",
+      key: "preferred_language",
+      value: "TypeScript",
+      origin: "inferred",
+      source_session_id: "ses_profile",
+      excerpt: "也许可以用 TypeScript。",
+    });
+    assert.equal(protectedEntry.status, "active");
+    assert.equal(protectedEntry.value, "Rust，示例保持简洁");
+  });
+});
+
+test("workspace scope overrides global on export and drafts are opt-in", async () => {
+  await withService(async (service) => {
+    await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "global",
+      category: "coding_style",
+      key: "code_example_style",
+      value: "使用 TypeScript",
+      origin: "explicit",
+      source_session_id: "ses_profile",
+      excerpt: "示例代码默认用 TypeScript。",
+    });
+    await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "ws:savalet",
+      category: "coding_style",
+      key: "code_example_style",
+      value: "使用 Rust，示例保持简洁",
+      origin: "explicit",
+      source_session_id: "ses_profile",
+      excerpt: "Savalet 项目里的示例代码用 Rust。",
+    });
+    await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "ws:notes",
+      category: "workflow",
+      key: "note_heading_style",
+      value: "使用二级标题分节",
+      origin: "explicit",
+      source_session_id: "ses_profile",
+      excerpt: "笔记用二级标题分节。",
+    });
+    await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "ws:savalet",
+      category: "communication",
+      key: "answer_structure",
+      value: "先给结论再展开推导",
+      origin: "inferred",
+      source_session_id: "ses_profile",
+      excerpt: "以后回答技术问题，先给结论再展开推导。",
+    });
+
+    const notesExport = await service.exportProfile(ownerCtx("ws_notes"), {
+      scope_filter: ["global", "ws:notes"],
+    });
+    assert.deepEqual(notesExport.scope_filter, ["global", "ws:notes"]);
+    assert.equal(notesExport.include_drafts, false);
+    const notesKeys = notesExport.entries.map((entry) => entry.key);
+    assert.ok(notesKeys.includes("code_example_style"));
+    assert.ok(notesKeys.includes("note_heading_style"));
+    assert.ok(!notesKeys.includes("preferred_language"));
+    assert.ok(!notesKeys.includes("answer_structure"));
+    const codeStyle = notesExport.entries.find((entry) => entry.key === "code_example_style");
+    assert.equal(codeStyle?.value, "使用 TypeScript");
+    assert.match(notesExport.markdown_snippet, /## User Preferences \(Scope: global \+ ws:notes\)/);
+    assert.doesNotMatch(notesExport.markdown_snippet, /Rust/);
+
+    const savaletExport = await service.exportProfile(ownerCtx("ws_savalet"), {
+      scope_filter: ["global", "ws:savalet"],
+    });
+    const override = savaletExport.entries.find((entry) => entry.key === "code_example_style");
+    assert.equal(override?.value, "使用 Rust，示例保持简洁");
+    assert.ok(!savaletExport.entries.some((entry) => entry.value === "使用 TypeScript"));
+
+    const withDrafts = await service.exportProfile(ownerCtx("ws_savalet"), {
+      scope_filter: ["global", "ws:savalet"],
+      include_drafts: true,
+    });
+    assert.equal(withDrafts.include_drafts, true);
+    const draft = withDrafts.entries.find((entry) => entry.key === "answer_structure");
+    assert.equal(draft?.status, "draft");
+  });
+});
+
+test("draft review persists and a new service instance reloads the same store", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-user-profile-"));
+  const storagePath = join(dir, "nested", "user-profile.json");
+  try {
+    const service = createUserProfileService({ storage_path: storagePath });
+    const draft = await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "ws:savalet",
+      category: "communication",
+      key: "answer_structure",
+      value: "先给结论再展开推导",
+      origin: "inferred",
+      source_session_id: "ses_profile",
+      excerpt: "以后回答技术问题，先给结论再展开推导。",
+    });
+
+    const reloaded = createUserProfileService({ storage_path: storagePath });
+    const listed = await reloaded.listEntries(ownerCtx(), { status: "draft" });
+    assert.equal(listed.length, 1);
+
+    const active = await reloaded.reviewDraft(ownerCtx(), draft.entry_id, "active");
+    assert.equal(active.status, "active");
+    assert.equal(active.updated_at >= draft.updated_at, true);
+
+    const after = createUserProfileService({ storage_path: storagePath });
+    const exported = await after.exportProfile(ownerCtx("ws_savalet"), {
+      scope_filter: ["global", "ws:savalet"],
+    });
+    assert.ok(exported.entries.some((entry) => entry.entry_id === draft.entry_id));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("implicit extraction forces draft and keeps source session; heuristic fallback works offline", async () => {
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          entries: [
+            {
+              category: "communication",
+              key: "Answer Structure",
+              value: "先给结论再展开推导",
+              confidence: 0.74,
+              excerpt: "以后回答技术问题，先给结论再展开推导",
+            },
+            {
+              category: "coding_style",
+              key: "preferred_language",
+              value: "Rust",
+              confidence: 0.7,
+              excerpt: "代码示例优先用 Rust",
+            },
+          ],
+        }),
+      },
+    ],
+  });
+  await withService(
+    async (service) => {
+      const drafts = await service.extractImplicitDrafts(
+        ownerCtx(),
+        "以后回答技术问题，先给结论再展开推导。代码示例优先用 Rust。",
+      );
+      assert.equal(drafts.length, 2);
+      assert.ok(drafts.every((entry) => entry.status === "draft"));
+      assert.ok(drafts.every((entry) => entry.origin === "inferred"));
+      assert.ok(drafts.every((entry) => entry.evidence.source_session_id === "ses_profile"));
+      assert.ok(drafts.every((entry) => entry.evidence.excerpt.length > 0));
+      assert.equal(drafts[0]?.key, "answer_structure");
+      assert.equal(drafts[0]?.scope, "ws:savalet");
+    },
+    { llm },
+  );
+
+  await withService(async (service) => {
+    const drafts = await service.extractImplicitDrafts(
+      ownerCtx(),
+      "以后回答技术问题，先给结论再展开推导。",
+    );
+    assert.equal(drafts.length, 1);
+    assert.equal(drafts[0]?.status, "draft");
+    assert.equal(drafts[0]?.origin, "inferred");
+  });
+});
+
+test("implicit extraction never returns an already active explicit entry", async () => {
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          entries: [
+            {
+              category: "coding_style",
+              key: "preferred_language",
+              value: "TypeScript",
+              confidence: 0.8,
+              excerpt: "也许可以用 TypeScript",
+            },
+          ],
+        }),
+      },
+    ],
+  });
+  await withService(
+    async (service) => {
+      await service.upsertEntry(ownerCtx(), {
+        user_id: "local_owner",
+        scope: "ws:savalet",
+        category: "coding_style",
+        key: "preferred_language",
+        value: "Rust",
+        origin: "explicit",
+        source_session_id: "ses_profile",
+        excerpt: "示例代码优先用 Rust。",
+      });
+
+      const drafts = await service.extractImplicitDrafts(
+        ownerCtx(),
+        "也许可以用 TypeScript。",
+      );
+      assert.deepEqual(drafts, []);
+      const exported = await service.exportProfile(ownerCtx("ws_savalet"), {
+        scope_filter: ["global", "ws:savalet"],
+      });
+      const entry = exported.entries.find((item) => item.key === "preferred_language");
+      assert.equal(entry?.value, "Rust");
+      assert.equal(entry?.status, "active");
+    },
+    { llm },
+  );
+});
+
+test("guest cannot read persisted owner entries after restart", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-user-profile-"));
+  const storagePath = join(dir, "user-profile.json");
+  try {
+    const ownerService = createUserProfileService({ storage_path: storagePath });
+    await ownerService.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "ws:notes",
+      category: "workflow",
+      key: "note_heading_style",
+      value: "使用二级标题分节",
+      origin: "explicit",
+      source_session_id: "ses_profile",
+      excerpt: "笔记用二级标题分节。",
+    });
+
+    const guestService = createUserProfileService({ storage_path: storagePath });
+    await assert.rejects(() => guestService.listEntries(guestCtx()), isProfileError("ACTION_FORBIDDEN"));
+    await assert.rejects(
+      () => guestService.exportProfile(guestCtx(), { scope_filter: ["global", "ws:notes"] }),
+      isProfileError("ACTION_FORBIDDEN"),
+    );
+    await assert.rejects(
+      () => guestService.extractImplicitDrafts(guestCtx(), "以后回答尽量简洁。"),
+      isProfileError("ACTION_FORBIDDEN"),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("owner cannot write another user's profile or export an invisible scope", async () => {
+  await withService(async (service) => {
+    await assert.rejects(
+      () =>
+        service.upsertEntry(ownerCtx(), {
+          user_id: "someone_else",
+          scope: "ws:savalet",
+          category: "coding_style",
+          key: "preferred_language",
+          value: "Rust",
+          origin: "explicit",
+          source_session_id: "ses_profile",
+          excerpt: "Rust",
+        }),
+      isProfileError("AUTH_REQUIRED"),
+    );
+
+    const restrictedCtx: RequestContext = {
+      ...ownerCtx(),
+      viewer: { role: "owner", user_id: "local_owner", visible_scopes: ["blog-public", "ws:notes"] },
+    };
+    await assert.rejects(
+      () => service.exportProfile(restrictedCtx, { scope_filter: ["global", "ws:savalet"] }),
+      isProfileError("SCOPE_FORBIDDEN"),
+    );
+  });
+});

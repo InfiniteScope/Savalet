@@ -8,6 +8,10 @@
   },
   "dependencies": {
     "@savalet/contracts": "workspace:*",
-    "@savalet/plugin-host": "workspace:*"
+    "@savalet/plugin-host": "workspace:*",
+    "@savalet/tool-runtime": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\""
   }
 }

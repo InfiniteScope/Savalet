@@ -10,36 +10,69 @@ importers:
 
   apps/cli:
     dependencies:
+      '@savalet/app-server':
+        specifier: workspace:*
+        version: link:../server
       '@savalet/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
       '@savalet/orchestrator':
         specifier: workspace:*
         version: link:../../packages/orchestrator
-      '@savalet/profile-user':
+      '@savalet/plugin-local-notes':
         specifier: workspace:*
-        version: link:../../packages/profile-user
+        version: link:../../plugins/local-notes
 
   apps/mcp-server:
     dependencies:
       '@savalet/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@savalet/policy-core':
+        specifier: workspace:*
+        version: link:../../packages/policy-core
       '@savalet/profile-user':
         specifier: workspace:*
         version: link:../../packages/profile-user
 
   apps/server:
     dependencies:
+      '@savalet/app-web-console':
+        specifier: workspace:*
+        version: link:../web-console
       '@savalet/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@savalet/llm-gateway':
+        specifier: workspace:*
+        version: link:../../packages/llm-gateway
       '@savalet/orchestrator':
         specifier: workspace:*
         version: link:../../packages/orchestrator
+      '@savalet/plugin-blog-public':
+        specifier: workspace:*
+        version: link:../../plugins/blog-public
+      '@savalet/plugin-host':
+        specifier: workspace:*
+        version: link:../../packages/plugin-host
+      '@savalet/plugin-local-notes':
+        specifier: workspace:*
+        version: link:../../plugins/local-notes
       '@savalet/policy-core':
         specifier: workspace:*
         version: link:../../packages/policy-core
+      '@savalet/profile-corpus':
+        specifier: workspace:*
+        version: link:../../packages/profile-corpus
+      '@savalet/profile-user':
+        specifier: workspace:*
+        version: link:../../packages/profile-user
+      '@savalet/tool-runtime':
+        specifier: workspace:*
+        version: link:../../packages/tool-runtime
+      '@savalet/web-tools':
+        specifier: workspace:*
+        version: link:../../packages/web-tools
 
   apps/web-console:
     dependencies:
@@ -153,6 +186,9 @@ importers:
       '@savalet/plugin-host':
         specifier: workspace:*
         version: link:../../packages/plugin-host
+      '@savalet/tool-runtime':
+        specifier: workspace:*
+        version: link:../../packages/tool-runtime
 
   plugins/local-notes:
     dependencies:
@@ -162,3 +198,6 @@ importers:
       '@savalet/plugin-host':
         specifier: workspace:*
         version: link:../../packages/plugin-host
+      '@savalet/tool-runtime':
+        specifier: workspace:*
+        version: link:../../packages/tool-runtime

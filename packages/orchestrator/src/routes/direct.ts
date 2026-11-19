@@ -1,0 +1,233 @@
+import type { Evidence, RequestContext } from "@savalet/contracts";
+import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
+import { changeTime, errorCode, isEvidenceLike, safeLabel } from "../shared.ts";
+import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
+
+type DirectIntent = "recent" | "count" | "tags" | "catalog";
+
+function detectDirectIntent(message: string): DirectIntent {
+  if (/(多少|几篇|数量|总数|统计)/.test(message)) return "count";
+  if (/(标签|分类|栏目)/.test(message)) return "tags";
+  if (/(最近|近期|最新|更新|变更|变化|新增|修改|删除)/.test(message)) return "recent";
+  return "catalog";
+}
+
+interface MonthFilter {
+  year: number;
+  month: number;
+  label: string;
+  key: string;
+}
+
+function parseMonthFilter(message: string): MonthFilter | null {
+  const match =
+    /(20\d{2})\s*年\s*(\d{1,2})\s*月/.exec(message) ??
+    /(20\d{2})-(\d{1,2})/.exec(message);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return null;
+  }
+  return {
+    year,
+    month,
+    label: `${year} 年 ${month} 月`,
+    key: `${year}-${String(month).padStart(2, "0")}`,
+  };
+}
+
+function isoMonthKey(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4})-(\d{2})/.exec(value);
+  return match ? `${match[1]}-${match[2]}` : null;
+}
+
+function extractTagQuery(message: string): string | null {
+  const quoted = /标签\s*(?:为|是|[:：])?\s*[“"']([^”"']+)[”"']/.exec(message);
+  if (quoted?.[1]) return quoted[1].trim();
+  const assigned = /标签\s*(?:为|是|[:：])\s*([^\s，。！？、；:：]+)/.exec(message);
+  if (assigned?.[1]) return assigned[1].trim();
+  return null;
+}
+
+export async function handleDirectQuery(
+  ctx: RequestContext,
+  deps: OrchestratorDeps,
+): Promise<RouteOutcome> {
+  const scopes = effectiveVisibleScopes(ctx);
+  const workspaceId = ctx.location?.workspace_id;
+  const intent = detectDirectIntent(ctx.message);
+  const warnings: string[] = [];
+
+  if (intent === "recent") {
+    const result = await deps.ipc.recentChanges({
+      visible_scopes: scopes,
+      ...(workspaceId ? { workspace_id: workspaceId } : {}),
+      limit: 20,
+    });
+    const rawChanges = Array.isArray(result.changes) ? result.changes : [];
+    const monthFilter = parseMonthFilter(ctx.message);
+    const scopedChanges = rawChanges.filter(
+      (change) =>
+        scopes.includes(change.visibility) &&
+        (!workspaceId || change.workspace_id === workspaceId) &&
+        (!monthFilter ||
+          isoMonthKey(change.source_time ?? change.detected_at) === monthFilter.key),
+    );
+    const changes = scopedChanges.sort((a, b) => changeTime(b) - changeTime(a)).slice(0, 20);
+
+    const usesDetectedAt = changes.some(
+      (change) => typeof change.source_time !== "string" || change.source_time.length === 0,
+    );
+    if (usesDetectedAt) warnings.push("SOURCE_TIME_FALLBACK_USED");
+
+    const lines =
+      changes.length > 0
+        ? changes.map((change) => {
+            const stamp =
+              typeof change.source_time === "string" && change.source_time.length > 0
+                ? `来源时间 ${change.source_time}`
+                : `发现时间 ${change.detected_at}（缺少来源日期，使用 detected_at）`;
+            return `- [${change.change_type}] ${change.rel_path} — ${stamp}`;
+          })
+        : [
+            monthFilter
+              ? `${monthFilter.label}没有可显示的变更记录。`
+              : "当前可见范围内暂无最近变更记录。",
+          ];
+    const title = monthFilter
+      ? `${monthFilter.label}变更（按来源时间排序，共 ${changes.length} 条）：`
+      : `最近变更（按来源时间排序，共 ${changes.length} 条）：`;
+    const pending =
+      typeof result.pending_count === "number" && result.pending_count > 0
+        ? [`另有 ${result.pending_count} 项变更待处理。`]
+        : [];
+    return {
+      text: redactText([title, ...lines, ...pending].join("\n")),
+      evidence_ids: [],
+      content_version: "direct-query-v1",
+      warnings,
+    };
+  }
+
+  const result = await deps.ipc.listCatalog({
+    visible_scopes: scopes,
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
+    limit: 50,
+    offset: 0,
+  });
+  const rawFiles = Array.isArray(result.files) ? result.files : [];
+  const files = rawFiles
+    .filter(
+      (file) =>
+        scopes.includes(file.visibility) &&
+        (!workspaceId || file.workspace_id === workspaceId),
+    )
+    .sort((a, b) => {
+      const timeA = a.source_updated_at ? Date.parse(a.source_updated_at) : 0;
+      const timeB = b.source_updated_at ? Date.parse(b.source_updated_at) : 0;
+      return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
+    });
+  const total =
+    files.length === rawFiles.length && typeof result.total === "number"
+      ? result.total
+      : files.length;
+
+  if (intent === "count") {
+    const preview = files
+      .slice(0, 5)
+      .map((file) => `- ${file.rel_path}`)
+      .join("\n");
+    return {
+      text: redactText(
+        `当前可见范围内共有 ${total} 个文件。${preview.length > 0 ? `\n前 ${Math.min(files.length, 5)} 个：\n${preview}` : ""}`,
+      ),
+      evidence_ids: [],
+      content_version: "direct-query-v1",
+      warnings,
+    };
+  }
+
+  if (intent === "tags") {
+    const tag = extractTagQuery(ctx.message);
+    if (tag) {
+      try {
+        const search = await deps.ipc.searchIndex({
+          visible_scopes: scopes,
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          query: tag,
+          mode: "lexical",
+          top_k: 20,
+        });
+        const matched = (Array.isArray(search.hits) ? search.hits : []).filter(
+          (evidence): evidence is Evidence =>
+            isEvidenceLike(evidence) &&
+            evidence.source_type !== "web" &&
+            scopes.includes(evidence.visibility),
+        );
+        const uniqueDocs = new Map<string, Evidence>();
+        for (const evidence of matched) {
+          if (!uniqueDocs.has(evidence.doc_id)) uniqueDocs.set(evidence.doc_id, evidence);
+        }
+        const articles = [...uniqueDocs.values()];
+        if (articles.length > 0) {
+          warnings.push("TAG_FILTER_USES_LEXICAL_SEARCH");
+          const lines = articles.map((evidence) => {
+            const relPath =
+              typeof evidence.locator?.path === "string" && evidence.locator.path.length > 0
+                ? evidence.locator.path
+                : evidence.doc_id;
+            const title =
+              typeof evidence.title === "string" && evidence.title.length > 0
+                ? evidence.title
+                : "(无标题)";
+            return `- [${evidence.doc_id}] ${relPath}（${title}）`;
+          });
+          return {
+            text: redactText(
+              `标签「${tag}」相关文章（按词法检索，共 ${articles.length} 篇）：\n${lines.join("\n")}`,
+            ),
+            evidence_ids: [],
+            content_version: "direct-query-v1",
+            warnings,
+          };
+        }
+      } catch (error) {
+        warnings.push(`TAG_SEARCH_FAILED:${safeLabel(errorCode(error))}`);
+      }
+    }
+
+    warnings.push("TAG_INDEX_NOT_AVAILABLE");
+    const preview = files
+      .slice(0, 20)
+      .map((file) => `- ${file.rel_path}`)
+      .join("\n");
+    return {
+      text: redactText(
+        `未找到可用的标签筛选结果，先返回当前可见范围内的文件清单（共 ${total} 个）：${preview.length > 0 ? `\n${preview}` : ""}`,
+      ),
+      evidence_ids: [],
+      content_version: "direct-query-v1",
+      warnings,
+    };
+  }
+
+  const preview = files
+    .slice(0, 20)
+    .map(
+      (file) =>
+        `- ${file.rel_path}（${file.mime}，${file.size_bytes} 字节，状态 ${file.index_state}）`,
+    )
+    .join("\n");
+  return {
+    text: redactText(
+      `当前可见范围内的文件（共 ${total} 个，显示 ${Math.min(files.length, 20)} 个）：${
+        preview.length > 0 ? `\n${preview}` : "\n没有文件记录。"
+      }`,
+    ),
+    evidence_ids: [],
+    content_version: "direct-query-v1",
+    warnings,
+  };
+}

@@ -1,0 +1,182 @@
+import type { Evidence, RouteKind } from "@savalet/contracts";
+import { redactText } from "@savalet/policy-core";
+import { isRecord, safeLabel, uniqueStrings } from "./shared.ts";
+
+export interface ReviewAnswerInput {
+  text: string;
+  route: RouteKind;
+  claimed_evidence_ids: string[];
+  collected_evidence: Evidence[];
+  visible_scopes: string[];
+}
+
+export interface ReviewAnswerResult {
+  ok: boolean;
+  text: string;
+  evidence_ids: string[];
+  blocked_evidence_ids: string[];
+  warnings: string[];
+}
+
+function isEvidenceVisibleForRoute(
+  evidence: Evidence,
+  visibleScopes: readonly string[],
+  route: RouteKind,
+): boolean {
+  // 站外来源必须显式标记为 external-untrusted，且只能在 WEB_SEARCH 中作为不可信资料使用。
+  if (evidence.source_type === "web") {
+    return route === "WEB_SEARCH" && evidence.visibility === "external-untrusted";
+  }
+  return visibleScopes.includes(evidence.visibility);
+}
+
+function replaceEvidenceId(text: string, evidenceId: string): string {
+  const escaped = evidenceId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(new RegExp(`\\b${escaped}\\b`, "g"), "[unverified-evidence]");
+}
+
+export function extractEvidenceIds(text: string): string[] {
+  const matches = typeof text === "string" ? text.match(/\bev_[A-Za-z0-9_-]+\b/g) : null;
+  return matches ? uniqueStrings(matches) : [];
+}
+
+/**
+ * 交付前强制终审：
+ *
+ * 1. 回答引用的 `evidence_id` 必须在本次检索/工具收集中真实存在；
+ * 2. 证据 `visibility` 必须与当前请求的 `visible_scopes` 兼容（站外 web 证据仅在 WEB_SEARCH 中例外）；
+ * 3. 正文中未通过校验的引用标记会被替换为 `[unverified-evidence]`。
+ */
+export function reviewAnswer(input: ReviewAnswerInput): ReviewAnswerResult {
+  const warnings: string[] = [];
+  const blocked: string[] = [];
+  const approved: string[] = [];
+  const visibleScopes = Array.isArray(input.visible_scopes) ? input.visible_scopes : [];
+  const route = input.route;
+  let text = typeof input.text === "string" ? input.text : "";
+
+  const collectedById = new Map<string, Evidence[]>();
+  for (const evidence of Array.isArray(input.collected_evidence) ? input.collected_evidence : []) {
+    if (!isEvidenceLike(evidence)) continue;
+    const existing = collectedById.get(evidence.evidence_id) ?? [];
+    existing.push(evidence);
+    collectedById.set(evidence.evidence_id, existing);
+  }
+
+  const approvedSet = new Set<string>();
+  const claimed = Array.isArray(input.claimed_evidence_ids)
+    ? uniqueStrings(input.claimed_evidence_ids)
+    : [];
+  for (const evidenceId of claimed) {
+    const entries = collectedById.get(evidenceId);
+    if (!entries || entries.length === 0) {
+      warnings.push(`HALLUCINATED_EVIDENCE:${safeLabel(evidenceId)}`);
+      continue;
+    }
+    if (entries.every((evidence) => isEvidenceVisibleForRoute(evidence, visibleScopes, route))) {
+      if (!approvedSet.has(evidenceId)) {
+        approvedSet.add(evidenceId);
+        approved.push(evidenceId);
+      }
+    } else {
+      blocked.push(safeLabel(evidenceId));
+      warnings.push(`EVIDENCE_SCOPE_FORBIDDEN:${safeLabel(evidenceId)}`);
+    }
+  }
+
+  // 正文里直接写出的引用也要核验；真实且可见的引用自动补入 evidence_ids。
+  for (const evidenceId of extractEvidenceIds(text)) {
+    if (approvedSet.has(evidenceId)) continue;
+    const entries = collectedById.get(evidenceId);
+    if (entries && entries.length > 0) {
+      if (entries.every((evidence) => isEvidenceVisibleForRoute(evidence, visibleScopes, route))) {
+        approvedSet.add(evidenceId);
+        approved.push(evidenceId);
+        continue;
+      }
+      blocked.push(safeLabel(evidenceId));
+      warnings.push(`EVIDENCE_SCOPE_FORBIDDEN_CITATION:${safeLabel(evidenceId)}`);
+      text = replaceEvidenceId(text, evidenceId);
+      continue;
+    }
+    warnings.push(`HALLUCINATED_EVIDENCE_CITATION:${safeLabel(evidenceId)}`);
+    text = replaceEvidenceId(text, evidenceId);
+  }
+
+  return {
+    ok: warnings.length === 0,
+    text: redactText(text),
+    evidence_ids: approved,
+    blocked_evidence_ids: uniqueStrings(blocked),
+    warnings: uniqueStrings(warnings),
+  };
+}
+
+export interface ParsedModelAnswer {
+  text: string;
+  evidence_ids: string[];
+}
+
+/** 兼容纯 JSON、```json 围栏以及普通文本 + [ev_x] 引用三种模型输出。 */
+export function parseModelAnswer(
+  raw: string,
+  fallbackEvidenceIds: readonly string[] = [],
+): ParsedModelAnswer {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed.length === 0) return { text: "", evidence_ids: [] };
+
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  const startIndex = unfenced.indexOf("{");
+  const endIndex = unfenced.lastIndexOf("}");
+  if (startIndex >= 0 && endIndex > startIndex) {
+    try {
+      const parsed: unknown = JSON.parse(unfenced.slice(startIndex, endIndex + 1));
+      if (isRecord(parsed)) {
+        const hasAnswerField = "answer" in parsed || "text" in parsed;
+        const answer =
+          typeof parsed.answer === "string"
+            ? parsed.answer
+            : typeof parsed.text === "string"
+              ? parsed.text
+              : "";
+        const ids = Array.isArray(parsed.evidence_ids)
+          ? uniqueStrings(
+              parsed.evidence_ids.filter((value): value is string => typeof value === "string"),
+            )
+          : [];
+        if (hasAnswerField) {
+          const inlineIds = extractEvidenceIds(answer);
+          const evidenceIds =
+            ids.length > 0
+              ? ids
+              : inlineIds.length > 0
+                ? inlineIds
+                : fallbackEvidenceIds.slice(0, 3);
+          return { text: answer, evidence_ids: evidenceIds };
+        }
+      }
+    } catch {
+      // 不是合法 JSON，回退为普通文本解析。
+    }
+  }
+
+  const inlineIds = extractEvidenceIds(unfenced);
+  return {
+    text: unfenced,
+    evidence_ids: inlineIds.length > 0 ? inlineIds : fallbackEvidenceIds.slice(0, 3),
+  };
+}
+
+function isEvidenceLike(value: unknown): value is Evidence {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.evidence_id === "string" &&
+    value.evidence_id.length > 0 &&
+    typeof value.doc_id === "string" &&
+    typeof value.source_type === "string" &&
+    typeof value.visibility === "string"
+  );
+}

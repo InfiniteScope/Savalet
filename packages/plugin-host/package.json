@@ -10,5 +10,8 @@
     "@savalet/contracts": "workspace:*",
     "@savalet/policy-core": "workspace:*",
     "@savalet/tool-runtime": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\""
   }
 }

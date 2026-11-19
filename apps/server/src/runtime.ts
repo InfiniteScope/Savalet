@@ -1,0 +1,256 @@
+import { resolve } from "node:path";
+import type { RequestContext, SavaletdClient, ToolCall, ToolResult } from "@savalet/contracts";
+import { createHttpSavaletdClient } from "@savalet/contracts";
+import { AuditTrail } from "@savalet/policy-core";
+import {
+  ToolRuntime,
+  createCoreToolAdapters,
+  type ToolDescriptor,
+} from "@savalet/tool-runtime";
+import { PluginHost } from "@savalet/plugin-host";
+import { createBlogPublicPlugin } from "@savalet/plugin-blog-public";
+import { createLocalNotesPlugin } from "@savalet/plugin-local-notes";
+import { createOpenAiCompatibleGateway, type LlmGateway } from "@savalet/llm-gateway";
+import type { CorpusProfileService } from "@savalet/profile-corpus";
+import type { UserProfileService } from "@savalet/profile-user";
+import type { WebToolsService } from "@savalet/web-tools";
+import type { OrchestratorDeps } from "@savalet/orchestrator";
+import type { SavaletAppConfig } from "./config.ts";
+
+/**
+ * 组装控制面运行时：核心只读工具 + 内置插件 + 策略审计。
+ *
+ * 插件工具和核心工具注册进同一个 `ToolRuntime`，因此每一次调用都会经过
+ * `policy-core`；插件停用时由 `PluginHost` 完整注销其工具与 Hook。
+ */
+
+export interface PluginRuntimeOptions {
+  audit?: AuditTrail;
+  services?: Record<string, unknown>;
+  now?: () => Date;
+}
+
+export interface PluginRuntime {
+  tools: ToolRuntime;
+  plugin_host: PluginHost;
+  audit: AuditTrail;
+}
+
+export interface AppServices {
+  profile_user?: UserProfileService;
+  corpus_profile?: CorpusProfileService;
+  web_tools?: WebToolsService;
+}
+
+/**
+ * 使用第二波次服务工厂装配默认能力。
+ *
+ * 工作包 D 与 E 并行开发，因此这里使用动态导入：若当前检出尚未包含对应工厂，
+ * 只让该项能力降级，不会让整个交付端启动失败。任一服务初始化失败同样只降级。
+ * 用户画像存储固定放在私有数据目录，绝不混入公开博客索引。
+ */
+export async function createDefaultAppServices(
+  config: SavaletAppConfig,
+  ipc: SavaletdClient,
+  llm: LlmGateway | undefined,
+  cwd: string = process.cwd(),
+  env: Record<string, string | undefined> = process.env,
+): Promise<AppServices> {
+  const services: AppServices = {};
+  const dataDir = resolve(cwd, config.storage.data_dir);
+
+  try {
+    const module = (await import("@savalet/profile-corpus")) as Record<string, unknown>;
+    const factory = module.createCorpusProfileService;
+    if (typeof factory === "function") {
+      services.corpus_profile = (
+        factory as (deps: {
+          ipc: SavaletdClient;
+          llm?: LlmGateway;
+          data_dir?: string;
+        }) => CorpusProfileService
+      )({
+        ipc,
+        ...(llm ? { llm } : {}),
+        data_dir: dataDir,
+      });
+    }
+  } catch {
+    // 目录画像不可用时，CORPUS_PROFILE 路径会安全降级。
+  }
+
+  try {
+    const module = (await import("@savalet/profile-user")) as Record<string, unknown>;
+    const factory = module.createUserProfileService;
+    if (typeof factory === "function") {
+      const storagePath =
+        typeof env.SAVALET_PROFILE_USER_PATH === "string" &&
+        env.SAVALET_PROFILE_USER_PATH.length > 0
+          ? resolve(cwd, env.SAVALET_PROFILE_USER_PATH)
+          : resolve(dataDir, "user-profile.json");
+      services.profile_user = (
+        factory as (deps: {
+          llm?: LlmGateway;
+          storage_path?: string;
+        }) => UserProfileService
+      )({
+        ...(llm ? { llm } : {}),
+        storage_path: storagePath,
+      });
+    }
+  } catch {
+    // 画像服务不可用时，主人管理接口返回明确的 503，而非暴露空数据。
+  }
+
+  if (config.web_tools.enabled) {
+    try {
+      const module = (await import("@savalet/web-tools")) as Record<string, unknown>;
+      const factory = module.createWebToolsService;
+      if (typeof factory === "function") {
+        services.web_tools = (
+          factory as (
+            webConfig: SavaletAppConfig["web_tools"],
+            options?: Record<string, unknown>,
+          ) => WebToolsService
+        )(config.web_tools);
+      }
+    } catch {
+      // 联网工具不可用时，WEB_SEARCH 会安全降级。
+    }
+  }
+  return services;
+}
+
+export async function createPluginRuntime(
+  config: SavaletAppConfig,
+  ipc: SavaletdClient,
+  options: PluginRuntimeOptions = {},
+): Promise<PluginRuntime> {
+  const audit = options.audit ?? new AuditTrail({ max_entries: 2000 });
+  const tools = new ToolRuntime({
+    audit,
+    max_content_chars: 2400,
+    max_items: 20,
+  });
+  const coreTools = createCoreToolAdapters(ipc, { evidence_text_chars: 1600 });
+  const reserved = new Set<string>();
+  for (const tool of coreTools) {
+    tools.register(tool);
+    reserved.add(tool.name);
+  }
+
+  const pluginHost = new PluginHost({
+    tool_runtime: tools,
+    ipc,
+    services: options.services ?? {},
+    reserved_tool_names: [...reserved],
+    ...(options.now ? { now: options.now } : {}),
+  });
+  pluginHost.register(
+    createBlogPublicPlugin({ public_site_base_url: config.server.public_site_base_url }),
+  );
+  pluginHost.register(createLocalNotesPlugin());
+  await pluginHost.applyConfig(config.plugins);
+
+  return { tools, plugin_host: pluginHost, audit };
+}
+
+export function createIpcClient(config: SavaletAppConfig): SavaletdClient {
+  return createHttpSavaletdClient(config.ipc.endpoint, { timeout_ms: 10_000 });
+}
+
+export function createLlmGateway(
+  config: SavaletAppConfig,
+  env: Record<string, string | undefined> = process.env,
+): LlmGateway | undefined {
+  const apiKey = env[config.llm.api_key_env] ?? env.SAVALET_LLM_API_KEY;
+  if (typeof apiKey !== "string" || apiKey.length === 0) return undefined;
+  return createOpenAiCompatibleGateway({
+    baseUrl: config.llm.base_url,
+    apiKey,
+    fastModel: config.llm.fast_model,
+    mainModel: config.llm.main_model,
+  });
+}
+
+/**
+ * 把第二波次的可选服务适配成 orchestrator 的窄接口。
+ * 公开访客能否读取仍由传入的 `ctx` 与具体服务/策略核决定。
+ */
+export function createOrchestratorDeps(
+  config: SavaletAppConfig,
+  ipc: SavaletdClient,
+  runtime: PluginRuntime,
+  services: AppServices = {},
+  llm?: LlmGateway,
+): OrchestratorDeps {
+  return {
+    ipc,
+    tools: runtime.tools,
+    audit: runtime.audit,
+    ...(llm ? { llm } : {}),
+    ...(services.profile_user ? { userProfile: services.profile_user } : {}),
+    ...(services.corpus_profile ? { corpusProfileService: services.corpus_profile } : {}),
+    ...(services.web_tools ? { webTools: services.web_tools } : {}),
+  };
+}
+
+export interface PendingApproval {
+  call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+}
+
+/**
+ * 单次请求级的工具运行时包装器。
+ *
+ * 它把底层共享 `ToolRuntime` 的调用结果原样返回，只额外记录
+ * `pending_approval` 的工具调用，供 CLI / Web 控制台弹出人工确认。
+ * 包装器不能改变策略结果、工具集合或执行逻辑。
+ */
+export class ApprovalCapturingRuntime extends ToolRuntime {
+  private readonly delegate: ToolRuntime;
+  private pending: PendingApproval[] = [];
+
+  constructor(delegate: ToolRuntime) {
+    super();
+    this.delegate = delegate;
+  }
+
+  override has(toolName: string): boolean {
+    return this.delegate.has(toolName);
+  }
+
+  override listTools(): ToolDescriptor[] {
+    return this.delegate.listTools();
+  }
+
+  override async invoke(ctx: RequestContext, call: ToolCall): Promise<ToolResult> {
+    const result = await this.delegate.invoke(ctx, call);
+    if (result.status === "pending_approval") {
+      const signature = `${call.tool_name}\u0000${JSON.stringify(call.arguments ?? {})}`;
+      const exists = this.pending.some(
+        (entry) =>
+          `${entry.tool_name}\u0000${JSON.stringify(entry.arguments ?? {})}` === signature,
+      );
+      if (!exists) {
+        this.pending.push({
+          call_id: typeof call.call_id === "string" ? call.call_id : "",
+          tool_name: call.tool_name,
+          arguments: structuredClone(call.arguments ?? {}),
+        });
+      }
+    }
+    return result;
+  }
+
+  takePendingApprovals(): PendingApproval[] {
+    const entries = this.pending;
+    this.pending = [];
+    return entries;
+  }
+
+  get pendingCount(): number {
+    return this.pending.length;
+  }
+}

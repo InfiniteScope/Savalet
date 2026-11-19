@@ -1,4 +1,98 @@
 /**
- * 统一 HTTP SSE 网关入口占位（第二波次工作包 E 实现）。
+ * Savalet 统一 HTTP + SSE 交付端。
+ *
+ * 本模块只做协议适配与运行时装配；身份、限流、路径与画像权限
+ * 分别由服务端上下文构造、`policy-core` 与 Rust `savaletd` 负责。
  */
-export const APP_SERVER_NAME = "@savalet/app-server";
+
+export {
+  ConfigError,
+  findConfigPath,
+  loadAppConfig,
+  normalizeAppConfig,
+  parseConfigYaml,
+  readOwnerToken,
+  noteScopeForWorkspace,
+  ownerVisibleScopes,
+  workspaceRoot,
+  type GuestRateLimitConfig,
+  type IpcConfig,
+  type LlmConfig,
+  type LoadedAppConfig,
+  type LoadAppConfigOptions,
+  type LocalAdminConfig,
+  type McpConfig,
+  type PluginSwitch,
+  type SavaletAppConfig,
+  type ServerConfig,
+  type StorageConfig,
+  type WebConsoleConfig,
+  type WebToolsConfig,
+  type WorkspaceConfig,
+} from "./config.ts";
+
+export {
+  OWNER_USER_ID,
+  PUBLIC_GUEST_SCOPE,
+  PUBLIC_GUEST_SCOPES,
+  activeScopeFor,
+  buildGuestContext,
+  buildOwnerContext,
+  clientIp,
+  guestViewer,
+  hashClientKey,
+  isLoopbackAddress,
+  normalizeSessionId,
+  ownerViewer,
+  readMessage,
+  sanitizePageUrl,
+  socketIsLoopback,
+  type ChatInputLike,
+} from "./context.ts";
+
+export {
+  APP_SERVER_NAME,
+  APP_SERVER_VERSION,
+  createSavaletServer,
+  type AppRequestHandler,
+  type SavaletServer,
+  type SavaletServerOptions,
+} from "./server.ts";
+
+export {
+  ApprovalCapturingRuntime,
+  createDefaultAppServices,
+  createIpcClient,
+  createLlmGateway,
+  createOrchestratorDeps,
+  createPluginRuntime,
+  type AppServices,
+  type PendingApproval,
+  type PluginRuntime,
+  type PluginRuntimeOptions,
+} from "./runtime.ts";
+
+import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
+import { createIpcClient, type AppServices } from "./runtime.ts";
+import { createSavaletServer, type SavaletServer } from "./server.ts";
+
+export interface StartServerOptions extends LoadAppConfigOptions {
+  services?: AppServices;
+}
+
+/** CLI `serve` 与生产入口共用的启动函数。 */
+export async function startServerFromConfig(
+  options: StartServerOptions = {},
+): Promise<{ server: SavaletServer; source_path: string | null }> {
+  const loaded = loadAppConfig(options);
+  const ipc = createIpcClient(loaded.config);
+  const server = await createSavaletServer({
+    config: loaded.config,
+    ipc,
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    ...(options.services ? { services: options.services } : {}),
+  });
+  await server.listen();
+  return { server, source_path: loaded.source_path };
+}

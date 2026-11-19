@@ -1,0 +1,664 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+/**
+ * Savalet 运行时配置加载。
+ *
+ * 为避免引入 YAML 第三方依赖，这里实现一个只覆盖 `config/savalet.example.yaml`
+ * 所用子集的缩进解析器：嵌套映射、映射数组、标量、内联数组与注释。
+ * 不支持锚点、别名、多行折叠块等高级 YAML 特性；遇到结构错误会直接拒绝启动，
+ * 不会带着半份配置运行。
+ */
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+export interface GuestRateLimitConfig {
+  requests_per_minute: number;
+  daily_token_budget: number;
+}
+
+export interface ServerConfig {
+  host: string;
+  port: number;
+  guest_rate_limit: GuestRateLimitConfig;
+  public_site_base_url: string;
+}
+
+export interface IpcConfig {
+  transport: "loopback_http" | "named_pipe" | "unix_socket";
+  endpoint: string;
+}
+
+export interface StorageConfig {
+  data_dir: string;
+  sqlite_path: string;
+}
+
+export interface WorkspaceConfig {
+  id: string;
+  name: string;
+  path: string;
+  visibility: string;
+  default_depth: string;
+  allow_owner_write: boolean;
+}
+
+export interface LlmConfig {
+  base_url: string;
+  api_key_env: string;
+  fast_model: string;
+  main_model: string;
+  prompt_cache_stable_prefix: boolean;
+}
+
+export interface WebToolsConfig {
+  enabled: boolean;
+  timeout_ms: number;
+  max_response_bytes: number;
+  block_private_networks: boolean;
+}
+
+export interface PluginSwitch {
+  enabled: boolean;
+}
+
+export interface LocalAdminConfig {
+  enabled: boolean;
+  owner_token_env: string;
+  require_loopback: boolean;
+  allow_loopback_without_token: boolean;
+}
+
+export interface WebConsoleConfig {
+  enabled: boolean;
+}
+
+export interface McpConfig {
+  allowed_scopes: string[];
+}
+
+export interface SavaletAppConfig {
+  server: ServerConfig;
+  ipc: IpcConfig;
+  storage: StorageConfig;
+  workspaces: WorkspaceConfig[];
+  llm: LlmConfig;
+  web_tools: WebToolsConfig;
+  plugins: Record<string, PluginSwitch>;
+  local_admin: LocalAdminConfig;
+  web_console: WebConsoleConfig;
+  mcp: McpConfig;
+}
+
+export interface LoadedAppConfig {
+  config: SavaletAppConfig;
+  source_path: string | null;
+}
+
+const DEFAULT_PUBLIC_BASE_URL = "https://infinitescope.site";
+const DEFAULT_FAST_MODEL = "deepseek-chat";
+const DEFAULT_MAIN_MODEL = "deepseek-reasoner";
+const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const ALLOWED_DEPTHS: ReadonlySet<string> = new Set([
+  "catalog-only",
+  "metadata",
+  "deep-index",
+  "code-aware",
+  "manifest-only",
+]);
+
+// ---------- YAML 子集解析 ----------
+
+interface YamlLine {
+  indent: number;
+  content: string;
+  number: number;
+}
+
+function stripComment(line: string): string {
+  let quote: string | null = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote) {
+      if (char === "\\" && quote === '"') {
+        index += 1;
+        continue;
+      }
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === "#" && (index === 0 || /\s/.test(line[index - 1] ?? ""))) {
+      return line.slice(0, index);
+    }
+  }
+  return line;
+}
+
+function tokenizeYaml(text: string): YamlLine[] {
+  const lines: YamlLine[] = [];
+  const rawLines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  rawLines.forEach((rawLine, index) => {
+    const withoutComment = stripComment(rawLine).replace(/\s+$/, "");
+    if (withoutComment.trim().length === 0) return;
+    if (withoutComment.trim() === "---") return;
+    const indentMatch = /^[ ]*/.exec(withoutComment);
+    const indent = indentMatch ? indentMatch[0].length : 0;
+    if (/^[ ]*\t/.test(withoutComment)) {
+      throw new ConfigError(`第 ${index + 1} 行缩进包含 Tab，请改用空格`);
+    }
+    lines.push({ indent, content: withoutComment.slice(indent), number: index + 1 });
+  });
+  return lines;
+}
+
+function findKeyColon(text: string): number {
+  let quote: string | null = null;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote) {
+      if (char === "\\" && quote === '"') {
+        index += 1;
+        continue;
+      }
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === ":" && (index + 1 === text.length || /\s/.test(text[index + 1] ?? ""))) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function parseScalar(text: string): unknown {
+  const value = text.trim();
+  if (value.length === 0) return null;
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value.slice(1, -1);
+    }
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+    return value.slice(1, -1).replace(/''/g, "'");
+  }
+  if (value.startsWith("[") && value.endsWith("]")) {
+    const inner = value.slice(1, -1).trim();
+    if (inner.length === 0) return [];
+    return splitInlineList(inner).map((item) => parseScalar(item));
+  }
+  if (/^(true|false)$/i.test(value)) return value.toLowerCase() === "true";
+  if (/^(null|~)$/i.test(value)) return null;
+  if (/^[-+]?\d+$/.test(value)) return Number.parseInt(value, 10);
+  if (/^[-+]?\d*\.\d+$/.test(value)) return Number.parseFloat(value);
+  return value;
+}
+
+function splitInlineList(text: string): string[] {
+  const items: string[] = [];
+  let quote: string | null = null;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote) {
+      if (char === "\\" && quote === '"') {
+        index += 1;
+        continue;
+      }
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === ",") {
+      items.push(text.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  items.push(text.slice(start).trim());
+  return items.filter((item) => item.length > 0);
+}
+
+function isSequenceLine(content: string): boolean {
+  return content === "-" || content.startsWith("- ");
+}
+
+function parseMapping(
+  lines: YamlLine[],
+  start: number,
+  indent: number,
+): [Record<string, unknown>, number] {
+  const result: Record<string, unknown> = {};
+  let index = start;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line || line.indent < indent) break;
+    if (line.indent > indent) {
+      throw new ConfigError(`第 ${line.number} 行缩进不合法`);
+    }
+    if (isSequenceLine(line.content)) break;
+    const colon = findKeyColon(line.content);
+    if (colon <= 0) {
+      throw new ConfigError(`第 ${line.number} 行缺少键值分隔符`);
+    }
+    const key = line.content.slice(0, colon).trim();
+    const rest = line.content.slice(colon + 1).trim();
+    if (rest.length === 0) {
+      const next = lines[index + 1];
+      if (next && next.indent > indent) {
+        const [child, nextIndex] = parseBlock(lines, index + 1, next.indent);
+        result[key] = child;
+        index = nextIndex;
+      } else {
+        result[key] = null;
+        index += 1;
+      }
+      continue;
+    }
+    result[key] = parseScalar(rest);
+    index += 1;
+  }
+  return [result, index];
+}
+
+function parseSequence(
+  lines: YamlLine[],
+  start: number,
+  indent: number,
+): [unknown[], number] {
+  const result: unknown[] = [];
+  let index = start;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line || line.indent !== indent || !isSequenceLine(line.content)) break;
+    const rest = line.content === "-" ? "" : line.content.slice(2).trim();
+
+    if (rest.length === 0) {
+      const next = lines[index + 1];
+      if (next && next.indent > indent) {
+        const [child, nextIndex] = parseBlock(lines, index + 1, next.indent);
+        result.push(child);
+        index = nextIndex;
+      } else {
+        result.push(null);
+        index += 1;
+      }
+      continue;
+    }
+
+    const colon = findKeyColon(rest);
+    if (colon <= 0) {
+      result.push(parseScalar(rest));
+      index += 1;
+      continue;
+    }
+
+    const item: Record<string, unknown> = {};
+    const key = rest.slice(0, colon).trim();
+    const valueText = rest.slice(colon + 1).trim();
+    if (valueText.length === 0) {
+      const next = lines[index + 1];
+      if (next && next.indent > indent) {
+        const [child, nextIndex] = parseBlock(lines, index + 1, next.indent);
+        item[key] = child;
+        index = nextIndex;
+      } else {
+        item[key] = null;
+        index += 1;
+      }
+    } else {
+      item[key] = parseScalar(valueText);
+      index += 1;
+    }
+
+    const nextLine = lines[index];
+    if (nextLine && nextLine.indent > indent) {
+      const [continuation, nextIndex] = parseMapping(lines, index, nextLine.indent);
+      Object.assign(item, continuation);
+      index = nextIndex;
+    }
+    result.push(item);
+  }
+  return [result, index];
+}
+
+function parseBlock(lines: YamlLine[], start: number, indent: number): [unknown, number] {
+  const first = lines[start];
+  if (!first) return [{}, start];
+  if (isSequenceLine(first.content)) {
+    return parseSequence(lines, start, indent);
+  }
+  return parseMapping(lines, start, indent);
+}
+
+/** 解析受支持的 YAML 子集。空文本返回空对象。 */
+export function parseConfigYaml(text: string): Record<string, unknown> {
+  const lines = tokenizeYaml(text);
+  if (lines.length === 0) return {};
+  const [value, next] = parseBlock(lines, 0, lines[0]?.indent ?? 0);
+  if (next < lines.length) {
+    throw new ConfigError(`第 ${lines[next]?.number ?? 0} 行无法解析`);
+  }
+  if (!isRecord(value)) {
+    throw new ConfigError("配置文件根节点必须是映射");
+  }
+  return value;
+}
+
+// ---------- 归一化与默认值 ----------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
+function stringOf(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : fallback;
+}
+
+function integerOf(value: unknown, fallback: number, min: number, max: number): number {
+  const parsed =
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.floor(value)
+      : typeof value === "string" && /^-?\d+$/.test(value.trim())
+        ? Number.parseInt(value, 10)
+        : NaN;
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function booleanOf(value: unknown, fallback: boolean): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    if (/^(true|yes|1)$/i.test(value.trim())) return true;
+    if (/^(false|no|0)$/i.test(value.trim())) return false;
+  }
+  return fallback;
+}
+
+function stringArrayOf(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" && item.trim().length > 0) {
+      result.push(item.trim());
+    }
+  }
+  return [...new Set(result)];
+}
+
+function requireHttpUrl(value: string, label: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new ConfigError(`${label} 必须是合法 URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ConfigError(`${label} 只允许 http/https`);
+  }
+  return value.replace(/\/+$/, "");
+}
+
+function normalizeWorkspaces(value: unknown): WorkspaceConfig[] {
+  if (!Array.isArray(value)) return [];
+  const workspaces: WorkspaceConfig[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const id = stringOf(item.id, "");
+    if (!WORKSPACE_ID_PATTERN.test(id)) {
+      throw new ConfigError(`工作区 id 不合法：${id || "(空)"}`);
+    }
+    if (seen.has(id)) throw new ConfigError(`工作区 id 重复：${id}`);
+    seen.add(id);
+    const workspacePath = stringOf(item.path, "");
+    if (workspacePath.length === 0) {
+      throw new ConfigError(`工作区 ${id} 缺少 path`);
+    }
+    const depth = stringOf(item.default_depth, "deep-index");
+    workspaces.push({
+      id,
+      name: stringOf(item.name, id),
+      path: workspacePath,
+      visibility: stringOf(item.visibility, "owner-private"),
+      default_depth: ALLOWED_DEPTHS.has(depth) ? depth : "deep-index",
+      allow_owner_write: booleanOf(item.allow_owner_write, false),
+    });
+  }
+  return workspaces;
+}
+
+function normalizePlugins(value: unknown): Record<string, PluginSwitch> {
+  const raw = recordOf(value);
+  const result: Record<string, PluginSwitch> = {};
+  for (const [pluginId, entry] of Object.entries(raw)) {
+    if (!/^[a-z][a-z0-9-]{1,63}$/.test(pluginId)) {
+      throw new ConfigError(`插件 id 不合法：${pluginId}`);
+    }
+    result[pluginId] = { enabled: booleanOf(recordOf(entry).enabled, false) };
+  }
+  if (Object.keys(result).length === 0) {
+    return {
+      "blog-public": { enabled: true },
+      "local-notes": { enabled: true },
+    };
+  }
+  return result;
+}
+
+function workspaceScopeAliases(workspace: WorkspaceConfig): string[] {
+  const scopes = new Set<string>([workspace.visibility, `ws:${workspace.id}`]);
+  if (workspace.id.startsWith("ws_")) {
+    scopes.add(`ws:${workspace.id.slice(3)}`);
+  }
+  return [...scopes];
+}
+
+function derivedScopes(workspaces: readonly WorkspaceConfig[]): string[] {
+  const scopes = new Set<string>();
+  for (const workspace of workspaces) {
+    for (const scope of workspaceScopeAliases(workspace)) {
+      scopes.add(scope);
+    }
+  }
+  scopes.add("global");
+  scopes.add("blog-public");
+  return [...scopes];
+}
+
+/**
+ * 把原始配置对象归一化为强类型配置；所有越界值被夹紧或回退默认值。
+ * 工作区 id、路径与 URL 属于安全敏感配置，非法时直接拒绝启动。
+ */
+export function normalizeAppConfig(
+  raw: Record<string, unknown>,
+  env: Record<string, string | undefined> = {},
+): SavaletAppConfig {
+  const serverRaw = recordOf(raw.server);
+  const ipcRaw = recordOf(raw.ipc);
+  const storageRaw = recordOf(raw.storage);
+  const llmRaw = recordOf(raw.llm);
+  const webRaw = recordOf(raw.web_tools);
+  const adminRaw = recordOf(raw.local_admin);
+  const consoleRaw = recordOf(raw.web_console);
+  const mcpRaw = recordOf(raw.mcp);
+  const workspaces = normalizeWorkspaces(raw.workspaces);
+  const pluginSwitches = normalizePlugins(raw.plugins);
+
+  const port = integerOf(env.SAVALET_SERVER_PORT ?? serverRaw.port, 8787, 1, 65535);
+  const host = stringOf(env.SAVALET_SERVER_HOST ?? serverRaw.host, "127.0.0.1");
+  const endpoint = stringOf(env.SAVALET_IPC_ENDPOINT ?? ipcRaw.endpoint, "http://127.0.0.1:8788");
+  requireHttpUrl(endpoint, "ipc.endpoint");
+  const publicBase = requireHttpUrl(
+    stringOf(env.SAVALET_PUBLIC_BASE_URL ?? serverRaw.public_site_base_url, DEFAULT_PUBLIC_BASE_URL),
+    "server.public_site_base_url",
+  );
+  const guestRaw = recordOf(serverRaw.guest_rate_limit);
+
+  const tokenEnv = stringOf(adminRaw.owner_token_env, "SAVALET_OWNER_TOKEN");
+  const hasToken = typeof env[tokenEnv] === "string" && (env[tokenEnv] ?? "").length > 0;
+  const adminEnabled = booleanOf(
+    env.SAVALET_LOCAL_ADMIN ?? adminRaw.enabled,
+    hasToken,
+  );
+
+  const allowedScopes = stringArrayOf(mcpRaw.allowed_scopes);
+  const mcpScopes = allowedScopes.length > 0 ? allowedScopes : derivedScopes(workspaces);
+
+  return {
+    server: {
+      host,
+      port,
+      guest_rate_limit: {
+        requests_per_minute: integerOf(guestRaw.requests_per_minute, 20, 1, 10_000),
+        daily_token_budget: integerOf(guestRaw.daily_token_budget, 200_000, 0, 2_000_000_000),
+      },
+      public_site_base_url: publicBase,
+    },
+    ipc: {
+      transport:
+        ipcRaw.transport === "named_pipe" || ipcRaw.transport === "unix_socket"
+          ? ipcRaw.transport
+          : "loopback_http",
+      endpoint,
+    },
+    storage: {
+      data_dir: stringOf(storageRaw.data_dir, "./.savalet/data"),
+      sqlite_path: stringOf(storageRaw.sqlite_path, "./.savalet/data/savalet.sqlite"),
+    },
+    workspaces,
+    llm: {
+      base_url: requireHttpUrl(
+        stringOf(env.SAVALET_LLM_BASE_URL ?? llmRaw.base_url, "https://api.openai.com/v1"),
+        "llm.base_url",
+      ),
+      api_key_env: stringOf(llmRaw.api_key_env, "SAVALET_LLM_API_KEY"),
+      fast_model: stringOf(llmRaw.fast_model, DEFAULT_FAST_MODEL),
+      main_model: stringOf(llmRaw.main_model, DEFAULT_MAIN_MODEL),
+      prompt_cache_stable_prefix: booleanOf(llmRaw.prompt_cache_stable_prefix, true),
+    },
+    web_tools: {
+      enabled: booleanOf(webRaw.enabled, true),
+      timeout_ms: integerOf(webRaw.timeout_ms, 10_000, 100, 120_000),
+      max_response_bytes: integerOf(webRaw.max_response_bytes, 524_288, 1024, 20 * 1024 * 1024),
+      block_private_networks: booleanOf(webRaw.block_private_networks, true),
+    },
+    plugins: pluginSwitches,
+    local_admin: {
+      enabled: adminEnabled,
+      owner_token_env: tokenEnv,
+      require_loopback: booleanOf(adminRaw.require_loopback, true),
+      allow_loopback_without_token: booleanOf(adminRaw.allow_loopback_without_token, false),
+    },
+    web_console: {
+      enabled: booleanOf(consoleRaw.enabled, true),
+    },
+    mcp: {
+      allowed_scopes: mcpScopes,
+    },
+  };
+}
+
+export interface LoadAppConfigOptions {
+  config_path?: string;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+}
+
+export function findConfigPath(options: LoadAppConfigOptions = {}): string | null {
+  const cwd = options.cwd ?? process.cwd();
+  const env = options.env ?? process.env;
+  const explicit = options.config_path ?? env.SAVALET_CONFIG;
+  if (typeof explicit === "string" && explicit.trim().length > 0) {
+    const absolute = resolve(cwd, explicit);
+    if (!existsSync(absolute)) {
+      throw new ConfigError(`找不到配置文件：${absolute}`);
+    }
+    return absolute;
+  }
+  const candidates = [
+    resolve(cwd, "config/savalet.local.yaml"),
+    resolve(cwd, "config/savalet.local.yml"),
+    resolve(cwd, "config/savalet.example.yaml"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** 读取并归一化配置；没有配置文件时使用安全默认值。 */
+export function loadAppConfig(options: LoadAppConfigOptions = {}): LoadedAppConfig {
+  const env = options.env ?? process.env;
+  const sourcePath = findConfigPath(options);
+  if (!sourcePath) {
+    return { config: normalizeAppConfig({}, env), source_path: null };
+  }
+  let text: string;
+  try {
+    text = readFileSync(sourcePath, "utf8");
+  } catch {
+    throw new ConfigError(`读取配置文件失败：${sourcePath}`);
+  }
+  const raw = parseConfigYaml(text);
+  return { config: normalizeAppConfig(raw, env), source_path: sourcePath };
+}
+
+/** 主人 Token 只从环境变量读取，绝不写入配置文件或返回给客户端。 */
+export function readOwnerToken(
+  config: SavaletAppConfig,
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const name = config.local_admin.owner_token_env;
+  const value = env[name] ?? env.SAVALET_OWNER_TOKEN;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+export function workspaceRoot(
+  workspace: WorkspaceConfig,
+  cwd: string = process.cwd(),
+): string {
+  return resolve(cwd, workspace.path);
+}
+
+/**
+ * 计算受控写入使用的作用域：优先 `ws:<id>`，否则使用工作区 visibility。
+ * blog-public 工作区永远返回 null。
+ */
+export function noteScopeForWorkspace(
+  config: SavaletAppConfig,
+  workspaceId: string,
+): string | null {
+  const workspace = config.workspaces.find((item) => item.id === workspaceId);
+  if (!workspace || !workspace.allow_owner_write) return null;
+  if (workspace.visibility === "blog-public" || workspace.visibility.startsWith("blog-public:")) {
+    return null;
+  }
+  if (workspace.visibility.startsWith("ws:")) return workspace.visibility;
+  if (workspace.id.startsWith("ws_")) return `ws:${workspace.id.slice(3)}`;
+  return `ws:${workspace.id}`;
+}
+
+export function ownerVisibleScopes(config: SavaletAppConfig): string[] {
+  return derivedScopes(config.workspaces);
+}

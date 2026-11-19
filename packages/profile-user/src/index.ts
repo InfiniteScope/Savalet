@@ -67,3 +67,10 @@ export interface UserProfileServiceDeps {
   /** 专用本地存储文件路径（默认放在 .savalet/data/user-profile.json 或独立 SQLite，绝不混入公开库）。 */
   storage_path?: string;
 }
+
+export {
+  createUserProfileService,
+  DEFAULT_USER_PROFILE_STORAGE_PATH,
+  UserProfileError,
+} from "./service.ts";
+export type { UserProfileErrorCode } from "./service.ts";

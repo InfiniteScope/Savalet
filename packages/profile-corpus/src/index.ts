@@ -50,3 +50,11 @@ export interface CorpusProfileServiceDeps {
   /** 持久化存储目录（存放编译缓存与人工 override 备注）。 */
   data_dir?: string;
 }
+
+export {
+  computeCorpusSnapshot,
+  corpusManualOverridePath,
+  createCorpusProfileService,
+  CorpusProfileError,
+  DEFAULT_CORPUS_PROFILE_DATA_DIR,
+} from "./service.ts";

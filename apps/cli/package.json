@@ -6,9 +6,16 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "bin": {
+    "savalet": "./src/main.ts"
+  },
   "dependencies": {
+    "@savalet/app-server": "workspace:*",
     "@savalet/contracts": "workspace:*",
     "@savalet/orchestrator": "workspace:*",
-    "@savalet/profile-user": "workspace:*"
+    "@savalet/plugin-local-notes": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\""
   }
 }

@@ -8,6 +8,7 @@ import {
   type RequestContext,
   type SavaletdClient,
   type ToolResult,
+  type UserProfileEntry,
 } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import { SlidingWindowRateLimiter } from "@savalet/policy-core";
@@ -731,4 +732,233 @@ test("model answer parser accepts JSON fences and plain citations", () => {
   const fallback = parseModelAnswer("没有行内引用", ["ev_1", "ev_2"]);
   assert.deepEqual(fallback.evidence_ids, ["ev_1", "ev_2"]);
   assert.equal(buildSearchQuery("总结 Tarjan 算法"), "Tarjan 算法");
+});
+
+function makeProfileEntry(overrides: Partial<UserProfileEntry> = {}): UserProfileEntry {
+  return {
+    entry_id: "up_test",
+    user_id: "local_owner",
+    scope: "ws:notes",
+    category: "communication",
+    key: "response_conciseness",
+    value: "回答保持简洁，先给结论",
+    status: "active",
+    origin: "explicit",
+    confidence: 1,
+    evidence: { source_session_id: "ses_owner", excerpt: "回答尽量简洁。" },
+    created_at: "2026-11-18T10:00:00Z",
+    updated_at: "2026-11-18T10:00:00Z",
+    visibility: "owner-private",
+    ...overrides,
+  };
+}
+
+test("OWNER user_profile DIRECT_QUERY exports without model calls and uses workspace scope", async () => {
+  const llm = new MockLlmGateway({
+    handler: () => {
+      throw new Error("user_profile DIRECT_QUERY 不允许调用模型");
+    },
+  });
+  let calls = 0;
+  let capturedScopes: string[] = [];
+  const userProfile = {
+    async exportProfile(
+      _ctx: RequestContext,
+      options: { scope_filter: string[]; include_drafts?: boolean },
+    ) {
+      calls += 1;
+      capturedScopes = options.scope_filter;
+      return {
+        schema_version: "savalet.user_profile.v1" as const,
+        exported_at: "2026-11-18T11:00:00Z",
+        user_id: "local_owner",
+        scope_filter: options.scope_filter,
+        include_drafts: false,
+        entries: [makeProfileEntry()],
+        markdown_snippet: "## User Preferences (Scope: global + ws:notes)\n- 回答保持简洁",
+      };
+    },
+  };
+
+  const answer = await handleRequest(
+    ownerCtx("导出我在笔记工作区使用的偏好，不要带上 Savalet 代码仓库的偏好。"),
+    { ipc: makeDataset(), llm, userProfile },
+  );
+
+  assert.equal(answer.route, "DIRECT_QUERY");
+  assert.equal(answer.usage.model_calls, 0);
+  assert.equal(llm.callCount, 0);
+  assert.equal(calls, 1);
+  assert.deepEqual(capturedScopes, ["global", "ws:notes"]);
+  assert.match(answer.text, /回答保持简洁/);
+  assert.deepEqual(answer.evidence_ids, []);
+});
+
+test("GUEST user_profile query is denied before the profile service is touched", async () => {
+  let calls = 0;
+  const userProfile = {
+    async exportProfile() {
+      calls += 1;
+      throw new Error("guest 不应触达 user_profile 服务");
+    },
+  };
+  const llm = new MockLlmGateway({ replies: [{ text: "不应被调用" }] });
+
+  const answer = await handleRequest(guestCtx("导出我在笔记工作区使用的偏好。"), {
+    ipc: makeDataset(),
+    llm,
+    userProfile,
+  });
+
+  assert.equal(answer.route, "DIRECT_QUERY");
+  assert.equal(answer.usage.model_calls, 0);
+  assert.equal(llm.callCount, 0);
+  assert.equal(calls, 0);
+  assert.ok(answer.warnings.includes("POLICY_DENIED:ACTION_FORBIDDEN"));
+  assert.deepEqual(answer.evidence_ids, []);
+  assert.doesNotMatch(answer.text, /简洁|Rust|response_conciseness/);
+});
+
+test("OWNER user_profile is injected into prompt prefix, while GUEST never triggers it", async () => {
+  const profileGateway = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "Tarjan 使用 dfn 与 low 数组 [ev_pub]。",
+          evidence_ids: ["ev_pub"],
+        }),
+      },
+    ],
+  });
+  let ownerProfileCalls = 0;
+  const ownerProfile = {
+    async exportProfile(
+      _ctx: RequestContext,
+      options: { scope_filter: string[]; include_drafts?: boolean },
+    ) {
+      ownerProfileCalls += 1;
+      return {
+        schema_version: "savalet.user_profile.v1" as const,
+        exported_at: "2026-11-18T11:00:00Z",
+        user_id: "local_owner",
+        scope_filter: options.scope_filter,
+        include_drafts: false,
+        entries: [makeProfileEntry({ value: "代码示例优先用 Rust" })],
+        markdown_snippet: "",
+      };
+    },
+  };
+
+  const ownerPromptCtx = ownerCtx("这篇文章讲了什么？");
+  ownerPromptCtx.location = { kind: "local", workspace_id: "ws_blog" };
+  const ownerAnswer = await handleRequest(ownerPromptCtx, {
+    ipc: withFixedSearch(makeDataset()),
+    llm: profileGateway,
+    userProfile: ownerProfile,
+  });
+  assert.equal(ownerAnswer.route, "LOCAL_RAG");
+  assert.equal(ownerProfileCalls, 1);
+  const ownerPrompt = profileGateway.calls[0]?.envelope.stable_prefix.join("\n") ?? "";
+  assert.match(ownerPrompt, /代码示例优先用 Rust/);
+  assert.match(ownerPrompt, /主人已确认的局部偏好/);
+
+  const guestGateway = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "Tarjan 使用 dfn 与 low 数组 [ev_pub]。",
+          evidence_ids: ["ev_pub"],
+        }),
+      },
+    ],
+  });
+  let guestProfileCalls = 0;
+  const guestProfile = {
+    async exportProfile() {
+      guestProfileCalls += 1;
+      throw new Error("guest 不应读取 user_profile");
+    },
+  };
+  const guestAnswer = await handleRequest(guestCtx("这篇文章讲了什么？"), {
+    ipc: withFixedSearch(makeDataset()),
+    llm: guestGateway,
+    userProfile: guestProfile,
+  });
+  assert.equal(guestAnswer.route, "LOCAL_RAG");
+  assert.equal(guestProfileCalls, 0);
+  const guestPrompt = guestGateway.calls[0]?.envelope.stable_prefix.join("\n") ?? "";
+  assert.doesNotMatch(guestPrompt, /局部偏好|Rust/);
+});
+
+test("webTools and corpusProfileService can be injected without changing route contracts", async () => {
+  const webGateway = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "站外博客可供参考，但属于不可信资料 [ev_web]。",
+          evidence_ids: ["ev_web"],
+        }),
+      },
+    ],
+  });
+  let webCalls = 0;
+  const webTools = {
+    async searchRelated() {
+      webCalls += 1;
+      return { evidences: [WEB_EVIDENCE], warnings: ["EXTERNAL_EVIDENCE_UNTRUSTED"] };
+    },
+  };
+  const webAnswer = await handleRequest(guestCtx("有没有类似的博客推荐？"), {
+    ipc: makeDataset(),
+    llm: webGateway,
+    webTools,
+  });
+  assert.equal(webAnswer.route, "WEB_SEARCH");
+  assert.equal(webCalls, 1);
+  assert.deepEqual(webAnswer.evidence_ids, ["ev_web"]);
+  assert.ok(webAnswer.warnings.includes("EXTERNAL_EVIDENCE_UNTRUSTED"));
+
+  const profile: CorpusProfile = {
+    scope: "blog-public",
+    workspace_id: "ws_blog",
+    profile_version: "cp_injected",
+    source_snapshot: "sha256:injected",
+    state: "fresh",
+    summary: "注入的目录画像",
+    themes: [{ name: "算法", evidence_doc_ids: ["d_pub"], confidence: 0.9 }],
+    style_observations: [],
+    representative_doc_ids: ["d_pub"],
+    generated_at: "2026-11-18T09:00:00Z",
+    generator_model: "fast-v1",
+    visibility: "blog-public",
+  };
+  let corpusCalls = 0;
+  const corpusProfileService = {
+    async getOrCompile(_ctx: RequestContext, workspaceId: string, scope: string) {
+      corpusCalls += 1;
+      assert.equal(workspaceId, "ws_blog");
+      assert.equal(scope, "blog-public");
+      return profile;
+    },
+  };
+  const corpusCtx = guestCtx("这个博客的整体风格是什么？");
+  corpusCtx.location = { kind: "local", workspace_id: "ws_blog" };
+  const corpusGateway = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "整体偏算法 [ev_pub]。",
+          evidence_ids: ["ev_pub"],
+        }),
+      },
+    ],
+  });
+  const corpusAnswer = await handleRequest(corpusCtx, {
+    ipc: makeDataset(),
+    llm: corpusGateway,
+    corpusProfileService,
+  });
+  assert.equal(corpusAnswer.route, "CORPUS_PROFILE");
+  assert.equal(corpusCalls, 1);
+  assert.deepEqual(corpusAnswer.evidence_ids, ["ev_pub"]);
 });

@@ -1,0 +1,702 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type {
+  ChangeRecord,
+  CorpusProfile,
+  CorpusTheme,
+  Evidence,
+  FileRecord,
+  RequestContext,
+  StyleObservation,
+  SavaletdClient,
+} from "@savalet/contracts";
+import type { LlmGateway, PromptEnvelope } from "@savalet/llm-gateway";
+import type {
+  CorpusLintIssue,
+  CorpusProfileService,
+  CorpusProfileServiceDeps,
+  LibraryRenderOptions,
+} from "./index.ts";
+
+/** 默认画像缓存目录；相对当前工作目录，绝不写入公开博客工作区。 */
+export const DEFAULT_CORPUS_PROFILE_DATA_DIR = join(".savalet", "data", "profile-corpus");
+
+const CACHE_SCHEMA_VERSION = "savalet.corpus_profile_cache.v1";
+const MAX_SAMPLE_DOCS = 5;
+const MAX_SAMPLE_LINES = 80;
+const MAX_FILE_LIST_FOR_PROMPT = 40;
+const MAX_PROMPT_EVIDENCE_CHARS = 1800;
+const PROFILE_BUDGET = {
+  model_tier: "main" as const,
+  max_steps: 1,
+  max_input_tokens: 16000,
+  max_output_tokens: 1600,
+  timeout_ms: 20000,
+};
+
+export class CorpusProfileError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "CorpusProfileError";
+    this.code = code;
+  }
+}
+
+interface CacheFile {
+  schema_version: string;
+  profile: CorpusProfile;
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function shortHash(value: string, length = 12): string {
+  return sha256(value).slice(0, length);
+}
+
+function safeCacheKey(workspaceId: string, scope: string): string {
+  return shortHash(`${workspaceId}\u0000${scope}`, 20);
+}
+
+function cachePath(dataDir: string, workspaceId: string, scope: string): string {
+  return join(dataDir, `${safeCacheKey(workspaceId, scope)}.profile.json`);
+}
+
+/**
+ * 人工 override 文件路径。
+ *
+ * `renderLibraryMarkdown` 在未显式传入 `manual_override` 时会读取该文件，
+ * 从而保证重新生成 LIBRARY.md 时人工补充说明不被覆盖（D006）。
+ */
+export function corpusManualOverridePath(
+  dataDir: string | undefined,
+  workspaceId: string,
+  scope: string,
+): string {
+  return join(
+    dataDir ?? DEFAULT_CORPUS_PROFILE_DATA_DIR,
+    `${safeCacheKey(workspaceId, scope)}.manual.md`,
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function uniqueStrings(values: readonly string[]): string[] {
+  return [...new Set(values.filter((value) => typeof value === "string" && value.length > 0))];
+}
+
+function clampConfidence(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0.5;
+  return Math.min(1, Math.max(0, Math.round(value * 100) / 100));
+}
+
+function activeFilesFor(
+  files: readonly FileRecord[],
+  workspaceId: string,
+  scope: string,
+  visibleScopes: readonly string[],
+): FileRecord[] {
+  return files.filter(
+    (file) =>
+      file.workspace_id === workspaceId &&
+      file.visibility === scope &&
+      visibleScopes.includes(file.visibility) &&
+      file.index_state !== "deleted",
+  );
+}
+
+/** 按稳定顺序把可见文件的内容哈希串成快照指纹。 */
+export function computeCorpusSnapshot(files: readonly FileRecord[]): string {
+  const hashes = files
+    .map((file) => `${file.doc_id}:${file.content_hash}`)
+    .sort((a, b) => a.localeCompare(b))
+    .join("\n");
+  return `sha256:${sha256(hashes)}`;
+}
+
+function isCorpusProfile(value: unknown): value is CorpusProfile {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.scope === "string" &&
+    typeof value.workspace_id === "string" &&
+    typeof value.profile_version === "string" &&
+    typeof value.source_snapshot === "string" &&
+    typeof value.summary === "string" &&
+    Array.isArray(value.themes) &&
+    Array.isArray(value.style_observations) &&
+    Array.isArray(value.representative_doc_ids)
+  );
+}
+
+async function readCache(path: string): Promise<CorpusProfile | null> {
+  try {
+    const raw = await readFile(path, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (isRecord(parsed) && parsed.schema_version === CACHE_SCHEMA_VERSION && isCorpusProfile(parsed.profile)) {
+      return parsed.profile;
+    }
+  } catch {
+    // 缓存缺失或损坏不阻塞重新编译。
+  }
+  return null;
+}
+
+async function writeCache(path: string, profile: CorpusProfile): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const payload: CacheFile = { schema_version: CACHE_SCHEMA_VERSION, profile };
+  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    await rename(temporary, path);
+  } catch (error) {
+    // Windows 上目标已存在时 rename 可能失败；清理后重试一次，仍失败则删掉临时文件。
+    await rm(path, { force: true }).catch(() => undefined);
+    try {
+      await rename(temporary, path);
+    } catch {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+}
+
+async function listAllFiles(
+  ipc: SavaletdClient,
+  visibleScopes: readonly string[],
+  workspaceId: string,
+): Promise<FileRecord[]> {
+  const pageSize = 200;
+  const files: FileRecord[] = [];
+  for (let offset = 0; offset < 5000; offset += pageSize) {
+    const page = await ipc.listCatalog({
+      visible_scopes: [...visibleScopes],
+      workspace_id: workspaceId,
+      limit: pageSize,
+      offset,
+    });
+    const pageFiles = Array.isArray(page.files) ? page.files : [];
+    files.push(...pageFiles);
+    if (pageFiles.length < pageSize) break;
+  }
+  return files;
+}
+
+function representativeFiles(files: readonly FileRecord[]): FileRecord[] {
+  return [...files]
+    .sort((a, b) => {
+      const indexedA = a.index_state === "indexed" ? 1 : 0;
+      const indexedB = b.index_state === "indexed" ? 1 : 0;
+      if (indexedA !== indexedB) return indexedB - indexedA;
+      const timeA = a.source_updated_at ? Date.parse(a.source_updated_at) : 0;
+      const timeB = b.source_updated_at ? Date.parse(b.source_updated_at) : 0;
+      return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
+    })
+    .slice(0, MAX_SAMPLE_DOCS);
+}
+
+async function sampleEvidence(
+  ipc: SavaletdClient,
+  visibleScopes: readonly string[],
+  files: readonly FileRecord[],
+): Promise<Evidence[]> {
+  const collected: Evidence[] = [];
+  for (const file of files) {
+    try {
+      const slice = await ipc.sliceDocument({
+        visible_scopes: [...visibleScopes],
+        doc_id: file.doc_id,
+        start_line: 1,
+        end_line: MAX_SAMPLE_LINES,
+      });
+      const evidence = slice.evidence;
+      if (
+        evidence &&
+        typeof evidence.evidence_id === "string" &&
+        evidence.source_type !== "web" &&
+        visibleScopes.includes(evidence.visibility)
+      ) {
+        collected.push(evidence);
+      }
+    } catch {
+      // 单篇抽样失败不影响整体画像编译。
+    }
+  }
+  return collected;
+}
+
+function topLevelGroup(relPath: string): string {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const slash = normalized.indexOf("/");
+  return slash > 0 ? normalized.slice(0, slash) : "根目录";
+}
+
+function deterministicProfile(
+  workspaceId: string,
+  scope: string,
+  snapshot: string,
+  files: readonly FileRecord[],
+): CorpusProfile {
+  const groups = new Map<string, string[]>();
+  for (const file of files) {
+    const group = topLevelGroup(file.rel_path);
+    const existing = groups.get(group) ?? [];
+    existing.push(file.doc_id);
+    groups.set(group, existing);
+  }
+  const themes: CorpusTheme[] = [...groups.entries()]
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    .slice(0, 5)
+    .map(([name, docIds]) => ({
+      name: `目录 ${name}`,
+      evidence_doc_ids: uniqueStrings(docIds).slice(0, 8),
+      confidence: 0.5,
+    }));
+  const mimeTypes = uniqueStrings(files.map((file) => file.mime)).slice(0, 6);
+  const summary =
+    files.length === 0
+      ? `工作区 ${workspaceId} 在作用域 ${scope} 下暂无可用文件。`
+      : `工作区 ${workspaceId} 在作用域 ${scope} 下共有 ${files.length} 个文件，主要由 ${mimeTypes.join("、") || "未知类型"} 组成。`;
+  return {
+    scope,
+    workspace_id: workspaceId,
+    profile_version: `cp_${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}_${snapshot.slice(7, 13)}`,
+    source_snapshot: snapshot,
+    state: "fresh",
+    summary,
+    themes,
+    style_observations: [],
+    representative_doc_ids: representativeFiles(files).map((file) => file.doc_id),
+    generated_at: new Date().toISOString(),
+    generator_model: "deterministic-v1",
+    visibility: scope,
+  };
+}
+
+interface ModelProfilePayload {
+  summary: string;
+  themes: CorpusTheme[];
+  style_observations: StyleObservation[];
+  representative_doc_ids: string[];
+}
+
+function parseModelProfile(
+  raw: string,
+  knownDocIds: ReadonlySet<string>,
+  fallback: CorpusProfile,
+): ModelProfilePayload | null {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (text.length === 0) return null;
+  const unfenced = text
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  const start = unfenced.indexOf("{");
+  const end = unfenced.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(unfenced.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+
+  const summary =
+    typeof parsed.summary === "string" && parsed.summary.trim().length > 0
+      ? parsed.summary.trim().slice(0, 800)
+      : fallback.summary;
+
+  const themes: CorpusTheme[] = [];
+  if (Array.isArray(parsed.themes)) {
+    for (const item of parsed.themes) {
+      if (!isRecord(item) || typeof item.name !== "string" || item.name.trim().length === 0) {
+        continue;
+      }
+      const docIds = Array.isArray(item.evidence_doc_ids)
+        ? uniqueStrings(
+            item.evidence_doc_ids.filter(
+              (docId): docId is string => typeof docId === "string" && knownDocIds.has(docId),
+            ),
+          )
+        : [];
+      themes.push({
+        name: item.name.trim().slice(0, 80),
+        evidence_doc_ids: docIds.slice(0, 8),
+        confidence: clampConfidence(item.confidence),
+      });
+    }
+  }
+
+  const styleObservations: StyleObservation[] = [];
+  if (Array.isArray(parsed.style_observations)) {
+    for (const item of parsed.style_observations) {
+      if (!isRecord(item) || typeof item.claim !== "string" || item.claim.trim().length === 0) {
+        continue;
+      }
+      const docIds = Array.isArray(item.evidence_doc_ids)
+        ? uniqueStrings(
+            item.evidence_doc_ids.filter(
+              (docId): docId is string => typeof docId === "string" && knownDocIds.has(docId),
+            ),
+          )
+        : [];
+      styleObservations.push({
+        claim: item.claim.trim().slice(0, 200),
+        evidence_doc_ids: docIds.slice(0, 8),
+      });
+    }
+  }
+
+  const representative = Array.isArray(parsed.representative_doc_ids)
+    ? uniqueStrings(
+        parsed.representative_doc_ids.filter(
+          (docId): docId is string => typeof docId === "string" && knownDocIds.has(docId),
+        ),
+      ).slice(0, MAX_SAMPLE_DOCS)
+    : [];
+
+  return {
+    summary,
+    themes: themes.length > 0 ? themes : fallback.themes,
+    style_observations: styleObservations,
+    representative_doc_ids:
+      representative.length > 0 ? representative : fallback.representative_doc_ids,
+  };
+}
+
+async function compileWithModel(
+  llm: LlmGateway,
+  profile: CorpusProfile,
+  files: readonly FileRecord[],
+  evidences: readonly Evidence[],
+): Promise<CorpusProfile> {
+  const fileLines = files
+    .slice(0, MAX_FILE_LIST_FOR_PROMPT)
+    .map(
+      (file) =>
+        `- ${file.doc_id} | ${file.rel_path} | ${file.mime} | ${file.content_hash}`,
+    );
+  const evidenceText = evidences
+    .map((evidence) => {
+      const clipped =
+        evidence.text.length > MAX_PROMPT_EVIDENCE_CHARS
+          ? `${evidence.text.slice(0, MAX_PROMPT_EVIDENCE_CHARS)}\n…[truncated]`
+          : evidence.text;
+      return `[${evidence.doc_id}] ${evidence.title}\n${clipped}`;
+    })
+    .join("\n\n");
+
+  const envelope: PromptEnvelope = {
+    stable_prefix: [
+      "你是 Savalet（知侍）的目录画像编译器，只输出一个 JSON 对象，不要输出解释或 Markdown 围栏。",
+      "画像只用于导航与归纳，不能编造文件、原文或证据；只能引用给定 doc_id。",
+      '输出结构：{"summary":"...","themes":[{"name":"...","evidence_doc_ids":["d_..."],"confidence":0.9}],"style_observations":[{"claim":"...","evidence_doc_ids":["d_..."]}],"representative_doc_ids":["d_..."]}',
+    ],
+    dynamic_suffix: [
+      `工作区：${profile.workspace_id}`,
+      `可见作用域：${profile.scope}`,
+      `快照指纹：${profile.source_snapshot}`,
+      `文件清单：\n${fileLines.join("\n") || "(无文件)"}`,
+      `抽样原文：\n${evidenceText || "(无可用抽样)"}`,
+    ],
+  };
+
+  const response = await llm.generate(envelope, { ...PROFILE_BUDGET });
+  const knownDocIds = new Set(files.map((file) => file.doc_id));
+  const parsed = parseModelProfile(response.text, knownDocIds, profile);
+  if (!parsed) return { ...profile, state: "stale" };
+  return {
+    ...profile,
+    state: "fresh",
+    summary: parsed.summary,
+    themes: parsed.themes,
+    style_observations: parsed.style_observations,
+    representative_doc_ids: parsed.representative_doc_ids,
+    generator_model: "model:main",
+  };
+}
+
+function readManualOverride(
+  dataDir: string,
+  profile: CorpusProfile,
+  options?: LibraryRenderOptions,
+): string {
+  let manual = "";
+  if (options && typeof options.manual_override === "string") {
+    manual = options.manual_override;
+  } else {
+    try {
+      manual = readFileSync(
+        corpusManualOverridePath(dataDir, profile.workspace_id, profile.scope),
+        "utf8",
+      );
+    } catch {
+      manual = "";
+    }
+  }
+  // 只保留一个受控区块，避免人工内容里嵌套同名标记。
+  return manual
+    .replace(/<!--\s*savalet:manual-override:(?:start|end)\s*-->/gi, "")
+    .trim();
+}
+
+function fileIndex(files: readonly FileRecord[]): Map<string, FileRecord> {
+  return new Map(files.map((file) => [file.doc_id, file]));
+}
+
+function filesForProfile(
+  profile: CorpusProfile,
+  files: readonly FileRecord[],
+): FileRecord[] {
+  return files.filter(
+    (file) =>
+      file.workspace_id === profile.workspace_id &&
+      file.visibility === profile.scope &&
+      file.index_state !== "deleted",
+  );
+}
+
+function changesForProfile(
+  profile: CorpusProfile,
+  changes: readonly ChangeRecord[],
+): ChangeRecord[] {
+  return changes.filter(
+    (change) =>
+      change.workspace_id === profile.workspace_id && change.visibility === profile.scope,
+  );
+}
+
+function changeTime(change: ChangeRecord): number {
+  const value = change.source_time ?? change.detected_at;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function renderList(title: string, lines: readonly string[]): string[] {
+  if (lines.length === 0) return [`## ${title}`, "", "(无)", ""];
+  return [`## ${title}`, "", ...lines, ""];
+}
+
+function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
+  const dataDir = deps.data_dir ?? DEFAULT_CORPUS_PROFILE_DATA_DIR;
+  const memory = new Map<string, CorpusProfile>();
+
+  async function getOrCompile(
+    ctx: RequestContext,
+    workspaceId: string,
+    scope: string,
+  ): Promise<CorpusProfile | null> {
+    if (!ctx || typeof ctx !== "object" || !ctx.viewer) return null;
+    if (typeof workspaceId !== "string" || workspaceId.length === 0) return null;
+    if (typeof scope !== "string" || scope.length === 0) return null;
+
+    let visibleScopes = Array.isArray(ctx.viewer.visible_scopes)
+      ? ctx.viewer.visible_scopes.filter((item): item is string => typeof item === "string")
+      : [];
+    // 与 policy-core 的收窄规则保持一致：访客只能看 blog-public，即使入口错误放大作用域。
+    if (ctx.viewer.role === "guest") {
+      visibleScopes = visibleScopes.filter((item) => item === "blog-public");
+    }
+    if (!visibleScopes.includes(scope)) return null;
+
+    const key = `${workspaceId}\u0000${scope}`;
+    const cachedInMemory = memory.get(key) ?? null;
+
+    let files: FileRecord[];
+    try {
+      files = activeFilesFor(
+        await listAllFiles(deps.ipc, visibleScopes, workspaceId),
+        workspaceId,
+        scope,
+        visibleScopes,
+      );
+    } catch {
+      return cachedInMemory;
+    }
+
+    const snapshot = computeCorpusSnapshot(files);
+    const cacheStillUsable = (candidate: CorpusProfile | null): candidate is CorpusProfile => {
+      if (!candidate) return false;
+      return (
+        candidate.source_snapshot === snapshot &&
+        candidate.state === "fresh" &&
+        // 之前没有模型时生成的确定性画像，在配置模型后应允许升级重编译。
+        !(deps.llm && candidate.generator_model.startsWith("deterministic"))
+      );
+    };
+
+    if (cacheStillUsable(cachedInMemory)) {
+      return cachedInMemory;
+    }
+
+    let cachedOnDisk: CorpusProfile | null = null;
+    try {
+      cachedOnDisk = await readCache(cachePath(dataDir, workspaceId, scope));
+    } catch {
+      cachedOnDisk = null;
+    }
+    if (
+      cacheStillUsable(cachedOnDisk) &&
+      cachedOnDisk.workspace_id === workspaceId &&
+      cachedOnDisk.scope === scope
+    ) {
+      memory.set(key, cachedOnDisk);
+      return cachedOnDisk;
+    }
+
+    const base = deterministicProfile(workspaceId, scope, snapshot, files);
+    let profile = base;
+    if (deps.llm && files.length > 0) {
+      const samples = representativeFiles(files);
+      const evidences = await sampleEvidence(deps.ipc, visibleScopes, samples);
+      if (evidences.length > 0) {
+        try {
+          profile = await compileWithModel(deps.llm, base, files, evidences);
+        } catch {
+          // 模型不可用时保留确定性画像，并标记 stale，下一次请求允许重试。
+          profile = { ...base, state: "stale", generator_model: "deterministic-fallback-v1" };
+        }
+      }
+    }
+
+    if (profile.state === "fresh") {
+      memory.set(key, profile);
+      try {
+        await writeCache(cachePath(dataDir, workspaceId, scope), profile);
+      } catch {
+        // 缓存写入失败不影响本次画像使用。
+      }
+    }
+    return profile;
+  }
+
+  function renderLibraryMarkdown(
+    profile: CorpusProfile,
+    files: readonly FileRecord[],
+    changes: readonly ChangeRecord[],
+    options?: LibraryRenderOptions,
+  ): string {
+    const scopedFiles = filesForProfile(profile, files);
+    const scopedChanges = changesForProfile(profile, changes);
+    const byDocId = fileIndex(scopedFiles);
+    const lines: string[] = [];
+    lines.push(`# LIBRARY: ${profile.workspace_id}`);
+    lines.push("");
+    lines.push(
+      `> 本文件由 Savalet 目录画像编译生成，是导航视图而非唯一事实来源（D006）。`,
+    );
+    lines.push("");
+    lines.push(`- 作用域：${profile.scope}`);
+    lines.push(`- 画像版本：${profile.profile_version}`);
+    lines.push(`- 快照指纹：${profile.source_snapshot}`);
+    lines.push(`- 状态：${profile.state}`);
+    lines.push(`- 生成时间：${profile.generated_at}`);
+    lines.push(`- 生成模型：${profile.generator_model}`);
+    lines.push("");
+    lines.push("## 摘要");
+    lines.push("");
+    lines.push(profile.summary.trim().length > 0 ? profile.summary.trim() : "(无摘要)");
+    lines.push("");
+
+    const themeLines = profile.themes.map((theme) => {
+      const docs = theme.evidence_doc_ids
+        .map((docId) => byDocId.get(docId)?.rel_path ?? docId)
+        .join(", ");
+      return `- ${theme.name}（置信度 ${theme.confidence}）${docs ? ` — 证据：${docs}` : ""}`;
+    });
+    lines.push(...renderList("主题", themeLines));
+
+    const styleLines = profile.style_observations.map((observation) => {
+      const docs = observation.evidence_doc_ids
+        .map((docId) => byDocId.get(docId)?.rel_path ?? docId)
+        .join(", ");
+      return `- ${observation.claim}${docs ? ` — 证据：${docs}` : ""}`;
+    });
+    lines.push(...renderList("风格观察", styleLines));
+
+    const navigation = [...scopedFiles]
+      .sort((a, b) => a.rel_path.localeCompare(b.rel_path))
+      .slice(0, 200)
+      .map(
+        (file) =>
+          `- \`${file.rel_path}\`（doc_id: ${file.doc_id}，${file.mime}，${file.size_bytes} 字节）`,
+      );
+    lines.push(...renderList("文件导航", navigation));
+
+    const recentChanges = [...scopedChanges]
+      .sort((a, b) => changeTime(b) - changeTime(a))
+      .slice(0, 20)
+      .map((change) => {
+        const stamp =
+          typeof change.source_time === "string" && change.source_time.length > 0
+            ? `来源时间 ${change.source_time}`
+            : `发现时间 ${change.detected_at}（缺少来源日期）`;
+        return `- [${change.change_type}] \`${change.rel_path}\` — ${stamp}`;
+      });
+    lines.push(...renderList("近期变化", recentChanges));
+
+    const representatives = profile.representative_doc_ids.map((docId) => {
+      const file = byDocId.get(docId);
+      return `- ${file ? `\`${file.rel_path}\`` : "(已不存在)"}（doc_id: ${docId}）`;
+    });
+    lines.push(...renderList("代表文档", representatives));
+
+    const manual = readManualOverride(dataDir, profile, options);
+    lines.push("## 人工说明");
+    lines.push("");
+    lines.push("<!-- savalet:manual-override:start -->");
+    lines.push(manual.length > 0 ? manual : "(可在此处补充人工说明，重新生成时不会被覆盖)");
+    lines.push("<!-- savalet:manual-override:end -->");
+    lines.push("");
+
+    return `${lines.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd()}\n`;
+  }
+
+  function lint(profile: CorpusProfile, activeFiles: readonly FileRecord[]): CorpusLintIssue[] {
+    const issues: CorpusLintIssue[] = [];
+    const scopedFiles = filesForProfile(profile, activeFiles);
+    const snapshot = computeCorpusSnapshot(scopedFiles);
+    if (profile.source_snapshot !== snapshot || profile.state === "stale") {
+      issues.push({
+        code: "STALE_PROFILE",
+        message: `画像快照与当前文件指纹不一致（画像 ${profile.source_snapshot}，当前 ${snapshot}）。`,
+      });
+    }
+
+    const activeDocIds = new Set(scopedFiles.map((file) => file.doc_id));
+    const referenced = uniqueStrings([
+      ...profile.representative_doc_ids,
+      ...profile.themes.flatMap((theme) => theme.evidence_doc_ids),
+      ...profile.style_observations.flatMap((observation) => observation.evidence_doc_ids),
+    ]);
+    for (const docId of referenced) {
+      if (!activeDocIds.has(docId)) {
+        issues.push({
+          code: "MISSING_EVIDENCE_DOC",
+          message: `画像引用的文档 ${docId} 已删除或不在活跃清单中。`,
+          doc_id: docId,
+        });
+      }
+    }
+    return issues;
+  }
+
+  return { getOrCompile, renderLibraryMarkdown, lint };
+}
+
+export function createCorpusProfileService(
+  deps: CorpusProfileServiceDeps,
+): CorpusProfileService {
+  if (!deps || typeof deps !== "object" || !deps.ipc) {
+    throw new CorpusProfileError("CONFIG_ERROR", "缺少 SavaletdClient 依赖");
+  }
+  return createService(deps);
+}

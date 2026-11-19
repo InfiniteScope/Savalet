@@ -9,5 +9,8 @@
   "dependencies": {
     "@savalet/contracts": "workspace:*",
     "@savalet/llm-gateway": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\""
   }
 }

@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  createMockSavaletdClient,
+  type ChangeRecord,
+  type Evidence,
+  type FileRecord,
+  type RequestContext,
+} from "@savalet/contracts";
+import { MockLlmGateway } from "@savalet/llm-gateway";
+import {
+  computeCorpusSnapshot,
+  corpusManualOverridePath,
+  createCorpusProfileService,
+} from "./index.ts";
+
+const FILES: FileRecord[] = [
+  {
+    file_id: "fl_a",
+    doc_id: "d_a",
+    workspace_id: "ws_blog",
+    rel_path: "content/blog/a.md",
+    mime: "text/markdown",
+    size_bytes: 120,
+    content_hash: "blake3:a",
+    processing_depth: "deep-index",
+    visibility: "blog-public",
+    index_state: "indexed",
+    source_updated_at: "2026-10-01T00:00:00Z",
+    indexed_at: "2026-11-18T00:00:00Z",
+    error_message: null,
+  },
+  {
+    file_id: "fl_b",
+    doc_id: "d_b",
+    workspace_id: "ws_blog",
+    rel_path: "content/blog/b.md",
+    mime: "text/markdown",
+    size_bytes: 240,
+    content_hash: "blake3:b",
+    processing_depth: "deep-index",
+    visibility: "blog-public",
+    index_state: "indexed",
+    source_updated_at: "2026-10-02T00:00:00Z",
+    indexed_at: "2026-11-18T00:00:00Z",
+    error_message: null,
+  },
+  {
+    file_id: "fl_private",
+    doc_id: "d_private",
+    workspace_id: "ws_notes",
+    rel_path: "notes/private.md",
+    mime: "text/markdown",
+    size_bytes: 10,
+    content_hash: "blake3:private",
+    processing_depth: "deep-index",
+    visibility: "owner-private",
+    index_state: "indexed",
+    source_updated_at: "2026-10-03T00:00:00Z",
+    indexed_at: "2026-11-18T00:00:00Z",
+    error_message: null,
+  },
+];
+
+const EVIDENCES: Evidence[] = [
+  {
+    evidence_id: "ev_a",
+    doc_id: "d_a",
+    source_type: "article",
+    source_id: "a",
+    title: "Tarjan",
+    locator: { workspace_id: "ws_blog", path: "content/blog/a.md", start_line: 1, end_line: 20 },
+    text: "Tarjan 使用 dfn 与 low 数组求强连通分量。",
+    content_version: "blake3:a",
+    visibility: "blog-public",
+  },
+  {
+    evidence_id: "ev_b",
+    doc_id: "d_b",
+    source_type: "article",
+    source_id: "b",
+    title: "回溯",
+    locator: { workspace_id: "ws_blog", path: "content/blog/b.md", start_line: 1, end_line: 20 },
+    text: "回溯可以看成深度为 k+1 的树。",
+    content_version: "blake3:b",
+    visibility: "blog-public",
+  },
+];
+
+const CHANGES: ChangeRecord[] = [
+  {
+    change_id: "chg_a",
+    workspace_id: "ws_blog",
+    file_id: "fl_a",
+    rel_path: "content/blog/a.md",
+    change_type: "modified",
+    old_hash: null,
+    new_hash: "blake3:a",
+    source_time: "2026-10-01T00:00:00Z",
+    detected_at: "2026-11-18T00:00:00Z",
+    visibility: "blog-public",
+  },
+];
+
+function guestCtx(): RequestContext {
+  return {
+    request_id: "req_corpus",
+    session_id: "ses_corpus",
+    message: "这个博客整体写什么？",
+    received_at: "2026-11-18T10:00:00Z",
+    viewer: { role: "guest", user_id: "anon", visible_scopes: ["blog-public"] },
+    location: { kind: "web", page_url: "https://infinitescope.site/" },
+  };
+}
+
+function makeIpc() {
+  return createMockSavaletdClient({ files: FILES, evidences: EVIDENCES, changes: CHANGES });
+}
+
+test("corpus profile uses fingerprint cache and makes zero extra model calls", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-"));
+  try {
+    const llm = new MockLlmGateway({
+      replies: [
+        {
+          text: JSON.stringify({
+            summary: "个人技术博客，聚焦算法与源码阅读。",
+            themes: [
+              { name: "算法竞赛", evidence_doc_ids: ["d_a", "d_b"], confidence: 0.92 },
+            ],
+            style_observations: [
+              { claim: "先给全局地图再逐段拆解", evidence_doc_ids: ["d_a"] },
+            ],
+            representative_doc_ids: ["d_a"],
+          }),
+        },
+      ],
+    });
+    const service = createCorpusProfileService({ ipc: makeIpc(), llm, data_dir: dataDir });
+
+    const first = await service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+    assert.ok(first);
+    assert.equal(llm.callCount, 1);
+    assert.equal(first?.state, "fresh");
+    assert.equal(first?.summary, "个人技术博客，聚焦算法与源码阅读。");
+    assert.equal(first?.themes[0]?.name, "算法竞赛");
+    assert.equal(first?.source_snapshot.startsWith("sha256:"), true);
+
+    const second = await service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+    assert.equal(llm.callCount, 1, "指纹未变时不得再次调用模型");
+    assert.equal(second?.profile_version, first?.profile_version);
+
+    // 新实例只依赖持久化缓存，同样不得调用模型。
+    const freshLlm = new MockLlmGateway({
+      handler: () => {
+        throw new Error("缓存命中时不应调用模型");
+      },
+    });
+    const freshService = createCorpusProfileService({
+      ipc: makeIpc(),
+      llm: freshLlm,
+      data_dir: dataDir,
+    });
+    const cached = await freshService.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+    assert.equal(freshLlm.callCount, 0);
+    assert.equal(cached?.source_snapshot, first?.source_snapshot);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("content hash change invalidates cache and recompiles with the model", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-"));
+  try {
+    const files = FILES.map((file) => ({ ...file }));
+    const ipc = createMockSavaletdClient({ files, evidences: EVIDENCES, changes: CHANGES });
+    const llm = new MockLlmGateway({
+      replies: [
+        {
+          text: JSON.stringify({
+            summary: "第一次编译",
+            themes: [{ name: "算法", evidence_doc_ids: ["d_a"], confidence: 0.9 }],
+            style_observations: [],
+            representative_doc_ids: ["d_a"],
+          }),
+        },
+        {
+          text: JSON.stringify({
+            summary: "第二次编译",
+            themes: [{ name: "算法与回溯", evidence_doc_ids: ["d_a", "d_b"], confidence: 0.9 }],
+            style_observations: [],
+            representative_doc_ids: ["d_a", "d_b"],
+          }),
+        },
+      ],
+    });
+    const service = createCorpusProfileService({ ipc, llm, data_dir: dataDir });
+    const first = await service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+    assert.equal(first?.summary, "第一次编译");
+    assert.equal(llm.callCount, 1);
+
+    const target = files.find((file) => file.doc_id === "d_a");
+    assert.ok(target);
+    target.content_hash = "blake3:changed";
+
+    const second = await service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+    assert.equal(llm.callCount, 2, "内容哈希变化后必须重新编译");
+    assert.equal(second?.summary, "第二次编译");
+    assert.notEqual(second?.source_snapshot, first?.source_snapshot);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("corpus profile rejects out-of-scope workspaces and lint reports stale/missing docs", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-"));
+  try {
+    const service = createCorpusProfileService({ ipc: makeIpc(), data_dir: dataDir });
+    const privateProfile = await service.getOrCompile(guestCtx(), "ws_notes", "ws:notes");
+    assert.equal(privateProfile, null, "公开访客不能编译私人工作区画像");
+
+    const profile = await service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+    assert.ok(profile);
+    const noIssues = service.lint(profile!, FILES.filter((file) => file.visibility === "blog-public"));
+    assert.deepEqual(noIssues, []);
+
+    const changed = FILES.filter((file) => file.visibility === "blog-public").map((file, index) =>
+      index === 0 ? { ...file, content_hash: "blake3:changed" } : file,
+    );
+    const stale = service.lint(profile!, changed);
+    assert.ok(stale.some((issue) => issue.code === "STALE_PROFILE"));
+
+    const missing = service.lint(profile!, changed.slice(0, 1));
+    assert.ok(
+      missing.some(
+        (issue) => issue.code === "MISSING_EVIDENCE_DOC" && issue.doc_id === "d_b",
+      ),
+    );
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("LIBRARY.md keeps manual override and snapshot ignores file order", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-"));
+  try {
+    const service = createCorpusProfileService({ ipc: makeIpc(), data_dir: dataDir });
+    const profile = await service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+    assert.ok(profile);
+
+    const overridePath = corpusManualOverridePath(dataDir, "ws_blog", "blog-public");
+    await mkdir(dirname(overridePath), { recursive: true });
+    await writeFile(overridePath, "人工补充：优先阅读 Tarjan 一篇。", "utf8");
+
+    const rendered = service.renderLibraryMarkdown(
+      profile!,
+      FILES.filter((file) => file.visibility === "blog-public"),
+      CHANGES,
+    );
+    assert.match(rendered, /# LIBRARY: ws_blog/);
+    assert.match(rendered, /<!-- savalet:manual-override:start -->/);
+    assert.match(rendered, /人工补充：优先阅读 Tarjan 一篇。/);
+    assert.match(rendered, /content\/blog\/a\.md/);
+    assert.doesNotMatch(rendered, /private\.md/);
+
+    const explicit = service.renderLibraryMarkdown(
+      profile!,
+      FILES,
+      CHANGES,
+      { manual_override: "显式覆盖内容" },
+    );
+    assert.match(explicit, /显式覆盖内容/);
+    assert.doesNotMatch(explicit, /人工补充：优先阅读 Tarjan 一篇。/);
+    assert.doesNotMatch(explicit, /private\.md/, "渲染时必须按画像作用域过滤文件");
+
+    const publicFiles = FILES.filter((file) => file.visibility === "blog-public");
+    assert.equal(
+      computeCorpusSnapshot(publicFiles),
+      computeCorpusSnapshot([...publicFiles].reverse()),
+      "快照必须与文件顺序无关",
+    );
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

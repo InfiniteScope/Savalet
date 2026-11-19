@@ -6,9 +6,24 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "bin": {
+    "savalet-server": "./src/main.ts"
+  },
   "dependencies": {
+    "@savalet/app-web-console": "workspace:*",
     "@savalet/contracts": "workspace:*",
+    "@savalet/llm-gateway": "workspace:*",
     "@savalet/orchestrator": "workspace:*",
-    "@savalet/policy-core": "workspace:*"
+    "@savalet/plugin-blog-public": "workspace:*",
+    "@savalet/plugin-host": "workspace:*",
+    "@savalet/plugin-local-notes": "workspace:*",
+    "@savalet/policy-core": "workspace:*",
+    "@savalet/profile-corpus": "workspace:*",
+    "@savalet/profile-user": "workspace:*",
+    "@savalet/tool-runtime": "workspace:*",
+    "@savalet/web-tools": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\""
   }
 }

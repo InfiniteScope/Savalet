@@ -15,6 +15,14 @@ interface RouteRule {
 }
 
 const RULES: readonly RouteRule[] = [
+  // ---------- DIRECT_QUERY：局部用户画像结构化查询/导出（0 次模型调用） ----------
+  {
+    route: "DIRECT_QUERY",
+    reason: "命中局部用户画像查询/导出规则，走零模型结构化直出路径",
+    pattern:
+      /(偏好|用户画像|user_profile|画像)[^。！？\n]{0,12}(是什么|有哪些|哪些|什么|清单|导出|查询|查看|列出|显示)|(导出|列出|查看|查询|显示|告诉我)[^。！？\n]{0,16}(偏好|用户画像|user_profile|画像)/i,
+  },
+
   // ---------- DIRECT_QUERY：时间、数量、文章/标签列表、目录清单 ----------
   {
     route: "DIRECT_QUERY",
