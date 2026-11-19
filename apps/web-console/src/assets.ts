@@ -45,7 +45,10 @@ const INDEX_HTML = `<!doctype html>
     <section class="chat-panel">
       <div class="panel-head">
         <h2>对话</h2>
-        <span id="route-badge" class="badge">待提问</span>
+        <div class="head-actions">
+          <span id="route-badge" class="badge">待提问</span>
+          <button id="new-session" type="button" class="ghost small-btn">新会话</button>
+        </div>
       </div>
       <div id="chat-log" class="chat-log" aria-live="polite">
         <div class="empty-hint">
@@ -56,8 +59,9 @@ const INDEX_HTML = `<!doctype html>
       </div>
       <form id="chat-form" class="composer">
         <label class="sr-only" for="chat-input">问题</label>
-        <textarea id="chat-input" rows="2" maxlength="4000" placeholder="问点什么，例如：最近更新了哪些文章？"></textarea>
+        <textarea id="chat-input" rows="2" maxlength="4000" placeholder="问点什么，例如：最近更新了哪些文章？（Enter 发送，Shift+Enter 换行）"></textarea>
         <button id="send" type="submit">发送</button>
+        <button id="stop-send" type="button" class="ghost hidden">停止</button>
       </form>
       <div class="status-row">
         <span id="usage" class="muted">Token：- · 耗时：-</span>
@@ -79,6 +83,10 @@ const INDEX_HTML = `<!doctype html>
         <div id="workspace-wrap" class="hidden">
           <label for="workspace-select">当前工作区</label>
           <select id="workspace-select"></select>
+          <div class="export-row">
+            <button id="scan-workspace" type="button" class="ghost small-btn">刷新工作区索引</button>
+            <span id="scan-status" class="muted small"></span>
+          </div>
           <p class="muted small">工作区根目录由服务端配置决定，前端不能提交或修改。</p>
         </div>
       </section>
@@ -95,7 +103,7 @@ const INDEX_HTML = `<!doctype html>
         <div class="export-row">
           <label for="export-scope">作用域</label>
           <input id="export-scope" type="text" placeholder="global, ws:notes">
-          <label class="check"><input id="include-drafts" type="checkbox" checked> 含草稿</label>
+          <label class="check"><input id="include-drafts" type="checkbox"> 含草稿</label>
         </div>
         <div class="export-row">
           <button id="export-json" type="button">预览 JSON</button>
@@ -173,6 +181,8 @@ input, textarea, select { border: 1px solid var(--line); border-radius: 8px; pad
 .chat-panel { display: flex; flex-direction: column; min-height: 70vh; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .panel-head h2, .panel h2 { margin: 0; font-size: 15px; }
+.head-actions { display: flex; align-items: center; gap: 8px; }
+.small-btn { padding: 4px 10px; font-size: 12px; }
 .badge { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
 .chat-log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; max-height: 58vh; }
 .empty-hint { color: var(--muted); font-size: 14px; }
@@ -225,10 +235,12 @@ label { font-size: 12px; color: var(--muted); }
 const APP_JS = `const state = {
   mode: "guest",
   token: "",
+  tokenValid: false,
   sessionId: newSessionId(),
   workspaces: [],
   pendingApproval: null,
-  busy: false
+  busy: false,
+  abortController: null
 };
 
 const TOKEN_KEY = "savalet.owner_token";
@@ -273,6 +285,8 @@ function setBusy(busy) {
   state.busy = busy;
   const send = byId("send");
   if (send) send.disabled = busy;
+  const stop = byId("stop-send");
+  if (stop) stop.classList.toggle("hidden", !busy);
   const input = byId("chat-input");
   if (input) input.disabled = busy;
 }
@@ -349,9 +363,12 @@ function updateAuthUi() {
   const workspaceWrap = byId("workspace-wrap");
   if (!authState || !workspaceWrap) return;
   if (state.token) {
-    authState.textContent = "已提供 Token：主人管理请求将附带 Authorization 头，由服务端校验。";
+    authState.textContent = state.tokenValid
+      ? "Token 校验通过：已加载 " + state.workspaces.length + " 个受控工作区。"
+      : "已提供 Token：主人管理请求将附带 Authorization 头，由服务端校验。";
     workspaceWrap.classList.remove("hidden");
   } else {
+    state.tokenValid = false;
     authState.textContent = "未提供 Token：所有请求按公开访客处理。";
     workspaceWrap.classList.add("hidden");
   }
@@ -405,25 +422,83 @@ async function adminFetch(path, options) {
 
 async function loadWorkspaces() {
   const select = byId("workspace-select");
-  if (!select) return;
-  if (state.mode !== "owner") return;
+  const authState = byId("auth-state");
+  if (!state.token) return;
   const result = await adminFetch("/api/admin/workspaces");
   if (!result.ok || !result.data || !Array.isArray(result.data.workspaces)) {
-    select.textContent = "";
-    const option = document.createElement("option");
-    option.value = "";
-    option.textContent = "无法读取工作区（检查 Token）";
-    select.appendChild(option);
+    state.tokenValid = false;
+    if (select) {
+      select.textContent = "";
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "无法读取工作区（检查 Token 或本机回环限制）";
+      select.appendChild(option);
+    }
+    if (authState) {
+      authState.textContent = "Token 校验未通过或非本机直连（HTTP " + result.status + "）：请求将按公开访客处理。";
+    }
     return;
   }
+  state.tokenValid = true;
   state.workspaces = result.data.workspaces;
-  select.textContent = "";
-  state.workspaces.forEach(function(workspace) {
-    const option = document.createElement("option");
-    option.value = workspace.id;
-    option.textContent = workspace.name + "（" + workspace.id + "）";
-    select.appendChild(option);
+  if (select) {
+    select.textContent = "";
+    state.workspaces.forEach(function(workspace) {
+      const option = document.createElement("option");
+      option.value = workspace.id;
+      option.textContent = workspace.name + "（" + workspace.id + " · " + workspace.visibility + "）";
+      select.appendChild(option);
+    });
+  }
+  updateAuthUi();
+}
+
+async function scanSelectedWorkspace() {
+  const status = byId("scan-status");
+  if (!state.token) {
+    if (status) status.textContent = "需要主人 Token";
+    return;
+  }
+  const workspaceId = selectedWorkspace();
+  if (status) status.textContent = "正在扫描索引…";
+  const result = await adminFetch("/api/admin/scan", {
+    method: "POST",
+    body: JSON.stringify(workspaceId ? { workspace_id: workspaceId, mode: "incremental" } : { mode: "incremental" })
   });
+  if (!result.ok || !result.data || !Array.isArray(result.data.results)) {
+    if (status) status.textContent = "扫描失败（" + (result.data && result.data.error ? result.data.error : result.status) + "）";
+    return;
+  }
+  const totalFiles = result.data.results.reduce(function(sum, item) {
+    return sum + Number(item.scanned_files || 0);
+  }, 0);
+  const totalChanges = result.data.results.reduce(function(sum, item) {
+    return sum + Number(item.changes_count || 0);
+  }, 0);
+  if (status) status.textContent = "扫描完成：" + totalFiles + " 文件，" + totalChanges + " 条变更";
+}
+
+function resetSession() {
+  if (state.abortController) {
+    state.abortController.abort();
+    state.abortController = null;
+  }
+  state.sessionId = newSessionId();
+  hideApproval();
+  const log = byId("chat-log");
+  if (log) {
+    log.textContent = "";
+    const tip = document.createElement("div");
+    tip.className = "empty-hint";
+    const p = document.createElement("p");
+    p.textContent = "已开启新会话（" + state.sessionId + "）。";
+    tip.appendChild(p);
+    log.appendChild(tip);
+  }
+  setRoute("待提问");
+  setUsage(null);
+  renderEvidence([], "-");
+  checkHealth();
 }
 
 function selectedWorkspace() {
@@ -449,14 +524,28 @@ async function sendChat(message) {
   const workspaceId = selectedWorkspace();
   if (state.mode === "owner" && workspaceId) body.workspace_id = workspaceId;
 
+  const controller = new AbortController();
+  state.abortController = controller;
   try {
     const response = await fetch("/api/chat/stream", {
       method: "POST",
       headers: chatHeaders(),
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: controller.signal
     });
     if (!response.ok) {
-      assistant.textContent = "请求被拒绝：" + response.status + "（" + response.statusText + "）";
+      let errData = null;
+      try {
+        errData = await response.json();
+      } catch (e) {
+        errData = null;
+      }
+      const code = errData && errData.error ? errData.error : response.status;
+      if (response.status === 429 && errData && errData.retry_after_ms) {
+        assistant.textContent = "请求过于频繁（" + code + "），请约 " + Math.ceil(Number(errData.retry_after_ms) / 1000) + " 秒后重试。";
+      } else {
+        assistant.textContent = "请求被拒绝：" + response.status + "（" + code + "）";
+      }
       setConnection("请求失败");
       return;
     }
@@ -466,7 +555,11 @@ async function sendChat(message) {
     }
     const handlers = {
       start: function(payload) {
-        setConnection("已连接 · 请求 " + (payload.request_id || "-"));
+        const serverRole = payload.role || "-";
+        setConnection("已连接 · 服务端身份：" + serverRole + " · 请求 " + (payload.request_id || "-"));
+        if (state.mode === "owner" && serverRole !== "owner") {
+          assistant.textContent = "提示：主人 Token 未通过服务端校验，本次已降级为公开访客只读会话。\\n\\n";
+        }
       },
       delta: function(payload) {
         assistant.textContent += payload.text || "";
@@ -495,9 +588,17 @@ async function sendChat(message) {
     };
     await readSse(response, handlers);
   } catch (error) {
-    assistant.textContent = "网络错误：无法连接 Savalet 服务。";
-    setConnection("网络错误");
+    if (error && error.name === "AbortError") {
+      assistant.textContent = (assistant.textContent ? assistant.textContent + "\\n\\n" : "") + "（已停止本次生成）";
+      setConnection("已停止");
+    } else {
+      assistant.textContent = "网络错误：无法连接 Savalet 服务。";
+      setConnection("网络错误");
+    }
   } finally {
+    if (state.abortController === controller) {
+      state.abortController = null;
+    }
     setBusy(false);
   }
 }
@@ -738,6 +839,29 @@ function connectEvents() {
       sendChat(message);
     });
   }
+  const chatInput = byId("chat-input");
+  if (chatInput) {
+    chatInput.addEventListener("keydown", function(event) {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        if (form) form.requestSubmit();
+      }
+    });
+  }
+  const stopBtn = byId("stop-send");
+  if (stopBtn) {
+    stopBtn.addEventListener("click", function() {
+      if (state.abortController) state.abortController.abort();
+    });
+  }
+  const newSessionBtn = byId("new-session");
+  if (newSessionBtn) {
+    newSessionBtn.addEventListener("click", resetSession);
+  }
+  const scanBtn = byId("scan-workspace");
+  if (scanBtn) {
+    scanBtn.addEventListener("click", scanSelectedWorkspace);
+  }
   document.querySelectorAll("[data-question]").forEach(function(button) {
     button.addEventListener("click", function() {
       const question = button.getAttribute("data-question");
@@ -789,7 +913,11 @@ async function checkHealth() {
       return;
     }
     const data = await response.json();
-    setConnection("服务在线 · " + (data.status || "ok"));
+    const ipcText = data.ipc && data.ipc.ok ? "数据面正常" : "数据面离线";
+    const llmText = data.llm && data.llm.configured
+      ? "LLM(" + (data.llm.fast_model || "已配置") + ")"
+      : "LLM未配置Key";
+    setConnection("服务在线 · " + ipcText + " · " + llmText);
   } catch (error) {
     setConnection("无法连接服务");
   }
@@ -801,6 +929,9 @@ const tokenInput = byId("owner-token");
 if (tokenInput) tokenInput.value = initialToken;
 connectEvents();
 updateAuthUi();
+if (initialToken) {
+  loadWorkspaces();
+}
 checkHealth();
 `;
 

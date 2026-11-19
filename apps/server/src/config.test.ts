@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   ConfigError,
   findConfigPath,
   loadAppConfig,
+  loadDotEnvFiles,
   normalizeAppConfig,
   noteScopeForWorkspace,
   ownerVisibleScopes,
@@ -137,15 +140,67 @@ test("repo example config parses with the expected safe defaults", () => {
 });
 
 test("findConfigPath prefers local config and rejects missing explicit paths", () => {
-  const repoRoot = new URL("../../..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
-  const found = findConfigPath({ cwd: repoRoot, env: {} });
-  assert.ok(found);
-  assert.match(found ?? "", /config[\\/]savalet\.example\.yaml$/);
-  assert.throws(
-    () => findConfigPath({ cwd: repoRoot, env: {}, config_path: "./config/missing.yaml" }),
-    /找不到配置文件/,
+  const tempRoot = mkdtempSync(join(tmpdir(), "savalet-config-"));
+  try {
+    mkdirSync(join(tempRoot, "config"), { recursive: true });
+    const exampleCopy = join(tempRoot, "config", "savalet.example.yaml");
+    writeFileSync(exampleCopy, SAMPLE_YAML, "utf8");
+    const fallbackFound = findConfigPath({ cwd: tempRoot, env: {} });
+    assert.equal(fallbackFound, exampleCopy);
+
+    const localCopy = join(tempRoot, "config", "savalet.local.yaml");
+    writeFileSync(localCopy, SAMPLE_YAML, "utf8");
+    const localFound = findConfigPath({ cwd: tempRoot, env: {} });
+    assert.equal(localFound, localCopy);
+
+    assert.throws(
+      () => findConfigPath({ cwd: tempRoot, env: {}, config_path: "./config/missing.yaml" }),
+      /找不到配置文件/,
+    );
+    const loaded = loadAppConfig({ cwd: tempRoot, env: {} });
+    assert.equal(loaded.config.workspaces.length, 2);
+    assert.equal(loaded.source_path, localCopy);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("embedding config normalization and loadDotEnvFiles isolate secrets cleanly", () => {
+  const config = normalizeAppConfig(
+    {
+      embedding: {
+        provider: "remote_openai_compat",
+        model: "embedding-3",
+        base_url: "https://open.bigmodel.cn/api/paas/v4/embeddings",
+        dimensions: 1024,
+        bridge_endpoint: "http://127.0.0.1:8789/embeddings",
+      },
+    },
+    {},
   );
-  const loaded = loadAppConfig({ cwd: repoRoot, env: {} });
-  assert.equal(loaded.config.workspaces.length, 1);
-  assert.ok(loaded.source_path);
+  assert.equal(config.embedding.provider, "remote_openai_compat");
+  assert.equal(config.embedding.model, "embedding-3");
+  assert.equal(config.embedding.dimensions, 1024);
+  assert.equal(config.embedding.bridge_endpoint, "http://127.0.0.1:8789/embeddings");
+
+  assert.throws(
+    () =>
+      normalizeAppConfig({
+        embedding: { bridge_endpoint: "http://192.168.1.20:8789/embeddings" },
+      }),
+    /回环/,
+  );
+
+  const tempRoot = mkdtempSync(join(tmpdir(), "savalet-env-"));
+  try {
+    writeFileSync(join(tempRoot, ".env"), "SAVALET_A=from_env\nSAVALET_KEEP=from_file\n", "utf8");
+    writeFileSync(join(tempRoot, ".env.local"), 'SAVALET_A="from_local"\nSAVALET_B=local_only\n', "utf8");
+    const env: Record<string, string | undefined> = { SAVALET_KEEP: "already_set" };
+    loadDotEnvFiles(tempRoot, env);
+    assert.equal(env.SAVALET_A, "from_local");
+    assert.equal(env.SAVALET_B, "local_only");
+    assert.equal(env.SAVALET_KEEP, "already_set");
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

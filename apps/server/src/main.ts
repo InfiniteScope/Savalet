@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { startServerFromConfig } from "./index.ts";
+import { loadAppConfig, loadDotEnvFiles, createEmbeddingBridgeServer, startServerFromConfig } from "./index.ts";
 
 const USAGE = `Savalet HTTP + SSE 网关
 
 用法：
-  savalet-server [--config <path>] [--port <port>] [--host <host>]
+  savalet-server [--config <path>] [--port <port>] [--host <host>] [--embed-bridge-only]
 
 环境变量：
   SAVALET_CONFIG           配置文件路径
@@ -14,9 +14,11 @@ const USAGE = `Savalet HTTP + SSE 网关
   SAVALET_SERVER_PORT      监听端口（默认 8787）
   SAVALET_IPC_ENDPOINT     savaletd Local IPC 地址
   SAVALET_OWNER_TOKEN      本地主人管理接口 Token（必需才能开启管理接口）
-  SAVALET_LLM_API_KEY      OpenAI-compatible 模型 Key`;
+  SAVALET_LLM_API_KEY      OpenAI-compatible 模型 Key
+  SAVALET_EMBED_API_KEY    Embedding 模型 Key（用于本机回环 Embedding 桥）`;
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+  loadDotEnvFiles();
   let parsed;
   try {
     parsed = parseArgs({
@@ -25,6 +27,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         config: { type: "string" },
         port: { type: "string" },
         host: { type: "string" },
+        "embed-bridge-only": { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       allowPositionals: false,
@@ -51,6 +54,26 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
   if (typeof parsed.values.host === "string" && parsed.values.host.length > 0) {
     process.env.SAVALET_SERVER_HOST = parsed.values.host;
+  }
+
+  if (parsed.values["embed-bridge-only"] === true) {
+    const loaded = loadAppConfig({
+      ...(typeof parsed.values.config === "string" ? { config_path: parsed.values.config } : {}),
+    });
+    const bridge = createEmbeddingBridgeServer({ config: loaded.config });
+    await bridge.listen();
+    process.stdout.write(`Savalet Embedding Bridge 已启动：${bridge.endpoint ?? "(未知地址)"}\n`);
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        process.off("SIGINT", done);
+        process.off("SIGTERM", done);
+        resolve();
+      };
+      process.once("SIGINT", done);
+      process.once("SIGTERM", done);
+    });
+    await bridge.close();
+    return;
   }
 
   const { server, source_path } = await startServerFromConfig({

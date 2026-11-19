@@ -16,7 +16,9 @@ mod store;
 pub use chunk::{
     build_fts_query, chunk_text, extract_title, source_type_for, tokenize_for_fts, TextChunk,
 };
-pub use embedding::{cosine_similarity, EmbeddingProvider, HashingEmbedding};
+pub use embedding::{
+    cosine_similarity, EmbeddingProvider, HashingEmbedding, LoopbackHttpEmbedding,
+};
 pub use store::SqliteIndex;
 
 use savalet_catalog::CatalogError;

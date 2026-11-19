@@ -6,6 +6,10 @@
 
 use crate::chunk::is_cjk;
 use crate::IndexError;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::time::Duration;
 
 /// Embedding 提供方抽象。
 pub trait EmbeddingProvider: Send + Sync {
@@ -141,6 +145,227 @@ pub(crate) fn blob_to_vector(blob: &[u8]) -> Option<Vec<f32>> {
     Some(vector)
 }
 
+const MAX_EMBEDDING_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_EMBEDDING_TIMEOUT_MS: u64 = 10_000;
+
+/// 仅限本机回环地址的 HTTP Embedding 适配器。
+///
+/// 外部 HTTPS 请求与模型 API Key 统一由控制面（Node 24 原生 fetch）保管，
+/// Rust 数据面只通过 `127.0.0.1` / `[::1]` / `localhost` 的明文回环接口获取向量，
+/// 拒绝任何非回环目标，避免数据面直接访问公网或持有密钥。
+pub struct LoopbackHttpEmbedding {
+    addr: SocketAddr,
+    host_header: String,
+    path: String,
+    dimensions: usize,
+    timeout: Duration,
+}
+
+impl LoopbackHttpEmbedding {
+    pub fn new(endpoint: &str, dimensions: usize) -> Result<Self, IndexError> {
+        if dimensions == 0 {
+            return Err(IndexError::Embedding("向量维度必须大于 0".to_string()));
+        }
+        let (addr, host_header, path) = parse_loopback_http_endpoint(endpoint)?;
+        Ok(Self {
+            addr,
+            host_header,
+            path,
+            dimensions,
+            timeout: Duration::from_millis(DEFAULT_EMBEDDING_TIMEOUT_MS),
+        })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+}
+
+impl EmbeddingProvider for LoopbackHttpEmbedding {
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError> {
+        let payload = serde_json::json!({
+            "input": text,
+            "dimensions": self.dimensions,
+        })
+        .to_string();
+
+        let request = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            self.path,
+            self.host_header,
+            payload.len(),
+            payload
+        );
+
+        let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)
+            .map_err(|err| IndexError::Embedding(format!("连接回环 Embedding 桥失败: {err}")))?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|err| IndexError::Embedding(format!("发送回环 Embedding 请求失败: {err}")))?;
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > MAX_EMBEDDING_RESPONSE_BYTES {
+                        return Err(IndexError::Embedding("回环 Embedding 响应超出大小上限".to_string()));
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(err) => {
+                    return Err(IndexError::Embedding(format!("读取回环 Embedding 响应失败: {err}")));
+                }
+            }
+        }
+
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err(IndexError::Embedding("回环 Embedding 响应缺少 HTTP 响应头".to_string()));
+        };
+        let head = std::str::from_utf8(&raw[..split])
+            .map_err(|_| IndexError::Embedding("回环 Embedding 响应头不是合法 UTF-8".to_string()))?;
+        let status_line = head.lines().next().unwrap_or("");
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status_code != 200 {
+            return Err(IndexError::Embedding(format!(
+                "回环 Embedding 服务返回非 200 状态: {status_code}"
+            )));
+        }
+
+        let is_chunked = head.lines().any(|line| {
+            line.to_ascii_lowercase().starts_with("transfer-encoding:")
+                && line.to_ascii_lowercase().contains("chunked")
+        });
+        let raw_body = &raw[split + 4..];
+        let body_bytes = if is_chunked {
+            decode_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+
+        let parsed: Value = serde_json::from_slice(&body_bytes)
+            .map_err(|err| IndexError::Embedding(format!("解析回环 Embedding JSON 失败: {err}")))?;
+        let vector_value = parsed
+            .get("embedding")
+            .or_else(|| parsed.get("data")?.get(0)?.get("embedding"))
+            .ok_or_else(|| IndexError::Embedding("回环 Embedding 响应缺少向量数组".to_string()))?;
+        let array = vector_value
+            .as_array()
+            .ok_or_else(|| IndexError::Embedding("回环 Embedding 返回字段不是数组".to_string()))?;
+        if array.len() != self.dimensions {
+            return Err(IndexError::Embedding(format!(
+                "回环 Embedding 维度不匹配：期望 {}，实际 {}",
+                self.dimensions,
+                array.len()
+            )));
+        }
+
+        let mut vector = Vec::with_capacity(array.len());
+        for item in array {
+            let Some(val) = item.as_f64() else {
+                return Err(IndexError::Embedding("回环 Embedding 包含非数字元素".to_string()));
+            };
+            let f = val as f32;
+            if !f.is_finite() {
+                return Err(IndexError::Embedding("回环 Embedding 包含 NaN/Inf".to_string()));
+            }
+            vector.push(f);
+        }
+        Ok(vector)
+    }
+}
+
+fn parse_loopback_http_endpoint(endpoint: &str) -> Result<(SocketAddr, String, String), IndexError> {
+    let trimmed = endpoint.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| IndexError::Embedding("回环 Embedding 仅允许 http:// 协议".to_string()))?;
+    if rest.contains('@') || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(IndexError::Embedding("回环 Embedding 地址格式非法".to_string()));
+    }
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/embeddings"),
+    };
+    let path = if path_part.is_empty() {
+        "/embeddings".to_string()
+    } else {
+        path_part.to_string()
+    };
+
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, rest_port)) = after_open.split_once(']') else {
+            return Err(IndexError::Embedding("IPv6 回环地址格式非法".to_string()));
+        };
+        let port = rest_port
+            .strip_prefix(':')
+            .ok_or_else(|| IndexError::Embedding("回环 Embedding 地址缺少端口".to_string()))?;
+        (ipv6, port)
+    } else {
+        authority
+            .rsplit_once(':')
+            .ok_or_else(|| IndexError::Embedding("回环 Embedding 地址缺少端口".to_string()))?
+    };
+
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| IndexError::Embedding("回环 Embedding 端口无效".to_string()))?;
+    if port == 0 {
+        return Err(IndexError::Embedding("回环 Embedding 端口不能为 0".to_string()));
+    }
+
+    let ip: IpAddr = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        host.parse()
+            .map_err(|_| IndexError::Embedding("回环 Embedding 仅允许本机 IP 或 localhost".to_string()))?
+    };
+    if !ip.is_loopback() {
+        return Err(IndexError::Embedding(format!(
+            "拒绝非回环 Embedding 地址: {ip}"
+        )));
+    }
+
+    Ok((SocketAddr::new(ip, port), authority.to_string(), path))
+}
+
+fn decode_chunked_body(mut raw: &[u8]) -> Result<Vec<u8>, IndexError> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") else {
+            return Err(IndexError::Embedding("chunked 响应格式无效".to_string()));
+        };
+        let size_line = std::str::from_utf8(&raw[..pos])
+            .map_err(|_| IndexError::Embedding("chunked 大小行非 UTF-8".to_string()))?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| IndexError::Embedding("chunked 大小解析失败".to_string()))?;
+        raw = &raw[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if raw.len() < size + 2 {
+            return Err(IndexError::Embedding("chunked 数据截断".to_string()));
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +399,50 @@ mod tests {
         let blob = vector_to_blob(&vector);
         assert_eq!(blob_to_vector(&blob).unwrap(), vector);
         assert!(blob_to_vector(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn loopback_http_embedding_rejects_non_loopback_endpoints() {
+        assert!(LoopbackHttpEmbedding::new("https://open.bigmodel.cn/api/paas/v4/embeddings", 1024).is_err());
+        assert!(LoopbackHttpEmbedding::new("http://192.168.1.10:8789/embeddings", 1024).is_err());
+        assert!(LoopbackHttpEmbedding::new("http://0.0.0.0:8789/embeddings", 1024).is_err());
+        assert!(LoopbackHttpEmbedding::new("http://127.0.0.1:8789/embeddings", 0).is_err());
+        assert!(LoopbackHttpEmbedding::new("http://127.0.0.1:8789/embeddings", 1024).is_ok());
+        assert!(LoopbackHttpEmbedding::new("http://[::1]:8789/embeddings", 1024).is_ok());
+    }
+
+    #[test]
+    fn loopback_http_embedding_parses_loopback_json_response() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let body = if idx == 0 {
+                    r#"{"embedding":[0.6,0.8,0.0]}"#
+                } else {
+                    r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let embedder =
+            LoopbackHttpEmbedding::new(&format!("http://{addr}/embeddings"), 3).unwrap();
+        let v1 = embedder.embed("hello").unwrap();
+        assert_eq!(v1, vec![0.6f32, 0.8, 0.0]);
+        let v2 = embedder.embed("world").unwrap();
+        assert_eq!(v2, vec![0.1f32, 0.2, 0.3]);
+        handle.join().unwrap();
     }
 }

@@ -9,7 +9,7 @@ import type {
   SavaletdClient,
 } from "@savalet/contracts";
 import { POLICY_VERSION, SlidingWindowRateLimiter, type AuditTrail } from "@savalet/policy-core";
-import type { LlmGateway } from "@savalet/llm-gateway";
+import { LlmGatewayError, type LlmGateway } from "@savalet/llm-gateway";
 import { handleRequest, type OrchestratorDeps } from "@savalet/orchestrator";
 import { executeApprovedNoteWrite } from "@savalet/plugin-local-notes";
 import { getWebConsoleAsset } from "@savalet/app-web-console";
@@ -27,6 +27,7 @@ import {
   buildOwnerContext,
   clientIp,
   hashClientKey,
+  isDirectLoopback,
   readMessage,
   socketIsLoopback,
   type ChatInputLike,
@@ -290,7 +291,7 @@ export async function createSavaletServer(
 
   function authenticateOwner(req: IncomingMessage): boolean {
     if (!config.local_admin.enabled) return false;
-    const loopback = socketIsLoopback(req);
+    const loopback = isDirectLoopback(req);
     if (config.local_admin.require_loopback && !loopback) return false;
     const token = parseBearerToken(req);
     if (config.local_admin.allow_loopback_without_token && loopback) {
@@ -336,6 +337,17 @@ export async function createSavaletServer(
       version: APP_SERVER_VERSION,
       time: clock().toISOString(),
       ipc: ipcStatus,
+      llm: {
+        configured: Boolean(llm),
+        fast_model: config.llm.fast_model,
+        main_model: config.llm.main_model,
+      },
+      embedding: {
+        provider: config.embedding.provider,
+        model: config.embedding.model,
+        dimensions: config.embedding.dimensions,
+      },
+      workspaces_count: config.workspaces.length,
       plugins: runtime.plugin_host.list().map((plugin) => ({
         id: plugin.id,
         enabled: plugin.enabled,
@@ -416,18 +428,21 @@ export async function createSavaletServer(
     let answer: Answer;
     try {
       answer = await handler(ctx, deps);
-    } catch {
+    } catch (error) {
+      const reasonCode =
+        error instanceof LlmGatewayError ? error.code : "INTERNAL_ERROR";
       logEvent(options.logger, {
         event: "chat_failed",
         request_id: ctx.request_id,
         role: ctx.viewer.role,
+        reason_code: reasonCode,
       });
       if (stream) {
         startSse(res);
-        writeSseEvent(res, "error", { reason_code: "INTERNAL_ERROR" });
+        writeSseEvent(res, "error", { reason_code: reasonCode });
         res.end();
       } else {
-        sendFailure(res, 500, "INTERNAL_ERROR");
+        sendFailure(res, reasonCode === "TIMEOUT" ? 504 : 500, reasonCode);
       }
       return;
     }
@@ -514,6 +529,51 @@ export async function createSavaletServer(
     if (path === "/api/admin/plugins") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       sendJson(res, 200, { plugins: runtime.plugin_host.list() });
+      return;
+    }
+
+    if (path === "/api/admin/scan") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, CHAT_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const requestedWorkspaceId =
+        typeof body.value.workspace_id === "string" && body.value.workspace_id.trim().length > 0
+          ? body.value.workspace_id.trim()
+          : null;
+      const mode = body.value.mode === "full" ? "full" : "incremental";
+      if (
+        requestedWorkspaceId &&
+        !config.workspaces.some((workspace) => workspace.id === requestedWorkspaceId)
+      ) {
+        sendFailure(res, 403, "SCOPE_FORBIDDEN");
+        return;
+      }
+      const targets = requestedWorkspaceId
+        ? [requestedWorkspaceId]
+        : config.workspaces.map((workspace) => workspace.id);
+      const ctx = ownerContext(
+        requestedWorkspaceId ? { workspace_id: requestedWorkspaceId } : {},
+        "",
+      );
+      activeAudit.record(
+        ctx,
+        "workspace.scan",
+        { workspace_id: requestedWorkspaceId ?? "all", mode },
+        decisionOf(true, "ALLOWED"),
+      );
+      try {
+        const results = [];
+        for (const workspaceId of targets) {
+          const result = await options.ipc.scanWorkspace({ workspace_id: workspaceId, mode });
+          results.push({ workspace_id: workspaceId, ...result });
+        }
+        sendJson(res, 200, { results });
+      } catch {
+        sendFailure(res, 502, "SCAN_FAILED");
+      }
       return;
     }
 
@@ -779,7 +839,7 @@ export async function createSavaletServer(
       }
     });
   });
-  server.requestTimeout = 60_000;
+  server.requestTimeout = 180_000;
   server.headersTimeout = 20_000;
 
   const instance: SavaletServer = {

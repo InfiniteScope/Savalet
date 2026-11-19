@@ -15,6 +15,7 @@ import type {
 import { createMockSavaletdClient } from "@savalet/contracts";
 import type { UserProfileService } from "@savalet/profile-user";
 import {
+  createEmbeddingBridgeServer,
   createSavaletServer,
   normalizeAppConfig,
   type SavaletAppConfig,
@@ -704,4 +705,104 @@ test("disabling local-notes also blocks /api/admin/notes/confirm endpoint", asyn
   );
   assert.equal(res.status, 403);
   assert.equal(((await res.json()) as Record<string, unknown>).error, "ACTION_FORBIDDEN");
+});
+
+test("reverse-proxy forwarded headers cannot spoof direct loopback for owner endpoints", async (t) => {
+  const { base } = await startServer(t);
+  const res = await fetch(`${base}/api/admin/workspaces`, {
+    headers: {
+      Authorization: `Bearer ${OWNER_TOKEN}`,
+      "X-Forwarded-For": "203.0.113.99",
+    },
+  });
+  assert.equal(res.status, 403);
+  assert.equal(((await res.json()) as Record<string, unknown>).error, "AUTH_REQUIRED");
+});
+
+test("admin scan triggers workspace scan and health exposes non-secret model metadata", async (t) => {
+  const { base } = await startServer(t);
+  const health = await fetch(`${base}/health`);
+  assert.equal(health.status, 200);
+  const healthJson = (await health.json()) as {
+    status: string;
+    llm: { configured: boolean; fast_model: string };
+    embedding: { provider: string; dimensions: number };
+    workspaces_count: number;
+  };
+  assert.equal(healthJson.status, "ok");
+  assert.equal(typeof healthJson.llm.fast_model, "string");
+  assert.equal(healthJson.workspaces_count, 2);
+
+  const scan = await postJson(
+    base,
+    "/api/admin/scan",
+    { workspace_id: "ws_notes", mode: "incremental" },
+    { Authorization: `Bearer ${OWNER_TOKEN}` },
+  );
+  assert.equal(scan.status, 200);
+  const scanJson = (await scan.json()) as { results: Array<{ workspace_id: string }> };
+  assert.equal(scanJson.results.length, 1);
+  assert.equal(scanJson.results[0]?.workspace_id, "ws_notes");
+
+  const forbiddenScan = await postJson(
+    base,
+    "/api/admin/scan",
+    { workspace_id: "ws_unknown" },
+    { Authorization: `Bearer ${OWNER_TOKEN}` },
+  );
+  assert.equal(forbiddenScan.status, 403);
+});
+
+test("loopback embedding bridge forwards vector requests and sanitizes upstream errors", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-embed-bridge-"));
+  const config = makeConfig(notesRoot, {
+    embedding: {
+      provider: "remote_openai_compat",
+      model: "embedding-3",
+      base_url: "https://open.bigmodel.cn/api/paas/v4/embeddings",
+      api_key_env: "SAVALET_EMBED_API_KEY",
+      dimensions: 3,
+      bridge_endpoint: "http://127.0.0.1:0/embeddings",
+    },
+  });
+
+  let seenAuth = "";
+  const bridge = createEmbeddingBridgeServer({
+    config,
+    env: { SAVALET_EMBED_API_KEY: "1234567890abcdef.supersecretkey" },
+    fetch_impl: async (_url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenAuth = headers.Authorization ?? "";
+      return new Response(JSON.stringify({ data: [{ embedding: [0.1, 0.2, 0.3] }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const addr = await bridge.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await bridge.close();
+    rmSync(notesRoot, { recursive: true, force: true });
+  });
+
+  const embedRes = await fetch(`http://127.0.0.1:${addr.port}/embeddings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ input: "测试嵌入" }),
+  });
+  assert.equal(embedRes.status, 200);
+  const json = (await embedRes.json()) as { embedding: number[]; dimensions: number };
+  assert.deepEqual(json.embedding, [0.1, 0.2, 0.3]);
+  assert.equal(json.dimensions, 3);
+  assert.equal(seenAuth, "Bearer 1234567890abcdef.supersecretkey");
+
+  const proxied = await fetch(`http://127.0.0.1:${addr.port}/embeddings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Forwarded-For": "198.51.100.1",
+    },
+    body: JSON.stringify({ input: "blocked" }),
+  });
+  assert.equal(proxied.status, 403);
 });

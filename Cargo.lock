@@ -574,6 +574,7 @@ dependencies = [
  "savalet-catalog",
  "savalet-protocol",
  "savalet-security",
+ "serde_json",
  "thiserror",
 ]
 

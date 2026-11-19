@@ -39,12 +39,17 @@ test("web console script talks to server endpoints without HTML injection sinks"
   assert.match(script, /\/api\/chat\/stream/);
   assert.match(script, /\/api\/admin\/profile/);
   assert.match(script, /\/api\/admin\/notes\/confirm/);
+  assert.match(script, /\/api\/admin\/scan/);
+  assert.match(script, /AbortController/);
   assert.match(script, /Authorization/);
   assert.match(script, /textContent/);
   assert.ok(!script.includes("innerHTML"));
   assert.ok(!script.includes("document.write"));
   assert.ok(!script.includes("eval("));
   assert.ok(!script.includes("localStorage"));
+
+  const html = getWebConsoleAsset("/")?.body ?? "";
+  assert.doesNotMatch(html, /id="include-drafts"[^>]*checked/);
 });
 
 test("static asset lookup rejects traversal and unknown files", () => {

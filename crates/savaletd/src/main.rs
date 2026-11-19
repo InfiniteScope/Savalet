@@ -9,7 +9,7 @@ mod server;
 
 use crate::config::RuntimeConfig;
 use crate::daemon::Daemon;
-use savalet_index::{EmbeddingProvider, HashingEmbedding};
+use savalet_index::{EmbeddingProvider, HashingEmbedding, LoopbackHttpEmbedding};
 use savalet_protocol::ScanMode;
 use std::error::Error;
 use std::io::Write;
@@ -145,11 +145,20 @@ fn build_embedder(
         "hashing" => Ok(Some(Arc::new(HashingEmbedding::new(
             runtime.embedding_dimensions,
         )?))),
+        "remote_openai_compat" | "loopback_http" | "bridge" => {
+            let endpoint = std::env::var("SAVALET_EMBED_BRIDGE_ENDPOINT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| runtime.embedding_bridge_endpoint.clone());
+            Ok(Some(Arc::new(LoopbackHttpEmbedding::new(
+                &endpoint,
+                runtime.embedding_dimensions,
+            )?)))
+        }
         other => {
-            // 数据面首版不直接调用远端 Embedding 服务，避免把本地数据面变成网络客户端。
             eprintln!(
                 "savaletd: embedding provider `{other}` 未在 Rust 数据面实现，降级为纯词法检索；\
-                 如需本地验证混合检索可配置 provider: hashing"
+                 如需本地验证混合检索可配置 provider: hashing，或通过 loopback bridge 接入 remote_openai_compat"
             );
             Ok(None)
         }

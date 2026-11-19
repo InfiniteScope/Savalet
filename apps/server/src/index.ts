@@ -9,12 +9,15 @@ export {
   ConfigError,
   findConfigPath,
   loadAppConfig,
+  loadDotEnvFiles,
   normalizeAppConfig,
   parseConfigYaml,
+  readEmbedApiKey,
   readOwnerToken,
   noteScopeForWorkspace,
   ownerVisibleScopes,
   workspaceRoot,
+  type EmbeddingConfig,
   type GuestRateLimitConfig,
   type IpcConfig,
   type LlmConfig,
@@ -41,6 +44,7 @@ export {
   clientIp,
   guestViewer,
   hashClientKey,
+  isDirectLoopback,
   isLoopbackAddress,
   normalizeSessionId,
   ownerViewer,
@@ -71,6 +75,12 @@ export {
   type PluginRuntime,
   type PluginRuntimeOptions,
 } from "./runtime.ts";
+
+export {
+  createEmbeddingBridgeServer,
+  type EmbedBridgeOptions,
+  type EmbedBridgeServer,
+} from "./embed-bridge.ts";
 
 import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
 import { createIpcClient, type AppServices } from "./runtime.ts";

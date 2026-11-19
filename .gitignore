@@ -16,6 +16,10 @@ dist/
 .env
 .env.*
 !.env.example
+config/savalet.local.yaml
+config/savalet.local.yml
+config/*.local.yaml
+config/*.local.yml
 
 # 日志与临时文件
 *.log

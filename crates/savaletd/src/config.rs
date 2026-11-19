@@ -38,6 +38,7 @@ pub struct RuntimeConfig {
     pub workspaces: Vec<WorkspaceSettings>,
     pub embedding_provider: String,
     pub embedding_dimensions: usize,
+    pub embedding_bridge_endpoint: String,
     pub watcher_enabled: bool,
     pub debounce_ms: u64,
     pub reconcile_interval_secs: u64,
@@ -113,6 +114,8 @@ struct EmbeddingConfig {
     provider: String,
     #[serde(default = "default_embedding_dimensions")]
     dimensions: usize,
+    #[serde(default = "default_embedding_bridge_endpoint")]
+    bridge_endpoint: String,
 }
 
 impl Default for EmbeddingConfig {
@@ -120,6 +123,7 @@ impl Default for EmbeddingConfig {
         Self {
             provider: default_embedding_provider(),
             dimensions: default_embedding_dimensions(),
+            bridge_endpoint: default_embedding_bridge_endpoint(),
         }
     }
 }
@@ -174,6 +178,10 @@ fn default_embedding_provider() -> String {
 
 fn default_embedding_dimensions() -> usize {
     256
+}
+
+fn default_embedding_bridge_endpoint() -> String {
+    "http://127.0.0.1:8789/embeddings".to_string()
 }
 
 fn default_watcher_enabled() -> bool {
@@ -268,6 +276,7 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
         workspaces,
         embedding_provider: config.embedding.provider,
         embedding_dimensions: config.embedding.dimensions,
+        embedding_bridge_endpoint: config.embedding.bridge_endpoint,
         watcher_enabled: config.watcher.enabled,
         debounce_ms: config.watcher.debounce_ms.max(50),
         reconcile_interval_secs: config.watcher.reconcile_interval_secs,

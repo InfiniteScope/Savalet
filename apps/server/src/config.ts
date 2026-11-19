@@ -56,6 +56,15 @@ export interface LlmConfig {
   prompt_cache_stable_prefix: boolean;
 }
 
+export interface EmbeddingConfig {
+  provider: "disabled" | "hashing" | "remote_openai_compat" | "loopback_http" | "bridge";
+  model: string;
+  base_url: string;
+  api_key_env: string;
+  dimensions: number;
+  bridge_endpoint: string;
+}
+
 export interface WebToolsConfig {
   enabled: boolean;
   timeout_ms: number;
@@ -88,6 +97,7 @@ export interface SavaletAppConfig {
   storage: StorageConfig;
   workspaces: WorkspaceConfig[];
   llm: LlmConfig;
+  embedding: EmbeddingConfig;
   web_tools: WebToolsConfig;
   plugins: Record<string, PluginSwitch>;
   local_admin: LocalAdminConfig;
@@ -419,6 +429,40 @@ function requireHttpUrl(value: string, label: string): string {
   return value.replace(/\/+$/, "");
 }
 
+function requireLoopbackHttpUrl(value: string, label: string): string {
+  const normalized = requireHttpUrl(value, label);
+  const parsed = new URL(normalized);
+  if (parsed.protocol !== "http:") {
+    throw new ConfigError(`${label} 只允许本机明文 http:// 回环地址`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback =
+    host === "localhost" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  if (!isLoopback) {
+    throw new ConfigError(`${label} 必须是本机回环地址`);
+  }
+  return normalized;
+}
+
+function normalizeEmbeddingProvider(
+  value: unknown,
+): EmbeddingConfig["provider"] {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  switch (raw) {
+    case "hashing":
+    case "remote_openai_compat":
+    case "loopback_http":
+    case "bridge":
+    case "disabled":
+      return raw;
+    default:
+      return "disabled";
+  }
+}
+
 function normalizeWorkspaces(value: unknown): WorkspaceConfig[] {
   if (!Array.isArray(value)) return [];
   const workspaces: WorkspaceConfig[] = [];
@@ -498,6 +542,7 @@ export function normalizeAppConfig(
   const ipcRaw = recordOf(raw.ipc);
   const storageRaw = recordOf(raw.storage);
   const llmRaw = recordOf(raw.llm);
+  const embedRaw = recordOf(raw.embedding);
   const webRaw = recordOf(raw.web_tools);
   const adminRaw = recordOf(raw.local_admin);
   const consoleRaw = recordOf(raw.web_console);
@@ -556,6 +601,26 @@ export function normalizeAppConfig(
       fast_model: stringOf(llmRaw.fast_model, DEFAULT_FAST_MODEL),
       main_model: stringOf(llmRaw.main_model, DEFAULT_MAIN_MODEL),
       prompt_cache_stable_prefix: booleanOf(llmRaw.prompt_cache_stable_prefix, true),
+    },
+    embedding: {
+      provider: normalizeEmbeddingProvider(env.SAVALET_EMBED_PROVIDER ?? embedRaw.provider),
+      model: stringOf(env.SAVALET_EMBED_MODEL ?? embedRaw.model, "embedding-3"),
+      base_url: requireHttpUrl(
+        stringOf(
+          env.SAVALET_EMBED_BASE_URL ?? embedRaw.base_url,
+          "https://open.bigmodel.cn/api/paas/v4/embeddings",
+        ),
+        "embedding.base_url",
+      ),
+      api_key_env: stringOf(embedRaw.api_key_env, "SAVALET_EMBED_API_KEY"),
+      dimensions: integerOf(embedRaw.dimensions, 1024, 1, 8192),
+      bridge_endpoint: requireLoopbackHttpUrl(
+        stringOf(
+          env.SAVALET_EMBED_BRIDGE_ENDPOINT ?? embedRaw.bridge_endpoint,
+          "http://127.0.0.1:8789/embeddings",
+        ),
+        "embedding.bridge_endpoint",
+      ),
     },
     web_tools: {
       enabled: booleanOf(webRaw.enabled, true),
@@ -632,6 +697,65 @@ export function readOwnerToken(
   const name = config.local_admin.owner_token_env;
   const value = env[name] ?? env.SAVALET_OWNER_TOKEN;
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** Embedding API Key 只从环境变量读取，绝不写入配置文件或返回给客户端。 */
+export function readEmbedApiKey(
+  config: SavaletAppConfig,
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const name = config.embedding.api_key_env;
+  const value = env[name] ?? env.SAVALET_EMBED_API_KEY;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/**
+ * 加载工作目录下的 `.env` 与 `.env.local`（`.env.local` 优先于 `.env`，但不覆盖外部已设置的环境变量）。
+ * 仅用于本机/服务端启动入口读取密钥，不修改任何配置文件。
+ */
+export function loadDotEnvFiles(
+  cwd: string = process.cwd(),
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const loadedFiles: string[] = [];
+  const merged = new Map<string, string>();
+  for (const filename of [".env", ".env.local"]) {
+    const filePath = resolve(cwd, filename);
+    if (!existsSync(filePath)) continue;
+    let text: string;
+    try {
+      text = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    } catch {
+      continue;
+    }
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+      const line = trimmed.startsWith("export ") ? trimmed.slice(7).trim() : trimmed;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      let val = line.slice(eq + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1);
+      } else {
+        const commentIdx = val.indexOf(" #");
+        if (commentIdx >= 0) val = val.slice(0, commentIdx).trim();
+      }
+      merged.set(key, val);
+    }
+    loadedFiles.push(filePath);
+  }
+  for (const [key, value] of merged.entries()) {
+    if (typeof env[key] !== "string" || env[key]!.length === 0) {
+      env[key] = value;
+    }
+  }
+  return loadedFiles;
 }
 
 export function workspaceRoot(

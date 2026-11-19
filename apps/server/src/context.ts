@@ -160,6 +160,32 @@ export function socketIsLoopback(req: IncomingMessage): boolean {
   return isLoopbackAddress(clientIp(req));
 }
 
+function headerHasNonLoopbackProxyIp(value: string | string[] | undefined): boolean {
+  if (!value) return false;
+  const text = Array.isArray(value) ? value.join(",") : value;
+  const tokens = text
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  if (tokens.length === 0) return false;
+  return tokens.some((token) => !isLoopbackAddress(token));
+}
+
+/**
+ * 判断请求是否直接来自本机回环连接，而不是经过反向代理转发的公网流量。
+ * 若 Socket 为回环但携带了非回环的 `X-Forwarded-For` / `X-Real-IP` / `Forwarded`，
+ * 说明经过了 Nginx/Caddy 等反代，一律拒绝作为本地主人接口放行。
+ */
+export function isDirectLoopback(req: IncomingMessage): boolean {
+  if (!socketIsLoopback(req)) return false;
+  if (headerHasNonLoopbackProxyIp(req.headers["x-forwarded-for"])) return false;
+  if (headerHasNonLoopbackProxyIp(req.headers["x-real-ip"])) return false;
+  if (typeof req.headers.forwarded === "string" && req.headers.forwarded.trim().length > 0) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * 计算本次请求的“主动作用域”，供插件 Hook matcher 使用。
  * 公开访客固定 `blog-public`；主人按当前工作区 visibility 判定；未知位置返回空串。

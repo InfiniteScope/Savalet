@@ -1,0 +1,166 @@
+#!/usr/bin/env node
+/**
+ * Savalet 本机一体化启动器。
+ *
+ * 按安全依赖顺序拉起三个本机组件，并用 Ctrl+C 统一优雅退出：
+ * 1. 回环 Embedding 桥（Node 24 原生 fetch 代理智谱 GLM / OpenAI，仅监听 127.0.0.1，Rust 数据面不持有公网密钥）；
+ * 2. Rust 数据面守护进程 savaletd（安全校验、目录编目、混合检索、文件监听）；
+ * 3. TypeScript 统一 HTTP/SSE 服务与 Web 控制台（http://127.0.0.1:8787）。
+ */
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import process from "node:process";
+import {
+  createEmbeddingBridgeServer,
+  findConfigPath,
+  loadAppConfig,
+  loadDotEnvFiles,
+  readEmbedApiKey,
+  readOwnerToken,
+  startServerFromConfig,
+} from "../apps/server/src/index.ts";
+
+const cwd = process.cwd();
+loadDotEnvFiles(cwd, process.env);
+
+const loaded = loadAppConfig({ cwd, env: process.env });
+const config = loaded.config;
+const configPath = loaded.source_path ?? findConfigPath({ cwd, env: process.env });
+
+let bridge = null;
+const embedProvider = config.embedding.provider;
+const needsBridge =
+  embedProvider === "remote_openai_compat" ||
+  embedProvider === "loopback_http" ||
+  embedProvider === "bridge";
+
+if (needsBridge) {
+  const embedKey = readEmbedApiKey(config, process.env);
+  if (embedKey) {
+    bridge = createEmbeddingBridgeServer({ config, env: process.env });
+    await bridge.listen();
+    process.env.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint ?? config.embedding.bridge_endpoint;
+    console.log(
+      `[1/3] 回环 Embedding 桥已启动：${bridge.endpoint} -> ${config.embedding.model} (${config.embedding.dimensions} 维)`,
+    );
+  } else {
+    console.warn(
+      `[1/3] 未检测到 ${config.embedding.api_key_env}，将按纯词法 FTS5 降级运行`,
+    );
+  }
+} else {
+  console.log(`[1/3] Embedding 模式：${embedProvider}（无需启动回环代理桥）`);
+}
+
+function resolveSavaletdBinary() {
+  const exe = process.platform === "win32" ? "savaletd.exe" : "savaletd";
+  for (const profile of ["release", "debug"]) {
+    const candidate = resolve(cwd, "target", profile, exe);
+    if (existsSync(candidate)) {
+      return { command: candidate, prefixArgs: [] };
+    }
+  }
+  return { command: "cargo", prefixArgs: ["run", "--offline", "-p", "savaletd", "--"] };
+}
+
+function startSavaletd() {
+  return new Promise((resolveReady, rejectReady) => {
+    const bin = resolveSavaletdBinary();
+    const ipcPort = new URL(config.ipc.endpoint).port || "8788";
+    const args = [...bin.prefixArgs];
+    if (configPath) args.push("--config", configPath);
+    args.push("--port", ipcPort);
+
+    const child = spawn(bin.command, args, {
+      cwd,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        rejectReady(new Error("等待 savaletd 启动超时（60s）"));
+      }
+    }, 60_000);
+
+    let stdoutBuffer = "";
+    child.stdout.on("data", (chunk) => {
+      const text = chunk.toString("utf8");
+      stdoutBuffer += text;
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim().length > 0) console.log(`[savaletd] ${line}`);
+        if (!settled && line.includes("savaletd listening on")) {
+          settled = true;
+          clearTimeout(timer);
+          resolveReady(child);
+        }
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      const text = chunk.toString("utf8").trim();
+      if (text.length > 0) console.error(`[savaletd] ${text}`);
+    });
+
+    child.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectReady(err);
+      }
+    });
+
+    child.on("exit", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectReady(new Error(`savaletd 提前退出（exit=${code ?? "null"}）`));
+      }
+    });
+  });
+}
+
+let daemonChild = null;
+let appServer = null;
+
+async function shutdown() {
+  console.log("\n正在停止 Savalet 服务…");
+  await appServer?.close().catch(() => {});
+  if (daemonChild && !daemonChild.killed) {
+    daemonChild.kill("SIGTERM");
+  }
+  await bridge?.close().catch(() => {});
+  process.exit(0);
+}
+
+process.once("SIGINT", () => void shutdown());
+process.once("SIGTERM", () => void shutdown());
+
+try {
+  daemonChild = await startSavaletd();
+  console.log(`[2/3] Rust 数据面 savaletd 已就绪：${config.ipc.endpoint}`);
+
+  const started = await startServerFromConfig({
+    cwd,
+    env: process.env,
+    ...(configPath ? { config_path: configPath } : {}),
+  });
+  appServer = started.server;
+
+  const llmConfigured = Boolean(process.env[config.llm.api_key_env] ?? process.env.SAVALET_LLM_API_KEY);
+  const ownerConfigured = Boolean(readOwnerToken(config, process.env));
+  console.log(`[3/3] Web 控制台与 API 网关已启动：${appServer.url}`);
+  console.log(`      配置文件：${started.source_path ?? "(默认)"}`);
+  console.log(`      LLM：${llmConfigured ? `${config.llm.fast_model} / ${config.llm.main_model}` : "未配置 API Key（将降级返回）"}`);
+  console.log(`      主人工作台：${ownerConfigured ? "已启用 SAVALET_OWNER_TOKEN（本机直连鉴权）" : "未配置 Token（仅公开访客只读）"}`);
+  console.log("按 Ctrl+C 停止全部服务。");
+} catch (error) {
+  console.error("Savalet 启动失败：", error instanceof Error ? error.message : String(error));
+  await shutdown();
+  process.exit(1);
+}

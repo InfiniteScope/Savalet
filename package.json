@@ -12,9 +12,11 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "start": "node scripts/start-local.mjs",
     "test": "pnpm -r test",
     "test:rust": "cargo test --workspace",
     "test:ts": "pnpm -r --if-present test",
-    "typecheck": "pnpm -r --if-present typecheck"
+    "typecheck": "pnpm -r --if-present typecheck",
+    "eval:baseline": "pnpm --filter @savalet/eval baseline"
   }
 }
