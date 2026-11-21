@@ -76,6 +76,34 @@
 
 `WEB_SEARCH` 参考 OpenCode `webfetch` 等轻量实现，不强制依赖单独付费搜索 API（同时保留可选配置接口），必须内置防 SSRF（屏蔽内网/环回地址）、超时与正文体积截断、HTML 转 Markdown 清洗，并将结果显式标记为不可信站外来源。
 
+### D016：双版本交付形态与自动鉴权边界（第三波次）
+
+为兼顾个人电脑开箱即用与服务器长期在线托管，Savalet 区分两种运行模式（`deployment.mode: "local" | "server"`）并共享同一套核心服务与现代 WebUI：
+
+- **本地版（`local`）**：配合 Tauri 2 轻量桌面壳运行，由启动器/桌面壳自动生成随机本机会话密钥并注入内嵌前端与本机网关（严守 `127.0.0.1` 直连回环约束），主人无需每次手动输入 Token，开箱即用；
+- **服务器版（`server`）**：公开访客继续免登录只读访问 `blog-public`；主人远程管理通过首次登录或一次性私有入口链接自动换取 `HttpOnly + SameSite=Lax`（HTTPS 下附 `Secure`）的 HMAC 签名持久会话 Cookie，后续访问自动鉴权免再手填 Token；外部脚本与远端 MCP 客户端继续使用 `Authorization: Bearer <token>` 自动鉴权。
+
+### D017：Tauri 2 桌面壳与“现代数字书斋”WebUI（第三波次）
+
+- 前端采用 **Vite + React + Tailwind CSS** 构建“现代数字书斋”风格（暖白 / 深墨双主题、Markdown 与代码高亮、引用角标 `[ev_xxx]` 悬停预览与证据抽屉、克制流畅的微动效），构建产物仍由 `@savalet/app-server` 按静态文件白名单同源托管，维持严格 CSP（禁止 `eval` 与内联脚本）与防目录穿越；
+- 本地桌面版采用 **Tauri 2**（Rust 原生窗口与系统托盘），自动托管 `savaletd`、回环 Embedding 桥与内嵌 `app-server`，与服务器版共用同一套前端，不维护两套 UI 代码。
+
+### D018：Savalet 双语境系统提示词与人文表达风格（第三波次）
+
+系统提示词在保持前缀缓存友好（`PromptEnvelope` 静态前缀在前）与零幻觉硬约束（不得编造 `evidence_id` 或路径）的前提下，明确塑造 Savalet（知侍）的专属风格：
+
+- **融合“双语境分寸感 + 技术同好高密度锐度 + 研究员结构化脉络 + 克制的人文温度”**；
+- 面向 **公开访客（`guest`）**：温润克制、像博主的书房导览，帮助快速抓住文章主旨与上下文脉络；
+- 面向 **本地主人（`owner`）**：干练直给、先结论后依据、善于点出不同笔记/代码间的关联与潜在盲区，文字自然有温度而非僵硬模板。
+
+### D019：高性能、非侵入跨 Agent Harness 协作协议（第三波次）
+
+为使 OpenCode、Claude Code、Codex、DeepSeekHarness、Hermes、Antigravity、ZCode 等外部 Agent Harness 以**极低 Token 占用、极少交互轮次、零源码侵入**的方式复用 Savalet 的知识库与用户画像：
+
+- **压缩工具表与交互轮次**：提供单次复合上下文打包接口 **`savalet_brief`**（以及对应轻量 HTTP 接口 `POST /api/context/brief`），一次调用完成混合检索、按 Token 预算裁剪证据、可选拼接生效的 `user_profile` 摘要，替代多轮 `list -> search -> slice -> profile` 往返；
+- **读为主 + 受控草稿回流**：对外暴露 4 个高频极简 MCP 工具（`savalet_brief`、`savalet_slice_evidence`、`savalet_get_user_profile`、`savalet_propose_profile_draft`，并保留 `savalet_search_evidence` 向后兼容）；外部 Agent 提交的偏好只能以 `status: "draft"` 写入待审队列，绝不允许直接写本地文件或跳过人工确认激活画像；
+- **双传输 + 零侵入一键接入**：同时支持 **MCP stdio**（本机客户端零配置拉起，复用同一常驻 `savaletd`）与 **MCP Streamable HTTP**（`POST /mcp` + Bearer Token，远程与多客户端共享同一常驻实例零冷启动），并配套通用 `skills/savalet-context/SKILL.md` 与 `savalet integrate` 一键配置生成命令。
+
 ## 待验证
 
 ### V001：目录画像是否带来足够收益

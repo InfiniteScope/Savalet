@@ -253,10 +253,23 @@ export interface AnswerUsage {
   latency_ms: number;
 }
 
+export interface EvidenceSummary {
+  evidence_id: string;
+  doc_id: string;
+  source_type: SourceType;
+  title: string;
+  excerpt: string;
+  locator: EvidenceLocator;
+  visibility: string;
+  score?: number;
+}
+
 export interface Answer {
   text: string;
   route: RouteKind;
   evidence_ids: string[];
+  /** 可选：经终审校验且脱敏后的证据摘要，供 WebUI 悬停预览与证据抽屉使用。 */
+  evidences?: EvidenceSummary[];
   content_version: string;
   warnings: string[];
   usage: AnswerUsage;
@@ -377,4 +390,49 @@ export interface SavaletdClient {
   searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;
   sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult>;
   checkPath(params: SecurityCheckPathParams): Promise<SecurityCheckPathResult>;
+}
+
+// ---------- 5. 第三波次：双版本自动鉴权与跨 Harness 高效协作 ----------
+
+export type DeploymentMode = "local" | "server";
+
+export type AuthMethod = "none" | "local_auto" | "session_cookie" | "bearer_token";
+
+export interface AuthSessionState {
+  deployment_mode: DeploymentMode;
+  authenticated: boolean;
+  role: ViewerRole;
+  auth_method: AuthMethod;
+  can_login_with_token: boolean;
+  can_logout: boolean;
+}
+
+export interface ContextBriefRequest {
+  query: string;
+  workspace_id?: string;
+  include_profile?: boolean;
+  max_evidence?: number;
+  max_chars?: number;
+  mode?: SearchMode;
+}
+
+export interface ContextBriefResponse {
+  schema_version: "savalet.context_brief.v1";
+  query: string;
+  scopes_used: string[];
+  evidences: EvidenceSummary[];
+  user_profile_markdown?: string;
+  truncated: boolean;
+  estimated_tokens: number;
+  rendered_markdown: string;
+}
+
+export interface ProfileDraftProposalInput {
+  scope: string;
+  category: UserProfileCategory;
+  key: string;
+  value: string;
+  source_session_id: string;
+  excerpt: string;
+  confidence?: number;
 }

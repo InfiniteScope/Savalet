@@ -39,10 +39,12 @@ savalet/
 │   ├── blog-public            # InfBlog 公开适配器（frontmatter/feed.xml 映射、公开 URL 定位）
 │   └── local-notes            # 本地主人受控笔记/备注写入（强制经过 APPROVAL_REQUIRED 审批）
 ├── apps/                      # 【交付端入口】只负责协议转换与界面展示，不含核心逻辑
-│   ├── server                 # 统一 HTTP SSE 服务（公开访客限流与身份隔离）
-│   ├── cli                    # 本地 CLI（工作区管理、问答、画像草稿确认、导出）
-│   ├── mcp-server             # 只读 MCP Server（供外部 Agent 拉取局部画像与证据）
-│   └── web-console            # 轻量 Web 控制台与聊天页（本地画像管理 + 访客试用）
+│   ├── server                 # 统一 HTTP SSE 网关（支持 local/server 双模式自动鉴权、Streamable HTTP MCP 与 Context API）
+│   ├── cli                    # 本地 CLI（工作区管理、问答、画像草稿确认、导出、savalet integrate 一键配置生成）
+│   ├── mcp-server             # 高性能跨 Harness 协作服务（stdio + Streamable HTTP 双传输、savalet_brief 上下文打包与受控草稿回流）
+│   ├── web-console            # 现代数字书斋 WebUI（Vite + React + Tailwind 构建，供服务器版与桌面版共用）
+│   └── desktop                # 【第三波次阶段二】Tauri 2 轻量桌面壳（托管本机 savaletd/网关、自动签发本机密钥、托盘与目录配置）
+├── skills/                    # 【外部 Agent 零侵入适配】通用 SKILL.md（指导外部 Harness 优先单次调用 savalet_brief）
 └── eval/                      # 【独立验收测试集】黑盒评测、平铺 RAG 基线对比与越权金丝雀
 ```
 
@@ -139,3 +141,20 @@ savalet-index（增量分块、FTS5 + 轻量向量更新，staging 切换防止�
 - **`local-notes`**：面向本地工作区主人的受控笔记/备注创建与追加工具（必须命中 `policy-core` 的 `APPROVAL_REQUIRED` 审批流）。
 
 停用插件时，`plugin-host` 同步注销其注册的工具与监听 Hook；任何插件无法禁用 `policy-core`、`savalet-security`、审计日志或预算熔断。
+
+---
+
+## 双版本部署与外部 Harness 互联（第三波次）
+
+### 1. 本地版（`local`）与服务器版（`server`）运行拓扑
+
+- **本地桌面版（`deployment.mode: "local"`）**：由 Tauri 2 桌面壳或 `pnpm start` 在启动时自动生成随机本机会话密钥（仅存内存，不写盘、不入 Git），前端通过本机直连鉴权自动进入主人工作台，免去每次手填 Token；
+- **服务器部署版（`deployment.mode: "server"`）**：`app-server` 监听 `127.0.0.1:8787`，对外由 Nginx/Caddy 终止 HTTPS。公开访客零配置访问 `blog-public`；主人远程管理通过 `POST /api/auth/login` 或私有入口换取带签名的 `HttpOnly + SameSite=Lax` 持久会话 Cookie，实现后续自动鉴权；同时在 `server` 模式下默认仍拒绝任何未携带有效 Cookie 或 Bearer Token 的管理请求。
+
+### 2. 面向外部 Agent Harness 的高性能协作层
+
+外部编码/对话 Agent（OpenCode、Claude Code、Codex、DeepSeekHarness、Hermes、Antigravity、ZCode 等）可通过三种零侵入方式接入同一个常驻 `savaletd`：
+
+1. **MCP stdio**（本机单机直连）：通过 `savalet-mcp` 启动轻量 JSON-RPC 适配进程；
+2. **MCP Streamable HTTP**（`POST /mcp`，Bearer Token 鉴权）：多客户端与远端环境共享同一个常驻 `app-server` + `savaletd`，零冷启动；
+3. **轻量 Context API（`POST /api/context/brief`）+ 通用 `skills/savalet-context/SKILL.md`**：适合希望进一步减少 MCP 工具 Schema Token 占用的客户端，单次调用即可拿回带出处与画像的精炼 Markdown 上下文包。
