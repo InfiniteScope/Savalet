@@ -72,7 +72,7 @@ export const MARKDOWN_ANSWER_INSTRUCTION =
   '最终回答请直接输出结构清晰、自然可读的 Markdown 正文：可以使用标题、列表、引用、表格和代码块；严禁把整段回答再包进 {"answer": ...} 这样的 JSON 对象，也不要输出任何 JSON 外层结构或额外字段。关键事实后请用 [ev_xxx] 标注证据编号，且只能引用本轮真实提供的证据。';
 
 export const MAX_PROMPT_EVIDENCE = 8;
-export const MAX_PROMPT_EVIDENCE_CHARS = 2400;
+export const MAX_PROMPT_EVIDENCE_CHARS = 3200;
 export const MAX_AGENT_OBSERVATIONS = 8;
 export const MAX_AGENT_OBSERVATION_CHARS = 1800;
 

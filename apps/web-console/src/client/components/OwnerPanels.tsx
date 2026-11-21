@@ -37,7 +37,11 @@ export interface WorkspaceSectionProps {
   canManage: boolean;
   deploymentMode: AuthMode;
   onPickFolder: () => Promise<FolderPickResult>;
-  onAddWorkspace: (input: WorkspaceAddInput) => Promise<WorkspaceAddResult>;
+  onRequestConfirmWorkspace: (input: {
+    root_path: string;
+    name?: string;
+    allow_owner_write?: boolean;
+  }) => Promise<void>;
   onRemoveWorkspace: (workspaceId: string) => Promise<void>;
   onScanWorkspace: (workspaceId: string) => Promise<void>;
 }
@@ -71,7 +75,7 @@ export function WorkspaceSection({
   canManage,
   deploymentMode,
   onPickFolder,
-  onAddWorkspace,
+  onRequestConfirmWorkspace,
   onRemoveWorkspace,
   onScanWorkspace,
 }: WorkspaceSectionProps) {
@@ -107,10 +111,17 @@ export function WorkspaceSection({
         return;
       }
       setPath(picked.path);
-      if (name.trim().length === 0 && picked.name) setName(picked.name);
-      setAddStatus(`已选择：${picked.path}`);
+      const suggested = name.trim().length > 0 ? name.trim() : picked.name || basename(picked.path);
+      if (name.trim().length === 0 && suggested) setName(suggested);
+      setAddStatus("正在预览所选目录，请确认是否允许 Savalet 开始阅读…");
+      await onRequestConfirmWorkspace({
+        root_path: picked.path,
+        name: suggested,
+        allow_owner_write: allowOwnerWrite,
+      });
+      setAddStatus("");
     } catch (error) {
-      setAddError(messageOf(error, "无法打开本机文件夹选择器，可直接粘贴路径。"));
+      setAddError(messageOf(error, "无法打开本机文件夹选择器或读取所选目录，可直接粘贴路径。"));
     } finally {
       setPicking(false);
     }
@@ -125,25 +136,16 @@ export function WorkspaceSection({
     const displayName = name.trim().length > 0 ? name.trim() : basename(rootPath) || rootPath;
     setAdding(true);
     setAddError("");
-    setAddStatus("正在添加工作区并建立索引…");
+    setAddStatus("正在检查目录并生成确认预览…");
     try {
-      const result = await onAddWorkspace({
+      await onRequestConfirmWorkspace({
         root_path: rootPath,
         name: displayName,
         allow_owner_write: allowOwnerWrite,
       });
-      const scanned = result.scanned_files ?? 0;
-      const changes = result.changes_count ?? 0;
-      setAddStatus(
-        changes > 0
-          ? `已添加并索引 ${scanned} 个文件（${changes} 条变更）。`
-          : `已添加并索引 ${scanned} 个文件。`,
-      );
-      setPath("");
-      setName("");
-      setAllowOwnerWrite(false);
+      setAddStatus("");
     } catch (error) {
-      setAddError(messageOf(error, "添加工作区失败"));
+      setAddError(messageOf(error, "无法检查该目录，请确认路径存在且不是磁盘根或家目录"));
       setAddStatus("");
     } finally {
       setAdding(false);
@@ -271,7 +273,7 @@ export function WorkspaceSection({
                   disabled={adding || path.trim().length === 0}
                 >
                   <PlusIcon />
-                  {adding ? "正在添加并索引…" : "添加并建立索引"}
+                  {adding ? "正在读取目录预览…" : "预览并确认添加"}
                 </button>
               </div>
               {addStatus ? (

@@ -124,6 +124,7 @@ test("all network calls are centralized with same-origin credentials", () => {
     "/health",
     "/api/chat/stream",
     "/api/admin/workspaces",
+    "/api/admin/workspaces/inspect",
     "/api/admin/workspaces/pick-folder",
     "/api/admin/scan",
     "/api/admin/catalog",
@@ -211,7 +212,8 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(catalog, /已索引/);
 
   assert.match(ownerPanels, /选择本机文件夹/);
-  assert.match(ownerPanels, /添加并建立索引/);
+  assert.match(ownerPanels, /预览并确认添加/);
+  assert.match(dialogs, /确认让 Savalet 开始阅读此目录/);
   assert.match(ownerPanels, /手动新增偏好/);
   assert.match(app, /TraceTimeline/);
   assert.match(app, /CatalogPanel/);

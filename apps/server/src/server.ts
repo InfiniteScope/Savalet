@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -262,13 +263,24 @@ async function pickFolderNatively(
   const currentPlatform = platform();
   if (currentPlatform === "win32") {
     const script = [
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
       "Add-Type -AssemblyName System.Windows.Forms;",
+      "$owner = New-Object System.Windows.Forms.Form;",
+      "$owner.TopMost = $true;",
+      "$owner.StartPosition = 'CenterScreen';",
+      "$owner.ShowInTaskbar = $false;",
+      "$owner.Opacity = 0;",
+      "$owner.Width = 1; $owner.Height = 1;",
+      "$owner.Show(); $owner.Activate();",
       "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;",
-      "$dialog.Description = '选择要加入 Savalet 的本地目录';",
+      "$dialog.Description = '选择要让 Savalet 阅读的本机目录';",
+      "$dialog.UseDescriptionForTitle = $true;",
       "$dialog.ShowNewFolderButton = $false;",
-      "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {",
-      "  [Console]::Out.Write($dialog.SelectedPath)",
-      "}",
+      "try {",
+      "  if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {",
+      "    [Console]::Out.Write($dialog.SelectedPath)",
+      "  }",
+      "} finally { $owner.Close(); $owner.Dispose(); }",
     ].join(" ");
     const result = await runProcess(
       "powershell",
@@ -418,6 +430,91 @@ function resolveWorkspaceDirectory(
     return { ok: false, error: "PATH_FORBIDDEN" };
   }
   return { ok: true, path: canonical };
+}
+
+const PREVIEW_IGNORED_DIRS = new Set([
+  ".git",
+  ".hg",
+  ".svn",
+  ".savalet",
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  "node_modules",
+  "target",
+  "dist",
+  "build",
+  ".next",
+  ".nuxt",
+  "__pycache__",
+  ".venv",
+  "venv",
+]);
+
+function isPreviewSensitiveFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === ".env" ||
+    lower.startsWith(".env.") ||
+    lower.endsWith(".pem") ||
+    lower.endsWith(".key") ||
+    lower.endsWith(".p12") ||
+    lower.endsWith(".pfx")
+  );
+}
+
+/**
+ * 确认前只读预览目录结构：不写入数据库、不触发索引或画像编译。
+ * 有界扫描最多 500 个可读文件，供前端确认弹窗展示。
+ */
+function inspectWorkspaceDirectory(dirPath: string): {
+  estimated_files: number;
+  count_capped: boolean;
+  top_entries: string[];
+} {
+  const MAX_FILES = 500;
+  const MAX_DEPTH = 4;
+  let estimatedFiles = 0;
+  let countCapped = false;
+  const topEntries: string[] = [];
+
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: dirPath, depth: 0 }];
+  while (queue.length > 0 && !countCapped) {
+    const current = queue.shift()!;
+    let entries;
+    try {
+      entries = readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (PREVIEW_IGNORED_DIRS.has(entry.name.toLowerCase())) continue;
+        if (current.depth === 0 && topEntries.length < 10) {
+          topEntries.push(`${entry.name}/`);
+        }
+        if (current.depth + 1 < MAX_DEPTH) {
+          queue.push({ dir: join(current.dir, entry.name), depth: current.depth + 1 });
+        }
+      } else if (entry.isFile()) {
+        if (isPreviewSensitiveFile(entry.name)) continue;
+        if (current.depth === 0 && topEntries.length < 10) {
+          topEntries.push(entry.name);
+        }
+        estimatedFiles += 1;
+        if (estimatedFiles >= MAX_FILES) {
+          countCapped = true;
+          break;
+        }
+      }
+    }
+  }
+  return {
+    estimated_files: estimatedFiles,
+    count_capped: countCapped,
+    top_entries: topEntries,
+  };
 }
 
 export type AppRequestHandler = (
@@ -1302,6 +1399,13 @@ export async function createSavaletServer(
         workspace_id: workspace.id,
         persisted,
       });
+      const profileCompiling = Boolean(services.corpus_profile);
+      if (services.corpus_profile) {
+        // 用户确认挂载后异步启动目录画像编译，让目录结构与风格观察立即可用。
+        void services.corpus_profile
+          .getOrCompile(ctx, workspace.id, workspace.visibility)
+          .catch(() => undefined);
+      }
       sendJson(res, 200, {
         workspace: {
           id: workspace.id,
@@ -1312,6 +1416,44 @@ export async function createSavaletServer(
           allow_owner_write: workspace.allow_owner_write,
         },
         scan,
+        profile_compiling: profileCompiling,
+      });
+      return;
+    }
+
+    if (path === "/api/admin/workspaces/inspect") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
+      if (!resolved.ok || !resolved.path) {
+        sendFailure(
+          res,
+          resolved.error === "PATH_FORBIDDEN" ? 403 : 400,
+          resolved.error ?? "INVALID_ARGUMENTS",
+        );
+        return;
+      }
+      const alreadyRegistered = config.workspaces.some(
+        (workspace) => resolve(workspace.path).toLowerCase() === resolve(resolved.path!).toLowerCase(),
+      );
+      const preview = inspectWorkspaceDirectory(resolved.path);
+      sendJson(res, 200, {
+        path: resolved.path,
+        suggested_name: basename(resolved.path) || resolved.path,
+        already_registered: alreadyRegistered,
+        estimated_files: preview.estimated_files,
+        count_capped: preview.count_capped,
+        top_entries: preview.top_entries,
+        will_actions: [
+          "扫描目录内非敏感文本/代码并写入 RAG 知识库索引",
+          "分析目录结构并编译目录画像（corpus_profile）",
+          "允许在后续对话中结合该目录沉淀你的局部用户画像",
+        ],
       });
       return;
     }

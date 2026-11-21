@@ -19,6 +19,7 @@ import {
   fetchHealth,
   fetchProfile,
   fetchWorkspaces,
+  inspectWorkspace,
   loginWithToken,
   logoutSession,
   pickWorkspaceFolder,
@@ -44,14 +45,14 @@ import type {
   TraceStep,
   ViewerRole,
   WorkspaceInfo,
+  WorkspaceInspectPayload,
 } from "./lib/types.ts";
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
 import { CatalogPanel } from "./components/CatalogPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection, WorkspaceSection } from "./components/OwnerPanels.tsx";
-import type { WorkspaceAddInput, WorkspaceAddResult } from "./components/OwnerPanels.tsx";
-import { ApprovalDialog, LoginDialog } from "./components/Dialogs.tsx";
+import { ApprovalDialog, LoginDialog, WorkspaceConfirmDialog } from "./components/Dialogs.tsx";
 import {
   BookIcon,
   CloseIcon,
@@ -199,6 +200,14 @@ export function App() {
 
   const isOwner =
     Boolean(session?.authenticated && session.role === "owner") || (authMode === "legacy" && legacyOwner);
+  const [pendingWorkspace, setPendingWorkspace] = useState<{
+    inspection: WorkspaceInspectPayload;
+    initialName: string;
+    initialAllowWrite: boolean;
+  } | null>(null);
+  const [workspaceConfirmBusy, setWorkspaceConfirmBusy] = useState(false);
+  const [workspaceConfirmError, setWorkspaceConfirmError] = useState("");
+  const [quickPicking, setQuickPicking] = useState(false);
   const ownerView = view === "owner";
   const canLogin =
     authMode === "legacy" || authMode === "offline" || Boolean(session?.can_login_with_token);
@@ -635,8 +644,61 @@ export function App() {
     }
   }, []);
 
-  const handleAddWorkspace = useCallback(
-    async (input: WorkspaceAddInput): Promise<WorkspaceAddResult> => {
+  const handleRequestConfirmWorkspace = useCallback(
+    async (input: {
+      root_path: string;
+      name?: string;
+      allow_owner_write?: boolean;
+    }): Promise<void> => {
+      try {
+        const inspection = await inspectWorkspace(input.root_path);
+        setWorkspaceConfirmError("");
+        setPendingWorkspace({
+          inspection,
+          initialName: input.name?.trim() || inspection.suggested_name,
+          initialAllowWrite: input.allow_owner_write === true,
+        });
+      } catch (error) {
+        throw new Error(describeError(error, "无法读取该本机目录（请确认目录存在且不是磁盘根或家目录）"));
+      }
+    },
+    [],
+  );
+
+  const handleQuickPickLocalFolder = useCallback(async () => {
+    setQuickPicking(true);
+    try {
+      const picked = await pickWorkspaceFolder();
+      if (picked.path.length === 0) {
+        if (!picked.cancelled) {
+          setNotice({
+            text: picked.message || "无法打开系统文件夹选择框，请在右侧「工作区」面板手动粘贴路径。",
+            tone: "info",
+          });
+          setDrawerTab("workspace");
+          setDrawerOpen(true);
+        }
+        return;
+      }
+      await handleRequestConfirmWorkspace({
+        root_path: picked.path,
+        name: picked.name,
+        allow_owner_write: false,
+      });
+    } catch (error) {
+      setNotice({
+        text: describeError(error, "无法预览所选本机目录"),
+        tone: "error",
+      });
+    } finally {
+      setQuickPicking(false);
+    }
+  }, [handleRequestConfirmWorkspace]);
+
+  const handleConfirmAddWorkspace = useCallback(
+    async (input: { root_path: string; name: string; allow_owner_write: boolean }): Promise<void> => {
+      setWorkspaceConfirmBusy(true);
+      setWorkspaceConfirmError("");
       try {
         const result = await addWorkspace({
           path: input.root_path,
@@ -644,17 +706,19 @@ export function App() {
           allow_owner_write: input.allow_owner_write,
         });
         await loadWorkspaces();
+        if (result.workspace_id) {
+          setWorkspaceId(result.workspace_id);
+        }
         setCatalogRefreshToken((token) => token + 1);
+        setPendingWorkspace(null);
         setNotice({
-          text: `工作区「${input.name}」已添加并索引 ${result.scanned_files} 个文件。`,
+          text: `已确认并开始阅读「${input.name}」：已扫描入库 ${result.scanned_files} 个文件，目录画像正在后台编译。`,
           tone: "info",
         });
-        return {
-          scanned_files: result.scanned_files,
-          changes_count: result.changes_count,
-        };
       } catch (error) {
-        throw new Error(describeError(error, "添加工作区失败"));
+        setWorkspaceConfirmError(describeError(error, "添加工作区失败"));
+      } finally {
+        setWorkspaceConfirmBusy(false);
       }
     },
     [loadWorkspaces],
@@ -872,6 +936,19 @@ export function App() {
         </div>
 
         <div className="topbar-actions">
+          {authMode === "local" && isOwner ? (
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => void handleQuickPickLocalFolder()}
+              disabled={quickPicking}
+              title="选择任意本机目录，确认后开始入库知识库与构建画像"
+            >
+              <PlusIcon />
+              {quickPicking ? "正在打开目录…" : "选择本机目录"}
+            </button>
+          ) : null}
+
           <div className="view-switch" role="group" aria-label="视图切换">
             <button
               type="button"
@@ -1220,7 +1297,7 @@ export function App() {
                 canManage={isOwner}
                 deploymentMode={authMode}
                 onPickFolder={handlePickFolder}
-                onAddWorkspace={handleAddWorkspace}
+                onRequestConfirmWorkspace={handleRequestConfirmWorkspace}
                 onRemoveWorkspace={handleRemoveWorkspace}
                 onScanWorkspace={handleScanWorkspace}
               />
@@ -1266,6 +1343,21 @@ export function App() {
         status={approvalStatus}
         onCancel={handleCancelApproval}
         onConfirm={() => void handleConfirmNote()}
+      />
+
+      <WorkspaceConfirmDialog
+        inspection={pendingWorkspace?.inspection ?? null}
+        initialName={pendingWorkspace?.initialName}
+        initialAllowWrite={pendingWorkspace?.initialAllowWrite}
+        busy={workspaceConfirmBusy}
+        error={workspaceConfirmError}
+        onCancel={() => {
+          if (!workspaceConfirmBusy) {
+            setPendingWorkspace(null);
+            setWorkspaceConfirmError("");
+          }
+        }}
+        onConfirm={(input) => void handleConfirmAddWorkspace(input)}
       />
     </div>
   );

@@ -120,9 +120,9 @@ export async function handleLocalRag(
     const startLine = Math.max(1, primary.locator?.start_line ?? 1);
     const requestedEnd =
       typeof primary.locator?.end_line === "number"
-        ? primary.locator.end_line + 40
-        : startLine + 79;
-    const endLine = Math.max(startLine, Math.min(startLine + 119, requestedEnd));
+        ? primary.locator.end_line + 60
+        : startLine + 139;
+    const endLine = Math.max(startLine, Math.min(startLine + 179, requestedEnd));
     try {
       const slice = await traceStep(
         deps,

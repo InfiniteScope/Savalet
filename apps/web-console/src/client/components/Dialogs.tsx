@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import type { PendingApproval } from "../lib/types.ts";
+import type { PendingApproval, WorkspaceInspectPayload } from "../lib/types.ts";
 import { KeyIcon } from "./icons.tsx";
 
 export interface LoginDialogProps {
@@ -161,6 +161,126 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
             {busy ? "正在写入…" : "确认写入"}
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export interface WorkspaceConfirmDialogProps {
+  inspection: WorkspaceInspectPayload | null;
+  initialName?: string;
+  initialAllowWrite?: boolean;
+  busy: boolean;
+  error: string;
+  onCancel: () => void;
+  onConfirm: (input: { root_path: string; name: string; allow_owner_write: boolean }) => void;
+}
+
+export function WorkspaceConfirmDialog({
+  inspection,
+  initialName,
+  initialAllowWrite = false,
+  busy,
+  error,
+  onCancel,
+  onConfirm,
+}: WorkspaceConfirmDialogProps) {
+  const [name, setName] = useState("");
+  const [allowWrite, setAllowWrite] = useState(false);
+
+  useEffect(() => {
+    if (!inspection) return;
+    setName(initialName && initialName.trim().length > 0 ? initialName.trim() : inspection.suggested_name);
+    setAllowWrite(initialAllowWrite);
+  }, [inspection, initialName, initialAllowWrite]);
+
+  if (!inspection) return null;
+
+  const submit = (event: FormEvent): void => {
+    event.preventDefault();
+    if (inspection.already_registered || busy) return;
+    onConfirm({
+      root_path: inspection.path,
+      name: name.trim().length > 0 ? name.trim() : inspection.suggested_name,
+      allow_owner_write: allowWrite,
+    });
+  };
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="ws-confirm-title">
+        <h2 id="ws-confirm-title" className="modal-title">
+          确认让 Savalet 开始阅读此目录？
+        </h2>
+        <p className="modal-text">
+          你选择了以下本机目录。点击确认前，Savalet 不会扫描或入库任何文件；确认后将自动执行知识库索引与画像构建：
+        </p>
+        <dl className="modal-dl">
+          <dt>目录路径</dt>
+          <dd>{inspection.path}</dd>
+          <dt>预计文件</dt>
+          <dd>
+            {inspection.estimated_files}
+            {inspection.count_capped ? "+" : ""} 个非敏感可读文件
+          </dd>
+          <dt>顶层内容</dt>
+          <dd>
+            {inspection.top_entries.length > 0
+              ? inspection.top_entries.join("、")
+              : "（当前目录下暂无可读文件）"}
+          </dd>
+        </dl>
+        {inspection.will_actions.length > 0 ? (
+          <ul className="modal-list">
+            {inspection.will_actions.map((action, index) => (
+              <li key={index}>{action}</li>
+            ))}
+          </ul>
+        ) : null}
+        <form onSubmit={submit}>
+          <label className="field-label" htmlFor="confirm-ws-name">
+            工作区显示名称
+          </label>
+          <input
+            id="confirm-ws-name"
+            className="text-input"
+            type="text"
+            value={name}
+            disabled={busy || inspection.already_registered}
+            onChange={(event) => setName(event.target.value)}
+          />
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={allowWrite}
+              disabled={busy || inspection.already_registered}
+              onChange={(event) => setAllowWrite(event.target.checked)}
+            />
+            允许受控写笔记（每次写盘仍需人工逐次确认）
+          </label>
+          {inspection.already_registered ? (
+            <p className="error-text" role="alert">
+              该目录已在工作区列表中，无需重复添加。
+            </p>
+          ) : null}
+          {error ? (
+            <p className="error-text" role="alert">
+              {error}
+            </p>
+          ) : null}
+          <div className="modal-actions">
+            <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
+              取消（暂不读取）
+            </button>
+            <button
+              type="submit"
+              className="primary-btn"
+              disabled={busy || inspection.already_registered}
+            >
+              {busy ? "正在扫描入库与编译画像…" : "确认，开始阅读并入库"}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

@@ -25,6 +25,7 @@ import type {
   TraceStep,
   TraceStepStatus,
   WorkspaceInfo,
+  WorkspaceInspectPayload,
 } from "./types.ts";
 
 export class ApiError extends Error {
@@ -194,6 +195,27 @@ function normalizeWorkspace(value: unknown): WorkspaceInfo | null {
     ...(textOf(record.root_path ?? record.path)
       ? { root_path: textOf(record.root_path ?? record.path) }
       : {}),
+  };
+}
+
+/** 确认前只读检查本机目录：返回文件概览但不入库、不建索引。 */
+export async function inspectWorkspace(path: string): Promise<WorkspaceInspectPayload> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces/inspect", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+  return {
+    path: textOf(payload.path) || path,
+    suggested_name: textOf(payload.suggested_name) || path,
+    already_registered: payload.already_registered === true,
+    estimated_files: numberOf(payload.estimated_files) ?? 0,
+    count_capped: payload.count_capped === true,
+    top_entries: Array.isArray(payload.top_entries)
+      ? payload.top_entries.filter((item): item is string => typeof item === "string")
+      : [],
+    will_actions: Array.isArray(payload.will_actions)
+      ? payload.will_actions.filter((item): item is string => typeof item === "string")
+      : [],
   };
 }
 

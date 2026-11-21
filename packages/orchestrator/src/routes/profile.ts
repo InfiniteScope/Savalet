@@ -52,39 +52,54 @@ export async function resolveCorpusProfile(
   }
 
   if (deps.corpusProfileService) {
-    const scope = resolveWorkspaceScope(ctx) ?? effectiveVisibleScopes(ctx)[0] ?? "";
-    if (scope.length === 0) return null;
+    const visibleScopes = effectiveVisibleScopes(ctx);
+    if (visibleScopes.length === 0) return null;
     let workspaceId =
       typeof ctx.location?.workspace_id === "string" ? ctx.location.workspace_id : "";
-    if (workspaceId.length === 0) {
-      try {
-        const listed = await traceStep(
-          deps,
-          {
-            tool_name: "ipc.listCatalog",
-            label: "列出知识库清单",
-            summary: `作用域：${scope}`,
-            result_summary: (value) =>
-              `共 ${typeof value.total === "number" ? value.total : 0} 个文件`,
-            preview: (value) =>
-              (Array.isArray(value.files) ? value.files : [])
-                .slice(0, 3)
-                .map((file) => file.rel_path)
-                .join("\n"),
-          },
-          () =>
-            deps.ipc.listCatalog({
-              visible_scopes: [scope],
-              limit: 1,
-              offset: 0,
-            }),
-        );
-        workspaceId = listed.files?.[0]?.workspace_id ?? "";
-      } catch {
-        workspaceId = "";
+    let scope = resolveWorkspaceScope(ctx) ?? visibleScopes[0] ?? "";
+
+    // 以编目中工作区文件的真实 visibility 为准（避免 ws_blog_public 被误猜成 ws:blog_public，
+    // 以及避免动态注册工作区 ws_<slug>_<hash4> 与 ws:<slug> 名称不完全一致时查出 0 文件）。
+    try {
+      const listed = await traceStep(
+        deps,
+        {
+          tool_name: "ipc.listCatalog",
+          label: "列出知识库清单",
+          summary: workspaceId.length > 0 ? `工作区：${workspaceId}` : `作用域：${scope}`,
+          result_summary: (value) =>
+            `共 ${typeof value.total === "number" ? value.total : 0} 个文件`,
+          preview: (value) =>
+            (Array.isArray(value.files) ? value.files : [])
+              .slice(0, 3)
+              .map((file) => file.rel_path)
+              .join("\n"),
+        },
+        () =>
+          deps.ipc.listCatalog({
+            visible_scopes: visibleScopes,
+            ...(workspaceId.length > 0 ? { workspace_id: workspaceId } : {}),
+            limit: 1,
+            offset: 0,
+          }),
+      );
+      const firstFile = listed.files?.[0];
+      if (firstFile) {
+        if (workspaceId.length === 0 && typeof firstFile.workspace_id === "string") {
+          workspaceId = firstFile.workspace_id;
+        }
+        if (
+          typeof firstFile.visibility === "string" &&
+          visibleScopes.includes(firstFile.visibility)
+        ) {
+          scope = firstFile.visibility;
+        }
       }
+    } catch {
+      // 清单不可用时沿用既有 workspaceId 与推断作用域。
     }
-    if (workspaceId.length === 0) return null;
+
+    if (workspaceId.length === 0 || scope.length === 0) return null;
     return await traceStep(
       deps,
       {
@@ -141,7 +156,7 @@ export async function handleCorpusProfile(
     ...styleObservations.flatMap((observation) =>
       Array.isArray(observation.evidence_doc_ids) ? observation.evidence_doc_ids : [],
     ),
-  ]).slice(0, 4);
+  ]).slice(0, 8);
 
   const collected = new Map<string, Evidence>();
   for (const docId of representativeDocIds) {
@@ -151,8 +166,8 @@ export async function handleCorpusProfile(
         {
           tool_name: "ipc.sliceDocument",
           label: "精读原文切片",
-          summary: `${docId} L1-80`,
-          result_summary: (value) => `读取 80 行${value.truncated ? "（已截断）" : ""}`,
+          summary: `${docId} L1-180`,
+          result_summary: (value) => `读取至多 180 行${value.truncated ? "（已截断）" : ""}`,
           preview: (value) => value.evidence?.text ?? "",
         },
         () =>
@@ -160,7 +175,7 @@ export async function handleCorpusProfile(
             visible_scopes: scopes,
             doc_id: docId,
             start_line: 1,
-            end_line: 80,
+            end_line: 180,
           }),
       );
       if (

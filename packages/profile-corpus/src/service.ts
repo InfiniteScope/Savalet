@@ -24,16 +24,16 @@ import type {
 export const DEFAULT_CORPUS_PROFILE_DATA_DIR = join(".savalet", "data", "profile-corpus");
 
 const CACHE_SCHEMA_VERSION = "savalet.corpus_profile_cache.v1";
-const MAX_SAMPLE_DOCS = 5;
-const MAX_SAMPLE_LINES = 80;
-const MAX_FILE_LIST_FOR_PROMPT = 40;
-const MAX_PROMPT_EVIDENCE_CHARS = 1800;
+const MAX_SAMPLE_DOCS = 12;
+const MAX_SAMPLE_LINES = 200;
+const MAX_FILE_LIST_FOR_PROMPT = 60;
+const MAX_PROMPT_EVIDENCE_CHARS = 3200;
 const PROFILE_BUDGET = {
   model_tier: "main" as const,
   max_steps: 1,
-  max_input_tokens: 16000,
-  max_output_tokens: 1600,
-  timeout_ms: 20000,
+  max_input_tokens: 32000,
+  max_output_tokens: 4096,
+  timeout_ms: 60000,
 };
 
 export class CorpusProfileError extends Error {
@@ -188,12 +188,21 @@ async function listAllFiles(
   return files;
 }
 
+function isSecondaryMetaFile(relPath: string): boolean {
+  const base = relPath.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+  return base === "readme.md" || base === "license" || base === "license.md" || base === ".gitignore";
+}
+
 function representativeFiles(files: readonly FileRecord[]): FileRecord[] {
   return [...files]
     .sort((a, b) => {
       const indexedA = a.index_state === "indexed" ? 1 : 0;
       const indexedB = b.index_state === "indexed" ? 1 : 0;
       if (indexedA !== indexedB) return indexedB - indexedA;
+      // 优先抽样实质文章/代码/笔记，避免 README 挤占主要代表篇目。
+      const metaA = isSecondaryMetaFile(a.rel_path) ? 1 : 0;
+      const metaB = isSecondaryMetaFile(b.rel_path) ? 1 : 0;
+      if (metaA !== metaB) return metaA - metaB;
       const timeA = a.source_updated_at ? Date.parse(a.source_updated_at) : 0;
       const timeB = b.source_updated_at ? Date.parse(b.source_updated_at) : 0;
       return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
@@ -396,8 +405,9 @@ async function compileWithModel(
 
   const envelope: PromptEnvelope = {
     stable_prefix: [
-      "你是 Savalet（知侍）的目录画像编译器，只输出一个 JSON 对象，不要输出解释或 Markdown 围栏。",
+      "你是 Savalet（知侍）的目录画像编译器，只输出一个合法 JSON 对象，不要输出解释或 Markdown 围栏。",
       "画像只用于导航与归纳，不能编造文件、原文或证据；只能引用给定 doc_id。",
+      "请结合全部抽样原文总结主要主题（themes）与写作/工程风格观察（style_observations，有文章或代码抽样时至少提炼 2-5 条具体风格观察并标注对应 doc_id），并在 representative_doc_ids 中优先列出最具代表性的实质正文/代码文档。",
       '输出结构：{"summary":"...","themes":[{"name":"...","evidence_doc_ids":["d_..."],"confidence":0.9}],"style_observations":[{"claim":"...","evidence_doc_ids":["d_..."]}],"representative_doc_ids":["d_..."]}',
     ],
     dynamic_suffix: [

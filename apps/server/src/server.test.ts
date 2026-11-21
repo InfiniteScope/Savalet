@@ -123,7 +123,14 @@ async function startServer(
     ...(options.folderPicker ? { folder_picker: options.folderPicker } : {}),
     config_path: options.configPath ?? null,
   });
-  await server.listen(0, "127.0.0.1");
+  // Windows 随机端口偶发分配到 Fetch/Undici 禁用的安全保留端口（如 6000、6665-6669），
+  // 遇到时关闭并重试一次，避免测试环境偶发 bad port。
+  const FETCH_BAD_PORTS = new Set([6000, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const addr = await server.listen(0, "127.0.0.1");
+    if (!FETCH_BAD_PORTS.has(addr.port)) break;
+    await server.close();
+  }
   const base = server.url ?? "";
   t.after(async () => {
     await server.close();
@@ -1423,6 +1430,14 @@ test("server mode forbids local workspace mutation and folder picking", async (t
   const pick = await postJson(base, "/api/admin/workspaces/pick-folder", {}, headers);
   assert.equal(pick.status, 403);
 
+  const inspect = await postJson(
+    base,
+    "/api/admin/workspaces/inspect",
+    { path: notesRoot },
+    headers,
+  );
+  assert.equal(inspect.status, 403);
+
   const remove = await postJson(
     base,
     "/api/admin/workspaces/remove",
@@ -1430,4 +1445,37 @@ test("server mode forbids local workspace mutation and folder picking", async (t
     headers,
   );
   assert.equal(remove.status, 403);
+});
+
+test("local workspace inspect previews directory files without registering or indexing", async (t) => {
+  const { writeFileSync } = await import("node:fs");
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-inspect-notes-"));
+  const previewDir = mkdtempSync(join(tmpdir(), "savalet-inspect-target-"));
+  writeFileSync(join(previewDir, "guide.md"), "# Guide\n", "utf8");
+  writeFileSync(join(previewDir, ".env"), "SECRET=1\n", "utf8");
+  t.after(() => {
+    rmSync(previewDir, { recursive: true, force: true });
+  });
+  let registered = 0;
+  const ipc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
+  ipc.registerWorkspace = async (params) => {
+    registered += 1;
+    return { workspace_id: params.workspace_id, scanned_files: 0, changes_count: 0 };
+  };
+  const { base } = await startServer(t, { notesRoot, ipc });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  const res = await postJson(base, "/api/admin/workspaces/inspect", { path: previewDir }, headers);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as {
+    estimated_files: number;
+    top_entries: string[];
+    already_registered: boolean;
+    will_actions: string[];
+  };
+  assert.equal(body.estimated_files, 1);
+  assert.deepEqual(body.top_entries, ["guide.md"]);
+  assert.equal(body.already_registered, false);
+  assert.ok(body.will_actions.length >= 2);
+  assert.equal(registered, 0);
 });

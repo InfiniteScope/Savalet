@@ -200,3 +200,13 @@ export interface ProfileExportPayload {
   markdown_snippet?: string;
   [key: string]: unknown;
 }
+
+export interface WorkspaceInspectPayload {
+  path: string;
+  suggested_name: string;
+  already_registered: boolean;
+  estimated_files: number;
+  count_capped: boolean;
+  top_entries: string[];
+  will_actions: string[];
+}
