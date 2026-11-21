@@ -264,12 +264,50 @@ export interface EvidenceSummary {
   score?: number;
 }
 
+export interface TraceStep {
+  call_id: string;
+  tool_name: string;
+  label: string;
+  summary: string;
+  status: "running" | "success" | "denied" | "failed" | "pending_approval";
+  duration_ms?: number;
+  result_summary?: string;
+  preview?: string;
+}
+
+export type ExecutionTraceEvent =
+  | { type: "route"; route: RouteKind; reason: string; model_tier: ModelTier }
+  | { type: "thinking_delta"; text: string }
+  | { type: "thinking_done"; text: string; duration_ms: number }
+  | {
+      type: "tool_start";
+      call_id: string;
+      tool_name: string;
+      label: string;
+      summary: string;
+    }
+  | {
+      type: "tool_end";
+      call_id: string;
+      tool_name: string;
+      label: string;
+      status: "success" | "denied" | "failed" | "pending_approval";
+      duration_ms: number;
+      result_summary: string;
+      preview?: string;
+    }
+  | { type: "text_delta"; text: string };
+
 export interface Answer {
   text: string;
   route: RouteKind;
   evidence_ids: string[];
   /** 可选：经终审校验且脱敏后的证据摘要，供 WebUI 悬停预览与证据抽屉使用。 */
   evidences?: EvidenceSummary[];
+  /** 可选：模型思考过程（如 DeepSeek reasoning_content），脱敏后供前端折叠展示。 */
+  reasoning?: string;
+  /** 可选：本次回答执行的检索/工具步骤轨迹，供前端时间线展示。 */
+  trace?: TraceStep[];
   content_version: string;
   warnings: string[];
   usage: AnswerUsage;
@@ -382,9 +420,34 @@ export interface SecurityCheckPathResult {
   reason_code: PolicyReasonCode;
 }
 
+export interface WorkspaceRegisterParams {
+  workspace_id: string;
+  root_path: string;
+  visibility: string;
+  default_depth: ProcessingDepth;
+  allow_owner_write: boolean;
+}
+
+export interface WorkspaceRegisterResult {
+  workspace_id: string;
+  scanned_files: number;
+  changes_count: number;
+}
+
+export interface WorkspaceUnregisterParams {
+  workspace_id: string;
+}
+
+export interface WorkspaceUnregisterResult {
+  workspace_id: string;
+  removed_files: number;
+}
+
 export interface SavaletdClient {
   health(): Promise<HealthResult>;
   scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult>;
+  registerWorkspace?(params: WorkspaceRegisterParams): Promise<WorkspaceRegisterResult>;
+  unregisterWorkspace?(params: WorkspaceUnregisterParams): Promise<WorkspaceUnregisterResult>;
   listCatalog(params: CatalogListParams): Promise<CatalogListResult>;
   recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;
   searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;

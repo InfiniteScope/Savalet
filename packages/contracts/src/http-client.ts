@@ -14,8 +14,12 @@ import type {
   SavaletdClient,
   SecurityCheckPathParams,
   SecurityCheckPathResult,
+  WorkspaceRegisterParams,
+  WorkspaceRegisterResult,
   WorkspaceScanParams,
   WorkspaceScanResult,
+  WorkspaceUnregisterParams,
+  WorkspaceUnregisterResult,
 } from "./types.ts";
 
 /**
@@ -422,6 +426,16 @@ export function createHttpSavaletdClient(
         return { allowed: false, reason_code: "PATH_FORBIDDEN" };
       }
       return request<SecurityCheckPathResult>("security.check_path", params);
+    },
+
+    async registerWorkspace(params: WorkspaceRegisterParams): Promise<WorkspaceRegisterResult> {
+      return request<WorkspaceRegisterResult>("workspace.register", params);
+    },
+
+    async unregisterWorkspace(
+      params: WorkspaceUnregisterParams,
+    ): Promise<WorkspaceUnregisterResult> {
+      return request<WorkspaceUnregisterResult>("workspace.unregister", params);
     },
   };
 }

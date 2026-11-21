@@ -258,6 +258,159 @@ test("openai-compatible adapter times out even if fetch ignores abort", async ()
   );
 });
 
+test("openai-compatible adapter parses reasoning_content without requiring visible text", async () => {
+  const fakeFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: null,
+              reasoning_content: "先分析证据，再判断是否需要工具。",
+            },
+          },
+        ],
+        usage: { prompt_tokens: 12, completion_tokens: 8 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  const gateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    fastModel: "fast-model",
+    mainModel: "main-model",
+    fetch_impl: fakeFetch,
+  });
+
+  const response = await gateway.generate(ENVELOPE, budget());
+  assert.equal(response.text, "");
+  assert.equal(response.reasoning, "先分析证据，再判断是否需要工具。");
+
+  const aliasFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [{ message: { content: "正文", reasoning: "兼容字段思考" } }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  const aliasGateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    fastModel: "fast-model",
+    mainModel: "main-model",
+    fetch_impl: aliasFetch,
+  });
+  const aliasResponse = await aliasGateway.generate(ENVELOPE, budget());
+  assert.equal(aliasResponse.reasoning, "兼容字段思考");
+  assert.equal(aliasResponse.text, "正文");
+});
+
+test("openai-compatible adapter streams SSE reasoning, text, tool calls and usage", async () => {
+  const captured: { body?: Record<string, unknown> } = {};
+  const frames = [
+    'data: {"choices":[{"delta":{"reasoning_content":"先想"}}]}\n\n',
+    'data: {"choices":[{"delta":{"reasoning":"一想"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"# 标题"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"\\n\\n正文"}}]}\n\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"knowledge.search","arguments":"{\\"query\\""}}]}}]}\n\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":\\"tarjan\\"}"}}]}}]}\n\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n',
+    "data: [DONE]\n\n",
+  ];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    captured.body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of frames) controller.enqueue(encoder.encode(frame));
+        controller.close();
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    });
+  };
+  const gateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    fastModel: "fast-model",
+    mainModel: "main-model",
+    fetch_impl: fakeFetch,
+  });
+
+  const deltas: Array<{ kind: string; delta: string }> = [];
+  const response = await gateway.generate(ENVELOPE, budget(), {
+    onDelta: (chunk) => deltas.push(chunk),
+  });
+
+  assert.equal(captured.body?.stream, true);
+  assert.deepEqual(captured.body?.stream_options, { include_usage: true });
+  assert.equal(response.reasoning, "先想一想");
+  assert.equal(response.text, "# 标题\n\n正文");
+  assert.deepEqual(response.tool_calls, [
+    {
+      call_id: "call_1",
+      tool_name: "knowledge.search",
+      arguments: { query: "tarjan" },
+    },
+  ]);
+  assert.equal(response.usage.input_tokens, 10);
+  assert.equal(response.usage.output_tokens, 5);
+  assert.deepEqual(
+    deltas.filter((chunk) => chunk.kind === "reasoning").map((chunk) => chunk.delta),
+    ["先想", "一想"],
+  );
+  assert.equal(
+    deltas.filter((chunk) => chunk.kind === "text").map((chunk) => chunk.delta).join(""),
+    "# 标题\n\n正文",
+  );
+});
+
+test("onDelta still works when upstream ignores stream and returns JSON", async () => {
+  const captured: { body?: Record<string, unknown> } = {};
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    captured.body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: "普通 JSON 回答", reasoning_content: "普通 JSON 思考" } }],
+        usage: { prompt_tokens: 10, completion_tokens: 6 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const gateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    fastModel: "fast-model",
+    mainModel: "main-model",
+    fetch_impl: fakeFetch,
+  });
+
+  const deltas: Array<{ kind: string; delta: string }> = [];
+  const response = await gateway.generate(ENVELOPE, budget(), {
+    onDelta: (chunk) => deltas.push(chunk),
+  });
+  assert.equal(captured.body?.stream, true);
+  assert.equal(response.text, "普通 JSON 回答");
+  assert.equal(response.reasoning, "普通 JSON 思考");
+  assert.deepEqual(deltas, [
+    { kind: "reasoning", delta: "普通 JSON 思考" },
+    { kind: "text", delta: "普通 JSON 回答" },
+  ]);
+});
+
+test("mock gateway supports reasoning and onDelta hooks", async () => {
+  const gateway = new MockLlmGateway({
+    replies: [{ text: "Mock 正文", reasoning: "Mock 思考" }],
+  });
+  const deltas: Array<{ kind: string; delta: string }> = [];
+  const response = await gateway.generate(ENVELOPE, budget(), {
+    onDelta: (chunk) => deltas.push(chunk),
+  });
+  assert.equal(response.reasoning, "Mock 思考");
+  assert.deepEqual(deltas, [
+    { kind: "reasoning", delta: "Mock 思考" },
+    { kind: "text", delta: "Mock 正文" },
+  ]);
+});
+
 test("usage meter aggregates model calls, tokens and highest tier", () => {
   const meter = new UsageMeter();
   meter.record({

@@ -300,29 +300,29 @@ const ROUTE_BUDGETS: Record<RouteKind, ExecutionBudget> = {
     model_tier: "fast",
     max_steps: 1,
     max_input_tokens: 12000,
-    max_output_tokens: 1500,
-    timeout_ms: 15000,
+    max_output_tokens: 4096,
+    timeout_ms: 45000,
   },
   CORPUS_PROFILE: {
     model_tier: "main",
     max_steps: 2,
     max_input_tokens: 16000,
-    max_output_tokens: 2000,
-    timeout_ms: 20000,
+    max_output_tokens: 6144,
+    timeout_ms: 60000,
   },
   WEB_SEARCH: {
     model_tier: "fast",
     max_steps: 2,
     max_input_tokens: 12000,
-    max_output_tokens: 1500,
-    timeout_ms: 15000,
+    max_output_tokens: 4096,
+    timeout_ms: 45000,
   },
   AGENT_LOOP: {
     model_tier: "main",
     max_steps: 4,
     max_input_tokens: 20000,
-    max_output_tokens: 2500,
-    timeout_ms: 30000,
+    max_output_tokens: 8192,
+    timeout_ms: 90000,
   },
 };
 
@@ -390,8 +390,8 @@ export const ROUTE_CLASSIFIER_BUDGET: ExecutionBudget = {
   model_tier: "fast",
   max_steps: 0,
   max_input_tokens: 2000,
-  max_output_tokens: 32,
-  timeout_ms: 3000,
+  max_output_tokens: 256,
+  timeout_ms: 15000,
 };
 
 const CLASSIFIER_STABLE_PREFIX = [

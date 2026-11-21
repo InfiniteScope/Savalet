@@ -131,7 +131,87 @@ export interface ParsedModelAnswer {
   evidence_ids: string[];
 }
 
-/** 兼容纯 JSON、```json 围栏以及普通文本 + [ev_x] 引用三种模型输出。 */
+function decodeJsonStringLiteral(raw: string): string {
+  let output = "";
+  for (let index = 0; index < raw.length; index += 1) {
+    const character = raw[index] as string;
+    if (character !== "\\") {
+      output += character;
+      continue;
+    }
+    index += 1;
+    const next = raw[index];
+    if (next === undefined) break;
+    switch (next) {
+      case "n":
+        output += "\n";
+        break;
+      case "r":
+        output += "\r";
+        break;
+      case "t":
+        output += "\t";
+        break;
+      case "b":
+        output += "\b";
+        break;
+      case "f":
+        output += "\f";
+        break;
+      case '"':
+        output += '"';
+        break;
+      case "\\":
+        output += "\\";
+        break;
+      case "/":
+        output += "/";
+        break;
+      case "u": {
+        const hex = raw.slice(index + 1, index + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          output += String.fromCharCode(Number.parseInt(hex, 16));
+          index += 4;
+        }
+        break;
+      }
+      default:
+        output += next;
+        break;
+    }
+  }
+  return output;
+}
+
+/**
+ * 截断 JSON 容错：模型因输出上限被截断时，安全提取 `"answer"` / `"text"` 字符串字面量，
+ * 绝不把裸 `{"answer": "..."` 原样展示给用户。
+ */
+function recoverTruncatedAnswer(text: string): string | null {
+  const prefix = /^\s*\{\s*"(?:answer|text)"\s*:\s*"/.exec(text);
+  if (!prefix) return null;
+
+  let raw = "";
+  const start = prefix[0].length;
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index] as string;
+    if (character === "\\") {
+      raw += character;
+      if (index + 1 < text.length) {
+        raw += text[index + 1] as string;
+        index += 1;
+      }
+      continue;
+    }
+    if (character === '"') break;
+    raw += character;
+  }
+
+  const recovered = decodeJsonStringLiteral(raw);
+  return recovered.trim().length > 0 ? recovered : null;
+}
+
+/** 兼容纯 JSON、```json 围栏、截断 JSON 恢复以及普通文本 + [ev_x] 引用。 */
 export function parseModelAnswer(
   raw: string,
   fallbackEvidenceIds: readonly string[] = [],
@@ -173,8 +253,17 @@ export function parseModelAnswer(
         }
       }
     } catch {
-      // 不是合法 JSON，回退为普通文本解析。
+      // 不是合法 JSON，先尝试截断恢复，再回退为普通文本解析。
     }
+  }
+
+  const recovered = recoverTruncatedAnswer(unfenced);
+  if (recovered !== null) {
+    const inlineIds = extractEvidenceIds(recovered);
+    return {
+      text: recovered,
+      evidence_ids: inlineIds.length > 0 ? inlineIds : fallbackEvidenceIds.slice(0, 3),
+    };
   }
 
   const inlineIds = extractEvidenceIds(unfenced);

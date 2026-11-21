@@ -305,6 +305,35 @@ test("implicit extraction forces draft and keeps source session; heuristic fallb
   });
 });
 
+test("implicit extraction uses a reasoning-model friendly output budget", async () => {
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          entries: [
+            {
+              category: "communication",
+              key: "answer_structure",
+              value: "先给结论再展开",
+              confidence: 0.7,
+              excerpt: "以后回答先给结论",
+            },
+          ],
+        }),
+      },
+    ],
+  });
+  await withService(
+    async (service) => {
+      await service.extractImplicitDrafts(ownerCtx(), "以后回答先给结论再展开。");
+      assert.equal(llm.callCount, 1);
+      assert.equal(llm.calls[0]?.budget.max_output_tokens, 2500);
+      assert.equal(llm.calls[0]?.budget.timeout_ms, 45000);
+    },
+    { llm },
+  );
+});
+
 test("implicit extraction never returns an already active explicit entry", async () => {
   const llm = new MockLlmGateway({
     replies: [

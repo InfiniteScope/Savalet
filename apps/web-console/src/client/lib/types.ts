@@ -50,11 +50,29 @@ export interface EvidenceSummary {
   score?: number;
 }
 
+export type TraceStepStatus = "running" | "success" | "denied" | "failed" | "pending_approval";
+
+/** 与 `@savalet/contracts` 中 `TraceStep` 对齐的助手执行轨迹步骤。 */
+export interface TraceStep {
+  call_id: string;
+  tool_name: string;
+  label: string;
+  summary: string;
+  status: TraceStepStatus;
+  duration_ms?: number;
+  result_summary?: string;
+  preview?: string;
+}
+
 export interface AnswerPayload {
   text?: string;
   route?: string;
   evidence_ids?: string[];
   evidences?: EvidenceSummary[];
+  /** 模型思考过程（脱敏后），供前端折叠展示。 */
+  reasoning?: string;
+  /** 本次回答的检索/工具步骤轨迹。 */
+  trace?: TraceStep[];
   warnings?: string[];
   usage?: AnswerUsage;
 }
@@ -70,6 +88,18 @@ export interface ChatMessage {
   evidences: EvidenceSummary[];
   warnings: string[];
   error?: string;
+  /** 流式思考内容；与最终 `answer.reasoning` 合并展示。 */
+  thinking?: string;
+  /** 思考开始时间戳（毫秒），用于实时计时。 */
+  thinkingStartedAt?: number | null;
+  /** 服务端报告的思考耗时。 */
+  thinkingDurationMs?: number | null;
+  /** 工具调用时间线。 */
+  trace?: TraceStep[];
+  /** 路由原因，展示在角标 tooltip 中。 */
+  routeReason?: string;
+  /** 本次回答使用的模型档位。 */
+  modelTier?: string;
 }
 
 export interface WorkspaceInfo {
@@ -78,6 +108,53 @@ export interface WorkspaceInfo {
   visibility: string;
   default_depth?: string;
   allow_owner_write?: boolean;
+  root_path?: string;
+  path?: string;
+}
+
+export type IndexState = "pending" | "indexed" | "skipped" | "failed" | "deleted";
+
+/** 本机文件夹选择器结果：可能被取消，或当前桌面环境不支持原生对话框。 */
+export interface FolderPickResult {
+  path: string;
+  name: string;
+  cancelled: boolean;
+  unavailable: boolean;
+  message: string;
+}
+
+/** 知识库文件清单条目（`GET /api/admin/catalog`）。 */
+export interface CatalogFile {
+  file_id?: string;
+  doc_id: string;
+  workspace_id: string;
+  rel_path: string;
+  mime?: string;
+  size_bytes?: number;
+  processing_depth?: string;
+  visibility?: string;
+  index_state: IndexState | string;
+  source_updated_at?: string | null;
+  indexed_at?: string | null;
+  error_message?: string | null;
+}
+
+export interface CatalogResult {
+  files: CatalogFile[];
+  total: number;
+}
+
+/** 文档切片响应（`GET /api/admin/document`）。 */
+export interface DocumentSlice {
+  doc_id: string;
+  text: string;
+  start_line: number;
+  end_line: number;
+  next_cursor?: string;
+  truncated?: boolean;
+  title?: string;
+  rel_path?: string;
+  workspace_id?: string;
 }
 
 export interface ProfileEntry {
@@ -92,6 +169,14 @@ export interface ProfileEntry {
   evidence?: { source_session_id?: string; excerpt?: string };
   created_at?: string;
   updated_at?: string;
+}
+
+/** 主人手动新增的显式偏好（前端表单输入）。 */
+export interface ManualProfileInput {
+  scope: string;
+  category: string;
+  key: string;
+  value: string;
 }
 
 export interface PendingApproval {

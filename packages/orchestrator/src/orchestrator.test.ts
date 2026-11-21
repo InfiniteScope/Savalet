@@ -735,6 +735,89 @@ test("model answer parser accepts JSON fences and plain citations", () => {
   assert.equal(buildSearchQuery("总结 Tarjan 算法"), "Tarjan 算法");
 });
 
+test("parseModelAnswer recovers truncated JSON instead of leaking raw braces", () => {
+  const truncated = parseModelAnswer(
+    '{"answer":"第一行\\n第二行 \\"引用\\" 与制表\\t[ev_pub]',
+    ["ev_pub"],
+  );
+  assert.equal(truncated.text, '第一行\n第二行 "引用" 与制表\t[ev_pub]');
+  assert.deepEqual(truncated.evidence_ids, ["ev_pub"]);
+
+  const fencedTruncated = parseModelAnswer(
+    '```json\n{"answer":"截断的回答 [ev_2]',
+    ["ev_1"],
+  );
+  assert.equal(fencedTruncated.text, "截断的回答 [ev_2]");
+  assert.deepEqual(fencedTruncated.evidence_ids, ["ev_2"]);
+
+  const markdown = parseModelAnswer("## 标题\n\n自然 Markdown 正文", ["ev_1"]);
+  assert.equal(markdown.text, "## 标题\n\n自然 Markdown 正文");
+  assert.deepEqual(markdown.evidence_ids, ["ev_1"]);
+});
+
+test("LOCAL_RAG uses Markdown instruction and emits reasoning plus tool trace", async () => {
+  const events: Array<Record<string, unknown>> = [];
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        reasoning: "先检索 Tarjan 证据，再给出结论。",
+        text: "## 结论\n\nTarjan 使用 dfn 与 low 数组 [ev_pub]。",
+      },
+    ],
+  });
+
+  const answer = await handleRequest(guestCtx("这篇文章讲了什么？"), {
+    ipc: withFixedSearch(makeDataset()),
+    llm,
+    onTrace: (event) => events.push(event as unknown as Record<string, unknown>),
+  });
+
+  const prompt = llm.calls[0]?.envelope.stable_prefix.join("\n") ?? "";
+  assert.match(prompt, /Markdown/);
+  assert.match(prompt, /严禁/);
+  assert.doesNotMatch(prompt, /"evidence_ids"/);
+
+  assert.equal(answer.route, "LOCAL_RAG");
+  assert.match(answer.text, /^## 结论/);
+  assert.equal(answer.reasoning, "先检索 Tarjan 证据，再给出结论。");
+
+  assert.equal(events[0]?.type, "route");
+  assert.equal(events[0]?.route, "LOCAL_RAG");
+  assert.ok(events.some((event) => event.type === "thinking_delta"));
+  assert.ok(events.some((event) => event.type === "thinking_done"));
+  assert.ok(events.some((event) => event.type === "text_delta"));
+  assert.ok(
+    events.some(
+      (event) =>
+        event.type === "tool_start" &&
+        event.tool_name === "ipc.searchIndex" &&
+        event.label === "检索知识库",
+    ),
+  );
+  assert.ok(
+    events.some(
+      (event) =>
+        event.type === "tool_end" &&
+        event.tool_name === "ipc.searchIndex" &&
+        event.status === "success" &&
+        /命中 \d+ 条/.test(String(event.result_summary)),
+    ),
+  );
+  assert.ok(
+    events.some(
+      (event) => event.type === "tool_end" && event.tool_name === "ipc.sliceDocument",
+    ),
+  );
+
+  assert.ok(Array.isArray(answer.trace));
+  const searchStep = answer.trace?.find((step) => step.tool_name === "ipc.searchIndex");
+  assert.equal(searchStep?.status, "success");
+  assert.equal(typeof searchStep?.duration_ms, "number");
+  assert.match(searchStep?.result_summary ?? "", /命中 \d+ 条/);
+  assert.ok((searchStep?.preview?.length ?? 0) <= 240);
+  assert.ok(answer.trace?.every((step) => step.status !== "running"));
+});
+
 function makeProfileEntry(overrides: Partial<UserProfileEntry> = {}): UserProfileEntry {
   return {
     entry_id: "up_test",

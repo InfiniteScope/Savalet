@@ -12,12 +12,18 @@ import type {
   AnswerPayload,
   AuthMode,
   AuthSessionState,
+  CatalogFile,
+  CatalogResult,
   ChatStreamDone,
   ChatStreamStart,
+  DocumentSlice,
+  FolderPickResult,
   HealthPayload,
   PendingApproval,
   ProfileEntry,
   ProfileExportPayload,
+  TraceStep,
+  TraceStepStatus,
   WorkspaceInfo,
 } from "./types.ts";
 
@@ -130,6 +136,229 @@ export async function scanWorkspace(workspaceId?: string): Promise<ScanResult> {
   });
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function textOf(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function numberOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** 本机主人：请求服务端弹出原生文件夹选择器，返回绝对路径或取消原因。 */
+export async function pickWorkspaceFolder(): Promise<FolderPickResult> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces/pick-folder", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  const path = textOf(payload.path ?? payload.directory ?? payload.root_path);
+  const fallbackName = path.split(/[\\/]/).filter((segment) => segment.length > 0).pop() ?? "";
+  return {
+    path,
+    name: textOf(payload.name) || fallbackName,
+    cancelled: payload.cancelled === true,
+    unavailable: payload.unavailable === true,
+    message: textOf(payload.message),
+  };
+}
+
+export interface AddWorkspaceInput {
+  path: string;
+  name?: string;
+  allow_owner_write?: boolean;
+}
+
+export interface AddWorkspaceResult {
+  workspace: WorkspaceInfo | null;
+  workspace_id: string;
+  scanned_files: number;
+  changes_count: number;
+}
+
+function normalizeWorkspace(value: unknown): WorkspaceInfo | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const id = textOf(record.id ?? record.workspace_id);
+  if (id.length === 0) return null;
+  return {
+    id,
+    name: textOf(record.name) || id,
+    visibility: textOf(record.visibility) || "owner-private",
+    default_depth: textOf(record.default_depth) || undefined,
+    allow_owner_write: record.allow_owner_write === true,
+    ...(textOf(record.root_path ?? record.path)
+      ? { root_path: textOf(record.root_path ?? record.path) }
+      : {}),
+  };
+}
+
+/** 注册并索引本机工作区；服务端负责路径规范化与边界校验。 */
+export async function addWorkspace(input: AddWorkspaceInput): Promise<AddWorkspaceResult> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces", {
+    method: "POST",
+    body: JSON.stringify({
+      path: input.path,
+      root_path: input.path,
+      name: input.name ?? "",
+      allow_owner_write: input.allow_owner_write === true,
+    }),
+  });
+  const workspace =
+    normalizeWorkspace(payload.workspace) ??
+    normalizeWorkspace(payload) ??
+    null;
+  const scan = asRecord(payload.scan);
+  return {
+    workspace,
+    workspace_id: textOf(payload.workspace_id) || workspace?.id || "",
+    scanned_files:
+      numberOf(payload.scanned_files) ??
+      numberOf(payload.indexed_files) ??
+      numberOf(scan?.scanned_files) ??
+      0,
+    changes_count:
+      numberOf(payload.changes_count) ?? numberOf(scan?.changes_count) ?? 0,
+  };
+}
+
+/** 移除本机工作区；公开博客工作区在 UI 层受保护，避免误删。 */
+export async function removeWorkspace(workspaceId: string): Promise<void> {
+  await requestJson<Record<string, unknown>>(
+    `/api/admin/workspaces/${encodeURIComponent(workspaceId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export interface CatalogQuery {
+  workspace_id?: string;
+  path?: string;
+  index_state?: string;
+  limit?: number;
+  offset?: number;
+}
+
+function normalizeCatalogFile(value: unknown): CatalogFile | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const docId = textOf(record.doc_id);
+  const relPath = textOf(record.rel_path);
+  if (docId.length === 0 && relPath.length === 0) return null;
+  return {
+    file_id: textOf(record.file_id) || undefined,
+    doc_id: docId,
+    workspace_id: textOf(record.workspace_id),
+    rel_path: relPath,
+    mime: textOf(record.mime) || undefined,
+    size_bytes: numberOf(record.size_bytes),
+    processing_depth: textOf(record.processing_depth) || undefined,
+    visibility: textOf(record.visibility) || undefined,
+    index_state: textOf(record.index_state ?? record.status) || "unknown",
+    source_updated_at: textOf(record.source_updated_at) || null,
+    indexed_at: textOf(record.indexed_at) || null,
+    error_message: textOf(record.error_message) || null,
+  };
+}
+
+/** 读取已入 RAG 知识库的文件清单。 */
+export async function fetchCatalog(query: CatalogQuery = {}): Promise<CatalogResult> {
+  const params = new URLSearchParams();
+  if (query.workspace_id) params.set("workspace_id", query.workspace_id);
+  if (query.path) {
+    params.set("q", query.path);
+    // 兼容旧版控制面使用 path / path_prefix 命名的实现。
+    params.set("path", query.path);
+    params.set("path_prefix", query.path);
+  }
+  if (query.index_state) {
+    params.set("index_state", query.index_state);
+    // 兼容旧版控制面使用 status 命名的实现。
+    params.set("status", query.index_state);
+  }
+  params.set("limit", String(query.limit ?? 200));
+  params.set("offset", String(query.offset ?? 0));
+  const payload = await requestJson<Record<string, unknown>>(`/api/admin/catalog?${params.toString()}`);
+  const rawFiles = Array.isArray(payload.files) ? payload.files : [];
+  const files = rawFiles
+    .map(normalizeCatalogFile)
+    .filter((file): file is CatalogFile => file !== null);
+  const stats = asRecord(payload.stats);
+  const total =
+    numberOf(payload.total) ??
+    numberOf(stats?.total_files) ??
+    numberOf(stats?.total) ??
+    files.length;
+  return { files, total };
+}
+
+export interface DocumentQuery {
+  doc_id: string;
+  start_line?: number;
+  end_line?: number;
+  cursor?: string;
+}
+
+/** 读取文档切片；`next_cursor` 用于继续向后翻页。 */
+export async function fetchDocumentSlice(query: DocumentQuery): Promise<DocumentSlice> {
+  const params = new URLSearchParams();
+  params.set("doc_id", query.doc_id);
+  params.set("start_line", String(query.start_line ?? 1));
+  params.set("end_line", String(query.end_line ?? 120));
+  if (query.cursor) params.set("cursor", query.cursor);
+  const payload = await requestJson<Record<string, unknown>>(`/api/admin/document?${params.toString()}`);
+  const evidence = asRecord(payload.evidence);
+  const locator = asRecord(evidence?.locator);
+  const startLine =
+    numberOf(payload.start_line) ??
+    numberOf(locator?.start_line) ??
+    query.start_line ??
+    1;
+  const text = textOf(payload.text ?? payload.content ?? evidence?.text);
+  const lines = text.length === 0 ? 0 : text.split("\n").length;
+  const endLine =
+    numberOf(payload.end_line) ??
+    numberOf(locator?.end_line) ??
+    (lines > 0 ? startLine + lines - 1 : startLine);
+  const rawCursor = payload.next_cursor ?? evidence?.next_cursor;
+  const nextCursor =
+    typeof rawCursor === "string"
+      ? rawCursor
+      : typeof rawCursor === "number" && Number.isFinite(rawCursor)
+        ? String(rawCursor)
+        : undefined;
+  return {
+    doc_id: textOf(payload.doc_id) || query.doc_id,
+    text,
+    start_line: startLine,
+    end_line: endLine,
+    ...(nextCursor ? { next_cursor: nextCursor } : {}),
+    truncated: payload.truncated === true,
+    title: textOf(payload.title ?? locator?.title) || undefined,
+    rel_path: textOf(payload.rel_path ?? locator?.path) || undefined,
+    workspace_id: textOf(payload.workspace_id ?? locator?.workspace_id) || undefined,
+  };
+}
+
+export interface AddProfileInput {
+  scope: string;
+  category: string;
+  key: string;
+  value: string;
+}
+
+/** 主人手动新增一条显式偏好条目。 */
+export async function addProfileEntry(input: AddProfileInput): Promise<ProfileEntry | null> {
+  const payload = await requestJson<{ entry?: ProfileEntry }>("/api/admin/profile", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return payload.entry ?? null;
+}
+
 export async function fetchProfile(status?: string, scope?: string): Promise<ProfileEntry[]> {
   const query = new URLSearchParams();
   if (status) query.set("status", status);
@@ -193,19 +422,72 @@ export interface ChatRequestBody {
   workspace_id?: string;
 }
 
+export interface RouteTracePayload {
+  route: string;
+  reason: string;
+  model_tier: string;
+}
+
+export interface ThinkingDonePayload {
+  text: string;
+  duration_ms: number;
+}
+
 export interface ChatStreamHandlers {
   onStart?: (payload: ChatStreamStart) => void;
   onDelta?: (text: string) => void;
   onApproval?: (approval: PendingApproval) => void;
   onDone?: (done: ChatStreamDone) => void;
   onError?: (reasonCode: string) => void;
+  /** 五类路由决策；用于在消息卡片中展示路由角标与原因。 */
+  onRoute?: (payload: RouteTracePayload) => void;
+  /** 思考过程流式分片。 */
+  onThinkingDelta?: (text: string) => void;
+  /** 思考过程结束，携带完整文本与服务端耗时。 */
+  onThinkingDone?: (payload: ThinkingDonePayload) => void;
+  /** 单个工具调用开始。 */
+  onToolStart?: (step: TraceStep) => void;
+  /** 单个工具调用结束；按 `call_id` 更新同一步骤。 */
+  onToolEnd?: (step: TraceStep) => void;
 }
+
+const TOOL_STATUSES: readonly TraceStepStatus[] = [
+  "success",
+  "denied",
+  "failed",
+  "pending_approval",
+];
 
 export interface StreamOutcome {
   aborted: boolean;
 }
 
-function dispatchSseBlock(block: string, handlers: ChatStreamHandlers): void {
+function toolStepFromPayload(payload: unknown, fallbackStatus: TraceStepStatus): TraceStep | null {
+  const record = asRecord(payload);
+  if (!record) return null;
+  const callId = textOf(record.call_id);
+  if (callId.length === 0) return null;
+  const status = textOf(record.status);
+  const normalizedStatus =
+    fallbackStatus === "running"
+      ? "running"
+      : (TOOL_STATUSES.find((candidate) => candidate === status) ?? "failed");
+  return {
+    call_id: callId,
+    tool_name: textOf(record.tool_name) || "tool",
+    label: textOf(record.label) || textOf(record.tool_name) || "工具调用",
+    summary: textOf(record.summary),
+    status: normalizedStatus,
+    ...(numberOf(record.duration_ms) !== undefined
+      ? { duration_ms: numberOf(record.duration_ms) }
+      : {}),
+    ...(textOf(record.result_summary) ? { result_summary: textOf(record.result_summary) } : {}),
+    ...(textOf(record.preview) ? { preview: textOf(record.preview) } : {}),
+  };
+}
+
+/** 解析单个 SSE 事件块；导出以便单元测试覆盖思考/工具事件映射。 */
+export function dispatchSseBlock(block: string, handlers: ChatStreamHandlers): void {
   let event = "message";
   const dataLines: string[] = [];
   for (const line of block.split("\n")) {
@@ -220,17 +502,41 @@ function dispatchSseBlock(block: string, handlers: ChatStreamHandlers): void {
   } catch {
     return;
   }
+  const record = asRecord(payload);
+
   if (event === "start") {
     handlers.onStart?.(payload as ChatStreamStart);
-  } else if (event === "delta") {
-    const text = (payload as { text?: unknown }).text;
+  } else if (event === "delta" || event === "text_delta") {
+    const text = record?.text;
     if (typeof text === "string") handlers.onDelta?.(text);
   } else if (event === "approval") {
     handlers.onApproval?.(payload as PendingApproval);
+  } else if (event === "route") {
+    const route = textOf(record?.route);
+    if (route.length === 0) return;
+    handlers.onRoute?.({
+      route,
+      reason: textOf(record?.reason),
+      model_tier: textOf(record?.model_tier),
+    });
+  } else if (event === "thinking_delta") {
+    const text = textOf(record?.text);
+    if (text.length > 0) handlers.onThinkingDelta?.(text);
+  } else if (event === "thinking_done") {
+    handlers.onThinkingDone?.({
+      text: textOf(record?.text),
+      duration_ms: numberOf(record?.duration_ms) ?? 0,
+    });
+  } else if (event === "tool_start") {
+    const step = toolStepFromPayload(payload, "running");
+    if (step) handlers.onToolStart?.(step);
+  } else if (event === "tool_end") {
+    const step = toolStepFromPayload(payload, "failed");
+    if (step) handlers.onToolEnd?.(step);
   } else if (event === "done") {
     handlers.onDone?.(payload as ChatStreamDone);
   } else if (event === "error") {
-    const reason = (payload as { reason_code?: unknown }).reason_code;
+    const reason = record?.reason_code;
     handlers.onError?.(typeof reason === "string" ? reason : "INTERNAL_ERROR");
   }
 }

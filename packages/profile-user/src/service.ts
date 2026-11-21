@@ -45,8 +45,8 @@ const EXTRACTION_BUDGET: ExecutionBudget = {
   model_tier: "fast",
   max_steps: 0,
   max_input_tokens: 5000,
-  max_output_tokens: 900,
-  timeout_ms: 12000,
+  max_output_tokens: 2500,
+  timeout_ms: 45000,
 };
 
 export type UserProfileErrorCode =

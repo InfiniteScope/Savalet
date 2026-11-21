@@ -257,6 +257,33 @@ pub struct WorkspaceScanResult {
     pub dirty_dirs: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRegisterParams {
+    pub workspace_id: String,
+    pub root_path: String,
+    pub visibility: String,
+    pub default_depth: ProcessingDepth,
+    pub allow_owner_write: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRegisterResult {
+    pub workspace_id: String,
+    pub scanned_files: u64,
+    pub changes_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUnregisterParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUnregisterResult {
+    pub workspace_id: String,
+    pub removed_files: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogFilters {
     pub processing_depth: Option<ProcessingDepth>,

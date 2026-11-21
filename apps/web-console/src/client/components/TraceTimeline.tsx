@@ -1,0 +1,230 @@
+/**
+ * 助手执行轨迹：思考过程折叠块 + 工具调用步骤条。
+ *
+ * 参考 OpenCode / Claude Code / Antigravity 的克制风格：
+ * - 思考流式到达时自动展开，正文开始后自动收成一行胶囊；
+ * - 工具步骤保持单行，点击才展开脱敏预览，避免纵向空间被 JSON 淹没；
+ * - 只渲染纯文本节点，不使用 HTML 注入或内联样式。
+ */
+
+import { useEffect, useRef, useState } from "react";
+import type { TraceStep, TraceStepStatus } from "../lib/types.ts";
+
+function formatSeconds(value: number | null): string | null {
+  if (value === null || !Number.isFinite(value) || value < 0) return null;
+  if (value >= 60) {
+    const minutes = Math.floor(value / 60);
+    const seconds = Math.round(value % 60);
+    return `${minutes}m ${seconds}s`;
+  }
+  return `${value.toFixed(1)}s`;
+}
+
+const STATUS_LABEL: Record<TraceStepStatus, string> = {
+  running: "运行中",
+  success: "完成",
+  denied: "已拒绝",
+  failed: "失败",
+  pending_approval: "待确认",
+};
+
+const STATUS_CLASS: Record<TraceStepStatus, string> = {
+  running: "tool-status-running",
+  success: "tool-status-success",
+  denied: "tool-status-denied",
+  failed: "tool-status-failed",
+  pending_approval: "tool-status-pending",
+};
+
+function StatusMark({ status }: { status: TraceStepStatus }) {
+  if (status === "running") {
+    return <span className="tool-spinner" aria-label="运行中" />;
+  }
+  if (status === "success") {
+    return (
+      <span className="tool-status-mark tool-status-success" aria-label="完成">
+        ✓
+      </span>
+    );
+  }
+  if (status === "pending_approval") {
+    return (
+      <span className="tool-status-mark tool-status-pending" aria-label="待确认">
+        ⏳
+      </span>
+    );
+  }
+  return (
+    <span className="tool-status-mark tool-status-failed" aria-label={STATUS_LABEL[status]}>
+      ✗
+    </span>
+  );
+}
+
+interface ThinkingBlockProps {
+  text: string;
+  active: boolean;
+  startedAt?: number | null;
+  durationMs?: number | null;
+}
+
+function ThinkingBlock({ text, active, startedAt, durationMs }: ThinkingBlockProps) {
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const previousActive = useRef(active);
+
+  useEffect(() => {
+    if (previousActive.current === active) return;
+    previousActive.current = active;
+    // 阶段切换时恢复自动策略：思考中展开，正文开始/回答完成后收起。
+    setManualOpen(null);
+  }, [active]);
+
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 120);
+    return () => window.clearInterval(timer);
+  }, [active]);
+
+  if (text.trim().length === 0) return null;
+
+  const elapsedSeconds =
+    active && typeof startedAt === "number"
+      ? Math.max(0, (now - startedAt) / 1000)
+      : typeof durationMs === "number"
+        ? durationMs / 1000
+        : null;
+  const elapsed = formatSeconds(elapsedSeconds);
+  const open = manualOpen ?? active;
+
+  return (
+    <section
+      className={[
+        "thinking-block",
+        active ? "thinking-block-live" : "thinking-block-done",
+        open ? "thinking-block-open" : "thinking-block-collapsed",
+      ].join(" ")}
+      aria-label="思考过程"
+    >
+      <button
+        type="button"
+        className="thinking-head"
+        aria-expanded={open}
+        onClick={() => setManualOpen(!open)}
+      >
+        {active ? (
+          <span className="thinking-live-dot" aria-hidden="true" />
+        ) : (
+          <span className="thinking-glyph" aria-hidden="true">
+            ✦
+          </span>
+        )}
+        {active ? (
+          <>
+            <span className="thinking-title">思考中…</span>
+            {elapsed ? <span className="thinking-time">{elapsed}</span> : null}
+          </>
+        ) : (
+          <>
+            <span className="thinking-title">思考过程</span>
+            {elapsed ? <span className="thinking-time">· {elapsed}</span> : null}
+            <span className="thinking-toggle">{open ? "收起 ▴" : "展开 ▾"}</span>
+          </>
+        )}
+      </button>
+      <div
+        className={open ? "thinking-body-wrap thinking-body-wrap-open" : "thinking-body-wrap"}
+        aria-hidden={!open}
+      >
+        <div className="thinking-body-clip">
+          <div className="thinking-body">{text}</div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function ToolStepRow({ step }: { step: TraceStep }) {
+  const [open, setOpen] = useState(false);
+  const duration =
+    typeof step.duration_ms === "number" ? `${Math.round(step.duration_ms)}ms` : "";
+  const rightText = step.result_summary ?? "";
+  const preview = step.preview ?? "";
+  const hasBody = preview.length > 0 || (step.result_summary?.length ?? 0) > 0;
+
+  return (
+    <li className={`tool-step ${STATUS_CLASS[step.status]}`}>
+      <button
+        type="button"
+        className="tool-step-head"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <StatusMark status={step.status} />
+        <span className="tool-step-name">{step.label || step.tool_name}</span>
+        {step.summary ? <span className="tool-step-summary">· {step.summary}</span> : null}
+        <span className="tool-step-right">
+          {rightText ? <span className="tool-step-result">{rightText}</span> : null}
+          {duration ? <span className="tool-step-duration">· {duration}</span> : null}
+          <span className="tool-step-chevron">{open ? "▴" : "▸"}</span>
+        </span>
+      </button>
+      {open ? (
+        <div className="tool-step-body">
+          {preview ? (
+            <pre className="tool-step-preview">{preview}</pre>
+          ) : hasBody ? (
+            <p className="tool-step-preview-text">{step.result_summary}</p>
+          ) : (
+            <p className="tool-step-preview-text muted">该步骤没有可展开的预览摘要。</p>
+          )}
+          <p className="tool-step-foot">
+            <span>{step.tool_name}</span>
+            <span>{STATUS_LABEL[step.status]}</span>
+            {duration ? <span>{duration}</span> : null}
+          </p>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+export interface TraceTimelineProps {
+  thinking: string;
+  thinkingActive: boolean;
+  thinkingStartedAt?: number | null;
+  thinkingDurationMs?: number | null;
+  trace: TraceStep[];
+}
+
+export function TraceTimeline({
+  thinking,
+  thinkingActive,
+  thinkingStartedAt,
+  thinkingDurationMs,
+  trace,
+}: TraceTimelineProps) {
+  const hasThinking = thinking.trim().length > 0;
+  const hasTrace = trace.length > 0;
+  if (!hasThinking && !hasTrace) return null;
+
+  return (
+    <div className="trace-region">
+      {hasThinking ? (
+        <ThinkingBlock
+          text={thinking}
+          active={thinkingActive}
+          startedAt={thinkingStartedAt}
+          durationMs={thinkingDurationMs}
+        />
+      ) : null}
+      {hasTrace ? (
+        <ol className="trace-timeline" aria-label="工具调用轨迹">
+          {trace.map((step) => (
+            <ToolStepRow key={step.call_id} step={step} />
+          ))}
+        </ol>
+      ) : null}
+    </div>
+  );
+}

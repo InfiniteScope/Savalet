@@ -1,16 +1,36 @@
-import { timingSafeEqual } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createHash, timingSafeEqual } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { homedir, platform } from "node:os";
+import { basename, dirname, join, parse as parsePath, resolve } from "node:path";
 import type {
   Answer,
   AuthMethod,
   AuthSessionState,
+  Evidence,
+  FileRecord,
+  IndexState,
   PolicyDecision,
   PolicyReasonCode,
   RequestContext,
   SavaletdClient,
+  UserProfileCategory,
 } from "@savalet/contracts";
-import { POLICY_VERSION, SlidingWindowRateLimiter, type AuditTrail } from "@savalet/policy-core";
+import {
+  POLICY_VERSION,
+  SlidingWindowRateLimiter,
+  redactText,
+  type AuditTrail,
+} from "@savalet/policy-core";
 import { LlmGatewayError, type LlmGateway } from "@savalet/llm-gateway";
 import { handleRequest, type OrchestratorDeps } from "@savalet/orchestrator";
 import { executeApprovedNoteWrite } from "@savalet/plugin-local-notes";
@@ -80,11 +100,337 @@ export const APP_SERVER_VERSION = "0.1.0";
 const CHAT_BODY_LIMIT = 64 * 1024;
 const ADMIN_BODY_LIMIT = 512 * 1024;
 const SSE_CHUNK_CHARS = 72;
+const FOLDER_PICK_TIMEOUT_MS = 120_000;
+const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const PROFILE_CATEGORIES: ReadonlySet<string> = new Set([
+  "communication",
+  "coding_style",
+  "interest",
+  "workflow",
+  "constraint",
+]);
+const INDEX_STATES: ReadonlySet<string> = new Set([
+  "pending",
+  "indexed",
+  "skipped",
+  "failed",
+  "deleted",
+]);
+
+function workspaceScopeAliases(workspace: WorkspaceConfig): string[] {
+  const scopes = new Set<string>([workspace.visibility, `ws:${workspace.id}`]);
+  if (workspace.id.startsWith("ws_")) scopes.add(`ws:${workspace.id.slice(3)}`);
+  return [...scopes];
+}
+
+function workspaceSlug(value: string): string {
+  const slug = value
+    .normalize("NFKD")
+    .replace(/[^A-Za-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase()
+    .slice(0, 28);
+  return slug.length > 0 ? slug : "workspace";
+}
+
+function isAbsolutePathLike(value: string): boolean {
+  return (
+    value.startsWith("/") ||
+    value.startsWith("\\") ||
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    value.startsWith("file:") ||
+    value.startsWith("~")
+  );
+}
+
+/** 管理视图只返回相对路径；绝对路径与 file:// 一律剔除。 */
+function sanitizeEvidenceForAdmin(evidence: Evidence): Evidence {
+  const locator = evidence.locator ?? {};
+  const path = typeof locator.path === "string" ? locator.path : null;
+  const url = typeof locator.url === "string" ? locator.url : null;
+  return {
+    ...evidence,
+    title: redactText(typeof evidence.title === "string" ? evidence.title : ""),
+    text: redactText(typeof evidence.text === "string" ? evidence.text : ""),
+    source_id: redactText(typeof evidence.source_id === "string" ? evidence.source_id : ""),
+    locator: {
+      ...(typeof locator.workspace_id === "string" ? { workspace_id: locator.workspace_id } : {}),
+      ...(path && !isAbsolutePathLike(path) ? { path } : {}),
+      ...(typeof locator.start_line === "number" ? { start_line: locator.start_line } : {}),
+      ...(typeof locator.end_line === "number" ? { end_line: locator.end_line } : {}),
+      ...(url && !isAbsolutePathLike(url) ? { url } : {}),
+    },
+  };
+}
+
+function serializeWorkspaceYaml(workspace: WorkspaceConfig): string {
+  return [
+    `  - id: ${JSON.stringify(workspace.id)}`,
+    `    name: ${JSON.stringify(workspace.name)}`,
+    `    path: ${JSON.stringify(workspace.path)}`,
+    `    visibility: ${JSON.stringify(workspace.visibility)}`,
+    `    default_depth: ${JSON.stringify(workspace.default_depth)}`,
+    `    allow_owner_write: ${workspace.allow_owner_write ? "true" : "false"}`,
+  ].join("\n");
+}
+
+/**
+ * 只回写 `workspaces` 段，保留本地配置文件的其余内容；绝不触碰 example 文件。
+ * 返回是否实际落盘。
+ */
+function persistLocalWorkspaces(filePath: string, workspaces: readonly WorkspaceConfig[]): boolean {
+  if (basename(filePath).toLowerCase().includes("example")) return false;
+  const body = workspaces.map(serializeWorkspaceYaml).join("\n");
+  const block = workspaces.length > 0 ? `workspaces:\n${body}\n` : "workspaces: []\n";
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    if (!existsSync(filePath)) {
+      writeFileSync(filePath, block, "utf8");
+      return true;
+    }
+    const original = readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+    const lines = original.split("\n");
+    const start = lines.findIndex((line) => /^workspaces\s*:/.test(line));
+    if (start < 0) {
+      const suffix = original.endsWith("\n") || original.length === 0 ? "" : "\n";
+      writeFileSync(filePath, `${original}${suffix}\n${block}`, "utf8");
+      return true;
+    }
+    let end = lines.length;
+    for (let index = start + 1; index < lines.length; index += 1) {
+      const line = lines[index] ?? "";
+      if (line.trim().length === 0 || line.trimStart().startsWith("#")) continue;
+      if (!/^\s/.test(line)) {
+        end = index;
+        break;
+      }
+    }
+    const replacement = block.replace(/\n$/, "").split("\n");
+    const next = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
+    writeFileSync(filePath, `${next.join("\n").replace(/\n+$/, "")}\n`, "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function runProcess(
+  command: string,
+  args: readonly string[],
+  timeoutMs: number,
+): Promise<{ code: number | null; stdout: string; stderr: string; missing: boolean; timedOut: boolean }> {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let timedOut = false;
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(command, [...args], {
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const finish = (code: number | null, missing = false): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ code, stdout, stderr, missing, timedOut });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        // 忽略终止失败。
+      }
+      finish(null);
+    }, Math.max(1, timeoutMs));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      finish(null, error.code === "ENOENT");
+    });
+    child.on("close", (code) => finish(code));
+  });
+}
+
+async function pickFolderNatively(
+  env: Record<string, string | undefined> = process.env,
+): Promise<FolderPickResult> {
+  const currentPlatform = platform();
+  if (currentPlatform === "win32") {
+    const script = [
+      "Add-Type -AssemblyName System.Windows.Forms;",
+      "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;",
+      "$dialog.Description = '选择要加入 Savalet 的本地目录';",
+      "$dialog.ShowNewFolderButton = $false;",
+      "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {",
+      "  [Console]::Out.Write($dialog.SelectedPath)",
+      "}",
+    ].join(" ");
+    const result = await runProcess(
+      "powershell",
+      ["-NoProfile", "-STA", "-Command", script],
+      FOLDER_PICK_TIMEOUT_MS,
+    );
+    if (result.missing) {
+      return {
+        cancelled: false,
+        unavailable: true,
+        message: "当前环境无法启动 Windows 文件夹选择框",
+      };
+    }
+    if (result.timedOut) {
+      return { cancelled: false, unavailable: true, message: "文件夹选择超时" };
+    }
+    const selected = result.stdout.trim();
+    return selected.length > 0 ? { cancelled: false, path: selected } : { cancelled: true };
+  }
+
+  if (currentPlatform === "darwin") {
+    const result = await runProcess(
+      "osascript",
+      [
+        "-e",
+        'POSIX path of (choose folder with prompt "选择要加入 Savalet 的本地目录")',
+      ],
+      FOLDER_PICK_TIMEOUT_MS,
+    );
+    if (result.missing) {
+      return { cancelled: false, unavailable: true, message: "当前环境无法启动文件夹选择框" };
+    }
+    if (result.timedOut) {
+      return { cancelled: false, unavailable: true, message: "文件夹选择超时" };
+    }
+    const selected = result.stdout.trim();
+    if (selected.length > 0) return { cancelled: false, path: selected };
+    return { cancelled: true };
+  }
+
+  // Linux/其他类 Unix：优先 zenity，其次 kdialog。
+  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
+    return {
+      cancelled: false,
+      unavailable: true,
+      message: "当前无图形界面环境，无法打开文件夹选择框",
+    };
+  }
+  const zenity = await runProcess(
+    "zenity",
+    ["--file-selection", "--directory", "--title=选择要加入 Savalet 的本地目录"],
+    FOLDER_PICK_TIMEOUT_MS,
+  );
+  if (!zenity.missing) {
+    if (zenity.timedOut) {
+      return { cancelled: false, unavailable: true, message: "文件夹选择超时" };
+    }
+    const selected = zenity.stdout.trim();
+    if (selected.length > 0) return { cancelled: false, path: selected };
+    if (/cannot open display|unable to open display|no display/i.test(zenity.stderr)) {
+      return {
+        cancelled: false,
+        unavailable: true,
+        message: "当前无图形界面环境，无法打开文件夹选择框",
+      };
+    }
+    return { cancelled: true };
+  }
+  const kdialog = await runProcess(
+    "kdialog",
+    ["--getexistingdirectory", homedir(), "--title", "选择要加入 Savalet 的本地目录"],
+    FOLDER_PICK_TIMEOUT_MS,
+  );
+  if (kdialog.missing) {
+    return {
+      cancelled: false,
+      unavailable: true,
+      message: "未找到 zenity 或 kdialog，无法打开文件夹选择框",
+    };
+  }
+  if (kdialog.timedOut) {
+    return { cancelled: false, unavailable: true, message: "文件夹选择超时" };
+  }
+  const selected = kdialog.stdout.trim();
+  if (selected.length > 0) return { cancelled: false, path: selected };
+  if (/cannot open display|unable to open display|no display/i.test(kdialog.stderr)) {
+    return {
+      cancelled: false,
+      unavailable: true,
+      message: "当前无图形界面环境，无法打开文件夹选择框",
+    };
+  }
+  return { cancelled: true };
+}
+
+function localConfigPathFor(sourcePath: string | null | undefined, cwd: string): string {
+  if (typeof sourcePath === "string" && sourcePath.length > 0) {
+    const name = basename(sourcePath).toLowerCase();
+    if (!name.includes("example") && /^savalet\.local\.ya?ml$/.test(name)) {
+      return resolve(cwd, sourcePath);
+    }
+  }
+  return resolve(cwd, "config", "savalet.local.yaml");
+}
+
+function resolveWorkspaceDirectory(
+  input: unknown,
+  cwd: string = process.cwd(),
+): {
+  ok: boolean;
+  error?: "INVALID_ARGUMENTS" | "PATH_FORBIDDEN";
+  path?: string;
+} {
+  if (typeof input !== "string" || input.trim().length === 0) {
+    return { ok: false, error: "INVALID_ARGUMENTS" };
+  }
+  const absolute = resolve(cwd, input.trim());
+  let canonical = absolute;
+  try {
+    canonical = realpathSync.native(absolute);
+  } catch {
+    canonical = absolute;
+  }
+  let stats;
+  try {
+    stats = statSync(canonical);
+  } catch {
+    return { ok: false, error: "INVALID_ARGUMENTS" };
+  }
+  if (!stats.isDirectory()) return { ok: false, error: "INVALID_ARGUMENTS" };
+
+  const normalized = canonical.replace(/[\\/]+$/, "");
+  const root = parsePath(canonical).root.replace(/[\\/]+$/, "");
+  if (normalized.length === 0 || normalized === root) {
+    return { ok: false, error: "PATH_FORBIDDEN" };
+  }
+  let home = "";
+  try {
+    home = realpathSync.native(homedir()).replace(/[\\/]+$/, "");
+  } catch {
+    home = resolve(homedir()).replace(/[\\/]+$/, "");
+  }
+  const caseInsensitive = platform() === "win32" || platform() === "darwin";
+  const equals = (a: string, b: string): boolean =>
+    caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (home.length > 0 && equals(normalized, home)) {
+    return { ok: false, error: "PATH_FORBIDDEN" };
+  }
+  return { ok: true, path: canonical };
+}
 
 export type AppRequestHandler = (
   ctx: RequestContext,
   deps: OrchestratorDeps,
 ) => Promise<Answer>;
+
+export interface FolderPickResult {
+  cancelled: boolean;
+  path?: string;
+  unavailable?: boolean;
+  message?: string;
+}
 
 export interface SavaletServerOptions {
   config: SavaletAppConfig;
@@ -97,6 +443,10 @@ export interface SavaletServerOptions {
   audit?: AuditTrail;
   /** 便于集成测试注入只做协议解析的 handler；默认使用完整 orchestrator。 */
   handler?: AppRequestHandler;
+  /** 实际加载的配置文件；只有本地模式且指向 local yaml 时才允许回写。 */
+  config_path?: string | null;
+  /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
+  folder_picker?: () => Promise<FolderPickResult>;
   now?: () => number;
   logger?: (event: Readonly<Record<string, unknown>>) => void;
 }
@@ -293,6 +643,8 @@ export async function createSavaletServer(
   const activeAudit = options.audit ?? runtime.audit;
   const llm = options.llm ?? createLlmGateway(config, env);
   const cwd = options.cwd ?? process.cwd();
+  const localConfigPath = localConfigPathFor(options.config_path, cwd);
+  const folderPicker = options.folder_picker ?? (() => pickFolderNatively(env));
   const services: AppServices = {
     ...(await createDefaultAppServices(config, options.ipc, llm, cwd, env)),
     ...(options.services ?? {}),
@@ -506,6 +858,16 @@ export async function createSavaletServer(
       ? ownerContext(body.value as ChatInputLike, message)
       : buildGuestContext(body.value as ChatInputLike, message, ip, clock());
 
+    // SSE 必须在校验通过后立即建流，避免模型耗时期间浏览器只能干等。
+    if (stream) {
+      startSse(res);
+      writeSseEvent(res, "start", {
+        request_id: ctx.request_id,
+        session_id: ctx.session_id,
+        role: ctx.viewer.role,
+      });
+    }
+
     // 插件 Hook 只贡献提示文字，不改变身份、作用域或权限判定。
     try {
       const hookResult = await runtime.plugin_host.dispatchHook(
@@ -526,8 +888,54 @@ export async function createSavaletServer(
       // Hook 失败不影响主流程，也不能让请求因此获得额外权限。
     }
 
+    let emittedDelta = false;
     const capturing = new ApprovalCapturingRuntime(runtime.tools);
-    const deps: OrchestratorDeps = { ...baseDeps, tools: capturing };
+    const deps: OrchestratorDeps = {
+      ...baseDeps,
+      tools: capturing,
+      ...(stream
+        ? {
+            onTrace: (event) => {
+              if (event.type === "route") {
+                writeSseEvent(res, "route", {
+                  route: event.route,
+                  reason: event.reason,
+                  model_tier: event.model_tier,
+                });
+              } else if (event.type === "thinking_delta") {
+                writeSseEvent(res, "thinking_delta", { text: redactText(event.text) });
+              } else if (event.type === "thinking_done") {
+                writeSseEvent(res, "thinking_done", {
+                  text: redactText(event.text),
+                  duration_ms: event.duration_ms,
+                });
+              } else if (event.type === "tool_start") {
+                writeSseEvent(res, "tool_start", {
+                  call_id: event.call_id,
+                  tool_name: event.tool_name,
+                  label: redactText(event.label ?? "").slice(0, 64),
+                  summary: redactText(event.summary ?? "").slice(0, 160),
+                });
+              } else if (event.type === "tool_end") {
+                writeSseEvent(res, "tool_end", {
+                  call_id: event.call_id,
+                  tool_name: event.tool_name,
+                  label: redactText(event.label ?? "").slice(0, 64),
+                  status: event.status,
+                  duration_ms: event.duration_ms,
+                  result_summary: redactText(event.result_summary ?? "").slice(0, 160),
+                  ...(event.preview
+                    ? { preview: redactText(event.preview).slice(0, 240) }
+                    : {}),
+                });
+              } else if (event.type === "text_delta") {
+                emittedDelta = true;
+                writeSseEvent(res, "delta", { text: redactText(event.text) });
+              }
+            },
+          }
+        : {}),
+    };
 
     let answer: Answer;
     try {
@@ -542,7 +950,7 @@ export async function createSavaletServer(
         reason_code: reasonCode,
       });
       if (stream) {
-        startSse(res);
+        if (!res.headersSent) startSse(res);
         writeSseEvent(res, "error", { reason_code: reasonCode });
         res.end();
       } else {
@@ -568,24 +976,12 @@ export async function createSavaletServer(
       return;
     }
 
-    res.writeHead(
-      200,
-      securityHeaders({
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-      }),
-    );
-    res.write("retry: 3000\n\n");
-    writeSseEvent(res, "start", {
-      request_id: ctx.request_id,
-      session_id: ctx.session_id,
-      role: ctx.viewer.role,
-    });
-    for (const chunk of splitChunks(answer.text, SSE_CHUNK_CHARS)) {
-      if (res.writableEnded || res.destroyed) return;
-      writeSseEvent(res, "delta", { text: chunk });
+    // 零模型直出或非流式 Mock 没有 text_delta 时，按原逻辑补发正文分片。
+    if (!emittedDelta) {
+      for (const chunk of splitChunks(answer.text, SSE_CHUNK_CHARS)) {
+        if (res.writableEnded || res.destroyed) return;
+        writeSseEvent(res, "delta", { text: chunk });
+      }
     }
     for (const approval of approvals) {
       writeSseEvent(res, "approval", approval);
@@ -606,6 +1002,87 @@ export async function createSavaletServer(
       path: new URL(req.url ?? "/", "http://localhost").pathname,
     });
     return false;
+  }
+
+  function requireLocalMachineAdmin(req: IncomingMessage, res: ServerResponse): boolean {
+    if (deployment.mode === "local" && isDirectLoopback(req)) return true;
+    sendFailure(res, 403, "ACTION_FORBIDDEN");
+    return false;
+  }
+
+  function workspaceListPayload(): Array<Record<string, unknown>> {
+    return config.workspaces.map((workspace) => ({
+      id: workspace.id,
+      name: workspace.name,
+      visibility: workspace.visibility,
+      default_depth: workspace.default_depth,
+      allow_owner_write: workspace.allow_owner_write,
+    }));
+  }
+
+  function replaceMcpScopes(next: readonly string[]): void {
+    // MCP / context-brief handler 在初始化时持有该数组引用，必须原地更新。
+    config.mcp.allowed_scopes.splice(
+      0,
+      config.mcp.allowed_scopes.length,
+      ...new Set(next),
+    );
+  }
+
+  function addMcpScopesForWorkspace(workspace: WorkspaceConfig): void {
+    replaceMcpScopes([...config.mcp.allowed_scopes, ...workspaceScopeAliases(workspace)]);
+  }
+
+  async function removeWorkspaceById(
+    req: IncomingMessage,
+    res: ServerResponse,
+    workspaceId: string,
+  ): Promise<void> {
+    if (!requireLocalMachineAdmin(req, res)) return;
+    const workspace = config.workspaces.find((item) => item.id === workspaceId);
+    if (!workspace) {
+      sendFailure(res, 404, "WORKSPACE_NOT_FOUND");
+      return;
+    }
+    if (typeof options.ipc.unregisterWorkspace !== "function") {
+      sendFailure(res, 501, "WORKSPACE_UNREGISTER_UNAVAILABLE");
+      return;
+    }
+    let removed;
+    try {
+      removed = await options.ipc.unregisterWorkspace({ workspace_id: workspaceId });
+    } catch {
+      sendFailure(res, 502, "WORKSPACE_UNREGISTER_FAILED");
+      return;
+    }
+    const removedAliases = new Set(workspaceScopeAliases(workspace));
+    config.workspaces = config.workspaces.filter((item) => item.id !== workspaceId);
+    const remainingAliases = new Set(config.workspaces.flatMap(workspaceScopeAliases));
+    replaceMcpScopes([
+      ...config.mcp.allowed_scopes.filter(
+        (scope) => !removedAliases.has(scope) || remainingAliases.has(scope),
+      ),
+      ...remainingAliases,
+    ]);
+    const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+    const ctx = ownerContext({}, "");
+    activeAudit.record(
+      ctx,
+      "workspace.unregister",
+      { workspace_id: workspaceId },
+      decisionOf(true, "ALLOWED"),
+    );
+    logEvent(options.logger, {
+      event: "workspace_unregistered",
+      workspace_id: workspaceId,
+      persisted,
+    });
+    sendJson(res, 200, {
+      workspace_id: workspaceId,
+      removed,
+      workspaces: workspaceListPayload(),
+      persisted,
+    });
   }
 
   async function handleAuth(
@@ -728,16 +1205,292 @@ export async function createSavaletServer(
     const path = url.pathname;
 
     if (path === "/api/admin/workspaces") {
-      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      if (req.method === "GET") {
+        sendJson(res, 200, { workspaces: workspaceListPayload() });
+        return;
+      }
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
+      if (!resolved.ok || !resolved.path) {
+        sendFailure(res, resolved.error === "PATH_FORBIDDEN" ? 403 : 400, resolved.error ?? "INVALID_ARGUMENTS");
+        return;
+      }
+      if (typeof options.ipc.registerWorkspace !== "function") {
+        sendFailure(res, 501, "WORKSPACE_REGISTER_UNAVAILABLE");
+        return;
+      }
+      const name =
+        typeof body.value.name === "string" && body.value.name.trim().length > 0
+          ? body.value.name.trim().slice(0, 80)
+          : basename(resolved.path);
+      const slug = workspaceSlug(name);
+      const hash4 = createHash("sha256").update(resolved.path).digest("hex").slice(0, 4);
+      const workspaceId = `ws_${slug}_${hash4}`;
+      const explicitVisibility =
+        typeof body.value.visibility === "string" && body.value.visibility.trim().length > 0
+          ? body.value.visibility.trim()
+          : null;
+      let requestedVisibility = explicitVisibility ?? `ws:${slug}`;
+      if (requestedVisibility.startsWith("blog-public")) {
+        sendFailure(res, 403, "SCOPE_FORBIDDEN");
+        return;
+      }
+      if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(requestedVisibility)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (explicitVisibility) {
+        if (config.workspaces.some((workspace) => workspace.visibility === explicitVisibility)) {
+          sendFailure(res, 409, "SCOPE_CONFLICT");
+          return;
+        }
+      } else if (
+        config.workspaces.some((workspace) => workspace.visibility === requestedVisibility)
+      ) {
+        // 同名目录不能共享 visibility，否则会互相扩大可见范围。
+        requestedVisibility = `ws:${slug}-${hash4}`;
+      }
+      if (
+        config.workspaces.some(
+          (workspace) =>
+            workspace.id === workspaceId || resolve(workspace.path) === resolve(resolved.path!),
+        )
+      ) {
+        sendFailure(res, 409, "WORKSPACE_EXISTS");
+        return;
+      }
+      const allowOwnerWrite = body.value.allow_owner_write === true;
+      const workspace: WorkspaceConfig = {
+        id: workspaceId,
+        name,
+        path: resolved.path,
+        visibility: requestedVisibility,
+        default_depth: "deep-index",
+        allow_owner_write: allowOwnerWrite,
+      };
+      let scan;
+      try {
+        scan = await options.ipc.registerWorkspace({
+          workspace_id: workspace.id,
+          root_path: workspace.path,
+          visibility: workspace.visibility,
+          default_depth: "deep-index",
+          allow_owner_write: workspace.allow_owner_write,
+        });
+      } catch {
+        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+        return;
+      }
+      config.workspaces = [...config.workspaces, workspace];
+      addMcpScopesForWorkspace(workspace);
+      const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      const ctx = ownerContext({ workspace_id: workspace.id }, "");
+      activeAudit.record(
+        ctx,
+        "workspace.register",
+        { workspace_id: workspace.id },
+        decisionOf(true, "ALLOWED"),
+      );
+      logEvent(options.logger, {
+        event: "workspace_registered",
+        workspace_id: workspace.id,
+        persisted,
+      });
       sendJson(res, 200, {
-        workspaces: config.workspaces.map((workspace) => ({
+        workspace: {
           id: workspace.id,
           name: workspace.name,
+          path: workspace.path,
           visibility: workspace.visibility,
           default_depth: workspace.default_depth,
           allow_owner_write: workspace.allow_owner_write,
-        })),
+        },
+        scan,
       });
+      return;
+    }
+
+    if (path === "/api/admin/workspaces/pick-folder") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      try {
+        const picked = await folderPicker();
+        sendJson(res, 200, {
+          cancelled: picked.cancelled === true,
+          ...(typeof picked.path === "string" && picked.path.length > 0 ? { path: picked.path } : {}),
+          ...(picked.unavailable ? { unavailable: true } : {}),
+          ...(typeof picked.message === "string" && picked.message.length > 0
+            ? { message: picked.message }
+            : {}),
+        });
+      } catch {
+        sendJson(res, 200, {
+          cancelled: false,
+          unavailable: true,
+          message: "无法打开系统文件夹选择框",
+        });
+      }
+      return;
+    }
+
+    if (path === "/api/admin/workspaces/remove") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const workspaceId =
+        typeof body.value.workspace_id === "string" ? body.value.workspace_id.trim() : "";
+      if (!WORKSPACE_ID_PATTERN.test(workspaceId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      await removeWorkspaceById(req, res, workspaceId);
+      return;
+    }
+
+    const workspaceDelete = /^\/api\/admin\/workspaces\/([^/]+)$/.exec(path);
+    if (workspaceDelete) {
+      if (req.method !== "DELETE") return sendMethodNotAllowed(res, "DELETE");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      let workspaceId = workspaceDelete[1] ?? "";
+      try {
+        workspaceId = decodeURIComponent(workspaceId);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (!WORKSPACE_ID_PATTERN.test(workspaceId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      await removeWorkspaceById(req, res, workspaceId);
+      return;
+    }
+
+    if (path === "/api/admin/catalog") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const workspaceId = (url.searchParams.get("workspace_id") ?? "").trim();
+      if (
+        workspaceId.length > 0 &&
+        !config.workspaces.some((workspace) => workspace.id === workspaceId)
+      ) {
+        sendFailure(res, 403, "SCOPE_FORBIDDEN");
+        return;
+      }
+      const indexState = url.searchParams.get("index_state");
+      if (indexState !== null && !INDEX_STATES.has(indexState)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const limitRaw = Number(url.searchParams.get("limit") ?? "100");
+      const offsetRaw = Number(url.searchParams.get("offset") ?? "0");
+      const limit = Number.isFinite(limitRaw)
+        ? Math.min(500, Math.max(1, Math.floor(limitRaw)))
+        : 100;
+      const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
+      const query = (url.searchParams.get("q") ?? "").trim().slice(0, 200).toLowerCase();
+      const ctx = ownerContext(workspaceId ? { workspace_id: workspaceId } : {}, "");
+      activeAudit.record(
+        ctx,
+        "catalog.read",
+        { workspace_id: workspaceId || "all" },
+        decisionOf(true, "ALLOWED"),
+      );
+      try {
+        const baseParams = {
+          visible_scopes: ownerVisibleScopes(config),
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          ...(indexState ? { filters: { index_state: indexState as IndexState } } : {}),
+        };
+        let files: FileRecord[];
+        let total: number;
+        if (query.length > 0) {
+          const matched: FileRecord[] = [];
+          const seen = new Set<string>();
+          let pageOffset = 0;
+          let available = Number.POSITIVE_INFINITY;
+          // 关键词过滤在本地相对路径上完成，因此分页拉取后再统一截取。
+          while (pageOffset < available && pageOffset < 5000) {
+            const listing = await options.ipc.listCatalog({
+              ...baseParams,
+              limit: 500,
+              offset: pageOffset,
+            });
+            if (typeof listing.total === "number") available = listing.total;
+            const batch = Array.isArray(listing.files) ? listing.files : [];
+            if (batch.length === 0) break;
+            let progressed = 0;
+            for (const file of batch) {
+              if (seen.has(file.file_id)) continue;
+              seen.add(file.file_id);
+              progressed += 1;
+              if (file.rel_path.toLowerCase().includes(query)) matched.push(file);
+            }
+            // 防御异常 IPC 反复返回同一页，避免死循环或重复计数。
+            if (progressed === 0) break;
+            pageOffset += batch.length;
+            if (batch.length < 500) break;
+          }
+          total = matched.length;
+          files = matched.slice(offset, offset + limit);
+        } else {
+          const listing = await options.ipc.listCatalog({ ...baseParams, limit, offset });
+          files = Array.isArray(listing.files) ? listing.files : [];
+          total = typeof listing.total === "number" ? listing.total : files.length;
+        }
+        sendJson(res, 200, {
+          files,
+          total,
+          workspaces: workspaceListPayload(),
+        });
+      } catch {
+        sendFailure(res, 502, "CATALOG_READ_FAILED");
+      }
+      return;
+    }
+
+    if (path === "/api/admin/document") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const docId = (url.searchParams.get("doc_id") ?? "").trim();
+      if (docId.length === 0 || docId.length > 256) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const startRaw = Number(url.searchParams.get("start_line") ?? "1");
+      const endRaw = Number(url.searchParams.get("end_line") ?? "120");
+      const startLine = Number.isFinite(startRaw) ? Math.max(1, Math.floor(startRaw)) : 1;
+      const endLine = Number.isFinite(endRaw) ? Math.max(startLine, Math.floor(endRaw)) : 120;
+      const ctx = ownerContext({}, "");
+      activeAudit.record(
+        ctx,
+        "document.read",
+        { doc_id: docId },
+        decisionOf(true, "ALLOWED"),
+      );
+      try {
+        const slice = await options.ipc.sliceDocument({
+          visible_scopes: ownerVisibleScopes(config),
+          doc_id: docId,
+          start_line: startLine,
+          end_line: endLine,
+        });
+        sendJson(res, 200, {
+          evidence: sanitizeEvidenceForAdmin(slice.evidence),
+          truncated: slice.truncated === true,
+          ...(typeof slice.next_cursor === "string" ? { next_cursor: slice.next_cursor } : {}),
+        });
+      } catch {
+        sendFailure(res, 404, "DOCUMENT_UNAVAILABLE");
+      }
       return;
     }
 
@@ -793,12 +1546,72 @@ export async function createSavaletServer(
     }
 
     if (path === "/api/admin/profile") {
-      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       const service = services.profile_user;
       if (!service) {
         sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
         return;
       }
+
+      if (req.method === "POST") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        const scope = typeof body.value.scope === "string" ? body.value.scope.trim() : "";
+        const category =
+          typeof body.value.category === "string" ? body.value.category.trim() : "";
+        const key = typeof body.value.key === "string" ? body.value.key.trim() : "";
+        const value = typeof body.value.value === "string" ? body.value.value.trim() : "";
+        if (
+          body.value.status !== undefined &&
+          body.value.status !== "draft" &&
+          body.value.status !== "active"
+        ) {
+          sendFailure(res, 400, "INVALID_ARGUMENTS");
+          return;
+        }
+        const requestedStatus = body.value.status === "draft" ? "draft" : "active";
+        const allowedScopes = ownerVisibleScopes(config);
+        if (
+          scope.length === 0 ||
+          !allowedScopes.includes(scope) ||
+          scope === "blog-public" ||
+          scope.startsWith("blog-public:")
+        ) {
+          sendFailure(res, 403, "SCOPE_FORBIDDEN");
+          return;
+        }
+        if (!PROFILE_CATEGORIES.has(category) || key.length === 0 || value.length === 0) {
+          sendFailure(res, 400, "INVALID_ARGUMENTS");
+          return;
+        }
+        const ctx = ownerContext({}, "");
+        activeAudit.record(
+          ctx,
+          "profile.user.write",
+          { scope, category, key },
+          decisionOf(true, "ALLOWED"),
+        );
+        try {
+          const entry = await service.upsertEntry(ctx, {
+            user_id: ctx.viewer.user_id,
+            scope,
+            category: category as UserProfileCategory,
+            key,
+            value,
+            origin: requestedStatus === "draft" ? "inferred" : "explicit",
+            source_session_id: "manual_webui",
+            excerpt: value,
+          });
+          sendJson(res, 200, { entry });
+        } catch {
+          sendFailure(res, 400, "PROFILE_WRITE_FAILED");
+        }
+        return;
+      }
+
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET, POST");
       const status = url.searchParams.get("status");
       const scope = url.searchParams.get("scope");
       if (

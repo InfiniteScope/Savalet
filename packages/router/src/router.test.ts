@@ -90,9 +90,17 @@ test("route budgets follow the frozen contract defaults", () => {
   assert.equal(direct.max_output_tokens, 0);
 
   assert.equal(budgetForRoute("LOCAL_RAG").model_tier, "fast");
+  assert.equal(budgetForRoute("LOCAL_RAG").max_output_tokens, 4096);
+  assert.equal(budgetForRoute("LOCAL_RAG").timeout_ms, 45000);
   assert.equal(budgetForRoute("CORPUS_PROFILE").model_tier, "main");
+  assert.equal(budgetForRoute("CORPUS_PROFILE").max_output_tokens, 6144);
+  assert.equal(budgetForRoute("CORPUS_PROFILE").timeout_ms, 60000);
   assert.equal(budgetForRoute("WEB_SEARCH").model_tier, "fast");
+  assert.equal(budgetForRoute("WEB_SEARCH").max_output_tokens, 4096);
+  assert.equal(budgetForRoute("WEB_SEARCH").timeout_ms, 45000);
   assert.equal(budgetForRoute("AGENT_LOOP").model_tier, "main");
+  assert.equal(budgetForRoute("AGENT_LOOP").max_output_tokens, 8192);
+  assert.equal(budgetForRoute("AGENT_LOOP").timeout_ms, 90000);
   assert.ok(budgetForRoute("AGENT_LOOP").max_steps >= 2);
 
   // 返回副本，调用方修改不会污染全局预算表。
@@ -120,6 +128,9 @@ test("fast model fallback runs only when rules miss and marks planner=model", as
   assert.equal(gateway.callCount, 1);
   assert.equal(gateway.calls[0]?.budget.model_tier, "fast");
   assert.equal(gateway.calls[0]?.budget.max_steps, 0);
+  // 思考模型兜底分类也需要足够输出预算，避免只输出思考就被截断。
+  assert.equal(gateway.calls[0]?.budget.max_output_tokens, 256);
+  assert.equal(gateway.calls[0]?.budget.timeout_ms, 15000);
 });
 
 test("model fallback never emits DIRECT_QUERY and rejects unknown labels", async () => {

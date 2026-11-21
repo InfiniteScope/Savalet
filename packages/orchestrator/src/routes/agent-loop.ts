@@ -7,12 +7,7 @@ import type {
   UserProfileCategory,
 } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
-import {
-  LlmGatewayError,
-  type GatewayResponse,
-  type PromptEnvelope,
-  type UsageMeter,
-} from "@savalet/llm-gateway";
+import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import {
   ToolRuntime,
   createCoreToolAdapters,
@@ -27,22 +22,23 @@ import {
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import {
-  JSON_INSTRUCTION,
+  MARKDOWN_ANSWER_INSTRUCTION,
   MAX_AGENT_OBSERVATIONS,
   MAX_AGENT_OBSERVATION_CHARS,
   MAX_PROMPT_EVIDENCE,
   buildSystemRules,
-  errorCode,
   evidenceSummary,
+  generateWithTrace,
   isEvidenceLike,
   isRecord,
   locationLabel,
   nowMs,
   safeLabel,
+  sanitizeReasoning,
+  traceStep,
   truncate,
   uniqueStrings,
   versionFor,
-  withTimeout,
 } from "../shared.ts";
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
 
@@ -92,6 +88,33 @@ function formatToolObservation(call: { tool_name: string }, result: ToolResult):
     serialized = `{"tool_name":"${call.tool_name}","status":"${result.status}"}`;
   }
   return `工具 ${call.tool_name} 返回：${redactText(truncate(serialized, MAX_AGENT_OBSERVATION_CHARS))}`;
+}
+
+function describeToolCall(call: { tool_name: string; arguments: Record<string, unknown> }): string {
+  const args = call.arguments ?? {};
+  const priorityKeys = ["query", "doc_id", "rel_path", "path", "workspace_id", "key", "scope"];
+  for (const key of priorityKeys) {
+    const value = args[key];
+    if (typeof value === "string" && value.length > 0) {
+      return `${key}: ${value}`;
+    }
+  }
+  try {
+    return JSON.stringify(args);
+  } catch {
+    return call.tool_name;
+  }
+}
+
+function traceStatusFor(result: ToolResult): "success" | "denied" | "failed" | "pending_approval" {
+  if (
+    result.status === "success" ||
+    result.status === "denied" ||
+    result.status === "pending_approval"
+  ) {
+    return result.status;
+  }
+  return "failed";
 }
 
 function resolveBaseRuntime(deps: OrchestratorDeps): ToolRuntime {
@@ -255,6 +278,7 @@ export async function handleAgentLoop(
   let completed = false;
   let pendingApproval: string | undefined;
   let stoppedEarly = false;
+  let reasoningText = "";
 
   for (let step = 0; step < budget.max_steps; step += 1) {
     const current = nowMs(deps);
@@ -270,7 +294,7 @@ export async function handleAgentLoop(
         ...buildSystemRules(ctx.viewer.role),
         ...profilePrefix,
         "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。",
-        JSON_INSTRUCTION,
+        MARKDOWN_ANSWER_INSTRUCTION,
       ],
       dynamic_suffix: [
         `用户问题：${ctx.message}`,
@@ -284,32 +308,21 @@ export async function handleAgentLoop(
       ],
     };
 
-    let response: GatewayResponse | null = null;
-    try {
-      response = await withTimeout(
-        deps.llm.generate(envelope, stepBudget, {
-          tools: toolSpecs,
-        }),
-        remainingTimeout,
-        "AGENT_LOOP 单步模型调用超时",
-      );
-      meter.record(response.usage);
-    } catch (error) {
-      const code = error instanceof LlmGatewayError ? error.code : errorCode(error);
-      warnings.push(`LLM_ERROR:${safeLabel(code)}`);
-      if (
-        code === "TIMEOUT" ||
-        code === "INPUT_BUDGET_EXCEEDED" ||
-        code === "OUTPUT_BUDGET_EXCEEDED"
-      ) {
-        warnings.push("BUDGET_EXHAUSTED");
-      }
-      stoppedEarly = true;
-      break;
-    }
+    const response = await generateWithTrace(
+      deps.llm,
+      deps,
+      envelope,
+      stepBudget,
+      meter,
+      warnings,
+      { tools: toolSpecs },
+    );
     if (!response) {
       stoppedEarly = true;
       break;
+    }
+    if (typeof response.reasoning === "string" && response.reasoning.trim().length > 0) {
+      reasoningText += `${reasoningText.length > 0 ? "\n\n" : ""}${response.reasoning}`;
     }
 
     const responseText = typeof response.text === "string" ? response.text.trim() : "";
@@ -326,7 +339,21 @@ export async function handleAgentLoop(
 
     let stopAfterTools = false;
     for (const call of toolCalls) {
-      const result = await runtime.invoke(ctx, call);
+      const result = await traceStep(
+        deps,
+        {
+          tool_name: call.tool_name,
+          call_id: call.call_id,
+          summary: describeToolCall(call),
+          status: traceStatusFor,
+          result_summary: (value) =>
+            value.status === "success"
+              ? `返回 ${Array.isArray(value.evidence_ids) ? value.evidence_ids.length : 0} 条证据`
+              : `状态：${value.status}`,
+          preview: (value) => JSON.stringify(value.content ?? {}),
+        },
+        () => runtime.invoke(ctx, call),
+      );
       collectToolEvidence(result, scopes, collected);
       observations.push(formatToolObservation(call, result));
       while (observations.length > MAX_AGENT_OBSERVATIONS) {
@@ -428,6 +455,9 @@ export async function handleAgentLoop(
             "AGENT_LOOP",
           ),
         }
+      : {}),
+    ...(reasoningText.trim().length > 0
+      ? { reasoning: sanitizeReasoning(reasoningText) }
       : {}),
     content_version: versionFor(review.evidence_ids, evidences, "none"),
     warnings: uniqueStrings([...warnings, ...review.warnings]),

@@ -1,7 +1,7 @@
 import type { Evidence, RequestContext } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import { reviewEvidenceSummaries } from "../review.ts";
-import { changeTime, errorCode, isEvidenceLike, safeLabel } from "../shared.ts";
+import { changeTime, errorCode, isEvidenceLike, safeLabel, traceStep } from "../shared.ts";
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
 
 type DirectIntent = "recent" | "count" | "tags" | "catalog";
@@ -62,11 +62,27 @@ export async function handleDirectQuery(
   const warnings: string[] = [];
 
   if (intent === "recent") {
-    const result = await deps.ipc.recentChanges({
-      visible_scopes: scopes,
-      ...(workspaceId ? { workspace_id: workspaceId } : {}),
-      limit: 20,
-    });
+    const result = await traceStep(
+      deps,
+      {
+        tool_name: "ipc.recentChanges",
+        label: "查询近期变更",
+        summary: workspaceId ? `工作区：${workspaceId}` : "全部可见范围",
+        result_summary: (value) =>
+          `共 ${Array.isArray(value.changes) ? value.changes.length : 0} 条变更`,
+        preview: (value) =>
+          (Array.isArray(value.changes) ? value.changes : [])
+            .slice(0, 3)
+            .map((change) => `${change.change_type} ${change.rel_path}`)
+            .join("\n"),
+      },
+      () =>
+        deps.ipc.recentChanges({
+          visible_scopes: scopes,
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          limit: 20,
+        }),
+    );
     const rawChanges = Array.isArray(result.changes) ? result.changes : [];
     const monthFilter = parseMonthFilter(ctx.message);
     const scopedChanges = rawChanges.filter(
@@ -112,12 +128,28 @@ export async function handleDirectQuery(
     };
   }
 
-  const result = await deps.ipc.listCatalog({
-    visible_scopes: scopes,
-    ...(workspaceId ? { workspace_id: workspaceId } : {}),
-    limit: 50,
-    offset: 0,
-  });
+  const result = await traceStep(
+    deps,
+    {
+      tool_name: "ipc.listCatalog",
+      label: "列出知识库清单",
+      summary: workspaceId ? `工作区：${workspaceId}` : "全部可见范围",
+      result_summary: (value) =>
+        `共 ${typeof value.total === "number" ? value.total : 0} 个文件`,
+      preview: (value) =>
+        (Array.isArray(value.files) ? value.files : [])
+          .slice(0, 3)
+          .map((file) => file.rel_path)
+          .join("\n"),
+    },
+    () =>
+      deps.ipc.listCatalog({
+        visible_scopes: scopes,
+        ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        limit: 50,
+        offset: 0,
+      }),
+  );
   const rawFiles = Array.isArray(result.files) ? result.files : [];
   const files = rawFiles
     .filter(
@@ -154,13 +186,29 @@ export async function handleDirectQuery(
     const tag = extractTagQuery(ctx.message);
     if (tag) {
       try {
-        const search = await deps.ipc.searchIndex({
-          visible_scopes: scopes,
-          ...(workspaceId ? { workspace_id: workspaceId } : {}),
-          query: tag,
-          mode: "lexical",
-          top_k: 20,
-        });
+        const search = await traceStep(
+          deps,
+          {
+            tool_name: "ipc.searchIndex",
+            label: "检索知识库",
+            summary: `标签：${tag}`,
+            result_summary: (value) =>
+              `命中 ${Array.isArray(value.hits) ? value.hits.length : 0} 条`,
+            preview: (value) =>
+              (Array.isArray(value.hits) ? value.hits : [])
+                .slice(0, 3)
+                .map((evidence) => `[${evidence.evidence_id}] ${evidence.title ?? ""}`)
+                .join("\n"),
+          },
+          () =>
+            deps.ipc.searchIndex({
+              visible_scopes: scopes,
+              ...(workspaceId ? { workspace_id: workspaceId } : {}),
+              query: tag,
+              mode: "lexical",
+              top_k: 20,
+            }),
+        );
         const matched = (Array.isArray(search.hits) ? search.hits : []).filter(
           (evidence): evidence is Evidence =>
             isEvidenceLike(evidence) &&

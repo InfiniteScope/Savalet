@@ -80,6 +80,7 @@ export {
   APP_SERVER_VERSION,
   createSavaletServer,
   type AppRequestHandler,
+  type FolderPickResult,
   type SavaletServer,
   type SavaletServerOptions,
 } from "./server.ts";
@@ -123,6 +124,7 @@ export async function startServerFromConfig(
     ...(options.env ? { env: options.env } : {}),
     ...(options.cwd ? { cwd: options.cwd } : {}),
     ...(options.services ? { services: options.services } : {}),
+    config_path: loaded.source_path,
   });
   await server.listen();
   return { server, source_path: loaded.source_path };

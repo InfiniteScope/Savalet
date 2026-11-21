@@ -21,11 +21,18 @@ export interface GatewayToolSpec {
   parameters: Record<string, unknown>;
 }
 
+export interface GatewayStreamDelta {
+  kind: "reasoning" | "text";
+  delta: string;
+}
+
 export interface GatewayRequestOptions {
   tools?: GatewayToolSpec[];
   tool_choice?: "auto" | "none";
   temperature?: number;
   signal?: AbortSignal;
+  /** 传入后启用真实 SSE 流式输出，逐块回调思考过程与正文。 */
+  onDelta?: (chunk: GatewayStreamDelta) => void;
 }
 
 export interface GatewayResponse {
@@ -33,6 +40,8 @@ export interface GatewayResponse {
   usage: AnswerUsage;
   /** 仅在模型请求调用工具时存在。 */
   tool_calls?: LlmToolCall[];
+  /** 思考模型（如 DeepSeek reasoning_content）的思考过程。 */
+  reasoning?: string;
 }
 
 export interface LlmGateway {
@@ -259,6 +268,7 @@ export interface MockGatewayCall {
 
 export interface MockGatewayReply {
   text?: string;
+  reasoning?: string;
   tool_calls?: LlmToolCall[];
   input_tokens?: number;
   output_tokens?: number;
@@ -314,6 +324,7 @@ export class MockLlmGateway implements LlmGateway {
     }
 
     const text = typeof reply.text === "string" ? reply.text : "";
+    const reasoning = typeof reply.reasoning === "string" ? reply.reasoning : "";
     const toolCalls = Array.isArray(reply.tool_calls) ? reply.tool_calls : [];
     const estimatedInput = estimateEnvelopeTokens(envelope, options);
     const inputTokens =
@@ -321,7 +332,9 @@ export class MockLlmGateway implements LlmGateway {
     const outputTokens =
       reply.output_tokens !== undefined
         ? nonNegativeInteger(reply.output_tokens)
-        : estimateTokens(text + (toolCalls.length > 0 ? JSON.stringify(toolCalls) : ""));
+        : estimateTokens(
+            reasoning + text + (toolCalls.length > 0 ? JSON.stringify(toolCalls) : ""),
+          );
 
     if (inputTokens > budget.max_input_tokens) {
       throw new LlmGatewayError(
@@ -336,6 +349,15 @@ export class MockLlmGateway implements LlmGateway {
       );
     }
 
+    if (typeof options.onDelta === "function") {
+      try {
+        if (reasoning.length > 0) options.onDelta({ kind: "reasoning", delta: reasoning });
+        if (text.length > 0) options.onDelta({ kind: "text", delta: text });
+      } catch {
+        // 前端消费端异常不得破坏网关返回。
+      }
+    }
+
     return {
       text,
       usage: {
@@ -347,6 +369,7 @@ export class MockLlmGateway implements LlmGateway {
         latency_ms: nonNegativeInteger(reply.latency_ms ?? this.options.latency_ms),
       },
       ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      ...(reasoning.length > 0 ? { reasoning } : {}),
     };
   }
 }
@@ -439,6 +462,223 @@ function parseToolCalls(raw: unknown, callIndex: number): LlmToolCall[] {
   return calls;
 }
 
+function extractReasoningText(message: Record<string, unknown>): string {
+  const value = message.reasoning_content ?? message.reasoning;
+  return typeof value === "string" ? value : "";
+}
+
+function parseUsageBody(usageBody: Record<string, unknown>): {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  hasUsage: boolean;
+} {
+  const promptDetails: Record<string, unknown> = isRecord(usageBody.prompt_tokens_details)
+    ? usageBody.prompt_tokens_details
+    : {};
+  let cachedTokens = nonNegativeInteger(promptDetails.cached_tokens);
+  if (cachedTokens === 0) {
+    cachedTokens = nonNegativeInteger(usageBody.cache_read_input_tokens);
+  }
+  return {
+    inputTokens: nonNegativeInteger(usageBody.prompt_tokens),
+    outputTokens: nonNegativeInteger(usageBody.completion_tokens),
+    cachedTokens,
+    hasUsage: Object.keys(usageBody).length > 0,
+  };
+}
+
+interface StreamToolCallState {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+interface StreamAssembly {
+  text: string;
+  reasoning: string;
+  toolCalls: Map<number, StreamToolCallState>;
+  usage: Record<string, unknown> | null;
+  sawData: boolean;
+  raw: string;
+}
+
+function createStreamAssembly(): StreamAssembly {
+  return {
+    text: "",
+    reasoning: "",
+    toolCalls: new Map<number, StreamToolCallState>(),
+    usage: null,
+    sawData: false,
+    raw: "",
+  };
+}
+
+function emitDelta(
+  onDelta: GatewayRequestOptions["onDelta"],
+  kind: GatewayStreamDelta["kind"],
+  delta: string,
+): void {
+  if (typeof onDelta !== "function" || delta.length === 0) return;
+  try {
+    onDelta({ kind, delta });
+  } catch {
+    // 消费端异常不得影响流式解析。
+  }
+}
+
+function processStreamPayload(
+  payload: unknown,
+  state: StreamAssembly,
+  onDelta: GatewayRequestOptions["onDelta"],
+): void {
+  if (!isRecord(payload)) return;
+  state.sawData = true;
+
+  if (isRecord(payload.usage)) {
+    state.usage = payload.usage;
+  }
+
+  const choices = Array.isArray(payload.choices) ? payload.choices : [];
+  for (const rawChoice of choices) {
+    if (!isRecord(rawChoice)) continue;
+    const delta: Record<string, unknown> = isRecord(rawChoice.delta)
+      ? rawChoice.delta
+      : isRecord(rawChoice.message)
+        ? rawChoice.message
+        : {};
+
+    const reasoningDelta = extractReasoningText(delta);
+    if (reasoningDelta.length > 0) {
+      state.reasoning += reasoningDelta;
+      emitDelta(onDelta, "reasoning", reasoningDelta);
+    }
+
+    const contentDelta = extractMessageText(delta.content);
+    if (contentDelta.length > 0) {
+      state.text += contentDelta;
+      emitDelta(onDelta, "text", contentDelta);
+    }
+
+    const rawToolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+    rawToolCalls.forEach((rawCall, fallbackIndex) => {
+      if (!isRecord(rawCall)) return;
+      const index =
+        typeof rawCall.index === "number" && Number.isFinite(rawCall.index)
+          ? Math.max(0, Math.floor(rawCall.index))
+          : fallbackIndex;
+      const fn: Record<string, unknown> = isRecord(rawCall.function) ? rawCall.function : {};
+      const current = state.toolCalls.get(index) ?? { id: "", name: "", arguments: "" };
+      if (typeof rawCall.id === "string" && rawCall.id.length > 0) current.id = rawCall.id;
+      if (typeof fn.name === "string" && fn.name.length > 0) {
+        // 多数服务商只在首帧给出完整函数名；若重复给出同名，不要盲目拼接。
+        if (current.name.length === 0) {
+          current.name = fn.name;
+        } else if (fn.name !== current.name && !current.name.endsWith(fn.name)) {
+          current.name += fn.name;
+        }
+      }
+      if (typeof fn.arguments === "string") {
+        current.arguments += fn.arguments;
+      } else if (isRecord(fn.arguments)) {
+        try {
+          current.arguments += JSON.stringify(fn.arguments);
+        } catch {
+          // 忽略不可序列化的参数片段。
+        }
+      }
+      state.toolCalls.set(index, current);
+    });
+  }
+}
+
+function finalizeStreamToolCalls(state: StreamAssembly): LlmToolCall[] {
+  const calls: LlmToolCall[] = [];
+  const entries = [...state.toolCalls.entries()].sort((a, b) => a[0] - b[0]);
+  for (const [index, entry] of entries) {
+    if (entry.name.length === 0) continue;
+    let args: Record<string, unknown> = {};
+    if (entry.arguments.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(entry.arguments);
+        if (isRecord(parsed)) args = parsed;
+      } catch {
+        args = {};
+      }
+    }
+    calls.push({
+      call_id: entry.id.length > 0 ? entry.id : `call_stream_${index}`,
+      tool_name: entry.name,
+      arguments: args,
+    });
+  }
+  return calls;
+}
+
+async function consumeSseResponse(
+  response: Response,
+  onDelta: GatewayRequestOptions["onDelta"],
+): Promise<StreamAssembly> {
+  const state = createStreamAssembly();
+  const body = response.body;
+  if (!body) return state;
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const flushBlock = (block: string): void => {
+    const dataLines: string[] = [];
+    for (const rawLine of block.replace(/\r\n/g, "\n").split("\n")) {
+      const line = rawLine.trim();
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const data = dataLines.join("\n").trim();
+    if (data.length === 0 || data === "[DONE]") return;
+    try {
+      processStreamPayload(JSON.parse(data), state, onDelta);
+    } catch {
+      // 单帧损坏不终止整个流；其余帧继续解析。
+    }
+  };
+
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      const decoded = decoder.decode(chunk.value, { stream: true });
+      state.raw += decoded;
+      // 统一处理 \n\n 与 \r\n\r\n 两种 SSE 分帧。
+      buffer = `${buffer}${decoded}`.replace(/\r\n/g, "\n");
+      let boundary = buffer.indexOf("\n\n");
+      while (boundary >= 0) {
+        flushBlock(buffer.slice(0, boundary));
+        buffer = buffer.slice(boundary + 2);
+        boundary = buffer.indexOf("\n\n");
+      }
+    }
+    const tail = decoder.decode();
+    state.raw += tail;
+    buffer = `${buffer}${tail}`.replace(/\r\n/g, "\n");
+    if (buffer.trim().length > 0) flushBlock(buffer);
+  } finally {
+    reader.releaseLock();
+  }
+
+  // 某些兼容端点声明 event-stream 却直接返回普通 JSON；这里兜底按 JSON 解析。
+  if (!state.sawData && state.raw.trim().startsWith("{")) {
+    try {
+      processStreamPayload(JSON.parse(state.raw), state, onDelta);
+    } catch {
+      // 保持 sawData=false，由调用方报告 INVALID_RESPONSE。
+    }
+  }
+  return state;
+}
+
 /**
  * OpenAI-compatible 双档模型适配器。
  *
@@ -481,6 +721,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
     }
 
     const messages = assemblePromptMessages(envelope);
+    const streaming = typeof options.onDelta === "function";
     const requestBody: Record<string, unknown> = {
       model,
       messages: [
@@ -490,8 +731,11 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         { role: "user", content: messages.user.length > 0 ? messages.user : "（空输入）" },
       ],
       max_tokens: budget.max_output_tokens,
-      stream: false,
+      stream: streaming,
     };
+    if (streaming) {
+      requestBody.stream_options = { include_usage: true };
+    }
     const temperature = options.temperature ?? this.config.temperature;
     if (typeof temperature === "number" && Number.isFinite(temperature)) {
       requestBody.temperature = temperature;
@@ -510,7 +754,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
 
     const headers: Record<string, string> = {
       "content-type": "application/json",
-      accept: "application/json",
+      accept: streaming ? "text/event-stream, application/json" : "application/json",
     };
     if (typeof this.config.apiKey === "string" && this.config.apiKey.length > 0) {
       headers.authorization = `Bearer ${this.config.apiKey}`;
@@ -588,24 +832,108 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         throw new LlmGatewayError("UPSTREAM_ERROR", "无法连接模型服务", { cause });
       }
 
+      const contentType = String(response.headers.get("content-type") ?? "").toLowerCase();
+      const isEventStream = contentType.includes("text/event-stream");
       const latencyMs = Date.now() - startedAt;
-      let data: unknown;
-      try {
-        data = await response.json();
-      } catch (cause) {
-        throw new LlmGatewayError("INVALID_RESPONSE", "模型服务返回了非 JSON 响应", {
-          status: response.status,
-          cause,
-        });
-      }
-      if (!isRecord(data)) {
-        throw new LlmGatewayError("INVALID_RESPONSE", "模型服务响应不是 JSON 对象", {
-          status: response.status,
-        });
+
+      if (!isEventStream) {
+        let data: unknown;
+        try {
+          data = await response.json();
+        } catch (cause) {
+          throw new LlmGatewayError("INVALID_RESPONSE", "模型服务返回了非 JSON 响应", {
+            status: response.status,
+            cause,
+          });
+        }
+        if (!isRecord(data)) {
+          throw new LlmGatewayError("INVALID_RESPONSE", "模型服务响应不是 JSON 对象", {
+            status: response.status,
+          });
+        }
+
+        if (!response.ok) {
+          const errorBody: Record<string, unknown> = isRecord(data.error) ? data.error : {};
+          const upstreamMessage =
+            typeof errorBody.message === "string"
+              ? sanitizeErrorMessage(errorBody.message)
+              : `模型服务请求失败（HTTP ${response.status}）`;
+          throw new LlmGatewayError("UPSTREAM_ERROR", upstreamMessage, {
+            status: response.status,
+          });
+        }
+
+        const choices = Array.isArray(data.choices) ? data.choices : [];
+        const firstChoice: Record<string, unknown> = isRecord(choices[0]) ? choices[0] : {};
+        const message: Record<string, unknown> = isRecord(firstChoice.message)
+          ? firstChoice.message
+          : {};
+        const text = extractMessageText(message.content);
+        const reasoning = extractReasoningText(message);
+        const toolCalls = parseToolCalls(message.tool_calls, Date.now());
+        if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
+          throw new LlmGatewayError("INVALID_RESPONSE", "模型响应既没有正文也没有工具调用", {
+            status: response.status,
+          });
+        }
+
+        const usage = parseUsageBody(isRecord(data.usage) ? data.usage : {});
+        const inputTokens =
+          usage.hasUsage && usage.inputTokens > 0 ? usage.inputTokens : estimate.input_tokens;
+        const outputTokens =
+          usage.hasUsage && usage.outputTokens > 0
+            ? usage.outputTokens
+            : estimateTokens(
+                reasoning +
+                  text +
+                  (toolCalls.length > 0 ? JSON.stringify(toolCalls) : ""),
+              );
+
+        if (inputTokens > budget.max_input_tokens) {
+          throw new LlmGatewayError(
+            "INPUT_BUDGET_EXCEEDED",
+            `模型报告输入 ${inputTokens} tokens，超过上限 ${budget.max_input_tokens}`,
+            { status: response.status },
+          );
+        }
+        if (outputTokens > budget.max_output_tokens) {
+          throw new LlmGatewayError(
+            "OUTPUT_BUDGET_EXCEEDED",
+            `模型报告输出 ${outputTokens} tokens，超过上限 ${budget.max_output_tokens}`,
+            { status: response.status },
+          );
+        }
+
+        // 上游忽略 stream 参数返回普通 JSON 时，仍向调用方补发一次完整增量。
+        if (typeof options.onDelta === "function") {
+          emitDelta(options.onDelta, "reasoning", reasoning);
+          emitDelta(options.onDelta, "text", text);
+        }
+
+        return {
+          text,
+          usage: {
+            model_calls: 1,
+            model_tier: budget.model_tier,
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            cached_tokens: usage.cachedTokens,
+            latency_ms: latencyMs,
+          },
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+          ...(reasoning.length > 0 ? { reasoning } : {}),
+        };
       }
 
       if (!response.ok) {
-        const errorBody: Record<string, unknown> = isRecord(data.error) ? data.error : {};
+        // 错误响应通常仍是 JSON；尽量解析服务商错误消息但不泄露密钥。
+        let errorBody: Record<string, unknown> = {};
+        try {
+          const data = await response.json();
+          if (isRecord(data)) errorBody = isRecord(data.error) ? data.error : data;
+        } catch {
+          errorBody = {};
+        }
         const upstreamMessage =
           typeof errorBody.message === "string"
             ? sanitizeErrorMessage(errorBody.message)
@@ -615,32 +943,62 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         });
       }
 
-      const choices = Array.isArray(data.choices) ? data.choices : [];
-      const firstChoice: Record<string, unknown> = isRecord(choices[0]) ? choices[0] : {};
-      const message: Record<string, unknown> = isRecord(firstChoice.message)
-        ? firstChoice.message
-        : {};
-      const text = extractMessageText(message.content);
-      const toolCalls = parseToolCalls(message.tool_calls, Date.now());
-      if (text.length === 0 && toolCalls.length === 0) {
-        throw new LlmGatewayError("INVALID_RESPONSE", "模型响应既没有正文也没有工具调用", {
+      let assembly: StreamAssembly;
+      try {
+        assembly = await Promise.race([
+          consumeSseResponse(response, options.onDelta),
+          timeoutPromise,
+        ]);
+      } catch (cause) {
+        if (cause instanceof LlmGatewayError) throw cause;
+        if (timedOut) {
+          throw new LlmGatewayError(
+            "TIMEOUT",
+            `模型流式请求超时（>${timeoutMs}ms，档位 ${budget.model_tier}）`,
+            { status: response.status, cause },
+          );
+        }
+        if (abortedExternally) {
+          throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", {
+            status: response.status,
+            cause,
+          });
+        }
+        throw new LlmGatewayError("UPSTREAM_ERROR", "模型流式响应中断", {
+          status: response.status,
+          cause,
+        });
+      }
+      if (!assembly.sawData) {
+        throw new LlmGatewayError("INVALID_RESPONSE", "模型流式响应中没有可解析的数据帧", {
           status: response.status,
         });
       }
 
-      const usageBody: Record<string, unknown> = isRecord(data.usage) ? data.usage : {};
-      const promptDetails: Record<string, unknown> = isRecord(usageBody.prompt_tokens_details)
-        ? usageBody.prompt_tokens_details
-        : {};
-      let cachedTokens = nonNegativeInteger(promptDetails.cached_tokens);
-      if (cachedTokens === 0) {
-        cachedTokens = nonNegativeInteger(usageBody.cache_read_input_tokens);
+      const streamToolCalls = finalizeStreamToolCalls(assembly);
+      if (
+        assembly.text.length === 0 &&
+        assembly.reasoning.length === 0 &&
+        streamToolCalls.length === 0
+      ) {
+        throw new LlmGatewayError(
+          "INVALID_RESPONSE",
+          "模型流式响应既没有正文、思考过程也没有工具调用",
+          { status: response.status },
+        );
       }
-      const inputTokens = nonNegativeInteger(usageBody.prompt_tokens, estimate.input_tokens);
-      const outputTokens = nonNegativeInteger(
-        usageBody.completion_tokens,
-        estimateTokens(text + (toolCalls.length > 0 ? JSON.stringify(toolCalls) : "")),
-      );
+
+      const usage = parseUsageBody(assembly.usage ?? {});
+      const inputTokens =
+        usage.hasUsage && usage.inputTokens > 0 ? usage.inputTokens : estimate.input_tokens;
+      const outputTokens =
+        usage.hasUsage && usage.outputTokens > 0
+          ? usage.outputTokens
+          : estimateTokens(
+              assembly.reasoning +
+                assembly.text +
+                (streamToolCalls.length > 0 ? JSON.stringify(streamToolCalls) : ""),
+            );
 
       if (inputTokens > budget.max_input_tokens) {
         throw new LlmGatewayError(
@@ -658,16 +1016,17 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       }
 
       return {
-        text,
+        text: assembly.text,
         usage: {
           model_calls: 1,
           model_tier: budget.model_tier,
           input_tokens: inputTokens,
           output_tokens: outputTokens,
-          cached_tokens: cachedTokens,
-          latency_ms: latencyMs,
+          cached_tokens: usage.cachedTokens,
+          latency_ms: Date.now() - startedAt,
         },
-        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+        ...(streamToolCalls.length > 0 ? { tool_calls: streamToolCalls } : {}),
+        ...(assembly.reasoning.length > 0 ? { reasoning: assembly.reasoning } : {}),
       };
     } finally {
       clearTimeout(timer);

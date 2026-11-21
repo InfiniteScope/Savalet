@@ -6,6 +6,7 @@ import type {
 } from "@savalet/contracts";
 import { effectiveVisibleScopes, evaluatePolicy, redactText } from "@savalet/policy-core";
 import type { OrchestratorDeps, UpsertUserProfileInput } from "./types.ts";
+import { traceStep } from "./shared.ts";
 
 /**
  * 把 `ws_savalet` 这类 workspace_id 映射回 `ws:savalet` / `blog-public` 等可见范围标签。
@@ -159,10 +160,26 @@ export async function loadUserProfilePrefix(
   if (ctx?.viewer?.role !== "owner" || !deps.userProfile) return [];
   const scopeFilter = resolveUserProfileScopeFilter(ctx);
   try {
-    const exported = await deps.userProfile.exportProfile(ctx, {
-      scope_filter: scopeFilter,
-      include_drafts: false,
-    });
+    const exported = await traceStep(
+      deps,
+      {
+        tool_name: "userProfile",
+        label: "读取局部画像",
+        summary: `作用域：${scopeFilter.join(" + ")}`,
+        result_summary: (value) =>
+          `偏好 ${Array.isArray(value.entries) ? value.entries.length : 0} 条`,
+        preview: (value) =>
+          (Array.isArray(value.entries) ? value.entries : [])
+            .slice(0, 3)
+            .map((entry) => `[${entry.category}] ${entry.key}`)
+            .join("\n"),
+      },
+      () =>
+        deps.userProfile!.exportProfile(ctx, {
+          scope_filter: scopeFilter,
+          include_drafts: false,
+        }),
+    );
     const entries = Array.isArray(exported?.entries) ? exported.entries : [];
     const visibleEntries = entries.filter(
       (entry) =>

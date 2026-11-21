@@ -5,17 +5,19 @@ import { loadUserProfilePrefix } from "../profile-context.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import { reviewAnswer, parseModelAnswer } from "../review.ts";
 import {
-  JSON_INSTRUCTION,
+  MARKDOWN_ANSWER_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
   buildSystemRules,
   errorCode,
   extractiveOutcome,
   formatEvidenceList,
+  generateWithTrace,
   isEvidenceLike,
   locationLabel,
   safeLabel,
+  sanitizeReasoning,
+  traceStep,
   truncate,
-  tryGenerate,
   uniqueStrings,
   urlsMatch,
   versionFor,
@@ -51,15 +53,36 @@ export async function handleLocalRag(
   const warnings: string[] = [];
   const collected = new Map<string, Evidence>();
 
+  const searchQuery = buildSearchQuery(ctx.message);
   let hits: Evidence[] = [];
   try {
-    const result = await deps.ipc.searchIndex({
-      visible_scopes: scopes,
-      ...(workspaceId ? { workspace_id: workspaceId } : {}),
-      query: buildSearchQuery(ctx.message),
-      mode: "hybrid",
-      top_k: 6,
-    });
+    const result = await traceStep(
+      deps,
+      {
+        tool_name: "ipc.searchIndex",
+        label: "检索知识库",
+        summary: `关键词：${searchQuery}`,
+        result_summary: (value) =>
+          `命中 ${Array.isArray(value.hits) ? value.hits.length : 0} 条`,
+        preview: (value) =>
+          (Array.isArray(value.hits) ? value.hits : [])
+            .slice(0, 3)
+            .map((evidence) => {
+              const title =
+                typeof evidence?.title === "string" ? evidence.title : "(无标题)";
+              return `[${typeof evidence?.evidence_id === "string" ? evidence.evidence_id : "?"}] ${title}`;
+            })
+            .join("\n"),
+      },
+      () =>
+        deps.ipc.searchIndex({
+          visible_scopes: scopes,
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          query: searchQuery,
+          mode: "hybrid",
+          top_k: 6,
+        }),
+    );
     hits = (Array.isArray(result.hits) ? result.hits : []).filter(
       (evidence): evidence is Evidence =>
         isEvidenceLike(evidence) &&
@@ -101,12 +124,26 @@ export async function handleLocalRag(
         : startLine + 79;
     const endLine = Math.max(startLine, Math.min(startLine + 119, requestedEnd));
     try {
-      const slice = await deps.ipc.sliceDocument({
-        visible_scopes: scopes,
-        doc_id: primary.doc_id,
-        start_line: startLine,
-        end_line: endLine,
-      });
+      const slice = await traceStep(
+        deps,
+        {
+          tool_name: "ipc.sliceDocument",
+          label: "精读原文切片",
+          summary: `${primary.doc_id} L${startLine}-${endLine}`,
+          result_summary: (value) =>
+            `读取 ${Math.max(0, endLine - startLine + 1)} 行${
+              value.truncated ? "（已截断）" : ""
+            }`,
+          preview: (value) => value.evidence?.text ?? "",
+        },
+        () =>
+          deps.ipc.sliceDocument({
+            visible_scopes: scopes,
+            doc_id: primary.doc_id,
+            start_line: startLine,
+            end_line: endLine,
+          }),
+      );
       if (
         isEvidenceLike(slice.evidence) &&
         slice.evidence.source_type !== "web" &&
@@ -137,7 +174,11 @@ export async function handleLocalRag(
 
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
   const envelope: PromptEnvelope = {
-    stable_prefix: [...buildSystemRules(ctx.viewer.role), ...profilePrefix, JSON_INSTRUCTION],
+    stable_prefix: [
+      ...buildSystemRules(ctx.viewer.role),
+      ...profilePrefix,
+      MARKDOWN_ANSWER_INSTRUCTION,
+    ],
     dynamic_suffix: [
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
@@ -148,7 +189,14 @@ export async function handleLocalRag(
       `用户问题：${ctx.message}`,
     ],
   };
-  const response = await tryGenerate(deps.llm, envelope, decision.budget, meter, warnings);
+  const response = await generateWithTrace(
+    deps.llm,
+    deps,
+    envelope,
+    decision.budget,
+    meter,
+    warnings,
+  );
   if (!response) {
     return extractiveOutcome(evidences, warnings, "none", {
       visible_scopes: scopes,
@@ -156,16 +204,20 @@ export async function handleLocalRag(
     });
   }
 
+  const reasoning = sanitizeReasoning(response.reasoning);
   const parsed = parseModelAnswer(
     response.text,
     evidences.map((evidence) => evidence.evidence_id),
   );
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");
-    return extractiveOutcome(evidences, warnings, "none", {
-      visible_scopes: scopes,
-      route: "LOCAL_RAG",
-    });
+    return {
+      ...extractiveOutcome(evidences, warnings, "none", {
+        visible_scopes: scopes,
+        route: "LOCAL_RAG",
+      }),
+      ...(reasoning.length > 0 ? { reasoning } : {}),
+    };
   }
 
   const review = reviewAnswer({
@@ -181,6 +233,7 @@ export async function handleLocalRag(
     ...(review.evidence_ids.length > 0
       ? { evidences: buildEvidenceSummaries(evidences, review.evidence_ids, scopes, "LOCAL_RAG") }
       : {}),
+    ...(reasoning.length > 0 ? { reasoning } : {}),
     content_version: versionFor(review.evidence_ids, evidences, "none"),
     warnings: uniqueStrings([...warnings, ...review.warnings]),
   };

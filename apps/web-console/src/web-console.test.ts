@@ -10,7 +10,8 @@ import {
   listWebConsoleAssets,
 } from "./index.ts";
 import { FALLBACK_ASSETS, loadWebConsoleAssets } from "./assets.ts";
-import { parseInline, parseMarkdown } from "./client/lib/markdown.ts";
+import { dispatchSseBlock } from "./client/lib/api.ts";
+import { normalizeMarkdownSource, parseInline, parseMarkdown } from "./client/lib/markdown.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = join(SRC_DIR, "..");
@@ -123,13 +124,28 @@ test("all network calls are centralized with same-origin credentials", () => {
     "/health",
     "/api/chat/stream",
     "/api/admin/workspaces",
+    "/api/admin/workspaces/pick-folder",
     "/api/admin/scan",
+    "/api/admin/catalog",
+    "/api/admin/document",
     "/api/admin/profile",
     "/api/admin/profile/export",
     "/api/admin/notes/confirm",
   ]) {
     assert.ok(api.includes(endpoint), `api.ts 缺少端点 ${endpoint}`);
   }
+  for (const event of [
+    "thinking_delta",
+    "thinking_done",
+    "tool_start",
+    "tool_end",
+    "route",
+  ]) {
+    assert.ok(api.includes(event), `api.ts 缺少 SSE 事件 ${event}`);
+  }
+  assert.match(api, /params\.set\("q"/, "知识库路径过滤应使用 q 参数");
+  assert.match(api, /method:\s*"DELETE"/, "移除工作区应使用 DELETE");
+  assert.match(api, /scan\?\.scanned_files/, "应兼容工作区注册响应中的 scan 结果");
 });
 
 test("token storage is session-only while localStorage is limited to theme preference", () => {
@@ -180,6 +196,26 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(evidence, /evidence\.excerpt/);
   assert.match(evidence, /visibility/);
   assert.match(evidence, /旧后端仅返回 ID/);
+
+  const trace = clientSource("components/TraceTimeline.tsx");
+  assert.match(trace, /thinking-block/);
+  assert.match(trace, /trace-timeline/);
+  assert.match(trace, /tool-step/);
+  assert.match(trace, /思考中/);
+  assert.match(trace, /展开/);
+
+  const catalog = clientSource("components/CatalogPanel.tsx");
+  assert.match(catalog, /fetchCatalog/);
+  assert.match(catalog, /fetchDocumentSlice/);
+  assert.match(catalog, /加载更多行/);
+  assert.match(catalog, /已索引/);
+
+  assert.match(ownerPanels, /选择本机文件夹/);
+  assert.match(ownerPanels, /添加并建立索引/);
+  assert.match(ownerPanels, /手动新增偏好/);
+  assert.match(app, /TraceTimeline/);
+  assert.match(app, /CatalogPanel/);
+  assert.match(app, /知识库/);
 });
 
 test("safe markdown parser renders citations without trusting raw HTML", () => {
@@ -230,6 +266,131 @@ test("safe markdown parser renders citations without trusting raw HTML", () => {
   assert.ok(safeLink.some((token) => token.kind === "link" && token.href.startsWith("https://")));
 });
 
+test("GFM tables, Chinese punctuation bold and strikethrough render as safe tokens", () => {
+  const blocks = parseMarkdown(
+    [
+      "| 名称 | 说明 | 数量 |",
+      "| :--- | :---: | ---: |",
+      "| **知侍** | `RAG` 检索 | 3 |",
+      "| 证据 | [ev_abc123] | 1 |",
+    ].join("\n"),
+  );
+  const table = blocks.find((block) => block.kind === "table");
+  assert.ok(table && table.kind === "table", "应解析出 GFM 表格");
+  if (table.kind !== "table") return;
+  assert.equal(table.header.length, 3);
+  assert.deepEqual(table.align, ["left", "center", "right"]);
+  assert.equal(table.rows.length, 2);
+  const firstRow = table.rows[0];
+  assert.ok(firstRow?.[0]?.some((token) => token.kind === "strong"));
+  assert.ok(firstRow?.[1]?.some((token) => token.kind === "code"));
+  assert.ok(table.rows[1]?.[1]?.some((token) => token.kind === "citation"));
+
+  const list = parseMarkdown("1. **标题**：正文（含中文括号）\n2. ~~旧结论~~ 与新结论");
+  const first = list[0];
+  assert.ok(first && first.kind === "list" && first.ordered);
+  if (first.kind !== "list") return;
+  const firstTokens = first.items[0]?.tokens ?? [];
+  assert.equal(firstTokens[0]?.kind, "strong");
+  assert.ok(
+    firstTokens.every((token) => token.kind !== "text" || !token.text.includes("**")),
+    "加粗闭合后不得残留裸 **",
+  );
+  const strikeTokens = first.items[1]?.tokens ?? [];
+  assert.ok(strikeTokens.some((token) => token.kind === "strike"));
+
+  const multiple = parseInline("请记住：**重要**，第二点 **也要加粗**，以及 *斜体*。");
+  const strongCount = multiple.filter((token) => token.kind === "strong").length;
+  assert.equal(strongCount, 2);
+  assert.ok(multiple.some((token) => token.kind === "em"));
+  assert.ok(
+    multiple.every((token) => token.kind !== "text" || !token.text.includes("**")),
+    "多段中文加粗不应残留标记",
+  );
+});
+
+test("defensive markdown normalizer extracts answer from cached JSON wrappers", () => {
+  assert.equal(
+    normalizeMarkdownSource('{"answer":"第一段\\n\\n第二段"}'),
+    "第一段\n\n第二段",
+  );
+  assert.equal(
+    normalizeMarkdownSource('{"answer":"未完成\\n\\n第二段'),
+    "未完成\n\n第二段",
+  );
+  assert.equal(normalizeMarkdownSource("普通正文 **加粗**"), "普通正文 **加粗**");
+
+  const truncatedBlocks = parseMarkdown(
+    normalizeMarkdownSource('{"answer":"## 标题\\n\\n- 第一项\\n- 第二项"}'),
+  );
+  assert.ok(truncatedBlocks.some((block) => block.kind === "heading"));
+  assert.ok(truncatedBlocks.some((block) => block.kind === "list"));
+  const rendered = JSON.stringify(truncatedBlocks);
+  assert.ok(!rendered.includes('{"answer"'), "不得把原始 JSON 包裹渲染给用户");
+  assert.ok(!rendered.includes("\\n"), "不得把字面量 \\n 暴露给用户");
+});
+
+test("SSE thinking and tool events are mapped into trace steps", () => {
+  const routes: Array<{ route: string; reason: string; model_tier: string }> = [];
+  const thinking: string[] = [];
+  const thinkingDone: Array<{ text: string; duration_ms: number }> = [];
+  const starts: Array<Record<string, unknown>> = [];
+  const ends: Array<Record<string, unknown>> = [];
+  const deltas: string[] = [];
+
+  dispatchSseBlock(
+    'event: route\ndata: {"route":"LOCAL_RAG","reason":"命中私有笔记","model_tier":"main"}',
+    { onRoute: (payload) => routes.push(payload) },
+  );
+  dispatchSseBlock(
+    'event: thinking_delta\ndata: {"text":"先检查目录…"}',
+    { onThinkingDelta: (text) => thinking.push(text) },
+  );
+  dispatchSseBlock(
+    'event: thinking_done\ndata: {"text":"先检查目录…再检索","duration_ms":2100}',
+    { onThinkingDone: (payload) => thinkingDone.push(payload) },
+  );
+  dispatchSseBlock(
+    'event: tool_start\ndata: {"call_id":"c1","tool_name":"index.search","label":"检索笔记","summary":"Tarjan"}',
+    { onToolStart: (step) => starts.push(step as unknown as Record<string, unknown>) },
+  );
+  dispatchSseBlock(
+    'event: tool_end\ndata: {"call_id":"c1","tool_name":"index.search","label":"检索笔记","status":"success","duration_ms":42,"result_summary":"命中 3 条","preview":"路径：notes/tarjan.md"}',
+    { onToolEnd: (step) => ends.push(step as unknown as Record<string, unknown>) },
+  );
+  dispatchSseBlock('event: delta\ndata: {"text":"正文"}', {
+    onDelta: (text) => deltas.push(text),
+  });
+  dispatchSseBlock('event: text_delta\ndata: {"text":"续写"}', {
+    onDelta: (text) => deltas.push(text),
+  });
+  dispatchSseBlock("event: thinking_delta\ndata: {oops}", {
+    onThinkingDelta: () => {
+      throw new Error("损坏事件不应触发处理");
+    },
+  });
+
+  const done: Array<{ answer?: { reasoning?: string; trace?: Array<{ call_id: string }> } }> = [];
+  dispatchSseBlock(
+    'event: done\ndata: {"answer":{"text":"完成","reasoning":"最终思考","trace":[{"call_id":"c1","tool_name":"index.search","label":"检索笔记","summary":"Tarjan","status":"success"}]}}',
+    { onDone: (payload) => done.push(payload) },
+  );
+
+  assert.deepEqual(routes, [
+    { route: "LOCAL_RAG", reason: "命中私有笔记", model_tier: "main" },
+  ]);
+  assert.deepEqual(thinking, ["先检查目录…"]);
+  assert.deepEqual(thinkingDone, [{ text: "先检查目录…再检索", duration_ms: 2100 }]);
+  assert.equal(starts[0]?.status, "running");
+  assert.equal(starts[0]?.call_id, "c1");
+  assert.equal(ends[0]?.status, "success");
+  assert.equal(ends[0]?.duration_ms, 42);
+  assert.equal(ends[0]?.preview, "路径：notes/tarjan.md");
+  assert.deepEqual(deltas, ["正文", "续写"]);
+  assert.equal(done[0]?.answer?.reasoning, "最终思考");
+  assert.equal(done[0]?.answer?.trace?.[0]?.call_id, "c1");
+});
+
 test("built assets satisfy strict CSP and contain no injection sinks", { skip: !HAS_BUILD }, () => {
   const html = read(join(DIST_DIR, "index.html"));
   assert.match(html, /<script type="module"[^>]+src="\/app\.js"/);
@@ -246,6 +407,11 @@ test("built assets satisfy strict CSP and contain no injection sinks", { skip: !
   assert.ok(appJs.includes("/api/auth/session"));
   assert.ok(appJs.includes("/api/auth/local-bootstrap"));
   assert.ok(appJs.includes("/api/chat/stream"));
+  assert.ok(appJs.includes("/api/admin/catalog"));
+  assert.ok(appJs.includes("/api/admin/document"));
+  assert.ok(appJs.includes("/api/admin/workspaces/pick-folder"));
+  assert.ok(appJs.includes("thinking_delta"));
+  assert.ok(appJs.includes("tool_start"));
   assert.ok(appJs.includes("localStorage"), "仅允许主题偏好使用 localStorage");
 
   for (const file of walk(DIST_DIR)) {

@@ -2,6 +2,7 @@ import type {
   CorpusProfile,
   Evidence,
   EvidenceSummary,
+  ExecutionTraceEvent,
   RequestContext,
   RouteDecision,
   SavaletdClient,
@@ -101,6 +102,8 @@ export interface OrchestratorDeps {
   userProfile?: UserProfileService;
   /** 便于单元测试注入确定时钟。 */
   now?: () => number;
+  /** 可选：实时轨迹事件；SSE 入口据此推送路由、思考与工具进度。 */
+  onTrace?: (event: ExecutionTraceEvent) => void;
 }
 
 export interface RouteOutcome {
@@ -108,6 +111,8 @@ export interface RouteOutcome {
   evidence_ids: string[];
   /** 可选：经终审校验且脱敏后的证据摘要。 */
   evidences?: EvidenceSummary[];
+  /** 可选：模型思考过程（已脱敏）。 */
+  reasoning?: string;
   content_version: string;
   warnings: string[];
 }

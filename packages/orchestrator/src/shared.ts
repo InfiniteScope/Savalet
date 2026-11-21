@@ -1,16 +1,19 @@
 import type {
   Answer,
   Evidence,
+  ExecutionTraceEvent,
   PolicyReasonCode,
   RequestContext,
   RouteDecision,
   RouteKind,
+  TraceStep,
   ViewerRole,
 } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
 import { buildEvidenceSummaries } from "./evidence-summary.ts";
 import {
   LlmGatewayError,
+  type GatewayRequestOptions,
   type GatewayResponse,
   type LlmGateway,
   type PromptEnvelope,
@@ -57,8 +60,16 @@ export function buildSystemRules(role: ViewerRole): string[] {
   return [...COMMON_SYSTEM_RULES, ...styleRules];
 }
 
+/** 兼容旧调用方与历史单测；新路由统一使用 Markdown 直出指令。 */
 export const JSON_INSTRUCTION =
   '最终输出必须是一个 JSON 对象：{"answer": "回答正文", "evidence_ids": ["ev_..."]}，不要输出 JSON 以外的内容。';
+
+/**
+ * 第三波次最终回答指令：直接输出自然 Markdown，避免外层 JSON 被原样展示。
+ * 引用仍然必须写成 `[ev_xxx]`，由终审核验后决定是否保留。
+ */
+export const MARKDOWN_ANSWER_INSTRUCTION =
+  '最终回答请直接输出结构清晰、自然可读的 Markdown 正文：可以使用标题、列表、引用、表格和代码块；严禁把整段回答再包进 {"answer": ...} 这样的 JSON 对象，也不要输出任何 JSON 外层结构或额外字段。关键事实后请用 [ev_xxx] 标注证据编号，且只能引用本轮真实提供的证据。';
 
 export const MAX_PROMPT_EVIDENCE = 8;
 export const MAX_PROMPT_EVIDENCE_CHARS = 2400;
@@ -246,10 +257,11 @@ export async function tryGenerate(
   budget: RouteDecision["budget"],
   meter: UsageMeter,
   warnings: string[],
+  options: GatewayRequestOptions = {},
 ): Promise<GatewayResponse | null> {
   try {
     const response = await withTimeout(
-      llm.generate(envelope, budget),
+      llm.generate(envelope, budget, options),
       budget.timeout_ms,
       "模型请求超出预算超时时间",
     );
@@ -267,6 +279,193 @@ export async function tryGenerate(
     }
     return null;
   }
+}
+
+/**
+ * 请求级流式开关：仅在入口（SSE）显式注入 `onTrace` 时开启，
+ * 避免普通 JSON 请求因为内部轨迹收集而被迫走流式上游。
+ */
+const TRACE_STREAMING = Symbol("savalet.traceStreaming");
+
+export function enableTraceStreaming<T extends OrchestratorDeps>(deps: T): T {
+  Object.defineProperty(deps, TRACE_STREAMING, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return deps;
+}
+
+export function isTraceStreaming(deps: OrchestratorDeps): boolean {
+  return (deps as OrchestratorDeps & { [TRACE_STREAMING]?: boolean })[TRACE_STREAMING] === true;
+}
+
+let traceSequence = 0;
+
+export function nextTraceCallId(toolName: string): string {
+  traceSequence += 1;
+  const label = safeLabel(toolName).replace(/[^A-Za-z0-9_.:-]+/g, "_").slice(0, 40);
+  return `call_${label || "tool"}_${traceSequence}`;
+}
+
+/** 生成脱敏、压平且不超过 240 字的轨迹预览。 */
+export function sanitizePreview(value: unknown, maxChars = 240): string {
+  let raw = "";
+  if (typeof value === "string") {
+    raw = value;
+  } else {
+    try {
+      raw = JSON.stringify(value) ?? "";
+    } catch {
+      raw = String(value);
+    }
+  }
+  const flattened = redactText(raw).replace(/\s+/g, " ").trim();
+  if (flattened.length <= maxChars) return flattened;
+  return `${flattened.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+export function sanitizeReasoning(reasoning: string | undefined, maxChars = 8000): string {
+  if (typeof reasoning !== "string" || reasoning.trim().length === 0) return "";
+  const text = redactText(reasoning);
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n…[truncated]` : text;
+}
+
+const TOOL_LABELS: Readonly<Record<string, string>> = {
+  "ipc.searchIndex": "检索知识库",
+  "ipc.sliceDocument": "精读原文切片",
+  "ipc.listCatalog": "列出知识库清单",
+  "ipc.recentChanges": "查询近期变更",
+  "corpusProfileService": "读取目录画像",
+  "webTools": "站外联网检索",
+  "userProfile": "读取局部画像",
+  "knowledge.search": "检索知识库",
+  "document.slice": "精读原文切片",
+  "catalog.list": "列出知识库清单",
+  "changes.recent": "查询近期变更",
+  "local_notes.write": "受控写入笔记",
+  "user_profile.remember": "记录用户偏好",
+  "blog.search": "检索公开博客",
+  "web.search": "站外联网检索",
+};
+
+export function toolLabel(toolName: string): string {
+  return TOOL_LABELS[toolName] ?? safeLabel(toolName);
+}
+
+export interface TraceStepSpec<T> {
+  tool_name: string;
+  label?: string;
+  summary?: string;
+  call_id?: string;
+  status?: (result: T) => TraceStep["status"];
+  result_summary?: (result: T) => string;
+  preview?: (result: T) => string | undefined;
+}
+
+/**
+ * 统一工具轨迹：调用前发 `tool_start`，调用后发 `tool_end`，异常也会落一条 failed 轨迹。
+ * 错误仍原样抛出，由调用方自行决定降级策略。
+ */
+export async function traceStep<T>(
+  deps: OrchestratorDeps,
+  spec: TraceStepSpec<T>,
+  run: () => Promise<T>,
+): Promise<T> {
+  const callId = spec.call_id ?? nextTraceCallId(spec.tool_name);
+  const label = safeLabel(spec.label ?? toolLabel(spec.tool_name)).slice(0, 64);
+  const onTrace = deps.onTrace;
+  onTrace?.({
+    type: "tool_start",
+    call_id: callId,
+    tool_name: spec.tool_name,
+    label,
+    summary: sanitizePreview(spec.summary ?? "", 160),
+  });
+  const startedAt = nowMs(deps);
+  try {
+    const result = await run();
+    const status = spec.status?.(result) ?? "success";
+    const resultSummary = sanitizePreview(spec.result_summary?.(result) ?? "", 160);
+    const preview = spec.preview?.(result);
+    onTrace?.({
+      type: "tool_end",
+      call_id: callId,
+      tool_name: spec.tool_name,
+      label,
+      status,
+      duration_ms: Math.max(0, nowMs(deps) - startedAt),
+      result_summary: resultSummary,
+      ...(preview ? { preview: sanitizePreview(preview) } : {}),
+    });
+    return result;
+  } catch (error) {
+    onTrace?.({
+      type: "tool_end",
+      call_id: callId,
+      tool_name: spec.tool_name,
+      label,
+      status: "failed",
+      duration_ms: Math.max(0, nowMs(deps) - startedAt),
+      result_summary: "调用失败",
+      preview: sanitizePreview(safeLabel(error instanceof Error ? error.message : error)),
+    });
+    throw error;
+  }
+}
+
+/**
+ * 带轨迹的模型调用：把上游 `onDelta` 转为 `thinking_delta` / `text_delta`，
+ * 并在思考结束后补发 `thinking_done`。未开启 SSE 时行为与 `tryGenerate` 完全一致。
+ */
+export async function generateWithTrace(
+  llm: LlmGateway,
+  deps: OrchestratorDeps,
+  envelope: PromptEnvelope,
+  budget: RouteDecision["budget"],
+  meter: UsageMeter,
+  warnings: string[],
+  options: GatewayRequestOptions = {},
+): Promise<GatewayResponse | null> {
+  const onTrace = deps.onTrace;
+  if (!onTrace || !isTraceStreaming(deps)) {
+    return tryGenerate(llm, envelope, budget, meter, warnings, options);
+  }
+
+  let thinking = "";
+  let thinkingDone = false;
+  const startedAt = nowMs(deps);
+  const finishThinking = (): void => {
+    if (thinkingDone || thinking.length === 0) return;
+    thinkingDone = true;
+    onTrace({
+      type: "thinking_done",
+      text: thinking,
+      duration_ms: Math.max(0, nowMs(deps) - startedAt),
+    });
+  };
+
+  const response = await tryGenerate(llm, envelope, budget, meter, warnings, {
+    ...options,
+    onDelta: (chunk) => {
+      if (chunk.kind === "reasoning") {
+        if (thinkingDone) return;
+        thinking += chunk.delta;
+        onTrace({ type: "thinking_delta", text: chunk.delta });
+      } else {
+        // 正文开始时思考阶段即结束，前端可以立即收起思考面板。
+        finishThinking();
+        onTrace({ type: "text_delta", text: chunk.delta });
+      }
+    },
+  });
+
+  if (thinking.length === 0 && response?.reasoning) {
+    thinking = response.reasoning;
+    onTrace({ type: "thinking_delta", text: thinking });
+  }
+  finishThinking();
+  return response;
 }
 
 export function extractiveOutcome(

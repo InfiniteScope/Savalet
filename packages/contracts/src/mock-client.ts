@@ -117,5 +117,20 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
         reason_code: "ALLOWED",
       };
     },
+
+    async registerWorkspace(params) {
+      return {
+        workspace_id: params.workspace_id,
+        scanned_files: 0,
+        changes_count: 0,
+      };
+    },
+
+    async unregisterWorkspace(params) {
+      return {
+        workspace_id: params.workspace_id,
+        removed_files: 0,
+      };
+    },
   };
 }

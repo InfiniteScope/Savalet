@@ -7,8 +7,8 @@
 
 import { useState } from "react";
 import type { ReactNode } from "react";
-import { parseMarkdown } from "../lib/markdown.ts";
-import type { InlineToken, MarkdownBlock } from "../lib/markdown.ts";
+import { normalizeMarkdownSource, parseMarkdown } from "../lib/markdown.ts";
+import type { InlineToken, MarkdownBlock, TableAlign } from "../lib/markdown.ts";
 
 export interface MarkdownProps {
   source: string;
@@ -82,6 +82,18 @@ function Inline({
                 />
               </em>
             );
+          case "strike":
+            return (
+              <del key={key}>
+                <Inline
+                  tokens={token.tokens}
+                  keyPrefix={key}
+                  onCitation={onCitation}
+                  onCitationHover={onCitationHover}
+                  selectedEvidenceId={selectedEvidenceId}
+                />
+              </del>
+            );
           case "link":
             return (
               <a key={key} className="md-link" href={token.href} target="_blank" rel="noreferrer noopener">
@@ -144,6 +156,12 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
+function alignClass(align: TableAlign): string {
+  if (align === "center") return "md-align-center";
+  if (align === "right") return "md-align-right";
+  return "md-align-left";
+}
+
 function renderBlock(
   block: MarkdownBlock,
   index: number,
@@ -175,9 +193,14 @@ function renderBlock(
     case "code":
       return <CodeBlock key={key} lang={block.lang} code={block.code} />;
     case "list": {
-      const items = block.items.map((tokens, itemIndex) => (
-        <li key={`${key}-item-${itemIndex}`}>
-          <Inline {...inlineProps} tokens={tokens} keyPrefix={`${key}-item-${itemIndex}`} />
+      const items = block.items.map((item, itemIndex) => (
+        <li key={`${key}-item-${itemIndex}`} className="md-list-item">
+          <span className="md-list-text">
+            <Inline {...inlineProps} tokens={item.tokens} keyPrefix={`${key}-item-${itemIndex}`} />
+          </span>
+          {item.children && item.children.length > 0
+            ? item.children.map((child, childIndex) => renderBlock(child, childIndex, props))
+            : null}
         </li>
       ));
       return block.ordered ? (
@@ -188,6 +211,49 @@ function renderBlock(
         <ul key={key} className="md-list md-list-unordered">
           {items}
         </ul>
+      );
+    }
+    case "table": {
+      return (
+        <div key={key} className="md-table-wrap">
+          <table className="md-table">
+            <thead>
+              <tr>
+                {block.header.map((cell, columnIndex) => (
+                  <th
+                    key={`${key}-head-${columnIndex}`}
+                    scope="col"
+                    className={alignClass(block.align[columnIndex] ?? "left")}
+                  >
+                    <Inline
+                      {...inlineProps}
+                      tokens={cell}
+                      keyPrefix={`${key}-head-${columnIndex}`}
+                    />
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {block.rows.map((row, rowIndex) => (
+                <tr key={`${key}-row-${rowIndex}`}>
+                  {row.map((cell, columnIndex) => (
+                    <td
+                      key={`${key}-row-${rowIndex}-${columnIndex}`}
+                      className={alignClass(block.align[columnIndex] ?? "left")}
+                    >
+                      <Inline
+                        {...inlineProps}
+                        tokens={cell}
+                        keyPrefix={`${key}-row-${rowIndex}-${columnIndex}`}
+                      />
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       );
     }
     case "quote":
@@ -204,7 +270,7 @@ function renderBlock(
 }
 
 export function Markdown(props: MarkdownProps) {
-  const source = typeof props.source === "string" ? props.source : "";
+  const source = normalizeMarkdownSource(props.source);
   if (source.trim().length === 0) return null;
   const blocks = parseMarkdown(source);
   return <div className="md-body">{blocks.map((block, index) => renderBlock(block, index, props))}</div>;

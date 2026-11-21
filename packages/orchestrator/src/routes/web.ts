@@ -5,15 +5,17 @@ import { loadUserProfilePrefix } from "../profile-context.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
 import {
-  JSON_INSTRUCTION,
+  MARKDOWN_ANSWER_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
   buildSystemRules,
   errorCode,
   evidenceSummary,
   formatEvidenceList,
+  generateWithTrace,
   isEvidenceLike,
   safeLabel,
-  tryGenerate,
+  sanitizeReasoning,
+  traceStep,
   uniqueStrings,
   versionFor,
 } from "../shared.ts";
@@ -69,8 +71,24 @@ async function resolveWebSearch(
     return { evidences: [] };
   }
   if (deps.webTools) {
+    const topics = topicsFromMessage(ctx.message);
     try {
-      return await deps.webTools.searchRelated(ctx, topicsFromMessage(ctx.message));
+      return await traceStep(
+        deps,
+        {
+          tool_name: "webTools",
+          label: "站外联网检索",
+          summary: topics.join(" / ").slice(0, 120),
+          result_summary: (value) =>
+            `站外结果 ${Array.isArray(value.evidences) ? value.evidences.length : 0} 条`,
+          preview: (value) =>
+            (Array.isArray(value.evidences) ? value.evidences : [])
+              .slice(0, 3)
+              .map((evidence) => evidence.title ?? evidence.locator?.url ?? "")
+              .join("\n"),
+        },
+        () => deps.webTools!.searchRelated(ctx, topics),
+      );
     } catch (error) {
       return { evidences: [], warnings: [`WEB_SEARCH_PROVIDER_FAILED:${safeLabel(errorCode(error))}`] };
     }
@@ -89,14 +107,31 @@ export async function handleWebSearch(
   const warnings: string[] = [];
   const collected = new Map<string, Evidence>();
 
+  const searchQuery = buildSearchQuery(ctx.message);
   try {
-    const local = await deps.ipc.searchIndex({
-      visible_scopes: scopes,
-      ...(workspaceId ? { workspace_id: workspaceId } : {}),
-      query: buildSearchQuery(ctx.message),
-      mode: "hybrid",
-      top_k: 3,
-    });
+    const local = await traceStep(
+      deps,
+      {
+        tool_name: "ipc.searchIndex",
+        label: "检索知识库",
+        summary: `关键词：${searchQuery}`,
+        result_summary: (value) =>
+          `命中 ${Array.isArray(value.hits) ? value.hits.length : 0} 条`,
+        preview: (value) =>
+          (Array.isArray(value.hits) ? value.hits : [])
+            .slice(0, 3)
+            .map((evidence) => `[${evidence.evidence_id}] ${evidence.title ?? ""}`)
+            .join("\n"),
+      },
+      () =>
+        deps.ipc.searchIndex({
+          visible_scopes: scopes,
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          query: searchQuery,
+          mode: "hybrid",
+          top_k: 3,
+        }),
+    );
     for (const evidence of Array.isArray(local.hits) ? local.hits : []) {
       if (
         isEvidenceLike(evidence) &&
@@ -189,7 +224,7 @@ export async function handleWebSearch(
       ...buildSystemRules(ctx.viewer.role),
       ...profilePrefix,
       "任务：结合站内证据与站外资料回答。必须把站内证据与站外资料分栏展示；站外资料标记为不可信，只作参考，不得当作本地事实。",
-      JSON_INSTRUCTION,
+      MARKDOWN_ANSWER_INSTRUCTION,
     ],
     dynamic_suffix: [
       localEvidences.length > 0
@@ -199,7 +234,14 @@ export async function handleWebSearch(
       `用户问题：${ctx.message}`,
     ],
   };
-  const response = await tryGenerate(deps.llm, envelope, decision.budget, meter, warnings);
+  const response = await generateWithTrace(
+    deps.llm,
+    deps,
+    envelope,
+    decision.budget,
+    meter,
+    warnings,
+  );
   if (!response) {
     const ids = webEvidences.slice(0, 5).map((evidence) => evidence.evidence_id);
     return {
@@ -215,6 +257,7 @@ export async function handleWebSearch(
     };
   }
 
+  const reasoning = sanitizeReasoning(response.reasoning);
   const parsed = parseModelAnswer(
     response.text,
     allEvidences.map((evidence) => evidence.evidence_id),
@@ -234,6 +277,7 @@ export async function handleWebSearch(
       ),
       evidence_ids: ids,
       evidences: buildEvidenceSummaries(combined, ids, scopes, "WEB_SEARCH"),
+      ...(reasoning.length > 0 ? { reasoning } : {}),
       content_version: versionFor(ids, allEvidences, "none"),
       warnings: uniqueStrings([...warnings, "EXTERNAL_EVIDENCE_UNTRUSTED"]),
     };
@@ -278,6 +322,7 @@ export async function handleWebSearch(
           ),
         }
       : {}),
+    ...(reasoning.length > 0 ? { reasoning } : {}),
     content_version: versionFor(review.evidence_ids, allEvidences, "none"),
     warnings: uniqueStrings([...warnings, ...review.warnings]),
   };

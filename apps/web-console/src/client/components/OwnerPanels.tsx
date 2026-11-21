@@ -2,12 +2,30 @@
  * 主人态受控面板：工作区索引与局部用户画像。
  *
  * 这里只负责展示与发起请求；身份与权限始终由服务端校验，
- * 前端切换视图不会提升任何权限。
+ * 前端切换视图不会提升任何权限。本机目录的选择、注册与移除入口
+ * 只在 `local` 部署模式且主人已鉴权时出现。
  */
 
 import { useState } from "react";
-import type { ProfileEntry, WorkspaceInfo } from "../lib/types.ts";
-import { RefreshIcon } from "./icons.tsx";
+import type {
+  AuthMode,
+  FolderPickResult,
+  ManualProfileInput,
+  ProfileEntry,
+  WorkspaceInfo,
+} from "../lib/types.ts";
+import { PlusIcon, RefreshIcon } from "./icons.tsx";
+
+export interface WorkspaceAddInput {
+  root_path: string;
+  name: string;
+  allow_owner_write: boolean;
+}
+
+export interface WorkspaceAddResult {
+  scanned_files?: number;
+  changes_count?: number;
+}
 
 export interface WorkspaceSectionProps {
   workspaces: WorkspaceInfo[];
@@ -17,6 +35,30 @@ export interface WorkspaceSectionProps {
   scanning: boolean;
   scanStatus: string;
   canManage: boolean;
+  deploymentMode: AuthMode;
+  onPickFolder: () => Promise<FolderPickResult>;
+  onAddWorkspace: (input: WorkspaceAddInput) => Promise<WorkspaceAddResult>;
+  onRemoveWorkspace: (workspaceId: string) => Promise<void>;
+  onScanWorkspace: (workspaceId: string) => Promise<void>;
+}
+
+const PROTECTED_WORKSPACE_IDS = new Set(["ws_blog_public"]);
+
+function messageOf(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message.length > 0 ? error.message : fallback;
+}
+
+function basename(path: string): string {
+  const segments = path.split(/[\\/]/).filter((segment) => segment.length > 0);
+  return segments.length > 0 ? (segments[segments.length - 1] ?? "") : "";
+}
+
+function isProtectedWorkspace(workspace: WorkspaceInfo): boolean {
+  return (
+    PROTECTED_WORKSPACE_IDS.has(workspace.id) ||
+    workspace.visibility === "blog-public" ||
+    workspace.id.startsWith("ws_blog")
+  );
 }
 
 export function WorkspaceSection({
@@ -27,13 +69,131 @@ export function WorkspaceSection({
   scanning,
   scanStatus,
   canManage,
+  deploymentMode,
+  onPickFolder,
+  onAddWorkspace,
+  onRemoveWorkspace,
+  onScanWorkspace,
 }: WorkspaceSectionProps) {
+  const [path, setPath] = useState("");
+  const [name, setName] = useState("");
+  const [allowOwnerWrite, setAllowOwnerWrite] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [addStatus, setAddStatus] = useState("");
+  const [addError, setAddError] = useState("");
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [cardStatus, setCardStatus] = useState<Record<string, string>>({});
+
+  const localMode = deploymentMode === "local";
+
+  const pickFolder = async (): Promise<void> => {
+    setPicking(true);
+    setAddError("");
+    setAddStatus("");
+    try {
+      const picked = await onPickFolder();
+      if (picked.path.length === 0) {
+        if (picked.cancelled) {
+          setAddStatus("已取消选择。");
+        } else {
+          setAddError(
+            picked.message.length > 0
+              ? `${picked.message}；可直接粘贴本机路径。`
+              : "当前环境无法打开文件夹选择器，可直接粘贴本机路径。",
+          );
+        }
+        return;
+      }
+      setPath(picked.path);
+      if (name.trim().length === 0 && picked.name) setName(picked.name);
+      setAddStatus(`已选择：${picked.path}`);
+    } catch (error) {
+      setAddError(messageOf(error, "无法打开本机文件夹选择器，可直接粘贴路径。"));
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const submitAdd = async (): Promise<void> => {
+    const rootPath = path.trim();
+    if (rootPath.length === 0) {
+      setAddError("请先选择或输入本机文件夹路径。");
+      return;
+    }
+    const displayName = name.trim().length > 0 ? name.trim() : basename(rootPath) || rootPath;
+    setAdding(true);
+    setAddError("");
+    setAddStatus("正在添加工作区并建立索引…");
+    try {
+      const result = await onAddWorkspace({
+        root_path: rootPath,
+        name: displayName,
+        allow_owner_write: allowOwnerWrite,
+      });
+      const scanned = result.scanned_files ?? 0;
+      const changes = result.changes_count ?? 0;
+      setAddStatus(
+        changes > 0
+          ? `已添加并索引 ${scanned} 个文件（${changes} 条变更）。`
+          : `已添加并索引 ${scanned} 个文件。`,
+      );
+      setPath("");
+      setName("");
+      setAllowOwnerWrite(false);
+    } catch (error) {
+      setAddError(messageOf(error, "添加工作区失败"));
+      setAddStatus("");
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  const removeWorkspace = async (workspace: WorkspaceInfo): Promise<void> => {
+    if (isProtectedWorkspace(workspace)) {
+      setAddError("公开博客工作区受保护，不能从前端移除。");
+      setConfirmingId(null);
+      return;
+    }
+    setRemovingId(workspace.id);
+    setAddError("");
+    try {
+      await onRemoveWorkspace(workspace.id);
+      setConfirmingId(null);
+      setCardStatus((current) => ({ ...current, [workspace.id]: "已移除" }));
+    } catch (error) {
+      setAddError(messageOf(error, `移除工作区 ${workspace.name} 失败`));
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
+  const scanOne = async (workspace: WorkspaceInfo): Promise<void> => {
+    setCardStatus((current) => ({ ...current, [workspace.id]: "正在扫描…" }));
+    try {
+      await onScanWorkspace(workspace.id);
+      setCardStatus((current) => ({ ...current, [workspace.id]: "扫描已提交" }));
+    } catch (error) {
+      setCardStatus((current) => ({
+        ...current,
+        [workspace.id]: messageOf(error, "扫描失败"),
+      }));
+    }
+  };
+
   return (
     <section className="panel-section">
       <div className="panel-head">
         <h3 className="panel-title">受控工作区</h3>
+        <button type="button" className="ghost-btn" onClick={onScan} disabled={!canManage || scanning}>
+          <RefreshIcon />
+          {scanning ? "扫描中…" : "刷新索引"}
+        </button>
       </div>
-      <p className="panel-hint">统一检索范围随工作区切换；根目录由服务端配置决定，前端不能提交路径。</p>
+      <p className="panel-hint">
+        统一检索范围随工作区切换；路径规范化和工作区边界由服务端与 Rust 安全核校验。
+      </p>
       {!canManage ? (
         <p className="muted-small">需要主人身份才能查看工作区列表。</p>
       ) : (
@@ -54,13 +214,161 @@ export function WorkspaceSection({
               </option>
             ))}
           </select>
-          <div className="scan-row">
-            <button type="button" className="ghost-btn" onClick={onScan} disabled={scanning}>
-              <RefreshIcon />
-              {scanning ? "正在扫描…" : "刷新工作区索引"}
-            </button>
+          {scanStatus ? (
+            <p className="muted-small" role="status">
+              {scanStatus}
+            </p>
+          ) : null}
+
+          {localMode ? (
+            <div className="workspace-add">
+              <div className="panel-head">
+                <h4 className="panel-title">添加本机目录</h4>
+              </div>
+              <p className="panel-hint">
+                只登记你明确选择的目录；服务端会再次校验路径边界、敏感文件与软链接。
+              </p>
+              <div className="scan-row">
+                <button type="button" className="ghost-btn" onClick={() => void pickFolder()} disabled={picking || adding}>
+                  {picking ? "正在打开…" : "选择本机文件夹"}
+                </button>
+              </div>
+              <label className="field-label" htmlFor="workspace-path">
+                本机文件夹路径
+              </label>
+              <input
+                id="workspace-path"
+                className="text-input"
+                type="text"
+                value={path}
+                placeholder="例如 D:\\Notes 或 /Users/you/notes"
+                onChange={(event) => setPath(event.target.value)}
+              />
+              <label className="field-label" htmlFor="workspace-name">
+                显示名称
+              </label>
+              <input
+                id="workspace-name"
+                className="text-input"
+                type="text"
+                value={name}
+                placeholder="留空则使用文件夹名"
+                onChange={(event) => setName(event.target.value)}
+              />
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={allowOwnerWrite}
+                  onChange={(event) => setAllowOwnerWrite(event.target.checked)}
+                />
+                允许受控写笔记（每次写入仍需人工确认）
+              </label>
+              <div className="scan-row">
+                <button
+                  type="button"
+                  className="primary-btn"
+                  onClick={() => void submitAdd()}
+                  disabled={adding || path.trim().length === 0}
+                >
+                  <PlusIcon />
+                  {adding ? "正在添加并索引…" : "添加并建立索引"}
+                </button>
+              </div>
+              {addStatus ? (
+                <p className="muted-small" role="status">
+                  {addStatus}
+                </p>
+              ) : null}
+              {addError ? <p className="answer-error">{addError}</p> : null}
+            </div>
+          ) : (
+            <p className="workspace-mode-hint">
+              服务器版不提供本机目录选择与移除；工作区由服务端配置维护，WebUI 仅展示受控只读清单。
+            </p>
+          )}
+
+          <div className="workspace-cards">
+            {workspaces.length === 0 ? (
+              <p className="muted-small">暂无已注册工作区。</p>
+            ) : (
+              workspaces.map((workspace) => {
+                const protectedWorkspace = isProtectedWorkspace(workspace);
+                const confirming = confirmingId === workspace.id;
+                const removing = removingId === workspace.id;
+                return (
+                  <article className="workspace-card" key={workspace.id}>
+                    <div className="workspace-card-top">
+                      <div>
+                        <h4 className="workspace-card-name">{workspace.name}</h4>
+                        <p className="workspace-card-id">{workspace.id}</p>
+                      </div>
+                      <div className="workspace-card-tags">
+                        <span className="tag">{workspace.visibility}</span>
+                        <span className={workspace.allow_owner_write ? "tag tag-jade" : "tag"}>
+                          {workspace.allow_owner_write ? "允许受控写笔记" : "只读"}
+                        </span>
+                        {protectedWorkspace ? <span className="tag tag-draft">受保护</span> : null}
+                      </div>
+                    </div>
+                    {workspace.root_path ? (
+                      <p className="workspace-card-path" title={workspace.root_path}>
+                        {workspace.root_path}
+                      </p>
+                    ) : null}
+                    <div className="scan-row">
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        onClick={() => void scanOne(workspace)}
+                        disabled={scanning}
+                      >
+                        <RefreshIcon />
+                        单独扫描
+                      </button>
+                      {localMode && !protectedWorkspace ? (
+                        confirming ? (
+                          <>
+                            <button
+                              type="button"
+                              className="danger-btn"
+                              onClick={() => void removeWorkspace(workspace)}
+                              disabled={removing}
+                            >
+                              {removing ? "正在移除…" : "确认移除"}
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              onClick={() => setConfirmingId(null)}
+                              disabled={removing}
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            onClick={() => setConfirmingId(workspace.id)}
+                          >
+                            移除
+                          </button>
+                        )
+                      ) : null}
+                    </div>
+                    {confirming ? (
+                      <p className="workspace-confirm">移除后该目录的文件会从索引中删除，但不会删除磁盘文件。</p>
+                    ) : null}
+                    {cardStatus[workspace.id] ? (
+                      <p className="muted-small" role="status">
+                        {cardStatus[workspace.id]}
+                      </p>
+                    ) : null}
+                  </article>
+                );
+              })
+            )}
           </div>
-          {scanStatus ? <p className="muted-small" role="status">{scanStatus}</p> : null}
         </>
       )}
     </section>
@@ -71,9 +379,11 @@ export interface ProfileSectionProps {
   entries: ProfileEntry[];
   loading: boolean;
   canManage: boolean;
+  workspaces: WorkspaceInfo[];
   onRefresh: () => void;
   onReview: (entryId: string, action: "confirm" | "reject") => void;
   reviewingId: string | null;
+  onAddEntry: (input: ManualProfileInput) => Promise<void>;
   exportScope: string;
   onExportScopeChange: (scope: string) => void;
   includeDrafts: boolean;
@@ -89,6 +399,14 @@ const STATUS_LABEL: Record<ProfileEntry["status"], string> = {
   rejected: "已驳回",
 };
 
+const CATEGORY_OPTIONS: { value: string; label: string }[] = [
+  { value: "communication", label: "沟通风格" },
+  { value: "coding_style", label: "编码习惯" },
+  { value: "interest", label: "关注领域" },
+  { value: "workflow", label: "工作流" },
+  { value: "constraint", label: "约束红线" },
+];
+
 function statusClass(status: ProfileEntry["status"]): string {
   if (status === "draft") return "tag tag-draft";
   if (status === "rejected") return "tag tag-rejected";
@@ -99,9 +417,11 @@ export function ProfileSection({
   entries,
   loading,
   canManage,
+  workspaces,
   onRefresh,
   onReview,
   reviewingId,
+  onAddEntry,
   exportScope,
   onExportScopeChange,
   includeDrafts,
@@ -111,6 +431,14 @@ export function ProfileSection({
   exporting,
 }: ProfileSectionProps) {
   const [copied, setCopied] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [scope, setScope] = useState("global");
+  const [category, setCategory] = useState("communication");
+  const [key, setKey] = useState("");
+  const [value, setValue] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [formStatus, setFormStatus] = useState("");
+  const [formError, setFormError] = useState("");
 
   const copyPreview = async (): Promise<void> => {
     if (!exportPreview) return;
@@ -120,6 +448,48 @@ export function ProfileSection({
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
       setCopied(false);
+    }
+  };
+
+  const scopeOptions = [
+    { value: "global", label: "global · 跨工作区通用" },
+    ...workspaces
+      .filter(
+        (workspace) =>
+          !workspace.visibility.startsWith("blog-public") &&
+          !workspace.id.startsWith("ws_blog"),
+      )
+      .map((workspace) => ({
+        value: `ws:${workspace.id}`,
+        label: `ws:${workspace.id} · ${workspace.name}`,
+      })),
+  ];
+
+  const submitPreference = async (): Promise<void> => {
+    const trimmedKey = key.trim();
+    const trimmedValue = value.trim();
+    if (trimmedKey.length === 0 || trimmedValue.length === 0) {
+      setFormError("键名与偏好描述都不能为空。");
+      return;
+    }
+    setSubmitting(true);
+    setFormError("");
+    setFormStatus("正在提交偏好…");
+    try {
+      await onAddEntry({
+        scope,
+        category,
+        key: trimmedKey,
+        value: trimmedValue,
+      });
+      setFormStatus("已新增偏好并刷新画像列表。");
+      setKey("");
+      setValue("");
+    } catch (error) {
+      setFormStatus("");
+      setFormError(messageOf(error, "新增偏好失败"));
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -150,6 +520,93 @@ export function ProfileSection({
             <span className="tag tag-jade">已生效 {counts.active}</span>
             <span className="tag">已驳回 {counts.rejected}</span>
           </div>
+
+          <div className="profile-manual">
+            <button
+              type="button"
+              className={formOpen ? "profile-manual-toggle profile-manual-toggle-open" : "profile-manual-toggle"}
+              aria-expanded={formOpen}
+              onClick={() => setFormOpen((current) => !current)}
+            >
+              <span aria-hidden="true">{formOpen ? "▾" : "▸"}</span>
+              手动新增偏好
+            </button>
+            {formOpen ? (
+              <div className="profile-manual-form">
+                <label className="field-label" htmlFor="profile-scope">
+                  作用域
+                </label>
+                <select
+                  id="profile-scope"
+                  className="select-input"
+                  value={scope}
+                  onChange={(event) => setScope(event.target.value)}
+                >
+                  {scopeOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                <label className="field-label" htmlFor="profile-category">
+                  分类
+                </label>
+                <select
+                  id="profile-category"
+                  className="select-input"
+                  value={category}
+                  onChange={(event) => setCategory(event.target.value)}
+                >
+                  {CATEGORY_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}（{option.value}）
+                    </option>
+                  ))}
+                </select>
+                <label className="field-label" htmlFor="profile-key">
+                  键名
+                </label>
+                <input
+                  id="profile-key"
+                  className="text-input"
+                  type="text"
+                  maxLength={80}
+                  value={key}
+                  placeholder="例如 preferred_stack"
+                  onChange={(event) => setKey(event.target.value)}
+                />
+                <label className="field-label" htmlFor="profile-value">
+                  偏好描述
+                </label>
+                <textarea
+                  id="profile-value"
+                  className="text-input profile-value-input"
+                  rows={3}
+                  maxLength={800}
+                  value={value}
+                  placeholder="例如：代码示例优先使用 TypeScript，并保持函数式风格。"
+                  onChange={(event) => setValue(event.target.value)}
+                />
+                <div className="scan-row">
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => void submitPreference()}
+                    disabled={submitting}
+                  >
+                    {submitting ? "正在提交…" : "保存偏好"}
+                  </button>
+                </div>
+                {formStatus ? (
+                  <p className="muted-small" role="status">
+                    {formStatus}
+                  </p>
+                ) : null}
+                {formError ? <p className="answer-error">{formError}</p> : null}
+              </div>
+            ) : null}
+          </div>
+
           <div>
             {entries.length === 0 ? (
               <p className="muted-small" role="status">

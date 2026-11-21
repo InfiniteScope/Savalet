@@ -11,6 +11,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
   ApiError,
+  addProfileEntry,
+  addWorkspace,
   bootstrapAuth,
   confirmNote,
   exportProfile,
@@ -19,6 +21,8 @@ import {
   fetchWorkspaces,
   loginWithToken,
   logoutSession,
+  pickWorkspaceFolder,
+  removeWorkspace,
   reviewProfile,
   scanWorkspace,
   streamChat,
@@ -34,14 +38,19 @@ import type {
   ChatMessage,
   EvidenceSummary,
   HealthPayload,
+  ManualProfileInput,
   PendingApproval,
   ProfileEntry,
+  TraceStep,
   ViewerRole,
   WorkspaceInfo,
 } from "./lib/types.ts";
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
+import { CatalogPanel } from "./components/CatalogPanel.tsx";
+import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection, WorkspaceSection } from "./components/OwnerPanels.tsx";
+import type { WorkspaceAddInput, WorkspaceAddResult } from "./components/OwnerPanels.tsx";
 import { ApprovalDialog, LoginDialog } from "./components/Dialogs.tsx";
 import {
   BookIcon,
@@ -55,8 +64,46 @@ import {
   SunIcon,
 } from "./components/icons.tsx";
 
-type DrawerTab = "evidence" | "workspace" | "profile";
+type DrawerTab = "evidence" | "catalog" | "workspace" | "profile";
 type Notice = { text: string; tone: "info" | "error" } | null;
+
+/** 按 `call_id` 合并轨迹：流式事件先到，最终 answer.trace 作为权威补充。 */
+function mergeTrace(existing: TraceStep[] | undefined, incoming: TraceStep[] | undefined): TraceStep[] {
+  const merged = new Map<string, TraceStep>();
+  for (const step of existing ?? []) merged.set(step.call_id, step);
+  for (const step of incoming ?? []) {
+    const previous = merged.get(step.call_id);
+    if (!previous) {
+      merged.set(step.call_id, step);
+      continue;
+    }
+    merged.set(step.call_id, {
+      ...previous,
+      ...step,
+      duration_ms: step.duration_ms ?? previous.duration_ms,
+      result_summary: step.result_summary ?? previous.result_summary,
+      preview: step.preview ?? previous.preview,
+    });
+  }
+  return [...merged.values()];
+}
+
+function upsertTraceStep(existing: TraceStep[] | undefined, step: TraceStep): TraceStep[] {
+  const steps = existing ?? [];
+  const index = steps.findIndex((candidate) => candidate.call_id === step.call_id);
+  if (index < 0) return [...steps, step];
+  return steps.map((candidate, candidateIndex) =>
+    candidateIndex === index
+      ? {
+          ...candidate,
+          ...step,
+          duration_ms: step.duration_ms ?? candidate.duration_ms,
+          result_summary: step.result_summary ?? candidate.result_summary,
+          preview: step.preview ?? candidate.preview,
+        }
+      : candidate,
+  );
+}
 
 const EXAMPLE_QUESTIONS = [
   "最近更新了哪些文章？",
@@ -117,6 +164,7 @@ export function App() {
   const [sessionId, setSessionId] = useState(() => newSessionId());
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const profileRefreshTimerRef = useRef<number | null>(null);
 
   // ---------- 侧边抽屉 ----------
   const [drawerOpen, setDrawerOpen] = useState(() => {
@@ -135,6 +183,7 @@ export function App() {
   const [workspaceId, setWorkspaceId] = useState("");
   const [scanning, setScanning] = useState(false);
   const [scanStatus, setScanStatus] = useState("");
+  const [catalogRefreshToken, setCatalogRefreshToken] = useState(0);
   const [profileEntries, setProfileEntries] = useState<ProfileEntry[]>([]);
   const [profileLoading, setProfileLoading] = useState(false);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
@@ -241,6 +290,16 @@ export function App() {
     void loadProfile();
   }, [ownerView, isOwner, loadWorkspaces, loadProfile]);
 
+  useEffect(
+    () => () => {
+      if (profileRefreshTimerRef.current !== null) {
+        window.clearTimeout(profileRefreshTimerRef.current);
+        profileRefreshTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   // ---------- 对话操作 ----------
 
   const patchMessage = useCallback(
@@ -312,27 +371,96 @@ export function App() {
               setApproval(pending);
               setApprovalStatus("");
             },
+            onRoute: (payload) => {
+              patchMessage(assistantId, {
+                route: payload.route,
+                routeReason: payload.reason,
+                modelTier: payload.model_tier,
+              });
+            },
+            onThinkingDelta: (delta) => {
+              patchMessage(assistantId, (message) => ({
+                thinking: `${message.thinking ?? ""}${delta}`,
+                thinkingStartedAt: message.thinkingStartedAt ?? Date.now(),
+              }));
+            },
+            onThinkingDone: (payload) => {
+              patchMessage(assistantId, (message) => ({
+                thinking:
+                  payload.text.length > 0 ? payload.text : (message.thinking ?? ""),
+                thinkingDurationMs: payload.duration_ms,
+                thinkingStartedAt: message.thinkingStartedAt ?? null,
+              }));
+            },
+            onToolStart: (step) => {
+              patchMessage(assistantId, (message) => ({
+                trace: upsertTraceStep(message.trace, step),
+              }));
+            },
+            onToolEnd: (step) => {
+              patchMessage(assistantId, (message) => ({
+                trace: upsertTraceStep(message.trace, step),
+              }));
+            },
             onDone: (done) => {
               const answer = done.answer ?? {};
-              patchMessage(assistantId, {
-                streaming: false,
-                text: typeof answer.text === "string" ? answer.text : "",
-                route: answer.route,
-                usage: answer.usage ?? null,
-                evidenceIds: Array.isArray(answer.evidence_ids) ? answer.evidence_ids : [],
-                evidences: Array.isArray(answer.evidences) ? answer.evidences : [],
-                warnings: Array.isArray(answer.warnings) ? answer.warnings : [],
+              patchMessage(assistantId, (message) => {
+                const reasoning =
+                  typeof answer.reasoning === "string" && answer.reasoning.trim().length > 0
+                    ? answer.reasoning
+                    : (message.thinking ?? "");
+                const duration =
+                  typeof message.thinkingDurationMs === "number"
+                    ? message.thinkingDurationMs
+                    : typeof message.thinkingStartedAt === "number"
+                      ? Date.now() - message.thinkingStartedAt
+                      : null;
+                return {
+                  streaming: false,
+                  text:
+                    typeof answer.text === "string" && answer.text.length > 0
+                      ? answer.text
+                      : message.text,
+                  route: answer.route ?? message.route,
+                  usage: answer.usage ?? message.usage ?? null,
+                  evidenceIds: Array.isArray(answer.evidence_ids)
+                    ? answer.evidence_ids
+                    : message.evidenceIds,
+                  evidences: Array.isArray(answer.evidences) ? answer.evidences : message.evidences,
+                  warnings: Array.isArray(answer.warnings) ? answer.warnings : message.warnings,
+                  thinking: reasoning,
+                  thinkingDurationMs: duration,
+                  trace: mergeTrace(
+                    message.trace,
+                    Array.isArray(answer.trace) ? answer.trace : undefined,
+                  ),
+                };
               });
               if (Array.isArray(done.approvals) && done.approvals.length > 0) {
                 setApproval(done.approvals[0]);
                 setApprovalStatus("");
               }
+              if (isOwner) {
+                // 给后端隐式偏好提炼留出落库时间，再静默刷新画像面板。
+                if (profileRefreshTimerRef.current !== null) {
+                  window.clearTimeout(profileRefreshTimerRef.current);
+                }
+                profileRefreshTimerRef.current = window.setTimeout(() => {
+                  profileRefreshTimerRef.current = null;
+                  void loadProfile();
+                }, 600);
+              }
             },
             onError: (reasonCode) => {
-              patchMessage(assistantId, {
+              patchMessage(assistantId, (message) => ({
                 streaming: false,
                 error: `处理失败：${reasonCode}`,
-              });
+                thinkingDurationMs:
+                  message.thinkingDurationMs ??
+                  (typeof message.thinkingStartedAt === "number"
+                    ? Date.now() - message.thinkingStartedAt
+                    : null),
+              }));
             },
           },
           controller.signal,
@@ -344,6 +472,11 @@ export function App() {
               message.text.length > 0
                 ? `${message.text}\n\n（已停止本次生成）`
                 : "（已停止本次生成）",
+            thinkingDurationMs:
+              message.thinkingDurationMs ??
+              (typeof message.thinkingStartedAt === "number"
+                ? Date.now() - message.thinkingStartedAt
+                : null),
           }));
         } else {
           patchMessage(assistantId, (message) => (message.streaming ? { streaming: false } : {}));
@@ -356,6 +489,11 @@ export function App() {
               message.text.length > 0
                 ? `${message.text}\n\n（已停止本次生成）`
                 : "（已停止本次生成）",
+            thinkingDurationMs:
+              message.thinkingDurationMs ??
+              (typeof message.thinkingStartedAt === "number"
+                ? Date.now() - message.thinkingStartedAt
+                : null),
           }));
         } else {
           patchMessage(assistantId, {
@@ -368,7 +506,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [busy, input, isOwner, ownerView, patchMessage, sessionId, workspaceId],
+    [busy, input, isOwner, loadProfile, ownerView, patchMessage, sessionId, workspaceId],
   );
 
   const stopGenerating = useCallback(() => {
@@ -377,6 +515,10 @@ export function App() {
 
   const resetConversation = useCallback(() => {
     abortRef.current?.abort();
+    if (profileRefreshTimerRef.current !== null) {
+      window.clearTimeout(profileRefreshTimerRef.current);
+      profileRefreshTimerRef.current = null;
+    }
     setMessages([]);
     setSessionId(newSessionId());
     setApproval(null);
@@ -462,12 +604,89 @@ export function App() {
       const files = result.results.reduce((sum, item) => sum + Number(item.scanned_files ?? 0), 0);
       const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
       setScanStatus(`扫描完成：${files} 个文件，${changes} 条变更。`);
+      setCatalogRefreshToken((token) => token + 1);
     } catch (error) {
       setScanStatus(describeError(error, "扫描失败"));
     } finally {
       setScanning(false);
     }
   }, [workspaceId]);
+
+  const handleScanWorkspace = useCallback(async (workspaceIdToScan: string): Promise<void> => {
+    try {
+      const result = await scanWorkspace(workspaceIdToScan);
+      const files = result.results.reduce((sum, item) => sum + Number(item.scanned_files ?? 0), 0);
+      const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
+      setCatalogRefreshToken((token) => token + 1);
+      setNotice({
+        text: `工作区扫描完成：${files} 个文件，${changes} 条变更。`,
+        tone: "info",
+      });
+    } catch (error) {
+      throw new Error(describeError(error, "扫描失败"));
+    }
+  }, []);
+
+  const handlePickFolder = useCallback(async () => {
+    try {
+      return await pickWorkspaceFolder();
+    } catch (error) {
+      throw new Error(describeError(error, "无法打开本机文件夹选择器，可直接粘贴路径"));
+    }
+  }, []);
+
+  const handleAddWorkspace = useCallback(
+    async (input: WorkspaceAddInput): Promise<WorkspaceAddResult> => {
+      try {
+        const result = await addWorkspace({
+          path: input.root_path,
+          name: input.name,
+          allow_owner_write: input.allow_owner_write,
+        });
+        await loadWorkspaces();
+        setCatalogRefreshToken((token) => token + 1);
+        setNotice({
+          text: `工作区「${input.name}」已添加并索引 ${result.scanned_files} 个文件。`,
+          tone: "info",
+        });
+        return {
+          scanned_files: result.scanned_files,
+          changes_count: result.changes_count,
+        };
+      } catch (error) {
+        throw new Error(describeError(error, "添加工作区失败"));
+      }
+    },
+    [loadWorkspaces],
+  );
+
+  const handleRemoveWorkspace = useCallback(
+    async (workspaceIdToRemove: string): Promise<void> => {
+      try {
+        await removeWorkspace(workspaceIdToRemove);
+        if (workspaceId === workspaceIdToRemove) setWorkspaceId("");
+        await loadWorkspaces();
+        setCatalogRefreshToken((token) => token + 1);
+        setNotice({ text: "工作区已移除，磁盘文件未被删除。", tone: "info" });
+      } catch (error) {
+        throw new Error(describeError(error, "移除工作区失败"));
+      }
+    },
+    [loadWorkspaces, workspaceId],
+  );
+
+  const handleAddProfile = useCallback(
+    async (input: ManualProfileInput): Promise<void> => {
+      try {
+        await addProfileEntry(input);
+        await loadProfile();
+        setNotice({ text: "偏好已新增并刷新画像列表。", tone: "info" });
+      } catch (error) {
+        throw new Error(describeError(error, "新增偏好失败"));
+      }
+    },
+    [loadProfile],
+  );
 
   const handleReview = useCallback(
     async (entryId: string, action: "confirm" | "reject"): Promise<void> => {
@@ -792,7 +1011,17 @@ export function App() {
                       >
                         <div className="msg-meta">
                           <span>知侍</span>
-                          {message.route ? <span className="route-badge">{message.route}</span> : null}
+                          {message.route ? (
+                            <span
+                              className="route-badge"
+                              title={message.routeReason ? `路由原因：${message.routeReason}` : undefined}
+                            >
+                              {message.route}
+                            </span>
+                          ) : null}
+                          {message.modelTier ? (
+                            <span className="model-tier-badge">{message.modelTier}</span>
+                          ) : null}
                           {usageText(message.usage) ? (
                             <>
                               <span className="meta-separator">·</span>
@@ -806,6 +1035,19 @@ export function App() {
                             </span>
                           ) : null}
                         </div>
+
+                        <TraceTimeline
+                          thinking={message.thinking ?? ""}
+                          thinkingActive={Boolean(
+                            message.streaming &&
+                              message.text.length === 0 &&
+                              typeof message.thinkingDurationMs !== "number" &&
+                              (message.thinking?.trim().length ?? 0) > 0,
+                          )}
+                          thinkingStartedAt={message.thinkingStartedAt ?? null}
+                          thinkingDurationMs={message.thinkingDurationMs ?? null}
+                          trace={message.trace ?? []}
+                        />
 
                         {message.text.length > 0 ? (
                           <Markdown
@@ -924,6 +1166,15 @@ export function App() {
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={drawerTab === "catalog"}
+                  className={drawerTab === "catalog" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                  onClick={() => setDrawerTab("catalog")}
+                >
+                  知识库
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={drawerTab === "workspace"}
                   className={drawerTab === "workspace" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
                   onClick={() => setDrawerTab("workspace")}
@@ -951,6 +1202,13 @@ export function App() {
                 onSelect={(evidenceId) => openEvidence(evidenceId)}
               />
             ) : null}
+            {drawerTab === "catalog" ? (
+              <CatalogPanel
+                workspaces={workspaces}
+                canManage={isOwner}
+                refreshToken={catalogRefreshToken}
+              />
+            ) : null}
             {drawerTab === "workspace" ? (
               <WorkspaceSection
                 workspaces={workspaces}
@@ -960,6 +1218,11 @@ export function App() {
                 scanning={scanning}
                 scanStatus={scanStatus}
                 canManage={isOwner}
+                deploymentMode={authMode}
+                onPickFolder={handlePickFolder}
+                onAddWorkspace={handleAddWorkspace}
+                onRemoveWorkspace={handleRemoveWorkspace}
+                onScanWorkspace={handleScanWorkspace}
               />
             ) : null}
             {drawerTab === "profile" ? (
@@ -967,9 +1230,11 @@ export function App() {
                 entries={profileEntries}
                 loading={profileLoading}
                 canManage={isOwner}
+                workspaces={workspaces}
                 onRefresh={() => void loadProfile()}
                 onReview={(entryId, action) => void handleReview(entryId, action)}
                 reviewingId={reviewingId}
+                onAddEntry={handleAddProfile}
                 exportScope={exportScope}
                 onExportScopeChange={setExportScope}
                 includeDrafts={includeDrafts}

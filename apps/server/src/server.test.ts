@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, parse as parsePath } from "node:path";
 import test from "node:test";
 import type {
   Answer,
@@ -18,6 +18,8 @@ import {
   createEmbeddingBridgeServer,
   createSavaletServer,
   normalizeAppConfig,
+  parseConfigYaml,
+  type FolderPickResult,
   type SavaletAppConfig,
   type SavaletServer,
 } from "./index.ts";
@@ -92,6 +94,8 @@ async function startServer(
     profile?: UserProfileService;
     ipc?: SavaletdClient;
     env?: Record<string, string | undefined>;
+    folderPicker?: () => Promise<FolderPickResult>;
+    configPath?: string | null;
   } = {},
 ): Promise<TestServer> {
   const notesRoot = options.notesRoot ?? mkdtempSync(join(tmpdir(), "savalet-server-"));
@@ -116,6 +120,8 @@ async function startServer(
     cwd: notesRoot,
     ...(options.handler ? { handler: options.handler } : {}),
     ...(options.profile ? { services: { profile_user: options.profile } } : {}),
+    ...(options.folderPicker ? { folder_picker: options.folderPicker } : {}),
+    config_path: options.configPath ?? null,
   });
   await server.listen(0, "127.0.0.1");
   const base = server.url ?? "";
@@ -1066,4 +1072,362 @@ test("mounted Streamable HTTP /mcp and /api/context/brief enforce owner vs guest
   assert.deepEqual(guestBody.scopes_used, ["blog-public"]);
   assert.equal(guestBody.user_profile_markdown, undefined);
   assert.equal(guestBody.evidences.some((e) => e.evidence_id === "ev_private_note"), false);
+});
+
+function parseSse(text: string): Array<{ event: string; data: any }> {
+  return text
+    .split("\n\n")
+    .map((block) => {
+      const eventLine = block.split("\n").find((line) => line.startsWith("event:"));
+      const dataLine = block.split("\n").find((line) => line.startsWith("data:"));
+      return {
+        event: eventLine ? eventLine.slice(6).trim() : "",
+        data: dataLine ? JSON.parse(dataLine.slice(5).trim()) : null,
+      };
+    })
+    .filter((entry) => entry.event.length > 0);
+}
+
+test("SSE stream forwards route, thinking, tool and delta events before done", async (t) => {
+  const { base } = await startServer(t, {
+    handler: async (_ctx, deps) => {
+      const trace = (deps as { onTrace?: (event: unknown) => void }).onTrace;
+      trace?.({ type: "route", route: "LOCAL_RAG", reason: "test", model_tier: "fast" });
+      trace?.({ type: "thinking_delta", text: "先检索。" });
+      trace?.({ type: "thinking_done", text: "先检索。", duration_ms: 12 });
+      trace?.({
+        type: "tool_start",
+        call_id: "call_1",
+        tool_name: "ipc.searchIndex",
+        label: "检索知识库",
+        summary: "tarjan",
+      });
+      trace?.({
+        type: "tool_end",
+        call_id: "call_1",
+        tool_name: "ipc.searchIndex",
+        label: "检索知识库",
+        status: "success",
+        duration_ms: 8,
+        result_summary: "命中 1 条",
+        preview: "[ev_test] Tarjan",
+      });
+      trace?.({ type: "text_delta", text: "实时正文。" });
+      return {
+        ...answer("实时正文。"),
+        reasoning: "先检索。",
+        trace: [
+          {
+            call_id: "call_1",
+            tool_name: "ipc.searchIndex",
+            label: "检索知识库",
+            summary: "tarjan",
+            status: "success",
+            duration_ms: 8,
+            result_summary: "命中 1 条",
+          },
+        ],
+      };
+    },
+  });
+
+  const response = await postJson(base, "/api/chat/stream", { message: "讲讲 Tarjan" });
+  assert.equal(response.status, 200);
+  const events = parseSse(await response.text());
+  assert.equal(events[0]?.event, "start");
+  assert.equal(events.find((entry) => entry.event === "route")?.data.route, "LOCAL_RAG");
+  assert.equal(
+    events.filter((entry) => entry.event === "thinking_delta").map((entry) => entry.data.text).join(""),
+    "先检索。",
+  );
+  assert.equal(events.find((entry) => entry.event === "thinking_done")?.data.duration_ms, 12);
+  assert.equal(events.find((entry) => entry.event === "tool_start")?.data.label, "检索知识库");
+  assert.equal(events.find((entry) => entry.event === "tool_end")?.data.result_summary, "命中 1 条");
+  assert.equal(
+    events.filter((entry) => entry.event === "delta").map((entry) => entry.data.text).join(""),
+    "实时正文。",
+  );
+  const done = events.find((entry) => entry.event === "done");
+  assert.equal(done?.data.answer.reasoning, "先检索。");
+  assert.equal(done?.data.answer.trace[0].tool_name, "ipc.searchIndex");
+});
+
+test("admin catalog and document endpoints filter paths and support keyword paging", async (t) => {
+  const files = [
+    {
+      file_id: "fl_1",
+      doc_id: "d_pub",
+      workspace_id: "ws_blog_public",
+      rel_path: "content/blog/tarjan.md",
+      mime: "text/markdown",
+      size_bytes: 100,
+      content_hash: "h1",
+      processing_depth: "deep-index" as const,
+      visibility: "blog-public",
+      index_state: "indexed" as const,
+      source_updated_at: "2026-11-01T00:00:00Z",
+      indexed_at: "2026-11-01T00:00:00Z",
+      error_message: null,
+    },
+    {
+      file_id: "fl_2",
+      doc_id: "d_note",
+      workspace_id: "ws_notes",
+      rel_path: "notes/tarjan-review.md",
+      mime: "text/markdown",
+      size_bytes: 200,
+      content_hash: "h2",
+      processing_depth: "deep-index" as const,
+      visibility: "owner-private",
+      index_state: "indexed" as const,
+      source_updated_at: "2026-11-02T00:00:00Z",
+      indexed_at: "2026-11-02T00:00:00Z",
+      error_message: null,
+    },
+    {
+      file_id: "fl_3",
+      doc_id: "d_other",
+      workspace_id: "ws_notes",
+      rel_path: "notes/other.md",
+      mime: "text/markdown",
+      size_bytes: 50,
+      content_hash: "h3",
+      processing_depth: "deep-index" as const,
+      visibility: "owner-private",
+      index_state: "failed" as const,
+      source_updated_at: "2026-11-03T00:00:00Z",
+      indexed_at: null,
+      error_message: "parse failed",
+    },
+  ];
+  const ipc = createMockSavaletdClient({
+    files,
+    changes: [],
+    evidences: [
+      {
+        evidence_id: "ev_doc",
+        doc_id: "d_pub",
+        source_type: "article",
+        source_id: "content/blog/tarjan.md",
+        title: "Tarjan 算法",
+        locator: {
+          workspace_id: "ws_blog_public",
+          path: "/srv/secret/content/blog/tarjan.md",
+          start_line: 1,
+          end_line: 20,
+          url: "file:///srv/secret/content/blog/tarjan.md",
+        },
+        text: "正文 key=sk-abcdefghijklmnopqrstuv",
+        content_version: "v1",
+        visibility: "blog-public",
+      },
+    ],
+  });
+  const { base } = await startServer(t, { ipc });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  const catalog = await fetch(`${base}/api/admin/catalog?q=tarjan&limit=1&offset=0`, { headers });
+  assert.equal(catalog.status, 200);
+  const catalogBody = (await catalog.json()) as {
+    files: Array<{ rel_path: string }>;
+    total: number;
+    workspaces: Array<{ id: string }>;
+  };
+  assert.equal(catalogBody.total, 2);
+  assert.equal(catalogBody.files.length, 1);
+  assert.match(catalogBody.files[0]?.rel_path ?? "", /tarjan/);
+  assert.equal(catalogBody.workspaces.length, 2);
+
+  const filtered = await fetch(`${base}/api/admin/catalog?index_state=failed`, { headers });
+  assert.equal(filtered.status, 200);
+  assert.equal(((await filtered.json()) as { total: number }).total, 1);
+
+  const invalidState = await fetch(`${base}/api/admin/catalog?index_state=unknown`, { headers });
+  assert.equal(invalidState.status, 400);
+
+  const document = await fetch(`${base}/api/admin/document?doc_id=d_pub`, { headers });
+  assert.equal(document.status, 200);
+  const documentBody = (await document.json()) as {
+    evidence: { locator: { path?: string; url?: string }; text: string };
+    truncated: boolean;
+  };
+  assert.equal(documentBody.evidence.locator.path, undefined);
+  assert.equal(documentBody.evidence.locator.url, undefined);
+  assert.ok(!documentBody.evidence.text.includes("sk-abcdefghijklmnopqrstuv"));
+  assert.equal(documentBody.truncated, false);
+
+  const missingDoc = await fetch(`${base}/api/admin/document?doc_id=d_missing`, { headers });
+  assert.equal(missingDoc.status, 404);
+});
+
+test("admin profile POST creates active or draft entries inside owner scopes", async (t) => {
+  const profile = makeProfileService();
+  const captured: Array<Record<string, unknown>> = [];
+  profile.upsertEntry = async (_ctx, input) => {
+    captured.push({ ...input });
+    return profileEntry(
+      `up_manual_${captured.length}`,
+      input.origin === "inferred" ? "draft" : "active",
+      input.scope,
+    );
+  };
+  const { base } = await startServer(t, { profile });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  const active = await postJson(
+    base,
+    "/api/admin/profile",
+    {
+      scope: "ws:notes",
+      category: "communication",
+      key: "answer_style",
+      value: "先给结论再展开",
+      status: "active",
+    },
+    headers,
+  );
+  assert.equal(active.status, 200);
+  assert.equal(((await active.json()) as { entry: UserProfileEntry }).entry.status, "active");
+
+  const draft = await postJson(
+    base,
+    "/api/admin/profile",
+    {
+      scope: "global",
+      category: "coding_style",
+      key: "preferred_language",
+      value: "Rust",
+      status: "draft",
+    },
+    headers,
+  );
+  assert.equal(draft.status, 200);
+  const draftEntry = ((await draft.json()) as { entry: UserProfileEntry }).entry;
+  assert.equal(draftEntry.status, "draft");
+  assert.equal(captured[0]?.origin, "explicit");
+  assert.equal(captured[0]?.source_session_id, "manual_webui");
+  assert.equal(captured[0]?.excerpt, "先给结论再展开");
+  assert.equal(captured[1]?.origin, "inferred");
+
+  const blogPublic = await postJson(
+    base,
+    "/api/admin/profile",
+    { scope: "blog-public", category: "communication", key: "x", value: "y" },
+    headers,
+  );
+  assert.equal(blogPublic.status, 403);
+  assert.equal(((await blogPublic.json()) as Record<string, unknown>).error, "SCOPE_FORBIDDEN");
+
+  const guest = await postJson(base, "/api/admin/profile", {
+    scope: "global",
+    category: "communication",
+    key: "x",
+    value: "y",
+  });
+  assert.equal(guest.status, 403);
+});
+
+test("local workspace register, pick-folder and unregister persist only savalet.local.yaml", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-ws-"));
+  const newWorkspace = join(notesRoot, "research-notes");
+  mkdirSync(newWorkspace, { recursive: true });
+  const { base, server } = await startServer(t, {
+    notesRoot,
+    folderPicker: async () => ({ cancelled: false, path: newWorkspace }),
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  const created = await postJson(
+    base,
+    "/api/admin/workspaces",
+    { name: "Research Notes", path: newWorkspace, allow_owner_write: true },
+    headers,
+  );
+  assert.equal(created.status, 200);
+  const createdBody = (await created.json()) as {
+    workspace: { id: string; name: string; visibility: string; path: string };
+    scan: { workspace_id: string };
+  };
+  assert.match(createdBody.workspace.id, /^ws_research-notes_[0-9a-f]{4}$/);
+  assert.equal(createdBody.workspace.visibility, "ws:research-notes");
+  assert.equal(createdBody.scan.workspace_id, createdBody.workspace.id);
+  assert.ok(server.config.workspaces.some((workspace) => workspace.id === createdBody.workspace.id));
+  assert.ok(server.config.mcp.allowed_scopes.includes("ws:research-notes"));
+  const localConfig = join(notesRoot, "config", "savalet.local.yaml");
+  assert.equal(existsSync(localConfig), true);
+  assert.match(readFileSync(localConfig, "utf8"), /Research Notes/);
+  const parsedLocal = parseConfigYaml(readFileSync(localConfig, "utf8"));
+  assert.ok(
+    (parsedLocal.workspaces as Array<{ id?: string }>).some(
+      (workspace) => workspace.id === createdBody.workspace.id,
+    ),
+  );
+
+  const picked = await postJson(base, "/api/admin/workspaces/pick-folder", {}, headers);
+  assert.equal(picked.status, 200);
+  assert.deepEqual(await picked.json(), { cancelled: false, path: newWorkspace });
+
+  const rootPath = await postJson(
+    base,
+    "/api/admin/workspaces",
+    { name: "Root", path: parsePath(notesRoot).root },
+    headers,
+  );
+  assert.equal(rootPath.status, 403);
+  assert.equal(((await rootPath.json()) as Record<string, unknown>).error, "PATH_FORBIDDEN");
+
+  const homePath = await postJson(
+    base,
+    "/api/admin/workspaces",
+    { name: "Home", path: homedir() },
+    headers,
+  );
+  assert.equal(homePath.status, 403);
+
+  const removed = await fetch(
+    `${base}/api/admin/workspaces/${encodeURIComponent(createdBody.workspace.id)}`,
+    { method: "DELETE", headers },
+  );
+  assert.equal(removed.status, 200);
+  assert.equal(server.config.workspaces.some((workspace) => workspace.id === createdBody.workspace.id), false);
+  assert.doesNotMatch(readFileSync(localConfig, "utf8"), new RegExp(createdBody.workspace.id));
+
+  const removeCompat = await postJson(
+    base,
+    "/api/admin/workspaces/remove",
+    { workspace_id: createdBody.workspace.id },
+    headers,
+  );
+  assert.equal(removeCompat.status, 404);
+});
+
+test("server mode forbids local workspace mutation and folder picking", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-ws-mode-"));
+  const config = makeConfig(notesRoot, { deployment: { mode: "server" } });
+  const { base } = await startServer(t, {
+    notesRoot,
+    config,
+    folderPicker: async () => ({ cancelled: false, path: notesRoot }),
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  const create = await postJson(
+    base,
+    "/api/admin/workspaces",
+    { name: "Blocked", path: notesRoot },
+    headers,
+  );
+  assert.equal(create.status, 403);
+  assert.equal(((await create.json()) as Record<string, unknown>).error, "ACTION_FORBIDDEN");
+
+  const pick = await postJson(base, "/api/admin/workspaces/pick-folder", {}, headers);
+  assert.equal(pick.status, 403);
+
+  const remove = await postJson(
+    base,
+    "/api/admin/workspaces/remove",
+    { workspace_id: "ws_notes" },
+    headers,
+  );
+  assert.equal(remove.status, 403);
 });

@@ -11,15 +11,17 @@ use savalet_protocol::{
     CatalogListParams, CatalogListResult, ChangesRecentParams, ChangesRecentResult, HealthParams,
     HealthResult, IndexSearchParams, IndexSearchResult, IndexSliceParams, IndexSliceResult,
     IndexState, IpcRequest, IpcResponse, PathOperation, PolicyReasonCode, ScanMode,
-    SecurityCheckPathParams, SecurityCheckPathResult, WorkspaceScanParams, WorkspaceScanResult,
-    IPC_PROTOCOL_VERSION,
+    SecurityCheckPathParams, SecurityCheckPathResult, WorkspaceRegisterParams,
+    WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult, WorkspaceUnregisterParams,
+    WorkspaceUnregisterResult, IPC_PROTOCOL_VERSION,
 };
 use savalet_security::{check_path, SecurityPolicy, WorkspaceRoot};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 #[derive(Debug, Clone)]
@@ -33,7 +35,7 @@ pub struct Daemon {
     catalog: Arc<SqliteCatalog>,
     index: Arc<SqliteIndex>,
     policy: Arc<SecurityPolicy>,
-    workspaces: BTreeMap<String, WorkspaceEntry>,
+    workspaces: RwLock<BTreeMap<String, WorkspaceEntry>>,
 }
 
 impl Daemon {
@@ -110,15 +112,16 @@ impl Daemon {
             catalog,
             index,
             policy,
-            workspaces,
+            workspaces: RwLock::new(workspaces),
         };
         daemon.scan_all_on_start();
         Ok(daemon)
     }
 
     fn scan_all_on_start(&self) {
-        for workspace_id in self.workspaces.keys() {
-            match self.scan_workspace(workspace_id, ScanMode::Incremental) {
+        let ids = self.workspace_ids();
+        for workspace_id in ids {
+            match self.scan_workspace(&workspace_id, ScanMode::Incremental) {
                 Ok(result) if result.changes_count > 0 => eprintln!(
                     "savaletd: 工作区 {workspace_id} 启动扫描完成：{} 个文件，{} 条变更",
                     result.scanned_files, result.changes_count
@@ -131,22 +134,26 @@ impl Daemon {
 
     pub fn health(&self) -> Result<HealthResult, DaemonError> {
         let queue_depth = self.catalog.count_pending_all()?;
+        let ready = self.workspaces.read().map(|map| map.len()).unwrap_or(0);
         Ok(HealthResult {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            workspaces_ready: u32::try_from(self.workspaces.len()).unwrap_or(u32::MAX),
+            workspaces_ready: u32::try_from(ready).unwrap_or(u32::MAX),
             index_queue_depth: u32::try_from(queue_depth).unwrap_or(u32::MAX),
         })
     }
 
     pub fn workspace_roots(&self) -> Vec<WorkspaceRoot> {
         self.workspaces
-            .values()
-            .map(|entry| entry.root.clone())
-            .collect()
+            .read()
+            .map(|map| map.values().map(|entry| entry.root.clone()).collect())
+            .unwrap_or_default()
     }
 
     pub fn workspace_ids(&self) -> Vec<String> {
-        self.workspaces.keys().cloned().collect()
+        self.workspaces
+            .read()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// 扫描工作区，并把新增/修改/重命名的文件同步写入索引。
@@ -157,7 +164,9 @@ impl Daemon {
     ) -> Result<WorkspaceScanResult, DaemonError> {
         let entry = self
             .workspaces
-            .get(workspace_id)
+            .read()
+            .ok()
+            .and_then(|map| map.get(workspace_id).cloned())
             .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.to_string()))?;
 
         let outcome = self
@@ -226,6 +235,16 @@ impl Daemon {
                 let result = self.scan_workspace(&params.workspace_id, params.mode)?;
                 to_value(result)
             }
+            "workspace.register" => {
+                let params: WorkspaceRegisterParams = parse_params(params)?;
+                let result = self.register_workspace(params)?;
+                to_value(result)
+            }
+            "workspace.unregister" => {
+                let params: WorkspaceUnregisterParams = parse_params(params)?;
+                let result = self.unregister_workspace(params)?;
+                to_value(result)
+            }
             "catalog.list" => {
                 let params: CatalogListParams = parse_params(params)?;
                 let (files, total) = self.catalog.list_files_filtered(
@@ -280,8 +299,104 @@ impl Daemon {
         }
     }
 
+    fn register_workspace(
+        &self,
+        params: WorkspaceRegisterParams,
+    ) -> Result<WorkspaceRegisterResult, DaemonError> {
+        let workspace_id = params.workspace_id.trim().to_string();
+        if workspace_id.is_empty()
+            || workspace_id.len() > 64
+            || !workspace_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(DaemonError::InvalidParams("workspace_id 格式不合法".to_string()));
+        }
+        let visibility = params.visibility.trim().to_string();
+        if visibility.is_empty() || visibility.len() > 128 {
+            return Err(DaemonError::InvalidParams("visibility 不能为空".to_string()));
+        }
+
+        let raw_path = PathBuf::from(params.root_path.trim());
+        if !raw_path.is_dir() {
+            return Err(DaemonError::InvalidParams(format!(
+                "工作区目录不存在或不是文件夹: {}",
+                params.root_path
+            )));
+        }
+        let canonical = std::fs::canonicalize(&raw_path)
+            .map_err(|err| DaemonError::InvalidParams(format!("无法规范化目录路径: {err}")))?;
+
+        // 遵循 D002：禁止托管磁盘根目录或整个用户家目录。
+        if canonical.parent().is_none() {
+            return Err(DaemonError::InvalidParams(
+                "禁止直接托管磁盘/文件系统根目录".to_string(),
+            ));
+        }
+        for env_key in ["USERPROFILE", "HOME"] {
+            if let Ok(home) = std::env::var(env_key) {
+                if let Ok(canonical_home) = std::fs::canonicalize(&home) {
+                    if canonical == canonical_home {
+                        return Err(DaemonError::InvalidParams(
+                            "禁止直接托管整个用户家目录，请选择具体子目录".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let root = WorkspaceRoot {
+            workspace_id: workspace_id.clone(),
+            root_path: canonical,
+            visibility,
+        };
+        self.catalog.register_workspace(&root, params.default_depth)?;
+        if let Ok(mut map) = self.workspaces.write() {
+            map.insert(
+                workspace_id.clone(),
+                WorkspaceEntry {
+                    root,
+                    allow_owner_write: params.allow_owner_write,
+                },
+            );
+        }
+        let scanned = self.scan_workspace(&workspace_id, ScanMode::Incremental)?;
+        Ok(WorkspaceRegisterResult {
+            workspace_id,
+            scanned_files: scanned.scanned_files,
+            changes_count: scanned.changes_count,
+        })
+    }
+
+    fn unregister_workspace(
+        &self,
+        params: WorkspaceUnregisterParams,
+    ) -> Result<WorkspaceUnregisterResult, DaemonError> {
+        let workspace_id = params.workspace_id.trim().to_string();
+        if workspace_id.is_empty() {
+            return Err(DaemonError::InvalidParams("workspace_id 不能为空".to_string()));
+        }
+        if let Ok(mut map) = self.workspaces.write() {
+            map.remove(&workspace_id);
+        }
+        let file_ids = self.catalog.purge_workspace(&workspace_id)?;
+        let removed_files = u64::try_from(file_ids.len()).unwrap_or(u64::MAX);
+        for file_id in file_ids {
+            let _ = self.index.remove_file(&file_id);
+        }
+        Ok(WorkspaceUnregisterResult {
+            workspace_id,
+            removed_files,
+        })
+    }
+
     fn security_check_path(&self, params: SecurityCheckPathParams) -> SecurityCheckPathResult {
-        let Some(entry) = self.workspaces.get(&params.workspace_id) else {
+        let Some(entry) = self
+            .workspaces
+            .read()
+            .ok()
+            .and_then(|map| map.get(&params.workspace_id).cloned())
+        else {
             return SecurityCheckPathResult {
                 allowed: false,
                 resolved_rel_path: None,

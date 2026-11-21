@@ -9,17 +9,19 @@ import {
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import {
-  JSON_INSTRUCTION,
+  MARKDOWN_ANSWER_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
   buildSystemRules,
   errorCode,
   evidenceSummary,
   extractiveOutcome,
   formatEvidenceList,
+  generateWithTrace,
   isEvidenceLike,
   isRecord,
   safeLabel,
-  tryGenerate,
+  sanitizeReasoning,
+  traceStep,
   uniqueStrings,
   versionFor,
 } from "../shared.ts";
@@ -56,18 +58,44 @@ export async function resolveCorpusProfile(
       typeof ctx.location?.workspace_id === "string" ? ctx.location.workspace_id : "";
     if (workspaceId.length === 0) {
       try {
-        const listed = await deps.ipc.listCatalog({
-          visible_scopes: [scope],
-          limit: 1,
-          offset: 0,
-        });
+        const listed = await traceStep(
+          deps,
+          {
+            tool_name: "ipc.listCatalog",
+            label: "列出知识库清单",
+            summary: `作用域：${scope}`,
+            result_summary: (value) =>
+              `共 ${typeof value.total === "number" ? value.total : 0} 个文件`,
+            preview: (value) =>
+              (Array.isArray(value.files) ? value.files : [])
+                .slice(0, 3)
+                .map((file) => file.rel_path)
+                .join("\n"),
+          },
+          () =>
+            deps.ipc.listCatalog({
+              visible_scopes: [scope],
+              limit: 1,
+              offset: 0,
+            }),
+        );
         workspaceId = listed.files?.[0]?.workspace_id ?? "";
       } catch {
         workspaceId = "";
       }
     }
     if (workspaceId.length === 0) return null;
-    return await deps.corpusProfileService.getOrCompile(ctx, workspaceId, scope);
+    return await traceStep(
+      deps,
+      {
+        tool_name: "corpusProfileService",
+        label: "读取目录画像",
+        summary: `${workspaceId} · ${scope}`,
+        result_summary: (value) => (value ? `画像状态 ${value.state}` : "画像不可用"),
+        preview: (value) => (value ? value.summary : ""),
+      },
+      () => deps.corpusProfileService!.getOrCompile(ctx, workspaceId, scope),
+    );
   }
   return null;
 }
@@ -118,12 +146,23 @@ export async function handleCorpusProfile(
   const collected = new Map<string, Evidence>();
   for (const docId of representativeDocIds) {
     try {
-      const slice = await deps.ipc.sliceDocument({
-        visible_scopes: scopes,
-        doc_id: docId,
-        start_line: 1,
-        end_line: 80,
-      });
+      const slice = await traceStep(
+        deps,
+        {
+          tool_name: "ipc.sliceDocument",
+          label: "精读原文切片",
+          summary: `${docId} L1-80`,
+          result_summary: (value) => `读取 80 行${value.truncated ? "（已截断）" : ""}`,
+          preview: (value) => value.evidence?.text ?? "",
+        },
+        () =>
+          deps.ipc.sliceDocument({
+            visible_scopes: scopes,
+            doc_id: docId,
+            start_line: 1,
+            end_line: 80,
+          }),
+      );
       if (
         isEvidenceLike(slice.evidence) &&
         slice.evidence.source_type !== "web" &&
@@ -179,7 +218,7 @@ export async function handleCorpusProfile(
       ...buildSystemRules(ctx.viewer.role),
       ...profilePrefix,
       "任务：基于目录画像与代表原文回答。必须区分“画像归纳”与“原文事实”，画像只能作为导航，不得替代原文证据。",
-      JSON_INSTRUCTION,
+      MARKDOWN_ANSWER_INSTRUCTION,
     ],
     dynamic_suffix: [
       `目录画像版本：${redactText(profile.profile_version)}`,
@@ -190,7 +229,14 @@ export async function handleCorpusProfile(
       `用户问题：${ctx.message}`,
     ],
   };
-  const response = await tryGenerate(deps.llm, envelope, decision.budget, meter, warnings);
+  const response = await generateWithTrace(
+    deps.llm,
+    deps,
+    envelope,
+    decision.budget,
+    meter,
+    warnings,
+  );
   if (!response) {
     return extractiveOutcome(
       evidences,
@@ -200,18 +246,22 @@ export async function handleCorpusProfile(
     );
   }
 
+  const reasoning = sanitizeReasoning(response.reasoning);
   const parsed = parseModelAnswer(
     response.text,
     evidences.map((evidence) => evidence.evidence_id),
   );
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");
-    return extractiveOutcome(
-      evidences,
-      warnings,
-      typeof profile.source_snapshot === "string" ? profile.source_snapshot : "none",
-      { visible_scopes: scopes, route: "CORPUS_PROFILE" },
-    );
+    return {
+      ...extractiveOutcome(
+        evidences,
+        warnings,
+        typeof profile.source_snapshot === "string" ? profile.source_snapshot : "none",
+        { visible_scopes: scopes, route: "CORPUS_PROFILE" },
+      ),
+      ...(reasoning.length > 0 ? { reasoning } : {}),
+    };
   }
 
   const review = reviewAnswer({
@@ -234,6 +284,7 @@ export async function handleCorpusProfile(
           ),
         }
       : {}),
+    ...(reasoning.length > 0 ? { reasoning } : {}),
     content_version:
       typeof profile.source_snapshot === "string" && profile.source_snapshot.length > 0
         ? profile.source_snapshot
@@ -283,10 +334,26 @@ export async function handleUserProfileDirectQuery(
 
   const scopeFilter = resolveUserProfileScopeFilter(ctx);
   try {
-    const exported = await deps.userProfile.exportProfile(ctx, {
-      scope_filter: scopeFilter,
-      include_drafts: false,
-    });
+    const exported = await traceStep(
+      deps,
+      {
+        tool_name: "userProfile",
+        label: "读取局部画像",
+        summary: `作用域：${scopeFilter.join(" + ")}`,
+        result_summary: (value) =>
+          `偏好 ${Array.isArray(value.entries) ? value.entries.length : 0} 条`,
+        preview: (value) =>
+          (Array.isArray(value.entries) ? value.entries : [])
+            .slice(0, 3)
+            .map((entry) => `[${entry.category}] ${entry.key}`)
+            .join("\n"),
+      },
+      () =>
+        deps.userProfile!.exportProfile(ctx, {
+          scope_filter: scopeFilter,
+          include_drafts: false,
+        }),
+    );
     const entries = (Array.isArray(exported.entries) ? exported.entries : []).filter(
       (entry) =>
         entry.user_id === ctx.viewer.user_id &&

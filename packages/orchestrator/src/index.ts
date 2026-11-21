@@ -1,4 +1,11 @@
-import type { Answer, RequestContext, RouteDecision, RouteKind } from "@savalet/contracts";
+import type {
+  Answer,
+  ExecutionTraceEvent,
+  RequestContext,
+  RouteDecision,
+  RouteKind,
+  TraceStep,
+} from "@savalet/contracts";
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
 import { UsageMeter } from "@savalet/llm-gateway";
 import { decideRouteByRules, planRoute } from "@savalet/router";
@@ -11,7 +18,7 @@ import {
 } from "./routes/profile.ts";
 import { handleLocalRag } from "./routes/rag.ts";
 import { handleWebSearch } from "./routes/web.ts";
-import { deniedAnswer, uniqueStrings } from "./shared.ts";
+import { deniedAnswer, enableTraceStreaming, sanitizeReasoning, uniqueStrings } from "./shared.ts";
 import type { OrchestratorDeps, RouteHandler } from "./types.ts";
 
 export type {
@@ -28,7 +35,12 @@ export type {
 } from "./types.ts";
 
 export { reviewAnswer, parseModelAnswer, extractEvidenceIds } from "./review.ts";
-export { buildSystemRules, SYSTEM_RULES } from "./shared.ts";
+export {
+  buildSystemRules,
+  JSON_INSTRUCTION,
+  MARKDOWN_ANSWER_INSTRUCTION,
+  SYSTEM_RULES,
+} from "./shared.ts";
 export type {
   ParsedModelAnswer,
   ReviewAnswerInput,
@@ -86,6 +98,54 @@ export async function handleRequest(
   const start = typeof deps.now === "function" ? deps.now() : Date.now();
   const ruleRoute = decideRouteByRules(ctx).route;
 
+  // 轨迹在编排层统一收集：即使非流式请求也保留工具时间线；只有入口显式注入
+  // `onTrace` 时才开启上游流式，避免普通请求被不必要地切成 SSE。
+  const externalOnTrace = deps.onTrace;
+  const traceSteps: TraceStep[] = [];
+  const traceDeps: OrchestratorDeps = {
+    ...deps,
+    onTrace: (event: ExecutionTraceEvent) => {
+      if (event.type === "tool_start") {
+        traceSteps.push({
+          call_id: event.call_id,
+          tool_name: event.tool_name,
+          label: event.label,
+          summary: event.summary,
+          status: "running",
+        });
+      } else if (event.type === "tool_end") {
+        const step = traceSteps.find((item) => item.call_id === event.call_id);
+        if (step) {
+          step.status = event.status;
+          step.duration_ms = event.duration_ms;
+          step.result_summary = event.result_summary;
+          if (typeof event.preview === "string" && event.preview.length > 0) {
+            step.preview = event.preview;
+          }
+        } else {
+          traceSteps.push({
+            call_id: event.call_id,
+            tool_name: event.tool_name,
+            label: event.label,
+            summary: "",
+            status: event.status,
+            duration_ms: event.duration_ms,
+            result_summary: event.result_summary,
+            ...(typeof event.preview === "string" && event.preview.length > 0
+              ? { preview: event.preview }
+              : {}),
+          });
+        }
+      }
+      try {
+        externalOnTrace?.(event);
+      } catch {
+        // 外部 SSE 消费者异常不得中断工具执行或问答主流程。
+      }
+    },
+  };
+  if (externalOnTrace) enableTraceStreaming(traceDeps);
+
   // 准入检查先于任何模型调用，防止畸形身份或空作用域请求消耗模型预算。
   const admission = evaluatePolicy(ctx, "knowledge.search");
   deps.audit?.record(ctx, "request.admit", {}, admission);
@@ -115,6 +175,13 @@ export async function handleRequest(
     decision = decideRouteByRules(ctx);
   }
 
+  traceDeps.onTrace?.({
+    type: "route",
+    route: decision.route,
+    reason: decision.reason,
+    model_tier: decision.budget.model_tier,
+  });
+
   const isUserProfileQuery =
     decision.route === "DIRECT_QUERY" && detectUserProfileIntent(ctx.message);
   const entryAction = isUserProfileQuery ? "profile.user.read" : ENTRY_ACTIONS[decision.route];
@@ -125,7 +192,7 @@ export async function handleRequest(
   }
 
   try {
-    const outcome = await dispatchRoute(ctx, deps, decision, meter, start);
+    const outcome = await dispatchRoute(ctx, traceDeps, decision, meter, start);
 
     // 仅在主人非直出且非显式记忆对话后，基于主人原始输入提炼隐式偏好草稿（绝不传入网页/文章原文）。
     if (
@@ -141,6 +208,7 @@ export async function handleRequest(
       }
     }
 
+    const reasoning = sanitizeReasoning(outcome.reasoning);
     return {
       text: outcome.text,
       route: decision.route,
@@ -148,6 +216,8 @@ export async function handleRequest(
       ...(outcome.evidences && outcome.evidences.length > 0
         ? { evidences: outcome.evidences }
         : {}),
+      ...(reasoning.length > 0 ? { reasoning } : {}),
+      ...(traceSteps.length > 0 ? { trace: traceSteps } : {}),
       content_version: outcome.content_version,
       warnings: uniqueStrings(outcome.warnings),
       usage: meter.total(
@@ -160,6 +230,7 @@ export async function handleRequest(
       text: "处理请求时发生内部错误，请稍后重试。",
       route: decision.route,
       evidence_ids: [],
+      ...(traceSteps.length > 0 ? { trace: traceSteps } : {}),
       content_version: "none",
       warnings: ["ORCHESTRATOR_ERROR"],
       usage: meter.total(
