@@ -753,8 +753,7 @@ test("admin scan triggers workspace scan and health exposes non-secret model met
   assert.equal(forbiddenScan.status, 403);
 });
 
-test("loopback embedding bridge forwards vector requests and sanitizes upstream errors", async (t) => {
-  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-embed-bridge-"));
+test("loopback embedding bridge forwards vector requests and sanitizes upstream errors", async (t) => {  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-embed-bridge-"));
   const config = makeConfig(notesRoot, {
     embedding: {
       provider: "remote_openai_compat",
@@ -805,4 +804,266 @@ test("loopback embedding bridge forwards vector requests and sanitizes upstream 
     body: JSON.stringify({ input: "blocked" }),
   });
   assert.equal(proxied.status, 403);
+});
+
+function sessionCookieOf(response: Response): string {
+  const setCookie = response.headers.get("set-cookie") ?? "";
+  return setCookie.split(";")[0] ?? "";
+}
+
+test("local deployment auto-bootstraps a HttpOnly session cookie without manual token", async (t) => {
+  const roles: string[] = [];
+  const { base } = await startServer(t, {
+    handler: async (ctx) => {
+      roles.push(ctx.viewer.role);
+      return answer("本机对话", "DIRECT_QUERY");
+    },
+  });
+
+  const boot = await fetch(`${base}/api/auth/local-bootstrap`);
+  assert.equal(boot.status, 200);
+  const body = (await boot.json()) as Record<string, unknown>;
+  assert.equal(body.deployment_mode, "local");
+  assert.equal(body.authenticated, true);
+  assert.equal(body.role, "owner");
+  assert.equal(body.auth_method, "local_auto");
+  const setCookie = boot.headers.get("set-cookie") ?? "";
+  assert.match(setCookie, /savalet_owner_session=/);
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Lax/i);
+  assert.ok(!setCookie.includes(OWNER_TOKEN));
+
+  const cookie = sessionCookieOf(boot);
+  assert.ok(cookie.startsWith("savalet_owner_session="));
+
+  const session = await fetch(`${base}/api/auth/session`, { headers: { Cookie: cookie } });
+  const sessionBody = (await session.json()) as Record<string, unknown>;
+  assert.equal(sessionBody.authenticated, true);
+  assert.equal(sessionBody.role, "owner");
+  assert.equal(sessionBody.auth_method, "local_auto");
+
+  const chat = await postJson(base, "/api/chat", { message: "本机问题" }, { Cookie: cookie });
+  assert.equal(chat.status, 200);
+  assert.equal(((await chat.json()) as Record<string, unknown>).role, "owner");
+  assert.deepEqual(roles, ["owner"]);
+});
+
+test("local bootstrap rejects forwarded proxy headers", async (t) => {
+  const { base } = await startServer(t);
+  const response = await fetch(`${base}/api/auth/local-bootstrap`, {
+    headers: { "X-Forwarded-For": "203.0.113.7" },
+  });
+  assert.equal(response.status, 403);
+  assert.equal(((await response.json()) as Record<string, unknown>).error, "AUTH_REQUIRED");
+  assert.equal(response.headers.get("set-cookie"), null);
+});
+
+test("server deployment disables local bootstrap, supports login cookie auth and logout revocation", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-"));
+  const config = makeConfig(notesRoot, { deployment: { mode: "server" } });
+  const { base } = await startServer(t, { notesRoot, config });
+
+  const disabled = await fetch(`${base}/api/auth/local-bootstrap`);
+  assert.equal(disabled.status, 404);
+
+  const denied = await postJson(base, "/api/auth/login", { token: "wrong-token" });
+  assert.equal(denied.status, 401);
+  assert.equal(((await denied.json()) as Record<string, unknown>).error, "AUTH_REQUIRED");
+  assert.equal(denied.headers.get("set-cookie"), null);
+
+  const login = await postJson(base, "/api/auth/login", { token: OWNER_TOKEN });
+  assert.equal(login.status, 200);
+  const loginBody = (await login.json()) as Record<string, unknown>;
+  assert.equal(loginBody.deployment_mode, "server");
+  assert.equal(loginBody.authenticated, true);
+  assert.equal(loginBody.auth_method, "session_cookie");
+  const setCookie = login.headers.get("set-cookie") ?? "";
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Lax/i);
+  assert.ok(!setCookie.includes(OWNER_TOKEN));
+
+  const cookie = sessionCookieOf(login);
+  const session = await fetch(`${base}/api/auth/session`, { headers: { Cookie: cookie } });
+  const sessionBody = (await session.json()) as Record<string, unknown>;
+  assert.equal(sessionBody.authenticated, true);
+  assert.equal(sessionBody.role, "owner");
+  assert.equal(sessionBody.auth_method, "session_cookie");
+
+  const admin = await fetch(`${base}/api/admin/workspaces`, { headers: { Cookie: cookie } });
+  assert.equal(admin.status, 200);
+
+  const logout = await postJson(base, "/api/auth/logout", {}, { Cookie: cookie });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get("set-cookie") ?? "", /Max-Age=0/);
+  assert.equal(((await logout.json()) as Record<string, unknown>).authenticated, false);
+
+  const after = await fetch(`${base}/api/auth/session`, { headers: { Cookie: cookie } });
+  assert.equal(((await after.json()) as Record<string, unknown>).authenticated, false);
+});
+
+test("server session cookie rejects cross-site state changes", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-"));
+  const config = makeConfig(notesRoot, { deployment: { mode: "server" } });
+  const { base } = await startServer(t, { notesRoot, config });
+
+  const login = await postJson(base, "/api/auth/login", { token: OWNER_TOKEN });
+  const cookie = sessionCookieOf(login);
+  assert.ok(cookie.length > 0);
+
+  const crossSite = await postJson(
+    base,
+    "/api/auth/logout",
+    {},
+    { Cookie: cookie, Origin: "https://evil.example" },
+  );
+  assert.equal(crossSite.status, 403);
+
+  const stillValid = await fetch(`${base}/api/auth/session`, { headers: { Cookie: cookie } });
+  assert.equal(((await stillValid.json()) as Record<string, unknown>).authenticated, true);
+
+  const crossSiteAdmin = await postJson(
+    base,
+    "/api/admin/scan",
+    {},
+    { Cookie: cookie, Origin: "https://evil.example" },
+  );
+  assert.equal(crossSiteAdmin.status, 403);
+
+  const sameOrigin = await postJson(
+    base,
+    "/api/auth/logout",
+    {},
+    { Cookie: cookie, Origin: base },
+  );
+  assert.equal(sameOrigin.status, 200);
+});
+
+test("health reports deployment mode without leaking session secrets", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-"));
+  const config = makeConfig(notesRoot, { deployment: { mode: "server" } });
+  const { base } = await startServer(t, { notesRoot, config });
+  const response = await fetch(`${base}/health`);
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as Record<string, unknown>;
+  assert.equal(body.deployment_mode, "server");
+  assert.ok(!JSON.stringify(body).includes(OWNER_TOKEN));
+});
+
+test("session cookie marks Secure behind HTTPS proxy unless disabled", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-"));
+  const secureConfig = makeConfig(notesRoot, {
+    deployment: { mode: "server", cookie_secure: "auto" },
+  });
+  const secureServer = await startServer(t, { notesRoot, config: secureConfig });
+  const secureLogin = await postJson(
+    secureServer.base,
+    "/api/auth/login",
+    { token: OWNER_TOKEN },
+    { "X-Forwarded-Proto": "https" },
+  );
+  assert.equal(secureLogin.status, 200);
+  assert.match(secureLogin.headers.get("set-cookie") ?? "", /;\s*Secure/i);
+
+  const neverRoot = mkdtempSync(join(tmpdir(), "savalet-server-"));
+  const neverConfig = makeConfig(neverRoot, {
+    deployment: { mode: "server", cookie_secure: "never" },
+  });
+  const neverServer = await startServer(t, { notesRoot: neverRoot, config: neverConfig });
+  const neverLogin = await postJson(
+    neverServer.base,
+    "/api/auth/login",
+    { token: OWNER_TOKEN },
+    { "X-Forwarded-Proto": "https" },
+  );
+  assert.equal(neverLogin.status, 200);
+  assert.doesNotMatch(neverLogin.headers.get("set-cookie") ?? "", /;\s*Secure/i);
+});
+
+test("mounted Streamable HTTP /mcp and /api/context/brief enforce owner vs guest boundaries", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-mcp-"));
+  const profile = makeProfileService();
+  const ipc = createMockSavaletdClient({
+    files: [],
+    changes: [],
+    evidences: [
+      {
+        evidence_id: "ev_public_tarjan",
+        doc_id: "doc_pub_1",
+        source_type: "article",
+        source_id: "content/blog/tarjan.md",
+        title: "Tarjan 算法",
+        locator: {
+          workspace_id: "ws_blog_public",
+          path: "content/blog/tarjan.md",
+          start_line: 1,
+          end_line: 20,
+        },
+        text: "Tarjan 算法用于求有向图的强连通分量。",
+        content_version: "v1",
+        visibility: "blog-public",
+        score: 0.95,
+      },
+      {
+        evidence_id: "ev_private_note",
+        doc_id: "doc_priv_1",
+        source_type: "note",
+        source_id: "notes/secret.md",
+        title: "Tarjan 私人复盘",
+        locator: {
+          workspace_id: "ws_notes",
+          path: "notes/secret.md",
+          start_line: 1,
+          end_line: 10,
+        },
+        text: "仅主人可见的 Tarjan 内部复盘内容。",
+        content_version: "v1",
+        visibility: "ws:notes",
+        score: 0.92,
+      },
+    ],
+  });
+  const { base } = await startServer(t, { notesRoot, ipc, profile });
+
+  // 1) 无效 Bearer Token 被拒绝为 401
+  const badAuth = await postJson(
+    base,
+    "/mcp",
+    { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    { Authorization: "Bearer wrong-token" },
+  );
+  assert.equal(badAuth.status, 401);
+
+  // 2) 主人 Bearer Token 调用 /mcp savalet_brief 拿到公开+私人证据与 active 画像
+  const ownerBrief = await postJson(
+    base,
+    "/mcp",
+    {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "savalet_brief", arguments: { query: "Tarjan", include_profile: true } },
+    },
+    { Authorization: `Bearer ${OWNER_TOKEN}` },
+  );
+  assert.equal(ownerBrief.status, 200);
+  const ownerRpc = (await ownerBrief.json()) as {
+    result: { structuredContent: { evidences: Array<{ evidence_id: string }>; user_profile_markdown?: string } };
+  };
+  assert.ok(ownerRpc.result.structuredContent.evidences.some((e) => e.evidence_id === "ev_private_note"));
+  assert.match(ownerRpc.result.structuredContent.user_profile_markdown ?? "", /用户画像/);
+
+  // 3) 匿名访客调用 /api/context/brief 严格限制在 blog-public 且无画像
+  const guestBrief = await postJson(base, "/api/context/brief", {
+    query: "Tarjan",
+    include_profile: true,
+  });
+  assert.equal(guestBrief.status, 200);
+  const guestBody = (await guestBrief.json()) as {
+    scopes_used: string[];
+    evidences: Array<{ evidence_id: string }>;
+    user_profile_markdown?: string;
+  };
+  assert.deepEqual(guestBody.scopes_used, ["blog-public"]);
+  assert.equal(guestBody.user_profile_markdown, undefined);
+  assert.equal(guestBody.evidences.some((e) => e.evidence_id === "ev_private_note"), false);
 });

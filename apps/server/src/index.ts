@@ -32,6 +32,8 @@ export {
   type WebConsoleConfig,
   type WebToolsConfig,
   type WorkspaceConfig,
+  type CookieSecureMode,
+  type DeploymentConfig,
 } from "./config.ts";
 
 export {
@@ -53,6 +55,25 @@ export {
   socketIsLoopback,
   type ChatInputLike,
 } from "./context.ts";
+
+export {
+  OWNER_SESSION_COOKIE,
+  buildSessionCookie,
+  clearSessionCookie,
+  deriveSessionSecret,
+  isHttpsRequest,
+  isSameOriginStateChange,
+  isSessionRevoked,
+  issueSessionCookie,
+  parseCookieHeader,
+  readSessionToken,
+  revokeSession,
+  verifySessionCookie,
+  type IssueSessionOptions,
+  type IssuedSession,
+  type OwnerSessionPayload,
+  type SessionCookieAttributes,
+} from "./auth.ts";
 
 export {
   APP_SERVER_NAME,

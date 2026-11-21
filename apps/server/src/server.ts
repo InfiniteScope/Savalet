@@ -3,6 +3,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import type {
   Answer,
+  AuthMethod,
+  AuthSessionState,
   PolicyDecision,
   PolicyReasonCode,
   RequestContext,
@@ -12,6 +14,11 @@ import { POLICY_VERSION, SlidingWindowRateLimiter, type AuditTrail } from "@sava
 import { LlmGatewayError, type LlmGateway } from "@savalet/llm-gateway";
 import { handleRequest, type OrchestratorDeps } from "@savalet/orchestrator";
 import { executeApprovedNoteWrite } from "@savalet/plugin-local-notes";
+import {
+  createContextBriefHttpHandler,
+  createMcpHttpHandler,
+  type McpHttpAuthContext,
+} from "@savalet/app-mcp-server";
 import { getWebConsoleAsset } from "@savalet/app-web-console";
 import {
   noteScopeForWorkspace,
@@ -22,6 +29,8 @@ import {
   type WorkspaceConfig,
 } from "./config.ts";
 import {
+  OWNER_USER_ID,
+  PUBLIC_GUEST_SCOPES,
   activeScopeFor,
   buildGuestContext,
   buildOwnerContext,
@@ -32,6 +41,18 @@ import {
   socketIsLoopback,
   type ChatInputLike,
 } from "./context.ts";
+import {
+  buildSessionCookie,
+  clearSessionCookie,
+  deriveSessionSecret,
+  isHttpsRequest,
+  isSameOriginStateChange,
+  isSessionRevoked,
+  issueSessionCookie,
+  readSessionToken,
+  revokeSession,
+  verifySessionCookie,
+} from "./auth.ts";
 import {
   ApprovalCapturingRuntime,
   createDefaultAppServices,
@@ -279,6 +300,10 @@ export async function createSavaletServer(
   const baseDeps = createOrchestratorDeps(config, options.ipc, runtime, services, llm);
   const handler = options.handler ?? handleRequest;
   const ownerToken = readOwnerToken(config, env);
+  const deployment = config.deployment;
+  const sessionSecret = deriveSessionSecret(ownerToken, env.SAVALET_SESSION_SECRET);
+  const revokedSessions = new Set<string>();
+  const localAutoSessions = new Set<string>();
   const rateLimiter = new SlidingWindowRateLimiter({
     window_ms: 60_000,
     max_requests: config.server.guest_rate_limit.requests_per_minute,
@@ -289,16 +314,93 @@ export async function createSavaletServer(
   };
   let serverUrl: string | null = null;
 
-  function authenticateOwner(req: IncomingMessage): boolean {
-    if (!config.local_admin.enabled) return false;
-    const loopback = isDirectLoopback(req);
-    if (config.local_admin.require_loopback && !loopback) return false;
-    const token = parseBearerToken(req);
-    if (config.local_admin.allow_loopback_without_token && loopback) {
-      return true;
+  interface OwnerAuth {
+    authenticated: boolean;
+    method: AuthMethod;
+  }
+
+  function matchOwnerToken(candidate: string | null): boolean {
+    if (!candidate || !ownerToken) return false;
+    return constantTimeEqual(candidate, ownerToken);
+  }
+
+  /**
+   * 主人鉴权：Bearer Token 或 HMAC 会话 Cookie。
+   * 身份只在服务端判定，客户端传入的 role / viewer 一律不参与。
+   */
+  function authenticateOwner(req: IncomingMessage): OwnerAuth {
+    const bearer = parseBearerToken(req);
+    if (bearer) {
+      // 本地模式必须同时满足直连回环与常量时间 Token 匹配；
+      // 服务器模式允许远端受控 API/MCP 调用，但仍要求管理接口已启用。
+      if (deployment.mode === "local") {
+        if (
+          config.local_admin.enabled &&
+          isDirectLoopback(req) &&
+          matchOwnerToken(bearer)
+        ) {
+          return { authenticated: true, method: "bearer_token" };
+        }
+        return { authenticated: false, method: "none" };
+      }
+      if (config.local_admin.enabled && matchOwnerToken(bearer)) {
+        return { authenticated: true, method: "bearer_token" };
+      }
+      return { authenticated: false, method: "none" };
     }
-    if (!ownerToken || !token) return false;
-    return constantTimeEqual(token, ownerToken);
+
+    if (
+      config.local_admin.enabled &&
+      config.local_admin.allow_loopback_without_token &&
+      isDirectLoopback(req)
+    ) {
+      return { authenticated: true, method: "local_auto" };
+    }
+
+    const sessionToken = readSessionToken(req);
+    if (sessionToken) {
+      const payload = verifySessionCookie(sessionToken, sessionSecret, deployment.mode, now());
+      if (payload && !isSessionRevoked(revokedSessions, payload.sid)) {
+        if (deployment.mode === "local") {
+          if (!isDirectLoopback(req)) return { authenticated: false, method: "none" };
+        } else if (req.method === "POST" && !isSameOriginStateChange(req)) {
+          // Cookie 鉴权下的跨站写操作一律拒绝，防止 CSRF。
+          return { authenticated: false, method: "none" };
+        }
+        return {
+          authenticated: true,
+          method: localAutoSessions.has(payload.sid) ? "local_auto" : "session_cookie",
+        };
+      }
+    }
+    return { authenticated: false, method: "none" };
+  }
+
+  function cookieSecure(req: IncomingMessage): boolean {
+    if (deployment.cookie_secure === "always") return true;
+    if (deployment.cookie_secure === "never") return false;
+    return isHttpsRequest(req);
+  }
+
+  function sessionState(auth: OwnerAuth): AuthSessionState {
+    return {
+      deployment_mode: deployment.mode,
+      authenticated: auth.authenticated,
+      role: auth.authenticated ? "owner" : "guest",
+      auth_method: auth.method,
+      can_login_with_token: Boolean(ownerToken) && config.local_admin.enabled,
+      can_logout:
+        auth.authenticated &&
+        (auth.method === "local_auto" || auth.method === "session_cookie"),
+    };
+  }
+
+  function hasForwardedHeaders(req: IncomingMessage): boolean {
+    return Boolean(
+      req.headers["x-forwarded-for"] ||
+        req.headers["x-real-ip"] ||
+        req.headers.forwarded,
+    );
   }
 
   function currentGuestBudget(): { allowed: boolean; used: number } {
@@ -336,6 +438,7 @@ export async function createSavaletServer(
       service: APP_SERVER_NAME,
       version: APP_SERVER_VERSION,
       time: clock().toISOString(),
+      deployment_mode: deployment.mode,
       ipc: ipcStatus,
       llm: {
         configured: Boolean(llm),
@@ -360,7 +463,8 @@ export async function createSavaletServer(
     res: ServerResponse,
     stream: boolean,
   ): Promise<void> {
-    const owner = authenticateOwner(req);
+    const auth = authenticateOwner(req);
+    const owner = auth.authenticated;
     const ip = clientIp(req);
     if (!owner) {
       const limit = rateLimiter.check(ip, now());
@@ -494,7 +598,7 @@ export async function createSavaletServer(
     req: IncomingMessage,
     res: ServerResponse,
   ): boolean {
-    if (authenticateOwner(req)) return true;
+    if (config.local_admin.enabled && authenticateOwner(req).authenticated) return true;
     sendFailure(res, 403, "AUTH_REQUIRED");
     logEvent(options.logger, {
       event: "admin_denied",
@@ -502,6 +606,117 @@ export async function createSavaletServer(
       path: new URL(req.url ?? "/", "http://localhost").pathname,
     });
     return false;
+  }
+
+  async function handleAuth(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<void> {
+    const path = url.pathname;
+
+    if (path === "/api/auth/session") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      sendJson(res, 200, sessionState(authenticateOwner(req)));
+      return;
+    }
+
+    if (path === "/api/auth/local-bootstrap") {
+      if (deployment.mode !== "local") {
+        sendFailure(res, 404, "NOT_FOUND");
+        return;
+      }
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      // 本机自动签发只允许真正的直连回环，任何反代头都视为不可信。
+      if (hasForwardedHeaders(req) || !isDirectLoopback(req)) {
+        sendFailure(res, 403, "AUTH_REQUIRED");
+        return;
+      }
+      const issued = issueSessionCookie({
+        secret: sessionSecret,
+        mode: deployment.mode,
+        ttl_hours: deployment.session_ttl_hours,
+        now_ms: now(),
+      });
+      localAutoSessions.add(issued.sid);
+      logEvent(options.logger, { event: "local_session_bootstrapped" });
+      sendJson(res, 200, sessionState({ authenticated: true, method: "local_auto" }), {
+        "Set-Cookie": buildSessionCookie(issued.token, {
+          secure: cookieSecure(req),
+          max_age_seconds: issued.max_age_seconds,
+        }),
+      });
+      return;
+    }
+
+    if (path === "/api/auth/login") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, CHAT_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const candidate =
+        typeof body.value.token === "string" ? body.value.token.trim() : "";
+      if (
+        !config.local_admin.enabled ||
+        candidate.length === 0 ||
+        !matchOwnerToken(candidate)
+      ) {
+        logEvent(options.logger, {
+          event: "owner_login_denied",
+          ip_hash: hashClientKey(clientIp(req)),
+        });
+        sendFailure(res, 401, "AUTH_REQUIRED");
+        return;
+      }
+      const issued = issueSessionCookie({
+        secret: sessionSecret,
+        mode: deployment.mode,
+        ttl_hours: deployment.session_ttl_hours,
+        now_ms: now(),
+      });
+      logEvent(options.logger, { event: "owner_login_succeeded" });
+      sendJson(res, 200, sessionState({ authenticated: true, method: "session_cookie" }), {
+        "Set-Cookie": buildSessionCookie(issued.token, {
+          secure: cookieSecure(req),
+          max_age_seconds: issued.max_age_seconds,
+        }),
+      });
+      return;
+    }
+
+    if (path === "/api/auth/logout") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const sessionToken = readSessionToken(req);
+      // 服务器模式下，跨站表单不得触发登出；同源校验失败直接拒绝。
+      if (
+        deployment.mode === "server" &&
+        sessionToken &&
+        !isSameOriginStateChange(req)
+      ) {
+        sendFailure(res, 403, "AUTH_REQUIRED");
+        return;
+      }
+      if (sessionToken) {
+        const payload = verifySessionCookie(
+          sessionToken,
+          sessionSecret,
+          deployment.mode,
+          now(),
+        );
+        if (payload) {
+          revokeSession(revokedSessions, payload.sid);
+          localAutoSessions.delete(payload.sid);
+        }
+      }
+      sendJson(res, 200, sessionState({ authenticated: false, method: "none" }), {
+        "Set-Cookie": clearSessionCookie(cookieSecure(req)),
+      });
+      return;
+    }
+
+    sendFailure(res, 404, "NOT_FOUND");
   }
 
   async function handleAdmin(
@@ -767,6 +982,66 @@ export async function createSavaletServer(
     sendFailure(res, 404, "NOT_FOUND");
   }
 
+  function authenticateInterop(req: IncomingMessage): McpHttpAuthContext | null {
+    const auth = authenticateOwner(req);
+    if (auth.authenticated && config.local_admin.enabled) {
+      if (auth.method === "session_cookie" && !isSameOriginStateChange(req)) {
+        return null;
+      }
+      return {
+        role: "owner",
+        user_id: OWNER_USER_ID,
+        allowed_scopes: config.mcp.allowed_scopes,
+      };
+    }
+    if (typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0) {
+      return null;
+    }
+    return {
+      role: "guest",
+      user_id: `guest_${hashClientKey(clientIp(req))}`,
+      allowed_scopes: [...PUBLIC_GUEST_SCOPES],
+    };
+  }
+
+  const mcpHttpHandler = createMcpHttpHandler({
+    ipc: options.ipc,
+    ...(services.profile_user ? { profile_user: services.profile_user } : {}),
+    allowed_scopes: config.mcp.allowed_scopes.length > 0
+      ? config.mcp.allowed_scopes
+      : [...PUBLIC_GUEST_SCOPES],
+    audit: activeAudit,
+    now,
+    authenticate: authenticateInterop,
+  });
+
+  const contextBriefHttpHandler = createContextBriefHttpHandler({
+    ipc: options.ipc,
+    ...(services.profile_user ? { profile_user: services.profile_user } : {}),
+    allowed_scopes: config.mcp.allowed_scopes.length > 0
+      ? config.mcp.allowed_scopes
+      : [...PUBLIC_GUEST_SCOPES],
+    audit: activeAudit,
+    now,
+    authenticate: authenticateInterop,
+  });
+
+  function checkGuestInteropRateLimit(req: IncomingMessage, res: ServerResponse): boolean {
+    const auth = authenticateOwner(req);
+    if (auth.authenticated) return true;
+    const ip = clientIp(req);
+    const limit = rateLimiter.check(ip, now());
+    if (limit.allowed) return true;
+    sendFailure(
+      res,
+      429,
+      "RATE_LIMITED",
+      { retry_after_ms: limit.retry_after_ms },
+      { "Retry-After": String(Math.ceil(limit.retry_after_ms / 1000)) },
+    );
+    return false;
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
@@ -781,6 +1056,18 @@ export async function createSavaletServer(
       return;
     }
 
+    if (path === "/mcp" || path === "/mcp/") {
+      if (!checkGuestInteropRateLimit(req, res)) return;
+      await mcpHttpHandler(req, res);
+      return;
+    }
+
+    if (path === "/api/context/brief" || path === "/api/context/brief/") {
+      if (!checkGuestInteropRateLimit(req, res)) return;
+      await contextBriefHttpHandler(req, res);
+      return;
+    }
+
     if (path === "/api/chat") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       await handleChat(req, res, false);
@@ -790,6 +1077,11 @@ export async function createSavaletServer(
     if (path === "/api/chat/stream") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       await handleChat(req, res, true);
+      return;
+    }
+
+    if (path.startsWith("/api/auth/")) {
+      await handleAuth(req, res, url);
       return;
     }
 

@@ -3,16 +3,24 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type {
+  ContextBriefRequest,
   Evidence,
   EvidenceLocator,
   PolicyDecision,
   PolicyReasonCode,
   RequestContext,
   SavaletdClient,
+  UserProfileCategory,
+  ViewerRole,
 } from "@savalet/contracts";
 import { createHttpSavaletdClient } from "@savalet/contracts";
 import { AuditTrail, evaluatePolicy, redactText } from "@savalet/policy-core";
 import type { UserProfileService } from "@savalet/profile-user";
+import {
+  buildContextBrief,
+  ContextBriefError,
+  type ContextBriefOptions,
+} from "./brief.ts";
 
 /**
  * Savalet 只读 MCP（模型上下文协议）服务端。
@@ -33,34 +41,40 @@ export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
 ] as const;
 
 export const MCP_READ_ONLY_TOOL_NAMES = [
+  "savalet_brief",
   "savalet_get_user_profile",
   "savalet_search_evidence",
   "savalet_slice_evidence",
 ] as const;
 
+/** 受控写草稿工具：强制 `origin: "inferred"` -> `status: "draft"`，绝不直接生效。 */
+export const MCP_DRAFT_TOOL_NAME = "savalet_propose_profile_draft" as const;
+
+export const MCP_TOOL_NAMES = [
+  ...MCP_READ_ONLY_TOOL_NAMES,
+  MCP_DRAFT_TOOL_NAME,
+] as const;
+
 export type McpReadOnlyToolName = (typeof MCP_READ_ONLY_TOOL_NAMES)[number];
+export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
 
 export interface McpToolDefinition {
-  name: McpReadOnlyToolName;
+  name: McpToolName;
   description: string;
   inputSchema: Record<string, unknown>;
   annotations: {
-    readOnlyHint: true;
-    destructiveHint: false;
-    openWorldHint: false;
+    readOnlyHint: boolean;
+    destructiveHint: boolean;
+    openWorldHint: boolean;
     idempotentHint: boolean;
   };
 }
 
-export interface McpServerOptions {
-  ipc: SavaletdClient;
+export interface McpServerOptions extends ContextBriefOptions {
   /** 可选的局部用户画像服务；未提供时画像工具返回明确错误，不影响其余只读能力。 */
   profile_user?: UserProfileService;
-  /** 服务端配置的允许作用域，调用方不能扩大。 */
-  allowed_scopes: readonly string[];
-  user_id?: string;
-  audit?: AuditTrail;
-  now?: () => number;
+  /** 当前调用视角；stdio 默认主人，HTTP 入口按鉴权结果传入。 */
+  role?: ViewerRole;
 }
 
 export interface JsonRpcErrorObject {
@@ -78,6 +92,8 @@ export interface JsonRpcResponse {
 
 export interface McpToolCallResult {
   content: Array<{ type: "text"; text: string }>;
+  /** 可选的结构化结果（MCP 2025-06-18）；文本内容仍保留可直接注入的 Markdown。 */
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }
 
@@ -92,6 +108,14 @@ const DOC_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const SCOPE_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MAX_EVIDENCE_CHARS = 4000;
 const MAX_SLICE_LINES = 400;
+
+const PROFILE_CATEGORIES: ReadonlySet<UserProfileCategory> = new Set<UserProfileCategory>([
+  "communication",
+  "coding_style",
+  "interest",
+  "workflow",
+  "constraint",
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -202,6 +226,25 @@ function toolError(reason: PolicyReasonCode | string, message?: string): McpTool
   );
 }
 
+const PROFILE_WRITE_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ACTION_FORBIDDEN",
+  "AUTH_REQUIRED",
+  "SCOPE_FORBIDDEN",
+  "POLICY_ERROR",
+  "VALIDATION_ERROR",
+  "STORAGE_ERROR",
+  "ENTRY_NOT_FOUND",
+  "INVALID_STATE",
+]);
+
+/** 只透出稳定错误码，避免把存储路径等内部细节泄露给外部 Agent。 */
+function profileWriteErrorCode(error: unknown): string {
+  if (isRecord(error) && typeof error.code === "string" && PROFILE_WRITE_ERROR_CODES.has(error.code)) {
+    return error.code;
+  }
+  return "PROFILE_WRITE_FAILED";
+}
+
 function stringArg(
   args: Record<string, unknown>,
   field: string,
@@ -239,6 +282,30 @@ function booleanArg(args: Record<string, unknown>, field: string): boolean {
 }
 
 const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
+  Object.freeze({
+    name: "savalet_brief",
+    description:
+      "首选：一次返回按预算裁剪的证据与生效用户画像，替代多轮检索；调用方不能扩大可见范围。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 500 },
+        workspace_id: { type: "string", maxLength: 128 },
+        include_profile: { type: "boolean" },
+        max_evidence: { type: "integer", minimum: 1, maximum: 10 },
+        max_chars: { type: "integer", minimum: 400, maximum: 24000 },
+        mode: { type: "string", enum: ["hybrid", "lexical", "vector"] },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true as const,
+      destructiveHint: false as const,
+      openWorldHint: false as const,
+      idempotentHint: false,
+    },
+  }),
   Object.freeze({
     name: "savalet_get_user_profile",
     description:
@@ -305,6 +372,34 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
       idempotentHint: false,
     },
   }),
+  Object.freeze({
+    name: MCP_DRAFT_TOOL_NAME,
+    description:
+      "提交一条用户偏好草稿（服务端强制 draft 待人工审核，不写磁盘笔记、不直接生效）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", minLength: 1, maxLength: 128 },
+        category: {
+          type: "string",
+          enum: ["communication", "coding_style", "interest", "workflow", "constraint"],
+        },
+        key: { type: "string", minLength: 1, maxLength: 200 },
+        value: { type: "string", minLength: 1, maxLength: 2000 },
+        source_session_id: { type: "string", minLength: 1, maxLength: 200 },
+        excerpt: { type: "string", minLength: 1, maxLength: 1000 },
+        confidence: { type: "number", minimum: 0, maximum: 1 },
+      },
+      required: ["scope", "category", "key", "value", "source_session_id", "excerpt"],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: false,
+      idempotentHint: false,
+    },
+  }),
 ]);
 
 /**
@@ -320,18 +415,23 @@ export function createMcpServer(options: McpServerOptions): McpServer {
   const userId =
     typeof options.user_id === "string" && options.user_id.length > 0
       ? options.user_id
-      : "owner";
+      : options.role === "guest"
+        ? "guest"
+        : "owner";
+  const role: ViewerRole = options.role === "guest" ? "guest" : "owner";
 
   function contextFor(toolName: string): RequestContext {
     return {
       request_id: `mcp_${randomUUID()}`,
-      session_id: "mcp:stdio",
+      session_id: role === "guest" ? "mcp:http:guest" : "mcp:stdio",
       message: toolName,
       received_at: new Date(clock()).toISOString(),
       viewer: {
-        role: "owner",
+        role,
         user_id: userId,
-        visible_scopes: [...allowedScopes],
+        visible_scopes: role === "guest"
+          ? allowedScopes.filter((scope) => scope === "blog-public")
+          : [...allowedScopes],
       },
       location: { kind: "local" },
     };
@@ -485,16 +585,138 @@ export function createMcpServer(options: McpServerOptions): McpServer {
     }
   }
 
+  async function brief(args: Record<string, unknown>): Promise<McpToolCallResult> {
+    try {
+      const response = await buildContextBrief(
+        {
+          ipc: options.ipc,
+          allowed_scopes: allowedScopes,
+          role,
+          user_id: userId,
+          ...(options.profile_user ? { profile_user: options.profile_user } : {}),
+          ...(audit ? { audit } : {}),
+          ...(options.now ? { now: options.now } : {}),
+        },
+        args as unknown as ContextBriefRequest,
+      );
+      // 同时返回：content 为结构化 JSON（内含可直接注入的 rendered_markdown），
+      // structuredContent 供 2025-06-18 及以上的客户端直接读取字段。
+      return {
+        content: [{ type: "text", text: JSON.stringify(response) }],
+        structuredContent: response as unknown as Record<string, unknown>,
+      };
+    } catch (error) {
+      if (error instanceof ContextBriefError) {
+        if (error.code === "INVALID_ARGUMENTS") return toolError("INVALID_ARGUMENTS");
+        if (error.code === "POLICY_DENIED") return toolError("SCOPE_FORBIDDEN");
+        return toolError("TOOL_EXECUTION_FAILED");
+      }
+      return toolError("TOOL_EXECUTION_FAILED");
+    }
+  }
+
+  async function proposeProfileDraft(
+    args: Record<string, unknown>,
+  ): Promise<McpToolCallResult> {
+    const scope = stringArg(args, "scope", {
+      required: true,
+      min: 1,
+      max: 128,
+      pattern: SCOPE_PATTERN,
+    });
+    if (typeof scope !== "string") return toolError("INVALID_ARGUMENTS");
+    // 公开作用域永远不能承载私人画像；越权作用域直接拒绝。
+    if (scope === "blog-public") return toolError("ACTION_FORBIDDEN");
+    if (!allowedScopes.includes(scope)) return toolError("SCOPE_FORBIDDEN");
+
+    const categoryValue = args.category;
+    if (typeof categoryValue !== "string" || !PROFILE_CATEGORIES.has(categoryValue as UserProfileCategory)) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+    const category = categoryValue as UserProfileCategory;
+
+    const key = stringArg(args, "key", { required: true, min: 1, max: 200 });
+    const value = stringArg(args, "value", { required: true, min: 1, max: 2000 });
+    const sourceSessionId = stringArg(args, "source_session_id", {
+      required: true,
+      min: 1,
+      max: 200,
+    });
+    const excerpt = stringArg(args, "excerpt", { required: true, min: 1, max: 1000 });
+    if (
+      typeof key !== "string" ||
+      typeof value !== "string" ||
+      typeof sourceSessionId !== "string" ||
+      typeof excerpt !== "string"
+    ) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+
+    let confidence = 0.6;
+    if (args.confidence !== undefined && args.confidence !== null) {
+      if (
+        typeof args.confidence !== "number" ||
+        !Number.isFinite(args.confidence) ||
+        args.confidence < 0 ||
+        args.confidence > 1
+      ) {
+        return toolError("INVALID_ARGUMENTS");
+      }
+      confidence = args.confidence;
+    }
+
+    if (role === "guest") return toolError("ACTION_FORBIDDEN");
+    const service = options.profile_user;
+    if (!service) return toolError("PROFILE_SERVICE_UNAVAILABLE");
+
+    const ctx = contextFor(MCP_DRAFT_TOOL_NAME);
+    const decision = policy(ctx, "profile.user.write", { scope });
+    if (!decision.allowed) return toolError(decision.reason_code);
+
+    try {
+      const entry = await service.upsertEntry(ctx, {
+        user_id: ctx.viewer.user_id,
+        scope,
+        category,
+        key,
+        value: redactText(value).trim().slice(0, 800),
+        // 服务端强制 inferred：调用方无法伪造 explicit/active。
+        origin: "inferred",
+        source_session_id: sourceSessionId,
+        excerpt: redactText(excerpt).trim().slice(0, 500),
+        confidence,
+      });
+      return textResult({
+        status: entry.status,
+        pending_review: entry.status === "draft",
+        entry_id: entry.entry_id,
+        scope: entry.scope,
+        key: entry.key,
+        origin: "inferred",
+        note:
+          entry.status === "draft"
+            ? "草稿已进入待审核队列；只有本地主人确认后才会生效。"
+            : "同 key 的 active 画像已存在，隐式草稿不会覆盖或降级已确认偏好。",
+      });
+    } catch (error) {
+      return toolError(profileWriteErrorCode(error));
+    }
+  }
+
   async function callTool(name: string, args: Record<string, unknown>): Promise<McpToolCallResult> {
     switch (name) {
+      case "savalet_brief":
+        return brief(args);
       case "savalet_get_user_profile":
         return getUserProfile(args);
       case "savalet_search_evidence":
         return searchEvidence(args);
       case "savalet_slice_evidence":
         return sliceEvidence(args);
+      case MCP_DRAFT_TOOL_NAME:
+        return proposeProfileDraft(args);
       default:
-        // 只读白名单之外的工具不存在，包括 local_notes.write 等写入能力。
+        // 白名单之外的工具不存在，包括 local_notes.write 等直接写盘能力。
         return toolError("ACTION_FORBIDDEN");
     }
   }
@@ -526,7 +748,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "savalet", version: MCP_SERVER_VERSION },
         instructions:
-          "Savalet 首版 MCP 严格只读：仅提供局部用户画像、证据检索与行号切片。不会暴露写入、删除或 Shell 工具。",
+          "Savalet 首选单次调用 savalet_brief 获取按预算裁剪的证据与生效用户画像；需要精确行号时再用 savalet_slice_evidence。外部 Agent 的偏好只能以 draft 草稿回流，不会直接生效，也不会获得写盘、删除或 Shell 能力。",
       });
     }
 
@@ -540,7 +762,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
 
     if (method === "tools/call") {
       const name = typeof params.name === "string" ? params.name : "";
-      if (!(MCP_READ_ONLY_TOOL_NAMES as readonly string[]).includes(name)) {
+      if (!(MCP_TOOL_NAMES as readonly string[]).includes(name)) {
         return errorResponse(id, -32602, "Unknown tool");
       }
       const args = isRecord(params.arguments) ? params.arguments : {};
@@ -675,3 +897,34 @@ export async function main(
     audit: new AuditTrail({ max_entries: 1000 }),
   });
 }
+
+// ---------- 第三波次：上下文打包与 HTTP 传输对外导出 ----------
+
+export {
+  buildContextBrief,
+  ContextBriefError,
+  CONTEXT_BRIEF_SCHEMA_VERSION,
+  CONTEXT_BRIEF_DEFAULT_MAX_CHARS,
+  CONTEXT_BRIEF_DEFAULT_MAX_EVIDENCE,
+  CONTEXT_BRIEF_MAX_CHARS,
+  CONTEXT_BRIEF_MAX_EVIDENCE,
+  CONTEXT_BRIEF_MIN_CHARS,
+  estimateBriefTokens,
+} from "./brief.ts";
+export type { ContextBriefErrorCode, ContextBriefOptions } from "./brief.ts";
+
+export {
+  CONTEXT_BRIEF_HTTP_DEFAULT_PATH,
+  CONTEXT_BRIEF_HTTP_MAX_BODY_BYTES,
+  MCP_HTTP_DEFAULT_MAX_BODY_BYTES,
+  MCP_HTTP_DEFAULT_PATH,
+  createContextBriefHttpHandler,
+  createMcpHttpHandler,
+} from "./http-handler.ts";
+export type {
+  ContextBriefHttpHandlerOptions,
+  McpHttpAuthContext,
+  McpHttpAuthenticator,
+  McpHttpHandler,
+  McpHttpHandlerOptions,
+} from "./http-handler.ts";

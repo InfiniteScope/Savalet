@@ -1,5 +1,6 @@
-import type { Evidence, RouteKind } from "@savalet/contracts";
+import type { Evidence, EvidenceSummary, RouteKind } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
+import { buildEvidenceSummaries, evidenceVisibleForRoute } from "./evidence-summary.ts";
 import { isRecord, safeLabel, uniqueStrings } from "./shared.ts";
 
 export interface ReviewAnswerInput {
@@ -18,16 +19,29 @@ export interface ReviewAnswerResult {
   warnings: string[];
 }
 
-function isEvidenceVisibleForRoute(
-  evidence: Evidence,
-  visibleScopes: readonly string[],
-  route: RouteKind,
-): boolean {
-  // 站外来源必须显式标记为 external-untrusted，且只能在 WEB_SEARCH 中作为不可信资料使用。
-  if (evidence.source_type === "web") {
-    return route === "WEB_SEARCH" && evidence.visibility === "external-untrusted";
-  }
-  return visibleScopes.includes(evidence.visibility);
+/**
+ * 对一组候选证据执行与回答正文相同的终审，并返回脱敏后的摘要。
+ * 供零模型直出路径使用，确保 `Answer.evidences` 不绕过作用域校验。
+ */
+export function reviewEvidenceSummaries(input: {
+  route: RouteKind;
+  claimed_evidence_ids: readonly string[];
+  collected_evidence: readonly Evidence[];
+  visible_scopes: readonly string[];
+}): EvidenceSummary[] {
+  const review = reviewAnswer({
+    text: "",
+    route: input.route,
+    claimed_evidence_ids: [...input.claimed_evidence_ids],
+    collected_evidence: [...input.collected_evidence],
+    visible_scopes: [...input.visible_scopes],
+  });
+  return buildEvidenceSummaries(
+    input.collected_evidence,
+    review.evidence_ids,
+    input.visible_scopes,
+    input.route,
+  );
 }
 
 function replaceEvidenceId(text: string, evidenceId: string): string {
@@ -73,7 +87,7 @@ export function reviewAnswer(input: ReviewAnswerInput): ReviewAnswerResult {
       warnings.push(`HALLUCINATED_EVIDENCE:${safeLabel(evidenceId)}`);
       continue;
     }
-    if (entries.every((evidence) => isEvidenceVisibleForRoute(evidence, visibleScopes, route))) {
+    if (entries.every((evidence) => evidenceVisibleForRoute(evidence, visibleScopes, route))) {
       if (!approvedSet.has(evidenceId)) {
         approvedSet.add(evidenceId);
         approved.push(evidenceId);
@@ -89,7 +103,7 @@ export function reviewAnswer(input: ReviewAnswerInput): ReviewAnswerResult {
     if (approvedSet.has(evidenceId)) continue;
     const entries = collectedById.get(evidenceId);
     if (entries && entries.length > 0) {
-      if (entries.every((evidence) => isEvidenceVisibleForRoute(evidence, visibleScopes, route))) {
+      if (entries.every((evidence) => evidenceVisibleForRoute(evidence, visibleScopes, route))) {
         approvedSet.add(evidenceId);
         approved.push(evidenceId);
         continue;

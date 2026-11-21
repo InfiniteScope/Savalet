@@ -1,6 +1,7 @@
 import type {
   CorpusProfile,
   Evidence,
+  EvidenceSummary,
   RequestContext,
   RouteDecision,
   SavaletdClient,
@@ -105,6 +106,8 @@ export interface OrchestratorDeps {
 export interface RouteOutcome {
   text: string;
   evidence_ids: string[];
+  /** 可选：经终审校验且脱敏后的证据摘要。 */
+  evidences?: EvidenceSummary[];
   content_version: string;
   warnings: string[];
 }

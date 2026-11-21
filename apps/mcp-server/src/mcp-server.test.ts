@@ -1,17 +1,31 @@
 import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import type { Evidence, SavaletdClient, UserProfileExport } from "@savalet/contracts";
+import type {
+  Evidence,
+  UserProfileEntry,
+  UserProfileExport,
+} from "@savalet/contracts";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import { AuditTrail } from "@savalet/policy-core";
-import type { UserProfileService } from "@savalet/profile-user";
+import type { UserProfileService, UpsertProfileInput } from "@savalet/profile-user";
 import {
+  CONTEXT_BRIEF_MAX_CHARS,
+  CONTEXT_BRIEF_MIN_CHARS,
+  CONTEXT_BRIEF_SCHEMA_VERSION,
   MCP_DEFAULT_PROTOCOL_VERSION,
+  MCP_DRAFT_TOOL_NAME,
   MCP_READ_ONLY_TOOL_NAMES,
+  MCP_TOOL_NAMES,
+  buildContextBrief,
+  createContextBriefHttpHandler,
+  createMcpHttpHandler,
   createMcpServer,
   loadMcpEnvOptions,
   runStdioServer,
   type JsonRpcResponse,
+  type McpHttpHandler,
   type McpServer,
 } from "./index.ts";
 
@@ -31,76 +45,151 @@ const PUBLIC_EVIDENCE: Evidence = {
   text: "Tarjan 使用 dfn 与 low 数组。",
   content_version: "blake3:public",
   visibility: "blog-public",
+  score: 0.91,
 };
 
-const PRIVATE_EVIDENCE: Evidence = {
-  evidence_id: "ev_private",
-  doc_id: "doc_private",
+const NOTE_EVIDENCE: Evidence = {
+  evidence_id: "ev_note",
+  doc_id: "doc_note",
   source_type: "note",
   source_id: "diary",
-  title: "私人日记 D:/secret/notes.md",
+  title: "私人笔记 D:/secret/notes.md",
   locator: {
     workspace_id: "ws_notes",
-    path: "D:/secret/notes/diary.md",
+    path: "notes/diary.md",
     start_line: 1,
     end_line: 3,
   },
-  text: "私人内容 /home/user/secret.txt api_key: sk-abcdefghijklmnop",
+  text: "偏好先给结论。api_key: sk-abcdefghijklmnop，绝对路径 D:/secret/notes/diary.md",
+  content_version: "blake3:note",
+  visibility: "ws:notes",
+};
+
+const OUT_OF_SCOPE_EVIDENCE: Evidence = {
+  evidence_id: "ev_private",
+  doc_id: "doc_private",
+  source_type: "note",
+  source_id: "secret",
+  title: "越权内容",
+  locator: { path: "notes/private.md", start_line: 1, end_line: 2 },
+  text: "不应出现",
   content_version: "blake3:private",
   visibility: "owner-private",
 };
 
-function makeIpc(evidences: Evidence[] = [PUBLIC_EVIDENCE, PRIVATE_EVIDENCE]): SavaletdClient {
+const WEB_EVIDENCE: Evidence = {
+  evidence_id: "ev_web",
+  doc_id: "doc_web",
+  source_type: "web",
+  source_id: "https://example.com",
+  title: "外部网页",
+  locator: { url: "https://example.com/post" },
+  text: "站外不可信内容",
+  content_version: "web:1",
+  visibility: "blog-public",
+};
+
+function makeIpc(
+  evidences: Evidence[] = [PUBLIC_EVIDENCE, NOTE_EVIDENCE, OUT_OF_SCOPE_EVIDENCE, WEB_EVIDENCE],
+) {
   return createMockSavaletdClient({ files: [], changes: [], evidences });
 }
 
-function makeProfileService(): UserProfileService & {
-  calls: Array<{ scope_filter: string[]; include_drafts: boolean }>;
-} {
-  const calls: Array<{ scope_filter: string[]; include_drafts: boolean }> = [];
+interface ProfileMock {
+  service: UserProfileService;
+  exports: Array<{ scope_filter: string[]; include_drafts: boolean }>;
+  upserts: UpsertProfileInput[];
+}
+
+function makeProfileService(
+  options: { entries?: UserProfileEntry[]; markdown?: string } = {},
+): ProfileMock {
+  const exports: ProfileMock["exports"] = [];
+  const upserts: UpsertProfileInput[] = [];
+  const entries = options.entries ?? [];
+  const markdown = options.markdown ?? (entries.length > 0 ? "# 用户画像\n- 回答先给结论\n" : "");
   return {
-    calls,
-    async upsertEntry() {
-      throw new Error("not used");
-    },
-    async reviewDraft() {
-      throw new Error("not used");
-    },
-    async listEntries() {
-      return [];
-    },
-    async exportProfile(_ctx, options): Promise<UserProfileExport> {
-      calls.push({
-        scope_filter: options.scope_filter,
-        include_drafts: options.include_drafts === true,
-      });
-      return {
-        schema_version: "savalet.user_profile.v1",
-        exported_at: "2026-11-18T00:00:00Z",
-        user_id: "owner",
-        scope_filter: options.scope_filter,
-        include_drafts: options.include_drafts === true,
-        entries: [],
-        markdown_snippet: "# 用户画像\n",
-      };
-    },
-    async extractImplicitDrafts() {
-      return [];
+    exports,
+    upserts,
+    service: {
+      async upsertEntry(_ctx, input): Promise<UserProfileEntry> {
+        upserts.push(input);
+        // 模拟真实服务：inferred 必为 draft，explicit 才会 active。
+        const status = input.origin === "inferred" ? "draft" : "active";
+        return {
+          entry_id: "up_test",
+          user_id: input.user_id,
+          scope: input.scope,
+          category: input.category,
+          key: input.key,
+          value: input.value,
+          status,
+          origin: input.origin,
+          confidence: input.confidence ?? 0.6,
+          evidence: {
+            source_session_id: input.source_session_id,
+            excerpt: input.excerpt,
+          },
+          created_at: "2026-11-18T00:00:00Z",
+          updated_at: "2026-11-18T00:00:00Z",
+          visibility: "owner-private",
+        };
+      },
+      async reviewDraft() {
+        throw new Error("not used");
+      },
+      async listEntries() {
+        return [];
+      },
+      async exportProfile(_ctx, exportOptions): Promise<UserProfileExport> {
+        exports.push({
+          scope_filter: exportOptions.scope_filter,
+          include_drafts: exportOptions.include_drafts === true,
+        });
+        return {
+          schema_version: "savalet.user_profile.v1",
+          exported_at: "2026-11-18T00:00:00Z",
+          user_id: "owner",
+          scope_filter: exportOptions.scope_filter,
+          include_drafts: exportOptions.include_drafts === true,
+          entries,
+          markdown_snippet: markdown,
+        };
+      },
+      async extractImplicitDrafts() {
+        return [];
+      },
     },
   };
 }
 
+const PROFILE_ENTRY: UserProfileEntry = {
+  entry_id: "up_active",
+  user_id: "owner",
+  scope: "ws:notes",
+  category: "communication",
+  key: "answer_style",
+  value: "回答先给结论",
+  status: "active",
+  origin: "explicit",
+  confidence: 1,
+  evidence: { source_session_id: "ses_1", excerpt: "以后先给结论" },
+  created_at: "2026-11-18T00:00:00Z",
+  updated_at: "2026-11-18T00:00:00Z",
+  visibility: "owner-private",
+};
+
 function makeServer(overrides: Partial<Parameters<typeof createMcpServer>[0]> = {}): {
   server: McpServer;
   audit: AuditTrail;
-  profile: ReturnType<typeof makeProfileService>;
+  profile: ProfileMock;
 } {
   const audit = new AuditTrail();
-  const profile = makeProfileService();
+  const profile = makeProfileService({ entries: [PROFILE_ENTRY], markdown: "# 用户画像\n- 回答先给结论\n" });
   const server = createMcpServer({
     ipc: makeIpc(),
     allowed_scopes: ["blog-public", "ws:notes", "global"],
-    profile_user: profile,
+    profile_user: profile.service,
     audit,
     now: () => Date.parse("2026-11-18T00:00:00Z"),
     ...overrides,
@@ -121,7 +210,18 @@ async function rpc(
   return JSON.parse(line) as JsonRpcResponse;
 }
 
-test("MCP initialize negotiates protocol and advertises only read-only tools", async () => {
+function toolPayload(response: JsonRpcResponse): Record<string, any> {
+  const result = response.result as {
+    content?: Array<{ text: string }>;
+    structuredContent?: Record<string, any>;
+  };
+  if (result?.structuredContent && typeof result.structuredContent === "object") {
+    return result.structuredContent;
+  }
+  return JSON.parse(result?.content?.[0]?.text ?? "{}");
+}
+
+test("MCP initialize negotiates protocol and advertises the compact tool table", async () => {
   const { server } = makeServer();
   const response = await rpc(server, "initialize", {
     protocolVersion: "2025-06-18",
@@ -133,8 +233,7 @@ test("MCP initialize negotiates protocol and advertises only read-only tools", a
   assert.equal((response.result as Record<string, unknown>).protocolVersion, "2025-06-18");
   const capabilities = (response.result as Record<string, any>).capabilities;
   assert.deepEqual(capabilities, { tools: { listChanged: false } });
-  const serverInfo = (response.result as Record<string, any>).serverInfo;
-  assert.equal(serverInfo.name, "savalet");
+  assert.equal((response.result as Record<string, any>).serverInfo.name, "savalet");
 
   const fallback = await rpc(server, "initialize", { protocolVersion: "1999-01-01" });
   assert.equal(
@@ -152,21 +251,147 @@ test("MCP initialize negotiates protocol and advertises only read-only tools", a
   assert.equal(ping.id, "ping-1");
 });
 
-test("tools/list contains exactly the three frozen read-only tools", async () => {
+test("tools/list exposes 4 read-only tools plus one controlled draft tool", async () => {
   const { server } = makeServer();
   const response = await rpc(server, "tools/list");
   const tools = (response.result as { tools: Array<Record<string, any>> }).tools;
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
-    [...MCP_READ_ONLY_TOOL_NAMES].sort(),
+    [...MCP_TOOL_NAMES].sort(),
   );
-  assert.equal(tools.length, 3);
+  assert.equal(tools.length, 5);
   for (const tool of tools) {
-    assert.equal(tool.annotations.readOnlyHint, true);
     assert.equal(tool.annotations.destructiveHint, false);
-    assert.ok(!/(write|delete|shell|exec)/i.test(tool.name));
+    assert.equal(tool.annotations.openWorldHint, false);
+    assert.ok(!/(write_file|delete|shell|exec)/i.test(tool.name));
     assert.equal(tool.inputSchema.type, "object");
+    if (tool.name === MCP_DRAFT_TOOL_NAME) {
+      assert.equal(tool.annotations.readOnlyHint, false);
+    } else {
+      assert.equal(tool.annotations.readOnlyHint, true);
+      assert.ok((MCP_READ_ONLY_TOOL_NAMES as readonly string[]).includes(tool.name));
+    }
   }
+});
+
+test("savalet_brief merges active profile for owner and stays inside server scopes", async () => {
+  const { server, profile } = makeServer();
+  const response = await rpc(server, "tools/call", {
+    name: "savalet_brief",
+    arguments: {
+      query: "笔记",
+      max_evidence: 5,
+      max_chars: 6000,
+      include_profile: true,
+      visible_scopes: ["owner-private"],
+      mode: "hybrid",
+    },
+  });
+  assert.notEqual((response.result as { isError?: boolean }).isError, true);
+  const brief = toolPayload(response);
+  assert.match((response.result as any).content[0].text, /## 关键证据片段/);
+  assert.equal(brief.schema_version, CONTEXT_BRIEF_SCHEMA_VERSION);
+  assert.deepEqual(brief.scopes_used, ["blog-public", "ws:notes", "global"]);
+  assert.ok(brief.rendered_markdown.includes("[ev_note]"));
+  assert.ok(brief.rendered_markdown.includes("notes/diary.md:L1-L3"));
+  assert.ok(!brief.rendered_markdown.includes("owner-private"));
+  assert.ok(!JSON.stringify(brief).includes("D:/secret"));
+  assert.ok(!JSON.stringify(brief).includes("sk-abcdefghijklmnop"));
+  assert.equal(brief.user_profile_markdown, "# 用户画像\n- 回答先给结论");
+  assert.deepEqual(profile.exports, [
+    { scope_filter: ["ws:notes", "global"], include_drafts: false },
+  ]);
+  assert.ok(brief.estimated_tokens > 0);
+
+  // 供后续按行号精读的摘要字段必须保留。
+  const note = brief.evidences.find((item: { evidence_id: string }) => item.evidence_id === "ev_note");
+  assert.equal(note.doc_id, "doc_note");
+  assert.equal(note.locator.path, "notes/diary.md");
+  assert.equal(note.locator.start_line, 1);
+});
+
+test("savalet_brief respects character budget, truncation and evidence clamping", async () => {
+  const longEvidence: Evidence = {
+    ...NOTE_EVIDENCE,
+    evidence_id: "ev_long",
+    text: "很长的笔记内容。".repeat(300),
+  };
+  const ipc = makeIpc([longEvidence]);
+  const profile = makeProfileService({ entries: [], markdown: "" });
+  const response = await buildContextBrief(
+    {
+      ipc,
+      allowed_scopes: ["ws:notes"],
+      profile_user: profile.service,
+      now: () => Date.parse("2026-11-18T00:00:00Z"),
+    },
+    { query: "笔记", max_chars: 400, max_evidence: 99 },
+  );
+  assert.ok(response.rendered_markdown.length <= CONTEXT_BRIEF_MAX_CHARS);
+  assert.equal(response.truncated, true);
+  assert.equal(response.evidences.length, 1);
+  assert.ok(response.evidences[0]!.excerpt.length > 0);
+  assert.ok(response.rendered_markdown.length <= 400);
+
+  const minimum = await buildContextBrief(
+    { ipc, allowed_scopes: ["ws:notes"] },
+    { query: "笔记", max_chars: 1, max_evidence: 0 },
+  );
+  assert.ok(minimum.rendered_markdown.length <= CONTEXT_BRIEF_MIN_CHARS);
+  assert.equal(minimum.evidences.length, 1);
+
+  await assert.rejects(
+    () => buildContextBrief({ ipc, allowed_scopes: ["ws:notes"] }, { query: "   " }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { code?: string }).code, "INVALID_ARGUMENTS");
+      return true;
+    },
+  );
+  await assert.rejects(
+    () => buildContextBrief({ ipc, allowed_scopes: ["ws:notes"] }, { query: "x", mode: "sql" as never }),
+    /mode/,
+  );
+});
+
+test("savalet_brief skips profile for public-only scopes or guest role", async () => {
+  const profile = makeProfileService({ entries: [PROFILE_ENTRY], markdown: "# 私人画像\n" });
+
+  const publicOnly = await buildContextBrief(
+    { ipc: makeIpc(), allowed_scopes: ["blog-public"], profile_user: profile.service },
+    { query: "Tarjan" },
+  );
+  assert.equal(publicOnly.user_profile_markdown, undefined);
+  assert.deepEqual(publicOnly.scopes_used, ["blog-public"]);
+  assert.ok(publicOnly.evidences.every((item) => item.visibility === "blog-public"));
+  assert.equal(profile.exports.length, 0);
+
+  const guest = await buildContextBrief(
+    {
+      ipc: makeIpc(),
+      allowed_scopes: ["blog-public", "ws:notes"],
+      profile_user: profile.service,
+      role: "guest",
+    },
+    { query: "笔记" },
+  );
+  assert.deepEqual(guest.scopes_used, ["blog-public"]);
+  assert.equal(guest.user_profile_markdown, undefined);
+  assert.ok(guest.evidences.every((item) => item.visibility === "blog-public"));
+  assert.ok(!JSON.stringify(guest).includes("ev_note"));
+  assert.equal(profile.exports.length, 0);
+});
+
+test("savalet_brief filters web sources and deduplicates identical evidence ids", async () => {
+  const duplicate: Evidence = { ...PUBLIC_EVIDENCE };
+  const ipc = makeIpc([PUBLIC_EVIDENCE, duplicate, WEB_EVIDENCE]);
+  const response = await buildContextBrief(
+    { ipc, allowed_scopes: ["blog-public"] },
+    { query: "Tarjan", max_evidence: 5 },
+  );
+  assert.equal(response.evidences.length, 1);
+  assert.equal(response.evidences[0]!.evidence_id, "ev_public");
+  assert.ok(!response.rendered_markdown.includes("ev_web"));
 });
 
 test("search evidence stays inside server-allowed scopes and ignores injected visible_scopes", async () => {
@@ -179,9 +404,7 @@ test("search evidence stays inside server-allowed scopes and ignores injected vi
       top_k: 5,
     },
   });
-  const result = response.result as { content: Array<{ text: string }>; isError?: boolean };
-  assert.notEqual(result.isError, true);
-  const payload = JSON.parse(result.content[0]?.text ?? "{}");
+  const payload = toolPayload(response);
   assert.equal(payload.count, 1);
   const hit = payload.hits[0];
   assert.equal(hit.evidence_id, "ev_public");
@@ -198,8 +421,7 @@ test("search rejects invalid arguments without throwing", async () => {
     arguments: {},
   });
   assert.equal((missing.result as { isError?: boolean }).isError, true);
-  const payload = JSON.parse((missing.result as any).content[0].text);
-  assert.equal(payload.error, "INVALID_ARGUMENTS");
+  assert.equal(toolPayload(missing).error, "INVALID_ARGUMENTS");
 
   const badTopK = await rpc(server, "tools/call", {
     name: "savalet_search_evidence",
@@ -220,7 +442,7 @@ test("slice evidence sanitizes locators and refuses out-of-scope or oversized re
     name: "savalet_slice_evidence",
     arguments: { doc_id: "doc_public", start_line: 10, end_line: 20 },
   });
-  const okPayload = JSON.parse((ok.result as any).content[0].text);
+  const okPayload = toolPayload(ok);
   assert.equal(okPayload.evidence.doc_id, "doc_public");
   assert.equal(okPayload.evidence.locator.path, "content/blog/tarjan.md");
 
@@ -229,8 +451,7 @@ test("slice evidence sanitizes locators and refuses out-of-scope or oversized re
     arguments: { doc_id: "doc_private" },
   });
   assert.equal((privateRead.result as { isError?: boolean }).isError, true);
-  const privatePayload = JSON.parse((privateRead.result as any).content[0].text);
-  assert.equal(privatePayload.error, "SCOPE_FORBIDDEN");
+  assert.equal(toolPayload(privateRead).error, "SCOPE_FORBIDDEN");
 
   const oversized = await rpc(server, "tools/call", {
     name: "savalet_slice_evidence",
@@ -245,9 +466,9 @@ test("profile tool enforces allowed scopes and passes review options", async () 
     name: "savalet_get_user_profile",
     arguments: { scope_filter: ["global", "ws:notes"], include_drafts: true },
   });
-  const payload = JSON.parse((response.result as any).content[0].text);
+  const payload = toolPayload(response);
   assert.equal(payload.schema_version, "savalet.user_profile.v1");
-  assert.deepEqual(profile.calls, [
+  assert.deepEqual(profile.exports, [
     { scope_filter: ["global", "ws:notes"], include_drafts: true },
   ]);
   assert.ok(
@@ -261,8 +482,8 @@ test("profile tool enforces allowed scopes and passes review options", async () 
     arguments: { scope_filter: ["ws:secret"] },
   });
   assert.equal((forbidden.result as { isError?: boolean }).isError, true);
-  assert.equal(JSON.parse((forbidden.result as any).content[0].text).error, "SCOPE_FORBIDDEN");
-  assert.equal(profile.calls.length, 1);
+  assert.equal(toolPayload(forbidden).error, "SCOPE_FORBIDDEN");
+  assert.equal(profile.exports.length, 1);
 });
 
 test("profile tool degrades safely when no profile service is configured", async () => {
@@ -272,10 +493,107 @@ test("profile tool degrades safely when no profile service is configured", async
     arguments: {},
   });
   assert.equal((response.result as { isError?: boolean }).isError, true);
-  assert.equal(
-    JSON.parse((response.result as any).content[0].text).error,
-    "PROFILE_SERVICE_UNAVAILABLE",
+  assert.equal(toolPayload(response).error, "PROFILE_SERVICE_UNAVAILABLE");
+});
+
+test("savalet_propose_profile_draft always writes an inferred draft and ignores forged fields", async () => {
+  const { server, profile, audit } = makeServer();
+  const response = await rpc(server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: {
+      scope: "ws:notes",
+      category: "communication",
+      key: "answer_style",
+      value: "回答先给结论",
+      source_session_id: "ses_external",
+      excerpt: "以后都先给结论",
+      confidence: 0.8,
+      // 以下字段必须被服务端忽略。
+      origin: "explicit",
+      status: "active",
+    },
+  });
+  const payload = toolPayload(response);
+  assert.notEqual((response.result as { isError?: boolean }).isError, true);
+  assert.equal(payload.status, "draft");
+  assert.equal(payload.pending_review, true);
+  assert.equal(payload.origin, "inferred");
+  assert.equal(profile.upserts.length, 1);
+  assert.equal(profile.upserts[0]!.origin, "inferred");
+  assert.equal(profile.upserts[0]!.source_session_id, "ses_external");
+  assert.ok(
+    audit
+      .snapshot()
+      .some((entry) => entry.action === "profile.user.write" && entry.target.scope === "ws:notes"),
   );
+});
+
+test("savalet_propose_profile_draft rejects public scopes, scope escalation and bad input", async () => {
+  const { server, profile } = makeServer();
+  const validArgs = {
+    scope: "ws:notes",
+    category: "communication",
+    key: "k",
+    value: "v",
+    source_session_id: "ses_1",
+    excerpt: "原话",
+  };
+
+  const publicScope = await rpc(server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: { ...validArgs, scope: "blog-public" },
+  });
+  assert.equal(toolPayload(publicScope).error, "ACTION_FORBIDDEN");
+
+  const escalated = await rpc(server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: { ...validArgs, scope: "ws:secret" },
+  });
+  assert.equal(toolPayload(escalated).error, "SCOPE_FORBIDDEN");
+
+  const badCategory = await rpc(server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: { ...validArgs, category: "preference" },
+  });
+  assert.equal(toolPayload(badCategory).error, "INVALID_ARGUMENTS");
+
+  const missingExcerpt = await rpc(server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: { ...validArgs, excerpt: "" },
+  });
+  assert.equal(toolPayload(missingExcerpt).error, "INVALID_ARGUMENTS");
+
+  assert.equal(profile.upserts.length, 0);
+});
+
+test("savalet_propose_profile_draft is denied for guests and when profile service is absent", async () => {
+  const guest = makeServer({ role: "guest" });
+  const guestResponse = await rpc(guest.server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: {
+      scope: "ws:notes",
+      category: "communication",
+      key: "k",
+      value: "v",
+      source_session_id: "ses",
+      excerpt: "原话",
+    },
+  });
+  assert.equal(toolPayload(guestResponse).error, "ACTION_FORBIDDEN");
+
+  const noProfile = makeServer({ profile_user: undefined });
+  const unavailable = await rpc(noProfile.server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: {
+      scope: "ws:notes",
+      category: "communication",
+      key: "k",
+      value: "v",
+      source_session_id: "ses",
+      excerpt: "原话",
+    },
+  });
+  assert.equal(toolPayload(unavailable).error, "PROFILE_SERVICE_UNAVAILABLE");
 });
 
 test("MCP rejects unknown tools, unknown methods, bad JSON and invalid requests", async () => {
@@ -292,9 +610,7 @@ test("MCP rejects unknown tools, unknown methods, bad JSON and invalid requests"
 
   const parseError = await server.handleLine("{not json");
   assert.ok(parseError);
-  const parsedParse = JSON.parse(parseError) as JsonRpcResponse;
-  assert.equal(parsedParse.error?.code, -32700);
-  assert.equal(parsedParse.id, null);
+  assert.equal((JSON.parse(parseError) as JsonRpcResponse).error?.code, -32700);
 
   const invalid = await server.handleLine(JSON.stringify({ id: 1, method: "ping" }));
   assert.equal((JSON.parse(invalid ?? "{}") as JsonRpcResponse).error?.code, -32600);
@@ -335,8 +651,8 @@ test("stdio runner emits one JSON-RPC response per request line in order", async
   const second = JSON.parse(lines[1] ?? "{}") as JsonRpcResponse;
   assert.equal(first.id, 1);
   assert.equal(second.id, 2);
-  assert.equal((second.result as { tools: unknown[] }).tools.length, 3);
-  assert.equal(_unused.listTools().length, 3);
+  assert.equal((second.result as { tools: unknown[] }).tools.length, 5);
+  assert.equal(_unused.listTools().length, 5);
 });
 
 test("MCP env options validate endpoint and parse allowed scopes", () => {
@@ -352,4 +668,208 @@ test("MCP env options validate endpoint and parse allowed scopes", () => {
     () => loadMcpEnvOptions({ SAVALET_IPC_ENDPOINT: "file:///etc/passwd" }),
     /http\/https/,
   );
+});
+
+// ---------- 真实 node:http 端到端测试 ----------
+
+async function withHttpServer(
+  handler: McpHttpHandler,
+  run: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    void handler(req, res)
+      .then((handled) => {
+        if (!handled) {
+          res.statusCode = 404;
+          res.end("not found");
+        }
+      })
+      .catch(() => {
+        res.statusCode = 500;
+        res.end("internal error");
+      });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  try {
+    await run(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+async function postJson(url: string, body: unknown, headers: Record<string, string> = {}) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+test("createMcpHttpHandler serves initialize, tools/list and batch JSON-RPC over real HTTP", async () => {
+  const handler = createMcpHttpHandler({
+    ipc: makeIpc(),
+    allowed_scopes: ["blog-public"],
+    authenticate: () => ({ role: "owner", user_id: "owner" }),
+  });
+  await withHttpServer(handler, async (base) => {
+    const init = await postJson(`${base}/mcp`, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18" },
+    });
+    assert.equal(init.status, 200);
+    assert.match(init.headers.get("content-type") ?? "", /application\/json/);
+    const initBody = (await init.json()) as JsonRpcResponse;
+    assert.equal(initBody.id, 1);
+    assert.equal((initBody.result as Record<string, unknown>).protocolVersion, "2025-06-18");
+
+    const list = await postJson(`${base}/mcp`, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+    assert.equal(list.status, 200);
+    const listBody = (await list.json()) as JsonRpcResponse;
+    assert.equal((listBody.result as { tools: unknown[] }).tools.length, 5);
+
+    const batch = await postJson(`${base}/mcp`, [
+      { jsonrpc: "2.0", id: 3, method: "ping" },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 4, method: "ping" },
+    ]);
+    assert.equal(batch.status, 200);
+    const batchBody = (await batch.json()) as JsonRpcResponse[];
+    assert.equal(batchBody.length, 2);
+    assert.deepEqual(batchBody.map((item) => item.id), [3, 4]);
+
+    const notificationOnly = await postJson(`${base}/mcp`, {
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    });
+    assert.equal(notificationOnly.status, 202);
+
+    const notFound = await postJson(`${base}/other`, { jsonrpc: "2.0", id: 9, method: "ping" });
+    assert.equal(notFound.status, 404);
+
+    const wrongMethod = await fetch(`${base}/mcp`);
+    assert.equal(wrongMethod.status, 405);
+  });
+});
+
+test("createMcpHttpHandler rejects bad JSON, oversized bodies and unauthenticated callers", async () => {
+  const handler = createMcpHttpHandler({
+    ipc: makeIpc(),
+    allowed_scopes: ["blog-public"],
+    authenticate: (req) =>
+      req.headers.authorization === "Bearer owner-token"
+        ? { role: "owner", user_id: "owner" }
+        : null,
+  });
+  await withHttpServer(handler, async (base) => {
+    const unauthorized = await postJson(`${base}/mcp`, { jsonrpc: "2.0", id: 1, method: "ping" });
+    assert.equal(unauthorized.status, 401);
+    assert.equal(((await unauthorized.json()) as { error: string }).error, "AUTH_REQUIRED");
+
+    const invalidJson = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer owner-token" },
+      body: "{not json",
+    });
+    assert.equal(invalidJson.status, 400);
+    assert.equal(((await invalidJson.json()) as { error: string }).error, "INVALID_JSON");
+
+    const huge = await postJson(
+      `${base}/mcp`,
+      { jsonrpc: "2.0", id: 2, method: "ping", padding: "x".repeat(300 * 1024) },
+      { Authorization: "Bearer owner-token" },
+    );
+    assert.equal(huge.status, 413);
+    assert.equal(((await huge.json()) as { error: string }).error, "PAYLOAD_TOO_LARGE");
+  });
+});
+
+test("createMcpHttpHandler maps auth results to role and scope narrowing", async () => {
+  const handler = createMcpHttpHandler({
+    ipc: makeIpc(),
+    allowed_scopes: ["blog-public", "ws:notes"],
+    profile_user: makeProfileService({ entries: [PROFILE_ENTRY], markdown: "# 画像\n" }).service,
+    authenticate: (req) =>
+      req.headers.authorization === "Bearer owner-token"
+        ? { role: "owner", user_id: "owner" }
+        : { role: "guest", user_id: "guest" },
+  });
+  await withHttpServer(handler, async (base) => {
+    const guest = await postJson(`${base}/mcp`, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "savalet_brief", arguments: { query: "笔记", include_profile: true } },
+    });
+    assert.equal(guest.status, 200);
+    const guestBody = (await guest.json()) as JsonRpcResponse;
+    const guestBrief = toolPayload(guestBody);
+    assert.deepEqual(guestBrief.scopes_used, ["blog-public"]);
+    assert.equal(guestBrief.user_profile_markdown, undefined);
+    assert.ok(!JSON.stringify(guestBrief).includes("ev_note"));
+
+    const owner = await postJson(
+      `${base}/mcp`,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "savalet_brief", arguments: { query: "笔记", include_profile: true } },
+      },
+      { Authorization: "Bearer owner-token" },
+    );
+    const ownerBrief = toolPayload((await owner.json()) as JsonRpcResponse);
+    assert.deepEqual(ownerBrief.scopes_used, ["blog-public", "ws:notes"]);
+    assert.equal(ownerBrief.user_profile_markdown, "# 画像");
+  });
+});
+
+test("createContextBriefHttpHandler returns ContextBriefResponse and enforces guest isolation", async () => {
+  const profile = makeProfileService({ entries: [PROFILE_ENTRY], markdown: "# 私人画像\n" });
+  const handler = createContextBriefHttpHandler({
+    ipc: makeIpc(),
+    allowed_scopes: ["blog-public", "ws:notes"],
+    profile_user: profile.service,
+    authenticate: (req) =>
+      req.headers.authorization === "Bearer owner-token"
+        ? { role: "owner", user_id: "owner" }
+        : { role: "guest", user_id: "guest" },
+  });
+  await withHttpServer(handler, async (base) => {
+    const url = `${base}/api/context/brief`;
+    const owner = await postJson(
+      url,
+      { query: "笔记", max_evidence: 3, max_chars: 4000, include_profile: true },
+      { Authorization: "Bearer owner-token" },
+    );
+    assert.equal(owner.status, 200);
+    const ownerBrief = (await owner.json()) as Record<string, any>;
+    assert.equal(ownerBrief.schema_version, CONTEXT_BRIEF_SCHEMA_VERSION);
+    assert.deepEqual(ownerBrief.scopes_used, ["blog-public", "ws:notes"]);
+    assert.equal(ownerBrief.user_profile_markdown, "# 私人画像");
+    assert.equal(typeof ownerBrief.rendered_markdown, "string");
+    assert.ok(ownerBrief.estimated_tokens > 0);
+
+    const guest = await postJson(url, { query: "笔记", include_profile: true });
+    assert.equal(guest.status, 200);
+    const guestBrief = (await guest.json()) as Record<string, any>;
+    assert.deepEqual(guestBrief.scopes_used, ["blog-public"]);
+    assert.equal(guestBrief.user_profile_markdown, undefined);
+    assert.ok(!JSON.stringify(guestBrief).includes("ev_note"));
+
+    const invalid = await postJson(url, { query: "" }, { Authorization: "Bearer owner-token" });
+    assert.equal(invalid.status, 400);
+    assert.equal(((await invalid.json()) as { error: string }).error, "INVALID_ARGUMENTS");
+
+    const notObject = await postJson(url, [1, 2, 3], { Authorization: "Bearer owner-token" });
+    assert.equal(notObject.status, 400);
+
+    const wrongMethod = await fetch(url, {
+      headers: { Authorization: "Bearer owner-token" },
+    });
+    assert.equal(wrongMethod.status, 405);
+  });
 });

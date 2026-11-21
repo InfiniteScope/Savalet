@@ -8,6 +8,7 @@
  * 3. TypeScript 统一 HTTP/SSE 服务与 Web 控制台（http://127.0.0.1:8787）。
  */
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import process from "node:process";
@@ -27,6 +28,15 @@ loadDotEnvFiles(cwd, process.env);
 const loaded = loadAppConfig({ cwd, env: process.env });
 const config = loaded.config;
 const configPath = loaded.source_path ?? findConfigPath({ cwd, env: process.env });
+
+// 本地版零配置：未显式配置主人 Token 时，在内存中生成一次性随机密钥，
+// 只注入当前进程与子进程环境，绝不写入磁盘或打印明文。
+const ownerTokenConfigured = Boolean(readOwnerToken(config, process.env));
+let generatedOwnerToken = false;
+if (!ownerTokenConfigured && config.deployment.mode === "local") {
+  process.env[config.local_admin.owner_token_env] = randomBytes(32).toString("base64url");
+  generatedOwnerToken = true;
+}
 
 let bridge = null;
 const embedProvider = config.embedding.provider;
@@ -156,8 +166,17 @@ try {
   const ownerConfigured = Boolean(readOwnerToken(config, process.env));
   console.log(`[3/3] Web 控制台与 API 网关已启动：${appServer.url}`);
   console.log(`      配置文件：${started.source_path ?? "(默认)"}`);
+  console.log(`      运行模式：${config.deployment.mode}（本机回环自动鉴权）`);
   console.log(`      LLM：${llmConfigured ? `${config.llm.fast_model} / ${config.llm.main_model}` : "未配置 API Key（将降级返回）"}`);
-  console.log(`      主人工作台：${ownerConfigured ? "已启用 SAVALET_OWNER_TOKEN（本机直连鉴权）" : "未配置 Token（仅公开访客只读）"}`);
+  console.log(
+    `      主人工作台：${
+      generatedOwnerToken
+        ? "已自动生成本机临时会话密钥（仅内存，不写入磁盘）"
+        : ownerConfigured
+          ? "已启用 SAVALET_OWNER_TOKEN（本机直连鉴权）"
+          : "未配置 Token（仅公开访客只读）"
+    }`,
+  );
   console.log("按 Ctrl+C 停止全部服务。");
 } catch (error) {
   console.error("Savalet 启动失败：", error instanceof Error ? error.message : String(error));

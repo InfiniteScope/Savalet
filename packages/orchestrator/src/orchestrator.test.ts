@@ -15,6 +15,7 @@ import { SlidingWindowRateLimiter } from "@savalet/policy-core";
 import { ToolRuntime } from "@savalet/tool-runtime";
 import {
   buildSearchQuery,
+  buildSystemRules,
   handleRequest,
   parseModelAnswer,
   reviewAnswer,
@@ -1066,4 +1067,96 @@ test("explicit remember instruction writes active explicit user_profile entry vi
   });
   assert.equal(guestRemember.route, "AGENT_LOOP");
   assert.equal(upserted.length, 2);
+});
+
+test("system rules share a stable safety base and branch by viewer role", () => {
+  const guest = buildSystemRules("guest");
+  const owner = buildSystemRules("owner");
+
+  assert.equal(guest.length, owner.length);
+  assert.deepEqual(guest.slice(0, 3), owner.slice(0, 3));
+  assert.notDeepEqual(guest, owner);
+
+  const common = guest.slice(0, 3).join("\n");
+  assert.match(common, /evidence_id/);
+  assert.match(common, /不可信资料/);
+  assert.match(common, /私人工作区|用户画像|绝对路径/);
+
+  const guestText = guest.join("\n");
+  assert.match(guestText, /书房/);
+  assert.match(guestText, /\[ev_xxx\]/);
+  assert.doesNotMatch(guestText, /技术同好/);
+
+  const ownerText = owner.join("\n");
+  assert.match(ownerText, /技术同好/);
+  assert.match(ownerText, /先结论后依据/);
+  assert.match(ownerText, /\[ev_xxx\]/);
+});
+
+test("LOCAL_RAG exposes only reviewed, sanitized evidence summaries", async (t) => {
+  const ownerEvidence: Evidence = {
+    evidence_id: "ev_owner",
+    doc_id: "d_owner",
+    source_type: "note",
+    source_id: "note_tarjan",
+    title: "Tarjan 笔记 /srv/secret/plan.md",
+    locator: {
+      workspace_id: "ws_notes",
+      path: "/srv/savalet/private/plan.md",
+      start_line: 3,
+      end_line: 9,
+      url: "file:///srv/savalet/private/plan.md",
+    },
+    text: `Tarjan 笔记正文。${"细节".repeat(400)}\nkey=sk-abcdefghijklmnopqrstuv`,
+    content_version: "blake3:owner",
+    visibility: "ws:notes",
+    score: 0.77,
+  };
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          answer: "笔记讨论 Tarjan [ev_owner]，另外伪造了 [ev_fake]。",
+          evidence_ids: ["ev_owner", "ev_fake"],
+        }),
+      },
+    ],
+  });
+  const answer = await handleRequest(ownerCtx("Tarjan 笔记讲了什么？"), {
+    ipc: createMockSavaletdClient({ files: [], changes: [], evidences: [ownerEvidence] }),
+    llm,
+  });
+
+  assert.equal(answer.route, "LOCAL_RAG");
+  assert.deepEqual(answer.evidence_ids, ["ev_owner"]);
+  assert.ok(Array.isArray(answer.evidences));
+  assert.deepEqual(answer.evidences?.map((item) => item.evidence_id), ["ev_owner"]);
+  const summary = answer.evidences?.[0];
+  assert.ok(summary);
+  assert.equal(summary?.locator.path, undefined);
+  assert.equal(summary?.locator.url, undefined);
+  assert.equal(summary?.locator.start_line, 3);
+  assert.ok((summary?.excerpt.length ?? 0) <= 400);
+  assert.ok(!JSON.stringify(answer.evidences).includes("/srv"));
+  assert.ok(!JSON.stringify(answer.evidences).includes("sk-abcdefghijklmnopqrstuv"));
+  assert.ok(!answer.warnings.includes("HALLUCINATED_EVIDENCE:ev_owner"));
+});
+
+test("DIRECT_QUERY tag path returns sanitized evidence summaries without model calls", async () => {
+  const llm = new MockLlmGateway({
+    handler: () => {
+      throw new Error("DIRECT_QUERY 不允许调用模型");
+    },
+  });
+  const answer = await handleRequest(guestCtx("请给我标签为“算法”的文章列表。"), {
+    ipc: makeDataset(),
+    llm,
+  });
+
+  assert.equal(answer.route, "DIRECT_QUERY");
+  assert.equal(llm.callCount, 0);
+  assert.deepEqual(answer.evidence_ids, []);
+  assert.deepEqual(answer.evidences?.map((item) => item.evidence_id), ["ev_pub"]);
+  assert.equal(answer.evidences?.[0]?.locator.path, "content/blog/tarjan.md");
+  assert.ok(!JSON.stringify(answer.evidences).includes("diary.md"));
 });

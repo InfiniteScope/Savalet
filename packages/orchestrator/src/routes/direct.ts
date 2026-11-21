@@ -1,5 +1,6 @@
 import type { Evidence, RequestContext } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
+import { reviewEvidenceSummaries } from "../review.ts";
 import { changeTime, errorCode, isEvidenceLike, safeLabel } from "../shared.ts";
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
 
@@ -184,11 +185,18 @@ export async function handleDirectQuery(
                 : "(无标题)";
             return `- [${evidence.doc_id}] ${relPath}（${title}）`;
           });
+          const summaries = reviewEvidenceSummaries({
+            route: "DIRECT_QUERY",
+            claimed_evidence_ids: articles.map((evidence) => evidence.evidence_id),
+            collected_evidence: articles,
+            visible_scopes: scopes,
+          });
           return {
             text: redactText(
               `标签「${tag}」相关文章（按词法检索，共 ${articles.length} 篇）：\n${lines.join("\n")}`,
             ),
             evidence_ids: [],
+            ...(summaries.length > 0 ? { evidences: summaries } : {}),
             content_version: "direct-query-v1",
             warnings,
           };

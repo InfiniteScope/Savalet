@@ -1,0 +1,1007 @@
+/**
+ * Savalet（知侍）“现代数字书斋”主界面。
+ *
+ * 关键安全约束：
+ * - 回答正文只经安全 Markdown 语法树渲染，不使用 innerHTML / dangerouslySetInnerHTML；
+ * - 不缓存任何 Token 到 localStorage；local/server 正式路径依赖 HttpOnly Cookie；
+ * - 视图切换只改变展示，权限判断始终在服务端完成。
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent } from "react";
+import {
+  ApiError,
+  bootstrapAuth,
+  confirmNote,
+  exportProfile,
+  fetchHealth,
+  fetchProfile,
+  fetchWorkspaces,
+  loginWithToken,
+  logoutSession,
+  reviewProfile,
+  scanWorkspace,
+  streamChat,
+} from "./lib/api.ts";
+import type { ChatRequestBody } from "./lib/api.ts";
+import { applyTheme, resolveInitialTheme } from "./lib/theme.ts";
+import type { Theme } from "./lib/theme.ts";
+import { clearLegacyToken, readLegacyToken, writeLegacyToken } from "./lib/storage.ts";
+import type {
+  AnswerUsage,
+  AuthMode,
+  AuthSessionState,
+  ChatMessage,
+  EvidenceSummary,
+  HealthPayload,
+  PendingApproval,
+  ProfileEntry,
+  ViewerRole,
+  WorkspaceInfo,
+} from "./lib/types.ts";
+import { Markdown } from "./components/Markdown.tsx";
+import { EvidencePanel } from "./components/EvidencePanel.tsx";
+import { ProfileSection, WorkspaceSection } from "./components/OwnerPanels.tsx";
+import { ApprovalDialog, LoginDialog } from "./components/Dialogs.tsx";
+import {
+  BookIcon,
+  CloseIcon,
+  KeyIcon,
+  MoonIcon,
+  PanelIcon,
+  PlusIcon,
+  SendIcon,
+  StopIcon,
+  SunIcon,
+} from "./components/icons.tsx";
+
+type DrawerTab = "evidence" | "workspace" | "profile";
+type Notice = { text: string; tone: "info" | "error" } | null;
+
+const EXAMPLE_QUESTIONS = [
+  "最近更新了哪些文章？",
+  "Tarjan 算法讲了什么？",
+  "帮我概括博客的写作风格与主题脉络",
+  "我的笔记里有哪些反复出现的工程偏好？",
+];
+
+function newSessionId(): string {
+  return `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function newMessageId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function describeError(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    if (error.status === 401 || error.status === 403) {
+      return `${fallback}：需要主人身份或当前连接不在允许范围。`;
+    }
+    if (error.status === 429) return `${fallback}：请求过于频繁，请稍后再试。`;
+    if (error.status === 503) return `${fallback}：服务暂时不可用。`;
+    return `${fallback}（HTTP ${error.status} · ${error.code}）`;
+  }
+  if (error instanceof Error && error.message.length > 0) return `${fallback}：${error.message}`;
+  return fallback;
+}
+
+function usageText(usage?: AnswerUsage | null): string {
+  if (!usage) return "";
+  const total = (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0);
+  const parts: string[] = [`Token ${total}`];
+  if (typeof usage.latency_ms === "number") parts.push(`${usage.latency_ms} ms`);
+  if (typeof usage.model_calls === "number") parts.push(`模型调用 ${usage.model_calls}`);
+  return parts.join(" · ");
+}
+
+export function App() {
+  // ---------- 鉴权与主题 ----------
+  const [authReady, setAuthReady] = useState(false);
+  const [authMode, setAuthMode] = useState<AuthMode>("legacy");
+  const [session, setSession] = useState<AuthSessionState | null>(null);
+  const [legacyOwner, setLegacyOwner] = useState(false);
+  const [view, setView] = useState<"guest" | "owner">("guest");
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [theme, setTheme] = useState<Theme>(() => resolveInitialTheme());
+
+  // ---------- 服务状态 ----------
+  const [health, setHealth] = useState<HealthPayload | null>(null);
+  const [notice, setNotice] = useState<Notice>(null);
+  const [serverRole, setServerRole] = useState<ViewerRole | null>(null);
+
+  // ---------- 对话 ----------
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [sessionId, setSessionId] = useState(() => newSessionId());
+  const abortRef = useRef<AbortController | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  // ---------- 侧边抽屉 ----------
+  const [drawerOpen, setDrawerOpen] = useState(() => {
+    try {
+      return window.innerWidth > 1180;
+    } catch {
+      return false;
+    }
+  });
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>("evidence");
+  const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
+  const [hoveredEvidenceId, setHoveredEvidenceId] = useState<string | null>(null);
+
+  // ---------- 主人面板 ----------
+  const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
+  const [workspaceId, setWorkspaceId] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const [scanStatus, setScanStatus] = useState("");
+  const [profileEntries, setProfileEntries] = useState<ProfileEntry[]>([]);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
+  const [exportScope, setExportScope] = useState("");
+  const [includeDrafts, setIncludeDrafts] = useState(false);
+  const [exportPreview, setExportPreview] = useState<{ format: "json" | "markdown"; text: string } | null>(null);
+  const [exporting, setExporting] = useState(false);
+
+  // ---------- 受控写入确认 ----------
+  const [approval, setApproval] = useState<PendingApproval | null>(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [approvalStatus, setApprovalStatus] = useState("");
+
+  const isOwner =
+    Boolean(session?.authenticated && session.role === "owner") || (authMode === "legacy" && legacyOwner);
+  const ownerView = view === "owner";
+  const canLogin =
+    authMode === "legacy" || authMode === "offline" || Boolean(session?.can_login_with_token);
+  const canLogout = Boolean(session?.can_logout) || (authMode === "legacy" && legacyOwner);
+
+  const runBootstrap = useCallback(async () => {
+    setAuthReady(false);
+    const result = await bootstrapAuth();
+    setAuthMode(result.mode);
+    setSession(result.session);
+    if (result.session?.authenticated && result.session.role === "owner") {
+      setLegacyOwner(false);
+      setView("owner");
+    } else if (result.mode === "legacy" && readLegacyToken().length > 0) {
+      setLegacyOwner(true);
+      setView("owner");
+    }
+    setAuthReady(true);
+  }, []);
+
+  useEffect(() => {
+    void runBootstrap();
+  }, [runBootstrap]);
+
+  useEffect(() => {
+    applyTheme(theme, false);
+  }, [theme]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async (): Promise<void> => {
+      try {
+        const payload = await fetchHealth();
+        if (!cancelled) setHealth(payload);
+      } catch {
+        if (!cancelled) setHealth(null);
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((current) => {
+      const next: Theme = current === "light" ? "dark" : "light";
+      applyTheme(next, true);
+      return next;
+    });
+  }, []);
+
+  const loadWorkspaces = useCallback(async (): Promise<void> => {
+    if (!isOwner) return;
+    try {
+      const list = await fetchWorkspaces();
+      setWorkspaces(list);
+    } catch (error) {
+      if (authMode === "legacy") {
+        setLegacyOwner(false);
+        setNotice({ text: describeError(error, "Token 校验未通过"), tone: "error" });
+      } else {
+        setNotice({ text: describeError(error, "读取工作区失败"), tone: "error" });
+      }
+    }
+  }, [isOwner, authMode]);
+
+  const loadProfile = useCallback(async (): Promise<void> => {
+    if (!isOwner) return;
+    setProfileLoading(true);
+    try {
+      const entries = await fetchProfile();
+      setProfileEntries(entries);
+    } catch (error) {
+      if (authMode === "legacy") {
+        setLegacyOwner(false);
+      }
+      setNotice({ text: describeError(error, "读取局部画像失败"), tone: "error" });
+    } finally {
+      setProfileLoading(false);
+    }
+  }, [isOwner, authMode]);
+
+  useEffect(() => {
+    if (!ownerView || !isOwner) return;
+    void loadWorkspaces();
+    void loadProfile();
+  }, [ownerView, isOwner, loadWorkspaces, loadProfile]);
+
+  // ---------- 对话操作 ----------
+
+  const patchMessage = useCallback(
+    (id: string, patch: Partial<ChatMessage> | ((message: ChatMessage) => Partial<ChatMessage>)): void => {
+      setMessages((previous) =>
+        previous.map((message) =>
+          message.id === id
+            ? { ...message, ...(typeof patch === "function" ? patch(message) : patch) }
+            : message,
+        ),
+      );
+    },
+    [],
+  );
+
+  const sendMessage = useCallback(
+    async (raw?: string): Promise<void> => {
+      const text = (raw ?? input).trim();
+      if (text.length === 0 || busy) return;
+
+      const userMessage: ChatMessage = {
+        id: newMessageId("u"),
+        role: "user",
+        text,
+        evidenceIds: [],
+        evidences: [],
+        warnings: [],
+      };
+      const assistantId = newMessageId("a");
+      setMessages((previous) => [
+        ...previous,
+        userMessage,
+        {
+          id: assistantId,
+          role: "assistant",
+          text: "",
+          streaming: true,
+          evidenceIds: [],
+          evidences: [],
+          warnings: [],
+        },
+      ]);
+      setInput("");
+      setBusy(true);
+      setSelectedEvidenceId(null);
+      setHoveredEvidenceId(null);
+      setDrawerTab("evidence");
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const body: ChatRequestBody = {
+        message: text,
+        session_id: sessionId,
+        page_url: `${location.origin}${location.pathname}`,
+        ...(ownerView && isOwner && workspaceId.length > 0 ? { workspace_id: workspaceId } : {}),
+      };
+
+      try {
+        const outcome = await streamChat(
+          body,
+          {
+            onStart: (payload) => {
+              if (payload.role) setServerRole(payload.role);
+            },
+            onDelta: (delta) => {
+              patchMessage(assistantId, (message) => ({ text: message.text + delta }));
+            },
+            onApproval: (pending) => {
+              setApproval(pending);
+              setApprovalStatus("");
+            },
+            onDone: (done) => {
+              const answer = done.answer ?? {};
+              patchMessage(assistantId, {
+                streaming: false,
+                text: typeof answer.text === "string" ? answer.text : "",
+                route: answer.route,
+                usage: answer.usage ?? null,
+                evidenceIds: Array.isArray(answer.evidence_ids) ? answer.evidence_ids : [],
+                evidences: Array.isArray(answer.evidences) ? answer.evidences : [],
+                warnings: Array.isArray(answer.warnings) ? answer.warnings : [],
+              });
+              if (Array.isArray(done.approvals) && done.approvals.length > 0) {
+                setApproval(done.approvals[0]);
+                setApprovalStatus("");
+              }
+            },
+            onError: (reasonCode) => {
+              patchMessage(assistantId, {
+                streaming: false,
+                error: `处理失败：${reasonCode}`,
+              });
+            },
+          },
+          controller.signal,
+        );
+        if (outcome.aborted) {
+          patchMessage(assistantId, (message) => ({
+            streaming: false,
+            text:
+              message.text.length > 0
+                ? `${message.text}\n\n（已停止本次生成）`
+                : "（已停止本次生成）",
+          }));
+        } else {
+          patchMessage(assistantId, (message) => (message.streaming ? { streaming: false } : {}));
+        }
+      } catch (error) {
+        if (controller.signal.aborted) {
+          patchMessage(assistantId, (message) => ({
+            streaming: false,
+            text:
+              message.text.length > 0
+                ? `${message.text}\n\n（已停止本次生成）`
+                : "（已停止本次生成）",
+          }));
+        } else {
+          patchMessage(assistantId, {
+            streaming: false,
+            error: describeError(error, "网络错误：无法连接 Savalet 服务"),
+          });
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setBusy(false);
+      }
+    },
+    [busy, input, isOwner, ownerView, patchMessage, sessionId, workspaceId],
+  );
+
+  const stopGenerating = useCallback(() => {
+    abortRef.current?.abort();
+  }, []);
+
+  const resetConversation = useCallback(() => {
+    abortRef.current?.abort();
+    setMessages([]);
+    setSessionId(newSessionId());
+    setApproval(null);
+    setApprovalStatus("");
+    setSelectedEvidenceId(null);
+    setHoveredEvidenceId(null);
+    setDrawerTab("evidence");
+    setServerRole(null);
+    setNotice(null);
+  }, []);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ block: "end" });
+  }, [messages]);
+
+  // ---------- 鉴权操作 ----------
+
+  const handleLogin = useCallback(
+    async (token: string): Promise<void> => {
+      if (authMode === "legacy") {
+        writeLegacyToken(token);
+        try {
+          const list = await fetchWorkspaces();
+          setLegacyOwner(true);
+          setWorkspaces(list);
+          setView("owner");
+          setNotice({ text: "兼容模式主人身份已生效。", tone: "info" });
+        } catch (error) {
+          clearLegacyToken();
+          setLegacyOwner(false);
+          throw new Error(describeError(error, "Token 校验失败"));
+        }
+        return;
+      }
+
+      try {
+        const next = await loginWithToken(token);
+        if (!next.authenticated || next.role !== "owner") {
+          throw new Error("服务端未确认主人身份");
+        }
+        clearLegacyToken();
+        setSession(next);
+        setAuthMode(next.deployment_mode);
+        setLegacyOwner(false);
+        setView("owner");
+        setNotice({ text: "主人登录成功，后续刷新将自动鉴权。", tone: "info" });
+      } catch (error) {
+        throw new Error(describeError(error, "登录失败"));
+      }
+    },
+    [authMode],
+  );
+
+  const handleLogout = useCallback(async (): Promise<void> => {
+    try {
+      if (authMode !== "legacy") {
+        const next = await logoutSession();
+        setSession(next);
+      }
+    } catch (error) {
+      setNotice({ text: describeError(error, "退出登录失败"), tone: "error" });
+      return;
+    }
+    clearLegacyToken();
+    setLegacyOwner(false);
+    setView("guest");
+    setWorkspaces([]);
+    setWorkspaceId("");
+    setProfileEntries([]);
+    setScanStatus("");
+    setExportPreview(null);
+    resetConversation();
+    setNotice({ text: "已退出主人会话。", tone: "info" });
+  }, [authMode, resetConversation]);
+
+  // ---------- 主人面板操作 ----------
+
+  const handleScan = useCallback(async (): Promise<void> => {
+    setScanning(true);
+    setScanStatus("正在扫描索引…");
+    try {
+      const result = await scanWorkspace(workspaceId.length > 0 ? workspaceId : undefined);
+      const files = result.results.reduce((sum, item) => sum + Number(item.scanned_files ?? 0), 0);
+      const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
+      setScanStatus(`扫描完成：${files} 个文件，${changes} 条变更。`);
+    } catch (error) {
+      setScanStatus(describeError(error, "扫描失败"));
+    } finally {
+      setScanning(false);
+    }
+  }, [workspaceId]);
+
+  const handleReview = useCallback(
+    async (entryId: string, action: "confirm" | "reject"): Promise<void> => {
+      setReviewingId(entryId);
+      try {
+        await reviewProfile(entryId, action);
+        await loadProfile();
+        setNotice({
+          text: action === "confirm" ? "画像条目已确认生效。" : "画像条目已驳回。",
+          tone: "info",
+        });
+      } catch (error) {
+        setNotice({ text: describeError(error, "画像审核失败"), tone: "error" });
+      } finally {
+        setReviewingId(null);
+      }
+    },
+    [loadProfile],
+  );
+
+  const handleExport = useCallback(
+    async (format: "json" | "markdown"): Promise<void> => {
+      setExporting(true);
+      try {
+        const payload = await exportProfile(exportScope, includeDrafts);
+        setExportPreview(
+          format === "markdown"
+            ? { format, text: String(payload.markdown_snippet ?? "") }
+            : { format, text: JSON.stringify(payload, null, 2) },
+        );
+      } catch (error) {
+        setNotice({ text: describeError(error, "导出画像失败"), tone: "error" });
+      } finally {
+        setExporting(false);
+      }
+    },
+    [exportScope, includeDrafts],
+  );
+
+  const handleConfirmNote = useCallback(async (): Promise<void> => {
+    if (!approval) return;
+    if (!isOwner) {
+      setApprovalStatus("需要主人身份才能确认写入；请先完成登录。");
+      return;
+    }
+    setApprovalBusy(true);
+    setApprovalStatus("正在提交确认…");
+    try {
+      const result = await confirmNote(approval.arguments ?? {});
+      setApproval(null);
+      setApprovalStatus("");
+      setMessages((previous) => [
+        ...previous,
+        {
+          id: newMessageId("a"),
+          role: "assistant",
+          text: `已写入受控笔记：${result.rel_path ?? "-"}（${result.bytes_written ?? 0} 字节）。`,
+          evidenceIds: [],
+          evidences: [],
+          warnings: [],
+        },
+      ]);
+      setNotice({ text: "受控写入已完成。", tone: "info" });
+    } catch (error) {
+      setApprovalStatus(describeError(error, "写入被拒绝或失败"));
+    } finally {
+      setApprovalBusy(false);
+    }
+  }, [approval, isOwner]);
+
+  const handleCancelApproval = useCallback(() => {
+    setApproval(null);
+    setApprovalStatus("");
+    setNotice({ text: "已取消写入，未落盘。", tone: "info" });
+  }, []);
+
+  // ---------- 派生数据 ----------
+
+  const activeEvidences = useMemo<EvidenceSummary[]>(() => {
+    const byId = new Map<string, EvidenceSummary>();
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message.role !== "assistant") continue;
+      for (const evidence of message.evidences) {
+        if (!byId.has(evidence.evidence_id)) byId.set(evidence.evidence_id, evidence);
+      }
+      if (byId.size >= 60) break;
+    }
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message.role !== "assistant") continue;
+      for (const id of message.evidenceIds) {
+        if (!byId.has(id)) byId.set(id, { evidence_id: id });
+      }
+      if (byId.size >= 60) break;
+    }
+    return [...byId.values()];
+  }, [messages]);
+
+  const activeEvidenceId = hoveredEvidenceId ?? selectedEvidenceId;
+
+  const openEvidence = useCallback((evidenceId?: string) => {
+    setDrawerTab("evidence");
+    setDrawerOpen(true);
+    if (evidenceId) setSelectedEvidenceId(evidenceId);
+  }, []);
+
+  const handleCitationHover = useCallback((evidenceId: string | null) => {
+    setHoveredEvidenceId(evidenceId);
+    if (!evidenceId) return;
+    setDrawerTab("evidence");
+    try {
+      if (window.matchMedia("(min-width: 1181px)").matches) setDrawerOpen(true);
+    } catch {
+      /* 无法读取媒体查询时保持抽屉现状。 */
+    }
+  }, []);
+
+  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (event.key !== "Enter" || event.shiftKey) return;
+    if (event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    void sendMessage();
+  };
+
+  const onSubmit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault();
+    void sendMessage();
+  };
+
+  // ---------- 文案 ----------
+
+  const modeLabel =
+    authMode === "local"
+      ? "本地版"
+      : authMode === "server"
+        ? "服务器版"
+        : authMode === "legacy"
+          ? "兼容模式"
+          : "离线";
+  const authLabel = !authReady
+    ? "正在鉴权…"
+    : isOwner
+      ? authMode === "local"
+        ? "本地自动鉴权"
+        : authMode === "legacy"
+          ? "兼容模式主人"
+          : "主人已登录"
+      : "公开访客";
+  const ipcLabel = !health ? "数据面未知" : health.ipc?.ok ? "数据面正常" : "数据面离线";
+  const llmLabel = !health ? "LLM 未知" : health.llm?.configured ? "LLM 已配置" : "LLM 未配置密钥";
+  const loginDialogMode: "server" | "legacy" | "local" =
+    authMode === "legacy" ? "legacy" : authMode === "local" ? "local" : "server";
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            知
+          </span>
+          <div>
+            <h1 className="brand-title">Savalet 知侍</h1>
+            <p className="brand-sub">目录知识 · 局部画像 · 证据取证</p>
+          </div>
+        </div>
+
+        <div className="topbar-spacer" />
+
+        <div className="status-pills" aria-label="服务状态">
+          <span className="pill">
+            <span className="pill-dot" />
+            {modeLabel}
+          </span>
+          <span className={health?.ipc?.ok ? "pill pill-ok" : health ? "pill pill-warn" : "pill"}>
+            <span className="pill-dot" />
+            {ipcLabel}
+          </span>
+          <span className={health?.llm?.configured ? "pill pill-ok" : health ? "pill pill-warn" : "pill"}>
+            <span className="pill-dot" />
+            {llmLabel}
+          </span>
+        </div>
+
+        <div className="topbar-actions">
+          <div className="view-switch" role="group" aria-label="视图切换">
+            <button
+              type="button"
+              className={!ownerView ? "view-btn view-btn-active" : "view-btn"}
+              aria-pressed={!ownerView}
+              onClick={() => setView("guest")}
+            >
+              公开访客
+            </button>
+            <button
+              type="button"
+              className={ownerView ? "view-btn view-btn-active" : "view-btn"}
+              aria-pressed={ownerView}
+              onClick={() => setView("owner")}
+            >
+              主人工作台
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={toggleTheme}
+            aria-label={theme === "light" ? "切换到深墨夜间主题" : "切换到暖白宣纸主题"}
+            title={theme === "light" ? "深墨夜间" : "暖白宣纸"}
+          >
+            {theme === "light" ? <MoonIcon /> : <SunIcon />}
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setDrawerOpen((open) => !open)}
+            aria-label={drawerOpen ? "收起侧边面板" : "展开侧边面板"}
+            aria-expanded={drawerOpen}
+            aria-controls="savalet-drawer"
+            title="证据与主人面板"
+          >
+            <PanelIcon />
+          </button>
+
+          <div className="auth-area">
+            {isOwner ? (
+              <>
+                <span className="auth-badge">{authLabel}</span>
+                {canLogout && (authMode !== "local" || session?.auth_method === "session_cookie") ? (
+                  <button type="button" className="ghost-btn" onClick={() => void handleLogout()}>
+                    退出登录
+                  </button>
+                ) : null}
+              </>
+            ) : (
+              <>
+                {authMode === "offline" ? (
+                  <button type="button" className="ghost-btn" onClick={() => void runBootstrap()}>
+                    重试连接
+                  </button>
+                ) : null}
+                {authMode !== "offline" ? (
+                  <button type="button" className="ghost-btn" onClick={() => setLoginOpen(true)}>
+                    <KeyIcon />
+                    主人登录
+                  </button>
+                ) : null}
+                <span className="auth-badge">{authLabel}</span>
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {ownerView && !isOwner ? (
+        <div className="notice-banner">
+          界面切换只改变展示，不会提升权限。当前仍是公开访客；
+          {authMode === "local"
+            ? " 本地自动鉴权尚未完成，请确认通过 127.0.0.1 直连打开。"
+            : " 请使用顶部“主人登录”提交 Token，服务端会重新校验每个请求。"}
+        </div>
+      ) : null}
+
+      {isOwner && authMode === "legacy" ? (
+        <div className="notice-banner">
+          兼容模式：服务端尚未提供 /api/auth/*，Token 仅保存在当前标签页的 sessionStorage，并随请求附带
+          Authorization: Bearer。
+        </div>
+      ) : null}
+
+      {notice ? (
+        <div className={notice.tone === "error" ? "notice-banner notice-banner-error" : "notice-banner"} role="status">
+          {notice.text}
+        </div>
+      ) : null}
+
+      <div className={drawerOpen ? "layout-grid" : "layout-grid layout-narrow"}>
+        <main className="main-column">
+          {messages.length === 0 ? (
+            <section className="paper-card welcome-card">
+              <p className="welcome-eyebrow">Savalet reading room</p>
+              <h2 className="welcome-title">在书斋里，问点什么。</h2>
+              <p className="welcome-text">
+                公开访客严格只读，只能看到 <code className="md-inline-code">blog-public</code> 范围内的文章；
+                主人工作台可检索受控笔记与代码。回答中的引用角标会打开右侧证据抽屉。
+              </p>
+              <div className="example-grid">
+                {EXAMPLE_QUESTIONS.map((question) => (
+                  <button
+                    key={question}
+                    type="button"
+                    className="example-chip"
+                    onClick={() => void sendMessage(question)}
+                  >
+                    {question}
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : (
+            <section className="chat-log" aria-live="polite" aria-label="对话记录">
+              {messages.map((message) =>
+                message.role === "user" ? (
+                  <div key={message.id} className="message-row message-row-user">
+                    <div className="bubble-user">{message.text}</div>
+                    <span className="avatar avatar-user" aria-hidden="true">
+                      你
+                    </span>
+                  </div>
+                ) : (
+                  <div key={message.id} className="message-row">
+                    <span className="avatar" aria-hidden="true">
+                      知
+                    </span>
+                    <div className="assistant-column">
+                      <article
+                        className={
+                          message.streaming ? "assistant-card assistant-card-streaming" : "assistant-card"
+                        }
+                      >
+                        <div className="msg-meta">
+                          <span>知侍</span>
+                          {message.route ? <span className="route-badge">{message.route}</span> : null}
+                          {usageText(message.usage) ? (
+                            <>
+                              <span className="meta-separator">·</span>
+                              <span>{usageText(message.usage)}</span>
+                            </>
+                          ) : null}
+                          {message.streaming ? (
+                            <span className="streaming-hint">
+                              <span className="streaming-dot" />
+                              正在书写
+                            </span>
+                          ) : null}
+                        </div>
+
+                        {message.text.length > 0 ? (
+                          <Markdown
+                            source={message.text}
+                            onCitation={openEvidence}
+                            onCitationHover={handleCitationHover}
+                            selectedEvidenceId={activeEvidenceId}
+                          />
+                        ) : message.streaming ? (
+                          <div className="assistant-placeholder">
+                            <span className="typing-dots" aria-hidden="true">
+                              <span />
+                              <span />
+                              <span />
+                            </span>
+                            知侍正在翻阅目录与笔记…
+                          </div>
+                        ) : null}
+
+                        {message.warnings.length > 0 ? (
+                          <div className="answer-warning">提示：{message.warnings.join("；")}</div>
+                        ) : null}
+                        {message.error ? <p className="answer-error">{message.error}</p> : null}
+
+                        {!message.streaming &&
+                        (message.evidences.length > 0 || message.evidenceIds.length > 0) ? (
+                          <div className="scan-row">
+                            <button type="button" className="ghost-btn" onClick={() => openEvidence()}>
+                              <BookIcon />
+                              引用 {message.evidences.length > 0 ? message.evidences.length : message.evidenceIds.length}{" "}
+                              条证据
+                            </button>
+                          </div>
+                        ) : null}
+                      </article>
+                    </div>
+                  </div>
+                ),
+              )}
+              <div ref={chatEndRef} />
+            </section>
+          )}
+
+          <div className="composer-wrap">
+            <form className="composer" onSubmit={onSubmit}>
+              <label className="sr-only" htmlFor="chat-input">
+                输入问题
+              </label>
+              <textarea
+                id="chat-input"
+                className="composer-input"
+                rows={2}
+                maxLength={4000}
+                value={input}
+                placeholder="问点什么，例如：最近更新了哪些文章？（Enter 发送，Shift+Enter 换行）"
+                onChange={(event) => setInput(event.target.value)}
+                onKeyDown={onComposerKeyDown}
+              />
+              <div className="composer-actions">
+                {busy ? (
+                  <button type="button" className="danger-btn" onClick={stopGenerating}>
+                    <StopIcon />
+                    停止
+                  </button>
+                ) : (
+                  <button type="submit" className="send-btn" disabled={input.trim().length === 0}>
+                    <SendIcon />
+                    发送
+                  </button>
+                )}
+              </div>
+            </form>
+            <div className="status-strip">
+              <span>
+                会话 {sessionId}
+                {serverRole ? ` · 服务端身份 ${serverRole}` : ""}
+              </span>
+              <button type="button" className="ghost-btn" onClick={resetConversation}>
+                <PlusIcon />
+                新会话
+              </button>
+            </div>
+          </div>
+        </main>
+
+        <aside
+          id="savalet-drawer"
+          className={drawerOpen ? "drawer drawer-open" : "drawer"}
+          aria-label="证据与主人面板"
+        >
+          <div className="drawer-header">
+            <h2 className="drawer-title">书斋侧栏</h2>
+            <span className="drawer-count">{activeEvidences.length} 条证据</span>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setDrawerOpen(false)}
+              aria-label="收起侧边面板"
+            >
+              <CloseIcon />
+            </button>
+          </div>
+
+          <div className="drawer-tabs" role="tablist" aria-label="侧栏内容">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={drawerTab === "evidence"}
+              className={drawerTab === "evidence" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+              onClick={() => setDrawerTab("evidence")}
+            >
+              证据
+            </button>
+            {ownerView ? (
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "workspace"}
+                  className={drawerTab === "workspace" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                  onClick={() => setDrawerTab("workspace")}
+                >
+                  工作区
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "profile"}
+                  className={drawerTab === "profile" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                  onClick={() => setDrawerTab("profile")}
+                >
+                  画像
+                </button>
+              </>
+            ) : null}
+          </div>
+
+          <div className="drawer-body">
+            {drawerTab === "evidence" ? (
+              <EvidencePanel
+                evidences={activeEvidences}
+                selectedId={activeEvidenceId}
+                onSelect={(evidenceId) => openEvidence(evidenceId)}
+              />
+            ) : null}
+            {drawerTab === "workspace" ? (
+              <WorkspaceSection
+                workspaces={workspaces}
+                workspaceId={workspaceId}
+                onWorkspaceChange={setWorkspaceId}
+                onScan={() => void handleScan()}
+                scanning={scanning}
+                scanStatus={scanStatus}
+                canManage={isOwner}
+              />
+            ) : null}
+            {drawerTab === "profile" ? (
+              <ProfileSection
+                entries={profileEntries}
+                loading={profileLoading}
+                canManage={isOwner}
+                onRefresh={() => void loadProfile()}
+                onReview={(entryId, action) => void handleReview(entryId, action)}
+                reviewingId={reviewingId}
+                exportScope={exportScope}
+                onExportScopeChange={setExportScope}
+                includeDrafts={includeDrafts}
+                onIncludeDraftsChange={setIncludeDrafts}
+                onExport={(format) => void handleExport(format)}
+                exportPreview={exportPreview}
+                exporting={exporting}
+              />
+            ) : null}
+          </div>
+        </aside>
+
+        {drawerOpen ? (
+          <div className="drawer-backdrop" aria-hidden="true" onClick={() => setDrawerOpen(false)} />
+        ) : null}
+      </div>
+
+      <LoginDialog
+        open={loginOpen}
+        mode={loginDialogMode}
+        canLogin={canLogin}
+        onClose={() => setLoginOpen(false)}
+        onSubmit={handleLogin}
+      />
+
+      <ApprovalDialog
+        approval={approval}
+        busy={approvalBusy}
+        status={approvalStatus}
+        onCancel={handleCancelApproval}
+        onConfirm={() => void handleConfirmNote()}
+      />
+    </div>
+  );
+}

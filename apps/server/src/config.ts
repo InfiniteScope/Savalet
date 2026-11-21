@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { DeploymentMode } from "@savalet/contracts";
 
 /**
  * Savalet 运行时配置加载。
@@ -91,7 +92,16 @@ export interface McpConfig {
   allowed_scopes: string[];
 }
 
+export type CookieSecureMode = "auto" | "always" | "never";
+
+export interface DeploymentConfig {
+  mode: DeploymentMode;
+  session_ttl_hours: number;
+  cookie_secure: CookieSecureMode;
+}
+
 export interface SavaletAppConfig {
+  deployment: DeploymentConfig;
   server: ServerConfig;
   ipc: IpcConfig;
   storage: StorageConfig;
@@ -449,8 +459,7 @@ function requireLoopbackHttpUrl(value: string, label: string): string {
 
 function normalizeEmbeddingProvider(
   value: unknown,
-): EmbeddingConfig["provider"] {
-  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+): EmbeddingConfig["provider"] {  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
   switch (raw) {
     case "hashing":
     case "remote_openai_compat":
@@ -461,6 +470,17 @@ function normalizeEmbeddingProvider(
     default:
       return "disabled";
   }
+}
+
+function normalizeDeploymentMode(value: unknown): DeploymentMode {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return raw === "server" ? "server" : "local";
+}
+
+function normalizeCookieSecure(value: unknown): CookieSecureMode {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (raw === "always" || raw === "never") return raw;
+  return "auto";
 }
 
 function normalizeWorkspaces(value: unknown): WorkspaceConfig[] {
@@ -539,6 +559,7 @@ export function normalizeAppConfig(
   env: Record<string, string | undefined> = {},
 ): SavaletAppConfig {
   const serverRaw = recordOf(raw.server);
+  const deploymentRaw = recordOf(raw.deployment);
   const ipcRaw = recordOf(raw.ipc);
   const storageRaw = recordOf(raw.storage);
   const llmRaw = recordOf(raw.llm);
@@ -571,6 +592,20 @@ export function normalizeAppConfig(
   const mcpScopes = allowedScopes.length > 0 ? allowedScopes : derivedScopes(workspaces);
 
   return {
+    deployment: {
+      mode: normalizeDeploymentMode(
+        env.SAVALET_DEPLOYMENT_MODE ?? deploymentRaw.mode,
+      ),
+      session_ttl_hours: integerOf(
+        env.SAVALET_SESSION_TTL_HOURS ?? deploymentRaw.session_ttl_hours,
+        168,
+        1,
+        8760,
+      ),
+      cookie_secure: normalizeCookieSecure(
+        env.SAVALET_COOKIE_SECURE ?? deploymentRaw.cookie_secure,
+      ),
+    },
     server: {
       host,
       port,

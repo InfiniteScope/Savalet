@@ -7,10 +7,11 @@ import {
   resolveWorkspaceScope,
 } from "../profile-context.ts";
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
+import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import {
   JSON_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
-  SYSTEM_RULES,
+  buildSystemRules,
   errorCode,
   evidenceSummary,
   extractiveOutcome,
@@ -157,6 +158,7 @@ export async function handleCorpusProfile(
         evidences,
         [...warnings, "LLM_GATEWAY_NOT_CONFIGURED"],
         typeof profile.source_snapshot === "string" ? profile.source_snapshot : "none",
+        { visible_scopes: scopes, route: "CORPUS_PROFILE" },
       ),
       text: redactText(`目录画像摘要：${summary}\n\n代表原文证据：\n${evidenceSummary(evidences)}`),
     };
@@ -174,7 +176,7 @@ export async function handleCorpusProfile(
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
   const envelope: PromptEnvelope = {
     stable_prefix: [
-      ...SYSTEM_RULES,
+      ...buildSystemRules(ctx.viewer.role),
       ...profilePrefix,
       "任务：基于目录画像与代表原文回答。必须区分“画像归纳”与“原文事实”，画像只能作为导航，不得替代原文证据。",
       JSON_INSTRUCTION,
@@ -194,6 +196,7 @@ export async function handleCorpusProfile(
       evidences,
       warnings,
       typeof profile.source_snapshot === "string" ? profile.source_snapshot : "none",
+      { visible_scopes: scopes, route: "CORPUS_PROFILE" },
     );
   }
 
@@ -207,6 +210,7 @@ export async function handleCorpusProfile(
       evidences,
       warnings,
       typeof profile.source_snapshot === "string" ? profile.source_snapshot : "none",
+      { visible_scopes: scopes, route: "CORPUS_PROFILE" },
     );
   }
 
@@ -220,6 +224,16 @@ export async function handleCorpusProfile(
   return {
     text: review.text,
     evidence_ids: review.evidence_ids,
+    ...(review.evidence_ids.length > 0
+      ? {
+          evidences: buildEvidenceSummaries(
+            evidences,
+            review.evidence_ids,
+            scopes,
+            "CORPUS_PROFILE",
+          ),
+        }
+      : {}),
     content_version:
       typeof profile.source_snapshot === "string" && profile.source_snapshot.length > 0
         ? profile.source_snapshot

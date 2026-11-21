@@ -1,0 +1,432 @@
+import { randomUUID } from "node:crypto";
+import type {
+  ContextBriefRequest,
+  ContextBriefResponse,
+  Evidence,
+  EvidenceLocator,
+  EvidenceSummary,
+  EvidenceSourceType,
+  RequestContext,
+  SavaletdClient,
+  SearchMode,
+  ViewerRole,
+} from "@savalet/contracts";
+import {
+  effectiveVisibleScopes,
+  evaluatePolicy,
+  redactText,
+  type AuditTrail,
+} from "@savalet/policy-core";
+import type { UserProfileService } from "@savalet/profile-user";
+
+/**
+ * 单次高密度上下文打包（D019）。
+ *
+ * 一次调用完成：混合检索 -> 作用域过滤与去重 -> 脱敏 -> 按字符预算裁剪 -> 可选拼接 active 用户画像，
+ * 输出可直接注入外部 Agent 上下文的紧凑 Markdown。
+ *
+ * 安全约束：只使用服务端 `allowed_scopes`，调用方无法通过请求扩大可见范围；
+ * 公开访客永远只能命中 `blog-public`，且永远不会拿到用户画像。
+ */
+
+export const CONTEXT_BRIEF_SCHEMA_VERSION = "savalet.context_brief.v1";
+
+export const CONTEXT_BRIEF_DEFAULT_MAX_EVIDENCE = 5;
+export const CONTEXT_BRIEF_MAX_EVIDENCE = 10;
+export const CONTEXT_BRIEF_DEFAULT_MAX_CHARS = 6000;
+export const CONTEXT_BRIEF_MIN_CHARS = 400;
+export const CONTEXT_BRIEF_MAX_CHARS = 24000;
+
+const MAX_QUERY_CHARS = 500;
+const MAX_EVIDENCE_TITLE_CHARS = 300;
+const MAX_EVIDENCE_EXCERPT_CHARS = 1600;
+const MAX_PROFILE_CHARS = 2400;
+const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+export type ContextBriefErrorCode =
+  | "INVALID_ARGUMENTS"
+  | "POLICY_DENIED"
+  | "SEARCH_FAILED";
+
+/** 上下文打包的可预期错误；调用方可据此返回 HTTP 4xx，而不是泄露内部堆栈。 */
+export class ContextBriefError extends Error {
+  readonly code: ContextBriefErrorCode;
+
+  constructor(code: ContextBriefErrorCode, message: string) {
+    super(message);
+    this.name = "ContextBriefError";
+    this.code = code;
+  }
+}
+
+export interface ContextBriefOptions {
+  ipc: SavaletdClient;
+  /** 服务端配置的允许作用域；调用方不能扩大。 */
+  allowed_scopes: readonly string[];
+  profile_user?: UserProfileService;
+  user_id?: string;
+  audit?: AuditTrail;
+  now?: () => number;
+  /** 当前请求视角；HTTP 入口按鉴权结果传入，默认本地主人。 */
+  role?: ViewerRole;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function clampInteger(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  field: string,
+): number {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new ContextBriefError("INVALID_ARGUMENTS", `${field} 必须是数字`);
+  }
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+function normalizeQuery(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new ContextBriefError("INVALID_ARGUMENTS", "query 必须是非空字符串");
+  }
+  const query = value.trim();
+  if (query.length === 0) {
+    throw new ContextBriefError("INVALID_ARGUMENTS", "query 不能为空");
+  }
+  if (query.length > MAX_QUERY_CHARS) {
+    throw new ContextBriefError("INVALID_ARGUMENTS", `query 不能超过 ${MAX_QUERY_CHARS} 字符`);
+  }
+  return query;
+}
+
+function normalizeMode(value: unknown): SearchMode {
+  if (value === undefined || value === null) return "hybrid";
+  if (value === "hybrid" || value === "lexical" || value === "vector") return value;
+  throw new ContextBriefError("INVALID_ARGUMENTS", "mode 只允许 hybrid、lexical 或 vector");
+}
+
+function normalizeWorkspaceId(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" || !WORKSPACE_ID_PATTERN.test(value)) {
+    throw new ContextBriefError("INVALID_ARGUMENTS", "workspace_id 格式不合法");
+  }
+  return value;
+}
+
+function normalizeIncludeProfile(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== "boolean") {
+    throw new ContextBriefError("INVALID_ARGUMENTS", "include_profile 必须是布尔值");
+  }
+  return value;
+}
+
+/** 与 `@savalet/llm-gateway` 一致的口径：英文约 4 字符 / Token，CJK 约 1.5 字符 / Token。 */
+export function estimateBriefTokens(text: string): number {
+  if (typeof text !== "string" || text.length === 0) return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (const character of text) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    if (codePoint < 128) ascii += 1;
+    else nonAscii += 1;
+  }
+  return Math.ceil(ascii / 4 + nonAscii / 1.5);
+}
+
+function isAbsoluteLikePath(value: string): boolean {
+  return (
+    value.startsWith("/") ||
+    value.startsWith("\\") ||
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    value.startsWith("~") ||
+    value.toLowerCase().startsWith("file:")
+  );
+}
+
+/** 只保留可用于再定位的相对路径、行号与 http(s) URL，绝不回传服务器绝对路径。 */
+function sanitizeLocator(locator: EvidenceLocator | undefined): EvidenceLocator {
+  if (!isRecord(locator)) return {};
+  const result: EvidenceLocator = {};
+  if (typeof locator.workspace_id === "string" && WORKSPACE_ID_PATTERN.test(locator.workspace_id)) {
+    result.workspace_id = locator.workspace_id;
+  }
+  if (
+    typeof locator.path === "string" &&
+    locator.path.length > 0 &&
+    !isAbsoluteLikePath(locator.path)
+  ) {
+    result.path = redactText(locator.path);
+  }
+  if (typeof locator.start_line === "number" && Number.isFinite(locator.start_line)) {
+    result.start_line = locator.start_line;
+  }
+  if (typeof locator.end_line === "number" && Number.isFinite(locator.end_line)) {
+    result.end_line = locator.end_line;
+  }
+  if (typeof locator.url === "string" && /^https?:\/\//i.test(locator.url)) {
+    result.url = locator.url;
+  }
+  return result;
+}
+
+function shortText(value: string, maxChars: number): string {
+  const redacted = redactText(value).trim();
+  if (redacted.length <= maxChars) return redacted;
+  return `${redacted.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function locatorLabel(locator: EvidenceLocator): string {
+  const path = typeof locator.path === "string" ? locator.path : "";
+  const start = typeof locator.start_line === "number" ? locator.start_line : null;
+  const end = typeof locator.end_line === "number" ? locator.end_line : start;
+  if (path.length > 0) {
+    return start !== null && end !== null ? `${path}:L${start}-L${end}` : path;
+  }
+  if (typeof locator.url === "string") return locator.url;
+  return "-";
+}
+
+function isUsableEvidence(value: unknown, scopes: readonly string[]): value is Evidence {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.evidence_id === "string" &&
+    value.evidence_id.length > 0 &&
+    typeof value.doc_id === "string" &&
+    typeof value.visibility === "string" &&
+    scopes.includes(value.visibility) &&
+    value.source_type !== "web" &&
+    typeof value.title === "string" &&
+    typeof value.text === "string"
+  );
+}
+
+function clip(text: string, maxChars: number): { text: string; truncated: boolean } {
+  if (maxChars <= 0) return { text: "", truncated: text.length > 0 };
+  if (text.length <= maxChars) return { text, truncated: false };
+  return {
+    text: `${text.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`,
+    truncated: true,
+  };
+}
+
+function buildContext(options: ContextBriefOptions, now: number): {
+  ctx: RequestContext;
+  scopes: string[];
+} {
+  const role: ViewerRole = options.role === "guest" ? "guest" : "owner";
+  const scopes = [...new Set(options.allowed_scopes.filter((scope) => typeof scope === "string"))];
+  const ctx: RequestContext = {
+    request_id: `brief_${randomUUID()}`,
+    session_id: role === "guest" ? "mcp:http:guest" : "mcp:brief",
+    message: "savalet_brief",
+    received_at: new Date(now).toISOString(),
+    viewer: {
+      role,
+      user_id:
+        typeof options.user_id === "string" && options.user_id.length > 0
+          ? options.user_id
+          : role === "guest"
+            ? "guest"
+            : "owner",
+      visible_scopes: scopes,
+    },
+    location: { kind: "local" },
+  };
+  return { ctx, scopes: effectiveVisibleScopes(ctx) };
+}
+
+function policyFor(
+  options: ContextBriefOptions,
+  ctx: RequestContext,
+  action: "knowledge.search" | "profile.user.read",
+  target: { scope?: string } = {},
+): { allowed: boolean; reason_code: string } {
+  const decision = evaluatePolicy(ctx, action, target);
+  options.audit?.record(ctx, action, target, decision);
+  return decision;
+}
+
+function dedupe(evidences: readonly Evidence[], limit: number): Evidence[] {
+  const seen = new Set<string>();
+  const result: Evidence[] = [];
+  for (const evidence of evidences) {
+    const key = evidence.evidence_id || `${evidence.doc_id}:${locatorLabel(evidence.locator)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(evidence);
+    if (result.length >= limit) break;
+  }
+  return result;
+}
+
+async function loadProfileMarkdown(
+  options: ContextBriefOptions,
+  ctx: RequestContext,
+  scopes: readonly string[],
+): Promise<string | undefined> {
+  if (!options.profile_user) return undefined;
+  if (ctx.viewer.role !== "owner") return undefined;
+  // 仅允许公开只读作用域时，绝不拼接画像。
+  const ownerScopes = scopes.filter((scope) => scope !== "blog-public");
+  if (ownerScopes.length === 0) return undefined;
+
+  const decision = policyFor(options, ctx, "profile.user.read");
+  if (!decision.allowed) return undefined;
+
+  try {
+    const exported = await options.profile_user.exportProfile(ctx, {
+      scope_filter: ownerScopes,
+      include_drafts: false,
+    });
+    if (exported.entries.length === 0) return undefined;
+    const snippet = typeof exported.markdown_snippet === "string" ? exported.markdown_snippet : "";
+    const trimmed = snippet.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  } catch {
+    // 画像不可用时退化：仍然返回证据，不让整次打包失败。
+    return undefined;
+  }
+}
+
+export async function buildContextBrief(
+  options: ContextBriefOptions,
+  request: ContextBriefRequest,
+): Promise<ContextBriefResponse> {
+  if (!options || !options.ipc) {
+    throw new ContextBriefError("INVALID_ARGUMENTS", "上下文打包需要 ipc 客户端");
+  }
+  if (!Array.isArray(options.allowed_scopes)) {
+    throw new ContextBriefError("INVALID_ARGUMENTS", "allowed_scopes 必须是数组");
+  }
+  if (!isRecord(request)) {
+    throw new ContextBriefError("INVALID_ARGUMENTS", "请求体必须是对象");
+  }
+
+  const query = normalizeQuery(request.query);
+  const maxEvidence = clampInteger(
+    request.max_evidence,
+    CONTEXT_BRIEF_DEFAULT_MAX_EVIDENCE,
+    1,
+    CONTEXT_BRIEF_MAX_EVIDENCE,
+    "max_evidence",
+  );
+  const maxChars = clampInteger(
+    request.max_chars,
+    CONTEXT_BRIEF_DEFAULT_MAX_CHARS,
+    CONTEXT_BRIEF_MIN_CHARS,
+    CONTEXT_BRIEF_MAX_CHARS,
+    "max_chars",
+  );
+  const mode = normalizeMode(request.mode);
+  const workspaceId = normalizeWorkspaceId(request.workspace_id);
+  const includeProfile = normalizeIncludeProfile(request.include_profile);
+
+  const now = options.now ? options.now() : Date.now();
+  const { ctx, scopes } = buildContext(options, now);
+  if (scopes.length === 0) {
+    throw new ContextBriefError("POLICY_DENIED", "当前请求没有可用作用域");
+  }
+
+  const searchDecision = policyFor(options, ctx, "knowledge.search");
+  if (!searchDecision.allowed) {
+    throw new ContextBriefError("POLICY_DENIED", `检索被策略拒绝（${searchDecision.reason_code}）`);
+  }
+
+  let hits: Evidence[] = [];
+  try {
+    const result = await options.ipc.searchIndex({
+      visible_scopes: scopes,
+      ...(workspaceId ? { workspace_id: workspaceId } : {}),
+      query,
+      mode,
+      top_k: maxEvidence,
+    });
+    hits = dedupe(
+      (Array.isArray(result.hits) ? result.hits : []).filter((hit) =>
+        isUsableEvidence(hit, scopes),
+      ),
+      maxEvidence,
+    );
+  } catch {
+    throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用");
+  }
+
+  let truncated = false;
+
+  // 1) 画像摘要：严格 active-only，且最多占预算 30%。
+  const profileSource = includeProfile
+    ? await loadProfileMarkdown(options, ctx, scopes)
+    : undefined;
+  const profileBudget = Math.min(MAX_PROFILE_CHARS, Math.floor(maxChars * 0.3));
+  const profileClip = profileSource
+    ? clip(profileSource, profileBudget)
+    : { text: "", truncated: false };
+  if (profileClip.truncated) truncated = true;
+  const userProfileMarkdown = profileClip.text.length > 0 ? profileClip.text : undefined;
+
+  // 2) 先固定头部与章节标题，再把剩余预算平均分给证据。
+  const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopes.join(", ")}\n`;
+  let rendered = header;
+  if (userProfileMarkdown) {
+    rendered += `\n## 用户偏好摘要\n${userProfileMarkdown}\n`;
+  }
+  rendered += "\n## 关键证据片段\n";
+
+  const remaining = Math.max(0, maxChars - rendered.length);
+  const perEvidence =
+    hits.length > 0
+      ? Math.max(120, Math.min(MAX_EVIDENCE_EXCERPT_CHARS, Math.floor(remaining / hits.length)))
+      : 0;
+
+  const summaries: EvidenceSummary[] = [];
+  for (const evidence of hits) {
+    const locator = sanitizeLocator(evidence.locator);
+    const evidenceId = shortText(evidence.evidence_id, 128);
+    const title = shortText(evidence.title, MAX_EVIDENCE_TITLE_CHARS) || evidenceId;
+    const score =
+      typeof evidence.score === "number" && Number.isFinite(evidence.score) ? evidence.score : null;
+    const meta = `${evidenceId} · ${locatorLabel(locator)} · ${evidence.visibility}${
+      score !== null ? ` · score=${score.toFixed(2)}` : ""
+    }`;
+    const heading = `\n### [${evidenceId}] ${title}\n${meta}\n`;
+    const bodyBudget = Math.max(0, perEvidence - heading.length);
+    const body = clip(redactText(evidence.text).replace(/\r\n/g, "\n").trim(), bodyBudget);
+    if (body.truncated) truncated = true;
+    rendered += `${heading}${body.text}\n`;
+
+    summaries.push({
+      evidence_id: evidenceId,
+      doc_id: shortText(evidence.doc_id, 128),
+      source_type: evidence.source_type as EvidenceSourceType,
+      title,
+      excerpt: body.text,
+      locator,
+      visibility: evidence.visibility,
+      ...(score !== null ? { score } : {}),
+    });
+  }
+  if (hits.length === 0) {
+    rendered += "（无匹配证据）\n";
+  }
+
+  if (rendered.length > maxChars) {
+    rendered = `${rendered.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+    truncated = true;
+  }
+
+  return {
+    schema_version: CONTEXT_BRIEF_SCHEMA_VERSION,
+    query,
+    scopes_used: scopes,
+    evidences: summaries,
+    ...(userProfileMarkdown ? { user_profile_markdown: userProfileMarkdown } : {}),
+    truncated,
+    estimated_tokens: estimateBriefTokens(rendered),
+    rendered_markdown: rendered,
+  };
+}

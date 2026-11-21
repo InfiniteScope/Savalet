@@ -13,6 +13,7 @@
   },
   "scripts": {
     "start": "node scripts/start-local.mjs",
+    "build:web": "pnpm --filter @savalet/app-web-console build",
     "test": "pnpm -r test",
     "test:rust": "cargo test --workspace",
     "test:ts": "pnpm -r --if-present test",

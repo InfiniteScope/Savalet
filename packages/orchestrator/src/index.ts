@@ -28,6 +28,7 @@ export type {
 } from "./types.ts";
 
 export { reviewAnswer, parseModelAnswer, extractEvidenceIds } from "./review.ts";
+export { buildSystemRules, SYSTEM_RULES } from "./shared.ts";
 export type {
   ParsedModelAnswer,
   ReviewAnswerInput,
@@ -144,6 +145,9 @@ export async function handleRequest(
       text: outcome.text,
       route: decision.route,
       evidence_ids: outcome.evidence_ids,
+      ...(outcome.evidences && outcome.evidences.length > 0
+        ? { evidences: outcome.evidences }
+        : {}),
       content_version: outcome.content_version,
       warnings: uniqueStrings(outcome.warnings),
       usage: meter.total(

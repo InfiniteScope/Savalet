@@ -25,12 +25,13 @@ import {
   saveExplicitUserPreference,
 } from "../profile-context.ts";
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
+import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import {
   JSON_INSTRUCTION,
   MAX_AGENT_OBSERVATIONS,
   MAX_AGENT_OBSERVATION_CHARS,
   MAX_PROMPT_EVIDENCE,
-  SYSTEM_RULES,
+  buildSystemRules,
   errorCode,
   evidenceSummary,
   isEvidenceLike,
@@ -266,7 +267,7 @@ export async function handleAgentLoop(
     const stepBudget = { ...budget, timeout_ms: remainingTimeout };
     const envelope: PromptEnvelope = {
       stable_prefix: [
-        ...SYSTEM_RULES,
+        ...buildSystemRules(ctx.viewer.role),
         ...profilePrefix,
         "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。",
         JSON_INSTRUCTION,
@@ -418,6 +419,16 @@ export async function handleAgentLoop(
   return {
     text: review.text,
     evidence_ids: review.evidence_ids,
+    ...(review.evidence_ids.length > 0
+      ? {
+          evidences: buildEvidenceSummaries(
+            evidences,
+            review.evidence_ids,
+            scopes,
+            "AGENT_LOOP",
+          ),
+        }
+      : {}),
     content_version: versionFor(review.evidence_ids, evidences, "none"),
     warnings: uniqueStrings([...warnings, ...review.warnings]),
   };

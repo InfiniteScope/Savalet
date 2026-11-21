@@ -30,6 +30,11 @@ import {
   type PluginRuntime,
   type SavaletAppConfig,
 } from "@savalet/app-server";
+import {
+  INTEGRATE_SKILL_PATH,
+  INTEGRATE_TARGETS,
+  runIntegrate,
+} from "./integrate.ts";
 
 /**
  * Savalet 本地 CLI。
@@ -352,6 +357,8 @@ const CLI_OPTIONS = {
   status: { type: "string" as const },
   format: { type: "string" as const },
   server: { type: "string" as const },
+  transport: { type: "string" as const },
+  url: { type: "string" as const },
   "include-drafts": { type: "boolean" as const },
   "exclude-drafts": { type: "boolean" as const },
 };
@@ -389,6 +396,7 @@ const USAGE = `Savalet（知侍）本地 CLI
   savalet profile confirm --id <entry_id>
   savalet profile reject --id <entry_id>
   savalet profile export [--scope <scope1,scope2>] [--format json|md] [--exclude-drafts]
+  savalet integrate [${INTEGRATE_TARGETS.join("|")}|all] [--transport stdio|http] [--url <serverUrl>] [--format json|text]
   savalet serve [--config <path>]
 
 全局选项：
@@ -396,6 +404,10 @@ const USAGE = `Savalet（知侍）本地 CLI
   --server <url>    主人管理 API 地址（默认 http://127.0.0.1:<server.port>）
   --help, -h        显示帮助
   --version, -v     显示版本
+
+接入说明：
+  - savalet integrate 只输出 MCP 配置模板，HTTP 模式使用 \${SAVALET_OWNER_TOKEN} 占位符；
+  - 通用技能文件：${INTEGRATE_SKILL_PATH}。
 
 安全说明：
   - 笔记写入必须先交互确认，再由服务端执行 checkPath(write_note) 校验；
@@ -665,6 +677,21 @@ export async function runCli(
     return parsed.command === "" && parsed.values.help !== true ? 2 : 0;
   }
 
+  // 接入配置生成完全离线，不需要启动服务或读取配置。
+  if (parsed.command === "integrate") {
+    return runIntegrate(
+      {
+        ...(parsed.positionals[1] ? { target: parsed.positionals[1] } : {}),
+        ...(typeof parsed.values.transport === "string"
+          ? { transport: parsed.values.transport }
+          : {}),
+        ...(typeof parsed.values.url === "string" ? { url: parsed.values.url } : {}),
+        ...(typeof parsed.values.format === "string" ? { format: parsed.values.format } : {}),
+      },
+      io,
+    );
+  }
+
   let runtime: CliRuntime;
   try {
     runtime =
@@ -721,3 +748,29 @@ export async function main(
 ): Promise<void> {
   process.exitCode = await runCli(argv);
 }
+
+// ---------- 第三波次：一键接入生成器对外导出 ----------
+
+export {
+  INTEGRATE_DEFAULT_SERVER_URL,
+  INTEGRATE_SKILL_PATH,
+  INTEGRATE_STDIO_COMMAND,
+  INTEGRATE_TARGETS,
+  INTEGRATE_TOKEN_PLACEHOLDER,
+  IntegrateError,
+  buildAllIntegrations,
+  buildIntegration,
+  normalizeMcpHttpEndpoint,
+  resolveIntegrateFormat,
+  resolveIntegrateTarget,
+  resolveIntegrateTransport,
+  runIntegrate,
+} from "./integrate.ts";
+export type {
+  IntegrateCommandTarget,
+  IntegrateFormat,
+  IntegrateOptions,
+  IntegrateSnippet,
+  IntegrateTarget,
+  IntegrateTransport,
+} from "./integrate.ts";

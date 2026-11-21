@@ -92,6 +92,35 @@ test("environment overrides server and IPC without touching the file", () => {
   assert.equal(config.local_admin.enabled, true);
 });
 
+test("deployment mode defaults to local and can be overridden by config or env", () => {
+  const defaults = normalizeAppConfig({}, {});
+  assert.equal(defaults.deployment.mode, "local");
+  assert.equal(defaults.deployment.session_ttl_hours, 168);
+  assert.equal(defaults.deployment.cookie_secure, "auto");
+
+  const fromConfig = normalizeAppConfig(
+    { deployment: { mode: "server", session_ttl_hours: 24, cookie_secure: "always" } },
+    {},
+  );
+  assert.equal(fromConfig.deployment.mode, "server");
+  assert.equal(fromConfig.deployment.session_ttl_hours, 24);
+  assert.equal(fromConfig.deployment.cookie_secure, "always");
+
+  const fromEnv = normalizeAppConfig(
+    { deployment: { mode: "local" } },
+    { SAVALET_DEPLOYMENT_MODE: "server" },
+  );
+  assert.equal(fromEnv.deployment.mode, "server");
+
+  const invalid = normalizeAppConfig(
+    { deployment: { mode: "cloud", session_ttl_hours: 999_999, cookie_secure: "sometimes" } },
+    {},
+  );
+  assert.equal(invalid.deployment.mode, "local");
+  assert.equal(invalid.deployment.session_ttl_hours, 8760);
+  assert.equal(invalid.deployment.cookie_secure, "auto");
+});
+
 test("invalid workspace configuration fails closed", () => {
   assert.throws(
     () =>

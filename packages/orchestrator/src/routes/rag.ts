@@ -2,11 +2,12 @@ import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import { loadUserProfilePrefix } from "../profile-context.ts";
+import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import { reviewAnswer, parseModelAnswer } from "../review.ts";
 import {
   JSON_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
-  SYSTEM_RULES,
+  buildSystemRules,
   errorCode,
   extractiveOutcome,
   formatEvidenceList,
@@ -128,12 +129,15 @@ export async function handleLocalRag(
     };
   }
   if (!deps.llm) {
-    return extractiveOutcome(evidences, [...warnings, "LLM_GATEWAY_NOT_CONFIGURED"]);
+    return extractiveOutcome(evidences, [...warnings, "LLM_GATEWAY_NOT_CONFIGURED"], "none", {
+      visible_scopes: scopes,
+      route: "LOCAL_RAG",
+    });
   }
 
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
   const envelope: PromptEnvelope = {
-    stable_prefix: [...SYSTEM_RULES, ...profilePrefix, JSON_INSTRUCTION],
+    stable_prefix: [...buildSystemRules(ctx.viewer.role), ...profilePrefix, JSON_INSTRUCTION],
     dynamic_suffix: [
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
@@ -146,7 +150,10 @@ export async function handleLocalRag(
   };
   const response = await tryGenerate(deps.llm, envelope, decision.budget, meter, warnings);
   if (!response) {
-    return extractiveOutcome(evidences, warnings);
+    return extractiveOutcome(evidences, warnings, "none", {
+      visible_scopes: scopes,
+      route: "LOCAL_RAG",
+    });
   }
 
   const parsed = parseModelAnswer(
@@ -155,7 +162,10 @@ export async function handleLocalRag(
   );
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");
-    return extractiveOutcome(evidences, warnings);
+    return extractiveOutcome(evidences, warnings, "none", {
+      visible_scopes: scopes,
+      route: "LOCAL_RAG",
+    });
   }
 
   const review = reviewAnswer({
@@ -168,6 +178,9 @@ export async function handleLocalRag(
   return {
     text: review.text,
     evidence_ids: review.evidence_ids,
+    ...(review.evidence_ids.length > 0
+      ? { evidences: buildEvidenceSummaries(evidences, review.evidence_ids, scopes, "LOCAL_RAG") }
+      : {}),
     content_version: versionFor(review.evidence_ids, evidences, "none"),
     warnings: uniqueStrings([...warnings, ...review.warnings]),
   };

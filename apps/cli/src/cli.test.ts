@@ -29,6 +29,11 @@ import {
   type CliIo,
   type CliRuntime,
 } from "./index.ts";
+import {
+  INTEGRATE_SKILL_PATH,
+  INTEGRATE_TARGETS,
+  normalizeMcpHttpEndpoint,
+} from "./integrate.ts";
 
 function answer(text = "CLI 回答", route: Answer["route"] = "DIRECT_QUERY"): Answer {
   return {
@@ -205,6 +210,113 @@ test("CLI version and help do not require a running server", async () => {
   assert.match(helpIo.outLines.join("\n"), /SAVALET_OWNER_TOKEN/);
   assert.equal(await runCli(["--version"], runtime), 0);
   assert.match(helpIo.outLines.join("\n"), new RegExp(`${APP_CLI_NAME} ${CLI_VERSION}`));
+});
+
+test("CLI integrate emits valid MCP snippets for every supported harness", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-cli-"));
+  t.after(() => rmSync(notesRoot, { recursive: true, force: true }));
+  const runtime = await makeRuntime({ notesRoot });
+
+  for (const target of INTEGRATE_TARGETS) {
+    runtime.outLines.length = 0;
+    runtime.errLines.length = 0;
+    const code = await runCli(["integrate", target, "--format", "json"], runtime);
+    assert.equal(code, 0);
+    const output = JSON.parse(runtime.outLines.join("\n")) as {
+      skill_path: string;
+      transport: string;
+      snippets: Array<{ target: string; config: string; config_format: string }>;
+    };
+    assert.equal(output.skill_path, INTEGRATE_SKILL_PATH);
+    assert.equal(output.transport, "stdio");
+    assert.equal(output.snippets.length, 1);
+    const snippet = output.snippets[0]!;
+    assert.equal(snippet.target, target);
+    assert.ok(snippet.config.includes("savalet-mcp"));
+    if (snippet.config_format === "json") {
+      assert.doesNotThrow(() => JSON.parse(snippet.config));
+    }
+    assert.ok(!snippet.config.includes(".env.local"));
+    assert.ok(!/sk-[A-Za-z0-9]{12,}/.test(snippet.config));
+  }
+
+  runtime.outLines.length = 0;
+  assert.equal(await runCli(["integrate", "all", "--format", "json"], runtime), 0);
+  const all = JSON.parse(runtime.outLines.join("\n")) as { snippets: unknown[] };
+  assert.equal(all.snippets.length, INTEGRATE_TARGETS.length);
+
+  // 缺省 target 等价于 all；text 格式包含每个 Harness 的配置块与技能提示。
+  runtime.outLines.length = 0;
+  assert.equal(await runCli(["integrate"], runtime), 0);
+  const text = runtime.outLines.join("\n");
+  assert.match(text, /OpenCode -> opencode\.json/);
+  assert.match(text, /Codex -> ~\/\.codex\/config\.toml/);
+  assert.ok(text.includes(INTEGRATE_SKILL_PATH));
+  assert.match(text, /\$\{SAVALET_OWNER_TOKEN\}/);
+});
+
+test("CLI integrate HTTP mode uses the /mcp endpoint and token placeholder only", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-cli-"));
+  t.after(() => rmSync(notesRoot, { recursive: true, force: true }));
+  const runtime = await makeRuntime({ notesRoot });
+
+  const code = await runCli(
+    ["integrate", "claude-code", "--transport", "http", "--url", "http://127.0.0.1:8787", "--format", "json"],
+    runtime,
+  );
+  assert.equal(code, 0);
+  const output = JSON.parse(runtime.outLines.join("\n")) as {
+    snippets: Array<{ config: string; notes: string[] }>;
+  };
+  const snippet = output.snippets[0]!;
+  const config = JSON.parse(snippet.config) as {
+    mcpServers: { savalet: { type: string; url: string; headers: Record<string, string> } };
+  };
+  assert.equal(config.mcpServers.savalet.type, "http");
+  assert.equal(config.mcpServers.savalet.url, "http://127.0.0.1:8787/mcp");
+  assert.equal(
+    config.mcpServers.savalet.headers.Authorization,
+    "Bearer ${SAVALET_OWNER_TOKEN}",
+  );
+
+  runtime.outLines.length = 0;
+  const codex = await runCli(
+    ["integrate", "codex", "--transport", "http", "--url", "https://savalet.example.com"],
+    runtime,
+  );
+  assert.equal(codex, 0);
+  const codexText = runtime.outLines.join("\n");
+  assert.match(codexText, /https:\/\/savalet\.example\.com\/mcp/);
+  assert.match(codexText, /bearer_token_env_var = "SAVALET_OWNER_TOKEN"/);
+  assert.ok(!codexText.includes("Bearer "));
+
+  const missingUrl = await runCli(["integrate", "opencode", "--transport", "http"], runtime);
+  assert.equal(missingUrl, 2);
+  assert.match(runtime.errLines.join("\n"), /需要 --url/);
+
+  const badTarget = await runCli(["integrate", "unknown-harness"], runtime);
+  assert.equal(badTarget, 2);
+  assert.match(runtime.errLines.join("\n"), /未知接入目标/);
+
+  const badTransport = await runCli(["integrate", "opencode", "--transport", "socket"], runtime);
+  assert.equal(badTransport, 2);
+});
+
+test("integrate URL normalization rejects credentials and appends /mcp once", () => {
+  assert.equal(
+    normalizeMcpHttpEndpoint("http://127.0.0.1:8787"),
+    "http://127.0.0.1:8787/mcp",
+  );
+  assert.equal(
+    normalizeMcpHttpEndpoint("https://example.com/base/"),
+    "https://example.com/base/mcp",
+  );
+  assert.equal(
+    normalizeMcpHttpEndpoint("https://example.com/mcp"),
+    "https://example.com/mcp",
+  );
+  assert.throws(() => normalizeMcpHttpEndpoint("ftp://example.com"), /http\/https/);
+  assert.throws(() => normalizeMcpHttpEndpoint("http://user:pass@example.com"), /用户名或密码/);
 });
 
 test("scan calls IPC for configured workspaces and reports counts", async (t) => {

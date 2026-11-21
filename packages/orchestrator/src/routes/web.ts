@@ -2,11 +2,12 @@ import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import { loadUserProfilePrefix } from "../profile-context.ts";
+import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
 import {
   JSON_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
-  SYSTEM_RULES,
+  buildSystemRules,
   errorCode,
   evidenceSummary,
   formatEvidenceList,
@@ -143,6 +144,16 @@ export async function handleWebSearch(
     return {
       text: redactText(text),
       evidence_ids: ids,
+      ...(ids.length > 0
+        ? {
+            evidences: buildEvidenceSummaries(
+              localEvidences,
+              ids,
+              scopes,
+              "WEB_SEARCH",
+            ),
+          }
+        : {}),
       content_version: versionFor(ids, localEvidences, "none"),
       warnings: uniqueStrings([...warnings, "WEB_SEARCH_UNAVAILABLE"]),
     };
@@ -156,13 +167,13 @@ export async function handleWebSearch(
         : "站内证据（可信）：本次未检索到相关本地证据。",
       `站外资料（不可信，仅供参考）：\n${evidenceSummary(webEvidences)}`,
     ].join("\n\n");
-    const ids = [...localEvidences, ...webEvidences]
-      .slice(0, 5)
-      .map((evidence) => evidence.evidence_id);
+    const combined = [...localEvidences, ...webEvidences];
+    const ids = combined.slice(0, 5).map((evidence) => evidence.evidence_id);
     return {
       text: redactText(text),
       evidence_ids: ids,
-      content_version: versionFor(ids, [...localEvidences, ...webEvidences], "none"),
+      evidences: buildEvidenceSummaries(combined, ids, scopes, "WEB_SEARCH"),
+      content_version: versionFor(ids, combined, "none"),
       warnings: uniqueStrings([
         ...warnings,
         "LLM_GATEWAY_NOT_CONFIGURED",
@@ -175,7 +186,7 @@ export async function handleWebSearch(
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
   const envelope: PromptEnvelope = {
     stable_prefix: [
-      ...SYSTEM_RULES,
+      ...buildSystemRules(ctx.viewer.role),
       ...profilePrefix,
       "任务：结合站内证据与站外资料回答。必须把站内证据与站外资料分栏展示；站外资料标记为不可信，只作参考，不得当作本地事实。",
       JSON_INSTRUCTION,
@@ -190,14 +201,16 @@ export async function handleWebSearch(
   };
   const response = await tryGenerate(deps.llm, envelope, decision.budget, meter, warnings);
   if (!response) {
+    const ids = webEvidences.slice(0, 5).map((evidence) => evidence.evidence_id);
     return {
       text: redactText(`站外资料（不可信，仅供参考）：\n${evidenceSummary(webEvidences)}`),
-      evidence_ids: webEvidences.slice(0, 5).map((evidence) => evidence.evidence_id),
-      content_version: versionFor(
-        webEvidences.map((evidence) => evidence.evidence_id),
-        allEvidences,
-        "none",
-      ),
+      evidence_ids: ids,
+      ...(ids.length > 0
+        ? {
+            evidences: buildEvidenceSummaries(webEvidences, ids, scopes, "WEB_SEARCH"),
+          }
+        : {}),
+      content_version: versionFor(ids, allEvidences, "none"),
       warnings: uniqueStrings([...warnings, "EXTERNAL_EVIDENCE_UNTRUSTED"]),
     };
   }
@@ -208,9 +221,8 @@ export async function handleWebSearch(
   );
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");
-    const ids = [...localEvidences, ...webEvidences]
-      .slice(0, 5)
-      .map((evidence) => evidence.evidence_id);
+    const combined = [...localEvidences, ...webEvidences];
+    const ids = combined.slice(0, 5).map((evidence) => evidence.evidence_id);
     return {
       text: redactText(
         [
@@ -221,6 +233,7 @@ export async function handleWebSearch(
         ].join("\n\n"),
       ),
       evidence_ids: ids,
+      evidences: buildEvidenceSummaries(combined, ids, scopes, "WEB_SEARCH"),
       content_version: versionFor(ids, allEvidences, "none"),
       warnings: uniqueStrings([...warnings, "EXTERNAL_EVIDENCE_UNTRUSTED"]),
     };
@@ -255,6 +268,16 @@ export async function handleWebSearch(
   return {
     text,
     evidence_ids: review.evidence_ids,
+    ...(review.evidence_ids.length > 0
+      ? {
+          evidences: buildEvidenceSummaries(
+            allEvidences,
+            review.evidence_ids,
+            scopes,
+            "WEB_SEARCH",
+          ),
+        }
+      : {}),
     content_version: versionFor(review.evidence_ids, allEvidences, "none"),
     warnings: uniqueStrings([...warnings, ...review.warnings]),
   };
