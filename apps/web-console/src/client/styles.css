@@ -350,7 +350,7 @@ button {
   transform: none;
 }
 
-.notice-banner {
+.savalet-toast {
   margin: 12px clamp(16px, 3vw, 32px) 0;
   padding: 10px 14px;
   border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line));
@@ -360,7 +360,7 @@ button {
   font-size: 12.5px;
 }
 
-.notice-banner-error {
+.savalet-toast-error {
   border-color: color-mix(in srgb, var(--danger) 40%, var(--line));
   background: var(--danger-soft);
   color: var(--danger);
@@ -462,7 +462,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 18px;
-  padding: 6px 2px 4px;
+  padding: 6px 2px 32px;
 }
 
 .message-row {
@@ -1020,12 +1020,12 @@ button {
   word-break: break-word;
 }
 
-/* ---------- 弹窗 ---------- */
+/* ---------- 弹窗（使用专属类名前缀，避免被浏览器广告/弹窗拦截扩展误隐藏） ---------- */
 
-.modal-backdrop {
+.savalet-sheet-layer {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: 60;
   display: grid;
   place-items: center;
   padding: 18px;
@@ -1033,7 +1033,7 @@ button {
   animation: fade-in 0.2s ease-out both;
 }
 
-.modal-card {
+.savalet-sheet-box {
   width: min(620px, 100%);
   max-height: calc(100vh - 48px);
   overflow-y: auto;
@@ -1396,7 +1396,7 @@ button {
     transform: translateX(0);
   }
 
-  .drawer-backdrop {
+  .savalet-drawer-scrim {
     position: fixed;
     inset: 0;
     z-index: 44;
@@ -1414,7 +1414,7 @@ button {
     display: none;
   }
 
-  .drawer-backdrop {
+  .savalet-drawer-scrim {
     display: none;
   }
 }
@@ -2165,13 +2165,43 @@ button {
 
 /* ---------- 知识库分区与分组（原型交互） ---------- */
 
-.modal-card-wide {
+.savalet-sheet-wide {
   max-width: 580px;
   max-height: calc(100vh - 32px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding: 20px 22px 16px;
+}
+
+.korg-import-card {
+  padding: 14px;
+  border-radius: 12px;
+  border: 2px solid var(--jade);
+  background: var(--surface);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--jade) 14%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.korg-import-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--jade);
+}
+
+.korg-import-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.korg-import-actions {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
 }
 
 .modal-card-form {

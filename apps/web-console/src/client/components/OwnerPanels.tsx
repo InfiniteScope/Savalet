@@ -453,19 +453,20 @@ export function ProfileSection({
     }
   };
 
-  const scopeOptions = [
-    { value: "global", label: "global · 跨工作区通用" },
-    ...workspaces
-      .filter(
-        (workspace) =>
-          !workspace.visibility.startsWith("blog-public") &&
-          !workspace.id.startsWith("ws_blog"),
-      )
-      .map((workspace) => ({
-        value: `ws:${workspace.id}`,
-        label: `ws:${workspace.id} · ${workspace.name}`,
-      })),
+  const seenScopes = new Set<string>(["global"]);
+  const scopeOptions: Array<{ value: string; label: string }> = [
+    { value: "global", label: "global · 跨分区通用" },
   ];
+  for (const workspace of workspaces) {
+    const vis = workspace.visibility;
+    if (!vis || vis.startsWith("blog-public") || workspace.id.startsWith("ws_blog")) continue;
+    if (seenScopes.has(vis)) continue;
+    seenScopes.add(vis);
+    scopeOptions.push({
+      value: vis,
+      label: `${vis} · ${workspace.name}`,
+    });
+  }
 
   const submitPreference = async (): Promise<void> => {
     const trimmedKey = key.trim();

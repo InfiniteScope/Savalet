@@ -596,7 +596,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ block: "end" });
+    // 仅在用户原本处于页面底部附近时才自动跟随滚动，避免流式输出时强行把上翻阅读的视角拉回底部。
+    const doc = document.documentElement;
+    const distanceFromBottom = doc.scrollHeight - (window.scrollY + window.innerHeight);
+    if (distanceFromBottom < 180) {
+      chatEndRef.current?.scrollIntoView({ block: "end" });
+    }
   }, [messages]);
 
   // ---------- 鉴权操作 ----------
@@ -758,10 +763,12 @@ export function App() {
           defaultPartitionId: input.defaultPartitionId ?? null,
           defaultGroupId: input.defaultGroupId ?? null,
         });
+        setDrawerTab("knowledge");
+        setDrawerOpen(true);
         void reportClientLog({
           level: "info",
           event: "import_modal_opened",
-          message: `已打开目录确认弹窗：${inspection.suggested_name}`,
+          message: `已打开目录确认卡片：${inspection.suggested_name}`,
           meta: {
             estimated_files: inspection.estimated_files,
             already_registered: inspection.already_registered,
@@ -1236,7 +1243,7 @@ export function App() {
       </header>
 
       {ownerView && !isOwner ? (
-        <div className="notice-banner">
+        <div className="savalet-toast">
           界面切换只改变展示，不会提升权限。当前仍是公开访客；
           {authMode === "local"
             ? " 本地自动鉴权尚未完成，请确认通过 127.0.0.1 直连打开。"
@@ -1245,14 +1252,14 @@ export function App() {
       ) : null}
 
       {isOwner && authMode === "legacy" ? (
-        <div className="notice-banner">
+        <div className="savalet-toast">
           兼容模式：服务端尚未提供 /api/auth/*，Token 仅保存在当前标签页的 sessionStorage，并随请求附带
           Authorization: Bearer。
         </div>
       ) : null}
 
       {notice ? (
-        <div className={notice.tone === "error" ? "notice-banner notice-banner-error" : "notice-banner"} role="status">
+        <div className={notice.tone === "error" ? "savalet-toast savalet-toast-error" : "savalet-toast"} role="status">
           {notice.text}
         </div>
       ) : null}
@@ -1506,6 +1513,30 @@ export function App() {
                 canManageLocal={canManageLocal}
                 activePartitionId={activePartitionId}
                 indexQueueDepth={health?.ipc?.index_queue_depth ?? 0}
+                importPreviewSlot={
+                  pendingImport ? (
+                    <WorkspaceConfirmDialog
+                      inline
+                      inspection={pendingImport.inspection}
+                      groups={knowledgeGroups}
+                      partitions={knowledgePartitions}
+                      defaultMode={pendingImport.defaultMode}
+                      defaultPartitionId={pendingImport.defaultPartitionId}
+                      defaultGroupId={pendingImport.defaultGroupId}
+                      initialName={pendingImport.initialName}
+                      initialAllowWrite={pendingImport.initialAllowWrite}
+                      busy={workspaceConfirmBusy}
+                      error={workspaceConfirmError}
+                      onCancel={() => {
+                        if (!workspaceConfirmBusy) {
+                          setPendingImport(null);
+                          setWorkspaceConfirmError("");
+                        }
+                      }}
+                      onConfirm={(input) => void handleConfirmImportDirectory(input)}
+                    />
+                  ) : null
+                }
                 refreshToken={catalogRefreshToken}
                 onSelectChatPartition={setActivePartitionId}
                 onRefresh={async () => {
@@ -1560,7 +1591,7 @@ export function App() {
         </aside>
 
         {drawerOpen ? (
-          <div className="drawer-backdrop" aria-hidden="true" onClick={() => setDrawerOpen(false)} />
+          <div className="savalet-drawer-scrim" aria-hidden="true" onClick={() => setDrawerOpen(false)} />
         ) : null}
       </div>
 
@@ -1580,25 +1611,27 @@ export function App() {
         onConfirm={() => void handleConfirmNote()}
       />
 
-      <WorkspaceConfirmDialog
-        inspection={pendingImport?.inspection ?? null}
-        groups={knowledgeGroups}
-        partitions={knowledgePartitions}
-        defaultMode={pendingImport?.defaultMode ?? "new_partition"}
-        defaultPartitionId={pendingImport?.defaultPartitionId ?? null}
-        defaultGroupId={pendingImport?.defaultGroupId ?? null}
-        initialName={pendingImport?.initialName}
-        initialAllowWrite={pendingImport?.initialAllowWrite}
-        busy={workspaceConfirmBusy}
-        error={workspaceConfirmError}
-        onCancel={() => {
-          if (!workspaceConfirmBusy) {
-            setPendingImport(null);
-            setWorkspaceConfirmError("");
-          }
-        }}
-        onConfirm={(input) => void handleConfirmImportDirectory(input)}
-      />
+      {pendingImport && (!drawerOpen || drawerTab !== "knowledge" || !ownerView) ? (
+        <WorkspaceConfirmDialog
+          inspection={pendingImport.inspection}
+          groups={knowledgeGroups}
+          partitions={knowledgePartitions}
+          defaultMode={pendingImport.defaultMode}
+          defaultPartitionId={pendingImport.defaultPartitionId}
+          defaultGroupId={pendingImport.defaultGroupId}
+          initialName={pendingImport.initialName}
+          initialAllowWrite={pendingImport.initialAllowWrite}
+          busy={workspaceConfirmBusy}
+          error={workspaceConfirmError}
+          onCancel={() => {
+            if (!workspaceConfirmBusy) {
+              setPendingImport(null);
+              setWorkspaceConfirmError("");
+            }
+          }}
+          onConfirm={(input) => void handleConfirmImportDirectory(input)}
+        />
+      ) : null}
     </div>
   );
 }

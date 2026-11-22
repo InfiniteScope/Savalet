@@ -8,7 +8,7 @@
  */
 
 import { useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, ReactNode } from "react";
 import type {
   FolderPickResult,
   KnowledgeGroup,
@@ -27,6 +27,8 @@ export interface KnowledgeOrgPanelProps {
   canManageLocal: boolean;
   activePartitionId: string;
   indexQueueDepth?: number;
+  /** 内联目录预览确认卡片，直接显示在知识库面板顶部，不依赖容易被扩展拦截的全屏遮罩弹窗。 */
+  importPreviewSlot?: ReactNode;
   refreshToken: number;
   onSelectChatPartition: (partitionId: string) => void;
   onRefresh: () => Promise<void>;
@@ -59,6 +61,7 @@ export function KnowledgeOrgPanel({
   canManageLocal,
   activePartitionId,
   indexQueueDepth = 0,
+  importPreviewSlot = null,
   refreshToken,
   onSelectChatPartition,
   onRefresh,
@@ -202,6 +205,7 @@ export function KnowledgeOrgPanel({
 
     return (
       <section className="korg-panel">
+        {importPreviewSlot}
         <div className="korg-detail-bar">
           <button
             type="button"
@@ -573,6 +577,7 @@ export function KnowledgeOrgPanel({
 
   return (
     <section className="korg-panel">
+      {importPreviewSlot}
       <div className="panel-head">
         <h3 className="panel-title">知识库分区与分组</h3>
         <button

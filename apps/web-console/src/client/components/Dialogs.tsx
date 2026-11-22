@@ -1,6 +1,6 @@
 /** 主人登录弹窗与受控写入确认弹窗。 */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type {
   KnowledgeGroup,
@@ -54,9 +54,9 @@ export function LoginDialog({ open, mode, canLogin, onClose, onSubmit }: LoginDi
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="savalet-sheet-layer" onClick={onClose}>
       <div
-        className="modal-card"
+        className="savalet-sheet-box"
         role="dialog"
         aria-modal="true"
         aria-labelledby="login-title"
@@ -136,8 +136,8 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
   const content = textOf(args.content, "");
 
   return (
-    <div className="modal-backdrop">
-      <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="approval-title">
+    <div className="savalet-sheet-layer">
+      <div className="savalet-sheet-box" role="dialog" aria-modal="true" aria-labelledby="approval-title">
         <h2 id="approval-title" className="modal-title">
           待确认的受控写入
         </h2>
@@ -191,6 +191,8 @@ export interface WorkspaceConfirmDialogProps {
   defaultGroupId?: string | null;
   initialName?: string;
   initialAllowWrite?: boolean;
+  /** 为 true 时直接内联渲染在「知识库」面板顶部，彻底规避弹窗拦截插件与小屏裁切。 */
+  inline?: boolean;
   busy: boolean;
   error: string;
   onCancel: () => void;
@@ -206,6 +208,7 @@ export function WorkspaceConfirmDialog({
   defaultGroupId = null,
   initialName,
   initialAllowWrite = false,
+  inline = false,
   busy,
   error,
   onCancel,
@@ -217,6 +220,7 @@ export function WorkspaceConfirmDialog({
   const [groupId, setGroupId] = useState<string>("");
   const [targetPartitionId, setTargetPartitionId] = useState<string>("");
   const [allowWrite, setAllowWrite] = useState(false);
+  const cardRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!inspection) return;
@@ -234,6 +238,11 @@ export function WorkspaceConfirmDialog({
         : (writablePartitions[0]?.id ?? "");
     setTargetPartitionId(resolvedTarget);
     setAllowWrite(initialAllowWrite);
+    if (inline) {
+      window.setTimeout(() => {
+        cardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }, 30);
+    }
   }, [
     inspection,
     defaultMode,
@@ -241,6 +250,7 @@ export function WorkspaceConfirmDialog({
     defaultGroupId,
     initialName,
     initialAllowWrite,
+    inline,
     writablePartitions.length,
   ]);
 
@@ -263,14 +273,13 @@ export function WorkspaceConfirmDialog({
     });
   };
 
-  return (
-    <div className="modal-backdrop">
-      <div className="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="ws-confirm-title">
-        <h2 id="ws-confirm-title" className="modal-title">
-          确认让 Savalet 开始阅读此目录？
-        </h2>
-        <form onSubmit={submit} className="import-form modal-card-form">
-          <div className="modal-scroll-body">
+  const innerContent = (
+    <>
+      <h2 id="ws-confirm-title" className={inline ? "korg-import-title" : "modal-title"}>
+        确认让 Savalet 开始阅读此目录？
+      </h2>
+      <form onSubmit={submit} className={inline ? "import-form" : "import-form modal-card-form"}>
+        <div className={inline ? "korg-import-body" : "modal-scroll-body"}>
             <p className="modal-text">
               点击确认前不会扫描或入库任何文件；确认后将自动执行增量扫描、RAG 知识库入库与文档画像归纳：
             </p>
@@ -430,7 +439,7 @@ export function WorkspaceConfirmDialog({
               </p>
             ) : null}
           </div>
-          <div className="modal-actions modal-sticky-actions">
+          <div className={inline ? "modal-actions korg-import-actions" : "modal-actions modal-sticky-actions"}>
             <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
               取消（暂不读取）
             </button>
@@ -447,6 +456,21 @@ export function WorkspaceConfirmDialog({
             </button>
           </div>
         </form>
+      </>
+  );
+
+  if (inline) {
+    return (
+      <section ref={cardRef} className="korg-import-card" role="region" aria-labelledby="ws-confirm-title">
+        {innerContent}
+      </section>
+    );
+  }
+
+  return (
+    <div className="savalet-sheet-layer">
+      <div className="savalet-sheet-box savalet-sheet-wide" role="dialog" aria-modal="true" aria-labelledby="ws-confirm-title">
+        {innerContent}
       </div>
     </div>
   );
