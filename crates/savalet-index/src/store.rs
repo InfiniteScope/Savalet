@@ -188,6 +188,32 @@ impl SqliteIndex {
         }
         let title = extract_title(&text, file_stem(&file.rel_path));
 
+        // 向量化属于耗时/网络操作，必须在获取 SQLite 连接锁之前批量完成，
+        // 防止索引大 PDF 时长时间占锁阻塞 catalog.list / index.search / system.health。
+        let chunk_vectors: Vec<Option<Vec<f32>>> = if let Some(embedder) = &self.embedder {
+            const EMBED_BATCH_SIZE: usize = 16;
+            let mut vectors = Vec::with_capacity(chunks.len());
+            for group in chunks.chunks(EMBED_BATCH_SIZE) {
+                let batch_texts: Vec<&str> = group.iter().map(|c| c.text.as_str()).collect();
+                match embedder.embed_batch(&batch_texts) {
+                    Ok(batch_vecs) if batch_vecs.len() == group.len() => {
+                        for vec in batch_vecs {
+                            vectors.push(Some(vec));
+                        }
+                    }
+                    _ => {
+                        // 批量失败时逐条降级；单条仍失败则留空，保留词法索引。
+                        for chunk in group {
+                            vectors.push(embedder.embed(&chunk.text).ok());
+                        }
+                    }
+                }
+            }
+            vectors
+        } else {
+            vec![None; chunks.len()]
+        };
+
         {
             let mut conn = self.catalog.conn()?;
             let tx = conn.transaction()?;
@@ -217,7 +243,7 @@ impl SqliteIndex {
                 )?;
             }
 
-            for chunk in &chunks {
+            for (chunk, vector_opt) in chunks.iter().zip(chunk_vectors.iter()) {
                 tx.execute(
                     "INSERT INTO chunks (
                         file_id, doc_id, workspace_id, rel_path, start_line, end_line,
@@ -242,15 +268,12 @@ impl SqliteIndex {
                     params![chunk_id, tokenize_for_fts(&chunk.text)],
                 )?;
 
-                if let Some(embedder) = &self.embedder {
-                    // 向量只是增强能力：失败时保留词法索引，不让整个文件索引失败。
-                    if let Ok(vector) = embedder.embed(&chunk.text) {
-                        tx.execute(
-                            "INSERT INTO chunk_vectors (chunk_id, dim, vector)
-                             VALUES (?1, ?2, ?3)",
-                            params![chunk_id, vector.len() as i64, vector_to_blob(&vector)],
-                        )?;
-                    }
+                if let Some(vector) = vector_opt {
+                    tx.execute(
+                        "INSERT INTO chunk_vectors (chunk_id, dim, vector)
+                         VALUES (?1, ?2, ?3)",
+                        params![chunk_id, vector.len() as i64, vector_to_blob(vector)],
+                    )?;
                 }
             }
 

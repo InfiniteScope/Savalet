@@ -15,6 +15,11 @@ use std::time::Duration;
 pub trait EmbeddingProvider: Send + Sync {
     fn dimensions(&self) -> usize;
     fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError>;
+
+    /// 批量向量化；默认逐条调用 `embed`，远程回环桥可覆盖为单次批量请求以降低往返延迟。
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
+        texts.iter().map(|text| self.embed(text)).collect()
+    }
 }
 
 /// 本地确定性哈希向量。
@@ -145,8 +150,8 @@ pub(crate) fn blob_to_vector(blob: &[u8]) -> Option<Vec<f32>> {
     Some(vector)
 }
 
-const MAX_EMBEDDING_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const DEFAULT_EMBEDDING_TIMEOUT_MS: u64 = 10_000;
+const MAX_EMBEDDING_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_EMBEDDING_TIMEOUT_MS: u64 = 30_000;
 
 /// 仅限本机回环地址的 HTTP Embedding 适配器。
 ///
@@ -180,20 +185,8 @@ impl LoopbackHttpEmbedding {
         self.timeout = timeout.max(Duration::from_millis(50));
         self
     }
-}
 
-impl EmbeddingProvider for LoopbackHttpEmbedding {
-    fn dimensions(&self) -> usize {
-        self.dimensions
-    }
-
-    fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError> {
-        let payload = serde_json::json!({
-            "input": text,
-            "dimensions": self.dimensions,
-        })
-        .to_string();
-
+    fn post_json(&self, payload: &str) -> Result<Value, IndexError> {
         let request = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
             self.path,
@@ -256,12 +249,11 @@ impl EmbeddingProvider for LoopbackHttpEmbedding {
             raw_body.to_vec()
         };
 
-        let parsed: Value = serde_json::from_slice(&body_bytes)
-            .map_err(|err| IndexError::Embedding(format!("解析回环 Embedding JSON 失败: {err}")))?;
-        let vector_value = parsed
-            .get("embedding")
-            .or_else(|| parsed.get("data")?.get(0)?.get("embedding"))
-            .ok_or_else(|| IndexError::Embedding("回环 Embedding 响应缺少向量数组".to_string()))?;
+        serde_json::from_slice(&body_bytes)
+            .map_err(|err| IndexError::Embedding(format!("解析回环 Embedding JSON 失败: {err}")))
+    }
+
+    fn parse_vector_value(&self, vector_value: &Value) -> Result<Vec<f32>, IndexError> {
         let array = vector_value
             .as_array()
             .ok_or_else(|| IndexError::Embedding("回环 Embedding 返回字段不是数组".to_string()))?;
@@ -285,6 +277,68 @@ impl EmbeddingProvider for LoopbackHttpEmbedding {
             vector.push(f);
         }
         Ok(vector)
+    }
+}
+
+impl EmbeddingProvider for LoopbackHttpEmbedding {
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError> {
+        let payload = serde_json::json!({
+            "input": text,
+            "dimensions": self.dimensions,
+        })
+        .to_string();
+        let parsed = self.post_json(&payload)?;
+        let vector_value = parsed
+            .get("embedding")
+            .or_else(|| parsed.get("data")?.get(0)?.get("embedding"))
+            .ok_or_else(|| IndexError::Embedding("回环 Embedding 响应缺少向量数组".to_string()))?;
+        self.parse_vector_value(vector_value)
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() == 1 {
+            return Ok(vec![self.embed(texts[0])?]);
+        }
+
+        let payload = serde_json::json!({
+            "input": texts,
+            "dimensions": self.dimensions,
+        })
+        .to_string();
+        let parsed = self.post_json(&payload)?;
+        let data = parsed
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| IndexError::Embedding("回环批量 Embedding 响应缺少 data 数组".to_string()))?;
+        if data.len() != texts.len() {
+            return Err(IndexError::Embedding(format!(
+                "回环批量 Embedding 返回条数不匹配：期望 {}，实际 {}",
+                texts.len(),
+                data.len()
+            )));
+        }
+
+        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+        for (fallback_idx, item) in data.iter().enumerate() {
+            let idx = item
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(fallback_idx);
+            let vec_val = item
+                .get("embedding")
+                .ok_or_else(|| IndexError::Embedding("回环批量 Embedding 项缺少 embedding".to_string()))?;
+            indexed.push((idx, self.parse_vector_value(vec_val)?));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, vec)| vec).collect())
     }
 }
 
@@ -443,6 +497,36 @@ mod tests {
         assert_eq!(v1, vec![0.6f32, 0.8, 0.0]);
         let v2 = embedder.embed("world").unwrap();
         assert_eq!(v2, vec![0.1f32, 0.2, 0.3]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_http_embedding_supports_batch_response_ordered_by_index() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            // 故意乱序 index:1 在前，验证客户端按 index 正确排序还原。
+            let body = r#"{"data":[{"index":1,"embedding":[0.4,0.5,0.6]},{"index":0,"embedding":[0.1,0.2,0.3]}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let embedder =
+            LoopbackHttpEmbedding::new(&format!("http://{addr}/embeddings"), 3).unwrap();
+        let batch = embedder.embed_batch(&["first", "second"]).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0], vec![0.1f32, 0.2, 0.3]);
+        assert_eq!(batch[1], vec![0.4f32, 0.5, 0.6]);
         handle.join().unwrap();
     }
 }

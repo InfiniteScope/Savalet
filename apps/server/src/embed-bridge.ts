@@ -14,10 +14,11 @@ import type { SavaletLogger } from "./logger.ts";
  * 所有外部 HTTPS 鉴权请求与重型文档解析均隔离在本 Node.js 控制面内完成。
  */
 
-const EMBED_BODY_LIMIT = 256 * 1024;
+/** 允许单次批量（最多 64 个文本块）Embedding 请求。 */
+const EMBED_BODY_LIMIT = 2 * 1024 * 1024;
 /** 允许最多 64 MiB 原始文件经 Base64 编码后（约 85.4 MiB + JSON 封装）投递。 */
 const PARSE_BODY_LIMIT = 96 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 export interface EmbedBridgeOptions {
   config: SavaletAppConfig;
@@ -196,8 +197,16 @@ export function createEmbeddingBridgeServer(
         url.pathname === "/embeddings" ||
         url.pathname === "/v1/embeddings")
     ) {
-      const body = await readJson(req);
-      if (!body || typeof body.input !== "string" || body.input.trim().length === 0) {
+      const body = await readJson(req, EMBED_BODY_LIMIT);
+      const isSingle = typeof body?.input === "string" && body.input.trim().length > 0;
+      const batchInputs =
+        Array.isArray(body?.input) &&
+        body.input.length > 0 &&
+        body.input.length <= 64 &&
+        body.input.every((item): item is string => typeof item === "string" && item.trim().length > 0)
+          ? body.input
+          : null;
+      if (!body || (!isSingle && !batchInputs)) {
         sendJson(res, 400, { error: "INVALID_INPUT" });
         return;
       }
@@ -211,51 +220,89 @@ export function createEmbeddingBridgeServer(
           ? Math.floor(body.dimensions)
           : config.embedding.dimensions;
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const requestEmbeddings = async (inputPayload: string | string[]): Promise<number[][]> => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const upstream = await fetchImpl(upstreamUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model: config.embedding.model,
+              input: inputPayload,
+              dimensions,
+            }),
+            signal: controller.signal,
+          });
+          const data = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
+          if (!upstream.ok || !data) {
+            const msg =
+              data && typeof data.error === "object" && data.error !== null && "message" in data.error
+                ? sanitizeSecretMessage(String((data.error as Record<string, unknown>).message ?? ""))
+                : `HTTP ${upstream.status}`;
+            throw new Error(msg);
+          }
+          const rows = Array.isArray(data.data) ? data.data : [];
+          const sorted = [...rows]
+            .map((row, fallbackIndex) => {
+              const rec = row as Record<string, unknown> | undefined;
+              const idx =
+                typeof rec?.index === "number" && Number.isFinite(rec.index)
+                  ? rec.index
+                  : fallbackIndex;
+              const emb = Array.isArray(rec?.embedding) ? (rec.embedding as number[]) : null;
+              return { idx, emb };
+            })
+            .sort((a, b) => a.idx - b.idx);
+          const expectedCount = Array.isArray(inputPayload) ? inputPayload.length : 1;
+          if (sorted.length !== expectedCount || sorted.some((item) => !item.emb || item.emb.length === 0)) {
+            throw new Error("INVALID_EMBED_RESPONSE");
+          }
+          return sorted.map((item) => item.emb!);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
       try {
-        const upstream = await fetchImpl(upstreamUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model: config.embedding.model,
-            input: body.input,
-            dimensions,
-          }),
-          signal: controller.signal,
-        });
-        const data = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
-        if (!upstream.ok || !data) {
-          const msg =
-            data && typeof data.error === "object" && data.error !== null && "message" in data.error
-              ? sanitizeSecretMessage(String((data.error as Record<string, unknown>).message ?? ""))
-              : `HTTP ${upstream.status}`;
-          sendJson(res, 502, { error: "UPSTREAM_EMBED_FAILED", detail: msg });
-          return;
+        let vectors: number[][];
+        if (isSingle) {
+          vectors = await requestEmbeddings(body.input as string);
+        } else {
+          try {
+            vectors = await requestEmbeddings(batchInputs!);
+          } catch {
+            // 若部分第三方接口暂不支持数组批量 input，按 4 路并发平滑回退单条调用。
+            vectors = new Array<number[]>(batchInputs!.length);
+            let cursor = 0;
+            const workers = Array.from({ length: Math.min(4, batchInputs!.length) }, async () => {
+              while (cursor < batchInputs!.length) {
+                const idx = cursor;
+                cursor += 1;
+                const [vec] = await requestEmbeddings(batchInputs![idx]!);
+                vectors[idx] = vec!;
+              }
+            });
+            await Promise.all(workers);
+          }
         }
-        const rows = Array.isArray(data.data) ? data.data : [];
-        const first = rows[0] as Record<string, unknown> | undefined;
-        const embedding = first && Array.isArray(first.embedding) ? first.embedding : null;
-        if (!embedding || embedding.length === 0) {
-          sendJson(res, 502, { error: "INVALID_EMBED_RESPONSE" });
-          return;
-        }
+
+        const first = vectors[0]!;
         sendJson(res, 200, {
           object: "list",
           model: config.embedding.model,
-          dimensions: embedding.length,
-          embedding,
-          data: [{ index: 0, embedding }],
+          dimensions: first.length,
+          ...(isSingle ? { embedding: first } : {}),
+          data: vectors.map((embedding, index) => ({ index, embedding })),
         });
       } catch (error) {
         const detail = error instanceof Error ? sanitizeSecretMessage(error.message) : "NETWORK_ERROR";
-        sendJson(res, 502, { error: "UPSTREAM_EMBED_ERROR", detail });
-      } finally {
-        clearTimeout(timer);
+        const errCode = detail === "INVALID_EMBED_RESPONSE" ? "INVALID_EMBED_RESPONSE" : "UPSTREAM_EMBED_FAILED";
+        sendJson(res, 502, { error: errCode, detail });
       }
       return;
     }

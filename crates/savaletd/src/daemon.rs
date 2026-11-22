@@ -2,7 +2,8 @@
 
 use crate::config::{RuntimeConfig, WorkspaceSettings};
 use savalet_catalog::{
-    CatalogConfig, CatalogError, CatalogStore, SqliteCatalog, DEFAULT_MAX_INDEXABLE_BYTES,
+    is_rich_document_mime, CatalogConfig, CatalogError, CatalogStore, SqliteCatalog,
+    DEFAULT_MAX_INDEXABLE_BYTES,
 };
 use savalet_index::{
     DocumentParser, EmbeddingProvider, IndexError, SearchEngine, SqliteIndex,
@@ -78,7 +79,8 @@ fn index_changed_files(
             }
         }
 
-        if log_progress && ((idx + 1) % 50 == 0 || idx + 1 == total) {
+        let progress_step = if total <= 20 { 1 } else { 50 };
+        if log_progress && ((idx + 1) % progress_step == 0 || idx + 1 == total) {
             eprintln!(
                 "savaletd: 后台索引进度 [{}] {}/{}（成功 {}，跳过 {}，失败 {}）",
                 root.workspace_id,
@@ -266,7 +268,12 @@ impl Daemon {
             self.index.remove_file(file_id)?;
         }
 
-        if outcome.changed_files.len() <= SYNC_INDEX_THRESHOLD {
+        let has_rich_docs = outcome
+            .changed_files
+            .iter()
+            .any(|file| is_rich_document_mime(&file.mime));
+
+        if outcome.changed_files.len() <= SYNC_INDEX_THRESHOLD && !has_rich_docs {
             index_changed_files(
                 &self.catalog,
                 &self.index,
@@ -275,8 +282,16 @@ impl Daemon {
                 false,
             )?;
         } else {
-            let (sync_batch, async_rest) = outcome.changed_files.split_at(INITIAL_SYNC_BATCH);
-            index_changed_files(&self.catalog, &self.index, &entry.root, sync_batch, false)?;
+            // 富文档（PDF/Office 等）解析与远程向量化耗时较高：全部立即转入后台线程，
+            // 确保 savaletd 启动和 workspace.scan 永不超时；纯文本大目录则先同步索引首批。
+            let (sync_batch, async_rest) = if has_rich_docs {
+                outcome.changed_files.split_at(0)
+            } else {
+                outcome.changed_files.split_at(INITIAL_SYNC_BATCH)
+            };
+            if !sync_batch.is_empty() {
+                index_changed_files(&self.catalog, &self.index, &entry.root, sync_batch, false)?;
+            }
 
             let bg_catalog = Arc::clone(&self.catalog);
             let bg_index = Arc::clone(&self.index);
@@ -284,10 +299,11 @@ impl Daemon {
             let bg_files = async_rest.to_vec();
             let bg_count = bg_files.len();
             eprintln!(
-                "savaletd: 工作区 {} 发现 {} 个待索引文件，已同步处理前 {} 个，剩余 {} 个转入后台线程持续索引",
+                "savaletd: 工作区 {} 发现 {} 个待索引文件（含富文档：{}），已同步处理 {} 个，剩余 {} 个转入后台线程持续索引",
                 bg_root.workspace_id,
                 outcome.changed_files.len(),
-                INITIAL_SYNC_BATCH,
+                if has_rich_docs { "是" } else { "否" },
+                sync_batch.len(),
                 bg_count
             );
             let thread_name = format!("savalet-idx-{}", bg_root.workspace_id);
