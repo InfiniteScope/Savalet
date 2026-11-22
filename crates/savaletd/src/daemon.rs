@@ -8,10 +8,10 @@ use savalet_index::{
     EmbeddingProvider, IndexError, SearchEngine, SqliteIndex, DEFAULT_MAX_SLICE_LINES,
 };
 use savalet_protocol::{
-    CatalogListParams, CatalogListResult, ChangesRecentParams, ChangesRecentResult, HealthParams,
-    HealthResult, IndexSearchParams, IndexSearchResult, IndexSliceParams, IndexSliceResult,
-    IndexState, IpcRequest, IpcResponse, PathOperation, PolicyReasonCode, ScanMode,
-    SecurityCheckPathParams, SecurityCheckPathResult, WorkspaceRegisterParams,
+    CatalogListParams, CatalogListResult, ChangesRecentParams, ChangesRecentResult, FileRecord,
+    HealthParams, HealthResult, IndexSearchParams, IndexSearchResult, IndexSliceParams,
+    IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation, PolicyReasonCode,
+    ScanMode, SecurityCheckPathParams, SecurityCheckPathResult, WorkspaceRegisterParams,
     WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult, WorkspaceUnregisterParams,
     WorkspaceUnregisterResult, IPC_PROTOCOL_VERSION,
 };
@@ -23,6 +23,75 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
+
+const SYNC_INDEX_THRESHOLD: usize = 25;
+const INITIAL_SYNC_BATCH: usize = 10;
+
+fn index_changed_files(
+    catalog: &Arc<SqliteCatalog>,
+    index: &Arc<SqliteIndex>,
+    root: &WorkspaceRoot,
+    files: &[FileRecord],
+    log_progress: bool,
+) -> Result<(usize, usize, usize), DaemonError> {
+    let total = files.len();
+    let mut indexed_ok = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    for (idx, file) in files.iter().enumerate() {
+        match index.index_file(root, file) {
+            Ok(_) => {
+                indexed_ok += 1;
+            }
+            Err(err) => {
+                let (state, message) = index_failure_state(&err);
+                if state == IndexState::Skipped {
+                    skipped += 1;
+                } else {
+                    failed += 1;
+                }
+                if let Err(db_err) =
+                    catalog.set_index_state(&file.file_id, state, None, Some(&message))
+                {
+                    if log_progress {
+                        eprintln!(
+                            "savaletd: 更新索引状态失败 {}（{}）：{}",
+                            file.rel_path, file.doc_id, db_err
+                        );
+                        continue;
+                    }
+                    return Err(DaemonError::Catalog(db_err));
+                }
+
+                // 文件在扫描后又被修改属于正常的并发情况，不刷错误日志；
+                // 二进制/超大文件跳过属于预期降级，批量后台索引时不逐条刷屏。
+                if !matches!(err, IndexError::StaleContent(_))
+                    && (!log_progress || state != IndexState::Skipped)
+                {
+                    eprintln!(
+                        "savaletd: 索引失败 {}（{}）：{}",
+                        file.rel_path, file.doc_id, err
+                    );
+                }
+            }
+        }
+
+        if log_progress && ((idx + 1) % 50 == 0 || idx + 1 == total) {
+            eprintln!(
+                "savaletd: 后台索引进度 [{}] {}/{}（成功 {}，跳过 {}，失败 {}）",
+                root.workspace_id,
+                idx + 1,
+                total,
+                indexed_ok,
+                skipped,
+                failed
+            );
+        }
+    }
+
+    Ok((indexed_ok, skipped, failed))
+}
 
 #[derive(Debug, Clone)]
 struct WorkspaceEntry {
@@ -156,7 +225,10 @@ impl Daemon {
             .unwrap_or_default()
     }
 
-    /// 扫描工作区，并把新增/修改/重命名的文件同步写入索引。
+    /// 扫描工作区，并把新增/修改/重命名的文件写入索引。
+    ///
+    /// 变更数量不大（<= 25）时同步完成索引；大目录（如数千文件的本地目录）先完成编目落库与首批索引，
+    /// 剩余文件转入后台线程持续索引，避免动态注册或扫描触发 IPC 超时。
     pub fn scan_workspace(
         &self,
         workspace_id: &str,
@@ -173,25 +245,47 @@ impl Daemon {
             .catalog
             .scan_workspace_detailed(&entry.root, mode)?;
 
-        for file in &outcome.changed_files {
-            if let Err(err) = self.index.index_file(&entry.root, file) {
-                let (state, message) = index_failure_state(&err);
-                self.catalog
-                    .set_index_state(&file.file_id, state, None, Some(&message))?;
-
-                // 文件在扫描后又被修改属于正常的并发情况，不刷错误日志；
-                // 其他失败需要让运维看见具体文件。
-                if !matches!(err, IndexError::StaleContent(_)) {
-                    eprintln!(
-                        "savaletd: 索引失败 {}（{}）：{}",
-                        file.rel_path, file.doc_id, err
-                    );
-                }
-            }
-        }
-
         for file_id in &outcome.removed_file_ids {
             self.index.remove_file(file_id)?;
+        }
+
+        if outcome.changed_files.len() <= SYNC_INDEX_THRESHOLD {
+            index_changed_files(
+                &self.catalog,
+                &self.index,
+                &entry.root,
+                &outcome.changed_files,
+                false,
+            )?;
+        } else {
+            let (sync_batch, async_rest) = outcome.changed_files.split_at(INITIAL_SYNC_BATCH);
+            index_changed_files(&self.catalog, &self.index, &entry.root, sync_batch, false)?;
+
+            let bg_catalog = Arc::clone(&self.catalog);
+            let bg_index = Arc::clone(&self.index);
+            let bg_root = entry.root.clone();
+            let bg_files = async_rest.to_vec();
+            let bg_count = bg_files.len();
+            eprintln!(
+                "savaletd: 工作区 {} 发现 {} 个待索引文件，已同步处理前 {} 个，剩余 {} 个转入后台线程持续索引",
+                bg_root.workspace_id,
+                outcome.changed_files.len(),
+                INITIAL_SYNC_BATCH,
+                bg_count
+            );
+            let thread_name = format!("savalet-idx-{}", bg_root.workspace_id);
+            let _ = std::thread::Builder::new().name(thread_name).spawn(move || {
+                match index_changed_files(&bg_catalog, &bg_index, &bg_root, &bg_files, true) {
+                    Ok((ok, skipped, failed)) => eprintln!(
+                        "savaletd: 工作区 {} 后台索引完成：成功 {}，跳过 {}，失败 {}",
+                        bg_root.workspace_id, ok, skipped, failed
+                    ),
+                    Err(err) => eprintln!(
+                        "savaletd: 工作区 {} 后台索引异常中止：{}",
+                        bg_root.workspace_id, err
+                    ),
+                }
+            });
         }
 
         Ok(outcome.result)

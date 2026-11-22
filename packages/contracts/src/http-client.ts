@@ -54,8 +54,10 @@ export class IpcClientError extends Error {
 }
 
 export interface HttpSavaletdClientOptions {
-  /** 单次 IPC 请求超时，默认 10 秒。 */
+  /** 单次常规 IPC 请求超时，默认 10 秒。 */
   timeout_ms?: number;
+  /** 工作区注册/扫描专用超时，默认 120 秒，避免大目录编目阶段误超时。 */
+  scan_timeout_ms?: number;
   /** 便于离线测试注入；默认使用 Node.js 原生 `fetch`。 */
   fetch_impl?: typeof fetch;
   /** 默认只允许本机回环地址，避免把私人数据误发到远端。 */
@@ -211,6 +213,12 @@ export function createHttpSavaletdClient(
     typeof options.timeout_ms === "number" && Number.isFinite(options.timeout_ms) && options.timeout_ms > 0
       ? options.timeout_ms
       : 10_000;
+  const scanTimeoutMs =
+    typeof options.scan_timeout_ms === "number" &&
+    Number.isFinite(options.scan_timeout_ms) &&
+    options.scan_timeout_ms > 0
+      ? options.scan_timeout_ms
+      : Math.max(timeoutMs, 120_000);
   const fetchImpl = options.fetch_impl ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
     throw new IpcClientError("IPC_HTTP_ERROR", "当前 Node.js 运行时不支持原生 fetch");
@@ -218,7 +226,11 @@ export function createHttpSavaletdClient(
 
   const href = endpoint.toString().replace(/\/+$/, "");
 
-  async function request<T>(method: string, params: unknown): Promise<T> {
+  async function request<T>(
+    method: string,
+    params: unknown,
+    effectiveTimeoutMs: number = timeoutMs,
+  ): Promise<T> {
     const requestId = `req_${randomUUID()}`;
     const controller = new AbortController();
     let timedOut = false;
@@ -232,10 +244,10 @@ export function createHttpSavaletdClient(
       rejectTimeout?.(
         new IpcClientError(
           "IPC_TIMEOUT",
-          `savaletd IPC 请求超时（>${timeoutMs}ms）：${method}`,
+          `savaletd IPC 请求超时（>${effectiveTimeoutMs}ms）：${method}`,
         ),
       );
-    }, timeoutMs);
+    }, effectiveTimeoutMs);
 
     try {
       const response = await Promise.race([
@@ -354,7 +366,7 @@ export function createHttpSavaletdClient(
       if (timedOut) {
         throw new IpcClientError(
           "IPC_TIMEOUT",
-          `savaletd IPC 请求超时（>${timeoutMs}ms）：${method}`,
+          `savaletd IPC 请求超时（>${effectiveTimeoutMs}ms）：${method}`,
           { cause },
         );
       }
@@ -370,7 +382,7 @@ export function createHttpSavaletdClient(
     },
 
     async scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult> {
-      return request<WorkspaceScanResult>("workspace.scan", params);
+      return request<WorkspaceScanResult>("workspace.scan", params, scanTimeoutMs);
     },
 
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {
@@ -429,7 +441,7 @@ export function createHttpSavaletdClient(
     },
 
     async registerWorkspace(params: WorkspaceRegisterParams): Promise<WorkspaceRegisterResult> {
-      return request<WorkspaceRegisterResult>("workspace.register", params);
+      return request<WorkspaceRegisterResult>("workspace.register", params, scanTimeoutMs);
     },
 
     async unregisterWorkspace(

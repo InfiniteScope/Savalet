@@ -129,6 +129,7 @@ test("all network calls are centralized with same-origin credentials", () => {
     "/api/admin/knowledge",
     "/api/admin/groups",
     "/api/admin/partitions",
+    "/api/admin/logs",
     "/api/admin/scan",
     "/api/admin/catalog",
     "/api/admin/document",
@@ -229,6 +230,10 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(korg, /向此分区添加目录/);
   assert.match(korg, /新建分组/);
   assert.match(korg, /未分组分区/);
+
+  const logsPanel = clientSource("components/LogsPanel.tsx");
+  assert.match(logsPanel, /fetchAdminLogs/);
+  assert.match(logsPanel, /运行与诊断日志/);
 });
 
 test("safe markdown parser renders citations without trusting raw HTML", () => {

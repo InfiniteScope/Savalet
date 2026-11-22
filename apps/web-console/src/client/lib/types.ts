@@ -17,7 +17,12 @@ export interface AuthSessionState {
 export interface HealthPayload {
   status?: string;
   deployment_mode?: DeploymentMode;
-  ipc?: { ok?: boolean; version?: string };
+  ipc?: {
+    ok?: boolean;
+    version?: string;
+    workspaces_ready?: number;
+    index_queue_depth?: number;
+  };
   llm?: { configured?: boolean; fast_model?: string; main_model?: string };
   embedding?: { provider?: string; model?: string; dimensions?: number };
   workspaces_count?: number;
@@ -248,4 +253,24 @@ export interface KnowledgeOrgPayload {
   can_manage_local: boolean;
   groups: KnowledgeGroup[];
   partitions: KnowledgePartitionInfo[];
+}
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+export type LogSource = "server" | "savaletd" | "embed-bridge" | "launcher" | "webui";
+
+export interface LogEntry {
+  id: string;
+  ts: string;
+  level: LogLevel;
+  source: LogSource;
+  event: string;
+  message: string;
+  request_id?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface LogQueryResult {
+  entries: LogEntry[];
+  total: number;
+  log_file: string | null;
 }

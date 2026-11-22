@@ -96,6 +96,9 @@ async function startServer(
     env?: Record<string, string | undefined>;
     folderPicker?: () => Promise<FolderPickResult>;
     configPath?: string | null;
+    config_path?: string | null;
+    knowledge_org_path?: string;
+    savalet_logger?: import("./logger.ts").SavaletLogger;
   } = {},
 ): Promise<TestServer> {
   const notesRoot = options.notesRoot ?? mkdtempSync(join(tmpdir(), "savalet-server-"));
@@ -121,12 +124,17 @@ async function startServer(
     ...(options.handler ? { handler: options.handler } : {}),
     ...(options.profile ? { services: { profile_user: options.profile } } : {}),
     ...(options.folderPicker ? { folder_picker: options.folderPicker } : {}),
-    config_path: options.configPath ?? null,
+    ...(options.knowledge_org_path ? { knowledge_org_path: options.knowledge_org_path } : {}),
+    ...(options.savalet_logger ? { savalet_logger: options.savalet_logger } : {}),
+    config_path: options.configPath ?? options.config_path ?? null,
   });
-  // Windows 随机端口偶发分配到 Fetch/Undici 禁用的安全保留端口（如 6000、6665-6669），
+  // Windows 随机端口偶发分配到 Fetch/Undici 禁用的安全保留端口（WHATWG Fetch bad port list），
   // 遇到时关闭并重试一次，避免测试环境偶发 bad port。
-  const FETCH_BAD_PORTS = new Set([6000, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  const FETCH_BAD_PORTS = new Set([
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+    6697, 10080,
+  ]);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
     const addr = await server.listen(0, "127.0.0.1");
     if (!FETCH_BAD_PORTS.has(addr.port)) break;
     await server.close();
@@ -1715,4 +1723,63 @@ test("server mode forbids knowledge group and partition mutations", async (t) =>
     headers,
   );
   assert.equal(ptRes.status, 403);
+});
+
+test("structured logger persists redacted JSONL logs and exposes owner-only /api/admin/logs", async (t) => {
+  const { existsSync, readFileSync } = await import("node:fs");
+  const { createSavaletLogger } = await import("./logger.ts");
+  const tempBase = mkdtempSync(join(tmpdir(), "savalet-logs-test-"));
+  const notesRoot = join(tempBase, "notes");
+  const logDir = join(tempBase, "logs");
+  mkdirSync(notesRoot, { recursive: true });
+  t.after(() => {
+    rmSync(tempBase, { recursive: true, force: true });
+  });
+
+  const savaletLogger = createSavaletLogger({
+    log_dir: logDir,
+    persist: true,
+    now: () => new Date("2026-11-22T09:00:00.000Z"),
+  });
+  savaletLogger.error("savaletd", "index_failed", "测试错误包含 sk-1234567890abcdef1234567890", {
+    api_key: "secret-key-should-be-redacted",
+    workspace_id: "ws_school",
+  });
+
+  const { base } = await startServer(t, {
+    notesRoot,
+    savalet_logger: savaletLogger,
+    knowledge_org_path: join(tempBase, "knowledge-org.json"),
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  // 公开访客禁止读取日志
+  const guestRes = await fetch(`${base}/api/admin/logs`);
+  assert.equal(guestRes.status, 403);
+
+  // 主人上报一条前端日志
+  const clientRes = await postJson(
+    base,
+    "/api/admin/logs/client",
+    { level: "warn", event: "folder_pick_fallback", message: "回退到手动路径输入" },
+    headers,
+  );
+  assert.equal(clientRes.status, 200);
+
+  // 按 level=error 与 source=savaletd 检索
+  const errRes = await fetch(`${base}/api/admin/logs?level=error&source=savaletd`, { headers });
+  assert.equal(errRes.status, 200);
+  const errBody = (await errRes.json()) as {
+    entries: Array<{ event: string; message: string; meta?: Record<string, unknown> }>;
+    total: number;
+    log_file: string | null;
+  };
+  assert.equal(errBody.total, 1);
+  assert.equal(errBody.entries[0]?.event, "index_failed");
+  assert.ok(!errBody.entries[0]!.message.includes("sk-1234567890abcdef1234567890"));
+  assert.equal(errBody.entries[0]?.meta?.api_key, "[REDACTED]");
+  assert.ok(errBody.log_file && existsSync(errBody.log_file));
+  const diskContent = readFileSync(errBody.log_file!, "utf8");
+  assert.ok(!diskContent.includes("secret-key-should-be-redacted"));
+  assert.ok(diskContent.includes("folder_pick_fallback"));
 });

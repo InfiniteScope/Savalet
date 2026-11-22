@@ -29,6 +29,7 @@ import {
   logoutSession,
   pickWorkspaceFolder,
   removePartitionRoot,
+  reportClientLog,
   reviewProfile,
   scanPartition,
   scanWorkspace,
@@ -60,6 +61,7 @@ import type {
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
+import { LogsPanel } from "./components/LogsPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection } from "./components/OwnerPanels.tsx";
 import {
@@ -81,7 +83,7 @@ import {
   SunIcon,
 } from "./components/icons.tsx";
 
-type DrawerTab = "knowledge" | "evidence" | "profile";
+type DrawerTab = "knowledge" | "evidence" | "profile" | "logs";
 type Notice = { text: string; tone: "info" | "error" } | null;
 
 /** 按 `call_id` 合并轨迹：流式事件先到，最终 answer.trace 作为权威补充。 */
@@ -139,6 +141,9 @@ function newMessageId(prefix: string): string {
 
 function describeError(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
+    if (error.detail) {
+      return `${fallback}：${error.detail}（HTTP ${error.status} · ${error.code}）`;
+    }
     if (error.status === 401 || error.status === 403) {
       return `${fallback}：需要主人身份或当前连接不在允许范围。`;
     }
@@ -752,10 +757,9 @@ export function App() {
         defaultMode: "new_partition",
       });
     } catch (error) {
-      setNotice({
-        text: describeError(error, "无法预览所选本机目录"),
-        tone: "error",
-      });
+      const msg = describeError(error, "无法预览所选本机目录");
+      setNotice({ text: msg, tone: "error" });
+      void reportClientLog({ level: "error", event: "quick_pick_failed", message: msg });
     } finally {
       setQuickPicking(false);
     }
@@ -773,13 +777,14 @@ export function App() {
             allow_owner_write: input.allow_owner_write,
           });
           await loadKnowledgeOrg();
+          void fetchHealth().then(setHealth).catch(() => undefined);
           setActivePartitionId(result.partition.id);
           setCatalogRefreshToken((token) => token + 1);
           setPendingImport(null);
           setDrawerTab("knowledge");
           setDrawerOpen(true);
           setNotice({
-            text: `已将「${input.name}」加入分区「${result.partition.name}」：增量入库 ${result.scanned_files} 个文件，统一目录画像正在后台更新。`,
+            text: `已将「${input.name}」加入分区「${result.partition.name}」：已扫描 ${result.scanned_files} 个文件（大目录其余文件会在后台持续索引），统一目录画像正在更新。`,
             tone: "info",
           });
         } else {
@@ -790,18 +795,26 @@ export function App() {
             allow_owner_write: input.allow_owner_write,
           });
           await loadKnowledgeOrg();
+          void fetchHealth().then(setHealth).catch(() => undefined);
           setActivePartitionId(result.partition.id);
           setCatalogRefreshToken((token) => token + 1);
           setPendingImport(null);
           setDrawerTab("knowledge");
           setDrawerOpen(true);
           setNotice({
-            text: `已创建顶级分区「${result.partition.name}」：已扫描入库 ${result.scanned_files} 个文件，目录画像正在后台编译。`,
+            text: `已创建顶级分区「${result.partition.name}」：已扫描 ${result.scanned_files} 个文件（大目录其余文件会在后台持续索引），目录画像正在后台编译。`,
             tone: "info",
           });
         }
       } catch (error) {
-        setWorkspaceConfirmError(describeError(error, "挂载本机目录失败"));
+        const msg = describeError(error, "挂载本机目录失败");
+        setWorkspaceConfirmError(msg);
+        void reportClientLog({
+          level: "error",
+          event: "directory_import_failed",
+          message: msg,
+          meta: { mode: input.mode, name: input.name },
+        });
       } finally {
         setWorkspaceConfirmBusy(false);
       }
@@ -1415,15 +1428,26 @@ export function App() {
               证据
             </button>
             {ownerView ? (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={drawerTab === "profile"}
-                className={drawerTab === "profile" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                onClick={() => setDrawerTab("profile")}
-              >
-                画像
-              </button>
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "profile"}
+                  className={drawerTab === "profile" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                  onClick={() => setDrawerTab("profile")}
+                >
+                  画像
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "logs"}
+                  className={drawerTab === "logs" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                  onClick={() => setDrawerTab("logs")}
+                >
+                  日志
+                </button>
+              </>
             ) : null}
           </div>
 
@@ -1436,9 +1460,18 @@ export function App() {
                 canManage={isOwner}
                 canManageLocal={canManageLocal}
                 activePartitionId={activePartitionId}
+                indexQueueDepth={health?.ipc?.index_queue_depth ?? 0}
                 refreshToken={catalogRefreshToken}
                 onSelectChatPartition={setActivePartitionId}
-                onRefresh={loadKnowledgeOrg}
+                onRefresh={async () => {
+                  await loadKnowledgeOrg();
+                  try {
+                    const nextHealth = await fetchHealth();
+                    setHealth(nextHealth);
+                  } catch {
+                    // 忽略健康检查短暂抖动。
+                  }
+                }}
                 onPickFolder={handlePickFolder}
                 onRequestImportDirectory={handleRequestImportDirectory}
                 onCreateGroup={handleCreateGroup}
@@ -1477,6 +1510,7 @@ export function App() {
                 exporting={exporting}
               />
             ) : null}
+            {drawerTab === "logs" && ownerView ? <LogsPanel canManage={isOwner} /> : null}
           </div>
         </aside>
 

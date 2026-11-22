@@ -10,10 +10,11 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import process from "node:process";
 import {
   createEmbeddingBridgeServer,
+  createSavaletLogger,
   findConfigPath,
   loadAppConfig,
   loadDotEnvFiles,
@@ -28,6 +29,19 @@ loadDotEnvFiles(cwd, process.env);
 const loaded = loadAppConfig({ cwd, env: process.env });
 const config = loaded.config;
 const configPath = loaded.source_path ?? findConfigPath({ cwd, env: process.env });
+const logDir =
+  typeof process.env.SAVALET_LOG_DIR === "string" && process.env.SAVALET_LOG_DIR.trim().length > 0
+    ? resolve(cwd, process.env.SAVALET_LOG_DIR.trim())
+    : join(resolve(cwd, config.storage.data_dir), "logs");
+const savaletLogger = createSavaletLogger({
+  log_dir: logDir,
+  persist: true,
+  mirror_console: false,
+});
+savaletLogger.info("launcher", "startup", "正在启动 Savalet 本机一体化服务", {
+  config_path: configPath ?? "(default)",
+  deployment_mode: config.deployment.mode,
+});
 
 // 本地版零配置：未显式配置主人 Token 时，在内存中生成一次性随机密钥，
 // 只注入当前进程与子进程环境，绝不写入磁盘或打印明文。
@@ -103,7 +117,10 @@ function startSavaletd() {
       const lines = stdoutBuffer.split(/\r?\n/);
       stdoutBuffer = lines.pop() ?? "";
       for (const line of lines) {
-        if (line.trim().length > 0) console.log(`[savaletd] ${line}`);
+        if (line.trim().length > 0) {
+          console.log(`[savaletd] ${line}`);
+          savaletLogger.info("savaletd", "stdout", line.trim());
+        }
         if (!settled && line.includes("savaletd listening on")) {
           settled = true;
           clearTimeout(timer);
@@ -112,9 +129,24 @@ function startSavaletd() {
       }
     });
 
+    let stderrBuffer = "";
     child.stderr.on("data", (chunk) => {
-      const text = chunk.toString("utf8").trim();
-      if (text.length > 0) console.error(`[savaletd] ${text}`);
+      stderrBuffer += chunk.toString("utf8");
+      const lines = stderrBuffer.split(/\r?\n/);
+      stderrBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.length === 0) continue;
+        console.error(`[savaletd] ${trimmed}`);
+        const isError = /(失败|异常|error|panic)/i.test(trimmed);
+        const isWarn = /(跳过|降级|warn|超时)/i.test(trimmed);
+        savaletLogger.record({
+          level: isError ? "error" : isWarn ? "warn" : "info",
+          source: "savaletd",
+          event: "daemon_log",
+          message: trimmed,
+        });
+      }
     });
 
     child.on("error", (err) => {
@@ -158,6 +190,7 @@ try {
   const started = await startServerFromConfig({
     cwd,
     env: process.env,
+    savalet_logger: savaletLogger,
     ...(configPath ? { config_path: configPath } : {}),
   });
   appServer = started.server;
@@ -166,6 +199,7 @@ try {
   const ownerConfigured = Boolean(readOwnerToken(config, process.env));
   console.log(`[3/3] Web 控制台与 API 网关已启动：${appServer.url}`);
   console.log(`      配置文件：${started.source_path ?? "(默认)"}`);
+  console.log(`      日志文件：${started.log_file ?? "(内存模式)"}`);
   console.log(`      运行模式：${config.deployment.mode}（本机回环自动鉴权）`);
   console.log(`      LLM：${llmConfigured ? `${config.llm.fast_model} / ${config.llm.main_model}` : "未配置 API Key（将降级返回）"}`);
   console.log(

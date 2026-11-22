@@ -1,30 +1,32 @@
 import { spawn } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { homedir, platform } from "node:os";
+import { homedir, platform, tmpdir } from "node:os";
 import { basename, dirname, join, parse as parsePath, resolve } from "node:path";
-import type {
-  Answer,
-  AuthMethod,
-  AuthSessionState,
-  Evidence,
-  FileRecord,
-  IndexState,
-  PolicyDecision,
-  PolicyReasonCode,
-  RequestContext,
-  SavaletdClient,
-  UserProfileCategory,
+import {
+  IpcClientError,
+  type Answer,
+  type AuthMethod,
+  type AuthSessionState,
+  type Evidence,
+  type FileRecord,
+  type IndexState,
+  type PolicyDecision,
+  type PolicyReasonCode,
+  type RequestContext,
+  type SavaletdClient,
+  type UserProfileCategory,
 } from "@savalet/contracts";
 import {
   POLICY_VERSION,
@@ -85,6 +87,12 @@ import {
   type PluginRuntime,
 } from "./runtime.ts";
 import { KnowledgeOrgError, createKnowledgeOrgStore } from "./knowledge-org.ts";
+import {
+  createSavaletLogger,
+  type LogLevel,
+  type LogSource,
+  type SavaletLogger,
+} from "./logger.ts";
 
 /**
  * 统一 HTTP + SSE 网关。
@@ -220,6 +228,7 @@ function runProcess(
   command: string,
   args: readonly string[],
   timeoutMs: number,
+  extraEnv?: Record<string, string | undefined>,
 ): Promise<{ code: number | null; stdout: string; stderr: string; missing: boolean; timedOut: boolean }> {
   return new Promise((resolvePromise) => {
     let settled = false;
@@ -229,6 +238,7 @@ function runProcess(
     const child = spawn(command, [...args], {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
     });
     const finish = (code: number | null, missing = false): void => {
       if (settled) return;
@@ -260,11 +270,15 @@ function runProcess(
 
 async function pickFolderNatively(
   env: Record<string, string | undefined> = process.env,
+  savaletLogger?: SavaletLogger,
 ): Promise<FolderPickResult> {
   const currentPlatform = platform();
   if (currentPlatform === "win32") {
+    // 通过临时 UTF-8 文件传回路径，彻底规避 Windows PowerShell 5.1 的 GBK 控制台编码与重定向句柄异常；
+    // 同时移除 .NET Framework 4.8 不存在的 UseDescriptionForTitle 属性，避免静默报错。
+    const outFile = join(tmpdir(), `savalet-folder-pick-${randomUUID()}.txt`);
     const script = [
-      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
+      "$ErrorActionPreference = 'Stop';",
       "Add-Type -AssemblyName System.Windows.Forms;",
       "$owner = New-Object System.Windows.Forms.Form;",
       "$owner.TopMost = $true;",
@@ -275,31 +289,64 @@ async function pickFolderNatively(
       "$owner.Show(); $owner.Activate();",
       "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;",
       "$dialog.Description = '选择要让 Savalet 阅读的本机目录';",
-      "$dialog.UseDescriptionForTitle = $true;",
       "$dialog.ShowNewFolderButton = $false;",
       "try {",
       "  if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {",
-      "    [Console]::Out.Write($dialog.SelectedPath)",
+      "    [System.IO.File]::WriteAllText($env:SAVALET_PICK_OUT, $dialog.SelectedPath, [System.Text.Encoding]::UTF8);",
       "  }",
       "} finally { $owner.Close(); $owner.Dispose(); }",
     ].join(" ");
-    const result = await runProcess(
-      "powershell",
-      ["-NoProfile", "-STA", "-Command", script],
-      FOLDER_PICK_TIMEOUT_MS,
-    );
-    if (result.missing) {
-      return {
-        cancelled: false,
-        unavailable: true,
-        message: "当前环境无法启动 Windows 文件夹选择框",
-      };
+    try {
+      const result = await runProcess(
+        "powershell",
+        ["-NoProfile", "-STA", "-Command", script],
+        FOLDER_PICK_TIMEOUT_MS,
+        { SAVALET_PICK_OUT: outFile },
+      );
+      if (result.missing) {
+        savaletLogger?.warn("server", "folder_pick_unavailable", "未找到 powershell，无法打开系统目录选择框");
+        return {
+          cancelled: false,
+          unavailable: true,
+          message: "当前环境无法启动 Windows 文件夹选择框",
+        };
+      }
+      if (result.timedOut) {
+        savaletLogger?.warn("server", "folder_pick_timeout", "系统文件夹选择框等待超时");
+        return { cancelled: false, unavailable: true, message: "文件夹选择超时" };
+      }
+      let selected = "";
+      if (existsSync(outFile)) {
+        selected = readFileSync(outFile, "utf8").replace(/^\uFEFF/, "").trim();
+      } else if (result.stdout.trim().length > 0) {
+        selected = result.stdout.trim();
+      }
+      if (selected.length > 0) {
+        savaletLogger?.info("server", "folder_picked", "已通过系统对话框选择本机目录", {
+          selected_name: basename(selected),
+        });
+        return { cancelled: false, path: selected };
+      }
+      if ((result.code !== null && result.code !== 0) || result.stderr.trim().length > 0) {
+        savaletLogger?.error("server", "folder_pick_failed", "Windows 文件夹选择框执行异常", {
+          exit_code: result.code,
+          stderr: result.stderr.trim().slice(0, 400),
+        });
+        return {
+          cancelled: false,
+          unavailable: true,
+          message: "系统文件夹选择框启动异常，请查看「日志」或改用手动粘贴路径",
+        };
+      }
+      savaletLogger?.info("server", "folder_pick_cancelled", "用户取消了系统文件夹选择框");
+      return { cancelled: true };
+    } finally {
+      try {
+        rmSync(outFile, { force: true });
+      } catch {
+        // 忽略临时文件清理失败。
+      }
     }
-    if (result.timedOut) {
-      return { cancelled: false, unavailable: true, message: "文件夹选择超时" };
-    }
-    const selected = result.stdout.trim();
-    return selected.length > 0 ? { cancelled: false, path: selected } : { cancelled: true };
   }
 
   if (currentPlatform === "darwin") {
@@ -547,6 +594,8 @@ export interface SavaletServerOptions {
   knowledge_org_path?: string;
   /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
   folder_picker?: () => Promise<FolderPickResult>;
+  /** 结构化日志实例（支持内存查询与按天 JSONL 落盘）。 */
+  savalet_logger?: SavaletLogger;
   now?: () => number;
   logger?: (event: Readonly<Record<string, unknown>>) => void;
 }
@@ -556,6 +605,7 @@ export interface SavaletServer {
   config: SavaletAppConfig;
   runtime: PluginRuntime;
   rate_limiter: SlidingWindowRateLimiter;
+  savalet_logger: SavaletLogger;
   listen(port?: number, host?: string): Promise<AddressInfo>;
   close(): Promise<void>;
   readonly url: string | null;
@@ -755,7 +805,41 @@ export async function createSavaletServer(
     now: clock,
   });
   knowledgeOrg.syncWithWorkspaces(config.workspaces);
-  const folderPicker = options.folder_picker ?? (() => pickFolderNatively(env));
+  const savaletLogger =
+    options.savalet_logger ??
+    createSavaletLogger({
+      persist: false,
+      now: clock,
+    });
+  const folderPicker =
+    options.folder_picker ?? (() => pickFolderNatively(env, savaletLogger));
+
+  function emitLog(
+    level: LogLevel,
+    event: string,
+    message: string,
+    meta?: Record<string, unknown>,
+    source: LogSource = "server",
+  ): void {
+    savaletLogger.record({ level, source, event, message, meta });
+    logEvent(options.logger, { event, level, source, message, ...(meta ?? {}) });
+  }
+
+  function describeIpcError(error: unknown, fallback: string): { code: string; message: string } {
+    if (error instanceof IpcClientError) {
+      return {
+        code: error.code,
+        message: redactText(error.message || fallback),
+      };
+    }
+    if (error instanceof Error && error.message.trim().length > 0) {
+      return {
+        code: "IPC_ERROR",
+        message: redactText(error.message),
+      };
+    }
+    return { code: "IPC_ERROR", message: fallback };
+  }
   const services: AppServices = {
     ...(await createDefaultAppServices(config, options.ipc, llm, cwd, env)),
     ...(options.services ?? {}),
@@ -890,12 +974,23 @@ export async function createSavaletServer(
   }
 
   async function handleHealth(res: ServerResponse): Promise<void> {
-    let ipcStatus: { ok: boolean; version?: string } = { ok: false };
+    let ipcStatus: {
+      ok: boolean;
+      version?: string;
+      workspaces_ready?: number;
+      index_queue_depth?: number;
+    } = { ok: false };
     try {
       const health = await options.ipc.health();
       ipcStatus = {
         ok: true,
         ...(typeof health?.version === "string" ? { version: health.version } : {}),
+        ...(typeof health?.workspaces_ready === "number"
+          ? { workspaces_ready: health.workspaces_ready }
+          : {}),
+        ...(typeof health?.index_queue_depth === "number"
+          ? { index_queue_depth: health.index_queue_depth }
+          : {}),
       };
     } catch {
       ipcStatus = { ok: false };
@@ -1420,8 +1515,16 @@ export async function createSavaletServer(
           default_depth: "deep-index",
           allow_owner_write: workspace.allow_owner_write,
         });
-      } catch {
-        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+      } catch (error) {
+        const detail = describeIpcError(error, "数据面注册工作区失败");
+        emitLog("error", "workspace_register_failed", detail.message, {
+          workspace_id: workspace.id,
+          ipc_code: detail.code,
+        });
+        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED", {
+          ipc_code: detail.code,
+          message: detail.message,
+        });
         return;
       }
       config.workspaces = [...config.workspaces, workspace];
@@ -1639,6 +1742,69 @@ export async function createSavaletServer(
       sendFailure(resObj, 500, "INTERNAL_ERROR");
     }
 
+    if (path === "/api/admin/logs") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const levelRaw = (url.searchParams.get("level") ?? "").trim();
+      const sourceRaw = (url.searchParams.get("source") ?? "").trim();
+      const q = (url.searchParams.get("q") ?? "").trim().slice(0, 200);
+      const limitRaw = Number(url.searchParams.get("limit") ?? "120");
+      const level =
+        levelRaw === "debug" || levelRaw === "info" || levelRaw === "warn" || levelRaw === "error"
+          ? levelRaw
+          : undefined;
+      const source =
+        sourceRaw === "server" ||
+        sourceRaw === "savaletd" ||
+        sourceRaw === "embed-bridge" ||
+        sourceRaw === "launcher" ||
+        sourceRaw === "webui"
+          ? sourceRaw
+          : undefined;
+      const result = savaletLogger.query({
+        ...(level ? { level } : {}),
+        ...(source ? { source } : {}),
+        ...(q ? { q } : {}),
+        limit: Number.isFinite(limitRaw) ? limitRaw : 120,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (path === "/api/admin/logs/client") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, 16 * 1024);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const levelRaw = typeof body.value.level === "string" ? body.value.level : "warn";
+      const level: LogLevel =
+        levelRaw === "debug" || levelRaw === "info" || levelRaw === "warn" || levelRaw === "error"
+          ? levelRaw
+          : "warn";
+      const event =
+        typeof body.value.event === "string" && body.value.event.trim().length > 0
+          ? body.value.event.trim().slice(0, 80)
+          : "webui_event";
+      const message =
+        typeof body.value.message === "string" && body.value.message.trim().length > 0
+          ? body.value.message.trim().slice(0, 800)
+          : event;
+      const meta =
+        body.value.meta && typeof body.value.meta === "object" && !Array.isArray(body.value.meta)
+          ? (body.value.meta as Record<string, unknown>)
+          : undefined;
+      const entry = savaletLogger.record({
+        level,
+        source: "webui",
+        event,
+        message,
+        meta,
+      });
+      sendJson(res, 200, { entry });
+      return;
+    }
+
     if (path === "/api/admin/knowledge") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       sendJson(res, 200, await knowledgeOrgPayload(req));
@@ -1792,8 +1958,16 @@ export async function createSavaletServer(
           default_depth: "deep-index",
           allow_owner_write: workspace.allow_owner_write,
         });
-      } catch {
-        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+      } catch (error) {
+        const detail = describeIpcError(error, "数据面注册工作区失败");
+        emitLog("error", "workspace_register_failed", detail.message, {
+          workspace_id: workspace.id,
+          ipc_code: detail.code,
+        });
+        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED", {
+          ipc_code: detail.code,
+          message: detail.message,
+        });
         return;
       }
       config.workspaces = [...config.workspaces, workspace];
@@ -1922,8 +2096,16 @@ export async function createSavaletServer(
           default_depth: "deep-index",
           allow_owner_write: workspace.allow_owner_write,
         });
-      } catch {
-        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+      } catch (error) {
+        const detail = describeIpcError(error, "数据面注册工作区失败");
+        emitLog("error", "workspace_register_failed", detail.message, {
+          workspace_id: workspace.id,
+          ipc_code: detail.code,
+        });
+        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED", {
+          ipc_code: detail.code,
+          message: detail.message,
+        });
         return;
       }
       config.workspaces = [...config.workspaces, workspace];
@@ -2682,8 +2864,38 @@ export async function createSavaletServer(
   }
 
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const startedAt = now();
+    const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
+    if (path.startsWith("/api/") && path !== "/api/admin/logs") {
+      res.once("finish", () => {
+        const status = res.statusCode;
+        const durationMs = Math.max(0, now() - startedAt);
+        if (status >= 500) {
+          emitLog("error", "http_error", `${method} ${path} -> ${status}`, {
+            method,
+            path,
+            status,
+            duration_ms: durationMs,
+          });
+        } else if (status >= 400) {
+          emitLog("warn", "http_client_error", `${method} ${path} -> ${status}`, {
+            method,
+            path,
+            status,
+            duration_ms: durationMs,
+          });
+        } else if (method !== "GET" && method !== "HEAD") {
+          emitLog("info", "http_mutation", `${method} ${path} -> ${status}`, {
+            method,
+            path,
+            status,
+            duration_ms: durationMs,
+          });
+        }
+      });
+    }
     if (!path.startsWith("/")) {
       sendFailure(res, 404, "NOT_FOUND");
       return;
@@ -2762,7 +2974,13 @@ export async function createSavaletServer(
   }
 
   const server = createServer((req, res) => {
-    route(req, res).catch(() => {
+    route(req, res).catch((error) => {
+      emitLog(
+        "error",
+        "unhandled_route_error",
+        error instanceof Error ? error.message : "未捕获的路由异常",
+        { path: req.url ?? "/" },
+      );
       if (!res.headersSent) {
         sendFailure(res, 500, "INTERNAL_ERROR");
       } else if (!res.writableEnded) {
@@ -2778,6 +2996,7 @@ export async function createSavaletServer(
     config,
     runtime,
     rate_limiter: rateLimiter,
+    savalet_logger: savaletLogger,
     get url() {
       return serverUrl;
     },
@@ -2800,10 +3019,11 @@ export async function createSavaletServer(
         throw new Error("HTTP 服务未返回有效监听地址");
       }
       serverUrl = `http://${address.address.includes(":") ? `[${address.address}]` : address.address}:${address.port}`;
-      logEvent(options.logger, {
-        event: "server_listening",
+      emitLog("info", "server_listening", `HTTP 服务已监听 ${serverUrl}`, {
         url: serverUrl,
+        deployment_mode: deployment.mode,
         local_admin: config.local_admin.enabled,
+        workspaces_count: config.workspaces.length,
         plugins: runtime.plugin_host.list().map((plugin) => ({
           id: plugin.id,
           enabled: plugin.enabled,

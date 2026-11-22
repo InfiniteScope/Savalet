@@ -22,6 +22,10 @@ import type {
   KnowledgeGroup,
   KnowledgeOrgPayload,
   KnowledgePartitionInfo,
+  LogEntry,
+  LogLevel,
+  LogQueryResult,
+  LogSource,
   PartitionRootInfo,
   PendingApproval,
   ProfileEntry,
@@ -35,12 +39,14 @@ import type {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly detail: string;
 
-  constructor(status: number, code: string) {
-    super(`${status} ${code}`);
+  constructor(status: number, code: string, detail = "") {
+    super(detail ? `${status} ${code}: ${detail}` : `${status} ${code}`);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -57,19 +63,27 @@ async function rawRequest(path: string, init: RequestInit = {}): Promise<Respons
   return fetch(path, { ...init, headers, credentials: "same-origin" });
 }
 
-async function errorCode(response: Response): Promise<string> {
+async function errorInfo(response: Response): Promise<{ code: string; detail: string }> {
   try {
-    const payload = (await response.json()) as { error?: unknown };
-    if (typeof payload.error === "string" && payload.error.length > 0) return payload.error;
+    const payload = (await response.json()) as { error?: unknown; message?: unknown };
+    const code =
+      typeof payload.error === "string" && payload.error.length > 0
+        ? payload.error
+        : `HTTP_${response.status}`;
+    const detail = typeof payload.message === "string" ? payload.message.trim() : "";
+    return { code, detail };
   } catch {
     /* 非 JSON 错误响应。 */
   }
-  return `HTTP_${response.status}`;
+  return { code: `HTTP_${response.status}`, detail: "" };
 }
 
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await rawRequest(path, init);
-  if (!response.ok) throw new ApiError(response.status, await errorCode(response));
+  if (!response.ok) {
+    const info = await errorInfo(response);
+    throw new ApiError(response.status, info.code, info.detail);
+  }
   return (await response.json()) as T;
 }
 
@@ -409,6 +423,45 @@ export async function scanPartition(
   };
 }
 
+// ---------- 诊断日志查询与前端上报 API ----------
+
+export interface AdminLogQuery {
+  level?: LogLevel | "";
+  source?: LogSource | "";
+  q?: string;
+  limit?: number;
+}
+
+export async function fetchAdminLogs(query: AdminLogQuery = {}): Promise<LogQueryResult> {
+  const params = new URLSearchParams();
+  if (query.level) params.set("level", query.level);
+  if (query.source) params.set("source", query.source);
+  if (query.q && query.q.trim().length > 0) params.set("q", query.q.trim());
+  params.set("limit", String(query.limit ?? 150));
+  const payload = await requestJson<Record<string, unknown>>(`/api/admin/logs?${params.toString()}`);
+  return {
+    entries: Array.isArray(payload.entries) ? (payload.entries as LogEntry[]) : [],
+    total: numberOf(payload.total) ?? 0,
+    log_file: typeof payload.log_file === "string" ? payload.log_file : null,
+  };
+}
+
+export async function reportClientLog(input: {
+  level?: LogLevel;
+  event: string;
+  message: string;
+  meta?: Record<string, unknown>;
+}): Promise<void> {
+  try {
+    await requestJson<Record<string, unknown>>("/api/admin/logs/client", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  } catch {
+    // 前端上报失败绝不影响交互流程。
+  }
+}
+
 export interface CatalogQuery {
   workspace_id?: string;
   partition_id?: string;
@@ -730,7 +783,10 @@ export async function streamChat(
     body: JSON.stringify(body),
     signal,
   });
-  if (!response.ok) throw new ApiError(response.status, await errorCode(response));
+  if (!response.ok) {
+    const info = await errorInfo(response);
+    throw new ApiError(response.status, info.code, info.detail);
+  }
   if (!response.body) throw new ApiError(502, "STREAM_UNAVAILABLE");
 
   const reader = response.body.getReader();

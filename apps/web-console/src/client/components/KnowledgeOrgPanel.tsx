@@ -26,6 +26,7 @@ export interface KnowledgeOrgPanelProps {
   canManage: boolean;
   canManageLocal: boolean;
   activePartitionId: string;
+  indexQueueDepth?: number;
   refreshToken: number;
   onSelectChatPartition: (partitionId: string) => void;
   onRefresh: () => Promise<void>;
@@ -57,6 +58,7 @@ export function KnowledgeOrgPanel({
   canManage,
   canManageLocal,
   activePartitionId,
+  indexQueueDepth = 0,
   refreshToken,
   onSelectChatPartition,
   onRefresh,
@@ -608,6 +610,22 @@ export function KnowledgeOrgPanel({
         ) : null}
       </div>
 
+      {indexQueueDepth > 0 ? (
+        <div className="korg-queue-banner" role="status">
+          <span>
+            后台正在索引大目录，当前仍有 <strong>{indexQueueDepth}</strong> 个文件待索引…
+          </span>
+          <button
+            type="button"
+            className="ghost-btn korg-mini-btn"
+            disabled={loading}
+            onClick={() => void onRefresh()}
+          >
+            刷新进度
+          </button>
+        </div>
+      ) : null}
+
       {canManageLocal ? (
         <div className="korg-toolbar">
           <button
@@ -748,6 +766,15 @@ export function KnowledgeOrgPanel({
                   </button>
                   {canManageLocal ? (
                     <div className="korg-btn-row">
+                      <button
+                        type="button"
+                        className="ghost-btn korg-mini-btn"
+                        disabled={busyKey !== null}
+                        title={`选择本机目录并直接新建分区归入「${group.name}」分组`}
+                        onClick={() => void handlePickForMode("new_partition", null, group.id)}
+                      >
+                        + 加目录
+                      </button>
                       <button
                         type="button"
                         className="ghost-btn korg-mini-btn"

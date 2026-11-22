@@ -115,19 +115,47 @@ export {
   type UpdatePartitionInput,
 } from "./knowledge-org.ts";
 
+export {
+  createSavaletLogger,
+  type LogEntry,
+  type LogLevel,
+  type LogQuery,
+  type LogQueryResult,
+  type LogRecordInput,
+  type LogSource,
+  type SavaletLogger,
+  type SavaletLoggerOptions,
+} from "./logger.ts";
+
+import { join, resolve } from "node:path";
 import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
+import { createSavaletLogger, type SavaletLogger } from "./logger.ts";
 import { createIpcClient, type AppServices } from "./runtime.ts";
 import { createSavaletServer, type SavaletServer } from "./server.ts";
 
 export interface StartServerOptions extends LoadAppConfigOptions {
   services?: AppServices;
+  savalet_logger?: SavaletLogger;
 }
 
 /** CLI `serve` 与生产入口共用的启动函数。 */
 export async function startServerFromConfig(
   options: StartServerOptions = {},
-): Promise<{ server: SavaletServer; source_path: string | null }> {
+): Promise<{ server: SavaletServer; source_path: string | null; log_file: string | null }> {
   const loaded = loadAppConfig(options);
+  const cwd = options.cwd ?? process.cwd();
+  const env = options.env ?? process.env;
+  const logDir =
+    typeof env.SAVALET_LOG_DIR === "string" && env.SAVALET_LOG_DIR.trim().length > 0
+      ? resolve(cwd, env.SAVALET_LOG_DIR.trim())
+      : join(resolve(cwd, loaded.config.storage.data_dir), "logs");
+  const savaletLogger =
+    options.savalet_logger ??
+    createSavaletLogger({
+      log_dir: logDir,
+      persist: true,
+      mirror_console: true,
+    });
   const ipc = createIpcClient(loaded.config);
   const server = await createSavaletServer({
     config: loaded.config,
@@ -135,8 +163,13 @@ export async function startServerFromConfig(
     ...(options.env ? { env: options.env } : {}),
     ...(options.cwd ? { cwd: options.cwd } : {}),
     ...(options.services ? { services: options.services } : {}),
+    savalet_logger: savaletLogger,
     config_path: loaded.source_path,
   });
   await server.listen();
-  return { server, source_path: loaded.source_path };
+  return {
+    server,
+    source_path: loaded.source_path,
+    log_file: savaletLogger.currentLogFile(),
+  };
 }
