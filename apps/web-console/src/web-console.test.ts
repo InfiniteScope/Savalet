@@ -126,6 +126,9 @@ test("all network calls are centralized with same-origin credentials", () => {
     "/api/admin/workspaces",
     "/api/admin/workspaces/inspect",
     "/api/admin/workspaces/pick-folder",
+    "/api/admin/knowledge",
+    "/api/admin/groups",
+    "/api/admin/partitions",
     "/api/admin/scan",
     "/api/admin/catalog",
     "/api/admin/document",
@@ -214,10 +217,18 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(ownerPanels, /选择本机文件夹/);
   assert.match(ownerPanels, /预览并确认添加/);
   assert.match(dialogs, /确认让 Savalet 开始阅读此目录/);
+  assert.match(dialogs, /作为新的顶级分区根目录/);
+  assert.match(dialogs, /添加到已有分区/);
   assert.match(ownerPanels, /手动新增偏好/);
   assert.match(app, /TraceTimeline/);
-  assert.match(app, /CatalogPanel/);
+  assert.match(app, /KnowledgeOrgPanel/);
   assert.match(app, /知识库/);
+
+  const korg = clientSource("components/KnowledgeOrgPanel.tsx");
+  assert.match(korg, /CatalogPanel/);
+  assert.match(korg, /向此分区添加目录/);
+  assert.match(korg, /新建分组/);
+  assert.match(korg, /未分组分区/);
 });
 
 test("safe markdown parser renders citations without trusting raw HTML", () => {

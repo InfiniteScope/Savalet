@@ -210,3 +210,42 @@ export interface WorkspaceInspectPayload {
   top_entries: string[];
   will_actions: string[];
 }
+
+export interface KnowledgeGroup {
+  id: string;
+  name: string;
+  description?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PartitionRootInfo {
+  workspace_id: string;
+  name: string;
+  path: string;
+  allow_owner_write: boolean;
+  added_at: string;
+  file_count: number;
+  indexed_count: number;
+}
+
+export interface KnowledgePartitionInfo {
+  id: string;
+  name: string;
+  description?: string;
+  scope: string;
+  group_id: string | null;
+  protected?: boolean;
+  file_count: number;
+  indexed_count: number;
+  roots: PartitionRootInfo[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeOrgPayload {
+  deployment_mode: DeploymentMode;
+  can_manage_local: boolean;
+  groups: KnowledgeGroup[];
+  partitions: KnowledgePartitionInfo[];
+}

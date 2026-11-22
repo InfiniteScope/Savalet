@@ -58,6 +58,8 @@ export async function resolveCorpusProfile(
       typeof ctx.location?.workspace_id === "string" ? ctx.location.workspace_id : "";
     let scope = resolveWorkspaceScope(ctx) ?? visibleScopes[0] ?? "";
 
+    const isPartitionWorkspaceId = workspaceId.startsWith("pt_") || workspaceId === "*";
+
     // 以编目中工作区文件的真实 visibility 为准（避免 ws_blog_public 被误猜成 ws:blog_public，
     // 以及避免动态注册工作区 ws_<slug>_<hash4> 与 ws:<slug> 名称不完全一致时查出 0 文件）。
     try {
@@ -66,7 +68,10 @@ export async function resolveCorpusProfile(
         {
           tool_name: "ipc.listCatalog",
           label: "列出知识库清单",
-          summary: workspaceId.length > 0 ? `工作区：${workspaceId}` : `作用域：${scope}`,
+          summary:
+            workspaceId.length > 0 && !isPartitionWorkspaceId
+              ? `工作区：${workspaceId}`
+              : `作用域：${scope}`,
           result_summary: (value) =>
             `共 ${typeof value.total === "number" ? value.total : 0} 个文件`,
           preview: (value) =>
@@ -78,21 +83,33 @@ export async function resolveCorpusProfile(
         () =>
           deps.ipc.listCatalog({
             visible_scopes: visibleScopes,
-            ...(workspaceId.length > 0 ? { workspace_id: workspaceId } : {}),
-            limit: 1,
+            ...(workspaceId.length > 0 && !isPartitionWorkspaceId
+              ? { workspace_id: workspaceId }
+              : {}),
+            limit: workspaceId.length === 0 || isPartitionWorkspaceId ? 100 : 1,
             offset: 0,
           }),
       );
-      const firstFile = listed.files?.[0];
+      const files = Array.isArray(listed.files) ? listed.files : [];
+      const firstFile = files[0];
       if (firstFile) {
-        if (workspaceId.length === 0 && typeof firstFile.workspace_id === "string") {
-          workspaceId = firstFile.workspace_id;
-        }
         if (
           typeof firstFile.visibility === "string" &&
           visibleScopes.includes(firstFile.visibility)
         ) {
           scope = firstFile.visibility;
+        }
+        if (workspaceId.length === 0) {
+          const sameScopeWorkspaces = new Set(
+            files
+              .filter((file) => file.visibility === scope && typeof file.workspace_id === "string")
+              .map((file) => file.workspace_id),
+          );
+          if (sameScopeWorkspaces.size > 1) {
+            workspaceId = `pt_${scope.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+          } else if (typeof firstFile.workspace_id === "string") {
+            workspaceId = firstFile.workspace_id;
+          }
         }
       }
     } catch {
@@ -100,6 +117,8 @@ export async function resolveCorpusProfile(
     }
 
     if (workspaceId.length === 0 || scope.length === 0) return null;
+    // 若用户未限定单个根目录，或该作用域可能包含同分区多个本机根目录，
+    // 只要 workspaceId 是 pt_* 分区标识就按整个分区作用域编译，否则按工作区编译。
     return await traceStep(
       deps,
       {

@@ -2162,3 +2162,363 @@ button {
     max-width: 110px;
   }
 }
+
+/* ---------- 知识库分区与分组（原型交互） ---------- */
+
+.modal-card-wide {
+  max-width: 580px;
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.mono-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.import-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.import-mode-group {
+  border: 0;
+  margin: 0 0 4px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.import-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-soft);
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.import-mode-card input[type="radio"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.import-mode-card span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.import-mode-card strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.import-mode-card small {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.import-mode-card-active {
+  border-color: var(--jade);
+  background: var(--jade-soft);
+}
+
+.import-mode-card-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.korg-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.korg-scope-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--jade-soft);
+  border: 1px solid color-mix(in srgb, var(--jade) 26%, var(--line));
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.korg-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.korg-inline-box {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.korg-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.korg-inline-form .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.korg-group-section {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.korg-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.korg-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.korg-empty-group {
+  margin: 0;
+  padding: 4px 2px;
+}
+
+.korg-pt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.korg-pt-card {
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.korg-pt-card-active {
+  border-color: var(--jade);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--jade) 30%, transparent);
+}
+
+.korg-pt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.korg-pt-title-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.korg-pt-title-btn:hover {
+  color: var(--jade);
+  text-decoration: underline;
+}
+
+.korg-pt-meta {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.korg-pt-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
+
+.korg-group-select {
+  width: auto;
+  max-width: 150px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.korg-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.korg-mini-btn {
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+.korg-detail-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.korg-detail-head {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.korg-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.korg-detail-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.korg-meta-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.korg-group-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.korg-small-label {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.korg-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.korg-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.korg-manual-toggle {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.korg-root-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.korg-root-card {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.korg-root-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.korg-root-name {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.korg-root-path {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.korg-root-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 3px;
+}
+
+.korg-danger-zone {
+  padding-top: 4px;
+}
+
+.korg-confirm-bar {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--danger, #b83b3b) 40%, var(--line));
+  background: var(--surface-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

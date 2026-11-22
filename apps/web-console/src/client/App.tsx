@@ -11,22 +11,30 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
   ApiError,
+  addPartitionRoot,
   addProfileEntry,
-  addWorkspace,
   bootstrapAuth,
   confirmNote,
+  createKnowledgeGroup,
+  createKnowledgePartition,
+  deleteKnowledgeGroup,
+  deleteKnowledgePartition,
   exportProfile,
   fetchHealth,
+  fetchKnowledgeOrg,
   fetchProfile,
   fetchWorkspaces,
   inspectWorkspace,
   loginWithToken,
   logoutSession,
   pickWorkspaceFolder,
-  removeWorkspace,
+  removePartitionRoot,
   reviewProfile,
+  scanPartition,
   scanWorkspace,
   streamChat,
+  updateKnowledgeGroup,
+  updateKnowledgePartition,
 } from "./lib/api.ts";
 import type { ChatRequestBody } from "./lib/api.ts";
 import { applyTheme, resolveInitialTheme } from "./lib/theme.ts";
@@ -39,6 +47,8 @@ import type {
   ChatMessage,
   EvidenceSummary,
   HealthPayload,
+  KnowledgeGroup,
+  KnowledgePartitionInfo,
   ManualProfileInput,
   PendingApproval,
   ProfileEntry,
@@ -49,10 +59,16 @@ import type {
 } from "./lib/types.ts";
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
-import { CatalogPanel } from "./components/CatalogPanel.tsx";
+import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
-import { ProfileSection, WorkspaceSection } from "./components/OwnerPanels.tsx";
-import { ApprovalDialog, LoginDialog, WorkspaceConfirmDialog } from "./components/Dialogs.tsx";
+import { ProfileSection } from "./components/OwnerPanels.tsx";
+import {
+  ApprovalDialog,
+  LoginDialog,
+  WorkspaceConfirmDialog,
+  type DirectoryImportConfirmInput,
+  type DirectoryImportMode,
+} from "./components/Dialogs.tsx";
 import {
   BookIcon,
   CloseIcon,
@@ -65,7 +81,7 @@ import {
   SunIcon,
 } from "./components/icons.tsx";
 
-type DrawerTab = "evidence" | "catalog" | "workspace" | "profile";
+type DrawerTab = "knowledge" | "evidence" | "profile";
 type Notice = { text: string; tone: "info" | "error" } | null;
 
 /** 按 `call_id` 合并轨迹：流式事件先到，最终 answer.trace 作为权威补充。 */
@@ -179,11 +195,13 @@ export function App() {
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
   const [hoveredEvidenceId, setHoveredEvidenceId] = useState<string | null>(null);
 
-  // ---------- 主人面板 ----------
+  // ---------- 主人面板（分区与分组 + 画像） ----------
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
-  const [workspaceId, setWorkspaceId] = useState("");
-  const [scanning, setScanning] = useState(false);
-  const [scanStatus, setScanStatus] = useState("");
+  const [knowledgeGroups, setKnowledgeGroups] = useState<KnowledgeGroup[]>([]);
+  const [knowledgePartitions, setKnowledgePartitions] = useState<KnowledgePartitionInfo[]>([]);
+  const [knowledgeLoading, setKnowledgeLoading] = useState(false);
+  const [canManageLocal, setCanManageLocal] = useState(false);
+  const [activePartitionId, setActivePartitionId] = useState("");
   const [catalogRefreshToken, setCatalogRefreshToken] = useState(0);
   const [profileEntries, setProfileEntries] = useState<ProfileEntry[]>([]);
   const [profileLoading, setProfileLoading] = useState(false);
@@ -200,10 +218,13 @@ export function App() {
 
   const isOwner =
     Boolean(session?.authenticated && session.role === "owner") || (authMode === "legacy" && legacyOwner);
-  const [pendingWorkspace, setPendingWorkspace] = useState<{
+  const [pendingImport, setPendingImport] = useState<{
     inspection: WorkspaceInspectPayload;
     initialName: string;
     initialAllowWrite: boolean;
+    defaultMode: DirectoryImportMode;
+    defaultPartitionId: string | null;
+    defaultGroupId: string | null;
   } | null>(null);
   const [workspaceConfirmBusy, setWorkspaceConfirmBusy] = useState(false);
   const [workspaceConfirmError, setWorkspaceConfirmError] = useState("");
@@ -221,9 +242,11 @@ export function App() {
     if (result.session?.authenticated && result.session.role === "owner") {
       setLegacyOwner(false);
       setView("owner");
+      setDrawerTab("knowledge");
     } else if (result.mode === "legacy" && readLegacyToken().length > 0) {
       setLegacyOwner(true);
       setView("owner");
+      setDrawerTab("knowledge");
     }
     setAuthReady(true);
   }, []);
@@ -262,18 +285,44 @@ export function App() {
     });
   }, []);
 
-  const loadWorkspaces = useCallback(async (): Promise<void> => {
+  const loadKnowledgeOrg = useCallback(async (): Promise<void> => {
     if (!isOwner) return;
+    setKnowledgeLoading(true);
     try {
-      const list = await fetchWorkspaces();
-      setWorkspaces(list);
+      const [org, wsList] = await Promise.all([
+        fetchKnowledgeOrg(),
+        fetchWorkspaces().catch(() => [] as WorkspaceInfo[]),
+      ]);
+      setKnowledgeGroups(org.groups);
+      setKnowledgePartitions(org.partitions);
+      setCanManageLocal(org.can_manage_local);
+      if (wsList.length > 0) {
+        setWorkspaces(wsList);
+      } else {
+        setWorkspaces(
+          org.partitions.flatMap((partition) =>
+            partition.roots.map((root) => ({
+              id: root.workspace_id,
+              name: root.name,
+              visibility: partition.scope,
+              allow_owner_write: root.allow_owner_write,
+              path: root.path,
+            })),
+          ),
+        );
+      }
+      setActivePartitionId((current) =>
+        current && !org.partitions.some((partition) => partition.id === current) ? "" : current,
+      );
     } catch (error) {
       if (authMode === "legacy") {
         setLegacyOwner(false);
         setNotice({ text: describeError(error, "Token 校验未通过"), tone: "error" });
       } else {
-        setNotice({ text: describeError(error, "读取工作区失败"), tone: "error" });
+        setNotice({ text: describeError(error, "读取知识库分区与分组失败"), tone: "error" });
       }
+    } finally {
+      setKnowledgeLoading(false);
     }
   }, [isOwner, authMode]);
 
@@ -295,9 +344,9 @@ export function App() {
 
   useEffect(() => {
     if (!ownerView || !isOwner) return;
-    void loadWorkspaces();
+    void loadKnowledgeOrg();
     void loadProfile();
-  }, [ownerView, isOwner, loadWorkspaces, loadProfile]);
+  }, [ownerView, isOwner, loadKnowledgeOrg, loadProfile]);
 
   useEffect(
     () => () => {
@@ -363,7 +412,9 @@ export function App() {
         message: text,
         session_id: sessionId,
         page_url: `${location.origin}${location.pathname}`,
-        ...(ownerView && isOwner && workspaceId.length > 0 ? { workspace_id: workspaceId } : {}),
+        ...(ownerView && isOwner && activePartitionId.length > 0
+          ? { partition_id: activePartitionId }
+          : {}),
       };
 
       try {
@@ -515,7 +566,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [busy, input, isOwner, loadProfile, ownerView, patchMessage, sessionId, workspaceId],
+    [activePartitionId, busy, input, isOwner, loadProfile, ownerView, patchMessage, sessionId],
   );
 
   const stopGenerating = useCallback(() => {
@@ -595,46 +646,54 @@ export function App() {
     setLegacyOwner(false);
     setView("guest");
     setWorkspaces([]);
-    setWorkspaceId("");
+    setKnowledgeGroups([]);
+    setKnowledgePartitions([]);
+    setActivePartitionId("");
     setProfileEntries([]);
-    setScanStatus("");
     setExportPreview(null);
     resetConversation();
     setNotice({ text: "已退出主人会话。", tone: "info" });
   }, [authMode, resetConversation]);
 
-  // ---------- 主人面板操作 ----------
+  // ---------- 知识库分区、分组与扫描操作 ----------
 
-  const handleScan = useCallback(async (): Promise<void> => {
-    setScanning(true);
-    setScanStatus("正在扫描索引…");
-    try {
-      const result = await scanWorkspace(workspaceId.length > 0 ? workspaceId : undefined);
-      const files = result.results.reduce((sum, item) => sum + Number(item.scanned_files ?? 0), 0);
-      const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
-      setScanStatus(`扫描完成：${files} 个文件，${changes} 条变更。`);
-      setCatalogRefreshToken((token) => token + 1);
-    } catch (error) {
-      setScanStatus(describeError(error, "扫描失败"));
-    } finally {
-      setScanning(false);
-    }
-  }, [workspaceId]);
+  const handleScanWorkspace = useCallback(
+    async (workspaceIdToScan: string): Promise<void> => {
+      try {
+        const result = await scanWorkspace(workspaceIdToScan);
+        const files = result.results.reduce((sum, item) => sum + Number(item.scanned_files ?? 0), 0);
+        const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
+        await loadKnowledgeOrg();
+        setCatalogRefreshToken((token) => token + 1);
+        setNotice({
+          text: `目录增量扫描完成：${files} 个文件，${changes} 条变更。`,
+          tone: "info",
+        });
+      } catch (error) {
+        throw new Error(describeError(error, "扫描失败"));
+      }
+    },
+    [loadKnowledgeOrg],
+  );
 
-  const handleScanWorkspace = useCallback(async (workspaceIdToScan: string): Promise<void> => {
-    try {
-      const result = await scanWorkspace(workspaceIdToScan);
-      const files = result.results.reduce((sum, item) => sum + Number(item.scanned_files ?? 0), 0);
-      const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
-      setCatalogRefreshToken((token) => token + 1);
-      setNotice({
-        text: `工作区扫描完成：${files} 个文件，${changes} 条变更。`,
-        tone: "info",
-      });
-    } catch (error) {
-      throw new Error(describeError(error, "扫描失败"));
-    }
-  }, []);
+  const handleScanPartition = useCallback(
+    async (partitionIdToScan: string): Promise<void> => {
+      try {
+        const result = await scanPartition(partitionIdToScan, "incremental");
+        const files = result.results.reduce((sum, item) => sum + Number(item.scanned_files ?? 0), 0);
+        const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
+        await loadKnowledgeOrg();
+        setCatalogRefreshToken((token) => token + 1);
+        setNotice({
+          text: `分区增量扫描完成：${files} 个文件，${changes} 条变更，统一目录画像已触发更新。`,
+          tone: "info",
+        });
+      } catch (error) {
+        throw new Error(describeError(error, "分区扫描失败"));
+      }
+    },
+    [loadKnowledgeOrg],
+  );
 
   const handlePickFolder = useCallback(async () => {
     try {
@@ -644,22 +703,29 @@ export function App() {
     }
   }, []);
 
-  const handleRequestConfirmWorkspace = useCallback(
+  const handleRequestImportDirectory = useCallback(
     async (input: {
       root_path: string;
       name?: string;
-      allow_owner_write?: boolean;
+      defaultMode: DirectoryImportMode;
+      defaultPartitionId?: string | null;
+      defaultGroupId?: string | null;
     }): Promise<void> => {
       try {
         const inspection = await inspectWorkspace(input.root_path);
         setWorkspaceConfirmError("");
-        setPendingWorkspace({
+        setPendingImport({
           inspection,
           initialName: input.name?.trim() || inspection.suggested_name,
-          initialAllowWrite: input.allow_owner_write === true,
+          initialAllowWrite: false,
+          defaultMode: input.defaultMode,
+          defaultPartitionId: input.defaultPartitionId ?? null,
+          defaultGroupId: input.defaultGroupId ?? null,
         });
       } catch (error) {
-        throw new Error(describeError(error, "无法读取该本机目录（请确认目录存在且不是磁盘根或家目录）"));
+        throw new Error(
+          describeError(error, "无法读取该本机目录（请确认目录存在且不是磁盘根或家目录）"),
+        );
       }
     },
     [],
@@ -672,18 +738,18 @@ export function App() {
       if (picked.path.length === 0) {
         if (!picked.cancelled) {
           setNotice({
-            text: picked.message || "无法打开系统文件夹选择框，请在右侧「工作区」面板手动粘贴路径。",
+            text: picked.message || "无法打开系统文件夹选择框，请在右侧「知识库」面板手动粘贴路径。",
             tone: "info",
           });
-          setDrawerTab("workspace");
+          setDrawerTab("knowledge");
           setDrawerOpen(true);
         }
         return;
       }
-      await handleRequestConfirmWorkspace({
+      await handleRequestImportDirectory({
         root_path: picked.path,
         name: picked.name,
-        allow_owner_write: false,
+        defaultMode: "new_partition",
       });
     } catch (error) {
       setNotice({
@@ -693,50 +759,133 @@ export function App() {
     } finally {
       setQuickPicking(false);
     }
-  }, [handleRequestConfirmWorkspace]);
+  }, [handleRequestImportDirectory]);
 
-  const handleConfirmAddWorkspace = useCallback(
-    async (input: { root_path: string; name: string; allow_owner_write: boolean }): Promise<void> => {
+  const handleConfirmImportDirectory = useCallback(
+    async (input: DirectoryImportConfirmInput): Promise<void> => {
       setWorkspaceConfirmBusy(true);
       setWorkspaceConfirmError("");
       try {
-        const result = await addWorkspace({
-          path: input.root_path,
-          name: input.name,
-          allow_owner_write: input.allow_owner_write,
-        });
-        await loadWorkspaces();
-        if (result.workspace_id) {
-          setWorkspaceId(result.workspace_id);
+        if (input.mode === "append_root" && input.target_partition_id) {
+          const result = await addPartitionRoot(input.target_partition_id, {
+            path: input.root_path,
+            name: input.name,
+            allow_owner_write: input.allow_owner_write,
+          });
+          await loadKnowledgeOrg();
+          setActivePartitionId(result.partition.id);
+          setCatalogRefreshToken((token) => token + 1);
+          setPendingImport(null);
+          setDrawerTab("knowledge");
+          setDrawerOpen(true);
+          setNotice({
+            text: `已将「${input.name}」加入分区「${result.partition.name}」：增量入库 ${result.scanned_files} 个文件，统一目录画像正在后台更新。`,
+            tone: "info",
+          });
+        } else {
+          const result = await createKnowledgePartition({
+            path: input.root_path,
+            name: input.name,
+            group_id: input.group_id,
+            allow_owner_write: input.allow_owner_write,
+          });
+          await loadKnowledgeOrg();
+          setActivePartitionId(result.partition.id);
+          setCatalogRefreshToken((token) => token + 1);
+          setPendingImport(null);
+          setDrawerTab("knowledge");
+          setDrawerOpen(true);
+          setNotice({
+            text: `已创建顶级分区「${result.partition.name}」：已扫描入库 ${result.scanned_files} 个文件，目录画像正在后台编译。`,
+            tone: "info",
+          });
         }
-        setCatalogRefreshToken((token) => token + 1);
-        setPendingWorkspace(null);
-        setNotice({
-          text: `已确认并开始阅读「${input.name}」：已扫描入库 ${result.scanned_files} 个文件，目录画像正在后台编译。`,
-          tone: "info",
-        });
       } catch (error) {
-        setWorkspaceConfirmError(describeError(error, "添加工作区失败"));
+        setWorkspaceConfirmError(describeError(error, "挂载本机目录失败"));
       } finally {
         setWorkspaceConfirmBusy(false);
       }
     },
-    [loadWorkspaces],
+    [loadKnowledgeOrg],
   );
 
-  const handleRemoveWorkspace = useCallback(
-    async (workspaceIdToRemove: string): Promise<void> => {
+  const handleCreateGroup = useCallback(
+    async (name: string): Promise<void> => {
       try {
-        await removeWorkspace(workspaceIdToRemove);
-        if (workspaceId === workspaceIdToRemove) setWorkspaceId("");
-        await loadWorkspaces();
-        setCatalogRefreshToken((token) => token + 1);
-        setNotice({ text: "工作区已移除，磁盘文件未被删除。", tone: "info" });
+        await createKnowledgeGroup({ name });
+        await loadKnowledgeOrg();
       } catch (error) {
-        throw new Error(describeError(error, "移除工作区失败"));
+        throw new Error(describeError(error, "创建分组失败"));
       }
     },
-    [loadWorkspaces, workspaceId],
+    [loadKnowledgeOrg],
+  );
+
+  const handleRenameGroup = useCallback(
+    async (groupId: string, name: string): Promise<void> => {
+      try {
+        await updateKnowledgeGroup(groupId, { name });
+        await loadKnowledgeOrg();
+      } catch (error) {
+        throw new Error(describeError(error, "重命名分组失败"));
+      }
+    },
+    [loadKnowledgeOrg],
+  );
+
+  const handleDeleteGroup = useCallback(
+    async (groupId: string): Promise<void> => {
+      try {
+        await deleteKnowledgeGroup(groupId);
+        await loadKnowledgeOrg();
+      } catch (error) {
+        throw new Error(describeError(error, "删除分组失败"));
+      }
+    },
+    [loadKnowledgeOrg],
+  );
+
+  const handleUpdatePartition = useCallback(
+    async (
+      partitionId: string,
+      patch: { name?: string; group_id?: string | null },
+    ): Promise<void> => {
+      try {
+        await updateKnowledgePartition(partitionId, patch);
+        await loadKnowledgeOrg();
+      } catch (error) {
+        throw new Error(describeError(error, "更新分区失败"));
+      }
+    },
+    [loadKnowledgeOrg],
+  );
+
+  const handleDeletePartition = useCallback(
+    async (partitionId: string): Promise<void> => {
+      try {
+        await deleteKnowledgePartition(partitionId);
+        if (activePartitionId === partitionId) setActivePartitionId("");
+        await loadKnowledgeOrg();
+        setCatalogRefreshToken((token) => token + 1);
+        setNotice({ text: "分区已删除并解绑目录，本机磁盘文件未被删除。", tone: "info" });
+      } catch (error) {
+        throw new Error(describeError(error, "删除分区失败"));
+      }
+    },
+    [activePartitionId, loadKnowledgeOrg],
+  );
+
+  const handleRemovePartitionRoot = useCallback(
+    async (partitionId: string, workspaceIdToRemove: string): Promise<void> => {
+      try {
+        await removePartitionRoot(partitionId, workspaceIdToRemove);
+        await loadKnowledgeOrg();
+        setCatalogRefreshToken((token) => token + 1);
+      } catch (error) {
+        throw new Error(describeError(error, "移除目录失败"));
+      }
+    },
+    [loadKnowledgeOrg],
   );
 
   const handleAddProfile = useCallback(
@@ -954,7 +1103,10 @@ export function App() {
               type="button"
               className={!ownerView ? "view-btn view-btn-active" : "view-btn"}
               aria-pressed={!ownerView}
-              onClick={() => setView("guest")}
+              onClick={() => {
+                setView("guest");
+                setDrawerTab("evidence");
+              }}
             >
               公开访客
             </button>
@@ -962,7 +1114,12 @@ export function App() {
               type="button"
               className={ownerView ? "view-btn view-btn-active" : "view-btn"}
               aria-pressed={ownerView}
-              onClick={() => setView("owner")}
+              onClick={() => {
+                setView("owner");
+                if (drawerTab === "evidence" && activeEvidences.length === 0) {
+                  setDrawerTab("knowledge");
+                }
+              }}
             >
               主人工作台
             </button>
@@ -1201,6 +1358,14 @@ export function App() {
               <span>
                 会话 {sessionId}
                 {serverRole ? ` · 服务端身份 ${serverRole}` : ""}
+                {ownerView && isOwner
+                  ? ` · 范围：${
+                      activePartitionId
+                        ? (knowledgePartitions.find((p) => p.id === activePartitionId)?.name ??
+                          activePartitionId)
+                        : "全部分区"
+                    }`
+                  : ""}
               </span>
               <button type="button" className="ghost-btn" onClick={resetConversation}>
                 <PlusIcon />
@@ -1229,6 +1394,17 @@ export function App() {
           </div>
 
           <div className="drawer-tabs" role="tablist" aria-label="侧栏内容">
+            {ownerView ? (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={drawerTab === "knowledge"}
+                className={drawerTab === "knowledge" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                onClick={() => setDrawerTab("knowledge")}
+              >
+                知识库
+              </button>
+            ) : null}
             <button
               type="button"
               role="tab"
@@ -1239,39 +1415,42 @@ export function App() {
               证据
             </button>
             {ownerView ? (
-              <>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "catalog"}
-                  className={drawerTab === "catalog" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                  onClick={() => setDrawerTab("catalog")}
-                >
-                  知识库
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "workspace"}
-                  className={drawerTab === "workspace" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                  onClick={() => setDrawerTab("workspace")}
-                >
-                  工作区
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "profile"}
-                  className={drawerTab === "profile" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                  onClick={() => setDrawerTab("profile")}
-                >
-                  画像
-                </button>
-              </>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={drawerTab === "profile"}
+                className={drawerTab === "profile" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                onClick={() => setDrawerTab("profile")}
+              >
+                画像
+              </button>
             ) : null}
           </div>
 
           <div className="drawer-body">
+            {drawerTab === "knowledge" && ownerView ? (
+              <KnowledgeOrgPanel
+                groups={knowledgeGroups}
+                partitions={knowledgePartitions}
+                loading={knowledgeLoading}
+                canManage={isOwner}
+                canManageLocal={canManageLocal}
+                activePartitionId={activePartitionId}
+                refreshToken={catalogRefreshToken}
+                onSelectChatPartition={setActivePartitionId}
+                onRefresh={loadKnowledgeOrg}
+                onPickFolder={handlePickFolder}
+                onRequestImportDirectory={handleRequestImportDirectory}
+                onCreateGroup={handleCreateGroup}
+                onRenameGroup={handleRenameGroup}
+                onDeleteGroup={handleDeleteGroup}
+                onUpdatePartition={handleUpdatePartition}
+                onDeletePartition={handleDeletePartition}
+                onRemovePartitionRoot={handleRemovePartitionRoot}
+                onScanPartition={handleScanPartition}
+                onScanWorkspace={handleScanWorkspace}
+              />
+            ) : null}
             {drawerTab === "evidence" ? (
               <EvidencePanel
                 evidences={activeEvidences}
@@ -1279,30 +1458,7 @@ export function App() {
                 onSelect={(evidenceId) => openEvidence(evidenceId)}
               />
             ) : null}
-            {drawerTab === "catalog" ? (
-              <CatalogPanel
-                workspaces={workspaces}
-                canManage={isOwner}
-                refreshToken={catalogRefreshToken}
-              />
-            ) : null}
-            {drawerTab === "workspace" ? (
-              <WorkspaceSection
-                workspaces={workspaces}
-                workspaceId={workspaceId}
-                onWorkspaceChange={setWorkspaceId}
-                onScan={() => void handleScan()}
-                scanning={scanning}
-                scanStatus={scanStatus}
-                canManage={isOwner}
-                deploymentMode={authMode}
-                onPickFolder={handlePickFolder}
-                onRequestConfirmWorkspace={handleRequestConfirmWorkspace}
-                onRemoveWorkspace={handleRemoveWorkspace}
-                onScanWorkspace={handleScanWorkspace}
-              />
-            ) : null}
-            {drawerTab === "profile" ? (
+            {drawerTab === "profile" && ownerView ? (
               <ProfileSection
                 entries={profileEntries}
                 loading={profileLoading}
@@ -1346,18 +1502,23 @@ export function App() {
       />
 
       <WorkspaceConfirmDialog
-        inspection={pendingWorkspace?.inspection ?? null}
-        initialName={pendingWorkspace?.initialName}
-        initialAllowWrite={pendingWorkspace?.initialAllowWrite}
+        inspection={pendingImport?.inspection ?? null}
+        groups={knowledgeGroups}
+        partitions={knowledgePartitions}
+        defaultMode={pendingImport?.defaultMode ?? "new_partition"}
+        defaultPartitionId={pendingImport?.defaultPartitionId ?? null}
+        defaultGroupId={pendingImport?.defaultGroupId ?? null}
+        initialName={pendingImport?.initialName}
+        initialAllowWrite={pendingImport?.initialAllowWrite}
         busy={workspaceConfirmBusy}
         error={workspaceConfirmError}
         onCancel={() => {
           if (!workspaceConfirmBusy) {
-            setPendingWorkspace(null);
+            setPendingImport(null);
             setWorkspaceConfirmError("");
           }
         }}
-        onConfirm={(input) => void handleConfirmAddWorkspace(input)}
+        onConfirm={(input) => void handleConfirmImportDirectory(input)}
       />
     </div>
   );

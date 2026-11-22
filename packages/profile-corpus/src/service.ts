@@ -97,15 +97,20 @@ function clampConfidence(value: unknown): number {
   return Math.min(1, Math.max(0, Math.round(value * 100) / 100));
 }
 
+function isMultiRootPartitionId(workspaceId: string): boolean {
+  return workspaceId.startsWith("pt_") || workspaceId === "*";
+}
+
 function activeFilesFor(
   files: readonly FileRecord[],
   workspaceId: string,
   scope: string,
   visibleScopes: readonly string[],
 ): FileRecord[] {
+  const matchAllRootsInScope = isMultiRootPartitionId(workspaceId);
   return files.filter(
     (file) =>
-      file.workspace_id === workspaceId &&
+      (matchAllRootsInScope || file.workspace_id === workspaceId) &&
       file.visibility === scope &&
       visibleScopes.includes(file.visibility) &&
       file.index_state !== "deleted",
@@ -171,13 +176,16 @@ async function listAllFiles(
   ipc: SavaletdClient,
   visibleScopes: readonly string[],
   workspaceId: string,
+  scope?: string,
 ): Promise<FileRecord[]> {
   const pageSize = 200;
   const files: FileRecord[] = [];
+  const multiRoot = isMultiRootPartitionId(workspaceId);
+  const queryScopes = multiRoot && scope ? [scope] : [...visibleScopes];
   for (let offset = 0; offset < 5000; offset += pageSize) {
     const page = await ipc.listCatalog({
-      visible_scopes: [...visibleScopes],
-      workspace_id: workspaceId,
+      visible_scopes: queryScopes,
+      ...(multiRoot ? {} : { workspace_id: workspaceId }),
       limit: pageSize,
       offset,
     });
@@ -466,9 +474,10 @@ function filesForProfile(
   profile: CorpusProfile,
   files: readonly FileRecord[],
 ): FileRecord[] {
+  const multiRoot = isMultiRootPartitionId(profile.workspace_id);
   return files.filter(
     (file) =>
-      file.workspace_id === profile.workspace_id &&
+      (multiRoot || file.workspace_id === profile.workspace_id) &&
       file.visibility === profile.scope &&
       file.index_state !== "deleted",
   );
@@ -478,9 +487,11 @@ function changesForProfile(
   profile: CorpusProfile,
   changes: readonly ChangeRecord[],
 ): ChangeRecord[] {
+  const multiRoot = isMultiRootPartitionId(profile.workspace_id);
   return changes.filter(
     (change) =>
-      change.workspace_id === profile.workspace_id && change.visibility === profile.scope,
+      (multiRoot || change.workspace_id === profile.workspace_id) &&
+      change.visibility === profile.scope,
   );
 }
 
@@ -523,7 +534,7 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
     let files: FileRecord[];
     try {
       files = activeFilesFor(
-        await listAllFiles(deps.ipc, visibleScopes, workspaceId),
+        await listAllFiles(deps.ipc, visibleScopes, workspaceId, scope),
         workspaceId,
         scope,
         visibleScopes,

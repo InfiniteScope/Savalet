@@ -2,7 +2,12 @@
 
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import type { PendingApproval, WorkspaceInspectPayload } from "../lib/types.ts";
+import type {
+  KnowledgeGroup,
+  KnowledgePartitionInfo,
+  PendingApproval,
+  WorkspaceInspectPayload,
+} from "../lib/types.ts";
 import { KeyIcon } from "./icons.tsx";
 
 export interface LoginDialogProps {
@@ -166,18 +171,39 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
   );
 }
 
+export type DirectoryImportMode = "new_partition" | "append_root";
+
+export interface DirectoryImportConfirmInput {
+  mode: DirectoryImportMode;
+  root_path: string;
+  name: string;
+  group_id: string | null;
+  target_partition_id: string | null;
+  allow_owner_write: boolean;
+}
+
 export interface WorkspaceConfirmDialogProps {
   inspection: WorkspaceInspectPayload | null;
+  groups: KnowledgeGroup[];
+  partitions: KnowledgePartitionInfo[];
+  defaultMode?: DirectoryImportMode;
+  defaultPartitionId?: string | null;
+  defaultGroupId?: string | null;
   initialName?: string;
   initialAllowWrite?: boolean;
   busy: boolean;
   error: string;
   onCancel: () => void;
-  onConfirm: (input: { root_path: string; name: string; allow_owner_write: boolean }) => void;
+  onConfirm: (input: DirectoryImportConfirmInput) => void;
 }
 
 export function WorkspaceConfirmDialog({
   inspection,
+  groups,
+  partitions,
+  defaultMode = "new_partition",
+  defaultPartitionId = null,
+  defaultGroupId = null,
   initialName,
   initialAllowWrite = false,
   busy,
@@ -185,39 +211,70 @@ export function WorkspaceConfirmDialog({
   onCancel,
   onConfirm,
 }: WorkspaceConfirmDialogProps) {
+  const writablePartitions = partitions.filter((partition) => !partition.protected);
+  const [mode, setMode] = useState<DirectoryImportMode>("new_partition");
   const [name, setName] = useState("");
+  const [groupId, setGroupId] = useState<string>("");
+  const [targetPartitionId, setTargetPartitionId] = useState<string>("");
   const [allowWrite, setAllowWrite] = useState(false);
 
   useEffect(() => {
     if (!inspection) return;
-    setName(initialName && initialName.trim().length > 0 ? initialName.trim() : inspection.suggested_name);
+    const canAppend = writablePartitions.length > 0;
+    const nextMode: DirectoryImportMode =
+      defaultMode === "append_root" && canAppend ? "append_root" : "new_partition";
+    setMode(nextMode);
+    setName(
+      initialName && initialName.trim().length > 0 ? initialName.trim() : inspection.suggested_name,
+    );
+    setGroupId(defaultGroupId ?? "");
+    const resolvedTarget =
+      defaultPartitionId && writablePartitions.some((p) => p.id === defaultPartitionId)
+        ? defaultPartitionId
+        : (writablePartitions[0]?.id ?? "");
+    setTargetPartitionId(resolvedTarget);
     setAllowWrite(initialAllowWrite);
-  }, [inspection, initialName, initialAllowWrite]);
+  }, [
+    inspection,
+    defaultMode,
+    defaultPartitionId,
+    defaultGroupId,
+    initialName,
+    initialAllowWrite,
+    writablePartitions.length,
+  ]);
 
   if (!inspection) return null;
+
+  const canAppend = writablePartitions.length > 0;
+  const targetPartition = writablePartitions.find((p) => p.id === targetPartitionId);
 
   const submit = (event: FormEvent): void => {
     event.preventDefault();
     if (inspection.already_registered || busy) return;
+    if (mode === "append_root" && !targetPartitionId) return;
     onConfirm({
+      mode,
       root_path: inspection.path,
       name: name.trim().length > 0 ? name.trim() : inspection.suggested_name,
+      group_id: mode === "new_partition" && groupId.length > 0 ? groupId : null,
+      target_partition_id: mode === "append_root" ? targetPartitionId : null,
       allow_owner_write: allowWrite,
     });
   };
 
   return (
     <div className="modal-backdrop">
-      <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="ws-confirm-title">
+      <div className="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="ws-confirm-title">
         <h2 id="ws-confirm-title" className="modal-title">
           确认让 Savalet 开始阅读此目录？
         </h2>
         <p className="modal-text">
-          你选择了以下本机目录。点击确认前，Savalet 不会扫描或入库任何文件；确认后将自动执行知识库索引与画像构建：
+          点击确认前不会扫描或入库任何文件；确认后将自动执行增量扫描、RAG 知识库入库与文档画像归纳：
         </p>
         <dl className="modal-dl">
-          <dt>目录路径</dt>
-          <dd>{inspection.path}</dd>
+          <dt>所选目录</dt>
+          <dd className="mono-path">{inspection.path}</dd>
           <dt>预计文件</dt>
           <dd>
             {inspection.estimated_files}
@@ -237,18 +294,121 @@ export function WorkspaceConfirmDialog({
             ))}
           </ul>
         ) : null}
-        <form onSubmit={submit}>
-          <label className="field-label" htmlFor="confirm-ws-name">
-            工作区显示名称
-          </label>
-          <input
-            id="confirm-ws-name"
-            className="text-input"
-            type="text"
-            value={name}
-            disabled={busy || inspection.already_registered}
-            onChange={(event) => setName(event.target.value)}
-          />
+
+        <form onSubmit={submit} className="import-form">
+          <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
+            <legend className="field-label">接入方式（分区归属）</legend>
+            <label className={mode === "new_partition" ? "import-mode-card import-mode-card-active" : "import-mode-card"}>
+              <input
+                type="radio"
+                name="import-mode"
+                value="new_partition"
+                checked={mode === "new_partition"}
+                onChange={() => setMode("new_partition")}
+              />
+              <span>
+                <strong>作为新的顶级分区根目录</strong>
+                <small>新建独立知识库分区（独立权限作用域与目录画像），后续还可继续往此分区追加其他目录。</small>
+              </span>
+            </label>
+            <label
+              className={
+                mode === "append_root"
+                  ? "import-mode-card import-mode-card-active"
+                  : !canAppend
+                    ? "import-mode-card import-mode-card-disabled"
+                    : "import-mode-card"
+              }
+            >
+              <input
+                type="radio"
+                name="import-mode"
+                value="append_root"
+                checked={mode === "append_root"}
+                disabled={!canAppend}
+                onChange={() => setMode("append_root")}
+              />
+              <span>
+                <strong>添加到已有分区（合并入同一知识库）</strong>
+                <small>
+                  {canAppend
+                    ? "增量扫描并归入目标分区，与该分区原有目录共用 RAG 检索与统一文档画像。"
+                    : "当前尚无已创建的个人分区，请先新建顶级分区。"}
+                </small>
+              </span>
+            </label>
+          </fieldset>
+
+          {mode === "new_partition" ? (
+            <>
+              <label className="field-label" htmlFor="confirm-ws-name">
+                顶级分区名称
+              </label>
+              <input
+                id="confirm-ws-name"
+                className="text-input"
+                type="text"
+                value={name}
+                disabled={busy || inspection.already_registered}
+                placeholder="例如：InfBlog、npm-safe"
+                onChange={(event) => setName(event.target.value)}
+              />
+              <label className="field-label" htmlFor="confirm-group-select">
+                归入分组（可选，纯展示分类，不影响知识库检索边界）
+              </label>
+              <select
+                id="confirm-group-select"
+                className="select-input"
+                value={groupId}
+                disabled={busy || inspection.already_registered}
+                onChange={(event) => setGroupId(event.target.value)}
+              >
+                <option value="">暂不分组（未分组）</option>
+                {groups.map((group) => (
+                  <option key={group.id} value={group.id}>
+                    {group.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : (
+            <>
+              <label className="field-label" htmlFor="confirm-target-partition">
+                选择要追加到的分区
+              </label>
+              <select
+                id="confirm-target-partition"
+                className="select-input"
+                value={targetPartitionId}
+                disabled={busy || inspection.already_registered}
+                onChange={(event) => setTargetPartitionId(event.target.value)}
+              >
+                {writablePartitions.map((partition) => (
+                  <option key={partition.id} value={partition.id}>
+                    {partition.name}（已有 {partition.roots.length} 个目录 · {partition.scope}）
+                  </option>
+                ))}
+              </select>
+              <label className="field-label" htmlFor="confirm-root-name">
+                该目录在分区内的备注名称
+              </label>
+              <input
+                id="confirm-root-name"
+                className="text-input"
+                type="text"
+                value={name}
+                disabled={busy || inspection.already_registered}
+                placeholder="例如：博客暂存处"
+                onChange={(event) => setName(event.target.value)}
+              />
+              {targetPartition ? (
+                <p className="muted-small">
+                  确认后将增量扫描此目录并更新「{targetPartition.name}」的 RAG 索引与统一目录画像。
+                </p>
+              ) : null}
+            </>
+          )}
+
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -260,7 +420,7 @@ export function WorkspaceConfirmDialog({
           </label>
           {inspection.already_registered ? (
             <p className="error-text" role="alert">
-              该目录已在工作区列表中，无需重复添加。
+              该目录已经挂载在知识库中，无需重复添加。
             </p>
           ) : null}
           {error ? (
@@ -275,9 +435,13 @@ export function WorkspaceConfirmDialog({
             <button
               type="submit"
               className="primary-btn"
-              disabled={busy || inspection.already_registered}
+              disabled={busy || inspection.already_registered || (mode === "append_root" && !targetPartitionId)}
             >
-              {busy ? "正在扫描入库与编译画像…" : "确认，开始阅读并入库"}
+              {busy
+                ? "正在扫描入库与编译画像…"
+                : mode === "append_root"
+                  ? "确认追加目录并增量入库"
+                  : "确认建为顶级分区并入库"}
             </button>
           </div>
         </form>

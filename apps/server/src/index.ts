@@ -104,6 +104,17 @@ export {
   type EmbedBridgeServer,
 } from "./embed-bridge.ts";
 
+export {
+  KnowledgeOrgError,
+  createKnowledgeOrgStore,
+  type CreateGroupInput,
+  type CreatePartitionInput,
+  type KnowledgeOrgStore,
+  type KnowledgeOrgStoreOptions,
+  type UpdateGroupInput,
+  type UpdatePartitionInput,
+} from "./knowledge-org.ts";
+
 import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
 import { createIpcClient, type AppServices } from "./runtime.ts";
 import { createSavaletServer, type SavaletServer } from "./server.ts";

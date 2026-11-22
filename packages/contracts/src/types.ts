@@ -499,3 +499,40 @@ export interface ProfileDraftProposalInput {
   excerpt: string;
   confidence?: number;
 }
+
+// ---------- 6. 知识库分区与分组（借鉴 dsh-knowledge） ----------
+
+export interface KnowledgeGroup {
+  id: string;
+  name: string;
+  description?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PartitionRoot {
+  workspace_id: string;
+  name: string;
+  path: string;
+  allow_owner_write: boolean;
+  added_at: string;
+}
+
+export interface KnowledgePartition {
+  id: string;
+  name: string;
+  description?: string;
+  scope: string;
+  /** 所属分组 ID；null 表示未分组。分组纯作组织展示，不影响权限与检索。 */
+  group_id: string | null;
+  protected?: boolean;
+  roots: PartitionRoot[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeOrganization {
+  schema_version: "savalet.knowledge_org.v1";
+  groups: KnowledgeGroup[];
+  partitions: KnowledgePartition[];
+}

@@ -1479,3 +1479,240 @@ test("local workspace inspect previews directory files without registering or in
   assert.ok(body.will_actions.length >= 2);
   assert.equal(registered, 0);
 });
+
+test("knowledge partitions and groups support multi-root mounting, partition-scoped catalog/chat, and display-only grouping", async (t) => {
+  const { writeFileSync } = await import("node:fs");
+  const tempBase = mkdtempSync(join(tmpdir(), "savalet-knowledge-org-"));
+  const notesRoot = join(tempBase, "notes");
+  const infblogDir = join(tempBase, "InfBlog");
+  const stagingDir = join(tempBase, "InfBlogStaging");
+  const npmSafeDir = join(tempBase, "npm-safe");
+  const dailyDir = join(tempBase, "DailyLikeTrees");
+  const orgPath = join(tempBase, "knowledge-org.json");
+  const localYaml = join(tempBase, "savalet.local.yaml");
+  for (const dir of [notesRoot, infblogDir, stagingDir, npmSafeDir, dailyDir]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  writeFileSync(join(infblogDir, "post1.md"), "# Post 1\n", "utf8");
+  writeFileSync(join(stagingDir, "draft2.md"), "# Draft 2\n", "utf8");
+  writeFileSync(join(npmSafeDir, "README.md"), "# npm-safe\n", "utf8");
+  writeFileSync(join(dailyDir, "README.md"), "# DailyLikeTrees\n", "utf8");
+  t.after(() => {
+    rmSync(tempBase, { recursive: true, force: true });
+  });
+
+  const dynamicFiles: FileRecord[] = [];
+  const registeredVisibilities = new Map<string, string>();
+  const unregisteredIds: string[] = [];
+  const ipc = createMockSavaletdClient({ files: dynamicFiles, changes: [], evidences: [] });
+  ipc.registerWorkspace = async (params) => {
+    registeredVisibilities.set(params.workspace_id, params.visibility);
+    dynamicFiles.push({
+      file_id: `fl_${params.workspace_id}`,
+      doc_id: `d_${params.workspace_id}`,
+      workspace_id: params.workspace_id,
+      rel_path: `${params.workspace_id}/readme.md`,
+      mime: "text/markdown",
+      size_bytes: 64,
+      content_hash: `blake3:${params.workspace_id}`,
+      processing_depth: "deep-index",
+      visibility: params.visibility,
+      index_state: "indexed",
+      source_updated_at: "2026-11-22T00:00:00Z",
+      indexed_at: "2026-11-22T00:00:00Z",
+      error_message: null,
+    });
+    return { workspace_id: params.workspace_id, scanned_files: 1, changes_count: 1 };
+  };
+  ipc.unregisterWorkspace = async (params) => {
+    unregisteredIds.push(params.workspace_id);
+    return { workspace_id: params.workspace_id, removed_files: 1 };
+  };
+
+  let capturedChatCtx: RequestContext | null = null;
+  const { base } = await startServer(t, {
+    notesRoot,
+    ipc,
+    config_path: localYaml,
+    knowledge_org_path: orgPath,
+    handler: async (ctx) => {
+      capturedChatCtx = ctx;
+      return {
+        text: "ok",
+        route: "LOCAL_RAG",
+        evidence_ids: [],
+        content_version: "v1",
+        usage: { model_calls: 0, input_tokens: 0, output_tokens: 0, latency_ms: 1 },
+        warnings: [],
+      };
+    },
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  // 1. 创建分组“开源项目”
+  const grpRes = await postJson(base, "/api/admin/groups", { name: "开源项目" }, headers);
+  assert.equal(grpRes.status, 200);
+  const { group: ossGroup } = (await grpRes.json()) as { group: { id: string; name: string } };
+  assert.equal(ossGroup.name, "开源项目");
+
+  // 2. 创建顶级分区 InfBlog
+  const ptRes = await postJson(
+    base,
+    "/api/admin/partitions",
+    { name: "InfBlog", path: infblogDir },
+    headers,
+  );
+  assert.equal(ptRes.status, 200);
+  const { partition: infPartition } = (await ptRes.json()) as {
+    partition: { id: string; scope: string; roots: Array<{ workspace_id: string }> };
+  };
+  assert.equal(infPartition.roots.length, 1);
+  const root1Id = infPartition.roots[0]!.workspace_id;
+
+  // 3. 向 InfBlog 分区追加第二个本机目录
+  const addRootRes = await postJson(
+    base,
+    `/api/admin/partitions/${encodeURIComponent(infPartition.id)}/roots`,
+    { path: stagingDir, name: "博客暂存处" },
+    headers,
+  );
+  assert.equal(addRootRes.status, 200);
+  const { partition: updatedInf, root: root2 } = (await addRootRes.json()) as {
+    partition: { id: string; scope: string; roots: Array<{ workspace_id: string }> };
+    root: { workspace_id: string };
+  };
+  assert.equal(updatedInf.roots.length, 2);
+  assert.equal(
+    registeredVisibilities.get(root2.workspace_id),
+    infPartition.scope,
+    "同分区新增目录必须共享完全相同的 visibility scope",
+  );
+
+  // 4. 分区编目必须返回该分区下两个目录的全部文件
+  const catRes = await fetch(
+    `${base}/api/admin/catalog?partition_id=${encodeURIComponent(infPartition.id)}`,
+    { headers },
+  );
+  assert.equal(catRes.status, 200);
+  const catBody = (await catRes.json()) as { files: FileRecord[]; total: number };
+  assert.equal(catBody.total, 2);
+  const wsIdsInCatalog = new Set(catBody.files.map((f) => f.workspace_id));
+  assert.ok(wsIdsInCatalog.has(root1Id) && wsIdsInCatalog.has(root2.workspace_id));
+
+  // 5. 分区作用域对话：收窄 visible_scopes 到该分区且不锁死单个 workspace_id
+  const chatRes = await postJson(
+    base,
+    "/api/chat",
+    { message: "看看博客和暂存处有什么", partition_id: infPartition.id },
+    headers,
+  );
+  assert.equal(chatRes.status, 200);
+  assert.ok(capturedChatCtx);
+  assert.deepEqual(capturedChatCtx!.viewer.visible_scopes, [infPartition.scope, "global"]);
+  assert.equal(capturedChatCtx!.location.workspace_id, undefined);
+
+  // 6. 新建两个开源项目分区并归入“开源项目”分组；验证分组绝不扩大可见范围，删除分组不删分区
+  const npmRes = await postJson(
+    base,
+    "/api/admin/partitions",
+    { name: "npm-safe", path: npmSafeDir, group_id: ossGroup.id },
+    headers,
+  );
+  assert.equal(npmRes.status, 200);
+  const { partition: npmPt } = (await npmRes.json()) as {
+    partition: { id: string; scope: string; group_id: string | null };
+  };
+  const dailyRes = await postJson(
+    base,
+    "/api/admin/partitions",
+    { name: "DailyLikeTrees", path: dailyDir, group_id: ossGroup.id },
+    headers,
+  );
+  assert.equal(dailyRes.status, 200);
+  const { partition: dailyPt } = (await dailyRes.json()) as {
+    partition: { id: string; scope: string; group_id: string | null };
+  };
+  assert.equal(npmPt.group_id, ossGroup.id);
+  assert.equal(dailyPt.group_id, ossGroup.id);
+  assert.notEqual(npmPt.scope, dailyPt.scope);
+
+  // 对 npm-safe 对话时，不能看到同组 DailyLikeTrees 的 scope
+  await postJson(base, "/api/chat", { message: "检查 npm-safe", partition_id: npmPt.id }, headers);
+  assert.ok(!capturedChatCtx!.viewer.visible_scopes.includes(dailyPt.scope));
+
+  // 删除分组后，成员分区保留并退回未分组
+  const delGrpRes = await fetch(`${base}/api/admin/groups/${encodeURIComponent(ossGroup.id)}`, {
+    method: "DELETE",
+    headers,
+  });
+  assert.equal(delGrpRes.status, 200);
+  const orgRes = await fetch(`${base}/api/admin/knowledge`, { headers });
+  const orgBody = (await orgRes.json()) as {
+    groups: unknown[];
+    partitions: Array<{ id: string; group_id: string | null; protected?: boolean; file_count: number }>;
+  };
+  assert.equal(orgBody.groups.length, 0);
+  assert.equal(orgBody.partitions.find((p) => p.id === npmPt.id)?.group_id, null);
+  assert.equal(orgBody.partitions.find((p) => p.id === dailyPt.id)?.group_id, null);
+  assert.equal(orgBody.partitions.find((p) => p.id === infPartition.id)?.file_count, 2);
+
+  // 7. 移除次目录成功；移除最后一个目录返回 409；删除整个分区成功；受保护公开分区不可删除
+  const rmRoot2 = await fetch(
+    `${base}/api/admin/partitions/${encodeURIComponent(infPartition.id)}/roots/${encodeURIComponent(root2.workspace_id)}`,
+    { method: "DELETE", headers },
+  );
+  assert.equal(rmRoot2.status, 200);
+  const rmLastRoot = await fetch(
+    `${base}/api/admin/partitions/${encodeURIComponent(infPartition.id)}/roots/${encodeURIComponent(root1Id)}`,
+    { method: "DELETE", headers },
+  );
+  assert.equal(rmLastRoot.status, 409);
+
+  const delInf = await fetch(`${base}/api/admin/partitions/${encodeURIComponent(infPartition.id)}`, {
+    method: "DELETE",
+    headers,
+  });
+  assert.equal(delInf.status, 200);
+  assert.ok(unregisteredIds.includes(root1Id) && unregisteredIds.includes(root2.workspace_id));
+
+  const publicPt = orgBody.partitions.find((p) => p.protected);
+  assert.ok(publicPt);
+  const delPublic = await fetch(`${base}/api/admin/partitions/${encodeURIComponent(publicPt!.id)}`, {
+    method: "DELETE",
+    headers,
+  });
+  assert.equal(delPublic.status, 403);
+});
+
+test("server mode forbids knowledge group and partition mutations", async (t) => {
+  const tempBase = mkdtempSync(join(tmpdir(), "savalet-srv-org-"));
+  const notesRoot = join(tempBase, "notes");
+  const targetDir = join(tempBase, "target");
+  mkdirSync(notesRoot, { recursive: true });
+  mkdirSync(targetDir, { recursive: true });
+  t.after(() => {
+    rmSync(tempBase, { recursive: true, force: true });
+  });
+  const config = makeConfig(notesRoot, { deployment: { mode: "server" } });
+  const { base } = await startServer(t, {
+    notesRoot,
+    config,
+    knowledge_org_path: join(tempBase, "knowledge-org.json"),
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  const getRes = await fetch(`${base}/api/admin/knowledge`, { headers });
+  assert.equal(getRes.status, 200);
+  const getBody = (await getRes.json()) as { can_manage_local: boolean };
+  assert.equal(getBody.can_manage_local, false);
+
+  const grpRes = await postJson(base, "/api/admin/groups", { name: "远程建组" }, headers);
+  assert.equal(grpRes.status, 403);
+  const ptRes = await postJson(
+    base,
+    "/api/admin/partitions",
+    { name: "远程分区", path: targetDir },
+    headers,
+  );
+  assert.equal(ptRes.status, 403);
+});

@@ -23,6 +23,7 @@ export interface ChatInputLike {
   session_id?: unknown;
   page_url?: unknown;
   workspace_id?: unknown;
+  partition_id?: unknown;
   location?: unknown;
   viewer?: unknown;
   role?: unknown;

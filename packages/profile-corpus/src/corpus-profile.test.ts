@@ -286,3 +286,126 @@ test("LIBRARY.md keeps manual override and snapshot ignores file order", async (
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("multi-root partition (pt_*) compiles unified CorpusProfile across multiple workspaces sharing one scope", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-pt-"));
+  try {
+    const partitionFiles: FileRecord[] = [
+      {
+        file_id: "fl_inf_1",
+        doc_id: "d_inf_1",
+        workspace_id: "ws_infblog_root1",
+        rel_path: "posts/main.md",
+        mime: "text/markdown",
+        size_bytes: 180,
+        content_hash: "blake3:inf1",
+        processing_depth: "deep-index",
+        visibility: "ws:infblog",
+        index_state: "indexed",
+        source_updated_at: "2026-10-01T00:00:00Z",
+        indexed_at: "2026-11-22T00:00:00Z",
+        error_message: null,
+      },
+      {
+        file_id: "fl_inf_2",
+        doc_id: "d_inf_2",
+        workspace_id: "ws_infblog_staging",
+        rel_path: "drafts/next-post.md",
+        mime: "text/markdown",
+        size_bytes: 200,
+        content_hash: "blake3:inf2",
+        processing_depth: "deep-index",
+        visibility: "ws:infblog",
+        index_state: "indexed",
+        source_updated_at: "2026-10-02T00:00:00Z",
+        indexed_at: "2026-11-22T00:00:00Z",
+        error_message: null,
+      },
+    ];
+    const partitionEvidences: Evidence[] = [
+      {
+        evidence_id: "ev_inf_1",
+        doc_id: "d_inf_1",
+        source_type: "article",
+        source_id: "main",
+        title: "InfBlog 主站结构",
+        locator: { workspace_id: "ws_infblog_root1", path: "posts/main.md", start_line: 1, end_line: 20 },
+        text: "InfBlog 主站正文与归档结构。",
+        content_version: "blake3:inf1",
+        visibility: "ws:infblog",
+      },
+      {
+        evidence_id: "ev_inf_2",
+        doc_id: "d_inf_2",
+        source_type: "article",
+        source_id: "next-post",
+        title: "博客暂存草稿",
+        locator: { workspace_id: "ws_infblog_staging", path: "drafts/next-post.md", start_line: 1, end_line: 20 },
+        text: "个人博客暂存处中的新文章大纲。",
+        content_version: "blake3:inf2",
+        visibility: "ws:infblog",
+      },
+    ];
+    const ownerCtx: RequestContext = {
+      request_id: "req_pt",
+      session_id: "ses_pt",
+      message: "总结 InfBlog 分区内容",
+      received_at: "2026-11-22T10:00:00Z",
+      viewer: { role: "owner", user_id: "owner", visible_scopes: ["ws:infblog", "global"] },
+      location: { kind: "local", workspace_id: "pt_infblog" },
+    };
+    const ipc = createMockSavaletdClient({
+      files: partitionFiles,
+      evidences: partitionEvidences,
+      changes: [],
+    });
+    const llm = new MockLlmGateway({
+      replies: [
+        {
+          text: JSON.stringify({
+            summary: "InfBlog 分区汇总主站与暂存草稿两个目录。",
+            themes: [{ name: "个人博客", evidence_doc_ids: ["d_inf_1", "d_inf_2"], confidence: 0.9 }],
+            style_observations: [],
+            representative_doc_ids: ["d_inf_1", "d_inf_2"],
+          }),
+        },
+        {
+          text: JSON.stringify({
+            summary: "InfBlog 分区新增暂存稿件后的增量归纳。",
+            themes: [{ name: "个人博客", evidence_doc_ids: ["d_inf_1", "d_inf_2", "d_inf_3"], confidence: 0.95 }],
+            style_observations: [],
+            representative_doc_ids: ["d_inf_1", "d_inf_3"],
+          }),
+        },
+      ],
+    });
+    const service = createCorpusProfileService({ ipc, llm, data_dir: dataDir });
+    const first = await service.getOrCompile(ownerCtx, "pt_infblog", "ws:infblog");
+    assert.ok(first);
+    assert.equal(llm.callCount, 1);
+    assert.deepEqual(first!.representative_doc_ids, ["d_inf_1", "d_inf_2"]);
+
+    // 向第二个本机目录追加新文件，必须触发统一快照变化并重新编译
+    partitionFiles.push({
+      file_id: "fl_inf_3",
+      doc_id: "d_inf_3",
+      workspace_id: "ws_infblog_staging",
+      rel_path: "drafts/added.md",
+      mime: "text/markdown",
+      size_bytes: 160,
+      content_hash: "blake3:inf3",
+      processing_depth: "deep-index",
+      visibility: "ws:infblog",
+      index_state: "indexed",
+      source_updated_at: "2026-11-22T00:00:00Z",
+      indexed_at: "2026-11-22T00:00:00Z",
+      error_message: null,
+    });
+    const second = await service.getOrCompile(ownerCtx, "pt_infblog", "ws:infblog");
+    assert.ok(second);
+    assert.equal(llm.callCount, 2, "同分区任意目录新增文件后必须触发重新编译");
+    assert.notEqual(second!.source_snapshot, first!.source_snapshot);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

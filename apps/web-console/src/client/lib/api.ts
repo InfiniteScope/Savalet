@@ -19,6 +19,10 @@ import type {
   DocumentSlice,
   FolderPickResult,
   HealthPayload,
+  KnowledgeGroup,
+  KnowledgeOrgPayload,
+  KnowledgePartitionInfo,
+  PartitionRootInfo,
   PendingApproval,
   ProfileEntry,
   ProfileExportPayload,
@@ -256,8 +260,158 @@ export async function removeWorkspace(workspaceId: string): Promise<void> {
   );
 }
 
+// ---------- 知识库分区与分组 API ----------
+
+export async function fetchKnowledgeOrg(): Promise<KnowledgeOrgPayload> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/knowledge");
+  return {
+    deployment_mode: payload.deployment_mode === "server" ? "server" : "local",
+    can_manage_local: payload.can_manage_local === true,
+    groups: Array.isArray(payload.groups) ? (payload.groups as KnowledgeGroup[]) : [],
+    partitions: Array.isArray(payload.partitions)
+      ? (payload.partitions as KnowledgePartitionInfo[])
+      : [],
+  };
+}
+
+export async function createKnowledgeGroup(input: {
+  name: string;
+  description?: string;
+}): Promise<KnowledgeGroup> {
+  const payload = await requestJson<{ group: KnowledgeGroup }>("/api/admin/groups", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return payload.group;
+}
+
+export async function updateKnowledgeGroup(
+  groupId: string,
+  input: { name?: string; description?: string | null },
+): Promise<KnowledgeGroup> {
+  const payload = await requestJson<{ group: KnowledgeGroup }>(
+    `/api/admin/groups/${encodeURIComponent(groupId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    },
+  );
+  return payload.group;
+}
+
+export async function deleteKnowledgeGroup(groupId: string): Promise<void> {
+  await requestJson<Record<string, unknown>>(
+    `/api/admin/groups/${encodeURIComponent(groupId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export interface CreatePartitionRequest {
+  path: string;
+  name?: string;
+  description?: string;
+  group_id?: string | null;
+  allow_owner_write?: boolean;
+}
+
+export interface PartitionMutationResult {
+  partition: KnowledgePartitionInfo;
+  scanned_files: number;
+  changes_count: number;
+  profile_compiling: boolean;
+}
+
+export async function createKnowledgePartition(
+  input: CreatePartitionRequest,
+): Promise<PartitionMutationResult> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/partitions", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  const scan = asRecord(payload.scan);
+  return {
+    partition: payload.partition as KnowledgePartitionInfo,
+    scanned_files: numberOf(scan?.scanned_files) ?? 0,
+    changes_count: numberOf(scan?.changes_count) ?? 0,
+    profile_compiling: payload.profile_compiling === true,
+  };
+}
+
+export async function updateKnowledgePartition(
+  partitionId: string,
+  input: { name?: string; description?: string | null; group_id?: string | null },
+): Promise<KnowledgePartitionInfo> {
+  const payload = await requestJson<{ partition: KnowledgePartitionInfo }>(
+    `/api/admin/partitions/${encodeURIComponent(partitionId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    },
+  );
+  return payload.partition;
+}
+
+export async function deleteKnowledgePartition(partitionId: string): Promise<void> {
+  await requestJson<Record<string, unknown>>(
+    `/api/admin/partitions/${encodeURIComponent(partitionId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function addPartitionRoot(
+  partitionId: string,
+  input: { path: string; name?: string; allow_owner_write?: boolean },
+): Promise<PartitionMutationResult & { root: PartitionRootInfo }> {
+  const payload = await requestJson<Record<string, unknown>>(
+    `/api/admin/partitions/${encodeURIComponent(partitionId)}/roots`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+  const scan = asRecord(payload.scan);
+  return {
+    partition: payload.partition as KnowledgePartitionInfo,
+    root: payload.root as PartitionRootInfo,
+    scanned_files: numberOf(scan?.scanned_files) ?? 0,
+    changes_count: numberOf(scan?.changes_count) ?? 0,
+    profile_compiling: payload.profile_compiling === true,
+  };
+}
+
+export async function removePartitionRoot(
+  partitionId: string,
+  workspaceId: string,
+): Promise<KnowledgePartitionInfo> {
+  const payload = await requestJson<{ partition: KnowledgePartitionInfo }>(
+    `/api/admin/partitions/${encodeURIComponent(partitionId)}/roots/${encodeURIComponent(workspaceId)}`,
+    { method: "DELETE" },
+  );
+  return payload.partition;
+}
+
+export async function scanPartition(
+  partitionId: string,
+  mode: "incremental" | "full" = "incremental",
+): Promise<ScanResult & { profile_compiling: boolean }> {
+  const payload = await requestJson<Record<string, unknown>>(
+    `/api/admin/partitions/${encodeURIComponent(partitionId)}/scan`,
+    {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    },
+  );
+  return {
+    results: Array.isArray(payload.results)
+      ? (payload.results as ScanResult["results"])
+      : [],
+    profile_compiling: payload.profile_compiling === true,
+  };
+}
+
 export interface CatalogQuery {
   workspace_id?: string;
+  partition_id?: string;
   path?: string;
   index_state?: string;
   limit?: number;
@@ -290,6 +444,7 @@ function normalizeCatalogFile(value: unknown): CatalogFile | null {
 export async function fetchCatalog(query: CatalogQuery = {}): Promise<CatalogResult> {
   const params = new URLSearchParams();
   if (query.workspace_id) params.set("workspace_id", query.workspace_id);
+  if (query.partition_id) params.set("partition_id", query.partition_id);
   if (query.path) {
     params.set("q", query.path);
     // 兼容旧版控制面使用 path / path_prefix 命名的实现。
@@ -442,6 +597,7 @@ export interface ChatRequestBody {
   session_id: string;
   page_url: string;
   workspace_id?: string;
+  partition_id?: string;
 }
 
 export interface RouteTracePayload {

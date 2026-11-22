@@ -84,6 +84,7 @@ import {
   type PendingApproval,
   type PluginRuntime,
 } from "./runtime.ts";
+import { KnowledgeOrgError, createKnowledgeOrgStore } from "./knowledge-org.ts";
 
 /**
  * 统一 HTTP + SSE 网关。
@@ -542,6 +543,8 @@ export interface SavaletServerOptions {
   handler?: AppRequestHandler;
   /** 实际加载的配置文件；只有本地模式且指向 local yaml 时才允许回写。 */
   config_path?: string | null;
+  /** 知识库分区/分组持久化文件路径；默认写入 data_dir/knowledge-org.json。 */
+  knowledge_org_path?: string;
   /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
   folder_picker?: () => Promise<FolderPickResult>;
   now?: () => number;
@@ -741,6 +744,17 @@ export async function createSavaletServer(
   const llm = options.llm ?? createLlmGateway(config, env);
   const cwd = options.cwd ?? process.cwd();
   const localConfigPath = localConfigPathFor(options.config_path, cwd);
+  const knowledgeOrgPath =
+    options.knowledge_org_path ??
+    (typeof env.SAVALET_KNOWLEDGE_ORG_PATH === "string" &&
+    env.SAVALET_KNOWLEDGE_ORG_PATH.length > 0
+      ? resolve(cwd, env.SAVALET_KNOWLEDGE_ORG_PATH)
+      : join(resolve(cwd, config.storage.data_dir), "knowledge-org.json"));
+  const knowledgeOrg = createKnowledgeOrgStore({
+    file_path: knowledgeOrgPath,
+    now: clock,
+  });
+  knowledgeOrg.syncWithWorkspaces(config.workspaces);
   const folderPicker = options.folder_picker ?? (() => pickFolderNatively(env));
   const services: AppServices = {
     ...(await createDefaultAppServices(config, options.ipc, llm, cwd, env)),
@@ -812,8 +826,12 @@ export async function createSavaletServer(
       if (payload && !isSessionRevoked(revokedSessions, payload.sid)) {
         if (deployment.mode === "local") {
           if (!isDirectLoopback(req)) return { authenticated: false, method: "none" };
-        } else if (req.method === "POST" && !isSameOriginStateChange(req)) {
-          // Cookie 鉴权下的跨站写操作一律拒绝，防止 CSRF。
+        } else if (
+          req.method !== "GET" &&
+          req.method !== "HEAD" &&
+          !isSameOriginStateChange(req)
+        ) {
+          // Cookie 鉴权下的跨站写操作（POST/PATCH/DELETE）一律拒绝，防止 CSRF。
           return { authenticated: false, method: "none" };
         }
         return {
@@ -955,6 +973,25 @@ export async function createSavaletServer(
       ? ownerContext(body.value as ChatInputLike, message)
       : buildGuestContext(body.value as ChatInputLike, message, ip, clock());
 
+    let activePartitionScope: string | null = null;
+    if (owner && typeof body.value.partition_id === "string" && body.value.partition_id.trim().length > 0) {
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      const partition = knowledgeOrg.findPartition(body.value.partition_id.trim());
+      if (partition && ctx.viewer.visible_scopes.includes(partition.scope)) {
+        // 仅在主人已有可见范围内收窄到目标分区（可保留 global 用于用户画像读取），绝不扩大权限。
+        const narrowed = [partition.scope];
+        if (ctx.viewer.visible_scopes.includes("global")) narrowed.push("global");
+        ctx.viewer.visible_scopes = narrowed;
+        activePartitionScope = partition.scope;
+        if (partition.roots.length === 1 && partition.roots[0]) {
+          ctx.location.workspace_id = partition.roots[0].workspace_id;
+        } else {
+          // 多目录分区不锁定单个 workspace_id，让 RAG、编目与目录画像自然覆盖整个分区。
+          delete ctx.location.workspace_id;
+        }
+      }
+    }
+
     // SSE 必须在校验通过后立即建流，避免模型耗时期间浏览器只能干等。
     if (stream) {
       startSse(res);
@@ -971,7 +1008,9 @@ export async function createSavaletServer(
         "context.assemble",
         ctx,
         {
-          scope: activeScopeFor(config, ctx.viewer.role, ctx.location.workspace_id),
+          scope:
+            activePartitionScope ??
+            activeScopeFor(config, ctx.viewer.role, ctx.location.workspace_id),
         },
       );
       if (hookResult.notes.length > 0) {
@@ -1162,6 +1201,7 @@ export async function createSavaletServer(
       ...remainingAliases,
     ]);
     const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+    knowledgeOrg.syncWithWorkspaces(config.workspaces);
     const ctx = ownerContext({}, "");
     activeAudit.record(
       ctx,
@@ -1387,6 +1427,7 @@ export async function createSavaletServer(
       config.workspaces = [...config.workspaces, workspace];
       addMcpScopesForWorkspace(workspace);
       const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
       const ctx = ownerContext({ workspace_id: workspace.id }, "");
       activeAudit.record(
         ctx,
@@ -1518,15 +1559,658 @@ export async function createSavaletServer(
       return;
     }
 
+    async function collectWorkspaceFileStats(): Promise<
+      Map<string, { file_count: number; indexed_count: number }>
+    > {
+      const counts = new Map<string, { file_count: number; indexed_count: number }>();
+      try {
+        const scopes = ownerVisibleScopes(config);
+        const seen = new Set<string>();
+        let pageOffset = 0;
+        let available = Number.POSITIVE_INFINITY;
+        while (pageOffset < available && pageOffset < 5000) {
+          const listing = await options.ipc.listCatalog({
+            visible_scopes: scopes,
+            limit: 500,
+            offset: pageOffset,
+          });
+          if (typeof listing.total === "number") available = listing.total;
+          const batch = Array.isArray(listing.files) ? listing.files : [];
+          if (batch.length === 0) break;
+          let progressed = 0;
+          for (const file of batch) {
+            if (seen.has(file.file_id)) continue;
+            seen.add(file.file_id);
+            progressed += 1;
+            const current = counts.get(file.workspace_id) ?? {
+              file_count: 0,
+              indexed_count: 0,
+            };
+            current.file_count += 1;
+            if (file.index_state === "indexed") current.indexed_count += 1;
+            counts.set(file.workspace_id, current);
+          }
+          if (progressed === 0 || batch.length < 500) break;
+          pageOffset += batch.length;
+        }
+      } catch {
+        // 数据面暂不可达时仍返回组织结构，统计数回落为 0。
+      }
+      return counts;
+    }
+
+    async function knowledgeOrgPayload(reqObj: IncomingMessage): Promise<Record<string, unknown>> {
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      const { groups, partitions } = knowledgeOrg.list();
+      const stats = await collectWorkspaceFileStats();
+      const enrichedPartitions = partitions.map((partition) => {
+        let totalFiles = 0;
+        let totalIndexed = 0;
+        const roots = partition.roots.map((root) => {
+          const stat = stats.get(root.workspace_id) ?? { file_count: 0, indexed_count: 0 };
+          totalFiles += stat.file_count;
+          totalIndexed += stat.indexed_count;
+          return {
+            ...root,
+            file_count: stat.file_count,
+            indexed_count: stat.indexed_count,
+          };
+        });
+        return {
+          ...partition,
+          file_count: totalFiles,
+          indexed_count: totalIndexed,
+          roots,
+        };
+      });
+      return {
+        deployment_mode: deployment.mode,
+        can_manage_local: deployment.mode === "local" && isDirectLoopback(reqObj),
+        groups,
+        partitions: enrichedPartitions,
+      };
+    }
+
+    function sendKnowledgeOrgError(resObj: ServerResponse, error: unknown): void {
+      if (error instanceof KnowledgeOrgError) {
+        sendFailure(resObj, error.status, error.code, { message: error.message });
+        return;
+      }
+      sendFailure(resObj, 500, "INTERNAL_ERROR");
+    }
+
+    if (path === "/api/admin/knowledge") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      sendJson(res, 200, await knowledgeOrgPayload(req));
+      return;
+    }
+
+    if (path === "/api/admin/groups") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const group = knowledgeOrg.createGroup({
+          name: typeof body.value.name === "string" ? body.value.name : "",
+          ...(typeof body.value.description === "string"
+            ? { description: body.value.description }
+            : {}),
+        });
+        sendJson(res, 200, { group });
+      } catch (error) {
+        sendKnowledgeOrgError(res, error);
+      }
+      return;
+    }
+
+    const groupRoute = /^\/api\/admin\/groups\/([^/]+)$/.exec(path);
+    if (groupRoute) {
+      if (req.method !== "PATCH" && req.method !== "DELETE") {
+        return sendMethodNotAllowed(res, "PATCH, DELETE");
+      }
+      if (!requireLocalMachineAdmin(req, res)) return;
+      let groupId = groupRoute[1] ?? "";
+      try {
+        groupId = decodeURIComponent(groupId);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (!WORKSPACE_ID_PATTERN.test(groupId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (req.method === "DELETE") {
+        try {
+          const result = knowledgeOrg.deleteGroup(groupId);
+          sendJson(res, 200, result);
+        } catch (error) {
+          sendKnowledgeOrgError(res, error);
+        }
+        return;
+      }
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const group = knowledgeOrg.updateGroup(groupId, {
+          ...(typeof body.value.name === "string" ? { name: body.value.name } : {}),
+          ...(body.value.description === null || typeof body.value.description === "string"
+            ? { description: body.value.description as string | null }
+            : {}),
+        });
+        sendJson(res, 200, { group });
+      } catch (error) {
+        sendKnowledgeOrgError(res, error);
+      }
+      return;
+    }
+
+    if (path === "/api/admin/partitions") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
+      if (!resolved.ok || !resolved.path) {
+        sendFailure(
+          res,
+          resolved.error === "PATH_FORBIDDEN" ? 403 : 400,
+          resolved.error ?? "INVALID_ARGUMENTS",
+        );
+        return;
+      }
+      if (typeof options.ipc.registerWorkspace !== "function") {
+        sendFailure(res, 501, "WORKSPACE_REGISTER_UNAVAILABLE");
+        return;
+      }
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      const groupId =
+        typeof body.value.group_id === "string" && body.value.group_id.trim().length > 0
+          ? body.value.group_id.trim()
+          : null;
+      if (groupId && !knowledgeOrg.findGroup(groupId)) {
+        sendFailure(res, 404, "GROUP_NOT_FOUND");
+        return;
+      }
+      if (
+        config.workspaces.some(
+          (workspace) =>
+            resolve(workspace.path).toLowerCase() === resolve(resolved.path!).toLowerCase(),
+        )
+      ) {
+        sendFailure(res, 409, "WORKSPACE_EXISTS");
+        return;
+      }
+      const partitionName =
+        typeof body.value.name === "string" && body.value.name.trim().length > 0
+          ? body.value.name.trim().slice(0, 80)
+          : basename(resolved.path);
+      const slug = workspaceSlug(partitionName);
+      const hash4 = createHash("sha256").update(resolved.path).digest("hex").slice(0, 4);
+      let workspaceId = `ws_${slug}_${hash4}`;
+      let suffixIndex = 1;
+      while (config.workspaces.some((workspace) => workspace.id === workspaceId)) {
+        workspaceId = `ws_${slug}_${hash4}_${suffixIndex}`;
+        suffixIndex += 1;
+      }
+      let scope = `ws:${slug}`;
+      if (
+        config.workspaces.some((workspace) => workspace.visibility === scope) ||
+        knowledgeOrg.findPartitionByScope(scope)
+      ) {
+        scope = `ws:${slug}-${hash4}`;
+      }
+      if (scope.startsWith("blog-public")) {
+        sendFailure(res, 403, "SCOPE_FORBIDDEN");
+        return;
+      }
+      const allowOwnerWrite = body.value.allow_owner_write === true;
+      const workspace: WorkspaceConfig = {
+        id: workspaceId,
+        name: partitionName,
+        path: resolved.path,
+        visibility: scope,
+        default_depth: "deep-index",
+        allow_owner_write: allowOwnerWrite,
+      };
+      let scan;
+      try {
+        scan = await options.ipc.registerWorkspace({
+          workspace_id: workspace.id,
+          root_path: workspace.path,
+          visibility: workspace.visibility,
+          default_depth: "deep-index",
+          allow_owner_write: workspace.allow_owner_write,
+        });
+      } catch {
+        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+        return;
+      }
+      config.workspaces = [...config.workspaces, workspace];
+      addMcpScopesForWorkspace(workspace);
+      const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      const partition = knowledgeOrg.createPartition({
+        name: partitionName,
+        ...(typeof body.value.description === "string"
+          ? { description: body.value.description }
+          : {}),
+        scope,
+        group_id: groupId,
+        root: {
+          workspace_id: workspace.id,
+          name: basename(resolved.path) || partitionName,
+          path: workspace.path,
+          allow_owner_write: workspace.allow_owner_write,
+          added_at: clock().toISOString(),
+        },
+      });
+      const ctx = ownerContext({ workspace_id: workspace.id }, "");
+      activeAudit.record(
+        ctx,
+        "workspace.register",
+        { workspace_id: workspace.id, partition_id: partition.id },
+        decisionOf(true, "ALLOWED"),
+      );
+      const profileCompiling = Boolean(services.corpus_profile);
+      if (services.corpus_profile) {
+        void services.corpus_profile
+          .getOrCompile(ctx, partition.id, partition.scope)
+          .catch(() => undefined);
+      }
+      sendJson(res, 200, {
+        partition,
+        scan,
+        profile_compiling: profileCompiling,
+        persisted,
+      });
+      return;
+    }
+
+    const partitionRootsCreate = /^\/api\/admin\/partitions\/([^/]+)\/roots$/.exec(path);
+    if (partitionRootsCreate) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      let partitionId = partitionRootsCreate[1] ?? "";
+      try {
+        partitionId = decodeURIComponent(partitionId);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (!WORKSPACE_ID_PATTERN.test(partitionId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      const targetPartition = knowledgeOrg.findPartition(partitionId);
+      if (!targetPartition) {
+        sendFailure(res, 404, "PARTITION_NOT_FOUND");
+        return;
+      }
+      if (targetPartition.protected || targetPartition.scope.startsWith("blog-public")) {
+        sendFailure(res, 403, "PARTITION_PROTECTED", {
+          message: "公开博客分区受保护，避免私有目录意外对访客可见；请新建独立分区后再挂载多目录。",
+        });
+        return;
+      }
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
+      if (!resolved.ok || !resolved.path) {
+        sendFailure(
+          res,
+          resolved.error === "PATH_FORBIDDEN" ? 403 : 400,
+          resolved.error ?? "INVALID_ARGUMENTS",
+        );
+        return;
+      }
+      if (typeof options.ipc.registerWorkspace !== "function") {
+        sendFailure(res, 501, "WORKSPACE_REGISTER_UNAVAILABLE");
+        return;
+      }
+      if (
+        config.workspaces.some(
+          (workspace) =>
+            resolve(workspace.path).toLowerCase() === resolve(resolved.path!).toLowerCase(),
+        )
+      ) {
+        sendFailure(res, 409, "WORKSPACE_EXISTS");
+        return;
+      }
+      const rootName =
+        typeof body.value.name === "string" && body.value.name.trim().length > 0
+          ? body.value.name.trim().slice(0, 80)
+          : basename(resolved.path);
+      const slug = workspaceSlug(rootName);
+      const hash4 = createHash("sha256").update(resolved.path).digest("hex").slice(0, 4);
+      let workspaceId = `ws_${slug}_${hash4}`;
+      let suffixIndex = 1;
+      while (config.workspaces.some((workspace) => workspace.id === workspaceId)) {
+        workspaceId = `ws_${slug}_${hash4}_${suffixIndex}`;
+        suffixIndex += 1;
+      }
+      const allowOwnerWrite = body.value.allow_owner_write === true;
+      // 与分区已有目录共享完全相同的 visibility（partition.scope），
+      // 从而让增量扫描、RAG 检索与统一 corpus_profile 自然聚合该分区下全部目录。
+      const workspace: WorkspaceConfig = {
+        id: workspaceId,
+        name: rootName,
+        path: resolved.path,
+        visibility: targetPartition.scope,
+        default_depth: "deep-index",
+        allow_owner_write: allowOwnerWrite,
+      };
+      let scan;
+      try {
+        scan = await options.ipc.registerWorkspace({
+          workspace_id: workspace.id,
+          root_path: workspace.path,
+          visibility: workspace.visibility,
+          default_depth: "deep-index",
+          allow_owner_write: workspace.allow_owner_write,
+        });
+      } catch {
+        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+        return;
+      }
+      config.workspaces = [...config.workspaces, workspace];
+      addMcpScopesForWorkspace(workspace);
+      const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      const rootRecord = {
+        workspace_id: workspace.id,
+        name: rootName,
+        path: workspace.path,
+        allow_owner_write: workspace.allow_owner_write,
+        added_at: clock().toISOString(),
+      };
+      const updatedPartition = knowledgeOrg.addRoot(partitionId, rootRecord);
+      const ctx = ownerContext({ workspace_id: workspace.id }, "");
+      activeAudit.record(
+        ctx,
+        "workspace.register",
+        { workspace_id: workspace.id, partition_id: partitionId },
+        decisionOf(true, "ALLOWED"),
+      );
+      const profileCompiling = Boolean(services.corpus_profile);
+      if (services.corpus_profile) {
+        void services.corpus_profile
+          .getOrCompile(ctx, updatedPartition.id, updatedPartition.scope)
+          .catch(() => undefined);
+      }
+      sendJson(res, 200, {
+        partition: updatedPartition,
+        root: rootRecord,
+        scan,
+        profile_compiling: profileCompiling,
+        persisted,
+      });
+      return;
+    }
+
+    const partitionRootDelete = /^\/api\/admin\/partitions\/([^/]+)\/roots\/([^/]+)$/.exec(path);
+    if (partitionRootDelete) {
+      if (req.method !== "DELETE") return sendMethodNotAllowed(res, "DELETE");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      let partitionId = partitionRootDelete[1] ?? "";
+      let workspaceId = partitionRootDelete[2] ?? "";
+      try {
+        partitionId = decodeURIComponent(partitionId);
+        workspaceId = decodeURIComponent(workspaceId);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (!WORKSPACE_ID_PATTERN.test(partitionId) || !WORKSPACE_ID_PATTERN.test(workspaceId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      const targetPartition = knowledgeOrg.findPartition(partitionId);
+      if (!targetPartition) {
+        sendFailure(res, 404, "PARTITION_NOT_FOUND");
+        return;
+      }
+      if (!targetPartition.roots.some((root) => root.workspace_id === workspaceId)) {
+        sendFailure(res, 404, "WORKSPACE_NOT_FOUND");
+        return;
+      }
+      if (targetPartition.roots.length <= 1) {
+        sendFailure(res, 409, "LAST_ROOT_FORBIDDEN", {
+          message: "最后一个目录不可单独移除，请直接删除整个分区。",
+        });
+        return;
+      }
+      if (typeof options.ipc.unregisterWorkspace !== "function") {
+        sendFailure(res, 501, "WORKSPACE_UNREGISTER_UNAVAILABLE");
+        return;
+      }
+      try {
+        await options.ipc.unregisterWorkspace({ workspace_id: workspaceId });
+      } catch {
+        sendFailure(res, 502, "WORKSPACE_UNREGISTER_FAILED");
+        return;
+      }
+      const removedWs = config.workspaces.find((item) => item.id === workspaceId);
+      config.workspaces = config.workspaces.filter((item) => item.id !== workspaceId);
+      if (removedWs) {
+        const removedAliases = new Set(workspaceScopeAliases(removedWs));
+        const remainingAliases = new Set(config.workspaces.flatMap(workspaceScopeAliases));
+        replaceMcpScopes([
+          ...config.mcp.allowed_scopes.filter(
+            (scope) => !removedAliases.has(scope) || remainingAliases.has(scope),
+          ),
+          ...remainingAliases,
+        ]);
+      }
+      const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      const updatedPartition = knowledgeOrg.removeRoot(partitionId, workspaceId);
+      const ctx = ownerContext({}, "");
+      activeAudit.record(
+        ctx,
+        "workspace.unregister",
+        { workspace_id: workspaceId, partition_id: partitionId },
+        decisionOf(true, "ALLOWED"),
+      );
+      if (services.corpus_profile) {
+        void services.corpus_profile
+          .getOrCompile(ctx, updatedPartition.id, updatedPartition.scope)
+          .catch(() => undefined);
+      }
+      sendJson(res, 200, {
+        partition: updatedPartition,
+        removed_workspace_id: workspaceId,
+        persisted,
+      });
+      return;
+    }
+
+    const partitionScanRoute = /^\/api\/admin\/partitions\/([^/]+)\/scan$/.exec(path);
+    if (partitionScanRoute) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      let partitionId = partitionScanRoute[1] ?? "";
+      try {
+        partitionId = decodeURIComponent(partitionId);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (!WORKSPACE_ID_PATTERN.test(partitionId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      const targetPartition = knowledgeOrg.findPartition(partitionId);
+      if (!targetPartition) {
+        sendFailure(res, 404, "PARTITION_NOT_FOUND");
+        return;
+      }
+      const body = await readJsonBody(req, CHAT_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const mode = body.value.mode === "full" ? "full" : "incremental";
+      const ctx = ownerContext({}, "");
+      activeAudit.record(
+        ctx,
+        "workspace.scan",
+        { partition_id: partitionId, mode },
+        decisionOf(true, "ALLOWED"),
+      );
+      try {
+        const results = [];
+        for (const root of targetPartition.roots) {
+          const result = await options.ipc.scanWorkspace({
+            workspace_id: root.workspace_id,
+            mode,
+          });
+          results.push({ workspace_id: root.workspace_id, ...result });
+        }
+        const profileCompiling = Boolean(services.corpus_profile);
+        if (services.corpus_profile) {
+          void services.corpus_profile
+            .getOrCompile(ctx, targetPartition.id, targetPartition.scope)
+            .catch(() => undefined);
+        }
+        sendJson(res, 200, {
+          partition_id: partitionId,
+          results,
+          profile_compiling: profileCompiling,
+        });
+      } catch {
+        sendFailure(res, 502, "SCAN_FAILED");
+      }
+      return;
+    }
+
+    const partitionRoute = /^\/api\/admin\/partitions\/([^/]+)$/.exec(path);
+    if (partitionRoute) {
+      if (req.method !== "PATCH" && req.method !== "DELETE") {
+        return sendMethodNotAllowed(res, "PATCH, DELETE");
+      }
+      if (!requireLocalMachineAdmin(req, res)) return;
+      let partitionId = partitionRoute[1] ?? "";
+      try {
+        partitionId = decodeURIComponent(partitionId);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (!WORKSPACE_ID_PATTERN.test(partitionId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      if (req.method === "PATCH") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        try {
+          const partition = knowledgeOrg.updatePartition(partitionId, {
+            ...(typeof body.value.name === "string" ? { name: body.value.name } : {}),
+            ...(body.value.description === null || typeof body.value.description === "string"
+              ? { description: body.value.description as string | null }
+              : {}),
+            ...(body.value.group_id === null || typeof body.value.group_id === "string"
+              ? { group_id: body.value.group_id as string | null }
+              : {}),
+          });
+          sendJson(res, 200, { partition });
+        } catch (error) {
+          sendKnowledgeOrgError(res, error);
+        }
+        return;
+      }
+      const targetPartition = knowledgeOrg.findPartition(partitionId);
+      if (!targetPartition) {
+        sendFailure(res, 404, "PARTITION_NOT_FOUND");
+        return;
+      }
+      if (targetPartition.protected || targetPartition.scope.startsWith("blog-public")) {
+        sendFailure(res, 403, "PARTITION_PROTECTED");
+        return;
+      }
+      if (typeof options.ipc.unregisterWorkspace !== "function") {
+        sendFailure(res, 501, "WORKSPACE_UNREGISTER_UNAVAILABLE");
+        return;
+      }
+      const removedIds: string[] = [];
+      try {
+        for (const root of targetPartition.roots) {
+          await options.ipc.unregisterWorkspace({ workspace_id: root.workspace_id });
+          removedIds.push(root.workspace_id);
+        }
+      } catch {
+        sendFailure(res, 502, "WORKSPACE_UNREGISTER_FAILED");
+        return;
+      }
+      const removedSet = new Set(removedIds);
+      const removedWorkspaces = config.workspaces.filter((item) => removedSet.has(item.id));
+      const removedAliases = new Set(removedWorkspaces.flatMap(workspaceScopeAliases));
+      config.workspaces = config.workspaces.filter((item) => !removedSet.has(item.id));
+      const remainingAliases = new Set(config.workspaces.flatMap(workspaceScopeAliases));
+      replaceMcpScopes([
+        ...config.mcp.allowed_scopes.filter(
+          (scope) => !removedAliases.has(scope) || remainingAliases.has(scope),
+        ),
+        ...remainingAliases,
+      ]);
+      const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      const deleted = knowledgeOrg.deletePartition(partitionId);
+      const ctx = ownerContext({}, "");
+      activeAudit.record(
+        ctx,
+        "workspace.unregister",
+        { partition_id: partitionId, workspace_ids: removedIds },
+        decisionOf(true, "ALLOWED"),
+      );
+      sendJson(res, 200, {
+        deleted,
+        unregistered_workspace_ids: removedIds,
+        persisted,
+      });
+      return;
+    }
+
     if (path === "/api/admin/catalog") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       const workspaceId = (url.searchParams.get("workspace_id") ?? "").trim();
+      const partitionId = (url.searchParams.get("partition_id") ?? "").trim();
       if (
         workspaceId.length > 0 &&
         !config.workspaces.some((workspace) => workspace.id === workspaceId)
       ) {
         sendFailure(res, 403, "SCOPE_FORBIDDEN");
         return;
+      }
+      let scopedVisibleScopes = ownerVisibleScopes(config);
+      if (partitionId.length > 0) {
+        knowledgeOrg.syncWithWorkspaces(config.workspaces);
+        const partition = knowledgeOrg.findPartition(partitionId);
+        if (!partition) {
+          sendFailure(res, 404, "PARTITION_NOT_FOUND");
+          return;
+        }
+        if (!scopedVisibleScopes.includes(partition.scope)) {
+          sendFailure(res, 403, "SCOPE_FORBIDDEN");
+          return;
+        }
+        scopedVisibleScopes = [partition.scope];
       }
       const indexState = url.searchParams.get("index_state");
       if (indexState !== null && !INDEX_STATES.has(indexState)) {
@@ -1544,12 +2228,12 @@ export async function createSavaletServer(
       activeAudit.record(
         ctx,
         "catalog.read",
-        { workspace_id: workspaceId || "all" },
+        { workspace_id: workspaceId || partitionId || "all" },
         decisionOf(true, "ALLOWED"),
       );
       try {
         const baseParams = {
-          visible_scopes: ownerVisibleScopes(config),
+          visible_scopes: scopedVisibleScopes,
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
           ...(indexState ? { filters: { index_state: indexState as IndexState } } : {}),
         };

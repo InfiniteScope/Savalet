@@ -13,6 +13,10 @@ import { RefreshIcon } from "./icons.tsx";
 export interface CatalogPanelProps {
   workspaces: WorkspaceInfo[];
   canManage: boolean;
+  /** 指定分区时自动限定只浏览该分区下所有目录已入库的文档。 */
+  partitionId?: string;
+  /** 嵌入分区详情页时隐藏外层标题，保持布局紧凑清晰。 */
+  compact?: boolean;
   /** 外部工作区变更时递增，触发重新拉取。 */
   refreshToken?: number;
 }
@@ -102,7 +106,13 @@ function SliceLines({ slice }: { slice: DocumentSlice }) {
   );
 }
 
-export function CatalogPanel({ workspaces, canManage, refreshToken = 0 }: CatalogPanelProps) {
+export function CatalogPanel({
+  workspaces,
+  canManage,
+  partitionId,
+  compact = false,
+  refreshToken = 0,
+}: CatalogPanelProps) {
   const [workspaceFilter, setWorkspaceFilter] = useState("");
   const [pathQuery, setPathQuery] = useState("");
   const [stateFilter, setStateFilter] = useState("");
@@ -113,6 +123,11 @@ export function CatalogPanel({ workspaces, canManage, refreshToken = 0 }: Catalo
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const requestRef = useRef(0);
+
+  useEffect(() => {
+    setWorkspaceFilter("");
+    setPreview(null);
+  }, [partitionId]);
 
   const workspaceName = useCallback(
     (workspaceId: string): string => {
@@ -130,6 +145,7 @@ export function CatalogPanel({ workspaces, canManage, refreshToken = 0 }: Catalo
     setError("");
     try {
       const result = await fetchCatalog({
+        ...(partitionId && !workspaceFilter ? { partition_id: partitionId } : {}),
         ...(workspaceFilter ? { workspace_id: workspaceFilter } : {}),
         ...(pathQuery.trim().length > 0 ? { path: pathQuery.trim() } : {}),
         ...(stateFilter ? { index_state: stateFilter } : {}),
@@ -147,7 +163,7 @@ export function CatalogPanel({ workspaces, canManage, refreshToken = 0 }: Catalo
     } finally {
       if (requestRef.current === requestId) setLoading(false);
     }
-  }, [canManage, workspaceFilter, pathQuery, stateFilter]);
+  }, [canManage, partitionId, workspaceFilter, pathQuery, stateFilter]);
 
   useEffect(() => {
     if (!canManage) return;
@@ -279,28 +295,32 @@ export function CatalogPanel({ workspaces, canManage, refreshToken = 0 }: Catalo
   return (
     <section className="catalog-panel">
       <div className="panel-head">
-        <h3 className="panel-title">RAG 知识库</h3>
+        <h3 className="panel-title">{compact ? "分区内已入 RAG 文档" : "RAG 知识库"}</h3>
         <button type="button" className="ghost-btn" onClick={() => void loadCatalog()} disabled={loading}>
           <RefreshIcon />
           {loading ? "读取中…" : "刷新"}
         </button>
       </div>
-      <p className="panel-hint">已入索引的目录文件。点击任意文件可在侧栏内阅读带行号的原文切片。</p>
+      {!compact ? (
+        <p className="panel-hint">已入索引的目录文件。点击任意文件可在侧栏内阅读带行号的原文切片。</p>
+      ) : null}
 
       <div className="catalog-filters">
-        <select
-          className="select-input"
-          aria-label="按工作区筛选"
-          value={workspaceFilter}
-          onChange={(event) => setWorkspaceFilter(event.target.value)}
-        >
-          <option value="">全部工作区</option>
-          {workspaces.map((workspace) => (
-            <option key={workspace.id} value={workspace.id}>
-              {workspace.name}
-            </option>
-          ))}
-        </select>
+        {workspaces.length > 1 || !compact ? (
+          <select
+            className="select-input"
+            aria-label="按目录筛选"
+            value={workspaceFilter}
+            onChange={(event) => setWorkspaceFilter(event.target.value)}
+          >
+            <option value="">{compact ? "本分区全部目录" : "全部工作区"}</option>
+            {workspaces.map((workspace) => (
+              <option key={workspace.id} value={workspace.id}>
+                {workspace.name}
+              </option>
+            ))}
+          </select>
+        ) : null}
         <input
           className="text-input"
           type="search"
