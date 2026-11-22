@@ -66,6 +66,18 @@ export interface EmbeddingConfig {
   bridge_endpoint: string;
 }
 
+export type DocumentParserProvider = "builtin" | "mineru-local" | "mineru-cloud" | "disabled";
+
+export interface DocumentParserConfig {
+  provider: DocumentParserProvider;
+  bridge_endpoint: string;
+  timeout_ms: number;
+  max_file_mb: number;
+  mineru_local_url: string;
+  mineru_api_host: string;
+  mineru_api_key_env: string;
+}
+
 export interface WebToolsConfig {
   enabled: boolean;
   timeout_ms: number;
@@ -108,6 +120,7 @@ export interface SavaletAppConfig {
   workspaces: WorkspaceConfig[];
   llm: LlmConfig;
   embedding: EmbeddingConfig;
+  document_parser: DocumentParserConfig;
   web_tools: WebToolsConfig;
   plugins: Record<string, PluginSwitch>;
   local_admin: LocalAdminConfig;
@@ -472,6 +485,19 @@ function normalizeEmbeddingProvider(
   }
 }
 
+function normalizeDocumentParserProvider(value: unknown): DocumentParserProvider {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  switch (raw) {
+    case "builtin":
+    case "mineru-local":
+    case "mineru-cloud":
+    case "disabled":
+      return raw;
+    default:
+      return "builtin";
+  }
+}
+
 function normalizeDeploymentMode(value: unknown): DeploymentMode {
   const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
   return raw === "server" ? "server" : "local";
@@ -564,6 +590,7 @@ export function normalizeAppConfig(
   const storageRaw = recordOf(raw.storage);
   const llmRaw = recordOf(raw.llm);
   const embedRaw = recordOf(raw.embedding);
+  const parserRaw = recordOf(raw.document_parser);
   const webRaw = recordOf(raw.web_tools);
   const adminRaw = recordOf(raw.local_admin);
   const consoleRaw = recordOf(raw.web_console);
@@ -657,6 +684,42 @@ export function normalizeAppConfig(
         "embedding.bridge_endpoint",
       ),
     },
+    document_parser: {
+      provider: normalizeDocumentParserProvider(
+        env.SAVALET_DOCUMENT_PARSER_PROVIDER ?? parserRaw.provider,
+      ),
+      bridge_endpoint: requireLoopbackHttpUrl(
+        stringOf(
+          env.SAVALET_PARSE_BRIDGE_ENDPOINT ?? parserRaw.bridge_endpoint,
+          "http://127.0.0.1:8789/parse",
+        ),
+        "document_parser.bridge_endpoint",
+      ),
+      timeout_ms: integerOf(
+        env.SAVALET_DOCUMENT_PARSER_TIMEOUT_MS ?? parserRaw.timeout_ms,
+        120_000,
+        5_000,
+        600_000,
+      ),
+      max_file_mb: integerOf(
+        env.SAVALET_DOCUMENT_PARSER_MAX_FILE_MB ?? parserRaw.max_file_mb,
+        64,
+        4,
+        256,
+      ),
+      mineru_local_url: (() => {
+        const rawUrl = stringOf(env.SAVALET_MINERU_LOCAL_URL ?? parserRaw.mineru_local_url, "");
+        return rawUrl ? requireHttpUrl(rawUrl, "document_parser.mineru_local_url") : "";
+      })(),
+      mineru_api_host: requireHttpUrl(
+        stringOf(
+          env.SAVALET_MINERU_API_HOST ?? parserRaw.mineru_api_host,
+          "https://mineru.net",
+        ),
+        "document_parser.mineru_api_host",
+      ),
+      mineru_api_key_env: stringOf(parserRaw.mineru_api_key_env, "SAVALET_MINERU_API_KEY"),
+    },
     web_tools: {
       enabled: booleanOf(webRaw.enabled, true),
       timeout_ms: integerOf(webRaw.timeout_ms, 10_000, 100, 120_000),
@@ -741,6 +804,16 @@ export function readEmbedApiKey(
 ): string | null {
   const name = config.embedding.api_key_env;
   const value = env[name] ?? env.SAVALET_EMBED_API_KEY;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** 可选 MinerU Cloud API Key 只从环境变量读取，绝不写入配置文件或返回给客户端。 */
+export function readMinerUApiKey(
+  config: DocumentParserConfig,
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const name = config.mineru_api_key_env || "SAVALET_MINERU_API_KEY";
+  const value = env[name] ?? env.SAVALET_MINERU_API_KEY;
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 

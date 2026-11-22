@@ -20,6 +20,7 @@ pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".nuxt",
     ".savalet",
     "__pycache__",
+    "__MACOSX",
     ".venv",
 ];
 

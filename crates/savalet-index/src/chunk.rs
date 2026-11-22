@@ -206,7 +206,7 @@ pub fn source_type_for(rel_path: &str, mime: &str) -> EvidenceSourceType {
 
     if matches!(
         extension.as_str(),
-        "md" | "markdown" | "mdx" | "html" | "htm" | "rst"
+        "md" | "markdown" | "mdx" | "html" | "htm" | "rst" | "pdf" | "docx" | "pptx" | "xlsx" | "epub"
     ) || mime == "text/markdown"
     {
         return EvidenceSourceType::Article;
@@ -217,7 +217,7 @@ pub fn source_type_for(rel_path: &str, mime: &str) -> EvidenceSourceType {
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "c"
             | "h" | "cc" | "cpp" | "cxx" | "hpp" | "cs" | "rb" | "php" | "sh" | "bash"
             | "zsh" | "ps1" | "sql" | "json" | "yaml" | "yml" | "toml" | "xml" | "css"
-            | "scss" | "less" | "vue" | "svelte"
+            | "scss" | "less" | "vue" | "svelte" | "ipynb" | "tex" | "bib" | "m"
     ) {
         return EvidenceSourceType::Code;
     }

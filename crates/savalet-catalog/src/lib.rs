@@ -15,7 +15,8 @@ mod store;
 mod time;
 
 pub use meta::{
-    classify_mime, is_indexable_mime, is_markdown_mime, parse_frontmatter_times, FrontmatterTimes,
+    classify_mime, is_indexable_mime, is_markdown_mime, is_rich_document_mime,
+    parse_frontmatter_times, FrontmatterTimes,
 };
 pub use store::SqliteCatalog;
 pub use time::{mtime_nanos, normalize_datetime, now_iso};
@@ -27,15 +28,19 @@ use savalet_security::{SecurityError, WorkspaceRoot};
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// 默认允许进入正文索引的最大文件大小（4 MiB）。
+/// 默认允许进入正文索引的纯文本/代码文件最大体积（4 MiB）。
 /// 超过上限的文件仍然编目，只是不读取正文，避免扫描被超大日志拖慢。
 pub const DEFAULT_MAX_INDEXABLE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 默认允许进入富文档解析（PDF / Office / EPUB 等）的最大文件体积（64 MiB）。
+pub const DEFAULT_MAX_RICH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 编目存储配置。
 #[derive(Debug, Clone)]
 pub struct CatalogConfig {
     pub db_path: PathBuf,
     pub max_indexable_bytes: u64,
+    pub max_rich_bytes: u64,
 }
 
 impl Default for CatalogConfig {
@@ -43,6 +48,7 @@ impl Default for CatalogConfig {
         Self {
             db_path: PathBuf::from(".savalet/data/savalet.sqlite"),
             max_indexable_bytes: DEFAULT_MAX_INDEXABLE_BYTES,
+            max_rich_bytes: DEFAULT_MAX_RICH_BYTES,
         }
     }
 }

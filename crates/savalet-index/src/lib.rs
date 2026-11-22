@@ -11,6 +11,7 @@
 
 mod chunk;
 mod embedding;
+mod parser;
 mod store;
 
 pub use chunk::{
@@ -19,6 +20,7 @@ pub use chunk::{
 pub use embedding::{
     cosine_similarity, EmbeddingProvider, HashingEmbedding, LoopbackHttpEmbedding,
 };
+pub use parser::{DocumentParser, LoopbackHttpDocumentParser, ParsedContent};
 pub use store::SqliteIndex;
 
 use savalet_catalog::CatalogError;
@@ -58,6 +60,8 @@ pub enum IndexError {
     Io(#[from] std::io::Error),
     #[error("向量化错误: {0}")]
     Embedding(String),
+    #[error("文档解析错误: {0}")]
+    Parse(String),
 }
 
 /// 检索与切片引擎抽象。

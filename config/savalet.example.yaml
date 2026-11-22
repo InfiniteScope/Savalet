@@ -52,6 +52,17 @@ embedding:
   api_key_env: SAVALET_EMBED_API_KEY
   dimensions: 1536
 
+# 富文档多格式解析配置（D020：默认全本机 builtin，支持 PDF/DOCX/PPTX/XLSX/EPUB/IPYNB/HTML）
+document_parser:
+  provider: builtin                # builtin | mineru-local | mineru-cloud（仅显式配置时启用）
+  bridge_endpoint: http://127.0.0.1:8789/parse
+  timeout_ms: 120000
+  max_file_mb: 64
+  # 可选：高精度公式/表格/扫描 PDF 外挂（取消注释按需启用，失败自动回退 builtin）
+  # mineru_local_url: http://127.0.0.1:8000
+  # mineru_api_host: https://mineru.net
+  # mineru_api_key_env: SAVALET_MINERU_API_KEY
+
 # 轻量联网工具配置（D014：OpenCode 风格 webfetch，内置防 SSRF）
 web_tools:
   enabled: true

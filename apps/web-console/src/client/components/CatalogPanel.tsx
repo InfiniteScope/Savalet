@@ -339,6 +339,7 @@ export function CatalogPanel({
           <option value="indexed">已索引</option>
           <option value="pending">待索引</option>
           <option value="skipped">已跳过</option>
+          <option value="failed">失败</option>
         </select>
       </div>
 
@@ -361,7 +362,7 @@ export function CatalogPanel({
               type="button"
               className="catalog-item"
               onClick={() => void openFile(file)}
-              title={file.rel_path}
+              title={file.error_message ? `${file.rel_path}\n${file.error_message}` : file.rel_path}
             >
               <span className="catalog-item-main">
                 <span className="catalog-item-name">{basename(file.rel_path)}</span>
@@ -377,6 +378,18 @@ export function CatalogPanel({
                 <span>{formatDate(file.source_updated_at ?? file.indexed_at)}</span>
                 <span>{formatSize(file.size_bytes)}</span>
               </span>
+              {file.error_message &&
+              (file.index_state === "skipped" || file.index_state === "failed") ? (
+                <span
+                  className={
+                    file.index_state === "failed"
+                      ? "catalog-item-reason catalog-item-reason-failed"
+                      : "catalog-item-reason"
+                  }
+                >
+                  {file.error_message}
+                </span>
+              ) : null}
             </button>
           </li>
         ))}

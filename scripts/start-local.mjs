@@ -18,6 +18,7 @@ import {
   findConfigPath,
   loadAppConfig,
   loadDotEnvFiles,
+  parserFingerprint,
   readEmbedApiKey,
   readOwnerToken,
   startServerFromConfig,
@@ -54,27 +55,42 @@ if (!ownerTokenConfigured && config.deployment.mode === "local") {
 
 let bridge = null;
 const embedProvider = config.embedding.provider;
-const needsBridge =
+const needsEmbedBridge =
   embedProvider === "remote_openai_compat" ||
   embedProvider === "loopback_http" ||
   embedProvider === "bridge";
+const needsParseBridge = config.document_parser.provider !== "disabled";
 
-if (needsBridge) {
+if (needsEmbedBridge || needsParseBridge) {
   const embedKey = readEmbedApiKey(config, process.env);
-  if (embedKey) {
-    bridge = createEmbeddingBridgeServer({ config, env: process.env });
-    await bridge.listen();
+  bridge = createEmbeddingBridgeServer({
+    config,
+    env: process.env,
+    savalet_logger: savaletLogger,
+  });
+  await bridge.listen();
+  if (needsEmbedBridge && embedKey) {
     process.env.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint ?? config.embedding.bridge_endpoint;
     console.log(
-      `[1/3] 回环 Embedding 桥已启动：${bridge.endpoint} -> ${config.embedding.model} (${config.embedding.dimensions} 维)`,
+      `[1/3] 回环桥已启动：Embedding ${bridge.endpoint} -> ${config.embedding.model} (${config.embedding.dimensions} 维)`,
+    );
+  } else if (needsEmbedBridge) {
+    console.warn(
+      `[1/3] 回环桥已启动（仅富文档解析）；未检测到 ${config.embedding.api_key_env}，检索将按纯词法 FTS5 降级运行`,
     );
   } else {
-    console.warn(
-      `[1/3] 未检测到 ${config.embedding.api_key_env}，将按纯词法 FTS5 降级运行`,
+    console.log(`[1/3] 回环文档解析桥已启动：${bridge.parse_endpoint}`);
+  }
+  if (needsParseBridge) {
+    process.env.SAVALET_PARSE_BRIDGE_ENDPOINT =
+      bridge.parse_endpoint ?? config.document_parser.bridge_endpoint;
+    process.env.SAVALET_DOCUMENT_PARSER_FINGERPRINT = parserFingerprint(config.document_parser);
+    console.log(
+      `      富文档解析：${process.env.SAVALET_PARSE_BRIDGE_ENDPOINT}（模式 ${config.document_parser.provider}，上限 ${config.document_parser.max_file_mb} MiB）`,
     );
   }
 } else {
-  console.log(`[1/3] Embedding 模式：${embedProvider}（无需启动回环代理桥）`);
+  console.log(`[1/3] Embedding 模式：${embedProvider}，富文档解析已关闭（无需启动回环桥）`);
 }
 
 function resolveSavaletdBinary() {

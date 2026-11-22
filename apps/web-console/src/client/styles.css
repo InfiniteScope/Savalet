@@ -1943,6 +1943,19 @@ button {
   font-size: 9.8px;
 }
 
+.catalog-item-reason {
+  grid-column: 1 / -1;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 10.6px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.catalog-item-reason-failed {
+  color: var(--danger);
+}
+
 .catalog-preview-head {
   display: flex;
   flex-wrap: wrap;

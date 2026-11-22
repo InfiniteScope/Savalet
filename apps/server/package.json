@@ -22,7 +22,10 @@
     "@savalet/profile-corpus": "workspace:*",
     "@savalet/profile-user": "workspace:*",
     "@savalet/tool-runtime": "workspace:*",
-    "@savalet/web-tools": "workspace:*"
+    "@savalet/web-tools": "workspace:*",
+    "jszip": "^3.10.2",
+    "mammoth": "^1.13.0",
+    "pdfjs-dist": "^6.5.438"
   },
   "scripts": {
     "test": "node --test \"src/**/*.test.ts\""

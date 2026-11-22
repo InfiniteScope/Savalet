@@ -104,6 +104,17 @@
 - **读为主 + 受控草稿回流**：对外暴露 4 个高频极简 MCP 工具（`savalet_brief`、`savalet_slice_evidence`、`savalet_get_user_profile`、`savalet_propose_profile_draft`，并保留 `savalet_search_evidence` 向后兼容）；外部 Agent 提交的偏好只能以 `status: "draft"` 写入待审队列，绝不允许直接写本地文件或跳过人工确认激活画像；
 - **双传输 + 零侵入一键接入**：同时支持 **MCP stdio**（本机客户端零配置拉起，复用同一常驻 `savaletd`）与 **MCP Streamable HTTP**（`POST /mcp` + Bearer Token，远程与多客户端共享同一常驻实例零冷启动），并配套通用 `skills/savalet-context/SKILL.md` 与 `savalet integrate` 一键配置生成命令。
 
+### D020：富文档多格式解析与解析产物持久化架构（方案二）
+
+为使论文（PDF）、办公文档（DOCX / PPTX / XLSX）、电子书（EPUB）、Notebook（IPYNB）与网页（HTML）完整纳入 Savalet 的分块检索、原文切片取证与知识归纳流程，同时守住“Rust 数据面零公网/零外部密钥、安全边界不可绕过、开箱即用”的底线，确定以下多格式解析方案：
+
+- **双档体积上限与扩展名支持**：纯文本/代码类文件维持 `4 MiB` 默认上限；富文档（`.pdf` / `.docx` / `.pptx` / `.xlsx` / `.epub` / `.ipynb` / `.html`）默认上限放宽至 **`64 MiB`**，覆盖中大型学术论文与课件；
+- **纯本机回环解析桥（复用 `127.0.0.1:8789`）**：Rust 数据面先完成规范化路径、工作区边界、软链接与 `blake3` 哈希校验，再仅向本机回环 `POST /parse` 投递字节流；解析进程严格隔离在 Node 控制面：
+  - **PDF 默认内置零外部依赖引擎**：借鉴 `dsh-knowledge` 实践，使用 `pdfjs-dist`（附带 CJK `cmaps`）在独立 `worker_threads` 线程内执行，带坐标行重组、双栏学术论文阅读顺序还原、`## Page N` 页标与硬超时防卡死；无文字层的扫描版 PDF 优雅降级为 `skipped` 并记录清晰提示；
+  - **Office / EPUB / Notebook / HTML**：`docx` 走 `mammoth`，`pptx` / `xlsx` / `epub` 走 `jszip`（带 `256 MiB` 解压体积上限防 Zip Bomb、严格数字序与共享字符串表拼接），`ipynb` 提取 Markdown + 代码单元（跳过内嵌大图），`html` 结构化转 Markdown；文本回退支持 UTF-8 与 `GB18030` 自动识别；
+  - **可选高精度外挂接口**：配置 `document_parser.provider` 支持 `builtin`（默认）| `mineru-local` | `mineru-cloud`；仅在主人显式配置时调用 MinerU，失败时自动回退内置解析并记录告警日志，绝不默认向任何外部云端上传本地文档；
+- **SQLite 解析产物缓存（`parsed_documents`）**：将解析后的结构化文本按 `(file_id, content_hash, parser_fingerprint)` 持久化到 SQLite，并在 `index.slice` 取证时复核磁盘 `blake3` 哈希与规范化路径后直接按行切片返回，既保证证据行号与 `## Page N` 稳定可溯，又避免增量扫描重复解析。
+
 ## 待验证
 
 ### V001：目录画像是否带来足够收益

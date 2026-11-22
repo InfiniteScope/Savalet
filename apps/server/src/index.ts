@@ -13,10 +13,13 @@ export {
   normalizeAppConfig,
   parseConfigYaml,
   readEmbedApiKey,
+  readMinerUApiKey,
   readOwnerToken,
   noteScopeForWorkspace,
   ownerVisibleScopes,
   workspaceRoot,
+  type DocumentParserConfig,
+  type DocumentParserProvider,
   type EmbeddingConfig,
   type GuestRateLimitConfig,
   type IpcConfig,
@@ -103,6 +106,15 @@ export {
   type EmbedBridgeOptions,
   type EmbedBridgeServer,
 } from "./embed-bridge.ts";
+
+export {
+  decodeTextBuffer,
+  htmlToMarkdown,
+  parseDocumentBuffer,
+  parserFingerprint,
+  type DocumentParseResult,
+  type ParseDocumentOptions,
+} from "./doc-parser.ts";
 
 export {
   KnowledgeOrgError,

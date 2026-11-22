@@ -39,6 +39,10 @@ pub struct RuntimeConfig {
     pub embedding_provider: String,
     pub embedding_dimensions: usize,
     pub embedding_bridge_endpoint: String,
+    pub document_parser_provider: String,
+    pub document_parser_bridge_endpoint: String,
+    pub document_parser_timeout_ms: u64,
+    pub document_parser_max_file_mb: u64,
     pub watcher_enabled: bool,
     pub debounce_ms: u64,
     pub reconcile_interval_secs: u64,
@@ -62,6 +66,8 @@ struct FileConfig {
     workspaces: Vec<WorkspaceConfig>,
     #[serde(default)]
     embedding: EmbeddingConfig,
+    #[serde(default)]
+    document_parser: DocumentParserFileConfig,
     #[serde(default)]
     watcher: WatcherFileConfig,
 }
@@ -129,6 +135,29 @@ impl Default for EmbeddingConfig {
 }
 
 #[derive(Debug, Deserialize)]
+struct DocumentParserFileConfig {
+    #[serde(default = "default_document_parser_provider")]
+    provider: String,
+    #[serde(default = "default_document_parser_bridge_endpoint")]
+    bridge_endpoint: String,
+    #[serde(default = "default_document_parser_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default = "default_document_parser_max_file_mb")]
+    max_file_mb: u64,
+}
+
+impl Default for DocumentParserFileConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_document_parser_provider(),
+            bridge_endpoint: default_document_parser_bridge_endpoint(),
+            timeout_ms: default_document_parser_timeout_ms(),
+            max_file_mb: default_document_parser_max_file_mb(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct WatcherFileConfig {
     #[serde(default = "default_watcher_enabled")]
     enabled: bool,
@@ -182,6 +211,22 @@ fn default_embedding_dimensions() -> usize {
 
 fn default_embedding_bridge_endpoint() -> String {
     "http://127.0.0.1:8789/embeddings".to_string()
+}
+
+fn default_document_parser_provider() -> String {
+    "builtin".to_string()
+}
+
+fn default_document_parser_bridge_endpoint() -> String {
+    "http://127.0.0.1:8789/parse".to_string()
+}
+
+fn default_document_parser_timeout_ms() -> u64 {
+    120_000
+}
+
+fn default_document_parser_max_file_mb() -> u64 {
+    64
 }
 
 fn default_watcher_enabled() -> bool {
@@ -277,6 +322,10 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
         embedding_provider: config.embedding.provider,
         embedding_dimensions: config.embedding.dimensions,
         embedding_bridge_endpoint: config.embedding.bridge_endpoint,
+        document_parser_provider: config.document_parser.provider,
+        document_parser_bridge_endpoint: config.document_parser.bridge_endpoint,
+        document_parser_timeout_ms: config.document_parser.timeout_ms.clamp(5_000, 600_000),
+        document_parser_max_file_mb: config.document_parser.max_file_mb.clamp(4, 256),
         watcher_enabled: config.watcher.enabled,
         debounce_ms: config.watcher.debounce_ms.max(50),
         reconcile_interval_secs: config.watcher.reconcile_interval_secs,

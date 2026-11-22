@@ -5,7 +5,8 @@ use savalet_catalog::{
     CatalogConfig, CatalogError, CatalogStore, SqliteCatalog, DEFAULT_MAX_INDEXABLE_BYTES,
 };
 use savalet_index::{
-    EmbeddingProvider, IndexError, SearchEngine, SqliteIndex, DEFAULT_MAX_SLICE_LINES,
+    DocumentParser, EmbeddingProvider, IndexError, SearchEngine, SqliteIndex,
+    DEFAULT_MAX_SLICE_LINES,
 };
 use savalet_protocol::{
     CatalogListParams, CatalogListResult, ChangesRecentParams, ChangesRecentResult, FileRecord,
@@ -112,21 +113,37 @@ impl Daemon {
     ///
     /// 先扫描再对外服务，保证 `system.health` 返回时索引已经可用；
     /// 单个工作区失败只记录日志，不影响其他工作区启动。
+    #[allow(dead_code)]
     pub fn new(
         config: &RuntimeConfig,
         policy: Arc<SecurityPolicy>,
         embedder: Option<Arc<dyn EmbeddingProvider>>,
     ) -> Result<Self, DaemonError> {
+        Self::new_with_parser(config, policy, embedder, None)
+    }
+
+    pub fn new_with_parser(
+        config: &RuntimeConfig,
+        policy: Arc<SecurityPolicy>,
+        embedder: Option<Arc<dyn EmbeddingProvider>>,
+        parser: Option<Arc<dyn DocumentParser>>,
+    ) -> Result<Self, DaemonError> {
+        let max_rich_bytes = config
+            .document_parser_max_file_mb
+            .clamp(4, 256)
+            .saturating_mul(1024 * 1024);
         let catalog = Arc::new(SqliteCatalog::open(
             CatalogConfig {
                 db_path: config.db_path.clone(),
                 max_indexable_bytes: DEFAULT_MAX_INDEXABLE_BYTES,
+                max_rich_bytes,
             },
             Arc::clone(&policy),
         )?);
-        let index = Arc::new(SqliteIndex::with_options(
+        let index = Arc::new(SqliteIndex::with_options_and_parser(
             Arc::clone(&catalog),
             embedder,
+            parser,
             DEFAULT_MAX_SLICE_LINES,
         )?);
 

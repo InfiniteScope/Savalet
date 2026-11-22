@@ -48,14 +48,39 @@ pub fn classify_mime(rel_path: &str) -> &'static str {
         "xml" => "application/xml",
         "html" | "htm" => "text/html",
         "css" | "scss" | "less" => "text/css",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "tex" | "bib" => "text/x-tex",
+        "m" => "text/x-matlab",
         "vue" | "svelte" => "text/plain",
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "epub" => "application/epub+zip",
+        "ipynb" => "application/x-ipynb+json",
         _ => "application/octet-stream",
     }
 }
 
-/// 首版只索引纯文本类内容；PDF、图片、音视频按元数据收录但不做正文索引。
+/// 需要通过结构化解析器提取正文的富文档类型（PDF / Office / EPUB / Notebook / HTML）。
+pub fn is_rich_document_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/pdf"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/epub+zip"
+            | "application/x-ipynb+json"
+            | "text/html"
+    )
+}
+
+/// 可进入正文索引的 MIME 类型：涵盖纯文本/代码与受支持富文档；图片与音视频仅保留元数据编目。
 pub fn is_indexable_mime(mime: &str) -> bool {
     mime.starts_with("text/")
+        || is_rich_document_mime(mime)
         || matches!(
             mime,
             "application/json"
@@ -180,11 +205,30 @@ mod tests {
     }
 
     #[test]
-    fn classifies_text_and_binary() {
+    fn classifies_text_rich_documents_and_binary() {
         assert_eq!(classify_mime("content/post.md"), "text/markdown");
         assert_eq!(classify_mime("src/main.rs"), "text/x-rust");
+        assert_eq!(classify_mime("papers/2022---TKDE---GED.pdf"), "application/pdf");
+        assert_eq!(
+            classify_mime("docs/report.docx"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            classify_mime("slides/deck.pptx"),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        );
+        assert_eq!(
+            classify_mime("sheets/data.xlsx"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(classify_mime("books/guide.epub"), "application/epub+zip");
+        assert_eq!(classify_mime("nb/exp.ipynb"), "application/x-ipynb+json");
         assert_eq!(classify_mime("assets/photo.png"), "application/octet-stream");
         assert!(is_indexable_mime("text/markdown"));
+        assert!(is_indexable_mime("application/pdf"));
+        assert!(is_rich_document_mime("application/pdf"));
+        assert!(is_rich_document_mime("application/x-ipynb+json"));
+        assert!(!is_rich_document_mime("text/markdown"));
         assert!(!is_indexable_mime("application/octet-stream"));
     }
 }

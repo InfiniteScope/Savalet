@@ -2,16 +2,21 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { readEmbedApiKey, type SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
+import { parseDocumentBuffer, parserFingerprint } from "./doc-parser.ts";
+import type { SavaletLogger } from "./logger.ts";
 
 /**
- * 本机回环 Embedding 代理桥。
+ * 本机回环代理桥（Embedding + 富文档多格式解析）。
  *
  * Rust 数据面（`savaletd` / `savalet-index`）只通过本机 `127.0.0.1` HTTP 接口
- * 请求向量，不直接连接外部 HTTPS，也不持有智谱 GLM / OpenAI Embedding API Key。
- * 所有外部 HTTPS 鉴权请求与响应解析均留在本 Node.js 控制面内完成。
+ * 请求向量（`/embeddings`）与富文档解析（`/parse`），不直接连接外部 HTTPS，
+ * 也不持有智谱 GLM / OpenAI / MinerU API Key。
+ * 所有外部 HTTPS 鉴权请求与重型文档解析均隔离在本 Node.js 控制面内完成。
  */
 
 const EMBED_BODY_LIMIT = 256 * 1024;
+/** 允许最多 64 MiB 原始文件经 Base64 编码后（约 85.4 MiB + JSON 封装）投递。 */
+const PARSE_BODY_LIMIT = 96 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 export interface EmbedBridgeOptions {
@@ -19,11 +24,13 @@ export interface EmbedBridgeOptions {
   env?: Record<string, string | undefined>;
   timeout_ms?: number;
   fetch_impl?: typeof fetch;
+  savalet_logger?: SavaletLogger;
 }
 
 export interface EmbedBridgeServer {
   server: Server;
   endpoint: string | null;
+  parse_endpoint: string | null;
   listen(port?: number, host?: string): Promise<AddressInfo>;
   close(): Promise<void>;
 }
@@ -51,13 +58,16 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | null> {
+async function readJson(
+  req: IncomingMessage,
+  limitBytes: number = EMBED_BODY_LIMIT,
+): Promise<Record<string, unknown> | null> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buffer.length;
-    if (total > EMBED_BODY_LIMIT) return null;
+    if (total > limitBytes) return null;
     chunks.push(buffer);
   }
   try {
@@ -76,14 +86,18 @@ export function createEmbeddingBridgeServer(
   const { config } = options;
   const env = options.env ?? process.env;
   const fetchImpl = options.fetch_impl ?? globalThis.fetch;
+  const logger = options.savalet_logger;
   const timeoutMs = Math.max(500, options.timeout_ms ?? DEFAULT_TIMEOUT_MS);
   const upstreamUrl = resolveEmbeddingsUrl(config.embedding.base_url);
   const bridgeUrl = new URL(config.embedding.bridge_endpoint);
+  const parseUrl = new URL(config.document_parser.bridge_endpoint);
   const defaultPort = Number(bridgeUrl.port || 8789);
   const defaultHost = bridgeUrl.hostname.replace(/^\[|\]$/g, "") || "127.0.0.1";
   const bridgePath = bridgeUrl.pathname || "/embeddings";
+  const parsePath = parseUrl.pathname || "/parse";
 
   let currentEndpoint: string | null = null;
+  let currentParseEndpoint: string | null = null;
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!isDirectLoopback(req)) {
@@ -100,7 +114,79 @@ export function createEmbeddingBridgeServer(
         model: config.embedding.model,
         dimensions: config.embedding.dimensions,
         has_api_key: Boolean(apiKey),
+        document_parser: {
+          provider: config.document_parser.provider,
+          fingerprint: parserFingerprint(config.document_parser),
+          max_file_mb: config.document_parser.max_file_mb,
+        },
       });
+      return;
+    }
+
+    if (req.method === "POST" && (url.pathname === parsePath || url.pathname === "/parse")) {
+      const body = await readJson(req, PARSE_BODY_LIMIT);
+      if (
+        !body ||
+        typeof body.file_name !== "string" ||
+        body.file_name.trim().length === 0 ||
+        typeof body.content_base64 !== "string"
+      ) {
+        sendJson(res, 400, { ok: false, error: "INVALID_PARSE_INPUT" });
+        return;
+      }
+
+      const fileName = body.file_name.trim();
+      const mime = typeof body.mime === "string" ? body.mime.trim() : "";
+      const bytes = Buffer.from(body.content_base64, "base64");
+      const startedAt = Date.now();
+      try {
+        const result = await parseDocumentBuffer(bytes, {
+          fileName,
+          mime,
+          config: config.document_parser,
+          env,
+          fetchImpl,
+        });
+        const durationMs = Date.now() - startedAt;
+        if (result.skipped_reason) {
+          logger?.warn("embed-bridge", "doc_parse_skipped", `富文档跳过：${fileName}`, {
+            file_name: fileName,
+            mime,
+            bytes: bytes.byteLength,
+            parser_used: result.parser_used,
+            reason: result.skipped_reason,
+            duration_ms: durationMs,
+          });
+        } else {
+          logger?.info("embed-bridge", "doc_parse_ok", `富文档解析完成：${fileName}`, {
+            file_name: fileName,
+            mime,
+            bytes: bytes.byteLength,
+            chars: result.text.length,
+            parser_used: result.parser_used,
+            warnings: result.warnings,
+            duration_ms: durationMs,
+          });
+        }
+        sendJson(res, 200, {
+          ok: true,
+          text: result.text,
+          parser_used: result.parser_used,
+          warnings: result.warnings,
+          ...(result.skipped_reason ? { skipped_reason: result.skipped_reason } : {}),
+        });
+      } catch (error) {
+        const detail =
+          error instanceof Error ? sanitizeSecretMessage(error.message) : "DOC_PARSE_ERROR";
+        logger?.error("embed-bridge", "doc_parse_error", `富文档解析失败：${fileName}`, {
+          file_name: fileName,
+          mime,
+          bytes: bytes.byteLength,
+          detail,
+          duration_ms: Date.now() - startedAt,
+        });
+        sendJson(res, 422, { ok: false, error: "DOC_PARSE_FAILED", detail });
+      }
       return;
     }
 
@@ -189,6 +275,9 @@ export function createEmbeddingBridgeServer(
     get endpoint() {
       return currentEndpoint;
     },
+    get parse_endpoint() {
+      return currentParseEndpoint;
+    },
     async listen(port = defaultPort, host = defaultHost): Promise<AddressInfo> {
       await new Promise<void>((resolve, reject) => {
         const onError = (err: Error) => {
@@ -207,7 +296,11 @@ export function createEmbeddingBridgeServer(
       if (!address || typeof address === "string") {
         throw new Error("Embedding bridge 未返回有效监听地址");
       }
-      currentEndpoint = `http://${address.address.includes(":") ? `[${address.address}]` : address.address}:${address.port}${bridgePath}`;
+      const hostFormatted = address.address.includes(":")
+        ? `[${address.address}]`
+        : address.address;
+      currentEndpoint = `http://${hostFormatted}:${address.port}${bridgePath}`;
+      currentParseEndpoint = `http://${hostFormatted}:${address.port}${parsePath}`;
       return address;
     },
     async close(): Promise<void> {
@@ -219,6 +312,7 @@ export function createEmbeddingBridgeServer(
         server.closeAllConnections?.();
       });
       currentEndpoint = null;
+      currentParseEndpoint = null;
     },
   };
 }

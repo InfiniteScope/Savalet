@@ -2,13 +2,14 @@
 
 use crate::chunk::{build_fts_query, chunk_text, extract_title, source_type_for, tokenize_for_fts};
 use crate::embedding::{blob_to_vector, cosine_similarity, vector_to_blob, EmbeddingProvider};
+use crate::parser::DocumentParser;
 use crate::{
     IndexError, SearchEngine, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_LINES, DEFAULT_MAX_SLICE_LINES,
     RRF_K,
 };
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, Row, Transaction};
-use savalet_catalog::{classify_mime, now_iso, SqliteCatalog};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
+use savalet_catalog::{classify_mime, is_rich_document_mime, now_iso, SqliteCatalog};
 use savalet_protocol::{
     Evidence, EvidenceLocator, FileRecord, IndexSliceResult, IndexState, PathOperation, SearchMode,
 };
@@ -35,13 +36,14 @@ struct ChunkRow {
 pub struct SqliteIndex {
     catalog: Arc<SqliteCatalog>,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
+    parser: Option<Arc<dyn DocumentParser>>,
     max_slice_lines: u32,
 }
 
 impl SqliteIndex {
     /// 纯词法索引。
     pub fn new(catalog: Arc<SqliteCatalog>) -> Result<Self, IndexError> {
-        Self::with_options(catalog, None, DEFAULT_MAX_SLICE_LINES)
+        Self::with_options_and_parser(catalog, None, None, DEFAULT_MAX_SLICE_LINES)
     }
 
     /// 带向量能力的索引。
@@ -49,12 +51,21 @@ impl SqliteIndex {
         catalog: Arc<SqliteCatalog>,
         embedder: Arc<dyn EmbeddingProvider>,
     ) -> Result<Self, IndexError> {
-        Self::with_options(catalog, Some(embedder), DEFAULT_MAX_SLICE_LINES)
+        Self::with_options_and_parser(catalog, Some(embedder), None, DEFAULT_MAX_SLICE_LINES)
     }
 
     pub fn with_options(
         catalog: Arc<SqliteCatalog>,
         embedder: Option<Arc<dyn EmbeddingProvider>>,
+        max_slice_lines: u32,
+    ) -> Result<Self, IndexError> {
+        Self::with_options_and_parser(catalog, embedder, None, max_slice_lines)
+    }
+
+    pub fn with_options_and_parser(
+        catalog: Arc<SqliteCatalog>,
+        embedder: Option<Arc<dyn EmbeddingProvider>>,
+        parser: Option<Arc<dyn DocumentParser>>,
         max_slice_lines: u32,
     ) -> Result<Self, IndexError> {
         {
@@ -64,13 +75,36 @@ impl SqliteIndex {
         Ok(Self {
             catalog,
             embedder,
+            parser,
             max_slice_lines: max_slice_lines.max(1),
         })
     }
 
+    fn load_cached_parsed_text(
+        &self,
+        file_id: &str,
+        content_hash: &str,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<Option<String>, IndexError> {
+        let conn = self.catalog.conn()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT text, parser_fingerprint FROM parsed_documents
+                 WHERE file_id = ?1 AND content_hash = ?2",
+                params![file_id, content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match (row, expected_fingerprint) {
+            (Some((text, fp)), Some(expected)) if fp == expected => Ok(Some(text)),
+            (Some((text, _)), None) => Ok(Some(text)),
+            _ => Ok(None),
+        }
+    }
+
     /// 建立或重建一个文件的全部索引。
     ///
-    /// 写入顺序：先清理旧分块，再在同一个事务里写 chunks / FTS / 向量，
+    /// 写入顺序：先清理旧分块，再在同一个事务里写 parsed_documents（如有）/ chunks / FTS / 向量，
     /// 最后把编目状态改成 indexed。任一步失败都不会留下“半套索引 + indexed 状态”。
     pub fn index_file(
         &self,
@@ -99,14 +133,13 @@ impl SqliteIndex {
                 savalet_protocol::PolicyReasonCode::PathForbidden,
             ));
         }
-        if bytes.len() as u64 > self.catalog.max_indexable_bytes() {
+
+        let max_bytes = self.catalog.max_bytes_for_mime(&file.mime);
+        if bytes.len() as u64 > max_bytes {
             return Err(IndexError::Unsupported(format!(
                 "文件大小 {} 字节超过索引上限",
                 bytes.len()
             )));
-        }
-        if bytes.contains(&0) {
-            return Err(IndexError::Unsupported("包含二进制内容".to_string()));
         }
 
         let actual_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
@@ -115,14 +148,74 @@ impl SqliteIndex {
             return Err(IndexError::StaleContent(file.doc_id.clone()));
         }
 
-        let text = String::from_utf8_lossy(&bytes);
+        let mut parsed_to_store: Option<(String, String)> = None;
+        let text: String = if is_rich_document_mime(&file.mime) {
+            if let Some(parser) = &self.parser {
+                let fp = parser.fingerprint();
+                if let Some(cached) =
+                    self.load_cached_parsed_text(&file.file_id, &file.content_hash, Some(fp))?
+                {
+                    cached
+                } else {
+                    let file_name = file
+                        .rel_path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(&file.rel_path);
+                    let parsed = parser.parse(file_name, &file.mime, &bytes)?;
+                    parsed_to_store = Some((parsed.parser_used, fp.to_string()));
+                    parsed.text
+                }
+            } else if file.mime == "text/html" && !bytes.contains(&0) {
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                return Err(IndexError::Unsupported(
+                    "未配置文档解析服务（document_parser）".to_string(),
+                ));
+            }
+        } else {
+            if bytes.contains(&0) {
+                return Err(IndexError::Unsupported("包含二进制内容".to_string()));
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
         let chunks = chunk_text(&text, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_LINES);
+        if is_rich_document_mime(&file.mime) && chunks.is_empty() {
+            return Err(IndexError::Unsupported(
+                "文档未提取到可索引正文".to_string(),
+            ));
+        }
         let title = extract_title(&text, file_stem(&file.rel_path));
 
         {
             let mut conn = self.catalog.conn()?;
             let tx = conn.transaction()?;
             delete_chunks(&tx, &file.file_id)?;
+
+            if let Some((parser_used, parser_fingerprint)) = &parsed_to_store {
+                tx.execute(
+                    "INSERT INTO parsed_documents (
+                        file_id, doc_id, content_hash, parser_fingerprint, text, parser_used, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    ON CONFLICT(file_id) DO UPDATE SET
+                        doc_id = excluded.doc_id,
+                        content_hash = excluded.content_hash,
+                        parser_fingerprint = excluded.parser_fingerprint,
+                        text = excluded.text,
+                        parser_used = excluded.parser_used,
+                        updated_at = excluded.updated_at",
+                    params![
+                        file.file_id,
+                        file.doc_id,
+                        file.content_hash,
+                        parser_fingerprint,
+                        text,
+                        parser_used,
+                        now_iso(),
+                    ],
+                )?;
+            }
 
             for chunk in &chunks {
                 tx.execute(
@@ -173,11 +266,12 @@ impl SqliteIndex {
         Ok(())
     }
 
-    /// 删除一个文件的全部分块与向量。
+    /// 删除一个文件的全部分块、向量与富文档解析缓存。
     pub fn remove_file(&self, file_id: &str) -> Result<(), IndexError> {
         let mut conn = self.catalog.conn()?;
         let tx = conn.transaction()?;
         delete_chunks(&tx, file_id)?;
+        tx.execute("DELETE FROM parsed_documents WHERE file_id = ?1", [file_id])?;
         tx.commit()?;
         Ok(())
     }
@@ -462,11 +556,26 @@ impl SearchEngine for SqliteIndex {
         if actual_hash != file.content_hash {
             return Err(IndexError::StaleContent(doc_id.to_string()));
         }
-        if bytes.contains(&0) {
-            return Err(IndexError::Unsupported("包含二进制内容".to_string()));
-        }
 
-        let text = String::from_utf8_lossy(&bytes);
+        let text: String = if is_rich_document_mime(&file.mime) {
+            if let Some(cached) =
+                self.load_cached_parsed_text(&file.file_id, &file.content_hash, None)?
+            {
+                cached
+            } else if file.mime == "text/html" && !bytes.contains(&0) {
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                return Err(IndexError::Unsupported(
+                    "富文档尚未完成解析，请先重新索引".to_string(),
+                ));
+            }
+        } else {
+            if bytes.contains(&0) {
+                return Err(IndexError::Unsupported("包含二进制内容".to_string()));
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
         let lines: Vec<&str> = text.lines().collect();
         let total_lines = lines.len() as u32;
 
@@ -539,7 +648,20 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
             chunk_id INTEGER PRIMARY KEY,
             dim INTEGER NOT NULL,
             vector BLOB NOT NULL
-        );",
+        );
+
+        CREATE TABLE IF NOT EXISTS parsed_documents (
+            file_id TEXT PRIMARY KEY,
+            doc_id TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            parser_fingerprint TEXT NOT NULL,
+            text TEXT NOT NULL,
+            parser_used TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_parsed_documents_doc
+            ON parsed_documents(doc_id);",
     )
 }
 
@@ -951,6 +1073,95 @@ mod tests {
 
         assert_eq!(stored.index_state, IndexState::Indexed);
         assert!(stored.indexed_at.is_some());
+    }
+
+    struct CountingMockParser {
+        calls: std::sync::atomic::AtomicUsize,
+        fingerprint: String,
+    }
+
+    impl DocumentParser for CountingMockParser {
+        fn fingerprint(&self) -> &str {
+            &self.fingerprint
+        }
+
+        fn parse(
+            &self,
+            _file_name: &str,
+            mime: &str,
+            _bytes: &[u8],
+        ) -> Result<crate::ParsedContent, IndexError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(mime, "application/pdf");
+            Ok(crate::ParsedContent {
+                text: "# Maximum k-Plex Search\n\n## Page 1\nGraph Edit Distance and VLDB benchmark.\n## Page 2\nExact branch and bound algorithm.".to_string(),
+                parser_used: "mock-pdf".to_string(),
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn rich_document_parses_caches_slices_and_cleans_up() {
+        let temp = TempDir::new("rich-pdf");
+        let root = temp.path().join("papers");
+        std::fs::create_dir_all(&root).unwrap();
+        let pdf_path = root.join("2022---VLDB---kplex.pdf");
+        // 含 NUL 字节，确保验证富文档走解析器而非被当成纯文本二进制拒绝。
+        std::fs::write(&pdf_path, b"%PDF-1.7\x00binary-stream-body").unwrap();
+
+        let policy = Arc::new(SecurityPolicy::default());
+        let catalog = Arc::new(SqliteCatalog::open_in_memory(policy).unwrap());
+        let parser = Arc::new(CountingMockParser {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fingerprint: "builtin:v1".to_string(),
+        });
+        let index = SqliteIndex::with_options_and_parser(
+            Arc::clone(&catalog),
+            None,
+            Some(parser.clone()),
+            DEFAULT_MAX_SLICE_LINES,
+        )
+        .unwrap();
+
+        let ws = WorkspaceRoot {
+            workspace_id: "ws_papers".to_string(),
+            root_path: root,
+            visibility: "owner-private".to_string(),
+        };
+        catalog
+            .register_workspace(&ws, ProcessingDepth::DeepIndex)
+            .unwrap();
+
+        let outcome = catalog.scan_workspace_detailed(&ws, ScanMode::Full).unwrap();
+        assert_eq!(outcome.changed_files.len(), 1);
+        let pdf_file = &outcome.changed_files[0];
+        assert_eq!(pdf_file.mime, "application/pdf");
+
+        index.index_file(&ws, pdf_file).unwrap();
+        assert_eq!(parser.calls.load(Ordering::SeqCst), 1);
+
+        // 同一内容哈希与同一解析器指纹重复索引时必须命中 SQLite 解析缓存，不重复调用解析器。
+        index.index_file(&ws, pdf_file).unwrap();
+        assert_eq!(parser.calls.load(Ordering::SeqCst), 1);
+
+        let scopes = vec!["owner-private".to_string()];
+        let hits = index
+            .search(&scopes, None, "VLDB benchmark", SearchMode::Lexical, 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, pdf_file.doc_id);
+
+        let sliced = index.slice(&scopes, &pdf_file.doc_id, 1, 5).unwrap();
+        assert!(sliced.evidence.text.contains("## Page 1"));
+        assert!(sliced.evidence.text.contains("Graph Edit Distance"));
+
+        // 清理后解析缓存也必须同步删除。
+        index.remove_file(&pdf_file.file_id).unwrap();
+        let cached = index
+            .load_cached_parsed_text(&pdf_file.file_id, &pdf_file.content_hash, None)
+            .unwrap();
+        assert!(cached.is_none());
     }
 }
 

@@ -1,10 +1,10 @@
 //! SQLite 编目实现。
 
-use crate::meta::{classify_mime, is_indexable_mime, source_time_for_file};
+use crate::meta::{classify_mime, is_indexable_mime, is_rich_document_mime, source_time_for_file};
 use crate::time::{mtime_nanos, normalize_datetime, now_iso};
 use crate::{
     depth_from_str, depth_to_str, CatalogConfig, CatalogError, CatalogStore, RecentChanges,
-    ScanOutcome, DEFAULT_MAX_INDEXABLE_BYTES,
+    ScanOutcome, DEFAULT_MAX_INDEXABLE_BYTES, DEFAULT_MAX_RICH_BYTES,
 };
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
@@ -53,6 +53,7 @@ pub struct SqliteCatalog {
     conn: Arc<Mutex<Connection>>,
     policy: Arc<SecurityPolicy>,
     max_indexable_bytes: u64,
+    max_rich_bytes: u64,
     scan_lock: Mutex<()>,
 }
 
@@ -65,19 +66,25 @@ impl SqliteCatalog {
             }
         }
         let conn = Connection::open(&config.db_path)?;
-        Self::from_connection(conn, policy, config.max_indexable_bytes)
+        Self::from_connection(conn, policy, config.max_indexable_bytes, config.max_rich_bytes)
     }
 
     /// 打开内存数据库（测试与临时运行使用）。
     pub fn open_in_memory(policy: Arc<SecurityPolicy>) -> Result<Self, CatalogError> {
         let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn, policy, DEFAULT_MAX_INDEXABLE_BYTES)
+        Self::from_connection(
+            conn,
+            policy,
+            DEFAULT_MAX_INDEXABLE_BYTES,
+            DEFAULT_MAX_RICH_BYTES,
+        )
     }
 
     fn from_connection(
         conn: Connection,
         policy: Arc<SecurityPolicy>,
         max_indexable_bytes: u64,
+        max_rich_bytes: u64,
     ) -> Result<Self, CatalogError> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
@@ -91,6 +98,7 @@ impl SqliteCatalog {
             conn: Arc::new(Mutex::new(conn)),
             policy,
             max_indexable_bytes,
+            max_rich_bytes: max_rich_bytes.max(max_indexable_bytes),
             scan_lock: Mutex::new(()),
         })
     }
@@ -108,6 +116,19 @@ impl SqliteCatalog {
 
     pub fn max_indexable_bytes(&self) -> u64 {
         self.max_indexable_bytes
+    }
+
+    pub fn max_rich_bytes(&self) -> u64 {
+        self.max_rich_bytes
+    }
+
+    /// 按 MIME 返回对应的最大可索引体积：富文档允许 64 MiB，纯文本默认 4 MiB。
+    pub fn max_bytes_for_mime(&self, mime: &str) -> u64 {
+        if is_rich_document_mime(mime) {
+            self.max_rich_bytes.max(self.max_indexable_bytes)
+        } else {
+            self.max_indexable_bytes
+        }
     }
 
     /// 注册或更新工作区。根目录必须真实存在。
@@ -269,12 +290,25 @@ impl SqliteCatalog {
         for file in &walked {
             let prior_at_path = prior.get(&file.rel_path).cloned();
             let mtime = mtime_nanos(file.modified);
+            let mime = classify_mime(&file.rel_path);
+            let max_bytes = self.max_bytes_for_mime(mime);
+            let indexable = is_indexable_mime(mime) && file.size_bytes <= max_bytes;
 
             // 增量快速路径：大小与 mtime 都没变就不读文件内容。
-            // 注意这里只跳过“重新哈希”，不会跳过删除检测。
+            // 若旧版本曾因未知 MIME（如 application/octet-stream）或旧体积上限跳过，
+            // 而新版本已支持该格式/体积，则强制退出快速路径以自动升级进入待索引队列。
             if let Some(prior_file) = &prior_at_path {
+                let upgraded_from_skip = prior_file.record.index_state == IndexState::Skipped
+                    && indexable
+                    && (prior_file.record.mime != mime
+                        || prior_file
+                            .record
+                            .error_message
+                            .as_deref()
+                            .is_some_and(|msg| msg.contains("超过索引上限")));
                 let quick_unchanged = mode == ScanMode::Incremental
                     && prior_file.record.index_state != IndexState::Deleted
+                    && !upgraded_from_skip
                     && prior_file.record.size_bytes == file.size_bytes
                     && prior_file.mtime_ns == mtime;
                 if quick_unchanged {
@@ -287,11 +321,9 @@ impl SqliteCatalog {
                 continue;
             };
 
-            let mime = classify_mime(&file.rel_path);
-            let indexable = is_indexable_mime(mime) && file.size_bytes <= self.max_indexable_bytes;
             let source_time = source_time_for_file(&file.abs_path, mime, file.modified);
             let (state, error_message) =
-                desired_index_state(indexable, mime, file.size_bytes, self.max_indexable_bytes);
+                desired_index_state(indexable, mime, file.size_bytes, max_bytes);
 
             let (file_id, doc_id, old_hash, change_type) = match prior_at_path {
                 Some(prior_file) => {

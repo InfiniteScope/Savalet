@@ -9,7 +9,10 @@ mod server;
 
 use crate::config::RuntimeConfig;
 use crate::daemon::Daemon;
-use savalet_index::{EmbeddingProvider, HashingEmbedding, LoopbackHttpEmbedding};
+use savalet_index::{
+    DocumentParser, EmbeddingProvider, HashingEmbedding, LoopbackHttpDocumentParser,
+    LoopbackHttpEmbedding,
+};
 use savalet_protocol::ScanMode;
 use std::error::Error;
 use std::io::Write;
@@ -50,12 +53,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     let policy = config::load_policy(args.policy.as_deref())?;
     let embedder = build_embedder(&runtime)?;
+    let parser = build_document_parser(&runtime)?;
 
     // 先绑定端口拿到实际地址（支持 port=0 的测试场景），再初始化数据库与索引。
     let listener = tokio::net::TcpListener::bind(runtime.bind_addr).await?;
     let bound = listener.local_addr()?;
 
-    let daemon = Arc::new(Daemon::new(&runtime, Arc::clone(&policy), embedder)?);
+    let daemon = Arc::new(Daemon::new_with_parser(
+        &runtime,
+        Arc::clone(&policy),
+        embedder,
+        parser,
+    )?);
 
     // 启动脚本与集成测试依赖这一行拿到真实端口。
     println!("savaletd listening on http://{bound}/ipc/v1");
@@ -163,6 +172,36 @@ fn build_embedder(
             Ok(None)
         }
     }
+}
+
+fn build_document_parser(
+    runtime: &RuntimeConfig,
+) -> Result<Option<Arc<dyn DocumentParser>>, Box<dyn Error>> {
+    let provider = runtime.document_parser_provider.trim().to_lowercase();
+    if provider == "disabled" || provider == "off" || provider == "none" {
+        return Ok(None);
+    }
+
+    let endpoint = std::env::var("SAVALET_PARSE_BRIDGE_ENDPOINT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| runtime.document_parser_bridge_endpoint.clone());
+    let fingerprint = std::env::var("SAVALET_DOCUMENT_PARSER_FINGERPRINT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            let effective = if provider.is_empty() {
+                "builtin"
+            } else {
+                provider.as_str()
+            };
+            format!("{effective}:v1")
+        });
+
+    let parser = LoopbackHttpDocumentParser::new(&endpoint)?
+        .with_fingerprint(fingerprint)
+        .with_timeout(Duration::from_millis(runtime.document_parser_timeout_ms));
+    Ok(Some(Arc::new(parser)))
 }
 
 #[derive(Debug, Default)]
