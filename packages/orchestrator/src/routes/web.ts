@@ -7,6 +7,7 @@ import { parseModelAnswer, reviewAnswer } from "../review.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
+  buildSessionHistoryEnvelopeParts,
   buildSystemRules,
   errorCode,
   evidenceSummary,
@@ -219,13 +220,16 @@ export async function handleWebSearch(
 
   const allEvidences = [...localEvidences, ...webEvidences].slice(0, MAX_PROMPT_EVIDENCE);
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
+  const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role),
       ...profilePrefix,
       "任务：结合站内证据与站外资料回答。必须把站内证据与站外资料分栏展示；站外资料标记为不可信，只作参考，不得当作本地事实。",
       MARKDOWN_ANSWER_INSTRUCTION,
+      ...checkpointPrefix,
     ],
+    ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
       localEvidences.length > 0
         ? `站内证据（可信）：\n${formatEvidenceList(localEvidences)}`

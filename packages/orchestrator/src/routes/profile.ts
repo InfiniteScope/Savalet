@@ -11,6 +11,7 @@ import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
+  buildSessionHistoryEnvelopeParts,
   buildSystemRules,
   errorCode,
   evidenceSummary,
@@ -247,13 +248,16 @@ export async function handleCorpusProfile(
     (observation) => `- ${redactText(observation.claim)}`,
   );
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
+  const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role),
       ...profilePrefix,
       "任务：基于目录画像与代表原文回答。必须区分“画像归纳”与“原文事实”，画像只能作为导航，不得替代原文证据。",
       MARKDOWN_ANSWER_INSTRUCTION,
+      ...checkpointPrefix,
     ],
+    ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
       `目录画像版本：${redactText(profile.profile_version)}`,
       `画像摘要：${redactText(summary)}`,

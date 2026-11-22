@@ -16,6 +16,7 @@ import type {
   CatalogResult,
   ChatStreamDone,
   ChatStreamStart,
+  CompactionCheckpoint,
   DocumentSlice,
   FolderPickResult,
   HealthPayload,
@@ -30,6 +31,11 @@ import type {
   PendingApproval,
   ProfileEntry,
   ProfileExportPayload,
+  SessionCompactPayload,
+  SessionContextStats,
+  SessionDetailPayload,
+  SessionListPayload,
+  SessionSettings,
   TraceStep,
   TraceStepStatus,
   WorkspaceInfo,
@@ -645,6 +651,90 @@ export async function confirmNote(input: NoteConfirmInput): Promise<NoteConfirmR
   });
 }
 
+// ---------- 会话持久化与上下文压缩 API（仅主人） ----------
+
+export async function fetchSessions(): Promise<SessionListPayload> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/sessions");
+  const settings = asRecord(payload.settings);
+  return {
+    sessions: Array.isArray(payload.sessions) ? (payload.sessions as SessionListPayload["sessions"]) : [],
+    settings: {
+      auto_compact_tokens: numberOf(settings?.auto_compact_tokens) ?? 64_000,
+    },
+    presets: Array.isArray(payload.presets)
+      ? (payload.presets as number[]).filter((v) => typeof v === "number" && Number.isFinite(v))
+      : [32_000, 48_000, 64_000, 96_000, 128_000],
+  };
+}
+
+export async function fetchSessionDetail(sessionId: string): Promise<SessionDetailPayload> {
+  return requestJson<SessionDetailPayload>(
+    `/api/admin/sessions/${encodeURIComponent(sessionId)}`,
+  );
+}
+
+export async function createPersistedSession(input: {
+  session_id?: string;
+  title?: string;
+  partition_id?: string | null;
+} = {}): Promise<SessionDetailPayload> {
+  return requestJson<SessionDetailPayload>("/api/admin/sessions", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updatePersistedSession(
+  sessionId: string,
+  patch: {
+    title?: string;
+    partition_id?: string | null;
+    auto_compact_tokens?: number | null;
+  },
+): Promise<SessionDetailPayload> {
+  return requestJson<SessionDetailPayload>(
+    `/api/admin/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function deletePersistedSession(sessionId: string): Promise<void> {
+  await requestJson<Record<string, unknown>>(
+    `/api/admin/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function compactPersistedSession(sessionId: string): Promise<SessionCompactPayload> {
+  return requestJson<SessionCompactPayload>(
+    `/api/admin/sessions/${encodeURIComponent(sessionId)}/compact`,
+    { method: "POST" },
+  );
+}
+
+export async function exportPersistedSession(
+  sessionId: string,
+): Promise<{ filename: string; markdown: string }> {
+  return requestJson<{ filename: string; markdown: string }>(
+    `/api/admin/sessions/${encodeURIComponent(sessionId)}/export`,
+  );
+}
+
+export async function updateSessionSettings(
+  autoCompactTokens: number,
+): Promise<{ settings: SessionSettings; presets: number[] }> {
+  return requestJson<{ settings: SessionSettings; presets: number[] }>(
+    "/api/admin/sessions/settings",
+    {
+      method: "PATCH",
+      body: JSON.stringify({ auto_compact_tokens: autoCompactTokens }),
+    },
+  );
+}
+
 export interface ChatRequestBody {
   message: string;
   session_id: string;
@@ -664,12 +754,19 @@ export interface ThinkingDonePayload {
   duration_ms: number;
 }
 
+export interface CompactionEventPayload {
+  checkpoint: CompactionCheckpoint;
+  stats: SessionContextStats;
+}
+
 export interface ChatStreamHandlers {
   onStart?: (payload: ChatStreamStart) => void;
   onDelta?: (text: string) => void;
   onApproval?: (approval: PendingApproval) => void;
   onDone?: (done: ChatStreamDone) => void;
   onError?: (reasonCode: string) => void;
+  /** 自动触发上下文检查点压缩时通知前端即时更新指示器与分割线。 */
+  onCompacted?: (payload: CompactionEventPayload) => void;
   /** 五类路由决策；用于在消息卡片中展示路由角标与原因。 */
   onRoute?: (payload: RouteTracePayload) => void;
   /** 思考过程流式分片。 */
@@ -764,6 +861,10 @@ export function dispatchSseBlock(block: string, handlers: ChatStreamHandlers): v
   } else if (event === "tool_end") {
     const step = toolStepFromPayload(payload, "failed");
     if (step) handlers.onToolEnd?.(step);
+  } else if (event === "compacted") {
+    if (record?.checkpoint && record?.stats) {
+      handlers.onCompacted?.(payload as CompactionEventPayload);
+    }
   } else if (event === "done") {
     handlers.onDone?.(payload as ChatStreamDone);
   } else if (event === "error") {

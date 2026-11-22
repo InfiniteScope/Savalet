@@ -1,10 +1,17 @@
 import type { AnswerUsage, ExecutionBudget, ModelTier } from "@savalet/contracts";
 
+/** 多轮历史消息（置于稳定系统前缀之后、本轮动态证据与提问之前，最大化命中前缀缓存）。 */
+export interface PromptHistoryMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
 /**
- * 前缀缓存友好的提示词分段信封（稳定内容放前面，动态内容放后面）。
+ * 前缀缓存友好的提示词分段信封（稳定内容放前面，单调追加历史放中间，动态内容放最后）。
  */
 export interface PromptEnvelope {
   stable_prefix: string[];
+  history?: PromptHistoryMessage[];
   dynamic_suffix: string[];
 }
 
@@ -107,6 +114,34 @@ export function assemblePromptMessages(envelope: PromptEnvelope): { system: stri
   };
 }
 
+/**
+ * 拼装发往 OpenAI-compatible 接口的完整消息数组：
+ * `[system(稳定前缀 + 可选检查点摘要), ...history(单调追加的历史轮次), user(本轮动态证据与提问)]`。
+ */
+export function assembleOpenAiMessages(
+  envelope: PromptEnvelope,
+): Array<{ role: "system" | "user" | "assistant"; content: string }> {
+  const { system, user } = assemblePromptMessages(envelope);
+  const result: Array<{ role: "system" | "user" | "assistant"; content: string }> = [];
+  if (system.length > 0) {
+    result.push({ role: "system", content: system });
+  }
+  if (Array.isArray(envelope.history)) {
+    for (const item of envelope.history) {
+      if (
+        item &&
+        (item.role === "user" || item.role === "assistant") &&
+        typeof item.content === "string" &&
+        item.content.trim().length > 0
+      ) {
+        result.push({ role: item.role, content: item.content });
+      }
+    }
+  }
+  result.push({ role: "user", content: user.length > 0 ? user : "（空输入）" });
+  return result;
+}
+
 /** 粗略但保守的 Token 估算：英文约 4 字符 / Token，CJK 约 1.5 字符 / Token。 */
 export function estimateTokens(text: string): number {
   if (typeof text !== "string" || text.length === 0) return 0;
@@ -128,10 +163,14 @@ export function estimateEnvelopeTokens(
   options: GatewayRequestOptions = {},
 ): number {
   const stable = Array.isArray(envelope?.stable_prefix) ? envelope.stable_prefix : [];
+  const history = Array.isArray(envelope?.history) ? envelope.history : [];
   const dynamic = Array.isArray(envelope?.dynamic_suffix) ? envelope.dynamic_suffix : [];
   let textTokens = 0;
   for (const segment of [...stable, ...dynamic]) {
     textTokens += estimateTokens(typeof segment === "string" ? segment : "");
+  }
+  for (const turn of history) {
+    textTokens += estimateTokens(typeof turn?.content === "string" ? turn.content : "");
   }
   let toolTokens = 0;
   if (Array.isArray(options.tools) && options.tools.length > 0) {
@@ -141,7 +180,7 @@ export function estimateEnvelopeTokens(
       toolTokens = 0;
     }
   }
-  const messageOverhead = (stable.length + dynamic.length) * 4 + 8;
+  const messageOverhead = (stable.length + history.length + dynamic.length) * 4 + 8;
   return textTokens + toolTokens + messageOverhead;
 }
 
@@ -720,16 +759,11 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       throw new LlmGatewayError("CONFIG_ERROR", `未配置 ${budget.model_tier} 档模型`);
     }
 
-    const messages = assemblePromptMessages(envelope);
+    const messages = assembleOpenAiMessages(envelope);
     const streaming = typeof options.onDelta === "function";
     const requestBody: Record<string, unknown> = {
       model,
-      messages: [
-        ...(messages.system.length > 0
-          ? [{ role: "system", content: messages.system }]
-          : []),
-        { role: "user", content: messages.user.length > 0 ? messages.user : "（空输入）" },
-      ],
+      messages,
       max_tokens: budget.max_output_tokens,
       stream: streaming,
     };

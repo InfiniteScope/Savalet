@@ -26,6 +26,7 @@ import {
   MAX_AGENT_OBSERVATIONS,
   MAX_AGENT_OBSERVATION_CHARS,
   MAX_PROMPT_EVIDENCE,
+  buildSessionHistoryEnvelopeParts,
   buildSystemRules,
   evidenceSummary,
   generateWithTrace,
@@ -289,19 +290,19 @@ export async function handleAgentLoop(
     }
     const remainingTimeout = Math.max(1, deadline - current);
     const stepBudget = { ...budget, timeout_ms: remainingTimeout };
+    const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role),
         ...profilePrefix,
         "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。",
         MARKDOWN_ANSWER_INSTRUCTION,
+        ...checkpointPrefix,
       ],
+      ...(history.length > 0 ? { history } : {}),
       dynamic_suffix: [
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
-        ...(ctx.session_window?.summary
-          ? [`会话摘要：${truncate(ctx.session_window.summary, 1000)}`]
-          : []),
         observations.length > 0
           ? `已有工具观察：\n${observations.join("\n\n")}`
           : "尚未调用工具。",

@@ -7,22 +7,27 @@
  * - 视图切换只改变展示，权限判断始终在服务端完成。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
   ApiError,
   addPartitionRoot,
   addProfileEntry,
   bootstrapAuth,
+  compactPersistedSession,
   confirmNote,
   createKnowledgeGroup,
   createKnowledgePartition,
   deleteKnowledgeGroup,
   deleteKnowledgePartition,
+  deletePersistedSession,
+  exportPersistedSession,
   exportProfile,
   fetchHealth,
   fetchKnowledgeOrg,
   fetchProfile,
+  fetchSessionDetail,
+  fetchSessions,
   fetchWorkspaces,
   inspectWorkspace,
   loginWithToken,
@@ -36,6 +41,8 @@ import {
   streamChat,
   updateKnowledgeGroup,
   updateKnowledgePartition,
+  updatePersistedSession,
+  updateSessionSettings,
 } from "./lib/api.ts";
 import type { ChatRequestBody } from "./lib/api.ts";
 import { applyTheme, resolveInitialTheme } from "./lib/theme.ts";
@@ -46,13 +53,17 @@ import type {
   AuthMode,
   AuthSessionState,
   ChatMessage,
+  CompactionCheckpoint,
   EvidenceSummary,
   HealthPayload,
   KnowledgeGroup,
   KnowledgePartitionInfo,
   ManualProfileInput,
   PendingApproval,
+  PersistedSessionMessage,
   ProfileEntry,
+  SessionContextStats,
+  SessionSummaryItem,
   TraceStep,
   ViewerRole,
   WorkspaceInfo,
@@ -62,6 +73,7 @@ import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { LogsPanel } from "./components/LogsPanel.tsx";
+import { SessionsPanel } from "./components/SessionsPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection } from "./components/OwnerPanels.tsx";
 import {
@@ -83,8 +95,51 @@ import {
   SunIcon,
 } from "./components/icons.tsx";
 
-type DrawerTab = "knowledge" | "evidence" | "profile" | "logs";
+type DrawerTab = "sessions" | "knowledge" | "evidence" | "profile" | "logs";
 type Notice = { text: string; tone: "info" | "error" } | null;
+
+const ACTIVE_SESSION_STORAGE_KEY = "savalet.active_session_id";
+
+function readRememberedSessionId(): string {
+  try {
+    return window.sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberSessionId(id: string): void {
+  try {
+    if (id.trim().length > 0) window.sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id.trim());
+    else window.sessionStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+  } catch {
+    // 忽略无痕模式或受限环境下的 sessionStorage 异常。
+  }
+}
+
+function persistedToChatMessage(msg: PersistedSessionMessage): ChatMessage {
+  return {
+    id: msg.id,
+    role: msg.role,
+    text: msg.text,
+    streaming: false,
+    ...(msg.route ? { route: msg.route } : {}),
+    ...(msg.route_reason ? { routeReason: msg.route_reason } : {}),
+    ...(msg.model_tier ? { modelTier: msg.model_tier } : {}),
+    usage: msg.usage ?? null,
+    evidenceIds: Array.isArray(msg.evidence_ids) ? msg.evidence_ids : [],
+    evidences: Array.isArray(msg.evidences) ? msg.evidences : [],
+    warnings: Array.isArray(msg.warnings) ? msg.warnings : [],
+    ...(msg.reasoning ? { thinking: msg.reasoning } : {}),
+    ...(Array.isArray(msg.trace) ? { trace: msg.trace } : {}),
+  };
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens < 1000) return `${tokens}`;
+  return `${(tokens / 1000).toFixed(tokens >= 10_000 ? 1 : 2)}k`;
+}
 
 /** 按 `call_id` 合并轨迹：流式事件先到，最终 answer.trace 作为权威补充。 */
 function mergeTrace(existing: TraceStep[] | undefined, incoming: TraceStep[] | undefined): TraceStep[] {
@@ -183,7 +238,18 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [sessionId, setSessionId] = useState(() => newSessionId());
+  const [sessionId, setSessionId] = useState(() => readRememberedSessionId() || newSessionId());
+  const [savedSessions, setSavedSessions] = useState<SessionSummaryItem[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [activeSessionStats, setActiveSessionStats] = useState<SessionContextStats | null>(null);
+  const [activeCheckpoints, setActiveCheckpoints] = useState<CompactionCheckpoint[]>([]);
+  const [expandedCheckpointId, setExpandedCheckpointId] = useState<string | null>(null);
+  const [autoCompactTokens, setAutoCompactTokens] = useState<number>(64_000);
+  const [thresholdPresets, setThresholdPresets] = useState<number[]>([
+    32_000, 48_000, 64_000, 96_000, 128_000,
+  ]);
+  const [compacting, setCompacting] = useState(false);
+  const sessionsBootstrappedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const profileRefreshTimerRef = useRef<number | null>(null);
@@ -347,11 +413,177 @@ export function App() {
     }
   }, [isOwner, authMode]);
 
+  const loadSessions = useCallback(async (): Promise<SessionSummaryItem[]> => {
+    if (!isOwner) return [];
+    setSessionsLoading(true);
+    try {
+      const payload = await fetchSessions();
+      setSavedSessions(payload.sessions);
+      setAutoCompactTokens(payload.settings.auto_compact_tokens);
+      if (payload.presets.length > 0) setThresholdPresets(payload.presets);
+      return payload.sessions;
+    } catch {
+      return [];
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, [isOwner]);
+
+  const openSavedSession = useCallback(
+    async (targetSessionId: string): Promise<void> => {
+      if (!isOwner) return;
+      abortRef.current?.abort();
+      try {
+        const detail = await fetchSessionDetail(targetSessionId);
+        setSessionId(detail.session.session_id);
+        rememberSessionId(detail.session.session_id);
+        setMessages(detail.session.messages.map(persistedToChatMessage));
+        setActiveSessionStats(detail.stats);
+        setActiveCheckpoints(detail.session.checkpoints ?? []);
+        setExpandedCheckpointId(null);
+        setActivePartitionId(detail.session.partition_id ?? "");
+        setApproval(null);
+        setApprovalStatus("");
+        setSelectedEvidenceId(null);
+        setHoveredEvidenceId(null);
+        if (detail.settings) {
+          setAutoCompactTokens(detail.settings.auto_compact_tokens);
+        }
+      } catch (error) {
+        setNotice({ text: describeError(error, "加载历史对话失败"), tone: "error" });
+      }
+    },
+    [isOwner],
+  );
+
   useEffect(() => {
     if (!ownerView || !isOwner) return;
     void loadKnowledgeOrg();
     void loadProfile();
-  }, [ownerView, isOwner, loadKnowledgeOrg, loadProfile]);
+    void loadSessions().then((list) => {
+      if (sessionsBootstrappedRef.current || list.length === 0) return;
+      sessionsBootstrappedRef.current = true;
+      const remembered = readRememberedSessionId();
+      const target =
+        (remembered && list.find((item) => item.session_id === remembered)?.session_id) ||
+        list[0]?.session_id;
+      if (target) {
+        void openSavedSession(target);
+      }
+    });
+  }, [ownerView, isOwner, loadKnowledgeOrg, loadProfile, loadSessions, openSavedSession]);
+
+  const handleRenameSession = useCallback(
+    async (targetId: string, title: string): Promise<void> => {
+      try {
+        await updatePersistedSession(targetId, { title });
+        await loadSessions();
+        setNotice({ text: `已将对话重命名为「${title}」。`, tone: "info" });
+      } catch (error) {
+        setNotice({ text: describeError(error, "重命名对话失败"), tone: "error" });
+      }
+    },
+    [loadSessions],
+  );
+
+  const handleDeleteSession = useCallback(
+    async (targetId: string): Promise<void> => {
+      try {
+        await deletePersistedSession(targetId);
+        const remaining = await loadSessions();
+        if (targetId === sessionId) {
+          if (remaining[0]) {
+            await openSavedSession(remaining[0].session_id);
+          } else {
+            const freshId = newSessionId();
+            setSessionId(freshId);
+            rememberSessionId(freshId);
+            setMessages([]);
+            setActiveSessionStats(null);
+            setActiveCheckpoints([]);
+          }
+        }
+        setNotice({ text: "已删除历史对话。", tone: "info" });
+      } catch (error) {
+        setNotice({ text: describeError(error, "删除对话失败"), tone: "error" });
+      }
+    },
+    [loadSessions, openSavedSession, sessionId],
+  );
+
+  const handleChangeCompactThreshold = useCallback(
+    async (tokens: number): Promise<void> => {
+      try {
+        const result = await updateSessionSettings(tokens);
+        setAutoCompactTokens(result.settings.auto_compact_tokens);
+        if (result.presets.length > 0) setThresholdPresets(result.presets);
+        setActiveSessionStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                threshold_tokens: result.settings.auto_compact_tokens,
+                usage_ratio:
+                  result.settings.auto_compact_tokens > 0
+                    ? prev.active_tokens / result.settings.auto_compact_tokens
+                    : 0,
+              }
+            : prev,
+        );
+        await loadSessions();
+        setNotice({
+          text: `自动压缩上下文阈值已更新为 ${formatCompactTokens(result.settings.auto_compact_tokens)} tokens。`,
+          tone: "info",
+        });
+      } catch (error) {
+        setNotice({ text: describeError(error, "更新压缩阈值失败"), tone: "error" });
+      }
+    },
+    [loadSessions],
+  );
+
+  const handleCompactNow = useCallback(async (): Promise<void> => {
+    if (!isOwner || compacting) return;
+    setCompacting(true);
+    try {
+      const result = await compactPersistedSession(sessionId);
+      setActiveSessionStats(result.stats);
+      setActiveCheckpoints(result.session.checkpoints ?? []);
+      if (result.compacted && result.checkpoint) {
+        setNotice({
+          text: `上下文已压缩：${formatCompactTokens(result.checkpoint.tokens_before)} → ${formatCompactTokens(result.checkpoint.tokens_after)} tokens（原对话完整保留）。`,
+          tone: "info",
+        });
+        await loadSessions();
+      } else {
+        setNotice({
+          text: "当前活跃对话轮次较少，暂无需压缩。",
+          tone: "info",
+        });
+      }
+    } catch (error) {
+      setNotice({ text: describeError(error, "压缩上下文失败"), tone: "error" });
+    } finally {
+      setCompacting(false);
+    }
+  }, [compacting, isOwner, loadSessions, sessionId]);
+
+  const handleExportSessionMarkdown = useCallback(async (targetId: string): Promise<void> => {
+    try {
+      const exported = await exportPersistedSession(targetId);
+      const blob = new Blob([exported.markdown], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = exported.filename || `${targetId}.md`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice({ text: `已导出对话：${exported.filename}`, tone: "info" });
+    } catch (error) {
+      setNotice({ text: describeError(error, "导出对话失败"), tone: "error" });
+    }
+  }, []);
 
   useEffect(
     () => () => {
@@ -467,6 +699,18 @@ export function App() {
                 trace: upsertTraceStep(message.trace, step),
               }));
             },
+            onCompacted: (payload) => {
+              setActiveSessionStats(payload.stats);
+              setActiveCheckpoints((prev) =>
+                prev.some((c) => c.checkpoint_id === payload.checkpoint.checkpoint_id)
+                  ? prev
+                  : [...prev, payload.checkpoint],
+              );
+              setNotice({
+                text: `已自动压缩上下文：${formatCompactTokens(payload.checkpoint.tokens_before)} → ${formatCompactTokens(payload.checkpoint.tokens_after)} tokens（原始消息完整保留）。`,
+                tone: "info",
+              });
+            },
             onDone: (done) => {
               const answer = done.answer ?? {};
               patchMessage(assistantId, (message) => {
@@ -505,7 +749,18 @@ export function App() {
                 setApproval(done.approvals[0]);
                 setApprovalStatus("");
               }
+              if (done.session_context) {
+                setActiveSessionStats(done.session_context.stats);
+                rememberSessionId(done.session_context.session_id);
+                if (done.session_context.compacted_checkpoint) {
+                  const chk = done.session_context.compacted_checkpoint;
+                  setActiveCheckpoints((prev) =>
+                    prev.some((c) => c.checkpoint_id === chk.checkpoint_id) ? prev : [...prev, chk],
+                  );
+                }
+              }
               if (isOwner) {
+                void loadSessions();
                 // 给后端隐式偏好提炼留出落库时间，再静默刷新画像面板。
                 if (profileRefreshTimerRef.current !== null) {
                   window.clearTimeout(profileRefreshTimerRef.current);
@@ -571,7 +826,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [activePartitionId, busy, input, isOwner, loadProfile, ownerView, patchMessage, sessionId],
+    [activePartitionId, busy, input, isOwner, loadProfile, loadSessions, ownerView, patchMessage, sessionId],
   );
 
   const stopGenerating = useCallback(() => {
@@ -584,13 +839,17 @@ export function App() {
       window.clearTimeout(profileRefreshTimerRef.current);
       profileRefreshTimerRef.current = null;
     }
+    const freshId = newSessionId();
     setMessages([]);
-    setSessionId(newSessionId());
+    setSessionId(freshId);
+    rememberSessionId(freshId);
+    setActiveSessionStats(null);
+    setActiveCheckpoints([]);
+    setExpandedCheckpointId(null);
     setApproval(null);
     setApprovalStatus("");
     setSelectedEvidenceId(null);
     setHoveredEvidenceId(null);
-    setDrawerTab("evidence");
     setServerRole(null);
     setNotice(null);
   }, []);
@@ -1289,103 +1548,138 @@ export function App() {
             </section>
           ) : (
             <section className="chat-log" aria-live="polite" aria-label="对话记录">
-              {messages.map((message) =>
-                message.role === "user" ? (
-                  <div key={message.id} className="message-row message-row-user">
-                    <div className="bubble-user">{message.text}</div>
-                    <span className="avatar avatar-user" aria-hidden="true">
-                      你
-                    </span>
-                  </div>
-                ) : (
-                  <div key={message.id} className="message-row">
-                    <span className="avatar" aria-hidden="true">
-                      知
-                    </span>
-                    <div className="assistant-column">
-                      <article
-                        className={
-                          message.streaming ? "assistant-card assistant-card-streaming" : "assistant-card"
-                        }
-                      >
-                        <div className="msg-meta">
-                          <span>知侍</span>
-                          {message.route ? (
-                            <span
-                              className="route-badge"
-                              title={message.routeReason ? `路由原因：${message.routeReason}` : undefined}
-                            >
-                              {message.route}
+              {messages.map((message, messageIndex) => {
+                const checkpointsHere = activeCheckpoints.filter(
+                  (chk) => chk.covered_until_index === messageIndex,
+                );
+                return (
+                  <Fragment key={message.id}>
+                    {message.role === "user" ? (
+                      <div className="message-row message-row-user">
+                        <div className="bubble-user">{message.text}</div>
+                        <span className="avatar avatar-user" aria-hidden="true">
+                          你
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="message-row">
+                        <span className="avatar" aria-hidden="true">
+                          知
+                        </span>
+                        <div className="assistant-column">
+                          <article
+                            className={
+                              message.streaming ? "assistant-card assistant-card-streaming" : "assistant-card"
+                            }
+                          >
+                            <div className="msg-meta">
+                              <span>知侍</span>
+                              {message.route ? (
+                                <span
+                                  className="route-badge"
+                                  title={message.routeReason ? `路由原因：${message.routeReason}` : undefined}
+                                >
+                                  {message.route}
+                                </span>
+                              ) : null}
+                              {message.modelTier ? (
+                                <span className="model-tier-badge">{message.modelTier}</span>
+                              ) : null}
+                              {usageText(message.usage) ? (
+                                <>
+                                  <span className="meta-separator">·</span>
+                                  <span>{usageText(message.usage)}</span>
+                                </>
+                              ) : null}
+                              {message.streaming ? (
+                                <span className="streaming-hint">
+                                  <span className="streaming-dot" />
+                                  正在书写
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <TraceTimeline
+                              thinking={message.thinking ?? ""}
+                              thinkingActive={Boolean(
+                                message.streaming &&
+                                  message.text.length === 0 &&
+                                  typeof message.thinkingDurationMs !== "number" &&
+                                  (message.thinking?.trim().length ?? 0) > 0,
+                              )}
+                              thinkingStartedAt={message.thinkingStartedAt ?? null}
+                              thinkingDurationMs={message.thinkingDurationMs ?? null}
+                              trace={message.trace ?? []}
+                            />
+
+                            {message.text.length > 0 ? (
+                              <Markdown
+                                source={message.text}
+                                onCitation={openEvidence}
+                                onCitationHover={handleCitationHover}
+                                selectedEvidenceId={activeEvidenceId}
+                              />
+                            ) : message.streaming ? (
+                              <div className="assistant-placeholder">
+                                <span className="typing-dots" aria-hidden="true">
+                                  <span />
+                                  <span />
+                                  <span />
+                                </span>
+                                知侍正在翻阅目录与笔记…
+                              </div>
+                            ) : null}
+
+                            {message.warnings.length > 0 ? (
+                              <div className="answer-warning">提示：{message.warnings.join("；")}</div>
+                            ) : null}
+                            {message.error ? <p className="answer-error">{message.error}</p> : null}
+
+                            {!message.streaming &&
+                            (message.evidences.length > 0 || message.evidenceIds.length > 0) ? (
+                              <div className="scan-row">
+                                <button type="button" className="ghost-btn" onClick={() => openEvidence()}>
+                                  <BookIcon />
+                                  引用 {message.evidences.length > 0 ? message.evidences.length : message.evidenceIds.length}{" "}
+                                  条证据
+                                </button>
+                              </div>
+                            ) : null}
+                          </article>
+                        </div>
+                      </div>
+                    )}
+                    {checkpointsHere.map((chk) => {
+                      const expanded = expandedCheckpointId === chk.checkpoint_id;
+                      return (
+                        <div key={chk.checkpoint_id} className="checkpoint-divider">
+                          <button
+                            type="button"
+                            className="checkpoint-divider-btn"
+                            onClick={() =>
+                              setExpandedCheckpointId((cur) =>
+                                cur === chk.checkpoint_id ? null : chk.checkpoint_id,
+                              )
+                            }
+                          >
+                            <span>
+                              {chk.mode === "auto" ? "已自动压缩上下文" : "已手动压缩上下文"}：
+                              {formatCompactTokens(chk.tokens_before)} →{" "}
+                              {formatCompactTokens(chk.tokens_after)} tokens
                             </span>
-                          ) : null}
-                          {message.modelTier ? (
-                            <span className="model-tier-badge">{message.modelTier}</span>
-                          ) : null}
-                          {usageText(message.usage) ? (
-                            <>
-                              <span className="meta-separator">·</span>
-                              <span>{usageText(message.usage)}</span>
-                            </>
-                          ) : null}
-                          {message.streaming ? (
-                            <span className="streaming-hint">
-                              <span className="streaming-dot" />
-                              正在书写
+                            <span className="checkpoint-divider-meta">
+                              {expanded ? "收起检查点摘要" : "展开检查点摘要"}
                             </span>
+                          </button>
+                          {expanded ? (
+                            <pre className="session-checkpoint-summary">{chk.summary}</pre>
                           ) : null}
                         </div>
-
-                        <TraceTimeline
-                          thinking={message.thinking ?? ""}
-                          thinkingActive={Boolean(
-                            message.streaming &&
-                              message.text.length === 0 &&
-                              typeof message.thinkingDurationMs !== "number" &&
-                              (message.thinking?.trim().length ?? 0) > 0,
-                          )}
-                          thinkingStartedAt={message.thinkingStartedAt ?? null}
-                          thinkingDurationMs={message.thinkingDurationMs ?? null}
-                          trace={message.trace ?? []}
-                        />
-
-                        {message.text.length > 0 ? (
-                          <Markdown
-                            source={message.text}
-                            onCitation={openEvidence}
-                            onCitationHover={handleCitationHover}
-                            selectedEvidenceId={activeEvidenceId}
-                          />
-                        ) : message.streaming ? (
-                          <div className="assistant-placeholder">
-                            <span className="typing-dots" aria-hidden="true">
-                              <span />
-                              <span />
-                              <span />
-                            </span>
-                            知侍正在翻阅目录与笔记…
-                          </div>
-                        ) : null}
-
-                        {message.warnings.length > 0 ? (
-                          <div className="answer-warning">提示：{message.warnings.join("；")}</div>
-                        ) : null}
-                        {message.error ? <p className="answer-error">{message.error}</p> : null}
-
-                        {!message.streaming &&
-                        (message.evidences.length > 0 || message.evidenceIds.length > 0) ? (
-                          <div className="scan-row">
-                            <button type="button" className="ghost-btn" onClick={() => openEvidence()}>
-                              <BookIcon />
-                              引用 {message.evidences.length > 0 ? message.evidences.length : message.evidenceIds.length}{" "}
-                              条证据
-                            </button>
-                          </div>
-                        ) : null}
-                      </article>
-                    </div>
-                  </div>
-                ),
-              )}
+                      );
+                    })}
+                  </Fragment>
+                );
+              })}
               <div ref={chatEndRef} />
             </section>
           )}
@@ -1432,10 +1726,36 @@ export function App() {
                     }`
                   : ""}
               </span>
-              <button type="button" className="ghost-btn" onClick={resetConversation}>
-                <PlusIcon />
-                新会话
-              </button>
+              <div className="status-strip-actions">
+                {ownerView && isOwner ? (
+                  <>
+                    <button
+                      type="button"
+                      className="context-meter-pill"
+                      onClick={() => {
+                        setDrawerTab("sessions");
+                        setDrawerOpen(true);
+                      }}
+                      title="点击打开「对话」面板调整自动压缩阈值或查看历史会话"
+                    >
+                      上下文 {formatCompactTokens(activeSessionStats?.active_tokens ?? 0)} /{" "}
+                      {formatCompactTokens(activeSessionStats?.threshold_tokens ?? autoCompactTokens)}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      disabled={compacting || (activeSessionStats?.tail_messages ?? 0) < 4}
+                      onClick={() => void handleCompactNow()}
+                    >
+                      {compacting ? "压缩中…" : "压缩"}
+                    </button>
+                  </>
+                ) : null}
+                <button type="button" className="ghost-btn" onClick={resetConversation}>
+                  <PlusIcon />
+                  新会话
+                </button>
+              </div>
             </div>
           </div>
         </main>
@@ -1460,15 +1780,26 @@ export function App() {
 
           <div className="drawer-tabs" role="tablist" aria-label="侧栏内容">
             {ownerView ? (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={drawerTab === "knowledge"}
-                className={drawerTab === "knowledge" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                onClick={() => setDrawerTab("knowledge")}
-              >
-                知识库
-              </button>
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "sessions"}
+                  className={drawerTab === "sessions" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                  onClick={() => setDrawerTab("sessions")}
+                >
+                  对话
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "knowledge"}
+                  className={drawerTab === "knowledge" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
+                  onClick={() => setDrawerTab("knowledge")}
+                >
+                  知识库
+                </button>
+              </>
             ) : null}
             <button
               type="button"
@@ -1504,6 +1835,27 @@ export function App() {
           </div>
 
           <div className="drawer-body">
+            {drawerTab === "sessions" && ownerView ? (
+              <SessionsPanel
+                canManage={isOwner}
+                sessions={savedSessions}
+                loading={sessionsLoading}
+                activeSessionId={sessionId}
+                activeStats={activeSessionStats}
+                activeCheckpoints={activeCheckpoints}
+                autoCompactTokens={autoCompactTokens}
+                thresholdPresets={thresholdPresets}
+                compacting={compacting}
+                onRefresh={() => void loadSessions()}
+                onNewSession={resetConversation}
+                onSelectSession={(targetId) => void openSavedSession(targetId)}
+                onRenameSession={handleRenameSession}
+                onDeleteSession={handleDeleteSession}
+                onChangeThreshold={handleChangeCompactThreshold}
+                onCompactNow={handleCompactNow}
+                onExportMarkdown={handleExportSessionMarkdown}
+              />
+            ) : null}
             {drawerTab === "knowledge" && ownerView ? (
               <KnowledgeOrgPanel
                 groups={knowledgeGroups}

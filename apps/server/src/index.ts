@@ -36,6 +36,7 @@ export {
   type WebToolsConfig,
   type WorkspaceConfig,
   type CookieSecureMode,
+  type ContextCompactionConfig,
   type DeploymentConfig,
 } from "./config.ts";
 
@@ -139,6 +140,27 @@ export {
   type SavaletLoggerOptions,
 } from "./logger.ts";
 
+export {
+  COMPACT_THRESHOLD_PRESETS,
+  DEFAULT_AUTO_COMPACT_TOKENS,
+  MAX_AUTO_COMPACT_TOKENS,
+  MIN_AUTO_COMPACT_TOKENS,
+  SessionStoreError,
+  buildCompactEvidenceRefs,
+  clampAutoCompactTokens,
+  createSessionStore,
+  type CompactSessionResult,
+  type CompactionCheckpoint,
+  type PersistedMessage,
+  type PersistedSession,
+  type SessionContextStats,
+  type SessionProjection,
+  type SessionSettings,
+  type SessionStore,
+  type SessionStoreOptions,
+  type SessionSummaryItem,
+} from "./sessions.ts";
+
 import { join, resolve } from "node:path";
 import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
 import { createSavaletLogger, type SavaletLogger } from "./logger.ts";
@@ -161,6 +183,10 @@ export async function startServerFromConfig(
     typeof env.SAVALET_LOG_DIR === "string" && env.SAVALET_LOG_DIR.trim().length > 0
       ? resolve(cwd, env.SAVALET_LOG_DIR.trim())
       : join(resolve(cwd, loaded.config.storage.data_dir), "logs");
+  const sessionsDir =
+    typeof env.SAVALET_SESSIONS_DIR === "string" && env.SAVALET_SESSIONS_DIR.trim().length > 0
+      ? resolve(cwd, env.SAVALET_SESSIONS_DIR.trim())
+      : join(resolve(cwd, loaded.config.storage.data_dir), "sessions");
   const savaletLogger =
     options.savalet_logger ??
     createSavaletLogger({
@@ -176,6 +202,7 @@ export async function startServerFromConfig(
     ...(options.cwd ? { cwd: options.cwd } : {}),
     ...(options.services ? { services: options.services } : {}),
     savalet_logger: savaletLogger,
+    sessions_dir: sessionsDir,
     config_path: loaded.source_path,
   });
   await server.listen();

@@ -93,6 +93,13 @@ import {
   type LogSource,
   type SavaletLogger,
 } from "./logger.ts";
+import {
+  COMPACT_THRESHOLD_PRESETS,
+  SessionStoreError,
+  createSessionStore,
+  type CompactionCheckpoint,
+  type SessionContextStats,
+} from "./sessions.ts";
 
 /**
  * 统一 HTTP + SSE 网关。
@@ -592,6 +599,8 @@ export interface SavaletServerOptions {
   config_path?: string | null;
   /** 知识库分区/分组持久化文件路径；默认写入 data_dir/knowledge-org.json。 */
   knowledge_org_path?: string;
+  /** 主人会话持久化目录；未传入时仅在内存中保存（便于测试隔离）。 */
+  sessions_dir?: string;
   /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
   folder_picker?: () => Promise<FolderPickResult>;
   /** 结构化日志实例（支持内存查询与按天 JSONL 落盘）。 */
@@ -811,6 +820,12 @@ export async function createSavaletServer(
       persist: false,
       now: clock,
     });
+  const sessionStore = createSessionStore({
+    ...(options.sessions_dir ? { sessions_dir: options.sessions_dir, persist: true } : { persist: false }),
+    compaction: config.context_compaction,
+    now: clock,
+    logger: savaletLogger,
+  });
   const folderPicker =
     options.folder_picker ?? (() => pickFolderNatively(env, savaletLogger));
 
@@ -1069,9 +1084,13 @@ export async function createSavaletServer(
       : buildGuestContext(body.value as ChatInputLike, message, ip, clock());
 
     let activePartitionScope: string | null = null;
-    if (owner && typeof body.value.partition_id === "string" && body.value.partition_id.trim().length > 0) {
+    const requestedPartitionId =
+      owner && typeof body.value.partition_id === "string" && body.value.partition_id.trim().length > 0
+        ? body.value.partition_id.trim()
+        : null;
+    if (owner && requestedPartitionId) {
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
-      const partition = knowledgeOrg.findPartition(body.value.partition_id.trim());
+      const partition = knowledgeOrg.findPartition(requestedPartitionId);
       if (partition && ctx.viewer.visible_scopes.includes(partition.scope)) {
         // 仅在主人已有可见范围内收窄到目标分区（可保留 global 用于用户画像读取），绝不扩大权限。
         const narrowed = [partition.scope];
@@ -1097,6 +1116,41 @@ export async function createSavaletServer(
       });
     }
 
+    // 主人多轮会话投影与检查点自动压缩（访客绝不读写主人持久化会话）。
+    let autoCompactedCheckpoint: CompactionCheckpoint | undefined;
+    if (owner) {
+      try {
+        sessionStore.ensureSession(ctx.session_id, {
+          ...(requestedPartitionId ? { partition_id: requestedPartitionId } : {}),
+        });
+        let projection = sessionStore.projectContext(ctx.session_id, message);
+        if (projection.stats.needs_compaction) {
+          const compacted = await sessionStore.compactSession(ctx.session_id, {
+            mode: "auto",
+            ...(llm ? { llm } : {}),
+          });
+          if (compacted.compacted && compacted.checkpoint) {
+            autoCompactedCheckpoint = compacted.checkpoint;
+            if (stream) {
+              writeSseEvent(res, "compacted", {
+                checkpoint: compacted.checkpoint,
+                stats: compacted.stats,
+              });
+            }
+            projection = sessionStore.projectContext(ctx.session_id, message);
+          }
+        }
+        ctx.session_window = { ...projection.session_window };
+      } catch (err) {
+        emitLog(
+          "warn",
+          "session_project_failed",
+          `加载或压缩会话上下文失败：${err instanceof Error ? err.message : String(err)}`,
+          { session_id: ctx.session_id },
+        );
+      }
+    }
+
     // 插件 Hook 只贡献提示文字，不改变身份、作用域或权限判定。
     try {
       const hookResult = await runtime.plugin_host.dispatchHook(
@@ -1111,6 +1165,7 @@ export async function createSavaletServer(
       if (hookResult.notes.length > 0) {
         const existing = ctx.session_window?.summary;
         ctx.session_window = {
+          ...(ctx.session_window ?? { recent_turns: 0 }),
           recent_turns: ctx.session_window?.recent_turns ?? 0,
           summary: [...(existing ? [existing] : []), ...hookResult.notes].join("\n"),
         };
@@ -1120,6 +1175,7 @@ export async function createSavaletServer(
     }
 
     let emittedDelta = false;
+    let capturedRouteReason: string | undefined;
     const capturing = new ApprovalCapturingRuntime(runtime.tools);
     const deps: OrchestratorDeps = {
       ...baseDeps,
@@ -1128,6 +1184,7 @@ export async function createSavaletServer(
         ? {
             onTrace: (event) => {
               if (event.type === "route") {
+                capturedRouteReason = event.reason;
                 writeSseEvent(res, "route", {
                   route: event.route,
                   reason: event.reason,
@@ -1196,6 +1253,39 @@ export async function createSavaletServer(
       addGuestTokens(answer.usage.input_tokens + answer.usage.output_tokens);
     }
 
+    let sessionContext:
+      | {
+          session_id: string;
+          title: string;
+          stats: SessionContextStats;
+          compacted_checkpoint?: CompactionCheckpoint;
+        }
+      | undefined;
+    if (owner) {
+      try {
+        const recorded = sessionStore.recordExchange(ctx.session_id, {
+          user_message: message,
+          user_created_at: ctx.received_at,
+          answer,
+          ...(requestedPartitionId ? { partition_id: requestedPartitionId } : {}),
+          ...(capturedRouteReason ? { route_reason: capturedRouteReason } : {}),
+        });
+        sessionContext = {
+          session_id: recorded.session.session_id,
+          title: recorded.session.title,
+          stats: recorded.stats,
+          ...(autoCompactedCheckpoint ? { compacted_checkpoint: autoCompactedCheckpoint } : {}),
+        };
+      } catch (err) {
+        emitLog(
+          "warn",
+          "session_save_failed",
+          `保存会话消息失败：${err instanceof Error ? err.message : String(err)}`,
+          { session_id: ctx.session_id },
+        );
+      }
+    }
+
     if (!stream) {
       sendJson(res, 200, {
         request_id: ctx.request_id,
@@ -1203,6 +1293,7 @@ export async function createSavaletServer(
         role: ctx.viewer.role,
         answer,
         approvals,
+        ...(sessionContext ? { session_context: sessionContext } : {}),
       });
       return;
     }
@@ -1217,7 +1308,11 @@ export async function createSavaletServer(
     for (const approval of approvals) {
       writeSseEvent(res, "approval", approval);
     }
-    writeSseEvent(res, "done", { answer, approvals });
+    writeSseEvent(res, "done", {
+      answer,
+      approvals,
+      ...(sessionContext ? { session_context: sessionContext } : {}),
+    });
     res.end();
   }
 
@@ -2798,6 +2893,205 @@ export async function createSavaletServer(
       }
       sendFailure(res, 500, result.reason_code);
       return;
+    }
+
+    if (path === "/api/admin/sessions") {
+      if (req.method === "GET") {
+        sendJson(res, 200, {
+          sessions: sessionStore.listSessions(),
+          settings: sessionStore.getSettings(),
+          presets: COMPACT_THRESHOLD_PRESETS,
+        });
+        return;
+      }
+      if (req.method === "POST") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        try {
+          const payload = body.value ?? {};
+          const created = sessionStore.createSession({
+            ...(typeof payload.session_id === "string" && payload.session_id.trim().length > 0
+              ? { session_id: payload.session_id.trim() }
+              : {}),
+            ...(typeof payload.title === "string" ? { title: payload.title } : {}),
+            ...(payload.partition_id === null || typeof payload.partition_id === "string"
+              ? { partition_id: payload.partition_id }
+              : {}),
+            ...(payload.auto_compact_tokens === null || typeof payload.auto_compact_tokens === "number"
+              ? { auto_compact_tokens: payload.auto_compact_tokens }
+              : {}),
+          });
+          sendJson(res, 201, {
+            session: created.session,
+            stats: created.stats,
+            settings: sessionStore.getSettings(),
+          });
+        } catch (err) {
+          if (err instanceof SessionStoreError) {
+            sendFailure(res, err.status, err.code, { detail: err.message });
+          } else {
+            sendFailure(res, 500, "SESSION_CREATE_FAILED");
+          }
+        }
+        return;
+      }
+      return sendMethodNotAllowed(res, "GET, POST");
+    }
+
+    if (path === "/api/admin/sessions/settings") {
+      if (req.method === "GET") {
+        sendJson(res, 200, {
+          settings: sessionStore.getSettings(),
+          presets: COMPACT_THRESHOLD_PRESETS,
+        });
+        return;
+      }
+      if (req.method === "PATCH") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        const rawTokens = body.value.auto_compact_tokens;
+        if (typeof rawTokens !== "number" && typeof rawTokens !== "string") {
+          sendFailure(res, 400, "INVALID_THRESHOLD");
+          return;
+        }
+        const parsed =
+          typeof rawTokens === "number" ? rawTokens : Number.parseInt(rawTokens.trim(), 10);
+        if (!Number.isFinite(parsed)) {
+          sendFailure(res, 400, "INVALID_THRESHOLD");
+          return;
+        }
+        const nextSettings = sessionStore.updateSettings({ auto_compact_tokens: parsed });
+        sendJson(res, 200, {
+          settings: nextSettings,
+          presets: COMPACT_THRESHOLD_PRESETS,
+        });
+        return;
+      }
+      return sendMethodNotAllowed(res, "GET, PATCH");
+    }
+
+    const sessionCompactMatch = /^\/api\/admin\/sessions\/([^/]+)\/compact$/.exec(path);
+    if (sessionCompactMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const sessionId = decodeURIComponent(sessionCompactMatch[1] ?? "");
+      try {
+        const result = await sessionStore.compactSession(sessionId, {
+          mode: "manual",
+          ...(llm ? { llm } : {}),
+          force: true,
+        });
+        sendJson(res, 200, {
+          compacted: result.compacted,
+          ...(result.reason ? { reason: result.reason } : {}),
+          ...(result.checkpoint ? { checkpoint: result.checkpoint } : {}),
+          stats: result.stats,
+          session: result.session,
+        });
+      } catch (err) {
+        if (err instanceof SessionStoreError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "SESSION_COMPACT_FAILED");
+        }
+      }
+      return;
+    }
+
+    const sessionExportMatch = /^\/api\/admin\/sessions\/([^/]+)\/export$/.exec(path);
+    if (sessionExportMatch) {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const sessionId = decodeURIComponent(sessionExportMatch[1] ?? "");
+      try {
+        const exported = sessionStore.exportMarkdown(sessionId);
+        sendJson(res, 200, exported);
+      } catch (err) {
+        if (err instanceof SessionStoreError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "SESSION_EXPORT_FAILED");
+        }
+      }
+      return;
+    }
+
+    const sessionItemMatch = /^\/api\/admin\/sessions\/([^/]+)$/.exec(path);
+    if (sessionItemMatch) {
+      const sessionId = decodeURIComponent(sessionItemMatch[1] ?? "");
+      if (req.method === "GET") {
+        try {
+          const found = sessionStore.getSession(sessionId);
+          if (!found) {
+            sendFailure(res, 404, "SESSION_NOT_FOUND");
+            return;
+          }
+          sendJson(res, 200, {
+            session: found.session,
+            stats: found.stats,
+            settings: sessionStore.getSettings(),
+          });
+        } catch (err) {
+          if (err instanceof SessionStoreError) {
+            sendFailure(res, err.status, err.code, { detail: err.message });
+          } else {
+            sendFailure(res, 500, "SESSION_READ_FAILED");
+          }
+        }
+        return;
+      }
+      if (req.method === "PATCH") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        try {
+          const updated = sessionStore.updateSession(sessionId, {
+            ...(typeof body.value.title === "string" ? { title: body.value.title } : {}),
+            ...(body.value.partition_id === null || typeof body.value.partition_id === "string"
+              ? { partition_id: body.value.partition_id }
+              : {}),
+            ...(body.value.auto_compact_tokens === null ||
+            typeof body.value.auto_compact_tokens === "number"
+              ? { auto_compact_tokens: body.value.auto_compact_tokens }
+              : {}),
+          });
+          sendJson(res, 200, {
+            session: updated.session,
+            stats: updated.stats,
+          });
+        } catch (err) {
+          if (err instanceof SessionStoreError) {
+            sendFailure(res, err.status, err.code, { detail: err.message });
+          } else {
+            sendFailure(res, 500, "SESSION_UPDATE_FAILED");
+          }
+        }
+        return;
+      }
+      if (req.method === "DELETE") {
+        try {
+          const deleted = sessionStore.deleteSession(sessionId);
+          if (!deleted) {
+            sendFailure(res, 404, "SESSION_NOT_FOUND");
+            return;
+          }
+          sendJson(res, 200, { deleted: true, session_id: sessionId });
+        } catch (err) {
+          if (err instanceof SessionStoreError) {
+            sendFailure(res, err.status, err.code, { detail: err.message });
+          } else {
+            sendFailure(res, 500, "SESSION_DELETE_FAILED");
+          }
+        }
+        return;
+      }
+      return sendMethodNotAllowed(res, "GET, PATCH, DELETE");
     }
 
     sendFailure(res, 404, "NOT_FOUND");

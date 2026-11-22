@@ -7,6 +7,7 @@ import { reviewAnswer, parseModelAnswer } from "../review.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
+  buildSessionHistoryEnvelopeParts,
   buildSystemRules,
   errorCode,
   extractiveOutcome,
@@ -173,18 +174,18 @@ export async function handleLocalRag(
   }
 
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
+  const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role),
       ...profilePrefix,
       MARKDOWN_ANSWER_INSTRUCTION,
+      ...checkpointPrefix,
     ],
+    ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
-      ...(ctx.session_window?.summary
-        ? [`会话摘要：${truncate(ctx.session_window.summary, 1200)}`]
-        : []),
       `证据列表：\n${formatEvidenceList(evidences)}`,
       `用户问题：${ctx.message}`,
     ],

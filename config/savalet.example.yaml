@@ -63,6 +63,14 @@ document_parser:
   # mineru_api_host: https://mineru.net
   # mineru_api_key_env: SAVALET_MINERU_API_KEY
 
+# 会话持久化与上下文压缩配置（D021：观测遮蔽 + 检查点结构化摘要 + 最近原文尾窗）
+context_compaction:
+  enabled: true
+  auto_compact_tokens: 64000       # 默认 64k，支持在配置或前端「对话」面板中自由调整（16k–128k）
+  tail_budget_tokens: 16000        # 压缩时保留最近原文尾窗的 Token 上限
+  min_tail_turns: 4                # 压缩时至少保留最近 4 轮完整对话原文
+  max_summary_tokens: 2048         # 检查点结构化摘要输出上限
+
 # 轻量联网工具配置（D014：OpenCode 风格 webfetch，内置防 SSRF）
 web_tools:
   enabled: true

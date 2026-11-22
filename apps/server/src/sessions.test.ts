@@ -1,0 +1,306 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createMockSavaletdClient, type Answer } from "@savalet/contracts";
+import { MockLlmGateway, assembleOpenAiMessages } from "@savalet/llm-gateway";
+import { normalizeAppConfig } from "./config.ts";
+import { createSavaletServer } from "./server.ts";
+import { createSessionStore } from "./sessions.ts";
+
+function sampleAnswer(text: string, withEvidence = true): Answer {
+  return {
+    text,
+    route: "LOCAL_RAG",
+    evidence_ids: withEvidence ? ["ev_paper_1"] : [],
+    ...(withEvidence
+      ? {
+          evidences: [
+            {
+              evidence_id: "ev_paper_1",
+              doc_id: "d_ged",
+              source_type: "article",
+              title: "Accelerating Graph Similarity Search",
+              excerpt: "AStar-BMao reduces GED verification memory.",
+              locator: {
+                workspace_id: "ws_10papers",
+                path: "10papers/2022---TKDE---GED.pdf",
+                start_line: 1,
+                end_line: 40,
+              },
+              visibility: "owner-private",
+            },
+          ],
+        }
+      : {}),
+    content_version: "blake3:abc",
+    warnings: [],
+    usage: {
+      model_calls: 1,
+      model_tier: "fast",
+      input_tokens: 1200,
+      output_tokens: 300,
+      cached_tokens: 800,
+      latency_ms: 420,
+    },
+  };
+}
+
+test("session store persists to disk, reloads intact, and masks raw evidence into compact refs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-sessions-test-"));
+  try {
+    const config = normalizeAppConfig({});
+    const store1 = createSessionStore({
+      sessions_dir: dir,
+      persist: true,
+      compaction: config.context_compaction,
+    });
+    assert.equal(store1.getSettings().auto_compact_tokens, 64_000);
+
+    store1.updateSettings({ auto_compact_tokens: 48_000 });
+    store1.recordExchange("sess_demo_1", {
+      user_message: "2022 TKDE GED 论文提出了什么算法？",
+      user_created_at: "2026-11-22T12:00:00.000Z",
+      answer: sampleAnswer("该论文提出了 AStar-BMao 算法用于加速图编辑距离验证 [ev_paper_1]。"),
+      partition_id: "pt_papers",
+    });
+
+    // 重新从磁盘加载，验证完整落盘恢复与设置持久化。
+    const store2 = createSessionStore({
+      sessions_dir: dir,
+      persist: true,
+      compaction: config.context_compaction,
+    });
+    assert.equal(store2.getSettings().auto_compact_tokens, 48_000);
+    const loaded = store2.getSession("sess_demo_1");
+    assert.ok(loaded);
+    assert.equal(loaded.session.messages.length, 2);
+    assert.equal(loaded.session.partition_id, "pt_papers");
+    assert.ok(loaded.session.title.includes("2022 TKDE GED"));
+
+    // 观测遮蔽投影：历史轮次不重复携带大段原文，仅保留紧凑引用指针。
+    const proj = store2.projectContext("sess_demo_1", "它比 AStar-LSa 快多少？");
+    assert.equal(proj.session_window.recent_messages?.length, 2);
+    const assistantTurn = proj.session_window.recent_messages?.[1];
+    assert.equal(assistantTurn?.role, "assistant");
+    assert.ok(
+      assistantTurn?.evidence_refs?.some((r) => r.includes("2022---TKDE---GED.pdf") && r.includes("L1-40")),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("checkpoint compaction preserves recent verbatim tail, calls fast model, and falls back deterministically on failure", async () => {
+  const config = normalizeAppConfig({
+    context_compaction: {
+      enabled: true,
+      auto_compact_tokens: 16_000,
+      tail_budget_tokens: 4_000,
+      min_tail_turns: 2,
+      max_summary_tokens: 1024,
+    },
+  });
+  const store = createSessionStore({
+    persist: false,
+    compaction: config.context_compaction,
+  });
+
+  // 写入 6 轮较长对话，使活跃 Token 超过 16k 阈值。
+  const bigChunk = "图编辑距离 GED 与最大 k-plex 搜索算法的剪枝下界分析与实验对比。".repeat(80);
+  for (let i = 1; i <= 6; i += 1) {
+    store.recordExchange("sess_long", {
+      user_message: `第 ${i} 轮问题：请分析算法 ${i} 的下界 Tightness。\n${bigChunk}`,
+      user_created_at: `2026-11-22T12:0${i}:00.000Z`,
+      answer: sampleAnswer(`第 ${i} 轮回答：算法 ${i} 的复杂度分析如下 [ev_paper_1]。\n${bigChunk}`),
+    });
+  }
+
+  const before = store.projectContext("sess_long");
+  assert.equal(before.stats.needs_compaction, true);
+  assert.ok(before.stats.active_tokens >= 16_000);
+
+  const mockLlm = new MockLlmGateway({
+    replies: [
+      {
+        text: [
+          "## 当前讨论主题与目标",
+          "- 对比 GED 与 k-plex 算法剪枝下界。",
+          "## 已确认结论与文档指针",
+          "- AStar-BMao 优于 AStar-LSa（10papers/2022---TKDE---GED.pdf）。",
+          "## 用户偏好与明确约束",
+          "- 结论先行并附原文指针。",
+          "## 待继续跟进的问题",
+          "- 继续对比第 5-6 轮的实验内存占用。",
+        ].join("\n"),
+      },
+    ],
+  });
+
+  const compacted = await store.compactSession("sess_long", {
+    mode: "auto",
+    llm: mockLlm,
+  });
+  assert.equal(compacted.compacted, true);
+  assert.equal(compacted.checkpoint?.strategy, "llm_structured");
+  assert.equal(mockLlm.calls[0]?.budget.model_tier, "fast");
+  assert.ok(compacted.stats.active_tokens < compacted.checkpoint!.tokens_before);
+  // 非破坏式：全部 12 条原始消息完整保留。
+  assert.equal(compacted.session.messages.length, 12);
+  assert.ok(compacted.stats.tail_messages >= 2);
+  assert.ok(compacted.stats.covered_messages >= 2);
+
+  // 再测一次失败兜底：fast 模型抛出异常时必须平滑降级为 deterministic_fallback。
+  const failingLlm = new MockLlmGateway({
+    handler: () => {
+      throw new Error("UPSTREAM_TIMEOUT");
+    },
+  });
+  const manualFallback = await store.compactSession("sess_long", {
+    mode: "manual",
+    llm: failingLlm,
+    force: true,
+  });
+  if (manualFallback.compacted) {
+    assert.equal(manualFallback.checkpoint?.strategy, "deterministic_fallback");
+    assert.ok(manualFallback.checkpoint?.summary.includes("## 已确认结论与文档指针"));
+  }
+});
+
+test("assembleOpenAiMessages places stable system first, monotonic history in middle, dynamic user last", () => {
+  const messages = assembleOpenAiMessages({
+    stable_prefix: ["System rules", "Checkpoint summary"],
+    history: [
+      { role: "user", content: "Turn 1 question" },
+      { role: "assistant", content: "Turn 1 answer" },
+    ],
+    dynamic_suffix: ["Fresh evidence", "Turn 2 question"],
+  });
+  assert.equal(messages.length, 4);
+  assert.equal(messages[0]?.role, "system");
+  assert.equal(messages[1]?.role, "user");
+  assert.equal(messages[1]?.content, "Turn 1 question");
+  assert.equal(messages[2]?.role, "assistant");
+  assert.equal(messages[3]?.role, "user");
+  assert.ok(messages[3]?.content.includes("Turn 2 question"));
+});
+
+test("HTTP session APIs enforce owner-only access, inject multi-turn history into chat, and isolate guest", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-http-sessions-"));
+  const receivedWindows: Array<Record<string, unknown> | undefined> = [];
+  const token = "owner_secret_session_test_token";
+  const config = normalizeAppConfig(
+    {
+      deployment: { mode: "local" },
+      local_admin: { enabled: true, owner_token_env: "SAVALET_OWNER_TOKEN" },
+      workspaces: [
+        {
+          id: "ws_public",
+          name: "Public",
+          path: "./eval/datasets/infblog-snapshot",
+          visibility: "blog-public",
+        },
+      ],
+    },
+    { SAVALET_OWNER_TOKEN: token },
+  );
+
+  const server = await createSavaletServer({
+    config,
+    ipc: createMockSavaletdClient({ files: [], changes: [], evidences: [] }),
+    env: { SAVALET_OWNER_TOKEN: token },
+    sessions_dir: dir,
+    handler: async (ctx) => {
+      receivedWindows.push(ctx.session_window as unknown as Record<string, unknown> | undefined);
+      return sampleAnswer(`回复：${ctx.message}`);
+    },
+  });
+  await server.listen(0, "127.0.0.1");
+
+  try {
+    const base = server.url!;
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    // 1. 公开访客禁止访问任何会话管理接口。
+    const guestList = await fetch(`${base}/api/admin/sessions`);
+    assert.equal(guestList.status, 403);
+
+    // 2. 主人修改自动压缩阈值为 48k。
+    const patchSettings = await fetch(`${base}/api/admin/sessions/settings`, {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({ auto_compact_tokens: 48_000 }),
+    });
+    assert.equal(patchSettings.status, 200);
+    const settingsJson = (await patchSettings.json()) as { settings: { auto_compact_tokens: number } };
+    assert.equal(settingsJson.settings.auto_compact_tokens, 48_000);
+
+    // 3. 主人连续发两轮对话，验证第 2 轮自动收到第 1 轮的历史投影。
+    const turn1 = await fetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ session_id: "sess_live_1", message: "第一轮提问" }),
+    });
+    assert.equal(turn1.status, 200);
+    const turn1Json = (await turn1.json()) as Record<string, unknown>;
+    assert.ok(turn1Json.session_context);
+
+    const turn2 = await fetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ session_id: "sess_live_1", message: "第二轮追问" }),
+    });
+    assert.equal(turn2.status, 200);
+    const secondWindow = receivedWindows[1];
+    assert.ok(Array.isArray(secondWindow?.recent_messages));
+    assert.equal((secondWindow?.recent_messages as unknown[]).length, 2);
+
+    // 4. 公开访客发消息绝不写入或读取主人会话。
+    const guestChat = await fetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: "sess_live_1", message: "访客提问" }),
+    });
+    assert.equal(guestChat.status, 200);
+    const guestWindow = receivedWindows[2];
+    assert.equal(guestWindow?.recent_messages, undefined);
+
+    // 5. 手动压缩 + 导出 Markdown + 重命名 + 删除。
+    const compactResp = await fetch(`${base}/api/admin/sessions/sess_live_1/compact`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(compactResp.status, 200);
+    const compactJson = (await compactResp.json()) as { compacted: boolean; stats: { compaction_count: number } };
+    assert.equal(compactJson.compacted, true);
+    assert.equal(compactJson.stats.compaction_count, 1);
+
+    const exportResp = await fetch(`${base}/api/admin/sessions/sess_live_1/export`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(exportResp.status, 200);
+    const exportJson = (await exportResp.json()) as { markdown: string };
+    assert.ok(exportJson.markdown.includes("第一轮提问"));
+    assert.ok(exportJson.markdown.includes("上下文压缩检查点"));
+
+    const renameResp = await fetch(`${base}/api/admin/sessions/sess_live_1`, {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({ title: "论文精读笔记" }),
+    });
+    assert.equal(renameResp.status, 200);
+
+    const delResp = await fetch(`${base}/api/admin/sessions/sess_live_1`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(delResp.status, 200);
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

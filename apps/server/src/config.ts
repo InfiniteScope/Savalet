@@ -78,6 +78,18 @@ export interface DocumentParserConfig {
   mineru_api_key_env: string;
 }
 
+export interface ContextCompactionConfig {
+  enabled: boolean;
+  /** 默认自动触发压缩的上下文 Token 阈值（默认 64000，允许 16000–128000）。 */
+  auto_compact_tokens: number;
+  /** 压缩后保留最近原文尾窗的 Token 上限（默认 16000）。 */
+  tail_budget_tokens: number;
+  /** 压缩时至少保留的完整对话轮数（默认 4 轮，即 8 条消息）。 */
+  min_tail_turns: number;
+  /** 检查点结构化摘要的最大输出 Token 数（默认 2048）。 */
+  max_summary_tokens: number;
+}
+
 export interface WebToolsConfig {
   enabled: boolean;
   timeout_ms: number;
@@ -121,6 +133,7 @@ export interface SavaletAppConfig {
   llm: LlmConfig;
   embedding: EmbeddingConfig;
   document_parser: DocumentParserConfig;
+  context_compaction: ContextCompactionConfig;
   web_tools: WebToolsConfig;
   plugins: Record<string, PluginSwitch>;
   local_admin: LocalAdminConfig;
@@ -591,6 +604,7 @@ export function normalizeAppConfig(
   const llmRaw = recordOf(raw.llm);
   const embedRaw = recordOf(raw.embedding);
   const parserRaw = recordOf(raw.document_parser);
+  const compactRaw = recordOf(raw.context_compaction);
   const webRaw = recordOf(raw.web_tools);
   const adminRaw = recordOf(raw.local_admin);
   const consoleRaw = recordOf(raw.web_console);
@@ -719,6 +733,23 @@ export function normalizeAppConfig(
         "document_parser.mineru_api_host",
       ),
       mineru_api_key_env: stringOf(parserRaw.mineru_api_key_env, "SAVALET_MINERU_API_KEY"),
+    },
+    context_compaction: {
+      enabled: booleanOf(env.SAVALET_CONTEXT_COMPACTION ?? compactRaw.enabled, true),
+      auto_compact_tokens: integerOf(
+        env.SAVALET_AUTO_COMPACT_TOKENS ?? compactRaw.auto_compact_tokens,
+        64_000,
+        16_000,
+        128_000,
+      ),
+      tail_budget_tokens: integerOf(
+        env.SAVALET_COMPACT_TAIL_TOKENS ?? compactRaw.tail_budget_tokens,
+        16_000,
+        4_000,
+        64_000,
+      ),
+      min_tail_turns: integerOf(compactRaw.min_tail_turns, 4, 1, 16),
+      max_summary_tokens: integerOf(compactRaw.max_summary_tokens, 2048, 512, 8192),
     },
     web_tools: {
       enabled: booleanOf(webRaw.enabled, true),

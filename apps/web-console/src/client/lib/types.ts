@@ -199,6 +199,12 @@ export interface ChatStreamStart {
 export interface ChatStreamDone {
   answer?: AnswerPayload;
   approvals?: PendingApproval[];
+  session_context?: {
+    session_id: string;
+    title: string;
+    stats: SessionContextStats;
+    compacted_checkpoint?: CompactionCheckpoint;
+  };
 }
 
 export interface ProfileExportPayload {
@@ -273,4 +279,95 @@ export interface LogQueryResult {
   entries: LogEntry[];
   total: number;
   log_file: string | null;
+}
+
+export interface CompactionCheckpoint {
+  checkpoint_id: string;
+  created_at: string;
+  mode: "auto" | "manual";
+  strategy: "llm_structured" | "deterministic_fallback";
+  covered_until_index: number;
+  covered_turns: number;
+  tokens_before: number;
+  tokens_after: number;
+  summary: string;
+  warning?: string;
+}
+
+export interface SessionContextStats {
+  active_tokens: number;
+  threshold_tokens: number;
+  usage_ratio: number;
+  compaction_count: number;
+  covered_messages: number;
+  tail_messages: number;
+  needs_compaction: boolean;
+  latest_checkpoint?: CompactionCheckpoint;
+}
+
+export interface PersistedSessionMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  created_at: string;
+  route?: string;
+  route_reason?: string;
+  model_tier?: string;
+  reasoning?: string;
+  trace?: TraceStep[];
+  evidence_ids?: string[];
+  evidences?: EvidenceSummary[];
+  evidence_refs?: string[];
+  warnings?: string[];
+  usage?: AnswerUsage;
+}
+
+export interface PersistedSession {
+  schema_version: "savalet.session.v1";
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  partition_id: string | null;
+  auto_compact_tokens: number | null;
+  messages: PersistedSessionMessage[];
+  checkpoints: CompactionCheckpoint[];
+}
+
+export interface SessionSummaryItem {
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  partition_id: string | null;
+  message_count: number;
+  turn_count: number;
+  active_tokens: number;
+  threshold_tokens: number;
+  compaction_count: number;
+  preview: string;
+}
+
+export interface SessionSettings {
+  auto_compact_tokens: number;
+}
+
+export interface SessionListPayload {
+  sessions: SessionSummaryItem[];
+  settings: SessionSettings;
+  presets: number[];
+}
+
+export interface SessionDetailPayload {
+  session: PersistedSession;
+  stats: SessionContextStats;
+  settings?: SessionSettings;
+}
+
+export interface SessionCompactPayload {
+  compacted: boolean;
+  reason?: string;
+  checkpoint?: CompactionCheckpoint;
+  stats: SessionContextStats;
+  session: PersistedSession;
 }

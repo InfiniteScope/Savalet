@@ -80,9 +80,23 @@ export interface RequestLocation {
   workspace_path?: string;
 }
 
+/** 经观测遮蔽后的单条历史对话投影（不含旧轮大段原文切片，仅保留紧凑引用指针）。 */
+export interface ConversationHistoryTurn {
+  role: "user" | "assistant";
+  content: string;
+  evidence_refs?: string[];
+  created_at?: string;
+}
+
 export interface SessionWindow {
   recent_turns: number;
   summary?: string;
+  /** 检查点之后按时间正序保留的最近原文尾窗轮次。 */
+  recent_messages?: ConversationHistoryTurn[];
+  /** 当前活跃上下文的估算 Token 数。 */
+  estimated_tokens?: number;
+  /** 当前生效的自动压缩阈值（默认 64000）。 */
+  auto_compact_threshold?: number;
 }
 
 export interface RequestContext {
