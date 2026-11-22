@@ -708,6 +708,37 @@ export function App() {
     }
   }, []);
 
+  useEffect(() => {
+    if (!isOwner) return;
+    const onError = (event: ErrorEvent) => {
+      void reportClientLog({
+        level: "error",
+        event: "window_error",
+        message: event.message || "未捕获的前端异常",
+        meta: {
+          filename: event.filename || "",
+          lineno: event.lineno || 0,
+          colno: event.colno || 0,
+        },
+      });
+    };
+    const onRejection = (event: PromiseRejectionEvent) => {
+      const reason =
+        event.reason instanceof Error ? event.reason.message : String(event.reason ?? "unknown");
+      void reportClientLog({
+        level: "error",
+        event: "unhandled_rejection",
+        message: reason,
+      });
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
+  }, [isOwner]);
+
   const handleRequestImportDirectory = useCallback(
     async (input: {
       root_path: string;
@@ -727,10 +758,24 @@ export function App() {
           defaultPartitionId: input.defaultPartitionId ?? null,
           defaultGroupId: input.defaultGroupId ?? null,
         });
+        void reportClientLog({
+          level: "info",
+          event: "import_modal_opened",
+          message: `已打开目录确认弹窗：${inspection.suggested_name}`,
+          meta: {
+            estimated_files: inspection.estimated_files,
+            already_registered: inspection.already_registered,
+            default_mode: input.defaultMode,
+            default_group_id: input.defaultGroupId ?? null,
+          },
+        });
       } catch (error) {
-        throw new Error(
-          describeError(error, "无法读取该本机目录（请确认目录存在且不是磁盘根或家目录）"),
+        const msg = describeError(
+          error,
+          "无法读取该本机目录（请确认目录存在且不是磁盘根或家目录）",
         );
+        void reportClientLog({ level: "error", event: "inspect_failed", message: msg });
+        throw new Error(msg);
       }
     },
     [],

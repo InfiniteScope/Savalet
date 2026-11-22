@@ -2961,7 +2961,10 @@ export async function createSavaletServer(
         securityHeaders({
           "Content-Type": asset.content_type,
           "Content-Length": String(body.length),
-          "Cache-Control": path === "/" || path === "/index.html" ? "no-store" : "public, max-age=300",
+          "Cache-Control":
+            path === "/" || path === "/index.html" || path === "/app.js"
+              ? "no-store"
+              : "public, max-age=300",
           "Content-Security-Policy":
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         }),
