@@ -1,9 +1,12 @@
 /**
- * Savalet（知侍）“现代数字书斋”主界面。
+ * Savalet（知侍）WebUI v2.3 主工作台。
+ *
+ * 设计语言：低饱和青黛主题（#2C7878）× 醒目预警语义 × 大 R 角嵌套呼吸布局 × 纵向渐变发丝描边。
  *
  * 关键安全约束：
- * - 回答正文只经安全 Markdown 语法树渲染，不使用 innerHTML / dangerouslySetInnerHTML；
- * - 不缓存任何 Token 到 localStorage；local/server 正式路径依赖 HttpOnly Cookie；
+ * - 回答正文只经安全 Markdown 语法树渲染，绝不使用 innerHTML / dangerouslySetInnerHTML；
+ * - 全组件零内联样式，严格兼容 Content-Security-Policy；
+ * - 不缓存任何 Token 到 localStorage，仅在 localStorage 保存外观/字号/语言偏好；
  * - 视图切换只改变展示，权限判断始终在服务端完成。
  */
 
@@ -18,11 +21,13 @@ import {
   confirmNote,
   createKnowledgeGroup,
   createKnowledgePartition,
+  deleteAttachment,
   deleteKnowledgeGroup,
   deleteKnowledgePartition,
   deletePersistedSession,
   exportPersistedSession,
   exportProfile,
+  fetchAgentTelemetry,
   fetchHealth,
   fetchKnowledgeOrg,
   fetchProfile,
@@ -43,16 +48,28 @@ import {
   updateKnowledgePartition,
   updatePersistedSession,
   updateSessionSettings,
+  uploadAttachment,
 } from "./lib/api.ts";
 import type { ChatRequestBody } from "./lib/api.ts";
-import { applyTheme, resolveInitialTheme } from "./lib/theme.ts";
-import type { Theme } from "./lib/theme.ts";
+import {
+  applyFontScale,
+  applyLanguage,
+  applyThemeMode,
+  effectiveTheme,
+  resolveInitialFontScale,
+  resolveInitialLanguage,
+  resolveInitialThemeMode,
+  subscribeSystemTheme,
+} from "./lib/theme.ts";
+import type { FontScale, Theme, ThemeMode, UiLanguage } from "./lib/theme.ts";
 import { clearLegacyToken, readLegacyToken, writeLegacyToken } from "./lib/storage.ts";
 import type {
   AnswerUsage,
   AuthMode,
   AuthSessionState,
   ChatMessage,
+  ChatModelOverride,
+  ChatPermissionMode,
   CompactionCheckpoint,
   EvidenceSummary,
   HealthPayload,
@@ -65,6 +82,7 @@ import type {
   SessionContextStats,
   SessionSummaryItem,
   TraceStep,
+  UploadedAttachment,
   ViewerRole,
   WorkspaceInfo,
   WorkspaceInspectPayload,
@@ -72,10 +90,11 @@ import type {
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
-import { LogsPanel } from "./components/LogsPanel.tsx";
-import { SessionsPanel } from "./components/SessionsPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection } from "./components/OwnerPanels.tsx";
+import { TelemetryView } from "./components/TelemetryView.tsx";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
+import { ComposerBar } from "./components/ComposerBar.tsx";
 import {
   ApprovalDialog,
   LoginDialog,
@@ -84,18 +103,22 @@ import {
   type DirectoryImportMode,
 } from "./components/Dialogs.tsx";
 import {
-  BookIcon,
-  CloseIcon,
-  KeyIcon,
+  ActivityIcon,
+  EditIcon,
+  FolderIcon,
+  LeftPanelIcon,
   MoonIcon,
   PanelIcon,
   PlusIcon,
-  SendIcon,
-  StopIcon,
+  SearchIcon,
+  SettingsIcon,
   SunIcon,
+  TrashIcon,
+  UserIcon,
 } from "./components/icons.tsx";
 
-type DrawerTab = "sessions" | "knowledge" | "evidence" | "profile" | "logs";
+type CenterView = "chat" | "telemetry" | "profile";
+type RightTab = "knowledge" | "evidence";
 type Notice = { text: string; tone: "info" | "error" } | null;
 
 const ACTIVE_SESSION_STORAGE_KEY = "savalet.active_session_id";
@@ -113,7 +136,7 @@ function rememberSessionId(id: string): void {
     if (id.trim().length > 0) window.sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id.trim());
     else window.sessionStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
   } catch {
-    // 忽略无痕模式或受限环境下的 sessionStorage 异常。
+    /* ignore */
   }
 }
 
@@ -123,124 +146,175 @@ function persistedToChatMessage(msg: PersistedSessionMessage): ChatMessage {
     role: msg.role,
     text: msg.text,
     streaming: false,
-    ...(msg.route ? { route: msg.route } : {}),
-    ...(msg.route_reason ? { routeReason: msg.route_reason } : {}),
-    ...(msg.model_tier ? { modelTier: msg.model_tier } : {}),
-    usage: msg.usage ?? null,
+    route: msg.route,
+    routeReason: msg.route_reason,
+    modelTier: msg.model_tier,
+    thinking: msg.reasoning,
+    trace: msg.trace,
     evidenceIds: Array.isArray(msg.evidence_ids) ? msg.evidence_ids : [],
     evidences: Array.isArray(msg.evidences) ? msg.evidences : [],
     warnings: Array.isArray(msg.warnings) ? msg.warnings : [],
-    ...(msg.reasoning ? { thinking: msg.reasoning } : {}),
-    ...(Array.isArray(msg.trace) ? { trace: msg.trace } : {}),
+    usage: msg.usage ?? null,
   };
 }
 
 function formatCompactTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return "0";
-  if (tokens < 1000) return `${tokens}`;
-  return `${(tokens / 1000).toFixed(tokens >= 10_000 ? 1 : 2)}k`;
+  if (tokens >= 1000) return `${(tokens / 1000).toFixed(tokens >= 10_000 ? 0 : 1)}k`;
+  return String(Math.round(tokens));
 }
 
-/** 按 `call_id` 合并轨迹：流式事件先到，最终 answer.trace 作为权威补充。 */
-function mergeTrace(existing: TraceStep[] | undefined, incoming: TraceStep[] | undefined): TraceStep[] {
-  const merged = new Map<string, TraceStep>();
-  for (const step of existing ?? []) merged.set(step.call_id, step);
+function formatRelativeTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60_000));
+  if (diffMin < 2) return "刚刚";
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}h`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 30) return `${diffDay}d`;
+  return `${Math.floor(diffDay / 30)}mo`;
+}
+
+function mergeTrace(
+  existing: TraceStep[] | undefined,
+  incoming: TraceStep[] | undefined,
+): TraceStep[] {
+  const list = [...(existing ?? [])];
   for (const step of incoming ?? []) {
-    const previous = merged.get(step.call_id);
-    if (!previous) {
-      merged.set(step.call_id, step);
-      continue;
+    const idx = list.findIndex((item) => item.call_id === step.call_id);
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], ...step };
+    } else {
+      list.push(step);
     }
-    merged.set(step.call_id, {
-      ...previous,
-      ...step,
-      duration_ms: step.duration_ms ?? previous.duration_ms,
-      result_summary: step.result_summary ?? previous.result_summary,
-      preview: step.preview ?? previous.preview,
-    });
   }
-  return [...merged.values()];
+  return list;
 }
 
 function upsertTraceStep(existing: TraceStep[] | undefined, step: TraceStep): TraceStep[] {
-  const steps = existing ?? [];
-  const index = steps.findIndex((candidate) => candidate.call_id === step.call_id);
-  if (index < 0) return [...steps, step];
-  return steps.map((candidate, candidateIndex) =>
-    candidateIndex === index
-      ? {
-          ...candidate,
-          ...step,
-          duration_ms: step.duration_ms ?? candidate.duration_ms,
-          result_summary: step.result_summary ?? candidate.result_summary,
-          preview: step.preview ?? candidate.preview,
-        }
-      : candidate,
-  );
+  const list = [...(existing ?? [])];
+  const idx = list.findIndex((item) => item.call_id === step.call_id);
+  if (idx >= 0) {
+    list[idx] = {
+      ...list[idx],
+      ...step,
+      summary: step.summary || list[idx].summary,
+      label: step.label || list[idx].label,
+    };
+  } else {
+    list.push(step);
+  }
+  return list;
 }
 
-const EXAMPLE_QUESTIONS = [
-  "最近更新了哪些文章？",
-  "Tarjan 算法讲了什么？",
-  "帮我概括博客的写作风格与主题脉络",
-  "我的笔记里有哪些反复出现的工程偏好？",
-];
-
 function newSessionId(): string {
-  return `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function newMessageId(prefix: string): string {
-  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
 function describeError(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
-    if (error.detail) {
-      return `${fallback}：${error.detail}（HTTP ${error.status} · ${error.code}）`;
-    }
-    if (error.status === 401 || error.status === 403) {
-      return `${fallback}：需要主人身份或当前连接不在允许范围。`;
-    }
-    if (error.status === 429) return `${fallback}：请求过于频繁，请稍后再试。`;
-    if (error.status === 503) return `${fallback}：服务暂时不可用。`;
-    return `${fallback}（HTTP ${error.status} · ${error.code}）`;
+    if (error.detail) return error.detail;
+    if (error.code === "AUTH_REQUIRED") return "需要主人权限才能执行此操作，请先完成鉴权。";
+    if (error.code === "RATE_LIMITED") return "请求过于频繁或已达访客预算上限，请稍后再试。";
+    if (error.code === "SCOPE_FORBIDDEN") return "请求超出了当前允许访问的作用域。";
+    if (error.code === "PATH_FORBIDDEN") return "该路径不在允许的受控工作区边界内（禁止家目录与磁盘根）。";
+    if (error.code === "INVALID_MODEL_OVERRIDE") return "指定的模型不在当前允许的白名单内。";
+    return `${fallback}（${error.code}）`;
   }
-  if (error instanceof Error && error.message.length > 0) return `${fallback}：${error.message}`;
+  if (error instanceof Error && error.message) return error.message;
   return fallback;
 }
 
 function usageText(usage?: AnswerUsage | null): string {
   if (!usage) return "";
-  const total = (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0);
-  const parts: string[] = [`Token ${total}`];
-  if (typeof usage.latency_ms === "number") parts.push(`${usage.latency_ms} ms`);
-  if (typeof usage.model_calls === "number") parts.push(`模型调用 ${usage.model_calls}`);
+  const parts: string[] = [];
+  if (typeof usage.model_tier === "string" && usage.model_tier !== "none") {
+    parts.push(usage.model_tier);
+  }
+  if (typeof usage.input_tokens === "number" && typeof usage.output_tokens === "number") {
+    const total = usage.input_tokens + usage.output_tokens;
+    if (total > 0) parts.push(`${formatCompactTokens(total)} tok`);
+  }
+  if (typeof usage.latency_ms === "number" && usage.latency_ms > 0) {
+    parts.push(
+      usage.latency_ms >= 1000
+        ? `${(usage.latency_ms / 1000).toFixed(1)}s`
+        : `${Math.round(usage.latency_ms)}ms`,
+    );
+  }
   return parts.join(" · ");
 }
 
+const OWNER_PROMPTS = [
+  "总结当前分区最近新增或改动的关键笔记",
+  "帮我对比几篇论文/技术方案的核心取舍并列出证据",
+  "检索我的笔记中关于架构约束与安全边界的记录",
+];
+
+const GUEST_PROMPTS = [
+  "最近更新了哪些公开文章？",
+  "帮我概括这座博客的写作脉络与核心关注方向",
+  "有哪些代表性的工程实践文章值得先读？",
+];
+
 export function App() {
-  // ---------- 鉴权与主题 ----------
+  // ---------- 鉴权与外观偏好（G5） ----------
   const [authReady, setAuthReady] = useState(false);
   const [authMode, setAuthMode] = useState<AuthMode>("legacy");
   const [session, setSession] = useState<AuthSessionState | null>(null);
   const [legacyOwner, setLegacyOwner] = useState(false);
   const [view, setView] = useState<"guest" | "owner">("guest");
   const [loginOpen, setLoginOpen] = useState(false);
-  const [theme, setTheme] = useState<Theme>(() => resolveInitialTheme());
 
-  // ---------- 服务状态 ----------
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => resolveInitialThemeMode());
+  const [resolvedTheme, setResolvedTheme] = useState<Theme>(() =>
+    effectiveTheme(resolveInitialThemeMode()),
+  );
+  const [fontScale, setFontScale] = useState<FontScale>(() => resolveInitialFontScale());
+  const [language, setLanguage] = useState<UiLanguage>(() => resolveInitialLanguage());
+
+  // ---------- 布局导航 ----------
+  const [centerView, setCenterView] = useState<CenterView>("chat");
+  const [leftOpen, setLeftOpen] = useState(() => {
+    try {
+      return window.innerWidth > 960;
+    } catch {
+      return true;
+    }
+  });
+  const [rightOpen, setRightOpen] = useState(() => {
+    try {
+      return window.innerWidth > 1160;
+    } catch {
+      return true;
+    }
+  });
+  const [rightTab, setRightTab] = useState<RightTab>("evidence");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("appearance");
+
+  // ---------- 服务健康与提示 ----------
   const [health, setHealth] = useState<HealthPayload | null>(null);
+  const [healthChecked, setHealthChecked] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [serverRole, setServerRole] = useState<ViewerRole | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
 
-  // ---------- 对话 ----------
+  // ---------- 对话与持久化会话 ----------
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [sessionId, setSessionId] = useState(() => readRememberedSessionId() || newSessionId());
   const [savedSessions, setSavedSessions] = useState<SessionSummaryItem[]>([]);
-  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionQuery, setSessionQuery] = useState("");
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
   const [activeSessionStats, setActiveSessionStats] = useState<SessionContextStats | null>(null);
   const [activeCheckpoints, setActiveCheckpoints] = useState<CompactionCheckpoint[]>([]);
   const [expandedCheckpointId, setExpandedCheckpointId] = useState<string | null>(null);
@@ -251,22 +325,21 @@ export function App() {
   const [compacting, setCompacting] = useState(false);
   const sessionsBootstrappedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const profileRefreshTimerRef = useRef<number | null>(null);
 
-  // ---------- 侧边抽屉 ----------
-  const [drawerOpen, setDrawerOpen] = useState(() => {
-    try {
-      return window.innerWidth > 1180;
-    } catch {
-      return false;
-    }
-  });
-  const [drawerTab, setDrawerTab] = useState<DrawerTab>("evidence");
-  const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
-  const [hoveredEvidenceId, setHoveredEvidenceId] = useState<string | null>(null);
+  // ---------- G1/G2/G3/G4 新能力状态 ----------
+  const [telemetryCount7d, setTelemetryCount7d] = useState<number | null>(null);
+  const [modelOverride, setModelOverride] = useState<ChatModelOverride>("auto");
+  const [permissionMode, setPermissionMode] = useState<ChatPermissionMode>("controlled_write");
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
 
-  // ---------- 主人面板（分区与分组 + 画像） ----------
+  // ---------- 点击式证据定位（彻底取消悬停滚动） ----------
+  const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
+
+  // ---------- 知识库分区/分组与画像 ----------
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [knowledgeGroups, setKnowledgeGroups] = useState<KnowledgeGroup[]>([]);
   const [knowledgePartitions, setKnowledgePartitions] = useState<KnowledgePartitionInfo[]>([]);
@@ -279,16 +352,16 @@ export function App() {
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [exportScope, setExportScope] = useState("");
   const [includeDrafts, setIncludeDrafts] = useState(false);
-  const [exportPreview, setExportPreview] = useState<{ format: "json" | "markdown"; text: string } | null>(null);
+  const [exportPreview, setExportPreview] = useState<{
+    format: "json" | "markdown";
+    text: string;
+  } | null>(null);
   const [exporting, setExporting] = useState(false);
 
-  // ---------- 受控写入确认 ----------
+  // ---------- 受控写入确认与目录确认弹窗 ----------
   const [approval, setApproval] = useState<PendingApproval | null>(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [approvalStatus, setApprovalStatus] = useState("");
-
-  const isOwner =
-    Boolean(session?.authenticated && session.role === "owner") || (authMode === "legacy" && legacyOwner);
   const [pendingImport, setPendingImport] = useState<{
     inspection: WorkspaceInspectPayload;
     initialName: string;
@@ -299,12 +372,64 @@ export function App() {
   } | null>(null);
   const [workspaceConfirmBusy, setWorkspaceConfirmBusy] = useState(false);
   const [workspaceConfirmError, setWorkspaceConfirmError] = useState("");
-  const [quickPicking, setQuickPicking] = useState(false);
-  const ownerView = view === "owner";
+
+  const isOwner =
+    Boolean(session?.authenticated && session.role === "owner") ||
+    (authMode === "legacy" && legacyOwner);
+  const ownerView = view === "owner" && isOwner;
   const canLogin =
     authMode === "legacy" || authMode === "offline" || Boolean(session?.can_login_with_token);
   const canLogout = Boolean(session?.can_logout) || (authMode === "legacy" && legacyOwner);
 
+  const showToast = useCallback((text: string, tone: "info" | "error" = "info") => {
+    setNotice({ text, tone });
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setNotice(null);
+    }, tone === "error" ? 4600 : 2800);
+  }, []);
+
+  // ---------- 外观、字号、语言生效 ----------
+  useEffect(() => {
+    setResolvedTheme(applyThemeMode(themeMode, false));
+    if (themeMode !== "system") return;
+    return subscribeSystemTheme((sys) => {
+      document.documentElement.dataset.theme = sys;
+      setResolvedTheme(sys);
+    });
+  }, [themeMode]);
+
+  useEffect(() => {
+    applyFontScale(fontScale, false);
+  }, [fontScale]);
+
+  useEffect(() => {
+    applyLanguage(language, false);
+  }, [language]);
+
+  const handleThemeModeChange = useCallback((mode: ThemeMode) => {
+    setThemeMode(mode);
+    setResolvedTheme(applyThemeMode(mode, true));
+  }, []);
+
+  const toggleQuickTheme = useCallback(() => {
+    const next: Theme = resolvedTheme === "light" ? "dark" : "light";
+    setThemeMode(next);
+    setResolvedTheme(applyThemeMode(next, true));
+  }, [resolvedTheme]);
+
+  const handleFontScaleChange = useCallback((scale: FontScale) => {
+    setFontScale(scale);
+    applyFontScale(scale, true);
+  }, []);
+
+  const handleLanguageChange = useCallback((lang: UiLanguage) => {
+    setLanguage(lang);
+    applyLanguage(lang, true);
+  }, []);
+
+  // ---------- 鉴权与健康检查 ----------
   const runBootstrap = useCallback(async () => {
     setAuthReady(false);
     const result = await bootstrapAuth();
@@ -313,11 +438,14 @@ export function App() {
     if (result.session?.authenticated && result.session.role === "owner") {
       setLegacyOwner(false);
       setView("owner");
-      setDrawerTab("knowledge");
+      setRightTab("knowledge");
     } else if (result.mode === "legacy" && readLegacyToken().length > 0) {
       setLegacyOwner(true);
       setView("owner");
-      setDrawerTab("knowledge");
+      setRightTab("knowledge");
+    } else {
+      setView("guest");
+      setRightTab("evidence");
     }
     setAuthReady(true);
   }, []);
@@ -327,17 +455,19 @@ export function App() {
   }, [runBootstrap]);
 
   useEffect(() => {
-    applyTheme(theme, false);
-  }, [theme]);
-
-  useEffect(() => {
     let cancelled = false;
     const load = async (): Promise<void> => {
       try {
         const payload = await fetchHealth();
-        if (!cancelled) setHealth(payload);
+        if (!cancelled) {
+          setHealth(payload);
+          setHealthChecked(true);
+        }
       } catch {
-        if (!cancelled) setHealth(null);
+        if (!cancelled) {
+          setHealth(null);
+          setHealthChecked(true);
+        }
       }
     };
     void load();
@@ -348,14 +478,7 @@ export function App() {
     };
   }, []);
 
-  const toggleTheme = useCallback(() => {
-    setTheme((current) => {
-      const next: Theme = current === "light" ? "dark" : "light";
-      applyTheme(next, true);
-      return next;
-    });
-  }, []);
-
+  // ---------- 数据加载 ----------
   const loadKnowledgeOrg = useCallback(async (): Promise<void> => {
     if (!isOwner) return;
     setKnowledgeLoading(true);
@@ -388,14 +511,14 @@ export function App() {
     } catch (error) {
       if (authMode === "legacy") {
         setLegacyOwner(false);
-        setNotice({ text: describeError(error, "Token 校验未通过"), tone: "error" });
+        showToast(describeError(error, "Token 校验未通过"), "error");
       } else {
-        setNotice({ text: describeError(error, "读取知识库分区与分组失败"), tone: "error" });
+        showToast(describeError(error, "读取知识库分区与分组失败"), "error");
       }
     } finally {
       setKnowledgeLoading(false);
     }
-  }, [isOwner, authMode]);
+  }, [isOwner, authMode, showToast]);
 
   const loadProfile = useCallback(async (): Promise<void> => {
     if (!isOwner) return;
@@ -404,18 +527,15 @@ export function App() {
       const entries = await fetchProfile();
       setProfileEntries(entries);
     } catch (error) {
-      if (authMode === "legacy") {
-        setLegacyOwner(false);
-      }
-      setNotice({ text: describeError(error, "读取局部画像失败"), tone: "error" });
+      if (authMode === "legacy") setLegacyOwner(false);
+      showToast(describeError(error, "读取局部画像失败"), "error");
     } finally {
       setProfileLoading(false);
     }
-  }, [isOwner, authMode]);
+  }, [isOwner, authMode, showToast]);
 
   const loadSessions = useCallback(async (): Promise<SessionSummaryItem[]> => {
     if (!isOwner) return [];
-    setSessionsLoading(true);
     try {
       const payload = await fetchSessions();
       setSavedSessions(payload.sessions);
@@ -424,8 +544,16 @@ export function App() {
       return payload.sessions;
     } catch {
       return [];
-    } finally {
-      setSessionsLoading(false);
+    }
+  }, [isOwner]);
+
+  const loadTelemetryCount = useCallback(async (): Promise<void> => {
+    if (!isOwner) return;
+    try {
+      const summary = await fetchAgentTelemetry("7d");
+      setTelemetryCount7d(summary.total_calls);
+    } catch {
+      /* ignore silent badge refresh failure */
     }
   }, [isOwner]);
 
@@ -445,21 +573,20 @@ export function App() {
         setApproval(null);
         setApprovalStatus("");
         setSelectedEvidenceId(null);
-        setHoveredEvidenceId(null);
-        if (detail.settings) {
-          setAutoCompactTokens(detail.settings.auto_compact_tokens);
-        }
+        setCenterView("chat");
+        if (detail.settings) setAutoCompactTokens(detail.settings.auto_compact_tokens);
       } catch (error) {
-        setNotice({ text: describeError(error, "加载历史对话失败"), tone: "error" });
+        showToast(describeError(error, "加载历史对话失败"), "error");
       }
     },
-    [isOwner],
+    [isOwner, showToast],
   );
 
   useEffect(() => {
-    if (!ownerView || !isOwner) return;
+    if (!ownerView) return;
     void loadKnowledgeOrg();
     void loadProfile();
+    void loadTelemetryCount();
     void loadSessions().then((list) => {
       if (sessionsBootstrappedRef.current || list.length === 0) return;
       sessionsBootstrappedRef.current = true;
@@ -467,138 +594,217 @@ export function App() {
       const target =
         (remembered && list.find((item) => item.session_id === remembered)?.session_id) ||
         list[0]?.session_id;
-      if (target) {
-        void openSavedSession(target);
-      }
+      if (target) void openSavedSession(target);
     });
-  }, [ownerView, isOwner, loadKnowledgeOrg, loadProfile, loadSessions, openSavedSession]);
+  }, [
+    ownerView,
+    loadKnowledgeOrg,
+    loadProfile,
+    loadTelemetryCount,
+    loadSessions,
+    openSavedSession,
+  ]);
+
+  // 客户端异常自动上报诊断日志
+  useEffect(() => {
+    if (!isOwner) return;
+    const onError = (event: ErrorEvent) => {
+      void reportClientLog({
+        level: "error",
+        event: "window_error",
+        message: event.message || "未捕获的前端异常",
+        meta: {
+          filename: event.filename || "",
+          lineno: event.lineno || 0,
+          colno: event.colno || 0,
+        },
+      });
+    };
+    const onRejection = (event: PromiseRejectionEvent) => {
+      const reason =
+        event.reason instanceof Error ? event.reason.message : String(event.reason ?? "unknown");
+      void reportClientLog({ level: "error", event: "unhandled_rejection", message: reason });
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
+  }, [isOwner]);
+
+  // ---------- 会话管理 ----------
+  const resetConversation = useCallback(() => {
+    abortRef.current?.abort();
+    if (profileRefreshTimerRef.current !== null) {
+      window.clearTimeout(profileRefreshTimerRef.current);
+      profileRefreshTimerRef.current = null;
+    }
+    const freshId = newSessionId();
+    setMessages([]);
+    setSessionId(freshId);
+    rememberSessionId(freshId);
+    setActiveSessionStats(null);
+    setActiveCheckpoints([]);
+    setExpandedCheckpointId(null);
+    setApproval(null);
+    setApprovalStatus("");
+    setSelectedEvidenceId(null);
+    setServerRole(null);
+    setAttachments([]);
+    setCenterView("chat");
+    showToast("已开启新会话");
+  }, [showToast]);
+
+  // Ctrl+N 快捷新建对话
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        resetConversation();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [resetConversation]);
 
   const handleRenameSession = useCallback(
     async (targetId: string, title: string): Promise<void> => {
+      const trimmed = title.trim();
+      setEditingSessionId(null);
+      if (!trimmed) return;
       try {
-        await updatePersistedSession(targetId, { title });
+        await updatePersistedSession(targetId, { title: trimmed });
         await loadSessions();
-        setNotice({ text: `已将对话重命名为「${title}」。`, tone: "info" });
+        showToast("已更新对话标题");
       } catch (error) {
-        setNotice({ text: describeError(error, "重命名对话失败"), tone: "error" });
+        showToast(describeError(error, "重命名对话失败"), "error");
       }
     },
-    [loadSessions],
+    [loadSessions, showToast],
   );
 
   const handleDeleteSession = useCallback(
     async (targetId: string): Promise<void> => {
       try {
         await deletePersistedSession(targetId);
-        const remaining = await loadSessions();
+        const list = await loadSessions();
         if (targetId === sessionId) {
-          if (remaining[0]) {
-            await openSavedSession(remaining[0].session_id);
+          if (list.length > 0 && list[0]) {
+            await openSavedSession(list[0].session_id);
           } else {
-            const freshId = newSessionId();
-            setSessionId(freshId);
-            rememberSessionId(freshId);
-            setMessages([]);
-            setActiveSessionStats(null);
-            setActiveCheckpoints([]);
+            resetConversation();
           }
         }
-        setNotice({ text: "已删除历史对话。", tone: "info" });
+        showToast("已删除该条历史对话");
       } catch (error) {
-        setNotice({ text: describeError(error, "删除对话失败"), tone: "error" });
+        showToast(describeError(error, "删除对话失败"), "error");
       }
     },
-    [loadSessions, openSavedSession, sessionId],
+    [loadSessions, openSavedSession, resetConversation, sessionId, showToast],
   );
 
   const handleChangeCompactThreshold = useCallback(
-    async (tokens: number): Promise<void> => {
+    async (nextTokens: number): Promise<void> => {
       try {
-        const result = await updateSessionSettings(tokens);
-        setAutoCompactTokens(result.settings.auto_compact_tokens);
-        if (result.presets.length > 0) setThresholdPresets(result.presets);
-        setActiveSessionStats((prev) =>
-          prev
-            ? {
-                ...prev,
-                threshold_tokens: result.settings.auto_compact_tokens,
-                usage_ratio:
-                  result.settings.auto_compact_tokens > 0
-                    ? prev.active_tokens / result.settings.auto_compact_tokens
-                    : 0,
-              }
-            : prev,
-        );
-        await loadSessions();
-        setNotice({
-          text: `自动压缩上下文阈值已更新为 ${formatCompactTokens(result.settings.auto_compact_tokens)} tokens。`,
-          tone: "info",
-        });
+        const res = await updateSessionSettings(nextTokens);
+        setAutoCompactTokens(res.settings.auto_compact_tokens);
+        if (res.presets.length > 0) setThresholdPresets(res.presets);
+        if (activeSessionStats) {
+          setActiveSessionStats({
+            ...activeSessionStats,
+            threshold_tokens: res.settings.auto_compact_tokens,
+            usage_ratio:
+              res.settings.auto_compact_tokens > 0
+                ? activeSessionStats.active_tokens / res.settings.auto_compact_tokens
+                : 0,
+            needs_compaction: activeSessionStats.active_tokens >= res.settings.auto_compact_tokens,
+          });
+        }
+        showToast(`自动压缩阈值已更新为 ${formatCompactTokens(res.settings.auto_compact_tokens)}`);
       } catch (error) {
-        setNotice({ text: describeError(error, "更新压缩阈值失败"), tone: "error" });
+        showToast(describeError(error, "更新压缩阈值失败"), "error");
       }
     },
-    [loadSessions],
+    [activeSessionStats, showToast],
   );
 
   const handleCompactNow = useCallback(async (): Promise<void> => {
-    if (!isOwner || compacting) return;
+    if (!isOwner || compacting || busy) return;
     setCompacting(true);
     try {
       const result = await compactPersistedSession(sessionId);
       setActiveSessionStats(result.stats);
       setActiveCheckpoints(result.session.checkpoints ?? []);
       if (result.compacted && result.checkpoint) {
-        setNotice({
-          text: `上下文已压缩：${formatCompactTokens(result.checkpoint.tokens_before)} → ${formatCompactTokens(result.checkpoint.tokens_after)} tokens（原对话完整保留）。`,
-          tone: "info",
-        });
-        await loadSessions();
+        showToast(
+          `压缩完成：${formatCompactTokens(result.checkpoint.tokens_before)} → ${formatCompactTokens(result.checkpoint.tokens_after)} tokens（原文完整保留）`,
+        );
       } else {
-        setNotice({
-          text: "当前活跃对话轮次较少，暂无需压缩。",
-          tone: "info",
-        });
+        showToast(result.reason ?? "当前活跃消息较少，暂无需压缩。");
       }
+      await loadSessions();
     } catch (error) {
-      setNotice({ text: describeError(error, "压缩上下文失败"), tone: "error" });
+      showToast(describeError(error, "手动压缩上下文失败"), "error");
     } finally {
       setCompacting(false);
     }
-  }, [compacting, isOwner, loadSessions, sessionId]);
+  }, [busy, compacting, isOwner, loadSessions, sessionId, showToast]);
 
-  const handleExportSessionMarkdown = useCallback(async (targetId: string): Promise<void> => {
+  const handleExportSessionMarkdown = useCallback(
+    async (targetId: string): Promise<void> => {
+      try {
+        const exported = await exportPersistedSession(targetId);
+        const blob = new Blob([exported.markdown], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = exported.filename || `${targetId}.md`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+        showToast(`已导出 ${exported.filename}`);
+      } catch (error) {
+        showToast(describeError(error, "导出 Markdown 失败"), "error");
+      }
+    },
+    [showToast],
+  );
+
+  // ---------- G2 临时附件上传与移除 ----------
+  const handleUploadFile = useCallback(
+    async (file: File): Promise<void> => {
+      if (!isOwner) return;
+      setUploadingAttachment(true);
+      try {
+        const uploaded = await uploadAttachment(file);
+        setAttachments((prev) => [...prev.slice(-4), uploaded]);
+        showToast(`已解析附件：${uploaded.file_name}（${uploaded.char_count} 字符）`);
+      } catch (error) {
+        showToast(describeError(error, "上传并解析附件失败"), "error");
+      } finally {
+        setUploadingAttachment(false);
+      }
+    },
+    [isOwner, showToast],
+  );
+
+  const handleRemoveAttachment = useCallback(async (attachmentId: string): Promise<void> => {
+    setAttachments((prev) => prev.filter((item) => item.attachment_id !== attachmentId));
     try {
-      const exported = await exportPersistedSession(targetId);
-      const blob = new Blob([exported.markdown], { type: "text/markdown;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = exported.filename || `${targetId}.md`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setNotice({ text: `已导出对话：${exported.filename}`, tone: "info" });
-    } catch (error) {
-      setNotice({ text: describeError(error, "导出对话失败"), tone: "error" });
+      await deleteAttachment(attachmentId);
+    } catch {
+      /* ignore best-effort cleanup */
     }
   }, []);
 
-  useEffect(
-    () => () => {
-      if (profileRefreshTimerRef.current !== null) {
-        window.clearTimeout(profileRefreshTimerRef.current);
-        profileRefreshTimerRef.current = null;
-      }
-    },
-    [],
-  );
-
-  // ---------- 对话操作 ----------
-
+  // ---------- 对话流式发送 ----------
   const patchMessage = useCallback(
-    (id: string, patch: Partial<ChatMessage> | ((message: ChatMessage) => Partial<ChatMessage>)): void => {
+    (
+      id: string,
+      patch: Partial<ChatMessage> | ((message: ChatMessage) => Partial<ChatMessage>),
+    ): void => {
       setMessages((previous) =>
         previous.map((message) =>
           message.id === id
@@ -615,10 +821,14 @@ export function App() {
       const text = (raw ?? input).trim();
       if (text.length === 0 || busy) return;
 
+      const attachedSnapshot = ownerView ? [...attachments] : [];
       const userMessage: ChatMessage = {
         id: newMessageId("u"),
         role: "user",
-        text,
+        text:
+          attachedSnapshot.length > 0
+            ? `[已附加文件：${attachedSnapshot.map((a) => a.file_name).join("、")}]\n${text}`
+            : text,
         evidenceIds: [],
         evidences: [],
         warnings: [],
@@ -638,10 +848,9 @@ export function App() {
         },
       ]);
       setInput("");
+      setAttachments([]);
       setBusy(true);
       setSelectedEvidenceId(null);
-      setHoveredEvidenceId(null);
-      setDrawerTab("evidence");
 
       const controller = new AbortController();
       abortRef.current = controller;
@@ -649,8 +858,11 @@ export function App() {
         message: text,
         session_id: sessionId,
         page_url: `${location.origin}${location.pathname}`,
-        ...(ownerView && isOwner && activePartitionId.length > 0
-          ? { partition_id: activePartitionId }
+        ...(ownerView && activePartitionId.length > 0 ? { partition_id: activePartitionId } : {}),
+        ...(ownerView && modelOverride !== "auto" ? { model_override: modelOverride } : {}),
+        ...(ownerView ? { permission_mode: permissionMode } : {}),
+        ...(attachedSnapshot.length > 0
+          ? { attachment_ids: attachedSnapshot.map((a) => a.attachment_id) }
           : {}),
       };
 
@@ -683,8 +895,7 @@ export function App() {
             },
             onThinkingDone: (payload) => {
               patchMessage(assistantId, (message) => ({
-                thinking:
-                  payload.text.length > 0 ? payload.text : (message.thinking ?? ""),
+                thinking: payload.text.length > 0 ? payload.text : (message.thinking ?? ""),
                 thinkingDurationMs: payload.duration_ms,
                 thinkingStartedAt: message.thinkingStartedAt ?? null,
               }));
@@ -706,10 +917,9 @@ export function App() {
                   ? prev
                   : [...prev, payload.checkpoint],
               );
-              setNotice({
-                text: `已自动压缩上下文：${formatCompactTokens(payload.checkpoint.tokens_before)} → ${formatCompactTokens(payload.checkpoint.tokens_after)} tokens（原始消息完整保留）。`,
-                tone: "info",
-              });
+              showToast(
+                `已自动压缩上下文：${formatCompactTokens(payload.checkpoint.tokens_before)} → ${formatCompactTokens(payload.checkpoint.tokens_after)} tokens`,
+              );
             },
             onDone: (done) => {
               const answer = done.answer ?? {};
@@ -761,7 +971,6 @@ export function App() {
               }
               if (isOwner) {
                 void loadSessions();
-                // 给后端隐式偏好提炼留出落库时间，再静默刷新画像面板。
                 if (profileRefreshTimerRef.current !== null) {
                   window.clearTimeout(profileRefreshTimerRef.current);
                 }
@@ -792,11 +1001,6 @@ export function App() {
               message.text.length > 0
                 ? `${message.text}\n\n（已停止本次生成）`
                 : "（已停止本次生成）",
-            thinkingDurationMs:
-              message.thinkingDurationMs ??
-              (typeof message.thinkingStartedAt === "number"
-                ? Date.now() - message.thinkingStartedAt
-                : null),
           }));
         } else {
           patchMessage(assistantId, (message) => (message.streaming ? { streaming: false } : {}));
@@ -809,11 +1013,6 @@ export function App() {
               message.text.length > 0
                 ? `${message.text}\n\n（已停止本次生成）`
                 : "（已停止本次生成）",
-            thinkingDurationMs:
-              message.thinkingDurationMs ??
-              (typeof message.thinkingStartedAt === "number"
-                ? Date.now() - message.thinkingStartedAt
-                : null),
           }));
         } else {
           patchMessage(assistantId, {
@@ -826,79 +1025,68 @@ export function App() {
         setBusy(false);
       }
     },
-    [activePartitionId, busy, input, isOwner, loadProfile, loadSessions, ownerView, patchMessage, sessionId],
+    [
+      activePartitionId,
+      attachments,
+      busy,
+      input,
+      isOwner,
+      loadProfile,
+      loadSessions,
+      modelOverride,
+      ownerView,
+      patchMessage,
+      permissionMode,
+      sessionId,
+      showToast,
+    ],
   );
 
   const stopGenerating = useCallback(() => {
     abortRef.current?.abort();
   }, []);
 
-  const resetConversation = useCallback(() => {
-    abortRef.current?.abort();
-    if (profileRefreshTimerRef.current !== null) {
-      window.clearTimeout(profileRefreshTimerRef.current);
-      profileRefreshTimerRef.current = null;
-    }
-    const freshId = newSessionId();
-    setMessages([]);
-    setSessionId(freshId);
-    rememberSessionId(freshId);
-    setActiveSessionStats(null);
-    setActiveCheckpoints([]);
-    setExpandedCheckpointId(null);
-    setApproval(null);
-    setApprovalStatus("");
-    setSelectedEvidenceId(null);
-    setHoveredEvidenceId(null);
-    setServerRole(null);
-    setNotice(null);
-  }, []);
-
+  // 流式输出仅在底部附近才跟随滚动（作用于内部 .v2-chat-scroll 容器）
   useEffect(() => {
-    // 仅在用户原本处于页面底部附近时才自动跟随滚动，避免流式输出时强行把上翻阅读的视角拉回底部。
-    const doc = document.documentElement;
-    const distanceFromBottom = doc.scrollHeight - (window.scrollY + window.innerHeight);
-    if (distanceFromBottom < 180) {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - (el.scrollTop + el.clientHeight);
+    if (distance < 180) {
       chatEndRef.current?.scrollIntoView({ block: "end" });
     }
   }, [messages]);
 
-  // ---------- 鉴权操作 ----------
-
+  // ---------- 登录与登出 ----------
   const handleLogin = useCallback(
     async (token: string): Promise<void> => {
       if (authMode === "legacy") {
         writeLegacyToken(token);
         try {
-          const list = await fetchWorkspaces();
+          await fetchWorkspaces();
           setLegacyOwner(true);
-          setWorkspaces(list);
           setView("owner");
-          setNotice({ text: "兼容模式主人身份已生效。", tone: "info" });
+          setRightTab("knowledge");
+          setLoginOpen(false);
+          showToast("已通过兼容模式验证为主人工作台。");
         } catch (error) {
           clearLegacyToken();
-          setLegacyOwner(false);
           throw new Error(describeError(error, "Token 校验失败"));
         }
         return;
       }
-
       try {
         const next = await loginWithToken(token);
-        if (!next.authenticated || next.role !== "owner") {
-          throw new Error("服务端未确认主人身份");
-        }
         clearLegacyToken();
         setSession(next);
-        setAuthMode(next.deployment_mode);
-        setLegacyOwner(false);
         setView("owner");
-        setNotice({ text: "主人登录成功，后续刷新将自动鉴权。", tone: "info" });
+        setRightTab("knowledge");
+        setLoginOpen(false);
+        showToast("已登录为主人工作台。");
       } catch (error) {
-        throw new Error(describeError(error, "登录失败"));
+        throw new Error(describeError(error, "主人登录失败"));
       }
     },
-    [authMode],
+    [authMode, showToast],
   );
 
   const handleLogout = useCallback(async (): Promise<void> => {
@@ -908,24 +1096,26 @@ export function App() {
         setSession(next);
       }
     } catch (error) {
-      setNotice({ text: describeError(error, "退出登录失败"), tone: "error" });
+      showToast(describeError(error, "退出登录失败"), "error");
       return;
     }
     clearLegacyToken();
     setLegacyOwner(false);
     setView("guest");
+    setCenterView("chat");
+    setRightTab("evidence");
     setWorkspaces([]);
     setKnowledgeGroups([]);
     setKnowledgePartitions([]);
     setActivePartitionId("");
     setProfileEntries([]);
     setExportPreview(null);
+    setSettingsOpen(false);
     resetConversation();
-    setNotice({ text: "已退出主人会话。", tone: "info" });
-  }, [authMode, resetConversation]);
+    showToast("已退出主人会话。");
+  }, [authMode, resetConversation, showToast]);
 
-  // ---------- 知识库分区、分组与扫描操作 ----------
-
+  // ---------- 知识库分区、分组与扫描 ----------
   const handleScanWorkspace = useCallback(
     async (workspaceIdToScan: string): Promise<void> => {
       try {
@@ -934,15 +1124,12 @@ export function App() {
         const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
         await loadKnowledgeOrg();
         setCatalogRefreshToken((token) => token + 1);
-        setNotice({
-          text: `目录增量扫描完成：${files} 个文件，${changes} 条变更。`,
-          tone: "info",
-        });
+        showToast(`目录增量扫描完成：${files} 个文件，${changes} 条变更。`);
       } catch (error) {
         throw new Error(describeError(error, "扫描失败"));
       }
     },
-    [loadKnowledgeOrg],
+    [loadKnowledgeOrg, showToast],
   );
 
   const handleScanPartition = useCallback(
@@ -953,15 +1140,12 @@ export function App() {
         const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
         await loadKnowledgeOrg();
         setCatalogRefreshToken((token) => token + 1);
-        setNotice({
-          text: `分区增量扫描完成：${files} 个文件，${changes} 条变更，统一目录画像已触发更新。`,
-          tone: "info",
-        });
+        showToast(`分区增量扫描完成：${files} 个文件，${changes} 条变更。`);
       } catch (error) {
         throw new Error(describeError(error, "分区扫描失败"));
       }
     },
-    [loadKnowledgeOrg],
+    [loadKnowledgeOrg, showToast],
   );
 
   const handlePickFolder = useCallback(async () => {
@@ -972,39 +1156,8 @@ export function App() {
     }
   }, []);
 
-  useEffect(() => {
-    if (!isOwner) return;
-    const onError = (event: ErrorEvent) => {
-      void reportClientLog({
-        level: "error",
-        event: "window_error",
-        message: event.message || "未捕获的前端异常",
-        meta: {
-          filename: event.filename || "",
-          lineno: event.lineno || 0,
-          colno: event.colno || 0,
-        },
-      });
-    };
-    const onRejection = (event: PromiseRejectionEvent) => {
-      const reason =
-        event.reason instanceof Error ? event.reason.message : String(event.reason ?? "unknown");
-      void reportClientLog({
-        level: "error",
-        event: "unhandled_rejection",
-        message: reason,
-      });
-    };
-    window.addEventListener("error", onError);
-    window.addEventListener("unhandledrejection", onRejection);
-    return () => {
-      window.removeEventListener("error", onError);
-      window.removeEventListener("unhandledrejection", onRejection);
-    };
-  }, [isOwner]);
-
   const handleRequestImportDirectory = useCallback(
-    async (input: {
+    async (req: {
       root_path: string;
       name?: string;
       defaultMode: DirectoryImportMode;
@@ -1012,29 +1165,18 @@ export function App() {
       defaultGroupId?: string | null;
     }): Promise<void> => {
       try {
-        const inspection = await inspectWorkspace(input.root_path);
+        const inspection = await inspectWorkspace(req.root_path);
         setWorkspaceConfirmError("");
         setPendingImport({
           inspection,
-          initialName: input.name?.trim() || inspection.suggested_name,
+          initialName: req.name?.trim() || inspection.suggested_name,
           initialAllowWrite: false,
-          defaultMode: input.defaultMode,
-          defaultPartitionId: input.defaultPartitionId ?? null,
-          defaultGroupId: input.defaultGroupId ?? null,
+          defaultMode: req.defaultMode,
+          defaultPartitionId: req.defaultPartitionId ?? null,
+          defaultGroupId: req.defaultGroupId ?? null,
         });
-        setDrawerTab("knowledge");
-        setDrawerOpen(true);
-        void reportClientLog({
-          level: "info",
-          event: "import_modal_opened",
-          message: `已打开目录确认卡片：${inspection.suggested_name}`,
-          meta: {
-            estimated_files: inspection.estimated_files,
-            already_registered: inspection.already_registered,
-            default_mode: input.defaultMode,
-            default_group_id: input.defaultGroupId ?? null,
-          },
-        });
+        setRightTab("knowledge");
+        setRightOpen(true);
       } catch (error) {
         const msg = describeError(
           error,
@@ -1047,124 +1189,72 @@ export function App() {
     [],
   );
 
-  const handleQuickPickLocalFolder = useCallback(async () => {
-    setQuickPicking(true);
-    try {
-      const picked = await pickWorkspaceFolder();
-      if (picked.path.length === 0) {
-        if (!picked.cancelled) {
-          setNotice({
-            text: picked.message || "无法打开系统文件夹选择框，请在右侧「知识库」面板手动粘贴路径。",
-            tone: "info",
-          });
-          setDrawerTab("knowledge");
-          setDrawerOpen(true);
-        }
-        return;
-      }
-      await handleRequestImportDirectory({
-        root_path: picked.path,
-        name: picked.name,
-        defaultMode: "new_partition",
-      });
-    } catch (error) {
-      const msg = describeError(error, "无法预览所选本机目录");
-      setNotice({ text: msg, tone: "error" });
-      void reportClientLog({ level: "error", event: "quick_pick_failed", message: msg });
-    } finally {
-      setQuickPicking(false);
-    }
-  }, [handleRequestImportDirectory]);
-
   const handleConfirmImportDirectory = useCallback(
-    async (input: DirectoryImportConfirmInput): Promise<void> => {
+    async (confirmInput: DirectoryImportConfirmInput): Promise<void> => {
       setWorkspaceConfirmBusy(true);
       setWorkspaceConfirmError("");
       try {
-        if (input.mode === "append_root" && input.target_partition_id) {
-          const result = await addPartitionRoot(input.target_partition_id, {
-            path: input.root_path,
-            name: input.name,
-            allow_owner_write: input.allow_owner_write,
+        if (confirmInput.mode === "append_root" && confirmInput.target_partition_id) {
+          const result = await addPartitionRoot(confirmInput.target_partition_id, {
+            path: confirmInput.root_path,
+            name: confirmInput.name,
+            allow_owner_write: confirmInput.allow_owner_write,
           });
           await loadKnowledgeOrg();
           void fetchHealth().then(setHealth).catch(() => undefined);
           setActivePartitionId(result.partition.id);
           setCatalogRefreshToken((token) => token + 1);
           setPendingImport(null);
-          setDrawerTab("knowledge");
-          setDrawerOpen(true);
-          setNotice({
-            text: `已将「${input.name}」加入分区「${result.partition.name}」：已扫描 ${result.scanned_files} 个文件（大目录其余文件会在后台持续索引），统一目录画像正在更新。`,
-            tone: "info",
-          });
+          showToast(
+            `已将「${confirmInput.name}」加入分区「${result.partition.name}」：已扫描 ${result.scanned_files} 个文件。`,
+          );
         } else {
           const result = await createKnowledgePartition({
-            path: input.root_path,
-            name: input.name,
-            group_id: input.group_id,
-            allow_owner_write: input.allow_owner_write,
+            path: confirmInput.root_path,
+            name: confirmInput.name,
+            group_id: confirmInput.group_id,
+            allow_owner_write: confirmInput.allow_owner_write,
           });
           await loadKnowledgeOrg();
           void fetchHealth().then(setHealth).catch(() => undefined);
           setActivePartitionId(result.partition.id);
           setCatalogRefreshToken((token) => token + 1);
           setPendingImport(null);
-          setDrawerTab("knowledge");
-          setDrawerOpen(true);
-          setNotice({
-            text: `已创建顶级分区「${result.partition.name}」：已扫描 ${result.scanned_files} 个文件（大目录其余文件会在后台持续索引），目录画像正在后台编译。`,
-            tone: "info",
-          });
+          showToast(
+            `已创建顶级分区「${result.partition.name}」：已扫描 ${result.scanned_files} 个文件。`,
+          );
         }
       } catch (error) {
         const msg = describeError(error, "挂载本机目录失败");
         setWorkspaceConfirmError(msg);
-        void reportClientLog({
-          level: "error",
-          event: "directory_import_failed",
-          message: msg,
-          meta: { mode: input.mode, name: input.name },
-        });
+        void reportClientLog({ level: "error", event: "directory_import_failed", message: msg });
       } finally {
         setWorkspaceConfirmBusy(false);
       }
     },
-    [loadKnowledgeOrg],
+    [loadKnowledgeOrg, showToast],
   );
 
   const handleCreateGroup = useCallback(
     async (name: string): Promise<void> => {
-      try {
-        await createKnowledgeGroup({ name });
-        await loadKnowledgeOrg();
-      } catch (error) {
-        throw new Error(describeError(error, "创建分组失败"));
-      }
+      await createKnowledgeGroup({ name });
+      await loadKnowledgeOrg();
     },
     [loadKnowledgeOrg],
   );
 
   const handleRenameGroup = useCallback(
     async (groupId: string, name: string): Promise<void> => {
-      try {
-        await updateKnowledgeGroup(groupId, { name });
-        await loadKnowledgeOrg();
-      } catch (error) {
-        throw new Error(describeError(error, "重命名分组失败"));
-      }
+      await updateKnowledgeGroup(groupId, { name });
+      await loadKnowledgeOrg();
     },
     [loadKnowledgeOrg],
   );
 
   const handleDeleteGroup = useCallback(
     async (groupId: string): Promise<void> => {
-      try {
-        await deleteKnowledgeGroup(groupId);
-        await loadKnowledgeOrg();
-      } catch (error) {
-        throw new Error(describeError(error, "删除分组失败"));
-      }
+      await deleteKnowledgeGroup(groupId);
+      await loadKnowledgeOrg();
     },
     [loadKnowledgeOrg],
   );
@@ -1174,55 +1264,40 @@ export function App() {
       partitionId: string,
       patch: { name?: string; group_id?: string | null },
     ): Promise<void> => {
-      try {
-        await updateKnowledgePartition(partitionId, patch);
-        await loadKnowledgeOrg();
-      } catch (error) {
-        throw new Error(describeError(error, "更新分区失败"));
-      }
+      await updateKnowledgePartition(partitionId, patch);
+      await loadKnowledgeOrg();
     },
     [loadKnowledgeOrg],
   );
 
   const handleDeletePartition = useCallback(
     async (partitionId: string): Promise<void> => {
-      try {
-        await deleteKnowledgePartition(partitionId);
-        if (activePartitionId === partitionId) setActivePartitionId("");
-        await loadKnowledgeOrg();
-        setCatalogRefreshToken((token) => token + 1);
-        setNotice({ text: "分区已删除并解绑目录，本机磁盘文件未被删除。", tone: "info" });
-      } catch (error) {
-        throw new Error(describeError(error, "删除分区失败"));
-      }
+      await deleteKnowledgePartition(partitionId);
+      if (activePartitionId === partitionId) setActivePartitionId("");
+      await loadKnowledgeOrg();
+      setCatalogRefreshToken((token) => token + 1);
+      showToast("分区已解绑，本机磁盘文件未被删除。");
     },
-    [activePartitionId, loadKnowledgeOrg],
+    [activePartitionId, loadKnowledgeOrg, showToast],
   );
 
   const handleRemovePartitionRoot = useCallback(
     async (partitionId: string, workspaceIdToRemove: string): Promise<void> => {
-      try {
-        await removePartitionRoot(partitionId, workspaceIdToRemove);
-        await loadKnowledgeOrg();
-        setCatalogRefreshToken((token) => token + 1);
-      } catch (error) {
-        throw new Error(describeError(error, "移除目录失败"));
-      }
+      await removePartitionRoot(partitionId, workspaceIdToRemove);
+      await loadKnowledgeOrg();
+      setCatalogRefreshToken((token) => token + 1);
     },
     [loadKnowledgeOrg],
   );
 
+  // ---------- 用户画像与受控写入 ----------
   const handleAddProfile = useCallback(
-    async (input: ManualProfileInput): Promise<void> => {
-      try {
-        await addProfileEntry(input);
-        await loadProfile();
-        setNotice({ text: "偏好已新增并刷新画像列表。", tone: "info" });
-      } catch (error) {
-        throw new Error(describeError(error, "新增偏好失败"));
-      }
+    async (manual: ManualProfileInput): Promise<void> => {
+      await addProfileEntry(manual);
+      await loadProfile();
+      showToast("偏好已新增并刷新画像列表。");
     },
-    [loadProfile],
+    [loadProfile, showToast],
   );
 
   const handleReview = useCallback(
@@ -1231,17 +1306,14 @@ export function App() {
       try {
         await reviewProfile(entryId, action);
         await loadProfile();
-        setNotice({
-          text: action === "confirm" ? "画像条目已确认生效。" : "画像条目已驳回。",
-          tone: "info",
-        });
+        showToast(action === "confirm" ? "画像条目已确认生效。" : "画像条目已驳回。");
       } catch (error) {
-        setNotice({ text: describeError(error, "画像审核失败"), tone: "error" });
+        showToast(describeError(error, "画像审核失败"), "error");
       } finally {
         setReviewingId(null);
       }
     },
-    [loadProfile],
+    [loadProfile, showToast],
   );
 
   const handleExport = useCallback(
@@ -1255,12 +1327,12 @@ export function App() {
             : { format, text: JSON.stringify(payload, null, 2) },
         );
       } catch (error) {
-        setNotice({ text: describeError(error, "导出画像失败"), tone: "error" });
+        showToast(describeError(error, "导出画像失败"), "error");
       } finally {
         setExporting(false);
       }
     },
-    [exportScope, includeDrafts],
+    [exportScope, includeDrafts, showToast],
   );
 
   const handleConfirmNote = useCallback(async (): Promise<void> => {
@@ -1286,22 +1358,21 @@ export function App() {
           warnings: [],
         },
       ]);
-      setNotice({ text: "受控写入已完成。", tone: "info" });
+      showToast("受控写入已完成。");
     } catch (error) {
       setApprovalStatus(describeError(error, "写入被拒绝或失败"));
     } finally {
       setApprovalBusy(false);
     }
-  }, [approval, isOwner]);
+  }, [approval, isOwner, showToast]);
 
   const handleCancelApproval = useCallback(() => {
     setApproval(null);
     setApprovalStatus("");
-    setNotice({ text: "已取消写入，未落盘。", tone: "info" });
-  }, []);
+    showToast("已取消写入，未落盘。");
+  }, [showToast]);
 
   // ---------- 派生数据 ----------
-
   const activeEvidences = useMemo<EvidenceSummary[]>(() => {
     const byId = new Map<string, EvidenceSummary>();
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -1323,24 +1394,66 @@ export function App() {
     return [...byId.values()];
   }, [messages]);
 
-  const activeEvidenceId = hoveredEvidenceId ?? selectedEvidenceId;
-
-  const openEvidence = useCallback((evidenceId?: string) => {
-    setDrawerTab("evidence");
-    setDrawerOpen(true);
-    if (evidenceId) setSelectedEvidenceId(evidenceId);
+  /** 仅点击 `[ev_xxx]` 才打开右侧证据栏并定位，悬停绝不触发滚动。 */
+  const handleCitationClick = useCallback((evidenceId: string) => {
+    setRightTab("evidence");
+    setRightOpen(true);
+    setSelectedEvidenceId(evidenceId);
   }, []);
 
-  const handleCitationHover = useCallback((evidenceId: string | null) => {
-    setHoveredEvidenceId(evidenceId);
-    if (!evidenceId) return;
-    setDrawerTab("evidence");
-    try {
-      if (window.matchMedia("(min-width: 1181px)").matches) setDrawerOpen(true);
-    } catch {
-      /* 无法读取媒体查询时保持抽屉现状。 */
+  const draftProfileCount = useMemo(
+    () => profileEntries.filter((e) => e.status === "draft").length,
+    [profileEntries],
+  );
+
+  const activePartition = useMemo(
+    () => knowledgePartitions.find((p) => p.id === activePartitionId) ?? null,
+    [knowledgePartitions, activePartitionId],
+  );
+
+  const activeSessionSummary = useMemo(
+    () => savedSessions.find((s) => s.session_id === sessionId) ?? null,
+    [savedSessions, sessionId],
+  );
+
+  const groupedSessions = useMemo(() => {
+    const q = sessionQuery.trim().toLowerCase();
+    const partNames = new Map(knowledgePartitions.map((p) => [p.id, p.name]));
+    const groups = new Map<string, SessionSummaryItem[]>();
+    for (const item of savedSessions) {
+      const groupName =
+        (item.partition_id && partNames.get(item.partition_id)) || "全部知识库";
+      if (
+        q &&
+        !item.title.toLowerCase().includes(q) &&
+        !item.preview.toLowerCase().includes(q) &&
+        !groupName.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      const list = groups.get(groupName) ?? [];
+      list.push(item);
+      groups.set(groupName, list);
     }
-  }, []);
+    return [...groups.entries()];
+  }, [savedSessions, sessionQuery, knowledgePartitions]);
+
+  const checkpointByIndex = useMemo(() => {
+    const map = new Map<number, CompactionCheckpoint>();
+    for (const chk of activeCheckpoints) {
+      map.set(chk.covered_until_index, chk);
+    }
+    return map;
+  }, [activeCheckpoints]);
+
+  // 正常时顶栏完全静默，仅实际故障时才亮出醒目告警胶囊
+  const systemFaultText = useMemo(() => {
+    if (!healthChecked) return "";
+    if (!health) return "后端服务连接中断 · 查看诊断";
+    if (health.ipc?.ok === false) return "数据面连接异常 · 查看诊断";
+    if (health.llm?.configured === false) return "未配置模型密钥 · 查看设置";
+    return "";
+  }, [health, healthChecked]);
 
   const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key !== "Enter" || event.shiftKey) return;
@@ -1354,598 +1467,764 @@ export function App() {
     void sendMessage();
   };
 
-  // ---------- 文案 ----------
+  const openSettingsAt = useCallback((tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
 
-  const modeLabel =
-    authMode === "local"
-      ? "本地版"
-      : authMode === "server"
-        ? "服务器版"
-        : authMode === "legacy"
-          ? "兼容模式"
-          : "离线";
-  const authLabel = !authReady
-    ? "正在鉴权…"
-    : isOwner
-      ? authMode === "local"
-        ? "本地自动鉴权"
-        : authMode === "legacy"
-          ? "兼容模式主人"
-          : "主人已登录"
-      : "公开访客";
-  const ipcLabel = !health ? "数据面未知" : health.ipc?.ok ? "数据面正常" : "数据面离线";
-  const llmLabel = !health ? "LLM 未知" : health.llm?.configured ? "LLM 已配置" : "LLM 未配置密钥";
+  const showLeftSidebar = ownerView && leftOpen;
+  const workbenchClass = [
+    "v2-workbench",
+    !showLeftSidebar ? "left-collapsed" : "",
+    !rightOpen ? "right-collapsed" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const crumbPrimary =
+    centerView === "telemetry"
+      ? "调用监测"
+      : centerView === "profile"
+        ? "用户画像"
+        : activePartition
+          ? activePartition.name
+          : ownerView
+            ? "全部知识库"
+            : "公开博客";
+  const crumbSecondary =
+    centerView === "chat"
+      ? activeSessionSummary?.title || (messages.length > 0 ? "当前对话" : "新会话")
+      : "";
+
+  const fastModelName = health?.llm?.fast_model ?? "deepseek-flash";
+  const mainModelName = health?.llm?.main_model ?? "deepseek-v4-pro";
   const loginDialogMode: "server" | "legacy" | "local" =
     authMode === "legacy" ? "legacy" : authMode === "local" ? "local" : "server";
 
+  const authPrimaryLabel = !authReady
+    ? "正在鉴权…"
+    : ownerView
+      ? authMode === "local"
+        ? "本地主人"
+        : "主人工作台"
+      : "公开访客";
+  const authSubLabel = ownerView
+    ? authMode === "local"
+      ? "127.0.0.1 · 自动鉴权"
+      : "已认证 · 点击切换访客预览"
+    : "严格只读 · 仅公开文章";
+
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            知
-          </span>
-          <div>
-            <h1 className="brand-title">Savalet 知侍</h1>
-            <p className="brand-sub">目录知识 · 局部画像 · 证据取证</p>
+    <div className="v2-shell">
+      {/* ==================== SEAMLESS MINIMAL TOP BAR ==================== */}
+      <header className="v2-topbar">
+        <div className="v2-topbar-left">
+          <div className="v2-brand">
+            <span className="v2-brand-mark" aria-hidden="true">
+              S
+            </span>
+            <span className="v2-brand-name">Savalet</span>
           </div>
-        </div>
 
-        <div className="topbar-spacer" />
-
-        <div className="status-pills" aria-label="服务状态">
-          <span className="pill">
-            <span className="pill-dot" />
-            {modeLabel}
-          </span>
-          <span className={health?.ipc?.ok ? "pill pill-ok" : health ? "pill pill-warn" : "pill"}>
-            <span className="pill-dot" />
-            {ipcLabel}
-          </span>
-          <span className={health?.llm?.configured ? "pill pill-ok" : health ? "pill pill-warn" : "pill"}>
-            <span className="pill-dot" />
-            {llmLabel}
-          </span>
-        </div>
-
-        <div className="topbar-actions">
-          {authMode === "local" && isOwner ? (
+          {ownerView ? (
             <button
               type="button"
-              className="ghost-btn"
-              onClick={() => void handleQuickPickLocalFolder()}
-              disabled={quickPicking}
-              title="选择任意本机目录，确认后开始入库知识库与构建画像"
+              className={leftOpen ? "v2-icon-btn active" : "v2-icon-btn"}
+              title={leftOpen ? "收起左侧栏" : "展开左侧栏"}
+              aria-label="切换左侧栏"
+              onClick={() => setLeftOpen((prev) => !prev)}
             >
-              <PlusIcon />
-              {quickPicking ? "正在打开目录…" : "选择本机目录"}
+              <LeftPanelIcon width={16} height={16} />
             </button>
           ) : null}
 
-          <div className="view-switch" role="group" aria-label="视图切换">
+          <div className="v2-topbar-sep" />
+
+          <div className="v2-breadcrumb">
+            <span className="v2-breadcrumb-part">{crumbPrimary}</span>
+            {crumbSecondary ? (
+              <>
+                <span className="v2-breadcrumb-sep">/</span>
+                <span className="v2-breadcrumb-title">{crumbSecondary}</span>
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="v2-topbar-right">
+          {/* Silent when healthy; vivid crimson alert ONLY when degraded/broken */}
+          {systemFaultText ? (
             <button
               type="button"
-              className={!ownerView ? "view-btn view-btn-active" : "view-btn"}
-              aria-pressed={!ownerView}
-              onClick={() => {
-                setView("guest");
-                setDrawerTab("evidence");
-              }}
+              className="v2-fault-pill visible"
+              onClick={() => openSettingsAt(health?.llm?.configured === false ? "context" : "logs")}
             >
-              公开访客
+              <span className="v2-fault-dot" />
+              <span>{systemFaultText}</span>
             </button>
+          ) : null}
+
+          {/* Guest mode (server/public) clean sign-in & return-to-owner switch */}
+          {!ownerView && isOwner ? (
             <button
               type="button"
-              className={ownerView ? "view-btn view-btn-active" : "view-btn"}
-              aria-pressed={ownerView}
+              className="v2-ghost-pill"
               onClick={() => {
                 setView("owner");
-                if (drawerTab === "evidence" && activeEvidences.length === 0) {
-                  setDrawerTab("knowledge");
-                }
+                setLeftOpen(true);
               }}
             >
-              主人工作台
+              返回主人工作台
             </button>
-          </div>
+          ) : null}
+          {!isOwner && canLogin ? (
+            <button type="button" className="v2-ghost-pill" onClick={() => setLoginOpen(true)}>
+              主人登录
+            </button>
+          ) : null}
+          {!ownerView ? (
+            <button
+              type="button"
+              className="v2-icon-btn"
+              title="外观设置"
+              aria-label="外观设置"
+              onClick={() => openSettingsAt("appearance")}
+            >
+              <SettingsIcon width={16} height={16} />
+            </button>
+          ) : null}
 
           <button
             type="button"
-            className="icon-btn"
-            onClick={toggleTheme}
-            aria-label={theme === "light" ? "切换到深墨夜间主题" : "切换到暖白宣纸主题"}
-            title={theme === "light" ? "深墨夜间" : "暖白宣纸"}
+            className="v2-icon-btn"
+            onClick={toggleQuickTheme}
+            title={resolvedTheme === "light" ? "切换到深色外观" : "切换到浅色外观"}
+            aria-label="切换深浅外观"
           >
-            {theme === "light" ? <MoonIcon /> : <SunIcon />}
+            {resolvedTheme === "light" ? <MoonIcon width={16} height={16} /> : <SunIcon width={16} height={16} />}
           </button>
 
           <button
             type="button"
-            className="icon-btn"
-            onClick={() => setDrawerOpen((open) => !open)}
-            aria-label={drawerOpen ? "收起侧边面板" : "展开侧边面板"}
-            aria-expanded={drawerOpen}
-            aria-controls="savalet-drawer"
-            title="证据与主人面板"
+            className={rightOpen ? "v2-icon-btn active" : "v2-icon-btn"}
+            title={rightOpen ? "收起右侧知识库与证据" : "展开右侧知识库与证据"}
+            aria-label="切换右侧知识库与证据栏"
+            onClick={() => setRightOpen((prev) => !prev)}
           >
-            <PanelIcon />
+            <PanelIcon width={16} height={16} />
           </button>
-
-          <div className="auth-area">
-            {isOwner ? (
-              <>
-                <span className="auth-badge">{authLabel}</span>
-                {canLogout && (authMode !== "local" || session?.auth_method === "session_cookie") ? (
-                  <button type="button" className="ghost-btn" onClick={() => void handleLogout()}>
-                    退出登录
-                  </button>
-                ) : null}
-              </>
-            ) : (
-              <>
-                {authMode === "offline" ? (
-                  <button type="button" className="ghost-btn" onClick={() => void runBootstrap()}>
-                    重试连接
-                  </button>
-                ) : null}
-                {authMode !== "offline" ? (
-                  <button type="button" className="ghost-btn" onClick={() => setLoginOpen(true)}>
-                    <KeyIcon />
-                    主人登录
-                  </button>
-                ) : null}
-                <span className="auth-badge">{authLabel}</span>
-              </>
-            )}
-          </div>
         </div>
       </header>
 
-      {ownerView && !isOwner ? (
-        <div className="savalet-toast">
-          界面切换只改变展示，不会提升权限。当前仍是公开访客；
-          {authMode === "local"
-            ? " 本地自动鉴权尚未完成，请确认通过 127.0.0.1 直连打开。"
-            : " 请使用顶部“主人登录”提交 Token，服务端会重新校验每个请求。"}
-        </div>
-      ) : null}
+      {/* ==================== 3-COLUMN BREATHING WORKBENCH ==================== */}
+      <div className={workbenchClass}>
+        {/* LEFT SIDEBAR: Owner full workbench (auto-hidden for Public Guest) */}
+        <aside className="v2-left-rail" aria-label="对话与工作台导航">
+          <div className="v2-left-top">
+            <div className="v2-search-box">
+              <SearchIcon className="v2-search-icon" width={14} height={14} />
+              <input
+                type="search"
+                className="v2-search-input"
+                value={sessionQuery}
+                onChange={(event) => setSessionQuery(event.target.value)}
+                placeholder="查找历史对话…"
+                aria-label="查找历史对话"
+              />
+            </div>
+          </div>
 
-      {isOwner && authMode === "legacy" ? (
-        <div className="savalet-toast">
-          兼容模式：服务端尚未提供 /api/auth/*，Token 仅保存在当前标签页的 sessionStorage，并随请求附带
-          Authorization: Bearer。
-        </div>
-      ) : null}
+          <nav className="v2-left-nav">
+            <button
+              type="button"
+              className={centerView === "telemetry" ? "v2-nav-row active" : "v2-nav-row"}
+              onClick={() => setCenterView("telemetry")}
+            >
+              <span className="v2-nav-row-left">
+                <ActivityIcon width={15} height={15} />
+                <span>调用监测</span>
+              </span>
+              {telemetryCount7d !== null ? (
+                <span className="v2-nav-pill">{telemetryCount7d}</span>
+              ) : null}
+            </button>
 
-      {notice ? (
-        <div className={notice.tone === "error" ? "savalet-toast savalet-toast-error" : "savalet-toast"} role="status">
-          {notice.text}
-        </div>
-      ) : null}
+            <button
+              type="button"
+              className={centerView === "profile" ? "v2-nav-row active" : "v2-nav-row"}
+              onClick={() => setCenterView("profile")}
+            >
+              <span className="v2-nav-row-left">
+                <UserIcon width={15} height={15} />
+                <span>用户画像</span>
+              </span>
+              {draftProfileCount > 0 ? (
+                <span className="v2-nav-pill notice">{draftProfileCount} 待审</span>
+              ) : null}
+            </button>
 
-      <div className={drawerOpen ? "layout-grid" : "layout-grid layout-narrow"}>
-        <main className="main-column">
-          {messages.length === 0 ? (
-            <section className="paper-card welcome-card">
-              <p className="welcome-eyebrow">Savalet reading room</p>
-              <h2 className="welcome-title">在书斋里，问点什么。</h2>
-              <p className="welcome-text">
-                公开访客严格只读，只能看到 <code className="md-inline-code">blog-public</code> 范围内的文章；
-                主人工作台可检索受控笔记与代码。回答中的引用角标会打开右侧证据抽屉。
+            {/* + 新建对话 positioned directly below 用户画像 */}
+            <button
+              type="button"
+              className="v2-new-chat-btn"
+              onClick={resetConversation}
+              title="开启新会话（Ctrl+N）"
+            >
+              <span className="v2-new-chat-left">
+                <PlusIcon width={15} height={15} />
+                <span>新建对话</span>
+              </span>
+              <span className="v2-kbd-hint">Ctrl+N</span>
+            </button>
+          </nav>
+
+          <div className="v2-session-scroll">
+            {groupedSessions.length === 0 ? (
+              <p className="v2-empty-sessions">
+                {sessionQuery.trim() ? "没有匹配的历史对话" : "暂无历史对话，发送首条消息自动保存"}
               </p>
-              <div className="example-grid">
-                {EXAMPLE_QUESTIONS.map((question) => (
-                  <button
-                    key={question}
-                    type="button"
-                    className="example-chip"
-                    onClick={() => void sendMessage(question)}
-                  >
-                    {question}
-                  </button>
-                ))}
-              </div>
-            </section>
-          ) : (
-            <section className="chat-log" aria-live="polite" aria-label="对话记录">
-              {messages.map((message, messageIndex) => {
-                const checkpointsHere = activeCheckpoints.filter(
-                  (chk) => chk.covered_until_index === messageIndex,
-                );
-                return (
-                  <Fragment key={message.id}>
-                    {message.role === "user" ? (
-                      <div className="message-row message-row-user">
-                        <div className="bubble-user">{message.text}</div>
-                        <span className="avatar avatar-user" aria-hidden="true">
-                          你
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="message-row">
-                        <span className="avatar" aria-hidden="true">
-                          知
-                        </span>
-                        <div className="assistant-column">
-                          <article
-                            className={
-                              message.streaming ? "assistant-card assistant-card-streaming" : "assistant-card"
-                            }
-                          >
-                            <div className="msg-meta">
-                              <span>知侍</span>
-                              {message.route ? (
-                                <span
-                                  className="route-badge"
-                                  title={message.routeReason ? `路由原因：${message.routeReason}` : undefined}
-                                >
-                                  {message.route}
-                                </span>
-                              ) : null}
-                              {message.modelTier ? (
-                                <span className="model-tier-badge">{message.modelTier}</span>
-                              ) : null}
-                              {usageText(message.usage) ? (
-                                <>
-                                  <span className="meta-separator">·</span>
-                                  <span>{usageText(message.usage)}</span>
-                                </>
-                              ) : null}
-                              {message.streaming ? (
-                                <span className="streaming-hint">
-                                  <span className="streaming-dot" />
-                                  正在书写
-                                </span>
-                              ) : null}
-                            </div>
-
-                            <TraceTimeline
-                              thinking={message.thinking ?? ""}
-                              thinkingActive={Boolean(
-                                message.streaming &&
-                                  message.text.length === 0 &&
-                                  typeof message.thinkingDurationMs !== "number" &&
-                                  (message.thinking?.trim().length ?? 0) > 0,
-                              )}
-                              thinkingStartedAt={message.thinkingStartedAt ?? null}
-                              thinkingDurationMs={message.thinkingDurationMs ?? null}
-                              trace={message.trace ?? []}
+            ) : (
+              groupedSessions.map(([groupName, list]) => (
+                <div key={groupName} className="v2-session-group">
+                  <div className="v2-session-group-label">
+                    <FolderIcon width={13} height={13} />
+                    <span>{groupName}</span>
+                  </div>
+                  <div className="v2-session-list">
+                    {list.map((item) => {
+                      const active = centerView === "chat" && item.session_id === sessionId;
+                      const isEditing = editingSessionId === item.session_id;
+                      return (
+                        <div
+                          key={item.session_id}
+                          className={active ? "v2-session-row active" : "v2-session-row"}
+                        >
+                          {isEditing ? (
+                            <input
+                              type="text"
+                              className="v2-session-rename-input"
+                              value={editingTitle}
+                              autoFocus
+                              onChange={(event) => setEditingTitle(event.target.value)}
+                              onBlur={() => void handleRenameSession(item.session_id, editingTitle)}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") {
+                                  void handleRenameSession(item.session_id, editingTitle);
+                                } else if (event.key === "Escape") {
+                                  setEditingSessionId(null);
+                                }
+                              }}
                             />
-
-                            {message.text.length > 0 ? (
-                              <Markdown
-                                source={message.text}
-                                onCitation={openEvidence}
-                                onCitationHover={handleCitationHover}
-                                selectedEvidenceId={activeEvidenceId}
-                              />
-                            ) : message.streaming ? (
-                              <div className="assistant-placeholder">
-                                <span className="typing-dots" aria-hidden="true">
-                                  <span />
-                                  <span />
-                                  <span />
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="v2-session-item-btn"
+                                onClick={() => void openSavedSession(item.session_id)}
+                                title={item.title}
+                              >
+                                <span className="v2-session-title">{item.title}</span>
+                                <span className="v2-session-time">
+                                  {formatRelativeTime(item.updated_at)}
                                 </span>
-                                知侍正在翻阅目录与笔记…
-                              </div>
-                            ) : null}
-
-                            {message.warnings.length > 0 ? (
-                              <div className="answer-warning">提示：{message.warnings.join("；")}</div>
-                            ) : null}
-                            {message.error ? <p className="answer-error">{message.error}</p> : null}
-
-                            {!message.streaming &&
-                            (message.evidences.length > 0 || message.evidenceIds.length > 0) ? (
-                              <div className="scan-row">
-                                <button type="button" className="ghost-btn" onClick={() => openEvidence()}>
-                                  <BookIcon />
-                                  引用 {message.evidences.length > 0 ? message.evidences.length : message.evidenceIds.length}{" "}
-                                  条证据
+                              </button>
+                              <div className="v2-session-hover-actions">
+                                <button
+                                  type="button"
+                                  className="v2-mini-icon-btn"
+                                  title="重命名对话"
+                                  aria-label="重命名对话"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setEditingSessionId(item.session_id);
+                                    setEditingTitle(item.title);
+                                  }}
+                                >
+                                  <EditIcon width={13} height={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="v2-mini-icon-btn danger"
+                                  title="删除对话"
+                                  aria-label="删除对话"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    void handleDeleteSession(item.session_id);
+                                  }}
+                                >
+                                  <TrashIcon width={13} height={13} />
                                 </button>
                               </div>
-                            ) : null}
-                          </article>
-                        </div>
-                      </div>
-                    )}
-                    {checkpointsHere.map((chk) => {
-                      const expanded = expandedCheckpointId === chk.checkpoint_id;
-                      return (
-                        <div key={chk.checkpoint_id} className="checkpoint-divider">
-                          <button
-                            type="button"
-                            className="checkpoint-divider-btn"
-                            onClick={() =>
-                              setExpandedCheckpointId((cur) =>
-                                cur === chk.checkpoint_id ? null : chk.checkpoint_id,
-                              )
-                            }
-                          >
-                            <span>
-                              {chk.mode === "auto" ? "已自动压缩上下文" : "已手动压缩上下文"}：
-                              {formatCompactTokens(chk.tokens_before)} →{" "}
-                              {formatCompactTokens(chk.tokens_after)} tokens
-                            </span>
-                            <span className="checkpoint-divider-meta">
-                              {expanded ? "收起检查点摘要" : "展开检查点摘要"}
-                            </span>
-                          </button>
-                          {expanded ? (
-                            <pre className="session-checkpoint-summary">{chk.summary}</pre>
-                          ) : null}
+                            </>
+                          )}
                         </div>
                       );
                     })}
-                  </Fragment>
-                );
-              })}
-              <div ref={chatEndRef} />
-            </section>
-          )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
 
-          <div className="composer-wrap">
-            <form className="composer" onSubmit={onSubmit}>
-              <label className="sr-only" htmlFor="chat-input">
-                输入问题
-              </label>
-              <textarea
-                id="chat-input"
-                className="composer-input"
-                rows={2}
-                maxLength={4000}
-                value={input}
-                placeholder="问点什么，例如：最近更新了哪些文章？（Enter 发送，Shift+Enter 换行）"
-                onChange={(event) => setInput(event.target.value)}
-                onKeyDown={onComposerKeyDown}
-              />
-              <div className="composer-actions">
-                {busy ? (
-                  <button type="button" className="danger-btn" onClick={stopGenerating}>
-                    <StopIcon />
-                    停止
-                  </button>
-                ) : (
-                  <button type="submit" className="send-btn" disabled={input.trim().length === 0}>
-                    <SendIcon />
-                    发送
-                  </button>
-                )}
-              </div>
-            </form>
-            <div className="status-strip">
-              <span>
-                会话 {sessionId}
-                {serverRole ? ` · 服务端身份 ${serverRole}` : ""}
-                {ownerView && isOwner
-                  ? ` · 范围：${
-                      activePartitionId
-                        ? (knowledgePartitions.find((p) => p.id === activePartitionId)?.name ??
-                          activePartitionId)
-                        : "全部分区"
-                    }`
-                  : ""}
+          {/* Left Footer: Avatar-free Auth Label + SOLE Settings Entry */}
+          <div className="v2-left-footer">
+            <button
+              type="button"
+              className="v2-identity-btn"
+              title="点击切换「公开访客」只读视角预览"
+              onClick={() => {
+                setView("guest");
+                setCenterView("chat");
+                setRightTab("evidence");
+                showToast("已切换至公开访客只读视图预览");
+              }}
+            >
+              <span className="v2-identity-meta">
+                <span className="v2-identity-name">{authPrimaryLabel}</span>
+                <span className="v2-identity-sub">{authSubLabel}</span>
               </span>
-              <div className="status-strip-actions">
-                {ownerView && isOwner ? (
-                  <>
+            </button>
+
+            <button
+              type="button"
+              className="v2-icon-btn v2-footer-settings-btn"
+              title="设置（外观 / 上下文 / 诊断日志 / 安全）"
+              onClick={() => openSettingsAt("appearance")}
+            >
+              <SettingsIcon width={16} height={16} />
+              <span>设置</span>
+            </button>
+          </div>
+        </aside>
+
+        {/* CENTER MAIN STAGE: Large-R Inset Panel + Directional Gradient Border */}
+        <main className="v2-stage-panel">
+          {centerView === "chat" ? (
+            <section className="v2-center-view">
+              <div className="v2-stage-header">
+                <div className="v2-stage-header-left">
+                  <button
+                    type="button"
+                    className="v2-scope-pill clickable"
+                    title={
+                      activePartition
+                        ? "点击恢复为检索全部知识库分区"
+                        : "在右侧「知识库」中选择单个分区可收窄检索范围"
+                    }
+                    onClick={() => {
+                      if (activePartition) {
+                        setActivePartitionId("");
+                        showToast("已恢复检索范围为全部知识库");
+                      } else if (ownerView) {
+                        setRightTab("knowledge");
+                        setRightOpen(true);
+                      }
+                    }}
+                  >
+                    {ownerView
+                      ? activePartition
+                        ? `检索范围 · ${activePartition.name} ×`
+                        : "检索范围 · 全部知识库"
+                      : "公开访客 · 仅公开博客文章"}
+                  </button>
+                </div>
+                <div className="v2-stage-header-actions">
+                  {ownerView && messages.length > 0 ? (
                     <button
                       type="button"
-                      className="context-meter-pill"
-                      onClick={() => {
-                        setDrawerTab("sessions");
-                        setDrawerOpen(true);
-                      }}
-                      title="点击打开「对话」面板调整自动压缩阈值或查看历史会话"
+                      className="v2-ghost-pill"
+                      onClick={() => void handleExportSessionMarkdown(sessionId)}
                     >
-                      上下文 {formatCompactTokens(activeSessionStats?.active_tokens ?? 0)} /{" "}
-                      {formatCompactTokens(activeSessionStats?.threshold_tokens ?? autoCompactTokens)}
+                      导出 Markdown
                     </button>
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      disabled={compacting || (activeSessionStats?.tail_messages ?? 0) < 4}
-                      onClick={() => void handleCompactNow()}
-                    >
-                      {compacting ? "压缩中…" : "压缩"}
-                    </button>
-                  </>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="v2-chat-viewport">
+                {/* Quiet Vertical Turn Dot Rail */}
+                {messages.length > 0 ? (
+                  <div className="v2-turn-rail" aria-label="对话定位刻度">
+                    {messages.map((m, idx) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={
+                          idx === messages.length - 1 ? "v2-turn-dot active" : "v2-turn-dot"
+                        }
+                        title={m.role === "user" ? "定位至提问" : "定位至回答"}
+                        onClick={() => {
+                          document
+                            .getElementById(`msg-${m.id}`)
+                            ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                        }}
+                      />
+                    ))}
+                  </div>
                 ) : null}
-                <button type="button" className="ghost-btn" onClick={resetConversation}>
-                  <PlusIcon />
-                  新会话
-                </button>
+
+                <div className="v2-chat-scroll" ref={chatScrollRef}>
+                  <div className="v2-chat-thread">
+                    {messages.length === 0 ? (
+                      <div className="v2-welcome">
+                        <h2 className="v2-welcome-title">
+                          {ownerView ? "今天想从哪部分资料开始？" : "在公开书库里，问点什么。"}
+                        </h2>
+                        <p className="v2-welcome-sub">
+                          {ownerView
+                            ? "所有回答均以真实目录证据为依据，点击正文中的 [ev_xxx] 角标可在右侧精确定位原文；支持临时上传 PDF/Office/代码附件与单轮切换只读模式。"
+                            : "公开访客严格只读，仅检索 blog-public 公开文章；点击回答中的引用角标可在右侧核对出处。"}
+                        </p>
+                        <div className="v2-prompt-grid">
+                          {(ownerView ? OWNER_PROMPTS : GUEST_PROMPTS).map((prompt) => (
+                            <button
+                              key={prompt}
+                              type="button"
+                              className="v2-prompt-chip"
+                              disabled={busy}
+                              onClick={() => void sendMessage(prompt)}
+                            >
+                              {prompt}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      messages.map((message, index) => {
+                        const checkpoint = checkpointByIndex.get(index);
+                        return (
+                          <Fragment key={message.id}>
+                            <div id={`msg-${message.id}`}>
+                              {message.role === "user" ? (
+                                <div className="v2-msg-user-wrap">
+                                  <div className="v2-msg-user">{message.text}</div>
+                                </div>
+                              ) : (
+                                <article className="v2-msg-assistant">
+                                  <TraceTimeline
+                                    thinking={message.thinking ?? ""}
+                                    thinkingActive={Boolean(message.streaming && message.text.length === 0)}
+                                    thinkingStartedAt={message.thinkingStartedAt}
+                                    thinkingDurationMs={message.thinkingDurationMs}
+                                    trace={message.trace ?? []}
+                                  />
+
+                                  {message.error ? (
+                                    <div className="v2-inline-alert danger">{message.error}</div>
+                                  ) : message.text.length > 0 ? (
+                                    <div className="v2-prose">
+                                      <Markdown
+                                        source={message.text}
+                                        onCitation={handleCitationClick}
+                                        selectedEvidenceId={selectedEvidenceId}
+                                      />
+                                    </div>
+                                  ) : message.streaming ? (
+                                    <p className="v2-streaming-hint">正在检索证据并组织回答…</p>
+                                  ) : null}
+
+                                  {message.warnings.length > 0 ? (
+                                    <div className="v2-warning-strip">
+                                      {message.warnings.map((w) => (
+                                        <span key={w} className="v2-pill-tag draft">
+                                          {w}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  ) : null}
+
+                                  {!message.streaming ? (
+                                    <div className="v2-msg-foot">
+                                      <span className="v2-muted-caption">
+                                        {usageText(message.usage) ||
+                                          (serverRole === "owner" ? "主人工作台" : "公开访客")}
+                                      </span>
+                                      {message.evidences.length > 0 ||
+                                      message.evidenceIds.length > 0 ? (
+                                        <button
+                                          type="button"
+                                          className="v2-source-btn"
+                                          onClick={() => {
+                                            setRightTab("evidence");
+                                            setRightOpen(true);
+                                            const firstId =
+                                              message.evidences[0]?.evidence_id ??
+                                              message.evidenceIds[0];
+                                            if (firstId) setSelectedEvidenceId(firstId);
+                                          }}
+                                        >
+                                          已引用{" "}
+                                          {message.evidences.length || message.evidenceIds.length}{" "}
+                                          处原文证据 · 点击角标定位
+                                        </button>
+                                      ) : null}
+                                    </div>
+                                  ) : null}
+                                </article>
+                              )}
+                            </div>
+
+                            {checkpoint ? (
+                              <div className="v2-checkpoint-wrap">
+                                <div className="v2-checkpoint-divider">
+                                  <button
+                                    type="button"
+                                    className="v2-checkpoint-pill"
+                                    onClick={() =>
+                                      setExpandedCheckpointId((cur) =>
+                                        cur === checkpoint.checkpoint_id
+                                          ? null
+                                          : checkpoint.checkpoint_id,
+                                      )
+                                    }
+                                  >
+                                    <span className="v2-checkpoint-dot" />
+                                    <span>
+                                      上下文检查点 · 已归档 {checkpoint.covered_turns} 轮（
+                                      {formatCompactTokens(checkpoint.tokens_before)} →{" "}
+                                      {formatCompactTokens(checkpoint.tokens_after)} tok）· 原文可回看
+                                    </span>
+                                  </button>
+                                </div>
+                                {expandedCheckpointId === checkpoint.checkpoint_id ? (
+                                  <div className="v2-checkpoint-body">{checkpoint.summary}</div>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </Fragment>
+                        );
+                      })
+                    )}
+
+                    {/* Controlled-Write Pending Approval Card */}
+                    {approval ? (
+                      <div className="v2-approval-inline">
+                        <div className="v2-approval-banner">
+                          <span>待人工确认受控写入提案（仅受控笔记库可写，绝不删除文件）</span>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div ref={chatEndRef} />
+                  </div>
+                </div>
+
+                {/* Floating Rounded v2.3 Composer Dock */}
+                <ComposerBar
+                  input={input}
+                  onInputChange={setInput}
+                  onSubmit={onSubmit}
+                  onKeyDown={onComposerKeyDown}
+                  onStop={stopGenerating}
+                  streaming={busy}
+                  canManage={ownerView}
+                  placeholder={
+                    ownerView
+                      ? "围绕已挂载目录或附件提问…（Enter 发送，Shift+Enter 换行）"
+                      : "围绕公开文章提问…（Enter 发送，Shift+Enter 换行）"
+                  }
+                  fastModelName={fastModelName}
+                  mainModelName={mainModelName}
+                  modelOverride={modelOverride}
+                  onModelOverrideChange={setModelOverride}
+                  permissionMode={permissionMode}
+                  onPermissionModeChange={setPermissionMode}
+                  attachments={attachments}
+                  uploadingAttachment={uploadingAttachment}
+                  onUploadFile={(file) => void handleUploadFile(file)}
+                  onRemoveAttachment={(id) => void handleRemoveAttachment(id)}
+                  contextStats={activeSessionStats}
+                  autoCompactTokens={autoCompactTokens}
+                  compacting={compacting}
+                  onManualCompact={() => void handleCompactNow()}
+                />
+              </div>
+            </section>
+          ) : null}
+
+          {centerView === "telemetry" && ownerView ? (
+            <TelemetryView
+              canManage={ownerView}
+              onBackToChat={() => setCenterView("chat")}
+              onSummaryLoaded={setTelemetryCount7d}
+            />
+          ) : null}
+
+          {centerView === "profile" && ownerView ? (
+            <div className="v2-subview">
+              <div className="v2-stage-header">
+                <div className="v2-stage-header-left">
+                  <span className="v2-stage-title">个人画像与草稿审阅</span>
+                  <span className="v2-scope-pill">仅本地主人可见 · 访客隔离</span>
+                </div>
+                <div className="v2-stage-header-actions">
+                  <button
+                    type="button"
+                    className="v2-ghost-pill"
+                    onClick={() => setCenterView("chat")}
+                  >
+                    返回对话
+                  </button>
+                </div>
+              </div>
+              <div className="v2-page-scroll">
+                <div className="v2-page-inner">
+                  <ProfileSection
+                    entries={profileEntries}
+                    workspaces={workspaces}
+                    loading={profileLoading}
+                    canManage={ownerView}
+                    reviewingId={reviewingId}
+                    exportScope={exportScope}
+                    includeDrafts={includeDrafts}
+                    exportPreview={exportPreview}
+                    exporting={exporting}
+                    onRefresh={() => void loadProfile()}
+                    onReview={(entryId, action) => void handleReview(entryId, action)}
+                    onAddEntry={handleAddProfile}
+                    onExportScopeChange={setExportScope}
+                    onIncludeDraftsChange={setIncludeDrafts}
+                    onExport={(format) => void handleExport(format)}
+                  />
+                </div>
               </div>
             </div>
-          </div>
+          ) : null}
         </main>
 
-        <aside
-          id="savalet-drawer"
-          className={drawerOpen ? "drawer drawer-open" : "drawer"}
-          aria-label="证据与主人面板"
-        >
-          <div className="drawer-header">
-            <h2 className="drawer-title">书斋侧栏</h2>
-            <span className="drawer-count">{activeEvidences.length} 条证据</span>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setDrawerOpen(false)}
-              aria-label="收起侧边面板"
-            >
-              <CloseIcon />
-            </button>
+        {/* RIGHT FLOATING INSPECTOR: Knowledge Base + Click-to-Jump Evidence */}
+        <aside className="v2-right-rail" aria-label="知识库与证据检查栏">
+          <div className="v2-right-head">
+            <div className="v2-pill-tabs" role="tablist">
+              {ownerView ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === "knowledge"}
+                  className={rightTab === "knowledge" ? "v2-pill-tab active" : "v2-pill-tab"}
+                  onClick={() => setRightTab("knowledge")}
+                >
+                  <span>知识库</span>
+                  <span className="v2-tab-count">{knowledgePartitions.length}</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === "evidence" || !ownerView}
+                className={
+                  rightTab === "evidence" || !ownerView ? "v2-pill-tab active" : "v2-pill-tab"
+                }
+                onClick={() => setRightTab("evidence")}
+              >
+                <span>证据</span>
+                <span className="v2-tab-count">{activeEvidences.length}</span>
+              </button>
+            </div>
           </div>
 
-          <div className="drawer-tabs" role="tablist" aria-label="侧栏内容">
-            {ownerView ? (
-              <>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "sessions"}
-                  className={drawerTab === "sessions" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                  onClick={() => setDrawerTab("sessions")}
-                >
-                  对话
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "knowledge"}
-                  className={drawerTab === "knowledge" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                  onClick={() => setDrawerTab("knowledge")}
-                >
-                  知识库
-                </button>
-              </>
-            ) : null}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={drawerTab === "evidence"}
-              className={drawerTab === "evidence" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-              onClick={() => setDrawerTab("evidence")}
-            >
-              证据
-            </button>
-            {ownerView ? (
-              <>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "profile"}
-                  className={drawerTab === "profile" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                  onClick={() => setDrawerTab("profile")}
-                >
-                  画像
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "logs"}
-                  className={drawerTab === "logs" ? "drawer-tab drawer-tab-active" : "drawer-tab"}
-                  onClick={() => setDrawerTab("logs")}
-                >
-                  日志
-                </button>
-              </>
-            ) : null}
-          </div>
-
-          <div className="drawer-body">
-            {drawerTab === "sessions" && ownerView ? (
-              <SessionsPanel
-                canManage={isOwner}
-                sessions={savedSessions}
-                loading={sessionsLoading}
-                activeSessionId={sessionId}
-                activeStats={activeSessionStats}
-                activeCheckpoints={activeCheckpoints}
-                autoCompactTokens={autoCompactTokens}
-                thresholdPresets={thresholdPresets}
-                compacting={compacting}
-                onRefresh={() => void loadSessions()}
-                onNewSession={resetConversation}
-                onSelectSession={(targetId) => void openSavedSession(targetId)}
-                onRenameSession={handleRenameSession}
-                onDeleteSession={handleDeleteSession}
-                onChangeThreshold={handleChangeCompactThreshold}
-                onCompactNow={handleCompactNow}
-                onExportMarkdown={handleExportSessionMarkdown}
-              />
-            ) : null}
-            {drawerTab === "knowledge" && ownerView ? (
+          <div className="v2-right-body">
+            {ownerView && rightTab === "knowledge" ? (
               <KnowledgeOrgPanel
                 groups={knowledgeGroups}
                 partitions={knowledgePartitions}
-                loading={knowledgeLoading}
-                canManage={isOwner}
-                canManageLocal={canManageLocal}
                 activePartitionId={activePartitionId}
+                loading={knowledgeLoading}
+                canManage={ownerView}
+                canManageLocal={canManageLocal}
                 indexQueueDepth={health?.ipc?.index_queue_depth ?? 0}
+                refreshToken={catalogRefreshToken}
                 importPreviewSlot={
                   pendingImport ? (
                     <WorkspaceConfirmDialog
                       inline
                       inspection={pendingImport.inspection}
-                      groups={knowledgeGroups}
-                      partitions={knowledgePartitions}
+                      initialName={pendingImport.initialName}
+                      initialAllowWrite={pendingImport.initialAllowWrite}
                       defaultMode={pendingImport.defaultMode}
                       defaultPartitionId={pendingImport.defaultPartitionId}
                       defaultGroupId={pendingImport.defaultGroupId}
-                      initialName={pendingImport.initialName}
-                      initialAllowWrite={pendingImport.initialAllowWrite}
+                      partitions={knowledgePartitions}
+                      groups={knowledgeGroups}
                       busy={workspaceConfirmBusy}
                       error={workspaceConfirmError}
                       onCancel={() => {
-                        if (!workspaceConfirmBusy) {
-                          setPendingImport(null);
-                          setWorkspaceConfirmError("");
-                        }
+                        setPendingImport(null);
+                        setWorkspaceConfirmError("");
                       }}
-                      onConfirm={(input) => void handleConfirmImportDirectory(input)}
+                      onConfirm={(confirmInput) => void handleConfirmImportDirectory(confirmInput)}
                     />
                   ) : null
                 }
-                refreshToken={catalogRefreshToken}
-                onSelectChatPartition={setActivePartitionId}
-                onRefresh={async () => {
-                  await loadKnowledgeOrg();
-                  try {
-                    const nextHealth = await fetchHealth();
-                    setHealth(nextHealth);
-                  } catch {
-                    // 忽略健康检查短暂抖动。
-                  }
+                onRefresh={() => loadKnowledgeOrg()}
+                onSelectChatPartition={(pid) => {
+                  setActivePartitionId(pid);
+                  setCenterView("chat");
                 }}
-                onPickFolder={handlePickFolder}
-                onRequestImportDirectory={handleRequestImportDirectory}
                 onCreateGroup={handleCreateGroup}
                 onRenameGroup={handleRenameGroup}
                 onDeleteGroup={handleDeleteGroup}
                 onUpdatePartition={handleUpdatePartition}
                 onDeletePartition={handleDeletePartition}
-                onRemovePartitionRoot={handleRemovePartitionRoot}
                 onScanPartition={handleScanPartition}
                 onScanWorkspace={handleScanWorkspace}
+                onRemovePartitionRoot={handleRemovePartitionRoot}
+                onPickFolder={handlePickFolder}
+                onRequestImportDirectory={handleRequestImportDirectory}
               />
-            ) : null}
-            {drawerTab === "evidence" ? (
-              <EvidencePanel
-                evidences={activeEvidences}
-                selectedId={activeEvidenceId}
-                onSelect={(evidenceId) => openEvidence(evidenceId)}
-              />
-            ) : null}
-            {drawerTab === "profile" && ownerView ? (
-              <ProfileSection
-                entries={profileEntries}
-                loading={profileLoading}
-                canManage={isOwner}
-                workspaces={workspaces}
-                onRefresh={() => void loadProfile()}
-                onReview={(entryId, action) => void handleReview(entryId, action)}
-                reviewingId={reviewingId}
-                onAddEntry={handleAddProfile}
-                exportScope={exportScope}
-                onExportScopeChange={setExportScope}
-                includeDrafts={includeDrafts}
-                onIncludeDraftsChange={setIncludeDrafts}
-                onExport={(format) => void handleExport(format)}
-                exportPreview={exportPreview}
-                exporting={exporting}
-              />
-            ) : null}
-            {drawerTab === "logs" && ownerView ? <LogsPanel canManage={isOwner} /> : null}
+            ) : (
+              <div className="v2-evidence-pane">
+                <p className="v2-ev-hint">
+                  点击对话正文中的 <code className="md-inline-code">[ev_xxx]</code>{" "}
+                  标签即可自动定位并高亮对应原文；鼠标划过标签不会触发滚动。
+                </p>
+                <EvidencePanel
+                  evidences={activeEvidences}
+                  selectedId={selectedEvidenceId}
+                  onSelect={setSelectedEvidenceId}
+                />
+              </div>
+            )}
           </div>
         </aside>
-
-        {drawerOpen ? (
-          <div className="savalet-drawer-scrim" aria-hidden="true" onClick={() => setDrawerOpen(false)} />
-        ) : null}
       </div>
+
+      {/* ==================== TOP-CENTER FLOATING TOAST ==================== */}
+      {notice ? (
+        <div
+          className={notice.tone === "error" ? "v2-toast error" : "v2-toast"}
+          role="status"
+          aria-live="polite"
+        >
+          {notice.text}
+        </div>
+      ) : null}
+
+      {/* ==================== MODALS ==================== */}
+      <SettingsModal
+        open={settingsOpen}
+        activeTab={settingsTab}
+        onTabChange={setSettingsTab}
+        onClose={() => setSettingsOpen(false)}
+        themeMode={themeMode}
+        onThemeModeChange={handleThemeModeChange}
+        fontScale={fontScale}
+        onFontScaleChange={handleFontScaleChange}
+        language={language}
+        onLanguageChange={handleLanguageChange}
+        autoCompactTokens={autoCompactTokens}
+        compactPresets={thresholdPresets}
+        onCompactThresholdChange={(tokens) => void handleChangeCompactThreshold(tokens)}
+        health={health}
+        authMode={authMode}
+        authSession={session}
+        canManage={ownerView}
+        onOpenLogin={() => {
+          setSettingsOpen(false);
+          setLoginOpen(true);
+        }}
+        onLogout={() => void handleLogout()}
+      />
 
       <LoginDialog
         open={loginOpen}
@@ -1959,31 +2238,9 @@ export function App() {
         approval={approval}
         busy={approvalBusy}
         status={approvalStatus}
-        onCancel={handleCancelApproval}
         onConfirm={() => void handleConfirmNote()}
+        onCancel={handleCancelApproval}
       />
-
-      {pendingImport && (!drawerOpen || drawerTab !== "knowledge" || !ownerView) ? (
-        <WorkspaceConfirmDialog
-          inspection={pendingImport.inspection}
-          groups={knowledgeGroups}
-          partitions={knowledgePartitions}
-          defaultMode={pendingImport.defaultMode}
-          defaultPartitionId={pendingImport.defaultPartitionId}
-          defaultGroupId={pendingImport.defaultGroupId}
-          initialName={pendingImport.initialName}
-          initialAllowWrite={pendingImport.initialAllowWrite}
-          busy={workspaceConfirmBusy}
-          error={workspaceConfirmError}
-          onCancel={() => {
-            if (!workspaceConfirmBusy) {
-              setPendingImport(null);
-              setWorkspaceConfirmError("");
-            }
-          }}
-          onConfirm={(input) => void handleConfirmImportDirectory(input)}
-        />
-      ) : null}
     </div>
   );
 }

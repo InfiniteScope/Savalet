@@ -622,11 +622,17 @@ export function normalizeAppConfig(
   );
   const guestRaw = recordOf(serverRaw.guest_rate_limit);
 
+  const deploymentMode = normalizeDeploymentMode(
+    env.SAVALET_DEPLOYMENT_MODE ?? deploymentRaw.mode,
+  );
   const tokenEnv = stringOf(adminRaw.owner_token_env, "SAVALET_OWNER_TOKEN");
   const hasToken = typeof env[tokenEnv] === "string" && (env[tokenEnv] ?? "").length > 0;
+  // 本地桌面/回环模式（deployment.mode === "local"）默认开启受回环保护的管理接口，
+  // 以便 local-bootstrap 自动签发的 HttpOnly 会话可直接管理工作区/会话/监测/附件；
+  // 服务器模式（deployment.mode === "server"）默认 fail-closed，必须配置主人 Token 或显式开启。
   const adminEnabled = booleanOf(
     env.SAVALET_LOCAL_ADMIN ?? adminRaw.enabled,
-    hasToken,
+    deploymentMode === "local" || hasToken,
   );
 
   const allowedScopes = stringArrayOf(mcpRaw.allowed_scopes);
@@ -634,9 +640,7 @@ export function normalizeAppConfig(
 
   return {
     deployment: {
-      mode: normalizeDeploymentMode(
-        env.SAVALET_DEPLOYMENT_MODE ?? deploymentRaw.mode,
-      ),
+      mode: deploymentMode,
       session_ttl_hours: integerOf(
         env.SAVALET_SESSION_TTL_HOURS ?? deploymentRaw.session_ttl_hours,
         168,

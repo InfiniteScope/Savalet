@@ -1,0 +1,270 @@
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import type { ViewerRole } from "@savalet/contracts";
+import { redactText } from "@savalet/policy-core";
+
+/**
+ * 外部 Agent 调用监测持久化存储（G1）。
+ *
+ * 记录来自 MCP Streamable HTTP（`/mcp`）、轻量 Context API（`/api/context/brief`）
+ * 及 MCP stdio 桥接的脱敏调用指标，按 JSONL 落盘并在服务端做 7d/30d 聚合。
+ * 严禁记录用户凭据、完整请求原文或敏感绝对路径。
+ */
+
+export type AgentTelemetryTransport = "mcp_http" | "context_brief" | "mcp_stdio";
+export type AgentTelemetryStatus = "allowed" | "draft" | "denied" | "error";
+export type AgentTelemetryRange = "7d" | "30d";
+
+export interface AgentTelemetryEvent {
+  id: string;
+  timestamp: string;
+  transport: AgentTelemetryTransport;
+  client_name: string;
+  tool_name: string;
+  scope: string;
+  role: ViewerRole;
+  status: AgentTelemetryStatus;
+  duration_ms: number;
+  estimated_tokens_saved: number;
+}
+
+export interface AgentTelemetryRecordInput {
+  transport: AgentTelemetryTransport;
+  client_name?: string;
+  tool_name: string;
+  scope?: string;
+  role: ViewerRole;
+  status: AgentTelemetryStatus;
+  duration_ms: number;
+  estimated_tokens_saved?: number;
+  timestamp?: string;
+}
+
+export interface AgentTelemetryClientStat {
+  client_name: string;
+  calls: number;
+  share_pct: number;
+  tokens_saved: number;
+}
+
+export interface AgentTelemetryToolStat {
+  tool_name: string;
+  calls: number;
+}
+
+export interface AgentTelemetrySummary {
+  range: AgentTelemetryRange;
+  total_calls: number;
+  total_tokens_saved: number;
+  avg_duration_ms: number;
+  denied_count: number;
+  draft_count: number;
+  by_client: AgentTelemetryClientStat[];
+  by_tool: AgentTelemetryToolStat[];
+  recent: AgentTelemetryEvent[];
+}
+
+export interface AgentTelemetryStore {
+  record(input: AgentTelemetryRecordInput): AgentTelemetryEvent;
+  query(range?: AgentTelemetryRange, nowMs?: number): AgentTelemetrySummary;
+}
+
+export interface AgentTelemetryStoreOptions {
+  /** 持久化 JSONL 文件路径；缺省时仅保留内存环形缓冲（便于离线单测）。 */
+  file_path?: string;
+  max_events?: number;
+  now?: () => number;
+}
+
+const DEFAULT_MAX_EVENTS = 2000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** 把原始客户端标识（X-Savalet-Client / MCP clientInfo / User-Agent）归一化为可读名称。 */
+export function normalizeAgentClientName(raw?: string | null): string {
+  if (typeof raw !== "string") return "MCP Client";
+  const cleaned = redactText(raw).trim();
+  if (cleaned.length === 0) return "MCP Client";
+  const lower = cleaned.toLowerCase();
+  if (lower.includes("opencode")) return "OpenCode";
+  if (lower.includes("antigravity") || lower.includes("agy")) return "Antigravity";
+  if (lower.includes("codex")) return "Codex CLI";
+  if (lower.includes("claude")) return "Claude Code";
+  if (lower.includes("cursor")) return "Cursor";
+  if (lower.includes("windsurf")) return "Windsurf";
+  if (lower.includes("kimi")) return "Kimi Code";
+  if (lower.includes("savalet-cli")) return "Savalet CLI";
+  const head = cleaned.split(/[\/(\s]/)[0]?.trim() ?? "";
+  return (head.length > 0 ? head : cleaned).slice(0, 40);
+}
+
+function sanitizeLabel(value: string | undefined, fallback: string, maxLen: number): string {
+  if (typeof value !== "string") return fallback;
+  const cleaned = redactText(value).replace(/[\r\n\t]+/g, " ").trim();
+  return cleaned.length > 0 ? cleaned.slice(0, maxLen) : fallback;
+}
+
+function parsePersistedEvents(filePath: string, maxEvents: number): AgentTelemetryEvent[] {
+  if (!existsSync(filePath)) return [];
+  try {
+    const raw = readFileSync(filePath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    const parsed: AgentTelemetryEvent[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed) as Partial<AgentTelemetryEvent>;
+        if (
+          typeof obj.id === "string" &&
+          typeof obj.timestamp === "string" &&
+          typeof obj.tool_name === "string" &&
+          typeof obj.client_name === "string"
+        ) {
+          parsed.push({
+            id: obj.id,
+            timestamp: obj.timestamp,
+            transport:
+              obj.transport === "context_brief" || obj.transport === "mcp_stdio"
+                ? obj.transport
+                : "mcp_http",
+            client_name: obj.client_name,
+            tool_name: obj.tool_name,
+            scope: typeof obj.scope === "string" ? obj.scope : "blog-public",
+            role: obj.role === "owner" ? "owner" : "guest",
+            status:
+              obj.status === "draft" || obj.status === "denied" || obj.status === "error"
+                ? obj.status
+                : "allowed",
+            duration_ms:
+              typeof obj.duration_ms === "number" && Number.isFinite(obj.duration_ms)
+                ? Math.max(0, Math.round(obj.duration_ms))
+                : 0,
+            estimated_tokens_saved:
+              typeof obj.estimated_tokens_saved === "number" &&
+              Number.isFinite(obj.estimated_tokens_saved)
+                ? Math.max(0, Math.round(obj.estimated_tokens_saved))
+                : 0,
+          });
+        }
+      } catch {
+        // 忽略损坏单行，避免影响启动。
+      }
+    }
+    return parsed.slice(-maxEvents);
+  } catch {
+    return [];
+  }
+}
+
+export function createAgentTelemetryStore(
+  options: AgentTelemetryStoreOptions = {},
+): AgentTelemetryStore {
+  const maxEvents =
+    typeof options.max_events === "number" && options.max_events >= 10
+      ? Math.floor(options.max_events)
+      : DEFAULT_MAX_EVENTS;
+  const now = options.now ?? (() => Date.now());
+  const filePath = options.file_path;
+  const events: AgentTelemetryEvent[] = filePath
+    ? parsePersistedEvents(filePath, maxEvents)
+    : [];
+
+  return {
+    record(input: AgentTelemetryRecordInput): AgentTelemetryEvent {
+      const entry: AgentTelemetryEvent = {
+        id: `tel_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        timestamp: input.timestamp ?? new Date(now()).toISOString(),
+        transport: input.transport,
+        client_name: normalizeAgentClientName(input.client_name),
+        tool_name: sanitizeLabel(input.tool_name, "unknown", 64),
+        scope: sanitizeLabel(input.scope, "blog-public", 96),
+        role: input.role === "owner" ? "owner" : "guest",
+        status: input.status,
+        duration_ms: Number.isFinite(input.duration_ms)
+          ? Math.max(0, Math.round(input.duration_ms))
+          : 0,
+        estimated_tokens_saved:
+          typeof input.estimated_tokens_saved === "number" &&
+          Number.isFinite(input.estimated_tokens_saved)
+            ? Math.max(0, Math.round(input.estimated_tokens_saved))
+            : 0,
+      };
+
+      events.push(entry);
+      if (events.length > maxEvents) {
+        events.splice(0, events.length - maxEvents);
+      }
+
+      if (filePath) {
+        try {
+          mkdirSync(dirname(filePath), { recursive: true });
+          appendFileSync(filePath, `${JSON.stringify(entry)}\n`, "utf8");
+        } catch {
+          // 监测落盘异常绝不阻断 MCP / Brief 主调用链路。
+        }
+      }
+      return entry;
+    },
+
+    query(range: AgentTelemetryRange = "7d", nowMs?: number): AgentTelemetrySummary {
+      const effectiveRange: AgentTelemetryRange = range === "30d" ? "30d" : "7d";
+      const currentMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : now();
+      const cutoff = currentMs - (effectiveRange === "30d" ? 30 : 7) * DAY_MS;
+
+      const filtered = events.filter((ev) => {
+        const ts = Date.parse(ev.timestamp);
+        return Number.isNaN(ts) || ts >= cutoff;
+      });
+
+      let totalTokensSaved = 0;
+      let totalDuration = 0;
+      let deniedCount = 0;
+      let draftCount = 0;
+      const clientMap = new Map<string, { calls: number; tokens_saved: number }>();
+      const toolMap = new Map<string, number>();
+
+      for (const ev of filtered) {
+        totalTokensSaved += ev.estimated_tokens_saved;
+        totalDuration += ev.duration_ms;
+        if (ev.status === "denied") deniedCount += 1;
+        if (ev.status === "draft") draftCount += 1;
+
+        const c = clientMap.get(ev.client_name) ?? { calls: 0, tokens_saved: 0 };
+        c.calls += 1;
+        c.tokens_saved += ev.estimated_tokens_saved;
+        clientMap.set(ev.client_name, c);
+
+        toolMap.set(ev.tool_name, (toolMap.get(ev.tool_name) ?? 0) + 1);
+      }
+
+      const totalCalls = filtered.length;
+      const byClient: AgentTelemetryClientStat[] = [...clientMap.entries()]
+        .map(([client_name, stat]) => ({
+          client_name,
+          calls: stat.calls,
+          share_pct: totalCalls > 0 ? Math.round((stat.calls / totalCalls) * 100) : 0,
+          tokens_saved: stat.tokens_saved,
+        }))
+        .sort((a, b) => b.calls - a.calls || a.client_name.localeCompare(b.client_name));
+
+      const byTool: AgentTelemetryToolStat[] = [...toolMap.entries()]
+        .map(([tool_name, calls]) => ({ tool_name, calls }))
+        .sort((a, b) => b.calls - a.calls || a.tool_name.localeCompare(b.tool_name));
+
+      const recent = filtered.slice(-50).reverse();
+
+      return {
+        range: effectiveRange,
+        total_calls: totalCalls,
+        total_tokens_saved: totalTokensSaved,
+        avg_duration_ms: totalCalls > 0 ? Math.round(totalDuration / totalCalls) : 0,
+        denied_count: deniedCount,
+        draft_count: draftCount,
+        by_client: byClient,
+        by_tool: byTool,
+        recent,
+      };
+    },
+  };
+}

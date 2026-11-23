@@ -371,3 +371,54 @@ export interface SessionCompactPayload {
   stats: SessionContextStats;
   session: PersistedSession;
 }
+
+export type ChatModelOverride = "auto" | "fast" | "main";
+export type ChatPermissionMode = "controlled_write" | "read_only";
+
+export interface UploadedAttachment {
+  attachment_id: string;
+  file_name: string;
+  mime: string;
+  size_bytes: number;
+  parser_used: string;
+  char_count: number;
+  preview: string;
+  warnings: string[];
+  created_at: string;
+  expires_at: string;
+}
+
+export type AgentTelemetryRange = "7d" | "30d";
+export type AgentTelemetryStatus = "allowed" | "draft" | "denied" | "error";
+
+export interface AgentTelemetryEvent {
+  id: string;
+  timestamp: string;
+  transport: "mcp_http" | "context_brief" | "mcp_stdio";
+  client_name: string;
+  tool_name: string;
+  scope: string;
+  role: ViewerRole;
+  status: AgentTelemetryStatus;
+  duration_ms: number;
+  estimated_tokens_saved: number;
+}
+
+export interface AgentTelemetryClientStat {
+  client_name: string;
+  calls: number;
+  share_pct: number;
+  tokens_saved: number;
+}
+
+export interface AgentTelemetrySummary {
+  range: AgentTelemetryRange;
+  total_calls: number;
+  total_tokens_saved: number;
+  avg_duration_ms: number;
+  denied_count: number;
+  draft_count: number;
+  by_client: AgentTelemetryClientStat[];
+  by_tool: Array<{ tool_name: string; calls: number }>;
+  recent: AgentTelemetryEvent[];
+}

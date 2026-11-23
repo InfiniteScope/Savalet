@@ -927,4 +927,5 @@ export type {
   McpHttpAuthenticator,
   McpHttpHandler,
   McpHttpHandlerOptions,
+  McpHttpTelemetryRecord,
 } from "./http-handler.ts";

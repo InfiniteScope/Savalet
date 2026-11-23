@@ -34,6 +34,17 @@ export type McpHttpAuthenticator = (
   req: IncomingMessage,
 ) => Promise<McpHttpAuthContext | null> | McpHttpAuthContext | null;
 
+export interface McpHttpTelemetryRecord {
+  transport: "mcp_http" | "context_brief";
+  client_name: string;
+  tool_name: string;
+  scope: string;
+  role: ViewerRole;
+  status: "allowed" | "draft" | "denied" | "error";
+  duration_ms: number;
+  estimated_tokens_saved: number;
+}
+
 export interface McpHttpHandlerOptions extends McpServerOptions {
   /** 可选鉴权钩子；缺省时按公开访客处理。 */
   authenticate?: McpHttpAuthenticator;
@@ -41,6 +52,8 @@ export interface McpHttpHandlerOptions extends McpServerOptions {
   path?: string;
   /** 请求体上限，默认 256 KiB。 */
   max_body_bytes?: number;
+  /** 可选外部 Agent 调用监测钩子（不阻塞主调用）。 */
+  on_telemetry?: (record: McpHttpTelemetryRecord) => void;
 }
 
 export interface ContextBriefHttpHandlerOptions extends ContextBriefOptions {
@@ -49,6 +62,8 @@ export interface ContextBriefHttpHandlerOptions extends ContextBriefOptions {
   path?: string;
   /** 请求体上限，默认 64 KiB。 */
   max_body_bytes?: number;
+  /** 可选外部 Agent 调用监测钩子（不阻塞主调用）。 */
+  on_telemetry?: (record: McpHttpTelemetryRecord) => void;
 }
 
 /** 返回 `true` 表示本处理器已写回响应；`false` 表示路径不匹配，交还宿主路由。 */
@@ -230,6 +245,92 @@ function handleBodyError(res: ServerResponse, error: unknown): void {
   sendJson(res, 400, { error: "INVALID_JSON" });
 }
 
+function resolveNowMs(nowFn: (() => Date | number) | undefined): number {
+  if (typeof nowFn !== "function") return Date.now();
+  const value = nowFn();
+  if (value instanceof Date) return value.getTime();
+  return typeof value === "number" && Number.isFinite(value) ? value : Date.now();
+}
+
+function extractClientName(req: IncomingMessage, fallback = "MCP Client"): string {
+  const custom = req.headers["x-savalet-client"] ?? req.headers["x-client-name"];
+  if (typeof custom === "string" && custom.trim().length > 0) return custom.trim().slice(0, 80);
+  const ua = req.headers["user-agent"];
+  if (typeof ua === "string" && ua.trim().length > 0) return ua.trim().slice(0, 80);
+  return fallback;
+}
+
+function safeEmitTelemetry(
+  cb: ((record: McpHttpTelemetryRecord) => void) | undefined,
+  record: McpHttpTelemetryRecord,
+): void {
+  if (typeof cb !== "function") return;
+  try {
+    cb(record);
+  } catch {
+    // 监测回调异常不得影响 MCP / Context Brief 主调用。
+  }
+}
+
+function estimateSavedTokensFromPayload(response: unknown): number {
+  try {
+    const serialized = JSON.stringify(response);
+    // 估算通过 Savalet 打包证据相比外部 Agent 盲扫多份原文件所节省的保守 Token 数。
+    const compactTokens = Math.ceil(serialized.length / 3);
+    return Math.min(24000, Math.max(400, compactTokens * 3));
+  } catch {
+    return 600;
+  }
+}
+
+function recordMcpMessageTelemetry(
+  cb: ((record: McpHttpTelemetryRecord) => void) | undefined,
+  message: unknown,
+  response: unknown,
+  clientName: string,
+  scopes: readonly string[],
+  role: ViewerRole,
+  durationMs: number,
+): void {
+  if (!cb || !isRecord(message) || message.method !== "tools/call") return;
+  const params = isRecord(message.params) ? message.params : {};
+  const toolName =
+    typeof params.name === "string" && params.name.trim().length > 0
+      ? params.name.trim()
+      : "unknown";
+  const args = isRecord(params.arguments) ? params.arguments : {};
+  const scope =
+    typeof args.scope === "string" && args.scope.trim().length > 0
+      ? args.scope.trim()
+      : typeof args.workspace_id === "string" && args.workspace_id.trim().length > 0
+        ? args.workspace_id.trim()
+        : (scopes[0] ?? "blog-public");
+
+  const resp = isRecord(response) ? response : {};
+  const result = isRecord(resp.result) ? resp.result : {};
+  const hasRpcError = isRecord(resp.error);
+  const isToolError = result.isError === true;
+  let status: McpHttpTelemetryRecord["status"] = "allowed";
+  if (hasRpcError || isToolError) {
+    const text = JSON.stringify(response ?? "");
+    status = /FORBIDDEN|DENIED|AUTH_REQUIRED|SCOPE/i.test(text) ? "denied" : "error";
+  } else if (toolName === "savalet_propose_profile_draft") {
+    status = "draft";
+  }
+
+  safeEmitTelemetry(cb, {
+    transport: "mcp_http",
+    client_name: clientName,
+    tool_name: toolName,
+    scope,
+    role,
+    status,
+    duration_ms: durationMs,
+    estimated_tokens_saved:
+      status === "allowed" ? estimateSavedTokensFromPayload(result) : 0,
+  });
+}
+
 /**
  * 创建 `POST /mcp` 的 Streamable HTTP 处理器。
  *
@@ -253,13 +354,36 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       return true;
     }
 
+    const startedAt = resolveNowMs(options.now as (() => Date | number) | undefined);
+    const clientName = extractClientName(req);
+
     const auth = await resolveAuth(options.authenticate, req);
     if (!auth) {
+      safeEmitTelemetry(options.on_telemetry, {
+        transport: "mcp_http",
+        client_name: clientName,
+        tool_name: "auth",
+        scope: "denied",
+        role: "guest",
+        status: "denied",
+        duration_ms: Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt),
+        estimated_tokens_saved: 0,
+      });
       sendJson(res, 401, { error: "AUTH_REQUIRED" }, { "WWW-Authenticate": "Bearer" });
       return true;
     }
     const scopes = resolveAuthScopes(baseScopes, auth);
     if (scopes.length === 0) {
+      safeEmitTelemetry(options.on_telemetry, {
+        transport: "mcp_http",
+        client_name: clientName,
+        tool_name: "scope_check",
+        scope: "forbidden",
+        role: auth.role,
+        status: "denied",
+        duration_ms: Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt),
+        estimated_tokens_saved: 0,
+      });
       sendJson(res, 403, { error: "SCOPE_FORBIDDEN" });
       return true;
     }
@@ -294,7 +418,18 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
         }
         const responses: unknown[] = [];
         for (const message of payload) {
+          const msgStart = resolveNowMs(options.now as (() => Date | number) | undefined);
           const response = await server.handleMessage(message);
+          const msgDur = Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - msgStart);
+          recordMcpMessageTelemetry(
+            options.on_telemetry,
+            message,
+            response,
+            clientName,
+            scopes,
+            auth.role,
+            msgDur,
+          );
           if (response) responses.push(response);
         }
         if (responses.length === 0) {
@@ -306,6 +441,16 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       }
 
       const response = await server.handleMessage(payload);
+      const dur = Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt);
+      recordMcpMessageTelemetry(
+        options.on_telemetry,
+        payload,
+        response,
+        clientName,
+        scopes,
+        auth.role,
+        dur,
+      );
       if (!response) {
         sendEmpty(res, 202);
         return true;
@@ -344,13 +489,36 @@ export function createContextBriefHttpHandler(
       return true;
     }
 
+    const startedAt = resolveNowMs(options.now as (() => Date | number) | undefined);
+    const clientName = extractClientName(req, "Context Brief Client");
+
     const auth = await resolveAuth(options.authenticate, req);
     if (!auth) {
+      safeEmitTelemetry(options.on_telemetry, {
+        transport: "context_brief",
+        client_name: clientName,
+        tool_name: "savalet_brief",
+        scope: "denied",
+        role: "guest",
+        status: "denied",
+        duration_ms: Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt),
+        estimated_tokens_saved: 0,
+      });
       sendJson(res, 401, { error: "AUTH_REQUIRED" }, { "WWW-Authenticate": "Bearer" });
       return true;
     }
     const scopes = resolveAuthScopes(baseScopes, auth);
     if (scopes.length === 0) {
+      safeEmitTelemetry(options.on_telemetry, {
+        transport: "context_brief",
+        client_name: clientName,
+        tool_name: "savalet_brief",
+        scope: "forbidden",
+        role: auth.role,
+        status: "denied",
+        duration_ms: Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt),
+        estimated_tokens_saved: 0,
+      });
       sendJson(res, 403, { error: "SCOPE_FORBIDDEN" });
       return true;
     }
@@ -367,6 +535,13 @@ export function createContextBriefHttpHandler(
       return true;
     }
 
+    const reqScope =
+      typeof payload.scope === "string" && payload.scope.trim().length > 0
+        ? payload.scope.trim()
+        : typeof payload.workspace_id === "string" && payload.workspace_id.trim().length > 0
+          ? payload.workspace_id.trim()
+          : (scopes[0] ?? "blog-public");
+
     try {
       const brief = await buildContextBrief(
         {
@@ -380,21 +555,62 @@ export function createContextBriefHttpHandler(
         },
         payload as unknown as ContextBriefRequest,
       );
+      safeEmitTelemetry(options.on_telemetry, {
+        transport: "context_brief",
+        client_name: clientName,
+        tool_name: "savalet_brief",
+        scope: reqScope,
+        role: auth.role,
+        status: "allowed",
+        duration_ms: Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt),
+        estimated_tokens_saved: estimateSavedTokensFromPayload(brief),
+      });
       sendJson(res, 200, brief);
       return true;
     } catch (error) {
+      const dur = Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt);
       if (error instanceof ContextBriefError) {
         if (error.code === "INVALID_ARGUMENTS") {
           sendJson(res, 400, { error: "INVALID_ARGUMENTS" });
           return true;
         }
         if (error.code === "POLICY_DENIED") {
+          safeEmitTelemetry(options.on_telemetry, {
+            transport: "context_brief",
+            client_name: clientName,
+            tool_name: "savalet_brief",
+            scope: reqScope,
+            role: auth.role,
+            status: "denied",
+            duration_ms: dur,
+            estimated_tokens_saved: 0,
+          });
           sendJson(res, 403, { error: "SCOPE_FORBIDDEN" });
           return true;
         }
+        safeEmitTelemetry(options.on_telemetry, {
+          transport: "context_brief",
+          client_name: clientName,
+          tool_name: "savalet_brief",
+          scope: reqScope,
+          role: auth.role,
+          status: "error",
+          duration_ms: dur,
+          estimated_tokens_saved: 0,
+        });
         sendJson(res, 502, { error: "TOOL_EXECUTION_FAILED" });
         return true;
       }
+      safeEmitTelemetry(options.on_telemetry, {
+        transport: "context_brief",
+        client_name: clientName,
+        tool_name: "savalet_brief",
+        scope: reqScope,
+        role: auth.role,
+        status: "error",
+        duration_ms: dur,
+        estimated_tokens_saved: 0,
+      });
       sendJson(res, 500, { error: "INTERNAL_ERROR" });
       return true;
     }

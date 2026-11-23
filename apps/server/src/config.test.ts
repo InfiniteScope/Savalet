@@ -234,3 +234,23 @@ test("embedding config normalization and loadDotEnvFiles isolate secrets cleanly
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("local_admin defaults to enabled in local mode, fail-closed in server mode without token, and honors explicit override", () => {
+  const localDefault = normalizeAppConfig({ deployment: { mode: "local" } }, {});
+  assert.equal(localDefault.local_admin.enabled, true);
+
+  const localExplicitOff = normalizeAppConfig(
+    { deployment: { mode: "local" }, local_admin: { enabled: false } },
+    {},
+  );
+  assert.equal(localExplicitOff.local_admin.enabled, false);
+
+  const serverNoToken = normalizeAppConfig({ deployment: { mode: "server" } }, {});
+  assert.equal(serverNoToken.local_admin.enabled, false);
+
+  const serverWithToken = normalizeAppConfig(
+    { deployment: { mode: "server" } },
+    { SAVALET_OWNER_TOKEN: "secret-server-token" },
+  );
+  assert.equal(serverWithToken.local_admin.enabled, true);
+});

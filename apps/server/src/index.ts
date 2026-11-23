@@ -91,16 +91,44 @@ export {
 
 export {
   ApprovalCapturingRuntime,
+  ReadOnlyToolRuntime,
   createDefaultAppServices,
   createIpcClient,
   createLlmGateway,
+  createModelOverrideGateway,
   createOrchestratorDeps,
   createPluginRuntime,
   type AppServices,
+  type ChatModelOverride,
+  type ChatPermissionMode,
   type PendingApproval,
   type PluginRuntime,
   type PluginRuntimeOptions,
 } from "./runtime.ts";
+
+export {
+  createAgentTelemetryStore,
+  normalizeAgentClientName,
+  type AgentTelemetryClientStat,
+  type AgentTelemetryEvent,
+  type AgentTelemetryRange,
+  type AgentTelemetryRecordInput,
+  type AgentTelemetryStatus,
+  type AgentTelemetryStore,
+  type AgentTelemetryStoreOptions,
+  type AgentTelemetrySummary,
+  type AgentTelemetryToolStat,
+  type AgentTelemetryTransport,
+} from "./telemetry.ts";
+
+export {
+  createAttachmentStore,
+  formatAttachmentsForPrompt,
+  type AttachmentStore,
+  type AttachmentStoreOptions,
+  type StoredAttachment,
+  type StoredAttachmentWithText,
+} from "./attachments.ts";
 
 export {
   createEmbeddingBridgeServer,
@@ -187,6 +215,10 @@ export async function startServerFromConfig(
     typeof env.SAVALET_SESSIONS_DIR === "string" && env.SAVALET_SESSIONS_DIR.trim().length > 0
       ? resolve(cwd, env.SAVALET_SESSIONS_DIR.trim())
       : join(resolve(cwd, loaded.config.storage.data_dir), "sessions");
+  const telemetryPath =
+    typeof env.SAVALET_TELEMETRY_PATH === "string" && env.SAVALET_TELEMETRY_PATH.trim().length > 0
+      ? resolve(cwd, env.SAVALET_TELEMETRY_PATH.trim())
+      : join(resolve(cwd, loaded.config.storage.data_dir), "agent-telemetry.jsonl");
   const savaletLogger =
     options.savalet_logger ??
     createSavaletLogger({
@@ -203,6 +235,7 @@ export async function startServerFromConfig(
     ...(options.services ? { services: options.services } : {}),
     savalet_logger: savaletLogger,
     sessions_dir: sessionsDir,
+    telemetry_path: telemetryPath,
     config_path: loaded.source_path,
   });
   await server.listen();

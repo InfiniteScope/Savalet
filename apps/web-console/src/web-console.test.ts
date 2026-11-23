@@ -452,3 +452,30 @@ test("built assets satisfy strict CSP and contain no injection sinks", { skip: !
     if (vendor) assert.ok(read(vendor).length > 0);
   }
 });
+
+test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navigation", () => {
+  const app = clientSource("App.tsx");
+  assert.match(app, /TelemetryView/);
+  assert.match(app, /SettingsModal/);
+  assert.match(app, /ComposerBar/);
+  assert.match(app, /model_override/);
+  assert.match(app, /permission_mode/);
+  assert.match(app, /attachment_ids/);
+  assert.ok(
+    !app.includes("onCitationHover"),
+    "v2.3 证据跳转必须改为点击触发，禁止悬停触发右侧滚动",
+  );
+
+  const api = clientSource("lib/api.ts");
+  assert.ok(api.includes("/api/admin/telemetry/agents"));
+  assert.ok(api.includes("/api/admin/attachments"));
+
+  const composer = clientSource("components/ComposerBar.tsx");
+  assert.match(composer, /v2-ctx-gauge-svg/);
+  assert.match(composer, /立即手动压缩/);
+  assert.match(composer, /严格只读/);
+
+  const settings = clientSource("components/SettingsModal.tsx");
+  assert.match(settings, /跟随系统/);
+  assert.match(settings, /LogsPanel/);
+});

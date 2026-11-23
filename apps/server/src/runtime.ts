@@ -254,3 +254,83 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
     return this.pending.length;
   }
 }
+
+export type ChatPermissionMode = "controlled_write" | "read_only";
+export type ChatModelOverride = "auto" | "fast" | "main";
+
+function isWriteToolDescriptor(tool: ToolDescriptor | undefined, toolName: string): boolean {
+  const action = typeof tool?.action === "string" ? tool.action.toLowerCase() : "";
+  if (action.endsWith(".write") || action.includes("write") || action.includes("delete")) {
+    return true;
+  }
+  const lower = toolName.toLowerCase();
+  return (
+    lower.includes("write") ||
+    lower.includes("append") ||
+    lower.includes("create_note") ||
+    lower.includes("remember") ||
+    lower.includes("delete")
+  );
+}
+
+/**
+ * 仅向只读收紧的请求级工具包装器（G4）。
+ *
+ * 绝不放宽权限；只用于在主人显式选择 `permission_mode: "read_only"` 时，
+ * 移除一切写入工具并强制拒绝写入尝试。
+ */
+export class ReadOnlyToolRuntime extends ToolRuntime {
+  private readonly delegate: ToolRuntime;
+
+  constructor(delegate: ToolRuntime) {
+    super();
+    this.delegate = delegate;
+  }
+
+  override has(toolName: string): boolean {
+    if (!this.delegate.has(toolName)) return false;
+    const descriptor = this.delegate.listTools().find((t) => t.name === toolName);
+    return !isWriteToolDescriptor(descriptor, toolName);
+  }
+
+  override listTools(): ToolDescriptor[] {
+    return this.delegate
+      .listTools()
+      .filter((tool) => !isWriteToolDescriptor(tool, tool.name));
+  }
+
+  override async invoke(ctx: RequestContext, call: ToolCall): Promise<ToolResult> {
+    const descriptor = this.delegate.listTools().find((t) => t.name === call.tool_name);
+    if (isWriteToolDescriptor(descriptor, call.tool_name)) {
+      return {
+        call_id: typeof call.call_id === "string" ? call.call_id : "",
+        status: "denied",
+        content: {
+          reason_code: "ACTION_FORBIDDEN",
+          detail: "本轮已收紧为严格只读模式，禁止发起写入提案。",
+        },
+        evidence_ids: [],
+        truncated: false,
+      };
+    }
+    return this.delegate.invoke(ctx, call);
+  }
+}
+
+/**
+ * 受控白名单模型档位覆盖包装器（G3）。
+ *
+ * 仅对 `model_tier !== "none"` 的真实模型调用生效，绝不破坏零模型直出与 Token/超时预算红线。
+ */
+export function createModelOverrideGateway(
+  delegate: LlmGateway,
+  forcedTier: "fast" | "main",
+): LlmGateway {
+  return {
+    generate(envelope, budget, options) {
+      const effectiveBudget =
+        budget.model_tier === "none" ? budget : { ...budget, model_tier: forcedTier };
+      return delegate.generate(envelope, effectiveBudget, options);
+    },
+  };
+}

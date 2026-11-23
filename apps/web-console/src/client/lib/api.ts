@@ -9,11 +9,15 @@
 
 import { readLegacyToken } from "./storage.ts";
 import type {
+  AgentTelemetryRange,
+  AgentTelemetrySummary,
   AnswerPayload,
   AuthMode,
   AuthSessionState,
   CatalogFile,
   CatalogResult,
+  ChatModelOverride,
+  ChatPermissionMode,
   ChatStreamDone,
   ChatStreamStart,
   CompactionCheckpoint,
@@ -38,6 +42,7 @@ import type {
   SessionSettings,
   TraceStep,
   TraceStepStatus,
+  UploadedAttachment,
   WorkspaceInfo,
   WorkspaceInspectPayload,
 } from "./types.ts";
@@ -735,12 +740,54 @@ export async function updateSessionSettings(
   );
 }
 
+export async function fetchAgentTelemetry(
+  range: AgentTelemetryRange = "7d",
+): Promise<AgentTelemetrySummary> {
+  const params = new URLSearchParams();
+  params.set("range", range);
+  return requestJson<AgentTelemetrySummary>(`/api/admin/telemetry/agents?${params.toString()}`);
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export async function uploadAttachment(file: File): Promise<UploadedAttachment> {
+  const buffer = await file.arrayBuffer();
+  const contentBase64 = arrayBufferToBase64(buffer);
+  const data = await requestJson<{ attachment: UploadedAttachment }>("/api/admin/attachments", {
+    method: "POST",
+    body: JSON.stringify({
+      file_name: file.name,
+      mime: file.type || "application/octet-stream",
+      content_base64: contentBase64,
+    }),
+  });
+  return data.attachment;
+}
+
+export async function deleteAttachment(attachmentId: string): Promise<void> {
+  await requestJson<Record<string, unknown>>(
+    `/api/admin/attachments/${encodeURIComponent(attachmentId)}`,
+    { method: "DELETE" },
+  );
+}
+
 export interface ChatRequestBody {
   message: string;
   session_id: string;
   page_url: string;
   workspace_id?: string;
   partition_id?: string;
+  model_override?: ChatModelOverride | string;
+  permission_mode?: ChatPermissionMode;
+  attachment_ids?: string[];
 }
 
 export interface RouteTracePayload {

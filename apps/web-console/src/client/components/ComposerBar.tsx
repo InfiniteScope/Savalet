@@ -1,0 +1,417 @@
+/**
+ * 底部悬浮圆角输入框（v2.3）：
+ * - 临时附件上传（G2，调用真实 `/api/admin/attachments` 复用 D020 解析器）
+ * - 自绘圆角模型切换浮层（G3，展示真实配置的 Fast/Main 模型）
+ * - 自绘圆角写入权限切换浮层（G4，支持向严格只读收紧）
+ * - 24px 270° 刻度圆弧+指针微型上下文仪表盘，点击展开精确 Token 数值与「立即手动压缩」
+ * - 零内联样式，严格 CSP 合规
+ */
+
+import { useEffect, useRef, useState } from "react";
+import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
+import type {
+  ChatModelOverride,
+  ChatPermissionMode,
+  SessionContextStats,
+  UploadedAttachment,
+} from "../lib/types.ts";
+import { ArrowUpIcon, ChevronDownIcon, PlusIcon, StopIcon } from "./icons.tsx";
+
+export interface ComposerBarProps {
+  input: string;
+  onInputChange: (value: string) => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
+  onStop: () => void;
+  streaming: boolean;
+  canManage: boolean;
+  placeholder: string;
+  fastModelName: string;
+  mainModelName: string;
+  modelOverride: ChatModelOverride;
+  onModelOverrideChange: (mode: ChatModelOverride) => void;
+  permissionMode: ChatPermissionMode;
+  onPermissionModeChange: (mode: ChatPermissionMode) => void;
+  attachments: UploadedAttachment[];
+  uploadingAttachment: boolean;
+  onUploadFile: (file: File) => void;
+  onRemoveAttachment: (attachmentId: string) => void;
+  contextStats: SessionContextStats | null;
+  autoCompactTokens: number;
+  compacting: boolean;
+  onManualCompact: () => void;
+}
+
+type OpenMenu = null | "model" | "perm" | "ctx";
+
+const GAUGE_ARC_LEN = 44.77; // 270 deg of r=9.5 circle
+
+export function ComposerBar({
+  input,
+  onInputChange,
+  onSubmit,
+  onKeyDown,
+  onStop,
+  streaming,
+  canManage,
+  placeholder,
+  fastModelName,
+  mainModelName,
+  modelOverride,
+  onModelOverrideChange,
+  permissionMode,
+  onPermissionModeChange,
+  attachments,
+  uploadingAttachment,
+  onUploadFile,
+  onRemoveAttachment,
+  contextStats,
+  autoCompactTokens,
+  compacting,
+  onManualCompact,
+}: ComposerBarProps) {
+  const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDocClick = (event: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setOpenMenu(null);
+    };
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [openMenu]);
+
+  const activeTokens = contextStats?.active_tokens ?? 0;
+  const thresholdTokens = contextStats?.threshold_tokens ?? autoCompactTokens;
+  const ratio = thresholdTokens > 0 ? Math.min(1, activeTokens / thresholdTokens) : 0;
+  const pct = Math.round(ratio * 100);
+  const nearLimit = pct >= 80;
+  const remainTokens = Math.max(0, thresholdTokens - activeTokens);
+  const filledArc = (GAUGE_ARC_LEN * pct) / 100;
+  const needleDeg = -135 + (270 * pct) / 100;
+
+  const modelLabel =
+    modelOverride === "auto"
+      ? "智能双档路由"
+      : modelOverride === "fast"
+        ? fastModelName
+        : mainModelName;
+  const permLabel = permissionMode === "read_only" ? "严格只读" : "受控写入 · 逐次确认";
+
+  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) onUploadFile(file);
+  };
+
+  return (
+    <div className="v2-composer-dock">
+      <form className="v2-composer-shell" onSubmit={onSubmit}>
+        <div ref={wrapRef}>
+          {attachments.length > 0 || uploadingAttachment ? (
+            <div className="v2-attach-strip">
+              {attachments.map((att) => (
+                <span key={att.attachment_id} className="v2-attach-pill" title={`${att.parser_used} · ${att.char_count} 字符`}>
+                  <span className="v2-attach-name">{att.file_name}</span>
+                  <button
+                    type="button"
+                    className="v2-attach-remove"
+                    aria-label={`移除附件 ${att.file_name}`}
+                    onClick={() => onRemoveAttachment(att.attachment_id)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {uploadingAttachment ? (
+                <span className="v2-attach-pill">正在解析本机文件…</span>
+              ) : null}
+            </div>
+          ) : null}
+
+          <textarea
+            className="v2-composer-input"
+            rows={2}
+            value={input}
+            onChange={(event) => onInputChange(event.target.value)}
+            onKeyDown={onKeyDown}
+            placeholder={placeholder}
+            aria-label="提问输入框"
+          />
+
+          <div className="v2-composer-bar">
+            <div className="v2-composer-tools-left">
+              {canManage ? (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    className="v2-sr-file"
+                    onChange={handleFileChange}
+                    aria-label="选择本机附件文件"
+                  />
+                  <button
+                    type="button"
+                    className="v2-composer-btn"
+                    disabled={uploadingAttachment || streaming}
+                    title="上传本机文件作为本轮参考资料（PDF/DOCX/PPTX/XLSX/MD/代码等）"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <PlusIcon width={15} height={15} />
+                    <span>{uploadingAttachment ? "解析中…" : "附件"}</span>
+                  </button>
+
+                  {/* Custom Rounded Popover: Model Selection (G3) */}
+                  <div className="v2-pop-wrap">
+                    <button
+                      type="button"
+                      className={openMenu === "model" ? "v2-pop-trigger open" : "v2-pop-trigger"}
+                      aria-haspopup="listbox"
+                      aria-expanded={openMenu === "model"}
+                      onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
+                    >
+                      <span>{modelLabel}</span>
+                      <ChevronDownIcon width={13} height={13} />
+                    </button>
+                    {openMenu === "model" ? (
+                      <div className="v2-pop-menu open" role="listbox" aria-label="选择对话模型">
+                        <button
+                          type="button"
+                          className={modelOverride === "auto" ? "v2-pop-item selected" : "v2-pop-item"}
+                          onClick={() => {
+                            onModelOverrideChange("auto");
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span className="v2-pop-item-info">
+                            <span className="v2-pop-item-title">智能双档路由</span>
+                            <span className="v2-pop-item-desc">
+                              按复杂度自动在 {fastModelName} / {mainModelName} 间调度
+                            </span>
+                          </span>
+                          <span className="v2-pop-check">✓</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={modelOverride === "fast" ? "v2-pop-item selected" : "v2-pop-item"}
+                          onClick={() => {
+                            onModelOverrideChange("fast");
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span className="v2-pop-item-info">
+                            <span className="v2-pop-item-title">{fastModelName}（Fast）</span>
+                            <span className="v2-pop-item-desc">高速轻量档，适合日常检索与快速问答</span>
+                          </span>
+                          <span className="v2-pop-check">✓</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={modelOverride === "main" ? "v2-pop-item selected" : "v2-pop-item"}
+                          onClick={() => {
+                            onModelOverrideChange("main");
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span className="v2-pop-item-info">
+                            <span className="v2-pop-item-title">{mainModelName}（Main）</span>
+                            <span className="v2-pop-item-desc">复杂推理与多文档深度综合档</span>
+                          </span>
+                          <span className="v2-pop-check">✓</span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* Custom Rounded Popover: Write Permission Tightening (G4) */}
+                  <div className="v2-pop-wrap">
+                    <button
+                      type="button"
+                      className={`v2-pop-trigger${openMenu === "perm" ? " open" : ""}${permissionMode === "read_only" ? " readonly-warn" : ""}`}
+                      aria-haspopup="listbox"
+                      aria-expanded={openMenu === "perm"}
+                      onClick={() => setOpenMenu(openMenu === "perm" ? null : "perm")}
+                    >
+                      <span>{permLabel}</span>
+                      <ChevronDownIcon width={13} height={13} />
+                    </button>
+                    {openMenu === "perm" ? (
+                      <div className="v2-pop-menu open" role="listbox" aria-label="本轮写入权限">
+                        <button
+                          type="button"
+                          className={
+                            permissionMode === "controlled_write" ? "v2-pop-item selected" : "v2-pop-item"
+                          }
+                          onClick={() => {
+                            onPermissionModeChange("controlled_write");
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span className="v2-pop-item-info">
+                            <span className="v2-pop-item-title">受控写入 · 逐次确认</span>
+                            <span className="v2-pop-item-desc">
+                              仅允许向受控笔记库发起提案，落盘前强制人工确认
+                            </span>
+                          </span>
+                          <span className="v2-pop-check">✓</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={
+                            permissionMode === "read_only" ? "v2-pop-item selected" : "v2-pop-item"
+                          }
+                          onClick={() => {
+                            onPermissionModeChange("read_only");
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span className="v2-pop-item-info">
+                            <span className="v2-pop-item-title">严格只读</span>
+                            <span className="v2-pop-item-desc">
+                              本轮禁止一切写入提案与隐式画像提炼，仅检索与回答
+                            </span>
+                          </span>
+                          <span className="v2-pop-check">✓</span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                </>
+              ) : (
+                <span className="v2-guest-readonly-hint">公开访客严格只读 · 仅检索公开文章</span>
+              )}
+            </div>
+
+            <div className="v2-composer-tools-right">
+              {/* Compact 24px 270° Radial Context Usage Gauge -> Click opens stats & manual compact */}
+              {canManage ? (
+                <div className="v2-pop-wrap">
+                  <button
+                    type="button"
+                    className={`v2-ctx-gauge-btn${openMenu === "ctx" ? " open" : ""}${nearLimit ? " near-limit" : ""}`}
+                    aria-haspopup="dialog"
+                    aria-expanded={openMenu === "ctx"}
+                    title={`上下文占用 ${pct}%（${Math.round(activeTokens / 1000)}k / ${Math.round(thresholdTokens / 1000)}k）· 点击查看数值与手动压缩`}
+                    onClick={() => setOpenMenu(openMenu === "ctx" ? null : "ctx")}
+                  >
+                    <svg className="v2-ctx-gauge-svg" viewBox="0 0 28 28" aria-hidden="true">
+                      <g transform="rotate(135 14 14)">
+                        <circle
+                          className="v2-ctx-gauge-track"
+                          cx="14"
+                          cy="14"
+                          r="9.5"
+                          strokeDasharray={`${GAUGE_ARC_LEN} 60`}
+                          strokeDashoffset="0"
+                        />
+                        <circle
+                          className="v2-ctx-gauge-arc"
+                          cx="14"
+                          cy="14"
+                          r="9.5"
+                          strokeDasharray={`${filledArc.toFixed(2)} 60`}
+                          strokeDashoffset="0"
+                        />
+                      </g>
+                      <line
+                        className="v2-ctx-gauge-needle"
+                        x1="14"
+                        y1="14"
+                        x2="14"
+                        y2="7.5"
+                        transform={`rotate(${needleDeg.toFixed(1)} 14 14)`}
+                      />
+                      <circle className="v2-ctx-gauge-center" cx="14" cy="14" r="1.8" />
+                    </svg>
+                  </button>
+
+                  {openMenu === "ctx" ? (
+                    <div
+                      className="v2-pop-menu open align-right v2-ctx-popover"
+                      role="dialog"
+                      aria-label="上下文占用详情"
+                    >
+                      <div className="v2-ctx-pop-head">
+                        <span className="v2-ctx-pop-title">上下文窗口占用</span>
+                        <span className={nearLimit ? "v2-ctx-pop-pct near-limit" : "v2-ctx-pop-pct"}>
+                          {pct}%
+                        </span>
+                      </div>
+                      <svg className="v2-ctx-bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
+                        <rect className="v2-bar-track-rect" x="0" y="0" width="100" height="6" rx="3" />
+                        <rect
+                          className={nearLimit ? "v2-ctx-bar-fill near-limit" : "v2-ctx-bar-fill"}
+                          x="0"
+                          y="0"
+                          width={pct}
+                          height="6"
+                          rx="3"
+                        />
+                      </svg>
+                      <div className="v2-ctx-stat-list">
+                        <div className="v2-ctx-stat-row">
+                          <span>已用 Token</span>
+                          <span className="v2-ctx-stat-val">
+                            {activeTokens.toLocaleString()} / {thresholdTokens.toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="v2-ctx-stat-row">
+                          <span>剩余可用</span>
+                          <span className="v2-ctx-stat-val">{remainTokens.toLocaleString()} tokens</span>
+                        </div>
+                        <div className="v2-ctx-stat-row">
+                          <span>自动压缩阈值</span>
+                          <span className="v2-ctx-stat-val">
+                            {Math.round(thresholdTokens / 1000)}k（可在设置调整）
+                          </span>
+                        </div>
+                      </div>
+                      <div className="v2-ctx-pop-note">
+                        非破坏性检查点压缩：仅浓缩模型输入窗口，本地对话完整原文始终保留可回翻。
+                      </div>
+                      <button
+                        type="button"
+                        className="v2-ctx-compact-btn"
+                        disabled={compacting || streaming}
+                        onClick={() => onManualCompact()}
+                      >
+                        {compacting ? "正在压缩上下文…" : "立即手动压缩"}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {streaming ? (
+                <button type="button" className="v2-send-btn stop" onClick={onStop}>
+                  <StopIcon width={14} height={14} />
+                  <span>停止</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  className="v2-send-btn"
+                  disabled={input.trim().length === 0 || uploadingAttachment}
+                >
+                  <span>发送</span>
+                  <ArrowUpIcon width={14} height={14} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}

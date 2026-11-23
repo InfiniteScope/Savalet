@@ -78,11 +78,15 @@ import {
 } from "./auth.ts";
 import {
   ApprovalCapturingRuntime,
+  ReadOnlyToolRuntime,
   createDefaultAppServices,
   createPluginRuntime,
   createLlmGateway,
+  createModelOverrideGateway,
   createOrchestratorDeps,
   type AppServices,
+  type ChatModelOverride,
+  type ChatPermissionMode,
   type PendingApproval,
   type PluginRuntime,
 } from "./runtime.ts";
@@ -100,6 +104,15 @@ import {
   type CompactionCheckpoint,
   type SessionContextStats,
 } from "./sessions.ts";
+import {
+  createAgentTelemetryStore,
+  type AgentTelemetryRange,
+} from "./telemetry.ts";
+import {
+  createAttachmentStore,
+  formatAttachmentsForPrompt,
+  type StoredAttachmentWithText,
+} from "./attachments.ts";
 
 /**
  * 统一 HTTP + SSE 网关。
@@ -601,6 +614,8 @@ export interface SavaletServerOptions {
   knowledge_org_path?: string;
   /** 主人会话持久化目录；未传入时仅在内存中保存（便于测试隔离）。 */
   sessions_dir?: string;
+  /** 外部 Agent 调用监测 JSONL 路径；未传入时仅在内存中保存（便于测试隔离）。 */
+  telemetry_path?: string;
   /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
   folder_picker?: () => Promise<FolderPickResult>;
   /** 结构化日志实例（支持内存查询与按天 JSONL 落盘）。 */
@@ -825,6 +840,15 @@ export async function createSavaletServer(
     compaction: config.context_compaction,
     now: clock,
     logger: savaletLogger,
+  });
+  const telemetryStore = createAgentTelemetryStore({
+    ...(options.telemetry_path ? { file_path: options.telemetry_path } : {}),
+    now,
+  });
+  const attachmentStore = createAttachmentStore({
+    parser_config: config.document_parser,
+    env,
+    now,
   });
   const folderPicker =
     options.folder_picker ?? (() => pickFolderNatively(env, savaletLogger));
@@ -1078,6 +1102,43 @@ export async function createSavaletServer(
       return;
     }
 
+    // G3: 受控模型白名单覆盖（仅主人可切换 auto / fast / main 或当前配置的精确模型名，访客一律忽略）
+    let modelOverride: ChatModelOverride = "auto";
+    if (body.value.model_override !== undefined && body.value.model_override !== null) {
+      if (typeof body.value.model_override !== "string") {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "model_override" });
+        return;
+      }
+      const rawModel = body.value.model_override.trim();
+      if (owner && rawModel.length > 0 && rawModel !== "auto") {
+        if (rawModel === "fast" || rawModel === config.llm.fast_model) {
+          modelOverride = "fast";
+        } else if (rawModel === "main" || rawModel === config.llm.main_model) {
+          modelOverride = "main";
+        } else {
+          sendFailure(res, 400, "INVALID_MODEL_OVERRIDE", {
+            allowed: ["auto", "fast", "main", config.llm.fast_model, config.llm.main_model],
+          });
+          return;
+        }
+      }
+    }
+
+    // G4: 写权限仅允许向只读收紧（访客永远只读，主人可选 controlled_write 或收紧至 read_only）
+    let permissionMode: ChatPermissionMode = owner ? "controlled_write" : "read_only";
+    if (body.value.permission_mode !== undefined && body.value.permission_mode !== null) {
+      if (
+        body.value.permission_mode !== "controlled_write" &&
+        body.value.permission_mode !== "read_only"
+      ) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "permission_mode" });
+        return;
+      }
+      if (owner) {
+        permissionMode = body.value.permission_mode;
+      }
+    }
+
     // 身份只能由服务端构造；客户端 JSON 中的 viewer/role/visible_scopes 一律忽略。
     const ctx = owner
       ? ownerContext(body.value as ChatInputLike, message)
@@ -1151,6 +1212,24 @@ export async function createSavaletServer(
       }
     }
 
+    // G2: 解析本轮主人主动上传的临时附件（访客忽略；仅注入受控「不可信资料」上下文块）
+    let resolvedAttachments: StoredAttachmentWithText[] = [];
+    if (owner && Array.isArray(body.value.attachment_ids) && body.value.attachment_ids.length > 0) {
+      const ids = body.value.attachment_ids.filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0,
+      );
+      resolvedAttachments = attachmentStore.getMany(ids);
+      const attBlock = formatAttachmentsForPrompt(resolvedAttachments);
+      if (attBlock.length > 0) {
+        const existing = ctx.session_window?.summary;
+        ctx.session_window = {
+          ...(ctx.session_window ?? { recent_turns: 0 }),
+          recent_turns: ctx.session_window?.recent_turns ?? 0,
+          summary: [...(existing ? [existing] : []), attBlock].join("\n\n"),
+        };
+      }
+    }
+
     // 插件 Hook 只贡献提示文字，不改变身份、作用域或权限判定。
     try {
       const hookResult = await runtime.plugin_host.dispatchHook(
@@ -1177,9 +1256,32 @@ export async function createSavaletServer(
     let emittedDelta = false;
     let capturedRouteReason: string | undefined;
     const capturing = new ApprovalCapturingRuntime(runtime.tools);
+    const effectiveTools =
+      permissionMode === "read_only" ? new ReadOnlyToolRuntime(capturing) : capturing;
+    const effectiveLlm =
+      baseDeps.llm && modelOverride !== "auto"
+        ? createModelOverrideGateway(baseDeps.llm, modelOverride)
+        : baseDeps.llm;
+    const effectiveUserProfile =
+      permissionMode === "read_only" && baseDeps.userProfile
+        ? {
+            ...(typeof baseDeps.userProfile.listEntries === "function"
+              ? { listEntries: baseDeps.userProfile.listEntries.bind(baseDeps.userProfile) }
+              : {}),
+            ...(typeof baseDeps.userProfile.getActiveEntries === "function"
+              ? {
+                  getActiveEntries: baseDeps.userProfile.getActiveEntries.bind(
+                    baseDeps.userProfile,
+                  ),
+                }
+              : {}),
+          }
+        : baseDeps.userProfile;
     const deps: OrchestratorDeps = {
       ...baseDeps,
-      tools: capturing,
+      ...(effectiveLlm ? { llm: effectiveLlm } : {}),
+      ...(effectiveUserProfile ? { userProfile: effectiveUserProfile } : {}),
+      tools: effectiveTools,
       ...(stream
         ? {
             onTrace: (event) => {
@@ -1263,8 +1365,12 @@ export async function createSavaletServer(
       | undefined;
     if (owner) {
       try {
+        const recordedMessage =
+          resolvedAttachments.length > 0
+            ? `[已附加文件：${resolvedAttachments.map((a) => a.file_name).join("、")}]\n${message}`
+            : message;
         const recorded = sessionStore.recordExchange(ctx.session_id, {
-          user_message: message,
+          user_message: recordedMessage,
           user_created_at: ctx.received_at,
           answer,
           ...(requestedPartitionId ? { partition_id: requestedPartitionId } : {}),
@@ -3094,6 +3200,83 @@ export async function createSavaletServer(
       return sendMethodNotAllowed(res, "GET, PATCH, DELETE");
     }
 
+    // G1: 外部 Agent 调用监测聚合接口（仅主人可见）
+    if (path === "/api/admin/telemetry/agents") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const rawRange = url.searchParams.get("range");
+      const range: AgentTelemetryRange = rawRange === "30d" ? "30d" : "7d";
+      sendJson(res, 200, telemetryStore.query(range));
+      return;
+    }
+
+    // G2: 受控临时附件上传与管理（复用 D020 富文档解析器，仅主人可用）
+    if (path === "/api/admin/attachments") {
+      if (req.method === "GET") {
+        sendJson(res, 200, { attachments: attachmentStore.list() });
+        return;
+      }
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      const ATTACHMENT_JSON_LIMIT = 24 * 1024 * 1024;
+      const body = await readJsonBody(req, ATTACHMENT_JSON_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const fileName =
+        typeof body.value.file_name === "string" ? body.value.file_name.trim() : "";
+      const contentBase64 =
+        typeof body.value.content_base64 === "string" ? body.value.content_base64.trim() : "";
+      const mime = typeof body.value.mime === "string" ? body.value.mime.trim() : undefined;
+      if (!fileName || !contentBase64) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", {
+          detail: "缺少 file_name 或 content_base64",
+        });
+        return;
+      }
+      let bytes: Buffer;
+      try {
+        bytes = Buffer.from(contentBase64, "base64");
+      } catch {
+        sendFailure(res, 400, "INVALID_BASE64");
+        return;
+      }
+      const uploaded = await attachmentStore.upload({
+        file_name: fileName,
+        ...(mime ? { mime } : {}),
+        bytes,
+      });
+      if (!uploaded.ok) {
+        sendFailure(res, uploaded.status, uploaded.code, { detail: uploaded.detail });
+        return;
+      }
+      emitLog("info", "attachment_uploaded", `已解析临时附件 ${uploaded.attachment.file_name}`, {
+        attachment_id: uploaded.attachment.attachment_id,
+        parser_used: uploaded.attachment.parser_used,
+        char_count: uploaded.attachment.char_count,
+      });
+      sendJson(res, 201, { attachment: uploaded.attachment });
+      return;
+    }
+
+    const attachmentMatch = /^\/api\/admin\/attachments\/([^/]+)$/.exec(path);
+    if (attachmentMatch && attachmentMatch[1]) {
+      if (req.method !== "DELETE") return sendMethodNotAllowed(res, "DELETE");
+      let attId: string;
+      try {
+        attId = decodeURIComponent(attachmentMatch[1]);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const removed = attachmentStore.remove(attId);
+      if (!removed) {
+        sendFailure(res, 404, "ATTACHMENT_NOT_FOUND");
+        return;
+      }
+      sendJson(res, 200, { deleted: true, attachment_id: attId });
+      return;
+    }
+
     sendFailure(res, 404, "NOT_FOUND");
   }
 
@@ -3128,6 +3311,9 @@ export async function createSavaletServer(
     audit: activeAudit,
     now,
     authenticate: authenticateInterop,
+    on_telemetry: (record) => {
+      telemetryStore.record(record);
+    },
   });
 
   const contextBriefHttpHandler = createContextBriefHttpHandler({
@@ -3139,6 +3325,9 @@ export async function createSavaletServer(
     audit: activeAudit,
     now,
     authenticate: authenticateInterop,
+    on_telemetry: (record) => {
+      telemetryStore.record(record);
+    },
   });
 
   function checkGuestInteropRateLimit(req: IncomingMessage, res: ServerResponse): boolean {
