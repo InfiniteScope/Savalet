@@ -147,8 +147,8 @@ export interface LoadedAppConfig {
 }
 
 const DEFAULT_PUBLIC_BASE_URL = "https://infinitescope.site";
-const DEFAULT_FAST_MODEL = "deepseek-chat";
-const DEFAULT_MAIN_MODEL = "deepseek-reasoner";
+const DEFAULT_FAST_MODEL = "deepseek-flash";
+const DEFAULT_MAIN_MODEL = "deepseek-v4-pro";
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const ALLOWED_DEPTHS: ReadonlySet<string> = new Set([
   "catalog-only",

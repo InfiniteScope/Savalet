@@ -165,7 +165,8 @@ test("repo example config parses with the expected safe defaults", () => {
   assert.equal(config.workspaces[0]?.allow_owner_write, false);
   assert.equal(config.plugins["blog-public"]?.enabled, true);
   assert.equal(config.plugins["local-notes"]?.enabled, true);
-  assert.equal(config.llm.fast_model, "deepseek-chat");
+  assert.equal(config.llm.fast_model, "deepseek-flash");
+  assert.equal(config.llm.main_model, "deepseek-v4-pro");
 });
 
 test("findConfigPath prefers local config and rejects missing explicit paths", () => {

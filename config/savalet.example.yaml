@@ -36,12 +36,12 @@ workspaces:
   #   default_depth: deep-index
   #   allow_owner_write: true
 
-# OpenAI-compatible 双档模型调度（D009）
+# OpenAI-compatible 双档模型调度（D009；默认示例采用 DeepSeek 当前现役 API 模型 ID）
 llm:
-  base_url: https://api.openai.com/v1
+  base_url: https://api.deepseek.com
   api_key_env: SAVALET_LLM_API_KEY
-  fast_model: deepseek-chat
-  main_model: deepseek-reasoner
+  fast_model: deepseek-flash       # DeepSeek-V4.1-Flash-1017（轻量高速，支持动态思考）
+  main_model: deepseek-v4-pro      # DeepSeek-V4-Pro-0813（深度推理与多文档综合）
   prompt_cache_stable_prefix: true
 
 # Embedding 配置（支持本地 Ollama / ONNX 或远程 API 切换）
