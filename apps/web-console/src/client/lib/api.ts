@@ -21,20 +21,30 @@ import type {
   ChatStreamDone,
   ChatStreamStart,
   CompactionCheckpoint,
+  DiscoverModelsResult,
   DocumentSlice,
+  EmbeddingProtocol,
+  EmbeddingTestResult,
   FolderPickResult,
   HealthPayload,
   KnowledgeGroup,
   KnowledgeOrgPayload,
   KnowledgePartitionInfo,
+  LlmProtocol,
+  LlmRoutingConfig,
+  LlmTestResult,
   LogEntry,
   LogLevel,
   LogQueryResult,
   LogSource,
+  ModelCapabilities,
+  ModelRegistrySnapshot,
   PartitionRootInfo,
   PendingApproval,
   ProfileEntry,
   ProfileExportPayload,
+  PublicEmbeddingConfig,
+  PublicLlmModel,
   SessionCompactPayload,
   SessionContextStats,
   SessionDetailPayload,
@@ -965,3 +975,134 @@ export async function streamChat(
 }
 
 export type { AnswerPayload };
+
+// ---------- 多协议模型配置、连通性验证与智能路由 API ----------
+
+export async function fetchModelRegistry(): Promise<ModelRegistrySnapshot> {
+  return requestJson<ModelRegistrySnapshot>("/api/admin/models");
+}
+
+export interface TestLlmPayload {
+  provider_id?: string;
+  protocol: LlmProtocol;
+  base_url: string;
+  api_key?: string;
+  model_id: string;
+}
+
+export async function testLlmModel(payload: TestLlmPayload): Promise<LlmTestResult> {
+  return requestJson<LlmTestResult>("/api/admin/models/llm/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface DiscoverModelsPayload {
+  provider_id?: string;
+  protocol: LlmProtocol;
+  base_url: string;
+  api_key?: string;
+}
+
+export async function discoverProviderModels(
+  payload: DiscoverModelsPayload,
+): Promise<DiscoverModelsResult> {
+  return requestJson<DiscoverModelsResult>("/api/admin/models/llm/discover", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface SaveLlmModelPayload {
+  id?: string;
+  provider_id?: string;
+  provider_name: string;
+  protocol: LlmProtocol;
+  base_url: string;
+  api_key?: string;
+  model_id: string;
+  display_name?: string;
+  capabilities?: Partial<ModelCapabilities>;
+  favorite?: boolean;
+  test_token?: string;
+}
+
+export async function saveLlmModel(
+  payload: SaveLlmModelPayload,
+): Promise<{ model: PublicLlmModel; registry: ModelRegistrySnapshot }> {
+  return requestJson<{ model: PublicLlmModel; registry: ModelRegistrySnapshot }>(
+    "/api/admin/models/llm",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function patchLlmModel(
+  id: string,
+  patch: { display_name?: string; favorite?: boolean; capabilities?: Partial<ModelCapabilities> },
+): Promise<{ model: PublicLlmModel; registry: ModelRegistrySnapshot }> {
+  return requestJson<{ model: PublicLlmModel; registry: ModelRegistrySnapshot }>(
+    `/api/admin/models/llm/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function deleteLlmModel(
+  id: string,
+): Promise<{ deleted: boolean; registry: ModelRegistrySnapshot }> {
+  return requestJson<{ deleted: boolean; registry: ModelRegistrySnapshot }>(
+    `/api/admin/models/llm/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function updateModelRouting(
+  patch: Partial<LlmRoutingConfig>,
+): Promise<{ routing: LlmRoutingConfig; registry: ModelRegistrySnapshot }> {
+  return requestJson<{ routing: LlmRoutingConfig; registry: ModelRegistrySnapshot }>(
+    "/api/admin/models/routing",
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export interface TestEmbeddingPayload {
+  protocol: EmbeddingProtocol;
+  base_url?: string;
+  api_key?: string;
+  model_id?: string;
+  dimensions?: number;
+}
+
+export async function testEmbeddingModel(
+  payload: TestEmbeddingPayload,
+): Promise<EmbeddingTestResult> {
+  return requestJson<EmbeddingTestResult>("/api/admin/models/embedding/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface SaveEmbeddingPayload extends TestEmbeddingPayload {
+  provider_name?: string;
+  test_token?: string;
+}
+
+export async function saveEmbeddingModel(
+  payload: SaveEmbeddingPayload,
+): Promise<{ embedding: PublicEmbeddingConfig; registry: ModelRegistrySnapshot }> {
+  return requestJson<{ embedding: PublicEmbeddingConfig; registry: ModelRegistrySnapshot }>(
+    "/api/admin/models/embedding",
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+  );
+}

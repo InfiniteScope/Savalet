@@ -1,0 +1,425 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { SavaletdClient } from "@savalet/contracts";
+import {
+  createEmbeddingBridgeServer,
+  createModelRegistryStore,
+  createSavaletServer,
+  normalizeAppConfig,
+} from "./index.ts";
+
+function fakeIpc(): SavaletdClient {
+  return {
+    async health() {
+      return { ok: true, version: "0.1.0", workspaces_ready: 1, index_queue_depth: 0 };
+    },
+    async listCatalog() {
+      return { items: [], total: 0, truncated: false, next_cursor: null };
+    },
+    async searchIndex() {
+      return { evidences: [], total_hits: 0, truncated: false };
+    },
+    async readSlice() {
+      return {
+        doc_id: "doc_1",
+        path: "a.md",
+        start_line: 1,
+        end_line: 1,
+        total_lines: 1,
+        text: "ok",
+        truncated: false,
+        content_version: "v1",
+      };
+    },
+    async listChanges() {
+      return { changes: [], truncated: false };
+    },
+    async triggerScan() {
+      return { scanned_files: 0, indexed_files: 0, skipped_files: 0, failed_files: 0 };
+    },
+    async checkPath() {
+      return { allowed: true, normalized_path: "a.md", reason_code: "ALLOWED" };
+    },
+  };
+}
+
+function createFakeMultiUpstreamFetch(seenUrls: string[]): typeof fetch {
+  return async (input, init) => {
+    const url = String(input);
+    seenUrls.push(url);
+    const headers = Object.fromEntries(new Headers(init?.headers).entries());
+
+    // Simulate invalid credentials failing connectivity test
+    if (
+      headers.authorization === "Bearer bad-key" ||
+      headers["x-api-key"] === "bad-key" ||
+      headers["x-goog-api-key"] === "bad-key"
+    ) {
+      return new Response(
+        JSON.stringify({ error: { message: "Invalid API key sk-badsecret123456" } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    // Model discovery endpoints
+    if ((init?.method ?? "GET").toUpperCase() === "GET" && url.endsWith("/models")) {
+      return new Response(
+        JSON.stringify({ data: [{ id: "deepseek-flash" }, { id: "deepseek-v4-pro" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    // Anthropic Messages API
+    if (url.includes("/v1/messages")) {
+      return new Response(
+        JSON.stringify({
+          content: [{ type: "text", text: "OK from Claude" }],
+          usage: { input_tokens: 12, output_tokens: 4 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    // Gemini generateContent
+    if (url.includes(":generateContent") || url.includes(":streamGenerateContent")) {
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "OK from Gemini" }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    // Gemini Embeddings (single & batch)
+    if (url.includes(":embedContent")) {
+      return new Response(
+        JSON.stringify({ embedding: { values: [0.1, 0.2, 0.3, 0.4] } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes(":batchEmbedContents")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { requests?: unknown[] };
+      const count = Array.isArray(body.requests) ? body.requests.length : 1;
+      return new Response(
+        JSON.stringify({
+          embeddings: Array.from({ length: count }, () => ({ values: [0.1, 0.2, 0.3, 0.4] })),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    // OpenAI Embeddings
+    if (url.includes("/embeddings")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string | string[] };
+      const count = Array.isArray(body.input) ? body.input.length : 1;
+      return new Response(
+        JSON.stringify({
+          data: Array.from({ length: count }, (_, index) => ({
+            index,
+            embedding: [0.5, 0.6, 0.7],
+          })),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    // OpenAI Chat Completions
+    if (url.includes("/chat/completions")) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "OK from OpenAI" } }],
+          usage: { prompt_tokens: 10, completion_tokens: 3 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    return new Response(JSON.stringify({ error: { message: "Not found" } }), { status: 404 });
+  };
+}
+
+test("model registry enforces mandatory connectivity tests, masks local secrets, and supports OpenAI/Anthropic/Gemini", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-models-"));
+  const modelsPath = join(dir, "models.json");
+  const seenUrls: string[] = [];
+  const fakeFetch = createFakeMultiUpstreamFetch(seenUrls);
+
+  const config = normalizeAppConfig(
+    {
+      deployment: { mode: "local" },
+      server: { host: "127.0.0.1", port: 0 },
+      local_admin: { enabled: true },
+      workspaces: [],
+    },
+    { SAVALET_OWNER_TOKEN: "owner-secret-token" },
+  );
+
+  const server = await createSavaletServer({
+    config,
+    ipc: fakeIpc(),
+    env: { SAVALET_OWNER_TOKEN: "owner-secret-token" },
+    models_path: modelsPath,
+    model_fetch_impl: fakeFetch,
+  });
+  await server.listen(0, "127.0.0.1");
+
+  const authHeaders = {
+    "content-type": "application/json",
+    authorization: "Bearer owner-secret-token",
+  };
+
+  try {
+    // Guest cannot read or mutate model configs
+    const guestGet = await fetch(`${server.url}/api/admin/models`);
+    assert.equal(guestGet.status, 403);
+
+    // 1. Failing connectivity test blocks saving LLM
+    const failedTest = await fetch(`${server.url}/api/admin/models/llm/test`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        protocol: "anthropic",
+        base_url: "https://api.anthropic.com",
+        api_key: "bad-key",
+        model_id: "claude-sonnet-4-5",
+      }),
+    });
+    assert.equal(failedTest.status, 200);
+    const failedBody = (await failedTest.json()) as {
+      ok: boolean;
+      error_message?: string;
+      test_token?: string;
+    };
+    assert.equal(failedBody.ok, false);
+    assert.equal(failedBody.test_token, undefined);
+    assert.ok(!failedBody.error_message?.includes("sk-badsecret123456"));
+
+    const blockedSave = await fetch(`${server.url}/api/admin/models/llm`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        provider_name: "Anthropic",
+        protocol: "anthropic",
+        base_url: "https://api.anthropic.com",
+        api_key: "bad-key",
+        model_id: "claude-sonnet-4-5",
+      }),
+    });
+    assert.equal(blockedSave.status, 400);
+    assert.equal(((await blockedSave.json()) as { error: string }).error, "MODEL_TEST_FAILED");
+
+    // 2. Discover models for OpenAI-compatible provider
+    const discRes = await fetch(`${server.url}/api/admin/models/llm/discover`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        protocol: "openai",
+        base_url: "https://api.deepseek.com",
+        api_key: "sk-deepseek-real-12345",
+      }),
+    });
+    assert.equal(discRes.status, 200);
+    const discBody = (await discRes.json()) as { models: string[] };
+    assert.deepEqual(discBody.models, ["deepseek-flash", "deepseek-v4-pro"]);
+
+    // 3. Test & save OpenAI (Fast), Anthropic (Main), and Gemini models
+    const addVerified = async (payload: {
+      provider_name: string;
+      protocol: "openai" | "anthropic" | "gemini";
+      base_url: string;
+      api_key: string;
+      model_id: string;
+      display_name: string;
+    }) => {
+      const tRes = await fetch(`${server.url}/api/admin/models/llm/test`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify(payload),
+      });
+      assert.equal(tRes.status, 200);
+      const tBody = (await tRes.json()) as { ok: boolean; test_token?: string };
+      assert.equal(tBody.ok, true);
+      assert.ok(tBody.test_token);
+
+      const sRes = await fetch(`${server.url}/api/admin/models/llm`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ ...payload, test_token: tBody.test_token }),
+      });
+      assert.equal(sRes.status, 201);
+      return ((await sRes.json()) as { model: { id: string } }).model;
+    };
+
+    const fastOpenAi = await addVerified({
+      provider_name: "DeepSeek",
+      protocol: "openai",
+      base_url: "https://api.deepseek.com",
+      api_key: "sk-deepseek-real-12345",
+      model_id: "deepseek-flash",
+      display_name: "DeepSeek V4.1 Flash",
+    });
+    const mainClaude = await addVerified({
+      provider_name: "Anthropic",
+      protocol: "anthropic",
+      base_url: "https://api.anthropic.com",
+      api_key: "sk-ant-real-secret-9999",
+      model_id: "claude-sonnet-4-5",
+      display_name: "Claude Sonnet 4.5",
+    });
+    const geminiModel = await addVerified({
+      provider_name: "Google Gemini",
+      protocol: "gemini",
+      base_url: "https://generativelanguage.googleapis.com",
+      api_key: "AIzaSyRealGeminiSecret9999",
+      model_id: "gemini-2.5-pro",
+      display_name: "Gemini 2.5 Pro",
+    });
+
+    // 4. Configure cross-protocol Smart Routing (Fast = DeepSeek, Main = Claude) & favorite Gemini
+    const routeRes = await fetch(`${server.url}/api/admin/models/routing`, {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({
+        smart_routing_enabled: true,
+        fast_model_id: fastOpenAi.id,
+        main_model_id: mainClaude.id,
+      }),
+    });
+    assert.equal(routeRes.status, 200);
+
+    const favRes = await fetch(`${server.url}/api/admin/models/llm/${geminiModel.id}`, {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({ favorite: true }),
+    });
+    assert.equal(favRes.status, 200);
+
+    // 5. Verify GET /api/admin/models NEVER leaks plaintext keys, while disk file persists them locally
+    const listRes = await fetch(`${server.url}/api/admin/models`, { headers: authHeaders });
+    assert.equal(listRes.status, 200);
+    const listText = await listRes.text();
+    assert.ok(!listText.includes("sk-deepseek-real-12345"));
+    assert.ok(!listText.includes("sk-ant-real-secret-9999"));
+    assert.ok(!listText.includes("AIzaSyRealGeminiSecret9999"));
+
+    const persistedRaw = readFileSync(modelsPath, "utf8");
+    assert.ok(persistedRaw.includes("sk-ant-real-secret-9999"));
+
+    // 6. Verify Embedding test gate rejects bad key and accepts verified Gemini Embedding
+    const badEmbedSave = await fetch(`${server.url}/api/admin/models/embedding`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        protocol: "gemini",
+        base_url: "https://generativelanguage.googleapis.com",
+        api_key: "bad-key",
+        model_id: "gemini-embedding-001",
+      }),
+    });
+    assert.equal(badEmbedSave.status, 400);
+    assert.equal(((await badEmbedSave.json()) as { error: string }).error, "EMBEDDING_TEST_FAILED");
+
+    const okEmbedTest = await fetch(`${server.url}/api/admin/models/embedding/test`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        protocol: "gemini",
+        base_url: "https://generativelanguage.googleapis.com",
+        api_key: "AIzaSyEmbedKey8888",
+        model_id: "gemini-embedding-001",
+      }),
+    });
+    assert.equal(okEmbedTest.status, 200);
+    const embedTestBody = (await okEmbedTest.json()) as {
+      ok: boolean;
+      dimensions: number;
+      test_token?: string;
+    };
+    assert.equal(embedTestBody.ok, true);
+    assert.equal(embedTestBody.dimensions, 4);
+    assert.ok(embedTestBody.test_token);
+
+    const saveEmbed = await fetch(`${server.url}/api/admin/models/embedding`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        protocol: "gemini",
+        provider_name: "Google Gemini",
+        base_url: "https://generativelanguage.googleapis.com",
+        api_key: "AIzaSyEmbedKey8888",
+        model_id: "gemini-embedding-001",
+        dimensions: 4,
+        test_token: embedTestBody.test_token,
+      }),
+    });
+    assert.equal(saveEmbed.status, 200);
+
+    // Reload from disk into a fresh store and test live embed-bridge hot-reload with Gemini protocol!
+    const reloaded = createModelRegistryStore({
+      config,
+      file_path: modelsPath,
+      fetch_impl: fakeFetch,
+    });
+    assert.equal(reloaded.getVerifiedLlmModels().length, 3);
+    assert.equal(reloaded.getActiveEmbeddingTarget().protocol, "gemini");
+    assert.equal(reloaded.getActiveEmbeddingTarget().dimensions, 4);
+
+    const bridge = createEmbeddingBridgeServer({
+      config,
+      fetch_impl: fakeFetch,
+      resolve_embedding: () => reloaded.getActiveEmbeddingTarget(),
+    });
+    await bridge.listen(0, "127.0.0.1");
+    try {
+      const embedReq = await fetch(bridge.endpoint!, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ input: ["hello", "world"] }),
+      });
+      assert.equal(embedReq.status, 200);
+      const embedData = (await embedReq.json()) as {
+        dimensions: number;
+        data: Array<{ embedding: number[] }>;
+      };
+      assert.equal(embedData.dimensions, 4);
+      assert.equal(embedData.data.length, 2);
+
+      // Hot-switch to OpenAI Embedding without restarting bridge!
+      const oaiTest = await reloaded.testEmbedding({
+        protocol: "openai",
+        base_url: "https://api.openai.com/v1",
+        api_key: "sk-oai-embed-7777",
+        model_id: "text-embedding-3-small",
+      });
+      assert.equal(oaiTest.ok, true);
+      assert.equal(oaiTest.dimensions, 3);
+      await reloaded.saveEmbedding({
+        protocol: "openai",
+        base_url: "https://api.openai.com/v1",
+        api_key: "sk-oai-embed-7777",
+        model_id: "text-embedding-3-small",
+        dimensions: 3,
+        test_token: oaiTest.test_token,
+      });
+
+      const oaiReq = await fetch(bridge.endpoint!, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ input: "single hot-reloaded text" }),
+      });
+      assert.equal(oaiReq.status, 200);
+      const oaiData = (await oaiReq.json()) as { dimensions: number; model: string };
+      assert.equal(oaiData.dimensions, 3);
+      assert.equal(oaiData.model, "text-embedding-3-small");
+    } finally {
+      await bridge.close();
+    }
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

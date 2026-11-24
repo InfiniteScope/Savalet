@@ -478,4 +478,21 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
   const settings = clientSource("components/SettingsModal.tsx");
   assert.match(settings, /跟随系统/);
   assert.match(settings, /LogsPanel/);
+  assert.match(settings, /ModelConfigPanel/);
+  assert.match(settings, /模型配置/);
+
+  const picker = clientSource("components/ModelPickerPopover.tsx");
+  assert.match(picker, /添加模型/);
+  assert.match(picker, /开启智能路由/);
+  assert.match(picker, /搜索模型/);
+  assert.match(picker, /收藏/);
+
+  const configPanel = clientSource("components/ModelConfigPanel.tsx");
+  assert.match(configPanel, /OpenAI 兼容/);
+  assert.match(configPanel, /Anthropic/);
+  assert.match(configPanel, /Gemini/);
+  assert.match(configPanel, /1\. 测试连接/);
+  assert.match(configPanel, /2\. 保存并启用模型/);
+  assert.match(configPanel, /1\. 测试向量连接/);
+  assert.match(configPanel, /2\. 保存并应用 Embedding/);
 });

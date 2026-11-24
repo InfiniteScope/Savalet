@@ -14,12 +14,12 @@ import { join, resolve } from "node:path";
 import process from "node:process";
 import {
   createEmbeddingBridgeServer,
+  createModelRegistryStore,
   createSavaletLogger,
   findConfigPath,
   loadAppConfig,
   loadDotEnvFiles,
   parserFingerprint,
-  readEmbedApiKey,
   readOwnerToken,
   startServerFromConfig,
 } from "../apps/server/src/index.ts";
@@ -53,30 +53,45 @@ if (!ownerTokenConfigured && config.deployment.mode === "local") {
   generatedOwnerToken = true;
 }
 
+const modelsPath =
+  typeof process.env.SAVALET_MODELS_PATH === "string" && process.env.SAVALET_MODELS_PATH.trim().length > 0
+    ? resolve(cwd, process.env.SAVALET_MODELS_PATH.trim())
+    : join(resolve(cwd, config.storage.data_dir), "models.json");
+const modelRegistry = createModelRegistryStore({
+  config,
+  env: process.env,
+  file_path: modelsPath,
+});
+
 let bridge = null;
-const embedProvider = config.embedding.provider;
+const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
 const needsEmbedBridge =
-  embedProvider === "remote_openai_compat" ||
-  embedProvider === "loopback_http" ||
-  embedProvider === "bridge";
+  activeEmbed.protocol !== "local_hash" ||
+  config.embedding.provider === "remote_openai_compat" ||
+  config.embedding.provider === "loopback_http" ||
+  config.embedding.provider === "bridge";
 const needsParseBridge = config.document_parser.provider !== "disabled";
 
 if (needsEmbedBridge || needsParseBridge) {
-  const embedKey = readEmbedApiKey(config, process.env);
   bridge = createEmbeddingBridgeServer({
     config,
     env: process.env,
     savalet_logger: savaletLogger,
+    resolve_embedding: () => modelRegistry.getActiveEmbeddingTarget(),
   });
   await bridge.listen();
-  if (needsEmbedBridge && embedKey) {
+  const hasEmbedUpstream =
+    activeEmbed.protocol !== "local_hash" &&
+    (Boolean(activeEmbed.api_key) || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(activeEmbed.base_url));
+  if (needsEmbedBridge && hasEmbedUpstream) {
     process.env.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint ?? config.embedding.bridge_endpoint;
     console.log(
-      `[1/3] 回环桥已启动：Embedding ${bridge.endpoint} -> ${config.embedding.model} (${config.embedding.dimensions} 维)`,
+      `[1/3] 回环桥已启动：Embedding ${bridge.endpoint} -> ${activeEmbed.model_id} (${activeEmbed.protocol}, ${activeEmbed.dimensions} 维)`,
     );
   } else if (needsEmbedBridge) {
+    process.env.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint ?? config.embedding.bridge_endpoint;
     console.warn(
-      `[1/3] 回环桥已启动（仅富文档解析）；未检测到 ${config.embedding.api_key_env}，检索将按纯词法 FTS5 降级运行`,
+      `[1/3] 回环桥已启动（可在 Web 设置 → 模型配置中配置并测试 Embedding，未配置前按词法 FTS5 降级运行）`,
     );
   } else {
     console.log(`[1/3] 回环文档解析桥已启动：${bridge.parse_endpoint}`);
@@ -207,17 +222,24 @@ try {
     cwd,
     env: process.env,
     savalet_logger: savaletLogger,
+    model_registry: modelRegistry,
     ...(configPath ? { config_path: configPath } : {}),
   });
   appServer = started.server;
 
-  const llmConfigured = Boolean(process.env[config.llm.api_key_env] ?? process.env.SAVALET_LLM_API_KEY);
+  const routingSummary = modelRegistry.getRoutingSummary();
   const ownerConfigured = Boolean(readOwnerToken(config, process.env));
   console.log(`[3/3] Web 控制台与 API 网关已启动：${appServer.url}`);
   console.log(`      配置文件：${started.source_path ?? "(默认)"}`);
   console.log(`      日志文件：${started.log_file ?? "(内存模式)"}`);
   console.log(`      运行模式：${config.deployment.mode}（本机回环自动鉴权）`);
-  console.log(`      LLM：${llmConfigured ? `${config.llm.fast_model} / ${config.llm.main_model}` : "未配置 API Key（将降级返回）"}`);
+  console.log(
+    `      LLM：${
+      routingSummary.configured
+        ? `${routingSummary.fast_model} / ${routingSummary.main_model}${routingSummary.smart_routing_enabled ? "（智能路由）" : "（单模型）"}`
+        : "未配置（可在设置 → 模型配置中添加并测试）"
+    }`,
+  );
   console.log(
     `      主人工作台：${
       generatedOwnerToken

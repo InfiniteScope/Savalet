@@ -7,11 +7,17 @@
 
 import { useEffect } from "react";
 import type { FontScale, ThemeMode, UiLanguage } from "../lib/theme.ts";
-import type { AuthMode, AuthSessionState, HealthPayload } from "../lib/types.ts";
+import type {
+  AuthMode,
+  AuthSessionState,
+  HealthPayload,
+  ModelRegistrySnapshot,
+} from "../lib/types.ts";
 import { LogsPanel } from "./LogsPanel.tsx";
+import { ModelConfigPanel } from "./ModelConfigPanel.tsx";
 import { CloseIcon } from "./icons.tsx";
 
-export type SettingsTab = "appearance" | "context" | "logs" | "security";
+export type SettingsTab = "appearance" | "models" | "context" | "logs" | "security";
 
 export interface SettingsModalProps {
   open: boolean;
@@ -28,6 +34,9 @@ export interface SettingsModalProps {
   compactPresets: number[];
   onCompactThresholdChange: (tokens: number) => void;
   health: HealthPayload | null;
+  modelRegistry: ModelRegistrySnapshot | null;
+  onModelRegistryUpdated: (snapshot: ModelRegistrySnapshot) => void;
+  onNotify?: (message: string) => void;
   authMode: AuthMode;
   authSession: AuthSessionState | null;
   canManage: boolean;
@@ -37,7 +46,8 @@ export interface SettingsModalProps {
 
 const TAB_TITLES: Record<SettingsTab, string> = {
   appearance: "外观与语言",
-  context: "上下文与模型",
+  models: "模型配置",
+  context: "上下文与压缩",
   logs: "诊断日志",
   security: "安全与跨端接入",
 };
@@ -61,6 +71,9 @@ export function SettingsModal({
   compactPresets,
   onCompactThresholdChange,
   health,
+  modelRegistry,
+  onModelRegistryUpdated,
+  onNotify,
   authMode,
   authSession,
   canManage,
@@ -98,8 +111,8 @@ export function SettingsModal({
       <div className="v2-modal-card">
         <div className="v2-modal-nav" role="tablist" aria-label="设置分类">
           <div className="v2-modal-nav-title">设置</div>
-          {(["appearance", "context", "logs", "security"] as SettingsTab[]).map((tab) => {
-            if (!canManage && (tab === "logs" || tab === "context")) return null;
+          {(["appearance", "models", "context", "logs", "security"] as SettingsTab[]).map((tab) => {
+            if (!canManage && (tab === "models" || tab === "logs" || tab === "context")) return null;
             return (
               <button
                 key={tab}
@@ -209,6 +222,14 @@ export function SettingsModal({
                   </div>
                 </div>
               </div>
+            ) : null}
+
+            {activeTab === "models" ? (
+              <ModelConfigPanel
+                registry={modelRegistry}
+                onRegistryUpdated={onModelRegistryUpdated}
+                {...(onNotify ? { onNotify } : {})}
+              />
             ) : null}
 
             {activeTab === "context" ? (

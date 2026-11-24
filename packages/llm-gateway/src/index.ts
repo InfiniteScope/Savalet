@@ -1076,3 +1076,19 @@ export function createOpenAiCompatibleGateway(
 ): OpenAiCompatibleGateway {
   return new OpenAiCompatibleGateway(config);
 }
+
+export {
+  AnthropicGateway,
+  GeminiGateway,
+  MultiProviderGateway,
+  createMultiProviderGateway,
+  createSingleTargetGateway,
+  resolveAnthropicMessagesUrl,
+  resolveGeminiGenerateUrl,
+  sanitizeProtocolError,
+  testLlmConnection,
+  type LlmConnectionTestResult,
+  type LlmProtocol,
+  type LlmTargetConfig,
+  type MultiProviderGatewayOptions,
+} from "./multi-protocol.ts";

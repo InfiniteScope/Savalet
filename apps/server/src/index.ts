@@ -131,6 +131,34 @@ export {
 } from "./attachments.ts";
 
 export {
+  ModelRegistryError,
+  createModelRegistryStore,
+  maskSecretKey,
+  resolveGeminiEmbedUrl,
+  runEmbeddingProbe,
+  type ActiveEmbeddingTarget,
+  type DiscoverModelsInput,
+  type DiscoverModelsOutput,
+  type EmbeddingProtocol,
+  type EmbeddingTestInput,
+  type EmbeddingTestOutput,
+  type LlmRoutingConfig,
+  type LlmTestInput,
+  type LlmTestOutput,
+  type ModelCapabilities,
+  type ModelRegistryPublicSnapshot,
+  type ModelRegistryStore,
+  type ModelRegistryStoreOptions,
+  type PatchLlmModelInput,
+  type PublicEmbeddingConfig,
+  type PublicLlmModel,
+  type PublicModelProvider,
+  type SaveEmbeddingInput,
+  type SaveLlmModelInput,
+  type UpdateRoutingInput,
+} from "./model-registry.ts";
+
+export {
   createEmbeddingBridgeServer,
   type EmbedBridgeOptions,
   type EmbedBridgeServer,
@@ -194,10 +222,12 @@ import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
 import { createSavaletLogger, type SavaletLogger } from "./logger.ts";
 import { createIpcClient, type AppServices } from "./runtime.ts";
 import { createSavaletServer, type SavaletServer } from "./server.ts";
+import type { ModelRegistryStore } from "./model-registry.ts";
 
 export interface StartServerOptions extends LoadAppConfigOptions {
   services?: AppServices;
   savalet_logger?: SavaletLogger;
+  model_registry?: ModelRegistryStore;
 }
 
 /** CLI `serve` 与生产入口共用的启动函数。 */
@@ -219,6 +249,10 @@ export async function startServerFromConfig(
     typeof env.SAVALET_TELEMETRY_PATH === "string" && env.SAVALET_TELEMETRY_PATH.trim().length > 0
       ? resolve(cwd, env.SAVALET_TELEMETRY_PATH.trim())
       : join(resolve(cwd, loaded.config.storage.data_dir), "agent-telemetry.jsonl");
+  const modelsPath =
+    typeof env.SAVALET_MODELS_PATH === "string" && env.SAVALET_MODELS_PATH.trim().length > 0
+      ? resolve(cwd, env.SAVALET_MODELS_PATH.trim())
+      : join(resolve(cwd, loaded.config.storage.data_dir), "models.json");
   const savaletLogger =
     options.savalet_logger ??
     createSavaletLogger({
@@ -233,9 +267,11 @@ export async function startServerFromConfig(
     ...(options.env ? { env: options.env } : {}),
     ...(options.cwd ? { cwd: options.cwd } : {}),
     ...(options.services ? { services: options.services } : {}),
+    ...(options.model_registry ? { model_registry: options.model_registry } : {}),
     savalet_logger: savaletLogger,
     sessions_dir: sessionsDir,
     telemetry_path: telemetryPath,
+    models_path: modelsPath,
     config_path: loaded.source_path,
   });
   await server.listen();

@@ -34,7 +34,12 @@ import {
   redactText,
   type AuditTrail,
 } from "@savalet/policy-core";
-import { LlmGatewayError, type LlmGateway } from "@savalet/llm-gateway";
+import {
+  LlmGatewayError,
+  createMultiProviderGateway,
+  createSingleTargetGateway,
+  type LlmGateway,
+} from "@savalet/llm-gateway";
 import { handleRequest, type OrchestratorDeps } from "@savalet/orchestrator";
 import { executeApprovedNoteWrite } from "@savalet/plugin-local-notes";
 import {
@@ -113,6 +118,11 @@ import {
   formatAttachmentsForPrompt,
   type StoredAttachmentWithText,
 } from "./attachments.ts";
+import {
+  ModelRegistryError,
+  createModelRegistryStore,
+  type ModelRegistryStore,
+} from "./model-registry.ts";
 
 /**
  * 统一 HTTP + SSE 网关。
@@ -616,6 +626,12 @@ export interface SavaletServerOptions {
   sessions_dir?: string;
   /** 外部 Agent 调用监测 JSONL 路径；未传入时仅在内存中保存（便于测试隔离）。 */
   telemetry_path?: string;
+  /** 本地模型注册表持久化文件路径（保存多协议提供商与本地密钥）；未传入时仅在内存中保存。 */
+  models_path?: string;
+  /** 可选注入共享模型注册表实例（供本机一体化启动器与 Embedding 桥共享实时配置）。 */
+  model_registry?: ModelRegistryStore;
+  /** 便于测试注入模型探测/调用的 fetch 实现。 */
+  model_fetch_impl?: typeof fetch;
   /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
   folder_picker?: () => Promise<FolderPickResult>;
   /** 结构化日志实例（支持内存查询与按天 JSONL 落盘）。 */
@@ -815,7 +831,23 @@ export async function createSavaletServer(
       now: clock,
     }));
   const activeAudit = options.audit ?? runtime.audit;
-  const llm = options.llm ?? createLlmGateway(config, env);
+  const modelRegistry =
+    options.model_registry ??
+    createModelRegistryStore({
+      config,
+      env,
+      now,
+      ...(options.models_path ? { file_path: options.models_path } : {}),
+      ...(options.model_fetch_impl ? { fetch_impl: options.model_fetch_impl } : {}),
+    });
+  // 当未由单测显式注入 mock llm 时，使用动态 MultiProviderGateway 实时接入本地模型注册表
+  // （支持 OpenAI / Anthropic / Gemini 跨协议双档路由与即时热切换）。
+  const dynamicLlm = createMultiProviderGateway({
+    resolveTarget: (tier) => modelRegistry.resolveLlmTarget(tier),
+  });
+  const llm =
+    options.llm ??
+    (modelRegistry.getRoutingSummary().configured ? dynamicLlm : createLlmGateway(config, env));
   const cwd = options.cwd ?? process.cwd();
   const localConfigPath = localConfigPathFor(options.config_path, cwd);
   const knowledgeOrgPath =
@@ -1034,6 +1066,8 @@ export async function createSavaletServer(
     } catch {
       ipcStatus = { ok: false };
     }
+    const routingSummary = modelRegistry.getRoutingSummary();
+    const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
     sendJson(res, 200, {
       status: ipcStatus.ok ? "ok" : "degraded",
       service: APP_SERVER_NAME,
@@ -1042,14 +1076,16 @@ export async function createSavaletServer(
       deployment_mode: deployment.mode,
       ipc: ipcStatus,
       llm: {
-        configured: Boolean(llm),
-        fast_model: config.llm.fast_model,
-        main_model: config.llm.main_model,
+        configured: Boolean(options.llm) || routingSummary.configured,
+        fast_model: routingSummary.fast_model,
+        main_model: routingSummary.main_model,
+        smart_routing_enabled: routingSummary.smart_routing_enabled,
       },
       embedding: {
-        provider: config.embedding.provider,
-        model: config.embedding.model,
-        dimensions: config.embedding.dimensions,
+        provider: activeEmbed.protocol === "local_hash" ? "local_hash" : config.embedding.provider,
+        protocol: activeEmbed.protocol,
+        model: activeEmbed.model_id,
+        dimensions: activeEmbed.dimensions,
       },
       workspaces_count: config.workspaces.length,
       plugins: runtime.plugin_host.list().map((plugin) => ({
@@ -1102,8 +1138,9 @@ export async function createSavaletServer(
       return;
     }
 
-    // G3: 受控模型白名单覆盖（仅主人可切换 auto / fast / main 或当前配置的精确模型名，访客一律忽略）
+    // G3: 受控模型白名单覆盖（仅主人可切换 auto / fast / main 或本地已验证模型 ID，访客一律忽略）
     let modelOverride: ChatModelOverride = "auto";
+    let pinnedModelId: string | null = null;
     if (body.value.model_override !== undefined && body.value.model_override !== null) {
       if (typeof body.value.model_override !== "string") {
         sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "model_override" });
@@ -1113,11 +1150,24 @@ export async function createSavaletServer(
       if (owner && rawModel.length > 0 && rawModel !== "auto") {
         if (rawModel === "fast" || rawModel === config.llm.fast_model) {
           modelOverride = "fast";
+          if (modelRegistry.resolvePinnedLlmTarget(rawModel)) {
+            pinnedModelId = rawModel;
+          }
         } else if (rawModel === "main" || rawModel === config.llm.main_model) {
           modelOverride = "main";
+          if (modelRegistry.resolvePinnedLlmTarget(rawModel)) {
+            pinnedModelId = rawModel;
+          }
+        } else if (modelRegistry.resolvePinnedLlmTarget(rawModel)) {
+          pinnedModelId = rawModel;
         } else {
           sendFailure(res, 400, "INVALID_MODEL_OVERRIDE", {
-            allowed: ["auto", "fast", "main", config.llm.fast_model, config.llm.main_model],
+            allowed: [
+              "auto",
+              "fast",
+              "main",
+              ...modelRegistry.getVerifiedLlmModels().map((m) => m.id),
+            ],
           });
           return;
         }
@@ -1258,10 +1308,17 @@ export async function createSavaletServer(
     const capturing = new ApprovalCapturingRuntime(runtime.tools);
     const effectiveTools =
       permissionMode === "read_only" ? new ReadOnlyToolRuntime(capturing) : capturing;
-    const effectiveLlm =
-      baseDeps.llm && modelOverride !== "auto"
-        ? createModelOverrideGateway(baseDeps.llm, modelOverride)
-        : baseDeps.llm;
+    const activeBaseLlm =
+      options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : baseDeps.llm);
+    let effectiveLlm: LlmGateway | undefined = activeBaseLlm;
+    if (owner && pinnedModelId && !options.llm) {
+      const pinnedTarget = modelRegistry.resolvePinnedLlmTarget(pinnedModelId);
+      if (pinnedTarget) {
+        effectiveLlm = createSingleTargetGateway(pinnedTarget);
+      }
+    } else if (activeBaseLlm && modelOverride !== "auto") {
+      effectiveLlm = createModelOverrideGateway(activeBaseLlm, modelOverride);
+    }
     const effectiveUserProfile =
       permissionMode === "read_only" && baseDeps.userProfile
         ? {
@@ -3274,6 +3331,283 @@ export async function createSavaletServer(
         return;
       }
       sendJson(res, 200, { deleted: true, attachment_id: attId });
+      return;
+    }
+
+    // 多协议模型配置、连通性验证与智能路由管理（仅主人可用，密钥永不明文返回）
+    if (path === "/api/admin/models") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      sendJson(res, 200, modelRegistry.getSnapshot());
+      return;
+    }
+
+    if (path === "/api/admin/models/llm/test") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const result = await modelRegistry.testLlm({
+          ...(typeof body.value.provider_id === "string" ? { provider_id: body.value.provider_id } : {}),
+          protocol: body.value.protocol as "openai" | "anthropic" | "gemini",
+          base_url: String(body.value.base_url ?? ""),
+          ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
+          model_id: String(body.value.model_id ?? ""),
+        });
+        emitLog(
+          result.ok ? "info" : "warn",
+          "model_llm_tested",
+          result.ok
+            ? `LLM 连通性测试通过：${result.model} (${result.protocol}, ${result.latency_ms}ms)`
+            : `LLM 连通性测试失败：${result.model} (${result.error_message ?? result.error_code ?? "failed"})`,
+          { protocol: result.protocol, model: result.model, ok: result.ok, latency_ms: result.latency_ms },
+        );
+        sendJson(res, 200, result);
+      } catch (err) {
+        if (err instanceof ModelRegistryError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "MODEL_TEST_ERROR");
+        }
+      }
+      return;
+    }
+
+    if (path === "/api/admin/models/llm/discover") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const result = await modelRegistry.discoverModels({
+          ...(typeof body.value.provider_id === "string" ? { provider_id: body.value.provider_id } : {}),
+          protocol: body.value.protocol as "openai" | "anthropic" | "gemini",
+          base_url: String(body.value.base_url ?? ""),
+          ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        if (err instanceof ModelRegistryError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "MODEL_DISCOVER_ERROR");
+        }
+      }
+      return;
+    }
+
+    if (path === "/api/admin/models/llm") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const caps =
+          typeof body.value.capabilities === "object" && body.value.capabilities !== null
+            ? (body.value.capabilities as Record<string, unknown>)
+            : undefined;
+        const saved = await modelRegistry.saveLlmModel({
+          ...(typeof body.value.id === "string" ? { id: body.value.id } : {}),
+          ...(typeof body.value.provider_id === "string" ? { provider_id: body.value.provider_id } : {}),
+          provider_name: String(body.value.provider_name ?? ""),
+          protocol: body.value.protocol as "openai" | "anthropic" | "gemini",
+          base_url: String(body.value.base_url ?? ""),
+          ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
+          model_id: String(body.value.model_id ?? ""),
+          ...(typeof body.value.display_name === "string" ? { display_name: body.value.display_name } : {}),
+          ...(caps
+            ? {
+                capabilities: {
+                  ...(typeof caps.reasoning === "boolean" ? { reasoning: caps.reasoning } : {}),
+                  ...(typeof caps.vision === "boolean" ? { vision: caps.vision } : {}),
+                  ...(typeof caps.tools === "boolean" ? { tools: caps.tools } : {}),
+                },
+              }
+            : {}),
+          ...(typeof body.value.favorite === "boolean" ? { favorite: body.value.favorite } : {}),
+          ...(typeof body.value.test_token === "string" ? { test_token: body.value.test_token } : {}),
+        });
+        emitLog("info", "model_llm_saved", `已验证并保存模型 ${saved.display_name} (${saved.protocol})`, {
+          id: saved.id,
+          provider: saved.provider_name,
+          protocol: saved.protocol,
+          model_id: saved.model_id,
+        });
+        sendJson(res, 201, { model: saved, registry: modelRegistry.getSnapshot() });
+      } catch (err) {
+        if (err instanceof ModelRegistryError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "MODEL_SAVE_ERROR");
+        }
+      }
+      return;
+    }
+
+    const llmModelMatch = /^\/api\/admin\/models\/llm\/([^/]+)$/.exec(path);
+    if (llmModelMatch && llmModelMatch[1]) {
+      let modelIdParam: string;
+      try {
+        modelIdParam = decodeURIComponent(llmModelMatch[1]);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (req.method === "PATCH") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        try {
+          const caps =
+            typeof body.value.capabilities === "object" && body.value.capabilities !== null
+              ? (body.value.capabilities as Record<string, unknown>)
+              : undefined;
+          const updated = modelRegistry.patchLlmModel(modelIdParam, {
+            ...(typeof body.value.display_name === "string"
+              ? { display_name: body.value.display_name }
+              : {}),
+            ...(typeof body.value.favorite === "boolean" ? { favorite: body.value.favorite } : {}),
+            ...(caps
+              ? {
+                  capabilities: {
+                    ...(typeof caps.reasoning === "boolean" ? { reasoning: caps.reasoning } : {}),
+                    ...(typeof caps.vision === "boolean" ? { vision: caps.vision } : {}),
+                    ...(typeof caps.tools === "boolean" ? { tools: caps.tools } : {}),
+                  },
+                }
+              : {}),
+          });
+          sendJson(res, 200, { model: updated, registry: modelRegistry.getSnapshot() });
+        } catch (err) {
+          if (err instanceof ModelRegistryError) {
+            sendFailure(res, err.status, err.code, { detail: err.message });
+          } else {
+            sendFailure(res, 500, "MODEL_UPDATE_ERROR");
+          }
+        }
+        return;
+      }
+      if (req.method === "DELETE") {
+        const deleted = modelRegistry.deleteLlmModel(modelIdParam);
+        if (!deleted) {
+          sendFailure(res, 404, "MODEL_NOT_FOUND");
+          return;
+        }
+        emitLog("info", "model_llm_deleted", `已移除模型 ${modelIdParam}`, { id: modelIdParam });
+        sendJson(res, 200, { deleted: true, id: modelIdParam, registry: modelRegistry.getSnapshot() });
+        return;
+      }
+      return sendMethodNotAllowed(res, "PATCH, DELETE");
+    }
+
+    if (path === "/api/admin/models/routing") {
+      if (req.method !== "PATCH") return sendMethodNotAllowed(res, "PATCH");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const routing = modelRegistry.updateRouting({
+          ...(typeof body.value.smart_routing_enabled === "boolean"
+            ? { smart_routing_enabled: body.value.smart_routing_enabled }
+            : {}),
+          ...(body.value.fast_model_id === null || typeof body.value.fast_model_id === "string"
+            ? { fast_model_id: body.value.fast_model_id }
+            : {}),
+          ...(body.value.main_model_id === null || typeof body.value.main_model_id === "string"
+            ? { main_model_id: body.value.main_model_id }
+            : {}),
+          ...(body.value.default_model_id === null || typeof body.value.default_model_id === "string"
+            ? { default_model_id: body.value.default_model_id }
+            : {}),
+        });
+        sendJson(res, 200, { routing, registry: modelRegistry.getSnapshot() });
+      } catch (err) {
+        if (err instanceof ModelRegistryError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "ROUTING_UPDATE_ERROR");
+        }
+      }
+      return;
+    }
+
+    if (path === "/api/admin/models/embedding/test") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const result = await modelRegistry.testEmbedding({
+          protocol: body.value.protocol as "openai" | "gemini" | "local_hash",
+          ...(typeof body.value.base_url === "string" ? { base_url: body.value.base_url } : {}),
+          ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
+          ...(typeof body.value.model_id === "string" ? { model_id: body.value.model_id } : {}),
+          ...(typeof body.value.dimensions === "number" ? { dimensions: body.value.dimensions } : {}),
+        });
+        emitLog(
+          result.ok ? "info" : "warn",
+          "model_embedding_tested",
+          result.ok
+            ? `Embedding 测试通过：${result.model_id} (${result.dimensions} 维, ${result.latency_ms}ms)`
+            : `Embedding 测试失败：${result.model_id} (${result.error_message ?? result.error_code ?? "failed"})`,
+          { protocol: result.protocol, model_id: result.model_id, dimensions: result.dimensions, ok: result.ok },
+        );
+        sendJson(res, 200, result);
+      } catch (err) {
+        if (err instanceof ModelRegistryError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "EMBEDDING_TEST_ERROR");
+        }
+      }
+      return;
+    }
+
+    if (path === "/api/admin/models/embedding") {
+      if (req.method !== "PUT") return sendMethodNotAllowed(res, "PUT");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const saved = await modelRegistry.saveEmbedding({
+          protocol: body.value.protocol as "openai" | "gemini" | "local_hash",
+          ...(typeof body.value.provider_name === "string"
+            ? { provider_name: body.value.provider_name }
+            : {}),
+          ...(typeof body.value.base_url === "string" ? { base_url: body.value.base_url } : {}),
+          ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
+          ...(typeof body.value.model_id === "string" ? { model_id: body.value.model_id } : {}),
+          ...(typeof body.value.dimensions === "number" ? { dimensions: body.value.dimensions } : {}),
+          ...(typeof body.value.test_token === "string" ? { test_token: body.value.test_token } : {}),
+        });
+        emitLog(
+          "info",
+          "model_embedding_saved",
+          `已验证并应用 Embedding 模型：${saved.model_id} (${saved.protocol}, ${saved.dimensions} 维)`,
+          { protocol: saved.protocol, model_id: saved.model_id, dimensions: saved.dimensions },
+        );
+        sendJson(res, 200, { embedding: saved, registry: modelRegistry.getSnapshot() });
+      } catch (err) {
+        if (err instanceof ModelRegistryError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "EMBEDDING_SAVE_ERROR");
+        }
+      }
       return;
     }
 

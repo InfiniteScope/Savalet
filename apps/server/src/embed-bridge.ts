@@ -4,6 +4,7 @@ import { readEmbedApiKey, type SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
 import { parseDocumentBuffer, parserFingerprint } from "./doc-parser.ts";
 import type { SavaletLogger } from "./logger.ts";
+import { resolveGeminiEmbedUrl, type ActiveEmbeddingTarget } from "./model-registry.ts";
 
 /**
  * 本机回环代理桥（Embedding + 富文档多格式解析）。
@@ -26,6 +27,8 @@ export interface EmbedBridgeOptions {
   timeout_ms?: number;
   fetch_impl?: typeof fetch;
   savalet_logger?: SavaletLogger;
+  /** 可选实时配置解析器（接入 ModelRegistryStore 后无需重启即可热切换 Embedding）。 */
+  resolve_embedding?: () => ActiveEmbeddingTarget;
 }
 
 export interface EmbedBridgeServer {
@@ -89,7 +92,16 @@ export function createEmbeddingBridgeServer(
   const fetchImpl = options.fetch_impl ?? globalThis.fetch;
   const logger = options.savalet_logger;
   const timeoutMs = Math.max(500, options.timeout_ms ?? DEFAULT_TIMEOUT_MS);
-  const upstreamUrl = resolveEmbeddingsUrl(config.embedding.base_url);
+  const resolveTarget = (): ActiveEmbeddingTarget => {
+    if (options.resolve_embedding) return options.resolve_embedding();
+    return {
+      protocol: config.embedding.provider === "local_hash" ? "local_hash" : "openai",
+      base_url: config.embedding.base_url,
+      api_key: readEmbedApiKey(config, env) ?? "",
+      model_id: config.embedding.model,
+      dimensions: config.embedding.dimensions,
+    };
+  };
   const bridgeUrl = new URL(config.embedding.bridge_endpoint);
   const parseUrl = new URL(config.document_parser.bridge_endpoint);
   const defaultPort = Number(bridgeUrl.port || 8789);
@@ -108,13 +120,14 @@ export function createEmbeddingBridgeServer(
 
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/health") {
-      const apiKey = readEmbedApiKey(config, env);
+      const active = resolveTarget();
       sendJson(res, 200, {
         status: "ok",
-        provider: config.embedding.provider,
-        model: config.embedding.model,
-        dimensions: config.embedding.dimensions,
-        has_api_key: Boolean(apiKey),
+        provider: active.protocol === "local_hash" ? "local_hash" : config.embedding.provider,
+        protocol: active.protocol,
+        model: active.model_id,
+        dimensions: active.dimensions,
+        has_api_key: Boolean(active.api_key),
         document_parser: {
           provider: config.document_parser.provider,
           fingerprint: parserFingerprint(config.document_parser),
@@ -210,31 +223,108 @@ export function createEmbeddingBridgeServer(
         sendJson(res, 400, { error: "INVALID_INPUT" });
         return;
       }
-      const apiKey = readEmbedApiKey(config, env);
-      if (!apiKey) {
+      const active = resolveTarget();
+      if (active.protocol === "local_hash") {
+        sendJson(res, 503, { error: "EMBED_LOCAL_HASH_ONLY" });
+        return;
+      }
+      const apiKey = active.api_key;
+      const isLocalLoopbackUpstream = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(
+        active.base_url,
+      );
+      if (!apiKey && !isLocalLoopbackUpstream) {
         sendJson(res, 503, { error: "EMBED_API_KEY_MISSING" });
         return;
       }
       const dimensions =
         typeof body.dimensions === "number" && Number.isFinite(body.dimensions) && body.dimensions > 0
           ? Math.floor(body.dimensions)
-          : config.embedding.dimensions;
+          : active.dimensions;
 
       const requestEmbeddings = async (inputPayload: string | string[]): Promise<number[][]> => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-          const upstream = await fetchImpl(upstreamUrl, {
-            method: "POST",
-            headers: {
+          if (active.protocol === "gemini") {
+            const items = Array.isArray(inputPayload) ? inputPayload : [inputPayload];
+            const cleanModel = active.model_id.trim().replace(/^models\//, "");
+            const headers: Record<string, string> = {
               "Content-Type": "application/json",
               Accept: "application/json",
-              Authorization: `Bearer ${apiKey}`,
-            },
+            };
+            if (apiKey) headers["x-goog-api-key"] = apiKey;
+
+            if (items.length === 1) {
+              const url = resolveGeminiEmbedUrl(active.base_url, cleanModel, false);
+              const payload: Record<string, unknown> = {
+                content: { parts: [{ text: items[0] }] },
+                ...(dimensions > 0 ? { outputDimensionality: dimensions } : {}),
+              };
+              const upstream = await fetchImpl(url, {
+                method: "POST",
+                headers,
+                body: JSON.stringify(payload),
+                signal: controller.signal,
+              });
+              const data = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
+              if (!upstream.ok || !data) {
+                const msg =
+                  data && typeof data.error === "object" && data.error !== null && "message" in data.error
+                    ? sanitizeSecretMessage(String((data.error as Record<string, unknown>).message ?? ""))
+                    : `HTTP ${upstream.status}`;
+                throw new Error(msg);
+              }
+              const values = (data.embedding as Record<string, unknown> | undefined)?.values;
+              if (!Array.isArray(values) || values.length === 0) {
+                throw new Error("INVALID_EMBED_RESPONSE");
+              }
+              return [values as number[]];
+            }
+
+            const batchUrl = resolveGeminiEmbedUrl(active.base_url, cleanModel, true);
+            const upstream = await fetchImpl(batchUrl, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                requests: items.map((text) => ({
+                  model: `models/${cleanModel}`,
+                  content: { parts: [{ text }] },
+                  ...(dimensions > 0 ? { outputDimensionality: dimensions } : {}),
+                })),
+              }),
+              signal: controller.signal,
+            });
+            const data = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
+            if (!upstream.ok || !data) {
+              const msg =
+                data && typeof data.error === "object" && data.error !== null && "message" in data.error
+                  ? sanitizeSecretMessage(String((data.error as Record<string, unknown>).message ?? ""))
+                  : `HTTP ${upstream.status}`;
+              throw new Error(msg);
+            }
+            const embeddings = Array.isArray(data.embeddings) ? data.embeddings : [];
+            const vectors = embeddings
+              .map((row) => ((row as Record<string, unknown> | undefined)?.values as number[] | undefined))
+              .filter((v): v is number[] => Array.isArray(v) && v.length > 0);
+            if (vectors.length !== items.length) {
+              throw new Error("INVALID_EMBED_RESPONSE");
+            }
+            return vectors;
+          }
+
+          const upstreamUrl = resolveEmbeddingsUrl(active.base_url);
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          };
+          if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+          const upstream = await fetchImpl(upstreamUrl, {
+            method: "POST",
+            headers,
             body: JSON.stringify({
-              model: config.embedding.model,
+              model: active.model_id,
               input: inputPayload,
-              dimensions,
+              ...(dimensions > 0 ? { dimensions } : {}),
             }),
             signal: controller.signal,
           });
@@ -294,7 +384,7 @@ export function createEmbeddingBridgeServer(
         const first = vectors[0]!;
         sendJson(res, 200, {
           object: "list",
-          model: config.embedding.model,
+          model: active.model_id,
           dimensions: first.length,
           ...(isSingle ? { embedding: first } : {}),
           data: vectors.map((embedding, index) => ({ index, embedding })),

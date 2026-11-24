@@ -12,10 +12,12 @@ import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
 import type {
   ChatModelOverride,
   ChatPermissionMode,
+  ModelRegistrySnapshot,
   SessionContextStats,
   UploadedAttachment,
 } from "../lib/types.ts";
 import { ArrowUpIcon, ChevronDownIcon, PlusIcon, StopIcon } from "./icons.tsx";
+import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 
 export interface ComposerBarProps {
   input: string;
@@ -28,8 +30,12 @@ export interface ComposerBarProps {
   placeholder: string;
   fastModelName: string;
   mainModelName: string;
+  modelRegistry: ModelRegistrySnapshot | null;
   modelOverride: ChatModelOverride;
   onModelOverrideChange: (mode: ChatModelOverride) => void;
+  onToggleSmartRouting: (enabled: boolean) => void;
+  onToggleModelFavorite: (modelId: string, favorite: boolean) => void;
+  onOpenModelSettings: () => void;
   permissionMode: ChatPermissionMode;
   onPermissionModeChange: (mode: ChatPermissionMode) => void;
   attachments: UploadedAttachment[];
@@ -57,8 +63,12 @@ export function ComposerBar({
   placeholder,
   fastModelName,
   mainModelName,
+  modelRegistry,
   modelOverride,
   onModelOverrideChange,
+  onToggleSmartRouting,
+  onToggleModelFavorite,
+  onOpenModelSettings,
   permissionMode,
   onPermissionModeChange,
   attachments,
@@ -101,12 +111,32 @@ export function ComposerBar({
   const filledArc = (GAUGE_ARC_LEN * pct) / 100;
   const needleDeg = -135 + (270 * pct) / 100;
 
-  const modelLabel =
-    modelOverride === "auto"
-      ? "智能双档路由"
-      : modelOverride === "fast"
-        ? fastModelName
-        : mainModelName;
+  const verifiedModels = (modelRegistry?.llm_models ?? []).filter((m) => m.verified);
+  const routing = modelRegistry?.routing ?? null;
+  const smartRoutingActive =
+    modelOverride === "auto" && (routing ? routing.smart_routing_enabled : true);
+
+  const resolvedModelLabel = (() => {
+    if (smartRoutingActive) return "智能路由";
+    if (modelOverride === "fast") {
+      const m = verifiedModels.find((item) => item.id === routing?.fast_model_id);
+      return m?.display_name ?? fastModelName;
+    }
+    if (modelOverride === "main") {
+      const m = verifiedModels.find((item) => item.id === routing?.main_model_id);
+      return m?.display_name ?? mainModelName;
+    }
+    if (modelOverride === "auto") {
+      const def =
+        verifiedModels.find((item) => item.id === routing?.default_model_id) ??
+        verifiedModels[0];
+      return def?.display_name ?? mainModelName;
+    }
+    const pinned = verifiedModels.find(
+      (item) => item.id === modelOverride || item.model_id === modelOverride,
+    );
+    return pinned?.display_name ?? modelOverride;
+  })();
   const permLabel = permissionMode === "read_only" ? "严格只读" : "受控写入 · 逐次确认";
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -172,65 +202,29 @@ export function ComposerBar({
                     <span>{uploadingAttachment ? "解析中…" : "附件"}</span>
                   </button>
 
-                  {/* Custom Rounded Popover: Model Selection (G3) */}
+                  {/* Chatbox 风格多提供商模型选择器 + 智能路由开关 */}
                   <div className="v2-pop-wrap">
                     <button
                       type="button"
                       className={openMenu === "model" ? "v2-pop-trigger open" : "v2-pop-trigger"}
-                      aria-haspopup="listbox"
+                      aria-haspopup="dialog"
                       aria-expanded={openMenu === "model"}
                       onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
                     >
-                      <span>{modelLabel}</span>
+                      <span>{resolvedModelLabel}</span>
                       <ChevronDownIcon width={13} height={13} />
                     </button>
                     {openMenu === "model" ? (
-                      <div className="v2-pop-menu open" role="listbox" aria-label="选择对话模型">
-                        <button
-                          type="button"
-                          className={modelOverride === "auto" ? "v2-pop-item selected" : "v2-pop-item"}
-                          onClick={() => {
-                            onModelOverrideChange("auto");
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span className="v2-pop-item-info">
-                            <span className="v2-pop-item-title">智能双档路由</span>
-                            <span className="v2-pop-item-desc">
-                              按复杂度自动在 {fastModelName} / {mainModelName} 间调度
-                            </span>
-                          </span>
-                          <span className="v2-pop-check">✓</span>
-                        </button>
-                        <button
-                          type="button"
-                          className={modelOverride === "fast" ? "v2-pop-item selected" : "v2-pop-item"}
-                          onClick={() => {
-                            onModelOverrideChange("fast");
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span className="v2-pop-item-info">
-                            <span className="v2-pop-item-title">{fastModelName}（Fast）</span>
-                            <span className="v2-pop-item-desc">高速轻量档，适合日常检索与快速问答</span>
-                          </span>
-                          <span className="v2-pop-check">✓</span>
-                        </button>
-                        <button
-                          type="button"
-                          className={modelOverride === "main" ? "v2-pop-item selected" : "v2-pop-item"}
-                          onClick={() => {
-                            onModelOverrideChange("main");
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span className="v2-pop-item-info">
-                            <span className="v2-pop-item-title">{mainModelName}（Main）</span>
-                            <span className="v2-pop-item-desc">复杂推理与多文档深度综合档</span>
-                          </span>
-                          <span className="v2-pop-check">✓</span>
-                        </button>
-                      </div>
+                      <ModelPickerPopover
+                        models={modelRegistry?.llm_models ?? []}
+                        routing={routing}
+                        modelOverride={modelOverride}
+                        onSelectModel={(modelId) => onModelOverrideChange(modelId)}
+                        onToggleSmartRouting={(enabled) => onToggleSmartRouting(enabled)}
+                        onToggleFavorite={(modelId, fav) => onToggleModelFavorite(modelId, fav)}
+                        onOpenModelSettings={onOpenModelSettings}
+                        onClose={() => setOpenMenu(null)}
+                      />
                     ) : null}
                   </div>
 

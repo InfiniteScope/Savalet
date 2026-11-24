@@ -30,6 +30,7 @@ import {
   fetchAgentTelemetry,
   fetchHealth,
   fetchKnowledgeOrg,
+  fetchModelRegistry,
   fetchProfile,
   fetchSessionDetail,
   fetchSessions,
@@ -37,6 +38,7 @@ import {
   inspectWorkspace,
   loginWithToken,
   logoutSession,
+  patchLlmModel,
   pickWorkspaceFolder,
   removePartitionRoot,
   reportClientLog,
@@ -46,6 +48,7 @@ import {
   streamChat,
   updateKnowledgeGroup,
   updateKnowledgePartition,
+  updateModelRouting,
   updatePersistedSession,
   updateSessionSettings,
   uploadAttachment,
@@ -76,6 +79,7 @@ import type {
   KnowledgeGroup,
   KnowledgePartitionInfo,
   ManualProfileInput,
+  ModelRegistrySnapshot,
   PendingApproval,
   PersistedSessionMessage,
   ProfileEntry,
@@ -329,8 +333,9 @@ export function App() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const profileRefreshTimerRef = useRef<number | null>(null);
 
-  // ---------- G1/G2/G3/G4 新能力状态 ----------
+  // ---------- G1/G2/G3/G4 与多协议模型注册表状态 ----------
   const [telemetryCount7d, setTelemetryCount7d] = useState<number | null>(null);
+  const [modelRegistry, setModelRegistry] = useState<ModelRegistrySnapshot | null>(null);
   const [modelOverride, setModelOverride] = useState<ChatModelOverride>("auto");
   const [permissionMode, setPermissionMode] = useState<ChatPermissionMode>("controlled_write");
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
@@ -582,11 +587,73 @@ export function App() {
     [isOwner, showToast],
   );
 
+  const loadModelRegistry = useCallback(async () => {
+    if (!isOwner) return;
+    try {
+      const snapshot = await fetchModelRegistry();
+      setModelRegistry(snapshot);
+    } catch {
+      // 模型注册表暂不可用时静默回退到 health 展示。
+    }
+  }, [isOwner]);
+
+  const handleSelectModel = useCallback(
+    (modelId: string) => {
+      setModelOverride(modelId);
+      if (modelRegistry?.routing.smart_routing_enabled) {
+        void updateModelRouting({
+          smart_routing_enabled: false,
+          default_model_id: modelId,
+        })
+          .then((res) => setModelRegistry(res.registry))
+          .catch(() => {});
+      }
+    },
+    [modelRegistry],
+  );
+
+  const handleToggleSmartRouting = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const res = await updateModelRouting({ smart_routing_enabled: enabled });
+        setModelRegistry(res.registry);
+        if (enabled) {
+          setModelOverride("auto");
+          showToast("已开启智能双档路由");
+        } else {
+          const fallback =
+            res.registry.routing.default_model_id ??
+            res.registry.routing.main_model_id ??
+            res.registry.llm_models.find((m) => m.verified)?.id ??
+            "auto";
+          setModelOverride(fallback);
+          showToast("已关闭智能路由，当前固定使用选定模型");
+        }
+      } catch (error) {
+        showToast(describeError(error, "切换智能路由失败"), "error");
+      }
+    },
+    [showToast],
+  );
+
+  const handleToggleModelFavorite = useCallback(
+    async (modelId: string, favorite: boolean) => {
+      try {
+        const res = await patchLlmModel(modelId, { favorite });
+        setModelRegistry(res.registry);
+      } catch (error) {
+        showToast(describeError(error, "更新收藏状态失败"), "error");
+      }
+    },
+    [showToast],
+  );
+
   useEffect(() => {
     if (!ownerView) return;
     void loadKnowledgeOrg();
     void loadProfile();
     void loadTelemetryCount();
+    void loadModelRegistry();
     void loadSessions().then((list) => {
       if (sessionsBootstrappedRef.current || list.length === 0) return;
       sessionsBootstrappedRef.current = true;
@@ -601,6 +668,7 @@ export function App() {
     loadKnowledgeOrg,
     loadProfile,
     loadTelemetryCount,
+    loadModelRegistry,
     loadSessions,
     openSavedSession,
   ]);
@@ -2025,8 +2093,15 @@ export function App() {
                   }
                   fastModelName={fastModelName}
                   mainModelName={mainModelName}
+                  modelRegistry={modelRegistry}
                   modelOverride={modelOverride}
-                  onModelOverrideChange={setModelOverride}
+                  onModelOverrideChange={handleSelectModel}
+                  onToggleSmartRouting={(enabled) => void handleToggleSmartRouting(enabled)}
+                  onToggleModelFavorite={(modelId, fav) => void handleToggleModelFavorite(modelId, fav)}
+                  onOpenModelSettings={() => {
+                    setSettingsTab("models");
+                    setSettingsOpen(true);
+                  }}
                   permissionMode={permissionMode}
                   onPermissionModeChange={setPermissionMode}
                   attachments={attachments}
@@ -2216,6 +2291,12 @@ export function App() {
         compactPresets={thresholdPresets}
         onCompactThresholdChange={(tokens) => void handleChangeCompactThreshold(tokens)}
         health={health}
+        modelRegistry={modelRegistry}
+        onModelRegistryUpdated={(snapshot) => {
+          setModelRegistry(snapshot);
+          void fetchHealth().then(setHealth).catch(() => {});
+        }}
+        onNotify={(msg) => showToast(msg)}
         authMode={authMode}
         authSession={session}
         canManage={ownerView}

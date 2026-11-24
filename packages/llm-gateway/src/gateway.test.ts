@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExecutionBudget } from "@savalet/contracts";
 import {
+  AnthropicGateway,
+  GeminiGateway,
   LlmGatewayError,
   MockLlmGateway,
   UsageMeter,
   assemblePromptMessages,
   assertBudget,
+  createMultiProviderGateway,
   createOpenAiCompatibleGateway,
   estimateTokens,
+  testLlmConnection,
   zeroModelUsage,
   type PromptEnvelope,
 } from "./index.ts";
@@ -436,4 +440,151 @@ test("usage meter aggregates model calls, tokens and highest tier", () => {
   assert.equal(total.output_tokens, 6);
   assert.equal(total.cached_tokens, 1);
   assert.equal(total.latency_ms, 20);
+});
+
+test("Anthropic gateway sends x-api-key, maps tools, and parses SSE thinking/text/tool_use", async () => {
+  const captured: { url?: string; headers?: Record<string, string>; body?: Record<string, unknown> } = {};
+  const sseBody = [
+    'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":42,"cache_read_input_tokens":10}}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"分析问题"}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Claude 回答"}}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"knowledge.search","input":{}}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"acs\\"}"}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":18}}\n\n',
+  ].join("");
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    captured.url = String(input);
+    captured.headers = Object.fromEntries(new Headers(init?.headers).entries());
+    captured.body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(sseBody, {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    });
+  };
+
+  const gw = new AnthropicGateway({
+    protocol: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    apiKey: "sk-ant-test-secret-12345",
+    model: "claude-sonnet-4-5",
+    fetch_impl: fakeFetch,
+  });
+
+  const deltas: Array<{ kind: string; delta: string }> = [];
+  const res = await gw.generate(ENVELOPE, budget({ model_tier: "main" }), {
+    tools: [{ name: "knowledge.search", description: "search", parameters: { type: "object", properties: {} } }],
+    onDelta: (d) => deltas.push(d),
+  });
+
+  assert.equal(captured.url, "https://api.anthropic.com/v1/messages");
+  assert.equal(captured.headers?.["x-api-key"], "sk-ant-test-secret-12345");
+  assert.equal(captured.headers?.["anthropic-version"], "2023-06-01");
+  assert.equal(captured.body?.model, "claude-sonnet-4-5");
+  assert.equal(res.reasoning, "分析问题");
+  assert.equal(res.text, "Claude 回答");
+  assert.deepEqual(res.tool_calls, [{ call_id: "toolu_1", tool_name: "knowledge.search", arguments: { query: "acs" } }]);
+  assert.equal(res.usage.input_tokens, 42);
+  assert.equal(res.usage.output_tokens, 18);
+  assert.equal(res.usage.cached_tokens, 10);
+  assert.equal(deltas.length, 2);
+});
+
+test("Gemini gateway sends x-goog-api-key, parses thought/text/functionCall and SSE", async () => {
+  const captured: { url?: string; headers?: Record<string, string>; body?: Record<string, unknown> } = {};
+  const sseBody = [
+    'data: {"candidates":[{"content":{"parts":[{"text":"先推理","thought":true},{"text":"Gemini 回复"}]}}]}\n\n',
+    'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"catalog.list","args":{"limit":5}}}]}}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":12,"cachedContentTokenCount":4}}\n\n',
+  ].join("");
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    captured.url = String(input);
+    captured.headers = Object.fromEntries(new Headers(init?.headers).entries());
+    captured.body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(sseBody, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  const gw = new GeminiGateway({
+    protocol: "gemini",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    apiKey: "AIzaSyTestSecretKey1234567890",
+    model: "gemini-2.5-pro",
+    fetch_impl: fakeFetch,
+  });
+
+  const deltas: Array<{ kind: string; delta: string }> = [];
+  const res = await gw.generate(ENVELOPE, budget({ model_tier: "main" }), {
+    tools: [{ name: "catalog.list", description: "list", parameters: { type: "object", properties: {} } }],
+    onDelta: (d) => deltas.push(d),
+  });
+
+  assert.equal(
+    captured.url,
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+  );
+  assert.equal(captured.headers?.["x-goog-api-key"], "AIzaSyTestSecretKey1234567890");
+  assert.equal(res.reasoning, "先推理");
+  assert.equal(res.text, "Gemini 回复");
+  assert.equal(res.tool_calls?.[0]?.tool_name, "catalog.list");
+  assert.deepEqual(res.tool_calls?.[0]?.arguments, { limit: 5 });
+  assert.equal(res.usage.input_tokens, 30);
+  assert.equal(res.usage.output_tokens, 12);
+  assert.equal(res.usage.cached_tokens, 4);
+  assert.equal(deltas.length, 2);
+});
+
+test("MultiProviderGateway routes fast and main across different protocols and testLlmConnection redacts secrets", async () => {
+  const urls: string[] = [];
+  const fakeFetch: typeof fetch = async (input) => {
+    const u = String(input);
+    urls.push(u);
+    if (u.includes("/v1/messages")) {
+      return new Response(
+        JSON.stringify({
+          content: [{ type: "text", text: "from-anthropic-main" }],
+          usage: { input_tokens: 12, output_tokens: 4 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: "from-openai-fast" } }],
+        usage: { prompt_tokens: 10, completion_tokens: 3 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  const multi = createMultiProviderGateway({
+    resolveTarget: (tier) =>
+      tier === "main"
+        ? { protocol: "anthropic", baseUrl: "https://api.anthropic.com", apiKey: "sk-ant-12345678", model: "claude-sonnet-4-5", fetch_impl: fakeFetch }
+        : { protocol: "openai", baseUrl: "https://api.deepseek.com", apiKey: "sk-1234567890", model: "deepseek-flash", fetch_impl: fakeFetch },
+  });
+
+  const rFast = await multi.generate(ENVELOPE, budget({ model_tier: "fast" }));
+  const rMain = await multi.generate(ENVELOPE, budget({ model_tier: "main" }));
+  assert.equal(rFast.text, "from-openai-fast");
+  assert.equal(rMain.text, "from-anthropic-main");
+  assert.equal(urls.length, 2);
+  await assert.rejects(() => multi.generate(ENVELOPE, budget({ model_tier: "none" })), { code: "MODEL_TIER_NONE" });
+
+  const failTest = await testLlmConnection({
+    protocol: "gemini",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    apiKey: "AIzaSyLeakedSecretValue999999",
+    model: "gemini-bad",
+    fetch_impl: async () =>
+      new Response(
+        JSON.stringify({ error: { message: "Invalid key AIzaSyLeakedSecretValue999999" } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      ),
+  });
+  assert.equal(failTest.ok, false);
+  assert.ok(!failTest.error_message?.includes("AIzaSyLeakedSecretValue999999"));
+  assert.match(failTest.error_message ?? "", /<redacted-secret>/);
 });

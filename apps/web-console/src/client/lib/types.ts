@@ -372,8 +372,103 @@ export interface SessionCompactPayload {
   session: PersistedSession;
 }
 
-export type ChatModelOverride = "auto" | "fast" | "main";
+export type ChatModelOverride = string;
 export type ChatPermissionMode = "controlled_write" | "read_only";
+
+export type LlmProtocol = "openai" | "anthropic" | "gemini";
+export type EmbeddingProtocol = "openai" | "gemini" | "local_hash";
+
+export interface ModelCapabilities {
+  reasoning: boolean;
+  vision: boolean;
+  tools: boolean;
+}
+
+export interface PublicModelProvider {
+  id: string;
+  name: string;
+  protocol: LlmProtocol;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  source: "env_default" | "user";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicLlmModel {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  protocol: LlmProtocol;
+  base_url: string;
+  model_id: string;
+  display_name: string;
+  capabilities: ModelCapabilities;
+  favorite: boolean;
+  verified: boolean;
+  last_tested_at: string | null;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  source: "env_default" | "user";
+}
+
+export interface LlmRoutingConfig {
+  smart_routing_enabled: boolean;
+  fast_model_id: string | null;
+  main_model_id: string | null;
+  default_model_id: string | null;
+}
+
+export interface PublicEmbeddingConfig {
+  protocol: EmbeddingProtocol;
+  provider_name: string;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  model_id: string;
+  dimensions: number;
+  verified: boolean;
+  last_tested_at: string | null;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  source: "env_default" | "user";
+  updated_at: string;
+}
+
+export interface ModelRegistrySnapshot {
+  providers: PublicModelProvider[];
+  llm_models: PublicLlmModel[];
+  routing: LlmRoutingConfig;
+  embedding: PublicEmbeddingConfig;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  protocol: LlmProtocol;
+  model: string;
+  latency_ms: number;
+  preview?: string;
+  error_code?: string;
+  error_message?: string;
+  test_token?: string;
+}
+
+export interface EmbeddingTestResult {
+  ok: boolean;
+  protocol: EmbeddingProtocol;
+  model_id: string;
+  dimensions: number;
+  latency_ms: number;
+  error_code?: string;
+  error_message?: string;
+  test_token?: string;
+}
+
+export interface DiscoverModelsResult {
+  models: string[];
+  warning?: string;
+}
 
 export interface UploadedAttachment {
   attachment_id: string;
