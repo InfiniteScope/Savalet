@@ -911,8 +911,21 @@ export async function createSavaletServer(
     }
     return { code: "IPC_ERROR", message: fallback };
   }
+  // 供 profile-user / corpus-profile 使用的实时委托网关：用户在 WebUI 动态添加模型后无需重启即可用于画像归纳。
+  const serviceLlm: LlmGateway | undefined =
+    options.llm ??
+    (modelRegistry.getRoutingSummary().configured
+      ? dynamicLlm
+      : {
+          generate(envelope, budget, reqOptions) {
+            if (!modelRegistry.getRoutingSummary().configured) {
+              throw new LlmGatewayError("CONFIG_ERROR", "尚未配置可用模型");
+            }
+            return dynamicLlm.generate(envelope, budget, reqOptions);
+          },
+        });
   const services: AppServices = {
-    ...(await createDefaultAppServices(config, options.ipc, llm, cwd, env)),
+    ...(await createDefaultAppServices(config, options.ipc, serviceLlm, cwd, env)),
     ...(options.services ?? {}),
   };
   const baseDeps = createOrchestratorDeps(config, options.ipc, runtime, services, llm);
@@ -2980,6 +2993,129 @@ export async function createSavaletServer(
         sendJson(res, 200, exported);
       } catch {
         sendFailure(res, 400, "PROFILE_EXPORT_FAILED");
+      }
+      return;
+    }
+
+    if (path === "/api/admin/profile/synthesize") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const service = services.profile_user;
+      if (!service || typeof service.synthesizeFromKnowledge !== "function") {
+        sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
+        return;
+      }
+      const ctx = ownerContext({}, "");
+      const privateWorkspaces = config.workspaces.filter(
+        (ws) =>
+          !ws.visibility.startsWith("blog-public") &&
+          ctx.viewer.visible_scopes.includes(ws.visibility),
+      );
+      if (privateWorkspaces.length === 0) {
+        sendJson(res, 200, { created: [], entries: await service.listEntries(ctx) });
+        return;
+      }
+
+      const sources: Array<{
+        workspace_id: string;
+        workspace_name: string;
+        visibility: string;
+        file_count: number;
+        sample_files: Array<{ rel_path: string; mime: string }>;
+        excerpts: Array<{ rel_path: string; text: string }>;
+      }> = [];
+
+      for (const ws of privateWorkspaces.slice(0, 8)) {
+        try {
+          const catalogRes = await options.ipc.listCatalog({
+            visible_scopes: ctx.viewer.visible_scopes,
+            workspace_id: ws.id,
+            limit: 40,
+            offset: 0,
+          });
+          const indexedItems = catalogRes.items.filter((f) => f.index_state === "indexed");
+          const usable = indexedItems.length > 0 ? indexedItems : catalogRes.items;
+          if (usable.length === 0) continue;
+
+          const excerpts: Array<{ rel_path: string; text: string }> = [];
+          for (const sample of indexedItems.slice(0, 2)) {
+            try {
+              const slice = await options.ipc.readSlice({
+                visible_scopes: ctx.viewer.visible_scopes,
+                doc_id: sample.doc_id,
+                start_line: 1,
+                end_line: 35,
+              });
+              if (slice.text.trim().length > 0) {
+                excerpts.push({ rel_path: sample.rel_path, text: slice.text.slice(0, 500) });
+              }
+            } catch {
+              // 单文档切片失败不阻断其余目录归纳。
+            }
+          }
+
+          sources.push({
+            workspace_id: ws.id,
+            workspace_name: ws.name,
+            visibility: ws.visibility,
+            file_count: catalogRes.total || usable.length,
+            sample_files: usable.slice(0, 25).map((f) => ({
+              rel_path: f.rel_path,
+              mime: f.mime,
+            })),
+            excerpts,
+          });
+        } catch {
+          // 单个工作区编目读取失败时继续处理其余工作区。
+        }
+      }
+
+      activeAudit.record(ctx, "profile.user.write", { action: "synthesize_knowledge" }, decisionOf(true, "ALLOWED"));
+      try {
+        const created = await service.synthesizeFromKnowledge(ctx, sources);
+        const entries = await service.listEntries(ctx);
+        emitLog(
+          "info",
+          "profile_synthesized_from_knowledge",
+          `已从 ${sources.length} 个私有工作区归纳 ${created.length} 条画像草稿`,
+          { workspaces: sources.length, created: created.length },
+        );
+        sendJson(res, 200, { created, entries, scanned_workspaces: sources.length });
+      } catch (err) {
+        emitLog(
+          "warn",
+          "profile_synthesize_failed",
+          `从知识库归纳画像失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+        sendFailure(res, 500, "PROFILE_SYNTHESIZE_FAILED");
+      }
+      return;
+    }
+
+    const profileDeleteMatch = /^\/api\/admin\/profile\/([^/]+)$/.exec(path);
+    if (profileDeleteMatch && profileDeleteMatch[1] && req.method === "DELETE") {
+      const service = services.profile_user;
+      if (!service || typeof service.deleteEntry !== "function") {
+        sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
+        return;
+      }
+      let entryId: string;
+      try {
+        entryId = decodeURIComponent(profileDeleteMatch[1]);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const ctx = ownerContext({}, "");
+      activeAudit.record(ctx, "profile.user.write", { entry_id: entryId, action: "delete" }, decisionOf(true, "ALLOWED"));
+      try {
+        const deleted = await service.deleteEntry(ctx, entryId);
+        if (!deleted) {
+          sendFailure(res, 404, "ENTRY_NOT_FOUND");
+          return;
+        }
+        sendJson(res, 200, { deleted: true, entry_id: entryId });
+      } catch {
+        sendFailure(res, 400, "PROFILE_DELETE_FAILED");
       }
       return;
     }

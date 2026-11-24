@@ -239,3 +239,25 @@ test("loopback bridge serves POST /parse and reports document_parser in /health"
     await bridge.close();
   }
 });
+
+test("xlsx parser samples massive spreadsheets to avoid indexing stalls while keeping headers", async () => {
+  const zip = new JSZip();
+  zip.file("xl/workbook.xml", `<workbook><sheets><sheet name="GDP_Stats" sheetId="1"/></sheets></workbook>`);
+  const rows: string[] = [];
+  for (let i = 1; i <= 500; i += 1) {
+    rows.push(`<row r="${i}"><c r="A${i}"><v>${i}</v></c><c r="B${i}"><v>${i * 100}</v></c></row>`);
+  }
+  zip.file("xl/worksheets/sheet1.xml", `<worksheet><sheetData>${rows.join("")}</sheetData></worksheet>`);
+  const bytes = await zip.generateAsync({ type: "nodebuffer" });
+
+  const result = await parseDocumentBuffer(bytes, {
+    fileName: "yearbook.xlsx",
+    config: DEFAULT_PARSER_CONFIG,
+  });
+  assert.equal(result.parser_used, "jszip-xlsx");
+  assert.ok(result.text.includes("## Sheet: GDP_Stats"));
+  assert.ok(result.text.includes("1 | 100"));
+  assert.ok(result.text.includes("200 | 20000"));
+  assert.ok(!result.text.includes("500 | 50000"));
+  assert.ok(result.warnings.some((w) => w.includes("共约 500 行")));
+});

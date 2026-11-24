@@ -631,6 +631,26 @@ export async function reviewProfile(
   });
 }
 
+export async function synthesizeProfileFromKnowledge(): Promise<{
+  created: ProfileEntry[];
+  entries: ProfileEntry[];
+  scanned_workspaces: number;
+}> {
+  return requestJson<{
+    created: ProfileEntry[];
+    entries: ProfileEntry[];
+    scanned_workspaces: number;
+  }>("/api/admin/profile/synthesize", {
+    method: "POST",
+  });
+}
+
+export async function deleteProfileEntry(entryId: string): Promise<void> {
+  await requestJson<{ deleted: boolean }>(`/api/admin/profile/${encodeURIComponent(entryId)}`, {
+    method: "DELETE",
+  });
+}
+
 export async function exportProfile(
   scope: string,
   includeDrafts: boolean,

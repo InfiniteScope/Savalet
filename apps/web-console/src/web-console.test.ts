@@ -182,9 +182,13 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
 
   const ownerPanels = clientSource("components/OwnerPanels.tsx");
   assert.match(ownerPanels, /局部用户画像/);
+  assert.match(ownerPanels, /从知识库归纳画像/);
   assert.match(ownerPanels, /确认/);
   assert.match(ownerPanels, /驳回/);
-  assert.match(ownerPanels, /含草稿/);
+  assert.match(ownerPanels, /包含待审核草稿/);
+  assert.match(ownerPanels, /预览 Markdown/);
+  assert.match(ownerPanels, /导出为 JSON/);
+  assert.match(ownerPanels, /导出为 Markdown/);
 
   const dialogs = clientSource("components/Dialogs.tsx");
   assert.match(dialogs, /SAVALET_OWNER_TOKEN/);

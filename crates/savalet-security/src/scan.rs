@@ -68,6 +68,12 @@ impl SecurityPolicy {
             if !entry.file_type().is_file() {
                 continue;
             }
+            if let Some(name) = entry.file_name().to_str() {
+                // 跳过 Office 临时锁文件（~$...）与 macOS AppleDouble 元数据（._...），避免无意义占满索引队列。
+                if name.starts_with("~$") || name.starts_with("._") {
+                    continue;
+                }
+            }
 
             let Ok(raw_rel) = entry.path().strip_prefix(&root) else {
                 continue;

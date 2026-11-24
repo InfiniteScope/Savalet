@@ -452,3 +452,96 @@ test("extractImplicitDrafts preserves ws: prefixed workspace_id as ws scope", as
     assert.equal(drafts[0]?.status, "draft");
   });
 });
+
+test("extractImplicitDrafts ignores pure questions and respects empty LLM extraction", async () => {
+  const emptyLlm = new MockLlmGateway({
+    replies: [{ text: JSON.stringify({ entries: [] }) }],
+  });
+  await withService(
+    async (service) => {
+      const drafts = await service.extractImplicitDrafts(
+        ownerCtx(),
+        "以后请优先告诉我：我的笔记里有哪些反复出现的工程偏好？",
+      );
+      // LLM 正常返回空列表时绝不再回退启发式强塞问题。
+      assert.equal(drafts.length, 0);
+    },
+    { llm: emptyLlm },
+  );
+
+  await withService(async (service) => {
+    const q1 = await service.extractImplicitDrafts(
+      ownerCtx(),
+      "我的笔记里有哪些反复出现的工程偏好",
+    );
+    const q2 = await service.extractImplicitDrafts(
+      ownerCtx(),
+      "数学建模中有哪些常用的数据清洗方法，请举例说明",
+    );
+    assert.equal(q1.length, 0);
+    assert.equal(q2.length, 0);
+  });
+});
+
+test("synthesizeFromKnowledge distills drafts from private indexed workspaces and supports deleteEntry", async () => {
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          entries: [
+            {
+              category: "interest",
+              key: "graph_community_search",
+              value: "长期关注图数据挖掘与社区搜索算法（VLDB/KDD/ICDE 顶会论文）及数学建模数据分析。",
+              confidence: 0.85,
+              excerpt: "导师论文与数学建模工作区",
+            },
+          ],
+        }),
+      },
+    ],
+  });
+
+  await withService(
+    async (service) => {
+      const ctx = ownerCtx();
+      const created = await service.synthesizeFromKnowledge!(ctx, [
+        {
+          workspace_id: "ws_savalet",
+          workspace_name: "导师论文",
+          visibility: "ws:savalet",
+          file_count: 10,
+          sample_files: [{ rel_path: "2016---VLDB---ACS.pdf", mime: "application/pdf" }],
+          excerpts: [{ rel_path: "2016---VLDB---ACS.pdf", text: "Attributed Community Search with CL-Tree." }],
+        },
+        {
+          workspace_id: "ws_blog",
+          workspace_name: "公开博客",
+          visibility: "blog-public",
+          file_count: 5,
+          sample_files: [{ rel_path: "post.md", mime: "text/markdown" }],
+          excerpts: [],
+        },
+      ]);
+      assert.equal(created.length, 1);
+      assert.equal(created[0]?.status, "draft");
+      assert.equal(created[0]?.key, "graph_community_search");
+      assert.equal(created[0]?.evidence.source_session_id, "knowledge_synthesis");
+
+      const confirmed = await service.reviewDraft(ctx, created[0]!.entry_id, "active");
+      assert.equal(confirmed.status, "active");
+
+      const exported = await service.exportProfile(ctx, {
+        scope_filter: ["global", "ws:savalet"],
+      });
+      assert.match(exported.markdown_snippet, /### 研究与关注领域/);
+      assert.match(exported.markdown_snippet, /graph_community_search/);
+
+      const deleted = await service.deleteEntry!(ctx, confirmed.entry_id);
+      assert.equal(deleted, true);
+      const after = await service.listEntries(ctx);
+      assert.equal(after.length, 0);
+    },
+    { llm },
+  );
+});

@@ -25,6 +25,7 @@ import {
   deleteKnowledgeGroup,
   deleteKnowledgePartition,
   deletePersistedSession,
+  deleteProfileEntry,
   exportPersistedSession,
   exportProfile,
   fetchAgentTelemetry,
@@ -46,6 +47,7 @@ import {
   scanPartition,
   scanWorkspace,
   streamChat,
+  synthesizeProfileFromKnowledge,
   updateKnowledgeGroup,
   updateKnowledgePartition,
   updateModelRouting,
@@ -354,6 +356,7 @@ export function App() {
   const [catalogRefreshToken, setCatalogRefreshToken] = useState(0);
   const [profileEntries, setProfileEntries] = useState<ProfileEntry[]>([]);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [profileSynthesizing, setProfileSynthesizing] = useState(false);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [exportScope, setExportScope] = useState("");
   const [includeDrafts, setIncludeDrafts] = useState(false);
@@ -672,6 +675,17 @@ export function App() {
     loadSessions,
     openSavedSession,
   ]);
+
+  // 后台存在待索引队列时自动每 5 秒刷新健康进度与知识库统计，归零后自动停止。
+  const indexQueueDepth = health?.ipc?.index_queue_depth ?? 0;
+  useEffect(() => {
+    if (!ownerView || indexQueueDepth <= 0) return;
+    const timer = window.setInterval(() => {
+      void fetchHealth().then(setHealth).catch(() => {});
+      void loadKnowledgeOrg();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [ownerView, indexQueueDepth, loadKnowledgeOrg]);
 
   // 客户端异常自动上报诊断日志
   useEffect(() => {
@@ -1384,16 +1398,70 @@ export function App() {
     [loadProfile, showToast],
   );
 
+  const handleSynthesizeProfile = useCallback(async (): Promise<void> => {
+    setProfileSynthesizing(true);
+    try {
+      const res = await synthesizeProfileFromKnowledge();
+      setProfileEntries(res.entries);
+      if (res.created.length > 0) {
+        showToast(
+          `已从 ${res.scanned_workspaces} 个私有知识库归纳 ${res.created.length} 条画像草稿，请在下方审阅确认。`,
+        );
+      } else {
+        showToast("已扫描当前私有知识库，暂无新增画像草稿。");
+      }
+    } catch (error) {
+      showToast(describeError(error, "从知识库归纳画像失败"), "error");
+    } finally {
+      setProfileSynthesizing(false);
+    }
+  }, [showToast]);
+
+  const handleDeleteProfileEntry = useCallback(
+    async (entryId: string): Promise<void> => {
+      setReviewingId(entryId);
+      try {
+        await deleteProfileEntry(entryId);
+        await loadProfile();
+        showToast("已删除该画像条目。");
+      } catch (error) {
+        showToast(describeError(error, "删除画像条目失败"), "error");
+      } finally {
+        setReviewingId(null);
+      }
+    },
+    [loadProfile, showToast],
+  );
+
   const handleExport = useCallback(
-    async (format: "json" | "markdown"): Promise<void> => {
+    async (format: "json" | "markdown", mode: "preview" | "download" = "preview"): Promise<void> => {
       setExporting(true);
       try {
         const payload = await exportProfile(exportScope, includeDrafts);
-        setExportPreview(
+        const text =
           format === "markdown"
-            ? { format, text: String(payload.markdown_snippet ?? "") }
-            : { format, text: JSON.stringify(payload, null, 2) },
-        );
+            ? String(payload.markdown_snippet ?? "")
+            : JSON.stringify(payload, null, 2);
+        if (mode === "download") {
+          const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+          const ext = format === "markdown" ? "md" : "json";
+          const mime =
+            format === "markdown"
+              ? "text/markdown;charset=utf-8"
+              : "application/json;charset=utf-8";
+          const blob = new Blob([text], { type: mime });
+          const url = URL.createObjectURL(blob);
+          const anchor = document.createElement("a");
+          anchor.href = url;
+          anchor.download = `savalet-user-profile-${stamp}.${ext}`;
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+          URL.revokeObjectURL(url);
+          showToast(`已导出画像文件（savalet-user-profile-${stamp}.${ext}）。`);
+        } else {
+          setExportPreview({ format, text });
+        }
       } catch (error) {
         showToast(describeError(error, "导出画像失败"), "error");
       } finally {
@@ -2148,6 +2216,7 @@ export function App() {
                     entries={profileEntries}
                     workspaces={workspaces}
                     loading={profileLoading}
+                    synthesizing={profileSynthesizing}
                     canManage={ownerView}
                     reviewingId={reviewingId}
                     exportScope={exportScope}
@@ -2155,11 +2224,14 @@ export function App() {
                     exportPreview={exportPreview}
                     exporting={exporting}
                     onRefresh={() => void loadProfile()}
+                    onSynthesizeFromKnowledge={() => void handleSynthesizeProfile()}
                     onReview={(entryId, action) => void handleReview(entryId, action)}
+                    onDeleteEntry={(entryId) => void handleDeleteProfileEntry(entryId)}
                     onAddEntry={handleAddProfile}
                     onExportScopeChange={setExportScope}
                     onIncludeDraftsChange={setIncludeDrafts}
-                    onExport={(format) => void handleExport(format)}
+                    onExport={(format, mode) => void handleExport(format, mode)}
+                    onCloseExportPreview={() => setExportPreview(null)}
                   />
                 </div>
               </div>
@@ -2231,7 +2303,12 @@ export function App() {
                     />
                   ) : null
                 }
-                onRefresh={() => loadKnowledgeOrg()}
+                onRefresh={async () => {
+                  await Promise.all([
+                    loadKnowledgeOrg(),
+                    fetchHealth().then(setHealth).catch(() => {}),
+                  ]);
+                }}
                 onSelectChatPartition={(pid) => {
                   setActivePartitionId(pid);
                   setCenterView("chat");

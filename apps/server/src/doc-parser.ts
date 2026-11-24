@@ -285,6 +285,24 @@ function parseWorkbookSheetNames(xml: string): string[] {
   return names;
 }
 
+const MAX_XLSX_SHEETS = 24;
+const MAX_XLSX_ROWS_PER_SHEET = 200;
+const MAX_XLSX_TOTAL_CHARS = 120_000;
+const MAX_PARSED_DOCUMENT_CHARS = 400_000;
+
+function clampParsedResult(result: DocumentParseResult): DocumentParseResult {
+  if (result.skipped_reason || result.text.length <= MAX_PARSED_DOCUMENT_CHARS) {
+    return result;
+  }
+  const origChars = result.text.length;
+  const note = `[文档正文共 ${origChars.toLocaleString("en-US")} 字符，为防止超大文档阻塞向量索引，已保留前 ${MAX_PARSED_DOCUMENT_CHARS.toLocaleString("en-US")} 字符]`;
+  return {
+    ...result,
+    text: `${result.text.slice(0, MAX_PARSED_DOCUMENT_CHARS)}\n\n${note}`,
+    warnings: [...result.warnings, note].slice(0, 8),
+  };
+}
+
 async function parseXlsx(
   bytes: Buffer,
   maxZipUncompressedBytes: number,
@@ -307,22 +325,43 @@ async function parseXlsx(
   }
 
   const sheetRegex = /^xl\/worksheets\/sheet(\d+)\.xml$/i;
-  const sheetFiles = Object.keys(zip.files)
+  const allSheetFiles = Object.keys(zip.files)
     .filter((name) => sheetRegex.test(name))
     .sort((a, b) => numericOrder(sheetRegex, a, b));
+  const sheetFiles = allSheetFiles.slice(0, MAX_XLSX_SHEETS);
 
   const sections: string[] = [];
+  const warnings: string[] = [];
+  let totalChars = 0;
+
+  if (allSheetFiles.length > MAX_XLSX_SHEETS) {
+    warnings.push(
+      `工作簿共 ${allSheetFiles.length} 个工作表，仅索引前 ${MAX_XLSX_SHEETS} 个以避免索引阻塞`,
+    );
+  }
+
   for (let idx = 0; idx < sheetFiles.length; idx += 1) {
+    if (totalChars >= MAX_XLSX_TOTAL_CHARS) {
+      warnings.push("大型表格已达到字符抽样上限，其余工作表仅保留目录提示");
+      break;
+    }
     const fileName = sheetFiles[idx]!;
     const entry = zip.file(fileName);
     if (!entry) continue;
     const xml = await readZipEntryText(entry, budget, maxZipUncompressedBytes);
     const title = sheetTitles[idx] || `Sheet${idx + 1}`;
     const rowsOut: string[] = [];
+    let totalRowsSeen = 0;
+    let truncatedRows = false;
 
     const rowRegex = /<row\b[^>]*>([\s\S]*?)<\/row>/g;
     let rowMatch: RegExpExecArray | null;
     while ((rowMatch = rowRegex.exec(xml)) !== null) {
+      totalRowsSeen += 1;
+      if (rowsOut.length >= MAX_XLSX_ROWS_PER_SHEET) {
+        truncatedRows = true;
+        continue;
+      }
       const rowXml = rowMatch[1] ?? "";
       const cells: string[] = [];
       const cellRegex = /<c\b([^>]*)>([\s\S]*?)<\/c>/g;
@@ -360,7 +399,19 @@ async function parseXlsx(
     }
 
     if (rowsOut.length > 0) {
-      sections.push(`## Sheet: ${title}\n${rowsOut.join("\n")}`);
+      if (truncatedRows) {
+        const note = `[工作表「${title}」共约 ${totalRowsSeen} 行，为避免海量数值表格阻塞向量索引，已保留表头与前 ${rowsOut.length} 行抽样]`;
+        rowsOut.push(note);
+        warnings.push(note);
+      }
+      const section = `## Sheet: ${title}\n${rowsOut.join("\n")}`;
+      const remaining = MAX_XLSX_TOTAL_CHARS - totalChars;
+      const clipped =
+        section.length > remaining
+          ? `${section.slice(0, Math.max(200, remaining))}\n[工作表内容已按索引上限截断]`
+          : section;
+      sections.push(clipped);
+      totalChars += clipped.length;
     }
   }
 
@@ -369,11 +420,11 @@ async function parseXlsx(
     return {
       text: "",
       parser_used: "jszip-xlsx",
-      warnings: [],
+      warnings,
       skipped_reason: "XLSX 表格中未提取到可读单元格内容",
     };
   }
-  return { text, parser_used: "jszip-xlsx", warnings: [] };
+  return { text, parser_used: "jszip-xlsx", warnings: warnings.slice(0, 8) };
 }
 
 function resolveRelativeZipPath(baseFile: string, href: string): string {
@@ -790,31 +841,31 @@ export async function parseDocumentBuffer(
         skipped_reason: "文件头不是有效的 PDF 结构，已跳过",
       };
     }
-    return parsePdf(bytes, fileName, config, env, fetchImpl);
+    return clampParsedResult(await parsePdf(bytes, fileName, config, env, fetchImpl));
   }
   if (
     ext === "docx" ||
     mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   ) {
-    return parseDocx(bytes, maxZipBytes);
+    return clampParsedResult(await parseDocx(bytes, maxZipBytes));
   }
   if (
     ext === "pptx" ||
     mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
   ) {
-    return parsePptx(bytes, maxZipBytes);
+    return clampParsedResult(await parsePptx(bytes, maxZipBytes));
   }
   if (
     ext === "xlsx" ||
     mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   ) {
-    return parseXlsx(bytes, maxZipBytes);
+    return clampParsedResult(await parseXlsx(bytes, maxZipBytes));
   }
   if (ext === "epub" || mime === "application/epub+zip") {
-    return parseEpub(bytes, maxZipBytes);
+    return clampParsedResult(await parseEpub(bytes, maxZipBytes));
   }
   if (ext === "ipynb" || mime === "application/x-ipynb+json") {
-    return parseIpynb(bytes);
+    return clampParsedResult(parseIpynb(bytes));
   }
   if (ext === "html" || ext === "htm" || mime === "text/html") {
     const decoded = decodeTextBuffer(bytes);
@@ -827,7 +878,7 @@ export async function parseDocumentBuffer(
         skipped_reason: "HTML 页面未提取到正文内容",
       };
     }
-    return { text: md, parser_used: "html-markdown", warnings: [] };
+    return clampParsedResult({ text: md, parser_used: "html-markdown", warnings: [] });
   }
 
   const decoded = decodeTextBuffer(bytes);
@@ -840,5 +891,5 @@ export async function parseDocumentBuffer(
       skipped_reason: "文件内容为空",
     };
   }
-  return { text, parser_used: `text-${decoded.encoding}`, warnings: [] };
+  return clampParsedResult({ text, parser_used: `text-${decoded.encoding}`, warnings: [] });
 }

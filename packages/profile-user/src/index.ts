@@ -29,6 +29,15 @@ export interface UserProfileExportOptions {
   include_drafts?: boolean;
 }
 
+export interface KnowledgeProfileSource {
+  workspace_id: string;
+  workspace_name: string;
+  visibility: string;
+  file_count: number;
+  sample_files: Array<{ rel_path: string; mime: string }>;
+  excerpts: Array<{ rel_path: string; text: string }>;
+}
+
 export interface UserProfileService {
   /**
    * 写入条目：explicit 直接记为 active；inferred 默认记为 draft（D005）。
@@ -42,6 +51,9 @@ export interface UserProfileService {
     entryId: string,
     decision: Exclude<UserProfileStatus, "draft">,
   ): Promise<UserProfileEntry>;
+
+  /** 删除指定条目（允许主人清理历史误判或过期画像；guest 永远禁止）。 */
+  deleteEntry?(ctx: RequestContext, entryId: string): Promise<boolean>;
 
   /** 列出条目（按作用域或状态筛选；guest 永远禁止）。 */
   listEntries(
@@ -59,6 +71,12 @@ export interface UserProfileService {
   extractImplicitDrafts(
     ctx: RequestContext,
     conversationSnippet: string,
+  ): Promise<UserProfileEntry[]>;
+
+  /** 基于已索引私有知识库目录、文件清单与正文摘录归纳用户兴趣、技术栈与工作流草稿。 */
+  synthesizeFromKnowledge?(
+    ctx: RequestContext,
+    sources: readonly KnowledgeProfileSource[],
   ): Promise<UserProfileEntry[]>;
 }
 

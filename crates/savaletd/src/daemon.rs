@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 
 const SYNC_INDEX_THRESHOLD: usize = 25;
@@ -79,7 +79,7 @@ fn index_changed_files(
             }
         }
 
-        let progress_step = if total <= 20 { 1 } else { 50 };
+        let progress_step = if total <= 20 { 1 } else { 20 };
         if log_progress && ((idx + 1) % progress_step == 0 || idx + 1 == total) {
             eprintln!(
                 "savaletd: 后台索引进度 [{}] {}/{}（成功 {}，跳过 {}，失败 {}）",
@@ -102,12 +102,26 @@ struct WorkspaceEntry {
     allow_owner_write: bool,
 }
 
+struct BgScanGuard {
+    active: Arc<Mutex<HashSet<String>>>,
+    workspace_id: String,
+}
+
+impl Drop for BgScanGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.workspace_id);
+        }
+    }
+}
+
 /// 常驻数据面状态。
 pub struct Daemon {
     catalog: Arc<SqliteCatalog>,
     index: Arc<SqliteIndex>,
     policy: Arc<SecurityPolicy>,
     workspaces: RwLock<BTreeMap<String, WorkspaceEntry>>,
+    active_bg_scans: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Daemon {
@@ -201,6 +215,7 @@ impl Daemon {
             index,
             policy,
             workspaces: RwLock::new(workspaces),
+            active_bg_scans: Arc::new(Mutex::new(HashSet::new())),
         };
         daemon.scan_all_on_start();
         Ok(daemon)
@@ -293,10 +308,27 @@ impl Daemon {
                 index_changed_files(&self.catalog, &self.index, &entry.root, sync_batch, false)?;
             }
 
+            let already_running = self
+                .active_bg_scans
+                .lock()
+                .map(|mut set| !set.insert(entry.root.workspace_id.clone()))
+                .unwrap_or(false);
+            if already_running {
+                eprintln!(
+                    "savaletd: 工作区 {} 后台索引正在进行中（待处理 {} 个文件），跳过重复派发",
+                    entry.root.workspace_id,
+                    async_rest.len()
+                );
+                return Ok(outcome.result);
+            }
+
             let bg_catalog = Arc::clone(&self.catalog);
             let bg_index = Arc::clone(&self.index);
+            let bg_active = Arc::clone(&self.active_bg_scans);
             let bg_root = entry.root.clone();
-            let bg_files = async_rest.to_vec();
+            let mut bg_files = async_rest.to_vec();
+            // 优先索引体积较小的笔记/文档，避免单个超大 PDF 或表格阻塞其余数百个文件。
+            bg_files.sort_by_key(|f| f.size_bytes);
             let bg_count = bg_files.len();
             eprintln!(
                 "savaletd: 工作区 {} 发现 {} 个待索引文件（含富文档：{}），已同步处理 {} 个，剩余 {} 个转入后台线程持续索引",
@@ -307,7 +339,12 @@ impl Daemon {
                 bg_count
             );
             let thread_name = format!("savalet-idx-{}", bg_root.workspace_id);
-            let _ = std::thread::Builder::new().name(thread_name).spawn(move || {
+            let ws_id_for_guard = bg_root.workspace_id.clone();
+            let spawn_result = std::thread::Builder::new().name(thread_name).spawn(move || {
+                let _guard = BgScanGuard {
+                    active: bg_active,
+                    workspace_id: ws_id_for_guard,
+                };
                 match index_changed_files(&bg_catalog, &bg_index, &bg_root, &bg_files, true) {
                     Ok((ok, skipped, failed)) => eprintln!(
                         "savaletd: 工作区 {} 后台索引完成：成功 {}，跳过 {}，失败 {}",
@@ -319,6 +356,11 @@ impl Daemon {
                     ),
                 }
             });
+            if spawn_result.is_err() {
+                if let Ok(mut set) = self.active_bg_scans.lock() {
+                    set.remove(&entry.root.workspace_id);
+                }
+            }
         }
 
         Ok(outcome.result)

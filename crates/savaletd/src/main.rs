@@ -126,16 +126,16 @@ fn start_reconciler(daemon: Arc<Daemon>, runtime: &RuntimeConfig) {
         return;
     }
 
-    let workspace_ids = daemon.workspace_ids();
     let interval = Duration::from_secs(runtime.reconcile_interval_secs);
 
     let result = std::thread::Builder::new()
         .name("savalet-reconciler".to_string())
         .spawn(move || loop {
             std::thread::sleep(interval);
+            let workspace_ids = daemon.workspace_ids();
             for workspace_id in &workspace_ids {
-                // 全量对账负责兜住监听漏事件、进程重启与手工改动。
-                if let Err(err) = daemon.scan_workspace(workspace_id, ScanMode::Full) {
+                // 定期增量对账兜住监听漏事件；跳过已标 skipped/indexed 的未变更文件，避免重复派发全量重扫。
+                if let Err(err) = daemon.scan_workspace(workspace_id, ScanMode::Incremental) {
                     eprintln!("savaletd: 定期对账失败 {workspace_id}: {err}");
                 }
             }

@@ -6,7 +6,7 @@
  * 只在 `local` 部署模式且主人已鉴权时出现。
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   AuthMode,
   FolderPickResult,
@@ -14,7 +14,7 @@ import type {
   ProfileEntry,
   WorkspaceInfo,
 } from "../lib/types.ts";
-import { PlusIcon, RefreshIcon } from "./icons.tsx";
+import { ChevronDownIcon, PlusIcon, RefreshIcon, TrashIcon } from "./icons.tsx";
 
 export interface WorkspaceAddInput {
   root_path: string;
@@ -380,17 +380,21 @@ export function WorkspaceSection({
 export interface ProfileSectionProps {
   entries: ProfileEntry[];
   loading: boolean;
+  synthesizing?: boolean;
   canManage: boolean;
   workspaces: WorkspaceInfo[];
   onRefresh: () => void;
+  onSynthesizeFromKnowledge?: () => void;
   onReview: (entryId: string, action: "confirm" | "reject") => void;
+  onDeleteEntry?: (entryId: string) => void;
   reviewingId: string | null;
   onAddEntry: (input: ManualProfileInput) => Promise<void>;
   exportScope: string;
   onExportScopeChange: (scope: string) => void;
   includeDrafts: boolean;
   onIncludeDraftsChange: (include: boolean) => void;
-  onExport: (format: "json" | "markdown") => void;
+  onExport: (format: "json" | "markdown", mode?: "preview" | "download") => void;
+  onCloseExportPreview?: () => void;
   exportPreview: { format: "json" | "markdown"; text: string } | null;
   exporting: boolean;
 }
@@ -418,10 +422,13 @@ function statusClass(status: ProfileEntry["status"]): string {
 export function ProfileSection({
   entries,
   loading,
+  synthesizing = false,
   canManage,
   workspaces,
   onRefresh,
+  onSynthesizeFromKnowledge,
   onReview,
+  onDeleteEntry,
   reviewingId,
   onAddEntry,
   exportScope,
@@ -429,6 +436,7 @@ export function ProfileSection({
   includeDrafts,
   onIncludeDraftsChange,
   onExport,
+  onCloseExportPreview,
   exportPreview,
   exporting,
 }: ProfileSectionProps) {
@@ -441,6 +449,26 @@ export function ProfileSection({
   const [submitting, setSubmitting] = useState(false);
   const [formStatus, setFormStatus] = useState("");
   const [formError, setFormError] = useState("");
+  const [exportMenu, setExportMenu] = useState<null | "preview" | "download">(null);
+  const exportBarRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!exportMenu) return;
+    const onDocClick = (event: MouseEvent) => {
+      if (exportBarRef.current && !exportBarRef.current.contains(event.target as Node)) {
+        setExportMenu(null);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setExportMenu(null);
+    };
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [exportMenu]);
 
   const copyPreview = async (): Promise<void> => {
     if (!exportPreview) return;
@@ -506,13 +534,26 @@ export function ProfileSection({
     <section className="panel-section">
       <div className="panel-head">
         <h3 className="panel-title">局部用户画像</h3>
-        <button type="button" className="ghost-btn" onClick={onRefresh} disabled={!canManage || loading}>
-          <RefreshIcon />
-          {loading ? "读取中…" : "刷新"}
-        </button>
+        <div className="profile-head-actions">
+          {onSynthesizeFromKnowledge ? (
+            <button
+              type="button"
+              className="primary-btn"
+              onClick={onSynthesizeFromKnowledge}
+              disabled={!canManage || synthesizing || loading}
+              title="扫描已索引私有目录与代表文档，自动归纳研究领域、技术栈与工作习惯草稿"
+            >
+              {synthesizing ? "正在分析知识库…" : "从知识库归纳画像"}
+            </button>
+          ) : null}
+          <button type="button" className="ghost-btn" onClick={onRefresh} disabled={!canManage || loading}>
+            <RefreshIcon />
+            {loading ? "读取中…" : "刷新"}
+          </button>
+        </div>
       </div>
       <p className="panel-hint">
-        隐式偏好先进入草稿，人工确认后才成为 active；公开访客永远读不到这里。
+        支持从对话偏好与已索引私有知识库自动归纳用户画像；所有推断条目先进入草稿，经你人工确认后才生效，公开访客永远不可见。
       </p>
       {!canManage ? (
         <p className="muted-small">需要主人身份才能查看、审核或导出画像。</p>
@@ -624,11 +665,25 @@ export function ProfileSection({
                     <span className="profile-key">
                       {entry.category}/{entry.key}
                     </span>
+                    {onDeleteEntry ? (
+                      <button
+                        type="button"
+                        className="v2-icon-btn danger profile-del-btn"
+                        title="删除该画像条目"
+                        aria-label={`删除画像条目 ${entry.key}`}
+                        disabled={reviewingId === entry.entry_id}
+                        onClick={() => onDeleteEntry(entry.entry_id)}
+                      >
+                        <TrashIcon width={14} height={14} />
+                      </button>
+                    ) : null}
                   </div>
                   <p className="profile-value">{entry.value}</p>
                   {entry.evidence?.excerpt ? (
                     <p className="profile-excerpt">
-                      来源会话 {entry.evidence.source_session_id ?? "-"}：{entry.evidence.excerpt}
+                      {entry.evidence.source_session_id === "knowledge_synthesis"
+                        ? `知识库归纳依据：${entry.evidence.excerpt}`
+                        : `来源会话 ${entry.evidence.source_session_id ?? "-"}：${entry.evidence.excerpt}`}
                     </p>
                   ) : null}
                   {entry.status === "draft" ? (
@@ -656,46 +711,151 @@ export function ProfileSection({
             )}
           </div>
 
-          <div className="scan-row">
-            <label className="field-label" htmlFor="export-scope">
-              导出作用域
-            </label>
-          </div>
-          <input
-            id="export-scope"
-            className="text-input"
-            type="text"
-            value={exportScope}
-            placeholder="global, ws:notes（留空使用全部允许范围）"
-            onChange={(event) => onExportScopeChange(event.target.value)}
-          />
-          <div className="scan-row">
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={includeDrafts}
-                onChange={(event) => onIncludeDraftsChange(event.target.checked)}
-              />
-              含草稿
-            </label>
-            <button type="button" className="ghost-btn" onClick={() => onExport("json")} disabled={exporting}>
-              预览 JSON
-            </button>
-            <button type="button" className="ghost-btn" onClick={() => onExport("markdown")} disabled={exporting}>
-              预览 Markdown
-            </button>
-          </div>
-          {exportPreview ? (
-            <>
-              <pre className="export-preview">{exportPreview.text}</pre>
-              <div className="scan-row">
-                <button type="button" className="ghost-btn" onClick={copyPreview}>
-                  {copied ? "已复制" : "复制导出内容"}
-                </button>
-                <span className="muted-small">{exportPreview.format === "json" ? "JSON" : "Markdown"} 预览</span>
+          <div className="profile-export-card" ref={exportBarRef}>
+            <div className="profile-export-head">
+              <div>
+                <div className="profile-export-title">画像预览与导出</div>
+                <div className="profile-export-sub">
+                  选择作用域后，可先在线预览，或直接导出为本地 JSON / Markdown 文件供其他 Agent 使用。
+                </div>
               </div>
-            </>
-          ) : null}
+            </div>
+
+            <div className="profile-export-controls">
+              <label className="profile-export-scope-wrap" htmlFor="export-scope">
+                <span className="field-label">导出作用域</span>
+                <select
+                  id="export-scope"
+                  className="select-input"
+                  value={exportScope}
+                  onChange={(event) => onExportScopeChange(event.target.value)}
+                >
+                  <option value="">全部私有允许范围</option>
+                  {scopeOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="checkbox-row profile-export-drafts">
+                <input
+                  type="checkbox"
+                  checked={includeDrafts}
+                  onChange={(event) => onIncludeDraftsChange(event.target.checked)}
+                />
+                包含待审核草稿
+              </label>
+            </div>
+
+            <div className="profile-export-actions">
+              <div className="v2-pop-wrap">
+                <button
+                  type="button"
+                  className={exportMenu === "preview" ? "ghost-btn profile-split-btn open" : "ghost-btn profile-split-btn"}
+                  aria-haspopup="menu"
+                  aria-expanded={exportMenu === "preview"}
+                  disabled={exporting}
+                  onClick={() => setExportMenu(exportMenu === "preview" ? null : "preview")}
+                >
+                  <span>{exporting ? "生成中…" : "预览"}</span>
+                  <ChevronDownIcon width={13} height={13} />
+                </button>
+                {exportMenu === "preview" ? (
+                  <div className="profile-format-menu" role="menu" aria-label="选择预览格式">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="profile-format-item"
+                      onClick={() => {
+                        setExportMenu(null);
+                        onExport("markdown", "preview");
+                      }}
+                    >
+                      <span className="profile-format-title">预览 Markdown</span>
+                      <span className="profile-format-desc">按分类整理的可读偏好清单</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="profile-format-item"
+                      onClick={() => {
+                        setExportMenu(null);
+                        onExport("json", "preview");
+                      }}
+                    >
+                      <span className="profile-format-title">预览 JSON</span>
+                      <span className="profile-format-desc">含完整结构、置信度与来源元数据</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="v2-pop-wrap">
+                <button
+                  type="button"
+                  className={exportMenu === "download" ? "primary-btn profile-split-btn open" : "primary-btn profile-split-btn"}
+                  aria-haspopup="menu"
+                  aria-expanded={exportMenu === "download"}
+                  disabled={exporting}
+                  onClick={() => setExportMenu(exportMenu === "download" ? null : "download")}
+                >
+                  <span>{exporting ? "导出中…" : "导出"}</span>
+                  <ChevronDownIcon width={13} height={13} />
+                </button>
+                {exportMenu === "download" ? (
+                  <div className="profile-format-menu" role="menu" aria-label="选择导出文件格式">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="profile-format-item"
+                      onClick={() => {
+                        setExportMenu(null);
+                        onExport("markdown", "download");
+                      }}
+                    >
+                      <span className="profile-format-title">导出为 Markdown（.md）</span>
+                      <span className="profile-format-desc">下载 .md 文件，便于粘贴到其他工具</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="profile-format-item"
+                      onClick={() => {
+                        setExportMenu(null);
+                        onExport("json", "download");
+                      }}
+                    >
+                      <span className="profile-format-title">导出为 JSON（.json）</span>
+                      <span className="profile-format-desc">下载结构化 JSON 备份或程序导入</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            {exportPreview ? (
+              <div className="profile-preview-box">
+                <div className="profile-preview-bar">
+                  <span className="muted-small">
+                    {exportPreview.format === "json" ? "JSON 预览" : "Markdown 预览"}
+                  </span>
+                  <div className="profile-preview-bar-actions">
+                    <button type="button" className="ghost-btn" onClick={copyPreview}>
+                      {copied ? "已复制" : "复制内容"}
+                    </button>
+                    {onCloseExportPreview ? (
+                      <button type="button" className="ghost-btn" onClick={onCloseExportPreview}>
+                        收起预览
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+                <pre className="export-preview">{exportPreview.text}</pre>
+              </div>
+            ) : null}
+          </div>
         </>
       )}
     </section>
