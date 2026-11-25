@@ -224,6 +224,11 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(dialogs, /确认让 Savalet 开始阅读此目录/);
   assert.match(dialogs, /作为新的顶级分区根目录/);
   assert.match(dialogs, /添加到已有分区/);
+  assert.match(dialogs, /向量化与 API 额度保护策略/);
+  assert.match(dialogs, /跳过大文档向量化/);
+  assert.match(dialogs, /整个目录仅词法检索/);
+  assert.match(dialogs, /import-cost-warn/);
+  assert.match(dialogs, /import-confirm-ack/);
   assert.match(ownerPanels, /手动新增偏好/);
   assert.match(app, /TraceTimeline/);
   assert.match(app, /KnowledgeOrgPanel/);

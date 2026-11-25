@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type {
+  ImportEmbeddingPolicy,
   KnowledgeGroup,
   KnowledgePartitionInfo,
   PendingApproval,
@@ -173,6 +174,28 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
 
 export type DirectoryImportMode = "new_partition" | "append_root";
 
+function formatBytesLabel(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 1 : 2)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 100_000) {
+    return `${(tokens / 10_000).toFixed(1)} 万`;
+  }
+  if (tokens >= 1_000) {
+    return `${(tokens / 1_000).toFixed(1)}k`;
+  }
+  return String(Math.round(tokens));
+}
+
 export interface DirectoryImportConfirmInput {
   mode: DirectoryImportMode;
   root_path: string;
@@ -180,6 +203,8 @@ export interface DirectoryImportConfirmInput {
   group_id: string | null;
   target_partition_id: string | null;
   allow_owner_write: boolean;
+  embedding_policy: ImportEmbeddingPolicy;
+  confirm_large_file_embedding: boolean;
 }
 
 export interface WorkspaceConfirmDialogProps {
@@ -220,6 +245,8 @@ export function WorkspaceConfirmDialog({
   const [groupId, setGroupId] = useState<string>("");
   const [targetPartitionId, setTargetPartitionId] = useState<string>("");
   const [allowWrite, setAllowWrite] = useState(false);
+  const [embeddingPolicy, setEmbeddingPolicy] = useState<ImportEmbeddingPolicy>("skip_large");
+  const [confirmLargeEmbed, setConfirmLargeEmbed] = useState(false);
   const cardRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -238,6 +265,8 @@ export function WorkspaceConfirmDialog({
         : (writablePartitions[0]?.id ?? "");
     setTargetPartitionId(resolvedTarget);
     setAllowWrite(initialAllowWrite);
+    setEmbeddingPolicy("skip_large");
+    setConfirmLargeEmbed(false);
     if (inline) {
       window.setTimeout(() => {
         cardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -258,10 +287,16 @@ export function WorkspaceConfirmDialog({
 
   const canAppend = writablePartitions.length > 0;
   const targetPartition = writablePartitions.find((p) => p.id === targetPartitionId);
+  const largeFiles = inspection.large_files ?? [];
+  const largeFilesCount = inspection.large_files_count ?? largeFiles.length;
+  const requiresLargeConfirm = inspection.requires_large_file_confirm === true;
+  const thresholdMb = inspection.large_file_threshold_mb ?? 2;
+  const needsExplicitAck = requiresLargeConfirm && embeddingPolicy === "embed_all";
+  const submitBlockedByAck = needsExplicitAck && !confirmLargeEmbed;
 
   const submit = (event: FormEvent): void => {
     event.preventDefault();
-    if (inspection.already_registered || busy) return;
+    if (inspection.already_registered || busy || submitBlockedByAck) return;
     if (mode === "append_root" && !targetPartitionId) return;
     onConfirm({
       mode,
@@ -270,6 +305,8 @@ export function WorkspaceConfirmDialog({
       group_id: mode === "new_partition" && groupId.length > 0 ? groupId : null,
       target_partition_id: mode === "append_root" ? targetPartitionId : null,
       allow_owner_write: allowWrite,
+      embedding_policy: embeddingPolicy,
+      confirm_large_file_embedding: embeddingPolicy === "embed_all" ? confirmLargeEmbed : false,
     });
   };
 
@@ -290,6 +327,20 @@ export function WorkspaceConfirmDialog({
               <dd>
                 {inspection.estimated_files}
                 {inspection.count_capped ? "+" : ""} 个非敏感可读文件
+                {typeof inspection.total_bytes === "number" && inspection.total_bytes > 0
+                  ? ` · 约 ${formatBytesLabel(inspection.total_bytes)}`
+                  : ""}
+              </dd>
+              <dt>向量估算</dt>
+              <dd>
+                {inspection.embedding_mode === "remote" ? (
+                  <>
+                    约 {formatTokenCount(inspection.estimated_embed_tokens ?? 0)} tokens
+                    {inspection.embedding_model ? `（当前模型：${inspection.embedding_model}）` : "（远程 Embedding API）"}
+                  </>
+                ) : (
+                  "本机哈希向量模式（不消耗远程 Embedding API 额度）"
+                )}
               </dd>
               <dt>顶层内容</dt>
               <dd>
@@ -298,12 +349,134 @@ export function WorkspaceConfirmDialog({
                   : "（当前目录下暂无可读文件）"}
               </dd>
             </dl>
+            {requiresLargeConfirm ? (
+              <div className="import-cost-warn" role="alert">
+                <div className="import-cost-warn-head">
+                  <strong>
+                    检测到较大文档 / 高向量消耗风险
+                    {largeFilesCount > 0 ? `（共 ${largeFilesCount} 个大文档）` : ""}
+                  </strong>
+                  <span className="import-cost-warn-tag">额度保护提醒</span>
+                </div>
+                <p className="import-cost-warn-desc">
+                  目录内包含较大文档或密集表格/数据文件，若全量调用远程 Embedding API，容易消耗大量额度并让大文档占满向量库。默认已为您勾选「跳过大文档向量化，保留全文词法检索」；如需对大文档也做向量化，请在下方主动切换并二次确认。
+                </p>
+                {largeFiles.length > 0 ? (
+                  <ul className="import-large-list">
+                    {largeFiles.slice(0, 8).map((item) => (
+                      <li key={item.rel_path} className="import-large-row">
+                        <span className="import-large-path" title={item.rel_path}>
+                          {item.rel_path}
+                        </span>
+                        <span className="import-large-meta">
+                          {formatBytesLabel(item.size_bytes)} · 约 {formatTokenCount(item.estimated_embed_tokens)} tok
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {largeFilesCount > 8 ? (
+                  <p className="import-cost-warn-more">
+                    仅展示体积最大的前 8 个文件，其余 {largeFilesCount - 8} 个大文档同样适用以下策略。
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
             {inspection.will_actions.length > 0 ? (
               <ul className="modal-list">
                 {inspection.will_actions.map((action, index) => (
                   <li key={index}>{action}</li>
                 ))}
               </ul>
+            ) : null}
+
+            <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
+              <legend className="field-label">向量化与 API 额度保护策略</legend>
+              <label
+                className={
+                  embeddingPolicy === "skip_large"
+                    ? "import-mode-card import-mode-card-active"
+                    : "import-mode-card"
+                }
+              >
+                <input
+                  type="radio"
+                  name="import-embedding-policy"
+                  value="skip_large"
+                  checked={embeddingPolicy === "skip_large"}
+                  onChange={() => {
+                    setEmbeddingPolicy("skip_large");
+                    setConfirmLargeEmbed(false);
+                  }}
+                />
+                <span>
+                  <strong>
+                    跳过大文档向量化（推荐 · 省额度）
+                  </strong>
+                  <small>
+                    常规文档启用语义向量 + 词法混合检索；超过 {thresholdMb} MB 的大文档自动仅建全文词法检索（单文件向量上限 48 段），既可检索又不刷爆 API 额度。
+                  </small>
+                </span>
+              </label>
+              <label
+                className={
+                  embeddingPolicy === "lexical_only"
+                    ? "import-mode-card import-mode-card-active"
+                    : "import-mode-card"
+                }
+              >
+                <input
+                  type="radio"
+                  name="import-embedding-policy"
+                  value="lexical_only"
+                  checked={embeddingPolicy === "lexical_only"}
+                  onChange={() => {
+                    setEmbeddingPolicy("lexical_only");
+                    setConfirmLargeEmbed(false);
+                  }}
+                />
+                <span>
+                  <strong>整个目录仅词法检索（零远程 Embedding 消耗）</strong>
+                  <small>
+                    不调用任何远程 Embedding API，仍完整建立 SQLite FTS5 全文倒排索引与原文阅读，适合归档资料、大表格集或海量日志。
+                  </small>
+                </span>
+              </label>
+              <label
+                className={
+                  embeddingPolicy === "embed_all"
+                    ? "import-mode-card import-mode-card-active import-mode-card-warn"
+                    : "import-mode-card"
+                }
+              >
+                <input
+                  type="radio"
+                  name="import-embedding-policy"
+                  value="embed_all"
+                  checked={embeddingPolicy === "embed_all"}
+                  onChange={() => setEmbeddingPolicy("embed_all")}
+                />
+                <span>
+                  <strong>全量开启向量化（包含大文档）</strong>
+                  <small>
+                    对目录内全部文档启用深度向量检索（单文件安全硬顶 200 段）；将消耗较多 Embedding API 额度，仅建议确需语义搜索大文档时启用。
+                  </small>
+                </span>
+              </label>
+            </fieldset>
+
+            {needsExplicitAck ? (
+              <label className="checkbox-row import-confirm-ack">
+                <input
+                  type="checkbox"
+                  checked={confirmLargeEmbed}
+                  disabled={busy || inspection.already_registered}
+                  onChange={(event) => setConfirmLargeEmbed(event.target.checked)}
+                />
+                <span>
+                  我已核对上述大文档清单，知晓全量向量化会消耗较多 Embedding API 额度，确认允许继续执行向量化。
+                </span>
+              </label>
             ) : null}
 
             <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
@@ -446,13 +619,20 @@ export function WorkspaceConfirmDialog({
             <button
               type="submit"
               className="primary-btn"
-              disabled={busy || inspection.already_registered || (mode === "append_root" && !targetPartitionId)}
+              disabled={
+                busy ||
+                inspection.already_registered ||
+                submitBlockedByAck ||
+                (mode === "append_root" && !targetPartitionId)
+              }
             >
               {busy
                 ? "正在扫描入库与编译画像…"
-                : mode === "append_root"
-                  ? "确认追加目录并增量入库"
-                  : "确认建为顶级分区并入库"}
+                : submitBlockedByAck
+                  ? "请先勾选上方大文档额度确认"
+                  : mode === "append_root"
+                    ? "确认追加目录并增量入库"
+                    : "确认建为顶级分区并入库"}
             </button>
           </div>
         </form>

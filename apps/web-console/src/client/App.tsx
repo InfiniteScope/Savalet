@@ -1281,6 +1281,8 @@ export function App() {
             path: confirmInput.root_path,
             name: confirmInput.name,
             allow_owner_write: confirmInput.allow_owner_write,
+            embedding_policy: confirmInput.embedding_policy,
+            confirm_large_file_embedding: confirmInput.confirm_large_file_embedding,
           });
           await loadKnowledgeOrg();
           void fetchHealth().then(setHealth).catch(() => undefined);
@@ -1296,6 +1298,8 @@ export function App() {
             name: confirmInput.name,
             group_id: confirmInput.group_id,
             allow_owner_write: confirmInput.allow_owner_write,
+            embedding_policy: confirmInput.embedding_policy,
+            confirm_large_file_embedding: confirmInput.confirm_large_file_embedding,
           });
           await loadKnowledgeOrg();
           void fetchHealth().then(setHealth).catch(() => undefined);

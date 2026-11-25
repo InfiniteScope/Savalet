@@ -541,22 +541,65 @@ function isPreviewSensitiveFile(name: string): boolean {
   );
 }
 
+const LARGE_FILE_THRESHOLD_BYTES = 2 * 1024 * 1024;
+const DENSE_DATA_LARGE_THRESHOLD_BYTES = 512 * 1024;
+const DENSE_DATA_EXTENSIONS = new Set([".xlsx", ".xls", ".csv", ".tsv", ".json", ".jsonl", ".txt", ".log", ".sql"]);
+const SKIP_BINARY_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
+  ".mp4", ".mov", ".avi", ".mkv", ".mp3", ".wav", ".flac",
+  ".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".dll", ".so", ".dylib", ".bin", ".woff", ".woff2", ".ttf",
+]);
+
+interface LargeFilePreviewItem {
+  rel_path: string;
+  size_bytes: number;
+  ext: string;
+  estimated_embed_tokens: number;
+}
+
+function estimateEmbedTokensForFile(ext: string, sizeBytes: number): number {
+  if (SKIP_BINARY_EXTENSIONS.has(ext)) return 0;
+  // 表格/纯文本文本密度极高，PDF/DOCX 有压缩或图片开销，按保守经验系数估算。
+  if (ext === ".xlsx" || ext === ".xls") {
+    // 结合 doc-parser 的 120k 字符抽样上限估算，仍能清楚提示原始体积与向量成本。
+    return Math.min(80_000, Math.max(500, Math.round(sizeBytes / 45)));
+  }
+  if (ext === ".csv" || ext === ".tsv" || ext === ".json" || ext === ".jsonl" || ext === ".txt" || ext === ".md" || ext === ".log") {
+    return Math.min(200_000, Math.max(100, Math.round(sizeBytes / 3)));
+  }
+  if (ext === ".pdf" || ext === ".docx" || ext === ".pptx" || ext === ".epub") {
+    return Math.min(120_000, Math.max(400, Math.round(sizeBytes / 25)));
+  }
+  return Math.min(100_000, Math.max(80, Math.round(sizeBytes / 4)));
+}
+
 /**
- * 确认前只读预览目录结构：不写入数据库、不触发索引或画像编译。
- * 有界扫描最多 500 个可读文件，供前端确认弹窗展示。
+ * 确认前只读预览目录结构与大文件风险：不写入数据库、不触发索引或画像编译。
+ * 有界扫描最多 2000 个可读文件，统计总体积、大文档清单与预计 Embedding Token 消耗。
  */
 function inspectWorkspaceDirectory(dirPath: string): {
   estimated_files: number;
   count_capped: boolean;
+  total_bytes: number;
+  estimated_embed_tokens: number;
+  large_files: LargeFilePreviewItem[];
+  large_files_count: number;
+  large_file_threshold_mb: number;
+  requires_large_file_confirm: boolean;
   top_entries: string[];
 } {
-  const MAX_FILES = 500;
-  const MAX_DEPTH = 4;
+  const MAX_FILES = 2000;
+  const MAX_DEPTH = 6;
   let estimatedFiles = 0;
   let countCapped = false;
+  let totalBytes = 0;
+  let estimatedEmbedTokens = 0;
+  const allLargeFiles: LargeFilePreviewItem[] = [];
   const topEntries: string[] = [];
 
-  const queue: Array<{ dir: string; depth: number }> = [{ dir: dirPath, depth: 0 }];
+  const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [
+    { dir: dirPath, relPrefix: "", depth: 0 },
+  ];
   while (queue.length > 0 && !countCapped) {
     const current = queue.shift()!;
     let entries;
@@ -573,14 +616,43 @@ function inspectWorkspaceDirectory(dirPath: string): {
           topEntries.push(`${entry.name}/`);
         }
         if (current.depth + 1 < MAX_DEPTH) {
-          queue.push({ dir: join(current.dir, entry.name), depth: current.depth + 1 });
+          const nextPrefix = current.relPrefix ? `${current.relPrefix}/${entry.name}` : entry.name;
+          queue.push({ dir: join(current.dir, entry.name), relPrefix: nextPrefix, depth: current.depth + 1 });
         }
       } else if (entry.isFile()) {
         if (isPreviewSensitiveFile(entry.name)) continue;
+        if (entry.name.startsWith("~$") || entry.name.startsWith("._")) continue;
         if (current.depth === 0 && topEntries.length < 10) {
           topEntries.push(entry.name);
         }
         estimatedFiles += 1;
+        const absFile = join(current.dir, entry.name);
+        let sizeBytes = 0;
+        try {
+          sizeBytes = statSync(absFile).size;
+        } catch {
+          sizeBytes = 0;
+        }
+        totalBytes += sizeBytes;
+        const dotIdx = entry.name.lastIndexOf(".");
+        const ext = dotIdx >= 0 ? entry.name.slice(dotIdx).toLowerCase() : "";
+        const estTokens = estimateEmbedTokensForFile(ext, sizeBytes);
+        estimatedEmbedTokens += estTokens;
+
+        const isIndexableLarge =
+          !SKIP_BINARY_EXTENSIONS.has(ext) &&
+          (sizeBytes >= LARGE_FILE_THRESHOLD_BYTES ||
+            (DENSE_DATA_EXTENSIONS.has(ext) && sizeBytes >= DENSE_DATA_LARGE_THRESHOLD_BYTES));
+        if (isIndexableLarge) {
+          const relPath = current.relPrefix ? `${current.relPrefix}/${entry.name}` : entry.name;
+          allLargeFiles.push({
+            rel_path: relPath,
+            size_bytes: sizeBytes,
+            ext: ext || "(无扩展名)",
+            estimated_embed_tokens: estTokens,
+          });
+        }
+
         if (estimatedFiles >= MAX_FILES) {
           countCapped = true;
           break;
@@ -588,11 +660,59 @@ function inspectWorkspaceDirectory(dirPath: string): {
       }
     }
   }
+  allLargeFiles.sort((a, b) => b.size_bytes - a.size_bytes);
+  const largeFilesCount = allLargeFiles.length;
+  const requiresConfirm = largeFilesCount > 0 || estimatedEmbedTokens >= 80_000;
+
   return {
     estimated_files: estimatedFiles,
     count_capped: countCapped,
+    total_bytes: totalBytes,
+    estimated_embed_tokens: estimatedEmbedTokens,
+    large_files: allLargeFiles.slice(0, 15),
+    large_files_count: largeFilesCount,
+    large_file_threshold_mb: Math.round(LARGE_FILE_THRESHOLD_BYTES / (1024 * 1024)),
+    requires_large_file_confirm: requiresConfirm,
     top_entries: topEntries,
   };
+}
+
+type ImportEmbeddingPolicy = "skip_large" | "lexical_only" | "embed_all";
+
+function resolveImportEmbeddingDepth(
+  body: Record<string, unknown>,
+  dirPath: string,
+):
+  | { ok: true; depth: WorkspaceConfig["default_depth"]; policy: ImportEmbeddingPolicy }
+  | { ok: false; status: number; code: string; detail: Record<string, unknown> } {
+  const rawPolicy = typeof body.embedding_policy === "string" ? body.embedding_policy.trim() : "";
+  const policy: ImportEmbeddingPolicy =
+    rawPolicy === "lexical_only" || rawPolicy === "embed_all" || rawPolicy === "skip_large"
+      ? rawPolicy
+      : "skip_large";
+
+  if (policy === "lexical_only") {
+    return { ok: true, depth: "metadata", policy };
+  }
+  if (policy === "embed_all") {
+    const confirmed = body.confirm_large_file_embedding === true;
+    const preview = inspectWorkspaceDirectory(dirPath);
+    if (preview.requires_large_file_confirm && !confirmed) {
+      return {
+        ok: false,
+        status: 400,
+        code: "LARGE_FILE_CONFIRMATION_REQUIRED",
+        detail: {
+          message: `目录包含 ${preview.large_files_count} 个超大文档（预计约 ${preview.estimated_embed_tokens} Embedding Tokens），开启全量向量化前必须显式确认`,
+          large_files_count: preview.large_files_count,
+          estimated_embed_tokens: preview.estimated_embed_tokens,
+        },
+      };
+    }
+    return { ok: true, depth: "code-aware", policy };
+  }
+  // skip_large（默认保护模式）：小/常规文档正常混合向量检索，超大文档在数据面自动仅建 FTS5 词法索引。
+  return { ok: true, depth: "deep-index", policy };
 }
 
 export type AppRequestHandler = (
@@ -1769,12 +1889,17 @@ export async function createSavaletServer(
         return;
       }
       const allowOwnerWrite = body.value.allow_owner_write === true;
+      const depthPlan = resolveImportEmbeddingDepth(body.value, resolved.path);
+      if (!depthPlan.ok) {
+        sendFailure(res, depthPlan.status, depthPlan.code, depthPlan.detail);
+        return;
+      }
       const workspace: WorkspaceConfig = {
         id: workspaceId,
         name,
         path: resolved.path,
         visibility: requestedVisibility,
-        default_depth: "deep-index",
+        default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
       };
       let scan;
@@ -1783,7 +1908,7 @@ export async function createSavaletServer(
           workspace_id: workspace.id,
           root_path: workspace.path,
           visibility: workspace.visibility,
-          default_depth: "deep-index",
+          default_depth: workspace.default_depth,
           allow_owner_write: workspace.allow_owner_write,
         });
       } catch (error) {
@@ -1857,17 +1982,28 @@ export async function createSavaletServer(
         (workspace) => resolve(workspace.path).toLowerCase() === resolve(resolved.path!).toLowerCase(),
       );
       const preview = inspectWorkspaceDirectory(resolved.path);
+      const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
+      const embeddingMode =
+        activeEmbed.protocol === "local_hash" ? "local_hash" : "remote";
       sendJson(res, 200, {
         path: resolved.path,
         suggested_name: basename(resolved.path) || resolved.path,
         already_registered: alreadyRegistered,
         estimated_files: preview.estimated_files,
         count_capped: preview.count_capped,
+        total_bytes: preview.total_bytes,
+        estimated_embed_tokens: preview.estimated_embed_tokens,
+        large_files: preview.large_files,
+        large_files_count: preview.large_files_count,
+        large_file_threshold_mb: preview.large_file_threshold_mb,
+        requires_large_file_confirm: preview.requires_large_file_confirm,
+        embedding_mode: embeddingMode,
+        embedding_model: activeEmbed.model_id,
         top_entries: preview.top_entries,
         will_actions: [
           "扫描目录内非敏感文本/代码并写入 RAG 知识库索引",
+          "默认对超大文档仅做本地 FTS5 词法索引，避免误耗 Embedding API 额度",
           "分析目录结构并编译目录画像（corpus_profile）",
-          "允许在后续对话中结合该目录沉淀你的局部用户画像",
         ],
       });
       return;
@@ -2212,12 +2348,17 @@ export async function createSavaletServer(
         return;
       }
       const allowOwnerWrite = body.value.allow_owner_write === true;
+      const depthPlan = resolveImportEmbeddingDepth(body.value, resolved.path);
+      if (!depthPlan.ok) {
+        sendFailure(res, depthPlan.status, depthPlan.code, depthPlan.detail);
+        return;
+      }
       const workspace: WorkspaceConfig = {
         id: workspaceId,
         name: partitionName,
         path: resolved.path,
         visibility: scope,
-        default_depth: "deep-index",
+        default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
       };
       let scan;
@@ -2226,7 +2367,7 @@ export async function createSavaletServer(
           workspace_id: workspace.id,
           root_path: workspace.path,
           visibility: workspace.visibility,
-          default_depth: "deep-index",
+          default_depth: workspace.default_depth,
           allow_owner_write: workspace.allow_owner_write,
         });
       } catch (error) {
@@ -2348,6 +2489,11 @@ export async function createSavaletServer(
         suffixIndex += 1;
       }
       const allowOwnerWrite = body.value.allow_owner_write === true;
+      const depthPlan = resolveImportEmbeddingDepth(body.value, resolved.path);
+      if (!depthPlan.ok) {
+        sendFailure(res, depthPlan.status, depthPlan.code, depthPlan.detail);
+        return;
+      }
       // 与分区已有目录共享完全相同的 visibility（partition.scope），
       // 从而让增量扫描、RAG 检索与统一 corpus_profile 自然聚合该分区下全部目录。
       const workspace: WorkspaceConfig = {
@@ -2355,7 +2501,7 @@ export async function createSavaletServer(
         name: rootName,
         path: resolved.path,
         visibility: targetPartition.scope,
-        default_depth: "deep-index",
+        default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
       };
       let scan;
@@ -2364,7 +2510,7 @@ export async function createSavaletServer(
           workspace_id: workspace.id,
           root_path: workspace.path,
           visibility: workspace.visibility,
-          default_depth: "deep-index",
+          default_depth: workspace.default_depth,
           allow_owner_write: workspace.allow_owner_write,
         });
       } catch (error) {

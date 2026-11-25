@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { Answer, ExecutionBudget, SavaletdClient } from "@savalet/contracts";
 import type { LlmGateway } from "@savalet/llm-gateway";
 import { normalizeAppConfig } from "./config.ts";
+import { createEmbeddingBridgeServer } from "./embed-bridge.ts";
 import { createSavaletServer } from "./server.ts";
 import { createAgentTelemetryStore } from "./telemetry.ts";
 
@@ -413,5 +415,220 @@ test("zero-token local deployment enables loopback admin APIs after local-bootst
     assert.equal(logs.status, 200);
   } finally {
     await server.close();
+  }
+});
+
+test("large-file inspection warns before vectorization and enforces server-side confirmation gate", async () => {
+  const workRoot = mkdtempSync(join(tmpdir(), "savalet-large-guard-"));
+  const dirLexical = join(workRoot, "archive-xlsx");
+  const dirSkip = join(workRoot, "mixed-notes");
+  const dirFull = join(workRoot, "confirmed-csv");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(dirLexical, { recursive: true });
+  mkdirSync(dirSkip, { recursive: true });
+  mkdirSync(dirFull, { recursive: true });
+
+  // 2.6 MiB xlsx + tiny markdown
+  writeFileSync(join(dirLexical, "统计年鉴.xlsx"), Buffer.alloc(2_700_000, 0x41));
+  writeFileSync(join(dirLexical, "notes.md"), "# 摘要\n这是一份说明文档。\n");
+  // Normal small directory
+  writeFileSync(join(dirSkip, "readme.md"), "# 常规笔记\n内容简短。\n");
+  // 800 KiB dense CSV (>= 512 KiB tabular threshold)
+  writeFileSync(join(dirFull, "dataset.csv"), "a,b,c\n".repeat(140_000));
+
+  const registeredDepths: Array<{ path: string; depth?: string }> = [];
+  const fakeIpc: SavaletdClient = {
+    ...createFakeIpc(),
+    async registerWorkspace(params) {
+      registeredDepths.push({ path: params.root_path, depth: params.default_depth });
+      return {
+        workspace: {
+          id: params.id,
+          name: params.name,
+          root_path: params.root_path,
+          scope: params.scope,
+          visibility: params.visibility,
+          allow_owner_write: Boolean(params.allow_owner_write),
+          default_depth: params.default_depth ?? "deep-index",
+          file_count: 1,
+          indexed_count: 1,
+        },
+        scan: { scanned_files: 1, indexed_files: 1, skipped_files: 0, failed_files: 0 },
+      };
+    },
+  };
+
+  const dataDir = join(workRoot, "data");
+  const config = normalizeAppConfig(
+    {
+      deployment: { mode: "local" },
+      server: { host: "127.0.0.1", port: 0 },
+      data_dir: dataDir,
+      workspaces: [],
+      plugins: { "blog-public": { enabled: true }, "local-notes": { enabled: false } },
+    },
+    {},
+  );
+
+  const server = await createSavaletServer({
+    config,
+    ipc: fakeIpc,
+    env: {},
+    local_config_path: join(workRoot, "savalet.local.yaml"),
+    knowledge_org_path: join(workRoot, "knowledge-org.json"),
+  });
+  await server.listen(0, "127.0.0.1");
+  try {
+    const boot = await fetch(`${server.url}/api/auth/local-bootstrap`);
+    const cookie = (boot.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    // 1. Inspect directory with oversized xlsx
+    const inspectRes = await fetch(`${server.url}/api/admin/workspaces/inspect`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ path: dirLexical }),
+    });
+    assert.equal(inspectRes.status, 200);
+    const inspected = (await inspectRes.json()) as {
+      requires_large_file_confirm: boolean;
+      large_files_count: number;
+      large_files: Array<{ rel_path: string; size_bytes: number }>;
+      estimated_embed_tokens: number;
+    };
+    assert.equal(inspected.requires_large_file_confirm, true);
+    assert.equal(inspected.large_files_count, 1);
+    assert.equal(inspected.large_files[0]?.rel_path, "统计年鉴.xlsx");
+    assert.ok(inspected.estimated_embed_tokens > 0);
+
+    // 2. embed_all without explicit confirm_large_file_embedding must be rejected (400)
+    const blockedRes = await fetch(`${server.url}/api/admin/partitions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        path: dirLexical,
+        name: "年鉴未确认",
+        embedding_policy: "embed_all",
+        confirm_large_file_embedding: false,
+      }),
+    });
+    assert.equal(blockedRes.status, 400);
+    const blockedBody = (await blockedRes.json()) as { error: string };
+    assert.equal(blockedBody.error, "LARGE_FILE_CONFIRMATION_REQUIRED");
+
+    // 3. lexical_only succeeds with default_depth="metadata" ($0 Embedding)
+    const lexRes = await fetch(`${server.url}/api/admin/partitions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        path: dirLexical,
+        name: "年鉴仅词法",
+        embedding_policy: "lexical_only",
+      }),
+    });
+    assert.equal(lexRes.status, 200);
+    assert.equal(registeredDepths.at(-1)?.depth, "metadata");
+
+    // 4. Default skip_large succeeds with default_depth="deep-index"
+    const skipRes = await fetch(`${server.url}/api/admin/partitions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ path: dirSkip, name: "常规目录" }),
+    });
+    assert.equal(skipRes.status, 200);
+    assert.equal(registeredDepths.at(-1)?.depth, "deep-index");
+
+    // 5. embed_all WITH confirm_large_file_embedding=true succeeds with default_depth="code-aware"
+    const fullRes = await fetch(`${server.url}/api/admin/partitions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        path: dirFull,
+        name: "确认全量表",
+        embedding_policy: "embed_all",
+        confirm_large_file_embedding: true,
+      }),
+    });
+    assert.equal(fullRes.status, 200);
+    assert.equal(registeredDepths.at(-1)?.depth, "code-aware");
+  } finally {
+    await server.close();
+    rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("embed-bridge trips quota circuit breaker on HTTP 402 and resets automatically on key change", async () => {
+  let upstreamCalls = 0;
+  let activeKey = "sk-empty";
+
+  const upstream = createServer((req, res) => {
+    upstreamCalls += 1;
+    const auth = req.headers.authorization ?? "";
+    if (auth.includes("sk-empty")) {
+      res.writeHead(402, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Insufficient Balance" } }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [{ index: 0, embedding: [0.1, 0.2, 0.3, 0.4] }],
+      }),
+    );
+  });
+
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", () => resolve()));
+  const upstreamAddr = upstream.address();
+  const upstreamPort = typeof upstreamAddr === "object" && upstreamAddr ? upstreamAddr.port : 0;
+
+  const bridge = createEmbeddingBridgeServer({
+    config: normalizeAppConfig({}, {}),
+    timeout_ms: 5_000,
+    resolve_embedding: () => ({
+      protocol: "openai",
+      base_url: `http://127.0.0.1:${upstreamPort}/v1`,
+      model_id: "test-embed-v1",
+      api_key: activeKey,
+      dimensions: 4,
+    }),
+  });
+  await bridge.listen(0, "127.0.0.1");
+  const endpoint = bridge.endpoint!;
+
+  try {
+    // Call 1: hits upstream -> gets 402 -> trips circuit breaker
+    const res1 = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: ["hello world"] }),
+    });
+    assert.equal(res1.status, 402);
+    const body1 = (await res1.json()) as { error: string };
+    assert.equal(body1.error, "EMBED_QUOTA_EXHAUSTED");
+    assert.equal(upstreamCalls, 1);
+
+    // Call 2: short-circuits locally without hitting upstream
+    const res2 = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: ["second chunk should not hit API"] }),
+    });
+    assert.equal(res2.status, 402);
+    assert.equal(upstreamCalls, 1, "熔断期间不应重复请求上游欠费 API");
+
+    // Call 3: user swaps API key -> circuit breaker resets automatically and succeeds
+    activeKey = "sk-topped-up";
+    const res3 = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: ["recharged"] }),
+    });
+    assert.equal(res3.status, 200);
+    const body3 = (await res3.json()) as { data?: Array<{ embedding?: number[] }>; embeddings?: number[][] };
+    const vec = body3.embeddings?.[0] ?? body3.data?.[0]?.embedding;
+    assert.deepEqual(vec, [0.1, 0.2, 0.3, 0.4]);
+    assert.equal(upstreamCalls, 2);
+  } finally {
+    await bridge.close();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
   }
 });

@@ -212,6 +212,15 @@ export interface ProfileExportPayload {
   [key: string]: unknown;
 }
 
+export type ImportEmbeddingPolicy = "skip_large" | "lexical_only" | "embed_all";
+
+export interface LargeFilePreviewItem {
+  rel_path: string;
+  size_bytes: number;
+  ext: string;
+  estimated_embed_tokens: number;
+}
+
 export interface WorkspaceInspectPayload {
   path: string;
   suggested_name: string;
@@ -220,6 +229,14 @@ export interface WorkspaceInspectPayload {
   count_capped: boolean;
   top_entries: string[];
   will_actions: string[];
+  total_bytes?: number;
+  estimated_embed_tokens?: number;
+  large_files?: LargeFilePreviewItem[];
+  large_files_count?: number;
+  large_file_threshold_mb?: number;
+  requires_large_file_confirm?: boolean;
+  embedding_mode?: "remote" | "local_hash";
+  embedding_model?: string;
 }
 
 export interface KnowledgeGroup {

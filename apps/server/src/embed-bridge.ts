@@ -111,6 +111,13 @@ export function createEmbeddingBridgeServer(
 
   let currentEndpoint: string | null = null;
   let currentParseEndpoint: string | null = null;
+  let quotaTrippedUntil = 0;
+  let quotaTrippedFingerprint = "";
+
+  const isQuotaError = (status: number, message: string): boolean =>
+    status === 402 ||
+    status === 429 ||
+    /(insufficient|quota|balance|credit|billing|欠费|余额|额度|rate.?limit)/i.test(message);
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!isDirectLoopback(req)) {
@@ -228,6 +235,18 @@ export function createEmbeddingBridgeServer(
         sendJson(res, 503, { error: "EMBED_LOCAL_HASH_ONLY" });
         return;
       }
+      const activeFingerprint = `${active.protocol}|${active.base_url}|${active.model_id}|${active.api_key.slice(-6)}`;
+      if (activeFingerprint !== quotaTrippedFingerprint) {
+        quotaTrippedUntil = 0;
+        quotaTrippedFingerprint = "";
+      }
+      if (quotaTrippedUntil > Date.now()) {
+        sendJson(res, 402, {
+          error: "EMBED_QUOTA_EXHAUSTED",
+          detail: "Embedding API 余额不足或触发限流，已临时熔断并自动降级为本地 FTS5 词法索引（更换密钥后自动恢复）",
+        });
+        return;
+      }
       const apiKey = active.api_key;
       const isLocalLoopbackUpstream = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(
         active.base_url,
@@ -330,11 +349,11 @@ export function createEmbeddingBridgeServer(
           });
           const data = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
           if (!upstream.ok || !data) {
-            const msg =
+            const rawMsg =
               data && typeof data.error === "object" && data.error !== null && "message" in data.error
                 ? sanitizeSecretMessage(String((data.error as Record<string, unknown>).message ?? ""))
-                : `HTTP ${upstream.status}`;
-            throw new Error(msg);
+                : "";
+            throw new Error(rawMsg ? `HTTP ${upstream.status}: ${rawMsg}` : `HTTP ${upstream.status}`);
           }
           const rows = Array.isArray(data.data) ? data.data : [];
           const sorted = [...rows]
@@ -365,7 +384,12 @@ export function createEmbeddingBridgeServer(
         } else {
           try {
             vectors = await requestEmbeddings(batchInputs!);
-          } catch {
+          } catch (batchErr) {
+            const batchMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+            const batchStatusMatch = /HTTP\s+(402|429)\b/.exec(batchMsg);
+            if (isQuotaError(batchStatusMatch ? Number(batchStatusMatch[1]) : 0, batchMsg)) {
+              throw batchErr;
+            }
             // 若部分第三方接口暂不支持数组批量 input，按 4 路并发平滑回退单条调用。
             vectors = new Array<number[]>(batchInputs!.length);
             let cursor = 0;
@@ -391,6 +415,22 @@ export function createEmbeddingBridgeServer(
         });
       } catch (error) {
         const detail = error instanceof Error ? sanitizeSecretMessage(error.message) : "NETWORK_ERROR";
+        const quotaHit = isQuotaError(
+          /HTTP\s+(402|429)\b/.test(detail) ? Number(/HTTP\s+(402|429)\b/.exec(detail)![1]) : 0,
+          detail,
+        );
+        if (quotaHit) {
+          quotaTrippedUntil = Date.now() + 5 * 60_000;
+          quotaTrippedFingerprint = activeFingerprint;
+          logger?.error(
+            "embed-bridge",
+            "embed_quota_exhausted",
+            `Embedding API 余额不足或触发限流（${detail}），已自动熔断 5 分钟并降级为本地 FTS5 词法检索`,
+            { model: active.model_id, protocol: active.protocol },
+          );
+          sendJson(res, 402, { error: "EMBED_QUOTA_EXHAUSTED", detail });
+          return;
+        }
         const errCode = detail === "INVALID_EMBED_RESPONSE" ? "INVALID_EMBED_RESPONSE" : "UPSTREAM_EMBED_FAILED";
         sendJson(res, 502, { error: errCode, detail });
       }

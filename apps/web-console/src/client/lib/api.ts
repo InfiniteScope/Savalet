@@ -237,12 +237,22 @@ function normalizeWorkspace(value: unknown): WorkspaceInfo | null {
   };
 }
 
-/** 确认前只读检查本机目录：返回文件概览但不入库、不建索引。 */
+/** 确认前只读检查本机目录：返回文件概览、大文档预警与向量估算，但不入库、不建索引。 */
 export async function inspectWorkspace(path: string): Promise<WorkspaceInspectPayload> {
   const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces/inspect", {
     method: "POST",
     body: JSON.stringify({ path }),
   });
+  const rawLargeFiles = Array.isArray(payload.large_files) ? payload.large_files : [];
+  const largeFiles = rawLargeFiles
+    .map((item) => asRecord(item))
+    .filter((item): item is Record<string, unknown> => item !== null && typeof item.rel_path === "string")
+    .map((item) => ({
+      rel_path: textOf(item.rel_path),
+      size_bytes: numberOf(item.size_bytes) ?? 0,
+      ext: textOf(item.ext),
+      estimated_embed_tokens: numberOf(item.estimated_embed_tokens) ?? 0,
+    }));
   return {
     path: textOf(payload.path) || path,
     suggested_name: textOf(payload.suggested_name) || path,
@@ -255,6 +265,14 @@ export async function inspectWorkspace(path: string): Promise<WorkspaceInspectPa
     will_actions: Array.isArray(payload.will_actions)
       ? payload.will_actions.filter((item): item is string => typeof item === "string")
       : [],
+    total_bytes: numberOf(payload.total_bytes) ?? 0,
+    estimated_embed_tokens: numberOf(payload.estimated_embed_tokens) ?? 0,
+    large_files: largeFiles,
+    large_files_count: numberOf(payload.large_files_count) ?? largeFiles.length,
+    large_file_threshold_mb: numberOf(payload.large_file_threshold_mb) ?? 2,
+    requires_large_file_confirm: payload.requires_large_file_confirm === true,
+    embedding_mode: payload.embedding_mode === "remote" ? "remote" : "local_hash",
+    embedding_model: textOf(payload.embedding_model),
   };
 }
 
@@ -347,6 +365,8 @@ export interface CreatePartitionRequest {
   description?: string;
   group_id?: string | null;
   allow_owner_write?: boolean;
+  embedding_policy?: "skip_large" | "lexical_only" | "embed_all";
+  confirm_large_file_embedding?: boolean;
 }
 
 export interface PartitionMutationResult {
@@ -395,7 +415,13 @@ export async function deleteKnowledgePartition(partitionId: string): Promise<voi
 
 export async function addPartitionRoot(
   partitionId: string,
-  input: { path: string; name?: string; allow_owner_write?: boolean },
+  input: {
+    path: string;
+    name?: string;
+    allow_owner_write?: boolean;
+    embedding_policy?: "skip_large" | "lexical_only" | "embed_all";
+    confirm_large_file_embedding?: boolean;
+  },
 ): Promise<PartitionMutationResult & { root: PartitionRootInfo }> {
   const payload = await requestJson<Record<string, unknown>>(
     `/api/admin/partitions/${encodeURIComponent(partitionId)}/roots`,

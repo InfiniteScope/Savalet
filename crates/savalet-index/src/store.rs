@@ -11,11 +11,64 @@ use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 use savalet_catalog::{classify_mime, is_rich_document_mime, now_iso, SqliteCatalog};
 use savalet_protocol::{
-    Evidence, EvidenceLocator, FileRecord, IndexSliceResult, IndexState, PathOperation, SearchMode,
+    Evidence, EvidenceLocator, FileRecord, IndexSliceResult, IndexState, PathOperation,
+    ProcessingDepth, SearchMode,
 };
 use savalet_security::{path_is_still_canonical, resolve_path, WorkspaceRoot};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// 单个文件默认远程向量化体积上限（2 MiB）；超过此阈值在默认 `deep-index` 下自动仅做 FTS5 词法索引，
+/// 防止超大文档或报表瞬间消耗完用户的 Embedding API 额度（可通过 `SAVALET_MAX_EMBED_FILE_BYTES` 调整）。
+pub const DEFAULT_MAX_EMBED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// 单个文件在默认 `deep-index` 模式下最多向量化的分块数（约 48k 字符）；其余分块仍完整保留在 FTS5 词法索引中。
+pub const DEFAULT_MAX_EMBED_CHUNKS_PER_FILE: usize = 48;
+/// 用户明确二次确认全量向量化（`code-aware`）时的单文件安全上限，避免异常超大文件无限扣费。
+pub const HARD_MAX_EMBED_CHUNKS_PER_FILE: usize = 200;
+
+fn max_embed_file_bytes() -> u64 {
+    std::env::var("SAVALET_MAX_EMBED_FILE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 64 * 1024)
+        .unwrap_or(DEFAULT_MAX_EMBED_FILE_BYTES)
+}
+
+fn max_embed_chunks_for_depth(depth: ProcessingDepth, file_size_bytes: u64) -> usize {
+    match depth {
+        // Metadata / CatalogOnly / ManifestOnly：严格只建 FTS5 词法索引，零远程 Embedding 消耗。
+        ProcessingDepth::Metadata
+        | ProcessingDepth::CatalogOnly
+        | ProcessingDepth::ManifestOnly => 0,
+        // CodeAware：用户已在导入确认时显式确认允许对大文档执行向量化，仍保留硬性单文件上限。
+        ProcessingDepth::CodeAware => HARD_MAX_EMBED_CHUNKS_PER_FILE,
+        // DeepIndex（默认保护档）：超大文档（> 2 MiB）自动跳过向量化仅建词法索引，普通文档限 48 块。
+        ProcessingDepth::DeepIndex => {
+            if file_size_bytes > max_embed_file_bytes() {
+                return 0;
+            }
+            std::env::var("SAVALET_MAX_EMBED_CHUNKS_PER_FILE")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|v| *v > 0 && *v <= HARD_MAX_EMBED_CHUNKS_PER_FILE)
+                .unwrap_or(DEFAULT_MAX_EMBED_CHUNKS_PER_FILE)
+        }
+    }
+}
+
+fn is_fatal_embed_error(err: &IndexError) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("402")
+        || msg.contains("429")
+        || msg.contains("quota")
+        || msg.contains("balance")
+        || msg.contains("insufficient")
+        || msg.contains("embed_quota_exhausted")
+        || msg.contains("embed_api_key_missing")
+        || msg.contains("embed_local_hash_only")
+        || msg.contains("欠费")
+        || msg.contains("余额")
+}
 
 /// 检索候选的中间结构。
 #[derive(Debug, Clone)]
@@ -188,28 +241,68 @@ impl SqliteIndex {
         }
         let title = extract_title(&text, file_stem(&file.rel_path));
 
-        // 向量化属于耗时/网络操作，必须在获取 SQLite 连接锁之前批量完成，
-        // 防止索引大 PDF 时长时间占锁阻塞 catalog.list / index.search / system.health。
+        // 向量化属于耗时/计费网络操作，必须在获取 SQLite 连接锁之前批量完成，
+        // 同时按处理深度与单文件体积/分块上限进行额度保护，并遇到欠费/限流立即熔断降级至 FTS5。
+        let embed_budget = max_embed_chunks_for_depth(file.processing_depth, file.size_bytes);
         let chunk_vectors: Vec<Option<Vec<f32>>> = if let Some(embedder) = &self.embedder {
-            const EMBED_BATCH_SIZE: usize = 16;
-            let mut vectors = Vec::with_capacity(chunks.len());
-            for group in chunks.chunks(EMBED_BATCH_SIZE) {
-                let batch_texts: Vec<&str> = group.iter().map(|c| c.text.as_str()).collect();
-                match embedder.embed_batch(&batch_texts) {
-                    Ok(batch_vecs) if batch_vecs.len() == group.len() => {
-                        for vec in batch_vecs {
-                            vectors.push(Some(vec));
-                        }
+            if embed_budget == 0 {
+                vec![None; chunks.len()]
+            } else {
+                const EMBED_BATCH_SIZE: usize = 16;
+                let mut vectors = Vec::with_capacity(chunks.len());
+                let embed_limit = chunks.len().min(embed_budget);
+                let mut circuit_tripped = false;
+                let mut consecutive_failures: usize = 0;
+
+                for group in chunks[..embed_limit].chunks(EMBED_BATCH_SIZE) {
+                    if circuit_tripped {
+                        vectors.extend(std::iter::repeat_n(None, group.len()));
+                        continue;
                     }
-                    _ => {
-                        // 批量失败时逐条降级；单条仍失败则留空，保留词法索引。
-                        for chunk in group {
-                            vectors.push(embedder.embed(&chunk.text).ok());
+                    let batch_texts: Vec<&str> = group.iter().map(|c| c.text.as_str()).collect();
+                    match embedder.embed_batch(&batch_texts) {
+                        Ok(batch_vecs) if batch_vecs.len() == group.len() => {
+                            consecutive_failures = 0;
+                            for vec in batch_vecs {
+                                vectors.push(Some(vec));
+                            }
+                        }
+                        Err(err) if is_fatal_embed_error(&err) => {
+                            // 欠费/额度耗尽/密钥缺失：立刻熔断当前文件剩余分块，绝不逐条重试雪上加霜。
+                            circuit_tripped = true;
+                            vectors.extend(std::iter::repeat_n(None, group.len()));
+                        }
+                        _ => {
+                            consecutive_failures += 1;
+                            if consecutive_failures >= 2 {
+                                circuit_tripped = true;
+                                vectors.extend(std::iter::repeat_n(None, group.len()));
+                            } else {
+                                // 仅首次非欠费批失败时尝试逐条降级，一旦遇到欠费立即熔断。
+                                for chunk in group {
+                                    if circuit_tripped {
+                                        vectors.push(None);
+                                        continue;
+                                    }
+                                    match embedder.embed(&chunk.text) {
+                                        Ok(vec) => vectors.push(Some(vec)),
+                                        Err(err) => {
+                                            if is_fatal_embed_error(&err) {
+                                                circuit_tripped = true;
+                                            }
+                                            vectors.push(None);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                while vectors.len() < chunks.len() {
+                    vectors.push(None);
+                }
+                vectors
             }
-            vectors
         } else {
             vec![None; chunks.len()]
         };
@@ -1185,6 +1278,98 @@ mod tests {
             .load_cached_parsed_text(&pdf_file.file_id, &pdf_file.content_hash, None)
             .unwrap();
         assert!(cached.is_none());
+    }
+
+    #[test]
+    fn embedding_budget_skips_metadata_depth_and_short_circuits_quota_errors() {
+        struct CountingEmbedder {
+            calls: AtomicU64,
+            fail_with_quota: bool,
+        }
+        impl EmbeddingProvider for CountingEmbedder {
+            fn dimensions(&self) -> usize {
+                4
+            }
+            fn embed(&self, _text: &str) -> Result<Vec<f32>, IndexError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_with_quota {
+                    return Err(IndexError::Embedding(
+                        "HTTP 402 EMBED_QUOTA_EXHAUSTED".to_string(),
+                    ));
+                }
+                Ok(vec![0.5, 0.5, 0.5, 0.5])
+            }
+            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_with_quota {
+                    return Err(IndexError::Embedding(
+                        "HTTP 402 EMBED_QUOTA_EXHAUSTED".to_string(),
+                    ));
+                }
+                Ok(vec![vec![0.5, 0.5, 0.5, 0.5]; texts.len()])
+            }
+        }
+
+        let temp = TempDir::new("embed-budget");
+        let root = temp.path.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let long_doc = (0..120)
+            .map(|i| format!("Section {i}: mathematical modeling dataset summary line {i}.\n"))
+            .collect::<String>();
+        std::fs::write(root.join("notes.md"), &long_doc).unwrap();
+
+        let catalog = Arc::new(
+            SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap(),
+        );
+        let ws = WorkspaceRoot {
+            workspace_id: "ws_meta".to_string(),
+            root_path: root.clone(),
+            visibility: "owner-private".to_string(),
+        };
+        catalog
+            .register_workspace(&ws, ProcessingDepth::Metadata)
+            .unwrap();
+
+        // 1. Metadata 深度零远程向量调用，但词法检索仍完整可用。
+        let embedder_meta = Arc::new(CountingEmbedder {
+            calls: AtomicU64::new(0),
+            fail_with_quota: false,
+        });
+        let index_meta = SqliteIndex::with_options(
+            Arc::clone(&catalog),
+            Some(embedder_meta.clone()),
+            DEFAULT_MAX_SLICE_LINES,
+        )
+        .unwrap();
+        let outcome = catalog.scan_workspace_detailed(&ws, ScanMode::Full).unwrap();
+        index_meta.index_file(&ws, &outcome.changed_files[0]).unwrap();
+        assert_eq!(embedder_meta.calls.load(Ordering::SeqCst), 0);
+        let hits = index_meta
+            .search(
+                &["owner-private".to_string()],
+                None,
+                "mathematical modeling",
+                SearchMode::Lexical,
+                5,
+            )
+            .unwrap();
+        assert!(!hits.is_empty());
+
+        // 2. 遇到 402 欠费错误立即熔断，只发起 1 次批请求，绝不逐条重试。
+        let mut deep_file = outcome.changed_files[0].clone();
+        deep_file.processing_depth = ProcessingDepth::DeepIndex;
+        let embedder_quota = Arc::new(CountingEmbedder {
+            calls: AtomicU64::new(0),
+            fail_with_quota: true,
+        });
+        let index_quota = SqliteIndex::with_options(
+            Arc::clone(&catalog),
+            Some(embedder_quota.clone()),
+            DEFAULT_MAX_SLICE_LINES,
+        )
+        .unwrap();
+        index_quota.index_file(&ws, &deep_file).unwrap();
+        assert_eq!(embedder_quota.calls.load(Ordering::SeqCst), 1);
     }
 }
 
