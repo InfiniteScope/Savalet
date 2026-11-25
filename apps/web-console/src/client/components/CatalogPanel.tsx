@@ -294,9 +294,21 @@ export function CatalogPanel({
 
   return (
     <section className="catalog-panel">
-      <div className="panel-head">
-        <h3 className="panel-title">{compact ? "分区内已入 RAG 文档" : "RAG 知识库"}</h3>
-        <button type="button" className="ghost-btn" onClick={() => void loadCatalog()} disabled={loading}>
+      <div className="korg-sec-head">
+        <div className="korg-sec-title-wrap">
+          <h3 className={compact ? "korg-section-title" : "panel-title"}>
+            {compact ? "已入库文档" : "RAG 知识库"}
+          </h3>
+          <span className="korg-count-pill" title={`共 ${total} 个文件，已索引 ${indexedCount} 个`}>
+            {indexedCount}/{total}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="ghost-btn korg-mini-btn"
+          onClick={() => void loadCatalog()}
+          disabled={loading}
+        >
           <RefreshIcon />
           {loading ? "读取中…" : "刷新"}
         </button>
@@ -321,38 +333,36 @@ export function CatalogPanel({
             ))}
           </select>
         ) : null}
-        <input
-          className="text-input"
-          type="search"
-          value={pathQuery}
-          placeholder="按路径关键词过滤"
-          aria-label="按路径关键词过滤"
-          onChange={(event) => setPathQuery(event.target.value)}
-        />
-        <select
-          className="select-input"
-          aria-label="按索引状态筛选"
-          value={stateFilter}
-          onChange={(event) => setStateFilter(event.target.value)}
-        >
-          <option value="">全部状态</option>
-          <option value="indexed">已索引</option>
-          <option value="pending">待索引</option>
-          <option value="skipped">已跳过</option>
-          <option value="failed">失败</option>
-        </select>
+        <div className="catalog-filter-row">
+          <input
+            className="text-input catalog-search-input"
+            type="search"
+            value={pathQuery}
+            placeholder="搜索文件名或路径…"
+            aria-label="按路径关键词过滤"
+            onChange={(event) => setPathQuery(event.target.value)}
+          />
+          <select
+            className="select-input catalog-state-select"
+            aria-label="按索引状态筛选"
+            value={stateFilter}
+            onChange={(event) => setStateFilter(event.target.value)}
+          >
+            <option value="">全部状态</option>
+            <option value="indexed">已索引</option>
+            <option value="pending">待索引</option>
+            <option value="skipped">已跳过</option>
+            <option value="failed">失败</option>
+          </select>
+        </div>
       </div>
 
-      <div className="catalog-stats">
-        <span className="tag tag-jade">总文件 {total}</span>
-        <span className="tag">已索引 {indexedCount}</span>
-        {loading ? <span className="muted-small">正在同步索引清单…</span> : null}
-      </div>
+      {loading ? <p className="muted-small catalog-syncing">正在同步索引清单…</p> : null}
 
       {error ? <p className="answer-error">{error}</p> : null}
 
       {!loading && loaded && files.length === 0 && !error ? (
-        <p className="drawer-empty">当前筛选条件下还没有已入库文件。</p>
+        <p className="korg-empty-card">当前筛选条件下还没有已入库文件。</p>
       ) : null}
 
       <ul className="catalog-list">

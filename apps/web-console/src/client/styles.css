@@ -1054,15 +1054,17 @@ button {
 .panel-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   margin-bottom: 8px;
 }
 
 .panel-title {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
 .panel-hint {
@@ -2023,9 +2025,31 @@ button {
 }
 
 .catalog-filters {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   gap: 6px;
+}
+
+.catalog-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.catalog-search-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.catalog-state-select {
+  width: 102px;
+  flex-shrink: 0;
+  padding-left: 8px;
+  padding-right: 22px;
+}
+
+.catalog-syncing {
+  margin: 0;
 }
 
 .catalog-stats {
@@ -2473,7 +2497,7 @@ button {
 .korg-panel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .korg-scope-banner {
@@ -2481,12 +2505,18 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 11px;
+  padding: 9px 11px;
   border-radius: 10px;
   background: var(--jade-soft);
   border: 1px solid color-mix(in srgb, var(--jade) 26%, var(--line));
   font-size: 13px;
+  line-height: 1.45;
   color: var(--ink);
+}
+
+.korg-scope-banner button {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .korg-toolbar {
@@ -2495,8 +2525,12 @@ button {
   gap: 6px;
 }
 
+.korg-toolbar button {
+  white-space: nowrap;
+}
+
 .korg-inline-box {
-  padding: 10px;
+  padding: 9px 10px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--surface-soft);
@@ -2516,11 +2550,16 @@ button {
   min-width: 0;
 }
 
+.korg-inline-form button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .korg-group-section {
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface-soft);
-  padding: 8px 10px;
+  padding: 9px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2530,19 +2569,66 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .korg-group-toggle {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   border: 0;
   background: transparent;
   color: var(--ink);
   font-size: 13px;
   padding: 2px 0;
   cursor: pointer;
+}
+
+.korg-caret {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.korg-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.korg-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.korg-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.korg-xs-btn {
+  padding: 3px 7px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .korg-empty-group {
@@ -2576,9 +2662,14 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
 }
 
 .korg-pt-title-btn {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   border: 0;
   background: transparent;
   padding: 0;
@@ -2594,10 +2685,35 @@ button {
   text-decoration: underline;
 }
 
+.korg-pt-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
 .korg-pt-meta {
   margin: 0;
   font-size: 12.5px;
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.korg-scope-code {
+  min-width: 0;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--jade) 22%, var(--line));
+  background: var(--jade-soft);
+  color: var(--jade);
+  font-family: var(--font-mono);
+  font-size: 12px;
 }
 
 .korg-pt-footer {
@@ -2606,13 +2722,13 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding-top: 4px;
+  padding-top: 6px;
   border-top: 1px dashed var(--line);
 }
 
 .korg-group-select {
   width: auto;
-  max-width: 150px;
+  max-width: 140px;
   padding: 4px 8px;
   font-size: 12.5px;
 }
@@ -2624,9 +2740,16 @@ button {
   gap: 6px;
 }
 
+.korg-nowrap-row {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
 .korg-mini-btn {
-  padding: 4px 9px;
+  padding: 5px 10px;
   font-size: 12.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .korg-detail-bar {
@@ -2637,13 +2760,13 @@ button {
 }
 
 .korg-detail-head {
-  padding: 10px 12px;
+  padding: 12px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface-soft);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .korg-title-row {
@@ -2651,6 +2774,15 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+
+.korg-title-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
 }
 
 .korg-detail-title {
@@ -2658,43 +2790,115 @@ button {
   font-size: 15px;
   font-weight: 700;
   color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.korg-meta-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.korg-group-picker {
-  display: flex;
-  align-items: center;
+.korg-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
-.korg-small-label {
-  font-size: 13px;
+.korg-stat-cell {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.korg-stat-label {
+  font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
+}
+
+.korg-stat-value {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.korg-detail-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+
+.korg-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.korg-detail-select {
+  flex: 1;
+  min-width: 0;
+  max-width: 210px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+}
+
+.korg-small-label {
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .korg-section {
   display: flex;
   flex-direction: column;
+  gap: 9px;
+}
+
+.korg-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+
+.korg-sec-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
 }
 
 .korg-section-title {
   margin: 0;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 700;
   color: var(--ink);
+  white-space: nowrap;
 }
 
-.korg-manual-toggle {
+.korg-action-bar {
   display: flex;
-  flex-direction: column;
+  align-items: center;
   gap: 6px;
+}
+
+.korg-action-main {
+  flex: 1;
+  justify-content: center;
+}
+
+.korg-toggle-active {
+  border-color: var(--jade) !important;
+  background: var(--jade-soft) !important;
+  color: var(--jade) !important;
 }
 
 .korg-root-list {
@@ -2707,31 +2911,41 @@ button {
 }
 
 .korg-root-card {
-  padding: 9px 11px;
+  padding: 10px 11px;
   border-radius: 10px;
   border: 1px solid var(--line);
   background: var(--surface);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 7px;
 }
 
 .korg-root-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
 }
 
 .korg-root-name {
-  font-size: 13px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 600;
   color: var(--ink);
 }
 
 .korg-root-path {
   margin: 0;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--surface-soft);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--muted);
   word-break: break-all;
 }
@@ -2739,16 +2953,40 @@ button {
 .korg-root-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  padding-top: 3px;
+}
+
+.korg-empty-card {
+  margin: 0;
+  padding: 18px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--line);
+  background: var(--surface-soft);
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
 }
 
 .korg-danger-zone {
-  padding-top: 4px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.korg-danger-trigger {
+  width: 100%;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.korg-danger-trigger:hover {
+  border-color: color-mix(in srgb, var(--danger, #b83b3b) 45%, var(--line));
+  color: var(--danger, #b83b3b);
 }
 
 .korg-confirm-bar {
-  padding: 8px 10px;
+  padding: 10px 11px;
   border-radius: 10px;
   border: 1px solid color-mix(in srgb, var(--danger, #b83b3b) 40%, var(--line));
   background: var(--surface-soft);

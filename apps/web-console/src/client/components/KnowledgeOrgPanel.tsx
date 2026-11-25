@@ -209,7 +209,7 @@ export function KnowledgeOrgPanel({
         <div className="korg-detail-bar">
           <button
             type="button"
-            className="ghost-btn"
+            className="ghost-btn korg-mini-btn"
             onClick={() => {
               setSelectedPartitionId(null);
               setEditingPartitionName(null);
@@ -217,14 +217,14 @@ export function KnowledgeOrgPanel({
               setShowManualPath(false);
             }}
           >
-            ← 返回分区总览
+            ← 返回总览
           </button>
           <button
             type="button"
-            className={isCurrentChat ? "primary-btn" : "ghost-btn"}
+            className={isCurrentChat ? "primary-btn korg-mini-btn" : "ghost-btn korg-mini-btn"}
             onClick={() => onSelectChatPartition(isCurrentChat ? "" : selectedPartition.id)}
           >
-            {isCurrentChat ? "当前对话中（点击取消）" : "用于当前对话"}
+            {isCurrentChat ? "当前对话中 · 取消" : "用于当前对话"}
           </button>
         </div>
 
@@ -253,12 +253,12 @@ export function KnowledgeOrgPanel({
                 onChange={(event) => setEditingPartitionName(event.target.value)}
                 aria-label="新分区名称"
               />
-              <button type="submit" className="primary-btn" disabled={busyKey !== null}>
+              <button type="submit" className="primary-btn korg-mini-btn" disabled={busyKey !== null}>
                 保存
               </button>
               <button
                 type="button"
-                className="ghost-btn"
+                className="ghost-btn korg-mini-btn"
                 onClick={() => setEditingPartitionName(null)}
               >
                 取消
@@ -266,7 +266,12 @@ export function KnowledgeOrgPanel({
             </form>
           ) : (
             <div className="korg-title-row">
-              <h3 className="korg-detail-title">{selectedPartition.name}</h3>
+              <div className="korg-title-main">
+                <h3 className="korg-detail-title" title={selectedPartition.name}>
+                  {selectedPartition.name}
+                </h3>
+                {selectedPartition.protected ? <span className="tag tag-draft">公开</span> : null}
+              </div>
               {canManageLocal ? (
                 <button
                   type="button"
@@ -279,43 +284,55 @@ export function KnowledgeOrgPanel({
             </div>
           )}
 
-          <div className="korg-meta-tags">
-            <span className="tag tag-jade">{selectedPartition.scope}</span>
-            <span className="tag">{selectedPartition.roots.length} 个目录</span>
-            <span className="tag">
-              已索引 {selectedPartition.indexed_count} / {selectedPartition.file_count}
-            </span>
-            {selectedPartition.protected ? <span className="tag tag-draft">公开受保护</span> : null}
+          <div className="korg-stat-grid">
+            <div className="korg-stat-cell">
+              <span className="korg-stat-label">挂载目录</span>
+              <strong className="korg-stat-value">{selectedPartition.roots.length} 个</strong>
+            </div>
+            <div className="korg-stat-cell">
+              <span className="korg-stat-label">已索引文档</span>
+              <strong className="korg-stat-value">
+                {selectedPartition.indexed_count} / {selectedPartition.file_count}
+              </strong>
+            </div>
           </div>
 
-          {canManageLocal ? (
-            <div className="korg-group-picker">
-              <label className="korg-small-label" htmlFor="detail-group-select">
-                所属分组：
-              </label>
-              <select
-                id="detail-group-select"
-                className="select-input"
-                value={selectedPartition.group_id ?? ""}
-                disabled={busyKey !== null}
-                onChange={(event) => {
-                  const nextGroupId = event.target.value || null;
-                  void runAction(
-                    `move-${selectedPartition.id}`,
-                    () => onUpdatePartition(selectedPartition.id, { group_id: nextGroupId }),
-                    "已更新分区所属分组。",
-                  );
-                }}
-              >
-                <option value="">未分组</option>
-                {groups.map((group) => (
-                  <option key={group.id} value={group.id}>
-                    {group.name}
-                  </option>
-                ))}
-              </select>
+          <div className="korg-detail-meta-list">
+            <div className="korg-kv-row">
+              <span className="korg-small-label">作用域</span>
+              <code className="korg-scope-code" title={selectedPartition.scope}>
+                {selectedPartition.scope}
+              </code>
             </div>
-          ) : null}
+            {canManageLocal ? (
+              <div className="korg-kv-row">
+                <label className="korg-small-label" htmlFor="detail-group-select">
+                  所属分组
+                </label>
+                <select
+                  id="detail-group-select"
+                  className="select-input korg-detail-select"
+                  value={selectedPartition.group_id ?? ""}
+                  disabled={busyKey !== null}
+                  onChange={(event) => {
+                    const nextGroupId = event.target.value || null;
+                    void runAction(
+                      `move-${selectedPartition.id}`,
+                      () => onUpdatePartition(selectedPartition.id, { group_id: nextGroupId }),
+                      "已更新分区所属分组。",
+                    );
+                  }}
+                >
+                  <option value="">未分组</option>
+                  {groups.map((group) => (
+                    <option key={group.id} value={group.id}>
+                      {group.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+          </div>
         </div>
 
         {feedback ? (
@@ -325,77 +342,87 @@ export function KnowledgeOrgPanel({
         ) : null}
 
         <div className="korg-section">
-          <div className="panel-head">
-            <h4 className="korg-section-title">本分区挂载目录</h4>
-            <div className="korg-btn-row">
-              <button
-                type="button"
-                className="ghost-btn korg-mini-btn"
-                disabled={busyKey !== null}
-                onClick={() =>
-                  void runAction(
-                    `scan-pt-${selectedPartition.id}`,
-                    () => onScanPartition(selectedPartition.id),
-                    "分区增量扫描完成，统一目录画像正在后台更新。",
-                  )
-                }
-              >
-                <RefreshIcon />
-                {busyKey === `scan-pt-${selectedPartition.id}` ? "扫描中…" : "扫描分区"}
-              </button>
-              {canManageLocal && !selectedPartition.protected ? (
-                <button
-                  type="button"
-                  className="primary-btn korg-mini-btn"
-                  disabled={busyKey !== null}
-                  onClick={() => void handlePickForMode("append_root", selectedPartition.id)}
-                >
-                  <PlusIcon />
-                  向此分区添加目录
-                </button>
-              ) : null}
+          <div className="korg-sec-head">
+            <div className="korg-sec-title-wrap">
+              <h4 className="korg-section-title">挂载目录</h4>
+              <span className="korg-count-pill">{selectedPartition.roots.length}</span>
             </div>
+            <button
+              type="button"
+              className="ghost-btn korg-mini-btn"
+              disabled={busyKey !== null}
+              onClick={() =>
+                void runAction(
+                  `scan-pt-${selectedPartition.id}`,
+                  () => onScanPartition(selectedPartition.id),
+                  "分区增量扫描完成，统一目录画像正在后台更新。",
+                )
+              }
+            >
+              <RefreshIcon />
+              {busyKey === `scan-pt-${selectedPartition.id}` ? "扫描中…" : "扫描分区"}
+            </button>
           </div>
 
           {canManageLocal && !selectedPartition.protected ? (
-            <div className="korg-manual-toggle">
+            <div className="korg-action-bar">
               <button
                 type="button"
-                className="ghost-btn korg-mini-btn"
+                className="primary-btn korg-mini-btn korg-action-main"
+                disabled={busyKey !== null}
+                onClick={() => void handlePickForMode("append_root", selectedPartition.id)}
+              >
+                <PlusIcon />
+                向此分区添加目录
+              </button>
+              <button
+                type="button"
+                className={
+                  showManualPath
+                    ? "ghost-btn korg-mini-btn korg-toggle-active"
+                    : "ghost-btn korg-mini-btn"
+                }
+                disabled={busyKey !== null}
                 onClick={() => setShowManualPath((open) => !open)}
               >
-                {showManualPath ? "收起手动路径输入" : "或手动粘贴目录路径添加到此分区…"}
+                {showManualPath ? "收起路径" : "粘贴路径"}
               </button>
-              {showManualPath ? (
-                <form
-                  className="korg-inline-form"
-                  onSubmit={(event) => void handleManualSubmit(event, "append_root", selectedPartition.id)}
-                >
-                  <input
-                    className="text-input"
-                    type="text"
-                    value={manualPath}
-                    placeholder="例如：D:\Notes\文章草稿"
-                    onChange={(event) => setManualPath(event.target.value)}
-                  />
-                  <button type="submit" className="primary-btn" disabled={busyKey !== null}>
-                    预览确认
-                  </button>
-                </form>
-              ) : null}
             </div>
+          ) : null}
+
+          {canManageLocal && !selectedPartition.protected && showManualPath ? (
+            <form
+              className="korg-inline-box"
+              onSubmit={(event) => void handleManualSubmit(event, "append_root", selectedPartition.id)}
+            >
+              <div className="korg-inline-form">
+                <input
+                  className="text-input"
+                  type="text"
+                  value={manualPath}
+                  placeholder="粘贴本机目录绝对路径…"
+                  aria-label="要追加到当前分区的本机目录绝对路径"
+                  onChange={(event) => setManualPath(event.target.value)}
+                />
+                <button type="submit" className="primary-btn korg-mini-btn" disabled={busyKey !== null}>
+                  预览确认
+                </button>
+              </div>
+            </form>
           ) : null}
 
           <ul className="korg-root-list">
             {selectedPartition.roots.map((root) => (
               <li key={root.workspace_id} className="korg-root-card">
                 <div className="korg-root-head">
-                  <strong className="korg-root-name">{root.name}</strong>
-                  <div className="korg-btn-row">
+                  <strong className="korg-root-name" title={root.name}>
+                    {root.name}
+                  </strong>
+                  <div className="korg-btn-row korg-nowrap-row">
                     <span className="tag">
                       {root.indexed_count}/{root.file_count} 文档
                     </span>
-                    {root.allow_owner_write ? <span className="tag tag-jade">受控可写</span> : null}
+                    {root.allow_owner_write ? <span className="tag tag-jade">可写</span> : null}
                   </div>
                 </div>
                 <p className="korg-root-path" title={root.path}>
@@ -414,6 +441,7 @@ export function KnowledgeOrgPanel({
                       )
                     }
                   >
+                    <RefreshIcon />
                     {busyKey === `scan-ws-${root.workspace_id}` ? "扫描中…" : "增量扫描"}
                   </button>
                   {canManageLocal && !selectedPartition.protected && selectedPartition.roots.length > 1 ? (
@@ -436,50 +464,6 @@ export function KnowledgeOrgPanel({
               </li>
             ))}
           </ul>
-
-          {canManageLocal && !selectedPartition.protected ? (
-            <div className="korg-danger-zone">
-              {confirmDeletePartitionId === selectedPartition.id ? (
-                <div className="korg-confirm-bar">
-                  <span className="muted-small">
-                    确定删除分区「{selectedPartition.name}」及解绑其下 {selectedPartition.roots.length}{" "}
-                    个目录？（绝不删除磁盘文件）
-                  </span>
-                  <div className="korg-btn-row">
-                    <button
-                      type="button"
-                      className="ghost-btn korg-mini-btn"
-                      onClick={() => setConfirmDeletePartitionId(null)}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="danger-btn korg-mini-btn"
-                      disabled={busyKey !== null}
-                      onClick={() =>
-                        void runAction(`del-pt-${selectedPartition.id}`, async () => {
-                          await onDeletePartition(selectedPartition.id);
-                          setSelectedPartitionId(null);
-                          setConfirmDeletePartitionId(null);
-                        })
-                      }
-                    >
-                      确认删除分区
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="ghost-btn korg-mini-btn"
-                  onClick={() => setConfirmDeletePartitionId(selectedPartition.id)}
-                >
-                  删除整个分区（仅解绑，不删磁盘文件）
-                </button>
-              )}
-            </div>
-          ) : null}
         </div>
 
         <div className="korg-section">
@@ -491,6 +475,50 @@ export function KnowledgeOrgPanel({
             compact
           />
         </div>
+
+        {canManageLocal && !selectedPartition.protected ? (
+          <div className="korg-danger-zone">
+            {confirmDeletePartitionId === selectedPartition.id ? (
+              <div className="korg-confirm-bar">
+                <span className="muted-small">
+                  确定解绑分区「{selectedPartition.name}」及其下 {selectedPartition.roots.length}{" "}
+                  个目录？（绝不删除磁盘文件）
+                </span>
+                <div className="korg-btn-row">
+                  <button
+                    type="button"
+                    className="ghost-btn korg-mini-btn"
+                    onClick={() => setConfirmDeletePartitionId(null)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="danger-btn korg-mini-btn"
+                    disabled={busyKey !== null}
+                    onClick={() =>
+                      void runAction(`del-pt-${selectedPartition.id}`, async () => {
+                        await onDeletePartition(selectedPartition.id);
+                        setSelectedPartitionId(null);
+                        setConfirmDeletePartitionId(null);
+                      })
+                    }
+                  >
+                    确认解绑
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="ghost-btn korg-mini-btn korg-danger-trigger"
+                onClick={() => setConfirmDeletePartitionId(selectedPartition.id)}
+              >
+                解绑整个分区（仅移除记录，不删磁盘文件）
+              </button>
+            )}
+          </div>
+        ) : null}
       </section>
     );
   }
@@ -511,19 +539,24 @@ export function KnowledgeOrgPanel({
           <button
             type="button"
             className="korg-pt-title-btn"
+            title={partition.name}
             onClick={() => setSelectedPartitionId(partition.id)}
           >
             {partition.name}
           </button>
-          <div className="korg-btn-row">
+          <div className="korg-btn-row korg-nowrap-row">
             {isCurrentChat ? <span className="tag tag-jade">对话中</span> : null}
             {partition.protected ? <span className="tag tag-draft">公开</span> : null}
           </div>
         </div>
-        <p className="korg-pt-meta">
-          {partition.roots.length} 个目录 · 已索引 {partition.indexed_count}/{partition.file_count} 文档 ·{" "}
-          <code className="md-inline-code">{partition.scope}</code>
-        </p>
+        <div className="korg-pt-meta-row">
+          <span className="korg-pt-meta">
+            {partition.roots.length} 目录 · 已索引 {partition.indexed_count}/{partition.file_count}
+          </span>
+          <code className="korg-scope-code" title={partition.scope}>
+            {partition.scope}
+          </code>
+        </div>
         {primaryPath ? (
           <p className="korg-root-path" title={primaryPath}>
             {primaryPath}
@@ -554,7 +587,7 @@ export function KnowledgeOrgPanel({
               ))}
             </select>
           ) : null}
-          <div className="korg-btn-row">
+          <div className="korg-btn-row korg-nowrap-row">
             <button
               type="button"
               className="ghost-btn korg-mini-btn"
@@ -761,28 +794,29 @@ export function KnowledgeOrgPanel({
                   <button
                     type="button"
                     className="korg-group-toggle"
+                    title={group.name}
                     onClick={() =>
                       setCollapsedGroups((prev) => ({ ...prev, [group.id]: !collapsed }))
                     }
                   >
-                    <span>{collapsed ? "▸" : "▾"}</span>
-                    <strong>{group.name}</strong>
-                    <span className="tag">{members.length} 个分区</span>
+                    <span className="korg-caret">{collapsed ? "▸" : "▾"}</span>
+                    <strong className="korg-group-name">{group.name}</strong>
+                    <span className="korg-count-pill">{members.length}</span>
                   </button>
                   {canManageLocal ? (
-                    <div className="korg-btn-row">
+                    <div className="korg-group-actions">
                       <button
                         type="button"
-                        className="ghost-btn korg-mini-btn"
+                        className="ghost-btn korg-xs-btn"
                         disabled={busyKey !== null}
                         title={`选择本机目录并直接新建分区归入「${group.name}」分组`}
                         onClick={() => void handlePickForMode("new_partition", null, group.id)}
                       >
-                        + 加目录
+                        + 目录
                       </button>
                       <button
                         type="button"
-                        className="ghost-btn korg-mini-btn"
+                        className="ghost-btn korg-xs-btn"
                         onClick={() => {
                           setEditingGroupId(group.id);
                           setEditingGroupName(group.name);
@@ -792,7 +826,7 @@ export function KnowledgeOrgPanel({
                       </button>
                       <button
                         type="button"
-                        className="ghost-btn korg-mini-btn"
+                        className="ghost-btn korg-xs-btn"
                         title="仅删除分组本身，成员分区将自动退回“未分组”，不删文件"
                         disabled={busyKey !== null}
                         onClick={() =>
@@ -832,9 +866,9 @@ export function KnowledgeOrgPanel({
               setCollapsedGroups((prev) => ({ ...prev, __ungrouped: !prev.__ungrouped }))
             }
           >
-            <span>{collapsedGroups.__ungrouped ? "▸" : "▾"}</span>
-            <strong>未分组分区</strong>
-            <span className="tag">{ungroupedPartitions.length} 个分区</span>
+            <span className="korg-caret">{collapsedGroups.__ungrouped ? "▸" : "▾"}</span>
+            <strong className="korg-group-name">未分组分区</strong>
+            <span className="korg-count-pill">{ungroupedPartitions.length}</span>
           </button>
         </div>
         {!collapsedGroups.__ungrouped ? (
