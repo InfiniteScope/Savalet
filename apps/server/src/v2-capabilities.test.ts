@@ -463,7 +463,7 @@ test("large-file inspection warns before vectorization and enforces server-side 
     {
       deployment: { mode: "local" },
       server: { host: "127.0.0.1", port: 0 },
-      data_dir: dataDir,
+      storage: { data_dir: dataDir, sqlite_path: join(dataDir, "savalet.sqlite") },
       workspaces: [],
       plugins: { "blog-public": { enabled: true }, "local-notes": { enabled: false } },
     },
@@ -474,7 +474,7 @@ test("large-file inspection warns before vectorization and enforces server-side 
     config,
     ipc: fakeIpc,
     env: {},
-    local_config_path: join(workRoot, "savalet.local.yaml"),
+    config_path: join(workRoot, "savalet.local.yaml"),
     knowledge_org_path: join(workRoot, "knowledge-org.json"),
   });
   await server.listen(0, "127.0.0.1");

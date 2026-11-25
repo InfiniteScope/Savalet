@@ -184,30 +184,39 @@ impl Daemon {
 
         // 配置白名单是唯一事实来源：从配置中删除的工作区不能继续被检索。
         // 配置了但根目录暂时不可用的工作区保留旧数据（它仍在白名单内）。
-        let configured_ids: HashSet<String> = config
-            .workspaces
-            .iter()
-            .map(|settings| settings.root.workspace_id.clone())
-            .collect();
-        for workspace in catalog.list_workspaces()? {
-            if configured_ids.contains(&workspace.workspace_id) {
-                continue;
-            }
-            // 编目清理失败必须阻止启动：否则已移出白名单的内容仍可被检索。
-            let file_ids = catalog.purge_workspace(&workspace.workspace_id)?;
-            for file_id in file_ids {
-                if let Err(err) = index.remove_file(&file_id) {
-                    // 编目行已删除，孤儿分块不会被检索到；记录警告即可。
-                    eprintln!(
-                        "savaletd: 清理未配置工作区 {} 的索引失败：{err}",
-                        workspace.workspace_id
-                    );
-                }
-            }
+        // 额外保护：若配置里列出了工作区但全部加载失败（常见于配置文件异常或磁盘未挂载），
+        // 拒绝清空已有 SQLite 索引，避免误把历史入库内容一键抹掉。
+        if !config.workspaces.is_empty() && workspaces.is_empty() {
             eprintln!(
-                "savaletd: 已清理未配置工作区 {}",
-                workspace.workspace_id
+                "savaletd: 警告 — 配置中的 {} 个工作区全部加载失败，已跳过自动清理以保护已有 SQLite 索引，请检查 config/savalet.local.yaml",
+                config.workspaces.len()
             );
+        } else {
+            let configured_ids: HashSet<String> = config
+                .workspaces
+                .iter()
+                .map(|settings| settings.root.workspace_id.clone())
+                .collect();
+            for workspace in catalog.list_workspaces()? {
+                if configured_ids.contains(&workspace.workspace_id) {
+                    continue;
+                }
+                // 编目清理失败必须阻止启动：否则已移出白名单的内容仍可被检索。
+                let file_ids = catalog.purge_workspace(&workspace.workspace_id)?;
+                for file_id in file_ids {
+                    if let Err(err) = index.remove_file(&file_id) {
+                        // 编目行已删除，孤儿分块不会被检索到；记录警告即可。
+                        eprintln!(
+                            "savaletd: 清理未配置工作区 {} 的索引失败：{err}",
+                            workspace.workspace_id
+                        );
+                    }
+                }
+                eprintln!(
+                    "savaletd: 已清理未配置工作区 {}",
+                    workspace.workspace_id
+                );
+            }
         }
 
         let daemon = Self {

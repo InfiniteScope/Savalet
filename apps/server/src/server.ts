@@ -454,14 +454,38 @@ async function pickFolderNatively(
   return { cancelled: true };
 }
 
-function localConfigPathFor(sourcePath: string | null | undefined, cwd: string): string {
+function isInsideDirectory(targetPath: string, parentDir: string): boolean {
+  const normTarget = resolve(targetPath).toLowerCase();
+  const normParent = resolve(parentDir).toLowerCase().replace(/[\\/]+$/, "");
+  return (
+    normTarget === normParent ||
+    normTarget.startsWith(`${normParent}\\`) ||
+    normTarget.startsWith(`${normParent}/`)
+  );
+}
+
+function localConfigPathFor(
+  sourcePath: string | null | undefined,
+  cwd: string,
+  dataDir?: string,
+): string {
   if (typeof sourcePath === "string" && sourcePath.length > 0) {
     const name = basename(sourcePath).toLowerCase();
     if (!name.includes("example") && /^savalet\.local\.ya?ml$/.test(name)) {
       return resolve(cwd, sourcePath);
     }
   }
-  return resolve(cwd, "config", "savalet.local.yaml");
+  const resolvedCwd = resolve(cwd);
+  const sysTmp = resolve(tmpdir());
+  // 安全护栏：在自动化测试上下文中，严禁在未显式指定 config_path/临时 cwd 时静默覆写仓库根目录的真实 config/savalet.local.yaml。
+  if (process.env.NODE_TEST_CONTEXT && !isInsideDirectory(resolvedCwd, sysTmp)) {
+    const resolvedData = dataDir ? resolve(resolvedCwd, dataDir) : "";
+    if (resolvedData && isInsideDirectory(resolvedData, sysTmp)) {
+      return join(resolvedData, "savalet.local.yaml");
+    }
+    return join(sysTmp, `savalet-test-isolated-${process.pid}.local.yaml`);
+  }
+  return resolve(resolvedCwd, "config", "savalet.local.yaml");
 }
 
 function resolveWorkspaceDirectory(
@@ -969,7 +993,7 @@ export async function createSavaletServer(
     options.llm ??
     (modelRegistry.getRoutingSummary().configured ? dynamicLlm : createLlmGateway(config, env));
   const cwd = options.cwd ?? process.cwd();
-  const localConfigPath = localConfigPathFor(options.config_path, cwd);
+  const localConfigPath = localConfigPathFor(options.config_path, cwd, config.storage.data_dir);
   const knowledgeOrgPath =
     options.knowledge_org_path ??
     (typeof env.SAVALET_KNOWLEDGE_ORG_PATH === "string" &&
