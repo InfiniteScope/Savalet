@@ -7637,3 +7637,294 @@ button {
   font-weight: 600;
   color: var(--accent-teal);
 }
+
+
+/* ---------- Celestial Planet Textures, 3D Gradients & Orbital Bands ---------- */
+
+:root,
+[data-theme="light"] {
+  --atlas-stardust-fill: rgba(34, 60, 64, 0.24);
+  --atlas-stardust-bright: rgba(44, 120, 120, 0.42);
+  --atlas-band-edge: rgba(22, 42, 46, 0.055);
+  --atlas-star-hi: #f4fbfb;
+  --atlas-star-mid: #4e9e9e;
+  --atlas-star-lo: #1d5757;
+  --atlas-d0-hi: #64b8b8;
+  --atlas-d0-mid: #2c7878;
+  --atlas-d0-lo: #164444;
+  --atlas-d1-hi: #6db5a4;
+  --atlas-d1-mid: #2e7d6c;
+  --atlas-d1-lo: #18493f;
+  --atlas-d2-hi: #6e9db8;
+  --atlas-d2-mid: #316480;
+  --atlas-d2-lo: #193a4d;
+  --atlas-t0-hi: #ebb175;
+  --atlas-t0-mid: #c8702e;
+  --atlas-t0-lo: #7a3b10;
+  --atlas-t1-hi: #e8be7a;
+  --atlas-t1-mid: #b87b2d;
+  --atlas-t1-lo: #6e4511;
+  --atlas-t2-hi: #df9b7a;
+  --atlas-t2-mid: #b25c3c;
+  --atlas-t2-lo: #692e1a;
+  --atlas-s0-hi: #809cb5;
+  --atlas-s0-mid: #3c5973;
+  --atlas-s0-lo: #1b2e40;
+  --atlas-s1-hi: #8ba3ad;
+  --atlas-s1-mid: #496570;
+  --atlas-s1-lo: #23353d;
+  --atlas-s2-hi: #969fb8;
+  --atlas-s2-mid: #4f5c7a;
+  --atlas-s2-lo: #252d42;
+  --atlas-ring-domain: rgba(44, 120, 120, 0.52);
+  --atlas-ring-topic: rgba(200, 112, 46, 0.5);
+  --atlas-tex-light-fill: rgba(255, 255, 255, 0.28);
+  --atlas-tex-dark-fill: rgba(10, 24, 28, 0.24);
+  --atlas-tex-line-stroke: rgba(255, 255, 255, 0.34);
+  --atlas-tex-crater-fill: rgba(12, 24, 28, 0.2);
+  --atlas-tex-crater-rim: rgba(255, 255, 255, 0.32);
+}
+
+[data-theme="dark"] {
+  --atlas-stardust-fill: rgba(196, 218, 224, 0.22);
+  --atlas-stardust-bright: rgba(112, 206, 206, 0.56);
+  --atlas-band-edge: rgba(208, 224, 228, 0.05);
+  --atlas-star-hi: #e2fbfb;
+  --atlas-star-mid: #5ec0c0;
+  --atlas-star-lo: #1b5a5a;
+  --atlas-d0-hi: #8ee0e0;
+  --atlas-d0-mid: #3c9c9c;
+  --atlas-d0-lo: #174a4a;
+  --atlas-d1-hi: #8ddbc6;
+  --atlas-d1-mid: #3b9984;
+  --atlas-d1-lo: #174a3f;
+  --atlas-d2-hi: #8ec5e6;
+  --atlas-d2-mid: #3e7ca3;
+  --atlas-d2-lo: #1a3f57;
+  --atlas-t0-hi: #fbd097;
+  --atlas-t0-mid: #db843d;
+  --atlas-t0-lo: #6e370f;
+  --atlas-t1-hi: #f8d890;
+  --atlas-t1-mid: #cc9033;
+  --atlas-t1-lo: #63400f;
+  --atlas-t2-hi: #f4b698;
+  --atlas-t2-mid: #c76e4c;
+  --atlas-t2-lo: #612c19;
+  --atlas-s0-hi: #a9c4dc;
+  --atlas-s0-mid: #5a7d9c;
+  --atlas-s0-lo: #23384d;
+  --atlas-s1-hi: #b2cad4;
+  --atlas-s1-mid: #63828f;
+  --atlas-s1-lo: #283c45;
+  --atlas-s2-hi: #bbc5de;
+  --atlas-s2-mid: #6b7aa0;
+  --atlas-s2-lo: #2b344d;
+  --atlas-ring-domain: rgba(135, 214, 214, 0.54);
+  --atlas-ring-topic: rgba(251, 200, 125, 0.52);
+  --atlas-tex-light-fill: rgba(255, 255, 255, 0.24);
+  --atlas-tex-dark-fill: rgba(4, 12, 16, 0.34);
+  --atlas-tex-line-stroke: rgba(255, 255, 255, 0.32);
+  --atlas-tex-crater-fill: rgba(4, 12, 16, 0.3);
+  --atlas-tex-crater-rim: rgba(255, 255, 255, 0.28);
+}
+
+.atlas-stardust {
+  fill: var(--atlas-stardust-fill);
+  pointer-events: none;
+}
+
+.atlas-stardust.bright {
+  fill: var(--atlas-stardust-bright);
+}
+
+.atlas-star-corona {
+  pointer-events: none;
+}
+
+.atlas-tick-line {
+  stroke: var(--atlas-orbit-core);
+  stroke-width: 1.1;
+  pointer-events: none;
+}
+
+.atlas-orbit-band-edge {
+  fill: none;
+  stroke: var(--atlas-band-edge);
+  stroke-width: 0.75;
+  pointer-events: none;
+}
+
+.atlas-stop-corona-in { stop-color: var(--accent-teal); stop-opacity: 0.24; }
+.atlas-stop-corona-mid { stop-color: var(--accent-teal); stop-opacity: 0.06; }
+.atlas-stop-corona-out { stop-color: var(--accent-teal); stop-opacity: 0; }
+.atlas-stop-star-hi { stop-color: var(--atlas-star-hi); }
+.atlas-stop-star-mid { stop-color: var(--atlas-star-mid); }
+.atlas-stop-star-lo { stop-color: var(--atlas-star-lo); }
+
+.atlas-stop-d0-hi { stop-color: var(--atlas-d0-hi); }
+.atlas-stop-d0-mid { stop-color: var(--atlas-d0-mid); }
+.atlas-stop-d0-lo { stop-color: var(--atlas-d0-lo); }
+.atlas-stop-d1-hi { stop-color: var(--atlas-d1-hi); }
+.atlas-stop-d1-mid { stop-color: var(--atlas-d1-mid); }
+.atlas-stop-d1-lo { stop-color: var(--atlas-d1-lo); }
+.atlas-stop-d2-hi { stop-color: var(--atlas-d2-hi); }
+.atlas-stop-d2-mid { stop-color: var(--atlas-d2-mid); }
+.atlas-stop-d2-lo { stop-color: var(--atlas-d2-lo); }
+
+.atlas-stop-t0-hi { stop-color: var(--atlas-t0-hi); }
+.atlas-stop-t0-mid { stop-color: var(--atlas-t0-mid); }
+.atlas-stop-t0-lo { stop-color: var(--atlas-t0-lo); }
+.atlas-stop-t1-hi { stop-color: var(--atlas-t1-hi); }
+.atlas-stop-t1-mid { stop-color: var(--atlas-t1-mid); }
+.atlas-stop-t1-lo { stop-color: var(--atlas-t1-lo); }
+.atlas-stop-t2-hi { stop-color: var(--atlas-t2-hi); }
+.atlas-stop-t2-mid { stop-color: var(--atlas-t2-mid); }
+.atlas-stop-t2-lo { stop-color: var(--atlas-t2-lo); }
+
+.atlas-stop-s0-hi { stop-color: var(--atlas-s0-hi); }
+.atlas-stop-s0-mid { stop-color: var(--atlas-s0-mid); }
+.atlas-stop-s0-lo { stop-color: var(--atlas-s0-lo); }
+.atlas-stop-s1-hi { stop-color: var(--atlas-s1-hi); }
+.atlas-stop-s1-mid { stop-color: var(--atlas-s1-mid); }
+.atlas-stop-s1-lo { stop-color: var(--atlas-s1-lo); }
+.atlas-stop-s2-hi { stop-color: var(--atlas-s2-hi); }
+.atlas-stop-s2-mid { stop-color: var(--atlas-s2-mid); }
+.atlas-stop-s2-lo { stop-color: var(--atlas-s2-lo); }
+
+.atlas-stop-spec-hi { stop-color: #ffffff; stop-opacity: 0.32; }
+.atlas-stop-spec-mid { stop-color: #ffffff; stop-opacity: 0; }
+.atlas-stop-spec-lo { stop-color: #050a0e; stop-opacity: 0.42; }
+
+.atlas-tex-light {
+  fill: var(--atlas-tex-light-fill);
+  pointer-events: none;
+}
+
+.atlas-tex-dark {
+  fill: var(--atlas-tex-dark-fill);
+  pointer-events: none;
+}
+
+.atlas-tex-storm {
+  fill: var(--atlas-tex-light-fill);
+  stroke: var(--atlas-tex-line-stroke);
+  stroke-width: 0.9;
+  pointer-events: none;
+}
+
+.atlas-tex-line {
+  fill: none;
+  stroke: var(--atlas-tex-line-stroke);
+  stroke-width: 1.05;
+  pointer-events: none;
+}
+
+.atlas-tex-line-strong {
+  fill: none;
+  stroke: var(--atlas-tex-line-stroke);
+  stroke-width: 1.6;
+  pointer-events: none;
+}
+
+.atlas-tex-swirl-stroke {
+  fill: none;
+  stroke: var(--atlas-tex-light-fill);
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.atlas-tex-crater {
+  fill: var(--atlas-tex-crater-fill);
+  stroke: var(--atlas-tex-crater-rim);
+  stroke-width: 0.95;
+  pointer-events: none;
+}
+
+.atlas-planet-rim {
+  stroke-width: 1.1;
+}
+
+.atlas-planet-rim.kind-center {
+  stroke: var(--atlas-center-stroke);
+  stroke-width: 1.8;
+}
+
+.atlas-planet-rim.kind-domain {
+  stroke: var(--atlas-domain-stroke);
+}
+
+.atlas-planet-rim.kind-topic {
+  stroke: var(--atlas-topic-stroke);
+}
+
+.atlas-planet-rim.kind-document {
+  stroke: var(--atlas-doc-stroke);
+}
+
+.atlas-node-g:hover .atlas-planet-rim,
+.atlas-node-g.selected .atlas-planet-rim {
+  stroke-width: 2;
+}
+
+.atlas-planet-ring-back,
+.atlas-planet-ring-front {
+  fill: none;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.atlas-planet-ring-back {
+  stroke-width: 1.7;
+  opacity: 0.42;
+}
+
+.atlas-planet-ring-front {
+  stroke-width: 2.2;
+  opacity: 0.88;
+}
+
+.atlas-planet-ring-back.kind-domain,
+.atlas-planet-ring-front.kind-domain {
+  stroke: var(--atlas-ring-domain);
+}
+
+.atlas-planet-ring-back.kind-topic,
+.atlas-planet-ring-front.kind-topic {
+  stroke: var(--atlas-ring-topic);
+}
+
+.atlas-tag-diamond {
+  fill: var(--atlas-tag-fill);
+  stroke: var(--atlas-tag-stroke);
+  stroke-width: 1.35;
+}
+
+.atlas-tag-core {
+  fill: var(--atlas-tag-stroke);
+}
+
+.atlas-node-g:hover .atlas-tag-diamond,
+.atlas-node-g.selected .atlas-tag-diamond {
+  stroke: var(--accent-teal);
+  stroke-width: 1.9;
+}
+
+.atlas-more-pill-g {
+  pointer-events: none;
+}
+
+.atlas-more-pill-bg {
+  fill: var(--atlas-glass-bg);
+  stroke: var(--line-strong);
+  stroke-width: 0.9;
+}
+
+.atlas-density-note {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: var(--bg-surface-soft);
+}

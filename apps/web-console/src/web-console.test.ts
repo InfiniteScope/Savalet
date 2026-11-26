@@ -12,6 +12,7 @@ import {
 import { FALLBACK_ASSETS, loadWebConsoleAssets } from "./assets.ts";
 import { dispatchSseBlock } from "./client/lib/api.ts";
 import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
+import { createAtlasPhysicsState, stepAtlasPhysics } from "./client/lib/atlas-physics.ts";
 import { normalizeMarkdownSource, parseInline, parseMarkdown } from "./client/lib/markdown.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
@@ -583,7 +584,70 @@ test("radial atlas layout computes concentric orbits, drill-down and N-hop focus
   assert.ok(center && domain && topic && doc1 && tag);
   assert.equal(center.x, 0);
   assert.equal(center.y, 0);
+  assert.ok(domain.orbit >= domain.bandMin && domain.orbit <= domain.bandMax);
+  assert.ok(topic.orbit >= topic.bandMin && topic.orbit <= topic.bandMax);
+  assert.ok(doc1.orbit >= doc1.bandMin && doc1.orbit <= doc1.bandMax);
   assert.ok(domain.orbit < topic.orbit && topic.orbit < doc1.orbit && doc1.orbit < tag.orbit);
+  assert.ok(["bands", "meridian", "craters", "swirl"].includes(domain.texture));
+
+  // 验证轨道缓行与引力微扰 240 帧数值稳定性：节点发生平滑缓慢位移且始终约束在所属轨道带内
+  const physics = createAtlasPhysicsState(layout);
+  const startDomainX = physics.bodies[physics.indexById.get("domain:ai")!]!.x;
+  const startDomainY = physics.bodies[physics.indexById.get("domain:ai")!]!.y;
+  for (let frame = 0; frame < 240; frame += 1) {
+    stepAtlasPhysics(physics, 0.033, { gravityEnabled: true });
+  }
+  const movedDomain = physics.bodies[physics.indexById.get("domain:ai")!]!;
+  assert.ok(Number.isFinite(movedDomain.x) && Number.isFinite(movedDomain.y));
+  assert.ok(
+    Math.hypot(movedDomain.x - startDomainX, movedDomain.y - startDomainY) > 1,
+    "开启轨道缓行后行星应产生平滑缓慢的轨道运动",
+  );
+  for (const body of physics.bodies) {
+    if (body.visualRing === 0) continue;
+    const r = Math.hypot(body.x, body.y);
+    assert.ok(
+      r >= body.bandMin - 0.5 && r <= body.bandMax + 0.5,
+      `天体 ${body.id} 应约束在所属轨道带 [${body.bandMin}, ${body.bandMax}] 内，实际 ${r}`,
+    );
+  }
+
+  // 密集知识库全景外层密度控制（避免外圈密密麻麻）
+  const denseNodes = [
+    { id: "center:root", kind: "center" as const, ring: 0 as const, label: "All", parent_id: null, doc_count: 90, weight: 90, pinned: false },
+    { id: "domain:a", kind: "domain" as const, ring: 1 as const, label: "A", parent_id: "center:root", doc_count: 90, weight: 90, pinned: false },
+    { id: "topic:t1", kind: "topic" as const, ring: 2 as const, label: "T1", parent_id: "domain:a", doc_count: 90, weight: 90, pinned: false },
+    ...Array.from({ length: 90 }, (_, i) => ({
+      id: `doc:d_${i}`,
+      kind: "document" as const,
+      ring: 3 as const,
+      label: `Doc ${i}`,
+      parent_id: "topic:t1",
+      doc_count: 1,
+      weight: 1,
+      pinned: i === 0,
+      doc_id: `d_${i}`,
+    })),
+  ];
+  const denseLayout = computeRadialAtlasLayout({
+    schema_version: "savalet.knowledge_atlas.v1",
+    audience: "owner",
+    readonly: false,
+    mode: "semantic",
+    partition_id: null,
+    partition_name: "All",
+    center_id: "center:root",
+    generated_at: "2026-11-26T00:00:00.000Z",
+    sync: { compiling: false, compiler: "deterministic_semantic", degraded: false, pending_docs: 0, last_compiled_at: null, source_snapshot: "s" },
+    stats: { total_docs: 90, visible_docs: 90, domains: 1, topics: 1, tags: 0, pinned: 1, recently_active_docs: 0 },
+    partitions: [],
+    nodes: denseNodes,
+    edges: [],
+  });
+  const shownDocs = denseLayout.nodes.filter((n) => n.node.kind === "document");
+  assert.ok(shownDocs.length <= 56, "全景外层应自动控制密度上限避免密密麻麻");
+  assert.ok(shownDocs.some((n) => n.node.id === "doc:d_0"), "钉选文档在密度收敛时必须保留");
+  assert.ok(denseLayout.hiddenDocsTotal >= 34);
 
   const focused = computeFocusedSet(
     {
