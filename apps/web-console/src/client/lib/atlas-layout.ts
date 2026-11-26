@@ -390,21 +390,35 @@ export function computeRadialAtlasLayout(
         for (const doc of childrenByParent.get(t.id) ?? []) visibleDocIds.add(doc.id);
       }
     } else {
-      const remainingPool: AtlasNode[] = [];
-      const perTopicCap = Math.max(1, Math.min(2, Math.floor(maxDocs / Math.max(1, allTopics.length))));
-      for (const t of allTopics) {
-        const docs = [...(childrenByParent.get(t.id) ?? [])].sort(
+      // 按专题轮询分配全景文档名额：多专题大库每专题上限 3 篇，少专题小库按比例放宽至多 8 篇（钉选不受限），确保 360° 均衡不扎堆
+      const maxPerTopic = Math.min(8, Math.max(3, Math.ceil(maxDocs / Math.max(1, allTopics.length))));
+      const queues = allTopics.map((t) => ({
+        topicId: t.id,
+        docs: [...(childrenByParent.get(t.id) ?? [])].sort(
           (a, b) => docPriorityScore(b) - docPriorityScore(a),
-        );
-        docs.forEach((doc, idx) => {
-          if (doc.pinned || idx < perTopicCap) visibleDocIds.add(doc.id);
-          else remainingPool.push(doc);
-        });
+        ),
+        taken: 0,
+      }));
+      // 1. 先全部保留钉选文档
+      for (const q of queues) {
+        for (const doc of q.docs) {
+          if (doc.pinned) {
+            visibleDocIds.add(doc.id);
+            q.taken += 1;
+          }
+        }
       }
-      remainingPool.sort((a, b) => docPriorityScore(b) - docPriorityScore(a));
-      for (const doc of remainingPool) {
-        if (visibleDocIds.size >= maxDocs) break;
-        visibleDocIds.add(doc.id);
+      // 2. 按专题轮询均衡补齐（round-robin），确保 360° 外环疏朗均衡
+      for (let round = 0; round < maxPerTopic && visibleDocIds.size < maxDocs; round += 1) {
+        for (const q of queues) {
+          if (visibleDocIds.size >= maxDocs) break;
+          if (q.taken >= maxPerTopic) continue;
+          const nextDoc = q.docs.find((d) => !visibleDocIds.has(d.id));
+          if (nextDoc) {
+            visibleDocIds.add(nextDoc.id);
+            q.taken += 1;
+          }
+        }
       }
     }
 

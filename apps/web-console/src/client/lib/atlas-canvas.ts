@@ -103,8 +103,13 @@ interface LabelBox {
   y2: number;
 }
 
-const MIN_ZOOM = 0.38;
-const MAX_ZOOM = 3.2;
+interface InteractiveLabelRect extends LabelBox {
+  nodeId: string;
+}
+
+/** 相对 FIT 基准的缩放范围：防止缩得过小成一团，也保证放大细节充裕。 */
+const MIN_RELATIVE_ZOOM = 0.78;
+const MAX_RELATIVE_ZOOM = 3.8;
 
 function readCssPalette(el: HTMLElement): AtlasCanvasPalette {
   const cs = window.getComputedStyle(el);
@@ -182,6 +187,12 @@ export function createAtlasCanvasController(
   let pointerScreenY = 0;
   let pointerInside = false;
 
+  /** 标签防闪现滞回状态（记录每节点标签平滑透明度与上一帧可见态）以及可点击文字热区。 */
+  const labelAlphaMap = new Map<string, number>();
+  const labelVisibleSet = new Set<string>();
+  let interactiveLabels: InteractiveLabelRect[] = [];
+  let labelFadeActive = false;
+
   let dragging = false;
   let dragMoved = false;
   let dragPointerId = -1;
@@ -194,7 +205,28 @@ export function createAtlasCanvasController(
 
   let rafId = 0;
   let lastFrameTs = 0;
+  let lastStepDt = 0.016;
   let destroyed = false;
+
+  function minZoomBound(): number {
+    return Math.max(0.42, fitScale * MIN_RELATIVE_ZOOM);
+  }
+
+  function maxZoomBound(): number {
+    return Math.max(2.6, fitScale * MAX_RELATIVE_ZOOM);
+  }
+
+  function clampZoom(z: number): number {
+    return Math.min(maxZoomBound(), Math.max(minZoomBound(), z));
+  }
+
+  /** 放大时节点采用次线性点径增长（类似地图/Obsidian），真正拉开相邻节点留白。 */
+  function visualWorldRadius(baseRadius: number): number {
+    const rel = camera.zoom / Math.max(0.35, fitScale);
+    if (rel <= 1) return baseRadius;
+    const screenScale = Math.pow(rel, 0.68);
+    return baseRadius * (screenScale / rel);
+  }
 
   function computeFitScale(): number {
     if (!layout) return 1;
@@ -203,7 +235,7 @@ export function createAtlasCanvasController(
     const usableH = Math.max(240, height - 76);
     const minSide = Math.min(usableW, usableH);
     const diameter = layout.boundsRadius * 2;
-    return Math.min(1.35, Math.max(0.42, (minSide * 0.94) / diameter));
+    return Math.min(1.35, Math.max(0.5, (minSide * 0.94) / diameter));
   }
 
   function fitCenterY(scale: number): number {
@@ -223,9 +255,15 @@ export function createAtlasCanvasController(
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
     fitScale = computeFitScale();
-    if (Math.abs(camera.targetZoom - prevFit) < 0.03 && Math.abs(camera.targetX) < 2 && Math.abs(camera.targetY) < 2) {
+    if (Math.abs(camera.targetZoom - prevFit) < 0.03 && Math.abs(camera.targetX) < 2) {
+      const cy = fitCenterY(fitScale);
       camera.zoom = fitScale;
       camera.targetZoom = fitScale;
+      camera.y = cy;
+      camera.targetY = cy;
+    } else {
+      camera.zoom = clampZoom(camera.zoom);
+      camera.targetZoom = clampZoom(camera.targetZoom);
     }
     requestFrame();
   }
@@ -250,11 +288,11 @@ export function createAtlasCanvasController(
     let bestNode: AtlasNode | null = null;
     let bestDistSq = Number.POSITIVE_INFINITY;
 
-    // 优先命中上层节点（center/domain > topic > document > tag），并给小点足够友好的点击热区
-    const hitPadWorld = Math.max(6, 10 / camera.zoom);
+    // 1. 优先命中圆点本体（附带友好触控/鼠标热区）
+    const hitPadWorld = Math.max(6, 9 / camera.zoom);
     for (let i = 0; i < physics.bodies.length; i += 1) {
       const b = physics.bodies[i]!;
-      const hitR = b.radius + hitPadWorld;
+      const hitR = visualWorldRadius(b.radius) + hitPadWorld;
       const dx = wx - b.x;
       const dy = wy - b.y;
       const dSq = dx * dx + dy * dy;
@@ -266,7 +304,17 @@ export function createAtlasCanvasController(
         }
       }
     }
-    return bestNode;
+    if (bestNode) return bestNode;
+
+    // 2. 命中屏幕上已显示的节点标题文字（悬停或点击文字同样生效）
+    for (let i = 0; i < interactiveLabels.length; i += 1) {
+      const rect = interactiveLabels[i]!;
+      if (sx >= rect.x1 - 3 && sx <= rect.x2 + 3 && sy >= rect.y1 - 2 && sy <= rect.y2 + 2) {
+        const item = layout.nodeById.get(rect.nodeId);
+        if (item) return item.node;
+      }
+    }
+    return null;
   }
 
   function reportZoomIfChanged(): void {
@@ -362,7 +410,7 @@ export function createAtlasCanvasController(
 
       if (link.kind === "tag") {
         ctx.strokeStyle = isActiveEdge ? palette.edgeTagActive : palette.edgeTag;
-        ctx.lineWidth = (isActiveEdge ? 1.25 : 0.75) * invZoom;
+        ctx.lineWidth = (isActiveEdge ? 1.35 : 0.85) * invZoom;
         ctx.setLineDash([3 * invZoom, 3.5 * invZoom]);
         const mx = (src.x + dst.x) * 0.43;
         const my = (src.y + dst.y) * 0.43;
@@ -372,7 +420,7 @@ export function createAtlasCanvasController(
         ctx.stroke();
       } else {
         ctx.strokeStyle = isActiveEdge ? palette.edgeHierarchyActive : palette.edgeHierarchy;
-        ctx.lineWidth = (isActiveEdge ? 1.45 : 0.85) * invZoom;
+        ctx.lineWidth = (isActiveEdge ? 1.55 : 1.0) * invZoom;
         const ctrl = computeControlPointForHierarchy(src.x, src.y, src.visualRing, dst.x, dst.y);
         ctx.beginPath();
         ctx.moveTo(src.x, src.y);
@@ -394,7 +442,7 @@ export function createAtlasCanvasController(
       const n = item.node;
       const isSelected = config.selectedId === n.id;
       const isHovered = hoveredId === n.id;
-      const r = body.radius + body.glow * 1.35;
+      const r = visualWorldRadius(body.radius) + body.glow * (1.35 * invZoom);
 
       ctx.save();
       ctx.globalAlpha = Math.max(0.14, Math.min(1, body.alpha));
@@ -492,8 +540,13 @@ export function createAtlasCanvasController(
     }
     ctx.restore();
 
-    // 2. 节点文字标签（按优先级排序 + AABB 防碰撞 + 随缩放自动揭示 L2/L3 细节）
+    // 2. 节点文字标签（双边距滞回碰撞 + 200ms 平滑淡入淡出，彻底杜绝缓行或缩放时文字闪现）
     const relZoom = camera.zoom / Math.max(0.35, fitScale);
+    const labelFadeLerp = 1 - Math.exp(-9.5 * lastStepDt);
+    const nextInteractiveLabels: InteractiveLabelRect[] = [];
+    const nextVisibleSet = new Set<string>();
+    labelFadeActive = false;
+
     const labelCandidates = drawOrder
       .map(({ body, item }) => {
         const n = item.node;
@@ -520,17 +573,16 @@ export function createAtlasCanvasController(
           eligible = true;
         } else if (n.kind === "tag") {
           priority = 520 + (inActiveFocus ? 200 : 0) + n.doc_count;
-          eligible = relZoom >= 0.72 || inActiveFocus;
+          eligible = relZoom >= 0.78 || inActiveFocus;
         } else if (n.kind === "topic") {
           priority = 420 + (inActiveFocus ? 240 : 0) + Math.min(40, n.doc_count);
-          eligible = item.showLabelByDefault || inActiveFocus || relZoom >= 1.12;
+          eligible = item.showLabelByDefault || inActiveFocus || relZoom >= 1.15;
         } else if (n.kind === "document") {
           priority = 220 + (inActiveFocus ? 280 : 0);
           eligible = item.showLabelByDefault || inActiveFocus || relZoom >= 1.55;
         }
         return { body, item, priority, eligible, isSelected, isHovered };
       })
-      .filter((c) => c.eligible && c.body.alpha > 0.22)
       .sort((a, b) => b.priority - a.priority);
 
     ctx.save();
@@ -538,9 +590,7 @@ export function createAtlasCanvasController(
     for (const c of labelCandidates) {
       const n = c.item.node;
       const pos = worldToScreen(c.body.x, c.body.y);
-      if (pos.sx < -80 || pos.sx > width + 80 || pos.sy < -30 || pos.sy > height + 30) {
-        continue;
-      }
+      const offscreen = pos.sx < -90 || pos.sx > width + 90 || pos.sy < -34 || pos.sy > height + 34;
 
       const fontSize =
         n.kind === "center"
@@ -549,9 +599,7 @@ export function createAtlasCanvasController(
             ? 12
             : n.kind === "topic"
               ? 11
-              : n.kind === "tag"
-                ? 10.5
-                : 10.5;
+              : 10.5;
       const weight =
         n.kind === "center" || c.isSelected || c.isHovered
           ? "650"
@@ -566,32 +614,71 @@ export function createAtlasCanvasController(
         : truncateText(n.label, n.kind === "domain" ? 14 : 18);
 
       const angle = Math.atan2(c.body.y, c.body.x);
-      const screenR = c.body.radius * camera.zoom;
+      const screenR = visualWorldRadius(c.body.radius) * camera.zoom;
       const off = computeLabelOffset(angle, screenR, c.body.visualRing);
       const lx = pos.sx + off.labelDx;
       const ly = pos.sy + off.labelDy;
 
       const tw = ctx.measureText(rawLabel).width;
-      const x1 =
+      const baseX1 =
         off.labelAnchor === "start"
-          ? lx - 2
+          ? lx
           : off.labelAnchor === "end"
-            ? lx - tw - 2
-            : lx - tw * 0.5 - 2;
-      const box: LabelBox = {
-        x1,
-        y1: ly - fontSize * 0.62,
-        x2: x1 + tw + 4,
-        y2: ly + fontSize * 0.62,
+            ? lx - tw
+            : lx - tw * 0.5;
+      const rawBox: LabelBox = {
+        x1: baseX1,
+        y1: ly - fontSize * 0.58,
+        x2: baseX1 + tw,
+        y2: ly + fontSize * 0.58,
+      };
+
+      // 滞回边距：已经显示的标签用紧凑边距（防抖动退出），新进入的标签需更宽敞留白（防擦边闪入）
+      const wasVisible = labelVisibleSet.has(n.id);
+      const padX = wasVisible ? 3 : 10;
+      const padY = wasVisible ? 2 : 6;
+      const testBox: LabelBox = {
+        x1: rawBox.x1 - padX,
+        y1: rawBox.y1 - padY,
+        x2: rawBox.x2 + padX,
+        y2: rawBox.y2 + padY,
       };
 
       const forceShow = c.isSelected || c.isHovered || n.kind === "center";
-      if (!forceShow && placedBoxes.some((existing) => boxesOverlap(existing, box))) {
-        continue;
+      let wantsVisible = false;
+      if (!offscreen && c.eligible && c.body.alpha > 0.22) {
+        if (forceShow || !placedBoxes.some((existing) => boxesOverlap(existing, testBox))) {
+          wantsVisible = true;
+          nextVisibleSet.add(n.id);
+          placedBoxes.push({
+            x1: rawBox.x1 - 5,
+            y1: rawBox.y1 - 3,
+            x2: rawBox.x2 + 5,
+            y2: rawBox.y2 + 3,
+          });
+        }
       }
-      placedBoxes.push(box);
 
-      ctx.globalAlpha = Math.min(1, c.body.alpha * (c.isSelected || c.isHovered ? 1 : 0.94));
+      const prevAlpha = labelAlphaMap.get(n.id) ?? (wantsVisible ? 1 : 0);
+      const targetLabelAlpha = wantsVisible ? 1 : 0;
+      const nextAlpha = forceShow
+        ? 1
+        : prevAlpha + (targetLabelAlpha - prevAlpha) * labelFadeLerp;
+      if (Math.abs(targetLabelAlpha - nextAlpha) > 0.015) {
+        labelFadeActive = true;
+        labelAlphaMap.set(n.id, nextAlpha);
+      } else {
+        labelAlphaMap.set(n.id, targetLabelAlpha);
+      }
+
+      const finalAlpha = Math.min(1, nextAlpha * c.body.alpha * (c.isSelected || c.isHovered ? 1 : 0.94));
+      if (finalAlpha < 0.04 || offscreen) continue;
+
+      if (wantsVisible) {
+        nextInteractiveLabels.push({ nodeId: n.id, ...rawBox });
+      }
+
+      ctx.globalAlpha = finalAlpha;
       ctx.textAlign =
         off.labelAnchor === "start"
           ? "left"
@@ -613,6 +700,10 @@ export function createAtlasCanvasController(
       ctx.fillText(rawLabel, lx, ly);
     }
     ctx.restore();
+
+    labelVisibleSet.clear();
+    for (const id of nextVisibleSet) labelVisibleSet.add(id);
+    interactiveLabels = nextInteractiveLabels;
 
     // 3. 悬停极简瑞士风微提示条（精确显示全名与覆盖文档数，替代嘈杂的 +N 药丸）
     if (hoveredId && !dragging) {
@@ -661,6 +752,7 @@ export function createAtlasCanvasController(
     }
 
     const dt = lastFrameTs > 0 ? Math.min(0.05, Math.max(0.001, (nowTs - lastFrameTs) / 1000)) : 0.016;
+    lastStepDt = dt;
     lastFrameTs = nowTs;
 
     let needMoreFrames = false;
@@ -716,6 +808,7 @@ export function createAtlasCanvasController(
     }
 
     renderFrame();
+    if (labelFadeActive) needMoreFrames = true;
 
     if (needMoreFrames || dragging) {
       rafId = window.requestAnimationFrame(stepAndDraw);
@@ -836,7 +929,7 @@ export function createAtlasCanvasController(
     // 兼容触控板平滑小步长与鼠标滚轮大步长
     const delta = Math.max(-140, Math.min(140, event.deltaY));
     const factor = Math.exp(-delta * 0.0018);
-    const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, camera.targetZoom * factor));
+    const nextZoom = clampZoom(camera.targetZoom * factor);
 
     // 计算当前目标相机下鼠标指向的世界坐标，确保缩放后该世界点仍停留在鼠标正下方
     const wx = (sx - width * 0.5) / camera.targetZoom - camera.targetX;
@@ -883,6 +976,9 @@ export function createAtlasCanvasController(
       physics = nextLayout ? createAtlasPhysicsState(nextLayout) : null;
       fitScale = computeFitScale();
       if (resetCamera) {
+        labelAlphaMap.clear();
+        labelVisibleSet.clear();
+        interactiveLabels = [];
         const cy = fitCenterY(fitScale);
         camera.x = 0;
         camera.y = cy;
@@ -913,13 +1009,12 @@ export function createAtlasCanvasController(
     },
 
     zoomBy(factor) {
-      camera.targetZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, camera.targetZoom * factor));
+      camera.targetZoom = clampZoom(camera.targetZoom * factor);
       requestFrame();
     },
 
     setZoomAbsolute(relativeScale) {
-      const target = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, fitScale * relativeScale));
-      camera.targetZoom = target;
+      camera.targetZoom = clampZoom(fitScale * relativeScale);
       requestFrame();
     },
 
@@ -944,7 +1039,7 @@ export function createAtlasCanvasController(
       const idx = physics.indexById.get(nodeId);
       if (idx === undefined) return false;
       const body = physics.bodies[idx]!;
-      const targetZoom = Math.min(MAX_ZOOM, Math.max(camera.targetZoom, fitScale * 1.35));
+      const targetZoom = clampZoom(Math.max(camera.targetZoom, fitScale * 1.35));
       camera.targetZoom = targetZoom;
       // 略微向左偏置圆心，给右侧弹出的 IN FOCUS 详情卡留出视野
       const rightCardOffset = width > 900 ? -120 / targetZoom : 0;
