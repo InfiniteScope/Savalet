@@ -29,13 +29,48 @@ export interface UserProfileExportOptions {
   include_drafts?: boolean;
 }
 
+export interface KnowledgeFileMetadata {
+  rel_path: string;
+  mime: string;
+  title?: string;
+  size_bytes?: number;
+  source_updated_at?: string;
+}
+
 export interface KnowledgeProfileSource {
   workspace_id: string;
   workspace_name: string;
   visibility: string;
   file_count: number;
-  sample_files: Array<{ rel_path: string; mime: string }>;
+  sample_files: KnowledgeFileMetadata[];
   excerpts: Array<{ rel_path: string; text: string }>;
+}
+
+export interface ConversationProfileTurn {
+  role: "user" | "assistant";
+  text: string;
+  created_at?: string;
+  evidence_refs?: string[];
+  route?: string;
+}
+
+export interface ConversationProfileSource {
+  session_id: string;
+  title: string;
+  partition_id?: string | null;
+  updated_at?: string;
+  turns: ConversationProfileTurn[];
+}
+
+export interface ProfileSynthesisOptions {
+  /** 历史会话列表（含用户提问与 Savalet 回复），用于程序化归纳对话偏好、高频主题与协作方式。 */
+  conversations?: readonly ConversationProfileSource[];
+  /**
+   * 归纳模式：
+   * - "programmatic"：纯程序化分析目录与对话（0 LLM 调用），快速稳定且零额度开销；
+   * - "hybrid"：在程序化分析之上，可选叠加一次轻量 LLM 补充润色（若无模型则自动回退）。
+   */
+  mode?: "programmatic" | "hybrid";
 }
 
 export interface UserProfileService {
@@ -52,6 +87,13 @@ export interface UserProfileService {
     decision: Exclude<UserProfileStatus, "draft">,
   ): Promise<UserProfileEntry>;
 
+  /** 批量审核草稿（仅对当前处于 draft 状态的条目生效，原子落盘一次）。 */
+  reviewDraftsBatch?(
+    ctx: RequestContext,
+    entryIds: readonly string[],
+    decision: Exclude<UserProfileStatus, "draft">,
+  ): Promise<UserProfileEntry[]>;
+
   /** 删除指定条目（允许主人清理历史误判或过期画像；guest 永远禁止）。 */
   deleteEntry?(ctx: RequestContext, entryId: string): Promise<boolean>;
 
@@ -67,16 +109,17 @@ export interface UserProfileService {
     options: UserProfileExportOptions,
   ): Promise<UserProfileExport>;
 
-  /** 在本地对话结束后用快模型异步/按需提炼隐式偏好草稿。 */
+  /** 在本地对话结束后提炼隐式偏好草稿（程序化预筛 + 规范键名兜底）。 */
   extractImplicitDrafts(
     ctx: RequestContext,
     conversationSnippet: string,
   ): Promise<UserProfileEntry[]>;
 
-  /** 基于已索引私有知识库目录、文件清单与正文摘录归纳用户兴趣、技术栈与工作流草稿。 */
+  /** 基于已索引私有知识库目录、文件清单、正文摘录与历史对话归纳用户画像草稿。 */
   synthesizeFromKnowledge?(
     ctx: RequestContext,
     sources: readonly KnowledgeProfileSource[],
+    options?: ProfileSynthesisOptions,
   ): Promise<UserProfileEntry[]>;
 }
 
@@ -92,3 +135,18 @@ export {
   UserProfileError,
 } from "./service.ts";
 export type { UserProfileErrorCode } from "./service.ts";
+export {
+  buildAgentProfileMarkdown,
+  CATEGORY_TITLES,
+  humanizeProfileKey,
+} from "./formatter.ts";
+export {
+  analyzeKnowledgeSourcesProgrammatically,
+  type ProgrammaticCandidate,
+} from "./knowledge-analyzer.ts";
+export {
+  analyzeConversationHistoryProgrammatically,
+  extractCanonicalDialogueDrafts,
+  hasPotentialPreferenceCue,
+  isInterrogativeQuestion,
+} from "./conversation-analyzer.ts";

@@ -545,3 +545,155 @@ test("synthesizeFromKnowledge distills drafts from private indexed workspaces an
     { llm },
   );
 });
+
+test("programmatic synthesis analyzes knowledge base + conversation history with zero LLM calls and outputs Agent-ready Markdown", async () => {
+  const llm = new MockLlmGateway({
+    replies: [{ text: JSON.stringify({ entries: [] }) }],
+  });
+
+  await withService(
+    async (service) => {
+      const ctx = ownerCtx();
+      const recentIso = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+      const created = await service.synthesizeFromKnowledge!(
+        ctx,
+        [
+          {
+            workspace_id: "ws_savalet",
+            workspace_name: "数学建模与代码库",
+            visibility: "ws:savalet",
+            file_count: 12,
+            sample_files: [
+              { rel_path: "2026五一杯/data_clean.py", mime: "text/x-python", source_updated_at: recentIso },
+              { rel_path: "2026五一杯/ahp_model.py", mime: "text/x-python", source_updated_at: recentIso },
+              { rel_path: "2026五一杯/paper.tex", mime: "application/x-tex", source_updated_at: recentIso },
+              { rel_path: "常用代码库/tarjan.ts", mime: "text/typescript" },
+              { rel_path: "常用代码库/tarjan.test.ts", mime: "text/typescript" },
+              { rel_path: "常用代码库/package.json", mime: "application/json" },
+              { rel_path: "统计建模参考/2024国赛优秀论文.pdf", mime: "application/pdf" },
+              { rel_path: "统计建模参考/回归分析笔记.md", mime: "text/markdown" },
+            ],
+            excerpts: [
+              {
+                rel_path: "2026五一杯/data_clean.py",
+                text: "import numpy as np\nimport pandas as pd\nfrom scipy import stats\n# 五一杯数据清洗与异常值检测",
+              },
+              {
+                rel_path: "统计建模参考/回归分析笔记.md",
+                text: "---\ntitle: 回归分析\n---\n$$y = \\beta_0 + \\beta_1 x$$\n```python\nimport pandas as pd\n```",
+              },
+            ],
+          },
+          {
+            workspace_id: "ws_blog",
+            workspace_name: "公开博客",
+            visibility: "blog-public",
+            file_count: 20,
+            sample_files: [{ rel_path: "rust_intro.md", mime: "text/markdown" }],
+            excerpts: [{ rel_path: "rust_intro.md", text: "Rust ownership guide" }],
+          },
+        ],
+        {
+          mode: "programmatic",
+          conversations: [
+            {
+              session_id: "ses_1",
+              title: "数学建模数据清洗方法梳理",
+              turns: [
+                { role: "user", text: "数学建模中有哪些常用的数据清洗方法，请用表格对比说明？" },
+                {
+                  role: "assistant",
+                  text: "| 方法 | 适用场景 |\n| --- | --- |\n| 3-Sigma / IQR | 异常值检测 |\n```python\ndf.dropna()\n```",
+                  evidence_refs: ["[ev_1] 2026五一杯/data_clean.py L1-30 (doc_1)"],
+                },
+                {
+                  role: "user",
+                  text: "太长了，以后先给结论，表达简洁一点，尽量用程序化代码实现，减少 LLM 调用。",
+                },
+              ],
+            },
+            {
+              session_id: "ses_2",
+              title: "图谱界面交互优化",
+              turns: [
+                { role: "user", text: "现在节点动效看着太花哨廉价，我要克制清爽的界面，并且一切基于高性能。" },
+                {
+                  role: "assistant",
+                  text: "已改为 Canvas 2D 平涂风格，消除重渲染卡顿。",
+                },
+              ],
+            },
+          ],
+        },
+      );
+
+      // 纯程序化模式必须 0 模型调用
+      assert.equal(llm.callCount, 0);
+      assert.ok(created.length >= 6, `应产出目录+对话多维度草稿，实际 ${created.length} 条`);
+      assert.ok(created.every((e) => e.status === "draft"));
+
+      const keys = new Set(created.map((e) => e.key));
+      assert.ok(keys.has("primary_domains"), "应归纳核心研究与关注领域");
+      assert.ok(keys.has("recent_focus"), "应识别近 30 天活跃重心");
+      assert.ok(keys.has("tech_stack"), "应识别 Python/TypeScript/LaTeX 技术栈");
+      assert.ok(keys.has("knowledge_workflow"), "应归纳知识沉淀与文档习惯");
+      assert.ok(keys.has("dialogue_focus"), "应结合历史问答与回复引用归纳高频主题");
+      assert.ok(keys.has("communication_style"), "应从对话反馈归纳表达风格");
+      assert.ok(keys.has("hard_constraints"), "应从对话纠偏归纳工程/性能/审美约束");
+
+      // 公开博客内容（Rust）不得混入私有知识库归纳结果
+      assert.ok(!created.some((e) => /Rust/i.test(e.value)), "公开博客不应参与私有画像归纳");
+
+      // 批量确认草稿生效
+      const confirmed = await service.reviewDraftsBatch!(
+        ctx,
+        created.map((e) => e.entry_id),
+        "active",
+      );
+      assert.equal(confirmed.length, created.length);
+      assert.ok(confirmed.every((e) => e.status === "active"));
+
+      // 导出 Agent-ready 自然语言 Markdown 简报
+      const exported = await service.exportProfile(ctx, {
+        scope_filter: ["global", "ws:savalet"],
+      });
+      assert.match(exported.markdown_snippet, /## User Preferences \(Scope: global \+ ws:savalet\)/);
+      assert.match(exported.markdown_snippet, /### 个人画像速览/);
+      assert.match(exported.markdown_snippet, /### 研究与关注领域/);
+      assert.match(exported.markdown_snippet, /\*\*核心研究与关注方向\*\*/);
+      assert.match(exported.markdown_snippet, /\*\*主力编程语言与工具栈\*\*/);
+      assert.match(exported.markdown_snippet, /### 边界与约束/);
+      assert.match(exported.markdown_snippet, /### 协作指引/);
+      assert.doesNotMatch(exported.markdown_snippet, /\[coding_style\]/);
+    },
+    { llm },
+  );
+});
+
+test("extractImplicitDrafts skips LLM calls on factual queries and emits canonical keys offline", async () => {
+  const llm = new MockLlmGateway({
+    replies: [{ text: JSON.stringify({ entries: [] }) }],
+  });
+  await withService(
+    async (service) => {
+      const skipped = await service.extractImplicitDrafts(
+        ownerCtx(),
+        "Tarjan 算法如何求强连通分量？",
+      );
+      assert.deepEqual(skipped, []);
+      assert.equal(llm.callCount, 0, "纯事实问答不得浪费 LLM 调用");
+    },
+    { llm },
+  );
+
+  await withService(async (service) => {
+    const drafts = await service.extractImplicitDrafts(
+      ownerCtx(),
+      "以后回答先给结论，不要长篇大论，尽量用程序化代码减少 LLM 调用。",
+    );
+    assert.ok(drafts.length >= 2);
+    assert.ok(drafts.every((d) => !/_[0-9a-f]{8}$/.test(d.key)), "离线提炼应产出规范键名而非随机哈希");
+    assert.ok(drafts.some((d) => d.key === "response_structure"));
+    assert.ok(drafts.some((d) => d.key === "engineering_constraints"));
+  });
+});

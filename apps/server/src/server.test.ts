@@ -467,6 +467,137 @@ test("admin profile list, confirm, reject and export stay inside owner scopes", 
   assert.equal(((await forbidden.json()) as Record<string, unknown>).error, "SCOPE_FORBIDDEN");
 });
 
+test("admin profile synthesize scans catalogRes.files and owner sessions programmatically and supports batch review", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-profile-synth-"));
+  const recentIso = new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString();
+  const ipc = createMockSavaletdClient({
+    files: [
+      {
+        file_id: "fl_py_1",
+        doc_id: "doc_py_1",
+        workspace_id: "ws_notes",
+        rel_path: "数学建模/data_clean.py",
+        mime: "text/x-python",
+        size_bytes: 512,
+        content_hash: "hash_py_1",
+        processing_depth: "full",
+        visibility: "ws:notes",
+        index_state: "indexed",
+        source_updated_at: recentIso,
+        indexed_at: recentIso,
+        error_message: null,
+      },
+      {
+        file_id: "fl_md_1",
+        doc_id: "doc_md_1",
+        workspace_id: "ws_notes",
+        rel_path: "数学建模/优化模型笔记.md",
+        mime: "text/markdown",
+        size_bytes: 820,
+        content_hash: "hash_md_1",
+        processing_depth: "full",
+        visibility: "ws:notes",
+        index_state: "indexed",
+        source_updated_at: recentIso,
+        indexed_at: recentIso,
+        error_message: null,
+      },
+      {
+        file_id: "fl_pub_1",
+        doc_id: "doc_pub_1",
+        workspace_id: "ws_blog_public",
+        rel_path: "posts/rust_guide.md",
+        mime: "text/markdown",
+        size_bytes: 300,
+        content_hash: "hash_pub_1",
+        processing_depth: "full",
+        visibility: "blog-public",
+        index_state: "indexed",
+        source_updated_at: recentIso,
+        indexed_at: recentIso,
+        error_message: null,
+      },
+    ],
+    evidences: [
+      {
+        evidence_id: "ev_py_1",
+        doc_id: "doc_py_1",
+        chunk_id: "ck_py_1",
+        title: "data_clean.py",
+        excerpt: "import numpy as np\nimport pandas as pd\n# 数学建模数据清洗",
+        locator: { workspace_id: "ws_notes", path: "数学建模/data_clean.py", start_line: 1, end_line: 10 },
+        visibility: "ws:notes",
+        content_version: "hash_py_1",
+        score: 1,
+      },
+    ],
+    changes: [],
+  });
+
+  const { base } = await startServer(t, { notesRoot, ipc });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  // 先产生一条真实主人会话，验证 synthesize 会一并读取持久化对话（用户提问 + Savalet 回复）
+  const chatRes = await postJson(
+    base,
+    "/api/chat",
+    {
+      message: "以后先给结论，尽量用程序化代码减少 LLM 调用，界面保持克制简洁。",
+      session_id: "ses_synth_hist",
+      workspace_id: "ws_notes",
+    },
+    headers,
+  );
+  assert.equal(chatRes.status, 200);
+
+  // 公开访客不得触发归纳
+  const guestSynth = await fetch(`${base}/api/admin/profile/synthesize`, { method: "POST" });
+  assert.equal(guestSynth.status, 403);
+
+  // 主人无 body 触发默认纯程序化归纳（同时覆盖 catalogRes.files 与持久化历史会话）
+  const synthRes = await fetch(`${base}/api/admin/profile/synthesize`, {
+    method: "POST",
+    headers,
+  });
+  assert.equal(synthRes.status, 200);
+  const synthBody = (await synthRes.json()) as {
+    created: UserProfileEntry[];
+    entries: UserProfileEntry[];
+    scanned_workspaces: number;
+    scanned_files: number;
+    scanned_sessions: number;
+    mode: string;
+  };
+  assert.equal(synthBody.mode, "programmatic");
+  assert.equal(synthBody.scanned_workspaces, 1);
+  assert.equal(synthBody.scanned_files, 2);
+  assert.ok(synthBody.scanned_sessions >= 1);
+  assert.ok(synthBody.created.length >= 4, `应归纳出目录与对话草稿，实际 ${synthBody.created.length}`);
+  assert.ok(synthBody.created.some((e) => e.key === "primary_domains"));
+  assert.ok(synthBody.created.some((e) => e.key === "tech_stack"));
+  assert.ok(synthBody.created.some((e) => e.key === "hard_constraints"));
+
+  // 批量确认所有新生成的草稿
+  const batchRes = await postJson(
+    base,
+    "/api/admin/profile/review-batch",
+    { action: "confirm", entry_ids: synthBody.created.map((e) => e.entry_id) },
+    headers,
+  );
+  assert.equal(batchRes.status, 200);
+  const batchBody = (await batchRes.json()) as { updated: UserProfileEntry[]; entries: UserProfileEntry[] };
+  assert.equal(batchBody.updated.length, synthBody.created.length);
+  assert.ok(batchBody.updated.every((e) => e.status === "active"));
+
+  // 导出验证自然语言 Agent 简报
+  const exportRes = await fetch(`${base}/api/admin/profile/export`, { headers });
+  assert.equal(exportRes.status, 200);
+  const exportBody = (await exportRes.json()) as UserProfileExport;
+  assert.match(exportBody.markdown_snippet, /### 个人画像速览/);
+  assert.match(exportBody.markdown_snippet, /### 协作指引/);
+  assert.doesNotMatch(exportBody.markdown_snippet, /Rust/);
+});
+
 test("default orchestrator pipeline answers a guest recent query with zero model calls", async (t) => {
   const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-"));
   const ipc = createMockSavaletdClient({

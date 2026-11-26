@@ -44,6 +44,7 @@ import {
   removePartitionRoot,
   reportClientLog,
   reviewProfile,
+  reviewProfileBatch,
   scanPartition,
   scanWorkspace,
   streamChat,
@@ -1439,24 +1440,76 @@ export function App() {
     [loadProfile, showToast],
   );
 
-  const handleSynthesizeProfile = useCallback(async (): Promise<void> => {
-    setProfileSynthesizing(true);
-    try {
-      const res = await synthesizeProfileFromKnowledge();
-      setProfileEntries(res.entries);
-      if (res.created.length > 0) {
+  const handleBatchReview = useCallback(
+    async (entryIds: string[], action: "confirm" | "reject"): Promise<void> => {
+      if (entryIds.length === 0) return;
+      setReviewingId("__batch__");
+      try {
+        const res = await reviewProfileBatch(entryIds, action);
+        setProfileEntries(res.entries);
         showToast(
-          `已从 ${res.scanned_workspaces} 个私有知识库归纳 ${res.created.length} 条画像草稿，请在下方审阅确认。`,
+          action === "confirm"
+            ? `已批量确认 ${res.updated.length} 条画像草稿生效。`
+            : `已批量驳回 ${res.updated.length} 条画像草稿。`,
         );
-      } else {
-        showToast("已扫描当前私有知识库，暂无新增画像草稿。");
+      } catch (error) {
+        showToast(describeError(error, "批量审核失败"), "error");
+      } finally {
+        setReviewingId(null);
       }
+    },
+    [showToast],
+  );
+
+  const handleSynthesizeProfile = useCallback(
+    async (mode: "programmatic" | "hybrid" = "programmatic"): Promise<void> => {
+      setProfileSynthesizing(true);
+      try {
+        const res = await synthesizeProfileFromKnowledge(mode);
+        setProfileEntries(res.entries);
+        const wsCount = res.scanned_workspaces ?? 0;
+        const fileCount = res.scanned_files ?? 0;
+        const sesCount = res.scanned_sessions ?? 0;
+        const modeLabel = mode === "hybrid" ? "程序化 + AI 润色" : "纯程序化（0 模型调用）";
+        if (res.created.length > 0) {
+          showToast(
+            `${modeLabel}扫描 ${wsCount} 个私有工作区（${fileCount} 份文档）与 ${sesCount} 段对话，归纳 ${res.created.length} 条画像草稿，请审阅确认。`,
+          );
+        } else {
+          showToast(
+            `已扫描 ${wsCount} 个私有工作区（${fileCount} 份文档）与 ${sesCount} 段对话，现有已生效画像已覆盖最新发现。`,
+          );
+        }
+      } catch (error) {
+        showToast(describeError(error, "从知识库归纳画像失败"), "error");
+      } finally {
+        setProfileSynthesizing(false);
+      }
+    },
+    [showToast],
+  );
+
+  const handleCopyAgentBrief = useCallback(async (): Promise<boolean> => {
+    setExporting(true);
+    try {
+      const payload = await exportProfile(exportScope, includeDrafts);
+      const text = String(payload.markdown_snippet ?? "").trim();
+      const entriesCount = Array.isArray(payload.entries) ? payload.entries.length : 0;
+      if (entriesCount === 0) {
+        showToast("当前范围暂无可导出的已生效条目；请先确认草稿或勾选「包含待审核草稿」。", "error");
+        return false;
+      }
+      await navigator.clipboard.writeText(text);
+      setExportPreview({ format: "markdown", text });
+      showToast(`已复制 Agent 画像简报（含 ${entriesCount} 条偏好），可直接粘贴给任意 AI Agent。`);
+      return true;
     } catch (error) {
-      showToast(describeError(error, "从知识库归纳画像失败"), "error");
+      showToast(describeError(error, "复制 Agent 画像失败"), "error");
+      return false;
     } finally {
-      setProfileSynthesizing(false);
+      setExporting(false);
     }
-  }, [showToast]);
+  }, [exportScope, includeDrafts, showToast]);
 
   const handleDeleteProfileEntry = useCallback(
     async (entryId: string): Promise<void> => {
@@ -2410,8 +2463,10 @@ export function App() {
                     exportPreview={exportPreview}
                     exporting={exporting}
                     onRefresh={() => void loadProfile()}
-                    onSynthesizeFromKnowledge={() => void handleSynthesizeProfile()}
+                    onSynthesizeFromKnowledge={(mode) => void handleSynthesizeProfile(mode)}
                     onReview={(entryId, action) => void handleReview(entryId, action)}
+                    onBatchReview={(entryIds, action) => void handleBatchReview(entryIds, action)}
+                    onCopyAgentBrief={handleCopyAgentBrief}
                     onDeleteEntry={(entryId) => void handleDeleteProfileEntry(entryId)}
                     onAddEntry={handleAddProfile}
                     onExportScopeChange={setExportScope}

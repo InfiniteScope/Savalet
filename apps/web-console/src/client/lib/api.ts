@@ -660,17 +660,39 @@ export async function reviewProfile(
   });
 }
 
-export async function synthesizeProfileFromKnowledge(): Promise<{
+export async function reviewProfileBatch(
+  entryIds: string[],
+  action: "confirm" | "reject",
+): Promise<{ updated: ProfileEntry[]; entries: ProfileEntry[] }> {
+  return requestJson<{ updated: ProfileEntry[]; entries: ProfileEntry[] }>(
+    "/api/admin/profile/review-batch",
+    {
+      method: "POST",
+      body: JSON.stringify({ entry_ids: entryIds, action }),
+    },
+  );
+}
+
+export async function synthesizeProfileFromKnowledge(
+  mode: "programmatic" | "hybrid" = "programmatic",
+): Promise<{
   created: ProfileEntry[];
   entries: ProfileEntry[];
   scanned_workspaces: number;
+  scanned_files?: number;
+  scanned_sessions?: number;
+  mode?: "programmatic" | "hybrid";
 }> {
   return requestJson<{
     created: ProfileEntry[];
     entries: ProfileEntry[];
     scanned_workspaces: number;
+    scanned_files?: number;
+    scanned_sessions?: number;
+    mode?: "programmatic" | "hybrid";
   }>("/api/admin/profile/synthesize", {
     method: "POST",
+    body: JSON.stringify({ mode }),
   });
 }
 

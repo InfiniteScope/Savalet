@@ -14,7 +14,7 @@ import type {
   ProfileEntry,
   WorkspaceInfo,
 } from "../lib/types.ts";
-import { ChevronDownIcon, PlusIcon, RefreshIcon, TrashIcon } from "./icons.tsx";
+import { CheckIcon, ChevronDownIcon, CopyIcon, PlusIcon, RefreshIcon, TrashIcon } from "./icons.tsx";
 
 export interface WorkspaceAddInput {
   root_path: string;
@@ -384,8 +384,10 @@ export interface ProfileSectionProps {
   canManage: boolean;
   workspaces: WorkspaceInfo[];
   onRefresh: () => void;
-  onSynthesizeFromKnowledge?: () => void;
+  onSynthesizeFromKnowledge?: (mode?: "programmatic" | "hybrid") => void;
   onReview: (entryId: string, action: "confirm" | "reject") => void;
+  onBatchReview?: (entryIds: string[], action: "confirm" | "reject") => void;
+  onCopyAgentBrief?: () => Promise<boolean>;
   onDeleteEntry?: (entryId: string) => void;
   reviewingId: string | null;
   onAddEntry: (input: ManualProfileInput) => Promise<void>;
@@ -406,12 +408,62 @@ const STATUS_LABEL: Record<ProfileEntry["status"], string> = {
 };
 
 const CATEGORY_OPTIONS: { value: string; label: string }[] = [
-  { value: "communication", label: "沟通风格" },
-  { value: "coding_style", label: "编码习惯" },
   { value: "interest", label: "关注领域" },
-  { value: "workflow", label: "工作流" },
-  { value: "constraint", label: "约束红线" },
+  { value: "coding_style", label: "技术栈与编码" },
+  { value: "workflow", label: "工作与学习习惯" },
+  { value: "communication", label: "沟通与表达" },
+  { value: "constraint", label: "边界与约束" },
 ];
+
+const CATEGORY_LABEL_MAP: Record<string, string> = {
+  interest: "关注领域",
+  coding_style: "技术栈与编码",
+  workflow: "工作习惯",
+  communication: "沟通风格",
+  constraint: "约束红线",
+};
+
+const PROFILE_KEY_TITLES: Record<string, string> = {
+  primary_domains: "核心研究与关注方向",
+  knowledge_domains: "核心知识库领域",
+  recent_focus: "近期活跃重心",
+  dialogue_focus: "近期对话高频主题",
+  tech_stack: "主力编程语言与工具栈",
+  preferred_languages: "偏好编程语言",
+  preferred_language: "偏好编程语言",
+  coding_conventions: "编码规范与工程风格",
+  code_example_style: "代码示例风格",
+  knowledge_workflow: "知识沉淀与文档习惯",
+  document_formats: "常用资料载体",
+  collaboration_pattern: "与 AI 协作方式",
+  communication_style: "沟通与表达风格",
+  response_structure: "回答结构偏好",
+  answer_structure: "回答结构偏好",
+  response_conciseness: "篇幅与信息密度",
+  response_depth: "分析深度要求",
+  language_preference: "交流语言习惯",
+  visual_design_taste: "界面审美与设计倾向",
+  engineering_constraints: "工程与性能约束",
+  hard_constraints: "核心红线与避坑约束",
+  custom_constraints: "个性化约束",
+};
+
+function profileEntryTitle(category: string, key: string): string {
+  if (PROFILE_KEY_TITLES[key]) return PROFILE_KEY_TITLES[key];
+  if (/^(communication|coding_style|interest|workflow|constraint)_[0-9a-f]{8}$/.test(key)) {
+    return `${CATEGORY_LABEL_MAP[category] ?? "个人偏好"}要点`;
+  }
+  return key;
+}
+
+function sourceBadgeLabel(entry: ProfileEntry): string {
+  const sid = entry.evidence?.source_session_id ?? "";
+  if (sid === "knowledge_synthesis") return "目录分析";
+  if (sid === "conversation_synthesis") return "对话分析";
+  if (sid === "manual_webui") return "手动添加";
+  if (entry.origin === "explicit") return "显式记住";
+  return "对话提炼";
+}
 
 function statusClass(status: ProfileEntry["status"]): string {
   if (status === "draft") return "tag tag-draft";
@@ -428,6 +480,8 @@ export function ProfileSection({
   onRefresh,
   onSynthesizeFromKnowledge,
   onReview,
+  onBatchReview,
+  onCopyAgentBrief,
   onDeleteEntry,
   reviewingId,
   onAddEntry,
@@ -441,6 +495,8 @@ export function ProfileSection({
   exporting,
 }: ProfileSectionProps) {
   const [copied, setCopied] = useState(false);
+  const [briefCopied, setBriefCopied] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "draft" | "rejected">("all");
   const [formOpen, setFormOpen] = useState(false);
   const [scope, setScope] = useState("global");
   const [category, setCategory] = useState("communication");
@@ -478,6 +534,15 @@ export function ProfileSection({
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
       setCopied(false);
+    }
+  };
+
+  const triggerQuickCopyBrief = async (): Promise<void> => {
+    if (!onCopyAgentBrief) return;
+    const ok = await onCopyAgentBrief();
+    if (ok) {
+      setBriefCopied(true);
+      window.setTimeout(() => setBriefCopied(false), 2000);
     }
   };
 
@@ -524,26 +589,53 @@ export function ProfileSection({
     }
   };
 
+  const draftIds = entries.filter((entry) => entry.status === "draft").map((entry) => entry.entry_id);
   const counts = {
-    draft: entries.filter((entry) => entry.status === "draft").length,
+    all: entries.length,
+    draft: draftIds.length,
     active: entries.filter((entry) => entry.status === "active").length,
     rejected: entries.filter((entry) => entry.status === "rejected").length,
   };
+  const visibleEntries =
+    statusFilter === "all" ? entries : entries.filter((entry) => entry.status === statusFilter);
 
   return (
     <section className="panel-section">
       <div className="panel-head">
         <h3 className="panel-title">局部用户画像</h3>
         <div className="profile-head-actions">
+          {onCopyAgentBrief ? (
+            <button
+              type="button"
+              className="primary-btn profile-copy-brief-btn"
+              onClick={() => void triggerQuickCopyBrief()}
+              disabled={!canManage || exporting || loading}
+              title="一次复制结构化自然语言画像简报，直接粘贴到任意外部 AI Agent"
+            >
+              {briefCopied ? <CheckIcon width={14} height={14} /> : <CopyIcon width={14} height={14} />}
+              <span>{briefCopied ? "已复制给外部 Agent" : "一键复制 Agent 画像"}</span>
+            </button>
+          ) : null}
           {onSynthesizeFromKnowledge ? (
             <button
               type="button"
-              className="primary-btn"
-              onClick={onSynthesizeFromKnowledge}
+              className="ghost-btn"
+              onClick={() => onSynthesizeFromKnowledge("programmatic")}
               disabled={!canManage || synthesizing || loading}
-              title="扫描已索引私有目录与代表文档，自动归纳研究领域、技术栈与工作习惯草稿"
+              title="纯程序化扫描全部私有目录内容、技术栈与历史问答（含 Savalet 回复），0 模型调用，秒级生成草稿"
             >
-              {synthesizing ? "正在分析知识库…" : "从知识库归纳画像"}
+              {synthesizing ? "正在分析目录与对话…" : "从知识库归纳画像"}
+            </button>
+          ) : null}
+          {onSynthesizeFromKnowledge ? (
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => onSynthesizeFromKnowledge("hybrid")}
+              disabled={!canManage || synthesizing || loading}
+              title="在程序化归纳基础上额外调用一次轻量模型补充细微偏好"
+            >
+              AI 补充润色
             </button>
           ) : null}
           <button type="button" className="ghost-btn" onClick={onRefresh} disabled={!canManage || loading}>
@@ -553,16 +645,63 @@ export function ProfileSection({
         </div>
       </div>
       <p className="panel-hint">
-        支持从对话偏好与已索引私有知识库自动归纳用户画像；所有推断条目先进入草稿，经你人工确认后才生效，公开访客永远不可见。
+        默认通过纯程序化分析（0 模型调用）综合本地私有目录内容、技术栈分布与历史问答细节自动生成画像草稿；确认生效后可一键复制自然语言简报给任意外部 Agent。公开访客永远不可见。
       </p>
       {!canManage ? (
         <p className="muted-small">需要主人身份才能查看、审核或导出画像。</p>
       ) : (
         <>
-          <div className="evidence-footer">
-            <span className="tag tag-draft">待审核 {counts.draft}</span>
-            <span className="tag tag-jade">已生效 {counts.active}</span>
-            <span className="tag">已驳回 {counts.rejected}</span>
+          <div className="profile-toolbar">
+            <div className="profile-filter-pills" role="tablist" aria-label="按画像状态筛选">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === "all"}
+                className={statusFilter === "all" ? "profile-filter-pill active" : "profile-filter-pill"}
+                onClick={() => setStatusFilter("all")}
+              >
+                全部 {counts.all}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === "active"}
+                className={statusFilter === "active" ? "profile-filter-pill active" : "profile-filter-pill"}
+                onClick={() => setStatusFilter("active")}
+              >
+                已生效 {counts.active}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === "draft"}
+                className={statusFilter === "draft" ? "profile-filter-pill active" : "profile-filter-pill"}
+                onClick={() => setStatusFilter("draft")}
+              >
+                待审核 {counts.draft}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === "rejected"}
+                className={statusFilter === "rejected" ? "profile-filter-pill active" : "profile-filter-pill"}
+                onClick={() => setStatusFilter("rejected")}
+              >
+                已驳回 {counts.rejected}
+              </button>
+            </div>
+            {counts.draft > 0 && onBatchReview ? (
+              <div className="profile-batch-actions">
+                <button
+                  type="button"
+                  className="primary-btn profile-batch-btn"
+                  disabled={reviewingId !== null}
+                  onClick={() => onBatchReview(draftIds, "confirm")}
+                >
+                  全部确认生效（{counts.draft}）
+                </button>
+              </div>
+            ) : null}
           </div>
 
           <div className="profile-manual">
@@ -652,71 +791,88 @@ export function ProfileSection({
           </div>
 
           <div>
-            {entries.length === 0 ? (
+            {visibleEntries.length === 0 ? (
               <p className="muted-small" role="status">
-                {loading ? "正在读取画像…" : "暂无画像条目。"}
+                {loading
+                  ? "正在读取画像…"
+                  : entries.length === 0
+                    ? "暂无画像条目。点击上方「从知识库归纳画像」即可基于目录与历史对话一键生成。"
+                    : "当前筛选条件下暂无条目。"}
               </p>
             ) : (
-              entries.map((entry) => (
-                <article key={entry.entry_id} className="profile-card">
-                  <div className="profile-meta">
-                    <span className={statusClass(entry.status)}>{STATUS_LABEL[entry.status]}</span>
-                    <span className="tag">{entry.scope}</span>
-                    <span className="profile-key">
-                      {entry.category}/{entry.key}
-                    </span>
-                    {onDeleteEntry ? (
-                      <button
-                        type="button"
-                        className="v2-icon-btn danger profile-del-btn"
-                        title="删除该画像条目"
-                        aria-label={`删除画像条目 ${entry.key}`}
-                        disabled={reviewingId === entry.entry_id}
-                        onClick={() => onDeleteEntry(entry.entry_id)}
-                      >
-                        <TrashIcon width={14} height={14} />
-                      </button>
-                    ) : null}
-                  </div>
-                  <p className="profile-value">{entry.value}</p>
-                  {entry.evidence?.excerpt ? (
-                    <p className="profile-excerpt">
-                      {entry.evidence.source_session_id === "knowledge_synthesis"
-                        ? `知识库归纳依据：${entry.evidence.excerpt}`
-                        : `来源会话 ${entry.evidence.source_session_id ?? "-"}：${entry.evidence.excerpt}`}
-                    </p>
-                  ) : null}
-                  {entry.status === "draft" ? (
-                    <div className="profile-actions">
-                      <button
-                        type="button"
-                        className="primary-btn"
-                        disabled={reviewingId === entry.entry_id}
-                        onClick={() => onReview(entry.entry_id, "confirm")}
-                      >
-                        确认
-                      </button>
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        disabled={reviewingId === entry.entry_id}
-                        onClick={() => onReview(entry.entry_id, "reject")}
-                      >
-                        驳回
-                      </button>
+              visibleEntries.map((entry) => {
+                const title = profileEntryTitle(entry.category, entry.key);
+                const categoryLabel = CATEGORY_LABEL_MAP[entry.category] ?? entry.category;
+                const sourceLabel = sourceBadgeLabel(entry);
+                const sid = entry.evidence?.source_session_id ?? "";
+                const excerptPrefix =
+                  sid === "knowledge_synthesis"
+                    ? "目录与知识库分析依据："
+                    : sid === "conversation_synthesis"
+                      ? "历史对话综合分析依据："
+                      : `来源会话 ${sid || "-"}：`;
+                return (
+                  <article key={entry.entry_id} className="profile-card">
+                    <div className="profile-meta">
+                      <span className={statusClass(entry.status)}>{STATUS_LABEL[entry.status]}</span>
+                      <span className="tag">{categoryLabel}</span>
+                      <span className="profile-entry-title" title={`${entry.category}/${entry.key}`}>
+                        {title}
+                      </span>
+                      <span className="profile-source-badge">{sourceLabel}</span>
+                      {entry.scope !== "global" ? <span className="tag">{entry.scope}</span> : null}
+                      {onDeleteEntry ? (
+                        <button
+                          type="button"
+                          className="v2-icon-btn danger profile-del-btn"
+                          title="删除该画像条目"
+                          aria-label={`删除画像条目 ${entry.key}`}
+                          disabled={reviewingId === entry.entry_id || reviewingId === "__batch__"}
+                          onClick={() => onDeleteEntry(entry.entry_id)}
+                        >
+                          <TrashIcon width={14} height={14} />
+                        </button>
+                      ) : null}
                     </div>
-                  ) : null}
-                </article>
-              ))
+                    <p className="profile-value">{entry.value}</p>
+                    {entry.evidence?.excerpt ? (
+                      <p className="profile-excerpt">
+                        {excerptPrefix}
+                        {entry.evidence.excerpt}
+                      </p>
+                    ) : null}
+                    {entry.status === "draft" ? (
+                      <div className="profile-actions">
+                        <button
+                          type="button"
+                          className="primary-btn"
+                          disabled={reviewingId === entry.entry_id || reviewingId === "__batch__"}
+                          onClick={() => onReview(entry.entry_id, "confirm")}
+                        >
+                          确认
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          disabled={reviewingId === entry.entry_id || reviewingId === "__batch__"}
+                          onClick={() => onReview(entry.entry_id, "reject")}
+                        >
+                          驳回
+                        </button>
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })
             )}
           </div>
 
           <div className="profile-export-card" ref={exportBarRef}>
             <div className="profile-export-head">
               <div>
-                <div className="profile-export-title">画像预览与导出</div>
+                <div className="profile-export-title">Agent 画像简报预览与导出</div>
                 <div className="profile-export-sub">
-                  选择作用域后，可先在线预览，或直接导出为本地 JSON / Markdown 文件供其他 Agent 使用。
+                  自动按自然语言组织「速览 + 分类偏好 + 协作指引」，一次复制即可粘贴给 Claude / ChatGPT / Codex / Cursor 等任意外部 Agent。
                 </div>
               </div>
             </div>
@@ -750,6 +906,18 @@ export function ProfileSection({
             </div>
 
             <div className="profile-export-actions">
+              {onCopyAgentBrief ? (
+                <button
+                  type="button"
+                  className="primary-btn profile-copy-brief-btn"
+                  disabled={exporting}
+                  onClick={() => void triggerQuickCopyBrief()}
+                >
+                  {briefCopied ? <CheckIcon width={14} height={14} /> : <CopyIcon width={14} height={14} />}
+                  <span>{briefCopied ? "已复制 Markdown" : "复制 Agent 画像"}</span>
+                </button>
+              ) : null}
+
               <div className="v2-pop-wrap">
                 <button
                   type="button"
@@ -774,7 +942,7 @@ export function ProfileSection({
                       }}
                     >
                       <span className="profile-format-title">预览 Markdown</span>
-                      <span className="profile-format-desc">按分类整理的可读偏好清单</span>
+                      <span className="profile-format-desc">自然语言 Agent 简报（含速览与协作指引）</span>
                     </button>
                     <button
                       type="button"
@@ -795,13 +963,13 @@ export function ProfileSection({
               <div className="v2-pop-wrap">
                 <button
                   type="button"
-                  className={exportMenu === "download" ? "primary-btn profile-split-btn open" : "primary-btn profile-split-btn"}
+                  className={exportMenu === "download" ? "ghost-btn profile-split-btn open" : "ghost-btn profile-split-btn"}
                   aria-haspopup="menu"
                   aria-expanded={exportMenu === "download"}
                   disabled={exporting}
                   onClick={() => setExportMenu(exportMenu === "download" ? null : "download")}
                 >
-                  <span>{exporting ? "导出中…" : "导出"}</span>
+                  <span>{exporting ? "导出中…" : "导出文件"}</span>
                   <ChevronDownIcon width={13} height={13} />
                 </button>
                 {exportMenu === "download" ? (
@@ -816,7 +984,7 @@ export function ProfileSection({
                       }}
                     >
                       <span className="profile-format-title">导出为 Markdown（.md）</span>
-                      <span className="profile-format-desc">下载 .md 文件，便于粘贴到其他工具</span>
+                      <span className="profile-format-desc">下载 .md 简报文件，便于分享或粘贴到其他工具</span>
                     </button>
                     <button
                       type="button"
@@ -839,7 +1007,7 @@ export function ProfileSection({
               <div className="profile-preview-box">
                 <div className="profile-preview-bar">
                   <span className="muted-small">
-                    {exportPreview.format === "json" ? "JSON 预览" : "Markdown 预览"}
+                    {exportPreview.format === "json" ? "JSON 预览" : "Agent 画像简报预览（Markdown）"}
                   </span>
                   <div className="profile-preview-bar-actions">
                     <button type="button" className="ghost-btn" onClick={copyPreview}>
