@@ -527,6 +527,10 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
   assert.match(atlasView, /分区结构/);
   assert.match(atlasView, /分区 \+ 语义/);
   assert.match(atlasView, /IN FOCUS/);
+  assert.match(atlasView, /图谱选项/);
+  assert.match(atlasView, /图层与聚焦/);
+  assert.match(atlasView, /动效与引力/);
+  assert.match(atlasView, /维护与分享/);
   assert.match(atlasView, /重新归纳/);
   assert.match(atlasView, /增量更新/);
 });

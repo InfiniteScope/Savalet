@@ -1,12 +1,15 @@
 /**
  * Savalet「图谱（Knowledge Atlas）」新瑞士极简径向知识地图视图（D022）。
  *
- * 视觉与性能架构：
- * - HiDPI Canvas 2D 渲染引擎（atlas-canvas.ts）：纯哑光极简圆点 + 纤细同心虚线轨道 +
- *   屏幕空间无叠压语义缩放标签（Semantic Zoom LOD）；
- * - 极度流畅零闪烁：拖拽惯性平移、指针锚定滚轮缩放、搜索聚焦平滑飞行与沉稳微动效
- *   全部在 Canvas 内部 60/120fps 闭环运行，期间零 React 重渲染；
- * - 严格兼容 CSP：全组件零内联样式，配色随 CSS 变量实时响应浅/深主题。
+ * 信息架构与克制美学：
+ * - 首屏极简纯净：顶栏仅保留视图定位（分区 + 模式）与「图谱选项」二级菜单入口，
+ *   左上角仅保留一行极轻量的颜色图例微胶囊，画布留白最大化；
+ * - 二级菜单分门别类：点击「图谱选项」展开结构清晰的分组面板——
+ *   1. 图谱概览与图例（2×2 节点统计）
+ *   2. 图层与聚焦（层级连线 / 交叉标签线 / 近期活跃 / 聚焦模式与 1-hop/2-hop）
+ *   3. 动效与引力（平稳微动效 / 关联引力）
+ *   4. 维护与分享（同步状态 / 增量更新 / 重新归纳 / 公开链接，仅主人可见）
+ * - 高性能 HiDPI Canvas 2D 渲染，零 React 重渲染、零内联样式严格兼容 CSP。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -41,6 +44,7 @@ import {
   RefreshIcon,
   SearchIcon,
   ShareIcon,
+  SlidersIcon,
   TargetIcon,
 } from "./icons.tsx";
 
@@ -119,6 +123,41 @@ function nextStartLine(slice: DocumentSlice): number {
   return slice.end_line + 1;
 }
 
+/** 轻量无障碍瑞士风药丸开关（取代原生浏览器粗陋复选框）。 */
+function AtlasSwitchRow({
+  label,
+  hint,
+  checked,
+  disabled = false,
+  onToggle,
+}: {
+  label: string;
+  hint?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div className={disabled ? "atlas-menu-switch-row disabled" : "atlas-menu-switch-row"}>
+      <div className="atlas-menu-switch-text">
+        <span className="atlas-menu-switch-label">{label}</span>
+        {hint ? <span className="atlas-menu-switch-hint">{hint}</span> : null}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        disabled={disabled}
+        className={checked ? "atlas-switch on" : "atlas-switch"}
+        onClick={onToggle}
+      >
+        <span className="atlas-switch-thumb" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 export function AtlasView({
   audience,
   onBackToChat,
@@ -137,7 +176,10 @@ export function AtlasView({
   const [confirmFullOpen, setConfirmFullOpen] = useState(false);
   const [error, setError] = useState("");
 
-  // ---------- 画布与筛选控制 ----------
+  // ---------- 二级菜单与画布控制 ----------
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuTab, setMenuTab] = useState<"display" | "manage">("display");
+  const menuAnchorRef = useRef<HTMLDivElement | null>(null);
   const [drillNodeId, setDrillNodeId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showHierarchyEdges, setShowHierarchyEdges] = useState(true);
@@ -162,6 +204,34 @@ export function AtlasView({
   const [renameDraft, setRenameDraft] = useState("");
   const [patchingNode, setPatchingNode] = useState(false);
   const [reader, setReader] = useState<DocReaderState | null>(null);
+
+  // 点击菜单外或按 Esc 自动收起二级菜单
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      const target = event.target as Node | null;
+      if (menuAnchorRef.current && target && menuAnchorRef.current.contains(target)) {
+        return;
+      }
+      if (target instanceof Element && target.closest(".atlas-micro-legend")) {
+        return;
+      }
+      setMenuOpen(false);
+      setConfirmFullOpen(false);
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+        setConfirmFullOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
 
   const loadAtlas = useCallback(
     async (opts?: { silent?: boolean; autoSync?: boolean }): Promise<void> => {
@@ -251,7 +321,6 @@ export function AtlasView({
     [graph, focusHops],
   );
 
-  // ---------- 文档阅读器 ----------
   const openDocumentReader = useCallback(
     async (docNode: AtlasNode): Promise<void> => {
       if (!docNode.doc_id) return;
@@ -282,10 +351,7 @@ export function AtlasView({
     [isOwner],
   );
 
-  // 持有最新回调供 Canvas 控制器调用，避免重建 Canvas 实例
-  const callbacksRef = useRef({
-    openDoc: openDocumentReader,
-  });
+  const callbacksRef = useRef({ openDoc: openDocumentReader });
   callbacksRef.current.openDoc = openDocumentReader;
 
   // ---------- 挂载 Canvas 2D 控制器 ----------
@@ -318,6 +384,7 @@ export function AtlasView({
         onSelectNode: (node) => {
           setSearchOpen(false);
           setRenaming(false);
+          setMenuOpen(false);
           if (!node) {
             setSelectedId(null);
             setReader(null);
@@ -350,11 +417,9 @@ export function AtlasView({
         controllerRef.current = null;
       }
     };
-    // 仅在画布节点首次出现或销毁时创建/回收控制器，避免一切状态变化重建 Canvas
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasCanvasData]);
 
-  // 同步 layout 到 Canvas（仅视图切换/下钻时复位相机，钉选/重命名刷新保持当前视角不跳动！）
   useEffect(() => {
     const ctrl = controllerRef.current;
     if (!ctrl) return;
@@ -364,7 +429,6 @@ export function AtlasView({
     ctrl.setLayout(layout, shouldResetCamera);
   }, [layout, mode, partitionId, drillNodeId, graph?.center_id]);
 
-  // 同步轻量显示配置到 Canvas（触发按需重绘，零闪烁）
   useEffect(() => {
     controllerRef.current?.setConfig({
       showHierarchyEdges,
@@ -395,7 +459,6 @@ export function AtlasView({
     computeFocusForHover,
   ]);
 
-  // ---------- 聚焦详情数据与搜索 ----------
   const focusDetails = useMemo(() => {
     if (!graph || !selectedNode) {
       return { childTopics: [] as AtlasNode[], docs: [] as AtlasNode[], relatedTags: [] as AtlasNode[] };
@@ -504,6 +567,7 @@ export function AtlasView({
     setSelectedId(node.id);
     setRenaming(false);
     setSearchOpen(false);
+    setMenuOpen(false);
     const flown = controllerRef.current?.flyToNode(node.id) ?? false;
     if (!flown && node.kind === "document" && node.parent_id) {
       setDrillNodeId(node.parent_id);
@@ -664,9 +728,16 @@ export function AtlasView({
             ? `已同步（${graph.sync.pending_docs} 篇待精归类）`
             : "语义图谱已同步";
 
+  const statusIndicatorTone =
+    graph?.sync.compiling || refreshing
+      ? "syncing"
+      : isOwner && graph?.sync.degraded && mode !== "structure"
+        ? "degraded"
+        : "ready";
+
   return (
     <div className={isOwner ? "v2-subview atlas-subview" : "atlas-subview atlas-public-stage"}>
-      {/* ==================== TOP HEADER BAR ==================== */}
+      {/* ==================== ULTRA-CLEAN TOP HEADER BAR ==================== */}
       <div className="v2-stage-header atlas-header">
         <div className="v2-stage-header-left atlas-header-left">
           <span className="v2-stage-title">{isOwner ? "知识图谱" : "公开知识图谱"}</span>
@@ -743,78 +814,284 @@ export function AtlasView({
         </div>
 
         <div className="v2-stage-header-actions atlas-header-actions">
-          <span
-            className={
-              graph?.sync.compiling
-                ? "atlas-sync-pill syncing"
-                : graph?.sync.degraded
-                  ? "atlas-sync-pill degraded"
-                  : "atlas-sync-pill"
-            }
-            title={graph?.sync.degraded_reason ?? syncLabel}
-          >
-            <span className="atlas-sync-dot" aria-hidden="true" />
-            <span>{syncLabel}</span>
-          </span>
+          {!isOwner ? <span className="v2-scope-pill">严格只读 · 公开文章</span> : null}
 
-          {isOwner ? (
-            <>
-              <button
-                type="button"
-                className="v2-ghost-pill"
-                onClick={() => void handleManualRefresh("incremental")}
-                disabled={refreshing || loading}
-                title="仅对新增与变更文档执行增量语义归类"
+          {/* 二级菜单锚点：「图谱选项」收口全部图例、图层、动效与维护功能 */}
+          <div className="atlas-menu-anchor" ref={menuAnchorRef}>
+            <button
+              type="button"
+              className={menuOpen ? "v2-ghost-pill atlas-menu-trigger active" : "v2-ghost-pill atlas-menu-trigger"}
+              aria-expanded={menuOpen}
+              aria-haspopup="dialog"
+              onClick={() => {
+                setMenuOpen((prev) => !prev);
+                setConfirmFullOpen(false);
+              }}
+            >
+              <SlidersIcon width={14} height={14} />
+              <span>图谱选项</span>
+              {statusIndicatorTone !== "ready" ? (
+                <span
+                  className={`atlas-trigger-dot ${statusIndicatorTone}`}
+                  title={syncLabel}
+                  aria-hidden="true"
+                />
+              ) : null}
+            </button>
+
+            {menuOpen ? (
+              <div
+                className="atlas-options-popover"
+                role="dialog"
+                aria-label="图谱选项与控制面板"
               >
-                <RefreshIcon width={14} height={14} />
-                <span>{refreshing ? "整理中…" : "增量更新"}</span>
-              </button>
-
-              {confirmFullOpen ? (
-                <div className="atlas-confirm-inline">
+                <div className="atlas-menu-head">
+                  <span className="atlas-menu-title">图谱选项</span>
                   <button
                     type="button"
-                    className="v2-ghost-pill atlas-confirm-yes"
-                    onClick={() => void handleManualRefresh("full")}
-                    disabled={refreshing}
+                    className="v2-mini-icon-btn"
+                    aria-label="关闭图谱选项"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setConfirmFullOpen(false);
+                    }}
                   >
-                    确认重排
-                  </button>
-                  <button
-                    type="button"
-                    className="v2-ghost-pill"
-                    onClick={() => setConfirmFullOpen(false)}
-                  >
-                    取消
+                    <CloseIcon width={14} height={14} />
                   </button>
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  className="v2-ghost-pill"
-                  onClick={() => setConfirmFullOpen(true)}
-                  disabled={refreshing || loading}
-                  title="重新归纳顶层主题（人工重命名与钉选将自动保留）"
-                >
-                  重新归纳
-                </button>
-              )}
 
-              {hasPublicPartition ? (
-                <button
-                  type="button"
-                  className="v2-ghost-pill"
-                  onClick={() => void handleCopyPublicLink()}
-                  title="复制访客只读图谱分享地址 /atlas"
-                >
-                  <ShareIcon width={14} height={14} />
-                  <span>公开链接</span>
-                </button>
-              ) : null}
-            </>
-          ) : (
-            <span className="v2-scope-pill">严格只读 · 公开文章</span>
-          )}
+                {isOwner ? (
+                  <div className="atlas-menu-tabs" role="tablist" aria-label="图谱选项分类">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={menuTab === "display"}
+                      className={menuTab === "display" ? "atlas-menu-tab active" : "atlas-menu-tab"}
+                      onClick={() => setMenuTab("display")}
+                    >
+                      显示与动效
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={menuTab === "manage"}
+                      className={menuTab === "manage" ? "atlas-menu-tab active" : "atlas-menu-tab"}
+                      onClick={() => setMenuTab("manage")}
+                    >
+                      <span>维护与分享</span>
+                      {statusIndicatorTone !== "ready" ? (
+                        <span className={`atlas-trigger-dot ${statusIndicatorTone}`} aria-hidden="true" />
+                      ) : null}
+                    </button>
+                  </div>
+                ) : null}
+
+                <div className="atlas-menu-scroll">
+                  {!isOwner || menuTab === "display" ? (
+                    <>
+                      {/* 分组一：图层与聚焦 */}
+                      <section className="atlas-menu-section">
+                        <div className="atlas-menu-sec-head">
+                          <span>图层与聚焦</span>
+                        </div>
+                        <div className="atlas-menu-group">
+                          <AtlasSwitchRow
+                            label="层级连线"
+                            hint="领域 → 专题 → 文档路径"
+                            checked={showHierarchyEdges}
+                            onToggle={() => setShowHierarchyEdges((v) => !v)}
+                          />
+                          <AtlasSwitchRow
+                            label="交叉标签线"
+                            hint="外环 #tag 跨主题关联"
+                            checked={showTagEdges}
+                            onToggle={() => setShowTagEdges((v) => !v)}
+                          />
+                          <AtlasSwitchRow
+                            label={`近期活跃高亮${graph ? `（${graph.stats.recently_active_docs}）` : ""}`}
+                            hint="标出近 30 天新增或更新"
+                            checked={highlightRecent}
+                            onToggle={() => setHighlightRecent((v) => !v)}
+                          />
+                          <AtlasSwitchRow
+                            label="聚焦模式"
+                            hint="悬停或选中时淡化无关节点"
+                            checked={focusMode}
+                            onToggle={() => setFocusMode((v) => !v)}
+                          />
+                          {focusMode ? (
+                            <div className="atlas-menu-hop-row">
+                              <span className="atlas-menu-hop-label">关联高亮深度</span>
+                              <div className="atlas-hop-switch compact" role="group" aria-label="聚焦深度">
+                                <button
+                                  type="button"
+                                  className={focusHops === 1 ? "atlas-hop-btn active" : "atlas-hop-btn"}
+                                  onClick={() => setFocusHops(1)}
+                                >
+                                  1-hop
+                                </button>
+                                <button
+                                  type="button"
+                                  className={focusHops === 2 ? "atlas-hop-btn active" : "atlas-hop-btn"}
+                                  onClick={() => setFocusHops(2)}
+                                >
+                                  2-hop
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      </section>
+
+                      {/* 分组二：动效与引力 */}
+                      <section className="atlas-menu-section">
+                        <div className="atlas-menu-sec-head">
+                          <span>动效与引力</span>
+                        </div>
+                        <div className="atlas-menu-group">
+                          <AtlasSwitchRow
+                            label="平稳微动效"
+                            hint="关闭后静止 0% 后台渲染开销"
+                            checked={motionEnabled}
+                            onToggle={() => setMotionEnabled((v) => !v)}
+                          />
+                          <AtlasSwitchRow
+                            label="关联引力"
+                            hint="悬停与聚焦时相关节点柔和牵引"
+                            checked={gravityEnabled}
+                            onToggle={() => setGravityEnabled((v) => !v)}
+                          />
+                        </div>
+                      </section>
+                    </>
+                  ) : (
+                    <>
+                      {/* 分组三：图谱概览与图例 */}
+                      {graph ? (
+                        <section className="atlas-menu-section">
+                          <div className="atlas-menu-sec-head">
+                            <span>图谱概览与图例</span>
+                          </div>
+                          <div className="atlas-stat-grid">
+                            <div className="atlas-stat-cell">
+                              <span className="atlas-legend-left">
+                                <span className="atlas-dot domain" />
+                                <span>一级领域</span>
+                              </span>
+                              <span className="atlas-legend-count">{graph.stats.domains}</span>
+                            </div>
+                            <div className="atlas-stat-cell">
+                              <span className="atlas-legend-left">
+                                <span className="atlas-dot topic" />
+                                <span>核心专题</span>
+                              </span>
+                              <span className="atlas-legend-count">{graph.stats.topics}</span>
+                            </div>
+                            <div className="atlas-stat-cell">
+                              <span className="atlas-legend-left">
+                                <span className="atlas-dot document" />
+                                <span>具体文档</span>
+                              </span>
+                              <span className="atlas-legend-count">{graph.stats.total_docs}</span>
+                            </div>
+                            <div className="atlas-stat-cell">
+                              <span className="atlas-legend-left">
+                                <span className="atlas-dot tag" />
+                                <span>交叉标签</span>
+                              </span>
+                              <span className="atlas-legend-count">{graph.stats.tags}</span>
+                            </div>
+                          </div>
+                          {layout && layout.hiddenDocsTotal > 0 ? (
+                            <p className="atlas-menu-note">
+                              全景已自动精选展示，其余 {layout.hiddenDocsTotal} 篇可点击专题或下钻查看完整列表。
+                            </p>
+                          ) : null}
+                        </section>
+                      ) : null}
+
+                      {/* 分组四：维护与分享（仅主人可见） */}
+                      <section className="atlas-menu-section">
+                        <div className="atlas-menu-sec-head">
+                          <span>维护与分享</span>
+                        </div>
+
+                        <div
+                          className={
+                            statusIndicatorTone === "degraded"
+                              ? "atlas-menu-status degraded"
+                              : statusIndicatorTone === "syncing"
+                                ? "atlas-menu-status syncing"
+                                : "atlas-menu-status"
+                          }
+                        >
+                          <div className="atlas-menu-status-head">
+                            <span className="atlas-sync-dot" aria-hidden="true" />
+                            <span>{syncLabel}</span>
+                          </div>
+                          {graph?.sync.degraded && mode !== "structure" && graph.sync.degraded_reason ? (
+                            <p className="atlas-menu-status-sub">{graph.sync.degraded_reason}</p>
+                          ) : null}
+                        </div>
+
+                        <div className="atlas-menu-actions">
+                          <button
+                            type="button"
+                            className="atlas-menu-btn"
+                            onClick={() => void handleManualRefresh("incremental")}
+                            disabled={refreshing || loading}
+                          >
+                            <RefreshIcon width={14} height={14} />
+                            <span>{refreshing ? "整理中…" : "增量更新"}</span>
+                          </button>
+
+                          {confirmFullOpen ? (
+                            <div className="atlas-menu-confirm-row">
+                              <button
+                                type="button"
+                                className="atlas-menu-btn primary"
+                                onClick={() => void handleManualRefresh("full")}
+                                disabled={refreshing}
+                              >
+                                确认重新归纳
+                              </button>
+                              <button
+                                type="button"
+                                className="atlas-menu-btn"
+                                onClick={() => setConfirmFullOpen(false)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="atlas-menu-btn"
+                              onClick={() => setConfirmFullOpen(true)}
+                              disabled={refreshing || loading}
+                            >
+                              <span>重新归纳全库</span>
+                            </button>
+                          )}
+
+                          {hasPublicPartition ? (
+                            <button
+                              type="button"
+                              className="atlas-menu-btn"
+                              onClick={() => void handleCopyPublicLink()}
+                            >
+                              <ShareIcon width={14} height={14} />
+                              <span>复制公开只读链接（/atlas）</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      </section>
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
 
           {onBackToChat ? (
             <button type="button" className="v2-ghost-pill" onClick={onBackToChat}>
@@ -824,17 +1101,8 @@ export function AtlasView({
         </div>
       </div>
 
-      {/* ==================== INLINE STATUS STRIP ==================== */}
+      {/* 仅真正发生请求错误时才在顶部显示单行错误条，常态与降级态保持画布零干扰 */}
       {error ? <div className="atlas-inline-strip error">{error}</div> : null}
-
-      {isOwner && graph?.sync.degraded && mode !== "structure" ? (
-        <div className="atlas-inline-strip info">
-          <span>
-            {graph.sync.degraded_reason ||
-              "当前展示零成本确定性主题聚类，可在设置中配置模型后点击「重新归纳」升级语义图谱。"}
-          </span>
-        </div>
-      ) : null}
 
       {/* ==================== HIGH-FPS HIDPI CANVAS STAGE ==================== */}
       <div className="atlas-canvas-wrap">
@@ -862,119 +1130,34 @@ export function AtlasView({
           />
         )}
 
-        {/* ==================== TOP-LEFT LEGEND & CONTROLS ==================== */}
+        {/* 左上角极简单行颜色图例微胶囊（占极小面积，点击直达二级选项面板） */}
         {hasCanvasData && graph ? (
-          <aside className="atlas-legend-card" aria-label="图谱图例与显示控制">
-            <div className="atlas-legend-list">
-              <div className="atlas-legend-row">
-                <span className="atlas-legend-left">
-                  <span className="atlas-dot domain" />
-                  <span>一级领域</span>
-                </span>
-                <span className="atlas-legend-count">{graph.stats.domains}</span>
-              </div>
-              <div className="atlas-legend-row">
-                <span className="atlas-legend-left">
-                  <span className="atlas-dot topic" />
-                  <span>核心专题</span>
-                </span>
-                <span className="atlas-legend-count">{graph.stats.topics}</span>
-              </div>
-              <div className="atlas-legend-row">
-                <span className="atlas-legend-left">
-                  <span className="atlas-dot document" />
-                  <span>具体文档</span>
-                </span>
-                <span className="atlas-legend-count">{graph.stats.total_docs}</span>
-              </div>
-              <div className="atlas-legend-row">
-                <span className="atlas-legend-left">
-                  <span className="atlas-dot tag" />
-                  <span>交叉标签</span>
-                </span>
-                <span className="atlas-legend-count">{graph.stats.tags}</span>
-              </div>
-            </div>
-
-            {layout && layout.hiddenDocsTotal > 0 ? (
-              <div className="atlas-density-note">
-                全景精选展示，其余 {layout.hiddenDocsTotal} 篇可点击专题或下钻查看
-              </div>
-            ) : null}
-
-            <div className="atlas-legend-divider" />
-
-            <div className="atlas-toggle-list">
-              <label className="atlas-check-row">
-                <input
-                  type="checkbox"
-                  checked={motionEnabled}
-                  onChange={(event) => setMotionEnabled(event.target.checked)}
-                />
-                <span>平稳微动效</span>
-              </label>
-              <label className="atlas-check-row">
-                <input
-                  type="checkbox"
-                  checked={gravityEnabled}
-                  onChange={(event) => setGravityEnabled(event.target.checked)}
-                />
-                <span>关联引力</span>
-              </label>
-              <label className="atlas-check-row">
-                <input
-                  type="checkbox"
-                  checked={showHierarchyEdges}
-                  onChange={(event) => setShowHierarchyEdges(event.target.checked)}
-                />
-                <span>层级连线</span>
-              </label>
-              <label className="atlas-check-row">
-                <input
-                  type="checkbox"
-                  checked={showTagEdges}
-                  onChange={(event) => setShowTagEdges(event.target.checked)}
-                />
-                <span>交叉标签线</span>
-              </label>
-              <label className="atlas-check-row">
-                <input
-                  type="checkbox"
-                  checked={highlightRecent}
-                  onChange={(event) => setHighlightRecent(event.target.checked)}
-                />
-                <span>近期活跃（{graph.stats.recently_active_docs}）</span>
-              </label>
-              <div className="atlas-focus-control">
-                <label className="atlas-check-row">
-                  <input
-                    type="checkbox"
-                    checked={focusMode}
-                    onChange={(event) => setFocusMode(event.target.checked)}
-                  />
-                  <span>聚焦模式</span>
-                </label>
-                {focusMode ? (
-                  <div className="atlas-hop-switch" role="group" aria-label="聚焦深度">
-                    <button
-                      type="button"
-                      className={focusHops === 1 ? "atlas-hop-btn active" : "atlas-hop-btn"}
-                      onClick={() => setFocusHops(1)}
-                    >
-                      1-hop
-                    </button>
-                    <button
-                      type="button"
-                      className={focusHops === 2 ? "atlas-hop-btn active" : "atlas-hop-btn"}
-                      onClick={() => setFocusHops(2)}
-                    >
-                      2-hop
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            </div>
-          </aside>
+          <button
+            type="button"
+            className="atlas-micro-legend"
+            title="点击打开「图谱选项」查看详细统计、图层与动效控制"
+            onClick={() => setMenuOpen((prev) => !prev)}
+          >
+            <span className="atlas-micro-legend-item">
+              <span className="atlas-dot domain" />
+              <span>领域 {graph.stats.domains}</span>
+            </span>
+            <span className="atlas-micro-legend-sep" aria-hidden="true" />
+            <span className="atlas-micro-legend-item">
+              <span className="atlas-dot topic" />
+              <span>专题 {graph.stats.topics}</span>
+            </span>
+            <span className="atlas-micro-legend-sep" aria-hidden="true" />
+            <span className="atlas-micro-legend-item">
+              <span className="atlas-dot document" />
+              <span>文档 {graph.stats.total_docs}</span>
+            </span>
+            <span className="atlas-micro-legend-sep" aria-hidden="true" />
+            <span className="atlas-micro-legend-item">
+              <span className="atlas-dot tag" />
+              <span>标签 {graph.stats.tags}</span>
+            </span>
+          </button>
         ) : null}
 
         {/* ==================== RIGHT FLOATING `IN FOCUS` INSPECTOR ==================== */}
