@@ -13,6 +13,7 @@
     "@savalet/app-mcp-server": "workspace:*",
     "@savalet/app-web-console": "workspace:*",
     "@savalet/contracts": "workspace:*",
+    "@savalet/knowledge-atlas": "workspace:*",
     "@savalet/llm-gateway": "workspace:*",
     "@savalet/orchestrator": "workspace:*",
     "@savalet/plugin-blog-public": "workspace:*",

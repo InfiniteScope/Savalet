@@ -17,6 +17,7 @@ import { basename, dirname, join, parse as parsePath, resolve } from "node:path"
 import {
   IpcClientError,
   type Answer,
+  type AtlasViewMode,
   type AuthMethod,
   type AuthSessionState,
   type Evidence,
@@ -28,6 +29,11 @@ import {
   type SavaletdClient,
   type UserProfileCategory,
 } from "@savalet/contracts";
+import {
+  createKnowledgeAtlasService,
+  partitionsToAtlasContexts,
+  type KnowledgeAtlasService,
+} from "@savalet/knowledge-atlas";
 import {
   POLICY_VERSION,
   SlidingWindowRateLimiter,
@@ -766,6 +772,8 @@ export interface SavaletServerOptions {
   config_path?: string | null;
   /** 知识库分区/分组持久化文件路径；默认写入 data_dir/knowledge-org.json。 */
   knowledge_org_path?: string;
+  /** 知识图谱缓存与人工微调持久化目录；单测必须注入临时目录隔离。 */
+  atlas_dir?: string;
   /** 主人会话持久化目录；未传入时仅在内存中保存（便于测试隔离）。 */
   sessions_dir?: string;
   /** 外部 Agent 调用监测 JSONL 路径；未传入时仅在内存中保存（便于测试隔离）。 */
@@ -1072,6 +1080,30 @@ export async function createSavaletServer(
     ...(await createDefaultAppServices(config, options.ipc, serviceLlm, cwd, env)),
     ...(options.services ?? {}),
   };
+  const defaultAtlasDir = join(resolve(cwd, config.storage.data_dir), "knowledge-atlas");
+  const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
+  const atlasDir =
+    options.atlas_dir ??
+    (isNodeTest && config.storage.data_dir === ".savalet/data"
+      ? join(tmpdir(), `savalet-test-atlas-${randomUUID()}`)
+      : defaultAtlasDir);
+  const knowledgeAtlas: KnowledgeAtlasService = createKnowledgeAtlasService({
+    ipc: options.ipc,
+    llm: serviceLlm,
+    isLlmConfigured: () =>
+      Boolean(
+        options.llm ||
+          modelRegistry.getRoutingSummary().configured ||
+          createLlmGateway(config, env),
+      ),
+    getPartitions: () => {
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      return partitionsToAtlasContexts(knowledgeOrg.list().partitions);
+    },
+    data_dir: atlasDir,
+    now,
+    onLog: (level, event, message, meta) => emitLog(level, event, message, meta),
+  });
   const baseDeps = createOrchestratorDeps(config, options.ipc, runtime, services, llm);
   const handler = options.handler ?? handleRequest;
   const ownerToken = readOwnerToken(config, env);
@@ -2573,6 +2605,7 @@ export async function createSavaletServer(
           .getOrCompile(ctx, updatedPartition.id, updatedPartition.scope)
           .catch(() => undefined);
       }
+      knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
       sendJson(res, 200, {
         partition: updatedPartition,
         root: rootRecord,
@@ -2652,6 +2685,7 @@ export async function createSavaletServer(
           .getOrCompile(ctx, updatedPartition.id, updatedPartition.scope)
           .catch(() => undefined);
       }
+      knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
       sendJson(res, 200, {
         partition: updatedPartition,
         removed_workspace_id: workspaceId,
@@ -2708,6 +2742,7 @@ export async function createSavaletServer(
             .getOrCompile(ctx, targetPartition.id, targetPartition.scope)
             .catch(() => undefined);
         }
+        knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
         sendJson(res, 200, {
           partition_id: partitionId,
           results,
@@ -2943,6 +2978,146 @@ export async function createSavaletServer(
       return;
     }
 
+    if (path === "/api/admin/atlas") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const rawMode = (url.searchParams.get("mode") ?? "semantic").trim();
+      const mode: AtlasViewMode =
+        rawMode === "structure" || rawMode === "hybrid" ? rawMode : "semantic";
+      const partitionIdParam = (url.searchParams.get("partition_id") ?? "").trim();
+      const partitionId = partitionIdParam.length > 0 ? partitionIdParam : null;
+      const triggerAutoSync = url.searchParams.get("auto_sync") !== "0";
+      try {
+        const atlas = await knowledgeAtlas.getOwnerAtlas({
+          visible_scopes: ownerVisibleScopes(config),
+          mode,
+          partition_id: partitionId,
+          trigger_auto_sync: triggerAutoSync,
+        });
+        sendJson(res, 200, { atlas });
+      } catch (error) {
+        emitLog(
+          "error",
+          "atlas_read_failed",
+          error instanceof Error ? error.message : "读取知识图谱失败",
+        );
+        sendFailure(res, 502, "ATLAS_UNAVAILABLE");
+      }
+      return;
+    }
+
+    if (path === "/api/admin/atlas/refresh") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, CHAT_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const strategy = body.value.strategy === "full" ? "full" : "incremental";
+      const rawMode = typeof body.value.mode === "string" ? body.value.mode.trim() : "semantic";
+      const mode: AtlasViewMode =
+        rawMode === "structure" || rawMode === "hybrid" ? rawMode : "semantic";
+      const partitionId =
+        typeof body.value.partition_id === "string" && body.value.partition_id.trim().length > 0
+          ? body.value.partition_id.trim()
+          : null;
+      const syncPublic = body.value.sync_public !== false;
+      const ctx = ownerContext({}, "");
+      activeAudit.record(
+        ctx,
+        "atlas.refresh",
+        { strategy, partition_id: partitionId ?? "all", mode },
+        decisionOf(true, "ALLOWED"),
+      );
+      try {
+        const atlas = await knowledgeAtlas.refreshOwnerAtlas({
+          visible_scopes: ownerVisibleScopes(config),
+          partition_id: partitionId,
+          strategy,
+          mode,
+          sync_public: syncPublic,
+        });
+        sendJson(res, 200, { atlas });
+      } catch (error) {
+        emitLog(
+          "error",
+          "atlas_refresh_failed",
+          error instanceof Error ? error.message : "更新知识图谱失败",
+        );
+        sendFailure(res, 502, "ATLAS_REFRESH_FAILED");
+      }
+      return;
+    }
+
+    const atlasNodeMatch = /^\/api\/admin\/atlas\/nodes\/([^/]+)$/.exec(path);
+    if (atlasNodeMatch) {
+      if (req.method !== "PATCH") return sendMethodNotAllowed(res, "PATCH");
+      let nodeId = atlasNodeMatch[1] ?? "";
+      try {
+        nodeId = decodeURIComponent(nodeId);
+      } catch {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      if (nodeId.length === 0 || nodeId.length > 180) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const body = await readJsonBody(req, CHAT_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const customLabel =
+        body.value.custom_label === null
+          ? null
+          : typeof body.value.custom_label === "string"
+            ? body.value.custom_label.trim().slice(0, 64)
+            : undefined;
+      const pinned = typeof body.value.pinned === "boolean" ? body.value.pinned : undefined;
+      if (customLabel === undefined && pinned === undefined) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const rawMode = typeof body.value.mode === "string" ? body.value.mode.trim() : "semantic";
+      const mode: AtlasViewMode =
+        rawMode === "structure" || rawMode === "hybrid" ? rawMode : "semantic";
+      const partitionId =
+        typeof body.value.partition_id === "string" && body.value.partition_id.trim().length > 0
+          ? body.value.partition_id.trim()
+          : null;
+      const ctx = ownerContext({}, "");
+      activeAudit.record(
+        ctx,
+        "atlas.patch_node",
+        { node_id: nodeId, pinned, renamed: customLabel !== undefined },
+        decisionOf(true, "ALLOWED"),
+      );
+      try {
+        const result = await knowledgeAtlas.patchOwnerNode({
+          visible_scopes: ownerVisibleScopes(config),
+          node_id: nodeId,
+          patch: {
+            ...(customLabel !== undefined ? { custom_label: customLabel } : {}),
+            ...(pinned !== undefined ? { pinned } : {}),
+          },
+          partition_id: partitionId,
+          mode,
+        });
+        sendJson(res, 200, {
+          atlas: result.graph,
+          override: result.override,
+          synced_to_public: result.synced_to_public,
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message === "ATLAS_NODE_NOT_FOUND") {
+          sendFailure(res, 404, "ATLAS_NODE_NOT_FOUND");
+          return;
+        }
+        sendFailure(res, 500, "ATLAS_PATCH_FAILED");
+      }
+      return;
+    }
+
     if (path === "/api/admin/plugins") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       sendJson(res, 200, { plugins: runtime.plugin_host.list() });
@@ -2987,6 +3162,7 @@ export async function createSavaletServer(
           const result = await options.ipc.scanWorkspace({ workspace_id: workspaceId, mode });
           results.push({ workspace_id: workspaceId, ...result });
         }
+        knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), null);
         sendJson(res, 200, { results });
       } catch {
         sendFailure(res, 502, "SCAN_FAILED");
@@ -4054,6 +4230,62 @@ export async function createSavaletServer(
       return;
     }
 
+    if (path === "/api/atlas") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      if (!rateLimiter.check(hashClientKey(clientIp(req)), now()).allowed) {
+        sendFailure(res, 429, "RATE_LIMITED");
+        return;
+      }
+      const rawMode = (url.searchParams.get("mode") ?? "semantic").trim();
+      const mode: AtlasViewMode = rawMode === "structure" ? "structure" : "semantic";
+      try {
+        const atlas = await knowledgeAtlas.getPublicAtlas({ mode });
+        sendJson(res, 200, { atlas });
+      } catch {
+        sendFailure(res, 502, "ATLAS_UNAVAILABLE");
+      }
+      return;
+    }
+
+    if (path === "/api/atlas/document") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      if (!rateLimiter.check(hashClientKey(clientIp(req)), now()).allowed) {
+        sendFailure(res, 429, "RATE_LIMITED");
+        return;
+      }
+      const docId = (url.searchParams.get("doc_id") ?? "").trim();
+      if (docId.length === 0 || docId.length > 256) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const startRaw = Number(url.searchParams.get("start_line") ?? "1");
+      const endRaw = Number(url.searchParams.get("end_line") ?? "140");
+      const startLine = Number.isFinite(startRaw) ? Math.max(1, Math.floor(startRaw)) : 1;
+      const endLine = Number.isFinite(endRaw)
+        ? Math.min(startLine + 240, Math.max(startLine, Math.floor(endRaw)))
+        : startLine + 139;
+      try {
+        const slice = await options.ipc.sliceDocument({
+          visible_scopes: [...PUBLIC_GUEST_SCOPES],
+          doc_id: docId,
+          start_line: startLine,
+          end_line: endLine,
+        });
+        if (!slice.evidence || slice.evidence.visibility !== "blog-public") {
+          sendFailure(res, 404, "DOCUMENT_UNAVAILABLE");
+          return;
+        }
+        sendJson(res, 200, {
+          evidence: sanitizeEvidenceForAdmin(slice.evidence),
+          truncated: slice.truncated === true,
+          ...(typeof slice.next_cursor === "string" ? { next_cursor: slice.next_cursor } : {}),
+        });
+      } catch {
+        sendFailure(res, 404, "DOCUMENT_UNAVAILABLE");
+      }
+      return;
+    }
+
     if (path.startsWith("/api/auth/")) {
       await handleAuth(req, res, url);
       return;
@@ -4073,7 +4305,8 @@ export async function createSavaletServer(
       if (req.method !== "GET" && req.method !== "HEAD") {
         return sendMethodNotAllowed(res, "GET, HEAD");
       }
-      const asset = getWebConsoleAsset(path);
+      const assetPath = path === "/atlas" || path === "/atlas/" ? "/" : path;
+      const asset = getWebConsoleAsset(assetPath);
       if (!asset) {
         sendFailure(res, 404, "NOT_FOUND");
         return;
@@ -4085,7 +4318,7 @@ export async function createSavaletServer(
           "Content-Type": asset.content_type,
           "Content-Length": String(body.length),
           "Cache-Control":
-            path === "/" || path === "/index.html" || path === "/app.js"
+            assetPath === "/" || assetPath === "/index.html" || assetPath === "/app.js"
               ? "no-store"
               : "public, max-age=300",
           "Content-Security-Policy":
@@ -4158,6 +4391,7 @@ export async function createSavaletServer(
       return address;
     },
     async close(): Promise<void> {
+      knowledgeAtlas.dispose();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) reject(error);

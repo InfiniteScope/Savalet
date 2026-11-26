@@ -99,6 +99,7 @@ import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection } from "./components/OwnerPanels.tsx";
 import { TelemetryView } from "./components/TelemetryView.tsx";
+import { AtlasView } from "./components/AtlasView.tsx";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import {
@@ -110,6 +111,7 @@ import {
 } from "./components/Dialogs.tsx";
 import {
   ActivityIcon,
+  AtlasIcon,
   EditIcon,
   FolderIcon,
   LeftPanelIcon,
@@ -123,7 +125,7 @@ import {
   UserIcon,
 } from "./components/icons.tsx";
 
-type CenterView = "chat" | "telemetry" | "profile";
+type CenterView = "chat" | "telemetry" | "atlas" | "profile";
 type RightTab = "knowledge" | "evidence";
 type Notice = { text: string; tone: "info" | "error" } | null;
 
@@ -269,7 +271,37 @@ const GUEST_PROMPTS = [
   "有哪些代表性的工程实践文章值得先读？",
 ];
 
+function isPublicAtlasPath(): boolean {
+  try {
+    const p = window.location.pathname;
+    return p === "/atlas" || p === "/atlas/";
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
+  // ---------- 独立公开只读图谱路由（/atlas） ----------
+  const [publicAtlasRoute, setPublicAtlasRoute] = useState<boolean>(() => isPublicAtlasPath());
+
+  useEffect(() => {
+    const onPopState = () => setPublicAtlasRoute(isPublicAtlasPath());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const navigatePublicAtlas = useCallback((open: boolean) => {
+    try {
+      const target = open ? "/atlas" : "/";
+      if (window.location.pathname !== target) {
+        window.history.pushState(null, "", target);
+      }
+    } catch {
+      /* ignore history error in restricted environments */
+    }
+    setPublicAtlasRoute(open);
+  }, []);
+
   // ---------- 鉴权与外观偏好（G5） ----------
   const [authReady, setAuthReady] = useState(false);
   const [authMode, setAuthMode] = useState<AuthMode>("legacy");
@@ -337,6 +369,11 @@ export function App() {
 
   // ---------- G1/G2/G3/G4 与多协议模型注册表状态 ----------
   const [telemetryCount7d, setTelemetryCount7d] = useState<number | null>(null);
+  const [atlasSummary, setAtlasSummary] = useState<{
+    domains: number;
+    total_docs: number;
+    pending_docs: number;
+  } | null>(null);
   const [modelRegistry, setModelRegistry] = useState<ModelRegistrySnapshot | null>(null);
   const [modelOverride, setModelOverride] = useState<ChatModelOverride>("auto");
   const [permissionMode, setPermissionMode] = useState<ChatPermissionMode>("controlled_write");
@@ -1612,6 +1649,22 @@ export function App() {
     setSettingsOpen(true);
   }, []);
 
+  const handleAskFromAtlas = useCallback(
+    (prompt: string, targetPartitionId?: string | null) => {
+      if (publicAtlasRoute) {
+        navigatePublicAtlas(false);
+        setView("guest");
+      }
+      if (targetPartitionId) {
+        setActivePartitionId(targetPartitionId);
+      }
+      setCenterView("chat");
+      setInput(prompt);
+      showToast("已带入主题提问，可补充细节后按 Enter 发送。");
+    },
+    [publicAtlasRoute, navigatePublicAtlas, showToast],
+  );
+
   const showLeftSidebar = ownerView && leftOpen;
   const workbenchClass = [
     "v2-workbench",
@@ -1624,13 +1677,15 @@ export function App() {
   const crumbPrimary =
     centerView === "telemetry"
       ? "调用监测"
-      : centerView === "profile"
-        ? "用户画像"
-        : activePartition
-          ? activePartition.name
-          : ownerView
-            ? "全部知识库"
-            : "公开博客";
+      : centerView === "atlas"
+        ? "图谱"
+        : centerView === "profile"
+          ? "用户画像"
+          : activePartition
+            ? activePartition.name
+            : ownerView
+              ? "全部知识库"
+              : "公开博客";
   const crumbSecondary =
     centerView === "chat"
       ? activeSessionSummary?.title || (messages.length > 0 ? "当前对话" : "新会话")
@@ -1653,6 +1708,87 @@ export function App() {
       ? "127.0.0.1 · 自动鉴权"
       : "已认证 · 点击切换访客预览"
     : "严格只读 · 仅公开文章";
+
+  if (publicAtlasRoute) {
+    return (
+      <div className="v2-shell atlas-public-shell">
+        <header className="v2-topbar">
+          <div className="v2-topbar-left">
+            <div className="v2-brand">
+              <span className="v2-brand-mark" aria-hidden="true">
+                S
+              </span>
+              <span className="v2-brand-name">Savalet</span>
+            </div>
+            <div className="v2-topbar-sep" />
+            <div className="v2-breadcrumb">
+              <span className="v2-breadcrumb-part">公开知识图谱</span>
+              <span className="v2-breadcrumb-sep">/</span>
+              <span className="v2-breadcrumb-title">只读导览</span>
+            </div>
+          </div>
+
+          <div className="v2-topbar-right">
+            {isOwner ? (
+              <button
+                type="button"
+                className="v2-ghost-pill"
+                onClick={() => {
+                  navigatePublicAtlas(false);
+                  setView("owner");
+                  setCenterView("atlas");
+                }}
+              >
+                返回主人工作台
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="v2-ghost-pill"
+              onClick={() => {
+                navigatePublicAtlas(false);
+                setView("guest");
+                setCenterView("chat");
+              }}
+            >
+              前往公开对话
+            </button>
+            <button
+              type="button"
+              className="v2-icon-btn"
+              onClick={toggleQuickTheme}
+              title={resolvedTheme === "light" ? "切换到深色外观" : "切换到浅色外观"}
+              aria-label="切换深浅外观"
+            >
+              {resolvedTheme === "light" ? (
+                <MoonIcon width={16} height={16} />
+              ) : (
+                <SunIcon width={16} height={16} />
+              )}
+            </button>
+          </div>
+        </header>
+
+        <div className="atlas-public-body">
+          <AtlasView
+            audience="public"
+            onAskAboutTopic={(prompt) => handleAskFromAtlas(prompt, null)}
+            onNotify={showToast}
+          />
+        </div>
+
+        {notice ? (
+          <div
+            className={notice.tone === "error" ? "v2-toast error" : "v2-toast"}
+            role="status"
+            aria-live="polite"
+          >
+            {notice.text}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <div className="v2-shell">
@@ -1705,6 +1841,16 @@ export function App() {
           ) : null}
 
           {/* Guest mode (server/public) clean sign-in & return-to-owner switch */}
+          {!ownerView ? (
+            <button
+              type="button"
+              className="v2-ghost-pill"
+              onClick={() => navigatePublicAtlas(true)}
+            >
+              <AtlasIcon width={14} height={14} />
+              <span>知识图谱</span>
+            </button>
+          ) : null}
           {!ownerView && isOwner ? (
             <button
               type="button"
@@ -1786,6 +1932,32 @@ export function App() {
               </span>
               {telemetryCount7d !== null ? (
                 <span className="v2-nav-pill">{telemetryCount7d}</span>
+              ) : null}
+            </button>
+
+            {/* 图谱位于「调用监测」与「用户画像」之间 */}
+            <button
+              type="button"
+              className={centerView === "atlas" ? "v2-nav-row active" : "v2-nav-row"}
+              onClick={() => {
+                setCenterView("atlas");
+                setRightOpen(false);
+              }}
+            >
+              <span className="v2-nav-row-left">
+                <AtlasIcon width={15} height={15} />
+                <span>图谱</span>
+              </span>
+              {atlasSummary ? (
+                <span
+                  className={
+                    atlasSummary.pending_docs > 0 ? "v2-nav-pill notice" : "v2-nav-pill"
+                  }
+                >
+                  {atlasSummary.pending_docs > 0
+                    ? `${atlasSummary.pending_docs} 待整理`
+                    : atlasSummary.total_docs}
+                </span>
               ) : null}
             </button>
 
@@ -2194,6 +2366,16 @@ export function App() {
               canManage={ownerView}
               onBackToChat={() => setCenterView("chat")}
               onSummaryLoaded={setTelemetryCount7d}
+            />
+          ) : null}
+
+          {centerView === "atlas" && ownerView ? (
+            <AtlasView
+              audience="owner"
+              onBackToChat={() => setCenterView("chat")}
+              onAskAboutTopic={handleAskFromAtlas}
+              onSummaryLoaded={setAtlasSummary}
+              onNotify={showToast}
             />
           ) : null}
 

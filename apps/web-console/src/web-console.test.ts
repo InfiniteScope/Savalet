@@ -11,6 +11,7 @@ import {
 } from "./index.ts";
 import { FALLBACK_ASSETS, loadWebConsoleAssets } from "./assets.ts";
 import { dispatchSseBlock } from "./client/lib/api.ts";
+import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
 import { normalizeMarkdownSource, parseInline, parseMarkdown } from "./client/lib/markdown.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
@@ -504,4 +505,113 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
   assert.match(configPanel, /2\. 保存并启用模型/);
   assert.match(configPanel, /1\. 测试向量连接/);
   assert.match(configPanel, /2\. 保存并应用 Embedding/);
+
+  // Knowledge Atlas 入口必须置于「调用监测」与「用户画像」之间，并接入双视角 API
+  assert.match(app, /AtlasView/);
+  const idxTelemetry = app.indexOf("<span>调用监测</span>");
+  const idxAtlas = app.indexOf("<span>图谱</span>");
+  const idxProfile = app.indexOf("<span>用户画像</span>");
+  assert.ok(
+    idxTelemetry > 0 && idxAtlas > idxTelemetry && idxProfile > idxAtlas,
+    "左侧栏「图谱」按钮必须位于「调用监测」与「用户画像」之间",
+  );
+  assert.ok(api.includes("/api/admin/atlas"));
+  assert.ok(api.includes("/api/admin/atlas/refresh"));
+  assert.ok(api.includes("/api/admin/atlas/nodes/"));
+  assert.ok(api.includes("/api/atlas"));
+  assert.ok(api.includes("/api/atlas/document"));
+
+  const atlasView = clientSource("components/AtlasView.tsx");
+  assert.match(atlasView, /语义主题/);
+  assert.match(atlasView, /分区结构/);
+  assert.match(atlasView, /分区 \+ 语义/);
+  assert.match(atlasView, /IN FOCUS/);
+  assert.match(atlasView, /重新归纳/);
+  assert.match(atlasView, /增量更新/);
+});
+
+test("radial atlas layout computes concentric orbits, drill-down and N-hop focus", () => {
+  const layout = computeRadialAtlasLayout({
+    schema_version: "savalet.knowledge_atlas.v1",
+    audience: "owner",
+    readonly: false,
+    mode: "semantic",
+    partition_id: null,
+    partition_name: "全部知识库",
+    center_id: "center:root",
+    generated_at: "2026-11-26T00:00:00.000Z",
+    sync: {
+      compiling: false,
+      compiler: "deterministic_semantic",
+      degraded: false,
+      pending_docs: 0,
+      last_compiled_at: "2026-11-26T00:00:00.000Z",
+      source_snapshot: "sha256:test",
+    },
+    stats: {
+      total_docs: 2,
+      visible_docs: 2,
+      domains: 1,
+      topics: 1,
+      tags: 1,
+      pinned: 1,
+      recently_active_docs: 1,
+    },
+    partitions: [],
+    nodes: [
+      { id: "center:root", kind: "center", ring: 0, label: "全部知识库", parent_id: null, doc_count: 2, weight: 2, pinned: false },
+      { id: "domain:ai", kind: "domain", ring: 1, label: "AI", parent_id: "center:root", doc_count: 2, weight: 2, pinned: true },
+      { id: "topic:rag", kind: "topic", ring: 2, label: "RAG", parent_id: "domain:ai", doc_count: 2, weight: 2, pinned: false },
+      { id: "doc:d1", kind: "document", ring: 3, label: "RAG 实践", parent_id: "topic:rag", doc_count: 1, weight: 1, pinned: false, doc_id: "d1" },
+      { id: "doc:d2", kind: "document", ring: 3, label: "向量索引", parent_id: "topic:rag", doc_count: 1, weight: 1, pinned: false, doc_id: "d2" },
+      { id: "tag:rag", kind: "tag", ring: 4, label: "#rag", parent_id: null, doc_count: 2, weight: 2, pinned: false },
+    ],
+    edges: [
+      { id: "e1", source: "center:root", target: "domain:ai", kind: "hierarchy", weight: 2 },
+      { id: "e2", source: "domain:ai", target: "topic:rag", kind: "hierarchy", weight: 2 },
+      { id: "e3", source: "topic:rag", target: "doc:d1", kind: "hierarchy", weight: 1 },
+      { id: "e4", source: "topic:rag", target: "doc:d2", kind: "hierarchy", weight: 1 },
+      { id: "e5", source: "doc:d1", target: "tag:rag", kind: "tag", weight: 1 },
+    ],
+  });
+
+  const center = layout.nodeById.get("center:root");
+  const domain = layout.nodeById.get("domain:ai");
+  const topic = layout.nodeById.get("topic:rag");
+  const doc1 = layout.nodeById.get("doc:d1");
+  const tag = layout.nodeById.get("tag:rag");
+  assert.ok(center && domain && topic && doc1 && tag);
+  assert.equal(center.x, 0);
+  assert.equal(center.y, 0);
+  assert.ok(domain.orbit < topic.orbit && topic.orbit < doc1.orbit && doc1.orbit < tag.orbit);
+
+  const focused = computeFocusedSet(
+    {
+      schema_version: "savalet.knowledge_atlas.v1",
+      audience: "owner",
+      readonly: false,
+      mode: "semantic",
+      partition_id: null,
+      partition_name: "全部知识库",
+      center_id: "center:root",
+      generated_at: "2026-11-26T00:00:00.000Z",
+      sync: { compiling: false, compiler: "deterministic_semantic", degraded: false, pending_docs: 0, last_compiled_at: null, source_snapshot: "s" },
+      stats: { total_docs: 1, visible_docs: 1, domains: 1, topics: 1, tags: 1, pinned: 0, recently_active_docs: 0 },
+      partitions: [],
+      nodes: [
+        { id: "center:root", kind: "center", ring: 0, label: "R", parent_id: null, doc_count: 1, weight: 1, pinned: false },
+        { id: "domain:ai", kind: "domain", ring: 1, label: "AI", parent_id: "center:root", doc_count: 1, weight: 1, pinned: false },
+        { id: "topic:rag", kind: "topic", ring: 2, label: "RAG", parent_id: "domain:ai", doc_count: 1, weight: 1, pinned: false },
+        { id: "doc:d1", kind: "document", ring: 3, label: "D1", parent_id: "topic:rag", doc_count: 1, weight: 1, pinned: false },
+      ],
+      edges: [
+        { id: "e1", source: "center:root", target: "domain:ai", kind: "hierarchy", weight: 1 },
+        { id: "e2", source: "domain:ai", target: "topic:rag", kind: "hierarchy", weight: 1 },
+        { id: "e3", source: "topic:rag", target: "doc:d1", kind: "hierarchy", weight: 1 },
+      ],
+    },
+    "doc:d1",
+    1,
+  );
+  assert.ok(focused.has("doc:d1") && focused.has("topic:rag") && focused.has("domain:ai") && focused.has("center:root"));
 });

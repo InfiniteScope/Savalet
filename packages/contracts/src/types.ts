@@ -550,3 +550,109 @@ export interface KnowledgeOrganization {
   groups: KnowledgeGroup[];
   partitions: KnowledgePartition[];
 }
+
+// ---------- 7. 径向层次知识地图（Knowledge Atlas / D022） ----------
+
+export type AtlasViewMode = "semantic" | "structure" | "hybrid";
+export type AtlasNodeKind = "center" | "domain" | "topic" | "document" | "tag";
+export type AtlasEdgeKind = "hierarchy" | "tag";
+export type AtlasAudience = "owner" | "public";
+export type AtlasCompilerMode = "llm_semantic" | "deterministic_semantic" | "structure";
+export type AtlasClassificationState = "semantic" | "heuristic" | "pending";
+
+export interface AtlasNode {
+  id: string;
+  kind: AtlasNodeKind;
+  /** 同心圆层级：0=圆心，1=一级领域/分区，2=二级专题/目录，3=具体文档，4=交叉标签。 */
+  ring: 0 | 1 | 2 | 3 | 4;
+  label: string;
+  /** 若经过主人手动重命名，保留原始自动归纳名供恢复。 */
+  original_label?: string;
+  summary?: string;
+  parent_id: string | null;
+  /** 该节点或子树包含的文档总数。 */
+  doc_count: number;
+  /** 相对视觉权重（用于节点半径与扇角分配）。 */
+  weight: number;
+  pinned: boolean;
+  renamed?: boolean;
+  recently_active?: boolean;
+  /** L3 文档元信息（仅包含相对路径，绝不泄露本机绝对路径）。 */
+  doc_id?: string;
+  workspace_id?: string;
+  partition_id?: string;
+  partition_name?: string;
+  rel_path?: string;
+  mime?: string;
+  size_bytes?: number;
+  source_updated_at?: string | null;
+  tags?: string[];
+  classification_state?: AtlasClassificationState;
+}
+
+export interface AtlasEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: AtlasEdgeKind;
+  weight: number;
+}
+
+export interface AtlasPartitionOption {
+  id: string;
+  name: string;
+  scope: string;
+  doc_count: number;
+  is_public: boolean;
+}
+
+export interface AtlasSyncStatus {
+  compiling: boolean;
+  compiler: AtlasCompilerMode;
+  degraded: boolean;
+  degraded_reason?: string;
+  pending_docs: number;
+  last_compiled_at: string | null;
+  source_snapshot: string;
+}
+
+export interface AtlasStats {
+  total_docs: number;
+  visible_docs: number;
+  domains: number;
+  topics: number;
+  tags: number;
+  pinned: number;
+  recently_active_docs: number;
+}
+
+export interface AtlasGraph {
+  schema_version: "savalet.knowledge_atlas.v1";
+  audience: AtlasAudience;
+  readonly: boolean;
+  mode: AtlasViewMode;
+  /** null 表示跨全部分区聚合；非空表示按单个分区聚合。 */
+  partition_id: string | null;
+  partition_name: string;
+  center_id: string;
+  generated_at: string;
+  sync: AtlasSyncStatus;
+  stats: AtlasStats;
+  partitions: AtlasPartitionOption[];
+  nodes: AtlasNode[];
+  edges: AtlasEdge[];
+}
+
+export interface AtlasNodeOverride {
+  node_id: string;
+  custom_label?: string;
+  pinned?: boolean;
+  /** 主题类节点的核心文档指纹锚点，用于全量重归纳后无损迁回重命名与钉选。 */
+  anchor_doc_ids?: string[];
+  updated_at: string;
+}
+
+export interface AtlasNodePatchInput {
+  custom_label?: string | null;
+  pinned?: boolean;
+}

@@ -534,3 +534,92 @@ export interface AgentTelemetrySummary {
   by_tool: Array<{ tool_name: string; calls: number }>;
   recent: AgentTelemetryEvent[];
 }
+
+export type AtlasViewMode = "semantic" | "structure" | "hybrid";
+export type AtlasNodeKind = "center" | "domain" | "topic" | "document" | "tag";
+export type AtlasEdgeKind = "hierarchy" | "tag";
+export type AtlasAudience = "owner" | "public";
+export type AtlasCompilerMode = "llm_semantic" | "deterministic_semantic" | "structure";
+export type AtlasClassificationState = "semantic" | "heuristic" | "pending";
+
+export interface AtlasNode {
+  id: string;
+  kind: AtlasNodeKind;
+  ring: 0 | 1 | 2 | 3 | 4;
+  label: string;
+  original_label?: string;
+  summary?: string;
+  parent_id: string | null;
+  doc_count: number;
+  weight: number;
+  pinned: boolean;
+  renamed?: boolean;
+  recently_active?: boolean;
+  doc_id?: string;
+  workspace_id?: string;
+  partition_id?: string;
+  partition_name?: string;
+  rel_path?: string;
+  mime?: string;
+  size_bytes?: number;
+  source_updated_at?: string | null;
+  tags?: string[];
+  classification_state?: AtlasClassificationState;
+}
+
+export interface AtlasEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: AtlasEdgeKind;
+  weight: number;
+}
+
+export interface AtlasPartitionOption {
+  id: string;
+  name: string;
+  scope: string;
+  doc_count: number;
+  is_public: boolean;
+}
+
+export interface AtlasSyncStatus {
+  compiling: boolean;
+  compiler: AtlasCompilerMode;
+  degraded: boolean;
+  degraded_reason?: string;
+  pending_docs: number;
+  last_compiled_at: string | null;
+  source_snapshot: string;
+}
+
+export interface AtlasStats {
+  total_docs: number;
+  visible_docs: number;
+  domains: number;
+  topics: number;
+  tags: number;
+  pinned: number;
+  recently_active_docs: number;
+}
+
+export interface AtlasGraph {
+  schema_version: "savalet.knowledge_atlas.v1";
+  audience: AtlasAudience;
+  readonly: boolean;
+  mode: AtlasViewMode;
+  partition_id: string | null;
+  partition_name: string;
+  center_id: string;
+  generated_at: string;
+  sync: AtlasSyncStatus;
+  stats: AtlasStats;
+  partitions: AtlasPartitionOption[];
+  nodes: AtlasNode[];
+  edges: AtlasEdge[];
+}
+
+export interface AtlasNodePatchInput {
+  custom_label?: string | null;
+  pinned?: boolean;
+}

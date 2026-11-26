@@ -12,6 +12,9 @@ import type {
   AgentTelemetryRange,
   AgentTelemetrySummary,
   AnswerPayload,
+  AtlasGraph,
+  AtlasNodePatchInput,
+  AtlasViewMode,
   AuthMode,
   AuthSessionState,
   CatalogFile,
@@ -1151,4 +1154,84 @@ export async function saveEmbeddingModel(
       body: JSON.stringify(payload),
     },
   );
+}
+
+// ---------- 知识地图（Knowledge Atlas / D022） ----------
+
+export async function fetchOwnerAtlas(params: {
+  mode?: AtlasViewMode;
+  partition_id?: string | null;
+  auto_sync?: boolean;
+} = {}): Promise<AtlasGraph> {
+  const qs = new URLSearchParams();
+  if (params.mode) qs.set("mode", params.mode);
+  if (params.partition_id) qs.set("partition_id", params.partition_id);
+  if (params.auto_sync === false) qs.set("auto_sync", "0");
+  const query = qs.toString();
+  const payload = await requestJson<{ atlas: AtlasGraph }>(
+    query ? `/api/admin/atlas?${query}` : "/api/admin/atlas",
+  );
+  return payload.atlas;
+}
+
+export async function refreshOwnerAtlas(input: {
+  strategy: "incremental" | "full";
+  partition_id?: string | null;
+  mode?: AtlasViewMode;
+  sync_public?: boolean;
+}): Promise<AtlasGraph> {
+  const payload = await requestJson<{ atlas: AtlasGraph }>("/api/admin/atlas/refresh", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return payload.atlas;
+}
+
+export async function patchOwnerAtlasNode(
+  nodeId: string,
+  patch: AtlasNodePatchInput & { partition_id?: string | null; mode?: AtlasViewMode },
+): Promise<{ atlas: AtlasGraph; synced_to_public: boolean }> {
+  return requestJson<{ atlas: AtlasGraph; synced_to_public: boolean }>(
+    `/api/admin/atlas/nodes/${encodeURIComponent(nodeId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function fetchPublicAtlas(
+  mode: "semantic" | "structure" = "semantic",
+): Promise<AtlasGraph> {
+  const qs = new URLSearchParams();
+  qs.set("mode", mode);
+  const payload = await requestJson<{ atlas: AtlasGraph }>(`/api/atlas?${qs.toString()}`);
+  return payload.atlas;
+}
+
+export async function fetchPublicAtlasDocument(params: {
+  doc_id: string;
+  start_line?: number;
+  end_line?: number;
+}): Promise<DocumentSlice> {
+  const qs = new URLSearchParams();
+  qs.set("doc_id", params.doc_id);
+  if (typeof params.start_line === "number") qs.set("start_line", String(params.start_line));
+  if (typeof params.end_line === "number") qs.set("end_line", String(params.end_line));
+  const payload = await requestJson<Record<string, unknown>>(`/api/atlas/document?${qs.toString()}`);
+  const evidence = asRecord(payload.evidence);
+  const locator = asRecord(evidence?.locator);
+  const start = numberOf(locator?.start_line) ?? params.start_line ?? 1;
+  const end = numberOf(locator?.end_line) ?? params.end_line ?? start + 139;
+  return {
+    doc_id: textOf(evidence?.doc_id) || params.doc_id,
+    text: textOf(evidence?.text),
+    start_line: start,
+    end_line: end,
+    next_cursor: textOf(payload.next_cursor) || undefined,
+    truncated: payload.truncated === true,
+    title: textOf(evidence?.title) || undefined,
+    rel_path: textOf(locator?.path) || undefined,
+    workspace_id: textOf(locator?.workspace_id) || undefined,
+  };
 }

@@ -46,6 +46,9 @@ importers:
       '@savalet/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@savalet/knowledge-atlas':
+        specifier: workspace:*
+        version: link:../../packages/knowledge-atlas
       '@savalet/llm-gateway':
         specifier: workspace:*
         version: link:../../packages/llm-gateway
@@ -130,6 +133,15 @@ importers:
         version: link:../packages/orchestrator
 
   packages/contracts: {}
+
+  packages/knowledge-atlas:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@savalet/llm-gateway':
+        specifier: workspace:*
+        version: link:../llm-gateway
 
   packages/llm-gateway:
     dependencies:
