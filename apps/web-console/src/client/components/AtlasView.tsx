@@ -1,18 +1,15 @@
 /**
- * Savalet「图谱（Knowledge Atlas）」行星轨道径向知识地图视图（D022）。
+ * Savalet「图谱（Knowledge Atlas）」新瑞士极简径向知识地图视图（D022）。
  *
  * 视觉与性能架构：
- * - 天体美术体系：在 SVG `<defs>` 中共享 3D 球面光照渐变与 5 套矢量星球纹路模板
- *   （气态条纹 / 子午经纬 / 环形山 / 涡旋气流 / 晶格卫星）+ 真 3D 前后遮挡行星环；
- *   零 `feGaussianBlur` GPU 滤镜、零内联样式，严格兼容 CSP 与 2K/4K 锐度；
- * - 宽轨道带错落排布：各层级天体分布在带纵深的轨道带内，大知识库外层自动密度收敛；
- * - 高性能缓慢运行与引力微扰：独立 `requestAnimationFrame` 循环直接通过 DOM Ref
- *   更新 SVG `transform` 与连线 `d` 属性，**每帧零 React 重渲染**；切后台自动暂停、
- *   悬停天体局部稳停便于点选，并提供「天体运行 / 引力微扰」即时开关。
+ * - HiDPI Canvas 2D 渲染引擎（atlas-canvas.ts）：纯哑光极简圆点 + 纤细同心虚线轨道 +
+ *   屏幕空间无叠压语义缩放标签（Semantic Zoom LOD）；
+ * - 极度流畅零闪烁：拖拽惯性平移、指针锚定滚轮缩放、搜索聚焦平滑飞行与沉稳微动效
+ *   全部在 Canvas 内部 60/120fps 闭环运行，期间零 React 重渲染；
+ * - 严格兼容 CSP：全组件零内联样式，配色随 CSS 变量实时响应浅/深主题。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent, WheelEvent } from "react";
 import {
   ApiError,
   fetchDocumentSlice,
@@ -23,17 +20,13 @@ import {
   refreshOwnerAtlas,
 } from "../lib/api.ts";
 import {
-  computeFocusedSet,
-  computeLabelOffset,
-  computeRadialAtlasLayout,
-  type PositionedAtlasNode,
-} from "../lib/atlas-layout.ts";
+  createAtlasCanvasController,
+  type AtlasCanvasController,
+} from "../lib/atlas-canvas.ts";
 import {
-  computeLiveEdgePath,
-  createAtlasPhysicsState,
-  stepAtlasPhysics,
-  type AtlasPhysicsState,
-} from "../lib/atlas-physics.ts";
+  computeFocusedSet,
+  computeRadialAtlasLayout,
+} from "../lib/atlas-layout.ts";
 import type {
   AtlasAudience,
   AtlasGraph,
@@ -72,11 +65,11 @@ interface DocReaderState {
 const DOC_PAGE_LINES = 140;
 
 const KIND_LABEL: Record<AtlasNode["kind"], string> = {
-  center: "中心星核",
-  domain: "一级领域 · 主星",
-  topic: "核心专题 · 行星",
-  document: "具体文档 · 卫星",
-  tag: "交叉标签 · 星标",
+  center: "视野中心",
+  domain: "一级领域",
+  topic: "核心专题",
+  document: "具体文档",
+  tag: "交叉标签",
 };
 
 function prefersReducedMotion(): boolean {
@@ -85,12 +78,6 @@ function prefersReducedMotion(): boolean {
   } catch {
     return false;
   }
-}
-
-function truncateLabel(text: string, maxChars: number): string {
-  const chars = Array.from(text);
-  if (chars.length <= maxChars) return text;
-  return `${chars.slice(0, maxChars - 1).join("")}…`;
 }
 
 function formatBytes(bytes?: number): string {
@@ -132,144 +119,6 @@ function nextStartLine(slice: DocumentSlice): number {
   return slice.end_line + 1;
 }
 
-function planetFillId(item: PositionedAtlasNode): string {
-  if (item.node.kind === "center") return "url(#atlas-grad-star-core)";
-  if (item.node.kind === "domain") return `url(#atlas-grad-domain-${item.paletteIndex})`;
-  if (item.node.kind === "topic") return `url(#atlas-grad-topic-${item.paletteIndex})`;
-  return `url(#atlas-grad-doc-${item.paletteIndex})`;
-}
-
-/** 共享天体视觉 `<defs>`（单份定义，全画布实例零开销复用，支持浅/深双主题变量）。 */
-function CelestialDefs() {
-  return (
-    <defs>
-      <clipPath id="atlas-unit-clip">
-        <circle cx="0" cy="0" r="20" />
-      </clipPath>
-
-      {/* 中心星核 & 外冕 */}
-      <radialGradient id="atlas-grad-star-corona" cx="50%" cy="50%" r="50%">
-        <stop offset="0%" className="atlas-stop-corona-in" />
-        <stop offset="65%" className="atlas-stop-corona-mid" />
-        <stop offset="100%" className="atlas-stop-corona-out" />
-      </radialGradient>
-      <radialGradient id="atlas-grad-star-core" cx="35%" cy="32%" r="68%">
-        <stop offset="0%" className="atlas-stop-star-hi" />
-        <stop offset="56%" className="atlas-stop-star-mid" />
-        <stop offset="100%" className="atlas-stop-star-lo" />
-      </radialGradient>
-
-      {/* L1 主星（3 组低饱和青黛 / 松烟青 / 深海青球面渐变） */}
-      <radialGradient id="atlas-grad-domain-0" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-d0-hi" />
-        <stop offset="55%" className="atlas-stop-d0-mid" />
-        <stop offset="100%" className="atlas-stop-d0-lo" />
-      </radialGradient>
-      <radialGradient id="atlas-grad-domain-1" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-d1-hi" />
-        <stop offset="55%" className="atlas-stop-d1-mid" />
-        <stop offset="100%" className="atlas-stop-d1-lo" />
-      </radialGradient>
-      <radialGradient id="atlas-grad-domain-2" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-d2-hi" />
-        <stop offset="55%" className="atlas-stop-d2-mid" />
-        <stop offset="100%" className="atlas-stop-d2-lo" />
-      </radialGradient>
-
-      {/* L2 专题行星（3 组暖赭 / 琥珀砂 / 陶土金渐变） */}
-      <radialGradient id="atlas-grad-topic-0" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-t0-hi" />
-        <stop offset="55%" className="atlas-stop-t0-mid" />
-        <stop offset="100%" className="atlas-stop-t0-lo" />
-      </radialGradient>
-      <radialGradient id="atlas-grad-topic-1" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-t1-hi" />
-        <stop offset="55%" className="atlas-stop-t1-mid" />
-        <stop offset="100%" className="atlas-stop-t1-lo" />
-      </radialGradient>
-      <radialGradient id="atlas-grad-topic-2" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-t2-hi" />
-        <stop offset="55%" className="atlas-stop-t2-mid" />
-        <stop offset="100%" className="atlas-stop-t2-lo" />
-      </radialGradient>
-
-      {/* L3 文档卫星（3 组深石板蓝 / 暮灰钢 / 冰雾银渐变） */}
-      <radialGradient id="atlas-grad-doc-0" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-s0-hi" />
-        <stop offset="58%" className="atlas-stop-s0-mid" />
-        <stop offset="100%" className="atlas-stop-s0-lo" />
-      </radialGradient>
-      <radialGradient id="atlas-grad-doc-1" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-s1-hi" />
-        <stop offset="58%" className="atlas-stop-s1-mid" />
-        <stop offset="100%" className="atlas-stop-s1-lo" />
-      </radialGradient>
-      <radialGradient id="atlas-grad-doc-2" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" className="atlas-stop-s2-hi" />
-        <stop offset="58%" className="atlas-stop-s2-mid" />
-        <stop offset="100%" className="atlas-stop-s2-lo" />
-      </radialGradient>
-
-      {/* 通用 3D 球面明暗交界与高光覆层 */}
-      <radialGradient id="atlas-grad-sphere-shade" cx="30%" cy="26%" r="74%">
-        <stop offset="0%" className="atlas-stop-spec-hi" />
-        <stop offset="46%" className="atlas-stop-spec-mid" />
-        <stop offset="100%" className="atlas-stop-spec-lo" />
-      </radialGradient>
-
-      {/* 纹路 1：气态条纹巨行星（木星云带 + 气旋眼） */}
-      <g id="atlas-tex-bands" clipPath="url(#atlas-unit-clip)">
-        <g transform="rotate(-18)">
-          <path d="M -24 -11 Q 0 -14 24 -10 L 24 -5 Q 0 -8 -24 -6 Z" className="atlas-tex-light" />
-          <path d="M -24 -2 Q 0 -5 24 -1 L 24 4 Q 0 1 -24 3 Z" className="atlas-tex-dark" />
-          <path d="M -24 7 Q 0 5 24 8 L 24 12 Q 0 10 -24 11 Z" className="atlas-tex-light" />
-          <ellipse cx="6" cy="5.5" rx="4.2" ry="2.2" className="atlas-tex-storm" />
-        </g>
-        <circle cx="0" cy="0" r="20" fill="url(#atlas-grad-sphere-shade)" />
-      </g>
-
-      {/* 纹路 2：星仪经纬球（新瑞士天文测绘感） */}
-      <g id="atlas-tex-meridian" clipPath="url(#atlas-unit-clip)">
-        <g transform="rotate(-14)">
-          <ellipse cx="0" cy="0" rx="9" ry="20" className="atlas-tex-line" />
-          <ellipse cx="0" cy="0" rx="16" ry="20" className="atlas-tex-line" />
-          <path d="M -21 -7 Q 0 -4 21 -7" className="atlas-tex-line" />
-          <path d="M -22 1 Q 0 4 22 1" className="atlas-tex-line-strong" />
-          <path d="M -20 9 Q 0 12 20 9" className="atlas-tex-line" />
-        </g>
-        <circle cx="0" cy="0" r="20" fill="url(#atlas-grad-sphere-shade)" />
-      </g>
-
-      {/* 纹路 3：环形山岩质行星（月海 + 大小陨石坑） */}
-      <g id="atlas-tex-craters" clipPath="url(#atlas-unit-clip)">
-        <path d="M -18 -4 Q -6 -12 4 -4 Q 10 3 2 11 Q -10 14 -18 4 Z" className="atlas-tex-dark" />
-        <circle cx="-6" cy="-5" r="4.4" className="atlas-tex-crater" />
-        <circle cx="6.5" cy="4.5" r="3.6" className="atlas-tex-crater" />
-        <circle cx="3" cy="-9.5" r="2.2" className="atlas-tex-crater" />
-        <circle cx="-8.5" cy="8" r="2.6" className="atlas-tex-crater" />
-        <circle cx="0" cy="0" r="20" fill="url(#atlas-grad-sphere-shade)" />
-      </g>
-
-      {/* 纹路 4：涡旋海洋大气星（流体曲线 + 极冠） */}
-      <g id="atlas-tex-swirl" clipPath="url(#atlas-unit-clip)">
-        <path d="M -22 -14 Q 0 -10 22 -15 L 22 -22 L -22 -22 Z" className="atlas-tex-light" />
-        <path d="M -22 -3 C -9 -10, 6 4, 22 -4" className="atlas-tex-swirl-stroke" />
-        <path d="M -22 6 C -6 -2, 8 12, 22 4" className="atlas-tex-swirl-stroke" />
-        <path d="M -16 14 Q 2 9 18 15" className="atlas-tex-line" />
-        <circle cx="0" cy="0" r="20" fill="url(#atlas-grad-sphere-shade)" />
-      </g>
-
-      {/* 纹路 5：卫星 / 小行星（简洁弧脊 + 亮斑） */}
-      <g id="atlas-tex-satellite" clipPath="url(#atlas-unit-clip)">
-        <path d="M -18 4 Q -2 -6 18 2" className="atlas-tex-line" />
-        <circle cx="-5.5" cy="-5" r="3.2" className="atlas-tex-crater" />
-        <circle cx="6" cy="5.5" r="2.2" className="atlas-tex-crater" />
-        <circle cx="0" cy="0" r="20" fill="url(#atlas-grad-sphere-shade)" />
-      </g>
-    </defs>
-  );
-}
-
 export function AtlasView({
   audience,
   onBackToChat,
@@ -288,10 +137,9 @@ export function AtlasView({
   const [confirmFullOpen, setConfirmFullOpen] = useState(false);
   const [error, setError] = useState("");
 
-  // ---------- 画布与动力学交互状态 ----------
+  // ---------- 画布与筛选控制 ----------
   const [drillNodeId, setDrillNodeId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [showHierarchyEdges, setShowHierarchyEdges] = useState(true);
   const [showTagEdges, setShowTagEdges] = useState(true);
   const [focusMode, setFocusMode] = useState(true);
@@ -302,57 +150,18 @@ export function AtlasView({
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [zoomPct, setZoomPct] = useState(100);
 
-  // ---------- 平移与缩放 ----------
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const dragStateRef = useRef<{
-    active: boolean;
-    moved: boolean;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    originPanX: number;
-    originPanY: number;
-  }>({
-    active: false,
-    moved: false,
-    pointerId: -1,
-    startX: 0,
-    startY: 0,
-    originPanX: 0,
-    originPanY: 0,
-  });
-  const [dragging, setDragging] = useState(false);
-
-  // ---------- 零重渲染 rAF 物理 DOM Ref ----------
-  const physicsRef = useRef<AtlasPhysicsState | null>(null);
-  const nodeElsRef = useRef<Map<string, SVGGElement>>(new Map());
-  const labelElsRef = useRef<Map<string, SVGTextElement>>(new Map());
-  const edgeElsRef = useRef<Map<string, SVGPathElement>>(new Map());
-  const liveOptsRef = useRef({
-    gravityEnabled: true,
-    hoveredId: null as string | null,
-    selectedId: null as string | null,
-    showHierarchyEdges: true,
-    showTagEdges: true,
-  });
+  // ---------- Canvas 控制器与回调 Ref ----------
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const controllerRef = useRef<AtlasCanvasController | null>(null);
+  const lastLayoutKeyRef = useRef<string>("");
 
   // ---------- 人工编辑（仅主人）与文档阅读 ----------
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [patchingNode, setPatchingNode] = useState(false);
   const [reader, setReader] = useState<DocReaderState | null>(null);
-
-  useEffect(() => {
-    liveOptsRef.current = {
-      gravityEnabled,
-      hoveredId,
-      selectedId,
-      showHierarchyEdges,
-      showTagEdges,
-    };
-  }, [gravityEnabled, hoveredId, selectedId, showHierarchyEdges, showTagEdges]);
 
   const loadAtlas = useCallback(
     async (opts?: { silent?: boolean; autoSync?: boolean }): Promise<void> => {
@@ -387,8 +196,6 @@ export function AtlasView({
     setReader(null);
     setRenaming(false);
     setConfirmFullOpen(false);
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
     void loadAtlas({ autoSync: true });
   }, [loadAtlas]);
 
@@ -401,94 +208,11 @@ export function AtlasView({
     return () => window.clearInterval(timer);
   }, [isOwner, isCompiling, loadAtlas]);
 
-  // ---------- 错落宽轨道带布局 ----------
+  // ---------- 派生布局与聚焦集合 ----------
   const layout = useMemo(() => {
     if (!graph) return null;
     return computeRadialAtlasLayout(graph, { drillNodeId });
   }, [graph, drillNodeId]);
-
-  // 初始化物理引擎状态
-  useEffect(() => {
-    if (!layout) {
-      physicsRef.current = null;
-      return;
-    }
-    physicsRef.current = createAtlasPhysicsState(layout);
-  }, [layout]);
-
-  // 零 React 重渲染的高性能 rAF 轨道运行与引力微扰循环
-  useEffect(() => {
-    if (!layout || !motionEnabled) return;
-    let rafId = 0;
-    let lastTs = performance.now();
-    let frameCounter = 0;
-
-    const tick = (nowTs: number) => {
-      rafId = window.requestAnimationFrame(tick);
-      if (document.hidden) {
-        lastTs = nowTs;
-        return;
-      }
-      const state = physicsRef.current;
-      if (!state) return;
-
-      const dt = (nowTs - lastTs) / 1000;
-      lastTs = nowTs;
-      frameCounter += 1;
-
-      const opts = liveOptsRef.current;
-      stepAtlasPhysics(state, dt, {
-        gravityEnabled: opts.gravityEnabled,
-        hoveredId: opts.hoveredId,
-        pinnedFocusId: opts.selectedId,
-      });
-
-      const nodeEls = nodeElsRef.current;
-      const labelEls = labelElsRef.current;
-      const shouldUpdateLabelAnchor = frameCounter % 18 === 0;
-
-      for (let i = 0; i < state.bodies.length; i += 1) {
-        const body = state.bodies[i]!;
-        if (body.visualRing === 0) continue;
-        const gEl = nodeEls.get(body.id);
-        if (gEl) {
-          gEl.setAttribute("transform", `translate(${body.x.toFixed(2)}, ${body.y.toFixed(2)})`);
-        }
-        if (shouldUpdateLabelAnchor) {
-          const textEl = labelEls.get(body.id);
-          const layoutItem = layout.nodeById.get(body.id);
-          if (textEl && layoutItem) {
-            const ang = Math.atan2(body.y, body.x);
-            const nextOffset = computeLabelOffset(
-              ang,
-              layoutItem.radius,
-              layoutItem.visualRing,
-              layoutItem.hasRing,
-            );
-            textEl.setAttribute("x", String(nextOffset.labelDx));
-            textEl.setAttribute("y", String(nextOffset.labelDy));
-            textEl.setAttribute("text-anchor", nextOffset.labelAnchor);
-          }
-        }
-      }
-
-      const edgeEls = edgeElsRef.current;
-      for (let k = 0; k < state.links.length; k += 1) {
-        const link = state.links[k]!;
-        if (link.kind === "hierarchy" && !opts.showHierarchyEdges) continue;
-        if (link.kind === "tag" && !opts.showTagEdges) continue;
-        const pathEl = edgeEls.get(link.edgeId);
-        if (!pathEl) continue;
-        const d = computeLiveEdgePath(link, state.bodies);
-        if (d) pathEl.setAttribute("d", d);
-      }
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [layout, motionEnabled]);
 
   const nodeById = useMemo(() => {
     const map = new Map<string, AtlasNode>();
@@ -496,14 +220,182 @@ export function AtlasView({
     return map;
   }, [graph]);
 
+  const pinnedSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of graph?.nodes ?? []) {
+      if (n.pinned) set.add(n.id);
+    }
+    return set;
+  }, [graph]);
+
+  const recentSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of graph?.nodes ?? []) {
+      if (n.recently_active) set.add(n.id);
+    }
+    return set;
+  }, [graph]);
+
   const selectedNode = selectedId ? nodeById.get(selectedId) ?? null : null;
-  const activeFocusId = selectedId ?? hoveredId;
 
   const focusedIds = useMemo(() => {
-    if (!graph || !focusMode || !activeFocusId) return null;
-    return computeFocusedSet(graph, activeFocusId, focusHops);
-  }, [graph, focusMode, activeFocusId, focusHops]);
+    if (!graph || !focusMode || !selectedId) return null;
+    return computeFocusedSet(graph, selectedId, focusHops);
+  }, [graph, focusMode, selectedId, focusHops]);
 
+  const computeFocusForHover = useCallback(
+    (nodeId: string): ReadonlySet<string> | null => {
+      if (!graph) return null;
+      return computeFocusedSet(graph, nodeId, focusHops);
+    },
+    [graph, focusHops],
+  );
+
+  // ---------- 文档阅读器 ----------
+  const openDocumentReader = useCallback(
+    async (docNode: AtlasNode): Promise<void> => {
+      if (!docNode.doc_id) return;
+      setReader({ node: docNode, slice: null, loading: true, loadingMore: false, error: "" });
+      try {
+        const slice = isOwner
+          ? await fetchDocumentSlice({
+              doc_id: docNode.doc_id,
+              start_line: 1,
+              end_line: DOC_PAGE_LINES,
+            })
+          : await fetchPublicAtlasDocument({
+              doc_id: docNode.doc_id,
+              start_line: 1,
+              end_line: DOC_PAGE_LINES,
+            });
+        setReader({ node: docNode, slice, loading: false, loadingMore: false, error: "" });
+      } catch (caught) {
+        setReader({
+          node: docNode,
+          slice: null,
+          loading: false,
+          loadingMore: false,
+          error: describeAtlasError(caught, "读取文档正文失败"),
+        });
+      }
+    },
+    [isOwner],
+  );
+
+  // 持有最新回调供 Canvas 控制器调用，避免重建 Canvas 实例
+  const callbacksRef = useRef({
+    openDoc: openDocumentReader,
+  });
+  callbacksRef.current.openDoc = openDocumentReader;
+
+  // ---------- 挂载 Canvas 2D 控制器 ----------
+  const hasCanvasData = Boolean(graph && graph.stats.total_docs > 0);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !hasCanvasData) {
+      controllerRef.current?.destroy();
+      controllerRef.current = null;
+      return;
+    }
+
+    const controller = createAtlasCanvasController(
+      canvas,
+      {
+        showHierarchyEdges,
+        showTagEdges,
+        highlightRecent,
+        motionEnabled,
+        gravityEnabled,
+        selectedId,
+        focusedIds,
+        quickFilter,
+        pinnedSet,
+        recentSet,
+        focusMode,
+        computeFocusForHover,
+      },
+      {
+        onSelectNode: (node) => {
+          setSearchOpen(false);
+          setRenaming(false);
+          if (!node) {
+            setSelectedId(null);
+            setReader(null);
+            return;
+          }
+          setSelectedId(node.id);
+          if (node.kind === "document") {
+            void callbacksRef.current.openDoc(node);
+          } else {
+            setReader(null);
+          }
+        },
+        onDoubleClickNode: (node) => {
+          if (node.kind === "domain" || node.kind === "topic") {
+            setDrillNodeId(node.id);
+            setSelectedId(node.id);
+            setReader(null);
+          }
+        },
+        onZoomPercentChange: (pct) => {
+          setZoomPct(pct);
+        },
+      },
+    );
+    controllerRef.current = controller;
+
+    return () => {
+      controller.destroy();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
+    };
+    // 仅在画布节点首次出现或销毁时创建/回收控制器，避免一切状态变化重建 Canvas
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasCanvasData]);
+
+  // 同步 layout 到 Canvas（仅视图切换/下钻时复位相机，钉选/重命名刷新保持当前视角不跳动！）
+  useEffect(() => {
+    const ctrl = controllerRef.current;
+    if (!ctrl) return;
+    const layoutKey = `${mode}|${partitionId}|${drillNodeId ?? ""}|${graph?.center_id ?? ""}`;
+    const shouldResetCamera = layoutKey !== lastLayoutKeyRef.current;
+    lastLayoutKeyRef.current = layoutKey;
+    ctrl.setLayout(layout, shouldResetCamera);
+  }, [layout, mode, partitionId, drillNodeId, graph?.center_id]);
+
+  // 同步轻量显示配置到 Canvas（触发按需重绘，零闪烁）
+  useEffect(() => {
+    controllerRef.current?.setConfig({
+      showHierarchyEdges,
+      showTagEdges,
+      highlightRecent,
+      motionEnabled,
+      gravityEnabled,
+      selectedId,
+      focusedIds,
+      quickFilter,
+      pinnedSet,
+      recentSet,
+      focusMode,
+      computeFocusForHover,
+    });
+  }, [
+    showHierarchyEdges,
+    showTagEdges,
+    highlightRecent,
+    motionEnabled,
+    gravityEnabled,
+    selectedId,
+    focusedIds,
+    quickFilter,
+    pinnedSet,
+    recentSet,
+    focusMode,
+    computeFocusForHover,
+  ]);
+
+  // ---------- 聚焦详情数据与搜索 ----------
   const focusDetails = useMemo(() => {
     if (!graph || !selectedNode) {
       return { childTopics: [] as AtlasNode[], docs: [] as AtlasNode[], relatedTags: [] as AtlasNode[] };
@@ -607,65 +499,16 @@ export function AtlasView({
     [graph],
   );
 
-  // ---------- 画布操作 ----------
-  const resetViewport = useCallback(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+  // ---------- 操作方法 ----------
+  const focusNodeOnCanvas = useCallback((node: AtlasNode) => {
+    setSelectedId(node.id);
+    setRenaming(false);
+    setSearchOpen(false);
+    const flown = controllerRef.current?.flyToNode(node.id) ?? false;
+    if (!flown && node.kind === "document" && node.parent_id) {
+      setDrillNodeId(node.parent_id);
+    }
   }, []);
-
-  const focusNodeOnCanvas = useCallback(
-    (node: AtlasNode) => {
-      setSelectedId(node.id);
-      setRenaming(false);
-      setSearchOpen(false);
-      const phys = physicsRef.current;
-      const bodyIdx = phys?.indexById.get(node.id);
-      const liveBody = bodyIdx !== undefined ? phys?.bodies[bodyIdx] : undefined;
-      if (liveBody) {
-        setPan({ x: Math.round(-liveBody.x * 0.55), y: Math.round(-liveBody.y * 0.55) });
-        return;
-      }
-      const pos = layout?.nodeById.get(node.id);
-      if (pos) {
-        setPan({ x: Math.round(-pos.x * 0.55), y: Math.round(-pos.y * 0.55) });
-      } else if (node.kind === "document" && node.parent_id) {
-        setDrillNodeId(node.parent_id);
-        setPan({ x: 0, y: 0 });
-        setZoom(1);
-      }
-    },
-    [layout],
-  );
-
-  const openDocumentReader = useCallback(
-    async (docNode: AtlasNode): Promise<void> => {
-      if (!docNode.doc_id) return;
-      setReader({ node: docNode, slice: null, loading: true, loadingMore: false, error: "" });
-      try {
-        const slice = isOwner
-          ? await fetchDocumentSlice({
-              doc_id: docNode.doc_id,
-              start_line: 1,
-              end_line: DOC_PAGE_LINES,
-            })
-          : await fetchPublicAtlasDocument({
-              doc_id: docNode.doc_id,
-              start_line: 1,
-              end_line: DOC_PAGE_LINES,
-            });
-        setReader({ node: docNode, slice, loading: false, loadingMore: false, error: "" });
-      } catch (caught) {
-        setReader({
-          node: docNode,
-          slice: null,
-          loading: false,
-          loadingMore: false,
-          error: describeAtlasError(caught, "读取文档正文失败"),
-        });
-      }
-    },
-    [isOwner],
-  );
 
   const loadMoreDocLines = useCallback(async (): Promise<void> => {
     if (!reader || !reader.slice || reader.loadingMore || !reader.node.doc_id) return;
@@ -809,77 +652,6 @@ export function AtlasView({
     }
   }, [onNotify]);
 
-  // ---------- Pointer 平移与滚轮缩放 ----------
-  const onCanvasPointerDown = (event: PointerEvent<SVGSVGElement>) => {
-    if (event.button !== 0) return;
-    const target = event.target as Element | null;
-    if (target?.closest(".atlas-node-g")) return;
-    dragStateRef.current = {
-      active: true,
-      moved: false,
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originPanX: pan.x,
-      originPanY: pan.y,
-    };
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setDragging(true);
-  };
-
-  const onCanvasPointerMove = (event: PointerEvent<SVGSVGElement>) => {
-    const st = dragStateRef.current;
-    if (!st.active || st.pointerId !== event.pointerId) return;
-    const dx = event.clientX - st.startX;
-    const dy = event.clientY - st.startY;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) st.moved = true;
-    setPan({
-      x: Math.round(st.originPanX + dx / zoom),
-      y: Math.round(st.originPanY + dy / zoom),
-    });
-  };
-
-  const onCanvasPointerUp = (event: PointerEvent<SVGSVGElement>) => {
-    const st = dragStateRef.current;
-    if (!st.active || st.pointerId !== event.pointerId) return;
-    const wasClick = !st.moved;
-    st.active = false;
-    setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    if (wasClick) {
-      setSelectedId(null);
-      setReader(null);
-      setRenaming(false);
-      setSearchOpen(false);
-    }
-  };
-
-  const onCanvasWheel = (event: WheelEvent<SVGSVGElement>) => {
-    event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.1 : 0.91;
-    setZoom((prev) => Math.round(Math.min(2.6, Math.max(0.45, prev * factor)) * 100) / 100);
-  };
-
-  const isNodeEmphasized = (item: PositionedAtlasNode): boolean => {
-    const n = item.node;
-    if (quickFilter === "pinned") {
-      return n.kind === "center" || n.pinned;
-    }
-    if (quickFilter === "recent") {
-      return n.kind === "center" || Boolean(n.recently_active);
-    }
-    if (focusedIds) {
-      return focusedIds.has(n.id);
-    }
-    return true;
-  };
-
-  const bounds = layout?.boundsRadius ?? 580;
-  const viewBox = `${-bounds} ${-bounds} ${bounds * 2} ${bounds * 2}`;
-  const transformValue = `translate(${pan.x}, ${pan.y}) scale(${zoom})`;
-
   const syncLabel = !graph
     ? "加载中…"
     : graph.sync.compiling
@@ -912,7 +684,6 @@ export function AtlasView({
                     onClick={() => {
                       setDrillNodeId(idx === 0 ? null : item.id);
                       setSelectedId(idx === 0 ? null : item.id);
-                      resetViewport();
                     }}
                   >
                     {item.label}
@@ -1065,13 +836,13 @@ export function AtlasView({
         </div>
       ) : null}
 
-      {/* ==================== CELESTIAL ORBITAL CANVAS ==================== */}
+      {/* ==================== HIGH-FPS HIDPI CANVAS STAGE ==================== */}
       <div className="atlas-canvas-wrap">
         {loading && !graph ? (
           <div className="atlas-empty-state">
             <div className="atlas-spinner" aria-hidden="true" />
-            <p className="atlas-empty-title">正在绘制星轨知识地图…</p>
-            <p className="atlas-empty-sub">正在读取已索引目录结构与天体轨道坐标</p>
+            <p className="atlas-empty-title">正在绘制径向知识地图…</p>
+            <p className="atlas-empty-sub">正在读取已索引目录结构与主题脉络</p>
           </div>
         ) : graph && graph.stats.total_docs === 0 ? (
           <div className="atlas-empty-state">
@@ -1082,297 +853,18 @@ export function AtlasView({
                 : "当前公开博客尚未发布可展示的公开文章。"}
             </p>
           </div>
-        ) : layout ? (
-          <svg
-            className={dragging ? "atlas-svg dragging" : "atlas-svg"}
-            viewBox={viewBox}
+        ) : (
+          <canvas
+            ref={canvasRef}
+            className="atlas-canvas"
             role="img"
-            aria-label="行星轨道层次知识地图画布"
-            onPointerDown={onCanvasPointerDown}
-            onPointerMove={onCanvasPointerMove}
-            onPointerUp={onCanvasPointerUp}
-            onPointerCancel={onCanvasPointerUp}
-            onWheel={onCanvasWheel}
-          >
-            <CelestialDefs />
+            aria-label="径向层次知识地图画布"
+          />
+        )}
 
-            <g transform={transformValue}>
-              {/* 0. 静态天文观测微星尘（零动画开销） */}
-              <g className="atlas-stardust-layer" aria-hidden="true">
-                {layout.starDust.map((pt, idx) => (
-                  <circle
-                    key={`sd-${idx}`}
-                    cx={pt.x}
-                    cy={pt.y}
-                    r={pt.r}
-                    className={pt.bright ? "atlas-stardust bright" : "atlas-stardust"}
-                  />
-                ))}
-              </g>
-
-              {/* 1. 中心星核外冕 + 宽轨道带双边界与主虚线轨道 */}
-              <circle cx={0} cy={0} r={54} fill="url(#atlas-grad-star-corona)" className="atlas-star-corona" />
-              <circle cx={0} cy={0} r={44} className="atlas-orbit-core" />
-              <g className="atlas-astrolabe-ticks" aria-hidden="true">
-                <line x1="0" y1="-54" x2="0" y2="-46" className="atlas-tick-line" />
-                <line x1="0" y1="46" x2="0" y2="54" className="atlas-tick-line" />
-                <line x1="-54" y1="0" x2="-46" y2="0" className="atlas-tick-line" />
-                <line x1="46" y1="0" x2="54" y2="0" className="atlas-tick-line" />
-              </g>
-
-              {layout.orbits.map((orbit) => (
-                <g key={`orbit-${orbit.ring}`} className="atlas-orbit-group">
-                  <circle cx={0} cy={0} r={orbit.bandMin} className="atlas-orbit-band-edge" />
-                  <circle cx={0} cy={0} r={orbit.bandMax} className="atlas-orbit-band-edge" />
-                  <circle
-                    cx={0}
-                    cy={0}
-                    r={orbit.radius}
-                    className={`atlas-orbit-ring ring-${orbit.ring}`}
-                  />
-                  <text
-                    x={0}
-                    y={-orbit.radius - 7}
-                    textAnchor="middle"
-                    className="atlas-orbit-label"
-                  >
-                    {orbit.code} · {orbit.label}
-                  </text>
-                </g>
-              ))}
-
-              {/* 2. 引力与层级弧形轨道连线（DOM Ref 实时驱动） */}
-              <g className="atlas-edges-layer">
-                {layout.edges.map(({ edge, path }) => {
-                  if (edge.kind === "hierarchy" && !showHierarchyEdges) return null;
-                  if (edge.kind === "tag" && !showTagEdges) return null;
-                  const srcActive =
-                    !focusedIds || (focusedIds.has(edge.source) && focusedIds.has(edge.target));
-                  const edgeCls = [
-                    "atlas-edge",
-                    edge.kind === "tag" ? "edge-tag" : "edge-hierarchy",
-                    focusedIds ? (srcActive ? "active" : "dimmed") : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ");
-                  return (
-                    <path
-                      key={edge.id}
-                      ref={(el) => {
-                        if (el) edgeElsRef.current.set(edge.id, el);
-                        else edgeElsRef.current.delete(edge.id);
-                      }}
-                      d={path}
-                      className={edgeCls}
-                    />
-                  );
-                })}
-              </g>
-
-              {/* 3. 天体行星层（共享 `<use>` 星球纹路 + 真 3D 行星环 + DOM Ref 零重渲染运动） */}
-              <g className="atlas-nodes-layer">
-                {[...layout.nodes]
-                  .sort((a, b) => b.visualRing - a.visualRing)
-                  .map((item) => {
-                    const n = item.node;
-                    const emphasized = isNodeEmphasized(item);
-                    const isSelected = selectedId === n.id;
-                    const isHovered = hoveredId === n.id;
-                    const showLabel =
-                      item.showLabelByDefault ||
-                      isSelected ||
-                      isHovered ||
-                      (focusedIds !== null && focusedIds.has(n.id) && n.kind !== "document") ||
-                      (zoom >= 1.38 && emphasized);
-
-                    const gCls = [
-                      "atlas-node-g",
-                      `kind-${n.kind}`,
-                      emphasized ? "" : "dimmed",
-                      isSelected ? "selected" : "",
-                      isHovered ? "hovered" : "",
-                      n.pinned ? "pinned" : "",
-                      highlightRecent && n.recently_active ? "recent-pulse" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ");
-
-                    const unitScale = (item.radius / 20).toFixed(3);
-                    const ringRx = Math.round(item.radius * 1.72 * 10) / 10;
-                    const ringRy = Math.round(item.radius * 0.48 * 10) / 10;
-
-                    return (
-                      <g
-                        key={n.id}
-                        ref={(el) => {
-                          if (el) nodeElsRef.current.set(n.id, el);
-                          else nodeElsRef.current.delete(n.id);
-                        }}
-                        className={gCls}
-                        transform={`translate(${item.x}, ${item.y})`}
-                        onMouseEnter={() => setHoveredId(n.id)}
-                        onMouseLeave={() =>
-                          setHoveredId((cur) => (cur === n.id ? null : cur))
-                        }
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setSelectedId(n.id);
-                          setRenaming(false);
-                          if (n.kind === "document") {
-                            void openDocumentReader(n);
-                          } else {
-                            setReader(null);
-                          }
-                        }}
-                        onDoubleClick={(event) => {
-                          event.stopPropagation();
-                          if (n.kind === "domain" || n.kind === "topic") {
-                            setDrillNodeId(n.id);
-                            setSelectedId(n.id);
-                            setReader(null);
-                            resetViewport();
-                          }
-                        }}
-                      >
-                        <title>
-                          {`${n.label}（${KIND_LABEL[n.kind]} · ${n.doc_count} 篇）${n.summary ? `\n${n.summary}` : ""}`}
-                        </title>
-
-                        {/* 钉选 / 选中 / 近期活跃星环光晕 */}
-                        {n.pinned || isSelected ? (
-                          <circle
-                            cx={0}
-                            cy={0}
-                            r={item.radius + (item.hasRing ? 7 : 5)}
-                            className={
-                              isSelected ? "atlas-node-halo selected" : "atlas-node-halo pinned"
-                            }
-                          />
-                        ) : null}
-
-                        {highlightRecent && n.recently_active ? (
-                          <circle
-                            cx={0}
-                            cy={0}
-                            r={item.radius + (item.hasRing ? 10 : 8)}
-                            className="atlas-node-halo recent"
-                          />
-                        ) : null}
-
-                        {n.kind === "tag" ? (
-                          /* L4 外环：星仪菱形星标 */
-                          <g className="atlas-tag-reticle">
-                            <polygon
-                              points="0,-6.8 6.8,0 0,6.8 -6.8,0"
-                              className="atlas-tag-diamond"
-                            />
-                            <circle cx={0} cy={0} r={1.8} className="atlas-tag-core" />
-                          </g>
-                        ) : n.kind === "center" ? (
-                          /* L0 中心：恒星星核 + 精密经纬十字 */
-                          <g className="atlas-center-star">
-                            <circle
-                              cx={0}
-                              cy={0}
-                              r={item.radius}
-                              fill={planetFillId(item)}
-                              className="atlas-planet-rim kind-center"
-                            />
-                            <g transform={`scale(${unitScale})`}>
-                              <use href="#atlas-tex-meridian" />
-                            </g>
-                            <circle cx={0} cy={0} r={5.5} className="atlas-center-core" />
-                          </g>
-                        ) : (
-                          /* L1 / L2 / L3：带纹理的 3D 星球 + 前后遮挡行星环 */
-                          <g className="atlas-planet-body">
-                            {/* 行星环后半弧（被星球遮挡） */}
-                            {item.hasRing ? (
-                              <path
-                                d={`M ${-ringRx} 0 A ${ringRx} ${ringRy} 0 0 1 ${ringRx} 0`}
-                                transform={`rotate(${item.ringTiltDeg})`}
-                                className={`atlas-planet-ring-back kind-${n.kind}`}
-                              />
-                            ) : null}
-
-                            {/* 3D 球面底色 */}
-                            <circle
-                              cx={0}
-                              cy={0}
-                              r={item.radius}
-                              fill={planetFillId(item)}
-                              className={`atlas-planet-rim kind-${n.kind}`}
-                            />
-
-                            {/* 矢量星球表面纹路（共享 <defs> 复用） */}
-                            <g transform={`scale(${unitScale})`}>
-                              <use href={`#atlas-tex-${item.texture}`} />
-                            </g>
-
-                            {/* 行星环前半弧（环绕在星球前方，构成真 3D 纵深） */}
-                            {item.hasRing ? (
-                              <path
-                                d={`M ${ringRx} 0 A ${ringRx} ${ringRy} 0 0 1 ${-ringRx} 0`}
-                                transform={`rotate(${item.ringTiltDeg})`}
-                                className={`atlas-planet-ring-front kind-${n.kind}`}
-                              />
-                            ) : null}
-                          </g>
-                        )}
-
-                        {/* 专题未展开卫星聚合计数角标 */}
-                        {item.hiddenChildCount > 0 ? (
-                          <g
-                            transform={`translate(${(item.radius + 7).toFixed(1)}, ${(-item.radius - 2).toFixed(1)})`}
-                            className="atlas-more-pill-g"
-                          >
-                            <rect
-                              x={-11}
-                              y={-7}
-                              width={22}
-                              height={14}
-                              rx={7}
-                              className="atlas-more-pill-bg"
-                            />
-                            <text
-                              x={0}
-                              y={3.2}
-                              textAnchor="middle"
-                              className="atlas-node-more-badge"
-                            >
-                              +{item.hiddenChildCount}
-                            </text>
-                          </g>
-                        ) : null}
-
-                        {/* 天体铭文标签（可直接点击） */}
-                        {showLabel ? (
-                          <text
-                            ref={(el) => {
-                              if (el) labelElsRef.current.set(n.id, el);
-                              else labelElsRef.current.delete(n.id);
-                            }}
-                            x={item.labelDx}
-                            y={item.labelDy}
-                            textAnchor={item.labelAnchor}
-                            className={`atlas-node-label kind-${n.kind}`}
-                          >
-                            {n.pinned
-                              ? `★ ${truncateLabel(n.label, n.kind === "domain" ? 14 : 18)}`
-                              : truncateLabel(n.label, n.kind === "domain" ? 14 : 18)}
-                          </text>
-                        ) : null}
-                      </g>
-                    );
-                  })}
-              </g>
-            </g>
-          </svg>
-        ) : null}
-
-        {/* ==================== TOP-LEFT LEGEND & MOTION CONTROLS ==================== */}
-        {graph && graph.stats.total_docs > 0 ? (
-          <aside className="atlas-legend-card" aria-label="星图图例与运行控制">
+        {/* ==================== TOP-LEFT LEGEND & CONTROLS ==================== */}
+        {hasCanvasData && graph ? (
+          <aside className="atlas-legend-card" aria-label="图谱图例与显示控制">
             <div className="atlas-legend-list">
               <div className="atlas-legend-row">
                 <span className="atlas-legend-left">
@@ -1406,7 +898,7 @@ export function AtlasView({
 
             {layout && layout.hiddenDocsTotal > 0 ? (
               <div className="atlas-density-note">
-                全景精选展示，其余 {layout.hiddenDocsTotal} 篇归于专题 `+N` 卫星簇
+                全景精选展示，其余 {layout.hiddenDocsTotal} 篇可点击专题或下钻查看
               </div>
             ) : null}
 
@@ -1419,13 +911,12 @@ export function AtlasView({
                   checked={motionEnabled}
                   onChange={(event) => setMotionEnabled(event.target.checked)}
                 />
-                <span>轨道缓行</span>
+                <span>平稳微动效</span>
               </label>
               <label className="atlas-check-row">
                 <input
                   type="checkbox"
                   checked={gravityEnabled}
-                  disabled={!motionEnabled}
                   onChange={(event) => setGravityEnabled(event.target.checked)}
                 />
                 <span>关联引力</span>
@@ -1703,10 +1194,7 @@ export function AtlasView({
                     <button
                       type="button"
                       className="atlas-act-btn"
-                      onClick={() => {
-                        setDrillNodeId(selectedNode.id);
-                        resetViewport();
-                      }}
+                      onClick={() => setDrillNodeId(selectedNode.id)}
                     >
                       <TargetIcon width={13} height={13} />
                       <span>下钻为中心</span>
@@ -1815,7 +1303,7 @@ export function AtlasView({
         ) : null}
 
         {/* ==================== BOTTOM FLOATING DOCK ==================== */}
-        {graph && graph.stats.total_docs > 0 ? (
+        {hasCanvasData && graph ? (
           <div className="atlas-bottom-dock">
             <div className="atlas-search-wrap">
               <SearchIcon className="atlas-search-icon" width={14} height={14} />
@@ -1889,9 +1377,7 @@ export function AtlasView({
                 type="button"
                 className="atlas-zoom-btn"
                 title="缩小"
-                onClick={() =>
-                  setZoom((z) => Math.round(Math.max(0.45, z * 0.85) * 100) / 100)
-                }
+                onClick={() => controllerRef.current?.zoomBy(0.82)}
               >
                 −
               </button>
@@ -1899,17 +1385,15 @@ export function AtlasView({
                 type="button"
                 className="atlas-zoom-pct"
                 title="重置为 100%"
-                onClick={() => setZoom(1)}
+                onClick={() => controllerRef.current?.setZoomAbsolute(1)}
               >
-                {Math.round(zoom * 100)}%
+                {zoomPct}%
               </button>
               <button
                 type="button"
                 className="atlas-zoom-btn"
                 title="放大"
-                onClick={() =>
-                  setZoom((z) => Math.round(Math.min(2.6, z * 1.18) * 100) / 100)
-                }
+                onClick={() => controllerRef.current?.zoomBy(1.22)}
               >
                 +
               </button>
@@ -1917,7 +1401,7 @@ export function AtlasView({
                 type="button"
                 className="atlas-zoom-fit"
                 title="自适应居中"
-                onClick={resetViewport}
+                onClick={() => controllerRef.current?.fitToScreen(false)}
               >
                 FIT
               </button>

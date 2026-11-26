@@ -244,38 +244,39 @@ export function buildDeterministicSemanticDomains(
 
   const domainMap = new Map<
     string,
-    { label: string; summary: string; docs: AtlasDocFeature[] }
+    { slug: string; label: string; summary: string; docs: AtlasDocFeature[] }
   >();
 
   for (const feat of features) {
     const bucket = classifyDomainHeuristic(feat);
-    const entry = domainMap.get(bucket.slug) ?? {
+    const mergeKey = bucket.label.trim().toLowerCase();
+    const entry = domainMap.get(mergeKey) ?? {
+      slug: bucket.slug,
       label: bucket.label,
       summary: bucket.summary,
       docs: [],
     };
     entry.docs.push(feat);
-    domainMap.set(bucket.slug, entry);
+    domainMap.set(mergeKey, entry);
   }
 
   // 若产生超过 10 个碎片领域，将最小尾部并入「其他与综合资料」保持同心圆优雅清爽。
-  const sortedDomains = [...domainMap.entries()].sort(
-    (a, b) => b[1].docs.length - a[1].docs.length || a[1].label.localeCompare(b[1].label),
+  const sortedDomains = [...domainMap.values()].sort(
+    (a, b) => b.docs.length - a.docs.length || a.label.localeCompare(b.label),
   );
   const kept = sortedDomains.slice(0, 9);
   if (sortedDomains.length > 9) {
-    const restDocs = sortedDomains.slice(9).flatMap(([, d]) => d.docs);
-    kept.push([
-      "general-misc",
-      {
-        label: "其他与综合资料",
-        summary: "跨目录的零散笔记与补充参考文件",
-        docs: restDocs,
-      },
-    ]);
+    const restDocs = sortedDomains.slice(9).flatMap((d) => d.docs);
+    kept.push({
+      slug: "general-misc",
+      label: "其他与综合资料",
+      summary: "跨目录的零散笔记与补充参考文件",
+      docs: restDocs,
+    });
   }
 
-  return kept.map(([slug, domain]) => {
+  return kept.map((domain) => {
+    const slug = domain.slug;
     const topicBuckets = new Map<string, AtlasDocFeature[]>();
     for (const doc of domain.docs) {
       const topicLabel = classifyTopicHeuristic(doc, domain.label);

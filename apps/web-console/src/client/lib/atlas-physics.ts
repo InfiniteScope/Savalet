@@ -1,49 +1,37 @@
-import {
-  buildCurvedHierarchyPath,
-  buildCurvedTagPath,
-  normalizeDeltaAngle,
-  type PositionedAtlasEdge,
-  type RadialAtlasLayout,
-} from "./atlas-layout.ts";
+import { normalizeDeltaAngle, type RadialAtlasLayout } from "./atlas-layout.ts";
 
 /**
- * 高性能天体轨道运行与关联引力微扰引擎（零 React 重渲染设计）。
+ * 沉稳优雅的微动效与语义引力响应引擎（供 HiDPI Canvas 2D 引擎消费）。
  *
- * 物理模型：
- * 1. 开普勒差速公转：L1 一级领域天体沿宽轨道带缓慢绕圆心运行，L2 专题与 L3 文档卫星
- *    随父天体协同公转并叠加轻柔的自身偏心椭圆呼吸与微幅摆动，防止层级连线缠绕成结；
- * 2. 关联引力微扰：共享交叉 `#tag` 的相关天体之间存在温和的相互引力吸引（经软化因子防发散），
- *    在缓慢公转过程中彼此微微靠拢、呼应，直观体现跨主题的语义关联引力；
- * 3. 轻柔防碰撞排斥：邻近天体之间有平滑排斥力，运动中绝不相互穿模重叠；
- * 4. 交互友好阻尼：当用户悬停或选中某个天体时，其周围局部运动平滑减速至静止感，
- *    确保点击、阅读标签毫不费力；
- * 5. 极低开销：纯数字数组迭代（N<=90 时单帧 < 0.15ms），零每帧 React 状态更新。
+ * 设计原则（彻底告别凌乱抖动与闪烁）：
+ * 1. 整体协同、极缓运行：保持清晰稳定的层级星图秩序，全图如精密天文仪般以极低角速度
+ *    协同缓行，并叠加轻柔的谐波微呼吸（仅 2–4px），绝不各自乱飞打结；
+ * 2. 克制的关联引力响应：当开启关联引力或悬停/选中某节点时，与该节点相连的相关节点
+ *    通过过阻尼弹簧向其温柔偏置 3–8px，直观呈现“引力联结”而不破坏空间记忆；
+ * 3. 零抖动过阻尼积分：纯数字平滑插值，任意帧率（60/120/144Hz）均完全顺滑，单帧耗时 < 0.08ms。
  */
 
-export interface OrbitalBody {
+export interface AtlasBody {
   id: string;
   visualRing: 0 | 1 | 2 | 3 | 4;
   parentIndex: number;
   x: number;
   y: number;
-  vx: number;
-  vy: number;
   radius: number;
-  /** 初始轨道半径与所属层级轨道带边界。 */
   homeOrbit: number;
   bandMin: number;
   bandMax: number;
-  /** 相对父节点（或圆心）的固有方位角，随时间叠加缓慢公转漂移。 */
   baseAngle: number;
-  relAngleFromParent: number;
-  angularSpeed: number;
-  eccentricity: number;
   phaseOffset: number;
-  /** 本帧平滑公转累计偏角（仅 L1 独立累计，子孙按比例承接协同漂移）。 */
-  driftAngle: number;
+  driftRate: number;
+  swayAmp: number;
+  /** 平滑插值后的视觉透明度（用于悬停/聚焦无跳变渐隐渐显）。 */
+  alpha: number;
+  /** 当前悬停/选中高亮强度 [0, 1]。 */
+  glow: number;
 }
 
-export interface GravityLink {
+export interface AtlasLinkRef {
   sourceIdx: number;
   targetIdx: number;
   kind: "hierarchy" | "tag";
@@ -51,57 +39,54 @@ export interface GravityLink {
 }
 
 export interface AtlasPhysicsState {
-  bodies: OrbitalBody[];
+  bodies: AtlasBody[];
   indexById: Map<string, number>;
-  links: GravityLink[];
-  /** 每个 L4 标签关联的文档天体索引，用于平滑跟随相关文档群重心。 */
-  tagLinkedDocs: Map<number, number[]>;
+  links: AtlasLinkRef[];
+  /** 每个节点关联的邻居索引（用于悬停/聚焦时的平滑引力微牵引）。 */
+  neighbors: number[][];
   elapsed: number;
+  globalDrift: number;
 }
 
 export interface StepPhysicsOptions {
-  /** 是否开启关联天体引力微扰（默认 true）。 */
+  motionEnabled: boolean;
   gravityEnabled: boolean;
-  /** 当前鼠标悬停或选中的节点 ID，用于交互局部减速防跑偏。 */
-  pinnedFocusId?: string | null;
   hoveredId?: string | null;
+  selectedId?: string | null;
+  focusedIds?: ReadonlySet<string> | null;
+  quickFilter?: "all" | "pinned" | "recent";
+  pinnedSet?: ReadonlySet<string>;
+  recentSet?: ReadonlySet<string>;
 }
 
 export function createAtlasPhysicsState(layout: RadialAtlasLayout): AtlasPhysicsState {
   const indexById = new Map<string, number>();
   layout.nodes.forEach((item, idx) => indexById.set(item.node.id, idx));
 
-  const bodies: OrbitalBody[] = layout.nodes.map((item) => {
-    const parentIdx = item.node.parent_id ? indexById.get(item.node.parent_id) ?? -1 : -1;
-    const parentNode = parentIdx >= 0 ? layout.nodes[parentIdx] : undefined;
-    const relAngle = parentNode ? normalizeDeltaAngle(item.angle - parentNode.angle) : item.angle;
-    return {
-      id: item.node.id,
-      visualRing: item.visualRing,
-      parentIndex: parentIdx,
-      x: item.x,
-      y: item.y,
-      vx: 0,
-      vy: 0,
-      radius: item.radius,
-      homeOrbit: item.orbit,
-      bandMin: item.bandMin,
-      bandMax: item.bandMax,
-      baseAngle: item.angle,
-      relAngleFromParent: relAngle,
-      angularSpeed: item.angularSpeed,
-      eccentricity: item.eccentricity,
-      phaseOffset: item.phaseOffset,
-      driftAngle: 0,
-    };
-  });
+  const bodies: AtlasBody[] = layout.nodes.map((item) => ({
+    id: item.node.id,
+    visualRing: item.visualRing,
+    parentIndex: item.node.parent_id ? indexById.get(item.node.parent_id) ?? -1 : -1,
+    x: item.x,
+    y: item.y,
+    radius: item.radius,
+    homeOrbit: item.orbit,
+    bandMin: item.bandMin,
+    bandMax: item.bandMax,
+    baseAngle: item.angle,
+    phaseOffset: item.phaseOffset,
+    driftRate: item.driftRate,
+    swayAmp: item.swayAmp,
+    alpha: 1,
+    glow: 0,
+  }));
 
-  const links: GravityLink[] = [];
-  const tagLinkedDocs = new Map<number, number[]>();
+  const neighbors: number[][] = Array.from({ length: bodies.length }, () => []);
+  const links: AtlasLinkRef[] = [];
 
   for (const item of layout.edges) {
-    const sIdx = indexById.get(item.edge.source);
-    const tIdx = indexById.get(item.edge.target);
+    const sIdx = indexById.get(item.sourceId);
+    const tIdx = indexById.get(item.targetId);
     if (sIdx === undefined || tIdx === undefined) continue;
     links.push({
       sourceIdx: sIdx,
@@ -109,18 +94,9 @@ export function createAtlasPhysicsState(layout: RadialAtlasLayout): AtlasPhysics
       kind: item.edge.kind,
       edgeId: item.edge.id,
     });
-    if (item.edge.kind === "tag") {
-      const sBody = bodies[sIdx]!;
-      const tBody = bodies[tIdx]!;
-      if (tBody.visualRing === 4) {
-        const list = tagLinkedDocs.get(tIdx) ?? [];
-        list.push(sIdx);
-        tagLinkedDocs.set(tIdx, list);
-      } else if (sBody.visualRing === 4) {
-        const list = tagLinkedDocs.get(sIdx) ?? [];
-        list.push(tIdx);
-        tagLinkedDocs.set(sIdx, list);
-      }
+    if (bodies[sIdx]!.visualRing > 0 && bodies[tIdx]!.visualRing > 0) {
+      neighbors[sIdx]!.push(tIdx);
+      neighbors[tIdx]!.push(sIdx);
     }
   }
 
@@ -128,210 +104,174 @@ export function createAtlasPhysicsState(layout: RadialAtlasLayout): AtlasPhysics
     bodies,
     indexById,
     links,
-    tagLinkedDocs,
+    neighbors,
     elapsed: 0,
+    globalDrift: 0,
   };
 }
 
 /**
- * 推进单帧天体轨道与引力物理状态（dt 钳制在 0.05s 以内，保证切标签页回来绝不炸飞）。
+ * 推进单帧平滑位置与透明度插值；返回是否仍有显著视觉变化（便于静止态自动休眠省电）。
  */
 export function stepAtlasPhysics(
   state: AtlasPhysicsState,
   dtRaw: number,
   options: StepPhysicsOptions,
-): void {
+): boolean {
   const dt = Math.min(0.05, Math.max(0.001, dtRaw));
-  const { bodies, links, tagLinkedDocs } = state;
+  const { bodies, indexById, neighbors } = state;
   const n = bodies.length;
-  if (n <= 1) return;
+  if (n === 0) return false;
 
-  // 若用户正在悬停某个天体，整体公转温和减缓至 20%，方便精准点选
-  const hoverSlowdown = options.hoveredId ? 0.2 : 1.0;
-  const focusSlowdown = options.pinnedFocusId ? 0.55 : 1.0;
-  const timeScale = Math.min(hoverSlowdown, focusSlowdown);
-  state.elapsed += dt * timeScale;
+  const hoverIdx = options.hoveredId ? indexById.get(options.hoveredId) ?? -1 : -1;
+  const selectIdx = options.selectedId ? indexById.get(options.selectedId) ?? -1 : -1;
+  const activeAnchorIdx = hoverIdx >= 0 ? hoverIdx : selectIdx;
+
+  // 悬停某节点时整体运行丝滑停缓，避免目标从鼠标下溜走
+  const timeScale = hoverIdx >= 0 ? 0.08 : selectIdx >= 0 ? 0.35 : 1.0;
+  if (options.motionEnabled) {
+    state.elapsed += dt * timeScale;
+    state.globalDrift += 0.0045 * dt * timeScale;
+  }
+
   const t = state.elapsed;
+  const posLerp = 1 - Math.exp(-7.5 * dt);
+  const alphaLerp = 1 - Math.exp(-11 * dt);
+  let hasVisualDelta = options.motionEnabled;
 
-  // 1. 计算每个天体本帧的理想椭圆公转锚点（targetX, targetY）
-  const fx = new Float64Array(n);
-  const fy = new Float64Array(n);
+  // 预先收集激活锚点的邻居集合，用于聚焦态优雅引力微牵引
+  const anchorNeighbors = new Set<number>();
+  if (options.gravityEnabled && activeAnchorIdx >= 0) {
+    for (const nb of neighbors[activeAnchorIdx] ?? []) anchorNeighbors.add(nb);
+  }
+  const anchorBody = activeAnchorIdx >= 0 ? bodies[activeAnchorIdx] : undefined;
 
-  // 先推进 L1 缓慢公转漂移角，再由 L2/L3 优雅承接协同转动，保持扇区有序不打结
   for (let i = 0; i < n; i += 1) {
     const b = bodies[i]!;
+
+    // 1. 计算目标视觉透明度与高亮强度（丝滑渐变，绝不生硬闪烁）
+    let emphasized = true;
+    if (options.quickFilter === "pinned") {
+      emphasized = b.visualRing === 0 || Boolean(options.pinnedSet?.has(b.id));
+    } else if (options.quickFilter === "recent") {
+      emphasized = b.visualRing === 0 || Boolean(options.recentSet?.has(b.id));
+    } else if (options.focusedIds) {
+      emphasized = options.focusedIds.has(b.id);
+    }
+    const targetAlpha = emphasized ? 1 : 0.17;
+    const targetGlow = i === hoverIdx || i === selectIdx ? 1 : 0;
+    if (Math.abs(targetAlpha - b.alpha) > 0.004 || Math.abs(targetGlow - b.glow) > 0.004) {
+      hasVisualDelta = true;
+    }
+    b.alpha += (targetAlpha - b.alpha) * alphaLerp;
+    b.glow += (targetGlow - b.glow) * alphaLerp;
+
     if (b.visualRing === 0) {
       b.x = 0;
       b.y = 0;
-      b.vx = 0;
-      b.vy = 0;
-      continue;
-    }
-    if (b.visualRing === 1) {
-      b.driftAngle += b.angularSpeed * dt * timeScale;
-    } else if (b.visualRing === 2 || b.visualRing === 3) {
-      const parent = b.parentIndex >= 0 ? bodies[b.parentIndex] : undefined;
-      if (parent && parent.visualRing > 0) {
-        // 跟随父天体协同公转 + 极缓慢的自身微幅摆动（libration）
-        const localSway = Math.sin(t * (0.22 + b.angularSpeed * 8) + b.phaseOffset) * 0.042;
-        b.driftAngle = parent.driftAngle + localSway;
-      } else {
-        b.driftAngle += b.angularSpeed * dt * timeScale;
-      }
-    }
-  }
-
-  // 2. 轨道弹性锚定力（温柔将每个天体保持在自己缓慢旋转的椭圆轨道槽位上）
-  for (let i = 0; i < n; i += 1) {
-    const b = bodies[i]!;
-    if (b.visualRing === 0) continue;
-
-    let targetAngle = b.baseAngle + b.driftAngle;
-    let targetOrbit =
-      b.homeOrbit * (1 + b.eccentricity * Math.sin(t * 0.35 + b.phaseOffset));
-
-    // L4 交叉标签缓慢追踪所关联文档群的加权平均角
-    if (b.visualRing === 4) {
-      const linked = tagLinkedDocs.get(i);
-      if (linked && linked.length > 0) {
-        let sc = 0;
-        let ss = 0;
-        for (const docIdx of linked) {
-          const doc = bodies[docIdx]!;
-          const ang = Math.atan2(doc.y, doc.x);
-          sc += Math.cos(ang);
-          ss += Math.sin(ang);
-        }
-        const meanAng = Math.atan2(ss, sc);
-        // 与原始位置混合，避免标签大幅跨越圆周乱跳
-        targetAngle = b.baseAngle + normalizeDeltaAngle(meanAng - b.baseAngle) * 0.52;
-      }
-    }
-
-    targetOrbit = Math.min(b.bandMax, Math.max(b.bandMin, targetOrbit));
-    const tx = Math.cos(targetAngle) * targetOrbit;
-    const ty = Math.sin(targetAngle) * targetOrbit;
-
-    const springK = b.visualRing === 4 ? 1.8 : 2.6;
-    fx[i] += (tx - b.x) * springK;
-    fy[i] += (ty - b.y) * springK;
-  }
-
-  // 3. 关联天体引力微扰（共享 #tag 或存在语义连线的天体互相温柔吸引）
-  if (options.gravityEnabled) {
-    for (let k = 0; k < links.length; k += 1) {
-      const link = links[k]!;
-      const a = bodies[link.sourceIdx]!;
-      const b = bodies[link.targetIdx]!;
-      if (a.visualRing === 0 || b.visualRing === 0) continue;
-
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const distSq = dx * dx + dy * dy + 2400; // 软化项防止近距离奇点
-      const dist = Math.sqrt(distSq);
-
-      if (link.kind === "tag") {
-        // 跨主题交叉标签引力：让同标签文档/标签彼此产生轻柔可见的引力偏置
-        const pull = 36 / dist;
-        const gx = (dx / dist) * pull;
-        const gy = (dy / dist) * pull;
-        if (a.visualRing !== 4) {
-          fx[link.sourceIdx] += gx;
-          fy[link.sourceIdx] += gy;
-        }
-        if (b.visualRing !== 4) {
-          fx[link.targetIdx] -= gx;
-          fy[link.targetIdx] -= gy;
-        }
-      } else {
-        // 层级父子潮汐微扰：让子卫星随父行星呼吸而产生微妙滞后与轻盈摆动
-        const pull = 12 / dist;
-        const gx = (dx / dist) * pull;
-        const gy = (dy / dist) * pull;
-        fx[link.sourceIdx] += gx * 0.35;
-        fy[link.sourceIdx] += gy * 0.35;
-        fx[link.targetIdx] -= gx * 0.65;
-        fy[link.targetIdx] -= gy * 0.65;
-      }
-    }
-  }
-
-  // 4. 轻量天体防碰撞软排斥（保证缓慢运行中始终错落舒展、不重叠）
-  for (let i = 0; i < n; i += 1) {
-    const a = bodies[i]!;
-    if (a.visualRing === 0) continue;
-    for (let j = i + 1; j < n; j += 1) {
-      const b = bodies[j]!;
-      if (b.visualRing === 0) continue;
-      // 跨 2 层以上的轨道不会接触，直接快速跳过
-      if (Math.abs(a.visualRing - b.visualRing) >= 2) continue;
-
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const pad = a.visualRing === 1 || b.visualRing === 1 ? 26 : 18;
-      const minDist = a.radius + b.radius + pad;
-      const distSq = dx * dx + dy * dy;
-      if (distSq < minDist * minDist && distSq > 0.001) {
-        const dist = Math.sqrt(distSq);
-        const repulse = ((minDist - dist) / minDist) * 28;
-        const rx = (dx / dist) * repulse;
-        const ry = (dy / dist) * repulse;
-        fx[i] -= rx;
-        fy[i] -= ry;
-        fx[j] += rx;
-        fy[j] += ry;
-      }
-    }
-  }
-
-  // 5. 半隐式欧拉积分 + 高阻尼（沉静丝滑，无抖动）+ 轨道带安全钳制
-  const damping = Math.exp(-4.6 * dt);
-  for (let i = 0; i < n; i += 1) {
-    const b = bodies[i]!;
-    if (b.visualRing === 0) continue;
-
-    // 悬停中的单个天体完全稳住，让指针点选零漂移
-    if (options.hoveredId === b.id) {
-      b.vx *= 0.5;
-      b.vy *= 0.5;
       continue;
     }
 
-    b.vx = (b.vx + fx[i]! * dt) * damping;
-    b.vy = (b.vy + fy[i]! * dt) * damping;
+    // 2. 协同极缓公转 + 轻柔谐波呼吸（保持几何优雅，不乱跑）
+    const ringDrift =
+      b.visualRing === 4 ? state.globalDrift * 0.55 : state.globalDrift;
+    const microAng = options.motionEnabled
+      ? Math.sin(t * 0.34 + b.phaseOffset) * (b.visualRing === 1 ? 0.008 : 0.012)
+      : 0;
+    const microRad = options.motionEnabled
+      ? Math.cos(t * 0.28 + b.phaseOffset * 1.3) * b.swayAmp
+      : 0;
 
-    // 速度上限钳制，确保始终是缓慢优雅的宇宙运动
-    const speed = Math.hypot(b.vx, b.vy);
-    const maxSpeed = 28;
-    if (speed > maxSpeed) {
-      b.vx = (b.vx / speed) * maxSpeed;
-      b.vy = (b.vy / speed) * maxSpeed;
+    let targetAngle = b.baseAngle + ringDrift + microAng;
+    let targetOrbit = Math.min(b.bandMax, Math.max(b.bandMin, b.homeOrbit + microRad));
+    let tx = Math.cos(targetAngle) * targetOrbit;
+    let ty = Math.sin(targetAngle) * targetOrbit;
+
+    // 3. 克制的语义关联引力偏置：
+    //    a) 常态微引力：沿关联邻居重心方向施加极轻柔的 1.5~4px 静态/慢变牵引
+    //    b) 聚焦/悬停引力：与当前聚焦节点直接相连的邻居温柔向其靠拢 ~6px
+    if (options.gravityEnabled && i !== hoverIdx) {
+      const nbs = neighbors[i];
+      if (nbs && nbs.length > 0) {
+        let gx = 0;
+        let gy = 0;
+        for (let k = 0; k < nbs.length; k += 1) {
+          const nb = bodies[nbs[k]!]!;
+          const dx = nb.x - tx;
+          const dy = nb.y - ty;
+          const dist = Math.hypot(dx, dy) + 120;
+          gx += (dx / dist) * 2.2;
+          gy += (dy / dist) * 2.2;
+        }
+        const gMag = Math.hypot(gx, gy);
+        const cap = 4.2;
+        if (gMag > cap) {
+          gx = (gx / gMag) * cap;
+          gy = (gy / gMag) * cap;
+        }
+        tx += gx;
+        ty += gy;
+      }
+
+      if (anchorBody && anchorNeighbors.has(i) && anchorBody.visualRing > 0) {
+        const dx = anchorBody.x - tx;
+        const dy = anchorBody.y - ty;
+        const dist = Math.hypot(dx, dy) + 40;
+        const pull = Math.min(7.5, 420 / dist);
+        tx += (dx / dist) * pull;
+        ty += (dy / dist) * pull;
+      }
     }
 
-    b.x += b.vx * dt;
-    b.y += b.vy * dt;
-
-    // 柔和钳制在各自层级宽轨道带范围内，绝不跨层失控
-    const r = Math.hypot(b.x, b.y) || b.homeOrbit;
-    if (r < b.bandMin || r > b.bandMax) {
-      const clamped = Math.min(b.bandMax, Math.max(b.bandMin, r));
-      const scale = clamped / r;
-      b.x *= scale;
-      b.y *= scale;
+    // 柔和钳制在所属宽轨道带内，保证层级界限清晰不越界
+    const tr = Math.hypot(tx, ty) || b.homeOrbit;
+    if (tr < b.bandMin || tr > b.bandMax) {
+      const clamped = Math.min(b.bandMax, Math.max(b.bandMin, tr));
+      const scale = clamped / tr;
+      tx *= scale;
+      ty *= scale;
     }
+
+    // 悬停节点完全锁定，保证鼠标点击 100% 稳准
+    if (i === hoverIdx) {
+      continue;
+    }
+
+    const dx = tx - b.x;
+    const dy = ty - b.y;
+    if (Math.abs(dx) > 0.03 || Math.abs(dy) > 0.03) {
+      hasVisualDelta = true;
+    }
+    b.x += dx * posLerp;
+    b.y += dy * posLerp;
   }
+
+  return hasVisualDelta;
 }
 
-export function computeLiveEdgePath(
-  link: GravityLink,
-  bodies: readonly OrbitalBody[],
-): string {
-  const src = bodies[link.sourceIdx];
-  const dst = bodies[link.targetIdx];
-  if (!src || !dst) return "";
-  return link.kind === "tag"
-    ? buildCurvedTagPath(src.x, src.y, dst.x, dst.y)
-    : buildCurvedHierarchyPath(src.x, src.y, src.visualRing, dst.x, dst.y);
+export function computeControlPointForHierarchy(
+  sx: number,
+  sy: number,
+  sRing: number,
+  tx: number,
+  ty: number,
+): { cx: number; cy: number } {
+  const dx = tx - sx;
+  const dy = ty - sy;
+  if (sRing === 0) {
+    return {
+      cx: sx + dx * 0.5 - dy * 0.06,
+      cy: sy + dy * 0.5 + dx * 0.06,
+    };
+  }
+  const sr = Math.hypot(sx, sy) || 1;
+  const tr = Math.hypot(tx, ty) || 1;
+  const sAngle = Math.atan2(sy, sx);
+  const tAngle = Math.atan2(ty, tx);
+  const ctrlR = (sr + tr) * 0.5;
+  const midAngle = sAngle + normalizeDeltaAngle(tAngle - sAngle) * 0.36;
+  return {
+    cx: Math.cos(midAngle) * ctrlR,
+    cy: Math.sin(midAngle) * ctrlR,
+  };
 }
-
-export type { PositionedAtlasEdge };

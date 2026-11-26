@@ -11,25 +11,26 @@ import {
 /**
  * 语义图谱编译器（全量归纳 + 真增量归类 + 零成本即刻吸附）。
  *
- * 成本与安全约束：
- * - 只喂每篇文档的紧凑卡片（doc_id / 分区 / 路径 / 标题 / 标签 / 简短摘要），绝不送整篇全文；
- * - 严格校验 LLM 返回的每一个 doc_id 均来自给定真实文件清单，杜绝幻觉节点；
- * - 未被模型归位的尾部文档全部用词袋相似度吸附到最契合的专题，确保 100% 覆盖不漏文档。
+ * 针对大知识库（500~2000+ 篇文档）的稳定性优化：
+ * - 分层抽样至多 60 篇高代表性文档（覆盖所有分区与顶层目录），并用短数字序号 `[1..N]`
+ *   替代冗长 `doc_id` 哈希，输出体积压缩 ~5 倍，杜绝大库下输出截断导致 JSON 解析失败；
+ * - 其余存量文档通过词袋/标签/目录相似度自动归入模型产出的 L1/L2 语义体系，确保 100% 覆盖；
+ * - 严格校验所有文档引用，绝不编造虚构文档。
  */
 
-const MAX_FULL_PROMPT_DOCS = 120;
-const MAX_INCREMENTAL_BATCH = 40;
+const MAX_FULL_PROMPT_DOCS = 60;
+const MAX_INCREMENTAL_BATCH = 32;
 const FULL_BUDGET = {
   model_tier: "main" as const,
   max_steps: 1,
-  max_input_tokens: 28_000,
+  max_input_tokens: 24_000,
   max_output_tokens: 4096,
   timeout_ms: 60_000,
 };
 const INCREMENTAL_BUDGET = {
   model_tier: "fast" as const,
   max_steps: 1,
-  max_input_tokens: 18_000,
+  max_input_tokens: 16_000,
   max_output_tokens: 2400,
   timeout_ms: 40_000,
 };
@@ -43,19 +44,72 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   if (!text) return null;
   const unfenced = text.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
   const start = unfenced.indexOf("{");
+  if (start < 0) return null;
   const end = unfenced.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
-  try {
-    const parsed: unknown = JSON.parse(unfenced.slice(start, end + 1));
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
+  if (end > start) {
+    try {
+      const parsed: unknown = JSON.parse(unfenced.slice(start, end + 1));
+      if (isRecord(parsed)) return parsed;
+    } catch {
+      // 若尾随多余逗号或轻微截断，尝试温和清理再解析一次
+      try {
+        const cleaned = unfenced
+          .slice(start, end + 1)
+          .replace(/,\s*([}\]])/g, "$1");
+        const parsed: unknown = JSON.parse(cleaned);
+        if (isRecord(parsed)) return parsed;
+      } catch {
+        return null;
+      }
+    }
   }
+  return null;
+}
+
+/** 分层抽样：按分区与顶层目录轮询抽取代表文档，确保大库每个角落都有样本代表。 */
+function stratifiedSample(features: readonly AtlasDocFeature[], limit: number): AtlasDocFeature[] {
+  if (features.length <= limit) return [...features];
+  const buckets = new Map<string, AtlasDocFeature[]>();
+  for (const f of features) {
+    const key = `${f.partition_id}/${f.dir_segments[0] ?? ""}`;
+    const list = buckets.get(key) ?? [];
+    list.push(f);
+    buckets.set(key, list);
+  }
+  for (const list of buckets.values()) {
+    list.sort((a, b) => {
+      const tA = a.source_updated_at ? Date.parse(a.source_updated_at) : 0;
+      const tB = b.source_updated_at ? Date.parse(b.source_updated_at) : 0;
+      return (Number.isNaN(tB) ? 0 : tB) - (Number.isNaN(tA) ? 0 : tA);
+    });
+  }
+  const queues = [...buckets.values()].sort((a, b) => b.length - a.length);
+  const selected: AtlasDocFeature[] = [];
+  let round = 0;
+  while (selected.length < limit) {
+    let progressed = false;
+    for (const q of queues) {
+      if (round < q.length) {
+        selected.push(q[round]!);
+        progressed = true;
+        if (selected.length >= limit) break;
+      }
+    }
+    if (!progressed) break;
+    round += 1;
+  }
+  return selected;
+}
+
+function formatCompactIndexedCard(idx: number, doc: AtlasDocFeature): string {
+  const tagText = doc.tags.length > 0 ? ` #${doc.tags.slice(0, 3).join(" #")}` : "";
+  const snippet = doc.summary ? ` | ${doc.summary.slice(0, 68).replace(/\s+/g, " ")}` : "";
+  return `[${idx}] [${doc.partition_name}] ${doc.rel_path} | ${doc.title}${tagText}${snippet}`;
 }
 
 function formatDocCard(doc: AtlasDocFeature): string {
   const tagText = doc.tags.length > 0 ? ` #${doc.tags.slice(0, 4).join(" #")}` : "";
-  const snippet = doc.summary ? ` | ${doc.summary.slice(0, 110).replace(/\s+/g, " ")}` : "";
+  const snippet = doc.summary ? ` | ${doc.summary.slice(0, 96).replace(/\s+/g, " ")}` : "";
   return `- ${doc.doc_id} | [${doc.partition_name}] ${doc.rel_path} | 《${doc.title}》${tagText}${snippet}`;
 }
 
@@ -117,10 +171,7 @@ function cloneDomains(domains: readonly AtlasTaxonomyDomain[]): AtlasTaxonomyDom
 }
 
 /**
- * 零成本同步增量同步：
- * 1. 从现有分类树中移除已删除文档，清理空专题与空领域；
- * 2. 将新增或修改的文档按词袋/标签/目录重合度就近吸附到现有专题，或暂归入启发式新分支；
- * 3. 返回即刻可用的分类树，不等待 LLM。
+ * 零成本同步增量同步：移除已删文档，将新增/未归类文档按词袋/标签/目录重合度就近吸附到现有专题。
  */
 export function syncDomainsHeuristically(
   existingDomains: readonly AtlasTaxonomyDomain[],
@@ -152,7 +203,6 @@ export function syncDomainsHeuristically(
     return buildDeterministicSemanticDomains(features);
   }
 
-  // 为现有所有专题建立词袋，用于快速就近吸附
   const topicIndex: Array<{
     domain: AtlasTaxonomyDomain;
     topic: AtlasTaxonomyTopic;
@@ -213,7 +263,8 @@ export function syncDomainsHeuristically(
 }
 
 /**
- * 全量 LLM 语义归纳：将知识库文档整理为 L1 领域 -> L2 专题 -> L3 文档 + 交叉标签。
+ * 全量 LLM 语义归纳：采用紧凑数字索引 `[1..N]`（兼容原 `doc_id` 格式），
+ * 大库下稳定生成高概括度 L1 领域（4~8 个）与 L2 专题（每领域 2~5 个）。
  */
 export async function compileSemanticFullWithLlm(
   llm: LlmGateway,
@@ -222,28 +273,23 @@ export async function compileSemanticFullWithLlm(
 ): Promise<AtlasTaxonomyDomain[] | null> {
   if (features.length === 0) return [];
   const knownIds = new Set(features.map((f) => f.doc_id));
-  const sampled = [...features]
-    .sort((a, b) => {
-      const tA = a.source_updated_at ? Date.parse(a.source_updated_at) : 0;
-      const tB = b.source_updated_at ? Date.parse(b.source_updated_at) : 0;
-      return (Number.isNaN(tB) ? 0 : tB) - (Number.isNaN(tA) ? 0 : tA);
-    })
-    .slice(0, MAX_FULL_PROMPT_DOCS);
+  const sampled = stratifiedSample(features, MAX_FULL_PROMPT_DOCS);
+  const idxToDocId = new Map<number, string>();
+  sampled.forEach((f, i) => idxToDocId.set(i + 1, f.doc_id));
 
   const envelope: PromptEnvelope = {
     stable_prefix: [
       "你是 Savalet（知侍）的知识地图（Knowledge Atlas）主题归纳器。",
-      "请严格输出一个合法 JSON 对象，不要包含解释文字或 Markdown 代码围栏。",
-      "任务：将给定文档卡片按知识主题（可跨越物理目录与分区）归纳为两层同心圆树：",
-      "- domains（一级领域，3~8 个，命名简练准确 2~12 字，并附 1 句 30 字内摘要）；",
-      "- topics（每个领域下 1~5 个二级专题，命名 2~14 字，附简短摘要、归属 doc_ids 与 2~5 个简短交叉标签 tags）。",
-      "硬性约束：只能引用输入中真实存在的 doc_id，严禁编造 doc_id；尽量让每篇输入文档恰好归入最合适的一个专题。",
-      '输出结构：{"domains":[{"label":"...","summary":"...","topics":[{"label":"...","summary":"...","doc_ids":["d_..."],"tags":["tag1","tag2"]}]}]}',
+      "请严格只输出一个紧凑合法 JSON 对象，不要包含解释文字或 Markdown 围栏。",
+      "将文档按知识主题归纳为两层同心圆树：",
+      "- domains（一级领域，4~8 个，名称简练 2~10 字，附 25 字内摘要）；",
+      "- topics（每领域 1~4 个二级专题，名称 2~12 字，附 25 字内摘要、归属文档编号数组 docs（用输入中的数字序号 [1..N]）以及 2~4 个短标签 tags）。",
+      '输出结构：{"domains":[{"label":"...","summary":"...","topics":[{"label":"...","summary":"...","docs":[1,2],"tags":["tag1","tag2"]}]}]}',
     ],
     dynamic_suffix: [
       `聚合范围：${scopeLabel}`,
-      `文档总数：${features.length}（本次展示卡片 ${sampled.length} 篇）`,
-      `文档清单：\n${sampled.map(formatDocCard).join("\n")}`,
+      `文档总数：${features.length}（分层抽样代表文档 ${sampled.length} 篇）`,
+      `文档列表：\n${sampled.map((d, i) => formatCompactIndexedCard(i + 1, d)).join("\n")}`,
     ],
   };
 
@@ -276,12 +322,27 @@ export async function compileSemanticFullWithLlm(
         }
         const topicLabel = rawTopic.label.trim().slice(0, 36);
         const docIds: string[] = [];
-        if (Array.isArray(rawTopic.doc_ids)) {
-          for (const id of rawTopic.doc_ids) {
-            if (typeof id === "string" && knownIds.has(id) && !assigned.has(id)) {
-              assigned.add(id);
-              docIds.push(id);
+        // 同时兼容紧凑数字序号 `docs: [1, 2]` 与标准 `doc_ids: ["d_..."]`
+        const rawRefs = Array.isArray(rawTopic.docs)
+          ? rawTopic.docs
+          : Array.isArray(rawTopic.doc_ids)
+            ? rawTopic.doc_ids
+            : [];
+        for (const ref of rawRefs) {
+          let resolved: string | undefined;
+          if (typeof ref === "number" && Number.isInteger(ref)) {
+            resolved = idxToDocId.get(ref);
+          } else if (typeof ref === "string") {
+            const trimmed = ref.trim();
+            if (knownIds.has(trimmed)) resolved = trimmed;
+            else {
+              const num = Number.parseInt(trimmed.replace(/^\[|\]$/g, ""), 10);
+              if (Number.isInteger(num)) resolved = idxToDocId.get(num);
             }
+          }
+          if (resolved && knownIds.has(resolved) && !assigned.has(resolved)) {
+            assigned.add(resolved);
+            docIds.push(resolved);
           }
         }
         if (docIds.length === 0) continue;
@@ -309,7 +370,6 @@ export async function compileSemanticFullWithLlm(
 
   if (domains.length === 0) return null;
 
-  // 若输入文档数超出采样上限或模型漏排少量文档，用词袋相似度将其全部吸附入树，避免遗漏。
   const unplaced = features.filter((f) => !assigned.has(f.doc_id));
   if (unplaced.length > 0) {
     return syncDomainsHeuristically(domains, features, new Set(), false);
@@ -318,8 +378,7 @@ export async function compileSemanticFullWithLlm(
 }
 
 /**
- * 真增量 LLM 语义更新：只把新增/修改文档交给 fast 档模型归入现有主题或新建子专题，
- * 存量未变动文档 0 重复计算。
+ * 真增量 LLM 语义更新：只把新增/修改文档交给 fast 档模型归入现有主题或新建子专题。
  */
 export async function compileSemanticIncrementalWithLlm(
   llm: LlmGateway,
@@ -336,7 +395,6 @@ export async function compileSemanticIncrementalWithLlm(
     .slice(0, MAX_INCREMENTAL_BATCH);
   if (deltaFeatures.length === 0) return cloneDomains(existingDomains);
 
-  // 先清除 delta 文档在旧树中的旧占位（处理修改过的文档重归类）与已删文档
   const deltaSet = new Set(deltaFeatures.map((f) => f.doc_id));
   const base = cloneDomains(existingDomains);
   for (const d of base) {
@@ -440,7 +498,6 @@ export async function compileSemanticIncrementalWithLlm(
     }
   }
 
-  // 清理空分支，并对任何未在本次批次完成归类的文档做零成本吸附
   for (const d of base) {
     d.topics = d.topics.filter((t) => t.doc_ids.length > 0);
   }

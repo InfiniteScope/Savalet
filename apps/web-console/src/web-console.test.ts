@@ -588,27 +588,27 @@ test("radial atlas layout computes concentric orbits, drill-down and N-hop focus
   assert.ok(topic.orbit >= topic.bandMin && topic.orbit <= topic.bandMax);
   assert.ok(doc1.orbit >= doc1.bandMin && doc1.orbit <= doc1.bandMax);
   assert.ok(domain.orbit < topic.orbit && topic.orbit < doc1.orbit && doc1.orbit < tag.orbit);
-  assert.ok(["bands", "meridian", "craters", "swirl"].includes(domain.texture));
+  assert.ok(domain.radius <= 12.5 && topic.radius <= 7.6 && doc1.radius <= 4.4);
 
-  // 验证轨道缓行与引力微扰 240 帧数值稳定性：节点发生平滑缓慢位移且始终约束在所属轨道带内
+  // 验证平滑协同微动效与引力响应 240 帧数值稳定性：节点平稳缓慢运行且始终约束在轨道带内
   const physics = createAtlasPhysicsState(layout);
   const startDomainX = physics.bodies[physics.indexById.get("domain:ai")!]!.x;
   const startDomainY = physics.bodies[physics.indexById.get("domain:ai")!]!.y;
   for (let frame = 0; frame < 240; frame += 1) {
-    stepAtlasPhysics(physics, 0.033, { gravityEnabled: true });
+    stepAtlasPhysics(physics, 0.033, { motionEnabled: true, gravityEnabled: true });
   }
   const movedDomain = physics.bodies[physics.indexById.get("domain:ai")!]!;
   assert.ok(Number.isFinite(movedDomain.x) && Number.isFinite(movedDomain.y));
   assert.ok(
-    Math.hypot(movedDomain.x - startDomainX, movedDomain.y - startDomainY) > 1,
-    "开启轨道缓行后行星应产生平滑缓慢的轨道运动",
+    Math.hypot(movedDomain.x - startDomainX, movedDomain.y - startDomainY) > 0.5,
+    "开启平稳微动效后节点应产生缓慢连续位移",
   );
   for (const body of physics.bodies) {
     if (body.visualRing === 0) continue;
     const r = Math.hypot(body.x, body.y);
     assert.ok(
       r >= body.bandMin - 0.5 && r <= body.bandMax + 0.5,
-      `天体 ${body.id} 应约束在所属轨道带 [${body.bandMin}, ${body.bandMax}] 内，实际 ${r}`,
+      `节点 ${body.id} 应约束在所属轨道带 [${body.bandMin}, ${body.bandMax}] 内，实际 ${r}`,
     );
   }
 
