@@ -165,3 +165,24 @@ test("rules still guarantee zero model calls when a gateway is configured", asyn
   assert.equal(plan.decision.budget.model_tier, "none");
   assert.equal(gateway.callCount, 0);
 });
+
+test("colloquial web search and greetings match deterministic rules with zero classifier calls", async () => {
+  const gateway = new MockLlmGateway({ replies: [{ text: "AGENT_LOOP" }] });
+
+  const webPlan = await planRoute(makeCtx("帮我上网查一下cpsat是什么优化方法"), {
+    fastGateway: gateway,
+  });
+  assert.equal(webPlan.decision.route, "WEB_SEARCH");
+  assert.equal(webPlan.decision.needs_web, true);
+  assert.equal(webPlan.decision.planner, "rule");
+
+  const baiduPlan = await planRoute(makeCtx("帮我谷歌一下 CP-SAT 求解器"), {
+    fastGateway: gateway,
+  });
+  assert.equal(baiduPlan.decision.route, "WEB_SEARCH");
+
+  const greetPlan = await planRoute(makeCtx("下午好"), { fastGateway: gateway });
+  assert.equal(greetPlan.decision.route, "LOCAL_RAG");
+  assert.equal(greetPlan.decision.planner, "rule");
+  assert.equal(gateway.callCount, 0, "口语联网与日常问候不得浪费 fast 路由分类模型调用");
+});

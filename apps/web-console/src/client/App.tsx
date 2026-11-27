@@ -378,6 +378,7 @@ export function App() {
   const [modelRegistry, setModelRegistry] = useState<ModelRegistrySnapshot | null>(null);
   const [modelOverride, setModelOverride] = useState<ChatModelOverride>("auto");
   const [permissionMode, setPermissionMode] = useState<ChatPermissionMode>("controlled_write");
+  const [strictGrounding, setStrictGrounding] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
 
@@ -981,6 +982,7 @@ export function App() {
         ...(ownerView && activePartitionId.length > 0 ? { partition_id: activePartitionId } : {}),
         ...(ownerView && modelOverride !== "auto" ? { model_override: modelOverride } : {}),
         ...(ownerView ? { permission_mode: permissionMode } : {}),
+        ...(ownerView ? { strict_grounding: strictGrounding } : {}),
         ...(attachedSnapshot.length > 0
           ? { attachment_ids: attachedSnapshot.map((a) => a.attachment_id) }
           : {}),
@@ -2290,11 +2292,42 @@ export function App() {
 
                                   {message.warnings.length > 0 ? (
                                     <div className="v2-warning-strip">
-                                      {message.warnings.map((w) => (
-                                        <span key={w} className="v2-pill-tag draft">
-                                          {w}
-                                        </span>
-                                      ))}
+                                      {message.warnings
+                                        .filter((w, idx, arr) => {
+                                          // 站外检索结果会同时带两个同义提示码，界面上合并展示为一条温和中文提示。
+                                          if (
+                                            w === "WEB_SEARCH_RESULTS_UNTRUSTED" &&
+                                            arr.includes("EXTERNAL_EVIDENCE_UNTRUSTED")
+                                          ) {
+                                            return false;
+                                          }
+                                          return arr.indexOf(w) === idx;
+                                        })
+                                        .map((w) => {
+                                          const isInfo =
+                                            w === "GENERAL_KNOWLEDGE_FALLBACK" ||
+                                            w === "WEB_SEARCH_UNAVAILABLE" ||
+                                            w === "EXTERNAL_EVIDENCE_UNTRUSTED" ||
+                                            w === "WEB_SEARCH_RESULTS_UNTRUSTED";
+                                          const label =
+                                            w === "GENERAL_KNOWLEDGE_FALLBACK"
+                                              ? "通用知识回答 · 未命中本地文档"
+                                              : w === "WEB_SEARCH_UNAVAILABLE"
+                                                ? "站外实时检索暂不可用"
+                                                : w === "EXTERNAL_EVIDENCE_UNTRUSTED" ||
+                                                    w === "WEB_SEARCH_RESULTS_UNTRUSTED"
+                                                  ? "含站外参考资料（仅供参考）"
+                                                  : w;
+                                          return (
+                                            <span
+                                              key={w}
+                                              className={isInfo ? "v2-pill-tag info" : "v2-pill-tag draft"}
+                                              title={w}
+                                            >
+                                              {label}
+                                            </span>
+                                          );
+                                        })}
                                     </div>
                                   ) : null}
 
@@ -2385,7 +2418,9 @@ export function App() {
                   canManage={ownerView}
                   placeholder={
                     ownerView
-                      ? "围绕已挂载目录或附件提问…（Enter 发送，Shift+Enter 换行）"
+                      ? strictGrounding
+                        ? "仅限知识库内严格检索提问…（Enter 发送，Shift+Enter 换行）"
+                        : "提问、闲聊或围绕已挂载目录/附件探讨…（Enter 发送，Shift+Enter 换行）"
                       : "围绕公开文章提问…（Enter 发送，Shift+Enter 换行）"
                   }
                   fastModelName={fastModelName}
@@ -2401,6 +2436,8 @@ export function App() {
                   }}
                   permissionMode={permissionMode}
                   onPermissionModeChange={setPermissionMode}
+                  strictGrounding={strictGrounding}
+                  onStrictGroundingChange={setStrictGrounding}
                   attachments={attachments}
                   uploadingAttachment={uploadingAttachment}
                   onUploadFile={(file) => void handleUploadFile(file)}

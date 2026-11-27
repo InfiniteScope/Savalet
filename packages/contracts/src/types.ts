@@ -107,6 +107,13 @@ export interface RequestContext {
   viewer: ViewerIdentity;
   location: RequestLocation;
   session_window?: SessionWindow;
+  /**
+   * 仅限知识库内回答（严格取证模式）：
+   * - 公开访客由控制面强制严格模式；
+   * - 本地主人默认为 false（知识库优先，0 命中且非强本地指代时可平滑回退到模型通用知识并明确标注来源）；
+   * - 本地主人显式设为 true 时，本地 0 命中即停止，不调用模型生成回答。
+   */
+  strict_grounding?: boolean;
 }
 
 export interface ExecutionBudget {

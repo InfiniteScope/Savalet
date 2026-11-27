@@ -868,6 +868,7 @@ export interface ChatRequestBody {
   partition_id?: string;
   model_override?: ChatModelOverride | string;
   permission_mode?: ChatPermissionMode;
+  strict_grounding?: boolean;
   attachment_ids?: string[];
 }
 

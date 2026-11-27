@@ -1378,10 +1378,23 @@ export async function createSavaletServer(
       }
     }
 
+    // 检索严谨度：公开访客永远强制仅限知识库严格模式；本地主人默认允许未命中时平滑通识拓展，可手动开启严格模式。
+    let strictGrounding = !owner;
+    if (body.value.strict_grounding !== undefined && body.value.strict_grounding !== null) {
+      if (typeof body.value.strict_grounding !== "boolean") {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "strict_grounding" });
+        return;
+      }
+      if (owner) {
+        strictGrounding = body.value.strict_grounding;
+      }
+    }
+
     // 身份只能由服务端构造；客户端 JSON 中的 viewer/role/visible_scopes 一律忽略。
     const ctx = owner
       ? ownerContext(body.value as ChatInputLike, message)
       : buildGuestContext(body.value as ChatInputLike, message, ip, clock());
+    ctx.strict_grounding = strictGrounding;
 
     let activePartitionScope: string | null = null;
     const requestedPartitionId =

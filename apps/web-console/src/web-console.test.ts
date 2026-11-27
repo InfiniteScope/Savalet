@@ -683,3 +683,14 @@ test("radial atlas layout computes concentric orbits, drill-down and N-hop focus
   );
   assert.ok(focused.has("doc:d1") && focused.has("topic:rag") && focused.has("domain:ai") && focused.has("center:root"));
 });
+
+test("composer bar exposes owner-only knowledge-only strict grounding switch", () => {
+  const composer = clientSource("components/ComposerBar.tsx");
+  assert.match(composer, /仅限知识库内回答/);
+  assert.match(composer, /role="switch"/);
+  assert.match(composer, /aria-checked=\{strictGrounding\}/);
+
+  const app = clientSource("App.tsx");
+  assert.match(app, /strict_grounding:\s*strictGrounding/);
+  assert.match(app, /通用知识回答 · 未命中本地文档/);
+});

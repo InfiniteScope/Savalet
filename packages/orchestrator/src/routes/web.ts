@@ -172,6 +172,79 @@ export async function handleWebSearch(
   }
 
   if (webEvidences.length === 0) {
+    const isOwner = ctx.viewer.role === "owner";
+    const strictGrounding = !isOwner || ctx.strict_grounding === true;
+    // 主人未开启严格模式且模型可用时，站外实时检索失败不硬拦截，改为透明标注后用通用知识/已有本地证据作答。
+    if (isOwner && !strictGrounding && deps.llm) {
+      const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
+      const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
+      const fallbackPrompt =
+        localEvidences.length > 0
+          ? "本次站外实时检索暂未获得可用网页结果，但已命中部分本地知识库证据。请先简短说明「站外实时检索暂不可用，以下结合本地相关证据与模型通用知识说明（非实时网页结果）」，引用本地证据时使用 [ev_xxx]，严禁伪造未提供的证据编号或虚构实时网页链接。"
+          : "本次站外实时检索暂未获得可用网页结果，本地知识库也未命中直接记录。请先简短说明「站外实时检索暂未获取到结果，以下基于模型通用知识为你说明（非实时网页结果）」，再清晰、有条理地正面解答用户问题。严禁伪造任何 [ev_xxx] 证据编号或虚构实时网址。";
+      const envelope: PromptEnvelope = {
+        stable_prefix: [
+          ...buildSystemRules("owner"),
+          ...profilePrefix,
+          fallbackPrompt,
+          MARKDOWN_ANSWER_INSTRUCTION,
+          ...checkpointPrefix,
+        ],
+        ...(history.length > 0 ? { history } : {}),
+        dynamic_suffix: [
+          localEvidences.length > 0
+            ? `站内证据（可信）：\n${formatEvidenceList(localEvidences)}`
+            : "站内证据（可信）：(无)",
+          "站外实时检索结果：(未获取到可用结果)",
+          `用户问题：${ctx.message}`,
+        ],
+      };
+      const fallbackResp = await generateWithTrace(
+        deps.llm,
+        deps,
+        envelope,
+        decision.budget,
+        meter,
+        warnings,
+      );
+      if (fallbackResp) {
+        const reasoning = sanitizeReasoning(fallbackResp.reasoning);
+        const parsed = parseModelAnswer(
+          fallbackResp.text,
+          localEvidences.map((e) => e.evidence_id),
+        );
+        const review = reviewAnswer({
+          text: parsed.text.trim().length > 0 ? parsed.text : fallbackResp.text,
+          route: "WEB_SEARCH",
+          claimed_evidence_ids: parsed.evidence_ids,
+          collected_evidence: localEvidences,
+          visible_scopes: scopes,
+        });
+        return {
+          text: review.text,
+          evidence_ids: review.evidence_ids,
+          ...(review.evidence_ids.length > 0
+            ? {
+                evidences: buildEvidenceSummaries(
+                  localEvidences,
+                  review.evidence_ids,
+                  scopes,
+                  "WEB_SEARCH",
+                ),
+              }
+            : {}),
+          ...(reasoning.length > 0 ? { reasoning } : {}),
+          content_version: versionFor(review.evidence_ids, localEvidences, "none"),
+          warnings: uniqueStrings([
+            ...warnings,
+            ...review.warnings,
+            "WEB_SEARCH_UNAVAILABLE",
+            "GENERAL_KNOWLEDGE_FALLBACK",
+          ]),
+        };
+      }
+    }
+
     const text =
       localEvidences.length > 0
         ? `未获取到可用的站外资料。以下是当前可见范围内的相关证据：\n${evidenceSummary(localEvidences)}`

@@ -1914,3 +1914,45 @@ test("structured logger persists redacted JSONL logs and exposes owner-only /api
   assert.ok(!diskContent.includes("secret-key-should-be-redacted"));
   assert.ok(diskContent.includes("folder_pick_fallback"));
 });
+
+test("server chat parses owner strict_grounding and always enforces strict_grounding for guests", async (t) => {
+  const seen: Array<{ role: string; strict?: boolean }> = [];
+  const { base } = await startServer(t, {
+    handler: async (ctx) => {
+      seen.push({ role: ctx.viewer.role, strict: ctx.strict_grounding });
+      return answer("ok");
+    },
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  // 访客即便伪造 strict_grounding: false，服务端也必须强制为 true
+  const guestRes = await postJson(base, "/api/chat", {
+    message: "CP-SAT 是什么？",
+    strict_grounding: false,
+  });
+  assert.equal(guestRes.status, 200);
+  assert.deepEqual(seen[0], { role: "guest", strict: true });
+
+  // 主人默认 strict_grounding 为 false，显式传 true 时透传为 true
+  const ownerDefault = await postJson(base, "/api/chat", { message: "下午好" }, headers);
+  assert.equal(ownerDefault.status, 200);
+  assert.deepEqual(seen[1], { role: "owner", strict: false });
+
+  const ownerStrict = await postJson(
+    base,
+    "/api/chat",
+    { message: "CP-SAT 是什么？", strict_grounding: true },
+    headers,
+  );
+  assert.equal(ownerStrict.status, 200);
+  assert.deepEqual(seen[2], { role: "owner", strict: true });
+
+  // 非布尔类型返回 400
+  const invalid = await postJson(
+    base,
+    "/api/chat",
+    { message: "hello", strict_grounding: "yes" },
+    headers,
+  );
+  assert.equal(invalid.status, 400);
+});

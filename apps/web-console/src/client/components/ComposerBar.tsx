@@ -38,6 +38,8 @@ export interface ComposerBarProps {
   onOpenModelSettings: () => void;
   permissionMode: ChatPermissionMode;
   onPermissionModeChange: (mode: ChatPermissionMode) => void;
+  strictGrounding: boolean;
+  onStrictGroundingChange: (strict: boolean) => void;
   attachments: UploadedAttachment[];
   uploadingAttachment: boolean;
   onUploadFile: (file: File) => void;
@@ -71,6 +73,8 @@ export function ComposerBar({
   onOpenModelSettings,
   permissionMode,
   onPermissionModeChange,
+  strictGrounding,
+  onStrictGroundingChange,
   attachments,
   uploadingAttachment,
   onUploadFile,
@@ -281,6 +285,29 @@ export function ComposerBar({
                       </div>
                     ) : null}
                   </div>
+
+                  {/* Knowledge-only strict grounding switch (Owner-only) */}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={strictGrounding}
+                    className={
+                      strictGrounding
+                        ? "v2-grounding-toggle active"
+                        : "v2-grounding-toggle"
+                    }
+                    title={
+                      strictGrounding
+                        ? "已开启：仅依据本地知识库证据作答，未命中时拦截不调用模型（零幻觉核验）"
+                        : "当前为智能模式：优先检索本地知识库，未命中时允许模型结合通用知识拓展回答；点击可切换为仅限知识库内回答"
+                    }
+                    onClick={() => onStrictGroundingChange(!strictGrounding)}
+                  >
+                    <span className="v2-grounding-track" aria-hidden="true">
+                      <span className="v2-grounding-thumb" />
+                    </span>
+                    <span>仅限知识库内回答</span>
+                  </button>
                 </>
               ) : (
                 <span className="v2-guest-readonly-hint">公开访客严格只读 · 仅检索公开文章</span>

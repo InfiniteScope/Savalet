@@ -1243,3 +1243,103 @@ test("DIRECT_QUERY tag path returns sanitized evidence summaries without model c
   assert.equal(answer.evidences?.[0]?.locator.path, "content/blog/tarjan.md");
   assert.ok(!JSON.stringify(answer.evidences).includes("diary.md"));
 });
+
+test("small talk skips index search: guest gets 0-token welcome, owner gets natural LLM response", async () => {
+  const emptyIpc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
+  let searchCalls = 0;
+  const spyIpc = {
+    ...emptyIpc,
+    async searchIndex(req: Parameters<typeof emptyIpc.searchIndex>[0]) {
+      searchCalls += 1;
+      return emptyIpc.searchIndex(req);
+    },
+  };
+  const llm = new MockLlmGateway({
+    replies: [{ text: "下午好！今天想先推进哪块内容？" }],
+  });
+
+  // 公开访客发“下午好”：0 检索、0 模型调用、不弹 NO_EVIDENCE_FOUND
+  const guestAns = await handleRequest(guestCtx("下午好"), { ipc: spyIpc, llm });
+  assert.equal(searchCalls, 0);
+  assert.equal(llm.callCount, 0);
+  assert.deepEqual(guestAns.warnings, []);
+  assert.match(guestAns.text, /Savalet/);
+
+  // 本地主人默认模式发“下午好”：0 检索，直接由模型自然回应
+  const ownerAns = await handleRequest(ownerCtx("下午好"), { ipc: spyIpc, llm });
+  assert.equal(searchCalls, 0);
+  assert.equal(llm.callCount, 1);
+  assert.match(ownerAns.text, /下午好/);
+  assert.ok(!ownerAns.warnings.includes("NO_EVIDENCE_FOUND"));
+
+  // 本地主人开启 strict_grounding 时发“下午好”：0 检索、0 模型调用，友好提示严格模式状态
+  const strictOwnerAns = await handleRequest(
+    { ...ownerCtx("下午好"), strict_grounding: true },
+    { ipc: spyIpc, llm },
+  );
+  assert.equal(searchCalls, 0);
+  assert.equal(llm.callCount, 1);
+  assert.match(strictOwnerAns.text, /仅限知识库内回答/);
+});
+
+test("owner general knowledge fallback works on 0 local hits while strict_grounding, local-file queries and guest stay blocked", async () => {
+  const emptyIpc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: "未在当前本地知识库中找到直接记录，以下基于通用知识为你解答：CP-SAT 是 OR-Tools 的约束规划求解器 [ev_fake]。",
+      },
+      {
+        text: "站外实时检索暂未获取到结果，以下基于模型通用知识为你说明：CP-SAT 结合了 SAT 与约束规划技术。",
+      },
+    ],
+  });
+
+  // 1) 主人问拓展性技术概念且 0 命中：默认放行 LLM，加 GENERAL_KNOWLEDGE_FALLBACK 并清除任何捏造引用
+  const ownerGeneral = await handleRequest(ownerCtx("CP-SAT 是什么优化方法？"), {
+    ipc: emptyIpc,
+    llm,
+  });
+  assert.equal(ownerGeneral.route, "LOCAL_RAG");
+  assert.equal(llm.callCount, 1);
+  assert.match(ownerGeneral.text, /CP-SAT/);
+  assert.doesNotMatch(ownerGeneral.text, /ev_fake/);
+  assert.ok(ownerGeneral.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
+  assert.ok(!ownerGeneral.warnings.includes("NO_EVIDENCE_FOUND"));
+
+  // 2) 主人显式“上网查”且未配置 web-tools：默认平滑回退到模型通用知识并保留透明标注
+  const ownerWebFallback = await handleRequest(ownerCtx("帮我上网查一下cpsat是什么优化方法"), {
+    ipc: emptyIpc,
+    llm,
+  });
+  assert.equal(ownerWebFallback.route, "WEB_SEARCH");
+  assert.equal(llm.callCount, 2);
+  assert.match(ownerWebFallback.text, /CP-SAT/);
+  assert.ok(ownerWebFallback.warnings.includes("WEB_SEARCH_UNAVAILABLE"));
+  assert.ok(ownerWebFallback.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
+
+  // 3) 主人开启「仅限知识库内回答」（strict_grounding: true）：0 命中立即拦截，0 模型调用
+  const strictOwner = await handleRequest(
+    { ...ownerCtx("CP-SAT 是什么优化方法？"), strict_grounding: true },
+    { ipc: emptyIpc, llm },
+  );
+  assert.equal(llm.callCount, 2);
+  assert.ok(strictOwner.warnings.includes("NO_EVIDENCE_FOUND"));
+  assert.match(strictOwner.text, /仅限知识库内回答/);
+
+  // 4) 主人问具体本地文件（强本地指代）且 0 命中：不编造本地文件，0 模型调用
+  const localFileMiss = await handleRequest(ownerCtx("读取 notes/missing.md 里面写了什么？"), {
+    ipc: emptyIpc,
+    llm,
+  });
+  assert.equal(llm.callCount, 2);
+  assert.ok(localFileMiss.warnings.includes("NO_EVIDENCE_FOUND"));
+
+  // 5) 公开访客问站外/通用问题且 0 命中：依然严格拦截，0 模型调用
+  const guestMiss = await handleRequest(guestCtx("CP-SAT 是什么优化方法？"), {
+    ipc: emptyIpc,
+    llm,
+  });
+  assert.equal(llm.callCount, 2);
+  assert.ok(guestMiss.warnings.includes("NO_EVIDENCE_FOUND"));
+});

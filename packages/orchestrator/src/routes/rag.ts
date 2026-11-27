@@ -1,6 +1,7 @@
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
+import { isSmallTalkMessage } from "@savalet/router";
 import { loadUserProfilePrefix } from "../profile-context.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import { reviewAnswer, parseModelAnswer } from "../review.ts";
@@ -24,6 +25,135 @@ import {
   versionFor,
 } from "../shared.ts";
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
+
+/**
+ * 判断问题是否强依赖本地具体文件/私密配置：
+ * 此类请求在本地检索 0 命中时绝不可降级为通用知识自由发挥，避免编造不存在的本地文档或泄露敏感信息。
+ */
+export function isStrictLocalFileQuery(message: string): boolean {
+  const text = typeof message === "string" ? message.trim() : "";
+  if (text.length === 0) return false;
+  if (/(\.env|密钥|数据库密码|私密密钥|id_rsa|private\s*key)/i.test(text)) {
+    return true;
+  }
+  if (
+    /(?:^|[\s「《"'`（(\u4e00-\u9fa5])(?:[A-Za-z0-9_./-]+\.(?:md|mdx|txt|py|ts|tsx|js|jsx|rs|json|ya?ml|toml|pdf|docx|xlsx|pptx|tex|ipynb|sql|sh)|(?:notes|docs|src|crates|packages)\/[A-Za-z0-9_./-]+)/i.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /(?:我的(?:笔记|文档|知识库|代码库|目录|文章|博客|文件|工作区|日记)|本地(?:笔记|文档|文件|目录|代码|仓库)|这篇文章|该文章|这篇笔记|这个文件|该文件|我(?:昨天|上次|之前|刚才)(?:写|记|存)的)/.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildZeroTokenGreeting(role: "owner" | "guest", strictGrounding: boolean): string {
+  if (role === "guest") {
+    return "你好！我是这个站点的知识助手 Savalet（知侍）。你可以直接问我某篇文章的核心要点、按主题检索公开内容，或查看最近更新了哪些文章。";
+  }
+  if (strictGrounding) {
+    return "你好！当前已开启「仅限知识库内回答」严格模式。你可以直接围绕已挂载目录或附件提问；如需日常闲聊或模型通识拓展，可先在输入框左下角关闭该开关。";
+  }
+  return "你好！我是你的本地知识助手 Savalet（知侍），随时可以聊想法、查本地资料或一起推进手头的任务。";
+}
+
+async function generateOwnerConversationalAnswer(
+  ctx: RequestContext,
+  deps: OrchestratorDeps,
+  decision: RouteDecision,
+  meter: UsageMeter,
+  warnings: string[],
+  mode: "small_talk" | "general_fallback",
+  scopes: string[],
+): Promise<RouteOutcome> {
+  if (!deps.llm) {
+    return {
+      text:
+        mode === "small_talk"
+          ? buildZeroTokenGreeting("owner", false)
+          : "当前可见范围内未检索到相关证据，且尚未配置可用语言模型。",
+      evidence_ids: [],
+      content_version: "none",
+      warnings: uniqueStrings([
+        ...warnings,
+        ...(mode === "small_talk" ? [] : ["NO_EVIDENCE_FOUND", "LLM_GATEWAY_NOT_CONFIGURED"]),
+      ]),
+    };
+  }
+
+  const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
+  const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
+  const modeGuidance =
+    mode === "small_talk"
+      ? "当前为本地主人的日常问候或轻松互动，未执行知识库检索。请自然、简洁、有温度地回应对方，不要机械提及“证据”或编造任何 [ev_xxx] 编号。"
+      : "当前本地知识库检索命中 0 条直接相关文档，且主人未开启「仅限知识库内回答」严格限制。若上下文中含有用户刚上传的临时附件请直接基于附件作答；否则请先用极简短的一句如实说明「未在当前本地知识库中找到直接记录，以下基于通用知识为你解答」，再清晰、有深度地正面解答。严禁编造任何 [ev_xxx] 证据编号，严禁假装读过本地文件。";
+
+  const envelope: PromptEnvelope = {
+    stable_prefix: [
+      ...buildSystemRules("owner"),
+      ...profilePrefix,
+      modeGuidance,
+      MARKDOWN_ANSWER_INSTRUCTION,
+      ...checkpointPrefix,
+    ],
+    ...(history.length > 0 ? { history } : {}),
+    dynamic_suffix: [
+      `请求时间：${ctx.received_at}`,
+      `当前位置：${redactText(locationLabel(ctx))}`,
+      ...(mode === "general_fallback" ? ["本地知识库检索结果：0 条命中"] : []),
+      `用户消息：${ctx.message}`,
+    ],
+  };
+
+  const response = await generateWithTrace(
+    deps.llm,
+    deps,
+    envelope,
+    decision.budget,
+    meter,
+    warnings,
+  );
+  if (!response) {
+    return {
+      text:
+        mode === "small_talk"
+          ? buildZeroTokenGreeting("owner", false)
+          : "当前可见范围内未检索到相关证据，且模型调用失败，请稍后重试。",
+      evidence_ids: [],
+      content_version: "none",
+      warnings: uniqueStrings([...warnings, ...(mode === "small_talk" ? [] : ["NO_EVIDENCE_FOUND"])]),
+    };
+  }
+
+  const reasoning = sanitizeReasoning(response.reasoning);
+  const parsed = parseModelAnswer(response.text, []);
+  const candidateText = parsed.text.trim().length > 0 ? parsed.text : response.text.trim();
+  const review = reviewAnswer({
+    text: candidateText,
+    route: "LOCAL_RAG",
+    claimed_evidence_ids: parsed.evidence_ids,
+    collected_evidence: [],
+    visible_scopes: scopes,
+  });
+
+  return {
+    text: review.text.length > 0 ? review.text : buildZeroTokenGreeting("owner", false),
+    evidence_ids: [],
+    ...(reasoning.length > 0 ? { reasoning } : {}),
+    content_version: "none",
+    warnings: uniqueStrings([
+      ...warnings,
+      ...review.warnings,
+      ...(mode === "general_fallback" ? ["GENERAL_KNOWLEDGE_FALLBACK"] : []),
+    ]),
+  };
+}
 
 /** 去掉提问框架词，尽量给检索器一个短而具体的查询。 */
 export function buildSearchQuery(message: string): string {
@@ -53,6 +183,21 @@ export async function handleLocalRag(
   const workspaceId = ctx.location?.workspace_id;
   const warnings: string[] = [];
   const collected = new Map<string, Evidence>();
+  const isOwner = ctx.viewer.role === "owner";
+  const strictGrounding = !isOwner || ctx.strict_grounding === true;
+
+  // 纯日常问候/闲聊：跳过无意义的知识库关键词检索，公开访客走 0 Token 导览，主人直接自然互动。
+  if (isSmallTalkMessage(ctx.message)) {
+    if (!isOwner || strictGrounding) {
+      return {
+        text: buildZeroTokenGreeting(isOwner ? "owner" : "guest", strictGrounding),
+        evidence_ids: [],
+        content_version: "none",
+        warnings: [],
+      };
+    }
+    return generateOwnerConversationalAnswer(ctx, deps, decision, meter, warnings, "small_talk", scopes);
+  }
 
   const searchQuery = buildSearchQuery(ctx.message);
   let hits: Evidence[] = [];
@@ -159,8 +304,33 @@ export async function handleLocalRag(
 
   const evidences = [...collected.values()].slice(0, MAX_PROMPT_EVIDENCE);
   if (evidences.length === 0) {
+    const hasAttachedContext =
+      typeof ctx.session_window?.summary === "string" &&
+      ctx.session_window.summary.includes("--- 临时附件 #");
+    // 1) 主人附带了本轮临时附件，或 2) 本地主人未开启严格模式且非强本地文件/密钥查询 -> 允许平滑调用模型作答。
+    if (
+      isOwner &&
+      deps.llm &&
+      (hasAttachedContext || (!strictGrounding && !isStrictLocalFileQuery(ctx.message)))
+    ) {
+      return generateOwnerConversationalAnswer(
+        ctx,
+        deps,
+        decision,
+        meter,
+        warnings,
+        "general_fallback",
+        scopes,
+      );
+    }
+    const reasonText =
+      isOwner && ctx.strict_grounding === true
+        ? "当前已开启「仅限知识库内回答」，在可见范围内未检索到相关证据，未调用模型生成回答。"
+        : isOwner && isStrictLocalFileQuery(ctx.message)
+          ? "当前可见知识库内未检索到对应本地文档或记录，未调用模型生成回答。请确认目录已挂载并扫描，或更换关键词重试。"
+          : "当前可见范围内未检索到相关证据，未调用模型生成回答。";
     return {
-      text: "当前可见范围内未检索到相关证据，未调用模型生成回答。",
+      text: reasonText,
       evidence_ids: [],
       content_version: "none",
       warnings: uniqueStrings([...warnings, "NO_EVIDENCE_FOUND"]),

@@ -4456,6 +4456,66 @@ button {
   border-color: var(--accent-amber-border);
 }
 
+.v2-grounding-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease), color 0.14s var(--ease);
+}
+
+.v2-grounding-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+  border-color: var(--line-strong);
+}
+
+.v2-grounding-toggle.active {
+  background: var(--accent-teal-soft);
+  border-color: color-mix(in srgb, var(--accent-teal) 48%, transparent);
+  color: var(--accent-teal);
+  font-weight: 600;
+}
+
+.v2-grounding-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 26px;
+  height: 15px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transition: background 0.16s var(--ease);
+}
+
+.v2-grounding-toggle.active .v2-grounding-track {
+  background: var(--accent-teal);
+}
+
+.v2-grounding-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transform: translateX(0);
+  transition: transform 0.16s var(--ease);
+}
+
+.v2-grounding-toggle.active .v2-grounding-thumb {
+  transform: translateX(11px);
+}
+
 .v2-pop-menu {
   position: absolute;
   left: 0;
@@ -5005,6 +5065,12 @@ button {
 .v2-pill-tag.confirmed {
   background: var(--accent-green-soft);
   color: var(--accent-green);
+}
+
+.v2-pill-tag.info {
+  background: var(--accent-teal-soft);
+  color: var(--accent-teal);
+  border: 1px solid color-mix(in srgb, var(--accent-teal) 28%, transparent);
 }
 
 .v2-pill-tag.draft {
