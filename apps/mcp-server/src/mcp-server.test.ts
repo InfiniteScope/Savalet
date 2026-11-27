@@ -873,3 +873,24 @@ test("createContextBriefHttpHandler returns ContextBriefResponse and enforces gu
     assert.equal(wrongMethod.status, 405);
   });
 });
+
+test("savalet_get_user_profile supports scenario domain filtering for owner and blocks guests", async () => {
+  const { server, profile } = makeServer();
+  const res = await rpc(server, "tools/call", {
+    name: "savalet_get_user_profile",
+    arguments: { domain: "math_modeling" },
+  });
+  assert.notEqual((res.result as { isError?: boolean }).isError, true);
+  assert.deepEqual(profile.exports[0], {
+    scope_filter: ["global", "domain:math_modeling"],
+    include_drafts: false,
+  });
+
+  const guestServer = makeServer({ role: "guest", allowed_scopes: ["blog-public"] });
+  const denied = await rpc(guestServer.server, "tools/call", {
+    name: "savalet_get_user_profile",
+    arguments: { domain: "math_modeling" },
+  });
+  assert.equal((denied.result as { isError?: boolean }).isError, true);
+  assert.equal(toolPayload(denied).error, "ACTION_FORBIDDEN");
+});

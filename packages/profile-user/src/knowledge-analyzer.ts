@@ -1,8 +1,10 @@
 import type { UserProfileCategory } from "@savalet/contracts";
 import type { KnowledgeProfileSource } from "./index.ts";
+import { classifyScenarioDomain, getDomainLabel } from "./domains.ts";
 
-/** 程序化分析生成的候选画像条目。 */
+/** 程序化分析生成的候选画像条目（带智能划分的场景作用域）。 */
 export interface ProgrammaticCandidate {
+  scope: string;
   category: UserProfileCategory;
   key: string;
   value: string;
@@ -14,6 +16,7 @@ export interface ProgrammaticCandidate {
 interface DomainDef {
   id: string;
   label: string;
+  targetScope: string;
   patterns: readonly RegExp[];
 }
 
@@ -21,14 +24,16 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   {
     id: "math-modeling",
     label: "数学建模与统计分析",
+    targetScope: "domain:math_modeling",
     patterns: [
-      /(数学建模|数模|五一杯|国赛|美赛|华数杯|亚太杯|统计建模|层次分析|主成分|熵权|灰色预测|时间序列|蒙特卡洛|规划模型|优化模型|数据清洗|显著性检验|方差分析|相关性分析|灵敏度分析|综合评价|拟合|预测模型)/i,
-      /\b(mcm|icm|ahp|pca|topsis|arima|spss|stata|matlab|simplex|regression|clustering|kmeans|k-means|optimization|modeling|modelling|statistics)\b/i,
+      /(数学建模|数模|五一杯|国赛|美赛|华数杯|亚太杯|统计建模|层次分析|主成分|熵权|灰色预测|时间序列|蒙特卡洛|规划模型|优化模型|数据清洗|显著性检验|方差分析|相关性分析|灵敏度分析|综合评价|拟合|预测模型|求解器|约束规划)/i,
+      /\b(cp-?sat|or-?tools|mcm|icm|ahp|pca|topsis|arima|spss|stata|matlab|simplex|regression|clustering|kmeans|k-means|optimization|modeling|modelling|statistics)\b/i,
     ],
   },
   {
     id: "algorithm-cs",
     label: "算法与计算机基础",
+    targetScope: "domain:math_modeling",
     patterns: [
       /(算法|数据结构|动态规划|图论|线段树|树状数组|并查集|最短路|数论|题解|复杂度|操作系统|计算机网络|计网|组成原理|编译原理|线性代数|概率论|离散数学|社区搜索)/i,
       /\b(algorithm|algo|leetcode|acm|icpc|tarjan|dijkstra|floyd|bfs|dfs|dp|graph|tree|heap|trie|community\s*search|cl-tree)\b/i,
@@ -37,6 +42,7 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   {
     id: "ai-agent",
     label: "人工智能与 Agent 工程",
+    targetScope: "domain:ai_agent",
     patterns: [
       /(大模型|人工智能|智能体|多智能体|检索增强|向量检索|提示词|知识图谱|知识库|用户画像|深度学习|机器学习|神经网络|微调|强化学习|上下文工程|语义归纳)/i,
       /\b(llm|rag|agent|mcp|prompt|embedding|vector|transformer|pytorch|tensorflow|scikit-?learn|sklearn|nlp|fine-?tun|eval|openai|anthropic|deepseek|gemini|claude)\b/i,
@@ -45,6 +51,7 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   {
     id: "academic-research",
     label: "论文研读与学术研究",
+    targetScope: "domain:math_modeling",
     patterns: [
       /(论文|文献|综述|调研|学术|实验记录|对比实验|开题|答辩|导师|期刊|顶会|参考文献|引用|方法论|实证研究)/i,
       /\b(paper|arxiv|survey|thesis|citation|dataset|benchmark|experiment|vldb|kdd|icde|sigmod|neurips|icml|acl|cvpr|osdi|ieee|bibtex|latex)\b/i,
@@ -53,14 +60,16 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   {
     id: "systems-backend",
     label: "系统架构与后端工程",
+    targetScope: "domain:open_source",
     patterns: [
-      /(系统架构|系统设计|后端|守护进程|并发|存储引擎|数据库|索引|服务端|部署|容器|网络协议|缓存|性能优化|安全边界|鉴权|审计|沙箱)/i,
+      /(开源|系统架构|系统设计|后端|守护进程|并发|存储引擎|数据库|索引|服务端|部署|容器|网络协议|缓存|性能优化|安全边界|鉴权|审计|沙箱)/i,
       /\b(rust|tokio|sqlite|fts5|ipc|daemon|backend|microservice|distributed|docker|nginx|caddy|linux|grpc|http|rest|api|server|database|storage|cache|rbac|csp|ssrf)\b/i,
     ],
   },
   {
     id: "frontend-design",
     label: "前端交互与视觉设计",
+    targetScope: "domain:design_ui",
     patterns: [
       /(前端|界面|交互|视觉设计|设计系统|组件|布局|排版|可视化|桌面端|原型|主题切换|瑞士风格|包豪斯)/i,
       /\b(react|vue|nextjs|next\.js|vite|tailwind|css|html|svg|canvas|webui|tauri|electron|frontend|ui|ux|design|typography|echarts|d3)\b/i,
@@ -69,6 +78,7 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   {
     id: "writing-blog",
     label: "技术写作与博客沉淀",
+    targetScope: "domain:writing",
     patterns: [
       /(博客|随笔|专栏|复盘|交接|路线图|教程|指南|读书笔记|知识管理|个人效率|日志)/i,
       /\b(blog|essay|journal|handover|roadmap|tutorial|guide|readme|changelog|markdown|obsidian|hexo|hugo)\b/i,
@@ -79,28 +89,29 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
 interface LanguageDef {
   id: string;
   label: string;
+  domain: "open_source" | "math_modeling" | "design_ui";
   extensions: readonly string[];
-  codeHints?: readonly RegExp[];
 }
 
 const LANGUAGE_DEFS: readonly LanguageDef[] = [
-  { id: "python", label: "Python", extensions: ["py", "ipynb", "pyi"] },
-  { id: "typescript", label: "TypeScript", extensions: ["ts", "tsx", "mts", "cts"] },
-  { id: "rust", label: "Rust", extensions: ["rs"] },
-  { id: "matlab", label: "MATLAB", extensions: ["m", "mlx", "mat"] },
-  { id: "javascript", label: "JavaScript", extensions: ["js", "jsx", "mjs", "cjs"] },
-  { id: "latex", label: "LaTeX", extensions: ["tex", "bib", "cls", "sty"] },
-  { id: "cpp", label: "C/C++", extensions: ["cpp", "cc", "cxx", "c", "h", "hpp"] },
-  { id: "java", label: "Java", extensions: ["java"] },
-  { id: "go", label: "Go", extensions: ["go"] },
-  { id: "r", label: "R", extensions: ["r", "rmd"] },
-  { id: "sql", label: "SQL", extensions: ["sql"] },
-  { id: "shell", label: "Shell / PowerShell", extensions: ["sh", "bash", "zsh", "ps1"] },
-  { id: "web-style", label: "HTML / CSS", extensions: ["html", "htm", "css", "scss"] },
+  { id: "python", label: "Python", domain: "math_modeling", extensions: ["py", "ipynb", "pyi"] },
+  { id: "typescript", label: "TypeScript", domain: "open_source", extensions: ["ts", "tsx", "mts", "cts"] },
+  { id: "rust", label: "Rust", domain: "open_source", extensions: ["rs"] },
+  { id: "matlab", label: "MATLAB", domain: "math_modeling", extensions: ["m", "mlx", "mat"] },
+  { id: "javascript", label: "JavaScript", domain: "open_source", extensions: ["js", "jsx", "mjs", "cjs"] },
+  { id: "latex", label: "LaTeX", domain: "math_modeling", extensions: ["tex", "bib", "cls", "sty"] },
+  { id: "cpp", label: "C/C++", domain: "open_source", extensions: ["cpp", "cc", "cxx", "c", "h", "hpp"] },
+  { id: "java", label: "Java", domain: "open_source", extensions: ["java"] },
+  { id: "go", label: "Go", domain: "open_source", extensions: ["go"] },
+  { id: "r", label: "R", domain: "math_modeling", extensions: ["r", "rmd"] },
+  { id: "sql", label: "SQL", domain: "open_source", extensions: ["sql"] },
+  { id: "shell", label: "Shell / PowerShell", domain: "open_source", extensions: ["sh", "bash", "zsh", "ps1"] },
+  { id: "web-style", label: "HTML / CSS", domain: "design_ui", extensions: ["html", "htm", "css", "scss"] },
 ];
 
 interface ToolDef {
   label: string;
+  domain: "open_source" | "math_modeling" | "design_ui" | "ai_agent";
   filePattern?: RegExp;
   contentPattern: RegExp;
 }
@@ -108,99 +119,73 @@ interface ToolDef {
 const TOOL_DEFS: readonly ToolDef[] = [
   {
     label: "NumPy / Pandas / SciPy 数据科学栈",
+    domain: "math_modeling",
     contentPattern: /\b(numpy|pandas|scipy|matplotlib|seaborn|statsmodels|openpyxl|scikit-?learn|sklearn)\b/i,
   },
   {
     label: "PyTorch / 深度学习框架",
+    domain: "ai_agent",
     contentPattern: /\b(torch|pytorch|tensorflow|keras|transformers|huggingface|cuda)\b/i,
   },
   {
     label: "React / Vite 前端生态",
+    domain: "design_ui",
     filePattern: /vite\.config\.|tsconfig\.json/i,
     contentPattern: /\b(react|react-dom|vite|tailwindcss|@vitejs)\b/i,
   },
   {
     label: "Node.js / pnpm 工程体系",
+    domain: "open_source",
     filePattern: /(^|\/)(package\.json|pnpm-workspace\.yaml|pnpm-lock\.yaml)$/i,
     contentPattern: /\b(node:fs|node:http|node:test|pnpm|tsx|esbuild)\b/i,
   },
   {
     label: "Rust / Cargo 工具链",
+    domain: "open_source",
     filePattern: /(^|\/)(Cargo\.toml|Cargo\.lock)$/i,
     contentPattern: /\b(tokio|serde|rusqlite|clap|axum|reqwest|tauri)\b/i,
   },
   {
     label: "SQLite / 本地检索存储",
+    domain: "open_source",
     contentPattern: /\b(sqlite|fts5|rusqlite|better-sqlite3|wal)\b/i,
   },
   {
     label: "Jupyter Notebook 实验流",
+    domain: "math_modeling",
     filePattern: /\.ipynb$/i,
     contentPattern: /"nbformat"|"cell_type":\s*"code"/i,
   },
   {
     label: "LaTeX 学术排版",
+    domain: "math_modeling",
     filePattern: /\.(tex|bib)$/i,
     contentPattern: /\\documentclass|\\begin\{equation\}|\\usepackage|\\cite\{/i,
   },
   {
     label: "MATLAB 数值计算与仿真",
+    domain: "math_modeling",
     filePattern: /\.(m|mlx)$/i,
     contentPattern: /\b(linspace|polyfit|fmincon|linprog|ode45|subplot|xlsread|readtable)\b/i,
   },
   {
     label: "Canvas 2D / 数据可视化",
+    domain: "design_ui",
     contentPattern: /\b(canvas|getContext\(['"]2d['"]\)|echarts|d3\.|plotly|matplotlib)\b/i,
   },
   {
     label: "Docker / Linux 部署工具",
+    domain: "open_source",
     filePattern: /(^|\/)(Dockerfile|docker-compose\.ya?ml|Makefile)$/i,
     contentPattern: /\b(docker|dockerfile|nginx|caddy|systemd|ubuntu)\b/i,
   },
 ];
 
 const GENERIC_DIR_NAMES = new Set([
-  "src",
-  "lib",
-  "dist",
-  "build",
-  "out",
-  "docs",
-  "doc",
-  "notes",
-  "note",
-  "posts",
-  "post",
-  "content",
-  "assets",
-  "static",
-  "public",
-  "img",
-  "imgs",
-  "image",
-  "images",
-  "fig",
-  "figs",
-  "figure",
-  "figures",
-  "files",
-  "file",
-  "data",
-  "misc",
-  "other",
-  "others",
-  "tmp",
-  "temp",
-  "test",
-  "tests",
-  "attachment",
-  "attachments",
-  "附件",
-  "图片",
-  "资料",
-  "其他",
-  "文档",
-  "代码",
+  "src", "lib", "dist", "build", "out", "docs", "doc", "notes", "note", "posts", "post",
+  "content", "assets", "static", "public", "img", "imgs", "image", "images", "fig", "figs",
+  "figure", "figures", "files", "file", "data", "misc", "other", "others", "tmp", "temp",
+  "test", "tests", "attachment", "attachments", "附件", "图片", "资料", "其他", "文档", "代码",
 ]);
 
 function getExtension(relPath: string): string {
@@ -264,8 +249,7 @@ function formatShare(part: number, total: number): string {
 
 /**
  * 纯程序化分析用户的私有知识库（0 LLM 调用）：
- * 综合工作区名称、全量文件目录树、扩展名分布、时间戳活跃度与代表性文本摘录，
- * 生成高可读性、结构化的长期用户画像草稿。
+ * 自动将知识库中的发现智能划分到「全局通用」与细分场景领域（开源项目与代码工程、数学建模与科研分析、界面与视觉设计等）。
  */
 export function analyzeKnowledgeSourcesProgrammatically(
   sources: readonly KnowledgeProfileSource[],
@@ -279,11 +263,10 @@ export function analyzeKnowledgeSourcesProgrammatically(
   const totalFiles = privateSources.reduce((sum, src) => sum + Math.max(src.file_count, src.sample_files.length), 0);
   const workspaceNames = privateSources.map((src) => src.workspace_name).filter((n) => n.trim().length > 0);
 
-  // 1) 领域打分（融合工作区名、路径/文件名、标题与正文摘录）
-  const domainScores = new Map<string, { label: string; score: number; hits: number }>();
+  const domainScores = new Map<string, { label: string; targetScope: string; score: number; hits: number }>();
   const dirCounts = new Map<string, number>();
-  const langCounts = new Map<string, { label: string; count: number }>();
-  const toolCounts = new Map<string, number>();
+  const langCounts = new Map<string, { label: string; domain: LanguageDef["domain"]; count: number }>();
+  const toolCounts = new Map<string, { label: string; domain: ToolDef["domain"]; score: number }>();
   const formatCounts = new Map<string, number>();
 
   let sampledFileCount = 0;
@@ -300,7 +283,12 @@ export function analyzeKnowledgeSourcesProgrammatically(
     if (!text) return;
     for (const def of DOMAIN_DEFS) {
       if (def.patterns.some((re) => re.test(text))) {
-        const cur = domainScores.get(def.id) ?? { label: def.label, score: 0, hits: 0 };
+        const cur = domainScores.get(def.id) ?? {
+          label: def.label,
+          targetScope: def.targetScope,
+          score: 0,
+          hits: 0,
+        };
         cur.score += weight;
         if (countHit) cur.hits += 1;
         domainScores.set(def.id, cur);
@@ -309,7 +297,6 @@ export function analyzeKnowledgeSourcesProgrammatically(
   };
 
   for (const src of privateSources) {
-    // 工作区名给适量先验权重（按规模对数缩放，避免小工作区盖过大工作区）
     const wsPrior = Math.max(2, Math.min(18, Math.round(Math.log2(src.file_count + 1) * 2.5)));
     scoreText(src.workspace_name, wsPrior, false);
 
@@ -319,25 +306,20 @@ export function analyzeKnowledgeSourcesProgrammatically(
       const ext = getExtension(relPath);
       const mime = file.mime ?? "";
 
-      // 文件路径与标题领域信号
-      const pathAndTitle = `${relPath} ${file.title ?? ""}`;
-      scoreText(pathAndTitle, 2.5, true);
+      scoreText(`${relPath} ${file.title ?? ""}`, 2.5, true);
 
-      // 重要子目录统计
       const dir = getMeaningfulDir(relPath);
       if (dir) {
         dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
       }
 
-      // 文档载体统计
       const group = classifyFormatGroup(ext, mime);
       formatCounts.set(group, (formatCounts.get(group) ?? 0) + 1);
 
-      // 编程语言统计
       if (ext) {
         for (const lang of LANGUAGE_DEFS) {
           if (lang.extensions.includes(ext)) {
-            const cur = langCounts.get(lang.id) ?? { label: lang.label, count: 0 };
+            const cur = langCounts.get(lang.id) ?? { label: lang.label, domain: lang.domain, count: 0 };
             cur.count += 1;
             langCounts.set(lang.id, cur);
             break;
@@ -345,36 +327,27 @@ export function analyzeKnowledgeSourcesProgrammatically(
         }
       }
 
-      // 工具/清单文件信号
       for (const tool of TOOL_DEFS) {
         if (tool.filePattern && tool.filePattern.test(relPath)) {
-          toolCounts.set(tool.label, (toolCounts.get(tool.label) ?? 0) + 3);
+          const cur = toolCounts.get(tool.label) ?? { label: tool.label, domain: tool.domain, score: 0 };
+          cur.score += 3;
+          toolCounts.set(tool.label, cur);
         }
       }
 
-      // 工程与笔记习惯信号
-      if (/(\.test\.|\.spec\.|test_[^/]+\.py|\/tests?\/)/i.test(relPath)) {
-        hasTests += 1;
-      }
+      if (/(\.test\.|\.spec\.|test_[^/]+\.py|\/tests?\/)/i.test(relPath)) hasTests += 1;
       if (/(^|\/)(readme|changelog|architecture|handover|roadmap|decisions)\.(md|txt)$/i.test(relPath)) {
         hasReadmeOrDocs += 1;
       }
 
-      // 近期活跃文档
       if (file.source_updated_at) {
         const parsed = Date.parse(file.source_updated_at);
         if (Number.isFinite(parsed) && parsed >= recentCutoffMs) {
-          recentFiles.push({
-            workspace: src.workspace_name,
-            rel_path: relPath,
-            dir,
-            ts: parsed,
-          });
+          recentFiles.push({ workspace: src.workspace_name, rel_path: relPath, dir, ts: parsed });
         }
       }
     }
 
-    // 正文摘录信号（更高语义密度）
     for (const ex of src.excerpts) {
       const text = ex.text ?? "";
       if (!text.trim()) continue;
@@ -382,10 +355,12 @@ export function analyzeKnowledgeSourcesProgrammatically(
 
       for (const tool of TOOL_DEFS) {
         if (tool.contentPattern.test(text)) {
-          toolCounts.set(tool.label, (toolCounts.get(tool.label) ?? 0) + 2);
+          const cur = toolCounts.get(tool.label) ?? { label: tool.label, domain: tool.domain, score: 0 };
+          cur.score += 2;
+          toolCounts.set(tool.label, cur);
         }
       }
-      // 从摘录中识别代码围栏语言（例如 Markdown 笔记里贴的 ```python / ```ts / ```rust）
+
       const fenceRe = /```(python|py|typescript|ts|rust|matlab|latex|tex|cpp|c\+\+|sql|bash|shell|r)\b/gi;
       let match: RegExpExecArray | null;
       while ((match = fenceRe.exec(text)) !== null) {
@@ -405,7 +380,7 @@ export function analyzeKnowledgeSourcesProgrammatically(
                     : rawLang;
         const def = LANGUAGE_DEFS.find((l) => l.id === mapped);
         if (def) {
-          const cur = langCounts.get(def.id) ?? { label: def.label, count: 0 };
+          const cur = langCounts.get(def.id) ?? { label: def.label, domain: def.domain, count: 0 };
           cur.count += 1;
           langCounts.set(def.id, cur);
         }
@@ -418,7 +393,7 @@ export function analyzeKnowledgeSourcesProgrammatically(
 
   const candidates: ProgrammaticCandidate[] = [];
 
-  // ---- 条目 1：核心研究与关注领域（interest / primary_domains） ----
+  // ---- 1) 全局总览：核心研究与关注领域（global / primary_domains） ----
   const rankedDomains = [...domainScores.values()]
     .filter((d) => d.score >= 3)
     .sort((a, b) => b.score - a.score);
@@ -437,86 +412,144 @@ export function analyzeKnowledgeSourcesProgrammatically(
       .join("、");
     const wsHighlight = workspaceNames.slice(0, 4).join("」「");
     const dirSuffix =
-      topDirs.length > 0 ? `；高频专题目录包括「${topDirs.slice(0, 3).join("」「")}」` : "";
+      topDirs.length > 0 ? `，代表专题目录包括「${topDirs.slice(0, 3).join("」「")}」` : "";
     candidates.push({
+      scope: "global",
       category: "interest",
       key: "primary_domains",
-      value: `长期深耕的核心领域为：${primaryList}。当前跨「${wsHighlight}」等 ${privateSources.length} 个私有工作区沉淀约 ${totalFiles} 份资料${dirSuffix}。`,
+      value: `长期深耕的核心方向为${primaryList}，跨「${wsHighlight}」等 ${privateSources.length} 个私有工作区沉淀约 ${totalFiles} 份资料${dirSuffix}。`,
       confidence: Math.min(0.92, 0.72 + Math.min(0.2, sampledFileCount / 200)),
-      excerpt: `程序化扫描 ${privateSources.length} 个私有工作区、${sampledFileCount || totalFiles} 份文件目录与正文特征`,
+      excerpt: `扫描 ${privateSources.length} 个私有工作区、${sampledFileCount || totalFiles} 份文档目录特征`,
       source_session_id: "knowledge_synthesis",
     });
   } else {
     const wsHighlight = workspaceNames.slice(0, 5).join("、");
-    const dirPart = topDirs.length > 0 ? `，代表专题目录包括 ${topDirs.slice(0, 4).join("、")}` : "";
+    const dirPart = topDirs.length > 0 ? `，高频专题目录包括 ${topDirs.slice(0, 4).join("、")}` : "";
     candidates.push({
+      scope: "global",
       category: "interest",
       key: "primary_domains",
-      value: `长期维护的个人私有知识库涵盖：${wsHighlight}（共 ${totalFiles} 份资料${dirPart}）。`,
+      value: `长期维护的私有知识库涵盖 ${wsHighlight}（共 ${totalFiles} 份资料${dirPart}）。`,
       confidence: 0.74,
-      excerpt: `程序化扫描私有工作区：${wsHighlight}`,
+      excerpt: `扫描私有工作区：${wsHighlight}`,
       source_session_id: "knowledge_synthesis",
     });
   }
 
-  // ---- 条目 2：近期活跃重心（interest / recent_focus） ----
+  // ---- 2) 近期活跃重心（按近期更新文档自动归属最匹配场景或 global） ----
   if (recentFiles.length >= 2) {
     const recentThemeCounts = new Map<string, number>();
+    const recentJoinedText: string[] = [];
     for (const item of recentFiles) {
       const label = item.dir ? `${item.workspace} / ${item.dir}` : item.workspace;
       recentThemeCounts.set(label, (recentThemeCounts.get(label) ?? 0) + 1);
+      recentJoinedText.push(`${item.workspace} ${item.rel_path}`);
     }
     const topRecent = [...recentThemeCounts.entries()]
       .sort((a, b) => b[1] - a[1])
       .slice(0, 3)
       .map(([name, count]) => `「${name}」（${count} 份）`);
+    const recentScope = classifyScenarioDomain(recentJoinedText.slice(0, 20).join(" "));
     candidates.push({
+      scope: recentScope,
       category: "interest",
       key: "recent_focus",
-      value: `近 30 天内的活跃重心集中在 ${topRecent.join("、")}，共新增或更新 ${recentFiles.length} 份文档，可优先围绕这些近期主题展开协作。`,
+      value: `近 30 天内重点投入在 ${topRecent.join("、")}，共新增或更新 ${recentFiles.length} 份文档，当前优先围绕这些近期任务推进。`,
       confidence: 0.8,
-      excerpt: `基于近 30 天文档修改时间统计（共 ${recentFiles.length} 份近期更新文件）`,
+      excerpt: `近 30 天文档更新时间统计（共 ${recentFiles.length} 份近期更新，自动归类至「${getDomainLabel(recentScope)}」）`,
       source_session_id: "knowledge_synthesis",
     });
   }
 
-  // ---- 条目 3：编程语言与工具技术栈（coding_style / tech_stack） ----
-  const rankedLangs = [...langCounts.values()]
-    .filter((l) => l.count >= 1)
-    .sort((a, b) => b.count - a.count);
+  // ---- 3) 按细分场景拆分技术栈与工具偏好 ----
+  const rankedLangs = [...langCounts.values()].filter((l) => l.count >= 1).sort((a, b) => b.count - a.count);
   const totalLangHits = rankedLangs.reduce((s, l) => s + l.count, 0);
-  const rankedTools = [...toolCounts.entries()]
-    .filter(([, score]) => score >= 2)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 4)
-    .map(([label]) => label);
+  const rankedTools = [...toolCounts.values()].filter((t) => t.score >= 2).sort((a, b) => b.score - a.score);
 
-  if (rankedLangs.length > 0 || rankedTools.length > 0) {
+  const openSourceLangs = rankedLangs.filter((l) => l.domain === "open_source");
+  const openSourceTools = rankedTools.filter((t) => t.domain === "open_source");
+  const modelingLangs = rankedLangs.filter((l) => l.domain === "math_modeling");
+  const modelingTools = rankedTools.filter((t) => t.domain === "math_modeling");
+  const uiTools = rankedTools.filter((t) => t.domain === "design_ui");
+
+  // 3a. 开源项目与代码工程专属技术栈（domain:open_source / tech_stack）
+  if (openSourceLangs.length > 0 || openSourceTools.length > 0 || hasTests >= 2) {
     const parts: string[] = [];
-    if (rankedLangs.length > 0) {
-      const langDesc = rankedLangs
-        .slice(0, 4)
-        .map((l) => `${l.label}${totalLangHits >= 5 ? formatShare(l.count, totalLangHits) : ""}`)
-        .join("、");
-      parts.push(`常用编程语言与标记栈以 ${langDesc} 为主`);
+    if (openSourceLangs.length > 0) {
+      parts.push(`代码工程主力语言为 ${openSourceLangs.slice(0, 4).map((l) => l.label).join("、")}`);
+    } else if (rankedLangs.length > 0) {
+      parts.push(`常用编程语言以 ${rankedLangs.slice(0, 3).map((l) => l.label).join("、")} 为主`);
     }
-    if (rankedTools.length > 0) {
-      parts.push(`高频使用的工具与生态包括 ${rankedTools.join("、")}`);
+    if (openSourceTools.length > 0) {
+      parts.push(`常用工具链包括 ${openSourceTools.slice(0, 3).map((t) => t.label).join("、")}`);
     }
     if (hasTests >= 2) {
-      parts.push("代码仓库注重自动化单元测试覆盖");
+      parts.push("代码仓库注重自动化单元测试与边界核验");
     }
     candidates.push({
+      scope: "domain:open_source",
       category: "coding_style",
       key: "tech_stack",
-      value: `${parts.join("；")}。给出代码示例或工程方案时优先匹配该技术栈。`,
-      confidence: Math.min(0.9, 0.7 + Math.min(0.2, (totalLangHits + rankedTools.length * 2) / 30)),
-      excerpt: `基于源码文件类型、工程清单与文档代码片段统计（语言样本 ${totalLangHits} 处）`,
+      value: `${parts.join("；")}。涉及工程开发与代码实现时优先对齐该技术栈。`,
+      confidence: Math.min(0.9, 0.72 + Math.min(0.18, totalLangHits / 25)),
+      excerpt: `基于源码文件、工程配置清单与测试目录特征归纳（自动归类至「开源项目与代码工程」）`,
+      source_session_id: "knowledge_synthesis",
+    });
+  } else if (rankedLangs.length > 0 || rankedTools.length > 0) {
+    // 若知识库主要是建模/科研代码而无典型开源工程语言，仍保留 tech_stack 在最相关领域
+    const langDesc = rankedLangs.slice(0, 4).map((l) => l.label).join("、");
+    const toolDesc = rankedTools.slice(0, 3).map((t) => t.label).join("、");
+    candidates.push({
+      scope: modelingLangs.length > 0 ? "domain:math_modeling" : "domain:open_source",
+      category: "coding_style",
+      key: "tech_stack",
+      value: `常用编程与计算工具栈以 ${langDesc || toolDesc} 为主${langDesc && toolDesc ? `，并高频使用 ${toolDesc}` : ""}，给出示例时优先贴合该工具栈。`,
+      confidence: 0.78,
+      excerpt: `基于代码文件与文档片段统计`,
       source_session_id: "knowledge_synthesis",
     });
   }
 
-  // ---- 条目 4：知识组织与文档工作流（workflow / knowledge_workflow） ----
+  // 3b. 数学建模与科研分析专属工具与方法栈（domain:math_modeling / modeling_tooling）
+  const hasMathDomain =
+    (domainScores.get("math-modeling")?.score ?? 0) >= 3 ||
+    (domainScores.get("academic-research")?.score ?? 0) >= 3;
+  if (hasMathDomain && (modelingLangs.length > 0 || modelingTools.length > 0 || hasLatexMath >= 1)) {
+    const parts: string[] = [];
+    if (modelingLangs.length > 0) {
+      parts.push(`建模与科研脚本优先使用 ${modelingLangs.slice(0, 4).map((l) => l.label).join("、")}`);
+    }
+    if (modelingTools.length > 0) {
+      parts.push(`高频搭配 ${modelingTools.slice(0, 3).map((t) => t.label).join("、")}`);
+    }
+    if (hasLatexMath >= 1) {
+      parts.push("论文与笔记中常需要规范的 LaTeX 数学表达与定量推导");
+    }
+    candidates.push({
+      scope: "domain:math_modeling",
+      category: "coding_style",
+      key: "modeling_tooling",
+      value: `${parts.join("；")}。`,
+      confidence: 0.84,
+      excerpt: `基于数学建模与论文目录的脚本、LaTeX 与科学计算依赖统计`,
+      source_session_id: "knowledge_synthesis",
+    });
+  }
+
+  // 3c. 界面与视觉设计工程栈（仅当存在明确前端/可视化目录特征时生成）
+  if (uiTools.length > 0 && (domainScores.get("frontend-design")?.score ?? 0) >= 3) {
+    candidates.push({
+      scope: "domain:design_ui",
+      category: "coding_style",
+      key: "ui_engineering",
+      value: `前端与可视化实现常用 ${uiTools.slice(0, 3).map((t) => t.label).join("、")}，注重高性能渲染与清晰信息层级。`,
+      confidence: 0.78,
+      excerpt: `基于前端组件、Canvas/样式配置与文档摘录特征`,
+      source_session_id: "knowledge_synthesis",
+    });
+  }
+
+  // ---- 4) 全局知识组织与文档习惯（global / knowledge_workflow） ----
   const rankedFormats = [...formatCounts.entries()]
     .filter(([group]) => group !== "其他资料")
     .sort((a, b) => b[1] - a[1]);
@@ -528,19 +561,20 @@ export function analyzeKnowledgeSourcesProgrammatically(
       .map(([group, count]) => `${group}${formatShare(count, totalFormatFiles)}`)
       .join("、");
     const habits: string[] = [];
-    if (privateSources.length >= 2) habits.push("习惯按主题与项目分区管理资料");
-    if (hasLatexMath >= 1) habits.push("文档中常包含 LaTeX 数学公式与定量推导");
-    if (hasCodeBlocks >= 1) habits.push("笔记注重结合可执行代码示例");
-    if (hasFrontmatter >= 1) habits.push("使用结构化前置元数据（Frontmatter）归档文档");
-    if (hasReadmeOrDocs >= 1) habits.push("重视架构说明、交接文档与决策沉淀");
+    if (privateSources.length >= 2) habits.push("习惯按主题与项目分区归档资料");
+    if (hasLatexMath >= 1) habits.push("文档中常结合数学公式与定量推导");
+    if (hasCodeBlocks >= 1) habits.push("笔记注重配合可执行代码示例");
+    if (hasFrontmatter >= 1) habits.push("习惯用 Frontmatter 元数据管理结构");
+    if (hasReadmeOrDocs >= 1) habits.push("重视架构说明、交接文档与决策记录");
 
     const habitText = habits.length > 0 ? `；${habits.slice(0, 3).join("，")}` : "";
     candidates.push({
+      scope: "global",
       category: "workflow",
       key: "knowledge_workflow",
-      value: `日常知识库以 ${topFormatDesc} 为主要载体${habitText}。`,
+      value: `日常资料沉淀以 ${topFormatDesc} 为主${habitText}。`,
       confidence: 0.78,
-      excerpt: `基于 ${totalFormatFiles} 份已索引文件的载体结构与排版特征分析`,
+      excerpt: `基于 ${totalFormatFiles} 份已索引文件的载体结构与排版习惯分析`,
       source_session_id: "knowledge_synthesis",
     });
   }

@@ -139,7 +139,21 @@ export {
   buildAgentProfileMarkdown,
   CATEGORY_TITLES,
   humanizeProfileKey,
+  isLegacyHashKey,
 } from "./formatter.ts";
+export {
+  allBuiltinDomainScopes,
+  classifyScenarioDomain,
+  DOMAIN_SCOPE_PATTERN,
+  getDomainLabel,
+  getDomainShortLabel,
+  isDomainScope,
+  isExplicitGlobalDirective,
+  normalizeProfileScopeInput,
+  PROFILE_DOMAIN_SPECS,
+  type BuiltinProfileDomainSlug,
+  type ProfileDomainSpec,
+} from "./domains.ts";
 export {
   analyzeKnowledgeSourcesProgrammatically,
   type ProgrammaticCandidate,
@@ -148,5 +162,6 @@ export {
   analyzeConversationHistoryProgrammatically,
   extractCanonicalDialogueDrafts,
   hasPotentialPreferenceCue,
+  isFollowUpStyleAdjustment,
   isInterrogativeQuestion,
 } from "./conversation-analyzer.ts";

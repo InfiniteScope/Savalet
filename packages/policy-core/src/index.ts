@@ -370,12 +370,14 @@ export function evaluatePolicy(
     }
 
     // 5. 本地主人模式：检查作用域兼容性。
-    const isGlobalUserProfile =
+    // global 与 domain:<slug> 属于主人私有的跨目录/场景级用户画像作用域（公开访客已在第 4 步被绝对拒绝）。
+    const isOwnerProfileLogicalScope =
       (action === "profile.user.read" || action === "profile.user.write") &&
-      target.scope === "global";
+      (target.scope === "global" ||
+        (typeof target.scope === "string" && /^domain:[a-z0-9_-]{2,40}$/.test(target.scope)));
     if (
       target.scope !== undefined &&
-      !isGlobalUserProfile &&
+      !isOwnerProfileLogicalScope &&
       !effectiveScopes.includes(target.scope)
     ) {
       return deny("SCOPE_FORBIDDEN");

@@ -693,4 +693,10 @@ test("composer bar exposes owner-only knowledge-only strict grounding switch", (
   const app = clientSource("App.tsx");
   assert.match(app, /strict_grounding:\s*strictGrounding/);
   assert.match(app, /通用知识回答 · 未命中本地文档/);
+
+  const ownerPanels = clientSource("components/OwnerPanels.tsx");
+  assert.match(ownerPanels, /这是 Savalet 智能获取的您关于/);
+  assert.match(ownerPanels, /自动整理 · 0 模型调用/);
+  assert.match(ownerPanels, /数学建模与科研/);
+  assert.match(ownerPanels, /开源与工程/);
 });

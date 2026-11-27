@@ -21,6 +21,11 @@ import type {
   UserProfileServiceDeps,
 } from "./index.ts";
 import { buildAgentProfileMarkdown } from "./formatter.ts";
+import {
+  classifyScenarioDomain,
+  isDomainScope,
+  normalizeProfileScopeInput,
+} from "./domains.ts";
 import { analyzeKnowledgeSourcesProgrammatically } from "./knowledge-analyzer.ts";
 import {
   analyzeConversationHistoryProgrammatically,
@@ -42,7 +47,7 @@ const MAX_VALUE_CHARS = 800;
 const MAX_KEY_CHARS = 80;
 const MAX_CONVERSATION_CHARS = 4000;
 const MAX_DRAFTS_PER_EXTRACTION = 5;
-const MAX_DRAFTS_PER_SYNTHESIS = 10;
+const MAX_DRAFTS_PER_SYNTHESIS = 16;
 
 const CATEGORIES: ReadonlySet<UserProfileCategory> = new Set<UserProfileCategory>([
   "communication",
@@ -87,6 +92,7 @@ interface StoreFile {
 }
 
 interface CandidateDraft {
+  scope?: string;
   category: UserProfileCategory;
   key: string;
   value: string;
@@ -121,14 +127,11 @@ function normalizeKey(value: string): string {
 }
 
 function normalizeScope(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const scope = value.trim();
-  if (scope === "global") return "global";
-  return /^ws:[A-Za-z0-9._-]+$/.test(scope) ? scope : null;
+  return normalizeProfileScopeInput(value);
 }
 
 function isVisibleScope(ctx: RequestContext, scope: string): boolean {
-  if (scope === "global") return true;
+  if (scope === "global" || isDomainScope(scope)) return true;
   const scopes = Array.isArray(ctx.viewer.visible_scopes) ? ctx.viewer.visible_scopes : [];
   return scopes.includes(scope);
 }
@@ -519,7 +522,12 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
 
     return (entries ?? [])
       .filter((entry) => entry.user_id === ctx.viewer.user_id)
-      .filter((entry) => entry.scope === "global" || visibleScopes.includes(entry.scope))
+      .filter(
+        (entry) =>
+          entry.scope === "global" ||
+          isDomainScope(entry.scope) ||
+          visibleScopes.includes(entry.scope),
+      )
       .filter((entry) => (scope ? entry.scope === scope : true))
       .filter((entry) => (filter.status ? entry.status === filter.status : true))
       .map((entry) => ({ ...entry }));
@@ -534,20 +542,44 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
 
     const requested = Array.isArray(options?.scope_filter) ? options.scope_filter : [];
     const specificScopes: string[] = [];
+    let explicitlyRequestedGlobalOnly = false;
     for (const item of requested) {
       const scope = normalizeScope(item);
-      if (!scope || scope === "global") continue;
+      if (!scope) continue;
+      if (scope === "global") continue;
       ensureScopeVisible(ctx, scope);
       specificScopes.push(scope);
     }
+    if (requested.length > 0 && specificScopes.length === 0 && requested.every((r) => r.trim() === "global")) {
+      explicitlyRequestedGlobalOnly = true;
+    }
+
     const scopeFilter = ["global", ...uniqueStrings(specificScopes)];
     const includeDrafts = options?.include_drafts === true;
     const allowedStatuses: ReadonlySet<UserProfileStatus> = includeDrafts
       ? new Set<UserProfileStatus>(["active", "draft"])
       : new Set<UserProfileStatus>(["active"]);
 
+    const requestedDomainScopes = specificScopes.filter((s) => isDomainScope(s));
+    const ownerDomainScopes = uniqueStrings(
+      (entries ?? [])
+        .filter((e) => e.user_id === ctx.viewer.user_id && isDomainScope(e.scope))
+        .map((e) => e.scope),
+    );
+
+    // 导出生效范围逻辑：
+    // 1) 若显式指定了细分场景（如 domain:math_modeling），只导出 global + 该场景（不混入其他场景）；
+    // 2) 若显式仅请求 ["global"]，只导出 global；
+    // 3) 否则（全部范围 / 传统工作区导出）导出 global + 全部细分场景 + 请求的工作区。
+    const effectiveExportScopes: string[] =
+      requestedDomainScopes.length > 0
+        ? uniqueStrings(["global", ...requestedDomainScopes, ...specificScopes.filter((s) => !isDomainScope(s))])
+        : explicitlyRequestedGlobalOnly
+          ? ["global"]
+          : uniqueStrings(["global", ...ownerDomainScopes, ...specificScopes]);
+
     const merged = new Map<string, UserProfileEntry>();
-    for (const scope of scopeFilter) {
+    for (const scope of effectiveExportScopes) {
       const scoped = (entries ?? [])
         .filter(
           (entry) =>
@@ -557,7 +589,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         )
         .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
       for (const entry of scoped) {
-        merged.set(entry.key, { ...entry });
+        // 细分场景之间互相隔离，避免不同场景的同 key 互相覆盖；传统 ws:<id> 仍覆盖 global 同 key。
+        const mergeKey = isDomainScope(entry.scope) ? `${entry.scope}::${entry.key}` : entry.key;
+        merged.set(mergeKey, { ...entry });
       }
     }
 
@@ -585,20 +619,36 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         : "";
     if (conversation.length === 0) return [];
 
+    // 结合当前会话最近几轮上下文，精准识别“先问 CP-SAT，再追问让助手调整讲解方式”的真实场景与偏好！
+    const recentTurns = Array.isArray(ctx.session_window?.recent_messages)
+      ? ctx.session_window.recent_messages
+      : [];
+    const isFollowUp =
+      recentTurns.length > 0 && recentTurns[recentTurns.length - 1]?.role === "assistant";
+    const contextText = recentTurns
+      .slice(-4)
+      .map((t) => (typeof t?.content === "string" ? t.content.slice(0, 260) : ""))
+      .filter((s) => s.length > 0)
+      .join(" ");
+
     let candidates: CandidateDraft[] = [];
     let llmAttemptedAndSucceeded = false;
-    const hasCue = hasPotentialPreferenceCue(conversation);
+    const hasCue = hasPotentialPreferenceCue(conversation, isFollowUp);
     if (deps.llm && hasCue) {
       const envelope: PromptEnvelope = {
         stable_prefix: [
           "你是 Savalet（知侍）的隐式偏好提炼器，只输出严格 JSON，不要输出任何额外解释。",
           "核心规则：",
-          "1. 只提炼用户明确表达的长期偏好、沟通风格、编码习惯、研究兴趣或约束（例如“先给结论”“优先用 TypeScript”“不要长篇铺垫”）。",
+          "1. 只提炼用户明确表达的长期偏好、追问中对回答方式的调整、沟通风格、编码习惯、研究兴趣或约束（例如“先给结论”“通俗一点别列公式”“优先用 TypeScript”）。",
           "2. 严禁把用户的普通知识提问或一次性任务（例如“有哪些方法？”“帮我总结这个”）当作偏好保存；如果没有任何长期偏好，必须返回 {\"entries\":[]}。",
           "3. value 必须是对偏好的简洁概括陈述，绝对不能原样照抄用户的疑问句。",
           '输出结构：{"entries":[{"category":"communication|coding_style|interest|workflow|constraint","key":"语义化英文下划线键名","value":"简洁概括的偏好陈述","confidence":0.7,"excerpt":"触发提炼的用户原话片段"}]}',
         ],
-        dynamic_suffix: [`会话内容：\n${conversation}`, "偏好条目 JSON："],
+        dynamic_suffix: [
+          ...(contextText.length > 0 ? [`近期对话上下文（用于理解场景）：\n${contextText}`] : []),
+          `当前用户消息：\n${conversation}`,
+          "偏好条目 JSON：",
+        ],
       };
       try {
         const response = await deps.llm.generate(envelope, { ...EXTRACTION_BUDGET });
@@ -611,30 +661,48 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         candidates = [];
       }
     }
-    // 仅在未配置 LLM 或 LLM 调用异常时启用规范化程序兜底；普通知识提问无偏好信号则直接跳过（0 LLM 调用）。
+    // 未配置 LLM 或 LLM 异常时启用程序化追问偏好提炼；普通知识提问无偏好信号直接 0 LLM 跳过。
     if (!llmAttemptedAndSucceeded && candidates.length === 0 && hasCue) {
-      candidates = extractCanonicalDialogueDrafts(conversation);
+      candidates = extractCanonicalDialogueDrafts(conversation, contextText, isFollowUp);
     }
 
     const created: UserProfileEntry[] = [];
     const seen = new Set<string>();
     const rawWorkspaceId =
       typeof ctx.location?.workspace_id === "string" ? ctx.location.workspace_id.trim() : "";
-    const workspaceScope = normalizeScope(
-      rawWorkspaceId.length > 0
-        ? rawWorkspaceId.startsWith("ws:")
-          ? rawWorkspaceId
-          : `ws:${rawWorkspaceId.replace(/^ws[_-]/, "")}`
-        : "global",
-    );
+    const isPublicWorkspace =
+      rawWorkspaceId === "blog-public" ||
+      rawWorkspaceId === "ws_blog_public" ||
+      rawWorkspaceId === "ws:blog_public";
+    const workspaceScope =
+      rawWorkspaceId.length > 0 && !isPublicWorkspace
+        ? normalizeScope(
+            rawWorkspaceId.startsWith("ws:")
+              ? rawWorkspaceId
+              : `ws:${rawWorkspaceId.replace(/^ws[_-]/, "")}`,
+          )
+        : null;
     if (workspaceScope && workspaceScope !== "global" && !isVisibleScope(ctx, workspaceScope)) {
       throw new UserProfileError("SCOPE_FORBIDDEN", "当前工作区不在可见范围内，拒绝写入画像草稿");
     }
-    const effectiveScope = workspaceScope ?? "global";
+
+    const fallbackInferredDomain = classifyScenarioDomain(conversation, contextText);
 
     for (const candidate of candidates.slice(0, MAX_DRAFTS_PER_EXTRACTION)) {
-      if (seen.has(candidate.key)) continue;
-      seen.add(candidate.key);
+      // 优先尊重显式绑定的私有工作区上下文（除非属于多轮追问纠偏场景切换）；
+      // 全局对话或浏览公开博客时，始终按智能识别的场景领域（domain:* / global）归类。
+      const candidateScope =
+        workspaceScope && !isFollowUp
+          ? workspaceScope
+          : candidate.scope && isDomainScope(candidate.scope)
+            ? candidate.scope
+            : workspaceScope ??
+              (candidate.scope && candidate.scope !== "global"
+                ? candidate.scope
+                : fallbackInferredDomain);
+      const dedupeKey = `${candidateScope}::${candidate.key}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
       const excerpt =
         candidate.excerpt.length > 0 && conversation.includes(candidate.excerpt)
           ? candidate.excerpt
@@ -642,7 +710,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       try {
         const entry = await upsertInternal(ctx, {
           user_id: ctx.viewer.user_id,
-          scope: effectiveScope,
+          scope: candidateScope,
           category: candidate.category,
           key: candidate.key,
           value: candidate.value,
@@ -651,10 +719,8 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           excerpt,
           confidence: candidate.confidence,
         });
-        // 隐式提炼只能返回 draft；已确认的 active 条目即使同 key 也不得被当作新草稿返回。
         if (entry.status === "draft") created.push(entry);
       } catch (error) {
-        // 单条草稿失败不阻塞其他候选；权限/存储错误必须继续冒泡。
         if (
           error instanceof UserProfileError &&
           (error.code === "ACTION_FORBIDDEN" ||
@@ -800,12 +866,14 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         : `基于 ${conversations.length} 段历史对话程序化归纳`;
 
     for (const candidate of candidates.slice(0, MAX_DRAFTS_PER_SYNTHESIS)) {
-      if (seen.has(candidate.key)) continue;
-      seen.add(candidate.key);
+      const targetScope = normalizeScope(candidate.scope ?? "global") ?? "global";
+      const dedupeKey = `${targetScope}::${candidate.key}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
       try {
         const entry = await upsertInternal(ctx, {
           user_id: ctx.viewer.user_id,
-          scope: "global",
+          scope: targetScope,
           category: candidate.category,
           key: candidate.key,
           value: candidate.value,

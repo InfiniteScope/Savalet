@@ -1491,27 +1491,53 @@ export function App() {
     [showToast],
   );
 
-  const handleCopyAgentBrief = useCallback(async (): Promise<boolean> => {
-    setExporting(true);
-    try {
-      const payload = await exportProfile(exportScope, includeDrafts);
-      const text = String(payload.markdown_snippet ?? "").trim();
-      const entriesCount = Array.isArray(payload.entries) ? payload.entries.length : 0;
-      if (entriesCount === 0) {
-        showToast("当前范围暂无可导出的已生效条目；请先确认草稿或勾选「包含待审核草稿」。", "error");
+  const handleCopyAgentBrief = useCallback(
+    async (overrideScope?: string): Promise<boolean> => {
+      setExporting(true);
+      const effectiveScope = overrideScope !== undefined ? overrideScope : exportScope;
+      try {
+        const payload = await exportProfile(effectiveScope, includeDrafts);
+        const text = String(payload.markdown_snippet ?? "").trim();
+        const entriesCount = Array.isArray(payload.entries) ? payload.entries.length : 0;
+        if (entriesCount === 0) {
+          showToast(
+            "当前场景暂无可导出的已生效条目；请先确认待审核草稿，或勾选「包含待审核草稿」。",
+            "error",
+          );
+          return false;
+        }
+        await navigator.clipboard.writeText(text);
+        setExportPreview({ format: "markdown", text });
+        showToast(`已复制自然语言画像简报（含 ${entriesCount} 条偏好），可直接粘贴给任意 AI Agent。`);
+        return true;
+      } catch (error) {
+        showToast(describeError(error, "复制 Agent 画像失败"), "error");
         return false;
+      } finally {
+        setExporting(false);
       }
-      await navigator.clipboard.writeText(text);
-      setExportPreview({ format: "markdown", text });
-      showToast(`已复制 Agent 画像简报（含 ${entriesCount} 条偏好），可直接粘贴给任意 AI Agent。`);
-      return true;
-    } catch (error) {
-      showToast(describeError(error, "复制 Agent 画像失败"), "error");
-      return false;
-    } finally {
-      setExporting(false);
-    }
-  }, [exportScope, includeDrafts, showToast]);
+    },
+    [exportScope, includeDrafts, showToast],
+  );
+
+  const handleCleanupLegacyProfileEntries = useCallback(
+    async (entryIds: string[]): Promise<void> => {
+      if (entryIds.length === 0) return;
+      setReviewingId("__batch__");
+      try {
+        for (const id of entryIds) {
+          await deleteProfileEntry(id);
+        }
+        await loadProfile();
+        showToast(`已清理 ${entryIds.length} 条早期误存记录。`);
+      } catch (error) {
+        showToast(describeError(error, "清理旧记录失败"), "error");
+      } finally {
+        setReviewingId(null);
+      }
+    },
+    [loadProfile, showToast],
+  );
 
   const handleDeleteProfileEntry = useCallback(
     async (entryId: string): Promise<void> => {
@@ -2505,6 +2531,7 @@ export function App() {
                     onBatchReview={(entryIds, action) => void handleBatchReview(entryIds, action)}
                     onCopyAgentBrief={handleCopyAgentBrief}
                     onDeleteEntry={(entryId) => void handleDeleteProfileEntry(entryId)}
+                    onCleanupLegacyEntries={(ids) => void handleCleanupLegacyProfileEntries(ids)}
                     onAddEntry={handleAddProfile}
                     onExportScopeChange={setExportScope}
                     onIncludeDraftsChange={setIncludeDrafts}

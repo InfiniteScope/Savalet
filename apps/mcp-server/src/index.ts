@@ -285,12 +285,18 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
   Object.freeze({
     name: "savalet_brief",
     description:
-      "首选：一次返回按预算裁剪的证据与生效用户画像，替代多轮检索；调用方不能扩大可见范围。",
+      "首选：一次返回按预算裁剪的证据与按场景匹配的生效用户画像，替代多轮检索；调用方不能扩大可见范围。",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", minLength: 1, maxLength: 500 },
         workspace_id: { type: "string", maxLength: 128 },
+        domain: {
+          type: "string",
+          maxLength: 64,
+          description:
+            "可选场景领域（如 open_source / math_modeling / ai_agent / design_ui / writing / casual_chat / global），用于精准拉取该场景与全局偏好。",
+        },
         include_profile: { type: "boolean" },
         max_evidence: { type: "integer", minimum: 1, maximum: 10 },
         max_chars: { type: "integer", minimum: 400, maximum: 24000 },
@@ -309,10 +315,16 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
   Object.freeze({
     name: "savalet_get_user_profile",
     description:
-      "读取或合并导出指定作用域的局部用户画像（只读）。公开访客数据永远不会通过本工具暴露。",
+      "按全局或细分场景领域（如 open_source 开源工程、math_modeling 数学建模、design_ui 视觉设计、casual_chat 日常闲聊）或工作区作用域读取并合并导出用户画像（只读）。公开访客数据永远不会通过本工具暴露。",
     inputSchema: {
       type: "object",
       properties: {
+        domain: {
+          type: "string",
+          maxLength: 64,
+          description:
+            "可选细分场景简写或完整作用域（如 open_source / math_modeling / ai_agent / design_ui / writing / casual_chat / global / domain:math_modeling）。传入时只返回全局 + 该场景偏好。",
+        },
         scope_filter: {
           type: "array",
           items: { type: "string", maxLength: 128 },
@@ -550,7 +562,23 @@ export function createMcpServer(options: McpServerOptions): McpServer {
     const service = options.profile_user;
     if (!service) return toolError("PROFILE_SERVICE_UNAVAILABLE");
 
+    const isOwnerDomainScope = (scope: string): boolean =>
+      role === "owner" && /^domain:[a-z0-9_-]{2,40}$/.test(scope);
+
     let requested: string[] = [];
+    if (args.domain !== undefined && args.domain !== null) {
+      if (typeof args.domain !== "string") return toolError("INVALID_ARGUMENTS");
+      const rawDomain = args.domain.trim().toLowerCase();
+      if (rawDomain === "global") {
+        requested.push("global");
+      } else {
+        const normalized = rawDomain.startsWith("domain:") ? rawDomain : `domain:${rawDomain}`;
+        if (!isOwnerDomainScope(normalized)) {
+          return toolError(role === "guest" ? "ACTION_FORBIDDEN" : "INVALID_ARGUMENTS");
+        }
+        requested.push("global", normalized);
+      }
+    }
     if (args.scope_filter !== undefined) {
       if (!Array.isArray(args.scope_filter) || args.scope_filter.length > 50) {
         return toolError("INVALID_ARGUMENTS");
@@ -559,7 +587,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         if (
           typeof scope !== "string" ||
           !SCOPE_PATTERN.test(scope) ||
-          !allowedScopes.includes(scope)
+          (!allowedScopes.includes(scope) && !isOwnerDomainScope(scope))
         ) {
           return toolError("SCOPE_FORBIDDEN");
         }

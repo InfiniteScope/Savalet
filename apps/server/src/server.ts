@@ -1037,6 +1037,295 @@ export async function createSavaletServer(
   const folderPicker =
     options.folder_picker ?? (() => pickFolderNatively(env, savaletLogger));
 
+  const DOMAIN_SCOPE_RE = /^domain:[a-z0-9_-]{2,40}$/;
+  let profileSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let profileSyncInFlight: Promise<{
+    created: UserProfileEntry[];
+    entries: UserProfileEntry[];
+    scanned_workspaces: number;
+    scanned_files: number;
+    scanned_sessions: number;
+    mode: "programmatic" | "hybrid";
+  }> | null = null;
+  let lastAutoProfileSyncAt = 0;
+  let serverClosed = false;
+
+  const isReadableProfileTextLike = (relPath: string, mime: string): boolean => {
+    if (
+      mime.startsWith("text/") ||
+      mime.includes("json") ||
+      mime.includes("markdown") ||
+      mime.includes("xml")
+    ) {
+      return true;
+    }
+    return /\.(md|mdx|txt|py|ts|tsx|js|jsx|rs|m|tex|bib|json|ya?ml|toml|sql|r|cpp|c|h|hpp|java|go|sh|ps1|css|html|ipynb)$/i.test(
+      relPath,
+    );
+  };
+
+  const isProfileManifestOrOverview = (relPath: string): boolean =>
+    /(^|\/)(readme\.md|package\.json|cargo\.toml|pyproject\.toml|requirements\.txt|tsconfig\.json|agents\.md)$/i.test(
+      relPath,
+    );
+
+  async function runProfileSynthesis(
+    synthMode: "programmatic" | "hybrid" = "programmatic",
+    trigger: "manual" | "auto" = "manual",
+  ): Promise<{
+    created: UserProfileEntry[];
+    entries: UserProfileEntry[];
+    scanned_workspaces: number;
+    scanned_files: number;
+    scanned_sessions: number;
+    mode: "programmatic" | "hybrid";
+  }> {
+    const service = services.profile_user;
+    const ctx = ownerContext({}, "");
+    if (!service || typeof service.synthesizeFromKnowledge !== "function") {
+      return {
+        created: [],
+        entries: service ? await service.listEntries(ctx) : [],
+        scanned_workspaces: 0,
+        scanned_files: 0,
+        scanned_sessions: 0,
+        mode: synthMode,
+      };
+    }
+    if (trigger === "auto" && profileSyncInFlight) {
+      return profileSyncInFlight;
+    }
+
+    const work = (async () => {
+      const privateWorkspaces = config.workspaces.filter(
+        (ws) =>
+          !ws.visibility.startsWith("blog-public") &&
+          ctx.viewer.visible_scopes.includes(ws.visibility),
+      );
+
+      const sources: Array<{
+        workspace_id: string;
+        workspace_name: string;
+        visibility: string;
+        file_count: number;
+        sample_files: Array<{
+          rel_path: string;
+          mime: string;
+          size_bytes?: number;
+          source_updated_at?: string;
+        }>;
+        excerpts: Array<{ rel_path: string; text: string }>;
+      }> = [];
+
+      let totalScannedFiles = 0;
+
+      for (const ws of privateWorkspaces.slice(0, 12)) {
+        try {
+          const allFiles: Array<{
+            doc_id: string;
+            rel_path: string;
+            mime: string;
+            size_bytes: number;
+            source_updated_at: string | null;
+            index_state: string;
+          }> = [];
+          let reportedTotal = 0;
+          const pageLimit = 200;
+          for (let offset = 0; offset < 1000; offset += pageLimit) {
+            const catalogRes = await options.ipc.listCatalog({
+              visible_scopes: ctx.viewer.visible_scopes,
+              workspace_id: ws.id,
+              limit: pageLimit,
+              offset,
+            });
+            const pageFiles = Array.isArray(catalogRes.files) ? catalogRes.files : [];
+            if (offset === 0) reportedTotal = catalogRes.total || pageFiles.length;
+            allFiles.push(...pageFiles);
+            if (pageFiles.length < pageLimit || allFiles.length >= reportedTotal) break;
+          }
+
+          const indexedItems = allFiles.filter((f) => f.index_state === "indexed");
+          const usable = indexedItems.length > 0 ? indexedItems : allFiles;
+          if (usable.length === 0) continue;
+          totalScannedFiles += usable.length;
+
+          const textCandidates = usable.filter((f) =>
+            isReadableProfileTextLike(f.rel_path, f.mime),
+          );
+          const pickedForExcerpt: typeof textCandidates = [];
+          const pickedIds = new Set<string>();
+          const seenDirs = new Set<string>();
+
+          for (const item of textCandidates) {
+            if (pickedForExcerpt.length >= 2) break;
+            if (isProfileManifestOrOverview(item.rel_path)) {
+              pickedForExcerpt.push(item);
+              pickedIds.add(item.doc_id);
+            }
+          }
+          const byRecency = [...textCandidates].sort((a, b) =>
+            (b.source_updated_at ?? "").localeCompare(a.source_updated_at ?? ""),
+          );
+          for (const item of byRecency) {
+            if (pickedForExcerpt.length >= 6) break;
+            if (pickedIds.has(item.doc_id)) continue;
+            const slash = item.rel_path.replace(/\\/g, "/").lastIndexOf("/");
+            const dir = slash > 0 ? item.rel_path.slice(0, slash) : ".";
+            if (seenDirs.has(dir) && pickedForExcerpt.length >= 3) continue;
+            seenDirs.add(dir);
+            pickedForExcerpt.push(item);
+            pickedIds.add(item.doc_id);
+          }
+
+          const excerpts: Array<{ rel_path: string; text: string }> = [];
+          for (const sample of pickedForExcerpt) {
+            try {
+              const slice = await options.ipc.readSlice({
+                visible_scopes: ctx.viewer.visible_scopes,
+                doc_id: sample.doc_id,
+                start_line: 1,
+                end_line: 40,
+              });
+              if (slice.text.trim().length > 0) {
+                excerpts.push({ rel_path: sample.rel_path, text: slice.text.slice(0, 700) });
+              }
+            } catch {
+              // 单文档切片失败不阻断其余目录归纳。
+            }
+          }
+
+          sources.push({
+            workspace_id: ws.id,
+            workspace_name: ws.name,
+            visibility: ws.visibility,
+            file_count: Math.max(reportedTotal, usable.length),
+            sample_files: usable.map((f) => ({
+              rel_path: f.rel_path,
+              mime: f.mime,
+              size_bytes: f.size_bytes,
+              ...(f.source_updated_at ? { source_updated_at: f.source_updated_at } : {}),
+            })),
+            excerpts,
+          });
+        } catch {
+          // 单个工作区编目读取失败时继续处理其余工作区。
+        }
+      }
+
+      const conversations: Array<{
+        session_id: string;
+        title: string;
+        partition_id?: string | null;
+        updated_at?: string;
+        turns: Array<{
+          role: "user" | "assistant";
+          text: string;
+          created_at?: string;
+          evidence_refs?: string[];
+          route?: string;
+        }>;
+      }> = [];
+      try {
+        const recentSummaries = sessionStore.listSessions().slice(0, 30);
+        for (const item of recentSummaries) {
+          const loaded = sessionStore.getSession(item.session_id);
+          if (!loaded || loaded.session.messages.length === 0) continue;
+          conversations.push({
+            session_id: loaded.session.session_id,
+            title: loaded.session.title,
+            partition_id: loaded.session.partition_id,
+            updated_at: loaded.session.updated_at,
+            turns: loaded.session.messages.slice(-24).map((msg) => ({
+              role: msg.role,
+              text: msg.text.slice(0, 1200),
+              created_at: msg.created_at,
+              ...(msg.evidence_refs && msg.evidence_refs.length > 0
+                ? { evidence_refs: msg.evidence_refs }
+                : {}),
+              ...(msg.route ? { route: msg.route } : {}),
+            })),
+          });
+        }
+      } catch {
+        // 会话读取失败不阻断知识库归纳。
+      }
+
+      lastAutoProfileSyncAt = Date.now();
+      if (sources.length === 0 && conversations.length === 0) {
+        return {
+          created: [],
+          entries: await service.listEntries(ctx),
+          scanned_workspaces: 0,
+          scanned_files: 0,
+          scanned_sessions: 0,
+          mode: synthMode,
+        };
+      }
+
+      if (trigger === "manual") {
+        activeAudit.record(
+          ctx,
+          "profile.user.write",
+          {
+            action: "synthesize_knowledge",
+            mode: synthMode,
+            workspaces: sources.length,
+            files: totalScannedFiles,
+            sessions: conversations.length,
+          },
+          decisionOf(true, "ALLOWED"),
+        );
+      }
+
+      const created = await service.synthesizeFromKnowledge!(ctx, sources, {
+        conversations,
+        mode: synthMode,
+      });
+      const entries = await service.listEntries(ctx);
+      if (trigger === "manual" || created.length > 0) {
+        emitLog(
+          "info",
+          trigger === "auto" ? "profile_auto_synced" : "profile_synthesized_from_knowledge",
+          `已通过${synthMode === "hybrid" ? "程序化+AI 润色" : "纯程序化（0 模型调用）"}扫描 ${sources.length} 个私有工作区（${totalScannedFiles} 份文档）与 ${conversations.length} 段历史对话，${trigger === "auto" ? "自动整理" : "归纳"} ${created.length} 条画像草稿`,
+          {
+            trigger,
+            workspaces: sources.length,
+            files: totalScannedFiles,
+            sessions: conversations.length,
+            created: created.length,
+            mode: synthMode,
+          },
+        );
+      }
+      return {
+        created,
+        entries,
+        scanned_workspaces: sources.length,
+        scanned_files: totalScannedFiles,
+        scanned_sessions: conversations.length,
+        mode: synthMode,
+      };
+    })();
+
+    profileSyncInFlight = work;
+    try {
+      return await work;
+    } finally {
+      if (profileSyncInFlight === work) profileSyncInFlight = null;
+    }
+  }
+
+  function scheduleAutoProfileSync(delayMs = 1200): void {
+    if (serverClosed || typeof services.profile_user?.synthesizeFromKnowledge !== "function") return;
+    if (profileSyncTimer) clearTimeout(profileSyncTimer);
+    profileSyncTimer = setTimeout(() => {
+      profileSyncTimer = null;
+      if (serverClosed) return;
+      void runProfileSynthesis("programmatic", "auto").catch(() => undefined);
+    }, delayMs);
+    profileSyncTimer.unref?.();
+  }
+
   function emitLog(
     level: LogLevel,
     event: string,
@@ -1641,6 +1930,10 @@ export async function createSavaletServer(
           stats: recorded.stats,
           ...(autoCompactedCheckpoint ? { compacted_checkpoint: autoCompactedCheckpoint } : {}),
         };
+        // 主人每轮对话结束后异步去抖触发纯程序化（0 模型调用）画像整理，即时捕获追问风格调整与细分场景。
+        if (permissionMode !== "read_only") {
+          scheduleAutoProfileSync(1200);
+        }
       } catch (err) {
         emitLog(
           "warn",
@@ -2619,6 +2912,7 @@ export async function createSavaletServer(
           .catch(() => undefined);
       }
       knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
+      scheduleAutoProfileSync(1500);
       sendJson(res, 200, {
         partition: updatedPartition,
         root: rootRecord,
@@ -2756,6 +3050,7 @@ export async function createSavaletServer(
             .catch(() => undefined);
         }
         knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
+        scheduleAutoProfileSync(1500);
         sendJson(res, 200, {
           partition_id: partitionId,
           results,
@@ -3176,6 +3471,7 @@ export async function createSavaletServer(
           results.push({ workspace_id: workspaceId, ...result });
         }
         knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), null);
+        scheduleAutoProfileSync(1500);
         sendJson(res, 200, { results });
       } catch {
         sendFailure(res, 502, "SCAN_FAILED");
@@ -3211,12 +3507,13 @@ export async function createSavaletServer(
         }
         const requestedStatus = body.value.status === "draft" ? "draft" : "active";
         const allowedScopes = ownerVisibleScopes(config);
-        if (
-          scope.length === 0 ||
-          !allowedScopes.includes(scope) ||
-          scope === "blog-public" ||
-          scope.startsWith("blog-public:")
-        ) {
+        const isAllowedOwnerProfileScope =
+          scope === "global" ||
+          DOMAIN_SCOPE_RE.test(scope) ||
+          (allowedScopes.includes(scope) &&
+            scope !== "blog-public" &&
+            !scope.startsWith("blog-public:"));
+        if (scope.length === 0 || !isAllowedOwnerProfileScope) {
           sendFailure(res, 403, "SCOPE_FORBIDDEN");
           return;
         }
@@ -3269,11 +3566,24 @@ export async function createSavaletServer(
         decisionOf(true, "ALLOWED"),
       );
       try {
+        // 首次打开“用户画像”或尚未执行过自动整理时，即时执行一次 0-LLM 纯程序化整理（< 20ms），无需用户手动点击。
+        if (
+          lastAutoProfileSyncAt === 0 &&
+          typeof service.synthesizeFromKnowledge === "function" &&
+          !status &&
+          !scope &&
+          !process.env.NODE_TEST_CONTEXT
+        ) {
+          await runProfileSynthesis("programmatic", "auto").catch(() => undefined);
+        }
         const entries = await service.listEntries(ctx, {
           ...(status ? { status } : {}),
           ...(scope ? { scope } : {}),
         });
-        sendJson(res, 200, { entries });
+        sendJson(res, 200, {
+          entries,
+          auto_synced_at: lastAutoProfileSyncAt > 0 ? new Date(lastAutoProfileSyncAt).toISOString() : null,
+        });
       } catch {
         sendFailure(res, 400, "PROFILE_READ_FAILED");
       }
@@ -3390,7 +3700,11 @@ export async function createSavaletServer(
         .map((scope) => scope.trim())
         .filter((scope) => scope.length > 0);
       const scopeFilter = requested.length > 0 ? requested : allowed;
-      if (scopeFilter.some((scope) => !allowed.includes(scope))) {
+      if (
+        scopeFilter.some(
+          (scope) => scope !== "global" && !DOMAIN_SCOPE_RE.test(scope) && !allowed.includes(scope),
+        )
+      ) {
         sendFailure(res, 403, "SCOPE_FORBIDDEN");
         return;
       }
@@ -3434,225 +3748,9 @@ export async function createSavaletServer(
         }
       }
 
-      const ctx = ownerContext({}, "");
-      const privateWorkspaces = config.workspaces.filter(
-        (ws) =>
-          !ws.visibility.startsWith("blog-public") &&
-          ctx.viewer.visible_scopes.includes(ws.visibility),
-      );
-
-      const sources: Array<{
-        workspace_id: string;
-        workspace_name: string;
-        visibility: string;
-        file_count: number;
-        sample_files: Array<{
-          rel_path: string;
-          mime: string;
-          size_bytes?: number;
-          source_updated_at?: string;
-        }>;
-        excerpts: Array<{ rel_path: string; text: string }>;
-      }> = [];
-
-      const isReadableTextLike = (relPath: string, mime: string): boolean => {
-        if (mime.startsWith("text/") || mime.includes("json") || mime.includes("markdown") || mime.includes("xml")) {
-          return true;
-        }
-        return /\.(md|mdx|txt|py|ts|tsx|js|jsx|rs|m|tex|bib|json|ya?ml|toml|sql|r|cpp|c|h|hpp|java|go|sh|ps1|css|html|ipynb)$/i.test(
-          relPath,
-        );
-      };
-
-      const isManifestOrOverview = (relPath: string): boolean =>
-        /(^|\/)(readme\.md|package\.json|cargo\.toml|pyproject\.toml|requirements\.txt|tsconfig\.json|agents\.md)$/i.test(
-          relPath,
-        );
-
-      let totalScannedFiles = 0;
-
-      for (const ws of privateWorkspaces.slice(0, 12)) {
-        try {
-          // 分页读取该私有工作区全量编目（上限 1000 份），修复先前误读 catalogRes.items 导致的静默失败。
-          const allFiles: Array<{
-            doc_id: string;
-            rel_path: string;
-            mime: string;
-            size_bytes: number;
-            source_updated_at: string | null;
-            index_state: string;
-          }> = [];
-          let reportedTotal = 0;
-          const pageLimit = 200;
-          for (let offset = 0; offset < 1000; offset += pageLimit) {
-            const catalogRes = await options.ipc.listCatalog({
-              visible_scopes: ctx.viewer.visible_scopes,
-              workspace_id: ws.id,
-              limit: pageLimit,
-              offset,
-            });
-            const pageFiles = Array.isArray(catalogRes.files) ? catalogRes.files : [];
-            if (offset === 0) reportedTotal = catalogRes.total || pageFiles.length;
-            allFiles.push(...pageFiles);
-            if (pageFiles.length < pageLimit || allFiles.length >= reportedTotal) break;
-          }
-
-          const indexedItems = allFiles.filter((f) => f.index_state === "indexed");
-          const usable = indexedItems.length > 0 ? indexedItems : allFiles;
-          if (usable.length === 0) continue;
-          totalScannedFiles += usable.length;
-
-          // 智能挑选最多 6 份高信息密度代表文档读取开头切片（优先配置清单/README + 不同子目录的新近文本/源码）。
-          const textCandidates = usable.filter((f) => isReadableTextLike(f.rel_path, f.mime));
-          const pickedForExcerpt: typeof textCandidates = [];
-          const pickedIds = new Set<string>();
-          const seenDirs = new Set<string>();
-
-          for (const item of textCandidates) {
-            if (pickedForExcerpt.length >= 2) break;
-            if (isManifestOrOverview(item.rel_path)) {
-              pickedForExcerpt.push(item);
-              pickedIds.add(item.doc_id);
-            }
-          }
-          const byRecency = [...textCandidates].sort((a, b) =>
-            (b.source_updated_at ?? "").localeCompare(a.source_updated_at ?? ""),
-          );
-          for (const item of byRecency) {
-            if (pickedForExcerpt.length >= 6) break;
-            if (pickedIds.has(item.doc_id)) continue;
-            const slash = item.rel_path.replace(/\\/g, "/").lastIndexOf("/");
-            const dir = slash > 0 ? item.rel_path.slice(0, slash) : ".";
-            if (seenDirs.has(dir) && pickedForExcerpt.length >= 3) continue;
-            seenDirs.add(dir);
-            pickedForExcerpt.push(item);
-            pickedIds.add(item.doc_id);
-          }
-
-          const excerpts: Array<{ rel_path: string; text: string }> = [];
-          for (const sample of pickedForExcerpt) {
-            try {
-              const slice = await options.ipc.readSlice({
-                visible_scopes: ctx.viewer.visible_scopes,
-                doc_id: sample.doc_id,
-                start_line: 1,
-                end_line: 40,
-              });
-              if (slice.text.trim().length > 0) {
-                excerpts.push({ rel_path: sample.rel_path, text: slice.text.slice(0, 700) });
-              }
-            } catch {
-              // 单文档切片失败不阻断其余目录归纳。
-            }
-          }
-
-          sources.push({
-            workspace_id: ws.id,
-            workspace_name: ws.name,
-            visibility: ws.visibility,
-            file_count: Math.max(reportedTotal, usable.length),
-            sample_files: usable.map((f) => ({
-              rel_path: f.rel_path,
-              mime: f.mime,
-              size_bytes: f.size_bytes,
-              ...(f.source_updated_at ? { source_updated_at: f.source_updated_at } : {}),
-            })),
-            excerpts,
-          });
-        } catch {
-          // 单个工作区编目读取失败时继续处理其余工作区。
-        }
-      }
-
-      // 同步读取主人近期持久化会话（含用户提问与 Savalet 回复正文 + 引用指针），仅限本地主人私有域。
-      const conversations: Array<{
-        session_id: string;
-        title: string;
-        partition_id?: string | null;
-        updated_at?: string;
-        turns: Array<{
-          role: "user" | "assistant";
-          text: string;
-          created_at?: string;
-          evidence_refs?: string[];
-          route?: string;
-        }>;
-      }> = [];
       try {
-        const recentSummaries = sessionStore.listSessions().slice(0, 30);
-        for (const item of recentSummaries) {
-          const loaded = sessionStore.getSession(item.session_id);
-          if (!loaded || loaded.session.messages.length === 0) continue;
-          conversations.push({
-            session_id: loaded.session.session_id,
-            title: loaded.session.title,
-            partition_id: loaded.session.partition_id,
-            updated_at: loaded.session.updated_at,
-            turns: loaded.session.messages.slice(-24).map((msg) => ({
-              role: msg.role,
-              text: msg.text.slice(0, 1200),
-              created_at: msg.created_at,
-              ...(msg.evidence_refs && msg.evidence_refs.length > 0
-                ? { evidence_refs: msg.evidence_refs }
-                : {}),
-              ...(msg.route ? { route: msg.route } : {}),
-            })),
-          });
-        }
-      } catch {
-        // 会话读取失败不阻断知识库归纳。
-      }
-
-      if (sources.length === 0 && conversations.length === 0) {
-        sendJson(res, 200, {
-          created: [],
-          entries: await service.listEntries(ctx),
-          scanned_workspaces: 0,
-          scanned_files: 0,
-          scanned_sessions: 0,
-          mode: synthMode,
-        });
-        return;
-      }
-
-      activeAudit.record(
-        ctx,
-        "profile.user.write",
-        {
-          action: "synthesize_knowledge",
-          mode: synthMode,
-          workspaces: sources.length,
-          files: totalScannedFiles,
-          sessions: conversations.length,
-        },
-        decisionOf(true, "ALLOWED"),
-      );
-      try {
-        const created = await service.synthesizeFromKnowledge(ctx, sources, {
-          conversations,
-          mode: synthMode,
-        });
-        const entries = await service.listEntries(ctx);
-        emitLog(
-          "info",
-          "profile_synthesized_from_knowledge",
-          `已通过${synthMode === "hybrid" ? "程序化+AI 润色" : "纯程序化（0 模型调用）"}扫描 ${sources.length} 个私有工作区（${totalScannedFiles} 份文档）与 ${conversations.length} 段历史对话，归纳 ${created.length} 条画像草稿`,
-          {
-            workspaces: sources.length,
-            files: totalScannedFiles,
-            sessions: conversations.length,
-            created: created.length,
-            mode: synthMode,
-          },
-        );
-        sendJson(res, 200, {
-          created,
-          entries,
-          scanned_workspaces: sources.length,
-          scanned_files: totalScannedFiles,
-          scanned_sessions: conversations.length,
-          mode: synthMode,
-        });
+        const result = await runProfileSynthesis(synthMode, "manual");
+        sendJson(res, 200, result);
       } catch (err) {
         emitLog(
           "warn",
@@ -4618,6 +4716,11 @@ export async function createSavaletServer(
       return address;
     },
     async close(): Promise<void> {
+      serverClosed = true;
+      if (profileSyncTimer) {
+        clearTimeout(profileSyncTimer);
+        profileSyncTimer = null;
+      }
       knowledgeAtlas.dispose();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {

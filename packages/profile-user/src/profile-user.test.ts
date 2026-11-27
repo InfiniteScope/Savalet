@@ -638,8 +638,24 @@ test("programmatic synthesis analyzes knowledge base + conversation history with
       assert.ok(keys.has("tech_stack"), "应识别 Python/TypeScript/LaTeX 技术栈");
       assert.ok(keys.has("knowledge_workflow"), "应归纳知识沉淀与文档习惯");
       assert.ok(keys.has("dialogue_focus"), "应结合历史问答与回复引用归纳高频主题");
-      assert.ok(keys.has("communication_style"), "应从对话反馈归纳表达风格");
-      assert.ok(keys.has("hard_constraints"), "应从对话纠偏归纳工程/性能/审美约束");
+      assert.ok(
+        keys.has("communication_style") || keys.has("domain_communication_style"),
+        "应从对话反馈归纳表达风格",
+      );
+      assert.ok(
+        keys.has("engineering_constraints") ||
+          keys.has("visual_design_taste") ||
+          keys.has("hard_constraints"),
+        "应从对话纠偏归纳工程/性能/审美约束并智能分域",
+      );
+      assert.ok(
+        created.some((e) => e.scope === "domain:open_source"),
+        "工程/代码栈与低 LLM 约束应自动划分到开源工程领域",
+      );
+      assert.ok(
+        created.some((e) => e.scope === "domain:design_ui"),
+        "界面审美偏好应自动划分到界面设计领域",
+      );
 
       // 公开博客内容（Rust）不得混入私有知识库归纳结果
       assert.ok(!created.some((e) => /Rust/i.test(e.value)), "公开博客不应参与私有画像归纳");
@@ -695,5 +711,77 @@ test("extractImplicitDrafts skips LLM calls on factual queries and emits canonic
     assert.ok(drafts.every((d) => !/_[0-9a-f]{8}$/.test(d.key)), "离线提炼应产出规范键名而非随机哈希");
     assert.ok(drafts.some((d) => d.key === "response_structure"));
     assert.ok(drafts.some((d) => d.key === "engineering_constraints"));
+  });
+});
+
+test("follow-up style adjustments after CP-SAT classify into math_modeling domain and export cleanly by scenario", async () => {
+  await withService(async (service) => {
+    // 即使主人当前正在看公开博客（ws_blog_public），追问调整回答风格也绝不能因 SCOPE_FORBIDDEN 静默丢失！
+    const followUpCtx: RequestContext = {
+      ...ownerCtx("ws_blog_public"),
+      session_window: {
+        recent_turns: 1,
+        recent_messages: [
+          { role: "user", content: "帮我上网查一下cpsat是什么优化方法" },
+          {
+            role: "assistant",
+            content: "CP-SAT 是 Google OR-Tools 中的约束规划求解器，基于 SAT 与延迟子句生成。",
+          },
+        ],
+      },
+    };
+    const mathDrafts = await service.extractImplicitDrafts(
+      followUpCtx,
+      "讲得太学术了，通俗一点，别上来就列公式，先讲思路。",
+    );
+    assert.ok(mathDrafts.length >= 1, "追问调整回答方式必须被即时捕获为草稿");
+    assert.equal(mathDrafts[0]?.scope, "domain:math_modeling");
+    assert.equal(mathDrafts[0]?.status, "draft");
+
+    // 另写入一条开源项目偏好与一条闲聊偏好，验证场景间完全隔离不混为一谈
+    await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "domain:open_source",
+      category: "coding_style",
+      key: "tech_stack",
+      value: "开源项目优先使用 TypeScript 与 Rust，并保持清晰模块化。",
+      origin: "explicit",
+      source_session_id: "manual_webui",
+      excerpt: "开源项目偏好",
+    });
+    await service.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "domain:casual_chat",
+      category: "communication",
+      key: "chat_tone",
+      value: "日常闲聊时语气轻松自然，像朋友一样交流。",
+      origin: "explicit",
+      source_session_id: "manual_webui",
+      excerpt: "闲聊偏好",
+    });
+    await service.reviewDraft(ownerCtx(), mathDrafts[0]!.entry_id, "active");
+
+    // 按「数学建模与科研分析」场景导出：开场白自然，且绝不混入开源项目或闲聊偏好
+    const mathExport = await service.exportProfile(ownerCtx(), {
+      scope_filter: ["global", "domain:math_modeling"],
+    });
+    assert.match(
+      mathExport.markdown_snippet,
+      /^先介绍下我的 AI 助手整理出来的我在「数学建模与科研分析」方面的偏好/,
+    );
+    assert.match(mathExport.markdown_snippet, /通俗|思路/);
+    assert.doesNotMatch(mathExport.markdown_snippet, /像朋友一样交流/);
+    assert.doesNotMatch(mathExport.markdown_snippet, /Rust/);
+
+    // 按「开源项目与代码工程」场景导出：只含开源 + 全局，不混入闲聊或数学建模
+    const ossExport = await service.exportProfile(ownerCtx(), {
+      scope_filter: ["global", "domain:open_source"],
+    });
+    assert.match(
+      ossExport.markdown_snippet,
+      /^先介绍下我的 AI 助手整理出来的我在「开源项目与代码工程」方面的偏好/,
+    );
+    assert.match(ossExport.markdown_snippet, /TypeScript/);
+    assert.doesNotMatch(ossExport.markdown_snippet, /像朋友一样交流/);
   });
 });

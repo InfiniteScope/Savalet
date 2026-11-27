@@ -387,8 +387,9 @@ export interface ProfileSectionProps {
   onSynthesizeFromKnowledge?: (mode?: "programmatic" | "hybrid") => void;
   onReview: (entryId: string, action: "confirm" | "reject") => void;
   onBatchReview?: (entryIds: string[], action: "confirm" | "reject") => void;
-  onCopyAgentBrief?: () => Promise<boolean>;
+  onCopyAgentBrief?: (overrideScope?: string) => Promise<boolean>;
   onDeleteEntry?: (entryId: string) => void;
+  onCleanupLegacyEntries?: (entryIds: string[]) => void;
   reviewingId: string | null;
   onAddEntry: (input: ManualProfileInput) => Promise<void>;
   exportScope: string;
@@ -406,6 +407,71 @@ const STATUS_LABEL: Record<ProfileEntry["status"], string> = {
   draft: "待审核",
   rejected: "已驳回",
 };
+
+interface ScenarioTabSpec {
+  scope: string;
+  label: string;
+  shortLabel: string;
+  desc: string;
+}
+
+const SCENARIO_DOMAINS: readonly ScenarioTabSpec[] = [
+  { scope: "global", label: "全局通用", shortLabel: "全局通用", desc: "跨所有场景默认生效的基础偏好" },
+  {
+    scope: "domain:open_source",
+    label: "开源项目与代码工程",
+    shortLabel: "开源与工程",
+    desc: "代码仓库、工程栈、架构与性能习惯",
+  },
+  {
+    scope: "domain:math_modeling",
+    label: "数学建模与科研分析",
+    shortLabel: "数学建模与科研",
+    desc: "优化求解、统计建模、论文与公式偏好",
+  },
+  {
+    scope: "domain:ai_agent",
+    label: "AI 与知识工程",
+    shortLabel: "AI 与 Agent",
+    desc: "大模型、RAG、MCP 与上下文治理",
+  },
+  {
+    scope: "domain:design_ui",
+    label: "界面与视觉设计",
+    shortLabel: "界面与设计",
+    desc: "排版层级、交互动效与克制审美",
+  },
+  {
+    scope: "domain:writing",
+    label: "写作与内容沉淀",
+    shortLabel: "写作与笔记",
+    desc: "博客专栏、技术写作与文档排版",
+  },
+  {
+    scope: "domain:casual_chat",
+    label: "日常对话与闲聊",
+    shortLabel: "日常闲聊",
+    desc: "轻松互动、通俗解释与语气节奏",
+  },
+];
+
+const SCENARIO_LABEL_MAP = new Map<string, ScenarioTabSpec>(
+  SCENARIO_DOMAINS.map((item) => [item.scope, item]),
+);
+
+function scenarioLabelFor(scope: string): string {
+  const hit = SCENARIO_LABEL_MAP.get(scope);
+  if (hit) return hit.label;
+  if (scope.startsWith("domain:")) return scope.slice(7).replace(/[_-]+/g, " ");
+  if (scope.startsWith("ws:")) return `工作区 ${scope.slice(3)}`;
+  return scope;
+}
+
+function scenarioShortLabelFor(scope: string): string {
+  const hit = SCENARIO_LABEL_MAP.get(scope);
+  if (hit) return hit.shortLabel;
+  return scenarioLabelFor(scope);
+}
 
 const CATEGORY_OPTIONS: { value: string; label: string }[] = [
   { value: "interest", label: "关注领域" },
@@ -429,6 +495,8 @@ const PROFILE_KEY_TITLES: Record<string, string> = {
   recent_focus: "近期活跃重心",
   dialogue_focus: "近期对话高频主题",
   tech_stack: "主力编程语言与工具栈",
+  modeling_tooling: "建模与科研工具栈",
+  ui_engineering: "前端与可视化技术栈",
   preferred_languages: "偏好编程语言",
   preferred_language: "偏好编程语言",
   coding_conventions: "编码规范与工程风格",
@@ -437,6 +505,9 @@ const PROFILE_KEY_TITLES: Record<string, string> = {
   document_formats: "常用资料载体",
   collaboration_pattern: "与 AI 协作方式",
   communication_style: "沟通与表达风格",
+  domain_communication_style: "本场景回答与讲解偏好",
+  explanation_style: "概念讲解与推导偏好",
+  chat_tone: "日常互动口吻",
   response_structure: "回答结构偏好",
   answer_structure: "回答结构偏好",
   response_conciseness: "篇幅与信息密度",
@@ -448,9 +519,18 @@ const PROFILE_KEY_TITLES: Record<string, string> = {
   custom_constraints: "个性化约束",
 };
 
+function isLegacyNoiseProfileEntry(entry: ProfileEntry): boolean {
+  const isLegacyKey = /^(inferred|communication|coding_style|interest|workflow|constraint)_[0-9a-f]{6,16}$/i.test(
+    entry.key,
+  );
+  if (!isLegacyKey) return false;
+  const val = entry.value.trim();
+  return /[？?]$/.test(val) || /(有哪些|有什么|是什么|怎么|如何|举例说明|请举例)/.test(val);
+}
+
 function profileEntryTitle(category: string, key: string): string {
   if (PROFILE_KEY_TITLES[key]) return PROFILE_KEY_TITLES[key];
-  if (/^(communication|coding_style|interest|workflow|constraint)_[0-9a-f]{8}$/.test(key)) {
+  if (/^(inferred|communication|coding_style|interest|workflow|constraint)_[0-9a-f]{6,16}$/i.test(key)) {
     return `${CATEGORY_LABEL_MAP[category] ?? "个人偏好"}要点`;
   }
   return key;
@@ -483,6 +563,7 @@ export function ProfileSection({
   onBatchReview,
   onCopyAgentBrief,
   onDeleteEntry,
+  onCleanupLegacyEntries,
   reviewingId,
   onAddEntry,
   exportScope,
@@ -496,6 +577,7 @@ export function ProfileSection({
 }: ProfileSectionProps) {
   const [copied, setCopied] = useState(false);
   const [briefCopied, setBriefCopied] = useState(false);
+  const [activeDomain, setActiveDomain] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "draft" | "rejected">("all");
   const [formOpen, setFormOpen] = useState(false);
   const [scope, setScope] = useState("global");
@@ -537,19 +619,35 @@ export function ProfileSection({
     }
   };
 
+  const handleSelectDomainTab = (domainScope: string): void => {
+    setActiveDomain(domainScope);
+    if (domainScope === "all") {
+      onExportScopeChange("");
+    } else {
+      onExportScopeChange(domainScope);
+      setScope(domainScope);
+    }
+  };
+
   const triggerQuickCopyBrief = async (): Promise<void> => {
     if (!onCopyAgentBrief) return;
-    const ok = await onCopyAgentBrief();
+    const targetScope = activeDomain === "all" ? exportScope : activeDomain;
+    const ok = await onCopyAgentBrief(targetScope);
     if (ok) {
       setBriefCopied(true);
       window.setTimeout(() => setBriefCopied(false), 2000);
     }
   };
 
-  const seenScopes = new Set<string>(["global"]);
-  const scopeOptions: Array<{ value: string; label: string }> = [
-    { value: "global", label: "global · 跨分区通用" },
-  ];
+  const seenScopes = new Set<string>();
+  const scopeOptions: Array<{ value: string; label: string }> = [];
+  for (const domain of SCENARIO_DOMAINS) {
+    seenScopes.add(domain.scope);
+    scopeOptions.push({
+      value: domain.scope,
+      label: `${domain.label}（${domain.scope}）`,
+    });
+  }
   for (const workspace of workspaces) {
     const vis = workspace.visibility;
     if (!vis || vis.startsWith("blog-public") || workspace.id.startsWith("ws_blog")) continue;
@@ -557,7 +655,7 @@ export function ProfileSection({
     seenScopes.add(vis);
     scopeOptions.push({
       value: vis,
-      label: `${vis} · ${workspace.name}`,
+      label: `工作区 · ${workspace.name}（${vis}）`,
     });
   }
 
@@ -589,20 +687,69 @@ export function ProfileSection({
     }
   };
 
-  const draftIds = entries.filter((entry) => entry.status === "draft").map((entry) => entry.entry_id);
+  // 按场景统计条目数
+  const domainCounts = new Map<string, number>();
+  for (const entry of entries) {
+    if (entry.status === "rejected") continue;
+    domainCounts.set(entry.scope, (domainCounts.get(entry.scope) ?? 0) + 1);
+  }
+
+  // 根据选中的场景 tab 过滤条目：选中具体细分场景时，优先展示本场景专属条目，同时保留相关条目可见
+  const domainFilteredEntries =
+    activeDomain === "all"
+      ? entries
+      : activeDomain === "global"
+        ? entries.filter((entry) => entry.scope === "global")
+        : entries.filter((entry) => entry.scope === activeDomain || entry.scope === "global");
+
+  const draftIds = domainFilteredEntries
+    .filter((entry) => entry.status === "draft")
+    .map((entry) => entry.entry_id);
+  const allDraftIds = entries
+    .filter((entry) => entry.status === "draft")
+    .map((entry) => entry.entry_id);
+  const legacyNoiseIds = entries
+    .filter((entry) => isLegacyNoiseProfileEntry(entry))
+    .map((entry) => entry.entry_id);
+
   const counts = {
-    all: entries.length,
+    all: domainFilteredEntries.length,
     draft: draftIds.length,
-    active: entries.filter((entry) => entry.status === "active").length,
-    rejected: entries.filter((entry) => entry.status === "rejected").length,
+    active: domainFilteredEntries.filter((entry) => entry.status === "active").length,
+    rejected: domainFilteredEntries.filter((entry) => entry.status === "rejected").length,
   };
-  const visibleEntries =
-    statusFilter === "all" ? entries : entries.filter((entry) => entry.status === statusFilter);
+
+  const visibleEntries = (
+    statusFilter === "all"
+      ? domainFilteredEntries
+      : domainFilteredEntries.filter((entry) => entry.status === statusFilter)
+  ).sort((a, b) => {
+    // 待审核草稿排最前面方便一眼审阅；同一状态下当前场景专属条目优先于 global
+    const statusOrder = (s: ProfileEntry["status"]) => (s === "draft" ? 0 : s === "active" ? 1 : 2);
+    const diffStatus = statusOrder(a.status) - statusOrder(b.status);
+    if (diffStatus !== 0) return diffStatus;
+    if (activeDomain !== "all" && activeDomain !== "global") {
+      const aMatch = a.scope === activeDomain ? 0 : 1;
+      const bMatch = b.scope === activeDomain ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+    }
+    return (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
+  });
+
+  const activeCopyLabel =
+    activeDomain === "all"
+      ? "一键复制 Agent 画像"
+      : `一键复制「${scenarioShortLabelFor(activeDomain)}」画像`;
 
   return (
     <section className="panel-section">
       <div className="panel-head">
-        <h3 className="panel-title">局部用户画像</h3>
+        <div className="profile-title-group">
+          <h3 className="panel-title">局部用户画像</h3>
+          <span className="profile-auto-pill" title="每次对话与目录扫描后自动以纯程序化方式增量整理（0 模型调用）">
+            自动整理 · 0 模型调用
+          </span>
+        </div>
         <div className="profile-head-actions">
           {onCopyAgentBrief ? (
             <button
@@ -610,10 +757,10 @@ export function ProfileSection({
               className="primary-btn profile-copy-brief-btn"
               onClick={() => void triggerQuickCopyBrief()}
               disabled={!canManage || exporting || loading}
-              title="一次复制结构化自然语言画像简报，直接粘贴到任意外部 AI Agent"
+              title="复制当前选中场景的自然语言画像简报，直接粘贴给任意外部 AI Agent"
             >
               {briefCopied ? <CheckIcon width={14} height={14} /> : <CopyIcon width={14} height={14} />}
-              <span>{briefCopied ? "已复制给外部 Agent" : "一键复制 Agent 画像"}</span>
+              <span>{briefCopied ? "已复制，可直接粘贴" : activeCopyLabel}</span>
             </button>
           ) : null}
           {onSynthesizeFromKnowledge ? (
@@ -622,9 +769,9 @@ export function ProfileSection({
               className="ghost-btn"
               onClick={() => onSynthesizeFromKnowledge("programmatic")}
               disabled={!canManage || synthesizing || loading}
-              title="纯程序化扫描全部私有目录内容、技术栈与历史问答（含 Savalet 回复），0 模型调用，秒级生成草稿"
+              title="立即重新扫描全量私有目录与近期历史问答，按场景自动划分并更新画像草稿"
             >
-              {synthesizing ? "正在分析目录与对话…" : "从知识库归纳画像"}
+              {synthesizing ? "正在整理目录与对话…" : "从知识库归纳画像"}
             </button>
           ) : null}
           {onSynthesizeFromKnowledge ? (
@@ -633,24 +780,82 @@ export function ProfileSection({
               className="ghost-btn"
               onClick={() => onSynthesizeFromKnowledge("hybrid")}
               disabled={!canManage || synthesizing || loading}
-              title="在程序化归纳基础上额外调用一次轻量模型补充细微偏好"
+              title="在程序化分析基础上额外调用一次轻量模型补充更细微偏好"
             >
-              AI 补充润色
+              AI 润色
             </button>
           ) : null}
           <button type="button" className="ghost-btn" onClick={onRefresh} disabled={!canManage || loading}>
             <RefreshIcon />
-            {loading ? "读取中…" : "刷新"}
+            {loading ? "同步中…" : "刷新"}
           </button>
         </div>
       </div>
+
       <p className="panel-hint">
-        默认通过纯程序化分析（0 模型调用）综合本地私有目录内容、技术栈分布与历史问答细节自动生成画像草稿；确认生效后可一键复制自然语言简报给任意外部 Agent。公开访客永远不可见。
+        Savalet 会在你对话调整回答风格或扫描目录后自动整理偏好，并按「全局通用」「开源与工程」「数学建模与科研」「日常闲聊」等场景清晰分域，方便你和外部 Agent 按场景按需调用。
       </p>
+
       {!canManage ? (
         <p className="muted-small">需要主人身份才能查看、审核或导出画像。</p>
       ) : (
         <>
+          {/* 场景分域切换栏：一眼看清全局与各细分领域的偏好分布 */}
+          <div className="profile-domain-strip" role="tablist" aria-label="按场景领域切换画像">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeDomain === "all"}
+              className={activeDomain === "all" ? "profile-domain-tab active" : "profile-domain-tab"}
+              onClick={() => handleSelectDomainTab("all")}
+            >
+              <span>全部场景</span>
+              <span className="profile-domain-count">
+                {entries.filter((e) => e.status !== "rejected").length}
+              </span>
+            </button>
+            {SCENARIO_DOMAINS.map((domain) => {
+              const count = domainCounts.get(domain.scope) ?? 0;
+              const isSelected = activeDomain === domain.scope;
+              return (
+                <button
+                  key={domain.scope}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={
+                    isSelected
+                      ? "profile-domain-tab active"
+                      : count > 0
+                        ? "profile-domain-tab has-items"
+                        : "profile-domain-tab"
+                  }
+                  title={domain.desc}
+                  onClick={() => handleSelectDomainTab(domain.scope)}
+                >
+                  <span>{domain.shortLabel}</span>
+                  <span className="profile-domain-count">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {legacyNoiseIds.length > 0 && onCleanupLegacyEntries ? (
+            <div className="profile-cleanup-banner">
+              <span>
+                检测到 {legacyNoiseIds.length} 条早期版本误存的原始提问记录（非真实偏好），建议清理以免干扰外部 Agent 理解。
+              </span>
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={reviewingId !== null}
+                onClick={() => onCleanupLegacyEntries(legacyNoiseIds)}
+              >
+                一键清理旧版杂项（{legacyNoiseIds.length}）
+              </button>
+            </div>
+          ) : null}
+
           <div className="profile-toolbar">
             <div className="profile-filter-pills" role="tablist" aria-label="按画像状态筛选">
               <button
@@ -690,15 +895,15 @@ export function ProfileSection({
                 已驳回 {counts.rejected}
               </button>
             </div>
-            {counts.draft > 0 && onBatchReview ? (
+            {allDraftIds.length > 0 && onBatchReview ? (
               <div className="profile-batch-actions">
                 <button
                   type="button"
                   className="primary-btn profile-batch-btn"
                   disabled={reviewingId !== null}
-                  onClick={() => onBatchReview(draftIds, "confirm")}
+                  onClick={() => onBatchReview(draftIds.length > 0 ? draftIds : allDraftIds, "confirm")}
                 >
-                  全部确认生效（{counts.draft}）
+                  全部确认生效（{draftIds.length > 0 ? draftIds.length : allDraftIds.length}）
                 </button>
               </div>
             ) : null}
@@ -717,7 +922,7 @@ export function ProfileSection({
             {formOpen ? (
               <div className="profile-manual-form">
                 <label className="field-label" htmlFor="profile-scope">
-                  作用域
+                  生效场景 / 作用域
                 </label>
                 <select
                   id="profile-scope"
@@ -767,7 +972,7 @@ export function ProfileSection({
                   rows={3}
                   maxLength={800}
                   value={value}
-                  placeholder="例如：代码示例优先使用 TypeScript，并保持函数式风格。"
+                  placeholder="例如：在开源项目里代码示例优先使用 TypeScript，并保持清晰模块化。"
                   onChange={(event) => setValue(event.target.value)}
                 />
                 <div className="scan-row">
@@ -790,19 +995,20 @@ export function ProfileSection({
             ) : null}
           </div>
 
-          <div>
+          <div className="profile-list-grid">
             {visibleEntries.length === 0 ? (
               <p className="muted-small" role="status">
                 {loading
-                  ? "正在读取画像…"
+                  ? "正在读取并同步画像…"
                   : entries.length === 0
-                    ? "暂无画像条目。点击上方「从知识库归纳画像」即可基于目录与历史对话一键生成。"
-                    : "当前筛选条件下暂无条目。"}
+                    ? "暂无画像条目。随着对话与目录扫描进行，Savalet 会自动为你整理偏好；也可点击「从知识库归纳画像」立即生成。"
+                    : `当前「${activeDomain === "all" ? "全部场景" : scenarioLabelFor(activeDomain)}」筛选下暂无条目。`}
               </p>
             ) : (
               visibleEntries.map((entry) => {
                 const title = profileEntryTitle(entry.category, entry.key);
                 const categoryLabel = CATEGORY_LABEL_MAP[entry.category] ?? entry.category;
+                const domainLabel = scenarioLabelFor(entry.scope);
                 const sourceLabel = sourceBadgeLabel(entry);
                 const sid = entry.evidence?.source_session_id ?? "";
                 const excerptPrefix =
@@ -810,17 +1016,25 @@ export function ProfileSection({
                     ? "目录与知识库分析依据："
                     : sid === "conversation_synthesis"
                       ? "历史对话综合分析依据："
-                      : `来源会话 ${sid || "-"}：`;
+                      : `来源对话：`;
                 return (
-                  <article key={entry.entry_id} className="profile-card">
+                  <article
+                    key={entry.entry_id}
+                    className={entry.status === "draft" ? "profile-card is-draft" : "profile-card"}
+                  >
+                    {entry.status === "draft" ? (
+                      <div className="profile-draft-banner">
+                        这是 Savalet 智能获取的您关于「{domainLabel}」方面的偏好
+                      </div>
+                    ) : null}
                     <div className="profile-meta">
                       <span className={statusClass(entry.status)}>{STATUS_LABEL[entry.status]}</span>
+                      <span className="profile-domain-pill">{domainLabel}</span>
                       <span className="tag">{categoryLabel}</span>
-                      <span className="profile-entry-title" title={`${entry.category}/${entry.key}`}>
+                      <span className="profile-entry-title" title={`${entry.scope} · ${entry.category}/${entry.key}`}>
                         {title}
                       </span>
                       <span className="profile-source-badge">{sourceLabel}</span>
-                      {entry.scope !== "global" ? <span className="tag">{entry.scope}</span> : null}
                       {onDeleteEntry ? (
                         <button
                           type="button"
@@ -870,23 +1084,28 @@ export function ProfileSection({
           <div className="profile-export-card" ref={exportBarRef}>
             <div className="profile-export-head">
               <div>
-                <div className="profile-export-title">Agent 画像简报预览与导出</div>
+                <div className="profile-export-title">按场景预览与导出 Agent 画像</div>
                 <div className="profile-export-sub">
-                  自动按自然语言组织「速览 + 分类偏好 + 协作指引」，一次复制即可粘贴给 Claude / ChatGPT / Codex / Cursor 等任意外部 Agent。
+                  选择「全局通用」或任意细分场景（如开源工程、数学建模、日常闲聊），生成以「先介绍下我的 AI 助手整理出来的我在 XX 方面的偏好：」开头的自然语言简报，外部 Agent 也可通过 MCP 按场景直接调用。
                 </div>
               </div>
             </div>
 
             <div className="profile-export-controls">
               <label className="profile-export-scope-wrap" htmlFor="export-scope">
-                <span className="field-label">导出作用域</span>
+                <span className="field-label">导出场景 / 作用域</span>
                 <select
                   id="export-scope"
                   className="select-input"
                   value={exportScope}
-                  onChange={(event) => onExportScopeChange(event.target.value)}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    onExportScopeChange(next);
+                    if (next === "") setActiveDomain("all");
+                    else if (SCENARIO_LABEL_MAP.has(next)) setActiveDomain(next);
+                  }}
                 >
-                  <option value="">全部私有允许范围</option>
+                  <option value="">全部场景与私有范围</option>
                   {scopeOptions.map((option) => (
                     <option key={option.value} value={option.value}>
                       {option.label}
@@ -914,7 +1133,7 @@ export function ProfileSection({
                   onClick={() => void triggerQuickCopyBrief()}
                 >
                   {briefCopied ? <CheckIcon width={14} height={14} /> : <CopyIcon width={14} height={14} />}
-                  <span>{briefCopied ? "已复制 Markdown" : "复制 Agent 画像"}</span>
+                  <span>{briefCopied ? "已复制 Markdown" : "复制当前场景画像"}</span>
                 </button>
               ) : null}
 
@@ -942,7 +1161,7 @@ export function ProfileSection({
                       }}
                     >
                       <span className="profile-format-title">预览 Markdown</span>
-                      <span className="profile-format-desc">自然语言 Agent 简报（含速览与协作指引）</span>
+                      <span className="profile-format-desc">自然语言 Agent 简报（含场景开场白与协作指引）</span>
                     </button>
                     <button
                       type="button"
@@ -954,7 +1173,7 @@ export function ProfileSection({
                       }}
                     >
                       <span className="profile-format-title">预览 JSON</span>
-                      <span className="profile-format-desc">含完整结构、置信度与来源元数据</span>
+                      <span className="profile-format-desc">含完整结构、场景作用域与来源元数据</span>
                     </button>
                   </div>
                 ) : null}
@@ -984,7 +1203,7 @@ export function ProfileSection({
                       }}
                     >
                       <span className="profile-format-title">导出为 Markdown（.md）</span>
-                      <span className="profile-format-desc">下载 .md 简报文件，便于分享或粘贴到其他工具</span>
+                      <span className="profile-format-desc">下载 .md 简报文件，便于粘贴到其他工具</span>
                     </button>
                     <button
                       type="button"

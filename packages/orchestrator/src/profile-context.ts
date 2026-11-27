@@ -147,6 +147,36 @@ export async function saveExplicitUserPreference(
   return { ok: true, entry };
 }
 
+/** 根据当前提问与近期对话内容，零成本识别最贴合的细分场景领域作用域（供主人提示词按场景精准注入）。 */
+function inferActiveScenarioDomain(ctx: RequestContext): string | null {
+  const recentText = Array.isArray(ctx.session_window?.recent_messages)
+    ? ctx.session_window.recent_messages
+        .slice(-3)
+        .map((m) => (typeof m?.content === "string" ? m.content.slice(0, 200) : ""))
+        .join(" ")
+    : "";
+  const combined = `${ctx.message ?? ""} ${recentText}`;
+  if (/(数学建模|数模|cp-?sat|or-?tools|求解器|优化模型|统计建模|回归|聚类|层次分析|论文|latex|matlab|数据清洗)/i.test(combined)) {
+    return "domain:math_modeling";
+  }
+  if (/(界面|视觉|设计|审美|canvas|webui|svg|排版|动效|瑞士风格|组件|布局)/i.test(combined)) {
+    return "domain:design_ui";
+  }
+  if (/(开源|代码库|源码|工程|架构|typescript|rust|cargo|pnpm|docker|单元测试|报错|重构|接口)/i.test(combined)) {
+    return "domain:open_source";
+  }
+  if (/(大模型|智能体|agent|rag|mcp|知识库|知识图谱|用户画像|提示词|上下文压缩)/i.test(combined)) {
+    return "domain:ai_agent";
+  }
+  if (/(博客|写作|随笔|专栏|读书笔记|复盘|交接文档)/i.test(combined)) {
+    return "domain:writing";
+  }
+  if (/^(你好|您好|早上好|上午好|中午好|下午好|晚上好|嗨|哈喽|谢谢|在吗|随便聊聊)/.test((ctx.message ?? "").trim())) {
+    return "domain:casual_chat";
+  }
+  return null;
+}
+
 /**
  * 读取主人已确认的 user_profile 并格式化为提示词前缀。
  *
@@ -158,7 +188,12 @@ export async function loadUserProfilePrefix(
   warnings: string[],
 ): Promise<string[]> {
   if (ctx?.viewer?.role !== "owner" || !deps.userProfile) return [];
-  const scopeFilter = resolveUserProfileScopeFilter(ctx);
+  const baseFilter = resolveUserProfileScopeFilter(ctx);
+  const scenarioDomain = inferActiveScenarioDomain(ctx);
+  const scopeFilter =
+    scenarioDomain && !baseFilter.includes(scenarioDomain)
+      ? [...baseFilter, scenarioDomain]
+      : baseFilter;
   try {
     const exported = await traceStep(
       deps,

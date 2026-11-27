@@ -268,6 +268,7 @@ async function loadProfileMarkdown(
   options: ContextBriefOptions,
   ctx: RequestContext,
   scopes: readonly string[],
+  requestedDomain?: string,
 ): Promise<string | undefined> {
   if (!options.profile_user) return undefined;
   if (ctx.viewer.role !== "owner") return undefined;
@@ -278,9 +279,22 @@ async function loadProfileMarkdown(
   const decision = policyFor(options, ctx, "profile.user.read");
   if (!decision.allowed) return undefined;
 
+  let scopeFilter = ownerScopes;
+  if (typeof requestedDomain === "string" && requestedDomain.trim().length > 0) {
+    const raw = requestedDomain.trim().toLowerCase();
+    if (raw === "global") {
+      scopeFilter = ["global"];
+    } else {
+      const domainScope = raw.startsWith("domain:") ? raw : `domain:${raw}`;
+      if (/^domain:[a-z0-9_-]{2,40}$/.test(domainScope)) {
+        scopeFilter = ["global", domainScope];
+      }
+    }
+  }
+
   try {
     const exported = await options.profile_user.exportProfile(ctx, {
-      scope_filter: ownerScopes,
+      scope_filter: scopeFilter,
       include_drafts: false,
     });
     if (exported.entries.length === 0) return undefined;
@@ -358,9 +372,13 @@ export async function buildContextBrief(
 
   let truncated = false;
 
-  // 1) 画像摘要：严格 active-only，且最多占预算 30%。
+  // 1) 画像摘要：严格 active-only，且最多占预算 30%；支持外部 Agent 按场景领域精准拉取。
+  const requestedDomain =
+    typeof (request as Record<string, unknown>).domain === "string"
+      ? String((request as Record<string, unknown>).domain)
+      : undefined;
   const profileSource = includeProfile
-    ? await loadProfileMarkdown(options, ctx, scopes)
+    ? await loadProfileMarkdown(options, ctx, scopes, requestedDomain)
     : undefined;
   const profileBudget = Math.min(MAX_PROFILE_CHARS, Math.floor(maxChars * 0.3));
   const profileClip = profileSource

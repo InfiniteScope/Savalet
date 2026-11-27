@@ -575,7 +575,14 @@ test("admin profile synthesize scans catalogRes.files and owner sessions program
   assert.ok(synthBody.created.length >= 4, `应归纳出目录与对话草稿，实际 ${synthBody.created.length}`);
   assert.ok(synthBody.created.some((e) => e.key === "primary_domains"));
   assert.ok(synthBody.created.some((e) => e.key === "tech_stack"));
-  assert.ok(synthBody.created.some((e) => e.key === "hard_constraints"));
+  assert.ok(
+    synthBody.created.some(
+      (e) =>
+        e.key === "engineering_constraints" ||
+        e.key === "visual_design_taste" ||
+        e.key === "hard_constraints",
+    ),
+  );
 
   // 批量确认所有新生成的草稿
   const batchRes = await postJson(
