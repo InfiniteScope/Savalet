@@ -106,6 +106,7 @@ function Inline({
               <button
                 key={key}
                 type="button"
+                data-evidence-id={token.evidenceId}
                 className={active ? "citation-chip citation-chip-active" : "citation-chip"}
                 title={`查看证据 ${token.evidenceId}`}
                 aria-label={`查看证据 ${token.evidenceId}`}

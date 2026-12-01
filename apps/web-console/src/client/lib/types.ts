@@ -523,15 +523,30 @@ export interface AgentTelemetryClientStat {
   tokens_saved: number;
 }
 
+export interface AgentTelemetryDailyPoint {
+  date: string;
+  label: string;
+  calls: number;
+  allowed: number;
+  denied: number;
+  draft: number;
+  tokens_saved: number;
+}
+
 export interface AgentTelemetrySummary {
   range: AgentTelemetryRange;
   total_calls: number;
   total_tokens_saved: number;
   avg_duration_ms: number;
+  p50_duration_ms?: number;
+  p95_duration_ms?: number;
+  allowed_count?: number;
   denied_count: number;
   draft_count: number;
+  error_count?: number;
   by_client: AgentTelemetryClientStat[];
   by_tool: Array<{ tool_name: string; calls: number }>;
+  daily_trend?: AgentTelemetryDailyPoint[];
   recent: AgentTelemetryEvent[];
 }
 

@@ -53,15 +53,30 @@ export interface AgentTelemetryToolStat {
   calls: number;
 }
 
+export interface AgentTelemetryDailyPoint {
+  date: string;
+  label: string;
+  calls: number;
+  allowed: number;
+  denied: number;
+  draft: number;
+  tokens_saved: number;
+}
+
 export interface AgentTelemetrySummary {
   range: AgentTelemetryRange;
   total_calls: number;
   total_tokens_saved: number;
   avg_duration_ms: number;
+  p50_duration_ms: number;
+  p95_duration_ms: number;
+  allowed_count: number;
   denied_count: number;
   draft_count: number;
+  error_count: number;
   by_client: AgentTelemetryClientStat[];
   by_tool: AgentTelemetryToolStat[];
+  daily_trend: AgentTelemetryDailyPoint[];
   recent: AgentTelemetryEvent[];
 }
 
@@ -79,6 +94,21 @@ export interface AgentTelemetryStoreOptions {
 
 const DEFAULT_MAX_EVENTS = 2000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const RECENT_LIMIT = 200;
+
+function localDayKey(ms: number): { date: string; label: string } {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return { date: `${y}-${m}-${day}`, label: `${m}/${day}` };
+}
+
+function percentile(sorted: number[], ratio: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * ratio) - 1));
+  return sorted[idx] ?? 0;
+}
 
 /** 把原始客户端标识（X-Savalet-Client / MCP clientInfo / User-Agent）归一化为可读名称。 */
 export function normalizeAgentClientName(raw?: string | null): string {
@@ -209,26 +239,56 @@ export function createAgentTelemetryStore(
 
     query(range: AgentTelemetryRange = "7d", nowMs?: number): AgentTelemetrySummary {
       const effectiveRange: AgentTelemetryRange = range === "30d" ? "30d" : "7d";
+      const days = effectiveRange === "30d" ? 30 : 7;
       const currentMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : now();
-      const cutoff = currentMs - (effectiveRange === "30d" ? 30 : 7) * DAY_MS;
+      const cutoff = currentMs - days * DAY_MS;
 
       const filtered = events.filter((ev) => {
         const ts = Date.parse(ev.timestamp);
         return Number.isNaN(ts) || ts >= cutoff;
       });
 
+      const anchor = new Date(currentMs);
+      const dailyTrend: AgentTelemetryDailyPoint[] = [];
+      const dailyMap = new Map<string, AgentTelemetryDailyPoint>();
+      for (let i = days - 1; i >= 0; i -= 1) {
+        const bucketDate = new Date(
+          anchor.getFullYear(),
+          anchor.getMonth(),
+          anchor.getDate() - i,
+        );
+        const { date, label } = localDayKey(bucketDate.getTime());
+        const point: AgentTelemetryDailyPoint = {
+          date,
+          label,
+          calls: 0,
+          allowed: 0,
+          denied: 0,
+          draft: 0,
+          tokens_saved: 0,
+        };
+        dailyTrend.push(point);
+        dailyMap.set(date, point);
+      }
+
       let totalTokensSaved = 0;
       let totalDuration = 0;
+      let allowedCount = 0;
       let deniedCount = 0;
       let draftCount = 0;
+      let errorCount = 0;
+      const durations: number[] = [];
       const clientMap = new Map<string, { calls: number; tokens_saved: number }>();
       const toolMap = new Map<string, number>();
 
       for (const ev of filtered) {
         totalTokensSaved += ev.estimated_tokens_saved;
         totalDuration += ev.duration_ms;
-        if (ev.status === "denied") deniedCount += 1;
-        if (ev.status === "draft") draftCount += 1;
+        durations.push(ev.duration_ms);
+        if (ev.status === "allowed") allowedCount += 1;
+        else if (ev.status === "denied") deniedCount += 1;
+        else if (ev.status === "draft") draftCount += 1;
+        else errorCount += 1;
 
         const c = clientMap.get(ev.client_name) ?? { calls: 0, tokens_saved: 0 };
         c.calls += 1;
@@ -236,8 +296,22 @@ export function createAgentTelemetryStore(
         clientMap.set(ev.client_name, c);
 
         toolMap.set(ev.tool_name, (toolMap.get(ev.tool_name) ?? 0) + 1);
+
+        const ts = Date.parse(ev.timestamp);
+        if (!Number.isNaN(ts)) {
+          const { date } = localDayKey(ts);
+          const dayBucket = dailyMap.get(date);
+          if (dayBucket) {
+            dayBucket.calls += 1;
+            dayBucket.tokens_saved += ev.estimated_tokens_saved;
+            if (ev.status === "allowed") dayBucket.allowed += 1;
+            else if (ev.status === "denied") dayBucket.denied += 1;
+            else if (ev.status === "draft") dayBucket.draft += 1;
+          }
+        }
       }
 
+      durations.sort((a, b) => a - b);
       const totalCalls = filtered.length;
       const byClient: AgentTelemetryClientStat[] = [...clientMap.entries()]
         .map(([client_name, stat]) => ({
@@ -252,17 +326,22 @@ export function createAgentTelemetryStore(
         .map(([tool_name, calls]) => ({ tool_name, calls }))
         .sort((a, b) => b.calls - a.calls || a.tool_name.localeCompare(b.tool_name));
 
-      const recent = filtered.slice(-50).reverse();
+      const recent = filtered.slice(-RECENT_LIMIT).reverse();
 
       return {
         range: effectiveRange,
         total_calls: totalCalls,
         total_tokens_saved: totalTokensSaved,
         avg_duration_ms: totalCalls > 0 ? Math.round(totalDuration / totalCalls) : 0,
+        p50_duration_ms: percentile(durations, 0.5),
+        p95_duration_ms: percentile(durations, 0.95),
+        allowed_count: allowedCount,
         denied_count: deniedCount,
         draft_count: draftCount,
+        error_count: errorCount,
         by_client: byClient,
         by_tool: byTool,
+        daily_trend: dailyTrend,
         recent,
       };
     },

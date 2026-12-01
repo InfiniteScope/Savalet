@@ -96,6 +96,7 @@ import type {
 } from "./lib/types.ts";
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
+import { CitationGuideOverlay } from "./components/CitationGuideOverlay.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection } from "./components/OwnerPanels.tsx";
@@ -115,6 +116,7 @@ import {
   AtlasIcon,
   EditIcon,
   FolderIcon,
+  GuideArrowIcon,
   LeftPanelIcon,
   MoonIcon,
   PanelIcon,
@@ -365,6 +367,7 @@ export function App() {
   const sessionsBootstrappedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const rightBodyRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const profileRefreshTimerRef = useRef<number | null>(null);
 
@@ -382,8 +385,9 @@ export function App() {
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
 
-  // ---------- 点击式证据定位（彻底取消悬停滚动） ----------
+  // ---------- 点击式证据定位（彻底取消悬停滚动）与手写风格辅助线 ----------
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
+  const [guideLinesEnabled, setGuideLinesEnabled] = useState(false);
 
   // ---------- 知识库分区/分组与画像 ----------
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
@@ -1652,12 +1656,37 @@ export function App() {
     return [...byId.values()];
   }, [messages]);
 
-  /** 仅点击 `[ev_xxx]` 才打开右侧证据栏并定位，悬停绝不触发滚动。 */
-  const handleCitationClick = useCallback((evidenceId: string) => {
-    setRightTab("evidence");
-    setRightOpen(true);
-    setSelectedEvidenceId(evidenceId);
+  /** 仅点击 `[ev_xxx]` 才打开右侧证据栏并定位；重复点击当前已选中证据则取消选中。 */
+  const handleCitationClick = useCallback(
+    (evidenceId: string) => {
+      if (selectedEvidenceId === evidenceId) {
+        setSelectedEvidenceId(null);
+        return;
+      }
+      setRightTab("evidence");
+      setRightOpen(true);
+      setSelectedEvidenceId(evidenceId);
+    },
+    [selectedEvidenceId],
+  );
+
+  /** 右侧证据卡选中/取消选中切换。 */
+  const handleEvidenceCardSelect = useCallback((evidenceId: string) => {
+    setSelectedEvidenceId((prev) => (prev === evidenceId ? null : evidenceId));
   }, []);
+
+  /** 切换原文引用标签到右侧证据原文的手写风格虚线辅助线。 */
+  const toggleGuideLines = useCallback(() => {
+    setGuideLinesEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        if (centerView !== "chat") setCenterView("chat");
+        setRightOpen(true);
+        setRightTab("evidence");
+      }
+      return next;
+    });
+  }, [centerView]);
 
   const draftProfileCount = useMemo(
     () => profileEntries.filter((e) => e.status === "draft").length,
@@ -1960,6 +1989,21 @@ export function App() {
               <SettingsIcon width={16} height={16} />
             </button>
           ) : null}
+
+          <button
+            type="button"
+            className={
+              guideLinesEnabled
+                ? "v2-icon-btn v2-guide-toggle active"
+                : "v2-icon-btn v2-guide-toggle"
+            }
+            onClick={toggleGuideLines}
+            title={guideLinesEnabled ? "关闭证据引用辅助线" : "开启证据引用辅助线"}
+            aria-label="切换证据引用辅助线"
+            aria-pressed={guideLinesEnabled}
+          >
+            <GuideArrowIcon width={17} height={17} />
+          </button>
 
           <button
             type="button"
@@ -2575,7 +2619,7 @@ export function App() {
             </div>
           </div>
 
-          <div className="v2-right-body">
+          <div className="v2-right-body" ref={rightBodyRef}>
             {ownerView && rightTab === "knowledge" ? (
               <KnowledgeOrgPanel
                 groups={knowledgeGroups}
@@ -2638,13 +2682,27 @@ export function App() {
                 <EvidencePanel
                   evidences={activeEvidences}
                   selectedId={selectedEvidenceId}
-                  onSelect={setSelectedEvidenceId}
+                  onSelect={handleEvidenceCardSelect}
                 />
               </div>
             )}
           </div>
         </aside>
       </div>
+
+      {/* ==================== HAND-DRAWN CITATION GUIDE OVERLAY ==================== */}
+      <CitationGuideOverlay
+        enabled={
+          guideLinesEnabled &&
+          centerView === "chat" &&
+          rightOpen &&
+          (rightTab === "evidence" || !ownerView)
+        }
+        chatScrollRef={chatScrollRef}
+        rightBodyRef={rightBodyRef}
+        selectedEvidenceId={selectedEvidenceId}
+        layoutVersion={`${sessionId}:${messages.length}:${activeEvidences.length}:${leftOpen}:${rightOpen}:${rightTab}:${centerView}:${ownerView}:${busy ? "1" : "0"}`}
+      />
 
       {/* ==================== TOP-CENTER FLOATING TOAST ==================== */}
       {notice ? (

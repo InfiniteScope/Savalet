@@ -1,6 +1,6 @@
 /** 引用证据抽屉：标题、定位、脱敏摘要与作用域标签。 */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type MouseEvent } from "react";
 import type { EvidenceSummary } from "../lib/types.ts";
 
 export interface EvidencePanelProps {
@@ -62,14 +62,23 @@ export function EvidencePanel({ evidences, selectedId, onSelect }: EvidencePanel
       {evidences.map((evidence) => {
         const active = selectedId === evidence.evidence_id;
         const legacyFallback = !evidence.title && !evidence.excerpt && !evidence.locator;
+        const handleCardClick = (event: MouseEvent<HTMLDivElement>) => {
+          const target = event.target as HTMLElement | null;
+          if (target?.closest("a, button")) return;
+          if (window.getSelection()?.toString()) return;
+          onSelect(evidence.evidence_id);
+        };
         return (
           <div
             key={evidence.evidence_id}
+            data-evidence-id={evidence.evidence_id}
             ref={(node) => {
               if (node) cardRefs.current.set(evidence.evidence_id, node);
               else cardRefs.current.delete(evidence.evidence_id);
             }}
             className={active ? "evidence-card evidence-card-active" : "evidence-card"}
+            onClick={handleCardClick}
+            title={active ? "点击取消选中该证据" : "点击选中该证据"}
           >
             <div className="evidence-top">
               <h3 className="evidence-title">
@@ -87,11 +96,13 @@ export function EvidencePanel({ evidences, selectedId, onSelect }: EvidencePanel
                   {evidence.score.toFixed(2)}
                 </span>
               ) : null}
-              {active ? null : (
-                <button type="button" className="ghost-btn" onClick={() => onSelect(evidence.evidence_id)}>
-                  定位
-                </button>
-              )}
+              <button
+                type="button"
+                className={active ? "ghost-btn evidence-selected-btn" : "ghost-btn"}
+                onClick={() => onSelect(evidence.evidence_id)}
+              >
+                {active ? "取消选中" : "定位"}
+              </button>
             </div>
           </div>
         );

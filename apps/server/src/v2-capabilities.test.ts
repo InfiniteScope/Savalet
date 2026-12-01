@@ -171,14 +171,23 @@ test("G1: external MCP and Context Brief calls record persistent telemetry and i
       assert.equal(ownerTel.status, 200);
       const summary = (await ownerTel.json()) as {
         total_calls: number;
+        allowed_count: number;
         denied_count: number;
         total_tokens_saved: number;
+        p50_duration_ms: number;
+        p95_duration_ms: number;
+        daily_trend: Array<{ date: string; label: string; calls: number; denied: number }>;
         by_client: Array<{ client_name: string; calls: number }>;
         recent: Array<{ client_name: string; tool_name: string; status: string }>;
       };
       assert.equal(summary.total_calls, 3);
+      assert.equal(summary.allowed_count, 2);
       assert.equal(summary.denied_count, 1);
       assert.ok(summary.total_tokens_saved >= 800);
+      assert.ok(summary.p50_duration_ms >= 0 && summary.p95_duration_ms >= summary.p50_duration_ms);
+      assert.equal(summary.daily_trend.length, 7);
+      assert.equal(summary.daily_trend.at(-1)?.calls, 3);
+      assert.equal(summary.daily_trend.at(-1)?.denied, 1);
       assert.ok(summary.by_client.some((c) => c.client_name === "OpenCode" && c.calls === 1));
       assert.ok(summary.by_client.some((c) => c.client_name === "Codex CLI" && c.calls === 1));
       assert.equal(summary.recent.length, 3);
@@ -188,7 +197,9 @@ test("G1: external MCP and Context Brief calls record persistent telemetry and i
 
     // 6. Verify reload from JSONL persistence
     const reloaded = createAgentTelemetryStore({ file_path: telPath });
-    assert.equal(reloaded.query("30d").total_calls, 3);
+    const summary30 = reloaded.query("30d");
+    assert.equal(summary30.total_calls, 3);
+    assert.equal(summary30.daily_trend.length, 30);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

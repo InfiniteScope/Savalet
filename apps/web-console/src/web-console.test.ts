@@ -13,6 +13,7 @@ import { FALLBACK_ASSETS, loadWebConsoleAssets } from "./assets.ts";
 import { dispatchSseBlock } from "./client/lib/api.ts";
 import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
 import { createAtlasPhysicsState, stepAtlasPhysics } from "./client/lib/atlas-physics.ts";
+import { computeCitationGuides } from "./client/lib/citation-guides.ts";
 import { normalizeMarkdownSource, parseInline, parseMarkdown } from "./client/lib/markdown.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
@@ -533,6 +534,15 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
   assert.match(atlasView, /维护与分享/);
   assert.match(atlasView, /重新归纳/);
   assert.match(atlasView, /增量更新/);
+
+  const telemetryView = clientSource("components/TelemetryView.tsx");
+  assert.match(telemetryView, /HelpCircleIcon/);
+  assert.match(telemetryView, /节省 Token 统计口径/);
+  assert.match(telemetryView, /tel-donut-svg/);
+  assert.match(telemetryView, /tel-trend-svg/);
+  assert.match(telemetryView, /工具分布/);
+  assert.match(telemetryView, /全部调用日志/);
+  assert.match(telemetryView, /DEFAULT_VISIBLE_LOGS/);
 });
 
 test("radial atlas layout computes concentric orbits, drill-down and N-hop focus", () => {
@@ -699,4 +709,114 @@ test("composer bar exposes owner-only knowledge-only strict grounding switch", (
   assert.match(ownerPanels, /自动整理 · 0 模型调用/);
   assert.match(ownerPanels, /数学建模与科研/);
   assert.match(ownerPanels, /开源与工程/);
+});
+
+test("hand-drawn citation guide overlay wires topbar button left of theme toggle and builds natural curves", () => {
+  const app = clientSource("App.tsx");
+  const idxGuide = app.indexOf("GuideArrowIcon");
+  const idxGuideBtn = app.indexOf("切换证据引用辅助线");
+  const idxThemeBtn = app.lastIndexOf("切换深浅外观");
+  assert.ok(idxGuide > 0, "App.tsx 应引入 GuideArrowIcon");
+  assert.ok(
+    idxGuideBtn > 0 && idxThemeBtn > idxGuideBtn,
+    "辅助线按钮必须位于右上角深色模式切换按钮左侧",
+  );
+  assert.match(app, /CitationGuideOverlay/);
+  assert.ok(!app.includes("onCitationHover"), "新增辅助线不得破坏点击式证据定位契约");
+
+  const markdown = clientSource("components/Markdown.tsx");
+  assert.match(markdown, /data-evidence-id=\{token\.evidenceId\}/);
+
+  const evidencePanel = clientSource("components/EvidencePanel.tsx");
+  assert.match(evidencePanel, /data-evidence-id=\{evidence\.evidence_id\}/);
+  assert.match(evidencePanel, /取消选中/);
+
+  const chatBounds = { left: 260, right: 900, top: 60, bottom: 680, width: 640, height: 620 };
+  const rightBounds = { left: 920, right: 1270, top: 96, bottom: 780, width: 350, height: 684 };
+
+  const curves = computeCitationGuides({
+    chatBounds,
+    rightBounds,
+    focusedEvidenceId: "ev_a",
+    citations: [
+      {
+        evidenceId: "ev_a",
+        rect: { left: 520, right: 590, top: 210, bottom: 233, width: 70, height: 23 },
+        crowdedRight: true,
+      },
+      {
+        evidenceId: "ev_a",
+        rect: { left: 600, right: 670, top: 340, bottom: 363, width: 70, height: 23 },
+      },
+      {
+        evidenceId: "ev_b",
+        rect: { left: 540, right: 610, top: 420, bottom: 443, width: 70, height: 23 },
+      },
+      // 被底部输入框遮挡或滚出可视区的标签应被过滤
+      {
+        evidenceId: "ev_b",
+        rect: { left: 540, right: 610, top: 710, bottom: 733, width: 70, height: 23 },
+      },
+    ],
+    cards: [
+      {
+        evidenceId: "ev_a",
+        rect: { left: 934, right: 1254, top: 180, bottom: 320, width: 320, height: 140 },
+      },
+      {
+        evidenceId: "ev_b",
+        rect: { left: 934, right: 1254, top: 340, bottom: 480, width: 320, height: 140 },
+      },
+    ],
+  });
+
+  assert.equal(curves.length, 3, "可视区内 3 枚有效标签应生成 3 条辅助线，越界标签应被过滤");
+  const focusedCurves = curves.filter((c) => c.evidenceId === "ev_a");
+  assert.equal(focusedCurves.length, 2);
+  assert.ok(focusedCurves.every((c) => c.focused && !c.dimmed));
+  assert.notEqual(
+    focusedCurves[0]!.endY,
+    focusedCurves[1]!.endY,
+    "指向同一证据卡的多条辅助线终点应自动错开",
+  );
+  const dimmedCurve = curves.find((c) => c.evidenceId === "ev_b");
+  assert.ok(dimmedCurve && dimmedCurve.dimmed && !dimmedCurve.focused);
+  for (const curve of curves) {
+    assert.match(curve.shaftPath, /^M -?\d+(\.\d+)? -?\d+(\.\d+)? C /);
+    assert.match(curve.arrowPath, /^M .* Q .* M .* Q /);
+    assert.ok(!curve.shaftPath.includes("NaN") && !curve.arrowPath.includes("NaN"));
+  }
+
+  // 未选中任何证据且对应右侧卡片暂未滚入可视区时，仍应展示指向右侧上下缘的方向辅助线
+  const unselectedOffscreenCurves = computeCitationGuides({
+    chatBounds,
+    rightBounds,
+    focusedEvidenceId: null,
+    citations: [
+      {
+        evidenceId: "ev_far_below",
+        rect: { left: 540, right: 610, top: 300, bottom: 323, width: 70, height: 23 },
+      },
+      {
+        evidenceId: "ev_far_above",
+        rect: { left: 540, right: 610, top: 420, bottom: 443, width: 70, height: 23 },
+      },
+    ],
+    cards: [
+      {
+        evidenceId: "ev_far_below",
+        rect: { left: 934, right: 1254, top: 1200, bottom: 1360, width: 320, height: 160 },
+      },
+      {
+        evidenceId: "ev_far_above",
+        rect: { left: 934, right: 1254, top: -320, bottom: -160, width: 320, height: 160 },
+      },
+    ],
+  });
+  assert.equal(
+    unselectedOffscreenCurves.length,
+    2,
+    "未选中证据且目标卡片在右侧可视区外时不得返回 0 条线",
+  );
+  assert.ok(unselectedOffscreenCurves.every((c) => c.offscreenTarget && !c.focused && !c.dimmed));
 });

@@ -309,3 +309,25 @@ export function CheckIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function HelpCircleIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <circle cx="12" cy="12" r="9.5" />
+      <path d="M9.4 9.2a2.6 2.6 0 0 1 5.1.8c0 1.6-2.5 2-2.5 3.4" />
+      <circle cx="12" cy="16.8" r="0.85" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function GuideArrowIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M5.2 3.5 L4.7 10.4 L11.1 8.3 Z" />
+      <path
+        d="M18.6 19.8 C 12.8 19.6, 10.9 14.5, 13.8 11.4 C 16.2 8.9, 19.9 11.2, 17.7 14.3 C 15.7 17.0, 11.2 15.2, 8.3 10.3"
+        strokeDasharray="2.3 2.4"
+      />
+    </svg>
+  );
+}
