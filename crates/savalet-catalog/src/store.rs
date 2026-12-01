@@ -334,8 +334,11 @@ impl SqliteCatalog {
                         (prior_record.file_id, prior_record.doc_id, None, ChangeType::Added)
                     } else if prior_record.content_hash == content_hash {
                         // 内容哈希没变，只是时间戳/大小等元数据变化：更新行，不产生变更记录。
+                        // Full 模式用于切换 Embedding 模型或刷新分词索引，需强制重新入队索引。
                         let unchanged_state = if indexable {
-                            if prior_record.index_state == IndexState::Indexed {
+                            if mode == ScanMode::Full {
+                                IndexState::Pending
+                            } else if prior_record.index_state == IndexState::Indexed {
                                 IndexState::Indexed
                             } else {
                                 // pending / failed / skipped 在配置变化后都应重试索引。

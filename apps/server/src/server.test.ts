@@ -1227,6 +1227,72 @@ test("mounted Streamable HTTP /mcp and /api/context/brief enforce owner vs guest
   assert.equal(guestBody.evidences.some((e) => e.evidence_id === "ev_private_note"), false);
 });
 
+test("local zero-token mode authorizes direct loopback headless MCP/Brief callers while blocking cross-origin CSRF", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-mcp-local-"));
+  const profile = makeProfileService();
+  const ipc = createMockSavaletdClient({
+    files: [],
+    changes: [],
+    evidences: [
+      {
+        evidence_id: "ev_priv_local",
+        doc_id: "doc_priv_local",
+        source_type: "note",
+        source_id: "notes/secret.md",
+        title: "本地私有笔记",
+        locator: { workspace_id: "ws_notes", path: "notes/secret.md", start_line: 1, end_line: 5 },
+        text: "仅本机主人可见的私有笔记。",
+        content_version: "v1",
+        visibility: "ws:notes",
+        score: 0.9,
+      },
+    ],
+  });
+  // 本地桌面单人模式：未设置 SAVALET_OWNER_TOKEN
+  const { base } = await startServer(t, { notesRoot, ipc, profile, env: {} });
+
+  // 1) 无头本机回环外部 Agent（无 Origin 头）自动获得 owner 视野与用户画像
+  const localBrief = await postJson(base, "/api/context/brief", {
+    query: "私有笔记",
+    include_profile: true,
+  });
+  assert.equal(localBrief.status, 200);
+  const localBody = (await localBrief.json()) as {
+    scopes_used: string[];
+    evidences: Array<{ evidence_id: string }>;
+    user_profile_markdown?: string;
+  };
+  assert.ok(localBody.scopes_used.includes("ws:notes"));
+  assert.ok(localBody.evidences.some((e) => e.evidence_id === "ev_priv_local"));
+  assert.match(localBody.user_profile_markdown ?? "", /用户画像/);
+
+  // 2) 跨域网页请求（伪造 Origin）仍被降级为 guest，防 CSRF
+  const csrfBrief = await postJson(
+    base,
+    "/api/context/brief",
+    { query: "私有笔记", include_profile: true },
+    { Origin: "https://evil.example" },
+  );
+  assert.equal(csrfBrief.status, 200);
+  const csrfBody = (await csrfBrief.json()) as {
+    scopes_used: string[];
+    evidences: Array<{ evidence_id: string }>;
+    user_profile_markdown?: string;
+  };
+  assert.deepEqual(csrfBody.scopes_used, ["blog-public"]);
+  assert.equal(csrfBody.user_profile_markdown, undefined);
+  assert.equal(csrfBody.evidences.length, 0);
+
+  // 3) 伪造无效 Bearer Token 仍严格拒返 401
+  const badBearer = await postJson(
+    base,
+    "/mcp",
+    { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    { Authorization: "Bearer forged-token" },
+  );
+  assert.equal(badBearer.status, 401);
+});
+
 function parseSse(text: string): Array<{ event: string; data: any }> {
   return text
     .split("\n\n")

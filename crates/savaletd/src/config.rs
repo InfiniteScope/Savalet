@@ -37,6 +37,7 @@ pub struct RuntimeConfig {
     pub db_path: PathBuf,
     pub workspaces: Vec<WorkspaceSettings>,
     pub embedding_provider: String,
+    pub embedding_base_url: String,
     pub embedding_dimensions: usize,
     pub embedding_bridge_endpoint: String,
     pub document_parser_provider: String,
@@ -54,6 +55,8 @@ pub struct WorkspaceSettings {
     pub root: WorkspaceRoot,
     pub default_depth: ProcessingDepth,
     pub allow_owner_write: bool,
+    /// 可选的工作区级向量开关：`Some(false)` 显式跳过向量化（仅建 FTS5），`None` 跟随 `default_depth`。
+    pub embed_enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -112,12 +115,16 @@ struct WorkspaceConfig {
     default_depth: String,
     #[serde(default)]
     allow_owner_write: bool,
+    #[serde(default)]
+    embed_enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct EmbeddingConfig {
     #[serde(default = "default_embedding_provider")]
     provider: String,
+    #[serde(default)]
+    base_url: String,
     #[serde(default = "default_embedding_dimensions")]
     dimensions: usize,
     #[serde(default = "default_embedding_bridge_endpoint")]
@@ -128,6 +135,7 @@ impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
             provider: default_embedding_provider(),
+            base_url: String::new(),
             dimensions: default_embedding_dimensions(),
             bridge_endpoint: default_embedding_bridge_endpoint(),
         }
@@ -306,6 +314,7 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
             },
             default_depth: parse_depth(&workspace.default_depth)?,
             allow_owner_write: workspace.allow_owner_write,
+            embed_enabled: workspace.embed_enabled,
         });
     }
 
@@ -320,6 +329,7 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
         db_path: resolve_path(Path::new(&config.storage.sqlite_path)),
         workspaces,
         embedding_provider: config.embedding.provider,
+        embedding_base_url: config.embedding.base_url,
         embedding_dimensions: config.embedding.dimensions,
         embedding_bridge_endpoint: config.embedding.bridge_endpoint,
         document_parser_provider: config.document_parser.provider,
@@ -330,6 +340,17 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
         debounce_ms: config.watcher.debounce_ms.max(50),
         reconcile_interval_secs: config.watcher.reconcile_interval_secs,
     })
+}
+
+/// 判断配置的 Embedding 上游地址是否为本机回环服务（如本机 Ollama `127.0.0.1:11434`）。
+pub fn is_local_embedding_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://[::1]")
+        || trimmed.starts_with("https://127.0.0.1")
+        || trimmed.starts_with("https://localhost")
+        || trimmed.starts_with("https://[::1]")
 }
 
 /// 加载安全策略；配置只会在内置默认规则上追加，不会放宽。

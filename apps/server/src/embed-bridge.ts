@@ -17,9 +17,18 @@ import { resolveGeminiEmbedUrl, type ActiveEmbeddingTarget } from "./model-regis
 
 /** 允许单次批量（最多 64 个文本块）Embedding 请求。 */
 const EMBED_BODY_LIMIT = 2 * 1024 * 1024;
+/** 单条向量化输入的最大字符数（约 600–900 Token），防止超长单行 PDF/CSV 撑爆本地模型上下文并拖慢批量推理。 */
+const MAX_EMBED_INPUT_CHARS = 1800;
 /** 允许最多 64 MiB 原始文件经 Base64 编码后（约 85.4 MiB + JSON 封装）投递。 */
 const PARSE_BODY_LIMIT = 96 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_TIMEOUT_MS = 60_000;
+
+function clipEmbedInput(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length > MAX_EMBED_INPUT_CHARS
+    ? trimmed.slice(0, MAX_EMBED_INPUT_CHARS)
+    : trimmed;
+}
 
 export interface EmbedBridgeOptions {
   config: SavaletAppConfig;
@@ -337,17 +346,35 @@ export function createEmbeddingBridgeServer(
             Accept: "application/json",
           };
           if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-          const upstream = await fetchImpl(upstreamUrl, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
+
+          const postOpenAiEmbed = async (includeDimensions: boolean): Promise<{
+            res: Response;
+            data: Record<string, unknown> | null;
+          }> => {
+            const payload: Record<string, unknown> = {
               model: active.model_id,
               input: inputPayload,
-              ...(dimensions > 0 ? { dimensions } : {}),
-            }),
-            signal: controller.signal,
-          });
-          const data = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
+              ...(includeDimensions && dimensions > 0 ? { dimensions } : {}),
+            };
+            const res = await fetchImpl(upstreamUrl, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(payload),
+              signal: controller.signal,
+            });
+            const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+            return { res, data: json };
+          };
+
+          let { res: upstream, data } = await postOpenAiEmbed(dimensions > 0);
+          // 兼容部分本机 Ollama / OpenAI 兼容端点不接受 dimensions 参数的场景：自动降级重试一次。
+          if (!upstream.ok && dimensions > 0 && (upstream.status === 400 || upstream.status === 422)) {
+            const retry = await postOpenAiEmbed(false);
+            if (retry.res.ok && retry.data) {
+              upstream = retry.res;
+              data = retry.data;
+            }
+          }
           if (!upstream.ok || !data) {
             const rawMsg =
               data && typeof data.error === "object" && data.error !== null && "message" in data.error
@@ -380,10 +407,11 @@ export function createEmbeddingBridgeServer(
       try {
         let vectors: number[][];
         if (isSingle) {
-          vectors = await requestEmbeddings(body.input as string);
+          vectors = await requestEmbeddings(clipEmbedInput(body.input as string));
         } else {
+          const clippedBatch = batchInputs!.map(clipEmbedInput);
           try {
-            vectors = await requestEmbeddings(batchInputs!);
+            vectors = await requestEmbeddings(clippedBatch);
           } catch (batchErr) {
             const batchMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
             const batchStatusMatch = /HTTP\s+(402|429)\b/.exec(batchMsg);
@@ -391,13 +419,13 @@ export function createEmbeddingBridgeServer(
               throw batchErr;
             }
             // 若部分第三方接口暂不支持数组批量 input，按 4 路并发平滑回退单条调用。
-            vectors = new Array<number[]>(batchInputs!.length);
+            vectors = new Array<number[]>(clippedBatch.length);
             let cursor = 0;
-            const workers = Array.from({ length: Math.min(4, batchInputs!.length) }, async () => {
-              while (cursor < batchInputs!.length) {
+            const workers = Array.from({ length: Math.min(4, clippedBatch.length) }, async () => {
+              while (cursor < clippedBatch.length) {
                 const idx = cursor;
                 cursor += 1;
-                const [vec] = await requestEmbeddings(batchInputs![idx]!);
+                const [vec] = await requestEmbeddings(clippedBatch[idx]!);
                 vectors[idx] = vec!;
               }
             });

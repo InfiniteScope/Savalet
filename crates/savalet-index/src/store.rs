@@ -1,6 +1,9 @@
 //! SQLite FTS5 + 向量索引实现。
 
-use crate::chunk::{build_fts_query, chunk_text, extract_title, source_type_for, tokenize_for_fts};
+use crate::chunk::{
+    build_fts_query, build_fts_relaxed_query, chunk_text, extract_title, source_type_for,
+    tokenize_for_fts, RelaxedFtsQuery,
+};
 use crate::embedding::{blob_to_vector, cosine_similarity, vector_to_blob, EmbeddingProvider};
 use crate::parser::DocumentParser;
 use crate::{
@@ -15,43 +18,63 @@ use savalet_protocol::{
     ProcessingDepth, SearchMode,
 };
 use savalet_security::{path_is_still_canonical, resolve_path, WorkspaceRoot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// 单个文件默认远程向量化体积上限（2 MiB）；超过此阈值在默认 `deep-index` 下自动仅做 FTS5 词法索引，
 /// 防止超大文档或报表瞬间消耗完用户的 Embedding API 额度（可通过 `SAVALET_MAX_EMBED_FILE_BYTES` 调整）。
 pub const DEFAULT_MAX_EMBED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// 本地免费 Embedding（如 Ollama）放宽的单文件体积上限（64 MiB）。
+pub const LOCAL_MAX_EMBED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// 单个文件在默认 `deep-index` 模式下最多向量化的分块数（约 48k 字符）；其余分块仍完整保留在 FTS5 词法索引中。
 pub const DEFAULT_MAX_EMBED_CHUNKS_PER_FILE: usize = 48;
+/// 本地免费 Embedding（如 Ollama）下普通核心文档单文件默认最多向量化的分块数。
+pub const LOCAL_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
 /// 用户明确二次确认全量向量化（`code-aware`）时的单文件安全上限，避免异常超大文件无限扣费。
-pub const HARD_MAX_EMBED_CHUNKS_PER_FILE: usize = 200;
+pub const HARD_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
+/// 稠密语义向量（维度 >= 384，如 qwen3-embedding:0.6b 1024d）的最低余弦阈值，抑制库外无关问句假阳性。
+const DENSE_VECTOR_MIN_COSINE: f32 = 0.38;
 
-fn max_embed_file_bytes() -> u64 {
+fn max_embed_file_bytes(local_embedding: bool) -> u64 {
+    let default_limit = if local_embedding {
+        LOCAL_MAX_EMBED_FILE_BYTES
+    } else {
+        DEFAULT_MAX_EMBED_FILE_BYTES
+    };
     std::env::var("SAVALET_MAX_EMBED_FILE_BYTES")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v >= 64 * 1024)
-        .unwrap_or(DEFAULT_MAX_EMBED_FILE_BYTES)
+        .unwrap_or(default_limit)
 }
 
-fn max_embed_chunks_for_depth(depth: ProcessingDepth, file_size_bytes: u64) -> usize {
+fn max_embed_chunks_for_depth(
+    depth: ProcessingDepth,
+    file_size_bytes: u64,
+    local_embedding: bool,
+) -> usize {
     match depth {
-        // Metadata / CatalogOnly / ManifestOnly：严格只建 FTS5 词法索引，零远程 Embedding 消耗。
+        // Metadata / CatalogOnly / ManifestOnly：严格只建 FTS5 词法索引，零向量生成（防止超大代码仓线性扫描雪崩）。
         ProcessingDepth::Metadata
         | ProcessingDepth::CatalogOnly
         | ProcessingDepth::ManifestOnly => 0,
         // CodeAware：用户已在导入确认时显式确认允许对大文档执行向量化，仍保留硬性单文件上限。
         ProcessingDepth::CodeAware => HARD_MAX_EMBED_CHUNKS_PER_FILE,
-        // DeepIndex（默认保护档）：超大文档（> 2 MiB）自动跳过向量化仅建词法索引，普通文档限 48 块。
+        // DeepIndex：远程按 2 MiB / 48 块做额度保护；本地 Ollama 免费推理放宽至 64 MiB / 256 块以覆盖核心文档库。
         ProcessingDepth::DeepIndex => {
-            if file_size_bytes > max_embed_file_bytes() {
+            if file_size_bytes > max_embed_file_bytes(local_embedding) {
                 return 0;
             }
+            let default_chunks = if local_embedding {
+                LOCAL_MAX_EMBED_CHUNKS_PER_FILE
+            } else {
+                DEFAULT_MAX_EMBED_CHUNKS_PER_FILE
+            };
             std::env::var("SAVALET_MAX_EMBED_CHUNKS_PER_FILE")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|v| *v > 0 && *v <= HARD_MAX_EMBED_CHUNKS_PER_FILE)
-                .unwrap_or(DEFAULT_MAX_EMBED_CHUNKS_PER_FILE)
+                .unwrap_or(default_chunks)
         }
     }
 }
@@ -91,6 +114,10 @@ pub struct SqliteIndex {
     embedder: Option<Arc<dyn EmbeddingProvider>>,
     parser: Option<Arc<dyn DocumentParser>>,
     max_slice_lines: u32,
+    /// 上游是否为本机免费 Embedding（如 Ollama）：开启后核心文档库免受云端 2MiB/48块 计费限额裁剪。
+    local_embedding: bool,
+    /// 显式禁用向量生成的工作区集合（仅走极速 FTS5，避免超大代码仓拖慢线性向量扫描）。
+    disabled_embed_workspaces: HashSet<String>,
 }
 
 impl SqliteIndex {
@@ -130,7 +157,19 @@ impl SqliteIndex {
             embedder,
             parser,
             max_slice_lines: max_slice_lines.max(1),
+            local_embedding: false,
+            disabled_embed_workspaces: HashSet::new(),
         })
+    }
+
+    pub fn with_local_embedding(mut self, enabled: bool) -> Self {
+        self.local_embedding = enabled;
+        self
+    }
+
+    pub fn with_disabled_embed_workspaces(mut self, workspaces: HashSet<String>) -> Self {
+        self.disabled_embed_workspaces = workspaces;
+        self
     }
 
     fn load_cached_parsed_text(
@@ -242,8 +281,12 @@ impl SqliteIndex {
         let title = extract_title(&text, file_stem(&file.rel_path));
 
         // 向量化属于耗时/计费网络操作，必须在获取 SQLite 连接锁之前批量完成，
-        // 同时按处理深度与单文件体积/分块上限进行额度保护，并遇到欠费/限流立即熔断降级至 FTS5。
-        let embed_budget = max_embed_chunks_for_depth(file.processing_depth, file.size_bytes);
+        // 同时按工作区策略、处理深度与单文件体积/分块上限进行保护，并遇到欠费/限流立即熔断降级至 FTS5。
+        let embed_budget = if self.disabled_embed_workspaces.contains(&file.workspace_id) {
+            0
+        } else {
+            max_embed_chunks_for_depth(file.processing_depth, file.size_bytes, self.local_embedding)
+        };
         let chunk_vectors: Vec<Option<Vec<f32>>> = if let Some(embedder) = &self.embedder {
             if embed_budget == 0 {
                 vec![None; chunks.len()]
@@ -473,7 +516,13 @@ impl SqliteIndex {
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values.iter()))?;
 
-        // 首版采用线性余弦扫描；本地工作区规模下足够快，后续可替换为 ANN 索引。
+        let min_cosine = if self.local_embedding || embedder.dimensions() >= 384 {
+            DENSE_VECTOR_MIN_COSINE
+        } else {
+            0.0
+        };
+
+        // 首版采用线性余弦扫描；核心文档库规模下（~7.5k 块）仅需十余毫秒，超大代码仓已跳过向量化。
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {
             let chunk = row_to_chunk(row)?;
@@ -485,7 +534,7 @@ impl SqliteIndex {
                 continue;
             }
             let score = cosine_similarity(&query_vector, &vector);
-            if score > 0.0 {
+            if score > min_cosine {
                 hits.push((chunk, score));
             }
         }
@@ -497,6 +546,90 @@ impl SqliteIndex {
         });
         hits.truncate(limit as usize);
         Ok(hits)
+    }
+
+    /// 第二/三阶段渐进降级词法检索（先高辨识度强词项 OR，不足时再回落中文二元组 OR），
+    /// 附带词项覆盖度重排与假阳性过滤，避免大代码仓上泛化二元组拖慢查询。
+    fn search_lexical_relaxed(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        relaxed: &RelaxedFtsQuery,
+        limit: u32,
+        exclude_ids: &HashSet<i64>,
+    ) -> Result<Vec<ChunkRow>, IndexError> {
+        let fetch_limit = (limit.saturating_mul(3)).clamp(24, 60);
+        let mut raw_hits = if let Some(strong_expr) = &relaxed.strong_fts_expr {
+            self.search_lexical(visible_scopes, workspace_id, strong_expr, fetch_limit)?
+        } else {
+            Vec::new()
+        };
+        if raw_hits.len() < limit as usize && relaxed.strong_fts_expr.as_deref() != Some(relaxed.fts_expr.as_str()) {
+            let seen: HashSet<i64> = raw_hits.iter().map(|c| c.chunk_id).collect();
+            let extra = self.search_lexical(visible_scopes, workspace_id, &relaxed.fts_expr, fetch_limit)?;
+            for row in extra {
+                if !seen.contains(&row.chunk_id) {
+                    raw_hits.push(row);
+                }
+            }
+        }
+        if raw_hits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let total_terms = relaxed.match_terms.len();
+        let total_strong = relaxed.strong_terms.len();
+        let min_matches = if total_terms <= 2 {
+            1
+        } else if total_terms <= 6 {
+            2
+        } else {
+            ((total_terms * 35 + 99) / 100).max(3)
+        };
+
+        let mut scored: Vec<(usize, usize, usize, ChunkRow)> = Vec::new();
+        for (bm25_rank, chunk) in raw_hits.into_iter().enumerate() {
+            if exclude_ids.contains(&chunk.chunk_id) {
+                continue;
+            }
+            let haystack = format!(
+                "{}\n{}\n{}",
+                chunk.title.to_lowercase(),
+                chunk.rel_path.to_lowercase(),
+                chunk.text.to_lowercase()
+            );
+            let strong_hits = relaxed
+                .strong_terms
+                .iter()
+                .filter(|term| haystack.contains(term.as_str()))
+                .count();
+            let distinct_hits = relaxed
+                .match_terms
+                .iter()
+                .filter(|term| haystack.contains(term.as_str()))
+                .count();
+
+            // 覆盖度门禁：多词或长中文问句至少命中足够多的独立概念/强词项，避免单通用词造成假阳性。
+            let passes_coverage = if total_strong >= 2 && strong_hits >= 2 {
+                true
+            } else if total_strong == 1 && strong_hits >= 1 && total_terms <= 4 {
+                true
+            } else {
+                distinct_hits >= min_matches
+            };
+
+            if passes_coverage {
+                scored.push((strong_hits, distinct_hits, bm25_rank, chunk));
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        scored.truncate(limit as usize);
+        Ok(scored.into_iter().map(|(_, _, _, chunk)| chunk).collect())
     }
 
     /// 向量检索失败时只吞掉“Embedding 服务不可用”这一种可降级错误；
@@ -520,6 +653,7 @@ impl SqliteIndex {
 
     fn fuse(
         &self,
+        query: &str,
         lexical: Vec<ChunkRow>,
         vector: Vec<(ChunkRow, f32)>,
         top_k: u32,
@@ -538,7 +672,13 @@ impl SqliteIndex {
                 .or_insert((chunk, score));
         }
 
-        let mut results: Vec<(ChunkRow, f32)> = fused.into_values().collect();
+        let mut results: Vec<(ChunkRow, f32)> = fused
+            .into_values()
+            .map(|(chunk, score)| {
+                let weight = chunk_quality_weight(&chunk.rel_path, &chunk.text, query);
+                (chunk, score * weight)
+            })
+            .collect();
         results.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -573,6 +713,43 @@ impl SqliteIndex {
     }
 }
 
+/// 按文件路径与内容特征对测试夹具、内联单测块、锁文件与 IDE 元数据做确定性降权，
+/// 防止代码仓自引用或测试断言压过真实文档。
+fn chunk_quality_weight(rel_path: &str, text: &str, query: &str) -> f32 {
+    let lower_path = rel_path.replace('\\', "/").to_lowercase();
+    let lower_query = query.to_lowercase();
+    let wants_tests = lower_query.contains("test")
+        || lower_query.contains("spec")
+        || lower_query.contains("benchmark")
+        || lower_query.contains("eval")
+        || query.contains("测试");
+
+    if lower_path.contains("/.idea/")
+        || lower_path.starts_with(".idea/")
+        || lower_path.contains("/.vscode/")
+        || lower_path.starts_with(".vscode/")
+        || lower_path.ends_with("pnpm-lock.yaml")
+        || lower_path.ends_with("package-lock.json")
+        || lower_path.ends_with("cargo.lock")
+    {
+        return 0.25;
+    }
+
+    if !wants_tests
+        && (lower_path.contains(".test.")
+            || lower_path.contains(".spec.")
+            || lower_path.contains("/__tests__/")
+            || lower_path.contains("/eval/datasets/")
+            || lower_path.ends_with("benchmark-v1.json")
+            || text.contains("#[test]")
+            || text.contains("#[cfg(test)]"))
+    {
+        return 0.4;
+    }
+
+    1.0
+}
+
 impl SearchEngine for SqliteIndex {
     fn search(
         &self,
@@ -589,16 +766,32 @@ impl SearchEngine for SqliteIndex {
         let top_k = top_k.min(50);
         let candidate_limit = (top_k * 3).max(10);
 
-        // 词法是主路径：即使向量不可用，检索也必须可用。
-        let lexical = match build_fts_query(query) {
+        // 第一阶段：严格短语 AND 词法检索（最高精度）。
+        let mut lexical = match build_fts_query(query) {
             Some(fts_query) => {
                 self.search_lexical(visible_scopes, workspace_id, &fts_query, candidate_limit)?
             }
             None => Vec::new(),
         };
 
+        // 第二阶段：严格 AND 召回不足时，自动渐进降级为中文切词 + 二元组 OR（带覆盖度重排）。
+        if lexical.len() < top_k as usize {
+            if let Some(relaxed) = build_fts_relaxed_query(query) {
+                let exclude: HashSet<i64> = lexical.iter().map(|c| c.chunk_id).collect();
+                let needed = candidate_limit.saturating_sub(lexical.len() as u32).max(top_k);
+                let extra = self.search_lexical_relaxed(
+                    visible_scopes,
+                    workspace_id,
+                    &relaxed,
+                    needed,
+                    &exclude,
+                )?;
+                lexical.extend(extra);
+            }
+        }
+
         match mode {
-            SearchMode::Lexical => Ok(self.fuse(lexical, Vec::new(), top_k)),
+            SearchMode::Lexical => Ok(self.fuse(query, lexical, Vec::new(), top_k)),
             SearchMode::Hybrid => {
                 let vector = self.vector_hits(
                     visible_scopes,
@@ -606,7 +799,7 @@ impl SearchEngine for SqliteIndex {
                     query,
                     candidate_limit,
                 )?;
-                Ok(self.fuse(lexical, vector, top_k))
+                Ok(self.fuse(query, lexical, vector, top_k))
             }
             SearchMode::Vector => {
                 let vector = self.vector_hits(
@@ -618,9 +811,9 @@ impl SearchEngine for SqliteIndex {
 
                 // 没有向量配置，或历史索引尚未生成向量时，平滑退化为纯词法。
                 if vector.is_empty() {
-                    Ok(self.fuse(lexical, Vec::new(), top_k))
+                    Ok(self.fuse(query, lexical, Vec::new(), top_k))
                 } else {
-                    Ok(self.fuse(Vec::new(), vector, top_k))
+                    Ok(self.fuse(query, Vec::new(), vector, top_k))
                 }
             }
         }
@@ -1370,6 +1563,83 @@ mod tests {
         .unwrap();
         index_quota.index_file(&ws, &deep_file).unwrap();
         assert_eq!(embedder_quota.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn relaxed_chinese_retrieval_recovers_multi_term_and_demotes_test_fixtures() {
+        let temp = TempDir::new("relaxed-cn");
+        let root = temp.path.join("ws");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+
+        write(
+            &root.join("docs/ahp.md"),
+            "# 专题一：评价类模型\n层次分析法（AHP）通过构造判断矩阵完成权重计算。\n",
+        );
+        write(
+            &root.join("docs/cleaning.md"),
+            "# 数据预处理笔记\n数据清洗时需针对空值缺失与离群点异常值进行填补与剔除预处理。\n",
+        );
+        write(
+            &root.join("pkg/ahp.test.ts"),
+            "test('层次分析法 AHP 权重矩阵 一致性检验', () => {});\n",
+        );
+
+        let catalog = Arc::new(
+            SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap(),
+        );
+        let ws = WorkspaceRoot {
+            workspace_id: "ws_cn".to_string(),
+            root_path: root,
+            visibility: "ws:cn".to_string(),
+        };
+        catalog
+            .register_workspace(&ws, ProcessingDepth::DeepIndex)
+            .unwrap();
+        let index = SqliteIndex::new(Arc::clone(&catalog)).unwrap();
+        scan_and_index(&catalog, &index, &ws);
+
+        // 1) 多词中文查询：真实文档仅含部分词（不含“一致性检验”），仍通过 AND->OR 降级召回且排在测试文件前或成功命中。
+        let ahp_hits = index
+            .search(
+                &["ws:cn".to_string()],
+                None,
+                "层次分析法 AHP 权重矩阵 一致性检验",
+                SearchMode::Lexical,
+                5,
+            )
+            .unwrap();
+        assert!(
+            ahp_hits.iter().any(|e| e.locator.path.as_deref() == Some("docs/ahp.md")),
+            "expected docs/ahp.md in relaxed hits, got: {ahp_hits:?}"
+        );
+
+        // 2) 中文自然语言问句：通过停用词切分 + 二元组 OR 召回预处理文档。
+        let clean_hits = index
+            .search(
+                &["ws:cn".to_string()],
+                None,
+                "数据表里有很多空值和离群点该怎么预处理",
+                SearchMode::Lexical,
+                5,
+            )
+            .unwrap();
+        assert_eq!(
+            clean_hits.first().and_then(|e| e.locator.path.as_deref()),
+            Some("docs/cleaning.md")
+        );
+
+        // 3) 库外无关问句保持 0 命中。
+        let ooc_hits = index
+            .search(
+                &["ws:cn".to_string()],
+                None,
+                "南极冰盖钻孔古气候氧同位素年代测定",
+                SearchMode::Lexical,
+                5,
+            )
+            .unwrap();
+        assert!(ooc_hits.is_empty(), "expected 0 out-of-corpus hits, got: {ooc_hits:?}");
     }
 }
 

@@ -22,6 +22,15 @@ pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
     "__pycache__",
     "__MACOSX",
     ".venv",
+    ".idea",
+    ".vscode",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".turbo",
+    ".cache",
+    "coverage",
+    ".gradle",
 ];
 
 /// 默认敏感文件模式（对应 `config/policy.default.yaml`）。

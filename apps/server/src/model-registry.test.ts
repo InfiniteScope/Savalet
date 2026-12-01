@@ -423,3 +423,97 @@ test("model registry enforces mandatory connectivity tests, masks local secrets,
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("loopback Ollama embedding skips API key and retries cleanly without dimensions on HTTP 400", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-ollama-"));
+  const modelsPath = join(dir, "models.json");
+  const seenPayloads: Array<Record<string, unknown>> = [];
+  let sawAuthHeader = false;
+
+  const fakeOllamaFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    if (headers.Authorization || headers.authorization) sawAuthHeader = true;
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    seenPayloads.push(body);
+    if (url.endsWith("/embeddings")) {
+      if ("dimensions" in body) {
+        return new Response(JSON.stringify({ error: { message: "unknown field dimensions" } }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const items = Array.isArray(body.input) ? body.input : [body.input];
+      return new Response(
+        JSON.stringify({
+          data: items.map((_t, index) => ({ index, embedding: [0.1, 0.2, 0.3, 0.4] })),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const config = normalizeAppConfig(
+      {
+        deployment: { mode: "local" },
+        server: { host: "127.0.0.1", port: 0 },
+        embedding: {
+          provider: "remote_openai_compat",
+          model: "qwen3-embedding:0.6b",
+          base_url: "http://127.0.0.1:11434/v1",
+          dimensions: 4,
+        },
+        workspaces: [],
+      },
+      {},
+    );
+    const registry = createModelRegistryStore({
+      config,
+      file_path: modelsPath,
+      fetch_impl: fakeOllamaFetch,
+    });
+    const probe = await registry.testEmbedding({
+      protocol: "openai",
+      base_url: "http://127.0.0.1:11434/v1",
+      model_id: "qwen3-embedding:0.6b",
+      dimensions: 4,
+    });
+    assert.equal(probe.ok, true);
+    assert.equal(probe.dimensions, 4);
+    assert.equal(sawAuthHeader, false);
+    assert.equal(seenPayloads.length, 2);
+    assert.equal("dimensions" in seenPayloads[0]!, true);
+    assert.equal("dimensions" in seenPayloads[1]!, false);
+
+    await registry.saveEmbedding({
+      protocol: "openai",
+      base_url: "http://127.0.0.1:11434/v1",
+      model_id: "qwen3-embedding:0.6b",
+      dimensions: 4,
+      test_token: probe.test_token,
+    });
+    const bridge = createEmbeddingBridgeServer({
+      config,
+      fetch_impl: fakeOllamaFetch,
+      resolve_embedding: () => registry.getActiveEmbeddingTarget(),
+    });
+    await bridge.listen(0, "127.0.0.1");
+    try {
+      const res = await fetch(bridge.endpoint!, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ input: ["向量一", "向量二"], dimensions: 4 }),
+      });
+      assert.equal(res.status, 200);
+      const data = (await res.json()) as { dimensions: number; data: Array<{ embedding: number[] }> };
+      assert.equal(data.dimensions, 4);
+      assert.equal(data.data.length, 2);
+    } finally {
+      await bridge.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -10,6 +10,8 @@
 export const INTEGRATE_TARGETS = [
   "opencode",
   "claude-code",
+  "kimi-code",
+  "deepseek-harness",
   "codex",
   "antigravity",
   "hermes",
@@ -29,6 +31,8 @@ export const INTEGRATE_STDIO_COMMAND = "savalet-mcp";
 const TARGET_LABELS: Record<IntegrateTarget, string> = {
   opencode: "OpenCode",
   "claude-code": "Claude Code",
+  "kimi-code": "Kimi Code",
+  "deepseek-harness": "DeepSeek Harness",
   codex: "Codex",
   antigravity: "Antigravity",
   hermes: "Hermes",
@@ -247,6 +251,41 @@ function zcodeConfig(transport: IntegrateTransport, endpoint: string): string {
   });
 }
 
+function kimiCodeConfig(transport: IntegrateTransport, endpoint: string): string {
+  if (transport === "http") {
+    return pretty({
+      mcpServers: {
+        savalet: { url: endpoint, headers: remoteHeaders() },
+      },
+    });
+  }
+  return pretty({
+    mcpServers: {
+      savalet: { command: INTEGRATE_STDIO_COMMAND, args: [] },
+    },
+  });
+}
+
+function deepseekHarnessConfig(transport: IntegrateTransport, endpoint: string): string {
+  const briefEndpoint = endpoint
+    ? endpoint.replace(/\/mcp\/?$/, "/api/context/brief")
+    : `${INTEGRATE_DEFAULT_SERVER_URL}/api/context/brief`;
+  return [
+    "# 追加到 ~/.dsh/profiles/desktop/cordis.patch.yml 的 patch 列表：",
+    "# 通过 DSH 内置技能目录挂入 Savalet 通用技能，让 DeepSeek Harness 单跳调用本地知识库与分域画像。",
+    "- id: skill-filesystem",
+    '  name: "@deepseek-ai/dsh-skill-filesystem"',
+    "  config:",
+    "    customSkillDirs:",
+    '      - "<你的 Savalet 仓库路径>/skills"',
+    `# Savalet HTTP 端点（${transport === "http" ? endpoint : briefEndpoint}）`,
+    transport === "stdio"
+      ? `# 若启用了 DSH MCP stdio 桥接，命令使用：${INTEGRATE_STDIO_COMMAND}`
+      : `# 若启用了远程/Token 鉴权，请设置环境变量 Authorization: Bearer ${INTEGRATE_TOKEN_PLACEHOLDER}`,
+    "",
+  ].join("\n");
+}
+
 /** 生成单个 Harness 的接入片段；纯函数，不读取任何本地密钥。 */
 export function buildIntegration(
   target: IntegrateTarget,
@@ -276,6 +315,33 @@ export function buildIntegration(
         config_format: "json",
         config: claudeCodeConfig(transport, endpoint),
         notes,
+      };
+    case "kimi-code":
+      return {
+        target,
+        label: TARGET_LABELS[target],
+        transport,
+        config_path: "~/.kimi-code/mcp.json",
+        config_format: "json",
+        config: kimiCodeConfig(transport, endpoint),
+        notes: [
+          ...notes,
+          "项目级 .kimi-code/mcp.json 需先在目录内运行 kimi 信任工作区（或写入全局 ~/.kimi-code/mcp.json）。",
+        ],
+      };
+    case "deepseek-harness":
+      return {
+        target,
+        label: TARGET_LABELS[target],
+        transport,
+        config_path: "~/.dsh/profiles/desktop/cordis.patch.yml",
+        config_format: "yaml",
+        config: deepseekHarnessConfig(transport, endpoint),
+        notes: [
+          "DeepSeek Harness 通过 @deepseek-ai/dsh-skill-filesystem 加载 Savalet 技能目录，并在对话中通过本地 HTTP /api/context/brief 或 /mcp 单跳获取证据与分域画像。",
+          `请将 <你的 Savalet 仓库路径>/skills 替换为真实路径（包含 ${INTEGRATE_SKILL_PATH}）。`,
+          `本机单人模式直连 http://127.0.0.1:8787 无需 Token；若开启 Token 鉴权，请在环境变量中注入 ${INTEGRATE_TOKEN_PLACEHOLDER}。`,
+        ],
       };
     case "codex":
       return {

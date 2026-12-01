@@ -1,6 +1,6 @@
 //! 数据面服务层：装配编目、索引与安全策略，并实现 IPC v1 方法分发。
 
-use crate::config::{RuntimeConfig, WorkspaceSettings};
+use crate::config::{is_local_embedding_base_url, RuntimeConfig, WorkspaceSettings};
 use savalet_catalog::{
     is_rich_document_mime, CatalogConfig, CatalogError, CatalogStore, SqliteCatalog,
     DEFAULT_MAX_INDEXABLE_BYTES,
@@ -156,12 +156,22 @@ impl Daemon {
             },
             Arc::clone(&policy),
         )?);
-        let index = Arc::new(SqliteIndex::with_options_and_parser(
-            Arc::clone(&catalog),
-            embedder,
-            parser,
-            DEFAULT_MAX_SLICE_LINES,
-        )?);
+        let disabled_embed_workspaces: HashSet<String> = config
+            .workspaces
+            .iter()
+            .filter(|w| w.embed_enabled == Some(false))
+            .map(|w| w.root.workspace_id.clone())
+            .collect();
+        let index = Arc::new(
+            SqliteIndex::with_options_and_parser(
+                Arc::clone(&catalog),
+                embedder,
+                parser,
+                DEFAULT_MAX_SLICE_LINES,
+            )?
+            .with_local_embedding(is_local_embedding_base_url(&config.embedding_base_url))
+            .with_disabled_embed_workspaces(disabled_embed_workspaces),
+        );
 
         let mut workspaces = BTreeMap::new();
         for settings in &config.workspaces {

@@ -45,7 +45,9 @@ export interface McpHttpTelemetryRecord {
   estimated_tokens_saved: number;
 }
 
-export interface McpHttpHandlerOptions extends McpServerOptions {
+export interface McpHttpHandlerOptions extends Omit<McpServerOptions, "allowed_scopes"> {
+  /** 允许的静态作用域列表，或按请求动态读取的回调（支持 WebUI 热挂载目录后立即生效）。 */
+  allowed_scopes: readonly string[] | (() => readonly string[]);
   /** 可选鉴权钩子；缺省时按公开访客处理。 */
   authenticate?: McpHttpAuthenticator;
   /** 只处理该 URL 路径；缺省为 `/mcp`。 */
@@ -56,7 +58,9 @@ export interface McpHttpHandlerOptions extends McpServerOptions {
   on_telemetry?: (record: McpHttpTelemetryRecord) => void;
 }
 
-export interface ContextBriefHttpHandlerOptions extends ContextBriefOptions {
+export interface ContextBriefHttpHandlerOptions extends Omit<ContextBriefOptions, "allowed_scopes"> {
+  /** 允许的静态作用域列表，或按请求动态读取的回调。 */
+  allowed_scopes: readonly string[] | (() => readonly string[]);
   authenticate?: McpHttpAuthenticator;
   /** 只处理该 URL 路径；缺省为 `/api/context/brief`。 */
   path?: string;
@@ -185,6 +189,13 @@ function readJsonBody(
     req.on("error", onError);
     req.on("aborted", onAborted);
   });
+}
+
+function resolveBaseScopes(
+  source: readonly string[] | (() => readonly string[]),
+): readonly string[] {
+  const raw = typeof source === "function" ? source() : source;
+  return Array.isArray(raw) ? raw : [];
 }
 
 function resolveAuthScopes(
@@ -345,7 +356,6 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
     ? options.path
     : MCP_HTTP_DEFAULT_PATH;
   const maxBody = bodyLimit(options.max_body_bytes, MCP_HTTP_DEFAULT_MAX_BODY_BYTES);
-  const baseScopes = Array.isArray(options.allowed_scopes) ? options.allowed_scopes : [];
 
   return async function handleMcpHttp(req, res): Promise<boolean> {
     if (!matchesPath(req, path)) return false;
@@ -372,7 +382,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       sendJson(res, 401, { error: "AUTH_REQUIRED" }, { "WWW-Authenticate": "Bearer" });
       return true;
     }
-    const scopes = resolveAuthScopes(baseScopes, auth);
+    const scopes = resolveAuthScopes(resolveBaseScopes(options.allowed_scopes), auth);
     if (scopes.length === 0) {
       safeEmitTelemetry(options.on_telemetry, {
         transport: "mcp_http",
@@ -480,7 +490,6 @@ export function createContextBriefHttpHandler(
       ? options.path
       : CONTEXT_BRIEF_HTTP_DEFAULT_PATH;
   const maxBody = bodyLimit(options.max_body_bytes, CONTEXT_BRIEF_HTTP_MAX_BODY_BYTES);
-  const baseScopes = Array.isArray(options.allowed_scopes) ? options.allowed_scopes : [];
 
   return async function handleContextBriefHttp(req, res): Promise<boolean> {
     if (!matchesPath(req, path)) return false;
@@ -507,7 +516,7 @@ export function createContextBriefHttpHandler(
       sendJson(res, 401, { error: "AUTH_REQUIRED" }, { "WWW-Authenticate": "Bearer" });
       return true;
     }
-    const scopes = resolveAuthScopes(baseScopes, auth);
+    const scopes = resolveAuthScopes(resolveBaseScopes(options.allowed_scopes), auth);
     if (scopes.length === 0) {
       safeEmitTelemetry(options.on_telemetry, {
         transport: "context_brief",

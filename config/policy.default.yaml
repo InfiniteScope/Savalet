@@ -14,7 +14,17 @@ ignored_dirs:
   - .nuxt
   - .savalet
   - __pycache__
+  - __MACOSX
   - .venv
+  - .idea
+  - .vscode
+  - .pytest_cache
+  - .mypy_cache
+  - .ruff_cache
+  - .turbo
+  - .cache
+  - coverage
+  - .gradle
 
 # 默认禁止读取与索引的敏感文件模式（PATH_FORBIDDEN）
 forbidden_file_patterns:

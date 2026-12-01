@@ -210,24 +210,38 @@ function sanitizeEvidenceForAdmin(evidence: Evidence): Evidence {
 }
 
 function serializeWorkspaceYaml(workspace: WorkspaceConfig): string {
-  return [
+  const lines = [
     `  - id: ${JSON.stringify(workspace.id)}`,
     `    name: ${JSON.stringify(workspace.name)}`,
     `    path: ${JSON.stringify(workspace.path)}`,
     `    visibility: ${JSON.stringify(workspace.visibility)}`,
     `    default_depth: ${JSON.stringify(workspace.default_depth)}`,
     `    allow_owner_write: ${workspace.allow_owner_write ? "true" : "false"}`,
-  ].join("\n");
+  ];
+  if (typeof workspace.embed_enabled === "boolean") {
+    lines.push(`    embed_enabled: ${workspace.embed_enabled ? "true" : "false"}`);
+  }
+  return lines.join("\n");
+}
+
+function deduplicateWorkspaces(workspaces: readonly WorkspaceConfig[]): WorkspaceConfig[] {
+  const map = new Map<string, WorkspaceConfig>();
+  for (const ws of workspaces) {
+    map.set(ws.id, ws);
+  }
+  return [...map.values()];
 }
 
 /**
  * 只回写 `workspaces` 段，保留本地配置文件的其余内容；绝不触碰 example 文件。
+ * 写盘前按 `id` 自动去重，彻底杜绝并发或重复注册造成同名工作区污染配置导致重启失败。
  * 返回是否实际落盘。
  */
 function persistLocalWorkspaces(filePath: string, workspaces: readonly WorkspaceConfig[]): boolean {
   if (basename(filePath).toLowerCase().includes("example")) return false;
-  const body = workspaces.map(serializeWorkspaceYaml).join("\n");
-  const block = workspaces.length > 0 ? `workspaces:\n${body}\n` : "workspaces: []\n";
+  const unique = deduplicateWorkspaces(workspaces);
+  const body = unique.map(serializeWorkspaceYaml).join("\n");
+  const block = unique.length > 0 ? `workspaces:\n${body}\n` : "workspaces: []\n";
   try {
     mkdirSync(dirname(filePath), { recursive: true });
     if (!existsSync(filePath)) {
@@ -1445,10 +1459,16 @@ export async function createSavaletServer(
       return { authenticated: false, method: "none" };
     }
 
+    const hasCrossOriginHeader =
+      typeof req.headers.origin === "string" &&
+      req.headers.origin.trim().length > 0 &&
+      !isSameOriginStateChange(req);
     if (
+      deployment.mode === "local" &&
       config.local_admin.enabled &&
       config.local_admin.allow_loopback_without_token &&
-      isDirectLoopback(req)
+      isDirectLoopback(req) &&
+      !hasCrossOriginHeader
     ) {
       return { authenticated: true, method: "local_auto" };
     }
@@ -1546,6 +1566,9 @@ export async function createSavaletServer(
     }
     const routingSummary = modelRegistry.getRoutingSummary();
     const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
+    const isLocalOllamaEmbed =
+      activeEmbed.protocol !== "local_hash" &&
+      /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):11434\b/i.test(activeEmbed.base_url);
     sendJson(res, 200, {
       status: ipcStatus.ok ? "ok" : "degraded",
       service: APP_SERVER_NAME,
@@ -1560,7 +1583,12 @@ export async function createSavaletServer(
         smart_routing_enabled: routingSummary.smart_routing_enabled,
       },
       embedding: {
-        provider: activeEmbed.protocol === "local_hash" ? "local_hash" : config.embedding.provider,
+        provider:
+          activeEmbed.protocol === "local_hash"
+            ? "local_hash"
+            : isLocalOllamaEmbed
+              ? "ollama_local"
+              : config.embedding.provider,
         protocol: activeEmbed.protocol,
         model: activeEmbed.model_id,
         dimensions: activeEmbed.dimensions,
@@ -2285,7 +2313,7 @@ export async function createSavaletServer(
         });
         return;
       }
-      config.workspaces = [...config.workspaces, workspace];
+      config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
       addMcpScopesForWorkspace(workspace);
       const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
@@ -2744,7 +2772,7 @@ export async function createSavaletServer(
         });
         return;
       }
-      config.workspaces = [...config.workspaces, workspace];
+      config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
       addMcpScopesForWorkspace(workspace);
       const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
       const partition = knowledgeOrg.createPartition({
@@ -2887,7 +2915,7 @@ export async function createSavaletServer(
         });
         return;
       }
-      config.workspaces = [...config.workspaces, workspace];
+      config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
       addMcpScopesForWorkspace(workspace);
       const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
       const rootRecord = {
@@ -4421,6 +4449,12 @@ export async function createSavaletServer(
     sendFailure(res, 404, "NOT_FOUND");
   }
 
+  function currentMcpBaseScopes(): string[] {
+    return config.mcp.allowed_scopes.length > 0
+      ? [...config.mcp.allowed_scopes]
+      : [...PUBLIC_GUEST_SCOPES];
+  }
+
   function authenticateInterop(req: IncomingMessage): McpHttpAuthContext | null {
     const auth = authenticateOwner(req);
     if (auth.authenticated && config.local_admin.enabled) {
@@ -4430,11 +4464,34 @@ export async function createSavaletServer(
       return {
         role: "owner",
         user_id: OWNER_USER_ID,
-        allowed_scopes: config.mcp.allowed_scopes,
+        allowed_scopes: currentMcpBaseScopes(),
       };
     }
     if (typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0) {
       return null;
+    }
+    // 本机桌面单人模式（deployment.mode === "local"）且未配置 SAVALET_OWNER_TOKEN 时：
+    // 允许本机直连回环的无头外部 Agent（Claude Code / OpenCode / Kimi Code / DSH 等，无跨域 Origin）
+    // 自动以本地主人身份接入；一旦显式配置了 SAVALET_OWNER_TOKEN 或处于 server 部署模式，
+    // 未携带合法凭据的请求仍严格降级为 guest（仅可见 blog-public，严禁暴露用户画像）。
+    const hasCrossOriginHeader =
+      typeof req.headers.origin === "string" &&
+      req.headers.origin.trim().length > 0 &&
+      !isSameOriginStateChange(req);
+    const hasExplicitOwnerToken =
+      Boolean(ownerToken) && env.SAVALET_LOCAL_EPHEMERAL_TOKEN !== "1";
+    if (
+      deployment.mode === "local" &&
+      config.local_admin.enabled &&
+      !hasExplicitOwnerToken &&
+      isDirectLoopback(req) &&
+      !hasCrossOriginHeader
+    ) {
+      return {
+        role: "owner",
+        user_id: OWNER_USER_ID,
+        allowed_scopes: currentMcpBaseScopes(),
+      };
     }
     return {
       role: "guest",
@@ -4446,9 +4503,7 @@ export async function createSavaletServer(
   const mcpHttpHandler = createMcpHttpHandler({
     ipc: options.ipc,
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),
-    allowed_scopes: config.mcp.allowed_scopes.length > 0
-      ? config.mcp.allowed_scopes
-      : [...PUBLIC_GUEST_SCOPES],
+    allowed_scopes: currentMcpBaseScopes,
     audit: activeAudit,
     now,
     authenticate: authenticateInterop,
@@ -4460,9 +4515,7 @@ export async function createSavaletServer(
   const contextBriefHttpHandler = createContextBriefHttpHandler({
     ipc: options.ipc,
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),
-    allowed_scopes: config.mcp.allowed_scopes.length > 0
-      ? config.mcp.allowed_scopes
-      : [...PUBLIC_GUEST_SCOPES],
+    allowed_scopes: currentMcpBaseScopes,
     audit: activeAudit,
     now,
     authenticate: authenticateInterop,

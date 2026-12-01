@@ -458,21 +458,40 @@ export async function runEmbeddingProbe(
     if (target.api_key.length > 0) {
       headers.Authorization = `Bearer ${target.api_key}`;
     }
-    const payload: Record<string, unknown> = {
-      model: target.model_id,
-      input: "savalet embedding connectivity test",
+    const postProbe = async (includeDimensions: boolean): Promise<{
+      res: Response;
+      json: Record<string, unknown> | null;
+    }> => {
+      const payload: Record<string, unknown> = {
+        model: target.model_id,
+        input: "savalet embedding connectivity test",
+      };
+      if (includeDimensions && target.dimensions && target.dimensions > 0) {
+        payload.dimensions = Math.floor(target.dimensions);
+      }
+      const response = await fetchImpl(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const parsed = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      return { res: response, json: parsed };
     };
-    if (target.dimensions && target.dimensions > 0) {
-      payload.dimensions = Math.floor(target.dimensions);
-    }
 
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    let { res, json } = await postProbe(Boolean(target.dimensions && target.dimensions > 0));
+    if (
+      !res.ok &&
+      target.dimensions &&
+      target.dimensions > 0 &&
+      (res.status === 400 || res.status === 422)
+    ) {
+      const retry = await postProbe(false);
+      if (retry.res.ok && retry.json) {
+        res = retry.res;
+        json = retry.json;
+      }
+    }
     if (!res.ok || !json) {
       const msg =
         json && typeof json.error === "object" && json.error !== null && "message" in json.error
@@ -1157,10 +1176,13 @@ export function createModelRegistryStore(
       if (!modelId) {
         throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
       }
+      const isLoopbackBase = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl);
       const apiKey =
         typeof input.api_key === "string" && input.api_key.trim().length > 0
           ? input.api_key.trim()
-          : state.embedding.api_key;
+          : isLoopbackBase
+            ? ""
+            : state.embedding.api_key;
       const requestedDim =
         typeof input.dimensions === "number" && Number.isFinite(input.dimensions) && input.dimensions > 0
           ? Math.floor(input.dimensions)
@@ -1214,12 +1236,15 @@ export function createModelRegistryStore(
       if (!modelId) {
         throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
       }
+      const isLoopbackBase = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl);
       const apiKey =
         protocol === "local_hash"
           ? ""
           : typeof input.api_key === "string" && input.api_key.trim().length > 0
             ? input.api_key.trim()
-            : state.embedding.api_key;
+            : isLoopbackBase
+              ? ""
+              : state.embedding.api_key;
 
       const fp = fingerprintOf([protocol, baseUrl, apiKey, modelId]);
       const ticket = consumeTicket(input.test_token, "embedding", fp);

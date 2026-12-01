@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import type {
   ContextBriefRequest,
   Evidence,
@@ -607,7 +609,15 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         scope_filter: requested,
         include_drafts: booleanArg(args, "include_drafts"),
       });
-      return textResult(exported);
+      const conciseText =
+        typeof exported.markdown_snippet === "string" && exported.markdown_snippet.trim().length > 0
+          ? exported.markdown_snippet.trim()
+          : "（当前场景暂无生效用户偏好）";
+      // content 仅返回可直接阅读的精炼 Markdown，消除 4x JSON 冗余；完整结构化字段通过 structuredContent 提供。
+      return {
+        content: [{ type: "text", text: conciseText }],
+        structuredContent: exported as unknown as Record<string, unknown>,
+      };
     } catch {
       return toolError("PROFILE_EXPORT_FAILED");
     }
@@ -627,10 +637,10 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         },
         args as unknown as ContextBriefRequest,
       );
-      // 同时返回：content 为结构化 JSON（内含可直接注入的 rendered_markdown），
-      // structuredContent 供 2025-06-18 及以上的客户端直接读取字段。
+      // content 仅输出按预算裁剪的 rendered_markdown，避免与 structuredContent 双重序列化造成 2x+ Token 膨胀；
+      // MCP 2025-06-18 及以上的客户端可直接读取 structuredContent 获取 evidences / doc_id / estimated_tokens。
       return {
-        content: [{ type: "text", text: JSON.stringify(response) }],
+        content: [{ type: "text", text: response.rendered_markdown }],
         structuredContent: response as unknown as Record<string, unknown>,
       };
     } catch (error) {
@@ -655,7 +665,8 @@ export function createMcpServer(options: McpServerOptions): McpServer {
     if (typeof scope !== "string") return toolError("INVALID_ARGUMENTS");
     // 公开作用域永远不能承载私人画像；越权作用域直接拒绝。
     if (scope === "blog-public") return toolError("ACTION_FORBIDDEN");
-    if (!allowedScopes.includes(scope)) return toolError("SCOPE_FORBIDDEN");
+    const isOwnerDomainScope = role === "owner" && /^domain:[a-z0-9_-]{2,40}$/.test(scope);
+    if (!allowedScopes.includes(scope) && !isOwnerDomainScope) return toolError("SCOPE_FORBIDDEN");
 
     const categoryValue = args.category;
     if (typeof categoryValue !== "string" || !PROFILE_CATEGORIES.has(categoryValue as UserProfileCategory)) {
@@ -867,10 +878,130 @@ export interface McpEnvOptions {
   profile_storage_path: string | null;
 }
 
+/**
+ * 推导 Savalet 仓库根目录：优先 `SAVALET_HOME` 或 `SAVALET_CONFIG` 所在仓库，
+ * 其次按当前模块路径（`apps/mcp-server/src/index.ts` -> 上溯三级）定位，
+ * 绝不把外部 Agent 的工作目录（`process.cwd()`）误当成 Savalet 数据目录。
+ */
+function resolveSavaletRootDir(env: Record<string, string | undefined>): string {
+  const explicitHome = env.SAVALET_HOME?.trim();
+  if (explicitHome) return resolve(explicitHome);
+  const explicitConfig = env.SAVALET_CONFIG?.trim();
+  if (explicitConfig) {
+    const abs = resolve(explicitConfig);
+    const parent = dirname(abs);
+    if (parent.toLowerCase().endsWith("\\config") || parent.toLowerCase().endsWith("/config")) {
+      return dirname(parent);
+    }
+    return parent;
+  }
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  return resolve(moduleDir, "../../..");
+}
+
+interface DiscoveredLocalConfig {
+  ipc_endpoint?: string;
+  allowed_scopes: string[];
+  profile_storage_path?: string;
+}
+
+/**
+ * 轻量解析 Savalet 本地 YAML（仅抽取 ipc.endpoint、storage.data_dir 与 workspaces 作用域，
+ * 绝不读取密钥或依赖外部 YAML 库），让 stdio 模式在不同项目目录下也能开箱即用。
+ */
+function discoverLocalMcpConfig(
+  savaletRoot: string,
+  env: Record<string, string | undefined>,
+): DiscoveredLocalConfig {
+  const candidates: string[] = [];
+  if (env.SAVALET_CONFIG?.trim()) {
+    candidates.push(resolve(env.SAVALET_CONFIG.trim()));
+  }
+  candidates.push(
+    resolve(savaletRoot, "config/savalet.local.yaml"),
+    resolve(savaletRoot, "config/savalet.local.yml"),
+    resolve(savaletRoot, "config/savalet.example.yaml"),
+  );
+  const configPath = candidates.find((candidate) => existsSync(candidate));
+  if (!configPath) {
+    return {
+      allowed_scopes: ["blog-public", "global"],
+      profile_storage_path: resolve(savaletRoot, ".savalet/data/user-profile.json"),
+    };
+  }
+
+  let text = "";
+  try {
+    text = readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
+  } catch {
+    return {
+      allowed_scopes: ["blog-public", "global"],
+      profile_storage_path: resolve(savaletRoot, ".savalet/data/user-profile.json"),
+    };
+  }
+
+  const unquote = (raw: string): string => {
+    const trimmed = raw.trim().replace(/\s+#.*$/, "").trim();
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+    ) {
+      return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+  };
+
+  let section = "";
+  let ipcEndpoint: string | undefined;
+  let dataDir = "./.savalet/data";
+  const scopes = new Set<string>(["blog-public", "global"]);
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    if (indent === 0) {
+      const m = /^([A-Za-z0-9_-]+)\s*:/.exec(trimmed);
+      section = m?.[1] ?? "";
+      continue;
+    }
+    if (section === "ipc") {
+      const m = /^endpoint\s*:\s*(.+)$/.exec(trimmed);
+      if (m?.[1]) ipcEndpoint = unquote(m[1]);
+    } else if (section === "storage") {
+      const m = /^data_dir\s*:\s*(.+)$/.exec(trimmed);
+      if (m?.[1]) dataDir = unquote(m[1]);
+    } else if (section === "workspaces") {
+      const idMatch = /^(?:-\s*)?id\s*:\s*(.+)$/.exec(trimmed);
+      if (idMatch?.[1]) {
+        const wsId = unquote(idMatch[1]);
+        if (wsId.length > 0) {
+          scopes.add(`ws:${wsId}`);
+          if (wsId.startsWith("ws_")) scopes.add(`ws:${wsId.slice(3)}`);
+        }
+      }
+      const visMatch = /^(?:-\s*)?visibility\s*:\s*(.+)$/.exec(trimmed);
+      if (visMatch?.[1]) {
+        const vis = unquote(visMatch[1]);
+        if (vis.length > 0 && SCOPE_PATTERN.test(vis)) scopes.add(vis);
+      }
+    }
+  }
+
+  return {
+    ...(ipcEndpoint ? { ipc_endpoint: ipcEndpoint } : {}),
+    allowed_scopes: [...scopes],
+    profile_storage_path: resolve(savaletRoot, dataDir, "user-profile.json"),
+  };
+}
+
 export function loadMcpEnvOptions(
   env: Record<string, string | undefined> = process.env,
 ): McpEnvOptions {
-  const endpoint = env.SAVALET_IPC_ENDPOINT ?? "http://127.0.0.1:8788";
+  const savaletRoot = resolveSavaletRootDir(env);
+  const discovered = discoverLocalMcpConfig(savaletRoot, env);
+
+  const endpoint = env.SAVALET_IPC_ENDPOINT ?? discovered.ipc_endpoint ?? "http://127.0.0.1:8788";
   let parsed: URL;
   try {
     parsed = new URL(endpoint);
@@ -880,17 +1011,21 @@ export function loadMcpEnvOptions(
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("SAVALET_IPC_ENDPOINT 只允许 http/https");
   }
-  const scopes = (env.SAVALET_MCP_ALLOWED_SCOPES ?? "blog-public,global")
-    .split(",")
-    .map((scope) => scope.trim())
-    .filter((scope) => scope.length > 0);
+  const scopes =
+    typeof env.SAVALET_MCP_ALLOWED_SCOPES === "string" &&
+    env.SAVALET_MCP_ALLOWED_SCOPES.trim().length > 0
+      ? env.SAVALET_MCP_ALLOWED_SCOPES.split(",")
+          .map((scope) => scope.trim())
+          .filter((scope) => scope.length > 0)
+      : discovered.allowed_scopes;
   return {
     ipc_endpoint: endpoint,
     allowed_scopes: scopes.length > 0 ? scopes : ["blog-public"],
     user_id: env.SAVALET_MCP_USER_ID ?? "owner",
     profile_storage_path:
       env.SAVALET_PROFILE_USER_PATH ??
-      resolve(process.cwd(), ".savalet/data/user-profile.json"),
+      discovered.profile_storage_path ??
+      resolve(savaletRoot, ".savalet/data/user-profile.json"),
   };
 }
 

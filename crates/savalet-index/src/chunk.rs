@@ -105,7 +105,79 @@ pub(crate) fn is_cjk(ch: char) -> bool {
     )
 }
 
-/// 把用户查询转成安全的 FTS5 表达式。
+/// 渐进降级（AND -> 强词项 OR -> 中文二元组 OR）词法检索所需的查询结构。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaxedFtsQuery {
+    /// 第二阶段：仅包含高辨识度完整词项的 `OR` 表达式（毫秒级，避免展开泛化二元组拖慢大代码仓）。
+    pub strong_fts_expr: Option<String>,
+    /// 第三阶段兜底：包含中文二元组的 `OR` 表达式（仅在第二阶段命中不足时触发）。
+    pub fts_expr: String,
+    /// 去重后的全部检索词/中文二元组，用于覆盖度打分与过滤假阳性。
+    pub match_terms: Vec<String>,
+    /// 较强辨识度词项（英文/数字词或 2–5 字中文短词），命中时权重更高。
+    pub strong_terms: Vec<String>,
+}
+
+const CN_STOP_PHRASES: &[&str] = &[
+    "有哪些", "有什么", "怎么做", "怎么用", "是什么", "能不能", "是不是", "为什么",
+    "该如何", "怎么", "怎样", "如何", "什么", "很多", "大量", "里面", "里的", "里有",
+    "以及", "或者", "可以", "应该", "帮我", "请问", "一下", "这个", "那个", "进行",
+    "关于", "一个", "一些", "比较", "非常", "是否", "用于", "的话", "还是", "但是",
+    "而且", "并且", "如果", "然后", "通过", "使用", "其中",
+];
+
+const EN_STOP_WORDS: &[&str] = &[
+    "the", "a", "an", "of", "in", "to", "for", "and", "or", "is", "are", "was", "were",
+    "be", "been", "how", "what", "why", "where", "when", "with", "on", "at", "by", "from",
+    "can", "does", "do", "this", "that", "these", "those", "into", "about",
+];
+
+fn is_cn_stop_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '吗' | '呢' | '啊' | '吧' | '呀' | '哦' | '嘛' | '里' | '把' | '被'
+            | '给' | '让' | '很' | '都' | '也' | '挺' | '咱' | '您' | '谁' | '哪' | '啥'
+            | '咋' | '么' | '哈' | '该' | '和' | '与' | '或' | '跟' | '及' | '在' | '找'
+            | '有' | '多' | '是' | '用'
+    )
+}
+
+fn split_cjk_segments(run: &[char]) -> Vec<String> {
+    let raw: String = run.iter().collect();
+    let mut masked = raw;
+    for phrase in CN_STOP_PHRASES {
+        if masked.contains(phrase) {
+            masked = masked.replace(phrase, " ");
+        }
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in masked.chars() {
+        if ch.is_whitespace() || is_cn_stop_char(ch) {
+            if !cur.is_empty() {
+                segments.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn cjk_phrase_fts(segment: &str) -> String {
+    let phrase = segment
+        .chars()
+        .map(|ch| ch.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("\"{phrase}\"")
+}
+
+/// 把用户查询转成安全的 FTS5 严格表达式（第一阶段：精确短语 AND）。
 ///
 /// 只输出由字母、数字、下划线或 CJK 字符组成的 token，杜绝把用户输入
 /// 直接拼进 MATCH 造成语法错误或查询注入。
@@ -134,6 +206,138 @@ pub fn build_fts_query(query: &str) -> Option<String> {
     } else {
         Some(terms.join(" AND "))
     }
+}
+
+/// 构造第二阶段渐进降级查询（中文停用词切分 + 二元组 + 英文词项 `OR`）。
+///
+/// 解决多词查询与中文自然语言问句在严格 `AND` 下 0 命中的问题；
+/// 返回的 `match_terms` 与 `strong_terms` 供索引层做词项覆盖度重排与噪声过滤。
+pub fn build_fts_relaxed_query(query: &str) -> Option<RelaxedFtsQuery> {
+    let mut strong_fts_terms: Vec<String> = Vec::new();
+    let mut fts_terms: Vec<String> = Vec::new();
+    let mut match_terms: Vec<String> = Vec::new();
+    let mut strong_terms: Vec<String> = Vec::new();
+
+    let push_unique = |list: &mut Vec<String>, item: String| {
+        if !item.is_empty() && !list.contains(&item) {
+            list.push(item);
+        }
+    };
+
+    let is_pure_year_or_digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+
+    let mut word = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_ascii = |w: &mut String,
+                       strong_fts: &mut Vec<String>,
+                       fts: &mut Vec<String>,
+                       matches: &mut Vec<String>,
+                       strong: &mut Vec<String>| {
+        if w.is_empty() {
+            return;
+        }
+        let token = std::mem::take(w);
+        if token.len() >= 2 && !EN_STOP_WORDS.contains(&token.as_str()) {
+            let quoted = format!("\"{token}\"");
+            if !is_pure_year_or_digits(&token) && !strong_fts.contains(&quoted) {
+                strong_fts.push(quoted.clone());
+            }
+            if !fts.contains(&quoted) {
+                fts.push(quoted);
+            }
+            if !matches.contains(&token) {
+                matches.push(token.clone());
+            }
+            if !strong.contains(&token) {
+                strong.push(token);
+            }
+        }
+    };
+
+    let flush_cjk = |run: &mut Vec<char>,
+                     strong_fts: &mut Vec<String>,
+                     fts: &mut Vec<String>,
+                     matches: &mut Vec<String>,
+                     strong: &mut Vec<String>| {
+        if run.is_empty() {
+            return;
+        }
+        let segments = split_cjk_segments(run);
+        run.clear();
+        for seg in segments {
+            let chars: Vec<char> = seg.chars().collect();
+            if chars.len() < 2 {
+                continue;
+            }
+            if chars.len() <= 5 {
+                let expr = cjk_phrase_fts(&seg);
+                if !strong_fts.contains(&expr) {
+                    strong_fts.push(expr.clone());
+                }
+                if !fts.contains(&expr) {
+                    fts.push(expr);
+                }
+                if !matches.contains(&seg) {
+                    matches.push(seg.clone());
+                }
+                if !strong.contains(&seg) {
+                    strong.push(seg.clone());
+                }
+            }
+            if chars.len() >= 3 {
+                for pair in chars.windows(2) {
+                    let bigram: String = pair.iter().collect();
+                    let expr = cjk_phrase_fts(&bigram);
+                    if !fts.contains(&expr) {
+                        fts.push(expr);
+                    }
+                    if !matches.contains(&bigram) {
+                        matches.push(bigram);
+                    }
+                }
+            }
+        }
+    };
+
+    for ch in query.chars() {
+        if is_cjk(ch) {
+            flush_ascii(&mut word, &mut strong_fts_terms, &mut fts_terms, &mut match_terms, &mut strong_terms);
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() || ch == '_' {
+            flush_cjk(&mut cjk_run, &mut strong_fts_terms, &mut fts_terms, &mut match_terms, &mut strong_terms);
+            word.extend(ch.to_lowercase());
+        } else {
+            flush_ascii(&mut word, &mut strong_fts_terms, &mut fts_terms, &mut match_terms, &mut strong_terms);
+            flush_cjk(&mut cjk_run, &mut strong_fts_terms, &mut fts_terms, &mut match_terms, &mut strong_terms);
+        }
+    }
+    flush_ascii(&mut word, &mut strong_fts_terms, &mut fts_terms, &mut match_terms, &mut strong_terms);
+    flush_cjk(&mut cjk_run, &mut strong_fts_terms, &mut fts_terms, &mut match_terms, &mut strong_terms);
+
+    // 兜底：若去停用词后没有任何词（例如单字查询），退回原始词项。
+    if fts_terms.is_empty() {
+        let fallback = build_fts_query(query)?;
+        push_unique(&mut fts_terms, fallback);
+    }
+
+    // 按词项长度降序保留高辨识度强词项，控制单次 OR 子句数确保 160k 分块仍保持毫秒级。
+    strong_fts_terms.sort_by(|a, b| b.len().cmp(&a.len()));
+    strong_fts_terms.truncate(8);
+    let strong_fts_expr = if strong_fts_terms.is_empty() {
+        None
+    } else {
+        Some(strong_fts_terms.join(" OR "))
+    };
+
+    fts_terms.truncate(14);
+
+    Some(RelaxedFtsQuery {
+        strong_fts_expr,
+        fts_expr: fts_terms.join(" OR "),
+        match_terms,
+        strong_terms,
+    })
 }
 
 fn flush_query_word(word: &mut String, terms: &mut Vec<String>) {
@@ -254,6 +458,22 @@ mod tests {
             Some("\"tarjan\" AND \"算 法\"")
         );
         assert!(build_fts_query("  !!  ").is_none());
+    }
+
+    #[test]
+    fn relaxed_fts_query_segments_multi_term_and_natural_chinese() {
+        let multi = build_fts_relaxed_query("层次分析法 AHP 权重矩阵 一致性检验").unwrap();
+        assert!(multi.fts_expr.contains(" OR "));
+        assert!(multi.strong_terms.iter().any(|t| t == "层次分析法"));
+        assert!(multi.strong_terms.iter().any(|t| t == "ahp"));
+        assert!(multi.strong_terms.iter().any(|t| t == "权重矩阵"));
+        assert!(multi.strong_terms.iter().any(|t| t == "一致性检验"));
+
+        let natural = build_fts_relaxed_query("数据表里有很多空值和离群点该怎么预处理").unwrap();
+        assert!(natural.match_terms.iter().any(|t| t == "空值"));
+        assert!(natural.match_terms.iter().any(|t| t == "离群"));
+        assert!(natural.match_terms.iter().any(|t| t == "预处理"));
+        assert!(!natural.match_terms.iter().any(|t| t.contains("怎么")));
     }
 
     #[test]

@@ -47,6 +47,8 @@ export interface WorkspaceConfig {
   visibility: string;
   default_depth: string;
   allow_owner_write: boolean;
+  /** 可选的工作区级向量化开关：`false` 显式跳过向量生成，仅走 FTS5 词法索引。 */
+  embed_enabled?: boolean;
 }
 
 export interface LlmConfig {
@@ -539,6 +541,8 @@ function normalizeWorkspaces(value: unknown): WorkspaceConfig[] {
       throw new ConfigError(`工作区 ${id} 缺少 path`);
     }
     const depth = stringOf(item.default_depth, "deep-index");
+    const embedEnabled =
+      typeof item.embed_enabled === "boolean" ? item.embed_enabled : undefined;
     workspaces.push({
       id,
       name: stringOf(item.name, id),
@@ -546,6 +550,7 @@ function normalizeWorkspaces(value: unknown): WorkspaceConfig[] {
       visibility: stringOf(item.visibility, "owner-private"),
       default_depth: ALLOWED_DEPTHS.has(depth) ? depth : "deep-index",
       allow_owner_write: booleanOf(item.allow_owner_write, false),
+      ...(embedEnabled !== undefined ? { embed_enabled: embedEnabled } : {}),
     });
   }
   return workspaces;

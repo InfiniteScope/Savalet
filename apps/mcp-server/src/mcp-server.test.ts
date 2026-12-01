@@ -894,3 +894,87 @@ test("savalet_get_user_profile supports scenario domain filtering for owner and 
   assert.equal((denied.result as { isError?: boolean }).isError, true);
   assert.equal(toolPayload(denied).error, "ACTION_FORBIDDEN");
 });
+
+test("savalet_brief and savalet_get_user_profile avoid JSON double bloat in content text", async () => {
+  const { server } = makeServer();
+  const profRes = await rpc(server, "tools/call", {
+    name: "savalet_get_user_profile",
+    arguments: { domain: "math_modeling" },
+  });
+  const profText = (profRes.result as { content: Array<{ text: string }> }).content[0]!.text;
+  assert.ok(!profText.trim().startsWith("{"), "profile content[0].text should be concise Markdown");
+  assert.match(profText, /用户画像/);
+  assert.equal(toolPayload(profRes).schema_version, "savalet.user_profile.v1");
+
+  const briefRes = await rpc(server, "tools/call", {
+    name: "savalet_brief",
+    arguments: { query: "笔记", max_chars: 1200, include_profile: true },
+  });
+  const briefText = (briefRes.result as { content: Array<{ text: string }> }).content[0]!.text;
+  assert.ok(!briefText.trim().startsWith("{"), "brief content[0].text should be rendered_markdown");
+  assert.equal(briefText, toolPayload(briefRes).rendered_markdown);
+});
+
+test("savalet_propose_profile_draft allows domain:* scopes for owner while forcing draft", async () => {
+  const { server, profile } = makeServer();
+  const res = await rpc(server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: {
+      scope: "domain:open_source",
+      category: "communication",
+      key: "concise_diff",
+      value: "开源协作优先输出最小补丁",
+      source_session_id: "ses_ext_1",
+      excerpt: "做开源项目尽量给最小改动",
+    },
+  });
+  assert.notEqual((res.result as { isError?: boolean }).isError, true);
+  const payload = toolPayload(res);
+  assert.equal(payload.status, "draft");
+  assert.equal(payload.scope, "domain:open_source");
+  assert.equal(profile.upserts.at(-1)?.origin, "inferred");
+
+  const guest = makeServer({ role: "guest", allowed_scopes: ["blog-public"] });
+  const guestDenied = await rpc(guest.server, "tools/call", {
+    name: MCP_DRAFT_TOOL_NAME,
+    arguments: {
+      scope: "domain:open_source",
+      category: "communication",
+      key: "evil",
+      value: "nope",
+      source_session_id: "ses_guest",
+      excerpt: "nope",
+    },
+  });
+  assert.equal((guestDenied.result as { isError?: boolean }).isError, true);
+});
+
+test("createMcpHttpHandler supports dynamic allowed_scopes getter for newly mounted workspaces", async () => {
+  let scopes = ["blog-public"];
+  const handler = createMcpHttpHandler({
+    ipc: makeIpc(),
+    allowed_scopes: () => scopes,
+    authenticate: () => ({ role: "owner", user_id: "owner" }),
+  });
+  await withHttpServer(handler, async (base) => {
+    const before = await postJson(`${base}/mcp`, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "savalet_brief", arguments: { query: "笔记" } },
+    });
+    assert.deepEqual(toolPayload((await before.json()) as JsonRpcResponse).scopes_used, ["blog-public"]);
+
+    scopes = ["blog-public", "ws:notes"];
+    const after = await postJson(`${base}/mcp`, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "savalet_brief", arguments: { query: "笔记" } },
+    });
+    assert.deepEqual(toolPayload((await after.json()) as JsonRpcResponse).scopes_used, [
+      "blog-public",
+      "ws:notes",
+    ]);
+  });
+});

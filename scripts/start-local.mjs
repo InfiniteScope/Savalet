@@ -50,6 +50,9 @@ const ownerTokenConfigured = Boolean(readOwnerToken(config, process.env));
 let generatedOwnerToken = false;
 if (!ownerTokenConfigured && config.deployment.mode === "local") {
   process.env[config.local_admin.owner_token_env] = randomBytes(32).toString("base64url");
+  // 标记该 Token 为本机零配置启动器自动生成的内存密钥，让本机直连回环的无头外部 Agent
+  // （Claude Code / OpenCode / Kimi Code / DSH）无需手工抄密钥即可正常读取主人知识库与画像。
+  process.env.SAVALET_LOCAL_EPHEMERAL_TOKEN = "1";
   generatedOwnerToken = true;
 }
 
