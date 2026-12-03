@@ -5,9 +5,11 @@ import type {
   KnowledgeGroup,
   KnowledgeOrganization,
   KnowledgePartition,
+  PartitionRagOverrides,
   PartitionRoot,
 } from "@savalet/contracts";
 import type { WorkspaceConfig } from "./config.ts";
+import { normalizePartitionRagOverrides } from "./rag-settings.ts";
 
 /**
  * 知识库分区（Partition）与分组（Group）持久化存储。
@@ -62,6 +64,8 @@ export interface UpdatePartitionInput {
   name?: string;
   description?: string | null;
   group_id?: string | null;
+  /** 分区级 RAG 独立覆盖配置；传入 `null` 或空对象则清空并恢复继承全局设置。 */
+  rag_overrides?: PartitionRagOverrides | null;
 }
 
 export interface KnowledgeOrgStore {
@@ -180,6 +184,7 @@ function normalizeLoadedState(raw: unknown): KnowledgeOrganization {
       const groupId =
         typeof p.group_id === "string" && groupIds.has(p.group_id) ? p.group_id : null;
       const description = cleanDescription(p.description);
+      const ragOverrides = normalizePartitionRagOverrides(p.rag_overrides);
       partitions.push({
         id,
         name,
@@ -188,6 +193,7 @@ function normalizeLoadedState(raw: unknown): KnowledgeOrganization {
         group_id: groupId,
         ...(p.protected === true || isPublicScope(scope) ? { protected: true } : {}),
         roots,
+        ...(ragOverrides ? { rag_overrides: ragOverrides } : {}),
         created_at: typeof p.created_at === "string" ? p.created_at : new Date(0).toISOString(),
         updated_at: typeof p.updated_at === "string" ? p.updated_at : new Date(0).toISOString(),
       });
@@ -497,6 +503,15 @@ export function createKnowledgeOrgStore(options: KnowledgeOrgStoreOptions): Know
         throw new KnowledgeOrgError("GROUP_NOT_FOUND", "指定的分组不存在。", 404);
       }
       partition.group_id = input.group_id;
+    }
+    if (input.rag_overrides !== undefined) {
+      if (input.rag_overrides === null) {
+        delete partition.rag_overrides;
+      } else {
+        const normalized = normalizePartitionRagOverrides(input.rag_overrides);
+        if (normalized) partition.rag_overrides = normalized;
+        else delete partition.rag_overrides;
+      }
     }
     partition.updated_at = clock().toISOString();
     persist();

@@ -299,6 +299,50 @@ test("HTTP session APIs enforce owner-only access, inject multi-turn history int
       headers: { Authorization: `Bearer ${token}` },
     });
     assert.equal(delResp.status, 200);
+
+    // 6. 验证同一会话切换知识库范围时，session.partition_id 始终记录「上一次对话所圈定的范围」（含切回全部知识库 null）。
+    const orgResp = await fetch(`${base}/api/admin/knowledge`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(orgResp.status, 200);
+    const orgJson = (await orgResp.json()) as { partitions: Array<{ id: string }> };
+    const firstPartitionId = orgJson.partitions[0]?.id;
+    assert.ok(firstPartitionId, "应至少存在一个初始知识库分区");
+
+    const scopedTurn1 = await fetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        session_id: "sess_scope_switch",
+        message: "第一轮在指定分区内提问",
+        partition_id: firstPartitionId,
+      }),
+    });
+    assert.equal(scopedTurn1.status, 200);
+    const afterTurn1 = (await (
+      await fetch(`${base}/api/admin/sessions/sess_scope_switch`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { session: { partition_id: string | null } };
+    assert.equal(afterTurn1.session.partition_id, firstPartitionId);
+
+    // 第二轮切回「全部知识库」（partition_id: null / 省略），应覆盖更新为 null，而非滞留在创建时的分区。
+    const scopedTurn2 = await fetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        session_id: "sess_scope_switch",
+        message: "第二轮切换为全部知识库提问",
+        partition_id: null,
+      }),
+    });
+    assert.equal(scopedTurn2.status, 200);
+    const afterTurn2 = (await (
+      await fetch(`${base}/api/admin/sessions/sess_scope_switch`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { session: { partition_id: string | null } };
+    assert.equal(afterTurn2.session.partition_id, null);
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });

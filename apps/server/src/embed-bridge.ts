@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { readEmbedApiKey, type SavaletAppConfig } from "./config.ts";
+import { readEmbedApiKey, type DocumentParserConfig, type SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
 import { parseDocumentBuffer, parserFingerprint } from "./doc-parser.ts";
 import type { SavaletLogger } from "./logger.ts";
@@ -38,6 +38,11 @@ export interface EmbedBridgeOptions {
   savalet_logger?: SavaletLogger;
   /** 可选实时配置解析器（接入 ModelRegistryStore 后无需重启即可热切换 Embedding）。 */
   resolve_embedding?: () => ActiveEmbeddingTarget;
+  /** 可选实时文档解析配置解析器（接入 RagSettingsStore 后无需重启即可热切换内置 / MinerU 解析器）。 */
+  resolve_document_parser?: () => {
+    config: DocumentParserConfig;
+    env: Record<string, string | undefined>;
+  };
 }
 
 export interface EmbedBridgeServer {
@@ -111,6 +116,10 @@ export function createEmbeddingBridgeServer(
       dimensions: config.embedding.dimensions,
     };
   };
+  const resolveParser = () =>
+    options.resolve_document_parser
+      ? options.resolve_document_parser()
+      : { config: config.document_parser, env };
   const bridgeUrl = new URL(config.embedding.bridge_endpoint);
   const parseUrl = new URL(config.document_parser.bridge_endpoint);
   const defaultPort = Number(bridgeUrl.port || 8789);
@@ -137,6 +146,7 @@ export function createEmbeddingBridgeServer(
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/health") {
       const active = resolveTarget();
+      const activeParser = resolveParser().config;
       sendJson(res, 200, {
         status: "ok",
         provider: active.protocol === "local_hash" ? "local_hash" : config.embedding.provider,
@@ -145,9 +155,9 @@ export function createEmbeddingBridgeServer(
         dimensions: active.dimensions,
         has_api_key: Boolean(active.api_key),
         document_parser: {
-          provider: config.document_parser.provider,
-          fingerprint: parserFingerprint(config.document_parser),
-          max_file_mb: config.document_parser.max_file_mb,
+          provider: activeParser.provider,
+          fingerprint: parserFingerprint(activeParser),
+          max_file_mb: activeParser.max_file_mb,
         },
       });
       return;
@@ -169,12 +179,13 @@ export function createEmbeddingBridgeServer(
       const mime = typeof body.mime === "string" ? body.mime.trim() : "";
       const bytes = Buffer.from(body.content_base64, "base64");
       const startedAt = Date.now();
+      const activeParser = resolveParser();
       try {
         const result = await parseDocumentBuffer(bytes, {
           fileName,
           mime,
-          config: config.document_parser,
-          env,
+          config: activeParser.config,
+          env: activeParser.env,
           fetchImpl,
         });
         const durationMs = Date.now() - startedAt;

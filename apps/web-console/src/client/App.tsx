@@ -29,10 +29,12 @@ import {
   exportPersistedSession,
   exportProfile,
   fetchAgentTelemetry,
+  fetchHarnessSettings,
   fetchHealth,
   fetchKnowledgeOrg,
   fetchModelRegistry,
   fetchProfile,
+  fetchRagSettings,
   fetchSessionDetail,
   fetchSessions,
   fetchWorkspaces,
@@ -68,6 +70,12 @@ import {
   subscribeSystemTheme,
 } from "./lib/theme.ts";
 import type { FontScale, Theme, ThemeMode, UiLanguage } from "./lib/theme.ts";
+import {
+  applyUiPreferencesToDom,
+  readUiPreferences,
+  writeUiPreferences,
+  type UiPreferences,
+} from "./lib/ui-prefs.ts";
 import { clearLegacyToken, readLegacyToken, writeLegacyToken } from "./lib/storage.ts";
 import type {
   AnswerUsage,
@@ -78,14 +86,17 @@ import type {
   ChatPermissionMode,
   CompactionCheckpoint,
   EvidenceSummary,
+  HarnessSettingsSnapshot,
   HealthPayload,
   KnowledgeGroup,
   KnowledgePartitionInfo,
   ManualProfileInput,
   ModelRegistrySnapshot,
+  PartitionRagOverrides,
   PendingApproval,
   PersistedSessionMessage,
   ProfileEntry,
+  RagSettingsSnapshot,
   SessionContextStats,
   SessionSummaryItem,
   TraceStep,
@@ -103,6 +114,7 @@ import { ProfileSection } from "./components/OwnerPanels.tsx";
 import { TelemetryView } from "./components/TelemetryView.tsx";
 import { AtlasView } from "./components/AtlasView.tsx";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
+import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import {
   ApprovalDialog,
@@ -112,15 +124,26 @@ import {
   type DirectoryImportMode,
 } from "./components/Dialogs.tsx";
 import {
+  SESSION_GROUP_MODE_META,
+  groupSessions,
+  nextSessionGroupMode,
+  readSessionGroupMode,
+  writeSessionGroupMode,
+  type SessionGroupMode,
+} from "./lib/session-grouping.ts";
+import {
   ActivityIcon,
+  ArchiveIcon,
   AtlasIcon,
+  CreatedCalendarIcon,
   EditIcon,
-  FolderIcon,
   GuideArrowIcon,
   LeftPanelIcon,
   MoonIcon,
   PanelIcon,
   PlusIcon,
+  RecentClockIcon,
+  ScopeFolderIcon,
   SearchIcon,
   SettingsIcon,
   SunIcon,
@@ -338,7 +361,14 @@ export function App() {
   });
   const [rightTab, setRightTab] = useState<RightTab>("evidence");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>("appearance");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [settingsModelSubTab, setSettingsModelSubTab] = useState<ModelConfigSubTab>("llm");
+  const [recallPartitionId, setRecallPartitionId] = useState<string | null>(null);
+  const [ragSettings, setRagSettings] = useState<RagSettingsSnapshot | null>(null);
+  const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => readUiPreferences());
+  const [harnessSettings, setHarnessSettings] = useState<HarnessSettingsSnapshot | null>(null);
+  const harnessDefaultsAppliedRef = useRef(false);
+  const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   // ---------- 服务健康与提示 ----------
   const [health, setHealth] = useState<HealthPayload | null>(null);
@@ -354,6 +384,9 @@ export function App() {
   const [sessionId, setSessionId] = useState(() => readRememberedSessionId() || newSessionId());
   const [savedSessions, setSavedSessions] = useState<SessionSummaryItem[]>([]);
   const [sessionQuery, setSessionQuery] = useState("");
+  const [sessionGroupMode, setSessionGroupMode] = useState<SessionGroupMode>(() =>
+    readSessionGroupMode(),
+  );
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [activeSessionStats, setActiveSessionStats] = useState<SessionContextStats | null>(null);
@@ -387,7 +420,9 @@ export function App() {
 
   // ---------- 点击式证据定位（彻底取消悬停滚动）与手写风格辅助线 ----------
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
-  const [guideLinesEnabled, setGuideLinesEnabled] = useState(false);
+  const [guideLinesEnabled, setGuideLinesEnabled] = useState(
+    () => readUiPreferences().default_citation_guides,
+  );
 
   // ---------- 知识库分区/分组与画像 ----------
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
@@ -458,6 +493,22 @@ export function App() {
   useEffect(() => {
     applyLanguage(language, false);
   }, [language]);
+
+  useEffect(() => {
+    applyUiPreferencesToDom(uiPrefs);
+  }, [uiPrefs]);
+
+  const handleUiPrefsChange = useCallback((patch: Partial<UiPreferences>) => {
+    setUiPrefs((prev) => {
+      const next: UiPreferences = { ...prev, ...patch };
+      writeUiPreferences(next);
+      applyUiPreferencesToDom(next);
+      return next;
+    });
+    if (typeof patch.default_citation_guides === "boolean") {
+      setGuideLinesEnabled(patch.default_citation_guides);
+    }
+  }, []);
 
   const handleThemeModeChange = useCallback((mode: ThemeMode) => {
     setThemeMode(mode);
@@ -643,6 +694,31 @@ export function App() {
     }
   }, [isOwner]);
 
+  const loadRagSettings = useCallback(async () => {
+    if (!isOwner) return;
+    try {
+      const snapshot = await fetchRagSettings();
+      setRagSettings(snapshot);
+    } catch {
+      // RAG 设置暂不可用时沿用安全默认值。
+    }
+  }, [isOwner]);
+
+  const loadHarnessSettings = useCallback(async () => {
+    if (!isOwner) return;
+    try {
+      const snapshot = await fetchHarnessSettings();
+      setHarnessSettings(snapshot);
+      if (!harnessDefaultsAppliedRef.current) {
+        harnessDefaultsAppliedRef.current = true;
+        setPermissionMode(snapshot.safety.default_permission_mode);
+        setStrictGrounding(snapshot.safety.default_strict_grounding);
+      }
+    } catch {
+      // Harness 个性化设置暂不可用时沿用默认。
+    }
+  }, [isOwner]);
+
   const handleSelectModel = useCallback(
     (modelId: string) => {
       setModelOverride(modelId);
@@ -700,6 +776,8 @@ export function App() {
     void loadProfile();
     void loadTelemetryCount();
     void loadModelRegistry();
+    void loadRagSettings();
+    void loadHarnessSettings();
     void loadSessions().then((list) => {
       if (sessionsBootstrappedRef.current || list.length === 0) return;
       sessionsBootstrappedRef.current = true;
@@ -715,6 +793,8 @@ export function App() {
     loadProfile,
     loadTelemetryCount,
     loadModelRegistry,
+    loadRagSettings,
+    loadHarnessSettings,
     loadSessions,
     openSavedSession,
   ]);
@@ -769,6 +849,7 @@ export function App() {
     setMessages([]);
     setSessionId(freshId);
     rememberSessionId(freshId);
+    setActivePartitionId("");
     setActiveSessionStats(null);
     setActiveCheckpoints([]);
     setExpandedCheckpointId(null);
@@ -777,21 +858,47 @@ export function App() {
     setSelectedEvidenceId(null);
     setServerRole(null);
     setAttachments([]);
+    if (harnessSettings) {
+      setPermissionMode(harnessSettings.safety.default_permission_mode);
+      setStrictGrounding(harnessSettings.safety.default_strict_grounding);
+    }
     setCenterView("chat");
     showToast("已开启新会话");
-  }, [showToast]);
+  }, [harnessSettings, showToast]);
 
-  // Ctrl+N 快捷新建对话
+  // 全局高频快捷键：Ctrl+N 新建对话 / Ctrl+K 搜索对话 / Ctrl+, 打开设置 / Ctrl+Shift+G 证据辅助线
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "n") {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      const key = event.key.toLowerCase();
+      if (key === "n" && !event.shiftKey) {
         event.preventDefault();
         resetConversation();
+        return;
+      }
+      if (key === "k" && !event.shiftKey && ownerView) {
+        event.preventDefault();
+        setLeftOpen(true);
+        window.setTimeout(() => {
+          sessionSearchInputRef.current?.focus();
+          sessionSearchInputRef.current?.select();
+        }, 40);
+        return;
+      }
+      if (event.key === "," && !event.shiftKey) {
+        event.preventDefault();
+        setSettingsTab((cur) => (ownerView ? cur : "appearance"));
+        setSettingsOpen(true);
+        return;
+      }
+      if (key === "g" && event.shiftKey) {
+        event.preventDefault();
+        setGuideLinesEnabled((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [resetConversation]);
+  }, [ownerView, resetConversation]);
 
   const handleRenameSession = useCallback(
     async (targetId: string, title: string): Promise<void> => {
@@ -807,6 +914,26 @@ export function App() {
       }
     },
     [loadSessions, showToast],
+  );
+
+  const handleArchiveSession = useCallback(
+    async (targetId: string): Promise<void> => {
+      try {
+        await updatePersistedSession(targetId, { archived: true });
+        const list = await loadSessions();
+        if (targetId === sessionId) {
+          if (list.length > 0 && list[0]) {
+            await openSavedSession(list[0].session_id);
+          } else {
+            resetConversation();
+          }
+        }
+        showToast("已归档对话，可在「设置 → 存储与数据」中随时恢复");
+      } catch (error) {
+        showToast(describeError(error, "归档对话失败"), "error");
+      }
+    },
+    [loadSessions, openSavedSession, resetConversation, sessionId, showToast],
   );
 
   const handleDeleteSession = useCallback(
@@ -983,7 +1110,7 @@ export function App() {
         message: text,
         session_id: sessionId,
         page_url: `${location.origin}${location.pathname}`,
-        ...(ownerView && activePartitionId.length > 0 ? { partition_id: activePartitionId } : {}),
+        ...(ownerView ? { partition_id: activePartitionId.length > 0 ? activePartitionId : null } : {}),
         ...(ownerView && modelOverride !== "auto" ? { model_override: modelOverride } : {}),
         ...(ownerView ? { permission_mode: permissionMode } : {}),
         ...(ownerView ? { strict_grounding: strictGrounding } : {}),
@@ -1105,6 +1232,22 @@ export function App() {
                   void loadProfile();
                 }, 600);
               }
+              if (
+                uiPrefs.notify_on_complete &&
+                typeof document !== "undefined" &&
+                document.hidden &&
+                typeof window !== "undefined" &&
+                "Notification" in window &&
+                Notification.permission === "granted"
+              ) {
+                try {
+                  const snippet =
+                    typeof answer.text === "string" ? answer.text.trim().slice(0, 72) : "回答已完成";
+                  new Notification("Savalet 回答已完成", { body: snippet });
+                } catch {
+                  // ignore notification failure
+                }
+              }
             },
             onError: (reasonCode) => {
               patchMessage(assistantId, (message) => ({
@@ -1165,6 +1308,8 @@ export function App() {
       permissionMode,
       sessionId,
       showToast,
+      strictGrounding,
+      uiPrefs.notify_on_complete,
     ],
   );
 
@@ -1259,16 +1404,23 @@ export function App() {
   );
 
   const handleScanPartition = useCallback(
-    async (partitionIdToScan: string): Promise<void> => {
+    async (
+      partitionIdToScan: string,
+      mode: "incremental" | "full" = "incremental",
+    ): Promise<void> => {
       try {
-        const result = await scanPartition(partitionIdToScan, "incremental");
+        const result = await scanPartition(partitionIdToScan, mode);
         const files = result.results.reduce((sum, item) => sum + Number(item.scanned_files ?? 0), 0);
         const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
         await loadKnowledgeOrg();
         setCatalogRefreshToken((token) => token + 1);
-        showToast(`分区增量扫描完成：${files} 个文件，${changes} 条变更。`);
+        showToast(
+          mode === "full"
+            ? `分区全量重建索引已启动：共 ${files} 个文件正在后台按最新分块/向量设置重算。`
+            : `分区增量扫描完成：${files} 个文件，${changes} 条变更。`,
+        );
       } catch (error) {
-        throw new Error(describeError(error, "分区扫描失败"));
+        throw new Error(describeError(error, mode === "full" ? "分区全量重建失败" : "分区扫描失败"));
       }
     },
     [loadKnowledgeOrg, showToast],
@@ -1392,7 +1544,7 @@ export function App() {
   const handleUpdatePartition = useCallback(
     async (
       partitionId: string,
-      patch: { name?: string; group_id?: string | null },
+      patch: { name?: string; group_id?: string | null; rag_overrides?: PartitionRagOverrides | null },
     ): Promise<void> => {
       await updateKnowledgePartition(partitionId, patch);
       await loadKnowledgeOrg();
@@ -1703,27 +1855,30 @@ export function App() {
     [savedSessions, sessionId],
   );
 
-  const groupedSessions = useMemo(() => {
-    const q = sessionQuery.trim().toLowerCase();
-    const partNames = new Map(knowledgePartitions.map((p) => [p.id, p.name]));
-    const groups = new Map<string, SessionSummaryItem[]>();
-    for (const item of savedSessions) {
-      const groupName =
-        (item.partition_id && partNames.get(item.partition_id)) || "全部知识库";
-      if (
-        q &&
-        !item.title.toLowerCase().includes(q) &&
-        !item.preview.toLowerCase().includes(q) &&
-        !groupName.toLowerCase().includes(q)
-      ) {
-        continue;
-      }
-      const list = groups.get(groupName) ?? [];
-      list.push(item);
-      groups.set(groupName, list);
-    }
-    return [...groups.entries()];
-  }, [savedSessions, sessionQuery, knowledgePartitions]);
+  const groupedSessions = useMemo(
+    () =>
+      groupSessions(savedSessions, {
+        mode: sessionGroupMode,
+        query: sessionQuery,
+        partitions: knowledgePartitions,
+      }),
+    [savedSessions, sessionGroupMode, sessionQuery, knowledgePartitions],
+  );
+
+  const handleCycleSessionGroupMode = useCallback(() => {
+    setSessionGroupMode((prev) => {
+      const next = nextSessionGroupMode(prev);
+      writeSessionGroupMode(next);
+      showToast(`对话分组：${SESSION_GROUP_MODE_META[next].label}`);
+      return next;
+    });
+  }, [showToast]);
+
+  const renderSessionGroupIcon = useCallback((mode: SessionGroupMode, size: number) => {
+    if (mode === "created") return <CreatedCalendarIcon width={size} height={size} />;
+    if (mode === "scope") return <ScopeFolderIcon width={size} height={size} />;
+    return <RecentClockIcon width={size} height={size} />;
+  }, []);
 
   const checkpointByIndex = useMemo(() => {
     const map = new Map<number, CompactionCheckpoint>();
@@ -1743,8 +1898,13 @@ export function App() {
   }, [health, healthChecked]);
 
   const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key !== "Enter" || event.shiftKey) return;
+    if (event.key !== "Enter") return;
     if (event.nativeEvent.isComposing) return;
+    if (uiPrefs.send_key === "ctrl_enter") {
+      if (!(event.ctrlKey || event.metaKey)) return;
+    } else if (event.shiftKey) {
+      return;
+    }
     event.preventDefault();
     void sendMessage();
   };
@@ -1755,6 +1915,8 @@ export function App() {
   };
 
   const openSettingsAt = useCallback((tab: SettingsTab) => {
+    setSettingsModelSubTab("llm");
+    setRecallPartitionId(null);
     setSettingsTab(tab);
     setSettingsOpen(true);
   }, []);
@@ -1765,9 +1927,7 @@ export function App() {
         navigatePublicAtlas(false);
         setView("guest");
       }
-      if (targetPartitionId) {
-        setActivePartitionId(targetPartitionId);
-      }
+      setActivePartitionId(targetPartitionId ?? "");
       setCenterView("chat");
       setInput(prompt);
       showToast("已带入主题提问，可补充细节后按 Enter 发送。");
@@ -1943,7 +2103,7 @@ export function App() {
             <button
               type="button"
               className="v2-fault-pill visible"
-              onClick={() => openSettingsAt(health?.llm?.configured === false ? "context" : "logs")}
+              onClick={() => openSettingsAt(health?.llm?.configured === false ? "models" : "logs")}
             >
               <span className="v2-fault-dot" />
               <span>{systemFaultText}</span>
@@ -2035,11 +2195,12 @@ export function App() {
             <div className="v2-search-box">
               <SearchIcon className="v2-search-icon" width={14} height={14} />
               <input
+                ref={sessionSearchInputRef}
                 type="search"
                 className="v2-search-input"
                 value={sessionQuery}
                 onChange={(event) => setSessionQuery(event.target.value)}
-                placeholder="查找历史对话…"
+                placeholder="查找历史对话…（Ctrl+K）"
                 aria-label="查找历史对话"
               />
             </div>
@@ -2116,21 +2277,55 @@ export function App() {
           </nav>
 
           <div className="v2-session-scroll">
-            {groupedSessions.length === 0 ? (
-              <p className="v2-empty-sessions">
-                {sessionQuery.trim() ? "没有匹配的历史对话" : "暂无历史对话，发送首条消息自动保存"}
-              </p>
-            ) : (
-              groupedSessions.map(([groupName, list]) => (
-                <div key={groupName} className="v2-session-group">
+            {(() => {
+              const currentModeMeta = SESSION_GROUP_MODE_META[sessionGroupMode];
+              const nextModeMeta = SESSION_GROUP_MODE_META[nextSessionGroupMode(sessionGroupMode)];
+              const sortToggleBtn = (
+                <button
+                  type="button"
+                  className="v2-session-sort-btn"
+                  onClick={handleCycleSessionGroupMode}
+                  title={`当前：${currentModeMeta.label}（点击切换为${nextModeMeta.label}）`}
+                  aria-label={`切换对话分组方式，当前${currentModeMeta.label}，点击切换为${nextModeMeta.label}`}
+                >
+                  {renderSessionGroupIcon(sessionGroupMode, 14)}
+                </button>
+              );
+
+              if (groupedSessions.length === 0) {
+                return (
+                  <>
+                    <div className="v2-session-group-label">
+                      <span className="v2-session-group-title">
+                        {renderSessionGroupIcon(sessionGroupMode, 13)}
+                        <span>{currentModeMeta.shortLabel}</span>
+                      </span>
+                      {sortToggleBtn}
+                    </div>
+                    <p className="v2-empty-sessions">
+                      {sessionQuery.trim()
+                        ? "没有匹配的历史对话"
+                        : "暂无历史对话，发送首条消息自动保存"}
+                    </p>
+                  </>
+                );
+              }
+
+              return groupedSessions.map((group, groupIndex) => (
+                <div key={group.key} className="v2-session-group">
                   <div className="v2-session-group-label">
-                    <FolderIcon width={13} height={13} />
-                    <span>{groupName}</span>
+                    <span className="v2-session-group-title">
+                      {renderSessionGroupIcon(sessionGroupMode, 13)}
+                      <span>{group.label}</span>
+                    </span>
+                    {groupIndex === 0 ? sortToggleBtn : null}
                   </div>
                   <div className="v2-session-list">
-                    {list.map((item) => {
+                    {group.items.map((item) => {
                       const active = centerView === "chat" && item.session_id === sessionId;
                       const isEditing = editingSessionId === item.session_id;
+                      const displayTime =
+                        sessionGroupMode === "created" ? item.created_at : item.updated_at;
                       return (
                         <div
                           key={item.session_id}
@@ -2162,7 +2357,7 @@ export function App() {
                               >
                                 <span className="v2-session-title">{item.title}</span>
                                 <span className="v2-session-time">
-                                  {formatRelativeTime(item.updated_at)}
+                                  {formatRelativeTime(displayTime)}
                                 </span>
                               </button>
                               <div className="v2-session-hover-actions">
@@ -2178,6 +2373,18 @@ export function App() {
                                   }}
                                 >
                                   <EditIcon width={13} height={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="v2-mini-icon-btn"
+                                  title="归档对话（可在设置 → 存储与数据中恢复）"
+                                  aria-label="归档对话"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    void handleArchiveSession(item.session_id);
+                                  }}
+                                >
+                                  <ArchiveIcon width={13} height={13} />
                                 </button>
                                 <button
                                   type="button"
@@ -2199,8 +2406,8 @@ export function App() {
                     })}
                   </div>
                 </div>
-              ))
-            )}
+              ));
+            })()}
           </div>
 
           {/* Left Footer: Avatar-free Auth Label + SOLE Settings Entry */}
@@ -2225,8 +2432,8 @@ export function App() {
             <button
               type="button"
               className="v2-icon-btn v2-footer-settings-btn"
-              title="设置（外观 / 上下文 / 诊断日志 / 安全）"
-              onClick={() => openSettingsAt("appearance")}
+              title="设置（Ctrl+,）"
+              onClick={() => openSettingsAt("general")}
             >
               <SettingsIcon width={16} height={16} />
               <span>设置</span>
@@ -2344,6 +2551,7 @@ export function App() {
                                     thinkingStartedAt={message.thinkingStartedAt}
                                     thinkingDurationMs={message.thinkingDurationMs}
                                     trace={message.trace ?? []}
+                                    defaultExpanded={uiPrefs.auto_expand_trace}
                                   />
 
                                   {message.error ? (
@@ -2487,11 +2695,17 @@ export function App() {
                   streaming={busy}
                   canManage={ownerView}
                   placeholder={
-                    ownerView
-                      ? strictGrounding
-                        ? "仅限知识库内严格检索提问…（Enter 发送，Shift+Enter 换行）"
-                        : "提问、闲聊或围绕已挂载目录/附件探讨…（Enter 发送，Shift+Enter 换行）"
-                      : "围绕公开文章提问…（Enter 发送，Shift+Enter 换行）"
+                    uiPrefs.send_key === "ctrl_enter"
+                      ? ownerView
+                        ? strictGrounding
+                          ? "仅限知识库内严格检索提问…（Ctrl+Enter 发送，Enter 换行）"
+                          : "提问、闲聊或围绕已挂载目录/附件探讨…（Ctrl+Enter 发送，Enter 换行）"
+                        : "围绕公开文章提问…（Ctrl+Enter 发送，Enter 换行）"
+                      : ownerView
+                        ? strictGrounding
+                          ? "仅限知识库内严格检索提问…（Enter 发送，Shift+Enter 换行）"
+                          : "提问、闲聊或围绕已挂载目录/附件探讨…（Enter 发送，Shift+Enter 换行）"
+                        : "围绕公开文章提问…（Enter 发送，Shift+Enter 换行）"
                   }
                   fastModelName={fastModelName}
                   mainModelName={mainModelName}
@@ -2624,12 +2838,19 @@ export function App() {
               <KnowledgeOrgPanel
                 groups={knowledgeGroups}
                 partitions={knowledgePartitions}
+                ragSettings={ragSettings}
                 activePartitionId={activePartitionId}
                 loading={knowledgeLoading}
                 canManage={ownerView}
                 canManageLocal={canManageLocal}
                 indexQueueDepth={health?.ipc?.index_queue_depth ?? 0}
                 refreshToken={catalogRefreshToken}
+                onOpenRecallTestForPartition={(pid) => {
+                  setRecallPartitionId(pid);
+                  setSettingsModelSubTab("recall");
+                  setSettingsTab("models");
+                  setSettingsOpen(true);
+                }}
                 importPreviewSlot={
                   pendingImport ? (
                     <WorkspaceConfirmDialog
@@ -2727,6 +2948,10 @@ export function App() {
         onFontScaleChange={handleFontScaleChange}
         language={language}
         onLanguageChange={handleLanguageChange}
+        uiPrefs={uiPrefs}
+        onUiPrefsChange={handleUiPrefsChange}
+        harnessSettings={harnessSettings}
+        onHarnessSettingsUpdated={setHarnessSettings}
         autoCompactTokens={autoCompactTokens}
         compactPresets={thresholdPresets}
         onCompactThresholdChange={(tokens) => void handleChangeCompactThreshold(tokens)}
@@ -2736,6 +2961,15 @@ export function App() {
           setModelRegistry(snapshot);
           void fetchHealth().then(setHealth).catch(() => {});
         }}
+        ragSettings={ragSettings}
+        onRagSettingsUpdated={setRagSettings}
+        partitions={knowledgePartitions}
+        onPartitionUpdated={loadKnowledgeOrg}
+        onSessionsChanged={async () => {
+          await loadSessions();
+        }}
+        initialModelSubTab={settingsModelSubTab}
+        initialRecallPartitionId={recallPartitionId}
         onNotify={(msg) => showToast(msg)}
         authMode={authMode}
         authSession={session}

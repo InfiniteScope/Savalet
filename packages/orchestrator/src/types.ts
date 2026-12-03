@@ -6,6 +6,7 @@ import type {
   RequestContext,
   RouteDecision,
   SavaletdClient,
+  SearchMode,
   UserProfileCategory,
   UserProfileEntry,
   UserProfileExport,
@@ -84,6 +85,57 @@ export interface WebToolsService {
   ): Promise<{ evidences: Evidence[]; warnings: string[] }>;
 }
 
+/** 单次对话/检索生效的 RAG 调优参数（支持全局默认 + 分区覆盖）。 */
+export interface RagRetrievalRuntimeConfig {
+  top_k: number;
+  adjacent_chunks: number;
+  search_mode: SearchMode;
+  rrf_vector_weight: number;
+  vector_min_score: number;
+  max_chunks_per_doc: number;
+  rerank_enabled: boolean;
+}
+
+/** 可选重排执行器抽象，保持 orchestrator 与具体 HTTP 重排实现解耦。 */
+export interface RerankExecutionInput {
+  query: string;
+  hits: readonly Evidence[];
+  top_k: number;
+  enabled: boolean;
+}
+
+export interface RerankExecutionOutput {
+  hits: Evidence[];
+  reranked: boolean;
+  status: {
+    configured: boolean;
+    enabled: boolean;
+    model: string;
+    status: "applied" | "disabled" | "not_needed" | "degraded";
+    candidate_count: number;
+    elapsed_ms?: number;
+    error_code?: string;
+    error_message?: string;
+  };
+}
+
+export type RerankExecutor = (input: RerankExecutionInput) => Promise<RerankExecutionOutput>;
+
+/** 单次请求生效的主人级 Harness 个性化运行配置（仅对 owner 生效，guest 永远隔离）。 */
+export interface HarnessRuntimeConfig {
+  tone?: "partner" | "concise" | "deep" | "academic";
+  output_language?: "auto" | "zh" | "en";
+  citation_density?: "standard" | "strict" | "minimal";
+  custom_prompt?: string;
+  max_agent_steps?: number;
+  max_output_tokens?: number;
+  temperature?: number;
+  reasoning_effort?: "auto" | "low" | "medium" | "high";
+  step_timeout_sec?: number;
+  enable_model_router_fallback?: boolean;
+  auto_extract_profile_drafts?: boolean;
+}
+
 export interface OrchestratorDeps {
   ipc: SavaletdClient;
   llm?: LlmGateway;
@@ -100,6 +152,12 @@ export interface OrchestratorDeps {
   webTools?: WebToolsService;
   /** 仅允许主人注入已确认的 user_profile；访客路径永远不会读取。 */
   userProfile?: UserProfileService;
+  /** 可选：当前请求生效的 RAG 检索参数（Top-K、相邻分块、向量权重等）。 */
+  ragConfig?: RagRetrievalRuntimeConfig;
+  /** 可选：重排模型执行器（配置且启用时对初召回候选精排，失败平滑降级）。 */
+  rerank?: RerankExecutor;
+  /** 可选：主人级 Harness 个性化设置（全局自定义指令、温度、步数预算等；访客自动忽略）。 */
+  harnessConfig?: HarnessRuntimeConfig;
   /** 便于单元测试注入确定时钟。 */
   now?: () => number;
   /** 可选：实时轨迹事件；SSE 入口据此推送路由、思考与工具进度。 */

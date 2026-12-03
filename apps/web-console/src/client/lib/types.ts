@@ -38,19 +38,21 @@ export interface AnswerUsage {
   latency_ms?: number;
 }
 
+export interface EvidenceLocator {
+  workspace_id?: string | null;
+  path?: string | null;
+  start_line?: number | null;
+  end_line?: number | null;
+  url?: string | null;
+}
+
 export interface EvidenceSummary {
   evidence_id: string;
   doc_id?: string;
   source_type?: string;
   title?: string;
   excerpt?: string;
-  locator?: {
-    workspace_id?: string | null;
-    path?: string | null;
-    start_line?: number | null;
-    end_line?: number | null;
-    url?: string | null;
-  };
+  locator?: EvidenceLocator;
   visibility?: string;
   score?: number;
 }
@@ -247,11 +249,31 @@ export interface KnowledgeGroup {
   updated_at: string;
 }
 
+export type SearchMode = "hybrid" | "lexical" | "vector";
+export type DocumentParserProvider = "builtin" | "mineru-local" | "mineru-cloud" | "disabled";
+
+export interface PartitionRagOverrides {
+  include_in_default_search?: boolean;
+  embed_enabled?: boolean;
+  top_k?: number;
+  adjacent_chunks?: number;
+  search_mode?: SearchMode;
+  rrf_vector_weight?: number;
+  vector_min_score?: number;
+  max_chunks_per_doc?: number;
+  rerank_enabled?: boolean;
+  smart_chunk?: boolean;
+  chunk_size_chars?: number;
+  chunk_overlap_chars?: number;
+  chunk_separator?: string;
+}
+
 export interface PartitionRootInfo {
   workspace_id: string;
   name: string;
   path: string;
   allow_owner_write: boolean;
+  embed_enabled?: boolean;
   added_at: string;
   file_count: number;
   indexed_count: number;
@@ -264,6 +286,8 @@ export interface KnowledgePartitionInfo {
   scope: string;
   group_id: string | null;
   protected?: boolean;
+  effective_embed_enabled?: boolean;
+  rag_overrides?: PartitionRagOverrides;
   file_count: number;
   indexed_count: number;
   roots: PartitionRootInfo[];
@@ -347,6 +371,7 @@ export interface PersistedSession {
   updated_at: string;
   partition_id: string | null;
   auto_compact_tokens: number | null;
+  archived?: boolean;
   messages: PersistedSessionMessage[];
   checkpoints: CompactionCheckpoint[];
 }
@@ -357,6 +382,7 @@ export interface SessionSummaryItem {
   created_at: string;
   updated_at: string;
   partition_id: string | null;
+  archived?: boolean;
   message_count: number;
   turn_count: number;
   active_tokens: number;
@@ -453,11 +479,129 @@ export interface PublicEmbeddingConfig {
   updated_at: string;
 }
 
+export interface PublicRerankConfig {
+  enabled: boolean;
+  provider_name: string;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  model_id: string;
+  verified: boolean;
+  last_tested_at: string | null;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
 export interface ModelRegistrySnapshot {
   providers: PublicModelProvider[];
   llm_models: PublicLlmModel[];
   routing: LlmRoutingConfig;
   embedding: PublicEmbeddingConfig;
+  rerank?: PublicRerankConfig;
+}
+
+export interface RerankTestResult {
+  ok: boolean;
+  model_id: string;
+  latency_ms: number;
+  top_score?: number;
+  error_code?: string;
+  error_message?: string;
+  test_token?: string;
+}
+
+export interface RagRetrievalSettings {
+  top_k: number;
+  adjacent_chunks: number;
+  search_mode: SearchMode;
+  rrf_vector_weight: number;
+  vector_min_score: number;
+  max_chunks_per_doc: number;
+  rerank_enabled: boolean;
+}
+
+export interface RagChunkingSettings {
+  smart_chunk: boolean;
+  chunk_size_chars: number;
+  chunk_overlap_chars: number;
+  chunk_separator: string;
+  max_lines_per_chunk: number;
+}
+
+export interface PublicDocumentParserSettings {
+  provider: DocumentParserProvider;
+  timeout_ms: number;
+  max_file_mb: number;
+  mineru_local_url: string;
+  mineru_api_host: string;
+  has_mineru_api_key: boolean;
+  mineru_api_key_masked: string;
+}
+
+export interface RagSettingsSnapshot {
+  retrieval: RagRetrievalSettings;
+  chunking: RagChunkingSettings;
+  document_parser: PublicDocumentParserSettings;
+  updated_at: string;
+}
+
+export interface ScoreBreakdown {
+  fused_score: number;
+  lexical_rank?: number;
+  vector_score?: number;
+  rerank_score?: number;
+  quality_weight?: number;
+}
+
+export interface RecallTestHit {
+  evidence_id: string;
+  doc_id: string;
+  source_type: string;
+  source_id: string;
+  title: string;
+  heading?: string;
+  locator: EvidenceLocator;
+  text: string;
+  context_before?: string;
+  context_after?: string;
+  context_start_line?: number;
+  context_end_line?: number;
+  visibility: string;
+  score?: number | null;
+  score_breakdown?: ScoreBreakdown;
+  partition_id?: string;
+  partition_name?: string;
+  workspace_name?: string;
+}
+
+export interface RecallTestDiagnostics {
+  effective_mode: SearchMode;
+  lexical_hits: number;
+  vector_hits: number;
+  vector_available: boolean;
+  elapsed_ms: number;
+}
+
+export interface RecallTestRerankStatus {
+  configured: boolean;
+  enabled: boolean;
+  model: string;
+  status: "applied" | "disabled" | "not_needed" | "degraded";
+  candidate_count: number;
+  elapsed_ms?: number;
+  error_code?: string;
+  error_message?: string;
+}
+
+export interface RecallTestResponse {
+  query: string;
+  scope_label: string;
+  effective_params: RagRetrievalSettings;
+  hits: RecallTestHit[];
+  diagnostics: RecallTestDiagnostics;
+  rerank: RecallTestRerankStatus;
+  elapsed_ms: number;
 }
 
 export interface LlmTestResult {
@@ -637,4 +781,95 @@ export interface AtlasGraph {
 export interface AtlasNodePatchInput {
   custom_label?: string | null;
   pinned?: boolean;
+}
+
+// ---------- Agent Harness 个性化与存储统计（仅主人） ----------
+
+export type ResponseTone = "partner" | "concise" | "deep" | "academic";
+export type OutputLanguagePref = "auto" | "zh" | "en";
+export type CitationDensity = "standard" | "strict" | "minimal";
+export type ReasoningEffort = "auto" | "low" | "medium" | "high";
+export type DefaultPermissionMode = "controlled_write" | "read_only";
+
+export interface HarnessInstructionsSettings {
+  tone: ResponseTone;
+  output_language: OutputLanguagePref;
+  citation_density: CitationDensity;
+  custom_prompt: string;
+}
+
+export interface HarnessOrchestrationSettings {
+  max_agent_steps: number;
+  max_output_tokens: number;
+  temperature: number;
+  reasoning_effort: ReasoningEffort;
+  step_timeout_sec: number;
+  compaction_tail_turns: number;
+  enable_model_router_fallback: boolean;
+}
+
+export interface HarnessSafetySettings {
+  default_permission_mode: DefaultPermissionMode;
+  default_strict_grounding: boolean;
+  allow_web_search: boolean;
+  auto_extract_profile_drafts: boolean;
+}
+
+export interface HarnessSettingsSnapshot {
+  schema_version: "savalet.harness_settings.v1";
+  updated_at: string;
+  instructions: HarnessInstructionsSettings;
+  orchestration: HarnessOrchestrationSettings;
+  safety: HarnessSafetySettings;
+}
+
+export interface HarnessSettingsPatch {
+  instructions?: Partial<HarnessInstructionsSettings>;
+  orchestration?: Partial<HarnessOrchestrationSettings>;
+  safety?: Partial<HarnessSafetySettings>;
+}
+
+export type StorageCategoryId =
+  | "index_db"
+  | "sessions"
+  | "atlas"
+  | "logs"
+  | "profiles"
+  | "config_telemetry";
+
+export interface StorageCategoryStat {
+  id: StorageCategoryId;
+  label: string;
+  description: string;
+  bytes: number;
+  file_count: number;
+  record_hint: string;
+}
+
+export interface StorageOverviewSnapshot {
+  computed_at: string;
+  total_bytes: number;
+  data_dir: string;
+  sqlite_path: string;
+  config_path: string | null;
+  categories: StorageCategoryStat[];
+  sessions: {
+    total: number;
+    active: number;
+    archived: number;
+    messages_total: number;
+  };
+  attachments: {
+    active_count: number;
+    memory_bytes: number;
+  };
+}
+
+export type StorageMaintenanceAction = "clear_attachments" | "prune_old_logs";
+
+export interface StorageMaintenanceResult {
+  action: StorageMaintenanceAction;
+  removed: number;
+  freed_bytes: number;
+  storage: StorageOverviewSnapshot;
 }

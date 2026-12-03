@@ -9,6 +9,7 @@ import {
   type LlmTargetConfig,
 } from "@savalet/llm-gateway";
 import { readEmbedApiKey, type SavaletAppConfig } from "./config.ts";
+import { isLoopbackUrl, probeRerankEndpoint, type ActiveRerankTarget } from "./rerank.ts";
 
 /**
  * 本地模型注册表与连通性验证门禁（LLM + Embedding）。
@@ -76,12 +77,26 @@ export interface StoredEmbeddingConfig {
   updated_at: string;
 }
 
+export interface StoredRerankConfig {
+  enabled: boolean;
+  provider_name: string;
+  base_url: string;
+  api_key: string;
+  model_id: string;
+  verified: boolean;
+  last_tested_at: string | null;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
 interface PersistedRegistryFile {
   version: 1;
   providers: StoredProvider[];
   llm_models: StoredLlmModel[];
   routing: LlmRoutingConfig;
   embedding: StoredEmbeddingConfig;
+  rerank?: StoredRerankConfig;
 }
 
 // ---------- 安全对外投影（脱敏密钥） ----------
@@ -131,11 +146,26 @@ export interface PublicEmbeddingConfig {
   updated_at: string;
 }
 
+export interface PublicRerankConfig {
+  enabled: boolean;
+  provider_name: string;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  model_id: string;
+  verified: boolean;
+  last_tested_at: string | null;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
 export interface ModelRegistryPublicSnapshot {
   providers: PublicModelProvider[];
   llm_models: PublicLlmModel[];
   routing: LlmRoutingConfig;
   embedding: PublicEmbeddingConfig;
+  rerank: PublicRerankConfig;
 }
 
 export interface ActiveEmbeddingTarget {
@@ -211,6 +241,31 @@ export interface SaveEmbeddingInput extends EmbeddingTestInput {
   test_token?: string;
 }
 
+export interface RerankTestInput {
+  base_url: string;
+  api_key?: string;
+  model_id: string;
+}
+
+export interface RerankTestOutput {
+  ok: boolean;
+  model_id: string;
+  latency_ms: number;
+  top_score?: number;
+  error_code?: string;
+  error_message?: string;
+  test_token?: string;
+}
+
+export interface SaveRerankInput {
+  enabled?: boolean;
+  provider_name?: string;
+  base_url?: string;
+  api_key?: string;
+  model_id?: string;
+  test_token?: string;
+}
+
 export interface DiscoverModelsInput {
   provider_id?: string;
   protocol: LlmProtocol;
@@ -254,9 +309,13 @@ export interface ModelRegistryStore {
   updateRouting(input: UpdateRoutingInput): LlmRoutingConfig;
   testEmbedding(input: EmbeddingTestInput): Promise<EmbeddingTestOutput>;
   saveEmbedding(input: SaveEmbeddingInput): Promise<PublicEmbeddingConfig>;
+  testRerank(input: RerankTestInput): Promise<RerankTestOutput>;
+  saveRerank(input: SaveRerankInput): Promise<PublicRerankConfig>;
+  clearRerank(): PublicRerankConfig;
   resolveLlmTarget(tier: "fast" | "main", override?: string | null): LlmTargetConfig | null;
   resolvePinnedLlmTarget(override: string): LlmTargetConfig | null;
   getActiveEmbeddingTarget(): ActiveEmbeddingTarget;
+  getActiveRerankTarget(): ActiveRerankTarget | null;
   getRoutingSummary(): {
     smart_routing_enabled: boolean;
     fast_model: string;
@@ -266,7 +325,7 @@ export interface ModelRegistryStore {
 }
 
 interface VerifiedTicket {
-  kind: "llm" | "embedding";
+  kind: "llm" | "embedding" | "rerank";
   fingerprint: string;
   latency_ms: number;
   dimensions?: number;
@@ -605,6 +664,19 @@ function buildSeedState(
     updated_at: nowIso,
   };
 
+  const rerank: StoredRerankConfig = {
+    enabled: false,
+    provider_name: "",
+    base_url: "",
+    api_key: "",
+    model_id: "",
+    verified: false,
+    last_tested_at: null,
+    last_latency_ms: null,
+    last_error: null,
+    updated_at: nowIso,
+  };
+
   return {
     version: 1,
     providers,
@@ -616,6 +688,7 @@ function buildSeedState(
       default_model_id: mainId ?? fastId,
     },
     embedding,
+    rerank,
   };
 }
 
@@ -687,6 +760,22 @@ export function createModelRegistryStore(
             }
           : seed.embedding;
 
+      const rerank: StoredRerankConfig =
+        raw.rerank && typeof raw.rerank.model_id === "string"
+          ? {
+              enabled: Boolean(raw.rerank.enabled),
+              provider_name: raw.rerank.provider_name || "",
+              base_url: typeof raw.rerank.base_url === "string" ? raw.rerank.base_url : "",
+              api_key: typeof raw.rerank.api_key === "string" ? raw.rerank.api_key : "",
+              model_id: raw.rerank.model_id,
+              verified: Boolean(raw.rerank.verified),
+              last_tested_at: raw.rerank.last_tested_at ?? null,
+              last_latency_ms: raw.rerank.last_latency_ms ?? null,
+              last_error: raw.rerank.last_error ?? null,
+              updated_at: raw.rerank.updated_at ?? new Date(now()).toISOString(),
+            }
+          : seed.rerank!;
+
       // 若磁盘文件没有任何模型但环境里配置了默认 Key，补入 env 默认种子，避免开箱为空。
       if (llmModels.length === 0 && seed.llm_models.length > 0) {
         return {
@@ -695,9 +784,10 @@ export function createModelRegistryStore(
           llm_models: seed.llm_models,
           routing: seed.routing,
           embedding,
+          rerank,
         };
       }
-      return { version: 1, providers, llm_models: llmModels, routing, embedding };
+      return { version: 1, providers, llm_models: llmModels, routing, embedding, rerank };
     } catch {
       return seed;
     }
@@ -719,7 +809,7 @@ export function createModelRegistryStore(
   }
 
   function issueTicket(
-    kind: "llm" | "embedding",
+    kind: "llm" | "embedding" | "rerank",
     fingerprint: string,
     latencyMs: number,
     dimensions?: number,
@@ -738,7 +828,7 @@ export function createModelRegistryStore(
 
   function consumeTicket(
     token: string | undefined,
-    kind: "llm" | "embedding",
+    kind: "llm" | "embedding" | "rerank",
     fingerprint: string,
   ): VerifiedTicket | null {
     if (!token) return null;
@@ -841,6 +931,40 @@ export function createModelRegistryStore(
     }
   }
 
+  function currentRerank(): StoredRerankConfig {
+    if (!state.rerank) {
+      state.rerank = {
+        enabled: false,
+        provider_name: "",
+        base_url: "",
+        api_key: "",
+        model_id: "",
+        verified: false,
+        last_tested_at: null,
+        last_latency_ms: null,
+        last_error: null,
+        updated_at: new Date(now()).toISOString(),
+      };
+    }
+    return state.rerank;
+  }
+
+  function toPublicRerank(r: StoredRerankConfig): PublicRerankConfig {
+    return {
+      enabled: r.enabled,
+      provider_name: r.provider_name,
+      base_url: r.base_url,
+      has_api_key: r.api_key.length > 0,
+      api_key_masked: maskSecretKey(r.api_key),
+      model_id: r.model_id,
+      verified: r.verified,
+      last_tested_at: r.last_tested_at,
+      last_latency_ms: r.last_latency_ms,
+      last_error: r.last_error,
+      updated_at: r.updated_at,
+    };
+  }
+
   return {
     getSnapshot(): ModelRegistryPublicSnapshot {
       ensureValidRoutingPointers();
@@ -849,6 +973,7 @@ export function createModelRegistryStore(
         llm_models: state.llm_models.map(toPublicModel),
         routing: { ...state.routing },
         embedding: toPublicEmbedding(state.embedding),
+        rerank: toPublicRerank(currentRerank()),
       };
     },
 
@@ -1299,6 +1424,156 @@ export function createModelRegistryStore(
       };
       persist();
       return toPublicEmbedding(state.embedding);
+    },
+
+    async testRerank(input: RerankTestInput): Promise<RerankTestOutput> {
+      const baseUrl = normalizeHttpUrl(input.base_url, "Rerank 重排接口");
+      const modelId = typeof input.model_id === "string" ? input.model_id.trim() : "";
+      if (!modelId) {
+        throw new ModelRegistryError(400, "INVALID_MODEL_ID", "重排模型 ID 不能为空");
+      }
+      const existing = currentRerank();
+      const apiKey =
+        typeof input.api_key === "string" && input.api_key.trim().length > 0
+          ? input.api_key.trim()
+          : isLoopbackUrl(baseUrl)
+            ? ""
+            : existing.api_key;
+      const probe = await probeRerankEndpoint(
+        {
+          base_url: baseUrl,
+          ...(apiKey.length > 0 ? { api_key: apiKey } : {}),
+          model_id: modelId,
+        },
+        fetchImpl,
+      );
+      if (!probe.ok) {
+        return {
+          ok: false,
+          model_id: modelId,
+          latency_ms: probe.latency_ms,
+          ...(probe.error_code ? { error_code: probe.error_code } : {}),
+          ...(probe.error_message ? { error_message: probe.error_message } : {}),
+        };
+      }
+      const fp = fingerprintOf(["rerank", baseUrl, apiKey, modelId]);
+      return {
+        ok: true,
+        model_id: modelId,
+        latency_ms: probe.latency_ms,
+        ...(probe.top_score !== undefined ? { top_score: probe.top_score } : {}),
+        test_token: issueTicket("rerank", fp, probe.latency_ms),
+      };
+    },
+
+    async saveRerank(input: SaveRerankInput): Promise<PublicRerankConfig> {
+      const existing = currentRerank();
+      const nowIso = new Date(now()).toISOString();
+
+      // 仅切换启停开关且不修改端点/模型时，允许直接更新已验证的 Rerank 状态。
+      if (
+        typeof input.enabled === "boolean" &&
+        input.base_url === undefined &&
+        input.model_id === undefined &&
+        input.api_key === undefined
+      ) {
+        if (input.enabled && (!existing.verified || !existing.base_url || !existing.model_id)) {
+          throw new ModelRegistryError(
+            400,
+            "RERANK_NOT_VERIFIED",
+            "重排模型尚未通过连通性测试，无法启用",
+          );
+        }
+        existing.enabled = input.enabled;
+        existing.updated_at = nowIso;
+        persist();
+        return toPublicRerank(existing);
+      }
+
+      const baseUrl = normalizeHttpUrl(input.base_url ?? existing.base_url, "Rerank 重排接口");
+      const modelId =
+        typeof input.model_id === "string" ? input.model_id.trim() : existing.model_id.trim();
+      if (!modelId) {
+        throw new ModelRegistryError(400, "INVALID_MODEL_ID", "重排模型 ID 不能为空");
+      }
+      const apiKey =
+        typeof input.api_key === "string" && input.api_key.trim().length > 0
+          ? input.api_key.trim()
+          : isLoopbackUrl(baseUrl)
+            ? ""
+            : existing.api_key;
+
+      // 硬门禁：必须持有当前参数对应的 test_token 或实时连通通过才允许保存。
+      const fp = fingerprintOf(["rerank", baseUrl, apiKey, modelId]);
+      const ticket = consumeTicket(input.test_token, "rerank", fp);
+      let latencyMs: number;
+      if (ticket) {
+        latencyMs = ticket.latency_ms;
+      } else {
+        const probe = await probeRerankEndpoint(
+          {
+            base_url: baseUrl,
+            ...(apiKey.length > 0 ? { api_key: apiKey } : {}),
+            model_id: modelId,
+          },
+          fetchImpl,
+        );
+        if (!probe.ok) {
+          throw new ModelRegistryError(
+            400,
+            "RERANK_TEST_FAILED",
+            `重排模型连通性测试未通过，无法保存：${probe.error_message ?? probe.error_code ?? "连接失败"}`,
+          );
+        }
+        latencyMs = probe.latency_ms;
+      }
+
+      state.rerank = {
+        enabled: input.enabled ?? true,
+        provider_name:
+          typeof input.provider_name === "string" && input.provider_name.trim().length > 0
+            ? input.provider_name.trim().slice(0, 64)
+            : inferProviderNameFromUrl(baseUrl, "openai"),
+        base_url: baseUrl,
+        api_key: apiKey,
+        model_id: modelId,
+        verified: true,
+        last_tested_at: nowIso,
+        last_latency_ms: latencyMs,
+        last_error: null,
+        updated_at: nowIso,
+      };
+      persist();
+      return toPublicRerank(state.rerank);
+    },
+
+    clearRerank(): PublicRerankConfig {
+      state.rerank = {
+        enabled: false,
+        provider_name: "",
+        base_url: "",
+        api_key: "",
+        model_id: "",
+        verified: false,
+        last_tested_at: null,
+        last_latency_ms: null,
+        last_error: null,
+        updated_at: new Date(now()).toISOString(),
+      };
+      persist();
+      return toPublicRerank(state.rerank);
+    },
+
+    getActiveRerankTarget(): ActiveRerankTarget | null {
+      const r = currentRerank();
+      if (!r.verified || !r.base_url.trim() || !r.model_id.trim()) return null;
+      return {
+        enabled: r.enabled,
+        provider_name: r.provider_name,
+        base_url: r.base_url,
+        api_key: r.api_key,
+        model_id: r.model_id,
+      };
     },
 
     resolvePinnedLlmTarget(override: string): LlmTargetConfig | null {

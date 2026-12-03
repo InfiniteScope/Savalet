@@ -115,31 +115,31 @@ function readCssPalette(el: HTMLElement): AtlasCanvasPalette {
   const cs = window.getComputedStyle(el);
   const pick = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
   return {
-    bg: pick("--atlas-canvas-bg", "#fbfcfc"),
-    orbitStroke: pick("--atlas-orbit-stroke", "rgba(22, 42, 46, 0.14)"),
-    orbitCore: pick("--atlas-orbit-core", "rgba(44, 120, 120, 0.24)"),
-    bandEdge: pick("--atlas-band-edge", "rgba(22, 42, 46, 0.045)"),
-    orbitText: pick("--atlas-orbit-text", "#7c8b90"),
-    edgeHierarchy: pick("--atlas-edge-hierarchy", "rgba(32, 62, 66, 0.18)"),
-    edgeHierarchyActive: pick("--atlas-edge-hierarchy-active", "rgba(44, 120, 120, 0.58)"),
-    edgeTag: pick("--atlas-edge-tag", "rgba(100, 116, 139, 0.16)"),
-    edgeTagActive: pick("--atlas-edge-tag-active", "rgba(194, 87, 0, 0.50)"),
+    bg: pick("--atlas-canvas-bg", "#f7fbf9"),
+    orbitStroke: pick("--atlas-orbit-stroke", "rgba(15, 82, 76, 0.14)"),
+    orbitCore: pick("--atlas-orbit-core", "rgba(30, 126, 116, 0.28)"),
+    bandEdge: pick("--atlas-band-edge", "rgba(15, 82, 76, 0.045)"),
+    orbitText: pick("--atlas-orbit-text", "#6d817e"),
+    edgeHierarchy: pick("--atlas-edge-hierarchy", "rgba(15, 82, 76, 0.19)"),
+    edgeHierarchyActive: pick("--atlas-edge-hierarchy-active", "rgba(30, 126, 116, 0.62)"),
+    edgeTag: pick("--atlas-edge-tag", "rgba(100, 116, 139, 0.17)"),
+    edgeTagActive: pick("--atlas-edge-tag-active", "rgba(255, 90, 31, 0.52)"),
     centerFill: pick("--atlas-center-fill", "#ffffff"),
-    centerStroke: pick("--atlas-center-stroke", "#2c7878"),
-    domainFill: pick("--atlas-domain-fill", "#2c7878"),
-    topicFill: pick("--atlas-topic-fill", "#c96f2d"),
-    docFill: pick("--atlas-doc-fill", "#2b4459"),
+    centerStroke: pick("--atlas-center-stroke", "#0f524c"),
+    domainFill: pick("--atlas-domain-fill", "#0f524c"),
+    topicFill: pick("--atlas-topic-fill", "#1e7e74"),
+    docFill: pick("--atlas-doc-fill", "#2e6f95"),
     tagFill: pick("--atlas-tag-fill", "#ffffff"),
-    tagStroke: pick("--atlas-tag-stroke", "#6a7b82"),
-    haloSelected: pick("--atlas-halo-selected", "rgba(44, 120, 120, 0.42)"),
-    haloPinned: pick("--atlas-halo-pinned", "rgba(217, 119, 6, 0.56)"),
-    haloRecent: pick("--atlas-halo-recent", "rgba(30, 122, 104, 0.45)"),
-    inkPrimary: pick("--ink-primary", "#161b1d"),
-    inkSecondary: pick("--ink-secondary", "#4a5559"),
-    inkMuted: pick("--ink-muted", "#7f8c91"),
-    accentTeal: pick("--accent-teal", "#2c7878"),
+    tagStroke: pick("--atlas-tag-stroke", "#6d817e"),
+    haloSelected: pick("--atlas-halo-selected", "rgba(255, 90, 31, 0.56)"),
+    haloPinned: pick("--atlas-halo-pinned", "rgba(255, 90, 31, 0.48)"),
+    haloRecent: pick("--atlas-halo-recent", "rgba(30, 126, 116, 0.46)"),
+    inkPrimary: pick("--ink-primary", "#10201e"),
+    inkSecondary: pick("--ink-secondary", "#415653"),
+    inkMuted: pick("--ink-muted", "#6d817e"),
+    accentTeal: pick("--accent-teal", "#1e7e74"),
     tooltipBg: pick("--bg-surface", "#ffffff"),
-    tooltipBorder: pick("--line-strong", "rgba(20, 36, 38, 0.15)"),
+    tooltipBorder: pick("--line-strong", "rgba(15, 82, 76, 0.18)"),
     fontSans: pick("--font-sans", "system-ui, sans-serif"),
     fontMono: pick("--font-mono", "monospace"),
   };
@@ -149,6 +149,39 @@ function truncateText(text: string, maxChars: number): string {
   const chars = Array.from(text);
   if (chars.length <= maxChars) return text;
   return `${chars.slice(0, maxChars - 1).join("")}…`;
+}
+
+/** 绘制仿 Apple 连续曲率（G2 超椭圆近似）圆角矩形路径，消除标准圆弧起止处生硬折角。 */
+function traceContinuousRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r = Math.max(0, Math.min(radius, w * 0.5, h * 0.5));
+  const p = Math.min(r * 1.528, w * 0.5, h * 0.5);
+  const c1 = p * 0.44;
+  const c2 = p * 0.14;
+  const x2 = x + w;
+  const y2 = y + h;
+
+  ctx.beginPath();
+  ctx.moveTo(x + p, y);
+  ctx.lineTo(x2 - p, y);
+  ctx.bezierCurveTo(x2 - c1, y, x2 - c2, y, x2 - c2 * 0.45, y + c2 * 0.45);
+  ctx.bezierCurveTo(x2, y + c2, x2, y + c1, x2, y + p);
+  ctx.lineTo(x2, y2 - p);
+  ctx.bezierCurveTo(x2, y2 - c1, x2, y2 - c2, x2 - c2 * 0.45, y2 - c2 * 0.45);
+  ctx.bezierCurveTo(x2 - c2, y2, x2 - c1, y2, x2 - p, y2);
+  ctx.lineTo(x + p, y2);
+  ctx.bezierCurveTo(x + c1, y2, x + c2, y2, x + c2 * 0.45, y2 - c2 * 0.45);
+  ctx.bezierCurveTo(x, y2 - c2, x, y2 - c1, x, y2 - p);
+  ctx.lineTo(x, y + p);
+  ctx.bezierCurveTo(x, y + c1, x, y + c2, x + c2 * 0.45, y + c2 * 0.45);
+  ctx.bezierCurveTo(x + c2, y, x + c1, y, x + p, y);
+  ctx.closePath();
 }
 
 function boxesOverlap(a: LabelBox, b: LabelBox): boolean {
@@ -729,8 +762,7 @@ export function createAtlasCanvasController(
         ctx.fillStyle = palette.tooltipBg;
         ctx.strokeStyle = palette.tooltipBorder;
         ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect(bx, by, boxW, boxH, 8);
+        traceContinuousRect(ctx, bx, by, boxW, boxH, 9);
         ctx.fill();
         ctx.stroke();
 

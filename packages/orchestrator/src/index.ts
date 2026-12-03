@@ -25,6 +25,7 @@ export type {
   CorpusProfileProvider,
   CorpusProfileService,
   CorpusProfileSource,
+  HarnessRuntimeConfig,
   OrchestratorDeps,
   RouteOutcome,
   UserProfileService,
@@ -36,6 +37,7 @@ export type {
 
 export { reviewAnswer, parseModelAnswer, extractEvidenceIds } from "./review.ts";
 export {
+  buildHarnessInstructionRules,
   buildSystemRules,
   JSON_INSTRUCTION,
   MARKDOWN_ANSWER_INSTRUCTION,
@@ -102,8 +104,11 @@ export async function handleRequest(
   // `onTrace` 时才开启上游流式，避免普通请求被不必要地切成 SSE。
   const externalOnTrace = deps.onTrace;
   const traceSteps: TraceStep[] = [];
+  // 主人级 Harness 个性化配置仅对已鉴权主人生效；公开访客强制剥离，防止任何个人指令或预算偏置泄漏。
+  const ownerHarness = ctx.viewer?.role === "owner" ? deps.harnessConfig : undefined;
   const traceDeps: OrchestratorDeps = {
     ...deps,
+    ...(ownerHarness ? { harnessConfig: ownerHarness } : { harnessConfig: undefined }),
     onTrace: (event: ExecutionTraceEvent) => {
       if (event.type === "tool_start") {
         traceSteps.push({
@@ -168,11 +173,45 @@ export async function handleRequest(
   const meter = new UsageMeter();
   let decision: RouteDecision;
   try {
-    const plan = await planRoute(ctx, { fastGateway: deps.llm });
-    decision = plan.decision;
-    if (plan.classifier_usage) meter.record(plan.classifier_usage);
+    if (ownerHarness?.enable_model_router_fallback === false) {
+      decision = decideRouteByRules(ctx);
+    } else {
+      const plan = await planRoute(ctx, { fastGateway: deps.llm });
+      decision = plan.decision;
+      if (plan.classifier_usage) meter.record(plan.classifier_usage);
+    }
   } catch {
     decision = decideRouteByRules(ctx);
+  }
+
+  // 应用主人级编排预算覆盖（仅放宽或收紧安全上限内的步数/输出/超时，绝不突破零模型直出规则）。
+  if (ownerHarness && decision.budget.model_tier !== "none") {
+    const nextBudget = { ...decision.budget };
+    if (
+      decision.route === "AGENT_LOOP" &&
+      typeof ownerHarness.max_agent_steps === "number" &&
+      Number.isFinite(ownerHarness.max_agent_steps)
+    ) {
+      nextBudget.max_steps = Math.max(2, Math.min(12, Math.round(ownerHarness.max_agent_steps)));
+    }
+    if (
+      typeof ownerHarness.max_output_tokens === "number" &&
+      Number.isFinite(ownerHarness.max_output_tokens) &&
+      ownerHarness.max_output_tokens >= 1024
+    ) {
+      nextBudget.max_output_tokens = Math.min(16384, Math.round(ownerHarness.max_output_tokens));
+    }
+    if (
+      typeof ownerHarness.step_timeout_sec === "number" &&
+      Number.isFinite(ownerHarness.step_timeout_sec) &&
+      ownerHarness.step_timeout_sec >= 15
+    ) {
+      nextBudget.timeout_ms = Math.max(
+        15_000,
+        Math.min(180_000, Math.round(ownerHarness.step_timeout_sec) * 1000),
+      );
+    }
+    decision = { ...decision, budget: nextBudget };
   }
 
   traceDeps.onTrace?.({
@@ -197,6 +236,7 @@ export async function handleRequest(
     // 仅在主人非直出且非显式记忆对话后，基于主人原始输入提炼隐式偏好草稿（绝不传入网页/文章原文）。
     if (
       ctx.viewer.role === "owner" &&
+      ownerHarness?.auto_extract_profile_drafts !== false &&
       decision.route !== "DIRECT_QUERY" &&
       !isExplicitRememberMessage(ctx.message) &&
       deps.userProfile?.extractImplicitDrafts

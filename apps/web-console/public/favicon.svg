@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Savalet">
-  <rect width="64" height="64" rx="16" fill="#17594A"/>
-  <path d="M20 20h24v5H25v7h16v5H25v12h-5z" fill="#FAF8F4"/>
-  <circle cx="46" cy="45" r="4" fill="#C9A96A"/>
+  <path d="M32 0 C50.2 0 57 0 60.5 3.5 C64 7 64 13.8 64 32 C64 50.2 64 57 60.5 60.5 C57 64 50.2 64 32 64 C13.8 64 7 64 3.5 60.5 C0 57 0 50.2 0 32 C0 13.8 0 7 3.5 3.5 C7 0 13.8 0 32 0 Z" fill="#0F524C"/>
+  <path d="M20 20h24v5H25v7h16v5H25v12h-5z" fill="#F6FBFA"/>
+  <circle cx="46" cy="45" r="4.5" fill="#FF5A1F"/>
 </svg>

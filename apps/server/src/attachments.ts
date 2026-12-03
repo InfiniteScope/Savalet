@@ -40,6 +40,7 @@ export interface AttachmentStore {
   >;
   getMany(ids: readonly string[]): StoredAttachmentWithText[];
   remove(id: string): boolean;
+  clear(): number;
   list(): StoredAttachment[];
 }
 
@@ -212,6 +213,12 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
     remove(id) {
       pruneExpired();
       return entries.delete(id);
+    },
+
+    clear() {
+      const count = entries.size;
+      entries.clear();
+      return count;
     },
 
     list() {

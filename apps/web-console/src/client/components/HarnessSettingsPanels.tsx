@@ -1,0 +1,1485 @@
+/**
+ * Agent Harness 个性化设置子面板集合（指令与性格、编排与预算、跨端接入、存储与归档、快捷键）。
+ *
+ * 严格零内联样式（兼容严格 CSP `style-src 'self'`），所有视觉状态与分段条均通过 CSS 类与 SVG 属性表达。
+ */
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  deletePersistedSession,
+  exportPersistedSession,
+  fetchSessions,
+  fetchStorageOverview,
+  resetHarnessSettings,
+  runStorageMaintenance,
+  saveHarnessSettings,
+  updatePersistedSession,
+} from "../lib/api.ts";
+import type { SendKeyMode } from "../lib/ui-prefs.ts";
+import type {
+  CitationDensity,
+  HarnessInstructionsSettings,
+  HarnessOrchestrationSettings,
+  HarnessSettingsSnapshot,
+  HealthPayload,
+  OutputLanguagePref,
+  ReasoningEffort,
+  ResponseTone,
+  SessionSummaryItem,
+  StorageCategoryStat,
+  StorageOverviewSnapshot,
+} from "../lib/types.ts";
+import {
+  ArchiveIcon,
+  CheckIcon,
+  CopyIcon,
+  DownloadIcon,
+  RefreshIcon,
+  TrashIcon,
+} from "./icons.tsx";
+
+// ---------- 通用工具 ----------
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatDateTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  try {
+    return new Intl.DateTimeFormat("zh-CN", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(new Date(ts));
+  } catch {
+    return iso.replace("T", " ").slice(0, 19);
+  }
+}
+
+async function copyPlainText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "true");
+    textarea.className = "v2-sr-copy-buffer";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function triggerMarkdownDownload(filename: string, markdown: string): void {
+  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ============================================================================
+// 1. 指令与性格（InstructionsSettingsPanel）
+// ============================================================================
+
+const TONE_OPTIONS: ReadonlyArray<{
+  value: ResponseTone;
+  title: string;
+  desc: string;
+}> = [
+  {
+    value: "partner",
+    title: "技术搭档",
+    desc: "自然、直接、结构清晰，优先结论与关键依据（默认）",
+  },
+  {
+    value: "concise",
+    title: "极致简洁",
+    desc: "压缩铺垫与寒暄，多用条目与关键结论，适合高频查资料",
+  },
+  {
+    value: "deep",
+    title: "深度剖析",
+    desc: "展开推演链路、边界条件、多方案取舍与潜在风险",
+  },
+  {
+    value: "academic",
+    title: "学术严谨",
+    desc: "克制客观，严格区分已验证事实与合理推断，适合综述与论文",
+  },
+];
+
+const PROMPT_SNIPPETS: ReadonlyArray<{ label: string; text: string }> = [
+  {
+    label: "+ 对比结论用表格",
+    text: "当涉及多个方案、工具或概念对比时，优先用简洁 Markdown 表格呈现核心差异。",
+  },
+  {
+    label: "+ 中文解释配英文术语",
+    text: "核心技术名词首次出现时保留英文原词（如「上下文压缩 / Context Compaction」）。",
+  },
+  {
+    label: "+ 先给结论再给步骤",
+    text: "每个回答首段直接给出 1-2 句可执行结论，再分节补充证据与推导细节。",
+  },
+  {
+    label: "+ 代码示例附文件路径",
+    text: "引用项目代码或提出修改建议时，标明精确相对路径与关键函数名。",
+  },
+];
+
+function previewCompiledInstructionBlock(draft: HarnessInstructionsSettings): string {
+  const lines: string[] = [];
+  if (draft.tone === "concise") {
+    lines.push("- 表达风格：极致简洁，直奔主题，压缩铺垫，优先用短段落与列表。");
+  } else if (draft.tone === "deep") {
+    lines.push("- 表达风格：深度剖析，展开原理解析、取舍对比与边界条件。");
+  } else if (draft.tone === "academic") {
+    lines.push("- 表达风格：学术严谨，术语准确，明确区分已证实事实与推断。");
+  } else {
+    lines.push("- 表达风格：技术搭档（默认），自然清晰，结论先行。");
+  }
+
+  if (draft.output_language === "zh") {
+    lines.push("- 输出语言：优先使用简洁自然的简体中文回答。");
+  } else if (draft.output_language === "en") {
+    lines.push("- Output language: respond in clear, concise English unless requested otherwise.");
+  } else {
+    lines.push("- 输出语言：自动跟随当前提问语言。");
+  }
+
+  if (draft.citation_density === "strict") {
+    lines.push("- 引用密度：严格核验，每条关键事实尽量附上精确 [n] 证据编号。");
+  } else if (draft.citation_density === "minimal") {
+    lines.push("- 引用密度：精简内联，仅在关键论点与原文结论处标注 [n]。");
+  } else {
+    lines.push("- 引用密度：标准模式，在关键事实与引用处自然标注 [n]。");
+  }
+
+  const trimmed = draft.custom_prompt.trim();
+  if (trimmed.length > 0) {
+    lines.push("", "【主人自定义补充指令】", trimmed);
+  }
+  return lines.join("\n");
+}
+
+export interface InstructionsSettingsPanelProps {
+  settings: HarnessSettingsSnapshot;
+  onUpdated: (next: HarnessSettingsSnapshot) => void;
+  onNotify?: (message: string) => void;
+}
+
+export function InstructionsSettingsPanel({
+  settings,
+  onUpdated,
+  onNotify,
+}: InstructionsSettingsPanelProps) {
+  const [draft, setDraft] = useState<HarnessInstructionsSettings>(settings.instructions);
+  const [saving, setSaving] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
+
+  useEffect(() => {
+    setDraft(settings.instructions);
+  }, [settings.instructions]);
+
+  const dirty =
+    draft.tone !== settings.instructions.tone ||
+    draft.output_language !== settings.instructions.output_language ||
+    draft.citation_density !== settings.instructions.citation_density ||
+    draft.custom_prompt.trim() !== settings.instructions.custom_prompt.trim();
+
+  const compiledPreview = useMemo(() => previewCompiledInstructionBlock(draft), [draft]);
+
+  async function handleSave() {
+    setSaving(true);
+    try {
+      const res = await saveHarnessSettings({ instructions: draft });
+      onUpdated(res.settings);
+      onNotify?.("已保存指令与性格设置，下一轮主人对话即时生效");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `保存失败：${err.message}` : "保存指令设置失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleReset() {
+    setSaving(true);
+    try {
+      const res = await saveHarnessSettings({
+        instructions: {
+          tone: "partner",
+          output_language: "auto",
+          citation_density: "standard",
+          custom_prompt: "",
+        },
+      });
+      onUpdated(res.settings);
+      onNotify?.("已重置指令与性格为默认设置");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `重置失败：${err.message}` : "重置失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function appendSnippet(text: string) {
+    setDraft((prev) => {
+      const existing = prev.custom_prompt.trim();
+      if (existing.includes(text)) return prev;
+      const nextText = existing ? `${existing}\n- ${text}` : `- ${text}`;
+      return { ...prev, custom_prompt: nextText.slice(0, 4000) };
+    });
+  }
+
+  return (
+    <div className="v2-settings-pane">
+      <div className="v2-harness-banner">
+        <strong>主人独占隔离 · 不可覆写安全红线</strong>
+        <span>
+          此处规则仅对已鉴权的主人会话生效，追加于内核安全底线之后；公开访客视图永远完全隔离，不会读取你的个人指令。
+        </span>
+      </div>
+
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>对话性格与回答风格</h4>
+          <span className="v2-muted-hint">影响所有对话路由的默认表达节奏</span>
+        </div>
+        <div className="v2-tone-grid">
+          {TONE_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              className={draft.tone === opt.value ? "v2-tone-card active" : "v2-tone-card"}
+              onClick={() => setDraft((prev) => ({ ...prev, tone: opt.value }))}
+            >
+              <span className="v2-tone-title">{opt.title}</span>
+              <span className="v2-tone-desc">{opt.desc}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <div className="v2-setting-row">
+        <div className="v2-setting-info">
+          <span className="v2-setting-label">默认输出语言</span>
+          <span className="v2-setting-desc">约束模型回答语言（不改变知识库原文引用语言）</span>
+        </div>
+        <div className="v2-seg-pills">
+          {(
+            [
+              ["auto", "跟随提问"],
+              ["zh", "简体中文"],
+              ["en", "English"],
+            ] as ReadonlyArray<[OutputLanguagePref, string]>
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              className={draft.output_language === val ? "v2-seg-pill active" : "v2-seg-pill"}
+              onClick={() => setDraft((prev) => ({ ...prev, output_language: val }))}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="v2-setting-row">
+        <div className="v2-setting-info">
+          <span className="v2-setting-label">证据引用密度</span>
+          <span className="v2-setting-desc">调节正文中 [n] 证据角标与逐句核验的严谨程度</span>
+        </div>
+        <div className="v2-seg-pills">
+          {(
+            [
+              ["standard", "标准"],
+              ["strict", "严格核验"],
+              ["minimal", "精简内联"],
+            ] as ReadonlyArray<[CitationDensity, string]>
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              className={draft.citation_density === val ? "v2-seg-pill active" : "v2-seg-pill"}
+              onClick={() => setDraft((prev) => ({ ...prev, citation_density: val }))}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>全局自定义指令（类似 CLAUDE.md / AGENTS.md）</h4>
+          <span className="v2-muted-mono">{draft.custom_prompt.length} / 4000</span>
+        </div>
+        <div className="v2-snippet-chips">
+          {PROMPT_SNIPPETS.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              className="v2-snippet-chip"
+              onClick={() => appendSnippet(item.text)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <textarea
+          className="v2-harness-textarea"
+          rows={6}
+          maxLength={4000}
+          value={draft.custom_prompt}
+          onChange={(e) => setDraft((prev) => ({ ...prev, custom_prompt: e.target.value }))}
+          placeholder="写下希望 Savalet 在每次回答时默认遵循的规则，例如输出格式、常用技术栈偏好、术语约定、避坑提示等…"
+          aria-label="全局自定义指令"
+        />
+
+        <div className="v2-harness-preview-toggle">
+          <button
+            type="button"
+            className="v2-link-btn"
+            onClick={() => setShowPreview((v) => !v)}
+          >
+            {showPreview ? "收起生效提示词片段预览" : "预览将注入的系统提示词片段"}
+          </button>
+        </div>
+        {showPreview ? <pre className="v2-code-block">{compiledPreview}</pre> : null}
+      </section>
+
+      <div className="v2-harness-actions">
+        <button
+          type="button"
+          className="v2-btn-pill"
+          disabled={saving}
+          onClick={() => void handleReset()}
+        >
+          恢复默认
+        </button>
+        <button
+          type="button"
+          className="v2-btn-pill primary"
+          disabled={saving || !dirty}
+          onClick={() => void handleSave()}
+        >
+          {saving ? "保存中…" : dirty ? "保存指令设置" : "已同步"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 2. 编排与预算（OrchestrationSettingsPanel）
+// ============================================================================
+
+export interface OrchestrationSettingsPanelProps {
+  settings: HarnessSettingsSnapshot;
+  onUpdated: (next: HarnessSettingsSnapshot) => void;
+  autoCompactTokens: number;
+  compactPresets: number[];
+  onCompactThresholdChange: (tokens: number) => void;
+  health: HealthPayload | null;
+  onNotify?: (message: string) => void;
+}
+
+const MAX_OUTPUT_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 0, label: "跟随路由默认" },
+  { value: 2048, label: "2048" },
+  { value: 4096, label: "4096" },
+  { value: 8192, label: "8192" },
+  { value: 16384, label: "16384" },
+];
+
+const TIMEOUT_OPTIONS = [30, 60, 90, 120, 180] as const;
+
+export function OrchestrationSettingsPanel({
+  settings,
+  onUpdated,
+  autoCompactTokens,
+  compactPresets,
+  onCompactThresholdChange,
+  health,
+  onNotify,
+}: OrchestrationSettingsPanelProps) {
+  const [draft, setDraft] = useState<HarnessOrchestrationSettings>(settings.orchestration);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(settings.orchestration);
+  }, [settings.orchestration]);
+
+  const dirty =
+    draft.max_agent_steps !== settings.orchestration.max_agent_steps ||
+    draft.max_output_tokens !== settings.orchestration.max_output_tokens ||
+    draft.temperature !== settings.orchestration.temperature ||
+    draft.reasoning_effort !== settings.orchestration.reasoning_effort ||
+    draft.step_timeout_sec !== settings.orchestration.step_timeout_sec ||
+    draft.compaction_tail_turns !== settings.orchestration.compaction_tail_turns ||
+    draft.enable_model_router_fallback !== settings.orchestration.enable_model_router_fallback;
+
+  const presets =
+    compactPresets.length > 0 ? compactPresets : [32000, 48000, 64000, 96000, 128000];
+  const fastModel = health?.llm?.fast_model ?? "deepseek-flash";
+  const mainModel = health?.llm?.main_model ?? "deepseek-v4-pro";
+
+  async function handleSave() {
+    setSaving(true);
+    try {
+      const res = await saveHarnessSettings({ orchestration: draft });
+      onUpdated(res.settings);
+      onNotify?.("已保存 Agent 编排与预算参数");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `保存失败：${err.message}` : "保存编排参数失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleResetAll() {
+    setSaving(true);
+    try {
+      const res = await resetHarnessSettings();
+      onUpdated(res.settings);
+      onNotify?.("已恢复全部 Harness 编排参数为默认值");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="v2-settings-pane">
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>上下文窗口与检查点压缩</h4>
+          <span className="v2-muted-hint">本地完整原文始终保留，压缩仅作用于发往模型的上下文窗口</span>
+        </div>
+
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">自动上下文压缩阈值</span>
+            <span className="v2-setting-desc">
+              达到上限自动触发三层非破坏性检查点压缩（默认 64k）
+            </span>
+          </div>
+          <div className="v2-seg-pills">
+            {presets.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                className={autoCompactTokens === preset ? "v2-seg-pill active" : "v2-seg-pill"}
+                onClick={() => onCompactThresholdChange(preset)}
+              >
+                {`${Math.round(preset / 1000)}k`}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">压缩保留原文尾窗轮数</span>
+            <span className="v2-setting-desc">
+              每次压缩后原样保留最近 {draft.compaction_tail_turns} 轮完整对话，防止丢失眼前上下文
+            </span>
+          </div>
+          <div className="v2-slider-ctrl">
+            <input
+              type="range"
+              min={2}
+              max={8}
+              step={1}
+              value={draft.compaction_tail_turns}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  compaction_tail_turns: Number(e.target.value),
+                }))
+              }
+              aria-label="压缩保留原文尾窗轮数"
+            />
+            <span className="v2-slider-val">{draft.compaction_tail_turns} 轮</span>
+          </div>
+        </div>
+      </section>
+
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>Agent 取证循环与推理预算</h4>
+          <span className="v2-muted-hint">对标 Codex / Claude Code 的步数、温度与推理努力度控制</span>
+        </div>
+
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">Agent 最大取证步数</span>
+            <span className="v2-setting-desc">
+              复杂多跳研究（AGENT_LOOP）允许连续检索、读原文与跨文档综合的步数上限（2–12）
+            </span>
+          </div>
+          <div className="v2-slider-ctrl">
+            <input
+              type="range"
+              min={2}
+              max={12}
+              step={1}
+              value={draft.max_agent_steps}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  max_agent_steps: Number(e.target.value),
+                }))
+              }
+              aria-label="Agent 最大取证步数"
+            />
+            <span className="v2-slider-val">{draft.max_agent_steps} 步</span>
+          </div>
+        </div>
+
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">采样温度（Temperature）</span>
+            <span className="v2-setting-desc">
+              0.0–0.2 适合严格引证与代码分析；0.5–0.9 适合头脑风暴与写作润色
+            </span>
+          </div>
+          <div className="v2-slider-ctrl">
+            <input
+              type="range"
+              min={0}
+              max={1.2}
+              step={0.05}
+              value={draft.temperature}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  temperature: Number(Number(e.target.value).toFixed(2)),
+                }))
+              }
+              aria-label="采样温度"
+            />
+            <span className="v2-slider-val">{draft.temperature.toFixed(2)}</span>
+          </div>
+        </div>
+
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">推理深度偏好（Reasoning Effort）</span>
+            <span className="v2-setting-desc">
+              调节模型在复杂问答与多文档比对时的思考展开深度
+            </span>
+          </div>
+          <div className="v2-seg-pills">
+            {(
+              [
+                ["auto", "自动"],
+                ["low", "轻度"],
+                ["medium", "均衡"],
+                ["high", "深度"],
+              ] as ReadonlyArray<[ReasoningEffort, string]>
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                className={draft.reasoning_effort === val ? "v2-seg-pill active" : "v2-seg-pill"}
+                onClick={() => setDraft((prev) => ({ ...prev, reasoning_effort: val }))}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">单次输出 Token 上限</span>
+            <span className="v2-setting-desc">
+              限制单轮回答的最大生成长度；选「跟随路由默认」按任务类型自动分配
+            </span>
+          </div>
+          <div className="v2-seg-pills">
+            {MAX_OUTPUT_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className={
+                  draft.max_output_tokens === opt.value ? "v2-seg-pill active" : "v2-seg-pill"
+                }
+                onClick={() => setDraft((prev) => ({ ...prev, max_output_tokens: opt.value }))}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">单步模型超时上限</span>
+            <span className="v2-setting-desc">
+              深度推理模型或本地大上下文生成耗时较长时可适当调高
+            </span>
+          </div>
+          <div className="v2-seg-pills">
+            {TIMEOUT_OPTIONS.map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                className={draft.step_timeout_sec === sec ? "v2-seg-pill active" : "v2-seg-pill"}
+                onClick={() => setDraft((prev) => ({ ...prev, step_timeout_sec: sec }))}
+              >
+                {`${sec}s`}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">允许 Fast 模型兜底意图路由</span>
+            <span className="v2-setting-desc">
+              关闭后仅按零 Token 确定性规则分发路由，进一步节省首字节延迟与 API 费用
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.enable_model_router_fallback}
+            className={draft.enable_model_router_fallback ? "v2-switch on" : "v2-switch"}
+            onClick={() =>
+              setDraft((prev) => ({
+                ...prev,
+                enable_model_router_fallback: !prev.enable_model_router_fallback,
+              }))
+            }
+          >
+            <span className="v2-switch-thumb" />
+          </button>
+        </div>
+      </section>
+
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>当前引擎与路由运行态</h4>
+        </div>
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">当前双档模型路由</span>
+            <span className="v2-setting-desc">
+              Fast 档负责快速检索与摘要，Main 档负责多文档深度综合；可在输入框左下角单轮切换
+            </span>
+          </div>
+          <span className="v2-pill-tag mono">
+            {fastModel} / {mainModel}
+          </span>
+        </div>
+        <div className="v2-setting-row">
+          <div className="v2-setting-info">
+            <span className="v2-setting-label">本地数据面与索引状态</span>
+            <span className="v2-setting-desc">
+              {health?.ipc?.ok
+                ? `savaletd v${health.ipc.version ?? "0.1"} · 已就绪工作区 ${health.ipc.workspaces_ready ?? health.workspaces_count ?? 0} 个 · 待索引队列 ${health.ipc.index_queue_depth ?? 0}`
+                : "savaletd 数据面当前未连接或正在启动，请切换至「诊断日志」排查。"}
+            </span>
+          </div>
+          <span className={health?.ipc?.ok ? "v2-pill-tag confirmed" : "v2-pill-tag danger"}>
+            {health?.ipc?.ok ? "运行正常" : "连接异常"}
+          </span>
+        </div>
+      </section>
+
+      <div className="v2-harness-actions">
+        <button
+          type="button"
+          className="v2-btn-pill"
+          disabled={saving}
+          onClick={() => void handleResetAll()}
+        >
+          恢复默认
+        </button>
+        <button
+          type="button"
+          className="v2-btn-pill primary"
+          disabled={saving || !dirty}
+          onClick={() => void handleSave()}
+        >
+          {saving ? "保存中…" : dirty ? "保存编排参数" : "已同步"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 3. 跨端接入 MCP（InteropSettingsPanel）
+// ============================================================================
+
+type ClientKey =
+  | "claude-code"
+  | "opencode"
+  | "codex"
+  | "kimi-code"
+  | "deepseek-harness"
+  | "antigravity";
+
+type TransportKey = "http" | "stdio";
+
+const INTEROP_CLIENTS: ReadonlyArray<{
+  id: ClientKey;
+  label: string;
+  configPath: string;
+}> = [
+  { id: "claude-code", label: "Claude Code", configPath: ".mcp.json" },
+  { id: "opencode", label: "OpenCode", configPath: "opencode.json" },
+  { id: "codex", label: "Codex", configPath: "~/.codex/config.toml" },
+  { id: "kimi-code", label: "Kimi Code", configPath: "~/.kimi/mcp.json" },
+  {
+    id: "deepseek-harness",
+    label: "DeepSeek Harness",
+    configPath: "~/.dsh/profiles/desktop/cordis.patch.yml",
+  },
+  { id: "antigravity", label: "Antigravity", configPath: "mcp_config.json" },
+];
+
+function buildClientSnippet(
+  client: ClientKey,
+  transport: TransportKey,
+  mcpEndpoint: string,
+  briefEndpoint: string,
+): string {
+  const tokenPlaceholder = "${SAVALET_OWNER_TOKEN}";
+  const authHeader = { Authorization: `Bearer ${tokenPlaceholder}` };
+
+  if (client === "claude-code") {
+    return JSON.stringify(
+      transport === "http"
+        ? { mcpServers: { savalet: { type: "http", url: mcpEndpoint, headers: authHeader } } }
+        : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
+      null,
+      2,
+    );
+  }
+  if (client === "opencode") {
+    return JSON.stringify(
+      transport === "http"
+        ? {
+            $schema: "https://opencode.ai/config.json",
+            mcp: { savalet: { type: "remote", url: mcpEndpoint, enabled: true, headers: authHeader } },
+          }
+        : {
+            $schema: "https://opencode.ai/config.json",
+            mcp: { savalet: { type: "local", command: ["savalet-mcp"], enabled: true } },
+          },
+      null,
+      2,
+    );
+  }
+  if (client === "codex") {
+    return transport === "http"
+      ? [
+          "[mcp_servers.savalet]",
+          `url = "${mcpEndpoint}"`,
+          'bearer_token_env_var = "SAVALET_OWNER_TOKEN"',
+        ].join("\n")
+      : ["[mcp_servers.savalet]", 'command = "savalet-mcp"', "args = []"].join("\n");
+  }
+  if (client === "kimi-code") {
+    return JSON.stringify(
+      transport === "http"
+        ? { mcpServers: { savalet: { url: mcpEndpoint, headers: authHeader } } }
+        : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
+      null,
+      2,
+    );
+  }
+  if (client === "antigravity") {
+    return JSON.stringify(
+      transport === "http"
+        ? { mcpServers: { savalet: { serverUrl: mcpEndpoint, headers: authHeader } } }
+        : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
+      null,
+      2,
+    );
+  }
+  return [
+    "# 追加到 ~/.dsh/profiles/desktop/cordis.patch.yml 的 patch 列表：",
+    "- id: skill-filesystem",
+    '  name: "@deepseek-ai/dsh-skill-filesystem"',
+    "  config:",
+    "    customSkillDirs:",
+    '      - "<你的 Savalet 仓库路径>/skills"',
+    `# Savalet HTTP 端点：${transport === "http" ? mcpEndpoint : briefEndpoint}`,
+    `# 如需远程鉴权，请设置 Authorization: Bearer ${tokenPlaceholder}`,
+  ].join("\n");
+}
+
+export interface InteropSettingsPanelProps {
+  mcpEndpoint: string;
+  briefEndpoint: string;
+  onNotify?: (message: string) => void;
+}
+
+export function InteropSettingsPanel({
+  mcpEndpoint,
+  briefEndpoint,
+  onNotify,
+}: InteropSettingsPanelProps) {
+  const [client, setClient] = useState<ClientKey>("claude-code");
+  const [transport, setTransport] = useState<TransportKey>("http");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const activeClient = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
+  const snippet = useMemo(
+    () => buildClientSnippet(client, transport, mcpEndpoint, briefEndpoint),
+    [client, transport, mcpEndpoint, briefEndpoint],
+  );
+
+  async function handleCopy(id: string, value: string, label: string) {
+    const ok = await copyPlainText(value);
+    if (ok) {
+      setCopiedId(id);
+      onNotify?.(`已复制${label}`);
+      setTimeout(() => {
+        setCopiedId((cur) => (cur === id ? null : cur));
+      }, 1800);
+    } else {
+      onNotify?.("复制失败，请手动选中复制");
+    }
+  }
+
+  return (
+    <div className="v2-settings-pane">
+      <div className="v2-setting-row">
+        <div className="v2-setting-info">
+          <span className="v2-setting-label">MCP Streamable HTTP 端点</span>
+          <span className="v2-setting-desc">
+            供外部编码 Agent 复用常驻 savaletd（零冷启动），支持 `savalet_brief` 与只读检索工具
+          </span>
+        </div>
+        <div className="v2-copy-inline">
+          <code className="v2-muted-mono">{mcpEndpoint}</code>
+          <button
+            type="button"
+            className="v2-btn-pill compact"
+            onClick={() => void handleCopy("mcp", mcpEndpoint, " MCP 端点")}
+          >
+            {copiedId === "mcp" ? <CheckIcon width={13} height={13} /> : <CopyIcon width={13} height={13} />}
+            <span>{copiedId === "mcp" ? "已复制" : "复制"}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="v2-setting-row">
+        <div className="v2-setting-info">
+          <span className="v2-setting-label">单跳上下文简报端点（HTTP）</span>
+          <span className="v2-setting-desc">
+            单次请求同时返回精选知识片段与分域用户画像，显著压缩外部 Agent Token 消耗
+          </span>
+        </div>
+        <div className="v2-copy-inline">
+          <code className="v2-muted-mono">{briefEndpoint}</code>
+          <button
+            type="button"
+            className="v2-btn-pill compact"
+            onClick={() => void handleCopy("brief", briefEndpoint, "简报端点")}
+          >
+            {copiedId === "brief" ? (
+              <CheckIcon width={13} height={13} />
+            ) : (
+              <CopyIcon width={13} height={13} />
+            )}
+            <span>{copiedId === "brief" ? "已复制" : "复制"}</span>
+          </button>
+        </div>
+      </div>
+
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>主流 Agent Harness 接入配置模板</h4>
+          <div className="v2-seg-pills">
+            <button
+              type="button"
+              className={transport === "http" ? "v2-seg-pill active" : "v2-seg-pill"}
+              onClick={() => setTransport("http")}
+            >
+              Streamable HTTP
+            </button>
+            <button
+              type="button"
+              className={transport === "stdio" ? "v2-seg-pill active" : "v2-seg-pill"}
+              onClick={() => setTransport("stdio")}
+            >
+              stdio 子进程
+            </button>
+          </div>
+        </div>
+
+        <div className="v2-interop-tabs" role="tablist" aria-label="目标 Agent 客户端">
+          {INTEROP_CLIENTS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={client === item.id}
+              className={client === item.id ? "v2-interop-tab active" : "v2-interop-tab"}
+              onClick={() => setClient(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="v2-code-card">
+          <div className="v2-code-card-head">
+            <span className="v2-muted-mono">建议文件：{activeClient.configPath}</span>
+            <button
+              type="button"
+              className="v2-btn-pill compact"
+              onClick={() => void handleCopy("snippet", snippet, ` ${activeClient.label} 配置片段`)}
+            >
+              {copiedId === "snippet" ? (
+                <CheckIcon width={13} height={13} />
+              ) : (
+                <CopyIcon width={13} height={13} />
+              )}
+              <span>{copiedId === "snippet" ? "已复制" : "复制配置"}</span>
+            </button>
+          </div>
+          <pre className="v2-code-block">{snippet}</pre>
+        </div>
+      </section>
+
+      <div className="v2-harness-banner">
+        <strong>外部 Agent 写回安全护栏（始终启用）</strong>
+        <span>
+          外部 Harness 默认严格只读你的知识库，仅允许提交 <code>draft</code> 级用户画像草稿，需你在「偏好画像」中人工确认后才会正式生效；配置片段一律使用 <code>{"${SAVALET_OWNER_TOKEN}"}</code> 占位符，绝不暴露本地密钥。
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 4. 存储与数据（StorageSettingsPanel）
+// ============================================================================
+
+const CATEGORY_SEG_CLASS: Record<string, string> = {
+  index_db: "seg-0",
+  sessions: "seg-1",
+  atlas: "seg-2",
+  logs: "seg-3",
+  profiles: "seg-4",
+  config_telemetry: "seg-5",
+};
+
+interface BarSegment {
+  id: string;
+  segClass: string;
+  x: number;
+  width: number;
+}
+
+function buildSvgSegments(categories: StorageCategoryStat[], totalBytes: number): BarSegment[] {
+  const nonZero = categories.filter((c) => c.bytes > 0);
+  if (nonZero.length === 0 || totalBytes <= 0) return [];
+  const totalWidth = 1000;
+  const gap = nonZero.length > 1 ? 4 : 0;
+  const usable = Math.max(100, totalWidth - gap * (nonZero.length - 1));
+  // 保证非零项至少有清晰可见的最小宽度，同时保持总宽度精确贴合 1000。
+  const rawWidths = nonZero.map((c) => Math.max(14, (c.bytes / totalBytes) * usable));
+  const rawSum = rawWidths.reduce((a, b) => a + b, 0);
+  const scale = usable / rawSum;
+  let cursor = 0;
+  return nonZero.map((cat, idx) => {
+    const w =
+      idx === nonZero.length - 1
+        ? Math.max(4, totalWidth - cursor)
+        : Math.max(4, Math.round(rawWidths[idx]! * scale));
+    const seg: BarSegment = {
+      id: cat.id,
+      segClass: CATEGORY_SEG_CLASS[cat.id] ?? "seg-5",
+      x: cursor,
+      width: w,
+    };
+    cursor += w + gap;
+    return seg;
+  });
+}
+
+export interface StorageSettingsPanelProps {
+  onNotify?: (message: string) => void;
+  onSessionsChanged?: () => Promise<void> | void;
+}
+
+export function StorageSettingsPanel({
+  onNotify,
+  onSessionsChanged,
+}: StorageSettingsPanelProps) {
+  const [overview, setOverview] = useState<StorageOverviewSnapshot | null>(null);
+  const [archivedSessions, setArchivedSessions] = useState<SessionSummaryItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [storageData, archivedRes] = await Promise.all([
+        fetchStorageOverview(),
+        fetchSessions({ archived: true }),
+      ]);
+      setOverview(storageData);
+      setArchivedSessions(archivedRes.sessions);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `读取存储信息失败：${err.message}` : "读取存储信息失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const sortedCategories = useMemo(() => {
+    if (!overview) return [];
+    return [...overview.categories].sort((a, b) => b.bytes - a.bytes);
+  }, [overview]);
+
+  const segments = useMemo(() => {
+    if (!overview) return [];
+    return buildSvgSegments(sortedCategories, overview.total_bytes);
+  }, [overview, sortedCategories]);
+
+  async function handleMaintenance(action: "clear_attachments" | "prune_old_logs") {
+    setBusyAction(action);
+    try {
+      const res = await runStorageMaintenance(action);
+      setOverview(res.storage);
+      if (action === "clear_attachments") {
+        onNotify?.(
+          res.removed > 0
+            ? `已清理 ${res.removed} 个临时附件（释放 ${formatBytes(res.freed_bytes)}）`
+            : "当前无内存临时附件需要清理",
+        );
+      } else {
+        onNotify?.(
+          res.removed > 0
+            ? `已清理 ${res.removed} 个过期日志文件（释放 ${formatBytes(res.freed_bytes)}）`
+            : "当前没有可清理的历史过期日志（当日活跃日志始终保留）",
+        );
+      }
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `维护操作失败：${err.message}` : "维护操作失败");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRestoreSession(session: SessionSummaryItem) {
+    setBusyAction(`restore:${session.session_id}`);
+    try {
+      await updatePersistedSession(session.session_id, { archived: false });
+      onNotify?.(`已将「${session.title}」恢复至左侧对话列表`);
+      await Promise.all([loadAll(), Promise.resolve(onSessionsChanged?.())]);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `恢复失败：${err.message}` : "恢复对话失败");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleExportSession(session: SessionSummaryItem) {
+    setBusyAction(`export:${session.session_id}`);
+    try {
+      const exported = await exportPersistedSession(session.session_id);
+      triggerMarkdownDownload(exported.filename, exported.markdown);
+      onNotify?.(`已导出「${session.title}」为 Markdown`);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `导出失败：${err.message}` : "导出对话失败");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleDeleteArchived(session: SessionSummaryItem) {
+    setBusyAction(`delete:${session.session_id}`);
+    try {
+      await deletePersistedSession(session.session_id);
+      setConfirmDeleteId(null);
+      onNotify?.(`已永久删除已归档对话「${session.title}」`);
+      await Promise.all([loadAll(), Promise.resolve(onSessionsChanged?.())]);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `删除失败：${err.message}` : "删除失败");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleCopyLocation(key: string, pathText: string) {
+    const ok = await copyPlainText(pathText);
+    if (ok) {
+      setCopiedPath(key);
+      onNotify?.("已复制路径到剪贴板");
+      setTimeout(() => setCopiedPath((cur) => (cur === key ? null : cur)), 1600);
+    }
+  }
+
+  return (
+    <div className="v2-settings-pane">
+      {/* 总览卡片（参考桌面端 Agent 磁盘可视化风格，严格零内联样式） */}
+      <section className="v2-st-card">
+        <div className="v2-st-card-top">
+          <div>
+            <div className="v2-st-title">数据目录总占用</div>
+            <div className="v2-st-sub">
+              {overview
+                ? `${overview.sessions.total} 段对话（${overview.sessions.active} 活跃 · ${overview.sessions.archived} 已归档）· ${overview.sessions.messages_total} 条消息`
+                : "正在统计本机 Savalet 数据目录…"}
+            </div>
+          </div>
+          <div className="v2-st-total-num">
+            {overview ? formatBytes(overview.total_bytes) : "—"}
+          </div>
+        </div>
+
+        <div className="v2-st-bar-wrap" aria-label="各存储模块空间占比">
+          <svg
+            className="v2-st-bar"
+            viewBox="0 0 1000 10"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label="存储空间分布条"
+          >
+            <rect x="0" y="0" width="1000" height="10" rx="5" className="v2-st-bar-track" />
+            {segments.map((seg) => (
+              <rect
+                key={seg.id}
+                x={seg.x}
+                y="0"
+                width={seg.width}
+                height="10"
+                rx="4"
+                className={`v2-st-seg ${seg.segClass}`}
+              />
+            ))}
+          </svg>
+        </div>
+
+        <div className="v2-st-legend">
+          {sortedCategories.map((cat) => (
+            <div key={cat.id} className="v2-st-legend-item">
+              <span className={`v2-st-dot ${CATEGORY_SEG_CLASS[cat.id] ?? "seg-5"}`} />
+              <span className="v2-st-legend-name">{cat.label}</span>
+              <span className="v2-st-legend-val">
+                {formatBytes(cat.bytes)} · {cat.file_count} 文件
+              </span>
+            </div>
+          ))}
+        </div>
+
+        <div className="v2-st-divider" />
+
+        <div className="v2-st-inline-row">
+          <div>
+            <div className="v2-st-row-title">内存临时附件</div>
+            <div className="v2-st-row-desc">仅驻留当前会话内存，不写入工作区目录，重启自动清空</div>
+          </div>
+          <div className="v2-st-row-right">
+            <span className="v2-muted-mono">
+              {overview
+                ? `${formatBytes(overview.attachments.memory_bytes)} · ${overview.attachments.active_count} 个`
+                : "—"}
+            </span>
+          </div>
+        </div>
+
+        <div className="v2-st-divider" />
+
+        <div className="v2-st-inline-row">
+          <div>
+            <div className="v2-st-row-title">重新统计</div>
+            <div className="v2-st-row-desc">
+              {overview ? `上次统计：${formatDateTime(overview.computed_at)}` : "等待统计完成"}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="v2-btn-pill compact"
+            disabled={loading}
+            onClick={() => void loadAll()}
+          >
+            <RefreshIcon width={13} height={13} />
+            <span>{loading ? "统计中…" : "重新统计"}</span>
+          </button>
+        </div>
+      </section>
+
+      {/* 占比最大的存储模块 */}
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>存储构成明细</h4>
+          <span className="v2-muted-hint">仅统计 Savalet 自有运行数据，不含用户工作区原文件</span>
+        </div>
+        <div className="v2-st-list-card">
+          {sortedCategories.map((cat) => (
+            <div key={cat.id} className="v2-st-detail-row">
+              <div className="v2-st-detail-main">
+                <div className="v2-st-detail-title">
+                  <span className={`v2-st-dot ${CATEGORY_SEG_CLASS[cat.id] ?? "seg-5"}`} />
+                  <strong>{cat.label}</strong>
+                  <span className="v2-st-detail-size">{formatBytes(cat.bytes)}</span>
+                </div>
+                <div className="v2-st-detail-desc">{cat.description}</div>
+              </div>
+              <span className="v2-st-detail-hint">{cat.record_hint}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* 已归档的对话 */}
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>
+            已归档的对话{archivedSessions.length > 0 ? `（${archivedSessions.length}）` : ""}
+          </h4>
+          <span className="v2-muted-hint">归档会话会从侧栏隐藏，可随时恢复或导出 Markdown</span>
+        </div>
+        {archivedSessions.length === 0 ? (
+          <div className="v2-st-empty">
+            <ArchiveIcon width={16} height={16} />
+            <span>暂无已归档对话。悬停左侧对话列表任意条目即可点击「归档」收纳历史记录。</span>
+          </div>
+        ) : (
+          <div className="v2-st-list-card">
+            {archivedSessions.map((item) => {
+              const confirming = confirmDeleteId === item.session_id;
+              return (
+                <div key={item.session_id} className="v2-st-archive-row">
+                  <div className="v2-st-archive-meta">
+                    <div className="v2-st-archive-title">{item.title}</div>
+                    <div className="v2-st-archive-sub">
+                      {item.turn_count} 轮 · {item.message_count} 条消息 · 更新于{" "}
+                      {formatDateTime(item.updated_at)}
+                    </div>
+                  </div>
+                  <div className="v2-st-archive-actions">
+                    <button
+                      type="button"
+                      className="v2-btn-pill compact"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleRestoreSession(item)}
+                    >
+                      恢复
+                    </button>
+                    <button
+                      type="button"
+                      className="v2-icon-btn"
+                      title="导出为 Markdown"
+                      aria-label={`导出 ${item.title}`}
+                      disabled={busyAction !== null}
+                      onClick={() => void handleExportSession(item)}
+                    >
+                      <DownloadIcon width={14} height={14} />
+                    </button>
+                    {confirming ? (
+                      <button
+                        type="button"
+                        className="v2-btn-pill compact danger"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleDeleteArchived(item)}
+                      >
+                        确认删除
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="v2-icon-btn danger"
+                        title="永久删除"
+                        aria-label={`删除 ${item.title}`}
+                        disabled={busyAction !== null}
+                        onClick={() => setConfirmDeleteId(item.session_id)}
+                      >
+                        <TrashIcon width={14} height={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 数据位置 */}
+      {overview ? (
+        <section className="v2-st-section">
+          <div className="v2-st-section-head">
+            <h4>本机数据位置</h4>
+          </div>
+          <div className="v2-st-list-card">
+            {(
+              [
+                { key: "data_dir", label: "Savalet 运行数据目录", path: overview.data_dir },
+                { key: "sqlite_path", label: "SQLite 索引与向量库", path: overview.sqlite_path },
+                ...(overview.config_path
+                  ? [{ key: "config_path", label: "本地运行配置文件", path: overview.config_path }]
+                  : []),
+              ] as const
+            ).map((loc) => (
+              <div key={loc.key} className="v2-st-loc-row">
+                <div className="v2-st-loc-info">
+                  <div className="v2-st-row-title">{loc.label}</div>
+                  <div className="v2-st-loc-path">{loc.path}</div>
+                </div>
+                <button
+                  type="button"
+                  className="v2-btn-pill compact"
+                  onClick={() => void handleCopyLocation(loc.key, loc.path)}
+                >
+                  {copiedPath === loc.key ? "已复制" : "复制路径"}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      {/* 安全维护操作 */}
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>安全维护（绝不触碰你的知识库原文件）</h4>
+        </div>
+        <div className="v2-st-maint-row">
+          <button
+            type="button"
+            className="v2-btn-pill"
+            disabled={busyAction !== null}
+            onClick={() => void handleMaintenance("clear_attachments")}
+          >
+            {busyAction === "clear_attachments" ? "清理中…" : "清理内存临时附件"}
+          </button>
+          <button
+            type="button"
+            className="v2-btn-pill"
+            disabled={busyAction !== null}
+            onClick={() => void handleMaintenance("prune_old_logs")}
+          >
+            {busyAction === "prune_old_logs" ? "清理中…" : "清理过期历史日志（保留今日）"}
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+// ============================================================================
+// 5. 键盘快捷键（ShortcutsSettingsPanel）
+// ============================================================================
+
+export interface ShortcutsSettingsPanelProps {
+  sendKeyMode: SendKeyMode;
+}
+
+export function ShortcutsSettingsPanel({ sendKeyMode }: ShortcutsSettingsPanelProps) {
+  const rows: ReadonlyArray<{ group: string; label: string; desc: string; keys: string[] }> = [
+    {
+      group: "输入与发送",
+      label: "发送当前问题",
+      desc: "可在「常规」中切换 Enter 或 Ctrl/Cmd + Enter 发送",
+      keys: sendKeyMode === "ctrl_enter" ? ["Ctrl / ⌘", "Enter"] : ["Enter"],
+    },
+    {
+      group: "输入与发送",
+      label: "输入框内换行",
+      desc: "插入多行问题、粘贴长段落或结构化提示",
+      keys: sendKeyMode === "ctrl_enter" ? ["Enter"] : ["Shift", "Enter"],
+    },
+    {
+      group: "工作台导航",
+      label: "新建对话",
+      desc: "开启一段全新对话并默认检索全部知识库",
+      keys: ["Ctrl / ⌘", "N"],
+    },
+    {
+      group: "工作台导航",
+      label: "聚焦历史对话搜索",
+      desc: "快速按关键词筛选左侧历史会话",
+      keys: ["Ctrl / ⌘", "K"],
+    },
+    {
+      group: "工作台导航",
+      label: "打开设置中心",
+      desc: "直达统一设置工作台（支持内置搜索）",
+      keys: ["Ctrl / ⌘", ","],
+    },
+    {
+      group: "阅读与取证",
+      label: "切换「证据引用辅助线」",
+      desc: "快速显示或隐藏角标与右侧证据源的连线指引",
+      keys: ["Ctrl / ⌘", "Shift", "G"],
+    },
+    {
+      group: "通用操作",
+      label: "关闭弹层 / 取消编辑",
+      desc: "关闭设置窗口、抽屉、大图或退出标题重命名",
+      keys: ["Esc"],
+    },
+  ];
+
+  return (
+    <div className="v2-settings-pane">
+      <div className="v2-st-list-card">
+        {rows.map((row) => (
+          <div key={row.label} className="v2-shortcut-row">
+            <div className="v2-shortcut-info">
+              <div className="v2-shortcut-title">
+                <strong>{row.label}</strong>
+                <span className="v2-shortcut-group">{row.group}</span>
+              </div>
+              <div className="v2-st-row-desc">{row.desc}</div>
+            </div>
+            <div className="v2-kbd-group">
+              {row.keys.map((k, idx) => (
+                <span key={`${row.label}-${k}-${idx}`} className="v2-kbd-item">
+                  {idx > 0 ? <span className="v2-kbd-plus">+</span> : null}
+                  <kbd className="v2-kbd">{k}</kbd>
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

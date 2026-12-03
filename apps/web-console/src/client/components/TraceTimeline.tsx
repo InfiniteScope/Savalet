@@ -66,9 +66,16 @@ interface ThinkingBlockProps {
   active: boolean;
   startedAt?: number | null;
   durationMs?: number | null;
+  defaultExpanded?: boolean;
 }
 
-function ThinkingBlock({ text, active, startedAt, durationMs }: ThinkingBlockProps) {
+function ThinkingBlock({
+  text,
+  active,
+  startedAt,
+  durationMs,
+  defaultExpanded = false,
+}: ThinkingBlockProps) {
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const previousActive = useRef(active);
@@ -76,7 +83,7 @@ function ThinkingBlock({ text, active, startedAt, durationMs }: ThinkingBlockPro
   useEffect(() => {
     if (previousActive.current === active) return;
     previousActive.current = active;
-    // 阶段切换时恢复自动策略：思考中展开，正文开始/回答完成后收起。
+    // 阶段切换时恢复自动策略：思考中展开，正文开始/回答完成后按偏好收起或保留展开。
     setManualOpen(null);
   }, [active]);
 
@@ -95,7 +102,7 @@ function ThinkingBlock({ text, active, startedAt, durationMs }: ThinkingBlockPro
         ? durationMs / 1000
         : null;
   const elapsed = formatSeconds(elapsedSeconds);
-  const open = manualOpen ?? active;
+  const open = manualOpen ?? (active || defaultExpanded);
 
   return (
     <section
@@ -144,8 +151,14 @@ function ThinkingBlock({ text, active, startedAt, durationMs }: ThinkingBlockPro
   );
 }
 
-function ToolStepRow({ step }: { step: TraceStep }) {
-  const [open, setOpen] = useState(false);
+function ToolStepRow({
+  step,
+  defaultExpanded = false,
+}: {
+  step: TraceStep;
+  defaultExpanded?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultExpanded);
   const duration =
     typeof step.duration_ms === "number" ? `${Math.round(step.duration_ms)}ms` : "";
   const rightText = step.result_summary ?? "";
@@ -195,6 +208,7 @@ export interface TraceTimelineProps {
   thinkingStartedAt?: number | null;
   thinkingDurationMs?: number | null;
   trace: TraceStep[];
+  defaultExpanded?: boolean;
 }
 
 export function TraceTimeline({
@@ -203,6 +217,7 @@ export function TraceTimeline({
   thinkingStartedAt,
   thinkingDurationMs,
   trace,
+  defaultExpanded = false,
 }: TraceTimelineProps) {
   const hasThinking = thinking.trim().length > 0;
   const hasTrace = trace.length > 0;
@@ -216,12 +231,13 @@ export function TraceTimeline({
           active={thinkingActive}
           startedAt={thinkingStartedAt}
           durationMs={thinkingDurationMs}
+          defaultExpanded={defaultExpanded}
         />
       ) : null}
       {hasTrace ? (
         <ol className="trace-timeline" aria-label="工具调用轨迹">
           {trace.map((step) => (
-            <ToolStepRow key={step.call_id} step={step} />
+            <ToolStepRow key={step.call_id} step={step} defaultExpanded={defaultExpanded} />
           ))}
         </ol>
       ) : null}

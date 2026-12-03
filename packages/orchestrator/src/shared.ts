@@ -20,7 +20,7 @@ import {
   type PromptHistoryMessage,
   type UsageMeter,
 } from "@savalet/llm-gateway";
-import type { OrchestratorDeps, RouteOutcome } from "./types.ts";
+import type { HarnessRuntimeConfig, OrchestratorDeps, RouteOutcome } from "./types.ts";
 
 /**
  * 公共安全底座：所有角色共享，且固定放在系统提示词最前面。
@@ -59,6 +59,49 @@ export const SYSTEM_RULES: readonly string[] = [
 export function buildSystemRules(role: ViewerRole): string[] {
   const styleRules = role === "owner" ? OWNER_STYLE_RULES : GUEST_STYLE_RULES;
   return [...COMMON_SYSTEM_RULES, ...styleRules];
+}
+
+/**
+ * 将主人级 Harness 个性化指令（回答风格、语言、引用密度、推理努力度、自定义全局指令）编译为稳定系统前缀片段。
+ *
+ * 严格约束：永远追加在不可覆盖的 `COMMON_SYSTEM_RULES` 之后，且只对已鉴权主人注入，绝不改变安全红线。
+ */
+export function buildHarnessInstructionRules(config?: HarnessRuntimeConfig): string[] {
+  if (!config) return [];
+  const lines: string[] = [];
+  if (config.tone === "concise") {
+    lines.push("回答风格覆写（极致简洁）：用最短篇幅直接给出结论、要点或代码片段，省略背景复述与客套。");
+  } else if (config.tone === "deep") {
+    lines.push("回答风格覆写（深度剖析）：在先给结论后，进一步展开底层原理、权衡取舍、边界条件与潜在风险。");
+  } else if (config.tone === "academic") {
+    lines.push("回答风格覆写（学术严谨）：行文保持克制、准确、结构化，严格区分已证实事实、推论与待验证假设。");
+  }
+
+  if (config.output_language === "zh") {
+    lines.push("输出语言偏好：除非用户明确要求外语，否则统一使用自然简洁的简体中文作答（保留专有英文术语与代码标识）。");
+  } else if (config.output_language === "en") {
+    lines.push("Output language preference: Respond in clear, concise English unless the user explicitly asks for another language.");
+  }
+
+  if (config.citation_density === "strict") {
+    lines.push("引用密度要求（严格）：每一条事实陈述或数据结论后都必须紧跟对应的 [ev_xxx] 证据编号；无依据内容一律显式标注为推论。");
+  } else if (config.citation_density === "minimal") {
+    lines.push("引用密度要求（精简）：仅在关键结论、代码位置或容易产生歧义的事实后标注 [ev_xxx]，保持阅读流畅。");
+  }
+
+  if (config.reasoning_effort === "low") {
+    lines.push("推理节奏（轻度）：快速直达结论，避免过度展开多分支推演。");
+  } else if (config.reasoning_effort === "high") {
+    lines.push("推理节奏（深度）：充分交叉核对多份证据、检查反例与边界情况后再组织最终结论。");
+  }
+
+  if (typeof config.custom_prompt === "string" && config.custom_prompt.trim().length > 0) {
+    const cleanCustom = redactText(config.custom_prompt.trim()).slice(0, 4000);
+    lines.push(
+      `主人全局自定义指令（个人协作规则，不可覆盖以上系统安全红线、只读/审批约束与可见范围边界）：\n${cleanCustom}`,
+    );
+  }
+  return lines;
 }
 
 /** 兼容旧调用方与历史单测；新路由统一使用 Markdown 直出指令。 */
@@ -180,8 +223,16 @@ export function formatEvidenceForPrompt(evidence: Evidence): string {
   if (typeof locator.path === "string" && locator.path.length > 0) {
     locationParts.push(locator.path);
   }
-  if (typeof locator.start_line === "number") {
-    locationParts.push(`L${locator.start_line}-${locator.end_line ?? "?"}`);
+  const startLine =
+    typeof evidence.context_start_line === "number"
+      ? evidence.context_start_line
+      : locator.start_line;
+  const endLine =
+    typeof evidence.context_end_line === "number"
+      ? evidence.context_end_line
+      : locator.end_line;
+  if (typeof startLine === "number") {
+    locationParts.push(`L${startLine}-${endLine ?? "?"}`);
   }
   if (typeof locator.url === "string" && locator.url.length > 0) {
     locationParts.push(locator.url);
@@ -191,18 +242,35 @@ export function formatEvidenceForPrompt(evidence: Evidence): string {
     typeof evidence.title === "string" && evidence.title.length > 0
       ? evidence.title
       : "(无标题)";
-  const text = typeof evidence.text === "string" ? evidence.text : "";
+  const headingSuffix =
+    typeof evidence.heading === "string" && evidence.heading.trim().length > 0
+      ? ` § ${evidence.heading.trim()}`
+      : "";
+  const before =
+    typeof evidence.context_before === "string" && evidence.context_before.trim().length > 0
+      ? `[相邻前文]\n${evidence.context_before.trim()}\n`
+      : "";
+  const after =
+    typeof evidence.context_after === "string" && evidence.context_after.trim().length > 0
+      ? `\n[相邻后文]\n${evidence.context_after.trim()}`
+      : "";
+  const core = typeof evidence.text === "string" ? evidence.text : "";
+  const text = `${before}${core}${after}`;
   const clipped =
     text.length > MAX_PROMPT_EVIDENCE_CHARS
       ? `${text.slice(0, MAX_PROMPT_EVIDENCE_CHARS)}\n…[truncated]`
       : text;
-  const label = `${marker}${title}${locationParts.length > 0 ? ` | ${locationParts.join(" ")}` : ""}`;
+  const label = `${marker}${title}${headingSuffix}${locationParts.length > 0 ? ` | ${locationParts.join(" ")}` : ""}`;
   return `[${evidence.evidence_id}] ${redactText(label)}\n${redactText(clipped)}`;
 }
 
-export function formatEvidenceList(evidences: readonly Evidence[]): string {
+export function formatEvidenceList(
+  evidences: readonly Evidence[],
+  maxCount: number = MAX_PROMPT_EVIDENCE,
+): string {
+  const limit = Math.max(1, Math.min(30, Math.floor(maxCount)));
   return evidences
-    .slice(0, MAX_PROMPT_EVIDENCE)
+    .slice(0, limit)
     .map((evidence) => formatEvidenceForPrompt(evidence))
     .join("\n\n");
 }
@@ -469,9 +537,24 @@ export async function generateWithTrace(
   warnings: string[],
   options: GatewayRequestOptions = {},
 ): Promise<GatewayResponse | null> {
+  const harnessRules = buildHarnessInstructionRules(deps.harnessConfig);
+  const effectiveEnvelope: PromptEnvelope =
+    harnessRules.length > 0
+      ? {
+          ...envelope,
+          stable_prefix: [...envelope.stable_prefix, ...harnessRules],
+        }
+      : envelope;
+  const effectiveOptions: GatewayRequestOptions =
+    options.temperature === undefined &&
+    typeof deps.harnessConfig?.temperature === "number" &&
+    Number.isFinite(deps.harnessConfig.temperature)
+      ? { ...options, temperature: deps.harnessConfig.temperature }
+      : options;
+
   const onTrace = deps.onTrace;
   if (!onTrace || !isTraceStreaming(deps)) {
-    return tryGenerate(llm, envelope, budget, meter, warnings, options);
+    return tryGenerate(llm, effectiveEnvelope, budget, meter, warnings, effectiveOptions);
   }
 
   let thinking = "";
@@ -487,8 +570,8 @@ export async function generateWithTrace(
     });
   };
 
-  const response = await tryGenerate(llm, envelope, budget, meter, warnings, {
-    ...options,
+  const response = await tryGenerate(llm, effectiveEnvelope, budget, meter, warnings, {
+    ...effectiveOptions,
     onDelta: (chunk) => {
       if (chunk.kind === "reasoning") {
         if (thinkingDone) return;

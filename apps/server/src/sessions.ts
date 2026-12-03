@@ -87,6 +87,8 @@ export interface PersistedSession {
   created_at: string;
   updated_at: string;
   partition_id: string | null;
+  /** 是否已归档（归档后移出主侧栏，仍可在 设置 → 存储与数据 中查看或恢复）。 */
+  archived?: boolean;
   /** 单会话自定义阈值；null 表示跟随全局用户设置。 */
   auto_compact_tokens: number | null;
   messages: PersistedMessage[];
@@ -110,6 +112,7 @@ export interface SessionSummaryItem {
   created_at: string;
   updated_at: string;
   partition_id: string | null;
+  archived?: boolean;
   message_count: number;
   turn_count: number;
   active_tokens: number;
@@ -120,6 +123,7 @@ export interface SessionSummaryItem {
 
 export interface SessionSettings {
   auto_compact_tokens: number;
+  min_tail_turns?: number;
 }
 
 export interface SessionProjection {
@@ -157,8 +161,8 @@ export class SessionStoreError extends Error {
 
 export interface SessionStore {
   getSettings(): SessionSettings;
-  updateSettings(patch: { auto_compact_tokens?: number }): SessionSettings;
-  listSessions(): SessionSummaryItem[];
+  updateSettings(patch: { auto_compact_tokens?: number; min_tail_turns?: number }): SessionSettings;
+  listSessions(options?: { include_archived?: boolean; only_archived?: boolean }): SessionSummaryItem[];
   getSession(sessionId: string): { session: PersistedSession; stats: SessionContextStats } | null;
   createSession(input?: {
     session_id?: string;
@@ -175,6 +179,7 @@ export interface SessionStore {
     patch: {
       title?: string;
       partition_id?: string | null;
+      archived?: boolean;
       auto_compact_tokens?: number | null;
     },
   ): { session: PersistedSession; stats: SessionContextStats };
@@ -415,6 +420,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
           ) {
             memorySessions.set(parsed.session_id, {
               ...parsed,
+              archived: parsed.archived === true,
               checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
               partition_id: typeof parsed.partition_id === "string" ? parsed.partition_id : null,
               auto_compact_tokens:
@@ -515,6 +521,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       created_at: session.created_at,
       updated_at: session.updated_at,
       partition_id: session.partition_id,
+      archived: session.archived === true,
       message_count: session.messages.length,
       turn_count: session.messages.filter((m) => m.role === "user").length,
       active_tokens: stats.active_tokens,
@@ -552,21 +559,40 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       return { ...settings };
     },
 
-    updateSettings(patch: { auto_compact_tokens?: number }): SessionSettings {
+    updateSettings(patch: { auto_compact_tokens?: number; min_tail_turns?: number }): SessionSettings {
+      let dirty = false;
       if (patch.auto_compact_tokens !== undefined) {
         settings = {
+          ...settings,
           auto_compact_tokens: clampAutoCompactTokens(
             patch.auto_compact_tokens,
             settings.auto_compact_tokens,
           ),
         };
+        dirty = true;
+      }
+      if (typeof patch.min_tail_turns === "number" && Number.isFinite(patch.min_tail_turns)) {
+        const clampedTail = Math.max(2, Math.min(8, Math.round(patch.min_tail_turns)));
+        compactionConfig.min_tail_turns = clampedTail;
+        settings = { ...settings, min_tail_turns: clampedTail };
+        dirty = true;
+      }
+      if (dirty) {
         saveSettings();
       }
       return { ...settings };
     },
 
-    listSessions(): SessionSummaryItem[] {
+    listSessions(options?: { include_archived?: boolean; only_archived?: boolean }): SessionSummaryItem[] {
+      const includeArchived = options?.include_archived === true;
+      const onlyArchived = options?.only_archived === true;
       return [...memorySessions.values()]
+        .filter((s) => {
+          const isArch = s.archived === true;
+          if (onlyArchived) return isArch;
+          if (includeArchived) return true;
+          return !isArch;
+        })
         .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
         .map(toSummary);
     },
@@ -615,6 +641,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       if (!existing) {
         throw new SessionStoreError(404, "SESSION_NOT_FOUND", `找不到会话：${validId}`);
       }
+      let onlyArchiveChanged = false;
       if (typeof patch.title === "string" && patch.title.trim().length > 0) {
         existing.title = redactText(patch.title.trim()).slice(0, 64);
       }
@@ -630,7 +657,19 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
             ? null
             : clampAutoCompactTokens(patch.auto_compact_tokens);
       }
-      existing.updated_at = clock().toISOString();
+      if (typeof patch.archived === "boolean") {
+        existing.archived = patch.archived;
+        if (
+          patch.title === undefined &&
+          patch.partition_id === undefined &&
+          patch.auto_compact_tokens === undefined
+        ) {
+          onlyArchiveChanged = true;
+        }
+      }
+      if (!onlyArchiveChanged) {
+        existing.updated_at = clock().toISOString();
+      }
       saveSession(existing);
       const { stats } = computeProjection(existing);
       return { session: existing, stats };
@@ -667,7 +706,10 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         session.title = deriveTitleFromMessage(exchange.user_message);
       }
       if (exchange.partition_id !== undefined) {
-        session.partition_id = exchange.partition_id;
+        session.partition_id =
+          typeof exchange.partition_id === "string" && exchange.partition_id.trim().length > 0
+            ? exchange.partition_id.trim()
+            : null;
       }
 
       const userMsg: PersistedMessage = {

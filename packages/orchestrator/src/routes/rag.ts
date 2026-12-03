@@ -199,6 +199,18 @@ export async function handleLocalRag(
     return generateOwnerConversationalAnswer(ctx, deps, decision, meter, warnings, "small_talk", scopes);
   }
 
+  const ragCfg = deps.ragConfig;
+  const effectiveTopK = Math.max(1, Math.min(30, Math.floor(ragCfg?.top_k ?? 6)));
+  const effectiveMode = ragCfg?.search_mode ?? "hybrid";
+  const effectiveAdjacent = Math.max(0, Math.min(3, Math.floor(ragCfg?.adjacent_chunks ?? 0)));
+  const effectiveVectorWeight = ragCfg?.rrf_vector_weight;
+  const effectiveVectorMin = ragCfg?.vector_min_score;
+  const effectivePerDocCap = ragCfg?.max_chunks_per_doc;
+  const wantsRerank = Boolean(deps.rerank) && (ragCfg?.rerank_enabled ?? true);
+  const fetchTopK = wantsRerank
+    ? Math.min(50, Math.max(effectiveTopK * 3, 18))
+    : effectiveTopK;
+
   const searchQuery = buildSearchQuery(ctx.message);
   let hits: Evidence[] = [];
   try {
@@ -225,8 +237,18 @@ export async function handleLocalRag(
           visible_scopes: scopes,
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
           query: searchQuery,
-          mode: "hybrid",
-          top_k: 6,
+          mode: effectiveMode,
+          top_k: fetchTopK,
+          ...(effectiveAdjacent > 0 ? { adjacent_chunks: effectiveAdjacent } : {}),
+          ...(typeof effectiveVectorWeight === "number"
+            ? { rrf_vector_weight: effectiveVectorWeight }
+            : {}),
+          ...(typeof effectiveVectorMin === "number"
+            ? { vector_min_score: effectiveVectorMin }
+            : {}),
+          ...(typeof effectivePerDocCap === "number" && effectivePerDocCap > 0
+            ? { max_chunks_per_doc: effectivePerDocCap }
+            : {}),
         }),
     );
     hits = (Array.isArray(result.hits) ? result.hits : []).filter(
@@ -237,6 +259,46 @@ export async function handleLocalRag(
     );
   } catch (error) {
     warnings.push(`SEARCH_FAILED:${safeLabel(errorCode(error))}`);
+  }
+
+  if (wantsRerank && deps.rerank && hits.length > 1) {
+    try {
+      const rerankRes = await traceStep(
+        deps,
+        {
+          tool_name: "rag.rerank",
+          label: "重排候选片段",
+          summary: `${hits.length} 条候选 → Top ${effectiveTopK}`,
+          result_summary: (value) =>
+            value.reranked
+              ? `重排完成（${value.status.model} · ${value.status.elapsed_ms ?? 0}ms）`
+              : value.status.status === "degraded"
+                ? "重排降级（保留原始排序）"
+                : "未触发重排",
+        },
+        () =>
+          deps.rerank!({
+            query: ctx.message,
+            hits,
+            top_k: effectiveTopK,
+            enabled: true,
+          }),
+      );
+      hits = rerankRes.hits.filter(
+        (evidence): evidence is Evidence =>
+          isEvidenceLike(evidence) &&
+          evidence.source_type !== "web" &&
+          scopes.includes(evidence.visibility),
+      );
+      if (rerankRes.status.status === "degraded") {
+        warnings.push("RERANK_DEGRADED");
+      }
+    } catch {
+      warnings.push("RERANK_DEGRADED");
+      hits = hits.slice(0, effectiveTopK);
+    }
+  } else if (hits.length > effectiveTopK) {
+    hits = hits.slice(0, effectiveTopK);
   }
 
   const pageMatch = hits.find((evidence) =>
@@ -255,12 +317,13 @@ export async function handleLocalRag(
     typeof primary?.locator?.end_line === "number"
       ? primary.locator.end_line - primary.locator.start_line
       : 0;
+  const hasAdjacentAlready = Boolean(primary?.context_before || primary?.context_after);
   const shouldSlice =
     Boolean(primary) &&
     Boolean(primary?.doc_id) &&
     (Boolean(pageMatch) ||
-      (typeof primary?.text === "string" && primary.text.length > 1800) ||
-      span > 80);
+      (!hasAdjacentAlready &&
+        ((typeof primary?.text === "string" && primary.text.length > 1800) || span > 80)));
 
   if (primary && shouldSlice) {
     const startLine = Math.max(1, primary.locator?.start_line ?? 1);
@@ -302,7 +365,8 @@ export async function handleLocalRag(
     }
   }
 
-  const evidences = [...collected.values()].slice(0, MAX_PROMPT_EVIDENCE);
+  const promptEvidenceCap = Math.min(30, Math.max(MAX_PROMPT_EVIDENCE, effectiveTopK));
+  const evidences = [...collected.values()].slice(0, promptEvidenceCap);
   if (evidences.length === 0) {
     const hasAttachedContext =
       typeof ctx.session_window?.summary === "string" &&
@@ -356,7 +420,7 @@ export async function handleLocalRag(
     dynamic_suffix: [
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
-      `证据列表：\n${formatEvidenceList(evidences)}`,
+      `证据列表：\n${formatEvidenceList(evidences, promptEvidenceCap)}`,
       `用户问题：${ctx.message}`,
     ],
   };

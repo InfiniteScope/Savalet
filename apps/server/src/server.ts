@@ -129,6 +129,18 @@ import {
   createModelRegistryStore,
   type ModelRegistryStore,
 } from "./model-registry.ts";
+import {
+  createRagSettingsStore,
+  normalizePartitionRagOverrides,
+  type RagSettingsStore,
+} from "./rag-settings.ts";
+import {
+  createHarnessSettingsStore,
+  type HarnessSettingsPatch,
+  type HarnessSettingsStore,
+} from "./harness-settings.ts";
+import { collectStorageOverview, pruneOldLogFiles } from "./storage-stats.ts";
+import { rerankEvidences } from "./rerank.ts";
 
 /**
  * 统一 HTTP + SSE 网关。
@@ -189,6 +201,10 @@ function isAbsolutePathLike(value: string): boolean {
   );
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** 管理视图只返回相对路径；绝对路径与 file:// 一律剔除。 */
 function sanitizeEvidenceForAdmin(evidence: Evidence): Evidence {
   const locator = evidence.locator ?? {};
@@ -199,6 +215,13 @@ function sanitizeEvidenceForAdmin(evidence: Evidence): Evidence {
     title: redactText(typeof evidence.title === "string" ? evidence.title : ""),
     text: redactText(typeof evidence.text === "string" ? evidence.text : ""),
     source_id: redactText(typeof evidence.source_id === "string" ? evidence.source_id : ""),
+    ...(typeof evidence.heading === "string" ? { heading: redactText(evidence.heading) } : {}),
+    ...(typeof evidence.context_before === "string"
+      ? { context_before: redactText(evidence.context_before) }
+      : {}),
+    ...(typeof evidence.context_after === "string"
+      ? { context_after: redactText(evidence.context_after) }
+      : {}),
     locator: {
       ...(typeof locator.workspace_id === "string" ? { workspace_id: locator.workspace_id } : {}),
       ...(path && !isAbsolutePathLike(path) ? { path } : {}),
@@ -796,6 +819,14 @@ export interface SavaletServerOptions {
   models_path?: string;
   /** 可选注入共享模型注册表实例（供本机一体化启动器与 Embedding 桥共享实时配置）。 */
   model_registry?: ModelRegistryStore;
+  /** 本地 RAG 检索/分块/文档解析设置持久化路径；未传入时仅保存在内存中（测试隔离）。 */
+  rag_settings_path?: string;
+  /** 可选注入共享 RAG 设置实例（供本机一体化启动器与文档解析桥实时共享）。 */
+  rag_settings?: RagSettingsStore;
+  /** 本地 Agent Harness 个性化运行设置持久化路径；未传入时仅保存在内存中（测试隔离）。 */
+  harness_settings_path?: string;
+  /** 可选注入共享 Harness 设置实例。 */
+  harness_settings?: HarnessSettingsStore;
   /** 便于测试注入模型探测/调用的 fetch 实现。 */
   model_fetch_impl?: typeof fetch;
   /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
@@ -1027,6 +1058,47 @@ export async function createSavaletServer(
     now: clock,
   });
   knowledgeOrg.syncWithWorkspaces(config.workspaces);
+  const ragSettings =
+    options.rag_settings ??
+    createRagSettingsStore({
+      config,
+      env,
+      now,
+      ...(options.rag_settings_path ? { file_path: options.rag_settings_path } : {}),
+    });
+
+  async function syncIndexConfigure(): Promise<boolean> {
+    if (typeof options.ipc.configureIndex !== "function") return false;
+    try {
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      const { partitions } = knowledgeOrg.list();
+      const params = ragSettings.buildIndexConfigureParams(config.workspaces, partitions);
+      await options.ipc.configureIndex(params);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  void syncIndexConfigure();
+
+  const createRerankExecutor = () => {
+    const target = modelRegistry.getActiveRerankTarget();
+    if (!target || !target.enabled) return undefined;
+    return async (input: {
+      query: string;
+      hits: readonly Evidence[];
+      top_k: number;
+      enabled: boolean;
+    }) =>
+      rerankEvidences({
+        target,
+        query: input.query,
+        hits: input.hits,
+        top_k: input.top_k,
+        enabled: input.enabled,
+        ...(options.model_fetch_impl ? { fetch_impl: options.model_fetch_impl } : {}),
+      });
+  };
   const savaletLogger =
     options.savalet_logger ??
     createSavaletLogger({
@@ -1038,6 +1110,15 @@ export async function createSavaletServer(
     compaction: config.context_compaction,
     now: clock,
     logger: savaletLogger,
+  });
+  const harnessSettings =
+    options.harness_settings ??
+    createHarnessSettingsStore({
+      ...(options.harness_settings_path ? { file_path: options.harness_settings_path } : {}),
+      now: clock,
+    });
+  sessionStore.updateSettings({
+    min_tail_turns: harnessSettings.getSnapshot().orchestration.compaction_tail_turns,
   });
   const telemetryStore = createAgentTelemetryStore({
     ...(options.telemetry_path ? { file_path: options.telemetry_path } : {}),
@@ -1680,8 +1761,11 @@ export async function createSavaletServer(
       }
     }
 
-    // G4: 写权限仅允许向只读收紧（访客永远只读，主人可选 controlled_write 或收紧至 read_only）
-    let permissionMode: ChatPermissionMode = owner ? "controlled_write" : "read_only";
+    // G4: 写权限仅允许向只读收紧（访客永远只读，主人默认跟随 Harness 安全设置，可单轮收紧至 read_only）
+    const activeHarness = harnessSettings.getSnapshot();
+    let permissionMode: ChatPermissionMode = owner
+      ? activeHarness.safety.default_permission_mode
+      : "read_only";
     if (body.value.permission_mode !== undefined && body.value.permission_mode !== null) {
       if (
         body.value.permission_mode !== "controlled_write" &&
@@ -1695,8 +1779,8 @@ export async function createSavaletServer(
       }
     }
 
-    // 检索严谨度：公开访客永远强制仅限知识库严格模式；本地主人默认允许未命中时平滑通识拓展，可手动开启严格模式。
-    let strictGrounding = !owner;
+    // 检索严谨度：公开访客永远强制仅限知识库严格模式；本地主人默认跟随 Harness 安全设置，可单轮覆盖。
+    let strictGrounding = owner ? activeHarness.safety.default_strict_grounding : true;
     if (body.value.strict_grounding !== undefined && body.value.strict_grounding !== null) {
       if (typeof body.value.strict_grounding !== "boolean") {
         sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "strict_grounding" });
@@ -1714,27 +1798,63 @@ export async function createSavaletServer(
     ctx.strict_grounding = strictGrounding;
 
     let activePartitionScope: string | null = null;
+    let activePartitionOverrides: ReturnType<typeof normalizePartitionRagOverrides> = undefined;
     const requestedPartitionId =
       owner && typeof body.value.partition_id === "string" && body.value.partition_id.trim().length > 0
         ? body.value.partition_id.trim()
         : null;
-    if (owner && requestedPartitionId) {
+    let lastTurnPartitionId: string | null = null;
+    if (owner) {
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
-      const partition = knowledgeOrg.findPartition(requestedPartitionId);
-      if (partition && ctx.viewer.visible_scopes.includes(partition.scope)) {
-        // 仅在主人已有可见范围内收窄到目标分区（可保留 global 用于用户画像读取），绝不扩大权限。
-        const narrowed = [partition.scope];
-        if (ctx.viewer.visible_scopes.includes("global")) narrowed.push("global");
-        ctx.viewer.visible_scopes = narrowed;
-        activePartitionScope = partition.scope;
-        if (partition.roots.length === 1 && partition.roots[0]) {
-          ctx.location.workspace_id = partition.roots[0].workspace_id;
-        } else {
-          // 多目录分区不锁定单个 workspace_id，让 RAG、编目与目录画像自然覆盖整个分区。
-          delete ctx.location.workspace_id;
+      if (requestedPartitionId) {
+        const partition = knowledgeOrg.findPartition(requestedPartitionId);
+        if (partition && ctx.viewer.visible_scopes.includes(partition.scope)) {
+          // 仅在主人已有可见范围内收窄到目标分区（可保留 global 用于用户画像读取），绝不扩大权限。
+          const narrowed = [partition.scope];
+          if (ctx.viewer.visible_scopes.includes("global")) narrowed.push("global");
+          ctx.viewer.visible_scopes = narrowed;
+          activePartitionScope = partition.scope;
+          activePartitionOverrides = partition.rag_overrides;
+          lastTurnPartitionId = partition.id;
+          if (partition.roots.length === 1 && partition.roots[0]) {
+            ctx.location.workspace_id = partition.roots[0].workspace_id;
+          } else {
+            // 多目录分区不锁定单个 workspace_id，让 RAG、编目与目录画像自然覆盖整个分区。
+            delete ctx.location.workspace_id;
+          }
+        }
+      } else if (ctx.location.workspace_id) {
+        const matchedPartition = knowledgeOrg
+          .list()
+          .partitions.find((pt) =>
+            pt.roots.some((root) => root.workspace_id === ctx.location.workspace_id),
+          );
+        if (matchedPartition) {
+          lastTurnPartitionId = matchedPartition.id;
+        }
+      } else {
+        // 未显式指定分区或工作区时，遵循分区级「排除默认全局检索」设置（仅向更窄收紧，绝不扩大权限）。
+        const { partitions } = knowledgeOrg.list();
+        const excludedScopes = new Set(
+          partitions
+            .filter((pt) => pt.rag_overrides?.include_in_default_search === false)
+            .map((pt) => pt.scope),
+        );
+        if (excludedScopes.size > 0) {
+          const filtered = ctx.viewer.visible_scopes.filter((scope) => !excludedScopes.has(scope));
+          if (filtered.length > 0) {
+            ctx.viewer.visible_scopes = filtered;
+          }
         }
       }
+    } else {
+      const publicPartition = knowledgeOrg.findPartitionByScope(PUBLIC_GUEST_SCOPES[0]);
+      activePartitionOverrides = publicPartition?.rag_overrides;
     }
+    const effectiveRagConfig = ragSettings.resolveRetrieval(activePartitionOverrides);
+    const activeRerankExecutor = effectiveRagConfig.rerank_enabled
+      ? createRerankExecutor()
+      : undefined;
 
     // SSE 必须在校验通过后立即建流，避免模型耗时期间浏览器只能干等。
     if (stream) {
@@ -1857,6 +1977,21 @@ export async function createSavaletServer(
       ...baseDeps,
       ...(effectiveLlm ? { llm: effectiveLlm } : {}),
       ...(effectiveUserProfile ? { userProfile: effectiveUserProfile } : {}),
+      ...(owner && !activeHarness.safety.allow_web_search
+        ? { webTools: undefined, webSearch: undefined }
+        : {}),
+      ...(owner
+        ? {
+            harnessConfig: {
+              ...activeHarness.instructions,
+              ...activeHarness.orchestration,
+              auto_extract_profile_drafts:
+                permissionMode !== "read_only" && activeHarness.safety.auto_extract_profile_drafts,
+            },
+          }
+        : {}),
+      ragConfig: effectiveRagConfig,
+      ...(activeRerankExecutor ? { rerank: activeRerankExecutor } : {}),
       tools: effectiveTools,
       ...(stream
         ? {
@@ -1949,7 +2084,7 @@ export async function createSavaletServer(
           user_message: recordedMessage,
           user_created_at: ctx.received_at,
           answer,
-          ...(requestedPartitionId ? { partition_id: requestedPartitionId } : {}),
+          partition_id: lastTurnPartitionId,
           ...(capturedRouteReason ? { route_reason: capturedRouteReason } : {}),
         });
         sessionContext = {
@@ -1959,7 +2094,7 @@ export async function createSavaletServer(
           ...(autoCompactedCheckpoint ? { compacted_checkpoint: autoCompactedCheckpoint } : {}),
         };
         // 主人每轮对话结束后异步去抖触发纯程序化（0 模型调用）画像整理，即时捕获追问风格调整与细分场景。
-        if (permissionMode !== "read_only") {
+        if (permissionMode !== "read_only" && activeHarness.safety.auto_extract_profile_drafts) {
           scheduleAutoProfileSync(1200);
         }
       } catch (err) {
@@ -2503,21 +2638,31 @@ export async function createSavaletServer(
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
       const { groups, partitions } = knowledgeOrg.list();
       const stats = await collectWorkspaceFileStats();
+      const wsById = new Map(config.workspaces.map((ws) => [ws.id, ws]));
       const enrichedPartitions = partitions.map((partition) => {
         let totalFiles = 0;
         let totalIndexed = 0;
         const roots = partition.roots.map((root) => {
           const stat = stats.get(root.workspace_id) ?? { file_count: 0, indexed_count: 0 };
+          const wsCfg = wsById.get(root.workspace_id);
           totalFiles += stat.file_count;
           totalIndexed += stat.indexed_count;
           return {
             ...root,
+            ...(typeof wsCfg?.embed_enabled === "boolean"
+              ? { embed_enabled: wsCfg.embed_enabled }
+              : {}),
             file_count: stat.file_count,
             indexed_count: stat.indexed_count,
           };
         });
+        const effectiveEmbedEnabled =
+          typeof partition.rag_overrides?.embed_enabled === "boolean"
+            ? partition.rag_overrides.embed_enabled
+            : roots.every((r) => r.embed_enabled !== false);
         return {
           ...partition,
+          effective_embed_enabled: effectiveEmbedEnabled,
           file_count: totalFiles,
           indexed_count: totalIndexed,
           roots,
@@ -3115,6 +3260,15 @@ export async function createSavaletServer(
           return;
         }
         try {
+          const hasRagOverridesField = Object.prototype.hasOwnProperty.call(
+            body.value,
+            "rag_overrides",
+          );
+          const ragOverridesInput = hasRagOverridesField
+            ? body.value.rag_overrides === null
+              ? null
+              : (normalizePartitionRagOverrides(body.value.rag_overrides) ?? null)
+            : undefined;
           const partition = knowledgeOrg.updatePartition(partitionId, {
             ...(typeof body.value.name === "string" ? { name: body.value.name } : {}),
             ...(body.value.description === null || typeof body.value.description === "string"
@@ -3123,7 +3277,25 @@ export async function createSavaletServer(
             ...(body.value.group_id === null || typeof body.value.group_id === "string"
               ? { group_id: body.value.group_id as string | null }
               : {}),
+            ...(ragOverridesInput !== undefined ? { rag_overrides: ragOverridesInput } : {}),
           });
+          if (hasRagOverridesField) {
+            const nextEmbed = partition.rag_overrides?.embed_enabled;
+            let workspacesMutated = false;
+            const rootIds = new Set(partition.roots.map((r) => r.workspace_id));
+            if (typeof nextEmbed === "boolean") {
+              for (const ws of config.workspaces) {
+                if (rootIds.has(ws.id) && ws.embed_enabled !== nextEmbed) {
+                  ws.embed_enabled = nextEmbed;
+                  workspacesMutated = true;
+                }
+              }
+            }
+            if (workspacesMutated) {
+              persistLocalWorkspaces(localConfigPath, config.workspaces);
+            }
+            await syncIndexConfigure();
+          }
           sendJson(res, 200, { partition });
         } catch (error) {
           sendKnowledgeOrgError(res, error);
@@ -3895,8 +4067,16 @@ export async function createSavaletServer(
 
     if (path === "/api/admin/sessions") {
       if (req.method === "GET") {
+        const onlyArchived =
+          url.searchParams.get("archived") === "1" || url.searchParams.get("archived") === "true";
+        const includeArchived =
+          url.searchParams.get("include_archived") === "1" ||
+          url.searchParams.get("include_archived") === "true";
         sendJson(res, 200, {
-          sessions: sessionStore.listSessions(),
+          sessions: sessionStore.listSessions({
+            only_archived: onlyArchived,
+            include_archived: includeArchived,
+          }),
           settings: sessionStore.getSettings(),
           presets: COMPACT_THRESHOLD_PRESETS,
         });
@@ -4054,6 +4234,7 @@ export async function createSavaletServer(
             ...(body.value.partition_id === null || typeof body.value.partition_id === "string"
               ? { partition_id: body.value.partition_id }
               : {}),
+            ...(typeof body.value.archived === "boolean" ? { archived: body.value.archived } : {}),
             ...(body.value.auto_compact_tokens === null ||
             typeof body.value.auto_compact_tokens === "number"
               ? { auto_compact_tokens: body.value.auto_compact_tokens }
@@ -4442,6 +4623,392 @@ export async function createSavaletServer(
         } else {
           sendFailure(res, 500, "EMBEDDING_SAVE_ERROR");
         }
+      }
+      return;
+    }
+
+    if (path === "/api/admin/models/rerank/test") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const result = await modelRegistry.testRerank({
+          base_url: typeof body.value.base_url === "string" ? body.value.base_url : "",
+          ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
+          model_id: typeof body.value.model_id === "string" ? body.value.model_id : "",
+        });
+        emitLog(
+          result.ok ? "info" : "warn",
+          "model_rerank_tested",
+          result.ok
+            ? `重排模型测试通过：${result.model_id} (${result.latency_ms}ms)`
+            : `重排模型测试失败：${result.model_id} (${result.error_message ?? result.error_code ?? "failed"})`,
+          { model_id: result.model_id, ok: result.ok, latency_ms: result.latency_ms },
+        );
+        sendJson(res, 200, result);
+      } catch (err) {
+        if (err instanceof ModelRegistryError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "RERANK_TEST_ERROR");
+        }
+      }
+      return;
+    }
+
+    if (path === "/api/admin/models/rerank") {
+      if (req.method === "DELETE") {
+        const cleared = modelRegistry.clearRerank();
+        emitLog("info", "model_rerank_cleared", "已清空重排模型配置", {});
+        sendJson(res, 200, { rerank: cleared, registry: modelRegistry.getSnapshot() });
+        return;
+      }
+      if (req.method !== "PUT") return sendMethodNotAllowed(res, "PUT, DELETE");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      try {
+        const saved = await modelRegistry.saveRerank({
+          ...(typeof body.value.enabled === "boolean" ? { enabled: body.value.enabled } : {}),
+          ...(typeof body.value.provider_name === "string"
+            ? { provider_name: body.value.provider_name }
+            : {}),
+          ...(typeof body.value.base_url === "string" ? { base_url: body.value.base_url } : {}),
+          ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
+          ...(typeof body.value.model_id === "string" ? { model_id: body.value.model_id } : {}),
+          ...(typeof body.value.test_token === "string" ? { test_token: body.value.test_token } : {}),
+        });
+        emitLog(
+          "info",
+          "model_rerank_saved",
+          `已更新重排模型配置：${saved.model_id || "(未配置)"} (${saved.enabled ? "已启用" : "已暂停"})`,
+          { model_id: saved.model_id, enabled: saved.enabled },
+        );
+        sendJson(res, 200, { rerank: saved, registry: modelRegistry.getSnapshot() });
+      } catch (err) {
+        if (err instanceof ModelRegistryError) {
+          sendFailure(res, err.status, err.code, { detail: err.message });
+        } else {
+          sendFailure(res, 500, "RERANK_SAVE_ERROR");
+        }
+      }
+      return;
+    }
+
+    if (path === "/api/admin/harness-settings") {
+      if (req.method === "GET") {
+        sendJson(res, 200, harnessSettings.getSnapshot());
+        return;
+      }
+      if (req.method === "DELETE") {
+        const settings = harnessSettings.reset();
+        sessionStore.updateSettings({
+          min_tail_turns: settings.orchestration.compaction_tail_turns,
+        });
+        emitLog("info", "harness_settings_reset", "已恢复 Agent Harness 个性化设置为默认值");
+        sendJson(res, 200, { settings, reset: true });
+        return;
+      }
+      if (req.method !== "PUT") return sendMethodNotAllowed(res, "GET, PUT, DELETE");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const patch: HarnessSettingsPatch = {};
+      if (isRecord(body.value.instructions)) {
+        patch.instructions = body.value.instructions as Partial<HarnessSettingsPatch["instructions"]>;
+      }
+      if (isRecord(body.value.orchestration)) {
+        patch.orchestration = body.value.orchestration as Partial<HarnessSettingsPatch["orchestration"]>;
+      }
+      if (isRecord(body.value.safety)) {
+        patch.safety = body.value.safety as Partial<HarnessSettingsPatch["safety"]>;
+      }
+      const settings = harnessSettings.update(patch);
+      sessionStore.updateSettings({
+        min_tail_turns: settings.orchestration.compaction_tail_turns,
+      });
+      emitLog("info", "harness_settings_updated", "已更新 Agent Harness 个性化运行设置", {
+        tone: settings.instructions.tone,
+        max_agent_steps: settings.orchestration.max_agent_steps,
+        temperature: settings.orchestration.temperature,
+        allow_web_search: settings.safety.allow_web_search,
+      });
+      sendJson(res, 200, { settings });
+      return;
+    }
+
+    const buildStorageSnapshot = () => {
+      const allSessions = sessionStore.listSessions({ include_archived: true });
+      const activeCount = allSessions.filter((s) => s.archived !== true).length;
+      const archivedCount = allSessions.length - activeCount;
+      const messagesTotal = allSessions.reduce((sum, s) => sum + s.message_count, 0);
+      const activeAttachments = attachmentStore.list();
+      const attachmentBytes = activeAttachments.reduce((sum, a) => sum + a.size_bytes, 0);
+      return collectStorageOverview({
+        data_dir: resolve(cwd, config.storage.data_dir),
+        sqlite_path: resolve(cwd, config.storage.sqlite_path),
+        ...(options.sessions_dir ? { sessions_dir: options.sessions_dir } : {}),
+        atlas_dir: atlasDir,
+        log_dir: savaletLogger.log_dir,
+        config_path: localConfigPath,
+        sessions_summary: {
+          total: allSessions.length,
+          active: activeCount,
+          archived: archivedCount,
+          messages_total: messagesTotal,
+        },
+        attachments_summary: {
+          active_count: activeAttachments.length,
+          memory_bytes: attachmentBytes,
+        },
+        now: clock,
+      });
+    };
+
+    if (path === "/api/admin/storage") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      sendJson(res, 200, buildStorageSnapshot());
+      return;
+    }
+
+    if (path === "/api/admin/storage/maintenance") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const action = typeof body.value.action === "string" ? body.value.action.trim() : "";
+      if (action === "clear_attachments") {
+        const beforeBytes = attachmentStore
+          .list()
+          .reduce((sum, item) => sum + item.size_bytes, 0);
+        const removed = attachmentStore.clear();
+        emitLog("info", "storage_clear_attachments", `已清理 ${removed} 个内存临时附件`, {
+          removed,
+          freed_bytes: beforeBytes,
+        });
+        sendJson(res, 200, {
+          action,
+          removed,
+          freed_bytes: beforeBytes,
+          storage: buildStorageSnapshot(),
+        });
+        return;
+      }
+      if (action === "prune_old_logs") {
+        const result = pruneOldLogFiles(savaletLogger.log_dir, savaletLogger.currentLogFile());
+        emitLog("info", "storage_prune_logs", `已清理 ${result.removed_files} 个历史日志文件`, {
+          removed_files: result.removed_files,
+          freed_bytes: result.freed_bytes,
+        });
+        sendJson(res, 200, {
+          action,
+          removed: result.removed_files,
+          freed_bytes: result.freed_bytes,
+          storage: buildStorageSnapshot(),
+        });
+        return;
+      }
+      sendFailure(res, 400, "INVALID_MAINTENANCE_ACTION", {
+        allowed: ["clear_attachments", "prune_old_logs"],
+      });
+      return;
+    }
+
+    if (path === "/api/admin/rag-settings") {
+      if (req.method === "GET") {
+        sendJson(res, 200, ragSettings.getPublicSnapshot());
+        return;
+      }
+      if (req.method === "DELETE") {
+        const settings = ragSettings.reset();
+        const indexSynced = await syncIndexConfigure();
+        emitLog("info", "rag_settings_reset", "已重置全局 RAG 检索与分块设置为默认值", {
+          index_synced: indexSynced,
+        });
+        sendJson(res, 200, { settings, index_synced: indexSynced });
+        return;
+      }
+      if (req.method !== "PUT") return sendMethodNotAllowed(res, "GET, PUT, DELETE");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const settings = ragSettings.update({
+        ...(isRecord(body.value.retrieval)
+          ? { retrieval: body.value.retrieval as Record<string, unknown> }
+          : {}),
+        ...(isRecord(body.value.chunking)
+          ? { chunking: body.value.chunking as Record<string, unknown> }
+          : {}),
+        ...(isRecord(body.value.document_parser)
+          ? { document_parser: body.value.document_parser as Record<string, unknown> }
+          : {}),
+      });
+      const indexSynced = await syncIndexConfigure();
+      emitLog("info", "rag_settings_updated", "已更新全局 RAG 检索与分块设置", {
+        top_k: settings.retrieval.top_k,
+        adjacent_chunks: settings.retrieval.adjacent_chunks,
+        search_mode: settings.retrieval.search_mode,
+        chunk_size_chars: settings.chunking.chunk_size_chars,
+        chunk_overlap_chars: settings.chunking.chunk_overlap_chars,
+        smart_chunk: settings.chunking.smart_chunk,
+        doc_parser: settings.document_parser.provider,
+        index_synced: indexSynced,
+      });
+      sendJson(res, 200, { settings, index_synced: indexSynced });
+      return;
+    }
+
+    if (path === "/api/admin/rag/recall-test") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const rawQuery = typeof body.value.query === "string" ? body.value.query.trim() : "";
+      if (rawQuery.length === 0) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { detail: "测试查询不能为空" });
+        return;
+      }
+      if (rawQuery.length > 1000) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { detail: "测试查询不能超过 1000 字符" });
+        return;
+      }
+
+      const started = now();
+      knowledgeOrg.syncWithWorkspaces(config.workspaces);
+      const ownerScopes = ownerVisibleScopes(config);
+      let visibleScopes = [...ownerScopes];
+      let targetWorkspaceId: string | undefined;
+      let targetPartitionOverrides: ReturnType<typeof normalizePartitionRagOverrides> = undefined;
+      let scopeLabel = "全部默认检索范围";
+
+      const partitionId =
+        typeof body.value.partition_id === "string" && body.value.partition_id.trim().length > 0
+          ? body.value.partition_id.trim()
+          : null;
+      const workspaceId =
+        typeof body.value.workspace_id === "string" && body.value.workspace_id.trim().length > 0
+          ? body.value.workspace_id.trim()
+          : null;
+
+      if (partitionId) {
+        const pt = knowledgeOrg.findPartition(partitionId);
+        if (!pt || !ownerScopes.includes(pt.scope)) {
+          sendFailure(res, 404, "PARTITION_NOT_FOUND", { detail: "目标知识库分区不存在" });
+          return;
+        }
+        visibleScopes = [pt.scope];
+        targetPartitionOverrides = pt.rag_overrides;
+        scopeLabel = `分区 · ${pt.name}`;
+        if (workspaceId && pt.roots.some((r) => r.workspace_id === workspaceId)) {
+          targetWorkspaceId = workspaceId;
+          const root = pt.roots.find((r) => r.workspace_id === workspaceId);
+          scopeLabel = `${pt.name} / ${root?.name ?? workspaceId}`;
+        }
+      } else if (workspaceId) {
+        const ws = config.workspaces.find((w) => w.id === workspaceId);
+        if (!ws || !ownerScopes.includes(ws.visibility)) {
+          sendFailure(res, 404, "WORKSPACE_NOT_FOUND", { detail: "目标工作区目录不存在" });
+          return;
+        }
+        visibleScopes = [ws.visibility];
+        targetWorkspaceId = ws.id;
+        const pt = knowledgeOrg.findPartitionByWorkspace(ws.id);
+        targetPartitionOverrides = pt?.rag_overrides;
+        scopeLabel = `目录 · ${ws.name}`;
+      } else {
+        const { partitions } = knowledgeOrg.list();
+        const excludedScopes = new Set(
+          partitions
+            .filter((pt) => pt.rag_overrides?.include_in_default_search === false)
+            .map((pt) => pt.scope),
+        );
+        if (excludedScopes.size > 0) {
+          const filtered = visibleScopes.filter((s) => !excludedScopes.has(s));
+          if (filtered.length > 0) visibleScopes = filtered;
+        }
+      }
+
+      const rawOverrides = isRecord(body.value.overrides) ? body.value.overrides : undefined;
+      const effectiveParams = ragSettings.resolveRetrieval(
+        targetPartitionOverrides,
+        rawOverrides as Record<string, unknown> | undefined,
+      );
+      const rerankTarget = modelRegistry.getActiveRerankTarget();
+      const willRerank = Boolean(rerankTarget && rerankTarget.enabled && effectiveParams.rerank_enabled);
+      const fetchTopK = willRerank
+        ? Math.min(50, Math.max(effectiveParams.top_k * 3, 18))
+        : effectiveParams.top_k;
+
+      try {
+        const searchRes = await options.ipc.searchIndex({
+          visible_scopes: visibleScopes,
+          ...(targetWorkspaceId ? { workspace_id: targetWorkspaceId } : {}),
+          query: rawQuery,
+          mode: effectiveParams.search_mode,
+          top_k: fetchTopK,
+          adjacent_chunks: effectiveParams.adjacent_chunks,
+          rrf_vector_weight: effectiveParams.rrf_vector_weight,
+          vector_min_score: effectiveParams.vector_min_score,
+          max_chunks_per_doc: effectiveParams.max_chunks_per_doc,
+          include_diagnostics: true,
+        });
+        const scopedHits = (Array.isArray(searchRes.hits) ? searchRes.hits : []).filter(
+          (ev) => ev && visibleScopes.includes(ev.visibility) && ev.source_type !== "web",
+        );
+
+        const rerankOut = await rerankEvidences({
+          target: rerankTarget,
+          query: rawQuery,
+          hits: scopedHits,
+          top_k: effectiveParams.top_k,
+          enabled: effectiveParams.rerank_enabled,
+          ...(options.model_fetch_impl ? { fetch_impl: options.model_fetch_impl } : {}),
+        });
+
+        const wsNameMap = new Map(config.workspaces.map((ws) => [ws.id, ws.name]));
+        const sanitizedHits = rerankOut.hits.map((ev) => {
+          const clean = sanitizeEvidenceForAdmin(ev);
+          const wsId = clean.locator.workspace_id ?? "";
+          const pt = wsId ? knowledgeOrg.findPartitionByWorkspace(wsId) : undefined;
+          return {
+            ...clean,
+            ...(pt ? { partition_name: pt.name, partition_id: pt.id } : {}),
+            ...(wsId && wsNameMap.has(wsId) ? { workspace_name: wsNameMap.get(wsId) } : {}),
+          };
+        });
+
+        sendJson(res, 200, {
+          query: rawQuery,
+          scope_label: scopeLabel,
+          effective_params: effectiveParams,
+          hits: sanitizedHits,
+          diagnostics: searchRes.diagnostics ?? {
+            effective_mode: effectiveParams.search_mode,
+            lexical_hits: sanitizedHits.length,
+            vector_hits: 0,
+            vector_available: false,
+            elapsed_ms: Math.max(0, now() - started),
+          },
+          rerank: rerankOut.status,
+          elapsed_ms: Math.max(0, now() - started),
+        });
+      } catch (err) {
+        sendFailure(res, 502, "RECALL_TEST_FAILED", {
+          detail: err instanceof Error ? err.message : "召回测试检索失败",
+        });
       }
       return;
     }

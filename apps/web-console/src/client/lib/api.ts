@@ -29,6 +29,8 @@ import type {
   EmbeddingProtocol,
   EmbeddingTestResult,
   FolderPickResult,
+  HarnessSettingsPatch,
+  HarnessSettingsSnapshot,
   HealthPayload,
   KnowledgeGroup,
   KnowledgeOrgPayload,
@@ -42,17 +44,27 @@ import type {
   LogSource,
   ModelCapabilities,
   ModelRegistrySnapshot,
+  PartitionRagOverrides,
   PartitionRootInfo,
   PendingApproval,
   ProfileEntry,
   ProfileExportPayload,
   PublicEmbeddingConfig,
   PublicLlmModel,
+  PublicRerankConfig,
+  RagChunkingSettings,
+  RagRetrievalSettings,
+  RagSettingsSnapshot,
+  RecallTestResponse,
+  RerankTestResult,
   SessionCompactPayload,
   SessionContextStats,
   SessionDetailPayload,
   SessionListPayload,
   SessionSettings,
+  StorageMaintenanceAction,
+  StorageMaintenanceResult,
+  StorageOverviewSnapshot,
   TraceStep,
   TraceStepStatus,
   UploadedAttachment,
@@ -397,7 +409,12 @@ export async function createKnowledgePartition(
 
 export async function updateKnowledgePartition(
   partitionId: string,
-  input: { name?: string; description?: string | null; group_id?: string | null },
+  input: {
+    name?: string;
+    description?: string | null;
+    group_id?: string | null;
+    rag_overrides?: PartitionRagOverrides | null;
+  },
 ): Promise<KnowledgePartitionInfo> {
   const payload = await requestJson<{ partition: KnowledgePartitionInfo }>(
     `/api/admin/partitions/${encodeURIComponent(partitionId)}`,
@@ -739,8 +756,17 @@ export async function confirmNote(input: NoteConfirmInput): Promise<NoteConfirmR
 
 // ---------- 会话持久化与上下文压缩 API（仅主人） ----------
 
-export async function fetchSessions(): Promise<SessionListPayload> {
-  const payload = await requestJson<Record<string, unknown>>("/api/admin/sessions");
+export async function fetchSessions(options?: {
+  archived?: boolean;
+  include_archived?: boolean;
+}): Promise<SessionListPayload> {
+  const qs = new URLSearchParams();
+  if (options?.archived) qs.set("archived", "1");
+  else if (options?.include_archived) qs.set("include_archived", "1");
+  const query = qs.toString();
+  const payload = await requestJson<Record<string, unknown>>(
+    query ? `/api/admin/sessions?${query}` : "/api/admin/sessions",
+  );
   const settings = asRecord(payload.settings);
   return {
     sessions: Array.isArray(payload.sessions) ? (payload.sessions as SessionListPayload["sessions"]) : [],
@@ -776,6 +802,7 @@ export async function updatePersistedSession(
     title?: string;
     partition_id?: string | null;
     auto_compact_tokens?: number | null;
+    archived?: boolean;
   },
 ): Promise<SessionDetailPayload> {
   return requestJson<SessionDetailPayload>(
@@ -865,7 +892,7 @@ export interface ChatRequestBody {
   session_id: string;
   page_url: string;
   workspace_id?: string;
-  partition_id?: string;
+  partition_id?: string | null;
   model_override?: ChatModelOverride | string;
   permission_mode?: ChatPermissionMode;
   strict_grounding?: boolean;
@@ -1177,6 +1204,143 @@ export async function saveEmbeddingModel(
       body: JSON.stringify(payload),
     },
   );
+}
+
+export interface TestRerankPayload {
+  base_url: string;
+  api_key?: string;
+  model_id: string;
+}
+
+export async function testRerankModel(payload: TestRerankPayload): Promise<RerankTestResult> {
+  return requestJson<RerankTestResult>("/api/admin/models/rerank/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface SaveRerankPayload {
+  enabled?: boolean;
+  provider_name?: string;
+  base_url?: string;
+  api_key?: string;
+  model_id?: string;
+  test_token?: string;
+}
+
+export async function saveRerankModel(
+  payload: SaveRerankPayload,
+): Promise<{ rerank: PublicRerankConfig; registry: ModelRegistrySnapshot }> {
+  return requestJson<{ rerank: PublicRerankConfig; registry: ModelRegistrySnapshot }>(
+    "/api/admin/models/rerank",
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function clearRerankModel(): Promise<{
+  rerank: PublicRerankConfig;
+  registry: ModelRegistrySnapshot;
+}> {
+  return requestJson<{ rerank: PublicRerankConfig; registry: ModelRegistrySnapshot }>(
+    "/api/admin/models/rerank",
+    { method: "DELETE" },
+  );
+}
+
+// ---------- RAG 检索/分块/文档解析设置与召回测试 API（仅主人） ----------
+
+export async function fetchRagSettings(): Promise<RagSettingsSnapshot> {
+  return requestJson<RagSettingsSnapshot>("/api/admin/rag-settings");
+}
+
+export interface SaveRagSettingsPayload {
+  retrieval?: Partial<RagRetrievalSettings>;
+  chunking?: Partial<RagChunkingSettings>;
+  document_parser?: {
+    provider?: "builtin" | "mineru-local" | "mineru-cloud" | "disabled";
+    timeout_ms?: number;
+    max_file_mb?: number;
+    mineru_local_url?: string;
+    mineru_api_host?: string;
+    mineru_api_key?: string;
+  };
+}
+
+export async function saveRagSettings(
+  payload: SaveRagSettingsPayload,
+): Promise<{ settings: RagSettingsSnapshot; index_synced: boolean }> {
+  return requestJson<{ settings: RagSettingsSnapshot; index_synced: boolean }>(
+    "/api/admin/rag-settings",
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function resetRagSettings(): Promise<{
+  settings: RagSettingsSnapshot;
+  index_synced: boolean;
+}> {
+  return requestJson<{ settings: RagSettingsSnapshot; index_synced: boolean }>(
+    "/api/admin/rag-settings",
+    { method: "DELETE" },
+  );
+}
+
+export interface RunRecallTestPayload {
+  query: string;
+  partition_id?: string | null;
+  workspace_id?: string | null;
+  overrides?: Partial<RagRetrievalSettings>;
+}
+
+export async function runRecallTest(payload: RunRecallTestPayload): Promise<RecallTestResponse> {
+  return requestJson<RecallTestResponse>("/api/admin/rag/recall-test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+// ---------- Agent Harness 个性化运行设置与本机存储分析（仅主人） ----------
+
+export async function fetchHarnessSettings(): Promise<HarnessSettingsSnapshot> {
+  return requestJson<HarnessSettingsSnapshot>("/api/admin/harness-settings");
+}
+
+export async function saveHarnessSettings(
+  patch: HarnessSettingsPatch,
+): Promise<{ settings: HarnessSettingsSnapshot }> {
+  return requestJson<{ settings: HarnessSettingsSnapshot }>("/api/admin/harness-settings", {
+    method: "PUT",
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function resetHarnessSettings(): Promise<{
+  settings: HarnessSettingsSnapshot;
+  reset: boolean;
+}> {
+  return requestJson<{ settings: HarnessSettingsSnapshot; reset: boolean }>(
+    "/api/admin/harness-settings",
+    { method: "DELETE" },
+  );
+}
+
+export async function fetchStorageOverview(): Promise<StorageOverviewSnapshot> {
+  return requestJson<StorageOverviewSnapshot>("/api/admin/storage");
+}
+
+export async function runStorageMaintenance(
+  action: StorageMaintenanceAction,
+): Promise<StorageMaintenanceResult> {
+  return requestJson<StorageMaintenanceResult>("/api/admin/storage/maintenance", {
+    method: "POST",
+    body: JSON.stringify({ action }),
+  });
 }
 
 // ---------- 知识地图（Knowledge Atlas / D022） ----------

@@ -7,12 +7,15 @@
  * - 分组 = 纯展示分类，用于将相似分区归类（如“开源项目”），绝不影响权限与证据来源。
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import type {
   FolderPickResult,
   KnowledgeGroup,
   KnowledgePartitionInfo,
+  PartitionRagOverrides,
+  RagSettingsSnapshot,
+  SearchMode,
   WorkspaceInfo,
 } from "../lib/types.ts";
 import type { DirectoryImportMode } from "./Dialogs.tsx";
@@ -22,6 +25,7 @@ import { PlusIcon, RefreshIcon } from "./icons.tsx";
 export interface KnowledgeOrgPanelProps {
   groups: KnowledgeGroup[];
   partitions: KnowledgePartitionInfo[];
+  ragSettings?: RagSettingsSnapshot | null;
   loading: boolean;
   canManage: boolean;
   canManageLocal: boolean;
@@ -31,6 +35,7 @@ export interface KnowledgeOrgPanelProps {
   importPreviewSlot?: ReactNode;
   refreshToken: number;
   onSelectChatPartition: (partitionId: string) => void;
+  onOpenRecallTestForPartition?: (partitionId: string) => void;
   onRefresh: () => Promise<void>;
   onPickFolder: () => Promise<FolderPickResult>;
   onRequestImportDirectory: (input: {
@@ -45,17 +50,306 @@ export interface KnowledgeOrgPanelProps {
   onDeleteGroup: (groupId: string) => Promise<void>;
   onUpdatePartition: (
     partitionId: string,
-    patch: { name?: string; group_id?: string | null },
+    patch: { name?: string; group_id?: string | null; rag_overrides?: PartitionRagOverrides | null },
   ) => Promise<void>;
   onDeletePartition: (partitionId: string) => Promise<void>;
   onRemovePartitionRoot: (partitionId: string, workspaceId: string) => Promise<void>;
-  onScanPartition: (partitionId: string) => Promise<void>;
+  onScanPartition: (partitionId: string, mode?: "incremental" | "full") => Promise<void>;
   onScanWorkspace: (workspaceId: string) => Promise<void>;
+}
+
+function PartitionRagOverrideBox({
+  partition,
+  ragSettings,
+  disabled,
+  onSave,
+}: {
+  partition: KnowledgePartitionInfo;
+  ragSettings: RagSettingsSnapshot | null;
+  disabled: boolean;
+  onSave: (overrides: PartitionRagOverrides | null) => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const ov = partition.rag_overrides;
+  const [includeDefault, setIncludeDefault] = useState<boolean>(
+    ov?.include_in_default_search !== false,
+  );
+  const [embedMode, setEmbedMode] = useState<"default" | "on" | "off">(
+    typeof ov?.embed_enabled === "boolean"
+      ? ov.embed_enabled
+        ? "on"
+        : "off"
+      : partition.effective_embed_enabled === false
+        ? "off"
+        : "default",
+  );
+  const [searchMode, setSearchMode] = useState<"" | SearchMode>(ov?.search_mode ?? "");
+  const [topK, setTopK] = useState<string>(ov?.top_k !== undefined ? String(ov.top_k) : "");
+  const [adjacent, setAdjacent] = useState<string>(
+    ov?.adjacent_chunks !== undefined ? String(ov.adjacent_chunks) : "",
+  );
+  const [vectorWeight, setVectorWeight] = useState<string>(
+    ov?.rrf_vector_weight !== undefined ? String(ov.rrf_vector_weight) : "",
+  );
+  const [smartChunk, setSmartChunk] = useState<"" | "on" | "off">(
+    typeof ov?.smart_chunk === "boolean" ? (ov.smart_chunk ? "on" : "off") : "",
+  );
+  const [chunkSize, setChunkSize] = useState<string>(
+    ov?.chunk_size_chars !== undefined ? String(ov.chunk_size_chars) : "",
+  );
+  const [chunkOverlap, setChunkOverlap] = useState<string>(
+    ov?.chunk_overlap_chars !== undefined ? String(ov.chunk_overlap_chars) : "",
+  );
+
+  useEffect(() => {
+    const nextOv = partition.rag_overrides;
+    setIncludeDefault(nextOv?.include_in_default_search !== false);
+    setEmbedMode(
+      typeof nextOv?.embed_enabled === "boolean"
+        ? nextOv.embed_enabled
+          ? "on"
+          : "off"
+        : partition.effective_embed_enabled === false
+          ? "off"
+          : "default",
+    );
+    setSearchMode(nextOv?.search_mode ?? "");
+    setTopK(nextOv?.top_k !== undefined ? String(nextOv.top_k) : "");
+    setAdjacent(nextOv?.adjacent_chunks !== undefined ? String(nextOv.adjacent_chunks) : "");
+    setVectorWeight(
+      nextOv?.rrf_vector_weight !== undefined ? String(nextOv.rrf_vector_weight) : "",
+    );
+    setSmartChunk(
+      typeof nextOv?.smart_chunk === "boolean" ? (nextOv.smart_chunk ? "on" : "off") : "",
+    );
+    setChunkSize(nextOv?.chunk_size_chars !== undefined ? String(nextOv.chunk_size_chars) : "");
+    setChunkOverlap(
+      nextOv?.chunk_overlap_chars !== undefined ? String(nextOv.chunk_overlap_chars) : "",
+    );
+  }, [partition.id, partition.updated_at]);
+
+  const overrideCount = ov ? Object.keys(ov).length : 0;
+  const gRet = ragSettings?.retrieval;
+  const gChunk = ragSettings?.chunking;
+
+  const buildPayload = (): PartitionRagOverrides | null => {
+    const out: PartitionRagOverrides = {};
+    if (!includeDefault) out.include_in_default_search = false;
+    if (embedMode === "on") out.embed_enabled = true;
+    else if (embedMode === "off") out.embed_enabled = false;
+    if (searchMode) out.search_mode = searchMode;
+    if (topK.trim()) {
+      const n = Number(topK);
+      if (Number.isFinite(n)) out.top_k = Math.max(1, Math.min(30, Math.trunc(n)));
+    }
+    if (adjacent.trim()) {
+      const n = Number(adjacent);
+      if (Number.isFinite(n)) out.adjacent_chunks = Math.max(0, Math.min(3, Math.trunc(n)));
+    }
+    if (vectorWeight.trim()) {
+      const n = Number(vectorWeight);
+      if (Number.isFinite(n)) out.rrf_vector_weight = Math.max(0.1, Math.min(5, n));
+    }
+    if (smartChunk === "on") out.smart_chunk = true;
+    else if (smartChunk === "off") out.smart_chunk = false;
+    if (chunkSize.trim()) {
+      const n = Number(chunkSize);
+      if (Number.isFinite(n)) out.chunk_size_chars = Math.max(200, Math.min(6000, Math.trunc(n)));
+    }
+    if (chunkOverlap.trim()) {
+      const n = Number(chunkOverlap);
+      if (Number.isFinite(n)) out.chunk_overlap_chars = Math.max(0, Math.min(1200, Math.trunc(n)));
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  };
+
+  return (
+    <div className="korg-rag-box">
+      <button
+        type="button"
+        className="korg-rag-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="korg-rag-toggle-title">
+          {open ? "▾ 分区检索与分块覆盖" : "▸ 分区检索与分块覆盖"}
+        </span>
+        <span className={overrideCount > 0 ? "tag tag-jade" : "tag"}>
+          {overrideCount > 0 ? `已自定义 ${overrideCount} 项` : "继承全局"}
+        </span>
+      </button>
+
+      {open ? (
+        <div className="korg-rag-body">
+          <label className="korg-rag-check-row">
+            <input
+              type="checkbox"
+              checked={includeDefault}
+              disabled={disabled}
+              onChange={(e) => setIncludeDefault(e.target.checked)}
+            />
+            <span>参与默认全局检索（关闭则仅手动选中时查）</span>
+          </label>
+
+          <div className="korg-rag-field">
+            <span className="korg-small-label">向量索引策略</span>
+            <div className="korg-seg-3">
+              {(
+                [
+                  ["default", "默认"],
+                  ["on", "开启向量"],
+                  ["off", "仅词法"],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  disabled={disabled}
+                  className={embedMode === val ? "korg-seg-btn active" : "korg-seg-btn"}
+                  onClick={() => setEmbedMode(val)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="korg-rag-grid-2">
+            <label className="korg-rag-field">
+              <span className="korg-small-label">Top-K</span>
+              <input
+                type="number"
+                className="text-input korg-rag-input"
+                min={1}
+                max={30}
+                value={topK}
+                disabled={disabled}
+                placeholder={`全局 ${gRet?.top_k ?? 6}`}
+                onChange={(e) => setTopK(e.target.value)}
+              />
+            </label>
+
+            <label className="korg-rag-field">
+              <span className="korg-small-label">相邻分块 (0-3)</span>
+              <input
+                type="number"
+                className="text-input korg-rag-input"
+                min={0}
+                max={3}
+                value={adjacent}
+                disabled={disabled}
+                placeholder={`全局 ${gRet?.adjacent_chunks ?? 1}`}
+                onChange={(e) => setAdjacent(e.target.value)}
+              />
+            </label>
+
+            <label className="korg-rag-field">
+              <span className="korg-small-label">检索模式</span>
+              <select
+                className="select-input korg-rag-input"
+                value={searchMode}
+                disabled={disabled}
+                onChange={(e) => setSearchMode(e.target.value as "" | SearchMode)}
+              >
+                <option value="">继承全局</option>
+                <option value="hybrid">混合</option>
+                <option value="lexical">纯词法</option>
+                <option value="vector">纯向量</option>
+              </select>
+            </label>
+
+            <label className="korg-rag-field">
+              <span className="korg-small-label">向量权重</span>
+              <input
+                type="number"
+                className="text-input korg-rag-input"
+                min={0.1}
+                max={5}
+                step={0.1}
+                value={vectorWeight}
+                disabled={disabled}
+                placeholder={`全局 ${(gRet?.rrf_vector_weight ?? 1).toFixed(1)}`}
+                onChange={(e) => setVectorWeight(e.target.value)}
+              />
+            </label>
+
+            <label className="korg-rag-field">
+              <span className="korg-small-label">分块大小(字)</span>
+              <input
+                type="number"
+                className="text-input korg-rag-input"
+                min={200}
+                max={6000}
+                step={50}
+                value={chunkSize}
+                disabled={disabled}
+                placeholder={`全局 ${gChunk?.chunk_size_chars ?? 1200}`}
+                onChange={(e) => setChunkSize(e.target.value)}
+              />
+            </label>
+
+            <label className="korg-rag-field">
+              <span className="korg-small-label">重叠大小(字)</span>
+              <input
+                type="number"
+                className="text-input korg-rag-input"
+                min={0}
+                max={1200}
+                step={20}
+                value={chunkOverlap}
+                disabled={disabled}
+                placeholder={`全局 ${gChunk?.chunk_overlap_chars ?? 160}`}
+                onChange={(e) => setChunkOverlap(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <label className="korg-rag-field">
+            <span className="korg-small-label">智能结构分段</span>
+            <select
+              className="select-input korg-rag-input"
+              value={smartChunk}
+              disabled={disabled}
+              onChange={(e) => setSmartChunk(e.target.value as "" | "on" | "off")}
+            >
+              <option value="">继承全局（{gChunk?.smart_chunk === false ? "关闭" : "开启"}）</option>
+              <option value="on">开启智能结构分段</option>
+              <option value="off">仅按分隔符切分</option>
+            </select>
+          </label>
+
+          <p className="korg-rag-note">
+            分块或向量开关修改仅影响后续文档，存量文档需点击上方「全量重建」。
+          </p>
+
+          <div className="korg-rag-actions">
+            <button
+              type="button"
+              className="ghost-btn korg-mini-btn"
+              disabled={disabled || overrideCount === 0}
+              onClick={() => void onSave(null)}
+            >
+              恢复继承
+            </button>
+            <button
+              type="button"
+              className="primary-btn korg-mini-btn"
+              disabled={disabled}
+              onClick={() => void onSave(buildPayload())}
+            >
+              保存分区设置
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function KnowledgeOrgPanel({
   groups,
   partitions,
+  ragSettings = null,
   loading,
   canManage,
   canManageLocal,
@@ -64,6 +358,7 @@ export function KnowledgeOrgPanel({
   importPreviewSlot = null,
   refreshToken,
   onSelectChatPartition,
+  onOpenRecallTestForPartition,
   onRefresh,
   onPickFolder,
   onRequestImportDirectory,
@@ -333,7 +628,51 @@ export function KnowledgeOrgPanel({
               </div>
             ) : null}
           </div>
+
+          <div className="korg-rag-quick-row">
+            {onOpenRecallTestForPartition ? (
+              <button
+                type="button"
+                className="ghost-btn korg-mini-btn"
+                onClick={() => onOpenRecallTestForPartition(selectedPartition.id)}
+              >
+                召回测试
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ghost-btn korg-mini-btn"
+              disabled={busyKey !== null}
+              title="按当前分块与向量配置对分区内全部文档重新切块与索引"
+              onClick={() =>
+                void runAction(
+                  `rebuild-pt-${selectedPartition.id}`,
+                  () => onScanPartition(selectedPartition.id, "full"),
+                  "已启动分区全量重建索引，将在后台按最新分块与向量设置重算。",
+                )
+              }
+            >
+              {busyKey === `rebuild-pt-${selectedPartition.id}` ? "重建中…" : "全量重建索引"}
+            </button>
+          </div>
         </div>
+
+        {canManageLocal ? (
+          <PartitionRagOverrideBox
+            partition={selectedPartition}
+            ragSettings={ragSettings}
+            disabled={busyKey !== null}
+            onSave={(nextOverrides) =>
+              runAction(
+                `rag-ov-${selectedPartition.id}`,
+                () => onUpdatePartition(selectedPartition.id, { rag_overrides: nextOverrides }),
+                nextOverrides
+                  ? "已保存该分区的检索与分块覆盖设置。"
+                  : "已清空分区覆写，恢复继承全局设置。",
+              )
+            }
+          />
+        ) : null}
 
         {feedback ? (
           <p className={feedback.tone === "error" ? "answer-error" : "panel-hint"} role="status">
@@ -546,6 +885,12 @@ export function KnowledgeOrgPanel({
           </button>
           <div className="korg-btn-row korg-nowrap-row">
             {isCurrentChat ? <span className="tag tag-jade">对话中</span> : null}
+            {partition.rag_overrides?.include_in_default_search === false ? (
+              <span className="tag">仅手动查</span>
+            ) : null}
+            {partition.effective_embed_enabled === false ? (
+              <span className="tag">仅词法</span>
+            ) : null}
             {partition.protected ? <span className="tag tag-draft">公开</span> : null}
           </div>
         </div>

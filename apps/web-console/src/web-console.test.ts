@@ -15,6 +15,7 @@ import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-
 import { createAtlasPhysicsState, stepAtlasPhysics } from "./client/lib/atlas-physics.ts";
 import { computeCitationGuides } from "./client/lib/citation-guides.ts";
 import { normalizeMarkdownSource, parseInline, parseMarkdown } from "./client/lib/markdown.ts";
+import { groupSessions, nextSessionGroupMode } from "./client/lib/session-grouping.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = join(SRC_DIR, "..");
@@ -819,4 +820,289 @@ test("hand-drawn citation guide overlay wires topbar button left of theme toggle
     "未选中证据且目标卡片在右侧可视区外时不得返回 0 条线",
   );
   assert.ok(unselectedOffscreenCurves.every((c) => c.offscreenTarget && !c.focused && !c.dimmed));
+});
+
+test("RAG settings, Rerank subtab, Recall Test workbench, and partition overrides are wired cleanly", () => {
+  const api = clientSource("lib/api.ts");
+  for (const endpoint of [
+    "/api/admin/rag-settings",
+    "/api/admin/models/rerank/test",
+    "/api/admin/models/rerank",
+    "/api/admin/rag/recall-test",
+  ]) {
+    assert.ok(api.includes(endpoint), `api.ts 缺少 RAG/Rerank/召回测试端点 ${endpoint}`);
+  }
+
+  const settings = clientSource("components/SettingsModal.tsx");
+  assert.match(settings, /模型配置与 RAG/);
+  assert.match(settings, /模型与 RAG/);
+  assert.match(settings, /ModelConfigPanel/);
+
+  const modelConfig = clientSource("components/ModelConfigPanel.tsx");
+  const subtabsSection = modelConfig.slice(modelConfig.indexOf("v2-mc-subtabs"));
+  const idxLlm = subtabsSection.indexOf("大语言模型 (LLM)");
+  const idxEmbed = subtabsSection.indexOf("向量模型");
+  const idxRerank = subtabsSection.indexOf("重排模型");
+  const idxRag = subtabsSection.indexOf("RAG 参数");
+  const idxRecall = subtabsSection.indexOf("召回测试");
+  assert.ok(
+    idxLlm > 0 && idxEmbed > idxLlm && idxRerank > idxEmbed && idxRag > idxRerank && idxRecall > idxRag,
+    "模型配置顶部子签必须按「大语言模型 → 向量模型 → 重排模型 → RAG 参数 → 召回测试」顺序排列",
+  );
+  assert.match(modelConfig, /RagSettingsPanel/);
+  assert.match(modelConfig, /RecallTestPanel/);
+  assert.match(modelConfig, /1\. 测试重排接口/);
+  assert.match(modelConfig, /2\. 保存并启用重排/);
+
+  const ragPanel = clientSource("components/RagSettingsPanel.tsx");
+  assert.match(ragPanel, /召回与上下文拼接/);
+  assert.match(ragPanel, /智能分块策略/);
+  assert.match(ragPanel, /富文档解析器/);
+  assert.match(ragPanel, /全量重建索引/);
+  assert.match(ragPanel, /中文 Token/);
+
+  const recallPanel = clientSource("components/RecallTestPanel.tsx");
+  assert.match(recallPanel, /runRecallTest/);
+  assert.match(recallPanel, /应用为全局默认/);
+  assert.match(recallPanel, /修改全局 RAG 参数/);
+  assert.match(recallPanel, /相邻前文/);
+  assert.match(recallPanel, /相邻后文/);
+  assert.match(recallPanel, /本次临时试调/);
+
+  const korg = clientSource("components/KnowledgeOrgPanel.tsx");
+  assert.match(korg, /PartitionRagOverrideBox/);
+  assert.match(korg, /全量重建索引/);
+  assert.match(korg, /召回测试/);
+  assert.match(korg, /参与默认全局检索/);
+  assert.match(korg, /向量索引策略/);
+});
+
+test("sidebar session list supports 3 grouping modes (updated, created, last-turn scope) with distinct icons", () => {
+  const app = clientSource("App.tsx");
+  assert.match(app, /v2-session-sort-btn/);
+  assert.match(app, /RecentClockIcon/);
+  assert.match(app, /CreatedCalendarIcon/);
+  assert.match(app, /ScopeFolderIcon/);
+  assert.match(app, /handleCycleSessionGroupMode/);
+
+  const icons = clientSource("components/icons.tsx");
+  assert.match(icons, /export function RecentClockIcon/);
+  assert.match(icons, /export function CreatedCalendarIcon/);
+  assert.match(icons, /export function ScopeFolderIcon/);
+
+  assert.equal(nextSessionGroupMode("updated"), "created");
+  assert.equal(nextSessionGroupMode("created"), "scope");
+  assert.equal(nextSessionGroupMode("scope"), "updated");
+
+  const nowMs = Date.parse("2026-12-03T16:00:00+08:00");
+  const partitions = [
+    {
+      id: "pt_blog",
+      name: "InfBlog 公开博客",
+      scope: "blog-public",
+      group_id: null,
+      roots: [],
+      file_count: 8,
+      indexed_count: 8,
+      pending_count: 0,
+      failed_count: 0,
+      is_public: true,
+    },
+    {
+      id: "pt_notes",
+      name: "个人笔记",
+      scope: "ws:notes",
+      group_id: null,
+      roots: [],
+      file_count: 12,
+      indexed_count: 12,
+      pending_count: 0,
+      failed_count: 0,
+      is_public: false,
+    },
+  ];
+  const sessions = [
+    {
+      session_id: "s_old_revived",
+      title: "旧话题今日续聊",
+      created_at: "2026-11-20T10:00:00+08:00",
+      updated_at: "2026-12-03T15:30:00+08:00",
+      partition_id: "pt_notes",
+      message_count: 6,
+      turn_count: 3,
+      active_tokens: 1200,
+      threshold_tokens: 64000,
+      compaction_count: 0,
+      preview: "最新在个人笔记中追问",
+    },
+    {
+      session_id: "s_new_yesterday",
+      title: "昨日新建对话",
+      created_at: "2026-12-02T14:00:00+08:00",
+      updated_at: "2026-12-02T14:10:00+08:00",
+      partition_id: "pt_blog",
+      message_count: 2,
+      turn_count: 1,
+      active_tokens: 400,
+      threshold_tokens: 64000,
+      compaction_count: 0,
+      preview: "博客风格分析",
+    },
+    {
+      session_id: "s_all_scope",
+      title: "跨库全局检索",
+      created_at: "2026-12-03T09:00:00+08:00",
+      updated_at: "2026-12-03T09:15:00+08:00",
+      partition_id: null,
+      message_count: 2,
+      turn_count: 1,
+      active_tokens: 500,
+      threshold_tokens: 64000,
+      compaction_count: 0,
+      preview: "全部知识库",
+    },
+  ];
+
+  // 1) 按最近对话时间：旧话题今日续聊排最前
+  const byUpdated = groupSessions(sessions, { mode: "updated", partitions, nowMs });
+  assert.deepEqual(
+    byUpdated.map((g) => g.label),
+    ["今天", "昨天"],
+  );
+  assert.deepEqual(
+    byUpdated[0]?.items.map((i) => i.session_id),
+    ["s_old_revived", "s_all_scope"],
+  );
+
+  // 2) 按对话创建时间：今日新建排「今天」，旧话题落入「近 30 天」
+  const byCreated = groupSessions(sessions, { mode: "created", partitions, nowMs });
+  assert.deepEqual(
+    byCreated.map((g) => g.label),
+    ["今天", "昨天", "近 30 天"],
+  );
+  assert.deepEqual(
+    byCreated[0]?.items.map((i) => i.session_id),
+    ["s_all_scope"],
+  );
+  assert.deepEqual(
+    byCreated[2]?.items.map((i) => i.session_id),
+    ["s_old_revived"],
+  );
+
+  // 3) 按上一次对话知识库范围：按各分区最近活跃排序，null 归入「全部知识库」
+  const byScope = groupSessions(sessions, { mode: "scope", partitions, nowMs });
+  assert.deepEqual(
+    byScope.map((g) => g.label),
+    ["个人笔记", "全部知识库", "InfBlog 公开博客"],
+  );
+
+  // 4) 新建对话重置默认范围为全部知识库，档案文件夹图标无圆形，并启用仿 Apple 连续曲率圆角
+  const resetStart = app.indexOf("const resetConversation");
+  const resetEnd = app.indexOf("// 全局高频快捷键", resetStart);
+  const resetBlock = app.slice(resetStart, resetEnd > resetStart ? resetEnd : resetStart + 900);
+  assert.match(resetBlock, /setActivePartitionId\(""\)/, "新建对话未限定范围时必须默认重置为全部知识库");
+
+  const scopeStart = icons.indexOf("export function ScopeFolderIcon");
+  const scopeEnd = icons.indexOf("\n}", scopeStart);
+  const scopeFolderSrc = icons.slice(scopeStart, scopeEnd > scopeStart ? scopeEnd + 2 : undefined);
+  assert.ok(!scopeFolderSrc.includes("<circle"), "知识库范围图标不应包含中心圆形");
+  assert.match(scopeFolderSrc, /M7\.6 20v-3\.1/, "知识库范围图标应采用底部抽屉提手与横杠造型");
+
+  const styles = clientSource("styles.css");
+  assert.match(styles, /@supports\s*\(corner-shape:\s*squircle\)/);
+  assert.match(styles, /corner-shape:\s*superellipse\(1\.68\)/);
+  const favicon = read(join(APP_DIR, "public", "favicon.svg"));
+  assert.ok(!favicon.includes("<rect"), "favicon.svg 应使用连续曲率超椭圆路径而非生硬圆角矩形");
+});
+
+test("fixed-size categorized settings workbench wires icons, search, Harness personalization, and storage analytics", async () => {
+  const { normalizeUiPreferences, DEFAULT_UI_PREFERENCES } = await import(
+    "./client/lib/ui-prefs.ts"
+  );
+  assert.deepEqual(normalizeUiPreferences(null), DEFAULT_UI_PREFERENCES);
+  assert.deepEqual(
+    normalizeUiPreferences({
+      send_key: "ctrl_enter",
+      auto_expand_trace: true,
+      default_citation_guides: true,
+      notify_on_complete: true,
+      code_font_scale: "relaxed",
+      motion_pref: "reduced",
+    }),
+    {
+      send_key: "ctrl_enter",
+      auto_expand_trace: true,
+      default_citation_guides: true,
+      notify_on_complete: true,
+      code_font_scale: "relaxed",
+      motion_pref: "reduced",
+    },
+  );
+
+  const settings = clientSource("components/SettingsModal.tsx");
+  assert.ok(
+    !settings.includes("v2-modal-card wide"),
+    "设置窗口必须保持固定宽高，禁止按栏目切换 .wide 缩放尺寸",
+  );
+  for (const label of [
+    "个人与交互",
+    "智能体与编排",
+    "互联与安全",
+    "存储与运维",
+    "搜索设置",
+    "常规",
+    "外观",
+    "键盘快捷键",
+    "模型与 RAG",
+    "指令与性格",
+    "编排与预算",
+    "跨端接入",
+    "安全与权限",
+    "存储与数据",
+    "诊断日志",
+    "关于",
+  ]) {
+    assert.ok(settings.includes(label), `SettingsModal.tsx 缺少设置分类或栏目：${label}`);
+  }
+  for (const iconName of [
+    "SlidersIcon",
+    "PaletteIcon",
+    "KeyboardIcon",
+    "CpuIcon",
+    "SparklesDocIcon",
+    "WorkflowIcon",
+    "PlugIcon",
+    "ShieldIcon",
+    "DatabaseIcon",
+    "TerminalDocIcon",
+    "InfoCircleIcon",
+  ]) {
+    assert.ok(settings.includes(iconName), `SettingsModal.tsx 缺少专属图标 ${iconName}`);
+  }
+
+  const panels = clientSource("components/HarnessSettingsPanels.tsx");
+  assert.match(panels, /InstructionsSettingsPanel/);
+  assert.match(panels, /OrchestrationSettingsPanel/);
+  assert.match(panels, /InteropSettingsPanel/);
+  assert.match(panels, /StorageSettingsPanel/);
+  assert.match(panels, /ShortcutsSettingsPanel/);
+  assert.match(panels, /v2-st-bar/);
+  assert.match(panels, /v2-st-seg/);
+  assert.match(panels, /SAVALET_OWNER_TOKEN/);
+  assert.match(panels, /已归档的对话/);
+
+  const api = clientSource("lib/api.ts");
+  for (const endpoint of [
+    "/api/admin/harness-settings",
+    "/api/admin/storage",
+    "/api/admin/storage/maintenance",
+  ]) {
+    assert.ok(api.includes(endpoint), `api.ts 缺少后端端点 ${endpoint}`);
+  }
+
+  const styles = clientSource("styles.css");
+  assert.ok(!styles.includes(".v2-modal-card.wide"), "styles.css 不应保留导致窗口变大变小的 .wide 覆盖");
+  assert.match(styles, /\.v2-modal-card\s*\{[\s\S]*width:\s*min\(1060px/);
+  assert.match(styles, /\[data-code-font="compact"\]/);
+  assert.match(styles, /\[data-motion="reduced"\]/);
 });

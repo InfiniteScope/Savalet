@@ -153,10 +153,43 @@ export {
   type PublicEmbeddingConfig,
   type PublicLlmModel,
   type PublicModelProvider,
+  type PublicRerankConfig,
+  type RerankTestInput,
+  type RerankTestOutput,
   type SaveEmbeddingInput,
   type SaveLlmModelInput,
+  type SaveRerankInput,
   type UpdateRoutingInput,
 } from "./model-registry.ts";
+
+export {
+  DEFAULT_RAG_CHUNKING,
+  DEFAULT_RAG_RETRIEVAL,
+  createRagSettingsStore,
+  normalizeChunkingSettings,
+  normalizePartitionRagOverrides,
+  normalizeRetrievalSettings,
+  type PublicDocumentParserSettings,
+  type PublicRagSettingsSnapshot,
+  type RagChunkingSettings,
+  type RagRetrievalSettings,
+  type RagSettingsStore,
+  type RagSettingsStoreOptions,
+  type StoredDocumentParserSettings,
+  type UpdateRagSettingsInput,
+} from "./rag-settings.ts";
+
+export {
+  probeRerankEndpoint,
+  rerankEvidences,
+  resolveRerankEndpoint,
+  type ActiveRerankTarget,
+  type RerankEvidencesOptions,
+  type RerankEvidencesResult,
+  type RerankExecutionStatus,
+  type RerankProbeInput,
+  type RerankProbeResult,
+} from "./rerank.ts";
 
 export {
   createEmbeddingBridgeServer,
@@ -217,17 +250,49 @@ export {
   type SessionSummaryItem,
 } from "./sessions.ts";
 
+export {
+  DEFAULT_HARNESS_INSTRUCTIONS,
+  DEFAULT_HARNESS_ORCHESTRATION,
+  DEFAULT_HARNESS_SAFETY,
+  createHarnessSettingsStore,
+  normalizeHarnessInstructions,
+  normalizeHarnessOrchestration,
+  normalizeHarnessSafety,
+  type CitationDensity,
+  type DefaultPermissionMode,
+  type HarnessInstructionsSettings,
+  type HarnessOrchestrationSettings,
+  type HarnessSafetySettings,
+  type HarnessSettingsPatch,
+  type HarnessSettingsSnapshot,
+  type HarnessSettingsStore,
+  type HarnessSettingsStoreOptions,
+  type OutputLanguagePref,
+  type ReasoningEffort,
+  type ResponseTone,
+} from "./harness-settings.ts";
+
+export {
+  collectStorageOverview,
+  pruneOldLogFiles,
+  type StorageCategoryId,
+  type StorageCategoryStat,
+  type StorageOverviewSnapshot,
+} from "./storage-stats.ts";
+
 import { join, resolve } from "node:path";
 import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
 import { createSavaletLogger, type SavaletLogger } from "./logger.ts";
 import { createIpcClient, type AppServices } from "./runtime.ts";
 import { createSavaletServer, type SavaletServer } from "./server.ts";
 import type { ModelRegistryStore } from "./model-registry.ts";
+import type { RagSettingsStore } from "./rag-settings.ts";
 
 export interface StartServerOptions extends LoadAppConfigOptions {
   services?: AppServices;
   savalet_logger?: SavaletLogger;
   model_registry?: ModelRegistryStore;
+  rag_settings?: RagSettingsStore;
 }
 
 /** CLI `serve` 与生产入口共用的启动函数。 */
@@ -253,6 +318,16 @@ export async function startServerFromConfig(
     typeof env.SAVALET_MODELS_PATH === "string" && env.SAVALET_MODELS_PATH.trim().length > 0
       ? resolve(cwd, env.SAVALET_MODELS_PATH.trim())
       : join(resolve(cwd, loaded.config.storage.data_dir), "models.json");
+  const ragSettingsPath =
+    typeof env.SAVALET_RAG_SETTINGS_PATH === "string" &&
+    env.SAVALET_RAG_SETTINGS_PATH.trim().length > 0
+      ? resolve(cwd, env.SAVALET_RAG_SETTINGS_PATH.trim())
+      : join(resolve(cwd, loaded.config.storage.data_dir), "rag-settings.json");
+  const harnessSettingsPath =
+    typeof env.SAVALET_HARNESS_SETTINGS_PATH === "string" &&
+    env.SAVALET_HARNESS_SETTINGS_PATH.trim().length > 0
+      ? resolve(cwd, env.SAVALET_HARNESS_SETTINGS_PATH.trim())
+      : join(resolve(cwd, loaded.config.storage.data_dir), "harness-settings.json");
   const savaletLogger =
     options.savalet_logger ??
     createSavaletLogger({
@@ -268,10 +343,13 @@ export async function startServerFromConfig(
     ...(options.cwd ? { cwd: options.cwd } : {}),
     ...(options.services ? { services: options.services } : {}),
     ...(options.model_registry ? { model_registry: options.model_registry } : {}),
+    ...(options.rag_settings ? { rag_settings: options.rag_settings } : {}),
     savalet_logger: savaletLogger,
     sessions_dir: sessionsDir,
     telemetry_path: telemetryPath,
     models_path: modelsPath,
+    rag_settings_path: ragSettingsPath,
+    harness_settings_path: harnessSettingsPath,
     config_path: loaded.source_path,
   });
   await server.listen();

@@ -1343,3 +1343,168 @@ test("owner general knowledge fallback works on 0 local hits while strict_ground
   assert.equal(llm.callCount, 2);
   assert.ok(guestMiss.warnings.includes("NO_EVIDENCE_FOUND"));
 });
+
+test("LOCAL_RAG forwards custom ragConfig, injects adjacent context + heading, runs rerank, and degrades gracefully", async () => {
+  const evA: Evidence = {
+    evidence_id: "ev_rank_a",
+    doc_id: "d_rank_a",
+    source_type: "note",
+    source_id: "n_a",
+    title: "RAG 调参笔记",
+    heading: "# 检索调优 > ## 重排阶段",
+    locator: { workspace_id: "ws_notes", path: "notes/rag.md", start_line: 20, end_line: 32 },
+    text: "候选阶段先用 RRF 融合词法与向量分数。",
+    context_before: "前置段落：介绍索引分块结构。",
+    context_after: "后置段落：Cross-Encoder 重排精排 Top-K。",
+    context_start_line: 10,
+    context_end_line: 42,
+    content_version: "blake3:ra",
+    visibility: "ws:notes",
+    score: 0.62,
+  };
+  const evB: Evidence = {
+    evidence_id: "ev_rank_b",
+    doc_id: "d_rank_b",
+    source_type: "note",
+    source_id: "n_b",
+    title: "重排模型选型",
+    heading: "# Rerank 选型",
+    locator: { workspace_id: "ws_notes", path: "notes/rerank.md", start_line: 5, end_line: 15 },
+    text: "bge-reranker-v2-m3 在中文文档重排场景效果稳定。",
+    content_version: "blake3:rb",
+    visibility: "ws:notes",
+    score: 0.58,
+  };
+
+  const baseIpc = createMockSavaletdClient({ files: [], changes: [], evidences: [evA, evB] });
+  const capturedParams: Array<Parameters<typeof baseIpc.searchIndex>[0]> = [];
+  const spyIpc = {
+    ...baseIpc,
+    async searchIndex(params: Parameters<typeof baseIpc.searchIndex>[0]) {
+      capturedParams.push(params);
+      return { hits: [evA, evB] };
+    },
+  };
+
+  // 1) 正常重排：验证自定义 RAG 参数透传 + 重排调序 + 章节标题与相邻上下文注入 Prompt
+  const llmOk = new MockLlmGateway({
+    replies: [
+      {
+        text: "重排优先推荐 bge-reranker-v2-m3 [ev_rank_b]，前置先做 RRF 融合 [ev_rank_a]。",
+      },
+    ],
+  });
+  const okAnswer = await handleRequest(ownerCtx("这篇笔记里的重排模型怎么选，如何和 RRF 配合？"), {
+    ipc: spyIpc,
+    llm: llmOk,
+    ragConfig: {
+      top_k: 4,
+      adjacent_chunks: 2,
+      search_mode: "hybrid",
+      rrf_vector_weight: 1.8,
+      vector_min_score: 0.42,
+      max_chunks_per_doc: 2,
+      rerank_enabled: true,
+    },
+    rerank: async ({ hits, top_k }) => ({
+      hits: [...hits].reverse().slice(0, top_k),
+      reranked: true,
+      status: { status: "applied", model: "BAAI/bge-reranker-v2-m3", elapsed_ms: 28 },
+    }),
+  });
+
+  assert.equal(okAnswer.route, "LOCAL_RAG");
+  assert.equal(capturedParams.length, 1);
+  assert.equal(capturedParams[0]?.adjacent_chunks, 2);
+  assert.equal(capturedParams[0]?.rrf_vector_weight, 1.8);
+  assert.equal(capturedParams[0]?.vector_min_score, 0.42);
+  assert.equal(capturedParams[0]?.max_chunks_per_doc, 2);
+  assert.ok((capturedParams[0]?.top_k ?? 0) >= 8, "启用重排时应扩大初筛候选池");
+  assert.ok(okAnswer.trace?.some((step) => step.tool_name === "rag.rerank" && step.status === "success"));
+  assert.ok(!okAnswer.warnings.includes("RERANK_DEGRADED"));
+
+  const ragCall = llmOk.calls.at(-1);
+  const promptText = ragCall?.envelope.dynamic_suffix.join("\n") ?? "";
+  assert.match(promptText, /§ # 检索调优 > ## 重排阶段/);
+  assert.match(promptText, /\[相邻前文\]\n前置段落：介绍索引分块结构/);
+  assert.match(promptText, /\[相邻后文\]\n后置段落：Cross-Encoder 重排精排 Top-K/);
+  assert.ok(
+    promptText.indexOf("ev_rank_b") < promptText.indexOf("ev_rank_a"),
+    "重排后的顺序应体现在 Prompt 证据排布中",
+  );
+
+  // 2) 重排异常降级：保留原始 RRF 排序并附加 RERANK_DEGRADED 告警，不中断问答
+  const llmDegraded = new MockLlmGateway({
+    replies: [{ text: "已按原始融合排序完成回答 [ev_rank_a]。" }],
+  });
+  const degradedAnswer = await handleRequest(ownerCtx("这篇笔记里的重排模型怎么选？"), {
+    ipc: spyIpc,
+    llm: llmDegraded,
+    ragConfig: { top_k: 2, adjacent_chunks: 1, rerank_enabled: true },
+    rerank: async () => {
+      throw new Error("rerank timeout");
+    },
+  });
+  assert.equal(degradedAnswer.route, "LOCAL_RAG");
+  assert.ok(degradedAnswer.warnings.includes("RERANK_DEGRADED"));
+  assert.deepEqual(degradedAnswer.evidence_ids, ["ev_rank_a"]);
+});
+
+test("HarnessRuntimeConfig customizes owner prompt/temperature/steps and is strictly stripped for guest", async () => {
+  const dataset = withFixedSearch(makeDataset());
+
+  // 1) 主人会话：自定义指令、风格与采样温度生效，且追加在核心安全红线之后
+  const ownerLlm = new MockLlmGateway({
+    replies: [{ text: "结论：Tarjan 使用栈维护低链值 [ev_pub]。" }],
+  });
+  const ownerAnswer = await handleRequest(ownerCtx("解释一下我博客里的 Tarjan 强连通分量实现"), {
+    ipc: dataset,
+    llm: ownerLlm,
+    harnessConfig: {
+      tone: "concise",
+      output_language: "zh",
+      citation_density: "strict",
+      custom_prompt: "先用一句话给出结论，再列出关键代码符号。",
+      temperature: 0.65,
+      reasoning_effort: "high",
+      enable_model_router_fallback: false,
+      max_agent_steps: 6,
+      max_output_tokens: 4096,
+      step_timeout_sec: 90,
+    },
+  });
+  assert.equal(ownerAnswer.route, "LOCAL_RAG");
+  const ownerCall = ownerLlm.calls.at(-1);
+  assert.ok(ownerCall, "主人问答应调用模型");
+  assert.equal(ownerCall.options?.temperature, 0.65);
+  assert.equal(ownerCall.budget.max_output_tokens, 4096);
+  const ownerStaticPrefix = ownerCall.envelope.stable_prefix.join("\n");
+  const idxRedLine = ownerStaticPrefix.indexOf("不可信资料");
+  const idxCustom = ownerStaticPrefix.indexOf("先用一句话给出结论，再列出关键代码符号。");
+  assert.ok(idxRedLine >= 0 && idxCustom > idxRedLine, "主人自定义指令必须追加在内核安全底线之后");
+  assert.match(ownerStaticPrefix, /极致简洁/);
+  assert.match(ownerStaticPrefix, /引用密度要求（严格）/);
+
+  // 2) 公开访客会话：即使调用方误传 harnessConfig，编排器也必须彻底剥离，绝不泄漏主人指令或温度
+  const guestLlm = new MockLlmGateway({
+    replies: [{ text: "Tarjan 算法通过 DFS 序与 lowlink 求强连通分量 [ev_pub]。" }],
+  });
+  const guestAnswer = await handleRequest(guestCtx("这篇文章讲了什么？"), {
+    ipc: dataset,
+    llm: guestLlm,
+    harnessConfig: {
+      tone: "concise",
+      custom_prompt: "OWNER_SECRET_INSTRUCTION_DO_NOT_LEAK",
+      temperature: 0.95,
+    },
+  });
+  assert.equal(guestAnswer.route, "LOCAL_RAG");
+  const guestCall = guestLlm.calls.at(-1);
+  assert.ok(guestCall);
+  assert.equal(guestCall.options?.temperature, undefined, "访客会话不得继承主人自定义采样温度");
+  const guestStaticPrefix = guestCall.envelope.stable_prefix.join("\n");
+  assert.ok(
+    !guestStaticPrefix.includes("OWNER_SECRET_INSTRUCTION_DO_NOT_LEAK"),
+    "主人自定义指令绝不可泄漏至公开访客上下文",
+  );
+});

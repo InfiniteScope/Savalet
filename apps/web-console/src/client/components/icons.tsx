@@ -331,3 +331,167 @@ export function GuideArrowIcon(props: IconProps) {
     </svg>
   );
 }
+
+/** 按最近对话时间排序/分组图标（逆时针时钟历史弧）。 */
+export function RecentClockIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l3 2" />
+    </svg>
+  );
+}
+
+/** 按对话创建时间排序/分组图标（带新增 + 标记的简洁日历）。 */
+export function CreatedCalendarIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="3" y="4.5" width="18" height="16.5" rx="2.5" />
+      <path d="M8 2.5v3.5M16 2.5v3.5M3 9.5h18" />
+      <path d="M12 13v5M9.5 15.5h5" />
+    </svg>
+  );
+}
+
+/** 按最近知识库范围归类图标（带底部抽屉提手与横杠的档案文件夹）。 */
+export function ScopeFolderIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M21 17.4a2.6 2.6 0 0 1-2.6 2.6H5.6A2.6 2.6 0 0 1 3 17.4V6.6A2.6 2.6 0 0 1 5.6 4h3.7c.62 0 1.2.3 1.56.8l.98 1.4c.36.5.94.8 1.56.8h5A2.6 2.6 0 0 1 21 9.6Z" />
+      <path d="M7.6 20v-3.1a2.1 2.1 0 0 1 2.1-2.1h4.6a2.1 2.1 0 0 1 2.1 2.1V20" />
+      <path d="M10.2 17.4h3.6" />
+    </svg>
+  );
+}
+
+/** 外观与主题图标（简洁调色盘）。 */
+export function PaletteIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1-2-2c0-1.1.9-2 2-2h3.5a5.5 5.5 0 0 0 5.5-5.5A3.5 3.5 0 0 0 17.5 3H12Z" />
+      <circle cx="7.5" cy="10.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="7.5" r="1" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+/** 键盘快捷键图标。 */
+export function KeyboardIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="2.5" y="5" width="19" height="14" rx="2.6" />
+      <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01" />
+      <path d="M6.5 13h.01M17 13h.01M9.5 15.2h5" />
+    </svg>
+  );
+}
+
+/** 模型与计算芯片图标。 */
+export function CpuIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="6" y="6" width="12" height="12" rx="2.2" />
+      <rect x="9.5" y="9.5" width="5" height="5" rx="0.8" />
+      <path d="M9 2.5v3.5M15 2.5v3.5M9 18v3.5M15 18v3.5M2.5 9h3.5M2.5 15h3.5M18 9h3.5M18 15h3.5" />
+    </svg>
+  );
+}
+
+/** 指令与性格图标（带星标的系统提示词文档）。 */
+export function SparklesDocIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M14 3H7a2.5 2.5 0 0 0-2.5 2.5v13A2.5 2.5 0 0 0 7 21h10a2.5 2.5 0 0 0 2.5-2.5V10.5" />
+      <path d="M8.5 11.5h5M8.5 15.5h7" />
+      <path d="M18.5 2.8v4.4M16.3 5h4.4" />
+    </svg>
+  );
+}
+
+/** 编排与预算图标（双分支工作流节点）。 */
+export function WorkflowIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="3.5" y="4" width="6" height="6" rx="1.6" />
+      <rect x="14.5" y="4" width="6" height="6" rx="1.6" />
+      <rect x="14.5" y="14" width="6" height="6" rx="1.6" />
+      <path d="M9.5 7h5M6.5 10v5a2 2 0 0 0 2 2h6" />
+    </svg>
+  );
+}
+
+/** 跨端接入 (MCP) 图标（简洁插头连接器）。 */
+export function PlugIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M12 22v-5" />
+      <path d="M9 8V3M15 8V3" />
+      <path d="M18 8v5a6 6 0 0 1-12 0V8Z" />
+    </svg>
+  );
+}
+
+/** 安全与权限图标（带校验勾的盾牌）。 */
+export function ShieldIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M12 3 4.5 6.2v5.4c0 4.7 3.2 8.2 7.5 9.4 4.3-1.2 7.5-4.7 7.5-9.4V6.2L12 3Z" />
+      <path d="m9.2 12.2 2 2 3.8-4.2" />
+    </svg>
+  );
+}
+
+/** 存储与数据图标（圆柱数据库）。 */
+export function DatabaseIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <ellipse cx="12" cy="5.5" rx="7.5" ry="2.8" />
+      <path d="M4.5 5.5v13c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8v-13" />
+      <path d="M4.5 12c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8" />
+    </svg>
+  );
+}
+
+/** 诊断日志图标（圆角终端框）。 */
+export function TerminalDocIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="3" y="4" width="18" height="16" rx="2.6" />
+      <path d="m7.5 10 2.8 2.5-2.8 2.5M12.5 15h4" />
+    </svg>
+  );
+}
+
+/** 关于图标（信息圆环）。 */
+export function InfoCircleIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <circle cx="12" cy="12" r="9.2" />
+      <path d="M12 11v5" />
+      <circle cx="12" cy="7.8" r="0.9" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+/** 归档盒图标（会话归档与管理）。 */
+export function ArchiveIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="3" y="4" width="18" height="4.5" rx="1.4" />
+      <path d="M4.8 8.5v9.2A2.3 2.3 0 0 0 7.1 20h9.8a2.3 2.3 0 0 0 2.3-2.3V8.5" />
+      <path d="M9.8 13h4.4" />
+    </svg>
+  );
+}
+
+/** 导出下载图标。 */
+export function DownloadIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M12 4v11M7.5 11.5 12 16l4.5-4.5" />
+      <path d="M4.5 19.5h15" />
+    </svg>
+  );
+}

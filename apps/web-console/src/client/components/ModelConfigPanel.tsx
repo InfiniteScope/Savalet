@@ -10,27 +10,43 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ApiError,
+  clearRerankModel,
   deleteLlmModel,
   discoverProviderModels,
   saveEmbeddingModel,
   saveLlmModel,
+  saveRerankModel,
   testEmbeddingModel,
   testLlmModel,
+  testRerankModel,
   updateModelRouting,
 } from "../lib/api.ts";
 import type {
   EmbeddingProtocol,
   EmbeddingTestResult,
+  KnowledgePartitionInfo,
   LlmProtocol,
   LlmTestResult,
   ModelRegistrySnapshot,
   PublicLlmModel,
+  RagSettingsSnapshot,
+  RerankTestResult,
 } from "../lib/types.ts";
+import { RagSettingsPanel } from "./RagSettingsPanel.tsx";
+import { RecallTestPanel } from "./RecallTestPanel.tsx";
 import { PlusIcon, TrashIcon } from "./icons.tsx";
+
+export type ModelConfigSubTab = "llm" | "embedding" | "rerank" | "rag" | "recall";
 
 export interface ModelConfigPanelProps {
   registry: ModelRegistrySnapshot | null;
   onRegistryUpdated: (snapshot: ModelRegistrySnapshot) => void;
+  partitions?: KnowledgePartitionInfo[];
+  ragSettings?: RagSettingsSnapshot | null;
+  onRagSettingsUpdated?: (next: RagSettingsSnapshot) => void;
+  onPartitionUpdated?: () => Promise<void> | void;
+  initialSubTab?: ModelConfigSubTab;
+  initialRecallPartitionId?: string | null;
   onNotify?: (message: string) => void;
 }
 
@@ -105,6 +121,14 @@ interface EmbedPreset {
 
 const EMBED_PRESETS: EmbedPreset[] = [
   {
+    label: "Ollama 本地",
+    provider_name: "Ollama 本地",
+    protocol: "openai",
+    base_url: "http://127.0.0.1:11434/v1",
+    model_id: "qwen3-embedding:0.6b",
+    dimensions: "1024",
+  },
+  {
     label: "智谱 GLM",
     provider_name: "智谱 GLM",
     protocol: "openai",
@@ -137,20 +161,46 @@ const EMBED_PRESETS: EmbedPreset[] = [
     dimensions: "",
   },
   {
-    label: "Ollama 本地",
-    provider_name: "Ollama 本地",
-    protocol: "openai",
-    base_url: "http://127.0.0.1:11434/v1",
-    model_id: "nomic-embed-text",
-    dimensions: "",
-  },
-  {
     label: "离线词法回退",
     provider_name: "本地离线词法回退",
     protocol: "local_hash",
     base_url: "",
     model_id: "local_hash",
     dimensions: "256",
+  },
+];
+
+interface RerankPreset {
+  label: string;
+  provider_name: string;
+  base_url: string;
+  model_id: string;
+}
+
+const RERANK_PRESETS: RerankPreset[] = [
+  {
+    label: "SiliconFlow",
+    provider_name: "SiliconFlow",
+    base_url: "https://api.siliconflow.cn/v1",
+    model_id: "BAAI/bge-reranker-v2-m3",
+  },
+  {
+    label: "Jina AI",
+    provider_name: "Jina AI",
+    base_url: "https://api.jina.ai/v1",
+    model_id: "jina-reranker-v2-base-multilingual",
+  },
+  {
+    label: "Cohere",
+    provider_name: "Cohere",
+    base_url: "https://api.cohere.com/v2",
+    model_id: "rerank-v3.5",
+  },
+  {
+    label: "本机 HTTP 服务",
+    provider_name: "本机 Rerank 服务",
+    base_url: "http://127.0.0.1:9997/v1",
+    model_id: "bge-reranker-v2-m3",
   },
 ];
 
@@ -170,9 +220,19 @@ function formatApiError(err: unknown, fallback: string): string {
 export function ModelConfigPanel({
   registry,
   onRegistryUpdated,
+  partitions = [],
+  ragSettings = null,
+  onRagSettingsUpdated,
+  onPartitionUpdated,
+  initialSubTab = "llm",
+  initialRecallPartitionId = null,
   onNotify,
 }: ModelConfigPanelProps) {
-  const [subTab, setSubTab] = useState<"llm" | "embedding">("llm");
+  const [subTab, setSubTab] = useState<ModelConfigSubTab>(initialSubTab);
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
 
   // ---------- LLM 表单状态 ----------
   const [showLlmForm, setShowLlmForm] = useState(false);
@@ -218,6 +278,22 @@ export function ModelConfigPanel({
   const [savingEmbed, setSavingEmbed] = useState(false);
   const [embedFormError, setEmbedFormError] = useState<string | null>(null);
 
+  // ---------- Rerank 重排表单状态 ----------
+  const [rerankProviderName, setRerankProviderName] = useState(
+    registry?.rerank?.provider_name || "SiliconFlow",
+  );
+  const [rerankBaseUrl, setRerankBaseUrl] = useState(
+    registry?.rerank?.base_url || "https://api.siliconflow.cn/v1",
+  );
+  const [rerankApiKey, setRerankApiKey] = useState("");
+  const [rerankModelId, setRerankModelId] = useState(
+    registry?.rerank?.model_id || "BAAI/bge-reranker-v2-m3",
+  );
+  const [testingRerank, setTestingRerank] = useState(false);
+  const [rerankTestResult, setRerankTestResult] = useState<RerankTestResult | null>(null);
+  const [savingRerank, setSavingRerank] = useState(false);
+  const [rerankFormError, setRerankFormError] = useState<string | null>(null);
+
   useEffect(() => {
     if (!registry) return;
     setEmbedProtocol(registry.embedding.protocol);
@@ -226,6 +302,13 @@ export function ModelConfigPanel({
     setEmbedModelId(registry.embedding.model_id);
     setEmbedDimensions(String(registry.embedding.dimensions || ""));
   }, [registry?.embedding.updated_at]);
+
+  useEffect(() => {
+    if (!registry?.rerank) return;
+    if (registry.rerank.provider_name) setRerankProviderName(registry.rerank.provider_name);
+    if (registry.rerank.base_url) setRerankBaseUrl(registry.rerank.base_url);
+    if (registry.rerank.model_id) setRerankModelId(registry.rerank.model_id);
+  }, [registry?.rerank?.updated_at]);
 
   const verifiedModels = useMemo(
     () => (registry?.llm_models ?? []).filter((m) => m.verified),
@@ -241,6 +324,11 @@ export function ModelConfigPanel({
   const invalidateEmbedTest = () => {
     setEmbedTestResult(null);
     setEmbedFormError(null);
+  };
+
+  const invalidateRerankTest = () => {
+    setRerankTestResult(null);
+    setRerankFormError(null);
   };
 
   const resetLlmForm = () => {
@@ -471,6 +559,89 @@ export function ModelConfigPanel({
     }
   };
 
+  const applyRerankPreset = (preset: RerankPreset) => {
+    setRerankProviderName(preset.provider_name);
+    setRerankBaseUrl(preset.base_url);
+    setRerankModelId(preset.model_id);
+    invalidateRerankTest();
+  };
+
+  const handleTestRerank = async () => {
+    setTestingRerank(true);
+    setRerankFormError(null);
+    setRerankTestResult(null);
+    try {
+      const res = await testRerankModel({
+        base_url: rerankBaseUrl.trim(),
+        ...(rerankApiKey.trim() ? { api_key: rerankApiKey.trim() } : {}),
+        model_id: rerankModelId.trim(),
+      });
+      setRerankTestResult(res);
+    } catch (err) {
+      setRerankFormError(formatApiError(err, "重排接口测试异常"));
+    } finally {
+      setTestingRerank(false);
+    }
+  };
+
+  const handleSaveRerank = async () => {
+    if (!rerankTestResult?.ok || !rerankTestResult.test_token) {
+      setRerankFormError("请先点击「1. 测试重排接口」并确保测试通过后再保存。");
+      return;
+    }
+    setSavingRerank(true);
+    setRerankFormError(null);
+    try {
+      const res = await saveRerankModel({
+        enabled: true,
+        provider_name: rerankProviderName.trim(),
+        base_url: rerankBaseUrl.trim(),
+        ...(rerankApiKey.trim() ? { api_key: rerankApiKey.trim() } : {}),
+        model_id: rerankModelId.trim(),
+        test_token: rerankTestResult.test_token,
+      });
+      onRegistryUpdated(res.registry);
+      setRerankApiKey("");
+      setRerankTestResult(null);
+      onNotify?.(`已验证并启用重排模型「${res.rerank.model_id}」`);
+    } catch (err) {
+      setRerankFormError(formatApiError(err, "保存重排模型失败"));
+      invalidateRerankTest();
+    } finally {
+      setSavingRerank(false);
+    }
+  };
+
+  const handleToggleRerankEnabled = async (nextEnabled: boolean) => {
+    setSavingRerank(true);
+    setRerankFormError(null);
+    try {
+      const res = await saveRerankModel({ enabled: nextEnabled });
+      onRegistryUpdated(res.registry);
+      onNotify?.(nextEnabled ? "已启用重排模型" : "已暂停重排模型");
+    } catch (err) {
+      setRerankFormError(formatApiError(err, "切换重排状态失败"));
+    } finally {
+      setSavingRerank(false);
+    }
+  };
+
+  const handleClearRerank = async () => {
+    setSavingRerank(true);
+    setRerankFormError(null);
+    try {
+      const res = await clearRerankModel();
+      onRegistryUpdated(res.registry);
+      setRerankApiKey("");
+      invalidateRerankTest();
+      onNotify?.("已清空重排模型配置");
+    } catch (err) {
+      setRerankFormError(formatApiError(err, "清空重排配置失败"));
+    } finally {
+      setSavingRerank(false);
+    }
+  };
+
   const dimChanged =
     embedTestResult?.ok &&
     registry?.embedding.dimensions &&
@@ -479,10 +650,12 @@ export function ModelConfigPanel({
   const canSaveLlm = Boolean(llmTestResult?.ok && llmTestResult.test_token) && !savingLlm && !testingLlm;
   const canSaveEmbed =
     Boolean(embedTestResult?.ok && embedTestResult.test_token) && !savingEmbed && !testingEmbed;
+  const canSaveRerank =
+    Boolean(rerankTestResult?.ok && rerankTestResult.test_token) && !savingRerank && !testingRerank;
 
   return (
     <div className="v2-mc-root">
-      <div className="v2-mc-subtabs" role="tablist" aria-label="模型配置分类">
+      <div className="v2-mc-subtabs" role="tablist" aria-label="模型配置与召回验证分类">
         <button
           type="button"
           role="tab"
@@ -500,10 +673,47 @@ export function ModelConfigPanel({
           className={subTab === "embedding" ? "v2-mc-subtab active" : "v2-mc-subtab"}
           onClick={() => setSubTab("embedding")}
         >
-          向量模型 (Embedding)
+          向量模型
           <span className="v2-mc-subtab-badge">
             {registry?.embedding.dimensions ? `${registry.embedding.dimensions}d` : "未测"}
           </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "rerank"}
+          className={subTab === "rerank" ? "v2-mc-subtab active" : "v2-mc-subtab"}
+          onClick={() => setSubTab("rerank")}
+        >
+          重排模型
+          <span className="v2-mc-subtab-badge">
+            {registry?.rerank?.verified
+              ? registry.rerank.enabled
+                ? "已启"
+                : "暂停"
+              : "未配"}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "rag"}
+          className={subTab === "rag" ? "v2-mc-subtab active" : "v2-mc-subtab"}
+          onClick={() => setSubTab("rag")}
+        >
+          RAG 参数
+          <span className="v2-mc-subtab-badge">
+            K={ragSettings?.retrieval.top_k ?? 6}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "recall"}
+          className={subTab === "recall" ? "v2-mc-subtab active" : "v2-mc-subtab"}
+          onClick={() => setSubTab("recall")}
+        >
+          召回测试
         </button>
       </div>
 
@@ -893,7 +1103,7 @@ export function ModelConfigPanel({
             )}
           </div>
         </div>
-      ) : (
+      ) : subTab === "embedding" ? (
         <div className="v2-mc-pane">
           {/* 当前生效 Embedding 概览 */}
           <div className="v2-mc-card">
@@ -1111,6 +1321,218 @@ export function ModelConfigPanel({
               </button>
             </div>
           </div>
+        </div>
+      ) : subTab === "rerank" ? (
+        <div className="v2-mc-pane">
+          <div className="v2-mc-card">
+            <div className="v2-mc-card-head">
+              <div>
+                <div className="v2-mc-card-title">当前重排模型（Rerank）</div>
+                <div className="v2-mc-card-desc">
+                  对初召回的词法 + 向量候选做 Cross-Encoder 精排，显著提升复杂长文档检索精度；超时或报错时自动平滑回退原始排序。
+                </div>
+              </div>
+              <div className="v2-btn-row">
+                {registry?.rerank?.verified ? (
+                  <>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(registry.rerank.enabled)}
+                      aria-label="启用或暂停重排模型"
+                      className={registry.rerank.enabled ? "v2-switch on" : "v2-switch"}
+                      disabled={savingRerank}
+                      onClick={() => void handleToggleRerankEnabled(!registry.rerank?.enabled)}
+                    >
+                      <span className="v2-switch-thumb" />
+                    </button>
+                    <button
+                      type="button"
+                      className="v2-btn-quiet"
+                      disabled={savingRerank}
+                      onClick={() => void handleClearRerank()}
+                    >
+                      移除
+                    </button>
+                  </>
+                ) : (
+                  <span className="v2-mc-status warn">未配置</span>
+                )}
+              </div>
+            </div>
+            {registry?.rerank?.verified ? (
+              <div className="v2-mc-embed-summary">
+                <span>提供商：{registry.rerank.provider_name || "自定义"}</span>
+                <span>·</span>
+                <span>模型：{registry.rerank.model_id}</span>
+                <span>·</span>
+                <span>状态：{registry.rerank.enabled ? "已启用" : "已暂停"}</span>
+                {registry.rerank.api_key_masked ? (
+                  <>
+                    <span>·</span>
+                    <span>Key {registry.rerank.api_key_masked}</span>
+                  </>
+                ) : null}
+                {registry.rerank.last_latency_ms ? (
+                  <>
+                    <span>·</span>
+                    <span>实测 {registry.rerank.last_latency_ms}ms</span>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="v2-mc-form-card">
+            <div className="v2-mc-presets">
+              {RERANK_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  className={
+                    rerankProviderName === preset.provider_name ? "v2-mc-preset active" : "v2-mc-preset"
+                  }
+                  onClick={() => applyRerankPreset(preset)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="v2-mc-grid-2">
+              <label className="v2-mc-field">
+                <span className="v2-mc-label">提供商名称</span>
+                <input
+                  type="text"
+                  className="v2-mc-input"
+                  value={rerankProviderName}
+                  onChange={(e) => setRerankProviderName(e.target.value)}
+                  placeholder="如 SiliconFlow / Jina / 本机服务"
+                />
+              </label>
+
+              <label className="v2-mc-field">
+                <span className="v2-mc-label">重排接口 Base URL（自动拼接 /rerank）</span>
+                <input
+                  type="url"
+                  className="v2-mc-input"
+                  value={rerankBaseUrl}
+                  onChange={(e) => {
+                    setRerankBaseUrl(e.target.value);
+                    invalidateRerankTest();
+                  }}
+                  placeholder="https://api.siliconflow.cn/v1"
+                />
+              </label>
+            </div>
+
+            <div className="v2-mc-grid-2">
+              <label className="v2-mc-field">
+                <span className="v2-mc-label">重排模型 ID</span>
+                <input
+                  type="text"
+                  className="v2-mc-input"
+                  value={rerankModelId}
+                  onChange={(e) => {
+                    setRerankModelId(e.target.value);
+                    invalidateRerankTest();
+                  }}
+                  placeholder="如 BAAI/bge-reranker-v2-m3"
+                />
+              </label>
+
+              <label className="v2-mc-field">
+                <span className="v2-mc-label">API Key（仅存本机，本机回环可留空）</span>
+                <input
+                  type="password"
+                  className="v2-mc-input"
+                  autoComplete="off"
+                  value={rerankApiKey}
+                  onChange={(e) => {
+                    setRerankApiKey(e.target.value);
+                    invalidateRerankTest();
+                  }}
+                  placeholder={
+                    registry?.rerank?.has_api_key
+                      ? `已存 ${registry.rerank.api_key_masked}；留空保持不变`
+                      : "输入重排服务 API Key"
+                  }
+                />
+              </label>
+            </div>
+
+            {rerankTestResult ? (
+              <div
+                className={rerankTestResult.ok ? "v2-mc-banner ok" : "v2-mc-banner err"}
+                role="status"
+              >
+                {rerankTestResult.ok ? (
+                  <>
+                    <strong>重排测试通过</strong> · {rerankTestResult.model_id} · 耗时{" "}
+                    {rerankTestResult.latency_ms}ms
+                    {typeof rerankTestResult.top_score === "number"
+                      ? ` · 最高相关度 ${rerankTestResult.top_score.toFixed(3)}`
+                      : ""}
+                  </>
+                ) : (
+                  <>
+                    <strong>重排测试未通过，无法保存</strong>：
+                    {rerankTestResult.error_message || rerankTestResult.error_code || "请求失败"}
+                  </>
+                )}
+              </div>
+            ) : null}
+
+            {rerankFormError ? (
+              <div className="v2-mc-banner err" role="alert">
+                {rerankFormError}
+              </div>
+            ) : null}
+
+            <div className="v2-mc-form-actions">
+              <button
+                type="button"
+                className="v2-btn-quiet"
+                disabled={testingRerank || !rerankBaseUrl.trim() || !rerankModelId.trim()}
+                onClick={() => void handleTestRerank()}
+              >
+                {testingRerank ? "正在测试重排接口…" : "1. 测试重排接口"}
+              </button>
+              <button
+                type="button"
+                className="v2-mc-primary"
+                disabled={!canSaveRerank}
+                title={canSaveRerank ? "保存并启用该重排模型" : "必须先通过重排连通测试才可保存"}
+                onClick={() => void handleSaveRerank()}
+              >
+                {savingRerank ? "保存中…" : "2. 保存并启用重排"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : subTab === "rag" ? (
+        <div className="v2-mc-pane">
+          <RagSettingsPanel
+            settings={ragSettings}
+            modelRegistry={registry}
+            onSettingsUpdated={(next) => onRagSettingsUpdated?.(next)}
+            onOpenRecallTest={() => setSubTab("recall")}
+            onOpenRerankConfig={() => setSubTab("rerank")}
+            {...(onNotify ? { onNotify } : {})}
+          />
+        </div>
+      ) : (
+        <div className="v2-mc-pane">
+          <RecallTestPanel
+            partitions={partitions}
+            ragSettings={ragSettings}
+            modelRegistry={registry}
+            initialPartitionId={initialRecallPartitionId}
+            onOpenRagParams={() => setSubTab("rag")}
+            {...(onRagSettingsUpdated ? { onRagSettingsUpdated } : {})}
+            {...(onPartitionUpdated ? { onPartitionUpdated } : {})}
+            {...(onNotify ? { onNotify } : {})}
+          />
         </div>
       )}
     </div>
