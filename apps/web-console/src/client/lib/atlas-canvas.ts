@@ -115,9 +115,9 @@ function readCssPalette(el: HTMLElement): AtlasCanvasPalette {
   const cs = window.getComputedStyle(el);
   const pick = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
   return {
-    bg: pick("--atlas-canvas-bg", "#f7fbf9"),
-    orbitStroke: pick("--atlas-orbit-stroke", "rgba(15, 82, 76, 0.14)"),
-    orbitCore: pick("--atlas-orbit-core", "rgba(30, 126, 116, 0.28)"),
+    bg: pick("--atlas-canvas-bg", "#f8f9fa"),
+    orbitStroke: pick("--atlas-orbit-stroke", "rgba(15, 20, 26, 0.10)"),
+    orbitCore: pick("--atlas-orbit-core", "rgba(15, 82, 76, 0.22)"),
     bandEdge: pick("--atlas-band-edge", "rgba(15, 82, 76, 0.045)"),
     orbitText: pick("--atlas-orbit-text", "#6d817e"),
     edgeHierarchy: pick("--atlas-edge-hierarchy", "rgba(15, 82, 76, 0.19)"),
