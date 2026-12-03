@@ -153,3 +153,109 @@ test("createSavaletServer under NODE_TEST_CONTEXT never touches real repo .saval
     );
   }
 });
+
+test("GET /api/admin/knowledge reports accurate per-workspace counts even when another workspace has >5000 files", async () => {
+  const dir = makeTempDir("savalet-korg-counts-");
+  try {
+    const baseMock = createMockSavaletdClient({
+      files: [
+        {
+          file_id: "fl_hp_1",
+          doc_id: "d_hp_1",
+          workspace_id: "ws_harness_paper",
+          rel_path: "paper1.pdf",
+          mime: "application/pdf",
+          size_bytes: 1024,
+          content_hash: "blake3:hp1",
+          processing_depth: "deep-index",
+          visibility: "ws:harness-paper",
+          index_state: "indexed",
+          source_updated_at: "2026-12-03T10:00:00Z",
+          indexed_at: "2026-12-03T10:01:00Z",
+          error_message: null,
+        },
+        {
+          file_id: "fl_hp_2",
+          doc_id: "d_hp_2",
+          workspace_id: "ws_harness_paper",
+          rel_path: "paper2.pdf",
+          mime: "application/pdf",
+          size_bytes: 2048,
+          content_hash: "blake3:hp2",
+          processing_depth: "deep-index",
+          visibility: "ws:harness-paper",
+          index_state: "indexed",
+          source_updated_at: "2026-12-03T10:00:00Z",
+          indexed_at: "2026-12-03T10:01:00Z",
+          error_message: null,
+        },
+      ],
+    });
+    const ipc = {
+      ...baseMock,
+      async listCatalog(params: Parameters<typeof baseMock.listCatalog>[0]) {
+        if (params.workspace_id === "ws_giant_code") {
+          const total = params.filters?.index_state === "indexed" ? 22789 : 48301;
+          return { files: [], total };
+        }
+        return baseMock.listCatalog(params);
+      },
+    };
+
+    const server = await createSavaletServer({
+      config: normalizeAppConfig({
+        deployment: { mode: "server" },
+        server: { host: "127.0.0.1", port: 0 },
+        storage: { data_dir: dir, sqlite_path: join(dir, "savalet.sqlite") },
+        workspaces: [
+          {
+            id: "ws_giant_code",
+            name: "MyProjects",
+            path: dir,
+            visibility: "ws:myprojects",
+            default_depth: "code-aware",
+            allow_owner_write: false,
+            embed_enabled: false,
+          },
+          {
+            id: "ws_harness_paper",
+            name: "Harness-Paper",
+            path: dir,
+            visibility: "ws:harness-paper",
+            default_depth: "deep-index",
+            allow_owner_write: true,
+          },
+        ],
+        local_admin: {
+          enabled: true,
+          owner_token_env: "SAVALET_OWNER_TOKEN",
+          require_loopback: true,
+        },
+      }),
+      ipc,
+      env: { SAVALET_OWNER_TOKEN: "test-secret" },
+      cwd: dir,
+      knowledge_org_path: join(dir, "knowledge-org.json"),
+    });
+    const addr = await server.listen(0, "127.0.0.1");
+    try {
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/admin/knowledge`, {
+        headers: { Authorization: "Bearer test-secret" },
+      });
+      assert.equal(res.status, 200);
+      const data = (await res.json()) as {
+        partitions: Array<{ name: string; file_count: number; indexed_count: number }>;
+      };
+      const giant = data.partitions.find((p) => p.name === "MyProjects");
+      const harness = data.partitions.find((p) => p.name === "Harness-Paper");
+      assert.equal(giant?.file_count, 48301);
+      assert.equal(giant?.indexed_count, 22789);
+      assert.equal(harness?.file_count, 2);
+      assert.equal(harness?.indexed_count, 2);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

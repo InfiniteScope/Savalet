@@ -131,6 +131,7 @@ export function createEmbeddingBridgeServer(
   let currentParseEndpoint: string | null = null;
   let quotaTrippedUntil = 0;
   let quotaTrippedFingerprint = "";
+  let lastUpstreamWarnAt = 0;
 
   const isQuotaError = (status: number, message: string): boolean =>
     status === 402 ||
@@ -471,6 +472,16 @@ export function createEmbeddingBridgeServer(
           return;
         }
         const errCode = detail === "INVALID_EMBED_RESPONSE" ? "INVALID_EMBED_RESPONSE" : "UPSTREAM_EMBED_FAILED";
+        const nowTs = Date.now();
+        if (nowTs - lastUpstreamWarnAt >= 30_000) {
+          lastUpstreamWarnAt = nowTs;
+          logger?.warn(
+            "embed-bridge",
+            "embed_upstream_failed",
+            `向量模型上游不可用（${active.model_id} @ ${active.base_url}：${detail}），本次已降级为纯 FTS5 词法索引/检索；若使用本机 Ollama 请确认服务已启动后重建分区索引`,
+            { model: active.model_id, protocol: active.protocol, base_url: active.base_url },
+          );
+        }
         sendJson(res, 502, { error: errCode, detail });
       }
       return;

@@ -2606,39 +2606,45 @@ export async function createSavaletServer(
       Map<string, { file_count: number; indexed_count: number }>
     > {
       const counts = new Map<string, { file_count: number; indexed_count: number }>();
-      try {
-        const scopes = ownerVisibleScopes(config);
-        const seen = new Set<string>();
-        let pageOffset = 0;
-        let available = Number.POSITIVE_INFINITY;
-        while (pageOffset < available && pageOffset < 5000) {
-          const listing = await options.ipc.listCatalog({
-            visible_scopes: scopes,
-            limit: 500,
-            offset: pageOffset,
-          });
-          if (typeof listing.total === "number") available = listing.total;
-          const batch = Array.isArray(listing.files) ? listing.files : [];
-          if (batch.length === 0) break;
-          let progressed = 0;
-          for (const file of batch) {
-            if (seen.has(file.file_id)) continue;
-            seen.add(file.file_id);
-            progressed += 1;
-            const current = counts.get(file.workspace_id) ?? {
-              file_count: 0,
-              indexed_count: 0,
-            };
-            current.file_count += 1;
-            if (file.index_state === "indexed") current.indexed_count += 1;
-            counts.set(file.workspace_id, current);
+      // 按每个工作区独立查询精确总数（limit=1 取 SQLite COUNT(*)），
+      // 避免超大代码仓占满全局翻页上限导致排在后面的分区显示为 0/0，并显著降低 IPC 传输开销。
+      await Promise.all(
+        config.workspaces.map(async (ws) => {
+          try {
+            const scopes = workspaceScopeAliases(ws);
+            const [allListing, indexedListing] = await Promise.all([
+              options.ipc.listCatalog({
+                visible_scopes: scopes,
+                workspace_id: ws.id,
+                limit: 1,
+                offset: 0,
+              }),
+              options.ipc.listCatalog({
+                visible_scopes: scopes,
+                workspace_id: ws.id,
+                filters: { index_state: "indexed" },
+                limit: 1,
+                offset: 0,
+              }),
+            ]);
+            const fileCount =
+              typeof allListing.total === "number" && Number.isFinite(allListing.total)
+                ? allListing.total
+                : Array.isArray(allListing.files)
+                  ? allListing.files.length
+                  : 0;
+            const indexedCount =
+              typeof indexedListing.total === "number" && Number.isFinite(indexedListing.total)
+                ? indexedListing.total
+                : Array.isArray(indexedListing.files)
+                  ? indexedListing.files.filter((file) => file.index_state === "indexed").length
+                  : 0;
+            counts.set(ws.id, { file_count: fileCount, indexed_count: indexedCount });
+          } catch {
+            // 单个工作区暂不可达时不影响其余分区统计。
           }
-          if (progressed === 0 || batch.length < 500) break;
-          pageOffset += batch.length;
-        }
-      } catch {
-        // 数据面暂不可达时仍返回组织结构，统计数回落为 0。
-      }
+        }),
+      );
       return counts;
     }
 
