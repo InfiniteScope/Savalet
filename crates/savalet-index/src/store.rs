@@ -1,25 +1,24 @@
 //! SQLite FTS5 + 向量索引实现。
 
 use crate::chunk::{
-    build_fts_query, build_fts_relaxed_query, chunk_text, extract_title, source_type_for,
-    tokenize_for_fts, RelaxedFtsQuery,
+    build_fts_query, build_fts_relaxed_query, chunk_text_with_config, extract_title,
+    source_type_for, tokenize_for_fts, RelaxedFtsQuery,
 };
 use crate::embedding::{blob_to_vector, cosine_similarity, vector_to_blob, EmbeddingProvider};
 use crate::parser::DocumentParser;
-use crate::{
-    IndexError, SearchEngine, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_LINES, DEFAULT_MAX_SLICE_LINES,
-    RRF_K,
-};
+use crate::{IndexError, SearchEngine, DEFAULT_MAX_SLICE_LINES, RRF_K};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 use savalet_catalog::{classify_mime, is_rich_document_mime, now_iso, SqliteCatalog};
 use savalet_protocol::{
-    Evidence, EvidenceLocator, FileRecord, IndexSliceResult, IndexState, PathOperation,
-    ProcessingDepth, SearchMode,
+    ChunkingConfig, Evidence, EvidenceLocator, FileRecord, IndexConfigureParams, IndexSearchResult,
+    IndexSliceResult, IndexState, PathOperation, ProcessingDepth, ScoreBreakdown,
+    SearchDiagnostics, SearchMode,
 };
 use savalet_security::{path_is_still_canonical, resolve_path, WorkspaceRoot};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 /// 单个文件默认远程向量化体积上限（2 MiB）；超过此阈值在默认 `deep-index` 下自动仅做 FTS5 词法索引，
 /// 防止超大文档或报表瞬间消耗完用户的 Embedding API 额度（可通过 `SAVALET_MAX_EMBED_FILE_BYTES` 调整）。
@@ -93,19 +92,55 @@ fn is_fatal_embed_error(err: &IndexError) -> bool {
         || msg.contains("余额")
 }
 
+/// 单次检索的可选调优参数（全部具备安全默认值，保持向后兼容）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchOptions {
+    /// 每个命中结果前后各自拼接的相邻分块数（0–3，0 = 关闭）。
+    pub adjacent_chunks: u8,
+    /// RRF 混合融合中向量通道相对词法通道的权重（0.1–5.0，1.0 = 均衡）。
+    pub rrf_vector_weight: f32,
+    /// 向量通道最低余弦相似度阈值（`None` 时稠密向量默认 `0.38`，稀疏哈希默认 `0.0`）。
+    pub vector_min_score: Option<f32>,
+    /// 单篇文档最多返回的命中块数（0 = 不限制）。
+    pub max_chunks_per_doc: u32,
+    /// 是否填充 `score_breakdown` 与 `diagnostics`（供召回测试使用）。
+    pub include_diagnostics: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            adjacent_chunks: 0,
+            rrf_vector_weight: 1.0,
+            vector_min_score: None,
+            max_chunks_per_doc: 0,
+            include_diagnostics: false,
+        }
+    }
+}
+
 /// 检索候选的中间结构。
 #[derive(Debug, Clone)]
 struct ChunkRow {
     chunk_id: i64,
+    file_id: String,
     doc_id: String,
     start_line: u32,
     end_line: u32,
     title: String,
+    heading: String,
     text: String,
     rel_path: String,
     workspace_id: String,
     content_hash: String,
     visibility: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct IndexRuntimeSettings {
+    default_chunking: ChunkingConfig,
+    workspace_chunking: HashMap<String, ChunkingConfig>,
+    disabled_embed_workspaces: HashSet<String>,
 }
 
 /// SQLite 混合索引。
@@ -116,8 +151,8 @@ pub struct SqliteIndex {
     max_slice_lines: u32,
     /// 上游是否为本机免费 Embedding（如 Ollama）：开启后核心文档库免受云端 2MiB/48块 计费限额裁剪。
     local_embedding: bool,
-    /// 显式禁用向量生成的工作区集合（仅走极速 FTS5，避免超大代码仓拖慢线性向量扫描）。
-    disabled_embed_workspaces: HashSet<String>,
+    /// 运行时可热更新的分块配置与工作区级向量开关（通过 IPC `index.configure` 实时生效）。
+    runtime_settings: RwLock<IndexRuntimeSettings>,
 }
 
 impl SqliteIndex {
@@ -158,7 +193,7 @@ impl SqliteIndex {
             parser,
             max_slice_lines: max_slice_lines.max(1),
             local_embedding: false,
-            disabled_embed_workspaces: HashSet::new(),
+            runtime_settings: RwLock::new(IndexRuntimeSettings::default()),
         })
     }
 
@@ -167,9 +202,73 @@ impl SqliteIndex {
         self
     }
 
-    pub fn with_disabled_embed_workspaces(mut self, workspaces: HashSet<String>) -> Self {
-        self.disabled_embed_workspaces = workspaces;
+    pub fn with_chunking_config(self, config: ChunkingConfig) -> Self {
+        if let Ok(mut guard) = self.runtime_settings.write() {
+            guard.default_chunking = config.clamped();
+        }
         self
+    }
+
+    pub fn with_disabled_embed_workspaces(self, workspaces: HashSet<String>) -> Self {
+        if let Ok(mut guard) = self.runtime_settings.write() {
+            guard.disabled_embed_workspaces = workspaces;
+        }
+        self
+    }
+
+    /// 运行时热更新全局分块参数及工作区级覆盖（向量开关、独立分块），无需重启 `savaletd`。
+    pub fn configure(&self, params: &IndexConfigureParams) -> u32 {
+        let Ok(mut guard) = self.runtime_settings.write() else {
+            return 0;
+        };
+        if let Some(chunking) = &params.chunking {
+            guard.default_chunking = chunking.clamped();
+        }
+        let mut applied = 0u32;
+        for item in &params.workspace_overrides {
+            let ws_id = item.workspace_id.trim();
+            if ws_id.is_empty() {
+                continue;
+            }
+            if let Some(embed_enabled) = item.embed_enabled {
+                if embed_enabled {
+                    guard.disabled_embed_workspaces.remove(ws_id);
+                } else {
+                    guard.disabled_embed_workspaces.insert(ws_id.to_string());
+                }
+            }
+            match &item.chunking {
+                Some(cfg) => {
+                    guard.workspace_chunking.insert(ws_id.to_string(), cfg.clamped());
+                }
+                None => {
+                    guard.workspace_chunking.remove(ws_id);
+                }
+            }
+            applied = applied.saturating_add(1);
+        }
+        applied
+    }
+
+    fn effective_chunking(&self, workspace_id: &str) -> ChunkingConfig {
+        self.runtime_settings
+            .read()
+            .ok()
+            .map(|guard| {
+                guard
+                    .workspace_chunking
+                    .get(workspace_id)
+                    .cloned()
+                    .unwrap_or_else(|| guard.default_chunking.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    fn is_workspace_embed_disabled(&self, workspace_id: &str) -> bool {
+        self.runtime_settings
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.disabled_embed_workspaces.contains(workspace_id))
     }
 
     fn load_cached_parsed_text(
@@ -272,7 +371,8 @@ impl SqliteIndex {
             String::from_utf8_lossy(&bytes).into_owned()
         };
 
-        let chunks = chunk_text(&text, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_LINES);
+        let chunking_cfg = self.effective_chunking(&file.workspace_id);
+        let chunks = chunk_text_with_config(&text, &chunking_cfg);
         if is_rich_document_mime(&file.mime) && chunks.is_empty() {
             return Err(IndexError::Unsupported(
                 "文档未提取到可索引正文".to_string(),
@@ -282,7 +382,7 @@ impl SqliteIndex {
 
         // 向量化属于耗时/计费网络操作，必须在获取 SQLite 连接锁之前批量完成，
         // 同时按工作区策略、处理深度与单文件体积/分块上限进行保护，并遇到欠费/限流立即熔断降级至 FTS5。
-        let embed_budget = if self.disabled_embed_workspaces.contains(&file.workspace_id) {
+        let embed_budget = if self.is_workspace_embed_disabled(&file.workspace_id) {
             0
         } else {
             max_embed_chunks_for_depth(file.processing_depth, file.size_bytes, self.local_embedding)
@@ -379,12 +479,15 @@ impl SqliteIndex {
                 )?;
             }
 
-            for (chunk, vector_opt) in chunks.iter().zip(chunk_vectors.iter()) {
+            for (chunk_idx, (chunk, vector_opt)) in
+                chunks.iter().zip(chunk_vectors.iter()).enumerate()
+            {
+                let heading_str = chunk.heading.as_deref().unwrap_or("");
                 tx.execute(
                     "INSERT INTO chunks (
                         file_id, doc_id, workspace_id, rel_path, start_line, end_line,
-                        title, text, content_hash
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        title, text, content_hash, heading, chunk_index
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         file.file_id,
                         file.doc_id,
@@ -395,13 +498,20 @@ impl SqliteIndex {
                         title,
                         chunk.text,
                         file.content_hash,
+                        heading_str,
+                        chunk_idx as i64,
                     ],
                 )?;
 
                 let chunk_id = tx.last_insert_rowid();
+                let fts_source = if heading_str.is_empty() {
+                    chunk.text.clone()
+                } else {
+                    format!("{heading_str}\n{}", chunk.text)
+                };
                 tx.execute(
                     "INSERT INTO chunk_fts(rowid, text) VALUES (?1, ?2)",
-                    params![chunk_id, tokenize_for_fts(&chunk.text)],
+                    params![chunk_id, tokenize_for_fts(&fts_source)],
                 )?;
 
                 if let Some(vector) = vector_opt {
@@ -444,7 +554,8 @@ impl SqliteIndex {
     ) -> Result<Vec<ChunkRow>, IndexError> {
         let mut sql = format!(
             "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
-                    c.rel_path, c.workspace_id, c.content_hash, f.visibility
+                    c.rel_path, c.workspace_id, c.content_hash, f.visibility,
+                    c.file_id, c.heading
              FROM chunk_fts
              JOIN chunks c ON c.id = chunk_fts.rowid
              JOIN files f ON f.file_id = c.file_id
@@ -485,6 +596,7 @@ impl SqliteIndex {
         workspace_id: Option<&str>,
         query: &str,
         limit: u32,
+        min_score_override: Option<f32>,
     ) -> Result<Vec<(ChunkRow, f32)>, IndexError> {
         let Some(embedder) = &self.embedder else {
             return Ok(Vec::new());
@@ -494,7 +606,7 @@ impl SqliteIndex {
         let mut sql = format!(
             "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                     c.rel_path, c.workspace_id, c.content_hash, f.visibility,
-                    v.vector
+                    c.file_id, c.heading, v.vector
              FROM chunks c
              JOIN files f ON f.file_id = c.file_id
              JOIN chunk_vectors v ON v.chunk_id = c.id
@@ -516,7 +628,13 @@ impl SqliteIndex {
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values.iter()))?;
 
-        let min_cosine = if self.local_embedding || embedder.dimensions() >= 384 {
+        let min_cosine = if let Some(custom) = min_score_override {
+            if custom.is_finite() {
+                custom.clamp(0.0, 0.95)
+            } else {
+                DENSE_VECTOR_MIN_COSINE
+            }
+        } else if self.local_embedding || embedder.dimensions() >= 384 {
             DENSE_VECTOR_MIN_COSINE
         } else {
             0.0
@@ -526,7 +644,7 @@ impl SqliteIndex {
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {
             let chunk = row_to_chunk(row)?;
-            let blob: Vec<u8> = row.get(10)?;
+            let blob: Vec<u8> = row.get(12)?;
             let Some(vector) = blob_to_vector(&blob) else {
                 continue;
             };
@@ -640,13 +758,14 @@ impl SqliteIndex {
         workspace_id: Option<&str>,
         query: &str,
         limit: u32,
-    ) -> Result<Vec<(ChunkRow, f32)>, IndexError> {
+        min_score_override: Option<f32>,
+    ) -> Result<(Vec<(ChunkRow, f32)>, bool), IndexError> {
         if self.embedder.is_none() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
-        match self.search_vector(visible_scopes, workspace_id, query, limit) {
-            Ok(hits) => Ok(hits),
-            Err(IndexError::Embedding(_)) => Ok(Vec::new()),
+        match self.search_vector(visible_scopes, workspace_id, query, limit, min_score_override) {
+            Ok(hits) => Ok((hits, true)),
+            Err(IndexError::Embedding(_)) => Ok((Vec::new(), false)),
             Err(err) => Err(err),
         }
     }
@@ -657,39 +776,118 @@ impl SqliteIndex {
         lexical: Vec<ChunkRow>,
         vector: Vec<(ChunkRow, f32)>,
         top_k: u32,
-    ) -> Vec<Evidence> {
-        let mut fused: HashMap<i64, (ChunkRow, f32)> = HashMap::new();
+        options: &SearchOptions,
+    ) -> Result<Vec<Evidence>, IndexError> {
+        let vector_weight = if options.rrf_vector_weight.is_finite() {
+            options.rrf_vector_weight.clamp(0.1, 5.0)
+        } else {
+            1.0
+        };
+
+        struct FusedEntry {
+            chunk: ChunkRow,
+            raw_score: f32,
+            lexical_rank: Option<u32>,
+            vector_score: Option<f32>,
+        }
+
+        let mut fused: HashMap<i64, FusedEntry> = HashMap::new();
 
         for (rank, chunk) in lexical.into_iter().enumerate() {
             let score = 1.0 / (RRF_K + rank as f32 + 1.0);
-            fused.insert(chunk.chunk_id, (chunk, score));
+            fused.insert(
+                chunk.chunk_id,
+                FusedEntry {
+                    chunk,
+                    raw_score: score,
+                    lexical_rank: Some((rank + 1) as u32),
+                    vector_score: None,
+                },
+            );
         }
-        for (rank, (chunk, _cosine)) in vector.into_iter().enumerate() {
-            let score = 1.0 / (RRF_K + rank as f32 + 1.0);
+        for (rank, (chunk, cosine)) in vector.into_iter().enumerate() {
+            let score = vector_weight / (RRF_K + rank as f32 + 1.0);
             fused
                 .entry(chunk.chunk_id)
-                .and_modify(|entry| entry.1 += score)
-                .or_insert((chunk, score));
+                .and_modify(|entry| {
+                    entry.raw_score += score;
+                    entry.vector_score = Some(cosine);
+                })
+                .or_insert(FusedEntry {
+                    chunk,
+                    raw_score: score,
+                    lexical_rank: None,
+                    vector_score: Some(cosine),
+                });
         }
 
-        let mut results: Vec<(ChunkRow, f32)> = fused
+        let mut results: Vec<(FusedEntry, f32, f32)> = fused
             .into_values()
-            .map(|(chunk, score)| {
-                let weight = chunk_quality_weight(&chunk.rel_path, &chunk.text, query);
-                (chunk, score * weight)
+            .map(|entry| {
+                let weight = chunk_quality_weight(&entry.chunk.rel_path, &entry.chunk.text, query);
+                let final_score = entry.raw_score * weight;
+                (entry, final_score, weight)
             })
             .collect();
         results.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
+                .then_with(|| a.0.chunk.chunk_id.cmp(&b.0.chunk.chunk_id))
         });
-        results.truncate(top_k as usize);
 
-        results
+        // 单文档最大命中块数限制（0 = 不限），防止单篇长文档霸占全部 Top-K 席位。
+        let per_doc_cap = options.max_chunks_per_doc as usize;
+        let selected: Vec<(FusedEntry, f32, f32)> = if per_doc_cap > 0 {
+            let mut per_doc: HashMap<String, usize> = HashMap::new();
+            let mut kept = Vec::with_capacity(top_k as usize);
+            for item in results {
+                let count = per_doc.entry(item.0.chunk.doc_id.clone()).or_insert(0);
+                if *count >= per_doc_cap {
+                    continue;
+                }
+                *count += 1;
+                kept.push(item);
+                if kept.len() >= top_k as usize {
+                    break;
+                }
+            }
+            kept
+        } else {
+            results.truncate(top_k as usize);
+            results
+        };
+
+        let radius = options.adjacent_chunks.min(3);
+        let adjacent_map = if radius > 0 && !selected.is_empty() {
+            let anchor_refs: Vec<&ChunkRow> = selected.iter().map(|(e, _, _)| &e.chunk).collect();
+            self.load_adjacent_context(&anchor_refs, radius)?
+        } else {
+            HashMap::new()
+        };
+
+        Ok(selected
             .into_iter()
-            .map(|(chunk, score)| {
+            .map(|(entry, score, quality_weight)| {
+                let chunk = entry.chunk;
                 let mime = classify_mime(&chunk.rel_path);
+                let heading = if chunk.heading.trim().is_empty() {
+                    None
+                } else {
+                    Some(chunk.heading)
+                };
+                let adj = adjacent_map.get(&chunk.chunk_id);
+                let score_breakdown = if options.include_diagnostics {
+                    Some(ScoreBreakdown {
+                        fused_score: score,
+                        lexical_rank: entry.lexical_rank,
+                        vector_score: entry.vector_score,
+                        rerank_score: None,
+                        quality_weight: Some(quality_weight),
+                    })
+                } else {
+                    None
+                };
+
                 Evidence {
                     evidence_id: evidence_id_for(chunk.chunk_id, &chunk.content_hash),
                     doc_id: chunk.doc_id,
@@ -707,9 +905,188 @@ impl SqliteIndex {
                     content_version: chunk.content_hash,
                     visibility: chunk.visibility,
                     score: Some(score),
+                    heading,
+                    context_before: adj.and_then(|a| a.before.clone()),
+                    context_after: adj.and_then(|a| a.after.clone()),
+                    context_start_line: adj.map(|a| a.start_line),
+                    context_end_line: adj.map(|a| a.end_line),
+                    score_breakdown,
                 }
             })
-            .collect()
+            .collect())
+    }
+
+    /// 批量加载所有命中分块的同文件相邻分块（前后各 `radius` 块），
+    /// 并基于精确行号自动剔除因 `chunk_overlap` 产生的重叠行，保证拼接零重复。
+    fn load_adjacent_context(
+        &self,
+        anchors: &[&ChunkRow],
+        radius: u8,
+    ) -> Result<HashMap<i64, AdjacentContext>, IndexError> {
+        let mut file_ids: Vec<String> = anchors.iter().map(|c| c.file_id.clone()).collect();
+        file_ids.sort();
+        file_ids.dedup();
+        if file_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let sql = format!(
+            "SELECT id, file_id, start_line, end_line, text
+             FROM chunks
+             WHERE file_id IN ({})
+             ORDER BY file_id ASC, chunk_index ASC, id ASC",
+            placeholders(file_ids.len())
+        );
+        let values: Vec<Value> = file_ids.into_iter().map(Value::Text).collect();
+        let conn = self.catalog.conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(values.iter()))?;
+
+        struct NeighborChunk {
+            chunk_id: i64,
+            start_line: u32,
+            text: String,
+        }
+
+        let mut by_file: HashMap<String, Vec<NeighborChunk>> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let file_id: String = row.get(1)?;
+            by_file.entry(file_id).or_default().push(NeighborChunk {
+                chunk_id: row.get(0)?,
+                start_line: row.get::<_, i64>(2)?.max(1) as u32,
+                text: row.get(4)?,
+            });
+        }
+
+        const MAX_SIDE_CHARS: usize = 2400;
+        let radius = radius as usize;
+        let mut out = HashMap::with_capacity(anchors.len());
+
+        for anchor in anchors {
+            let Some(list) = by_file.get(&anchor.file_id) else {
+                continue;
+            };
+            let Some(pos) = list.iter().position(|c| c.chunk_id == anchor.chunk_id) else {
+                continue;
+            };
+
+            let before_start = pos.saturating_sub(radius);
+            let mut before_lines: Vec<(u32, String)> = Vec::new();
+            let mut last_line_emitted = 0u32;
+            for neighbor in &list[before_start..pos] {
+                for (offset, line) in neighbor.text.lines().enumerate() {
+                    let line_no = neighbor.start_line.saturating_add(offset as u32);
+                    if line_no <= last_line_emitted || line_no >= anchor.start_line {
+                        continue;
+                    }
+                    last_line_emitted = line_no;
+                    before_lines.push((line_no, line.to_string()));
+                }
+            }
+            // 前文保留最贴近锚点的末尾行，确保截断时紧邻上下文不被截掉。
+            let (before_text, ctx_start_line) =
+                trim_before_lines(&before_lines, anchor.start_line, MAX_SIDE_CHARS);
+
+            let after_end = (pos + 1 + radius).min(list.len());
+            let mut after_lines: Vec<(u32, String)> = Vec::new();
+            let mut after_last_emitted = anchor.end_line;
+            for neighbor in &list[(pos + 1)..after_end] {
+                for (offset, line) in neighbor.text.lines().enumerate() {
+                    let line_no = neighbor.start_line.saturating_add(offset as u32);
+                    if line_no <= after_last_emitted {
+                        continue;
+                    }
+                    after_last_emitted = line_no;
+                    after_lines.push((line_no, line.to_string()));
+                }
+            }
+            let (after_text, ctx_end_line) =
+                trim_after_lines(&after_lines, anchor.end_line, MAX_SIDE_CHARS);
+
+            if before_text.is_some() || after_text.is_some() {
+                out.insert(
+                    anchor.chunk_id,
+                    AdjacentContext {
+                        before: before_text,
+                        after: after_text,
+                        start_line: ctx_start_line,
+                        end_line: ctx_end_line,
+                    },
+                );
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+struct AdjacentContext {
+    before: Option<String>,
+    after: Option<String>,
+    start_line: u32,
+    end_line: u32,
+}
+
+fn trim_before_lines(
+    lines: &[(u32, String)],
+    anchor_start: u32,
+    max_chars: usize,
+) -> (Option<String>, u32) {
+    if lines.is_empty() {
+        return (None, anchor_start);
+    }
+    let mut kept_rev: Vec<&(u32, String)> = Vec::new();
+    let mut chars = 0usize;
+    for item in lines.iter().rev() {
+        let add = item.1.chars().count() + usize::from(!kept_rev.is_empty());
+        if !kept_rev.is_empty() && chars + add > max_chars {
+            break;
+        }
+        chars += add;
+        kept_rev.push(item);
+    }
+    kept_rev.reverse();
+    let first_line = kept_rev.first().map(|(l, _)| *l).unwrap_or(anchor_start);
+    let text = kept_rev
+        .iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        (None, anchor_start)
+    } else {
+        (Some(text), first_line.min(anchor_start))
+    }
+}
+
+fn trim_after_lines(
+    lines: &[(u32, String)],
+    anchor_end: u32,
+    max_chars: usize,
+) -> (Option<String>, u32) {
+    if lines.is_empty() {
+        return (None, anchor_end);
+    }
+    let mut kept: Vec<&(u32, String)> = Vec::new();
+    let mut chars = 0usize;
+    for item in lines {
+        let add = item.1.chars().count() + usize::from(!kept.is_empty());
+        if !kept.is_empty() && chars + add > max_chars {
+            break;
+        }
+        chars += add;
+        kept.push(item);
+    }
+    let last_line = kept.last().map(|(l, _)| *l).unwrap_or(anchor_end);
+    let text = kept
+        .iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        (None, anchor_end)
+    } else {
+        (Some(text), last_line.max(anchor_end))
     }
 }
 
@@ -759,64 +1136,135 @@ impl SearchEngine for SqliteIndex {
         mode: SearchMode,
         top_k: u32,
     ) -> Result<Vec<Evidence>, IndexError> {
+        Ok(self
+            .search_detailed(
+                visible_scopes,
+                workspace_id,
+                query,
+                mode,
+                top_k,
+                &SearchOptions::default(),
+            )?
+            .hits)
+    }
+
+    fn search_detailed(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        query: &str,
+        mode: SearchMode,
+        top_k: u32,
+        options: &SearchOptions,
+    ) -> Result<IndexSearchResult, IndexError> {
+        let started = Instant::now();
         if visible_scopes.is_empty() || query.trim().is_empty() || top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(IndexSearchResult {
+                hits: Vec::new(),
+                diagnostics: options.include_diagnostics.then(|| SearchDiagnostics {
+                    effective_mode: mode,
+                    lexical_hits: 0,
+                    vector_hits: 0,
+                    vector_available: self.embedder.is_some(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                }),
+            });
         }
 
         let top_k = top_k.min(50);
-        let candidate_limit = (top_k * 3).max(10);
+        let candidate_limit = (top_k * 3).max(12);
 
-        // 第一阶段：严格短语 AND 词法检索（最高精度）。
-        let mut lexical = match build_fts_query(query) {
-            Some(fts_query) => {
-                self.search_lexical(visible_scopes, workspace_id, &fts_query, candidate_limit)?
-            }
-            None => Vec::new(),
-        };
+        let run_lexical = |limit: u32| -> Result<Vec<ChunkRow>, IndexError> {
+            // 第一阶段：严格短语 AND 词法检索（最高精度）。
+            let mut lexical = match build_fts_query(query) {
+                Some(fts_query) => {
+                    self.search_lexical(visible_scopes, workspace_id, &fts_query, limit)?
+                }
+                None => Vec::new(),
+            };
 
-        // 第二阶段：严格 AND 召回不足时，自动渐进降级为中文切词 + 二元组 OR（带覆盖度重排）。
-        if lexical.len() < top_k as usize {
-            if let Some(relaxed) = build_fts_relaxed_query(query) {
-                let exclude: HashSet<i64> = lexical.iter().map(|c| c.chunk_id).collect();
-                let needed = candidate_limit.saturating_sub(lexical.len() as u32).max(top_k);
-                let extra = self.search_lexical_relaxed(
-                    visible_scopes,
-                    workspace_id,
-                    &relaxed,
-                    needed,
-                    &exclude,
-                )?;
-                lexical.extend(extra);
-            }
-        }
-
-        match mode {
-            SearchMode::Lexical => Ok(self.fuse(query, lexical, Vec::new(), top_k)),
-            SearchMode::Hybrid => {
-                let vector = self.vector_hits(
-                    visible_scopes,
-                    workspace_id,
-                    query,
-                    candidate_limit,
-                )?;
-                Ok(self.fuse(query, lexical, vector, top_k))
-            }
-            SearchMode::Vector => {
-                let vector = self.vector_hits(
-                    visible_scopes,
-                    workspace_id,
-                    query,
-                    candidate_limit,
-                )?;
-
-                // 没有向量配置，或历史索引尚未生成向量时，平滑退化为纯词法。
-                if vector.is_empty() {
-                    Ok(self.fuse(query, lexical, Vec::new(), top_k))
-                } else {
-                    Ok(self.fuse(query, Vec::new(), vector, top_k))
+            // 第二阶段：严格 AND 召回不足时，自动渐进降级为中文切词 + 二元组 OR（带覆盖度重排）。
+            if lexical.len() < top_k as usize {
+                if let Some(relaxed) = build_fts_relaxed_query(query) {
+                    let exclude: HashSet<i64> = lexical.iter().map(|c| c.chunk_id).collect();
+                    let needed = limit.saturating_sub(lexical.len() as u32).max(top_k);
+                    let extra = self.search_lexical_relaxed(
+                        visible_scopes,
+                        workspace_id,
+                        &relaxed,
+                        needed,
+                        &exclude,
+                    )?;
+                    lexical.extend(extra);
                 }
             }
-        }
+            Ok(lexical)
+        };
+
+        let (hits, lexical_count, vector_count, vector_available, effective_mode) = match mode {
+            SearchMode::Lexical => {
+                let lexical = run_lexical(candidate_limit)?;
+                let lex_len = lexical.len() as u32;
+                let hits = self.fuse(query, lexical, Vec::new(), top_k, options)?;
+                (hits, lex_len, 0u32, self.embedder.is_some(), SearchMode::Lexical)
+            }
+            SearchMode::Hybrid => {
+                let lexical = run_lexical(candidate_limit)?;
+                let (vector, vec_avail) = self.vector_hits(
+                    visible_scopes,
+                    workspace_id,
+                    query,
+                    candidate_limit,
+                    options.vector_min_score,
+                )?;
+                let lex_len = lexical.len() as u32;
+                let vec_len = vector.len() as u32;
+                let eff = if vec_avail && vec_len > 0 {
+                    SearchMode::Hybrid
+                } else {
+                    SearchMode::Lexical
+                };
+                let hits = self.fuse(query, lexical, vector, top_k, options)?;
+                (hits, lex_len, vec_len, vec_avail, eff)
+            }
+            SearchMode::Vector => {
+                let (vector, vec_avail) = self.vector_hits(
+                    visible_scopes,
+                    workspace_id,
+                    query,
+                    candidate_limit,
+                    options.vector_min_score,
+                )?;
+                let vec_len = vector.len() as u32;
+
+                // 没有向量配置，或历史索引尚未生成向量时，平滑退化为纯词法。
+                if vector.is_empty() && !vec_avail {
+                    let lexical = run_lexical(candidate_limit)?;
+                    let lex_len = lexical.len() as u32;
+                    let hits = self.fuse(query, lexical, Vec::new(), top_k, options)?;
+                    (hits, lex_len, 0u32, false, SearchMode::Lexical)
+                } else if vector.is_empty() && options.vector_min_score.is_none() {
+                    let lexical = run_lexical(candidate_limit)?;
+                    let lex_len = lexical.len() as u32;
+                    let hits = self.fuse(query, lexical, Vec::new(), top_k, options)?;
+                    (hits, lex_len, 0u32, vec_avail, SearchMode::Lexical)
+                } else {
+                    let hits = self.fuse(query, Vec::new(), vector, top_k, options)?;
+                    (hits, 0u32, vec_len, vec_avail, SearchMode::Vector)
+                }
+            }
+        };
+
+        Ok(IndexSearchResult {
+            hits,
+            diagnostics: options.include_diagnostics.then(|| SearchDiagnostics {
+                effective_mode,
+                lexical_hits: lexical_count,
+                vector_hits: vector_count,
+                vector_available,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }),
+        })
     }
 
     fn slice(
@@ -925,6 +1373,12 @@ impl SearchEngine for SqliteIndex {
                 content_version: file.content_hash,
                 visibility: file.visibility,
                 score: None,
+                heading: None,
+                context_before: None,
+                context_after: None,
+                context_start_line: None,
+                context_end_line: None,
+                score_breakdown: None,
             },
             truncated,
             next_cursor,
@@ -933,6 +1387,8 @@ impl SearchEngine for SqliteIndex {
 }
 
 fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
+    // 使用内存临时区，避免在存量大型索引库上建索引或排序时受宿主机 %TEMP% 权限/杀软文件锁干扰导致 SQLITE_CANTOPEN。
+    conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS chunks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -944,7 +1400,9 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
             end_line INTEGER NOT NULL,
             title TEXT NOT NULL,
             text TEXT NOT NULL,
-            content_hash TEXT NOT NULL
+            content_hash TEXT NOT NULL,
+            heading TEXT NOT NULL DEFAULT '',
+            chunk_index INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);
@@ -971,7 +1429,34 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
 
         CREATE INDEX IF NOT EXISTS idx_parsed_documents_doc
             ON parsed_documents(doc_id);",
-    )
+    )?;
+
+    // 兼容存量 SQLite 数据库：按需无损补齐 heading / chunk_index 列及顺序索引。
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(chunks)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            existing_cols.insert(col?);
+        }
+    }
+    if !existing_cols.contains("heading") {
+        conn.execute(
+            "ALTER TABLE chunks ADD COLUMN heading TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("chunk_index") {
+        conn.execute(
+            "ALTER TABLE chunks ADD COLUMN chunk_index INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chunks_file_seq ON chunks(file_id, chunk_index, id)",
+        [],
+    )?;
+    Ok(())
 }
 
 fn delete_chunks(tx: &Transaction<'_>, file_id: &str) -> Result<(), rusqlite::Error> {
@@ -999,6 +1484,8 @@ fn row_to_chunk(row: &Row<'_>) -> Result<ChunkRow, rusqlite::Error> {
         workspace_id: row.get(7)?,
         content_hash: row.get(8)?,
         visibility: row.get(9)?,
+        file_id: row.get(10)?,
+        heading: row.get::<_, String>(11).unwrap_or_default(),
     })
 }
 
@@ -1640,6 +2127,89 @@ mod tests {
             )
             .unwrap();
         assert!(ooc_hits.is_empty(), "expected 0 out-of-corpus hits, got: {ooc_hits:?}");
+    }
+
+    #[test]
+    fn adjacent_chunks_deduplicate_overlap_and_per_doc_cap_works() {
+        let temp = TempDir::new("adjacent-rag-options");
+        let root = temp.path.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut doc_lines = vec!["# 检索手册".to_string()];
+        doc_lines.push("前导背景段落：介绍整体架构与数据面职责边界。".to_string());
+        for i in 1..=12 {
+            doc_lines.push(format!("背景说明第 {i} 行：用于填充第一段上下文内容。"));
+        }
+        doc_lines.push(String::new());
+        doc_lines.push("## 核心锚点章节".to_string());
+        doc_lines.push("关键信号词：QUASAR_ANCHOR_TOKEN 出现在这里用于精确命中。".to_string());
+        for i in 1..=10 {
+            doc_lines.push(format!("锚点详情第 {i} 行：阐述 QUASAR_ANCHOR_TOKEN 的具体实现细节。"));
+        }
+        doc_lines.push(String::new());
+        doc_lines.push("## 后续结论章节".to_string());
+        doc_lines.push("收尾结论段落：给出性能评估指标与部署建议。".to_string());
+        for i in 1..=10 {
+            doc_lines.push(format!("结论延伸第 {i} 行：补充总结与注意事项。"));
+        }
+        write(&root.join("manual.md"), &doc_lines.join("\n"));
+
+        let catalog = Arc::new(
+            SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap(),
+        );
+        let ws = WorkspaceRoot {
+            workspace_id: "ws_adj".to_string(),
+            root_path: root,
+            visibility: "ws:adj".to_string(),
+        };
+        catalog
+            .register_workspace(&ws, ProcessingDepth::DeepIndex)
+            .unwrap();
+
+        let index = SqliteIndex::new(Arc::clone(&catalog))
+            .unwrap()
+            .with_chunking_config(ChunkingConfig {
+                smart_chunk: true,
+                chunk_size_chars: 260,
+                chunk_overlap_chars: 60,
+                chunk_separator: String::new(),
+                max_lines_per_chunk: 40,
+            });
+        scan_and_index(&catalog, &index, &ws);
+
+        let detailed = index
+            .search_detailed(
+                &["ws:adj".to_string()],
+                None,
+                "QUASAR_ANCHOR_TOKEN",
+                SearchMode::Lexical,
+                5,
+                &SearchOptions {
+                    adjacent_chunks: 1,
+                    rrf_vector_weight: 1.5,
+                    vector_min_score: None,
+                    max_chunks_per_doc: 1,
+                    include_diagnostics: true,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(detailed.hits.len(), 1, "max_chunks_per_doc=1 应限制单文档最多 1 条");
+        let hit = &detailed.hits[0];
+        assert!(hit.text.contains("QUASAR_ANCHOR_TOKEN"));
+        let before = hit.context_before.as_deref().unwrap_or("");
+        let after = hit.context_after.as_deref().unwrap_or("");
+        assert!(!before.is_empty(), "adjacent_chunks=1 应附带前文相邻块");
+        assert!(!after.is_empty(), "adjacent_chunks=1 应附带后文相邻块");
+        // 严格去重：前文与锚点之间不能重复同一行。
+        let first_anchor_line = hit.text.lines().next().unwrap_or("");
+        assert!(!before.lines().any(|l| l == first_anchor_line));
+        assert!(hit.context_start_line.unwrap() < hit.locator.start_line.unwrap());
+        assert!(hit.context_end_line.unwrap() > hit.locator.end_line.unwrap());
+        assert!(hit.score_breakdown.is_some());
+        let diag = detailed.diagnostics.expect("应返回检索诊断元信息");
+        assert!(diag.lexical_hits >= 1);
+        assert_eq!(diag.effective_mode, SearchMode::Lexical);
     }
 }
 

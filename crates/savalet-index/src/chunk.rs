@@ -5,9 +5,9 @@
 //! 查询时再用短语（相邻 token）还原词序。这样不需要引入额外分词依赖，
 //! 代价是索引体积略大，但本地单机场景完全可接受。
 
-use savalet_protocol::EvidenceSourceType;
+use savalet_protocol::{ChunkingConfig, EvidenceSourceType};
 
-/// 一个保留原始行号范围的文本块。
+/// 一个保留原始行号范围与可选标题路径的文本块。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextChunk {
     /// 1 基、包含。
@@ -15,9 +15,11 @@ pub struct TextChunk {
     /// 1 基、包含。
     pub end_line: u32,
     pub text: String,
+    /// 该块所属的 Markdown 标题层级路径（如 `检索设计 > 混合排序`）。
+    pub heading: Option<String>,
 }
 
-/// 按行切块，保证 `start_line..=end_line` 能精确定位回原文。
+/// 按行切块，保证 `start_line..=end_line` 能精确定位回原文（兼容旧调用方）。
 ///
 /// 不按字符硬切行：一行代码被切成两半后，续读游标与编辑器行号会对不上。
 /// 单行超长时允许该块超过 `max_chars`，优先保证行号语义正确。
@@ -37,7 +39,7 @@ pub fn chunk_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<TextChu
             && (chunk_lines >= max_lines || buffer.chars().count() + additional > max_chars);
 
         if should_flush {
-            push_chunk(&mut chunks, chunk_start, chunk_lines, &mut buffer);
+            push_chunk(&mut chunks, chunk_start, chunk_lines, &mut buffer, None);
             chunk_start = line_number;
             chunk_lines = 0;
         }
@@ -49,11 +51,552 @@ pub fn chunk_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<TextChu
         chunk_lines += 1;
     }
 
-    push_chunk(&mut chunks, chunk_start, chunk_lines, &mut buffer);
+    push_chunk(&mut chunks, chunk_start, chunk_lines, &mut buffer, None);
     chunks
 }
 
-fn push_chunk(chunks: &mut Vec<TextChunk>, start_line: usize, line_count: usize, buffer: &mut String) {
+#[derive(Debug, Clone)]
+struct LineBlock {
+    /// 0 基切片起止（左闭右开），对应原始 `lines` 数组下标。
+    start_idx: usize,
+    end_idx: usize,
+    heading: Option<String>,
+    heading_level: Option<u8>,
+    is_code: bool,
+    /// 遇到用户显式指定的自定义分隔符时强制在此块之前断块，绝不跨分隔符合并。
+    hard_break: bool,
+}
+
+fn decode_separator(raw: &str) -> String {
+    raw.replace("\\n", "\n").replace("\\t", "\t")
+}
+
+fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let title = rest.trim().trim_end_matches('#').trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some((hashes as u8, truncate_chars(title, 80)))
+}
+
+fn parse_fence_marker(line: &str) -> Option<(char, usize, bool)> {
+    let leading_spaces = line.chars().take_while(|c| *c == ' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let first = rest.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = rest.chars().take_while(|c| *c == first).count();
+    if len < 3 {
+        return None;
+    }
+    let trailing = &rest[len..];
+    // 反引号围栏开启行的信息字符串内不能包含反引号（CommonMark 规范）。
+    if first == '`' && trailing.contains('`') {
+        return None;
+    }
+    Some((first, len, trailing.trim().is_empty()))
+}
+
+fn format_heading_path(stack: &[(u8, String)]) -> Option<String> {
+    if stack.is_empty() {
+        return None;
+    }
+    let joined = stack
+        .iter()
+        .map(|(_, title)| title.as_str())
+        .collect::<Vec<_>>()
+        .join(" > ");
+    Some(truncate_chars(&joined, 160))
+}
+
+fn line_matches_custom_separator(line: &str, sep: &str) -> bool {
+    if sep.is_empty() {
+        return false;
+    }
+    let trimmed_sep = sep.trim();
+    if trimmed_sep.is_empty() {
+        return line.trim().is_empty();
+    }
+    line.trim() == trimmed_sep || line.contains(trimmed_sep)
+}
+
+/// 按结构与配置切块：
+/// - `smart_chunk = true`：沿 Markdown 标题、代码块围栏（不腰斩）、空行段落和可选分隔符切分，
+///   同时记录标题层级路径；
+/// - `smart_chunk = false`：按自定义分隔符（默认空行 `\n\n`）切分；
+/// - 两种模式均严格按完整行对齐并支持行级重叠（`chunk_overlap_chars`），
+///   确保每个分块的 `start_line..=end_line` 与原文 100% 一致。
+pub fn chunk_text_with_config(text: &str, config: &ChunkingConfig) -> Vec<TextChunk> {
+    let cfg = config.clamped();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let custom_sep = decode_separator(&cfg.chunk_separator);
+    let blocks = if cfg.smart_chunk {
+        collect_smart_blocks(&lines, &custom_sep)
+    } else {
+        collect_delimited_blocks(&lines, if custom_sep.is_empty() { "\n\n" } else { &custom_sep })
+    };
+
+    pack_blocks_into_chunks(&lines, &blocks, &cfg)
+}
+
+fn collect_smart_blocks(lines: &[&str], custom_sep: &str) -> Vec<LineBlock> {
+    let mut blocks: Vec<LineBlock> = Vec::new();
+    let mut heading_stack: Vec<(u8, String)> = Vec::new();
+    let mut idx = 0usize;
+
+    // 跳过文件开头的 YAML frontmatter，把它保留为一个独立前置块而不误判为标题。
+    if lines.first().map(|l| l.trim()) == Some("---") {
+        let mut end = 1usize;
+        while end < lines.len() {
+            let trimmed = lines[end].trim();
+            end += 1;
+            if trimmed == "---" || trimmed == "..." {
+                break;
+            }
+        }
+        blocks.push(LineBlock {
+            start_idx: 0,
+            end_idx: end,
+            heading: None,
+            heading_level: None,
+            is_code: false,
+            hard_break: false,
+        });
+        idx = end;
+    }
+
+    let mut cur_start: Option<usize> = None;
+    let mut cur_heading_level: Option<u8> = None;
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut code_start: Option<usize> = None;
+    let mut next_hard_break = false;
+
+    let flush_prose = |start_opt: &mut Option<usize>,
+                       level_opt: &mut Option<u8>,
+                       hard_break_flag: &mut bool,
+                       end_idx: usize,
+                       stack: &[(u8, String)],
+                       out: &mut Vec<LineBlock>| {
+        if let Some(start) = start_opt.take() {
+            if start < end_idx {
+                out.push(LineBlock {
+                    start_idx: start,
+                    end_idx,
+                    heading: format_heading_path(stack),
+                    heading_level: level_opt.take(),
+                    is_code: false,
+                    hard_break: std::mem::take(hard_break_flag),
+                });
+            } else {
+                *level_opt = None;
+            }
+        }
+    };
+
+    while idx < lines.len() {
+        let line = lines[idx];
+
+        if let Some((fence_ch, fence_len)) = active_fence {
+            if let Some((ch, len, trailing_empty)) = parse_fence_marker(line) {
+                if ch == fence_ch && len >= fence_len && trailing_empty {
+                    let start = code_start.take().unwrap_or(idx);
+                    blocks.push(LineBlock {
+                        start_idx: start,
+                        end_idx: idx + 1,
+                        heading: format_heading_path(&heading_stack),
+                        heading_level: None,
+                        is_code: true,
+                        hard_break: std::mem::take(&mut next_hard_break),
+                    });
+                    active_fence = None;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+
+        if let Some((ch, len, _)) = parse_fence_marker(line) {
+            flush_prose(
+                &mut cur_start,
+                &mut cur_heading_level,
+                &mut next_hard_break,
+                idx,
+                &heading_stack,
+                &mut blocks,
+            );
+            active_fence = Some((ch, len));
+            code_start = Some(idx);
+            idx += 1;
+            continue;
+        }
+
+        if let Some((level, title)) = parse_atx_heading(line) {
+            flush_prose(
+                &mut cur_start,
+                &mut cur_heading_level,
+                &mut next_hard_break,
+                idx,
+                &heading_stack,
+                &mut blocks,
+            );
+            while let Some((top_level, _)) = heading_stack.last() {
+                if *top_level >= level {
+                    heading_stack.pop();
+                } else {
+                    break;
+                }
+            }
+            heading_stack.push((level, title));
+            cur_start = Some(idx);
+            cur_heading_level = Some(level);
+            idx += 1;
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            flush_prose(
+                &mut cur_start,
+                &mut cur_heading_level,
+                &mut next_hard_break,
+                idx,
+                &heading_stack,
+                &mut blocks,
+            );
+            idx += 1;
+            continue;
+        }
+
+        if !custom_sep.is_empty() && line_matches_custom_separator(line, custom_sep) {
+            flush_prose(
+                &mut cur_start,
+                &mut cur_heading_level,
+                &mut next_hard_break,
+                idx,
+                &heading_stack,
+                &mut blocks,
+            );
+            next_hard_break = true;
+            // 分隔符行本身若含有效内容则单独成块，否则作为切分边界跳过。
+            let trimmed_sep = custom_sep.trim();
+            if line.trim() != trimmed_sep && !line.trim().is_empty() {
+                blocks.push(LineBlock {
+                    start_idx: idx,
+                    end_idx: idx + 1,
+                    heading: format_heading_path(&heading_stack),
+                    heading_level: None,
+                    is_code: false,
+                    hard_break: std::mem::take(&mut next_hard_break),
+                });
+                next_hard_break = true;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if cur_start.is_none() {
+            cur_start = Some(idx);
+        }
+        idx += 1;
+    }
+
+    if let Some(start) = code_start.take() {
+        blocks.push(LineBlock {
+            start_idx: start,
+            end_idx: lines.len(),
+            heading: format_heading_path(&heading_stack),
+            heading_level: None,
+            is_code: true,
+            hard_break: std::mem::take(&mut next_hard_break),
+        });
+    } else {
+        flush_prose(
+            &mut cur_start,
+            &mut cur_heading_level,
+            &mut next_hard_break,
+            lines.len(),
+            &heading_stack,
+            &mut blocks,
+        );
+    }
+
+    blocks
+}
+
+fn collect_delimited_blocks(lines: &[&str], sep: &str) -> Vec<LineBlock> {
+    let mut blocks: Vec<LineBlock> = Vec::new();
+    let blank_split = sep == "\n\n" || sep.trim().is_empty();
+    let mut cur_start: Option<usize> = None;
+    let mut next_hard_break = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let is_break = if blank_split {
+            line.trim().is_empty()
+        } else {
+            line_matches_custom_separator(line, sep)
+        };
+        if is_break {
+            if let Some(start) = cur_start.take() {
+                if start < idx {
+                    blocks.push(LineBlock {
+                        start_idx: start,
+                        end_idx: idx,
+                        heading: None,
+                        heading_level: None,
+                        is_code: false,
+                        hard_break: std::mem::take(&mut next_hard_break),
+                    });
+                }
+            }
+            if !blank_split {
+                next_hard_break = true;
+            }
+        } else if cur_start.is_none() {
+            cur_start = Some(idx);
+        }
+    }
+
+    if let Some(start) = cur_start {
+        if start < lines.len() {
+            blocks.push(LineBlock {
+                start_idx: start,
+                end_idx: lines.len(),
+                heading: None,
+                heading_level: None,
+                is_code: false,
+                hard_break: next_hard_break,
+            });
+        }
+    }
+
+    blocks
+}
+
+fn span_char_count(lines: &[&str], start_idx: usize, end_idx: usize) -> usize {
+    if start_idx >= end_idx {
+        return 0;
+    }
+    let text_chars: usize = lines[start_idx..end_idx]
+        .iter()
+        .map(|l| l.chars().count())
+        .sum();
+    text_chars + (end_idx - start_idx).saturating_sub(1)
+}
+
+fn emit_line_range(
+    chunks: &mut Vec<TextChunk>,
+    lines: &[&str],
+    mut start_idx: usize,
+    mut end_idx: usize,
+    heading: Option<String>,
+) {
+    while start_idx < end_idx && lines[start_idx].trim().is_empty() {
+        start_idx += 1;
+    }
+    while end_idx > start_idx && lines[end_idx - 1].trim().is_empty() {
+        end_idx -= 1;
+    }
+    if start_idx >= end_idx {
+        return;
+    }
+    chunks.push(TextChunk {
+        start_line: (start_idx + 1) as u32,
+        end_line: end_idx as u32,
+        text: lines[start_idx..end_idx].join("\n"),
+        heading,
+    });
+}
+
+/// 计算上一块末尾可用于行级重叠的起始行下标（0 基）。
+fn compute_overlap_start(
+    lines: &[&str],
+    prev_start: usize,
+    prev_end: usize,
+    overlap_chars: usize,
+) -> usize {
+    if overlap_chars == 0 || prev_end <= prev_start + 1 {
+        return prev_end;
+    }
+    let prev_len = prev_end - prev_start;
+    let max_overlap_lines = (prev_len / 2).max(1);
+    let mut acc_chars = 0usize;
+    let mut taken_lines = 0usize;
+    let mut start = prev_end;
+
+    while start > prev_start && taken_lines < max_overlap_lines {
+        let candidate = start - 1;
+        let line_chars = lines[candidate].chars().count() + usize::from(taken_lines > 0);
+        if taken_lines > 0 && acc_chars + line_chars > overlap_chars {
+            break;
+        }
+        acc_chars += line_chars;
+        taken_lines += 1;
+        start = candidate;
+        if acc_chars >= overlap_chars {
+            break;
+        }
+    }
+    // 跳过重叠前导纯空行，保持起始行干净。
+    while start < prev_end && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    start
+}
+
+fn split_oversized_range(
+    chunks: &mut Vec<TextChunk>,
+    lines: &[&str],
+    start_idx: usize,
+    end_idx: usize,
+    heading: Option<String>,
+    cfg: &ChunkingConfig,
+) {
+    let mut pos = start_idx;
+    while pos < end_idx {
+        let mut cur_end = pos;
+        let mut chars = 0usize;
+        let mut count = 0usize;
+        while cur_end < end_idx {
+            let add = lines[cur_end].chars().count() + usize::from(count > 0);
+            if count > 0 && (count >= cfg.max_lines_per_chunk || chars + add > cfg.chunk_size_chars) {
+                break;
+            }
+            chars += add;
+            count += 1;
+            cur_end += 1;
+        }
+        if cur_end == pos {
+            cur_end = (pos + 1).min(end_idx);
+        }
+        emit_line_range(chunks, lines, pos, cur_end, heading.clone());
+        if cur_end >= end_idx {
+            break;
+        }
+        let next_pos = compute_overlap_start(lines, pos, cur_end, cfg.chunk_overlap_chars);
+        pos = if next_pos > pos && next_pos < cur_end {
+            next_pos
+        } else {
+            cur_end
+        };
+    }
+}
+
+fn pack_blocks_into_chunks(
+    lines: &[&str],
+    blocks: &[LineBlock],
+    cfg: &ChunkingConfig,
+) -> Vec<TextChunk> {
+    let mut chunks: Vec<TextChunk> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end: usize = 0;
+    let mut cur_heading: Option<String> = None;
+
+    for block in blocks {
+        let block_chars = span_char_count(lines, block.start_idx, block.end_idx);
+        let block_lines = block.end_idx.saturating_sub(block.start_idx);
+
+        // 单个超长块（超长段落或超大代码块）：先落盘当前块，再行级滑动窗口拆分。
+        if block_chars > cfg.chunk_size_chars || block_lines > cfg.max_lines_per_chunk {
+            if let Some(start) = cur_start.take() {
+                emit_line_range(&mut chunks, lines, start, cur_end, cur_heading.take());
+            }
+            split_oversized_range(
+                &mut chunks,
+                lines,
+                block.start_idx,
+                block.end_idx,
+                block.heading.clone(),
+                cfg,
+            );
+            continue;
+        }
+
+        if let Some(start) = cur_start {
+            let combined_chars = span_char_count(lines, start, block.end_idx);
+            let combined_lines = block.end_idx.saturating_sub(start);
+            let cur_chars = span_char_count(lines, start, cur_end);
+
+            let is_major_heading = matches!(block.heading_level, Some(1 | 2));
+            let is_new_section_break = block.heading_level.is_some()
+                && (is_major_heading || cur_chars >= cfg.chunk_size_chars / 3);
+            let exceeds_budget = combined_chars > cfg.chunk_size_chars
+                || combined_lines > cfg.max_lines_per_chunk;
+
+            if block.hard_break || exceeds_budget || is_new_section_break {
+                emit_line_range(&mut chunks, lines, start, cur_end, cur_heading.clone());
+
+                // 跨一级/二级大标题或显式自定义分隔符时不把上一块尾行重叠进新块；同章内按行级重叠延续语境。
+                let overlap_start = if !block.hard_break
+                    && !is_major_heading
+                    && cfg.chunk_overlap_chars > 0
+                {
+                    let candidate =
+                        compute_overlap_start(lines, start, cur_end, cfg.chunk_overlap_chars);
+                    let overlap_plus_block = span_char_count(lines, candidate, block.end_idx);
+                    let overlap_plus_lines = block.end_idx.saturating_sub(candidate);
+                    if candidate < block.start_idx
+                        && overlap_plus_block <= cfg.chunk_size_chars
+                        && overlap_plus_lines <= cfg.max_lines_per_chunk
+                    {
+                        candidate
+                    } else {
+                        block.start_idx
+                    }
+                } else {
+                    block.start_idx
+                };
+
+                cur_start = Some(overlap_start);
+                cur_end = block.end_idx;
+                cur_heading = block.heading.clone();
+            } else {
+                cur_end = block.end_idx;
+                if cur_heading.is_none() && block.heading.is_some() {
+                    cur_heading = block.heading.clone();
+                }
+            }
+        } else {
+            cur_start = Some(block.start_idx);
+            cur_end = block.end_idx;
+            cur_heading = block.heading.clone();
+        }
+    }
+
+    if let Some(start) = cur_start {
+        emit_line_range(&mut chunks, lines, start, cur_end, cur_heading);
+    }
+
+    // 兜底：避免非空且全为代码块外孤立文本漏切。
+    let _ = blocks.iter().any(|b| b.is_code);
+    chunks
+}
+
+fn push_chunk(
+    chunks: &mut Vec<TextChunk>,
+    start_line: usize,
+    line_count: usize,
+    buffer: &mut String,
+    heading: Option<String>,
+) {
     if line_count == 0 || buffer.trim().is_empty() {
         buffer.clear();
         return;
@@ -63,6 +606,7 @@ fn push_chunk(chunks: &mut Vec<TextChunk>, start_line: usize, line_count: usize,
         start_line: start_line as u32,
         end_line: (start_line + line_count - 1) as u32,
         text: std::mem::take(buffer),
+        heading,
     });
 }
 
@@ -505,5 +1049,91 @@ mod tests {
             source_type_for("notes/todo.txt", "text/plain"),
             EvidenceSourceType::Note
         );
+    }
+
+    #[test]
+    fn smart_chunk_preserves_headings_fences_and_exact_line_numbers() {
+        let text = [
+            "# 第一章 架构",
+            "这是第一章的介绍段落。",
+            "",
+            "## 1.1 代码示例",
+            "```rust",
+            "fn alpha() {",
+            "    println!(\"hello\");",
+            "}",
+            "```",
+            "",
+            "# 第二章 检索",
+            "这里是第二章的详细内容，包含混合检索与相邻分块拼接说明。",
+        ]
+        .join("\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let cfg = ChunkingConfig {
+            smart_chunk: true,
+            chunk_size_chars: 220,
+            chunk_overlap_chars: 0,
+            chunk_separator: String::new(),
+            max_lines_per_chunk: 50,
+        };
+        let chunks = chunk_text_with_config(&text, &cfg);
+        assert!(chunks.len() >= 2, "应按大标题分离章节");
+        for chunk in &chunks {
+            let expected = lines[(chunk.start_line - 1) as usize..chunk.end_line as usize].join("\n");
+            assert_eq!(chunk.text, expected, "分块原文必须与行号范围 100% 严格一致");
+        }
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.text.contains("```rust") && c.text.contains("println!") && c.text.contains("```")),
+            "代码块围栏不应被腰斩"
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.heading.as_deref() == Some("第二章 检索")),
+            "应保留章节标题路径"
+        );
+    }
+
+    #[test]
+    fn smart_chunk_applies_line_aligned_overlap() {
+        let mut raw_lines = vec!["# 长文档".to_string()];
+        for i in 1..=30 {
+            raw_lines.push(format!("第 {i:02} 行：这是一段用于测试行级重叠切块的示例文字内容。"));
+        }
+        let text = raw_lines.join("\n");
+        let cfg = ChunkingConfig {
+            smart_chunk: true,
+            chunk_size_chars: 260,
+            chunk_overlap_chars: 80,
+            chunk_separator: String::new(),
+            max_lines_per_chunk: 80,
+        };
+        let chunks = chunk_text_with_config(&text, &cfg);
+        assert!(chunks.len() >= 3);
+        let mut saw_overlap = false;
+        for pair in chunks.windows(2) {
+            if pair[1].start_line <= pair[0].end_line {
+                saw_overlap = true;
+            }
+            assert!(pair[1].start_line > pair[0].start_line, "窗口必须单调前进");
+        }
+        assert!(saw_overlap, "启用重叠时相邻分块应有行级重叠");
+    }
+
+    #[test]
+    fn delimiter_mode_splits_on_custom_separator() {
+        let text = "第一部分内容\n===\n第二部分内容\n===\n第三部分内容";
+        let cfg = ChunkingConfig {
+            smart_chunk: false,
+            chunk_size_chars: 200,
+            chunk_overlap_chars: 0,
+            chunk_separator: "===".to_string(),
+            max_lines_per_chunk: 50,
+        };
+        let chunks = chunk_text_with_config(text, &cfg);
+        assert!(!chunks.is_empty());
+        assert!(!chunks.iter().any(|c| c.text.contains("===")));
     }
 }

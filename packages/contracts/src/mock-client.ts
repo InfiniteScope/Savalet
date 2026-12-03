@@ -7,6 +7,8 @@ import type {
   Evidence,
   FileRecord,
   HealthResult,
+  IndexConfigureParams,
+  IndexConfigureResult,
   IndexSearchParams,
   IndexSearchResult,
   IndexSliceParams,
@@ -79,16 +81,57 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
     },
 
     async searchIndex(params: IndexSearchParams): Promise<IndexSearchResult> {
+      const started = Date.now();
       const q = params.query.toLowerCase();
-      const hits = evidences
-        .filter(
-          (ev) =>
-            params.visible_scopes.includes(ev.visibility) &&
-            (!params.workspace_id || ev.locator.workspace_id === params.workspace_id) &&
-            (ev.title.toLowerCase().includes(q) || ev.text.toLowerCase().includes(q)),
-        )
-        .slice(0, params.top_k);
-      return { hits };
+      const perDocCap =
+        typeof params.max_chunks_per_doc === "number" && params.max_chunks_per_doc > 0
+          ? Math.floor(params.max_chunks_per_doc)
+          : 0;
+      const docCounts = new Map<string, number>();
+      const matched: Evidence[] = [];
+      for (const ev of evidences) {
+        if (
+          !params.visible_scopes.includes(ev.visibility) ||
+          (params.workspace_id && ev.locator.workspace_id !== params.workspace_id)
+        ) {
+          continue;
+        }
+        if (!(ev.title.toLowerCase().includes(q) || ev.text.toLowerCase().includes(q))) {
+          continue;
+        }
+        if (perDocCap > 0) {
+          const count = docCounts.get(ev.doc_id) ?? 0;
+          if (count >= perDocCap) continue;
+          docCounts.set(ev.doc_id, count + 1);
+        }
+        matched.push({
+          ...ev,
+          ...(params.include_diagnostics && !ev.score_breakdown
+            ? {
+                score_breakdown: {
+                  fused_score: typeof ev.score === "number" ? ev.score : 0.5,
+                  lexical_rank: matched.length + 1,
+                  quality_weight: 1.0,
+                },
+              }
+            : {}),
+        });
+        if (matched.length >= params.top_k) break;
+      }
+      return {
+        hits: matched,
+        ...(params.include_diagnostics
+          ? {
+              diagnostics: {
+                effective_mode: params.mode,
+                lexical_hits: matched.length,
+                vector_hits: 0,
+                vector_available: false,
+                elapsed_ms: Math.max(0, Date.now() - started),
+              },
+            }
+          : {}),
+      };
     },
 
     async sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult> {
@@ -130,6 +173,15 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
       return {
         workspace_id: params.workspace_id,
         removed_files: 0,
+      };
+    },
+
+    async configureIndex(params: IndexConfigureParams): Promise<IndexConfigureResult> {
+      return {
+        ok: true,
+        applied_workspaces: Array.isArray(params.workspace_overrides)
+          ? params.workspace_overrides.length
+          : 0,
       };
     },
   };

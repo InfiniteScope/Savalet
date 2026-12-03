@@ -158,6 +158,14 @@ export interface EvidenceLocator {
   url?: string | null;
 }
 
+export interface ScoreBreakdown {
+  fused_score: number;
+  lexical_rank?: number;
+  vector_score?: number;
+  rerank_score?: number;
+  quality_weight?: number;
+}
+
 export interface Evidence {
   evidence_id: string;
   doc_id: string;
@@ -169,6 +177,12 @@ export interface Evidence {
   content_version: string;
   visibility: string;
   score?: number | null;
+  heading?: string;
+  context_before?: string;
+  context_after?: string;
+  context_start_line?: number;
+  context_end_line?: number;
+  score_breakdown?: ScoreBreakdown;
 }
 
 export interface CorpusTheme {
@@ -403,16 +417,54 @@ export interface ChangesRecentResult {
   pending_count: number;
 }
 
+export interface ChunkingConfig {
+  smart_chunk: boolean;
+  chunk_size_chars: number;
+  chunk_overlap_chars: number;
+  chunk_separator: string;
+  max_lines_per_chunk?: number;
+}
+
+export interface SearchDiagnostics {
+  effective_mode: SearchMode;
+  lexical_hits: number;
+  vector_hits: number;
+  vector_available: boolean;
+  elapsed_ms: number;
+}
+
 export interface IndexSearchParams {
   visible_scopes: string[];
   workspace_id?: string;
   query: string;
   mode: SearchMode;
   top_k: number;
+  adjacent_chunks?: number;
+  rrf_vector_weight?: number;
+  vector_min_score?: number;
+  max_chunks_per_doc?: number;
+  include_diagnostics?: boolean;
 }
 
 export interface IndexSearchResult {
   hits: Evidence[];
+  diagnostics?: SearchDiagnostics;
+}
+
+export interface WorkspaceIndexOverride {
+  workspace_id: string;
+  embed_enabled?: boolean | null;
+  chunking?: ChunkingConfig | null;
+}
+
+export interface IndexConfigureParams {
+  chunking?: ChunkingConfig;
+  workspace_overrides?: WorkspaceIndexOverride[];
+}
+
+export interface IndexConfigureResult {
+  ok: boolean;
+  applied_workspaces: number;
 }
 
 export interface IndexSliceParams {
@@ -469,6 +521,7 @@ export interface SavaletdClient {
   scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult>;
   registerWorkspace?(params: WorkspaceRegisterParams): Promise<WorkspaceRegisterResult>;
   unregisterWorkspace?(params: WorkspaceUnregisterParams): Promise<WorkspaceUnregisterResult>;
+  configureIndex?(params: IndexConfigureParams): Promise<IndexConfigureResult>;
   listCatalog(params: CatalogListParams): Promise<CatalogListResult>;
   recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;
   searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;
@@ -539,6 +592,25 @@ export interface PartitionRoot {
   added_at: string;
 }
 
+/** 分区级 RAG 独立覆盖配置（未设置的字段自动继承全局设置）。 */
+export interface PartitionRagOverrides {
+  /** 是否参与未限定分区时的默认全局检索（默认 true；false 表示仅手动选中该分区时查）。 */
+  include_in_default_search?: boolean;
+  /** 分区级向量化开关：`false` 仅建 FTS5 词法索引，`true` 强制开启，未设置跟随工作区默认。 */
+  embed_enabled?: boolean;
+  top_k?: number;
+  adjacent_chunks?: number;
+  search_mode?: SearchMode;
+  rrf_vector_weight?: number;
+  vector_min_score?: number;
+  max_chunks_per_doc?: number;
+  rerank_enabled?: boolean;
+  smart_chunk?: boolean;
+  chunk_size_chars?: number;
+  chunk_overlap_chars?: number;
+  chunk_separator?: string;
+}
+
 export interface KnowledgePartition {
   id: string;
   name: string;
@@ -548,6 +620,7 @@ export interface KnowledgePartition {
   group_id: string | null;
   protected?: boolean;
   roots: PartitionRoot[];
+  rag_overrides?: PartitionRagOverrides;
   created_at: string;
   updated_at: string;
 }

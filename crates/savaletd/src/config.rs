@@ -7,7 +7,7 @@
 //! 这与 `config/savalet.example.yaml` 里 `./eval/datasets/...` 的写法一致
 //! （示例配置放在 `config/`，但路径是相对仓库根目录）。
 
-use savalet_protocol::ProcessingDepth;
+use savalet_protocol::{ChunkingConfig, ProcessingDepth};
 use savalet_security::{SecurityPolicy, WorkspaceRoot};
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -47,6 +47,7 @@ pub struct RuntimeConfig {
     pub watcher_enabled: bool,
     pub debounce_ms: u64,
     pub reconcile_interval_secs: u64,
+    pub chunking: ChunkingConfig,
 }
 
 /// 一个受控工作区的运行时设置。
@@ -73,6 +74,14 @@ struct FileConfig {
     document_parser: DocumentParserFileConfig,
     #[serde(default)]
     watcher: WatcherFileConfig,
+    #[serde(default)]
+    rag: RagFileConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RagFileConfig {
+    #[serde(default)]
+    chunking: ChunkingConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -339,6 +348,7 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
         watcher_enabled: config.watcher.enabled,
         debounce_ms: config.watcher.debounce_ms.max(50),
         reconcile_interval_secs: config.watcher.reconcile_interval_secs,
+        chunking: config.rag.chunking.clamped(),
     })
 }
 

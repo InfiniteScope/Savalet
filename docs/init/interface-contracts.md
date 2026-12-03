@@ -119,6 +119,7 @@ doc_id: d_8f3a12
 source_type: article             # article | code | note | profile | web
 source_id: post_tarjan
 title: Tarjan 算法相关文章
+heading: "# 算法笔记 > ## Tarjan 缩点"  # 可选，智能结构分段捕获的 Markdown 标题路径
 locator:
   workspace_id: ws_blog_public
   path: content/blog/tarjan.md
@@ -126,9 +127,19 @@ locator:
   end_line: 68
   url: https://infinitescope.site/blog/tarjan   # 公开文章映射 URL（可选）
 text: 支持回答所需的原文片段
+context_before: 相邻前文（已按行号去重，可选）
+context_after: 相邻后文（已按行号去重，可选）
+context_start_line: 25           # 拼接相邻上下文后的实际起始行（可选）
+context_end_line: 84             # 拼接相邻上下文后的实际结束行（可选）
 content_version: blake3:9a4f...
 visibility: blog-public
 score: 0.89
+score_breakdown:                 # 诊断/召回测试透出的各通道得分明细（可选）
+  fused_score: 0.032
+  lexical_rank: 1
+  vector_score: 0.846
+  rerank_score: 0.941
+  quality_weight: 1.0
 ```
 
 约束规则：
@@ -315,7 +326,8 @@ hooks:
 | `workspace.scan` | `{ workspace_id, mode: "incremental" \| "full" }` | `{ scanned_files, changes_count, dirty_dirs[] }` |
 | `catalog.list` | `{ visible_scopes, workspace_id?, filters?: { processing_depth?, index_state?, path_prefix? }, limit, offset }` | `{ files: FileRecord[], total }` |
 | `changes.recent` | `{ visible_scopes, workspace_id?, since?, limit }` | `{ changes: ChangeRecord[], pending_count }` |
-| `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k }` | `{ hits: Evidence[] }` |
+| `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
+| `index.configure` | `{ chunking?: ChunkingConfig, workspace_overrides?: Record<workspace_id, WorkspaceIndexOverride> }` | `{ applied: true, chunking: ChunkingConfig, workspace_override_count }` |
 | `index.slice` | `{ visible_scopes, doc_id, start_line, end_line }` | `{ evidence: Evidence, truncated, next_cursor? }` |
 | `security.check_path` | `{ visible_scopes, workspace_id, rel_path, op: "read" \| "write_note" }` | `{ allowed, resolved_rel_path?, reason_code }` |
 

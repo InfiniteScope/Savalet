@@ -6,16 +6,16 @@ use savalet_catalog::{
     DEFAULT_MAX_INDEXABLE_BYTES,
 };
 use savalet_index::{
-    DocumentParser, EmbeddingProvider, IndexError, SearchEngine, SqliteIndex,
+    DocumentParser, EmbeddingProvider, IndexError, SearchEngine, SearchOptions, SqliteIndex,
     DEFAULT_MAX_SLICE_LINES,
 };
 use savalet_protocol::{
     CatalogListParams, CatalogListResult, ChangesRecentParams, ChangesRecentResult, FileRecord,
-    HealthParams, HealthResult, IndexSearchParams, IndexSearchResult, IndexSliceParams,
-    IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation, PolicyReasonCode,
-    ScanMode, SecurityCheckPathParams, SecurityCheckPathResult, WorkspaceRegisterParams,
-    WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult, WorkspaceUnregisterParams,
-    WorkspaceUnregisterResult, IPC_PROTOCOL_VERSION,
+    HealthParams, HealthResult, IndexConfigureParams, IndexConfigureResult, IndexSearchParams,
+    IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation,
+    PolicyReasonCode, ScanMode, SecurityCheckPathParams, SecurityCheckPathResult,
+    WorkspaceRegisterParams, WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult,
+    WorkspaceUnregisterParams, WorkspaceUnregisterResult, IPC_PROTOCOL_VERSION,
 };
 use savalet_security::{check_path, SecurityPolicy, WorkspaceRoot};
 use serde::de::DeserializeOwned;
@@ -170,6 +170,7 @@ impl Daemon {
                 DEFAULT_MAX_SLICE_LINES,
             )?
             .with_local_embedding(is_local_embedding_base_url(&config.embedding_base_url))
+            .with_chunking_config(config.chunking.clone())
             .with_disabled_embed_workspaces(disabled_embed_workspaces),
         );
 
@@ -459,14 +460,30 @@ impl Daemon {
             }
             "index.search" => {
                 let params: IndexSearchParams = parse_params(params)?;
-                let hits = self.index.search(
+                let options = SearchOptions {
+                    adjacent_chunks: params.adjacent_chunks.unwrap_or(0).min(3),
+                    rrf_vector_weight: params.rrf_vector_weight.unwrap_or(1.0),
+                    vector_min_score: params.vector_min_score,
+                    max_chunks_per_doc: params.max_chunks_per_doc.unwrap_or(0),
+                    include_diagnostics: params.include_diagnostics.unwrap_or(false),
+                };
+                let result = self.index.search_detailed(
                     &params.visible_scopes,
                     params.workspace_id.as_deref(),
                     &params.query,
                     params.mode,
                     params.top_k,
+                    &options,
                 )?;
-                to_value(IndexSearchResult { hits })
+                to_value(result)
+            }
+            "index.configure" => {
+                let params: IndexConfigureParams = parse_params(params)?;
+                let applied_workspaces = self.index.configure(&params);
+                to_value(IndexConfigureResult {
+                    ok: true,
+                    applied_workspaces,
+                })
             }
             "index.slice" => {
                 let params: IndexSliceParams = parse_params(params)?;

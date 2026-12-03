@@ -15,26 +15,27 @@ mod parser;
 mod store;
 
 pub use chunk::{
-    build_fts_query, chunk_text, extract_title, source_type_for, tokenize_for_fts, TextChunk,
+    build_fts_query, chunk_text, chunk_text_with_config, extract_title, source_type_for,
+    tokenize_for_fts, TextChunk,
 };
 pub use embedding::{
     cosine_similarity, EmbeddingProvider, HashingEmbedding, LoopbackHttpEmbedding,
 };
 pub use parser::{DocumentParser, LoopbackHttpDocumentParser, ParsedContent};
-pub use store::SqliteIndex;
+pub use store::{SearchOptions, SqliteIndex};
 
 use savalet_catalog::CatalogError;
-use savalet_protocol::{Evidence, IndexSliceResult, PolicyReasonCode, SearchMode};
+use savalet_protocol::{Evidence, IndexSearchResult, IndexSliceResult, PolicyReasonCode, SearchMode};
 use thiserror::Error;
 
 /// 默认单次切片最多返回的行数，防止一次把整篇长文塞进模型。
 pub const DEFAULT_MAX_SLICE_LINES: u32 = 200;
 
 /// 默认分块字符上限。
-pub const DEFAULT_CHUNK_CHARS: usize = 1600;
+pub const DEFAULT_CHUNK_CHARS: usize = 1200;
 
 /// 默认分块行数上限。
-pub const DEFAULT_CHUNK_LINES: usize = 80;
+pub const DEFAULT_CHUNK_LINES: usize = 120;
 
 /// RRF（Reciprocal Rank Fusion）常数，取常见值 60。
 pub const RRF_K: f32 = 60.0;
@@ -74,6 +75,22 @@ pub trait SearchEngine: Send + Sync {
         mode: SearchMode,
         top_k: u32,
     ) -> Result<Vec<Evidence>, IndexError>;
+
+    fn search_detailed(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        query: &str,
+        mode: SearchMode,
+        top_k: u32,
+        _options: &SearchOptions,
+    ) -> Result<IndexSearchResult, IndexError> {
+        let hits = self.search(visible_scopes, workspace_id, query, mode, top_k)?;
+        Ok(IndexSearchResult {
+            hits,
+            diagnostics: None,
+        })
+    }
 
     fn slice(
         &self,

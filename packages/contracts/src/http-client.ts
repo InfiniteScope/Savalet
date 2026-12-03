@@ -6,6 +6,8 @@ import type {
   ChangesRecentParams,
   ChangesRecentResult,
   HealthResult,
+  IndexConfigureParams,
+  IndexConfigureResult,
   IndexSearchParams,
   IndexSearchResult,
   IndexSliceParams,
@@ -411,7 +413,10 @@ export function createHttpSavaletdClient(
     async searchIndex(params: IndexSearchParams): Promise<IndexSearchResult> {
       const result = await request<IndexSearchResult>("index.search", params);
       const hits = Array.isArray(result.hits) ? result.hits : [];
-      return { hits: filterByVisibleScopes(hits, normalizeVisibleScopes(params.visible_scopes)) };
+      return {
+        hits: filterByVisibleScopes(hits, normalizeVisibleScopes(params.visible_scopes)),
+        ...(result.diagnostics ? { diagnostics: result.diagnostics } : {}),
+      };
     },
 
     async sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult> {
@@ -448,6 +453,10 @@ export function createHttpSavaletdClient(
       params: WorkspaceUnregisterParams,
     ): Promise<WorkspaceUnregisterResult> {
       return request<WorkspaceUnregisterResult>("workspace.unregister", params);
+    },
+
+    async configureIndex(params: IndexConfigureParams): Promise<IndexConfigureResult> {
+      return request<IndexConfigureResult>("index.configure", params);
     },
   };
 }

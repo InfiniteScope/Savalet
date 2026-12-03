@@ -15,6 +15,7 @@ import process from "node:process";
 import {
   createEmbeddingBridgeServer,
   createModelRegistryStore,
+  createRagSettingsStore,
   createSavaletLogger,
   findConfigPath,
   loadAppConfig,
@@ -65,15 +66,26 @@ const modelRegistry = createModelRegistryStore({
   env: process.env,
   file_path: modelsPath,
 });
+const ragSettingsPath =
+  typeof process.env.SAVALET_RAG_SETTINGS_PATH === "string" &&
+  process.env.SAVALET_RAG_SETTINGS_PATH.trim().length > 0
+    ? resolve(cwd, process.env.SAVALET_RAG_SETTINGS_PATH.trim())
+    : join(resolve(cwd, config.storage.data_dir), "rag-settings.json");
+const ragSettings = createRagSettingsStore({
+  config,
+  env: process.env,
+  file_path: ragSettingsPath,
+});
 
 let bridge = null;
 const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
+const activeParser = ragSettings.getEffectiveDocumentParserConfig().config;
 const needsEmbedBridge =
   activeEmbed.protocol !== "local_hash" ||
   config.embedding.provider === "remote_openai_compat" ||
   config.embedding.provider === "loopback_http" ||
   config.embedding.provider === "bridge";
-const needsParseBridge = config.document_parser.provider !== "disabled";
+const needsParseBridge = activeParser.provider !== "disabled";
 
 if (needsEmbedBridge || needsParseBridge) {
   bridge = createEmbeddingBridgeServer({
@@ -81,8 +93,21 @@ if (needsEmbedBridge || needsParseBridge) {
     env: process.env,
     savalet_logger: savaletLogger,
     resolve_embedding: () => modelRegistry.getActiveEmbeddingTarget(),
+    resolve_document_parser: () => ragSettings.getEffectiveDocumentParserConfig(),
   });
-  await bridge.listen();
+  try {
+    await bridge.listen();
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
+    if (code === "EADDRINUSE") {
+      const bridgePort = new URL(config.embedding.bridge_endpoint).port || "8789";
+      console.error(
+        `Savalet 启动失败：端口 127.0.0.1:${bridgePort} 已被旧的 Savalet 进程占用。请先结束残留的 node / savaletd 进程后再重新运行 pnpm start。`,
+      );
+      process.exit(1);
+    }
+    throw err;
+  }
   const hasEmbedUpstream =
     activeEmbed.protocol !== "local_hash" &&
     (Boolean(activeEmbed.api_key) || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(activeEmbed.base_url));
@@ -102,13 +127,13 @@ if (needsEmbedBridge || needsParseBridge) {
   if (needsParseBridge) {
     process.env.SAVALET_PARSE_BRIDGE_ENDPOINT =
       bridge.parse_endpoint ?? config.document_parser.bridge_endpoint;
-    process.env.SAVALET_DOCUMENT_PARSER_FINGERPRINT = parserFingerprint(config.document_parser);
+    process.env.SAVALET_DOCUMENT_PARSER_FINGERPRINT = parserFingerprint(activeParser);
     console.log(
-      `      富文档解析：${process.env.SAVALET_PARSE_BRIDGE_ENDPOINT}（模式 ${config.document_parser.provider}，上限 ${config.document_parser.max_file_mb} MiB）`,
+      `      富文档解析：${process.env.SAVALET_PARSE_BRIDGE_ENDPOINT}（模式 ${activeParser.provider}，上限 ${activeParser.max_file_mb} MiB）`,
     );
   }
 } else {
-  console.log(`[1/3] Embedding 模式：${embedProvider}，富文档解析已关闭（无需启动回环桥）`);
+  console.log(`[1/3] Embedding 模式：${activeEmbed.protocol}，富文档解析已关闭（无需启动回环桥）`);
 }
 
 function resolveSavaletdBinary() {
@@ -226,6 +251,7 @@ try {
     env: process.env,
     savalet_logger: savaletLogger,
     model_registry: modelRegistry,
+    rag_settings: ragSettings,
     ...(configPath ? { config_path: configPath } : {}),
   });
   appServer = started.server;

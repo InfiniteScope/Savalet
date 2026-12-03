@@ -114,6 +114,20 @@ pub struct EvidenceLocator {
     pub url: Option<String>,
 }
 
+/// 检索单条命中的分项得分拆解（供召回测试与排序诊断使用）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoreBreakdown {
+    pub fused_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lexical_rank: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_weight: Option<f32>,
+}
+
 /// 统一证据结构 `Evidence`（对应 `interface-contracts.md` 第 5 节）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
@@ -127,6 +141,18 @@ pub struct Evidence {
     pub content_version: String,
     pub visibility: String,
     pub score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_end_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_breakdown: Option<ScoreBreakdown>,
 }
 
 /// 双时态变更记录 `ChangeRecord`（区分 `source_time` 与 `detected_at`）。
@@ -321,18 +347,123 @@ pub struct ChangesRecentResult {
     pub pending_count: u64,
 }
 
+/// 分块策略配置（同时支持全局默认与工作区级覆盖）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkingConfig {
+    #[serde(default = "default_smart_chunk")]
+    pub smart_chunk: bool,
+    #[serde(default = "default_chunk_size_chars")]
+    pub chunk_size_chars: usize,
+    #[serde(default = "default_chunk_overlap_chars")]
+    pub chunk_overlap_chars: usize,
+    #[serde(default)]
+    pub chunk_separator: String,
+    #[serde(default = "default_max_lines_per_chunk")]
+    pub max_lines_per_chunk: usize,
+}
+
+fn default_smart_chunk() -> bool {
+    true
+}
+
+fn default_chunk_size_chars() -> usize {
+    1200
+}
+
+fn default_chunk_overlap_chars() -> usize {
+    160
+}
+
+fn default_max_lines_per_chunk() -> usize {
+    120
+}
+
+impl Default for ChunkingConfig {
+    fn default() -> Self {
+        Self {
+            smart_chunk: default_smart_chunk(),
+            chunk_size_chars: default_chunk_size_chars(),
+            chunk_overlap_chars: default_chunk_overlap_chars(),
+            chunk_separator: String::new(),
+            max_lines_per_chunk: default_max_lines_per_chunk(),
+        }
+    }
+}
+
+impl ChunkingConfig {
+    /// 钳位所有参数到安全范围，保证分块永不死循环或切出超大块。
+    pub fn clamped(&self) -> Self {
+        let size = self.chunk_size_chars.clamp(200, 6000);
+        let max_overlap = (size / 2).min(1200);
+        let overlap = self.chunk_overlap_chars.min(max_overlap);
+        let max_lines = self.max_lines_per_chunk.clamp(10, 500);
+        Self {
+            smart_chunk: self.smart_chunk,
+            chunk_size_chars: size,
+            chunk_overlap_chars: overlap,
+            chunk_separator: self.chunk_separator.chars().take(64).collect(),
+            max_lines_per_chunk: max_lines,
+        }
+    }
+}
+
+/// 检索诊断元信息（供召回测试展示各检索通道贡献与耗时）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchDiagnostics {
+    pub effective_mode: SearchMode,
+    pub lexical_hits: u32,
+    pub vector_hits: u32,
+    pub vector_available: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexSearchParams {
     pub visible_scopes: Vec<String>,
     pub workspace_id: Option<String>,
     pub query: String,
     pub mode: SearchMode,
     pub top_k: u32,
+    #[serde(default)]
+    pub adjacent_chunks: Option<u8>,
+    #[serde(default)]
+    pub rrf_vector_weight: Option<f32>,
+    #[serde(default)]
+    pub vector_min_score: Option<f32>,
+    #[serde(default)]
+    pub max_chunks_per_doc: Option<u32>,
+    #[serde(default)]
+    pub include_diagnostics: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexSearchResult {
     pub hits: Vec<Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<SearchDiagnostics>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceIndexOverride {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub embed_enabled: Option<bool>,
+    #[serde(default)]
+    pub chunking: Option<ChunkingConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexConfigureParams {
+    #[serde(default)]
+    pub chunking: Option<ChunkingConfig>,
+    #[serde(default)]
+    pub workspace_overrides: Vec<WorkspaceIndexOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexConfigureResult {
+    pub ok: bool,
+    pub applied_workspaces: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
