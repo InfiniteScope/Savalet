@@ -328,6 +328,12 @@ export async function startServerFromConfig(
     env.SAVALET_HARNESS_SETTINGS_PATH.trim().length > 0
       ? resolve(cwd, env.SAVALET_HARNESS_SETTINGS_PATH.trim())
       : join(resolve(cwd, loaded.config.storage.data_dir), "harness-settings.json");
+  const knowledgeOrgPath =
+    typeof env.SAVALET_KNOWLEDGE_ORG_PATH === "string" &&
+    env.SAVALET_KNOWLEDGE_ORG_PATH.trim().length > 0
+      ? resolve(cwd, env.SAVALET_KNOWLEDGE_ORG_PATH.trim())
+      : join(resolve(cwd, loaded.config.storage.data_dir), "knowledge-org.json");
+  const atlasDir = join(resolve(cwd, loaded.config.storage.data_dir), "knowledge-atlas");
   const savaletLogger =
     options.savalet_logger ??
     createSavaletLogger({
@@ -350,6 +356,8 @@ export async function startServerFromConfig(
     models_path: modelsPath,
     rag_settings_path: ragSettingsPath,
     harness_settings_path: harnessSettingsPath,
+    knowledge_org_path: knowledgeOrgPath,
+    atlas_dir: atlasDir,
     config_path: loaded.source_path,
   });
   await server.listen();

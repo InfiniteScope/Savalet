@@ -1046,15 +1046,24 @@ export async function createSavaletServer(
     options.llm ??
     (modelRegistry.getRoutingSummary().configured ? dynamicLlm : createLlmGateway(config, env));
   const cwd = options.cwd ?? process.cwd();
+  const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
+  const sysTmp = resolve(tmpdir());
+  const resolvedDataDir = resolve(cwd, config.storage.data_dir);
+  const isIsolatedTestDataDir = isNodeTest && !isInsideDirectory(resolvedDataDir, sysTmp);
   const localConfigPath = localConfigPathFor(options.config_path, cwd, config.storage.data_dir);
-  const knowledgeOrgPath =
+  const explicitKnowledgeOrgPath =
     options.knowledge_org_path ??
     (typeof env.SAVALET_KNOWLEDGE_ORG_PATH === "string" &&
     env.SAVALET_KNOWLEDGE_ORG_PATH.length > 0
       ? resolve(cwd, env.SAVALET_KNOWLEDGE_ORG_PATH)
-      : join(resolve(cwd, config.storage.data_dir), "knowledge-org.json"));
+      : undefined);
+  // 安全护栏：在自动化测试上下文中，未显式指定 knowledge_org_path 且 data_dir 不在系统临时目录时，
+  // 强制退回纯内存模式，严禁读取或覆盖仓库根目录的真实 `.savalet/data/knowledge-org.json`！
+  const knowledgeOrgPath =
+    explicitKnowledgeOrgPath ??
+    (isIsolatedTestDataDir ? "" : join(resolvedDataDir, "knowledge-org.json"));
   const knowledgeOrg = createKnowledgeOrgStore({
-    file_path: knowledgeOrgPath,
+    ...(knowledgeOrgPath ? { file_path: knowledgeOrgPath, persist: true } : { persist: false }),
     now: clock,
   });
   knowledgeOrg.syncWithWorkspaces(config.workspaces);
@@ -1464,12 +1473,11 @@ export async function createSavaletServer(
     ...(await createDefaultAppServices(config, options.ipc, serviceLlm, cwd, env)),
     ...(options.services ?? {}),
   };
-  const defaultAtlasDir = join(resolve(cwd, config.storage.data_dir), "knowledge-atlas");
-  const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
+  const defaultAtlasDir = join(resolvedDataDir, "knowledge-atlas");
   const atlasDir =
     options.atlas_dir ??
-    (isNodeTest && config.storage.data_dir === ".savalet/data"
-      ? join(tmpdir(), `savalet-test-atlas-${randomUUID()}`)
+    (isIsolatedTestDataDir
+      ? join(sysTmp, `savalet-test-atlas-${randomUUID()}`)
       : defaultAtlasDir);
   const knowledgeAtlas: KnowledgeAtlasService = createKnowledgeAtlasService({
     ipc: options.ipc,

@@ -1,4 +1,6 @@
-import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
 import type { RequestContext, SavaletdClient, ToolCall, ToolResult } from "@savalet/contracts";
 import { createHttpSavaletdClient } from "@savalet/contracts";
 import { AuditTrail } from "@savalet/policy-core";
@@ -49,6 +51,11 @@ export interface AppServices {
  * 只让该项能力降级，不会让整个交付端启动失败。任一服务初始化失败同样只降级。
  * 用户画像存储固定放在私有数据目录，绝不混入公开博客索引。
  */
+function isInsideDir(candidate: string, parent: string): boolean {
+  const rel = relative(resolve(parent), resolve(candidate));
+  return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/") && !/^[A-Za-z]:/.test(rel));
+}
+
 export async function createDefaultAppServices(
   config: SavaletAppConfig,
   ipc: SavaletdClient,
@@ -57,7 +64,12 @@ export async function createDefaultAppServices(
   env: Record<string, string | undefined> = process.env,
 ): Promise<AppServices> {
   const services: AppServices = {};
-  const dataDir = resolve(cwd, config.storage.data_dir);
+  const rawDataDir = resolve(cwd, config.storage.data_dir);
+  // 安全护栏：自动化测试未指向系统临时目录时，自动隔离默认画像落盘目录，严禁污染真实 `.savalet/data/`。
+  const dataDir =
+    process.env.NODE_TEST_CONTEXT && !isInsideDir(rawDataDir, tmpdir())
+      ? join(tmpdir(), `savalet-test-services-${process.pid}-${randomUUID().slice(0, 8)}`)
+      : rawDataDir;
 
   try {
     const module = (await import("@savalet/profile-corpus")) as Record<string, unknown>;

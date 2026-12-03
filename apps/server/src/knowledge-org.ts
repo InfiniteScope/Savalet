@@ -37,7 +37,9 @@ export class KnowledgeOrgError extends Error {
 }
 
 export interface KnowledgeOrgStoreOptions {
-  file_path: string;
+  file_path?: string;
+  /** 是否持久化到磁盘；缺省在传入 `file_path` 时为 `true`，单测隔离模式可设为 `false` 仅驻留内存。 */
+  persist?: boolean;
   now?: () => Date;
 }
 
@@ -225,8 +227,15 @@ function atomicWriteJson(filePath: string, data: KnowledgeOrganization): void {
   }
 }
 
-export function createKnowledgeOrgStore(options: KnowledgeOrgStoreOptions): KnowledgeOrgStore {
-  const filePath = options.file_path;
+function normalizePathKey(rawPath: string): string {
+  return rawPath.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+export function createKnowledgeOrgStore(
+  options: KnowledgeOrgStoreOptions = {},
+): KnowledgeOrgStore {
+  const filePath = typeof options.file_path === "string" ? options.file_path.trim() : "";
+  const shouldPersist = options.persist !== false && filePath.length > 0;
   const clock = options.now ?? (() => new Date());
 
   let state: KnowledgeOrganization = {
@@ -235,7 +244,7 @@ export function createKnowledgeOrgStore(options: KnowledgeOrgStoreOptions): Know
     partitions: [],
   };
 
-  if (existsSync(filePath)) {
+  if (shouldPersist && existsSync(filePath)) {
     try {
       const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
       state = normalizeLoadedState(raw);
@@ -245,6 +254,7 @@ export function createKnowledgeOrgStore(options: KnowledgeOrgStoreOptions): Know
   }
 
   function persist(): void {
+    if (!shouldPersist) return;
     atomicWriteJson(filePath, state);
   }
 
@@ -252,10 +262,32 @@ export function createKnowledgeOrgStore(options: KnowledgeOrgStoreOptions): Know
     workspaces: readonly WorkspaceConfig[],
     syncOptions: { persist?: boolean } = {},
   ): void {
+    // 保护性护栏：当传入工作区列表为空且已有持久化分区时，绝不静默清空用户已配置的分组与分区元数据
+    // （避免启动瞬态配置异常或空配置把所有分区重置回「未分组」）。
+    if (workspaces.length === 0 && state.partitions.length > 0) {
+      return;
+    }
+
     const nowIso = clock().toISOString();
     const before = JSON.stringify(state);
     const validIds = new Set(workspaces.map((ws) => ws.id));
     const validGroups = new Set(state.groups.map((group) => group.id));
+
+    // 在按 workspace_id 裁剪前备份既有分区的元数据（按 scope 与规范化路径索引），
+    // 即使某工作区的 workspace_id 因配置迁移发生变化，也能无损保留其 group_id、自定义名称、描述与 RAG 覆盖。
+    const previousByScope = new Map<string, KnowledgePartition>();
+    const previousByPath = new Map<string, KnowledgePartition>();
+    for (const partition of state.partitions) {
+      if (!previousByScope.has(partition.scope)) {
+        previousByScope.set(partition.scope, partition);
+      }
+      for (const root of partition.roots) {
+        const key = normalizePathKey(root.path);
+        if (key && !previousByPath.has(key)) {
+          previousByPath.set(key, partition);
+        }
+      }
+    }
 
     // 1. 剔除已从配置中移除的目录根，并清理悬空分组引用。
     const nextPartitions: KnowledgePartition[] = [];
@@ -299,16 +331,25 @@ export function createKnowledgeOrgStore(options: KnowledgeOrgStoreOptions): Know
         continue;
       }
 
-      let id = deterministicPartitionId(ws.visibility);
+      // 若按 scope 或规范化目录路径能匹配到迁移前的旧分区，则继承其分组、自定义名称、描述与 RAG 覆盖。
+      const inherited =
+        previousByScope.get(ws.visibility) ?? previousByPath.get(normalizePathKey(ws.path));
+      const inheritedGroupId =
+        inherited?.group_id && validGroups.has(inherited.group_id) ? inherited.group_id : null;
+      let id =
+        inherited && !nextPartitions.some((partition) => partition.id === inherited.id)
+          ? inherited.id
+          : deterministicPartitionId(ws.visibility);
       while (nextPartitions.some((partition) => partition.id === id)) {
         id = newRandomId("pt", ws.name);
       }
       nextPartitions.push({
         id,
-        name: ws.name,
+        name: inherited?.name || ws.name,
+        ...(inherited?.description ? { description: inherited.description } : {}),
         scope: ws.visibility,
-        group_id: null,
-        ...(isPublicScope(ws.visibility) ? { protected: true } : {}),
+        group_id: inheritedGroupId,
+        ...(inherited?.protected || isPublicScope(ws.visibility) ? { protected: true } : {}),
         roots: [
           {
             workspace_id: ws.id,
@@ -318,7 +359,8 @@ export function createKnowledgeOrgStore(options: KnowledgeOrgStoreOptions): Know
             added_at: nowIso,
           },
         ],
-        created_at: nowIso,
+        ...(inherited?.rag_overrides ? { rag_overrides: structuredClone(inherited.rag_overrides) } : {}),
+        created_at: inherited?.created_at ?? nowIso,
         updated_at: nowIso,
       });
     }
@@ -330,7 +372,7 @@ export function createKnowledgeOrgStore(options: KnowledgeOrgStoreOptions): Know
     };
 
     const changed = JSON.stringify(state) !== before;
-    if (syncOptions.persist === true || (changed && existsSync(filePath))) {
+    if (shouldPersist && (syncOptions.persist === true || (changed && existsSync(filePath)))) {
       persist();
     }
   }
