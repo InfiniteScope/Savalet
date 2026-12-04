@@ -15,7 +15,10 @@ import type {
   UserProfileCategory,
   ViewerRole,
 } from "@savalet/contracts";
-import { createHttpSavaletdClient } from "@savalet/contracts";
+import {
+  createResilientSavaletdClient,
+  type SqliteEmbeddingEndpoint,
+} from "@savalet/contracts";
 import { AuditTrail, evaluatePolicy, redactText } from "@savalet/policy-core";
 import type { UserProfileService } from "@savalet/profile-user";
 import {
@@ -873,6 +876,8 @@ export async function runStdioServer(
 
 export interface McpEnvOptions {
   ipc_endpoint: string;
+  sqlite_path: string;
+  embedding: SqliteEmbeddingEndpoint | null;
   allowed_scopes: string[];
   user_id: string;
   profile_storage_path: string | null;
@@ -901,18 +906,47 @@ function resolveSavaletRootDir(env: Record<string, string | undefined>): string 
 
 interface DiscoveredLocalConfig {
   ipc_endpoint?: string;
+  sqlite_path: string;
+  embedding: SqliteEmbeddingEndpoint | null;
   allowed_scopes: string[];
   profile_storage_path?: string;
 }
 
+/** 从本机 `<data_dir>/models.json` 读取回环 Ollama/OpenAI 兼容 Embedding 端点，绝不读取远端 API Key。 */
+function discoverLoopbackEmbedding(dataDirPath: string): SqliteEmbeddingEndpoint | null {
+  const modelsPath = resolve(dataDirPath, "models.json");
+  if (!existsSync(modelsPath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(modelsPath, "utf8")) as Record<string, unknown>;
+    const emb = isRecord(raw.embedding) ? raw.embedding : null;
+    if (!emb || emb.protocol !== "openai") return null;
+    const baseUrl = typeof emb.base_url === "string" ? emb.base_url.trim() : "";
+    const model = typeof emb.model_id === "string" ? emb.model_id.trim() : "";
+    if (!baseUrl || !model) return null;
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    const isLoopback =
+      host === "localhost" || host === "::1" || host === "127.0.0.1" || /^127\./.test(host);
+    if (!isLoopback) return null;
+    const clean = baseUrl.replace(/\/+$/, "");
+    const url = /\/(?:embeddings|api\/embed(?:dings)?)$/i.test(clean)
+      ? clean
+      : `${clean}/embeddings`;
+    return { url, model, timeout_ms: 1500 };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 轻量解析 Savalet 本地 YAML（仅抽取 ipc.endpoint、storage.data_dir 与 workspaces 作用域，
- * 绝不读取密钥或依赖外部 YAML 库），让 stdio 模式在不同项目目录下也能开箱即用。
+ * 轻量解析 Savalet 本地 YAML（仅抽取 ipc.endpoint、storage.data_dir/sqlite_path 与 workspaces 作用域，
+ * 绝不读取密钥或依赖外部 YAML 库），让 stdio 模式在不同项目目录下、甚至未启动 savaletd 时也能开箱即用。
  */
 function discoverLocalMcpConfig(
   savaletRoot: string,
   env: Record<string, string | undefined>,
 ): DiscoveredLocalConfig {
+  const defaultDataDir = resolve(savaletRoot, ".savalet/data");
   const candidates: string[] = [];
   if (env.SAVALET_CONFIG?.trim()) {
     candidates.push(resolve(env.SAVALET_CONFIG.trim()));
@@ -925,8 +959,10 @@ function discoverLocalMcpConfig(
   const configPath = candidates.find((candidate) => existsSync(candidate));
   if (!configPath) {
     return {
+      sqlite_path: resolve(defaultDataDir, "savalet.sqlite"),
+      embedding: discoverLoopbackEmbedding(defaultDataDir),
       allowed_scopes: ["blog-public", "global"],
-      profile_storage_path: resolve(savaletRoot, ".savalet/data/user-profile.json"),
+      profile_storage_path: resolve(defaultDataDir, "user-profile.json"),
     };
   }
 
@@ -935,8 +971,10 @@ function discoverLocalMcpConfig(
     text = readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
   } catch {
     return {
+      sqlite_path: resolve(defaultDataDir, "savalet.sqlite"),
+      embedding: discoverLoopbackEmbedding(defaultDataDir),
       allowed_scopes: ["blog-public", "global"],
-      profile_storage_path: resolve(savaletRoot, ".savalet/data/user-profile.json"),
+      profile_storage_path: resolve(defaultDataDir, "user-profile.json"),
     };
   }
 
@@ -954,6 +992,7 @@ function discoverLocalMcpConfig(
   let section = "";
   let ipcEndpoint: string | undefined;
   let dataDir = "./.savalet/data";
+  let sqlitePath: string | undefined;
   const scopes = new Set<string>(["blog-public", "global"]);
 
   for (const rawLine of text.split(/\r?\n/)) {
@@ -969,8 +1008,10 @@ function discoverLocalMcpConfig(
       const m = /^endpoint\s*:\s*(.+)$/.exec(trimmed);
       if (m?.[1]) ipcEndpoint = unquote(m[1]);
     } else if (section === "storage") {
-      const m = /^data_dir\s*:\s*(.+)$/.exec(trimmed);
-      if (m?.[1]) dataDir = unquote(m[1]);
+      const dirMatch = /^data_dir\s*:\s*(.+)$/.exec(trimmed);
+      if (dirMatch?.[1]) dataDir = unquote(dirMatch[1]);
+      const sqlMatch = /^sqlite_path\s*:\s*(.+)$/.exec(trimmed);
+      if (sqlMatch?.[1]) sqlitePath = unquote(sqlMatch[1]);
     } else if (section === "workspaces") {
       const idMatch = /^(?:-\s*)?id\s*:\s*(.+)$/.exec(trimmed);
       if (idMatch?.[1]) {
@@ -988,10 +1029,15 @@ function discoverLocalMcpConfig(
     }
   }
 
+  const resolvedDataDir = resolve(savaletRoot, dataDir);
   return {
     ...(ipcEndpoint ? { ipc_endpoint: ipcEndpoint } : {}),
+    sqlite_path: sqlitePath
+      ? resolve(savaletRoot, sqlitePath)
+      : resolve(resolvedDataDir, "savalet.sqlite"),
+    embedding: discoverLoopbackEmbedding(resolvedDataDir),
     allowed_scopes: [...scopes],
-    profile_storage_path: resolve(savaletRoot, dataDir, "user-profile.json"),
+    profile_storage_path: resolve(resolvedDataDir, "user-profile.json"),
   };
 }
 
@@ -1020,6 +1066,10 @@ export function loadMcpEnvOptions(
       : discovered.allowed_scopes;
   return {
     ipc_endpoint: endpoint,
+    sqlite_path: env.SAVALET_SQLITE_PATH?.trim()
+      ? resolve(env.SAVALET_SQLITE_PATH.trim())
+      : discovered.sqlite_path,
+    embedding: discovered.embedding,
     allowed_scopes: scopes.length > 0 ? scopes : ["blog-public"],
     user_id: env.SAVALET_MCP_USER_ID ?? "owner",
     profile_storage_path:
@@ -1030,14 +1080,18 @@ export function loadMcpEnvOptions(
 }
 
 /**
- * 生产入口：从环境变量读取 IPC 地址与允许作用域，按需动态加载画像服务。
- * 若第二波次画像实现尚未提供工厂，画像工具会安全返回 PROFILE_SERVICE_UNAVAILABLE。
+ * 生产入口：优先连接常驻 `savaletd` HTTP IPC，若守护进程未启动则自动无缝降级为
+ * 只读直连本地 `savalet.sqlite`（无守护进程亦可工作）；按需动态加载本地用户画像服务。
  */
 export async function main(
   env: Record<string, string | undefined> = process.env,
 ): Promise<void> {
   const config = loadMcpEnvOptions(env);
-  const ipc = createHttpSavaletdClient(config.ipc_endpoint);
+  const ipc = createResilientSavaletdClient({
+    ipc_endpoint: config.ipc_endpoint,
+    sqlite_path: config.sqlite_path,
+    embedding: config.embedding,
+  });
   let profileUser: UserProfileService | undefined;
   if (config.profile_storage_path) {
     try {

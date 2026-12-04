@@ -873,3 +873,37 @@ export interface StorageMaintenanceResult {
   freed_bytes: number;
   storage: StorageOverviewSnapshot;
 }
+
+export interface ContextPackFileSummary {
+  rel_path: string;
+  bytes: number;
+}
+
+export interface ContextPackStats {
+  groups_count: number;
+  partitions_count: number;
+  documents_count: number;
+  profile_entries_count: number;
+  files_count: number;
+  total_bytes: number;
+  estimated_combined_tokens: number;
+  source_mode: "daemon" | "sqlite_readonly" | "unknown";
+}
+
+export interface ContextPackPreviewPayload {
+  schema_version: "savalet.context_pack.v1";
+  generated_at: string;
+  domain_filter: string | null;
+  include_drafts: boolean;
+  stats: ContextPackStats;
+  files: ContextPackFileSummary[];
+  combined_markdown: string;
+}
+
+export interface ContextPackExportResult {
+  target_dir: string;
+  written_files: ContextPackFileSummary[];
+  total_bytes: number;
+  stats: ContextPackStats;
+  generated_at: string;
+}

@@ -1096,9 +1096,15 @@ test("fixed-size categorized settings workbench wires icons, search, Harness per
     "/api/admin/harness-settings",
     "/api/admin/storage",
     "/api/admin/storage/maintenance",
+    "/api/admin/context-pack/preview",
+    "/api/admin/context-pack/export",
   ]) {
     assert.ok(api.includes(endpoint), `api.ts 缺少后端端点 ${endpoint}`);
   }
+
+  assert.match(panels, /CLI \+ Skill 无服务模式/);
+  assert.match(panels, /MCP stdio（离线直读兜底）/);
+  assert.match(panels, /静态上下文镜像/);
 
   const styles = clientSource("styles.css");
   assert.ok(!styles.includes(".v2-modal-card.wide"), "styles.css 不应保留导致窗口变大变小的 .wide 覆盖");

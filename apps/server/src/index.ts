@@ -280,6 +280,26 @@ export {
   type StorageOverviewSnapshot,
 } from "./storage-stats.ts";
 
+export {
+  CONTEXT_PACK_DOMAINS,
+  CONTEXT_PACK_SCHEMA_VERSION,
+  ContextPackError,
+  compileContextPack,
+  discoverLoopbackEmbeddingEndpoint,
+  validateContextPackTargetDir,
+  writeContextPackToDir,
+  type CompileContextPackOptions,
+  type CompiledContextPack,
+  type ContextPackFile,
+  type ContextPackStats,
+  type WriteContextPackResult,
+} from "./context-pack.ts";
+
+export { buildContextBrief, ContextBriefError } from "@savalet/app-mcp-server";
+export { createUserProfileService } from "@savalet/profile-user";
+export { createCorpusProfileService } from "@savalet/profile-corpus";
+export { redactText } from "@savalet/policy-core";
+
 import { join, resolve } from "node:path";
 import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
 import { createSavaletLogger, type SavaletLogger } from "./logger.ts";

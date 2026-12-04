@@ -20,13 +20,14 @@ export const INTEGRATE_TARGETS = [
 
 export type IntegrateTarget = (typeof INTEGRATE_TARGETS)[number];
 export type IntegrateCommandTarget = IntegrateTarget | "all";
-export type IntegrateTransport = "stdio" | "http";
+export type IntegrateTransport = "cli-skill" | "stdio" | "http";
 export type IntegrateFormat = "json" | "text";
 
 export const INTEGRATE_SKILL_PATH = "skills/savalet-context/SKILL.md";
 export const INTEGRATE_DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
 export const INTEGRATE_TOKEN_PLACEHOLDER = "${SAVALET_OWNER_TOKEN}";
 export const INTEGRATE_STDIO_COMMAND = "savalet-mcp";
+export const INTEGRATE_CLI_COMMAND = "savalet";
 
 const TARGET_LABELS: Record<IntegrateTarget, string> = {
   opencode: "OpenCode",
@@ -49,9 +50,9 @@ export interface IntegrateSnippet {
   target: IntegrateTarget;
   label: string;
   transport: IntegrateTransport;
-  /** 建议写入的配置文件。 */
+  /** 建议写入的配置文件或技能路径。 */
   config_path: string;
-  config_format: "json" | "toml" | "yaml";
+  config_format: "json" | "toml" | "yaml" | "bash";
   config: string;
   notes: string[];
 }
@@ -85,8 +86,10 @@ export function resolveIntegrateTarget(value: string | undefined): IntegrateComm
 
 export function resolveIntegrateTransport(value: string | undefined): IntegrateTransport {
   const normalized = (value ?? "stdio").trim().toLowerCase();
-  if (normalized === "stdio" || normalized === "http") return normalized;
-  throw new IntegrateError("--transport 只允许 stdio 或 http");
+  if (normalized === "cli-skill" || normalized === "stdio" || normalized === "http") {
+    return normalized;
+  }
+  throw new IntegrateError("--transport 只允许 cli-skill、stdio 或 http");
 }
 
 export function resolveIntegrateFormat(value: string | undefined): IntegrateFormat {
@@ -127,10 +130,34 @@ function remoteHeaders(): Record<string, string> {
   return { Authorization: `Bearer ${INTEGRATE_TOKEN_PLACEHOLDER}` };
 }
 
+function cliSkillNotes(skillDir: string): string[] {
+  return [
+    "零后台服务、最低 Token 开销：无需提前启动 pnpm start 或购买在线服务器。",
+    `将 ${INTEGRATE_SKILL_PATH} 复制到 ${skillDir}，Agent 按需调用 ${INTEGRATE_CLI_COMMAND} brief / slice 即可。`,
+    "当 savaletd 未运行时，CLI 自动以只读模式直连本地 savalet.sqlite（毫秒级返回），守护进程运行时自动复用实时 IPC。",
+  ];
+}
+
+function cliSkillConfig(skillDir: string): string {
+  return [
+    `# 1) 将通用技能复制到 ${skillDir}`,
+    `#    源文件：${INTEGRATE_SKILL_PATH}`,
+    "",
+    "# 2) 无需启动任何后台服务，直接测试离线直读检索（支持按分区与场景分域过滤）：",
+    `${INTEGRATE_CLI_COMMAND} brief "你的查询关键词" --domain ai_agent --top-k 5`,
+    `${INTEGRATE_CLI_COMMAND} brief "论文核心架构" --partition Harness-Paper`,
+    `${INTEGRATE_CLI_COMMAND} slice doc_xxx --start 1 --end 80`,
+    "",
+    "# Windows 若未将 bin/ 加入 PATH，可直接运行：",
+    `# <Savalet仓库>\\bin\\savalet.cmd brief "你的查询关键词" --domain open_source`,
+    "",
+  ].join("\n");
+}
+
 function stdioNotes(): string[] {
   return [
-    "确保 savalet-mcp 在 PATH 中；也可把 command 改为 node 并指向 apps/mcp-server/src/main.ts。",
-    "stdio 传输复用同一常驻 savaletd；stdin/stdout 专用于 JSON-RPC，请勿混入日志。",
+    "确保 savalet-mcp（或 bin/savalet-mcp.cmd）在 PATH 中；也可把 command 改为 node 并指向 apps/mcp-server/src/main.ts。",
+    "stdio 模式内置离线直读 SQLite 兜底：savaletd 开启时复用实时 IPC，未启动时自动只读直连 savalet.sqlite（无需手动常驻服务）。",
     `同时安装通用技能：${INTEGRATE_SKILL_PATH}，让 Agent 优先单次调用 savalet_brief。`,
   ];
 }
@@ -286,12 +313,40 @@ function deepseekHarnessConfig(transport: IntegrateTransport, endpoint: string):
   ].join("\n");
 }
 
+const TARGET_SKILL_DIRS: Record<IntegrateTarget, string> = {
+  opencode: ".opencode/skills/savalet-context/SKILL.md",
+  "claude-code": ".claude/skills/savalet-context/SKILL.md",
+  "kimi-code": "~/.kimi-code/skills/savalet-context/SKILL.md",
+  "deepseek-harness": "<Savalet仓库>/skills（通过 cordis.patch.yml customSkillDirs 挂载）",
+  codex: "~/.codex/skills/savalet-context/SKILL.md",
+  antigravity: ".agents/skills/savalet-context/SKILL.md（或 ~/.gemini/config/skills/savalet-context/SKILL.md）",
+  hermes: "~/.hermes/skills/savalet-context/SKILL.md",
+  zcode: ".zcode/skills/savalet-context/SKILL.md",
+};
+
 /** 生成单个 Harness 的接入片段；纯函数，不读取任何本地密钥。 */
 export function buildIntegration(
   target: IntegrateTarget,
   options: IntegrateOptions,
 ): IntegrateSnippet {
-  const transport = options.transport === "http" ? "http" : "stdio";
+  const transport: IntegrateTransport =
+    options.transport === "http"
+      ? "http"
+      : options.transport === "cli-skill"
+        ? "cli-skill"
+        : "stdio";
+  if (transport === "cli-skill") {
+    const skillDir = TARGET_SKILL_DIRS[target];
+    return {
+      target,
+      label: TARGET_LABELS[target],
+      transport,
+      config_path: skillDir,
+      config_format: "bash",
+      config: cliSkillConfig(skillDir),
+      notes: cliSkillNotes(skillDir),
+    };
+  }
   const endpoint = transport === "http" ? normalizeMcpHttpEndpoint(options.server_url) : "";
   const notes = transport === "http" ? httpNotes(endpoint) : stdioNotes();
 

@@ -1,0 +1,500 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { IpcClientError } from "./http-client.ts";
+import {
+  buildSqliteFtsQuery,
+  buildSqliteRelaxedFtsQuery,
+  createResilientSavaletdClient,
+  createSqliteReadonlySavaletdClient,
+} from "./sqlite-client.ts";
+import type { SavaletdClient } from "./types.ts";
+
+function tokenizeForFts(text: string): string {
+  let out = "";
+  let word = "";
+  const flush = () => {
+    if (word.length > 0) {
+      out += `${word} `;
+      word = "";
+    }
+  };
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const isCjk =
+      (cp >= 0x3040 && cp <= 0x30ff) ||
+      (cp >= 0x3400 && cp <= 0x4dbf) ||
+      (cp >= 0x4e00 && cp <= 0x9fff) ||
+      (cp >= 0xf900 && cp <= 0xfaff);
+    if (isCjk) {
+      flush();
+      out += `${ch} `;
+    } else if (/[\p{L}\p{N}_]/u.test(ch)) {
+      word += ch.toLowerCase();
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return out;
+}
+
+function vectorBlob(values: number[]): Uint8Array {
+  const f32 = new Float32Array(values);
+  return new Uint8Array(f32.buffer);
+}
+
+function createFixtureDb(dir: string): string {
+  const dbPath = join(dir, "savalet.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE workspaces (
+      workspace_id TEXT PRIMARY KEY,
+      root_path TEXT NOT NULL,
+      visibility TEXT NOT NULL,
+      default_depth TEXT NOT NULL,
+      allow_owner_write INTEGER NOT NULL
+    );
+    CREATE TABLE files (
+      file_id TEXT PRIMARY KEY,
+      doc_id TEXT NOT NULL UNIQUE,
+      workspace_id TEXT NOT NULL,
+      rel_path TEXT NOT NULL,
+      mime TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      processing_depth TEXT NOT NULL,
+      visibility TEXT NOT NULL,
+      index_state TEXT NOT NULL,
+      source_updated_at TEXT,
+      indexed_at TEXT,
+      error_message TEXT,
+      mtime_ns INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE changes (
+      change_id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      rel_path TEXT NOT NULL,
+      change_type TEXT NOT NULL,
+      old_hash TEXT,
+      new_hash TEXT,
+      source_time TEXT,
+      detected_at TEXT NOT NULL,
+      visibility TEXT NOT NULL
+    );
+    CREATE TABLE chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id TEXT NOT NULL,
+      doc_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      rel_path TEXT NOT NULL,
+      start_line INTEGER NOT NULL,
+      end_line INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      text TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      heading TEXT NOT NULL DEFAULT '',
+      chunk_index INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE VIRTUAL TABLE chunk_fts USING fts5(text, tokenize = 'unicode61');
+    CREATE TABLE chunk_vectors (
+      chunk_id INTEGER PRIMARY KEY,
+      dim INTEGER NOT NULL,
+      vector BLOB NOT NULL
+    );
+    CREATE TABLE parsed_documents (
+      file_id TEXT PRIMARY KEY,
+      doc_id TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      parser_fingerprint TEXT NOT NULL,
+      text TEXT NOT NULL,
+      parser_used TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  db.prepare(
+    "INSERT INTO workspaces VALUES (?, ?, ?, ?, ?)",
+  ).run("ws_blog", "/tmp/blog", "blog-public", "deep-index", 0);
+  db.prepare(
+    "INSERT INTO workspaces VALUES (?, ?, ?, ?, ?)",
+  ).run("ws_notes", "/tmp/notes", "ws:notes", "deep-index", 1);
+
+  db.prepare(
+    "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+  ).run(
+    "f_pub",
+    "doc_tarjan",
+    "ws_blog",
+    "posts/tarjan.md",
+    "text/markdown",
+    512,
+    "blake3:pub11111111",
+    "deep-index",
+    "blog-public",
+    "indexed",
+    "2026-12-01T10:00:00Z",
+    "2026-12-01T10:01:00Z",
+    null,
+  );
+  db.prepare(
+    "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+  ).run(
+    "f_priv",
+    "doc_secret",
+    "ws_notes",
+    "notes/harness.pdf",
+    "application/pdf",
+    2048,
+    "blake3:priv2222222",
+    "deep-index",
+    "ws:notes",
+    "indexed",
+    "2026-12-02T10:00:00Z",
+    "2026-12-02T10:01:00Z",
+    null,
+  );
+
+  // Two overlapping chunks for doc_tarjan
+  const c1 = db
+    .prepare(
+      "INSERT INTO chunks (file_id, doc_id, workspace_id, rel_path, start_line, end_line, title, text, content_hash, heading, chunk_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      "f_pub",
+      "doc_tarjan",
+      "ws_blog",
+      "posts/tarjan.md",
+      1,
+      3,
+      "Tarjan 强连通分量",
+      "# Tarjan 算法\nTarjan 用于求有向图强连通分量\n维护 dfn 与 low 数组",
+      "blake3:pub11111111",
+      "Tarjan 算法",
+      0,
+    );
+  const c2 = db
+    .prepare(
+      "INSERT INTO chunks (file_id, doc_id, workspace_id, rel_path, start_line, end_line, title, text, content_hash, heading, chunk_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      "f_pub",
+      "doc_tarjan",
+      "ws_blog",
+      "posts/tarjan.md",
+      3,
+      5,
+      "Tarjan 强连通分量",
+      "维护 dfn 与 low 数组\n当 low[v] == dfn[u] 时出栈\n复杂度 O(V+E)",
+      "blake3:pub11111111",
+      "Tarjan 算法 > 复杂度",
+      1,
+    );
+  const c3 = db
+    .prepare(
+      "INSERT INTO chunks (file_id, doc_id, workspace_id, rel_path, start_line, end_line, title, text, content_hash, heading, chunk_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      "f_priv",
+      "doc_secret",
+      "ws_notes",
+      "notes/harness.pdf",
+      1,
+      3,
+      "Harness Engineering 论文笔记",
+      "Agent Harness 设计强调工具编排、上下文压缩与沙盒边界",
+      "blake3:priv2222222",
+      "核心结论",
+      0,
+    );
+
+  db.prepare("INSERT INTO chunk_fts (rowid, text) VALUES (?, ?)").run(
+    Number(c1.lastInsertRowid),
+    tokenizeForFts("Tarjan 算法\n# Tarjan 算法\nTarjan 用于求有向图强连通分量\n维护 dfn 与 low 数组"),
+  );
+  db.prepare("INSERT INTO chunk_fts (rowid, text) VALUES (?, ?)").run(
+    Number(c2.lastInsertRowid),
+    tokenizeForFts("Tarjan 算法 > 复杂度\n维护 dfn 与 low 数组\n当 low[v] == dfn[u] 时出栈\n复杂度 O(V+E)"),
+  );
+  db.prepare("INSERT INTO chunk_fts (rowid, text) VALUES (?, ?)").run(
+    Number(c3.lastInsertRowid),
+    tokenizeForFts("核心结论\nAgent Harness 设计强调工具编排、上下文压缩与沙盒边界"),
+  );
+
+  // Vectors for hybrid search test (4-dim)
+  db.prepare("INSERT INTO chunk_vectors (chunk_id, dim, vector) VALUES (?, ?, ?)").run(
+    Number(c1.lastInsertRowid),
+    4,
+    vectorBlob([1, 0, 0, 0]),
+  );
+  db.prepare("INSERT INTO chunk_vectors (chunk_id, dim, vector) VALUES (?, ?, ?)").run(
+    Number(c3.lastInsertRowid),
+    4,
+    vectorBlob([0, 1, 0, 0]),
+  );
+
+  // Cached rich document text for doc_secret
+  db.prepare(
+    "INSERT INTO parsed_documents VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).run(
+    "f_priv",
+    "doc_secret",
+    "blake3:priv2222222",
+    "builtin",
+    "第一行：标题\n第二行：Harness 架构\n第三行：上下文压缩\n第四行：安全红线",
+    "builtin",
+    "2026-12-02T10:01:00Z",
+  );
+
+  db.prepare(
+    "INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(
+    "chg_1",
+    "ws_notes",
+    "f_priv",
+    "notes/harness.pdf",
+    "added",
+    null,
+    "blake3:priv2222222",
+    "2026-12-02T10:00:00Z",
+    "2026-12-02T10:01:00Z",
+    "ws:notes",
+  );
+
+  db.close();
+  return dbPath;
+}
+
+test("FTS query builders tokenize CJK and progressive relaxed queries safely", () => {
+  assert.equal(buildSqliteFtsQuery("Tarjan 强连通分量"), '"tarjan" AND "强 连 通 分 量"');
+  const relaxed = buildSqliteRelaxedFtsQuery("请问 Harness 上下文压缩 怎么做？");
+  assert.ok(relaxed);
+  assert.ok(relaxed.strong_terms.includes("harness"));
+  assert.ok(relaxed.strong_terms.includes("上下文压缩"));
+  assert.ok(relaxed.fts_expr.includes("OR"));
+});
+
+test("createSqliteReadonlySavaletdClient enforces visible_scopes and supports CJK search + adjacent context + slice", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-client-"));
+  try {
+    const dbPath = createFixtureDb(dir);
+    const client = createSqliteReadonlySavaletdClient({ sqlite_path: dbPath });
+
+    // Health check
+    const health = await client.health();
+    assert.equal(health.workspaces_ready, 2);
+    assert.match(health.version, /sqlite-readonly/);
+
+    // Guest cannot see private workspace docs in catalog, search, or slice
+    const guestCatalog = await client.listCatalog({
+      visible_scopes: ["blog-public"],
+      limit: 20,
+      offset: 0,
+    });
+    assert.equal(guestCatalog.total, 1);
+    assert.equal(guestCatalog.files[0]?.doc_id, "doc_tarjan");
+
+    const guestSearch = await client.searchIndex({
+      visible_scopes: ["blog-public"],
+      query: "Harness 上下文压缩",
+      mode: "hybrid",
+      top_k: 5,
+    });
+    assert.equal(guestSearch.hits.length, 0);
+
+    await assert.rejects(
+      () =>
+        client.sliceDocument({
+          visible_scopes: ["blog-public"],
+          doc_id: "doc_secret",
+          start_line: 1,
+          end_line: 3,
+        }),
+      (err: unknown) => err instanceof IpcClientError && err.reason_code === "SCOPE_FORBIDDEN",
+    );
+
+    // Owner searches across both scopes with adjacent_chunks deduplication
+    const ownerSearch = await client.searchIndex({
+      visible_scopes: ["blog-public", "ws:notes"],
+      query: "强连通分量",
+      mode: "lexical",
+      top_k: 5,
+      adjacent_chunks: 1,
+      include_diagnostics: true,
+    });
+    assert.equal(ownerSearch.hits.length, 1);
+    assert.equal(ownerSearch.hits[0]?.doc_id, "doc_tarjan");
+    // Line 3 overlapped between chunk 1 (1-3) and chunk 2 (3-5); context_after should start at line 4 without duplicating line 3.
+    assert.ok(ownerSearch.hits[0]?.context_after?.includes("当 low[v] == dfn[u]"));
+    assert.ok(!ownerSearch.hits[0]?.context_after?.includes("维护 dfn 与 low 数组"));
+    assert.equal(ownerSearch.diagnostics?.effective_mode, "lexical");
+
+    // Slice from chunks (doc_tarjan has no parsed_documents row)
+    const tarjanSlice = await client.sliceDocument({
+      visible_scopes: ["blog-public"],
+      doc_id: "doc_tarjan",
+      start_line: 2,
+      end_line: 4,
+    });
+    assert.equal(tarjanSlice.evidence.locator.start_line, 2);
+    assert.equal(tarjanSlice.evidence.locator.end_line, 4);
+    assert.equal(tarjanSlice.evidence.text.split("\n").length, 3);
+    assert.equal(tarjanSlice.next_cursor, "line:5");
+
+    // Slice from parsed_documents (rich PDF doc_secret)
+    const pdfSlice = await client.sliceDocument({
+      visible_scopes: ["ws:notes"],
+      doc_id: "doc_secret",
+      start_line: 2,
+      end_line: 3,
+    });
+    assert.match(pdfSlice.evidence.text, /Harness 架构/);
+    assert.match(pdfSlice.evidence.text, /上下文压缩/);
+
+    // Write / scan operations strictly rejected in read-only mode
+    await assert.rejects(
+      () => client.scanWorkspace({ workspace_id: "ws_notes", mode: "incremental" }),
+      (err: unknown) => err instanceof IpcClientError && err.code === "DAEMON_REQUIRED",
+    );
+    const pathDecision = await client.checkPath({
+      visible_scopes: ["ws:notes"],
+      workspace_id: "ws_notes",
+      rel_path: "a.md",
+      op: "write_note",
+    });
+    assert.equal(pathDecision.allowed, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("createSqliteReadonlySavaletdClient performs vector RRF when embedding endpoint responds and degrades smoothly offline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-vec-"));
+  try {
+    const dbPath = createFixtureDb(dir);
+
+    // Mock Ollama /api/embed returning [0, 1, 0, 0] -> matches doc_secret semantically even without lexical match!
+    const hybridClient = createSqliteReadonlySavaletdClient({
+      sqlite_path: dbPath,
+      embedding: { url: "http://127.0.0.1:11434/api/embed", model: "qwen3-embedding:0.6b" },
+      fetch_impl: async () =>
+        new Response(JSON.stringify({ embeddings: [[0, 1, 0, 0]] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+
+    const semantic = await hybridClient.searchIndex({
+      visible_scopes: ["blog-public", "ws:notes"],
+      query: "unrelated semantic query",
+      mode: "hybrid",
+      top_k: 3,
+      include_diagnostics: true,
+    });
+    assert.equal(semantic.hits.length, 1);
+    assert.equal(semantic.hits[0]?.doc_id, "doc_secret");
+    assert.equal(semantic.diagnostics?.effective_mode, "hybrid");
+    assert.equal(semantic.diagnostics?.vector_hits, 1);
+
+    // Offline embedding endpoint degrades seamlessly to lexical
+    const degradedClient = createSqliteReadonlySavaletdClient({
+      sqlite_path: dbPath,
+      embedding: { url: "http://127.0.0.1:11434/api/embed", model: "qwen3-embedding:0.6b" },
+      fetch_impl: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    const fallbackRes = await degradedClient.searchIndex({
+      visible_scopes: ["blog-public", "ws:notes"],
+      query: "Tarjan",
+      mode: "hybrid",
+      top_k: 3,
+      include_diagnostics: true,
+    });
+    assert.ok(fallbackRes.hits.length >= 1);
+    assert.equal(fallbackRes.diagnostics?.effective_mode, "lexical");
+    assert.equal(fallbackRes.diagnostics?.vector_available, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("createResilientSavaletdClient falls back on network failure but never bypasses policy errors", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-resilient-"));
+  try {
+    const dbPath = createFixtureDb(dir);
+    let httpCalls = 0;
+    const offlineHttp: SavaletdClient = {
+      async health() {
+        httpCalls += 1;
+        throw new IpcClientError("IPC_NETWORK_ERROR", "ECONNREFUSED");
+      },
+      async scanWorkspace() {
+        throw new IpcClientError("IPC_NETWORK_ERROR", "ECONNREFUSED");
+      },
+      async listCatalog() {
+        httpCalls += 1;
+        throw new IpcClientError("IPC_NETWORK_ERROR", "ECONNREFUSED");
+      },
+      async recentChanges() {
+        httpCalls += 1;
+        throw new IpcClientError("IPC_NETWORK_ERROR", "ECONNREFUSED");
+      },
+      async searchIndex() {
+        httpCalls += 1;
+        throw new IpcClientError("IPC_NETWORK_ERROR", "ECONNREFUSED");
+      },
+      async sliceDocument() {
+        httpCalls += 1;
+        throw new IpcClientError("SCOPE_FORBIDDEN", "denied", { reason_code: "SCOPE_FORBIDDEN" });
+      },
+      async checkPath() {
+        throw new IpcClientError("IPC_NETWORK_ERROR", "ECONNREFUSED");
+      },
+    };
+
+    let fakeNow = 10_000;
+    const resilient = createResilientSavaletdClient({
+      http_client: offlineHttp,
+      sqlite_path: dbPath,
+      daemon_retry_ms: 5000,
+      now: () => fakeNow,
+    });
+
+    // First read probes daemon -> falls back to sqlite_readonly
+    const res1 = await resilient.searchIndex({
+      visible_scopes: ["blog-public"],
+      query: "Tarjan",
+      mode: "lexical",
+      top_k: 3,
+    });
+    assert.ok(res1.hits.length >= 1);
+    assert.equal(resilient.lastMode(), "sqlite_readonly");
+    assert.equal(httpCalls, 1);
+
+    // Second read within retry window goes straight to SQLite without wasting a probe
+    const res2 = await resilient.health();
+    assert.equal(res2.workspaces_ready, 2);
+    assert.equal(httpCalls, 1);
+
+    // After retry cooldown, daemon error SCOPE_FORBIDDEN MUST propagate (never fallback!)
+    fakeNow += 6000;
+    await assert.rejects(
+      () =>
+        resilient.sliceDocument({
+          visible_scopes: ["blog-public"],
+          doc_id: "doc_tarjan",
+          start_line: 1,
+          end_line: 2,
+        }),
+      (err: unknown) => err instanceof IpcClientError && err.code === "SCOPE_FORBIDDEN",
+    );
+    assert.equal(httpCalls, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

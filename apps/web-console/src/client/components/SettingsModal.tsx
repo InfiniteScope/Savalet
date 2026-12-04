@@ -187,10 +187,11 @@ const NAV_GROUPS: SettingsNavGroup[] = [
       {
         id: "interop",
         label: "跨端接入",
-        heading: "跨端接入（MCP）",
-        subtitle: "一键生成 Claude Code、OpenCode、Codex、Kimi Code 等外部 Harness 配置片段。",
+        heading: "跨端接入与镜像",
+        subtitle: "自由选择无服务 CLI+Skill、离线直读 MCP stdio、常驻 HTTP 或静态上下文镜像导出。",
         ownerOnly: true,
-        keywords: "mcp 跨端 接入 claude opencode codex kimi deepseek antigravity stdio http brief",
+        keywords:
+          "mcp 跨端 接入 cli skill 离线 sqlite context pack 镜像 导出 claude opencode codex kimi deepseek antigravity stdio http brief",
         icon: (s) => <PlugIcon width={s} height={s} />,
       },
       {

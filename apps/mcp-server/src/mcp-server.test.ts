@@ -978,3 +978,14 @@ test("createMcpHttpHandler supports dynamic allowed_scopes getter for newly moun
     ]);
   });
 });
+
+test("loadMcpEnvOptions discovers sqlite_path for offline direct-SQLite fallback", () => {
+  const opts = loadMcpEnvOptions({
+    SAVALET_IPC_ENDPOINT: "http://127.0.0.1:18788",
+    SAVALET_SQLITE_PATH: "C:/tmp/custom-savalet.sqlite",
+    SAVALET_MCP_ALLOWED_SCOPES: "blog-public,ws:notes",
+  });
+  assert.equal(opts.ipc_endpoint, "http://127.0.0.1:18788");
+  assert.match(opts.sqlite_path.replace(/\\/g, "/"), /custom-savalet\.sqlite$/);
+  assert.deepEqual(opts.allowed_scopes, ["blog-public", "ws:notes"]);
+});

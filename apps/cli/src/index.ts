@@ -1,36 +1,52 @@
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import type {
   Answer,
   RequestContext,
   SavaletdClient,
+  SearchMode,
   UserProfileEntry,
   UserProfileExport,
   UserProfileStatus,
 } from "@savalet/contracts";
+import { createResilientSavaletdClient } from "@savalet/contracts";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
 import { handleRequest } from "@savalet/orchestrator";
 import { executeApprovedNoteWrite, type LocalNoteWriteResult } from "@savalet/plugin-local-notes";
 import {
   ApprovalCapturingRuntime,
   ConfigError,
+  ContextBriefError,
+  ContextPackError,
+  buildContextBrief,
   buildOwnerContext,
+  compileContextPack,
+  createCorpusProfileService,
   createDefaultAppServices,
   createIpcClient,
+  createKnowledgeOrgStore,
   createLlmGateway,
   createOrchestratorDeps,
   createPluginRuntime,
   createSavaletServer,
+  createUserProfileService,
+  discoverLoopbackEmbeddingEndpoint,
   loadAppConfig,
   noteScopeForWorkspace,
   ownerVisibleScopes,
   readOwnerToken,
+  redactText,
   workspaceRoot,
+  writeContextPackToDir,
   type AppRequestHandler,
   type PluginRuntime,
   type SavaletAppConfig,
 } from "@savalet/app-server";
 import {
+  INTEGRATE_CLI_COMMAND,
   INTEGRATE_SKILL_PATH,
   INTEGRATE_TARGETS,
   runIntegrate,
@@ -351,6 +367,15 @@ const CLI_OPTIONS = {
   help: { type: "boolean" as const, short: "h" },
   version: { type: "boolean" as const, short: "v" },
   workspace: { type: "string" as const, short: "w" },
+  partition: { type: "string" as const, short: "p" },
+  domain: { type: "string" as const, short: "d" },
+  mode: { type: "string" as const },
+  "top-k": { type: "string" as const },
+  "max-chars": { type: "string" as const },
+  "no-profile": { type: "boolean" as const },
+  start: { type: "string" as const },
+  end: { type: "string" as const },
+  out: { type: "string" as const, short: "o" },
   full: { type: "boolean" as const },
   id: { type: "string" as const },
   scope: { type: "string" as const },
@@ -390,13 +415,16 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
 const USAGE = `Savalet（知侍）本地 CLI
 
 用法：
+  savalet brief "<查询>" [--domain <场景>] [--partition <分区>] [--workspace <id>] [--mode hybrid|lexical|vector] [--top-k <n>] [--max-chars <n>] [--no-profile] [--format md|json]
+  savalet slice <doc_id> [--start <行号>] [--end <行号>] [--format md|json]
+  savalet export-pack [--out <目录>] [--domain <场景>] [--include-drafts] [--format md|json]
   savalet scan [--workspace <id>] [--full] [--config <path>]
   savalet ask "<问题>" [--workspace <id>] [--config <path>]
   savalet profile list [--status draft|active|rejected] [--scope <scope>]
   savalet profile confirm --id <entry_id>
   savalet profile reject --id <entry_id>
   savalet profile export [--scope <scope1,scope2>] [--format json|md] [--exclude-drafts]
-  savalet integrate [${INTEGRATE_TARGETS.join("|")}|all] [--transport stdio|http] [--url <serverUrl>] [--format json|text]
+  savalet integrate [${INTEGRATE_TARGETS.join("|")}|all] [--transport cli-skill|stdio|http] [--url <serverUrl>] [--format json|text]
   savalet serve [--config <path>]
 
 全局选项：
@@ -405,8 +433,10 @@ const USAGE = `Savalet（知侍）本地 CLI
   --help, -h        显示帮助
   --version, -v     显示版本
 
-接入说明：
-  - savalet integrate 只输出 MCP 配置模板，HTTP 模式使用 \${SAVALET_OWNER_TOKEN} 占位符；
+无服务离线直读说明：
+  - savalet brief / slice / export-pack 优先连接常驻 savaletd；若未启动后台服务，
+    会自动以只读模式直连本地 savalet.sqlite 与用户画像（毫秒级响应，无需开守护进程）；
+  - savalet integrate 支持 cli-skill（免服务最低 Token）、stdio（离线直读兜底）与 http 三种模式；
   - 通用技能文件：${INTEGRATE_SKILL_PATH}。
 
 安全说明：
@@ -652,6 +682,349 @@ async function commandProfile(runtime: CliRuntime, parsed: ParsedCliCommand): Pr
   return 2;
 }
 
+// ---------- 方案一 / 方案三：无守护进程直读命令（brief / slice / export-pack） ----------
+
+function resolveCliSavaletRoot(cwd: string, env: Record<string, string | undefined>): string {
+  const explicitHome = env.SAVALET_HOME?.trim();
+  if (explicitHome) return resolve(explicitHome);
+  if (
+    existsSync(resolve(cwd, "config/savalet.local.yaml")) ||
+    existsSync(resolve(cwd, "config/savalet.local.yml"))
+  ) {
+    return cwd;
+  }
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const repoRoot = resolve(moduleDir, "../../..");
+  if (
+    existsSync(resolve(repoRoot, "config/savalet.local.yaml")) ||
+    existsSync(resolve(repoRoot, "config/savalet.local.yml")) ||
+    existsSync(resolve(repoRoot, "config/savalet.example.yaml"))
+  ) {
+    return repoRoot;
+  }
+  return cwd;
+}
+
+interface LightweightOfflineContext {
+  config: SavaletAppConfig;
+  root_dir: string;
+  data_dir: string;
+  ipc: SavaletdClient & { lastMode?: () => "daemon" | "sqlite_readonly" | "none" };
+  allowed_scopes: string[];
+  knowledge_org: ReturnType<typeof createKnowledgeOrgStore>;
+  profile_user: ReturnType<typeof createUserProfileService>;
+  profile_corpus: ReturnType<typeof createCorpusProfileService>;
+}
+
+function createLightweightContext(
+  parsed: ParsedCliCommand,
+  providedRuntime?: CliRuntime,
+): LightweightOfflineContext {
+  const env = process.env;
+  if (providedRuntime) {
+    const dataDir = resolve(providedRuntime.cwd, providedRuntime.config.storage.data_dir);
+    const knowledgeOrg = createKnowledgeOrgStore({
+      file_path: join(dataDir, "knowledge-org.json"),
+      persist: false,
+    });
+    knowledgeOrg.syncWithWorkspaces(providedRuntime.config.workspaces, { persist: false });
+    return {
+      config: providedRuntime.config,
+      root_dir: providedRuntime.cwd,
+      data_dir: dataDir,
+      ipc: providedRuntime.ipc,
+      allowed_scopes: ownerVisibleScopes(providedRuntime.config),
+      knowledge_org: knowledgeOrg,
+      profile_user: createUserProfileService({
+        storage_path: join(dataDir, "user-profile.json"),
+      }),
+      profile_corpus: createCorpusProfileService({
+        storage_path: join(dataDir, "corpus-profiles.json"),
+        ipc: providedRuntime.ipc,
+      }),
+    };
+  }
+
+  const rootDir = resolveCliSavaletRoot(process.cwd(), env);
+  const loaded = loadAppConfig({
+    ...(parsed.config_path ? { config_path: parsed.config_path } : {}),
+    cwd: rootDir,
+    env,
+  });
+  const config = loaded.config;
+  const dataDir = resolve(rootDir, config.storage.data_dir);
+  const sqlitePath = env.SAVALET_SQLITE_PATH?.trim()
+    ? resolve(env.SAVALET_SQLITE_PATH.trim())
+    : resolve(rootDir, config.storage.sqlite_path);
+  const embedding = discoverLoopbackEmbeddingEndpoint(dataDir);
+  const ipc = createResilientSavaletdClient({
+    ipc_endpoint: config.ipc.endpoint,
+    sqlite_path: sqlitePath,
+    embedding,
+  });
+  const knowledgeOrg = createKnowledgeOrgStore({
+    file_path: join(dataDir, "knowledge-org.json"),
+    persist: false,
+  });
+  knowledgeOrg.syncWithWorkspaces(config.workspaces, { persist: false });
+
+  return {
+    config,
+    root_dir: rootDir,
+    data_dir: dataDir,
+    ipc,
+    allowed_scopes: ownerVisibleScopes(config),
+    knowledge_org: knowledgeOrg,
+    profile_user: createUserProfileService({
+      storage_path: join(dataDir, "user-profile.json"),
+    }),
+    profile_corpus: createCorpusProfileService({
+      storage_path: join(dataDir, "corpus-profiles.json"),
+      ipc,
+    }),
+  };
+}
+
+function parsePositiveIntOption(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  flag: string,
+): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string" || !/^\d+$/.test(value.trim())) {
+    throw new CliError("INVALID_ARGUMENTS", `${flag} 必须是正整数`, 2);
+  }
+  const n = Number.parseInt(value.trim(), 10);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    throw new CliError("INVALID_ARGUMENTS", `${flag} 必须在 ${min} 到 ${max} 之间`, 2);
+  }
+  return n;
+}
+
+async function commandBrief(
+  parsed: ParsedCliCommand,
+  io: CliIo,
+  providedRuntime?: CliRuntime,
+): Promise<number> {
+  const query = parsed.positionals.slice(1).join(" ").trim();
+  if (query.length === 0) {
+    io.err('用法：savalet brief "<查询>" [--domain <场景>] [--partition <分区>] [--top-k <n>] [--format md|json]');
+    return 2;
+  }
+  const formatRaw = typeof parsed.values.format === "string" ? parsed.values.format.trim().toLowerCase() : "md";
+  if (formatRaw !== "md" && formatRaw !== "markdown" && formatRaw !== "json") {
+    io.err("--format 只允许 md 或 json。");
+    return 2;
+  }
+  const modeRaw = typeof parsed.values.mode === "string" ? parsed.values.mode.trim().toLowerCase() : "hybrid";
+  if (modeRaw !== "hybrid" && modeRaw !== "lexical" && modeRaw !== "vector") {
+    io.err("--mode 只允许 hybrid、lexical 或 vector。");
+    return 2;
+  }
+  const topK = parsePositiveIntOption(parsed.values["top-k"], 5, 1, 10, "--top-k");
+  const maxChars = parsePositiveIntOption(parsed.values["max-chars"], 6000, 400, 24000, "--max-chars");
+  const includeProfile = parsed.values["no-profile"] !== true;
+  const domain = typeof parsed.values.domain === "string" ? parsed.values.domain.trim() : undefined;
+
+  const ctx = createLightweightContext(parsed, providedRuntime);
+  let allowedScopes = [...ctx.allowed_scopes];
+  let workspaceId = typeof parsed.values.workspace === "string" ? parsed.values.workspace.trim() : undefined;
+
+  if (typeof parsed.values.scope === "string" && parsed.values.scope.trim().length > 0) {
+    const requested = parseScopeFilter(parsed.values.scope) ?? [];
+    const filtered = requested.filter((s) => allowedScopes.includes(s));
+    if (filtered.length === 0) {
+      io.err(`指定的作用域不在允许范围内：${parsed.values.scope}`);
+      return 2;
+    }
+    allowedScopes = filtered;
+  }
+
+  if (typeof parsed.values.partition === "string" && parsed.values.partition.trim().length > 0) {
+    const needle = parsed.values.partition.trim().toLowerCase();
+    const partitions = ctx.knowledge_org.list().partitions;
+    const match = partitions.find(
+      (p) =>
+        p.id.toLowerCase() === needle ||
+        p.name.toLowerCase() === needle ||
+        p.scope.toLowerCase() === needle ||
+        p.scope.replace(/^ws:/, "").toLowerCase() === needle,
+    );
+    if (!match) {
+      const names = partitions.map((p) => p.name).join("、");
+      io.err(`未找到知识库分区：${parsed.values.partition}${names ? `（可选：${names}）` : ""}`);
+      return 2;
+    }
+    if (!allowedScopes.includes(match.scope)) {
+      io.err(`分区 ${match.name} 所属作用域 ${match.scope} 不在允许范围内`);
+      return 2;
+    }
+    allowedScopes = [match.scope];
+    if (!workspaceId && match.roots.length === 1) {
+      workspaceId = match.roots[0]!.workspace_id;
+    }
+  }
+
+  try {
+    const response = await buildContextBrief(
+      {
+        ipc: ctx.ipc,
+        allowed_scopes: allowedScopes,
+        profile_user: ctx.profile_user,
+        role: "owner",
+        user_id: "owner",
+      },
+      {
+        query,
+        ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        ...(domain ? { domain } : {}),
+        include_profile: includeProfile,
+        max_evidence: topK,
+        max_chars: maxChars,
+        mode: modeRaw as SearchMode,
+      } as Parameters<typeof buildContextBrief>[1],
+    );
+    const backendMode = typeof ctx.ipc.lastMode === "function" ? ctx.ipc.lastMode() : "daemon";
+    if (formatRaw === "json") {
+      io.out(JSON.stringify({ ...response, backend_mode: backendMode }, null, 2));
+    } else {
+      io.out(response.rendered_markdown.trimEnd());
+    }
+    return 0;
+  } catch (error) {
+    if (error instanceof ContextBriefError) {
+      io.err(error.message);
+      return error.code === "INVALID_ARGUMENTS" ? 2 : 1;
+    }
+    io.err(error instanceof Error ? error.message : "上下文简报检索失败");
+    return 1;
+  }
+}
+
+async function commandSlice(
+  parsed: ParsedCliCommand,
+  io: CliIo,
+  providedRuntime?: CliRuntime,
+): Promise<number> {
+  const docId = (parsed.positionals[1] ?? "").trim();
+  if (!docId) {
+    io.err("用法：savalet slice <doc_id> [--start <行号>] [--end <行号>] [--format md|json]");
+    return 2;
+  }
+  const formatRaw = typeof parsed.values.format === "string" ? parsed.values.format.trim().toLowerCase() : "md";
+  if (formatRaw !== "md" && formatRaw !== "markdown" && formatRaw !== "json") {
+    io.err("--format 只允许 md 或 json。");
+    return 2;
+  }
+  const startLine = parsePositiveIntOption(parsed.values.start, 1, 1, 1_000_000, "--start");
+  const endLine = parsePositiveIntOption(parsed.values.end, startLine + 79, startLine, startLine + 399, "--end");
+
+  const ctx = createLightweightContext(parsed, providedRuntime);
+  try {
+    const result = await ctx.ipc.sliceDocument({
+      visible_scopes: ctx.allowed_scopes,
+      doc_id: docId,
+      start_line: startLine,
+      end_line: endLine,
+    });
+    const ev = result.evidence;
+    const safePath = ev.locator.path ? redactText(ev.locator.path) : "-";
+    const safeText = redactText(ev.text);
+    if (formatRaw === "json") {
+      io.out(
+        JSON.stringify(
+          {
+            evidence_id: ev.evidence_id,
+            doc_id: ev.doc_id,
+            title: redactText(ev.title),
+            path: safePath,
+            start_line: ev.locator.start_line ?? startLine,
+            end_line: ev.locator.end_line ?? endLine,
+            visibility: ev.visibility,
+            text: safeText,
+            truncated: result.truncated,
+            ...(result.next_cursor ? { next_cursor: result.next_cursor } : {}),
+            backend_mode: typeof ctx.ipc.lastMode === "function" ? ctx.ipc.lastMode() : "daemon",
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      const header = `# [${ev.evidence_id}] ${redactText(ev.title)}\n位置：${safePath}:L${ev.locator.start_line ?? startLine}-L${ev.locator.end_line ?? endLine} · doc_id=${ev.doc_id} · ${ev.visibility}`;
+      const tail = result.next_cursor ? `\n\n> 续读游标：\`${result.next_cursor}\`` : "";
+      io.out(`${header}\n\n${safeText}${tail}`);
+    }
+    return 0;
+  } catch (error) {
+    io.err(error instanceof Error ? error.message : "文档切片失败");
+    return 1;
+  }
+}
+
+async function commandExportPack(
+  parsed: ParsedCliCommand,
+  io: CliIo,
+  providedRuntime?: CliRuntime,
+): Promise<number> {
+  const formatRaw = typeof parsed.values.format === "string" ? parsed.values.format.trim().toLowerCase() : "md";
+  if (formatRaw !== "md" && formatRaw !== "markdown" && formatRaw !== "json") {
+    io.err("--format 只允许 md 或 json。");
+    return 2;
+  }
+  const domain = typeof parsed.values.domain === "string" ? parsed.values.domain.trim() : undefined;
+  const includeDrafts = parsed.values["include-drafts"] === true;
+  const outDir = typeof parsed.values.out === "string" ? parsed.values.out.trim() : "";
+
+  const ctx = createLightweightContext(parsed, providedRuntime);
+  const org = ctx.knowledge_org.list();
+  try {
+    const rawMode = typeof ctx.ipc.lastMode === "function" ? ctx.ipc.lastMode() : "unknown";
+    const pack = await compileContextPack({
+      ipc: ctx.ipc,
+      allowed_scopes: ctx.allowed_scopes,
+      groups: org.groups,
+      partitions: org.partitions,
+      profile_user: ctx.profile_user,
+      profile_corpus: ctx.profile_corpus,
+      user_id: "owner",
+      ...(domain ? { domain } : {}),
+      include_drafts: includeDrafts,
+      source_mode: rawMode === "daemon" || rawMode === "sqlite_readonly" ? rawMode : "unknown",
+    });
+
+    if (outDir.length > 0) {
+      const written = writeContextPackToDir(pack, outDir);
+      if (formatRaw === "json") {
+        io.out(JSON.stringify({ stats: pack.stats, ...written }, null, 2));
+      } else {
+        io.out(
+          `已导出静态上下文镜像至：${written.target_dir}\n` +
+            `包含 ${written.written_files.length} 个文件（${pack.stats.partitions_count} 个分区，${pack.stats.documents_count} 篇编目文档，${pack.stats.profile_entries_count} 条画像偏好，共 ${written.total_bytes} 字节）：\n` +
+            written.written_files.map((f) => `  - ${f.rel_path} (${f.bytes} B)`).join("\n"),
+        );
+      }
+      return 0;
+    }
+
+    if (formatRaw === "json") {
+      io.out(JSON.stringify(pack, null, 2));
+    } else {
+      io.out(pack.combined_markdown.trimEnd());
+    }
+    return 0;
+  } catch (error) {
+    if (error instanceof ContextPackError) {
+      io.err(error.message);
+      return 2;
+    }
+    io.err(error instanceof Error ? error.message : "导出静态上下文镜像失败");
+    return 1;
+  }
+}
+
 export async function runCli(
   argv: readonly string[],
   providedRuntime?: CliRuntime,
@@ -690,6 +1063,30 @@ export async function runCli(
       },
       io,
     );
+  }
+
+  // 方案一 / 方案三：无守护进程轻量命令，跳过 LLM Gateway / 插件装配，毫秒级直读 SQLite 或常驻 IPC。
+  if (
+    parsed.command === "brief" ||
+    parsed.command === "slice" ||
+    parsed.command === "export-pack"
+  ) {
+    try {
+      if (parsed.command === "brief") return await commandBrief(parsed, io, providedRuntime);
+      if (parsed.command === "slice") return await commandSlice(parsed, io, providedRuntime);
+      return await commandExportPack(parsed, io, providedRuntime);
+    } catch (error) {
+      if (error instanceof CliError) {
+        io.err(error.message);
+        return error.exit_code;
+      }
+      if (error instanceof ConfigError) {
+        io.err(error.message);
+        return 2;
+      }
+      io.err(error instanceof Error ? error.message : "命令执行失败");
+      return 1;
+    }
   }
 
   let runtime: CliRuntime;
@@ -752,6 +1149,7 @@ export async function main(
 // ---------- 第三波次：一键接入生成器对外导出 ----------
 
 export {
+  INTEGRATE_CLI_COMMAND,
   INTEGRATE_DEFAULT_SERVER_URL,
   INTEGRATE_SKILL_PATH,
   INTEGRATE_STDIO_COMMAND,

@@ -103,6 +103,11 @@ import {
 } from "./runtime.ts";
 import { KnowledgeOrgError, createKnowledgeOrgStore } from "./knowledge-org.ts";
 import {
+  ContextPackError,
+  compileContextPack,
+  writeContextPackToDir,
+} from "./context-pack.ts";
+import {
   createSavaletLogger,
   type LogLevel,
   type LogSource,
@@ -4834,6 +4839,96 @@ export async function createSavaletServer(
       sendFailure(res, 400, "INVALID_MAINTENANCE_ACTION", {
         allowed: ["clear_attachments", "prune_old_logs"],
       });
+      return;
+    }
+
+    if (path === "/api/admin/context-pack/preview") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      try {
+        const domainParam = url.searchParams.get("domain") ?? undefined;
+        const includeDrafts = url.searchParams.get("include_drafts") === "1";
+        const org = knowledgeOrg.list();
+        const pack = await compileContextPack({
+          ipc: options.ipc,
+          allowed_scopes: ownerVisibleScopes(config),
+          groups: org.groups,
+          partitions: org.partitions,
+          ...(services.profile_user ? { profile_user: services.profile_user } : {}),
+          ...(services.corpus_profile ? { profile_corpus: services.corpus_profile } : {}),
+          user_id: OWNER_USER_ID,
+          ...(domainParam ? { domain: domainParam } : {}),
+          include_drafts: includeDrafts,
+          source_mode: "daemon",
+          now: clock,
+        });
+        sendJson(res, 200, {
+          schema_version: pack.schema_version,
+          generated_at: pack.generated_at,
+          domain_filter: pack.domain_filter,
+          include_drafts: pack.include_drafts,
+          stats: pack.stats,
+          files: pack.files.map((f) => ({ rel_path: f.rel_path, bytes: f.bytes })),
+          combined_markdown: pack.combined_markdown,
+        });
+      } catch (error) {
+        if (error instanceof ContextPackError) {
+          sendFailure(res, error.status, error.code, { message: error.message });
+          return;
+        }
+        sendFailure(res, 500, "CONTEXT_PACK_FAILED", {
+          message: error instanceof Error ? error.message : "生成静态上下文镜像失败",
+        });
+      }
+      return;
+    }
+
+    if (path === "/api/admin/context-pack/export") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const targetDir =
+        typeof body.value.target_dir === "string" ? body.value.target_dir.trim() : "";
+      const domainParam =
+        typeof body.value.domain === "string" ? body.value.domain.trim() : undefined;
+      const includeDrafts = body.value.include_drafts === true;
+      try {
+        const org = knowledgeOrg.list();
+        const pack = await compileContextPack({
+          ipc: options.ipc,
+          allowed_scopes: ownerVisibleScopes(config),
+          groups: org.groups,
+          partitions: org.partitions,
+          ...(services.profile_user ? { profile_user: services.profile_user } : {}),
+          ...(services.corpus_profile ? { profile_corpus: services.corpus_profile } : {}),
+          user_id: OWNER_USER_ID,
+          ...(domainParam ? { domain: domainParam } : {}),
+          include_drafts: includeDrafts,
+          source_mode: "daemon",
+          now: clock,
+        });
+        const written = writeContextPackToDir(pack, targetDir);
+        emitLog("info", "context_pack_exported", `已导出静态上下文镜像（${written.written_files.length} 个文件）`, {
+          files_count: written.written_files.length,
+          total_bytes: written.total_bytes,
+          partitions_count: pack.stats.partitions_count,
+        });
+        sendJson(res, 200, {
+          ...written,
+          stats: pack.stats,
+          generated_at: pack.generated_at,
+        });
+      } catch (error) {
+        if (error instanceof ContextPackError) {
+          sendFailure(res, error.status, error.code, { message: error.message });
+          return;
+        }
+        sendFailure(res, 500, "CONTEXT_PACK_EXPORT_FAILED", {
+          message: error instanceof Error ? error.message : "导出静态上下文镜像失败",
+        });
+      }
       return;
     }
 

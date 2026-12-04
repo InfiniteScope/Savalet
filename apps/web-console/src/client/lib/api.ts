@@ -24,6 +24,8 @@ import type {
   ChatStreamDone,
   ChatStreamStart,
   CompactionCheckpoint,
+  ContextPackExportResult,
+  ContextPackPreviewPayload,
   DiscoverModelsResult,
   DocumentSlice,
   EmbeddingProtocol,
@@ -1340,6 +1342,32 @@ export async function runStorageMaintenance(
   return requestJson<StorageMaintenanceResult>("/api/admin/storage/maintenance", {
     method: "POST",
     body: JSON.stringify({ action }),
+  });
+}
+
+// ---------- 静态上下文镜像（Context Pack / 方案三） ----------
+
+export async function fetchContextPackPreview(options: {
+  domain?: string;
+  include_drafts?: boolean;
+} = {}): Promise<ContextPackPreviewPayload> {
+  const qs = new URLSearchParams();
+  if (options.domain && options.domain !== "all") qs.set("domain", options.domain);
+  if (options.include_drafts) qs.set("include_drafts", "1");
+  const query = qs.toString();
+  return requestJson<ContextPackPreviewPayload>(
+    query ? `/api/admin/context-pack/preview?${query}` : "/api/admin/context-pack/preview",
+  );
+}
+
+export async function exportContextPackToDirectory(input: {
+  target_dir: string;
+  domain?: string;
+  include_drafts?: boolean;
+}): Promise<ContextPackExportResult> {
+  return requestJson<ContextPackExportResult>("/api/admin/context-pack/export", {
+    method: "POST",
+    body: JSON.stringify(input),
   });
 }
 

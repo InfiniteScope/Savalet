@@ -10759,6 +10759,158 @@ button {
   white-space: pre;
 }
 
+.v2-interop-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.v2-interop-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 12px 14px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-panel);
+  color: var(--ink-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.v2-interop-mode-card:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-surface-soft);
+}
+
+.v2-interop-mode-card.active {
+  border-color: var(--accent-teal-border);
+  background: var(--accent-teal-soft);
+}
+
+.v2-interop-mode-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v2-interop-mode-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.v2-interop-mode-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-surface-soft);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.v2-interop-mode-card.active .v2-interop-mode-badge {
+  border-color: var(--accent-teal-border);
+  color: var(--accent-teal);
+}
+
+.v2-interop-mode-desc {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.v2-ctxpack-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.v2-ctxpack-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-panel);
+}
+
+.v2-ctxpack-kpi-label {
+  font-size: 12px;
+  color: var(--ink-tertiary);
+}
+
+.v2-ctxpack-kpi-val {
+  font-size: 16px;
+  font-weight: 680;
+  font-family: var(--font-mono);
+  color: var(--ink-primary);
+}
+
+.v2-ctxpack-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-ctxpack-dir-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-panel);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.v2-ctxpack-dir-input:focus {
+  outline: none;
+  border-color: var(--accent-teal);
+}
+
+.v2-ctxpack-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.v2-ctxpack-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-panel);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.v2-ctxpack-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-ctxpack-roadmap-note {
+  font-size: 12.5px;
+  color: var(--ink-tertiary);
+  line-height: 1.5;
+  padding: 2px 2px 0;
+}
+
 /* ---------- Storage & Archived Sessions Workbench ---------- */
 .v2-st-card {
   display: flex;
@@ -11189,9 +11341,13 @@ button {
 
 @media (max-width: 720px) {
   .v2-tone-grid,
+  .v2-interop-mode-grid,
   .v2-st-legend,
   .v2-about-grid {
     grid-template-columns: 1fr;
+  }
+  .v2-ctxpack-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

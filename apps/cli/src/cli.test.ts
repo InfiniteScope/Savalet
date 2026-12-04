@@ -556,3 +556,95 @@ test("default CLI runtime builds plugin tools and applies config", async (t) => 
     true,
   );
 });
+
+test("savalet brief, slice, export-pack and integrate cli-skill work offline without a running daemon", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-cli-offline-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const ipc = createMockSavaletdClient({
+    files: [
+      {
+        file_id: "f1",
+        doc_id: "doc_offline_1",
+        workspace_id: "ws_notes",
+        rel_path: "research/agent-harness.md",
+        mime: "text/markdown",
+        size_bytes: 320,
+        content_hash: "blake3:aaa111",
+        processing_depth: "deep-index",
+        visibility: "ws:notes",
+        index_state: "indexed",
+        source_updated_at: "2026-12-03T10:00:00Z",
+        indexed_at: "2026-12-03T10:01:00Z",
+        error_message: null,
+      },
+    ],
+    changes: [],
+    evidences: [
+      {
+        evidence_id: "ev_offline_1",
+        doc_id: "doc_offline_1",
+        source_type: "note",
+        source_id: "research/agent-harness.md",
+        title: "Agent Harness 设计要点",
+        locator: {
+          workspace_id: "ws_notes",
+          path: "research/agent-harness.md",
+          start_line: 1,
+          end_line: 4,
+        },
+        text: "第1行：离线直读 SQLite 模式\n第2行：免启动后台守护进程\n第3行：按预算裁剪上下文\n第4行：安全边界不降级",
+        content_version: "blake3:aaa111",
+        visibility: "ws:notes",
+        score: 0.92,
+      },
+    ],
+  });
+
+  const runtime = await makeRuntime({ notesRoot: dir, ipc });
+  const briefIo = makeIo();
+  const briefCode = await runCli(
+    ["brief", "离线直读", "--top-k", "3", "--no-profile", "--format", "json"],
+    { ...runtime, io: briefIo },
+  );
+  assert.equal(briefCode, 0);
+  const briefJson = JSON.parse(briefIo.outLines.join("\n")) as {
+    evidences: Array<{ doc_id: string }>;
+    rendered_markdown: string;
+  };
+  assert.equal(briefJson.evidences[0]?.doc_id, "doc_offline_1");
+  assert.match(briefJson.rendered_markdown, /Agent Harness 设计要点/);
+
+  const sliceIo = makeIo();
+  const sliceCode = await runCli(
+    ["slice", "doc_offline_1", "--start", "1", "--end", "3"],
+    { ...runtime, io: sliceIo },
+  );
+  assert.equal(sliceCode, 0);
+  assert.match(sliceIo.outLines.join("\n"), /免启动后台守护进程/);
+
+  const outDir = join(dir, "pack-out");
+  const packIo = makeIo();
+  const packCode = await runCli(
+    ["export-pack", "--out", outDir],
+    { ...runtime, io: packIo },
+  );
+  assert.equal(packCode, 0);
+  assert.match(packIo.outLines.join("\n"), /已导出静态上下文镜像/);
+  assert.match(readFileSync(join(outDir, "MAP.md"), "utf8"), /research\/agent-harness\.md/);
+  assert.match(readFileSync(join(outDir, "PROFILE.md"), "utf8"), /Savalet 用户偏好画像/);
+
+  const intIo = makeIo();
+  const intCode = await runCli(
+    ["integrate", "antigravity", "--transport", "cli-skill", "--format", "json"],
+    { ...runtime, io: intIo },
+  );
+  assert.equal(intCode, 0);
+  const intJson = JSON.parse(intIo.outLines.join("\n")) as {
+    transport: string;
+    snippets: Array<{ target: string; config: string }>;
+  };
+  assert.equal(intJson.transport, "cli-skill");
+  assert.equal(intJson.snippets[0]?.target, "antigravity");
+  assert.match(intJson.snippets[0]?.config ?? "", /savalet brief/);
+});

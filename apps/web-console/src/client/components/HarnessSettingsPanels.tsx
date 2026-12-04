@@ -7,9 +7,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   deletePersistedSession,
+  exportContextPackToDirectory,
   exportPersistedSession,
+  fetchContextPackPreview,
   fetchSessions,
   fetchStorageOverview,
+  pickWorkspaceFolder,
   resetHarnessSettings,
   runStorageMaintenance,
   saveHarnessSettings,
@@ -18,6 +21,8 @@ import {
 import type { SendKeyMode } from "../lib/ui-prefs.ts";
 import type {
   CitationDensity,
+  ContextPackExportResult,
+  ContextPackPreviewPayload,
   HarnessInstructionsSettings,
   HarnessOrchestrationSettings,
   HarnessSettingsSnapshot,
@@ -739,48 +744,134 @@ export function OrchestrationSettingsPanel({
 }
 
 // ============================================================================
-// 3. 跨端接入 MCP（InteropSettingsPanel）
+// 3. 跨端接入与镜像（InteropSettingsPanel）
 // ============================================================================
 
 type ClientKey =
+  | "antigravity"
   | "claude-code"
   | "opencode"
   | "codex"
   | "kimi-code"
-  | "deepseek-harness"
-  | "antigravity";
+  | "deepseek-harness";
 
-type TransportKey = "http" | "stdio";
+type InteropModeKey = "cli-skill" | "stdio" | "http" | "context-pack";
+
+const INTEROP_MODES: ReadonlyArray<{
+  id: InteropModeKey;
+  title: string;
+  badge: string;
+  desc: string;
+}> = [
+  {
+    id: "cli-skill",
+    title: "CLI + Skill 无服务模式",
+    badge: "免后台 · 推荐",
+    desc: "无需启动 pnpm start 或买服务器；Agent 按需执行 savalet brief 直读本地 SQLite，零 MCP 工具定义开销。",
+  },
+  {
+    id: "stdio",
+    title: "MCP stdio（离线直读兜底）",
+    badge: "自动拉起",
+    desc: "由外部 Agent 按需拉起 savalet-mcp 子进程；常驻服务开着走实时 IPC，未启动自动只读直连 SQLite。",
+  },
+  {
+    id: "http",
+    title: "MCP Streamable HTTP",
+    badge: "常驻复用",
+    desc: "直连本机或自建服务器 /mcp 端点，复用常驻 savaletd 与模型连接，零冷启动、支持远程跨机访问。",
+  },
+  {
+    id: "context-pack",
+    title: "静态上下文镜像",
+    badge: "0 LLM · 网页可用",
+    desc: "纯程序化编译 Context Pack（PROFILE.md + MAP.md + 分区摘要），支持云盘/Git 同步或粘贴到 Claude / ChatGPT / Gemini Projects。",
+  },
+];
 
 const INTEROP_CLIENTS: ReadonlyArray<{
   id: ClientKey;
   label: string;
   configPath: string;
+  skillPath: string;
 }> = [
-  { id: "claude-code", label: "Claude Code", configPath: ".mcp.json" },
-  { id: "opencode", label: "OpenCode", configPath: "opencode.json" },
-  { id: "codex", label: "Codex", configPath: "~/.codex/config.toml" },
-  { id: "kimi-code", label: "Kimi Code", configPath: "~/.kimi/mcp.json" },
+  {
+    id: "antigravity",
+    label: "Antigravity",
+    configPath: "~/.gemini/config/mcp_config.json",
+    skillPath: ".agents/skills/savalet-context/SKILL.md",
+  },
+  {
+    id: "claude-code",
+    label: "Claude Code",
+    configPath: ".mcp.json",
+    skillPath: ".claude/skills/savalet-context/SKILL.md",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    configPath: "opencode.json",
+    skillPath: ".opencode/skills/savalet-context/SKILL.md",
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    configPath: "~/.codex/config.toml",
+    skillPath: "~/.codex/skills/savalet-context/SKILL.md",
+  },
+  {
+    id: "kimi-code",
+    label: "Kimi Code",
+    configPath: "~/.kimi-code/mcp.json",
+    skillPath: "~/.kimi-code/skills/savalet-context/SKILL.md",
+  },
   {
     id: "deepseek-harness",
     label: "DeepSeek Harness",
     configPath: "~/.dsh/profiles/desktop/cordis.patch.yml",
+    skillPath: "<Savalet仓库>/skills（通过 cordis.patch.yml 挂载）",
   },
-  { id: "antigravity", label: "Antigravity", configPath: "mcp_config.json" },
+];
+
+const CONTEXT_PACK_DOMAIN_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "all", label: "全部场景" },
+  { value: "global", label: "仅全局" },
+  { value: "open_source", label: "开源项目" },
+  { value: "ai_agent", label: "AI / Agent" },
+  { value: "math_modeling", label: "数学建模" },
+  { value: "design_ui", label: "视觉设计" },
+  { value: "writing", label: "文档写作" },
+  { value: "casual_chat", label: "日常闲聊" },
 ];
 
 function buildClientSnippet(
   client: ClientKey,
-  transport: TransportKey,
+  mode: Exclude<InteropModeKey, "context-pack">,
   mcpEndpoint: string,
   briefEndpoint: string,
 ): string {
   const tokenPlaceholder = "${SAVALET_OWNER_TOKEN}";
   const authHeader = { Authorization: `Bearer ${tokenPlaceholder}` };
 
+  if (mode === "cli-skill") {
+    const meta = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
+    return [
+      `# 1) 将通用技能文件安装到 ${meta.label}：`,
+      `#    复制 skills/savalet-context/SKILL.md -> ${meta.skillPath}`,
+      "",
+      "# 2) 无需启动任何后台服务，直接检索本地知识库与分域画像（自动离线直读 SQLite）：",
+      'savalet brief "你的检索关键词" --domain ai_agent --top-k 5',
+      'savalet brief "论文核心架构" --partition Harness-Paper',
+      "savalet slice doc_xxx --start 1 --end 80",
+      "",
+      "# Windows 未将 bin/ 加入 PATH 时，可直接调用仓库内启动器：",
+      '# <Savalet仓库>\\bin\\savalet.cmd brief "你的检索关键词" --domain open_source',
+    ].join("\n");
+  }
+
   if (client === "claude-code") {
     return JSON.stringify(
-      transport === "http"
+      mode === "http"
         ? { mcpServers: { savalet: { type: "http", url: mcpEndpoint, headers: authHeader } } }
         : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
       null,
@@ -789,7 +880,7 @@ function buildClientSnippet(
   }
   if (client === "opencode") {
     return JSON.stringify(
-      transport === "http"
+      mode === "http"
         ? {
             $schema: "https://opencode.ai/config.json",
             mcp: { savalet: { type: "remote", url: mcpEndpoint, enabled: true, headers: authHeader } },
@@ -803,7 +894,7 @@ function buildClientSnippet(
     );
   }
   if (client === "codex") {
-    return transport === "http"
+    return mode === "http"
       ? [
           "[mcp_servers.savalet]",
           `url = "${mcpEndpoint}"`,
@@ -813,7 +904,7 @@ function buildClientSnippet(
   }
   if (client === "kimi-code") {
     return JSON.stringify(
-      transport === "http"
+      mode === "http"
         ? { mcpServers: { savalet: { url: mcpEndpoint, headers: authHeader } } }
         : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
       null,
@@ -822,8 +913,8 @@ function buildClientSnippet(
   }
   if (client === "antigravity") {
     return JSON.stringify(
-      transport === "http"
-        ? { mcpServers: { savalet: { serverUrl: mcpEndpoint, headers: authHeader } } }
+      mode === "http"
+        ? { mcpServers: { savalet: { url: mcpEndpoint, headers: authHeader } } }
         : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
       null,
       2,
@@ -836,7 +927,7 @@ function buildClientSnippet(
     "  config:",
     "    customSkillDirs:",
     '      - "<你的 Savalet 仓库路径>/skills"',
-    `# Savalet HTTP 端点：${transport === "http" ? mcpEndpoint : briefEndpoint}`,
+    `# Savalet HTTP 端点：${mode === "http" ? mcpEndpoint : briefEndpoint}`,
     `# 如需远程鉴权，请设置 Authorization: Bearer ${tokenPlaceholder}`,
   ].join("\n");
 }
@@ -852,14 +943,50 @@ export function InteropSettingsPanel({
   briefEndpoint,
   onNotify,
 }: InteropSettingsPanelProps) {
-  const [client, setClient] = useState<ClientKey>("claude-code");
-  const [transport, setTransport] = useState<TransportKey>("http");
+  const [mode, setMode] = useState<InteropModeKey>("cli-skill");
+  const [client, setClient] = useState<ClientKey>("antigravity");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // 方案三：静态上下文镜像（Context Pack）状态
+  const [packDomain, setPackDomain] = useState<string>("all");
+  const [packIncludeDrafts, setPackIncludeDrafts] = useState<boolean>(false);
+  const [packPreview, setPackPreview] = useState<ContextPackPreviewPayload | null>(null);
+  const [packLoading, setPackLoading] = useState<boolean>(false);
+  const [packShowMarkdown, setPackShowMarkdown] = useState<boolean>(false);
+  const [packTargetDir, setPackTargetDir] = useState<string>("");
+  const [packExporting, setPackExporting] = useState<boolean>(false);
+  const [packLastExport, setPackLastExport] = useState<ContextPackExportResult | null>(null);
+
+  const loadContextPackPreview = useCallback(async () => {
+    setPackLoading(true);
+    try {
+      const res = await fetchContextPackPreview({
+        domain: packDomain,
+        include_drafts: packIncludeDrafts,
+      });
+      setPackPreview(res);
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? `加载静态镜像预览失败：${err.message}` : "加载静态镜像预览失败",
+      );
+    } finally {
+      setPackLoading(false);
+    }
+  }, [packDomain, packIncludeDrafts, onNotify]);
+
+  useEffect(() => {
+    if (mode === "context-pack") {
+      void loadContextPackPreview();
+    }
+  }, [mode, loadContextPackPreview]);
 
   const activeClient = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
   const snippet = useMemo(
-    () => buildClientSnippet(client, transport, mcpEndpoint, briefEndpoint),
-    [client, transport, mcpEndpoint, briefEndpoint],
+    () =>
+      mode === "context-pack"
+        ? ""
+        : buildClientSnippet(client, mode, mcpEndpoint, briefEndpoint),
+    [client, mode, mcpEndpoint, briefEndpoint],
   );
 
   async function handleCopy(id: string, value: string, label: string) {
@@ -875,113 +1002,382 @@ export function InteropSettingsPanel({
     }
   }
 
+  async function handlePickExportDir() {
+    try {
+      const picked = await pickWorkspaceFolder();
+      if (picked.cancelled) return;
+      if (picked.unavailable || !picked.path) {
+        onNotify?.(picked.message || "当前环境不支持系统目录选择器，请手动输入目标路径");
+        return;
+      }
+      setPackTargetDir(picked.path);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `选择目录失败：${err.message}` : "选择目录失败");
+    }
+  }
+
+  async function handleExportToDir() {
+    const dir = packTargetDir.trim();
+    if (!dir) {
+      onNotify?.("请先输入或选择导出目标目录");
+      return;
+    }
+    setPackExporting(true);
+    try {
+      const res = await exportContextPackToDirectory({
+        target_dir: dir,
+        domain: packDomain,
+        include_drafts: packIncludeDrafts,
+      });
+      setPackLastExport(res);
+      onNotify?.(`已导出 ${res.written_files.length} 个静态上下文镜像文件至目标目录`);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `导出失败：${err.message}` : "导出静态镜像失败");
+    } finally {
+      setPackExporting(false);
+    }
+  }
+
+  function handleDownloadCombined() {
+    if (!packPreview) return;
+    const suffix = packDomain === "all" ? "all" : packDomain;
+    triggerMarkdownDownload(`savalet-context-pack-${suffix}.md`, packPreview.combined_markdown);
+    onNotify?.("已开始下载静态上下文简报（Markdown）");
+  }
+
   return (
     <div className="v2-settings-pane">
-      <div className="v2-setting-row">
-        <div className="v2-setting-info">
-          <span className="v2-setting-label">MCP Streamable HTTP 端点</span>
-          <span className="v2-setting-desc">
-            供外部编码 Agent 复用常驻 savaletd（零冷启动），支持 `savalet_brief` 与只读检索工具
-          </span>
-        </div>
-        <div className="v2-copy-inline">
-          <code className="v2-muted-mono">{mcpEndpoint}</code>
-          <button
-            type="button"
-            className="v2-btn-pill compact"
-            onClick={() => void handleCopy("mcp", mcpEndpoint, " MCP 端点")}
-          >
-            {copiedId === "mcp" ? <CheckIcon width={13} height={13} /> : <CopyIcon width={13} height={13} />}
-            <span>{copiedId === "mcp" ? "已复制" : "复制"}</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="v2-setting-row">
-        <div className="v2-setting-info">
-          <span className="v2-setting-label">单跳上下文简报端点（HTTP）</span>
-          <span className="v2-setting-desc">
-            单次请求同时返回精选知识片段与分域用户画像，显著压缩外部 Agent Token 消耗
-          </span>
-        </div>
-        <div className="v2-copy-inline">
-          <code className="v2-muted-mono">{briefEndpoint}</code>
-          <button
-            type="button"
-            className="v2-btn-pill compact"
-            onClick={() => void handleCopy("brief", briefEndpoint, "简报端点")}
-          >
-            {copiedId === "brief" ? (
-              <CheckIcon width={13} height={13} />
-            ) : (
-              <CopyIcon width={13} height={13} />
-            )}
-            <span>{copiedId === "brief" ? "已复制" : "复制"}</span>
-          </button>
-        </div>
-      </div>
-
       <section className="v2-st-section">
         <div className="v2-st-section-head">
-          <h4>主流 Agent Harness 接入配置模板</h4>
-          <div className="v2-seg-pills">
-            <button
-              type="button"
-              className={transport === "http" ? "v2-seg-pill active" : "v2-seg-pill"}
-              onClick={() => setTransport("http")}
-            >
-              Streamable HTTP
-            </button>
-            <button
-              type="button"
-              className={transport === "stdio" ? "v2-seg-pill active" : "v2-seg-pill"}
-              onClick={() => setTransport("stdio")}
-            >
-              stdio 子进程
-            </button>
-          </div>
+          <h4>选择外部 Agent 接入方式</h4>
+          <span className="v2-muted-hint">按你的使用习惯任选其一或组合使用，无需租用在线服务器</span>
         </div>
 
-        <div className="v2-interop-tabs" role="tablist" aria-label="目标 Agent 客户端">
-          {INTEROP_CLIENTS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={client === item.id}
-              className={client === item.id ? "v2-interop-tab active" : "v2-interop-tab"}
-              onClick={() => setClient(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="v2-code-card">
-          <div className="v2-code-card-head">
-            <span className="v2-muted-mono">建议文件：{activeClient.configPath}</span>
-            <button
-              type="button"
-              className="v2-btn-pill compact"
-              onClick={() => void handleCopy("snippet", snippet, ` ${activeClient.label} 配置片段`)}
-            >
-              {copiedId === "snippet" ? (
-                <CheckIcon width={13} height={13} />
-              ) : (
-                <CopyIcon width={13} height={13} />
-              )}
-              <span>{copiedId === "snippet" ? "已复制" : "复制配置"}</span>
-            </button>
-          </div>
-          <pre className="v2-code-block">{snippet}</pre>
+        <div className="v2-interop-mode-grid" role="tablist" aria-label="外部接入模式">
+          {INTEROP_MODES.map((item) => {
+            const active = mode === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={active ? "v2-interop-mode-card active" : "v2-interop-mode-card"}
+                onClick={() => setMode(item.id)}
+              >
+                <div className="v2-interop-mode-head">
+                  <span className="v2-interop-mode-title">{item.title}</span>
+                  <span className="v2-interop-mode-badge">{item.badge}</span>
+                </div>
+                <span className="v2-interop-mode-desc">{item.desc}</span>
+              </button>
+            );
+          })}
         </div>
       </section>
 
+      {mode === "http" ? (
+        <>
+          <div className="v2-setting-row">
+            <div className="v2-setting-info">
+              <span className="v2-setting-label">MCP Streamable HTTP 端点</span>
+              <span className="v2-setting-desc">
+                供外部编码 Agent 复用常驻 savaletd（零冷启动），支持 savalet_brief 与只读检索工具
+              </span>
+            </div>
+            <div className="v2-copy-inline">
+              <code className="v2-muted-mono">{mcpEndpoint}</code>
+              <button
+                type="button"
+                className="v2-btn-pill compact"
+                onClick={() => void handleCopy("mcp", mcpEndpoint, " MCP 端点")}
+              >
+                {copiedId === "mcp" ? (
+                  <CheckIcon width={13} height={13} />
+                ) : (
+                  <CopyIcon width={13} height={13} />
+                )}
+                <span>{copiedId === "mcp" ? "已复制" : "复制"}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="v2-setting-row">
+            <div className="v2-setting-info">
+              <span className="v2-setting-label">单跳上下文简报端点（HTTP）</span>
+              <span className="v2-setting-desc">
+                单次请求同时返回精选知识片段与分域用户画像，显著压缩外部 Agent Token 消耗
+              </span>
+            </div>
+            <div className="v2-copy-inline">
+              <code className="v2-muted-mono">{briefEndpoint}</code>
+              <button
+                type="button"
+                className="v2-btn-pill compact"
+                onClick={() => void handleCopy("brief", briefEndpoint, "简报端点")}
+              >
+                {copiedId === "brief" ? (
+                  <CheckIcon width={13} height={13} />
+                ) : (
+                  <CopyIcon width={13} height={13} />
+                )}
+                <span>{copiedId === "brief" ? "已复制" : "复制"}</span>
+              </button>
+            </div>
+          </div>
+        </>
+      ) : null}
+
+      {mode !== "context-pack" ? (
+        <section className="v2-st-section">
+          <div className="v2-st-section-head">
+            <h4>
+              {mode === "cli-skill"
+                ? "各 Agent 零服务 CLI + Skill 安装指引"
+                : mode === "stdio"
+                  ? "MCP stdio 配置模板（内置离线直读 SQLite 兜底）"
+                  : "MCP Streamable HTTP 配置模板"}
+            </h4>
+            <span className="v2-muted-mono">
+              {mode === "cli-skill" ? "skills/savalet-context/SKILL.md" : activeClient.configPath}
+            </span>
+          </div>
+
+          <div className="v2-interop-tabs" role="tablist" aria-label="目标 Agent 客户端">
+            {INTEROP_CLIENTS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={client === item.id}
+                className={client === item.id ? "v2-interop-tab active" : "v2-interop-tab"}
+                onClick={() => setClient(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="v2-code-card">
+            <div className="v2-code-card-head">
+              <span className="v2-muted-mono">
+                {mode === "cli-skill"
+                  ? `技能路径：${activeClient.skillPath}`
+                  : `建议文件：${activeClient.configPath}`}
+              </span>
+              <button
+                type="button"
+                className="v2-btn-pill compact"
+                onClick={() =>
+                  void handleCopy(
+                    "snippet",
+                    snippet,
+                    ` ${activeClient.label} ${mode === "cli-skill" ? "CLI+Skill 指引" : "配置片段"}`,
+                  )
+                }
+              >
+                {copiedId === "snippet" ? (
+                  <CheckIcon width={13} height={13} />
+                ) : (
+                  <CopyIcon width={13} height={13} />
+                )}
+                <span>{copiedId === "snippet" ? "已复制" : "复制"}</span>
+              </button>
+            </div>
+            <pre className="v2-code-block">{snippet}</pre>
+          </div>
+        </section>
+      ) : (
+        <section className="v2-st-section">
+          <div className="v2-st-section-head">
+            <h4>静态上下文镜像编译与导出（Context Pack）</h4>
+            <button
+              type="button"
+              className="v2-btn-pill compact"
+              disabled={packLoading}
+              onClick={() => void loadContextPackPreview()}
+            >
+              <RefreshIcon width={13} height={13} />
+              <span>{packLoading ? "编译中…" : "重新编译预览"}</span>
+            </button>
+          </div>
+
+          <div className="v2-setting-row">
+            <div className="v2-setting-info">
+              <span className="v2-setting-label">画像场景范围</span>
+              <span className="v2-setting-desc">
+                选择导出全部场景的偏好汇总，或仅导出特定场景避免跨任务串味
+              </span>
+            </div>
+            <div className="v2-seg-pills">
+              {CONTEXT_PACK_DOMAIN_OPTIONS.slice(0, 5).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={packDomain === opt.value ? "v2-seg-pill active" : "v2-seg-pill"}
+                  onClick={() => setPackDomain(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="v2-setting-row">
+            <div className="v2-setting-info">
+              <span className="v2-setting-label">包含待审核草稿画像</span>
+              <span className="v2-setting-desc">
+                默认仅导出已确认生效（active）的偏好条目，防止未审核推断污染外部 AI
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={packIncludeDrafts}
+              className={packIncludeDrafts ? "v2-switch on" : "v2-switch"}
+              onClick={() => setPackIncludeDrafts((v) => !v)}
+            >
+              <span className="v2-switch-thumb" />
+            </button>
+          </div>
+
+          {packPreview ? (
+            <>
+              <div className="v2-ctxpack-kpis">
+                <div className="v2-ctxpack-kpi">
+                  <span className="v2-ctxpack-kpi-label">知识分区</span>
+                  <span className="v2-ctxpack-kpi-val">{packPreview.stats.partitions_count}</span>
+                </div>
+                <div className="v2-ctxpack-kpi">
+                  <span className="v2-ctxpack-kpi-label">编目文档</span>
+                  <span className="v2-ctxpack-kpi-val">{packPreview.stats.documents_count}</span>
+                </div>
+                <div className="v2-ctxpack-kpi">
+                  <span className="v2-ctxpack-kpi-label">画像条目</span>
+                  <span className="v2-ctxpack-kpi-val">
+                    {packPreview.stats.profile_entries_count}
+                  </span>
+                </div>
+                <div className="v2-ctxpack-kpi">
+                  <span className="v2-ctxpack-kpi-label">合并简报约算</span>
+                  <span className="v2-ctxpack-kpi-val">
+                    {`${packPreview.stats.estimated_combined_tokens} tok`}
+                  </span>
+                </div>
+              </div>
+
+              <div className="v2-ctxpack-files" aria-label="镜像包含文件">
+                {packPreview.files.map((file) => (
+                  <span key={file.rel_path} className="v2-ctxpack-file-chip">
+                    <span>{file.rel_path}</span>
+                    <span>{formatBytes(file.bytes)}</span>
+                  </span>
+                ))}
+              </div>
+
+              <div className="v2-ctxpack-actions">
+                <button
+                  type="button"
+                  className="v2-btn-pill primary"
+                  onClick={() =>
+                    void handleCopy(
+                      "ctxpack-md",
+                      packPreview.combined_markdown,
+                      "静态上下文合并简报",
+                    )
+                  }
+                >
+                  {copiedId === "ctxpack-md" ? (
+                    <CheckIcon width={13} height={13} />
+                  ) : (
+                    <CopyIcon width={13} height={13} />
+                  )}
+                  <span>
+                    {copiedId === "ctxpack-md" ? "已复制简报" : "复制合并简报（网页端 AI）"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="v2-btn-pill"
+                  onClick={handleDownloadCombined}
+                >
+                  <DownloadIcon width={13} height={13} />
+                  <span>下载 .md 单文件</span>
+                </button>
+                <button
+                  type="button"
+                  className="v2-link-btn"
+                  onClick={() => setPackShowMarkdown((v) => !v)}
+                >
+                  {packShowMarkdown ? "收起内容预览" : "展开合并简报预览"}
+                </button>
+              </div>
+
+              {packShowMarkdown ? (
+                <pre className="v2-code-block">{packPreview.combined_markdown}</pre>
+              ) : null}
+            </>
+          ) : (
+            <div className="v2-muted-hint">
+              {packLoading ? "正在纯程序化编译知识库与偏好镜像…" : "点击「重新编译预览」生成最新镜像。"}
+            </div>
+          )}
+
+          <div className="v2-setting-row">
+            <div className="v2-setting-info">
+              <span className="v2-setting-label">同步导出到本机文件夹（Git / 云盘跨设备同步）</span>
+              <span className="v2-setting-desc">
+                仅写入 PROFILE.md、MAP.md、MANIFEST.json 与 digests/*.md，绝不删除目标目录内其他文件
+              </span>
+            </div>
+          </div>
+
+          <div className="v2-ctxpack-dir-row">
+            <input
+              type="text"
+              className="v2-ctxpack-dir-input"
+              value={packTargetDir}
+              onChange={(e) => setPackTargetDir(e.target.value)}
+              placeholder="输入或选择导出目录（例如 D:\Sync\savalet-context-pack）"
+              aria-label="静态上下文镜像导出目录"
+            />
+            <button
+              type="button"
+              className="v2-btn-pill compact"
+              onClick={() => void handlePickExportDir()}
+            >
+              选择目录
+            </button>
+            <button
+              type="button"
+              className="v2-btn-pill primary compact"
+              disabled={packExporting || !packTargetDir.trim()}
+              onClick={() => void handleExportToDir()}
+            >
+              {packExporting ? "导出中…" : "写入目录"}
+            </button>
+          </div>
+
+          {packLastExport ? (
+            <div className="v2-muted-hint">
+              最近导出：{packLastExport.target_dir}（{packLastExport.written_files.length} 个文件，
+              {formatBytes(packLastExport.total_bytes)} · {formatDateTime(packLastExport.generated_at)}）
+            </div>
+          ) : null}
+        </section>
+      )}
+
       <div className="v2-harness-banner">
-        <strong>外部 Agent 写回安全护栏（始终启用）</strong>
+        <strong>外部 Agent 安全护栏（全模式统一生效）</strong>
         <span>
-          外部 Harness 默认严格只读你的知识库，仅允许提交 <code>draft</code> 级用户画像草稿，需你在「偏好画像」中人工确认后才会正式生效；配置片段一律使用 <code>{"${SAVALET_OWNER_TOKEN}"}</code> 占位符，绝不暴露本地密钥。
+          无论 CLI 无服务直读、MCP 离线兜底还是静态镜像，均严格只读且自动脱敏密钥与宿主机绝对路径；外部写回仅限{" "}
+          <code>draft</code> 级用户画像草稿，需人工审核后才会生效；配置模板一律使用{" "}
+          <code>{"${SAVALET_OWNER_TOKEN}"}</code> 占位符。
         </span>
+      </div>
+
+      <div className="v2-ctxpack-roadmap-note">
+        后续规划：阶段二封装轻量桌面端（Tauri 2 MVP）时，将额外提供「系统托盘静默常驻 / 开机自启」模式，实现零感知后台守护与文件变化自动实时同步。
       </div>
     </div>
   );
