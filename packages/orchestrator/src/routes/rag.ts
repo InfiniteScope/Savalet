@@ -53,9 +53,33 @@ export function isStrictLocalFileQuery(message: string): boolean {
   return false;
 }
 
+const FOLLOW_UP_REACTION_PATTERN =
+  /^(?:感觉|我觉得|我感觉|我猜|看来|听起来|好像|似乎|确实|有道理|很有道理|不太认同|不对吧|但是|不过|可是|那(?:这个|这样|它|岂不是|也就是说)|这样(?:的话|看来)|也就是说|换句话说|展开(?:说说|讲讲)|详细(?:说说|讲讲)|能举个例子|举个例子|再通俗|通俗点|白话一点|你觉得|你怎么看|为什么这么说|具体指什么|还有吗|然后呢|继续|说得对|确实如此|确实是|嗯[，,。！!]?|i\s+feel|i\s+think|sounds\s+like|makes\s+sense|fair\s+enough|wait\b|but\s+|so\s+basically|can\s+you\s+elaborate|give\s+me\s+an\s+example|what\s+do\s+you\s+think|why\s+is\s+that)/i;
+
+const EXPLICIT_LOOKUP_INTENT_PATTERN =
+  /(查一下|搜一下|检索|找一下|翻一下|看看(?:书房|博客|文章|笔记|库)|原文|引用|哪篇|有没有写|有没有提到|给我找|列出|目录|文件)/;
+
+/**
+ * 判断本轮是否为顺着上文展开的短观点反馈/追问（非严格取证模式且存在历史轮次）：
+ * 此类消息往往不包含新检索词，强行触发关键词检索只会召回无关噪声片段并诱发生硬类比。
+ */
+export function isConversationalFollowUp(ctx: RequestContext): boolean {
+  if (ctx.strict_grounding === true) return false;
+  const recent = ctx.session_window?.recent_messages;
+  if (!Array.isArray(recent) || recent.length < 2) return false;
+  const text = typeof ctx.message === "string" ? ctx.message.trim() : "";
+  if (text.length === 0 || text.length > 64) return false;
+  if (isStrictLocalFileQuery(text)) return false;
+  if (EXPLICIT_LOOKUP_INTENT_PATTERN.test(text)) return false;
+  return FOLLOW_UP_REACTION_PATTERN.test(text);
+}
+
 function buildZeroTokenGreeting(role: "owner" | "guest", strictGrounding: boolean): string {
   if (role === "guest") {
-    return "你好！我是这个站点的知识助手 Savalet（知侍）。你可以直接问我某篇文章的核心要点、按主题检索公开内容，或查看最近更新了哪些文章。";
+    if (strictGrounding) {
+      return "你好！当前站点已开启「仅限知识库内回答」严格模式。你可以直接问我某篇公开文章的核心要点、按主题检索公开内容，或查看最近更新了哪些文章。";
+    }
+    return "你好！我是这个站点的知识助手 Savalet（知侍）。你可以直接聊想法、问某篇公开文章的要点，或让我帮你按主题找文章。";
   }
   if (strictGrounding) {
     return "你好！当前已开启「仅限知识库内回答」严格模式。你可以直接围绕已挂载目录或附件提问；如需日常闲聊或模型通识拓展，可先在输入框左下角关闭该开关。";
@@ -63,20 +87,21 @@ function buildZeroTokenGreeting(role: "owner" | "guest", strictGrounding: boolea
   return "你好！我是你的本地知识助手 Savalet（知侍），随时可以聊想法、查本地资料或一起推进手头的任务。";
 }
 
-async function generateOwnerConversationalAnswer(
+async function generateConversationalAnswer(
   ctx: RequestContext,
   deps: OrchestratorDeps,
   decision: RouteDecision,
   meter: UsageMeter,
   warnings: string[],
-  mode: "small_talk" | "general_fallback",
+  mode: "small_talk" | "follow_up" | "general_fallback",
   scopes: string[],
 ): Promise<RouteOutcome> {
+  const role: "owner" | "guest" = ctx.viewer.role === "owner" ? "owner" : "guest";
   if (!deps.llm) {
     return {
       text:
         mode === "small_talk"
-          ? buildZeroTokenGreeting("owner", false)
+          ? buildZeroTokenGreeting(role, false)
           : "当前可见范围内未检索到相关证据，且尚未配置可用语言模型。",
       evidence_ids: [],
       content_version: "none",
@@ -87,16 +112,19 @@ async function generateOwnerConversationalAnswer(
     };
   }
 
+  // `loadUserProfilePrefix` 内部对非 owner 固定返回空数组，确保公开访客零画像泄漏。
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const modeGuidance =
     mode === "small_talk"
-      ? "当前为本地主人的日常问候或轻松互动，未执行知识库检索。请自然、简洁、有温度地回应对方，不要机械提及“证据”或编造任何 [ev_xxx] 编号。"
-      : "当前本地知识库检索命中 0 条直接相关文档，且主人未开启「仅限知识库内回答」严格限制。若上下文中含有用户刚上传的临时附件请直接基于附件作答；否则请先用极简短的一句如实说明「未在当前本地知识库中找到直接记录，以下基于通用知识为你解答」，再清晰、有深度地正面解答。严禁编造任何 [ev_xxx] 证据编号，严禁假装读过本地文件。";
+      ? "当前为日常问候或轻松寒暄，未检索知识库。请像真人一样自然、简洁、友好地回应，不要机械提及“证据”或编造任何 [ev_xxx] 编号。"
+      : mode === "follow_up"
+        ? "当前是用户顺着上文展开的观点交流或追问，未重复检索无关的本地文档。请紧扣历史对话自然深入探讨、直给观点，不要强拉无关知识库文档，也绝不编造任何 [ev_xxx] 编号。"
+        : "当前知识库中未检索到直接相关的记录。若上下文附带了临时附件请直接基于附件回答；否则直接基于你的知识自然、清晰地作答即可——不必在开头套用「未在知识库中找到记录」这类刻板模板，仅当用户明显在找某份具体文章或本地文件时再自然带一句暂未收录。严禁编造任何 [ev_xxx] 编号或假装读过未提供的文件。";
 
   const envelope: PromptEnvelope = {
     stable_prefix: [
-      ...buildSystemRules("owner"),
+      ...buildSystemRules(role, { strict_grounding: false }),
       ...profilePrefix,
       modeGuidance,
       MARKDOWN_ANSWER_INSTRUCTION,
@@ -106,7 +134,7 @@ async function generateOwnerConversationalAnswer(
     dynamic_suffix: [
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
-      ...(mode === "general_fallback" ? ["本地知识库检索结果：0 条命中"] : []),
+      ...(mode === "general_fallback" ? ["知识库检索结果：0 条命中"] : []),
       `用户消息：${ctx.message}`,
     ],
   };
@@ -123,7 +151,7 @@ async function generateOwnerConversationalAnswer(
     return {
       text:
         mode === "small_talk"
-          ? buildZeroTokenGreeting("owner", false)
+          ? buildZeroTokenGreeting(role, false)
           : "当前可见范围内未检索到相关证据，且模型调用失败，请稍后重试。",
       evidence_ids: [],
       content_version: "none",
@@ -132,7 +160,7 @@ async function generateOwnerConversationalAnswer(
   }
 
   const reasoning = sanitizeReasoning(response.reasoning);
-  const parsed = parseModelAnswer(response.text, []);
+  const parsed = parseModelAnswer(response.text, [], { allowFallback: false });
   const candidateText = parsed.text.trim().length > 0 ? parsed.text : response.text.trim();
   const review = reviewAnswer({
     text: candidateText,
@@ -143,7 +171,7 @@ async function generateOwnerConversationalAnswer(
   });
 
   return {
-    text: review.text.length > 0 ? review.text : buildZeroTokenGreeting("owner", false),
+    text: review.text.length > 0 ? review.text : buildZeroTokenGreeting(role, false),
     evidence_ids: [],
     ...(reasoning.length > 0 ? { reasoning } : {}),
     content_version: "none",
@@ -184,11 +212,11 @@ export async function handleLocalRag(
   const warnings: string[] = [];
   const collected = new Map<string, Evidence>();
   const isOwner = ctx.viewer.role === "owner";
-  const strictGrounding = !isOwner || ctx.strict_grounding === true;
+  const strictGrounding = ctx.strict_grounding === true;
 
-  // 纯日常问候/闲聊：跳过无意义的知识库关键词检索，公开访客走 0 Token 导览，主人直接自然互动。
+  // 纯日常问候/闲聊：跳过无意义的知识库关键词检索；开启严格仅限知识库模式或无模型时走 0 Token 导览，否则主人与访客均自然互动。
   if (isSmallTalkMessage(ctx.message)) {
-    if (!isOwner || strictGrounding) {
+    if (strictGrounding || !deps.llm) {
       return {
         text: buildZeroTokenGreeting(isOwner ? "owner" : "guest", strictGrounding),
         evidence_ids: [],
@@ -196,7 +224,12 @@ export async function handleLocalRag(
         warnings: [],
       };
     }
-    return generateOwnerConversationalAnswer(ctx, deps, decision, meter, warnings, "small_talk", scopes);
+    return generateConversationalAnswer(ctx, deps, decision, meter, warnings, "small_talk", scopes);
+  }
+
+  // 顺着上文展开的短观点交流/追问（非严格模式）：跳过低信噪比关键词检索，避免无关噪声把对话带偏。
+  if (!strictGrounding && deps.llm && isConversationalFollowUp(ctx)) {
+    return generateConversationalAnswer(ctx, deps, decision, meter, warnings, "follow_up", scopes);
   }
 
   const ragCfg = deps.ragConfig;
@@ -369,15 +402,15 @@ export async function handleLocalRag(
   const evidences = [...collected.values()].slice(0, promptEvidenceCap);
   if (evidences.length === 0) {
     const hasAttachedContext =
+      isOwner &&
       typeof ctx.session_window?.summary === "string" &&
       ctx.session_window.summary.includes("--- 临时附件 #");
-    // 1) 主人附带了本轮临时附件，或 2) 本地主人未开启严格模式且非强本地文件/密钥查询 -> 允许平滑调用模型作答。
+    // 1) 主人附带了本轮临时附件，或 2) 未开启「仅限知识库内回答」且非强本地文件/密钥查询 -> 允许主人与公开访客平滑调用模型自然作答。
     if (
-      isOwner &&
       deps.llm &&
       (hasAttachedContext || (!strictGrounding && !isStrictLocalFileQuery(ctx.message)))
     ) {
-      return generateOwnerConversationalAnswer(
+      return generateConversationalAnswer(
         ctx,
         deps,
         decision,
@@ -387,12 +420,13 @@ export async function handleLocalRag(
         scopes,
       );
     }
-    const reasonText =
-      isOwner && ctx.strict_grounding === true
-        ? "当前已开启「仅限知识库内回答」，在可见范围内未检索到相关证据，未调用模型生成回答。"
-        : isOwner && isStrictLocalFileQuery(ctx.message)
+    const reasonText = strictGrounding
+      ? "当前已开启「仅限知识库内回答」，在可见范围内未检索到相关证据，未调用模型生成回答。"
+      : isStrictLocalFileQuery(ctx.message)
+        ? isOwner
           ? "当前可见知识库内未检索到对应本地文档或记录，未调用模型生成回答。请确认目录已挂载并扫描，或更换关键词重试。"
-          : "当前可见范围内未检索到相关证据，未调用模型生成回答。";
+          : "当前公开范围内未检索到对应文章或文件，未调用模型生成回答。"
+        : "当前可见范围内未检索到相关证据，未调用模型生成回答。";
     return {
       text: reasonText,
       evidence_ids: [],
@@ -409,9 +443,12 @@ export async function handleLocalRag(
 
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
+  const evidenceBlock = strictGrounding
+    ? `证据列表：\n${formatEvidenceList(evidences, promptEvidenceCap)}`
+    : `以下是知识库自动召回的候选参考片段（可能包含无关噪声；仅采纳真正有助于回答当前问题的片段并用 [ev_xxx] 标注，无关或牵强的片段请直接静默忽略）：\n${formatEvidenceList(evidences, promptEvidenceCap)}`;
   const envelope: PromptEnvelope = {
     stable_prefix: [
-      ...buildSystemRules(ctx.viewer.role),
+      ...buildSystemRules(ctx.viewer.role, { strict_grounding: strictGrounding }),
       ...profilePrefix,
       MARKDOWN_ANSWER_INSTRUCTION,
       ...checkpointPrefix,
@@ -420,7 +457,7 @@ export async function handleLocalRag(
     dynamic_suffix: [
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
-      `证据列表：\n${formatEvidenceList(evidences, promptEvidenceCap)}`,
+      evidenceBlock,
       `用户问题：${ctx.message}`,
     ],
   };
@@ -443,6 +480,7 @@ export async function handleLocalRag(
   const parsed = parseModelAnswer(
     response.text,
     evidences.map((evidence) => evidence.evidence_id),
+    { allowFallback: strictGrounding },
   );
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");

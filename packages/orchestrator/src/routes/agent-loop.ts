@@ -293,9 +293,9 @@ export async function handleAgentLoop(
     const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
     const envelope: PromptEnvelope = {
       stable_prefix: [
-        ...buildSystemRules(ctx.viewer.role),
+        ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
         ...profilePrefix,
-        "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。",
+        "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。拿到足够信息后直接用自然、清晰的语言给出最终回答，不必重复罗列中间工具过程。",
         MARKDOWN_ANSWER_INSTRUCTION,
         ...checkpointPrefix,
       ],
@@ -420,6 +420,7 @@ export async function handleAgentLoop(
     const parsed = parseModelAnswer(
       finalText,
       evidences.map((evidence) => evidence.evidence_id),
+      { allowFallback: ctx.strict_grounding === true },
     );
     text = parsed.text;
     claimedEvidenceIds = parsed.evidence_ids;

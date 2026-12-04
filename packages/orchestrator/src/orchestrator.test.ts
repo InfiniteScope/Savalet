@@ -17,6 +17,7 @@ import {
   buildSearchQuery,
   buildSystemRules,
   handleRequest,
+  isConversationalFollowUp,
   parseModelAnswer,
   reviewAnswer,
   type WebEvidenceBatch,
@@ -670,18 +671,36 @@ test("WEB_SEARCH separates untrusted external evidence and cites it", async () =
   assert.match(answer.text, /ev_web/);
 });
 
-test("WEB_SEARCH without web-tools returns a safe warning and no model call", async () => {
-  const llm = new MockLlmGateway({ replies: [{ text: "不应被调用" }] });
-  const answer = await handleRequest(guestCtx("有没有类似的博客推荐？"), {
+test("WEB_SEARCH without web-tools blocks in strict mode and smoothly falls back in default natural mode", async () => {
+  const llm = new MockLlmGateway({
+    replies: [{ text: "本次未拉取到实时网页，但就算法博客而言可以关注 OI Wiki 与 CP-Algorithms。" }],
+  });
+
+  // 严格模式下无联网工具：0 模型调用并安全告警
+  const strictAnswer = await handleRequest(
+    { ...guestCtx("有没有类似的博客推荐？"), strict_grounding: true },
+    {
+      ipc: makeDataset(),
+      llm,
+    },
+  );
+  assert.equal(strictAnswer.route, "WEB_SEARCH");
+  assert.equal(llm.callCount, 0);
+  assert.deepEqual(strictAnswer.evidence_ids, []);
+  assert.ok(strictAnswer.warnings.includes("WEB_TOOLS_NOT_CONFIGURED"));
+  assert.ok(strictAnswer.warnings.includes("WEB_SEARCH_UNAVAILABLE"));
+
+  // 默认自然模式下公开访客也自然降级作答，同时保留透明告警
+  const naturalAnswer = await handleRequest(guestCtx("有没有类似的博客推荐？"), {
     ipc: makeDataset(),
     llm,
   });
-
-  assert.equal(answer.route, "WEB_SEARCH");
-  assert.equal(llm.callCount, 0);
-  assert.deepEqual(answer.evidence_ids, []);
-  assert.ok(answer.warnings.includes("WEB_TOOLS_NOT_CONFIGURED"));
-  assert.ok(answer.warnings.includes("WEB_SEARCH_UNAVAILABLE"));
+  assert.equal(naturalAnswer.route, "WEB_SEARCH");
+  assert.equal(llm.callCount, 1);
+  assert.match(naturalAnswer.text, /OI Wiki/);
+  assert.ok(naturalAnswer.warnings.includes("WEB_TOOLS_NOT_CONFIGURED"));
+  assert.ok(naturalAnswer.warnings.includes("WEB_SEARCH_UNAVAILABLE"));
+  assert.ok(naturalAnswer.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
 });
 
 test("rate limiter denies repeated requests before any model call", async () => {
@@ -1244,7 +1263,7 @@ test("DIRECT_QUERY tag path returns sanitized evidence summaries without model c
   assert.ok(!JSON.stringify(answer.evidences).includes("diary.md"));
 });
 
-test("small talk skips index search: guest gets 0-token welcome, owner gets natural LLM response", async () => {
+test("small talk skips index search: natural LLM reply by default for both guest and owner, 0-token welcome in strict mode", async () => {
   const emptyIpc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
   let searchCalls = 0;
   const spyIpc = {
@@ -1255,20 +1274,33 @@ test("small talk skips index search: guest gets 0-token welcome, owner gets natu
     },
   };
   const llm = new MockLlmGateway({
-    replies: [{ text: "下午好！今天想先推进哪块内容？" }],
+    replies: [
+      { text: "下午好！想聊点什么，或者想看站里的哪类文章？" },
+      { text: "下午好！今天想先推进哪块内容？" },
+    ],
   });
 
-  // 公开访客发“下午好”：0 检索、0 模型调用、不弹 NO_EVIDENCE_FOUND
+  // 公开访客默认模式发“下午好”：0 检索，直接自然回应
   const guestAns = await handleRequest(guestCtx("下午好"), { ipc: spyIpc, llm });
   assert.equal(searchCalls, 0);
-  assert.equal(llm.callCount, 0);
+  assert.equal(llm.callCount, 1);
   assert.deepEqual(guestAns.warnings, []);
-  assert.match(guestAns.text, /Savalet/);
+  assert.match(guestAns.text, /下午好/);
+
+  // 公开访客开启 strict_grounding 时发“下午好”：0 检索、0 模型调用、走 0-token 导览
+  const strictGuestAns = await handleRequest(
+    { ...guestCtx("下午好"), strict_grounding: true },
+    { ipc: spyIpc, llm },
+  );
+  assert.equal(searchCalls, 0);
+  assert.equal(llm.callCount, 1);
+  assert.deepEqual(strictGuestAns.warnings, []);
+  assert.match(strictGuestAns.text, /仅限知识库内回答/);
 
   // 本地主人默认模式发“下午好”：0 检索，直接由模型自然回应
   const ownerAns = await handleRequest(ownerCtx("下午好"), { ipc: spyIpc, llm });
   assert.equal(searchCalls, 0);
-  assert.equal(llm.callCount, 1);
+  assert.equal(llm.callCount, 2);
   assert.match(ownerAns.text, /下午好/);
   assert.ok(!ownerAns.warnings.includes("NO_EVIDENCE_FOUND"));
 
@@ -1278,19 +1310,47 @@ test("small talk skips index search: guest gets 0-token welcome, owner gets natu
     { ipc: spyIpc, llm },
   );
   assert.equal(searchCalls, 0);
-  assert.equal(llm.callCount, 1);
+  assert.equal(llm.callCount, 2);
   assert.match(strictOwnerAns.text, /仅限知识库内回答/);
 });
 
-test("owner general knowledge fallback works on 0 local hits while strict_grounding, local-file queries and guest stay blocked", async () => {
+test("general knowledge fallback works on 0 local hits for owner and guest unless strict_grounding or local-file query applies", async () => {
   const emptyIpc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
+  let profileExportCalls = 0;
+  const userProfile = {
+    async exportProfile() {
+      profileExportCalls += 1;
+      return {
+        exported_at: "2026-04-12T00:00:00Z",
+        scope_filter: ["global"],
+        entries: [
+          {
+            entry_id: "up_secret",
+            user_id: "local_owner",
+            scope: "global",
+            category: "interest" as const,
+            key: "secret_pref",
+            value: "OWNER_PRIVATE_PROFILE_TOKEN",
+            origin: "explicit" as const,
+            status: "active" as const,
+            confidence: 1,
+            visibility: "owner-private" as const,
+            updated_at: "2026-04-12T00:00:00Z",
+          },
+        ],
+      };
+    },
+  };
   const llm = new MockLlmGateway({
     replies: [
       {
-        text: "未在当前本地知识库中找到直接记录，以下基于通用知识为你解答：CP-SAT 是 OR-Tools 的约束规划求解器 [ev_fake]。",
+        text: "CP-SAT 是 Google OR-Tools 中的约束规划求解器 [ev_fake]。",
       },
       {
-        text: "站外实时检索暂未获取到结果，以下基于模型通用知识为你说明：CP-SAT 结合了 SAT 与约束规划技术。",
+        text: "CP-SAT 结合了 SAT 冲突学习与整数线性规划技术。",
+      },
+      {
+        text: "CP-SAT 是一种将约束规划与 SAT 求解器结合的组合优化方法。",
       },
     ],
   });
@@ -1299,9 +1359,11 @@ test("owner general knowledge fallback works on 0 local hits while strict_ground
   const ownerGeneral = await handleRequest(ownerCtx("CP-SAT 是什么优化方法？"), {
     ipc: emptyIpc,
     llm,
+    userProfile,
   });
   assert.equal(ownerGeneral.route, "LOCAL_RAG");
   assert.equal(llm.callCount, 1);
+  assert.equal(profileExportCalls, 1);
   assert.match(ownerGeneral.text, /CP-SAT/);
   assert.doesNotMatch(ownerGeneral.text, /ev_fake/);
   assert.ok(ownerGeneral.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
@@ -1318,30 +1380,55 @@ test("owner general knowledge fallback works on 0 local hits while strict_ground
   assert.ok(ownerWebFallback.warnings.includes("WEB_SEARCH_UNAVAILABLE"));
   assert.ok(ownerWebFallback.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
 
-  // 3) 主人开启「仅限知识库内回答」（strict_grounding: true）：0 命中立即拦截，0 模型调用
+  // 3) 公开访客问通用概念且未开启 strict_grounding：自然回答，且绝不触碰 user_profile
+  const guestGeneral = await handleRequest(guestCtx("CP-SAT 是什么优化方法？"), {
+    ipc: emptyIpc,
+    llm,
+    userProfile,
+  });
+  assert.equal(guestGeneral.route, "LOCAL_RAG");
+  assert.equal(llm.callCount, 3);
+  assert.equal(profileExportCalls, 1, "公开访客自然对话绝不得读取用户画像");
+  assert.match(guestGeneral.text, /CP-SAT/);
+  assert.ok(guestGeneral.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
+  assert.ok(
+    !(llm.calls.at(-1)?.envelope.stable_prefix.join("\n") ?? "").includes(
+      "OWNER_PRIVATE_PROFILE_TOKEN",
+    ),
+  );
+
+  // 4) 主人开启「仅限知识库内回答」（strict_grounding: true）：0 命中立即拦截，0 模型调用
   const strictOwner = await handleRequest(
     { ...ownerCtx("CP-SAT 是什么优化方法？"), strict_grounding: true },
     { ipc: emptyIpc, llm },
   );
-  assert.equal(llm.callCount, 2);
+  assert.equal(llm.callCount, 3);
   assert.ok(strictOwner.warnings.includes("NO_EVIDENCE_FOUND"));
   assert.match(strictOwner.text, /仅限知识库内回答/);
 
-  // 4) 主人问具体本地文件（强本地指代）且 0 命中：不编造本地文件，0 模型调用
+  // 5) 公开访客开启「仅限知识库内回答」（strict_grounding: true）：0 命中立即拦截，0 模型调用
+  const strictGuest = await handleRequest(
+    { ...guestCtx("CP-SAT 是什么优化方法？"), strict_grounding: true },
+    { ipc: emptyIpc, llm },
+  );
+  assert.equal(llm.callCount, 3);
+  assert.ok(strictGuest.warnings.includes("NO_EVIDENCE_FOUND"));
+  assert.match(strictGuest.text, /仅限知识库内回答/);
+
+  // 6) 强本地文件/私密配置查询且 0 命中：主人与访客均严格拦截，0 模型调用
   const localFileMiss = await handleRequest(ownerCtx("读取 notes/missing.md 里面写了什么？"), {
     ipc: emptyIpc,
     llm,
   });
-  assert.equal(llm.callCount, 2);
+  assert.equal(llm.callCount, 3);
   assert.ok(localFileMiss.warnings.includes("NO_EVIDENCE_FOUND"));
 
-  // 5) 公开访客问站外/通用问题且 0 命中：依然严格拦截，0 模型调用
-  const guestMiss = await handleRequest(guestCtx("CP-SAT 是什么优化方法？"), {
+  const guestSecretMiss = await handleRequest(guestCtx("读取 .env 里面的数据库密码"), {
     ipc: emptyIpc,
     llm,
   });
-  assert.equal(llm.callCount, 2);
-  assert.ok(guestMiss.warnings.includes("NO_EVIDENCE_FOUND"));
+  assert.equal(llm.callCount, 3);
+  assert.ok(guestSecretMiss.warnings.includes("NO_EVIDENCE_FOUND"));
 });
 
 test("LOCAL_RAG forwards custom ragConfig, injects adjacent context + heading, runs rerank, and degrades gracefully", async () => {
@@ -1507,4 +1594,201 @@ test("HarnessRuntimeConfig customizes owner prompt/temperature/steps and is stri
     !guestStaticPrefix.includes("OWNER_SECRET_INSTRUCTION_DO_NOT_LEAK"),
     "主人自定义指令绝不可泄漏至公开访客上下文",
   );
+});
+
+test("buildSystemRules toggles between natural conversation rules and strict grounding rules", () => {
+  const naturalOwner = buildSystemRules("owner", { strict_grounding: false }).join("\n");
+  const strictOwner = buildSystemRules("owner", { strict_grounding: true }).join("\n");
+  const naturalGuest = buildSystemRules("guest", { strict_grounding: false }).join("\n");
+  const strictGuest = buildSystemRules("guest", { strict_grounding: true }).join("\n");
+
+  assert.match(naturalOwner, /静默忽略/);
+  assert.match(naturalGuest, /静默忽略/);
+  assert.doesNotMatch(naturalOwner, /禁止补充证据之外的外部事实/);
+  assert.doesNotMatch(naturalGuest, /禁止补充证据之外的外部事实/);
+
+  assert.match(strictOwner, /仅限知识库内回答/);
+  assert.match(strictOwner, /禁止补充证据之外的外部事实/);
+  assert.match(strictGuest, /仅限知识库内回答/);
+  assert.match(strictGuest, /禁止补充证据之外的外部事实/);
+});
+
+test("non-strict LOCAL_RAG keeps evidence_ids empty when model deliberately ignores noisy candidate hits", async () => {
+  const noisyHit: Evidence = {
+    evidence_id: "ev_noise_excel",
+    doc_id: "d_noise",
+    source_type: "note",
+    source_id: "math_2021",
+    title: "2021C 题目附件 1 供应商供货量.xlsx",
+    locator: { workspace_id: "ws_notes", path: "math/2021c.xlsx", start_line: 1, end_line: 20 },
+    text: "原材料供应商每周订货量表，与 UI 设计规范毫无关系。",
+    content_version: "blake3:noise",
+    visibility: "ws:notes",
+    score: 0.21,
+  };
+  const baseNoisyIpc = createMockSavaletdClient({
+    files: [],
+    changes: [],
+    evidences: [noisyHit],
+  });
+  const ipc: SavaletdClient = {
+    ...baseNoisyIpc,
+    async searchIndex() {
+      return { hits: [noisyHit] };
+    },
+  };
+
+  // 非严格模式：模型忽略无关噪声，直接自然作答且不引用任何 [ev_xxx] -> evidence_ids 与 evidences 保持为空
+  const naturalLlm = new MockLlmGateway({
+    replies: [
+      {
+        text: "Google 的 Material Design 通常分为三代：2014 年的 MD1、2018 年引入 Material Theming 的 MD2，以及 2021 年随 Android 12 发布的 MD3（Material You）。",
+      },
+    ],
+  });
+  const naturalAns = await handleRequest(ownerCtx("Material Design 总共分为几代？"), {
+    ipc,
+    llm: naturalLlm,
+  });
+  assert.equal(naturalAns.route, "LOCAL_RAG");
+  assert.deepEqual(naturalAns.evidence_ids, []);
+  assert.equal(naturalAns.evidences, undefined);
+  const promptSuffix = naturalLlm.calls.at(-1)?.envelope.dynamic_suffix.join("\n") ?? "";
+  assert.match(promptSuffix, /候选参考片段/);
+
+  // 严格模式：仍保留兜底证据标注与严格取证规则
+  const strictLlm = new MockLlmGateway({
+    replies: [{ text: "当前材料仅记录了供应商订货量数据。" }],
+  });
+  const strictAns = await handleRequest(
+    { ...ownerCtx("Material Design 总共分为几代？"), strict_grounding: true },
+    { ipc, llm: strictLlm },
+  );
+  assert.deepEqual(strictAns.evidence_ids, ["ev_noise_excel"]);
+});
+
+test("conversational follow-up skips noisy index search in non-strict mode while strict mode and explicit lookups still search", async () => {
+  let searchCalls = 0;
+  const baseIpc = makeDataset();
+  const spyIpc = {
+    ...baseIpc,
+    async searchIndex(req: Parameters<typeof baseIpc.searchIndex>[0]) {
+      searchCalls += 1;
+      return baseIpc.searchIndex(req);
+    },
+  };
+  const priorHistory = {
+    recent_messages: [
+      { role: "user" as const, content: "Google TurboQuant 是什么架构？" },
+      { role: "assistant" as const, content: "它主要通过随机旋转加非均匀标量量化降低 KV Cache 显存占用。" },
+    ],
+  };
+
+  const followUpCtx: RequestContext = {
+    ...ownerCtx("感觉这个架构只是一个缓兵之计啊"),
+    session_window: priorHistory,
+  };
+  assert.equal(isConversationalFollowUp(followUpCtx), true);
+  assert.equal(
+    isConversationalFollowUp({ ...followUpCtx, strict_grounding: true }),
+    false,
+    "严格取证模式下不得跳过检索",
+  );
+  assert.equal(
+    isConversationalFollowUp({
+      ...ownerCtx("那帮我查一下博客里的 Tarjan 文章"),
+      session_window: priorHistory,
+    }),
+    false,
+    "包含显式检索意图时不得跳过检索",
+  );
+
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: "说它是权宜之计很有道理——它本质上是在显存带宽瓶颈和长上下文需求之间争取时间，等硬件带宽或稀疏注意力成熟后地位确实可能被替代。",
+      },
+      { text: "关于 Tarjan 的记录见公开文章 [ev_pub]。" },
+    ],
+  });
+
+  // 1) 非严格模式下顺着上文吐槽/追问 -> 0 次知识库检索，直接自然接话
+  const followUpAns = await handleRequest(followUpCtx, { ipc: spyIpc, llm });
+  assert.equal(searchCalls, 0);
+  assert.equal(llm.callCount, 1);
+  assert.deepEqual(followUpAns.evidence_ids, []);
+  assert.match(followUpAns.text, /显存带宽/);
+
+  // 2) 严格模式下同样语句 -> 依然执行检索
+  const strictFollowUpAns = await handleRequest(
+    { ...followUpCtx, strict_grounding: true },
+    { ipc: spyIpc, llm },
+  );
+  assert.equal(searchCalls, 1);
+  assert.equal(strictFollowUpAns.route, "LOCAL_RAG");
+});
+
+test("WEB_SEARCH preserves EXTERNAL_EVIDENCE_UNTRUSTED warning without forcing robotic prose footer", async () => {
+  const webSearch = {
+    async search(): Promise<WebEvidenceBatch> {
+      return { evidences: [WEB_EVIDENCE] };
+    },
+  };
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: "如果想找类似风格的算法笔记，可以顺带看看外部社区的图论专题 [ev_web]。",
+      },
+    ],
+  });
+
+  const answer = await handleRequest(ownerCtx("有没有类似的博客推荐？"), {
+    ipc: makeDataset(),
+    llm,
+    webSearch,
+  });
+
+  assert.equal(answer.route, "WEB_SEARCH");
+  assert.deepEqual(answer.evidence_ids, ["ev_web"]);
+  assert.ok(answer.warnings.includes("EXTERNAL_EVIDENCE_UNTRUSTED"));
+  assert.doesNotMatch(answer.text, /站外来源（不可信，仅供参考）/);
+});
+
+test("user_profile prefix applies silently and forbids forced analogies", async () => {
+  const llm = new MockLlmGateway({
+    replies: [{ text: "Tarjan 算法通过 DFS 序与低链值求强连通分量 [ev_pub]。" }],
+  });
+  const userProfile = {
+    async exportProfile() {
+      return {
+        exported_at: "2026-04-12T00:00:00Z",
+        scope_filter: ["global"],
+        entries: [
+          {
+            entry_id: "up_1",
+            user_id: "local_owner",
+            scope: "global",
+            category: "communication" as const,
+            key: "style",
+            value: "简洁直接",
+            origin: "explicit" as const,
+            status: "active" as const,
+            confidence: 1,
+            visibility: "owner-private" as const,
+            updated_at: "2026-04-12T00:00:00Z",
+          },
+        ],
+      };
+    },
+  };
+
+  await handleRequest(ownerCtx("解释一下 Tarjan 算法"), {
+    ipc: withFixedSearch(makeDataset()),
+    llm,
+    userProfile,
+  });
+
+  const prefix = llm.calls.at(-1)?.envelope.stable_prefix.join("\n") ?? "";
+  assert.match(prefix, /使用守则/);
+  assert.match(prefix, /严禁强行把无关项目或兴趣拿来做类比/);
 });

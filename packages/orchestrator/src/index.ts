@@ -16,7 +16,7 @@ import {
   handleCorpusProfile,
   handleUserProfileDirectQuery,
 } from "./routes/profile.ts";
-import { handleLocalRag } from "./routes/rag.ts";
+import { handleLocalRag, isConversationalFollowUp } from "./routes/rag.ts";
 import { handleWebSearch } from "./routes/web.ts";
 import { deniedAnswer, enableTraceStreaming, sanitizeReasoning, uniqueStrings } from "./shared.ts";
 import type { OrchestratorDeps, RouteHandler } from "./types.ts";
@@ -43,12 +43,14 @@ export {
   MARKDOWN_ANSWER_INSTRUCTION,
   SYSTEM_RULES,
 } from "./shared.ts";
+export type { SystemRuleOptions } from "./shared.ts";
 export type {
   ParsedModelAnswer,
+  ParseModelAnswerOptions,
   ReviewAnswerInput,
   ReviewAnswerResult,
 } from "./review.ts";
-export { buildSearchQuery } from "./routes/rag.ts";
+export { buildSearchQuery, isConversationalFollowUp, isStrictLocalFileQuery } from "./routes/rag.ts";
 export { detectUserProfileIntent, handleUserProfileDirectQuery } from "./routes/profile.ts";
 export {
   isExplicitRememberMessage,
@@ -173,7 +175,7 @@ export async function handleRequest(
   const meter = new UsageMeter();
   let decision: RouteDecision;
   try {
-    if (ownerHarness?.enable_model_router_fallback === false) {
+    if (ownerHarness?.enable_model_router_fallback === false || isConversationalFollowUp(ctx)) {
       decision = decideRouteByRules(ctx);
     } else {
       const plan = await planRoute(ctx, { fastGateway: deps.llm });

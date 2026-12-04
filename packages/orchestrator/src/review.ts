@@ -211,11 +211,19 @@ function recoverTruncatedAnswer(text: string): string | null {
   return recovered.trim().length > 0 ? recovered : null;
 }
 
+export interface ParseModelAnswerOptions {
+  /** 当模型正文中未写任何 [ev_xxx] 时，是否回填前 3 条候选证据；非严格模式下设为 false，避免把模型主动忽略的无关噪声塞回证据栏。 */
+  allowFallback?: boolean;
+}
+
 /** 兼容纯 JSON、```json 围栏、截断 JSON 恢复以及普通文本 + [ev_x] 引用。 */
 export function parseModelAnswer(
   raw: string,
   fallbackEvidenceIds: readonly string[] = [],
+  options: ParseModelAnswerOptions = {},
 ): ParsedModelAnswer {
+  const allowFallback = options.allowFallback !== false;
+  const fallbackIds = allowFallback ? fallbackEvidenceIds.slice(0, 3) : [];
   const trimmed = typeof raw === "string" ? raw.trim() : "";
   if (trimmed.length === 0) return { text: "", evidence_ids: [] };
 
@@ -248,7 +256,7 @@ export function parseModelAnswer(
               ? ids
               : inlineIds.length > 0
                 ? inlineIds
-                : fallbackEvidenceIds.slice(0, 3);
+                : fallbackIds;
           return { text: answer, evidence_ids: evidenceIds };
         }
       }
@@ -262,14 +270,14 @@ export function parseModelAnswer(
     const inlineIds = extractEvidenceIds(recovered);
     return {
       text: recovered,
-      evidence_ids: inlineIds.length > 0 ? inlineIds : fallbackEvidenceIds.slice(0, 3),
+      evidence_ids: inlineIds.length > 0 ? inlineIds : fallbackIds,
     };
   }
 
   const inlineIds = extractEvidenceIds(unfenced);
   return {
     text: unfenced,
-    evidence_ids: inlineIds.length > 0 ? inlineIds : fallbackEvidenceIds.slice(0, 3),
+    evidence_ids: inlineIds.length > 0 ? inlineIds : fallbackIds,
   };
 }
 

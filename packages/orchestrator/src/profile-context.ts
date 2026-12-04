@@ -228,7 +228,11 @@ export async function loadUserProfilePrefix(
       return `- [${entry.category}] ${entry.key}: ${value}`;
     });
     return [
-      `主人已确认的局部偏好（作用域：${exported.scope_filter.join(" + ")}；仅用于回答风格，不得扩大可见范围）：\n${lines.join("\n")}`,
+      [
+        `主人已确认的局部偏好与背景（作用域：${exported.scope_filter.join(" + ")}；仅作静默参考，不得扩大可见范围）：`,
+        ...lines,
+        "使用守则：沟通与表达风格默默生效，无需在回复中提起「根据你的偏好/画像」；领域与项目背景仅在当前问题直接涉及该领域时用于校准深度，与当前问题无关时完全忽略，严禁强行把无关项目或兴趣拿来做类比，也不要主动提醒或说教。",
+      ].join("\n"),
     ];
   } catch {
     warnings.push("USER_PROFILE_PREFIX_UNAVAILABLE");

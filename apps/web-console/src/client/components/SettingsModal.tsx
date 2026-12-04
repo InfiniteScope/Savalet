@@ -629,7 +629,7 @@ export function SettingsModal({
                     <div className="v2-setting-info">
                       <span className="v2-setting-label">默认开启「仅限知识库内回答」</span>
                       <span className="v2-setting-desc">
-                        开启后新对话默认严格依据本地证据作答，未命中时不调用模型发散
+                        开启后新对话与公开访客默认严格依据知识库证据作答，未命中时不调用模型发散
                       </span>
                     </div>
                     <button

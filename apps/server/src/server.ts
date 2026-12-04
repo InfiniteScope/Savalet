@@ -1792,8 +1792,9 @@ export async function createSavaletServer(
       }
     }
 
-    // 检索严谨度：公开访客永远强制仅限知识库严格模式；本地主人默认跟随 Harness 安全设置，可单轮覆盖。
-    let strictGrounding = owner ? activeHarness.safety.default_strict_grounding : true;
+    // 检索严谨度：默认跟随 Harness 安全设置（主人与公开访客默认自然对话，仅在开启「仅限知识库内回答」时启用硬门禁）。
+    // 主人可按轮次自由切换；公开访客仅允许单向收紧至 true，不得放宽站点默认开启的严格门禁。
+    let strictGrounding = activeHarness.safety.default_strict_grounding;
     if (body.value.strict_grounding !== undefined && body.value.strict_grounding !== null) {
       if (typeof body.value.strict_grounding !== "boolean") {
         sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "strict_grounding" });
@@ -1801,6 +1802,8 @@ export async function createSavaletServer(
       }
       if (owner) {
         strictGrounding = body.value.strict_grounding;
+      } else if (body.value.strict_grounding === true) {
+        strictGrounding = true;
       }
     }
 

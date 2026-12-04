@@ -251,9 +251,9 @@ export async function handleCorpusProfile(
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const envelope: PromptEnvelope = {
     stable_prefix: [
-      ...buildSystemRules(ctx.viewer.role),
+      ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
       ...profilePrefix,
-      "任务：基于目录画像与代表原文回答。必须区分“画像归纳”与“原文事实”，画像只能作为导航，不得替代原文证据。",
+      "任务：基于目录画像与代表原文回答。把画像当作整体脉络导航，具体论点以代表原文为主并标注 [ev_xxx]，用自然流畅的语言呈现，不必机械分栏罗列。",
       MARKDOWN_ANSWER_INSTRUCTION,
       ...checkpointPrefix,
     ],

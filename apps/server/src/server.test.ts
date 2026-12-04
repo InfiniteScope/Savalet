@@ -1988,7 +1988,7 @@ test("structured logger persists redacted JSONL logs and exposes owner-only /api
   assert.ok(diskContent.includes("folder_pick_fallback"));
 });
 
-test("server chat parses owner strict_grounding and always enforces strict_grounding for guests", async (t) => {
+test("server chat applies harness default_strict_grounding to owner and guests while preventing guests from weakening strict mode", async (t) => {
   const seen: Array<{ role: string; strict?: boolean }> = [];
   const { base } = await startServer(t, {
     handler: async (ctx) => {
@@ -1998,18 +1998,24 @@ test("server chat parses owner strict_grounding and always enforces strict_groun
   });
   const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
 
-  // 访客即便伪造 strict_grounding: false，服务端也必须强制为 true
-  const guestRes = await postJson(base, "/api/chat", {
+  // 1) 站点默认关闭严格模式时：公开访客默认也走自然模式（false），但可主动收紧至 true
+  const guestDefault = await postJson(base, "/api/chat", {
     message: "CP-SAT 是什么？",
-    strict_grounding: false,
   });
-  assert.equal(guestRes.status, 200);
-  assert.deepEqual(seen[0], { role: "guest", strict: true });
+  assert.equal(guestDefault.status, 200);
+  assert.deepEqual(seen[0], { role: "guest", strict: false });
 
-  // 主人默认 strict_grounding 为 false，显式传 true 时透传为 true
+  const guestOptStrict = await postJson(base, "/api/chat", {
+    message: "CP-SAT 是什么？",
+    strict_grounding: true,
+  });
+  assert.equal(guestOptStrict.status, 200);
+  assert.deepEqual(seen[1], { role: "guest", strict: true });
+
+  // 2) 主人默认 strict_grounding 为 false，显式传 true 时透传为 true
   const ownerDefault = await postJson(base, "/api/chat", { message: "下午好" }, headers);
   assert.equal(ownerDefault.status, 200);
-  assert.deepEqual(seen[1], { role: "owner", strict: false });
+  assert.deepEqual(seen[2], { role: "owner", strict: false });
 
   const ownerStrict = await postJson(
     base,
@@ -2018,9 +2024,34 @@ test("server chat parses owner strict_grounding and always enforces strict_groun
     headers,
   );
   assert.equal(ownerStrict.status, 200);
-  assert.deepEqual(seen[2], { role: "owner", strict: true });
+  assert.deepEqual(seen[3], { role: "owner", strict: true });
 
-  // 非布尔类型返回 400
+  // 3) 站点在 Harness 安全设置中开启 default_strict_grounding: true 后：
+  // 公开访客即便伪造 strict_grounding: false 也不得放宽，主人仍可按轮覆盖
+  const enableStrict = await fetch(`${base}/api/admin/harness-settings`, {
+    method: "PUT",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ safety: { default_strict_grounding: true } }),
+  });
+  assert.equal(enableStrict.status, 200);
+
+  const guestAttemptDowngrade = await postJson(base, "/api/chat", {
+    message: "CP-SAT 是什么？",
+    strict_grounding: false,
+  });
+  assert.equal(guestAttemptDowngrade.status, 200);
+  assert.deepEqual(seen[4], { role: "guest", strict: true });
+
+  const ownerOverrideFalse = await postJson(
+    base,
+    "/api/chat",
+    { message: "CP-SAT 是什么？", strict_grounding: false },
+    headers,
+  );
+  assert.equal(ownerOverrideFalse.status, 200);
+  assert.deepEqual(seen[5], { role: "owner", strict: false });
+
+  // 4) 非布尔类型返回 400
   const invalid = await postJson(
     base,
     "/api/chat",
