@@ -495,3 +495,24 @@ export function DownloadIcon(props: IconProps) {
     </svg>
   );
 }
+
+/** 知识批注书签图标。 */
+export function BookmarkNoteIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M6 4.2A1.7 1.7 0 0 1 7.7 2.5h8.6A1.7 1.7 0 0 1 18 4.2V21l-6-3.8L6 21V4.2Z" />
+      <path d="M9.2 8.2h5.6M9.2 11.6h3.8" />
+    </svg>
+  );
+}
+
+/** 分层章节大纲树图标。 */
+export function OutlineTreeIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M4.5 6h15M8.5 12h11M11.5 18h8" />
+      <circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+      <circle cx="8" cy="18" r="1.2" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}

@@ -1,11 +1,13 @@
-import type {
-  Evidence,
-  FileRecord,
-  IndexSliceResult,
-  RequestContext,
-  SavaletdClient,
-  ToolCall,
-  ToolResult,
+import {
+  formatOutlineMarkdown,
+  resolveDocumentOutline,
+  type Evidence,
+  type FileRecord,
+  type IndexSliceResult,
+  type RequestContext,
+  type SavaletdClient,
+  type ToolCall,
+  type ToolResult,
 } from "@savalet/contracts";
 import {
   effectiveVisibleScopes,
@@ -923,6 +925,95 @@ export function createCoreToolAdapters(
           truncated,
           ...(nextCursor ? { next_cursor: nextCursor } : {}),
         };
+      },
+    },
+
+    {
+      name: "knowledge.outline",
+      action: "knowledge.slice",
+      description:
+        "获取长文档（论文 PDF、Markdown 笔记或源码）的 L0 概览与 L1 章节树（含精确行号范围），便于后续用 knowledge.slice 精准阅读指定章节。",
+      parameters: {
+        type: "object",
+        properties: {
+          doc_id: { type: "string", minLength: 1, maxLength: 128 },
+          max_depth: { type: "integer", minimum: 1, maximum: 6 },
+        },
+        required: ["doc_id"],
+        additionalProperties: false,
+      },
+      validate: (args) => [
+        ...validateStringArgument(args, "doc_id", {
+          required: true,
+          min_length: 1,
+          max_length: 128,
+          pattern: docIdPattern,
+        }),
+        ...validateIntegerArgument(args, "max_depth", { min: 1, max: 6 }),
+      ],
+      resolveTarget: () => ({}),
+      async execute(ctx, args): Promise<ToolResult> {
+        const scopes = effectiveVisibleScopes(ctx);
+        const docId = stringOrDefault(args.doc_id, "");
+        const maxDepth =
+          typeof args.max_depth === "number" && Number.isInteger(args.max_depth)
+            ? Math.max(1, Math.min(6, args.max_depth))
+            : 4;
+        try {
+          const { outline } = await resolveDocumentOutline(ipc, {
+            visible_scopes: scopes,
+            doc_id: docId,
+            max_depth: maxDepth,
+          });
+          if (!scopes.includes(outline.visibility)) {
+            return {
+              call_id: "",
+              status: "denied",
+              content: { reason_code: "SCOPE_FORBIDDEN" },
+              evidence_ids: [],
+              truncated: false,
+            };
+          }
+          return {
+            call_id: "",
+            status: "success",
+            content: {
+              doc_id: outline.doc_id,
+              title: outline.title,
+              source_kind: outline.source_kind,
+              total_lines: outline.total_lines,
+              l0_summary: outline.l0_summary,
+              summary_source: outline.summary_source,
+              nodes: outline.nodes.slice(0, 60).map((node) => ({
+                node_id: node.node_id,
+                level: node.level,
+                title: node.title,
+                start_line: node.start_line,
+                end_line: node.end_line,
+                summary: node.summary ?? node.preview,
+              })),
+              markdown: formatOutlineMarkdown(outline, { max_depth: maxDepth }),
+            },
+            evidence_ids: [],
+            truncated: outline.nodes.length > 60,
+          };
+        } catch (error) {
+          const message = errorMessage(error);
+          const code =
+            error && typeof error === "object" && "code" in error
+              ? (error as { code?: unknown }).code
+              : undefined;
+          if (/SCOPE_FORBIDDEN/i.test(message) || code === "SCOPE_FORBIDDEN") {
+            return {
+              call_id: "",
+              status: "denied",
+              content: { reason_code: "SCOPE_FORBIDDEN" },
+              evidence_ids: [],
+              truncated: false,
+            };
+          }
+          throw error;
+        }
       },
     },
   ];

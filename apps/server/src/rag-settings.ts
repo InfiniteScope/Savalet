@@ -28,6 +28,8 @@ export interface RagRetrievalSettings {
   vector_min_score: number;
   max_chunks_per_doc: number;
   rerank_enabled: boolean;
+  /** 分层文档大纲是否默认启用快模型补全 L1 章节一句话摘要（默认关闭，0-LLM 毫秒确定性出树）。 */
+  outline_llm_summary_enabled: boolean;
 }
 
 export interface RagChunkingSettings {
@@ -86,6 +88,7 @@ export const DEFAULT_RAG_RETRIEVAL: Readonly<RagRetrievalSettings> = Object.free
   vector_min_score: 0.38,
   max_chunks_per_doc: 3,
   rerank_enabled: true,
+  outline_llm_summary_enabled: false,
 });
 
 export const DEFAULT_RAG_CHUNKING: Readonly<RagChunkingSettings> = Object.freeze({
@@ -160,6 +163,10 @@ export function normalizeRetrievalSettings(
     vector_min_score: clampFloat(rec.vector_min_score, base.vector_min_score, 0.0, 0.9, 2),
     max_chunks_per_doc: clampInt(rec.max_chunks_per_doc, base.max_chunks_per_doc, 0, 10),
     rerank_enabled: typeof rec.rerank_enabled === "boolean" ? rec.rerank_enabled : base.rerank_enabled,
+    outline_llm_summary_enabled:
+      typeof rec.outline_llm_summary_enabled === "boolean"
+        ? rec.outline_llm_summary_enabled
+        : base.outline_llm_summary_enabled,
   };
 }
 

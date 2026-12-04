@@ -1,5 +1,6 @@
 import type {
   CorpusProfile,
+  EnrichedDocumentAnnotation,
   Evidence,
   EvidenceSummary,
   ExecutionTraceEvent,
@@ -136,6 +137,15 @@ export interface HarnessRuntimeConfig {
   auto_extract_profile_drafts?: boolean;
 }
 
+/** 可选：跨 Agent 知识批注查询器，检索命中文档时自动浮现已生效批注与漂移告警。 */
+export interface AnnotationLookupService {
+  listActiveForDocs(
+    ctx: RequestContext,
+    docIds: readonly string[],
+    hashByDocId: ReadonlyMap<string, string>,
+  ): Promise<EnrichedDocumentAnnotation[]> | EnrichedDocumentAnnotation[];
+}
+
 export interface OrchestratorDeps {
   ipc: SavaletdClient;
   llm?: LlmGateway;
@@ -152,6 +162,8 @@ export interface OrchestratorDeps {
   webTools?: WebToolsService;
   /** 仅允许主人注入已确认的 user_profile；访客路径永远不会读取。 */
   userProfile?: UserProfileService;
+  /** 可选：跨 Agent 知识批注只读查询器（按角色与作用域过滤，附漂移状态）。 */
+  annotations?: AnnotationLookupService;
   /** 可选：当前请求生效的 RAG 检索参数（Top-K、相邻分块、向量权重等）。 */
   ragConfig?: RagRetrievalRuntimeConfig;
   /** 可选：重排模型执行器（配置且启用时对初召回候选精排，失败平滑降级）。 */

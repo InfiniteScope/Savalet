@@ -6,9 +6,25 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, fetchCatalog, fetchDocumentSlice } from "../lib/api.ts";
-import type { CatalogFile, DocumentSlice, WorkspaceInfo } from "../lib/types.ts";
-import { RefreshIcon } from "./icons.tsx";
+import {
+  ApiError,
+  createAnnotation,
+  fetchCatalog,
+  fetchDocumentOutline,
+  fetchDocumentSlice,
+  reverifyAnnotation,
+  summarizeDocumentOutline,
+} from "../lib/api.ts";
+import type {
+  AnnotationKind,
+  CatalogFile,
+  DocumentOutline,
+  DocumentOutlineNode,
+  DocumentSlice,
+  EnrichedDocumentAnnotation,
+  WorkspaceInfo,
+} from "../lib/types.ts";
+import { BookmarkNoteIcon, CheckIcon, OutlineTreeIcon, RefreshIcon } from "./icons.tsx";
 
 export interface CatalogPanelProps {
   workspaces: WorkspaceInfo[];
@@ -21,14 +37,30 @@ export interface CatalogPanelProps {
   refreshToken?: number;
 }
 
+type PreviewTab = "outline" | "slice" | "annotations";
+
 interface PreviewState {
   file: CatalogFile;
   slice: DocumentSlice;
   loadingMore: boolean;
   error: string;
+  tab: PreviewTab;
+  outline: DocumentOutline | null;
+  outlineLoading: boolean;
+  outlineSummarizing: boolean;
+  outlineError: string;
+  annotations: EnrichedDocumentAnnotation[];
 }
 
 const PAGE_LINES = 120;
+
+const KIND_LABEL: Record<AnnotationKind, string> = {
+  insight: "洞见",
+  pitfall: "踩坑",
+  summary: "摘要",
+  correction: "勘误",
+  todo: "待办",
+};
 
 const STATE_LABEL: Record<string, string> = {
   indexed: "已索引",
@@ -175,16 +207,39 @@ export function CatalogPanel({
     setPreview(null);
   }, [workspaceFilter, stateFilter]);
 
+  const [noteTitle, setNoteTitle] = useState("");
+  const [noteBody, setNoteBody] = useState("");
+  const [noteKind, setNoteKind] = useState<AnnotationKind>("insight");
+  const [noteSaving, setNoteSaving] = useState(false);
+
   const openFile = useCallback(async (file: CatalogFile): Promise<void> => {
     setPreview(null);
+    setNoteTitle("");
+    setNoteBody("");
+    setNoteKind("insight");
     if (!file.doc_id) return;
     try {
-      const slice = await fetchDocumentSlice({
-        doc_id: file.doc_id,
-        start_line: 1,
-        end_line: PAGE_LINES,
+      const [slice, outlineRes] = await Promise.all([
+        fetchDocumentSlice({
+          doc_id: file.doc_id,
+          start_line: 1,
+          end_line: PAGE_LINES,
+        }),
+        fetchDocumentOutline(file.doc_id).catch(() => null),
+      ]);
+      const hasRichOutline = Boolean(outlineRes && outlineRes.outline.nodes.length >= 2);
+      setPreview({
+        file,
+        slice,
+        loadingMore: false,
+        error: "",
+        tab: hasRichOutline ? "outline" : "slice",
+        outline: outlineRes?.outline ?? null,
+        outlineLoading: false,
+        outlineSummarizing: false,
+        outlineError: "",
+        annotations: outlineRes?.annotations ?? [],
       });
-      setPreview({ file, slice, loadingMore: false, error: "" });
     } catch (caught) {
       setPreview({
         file,
@@ -196,9 +251,113 @@ export function CatalogPanel({
         },
         loadingMore: false,
         error: errorText(caught, "读取文档切片失败"),
+        tab: "slice",
+        outline: null,
+        outlineLoading: false,
+        outlineSummarizing: false,
+        outlineError: "",
+        annotations: [],
       });
     }
   }, []);
+
+  const jumpToOutlineNode = useCallback(
+    async (node: DocumentOutlineNode): Promise<void> => {
+      if (!preview) return;
+      const targetEnd = Math.min(node.end_line, node.start_line + PAGE_LINES - 1);
+      setPreview((cur) => (cur ? { ...cur, tab: "slice", loadingMore: true, error: "" } : cur));
+      try {
+        const nextSlice = await fetchDocumentSlice({
+          doc_id: preview.file.doc_id,
+          start_line: node.start_line,
+          end_line: targetEnd,
+        });
+        setPreview((cur) => (cur ? { ...cur, slice: nextSlice, loadingMore: false } : cur));
+      } catch (caught) {
+        setPreview((cur) =>
+          cur ? { ...cur, loadingMore: false, error: errorText(caught, "跳转章节切片失败") } : cur,
+        );
+      }
+    },
+    [preview],
+  );
+
+  const handleSummarizeOutline = useCallback(async (): Promise<void> => {
+    if (!preview || preview.outlineSummarizing) return;
+    setPreview((cur) => (cur ? { ...cur, outlineSummarizing: true, outlineError: "" } : cur));
+    try {
+      const res = await summarizeDocumentOutline(preview.file.doc_id);
+      setPreview((cur) =>
+        cur
+          ? {
+              ...cur,
+              outline: res.outline,
+              outlineSummarizing: false,
+              outlineError:
+                res.outline.summary_source === "llm"
+                  ? ""
+                  : "当前未配置可用快模型，仍展示 0-LLM 结构大纲。",
+            }
+          : cur,
+      );
+    } catch (caught) {
+      setPreview((cur) =>
+        cur
+          ? {
+              ...cur,
+              outlineSummarizing: false,
+              outlineError: errorText(caught, "生成章节摘要失败"),
+            }
+          : cur,
+      );
+    }
+  }, [preview]);
+
+  const handleCreateDocNote = useCallback(async (): Promise<void> => {
+    if (!preview || !noteTitle.trim() || !noteBody.trim() || noteSaving) return;
+    setNoteSaving(true);
+    try {
+      await createAnnotation({
+        doc_id: preview.file.doc_id,
+        title: noteTitle.trim(),
+        body: noteBody.trim(),
+        kind: noteKind,
+        anchor_start_line: preview.slice.start_line,
+        anchor_end_line: preview.slice.end_line,
+        scope: preview.file.visibility,
+        workspace_id: preview.file.workspace_id,
+        rel_path: preview.file.rel_path,
+      });
+      setNoteTitle("");
+      setNoteBody("");
+      const refreshed = await fetchDocumentOutline(preview.file.doc_id).catch(() => null);
+      if (refreshed?.annotations) {
+        setPreview((cur) => (cur ? { ...cur, annotations: refreshed.annotations ?? [] } : cur));
+      }
+    } catch (caught) {
+      setPreview((cur) =>
+        cur ? { ...cur, error: errorText(caught, "保存知识批注失败") } : cur,
+      );
+    } finally {
+      setNoteSaving(false);
+    }
+  }, [preview, noteTitle, noteBody, noteKind, noteSaving]);
+
+  const handleReverifyDocNote = useCallback(
+    async (annotationId: string): Promise<void> => {
+      if (!preview) return;
+      try {
+        await reverifyAnnotation(annotationId);
+        const refreshed = await fetchDocumentOutline(preview.file.doc_id).catch(() => null);
+        if (refreshed?.annotations) {
+          setPreview((cur) => (cur ? { ...cur, annotations: refreshed.annotations ?? [] } : cur));
+        }
+      } catch (caught) {
+        setPreview((cur) => (cur ? { ...cur, error: errorText(caught, "核实批注失败") } : cur));
+      }
+    },
+    [preview],
+  );
 
   const loadMore = useCallback(async (): Promise<void> => {
     if (!preview || preview.loadingMore) return;
@@ -274,20 +433,195 @@ export function CatalogPanel({
             行 {preview.slice.start_line}–{preview.slice.end_line}
           </span>
         </div>
-        {preview.error ? <p className="answer-error">{preview.error}</p> : null}
-        <SliceLines slice={preview.slice} />
-        {preview.slice.next_cursor ? (
+
+        <div className="v2-doc-subtabs" role="tablist" aria-label="文档查看模式">
           <button
             type="button"
-            className="ghost-btn catalog-more"
-            onClick={() => void loadMore()}
-            disabled={preview.loadingMore}
+            role="tab"
+            aria-selected={preview.tab === "outline"}
+            className={preview.tab === "outline" ? "v2-doc-subtab active" : "v2-doc-subtab"}
+            onClick={() => setPreview((cur) => (cur ? { ...cur, tab: "outline" } : cur))}
           >
-            {preview.loadingMore ? "正在加载…" : "加载更多行"}
+            <OutlineTreeIcon width={13} height={13} />
+            <span>大纲 ({preview.outline?.nodes.length ?? 0})</span>
           </button>
-        ) : (
-          <p className="muted-small catalog-more">已到达该切片末尾。</p>
-        )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={preview.tab === "slice"}
+            className={preview.tab === "slice" ? "v2-doc-subtab active" : "v2-doc-subtab"}
+            onClick={() => setPreview((cur) => (cur ? { ...cur, tab: "slice" } : cur))}
+          >
+            <span>原文切片</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={preview.tab === "annotations"}
+            className={preview.tab === "annotations" ? "v2-doc-subtab active" : "v2-doc-subtab"}
+            onClick={() => setPreview((cur) => (cur ? { ...cur, tab: "annotations" } : cur))}
+          >
+            <BookmarkNoteIcon width={13} height={13} />
+            <span>批注 ({preview.annotations.length})</span>
+          </button>
+        </div>
+
+        {preview.error ? <p className="answer-error">{preview.error}</p> : null}
+
+        {preview.tab === "outline" ? (
+          <div className="v2-outline-pane">
+            {preview.outline ? (
+              <>
+                <div className="v2-outline-l0">
+                  <div className="v2-outline-l0-head">
+                    <span className="v2-pill-tag">
+                      {preview.outline.summary_source === "llm" ? "LLM 章节摘要" : "0-LLM 结构解析"}
+                    </span>
+                    <button
+                      type="button"
+                      className="ghost-btn korg-mini-btn"
+                      disabled={preview.outlineSummarizing}
+                      onClick={() => void handleSummarizeOutline()}
+                    >
+                      {preview.outlineSummarizing ? "生成摘要中…" : "AI 补全摘要"}
+                    </button>
+                  </div>
+                  <p className="v2-outline-l0-text">{preview.outline.l0_summary}</p>
+                </div>
+                {preview.outlineError ? (
+                  <p className="muted-small">{preview.outlineError}</p>
+                ) : null}
+                <ul className="v2-outline-tree">
+                  {preview.outline.nodes.map((node) => {
+                    const depthClass = `v2-outline-depth-${Math.max(1, Math.min(4, node.level))}`;
+                    const desc = node.summary || node.preview;
+                    return (
+                      <li key={node.node_id} className={depthClass}>
+                        <button
+                          type="button"
+                          className="v2-outline-node-btn"
+                          onClick={() => void jumpToOutlineNode(node)}
+                          title={`点击精读 L${node.start_line}-L${node.end_line}`}
+                        >
+                          <span className="v2-outline-node-head">
+                            <span className="v2-outline-node-title">{node.title}</span>
+                            <span className="v2-outline-node-lines">
+                              L{node.start_line}-{node.end_line}
+                            </span>
+                          </span>
+                          {desc ? <span className="v2-outline-node-desc">{desc}</span> : null}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            ) : (
+              <p className="muted-small">当前文档暂无结构大纲，可切换至「原文切片」阅读。</p>
+            )}
+          </div>
+        ) : null}
+
+        {preview.tab === "slice" ? (
+          <>
+            <SliceLines slice={preview.slice} />
+            {preview.slice.next_cursor ? (
+              <button
+                type="button"
+                className="ghost-btn catalog-more"
+                onClick={() => void loadMore()}
+                disabled={preview.loadingMore}
+              >
+                {preview.loadingMore ? "正在加载…" : "加载更多行"}
+              </button>
+            ) : (
+              <p className="muted-small catalog-more">已到达该切片末尾。</p>
+            )}
+          </>
+        ) : null}
+
+        {preview.tab === "annotations" ? (
+          <div className="v2-doc-ann-pane">
+            <div className="v2-doc-ann-form">
+              <div className="v2-doc-ann-form-head">
+                <span>为本文档新增批注（独立存储，不修改原文件）</span>
+              </div>
+              <div className="v2-doc-ann-row">
+                <input
+                  type="text"
+                  className="text-input"
+                  value={noteTitle}
+                  onChange={(e) => setNoteTitle(e.target.value)}
+                  placeholder="一句话标题（如：公式 4 坑点）"
+                />
+                <select
+                  className="select-input v2-doc-ann-kind"
+                  aria-label="批注类型"
+                  value={noteKind}
+                  onChange={(e) => setNoteKind(e.target.value as AnnotationKind)}
+                >
+                  <option value="insight">洞见</option>
+                  <option value="pitfall">踩坑</option>
+                  <option value="summary">摘要</option>
+                  <option value="correction">勘误</option>
+                  <option value="todo">待办</option>
+                </select>
+              </div>
+              <textarea
+                className="v2-ann-textarea"
+                rows={3}
+                value={noteBody}
+                onChange={(e) => setNoteBody(e.target.value)}
+                placeholder="记下你的架构理解、踩坑结论或阅读要点；下次任何外部 Agent 或 WebUI 检索到本文档时都会自动浮现。"
+              />
+              <button
+                type="button"
+                className="primary-btn v2-doc-ann-submit"
+                disabled={noteSaving || !noteTitle.trim() || !noteBody.trim()}
+                onClick={() => void handleCreateDocNote()}
+              >
+                {noteSaving ? "保存中…" : "保存批注（立即生效）"}
+              </button>
+            </div>
+
+            {preview.annotations.length === 0 ? (
+              <p className="muted-small">本文档暂未记录知识批注。</p>
+            ) : (
+              <div className="v2-doc-ann-list">
+                {preview.annotations.map((ann) => (
+                  <div
+                    key={ann.annotation_id}
+                    className={
+                      ann.drift_status === "stale" ? "v2-doc-ann-item stale" : "v2-doc-ann-item"
+                    }
+                  >
+                    <div className="v2-doc-ann-item-head">
+                      <span className={`v2-ann-kind kind-${ann.kind}`}>
+                        {KIND_LABEL[ann.kind] ?? ann.kind}
+                      </span>
+                      <span className="v2-pill-tag">{ann.source_agent}</span>
+                      {ann.drift_status === "stale" ? (
+                        <span className="v2-ann-drift-badge stale">可能过时</span>
+                      ) : null}
+                    </div>
+                    <strong className="v2-doc-ann-item-title">{ann.title}</strong>
+                    <p className="v2-doc-ann-item-body">{ann.body}</p>
+                    {ann.drift_status === "stale" ? (
+                      <button
+                        type="button"
+                        className="ghost-btn korg-mini-btn"
+                        onClick={() => void handleReverifyDocNote(ann.annotation_id)}
+                      >
+                        <CheckIcon width={12} height={12} />
+                        <span>核实仍有效</span>
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : null}
       </section>
     );
   }

@@ -3,7 +3,16 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import {
+  ANNOTATION_KINDS,
+  ANNOTATION_KIND_LABELS,
+  createAnnotationStore,
+  formatAnnotationsMarkdown,
+  loadDocContentHashMapFromSqlite,
+  readAutoApproveAnnotationsSetting,
+} from "@savalet/annotations";
 import type {
+  AnnotationKind,
   Answer,
   RequestContext,
   SavaletdClient,
@@ -12,7 +21,11 @@ import type {
   UserProfileExport,
   UserProfileStatus,
 } from "@savalet/contracts";
-import { createResilientSavaletdClient } from "@savalet/contracts";
+import {
+  createResilientSavaletdClient,
+  formatOutlineMarkdown,
+  resolveDocumentOutline,
+} from "@savalet/contracts";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
 import { handleRequest } from "@savalet/orchestrator";
 import { executeApprovedNoteWrite, type LocalNoteWriteResult } from "@savalet/plugin-local-notes";
@@ -372,9 +385,18 @@ const CLI_OPTIONS = {
   mode: { type: "string" as const },
   "top-k": { type: "string" as const },
   "max-chars": { type: "string" as const },
+  "max-depth": { type: "string" as const },
   "no-profile": { type: "boolean" as const },
   start: { type: "string" as const },
   end: { type: "string" as const },
+  title: { type: "string" as const },
+  body: { type: "string" as const },
+  kind: { type: "string" as const },
+  lines: { type: "string" as const },
+  heading: { type: "string" as const },
+  tags: { type: "string" as const },
+  agent: { type: "string" as const },
+  doc: { type: "string" as const },
   out: { type: "string" as const, short: "o" },
   full: { type: "boolean" as const },
   id: { type: "string" as const },
@@ -416,7 +438,10 @@ const USAGE = `Savalet（知侍）本地 CLI
 
 用法：
   savalet brief "<查询>" [--domain <场景>] [--partition <分区>] [--workspace <id>] [--mode hybrid|lexical|vector] [--top-k <n>] [--max-chars <n>] [--no-profile] [--format md|json]
+  savalet outline <doc_id> [--max-depth <1-6>] [--format md|json]
   savalet slice <doc_id> [--start <行号>] [--end <行号>] [--format md|json]
+  savalet annotate <doc_id> --title "<标题>" --body "<批注内容>" [--kind insight|pitfall|summary|correction|todo] [--lines <起始-结束>] [--heading "<章节>"] [--tags "t1,t2"] [--agent <名称>] [--format md|json]
+  savalet annotations [--status draft|active|all] [--doc <doc_id>] [--kind <类型>] [--format md|json]
   savalet export-pack [--out <目录>] [--domain <场景>] [--include-drafts] [--format md|json]
   savalet scan [--workspace <id>] [--full] [--config <path>]
   savalet ask "<问题>" [--workspace <id>] [--config <path>]
@@ -709,6 +734,7 @@ interface LightweightOfflineContext {
   config: SavaletAppConfig;
   root_dir: string;
   data_dir: string;
+  sqlite_path: string;
   ipc: SavaletdClient & { lastMode?: () => "daemon" | "sqlite_readonly" | "none" };
   allowed_scopes: string[];
   knowledge_org: ReturnType<typeof createKnowledgeOrgStore>;
@@ -723,6 +749,7 @@ function createLightweightContext(
   const env = process.env;
   if (providedRuntime) {
     const dataDir = resolve(providedRuntime.cwd, providedRuntime.config.storage.data_dir);
+    const sqlitePath = resolve(providedRuntime.cwd, providedRuntime.config.storage.sqlite_path);
     const knowledgeOrg = createKnowledgeOrgStore({
       file_path: join(dataDir, "knowledge-org.json"),
       persist: false,
@@ -732,6 +759,7 @@ function createLightweightContext(
       config: providedRuntime.config,
       root_dir: providedRuntime.cwd,
       data_dir: dataDir,
+      sqlite_path: sqlitePath,
       ipc: providedRuntime.ipc,
       allowed_scopes: ownerVisibleScopes(providedRuntime.config),
       knowledge_org: knowledgeOrg,
@@ -772,6 +800,7 @@ function createLightweightContext(
     config,
     root_dir: rootDir,
     data_dir: dataDir,
+    sqlite_path: sqlitePath,
     ipc,
     allowed_scopes: ownerVisibleScopes(config),
     knowledge_org: knowledgeOrg,
@@ -867,12 +896,16 @@ async function commandBrief(
     }
   }
 
+  const annDbPath = join(ctx.data_dir, "annotations.sqlite");
+  const annotations = existsSync(annDbPath) ? createAnnotationStore({ db_path: annDbPath }) : undefined;
   try {
     const response = await buildContextBrief(
       {
         ipc: ctx.ipc,
         allowed_scopes: allowedScopes,
         profile_user: ctx.profile_user,
+        ...(annotations ? { annotations } : {}),
+        sqlite_path: ctx.sqlite_path,
         role: "owner",
         user_id: "owner",
       },
@@ -900,6 +933,236 @@ async function commandBrief(
     }
     io.err(error instanceof Error ? error.message : "上下文简报检索失败");
     return 1;
+  } finally {
+    annotations?.close();
+  }
+}
+
+async function commandOutline(
+  parsed: ParsedCliCommand,
+  io: CliIo,
+  providedRuntime?: CliRuntime,
+): Promise<number> {
+  const docId = (parsed.positionals[1] ?? "").trim();
+  if (!docId) {
+    io.err("用法：savalet outline <doc_id> [--max-depth <1-6>] [--format md|json]");
+    return 2;
+  }
+  const formatRaw =
+    typeof parsed.values.format === "string" ? parsed.values.format.trim().toLowerCase() : "md";
+  if (formatRaw !== "md" && formatRaw !== "markdown" && formatRaw !== "json") {
+    io.err("--format 只允许 md 或 json。");
+    return 2;
+  }
+  const maxDepth = parsePositiveIntOption(parsed.values["max-depth"], 4, 1, 6, "--max-depth");
+
+  const ctx = createLightweightContext(parsed, providedRuntime);
+  const annDbPath = join(ctx.data_dir, "annotations.sqlite");
+  const annotations = existsSync(annDbPath) ? createAnnotationStore({ db_path: annDbPath }) : undefined;
+  try {
+    const { outline } = await resolveDocumentOutline(ctx.ipc, {
+      visible_scopes: ctx.allowed_scopes,
+      doc_id: docId,
+      max_depth: maxDepth,
+    });
+    let docAnns = [];
+    if (annotations) {
+      const raw = annotations.list({
+        viewer_role: "owner",
+        visible_scopes: ctx.allowed_scopes,
+        doc_id: docId,
+        status: "active",
+        limit: 12,
+      });
+      const hashMap = new Map<string, string>();
+      if (outline.content_hash) hashMap.set(docId, outline.content_hash);
+      docAnns = annotations.enrichWithDrift(raw, hashMap);
+    }
+    const backendMode = typeof ctx.ipc.lastMode === "function" ? ctx.ipc.lastMode() : "daemon";
+    if (formatRaw === "json") {
+      io.out(
+        JSON.stringify(
+          {
+            outline,
+            ...(docAnns.length > 0 ? { annotations: docAnns } : {}),
+            backend_mode: backendMode,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      let md = formatOutlineMarkdown(outline, { max_depth: maxDepth });
+      if (docAnns.length > 0) {
+        const annMd = formatAnnotationsMarkdown(docAnns, 1400);
+        if (annMd.length > 0) md += `\n\n## 关联知识批注\n${annMd}`;
+      }
+      io.out(md);
+    }
+    return 0;
+  } catch (error) {
+    io.err(error instanceof Error ? error.message : "获取文档章节大纲失败");
+    return 1;
+  } finally {
+    annotations?.close();
+  }
+}
+
+async function commandAnnotate(
+  parsed: ParsedCliCommand,
+  io: CliIo,
+  providedRuntime?: CliRuntime,
+): Promise<number> {
+  const docId = (parsed.positionals[1] ?? "").trim();
+  const title = typeof parsed.values.title === "string" ? parsed.values.title.trim() : "";
+  const body = typeof parsed.values.body === "string" ? parsed.values.body.trim() : "";
+  if (!docId || !title || !body) {
+    io.err(
+      '用法：savalet annotate <doc_id> --title "<标题>" --body "<批注内容>" [--kind insight|pitfall|summary|correction|todo] [--lines 10-40] [--heading "<章节>"] [--tags "a,b"] [--agent cli]',
+    );
+    return 2;
+  }
+  const formatRaw =
+    typeof parsed.values.format === "string" ? parsed.values.format.trim().toLowerCase() : "md";
+  if (formatRaw !== "md" && formatRaw !== "markdown" && formatRaw !== "json") {
+    io.err("--format 只允许 md 或 json。");
+    return 2;
+  }
+  const kindRaw = typeof parsed.values.kind === "string" ? parsed.values.kind.trim() : "insight";
+  if (!(ANNOTATION_KINDS as readonly string[]).includes(kindRaw)) {
+    io.err(`--kind 只允许：${ANNOTATION_KINDS.join(" | ")}`);
+    return 2;
+  }
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  if (typeof parsed.values.lines === "string" && parsed.values.lines.trim().length > 0) {
+    const m = /^(\d+)(?:\s*[-–:]\s*(\d+))?$/.exec(parsed.values.lines.trim());
+    if (!m) {
+      io.err("--lines 格式应为 起始行 或 起始行-结束行（例如 10-45）。");
+      return 2;
+    }
+    startLine = Number.parseInt(m[1]!, 10);
+    endLine = m[2] ? Number.parseInt(m[2], 10) : startLine;
+    if (startLine < 1 || endLine < startLine) {
+      io.err("--lines 行号必须为正整数且结束行大于等于起始行。");
+      return 2;
+    }
+  }
+  const heading = typeof parsed.values.heading === "string" ? parsed.values.heading.trim() : undefined;
+  const agent = typeof parsed.values.agent === "string" && parsed.values.agent.trim().length > 0
+    ? parsed.values.agent.trim()
+    : "cli-agent";
+  const tags =
+    typeof parsed.values.tags === "string" && parsed.values.tags.trim().length > 0
+      ? parsed.values.tags
+          .split(/[,，\s]+/)
+          .map((t) => t.trim())
+          .filter((t) => t.length > 0)
+      : undefined;
+
+  const ctx = createLightweightContext(parsed, providedRuntime);
+  const store = createAnnotationStore({ db_path: join(ctx.data_dir, "annotations.sqlite") });
+  try {
+    const sliced = await ctx.ipc.sliceDocument({
+      visible_scopes: ctx.allowed_scopes,
+      doc_id: docId,
+      start_line: 1,
+      end_line: 1,
+    });
+    const ev = sliced.evidence;
+    const autoApprove = readAutoApproveAnnotationsSetting(ctx.data_dir);
+    const entry = store.propose(
+      {
+        doc_id: ev.doc_id,
+        workspace_id: ev.locator.workspace_id ?? "unknown",
+        rel_path: ev.locator.path ?? docId,
+        scope: ev.visibility,
+        source_content_hash: ev.content_version ?? "",
+        kind: kindRaw as AnnotationKind,
+        title,
+        body,
+        ...(tags ? { tags } : {}),
+        ...(startLine !== undefined ? { anchor_start_line: startLine } : {}),
+        ...(endLine !== undefined ? { anchor_end_line: endLine } : {}),
+        ...(heading ? { anchor_heading: heading } : {}),
+        source_agent: agent,
+      },
+      { auto_approve: autoApprove },
+    );
+
+    if (formatRaw === "json") {
+      io.out(JSON.stringify(entry, null, 2));
+    } else {
+      const stateLabel =
+        entry.status === "draft"
+          ? "待审草稿（draft，请在 WebUI 批注中心确认后生效）"
+          : "已自动生效（active · 本机信任免审，绝未修改原文件）";
+      io.out(
+        `已记录知识批注 ${entry.annotation_id}\n` +
+          `- 目标文档：${entry.rel_path} (${entry.doc_id})\n` +
+          `- 类型/标题：[${ANNOTATION_KIND_LABELS[entry.kind]}] ${entry.title}\n` +
+          `- 状态：${stateLabel}`,
+      );
+    }
+    return 0;
+  } catch (error) {
+    io.err(error instanceof Error ? error.message : "提交知识批注失败");
+    return 1;
+  } finally {
+    store.close();
+  }
+}
+
+async function commandListAnnotations(
+  parsed: ParsedCliCommand,
+  io: CliIo,
+  providedRuntime?: CliRuntime,
+): Promise<number> {
+  const formatRaw =
+    typeof parsed.values.format === "string" ? parsed.values.format.trim().toLowerCase() : "md";
+  if (formatRaw !== "md" && formatRaw !== "markdown" && formatRaw !== "json") {
+    io.err("--format 只允许 md 或 json。");
+    return 2;
+  }
+  const statusRaw = typeof parsed.values.status === "string" ? parsed.values.status.trim() : "active";
+  if (!["draft", "active", "rejected", "archived", "all"].includes(statusRaw)) {
+    io.err("--status 只允许 draft、active、rejected、archived 或 all。");
+    return 2;
+  }
+  const docId = typeof parsed.values.doc === "string" ? parsed.values.doc.trim() : undefined;
+  const kindRaw = typeof parsed.values.kind === "string" ? parsed.values.kind.trim() : undefined;
+  if (kindRaw && !(ANNOTATION_KINDS as readonly string[]).includes(kindRaw)) {
+    io.err(`--kind 只允许：${ANNOTATION_KINDS.join(" | ")}`);
+    return 2;
+  }
+
+  const ctx = createLightweightContext(parsed, providedRuntime);
+  const store = createAnnotationStore({ db_path: join(ctx.data_dir, "annotations.sqlite") });
+  try {
+    const raw = store.list({
+      viewer_role: "owner",
+      visible_scopes: ctx.allowed_scopes,
+      status: statusRaw as "draft" | "active" | "rejected" | "archived" | "all",
+      ...(docId ? { doc_id: docId } : {}),
+      ...(kindRaw ? { kind: kindRaw as AnnotationKind } : {}),
+      limit: 100,
+    });
+    const hashMap = loadDocContentHashMapFromSqlite(
+      ctx.sqlite_path,
+      raw.map((item) => item.doc_id),
+    );
+    const enriched = store.enrichWithDrift(raw, hashMap);
+    if (formatRaw === "json") {
+      io.out(JSON.stringify({ annotations: enriched, total: enriched.length }, null, 2));
+    } else if (enriched.length === 0) {
+      io.out(`当前条件下暂无知识批注（status=${statusRaw}）。`);
+    } else {
+      io.out(`# 知识批注清单（status=${statusRaw}，共 ${enriched.length} 条）\n\n${formatAnnotationsMarkdown(enriched, 16000)}`);
+    }
+    return 0;
+  } finally {
+    store.close();
   }
 }
 
@@ -1065,15 +1328,23 @@ export async function runCli(
     );
   }
 
-  // 方案一 / 方案三：无守护进程轻量命令，跳过 LLM Gateway / 插件装配，毫秒级直读 SQLite 或常驻 IPC。
+  // 方案一 / 方案三 / 分层大纲 / 独立批注：无守护进程轻量命令，跳过 LLM Gateway / 插件装配，毫秒级直读 SQLite 或常驻 IPC。
   if (
     parsed.command === "brief" ||
+    parsed.command === "outline" ||
     parsed.command === "slice" ||
+    parsed.command === "annotate" ||
+    parsed.command === "annotations" ||
     parsed.command === "export-pack"
   ) {
     try {
       if (parsed.command === "brief") return await commandBrief(parsed, io, providedRuntime);
+      if (parsed.command === "outline") return await commandOutline(parsed, io, providedRuntime);
       if (parsed.command === "slice") return await commandSlice(parsed, io, providedRuntime);
+      if (parsed.command === "annotate") return await commandAnnotate(parsed, io, providedRuntime);
+      if (parsed.command === "annotations") {
+        return await commandListAnnotations(parsed, io, providedRuntime);
+      }
       return await commandExportPack(parsed, io, providedRuntime);
     } catch (error) {
       if (error instanceof CliError) {

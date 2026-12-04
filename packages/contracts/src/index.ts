@@ -1,4 +1,13 @@
 export * from "./types.ts";
+export {
+  applyCachedOutlineSummaries,
+  buildDocumentOutline,
+  formatOutlineMarkdown,
+  resolveDocumentOutline,
+  type BuildOutlineInput,
+  type CachedOutlineSummary,
+  type FormatOutlineOptions,
+} from "./outline.ts";
 export { createMockSavaletdClient, type MockDataset } from "./mock-client.ts";
 export {
   createHttpSavaletdClient,

@@ -473,6 +473,7 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   "webTools": "站外联网检索",
   "userProfile": "读取局部画像",
   "knowledge.search": "检索知识库",
+  "knowledge.outline": "读取文档章节大纲",
   "document.slice": "精读原文切片",
   "catalog.list": "列出知识库清单",
   "changes.recent": "查询近期变更",

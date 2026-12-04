@@ -265,6 +265,7 @@ const FALLBACK_HARNESS_SETTINGS: HarnessSettingsSnapshot = {
     default_strict_grounding: false,
     allow_web_search: true,
     auto_extract_profile_drafts: true,
+    auto_approve_local_agent_annotations: false,
   },
 };
 
@@ -848,6 +849,7 @@ export function SettingsModal({
               <InteropSettingsPanel
                 mcpEndpoint={mcpEndpoint}
                 briefEndpoint={briefEndpoint}
+                authMode={authMode}
                 {...(onNotify ? { onNotify } : {})}
               />
             ) : null}
@@ -939,6 +941,40 @@ export function SettingsModal({
                             effectiveHarness.safety.auto_extract_profile_drafts
                               ? "已暂停对话后自动提炼画像草稿"
                               : "已开启对话后自动提炼画像草稿",
+                          )
+                        }
+                      >
+                        <span className="v2-switch-thumb" />
+                      </button>
+                    </div>
+
+                    <div className="v2-setting-row">
+                      <div className="v2-setting-info">
+                        <span className="v2-setting-label">允许受信任本机 Agent 批注免审直接生效</span>
+                        <span className="v2-setting-desc">
+                          默认关闭（外部 Agent 提交的批注进入待审草稿）；开启后仅在本机主人模式下，Antigravity /
+                          Claude Code / OpenCode 等提交的知识批注将自动生效并随检索浮现——仍严格写入独立批注层，绝不修改原文件，随时可在「知识批注」退回。
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        disabled={savingSafety}
+                        aria-checked={effectiveHarness.safety.auto_approve_local_agent_annotations}
+                        className={
+                          effectiveHarness.safety.auto_approve_local_agent_annotations
+                            ? "v2-switch on"
+                            : "v2-switch"
+                        }
+                        onClick={() =>
+                          void patchSafety(
+                            {
+                              auto_approve_local_agent_annotations:
+                                !effectiveHarness.safety.auto_approve_local_agent_annotations,
+                            },
+                            effectiveHarness.safety.auto_approve_local_agent_annotations
+                              ? "已关闭本机 Agent 批注免审（恢复进入待审草稿）"
+                              : "已开启本机 Agent 批注免审（仅写独立批注层，绝不改原文件）",
                           )
                         }
                       >

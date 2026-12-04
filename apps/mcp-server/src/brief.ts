@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
+import {
+  formatAnnotationsMarkdown,
+  loadDocContentHashMapFromSqlite,
+  type AnnotationStore,
+} from "@savalet/annotations";
 import type {
   ContextBriefRequest,
   ContextBriefResponse,
+  EnrichedDocumentAnnotation,
   Evidence,
   EvidenceLocator,
   EvidenceSummary,
@@ -64,6 +70,10 @@ export interface ContextBriefOptions {
   /** 服务端配置的允许作用域；调用方不能扩大。 */
   allowed_scopes: readonly string[];
   profile_user?: UserProfileService;
+  /** 可选独立知识批注存储；检索命中文档时自动浮现生效批注与漂移检测。 */
+  annotations?: AnnotationStore;
+  /** 可选本地 savalet.sqlite 路径，供批注漂移检测补全最新文件哈希。 */
+  sqlite_path?: string;
   user_id?: string;
   audit?: AuditTrail;
   now?: () => number;
@@ -408,7 +418,7 @@ export async function buildContextBrief(
     const title = shortText(evidence.title, MAX_EVIDENCE_TITLE_CHARS) || evidenceId;
     const score =
       typeof evidence.score === "number" && Number.isFinite(evidence.score) ? evidence.score : null;
-    const meta = `${evidenceId} · ${locatorLabel(locator)} · ${evidence.visibility}${
+    const meta = `${evidenceId} · doc=${shortText(evidence.doc_id, 96)} · ${locatorLabel(locator)} · ${evidence.visibility}${
       score !== null ? ` · score=${score.toFixed(2)}` : ""
     }`;
     const heading = `\n### [${evidenceId}] ${title}\n${meta}\n`;
@@ -432,6 +442,44 @@ export async function buildContextBrief(
     rendered += "（无匹配证据）\n";
   }
 
+  // 3) 若命中文档存在已生效的知识批注（按角色与作用域过滤），随上下文一并浮现并附漂移检测。
+  let enrichedAnnotations: EnrichedDocumentAnnotation[] = [];
+  if (options.annotations && hits.length > 0) {
+    try {
+      const docIds = [...new Set(hits.map((ev) => ev.doc_id).filter((id) => id.length > 0))];
+      const rawAnns = options.annotations.list({
+        viewer_role: ctx.viewer.role,
+        visible_scopes: scopes,
+        doc_ids: docIds,
+        status: "active",
+        limit: 12,
+      });
+      if (rawAnns.length > 0) {
+        const hashMap = options.sqlite_path
+          ? loadDocContentHashMapFromSqlite(options.sqlite_path, docIds)
+          : new Map<string, string>();
+        for (const ev of hits) {
+          if (ev.doc_id && ev.content_version && !hashMap.has(ev.doc_id)) {
+            hashMap.set(ev.doc_id, ev.content_version);
+          }
+        }
+        enrichedAnnotations = options.annotations.enrichWithDrift(rawAnns, hashMap);
+        const remainingForAnns = Math.max(0, maxChars - rendered.length - 24);
+        if (remainingForAnns >= 120) {
+          const annMd = formatAnnotationsMarkdown(
+            enrichedAnnotations,
+            Math.min(1200, remainingForAnns),
+          );
+          if (annMd.length > 0) {
+            rendered += `\n## 关联知识批注\n${annMd}\n`;
+          }
+        }
+      }
+    } catch {
+      enrichedAnnotations = [];
+    }
+  }
+
   if (rendered.length > maxChars) {
     rendered = `${rendered.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
     truncated = true;
@@ -442,6 +490,7 @@ export async function buildContextBrief(
     query,
     scopes_used: scopes,
     evidences: summaries,
+    ...(enrichedAnnotations.length > 0 ? { annotations: enrichedAnnotations } : {}),
     ...(userProfileMarkdown ? { user_profile_markdown: userProfileMarkdown } : {}),
     truncated,
     estimated_tokens: estimateBriefTokens(rendered),

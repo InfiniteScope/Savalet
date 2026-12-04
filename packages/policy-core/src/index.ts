@@ -16,6 +16,8 @@ export type PolicyAction =
   | "profile.corpus.read"
   | "profile.user.read"
   | "profile.user.write"
+  | "annotation.read"
+  | "annotation.write"
   | "note.write"
   | "file.delete"
   | "shell.exec"
@@ -34,6 +36,8 @@ const KNOWN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   "profile.corpus.read",
   "profile.user.read",
   "profile.user.write",
+  "annotation.read",
+  "annotation.write",
   "note.write",
   "file.delete",
   "shell.exec",
@@ -46,6 +50,7 @@ const GUEST_ALLOWED_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   "knowledge.search",
   "knowledge.slice",
   "profile.corpus.read",
+  "annotation.read",
   "web.fetch",
 ]);
 

@@ -393,6 +393,7 @@ test("core adapters report list of tool descriptors for agent loop", () => {
   assert.deepEqual(names, [
     "catalog.query",
     "changes.recent",
+    "knowledge.outline",
     "knowledge.search",
     "knowledge.slice",
   ]);
@@ -421,6 +422,28 @@ test("tool runtime writes an immutable audit entry for every policy decision", a
 
 test("createCoreToolAdapters can be installed manually", () => {
   const adapters = createCoreToolAdapters(makeIpc());
-  assert.equal(adapters.length, 4);
+  assert.equal(adapters.length, 5);
   assert.equal(adapters.every((tool) => typeof tool.resolveTarget === "function"), true);
+});
+
+test("knowledge.outline adapter returns L0/L1 outline within visible_scopes and blocks out-of-scope docs", async () => {
+  const runtime = new ToolRuntime();
+  registerCoreToolAdapters(runtime, makeIpc());
+
+  const ok = await runtime.invoke(guestCtx(), {
+    call_id: "c_outline_pub",
+    tool_name: "knowledge.outline",
+    arguments: { doc_id: "d_pub", max_depth: 3 },
+  });
+  assert.equal(ok.status, "success");
+  assert.equal(ok.content.doc_id, "d_pub");
+  assert.match(String(ok.content.markdown ?? ""), /文档大纲/);
+
+  const denied = await runtime.invoke(guestCtx(), {
+    call_id: "c_outline_priv",
+    tool_name: "knowledge.outline",
+    arguments: { doc_id: "d_priv" },
+  });
+  assert.equal(denied.status, "denied");
+  assert.equal(denied.content.reason_code, "SCOPE_FORBIDDEN");
 });

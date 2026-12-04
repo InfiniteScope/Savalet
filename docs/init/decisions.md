@@ -135,6 +135,33 @@
 - **双级自动增量维护与人工策展保留**：目录扫描/增删根目录后异步去抖增量同步（仅将新增/变更文档的轻量卡片交由 `fast` 档归类，存量未改动文档 0 重复消耗），并支持手动「增量更新」与「重新归纳」；主人手动重命名与钉选节点独立落盘至 `overrides`，全量重归纳时按核心文档集合 Jaccard 相似度（≥ 0.5）无损迁回；
 - **公开只读 URL（`/atlas`）物理强隔离与防刷护栏**：服务器开放 `/atlas` 独立只读页面及 `/api/atlas`、`/api/atlas/document` 限流只读接口，硬编码 `visible_scopes = ["blog-public"]`，读取独立编译的 `public-blog.semantic.json` 与 `overrides.public.json`（绝不对主人全局图谱做前端过滤）；访客访问绝不触发在线 LLM 编译，仅消费已缓存公开图谱或零成本确定性图谱；前端全链路维持零内联 `style` 严格 CSP。
 
+### D023：分层文档导航（L0 概览 → L1 章节树 → L2 行号切片）
+
+为解决长论文（PDF）、结构化笔记（Markdown）与大型源码文件在传统平铺 RAG 下难以全局定位与逐章精读的问题，引入分层文档导航体系：
+
+- **默认 0-LLM 确定性结构解析**：在 `@savalet/contracts` 中实现统一确定性解析器（Markdown ATX 标题层级 / 学术 PDF 章节编号、`Abstract`–`References`、`第X章` 及 `## Page N` 页标 / 源码顶层函数、类、结构体与 trait 符号），每个 L1 节点携带精确 1-based `start_line..end_line`、字符数与首句预览；同时支持常驻 `savaletd` 与无守护进程离线只读 SQLite 直读；
+- **用户可选快模型章节摘要增强**：在全局 RAG 设置中提供 `outline_llm_summary_enabled`（默认关闭，0 额外 Token 消耗）与单篇按需「AI 补全摘要」触发；调用 `fast` 档模型生成 L0 概览与 L1 章节一句话摘要，按 `(doc_id, content_hash)` 持久化缓存，源文件哈希变更时自动失效；
+- **全端统一暴露**：同步提供 CLI `savalet outline <doc_id>`、只读 MCP 工具 `savalet_get_outline`、内部 `AGENT_LOOP` 工具 `document.outline` 及 WebUI 文档阅读器内可点击跳转的章节大纲树。
+
+### D024：跨 Agent 独立知识批注层与内容漂移检测
+
+为让在 Antigravity、Claude Code、OpenCode、Codex 等不同外部 Agent 中沉淀的论文笔记、踩坑经验与架构理解跨端复利，引入独立于原文件的知识批注层（`@savalet/annotations`）：
+
+- **绝不修改原文件**：所有批注独立存储在 `<data_dir>/annotations.sqlite`（Node 24 原生 `node:sqlite`，与 `savalet.sqlite` 物理分离，支持在线与离线 CLI/MCP 读写），绝不向用户的 PDF、源码或笔记原文件写入任何字节；
+- **受控审阅与信任开关**：
+  - 主人在 WebUI 手动创建的批注直接 `active` 生效；
+  - 外部 Agent 通过 `savalet_propose_annotation` 或 `savalet annotate` 提交的批注**默认**进入 `draft` 待审队列（`origin: "agent_draft"`），需主人在 WebUI 审阅批准后生效；
+  - 仅在本地主人模式下，主人在设置中心「安全与权限」显式开启 `auto_approve_local_agent_annotations`（默认关闭）后，允许受信任的本机外部 Agent 批注免审直接 `active`（标 `origin: "agent_auto"`，可随时在 WebUI 一键退回、编辑或归档）；公开访客永远禁止写入批注；
+- **可见性隔离**：批注默认 `visibility: "owner-private"` 仅主人可见；仅当源文档位于 `blog-public` 且主人显式将已生效批注设为公开时，访客方可只读看到该条勘误/注脚；
+- **自动漂移检测与检索浮现**：每条批注绑定源文档 `source_content_hash`，检索（`savalet_brief`、`savalet_get_outline`、`savalet_slice_evidence` 与 WebUI `LOCAL_RAG`）命中对应文档时自动浮现生效批注；若源文档当前 `content_hash` 发生变化自动标记 `drift_status: "stale"`（标黄提示「原文已更新·可能过时」），主人复核后可一键「核实仍有效」同步最新哈希。
+
+### D025：一键本机 Agent 无损接入向导（仅本地版）
+
+为消除用户手改 JSON/TOML 配置文件的门槛，同时保证零误伤用户已有配置：
+
+- **本地模式硬门禁与白名单路径**：仅 `deployment.mode === "local"` 且已鉴权主人可用（服务器版固定返回 `403 LOCAL_ONLY`）；后端仅允许探测与写入硬编码白名单内的本机主流 Agent 配置路径（Antigravity、Claude Code、OpenCode、Codex、Kimi Code、DeepSeek Harness），绝不接受前端传入任意目标路径；
+- **先预览、自动备份、无损合并**：支持 `CLI + Skill（零后台）` 与 `MCP stdio（离线直读兜底）` 双选；写入前必先返回逐文件 diff 预览，修改任何既有文件前自动生成时间戳备份 `<file>.savalet-bak.<timestamp>`，仅增改 `savalet` 条目而不覆盖用户其他 MCP 服务或配置。
+
 ## 待验证
 
 ### V001：目录画像是否带来足够收益

@@ -49,6 +49,8 @@ export interface HarnessSafetySettings {
   allow_web_search: boolean;
   /** 对话结束后是否后台 0-LLM 自动提炼用户画像草稿。 */
   auto_extract_profile_drafts: boolean;
+  /** 允许受信任的本机外部 Agent 批注免审直接 active（默认关闭，仅写入 Savalet 独立批注层，绝不改原文件）。 */
+  auto_approve_local_agent_annotations: boolean;
 }
 
 export interface HarnessSettingsSnapshot {
@@ -98,6 +100,7 @@ export const DEFAULT_HARNESS_SAFETY: HarnessSafetySettings = {
   default_strict_grounding: false,
   allow_web_search: true,
   auto_extract_profile_drafts: true,
+  auto_approve_local_agent_annotations: false,
 };
 
 const VALID_TONES: ReadonlySet<string> = new Set(["partner", "concise", "deep", "academic"]);
@@ -208,6 +211,10 @@ export function normalizeHarnessSafety(
       typeof raw.auto_extract_profile_drafts === "boolean"
         ? raw.auto_extract_profile_drafts
         : base.auto_extract_profile_drafts,
+    auto_approve_local_agent_annotations:
+      typeof raw.auto_approve_local_agent_annotations === "boolean"
+        ? raw.auto_approve_local_agent_annotations
+        : base.auto_approve_local_agent_annotations,
   };
 }
 

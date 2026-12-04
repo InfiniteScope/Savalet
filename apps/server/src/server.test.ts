@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, parse as parsePath } from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import type {
   UserProfileStatus,
 } from "@savalet/contracts";
 import { createMockSavaletdClient } from "@savalet/contracts";
+import { createMockLlmGateway } from "@savalet/llm-gateway";
 import type { UserProfileService } from "@savalet/profile-user";
 import {
   createEmbeddingBridgeServer,
@@ -93,11 +94,13 @@ async function startServer(
     handler?: (ctx: RequestContext, deps: unknown) => Promise<Answer>;
     profile?: UserProfileService;
     ipc?: SavaletdClient;
+    llm?: import("@savalet/llm-gateway").LlmGateway;
     env?: Record<string, string | undefined>;
     folderPicker?: () => Promise<FolderPickResult>;
     configPath?: string | null;
     config_path?: string | null;
     knowledge_org_path?: string;
+    agent_home_dir?: string;
     savalet_logger?: import("./logger.ts").SavaletLogger;
   } = {},
 ): Promise<TestServer> {
@@ -122,9 +125,11 @@ async function startServer(
     env: options.env ?? { SAVALET_OWNER_TOKEN: OWNER_TOKEN },
     cwd: notesRoot,
     ...(options.handler ? { handler: options.handler } : {}),
+    ...(options.llm ? { llm: options.llm } : {}),
     ...(options.profile ? { services: { profile_user: options.profile } } : {}),
     ...(options.folderPicker ? { folder_picker: options.folderPicker } : {}),
     ...(options.knowledge_org_path ? { knowledge_org_path: options.knowledge_org_path } : {}),
+    ...(options.agent_home_dir ? { agent_home_dir: options.agent_home_dir } : {}),
     ...(options.savalet_logger ? { savalet_logger: options.savalet_logger } : {}),
     config_path: options.configPath ?? options.config_path ?? null,
   });
@@ -2059,4 +2064,226 @@ test("server chat applies harness default_strict_grounding to owner and guests w
     headers,
   );
   assert.equal(invalid.status, 400);
+});
+
+test("server exposes layered document outline, cross-agent annotations with drift detection, and local-only agent installer wizard", async (t) => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "savalet-srv-agents-"));
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }));
+  mkdirSync(join(fakeHome, ".claude"), { recursive: true });
+  writeFileSync(
+    join(fakeHome, ".claude.json"),
+    JSON.stringify({ mcpServers: { keepMe: { command: "npx", args: ["keep"] } } }),
+    "utf8",
+  );
+
+  let currentHash = "blake3:paper_v1";
+  const baseIpc = createMockSavaletdClient({
+    files: [
+      {
+        file_id: "f_pub",
+        doc_id: "d_pub",
+        workspace_id: "ws_blog_public",
+        rel_path: "posts/tarjan.md",
+        mime: "text/markdown",
+        size_bytes: 256,
+        content_hash: "blake3:paper_v1",
+        processing_depth: "deep-index",
+        visibility: "blog-public",
+        index_state: "indexed",
+        source_updated_at: "2026-12-04T00:00:00Z",
+        indexed_at: "2026-12-04T00:00:00Z",
+        error_message: null,
+      },
+    ],
+    changes: [],
+    evidences: [
+      {
+        evidence_id: "ev_pub_1",
+        doc_id: "d_pub",
+        source_type: "article",
+        source_id: "posts/tarjan.md",
+        title: "Tarjan 算法详解",
+        locator: {
+          workspace_id: "ws_blog_public",
+          path: "posts/tarjan.md",
+          start_line: 1,
+          end_line: 20,
+        },
+        text: "# 1 Introduction\nTarjan intro.\n## 1.1 Lowlink\nDetails about lowlink.\n# 2 Implementation\nCode walkthrough.",
+        content_version: "blake3:paper_v1",
+        visibility: "blog-public",
+      },
+    ],
+  });
+  const dynamicIpc: SavaletdClient = {
+    ...baseIpc,
+    async listCatalog(params) {
+      const res = await baseIpc.listCatalog(params);
+      return {
+        ...res,
+        files: res.files.map((f) =>
+          f.doc_id === "d_pub" ? { ...f, content_hash: currentHash } : f,
+        ),
+      };
+    },
+    async sliceDocument(params) {
+      const res = await baseIpc.sliceDocument(params);
+      if (params.doc_id === "d_pub") {
+        return {
+          ...res,
+          evidence: {
+            ...res.evidence,
+            content_version: currentHash,
+          },
+        };
+      }
+      return res;
+    },
+    async getOutline(params) {
+      const res = await baseIpc.getOutline!(params);
+      if (params.doc_id === "d_pub") {
+        return {
+          outline: {
+            ...res.outline,
+            content_hash: currentHash,
+          },
+        };
+      }
+      return res;
+    },
+  };
+
+  const { base } = await startServer(t, {
+    ipc: dynamicIpc,
+    agent_home_dir: fakeHome,
+    llm: createMockLlmGateway({
+      handler: ({ envelope }) => {
+        const ids = [...envelope.dynamic_suffix.join("\n").matchAll(/\[(sec_[^\]]+)\]/g)].map(
+          (m) => m[1]!,
+        );
+        const nodeSummaries: Record<string, string> = {};
+        if (ids[0]) nodeSummaries[ids[0]] = "介绍系统核心目标与架构约束。";
+        return {
+          text: JSON.stringify({
+            l0_summary: "本文总结了分层架构与安全边界设计。",
+            node_summaries: nodeSummaries,
+          }),
+          usage: { input_tokens: 60, output_tokens: 30, total_tokens: 90, estimated_cost_usd: 0 },
+        };
+      },
+    }),
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  // 1) M1 分层文档大纲 API（默认 0-LLM + 可选触发 LLM 章节摘要增强）
+  const outlineRes = await fetch(`${base}/api/admin/documents/d_pub/outline`, { headers });
+  assert.equal(outlineRes.status, 200);
+  const outlineBody = (await outlineRes.json()) as {
+    outline: { doc_id: string; summary_source: string; nodes: unknown[] };
+    markdown: string;
+  };
+  assert.equal(outlineBody.outline.doc_id, "d_pub");
+  assert.equal(outlineBody.outline.summary_source, "deterministic");
+  assert.equal(outlineBody.outline.nodes.length, 3);
+  assert.match(outlineBody.markdown, /文档大纲/);
+
+  const summarizeRes = await postJson(
+    base,
+    "/api/admin/documents/d_pub/outline/summarize",
+    { force: true },
+    headers,
+  );
+  assert.equal(summarizeRes.status, 200);
+  const summarizeBody = (await summarizeRes.json()) as {
+    outline: { summary_source: string; l0_summary: string };
+  };
+  assert.equal(summarizeBody.outline.summary_source, "llm");
+  assert.match(summarizeBody.outline.l0_summary, /分层架构/);
+
+  // 2) M2 主人新建批注 -> 模拟源文件哈希变更 -> 自动检测 stale -> 一键 reverify 恢复 fresh
+  const createAnn = await postJson(
+    base,
+    "/api/admin/annotations",
+    {
+      doc_id: "d_pub",
+      kind: "pitfall",
+      title: "递归栈溢出风险",
+      body: "大图需改为显式迭代栈。",
+      anchor_start_line: 1,
+      anchor_end_line: 20,
+    },
+    headers,
+  );
+  assert.equal(createAnn.status, 201);
+  const createBody = (await createAnn.json()) as {
+    annotation: { annotation_id: string; status: string };
+  };
+  const createdId = createBody.annotation.annotation_id;
+  assert.equal(createBody.annotation.status, "active");
+
+  currentHash = "blake3:paper_v2_changed";
+  const staleList = await fetch(`${base}/api/admin/annotations?drift=stale`, { headers });
+  assert.equal(staleList.status, 200);
+  const staleBody = (await staleList.json()) as {
+    annotations: Array<{ annotation_id: string; drift_status: string }>;
+    stats: { stale: number };
+  };
+  assert.equal(staleBody.annotations.length, 1);
+  assert.equal(staleBody.annotations[0]?.annotation_id, createdId);
+  assert.equal(staleBody.annotations[0]?.drift_status, "stale");
+  assert.equal(staleBody.stats.stale, 1);
+
+  const verified = await postJson(
+    base,
+    `/api/admin/annotations/${createdId}/reverify`,
+    {},
+    headers,
+  );
+  assert.equal(verified.status, 200);
+  const verifiedBody = (await verified.json()) as { annotation: { drift_status: string } };
+  assert.equal(verifiedBody.annotation.drift_status, "fresh");
+
+  // 3) M3a 本地版一键探测、预览与无损接入 Agent（自动备份且保留 keepMe）
+  const detectRes = await fetch(`${base}/api/admin/agents/detect`, { headers });
+  assert.equal(detectRes.status, 200);
+  const detectBody = (await detectRes.json()) as {
+    agents: Array<{ id: string; detected: boolean }>;
+  };
+  assert.equal(detectBody.agents.find((a) => a.id === "claude-code")?.detected, true);
+
+  const previewRes = await postJson(
+    base,
+    "/api/admin/agents/preview",
+    { agents: ["claude-code"], install_skill: true, install_mcp: true },
+    headers,
+  );
+  assert.equal(previewRes.status, 200);
+  const previewBody = (await previewRes.json()) as { summary: { total_files: number } };
+  assert.equal(previewBody.summary.total_files, 2);
+
+  const applyRes = await postJson(
+    base,
+    "/api/admin/agents/apply",
+    { agents: ["claude-code"], install_skill: true, install_mcp: true },
+    headers,
+  );
+  assert.equal(applyRes.status, 200);
+  const applyBody = (await applyRes.json()) as {
+    summary: { succeeded: number; backups_created: number };
+  };
+  assert.equal(applyBody.summary.succeeded, 2);
+  assert.equal(applyBody.summary.backups_created, 1);
+  const mergedClaude = JSON.parse(readFileSync(join(fakeHome, ".claude.json"), "utf8"));
+  assert.ok(mergedClaude.mcpServers.keepMe);
+  assert.ok(mergedClaude.mcpServers.savalet);
+
+  // 4) 服务器部署模式下严禁调用本机 Agent 接入向导（403 LOCAL_ONLY）
+  const { base: serverModeBase } = await startServer(t, {
+    config: makeConfig(fakeHome, {
+      deployment: { mode: "server", cookie_secure: "never", cookie_ttl_days: 7 },
+    }),
+    agent_home_dir: fakeHome,
+  });
+  const serverModeDetect = await fetch(`${serverModeBase}/api/admin/agents/detect`, { headers });
+  assert.equal(serverModeDetect.status, 403);
 });

@@ -1,3 +1,4 @@
+import { buildDocumentOutline } from "./outline.ts";
 import type {
   CatalogListParams,
   CatalogListResult,
@@ -9,6 +10,8 @@ import type {
   HealthResult,
   IndexConfigureParams,
   IndexConfigureResult,
+  IndexOutlineParams,
+  IndexOutlineResult,
   IndexSearchParams,
   IndexSearchResult,
   IndexSliceParams,
@@ -144,6 +147,35 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
       return {
         evidence: found,
         truncated: false,
+      };
+    },
+
+    async getOutline(params: IndexOutlineParams): Promise<IndexOutlineResult> {
+      const file = files.find(
+        (item) => item.doc_id === params.doc_id && params.visible_scopes.includes(item.visibility),
+      );
+      const matchedEvs = evidences.filter(
+        (ev) => ev.doc_id === params.doc_id && params.visible_scopes.includes(ev.visibility),
+      );
+      if (!file && matchedEvs.length === 0) {
+        throw new Error(`SCOPE_FORBIDDEN or not found: ${params.doc_id}`);
+      }
+      const text = matchedEvs.map((ev) => ev.text).join("\n\n");
+      const firstEv = matchedEvs[0];
+      return {
+        outline: buildDocumentOutline({
+          doc_id: params.doc_id,
+          file_id: file?.file_id ?? params.doc_id,
+          workspace_id: file?.workspace_id ?? firstEv?.locator.workspace_id ?? "ws_mock",
+          rel_path: file?.rel_path ?? firstEv?.locator.path ?? `${params.doc_id}.md`,
+          title: firstEv?.title,
+          mime: file?.mime ?? "text/markdown",
+          visibility: file?.visibility ?? firstEv?.visibility ?? params.visible_scopes[0] ?? "blog-public",
+          content_hash: file?.content_hash ?? firstEv?.content_version ?? "blake3:mock",
+          text,
+          ...(params.max_depth !== undefined ? { max_depth: params.max_depth } : {}),
+          ...(params.max_nodes !== undefined ? { max_nodes: params.max_nodes } : {}),
+        }),
       };
     },
 

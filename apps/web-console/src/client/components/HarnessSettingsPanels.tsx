@@ -6,13 +6,16 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  applyLocalAgentInstallApi,
   deletePersistedSession,
+  detectLocalAgentsApi,
   exportContextPackToDirectory,
   exportPersistedSession,
   fetchContextPackPreview,
   fetchSessions,
   fetchStorageOverview,
   pickWorkspaceFolder,
+  previewLocalAgentInstallApi,
   resetHarnessSettings,
   runStorageMaintenance,
   saveHarnessSettings,
@@ -20,13 +23,19 @@ import {
 } from "../lib/api.ts";
 import type { SendKeyMode } from "../lib/ui-prefs.ts";
 import type {
+  AgentInstallApplyResponse,
+  AgentInstallComponentState,
+  AgentInstallPreview,
+  AuthMode,
   CitationDensity,
   ContextPackExportResult,
   ContextPackPreviewPayload,
+  DetectedLocalAgent,
   HarnessInstructionsSettings,
   HarnessOrchestrationSettings,
   HarnessSettingsSnapshot,
   HealthPayload,
+  LocalAgentId,
   OutputLanguagePref,
   ReasoningEffort,
   ResponseTone,
@@ -935,17 +944,121 @@ function buildClientSnippet(
 export interface InteropSettingsPanelProps {
   mcpEndpoint: string;
   briefEndpoint: string;
+  authMode?: AuthMode;
   onNotify?: (message: string) => void;
 }
+
+const AGENT_STATUS_LABEL: Record<AgentInstallComponentState, string> = {
+  installed: "已接入",
+  outdated: "可更新",
+  missing: "未配置",
+  invalid_config: "配置异常",
+};
+
+const ACTION_LABEL: Record<string, string> = {
+  create: "新建文件",
+  merge: "无损合并",
+  update: "更新内容",
+  unchanged: "已是最新",
+  error: "跳过（异常）",
+};
 
 export function InteropSettingsPanel({
   mcpEndpoint,
   briefEndpoint,
+  authMode = "local",
   onNotify,
 }: InteropSettingsPanelProps) {
   const [mode, setMode] = useState<InteropModeKey>("cli-skill");
   const [client, setClient] = useState<ClientKey>("antigravity");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // 一键扫描并无损接入本机 Agent 向导状态（仅本地版）
+  const [detectedAgents, setDetectedAgents] = useState<DetectedLocalAgent[]>([]);
+  const [detectingAgents, setDetectingAgents] = useState<boolean>(false);
+  const [selectedAgents, setSelectedAgents] = useState<LocalAgentId[]>([]);
+  const [installSkill, setInstallSkill] = useState<boolean>(true);
+  const [installMcp, setInstallMcp] = useState<boolean>(true);
+  const [wizardPreview, setWizardPreview] = useState<AgentInstallPreview | null>(null);
+  const [wizardPreviewing, setWizardPreviewing] = useState<boolean>(false);
+  const [wizardApplying, setWizardApplying] = useState<boolean>(false);
+  const [wizardApplied, setWizardApplied] = useState<AgentInstallApplyResponse | null>(null);
+
+  const scanLocalAgents = useCallback(async () => {
+    if (authMode !== "local") return;
+    setDetectingAgents(true);
+    try {
+      const res = await detectLocalAgentsApi();
+      setDetectedAgents(res.agents);
+      setSelectedAgents((prev) => {
+        if (prev.length > 0) return prev;
+        const recommended = res.agents.filter((a) => a.recommended_selected).map((a) => a.id);
+        return recommended.length > 0 ? recommended : ["antigravity"];
+      });
+    } catch {
+      // 非本地模式或暂不可用时静默跳过
+    } finally {
+      setDetectingAgents(false);
+    }
+  }, [authMode]);
+
+  useEffect(() => {
+    void scanLocalAgents();
+  }, [scanLocalAgents]);
+
+  function toggleAgentSelection(id: LocalAgentId) {
+    setWizardPreview(null);
+    setWizardApplied(null);
+    setSelectedAgents((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  }
+
+  async function handlePreviewWizard() {
+    if (selectedAgents.length === 0 || (!installSkill && !installMcp)) {
+      onNotify?.("请至少勾选一个本机 Agent 与一项接入方式");
+      return;
+    }
+    setWizardPreviewing(true);
+    setWizardApplied(null);
+    try {
+      const res = await previewLocalAgentInstallApi({
+        agents: selectedAgents,
+        install_skill: installSkill,
+        install_mcp: installMcp,
+      });
+      setWizardPreview(res);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `预览失败：${err.message}` : "预览配置变更失败");
+    } finally {
+      setWizardPreviewing(false);
+    }
+  }
+
+  async function handleApplyWizard() {
+    if (selectedAgents.length === 0 || (!installSkill && !installMcp)) {
+      onNotify?.("请至少勾选一个本机 Agent 与一项接入方式");
+      return;
+    }
+    setWizardApplying(true);
+    try {
+      const res = await applyLocalAgentInstallApi({
+        agents: selectedAgents,
+        install_skill: installSkill,
+        install_mcp: installMcp,
+      });
+      setWizardApplied(res);
+      setDetectedAgents(res.agents);
+      setWizardPreview(null);
+      onNotify?.(
+        `本机 Agent 接入完成：写入/合并 ${res.summary.succeeded} 项，自动备份 ${res.summary.backups_created} 份原配置`,
+      );
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `接入失败：${err.message}` : "一键接入失败");
+    } finally {
+      setWizardApplying(false);
+    }
+  }
 
   // 方案三：静态上下文镜像（Context Pack）状态
   const [packDomain, setPackDomain] = useState<string>("all");
@@ -1047,6 +1160,186 @@ export function InteropSettingsPanel({
 
   return (
     <div className="v2-settings-pane">
+      {authMode === "local" ? (
+        <section className="v2-st-section v2-wizard-card">
+          <div className="v2-st-section-head">
+            <div>
+              <h4>一键扫描并无损接入本机 Agent（零手改 JSON / TOML）</h4>
+              <span className="v2-muted-hint">
+                自动检测本机已装 AI 工具，写入前展示预览并自动创建 <code>.savalet-bak</code> 原配置备份，绝不覆盖你现有的其他 MCP 服务
+              </span>
+            </div>
+            <button
+              type="button"
+              className="v2-btn-pill"
+              disabled={detectingAgents}
+              onClick={() => void scanLocalAgents()}
+            >
+              <RefreshIcon width={13} height={13} />
+              <span>{detectingAgents ? "扫描中…" : "重新扫描"}</span>
+            </button>
+          </div>
+
+          <div className="v2-wizard-agent-grid">
+            {detectedAgents.map((agent) => {
+              const checked = selectedAgents.includes(agent.id);
+              return (
+                <button
+                  key={agent.id}
+                  type="button"
+                  className={
+                    checked
+                      ? "v2-wizard-agent-card selected"
+                      : agent.detected
+                        ? "v2-wizard-agent-card detected"
+                        : "v2-wizard-agent-card"
+                  }
+                  onClick={() => toggleAgentSelection(agent.id)}
+                >
+                  <div className="v2-wizard-agent-top">
+                    <span className="v2-wizard-agent-name">
+                      <span className={checked ? "v2-wizard-check on" : "v2-wizard-check"}>
+                        {checked ? "✓" : ""}
+                      </span>
+                      <strong>{agent.name}</strong>
+                    </span>
+                    <span className={agent.detected ? "v2-pill-tag confirmed" : "v2-pill-tag"}>
+                      {agent.detected ? "已检测到" : "未检测到"}
+                    </span>
+                  </div>
+                  <div className="v2-wizard-agent-pills">
+                    <span
+                      className={
+                        agent.skill_status === "installed" ? "v2-wizard-mini ok" : "v2-wizard-mini"
+                      }
+                    >
+                      Skill: {AGENT_STATUS_LABEL[agent.skill_status]}
+                    </span>
+                    <span
+                      className={
+                        agent.mcp_status === "installed"
+                          ? "v2-wizard-mini ok"
+                          : agent.mcp_status === "invalid_config"
+                            ? "v2-wizard-mini err"
+                            : "v2-wizard-mini"
+                      }
+                    >
+                      MCP: {AGENT_STATUS_LABEL[agent.mcp_status]}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="v2-wizard-controls">
+            <div className="v2-wizard-checks">
+              <label className="v2-wizard-opt">
+                <input
+                  type="checkbox"
+                  checked={installSkill}
+                  onChange={(e) => {
+                    setInstallSkill(e.target.checked);
+                    setWizardPreview(null);
+                  }}
+                />
+                <span>写入 CLI + Skill（零后台 · 含 outline / annotate 规范）</span>
+              </label>
+              <label className="v2-wizard-opt">
+                <input
+                  type="checkbox"
+                  checked={installMcp}
+                  onChange={(e) => {
+                    setInstallMcp(e.target.checked);
+                    setWizardPreview(null);
+                  }}
+                />
+                <span>合并 MCP stdio 配置（离线 SQLite 兜底 · 无损保留原服务）</span>
+              </label>
+            </div>
+
+            <div className="v2-btn-row">
+              <button
+                type="button"
+                className="v2-btn-pill"
+                disabled={wizardPreviewing || selectedAgents.length === 0 || (!installSkill && !installMcp)}
+                onClick={() => void handlePreviewWizard()}
+              >
+                {wizardPreviewing ? "生成预览…" : "预览变更（Diff）"}
+              </button>
+              <button
+                type="button"
+                className="v2-btn-pill primary"
+                disabled={wizardApplying || selectedAgents.length === 0 || (!installSkill && !installMcp)}
+                onClick={() => void handleApplyWizard()}
+              >
+                {wizardApplying ? "正在安全接入…" : `一键安全接入 (${selectedAgents.length})`}
+              </button>
+            </div>
+          </div>
+
+          {wizardPreview ? (
+            <div className="v2-wizard-preview">
+              <div className="v2-wizard-preview-head">
+                <strong>
+                  变更预览：共 {wizardPreview.summary.total_files} 个文件（新建{" "}
+                  {wizardPreview.summary.create_count} / 合并 {wizardPreview.summary.merge_count} / 更新{" "}
+                  {wizardPreview.summary.update_count} / 无需改动 {wizardPreview.summary.unchanged_count}）
+                </strong>
+              </div>
+              <div className="v2-wizard-plan-list">
+                {wizardPreview.plans.map((plan) => (
+                  <div
+                    key={`${plan.agent_id}:${plan.component}`}
+                    className={plan.action === "error" ? "v2-wizard-plan err" : "v2-wizard-plan"}
+                  >
+                    <div className="v2-wizard-plan-top">
+                      <span>
+                        <strong>{plan.agent_name}</strong> · {plan.component.toUpperCase()}
+                      </span>
+                      <span className="v2-wizard-plan-badges">
+                        <span className="v2-pill-tag">{ACTION_LABEL[plan.action] ?? plan.action}</span>
+                        {plan.will_backup ? (
+                          <span className="v2-pill-tag confirmed">将自动备份 .bak</span>
+                        ) : null}
+                      </span>
+                    </div>
+                    <code className="v2-wizard-path">{plan.target_path}</code>
+                    {plan.error ? <p className="answer-error">{plan.error}</p> : null}
+                    {plan.action !== "unchanged" && plan.action !== "error" ? (
+                      <pre className="v2-wizard-diff">{plan.after_preview}</pre>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {wizardApplied ? (
+            <div className="v2-wizard-result">
+              <strong>
+                接入完成：成功处理 {wizardApplied.summary.succeeded} 项，已是最新{" "}
+                {wizardApplied.summary.unchanged} 项，自动备份 {wizardApplied.summary.backups_created} 份
+                {wizardApplied.summary.failed > 0 ? `，失败 ${wizardApplied.summary.failed} 项` : ""}
+              </strong>
+              <ul className="v2-wizard-result-list">
+                {wizardApplied.applied.map((item) => (
+                  <li key={`${item.agent_id}:${item.component}`}>
+                    <span>
+                      {item.agent_name} ({item.component}): {ACTION_LABEL[item.action] ?? item.action}
+                    </span>
+                    {item.backup_path ? (
+                      <span className="v2-muted-hint"> · 已备份至 {item.backup_path}</span>
+                    ) : null}
+                    {item.error ? <span className="answer-error"> · {item.error}</span> : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
       <section className="v2-st-section">
         <div className="v2-st-section-head">
           <h4>选择外部 Agent 接入方式</h4>

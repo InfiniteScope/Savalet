@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
+import {
+  applyCachedOutlineSummaries,
+  buildDocumentOutline,
+  type CachedOutlineSummary,
+} from "./outline.ts";
 import type {
   CatalogListParams,
   CatalogListResult,
@@ -13,6 +19,8 @@ import type {
   EvidenceSourceType,
   FileRecord,
   HealthResult,
+  IndexOutlineParams,
+  IndexOutlineResult,
   IndexSearchParams,
   IndexSearchResult,
   IndexSliceParams,
@@ -1331,6 +1339,129 @@ export function createSqliteReadonlySavaletdClient(
       });
     },
 
+    async getOutline(params: IndexOutlineParams): Promise<IndexOutlineResult> {
+      const scopes = normalizeScopes(params.visible_scopes);
+      if (scopes.length === 0) {
+        throw new IpcClientError("SCOPE_FORBIDDEN", "当前请求没有可见作用域", {
+          reason_code: "SCOPE_FORBIDDEN",
+        });
+      }
+
+      return withDb((db) => {
+        if (!tableExists(db, "files")) {
+          throw new IpcClientError("DOCUMENT_UNAVAILABLE", `文档不可用：${params.doc_id}`);
+        }
+        const fileRow = db
+          .prepare(
+            `SELECT file_id, doc_id, workspace_id, rel_path, mime, size_bytes, content_hash,
+                    processing_depth, visibility, index_state, source_updated_at, indexed_at,
+                    error_message
+             FROM files
+             WHERE doc_id = ?`,
+          )
+          .get(params.doc_id) as Record<string, unknown> | undefined;
+
+        if (!fileRow) {
+          throw new IpcClientError("SCOPE_FORBIDDEN", `文档不存在或无权访问：${params.doc_id}`, {
+            reason_code: "SCOPE_FORBIDDEN",
+          });
+        }
+        const file = asFileRecord(fileRow);
+        if (file.index_state === "deleted" || !scopes.includes(file.visibility)) {
+          throw new IpcClientError("SCOPE_FORBIDDEN", `文档不存在或无权访问：${params.doc_id}`, {
+            reason_code: "SCOPE_FORBIDDEN",
+          });
+        }
+
+        let fullText = "";
+        let title = file.rel_path.split(/[\\/]/).pop() ?? file.rel_path;
+
+        if (tableExists(db, "parsed_documents")) {
+          const parsedRow = db
+            .prepare("SELECT text FROM parsed_documents WHERE file_id = ? AND content_hash = ?")
+            .get(file.file_id, file.content_hash) as { text?: string } | undefined;
+          if (typeof parsedRow?.text === "string" && parsedRow.text.length > 0) {
+            fullText = parsedRow.text;
+          }
+        }
+
+        if (fullText.length === 0 && tableExists(db, "chunks")) {
+          const chunkRows = db
+            .prepare(
+              `SELECT start_line, end_line, title, text
+               FROM chunks
+               WHERE file_id = ?
+               ORDER BY chunk_index ASC, id ASC`,
+            )
+            .all(file.file_id) as Array<Record<string, unknown>>;
+
+          if (chunkRows.length === 0) {
+            throw new IpcClientError(
+              "DOCUMENT_UNAVAILABLE",
+              `文档尚未生成可离线导航的索引内容：${params.doc_id}`,
+            );
+          }
+
+          let maxLine = 0;
+          const lineMap = new Map<number, string>();
+          for (const row of chunkRows) {
+            if (typeof row.title === "string" && row.title.trim().length > 0) {
+              title = row.title;
+            }
+            const chunkStart = Math.max(1, Number(row.start_line ?? 1));
+            const chunkLines = String(row.text ?? "").split(/\r?\n/);
+            for (let i = 0; i < chunkLines.length; i += 1) {
+              const lineNo = chunkStart + i;
+              if (!lineMap.has(lineNo)) lineMap.set(lineNo, chunkLines[i]!);
+              if (lineNo > maxLine) maxLine = lineNo;
+            }
+          }
+          fullText = Array.from({ length: maxLine }, (_, idx) => lineMap.get(idx + 1) ?? "").join("\n");
+        }
+
+        if (fullText.length === 0) {
+          throw new IpcClientError(
+            "DOCUMENT_UNAVAILABLE",
+            `文档尚无已入库文本，无法生成大纲：${params.doc_id}`,
+          );
+        }
+
+        let outline = buildDocumentOutline({
+          doc_id: file.doc_id,
+          file_id: file.file_id,
+          workspace_id: file.workspace_id,
+          rel_path: file.rel_path,
+          title,
+          mime: file.mime,
+          visibility: file.visibility,
+          content_hash: file.content_hash,
+          text: fullText,
+          ...(params.max_depth !== undefined ? { max_depth: params.max_depth } : {}),
+          ...(params.max_nodes !== undefined ? { max_nodes: params.max_nodes } : {}),
+        });
+
+        // 若本地 data_dir 旁存在已缓存的快模型大纲摘要且 content_hash 匹配，则离线自动合并。
+        const summaryCachePath = join(dirname(options.sqlite_path), "outline-summaries.json");
+        if (existsSync(summaryCachePath)) {
+          try {
+            const rawCache = JSON.parse(readFileSync(summaryCachePath, "utf8")) as {
+              entries?: Record<string, CachedOutlineSummary>;
+            };
+            const cached =
+              rawCache?.entries?.[`${file.doc_id}::${file.content_hash}`] ??
+              rawCache?.entries?.[file.doc_id];
+            if (cached) {
+              outline = applyCachedOutlineSummaries(outline, cached);
+            }
+          } catch {
+            // 摘要缓存文件损坏时静默回退到 0-LLM 确定性大纲。
+          }
+        }
+
+        return { outline };
+      });
+    },
+
     async checkPath(_params: SecurityCheckPathParams): Promise<SecurityCheckPathResult> {
       return { allowed: false, reason_code: "ACTION_FORBIDDEN" };
     },
@@ -1433,6 +1564,17 @@ export function createResilientSavaletdClient(
         () => httpClient.sliceDocument(params),
         () => sqliteClient.sliceDocument(params),
       );
+    },
+
+    getOutline(params) {
+      if (typeof httpClient.getOutline === "function") {
+        return readWithFallback(
+          () => httpClient.getOutline!(params),
+          () => sqliteClient.getOutline!(params),
+        );
+      }
+      mode = "sqlite_readonly";
+      return sqliteClient.getOutline!(params);
     },
 
     scanWorkspace(params) {

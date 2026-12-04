@@ -325,7 +325,11 @@ function recordMcpMessageTelemetry(
   if (hasRpcError || isToolError) {
     const text = JSON.stringify(response ?? "");
     status = /FORBIDDEN|DENIED|AUTH_REQUIRED|SCOPE/i.test(text) ? "denied" : "error";
-  } else if (toolName === "savalet_propose_profile_draft") {
+  } else if (
+    toolName === "savalet_propose_profile_draft" ||
+    (toolName === "savalet_propose_annotation" &&
+      /"pending_review"\s*:\s*true/.test(JSON.stringify(result)))
+  ) {
     status = "draft";
   }
 
@@ -412,6 +416,12 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       role: auth.role,
       ...(auth.user_id ? { user_id: auth.user_id } : {}),
       ...(options.profile_user ? { profile_user: options.profile_user } : {}),
+      ...(options.annotations ? { annotations: options.annotations } : {}),
+      ...(options.sqlite_path ? { sqlite_path: options.sqlite_path } : {}),
+      ...(options.outline_resolver ? { outline_resolver: options.outline_resolver } : {}),
+      ...(options.auto_approve_annotations !== undefined
+        ? { auto_approve_annotations: options.auto_approve_annotations }
+        : {}),
       ...(options.audit ? { audit: options.audit } : {}),
       ...(options.now ? { now: options.now } : {}),
     });
@@ -559,6 +569,8 @@ export function createContextBriefHttpHandler(
           role: auth.role,
           ...(auth.user_id ? { user_id: auth.user_id } : {}),
           ...(options.profile_user ? { profile_user: options.profile_user } : {}),
+          ...(options.annotations ? { annotations: options.annotations } : {}),
+          ...(options.sqlite_path ? { sqlite_path: options.sqlite_path } : {}),
           ...(options.audit ? { audit: options.audit } : {}),
           ...(options.now ? { now: options.now } : {}),
         },

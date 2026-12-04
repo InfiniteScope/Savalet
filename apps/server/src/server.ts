@@ -144,6 +144,21 @@ import {
   type HarnessSettingsPatch,
   type HarnessSettingsStore,
 } from "./harness-settings.ts";
+import {
+  ANNOTATION_KINDS,
+  createAnnotationStore,
+  loadDocContentHashMapFromSqlite,
+  type AnnotationStore,
+} from "@savalet/annotations";
+import { formatOutlineMarkdown } from "@savalet/contracts";
+import {
+  applyLocalAgentInstall,
+  detectLocalAgents,
+  previewLocalAgentInstall,
+  SUPPORTED_LOCAL_AGENT_IDS,
+  type LocalAgentId,
+} from "./agent-installer.ts";
+import { createOutlineService } from "./outline-service.ts";
 import { collectStorageOverview, pruneOldLogFiles } from "./storage-stats.ts";
 import { rerankEvidences } from "./rerank.ts";
 
@@ -832,6 +847,14 @@ export interface SavaletServerOptions {
   harness_settings_path?: string;
   /** 可选注入共享 Harness 设置实例。 */
   harness_settings?: HarnessSettingsStore;
+  /** 独立知识批注层 SQLite 路径（`<data_dir>/annotations.sqlite`）；未传入时使用 `:memory:` 测试隔离。 */
+  annotations_db_path?: string;
+  /** 可选注入共享批注存储实例。 */
+  annotations_store?: AnnotationStore;
+  /** 分层文档大纲快模型摘要缓存路径（`<data_dir>/outline-summaries.json`）；未传入时仅内存缓存。 */
+  outline_cache_path?: string;
+  /** 可选注入本机 Agent 一键接入向导的目标家目录（单测必须注入临时目录隔离）。 */
+  agent_home_dir?: string;
   /** 便于测试注入模型探测/调用的 fetch 实现。 */
   model_fetch_impl?: typeof fetch;
   /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
@@ -1142,6 +1165,26 @@ export async function createSavaletServer(
     parser_config: config.document_parser,
     env,
     now,
+  });
+  const resolvedSqlitePath = resolve(cwd, config.storage.sqlite_path);
+  const ownedAnnotationStore = !options.annotations_store;
+  const annotationStore: AnnotationStore =
+    options.annotations_store ??
+    createAnnotationStore({
+      db_path: options.annotations_db_path ?? ":memory:",
+      now: clock,
+    });
+  const resolvedOutlineCachePath =
+    options.outline_cache_path ??
+    (isNodeTest ? undefined : join(resolvedDataDir, "outline-summaries.json"));
+  const outlineService = createOutlineService({
+    ipc: options.ipc,
+    sqlite_path: resolvedSqlitePath,
+    ...(resolvedOutlineCachePath ? { cache_path: resolvedOutlineCachePath } : {}),
+    get_llm: () =>
+      options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : llm),
+    get_model_label: () => modelRegistry.resolveLlmTarget("fast")?.model_id ?? config.llm?.fast_model,
+    now: clock,
   });
   const folderPicker =
     options.folder_picker ?? (() => pickFolderNatively(env, savaletLogger));
@@ -1993,6 +2036,25 @@ export async function createSavaletServer(
       ...baseDeps,
       ...(effectiveLlm ? { llm: effectiveLlm } : {}),
       ...(effectiveUserProfile ? { userProfile: effectiveUserProfile } : {}),
+      annotations: {
+        listActiveForDocs(reqCtx, docIds, hashByDocId) {
+          const scopes = reqCtx.viewer.role === "guest" ? [...PUBLIC_GUEST_SCOPES] : reqCtx.viewer.visible_scopes;
+          const raw = annotationStore.list({
+            viewer_role: reqCtx.viewer.role,
+            visible_scopes: scopes,
+            doc_ids: docIds,
+            status: "active",
+            limit: 12,
+          });
+          if (raw.length === 0) return [];
+          const mergedHashes = new Map(hashByDocId);
+          const fromSqlite = loadDocContentHashMapFromSqlite(resolvedSqlitePath, docIds);
+          for (const [k, v] of fromSqlite.entries()) {
+            if (!mergedHashes.has(k)) mergedHashes.set(k, v);
+          }
+          return annotationStore.enrichWithDrift(raw, mergedHashes);
+        },
+      },
       ...(owner && !activeHarness.safety.allow_web_search
         ? { webTools: undefined, webSearch: undefined }
         : {}),
@@ -4935,6 +4997,386 @@ export async function createSavaletServer(
       return;
     }
 
+    // ---------- 分层文档导航（L0/L1 章节大纲树 / D023） ----------
+    const outlineSummarizeMatch = /^\/api\/admin\/documents\/([^/]+)\/outline\/summarize$/.exec(path);
+    if (outlineSummarizeMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const docId = decodeURIComponent(outlineSummarizeMatch[1] ?? "").trim();
+      if (!docId || docId.length > 128) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "doc_id" });
+        return;
+      }
+      try {
+        const outline = await outlineService.getOutline(
+          { visible_scopes: ownerVisibleScopes(config), doc_id: docId, max_depth: 6 },
+          { use_llm: true, force_refresh: true },
+        );
+        emitLog("info", "outline_summarized", `已为文档 ${outline.rel_path} 生成分层章节摘要`, {
+          doc_id: docId,
+          summary_source: outline.summary_source,
+          node_count: outline.nodes.length,
+        });
+        sendJson(res, 200, {
+          outline,
+          markdown: formatOutlineMarkdown(outline),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : "生成文档大纲摘要失败";
+        sendFailure(res, /SCOPE_FORBIDDEN|无权访问/i.test(msg) ? 403 : 404, "OUTLINE_UNAVAILABLE", {
+          message: msg,
+        });
+      }
+      return;
+    }
+
+    const outlineMatch = /^\/api\/admin\/documents\/([^/]+)\/outline$/.exec(path);
+    if (outlineMatch) {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const docId = decodeURIComponent(outlineMatch[1] ?? "").trim();
+      if (!docId || docId.length > 128) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "doc_id" });
+        return;
+      }
+      const maxDepthParam = Number(url.searchParams.get("max_depth") ?? "4");
+      const maxDepth = Number.isFinite(maxDepthParam) ? Math.max(1, Math.min(6, Math.floor(maxDepthParam))) : 4;
+      const useLlmParam = url.searchParams.get("use_llm");
+      const useLlm =
+        useLlmParam === "1" || useLlmParam === "true"
+          ? true
+          : useLlmParam === "0" || useLlmParam === "false"
+            ? false
+            : ragSettings.getPublicSnapshot().retrieval.outline_llm_summary_enabled;
+      try {
+        const scopes = ownerVisibleScopes(config);
+        const outline = await outlineService.getOutline(
+          { visible_scopes: scopes, doc_id: docId, max_depth: maxDepth },
+          { use_llm: useLlm },
+        );
+        const rawAnns = annotationStore.list({
+          viewer_role: "owner",
+          visible_scopes: scopes,
+          doc_id: docId,
+          status: "all",
+          limit: 50,
+        });
+        const hashMap = new Map<string, string>();
+        if (outline.content_hash) hashMap.set(docId, outline.content_hash);
+        const annotations = annotationStore.enrichWithDrift(rawAnns, hashMap);
+        sendJson(res, 200, {
+          outline,
+          markdown: formatOutlineMarkdown(outline, { max_depth: maxDepth }),
+          annotations,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : "读取文档章节大纲失败";
+        sendFailure(res, /SCOPE_FORBIDDEN|无权访问/i.test(msg) ? 403 : 404, "OUTLINE_UNAVAILABLE", {
+          message: msg,
+        });
+      }
+      return;
+    }
+
+    // ---------- 跨 Agent 独立知识批注层与漂移检测（D024） ----------
+    async function resolveLiveHashMap(docIds: readonly string[]): Promise<Map<string, string>> {
+      const hashMap = loadDocContentHashMapFromSqlite(resolvedSqlitePath, docIds);
+      const missing = docIds.filter((id) => !hashMap.has(id));
+      if (missing.length > 0) {
+        try {
+          const scopes = ownerVisibleScopes(config);
+          const listed = await options.ipc.listCatalog({
+            visible_scopes: scopes,
+            limit: 500,
+            offset: 0,
+          });
+          for (const file of Array.isArray(listed.files) ? listed.files : []) {
+            if (file.index_state !== "deleted" && file.doc_id && file.content_hash) {
+              hashMap.set(file.doc_id, file.content_hash);
+            }
+          }
+        } catch {
+          // 忽略 IPC 异常，保留已有哈希映射
+        }
+      }
+      return hashMap;
+    }
+
+    if (path === "/api/admin/annotations") {
+      if (req.method === "GET") {
+        const statusParam = (url.searchParams.get("status") ?? "all").trim();
+        const docIdParam = (url.searchParams.get("doc_id") ?? "").trim();
+        const kindParam = (url.searchParams.get("kind") ?? "").trim();
+        const driftParam = (url.searchParams.get("drift") ?? "").trim();
+        const scopes = ownerVisibleScopes(config);
+        const raw = annotationStore.list({
+          viewer_role: "owner",
+          visible_scopes: scopes,
+          status: ["draft", "active", "rejected", "archived", "all"].includes(statusParam)
+            ? (statusParam as "draft" | "active" | "rejected" | "archived" | "all")
+            : "all",
+          ...(docIdParam ? { doc_id: docIdParam } : {}),
+          ...(kindParam && (ANNOTATION_KINDS as readonly string[]).includes(kindParam)
+            ? { kind: kindParam as (typeof ANNOTATION_KINDS)[number] }
+            : {}),
+          limit: 300,
+        });
+        const allForStats = annotationStore.list({ viewer_role: "owner", visible_scopes: scopes, status: "all", limit: 500 });
+        const docIds = [...new Set([...raw, ...allForStats].map((a) => a.doc_id))];
+        const hashMap = await resolveLiveHashMap(docIds);
+        let enriched = annotationStore.enrichWithDrift(raw, hashMap);
+        if (driftParam === "stale" || driftParam === "orphaned" || driftParam === "fresh") {
+          enriched = enriched.filter((item) => item.drift_status === driftParam);
+        }
+        sendJson(res, 200, {
+          annotations: enriched,
+          stats: annotationStore.stats(hashMap),
+        });
+        return;
+      }
+      if (req.method === "POST") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        const docId = typeof body.value.doc_id === "string" ? body.value.doc_id.trim() : "";
+        const title = typeof body.value.title === "string" ? body.value.title.trim() : "";
+        const contentBody = typeof body.value.body === "string" ? body.value.body.trim() : "";
+        if (!docId || !title || !contentBody) {
+          sendFailure(res, 400, "INVALID_ARGUMENTS", { message: "doc_id、title 与 body 为必填项" });
+          return;
+        }
+        const scopes = ownerVisibleScopes(config);
+        let docScope = typeof body.value.scope === "string" ? body.value.scope.trim() : "";
+        let workspaceId = typeof body.value.workspace_id === "string" ? body.value.workspace_id.trim() : "";
+        let relPath = typeof body.value.rel_path === "string" ? body.value.rel_path.trim() : "";
+        let contentHash = "";
+        try {
+          const sliced = await options.ipc.sliceDocument({
+            visible_scopes: scopes,
+            doc_id: docId,
+            start_line: 1,
+            end_line: 1,
+          });
+          docScope = sliced.evidence.visibility;
+          workspaceId = sliced.evidence.locator?.workspace_id ?? workspaceId ?? "unknown";
+          relPath = sliced.evidence.locator?.path ?? relPath ?? docId;
+          contentHash = sliced.evidence.content_version ?? "";
+        } catch {
+          if (!docScope || !scopes.includes(docScope)) {
+            sendFailure(res, 404, "DOCUMENT_NOT_FOUND", { message: `找不到目标文档：${docId}` });
+            return;
+          }
+        }
+        const rawKind = typeof body.value.kind === "string" ? body.value.kind.trim() : "insight";
+        const kind = (ANNOTATION_KINDS as readonly string[]).includes(rawKind)
+          ? (rawKind as (typeof ANNOTATION_KINDS)[number])
+          : "insight";
+        const tags = Array.isArray(body.value.tags)
+          ? body.value.tags.filter((t): t is string => typeof t === "string")
+          : undefined;
+        const visibility =
+          body.value.visibility === "blog-public" && docScope === "blog-public"
+            ? "blog-public"
+            : "owner-private";
+        const entry = annotationStore.propose(
+          {
+            doc_id: docId,
+            workspace_id: workspaceId || "unknown",
+            rel_path: relPath || docId,
+            scope: docScope,
+            source_content_hash: contentHash,
+            kind,
+            title,
+            body: contentBody,
+            ...(tags ? { tags } : {}),
+            ...(typeof body.value.anchor_start_line === "number"
+              ? { anchor_start_line: body.value.anchor_start_line }
+              : {}),
+            ...(typeof body.value.anchor_end_line === "number"
+              ? { anchor_end_line: body.value.anchor_end_line }
+              : {}),
+            ...(typeof body.value.anchor_heading === "string"
+              ? { anchor_heading: body.value.anchor_heading }
+              : {}),
+            source_agent: "webui",
+            visibility,
+          },
+          { origin: "owner" },
+        );
+        emitLog("info", "annotation_created", `主人新增知识批注：${entry.title}`, {
+          annotation_id: entry.annotation_id,
+          doc_id: entry.doc_id,
+        });
+        sendJson(res, 201, { annotation: entry });
+        return;
+      }
+      return sendMethodNotAllowed(res, "GET, POST");
+    }
+
+    const annActionMatch =
+      /^\/api\/admin\/annotations\/([^/]+)\/(approve|reject|archive|reverify)$/.exec(path);
+    if (annActionMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const annId = decodeURIComponent(annActionMatch[1] ?? "").trim();
+      const action = annActionMatch[2] as "approve" | "reject" | "archive" | "reverify";
+      const existing = annotationStore.getById(annId);
+      if (!existing) {
+        sendFailure(res, 404, "ANNOTATION_NOT_FOUND");
+        return;
+      }
+      if (action === "approve") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT).catch(() => ({ ok: false as const, value: null }));
+        const patch = body.ok && body.value ? body.value : undefined;
+        const updated = annotationStore.approve(annId, {
+          ...(typeof patch?.title === "string" ? { title: patch.title } : {}),
+          ...(typeof patch?.body === "string" ? { body: patch.body } : {}),
+          ...(typeof patch?.kind === "string" && (ANNOTATION_KINDS as readonly string[]).includes(patch.kind)
+            ? { kind: patch.kind as (typeof ANNOTATION_KINDS)[number] }
+            : {}),
+          ...(patch?.visibility === "blog-public" || patch?.visibility === "owner-private"
+            ? { visibility: patch.visibility }
+            : {}),
+        });
+        emitLog("info", "annotation_approved", `已批准知识批注：${updated?.title ?? annId}`, { annotation_id: annId });
+        sendJson(res, 200, { annotation: updated });
+        return;
+      }
+      if (action === "reject") {
+        const updated = annotationStore.reject(annId);
+        sendJson(res, 200, { annotation: updated });
+        return;
+      }
+      if (action === "archive") {
+        const updated = annotationStore.archive(annId);
+        sendJson(res, 200, { annotation: updated });
+        return;
+      }
+      // reverify: 同步当前源文档最新 content_hash
+      const hashMap = await resolveLiveHashMap([existing.doc_id]);
+      const liveHash = hashMap.get(existing.doc_id) ?? existing.source_content_hash;
+      const updated = annotationStore.reverify(annId, liveHash);
+      emitLog("info", "annotation_reverified", `已核实批注仍适用于最新版本：${existing.title}`, {
+        annotation_id: annId,
+        doc_id: existing.doc_id,
+      });
+      sendJson(res, 200, {
+        annotation: updated ? annotationStore.enrichWithDrift([updated], hashMap)[0] : null,
+      });
+      return;
+    }
+
+    const annItemMatch = /^\/api\/admin\/annotations\/([^/]+)$/.exec(path);
+    if (annItemMatch) {
+      const annId = decodeURIComponent(annItemMatch[1] ?? "").trim();
+      if (req.method === "PATCH") {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        const updated = annotationStore.update(annId, {
+          ...(typeof body.value.title === "string" ? { title: body.value.title } : {}),
+          ...(typeof body.value.body === "string" ? { body: body.value.body } : {}),
+          ...(typeof body.value.kind === "string" && (ANNOTATION_KINDS as readonly string[]).includes(body.value.kind)
+            ? { kind: body.value.kind as (typeof ANNOTATION_KINDS)[number] }
+            : {}),
+          ...(Array.isArray(body.value.tags)
+            ? { tags: body.value.tags.filter((t): t is string => typeof t === "string") }
+            : {}),
+          ...(body.value.visibility === "blog-public" || body.value.visibility === "owner-private"
+            ? { visibility: body.value.visibility }
+            : {}),
+        });
+        if (!updated) {
+          sendFailure(res, 404, "ANNOTATION_NOT_FOUND");
+          return;
+        }
+        sendJson(res, 200, { annotation: updated });
+        return;
+      }
+      if (req.method === "DELETE") {
+        const removed = annotationStore.remove(annId);
+        if (!removed) {
+          sendFailure(res, 404, "ANNOTATION_NOT_FOUND");
+          return;
+        }
+        sendJson(res, 200, { deleted: true, annotation_id: annId });
+        return;
+      }
+      return sendMethodNotAllowed(res, "PATCH, DELETE");
+    }
+
+    // ---------- 一键扫描并无损接入本机 Agent 向导（D025 · 仅本地版可用） ----------
+    if (
+      path === "/api/admin/agents/detect" ||
+      path === "/api/admin/agents/preview" ||
+      path === "/api/admin/agents/apply"
+    ) {
+      if (deployment.mode !== "local") {
+        sendFailure(res, 403, "LOCAL_ONLY", {
+          message: "一键接入本机 Agent 向导仅在本地桌面/本机模式可用，服务器部署模式下已禁用。",
+        });
+        return;
+      }
+      const installerOpts = {
+        repo_root: cwd,
+        ...(options.agent_home_dir ? { home_dir: options.agent_home_dir } : {}),
+        now: clock,
+      };
+      if (path === "/api/admin/agents/detect") {
+        if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+        const agents = detectLocalAgents(installerOpts);
+        sendJson(res, 200, { agents });
+        return;
+      }
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const rawAgents = Array.isArray(body.value.agents) ? body.value.agents : [];
+      const agents = rawAgents.filter(
+        (id): id is LocalAgentId =>
+          typeof id === "string" && (SUPPORTED_LOCAL_AGENT_IDS as readonly string[]).includes(id),
+      );
+      if (agents.length === 0) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { message: "请至少选择一个本机 Agent" });
+        return;
+      }
+      const installSkill = body.value.install_skill !== false;
+      const installMcp = body.value.install_mcp !== false;
+      if (!installSkill && !installMcp) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { message: "请至少勾选 CLI+Skill 或 MCP stdio 中的一项" });
+        return;
+      }
+      if (path === "/api/admin/agents/preview") {
+        const preview = previewLocalAgentInstall(installerOpts, {
+          agents,
+          install_skill: installSkill,
+          install_mcp: installMcp,
+        });
+        sendJson(res, 200, preview);
+        return;
+      }
+      const result = applyLocalAgentInstall(installerOpts, {
+        agents,
+        install_skill: installSkill,
+        install_mcp: installMcp,
+      });
+      emitLog("info", "local_agents_installed", `已完成一键接入本机 Agent（成功 ${result.summary.succeeded} 项，备份 ${result.summary.backups_created} 份）`, {
+        agents,
+        install_skill: installSkill,
+        install_mcp: installMcp,
+        ...result.summary,
+      });
+      sendJson(res, 200, {
+        ...result,
+        agents: detectLocalAgents(installerOpts),
+      });
+      return;
+    }
+
     if (path === "/api/admin/rag-settings") {
       if (req.method === "GET") {
         sendJson(res, 200, ragSettings.getPublicSnapshot());
@@ -5182,6 +5624,15 @@ export async function createSavaletServer(
   const mcpHttpHandler = createMcpHttpHandler({
     ipc: options.ipc,
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),
+    annotations: annotationStore,
+    sqlite_path: resolvedSqlitePath,
+    outline_resolver: (params) =>
+      outlineService.getOutline(params, {
+        use_llm: ragSettings.getPublicSnapshot().retrieval.outline_llm_summary_enabled,
+      }),
+    auto_approve_annotations: () =>
+      deployment.mode === "local" &&
+      harnessSettings.getSnapshot().safety.auto_approve_local_agent_annotations === true,
     allowed_scopes: currentMcpBaseScopes,
     audit: activeAudit,
     now,
@@ -5194,6 +5645,8 @@ export async function createSavaletServer(
   const contextBriefHttpHandler = createContextBriefHttpHandler({
     ipc: options.ipc,
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),
+    annotations: annotationStore,
+    sqlite_path: resolvedSqlitePath,
     allowed_scopes: currentMcpBaseScopes,
     audit: activeAudit,
     now,
@@ -5454,6 +5907,13 @@ export async function createSavaletServer(
         profileSyncTimer = null;
       }
       knowledgeAtlas.dispose();
+      if (ownedAnnotationStore) {
+        try {
+          annotationStore.close();
+        } catch {
+          // ignore
+        }
+      }
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) reject(error);

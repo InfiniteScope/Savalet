@@ -526,6 +526,7 @@ export interface SavaletdClient {
   recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;
   searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;
   sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult>;
+  getOutline?(params: IndexOutlineParams): Promise<IndexOutlineResult>;
   checkPath(params: SecurityCheckPathParams): Promise<SecurityCheckPathResult>;
 }
 
@@ -558,6 +559,8 @@ export interface ContextBriefResponse {
   query: string;
   scopes_used: string[];
   evidences: EvidenceSummary[];
+  /** 可选：命中文档关联的已生效知识批注（含内容哈希漂移状态）。 */
+  annotations?: EnrichedDocumentAnnotation[];
   user_profile_markdown?: string;
   truncated: boolean;
   estimated_tokens: number;
@@ -735,4 +738,111 @@ export interface AtlasNodeOverride {
 export interface AtlasNodePatchInput {
   custom_label?: string | null;
   pinned?: boolean;
+}
+
+// ---------- 8. 分层文档导航（L0 概览 → L1 章节树 → L2 行号切片 / D023） ----------
+
+export type OutlineSourceKind = "markdown" | "paper" | "code" | "text";
+export type OutlineSummarySource = "deterministic" | "llm";
+
+export interface DocumentOutlineNode {
+  node_id: string;
+  /** 层级深度：1 为顶层章节/一级符号，最大 6。 */
+  level: number;
+  title: string;
+  /** 层级面包屑路径，如 `2. Method > 2.1 Attention`。 */
+  heading_path: string;
+  /** 1 基起始行号（包含）。 */
+  start_line: number;
+  /** 1 基结束行号（包含）。 */
+  end_line: number;
+  char_count: number;
+  /** 0-LLM 确定性首句预览。 */
+  preview: string;
+  /** 可选：启用快模型摘要后生成的 L1 章节一句话摘要。 */
+  summary?: string;
+  summary_source?: OutlineSummarySource;
+}
+
+export interface DocumentOutline {
+  schema_version: "savalet.outline.v1";
+  doc_id: string;
+  file_id: string;
+  workspace_id: string;
+  rel_path: string;
+  title: string;
+  mime: string;
+  visibility: string;
+  content_hash: string;
+  total_lines: number;
+  total_chars: number;
+  source_kind: OutlineSourceKind;
+  l0_summary: string;
+  summary_source: OutlineSummarySource;
+  generated_at: string;
+  nodes: DocumentOutlineNode[];
+}
+
+export interface IndexOutlineParams {
+  visible_scopes: string[];
+  doc_id: string;
+  max_depth?: number;
+  max_nodes?: number;
+}
+
+export interface IndexOutlineResult {
+  outline: DocumentOutline;
+}
+
+// ---------- 9. 跨 Agent 独立知识批注层与漂移检测（D024） ----------
+
+export type AnnotationKind = "insight" | "pitfall" | "summary" | "correction" | "todo";
+export type AnnotationStatus = "draft" | "active" | "rejected" | "archived";
+export type AnnotationOrigin = "owner" | "agent_draft" | "agent_auto";
+export type AnnotationDriftStatus = "fresh" | "stale" | "orphaned";
+export type AnnotationVisibility = "owner-private" | "blog-public";
+
+export interface DocumentAnnotation {
+  annotation_id: string;
+  doc_id: string;
+  workspace_id: string;
+  rel_path: string;
+  scope: string;
+  visibility: AnnotationVisibility;
+  anchor_start_line: number | null;
+  anchor_end_line: number | null;
+  anchor_heading: string | null;
+  source_content_hash: string;
+  kind: AnnotationKind;
+  title: string;
+  body: string;
+  tags: string[];
+  status: AnnotationStatus;
+  origin: AnnotationOrigin;
+  source_agent: string;
+  created_at: string;
+  updated_at: string;
+  verified_at: string | null;
+}
+
+export interface EnrichedDocumentAnnotation extends DocumentAnnotation {
+  drift_status: AnnotationDriftStatus;
+  current_content_hash: string | null;
+}
+
+export interface AnnotationProposalInput {
+  doc_id: string;
+  workspace_id: string;
+  rel_path: string;
+  scope: string;
+  source_content_hash: string;
+  kind?: AnnotationKind;
+  title: string;
+  body: string;
+  tags?: string[];
+  anchor_start_line?: number | null;
+  anchor_end_line?: number | null;
+  anchor_heading?: string | null;
+  source_agent?: string;
+  visibility?: AnnotationVisibility;
 }

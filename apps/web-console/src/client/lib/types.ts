@@ -519,6 +519,7 @@ export interface RagRetrievalSettings {
   vector_min_score: number;
   max_chunks_per_doc: number;
   rerank_enabled: boolean;
+  outline_llm_summary_enabled?: boolean;
 }
 
 export interface RagChunkingSettings {
@@ -813,6 +814,7 @@ export interface HarnessSafetySettings {
   default_strict_grounding: boolean;
   allow_web_search: boolean;
   auto_extract_profile_drafts: boolean;
+  auto_approve_local_agent_annotations: boolean;
 }
 
 export interface HarnessSettingsSnapshot {
@@ -906,4 +908,166 @@ export interface ContextPackExportResult {
   total_bytes: number;
   stats: ContextPackStats;
   generated_at: string;
+}
+
+// ---------- 分层文档导航（L0/L1/L2 · D023） ----------
+
+export type OutlineSourceKind = "markdown" | "paper" | "code" | "text";
+export type OutlineSummarySource = "deterministic" | "llm";
+
+export interface DocumentOutlineNode {
+  node_id: string;
+  level: number;
+  title: string;
+  heading_path: string;
+  start_line: number;
+  end_line: number;
+  char_count: number;
+  preview: string;
+  summary?: string;
+  summary_source?: OutlineSummarySource;
+}
+
+export interface DocumentOutline {
+  schema_version: "savalet.outline.v1";
+  doc_id: string;
+  file_id: string;
+  workspace_id: string;
+  rel_path: string;
+  title: string;
+  mime: string;
+  visibility: string;
+  content_hash: string;
+  total_lines: number;
+  total_chars: number;
+  source_kind: OutlineSourceKind;
+  l0_summary: string;
+  summary_source: OutlineSummarySource;
+  generated_at: string;
+  nodes: DocumentOutlineNode[];
+}
+
+export interface DocumentOutlineResponse {
+  outline: DocumentOutline;
+  markdown: string;
+  annotations?: EnrichedDocumentAnnotation[];
+}
+
+// ---------- 跨 Agent 独立知识批注与漂移检测（D024） ----------
+
+export type AnnotationKind = "insight" | "pitfall" | "summary" | "correction" | "todo";
+export type AnnotationStatus = "draft" | "active" | "rejected" | "archived";
+export type AnnotationOrigin = "owner" | "agent_draft" | "agent_auto";
+export type AnnotationDriftStatus = "fresh" | "stale" | "orphaned";
+export type AnnotationVisibility = "owner-private" | "blog-public";
+
+export interface EnrichedDocumentAnnotation {
+  annotation_id: string;
+  doc_id: string;
+  workspace_id: string;
+  rel_path: string;
+  scope: string;
+  visibility: AnnotationVisibility;
+  anchor_start_line: number | null;
+  anchor_end_line: number | null;
+  anchor_heading: string | null;
+  source_content_hash: string;
+  kind: AnnotationKind;
+  title: string;
+  body: string;
+  tags: string[];
+  status: AnnotationStatus;
+  origin: AnnotationOrigin;
+  source_agent: string;
+  created_at: string;
+  updated_at: string;
+  verified_at: string | null;
+  drift_status: AnnotationDriftStatus;
+  current_content_hash: string | null;
+}
+
+export interface AnnotationStats {
+  total: number;
+  draft: number;
+  active: number;
+  rejected: number;
+  archived: number;
+  stale: number;
+  orphaned: number;
+  by_kind: Record<AnnotationKind, number>;
+}
+
+export interface AnnotationsListResponse {
+  annotations: EnrichedDocumentAnnotation[];
+  stats: AnnotationStats;
+}
+
+// ---------- 一键本机 Agent 无损接入向导（D025） ----------
+
+export type LocalAgentId =
+  | "antigravity"
+  | "claude-code"
+  | "opencode"
+  | "codex"
+  | "kimi-code"
+  | "deepseek-harness";
+
+export type AgentInstallComponentState = "installed" | "outdated" | "missing" | "invalid_config";
+export type PlannedFileAction = "create" | "merge" | "update" | "unchanged" | "error";
+
+export interface DetectedLocalAgent {
+  id: LocalAgentId;
+  name: string;
+  description: string;
+  detected: boolean;
+  mcp_path: string;
+  skill_path: string;
+  mcp_status: AgentInstallComponentState;
+  skill_status: AgentInstallComponentState;
+  recommended_selected: boolean;
+}
+
+export interface PlannedFileChange {
+  agent_id: LocalAgentId;
+  agent_name: string;
+  component: "skill" | "mcp";
+  target_path: string;
+  action: PlannedFileAction;
+  will_backup: boolean;
+  before_preview: string;
+  after_preview: string;
+  error?: string;
+}
+
+export interface AgentInstallPreview {
+  plans: PlannedFileChange[];
+  summary: {
+    total_files: number;
+    create_count: number;
+    merge_count: number;
+    update_count: number;
+    unchanged_count: number;
+    error_count: number;
+  };
+}
+
+export interface AppliedFileChange {
+  agent_id: LocalAgentId;
+  agent_name: string;
+  component: "skill" | "mcp";
+  target_path: string;
+  action: PlannedFileAction;
+  backup_path?: string;
+  error?: string;
+}
+
+export interface AgentInstallApplyResponse {
+  applied: AppliedFileChange[];
+  summary: {
+    succeeded: number;
+    unchanged: number;
+    failed: number;
+    backups_created: number;
+  };
+  agents: DetectedLocalAgent[];
 }

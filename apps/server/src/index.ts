@@ -295,6 +295,32 @@ export {
   type WriteContextPackResult,
 } from "./context-pack.ts";
 
+export {
+  createOutlineService,
+  type GetOutlineOptions,
+  type OutlineService,
+  type OutlineServiceOptions,
+} from "./outline-service.ts";
+
+export {
+  SUPPORTED_LOCAL_AGENT_IDS,
+  applyLocalAgentInstall,
+  detectLocalAgents,
+  previewLocalAgentInstall,
+  renderInstalledSkillMarkdown,
+  type AgentInstallApplyResult,
+  type AgentInstallComponentState,
+  type AgentInstallPreview,
+  type AgentInstallRequest,
+  type AppliedFileChange,
+  type DetectedLocalAgent,
+  type LocalAgentDescriptor,
+  type LocalAgentId,
+  type LocalAgentInstallerOptions,
+  type PlannedFileAction,
+  type PlannedFileChange,
+} from "./agent-installer.ts";
+
 export { buildContextBrief, ContextBriefError } from "@savalet/app-mcp-server";
 export { createUserProfileService } from "@savalet/profile-user";
 export { createCorpusProfileService } from "@savalet/profile-corpus";
@@ -354,6 +380,8 @@ export async function startServerFromConfig(
       ? resolve(cwd, env.SAVALET_KNOWLEDGE_ORG_PATH.trim())
       : join(resolve(cwd, loaded.config.storage.data_dir), "knowledge-org.json");
   const atlasDir = join(resolve(cwd, loaded.config.storage.data_dir), "knowledge-atlas");
+  const annotationsDbPath = join(resolve(cwd, loaded.config.storage.data_dir), "annotations.sqlite");
+  const outlineCachePath = join(resolve(cwd, loaded.config.storage.data_dir), "outline-summaries.json");
   const savaletLogger =
     options.savalet_logger ??
     createSavaletLogger({
@@ -378,6 +406,8 @@ export async function startServerFromConfig(
     harness_settings_path: harnessSettingsPath,
     knowledge_org_path: knowledgeOrgPath,
     atlas_dir: atlasDir,
+    annotations_db_path: annotationsDbPath,
+    outline_cache_path: outlineCachePath,
     config_path: loaded.source_path,
   });
   await server.listen();

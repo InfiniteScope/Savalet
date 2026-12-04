@@ -10,6 +10,9 @@ importers:
 
   apps/cli:
     dependencies:
+      '@savalet/annotations':
+        specifier: workspace:*
+        version: link:../../packages/annotations
       '@savalet/app-server':
         specifier: workspace:*
         version: link:../server
@@ -25,6 +28,9 @@ importers:
 
   apps/mcp-server:
     dependencies:
+      '@savalet/annotations':
+        specifier: workspace:*
+        version: link:../../packages/annotations
       '@savalet/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
@@ -37,6 +43,9 @@ importers:
 
   apps/server:
     dependencies:
+      '@savalet/annotations':
+        specifier: workspace:*
+        version: link:../../packages/annotations
       '@savalet/app-mcp-server':
         specifier: workspace:*
         version: link:../mcp-server
@@ -132,6 +141,15 @@ importers:
         specifier: workspace:*
         version: link:../packages/orchestrator
 
+  packages/annotations:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@savalet/policy-core':
+        specifier: workspace:*
+        version: link:../policy-core
+
   packages/contracts: {}
 
   packages/knowledge-atlas:
@@ -151,6 +169,9 @@ importers:
 
   packages/orchestrator:
     dependencies:
+      '@savalet/annotations':
+        specifier: workspace:*
+        version: link:../annotations
       '@savalet/contracts':
         specifier: workspace:*
         version: link:../contracts

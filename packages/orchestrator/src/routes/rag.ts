@@ -1,4 +1,5 @@
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
+import { formatAnnotationsMarkdown } from "@savalet/annotations";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import { isSmallTalkMessage } from "@savalet/router";
@@ -443,6 +444,25 @@ export async function handleLocalRag(
 
   const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
+  let annotationBlock = "";
+  if (deps.annotations && evidences.length > 0) {
+    try {
+      const docIds = uniqueStrings(evidences.map((ev) => ev.doc_id));
+      const hashMap = new Map<string, string>();
+      for (const ev of evidences) {
+        if (ev.doc_id && typeof ev.content_version === "string" && ev.content_version.length > 0) {
+          hashMap.set(ev.doc_id, ev.content_version);
+        }
+      }
+      const activeAnnotations = await deps.annotations.listActiveForDocs(ctx, docIds, hashMap);
+      const renderedAnns = formatAnnotationsMarkdown(activeAnnotations, 1400);
+      if (renderedAnns.length > 0) {
+        annotationBlock = `命中文档的关联知识批注（来自主人或经核准的跨端经验；仅作补充参考，不替代原文证据，标有「可能过时」者以最新原文为准）：\n${renderedAnns}`;
+      }
+    } catch {
+      // 批注查询异常不得阻塞主问答流程。
+    }
+  }
   const evidenceBlock = strictGrounding
     ? `证据列表：\n${formatEvidenceList(evidences, promptEvidenceCap)}`
     : `以下是知识库自动召回的候选参考片段（可能包含无关噪声；仅采纳真正有助于回答当前问题的片段并用 [ev_xxx] 标注，无关或牵强的片段请直接静默忽略）：\n${formatEvidenceList(evidences, promptEvidenceCap)}`;
@@ -458,6 +478,7 @@ export async function handleLocalRag(
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,
+      ...(annotationBlock ? [annotationBlock] : []),
       `用户问题：${ctx.message}`,
     ],
   };

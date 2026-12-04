@@ -4,10 +4,22 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import {
+  ANNOTATION_KINDS,
+  createAnnotationStore,
+  formatAnnotationsMarkdown,
+  loadDocContentHashMapFromSqlite,
+  readAutoApproveAnnotationsSetting,
+  type AnnotationStore,
+} from "@savalet/annotations";
 import type {
+  AnnotationKind,
   ContextBriefRequest,
+  DocumentOutline,
+  EnrichedDocumentAnnotation,
   Evidence,
   EvidenceLocator,
+  IndexOutlineParams,
   PolicyDecision,
   PolicyReasonCode,
   RequestContext,
@@ -17,6 +29,8 @@ import type {
 } from "@savalet/contracts";
 import {
   createResilientSavaletdClient,
+  formatOutlineMarkdown,
+  resolveDocumentOutline,
   type SqliteEmbeddingEndpoint,
 } from "@savalet/contracts";
 import { AuditTrail, evaluatePolicy, redactText } from "@savalet/policy-core";
@@ -47,6 +61,7 @@ export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
 
 export const MCP_READ_ONLY_TOOL_NAMES = [
   "savalet_brief",
+  "savalet_get_outline",
   "savalet_get_user_profile",
   "savalet_search_evidence",
   "savalet_slice_evidence",
@@ -55,9 +70,13 @@ export const MCP_READ_ONLY_TOOL_NAMES = [
 /** 受控写草稿工具：强制 `origin: "inferred"` -> `status: "draft"`，绝不直接生效。 */
 export const MCP_DRAFT_TOOL_NAME = "savalet_propose_profile_draft" as const;
 
+/** 受控知识批注提交工具：默认进 `draft` 待审队列，绝不修改任何原文件；仅当本地主人显式开启信任开关时免审直接 `active`。 */
+export const MCP_ANNOTATION_TOOL_NAME = "savalet_propose_annotation" as const;
+
 export const MCP_TOOL_NAMES = [
   ...MCP_READ_ONLY_TOOL_NAMES,
   MCP_DRAFT_TOOL_NAME,
+  MCP_ANNOTATION_TOOL_NAME,
 ] as const;
 
 export type McpReadOnlyToolName = (typeof MCP_READ_ONLY_TOOL_NAMES)[number];
@@ -78,6 +97,10 @@ export interface McpToolDefinition {
 export interface McpServerOptions extends ContextBriefOptions {
   /** 可选的局部用户画像服务；未提供时画像工具返回明确错误，不影响其余只读能力。 */
   profile_user?: UserProfileService;
+  /** 可选自定义分层大纲解析器（例如接入服务端的快模型摘要缓存）。 */
+  outline_resolver?: (params: IndexOutlineParams) => Promise<DocumentOutline>;
+  /** 是否允许本机已鉴权主人的外部 Agent 批注免审直接 active（默认严格为 false）。 */
+  auto_approve_annotations?: boolean | (() => boolean);
   /** 当前调用视角；stdio 默认主人，HTTP 入口按鉴权结果传入。 */
   role?: ViewerRole;
 }
@@ -318,6 +341,26 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
     },
   }),
   Object.freeze({
+    name: "savalet_get_outline",
+    description:
+      "获取长文档（论文 PDF、Markdown 笔记或代码文件）的 L0 概览与 L1 章节树（含精确 1-based 行号范围）及关联知识批注，便于随后用 savalet_slice_evidence 精准精读目标章节。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        doc_id: { type: "string", minLength: 1, maxLength: 128 },
+        max_depth: { type: "integer", minimum: 1, maximum: 6 },
+      },
+      required: ["doc_id"],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true as const,
+      destructiveHint: false as const,
+      openWorldHint: false as const,
+      idempotentHint: true,
+    },
+  }),
+  Object.freeze({
     name: "savalet_get_user_profile",
     description:
       "按全局或细分场景领域（如 open_source 开源工程、math_modeling 数学建模、design_ui 视觉设计、casual_chat 日常闲聊）或工作区作用域读取并合并导出用户画像（只读）。公开访客数据永远不会通过本工具暴露。",
@@ -408,6 +451,40 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
         confidence: { type: "number", minimum: 0, maximum: 1 },
       },
       required: ["scope", "category", "key", "value", "source_session_id", "excerpt"],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: false,
+      idempotentHint: false,
+    },
+  }),
+  Object.freeze({
+    name: MCP_ANNOTATION_TOOL_NAME,
+    description:
+      "为某篇论文、笔记或源码文档提交一条受控知识批注（如踩坑记录、架构洞见、勘误或摘要）。批注保存在 Savalet 独立批注层，绝不修改任何原文件；默认进入待审草稿（若主人在本机显式开启信任免审则自动生效），并在后续跨端检索时自动浮现且支持源文件哈希漂移检测。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        doc_id: { type: "string", minLength: 1, maxLength: 128 },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        body: { type: "string", minLength: 1, maxLength: 4000 },
+        kind: {
+          type: "string",
+          enum: ["insight", "pitfall", "summary", "correction", "todo"],
+        },
+        anchor_start_line: { type: "integer", minimum: 1 },
+        anchor_end_line: { type: "integer", minimum: 1 },
+        anchor_heading: { type: "string", maxLength: 160 },
+        tags: {
+          type: "array",
+          items: { type: "string", maxLength: 32 },
+          maxItems: 8,
+        },
+        source_agent: { type: "string", maxLength: 48 },
+      },
+      required: ["doc_id", "title", "body"],
       additionalProperties: false,
     },
     annotations: {
@@ -548,14 +625,108 @@ export function createMcpServer(options: McpServerOptions): McpServer {
       if (!isUsableEvidence(result?.evidence, allowedScopes)) {
         return toolError("SCOPE_FORBIDDEN");
       }
+      let docAnnotations: EnrichedDocumentAnnotation[] = [];
+      if (options.annotations) {
+        try {
+          const rawAnns = options.annotations.list({
+            viewer_role: role,
+            visible_scopes: allowedScopes,
+            doc_id: docId,
+            status: "active",
+            limit: 8,
+          });
+          if (rawAnns.length > 0) {
+            const hashMap = new Map<string, string>();
+            if (result.evidence.content_version) {
+              hashMap.set(docId, result.evidence.content_version);
+            }
+            docAnnotations = options.annotations.enrichWithDrift(rawAnns, hashMap);
+          }
+        } catch {
+          docAnnotations = [];
+        }
+      }
       return textResult({
         evidence: sanitizeEvidence(result.evidence),
         truncated: result.truncated === true,
         ...(typeof result.next_cursor === "string" ? { next_cursor: result.next_cursor } : {}),
+        ...(docAnnotations.length > 0 ? { annotations: docAnnotations } : {}),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/SCOPE_FORBIDDEN/i.test(message)) return toolError("SCOPE_FORBIDDEN");
+      if (/PATH_FORBIDDEN/i.test(message)) return toolError("PATH_FORBIDDEN");
+      return toolError("TOOL_EXECUTION_FAILED");
+    }
+  }
+
+  async function getOutline(args: Record<string, unknown>): Promise<McpToolCallResult> {
+    const docId = stringArg(args, "doc_id", {
+      required: true,
+      min: 1,
+      max: 128,
+      pattern: DOC_ID_PATTERN,
+    });
+    if (typeof docId !== "string") return toolError("INVALID_ARGUMENTS");
+    const maxDepthVal = integerArg(args, "max_depth", 1, 6);
+    if (maxDepthVal === null) return toolError("INVALID_ARGUMENTS");
+    const maxDepth = maxDepthVal ?? 4;
+
+    const ctx = contextFor("savalet_get_outline");
+    const decision = policy(ctx, "knowledge.slice");
+    if (!decision.allowed) return toolError(decision.reason_code);
+
+    try {
+      const outlineParams: IndexOutlineParams = {
+        visible_scopes: allowedScopes,
+        doc_id: docId,
+        max_depth: maxDepth,
+      };
+      const outline = options.outline_resolver
+        ? await options.outline_resolver(outlineParams)
+        : (await resolveDocumentOutline(options.ipc, outlineParams)).outline;
+      if (!allowedScopes.includes(outline.visibility)) {
+        return toolError("SCOPE_FORBIDDEN");
+      }
+
+      let annotations: EnrichedDocumentAnnotation[] = [];
+      if (options.annotations) {
+        try {
+          const rawAnns = options.annotations.list({
+            viewer_role: role,
+            visible_scopes: allowedScopes,
+            doc_id: docId,
+            status: "active",
+            limit: 10,
+          });
+          if (rawAnns.length > 0) {
+            const hashMap = new Map<string, string>();
+            if (outline.content_hash) hashMap.set(docId, outline.content_hash);
+            annotations = options.annotations.enrichWithDrift(rawAnns, hashMap);
+          }
+        } catch {
+          annotations = [];
+        }
+      }
+
+      let rendered = formatOutlineMarkdown(outline, { max_depth: maxDepth });
+      if (annotations.length > 0) {
+        const annMd = formatAnnotationsMarkdown(annotations, 1200);
+        if (annMd.length > 0) {
+          rendered += `\n\n## 关联知识批注\n${annMd}`;
+        }
+      }
+
+      return {
+        content: [{ type: "text", text: rendered }],
+        structuredContent: {
+          outline,
+          ...(annotations.length > 0 ? { annotations } : {}),
+        },
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
       if (/PATH_FORBIDDEN/i.test(message)) return toolError("PATH_FORBIDDEN");
       return toolError("TOOL_EXECUTION_FAILED");
     }
@@ -635,6 +806,8 @@ export function createMcpServer(options: McpServerOptions): McpServer {
           role,
           user_id: userId,
           ...(options.profile_user ? { profile_user: options.profile_user } : {}),
+          ...(options.annotations ? { annotations: options.annotations } : {}),
+          ...(options.sqlite_path ? { sqlite_path: options.sqlite_path } : {}),
           ...(audit ? { audit } : {}),
           ...(options.now ? { now: options.now } : {}),
         },
@@ -745,10 +918,138 @@ export function createMcpServer(options: McpServerOptions): McpServer {
     }
   }
 
+  async function proposeAnnotation(
+    args: Record<string, unknown>,
+  ): Promise<McpToolCallResult> {
+    if (role === "guest") return toolError("ACTION_FORBIDDEN");
+    if (!options.annotations) return toolError("ANNOTATION_SERVICE_UNAVAILABLE");
+
+    const docId = stringArg(args, "doc_id", {
+      required: true,
+      min: 1,
+      max: 128,
+      pattern: DOC_ID_PATTERN,
+    });
+    const title = stringArg(args, "title", { required: true, min: 1, max: 160 });
+    const body = stringArg(args, "body", { required: true, min: 1, max: 4000 });
+    if (typeof docId !== "string" || typeof title !== "string" || typeof body !== "string") {
+      return toolError("INVALID_ARGUMENTS");
+    }
+
+    const rawKind = args.kind;
+    if (
+      rawKind !== undefined &&
+      rawKind !== null &&
+      (typeof rawKind !== "string" || !(ANNOTATION_KINDS as readonly string[]).includes(rawKind))
+    ) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+    const kind = (rawKind as AnnotationKind | undefined) ?? "insight";
+
+    const startLine = integerArg(args, "anchor_start_line", 1, 1_000_000);
+    const endLine = integerArg(args, "anchor_end_line", 1, 1_000_000);
+    if (startLine === null || endLine === null) return toolError("INVALID_ARGUMENTS");
+    if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+
+    const anchorHeading = stringArg(args, "anchor_heading", { max: 160 });
+    if (anchorHeading === null) return toolError("INVALID_ARGUMENTS");
+    const sourceAgent = stringArg(args, "source_agent", { max: 48 });
+    if (sourceAgent === null) return toolError("INVALID_ARGUMENTS");
+
+    let tags: string[] | undefined;
+    if (args.tags !== undefined && args.tags !== null) {
+      if (!Array.isArray(args.tags) || args.tags.length > 8) return toolError("INVALID_ARGUMENTS");
+      tags = [];
+      for (const t of args.tags) {
+        if (typeof t !== "string" || t.trim().length === 0 || t.length > 32) {
+          return toolError("INVALID_ARGUMENTS");
+        }
+        tags.push(t.trim());
+      }
+    }
+
+    // 1) 通过 ipc 核实目标文档真实存在于当前允许作用域内，并读取其最新 content_hash 供漂移检测。
+    let docScope = "";
+    let workspaceId = "";
+    let relPath = "";
+    let contentHash = "";
+
+    try {
+      const sliced = await options.ipc.sliceDocument({
+        visible_scopes: allowedScopes,
+        doc_id: docId,
+        start_line: 1,
+        end_line: 1,
+      });
+      if (!isUsableEvidence(sliced?.evidence, allowedScopes)) {
+        return toolError("SCOPE_FORBIDDEN");
+      }
+      docScope = sliced.evidence.visibility;
+      workspaceId = sliced.evidence.locator?.workspace_id ?? "unknown";
+      relPath = sliced.evidence.locator?.path ?? docId;
+      contentHash = sliced.evidence.content_version ?? "";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
+      return toolError("DOCUMENT_NOT_FOUND", `找不到目标文档或无权访问：${docId}`);
+    }
+
+    const ctx = contextFor(MCP_ANNOTATION_TOOL_NAME);
+    const decision = policy(ctx, "annotation.write", { scope: docScope });
+    if (!decision.allowed) return toolError(decision.reason_code);
+
+    const autoApprove =
+      role === "owner" &&
+      (typeof options.auto_approve_annotations === "function"
+        ? options.auto_approve_annotations() === true
+        : options.auto_approve_annotations === true);
+
+    try {
+      const entry = options.annotations.propose(
+        {
+          doc_id: docId,
+          workspace_id: workspaceId,
+          rel_path: relPath,
+          scope: docScope,
+          source_content_hash: contentHash,
+          kind,
+          title,
+          body,
+          ...(tags ? { tags } : {}),
+          ...(startLine !== undefined ? { anchor_start_line: startLine } : {}),
+          ...(endLine !== undefined ? { anchor_end_line: endLine } : {}),
+          ...(anchorHeading ? { anchor_heading: anchorHeading } : {}),
+          source_agent: sourceAgent || "mcp-agent",
+        },
+        { auto_approve: autoApprove },
+      );
+
+      return textResult({
+        annotation_id: entry.annotation_id,
+        doc_id: entry.doc_id,
+        rel_path: entry.rel_path,
+        status: entry.status,
+        origin: entry.origin,
+        pending_review: entry.status === "draft",
+        source_content_hash: entry.source_content_hash,
+        note:
+          entry.status === "draft"
+            ? "批注草稿已保存至 Savalet 独立批注层（未改动原文件），待主人在 WebUI 确认后自动浮现于后续检索。"
+            : "已按本机主人信任设置自动生效（仅写入 Savalet 独立批注层，未改动原文件，可在 WebUI 随时退回或归档）。",
+      });
+    } catch {
+      return toolError("ANNOTATION_WRITE_FAILED");
+    }
+  }
+
   async function callTool(name: string, args: Record<string, unknown>): Promise<McpToolCallResult> {
     switch (name) {
       case "savalet_brief":
         return brief(args);
+      case "savalet_get_outline":
+        return getOutline(args);
       case "savalet_get_user_profile":
         return getUserProfile(args);
       case "savalet_search_evidence":
@@ -757,6 +1058,8 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         return sliceEvidence(args);
       case MCP_DRAFT_TOOL_NAME:
         return proposeProfileDraft(args);
+      case MCP_ANNOTATION_TOOL_NAME:
+        return proposeAnnotation(args);
       default:
         // 白名单之外的工具不存在，包括 local_notes.write 等直接写盘能力。
         return toolError("ACTION_FORBIDDEN");
@@ -790,7 +1093,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "savalet", version: MCP_SERVER_VERSION },
         instructions:
-          "Savalet 首选单次调用 savalet_brief 获取按预算裁剪的证据与生效用户画像；需要精确行号时再用 savalet_slice_evidence。外部 Agent 的偏好只能以 draft 草稿回流，不会直接生效，也不会获得写盘、删除或 Shell 能力。",
+          "Savalet 推荐工作流：1) 首选 savalet_brief 一次获取按预算裁剪的证据、关联知识批注与生效用户画像；2) 读长论文/代码时调用 savalet_get_outline 先看 L0 概览与 L1 章节树，再用 savalet_slice_evidence 精准精读目标章节；3) 沉淀踩坑经验或洞察时调用 savalet_propose_annotation（写入独立批注层，绝不改动原文件）。",
       });
     }
 
@@ -1106,13 +1409,33 @@ export async function main(
       profileUser = undefined;
     }
   }
-  await runStdioServer({
-    ipc,
-    allowed_scopes: config.allowed_scopes,
-    user_id: config.user_id,
-    ...(profileUser ? { profile_user: profileUser } : {}),
-    audit: new AuditTrail({ max_entries: 1000 }),
-  });
+  const dataDir = dirname(config.sqlite_path);
+  let annotationsStore: AnnotationStore | undefined;
+  try {
+    annotationsStore = createAnnotationStore({
+      db_path: resolve(dataDir, "annotations.sqlite"),
+    });
+  } catch {
+    annotationsStore = undefined;
+  }
+  try {
+    await runStdioServer({
+      ipc,
+      allowed_scopes: config.allowed_scopes,
+      user_id: config.user_id,
+      sqlite_path: config.sqlite_path,
+      ...(profileUser ? { profile_user: profileUser } : {}),
+      ...(annotationsStore ? { annotations: annotationsStore } : {}),
+      auto_approve_annotations: () => readAutoApproveAnnotationsSetting(dataDir),
+      audit: new AuditTrail({ max_entries: 1000 }),
+    });
+  } finally {
+    try {
+      annotationsStore?.close();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 // ---------- 第三波次：上下文打包与 HTTP 传输对外导出 ----------

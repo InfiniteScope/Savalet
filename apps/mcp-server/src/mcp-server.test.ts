@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { createAnnotationStore } from "@savalet/annotations";
 import type {
   Evidence,
   UserProfileEntry,
@@ -14,6 +15,7 @@ import {
   CONTEXT_BRIEF_MAX_CHARS,
   CONTEXT_BRIEF_MIN_CHARS,
   CONTEXT_BRIEF_SCHEMA_VERSION,
+  MCP_ANNOTATION_TOOL_NAME,
   MCP_DEFAULT_PROTOCOL_VERSION,
   MCP_DRAFT_TOOL_NAME,
   MCP_READ_ONLY_TOOL_NAMES,
@@ -251,7 +253,7 @@ test("MCP initialize negotiates protocol and advertises the compact tool table",
   assert.equal(ping.id, "ping-1");
 });
 
-test("tools/list exposes 4 read-only tools plus one controlled draft tool", async () => {
+test("tools/list exposes 5 read-only tools plus 2 controlled draft/annotation tools", async () => {
   const { server } = makeServer();
   const response = await rpc(server, "tools/list");
   const tools = (response.result as { tools: Array<Record<string, any>> }).tools;
@@ -259,13 +261,13 @@ test("tools/list exposes 4 read-only tools plus one controlled draft tool", asyn
     tools.map((tool) => tool.name).sort(),
     [...MCP_TOOL_NAMES].sort(),
   );
-  assert.equal(tools.length, 5);
+  assert.equal(tools.length, 7);
   for (const tool of tools) {
     assert.equal(tool.annotations.destructiveHint, false);
     assert.equal(tool.annotations.openWorldHint, false);
     assert.ok(!/(write_file|delete|shell|exec)/i.test(tool.name));
     assert.equal(tool.inputSchema.type, "object");
-    if (tool.name === MCP_DRAFT_TOOL_NAME) {
+    if (tool.name === MCP_DRAFT_TOOL_NAME || tool.name === MCP_ANNOTATION_TOOL_NAME) {
       assert.equal(tool.annotations.readOnlyHint, false);
     } else {
       assert.equal(tool.annotations.readOnlyHint, true);
@@ -651,8 +653,8 @@ test("stdio runner emits one JSON-RPC response per request line in order", async
   const second = JSON.parse(lines[1] ?? "{}") as JsonRpcResponse;
   assert.equal(first.id, 1);
   assert.equal(second.id, 2);
-  assert.equal((second.result as { tools: unknown[] }).tools.length, 5);
-  assert.equal(_unused.listTools().length, 5);
+  assert.equal((second.result as { tools: unknown[] }).tools.length, 7);
+  assert.equal(_unused.listTools().length, 7);
 });
 
 test("MCP env options validate endpoint and parse allowed scopes", () => {
@@ -729,7 +731,7 @@ test("createMcpHttpHandler serves initialize, tools/list and batch JSON-RPC over
     const list = await postJson(`${base}/mcp`, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.equal(list.status, 200);
     const listBody = (await list.json()) as JsonRpcResponse;
-    assert.equal((listBody.result as { tools: unknown[] }).tools.length, 5);
+    assert.equal((listBody.result as { tools: unknown[] }).tools.length, 7);
 
     const batch = await postJson(`${base}/mcp`, [
       { jsonrpc: "2.0", id: 3, method: "ping" },
@@ -988,4 +990,111 @@ test("loadMcpEnvOptions discovers sqlite_path for offline direct-SQLite fallback
   assert.equal(opts.ipc_endpoint, "http://127.0.0.1:18788");
   assert.match(opts.sqlite_path.replace(/\\/g, "/"), /custom-savalet\.sqlite$/);
   assert.deepEqual(opts.allowed_scopes, ["blog-public", "ws:notes"]);
+});
+
+test("savalet_get_outline, savalet_propose_annotation, and savalet_brief annotation surfacing with drift detection", async () => {
+  const annotations = createAnnotationStore({ db_path: ":memory:" });
+  const ipc = makeIpc();
+
+  // 1) 默认关闭自动免审：外部 Agent 提交批注进 draft，不出现在 brief，且公开访客禁止提交
+  const ownerServer = createMcpServer({
+    ipc,
+    allowed_scopes: ["blog-public", "ws:notes"],
+    role: "owner",
+    annotations,
+    auto_approve_annotations: false,
+  });
+
+  const draftRes = await rpc(ownerServer, "tools/call", {
+    name: MCP_ANNOTATION_TOOL_NAME,
+    arguments: {
+      doc_id: "doc_note",
+      title: "本地笔记架构要点",
+      body: "不要跳过安全核路径校验。",
+      kind: "pitfall",
+      anchor_start_line: 1,
+      anchor_end_line: 5,
+      source_agent: "antigravity",
+    },
+  });
+  const draftPayload = toolPayload(draftRes);
+  assert.equal(draftPayload.status, "draft");
+  assert.equal(draftPayload.pending_review, true);
+
+  // 未批准的 draft 不会浮现到 brief
+  const briefBefore = await rpc(ownerServer, "tools/call", {
+    name: "savalet_brief",
+    arguments: { query: "笔记", include_profile: false },
+  });
+  assert.doesNotMatch(
+    ((briefBefore.result as { content: Array<{ text: string }> }).content[0]?.text ?? ""),
+    /本地笔记架构要点/,
+  );
+
+  // 批准后，brief 与 outline 均自动浮现该批注
+  annotations.approve(String(draftPayload.annotation_id));
+  const briefAfter = await rpc(ownerServer, "tools/call", {
+    name: "savalet_brief",
+    arguments: { query: "笔记", include_profile: false },
+  });
+  const briefText = (briefAfter.result as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+  assert.match(briefText, /关联知识批注/);
+  assert.match(briefText, /本地笔记架构要点/);
+
+  const outlineRes = await rpc(ownerServer, "tools/call", {
+    name: "savalet_get_outline",
+    arguments: { doc_id: "doc_note" },
+  });
+  const outlineText = (outlineRes.result as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+  assert.match(outlineText, /文档大纲/);
+  assert.match(outlineText, /本地笔记架构要点/);
+
+  // 2) 开启本机主人信任免审：外部 Agent 提交直接 active（标 agent_auto）
+  const trustedServer = createMcpServer({
+    ipc,
+    allowed_scopes: ["blog-public", "ws:notes"],
+    role: "owner",
+    annotations,
+    auto_approve_annotations: true,
+  });
+  const autoRes = await rpc(trustedServer, "tools/call", {
+    name: MCP_ANNOTATION_TOOL_NAME,
+    arguments: {
+      doc_id: "doc_note",
+      title: "二次验证经验",
+      body: "可直接复用于 OpenCode。",
+      kind: "insight",
+      source_agent: "opencode",
+    },
+  });
+  const autoPayload = toolPayload(autoRes);
+  assert.equal(autoPayload.status, "active");
+  assert.equal(autoPayload.origin, "agent_auto");
+
+  // 3) 公开访客永远不能提交批注，且不能读取私人批注或私人大纲
+  const guestServer = createMcpServer({
+    ipc,
+    allowed_scopes: ["blog-public"],
+    role: "guest",
+    annotations,
+    auto_approve_annotations: true,
+  });
+  const guestWrite = await rpc(guestServer, "tools/call", {
+    name: MCP_ANNOTATION_TOOL_NAME,
+    arguments: {
+      doc_id: "doc_public",
+      title: "访客试图注入",
+      body: "不应成功",
+    },
+  });
+  assert.equal((guestWrite.result as { isError?: boolean }).isError, true);
+  assert.equal(toolPayload(guestWrite).error, "ACTION_FORBIDDEN");
+
+  const guestPrivOutline = await rpc(guestServer, "tools/call", {
+    name: "savalet_get_outline",
+    arguments: { doc_id: "doc_note" },
+  });
+  assert.equal((guestPrivOutline.result as { isError?: boolean }).isError, true);
+
+  annotations.close();
 });

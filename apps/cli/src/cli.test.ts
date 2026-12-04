@@ -647,4 +647,42 @@ test("savalet brief, slice, export-pack and integrate cli-skill work offline wit
   assert.equal(intJson.transport, "cli-skill");
   assert.equal(intJson.snippets[0]?.target, "antigravity");
   assert.match(intJson.snippets[0]?.config ?? "", /savalet brief/);
+
+  // 分层大纲与离线知识批注闭环
+  const outlineIo = makeIo();
+  const outlineCode = await runCli(
+    ["outline", "doc_offline_1", "--format", "md"],
+    { ...runtime, io: outlineIo },
+  );
+  assert.equal(outlineCode, 0);
+  assert.match(outlineIo.outLines.join("\n"), /文档大纲/);
+
+  const annIo = makeIo();
+  const annCode = await runCli(
+    [
+      "annotate",
+      "doc_offline_1",
+      "--title",
+      "离线批注踩坑",
+      "--body",
+      "WAL 模式下可并发安全只读。",
+      "--kind",
+      "pitfall",
+      "--lines",
+      "1-3",
+      "--agent",
+      "antigravity",
+    ],
+    { ...runtime, io: annIo },
+  );
+  assert.equal(annCode, 0);
+  assert.match(annIo.outLines.join("\n"), /待审草稿/);
+
+  const listAnnIo = makeIo();
+  const listAnnCode = await runCli(
+    ["annotations", "--status", "draft", "--doc", "doc_offline_1"],
+    { ...runtime, io: listAnnIo },
+  );
+  assert.equal(listAnnCode, 0);
+  assert.match(listAnnIo.outLines.join("\n"), /离线批注踩坑/);
 });

@@ -9,8 +9,15 @@
 
 import { readLegacyToken } from "./storage.ts";
 import type {
+  AgentInstallApplyResponse,
+  AgentInstallPreview,
   AgentTelemetryRange,
   AgentTelemetrySummary,
+  AnnotationDriftStatus,
+  AnnotationKind,
+  AnnotationsListResponse,
+  AnnotationStatus,
+  AnnotationVisibility,
   AnswerPayload,
   AtlasGraph,
   AtlasNodePatchInput,
@@ -26,10 +33,13 @@ import type {
   CompactionCheckpoint,
   ContextPackExportResult,
   ContextPackPreviewPayload,
+  DetectedLocalAgent,
   DiscoverModelsResult,
+  DocumentOutlineResponse,
   DocumentSlice,
   EmbeddingProtocol,
   EmbeddingTestResult,
+  EnrichedDocumentAnnotation,
   FolderPickResult,
   HarnessSettingsPatch,
   HarnessSettingsSnapshot,
@@ -40,6 +50,7 @@ import type {
   LlmProtocol,
   LlmRoutingConfig,
   LlmTestResult,
+  LocalAgentId,
   LogEntry,
   LogLevel,
   LogQueryResult,
@@ -1449,4 +1460,174 @@ export async function fetchPublicAtlasDocument(params: {
     rel_path: textOf(locator?.path) || undefined,
     workspace_id: textOf(locator?.workspace_id) || undefined,
   };
+}
+
+// ---------- 分层文档大纲（L0/L1/L2 · D023） ----------
+
+export async function fetchDocumentOutline(
+  docId: string,
+  options: { max_depth?: number; use_llm?: boolean } = {},
+): Promise<DocumentOutlineResponse> {
+  const qs = new URLSearchParams();
+  if (typeof options.max_depth === "number") qs.set("max_depth", String(options.max_depth));
+  if (typeof options.use_llm === "boolean") qs.set("use_llm", options.use_llm ? "1" : "0");
+  const query = qs.toString();
+  const base = `/api/admin/documents/${encodeURIComponent(docId)}/outline`;
+  return requestJson<DocumentOutlineResponse>(query ? `${base}?${query}` : base);
+}
+
+export async function summarizeDocumentOutline(docId: string): Promise<DocumentOutlineResponse> {
+  return requestJson<DocumentOutlineResponse>(
+    `/api/admin/documents/${encodeURIComponent(docId)}/outline/summarize`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+}
+
+// ---------- 跨 Agent 独立知识批注与漂移检测（D024） ----------
+
+export async function fetchAnnotations(params: {
+  status?: AnnotationStatus | "all";
+  doc_id?: string;
+  kind?: AnnotationKind;
+  drift?: AnnotationDriftStatus;
+} = {}): Promise<AnnotationsListResponse> {
+  const qs = new URLSearchParams();
+  if (params.status) qs.set("status", params.status);
+  if (params.doc_id) qs.set("doc_id", params.doc_id);
+  if (params.kind) qs.set("kind", params.kind);
+  if (params.drift) qs.set("drift", params.drift);
+  const query = qs.toString();
+  return requestJson<AnnotationsListResponse>(
+    query ? `/api/admin/annotations?${query}` : "/api/admin/annotations",
+  );
+}
+
+export async function createAnnotation(input: {
+  doc_id: string;
+  title: string;
+  body: string;
+  kind?: AnnotationKind;
+  tags?: string[];
+  anchor_start_line?: number;
+  anchor_end_line?: number;
+  anchor_heading?: string;
+  visibility?: AnnotationVisibility;
+  scope?: string;
+  workspace_id?: string;
+  rel_path?: string;
+}): Promise<{ annotation: EnrichedDocumentAnnotation }> {
+  return requestJson<{ annotation: EnrichedDocumentAnnotation }>("/api/admin/annotations", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateAnnotation(
+  annotationId: string,
+  patch: {
+    title?: string;
+    body?: string;
+    kind?: AnnotationKind;
+    tags?: string[];
+    visibility?: AnnotationVisibility;
+  },
+): Promise<{ annotation: EnrichedDocumentAnnotation }> {
+  return requestJson<{ annotation: EnrichedDocumentAnnotation }>(
+    `/api/admin/annotations/${encodeURIComponent(annotationId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function approveAnnotation(
+  annotationId: string,
+  patch?: {
+    title?: string;
+    body?: string;
+    kind?: AnnotationKind;
+    visibility?: AnnotationVisibility;
+  },
+): Promise<{ annotation: EnrichedDocumentAnnotation }> {
+  return requestJson<{ annotation: EnrichedDocumentAnnotation }>(
+    `/api/admin/annotations/${encodeURIComponent(annotationId)}/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify(patch ?? {}),
+    },
+  );
+}
+
+export async function rejectAnnotation(
+  annotationId: string,
+): Promise<{ annotation: EnrichedDocumentAnnotation }> {
+  return requestJson<{ annotation: EnrichedDocumentAnnotation }>(
+    `/api/admin/annotations/${encodeURIComponent(annotationId)}/reject`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+  );
+}
+
+export async function archiveAnnotation(
+  annotationId: string,
+): Promise<{ annotation: EnrichedDocumentAnnotation }> {
+  return requestJson<{ annotation: EnrichedDocumentAnnotation }>(
+    `/api/admin/annotations/${encodeURIComponent(annotationId)}/archive`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+  );
+}
+
+export async function reverifyAnnotation(
+  annotationId: string,
+): Promise<{ annotation: EnrichedDocumentAnnotation }> {
+  return requestJson<{ annotation: EnrichedDocumentAnnotation }>(
+    `/api/admin/annotations/${encodeURIComponent(annotationId)}/reverify`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+  );
+}
+
+export async function deleteAnnotation(
+  annotationId: string,
+): Promise<{ deleted: boolean; annotation_id: string }> {
+  return requestJson<{ deleted: boolean; annotation_id: string }>(
+    `/api/admin/annotations/${encodeURIComponent(annotationId)}`,
+    { method: "DELETE" },
+  );
+}
+
+// ---------- 一键本机 Agent 无损接入向导（D025 · 仅本地版） ----------
+
+export async function detectLocalAgentsApi(): Promise<{ agents: DetectedLocalAgent[] }> {
+  return requestJson<{ agents: DetectedLocalAgent[] }>("/api/admin/agents/detect");
+}
+
+export async function previewLocalAgentInstallApi(input: {
+  agents: LocalAgentId[];
+  install_skill: boolean;
+  install_mcp: boolean;
+}): Promise<AgentInstallPreview> {
+  return requestJson<AgentInstallPreview>("/api/admin/agents/preview", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function applyLocalAgentInstallApi(input: {
+  agents: LocalAgentId[];
+  install_skill: boolean;
+  install_mcp: boolean;
+}): Promise<AgentInstallApplyResponse> {
+  return requestJson<AgentInstallApplyResponse>("/api/admin/agents/apply", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }

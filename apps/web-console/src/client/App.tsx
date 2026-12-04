@@ -29,6 +29,7 @@ import {
   exportPersistedSession,
   exportProfile,
   fetchAgentTelemetry,
+  fetchAnnotations,
   fetchHarnessSettings,
   fetchHealth,
   fetchKnowledgeOrg,
@@ -78,6 +79,7 @@ import {
 } from "./lib/ui-prefs.ts";
 import { clearLegacyToken, readLegacyToken, writeLegacyToken } from "./lib/storage.ts";
 import type {
+  AnnotationStats,
   AnswerUsage,
   AuthMode,
   AuthSessionState,
@@ -113,6 +115,7 @@ import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection } from "./components/OwnerPanels.tsx";
 import { TelemetryView } from "./components/TelemetryView.tsx";
 import { AtlasView } from "./components/AtlasView.tsx";
+import { AnnotationsView } from "./components/AnnotationsView.tsx";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
 import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
 import { ComposerBar } from "./components/ComposerBar.tsx";
@@ -135,6 +138,7 @@ import {
   ActivityIcon,
   ArchiveIcon,
   AtlasIcon,
+  BookmarkNoteIcon,
   CreatedCalendarIcon,
   EditIcon,
   GuideArrowIcon,
@@ -151,7 +155,7 @@ import {
   UserIcon,
 } from "./components/icons.tsx";
 
-type CenterView = "chat" | "telemetry" | "atlas" | "profile";
+type CenterView = "chat" | "telemetry" | "atlas" | "annotations" | "profile";
 type RightTab = "knowledge" | "evidence";
 type Notice = { text: string; tone: "info" | "error" } | null;
 
@@ -406,6 +410,7 @@ export function App() {
 
   // ---------- G1/G2/G3/G4 与多协议模型注册表状态 ----------
   const [telemetryCount7d, setTelemetryCount7d] = useState<number | null>(null);
+  const [annotationStats, setAnnotationStats] = useState<AnnotationStats | null>(null);
   const [atlasSummary, setAtlasSummary] = useState<{
     domains: number;
     total_docs: number;
@@ -659,6 +664,16 @@ export function App() {
     }
   }, [isOwner]);
 
+  const loadAnnotationStats = useCallback(async (): Promise<void> => {
+    if (!isOwner) return;
+    try {
+      const res = await fetchAnnotations({ status: "all" });
+      setAnnotationStats(res.stats);
+    } catch {
+      /* ignore silent annotation badge refresh failure */
+    }
+  }, [isOwner]);
+
   const openSavedSession = useCallback(
     async (targetSessionId: string): Promise<void> => {
       if (!isOwner) return;
@@ -775,6 +790,7 @@ export function App() {
     void loadKnowledgeOrg();
     void loadProfile();
     void loadTelemetryCount();
+    void loadAnnotationStats();
     void loadModelRegistry();
     void loadRagSettings();
     void loadHarnessSettings();
@@ -792,6 +808,7 @@ export function App() {
     loadKnowledgeOrg,
     loadProfile,
     loadTelemetryCount,
+    loadAnnotationStats,
     loadModelRegistry,
     loadRagSettings,
     loadHarnessSettings,
@@ -1949,13 +1966,15 @@ export function App() {
       ? "调用监测"
       : centerView === "atlas"
         ? "图谱"
-        : centerView === "profile"
-          ? "用户画像"
-          : activePartition
-            ? activePartition.name
-            : ownerView
-              ? "全部知识库"
-              : "公开博客";
+        : centerView === "annotations"
+          ? "知识批注"
+          : centerView === "profile"
+            ? "用户画像"
+            : activePartition
+              ? activePartition.name
+              : ownerView
+                ? "全部知识库"
+                : "公开博客";
   const crumbSecondary =
     centerView === "chat"
       ? activeSessionSummary?.title || (messages.length > 0 ? "当前对话" : "新会话")
@@ -2244,6 +2263,27 @@ export function App() {
                     ? `${atlasSummary.pending_docs} 待整理`
                     : atlasSummary.total_docs}
                 </span>
+              ) : null}
+            </button>
+
+            {/* 知识批注位于「图谱」与「用户画像」之间 */}
+            <button
+              type="button"
+              className={centerView === "annotations" ? "v2-nav-row active" : "v2-nav-row"}
+              onClick={() => setCenterView("annotations")}
+            >
+              <span className="v2-nav-row-left">
+                <BookmarkNoteIcon width={15} height={15} />
+                <span>知识批注</span>
+              </span>
+              {annotationStats ? (
+                annotationStats.draft > 0 ? (
+                  <span className="v2-nav-pill notice">{annotationStats.draft} 待审</span>
+                ) : annotationStats.stale > 0 ? (
+                  <span className="v2-nav-pill notice">{annotationStats.stale} 过时</span>
+                ) : annotationStats.active > 0 ? (
+                  <span className="v2-nav-pill">{annotationStats.active}</span>
+                ) : null
               ) : null}
             </button>
 
@@ -2749,6 +2789,14 @@ export function App() {
               onBackToChat={() => setCenterView("chat")}
               onAskAboutTopic={handleAskFromAtlas}
               onSummaryLoaded={setAtlasSummary}
+              onNotify={showToast}
+            />
+          ) : null}
+
+          {centerView === "annotations" && ownerView ? (
+            <AnnotationsView
+              onBackToChat={() => setCenterView("chat")}
+              onStatsLoaded={setAnnotationStats}
               onNotify={showToast}
             />
           ) : null}

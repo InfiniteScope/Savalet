@@ -10,6 +10,7 @@
     "savalet": "./src/main.ts"
   },
   "dependencies": {
+    "@savalet/annotations": "workspace:*",
     "@savalet/app-server": "workspace:*",
     "@savalet/contracts": "workspace:*",
     "@savalet/orchestrator": "workspace:*",

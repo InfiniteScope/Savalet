@@ -34,6 +34,7 @@ const DEFAULT_RETRIEVAL: RagRetrievalSettings = {
   vector_min_score: 0.38,
   max_chunks_per_doc: 3,
   rerank_enabled: true,
+  outline_llm_summary_enabled: false,
 };
 
 const DEFAULT_CHUNKING: RagChunkingSettings = {
@@ -380,6 +381,30 @@ export function RagSettingsPanel({
                 </button>
               )}
             </div>
+          </div>
+
+          <div className="v2-rag-row">
+            <div className="v2-rag-row-info">
+              <span className="v2-setting-label">分层文档大纲默认启用模型摘要（L0/L1）</span>
+              <span className="v2-setting-desc">
+                默认关闭（0-LLM 毫秒确定性解析章节树与行号）；开启后首次打开长论文/文档大纲时调用快模型补全每章一句话摘要，并按内容哈希持久化缓存。
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={retrieval.outline_llm_summary_enabled === true}
+              aria-label="分层文档大纲默认启用模型摘要"
+              className={retrieval.outline_llm_summary_enabled ? "v2-switch on" : "v2-switch"}
+              onClick={() =>
+                setRetrieval((prev) => ({
+                  ...prev,
+                  outline_llm_summary_enabled: !prev.outline_llm_summary_enabled,
+                }))
+              }
+            >
+              <span className="v2-switch-thumb" />
+            </button>
           </div>
         </div>
       </section>
