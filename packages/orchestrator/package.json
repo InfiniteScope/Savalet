@@ -10,6 +10,7 @@
     "@savalet/annotations": "workspace:*",
     "@savalet/contracts": "workspace:*",
     "@savalet/policy-core": "workspace:*",
+    "@savalet/profile-user": "workspace:*",
     "@savalet/llm-gateway": "workspace:*",
     "@savalet/router": "workspace:*",
     "@savalet/tool-runtime": "workspace:*"

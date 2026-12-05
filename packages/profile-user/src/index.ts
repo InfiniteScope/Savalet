@@ -1,7 +1,9 @@
 import type {
+  RejectedProfileTombstone,
   RequestContext,
   UserProfileCategory,
   UserProfileEntry,
+  UserProfileEntryMeta,
   UserProfileExport,
   UserProfileOrigin,
   UserProfileStatus,
@@ -16,17 +18,70 @@ export interface UpsertProfileInput {
   user_id: string;
   scope: string;
   category: UserProfileCategory;
-  key: string;
+  /** 可选：未提供时由 `category` + `meta.alias_from` / `label` / `value` 自动生成稳定键名。 */
+  key?: string;
+  /** 可选：人类可读展示标题（例如 `DSH → DeepSeekHarness`）。 */
+  label?: string;
   value: string;
   origin: UserProfileOrigin;
   source_session_id: string;
   excerpt: string;
   confidence?: number;
+  pinned?: boolean;
+  meta?: UserProfileEntryMeta;
+  supersedes_entry_id?: string;
+  /** 可选：批量对话分析已统计到的跨会话观察次数与会话集合。 */
+  observation_count?: number;
+  session_ids?: string[];
+}
+
+export interface UpdateProfileEntryPatch {
+  scope?: string;
+  category?: UserProfileCategory;
+  label?: string | null;
+  value?: string;
+  pinned?: boolean;
+  meta?: UserProfileEntryMeta | null;
+  /** 将系统归纳条目固定提升为显式手动偏好（origin=explicit, status=active, confidence=1）。 */
+  promote_to_explicit?: boolean;
+}
+
+export interface DeleteProfileEntryOptions {
+  /**
+   * 删除时是否写入永久忽略墓碑：
+   * - 对 `inferred` 条目默认 `true`，避免下次扫描/对话再次弹出相同建议；
+   * - 对 `explicit` 条目默认 `false`，允许用户随时重新添加。
+   */
+  suppress?: boolean;
+  /** 删除已忽略记录时是否同步清除对应墓碑（默认 `false`，传 `true` 表示允许未来重新归纳）。 */
+  purge_tombstone?: boolean;
 }
 
 export interface UserProfileExportOptions {
   scope_filter: string[];
   include_drafts?: boolean;
+}
+
+export interface PromptProfileSnapshotOptions {
+  /** 注入提示词的字符预算上限（默认 1600 字，约 500–600 Token）。 */
+  max_chars?: number;
+  /** 当前提问命中到的细分场景作用域（如 `domain:math_modeling`），用于生成动态场景增量块。 */
+  active_domain?: string | null;
+}
+
+export interface PromptProfileSnapshot {
+  /** 会话级稳定的核心画像块（钉选 + 术语简称 + 默认专业语境 + 全局风格与红线），适合放入 stable_prefix。 */
+  core_block: string;
+  /** 按当前提问动态选中的场景专属增量块（无匹配时为空串），适合放入 dynamic_suffix。 */
+  domain_block: string;
+  /** 本次实际注入的条目数。 */
+  injected_count: number;
+  /** 实际使用的字符数（core_block + domain_block）。 */
+  used_chars: number;
+  /** 生效的字符预算上限。 */
+  budget_chars: number;
+  /** 全部生效的个人术语/简称映射，可供主人检索前做零模型查询扩展。 */
+  active_aliases: Array<{ from: string; to: string }>;
 }
 
 export interface KnowledgeFileMetadata {
@@ -75,12 +130,20 @@ export interface ProfileSynthesisOptions {
 
 export interface UserProfileService {
   /**
-   * 写入条目：explicit 直接记为 active；inferred 默认记为 draft（D005）。
+   * 写入条目：explicit 直接记为 active 并清除对应墓碑；inferred 默认记为 draft（D005），
+   * 命中已忽略墓碑或 rejected 条目时直接跳过，绝不反复复活。
    * 若 ctx.viewer.role === "guest" 必须直接拒绝。
    */
   upsertEntry(ctx: RequestContext, input: UpsertProfileInput): Promise<UserProfileEntry>;
 
-  /** 审核流转：将 draft 确认为 active 或驳回为 rejected。 */
+  /** 按 entry_id 原地编辑条目的内容、标题、分类、作用域、钉选状态或提升为手动偏好。 */
+  updateEntry?(
+    ctx: RequestContext,
+    entryId: string,
+    patch: UpdateProfileEntryPatch,
+  ): Promise<UserProfileEntry>;
+
+  /** 审核流转：将 draft 确认为 active（若含 supersedes_entry_id 则原子替换旧条目）或永久忽略为 rejected 并写入墓碑。 */
   reviewDraft(
     ctx: RequestContext,
     entryId: string,
@@ -94,8 +157,19 @@ export interface UserProfileService {
     decision: Exclude<UserProfileStatus, "draft">,
   ): Promise<UserProfileEntry[]>;
 
-  /** 删除指定条目（允许主人清理历史误判或过期画像；guest 永远禁止）。 */
-  deleteEntry?(ctx: RequestContext, entryId: string): Promise<boolean>;
+  /** 恢复已忽略（rejected）条目，同时清除对应的永久忽略墓碑。 */
+  restoreEntry?(
+    ctx: RequestContext,
+    entryId: string,
+    targetStatus?: "active" | "draft",
+  ): Promise<UserProfileEntry>;
+
+  /** 删除指定条目（支持控制是否写入或清除永久忽略墓碑；guest 永远禁止）。 */
+  deleteEntry?(
+    ctx: RequestContext,
+    entryId: string,
+    options?: DeleteProfileEntryOptions,
+  ): Promise<boolean>;
 
   /** 列出条目（按作用域或状态筛选；guest 永远禁止）。 */
   listEntries(
@@ -103,13 +177,16 @@ export interface UserProfileService {
     filter?: { scope?: string; status?: UserProfileStatus },
   ): Promise<UserProfileEntry[]>;
 
-  /** 按工作区覆盖全局的规则合并并导出 JSON + Markdown 片段。 */
+  /** 列出当前已记录的永久忽略墓碑（仅 owner 可读）。 */
+  listTombstones?(ctx: RequestContext): Promise<RejectedProfileTombstone[]>;
+
+  /** 按显式/钉选优先、工作区覆盖全局的规则合并并导出 JSON + Markdown 片段。 */
   exportProfile(
     ctx: RequestContext,
     options: UserProfileExportOptions,
   ): Promise<UserProfileExport>;
 
-  /** 在本地对话结束后提炼隐式偏好草稿（程序化预筛 + 规范键名兜底）。 */
+  /** 在本地对话结束后提炼隐式偏好草稿（含术语/简称、默认专业语境与追问纠偏）。 */
   extractImplicitDrafts(
     ctx: RequestContext,
     conversationSnippet: string,
@@ -129,6 +206,7 @@ export interface UserProfileServiceDeps {
   storage_path?: string;
 }
 
+export { USER_PROFILE_CATEGORIES } from "@savalet/contracts";
 export {
   createUserProfileService,
   DEFAULT_USER_PROFILE_STORAGE_PATH,
@@ -138,6 +216,7 @@ export type { UserProfileErrorCode } from "./service.ts";
 export {
   buildAgentProfileMarkdown,
   CATEGORY_TITLES,
+  formatPromptProfileSnapshot,
   humanizeProfileKey,
   isLegacyHashKey,
 } from "./formatter.ts";
@@ -161,7 +240,24 @@ export {
 export {
   analyzeConversationHistoryProgrammatically,
   extractCanonicalDialogueDrafts,
+  extractDomainContextCandidates,
+  extractTerminologyCandidates,
   hasPotentialPreferenceCue,
   isFollowUpStyleAdjustment,
   isInterrogativeQuestion,
 } from "./conversation-analyzer.ts";
+export {
+  buildTombstoneFromEntry,
+  computeCompoundedConfidence,
+  computeEntrySalience,
+  computeProfileFingerprint,
+  detectExclusiveDimension,
+  EXCLUSIVE_DIMENSIONS,
+  extractAliasPair,
+  generateAutoProfileKey,
+  matchesRejectedTombstone,
+  mergeSessionIds,
+  normalizeProfileKey,
+  tokenizeNormalizedText,
+  type ExclusiveDimensionSpec,
+} from "./lifecycle.ts";

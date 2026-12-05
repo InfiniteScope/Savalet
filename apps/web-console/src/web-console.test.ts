@@ -191,14 +191,18 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(app, /新会话/);
 
   const ownerPanels = clientSource("components/OwnerPanels.tsx");
-  assert.match(ownerPanels, /局部用户画像/);
-  assert.match(ownerPanels, /从知识库归纳画像/);
-  assert.match(ownerPanels, /确认/);
-  assert.match(ownerPanels, /驳回/);
-  assert.match(ownerPanels, /包含待审核草稿/);
-  assert.match(ownerPanels, /预览 Markdown/);
-  assert.match(ownerPanels, /导出为 JSON/);
-  assert.match(ownerPanels, /导出为 Markdown/);
+  assert.match(ownerPanels, /ProfileView/);
+
+  const profileView = clientSource("components/ProfileView.tsx");
+  assert.match(profileView, /用户画像/);
+  assert.match(profileView, /添加偏好/);
+  assert.match(profileView, /刷新归纳/);
+  assert.match(profileView, /采纳/);
+  assert.match(profileView, /永久忽略/);
+  assert.match(profileView, /包含待审建议/);
+  assert.match(profileView, /预览 Markdown/);
+  assert.match(profileView, /下载 Markdown/);
+  assert.match(profileView, /下载 JSON/);
 
   const dialogs = clientSource("components/Dialogs.tsx");
   assert.match(dialogs, /SAVALET_OWNER_TOKEN/);
@@ -239,7 +243,7 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(dialogs, /整个目录仅词法检索/);
   assert.match(dialogs, /import-cost-warn/);
   assert.match(dialogs, /import-confirm-ack/);
-  assert.match(ownerPanels, /手动新增偏好/);
+  assert.match(profileView, /添加手动偏好/);
   assert.match(app, /TraceTimeline/);
   assert.match(app, /KnowledgeOrgPanel/);
   assert.match(app, /知识库/);
@@ -711,11 +715,65 @@ test("composer bar exposes owner-only knowledge-only strict grounding switch", (
   assert.match(app, /strict_grounding:\s*strictGrounding/);
   assert.match(app, /通用知识回答 · 未命中本地文档/);
 
-  const ownerPanels = clientSource("components/OwnerPanels.tsx");
-  assert.match(ownerPanels, /这是 Savalet 智能获取的您关于/);
-  assert.match(ownerPanels, /自动整理 · 0 模型调用/);
-  assert.match(ownerPanels, /数学建模与科研/);
-  assert.match(ownerPanels, /开源与工程/);
+  const profileView = clientSource("components/ProfileView.tsx");
+  assert.match(profileView, /0-LLM 增量归纳/);
+  assert.match(profileView, /数学建模与科研/);
+  assert.match(profileView, /开源与工程/);
+});
+
+test("redesigned User Profile workbench exposes 7 categories, terminology builder, inline edit/restore APIs, and calm non-nagging UX", () => {
+  const profileView = clientSource("components/ProfileView.tsx");
+  for (const label of [
+    "术语与简称",
+    "专业语境",
+    "回答风格",
+    "工程习惯",
+    "关注领域",
+    "工作流",
+    "硬性边界",
+    "简称 / 别称",
+    "DSH → DeepSeekHarness",
+    "默认计算机/电子信息语境",
+    "手动设定立即生效且优先于系统归纳",
+    "转为手动保护",
+    "自动演进",
+    "待审建议",
+    "永久忽略",
+    "演化更新",
+    "已忽略记录",
+    "恢复",
+  ]) {
+    assert.ok(profileView.includes(label), `ProfileView.tsx 缺少关键交互或分类：${label}`);
+  }
+  assert.ok(
+    !profileView.includes("这是 Savalet 智能获取的您关于"),
+    "新版画像不得保留重复的冗长草稿横幅",
+  );
+
+  const api = clientSource("lib/api.ts");
+  assert.match(api, /export async function fetchProfileSnapshot/);
+  assert.match(api, /export async function updateProfileEntry/);
+  assert.match(api, /method:\s*"PATCH"/);
+  assert.match(api, /export async function restoreProfileEntry/);
+  assert.ok(api.includes("/api/admin/profile/restore"), "api.ts 缺少恢复端点");
+  assert.ok(api.includes("purge_tombstone=1"), "deleteProfileEntry 应支持 purge_tombstone 参数");
+
+  const app = clientSource("App.tsx");
+  assert.match(app, /<ProfileView/);
+  assert.match(app, /handleUpdateProfileEntry/);
+  assert.match(app, /handleRestoreProfileEntry/);
+  assert.match(app, /捕捉到偏好建议/);
+  assert.ok(
+    app.includes('<span className="v2-nav-pill">{draftProfileCount} 待审</span>'),
+    "侧栏待审画像角标应保持温和非打扰样式",
+  );
+
+  const styles = clientSource("styles.css");
+  assert.ok(!styles.includes("var(--bg-canvas)"), "styles.css 不得引用未定义的 --bg-canvas 变量");
+  assert.match(styles, /\.prof-term-grid/);
+  assert.match(styles, /\.prof-preview-code/);
+  assert.match(styles, /\.prof-ignored-drawer/);
+  assert.match(styles, /\.prof-hint-chip/);
 });
 
 test("hand-drawn citation guide overlay wires topbar button left of theme toggle and builds natural curves", () => {

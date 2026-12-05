@@ -181,6 +181,9 @@ importers:
       '@savalet/policy-core':
         specifier: workspace:*
         version: link:../policy-core
+      '@savalet/profile-user':
+        specifier: workspace:*
+        version: link:../profile-user
       '@savalet/router':
         specifier: workspace:*
         version: link:../router

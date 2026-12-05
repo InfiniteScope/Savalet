@@ -34,12 +34,17 @@ export type ChangeType = "added" | "modified" | "renamed" | "deleted";
 
 export type ProfileState = "fresh" | "stale" | "building";
 
-export type UserProfileCategory =
-  | "communication"
-  | "coding_style"
-  | "interest"
-  | "workflow"
-  | "constraint";
+export const USER_PROFILE_CATEGORIES = [
+  "terminology",
+  "domain_context",
+  "communication",
+  "coding_style",
+  "interest",
+  "workflow",
+  "constraint",
+] as const;
+
+export type UserProfileCategory = (typeof USER_PROFILE_CATEGORIES)[number];
 
 export type UserProfileStatus = "active" | "draft" | "rejected";
 export type UserProfileOrigin = "explicit" | "inferred";
@@ -229,20 +234,55 @@ export interface UserProfileEvidence {
   excerpt: string;
 }
 
+export interface UserProfileEntryMeta {
+  alias_from?: string;
+  alias_to?: string;
+  dimension?: string;
+}
+
 export interface UserProfileEntry {
   entry_id: string;
   user_id: string;
   scope: string;
   category: UserProfileCategory;
   key: string;
+  /** 可选：人类可读展示标题（例如 `DSH → DeepSeekHarness` 或手动偏好的短名称）。 */
+  label?: string;
   value: string;
   status: UserProfileStatus;
   origin: UserProfileOrigin;
   confidence: number;
   evidence: UserProfileEvidence;
+  /** 跨轮/跨会话累计命中次数（默认 1）。 */
+  observation_count?: number;
+  /** 观察到该偏好的去重会话 ID 列表（最多保留最近 12 条）。 */
+  session_ids?: string[];
+  /** 最近一次被观察/强化的 ISO 时间戳。 */
+  last_seen_at?: string;
+  /** 手动钉选标记：永远锁定在提示词注入预算顶部，不受时间衰减影响。 */
+  pinned?: boolean;
+  /** 规范化语义指纹，用于跨键去重与永久忽略墓碑匹配。 */
+  fingerprint?: string;
+  /** 若本条目是对既有偏好的演进/反转建议，记录被替代条目的 entry_id。 */
+  supersedes_entry_id?: string;
+  /** 被驳回/永久忽略的时间戳。 */
+  rejected_at?: string;
+  /** 结构化元信息（术语映射或互斥维度标记）。 */
+  meta?: UserProfileEntryMeta;
   created_at: string;
   updated_at: string;
   visibility: "owner-private";
+}
+
+export interface RejectedProfileTombstone {
+  fingerprint: string;
+  scope: string;
+  category: UserProfileCategory;
+  key: string;
+  normalized_tokens: string[];
+  rejected_at: string;
+  entry_id?: string;
+  source_value?: string;
 }
 
 export interface UserProfileExport {
@@ -548,6 +588,7 @@ export interface AuthSessionState {
 export interface ContextBriefRequest {
   query: string;
   workspace_id?: string;
+  domain?: string;
   include_profile?: boolean;
   max_evidence?: number;
   max_chars?: number;

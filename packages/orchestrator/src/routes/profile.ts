@@ -1,8 +1,9 @@
 import type { CorpusProfile, Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, evaluatePolicy, redactText } from "@savalet/policy-core";
+import { buildAgentProfileMarkdown } from "@savalet/profile-user";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import {
-  loadUserProfilePrefix,
+  loadOwnerProfileContext,
   resolveUserProfileScopeFilter,
   resolveWorkspaceScope,
 } from "../profile-context.ts";
@@ -247,18 +248,19 @@ export async function handleCorpusProfile(
   const styleLines = styleObservations.map(
     (observation) => `- ${redactText(observation.claim)}`,
   );
-  const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
+  const ownerProfile = await loadOwnerProfileContext(ctx, deps, warnings);
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
-      ...profilePrefix,
+      ...ownerProfile.core_prefix,
       "任务：基于目录画像与代表原文回答。把画像当作整体脉络导航，具体论点以代表原文为主并标注 [ev_xxx]，用自然流畅的语言呈现，不必机械分栏罗列。",
       MARKDOWN_ANSWER_INSTRUCTION,
       ...checkpointPrefix,
     ],
     ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
+      ...ownerProfile.domain_suffix,
       `目录画像版本：${redactText(profile.profile_version)}`,
       `画像摘要：${redactText(summary)}`,
       `主题：\n${themeLines.length > 0 ? themeLines.join("\n") : "(无)"}`,
@@ -399,14 +401,21 @@ export async function handleUserProfileDirectQuery(
         entry.status === "active",
     );
     const scopeLabel = scopeFilter.join(" + ");
-    const lines = entries.map((entry) => {
-      const value = redactText(typeof entry.value === "string" ? entry.value : "");
-      return `- [${entry.category}] ${entry.key}: ${value}`;
-    });
+    const renderedMarkdown =
+      typeof exported.markdown_snippet === "string" && exported.markdown_snippet.trim().length > 0
+        ? redactText(exported.markdown_snippet.trim())
+        : entries.length > 0
+          ? redactText(
+              buildAgentProfileMarkdown({
+                ...exported,
+                entries,
+              }),
+            )
+          : "";
     const text =
       entries.length === 0
         ? `用户偏好（作用域：${scopeLabel}）：\n当前作用域下没有已确认的偏好条目。`
-        : `用户偏好（作用域：${scopeLabel}，共 ${entries.length} 条）：\n${lines.join("\n")}`;
+        : renderedMarkdown;
     return {
       text,
       evidence_ids: [],

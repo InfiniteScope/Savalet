@@ -3,7 +3,12 @@ import { formatAnnotationsMarkdown } from "@savalet/annotations";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import { isSmallTalkMessage } from "@savalet/router";
-import { loadUserProfilePrefix } from "../profile-context.ts";
+import {
+  EMPTY_OWNER_PROFILE_CONTEXT,
+  expandOwnerQueryWithAliases,
+  loadOwnerProfileContext,
+  type LoadedOwnerProfileContext,
+} from "../profile-context.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import { reviewAnswer, parseModelAnswer } from "../review.ts";
 import {
@@ -96,6 +101,7 @@ async function generateConversationalAnswer(
   warnings: string[],
   mode: "small_talk" | "follow_up" | "general_fallback",
   scopes: string[],
+  preloadedProfile?: LoadedOwnerProfileContext,
 ): Promise<RouteOutcome> {
   const role: "owner" | "guest" = ctx.viewer.role === "owner" ? "owner" : "guest";
   if (!deps.llm) {
@@ -113,8 +119,8 @@ async function generateConversationalAnswer(
     };
   }
 
-  // `loadUserProfilePrefix` 内部对非 owner 固定返回空数组，确保公开访客零画像泄漏。
-  const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
+  // `loadOwnerProfileContext` 内部对非 owner 固定返回空结构，确保公开访客零画像泄漏。
+  const ownerProfile = preloadedProfile ?? (await loadOwnerProfileContext(ctx, deps, warnings));
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const modeGuidance =
     mode === "small_talk"
@@ -126,13 +132,14 @@ async function generateConversationalAnswer(
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(role, { strict_grounding: false }),
-      ...profilePrefix,
+      ...ownerProfile.core_prefix,
       modeGuidance,
       MARKDOWN_ANSWER_INSTRUCTION,
       ...checkpointPrefix,
     ],
     ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
+      ...ownerProfile.domain_suffix,
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       ...(mode === "general_fallback" ? ["知识库检索结果：0 条命中"] : []),
@@ -245,7 +252,15 @@ export async function handleLocalRag(
     ? Math.min(50, Math.max(effectiveTopK * 3, 18))
     : effectiveTopK;
 
-  const searchQuery = buildSearchQuery(ctx.message);
+  // 仅对主人加载个人画像（单次调用同时提供检索词简称扩展 + 会话核心前缀 + 场景增量；访客绝不触碰）
+  const ownerProfile = isOwner
+    ? await loadOwnerProfileContext(ctx, deps, warnings)
+    : EMPTY_OWNER_PROFILE_CONTEXT;
+
+  const baseSearchQuery = buildSearchQuery(ctx.message);
+  const searchQuery = isOwner
+    ? expandOwnerQueryWithAliases(baseSearchQuery, ownerProfile.active_aliases)
+    : baseSearchQuery;
   let hits: Evidence[] = [];
   try {
     const result = await traceStep(
@@ -419,6 +434,7 @@ export async function handleLocalRag(
         warnings,
         "general_fallback",
         scopes,
+        ownerProfile,
       );
     }
     const reasonText = strictGrounding
@@ -442,7 +458,6 @@ export async function handleLocalRag(
     });
   }
 
-  const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   let annotationBlock = "";
   if (deps.annotations && evidences.length > 0) {
@@ -469,12 +484,13 @@ export async function handleLocalRag(
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role, { strict_grounding: strictGrounding }),
-      ...profilePrefix,
+      ...ownerProfile.core_prefix,
       MARKDOWN_ANSWER_INSTRUCTION,
       ...checkpointPrefix,
     ],
     ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
+      ...ownerProfile.domain_suffix,
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,

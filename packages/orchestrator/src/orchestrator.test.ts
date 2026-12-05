@@ -1792,3 +1792,185 @@ test("user_profile prefix applies silently and forbids forced analogies", async 
   assert.match(prefix, /使用守则/);
   assert.match(prefix, /严禁强行把无关项目或兴趣拿来做类比/);
 });
+
+test("owner LOCAL_RAG expands active terminology aliases before search and splits core_block / domain_block while guest stays isolated", async () => {
+  const searchedQueries: string[] = [];
+  const baseIpc = makeDataset();
+  const spyIpc: SavaletdClient = {
+    ...baseIpc,
+    async searchIndex(params) {
+      searchedQueries.push(params.query);
+      return baseIpc.searchIndex(params);
+    },
+  };
+  const llm = new MockLlmGateway({
+    replies: [
+      { text: "DeepSeekHarness 的路由机制已说明 [ev_pub]。" },
+      { text: "公开回答 [ev_pub]。" },
+    ],
+  });
+  let guestTouched = false;
+  const userProfile = {
+    async exportProfile(ctx: RequestContext, opts: { scope_filter: string[] }) {
+      if (ctx.viewer.role !== "owner") {
+        guestTouched = true;
+        throw new Error("guest must never touch profile");
+      }
+      return {
+        schema_version: "savalet.user_profile.v1" as const,
+        exported_at: "2026-12-05T10:00:00Z",
+        user_id: "local_owner",
+        scope_filter: opts.scope_filter,
+        include_drafts: false,
+        entries: [
+          makeProfileEntry({
+            entry_id: "up_alias_dsh",
+            scope: "global",
+            category: "terminology",
+            key: "term_dsh",
+            label: "DSH → DeepSeekHarness",
+            value: "DSH 指代 DeepSeekHarness",
+            pinned: true,
+            meta: { alias_from: "DSH", alias_to: "DeepSeekHarness" },
+          }),
+          makeProfileEntry({
+            entry_id: "up_cs_domain",
+            scope: "global",
+            category: "domain_context",
+            key: "default_domain_context",
+            label: "默认专业语境",
+            value: "专业名词默认指向计算机与电子信息（CS/EE）领域。",
+          }),
+          makeProfileEntry({
+            entry_id: "up_oss_style",
+            scope: "domain:open_source",
+            category: "coding_style",
+            key: "tech_stack",
+            value: "开源代码优先 TypeScript 与 Rust。",
+          }),
+        ],
+        markdown_snippet: "",
+      };
+    },
+  };
+
+  await handleRequest(ownerCtx("解释一下 DSH 源码架构和接口实现"), {
+    ipc: spyIpc,
+    llm,
+    userProfile,
+  });
+
+  assert.equal(searchedQueries.length, 1);
+  assert.match(searchedQueries[0] ?? "", /DSH DeepSeekHarness/, "主人检索词应自动扩展术语全称");
+  const ownerCall = llm.calls[0]!;
+  assert.match(ownerCall.envelope.stable_prefix.join("\n"), /DSH = DeepSeekHarness/);
+  assert.match(ownerCall.envelope.stable_prefix.join("\n"), /CS\/EE/);
+  assert.match(ownerCall.envelope.dynamic_suffix.join("\n"), /开源项目与代码工程/);
+  assert.match(ownerCall.envelope.dynamic_suffix.join("\n"), /TypeScript 与 Rust/);
+
+  // 公开访客问相同问题：绝不触碰画像、绝不扩展主人简称
+  await handleRequest(guestCtx("解释一下 DSH 源码架构"), {
+    ipc: spyIpc,
+    llm,
+    userProfile,
+  });
+  assert.equal(guestTouched, false);
+  assert.doesNotMatch(searchedQueries[1] ?? "", /DeepSeekHarness/);
+  assert.doesNotMatch(llm.calls[1]!.envelope.stable_prefix.join("\n"), /DeepSeekHarness|CS\/EE/);
+});
+
+test("user_profile.remember accepts domain:* scopes and terminology category, and onProfileHints fires only for owner", async () => {
+  const upserted: Array<{ scope: string; category: string; key?: string; value: string }> = [];
+  const hinted: string[] = [];
+  const saved = makeProfileEntry({
+    entry_id: "up_dom_rem",
+    scope: "domain:open_source",
+    category: "terminology",
+    key: "term_sv",
+    label: "SV → Savalet",
+    value: "SV 指代 Savalet",
+  });
+  const userProfile = {
+    async exportProfile(_ctx: RequestContext, opts: { scope_filter: string[] }) {
+      return {
+        schema_version: "savalet.user_profile.v1" as const,
+        exported_at: "2026-12-05T10:00:00Z",
+        user_id: "local_owner",
+        scope_filter: opts.scope_filter,
+        include_drafts: false,
+        entries: [],
+        markdown_snippet: "",
+      };
+    },
+    async upsertEntry(_ctx: RequestContext, input: { scope: string; category: string; key?: string; value: string }) {
+      upserted.push(input);
+      return saved;
+    },
+    async extractImplicitDrafts() {
+      return [
+        makeProfileEntry({
+          entry_id: "up_hint_1",
+          category: "terminology",
+          key: "term_dsh",
+          label: "DSH → DeepSeekHarness",
+          value: "DSH 指代 DeepSeekHarness",
+          status: "draft",
+          origin: "inferred",
+        }),
+      ];
+    },
+  };
+
+  const llmRemember = new MockLlmGateway({
+    replies: [
+      {
+        text: "",
+        tool_calls: [
+          {
+            call_id: "call_dom_1",
+            tool_name: "user_profile.remember",
+            arguments: {
+              scope: "domain:open_source",
+              category: "terminology",
+              label: "SV → Savalet",
+              value: "SV 指代 Savalet",
+              meta: { alias_from: "SV", alias_to: "Savalet" },
+            },
+          },
+        ],
+      },
+      { text: "已记住 SV 指代 Savalet。" },
+    ],
+  });
+  await handleRequest(ownerCtx("请记住：在开源项目里 SV 指代 Savalet。"), {
+    ipc: makeDataset(),
+    llm: llmRemember,
+    userProfile,
+  });
+  assert.equal(upserted.length, 1);
+  assert.equal(upserted[0]?.scope, "domain:open_source");
+  assert.equal(upserted[0]?.category, "terminology");
+
+  // 普通主人对话触发 onProfileHints
+  const llmChat = new MockLlmGateway({ replies: [{ text: "好的，明白。" }] });
+  await handleRequest(ownerCtx("我喜欢把 DeepSeekHarness 叫做 DSH"), {
+    ipc: makeDataset(),
+    llm: llmChat,
+    userProfile,
+    onProfileHints: (drafts) => {
+      for (const d of drafts) hinted.push(d.entry_id);
+    },
+  });
+  assert.deepEqual(hinted, ["up_hint_1"]);
+
+  // 公开访客绝不触发 onProfileHints
+  await handleRequest(guestCtx("我喜欢把 DeepSeekHarness 叫做 DSH"), {
+    ipc: makeDataset(),
+    llm: new MockLlmGateway({ replies: [{ text: "收到。" }] }),
+    userProfile,
+    onProfileHints: (drafts) => {
+      for (const d of drafts) hinted.push(`GUEST:${d.entry_id}`);
+    },
+  });
+  assert.deepEqual(hinted, ["up_hint_1"]);
+});

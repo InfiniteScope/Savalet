@@ -16,6 +16,7 @@ import { homedir, platform, tmpdir } from "node:os";
 import { basename, dirname, join, parse as parsePath, resolve } from "node:path";
 import {
   IpcClientError,
+  USER_PROFILE_CATEGORIES,
   type Answer,
   type AtlasViewMode,
   type AuthMethod,
@@ -28,6 +29,8 @@ import {
   type RequestContext,
   type SavaletdClient,
   type UserProfileCategory,
+  type UserProfileEntry,
+  type UserProfileEntryMeta,
 } from "@savalet/contracts";
 import {
   createKnowledgeAtlasService,
@@ -46,7 +49,16 @@ import {
   createSingleTargetGateway,
   type LlmGateway,
 } from "@savalet/llm-gateway";
-import { handleRequest, type OrchestratorDeps } from "@savalet/orchestrator";
+import {
+  handleRequest,
+  invalidateSessionProfileCache,
+  type OrchestratorDeps,
+} from "@savalet/orchestrator";
+import {
+  formatPromptProfileSnapshot,
+  normalizeProfileScopeInput,
+  UserProfileError,
+} from "@savalet/profile-user";
 import { executeApprovedNoteWrite } from "@savalet/plugin-local-notes";
 import {
   createContextBriefHttpHandler,
@@ -180,13 +192,34 @@ const ADMIN_BODY_LIMIT = 512 * 1024;
 const SSE_CHUNK_CHARS = 72;
 const FOLDER_PICK_TIMEOUT_MS = 120_000;
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
-const PROFILE_CATEGORIES: ReadonlySet<string> = new Set([
-  "communication",
-  "coding_style",
-  "interest",
-  "workflow",
-  "constraint",
-]);
+const PROFILE_CATEGORIES: ReadonlySet<string> = new Set<string>(USER_PROFILE_CATEGORIES);
+const PROFILE_ENTRY_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function parseProfileMetaField(
+  raw: unknown,
+): { ok: true; value: UserProfileEntryMeta | null | undefined } | { ok: false } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (raw === null) return { ok: true, value: null };
+  if (typeof raw !== "object" || Array.isArray(raw)) return { ok: false };
+  const record = raw as Record<string, unknown>;
+  const out: UserProfileEntryMeta = {};
+  if (record.alias_from !== undefined) {
+    if (typeof record.alias_from !== "string") return { ok: false };
+    const clean = record.alias_from.trim();
+    if (clean.length > 0) out.alias_from = clean.slice(0, 40);
+  }
+  if (record.alias_to !== undefined) {
+    if (typeof record.alias_to !== "string") return { ok: false };
+    const clean = record.alias_to.trim();
+    if (clean.length > 0) out.alias_to = clean.slice(0, 120);
+  }
+  if (record.dimension !== undefined) {
+    if (typeof record.dimension !== "string") return { ok: false };
+    const clean = record.dimension.trim();
+    if (clean.length > 0) out.dimension = clean.slice(0, 64);
+  }
+  return { ok: true, value: Object.keys(out).length > 0 ? out : undefined };
+}
 const INDEX_STATES: ReadonlySet<string> = new Set([
   "pending",
   "indexed",
@@ -1332,14 +1365,16 @@ export async function createSavaletServer(
           const excerpts: Array<{ rel_path: string; text: string }> = [];
           for (const sample of pickedForExcerpt) {
             try {
-              const slice = await options.ipc.readSlice({
+              const slice = await options.ipc.sliceDocument({
                 visible_scopes: ctx.viewer.visible_scopes,
                 doc_id: sample.doc_id,
                 start_line: 1,
                 end_line: 40,
               });
-              if (slice.text.trim().length > 0) {
-                excerpts.push({ rel_path: sample.rel_path, text: slice.text.slice(0, 700) });
+              const sliceText =
+                typeof slice?.evidence?.text === "string" ? slice.evidence.text : "";
+              if (sliceText.trim().length > 0) {
+                excerpts.push({ rel_path: sample.rel_path, text: sliceText.slice(0, 700) });
               }
             } catch {
               // 单文档切片失败不阻断其余目录归纳。
@@ -2017,25 +2052,45 @@ export async function createSavaletServer(
     } else if (activeBaseLlm && modelOverride !== "auto") {
       effectiveLlm = createModelOverrideGateway(activeBaseLlm, modelOverride);
     }
-    const effectiveUserProfile =
-      permissionMode === "read_only" && baseDeps.userProfile
+    // 纵深防御：公开访客请求绝不挂载 userProfile；主人处于 read_only 模式时保留只读 exportProfile/listEntries，仅屏蔽写入方法。
+    const effectiveUserProfile = !owner
+      ? undefined
+      : permissionMode === "read_only" && baseDeps.userProfile
         ? {
+            exportProfile: baseDeps.userProfile.exportProfile.bind(baseDeps.userProfile),
             ...(typeof baseDeps.userProfile.listEntries === "function"
               ? { listEntries: baseDeps.userProfile.listEntries.bind(baseDeps.userProfile) }
               : {}),
-            ...(typeof baseDeps.userProfile.getActiveEntries === "function"
-              ? {
-                  getActiveEntries: baseDeps.userProfile.getActiveEntries.bind(
-                    baseDeps.userProfile,
-                  ),
-                }
-              : {}),
           }
         : baseDeps.userProfile;
+    const capturedProfileHints: Array<{
+      entry_id: string;
+      category: string;
+      label?: string;
+      value: string;
+    }> = [];
+    const seenHintIds = new Set<string>();
     const deps: OrchestratorDeps = {
       ...baseDeps,
       ...(effectiveLlm ? { llm: effectiveLlm } : {}),
-      ...(effectiveUserProfile ? { userProfile: effectiveUserProfile } : {}),
+      userProfile: effectiveUserProfile,
+      ...(owner
+        ? {
+            onProfileHints: (drafts: UserProfileEntry[]) => {
+              for (const draft of drafts) {
+                if (capturedProfileHints.length >= 3) break;
+                if (!draft || draft.status !== "draft" || seenHintIds.has(draft.entry_id)) continue;
+                seenHintIds.add(draft.entry_id);
+                capturedProfileHints.push({
+                  entry_id: draft.entry_id,
+                  category: draft.category,
+                  ...(draft.label ? { label: draft.label } : {}),
+                  value: draft.value,
+                });
+              }
+            },
+          }
+        : {}),
       annotations: {
         listActiveForDocs(reqCtx, docIds, hashByDocId) {
           const scopes = reqCtx.viewer.role === "guest" ? [...PUBLIC_GUEST_SCOPES] : reqCtx.viewer.visible_scopes;
@@ -2193,6 +2248,7 @@ export async function createSavaletServer(
         answer,
         approvals,
         ...(sessionContext ? { session_context: sessionContext } : {}),
+        ...(owner && capturedProfileHints.length > 0 ? { profile_hints: capturedProfileHints } : {}),
       });
       return;
     }
@@ -2211,6 +2267,7 @@ export async function createSavaletServer(
       answer,
       approvals,
       ...(sessionContext ? { session_context: sessionContext } : {}),
+      ...(owner && capturedProfileHints.length > 0 ? { profile_hints: capturedProfileHints } : {}),
     });
     res.end();
   }
@@ -3776,11 +3833,36 @@ export async function createSavaletServer(
           sendFailure(res, body.status, body.error ?? "INVALID_BODY");
           return;
         }
-        const scope = typeof body.value.scope === "string" ? body.value.scope.trim() : "";
+        const rawScope =
+          typeof body.value.scope === "string" && body.value.scope.trim().length > 0
+            ? body.value.scope.trim()
+            : "global";
+        const normalizedScope = normalizeProfileScopeInput(rawScope);
         const category =
           typeof body.value.category === "string" ? body.value.category.trim() : "";
-        const key = typeof body.value.key === "string" ? body.value.key.trim() : "";
-        const value = typeof body.value.value === "string" ? body.value.value.trim() : "";
+        const rawKey = typeof body.value.key === "string" ? body.value.key.trim() : "";
+        const rawLabel = typeof body.value.label === "string" ? body.value.label.trim() : "";
+        const metaParsed = parseProfileMetaField(body.value.meta);
+        if (!metaParsed.ok) {
+          sendFailure(res, 400, "INVALID_ARGUMENTS");
+          return;
+        }
+        const meta = metaParsed.value ?? undefined;
+        let value = typeof body.value.value === "string" ? body.value.value.trim() : "";
+        if (
+          value.length === 0 &&
+          category === "terminology" &&
+          meta?.alias_from &&
+          meta?.alias_to
+        ) {
+          value = `${meta.alias_from} 指代 ${meta.alias_to}`;
+        }
+        const label =
+          rawLabel.length > 0
+            ? rawLabel
+            : category === "terminology" && meta?.alias_from && meta?.alias_to
+              ? `${meta.alias_from} → ${meta.alias_to}`
+              : undefined;
         if (
           body.value.status !== undefined &&
           body.value.status !== "draft" &&
@@ -3789,19 +3871,24 @@ export async function createSavaletServer(
           sendFailure(res, 400, "INVALID_ARGUMENTS");
           return;
         }
+        if (body.value.pinned !== undefined && typeof body.value.pinned !== "boolean") {
+          sendFailure(res, 400, "INVALID_ARGUMENTS");
+          return;
+        }
         const requestedStatus = body.value.status === "draft" ? "draft" : "active";
         const allowedScopes = ownerVisibleScopes(config);
         const isAllowedOwnerProfileScope =
-          scope === "global" ||
-          DOMAIN_SCOPE_RE.test(scope) ||
-          (allowedScopes.includes(scope) &&
-            scope !== "blog-public" &&
-            !scope.startsWith("blog-public:"));
-        if (scope.length === 0 || !isAllowedOwnerProfileScope) {
+          normalizedScope !== null &&
+          (normalizedScope === "global" ||
+            DOMAIN_SCOPE_RE.test(normalizedScope) ||
+            (allowedScopes.includes(normalizedScope) &&
+              normalizedScope !== "blog-public" &&
+              !normalizedScope.startsWith("blog-public:")));
+        if (!normalizedScope || !isAllowedOwnerProfileScope) {
           sendFailure(res, 403, "SCOPE_FORBIDDEN");
           return;
         }
-        if (!PROFILE_CATEGORIES.has(category) || key.length === 0 || value.length === 0) {
+        if (!PROFILE_CATEGORIES.has(category) || value.length === 0) {
           sendFailure(res, 400, "INVALID_ARGUMENTS");
           return;
         }
@@ -3809,20 +3896,24 @@ export async function createSavaletServer(
         activeAudit.record(
           ctx,
           "profile.user.write",
-          { scope, category, key },
+          { scope: normalizedScope, category, ...(rawKey ? { key: rawKey } : {}) },
           decisionOf(true, "ALLOWED"),
         );
         try {
           const entry = await service.upsertEntry(ctx, {
             user_id: ctx.viewer.user_id,
-            scope,
+            scope: normalizedScope,
             category: category as UserProfileCategory,
-            key,
+            ...(rawKey.length > 0 ? { key: rawKey } : {}),
+            ...(label ? { label } : {}),
             value,
             origin: requestedStatus === "draft" ? "inferred" : "explicit",
+            ...(typeof body.value.pinned === "boolean" ? { pinned: body.value.pinned } : {}),
+            ...(meta ? { meta } : {}),
             source_session_id: "manual_webui",
             excerpt: value,
           });
+          invalidateSessionProfileCache(OWNER_USER_ID);
           sendJson(res, 200, { entry });
         } catch {
           sendFailure(res, 400, "PROFILE_WRITE_FAILED");
@@ -3832,7 +3923,8 @@ export async function createSavaletServer(
 
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET, POST");
       const status = url.searchParams.get("status");
-      const scope = url.searchParams.get("scope");
+      const rawScopeParam = url.searchParams.get("scope");
+      const scope = rawScopeParam ? (normalizeProfileScopeInput(rawScopeParam) ?? rawScopeParam) : null;
       if (
         status !== null &&
         status !== "draft" &&
@@ -3864,8 +3956,27 @@ export async function createSavaletServer(
           ...(status ? { status } : {}),
           ...(scope ? { scope } : {}),
         });
+        const allEntries =
+          status || scope ? await service.listEntries(ctx) : entries;
+        let activeCount = 0;
+        let draftCount = 0;
+        let rejectedCount = 0;
+        for (const item of allEntries) {
+          if (item.status === "active") activeCount += 1;
+          else if (item.status === "draft") draftCount += 1;
+          else if (item.status === "rejected") rejectedCount += 1;
+        }
+        const budgetSnap = formatPromptProfileSnapshot(allEntries, { max_chars: 1600 });
         sendJson(res, 200, {
           entries,
+          active_count: activeCount,
+          draft_count: draftCount,
+          rejected_count: rejectedCount,
+          prompt_budget: {
+            used_chars: budgetSnap.used_chars,
+            budget_chars: budgetSnap.budget_chars,
+            injected_count: budgetSnap.injected_count,
+          },
           auto_synced_at: lastAutoProfileSyncAt > 0 ? new Date(lastAutoProfileSyncAt).toISOString() : null,
         });
       } catch {
@@ -3888,7 +3999,7 @@ export async function createSavaletServer(
         return;
       }
       const entryId = body.value.entry_id;
-      if (typeof entryId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(entryId)) {
+      if (typeof entryId !== "string" || !PROFILE_ENTRY_ID_RE.test(entryId)) {
         sendFailure(res, 400, "INVALID_ARGUMENTS");
         return;
       }
@@ -3905,9 +4016,54 @@ export async function createSavaletServer(
           entryId,
           review[1] === "confirm" ? "active" : "rejected",
         );
+        invalidateSessionProfileCache(OWNER_USER_ID);
         sendJson(res, 200, { entry });
       } catch {
         sendFailure(res, 400, "PROFILE_REVIEW_FAILED");
+      }
+      return;
+    }
+
+    if (path === "/api/admin/profile/restore") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      const service = services.profile_user;
+      if (!service || typeof service.restoreEntry !== "function") {
+        sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
+        return;
+      }
+      const body = await readJsonBody(req, CHAT_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        return;
+      }
+      const entryId = body.value.entry_id;
+      if (typeof entryId !== "string" || !PROFILE_ENTRY_ID_RE.test(entryId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const rawTarget = body.value.target_status;
+      if (rawTarget !== undefined && rawTarget !== "active" && rawTarget !== "draft") {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+      const targetStatus: "active" | "draft" = rawTarget === "active" ? "active" : "draft";
+      const ctx = ownerContext({}, "");
+      activeAudit.record(
+        ctx,
+        "profile.user.write",
+        { entry_id: entryId, action: "restore", target_status: targetStatus },
+        decisionOf(true, "ALLOWED"),
+      );
+      try {
+        const entry = await service.restoreEntry(ctx, entryId, targetStatus);
+        invalidateSessionProfileCache(OWNER_USER_ID);
+        sendJson(res, 200, { entry });
+      } catch (error) {
+        if (error instanceof UserProfileError && error.code === "ENTRY_NOT_FOUND") {
+          sendFailure(res, 404, "ENTRY_NOT_FOUND");
+          return;
+        }
+        sendFailure(res, 400, "PROFILE_RESTORE_FAILED");
       }
       return;
     }
@@ -3936,7 +4092,7 @@ export async function createSavaletServer(
         return;
       }
       const entryIds = rawIds.filter(
-        (id): id is string => typeof id === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(id),
+        (id): id is string => typeof id === "string" && PROFILE_ENTRY_ID_RE.test(id),
       );
       if (entryIds.length === 0) {
         sendFailure(res, 400, "INVALID_ARGUMENTS");
@@ -3963,6 +4119,7 @@ export async function createSavaletServer(
             }
           }
         }
+        invalidateSessionProfileCache(OWNER_USER_ID);
         const entries = await service.listEntries(ctx);
         sendJson(res, 200, { updated, entries });
       } catch {
@@ -3982,7 +4139,8 @@ export async function createSavaletServer(
       const requested = (url.searchParams.get("scope") ?? "")
         .split(",")
         .map((scope) => scope.trim())
-        .filter((scope) => scope.length > 0);
+        .filter((scope) => scope.length > 0)
+        .map((scope) => normalizeProfileScopeInput(scope) ?? scope);
       const scopeFilter = requested.length > 0 ? requested : allowed;
       if (
         scopeFilter.some(
@@ -4046,28 +4204,152 @@ export async function createSavaletServer(
       return;
     }
 
-    const profileDeleteMatch = /^\/api\/admin\/profile\/([^/]+)$/.exec(path);
-    if (profileDeleteMatch && profileDeleteMatch[1] && req.method === "DELETE") {
+    const profileEntryMatch = /^\/api\/admin\/profile\/([^/]+)$/.exec(path);
+    if (profileEntryMatch && profileEntryMatch[1] && (req.method === "PATCH" || req.method === "DELETE")) {
       const service = services.profile_user;
-      if (!service || typeof service.deleteEntry !== "function") {
-        sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
-        return;
-      }
       let entryId: string;
       try {
-        entryId = decodeURIComponent(profileDeleteMatch[1]);
+        entryId = decodeURIComponent(profileEntryMatch[1]);
       } catch {
         sendFailure(res, 400, "INVALID_ARGUMENTS");
         return;
       }
+      if (!PROFILE_ENTRY_ID_RE.test(entryId)) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
+      }
+
+      if (req.method === "PATCH") {
+        if (!service || typeof service.updateEntry !== "function") {
+          sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
+          return;
+        }
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) {
+          sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+          return;
+        }
+        const allowedScopes = ownerVisibleScopes(config);
+        const patch: {
+          scope?: string;
+          category?: UserProfileCategory;
+          label?: string | null;
+          value?: string;
+          pinned?: boolean;
+          meta?: UserProfileEntryMeta | null;
+          promote_to_explicit?: boolean;
+        } = {};
+        if (body.value.scope !== undefined) {
+          if (typeof body.value.scope !== "string") {
+            sendFailure(res, 400, "INVALID_ARGUMENTS");
+            return;
+          }
+          const normalized = normalizeProfileScopeInput(body.value.scope);
+          const allowed =
+            normalized !== null &&
+            (normalized === "global" ||
+              DOMAIN_SCOPE_RE.test(normalized) ||
+              (allowedScopes.includes(normalized) &&
+                normalized !== "blog-public" &&
+                !normalized.startsWith("blog-public:")));
+          if (!normalized || !allowed) {
+            sendFailure(res, 403, "SCOPE_FORBIDDEN");
+            return;
+          }
+          patch.scope = normalized;
+        }
+        if (body.value.category !== undefined) {
+          if (typeof body.value.category !== "string" || !PROFILE_CATEGORIES.has(body.value.category)) {
+            sendFailure(res, 400, "INVALID_ARGUMENTS");
+            return;
+          }
+          patch.category = body.value.category as UserProfileCategory;
+        }
+        if (body.value.label !== undefined) {
+          if (body.value.label !== null && typeof body.value.label !== "string") {
+            sendFailure(res, 400, "INVALID_ARGUMENTS");
+            return;
+          }
+          patch.label = body.value.label;
+        }
+        if (body.value.value !== undefined) {
+          if (typeof body.value.value !== "string" || body.value.value.trim().length === 0) {
+            sendFailure(res, 400, "INVALID_ARGUMENTS");
+            return;
+          }
+          patch.value = body.value.value.trim();
+        }
+        if (body.value.pinned !== undefined) {
+          if (typeof body.value.pinned !== "boolean") {
+            sendFailure(res, 400, "INVALID_ARGUMENTS");
+            return;
+          }
+          patch.pinned = body.value.pinned;
+        }
+        if (body.value.meta !== undefined) {
+          const parsedMeta = parseProfileMetaField(body.value.meta);
+          if (!parsedMeta.ok) {
+            sendFailure(res, 400, "INVALID_ARGUMENTS");
+            return;
+          }
+          patch.meta = parsedMeta.value ?? null;
+        }
+        if (body.value.promote_to_explicit !== undefined) {
+          if (typeof body.value.promote_to_explicit !== "boolean") {
+            sendFailure(res, 400, "INVALID_ARGUMENTS");
+            return;
+          }
+          patch.promote_to_explicit = body.value.promote_to_explicit;
+        }
+        const ctx = ownerContext({}, "");
+        activeAudit.record(
+          ctx,
+          "profile.user.write",
+          { entry_id: entryId, action: "update", ...(patch.scope ? { scope: patch.scope } : {}) },
+          decisionOf(true, "ALLOWED"),
+        );
+        try {
+          const entry = await service.updateEntry(ctx, entryId, patch);
+          invalidateSessionProfileCache(OWNER_USER_ID);
+          sendJson(res, 200, { entry });
+        } catch (error) {
+          if (error instanceof UserProfileError && error.code === "ENTRY_NOT_FOUND") {
+            sendFailure(res, 404, "ENTRY_NOT_FOUND");
+            return;
+          }
+          if (error instanceof UserProfileError && error.code === "SCOPE_FORBIDDEN") {
+            sendFailure(res, 403, "SCOPE_FORBIDDEN");
+            return;
+          }
+          sendFailure(res, 400, "PROFILE_UPDATE_FAILED");
+        }
+        return;
+      }
+
+      if (!service || typeof service.deleteEntry !== "function") {
+        sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
+        return;
+      }
+      const purgeParam = url.searchParams.get("purge_tombstone");
+      const suppressParam = url.searchParams.get("suppress");
+      const deleteOpts: { suppress?: boolean; purge_tombstone?: boolean } = {};
+      if (purgeParam === "1" || purgeParam === "true") {
+        deleteOpts.purge_tombstone = true;
+      }
+      if (suppressParam === "0" || suppressParam === "false") {
+        deleteOpts.suppress = false;
+      } else if (suppressParam === "1" || suppressParam === "true") {
+        deleteOpts.suppress = true;
+      }
       const ctx = ownerContext({}, "");
       activeAudit.record(ctx, "profile.user.write", { entry_id: entryId, action: "delete" }, decisionOf(true, "ALLOWED"));
       try {
-        const deleted = await service.deleteEntry(ctx, entryId);
+        const deleted = await service.deleteEntry(ctx, entryId, deleteOpts);
         if (!deleted) {
           sendFailure(res, 404, "ENTRY_NOT_FOUND");
           return;
         }
+        invalidateSessionProfileCache(OWNER_USER_ID);
         sendJson(res, 200, { deleted: true, entry_id: entryId });
       } catch {
         sendFailure(res, 400, "PROFILE_DELETE_FAILED");

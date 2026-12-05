@@ -1,10 +1,11 @@
-import type {
-  Evidence,
-  RequestContext,
-  RouteDecision,
-  ToolCall,
-  ToolResult,
-  UserProfileCategory,
+import {
+  USER_PROFILE_CATEGORIES,
+  type Evidence,
+  type RequestContext,
+  type RouteDecision,
+  type ToolCall,
+  type ToolResult,
+  type UserProfileCategory,
 } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
@@ -16,7 +17,7 @@ import {
 import {
   buildExplicitPreferenceInput,
   isExplicitRememberMessage,
-  loadUserProfilePrefix,
+  loadOwnerProfileContext,
   saveExplicitUserPreference,
 } from "../profile-context.ts";
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
@@ -44,13 +45,7 @@ import {
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
 
 const USER_PROFILE_REMEMBER_TOOL = "user_profile.remember";
-const VALID_CATEGORIES: ReadonlySet<string> = new Set([
-  "communication",
-  "coding_style",
-  "interest",
-  "workflow",
-  "constraint",
-]);
+const VALID_CATEGORIES: ReadonlySet<string> = new Set<string>(USER_PROFILE_CATEGORIES);
 
 function collectToolEvidence(
   result: ToolResult,
@@ -152,14 +147,25 @@ function buildAgentToolRuntime(
     name: USER_PROFILE_REMEMBER_TOOL,
     action: "profile.user.write",
     description:
-      "将主人明确陈述的长期偏好写入局部用户画像并立即生效（origin=explicit, status=active）。",
+      "将主人明确陈述的长期偏好、术语/简称映射或默认专业语境写入局部用户画像并立即生效（origin=explicit, status=active）。支持 global、domain:<slug> 与可见工作区作用域。",
     parameters: {
       type: "object",
       properties: {
         scope: { type: "string" },
-        category: { type: "string" },
+        category: { type: "string", enum: [...USER_PROFILE_CATEGORIES] },
         key: { type: "string" },
+        label: { type: "string" },
         value: { type: "string" },
+        pinned: { type: "boolean" },
+        meta: {
+          type: "object",
+          properties: {
+            alias_from: { type: "string" },
+            alias_to: { type: "string" },
+            dimension: { type: "string" },
+          },
+          additionalProperties: false,
+        },
       },
       required: ["value"],
       additionalProperties: false,
@@ -167,6 +173,10 @@ function buildAgentToolRuntime(
     resolveTarget: (args) => {
       const prepared = buildExplicitPreferenceInput(ctx, {
         ...(typeof args.scope === "string" ? { scope: args.scope } : {}),
+        ...(typeof args.category === "string" && VALID_CATEGORIES.has(args.category)
+          ? { category: args.category as UserProfileCategory }
+          : {}),
+        ...(typeof args.value === "string" ? { value: args.value } : {}),
       });
       return prepared ? { scope: prepared.scope } : { scope: "owner-private" };
     },
@@ -175,11 +185,21 @@ function buildAgentToolRuntime(
         typeof args.category === "string" && VALID_CATEGORIES.has(args.category)
           ? (args.category as UserProfileCategory)
           : undefined;
+      const meta = isRecord(args.meta)
+        ? {
+            ...(typeof args.meta.alias_from === "string" ? { alias_from: args.meta.alias_from } : {}),
+            ...(typeof args.meta.alias_to === "string" ? { alias_to: args.meta.alias_to } : {}),
+            ...(typeof args.meta.dimension === "string" ? { dimension: args.meta.dimension } : {}),
+          }
+        : undefined;
       const saved = await saveExplicitUserPreference(callCtx, deps, {
         ...(typeof args.scope === "string" ? { scope: args.scope } : {}),
         ...(category ? { category } : {}),
         ...(typeof args.key === "string" ? { key: args.key } : {}),
+        ...(typeof args.label === "string" ? { label: args.label } : {}),
         ...(typeof args.value === "string" ? { value: args.value } : {}),
+        ...(typeof args.pinned === "boolean" ? { pinned: args.pinned } : {}),
+        ...(meta && Object.keys(meta).length > 0 ? { meta } : {}),
       });
       if (!saved.ok) {
         return {
@@ -263,7 +283,7 @@ export async function handleAgentLoop(
     };
   }
 
-  const profilePrefix = await loadUserProfilePrefix(ctx, deps, warnings);
+  const ownerProfile = await loadOwnerProfileContext(ctx, deps, warnings);
   let explicitSaved = false;
   const runtime = buildAgentToolRuntime(ctx, deps, () => {
     explicitSaved = true;
@@ -294,13 +314,14 @@ export async function handleAgentLoop(
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
-        ...profilePrefix,
+        ...ownerProfile.core_prefix,
         "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。拿到足够信息后直接用自然、清晰的语言给出最终回答，不必重复罗列中间工具过程。",
         MARKDOWN_ANSWER_INSTRUCTION,
         ...checkpointPrefix,
       ],
       ...(history.length > 0 ? { history } : {}),
       dynamic_suffix: [
+        ...ownerProfile.domain_suffix,
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
         observations.length > 0

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RequestContext } from "@savalet/contracts";
+import type { RequestContext, UserProfileEntry } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import {
   createUserProfileService,
+  formatPromptProfileSnapshot,
+  USER_PROFILE_CATEGORIES,
   UserProfileError,
   type UserProfileService,
 } from "./index.ts";
@@ -784,4 +786,599 @@ test("follow-up style adjustments after CP-SAT classify into math_modeling domai
     assert.match(ossExport.markdown_snippet, /TypeScript/);
     assert.doesNotMatch(ossExport.markdown_snippet, /像朋友一样交流/);
   });
+});
+
+// ==================== Wave 2A: 渐进学习、永久忽略与 Hermes 画像引擎测试 ====================
+
+test("v1 store migrates seamlessly to v2 and auto-seeds tombstones for rejected entries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-user-profile-v1-"));
+  const storagePath = join(dir, "user-profile.json");
+  try {
+    const legacyV1 = {
+      schema_version: "savalet.user_profile_store.v1",
+      user_id: "local_owner",
+      entries: [
+        {
+          entry_id: "up_legacy_active",
+          user_id: "local_owner",
+          scope: "global",
+          category: "communication",
+          key: "response_structure",
+          value: "先给核心结论再展开步骤。",
+          status: "active",
+          origin: "explicit",
+          confidence: 1,
+          evidence: { source_session_id: "ses_old", excerpt: "先给结论" },
+          created_at: "2026-10-01T00:00:00Z",
+          updated_at: "2026-10-01T00:00:00Z",
+          visibility: "owner-private",
+        },
+        {
+          entry_id: "up_legacy_rejected",
+          user_id: "local_owner",
+          scope: "global",
+          category: "interest",
+          key: "primary_domains",
+          value: "核心关注：前端交互与视觉设计。",
+          status: "rejected",
+          origin: "inferred",
+          confidence: 0.75,
+          evidence: { source_session_id: "knowledge_synthesis", excerpt: "旧扫描" },
+          created_at: "2026-10-01T00:00:00Z",
+          updated_at: "2026-10-01T00:00:00Z",
+          visibility: "owner-private",
+        },
+      ],
+    };
+    await writeFile(storagePath, JSON.stringify(legacyV1, null, 2), "utf8");
+
+    const service = createUserProfileService({ storage_path: storagePath });
+    const all = await service.listEntries(ownerCtx());
+    assert.equal(all.length, 2);
+    assert.equal(all[0]?.observation_count, 1);
+    assert.ok(all[0]?.fingerprint?.startsWith("fp_"));
+
+    const tombs = await service.listTombstones!(ownerCtx());
+    assert.equal(tombs.length, 1);
+    assert.equal(tombs[0]?.key, "primary_domains");
+
+    // 再次扫描知识库绝不能把已 rejected 的 primary_domains 复活为 draft
+    const resynth = await service.synthesizeFromKnowledge!(
+      ownerCtx(),
+      [
+        {
+          workspace_id: "ws_savalet",
+          workspace_name: "前端设计笔记",
+          visibility: "ws:savalet",
+          file_count: 5,
+          sample_files: [{ rel_path: "ui/layout.css", mime: "text/css" }],
+          excerpts: [{ rel_path: "ui/layout.css", text: "React Tailwind layout design system" }],
+        },
+      ],
+      { mode: "programmatic" },
+    );
+    assert.ok(!resynth.some((e) => e.key === "primary_domains"), "v1 迁移的 rejected 条目绝不可复活");
+    const afterRejected = await service.listEntries(ownerCtx(), { status: "rejected" });
+    assert.ok(afterRejected.some((e) => e.entry_id === "up_legacy_rejected"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejected draft NEVER resurrects across synthesis, live extraction, or sibling keys", async () => {
+  const llm = new MockLlmGateway({
+    replies: [
+      {
+        text: JSON.stringify({
+          entries: [
+            {
+              category: "communication",
+              key: "concise_style_alt",
+              value: "回答优先采用「先给核心结论，再展开依据或步骤」的结构，避免冗长铺垫。",
+              confidence: 0.8,
+              excerpt: "先给结论",
+            },
+          ],
+        }),
+      },
+    ],
+  });
+
+  await withService(
+    async (service) => {
+      const ctx = ownerCtx();
+      // 1) 通过实时提取产生一条草稿并驳回
+      const initial = await service.extractImplicitDrafts(ctx, "以后回答先给结论。");
+      assert.equal(initial.length, 1);
+      const rejected = await service.reviewDraft(ctx, initial[0]!.entry_id, "rejected");
+      assert.equal(rejected.status, "rejected");
+      assert.ok(typeof rejected.rejected_at === "string" && rejected.rejected_at.length > 0);
+
+      // 2) 再次触发实时提取 -> 必须返回空数组，绝不复活
+      const retryLive = await service.extractImplicitDrafts(ctx, "以后回答先给结论。");
+      assert.deepEqual(retryLive, []);
+
+      // 3) 跨不同 key 的语义近义提案（例如 batch synthesis 或 LLM 换了个 key）也必须被墓碑拦截
+      const siblingAttempt = await service.upsertEntry(ctx, {
+        user_id: "local_owner",
+        scope: "global",
+        category: "communication",
+        key: "communication_style",
+        value: rejected.value,
+        origin: "inferred",
+        source_session_id: "conversation_synthesis",
+        excerpt: "先给结论",
+        confidence: 0.85,
+      });
+      assert.equal(siblingAttempt.status, "rejected");
+
+      // 4) 触发知识库+对话程序化归纳 -> 依然绝不复活
+      const resynth = await service.synthesizeFromKnowledge!(
+        ctx,
+        [],
+        {
+          mode: "programmatic",
+          conversations: [
+            {
+              session_id: "ses_r1",
+              title: "测试",
+              turns: [{ role: "user", text: "以后回答先给结论。" }],
+            },
+          ],
+        },
+      );
+      assert.ok(!resynth.some((e) => e.key === rejected.key || e.value === rejected.value));
+
+      // 5) hybrid LLM 归纳提示词中必须包含已忽略条目避重约束
+      await service.synthesizeFromKnowledge!(
+        ctx,
+        [
+          {
+            workspace_id: "ws_savalet",
+            workspace_name: "研究资料",
+            visibility: "ws:savalet",
+            file_count: 3,
+            sample_files: [{ rel_path: "a.md", mime: "text/markdown" }],
+            excerpts: [],
+          },
+        ],
+        { mode: "hybrid" },
+      );
+      const synthCall = llm.calls[llm.calls.length - 1];
+      assert.ok(synthCall, "hybrid 模式应调用一次 LLM");
+      assert.match(synthCall.envelope.stable_prefix.join("\n"), /永久忽略/);
+    },
+    { llm },
+  );
+});
+
+test("deleteEntry records tombstone for inferred drafts, allows purge, and restoreEntry clears tombstone", async () => {
+  await withService(async (service) => {
+    const ctx = ownerCtx();
+    const draft = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "communication",
+      key: "response_conciseness",
+      value: "偏好简洁直白、高信息密度的表达，减少客套话和重复铺垫。",
+      origin: "inferred",
+      source_session_id: "ses_1",
+      excerpt: "别啰嗦",
+      confidence: 0.78,
+    });
+
+    // 删除隐式草稿默认写入永久忽略墓碑
+    assert.equal(await service.deleteEntry!(ctx, draft.entry_id), true);
+    const reattempted = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "communication",
+      key: "response_conciseness",
+      value: "偏好简洁直白、高信息密度的表达，减少客套话和重复铺垫。",
+      origin: "inferred",
+      source_session_id: "ses_2",
+      excerpt: "简洁一点",
+      confidence: 0.8,
+    });
+    assert.equal(reattempted.status, "rejected");
+    assert.equal((await service.listEntries(ctx)).length, 0);
+
+    // 手动显式添加可以清除墓碑并立即生效
+    const manual = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "communication",
+      key: "response_conciseness",
+      value: "极简直给，先给结论。",
+      origin: "explicit",
+      source_session_id: "manual_webui",
+      excerpt: "手动添加",
+    });
+    assert.equal(manual.status, "active");
+    assert.equal((await service.listTombstones!(ctx)).length, 0);
+
+    // 驳回另一条草稿后通过 restoreEntry 恢复并清除墓碑
+    const draft2 = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "workflow",
+      key: "collaboration_pattern",
+      value: "偏好分步骤拆解任务。",
+      origin: "inferred",
+      source_session_id: "ses_3",
+      excerpt: "分步骤来",
+    });
+    await service.reviewDraft(ctx, draft2.entry_id, "rejected");
+    assert.equal((await service.listTombstones!(ctx)).length, 1);
+
+    const restored = await service.restoreEntry!(ctx, draft2.entry_id, "active");
+    assert.equal(restored.status, "active");
+    assert.equal(restored.rejected_at, undefined);
+    assert.equal((await service.listTombstones!(ctx)).length, 0);
+
+    // 删除 rejected 记录时传 purge_tombstone: true 清除墓碑
+    const draft3 = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "interest",
+      key: "custom_topic",
+      value: "关注分布式共识算法。",
+      origin: "inferred",
+      source_session_id: "ses_4",
+      excerpt: "分布式共识",
+    });
+    await service.reviewDraft(ctx, draft3.entry_id, "rejected");
+    assert.equal((await service.listTombstones!(ctx)).length, 1);
+    await service.deleteEntry!(ctx, draft3.entry_id, { purge_tombstone: true });
+    assert.equal((await service.listTombstones!(ctx)).length, 0);
+  });
+});
+
+test("manual explicit and pinned preferences take strict precedence over inferred workspace entries in export", async () => {
+  await withService(async (service) => {
+    const ctx = ownerCtx();
+    await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "coding_style",
+      key: "code_example_style",
+      label: "全局代码风格",
+      value: "手动指定：所有示例默认 TypeScript 严格模式。",
+      origin: "explicit",
+      pinned: true,
+      source_session_id: "manual_webui",
+      excerpt: "手动设定",
+    });
+    const wsDraft = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "ws:savalet",
+      category: "coding_style",
+      key: "code_example_style",
+      value: "系统归纳：该目录包含较多 Shell 脚本。",
+      origin: "inferred",
+      source_session_id: "ses_ws",
+      excerpt: "shell 脚本",
+    });
+    await service.reviewDraft(ctx, wsDraft.entry_id, "active");
+
+    const exported = await service.exportProfile(ctx, {
+      scope_filter: ["global", "ws:savalet"],
+    });
+    const chosen = exported.entries.find((e) => e.key === "code_example_style");
+    assert.equal(chosen?.origin, "explicit");
+    assert.equal(chosen?.pinned, true);
+    assert.match(chosen?.value ?? "", /TypeScript 严格模式/);
+  });
+});
+
+test("optional key auto-generation and updateEntry edit in place & promote to explicit", async () => {
+  await withService(async (service) => {
+    const ctx = ownerCtx();
+    assert.ok(USER_PROFILE_CATEGORIES.includes("terminology"));
+    assert.ok(USER_PROFILE_CATEGORIES.includes("domain_context"));
+
+    const term = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "terminology",
+      label: "DSH → DeepSeekHarness",
+      value: "DSH 指代 DeepSeekHarness",
+      origin: "explicit",
+      meta: { alias_from: "DSH", alias_to: "DeepSeekHarness" },
+      source_session_id: "manual_webui",
+      excerpt: "DSH = DeepSeekHarness",
+    });
+    assert.equal(term.key, "term_dsh");
+    assert.equal(term.status, "active");
+
+    const draft = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "communication",
+      value: "偏好先给结论再展开。",
+      origin: "inferred",
+      source_session_id: "ses_edit",
+      excerpt: "先给结论",
+      confidence: 0.72,
+    });
+    assert.ok(draft.key.startsWith("communication_"));
+
+    const edited = await service.updateEntry!(ctx, draft.entry_id, {
+      category: "domain_context",
+      scope: "domain:ai_agent",
+      label: "AI 工程默认深度",
+      value: "讨论 Agent 架构时直接分析状态机与上下文边界。",
+      pinned: true,
+      promote_to_explicit: true,
+    });
+    assert.equal(edited.entry_id, draft.entry_id);
+    assert.equal(edited.category, "domain_context");
+    assert.equal(edited.scope, "domain:ai_agent");
+    assert.equal(edited.label, "AI 工程默认深度");
+    assert.equal(edited.origin, "explicit");
+    assert.equal(edited.status, "active");
+    assert.equal(edited.confidence, 1);
+    assert.equal(edited.pinned, true);
+    assert.equal((await service.listEntries(ctx)).length, 2);
+  });
+});
+
+test("terminology aliases and domain_context priors are extracted live and in batch synthesis", async () => {
+  await withService(async (service) => {
+    const ctx = ownerCtx();
+    const live = await service.extractImplicitDrafts(
+      ctx,
+      "我喜欢把 DeepSeekHarness 叫做 DSH。我说的名词多数指向计算机或电子信息领域。",
+    );
+    const term = live.find((e) => e.category === "terminology");
+    const dom = live.find((e) => e.category === "domain_context");
+    assert.ok(term, "应自动提取 DSH 简称映射");
+    assert.equal(term.scope, "global");
+    assert.equal(term.meta?.alias_from, "DSH");
+    assert.equal(term.meta?.alias_to, "DeepSeekHarness");
+    assert.equal(term.label, "DSH → DeepSeekHarness");
+
+    assert.ok(dom, "应自动提取默认专业语境");
+    assert.equal(dom.scope, "global");
+    assert.match(dom.value, /计算机或电子信息/);
+
+    // 批量历史对话同样可捕获别名与语境，并与实时提取共享规范键名
+    const synth = await service.synthesizeFromKnowledge!(
+      ctx,
+      [],
+      {
+        mode: "programmatic",
+        conversations: [
+          {
+            session_id: "ses_alias_1",
+            title: "术语约定",
+            turns: [{ role: "user", text: "以后 SV 指 Savalet，方便沟通。" }],
+          },
+        ],
+      },
+    );
+    const svTerm = synth.find((e) => e.category === "terminology" && e.meta?.alias_from === "SV");
+    assert.ok(svTerm, "批量归纳也应提取 SV → Savalet");
+    assert.equal(svTerm.meta?.alias_to, "Savalet");
+  });
+});
+
+test("confidence compounds across multiple sessions and observations", async () => {
+  await withService(async (service) => {
+    const baseCtx = ownerCtx();
+    const d1 = await service.upsertEntry(
+      { ...baseCtx, session_id: "ses_a" },
+      {
+        user_id: "local_owner",
+        scope: "global",
+        category: "communication",
+        key: "response_conciseness",
+        value: "表达简洁直白，减少铺垫。",
+        origin: "inferred",
+        source_session_id: "ses_a",
+        excerpt: "简洁一点",
+        confidence: 0.65,
+      },
+    );
+    const d2 = await service.upsertEntry(
+      { ...baseCtx, session_id: "ses_b" },
+      {
+        user_id: "local_owner",
+        scope: "global",
+        category: "communication",
+        key: "response_conciseness",
+        value: "表达简洁直白，减少铺垫。",
+        origin: "inferred",
+        source_session_id: "ses_b",
+        excerpt: "别太啰嗦",
+        confidence: 0.65,
+      },
+    );
+    const d3 = await service.upsertEntry(
+      { ...baseCtx, session_id: "ses_c" },
+      {
+        user_id: "local_owner",
+        scope: "global",
+        category: "communication",
+        key: "response_conciseness",
+        value: "表达简洁直白，减少铺垫。",
+        origin: "inferred",
+        source_session_id: "ses_c",
+        excerpt: "精简点",
+        confidence: 0.65,
+      },
+    );
+    assert.equal(d3.observation_count, 3);
+    assert.equal(d3.session_ids?.length, 3);
+    assert.ok(d2.confidence > d1.confidence);
+    assert.ok(d3.confidence > d2.confidence);
+    assert.ok(d3.confidence <= 0.96);
+  });
+});
+
+test("contradictory inferred preference creates supersedes_entry_id draft and approval atomically replaces old active entry", async () => {
+  await withService(async (service) => {
+    const ctx = ownerCtx();
+    const active = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "communication",
+      key: "explanation_style",
+      value: "解释算法时先讲核心直觉，不要上来就列公式。",
+      origin: "explicit",
+      meta: { dimension: "intuition_before_formula" },
+      source_session_id: "manual_webui",
+      excerpt: "先讲思路别列公式",
+    });
+    assert.equal(active.status, "active");
+
+    // 对立维度隐式信号不得覆盖现有 active，而是产出带 supersedes_entry_id 的演进草稿
+    const evolveDraft = await service.upsertEntry(ctx, {
+      user_id: "local_owner",
+      scope: "global",
+      category: "communication",
+      key: "explanation_style",
+      value: "讨论算法时偏好严格数学推导、完整公式与定理证明。",
+      origin: "inferred",
+      meta: { dimension: "rigorous_math" },
+      source_session_id: "ses_math_new",
+      excerpt: "给出完整公式推导和数学证明",
+      confidence: 0.78,
+    });
+    assert.equal(evolveDraft.status, "draft");
+    assert.equal(evolveDraft.supersedes_entry_id, active.entry_id);
+    assert.notEqual(evolveDraft.entry_id, active.entry_id);
+
+    // 确认演进草稿后，原子移除旧条目并生效新条目
+    const approved = await service.reviewDraft(ctx, evolveDraft.entry_id, "active");
+    assert.equal(approved.status, "active");
+    const activeList = await service.listEntries(ctx, { status: "active" });
+    assert.equal(activeList.length, 1);
+    assert.equal(activeList[0]?.entry_id, evolveDraft.entry_id);
+    assert.match(activeList[0]?.value ?? "", /严格数学推导/);
+  });
+});
+
+test("concurrent service instances reload automatically when storage file mtime/size changes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-user-profile-sync-"));
+  const storagePath = join(dir, "user-profile.json");
+  try {
+    const serverSide = createUserProfileService({ storage_path: storagePath });
+    const mcpSide = createUserProfileService({ storage_path: storagePath });
+
+    // 预热两个实例缓存
+    assert.deepEqual(await serverSide.listEntries(ownerCtx()), []);
+    assert.deepEqual(await mcpSide.listEntries(ownerCtx()), []);
+
+    // 外部 MCP 进程写入一条草稿
+    const proposed = await mcpSide.upsertEntry(ownerCtx(), {
+      user_id: "local_owner",
+      scope: "global",
+      category: "terminology",
+      label: "DSH → DeepSeekHarness",
+      value: "DSH 指代 DeepSeekHarness",
+      origin: "inferred",
+      meta: { alias_from: "DSH", alias_to: "DeepSeekHarness" },
+      source_session_id: "mcp:stdio",
+      excerpt: "DSH 指代 DeepSeekHarness",
+    });
+
+    // server 实例无需重启即可立即看到 MCP 写入的草稿并审核生效
+    const seenByServer = await serverSide.listEntries(ownerCtx(), { status: "draft" });
+    assert.equal(seenByServer.length, 1);
+    assert.equal(seenByServer[0]?.entry_id, proposed.entry_id);
+
+    await serverSide.reviewDraft(ownerCtx(), proposed.entry_id, "active");
+
+    // MCP 实例无需重启即可立即导出最新生效条目
+    const exportedByMcp = await mcpSide.exportProfile(ownerCtx(), { scope_filter: ["global"] });
+    assert.equal(exportedByMcp.entries.length, 1);
+    assert.equal(exportedByMcp.entries[0]?.status, "active");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("formatPromptProfileSnapshot enforces bounded char budget, prioritizes pinned/terminology, and separates domain addendum", () => {
+  const now = "2026-12-05T10:00:00Z";
+  const entries: UserProfileEntry[] = [
+    {
+      entry_id: "up_term",
+      user_id: "owner",
+      scope: "global",
+      category: "terminology",
+      key: "term_dsh",
+      label: "DSH → DeepSeekHarness",
+      value: "DSH 指代 DeepSeekHarness",
+      status: "active",
+      origin: "explicit",
+      pinned: true,
+      confidence: 1,
+      meta: { alias_from: "DSH", alias_to: "DeepSeekHarness" },
+      evidence: { source_session_id: "manual_webui", excerpt: "DSH" },
+      created_at: now,
+      updated_at: now,
+      visibility: "owner-private",
+    },
+    {
+      entry_id: "up_dom",
+      user_id: "owner",
+      scope: "global",
+      category: "domain_context",
+      key: "default_domain_context",
+      label: "默认专业语境",
+      value: "专业术语默认按计算机与电子信息（CS/EE）语境理解，跳过入门科普。",
+      status: "active",
+      origin: "explicit",
+      confidence: 1,
+      evidence: { source_session_id: "manual_webui", excerpt: "CS/EE" },
+      created_at: now,
+      updated_at: now,
+      visibility: "owner-private",
+    },
+    {
+      entry_id: "up_math_domain",
+      user_id: "owner",
+      scope: "domain:math_modeling",
+      category: "communication",
+      key: "explanation_style",
+      value: "数学建模讨论时先讲建模思路和约束设计，再补公式。",
+      status: "active",
+      origin: "inferred",
+      confidence: 0.85,
+      evidence: { source_session_id: "ses_1", excerpt: "先讲思路" },
+      created_at: now,
+      updated_at: now,
+      visibility: "owner-private",
+    },
+    // 填充 20 条较长的低优先级条目以验证预算裁剪
+    ...Array.from({ length: 20 }, (_, i): UserProfileEntry => ({
+      entry_id: `up_bulk_${i}`,
+      user_id: "owner",
+      scope: "global",
+      category: "interest",
+      key: `topic_${i}`,
+      value: `扩展关注领域编号 ${i}：` + "长期跟进系统工程与跨学科方法论研究笔记整理。".repeat(4),
+      status: "active",
+      origin: "inferred",
+      confidence: 0.62,
+      evidence: { source_session_id: "knowledge_synthesis", excerpt: "bulk" },
+      created_at: now,
+      updated_at: now,
+      visibility: "owner-private",
+    })),
+  ];
+
+  const snapshot = formatPromptProfileSnapshot(entries, {
+    max_chars: 900,
+    active_domain: "domain:math_modeling",
+  });
+  assert.ok(snapshot.used_chars <= 900, `used_chars (${snapshot.used_chars}) 必须不超过预算 900`);
+  assert.equal(snapshot.budget_chars, 900);
+  assert.ok(snapshot.injected_count >= 3);
+  assert.match(snapshot.core_block, /DSH = DeepSeekHarness/);
+  assert.match(snapshot.core_block, /CS\/EE/);
+  assert.match(snapshot.domain_block, /数学建模与科研分析/);
+  assert.match(snapshot.domain_block, /先讲建模思路/);
+  assert.deepEqual(snapshot.active_aliases, [{ from: "DSH", to: "DeepSeekHarness" }]);
 });

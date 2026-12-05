@@ -384,9 +384,7 @@ export async function buildContextBrief(
 
   // 1) 画像摘要：严格 active-only，且最多占预算 30%；支持外部 Agent 按场景领域精准拉取。
   const requestedDomain =
-    typeof (request as Record<string, unknown>).domain === "string"
-      ? String((request as Record<string, unknown>).domain)
-      : undefined;
+    typeof request.domain === "string" ? request.domain : undefined;
   const profileSource = includeProfile
     ? await loadProfileMarkdown(options, ctx, scopes, requestedDomain)
     : undefined;

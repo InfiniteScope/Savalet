@@ -82,6 +82,8 @@ export interface AnswerPayload {
   trace?: TraceStep[];
   warnings?: string[];
   usage?: AnswerUsage;
+  /** 本轮实时捕捉到的偏好草稿提示（仅主人可见）。 */
+  profile_hints?: ProfileHint[];
 }
 
 export interface ChatMessage {
@@ -109,6 +111,8 @@ export interface ChatMessage {
   routeReason?: string;
   /** 本次回答使用的模型档位。 */
   modelTier?: string;
+  /** 对话中捕捉到的轻量偏好建议（仅主人展示，可一键采纳或忽略）。 */
+  profileHints?: ProfileHint[];
 }
 
 export interface WorkspaceInfo {
@@ -166,26 +170,85 @@ export interface DocumentSlice {
   workspace_id?: string;
 }
 
+export type UserProfileCategory =
+  | "terminology"
+  | "domain_context"
+  | "communication"
+  | "coding_style"
+  | "interest"
+  | "workflow"
+  | "constraint";
+
+export interface ProfileEntryMeta {
+  alias_from?: string;
+  alias_to?: string;
+  dimension?: string;
+}
+
+export interface ProfilePromptBudget {
+  used_chars: number;
+  budget_chars: number;
+  injected_count: number;
+}
+
+export interface ProfileHint {
+  entry_id: string;
+  category: string;
+  label?: string;
+  value: string;
+}
+
 export interface ProfileEntry {
   entry_id: string;
   scope: string;
-  category: string;
+  category: UserProfileCategory | string;
   key: string;
+  label?: string;
   value: string;
   status: "active" | "draft" | "rejected";
   confidence?: number;
-  origin?: string;
+  origin?: "explicit" | "inferred" | string;
+  pinned?: boolean;
+  observation_count?: number;
+  session_ids?: string[];
+  last_seen_at?: string;
+  rejected_at?: string;
+  supersedes_entry_id?: string;
+  meta?: ProfileEntryMeta;
   evidence?: { source_session_id?: string; excerpt?: string };
   created_at?: string;
   updated_at?: string;
 }
 
-/** 主人手动新增的显式偏好（前端表单输入）。 */
+/** 主人手动新增的显式偏好（前端表单输入，`key` 可省略由服务端自动生成）。 */
 export interface ManualProfileInput {
-  scope: string;
-  category: string;
-  key: string;
+  scope?: string;
+  category: UserProfileCategory | string;
+  key?: string;
+  label?: string;
   value: string;
+  pinned?: boolean;
+  meta?: ProfileEntryMeta;
+  status?: "active" | "draft";
+}
+
+/** 修改已有画像条目的增量补丁（`PATCH /api/admin/profile/:entry_id`）。 */
+export interface ProfileEntryPatch {
+  scope?: string;
+  category?: UserProfileCategory | string;
+  label?: string | null;
+  value?: string;
+  pinned?: boolean;
+  meta?: ProfileEntryMeta | null;
+  promote_to_explicit?: boolean;
+}
+
+export interface ProfileListPayload {
+  entries: ProfileEntry[];
+  active_count?: number;
+  draft_count?: number;
+  rejected_count?: number;
+  prompt_budget?: ProfilePromptBudget;
 }
 
 export interface PendingApproval {
@@ -203,6 +266,7 @@ export interface ChatStreamStart {
 export interface ChatStreamDone {
   answer?: AnswerPayload;
   approvals?: PendingApproval[];
+  profile_hints?: ProfileHint[];
   session_context?: {
     session_id: string;
     title: string;

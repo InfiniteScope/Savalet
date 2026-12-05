@@ -12,26 +12,25 @@ import {
   readAutoApproveAnnotationsSetting,
   type AnnotationStore,
 } from "@savalet/annotations";
-import type {
-  AnnotationKind,
-  ContextBriefRequest,
-  DocumentOutline,
-  EnrichedDocumentAnnotation,
-  Evidence,
-  EvidenceLocator,
-  IndexOutlineParams,
-  PolicyDecision,
-  PolicyReasonCode,
-  RequestContext,
-  SavaletdClient,
-  UserProfileCategory,
-  ViewerRole,
-} from "@savalet/contracts";
 import {
+  USER_PROFILE_CATEGORIES,
   createResilientSavaletdClient,
   formatOutlineMarkdown,
   resolveDocumentOutline,
+  type AnnotationKind,
+  type ContextBriefRequest,
+  type DocumentOutline,
+  type EnrichedDocumentAnnotation,
+  type Evidence,
+  type EvidenceLocator,
+  type IndexOutlineParams,
+  type PolicyDecision,
+  type PolicyReasonCode,
+  type RequestContext,
+  type SavaletdClient,
   type SqliteEmbeddingEndpoint,
+  type UserProfileCategory,
+  type ViewerRole,
 } from "@savalet/contracts";
 import { AuditTrail, evaluatePolicy, redactText } from "@savalet/policy-core";
 import type { UserProfileService } from "@savalet/profile-user";
@@ -137,13 +136,9 @@ const SCOPE_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MAX_EVIDENCE_CHARS = 4000;
 const MAX_SLICE_LINES = 400;
 
-const PROFILE_CATEGORIES: ReadonlySet<UserProfileCategory> = new Set<UserProfileCategory>([
-  "communication",
-  "coding_style",
-  "interest",
-  "workflow",
-  "constraint",
-]);
+const PROFILE_CATEGORIES: ReadonlySet<UserProfileCategory> = new Set<UserProfileCategory>(
+  USER_PROFILE_CATEGORIES,
+);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -442,7 +437,7 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
         scope: { type: "string", minLength: 1, maxLength: 128 },
         category: {
           type: "string",
-          enum: ["communication", "coding_style", "interest", "workflow", "constraint"],
+          enum: [...USER_PROFILE_CATEGORIES],
         },
         key: { type: "string", minLength: 1, maxLength: 200 },
         value: { type: "string", minLength: 1, maxLength: 2000 },
@@ -738,18 +733,19 @@ export function createMcpServer(options: McpServerOptions): McpServer {
     const service = options.profile_user;
     if (!service) return toolError("PROFILE_SERVICE_UNAVAILABLE");
 
-    const isOwnerDomainScope = (scope: string): boolean =>
-      role === "owner" && /^domain:[a-z0-9_-]{2,40}$/.test(scope);
+    const isOwnerLogicalScope = (scope: string): boolean =>
+      role === "owner" && (scope === "global" || /^domain:[a-z0-9_-]{2,40}$/.test(scope));
 
     let requested: string[] = [];
     if (args.domain !== undefined && args.domain !== null) {
       if (typeof args.domain !== "string") return toolError("INVALID_ARGUMENTS");
       const rawDomain = args.domain.trim().toLowerCase();
       if (rawDomain === "global") {
+        if (role === "guest") return toolError("ACTION_FORBIDDEN");
         requested.push("global");
       } else {
         const normalized = rawDomain.startsWith("domain:") ? rawDomain : `domain:${rawDomain}`;
-        if (!isOwnerDomainScope(normalized)) {
+        if (!isOwnerLogicalScope(normalized)) {
           return toolError(role === "guest" ? "ACTION_FORBIDDEN" : "INVALID_ARGUMENTS");
         }
         requested.push("global", normalized);
@@ -763,7 +759,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         if (
           typeof scope !== "string" ||
           !SCOPE_PATTERN.test(scope) ||
-          (!allowedScopes.includes(scope) && !isOwnerDomainScope(scope))
+          (!allowedScopes.includes(scope) && !isOwnerLogicalScope(scope))
         ) {
           return toolError("SCOPE_FORBIDDEN");
         }
@@ -841,8 +837,10 @@ export function createMcpServer(options: McpServerOptions): McpServer {
     if (typeof scope !== "string") return toolError("INVALID_ARGUMENTS");
     // 公开作用域永远不能承载私人画像；越权作用域直接拒绝。
     if (scope === "blog-public") return toolError("ACTION_FORBIDDEN");
-    const isOwnerDomainScope = role === "owner" && /^domain:[a-z0-9_-]{2,40}$/.test(scope);
-    if (!allowedScopes.includes(scope) && !isOwnerDomainScope) return toolError("SCOPE_FORBIDDEN");
+    if (role === "guest") return toolError("ACTION_FORBIDDEN");
+    const isOwnerLogicalScope =
+      role === "owner" && (scope === "global" || /^domain:[a-z0-9_-]{2,40}$/.test(scope));
+    if (!allowedScopes.includes(scope) && !isOwnerLogicalScope) return toolError("SCOPE_FORBIDDEN");
 
     const categoryValue = args.category;
     if (typeof categoryValue !== "string" || !PROFILE_CATEGORIES.has(categoryValue as UserProfileCategory)) {
@@ -911,7 +909,9 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         note:
           entry.status === "draft"
             ? "草稿已进入待审核队列；只有本地主人确认后才会生效。"
-            : "同 key 的 active 画像已存在，隐式草稿不会覆盖或降级已确认偏好。",
+            : entry.status === "rejected"
+              ? "该偏好建议已被本地主人永久忽略，不再重复写入待审队列。"
+              : "同 key 的 active 画像已存在，隐式草稿不会覆盖或降级已确认偏好。",
       });
     } catch (error) {
       return toolError(profileWriteErrorCode(error));

@@ -55,13 +55,17 @@ import type {
   LogLevel,
   LogQueryResult,
   LogSource,
+  ManualProfileInput,
   ModelCapabilities,
   ModelRegistrySnapshot,
   PartitionRagOverrides,
   PartitionRootInfo,
   PendingApproval,
   ProfileEntry,
+  ProfileEntryPatch,
   ProfileExportPayload,
+  ProfileListPayload,
+  ProfilePromptBudget,
   PublicEmbeddingConfig,
   PublicLlmModel,
   PublicRerankConfig,
@@ -653,14 +657,9 @@ export async function fetchDocumentSlice(query: DocumentQuery): Promise<Document
   };
 }
 
-export interface AddProfileInput {
-  scope: string;
-  category: string;
-  key: string;
-  value: string;
-}
+export type AddProfileInput = ManualProfileInput;
 
-/** 主人手动新增一条显式偏好条目。 */
+/** 主人手动新增一条显式偏好条目（`key` 可选，由服务端自动生成）。 */
 export async function addProfileEntry(input: AddProfileInput): Promise<ProfileEntry | null> {
   const payload = await requestJson<{ entry?: ProfileEntry }>("/api/admin/profile", {
     method: "POST",
@@ -669,15 +668,63 @@ export async function addProfileEntry(input: AddProfileInput): Promise<ProfileEn
   return payload.entry ?? null;
 }
 
-export async function fetchProfile(status?: string, scope?: string): Promise<ProfileEntry[]> {
+/** 读取完整画像清单及提示词注入预算元数据。 */
+export async function fetchProfileSnapshot(
+  status?: string,
+  scope?: string,
+): Promise<ProfileListPayload> {
   const query = new URLSearchParams();
   if (status) query.set("status", status);
   if (scope) query.set("scope", scope);
   const suffix = query.toString();
-  const payload = await requestJson<{ entries?: ProfileEntry[] }>(
-    `/api/admin/profile${suffix ? `?${suffix}` : ""}`,
+  const payload = await requestJson<{
+    entries?: ProfileEntry[];
+    active_count?: number;
+    draft_count?: number;
+    rejected_count?: number;
+    prompt_budget?: ProfilePromptBudget;
+  }>(`/api/admin/profile${suffix ? `?${suffix}` : ""}`);
+  return {
+    entries: Array.isArray(payload.entries) ? payload.entries : [],
+    ...(typeof payload.active_count === "number" ? { active_count: payload.active_count } : {}),
+    ...(typeof payload.draft_count === "number" ? { draft_count: payload.draft_count } : {}),
+    ...(typeof payload.rejected_count === "number"
+      ? { rejected_count: payload.rejected_count }
+      : {}),
+    ...(payload.prompt_budget ? { prompt_budget: payload.prompt_budget } : {}),
+  };
+}
+
+export async function fetchProfile(status?: string, scope?: string): Promise<ProfileEntry[]> {
+  const snapshot = await fetchProfileSnapshot(status, scope);
+  return snapshot.entries;
+}
+
+/** 原地编辑画像条目（内容、标题、分类、作用域、置顶或提升为手动固定）。 */
+export async function updateProfileEntry(
+  entryId: string,
+  patch: ProfileEntryPatch,
+): Promise<ProfileEntry | null> {
+  const payload = await requestJson<{ entry?: ProfileEntry }>(
+    `/api/admin/profile/${encodeURIComponent(entryId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
   );
-  return Array.isArray(payload.entries) ? payload.entries : [];
+  return payload.entry ?? null;
+}
+
+/** 从「已忽略记录」恢复条目并清除抑制墓碑。 */
+export async function restoreProfileEntry(
+  entryId: string,
+  targetStatus: "active" | "draft" = "draft",
+): Promise<ProfileEntry | null> {
+  const payload = await requestJson<{ entry?: ProfileEntry }>("/api/admin/profile/restore", {
+    method: "POST",
+    body: JSON.stringify({ entry_id: entryId, target_status: targetStatus }),
+  });
+  return payload.entry ?? null;
 }
 
 export async function reviewProfile(
@@ -726,10 +773,17 @@ export async function synthesizeProfileFromKnowledge(
   });
 }
 
-export async function deleteProfileEntry(entryId: string): Promise<void> {
-  await requestJson<{ deleted: boolean }>(`/api/admin/profile/${encodeURIComponent(entryId)}`, {
-    method: "DELETE",
-  });
+export async function deleteProfileEntry(
+  entryId: string,
+  options?: { purgeTombstone?: boolean },
+): Promise<void> {
+  const suffix = options?.purgeTombstone ? "?purge_tombstone=1" : "";
+  await requestJson<{ deleted: boolean }>(
+    `/api/admin/profile/${encodeURIComponent(entryId)}${suffix}`,
+    {
+      method: "DELETE",
+    },
+  );
 }
 
 export async function exportProfile(

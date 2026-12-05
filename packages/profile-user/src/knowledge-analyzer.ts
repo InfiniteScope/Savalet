@@ -1,4 +1,4 @@
-import type { UserProfileCategory } from "@savalet/contracts";
+import type { UserProfileCategory, UserProfileEntryMeta } from "@savalet/contracts";
 import type { KnowledgeProfileSource } from "./index.ts";
 import { classifyScenarioDomain, getDomainLabel } from "./domains.ts";
 
@@ -7,10 +7,14 @@ export interface ProgrammaticCandidate {
   scope: string;
   category: UserProfileCategory;
   key: string;
+  label?: string;
   value: string;
   confidence: number;
   excerpt: string;
   source_session_id: string;
+  meta?: UserProfileEntryMeta;
+  observation_count?: number;
+  session_ids?: string[];
 }
 
 interface DomainDef {
@@ -417,19 +421,19 @@ export function analyzeKnowledgeSourcesProgrammatically(
       scope: "global",
       category: "interest",
       key: "primary_domains",
-      value: `长期深耕的核心方向为${primaryList}，跨「${wsHighlight}」等 ${privateSources.length} 个私有工作区沉淀约 ${totalFiles} 份资料${dirSuffix}。`,
+      value: `核心关注：${primaryList}（覆盖「${wsHighlight}」等 ${privateSources.length} 个工作区、约 ${totalFiles} 份资料${dirSuffix}）。`,
       confidence: Math.min(0.92, 0.72 + Math.min(0.2, sampledFileCount / 200)),
-      excerpt: `扫描 ${privateSources.length} 个私有工作区、${sampledFileCount || totalFiles} 份文档目录特征`,
+      excerpt: `扫描 ${privateSources.length} 个私有工作区、${sampledFileCount || totalFiles} 份文档特征`,
       source_session_id: "knowledge_synthesis",
     });
   } else {
     const wsHighlight = workspaceNames.slice(0, 5).join("、");
-    const dirPart = topDirs.length > 0 ? `，高频专题目录包括 ${topDirs.slice(0, 4).join("、")}` : "";
+    const dirPart = topDirs.length > 0 ? `，高频目录：${topDirs.slice(0, 4).join("、")}` : "";
     candidates.push({
       scope: "global",
       category: "interest",
       key: "primary_domains",
-      value: `长期维护的私有知识库涵盖 ${wsHighlight}（共 ${totalFiles} 份资料${dirPart}）。`,
+      value: `私有知识库涵盖 ${wsHighlight}（共 ${totalFiles} 份资料${dirPart}）。`,
       confidence: 0.74,
       excerpt: `扫描私有工作区：${wsHighlight}`,
       source_session_id: "knowledge_synthesis",
@@ -454,9 +458,9 @@ export function analyzeKnowledgeSourcesProgrammatically(
       scope: recentScope,
       category: "interest",
       key: "recent_focus",
-      value: `近 30 天内重点投入在 ${topRecent.join("、")}，共新增或更新 ${recentFiles.length} 份文档，当前优先围绕这些近期任务推进。`,
+      value: `近 30 天重点活跃于 ${topRecent.join("、")}（新增或更新 ${recentFiles.length} 份文档）。`,
       confidence: 0.8,
-      excerpt: `近 30 天文档更新时间统计（共 ${recentFiles.length} 份近期更新，自动归类至「${getDomainLabel(recentScope)}」）`,
+      excerpt: `近 30 天文档更新统计（${recentFiles.length} 份，归类至「${getDomainLabel(recentScope)}」）`,
       source_session_id: "knowledge_synthesis",
     });
   }
@@ -490,9 +494,9 @@ export function analyzeKnowledgeSourcesProgrammatically(
       scope: "domain:open_source",
       category: "coding_style",
       key: "tech_stack",
-      value: `${parts.join("；")}。涉及工程开发与代码实现时优先对齐该技术栈。`,
+      value: `${parts.join("；")}。`,
       confidence: Math.min(0.9, 0.72 + Math.min(0.18, totalLangHits / 25)),
-      excerpt: `基于源码文件、工程配置清单与测试目录特征归纳（自动归类至「开源项目与代码工程」）`,
+      excerpt: `基于源码文件、工程配置与测试目录归纳（归类至「开源项目与代码工程」）`,
       source_session_id: "knowledge_synthesis",
     });
   } else if (rankedLangs.length > 0 || rankedTools.length > 0) {
@@ -503,7 +507,7 @@ export function analyzeKnowledgeSourcesProgrammatically(
       scope: modelingLangs.length > 0 ? "domain:math_modeling" : "domain:open_source",
       category: "coding_style",
       key: "tech_stack",
-      value: `常用编程与计算工具栈以 ${langDesc || toolDesc} 为主${langDesc && toolDesc ? `，并高频使用 ${toolDesc}` : ""}，给出示例时优先贴合该工具栈。`,
+      value: `主力技术栈：${langDesc || toolDesc}${langDesc && toolDesc ? `，搭配 ${toolDesc}` : ""}。`,
       confidence: 0.78,
       excerpt: `基于代码文件与文档片段统计`,
       source_session_id: "knowledge_synthesis",

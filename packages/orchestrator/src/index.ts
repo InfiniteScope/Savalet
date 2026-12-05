@@ -53,10 +53,14 @@ export type {
 export { buildSearchQuery, isConversationalFollowUp, isStrictLocalFileQuery } from "./routes/rag.ts";
 export { detectUserProfileIntent, handleUserProfileDirectQuery } from "./routes/profile.ts";
 export {
+  expandOwnerQueryWithAliases,
+  invalidateSessionProfileCache,
   isExplicitRememberMessage,
+  loadOwnerProfileContext,
   resolveUserProfileScopeFilter,
   resolveWorkspaceScope,
   saveExplicitUserPreference,
+  type LoadedOwnerProfileContext,
 } from "./profile-context.ts";
 import { isExplicitRememberMessage } from "./profile-context.ts";
 
@@ -244,7 +248,14 @@ export async function handleRequest(
       deps.userProfile?.extractImplicitDrafts
     ) {
       try {
-        await deps.userProfile.extractImplicitDrafts(ctx, ctx.message);
+        const extractedDrafts = await deps.userProfile.extractImplicitDrafts(ctx, ctx.message);
+        if (Array.isArray(extractedDrafts) && extractedDrafts.length > 0) {
+          try {
+            deps.onProfileHints?.(extractedDrafts);
+          } catch {
+            // 外部提示回调异常不得影响主问答交付。
+          }
+        }
       } catch {
         // 隐式提炼失败不得阻塞主问答交付。
       }

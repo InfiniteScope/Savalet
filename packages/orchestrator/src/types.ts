@@ -10,8 +10,10 @@ import type {
   SearchMode,
   UserProfileCategory,
   UserProfileEntry,
+  UserProfileEntryMeta,
   UserProfileExport,
   UserProfileOrigin,
+  UserProfileStatus,
 } from "@savalet/contracts";
 import type { AuditTrail, SlidingWindowRateLimiter } from "@savalet/policy-core";
 import type { LlmGateway, UsageMeter } from "@savalet/llm-gateway";
@@ -43,12 +45,15 @@ export interface UpsertUserProfileInput {
   user_id: string;
   scope: string;
   category: UserProfileCategory;
-  key: string;
+  key?: string;
+  label?: string;
   value: string;
   origin: UserProfileOrigin;
   source_session_id: string;
   excerpt: string;
   confidence?: number;
+  pinned?: boolean;
+  meta?: UserProfileEntryMeta;
 }
 
 /**
@@ -62,6 +67,10 @@ export interface UserProfileService {
     ctx: RequestContext,
     options: { scope_filter: string[]; include_drafts?: boolean },
   ): Promise<UserProfileExport>;
+  listEntries?(
+    ctx: RequestContext,
+    filter?: { scope?: string; status?: UserProfileStatus },
+  ): Promise<UserProfileEntry[]>;
   upsertEntry?(ctx: RequestContext, input: UpsertUserProfileInput): Promise<UserProfileEntry>;
   extractImplicitDrafts?(
     ctx: RequestContext,
@@ -174,6 +183,8 @@ export interface OrchestratorDeps {
   now?: () => number;
   /** 可选：实时轨迹事件；SSE 入口据此推送路由、思考与工具进度。 */
   onTrace?: (event: ExecutionTraceEvent) => void;
+  /** 可选：主人本轮对话实时捕获新偏好/术语草稿时的回调（公开访客永远不触发）。 */
+  onProfileHints?: (drafts: UserProfileEntry[]) => void;
 }
 
 export interface RouteOutcome {

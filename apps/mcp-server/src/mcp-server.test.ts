@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { createAnnotationStore } from "@savalet/annotations";
@@ -10,7 +13,7 @@ import type {
 } from "@savalet/contracts";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import { AuditTrail } from "@savalet/policy-core";
-import type { UserProfileService, UpsertProfileInput } from "@savalet/profile-user";
+import { createUserProfileService, type UserProfileService, type UpsertProfileInput } from "@savalet/profile-user";
 import {
   CONTEXT_BRIEF_MAX_CHARS,
   CONTEXT_BRIEF_MIN_CHARS,
@@ -1097,4 +1100,88 @@ test("savalet_get_outline, savalet_propose_annotation, and savalet_brief annotat
   assert.equal((guestPrivOutline.result as { isError?: boolean }).isError, true);
 
   annotations.close();
+});
+
+test("MCP allows global scope and terminology/domain_context categories for owner while keeping guest denied", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-mcp-global-"));
+  try {
+    const profileService = createUserProfileService({
+      storage_path: join(dir, "user-profile.json"),
+    });
+    const ipc = createMockSavaletdClient({ files: [], evidences: [] });
+
+    // allowed_scopes 故意不含 "global"，验证本地主人仍可访问与提案 global 画像
+    const ownerServer = createMcpServer({
+      ipc,
+      allowed_scopes: ["blog-public", "ws:notes"],
+      role: "owner",
+      profile_user: profileService,
+    });
+
+    const toolsRes = await rpc(ownerServer, "tools/list", {});
+    const tools = (toolsRes.result as { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> }).tools;
+    const draftTool = tools.find((t) => t.name === MCP_DRAFT_TOOL_NAME);
+    const catProp = ((draftTool?.inputSchema.properties as Record<string, unknown>)?.category as {
+      enum?: string[];
+    });
+    assert.ok(catProp?.enum?.includes("terminology"));
+    assert.ok(catProp?.enum?.includes("domain_context"));
+
+    const proposeRes = await rpc(ownerServer, "tools/call", {
+      name: MCP_DRAFT_TOOL_NAME,
+      arguments: {
+        scope: "global",
+        category: "terminology",
+        key: "term_dsh",
+        value: "DSH 指代 DeepSeekHarness",
+        source_session_id: "claude_code_1",
+        excerpt: "我把 DeepSeekHarness 简称 DSH",
+      },
+    });
+    const proposePayload = toolPayload(proposeRes);
+    assert.equal(proposePayload.status, "draft");
+    assert.equal(proposePayload.pending_review, true);
+    assert.equal(proposePayload.scope, "global");
+
+    const getRes = await rpc(ownerServer, "tools/call", {
+      name: "savalet_get_user_profile",
+      arguments: {
+        scope_filter: ["global"],
+        include_drafts: true,
+      },
+    });
+    assert.equal((getRes.result as { isError?: boolean }).isError, undefined);
+    assert.match(
+      (getRes.result as { content: Array<{ text: string }> }).content[0]?.text ?? "",
+      /DeepSeekHarness/,
+    );
+
+    // 公开访客请求 global 必须被严格拒绝
+    const guestServer = createMcpServer({
+      ipc,
+      allowed_scopes: ["blog-public"],
+      role: "guest",
+      profile_user: profileService,
+    });
+    const guestGet = await rpc(guestServer, "tools/call", {
+      name: "savalet_get_user_profile",
+      arguments: { scope_filter: ["global"] },
+    });
+    assert.equal((guestGet.result as { isError?: boolean }).isError, true);
+    const guestPropose = await rpc(guestServer, "tools/call", {
+      name: MCP_DRAFT_TOOL_NAME,
+      arguments: {
+        scope: "global",
+        category: "terminology",
+        key: "term_x",
+        value: "X = Y",
+        source_session_id: "guest",
+        excerpt: "guest attempt",
+      },
+    });
+    assert.equal((guestPropose.result as { isError?: boolean }).isError, true);
+    assert.equal(toolPayload(guestPropose).error, "ACTION_FORBIDDEN");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

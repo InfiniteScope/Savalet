@@ -34,7 +34,7 @@ import {
   fetchHealth,
   fetchKnowledgeOrg,
   fetchModelRegistry,
-  fetchProfile,
+  fetchProfileSnapshot,
   fetchRagSettings,
   fetchSessionDetail,
   fetchSessions,
@@ -46,6 +46,7 @@ import {
   pickWorkspaceFolder,
   removePartitionRoot,
   reportClientLog,
+  restoreProfileEntry,
   reviewProfile,
   reviewProfileBatch,
   scanPartition,
@@ -56,6 +57,7 @@ import {
   updateKnowledgePartition,
   updateModelRouting,
   updatePersistedSession,
+  updateProfileEntry,
   updateSessionSettings,
   uploadAttachment,
 } from "./lib/api.ts";
@@ -98,6 +100,9 @@ import type {
   PendingApproval,
   PersistedSessionMessage,
   ProfileEntry,
+  ProfileEntryPatch,
+  ProfileHint,
+  ProfilePromptBudget,
   RagSettingsSnapshot,
   SessionContextStats,
   SessionSummaryItem,
@@ -113,7 +118,7 @@ import { CitationGuideOverlay } from "./components/CitationGuideOverlay.tsx";
 import { TurnMinimapRail } from "./components/TurnMinimapRail.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
-import { ProfileSection } from "./components/OwnerPanels.tsx";
+import { ProfileView } from "./components/ProfileView.tsx";
 import { TelemetryView } from "./components/TelemetryView.tsx";
 import { AtlasView } from "./components/AtlasView.tsx";
 import { AnnotationsView } from "./components/AnnotationsView.tsx";
@@ -455,6 +460,7 @@ export function App() {
   const [activePartitionId, setActivePartitionId] = useState("");
   const [catalogRefreshToken, setCatalogRefreshToken] = useState(0);
   const [profileEntries, setProfileEntries] = useState<ProfileEntry[]>([]);
+  const [profilePromptBudget, setProfilePromptBudget] = useState<ProfilePromptBudget | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileSynthesizing, setProfileSynthesizing] = useState(false);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
@@ -648,11 +654,12 @@ export function App() {
     if (!isOwner) return;
     setProfileLoading(true);
     try {
-      const entries = await fetchProfile();
-      setProfileEntries(entries);
+      const snapshot = await fetchProfileSnapshot();
+      setProfileEntries(snapshot.entries);
+      setProfilePromptBudget(snapshot.prompt_budget ?? null);
     } catch (error) {
       if (authMode === "legacy") setLegacyOwner(false);
-      showToast(describeError(error, "读取局部画像失败"), "error");
+      showToast(describeError(error, "读取用户画像失败"), "error");
     } finally {
       setProfileLoading(false);
     }
@@ -1224,6 +1231,13 @@ export function App() {
                     : typeof message.thinkingStartedAt === "number"
                       ? Date.now() - message.thinkingStartedAt
                       : null;
+                const incomingHints = isOwner
+                  ? Array.isArray(done.profile_hints)
+                    ? done.profile_hints
+                    : Array.isArray(answer.profile_hints)
+                      ? answer.profile_hints
+                      : undefined
+                  : undefined;
                 return {
                   streaming: false,
                   text:
@@ -1243,6 +1257,9 @@ export function App() {
                     message.trace,
                     Array.isArray(answer.trace) ? answer.trace : undefined,
                   ),
+                  ...(incomingHints && incomingHints.length > 0
+                    ? { profileHints: incomingHints }
+                    : {}),
                 };
               });
               if (Array.isArray(done.approvals) && done.approvals.length > 0) {
@@ -1417,6 +1434,7 @@ export function App() {
     setKnowledgePartitions([]);
     setActivePartitionId("");
     setProfileEntries([]);
+    setProfilePromptBudget(null);
     setExportPreview(null);
     setSettingsOpen(false);
     resetConversation();
@@ -1625,11 +1643,90 @@ export function App() {
       try {
         await reviewProfile(entryId, action);
         await loadProfile();
-        showToast(action === "confirm" ? "画像条目已确认生效。" : "画像条目已驳回。");
+        showToast(action === "confirm" ? "偏好建议已采纳并生效。" : "已永久忽略，后续不再提示。");
       } catch (error) {
-        showToast(describeError(error, "画像审核失败"), "error");
+        showToast(describeError(error, "画像审阅失败"), "error");
       } finally {
         setReviewingId(null);
+      }
+    },
+    [loadProfile, showToast],
+  );
+
+  const handleUpdateProfileEntry = useCallback(
+    async (entryId: string, patch: ProfileEntryPatch): Promise<void> => {
+      setReviewingId(entryId);
+      try {
+        await updateProfileEntry(entryId, patch);
+        await loadProfile();
+        showToast(
+          patch.promote_to_explicit
+            ? "已转为手动设定，系统归纳将不再覆盖。"
+            : typeof patch.pinned === "boolean" && Object.keys(patch).length === 1
+              ? patch.pinned
+                ? "已置顶优先注入。"
+                : "已取消置顶。"
+              : "偏好已更新。",
+        );
+      } catch (error) {
+        showToast(describeError(error, "更新偏好失败"), "error");
+        throw error;
+      } finally {
+        setReviewingId(null);
+      }
+    },
+    [loadProfile, showToast],
+  );
+
+  const handleRestoreProfileEntry = useCallback(
+    async (entryId: string, targetStatus: "active" | "draft" = "draft"): Promise<void> => {
+      setReviewingId(entryId);
+      try {
+        await restoreProfileEntry(entryId, targetStatus);
+        await loadProfile();
+        showToast(targetStatus === "active" ? "已恢复为生效偏好。" : "已恢复至待审建议。");
+      } catch (error) {
+        showToast(describeError(error, "恢复画像条目失败"), "error");
+      } finally {
+        setReviewingId(null);
+      }
+    },
+    [loadProfile, showToast],
+  );
+
+  const handleProfileHintAction = useCallback(
+    async (
+      messageId: string,
+      hint: ProfileHint,
+      action: "confirm" | "reject" | "dismiss",
+    ): Promise<void> => {
+      const clearHint = () => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  profileHints: (m.profileHints ?? []).filter(
+                    (item) => item.entry_id !== hint.entry_id,
+                  ),
+                }
+              : m,
+          ),
+        );
+      };
+      if (action === "dismiss") {
+        clearHint();
+        return;
+      }
+      try {
+        await reviewProfile(hint.entry_id, action);
+        clearHint();
+        await loadProfile();
+        showToast(
+          action === "confirm" ? "已采纳该偏好并立即生效。" : "已永久忽略该建议，不再重复提示。",
+        );
+      } catch (error) {
+        showToast(describeError(error, "处理偏好建议失败"), "error");
       }
     },
     [loadProfile, showToast],
@@ -1642,18 +1739,19 @@ export function App() {
       try {
         const res = await reviewProfileBatch(entryIds, action);
         setProfileEntries(res.entries);
+        await loadProfile();
         showToast(
           action === "confirm"
-            ? `已批量确认 ${res.updated.length} 条画像草稿生效。`
-            : `已批量驳回 ${res.updated.length} 条画像草稿。`,
+            ? `已批量采纳 ${res.updated.length} 条偏好建议并生效。`
+            : `已批量永久忽略 ${res.updated.length} 条建议，后续不再提示。`,
         );
       } catch (error) {
-        showToast(describeError(error, "批量审核失败"), "error");
+        showToast(describeError(error, "批量审阅失败"), "error");
       } finally {
         setReviewingId(null);
       }
     },
-    [showToast],
+    [loadProfile, showToast],
   );
 
   const handleSynthesizeProfile = useCallback(
@@ -1662,17 +1760,18 @@ export function App() {
       try {
         const res = await synthesizeProfileFromKnowledge(mode);
         setProfileEntries(res.entries);
+        await loadProfile();
         const wsCount = res.scanned_workspaces ?? 0;
         const fileCount = res.scanned_files ?? 0;
         const sesCount = res.scanned_sessions ?? 0;
         const modeLabel = mode === "hybrid" ? "程序化 + AI 润色" : "纯程序化（0 模型调用）";
         if (res.created.length > 0) {
           showToast(
-            `${modeLabel}扫描 ${wsCount} 个私有工作区（${fileCount} 份文档）与 ${sesCount} 段对话，归纳 ${res.created.length} 条画像草稿，请审阅确认。`,
+            `${modeLabel}扫描 ${wsCount} 个私有工作区（${fileCount} 份文档）与 ${sesCount} 段对话，归纳 ${res.created.length} 条偏好建议，请审阅确认。`,
           );
         } else {
           showToast(
-            `已扫描 ${wsCount} 个私有工作区（${fileCount} 份文档）与 ${sesCount} 段对话，现有已生效画像已覆盖最新发现。`,
+            `已扫描 ${wsCount} 个私有工作区（${fileCount} 份文档）与 ${sesCount} 段对话，现有画像已覆盖最新发现。`,
           );
         }
       } catch (error) {
@@ -1681,7 +1780,7 @@ export function App() {
         setProfileSynthesizing(false);
       }
     },
-    [showToast],
+    [loadProfile, showToast],
   );
 
   const handleCopyAgentBrief = useCallback(
@@ -1733,12 +1832,12 @@ export function App() {
   );
 
   const handleDeleteProfileEntry = useCallback(
-    async (entryId: string): Promise<void> => {
+    async (entryId: string, options?: { purgeTombstone?: boolean }): Promise<void> => {
       setReviewingId(entryId);
       try {
-        await deleteProfileEntry(entryId);
+        await deleteProfileEntry(entryId, options);
         await loadProfile();
-        showToast("已删除该画像条目。");
+        showToast(options?.purgeTombstone ? "已彻底清除忽略记录。" : "已删除该画像条目。");
       } catch (error) {
         showToast(describeError(error, "删除画像条目失败"), "error");
       } finally {
@@ -2462,7 +2561,7 @@ export function App() {
                 <span>用户画像</span>
               </span>
               {draftProfileCount > 0 ? (
-                <span className="v2-nav-pill notice">{draftProfileCount} 待审</span>
+                <span className="v2-nav-pill">{draftProfileCount} 待审</span>
               ) : null}
             </button>
 
@@ -2822,6 +2921,62 @@ export function App() {
                                     </div>
                                   ) : null}
 
+                                  {ownerView &&
+                                  !message.streaming &&
+                                  message.profileHints &&
+                                  message.profileHints.length > 0 ? (
+                                    <div className="prof-hint-strip" aria-label="捕捉到的偏好建议">
+                                      {message.profileHints.map((hint) => (
+                                        <div key={hint.entry_id} className="prof-hint-chip">
+                                          <span className="prof-hint-text">
+                                            捕捉到偏好建议：{hint.label || hint.value}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            className="prof-hint-btn accept"
+                                            onClick={() =>
+                                              void handleProfileHintAction(
+                                                message.id,
+                                                hint,
+                                                "confirm",
+                                              )
+                                            }
+                                          >
+                                            采纳
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="prof-hint-btn"
+                                            title="永久忽略，不再提示"
+                                            onClick={() =>
+                                              void handleProfileHintAction(
+                                                message.id,
+                                                hint,
+                                                "reject",
+                                              )
+                                            }
+                                          >
+                                            忽略
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="prof-hint-btn close"
+                                            aria-label="暂不处理"
+                                            onClick={() =>
+                                              void handleProfileHintAction(
+                                                message.id,
+                                                hint,
+                                                "dismiss",
+                                              )
+                                            }
+                                          >
+                                            ×
+                                          </button>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ) : null}
+
                                   {!message.streaming ? (
                                     <div className="v2-msg-foot">
                                       <span className="v2-muted-caption">
@@ -2975,51 +3130,34 @@ export function App() {
           ) : null}
 
           {centerView === "profile" && ownerView ? (
-            <div className="v2-subview">
-              <div className="v2-stage-header">
-                <div className="v2-stage-header-left">
-                  <span className="v2-stage-title">个人画像与草稿审阅</span>
-                  <span className="v2-scope-pill">仅本地主人可见 · 访客隔离</span>
-                </div>
-                <div className="v2-stage-header-actions">
-                  <button
-                    type="button"
-                    className="v2-ghost-pill"
-                    onClick={() => setCenterView("chat")}
-                  >
-                    返回对话
-                  </button>
-                </div>
-              </div>
-              <div className="v2-page-scroll">
-                <div className="v2-page-inner">
-                  <ProfileSection
-                    entries={profileEntries}
-                    workspaces={workspaces}
-                    loading={profileLoading}
-                    synthesizing={profileSynthesizing}
-                    canManage={ownerView}
-                    reviewingId={reviewingId}
-                    exportScope={exportScope}
-                    includeDrafts={includeDrafts}
-                    exportPreview={exportPreview}
-                    exporting={exporting}
-                    onRefresh={() => void loadProfile()}
-                    onSynthesizeFromKnowledge={(mode) => void handleSynthesizeProfile(mode)}
-                    onReview={(entryId, action) => void handleReview(entryId, action)}
-                    onBatchReview={(entryIds, action) => void handleBatchReview(entryIds, action)}
-                    onCopyAgentBrief={handleCopyAgentBrief}
-                    onDeleteEntry={(entryId) => void handleDeleteProfileEntry(entryId)}
-                    onCleanupLegacyEntries={(ids) => void handleCleanupLegacyProfileEntries(ids)}
-                    onAddEntry={handleAddProfile}
-                    onExportScopeChange={setExportScope}
-                    onIncludeDraftsChange={setIncludeDrafts}
-                    onExport={(format, mode) => void handleExport(format, mode)}
-                    onCloseExportPreview={() => setExportPreview(null)}
-                  />
-                </div>
-              </div>
-            </div>
+            <ProfileView
+              entries={profileEntries}
+              promptBudget={profilePromptBudget}
+              workspaces={workspaces}
+              loading={profileLoading}
+              synthesizing={profileSynthesizing}
+              canManage={ownerView}
+              reviewingId={reviewingId}
+              exportScope={exportScope}
+              includeDrafts={includeDrafts}
+              exportPreview={exportPreview}
+              exporting={exporting}
+              onBackToChat={() => setCenterView("chat")}
+              onRefresh={() => void loadProfile()}
+              onSynthesizeFromKnowledge={(mode) => void handleSynthesizeProfile(mode)}
+              onReview={(entryId, action) => void handleReview(entryId, action)}
+              onBatchReview={(entryIds, action) => void handleBatchReview(entryIds, action)}
+              onCopyAgentBrief={handleCopyAgentBrief}
+              onDeleteEntry={(entryId, opts) => void handleDeleteProfileEntry(entryId, opts)}
+              onUpdateEntry={handleUpdateProfileEntry}
+              onRestoreEntry={handleRestoreProfileEntry}
+              onCleanupLegacyEntries={(ids) => void handleCleanupLegacyProfileEntries(ids)}
+              onAddEntry={handleAddProfile}
+              onExportScopeChange={setExportScope}
+              onIncludeDraftsChange={setIncludeDrafts}
+              onExport={(format, mode) => void handleExport(format, mode)}
+              onCloseExportPreview={() => setExportPreview(null)}
+            />
           ) : null}
         </main>
 

@@ -14,7 +14,7 @@ import type {
 } from "@savalet/contracts";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import { createMockLlmGateway } from "@savalet/llm-gateway";
-import type { UserProfileService } from "@savalet/profile-user";
+import { createUserProfileService, type UserProfileService } from "@savalet/profile-user";
 import {
   createEmbeddingBridgeServer,
   createSavaletServer,
@@ -2286,4 +2286,218 @@ test("server exposes layered document outline, cross-agent annotations with drif
   });
   const serverModeDetect = await fetch(`${serverModeBase}/api/admin/agents/detect`, { headers });
   assert.equal(serverModeDetect.status, 403);
+});
+
+test("Wave 2B: admin profile CRUD (keyless POST, PATCH, restore, purge DELETE, prompt_budget), sliceDocument synthesis, read_only profile injection & guest isolation", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "savalet-server-prof-v2-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const realProfile = createUserProfileService({
+    storage_path: join(tmpDir, "user-profile.json"),
+  });
+
+  // 1) 验证 runProfileSynthesis 调用 ipc.sliceDocument（修复旧 readSlice 静默失败 Bug）
+  let sliceDocumentCalls = 0;
+  const mockIpc = createMockSavaletdClient({
+    files: [
+      {
+        file_id: "f_dsh",
+        doc_id: "doc_dsh",
+        workspace_id: "ws_notes",
+        rel_path: "README.md",
+        mime: "text/markdown",
+        size_bytes: 512,
+        content_hash: "h_dsh",
+        processing_depth: "deep-index",
+        visibility: "ws:notes",
+        index_state: "indexed",
+        source_updated_at: new Date().toISOString(),
+        indexed_at: new Date().toISOString(),
+        error_message: null,
+      },
+    ],
+    evidences: [
+      {
+        evidence_id: "ev_dsh",
+        doc_id: "doc_dsh",
+        source_type: "note",
+        source_id: "ws_notes",
+        title: "DeepSeekHarness README",
+        locator: { workspace_id: "ws_notes", path: "README.md", start_line: 1, end_line: 20 },
+        text: "# DeepSeekHarness\n```typescript\nexport const harness = true;\n```\n$$y = ax + b$$",
+        content_version: "h_dsh",
+        visibility: "ws:notes",
+        score: 0.95,
+      },
+    ],
+  });
+  const spyIpc: SavaletdClient = {
+    ...mockIpc,
+    async sliceDocument(params) {
+      sliceDocumentCalls += 1;
+      return mockIpc.sliceDocument(params);
+    },
+  };
+
+  const llm = createMockLlmGateway({
+    replies: [
+      { text: "在只读模式下也能自然理解 DeepSeekHarness（DSH）与 CS/EE 背景 [ev_dsh]。" },
+      { text: "好的，已明白你的简称习惯 [ev_dsh]。" },
+      { text: "公开回答 [ev_dsh]。" },
+    ],
+  });
+
+  const { base } = await startServer(t, {
+    ipc: spyIpc,
+    llm,
+    services: { profile_user: realProfile },
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+
+  // 2) POST /api/admin/profile：无需 key，支持 terminology + meta + pinned + domain_context
+  const termRes = await postJson(
+    base,
+    "/api/admin/profile",
+    {
+      category: "terminology",
+      pinned: true,
+      meta: { alias_from: "DSH", alias_to: "DeepSeekHarness" },
+      value: "DSH 指代 DeepSeekHarness",
+    },
+    headers,
+  );
+  assert.equal(termRes.status, 200);
+  const termBody = (await termRes.json()) as { entry: UserProfileEntry };
+  assert.equal(termBody.entry.category, "terminology");
+  assert.equal(termBody.entry.scope, "global");
+  assert.equal(termBody.entry.key, "term_dsh");
+  assert.equal(termBody.entry.label, "DSH → DeepSeekHarness");
+  assert.equal(termBody.entry.pinned, true);
+  assert.equal(termBody.entry.status, "active");
+
+  const domRes = await postJson(
+    base,
+    "/api/admin/profile",
+    {
+      scope: "open_source",
+      category: "domain_context",
+      label: "CS/EE 默认语境",
+      value: "术语默认按计算机与电子信息语境理解。",
+    },
+    headers,
+  );
+  assert.equal(domRes.status, 200);
+  const domBody = (await domRes.json()) as { entry: UserProfileEntry };
+  assert.equal(domBody.entry.scope, "domain:open_source");
+  assert.equal(domBody.entry.category, "domain_context");
+
+  // 3) PATCH /api/admin/profile/:entry_id 原地编辑 & 404 检查
+  const patchRes = await fetch(`${base}/api/admin/profile/${domBody.entry.entry_id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify({
+      scope: "global",
+      value: "未指明时专业术语默认按 CS/EE 语境理解。",
+      pinned: true,
+    }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = (await patchRes.json()) as { entry: UserProfileEntry };
+  assert.equal(patched.entry.scope, "global");
+  assert.equal(patched.entry.pinned, true);
+  assert.match(patched.entry.value, /CS\/EE/);
+
+  const patch404 = await fetch(`${base}/api/admin/profile/up_nonexistent_id`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify({ value: "x" }),
+  });
+  assert.equal(patch404.status, 404);
+
+  // 4) POST /api/admin/profile/synthesize 验证真实读取了 sliceDocument 摘录
+  const synthRes = await postJson(base, "/api/admin/profile/synthesize", { mode: "programmatic" }, headers);
+  assert.equal(synthRes.status, 200);
+  assert.ok(sliceDocumentCalls >= 1, `synthesize 必须调用 ipc.sliceDocument 读取正文摘录，实际 ${sliceDocumentCalls}`);
+
+  // 5) GET /api/admin/profile 返回计数与 prompt_budget
+  const listRes = await fetch(`${base}/api/admin/profile`, { headers });
+  assert.equal(listRes.status, 200);
+  const listBody = (await listRes.json()) as {
+    entries: UserProfileEntry[];
+    active_count: number;
+    draft_count: number;
+    rejected_count: number;
+    prompt_budget: { used_chars: number; budget_chars: number; injected_count: number };
+  };
+  assert.ok(listBody.active_count >= 2);
+  assert.ok(listBody.prompt_budget.budget_chars === 1600);
+  assert.ok(listBody.prompt_budget.used_chars > 0);
+  assert.ok(listBody.prompt_budget.injected_count >= 2);
+
+  // 6) 驳回草稿 -> 再次 synthesize 不复活 -> POST /api/admin/profile/restore 恢复 -> DELETE?purge_tombstone=1
+  const draftToReject = listBody.entries.find((e) => e.status === "draft");
+  assert.ok(draftToReject, "synthesize 应产出至少一条草稿");
+  const rejRes = await postJson(
+    base,
+    "/api/admin/profile/reject",
+    { entry_id: draftToReject.entry_id },
+    headers,
+  );
+  assert.equal(rejRes.status, 200);
+
+  const resynth = await postJson(base, "/api/admin/profile/synthesize", { mode: "programmatic" }, headers);
+  const resynthBody = (await resynth.json()) as { created: UserProfileEntry[] };
+  assert.ok(!resynthBody.created.some((e) => e.key === draftToReject.key), "被驳回条目不得在重新扫描后复活");
+
+  const restoreRes = await postJson(
+    base,
+    "/api/admin/profile/restore",
+    { entry_id: draftToReject.entry_id, target_status: "active" },
+    headers,
+  );
+  assert.equal(restoreRes.status, 200);
+  assert.equal(((await restoreRes.json()) as { entry: UserProfileEntry }).entry.status, "active");
+
+  const delRes = await fetch(
+    `${base}/api/admin/profile/${draftToReject.entry_id}?purge_tombstone=1`,
+    { method: "DELETE", headers },
+  );
+  assert.equal(delRes.status, 200);
+
+  // 7) Bug A 回归验证：主人处于 read_only 权限模式时，Savalet 对话仍正常注入用户画像！
+  const roChat = await postJson(
+    base,
+    "/api/chat",
+    { message: "解释一下 DSH 的代码实现原理", permission_mode: "read_only" },
+    headers,
+  );
+  assert.equal(roChat.status, 200);
+  const roBody = (await roChat.json()) as { answer: Answer; profile_hints?: unknown[] };
+  assert.ok(!roBody.answer.warnings.includes("USER_PROFILE_PREFIX_UNAVAILABLE"));
+  const roAnswerCall = llm.calls.at(-1)!;
+  assert.match(roAnswerCall.envelope.stable_prefix.join("\n"), /DSH = DeepSeekHarness/);
+  assert.match(roAnswerCall.envelope.stable_prefix.join("\n"), /CS\/EE/);
+
+  // 8) 主人正常对话触发实时偏好提取 -> 返回非侵入式 profile_hints；公开访客绝不注入画像且绝无 profile_hints
+  const liveHintChat = await postJson(
+    base,
+    "/api/chat",
+    { message: "以后回答先给结论，我把 Savalet 叫做 SV。" },
+    headers,
+  );
+  assert.equal(liveHintChat.status, 200);
+  const hintBody = (await liveHintChat.json()) as {
+    profile_hints?: Array<{ entry_id: string; category: string; value: string }>;
+  };
+  assert.ok(Array.isArray(hintBody.profile_hints) && hintBody.profile_hints.length >= 1);
+  assert.ok(hintBody.profile_hints.some((h) => h.category === "terminology"));
+
+  const guestChat = await postJson(base, "/api/chat", {
+    message: "解释一下 DSH 的代码实现原理",
+  });
+  assert.equal(guestChat.status, 200);
+  const guestBody = (await guestChat.json()) as { profile_hints?: unknown };
+  assert.equal(guestBody.profile_hints, undefined, "公开访客绝不得收到 profile_hints");
+  const guestLlmPrefix = llm.calls.at(-1)?.envelope.stable_prefix.join("\n") ?? "";
+  assert.doesNotMatch(guestLlmPrefix, /DeepSeekHarness|CS\/EE/, "公开访客绝不得注入主人画像");
 });
