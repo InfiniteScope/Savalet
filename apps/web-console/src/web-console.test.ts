@@ -16,6 +16,12 @@ import { createAtlasPhysicsState, stepAtlasPhysics } from "./client/lib/atlas-ph
 import { computeCitationGuides } from "./client/lib/citation-guides.ts";
 import { normalizeMarkdownSource, parseInline, parseMarkdown } from "./client/lib/markdown.ts";
 import { groupSessions, nextSessionGroupMode } from "./client/lib/session-grouping.ts";
+import {
+  buildChatTurns,
+  clampSidebarWidth,
+  computeActiveTurnIndex,
+  extractCleanSnippet,
+} from "./client/lib/chat-turns.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = join(SRC_DIR, "..");
@@ -1111,4 +1117,108 @@ test("fixed-size categorized settings workbench wires icons, search, Harness per
   assert.match(styles, /\.v2-modal-card\s*\{[\s\S]*width:\s*min\(1060px/);
   assert.match(styles, /\[data-code-font="compact"\]/);
   assert.match(styles, /\[data-motion="reduced"\]/);
+});
+
+test("draggable sidebars stay ephemeral and accurate turn minimap builds previews with precise scroll-spy", () => {
+  // 1) 轮次聚合与纯净摘要提取
+  const turns = buildChatTurns([
+    {
+      id: "u1",
+      role: "user",
+      text: "现在 Savalet 接入外部 Agent 的方法主要是 MCP，还有更好的方式吗？",
+      createdAt: "2026-12-04T07:33:00.000Z",
+      evidenceIds: [],
+      evidences: [],
+      warnings: [],
+    },
+    {
+      id: "a1",
+      role: "assistant",
+      text: "### 核心结论\n这是个非常切中要害的问题 [ev_abc1]。\n```ts\nconst x = 1;\n```\n拆开来看其实是**两层摩擦**。",
+      createdAt: "2026-12-04T07:33:12.000Z",
+      evidenceIds: ["ev_abc1"],
+      evidences: [],
+      warnings: [],
+    },
+    {
+      id: "u2",
+      role: "user",
+      text: "第二轮追问",
+      createdAt: "2026-12-04T08:00:00.000Z",
+      evidenceIds: [],
+      evidences: [],
+      warnings: [],
+    },
+    {
+      id: "a2",
+      role: "assistant",
+      text: "",
+      streaming: true,
+      evidenceIds: [],
+      evidences: [],
+      warnings: [],
+    },
+  ]);
+
+  assert.equal(turns.length, 2, "两轮一问一答只应生成 2 颗圆点");
+  assert.equal(turns[0]?.turnNumber, 1);
+  assert.equal(turns[0]?.totalTurns, 2);
+  assert.equal(turns[0]?.anchorMessageId, "u1");
+  assert.equal(turns[0]?.endMessageId, "a1");
+  assert.match(turns[0]!.userPreview, /接入外部 Agent/);
+  assert.doesNotMatch(turns[0]!.assistantPreview, /###|\*\*|\[ev_abc1\]|```/);
+  assert.match(turns[0]!.assistantPreview, /两层摩擦/);
+  assert.match(turns[0]!.timestampLabel, /2026年12月4日 \d{2}:\d{2}/);
+  assert.equal(turns[1]?.assistantPreview, "正在检索证据并组织回复…");
+  assert.equal(
+    extractCleanSnippet("`source_content_hash` [bar](https://example.com) _note_", 60),
+    "source_content_hash bar note",
+  );
+
+  // 2) 精准滚动定位计算：覆盖顶部、长轮次中段、短轮次点击落点与贴底短末轮
+  // 真实容器含底部输入框 170px 留白，总内容高度 2200px，视口 600px（maxScrollTop = 1600）
+  const spans = [
+    { top: 20, bottom: 260 },
+    { top: 284, bottom: 1480 }, // 超长轮次
+    { top: 1504, bottom: 1564 }, // 仅 60px 高的极短轮次
+    { top: 1588, bottom: 2010 }, // 末轮
+  ];
+  assert.equal(computeActiveTurnIndex(spans, 0, 600, 2200), 0);
+  // 点击第 2 轮（落点 turnTop - 24 = 260）与读到中段 900 都保持第 2 轮高亮
+  assert.equal(computeActiveTurnIndex(spans, 260, 600, 2200), 1);
+  assert.equal(computeActiveTurnIndex(spans, 900, 600, 2200), 1);
+  // 点击第 3 轮极短轮次（落点 1504 - 24 = 1480 -> anchorY = 1528，稳稳命中 [1492, 1576]）
+  assert.equal(computeActiveTurnIndex(spans, 1480, 600, 2200), 2);
+  // 滚到最底部（scrollTop = 1590 -> 1590 + 600 = 2190 >= 2180），哪怕末轮很短也准确点亮末轮
+  assert.equal(computeActiveTurnIndex(spans, 1590, 600, 2200), 3);
+
+  // 3) 侧边栏拖拽宽度钳制：保证最小/最大范围与中间主舞台至少 420px
+  assert.equal(
+    clampSidebarWidth({ side: "left", requestedWidth: 100, containerWidth: 1440, otherOpen: true, otherWidth: 364 }),
+    216,
+  );
+  assert.equal(
+    clampSidebarWidth({ side: "left", requestedWidth: 900, containerWidth: 1440, otherOpen: true, otherWidth: 364 }),
+    460,
+  );
+  // 窄视口 1080px 下右侧占 364px、chrome 40px、中间至少 420px -> 左侧最多 256px
+  assert.equal(
+    clampSidebarWidth({ side: "left", requestedWidth: 400, containerWidth: 1080, otherOpen: true, otherWidth: 364 }),
+    256,
+  );
+
+  // 4) App / TurnMinimapRail / styles 接线与重启复位约束
+  const app = clientSource("App.tsx");
+  assert.match(app, /v2-resize-sash-left/);
+  assert.match(app, /v2-resize-sash-right/);
+  assert.match(app, /<TurnMinimapRail/);
+  assert.doesNotMatch(
+    app,
+    /(?:localStorage|sessionStorage)\.setItem\([^)]*(?:sidebar|leftSidebarWidth|rightSidebarWidth|left-w|right-w)/i,
+  );
+
+  const styles = clientSource("styles.css");
+  assert.match(styles, /\.v2-resize-sash::before/);
+  assert.match(styles, /\.v2-turn-preview-card/);
+  assert.match(styles, /\.v2-turn-dot,\s*\n\s*\.v2-resize-sash-grip/);
 });

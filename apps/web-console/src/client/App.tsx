@@ -11,7 +11,7 @@
  */
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, KeyboardEvent } from "react";
+import type { FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import {
   ApiError,
   addPartitionRoot,
@@ -110,6 +110,7 @@ import type {
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
 import { CitationGuideOverlay } from "./components/CitationGuideOverlay.tsx";
+import { TurnMinimapRail } from "./components/TurnMinimapRail.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileSection } from "./components/OwnerPanels.tsx";
@@ -134,6 +135,13 @@ import {
   writeSessionGroupMode,
   type SessionGroupMode,
 } from "./lib/session-grouping.ts";
+import {
+  LEFT_SIDEBAR_MAX,
+  LEFT_SIDEBAR_MIN,
+  RIGHT_SIDEBAR_MAX,
+  RIGHT_SIDEBAR_MIN,
+  clampSidebarWidth,
+} from "./lib/chat-turns.ts";
 import {
   ActivityIcon,
   ArchiveIcon,
@@ -183,6 +191,7 @@ function persistedToChatMessage(msg: PersistedSessionMessage): ChatMessage {
     id: msg.id,
     role: msg.role,
     text: msg.text,
+    createdAt: msg.created_at,
     streaming: false,
     route: msg.route,
     routeReason: msg.route_reason,
@@ -403,10 +412,18 @@ export function App() {
   const [compacting, setCompacting] = useState(false);
   const sessionsBootstrappedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const workbenchRef = useRef<HTMLDivElement | null>(null);
+  const chatViewportRef = useRef<HTMLDivElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const rightBodyRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const profileRefreshTimerRef = useRef<number | null>(null);
+
+  // ---------- 左右侧边栏拖拽宽度（仅当前会话有效，重启自动恢复默认宽度） ----------
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState<number | null>(null);
+  const [rightSidebarWidth, setRightSidebarWidth] = useState<number | null>(null);
+  const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   // ---------- G1/G2/G3/G4 与多协议模型注册表状态 ----------
   const [telemetryCount7d, setTelemetryCount7d] = useState<number | null>(null);
@@ -1091,6 +1108,7 @@ export function App() {
       if (text.length === 0 || busy) return;
 
       const attachedSnapshot = ownerView ? [...attachments] : [];
+      const nowIso = new Date().toISOString();
       const userMessage: ChatMessage = {
         id: newMessageId("u"),
         role: "user",
@@ -1098,6 +1116,7 @@ export function App() {
           attachedSnapshot.length > 0
             ? `[已附加文件：${attachedSnapshot.map((a) => a.file_name).join("、")}]\n${text}`
             : text,
+        createdAt: nowIso,
         evidenceIds: [],
         evidences: [],
         warnings: [],
@@ -1110,6 +1129,7 @@ export function App() {
           id: assistantId,
           role: "assistant",
           text: "",
+          createdAt: nowIso,
           streaming: true,
           evidenceIds: [],
           evidences: [],
@@ -1784,6 +1804,7 @@ export function App() {
           id: newMessageId("a"),
           role: "assistant",
           text: `已写入受控笔记：${result.rel_path ?? "-"}（${result.bytes_written ?? 0} 字节）。`,
+          createdAt: new Date().toISOString(),
           evidenceIds: [],
           evidences: [],
           warnings: [],
@@ -1953,10 +1974,154 @@ export function App() {
   );
 
   const showLeftSidebar = ownerView && leftOpen;
+
+  // 通过 CSSOM 同步当前会话的侧边栏拖拽宽度（不持久化到 storage，每次重启恢复 CSS 默认值）
+  useEffect(() => {
+    const el = workbenchRef.current;
+    if (!el) return;
+    if (leftSidebarWidth !== null) el.style.setProperty("--left-w", `${leftSidebarWidth}px`);
+    else el.style.removeProperty("--left-w");
+    if (rightSidebarWidth !== null) el.style.setProperty("--right-w", `${rightSidebarWidth}px`);
+    else el.style.removeProperty("--right-w");
+  }, [leftSidebarWidth, rightSidebarWidth]);
+
+  // 窗口缩窄时自动重新钳制拖拽后的侧边栏宽度，确保中间主舞台始终保留可读空间
+  useEffect(() => {
+    const handleWindowResize = () => {
+      const containerWidth = workbenchRef.current?.getBoundingClientRect().width ?? window.innerWidth;
+      setLeftSidebarWidth((cur) => {
+        if (cur === null) return null;
+        const otherW =
+          rightSidebarWidth ??
+          workbenchRef.current?.querySelector<HTMLElement>(".v2-right-rail")?.getBoundingClientRect().width ??
+          364;
+        return clampSidebarWidth({
+          side: "left",
+          requestedWidth: cur,
+          containerWidth,
+          otherOpen: rightOpen,
+          otherWidth: otherW,
+        });
+      });
+      setRightSidebarWidth((cur) => {
+        if (cur === null) return null;
+        const otherW =
+          leftSidebarWidth ??
+          workbenchRef.current?.querySelector<HTMLElement>(".v2-left-rail")?.getBoundingClientRect().width ??
+          276;
+        return clampSidebarWidth({
+          side: "right",
+          requestedWidth: cur,
+          containerWidth,
+          otherOpen: showLeftSidebar,
+          otherWidth: otherW,
+        });
+      });
+    };
+    window.addEventListener("resize", handleWindowResize, { passive: true });
+    return () => window.removeEventListener("resize", handleWindowResize);
+  }, [leftSidebarWidth, rightSidebarWidth, rightOpen, showLeftSidebar]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const beginSidebarResize = useCallback(
+    (side: "left" | "right", event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      const wb = workbenchRef.current;
+      if (!wb) return;
+      event.preventDefault();
+
+      dragCleanupRef.current?.();
+
+      const containerWidth = wb.getBoundingClientRect().width;
+      const leftRailEl = wb.querySelector<HTMLElement>(".v2-left-rail");
+      const rightRailEl = wb.querySelector<HTMLElement>(".v2-right-rail");
+      const measuredLeft = leftRailEl?.getBoundingClientRect().width ?? 276;
+      const measuredRight = rightRailEl?.getBoundingClientRect().width ?? 364;
+
+      const startX = event.clientX;
+      const startWidth = side === "left" ? measuredLeft : measuredRight;
+      const otherOpen = side === "left" ? rightOpen : showLeftSidebar;
+      const otherWidth = side === "left" ? measuredRight : measuredLeft;
+
+      setResizingSide(side);
+
+      const handlePointerMove = (moveEvent: PointerEvent) => {
+        const delta = side === "left" ? moveEvent.clientX - startX : startX - moveEvent.clientX;
+        const clamped = clampSidebarWidth({
+          side,
+          requestedWidth: startWidth + delta,
+          containerWidth,
+          otherOpen,
+          otherWidth,
+        });
+        if (side === "left") setLeftSidebarWidth(clamped);
+        else setRightSidebarWidth(clamped);
+      };
+
+      const finish = () => {
+        window.removeEventListener("pointermove", handlePointerMove);
+        window.removeEventListener("pointerup", finish);
+        window.removeEventListener("pointercancel", finish);
+        dragCleanupRef.current = null;
+        setResizingSide(null);
+      };
+
+      dragCleanupRef.current = finish;
+      window.addEventListener("pointermove", handlePointerMove);
+      window.addEventListener("pointerup", finish);
+      window.addEventListener("pointercancel", finish);
+    },
+    [rightOpen, showLeftSidebar],
+  );
+
+  const handleSidebarSashKeyDown = useCallback(
+    (side: "left" | "right", event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.key === "Home" || event.key === "Enter") {
+        event.preventDefault();
+        if (side === "left") setLeftSidebarWidth(null);
+        else setRightSidebarWidth(null);
+        return;
+      }
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const wb = workbenchRef.current;
+      if (!wb) return;
+      const step = event.shiftKey ? 32 : 16;
+      const delta =
+        side === "left"
+          ? event.key === "ArrowRight"
+            ? step
+            : -step
+          : event.key === "ArrowLeft"
+            ? step
+            : -step;
+      const containerWidth = wb.getBoundingClientRect().width;
+      const measuredLeft = wb.querySelector<HTMLElement>(".v2-left-rail")?.getBoundingClientRect().width ?? 276;
+      const measuredRight = wb.querySelector<HTMLElement>(".v2-right-rail")?.getBoundingClientRect().width ?? 364;
+      const clamped = clampSidebarWidth({
+        side,
+        requestedWidth: (side === "left" ? measuredLeft : measuredRight) + delta,
+        containerWidth,
+        otherOpen: side === "left" ? rightOpen : showLeftSidebar,
+        otherWidth: side === "left" ? measuredRight : measuredLeft,
+      });
+      if (side === "left") setLeftSidebarWidth(clamped);
+      else setRightSidebarWidth(clamped);
+    },
+    [rightOpen, showLeftSidebar],
+  );
+
   const workbenchClass = [
     "v2-workbench",
     !showLeftSidebar ? "left-collapsed" : "",
     !rightOpen ? "right-collapsed" : "",
+    resizingSide ? `resizing resizing-${resizingSide}` : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -2207,7 +2372,7 @@ export function App() {
       </header>
 
       {/* ==================== 3-COLUMN BREATHING WORKBENCH ==================== */}
-      <div className={workbenchClass}>
+      <div className={workbenchClass} ref={workbenchRef}>
         {/* LEFT SIDEBAR: Owner full workbench (auto-hidden for Public Guest) */}
         <aside className="v2-left-rail" aria-label="对话与工作台导航">
           <div className="v2-left-top">
@@ -2481,6 +2646,28 @@ export function App() {
           </div>
         </aside>
 
+        {/* LEFT <-> CENTER DRAGGABLE SEAM */}
+        <div
+          className={
+            resizingSide === "left"
+              ? "v2-resize-sash v2-resize-sash-left dragging"
+              : "v2-resize-sash v2-resize-sash-left"
+          }
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽调整左侧边栏宽度（双击恢复默认）"
+          aria-valuemin={LEFT_SIDEBAR_MIN}
+          aria-valuemax={LEFT_SIDEBAR_MAX}
+          aria-valuenow={leftSidebarWidth ?? 276}
+          tabIndex={showLeftSidebar ? 0 : -1}
+          title="左右拖拽调整左侧边栏宽度（双击恢复默认）"
+          onPointerDown={(event) => beginSidebarResize("left", event)}
+          onDoubleClick={() => setLeftSidebarWidth(null)}
+          onKeyDown={(event) => handleSidebarSashKeyDown("left", event)}
+        >
+          <span className="v2-resize-sash-grip" aria-hidden="true" />
+        </div>
+
         {/* CENTER MAIN STAGE: Large-R Inset Panel + Directional Gradient Border */}
         <main className="v2-stage-panel">
           {centerView === "chat" ? (
@@ -2525,27 +2712,13 @@ export function App() {
                 </div>
               </div>
 
-              <div className="v2-chat-viewport">
-                {/* Quiet Vertical Turn Dot Rail */}
-                {messages.length > 0 ? (
-                  <div className="v2-turn-rail" aria-label="对话定位刻度">
-                    {messages.map((m, idx) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={
-                          idx === messages.length - 1 ? "v2-turn-dot active" : "v2-turn-dot"
-                        }
-                        title={m.role === "user" ? "定位至提问" : "定位至回答"}
-                        onClick={() => {
-                          document
-                            .getElementById(`msg-${m.id}`)
-                            ?.scrollIntoView({ behavior: "smooth", block: "start" });
-                        }}
-                      />
-                    ))}
-                  </div>
-                ) : null}
+              <div className="v2-chat-viewport" ref={chatViewportRef}>
+                {/* Accurate Turn-Based Minimap Dot Rail + Hover Preview Card */}
+                <TurnMinimapRail
+                  messages={messages}
+                  scrollContainerRef={chatScrollRef}
+                  viewportRef={chatViewportRef}
+                />
 
                 <div className="v2-chat-scroll" ref={chatScrollRef}>
                   <div className="v2-chat-thread">
@@ -2850,6 +3023,28 @@ export function App() {
           ) : null}
         </main>
 
+        {/* CENTER <-> RIGHT DRAGGABLE SEAM */}
+        <div
+          className={
+            resizingSide === "right"
+              ? "v2-resize-sash v2-resize-sash-right dragging"
+              : "v2-resize-sash v2-resize-sash-right"
+          }
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽调整右侧边栏宽度（双击恢复默认）"
+          aria-valuemin={RIGHT_SIDEBAR_MIN}
+          aria-valuemax={RIGHT_SIDEBAR_MAX}
+          aria-valuenow={rightSidebarWidth ?? 364}
+          tabIndex={rightOpen ? 0 : -1}
+          title="左右拖拽调整右侧边栏宽度（双击恢复默认）"
+          onPointerDown={(event) => beginSidebarResize("right", event)}
+          onDoubleClick={() => setRightSidebarWidth(null)}
+          onKeyDown={(event) => handleSidebarSashKeyDown("right", event)}
+        >
+          <span className="v2-resize-sash-grip" aria-hidden="true" />
+        </div>
+
         {/* RIGHT FLOATING INSPECTOR: Knowledge Base + Click-to-Jump Evidence */}
         <aside className="v2-right-rail" aria-label="知识库与证据检查栏">
           <div className="v2-right-head">
@@ -2970,7 +3165,7 @@ export function App() {
         chatScrollRef={chatScrollRef}
         rightBodyRef={rightBodyRef}
         selectedEvidenceId={selectedEvidenceId}
-        layoutVersion={`${sessionId}:${messages.length}:${activeEvidences.length}:${leftOpen}:${rightOpen}:${rightTab}:${centerView}:${ownerView}:${busy ? "1" : "0"}`}
+        layoutVersion={`${sessionId}:${messages.length}:${activeEvidences.length}:${leftOpen}:${rightOpen}:${leftSidebarWidth ?? "d"}:${rightSidebarWidth ?? "d"}:${rightTab}:${centerView}:${ownerView}:${busy ? "1" : "0"}`}
       />
 
       {/* ==================== TOP-CENTER FLOATING TOAST ==================== */}

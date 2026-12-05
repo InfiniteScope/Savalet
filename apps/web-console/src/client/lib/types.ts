@@ -88,6 +88,8 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
+  /** 消息创建时间（ISO 字符串），用于左侧轮次预览卡展示。 */
+  createdAt?: string;
   streaming?: boolean;
   route?: string;
   usage?: AnswerUsage | null;
