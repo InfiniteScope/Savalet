@@ -1195,11 +1195,16 @@ test("sidebar session list supports 3 grouping modes (updated, created, last-tur
     ["个人笔记", "全部知识库", "InfBlog 公开博客"],
   );
 
-  // 4) 新建对话重置默认范围为全部知识库，档案文件夹图标无圆形，并启用仿 Apple 连续曲率圆角
+  // 4) 新建对话按用户记忆的默认工作区初始化（未设置时回退到全部知识库），档案文件夹图标无圆形，并启用仿 Apple 连续曲率圆角
   const resetStart = app.indexOf("const resetConversation");
   const resetEnd = app.indexOf("// 全局高频快捷键", resetStart);
   const resetBlock = app.slice(resetStart, resetEnd > resetStart ? resetEnd : resetStart + 900);
-  assert.match(resetBlock, /setActivePartitionId\(""\)/, "新建对话未限定范围时必须默认重置为全部知识库");
+  assert.match(resetBlock, /defaultPartitionId/, "新建对话应继承用户记忆的默认工作区");
+  assert.match(resetBlock, /:\s*""/, "未设置默认工作区时必须默认回退为全部知识库");
+  const composer = clientSource("components/ComposerBar.tsx");
+  assert.match(composer, /本对话工作区/);
+  assert.match(composer, /全部知识库/);
+  assert.match(app, /default_partition_id/);
 
   const scopeStart = icons.indexOf("export function ScopeFolderIcon");
   const scopeEnd = icons.indexOf("\n}", scopeStart);

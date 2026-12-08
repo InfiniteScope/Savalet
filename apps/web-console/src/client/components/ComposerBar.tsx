@@ -12,11 +12,12 @@ import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
 import type {
   ChatModelOverride,
   ChatPermissionMode,
+  KnowledgePartitionInfo,
   ModelRegistrySnapshot,
   SessionContextStats,
   UploadedAttachment,
 } from "../lib/types.ts";
-import { ArrowUpIcon, ChevronDownIcon, PlusIcon, StopIcon } from "./icons.tsx";
+import { ArrowUpIcon, ChevronDownIcon, FolderIcon, PlusIcon, StopIcon } from "./icons.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 
 export interface ComposerBarProps {
@@ -38,6 +39,10 @@ export interface ComposerBarProps {
   onOpenModelSettings: () => void;
   permissionMode: ChatPermissionMode;
   onPermissionModeChange: (mode: ChatPermissionMode) => void;
+  partitions: KnowledgePartitionInfo[];
+  activePartitionId: string;
+  defaultPartitionId: string | null;
+  onSelectPartition: (partitionId: string) => void;
   strictGrounding: boolean;
   onStrictGroundingChange: (strict: boolean) => void;
   attachments: UploadedAttachment[];
@@ -50,7 +55,7 @@ export interface ComposerBarProps {
   onManualCompact: () => void;
 }
 
-type OpenMenu = null | "model" | "perm" | "ctx";
+type OpenMenu = null | "model" | "workspace" | "perm" | "ctx";
 
 const GAUGE_ARC_LEN = 44.77; // 270 deg of r=9.5 circle
 
@@ -73,6 +78,10 @@ export function ComposerBar({
   onOpenModelSettings,
   permissionMode,
   onPermissionModeChange,
+  partitions,
+  activePartitionId,
+  defaultPartitionId,
+  onSelectPartition,
   strictGrounding,
   onStrictGroundingChange,
   attachments,
@@ -142,6 +151,8 @@ export function ComposerBar({
     return pinned?.display_name ?? modelOverride;
   })();
   const permLabel = permissionMode === "read_only" ? "严格只读" : "受控写入 · 逐次确认";
+  const activePartition = partitions.find((item) => item.id === activePartitionId) ?? null;
+  const workspaceLabel = activePartition ? activePartition.name : "全部知识库";
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -229,6 +240,103 @@ export function ComposerBar({
                         onOpenModelSettings={onOpenModelSettings}
                         onClose={() => setOpenMenu(null)}
                       />
+                    ) : null}
+                  </div>
+
+                  {/* Conversation Workspace Selector (Per-Session + Remembered Default) */}
+                  <div className="v2-pop-wrap">
+                    <button
+                      type="button"
+                      disabled={streaming}
+                      className={`v2-pop-trigger v2-ws-trigger${openMenu === "workspace" ? " open" : ""}${activePartition ? " active" : ""}`}
+                      aria-haspopup="listbox"
+                      aria-expanded={openMenu === "workspace"}
+                      title={
+                        activePartition
+                          ? `当前对话工作区：${activePartition.name}（点击切换，新对话将自动记住你的常用选择）`
+                          : "当前对话范围：全部知识库（点击为本对话指定专属工作区）"
+                      }
+                      onClick={() => setOpenMenu(openMenu === "workspace" ? null : "workspace")}
+                    >
+                      <FolderIcon width={14} height={14} />
+                      <span className="v2-ws-trigger-label">{workspaceLabel}</span>
+                      <ChevronDownIcon width={13} height={13} />
+                    </button>
+                    {openMenu === "workspace" ? (
+                      <div className="v2-pop-menu v2-ws-pop-menu open" role="listbox" aria-label="选择本对话工作区">
+                        <div className="v2-ws-pop-head">
+                          <span>本对话工作区</span>
+                          <span className="v2-ws-pop-sub">切换后自动记住为新对话默认</span>
+                        </div>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={!activePartition}
+                          className={!activePartition ? "v2-pop-item selected" : "v2-pop-item"}
+                          onClick={() => {
+                            onSelectPartition("");
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span className="v2-pop-item-info">
+                            <span className="v2-pop-item-title">
+                              全部知识库
+                              {defaultPartitionId === null ? (
+                                <span className="v2-ws-mem-badge">默认</span>
+                              ) : null}
+                            </span>
+                            <span className="v2-pop-item-desc">
+                              跨所有目录检索 · 新建笔记默认存至本地笔记库
+                            </span>
+                          </span>
+                          <span className="v2-pop-check">✓</span>
+                        </button>
+                        {partitions.map((partition) => {
+                          const isDefaultNotes = partition.roots.some((r) => r.is_default_notes);
+                          const hasWritable =
+                            !partition.protected && partition.roots.some((r) => r.allow_owner_write);
+                          const statusTag = isDefaultNotes
+                            ? "默认笔记区"
+                            : hasWritable
+                              ? "可修订"
+                              : "只读";
+                          const isSelected = activePartitionId === partition.id;
+                          const isRemembered = defaultPartitionId === partition.id;
+                          return (
+                            <button
+                              key={partition.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              className={isSelected ? "v2-pop-item selected" : "v2-pop-item"}
+                              onClick={() => {
+                                onSelectPartition(partition.id);
+                                setOpenMenu(null);
+                              }}
+                            >
+                              <span className="v2-pop-item-info">
+                                <span className="v2-pop-item-title">
+                                  <span className="v2-ws-opt-name">{partition.name}</span>
+                                  <span
+                                    className={
+                                      isDefaultNotes || hasWritable
+                                        ? "v2-ws-status-tag writable"
+                                        : "v2-ws-status-tag"
+                                    }
+                                  >
+                                    {statusTag}
+                                  </span>
+                                  {isRemembered ? <span className="v2-ws-mem-badge">默认</span> : null}
+                                </span>
+                                <span className="v2-pop-item-desc">
+                                  {partition.roots.length} 目录 · 已索引 {partition.indexed_count}/{partition.file_count} 文档
+                                </span>
+                              </span>
+                              <span className="v2-pop-check">✓</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     ) : null}
                   </div>
 

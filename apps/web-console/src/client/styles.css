@@ -5025,6 +5025,75 @@ button {
   color: var(--ink-muted);
 }
 
+.v2-ws-trigger.active {
+  border-color: var(--accent-teal-border);
+  background: var(--accent-teal-soft);
+  color: var(--accent-teal);
+}
+
+.v2-ws-trigger-label {
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v2-ws-pop-menu {
+  width: 296px;
+  max-height: min(380px, 52vh);
+  overflow-y: auto;
+}
+
+.v2-ws-pop-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.v2-ws-pop-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+
+.v2-ws-opt-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 145px;
+}
+
+.v2-ws-status-tag,
+.v2-ws-mem-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  margin-left: 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--bg-surface-soft);
+  color: var(--ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.v2-ws-status-tag.writable {
+  background: var(--accent-teal-soft);
+  color: var(--accent-teal);
+}
+
+.v2-ws-mem-badge {
+  border: 1px solid var(--line-subtle);
+}
+
 .v2-notes-dir-card {
   display: flex;
   flex-direction: column;

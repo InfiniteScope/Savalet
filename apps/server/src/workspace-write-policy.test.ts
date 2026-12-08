@@ -22,6 +22,7 @@ interface FixtureOptions {
   defaultNotes?: boolean;
   localNotes?: boolean;
   research?: boolean;
+  persistSessions?: boolean;
   handler?: SavaletServerOptions["handler"];
   llm?: SavaletServerOptions["llm"];
   register?: (params: WorkspaceRegisterParams) => void | Promise<void>;
@@ -79,6 +80,7 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
   };
   const server = await createSavaletServer({
     config, ipc, cwd, config_path: localYaml, env: { SAVALET_OWNER_TOKEN: OWNER_TOKEN },
+    ...(options.persistSessions ? { sessions_dir: join(cwd, "sessions") } : {}),
     ...(options.handler ? { handler: options.handler } : {}),
     ...(options.llm ? { llm: options.llm } : {}),
   });
@@ -417,33 +419,223 @@ test("agent loop write guidance is live, plugin-gated and restricted to local ow
   ]) {
     await t.test(JSON.stringify(options), async (child) => {
       const llm = new MockLlmGateway({ handler: () => ({ text: "Summary." }) });
-      const { request, patch } = await start(child, { ...options, llm, defaultNotes: true });
-      const guidance = async (owner: boolean) => {
+      const { cwd, request, patch } = await start(child, { ...options, llm, defaultNotes: true });
+      const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+      const mountedPartition = partitions.find(({ scope }: { scope: string }) => scope === "ws:mounted");
+      assert.ok(mountedPartition);
+      const guidance = async (owner: boolean, partitionId?: string) => {
         const before = llm.calls.length;
-        const response = await request("POST", "/api/chat", { message }, owner);
+        const response = await request("POST", "/api/chat", { message, partition_id: partitionId }, owner);
         assert.equal(response.status, 200);
         assert.equal(response.body.answer.route, "AGENT_LOOP");
         const suffix = llm.calls[before]!.envelope.dynamic_suffix.join("\n");
-        return { suffix, line: suffix.split("\n").find((part) => part.includes("默认可写笔记产出工作区")) };
+        return { suffix, line: suffix.split("\n").find((part) => part.includes("当前可写工作区")) };
       };
 
-      assert.doesNotMatch((await guidance(false)).suffix, /ws_local_notes/);
+      assert.doesNotMatch((await guidance(false, mountedPartition.id)).suffix, /ws_local_notes|当前对话工作区|人工明确确认/);
       const localWithPlugin = !("serverMode" in options) && (options.localNotes || options.research);
-      const owner = await guidance(true);
+      const ownerGlobal = await guidance(true);
+      const owner = await guidance(true, mountedPartition.id);
       if (!localWithPlugin) {
+        assert.equal(ownerGlobal.line, undefined);
         assert.equal(owner.line, undefined);
+        assert.doesNotMatch(owner.suffix, /当前对话工作区|人工明确确认/);
         return;
       }
+      assert.ok(ownerGlobal.line);
+      assert.match(ownerGlobal.line, /ws_local_notes \(scope: ws:local_notes\)/);
+      assert.match(ownerGlobal.line, /\.md \/ \.markdown \/ \.txt.*禁止执行 Shell 或运行代码.*人工明确确认/);
+      assert.doesNotMatch(ownerGlobal.line, /ws_mounted|ws_public/);
       assert.ok(owner.line);
-      assert.match(owner.line, /ws_local_notes/);
-      assert.match(owner.line, /只读工作区不可编辑.*人工明确确认/);
-      assert.doesNotMatch(owner.line, /ws_mounted|ws_public/);
+      assert.match(owner.line, /当前可写工作区（workspace_id 和 scope）：无/);
+      assert.doesNotMatch(owner.line, /ws_local_notes|ws_mounted|ws_public/);
+      assert.match(owner.suffix, /当前对话工作区为「Mounted」（只读）。根工作区：ws_mounted \(scope: ws:mounted，只读\)/);
+
+      const secondRootPath = join(cwd, "mounted-extra");
+      mkdirSync(secondRootPath);
+      const secondRoot = await request("POST", `/api/admin/partitions/${mountedPartition.id}/roots`, {
+        name: "Mounted extra", path: secondRootPath,
+      });
+      assert.equal(secondRoot.status, 200);
       assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
-      assert.match((await guidance(true)).line ?? "", /当前可写工作区 ID：ws_mounted、ws_local_notes/);
+      const writable = await guidance(true, mountedPartition.id);
+      assert.match(writable.line ?? "", /ws_mounted \(scope: ws:mounted\)/);
+      assert.doesNotMatch(writable.line ?? "", /ws_local_notes/);
+      assert.match(writable.suffix, /当前对话工作区为「Mounted」（可写）。根工作区：ws_mounted \(scope: ws:mounted，可写\)/);
+      assert.ok(writable.suffix.includes(`${secondRoot.body.root.workspace_id} (scope: ws:mounted，只读)`));
+      const writableGlobal = await guidance(true);
+      assert.match(writableGlobal.line ?? "", /ws_mounted \(scope: ws:mounted\)、ws_local_notes \(scope: ws:local_notes\)/);
       assert.equal((await patch(MOUNTED_ID, { allow_owner_write: false })).status, 200);
       assert.doesNotMatch((await guidance(true)).line ?? "", /ws_mounted/);
     });
   }
+});
+
+test("chat note writes infer scope and require owner confirmation before writing to disk", async (t) => {
+  const message = "帮我记一条笔记：整理 Tarjan 要点";
+  const content = "# 已确认的笔记\n";
+  let nextArgs: Record<string, unknown> | undefined;
+  const llm = new MockLlmGateway({
+    handler: () => {
+      const args = nextArgs;
+      nextArgs = undefined;
+      return args
+        ? { tool_calls: [{ call_id: "write", tool_name: "local_notes.write", arguments: args }] }
+        : { text: "Summary." };
+    },
+  });
+  const { cwd, ipc, request } = await start(t, { llm, defaultNotes: true });
+  const checkPath = ipc.checkPath.bind(ipc);
+  const checkedPaths: string[] = [];
+  ipc.checkPath = async (params) => {
+    if (params.op === "write_note") checkedPaths.push(params.rel_path);
+    return checkPath(params);
+  };
+
+  for (const scopeArgs of [{}, { scope: "" }]) {
+    const relPath = `notes/approval-${checkedPaths.length}.md`;
+    const path = resolve(cwd, DEFAULT_PATH, relPath);
+    nextArgs = { workspace_id: DEFAULT_ID, rel_path: relPath, content, ...scopeArgs };
+    const chat = await request("POST", "/api/chat", { message });
+    assert.equal(chat.status, 200);
+    assert.equal(chat.body.answer.route, "AGENT_LOOP");
+    assert.ok(chat.body.answer.warnings.includes("APPROVAL_REQUIRED"));
+    assert.deepEqual(chat.body.approvals, [{
+      call_id: "write", tool_name: "local_notes.write",
+      arguments: { workspace_id: DEFAULT_ID, rel_path: relPath, content, scope: "ws:local_notes" },
+    }]);
+    assert.ok(!existsSync(path));
+    assert.ok(!checkedPaths.includes(relPath));
+
+    const args = chat.body.approvals[0].arguments;
+    assert.equal((await request("POST", CONFIRM, args, false)).status, 403);
+    const forged = await request("POST", CONFIRM, { ...args, scope: "ws:mounted" });
+    assert.equal(forged.status, 403);
+    assert.equal(forged.body.error, "SCOPE_FORBIDDEN");
+    assert.ok(!existsSync(path));
+    assert.ok(!checkedPaths.includes(relPath));
+
+    const confirmation = await request("POST", CONFIRM, args);
+    assert.equal(confirmation.status, 200);
+    assert.equal(confirmation.body.status, "success");
+    assert.equal(checkedPaths.at(-1), relPath);
+    assert.equal(readFileSync(path, "utf8"), content);
+  }
+});
+
+test("chat never proposes writes for guests, server mode or ineligible workspaces", async (t) => {
+  for (const serverMode of [false, true]) {
+    await t.test(serverMode ? "server mode" : "local mode", async (child) => {
+      const results: Array<{ status: string; reason: unknown }> = [];
+      const { cwd, request } = await start(child, {
+        serverMode, defaultNotes: true,
+        handler: async (ctx, deps) => {
+          const result = await deps.tools!.invoke(ctx, {
+            call_id: "write", tool_name: "local_notes.write", arguments: JSON.parse(ctx.message),
+          });
+          results.push({ status: result.status, reason: result.content.reason_code });
+          return {
+            route: "AGENT_LOOP", text: "Summary.", evidence_ids: [], evidences: [], warnings: [],
+            usage: { input_tokens: 0, output_tokens: 0, model_calls: 0, duration_ms: 0 },
+          };
+        },
+      });
+      const args = { workspace_id: DEFAULT_ID, rel_path: "blocked.md", content: "draft" };
+      const attempt = async (overrides: Record<string, unknown>, owner: boolean, reason: string) => {
+        const result = await request("POST", "/api/chat", {
+          message: JSON.stringify({ ...args, ...overrides }),
+        }, owner);
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.body.approvals, []);
+        assert.deepEqual(results.pop(), { status: "denied", reason });
+      };
+
+      await attempt({}, false, "ACTION_FORBIDDEN");
+      if (serverMode) {
+        await attempt({}, true, "ACTION_FORBIDDEN");
+        assert.equal((await request("POST", CONFIRM, args)).status, 403);
+      } else {
+        await attempt({ workspace_id: "ws_missing" }, true, "SCOPE_FORBIDDEN");
+        await attempt({ workspace_id: "ws_public_extra" }, true, "SCOPE_FORBIDDEN");
+        await attempt({ workspace_id: MOUNTED_ID }, true, "SCOPE_FORBIDDEN");
+        await attempt({ scope: "ws:mounted" }, true, "SCOPE_FORBIDDEN");
+      }
+      assert.ok(!existsSync(resolve(cwd, DEFAULT_PATH, args.rel_path)));
+    });
+  }
+});
+
+test("session partition settings validate IDs, persist owner preference, and clear it on deletion", async (t) => {
+  const { cwd, request } = await start(t, { persistSessions: true, defaultNotes: true });
+  const settingsPath = "/api/admin/sessions/settings";
+  const sessionPath = "/api/admin/sessions/partition_memory";
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+  const partition = partitions.find(({ scope }: { scope: string }) => scope === "ws:mounted");
+  assert.ok(partition);
+  const partitionId: string = partition.id;
+  const savedSettings = () => JSON.parse(readFileSync(join(cwd, "sessions", "settings.json"), "utf8"));
+  const patchSettings = (body: unknown) => request("PATCH", settingsPath, body);
+  const patchSession = (partition_id: string | null) => request("PATCH", sessionPath, { partition_id });
+
+  assert.equal((await request("GET", settingsPath)).body.settings.default_partition_id, null);
+  assert.equal((await request("GET", settingsPath, undefined, false)).status, 403);
+  assert.equal((await request("PATCH", settingsPath, { default_partition_id: partitionId }, false)).status, 403);
+  for (const body of [{}, { default_partition_id: 42 }]) {
+    const response = await patchSettings(body);
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error, "INVALID_ARGUMENTS");
+  }
+
+  const combined = await patchSettings({ default_partition_id: partitionId, auto_compact_tokens: 48_000 });
+  assert.equal(combined.status, 200);
+  assert.equal(combined.body.settings.default_partition_id, partitionId);
+  assert.equal(combined.body.settings.auto_compact_tokens, 48_000);
+  assert.equal(savedSettings().default_partition_id, partitionId);
+  const tokensOnly = await patchSettings({ auto_compact_tokens: "56000" });
+  assert.equal(tokensOnly.status, 200);
+  assert.equal(tokensOnly.body.settings.auto_compact_tokens, 56_000);
+  assert.equal(tokensOnly.body.settings.default_partition_id, partitionId);
+  const invalid = await patchSettings({ default_partition_id: "missing_partition", auto_compact_tokens: 64_000 });
+  assert.equal(invalid.status, 404);
+  assert.equal(invalid.body.error, "PARTITION_NOT_FOUND");
+  assert.equal(savedSettings().auto_compact_tokens, 56_000);
+  for (const clear of [null, ""]) {
+    const cleared = await patchSettings({ default_partition_id: clear });
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.body.settings.default_partition_id, null);
+    const restored = await patchSettings({ default_partition_id: partitionId });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.body.settings.default_partition_id, partitionId);
+    assert.equal(restored.body.settings.auto_compact_tokens, 56_000);
+  }
+
+  assert.equal((await request("POST", "/api/admin/sessions", { session_id: "partition_memory" })).status, 201);
+  for (const clear of [null, ""]) {
+    const selected = await patchSession(partitionId);
+    assert.equal(selected.status, 200);
+    assert.equal(selected.body.session.partition_id, partitionId);
+    const cleared = await patchSession(clear);
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.body.session.partition_id, null);
+  }
+
+  const deleted = await request("DELETE", `/api/admin/partitions/${partitionId}`);
+  assert.equal(deleted.status, 200);
+  assert.equal((await request("GET", settingsPath)).body.settings.default_partition_id, null);
+  assert.equal(savedSettings().default_partition_id, null);
+  for (const response of [
+    await patchSettings({ default_partition_id: partitionId }),
+    await patchSession(partitionId),
+  ]) {
+    assert.equal(response.status, 404);
+    assert.equal(response.body.error, "PARTITION_NOT_FOUND");
+  }
+
+  const notesPartition = partitions.find(({ scope }: { scope: string }) => scope === "ws:local_notes");
+  assert.ok(notesPartition);
+  assert.equal((await patchSettings({ default_partition_id: notesPartition.id })).status, 200);
+  assert.equal((await request("DELETE", `${WORKSPACES}/${DEFAULT_ID}`)).status, 200);
+  assert.equal(savedSettings().default_partition_id, null);
 });
 
 test("default notes rejects ancestor and descendant overlap with public or read-only workspaces", async (t) => {

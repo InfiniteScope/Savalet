@@ -306,6 +306,7 @@ export async function handleAgentLoop(
   let completed = false;
   let pendingApproval: string | undefined;
   let stoppedEarly = false;
+  let repeatedDenial = false;
   let lastLlmError: LlmFailureDetail | undefined;
   let reasoningText = "";
   let annotationBlock = "";
@@ -427,6 +428,7 @@ export async function handleAgentLoop(
     if (stopAfterTools) break;
     if ([...deniedCounts.values()].some((count) => count >= 2)) {
       warnings.push("TOOL_DENIED_REPEATED");
+      repeatedDenial = true;
       stoppedEarly = true;
       break;
     }
@@ -463,6 +465,7 @@ export async function handleAgentLoop(
   const evidences = [...collected.values()].slice(0, MAX_PROMPT_EVIDENCE);
   let text: string;
   let claimedEvidenceIds: string[] = [];
+  let showDenialNotice = deniedCounts.size > 0;
 
   if (pendingApproval) {
     text = `操作需要人工确认后才能继续：${pendingApproval}`;
@@ -486,13 +489,20 @@ export async function handleAgentLoop(
         : "";
     text = `本次多步工具执行因上游模型调用失败而中断（${codeLabel}${detailText}）。${collectedSection}`;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
+  } else if (repeatedDenial && !completed) {
+    const collectedSection = evidences.length > 0
+      ? `\n\n已收集到的参考证据：\n${evidenceSummary(evidences)}`
+      : "";
+    text = `部分工具调用连续被安全策略拒绝，已停止继续尝试。${collectedSection}`;
+    claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
+    showDenialNotice = false;
   } else {
     if (completed) warnings.push("EMPTY_MODEL_RESPONSE");
     text = `已达到本次执行预算上限，以下是已收集到的结果：\n${evidenceSummary(evidences)}`;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   }
 
-  if (deniedCounts.size > 0) {
+  if (showDenialNotice) {
     text = `注意：部分工具调用被安全策略拒绝，相关操作未执行。\n\n${text}`;
   }
   if (pendingApproval) {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -90,6 +90,23 @@ test("session store persists to disk, reloads intact, and masks raw evidence int
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("session settings reload a remembered partition and accept legacy settings files", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-session-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const open = () => createSessionStore({
+    sessions_dir: dir,
+    compaction: normalizeAppConfig({}).context_compaction,
+  });
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ auto_compact_tokens: 48_000 }));
+  const store = open();
+  assert.deepEqual(store.getSettings(), { auto_compact_tokens: 48_000, default_partition_id: null });
+  store.updateSettings({ default_partition_id: "part_notes" });
+  const reloaded = open();
+  assert.deepEqual(reloaded.getSettings(), { auto_compact_tokens: 48_000, default_partition_id: "part_notes" });
+  reloaded.updateSettings({ default_partition_id: null });
+  assert.equal(open().getSettings().default_partition_id, null);
 });
 
 test("checkpoint compaction preserves recent verbatim tail, calls fast model, and falls back deterministically on failure", async () => {

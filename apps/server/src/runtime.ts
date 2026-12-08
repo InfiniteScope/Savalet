@@ -17,14 +17,14 @@ import {
 } from "@savalet/tool-runtime";
 import { PluginHost } from "@savalet/plugin-host";
 import { createBlogPublicPlugin } from "@savalet/plugin-blog-public";
-import { createLocalNotesPlugin } from "@savalet/plugin-local-notes";
+import { createLocalNotesPlugin, LOCAL_NOTES_TOOL_NAME } from "@savalet/plugin-local-notes";
 import { createResearchAgentPlugin, RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
 import { createOpenAiCompatibleGateway, type LlmGateway } from "@savalet/llm-gateway";
 import type { CorpusProfileService } from "@savalet/profile-corpus";
 import type { UserProfileService } from "@savalet/profile-user";
 import type { WebToolsService } from "@savalet/web-tools";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
-import type { SavaletAppConfig } from "./config.ts";
+import { noteScopeForWorkspace, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
 
 /**
@@ -157,6 +157,14 @@ export async function createDefaultAppServices(
   return services;
 }
 
+export function isPublicWorkspace(visibility: string): boolean {
+  return visibility === "blog-public" || visibility.startsWith("blog-public:");
+}
+
+export function isWorkspaceOwnerWritable(workspace: WorkspaceConfig): boolean {
+  return workspace.allow_owner_write && !isPublicWorkspace(workspace.visibility);
+}
+
 export async function createPluginRuntime(
   config: SavaletAppConfig,
   ipc: SavaletdClient,
@@ -185,7 +193,14 @@ export async function createPluginRuntime(
   pluginHost.register(
     createBlogPublicPlugin({ public_site_base_url: config.server.public_site_base_url }),
   );
-  pluginHost.register(createLocalNotesPlugin());
+  pluginHost.register(createLocalNotesPlugin({
+    resolve_workspace_scope(workspaceId) {
+      const workspace = config.workspaces.find((item) => item.id === workspaceId);
+      return workspace && isWorkspaceOwnerWritable(workspace)
+        ? noteScopeForWorkspace(config, workspaceId) ?? undefined
+        : undefined;
+    },
+  }));
   pluginHost.register(createResearchAgentPlugin({ deployment_mode: config.deployment.mode }));
   await applyOfficialPluginSettings(pluginHost, config, options.plugin_settings);
 
@@ -290,11 +305,16 @@ export interface PendingApproval {
  */
 export class ApprovalCapturingRuntime extends ToolRuntime {
   private readonly delegate: ToolRuntime;
+  private readonly resolveWorkspaceScope?: (workspaceId: string) => string | null;
   private pending: PendingApproval[] = [];
 
-  constructor(delegate: ToolRuntime) {
+  constructor(
+    delegate: ToolRuntime,
+    resolveWorkspaceScope?: (workspaceId: string) => string | null,
+  ) {
     super();
     this.delegate = delegate;
+    this.resolveWorkspaceScope = resolveWorkspaceScope;
   }
 
   override has(toolName: string): boolean {
@@ -308,15 +328,20 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
   override async invoke(ctx: RequestContext, call: ToolCall): Promise<ToolResult> {
     const result = await this.delegate.invoke(ctx, call);
     if (result.status === "pending_approval") {
-      const signature = `${call.tool_name}\u0000${JSON.stringify(call.arguments ?? {})}`;
+      const args = structuredClone(call.arguments ?? {});
+      if (call.tool_name === LOCAL_NOTES_TOOL_NAME && (args.scope === undefined || args.scope === "")) {
+        const scope = this.resolveWorkspaceScope?.(String(args.workspace_id ?? ""));
+        if (scope) args.scope = scope;
+      }
+      const signature = `${call.tool_name}\u0000${JSON.stringify(args)}`;
       const exists = this.pending.some(
         (entry) => {
-          const args = { ...entry.arguments };
+          const existingArgs = { ...entry.arguments };
           if (entry.tool_name === RESEARCH_PATCH_TOOL) {
-            delete args.mode;
-            delete args.diff_preview;
+            delete existingArgs.mode;
+            delete existingArgs.diff_preview;
           }
-          return `${entry.tool_name}\u0000${JSON.stringify(args)}` === signature;
+          return `${entry.tool_name}\u0000${JSON.stringify(existingArgs)}` === signature;
         },
       );
       if (!exists) {
@@ -324,7 +349,7 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
           call_id: typeof call.call_id === "string" ? call.call_id : "",
           tool_name: call.tool_name,
           arguments: {
-            ...structuredClone(call.arguments ?? {}),
+            ...args,
             ...(call.tool_name === RESEARCH_PATCH_TOOL && typeof result.content.diff_preview === "string"
               ? { mode: "patch", diff_preview: result.content.diff_preview }
               : {}),

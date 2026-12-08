@@ -117,6 +117,8 @@ import {
   createLlmGateway,
   createModelOverrideGateway,
   createOrchestratorDeps,
+  isPublicWorkspace,
+  isWorkspaceOwnerWritable,
   type AppServices,
   type ChatModelOverride,
   type ChatPermissionMode,
@@ -1175,14 +1177,6 @@ function decisionOf(allowed: boolean, reason: PolicyReasonCode): PolicyDecision 
   return { allowed, reason_code: reason, policy_version: POLICY_VERSION };
 }
 
-function isPublicWorkspace(visibility: string): boolean {
-  return visibility === "blog-public" || visibility.startsWith("blog-public:");
-}
-
-function isWorkspaceOwnerWritable(workspace: WorkspaceConfig): boolean {
-  return workspace.allow_owner_write && !isPublicWorkspace(workspace.visibility);
-}
-
 /**
  * 创建可测试的 HTTP 服务实例。调用方必须显式传入配置与 IPC 客户端。
  */
@@ -1321,6 +1315,13 @@ export async function createSavaletServer(
     now: clock,
     logger: savaletLogger,
   });
+  function clearMissingDefaultPartition(): void {
+    const { default_partition_id } = sessionStore.getSettings();
+    if (default_partition_id && !knowledgeOrg.findPartition(default_partition_id)) {
+      sessionStore.updateSettings({ default_partition_id: null });
+    }
+  }
+  clearMissingDefaultPartition();
   const harnessSettings =
     options.harness_settings ??
     createHarnessSettingsStore({
@@ -2032,37 +2033,36 @@ export async function createSavaletServer(
       owner && typeof body.value.partition_id === "string" && body.value.partition_id.trim().length > 0
         ? body.value.partition_id.trim()
         : null;
-    let lastTurnPartitionId: string | null = null;
+    let selectedPartition: ReturnType<typeof knowledgeOrg.findPartition>;
     if (owner) {
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
-      if (requestedPartitionId) {
-        const partition = knowledgeOrg.findPartition(requestedPartitionId);
-        if (partition && ctx.viewer.visible_scopes.includes(partition.scope)) {
-          // 仅在主人已有可见范围内收窄到目标分区（可保留 global 用于用户画像读取），绝不扩大权限。
-          const narrowed = [partition.scope];
-          if (ctx.viewer.visible_scopes.includes("global")) narrowed.push("global");
-          ctx.viewer.visible_scopes = narrowed;
-          activePartitionScope = partition.scope;
-          activePartitionOverrides = partition.rag_overrides;
-          lastTurnPartitionId = partition.id;
-          if (partition.roots.length === 1 && partition.roots[0]) {
-            ctx.location.workspace_id = partition.roots[0].workspace_id;
-          } else {
-            // 多目录分区不锁定单个 workspace_id，让 RAG、编目与目录画像自然覆盖整个分区。
-            delete ctx.location.workspace_id;
+      const matchedPartition = requestedPartitionId
+        ? knowledgeOrg.findPartition(requestedPartitionId)
+        : undefined;
+      if (matchedPartition && ctx.viewer.visible_scopes.includes(matchedPartition.scope)) {
+        // 仅在主人已有可见范围内收窄到目标分区（可保留 global 用于用户画像读取），绝不扩大权限。
+        const narrowed = [matchedPartition.scope];
+        for (const root of matchedPartition.roots) {
+          const writeScope = noteScopeForWorkspace(config, root.workspace_id);
+          if (writeScope && ctx.viewer.visible_scopes.includes(writeScope) && !narrowed.includes(writeScope)) {
+            narrowed.push(writeScope);
           }
         }
-      } else if (ctx.location.workspace_id) {
-        const matchedPartition = knowledgeOrg
-          .list()
-          .partitions.find((pt) =>
-            pt.roots.some((root) => root.workspace_id === ctx.location.workspace_id),
-          );
-        if (matchedPartition) {
-          lastTurnPartitionId = matchedPartition.id;
+        if (ctx.viewer.visible_scopes.includes("global")) narrowed.push("global");
+        ctx.viewer.visible_scopes = narrowed;
+        activePartitionScope = matchedPartition.scope;
+        activePartitionOverrides = matchedPartition.rag_overrides;
+        selectedPartition = matchedPartition;
+        if (matchedPartition.roots.length === 1 && matchedPartition.roots[0]) {
+          ctx.location.workspace_id = matchedPartition.roots[0].workspace_id;
+        } else {
+          // 多目录分区不锁定单个 workspace_id，让 RAG、编目与目录画像自然覆盖整个分区。
+          delete ctx.location.workspace_id;
         }
+      } else if (ctx.location.workspace_id) {
+        selectedPartition = knowledgeOrg.findPartitionByWorkspace(ctx.location.workspace_id);
       } else {
-        // 未显式指定分区或工作区时，遵循分区级「排除默认全局检索」设置（仅向更窄收紧，绝不扩大权限）。
+        // 未显式指定分区或工作区（含历史会话引用了已删除分区）时，遵循分区级「排除默认全局检索」设置。
         const { partitions } = knowledgeOrg.list();
         const excludedScopes = new Set(
           partitions
@@ -2173,7 +2173,9 @@ export async function createSavaletServer(
 
     let emittedDelta = false;
     let capturedRouteReason: string | undefined;
-    const capturing = new ApprovalCapturingRuntime(runtime.tools);
+    const capturing = new ApprovalCapturingRuntime(
+      runtime.tools, (workspaceId) => noteScopeForWorkspace(config, workspaceId),
+    );
     const effectiveTools =
       permissionMode === "read_only" ? new ReadOnlyToolRuntime(capturing) : capturing;
     const activeBaseLlm =
@@ -2214,10 +2216,41 @@ export async function createSavaletServer(
               !runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID))) {
           return notes;
         }
-        const writableIds = config.workspaces.filter(isWorkspaceOwnerWritable).map(({ id }) => id);
-        return [...notes,
-          `默认可写笔记产出工作区为 ${DEFAULT_NOTES_WORKSPACE_ID}。当前可写工作区 ID：${writableIds.join("、") || "无"}。只读工作区不可编辑，每次写入均需人工明确确认。`,
+        const loopScopes = new Set(loopCtx.viewer.visible_scopes);
+        const writableWorkspaces = config.workspaces.filter((ws) => {
+          if (!isWorkspaceOwnerWritable(ws)) return false;
+          const writeScope = noteScopeForWorkspace(config, ws.id);
+          return writeScope !== null && loopScopes.has(writeScope);
+        });
+        const writableTargets = writableWorkspaces.map(
+          ({ id }) => `${id} (scope: ${noteScopeForWorkspace(config, id)})`,
+        );
+        const defaultTarget = writableWorkspaces.some(({ id }) => id === DEFAULT_NOTES_WORKSPACE_ID)
+          ? `默认可写笔记产出工作区为 ${DEFAULT_NOTES_WORKSPACE_ID}。`
+          : "";
+        const guidance = [
+          `${defaultTarget}当前可写工作区（workspace_id 和 scope）：${writableTargets.join("、") || "无"}。只读工作区不可编辑。受控笔记工具仅支持 .md / .markdown / .txt 文本笔记，禁止执行 Shell 或运行代码，每次写入均需人工明确确认。`,
         ];
+        if (selectedPartition) {
+          const { name, scope, roots: partitionRoots } = selectedPartition;
+          const roots = partitionRoots.map(({ workspace_id }) => {
+            const workspace = config.workspaces.find(({ id }) => id === workspace_id);
+            const writeScope = noteScopeForWorkspace(config, workspace_id);
+            const writable =
+              workspace !== undefined &&
+              isWorkspaceOwnerWritable(workspace) &&
+              writeScope !== null &&
+              loopScopes.has(writeScope);
+            return {
+              writable,
+              label: `${workspace_id} (scope: ${writeScope ?? workspace?.visibility ?? scope}，${writable ? "可写" : "只读"})`,
+            };
+          });
+          guidance.push(
+            `当前对话工作区为「${name}」（${roots.some(({ writable }) => writable) ? "可写" : "只读"}）。根工作区：${roots.map(({ label }) => label).join("、") || "无"}。`,
+          );
+        }
+        return [...notes, ...guidance];
       },
       ...(effectiveLlm ? { llm: effectiveLlm } : {}),
       userProfile: effectiveUserProfile,
@@ -2347,7 +2380,7 @@ export async function createSavaletServer(
           user_message: recordedMessage,
           user_created_at: ctx.received_at,
           answer,
-          partition_id: lastTurnPartitionId,
+          partition_id: selectedPartition?.id ?? null,
           ...(capturedRouteReason ? { route_reason: capturedRouteReason } : {}),
         });
         sessionContext = {
@@ -2651,6 +2684,7 @@ export async function createSavaletServer(
     ]);
     const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
     knowledgeOrg.syncWithWorkspaces(config.workspaces);
+    clearMissingDefaultPartition();
     const ctx = ownerContext({}, "");
     activeAudit.record(
       ctx,
@@ -3955,6 +3989,7 @@ export async function createSavaletServer(
       ]);
       const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
       const deleted = knowledgeOrg.deletePartition(partitionId);
+      clearMissingDefaultPartition();
       const ctx = ownerContext({}, "");
       activeAudit.record(
         ctx,
@@ -4916,10 +4951,14 @@ export async function createSavaletServer(
         sendFailure(res, 403, "ACTION_FORBIDDEN");
         return;
       }
+      const requestedScope = body.value.scope;
+      const scopeRequired = isPatch || (requestedScope !== undefined && requestedScope !== "");
+      if (scopeRequired && requestedScope !== scope) {
+        return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+      }
       const ctx = ownerContext({ workspace_id: workspaceId }, "");
       if (isPatch) {
         const { rel_path, target_text, replacement_text, reason } = body.value;
-        if (body.value.scope !== scope) return sendFailure(res, 403, "SCOPE_FORBIDDEN");
         if (typeof rel_path !== "string" || typeof target_text !== "string" ||
             typeof replacement_text !== "string" || (reason !== undefined && typeof reason !== "string")) {
           return sendFailure(res, 400, "INVALID_ARGUMENTS");
@@ -5065,17 +5104,30 @@ export async function createSavaletServer(
           return;
         }
         const rawTokens = body.value.auto_compact_tokens;
-        if (typeof rawTokens !== "number" && typeof rawTokens !== "string") {
-          sendFailure(res, 400, "INVALID_THRESHOLD");
+        const rawPartitionId = body.value.default_partition_id;
+        if (rawTokens === undefined && rawPartitionId === undefined) {
+          sendFailure(res, 400, "INVALID_ARGUMENTS");
           return;
         }
-        const parsed =
-          typeof rawTokens === "number" ? rawTokens : Number.parseInt(rawTokens.trim(), 10);
-        if (!Number.isFinite(parsed)) {
-          sendFailure(res, 400, "INVALID_THRESHOLD");
-          return;
+        let tokens: number | undefined;
+        if (rawTokens !== undefined) {
+          if (typeof rawTokens !== "number" && typeof rawTokens !== "string") {
+            return sendFailure(res, 400, "INVALID_THRESHOLD");
+          }
+          tokens = typeof rawTokens === "number" ? rawTokens : Number.parseInt(rawTokens.trim(), 10);
+          if (!Number.isFinite(tokens)) return sendFailure(res, 400, "INVALID_THRESHOLD");
         }
-        const nextSettings = sessionStore.updateSettings({ auto_compact_tokens: parsed });
+        if (rawPartitionId !== undefined && rawPartitionId !== null && typeof rawPartitionId !== "string") {
+          return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        }
+        const partitionId = rawPartitionId === "" ? null : rawPartitionId;
+        if (partitionId && !knowledgeOrg.findPartition(partitionId)) {
+          return sendFailure(res, 404, "PARTITION_NOT_FOUND");
+        }
+        const nextSettings = sessionStore.updateSettings({
+          ...(tokens !== undefined ? { auto_compact_tokens: tokens } : {}),
+          ...(partitionId !== undefined ? { default_partition_id: partitionId } : {}),
+        });
         sendJson(res, 200, {
           settings: nextSettings,
           presets: COMPACT_THRESHOLD_PRESETS,
@@ -5159,11 +5211,16 @@ export async function createSavaletServer(
           sendFailure(res, body.status, body.error ?? "INVALID_BODY");
           return;
         }
+        const rawPartitionId = body.value.partition_id;
+        const partitionId = rawPartitionId === "" ? null : rawPartitionId;
+        if (typeof partitionId === "string" && !knowledgeOrg.findPartition(partitionId)) {
+          return sendFailure(res, 404, "PARTITION_NOT_FOUND");
+        }
         try {
           const updated = sessionStore.updateSession(sessionId, {
             ...(typeof body.value.title === "string" ? { title: body.value.title } : {}),
-            ...(body.value.partition_id === null || typeof body.value.partition_id === "string"
-              ? { partition_id: body.value.partition_id }
+            ...(partitionId === null || typeof partitionId === "string"
+              ? { partition_id: partitionId }
               : {}),
             ...(typeof body.value.archived === "boolean" ? { archived: body.value.archived } : {}),
             ...(body.value.auto_compact_tokens === null ||

@@ -897,6 +897,7 @@ export async function confirmNote(input: NoteConfirmInput): Promise<NoteConfirmR
         }
       : {
           ...target,
+          ...(typeof input.scope === "string" && input.scope.length > 0 ? { scope: input.scope } : {}),
           content: typeof input.content === "string" ? input.content : "",
           mode: input.mode === "append" ? "append" : "create",
         }),
@@ -921,6 +922,11 @@ export async function fetchSessions(options?: {
     sessions: Array.isArray(payload.sessions) ? (payload.sessions as SessionListPayload["sessions"]) : [],
     settings: {
       auto_compact_tokens: numberOf(settings?.auto_compact_tokens) ?? 64_000,
+      default_partition_id:
+        typeof settings?.default_partition_id === "string" &&
+        settings.default_partition_id.trim().length > 0
+          ? settings.default_partition_id.trim()
+          : null,
     },
     presets: Array.isArray(payload.presets)
       ? (payload.presets as number[]).filter((v) => typeof v === "number" && Number.isFinite(v))
@@ -986,13 +992,19 @@ export async function exportPersistedSession(
 }
 
 export async function updateSessionSettings(
-  autoCompactTokens: number,
+  patchOrTokens:
+    | number
+    | { auto_compact_tokens?: number; default_partition_id?: string | null },
 ): Promise<{ settings: SessionSettings; presets: number[] }> {
+  const body =
+    typeof patchOrTokens === "number"
+      ? { auto_compact_tokens: patchOrTokens }
+      : patchOrTokens;
   return requestJson<{ settings: SessionSettings; presets: number[] }>(
     "/api/admin/sessions/settings",
     {
       method: "PATCH",
-      body: JSON.stringify({ auto_compact_tokens: autoCompactTokens }),
+      body: JSON.stringify(body),
     },
   );
 }

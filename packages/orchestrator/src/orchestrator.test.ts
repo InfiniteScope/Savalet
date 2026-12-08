@@ -690,6 +690,45 @@ test("guest note write inside AGENT_LOOP is denied and reported", async () => {
   assert.match(answer.text, /部分工具调用被安全策略拒绝/);
 });
 
+test("AGENT_LOOP reports repeated policy denial and includes evidence only when collected", async (t) => {
+  for (const collectEvidence of [false, true]) {
+    await t.test(collectEvidence ? "with evidence" : "without evidence", async () => {
+      const noteCall = {
+        tool_name: "local_notes.write",
+        arguments: { workspace_id: "ws_notes", rel_path: "notes/demo.md", content: "draft" },
+      };
+      const llm = new MockLlmGateway({
+        replies: [
+          { tool_calls: [
+            ...(collectEvidence
+              ? [{ call_id: "search", tool_name: "knowledge.search", arguments: { query: "tarjan" } }]
+              : []),
+            { call_id: "deny_first", ...noteCall },
+          ] },
+          { tool_calls: [{ call_id: "deny_second", ...noteCall }] },
+          { text: "The loop should stop before this call." },
+        ],
+      });
+      const answer = await handleRequest(
+        guestCtx("跨时间对比一下这些文章的变化"),
+        { ipc: makeDataset(), llm },
+      );
+      const denial = "部分工具调用连续被安全策略拒绝，已停止继续尝试。";
+      assert.equal(answer.route, "AGENT_LOOP");
+      assert.equal(llm.callCount, 2);
+      assert.ok(answer.warnings.includes("TOOL_DENIED_REPEATED"));
+      assert.ok(!answer.warnings.includes("BUDGET_EXHAUSTED"));
+      assert.doesNotMatch(answer.text, /注意：|已达到本次执行预算上限/);
+      assert.deepEqual(answer.evidence_ids, collectEvidence ? ["ev_pub"] : []);
+      if (collectEvidence) {
+        assert.ok(answer.text.startsWith(`${denial}\n\n已收集到的参考证据：\n- [ev_pub]`));
+      } else {
+        assert.equal(answer.text, denial);
+      }
+    });
+  }
+});
+
 test("CORPUS_PROFILE samples representative originals before generation", async () => {
   const profile: CorpusProfile = {
     scope: "blog-public",

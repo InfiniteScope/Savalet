@@ -416,6 +416,7 @@ export function App() {
   const [activeCheckpoints, setActiveCheckpoints] = useState<CompactionCheckpoint[]>([]);
   const [expandedCheckpointId, setExpandedCheckpointId] = useState<string | null>(null);
   const [autoCompactTokens, setAutoCompactTokens] = useState<number>(64_000);
+  const [defaultPartitionId, setDefaultPartitionId] = useState<string | null>(null);
   const [thresholdPresets, setThresholdPresets] = useState<number[]>([
     32_000, 48_000, 64_000, 96_000, 128_000,
   ]);
@@ -676,6 +677,11 @@ export function App() {
       const payload = await fetchSessions();
       setSavedSessions(payload.sessions);
       setAutoCompactTokens(payload.settings.auto_compact_tokens);
+      const nextDefaultPartition = payload.settings.default_partition_id ?? null;
+      setDefaultPartitionId(nextDefaultPartition);
+      if (!sessionsBootstrappedRef.current && payload.sessions.length === 0 && nextDefaultPartition) {
+        setActivePartitionId((cur) => (cur ? cur : nextDefaultPartition));
+      }
       if (payload.presets.length > 0) setThresholdPresets(payload.presets);
       return payload.sessions;
     } catch {
@@ -720,7 +726,12 @@ export function App() {
         setApprovalStatus("");
         setSelectedEvidenceId(null);
         setCenterView("chat");
-        if (detail.settings) setAutoCompactTokens(detail.settings.auto_compact_tokens);
+        if (detail.settings) {
+          setAutoCompactTokens(detail.settings.auto_compact_tokens);
+          if (detail.settings.default_partition_id !== undefined) {
+            setDefaultPartitionId(detail.settings.default_partition_id ?? null);
+          }
+        }
       } catch (error) {
         showToast(describeError(error, "加载历史对话失败"), "error");
       }
@@ -895,7 +906,11 @@ export function App() {
     setMessages([]);
     setSessionId(freshId);
     rememberSessionId(freshId);
-    setActivePartitionId("");
+    const rememberedPartition =
+      defaultPartitionId && knowledgePartitions.some((p) => p.id === defaultPartitionId)
+        ? defaultPartitionId
+        : "";
+    setActivePartitionId(rememberedPartition);
     setActiveSessionStats(null);
     setActiveCheckpoints([]);
     setExpandedCheckpointId(null);
@@ -910,7 +925,56 @@ export function App() {
     }
     setCenterView("chat");
     showToast("已开启新会话");
-  }, [harnessSettings, showToast]);
+  }, [defaultPartitionId, harnessSettings, knowledgePartitions, showToast]);
+
+  const handleSelectConversationPartition = useCallback(
+    async (nextPartitionId: string, options?: { rememberDefault?: boolean }) => {
+      const normalized = nextPartitionId.trim();
+      setActivePartitionId(normalized);
+      const partitionName =
+        normalized.length > 0
+          ? (knowledgePartitions.find((item) => item.id === normalized)?.name ?? normalized)
+          : "全部知识库";
+
+      const isPersistedSession = savedSessions.some((item) => item.session_id === sessionId);
+      let sessionSaved = true;
+      if (ownerView && isPersistedSession) {
+        try {
+          await updatePersistedSession(sessionId, { partition_id: normalized || null });
+          setSavedSessions((prev) =>
+            prev.map((item) =>
+              item.session_id === sessionId ? { ...item, partition_id: normalized || null } : item,
+            ),
+          );
+        } catch (error) {
+          sessionSaved = false;
+          showToast(describeError(error, "保存当前对话工作区失败"), "error");
+        }
+      }
+
+      if (ownerView && options?.rememberDefault !== false) {
+        setDefaultPartitionId(normalized || null);
+        try {
+          const res = await updateSessionSettings({ default_partition_id: normalized || null });
+          setDefaultPartitionId(res.settings.default_partition_id ?? null);
+          if (sessionSaved) {
+            showToast(
+              normalized
+                ? `本对话已切换至「${partitionName}」（新对话将默认沿用）`
+                : "本对话已切换至「全部知识库」（新对话将默认沿用）",
+            );
+          }
+        } catch (error) {
+          if (sessionSaved) {
+            showToast(describeError(error, "保存默认工作区偏好失败"), "error");
+          }
+        }
+      } else if (sessionSaved) {
+        showToast(normalized ? `本对话已限定工作区「${partitionName}」` : "本对话已切换至「全部知识库」");
+      }
+    },
+    [knowledgePartitions, ownerView, savedSessions, sessionId, showToast],
+  );
 
   // 全局高频快捷键：Ctrl+N 新建对话 / Ctrl+K 搜索对话 / Ctrl+, 打开设置 / Ctrl+Shift+G 证据辅助线
   useEffect(() => {
@@ -1637,12 +1701,13 @@ export function App() {
   const handleDeletePartition = useCallback(
     async (partitionId: string): Promise<void> => {
       await deleteKnowledgePartition(partitionId);
-      if (activePartitionId === partitionId) setActivePartitionId("");
+      setActivePartitionId((cur) => (cur === partitionId ? "" : cur));
+      setDefaultPartitionId((cur) => (cur === partitionId ? null : cur));
       await loadKnowledgeOrg();
       setCatalogRefreshToken((token) => token + 1);
       showToast("分区已解绑，本机磁盘文件未被删除。");
     },
-    [activePartitionId, loadKnowledgeOrg, showToast],
+    [loadKnowledgeOrg, showToast],
   );
 
   const handleRemovePartitionRoot = useCallback(
@@ -2821,8 +2886,7 @@ export function App() {
                     }
                     onClick={() => {
                       if (activePartition) {
-                        setActivePartitionId("");
-                        showToast("已恢复检索范围为全部知识库");
+                        void handleSelectConversationPartition("", { rememberDefault: true });
                       } else if (ownerView) {
                         setRightTab("knowledge");
                         setRightOpen(true);
@@ -3143,6 +3207,10 @@ export function App() {
                   }}
                   permissionMode={permissionMode}
                   onPermissionModeChange={setPermissionMode}
+                  partitions={knowledgePartitions}
+                  activePartitionId={activePartitionId}
+                  defaultPartitionId={defaultPartitionId}
+                  onSelectPartition={(pid) => void handleSelectConversationPartition(pid, { rememberDefault: true })}
                   strictGrounding={strictGrounding}
                   onStrictGroundingChange={setStrictGrounding}
                   attachments={attachments}
@@ -3315,7 +3383,7 @@ export function App() {
                   ]);
                 }}
                 onSelectChatPartition={(pid) => {
-                  setActivePartitionId(pid);
+                  void handleSelectConversationPartition(pid, { rememberDefault: true });
                   setCenterView("chat");
                 }}
                 onCreateGroup={handleCreateGroup}

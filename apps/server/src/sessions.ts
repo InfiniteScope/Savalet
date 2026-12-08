@@ -126,6 +126,7 @@ export interface SessionSummaryItem {
 export interface SessionSettings {
   auto_compact_tokens: number;
   min_tail_turns?: number;
+  default_partition_id: string | null;
 }
 
 export interface SessionProjection {
@@ -163,7 +164,7 @@ export class SessionStoreError extends Error {
 
 export interface SessionStore {
   getSettings(): SessionSettings;
-  updateSettings(patch: { auto_compact_tokens?: number; min_tail_turns?: number }): SessionSettings;
+  updateSettings(patch: Partial<SessionSettings>): SessionSettings;
   listSessions(options?: { include_archived?: boolean; only_archived?: boolean }): SessionSummaryItem[];
   getSession(sessionId: string): { session: PersistedSession; stats: SessionContextStats } | null;
   createSession(input?: {
@@ -376,6 +377,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       compactionConfig.auto_compact_tokens,
       DEFAULT_AUTO_COMPACT_TOKENS,
     ),
+    default_partition_id: null,
   };
 
   function settingsPath(): string {
@@ -393,12 +395,13 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       try {
         const raw = JSON.parse(readFileSync(settingsPath(), "utf8")) as Record<string, unknown>;
         if (typeof raw?.auto_compact_tokens === "number") {
-          settings = {
-            auto_compact_tokens: clampAutoCompactTokens(
-              raw.auto_compact_tokens,
-              settings.auto_compact_tokens,
-            ),
-          };
+          settings.auto_compact_tokens = clampAutoCompactTokens(
+            raw.auto_compact_tokens,
+            settings.auto_compact_tokens,
+          );
+        }
+        if (typeof raw?.default_partition_id === "string" && raw.default_partition_id.length > 0) {
+          settings.default_partition_id = raw.default_partition_id;
         }
       } catch {
         // 忽略损坏的设置文件，回退默认值。
@@ -448,9 +451,9 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     atomicWriteJson(sessionFilePath(session.session_id), session);
   }
 
-  function saveSettings(): void {
+  function saveSettings(next: SessionSettings): void {
     if (!persist) return;
-    atomicWriteJson(settingsPath(), settings);
+    atomicWriteJson(settingsPath(), next);
   }
 
   function effectiveThresholdFor(session: PersistedSession): number {
@@ -561,26 +564,28 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       return { ...settings };
     },
 
-    updateSettings(patch: { auto_compact_tokens?: number; min_tail_turns?: number }): SessionSettings {
+    updateSettings(patch: Partial<SessionSettings>): SessionSettings {
+      const next = { ...settings };
       let dirty = false;
       if (patch.auto_compact_tokens !== undefined) {
-        settings = {
-          ...settings,
-          auto_compact_tokens: clampAutoCompactTokens(
-            patch.auto_compact_tokens,
-            settings.auto_compact_tokens,
-          ),
-        };
+        next.auto_compact_tokens = clampAutoCompactTokens(
+          patch.auto_compact_tokens,
+          settings.auto_compact_tokens,
+        );
         dirty = true;
       }
       if (typeof patch.min_tail_turns === "number" && Number.isFinite(patch.min_tail_turns)) {
-        const clampedTail = Math.max(2, Math.min(8, Math.round(patch.min_tail_turns)));
-        compactionConfig.min_tail_turns = clampedTail;
-        settings = { ...settings, min_tail_turns: clampedTail };
+        next.min_tail_turns = Math.max(2, Math.min(8, Math.round(patch.min_tail_turns)));
+        dirty = true;
+      }
+      if (patch.default_partition_id !== undefined) {
+        next.default_partition_id = patch.default_partition_id || null;
         dirty = true;
       }
       if (dirty) {
-        saveSettings();
+        saveSettings(next);
+        if (next.min_tail_turns !== undefined) compactionConfig.min_tail_turns = next.min_tail_turns;
+        settings = next;
       }
       return { ...settings };
     },

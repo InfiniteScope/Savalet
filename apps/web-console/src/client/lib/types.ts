@@ -514,6 +514,7 @@ export interface SessionSummaryItem {
 
 export interface SessionSettings {
   auto_compact_tokens: number;
+  default_partition_id?: string | null;
 }
 
 export interface SessionListPayload {

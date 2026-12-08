@@ -27,6 +27,8 @@ export type PolicyAction =
 export interface PolicyTarget {
   scope?: string;
   rel_path?: string;
+  /** Canonical scope from the workspace configuration, or null for an ineligible workspace. */
+  workspace_scope?: string | null;
 }
 
 const KNOWN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
@@ -393,7 +395,7 @@ export function evaluatePolicy(
 
     // 6. 受控笔记/备注写入必须逐次人工确认（D012）。
     if (action === "note.write") {
-      if (!target.scope) {
+      if (!target.scope || (target.workspace_scope !== undefined && target.scope !== target.workspace_scope)) {
         return deny("SCOPE_FORBIDDEN");
       }
       if (!normalizedRelPath) {

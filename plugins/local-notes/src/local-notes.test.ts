@@ -130,6 +130,74 @@ test("guest cannot use local_notes.write", async () => {
   assert.equal(result.content.reason_code, "ACTION_FORBIDDEN");
 });
 
+test("local_notes.write infers workspace scope and still checks the exact target in policy", async () => {
+  const { ipc, calls } = makeIpc();
+  const runtime = new ToolRuntime();
+  const host = new PluginHost({ tool_runtime: runtime, ipc });
+  const plugin = createLocalNotesPlugin({
+    resolve_workspace_scope: (workspaceId) => workspaceId === "ws_notes" ? "ws:notes" : undefined,
+  });
+  host.register(plugin);
+  await host.enable("local-notes");
+
+  const descriptor = runtime.listTools().find(({ name }) => name === LOCAL_NOTES_TOOL_NAME);
+  assert.deepEqual(descriptor?.parameters.required, ["workspace_id", "rel_path", "content"]);
+  const args = { workspace_id: "ws_notes", rel_path: "notes/demo.md", content: "draft" };
+  const invoke = (ctx: RequestContext, overrides: Record<string, unknown> = {}) => runtime.invoke(ctx, {
+    call_id: "call_note_scope",
+    tool_name: LOCAL_NOTES_TOOL_NAME,
+    arguments: { ...args, ...overrides },
+  });
+  const owner = ownerCtx(["ws:notes", "ws:other", "blog-public"]);
+  for (const scopeArgs of [{}, { scope: "" }, { scope: "ws:notes" }]) {
+    const result = await invoke(owner, scopeArgs);
+    assert.equal(result.status, "pending_approval");
+    assert.equal(result.content.reason_code, "APPROVAL_REQUIRED");
+  }
+
+  for (const overrides of [
+    { scope: "ws:outside" },
+    { scope: "ws:other" },
+    { workspace_id: "ws_unknown" },
+    { workspace_id: "ws_read_only", scope: "ws:notes" },
+    { workspace_id: "ws_public", scope: "blog-public" },
+  ]) {
+    const result = await invoke(owner, overrides);
+    assert.equal(result.status, "denied");
+    assert.equal(result.content.reason_code, "SCOPE_FORBIDDEN");
+  }
+  const narrowed = await invoke(ownerCtx(["ws:other"]));
+  assert.equal(narrowed.status, "denied");
+  assert.equal(narrowed.content.reason_code, "SCOPE_FORBIDDEN");
+  const guest = await invoke(guestCtx());
+  assert.equal(guest.status, "denied");
+  assert.equal(guest.content.reason_code, "ACTION_FORBIDDEN");
+  const invalid = await invoke(owner, { scope: 42 });
+  assert.equal(invalid.status, "failed");
+  assert.equal(invalid.content.reason_code, "INVALID_ARGUMENTS");
+  assert.equal(calls.length, 0);
+});
+
+test("local_notes.write keeps scope required without a workspace resolver", async () => {
+  const { ipc } = makeIpc();
+  const runtime = new ToolRuntime();
+  const host = new PluginHost({ tool_runtime: runtime, ipc });
+  host.register(createLocalNotesPlugin());
+  await host.enable("local-notes");
+
+  const descriptor = runtime.listTools().find(({ name }) => name === LOCAL_NOTES_TOOL_NAME);
+  assert.deepEqual(descriptor?.parameters.required, ["workspace_id", "scope", "rel_path", "content"]);
+  for (const scope of [undefined, ""]) {
+    const result = await runtime.invoke(ownerCtx(), {
+      call_id: "call_note_legacy",
+      tool_name: LOCAL_NOTES_TOOL_NAME,
+      arguments: { workspace_id: "ws_notes", scope, rel_path: "notes/demo.md", content: "draft" },
+    });
+    assert.equal(result.status, "denied");
+    assert.equal(result.content.reason_code, "SCOPE_FORBIDDEN");
+  }
+});
+
 test("disabling local-notes removes local_notes.write from ToolRuntime", async () => {
   const { ipc } = makeIpc();
   const runtime = new ToolRuntime();

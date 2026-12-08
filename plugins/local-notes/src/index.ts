@@ -107,6 +107,7 @@ export interface LocalNoteWriteResult {
 
 export interface LocalNotesPluginOptions {
   approval_prompt?: (relPath: string) => string;
+  resolve_workspace_scope?: (workspaceId: string) => string | undefined;
 }
 
 interface AuditDraft {
@@ -478,6 +479,25 @@ export function createLocalNotesPlugin(
     typeof options.approval_prompt === "function"
       ? options.approval_prompt
       : defaultApprovalPrompt;
+  const resolveWorkspaceScope = options.resolve_workspace_scope;
+
+  async function requestApproval(
+    _ctx: RequestContext,
+    args: Record<string, unknown>,
+  ): Promise<ToolResult> {
+    const relPath = typeof args.rel_path === "string" ? args.rel_path.slice(0, 200) : "";
+    return {
+      call_id: "",
+      status: "pending_approval",
+      content: {
+        reason_code: "APPROVAL_REQUIRED",
+        approval_prompt: promptFor(relPath),
+        confirmed_by_human: false,
+      },
+      evidence_ids: [],
+      truncated: false,
+    };
+  }
 
   const tool: PluginToolDefinition = {
     name: LOCAL_NOTES_TOOL_NAME,
@@ -493,7 +513,9 @@ export function createLocalNotesPlugin(
         content: { type: "string", minLength: 1, maxLength: 65536 },
         mode: { type: "string", enum: ["create", "append"] },
       },
-      required: ["workspace_id", "scope", "rel_path", "content"],
+      required: resolveWorkspaceScope
+        ? ["workspace_id", "rel_path", "content"]
+        : ["workspace_id", "scope", "rel_path", "content"],
       additionalProperties: false,
     },
     validate: (args) => [
@@ -503,7 +525,9 @@ export function createLocalNotesPlugin(
         max: 128,
         pattern: WORKSPACE_ID_PATTERN,
       }),
-      ...textArgument(args, "scope", { required: true, min: 1, max: 128 }),
+      ...(resolveWorkspaceScope && (args.scope === undefined || args.scope === "")
+        ? []
+        : textArgument(args, "scope", { required: true, min: 1, max: 128 })),
       ...textArgument(args, "rel_path", { required: true, min: 1, max: 512 }),
       ...textArgument(args, "content", { required: true, min: 1, max: 65536 }),
       ...(args.mode === undefined || args.mode === "create" || args.mode === "append"
@@ -511,28 +535,18 @@ export function createLocalNotesPlugin(
         : [{ field: "mode", message: "参数 mode 必须是 create 或 append" }]),
     ],
     resolveTarget: (args) => {
-      const scope = typeof args.scope === "string" ? args.scope : undefined;
+      const explicitScope = typeof args.scope === "string" ? args.scope : undefined;
+      const workspaceScope = resolveWorkspaceScope?.(String(args.workspace_id ?? ""));
+      const scope = resolveWorkspaceScope ? explicitScope || workspaceScope : explicitScope;
       const relPath = typeof args.rel_path === "string" ? args.rel_path : undefined;
       return {
         ...(scope !== undefined ? { scope } : {}),
+        ...(resolveWorkspaceScope ? { workspace_scope: workspaceScope || null } : {}),
         ...(relPath !== undefined ? { rel_path: relPath } : {}),
       };
     },
-    async execute(_ctx, args): Promise<ToolResult> {
-      // 防御性实现：即使未来策略误放行，本工具也绝不直接落盘。
-      const relPath = typeof args.rel_path === "string" ? args.rel_path.slice(0, 200) : "";
-      return {
-        call_id: "",
-        status: "pending_approval",
-        content: {
-          reason_code: "APPROVAL_REQUIRED",
-          approval_prompt: promptFor(relPath),
-          confirmed_by_human: false,
-        },
-        evidence_ids: [],
-        truncated: false,
-      };
-    },
+    ...(resolveWorkspaceScope ? { prepareApproval: requestApproval } : {}),
+    execute: requestApproval,
   };
 
   return {
