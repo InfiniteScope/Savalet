@@ -2996,18 +2996,21 @@ export function App() {
 
                                   {!message.streaming ? (
                                     <div className="v2-msg-foot">
-                                      <span className="v2-muted-caption">
-                                        {usageText(message.usage) ||
-                                          (serverRole === "owner" ? "主人工作台" : "公开访客")}
-                                      </span>
-                                      {ownerView && message.calibration?.level === "weak" ? (
-                                        <span className="v2-cal-pill">弱参考</span>
-                                      ) : null}
+                                      <div className="v2-msg-foot-meta">
+                                        <span className="v2-muted-caption">
+                                          {usageText(message.usage) ||
+                                            (serverRole === "owner" ? "主人工作台" : "公开访客")}
+                                        </span>
+                                        {ownerView && message.calibration?.level === "weak" ? (
+                                          <span className="v2-cal-pill">弱参考</span>
+                                        ) : null}
+                                      </div>
                                       {message.evidences.length > 0 ||
                                       message.evidenceIds.length > 0 ? (
                                         <button
                                           type="button"
                                           className="v2-source-btn"
+                                          title="打开右侧证据抽屉查看引用原文，也可点击正文角标直接定位"
                                           onClick={() => {
                                             setRightTab("evidence");
                                             setRightOpen(true);
@@ -3017,9 +3020,9 @@ export function App() {
                                             if (firstId) setSelectedEvidenceId(firstId);
                                           }}
                                         >
-                                          已引用{" "}
+                                          引用{" "}
                                           {message.evidences.length || message.evidenceIds.length}{" "}
-                                          处原文证据 · 点击角标定位
+                                          处原文
                                         </button>
                                       ) : null}
                                       {ownerView && !message.error && message.text.trim() ? (
