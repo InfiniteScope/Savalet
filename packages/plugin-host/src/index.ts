@@ -187,6 +187,7 @@ export function matchesHookMatcher(
 ): boolean {
   const value = typeof matcher === "string" ? matcher.trim() : "";
   if (value.length === 0 || value === "*") return true;
+  if (value === "AGENT_LOOP") return payload.route === value;
   const separator = value.indexOf(":");
   if (separator <= 0) return false;
   const kind = value.slice(0, separator);
@@ -416,6 +417,7 @@ export class PluginHost {
     event: string,
     ctx: RequestContext,
     payload: Readonly<Record<string, unknown>> = {},
+    onlyMatcher?: string,
   ): Promise<PluginHookDispatchResult> {
     if (!ALLOWED_HOOK_EVENTS.has(event)) {
       return { notes: [], warnings: [], handlers: 0 };
@@ -424,7 +426,7 @@ export class PluginHost {
     for (const [pluginId, record] of this.records) {
       if (!record.enabled) continue;
       for (const binding of record.hooks) {
-        if (binding.event !== event) continue;
+        if (binding.event !== event || (onlyMatcher && binding.matcher !== onlyMatcher)) continue;
         if (!matchesHookMatcher(binding.matcher, ctx, payload)) continue;
         bindings.push({
           plugin_id: pluginId,

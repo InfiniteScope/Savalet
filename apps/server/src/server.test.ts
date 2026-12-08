@@ -13,7 +13,7 @@ import type {
   UserProfileExport,
   UserProfileStatus,
 } from "@savalet/contracts";
-import { createMockSavaletdClient } from "@savalet/contracts";
+import { buildDocumentOutline, createMockSavaletdClient } from "@savalet/contracts";
 import { createMockLlmGateway, MockLlmGateway } from "@savalet/llm-gateway";
 import { createDefaultAppServices, createPluginRuntime, type PluginRuntime } from "./runtime.ts";
 import { createAnnotationStore, type AnnotationStore } from "@savalet/annotations";
@@ -193,9 +193,10 @@ test("health reports service, IPC and plugin state without secrets", async (t) =
   const plugins = body.plugins as Array<{ id: string; enabled: boolean }>;
   assert.deepEqual(
     plugins.map((plugin) => plugin.id).sort(),
-    ["blog-public", "local-notes"],
+    ["blog-public", "local-notes", "research-agent"],
   );
-  assert.ok(plugins.every((plugin) => plugin.enabled));
+  assert.deepEqual(plugins.filter((plugin) => plugin.enabled).map((plugin) => plugin.id).sort(),
+    ["blog-public", "local-notes"]);
   assert.ok(!JSON.stringify(body).includes(OWNER_TOKEN));
 });
 
@@ -960,15 +961,15 @@ test("owner plugin controls revoke live tools and hooks and restore persisted se
   assert.ok(blog.tools.includes("blog.search"));
   assert.ok(blog.hooks.some((hook: { event: string }) => hook.event === "context.assemble"));
   assert.equal(notes.toggleable, true);
-  assert.equal(research.installed, false);
+  assert.equal(research.installed, true);
+  assert.equal(research.toggleable, true);
+  assert.equal(research.enabled, false);
   assert.equal(dock.planned, true);
   assert.equal(dock.toggleable, false);
   assert.equal((await patch("third-party", { enabled: true })).status, 404);
-  for (const id of ["research-agent", "harness-dock"]) {
-    const response = await patch(id, { enabled: true });
-    assert.equal(response.status, 400);
-    assert.equal((await response.json()).error, "PLUGIN_NOT_AVAILABLE");
-  }
+  const dockResponse = await patch("harness-dock", { enabled: true });
+  assert.equal(dockResponse.status, 400);
+  assert.equal((await dockResponse.json()).error, "PLUGIN_NOT_AVAILABLE");
   assert.equal((await patch("blog-public", { enabled: "false" })).status, 400);
 
   const off = await patch("blog-public", { enabled: false, settings: { compact: true } });
@@ -1013,20 +1014,184 @@ test("owner plugin controls revoke live tools and hooks and restore persisted se
   assert.equal(server.runtime.tools.has("blog.search"), true);
 });
 
-test("server mode locks local notes even with persisted enablement, and detects newly registered official plugins", async (t) => {
+test("research agent toggles live, publishes a read-only patch approval, and backs up the confirmed note", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-research-http-"));
+  const settings = join(notesRoot, "data", "plugin-settings.json");
+  const rel_path = "research.md";
+  const note = join(notesRoot, rel_path);
+  const original = "# Results\r\nold result\r\n";
+  writeFileSync(note, original);
+  const args = {
+    workspace_id: "ws_notes", scope: "ws:notes", rel_path,
+    target_text: "old result", replacement_text: "revised result", reason: "Correct the finding",
+  };
+  const { server, base, calls } = await startServer(t, {
+    notesRoot, plugin_settings_path: settings,
+    handler: async (ctx, deps) => {
+      const { tools } = deps as { tools: PluginRuntime["tools"] };
+      const call = { call_id: "patch", tool_name: "research.patch_note", arguments: args };
+      const result = await tools.invoke(ctx, call);
+      assert.equal(result.status, ctx.viewer.role === "owner" ? "pending_approval" : "denied");
+      if (ctx.viewer.role === "owner") await tools.invoke(ctx, { ...call, call_id: "duplicate" });
+      return answer("Review the proposed change.");
+    },
+  });
+  const headers = { Authorization: "Bearer " + OWNER_TOKEN };
+  const plugins = "/api/admin/plugins";
+  const confirm = "/api/admin/notes/confirm";
+  const toggle = (enabled: boolean) => fetch(base + plugins + "/research-agent", {
+    method: "PATCH", headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  const patchArgs = { ...args, mode: "patch" };
+  assert.equal((await postJson(base, confirm, patchArgs, headers)).status, 403);
+  assert.equal((await toggle(true)).status, 200);
+  const toolNames = ["research.outline_read", "research.propose_annotation", "research.patch_note"];
+  for (const tool of toolNames) assert.equal(server.runtime.tools.has(tool), true);
+  const ctx = buildOwnerContext({}, "", server.config);
+  const route = { route: "AGENT_LOOP" };
+  const hook = () => server.runtime.plugin_host.dispatchHook("context.assemble", ctx, route, "AGENT_LOOP");
+  assert.equal((await hook()).handlers, 1);
+
+  const restarted = await startServer(t, { plugin_settings_path: settings });
+  assert.equal(restarted.server.runtime.tools.has("research.patch_note"), true);
+
+  const chat = await postJson(base, "/api/chat", { message: "Update the research note" }, headers);
+  assert.equal(chat.status, 200);
+  const { approvals } = await chat.json();
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].tool_name, "research.patch_note");
+  const { diff_preview, ...argumentsSent } = approvals[0].arguments;
+  assert.deepEqual(argumentsSent, patchArgs);
+  assert.match(diff_preview, /@@ -2,1 \+2,1 @@\n-old result\r\n\+revised result/);
+  const guest = await postJson(base, "/api/chat", { message: "Update the research note" });
+  assert.deepEqual((await guest.json()).approvals, []);
+  assert.equal(readFileSync(note, "utf8"), original);
+  assert.equal((await postJson(base, confirm, approvals[0].arguments)).status, 403);
+  assert.equal((await postJson(base, confirm, { ...patchArgs, scope: "blog-public" }, headers)).status, 403);
+  assert.equal((await postJson(base, confirm, { ...patchArgs, workspace_id: "ws_blog_public" }, headers)).status, 403);
+
+  const response = await postJson(base, confirm, approvals[0].arguments, headers);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.status, "success");
+  assert.equal(result.rel_path, rel_path);
+  assert.equal(result.audit.confirmed_by, "owner");
+  assert.equal(result.audit.path_check, "allowed");
+  assert.match(result.backup_path, /^research\.md\.savalet-bak\./);
+  assert.equal(readFileSync(join(notesRoot, result.backup_path), "utf8"), original);
+  const updated = original.replace(args.target_text, args.replacement_text);
+  assert.equal(readFileSync(note, "utf8"), updated);
+  assert.equal(result.bytes_written, Buffer.byteLength(updated));
+  assert.ok(calls.some((call) => call.workspace_id === "ws_notes" && call.rel_path === rel_path && call.op === "write_note"));
+  assert.ok(server.savalet_logger.query().entries.some((entry) => entry.event === "note_patch_confirmed"));
+
+  const stale = await postJson(base, confirm, args, headers);
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).reason_code, "TARGET_NOT_FOUND");
+  assert.equal((await toggle(false)).status, 200);
+  for (const tool of toolNames) assert.equal(server.runtime.tools.has(tool), false);
+  assert.equal((await hook()).handlers, 0);
+  assert.equal((await postJson(base, confirm, {
+    ...patchArgs, target_text: args.replacement_text, replacement_text: "unapproved",
+  }, headers)).status, 403);
+  assert.equal(readFileSync(note, "utf8"), updated);
+});
+
+test("the agent loop uses the research hook and verifies citations from section slices", async (t) => {
+  const outline = buildDocumentOutline({
+    doc_id: "public_research", file_id: "file", workspace_id: "ws_blog_public", rel_path: "research.md",
+    title: "Research", mime: "text/markdown", visibility: "blog-public", content_hash: "v1",
+    text: "# Findings\nThe published finding.\n",
+  });
+  const node = outline.nodes[0]!;
+  const llm = new MockLlmGateway({ handler: ({ call_index }) =>
+    call_index === 0 ? {
+      tool_calls: [{
+        call_id: "read", tool_name: "research.outline_read",
+        arguments: { doc_id: outline.doc_id, node_id: node.node_id },
+      }],
+    } : { text: "已发表的发现 [ev_research]。" },
+  });
+  const { base } = await startServer(t, {
+    llm,
+    ipc: {
+      ...createMockSavaletdClient(),
+      async getOutline(params) {
+        assert.deepEqual(params.visible_scopes, ["blog-public"]);
+        return { outline };
+      },
+      async sliceDocument(params) {
+        assert.deepEqual(params.visible_scopes, ["blog-public"]);
+        return {
+          evidence: {
+            evidence_id: "ev_research", source_type: "article", doc_id: outline.doc_id, source_id: outline.file_id,
+            title: outline.title, content_version: outline.content_hash, visibility: outline.visibility,
+            text: "The published finding.",
+            locator: { path: outline.rel_path, start_line: node.start_line, end_line: node.end_line },
+          },
+          truncated: false,
+        };
+      },
+    },
+  });
+  assert.equal((await fetch(base + "/api/admin/plugins/research-agent", {
+    method: "PATCH",
+    headers: { Authorization: "Bearer " + OWNER_TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: true }),
+  })).status, 200);
+  const response = await postJson(base, "/api/chat", { message: "跨时间对比一下这些文章的变化" });
+  assert.equal(response.status, 200);
+  const { answer: researchAnswer } = await response.json();
+  assert.equal(researchAnswer.route, "AGENT_LOOP");
+  assert.deepEqual(researchAnswer.evidence_ids, ["ev_research"]);
+  assert.match(llm.calls[0]!.envelope.dynamic_suffix.join("\n"), /用 research\.outline_read/);
+  assert.doesNotMatch(llm.calls[0]!.envelope.dynamic_suffix.join("\n"), /research\.propose_annotation/);
+});
+
+test("research annotation tool stores an owner-private draft even when enabled from config", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-research-drafts-"));
+  const annotations = createAnnotationStore({ db_path: ":memory:" });
+  t.after(() => annotations.close());
+  const outline = buildDocumentOutline({
+    doc_id: "note_doc", file_id: "note_file", workspace_id: "ws_notes", rel_path: "research.md",
+    title: "Research", mime: "text/markdown", visibility: "ws:notes", content_hash: "v1",
+    text: "# Findings\nCurrent original text.\n",
+  });
+  writeFileSync(join(notesRoot, outline.rel_path), "# Findings\nCurrent original text.\n");
+  const { server } = await startServer(t, {
+    notesRoot,
+    config: makeConfig(notesRoot, { plugins: { "research-agent": { enabled: true } } }),
+    ipc: { ...createMockSavaletdClient(), async getOutline() { return { outline }; } },
+    annotations_store: annotations,
+  });
+  const result = await server.runtime.tools.invoke(buildOwnerContext({}, "", server.config), {
+    call_id: "draft", tool_name: "research.propose_annotation",
+    arguments: {
+      doc_id: outline.doc_id, node_id: outline.nodes[0]?.node_id, kind: "correction",
+      title: "Check a detail", body: "The interpretation needs review.",
+    },
+  });
+  assert.equal(result.status, "success");
+  const draft = annotations.getById(String(result.content.annotation_id));
+  assert.equal(draft?.doc_id, outline.doc_id);
+  assert.equal(draft?.source_content_hash, outline.content_hash);
+  assert.equal(draft?.status, "draft");
+  assert.equal(draft?.origin, "agent_draft");
+  assert.equal(draft?.source_agent, "research-agent");
+  assert.equal(draft?.visibility, "owner-private");
+  assert.equal(draft?.anchor_start_line, outline.nodes[0]?.start_line);
+  assert.equal(readFileSync(join(notesRoot, outline.rel_path), "utf8"), "# Findings\nCurrent original text.\n");
+});
+
+test("server mode locks local notes and rejects research patches with the research plugin enabled", async (t) => {
   const notesRoot = mkdtempSync(join(tmpdir(), "savalet-plugin-server-mode-"));
   const config = makeConfig(notesRoot, { deployment: { mode: "server" } });
   const options = { data_dir: notesRoot, storage_path: join(notesRoot, "plugin-settings.json") };
   createPluginSettingsStore(options).update("local-notes", { enabled: true });
   const ipc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
   const runtime = await createPluginRuntime(config, ipc);
-  runtime.plugin_host.register({
-    manifest: {
-      id: "research-agent", version: "0.1.0", provides: { routes: [], tools: [] },
-      requires: { services: [] }, hooks: [],
-    },
-    createContributions: () => ({}),
-  });
+  assert.equal(runtime.plugin_host.isEnabled("research-agent"), false);
   const { base } = await startServer(t, {
     notesRoot, config, ipc, runtime, plugin_settings_path: options.storage_path,
   });
@@ -1048,6 +1213,21 @@ test("server mode locks local notes even with persisted enablement, and detects 
   const research = await fetch(`${base}${route}/research-agent`, { method: "PATCH", headers, body: enabled });
   assert.equal(research.status, 200);
   assert.equal((await research.json()).plugin.enabled, true);
+  const args = {
+    workspace_id: "ws_notes", scope: "ws:notes", rel_path: "keep.md",
+    mode: "patch", target_text: "old", replacement_text: "new",
+  };
+  const note = join(notesRoot, args.rel_path);
+  writeFileSync(note, "old");
+  const invocation = await runtime.tools.invoke(buildOwnerContext({}, "", config), {
+    call_id: "server-patch", tool_name: "research.patch_note",
+    arguments: { workspace_id: args.workspace_id, scope: args.scope, rel_path: args.rel_path,
+      target_text: args.target_text, replacement_text: args.replacement_text },
+  });
+  assert.equal(invocation.status, "denied");
+  assert.equal(invocation.content.reason_code, "ACTION_FORBIDDEN");
+  assert.equal((await postJson(base, "/api/admin/notes/confirm", args, headers)).status, 403);
+  assert.equal(readFileSync(note, "utf8"), "old");
 });
 
 test("mission control aggregates recent agent activity, scoped inflow and partitions without an LLM", async (t) => {

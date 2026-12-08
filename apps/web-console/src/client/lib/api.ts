@@ -807,23 +807,42 @@ export interface NoteConfirmInput {
   rel_path?: unknown;
   content?: unknown;
   mode?: unknown;
+  scope?: unknown;
+  target_text?: unknown;
+  replacement_text?: unknown;
+  diff_preview?: unknown;
+  reason?: unknown;
 }
 
 export interface NoteConfirmResult {
   status?: string;
   rel_path?: string;
   bytes_written?: number;
+  backup_path?: string;
 }
 
 export async function confirmNote(input: NoteConfirmInput): Promise<NoteConfirmResult> {
+  const target = {
+    workspace_id: typeof input.workspace_id === "string" ? input.workspace_id : "",
+    rel_path: typeof input.rel_path === "string" ? input.rel_path : "",
+  };
   return requestJson<NoteConfirmResult>("/api/admin/notes/confirm", {
     method: "POST",
-    body: JSON.stringify({
-      workspace_id: typeof input.workspace_id === "string" ? input.workspace_id : "",
-      rel_path: typeof input.rel_path === "string" ? input.rel_path : "",
-      content: typeof input.content === "string" ? input.content : "",
-      mode: input.mode === "append" ? "append" : "create",
-    }),
+    body: JSON.stringify(input.mode === "patch" || typeof input.target_text === "string"
+      ? {
+          ...target,
+          mode: "patch",
+          scope: input.scope,
+          target_text: input.target_text,
+          replacement_text: input.replacement_text,
+          diff_preview: input.diff_preview,
+          reason: input.reason,
+        }
+      : {
+          ...target,
+          content: typeof input.content === "string" ? input.content : "",
+          mode: input.mode === "append" ? "append" : "create",
+        }),
   });
 }
 

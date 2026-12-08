@@ -61,6 +61,11 @@ import {
 } from "@savalet/profile-user";
 import { executeApprovedNoteWrite } from "@savalet/plugin-local-notes";
 import {
+  executeApprovedNotePatch,
+  RESEARCH_AGENT_PLUGIN_ID,
+  type ResearchAgentServices,
+} from "@savalet/plugin-research-agent";
+import {
   createContextBriefHttpHandler,
   createMcpHttpHandler,
   type McpHttpAuthContext,
@@ -1101,12 +1106,31 @@ export async function createSavaletServer(
     ...(options.plugin_settings_path ? { storage_path: options.plugin_settings_path } : {}),
     now: clock,
   });
+  const ownedAnnotationStore = !options.annotations_store;
+  const annotationStore: AnnotationStore =
+    options.annotations_store ??
+    createAnnotationStore({
+      db_path: options.annotations_db_path ?? ":memory:",
+      now: clock,
+    });
+  const researchServices = {
+    resolve_workspace(workspaceId) {
+      const workspace = config.workspaces.find((item) => item.id === workspaceId);
+      const scope = noteScopeForWorkspace(config, workspaceId);
+      if (!workspace || !scope || !isWorkspaceOwnerWritable(workspace)) return undefined;
+      return { root: workspaceRoot(workspace, cwd), scope, visibility: workspace.visibility };
+    },
+    annotations_store(input) {
+      return annotationStore.propose(input, { origin: "agent_draft", auto_approve: false });
+    },
+  } satisfies ResearchAgentServices;
   const runtime =
     options.runtime ??
     (await createPluginRuntime(config, options.ipc, {
       ...(options.audit ? { audit: options.audit } : {}),
       now: clock,
       plugin_settings: pluginSettings,
+      services: researchServices,
     }));
   if (options.runtime) await applyOfficialPluginSettings(runtime.plugin_host, config, pluginSettings);
   const activeAudit = options.audit ?? runtime.audit;
@@ -1222,13 +1246,6 @@ export async function createSavaletServer(
     now,
   });
   const resolvedSqlitePath = resolve(cwd, config.storage.sqlite_path);
-  const ownedAnnotationStore = !options.annotations_store;
-  const annotationStore: AnnotationStore =
-    options.annotations_store ??
-    createAnnotationStore({
-      db_path: options.annotations_db_path ?? ":memory:",
-      now: clock,
-    });
   const resolvedOutlineCachePath =
     options.outline_cache_path ??
     (isNodeTest ? undefined : join(resolvedDataDir, "outline-summaries.json"));
@@ -4568,14 +4585,18 @@ export async function createSavaletServer(
 
     if (path === "/api/admin/notes/confirm") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
-      if (!runtime.plugin_host.isEnabled("local-notes")) {
-        sendFailure(res, 403, "ACTION_FORBIDDEN");
-        return;
-      }
+      const localNotesEnabled = runtime.plugin_host.isEnabled("local-notes");
+      const patchEnabled = () => deployment.mode === "local" && runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID);
+      if (!localNotesEnabled && !patchEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+
       const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
       if (!body.ok || !body.value) {
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
+      }
+      const isPatch = body.value.mode === "patch" || typeof body.value.target_text === "string";
+      if (isPatch ? !patchEnabled() : !runtime.plugin_host.isEnabled("local-notes")) {
+        return sendFailure(res, 403, "ACTION_FORBIDDEN");
       }
       const workspaceId =
         typeof body.value.workspace_id === "string" ? body.value.workspace_id : "";
@@ -4586,6 +4607,31 @@ export async function createSavaletServer(
         return;
       }
       const ctx = ownerContext({ workspace_id: workspaceId }, "");
+      if (isPatch) {
+        const { rel_path, target_text, replacement_text, reason } = body.value;
+        if (body.value.scope !== scope) return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+        if (typeof rel_path !== "string" || typeof target_text !== "string" ||
+            typeof replacement_text !== "string" || (reason !== undefined && typeof reason !== "string")) {
+          return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        }
+        const patch = await executeApprovedNotePatch(ctx, options.ipc, {
+          workspace_id: workspaceId, scope, rel_path, target_text, replacement_text, reason,
+          confirmed_by: ctx.viewer.user_id,
+        }, {
+          deployment_mode: deployment.mode,
+          resolve_workspace: researchServices.resolve_workspace,
+          still_enabled: patchEnabled,
+          now: clock,
+        });
+        activeAudit.record(ctx, "note.write", { scope, rel_path: patch.rel_path },
+          decisionOf(patch.audit.allowed, policyReason(patch.reason_code)));
+        emitLog(patch.audit.allowed ? "info" : "warn", "note_patch_confirmed", "受控笔记修订确认结果", {
+          ...patch.audit, status: patch.status, backup_path: patch.backup_path,
+        });
+        if (patch.status === "success") return sendJson(res, 200, patch);
+        const conflict = ["TARGET_NOT_FOUND", "TARGET_AMBIGUOUS", "TARGET_CHANGED"].includes(patch.reason_code);
+        return sendFailure(res, patch.status === "denied" ? 403 : conflict ? 409 : 500, patch.reason_code, { ...patch });
+      }
       const result = await executeApprovedNoteWrite(
         ctx,
         options.ipc,

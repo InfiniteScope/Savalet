@@ -20,6 +20,7 @@
     "@savalet/plugin-blog-public": "workspace:*",
     "@savalet/plugin-host": "workspace:*",
     "@savalet/plugin-local-notes": "workspace:*",
+    "@savalet/plugin-research-agent": "workspace:*",
     "@savalet/policy-core": "workspace:*",
     "@savalet/profile-corpus": "workspace:*",
     "@savalet/profile-user": "workspace:*",

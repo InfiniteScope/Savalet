@@ -18,6 +18,7 @@ import {
 import { PluginHost } from "@savalet/plugin-host";
 import { createBlogPublicPlugin } from "@savalet/plugin-blog-public";
 import { createLocalNotesPlugin } from "@savalet/plugin-local-notes";
+import { createResearchAgentPlugin, RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
 import { createOpenAiCompatibleGateway, type LlmGateway } from "@savalet/llm-gateway";
 import type { CorpusProfileService } from "@savalet/profile-corpus";
 import type { UserProfileService } from "@savalet/profile-user";
@@ -185,6 +186,7 @@ export async function createPluginRuntime(
     createBlogPublicPlugin({ public_site_base_url: config.server.public_site_base_url }),
   );
   pluginHost.register(createLocalNotesPlugin());
+  pluginHost.register(createResearchAgentPlugin({ deployment_mode: config.deployment.mode }));
   await applyOfficialPluginSettings(pluginHost, config, options.plugin_settings);
 
   return { tools, plugin_host: pluginHost, audit };
@@ -259,6 +261,12 @@ export function createOrchestratorDeps(
     ipc,
     tools: runtime.tools,
     audit: runtime.audit,
+    async agentLoopNotes(ctx) {
+      const result = await runtime.plugin_host.dispatchHook(
+        "context.assemble", ctx, { route: "AGENT_LOOP" }, "AGENT_LOOP",
+      );
+      return result.notes;
+    },
     ...(llm ? { llm } : {}),
     ...(services.profile_user ? { userProfile: services.profile_user } : {}),
     ...(services.annotations ? { annotations: services.annotations } : {}),
@@ -302,14 +310,25 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
     if (result.status === "pending_approval") {
       const signature = `${call.tool_name}\u0000${JSON.stringify(call.arguments ?? {})}`;
       const exists = this.pending.some(
-        (entry) =>
-          `${entry.tool_name}\u0000${JSON.stringify(entry.arguments ?? {})}` === signature,
+        (entry) => {
+          const args = { ...entry.arguments };
+          if (entry.tool_name === RESEARCH_PATCH_TOOL) {
+            delete args.mode;
+            delete args.diff_preview;
+          }
+          return `${entry.tool_name}\u0000${JSON.stringify(args)}` === signature;
+        },
       );
       if (!exists) {
         this.pending.push({
           call_id: typeof call.call_id === "string" ? call.call_id : "",
           tool_name: call.tool_name,
-          arguments: structuredClone(call.arguments ?? {}),
+          arguments: {
+            ...structuredClone(call.arguments ?? {}),
+            ...(call.tool_name === RESEARCH_PATCH_TOOL && typeof result.content.diff_preview === "string"
+              ? { mode: "patch", diff_preview: result.content.diff_preview }
+              : {}),
+          },
         });
       }
     }

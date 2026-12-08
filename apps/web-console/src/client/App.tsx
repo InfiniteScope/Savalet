@@ -1899,7 +1899,11 @@ export function App() {
     setApprovalBusy(true);
     setApprovalStatus("正在提交确认…");
     try {
-      const result = await confirmNote(approval.arguments ?? {});
+      const args = approval.arguments ?? {};
+      const result = await confirmNote(approval.tool_name === "research.patch_note" ? { ...args, mode: "patch" } : args);
+      const confirmation = result.backup_path
+        ? `已修订受控笔记：${result.rel_path ?? "-"}\n\n原文件备份：${result.backup_path}`
+        : `已写入受控笔记：${result.rel_path ?? "-"}（${result.bytes_written ?? 0} 字节）。`;
       setApproval(null);
       setApprovalStatus("");
       setMessages((previous) => [
@@ -1907,7 +1911,7 @@ export function App() {
         {
           id: newMessageId("a"),
           role: "assistant",
-          text: `已写入受控笔记：${result.rel_path ?? "-"}（${result.bytes_written ?? 0} 字节）。`,
+          text: confirmation,
           createdAt: new Date().toISOString(),
           evidenceIds: [],
           evidences: [],

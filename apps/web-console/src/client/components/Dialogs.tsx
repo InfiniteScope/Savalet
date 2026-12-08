@@ -134,16 +134,20 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
   const workspaceId = textOf(args.workspace_id, "-");
   const relPath = textOf(args.rel_path, "-");
   const mode = textOf(args.mode, "create");
+  const isPatch = approval.tool_name === "research.patch_note" || mode === "patch";
   const content = textOf(args.content, "");
+  const diff = textOf(args.diff_preview, "");
 
   return (
     <div className="savalet-sheet-layer">
       <div className="savalet-sheet-box" role="dialog" aria-modal="true" aria-labelledby="approval-title">
         <h2 id="approval-title" className="modal-title">
-          待确认的受控写入
+          {isPatch ? "待确认的受控笔记修订（Diff）" : "待确认的受控写入"}
         </h2>
         <p className="modal-text">
-          模型请求写入受控笔记。确认前不会落盘；确认后服务端仍会重新执行路径、工作区与插件开关校验。
+          {isPatch
+            ? "确认后，服务端会重新校验目标并自动创建 .savalet-bak 备份，再写入修订。"
+            : "模型请求写入受控笔记。确认前不会落盘；确认后服务端仍会重新执行路径、工作区与插件开关校验。"}
         </p>
         <dl className="modal-dl">
           <dt>工具</dt>
@@ -153,9 +157,22 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
           <dt>目标路径</dt>
           <dd>{relPath}</dd>
           <dt>写入模式</dt>
-          <dd>{mode === "append" ? "追加（append）" : "新建（create）"}</dd>
+          <dd>{isPatch ? "精确替换（patch）" : mode === "append" ? "追加（append）" : "新建（create）"}</dd>
+          {isPatch && typeof args.reason === "string" && args.reason ? (
+            <><dt>修订原因</dt><dd>{args.reason}</dd></>
+          ) : null}
         </dl>
-        <pre className="approval-preview">{content.length > 0 ? content : "（空内容）"}</pre>
+        {isPatch ? (
+          <pre className="approval-preview approval-diff" aria-label="笔记修订差异">
+            {diff ? diff.split("\n").map((line, index) => {
+              const tone = line.startsWith("@@") || index < 2 ? "header"
+                : line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "context";
+              return <span className={`approval-diff-${tone}`} key={index}>{line}{"\n"}</span>;
+            }) : "差异预览不可用"}
+          </pre>
+        ) : (
+          <pre className="approval-preview">{content.length > 0 ? content : "（空内容）"}</pre>
+        )}
         <p className="modal-status" role="status">
           {status || "在此确认后才会调用 /api/admin/notes/confirm。"}
         </p>
@@ -163,7 +180,7 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
           <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
             取消（不落盘）
           </button>
-          <button type="button" className="primary-btn" onClick={onConfirm} disabled={busy}>
+          <button type="button" className="primary-btn" onClick={onConfirm} disabled={busy || (isPatch && !diff)}>
             {busy ? "正在写入…" : "确认写入"}
           </button>
         </div>

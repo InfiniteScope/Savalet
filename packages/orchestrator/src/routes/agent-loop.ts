@@ -285,9 +285,10 @@ export async function handleAgentLoop(
     };
   }
 
-  const [ownerProfile, workspaceSkeleton] = await Promise.all([
+  const [ownerProfile, workspaceSkeleton, pluginNotes] = await Promise.all([
     loadOwnerProfileContext(ctx, deps, warnings),
     buildWorkspaceSkeletonSnippet(ctx, deps),
+    deps.agentLoopNotes?.(ctx).catch(() => []) ?? [],
   ]);
   let explicitSaved = false;
   const runtime = buildAgentToolRuntime(ctx, deps, () => {
@@ -331,6 +332,7 @@ export async function handleAgentLoop(
       dynamic_suffix: [
         ...ownerProfile.domain_suffix,
         ...(workspaceSkeleton ? [workspaceSkeleton] : []),
+        ...pluginNotes,
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
         observations.length > 0

@@ -40,6 +40,8 @@ export interface RegisteredTool {
   /** 返回非空问题列表时，工具不会执行。 */
   validate?: (args: Record<string, unknown>) => ArgumentIssue[];
   resolveTarget(args: Record<string, unknown>): PolicyTarget;
+  /** Read-only proposal preparation after policy requires human approval. */
+  prepareApproval?(ctx: RequestContext, args: Record<string, unknown>): Promise<ToolResult>;
   execute(ctx: RequestContext, args: Record<string, unknown>): Promise<ToolResult>;
 }
 
@@ -359,7 +361,10 @@ export class ToolRuntime {
     const decision = evaluatePolicy(ctx, tool.action, target);
     this.options.audit?.record(ctx, tool.action, target, decision);
 
-    if (!decision.allowed) {
+    const prepareApproval = !decision.allowed && decision.reason_code === "APPROVAL_REQUIRED"
+      ? tool.prepareApproval
+      : undefined;
+    if (!decision.allowed && !prepareApproval) {
       const approval =
         decision.reason_code === "APPROVAL_REQUIRED" ? decision.approval_prompt : undefined;
       return {
@@ -430,7 +435,9 @@ export class ToolRuntime {
 
     let result: ToolResult;
     try {
-      result = await tool.execute(ctx, args);
+      result = prepareApproval
+        ? await prepareApproval.call(tool, ctx, args)
+        : await tool.execute(ctx, args);
     } catch (error) {
       return {
         call_id: callId,
@@ -453,9 +460,9 @@ export class ToolRuntime {
       };
     }
     if (
-      !["success", "denied", "failed", "cancelled", "pending_approval"].includes(
-        result.status,
-      )
+      !(prepareApproval
+        ? ["denied", "failed", "cancelled", "pending_approval"]
+        : ["success", "denied", "failed", "cancelled", "pending_approval"]).includes(result.status)
     ) {
       return {
         call_id: callId,

@@ -1,0 +1,242 @@
+import { resolveDocumentOutline } from "@savalet/contracts";
+import type {
+  AnnotationKind, AnnotationProposalInput, DeploymentMode, DocumentAnnotation, DocumentOutline,
+  PluginManifest, RequestContext, SavaletdClient, ToolResult,
+} from "@savalet/contracts";
+import { effectiveVisibleScopes, type PluginToolDefinition, type SavaletPlugin } from "@savalet/plugin-host";
+import { prepareNotePatch, type NotePatchArgs, type NotePatchWorkspace } from "./note-patch.ts";
+
+export { executeApprovedNotePatch } from "./note-patch.ts";
+export type { NotePatchArgs, NotePatchResult, NotePatchWorkspace } from "./note-patch.ts";
+
+export const RESEARCH_AGENT_PLUGIN_ID = "research-agent";
+export const RESEARCH_PATCH_TOOL = "research.patch_note";
+const OUTLINE_TOOL = "research.outline_read";
+const ANNOTATION_TOOL = "research.propose_annotation";
+const hook = { event: "context.assemble", matcher: "AGENT_LOOP", priority: 50 };
+
+export const researchAgentManifest: PluginManifest = {
+  id: RESEARCH_AGENT_PLUGIN_ID,
+  version: "0.1.0",
+  provides: { routes: ["AGENT_LOOP"], tools: [OUTLINE_TOOL, ANNOTATION_TOOL, RESEARCH_PATCH_TOOL] },
+  requires: { services: ["ipc_client", "policy_core"] },
+  hooks: [hook],
+};
+
+export interface ResearchAgentServices {
+  resolve_workspace?: (workspaceId: string) => NotePatchWorkspace | undefined;
+  annotations_store?: (input: AnnotationProposalInput) => DocumentAnnotation;
+}
+
+type ResearchToolSchema = NonNullable<PluginToolDefinition["parameters"]> & {
+  properties: Record<string, { type: string; minLength?: number; maxLength?: number; enum?: string[] }>;
+};
+
+const ANNOTATION_KINDS = ["insight", "pitfall", "summary", "correction", "todo"] as const;
+const DOC_ID = { type: "string", minLength: 1, maxLength: 128 };
+const NODE_ID = { type: "string", minLength: 1, maxLength: 128 };
+
+function schema(
+  properties: ResearchToolSchema["properties"], required: string[],
+): ResearchToolSchema {
+  return { type: "object", properties, required, additionalProperties: false };
+}
+
+function validateArgs(parameters: ResearchToolSchema): NonNullable<PluginToolDefinition["validate"]> {
+  return (args) => {
+    const issues = Object.keys(args)
+      .filter((field) => !Object.hasOwn(parameters.properties, field))
+      .map((field) => ({ field, message: "不支持的参数" }));
+    for (const [field, spec] of Object.entries(parameters.properties)) {
+      const value = args[field];
+      if (value === undefined && !parameters.required?.includes(field)) continue;
+      if (typeof value !== "string" || value.includes("\0") ||
+          value.length < (spec.minLength ?? 0) || value.length > (spec.maxLength ?? 8192) ||
+          (spec.enum && !spec.enum.includes(value))) {
+        issues.push({ field, message: "无效的文本参数" });
+      }
+    }
+    return issues;
+  };
+}
+
+function toolResult(
+  status: ToolResult["status"], content: Record<string, unknown>,
+  evidence_ids: string[] = [], truncated = false, next_cursor?: string,
+): ToolResult {
+  return { call_id: "", status, content, evidence_ids, truncated, ...(next_cursor ? { next_cursor } : {}) };
+}
+
+async function visibleOutline(
+  ipc: SavaletdClient, ctx: RequestContext, docId: string,
+): Promise<DocumentOutline | null> {
+  const scopes = effectiveVisibleScopes(ctx);
+  try {
+    const { outline } = await resolveDocumentOutline(ipc, { visible_scopes: scopes, doc_id: docId, max_nodes: 80 });
+    return outline.doc_id === docId && scopes.includes(outline.visibility) ? outline : null;
+  } catch (error) {
+    if (error instanceof Error && /\b(SCOPE_FORBIDDEN|ACTION_FORBIDDEN)\b/.test(error.message)) return null;
+    throw error;
+  }
+}
+
+function outlineTool(ipc: SavaletdClient): PluginToolDefinition {
+  const parameters = schema({
+    doc_id: DOC_ID,
+    node_id: NODE_ID,
+    section_query: { type: "string", minLength: 1, maxLength: 200 },
+  }, ["doc_id"]);
+  return {
+    name: OUTLINE_TOOL,
+    action: "index.read",
+    description: "读取可见文档的简明大纲。传 node_id 或章节关键词 section_query 时返回对应原文证据。",
+    parameters,
+    validate: validateArgs(parameters),
+    resolveTarget: () => ({}),
+    async execute(ctx, args) {
+      const source = await visibleOutline(ipc, ctx, String(args.doc_id));
+      if (!source) return toolResult("denied", { reason_code: "SCOPE_FORBIDDEN" });
+      const outline = {
+        doc_id: source.doc_id, title: source.title.slice(0, 160), total_lines: source.total_lines,
+        l0_summary: source.l0_summary.slice(0, 400),
+        nodes: source.nodes.slice(0, 12).map(({ node_id, level, title, start_line, end_line }) =>
+          ({ node_id, level, title: title.slice(0, 120), start_line, end_line })),
+      };
+      const truncated = source.nodes.length > outline.nodes.length;
+      const query = typeof args.section_query === "string" ? args.section_query.trim().toLowerCase() : "";
+      if (args.node_id === undefined && args.section_query === undefined) {
+        return toolResult("success", { outline }, [], truncated);
+      }
+      const node = source.nodes.find((entry) => args.node_id !== undefined
+        ? entry.node_id === args.node_id
+        : query && entry.heading_path.toLowerCase().includes(query));
+      if (!node) return toolResult("failed", { reason_code: "SECTION_NOT_FOUND", outline }, [], truncated);
+      const scopes = effectiveVisibleScopes(ctx);
+      const endLine = Math.min(node.end_line, node.start_line + 59);
+      const sliced = await ipc.sliceDocument({
+        visible_scopes: scopes, doc_id: source.doc_id, start_line: node.start_line, end_line: endLine,
+      });
+      const { evidence_id, doc_id, source_type, source_id, title, locator, text, content_version, visibility } =
+        sliced.evidence;
+      if (doc_id !== source.doc_id || visibility !== source.visibility || !scopes.includes(visibility)) {
+        return toolResult("denied", { reason_code: "SCOPE_FORBIDDEN" });
+      }
+      const matched_node = {
+        node_id: node.node_id, title: node.title.slice(0, 160),
+        start_line: node.start_line, end_line: node.end_line,
+      };
+      const evidence = {
+        evidence_id, doc_id, source_type, source_id, title: title.slice(0, 160), locator,
+        text: text.slice(0, 1200), content_version, visibility,
+      };
+      return toolResult("success", { matched_node, evidence, outline }, [evidence_id],
+        truncated || sliced.truncated || text.length > evidence.text.length || endLine < node.end_line,
+        sliced.next_cursor ?? (endLine < node.end_line ? "line:" + (endLine + 1) : undefined));
+    },
+  };
+}
+
+function annotationTool(
+  ipc: SavaletdClient, propose: ResearchAgentServices["annotations_store"],
+): PluginToolDefinition {
+  const parameters = schema({
+    doc_id: DOC_ID,
+    node_id: NODE_ID,
+    kind: { type: "string", enum: [...ANNOTATION_KINDS] },
+    title: { type: "string", minLength: 1, maxLength: 160 },
+    body: { type: "string", minLength: 1, maxLength: 4000 },
+  }, ["doc_id", "title", "body"]);
+  return {
+    name: ANNOTATION_TOOL,
+    action: "annotation.write",
+    description: "提出可见文档的知识批注草稿，可用 node_id 锚定章节。草稿需主人审核。",
+    parameters,
+    validate: validateArgs(parameters),
+    resolveTarget: () => ({}),
+    async execute(ctx, args) {
+      if (ctx.viewer.role !== "owner") return toolResult("denied", { reason_code: "ACTION_FORBIDDEN" });
+      if (!propose) return toolResult("failed", { reason_code: "ANNOTATION_STORE_UNAVAILABLE" });
+      const outline = await visibleOutline(ipc, ctx, String(args.doc_id));
+      if (!outline) return toolResult("denied", { reason_code: "SCOPE_FORBIDDEN" });
+      const node = outline.nodes.find((entry) => entry.node_id === args.node_id);
+      if (args.node_id !== undefined && !node) return toolResult("failed", { reason_code: "SECTION_NOT_FOUND" });
+
+      const annotation = propose({
+        doc_id: outline.doc_id,
+        workspace_id: outline.workspace_id,
+        rel_path: outline.rel_path,
+        scope: outline.visibility,
+        source_content_hash: outline.content_hash,
+        visibility: "owner-private",
+        source_agent: RESEARCH_AGENT_PLUGIN_ID,
+        title: String(args.title),
+        body: String(args.body),
+        ...(args.kind ? { kind: args.kind as AnnotationKind } : {}),
+        ...(node ? {
+          anchor_start_line: node.start_line, anchor_end_line: node.end_line, anchor_heading: node.title,
+        } : {}),
+      });
+      return toolResult("success", { annotation_id: annotation.annotation_id, status: annotation.status });
+    },
+  };
+}
+
+function patchTool(
+  ipc: SavaletdClient, deployment: DeploymentMode | undefined, resolveWorkspace: ResearchAgentServices["resolve_workspace"],
+): PluginToolDefinition {
+  const parameters = schema({
+    workspace_id: { type: "string", minLength: 1, maxLength: 128 },
+    scope: { type: "string", minLength: 1, maxLength: 128 },
+    rel_path: { type: "string", minLength: 1, maxLength: 512 },
+    target_text: { type: "string", minLength: 1, maxLength: 8192 },
+    replacement_text: { type: "string", maxLength: 8192 },
+    reason: { type: "string", maxLength: 512 },
+  }, ["workspace_id", "scope", "rel_path", "target_text", "replacement_text"]);
+  const prepare: PluginToolDefinition["execute"] = async (ctx, args) => {
+    const patch = await prepareNotePatch(ctx, ipc, args as unknown as NotePatchArgs, {
+      deployment_mode: deployment, resolve_workspace: resolveWorkspace,
+    });
+    return toolResult(patch.status, patch.content);
+  };
+  return {
+    name: RESEARCH_PATCH_TOOL,
+    action: "note.write",
+    description: "在本地可写笔记中提出一处精确文本修订。返回差异，等待主人确认。",
+    parameters,
+    validate: validateArgs(parameters),
+    resolveTarget: (args) => ({
+      scope: typeof args.scope === "string" ? args.scope : undefined,
+      rel_path: typeof args.rel_path === "string" ? args.rel_path : undefined,
+    }),
+    prepareApproval: prepare,
+    execute: prepare,
+  };
+}
+
+export function createResearchAgentPlugin(options: { deployment_mode?: DeploymentMode } = {}): SavaletPlugin {
+  return {
+    manifest: researchAgentManifest,
+    createContributions({ ipc, services }) {
+      if (!ipc) throw new Error("research-agent requires ipc_client");
+      const { resolve_workspace, annotations_store } = services as ResearchAgentServices;
+      return {
+        tools: [
+          outlineTool(ipc),
+          annotationTool(ipc, annotations_store),
+          patchTool(ipc, options.deployment_mode, resolve_workspace),
+        ],
+        hooks: [{
+          ...hook,
+          handler: ({ ctx }) => ({
+            notes: [
+              "研读长文档时，用 research.outline_read 先定位章节，再按节点取证并引用证据 ID。",
+              ...(ctx.viewer.role === "owner"
+                ? ["需要保留发现时，用 research.propose_annotation 提交带章节锚点的批注草稿，交由主人审核。"]
+                : []),
+            ],
+          }),
+        }],
+      };
+    },
+  };
+}

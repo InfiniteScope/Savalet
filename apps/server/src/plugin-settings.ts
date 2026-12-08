@@ -37,7 +37,7 @@ export const OFFICIAL_PLUGINS: readonly OfficialPlugin[] = [
   {
     id: "research-agent",
     title: "类 Pi 轻量研究 Agent",
-    description: "为资料研读串联检索、大纲和原文切片。",
+    description: "按大纲取证、提出知识批注草稿，以及在本地预览并确认笔记修订。",
     availability: "all",
     category: "agent",
     defaultEnabled: false,

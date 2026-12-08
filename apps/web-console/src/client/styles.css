@@ -1306,6 +1306,24 @@ button {
   word-break: break-word;
 }
 
+.approval-diff-header {
+  color: var(--ink-soft);
+  font-weight: 600;
+}
+
+.approval-diff-added,
+.approval-diff-removed {
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+
+.approval-diff-added {
+  color: var(--jade);
+}
+
+.approval-diff-removed {
+  color: var(--danger);
+}
+
 .modal-actions {
   display: flex;
   flex-wrap: wrap;

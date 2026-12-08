@@ -11,6 +11,7 @@ import {
 } from "./index.ts";
 import { FALLBACK_ASSETS, loadWebConsoleAssets } from "./assets.ts";
 import {
+  confirmNote,
   dispatchSseBlock,
   fetchAdminPlugins,
   fetchMissionControl,
@@ -71,6 +72,38 @@ test("official plugin and mission requests use the authenticated same-origin API
   assert.equal(requests[0]?.init?.signal, controller.signal);
   assert.equal(requests[1]?.init?.body, '{"enabled":false}');
   assert.equal(requests[2]?.init?.signal, controller.signal);
+});
+
+test("patch approval displays the Diff and backup notice and submits the exact text", async (t) => {
+  const dialog = clientSource("components/Dialogs.tsx");
+  assert.match(dialog, /research\.patch_note/);
+  assert.ok(dialog.includes("待确认的受控笔记修订（Diff）"));
+  assert.ok(dialog.includes("args.diff_preview"));
+  assert.ok(dialog.includes("approval-diff"));
+  assert.ok(dialog.includes(".savalet-bak"));
+  assert.match(dialog, /isPatch && !diff/);
+  assert.match(clientSource("App.tsx"), /原文件备份：\$\{result\.backup_path\}/);
+
+  const args = {
+    mode: "patch", workspace_id: "ws_notes", scope: "ws:notes", rel_path: "research.md",
+    target_text: "old line\r\n", replacement_text: "", reason: "Remove the obsolete line",
+    diff_preview: "--- a/research.md\n+++ b/research.md\n@@ -1,1 +0,0 @@\n-old line\r\n",
+  };
+  let request: RequestInit | undefined;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "/api/admin/notes/confirm");
+    request = init;
+    return Response.json({ status: "success", rel_path: args.rel_path, backup_path: "research.md.savalet-bak.1" });
+  });
+  const result = await confirmNote(args);
+  assert.equal(request?.credentials, "same-origin");
+  assert.deepEqual(JSON.parse(String(request?.body)), args);
+  assert.equal(result.backup_path, "research.md.savalet-bak.1");
+
+  await confirmNote({ workspace_id: args.workspace_id, rel_path: args.rel_path, mode: "append", content: "extra" });
+  assert.deepEqual(JSON.parse(String(request?.body)), {
+    workspace_id: args.workspace_id, rel_path: args.rel_path, content: "extra", mode: "append",
+  });
 });
 
 test("CLI starter preview narrows brief by partition and carries the selected Agent into annotated drafts", () => {

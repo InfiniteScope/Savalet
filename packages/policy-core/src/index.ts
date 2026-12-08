@@ -11,6 +11,7 @@ export const POLICY_VERSION = "savalet-policy-v1";
 export type PolicyAction =
   | "request.admit"
   | "catalog.read"
+  | "index.read"
   | "knowledge.search"
   | "knowledge.slice"
   | "profile.corpus.read"
@@ -31,6 +32,7 @@ export interface PolicyTarget {
 const KNOWN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   "request.admit",
   "catalog.read",
+  "index.read",
   "knowledge.search",
   "knowledge.slice",
   "profile.corpus.read",
@@ -47,6 +49,7 @@ const KNOWN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
 const GUEST_ALLOWED_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   "request.admit",
   "catalog.read",
+  "index.read",
   "knowledge.search",
   "knowledge.slice",
   "profile.corpus.read",

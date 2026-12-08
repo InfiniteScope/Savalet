@@ -160,6 +160,8 @@ export interface OrchestratorDeps {
   ipc: SavaletdClient;
   llm?: LlmGateway;
   tools?: ToolRuntime;
+  /** Read-only plugin notes for the selected agent loop route. */
+  agentLoopNotes?: (ctx: RequestContext) => Promise<readonly string[]>;
   audit?: AuditTrail;
   rateLimiter?: SlidingWindowRateLimiter;
   /** 默认使用 `viewer.user_id`；入口可注入基于 IP 的限流键。 */

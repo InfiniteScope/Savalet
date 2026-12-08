@@ -73,6 +73,9 @@ importers:
       '@savalet/plugin-local-notes':
         specifier: workspace:*
         version: link:../../plugins/local-notes
+      '@savalet/plugin-research-agent':
+        specifier: workspace:*
+        version: link:../../plugins/research-agent
       '@savalet/policy-core':
         specifier: workspace:*
         version: link:../../packages/policy-core
@@ -274,6 +277,19 @@ importers:
       '@savalet/plugin-host':
         specifier: workspace:*
         version: link:../../packages/plugin-host
+      '@savalet/tool-runtime':
+        specifier: workspace:*
+        version: link:../../packages/tool-runtime
+
+  plugins/research-agent:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@savalet/plugin-host':
+        specifier: workspace:*
+        version: link:../../packages/plugin-host
+    devDependencies:
       '@savalet/tool-runtime':
         specifier: workspace:*
         version: link:../../packages/tool-runtime

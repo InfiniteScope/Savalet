@@ -339,7 +339,7 @@ export async function createDefaultCliRuntime(
       ipc,
       env,
       cwd,
-      runtime: pluginRuntime,
+      annotations_db_path: resolve(cwd, config.storage.data_dir, "annotations.sqlite"),
       services,
       ...(llm ? { llm } : {}),
     });
