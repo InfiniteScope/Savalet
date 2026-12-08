@@ -71,7 +71,46 @@ export interface TraceStep {
   preview?: string;
 }
 
+export interface EvidenceCalibration {
+  level: "strong" | "weak" | "none";
+  top_score?: number;
+  matched_docs: number;
+  reason: string;
+}
+
+export type ChatFeedbackReason =
+  | "wrong_understanding"
+  | "outdated_source"
+  | "missed_retrieval"
+  | "style_or_term";
+
+export interface ChatFeedbackItem {
+  feedback_id: string;
+  session_id: string;
+  message_id: string;
+  reason: ChatFeedbackReason;
+  note: string;
+  query: string;
+  doc_id?: string;
+  rel_path?: string;
+  evidence_ids: string[];
+  routed_to: "annotation" | "profile" | "recall_miss";
+  routed_id?: string;
+  created_at: string;
+}
+
+export interface ChatFeedbackListPayload {
+  items: ChatFeedbackItem[];
+  stats: {
+    total: number;
+    missed_retrieval: number;
+    annotation_created: number;
+    profile_drafted: number;
+  };
+}
+
 export interface AnswerPayload {
+  calibration?: EvidenceCalibration;
   text?: string;
   route?: string;
   evidence_ids?: string[];
@@ -87,6 +126,7 @@ export interface AnswerPayload {
 }
 
 export interface ChatMessage {
+  calibration?: EvidenceCalibration;
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -270,6 +310,7 @@ export interface ChatStreamDone {
   session_context?: {
     session_id: string;
     title: string;
+    assistant_message_id?: string;
     stats: SessionContextStats;
     compacted_checkpoint?: CompactionCheckpoint;
   };
@@ -413,6 +454,7 @@ export interface SessionContextStats {
 }
 
 export interface PersistedSessionMessage {
+  calibration?: EvidenceCalibration;
   id: string;
   role: "user" | "assistant";
   text: string;

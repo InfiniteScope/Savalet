@@ -4,7 +4,7 @@
  * 设计语言：低饱和青黛主题（#2C7878）× 醒目预警语义 × 大 R 角嵌套呼吸布局 × 纵向渐变发丝描边。
  *
  * 关键安全约束：
- * - 回答正文只经安全 Markdown 语法树渲染，绝不使用 innerHTML / dangerouslySetInnerHTML；
+ * - 回答正文只经安全 Markdown 语法树渲染；
  * - 全组件零内联样式，严格兼容 Content-Security-Policy；
  * - 不缓存任何 Token 到 localStorage，仅在 localStorage 保存外观/字号/语言偏好；
  * - 视图切换只改变展示，权限判断始终在服务端完成。
@@ -83,6 +83,7 @@ import { clearLegacyToken, readLegacyToken, writeLegacyToken } from "./lib/stora
 import type {
   AnnotationStats,
   AnswerUsage,
+  ChatFeedbackItem,
   AuthMode,
   AuthSessionState,
   ChatMessage,
@@ -125,6 +126,7 @@ import { AnnotationsView } from "./components/AnnotationsView.tsx";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
 import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
 import { ComposerBar } from "./components/ComposerBar.tsx";
+import { ChatFeedback } from "./components/ChatFeedback.tsx";
 import {
   ApprovalDialog,
   LoginDialog,
@@ -203,6 +205,7 @@ function persistedToChatMessage(msg: PersistedSessionMessage): ChatMessage {
     modelTier: msg.model_tier,
     thinking: msg.reasoning,
     trace: msg.trace,
+    calibration: msg.calibration,
     evidenceIds: Array.isArray(msg.evidence_ids) ? msg.evidence_ids : [],
     evidences: Array.isArray(msg.evidences) ? msg.evidences : [],
     warnings: Array.isArray(msg.warnings) ? msg.warnings : [],
@@ -1239,7 +1242,9 @@ export function App() {
                       : undefined
                   : undefined;
                 return {
+                  id: done.session_context?.assistant_message_id ?? message.id,
                   streaming: false,
+                  calibration: answer.calibration,
                   text:
                     typeof answer.text === "string" && answer.text.length > 0
                       ? answer.text
@@ -2983,6 +2988,9 @@ export function App() {
                                         {usageText(message.usage) ||
                                           (serverRole === "owner" ? "主人工作台" : "公开访客")}
                                       </span>
+                                      {ownerView && message.calibration?.level === "weak" ? (
+                                        <span className="v2-cal-pill">弱参考</span>
+                                      ) : null}
                                       {message.evidences.length > 0 ||
                                       message.evidenceIds.length > 0 ? (
                                         <button
@@ -3001,6 +3009,17 @@ export function App() {
                                           {message.evidences.length || message.evidenceIds.length}{" "}
                                           处原文证据 · 点击角标定位
                                         </button>
+                                      ) : null}
+                                      {ownerView && !message.error && message.text.trim() ? (
+                                        <ChatFeedback
+                                          sessionId={sessionId}
+                                          query={messages[index - 1]?.text.replace(/^\[已附加文件：[^\n]*\]\n/, "") ?? ""}
+                                          message={message}
+                                          onSaved={(item: ChatFeedbackItem) => {
+                                            if (item.routed_to === "annotation" && item.routed_id) void loadAnnotationStats();
+                                            if (item.routed_to === "profile" && item.routed_id) void loadProfile();
+                                          }}
+                                        />
                                       ) : null}
                                     </div>
                                   ) : null}

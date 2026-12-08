@@ -21,6 +21,7 @@ import {
   type UsageMeter,
 } from "@savalet/llm-gateway";
 import type { HarnessRuntimeConfig, OrchestratorDeps, RouteOutcome } from "./types.ts";
+import type { TemporalEvidence } from "./temporal-context.ts";
 
 /**
  * 公共安全底座：所有角色共享，且固定放在系统提示词最前面。
@@ -240,9 +241,25 @@ export function locatorSuffix(evidence: Evidence): string {
   return "";
 }
 
-export function formatEvidenceForPrompt(evidence: Evidence): string {
+export function evidenceTimestamp(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)) return undefined;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString() : undefined;
+}
+
+export function formatEvidenceForPrompt(evidence: TemporalEvidence): string {
   const locator = evidence.locator ?? {};
   const locationParts: string[] = [];
+  if (evidence.source_type !== "web") {
+    if (evidence.doc_id) locationParts.push(`doc_id=${evidence.doc_id}`);
+    const updated = evidenceTimestamp(evidence.source_updated_at ?? evidence.content_version);
+    const indexed = evidenceTimestamp(evidence.indexed_at);
+    if (updated) locationParts.push(`source_updated_at=${updated}`);
+    if (indexed) locationParts.push(`indexed_at=${indexed}`);
+    if (!updated && !indexed && evidence.content_version && evidence.content_version !== "none") {
+      locationParts.push(`content_version=${truncate(evidence.content_version, 80)}`);
+    }
+  }
   if (typeof locator.path === "string" && locator.path.length > 0) {
     locationParts.push(locator.path);
   }
@@ -255,7 +272,7 @@ export function formatEvidenceForPrompt(evidence: Evidence): string {
       ? evidence.context_end_line
       : locator.end_line;
   if (typeof startLine === "number") {
-    locationParts.push(`L${startLine}-${endLine ?? "?"}`);
+    locationParts.push(typeof endLine === "number" ? `L${startLine}-${endLine}` : `L${startLine}`);
   }
   if (typeof locator.url === "string" && locator.url.length > 0) {
     locationParts.push(locator.url);
@@ -288,7 +305,7 @@ export function formatEvidenceForPrompt(evidence: Evidence): string {
 }
 
 export function formatEvidenceList(
-  evidences: readonly Evidence[],
+  evidences: readonly TemporalEvidence[],
   maxCount: number = MAX_PROMPT_EVIDENCE,
 ): string {
   const limit = Math.max(1, Math.min(30, Math.floor(maxCount)));

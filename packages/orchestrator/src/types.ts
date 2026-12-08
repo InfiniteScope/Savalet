@@ -2,6 +2,7 @@ import type {
   CorpusProfile,
   EnrichedDocumentAnnotation,
   Evidence,
+  EvidenceCalibration,
   EvidenceSummary,
   ExecutionTraceEvent,
   RequestContext,
@@ -192,6 +193,7 @@ export interface RouteOutcome {
   evidence_ids: string[];
   /** 可选：经终审校验且脱敏后的证据摘要。 */
   evidences?: EvidenceSummary[];
+  calibration?: EvidenceCalibration;
   /** 可选：模型思考过程（已脱敏）。 */
   reasoning?: string;
   content_version: string;

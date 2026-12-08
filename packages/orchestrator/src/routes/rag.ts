@@ -1,5 +1,4 @@
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
-import { formatAnnotationsMarkdown } from "@savalet/annotations";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import { isSmallTalkMessage } from "@savalet/router";
@@ -9,7 +8,10 @@ import {
   loadOwnerProfileContext,
   type LoadedOwnerProfileContext,
 } from "../profile-context.ts";
+import { assessEvidenceCalibration, buildCalibrationGuidance } from "../calibration.ts";
+import { renderEvidenceAnnotations } from "../evidence-annotations.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
+import { buildTemporalVersionCue, enrichEvidenceTimestamps } from "../temporal-context.ts";
 import { reviewAnswer, parseModelAnswer } from "../review.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
@@ -416,6 +418,8 @@ export async function handleLocalRag(
 
   const promptEvidenceCap = Math.min(30, Math.max(MAX_PROMPT_EVIDENCE, effectiveTopK));
   const evidences = [...collected.values()].slice(0, promptEvidenceCap);
+  // The slice is a follow-up read and has no retrieval score of its own.
+  const calibration = assessEvidenceCalibration(baseSearchQuery, ordered.slice(0, promptEvidenceCap));
   if (evidences.length === 0) {
     const hasAttachedContext =
       isOwner &&
@@ -426,16 +430,10 @@ export async function handleLocalRag(
       deps.llm &&
       (hasAttachedContext || (!strictGrounding && !isStrictLocalFileQuery(ctx.message)))
     ) {
-      return generateConversationalAnswer(
-        ctx,
-        deps,
-        decision,
-        meter,
-        warnings,
-        "general_fallback",
-        scopes,
-        ownerProfile,
+      const fallback = await generateConversationalAnswer(
+        ctx, deps, decision, meter, warnings, "general_fallback", scopes, ownerProfile,
       );
+      return { ...fallback, calibration };
     }
     const reasonText = strictGrounding
       ? "当前已开启「仅限知识库内回答」，在可见范围内未检索到相关证据，未调用模型生成回答。"
@@ -446,41 +444,31 @@ export async function handleLocalRag(
         : "当前可见范围内未检索到相关证据，未调用模型生成回答。";
     return {
       text: reasonText,
+      calibration,
       evidence_ids: [],
       content_version: "none",
       warnings: uniqueStrings([...warnings, "NO_EVIDENCE_FOUND"]),
     };
   }
   if (!deps.llm) {
-    return extractiveOutcome(evidences, [...warnings, "LLM_GATEWAY_NOT_CONFIGURED"], "none", {
-      visible_scopes: scopes,
-      route: "LOCAL_RAG",
-    });
+    return {
+      ...extractiveOutcome(evidences, [...warnings, "LLM_GATEWAY_NOT_CONFIGURED"], "none", {
+        visible_scopes: scopes, route: "LOCAL_RAG",
+      }),
+      calibration,
+    };
   }
 
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
-  let annotationBlock = "";
-  if (deps.annotations && evidences.length > 0) {
-    try {
-      const docIds = uniqueStrings(evidences.map((ev) => ev.doc_id));
-      const hashMap = new Map<string, string>();
-      for (const ev of evidences) {
-        if (ev.doc_id && typeof ev.content_version === "string" && ev.content_version.length > 0) {
-          hashMap.set(ev.doc_id, ev.content_version);
-        }
-      }
-      const activeAnnotations = await deps.annotations.listActiveForDocs(ctx, docIds, hashMap);
-      const renderedAnns = formatAnnotationsMarkdown(activeAnnotations, 1400);
-      if (renderedAnns.length > 0) {
-        annotationBlock = `命中文档的关联知识批注（来自主人或经核准的跨端经验；仅作补充参考，不替代原文证据，标有「可能过时」者以最新原文为准）：\n${renderedAnns}`;
-      }
-    } catch {
-      // 批注查询异常不得阻塞主问答流程。
-    }
-  }
+  const [temporalEvidences, { block: annotationBlock, hasCorrection }] = await Promise.all([
+    enrichEvidenceTimestamps(ctx, deps, evidences),
+    renderEvidenceAnnotations(ctx, deps, evidences),
+  ]);
+  const temporalCue = buildTemporalVersionCue(temporalEvidences, hasCorrection);
+  const calibrationCue = buildCalibrationGuidance(calibration, strictGrounding);
   const evidenceBlock = strictGrounding
-    ? `证据列表：\n${formatEvidenceList(evidences, promptEvidenceCap)}`
-    : `以下是知识库自动召回的候选参考片段（可能包含无关噪声；仅采纳真正有助于回答当前问题的片段并用 [ev_xxx] 标注，无关或牵强的片段请直接静默忽略）：\n${formatEvidenceList(evidences, promptEvidenceCap)}`;
+    ? `证据列表：\n${formatEvidenceList(temporalEvidences, promptEvidenceCap)}`
+    : `以下是知识库自动召回的候选参考片段（可能包含无关噪声；仅采纳真正有助于回答当前问题的片段并用 [ev_xxx] 标注，无关或牵强的片段请直接静默忽略）：\n${formatEvidenceList(temporalEvidences, promptEvidenceCap)}`;
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role, { strict_grounding: strictGrounding }),
@@ -494,7 +482,9 @@ export async function handleLocalRag(
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,
+      ...(calibrationCue ? [calibrationCue] : []),
       ...(annotationBlock ? [annotationBlock] : []),
+      ...(temporalCue ? [temporalCue] : []),
       `用户问题：${ctx.message}`,
     ],
   };
@@ -507,10 +497,10 @@ export async function handleLocalRag(
     warnings,
   );
   if (!response) {
-    return extractiveOutcome(evidences, warnings, "none", {
-      visible_scopes: scopes,
-      route: "LOCAL_RAG",
-    });
+    return {
+      ...extractiveOutcome(evidences, warnings, "none", { visible_scopes: scopes, route: "LOCAL_RAG" }),
+      calibration,
+    };
   }
 
   const reasoning = sanitizeReasoning(response.reasoning);
@@ -522,6 +512,7 @@ export async function handleLocalRag(
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");
     return {
+      calibration,
       ...extractiveOutcome(evidences, warnings, "none", {
         visible_scopes: scopes,
         route: "LOCAL_RAG",
@@ -539,6 +530,7 @@ export async function handleLocalRag(
   });
   return {
     text: review.text,
+    calibration,
     evidence_ids: review.evidence_ids,
     ...(review.evidence_ids.length > 0
       ? { evidences: buildEvidenceSummaries(evidences, review.evidence_ids, scopes, "LOCAL_RAG") }

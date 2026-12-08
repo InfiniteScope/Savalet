@@ -2,7 +2,7 @@
  * 知识库面板：浏览已入 RAG 的文件清单，并在侧栏内翻页阅读文档切片。
  *
  * 所有网络请求都经由 `lib/api.ts`；这里只负责展示与本地交互状态。
- * 原文以纯文本渲染并手工加行号，不使用 innerHTML / 内联样式。
+ * 原文以纯文本渲染并手工加行号。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";

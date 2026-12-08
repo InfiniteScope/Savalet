@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import type { RequestContext, SavaletdClient, ToolCall, ToolResult } from "@savalet/contracts";
 import { createHttpSavaletdClient } from "@savalet/contracts";
-import { AuditTrail } from "@savalet/policy-core";
+import { AuditTrail, effectiveVisibleScopes } from "@savalet/policy-core";
+import {
+  createAnnotationStore,
+  loadDocContentHashMapFromSqlite,
+  type AnnotationStore,
+} from "@savalet/annotations";
 import {
   ToolRuntime,
   createCoreToolAdapters,
@@ -39,6 +45,7 @@ export interface PluginRuntime {
 }
 
 export interface AppServices {
+  annotations?: NonNullable<OrchestratorDeps["annotations"]>;
   profile_user?: UserProfileService;
   corpus_profile?: CorpusProfileService;
   web_tools?: WebToolsService;
@@ -114,6 +121,20 @@ export async function createDefaultAppServices(
     // 画像服务不可用时，主人管理接口返回明确的 503，而非暴露空数据。
   }
 
+  const annotationsPath = join(dataDir, "annotations.sqlite");
+  const sqlitePath = resolve(cwd, config.storage.sqlite_path);
+  services.annotations = {
+    listActiveForDocs(ctx, docIds, hashes) {
+      if (!existsSync(annotationsPath)) return [];
+      const store = createAnnotationStore({ db_path: annotationsPath });
+      try {
+        return createAnnotationLookup(store, sqlitePath).listActiveForDocs(ctx, docIds, hashes);
+      } finally {
+        store.close();
+      }
+    },
+  };
+
   if (config.web_tools.enabled) {
     try {
       const module = (await import("@savalet/web-tools")) as Record<string, unknown>;
@@ -185,9 +206,29 @@ export function createLlmGateway(
   });
 }
 
+export function createAnnotationLookup(store: AnnotationStore, sqlitePath: string) {
+  return {
+    listActiveForDocs(ctx: RequestContext, docIds: readonly string[], hashes: ReadonlyMap<string, string>) {
+      const raw = store.list({
+        viewer_role: ctx.viewer.role,
+        visible_scopes: effectiveVisibleScopes(ctx),
+        doc_ids: docIds,
+        status: "active",
+        limit: 12,
+      });
+      if (raw.length === 0) return [];
+      const mergedHashes = new Map(hashes);
+      const liveHashes = loadDocContentHashMapFromSqlite(sqlitePath, docIds);
+      for (const [id, hash] of liveHashes) {
+        if (!mergedHashes.has(id)) mergedHashes.set(id, hash);
+      }
+      return store.enrichWithDrift(raw, mergedHashes);
+    },
+  };
+}
+
 /**
- * 把第二波次的可选服务适配成 orchestrator 的窄接口。
- * 公开访客能否读取仍由传入的 `ctx` 与具体服务/策略核决定。
+ * 把可选服务适配成 orchestrator 的窄接口；具体服务按请求上下文检查权限。
  */
 export function createOrchestratorDeps(
   config: SavaletAppConfig,
@@ -202,6 +243,7 @@ export function createOrchestratorDeps(
     audit: runtime.audit,
     ...(llm ? { llm } : {}),
     ...(services.profile_user ? { userProfile: services.profile_user } : {}),
+    ...(services.annotations ? { annotations: services.annotations } : {}),
     ...(services.corpus_profile ? { corpusProfileService: services.corpus_profile } : {}),
     ...(services.web_tools ? { webTools: services.web_tools } : {}),
   };

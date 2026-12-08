@@ -21,6 +21,7 @@ import {
   saveExplicitUserPreference,
 } from "../profile-context.ts";
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
+import { renderEvidenceAnnotations } from "../evidence-annotations.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
@@ -42,6 +43,7 @@ import {
   uniqueStrings,
   versionFor,
 } from "../shared.ts";
+import { buildTemporalVersionCue, buildWorkspaceSkeletonSnippet } from "../temporal-context.ts";
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
 
 const USER_PROFILE_REMEMBER_TOOL = "user_profile.remember";
@@ -283,7 +285,10 @@ export async function handleAgentLoop(
     };
   }
 
-  const ownerProfile = await loadOwnerProfileContext(ctx, deps, warnings);
+  const [ownerProfile, workspaceSkeleton] = await Promise.all([
+    loadOwnerProfileContext(ctx, deps, warnings),
+    buildWorkspaceSkeletonSnippet(ctx, deps),
+  ]);
   let explicitSaved = false;
   const runtime = buildAgentToolRuntime(ctx, deps, () => {
     explicitSaved = true;
@@ -300,6 +305,8 @@ export async function handleAgentLoop(
   let pendingApproval: string | undefined;
   let stoppedEarly = false;
   let reasoningText = "";
+  let annotationBlock = "";
+  let temporalCue = "";
 
   for (let step = 0; step < budget.max_steps; step += 1) {
     const current = nowMs(deps);
@@ -316,17 +323,21 @@ export async function handleAgentLoop(
         ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
         ...ownerProfile.core_prefix,
         "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。拿到足够信息后直接用自然、清晰的语言给出最终回答，不必重复罗列中间工具过程。",
+        "阅读长文档时，先用 knowledge.outline 定位章节，再用 knowledge.slice 读取相关行；目录骨架仅供导航。",
         MARKDOWN_ANSWER_INSTRUCTION,
         ...checkpointPrefix,
       ],
       ...(history.length > 0 ? { history } : {}),
       dynamic_suffix: [
         ...ownerProfile.domain_suffix,
+        ...(workspaceSkeleton ? [workspaceSkeleton] : []),
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
         observations.length > 0
           ? `已有工具观察：\n${observations.join("\n\n")}`
           : "尚未调用工具。",
+        ...(annotationBlock ? [annotationBlock] : []),
+        ...(temporalCue ? [temporalCue] : []),
       ],
     };
 
@@ -360,6 +371,7 @@ export async function handleAgentLoop(
     }
 
     let stopAfterTools = false;
+    const evidenceCount = collected.size;
     for (const call of toolCalls) {
       const result = await traceStep(
         deps,
@@ -407,6 +419,13 @@ export async function handleAgentLoop(
       warnings.push("TOOL_DENIED_REPEATED");
       stoppedEarly = true;
       break;
+    }
+    if (collected.size !== evidenceCount && step + 1 < budget.max_steps) {
+      const { block, hasCorrection } = await renderEvidenceAnnotations(
+        ctx, deps, [...collected.values()].slice(0, MAX_PROMPT_EVIDENCE),
+      );
+      annotationBlock = block;
+      temporalCue = buildTemporalVersionCue([], hasCorrection);
     }
   }
 

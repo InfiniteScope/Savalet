@@ -13,6 +13,7 @@ import type {
   Answer,
   AnswerUsage,
   ConversationHistoryTurn,
+  EvidenceCalibration,
   EvidenceSummary,
   SessionWindow,
   TraceStep,
@@ -60,6 +61,7 @@ export interface PersistedMessage {
   trace?: TraceStep[];
   evidence_ids?: string[];
   evidences?: EvidenceSummary[];
+  calibration?: EvidenceCalibration;
   /** 观测遮蔽后的紧凑引用指针，供后续多轮历史注入。 */
   evidence_refs?: string[];
   warnings?: string[];
@@ -194,7 +196,7 @@ export interface SessionStore {
       partition_id?: string | null;
       route_reason?: string;
     },
-  ): { session: PersistedSession; stats: SessionContextStats };
+  ): { session: PersistedSession; stats: SessionContextStats; assistant_message_id: string };
   compactSession(
     sessionId: string,
     options: {
@@ -732,6 +734,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
           ? { trace: exchange.answer.trace }
           : {}),
         evidence_ids: exchange.answer.evidence_ids,
+        ...(exchange.answer.calibration ? { calibration: exchange.answer.calibration } : {}),
         ...(exchange.answer.evidences && exchange.answer.evidences.length > 0
           ? { evidences: exchange.answer.evidences }
           : {}),
@@ -744,7 +747,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       session.updated_at = assistantAt;
       saveSession(session);
       const { stats } = computeProjection(session);
-      return { session, stats };
+      return { session, stats, assistant_message_id: assistantMsg.id };
     },
 
     async compactSession(sessionId, compactOptions): Promise<CompactSessionResult> {

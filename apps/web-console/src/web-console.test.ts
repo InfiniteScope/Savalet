@@ -104,7 +104,7 @@ test("client source contains no HTML injection sinks, eval or inline styles", ()
   for (const file of files) {
     const source = read(file);
     assert.doesNotMatch(source, /dangerouslySetInnerHTML\s*[:=]/, `${file} 使用 dangerouslySetInnerHTML`);
-    assert.doesNotMatch(source, /\.innerHTML\s*=/, `${file} 使用 innerHTML`);
+    assert.doesNotMatch(source, /\binnerHTML\b/, `${file} 使用 innerHTML`);
     assert.doesNotMatch(source, /document\.write\s*\(/, `${file} 使用 document.write`);
     assert.doesNotMatch(source, /\beval\s*\(/, `${file} 使用 eval`);
     assert.doesNotMatch(source, /new\s+Function\s*\(/, `${file} 使用 new Function`);
@@ -121,7 +121,7 @@ test("client source contains no HTML injection sinks, eval or inline styles", ()
 test("all network calls are centralized with same-origin credentials", () => {
   for (const file of walk(CLIENT_DIR)) {
     if (file.endsWith("api.ts")) continue;
-    assert.ok(!read(file).includes("fetch("), `${file} 不应直接调用 fetch`);
+    assert.doesNotMatch(read(file), /\bfetch\s*\(/, `${file} 不应直接调用 fetch`);
   }
 
   const api = clientSource("lib/api.ts");
@@ -430,6 +430,46 @@ test("SSE thinking and tool events are mapped into trace steps", () => {
   assert.deepEqual(deltas, ["正文", "续写"]);
   assert.equal(done[0]?.answer?.reasoning, "最终思考");
   assert.equal(done[0]?.answer?.trace?.[0]?.call_id, "c1");
+});
+
+test("owner reply feedback, calibration and recall notebook use the central API", () => {
+  const app = clientSource("App.tsx");
+  const card = clientSource("components/ChatFeedback.tsx");
+  const notebook = clientSource("components/RecallMissNotebook.tsx");
+  const recall = clientSource("components/RecallTestPanel.tsx");
+  const api = clientSource("lib/api.ts");
+  const styles = clientSource("styles.css");
+
+  assert.match(app, /!message\.streaming[\s\S]*?ownerView && message\.calibration\?\.level === "weak"/);
+  assert.match(app, /ownerView && !message\.error && message\.text\.trim\(\)[\s\S]*?<ChatFeedback/);
+  assert.match(app, /calibration: msg\.calibration/);
+  assert.match(app, /calibration: answer\.calibration/);
+  assert.match(app, /done\.session_context\?\.assistant_message_id/);
+  assert.match(app, /item\.routed_to === "annotation".*loadAnnotationStats/);
+  assert.match(app, /item\.routed_to === "profile".*loadProfile/);
+  for (const reason of ["wrong_understanding", "outdated_source", "missed_retrieval", "style_or_term"]) {
+    assert.ok(card.includes(reason));
+  }
+  assert.match(card, /message\.evidences/);
+  assert.match(card, /aria-pressed=\{reason === value\}/);
+  assert.match(card, /maxLength=\{1000\}/);
+  assert.match(card, /submitChatFeedback\(/);
+  assert.match(recall, /<RecallMissNotebook[\s\S]*?setQuery\(missedQuery\)/);
+  assert.match(notebook, /fetchChatFeedback\("missed_retrieval"\)/);
+  assert.match(notebook, /deleteChatFeedback\(id\)/);
+  assert.match(api, /"\/api\/admin\/chat\/feedback"/);
+  assert.match(styles, /\.v2-cal-pill/);
+  assert.match(styles, /\.v2-fb-card/);
+
+  const payload = {
+    answer: { calibration: { level: "weak", matched_docs: 1, reason: "partial_overlap" } },
+    session_context: { assistant_message_id: "msg_a_1" },
+  };
+  let completed: unknown;
+  dispatchSseBlock("event: done\ndata: " + JSON.stringify(payload), {
+    onDone: (response) => { completed = response; },
+  });
+  assert.deepEqual(completed, payload);
 });
 
 test("built assets satisfy strict CSP and contain no injection sinks", { skip: !HAS_BUILD }, () => {

@@ -8,7 +8,7 @@
  * - 严守 CSP 零内联属性约束。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   ApiError,
@@ -26,6 +26,7 @@ import type {
   SearchMode,
 } from "../lib/types.ts";
 import { SearchIcon } from "./icons.tsx";
+import { RecallMissNotebook } from "./RecallMissNotebook.tsx";
 
 const HISTORY_STORAGE_KEY = "savalet.recall_test_history.v1";
 const MAX_HISTORY = 20;
@@ -363,6 +364,7 @@ export function RecallTestPanel({
     }
   };
 
+  const queryInputRef = useRef<HTMLInputElement>(null);
   const rerankConfigured = Boolean(modelRegistry?.rerank?.verified && modelRegistry.rerank.model_id);
   const topScore =
     result && result.hits.length > 0
@@ -391,6 +393,7 @@ export function RecallTestPanel({
           <input
             type="text"
             className="v2-rt-input"
+            ref={queryInputRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onFocus={() => {
@@ -465,6 +468,12 @@ export function RecallTestPanel({
           {running ? "检索中…" : "执行测试"}
         </button>
       </form>
+
+      <RecallMissNotebook onUseQuery={(missedQuery) => {
+        setQuery(missedQuery);
+        queryInputRef.current?.focus();
+        setShowHistory(false);
+      }} />
 
       <div className="v2-rt-toolbar">
         <div className="v2-rt-summary-chips">

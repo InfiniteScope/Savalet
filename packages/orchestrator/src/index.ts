@@ -266,6 +266,7 @@ export async function handleRequest(
       text: outcome.text,
       route: decision.route,
       evidence_ids: outcome.evidence_ids,
+      ...(outcome.calibration ? { calibration: outcome.calibration } : {}),
       ...(outcome.evidences && outcome.evidences.length > 0
         ? { evidences: outcome.evidences }
         : {}),

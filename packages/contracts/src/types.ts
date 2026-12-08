@@ -373,12 +373,20 @@ export type ExecutionTraceEvent =
     }
   | { type: "text_delta"; text: string };
 
+export interface EvidenceCalibration {
+  level: "strong" | "weak" | "none";
+  top_score?: number;
+  matched_docs: number;
+  reason: string;
+}
+
 export interface Answer {
   text: string;
   route: RouteKind;
   evidence_ids: string[];
   /** 可选：经终审校验且脱敏后的证据摘要，供 WebUI 悬停预览与证据抽屉使用。 */
   evidences?: EvidenceSummary[];
+  calibration?: EvidenceCalibration;
   /** 可选：模型思考过程（如 DeepSeek reasoning_content），脱敏后供前端折叠展示。 */
   reasoning?: string;
   /** 可选：本次回答执行的检索/工具步骤轨迹，供前端时间线展示。 */

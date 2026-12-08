@@ -11,8 +11,11 @@ import {
   type UserProfileEntry,
 } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
+import { createAnnotationStore } from "@savalet/annotations";
 import { SlidingWindowRateLimiter } from "@savalet/policy-core";
 import { ToolRuntime } from "@savalet/tool-runtime";
+import { buildTemporalVersionCue, buildWorkspaceSkeletonSnippet, enrichEvidenceTimestamps } from "./temporal-context.ts";
+import { formatEvidenceForPrompt } from "./shared.ts";
 import {
   buildSearchQuery,
   buildSystemRules,
@@ -333,6 +336,121 @@ test("LOCAL_RAG retrieves evidence, calls the model once and returns cited evide
   assert.match(answer.text, /Tarjan/);
   assert.doesNotMatch(answer.text, /私人日记/);
   assert.equal(answer.content_version, "blake3:pub");
+});
+
+test("RAG prompt exposes scoped temporal metadata and non-strict calibration", async () => {
+  for (const [query, expected] of [
+    ["解释 Tarjan 算法", "strong"],
+    ["这篇文章讲了什么？", "weak"],
+  ] as const) {
+    const llm = new MockLlmGateway({ replies: [{ text: "Tarjan 算法 [ev_pub]。" }] });
+    const answer = await handleRequest(guestCtx(query), { ipc: withFixedSearch(makeDataset()), llm });
+    assert.equal(answer.calibration?.level, expected);
+    const prompt = llm.calls[0]!.envelope.dynamic_suffix.join("\n");
+    assert.match(prompt, /doc_id=d_pub.*source_updated_at=2026-10-01T.*indexed_at=2026-11-18T.*L42-68/);
+    assert.match(prompt, expected === "strong" ? /证据校准：紧扣/ : /证据校准：召回片段仅作微弱/);
+    assert.doesNotMatch(prompt, /d_priv|版本提示/);
+  }
+  const llm = new MockLlmGateway({ replies: [{ text: "Tarjan 算法 [ev_pub]。" }] });
+  const strict = await handleRequest({ ...guestCtx("解释 Tarjan 算法"), strict_grounding: true }, {
+    ipc: withFixedSearch(makeDataset()), llm,
+  });
+  assert.equal(strict.calibration?.level, "strong");
+  assert.doesNotMatch(llm.calls[0]!.envelope.dynamic_suffix.join("\n"), /证据校准/);
+});
+
+test("temporal context rejects stale catalog hashes and detects overlapping revisions", async () => {
+  const base = makeDataset();
+  let lookups = 0;
+  const stale = { ...PUBLIC_EVIDENCE, title: "Tarjan 算法 v1", content_version: "2025-01-01T08:00:00+08:00" };
+  const fresh = { ...PUBLIC_EVIDENCE, title: "Tarjan 算法 v2" };
+  const [old, current] = await enrichEvidenceTimestamps(guestCtx("Tarjan"), { ipc: {
+    ...base,
+    async listCatalog(params) {
+      lookups++;
+      assert.deepEqual(params.visible_scopes, ["blog-public"]);
+      return base.listCatalog(params);
+    },
+  } }, [stale, fresh]);
+  assert.equal(lookups, 1);
+  assert.equal(old?.source_updated_at, "2025-01-01T00:00:00.000Z");
+  assert.equal(old?.indexed_at, undefined);
+  assert.match(formatEvidenceForPrompt(current!), /source_updated_at=2026-10-01/);
+  assert.match(buildTemporalVersionCue([old!, current!], false), /版本差异/);
+  assert.match(buildTemporalVersionCue([old!, { ...current!, doc_id: "revised" }], false), /版本差异/);
+  assert.equal(buildTemporalVersionCue([old!, { ...current!, title: "Recipe", doc_id: "unrelated" }], false), "");
+  assert.match(buildTemporalVersionCue([current!], true), /勘误批注/);
+  assert.equal(buildTemporalVersionCue([current!, { ...current!, indexed_at: "2030-01-01" }], false), "");
+});
+
+test("workspace skeleton is bounded, scoped and included before agent tool calls", async () => {
+  const base = makeDataset();
+  const files = (await base.listCatalog({
+    visible_scopes: ["blog-public", "owner-private"], limit: 10, offset: 0,
+  })).files;
+  const publicFile = files.find((file) => file.visibility === "blog-public")!;
+  const guest = guestCtx("跨时间对比一下这些文章的变化");
+  guest.viewer.visible_scopes.push("owner-private");
+  const ipc: SavaletdClient = {
+    ...base,
+    async listCatalog(params) {
+      assert.ok(params.limit <= 64);
+      return { files: [...files, { ...publicFile, rel_path: "x".repeat(700) + "/doc.md" }], total: files.length + 1 };
+    },
+  };
+  const skeleton = await buildWorkspaceSkeletonSnippet(guest, { ipc: {
+    ...ipc,
+    async listCatalog(params) {
+      assert.deepEqual(params.visible_scopes, ["blog-public"]);
+      return ipc.listCatalog(params);
+    },
+  } });
+  assert.equal(skeleton.length, 600);
+  assert.match(skeleton, /ws_blog.*content\/blog/);
+  assert.doesNotMatch(skeleton, /ws_notes|private/);
+  const owner = ownerCtx("对比");
+  owner.viewer.visible_scopes.push("owner-private");
+  assert.match(await buildWorkspaceSkeletonSnippet(owner, { ipc: base }), /ws_notes.*private/);
+
+  const llm = new MockLlmGateway({ replies: [{ text: "资料对比。" }] });
+  const result = await handleRequest(guest, { ipc, llm });
+  assert.equal(result.route, "AGENT_LOOP");
+  const { stable_prefix, dynamic_suffix } = llm.calls[0]!.envelope;
+  assert.match(stable_prefix.join("\n"), /knowledge\.outline.*knowledge\.slice/);
+  assert.ok(dynamic_suffix.includes(skeleton));
+  assert.equal(llm.callCount, 1);
+});
+
+test("AGENT_LOOP attaches eligible corrections for documents read by a tool", async (t) => {
+  const annotations = createAnnotationStore({ db_path: ":memory:" });
+  t.after(() => annotations.close());
+  const common = {
+    doc_id: PUBLIC_EVIDENCE.doc_id, workspace_id: "ws_blog",
+    rel_path: "content/blog/tarjan.md", scope: "blog-public",
+    source_content_hash: PUBLIC_EVIDENCE.content_version,
+    kind: "correction" as const, source_agent: "chat-feedback",
+  };
+  annotations.propose({ ...common, title: "公开勘误", body: "public correction", visibility: "blog-public" }, { origin: "owner" });
+  annotations.propose({ ...common, title: "私人勘误", body: "private correction", visibility: "owner-private" }, { origin: "owner" });
+  const llm = new MockLlmGateway({ handler: ({ call_index }) =>
+    call_index === 0 ? {
+      tool_calls: [{ call_id: "search", tool_name: "knowledge.search", arguments: { query: "tarjan" } }],
+    } : { text: "资料比对 [ev_pub]。" },
+  });
+  const answer = await handleRequest(guestCtx("跨时间对比一下这些文章的变化"), {
+    ipc: makeDataset(), llm,
+    // Deliberately return owner-visible items to exercise the prompt-level guard.
+    annotations: { listActiveForDocs(_ctx, docIds, hashes) {
+      return annotations.enrichWithDrift(annotations.list({
+        viewer_role: "owner", visible_scopes: ["blog-public"], doc_ids: docIds, status: "active",
+      }), hashes);
+    } },
+  });
+  assert.equal(answer.route, "AGENT_LOOP");
+  const prompt = llm.calls[1]!.envelope.dynamic_suffix.join("\n");
+  assert.match(prompt, /public correction/);
+  assert.match(prompt, /版本提示/);
+  assert.doesNotMatch(prompt, /private correction/);
 });
 
 test("orchestrator final review blocks hallucinated and out-of-scope evidence ids", async () => {

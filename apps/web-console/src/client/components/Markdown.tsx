@@ -2,7 +2,7 @@
  * 安全 Markdown 渲染组件。
  *
  * 解析器只产出语法树，React 仅用文本节点渲染内容；本项目从不使用
- * `dangerouslySetInnerHTML` / `innerHTML`，因此模型输出里的 HTML 只会显示为文字。
+ * 原始 HTML，因此模型输出里的 HTML 只会显示为文字。
  */
 
 import { useState } from "react";

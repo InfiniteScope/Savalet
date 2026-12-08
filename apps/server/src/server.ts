@@ -103,6 +103,7 @@ import {
   ApprovalCapturingRuntime,
   ReadOnlyToolRuntime,
   createDefaultAppServices,
+  createAnnotationLookup,
   createPluginRuntime,
   createLlmGateway,
   createModelOverrideGateway,
@@ -114,6 +115,7 @@ import {
   type PluginRuntime,
 } from "./runtime.ts";
 import { KnowledgeOrgError, createKnowledgeOrgStore } from "./knowledge-org.ts";
+import { createChatFeedbackStore, isChatFeedbackReason, type ChatFeedbackItem } from "./feedback-store.ts";
 import {
   ContextPackError,
   compileContextPack,
@@ -866,6 +868,8 @@ export interface SavaletServerOptions {
   atlas_dir?: string;
   /** 主人会话持久化目录；未传入时仅在内存中保存（便于测试隔离）。 */
   sessions_dir?: string;
+  /** Override for the owner chat feedback store, normally in the data directory. */
+  chat_feedback_path?: string;
   /** 外部 Agent 调用监测 JSONL 路径；未传入时仅在内存中保存（便于测试隔离）。 */
   telemetry_path?: string;
   /** 本地模型注册表持久化文件路径（保存多协议提供商与本地密钥）；未传入时仅在内存中保存。 */
@@ -1110,6 +1114,9 @@ export async function createSavaletServer(
   const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
   const sysTmp = resolve(tmpdir());
   const resolvedDataDir = resolve(cwd, config.storage.data_dir);
+  const feedbackStore = createChatFeedbackStore({
+    data_dir: resolvedDataDir, storage_path: options.chat_feedback_path, now: clock,
+  });
   const isIsolatedTestDataDir = isNodeTest && !isInsideDirectory(resolvedDataDir, sysTmp);
   const localConfigPath = localConfigPathFor(options.config_path, cwd, config.storage.data_dir);
   const explicitKnowledgeOrgPath =
@@ -2091,25 +2098,7 @@ export async function createSavaletServer(
             },
           }
         : {}),
-      annotations: {
-        listActiveForDocs(reqCtx, docIds, hashByDocId) {
-          const scopes = reqCtx.viewer.role === "guest" ? [...PUBLIC_GUEST_SCOPES] : reqCtx.viewer.visible_scopes;
-          const raw = annotationStore.list({
-            viewer_role: reqCtx.viewer.role,
-            visible_scopes: scopes,
-            doc_ids: docIds,
-            status: "active",
-            limit: 12,
-          });
-          if (raw.length === 0) return [];
-          const mergedHashes = new Map(hashByDocId);
-          const fromSqlite = loadDocContentHashMapFromSqlite(resolvedSqlitePath, docIds);
-          for (const [k, v] of fromSqlite.entries()) {
-            if (!mergedHashes.has(k)) mergedHashes.set(k, v);
-          }
-          return annotationStore.enrichWithDrift(raw, mergedHashes);
-        },
-      },
+      annotations: createAnnotationLookup(annotationStore, resolvedSqlitePath),
       ...(owner && !activeHarness.safety.allow_web_search
         ? { webTools: undefined, webSearch: undefined }
         : {}),
@@ -2203,6 +2192,7 @@ export async function createSavaletServer(
       | {
           session_id: string;
           title: string;
+          assistant_message_id: string;
           stats: SessionContextStats;
           compacted_checkpoint?: CompactionCheckpoint;
         }
@@ -2223,6 +2213,7 @@ export async function createSavaletServer(
         sessionContext = {
           session_id: recorded.session.session_id,
           title: recorded.session.title,
+          assistant_message_id: recorded.assistant_message_id,
           stats: recorded.stats,
           ...(autoCompactedCheckpoint ? { compacted_checkpoint: autoCompactedCheckpoint } : {}),
         };
@@ -2479,6 +2470,145 @@ export async function createSavaletServer(
     sendFailure(res, 404, "NOT_FOUND");
   }
 
+  async function handleChatFeedback(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<void> {
+    const endpoint = "/api/admin/chat/feedback";
+    if (url.pathname !== endpoint) {
+      if (req.method !== "DELETE") return sendMethodNotAllowed(res, "DELETE");
+      const id = url.pathname.slice(endpoint.length + 1);
+      if (!feedbackStore.remove(id, "missed_retrieval")) return sendFailure(res, 404, "NOT_FOUND");
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (req.method === "GET") {
+      const reason = url.searchParams.get("reason");
+      if (reason !== null && !isChatFeedbackReason(reason)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      sendJson(res, 200, {
+        items: feedbackStore.list(reason ?? undefined),
+        stats: feedbackStore.stats(),
+      });
+      return;
+    }
+    if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+
+    const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+    if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+    const input = body.value;
+    const { reason, anchor_start_line: start, anchor_end_line: end } = input;
+    const rawNote = typeof input.note === "string" ? input.note : "";
+    const note = redactText(rawNote.trim());
+    const sessionId = typeof input.session_id === "string" ? input.session_id.trim().replace(/^owner:/i, "") : "";
+    const messageId = typeof input.message_id === "string" ? input.message_id.trim() : "";
+    const docId = typeof input.doc_id === "string" ? input.doc_id.trim() : "";
+    const isLine = (line: unknown): line is number =>
+      typeof line === "number" && Number.isSafeInteger(line) && line >= 1;
+    if (
+      !isChatFeedbackReason(reason) || !note || rawNote.length > 1000 ||
+      !/^[A-Za-z0-9_-]{1,80}$/.test(sessionId) || !/^[A-Za-z0-9_-]{1,128}$/.test(messageId) ||
+      (input.doc_id !== undefined && (!docId || docId.length > 256)) ||
+      (start !== undefined && !isLine(start)) ||
+      (end !== undefined && (!isLine(start) || !isLine(end) || end < start)) ||
+      (!docId && start !== undefined)
+    ) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+
+    const messages = sessionStore.getSession(sessionId)?.session.messages ?? [];
+    const turnIndex = messages.findIndex((message) => message.id === messageId && message.role === "assistant");
+    const recordedReply = messages[turnIndex];
+    const previous = messages[turnIndex - 1];
+    const query = previous?.role === "user"
+      ? previous.text.replace(/^\[已附加文件：[^\n]*\]\n/, "")
+      : readMessage(input.query);
+    if (!query) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+    const evidenceIds = recordedReply?.evidence_ids ?? (Array.isArray(input.evidence_ids) ? input.evidence_ids : []);
+    const scopes = ownerVisibleScopes(config);
+    let doc: Evidence | undefined;
+    if (docId) {
+      try {
+        const result = await options.ipc.sliceDocument({
+          visible_scopes: scopes, doc_id: docId, start_line: 1, end_line: 1,
+        });
+        const evidence = result.evidence;
+        if (evidence?.doc_id === docId && evidence.source_type !== "web" && scopes.includes(evidence.visibility)) {
+          doc = evidence;
+        }
+      } catch {
+        // A missing or inaccessible document yields the same response.
+      }
+      if (!doc) return sendFailure(res, 404, "DOCUMENT_NOT_FOUND");
+    }
+
+    const relPath = doc?.locator?.path;
+    const itemInput: Omit<ChatFeedbackItem, "feedback_id" | "created_at"> = {
+      session_id: sessionId,
+      message_id: messageId,
+      reason,
+      note,
+      query: redactText(query).slice(0, 4000),
+      ...(doc ? { doc_id: doc.doc_id } : {}),
+      ...(relPath ? { rel_path: redactText(relPath) } : {}),
+      evidence_ids: [...new Set(evidenceIds.filter((id): id is string =>
+        typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id)))].slice(0, 50),
+      routed_to: reason === "style_or_term" ? "profile" : reason === "missed_retrieval" ? "recall_miss" : "annotation",
+    };
+
+    let message = "已记录指正";
+    if (itemInput.routed_to === "annotation" && doc) {
+      const annotation = annotationStore.propose({
+        doc_id: doc.doc_id,
+        scope: doc.visibility,
+        workspace_id: doc.locator?.workspace_id || "unknown",
+        rel_path: relPath || doc.doc_id,
+        source_content_hash: doc.content_version ?? "",
+        kind: "correction",
+        title: reason === "outdated_source" ? "资料已过时" : "理解或引用勘误",
+        body: note,
+        source_agent: "chat-feedback",
+        visibility: "owner-private",
+        ...(isLine(start) ? { anchor_start_line: start, anchor_end_line: isLine(end) ? end : start } : {}),
+      }, { origin: "owner" });
+      itemInput.routed_id = annotation.annotation_id;
+      message = "已沉淀为勘误批注";
+    } else if (itemInput.routed_to === "profile") {
+      const service = services.profile_user;
+      if (!service) return sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
+      const ctx = ownerContext({ session_id: sessionId }, note);
+      const draft = await service.upsertEntry(ctx, {
+        user_id: ctx.viewer.user_id,
+        scope: "global",
+        category: "communication",
+        value: note,
+        origin: "inferred",
+        source_session_id: sessionId,
+        excerpt: note,
+      });
+      if (draft.status === "draft") {
+        itemInput.routed_id = draft.entry_id;
+        message = "已生成用户画像建议";
+      } else if (draft.status === "rejected") {
+        message = "已记录指正，保留该偏好的忽略设置";
+      } else {
+        message = "已记录指正，该偏好已生效";
+      }
+    } else if (itemInput.routed_to === "recall_miss") {
+      message = "已记入召回错题本";
+    }
+
+    let item: ChatFeedbackItem;
+    try {
+      item = feedbackStore.add(itemInput);
+    } catch (error) {
+      if (itemInput.routed_to === "annotation" && itemInput.routed_id) annotationStore.remove(itemInput.routed_id);
+      throw error;
+    }
+    emitLog("info", "chat_feedback_saved", "主人提交对话指正", {
+      feedback_id: item.feedback_id, routed_to: item.routed_to,
+    });
+    sendJson(res, 201, { item, message });
+  }
+
   async function handleAdmin(
     req: IncomingMessage,
     res: ServerResponse,
@@ -2486,6 +2616,9 @@ export async function createSavaletServer(
   ): Promise<void> {
     if (!requireOwner(req, res)) return;
     const path = url.pathname;
+    if (path === "/api/admin/chat/feedback" || path.startsWith("/api/admin/chat/feedback/")) {
+      return handleChatFeedback(req, res, url);
+    }
 
     if (path === "/api/admin/workspaces") {
       if (req.method === "GET") {

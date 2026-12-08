@@ -26,6 +26,9 @@ import type {
   AuthSessionState,
   CatalogFile,
   CatalogResult,
+  ChatFeedbackItem,
+  ChatFeedbackListPayload,
+  ChatFeedbackReason,
   ChatModelOverride,
   ChatPermissionMode,
   ChatStreamDone,
@@ -1356,6 +1359,31 @@ export async function resetRagSettings(): Promise<{
     "/api/admin/rag-settings",
     { method: "DELETE" },
   );
+}
+
+const CHAT_FEEDBACK_PATH = "/api/admin/chat/feedback";
+
+export function submitChatFeedback(input: {
+  session_id: string;
+  message_id: string;
+  reason: ChatFeedbackReason;
+  note: string;
+  query: string;
+  evidence_ids: string[];
+  doc_id?: string;
+  anchor_start_line?: number;
+  anchor_end_line?: number;
+}): Promise<{ item: ChatFeedbackItem; message: string }> {
+  return requestJson(CHAT_FEEDBACK_PATH, { method: "POST", body: JSON.stringify(input) });
+}
+
+export function fetchChatFeedback(reason?: ChatFeedbackReason): Promise<ChatFeedbackListPayload> {
+  const suffix = reason ? `?reason=${encodeURIComponent(reason)}` : "";
+  return requestJson(CHAT_FEEDBACK_PATH + suffix);
+}
+
+export function deleteChatFeedback(feedbackId: string): Promise<{ ok: true }> {
+  return requestJson(`${CHAT_FEEDBACK_PATH}/${encodeURIComponent(feedbackId)}`, { method: "DELETE" });
 }
 
 export interface RunRecallTestPayload {

@@ -5,6 +5,7 @@ import { join, parse as parsePath } from "node:path";
 import test from "node:test";
 import type {
   Answer,
+  Evidence,
   RequestContext,
   SavaletdClient,
   SecurityCheckPathParams,
@@ -13,7 +14,9 @@ import type {
   UserProfileStatus,
 } from "@savalet/contracts";
 import { createMockSavaletdClient } from "@savalet/contracts";
-import { createMockLlmGateway } from "@savalet/llm-gateway";
+import { createMockLlmGateway, MockLlmGateway } from "@savalet/llm-gateway";
+import { createDefaultAppServices } from "./runtime.ts";
+import { buildOwnerContext } from "./context.ts";
 import { createUserProfileService, type UserProfileService } from "@savalet/profile-user";
 import {
   createEmbeddingBridgeServer,
@@ -100,6 +103,7 @@ async function startServer(
     configPath?: string | null;
     config_path?: string | null;
     knowledge_org_path?: string;
+    annotations_db_path?: string;
     agent_home_dir?: string;
     savalet_logger?: import("./logger.ts").SavaletLogger;
   } = {},
@@ -129,6 +133,7 @@ async function startServer(
     ...(options.profile ? { services: { profile_user: options.profile } } : {}),
     ...(options.folderPicker ? { folder_picker: options.folderPicker } : {}),
     ...(options.knowledge_org_path ? { knowledge_org_path: options.knowledge_org_path } : {}),
+    ...(options.annotations_db_path ? { annotations_db_path: options.annotations_db_path } : {}),
     ...(options.agent_home_dir ? { agent_home_dir: options.agent_home_dir } : {}),
     ...(options.savalet_logger ? { savalet_logger: options.savalet_logger } : {}),
     config_path: options.configPath ?? options.config_path ?? null,
@@ -357,6 +362,123 @@ test("admin endpoints require local owner token", async (t) => {
   for (const workspace of body.workspaces) {
     assert.equal("path" in workspace, false);
   }
+});
+
+test("owner feedback routes corrections, inferred drafts and recall misses and rejects guests", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-feedback-http-"));
+  const dataDir = join(notesRoot, "data");
+  const config = makeConfig(notesRoot, {
+    storage: { data_dir: dataDir, sqlite_path: join(dataDir, "fixture.sqlite") },
+  });
+  const profile = createUserProfileService({ storage_path: join(notesRoot, "profile.json") });
+  const evidence: Evidence = {
+    evidence_id: "ev_feedback", doc_id: "doc_feedback", source_type: "article",
+    source_id: "doc_feedback", title: "SQLite checkpoint",
+    locator: { workspace_id: "ws_blog_public", path: "blog/sqlite.md", start_line: 4, end_line: 8 },
+    text: "SQLite checkpoint behavior is documented.", content_version: "hash",
+    visibility: "blog-public", score: 0.75,
+  };
+  const ipc: SavaletdClient = {
+    ...createMockSavaletdClient({ files: [], changes: [], evidences: [evidence] }),
+    async searchIndex() { return { hits: [evidence] }; },
+    async sliceDocument(params) {
+      assert.ok(params.visible_scopes.includes("blog-public"));
+      const hit = params.doc_id === "outside"
+        ? { ...evidence, doc_id: "outside", visibility: "ws:unauthorized" }
+        : evidence;
+      return { evidence: hit, truncated: false };
+    },
+  };
+  const llm = new MockLlmGateway({ handler: () => ({ text: "SQLite [ev_feedback]。" }) });
+  const { base } = await startServer(t, {
+    notesRoot, config, ipc, llm, profile, annotations_db_path: join(dataDir, "annotations.sqlite"),
+  });
+  const headers = { Authorization: "Bearer " + OWNER_TOKEN };
+  const path = "/api/admin/chat/feedback";
+  const chatInput = { message: "解释 SQLite checkpoint", session_id: "feedback_session" };
+  const chat = await postJson(base, "/api/chat", chatInput, headers);
+  assert.equal(chat.status, 200);
+  const reply = await chat.json();
+  assert.equal(reply.answer.calibration.level, "strong");
+  const stream = await postJson(base, "/api/chat/stream", chatInput, headers);
+  const streamText = await stream.text();
+  const done = JSON.parse(streamText.match(/event: done\r?\ndata: (.+)/)![1]!);
+  assert.deepEqual(done.answer.calibration, reply.answer.calibration);
+  assert.notEqual(done.session_context.assistant_message_id, reply.session_context.assistant_message_id);
+  const stored = await (await fetch(base + "/api/admin/sessions/feedback_session", { headers })).json();
+  assert.equal(stored.session.messages.find((entry: { id: string }) =>
+    entry.id === reply.session_context.assistant_message_id).calibration.level, "strong");
+
+  const feedback = {
+    session_id: chatInput.session_id, message_id: reply.session_context.assistant_message_id,
+    query: "forged query", evidence_ids: ["ev_forged"],
+  };
+  const post = (reason: string, note: string, extra: Record<string, unknown> = {}) =>
+    postJson(base, path, { ...feedback, reason, note, ...extra }, headers);
+  assert.equal((await fetch(base + path)).status, 403);
+  assert.equal((await postJson(base, path, { ...feedback, role: "owner", reason: "missed_retrieval", note: "no" })).status, 403);
+  assert.equal((await fetch(base + path + "/unknown", { method: "DELETE" })).status, 403);
+  assert.equal((await post("unknown", "no")).status, 400);
+  assert.equal((await post("missed_retrieval", "   ")).status, 400);
+  assert.equal((await post("missed_retrieval", "x".repeat(1001))).status, 400);
+  assert.equal((await post("outdated_source", "bad anchor", { doc_id: evidence.doc_id, anchor_end_line: 3 })).status, 400);
+  assert.equal((await post("outdated_source", "private doc", { doc_id: "outside", scope: "blog-public" })).status, 404);
+
+  const correction = await post("outdated_source", "正确版本使用 TF1。 api_key=private-secret-value", {
+    doc_id: evidence.doc_id, anchor_start_line: 4, anchor_end_line: 8,
+  });
+  assert.equal(correction.status, 201);
+  const fixed = await correction.json();
+  assert.equal(fixed.message, "已沉淀为勘误批注");
+  assert.equal(fixed.item.query, chatInput.message);
+  assert.deepEqual(fixed.item.evidence_ids, ["ev_feedback"]);
+  assert.equal(fixed.item.rel_path, "blog/sqlite.md");
+  assert.doesNotMatch(fixed.item.note, /private-secret-value/);
+  const annotations = await (await fetch(base + "/api/admin/annotations?doc_id=doc_feedback", { headers })).json();
+  assert.ok(annotations.annotations.some((row: Record<string, unknown>) =>
+    row.annotation_id === fixed.item.routed_id && row.kind === "correction" && row.status === "active" &&
+    row.origin === "owner" && row.source_agent === "chat-feedback" && row.anchor_start_line === 4 &&
+    row.anchor_end_line === 8 && row.visibility === "owner-private",
+  ));
+  assert.equal((await postJson(base, "/api/chat", chatInput, headers)).status, 200);
+  assert.match(llm.calls.at(-1)!.envelope.dynamic_suffix.join("\n"), /正确版本使用 TF1/);
+  assert.match(llm.calls.at(-1)!.envelope.dynamic_suffix.join("\n"), /版本提示：.*勘误批注/);
+  const offline = await createDefaultAppServices(config, ipc, undefined, notesRoot, {});
+  const owner = buildOwnerContext({}, chatInput.message, config);
+  const shared = await offline.annotations?.listActiveForDocs(owner, [evidence.doc_id], new Map());
+  assert.equal(shared?.[0]?.annotation_id, fixed.item.routed_id);
+  assert.equal((await postJson(base, "/api/chat", chatInput)).status, 200);
+  assert.doesNotMatch(llm.calls.at(-1)!.envelope.dynamic_suffix.join("\n"), /TF1|版本提示/);
+
+  const unanchored = await post("wrong_understanding", "这轮理解偏了");
+  assert.equal(unanchored.status, 201);
+  assert.equal((await unanchored.json()).item.routed_id, undefined);
+  const styleNote = "Prefer brief direct answers with bullet points.";
+  const style = await post("style_or_term", styleNote);
+  assert.equal(style.status, 201);
+  const draft = (await style.json()).item;
+  assert.equal(draft.routed_to, "profile");
+  const profileEntries = await (await fetch(base + "/api/admin/profile?status=draft", { headers })).json();
+  assert.ok(profileEntries.entries.some((entry: UserProfileEntry) =>
+    entry.entry_id === draft.routed_id && entry.origin === "inferred" && entry.status === "draft",
+  ));
+  assert.equal((await postJson(base, "/api/admin/profile/reject", { entry_id: draft.routed_id }, headers)).status, 200);
+  const retried = await post("style_or_term", styleNote);
+  assert.equal(retried.status, 201);
+  assert.equal((await retried.json()).item.routed_id, undefined);
+
+  const missed = await post("missed_retrieval", "没有搜到新版索引笔记");
+  assert.equal(missed.status, 201);
+  const miss = (await missed.json()).item;
+  assert.equal(miss.routed_to, "recall_miss");
+  const filtered = await (await fetch(base + path + "?reason=missed_retrieval", { headers })).json();
+  assert.deepEqual(filtered.items, [miss]);
+  assert.deepEqual(filtered.stats, { total: 5, missed_retrieval: 1, annotation_created: 1, profile_drafted: 1 });
+  assert.equal(existsSync(join(dataDir, "chat-feedback.json")), false);
+  assert.equal((await fetch(base + path + "/" + miss.feedback_id, { method: "DELETE", headers })).status, 200);
+  const cleared = await (await fetch(base + path + "?reason=missed_retrieval", { headers })).json();
+  assert.deepEqual(cleared.items, []);
+  assert.equal(cleared.stats.total, 4);
 });
 
 test("admin is disabled when config disables local management", async (t) => {
