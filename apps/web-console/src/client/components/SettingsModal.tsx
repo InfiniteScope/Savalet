@@ -29,6 +29,7 @@ import {
   ShortcutsSettingsPanel,
   StorageSettingsPanel,
 } from "./HarnessSettingsPanels.tsx";
+import { PluginsSettingsPanel } from "./PluginsSettingsPanel.tsx";
 import { LogsPanel } from "./LogsPanel.tsx";
 import { ModelConfigPanel, type ModelConfigSubTab } from "./ModelConfigPanel.tsx";
 import {
@@ -39,6 +40,7 @@ import {
   KeyboardIcon,
   PaletteIcon,
   PlugIcon,
+  PuzzlePluginIcon,
   SearchIcon,
   ShieldIcon,
   SlidersIcon,
@@ -54,6 +56,7 @@ export type SettingsTab =
   | "models"
   | "instructions"
   | "orchestration"
+  | "plugins"
   | "interop"
   | "security"
   | "storage"
@@ -177,6 +180,15 @@ const NAV_GROUPS: SettingsNavGroup[] = [
         keywords:
           "orchestration 编排 预算 步数 steps temperature 温度 reasoning 推理 上下文 压缩 context token 路由",
         icon: (s) => <WorkflowIcon width={s} height={s} />,
+      },
+      {
+        id: "plugins",
+        label: "官方插件",
+        heading: "官方插件",
+        subtitle: "",
+        ownerOnly: true,
+        keywords: "插件 官方插件 plugin tools hooks research",
+        icon: (s) => <PuzzlePluginIcon width={s} height={s} />,
       },
     ],
   },
@@ -474,7 +486,7 @@ export function SettingsModal({
           <div className="v2-modal-header">
             <div className="v2-modal-header-text">
               <h3 id="settings-modal-heading">{activeMeta.heading}</h3>
-              <p className="v2-modal-subtitle">{activeMeta.subtitle}</p>
+              {activeMeta.subtitle && <p className="v2-modal-subtitle">{activeMeta.subtitle}</p>}
             </div>
             <button
               type="button"
@@ -843,6 +855,8 @@ export function SettingsModal({
                 {...(onNotify ? { onNotify } : {})}
               />
             ) : null}
+
+            {resolvedTab === "plugins" && canManage ? <PluginsSettingsPanel /> : null}
 
             {/* ---------- 7. 跨端接入 ---------- */}
             {resolvedTab === "interop" && canManage ? (

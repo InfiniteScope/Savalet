@@ -2063,6 +2063,13 @@ export function App() {
     setSettingsOpen(true);
   }, []);
 
+  const openRecallTest = useCallback((partitionId: string | null) => {
+    setRecallPartitionId(partitionId);
+    setSettingsModelSubTab("recall");
+    setSettingsTab("models");
+    setSettingsOpen(true);
+  }, []);
+
   const handleAskFromAtlas = useCallback(
     (prompt: string, targetPartitionId?: string | null) => {
       if (publicAtlasRoute) {
@@ -3126,6 +3133,10 @@ export function App() {
             <TelemetryView
               canManage={ownerView}
               onBackToChat={() => setCenterView("chat")}
+              onReview={(target) => {
+                if (target === "recall") openRecallTest(null);
+                else setCenterView(target);
+              }}
               onSummaryLoaded={setTelemetryCount7d}
             />
           ) : null}
@@ -3245,12 +3256,7 @@ export function App() {
                 canManageLocal={canManageLocal}
                 indexQueueDepth={health?.ipc?.index_queue_depth ?? 0}
                 refreshToken={catalogRefreshToken}
-                onOpenRecallTestForPartition={(pid) => {
-                  setRecallPartitionId(pid);
-                  setSettingsModelSubTab("recall");
-                  setSettingsTab("models");
-                  setSettingsOpen(true);
-                }}
+                onOpenRecallTestForPartition={openRecallTest}
                 importPreviewSlot={
                   pendingImport ? (
                     <WorkspaceConfirmDialog

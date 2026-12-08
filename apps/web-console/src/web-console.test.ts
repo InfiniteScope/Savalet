@@ -10,7 +10,13 @@ import {
   listWebConsoleAssets,
 } from "./index.ts";
 import { FALLBACK_ASSETS, loadWebConsoleAssets } from "./assets.ts";
-import { dispatchSseBlock } from "./client/lib/api.ts";
+import {
+  dispatchSseBlock,
+  fetchAdminPlugins,
+  fetchMissionControl,
+  patchAdminPlugin,
+} from "./client/lib/api.ts";
+import { buildAgentStarter, STARTER_AGENTS } from "./client/lib/mission-control.ts";
 import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
 import { createAtlasPhysicsState, stepAtlasPhysics } from "./client/lib/atlas-physics.ts";
 import { computeCitationGuides } from "./client/lib/citation-guides.ts";
@@ -46,6 +52,62 @@ function read(path: string): string {
 function clientSource(name: string): string {
   return read(join(CLIENT_DIR, name));
 }
+
+test("official plugin and mission requests use the authenticated same-origin API", async (t) => {
+  const requests: Array<{ url: string; init: RequestInit | undefined }> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    requests.push({ url, init });
+    return Response.json({});
+  });
+  const controller = new AbortController();
+  await fetchAdminPlugins(controller.signal);
+  await patchAdminPlugin("local-notes", { enabled: false });
+  await fetchMissionControl(controller.signal);
+  assert.deepEqual(requests.map(({ url, init }) => [url, init?.method ?? "GET", init?.credentials]), [
+    ["/api/admin/plugins", "GET", "same-origin"],
+    ["/api/admin/plugins/local-notes", "PATCH", "same-origin"],
+    ["/api/admin/mission-control", "GET", "same-origin"],
+  ]);
+  assert.equal(requests[0]?.init?.signal, controller.signal);
+  assert.equal(requests[1]?.init?.body, '{"enabled":false}');
+  assert.equal(requests[2]?.init?.signal, controller.signal);
+});
+
+test("CLI starter preview narrows brief by partition and carries the selected Agent into annotated drafts", () => {
+  const cli = {
+    brief_cmd: "bin/savalet.cmd brief",
+    outline_cmd: "bin/savalet.cmd outline",
+    annotate_cmd: "bin/savalet.cmd annotate",
+  };
+  const scoped = buildAgentStarter("Claude Code", {
+    id: "pt_fixture", name: "Research", scope: "ws:papers", doc_count: 3,
+  }, cli);
+  assert.ok(scoped.includes('bin/savalet.cmd brief "<任务关键词>" --partition "pt_fixture"'));
+  assert.ok(scoped.includes("bin/savalet.cmd outline <doc_id>"));
+  assert.ok(scoped.includes("bin/savalet.cmd slice <doc_id>"));
+  assert.ok(scoped.includes('bin/savalet.cmd annotate <doc_id> --title "<标题>" --body "<内容>" --agent "Claude Code"'));
+  for (const agent of STARTER_AGENTS) {
+    const unscoped = buildAgentStarter(agent, undefined, cli);
+    assert.ok(unscoped.includes(`--agent "${agent}"`));
+    assert.ok(!unscoped.includes("--partition"));
+  }
+});
+
+test("official plugin settings and mission control are wired into the existing owner console", () => {
+  const settings = clientSource("components/SettingsModal.tsx");
+  const plugins = clientSource("components/PluginsSettingsPanel.tsx");
+  const telemetry = clientSource("components/TelemetryView.tsx");
+  const mission = clientSource("components/MissionControlPanel.tsx");
+  assert.ok(settings.indexOf('id: "orchestration"') < settings.indexOf('id: "plugins"'));
+  assert.ok(settings.indexOf('id: "plugins"') < settings.indexOf('id: "interop"'));
+  assert.match(settings, /resolvedTab === "plugins" && canManage/);
+  assert.match(plugins, /role="switch"[\s\S]*?disabled=\{!plugin.toggleable/);
+  assert.match(plugins, /patchAdminPlugin\(plugin.id/);
+  assert.match(telemetry, /协作驾驶舱/);
+  assert.match(telemetry, /调用监测与日志/);
+  assert.match(mission, /navigator.clipboard.writeText\(prompt\)/);
+  assert.match(mission, /onReview\(id\)/);
+});
 
 test("web console exposes an exact static whitelist", () => {
   assert.equal(APP_WEB_CONSOLE_NAME, "@savalet/app-web-console");

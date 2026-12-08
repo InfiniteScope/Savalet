@@ -11,6 +11,9 @@ import { readLegacyToken } from "./storage.ts";
 import type {
   AgentInstallApplyResponse,
   AgentInstallPreview,
+  AdminPluginView,
+  AdminPluginsPayload,
+  MissionControlPayload,
   AgentTelemetryRange,
   AgentTelemetrySummary,
   AnnotationDriftStatus,
@@ -916,6 +919,24 @@ export async function updateSessionSettings(
       body: JSON.stringify({ auto_compact_tokens: autoCompactTokens }),
     },
   );
+}
+
+export function fetchAdminPlugins(signal?: AbortSignal): Promise<AdminPluginsPayload> {
+  return requestJson("/api/admin/plugins", { signal });
+}
+
+export function patchAdminPlugin(
+  pluginId: string,
+  patch: { enabled?: boolean; settings?: Record<string, unknown> },
+): Promise<{ plugin: AdminPluginView; plugins: AdminPluginView[] }> {
+  return requestJson(`/api/admin/plugins/${encodeURIComponent(pluginId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function fetchMissionControl(signal?: AbortSignal): Promise<MissionControlPayload> {
+  return requestJson("/api/admin/mission-control", { signal });
 }
 
 export async function fetchAgentTelemetry(

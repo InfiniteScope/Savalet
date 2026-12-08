@@ -24,6 +24,7 @@ import type { UserProfileService } from "@savalet/profile-user";
 import type { WebToolsService } from "@savalet/web-tools";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
 import type { SavaletAppConfig } from "./config.ts";
+import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
 
 /**
  * 组装控制面运行时：核心只读工具 + 内置插件 + 策略审计。
@@ -33,6 +34,7 @@ import type { SavaletAppConfig } from "./config.ts";
  */
 
 export interface PluginRuntimeOptions {
+  plugin_settings?: PluginSettingsStore;
   audit?: AuditTrail;
   services?: Record<string, unknown>;
   now?: () => Date;
@@ -183,9 +185,25 @@ export async function createPluginRuntime(
     createBlogPublicPlugin({ public_site_base_url: config.server.public_site_base_url }),
   );
   pluginHost.register(createLocalNotesPlugin());
-  await pluginHost.applyConfig(config.plugins);
+  await applyOfficialPluginSettings(pluginHost, config, options.plugin_settings);
 
   return { tools, plugin_host: pluginHost, audit };
+}
+
+export async function applyOfficialPluginSettings(
+  host: PluginHost,
+  config: SavaletAppConfig,
+  store?: PluginSettingsStore,
+): Promise<void> {
+  const registered = new Set(host.list().map((plugin) => plugin.id));
+  const useCatalogDefaults = Object.keys(config.plugins).length === 0;
+  await host.applyConfig(Object.fromEntries(
+    OFFICIAL_PLUGINS.filter(({ id }) => registered.has(id)).map((plugin) => [plugin.id, {
+      enabled: canEnablePlugin(plugin, config.deployment.mode) &&
+        (store?.get(plugin.id)?.enabled ?? config.plugins[plugin.id]?.enabled ??
+          (useCatalogDefaults && plugin.defaultEnabled)),
+    }]),
+  ));
 }
 
 export function createIpcClient(config: SavaletAppConfig): SavaletdClient {

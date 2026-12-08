@@ -108,6 +108,11 @@ export interface AnnotationStore {
     hashByDocId: ReadonlyMap<string, string>,
   ): EnrichedDocumentAnnotation[];
   stats(hashByDocId?: ReadonlyMap<string, string>): AnnotationStats;
+  reviewQueue(visibleScopes: readonly string[]): {
+    pending_count: number;
+    pending: DocumentAnnotation[];
+    active_anchors: Array<{ doc_id: string; source_content_hash: string; count: number }>;
+  };
   close(): void;
 }
 
@@ -543,6 +548,25 @@ export function createAnnotationStore(options: AnnotationStoreOptions): Annotati
     });
   }
 
+  function reviewQueue(visibleScopes: readonly string[]): ReturnType<AnnotationStore["reviewQueue"]> {
+    const scopes = [...new Set(visibleScopes)];
+    if (scopes.length === 0) return { pending_count: 0, pending: [], active_anchors: [] };
+    const visible = `scope IN (${scopes.map(() => "?").join(", ")})`;
+    const draftCount = db.prepare(
+      `SELECT COUNT(*) AS count FROM annotations WHERE ${visible} AND status = 'draft'`,
+    ).get(...scopes);
+    const anchors = db.prepare(
+      `SELECT doc_id, source_content_hash, COUNT(*) AS count FROM annotations
+       WHERE ${visible} AND status = 'active' AND source_content_hash <> ''
+       GROUP BY doc_id, source_content_hash`,
+    ).all(...scopes) as Array<{ doc_id: string; source_content_hash: string; count: number }>;
+    return {
+      pending_count: Number(draftCount?.count ?? 0),
+      pending: list({ visible_scopes: scopes, status: "draft", limit: 5 }),
+      active_anchors: anchors,
+    };
+  }
+
   function stats(hashByDocId?: ReadonlyMap<string, string>): AnnotationStats {
     const all = list({ status: "all", limit: 500 });
     const enriched = hashByDocId ? enrichWithDrift(all, hashByDocId) : null;
@@ -597,6 +621,7 @@ export function createAnnotationStore(options: AnnotationStoreOptions): Annotati
     remove,
     enrichWithDrift,
     stats,
+    reviewQueue,
     close() {
       db.close();
     },

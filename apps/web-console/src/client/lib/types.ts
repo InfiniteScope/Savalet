@@ -753,6 +753,58 @@ export interface UploadedAttachment {
   expires_at: string;
 }
 
+export interface AdminPluginView {
+  id: string;
+  title: string;
+  description: string;
+  category: "knowledge" | "writing" | "agent" | "interop";
+  availability: "all" | "local_only" | "desktop_only";
+  security_boundary: string;
+  installed: boolean;
+  planned: boolean;
+  toggleable: boolean;
+  enabled: boolean;
+  version: string | null;
+  error: string | null;
+  tools: string[];
+  hooks: Array<{ event: string; matcher: string; priority: number }>;
+  requires: string[];
+  settings: Record<string, unknown>;
+}
+
+export interface AdminPluginsPayload {
+  deployment_mode: DeploymentMode;
+  plugins: AdminPluginView[];
+  events: Array<{
+    timestamp: string;
+    plugin_id: string;
+    event: "registered" | "enabled" | "disabled" | "error";
+    message: string;
+  }>;
+}
+
+export interface MissionControlPayload {
+  agents: Array<{
+    client: string;
+    calls_24h: number;
+    calls_7d: number;
+    saved_tokens_7d: number;
+    last_seen_at: string;
+    recent_tools: string[];
+    recent_queries: string[];
+  }>;
+  inflow: {
+    pending_annotations: number;
+    stale_annotations: number;
+    pending_profile_drafts: number;
+    missed_retrievals: number;
+    annotation_previews: Array<{ id: string; title: string; source_agent: string; updated_at: string }>;
+    profile_draft_previews: Array<{ id: string; key: string; value: string; updated_at: string }>;
+  };
+  partitions: Array<{ id: string; name: string; scope: string; doc_count: number }>;
+  cli_hint: { brief_cmd: string; outline_cmd: string; annotate_cmd: string };
+}
+
 export type AgentTelemetryRange = "7d" | "30d";
 export type AgentTelemetryStatus = "allowed" | "draft" | "denied" | "error";
 

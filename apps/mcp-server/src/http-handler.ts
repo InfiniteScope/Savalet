@@ -43,6 +43,7 @@ export interface McpHttpTelemetryRecord {
   status: "allowed" | "draft" | "denied" | "error";
   duration_ms: number;
   estimated_tokens_saved: number;
+  query?: string;
 }
 
 export interface McpHttpHandlerOptions extends Omit<McpServerOptions, "allowed_scopes"> {
@@ -343,6 +344,8 @@ function recordMcpMessageTelemetry(
     duration_ms: durationMs,
     estimated_tokens_saved:
       status === "allowed" ? estimateSavedTokensFromPayload(result) : 0,
+    ...(role === "owner" && status === "allowed" && typeof args.query === "string" &&
+        (toolName === "savalet_brief" || toolName === "savalet_search_evidence") ? { query: args.query } : {}),
   });
 }
 
@@ -585,6 +588,7 @@ export function createContextBriefHttpHandler(
         status: "allowed",
         duration_ms: Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt),
         estimated_tokens_saved: estimateSavedTokensFromPayload(brief),
+        ...(auth.role === "owner" ? { query: brief.query } : {}),
       });
       sendJson(res, 200, brief);
       return true;

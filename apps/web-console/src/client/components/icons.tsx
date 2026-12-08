@@ -433,6 +433,14 @@ export function PlugIcon(props: IconProps) {
   );
 }
 
+export function PuzzlePluginIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M4 4h5V3a2.5 2.5 0 0 1 5 0v1h5v5h1a2.5 2.5 0 0 1 0 5h-1v6h-6v-1a2.5 2.5 0 0 0-5 0v1H4v-6h1a2.5 2.5 0 0 0 0-5H4Z" />
+    </svg>
+  );
+}
+
 /** 安全与权限图标（带校验勾的盾牌）。 */
 export function ShieldIcon(props: IconProps) {
   return (

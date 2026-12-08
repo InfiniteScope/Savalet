@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MissionControlPanel, type MissionReviewTarget } from "./MissionControlPanel.tsx";
 import { ApiError, fetchAgentTelemetry } from "../lib/api.ts";
 import type {
   AgentTelemetryDailyPoint,
@@ -24,6 +25,7 @@ import {
 export interface TelemetryViewProps {
   canManage: boolean;
   onBackToChat: () => void;
+  onReview: (target: MissionReviewTarget) => void;
   onSummaryLoaded?: (totalCalls: number) => void;
 }
 
@@ -169,11 +171,66 @@ function TokenMethodPopover({ align = "left", onClose }: TokenMethodPopoverProps
   );
 }
 
-export function TelemetryView({
+const TELEMETRY_TABS = [
+  { id: "mission", label: "协作驾驶舱" },
+  { id: "logs", label: "调用监测与日志" },
+] as const;
+
+export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoaded }: TelemetryViewProps) {
+  const [tab, setTab] = useState<(typeof TELEMETRY_TABS)[number]["id"]>("mission");
+  const [logsOpened, setLogsOpened] = useState(false);
+
+  function selectTab(next: typeof tab) {
+    setTab(next);
+    if (next === "logs") setLogsOpened(true);
+  }
+
+  if (!canManage) return null;
+  return (
+    <div className="v2-subview">
+      <header className="v2-stage-header">
+        <div className="v2-seg-pills" role="tablist" aria-label="协作监测">
+          {TELEMETRY_TABS.map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              id={`telemetry-tab-${id}`}
+              aria-controls={`telemetry-panel-${id}`}
+              aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
+              className={tab === id ? "v2-seg-pill active" : "v2-seg-pill"}
+              onClick={() => selectTab(id)}
+              onKeyDown={(event) => {
+                if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                event.preventDefault();
+                const next = event.key === "Home" ? "mission" : event.key === "End" ? "logs" :
+                  id === "logs" ? "mission" : "logs";
+                selectTab(next);
+                document.getElementById(`telemetry-tab-${next}`)?.focus();
+              }}
+            >{label}</button>
+          ))}
+        </div>
+      </header>
+      <div className="v2-subview v2-mc-hub-tabpanel" id="telemetry-panel-mission" role="tabpanel"
+        aria-labelledby="telemetry-tab-mission" hidden={tab !== "mission"}>
+        <MissionControlPanel onReview={onReview} />
+      </div>
+      <div className="v2-subview v2-mc-hub-tabpanel" id="telemetry-panel-logs" role="tabpanel"
+        aria-labelledby="telemetry-tab-logs" hidden={tab !== "logs"}>
+        {logsOpened && <TelemetryLogs canManage={canManage} onBackToChat={onBackToChat}
+          onSummaryLoaded={onSummaryLoaded} />}
+      </div>
+    </div>
+  );
+}
+
+function TelemetryLogs({
   canManage,
   onBackToChat,
   onSummaryLoaded,
-}: TelemetryViewProps) {
+}: Omit<TelemetryViewProps, "onReview">) {
   const [range, setRange] = useState<AgentTelemetryRange>("7d");
   const [data, setData] = useState<AgentTelemetrySummary | null>(null);
   const [loading, setLoading] = useState(false);

@@ -39,6 +39,7 @@ export interface AgentTelemetryRecordInput {
   duration_ms: number;
   estimated_tokens_saved?: number;
   timestamp?: string;
+  query?: string;
 }
 
 export interface AgentTelemetryClientStat {
@@ -80,9 +81,22 @@ export interface AgentTelemetrySummary {
   recent: AgentTelemetryEvent[];
 }
 
+export interface MissionControlAgent {
+  client: string;
+  calls_24h: number;
+  calls_7d: number;
+  saved_tokens_7d: number;
+  last_seen_at: string;
+  recent_tools: string[];
+  recent_queries: string[];
+}
+
+type StoredTelemetryEvent = AgentTelemetryEvent & { query_preview?: string };
+
 export interface AgentTelemetryStore {
   record(input: AgentTelemetryRecordInput): AgentTelemetryEvent;
   query(range?: AgentTelemetryRange, nowMs?: number): AgentTelemetrySummary;
+  recentAgents(): MissionControlAgent[];
 }
 
 export interface AgentTelemetryStoreOptions {
@@ -134,17 +148,21 @@ function sanitizeLabel(value: string | undefined, fallback: string, maxLen: numb
   return cleaned.length > 0 ? cleaned.slice(0, maxLen) : fallback;
 }
 
-function parsePersistedEvents(filePath: string, maxEvents: number): AgentTelemetryEvent[] {
+function queryPreview(value: string | undefined): string {
+  return sanitizeLabel(value, "", 80).split(/ +/).slice(0, 8).join(" ");
+}
+
+function parsePersistedEvents(filePath: string, maxEvents: number): StoredTelemetryEvent[] {
   if (!existsSync(filePath)) return [];
   try {
     const raw = readFileSync(filePath, "utf8");
     const lines = raw.split(/\r?\n/);
-    const parsed: AgentTelemetryEvent[] = [];
+    const parsed: StoredTelemetryEvent[] = [];
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
-        const obj = JSON.parse(trimmed) as Partial<AgentTelemetryEvent>;
+        const obj = JSON.parse(trimmed) as Partial<StoredTelemetryEvent>;
         if (
           typeof obj.id === "string" &&
           typeof obj.timestamp === "string" &&
@@ -175,6 +193,9 @@ function parsePersistedEvents(filePath: string, maxEvents: number): AgentTelemet
               Number.isFinite(obj.estimated_tokens_saved)
                 ? Math.max(0, Math.round(obj.estimated_tokens_saved))
                 : 0,
+            ...(obj.role === "owner" && obj.status === "allowed" && typeof obj.query_preview === "string"
+              ? { query_preview: queryPreview(obj.query_preview) }
+              : {}),
           });
         }
       } catch {
@@ -196,12 +217,13 @@ export function createAgentTelemetryStore(
       : DEFAULT_MAX_EVENTS;
   const now = options.now ?? (() => Date.now());
   const filePath = options.file_path;
-  const events: AgentTelemetryEvent[] = filePath
+  const events: StoredTelemetryEvent[] = filePath
     ? parsePersistedEvents(filePath, maxEvents)
     : [];
 
   return {
     record(input: AgentTelemetryRecordInput): AgentTelemetryEvent {
+      const preview = input.role === "owner" && input.status === "allowed" ? queryPreview(input.query) : "";
       const entry: AgentTelemetryEvent = {
         id: `tel_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
         timestamp: input.timestamp ?? new Date(now()).toISOString(),
@@ -221,7 +243,8 @@ export function createAgentTelemetryStore(
             : 0,
       };
 
-      events.push(entry);
+      const stored = preview ? { ...entry, query_preview: preview } : entry;
+      events.push(stored);
       if (events.length > maxEvents) {
         events.splice(0, events.length - maxEvents);
       }
@@ -229,12 +252,47 @@ export function createAgentTelemetryStore(
       if (filePath) {
         try {
           mkdirSync(dirname(filePath), { recursive: true });
-          appendFileSync(filePath, `${JSON.stringify(entry)}\n`, "utf8");
+          appendFileSync(filePath, `${JSON.stringify(stored)}\n`, "utf8");
         } catch {
           // 监测落盘异常绝不阻断 MCP / Brief 主调用链路。
         }
       }
       return entry;
+    },
+
+    recentAgents(): MissionControlAgent[] {
+      const current = now();
+      const recent = events
+        .map((event, order) => ({ event, order, ms: Date.parse(event.timestamp) }))
+        .filter(({ ms, event }) => ms >= current - 7 * DAY_MS && ms <= current &&
+          event.tool_name !== "auth" && event.tool_name !== "scope_check")
+        .sort((a, b) => b.ms - a.ms || b.order - a.order);
+      const byClient = new Map<string, MissionControlAgent>();
+      for (const { event, ms } of recent) {
+        const client = normalizeAgentClientName(event.client_name);
+        let agent = byClient.get(client);
+        if (!agent) {
+          agent = {
+            client, calls_24h: 0, calls_7d: 0, saved_tokens_7d: 0,
+            last_seen_at: event.timestamp, recent_tools: [], recent_queries: [],
+          };
+          byClient.set(client, agent);
+        }
+        agent.calls_7d += 1;
+        if (ms >= current - DAY_MS) agent.calls_24h += 1;
+        agent.saved_tokens_7d += event.estimated_tokens_saved;
+        const tool = sanitizeLabel(event.tool_name, "unknown", 64);
+        if (agent.recent_tools.length < 4 && !agent.recent_tools.includes(tool)) {
+          agent.recent_tools.push(tool);
+        }
+        const query = event.query_preview;
+        if (query && agent.recent_queries.length < 4 && !agent.recent_queries.includes(query)) {
+          agent.recent_queries.push(query);
+        }
+      }
+      return [...byClient.values()].sort((a, b) => b.calls_7d - a.calls_7d ||
+        Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at) ||
+        a.client.localeCompare(b.client)).slice(0, 6);
     },
 
     query(range: AgentTelemetryRange = "7d", nowMs?: number): AgentTelemetrySummary {
@@ -326,7 +384,7 @@ export function createAgentTelemetryStore(
         .map(([tool_name, calls]) => ({ tool_name, calls }))
         .sort((a, b) => b.calls - a.calls || a.tool_name.localeCompare(b.tool_name));
 
-      const recent = filtered.slice(-RECENT_LIMIT).reverse();
+      const recent = filtered.slice(-RECENT_LIMIT).reverse().map(({ query_preview: _query, ...event }) => event);
 
       return {
         range: effectiveRange,

@@ -105,6 +105,7 @@ import {
   createDefaultAppServices,
   createAnnotationLookup,
   createPluginRuntime,
+  applyOfficialPluginSettings,
   createLlmGateway,
   createModelOverrideGateway,
   createOrchestratorDeps,
@@ -114,6 +115,11 @@ import {
   type PendingApproval,
   type PluginRuntime,
 } from "./runtime.ts";
+import {
+  createPluginSettingsStore,
+  findOfficialPlugin,
+  listAdminPlugins,
+} from "./plugin-settings.ts";
 import { KnowledgeOrgError, createKnowledgeOrgStore } from "./knowledge-org.ts";
 import { createChatFeedbackStore, isChatFeedbackReason, type ChatFeedbackItem } from "./feedback-store.ts";
 import {
@@ -870,6 +876,8 @@ export interface SavaletServerOptions {
   sessions_dir?: string;
   /** Override for the owner chat feedback store, normally in the data directory. */
   chat_feedback_path?: string;
+  /** Override for the owner plugin settings file in the data directory. */
+  plugin_settings_path?: string;
   /** 外部 Agent 调用监测 JSONL 路径；未传入时仅在内存中保存（便于测试隔离）。 */
   telemetry_path?: string;
   /** 本地模型注册表持久化文件路径（保存多协议提供商与本地密钥）；未传入时仅在内存中保存。 */
@@ -1086,12 +1094,21 @@ export async function createSavaletServer(
   const env = options.env ?? process.env;
   const now = options.now ?? Date.now;
   const clock = () => new Date(now());
+  const cwd = options.cwd ?? process.cwd();
+  const resolvedDataDir = resolve(cwd, config.storage.data_dir);
+  const pluginSettings = createPluginSettingsStore({
+    data_dir: resolvedDataDir,
+    ...(options.plugin_settings_path ? { storage_path: options.plugin_settings_path } : {}),
+    now: clock,
+  });
   const runtime =
     options.runtime ??
     (await createPluginRuntime(config, options.ipc, {
       ...(options.audit ? { audit: options.audit } : {}),
       now: clock,
+      plugin_settings: pluginSettings,
     }));
+  if (options.runtime) await applyOfficialPluginSettings(runtime.plugin_host, config, pluginSettings);
   const activeAudit = options.audit ?? runtime.audit;
   const modelRegistry =
     options.model_registry ??
@@ -1110,10 +1127,8 @@ export async function createSavaletServer(
   const llm =
     options.llm ??
     (modelRegistry.getRoutingSummary().configured ? dynamicLlm : createLlmGateway(config, env));
-  const cwd = options.cwd ?? process.cwd();
   const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
   const sysTmp = resolve(tmpdir());
-  const resolvedDataDir = resolve(cwd, config.storage.data_dir);
   const feedbackStore = createChatFeedbackStore({
     data_dir: resolvedDataDir, storage_path: options.chat_feedback_path, now: clock,
   });
@@ -1590,6 +1605,7 @@ export async function createSavaletServer(
   const handler = options.handler ?? handleRequest;
   const ownerToken = readOwnerToken(config, env);
   const deployment = config.deployment;
+  let pendingPluginUpdate = Promise.resolve();
   const sessionSecret = deriveSessionSecret(ownerToken, env.SAVALET_SESSION_SECRET);
   const revokedSessions = new Set<string>();
   const localAutoSessions = new Set<string>();
@@ -3902,7 +3918,67 @@ export async function createSavaletServer(
 
     if (path === "/api/admin/plugins") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
-      sendJson(res, 200, { plugins: runtime.plugin_host.list() });
+      sendJson(res, 200, {
+        deployment_mode: deployment.mode,
+        plugins: listAdminPlugins(runtime.plugin_host, pluginSettings, deployment.mode),
+        events: runtime.plugin_host.snapshotHistory().filter((event) => findOfficialPlugin(event.plugin_id)),
+      });
+      return;
+    }
+
+    const pluginRoute = /^\/api\/admin\/plugins\/([^/]+)$/.exec(path);
+    if (pluginRoute) {
+      if (req.method !== "PATCH") return sendMethodNotAllowed(res, "PATCH");
+      const id = pluginRoute[1] ?? "";
+      const official = findOfficialPlugin(id);
+      if (!official) return sendFailure(res, 404, "PLUGIN_NOT_FOUND");
+
+      const host = runtime.plugin_host;
+      if (official.planned || official.availability === "desktop_only" ||
+          !host.list().some((plugin) => plugin.id === id)) {
+        return sendFailure(res, 400, "PLUGIN_NOT_AVAILABLE");
+      }
+
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) {
+        return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      }
+      const { enabled, settings } = body.value;
+      if ((enabled === undefined && settings === undefined) ||
+          (enabled !== undefined && typeof enabled !== "boolean") ||
+          (settings !== undefined && (settings === null || typeof settings !== "object" || Array.isArray(settings)))) {
+        return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      }
+      if (enabled === true && official.availability === "local_only" && deployment.mode === "server") {
+        return sendFailure(res, 403, "LOCAL_ONLY");
+      }
+
+      const update = pendingPluginUpdate.then(async () => {
+        const wasEnabled = host.isEnabled(id);
+        if (enabled === true && !(await host.enable(id))) {
+          return sendFailure(res, 500, "PLUGIN_ENABLE_FAILED");
+        }
+        if (enabled === false) await host.disable(id);
+        try {
+          pluginSettings.update(id, {
+            ...(typeof enabled === "boolean" ? { enabled } : {}),
+            ...(settings !== undefined ? { settings: settings as Record<string, unknown> } : {}),
+          });
+        } catch {
+          if (wasEnabled && !host.isEnabled(id)) await host.enable(id);
+          if (!wasEnabled && host.isEnabled(id)) await host.disable(id);
+          emitLog("error", "plugin_settings_write_failed", "插件设置保存失败", { plugin_id: id });
+          return sendFailure(res, 500, "PLUGIN_SETTINGS_WRITE_FAILED");
+        }
+        const plugins = listAdminPlugins(host, pluginSettings, deployment.mode);
+        const plugin = plugins.find((entry) => entry.id === id)!;
+        emitLog("info", "plugin_settings_updated", "官方插件设置已更新", {
+          plugin_id: id, enabled: plugin.enabled, settings_changed: settings !== undefined,
+        });
+        sendJson(res, 200, { plugin, plugins });
+      });
+      pendingPluginUpdate = update.catch(() => undefined);
+      await update;
       return;
     }
 
@@ -4772,6 +4848,59 @@ export async function createSavaletServer(
       return sendMethodNotAllowed(res, "GET, PATCH, DELETE");
     }
 
+    if (path === "/api/admin/mission-control") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const ctx = ownerContext({}, "");
+      const visibleScopes = ctx.viewer.visible_scopes;
+      const annotations = annotationStore.reviewQueue(visibleScopes);
+      const [hashes, drafts, partitions] = await Promise.all([
+        resolveLiveHashMap([...new Set(annotations.active_anchors.map((item) => item.doc_id))]),
+        services.profile_user?.listEntries(ctx, { status: "draft" }) ?? [],
+        Promise.all(knowledgeOrg.list().partitions
+          .filter(({ scope }) => visibleScopes.includes(scope))
+          .map(async ({ id, name, scope }) => {
+            const listing = await options.ipc.listCatalog({ visible_scopes: [scope], limit: 1, offset: 0 })
+              .catch(() => null);
+            return { id, name, scope, doc_count: listing?.total ?? listing?.files.length ?? 0 };
+          })),
+      ]);
+      const preview = (value: string, limit: number) =>
+        redactText(value).replace(/\s+/g, " ").trim().slice(0, limit);
+
+      sendJson(res, 200, {
+        agents: telemetryStore.recentAgents(),
+        inflow: {
+          pending_annotations: annotations.pending_count,
+          stale_annotations: annotations.active_anchors.reduce((count, anchor) => {
+            const liveHash = hashes.get(anchor.doc_id);
+            return liveHash && liveHash !== anchor.source_content_hash ? count + anchor.count : count;
+          }, 0),
+          pending_profile_drafts: drafts.length,
+          missed_retrievals: feedbackStore.stats().missed_retrieval,
+          annotation_previews: annotations.pending.map((item) => ({
+            id: item.annotation_id,
+            title: preview(item.title, 96),
+            source_agent: preview(item.source_agent ?? "", 40),
+            updated_at: item.updated_at,
+          })),
+          profile_draft_previews: [...drafts]
+            .sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 5).map((item) => ({
+              id: item.entry_id,
+              key: preview(item.key, 64),
+              value: preview(item.value, 120),
+              updated_at: item.updated_at,
+            })),
+        },
+        partitions,
+        cli_hint: {
+          brief_cmd: "bin/savalet.cmd brief",
+          outline_cmd: "bin/savalet.cmd outline",
+          annotate_cmd: "bin/savalet.cmd annotate",
+        },
+      });
+      return;
+    }
+
     // G1: 外部 Agent 调用监测聚合接口（仅主人可见）
     if (path === "/api/admin/telemetry/agents") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
@@ -5493,7 +5622,13 @@ export async function createSavaletServer(
 
     // ---------- 跨 Agent 独立知识批注层与漂移检测（D024） ----------
     async function resolveLiveHashMap(docIds: readonly string[]): Promise<Map<string, string>> {
-      const hashMap = loadDocContentHashMapFromSqlite(resolvedSqlitePath, docIds);
+      const hashMap = new Map<string, string>();
+      // Keep each SQLite lookup below its bound-parameter limit.
+      for (let i = 0; i < docIds.length; i += 1000) {
+        for (const [id, hash] of loadDocContentHashMapFromSqlite(resolvedSqlitePath, docIds.slice(i, i + 1000))) {
+          hashMap.set(id, hash);
+        }
+      }
       const missing = docIds.filter((id) => !hashMap.has(id));
       if (missing.length > 0) {
         try {
@@ -6125,7 +6260,7 @@ export async function createSavaletServer(
       return;
     }
 
-    if (path === "/health") {
+    if (path === "/health" || path === "/api/health") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       await handleHealth(res);
       return;

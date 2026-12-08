@@ -15,7 +15,10 @@ import type {
 } from "@savalet/contracts";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import { createMockLlmGateway, MockLlmGateway } from "@savalet/llm-gateway";
-import { createDefaultAppServices } from "./runtime.ts";
+import { createDefaultAppServices, createPluginRuntime, type PluginRuntime } from "./runtime.ts";
+import { createAnnotationStore, type AnnotationStore } from "@savalet/annotations";
+import { createAgentTelemetryStore } from "./telemetry.ts";
+import { createPluginSettingsStore } from "./plugin-settings.ts";
 import { buildOwnerContext } from "./context.ts";
 import { createUserProfileService, type UserProfileService } from "@savalet/profile-user";
 import {
@@ -104,6 +107,11 @@ async function startServer(
     config_path?: string | null;
     knowledge_org_path?: string;
     annotations_db_path?: string;
+    annotations_store?: AnnotationStore;
+    plugin_settings_path?: string;
+    telemetry_path?: string;
+    runtime?: PluginRuntime;
+    now?: () => number;
     agent_home_dir?: string;
     savalet_logger?: import("./logger.ts").SavaletLogger;
   } = {},
@@ -134,6 +142,11 @@ async function startServer(
     ...(options.folderPicker ? { folder_picker: options.folderPicker } : {}),
     ...(options.knowledge_org_path ? { knowledge_org_path: options.knowledge_org_path } : {}),
     ...(options.annotations_db_path ? { annotations_db_path: options.annotations_db_path } : {}),
+    ...(options.annotations_store ? { annotations_store: options.annotations_store } : {}),
+    ...(options.plugin_settings_path ? { plugin_settings_path: options.plugin_settings_path } : {}),
+    ...(options.telemetry_path ? { telemetry_path: options.telemetry_path } : {}),
+    ...(options.runtime ? { runtime: options.runtime } : {}),
+    ...(options.now ? { now: options.now } : {}),
     ...(options.agent_home_dir ? { agent_home_dir: options.agent_home_dir } : {}),
     ...(options.savalet_logger ? { savalet_logger: options.savalet_logger } : {}),
     config_path: options.configPath ?? options.config_path ?? null,
@@ -474,6 +487,9 @@ test("owner feedback routes corrections, inferred drafts and recall misses and r
   const filtered = await (await fetch(base + path + "?reason=missed_retrieval", { headers })).json();
   assert.deepEqual(filtered.items, [miss]);
   assert.deepEqual(filtered.stats, { total: 5, missed_retrieval: 1, annotation_created: 1, profile_drafted: 1 });
+  const mission = await fetch(base + "/api/admin/mission-control", { headers });
+  assert.equal(mission.status, 200);
+  assert.equal((await mission.json()).inflow.missed_retrievals, 1);
   assert.equal(existsSync(join(dataDir, "chat-feedback.json")), false);
   assert.equal((await fetch(base + path + "/" + miss.feedback_id, { method: "DELETE", headers })).status, 200);
   const cleared = await (await fetch(base + path + "?reason=missed_retrieval", { headers })).json();
@@ -919,6 +935,212 @@ test("chat rejects malformed JSON, wrong content type and oversized bodies", asy
 
   const emptyMessage = await postJson(base, "/api/chat", { message: "   " });
   assert.equal(emptyMessage.status, 400);
+});
+
+test("owner plugin controls revoke live tools and hooks and restore persisted settings at startup", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-plugin-http-"));
+  const pluginSettingsPath = join(notesRoot, "data", "plugin-settings.json");
+  const { server, base } = await startServer(t, { notesRoot, plugin_settings_path: pluginSettingsPath });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+  const route = "/api/admin/plugins";
+  const patch = (id: string, body: unknown, auth: Record<string, string> = headers) =>
+    fetch(`${base}${route}/${id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json", ...auth }, body: JSON.stringify(body),
+    });
+
+  assert.equal((await fetch(base + route)).status, 403);
+  assert.equal((await patch("blog-public", { enabled: false }, {})).status, 403);
+  const initialResponse = await fetch(base + route, { headers });
+  assert.equal(initialResponse.status, 200);
+  const initial = await initialResponse.json();
+  assert.equal(initial.deployment_mode, "local");
+  const [blog, notes, research, dock] = initial.plugins;
+  assert.equal(blog.enabled, true);
+  assert.equal(blog.title, "公开博客只读插件");
+  assert.ok(blog.tools.includes("blog.search"));
+  assert.ok(blog.hooks.some((hook: { event: string }) => hook.event === "context.assemble"));
+  assert.equal(notes.toggleable, true);
+  assert.equal(research.installed, false);
+  assert.equal(dock.planned, true);
+  assert.equal(dock.toggleable, false);
+  assert.equal((await patch("third-party", { enabled: true })).status, 404);
+  for (const id of ["research-agent", "harness-dock"]) {
+    const response = await patch(id, { enabled: true });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, "PLUGIN_NOT_AVAILABLE");
+  }
+  assert.equal((await patch("blog-public", { enabled: "false" })).status, 400);
+
+  const off = await patch("blog-public", { enabled: false, settings: { compact: true } });
+  assert.equal(off.status, 200);
+  const disabled = (await off.json()).plugin;
+  assert.equal(disabled.enabled, false);
+  assert.deepEqual(disabled.tools, []);
+  assert.deepEqual(disabled.hooks, []);
+  assert.equal(server.runtime.tools.has("blog.search"), false);
+  const ownerCtx = buildOwnerContext({}, "", server.config);
+  const hooked = await server.runtime.plugin_host.dispatchHook("context.assemble", ownerCtx);
+  assert.equal(hooked.handlers, 0);
+  const health = await (await fetch(base + "/api/health")).json();
+  assert.equal(health.plugins.find((plugin: { id: string }) => plugin.id === "blog-public").enabled, false);
+
+  const restarted = await startServer(t, { plugin_settings_path: pluginSettingsPath });
+  const recovered = await (await fetch(restarted.base + route, { headers })).json();
+  assert.equal(restarted.server.runtime.tools.has("blog.search"), false);
+  assert.deepEqual(recovered.plugins[0].settings, { compact: true });
+  assert.equal(recovered.plugins[0].enabled, false);
+  const on = await patch("blog-public", { enabled: true });
+  assert.equal(on.status, 200);
+  assert.equal((await on.json()).plugin.enabled, true);
+  assert.equal(server.runtime.tools.has("blog.search"), true);
+  assert.equal((await server.runtime.plugin_host.dispatchHook("context.assemble", ownerCtx)).handlers, 1);
+  const events = (await (await fetch(base + route, { headers })).json()).events;
+  assert.ok(events.some((event: { event: string; plugin_id: string }) =>
+    event.event === "disabled" && event.plugin_id === "blog-public"));
+  assert.ok(server.savalet_logger.query().entries.some((entry) => entry.event === "plugin_settings_updated"));
+
+  assert.equal((await patch("local-notes", { enabled: false })).status, 200);
+  assert.equal(server.runtime.tools.has("local_notes.write"), false);
+  assert.equal((await postJson(base, "/api/admin/notes/confirm", {}, headers)).status, 403);
+  assert.equal((await patch("local-notes", { enabled: true })).status, 200);
+  assert.equal(server.runtime.tools.has("local_notes.write"), true);
+
+  rmSync(pluginSettingsPath);
+  mkdirSync(pluginSettingsPath);
+  const failed = await patch("blog-public", { enabled: false });
+  assert.equal(failed.status, 500);
+  assert.equal((await failed.json()).error, "PLUGIN_SETTINGS_WRITE_FAILED");
+  assert.equal(server.runtime.tools.has("blog.search"), true);
+});
+
+test("server mode locks local notes even with persisted enablement, and detects newly registered official plugins", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-plugin-server-mode-"));
+  const config = makeConfig(notesRoot, { deployment: { mode: "server" } });
+  const options = { data_dir: notesRoot, storage_path: join(notesRoot, "plugin-settings.json") };
+  createPluginSettingsStore(options).update("local-notes", { enabled: true });
+  const ipc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
+  const runtime = await createPluginRuntime(config, ipc);
+  runtime.plugin_host.register({
+    manifest: {
+      id: "research-agent", version: "0.1.0", provides: { routes: [], tools: [] },
+      requires: { services: [] }, hooks: [],
+    },
+    createContributions: () => ({}),
+  });
+  const { base } = await startServer(t, {
+    notesRoot, config, ipc, runtime, plugin_settings_path: options.storage_path,
+  });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}`, "Content-Type": "application/json" };
+  const route = "/api/admin/plugins";
+  const payload = await (await fetch(base + route, { headers })).json();
+  assert.equal(payload.deployment_mode, "server");
+  assert.equal(runtime.tools.has("local_notes.write"), false);
+  assert.equal(payload.plugins[1].installed, true);
+  assert.equal(payload.plugins[1].enabled, false);
+  assert.equal(payload.plugins[1].toggleable, false);
+  assert.equal(payload.plugins[2].installed, true);
+  assert.equal(payload.plugins[2].toggleable, true);
+  assert.equal(payload.plugins[2].enabled, false);
+  const enabled = JSON.stringify({ enabled: true });
+  const locked = await fetch(`${base}${route}/local-notes`, { method: "PATCH", headers, body: enabled });
+  assert.equal(locked.status, 403);
+  assert.equal((await locked.json()).error, "LOCAL_ONLY");
+  const research = await fetch(`${base}${route}/research-agent`, { method: "PATCH", headers, body: enabled });
+  assert.equal(research.status, 200);
+  assert.equal((await research.json()).plugin.enabled, true);
+});
+
+test("mission control aggregates recent agent activity, scoped inflow and partitions without an LLM", async (t) => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-mission-http-"));
+  const now = Date.parse("2026-12-08T12:00:00.000Z");
+  const day = 24 * 60 * 60 * 1000;
+  const telemetryPath = join(notesRoot, "agent-telemetry.jsonl");
+  const telemetry = createAgentTelemetryStore({ file_path: telemetryPath });
+  function record(client: string, ageDays: number, query?: string) {
+    telemetry.record({
+      client_name: client, transport: "mcp_stdio", role: "owner", status: "allowed",
+      tool_name: "savalet_outline_document", duration_ms: 10, estimated_tokens_saved: 20,
+      timestamp: new Date(now - day * ageDays).toISOString(), query,
+    });
+  }
+  record("Codex CLI", 2, "outline anchors");
+  record("Expired Agent", 8);
+  for (const client of ["Claude Code", "OpenCode", "Antigravity", "Kimi Code", "Cursor", "Windsurf"]) {
+    record(client, 4);
+  }
+
+  let time = now - 1000;
+  const annotations = createAnnotationStore({ db_path: ":memory:", now: () => new Date(time++) });
+  const source = {
+    doc_id: "doc_public", workspace_id: "ws_blog_public", rel_path: "article.md",
+    scope: "blog-public", source_content_hash: "original", body: "Private annotation body",
+    source_agent: "Codex",
+  };
+  annotations.propose({ ...source, title: "Stale annotation" }, { origin: "owner" });
+  for (let index = 0; index < 501; index++) {
+    annotations.propose({
+      ...source, doc_id: `doc_draft_${index}`, title: `Annotation ${index}`,
+    });
+  }
+  annotations.propose({ ...source, scope: "ws:unconfigured", title: "Invisible" });
+  const ipc = createMockSavaletdClient({
+    files: [{
+      ...source, file_id: "file_public", size_bytes: 400, mime: "text/markdown",
+      processing_depth: "deep-index", visibility: "blog-public", content_hash: "updated",
+      index_state: "indexed", indexed_at: null, source_updated_at: null, error_message: null,
+    }],
+    changes: [], evidences: [],
+  });
+  const llm = new MockLlmGateway();
+  const { base } = await startServer(t, {
+    notesRoot, ipc, profile: makeProfileService(), annotations_store: annotations,
+    telemetry_path: telemetryPath, now: () => now, llm,
+  });
+  t.after(() => annotations.close());
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}`, "X-Savalet-Client": "Codex CLI" };
+  const brief = await postJson(base, "/api/context/brief", {
+    query: "SQLite checkpoint api_key=private-secret-value C:/Users/admin/private.md", include_profile: false,
+  }, headers);
+  assert.equal(brief.status, 200);
+  const mcp = await postJson(base, "/mcp", {
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "savalet_search_evidence", arguments: { query: "SQLite evidence" } },
+  }, headers);
+  assert.equal(mcp.status, 200);
+  assert.equal((await mcp.json()).result.isError, undefined);
+  const guestBrief = await postJson(base, "/api/context/brief", { query: "guest-only topic" }, {
+    "X-Savalet-Client": "Codex CLI",
+  });
+  assert.equal(guestBrief.status, 200);
+  assert.equal((await fetch(base + "/api/admin/mission-control")).status, 403);
+  const response = await fetch(base + "/api/admin/mission-control", { headers });
+  assert.equal(response.status, 200);
+  const mission = await response.json();
+  assert.equal(mission.agents.length, 6);
+  const [codex] = mission.agents;
+  assert.equal(codex.client, "Codex CLI");
+  assert.equal(codex.calls_24h, 3);
+  assert.equal(codex.calls_7d, 4);
+  assert.ok(codex.saved_tokens_7d > 20);
+  assert.equal(codex.last_seen_at, new Date(now).toISOString());
+  assert.deepEqual(new Set(codex.recent_tools), new Set([
+    "savalet_outline_document", "savalet_search_evidence", "savalet_brief",
+  ]));
+  assert.ok(codex.recent_queries.some((query: string) => query.includes("SQLite checkpoint")));
+  assert.ok(codex.recent_queries.includes("SQLite evidence"));
+  assert.doesNotMatch(JSON.stringify(mission), /private-secret-value|guest-only topic|Invisible|Private annotation body/);
+  assert.doesNotMatch(readFileSync(telemetryPath, "utf8"), /private-secret-value|guest-only topic|private\.md/);
+  const logs = await (await fetch(base + "/api/admin/telemetry/agents", { headers })).json();
+  assert.ok(logs.recent.every((entry: object) => !("query_preview" in entry)));
+  assert.equal(mission.inflow.pending_annotations, 501);
+  assert.equal(mission.inflow.stale_annotations, 1);
+  assert.equal(mission.inflow.pending_profile_drafts, 1);
+  assert.equal(mission.inflow.annotation_previews.length, 5);
+  assert.equal(mission.inflow.annotation_previews[0].title, "Annotation 500");
+  assert.equal(mission.inflow.profile_draft_previews[0].id, "up_draft");
+  assert.equal(mission.partitions.find((item: { scope: string }) => item.scope === "blog-public").doc_count, 1);
+  assert.equal(mission.cli_hint.brief_cmd, "bin/savalet.cmd brief");
+  assert.equal(llm.callCount, 0);
 });
 
 test("disabling local-notes removes the tool from the server plugin runtime", async (t) => {
