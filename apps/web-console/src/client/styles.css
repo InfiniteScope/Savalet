@@ -3491,26 +3491,70 @@ button {
 .v2-brand-mark {
   width: 26px;
   height: 26px;
-  border-radius: 9px;
-  background: var(--accent-emerald);
-  color: var(--accent-cta-ink);
-  display: grid;
-  place-items: center;
-  font-weight: 700;
-  font-size: 13px;
-  position: relative;
-  box-shadow: var(--shadow-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
-.v2-brand-mark::after {
-  content: "";
-  position: absolute;
-  right: 3px;
-  bottom: 3px;
-  width: 4.5px;
-  height: 4.5px;
-  border-radius: 999px;
-  background: var(--accent-lava);
+.savalet-mark-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.savalet-mark-framed {
+  filter: drop-shadow(0 2px 6px rgba(15, 20, 26, 0.08));
+}
+
+[data-theme="dark"] .savalet-mark-framed {
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.38));
+}
+
+.savalet-mark-bg {
+  fill: #ffffff;
+  stroke: rgba(15, 20, 26, 0.08);
+  stroke-width: 2;
+}
+
+.savalet-mark-fold {
+  fill: #1b6d65;
+  fill-opacity: 0.14;
+}
+
+.savalet-mark-framed .savalet-mark-core {
+  fill: #ffffff;
+}
+
+.savalet-mark-bare .savalet-mark-core {
+  fill: var(--bg-shell);
+}
+
+.savalet-mark-frame {
+  fill: #0f524c;
+}
+
+.savalet-mark-bridge {
+  fill: #ff5a1f;
+}
+
+.savalet-mark-bridge-fold {
+  fill: #d9410c;
+}
+
+[data-theme="dark"] .savalet-mark-bg {
+  fill: #141619;
+  stroke: rgba(255, 255, 255, 0.09);
+  stroke-width: 2;
+}
+
+[data-theme="dark"] .savalet-mark-fold {
+  fill: #1e7b71;
+  fill-opacity: 1;
+}
+
+[data-theme="dark"] .savalet-mark-core,
+[data-theme="dark"] .savalet-mark-frame {
+  fill: #f4f6f7;
 }
 
 .v2-brand-name {
@@ -12720,14 +12764,8 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 8px 13px;
-  border-radius: 12px;
-  background: var(--accent-cta-bg);
-  color: var(--accent-cta-ink);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  width: 54px;
+  height: 54px;
   flex-shrink: 0;
 }
 

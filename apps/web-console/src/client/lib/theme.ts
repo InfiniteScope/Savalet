@@ -42,10 +42,26 @@ export function resolveInitialTheme(): Theme {
   return effectiveTheme(resolveInitialThemeMode());
 }
 
+/** 同步浏览器标签页图标以匹配当前生效明暗主题（严格 CSP，仅切换静态同源路径）。 */
+function syncFaviconTheme(resolved: Theme): void {
+  try {
+    const link = document.getElementById("savalet-favicon");
+    if (link instanceof HTMLLinkElement) {
+      const targetHref = resolved === "dark" ? "/favicon-dark.svg" : "/favicon.svg";
+      if (link.getAttribute("href") !== targetHref) {
+        link.setAttribute("href", targetHref);
+      }
+    }
+  } catch {
+    /* 非浏览器测试环境忽略。 */
+  }
+}
+
 /** 应用主题模式并可选持久化。 */
 export function applyThemeMode(mode: ThemeMode, persist: boolean): Theme {
   const resolved = effectiveTheme(mode);
   document.documentElement.dataset.theme = resolved;
+  syncFaviconTheme(resolved);
   if (persist) {
     try {
       localStorage.setItem(THEME_KEY, mode);

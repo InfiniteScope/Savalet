@@ -524,3 +524,73 @@ export function OutlineTreeIcon(props: IconProps) {
     </svg>
   );
 }
+
+/**
+ * Savalet（知侍）官方品牌图形标（明暗自适应纯矢量 SVG，零内联样式严格过 CSP）。
+ *
+ * - 浅色模式（`[data-theme="light"]`）：纸白留白 × 14px 精准镂空深翡翠双册折框 × 13% 孔雀绿玉影 × 熔岩橘书脊连桥；
+ * - 深色模式（`[data-theme="dark"]`）：曜石炭灰 × 实心亮白折面 × 沉静孔雀绿暗层 × 熔岩橘书脊连桥。
+ */
+export function SavaletMark(props: IconProps & { framed?: boolean }) {
+  const { framed = false, className, width = 24, height = 24, ...rest } = props;
+  const classes = [
+    "savalet-mark-svg",
+    framed ? "savalet-mark-framed" : "savalet-mark-bare",
+    className,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const transform = framed
+    ? "translate(256 256) scale(0.64) translate(-512 -512)"
+    : "translate(256 256) scale(1.12) translate(-512 -512)";
+
+  return (
+    <svg
+      width={width}
+      height={height}
+      viewBox="0 0 512 512"
+      fill="none"
+      aria-hidden="true"
+      focusable={false}
+      className={classes}
+      {...rest}
+    >
+      {framed ? (
+        <path
+          className="savalet-mark-bg"
+          d="M 256 2 C 401.0 2 455.2 2 483.1 29.9 C 510 56.8 510 111.0 510 256 C 510 401.0 510 455.2 483.1 482.1 C 455.2 510 401.0 510 256 510 C 111.0 510 56.8 510 28.9 482.1 C 2 455.2 2 401.0 2 256 C 2 111.0 2 56.8 28.9 29.9 C 56.8 2 111.0 2 256 2 Z"
+        />
+      ) : null}
+      <g transform={transform}>
+        <path
+          className="savalet-mark-fold"
+          d="M 672 332 L 700 360 C 706 366 706 375 700 381 L 624 457 C 619 462 613 464 606 464 L 494 464 L 494 524 L 438.12 468.12 A 42.25 42.25 0 0 1 468 396 L 594 396 Z"
+        />
+        <path
+          className="savalet-mark-fold"
+          d="M 352 692 L 324 664 C 318 658 318 649 324 643 L 400 567 C 405 562 411 560 418 560 L 530 560 L 530 500 L 585.88 555.88 A 42.25 42.25 0 0 1 556 628 L 430 628 Z"
+        />
+        <path
+          className="savalet-mark-core"
+          d="M 443.94 312 L 665.93 312 A 5 5 0 0 1 669.46 320.54 L 594 396 L 468 396 A 42.25 42.25 0 0 0 438.12 468.12 L 530 560 L 433.94 560 A 24 24 0 0 1 416.97 552.97 L 319.14 455.14 A 20 20 0 0 1 319.14 426.86 L 426.97 319.03 A 24 24 0 0 1 443.94 312 Z"
+        />
+        <path
+          className="savalet-mark-frame"
+          fillRule="evenodd"
+          d="M 443.94 312 L 665.93 312 A 5 5 0 0 1 669.46 320.54 L 594 396 L 468 396 A 42.25 42.25 0 0 0 438.12 468.12 L 530 560 L 433.94 560 A 24 24 0 0 1 416.97 552.97 L 319.14 455.14 A 20 20 0 0 1 319.14 426.86 L 426.97 319.03 A 24 24 0 0 1 443.94 312 Z M 443.94 326 A 10 10 0 0 0 436.87 328.93 L 329.04 436.76 A 6 6 0 0 0 329.04 445.24 L 426.87 543.07 A 10 10 0 0 0 433.94 546 L 496.20 546 L 428.23 478.02 A 56.25 56.25 0 0 1 468 382 L 588.20 382 L 644.20 326 Z"
+        />
+        <path
+          className="savalet-mark-core"
+          d="M 580.06 712 L 358.07 712 A 5 5 0 0 1 354.54 703.46 L 430 628 L 556 628 A 42.25 42.25 0 0 0 585.88 555.88 L 494 464 L 590.06 464 A 24 24 0 0 1 607.03 471.03 L 704.86 568.86 A 20 20 0 0 1 704.86 597.14 L 597.03 704.97 A 24 24 0 0 1 580.06 712 Z"
+        />
+        <path
+          className="savalet-mark-frame"
+          fillRule="evenodd"
+          d="M 580.06 712 L 358.07 712 A 5 5 0 0 1 354.54 703.46 L 430 628 L 556 628 A 42.25 42.25 0 0 0 585.88 555.88 L 494 464 L 590.06 464 A 24 24 0 0 1 607.03 471.03 L 704.86 568.86 A 20 20 0 0 1 704.86 597.14 L 597.03 704.97 A 24 24 0 0 1 580.06 712 Z M 580.06 698 A 10 10 0 0 0 587.13 695.07 L 694.96 587.24 A 6 6 0 0 0 694.96 578.76 L 597.13 480.93 A 10 10 0 0 0 590.06 478 L 527.80 478 L 595.77 545.98 A 56.25 56.25 0 0 1 556 642 L 435.80 642 L 379.80 698 Z"
+        />
+        <polygon className="savalet-mark-bridge" points="494,464 530,500 530,560 494,524" />
+        <polygon className="savalet-mark-bridge-fold" points="494,464 530,500 530,518" />
+      </g>
+    </svg>
+  );
+}

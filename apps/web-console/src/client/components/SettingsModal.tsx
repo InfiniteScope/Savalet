@@ -41,6 +41,7 @@ import {
   PaletteIcon,
   PlugIcon,
   PuzzlePluginIcon,
+  SavaletMark,
   SearchIcon,
   ShieldIcon,
   SlidersIcon,
@@ -1029,7 +1030,9 @@ export function SettingsModal({
             {resolvedTab === "about" ? (
               <div className="v2-settings-pane">
                 <section className="v2-about-hero">
-                  <div className="v2-about-badge">SAVALET</div>
+                  <div className="v2-about-badge" aria-hidden="true">
+                    <SavaletMark framed width={54} height={54} />
+                  </div>
                   <div className="v2-about-head">
                     <h4>Savalet · 知侍</h4>
                     <p>

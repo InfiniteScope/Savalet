@@ -162,6 +162,7 @@ import {
   PanelIcon,
   PlusIcon,
   RecentClockIcon,
+  SavaletMark,
   ScopeFolderIcon,
   SearchIcon,
   SettingsIcon,
@@ -2285,7 +2286,7 @@ export function App() {
           <div className="v2-topbar-left">
             <div className="v2-brand">
               <span className="v2-brand-mark" aria-hidden="true">
-                S
+                <SavaletMark width={24} height={24} />
               </span>
               <span className="v2-brand-name">Savalet</span>
             </div>
@@ -2366,7 +2367,7 @@ export function App() {
         <div className="v2-topbar-left">
           <div className="v2-brand">
             <span className="v2-brand-mark" aria-hidden="true">
-              S
+              <SavaletMark width={24} height={24} />
             </span>
             <span className="v2-brand-name">Savalet</span>
           </div>

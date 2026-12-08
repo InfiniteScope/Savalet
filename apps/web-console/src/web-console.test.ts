@@ -1415,3 +1415,37 @@ test("draggable sidebars stay ephemeral and accurate turn minimap builds preview
   assert.match(styles, /\.v2-turn-preview-card/);
   assert.match(styles, /\.v2-turn-dot,\s*\n\s*\.v2-resize-sash-grip/);
 });
+
+test("brand logos ship CSP-safe light/dark adaptive favicons and SavaletMark workbench integration", () => {
+  const lightFavicon = read(join(APP_DIR, "public", "favicon.svg"));
+  const darkFavicon = read(join(APP_DIR, "public", "favicon-dark.svg"));
+  for (const [name, svg] of [
+    ["favicon.svg", lightFavicon],
+    ["favicon-dark.svg", darkFavicon],
+  ] as const) {
+    assert.ok(!svg.includes("<rect"), `${name} 不应使用 <rect>，应保持连续曲率超椭圆路径`);
+    assert.ok(!svg.includes("<style"), `${name} 不应内嵌 <style>，以严格兼容 style-src 'self' CSP`);
+    assert.match(svg, /#FF5A1F/i, `${name} 应保留熔岩橘书脊连桥`);
+  }
+  assert.match(lightFavicon, /fill-rule="evenodd"/, "浅色主标应使用复合路径镂空线构");
+  assert.match(darkFavicon, /#141619/i, "深色主标应使用纯净曜石炭灰底色");
+
+  const fallbackSvg = FALLBACK_ASSETS.get("/favicon.svg")?.body ?? "";
+  assert.ok(!fallbackSvg.includes("<rect"), "回退 favicon 也应使用连续曲率超椭圆路径");
+
+  const html = read(join(APP_DIR, "index.html"));
+  assert.match(html, /href="\/favicon-dark\.svg"/);
+  assert.match(html, /id="savalet-favicon"/);
+
+  const icons = clientSource("components/icons.tsx");
+  assert.match(icons, /export function SavaletMark/);
+  assert.match(icons, /savalet-mark-bridge/);
+
+  const app = clientSource("App.tsx");
+  assert.match(app, /<SavaletMark\b/);
+  const settingsModal = clientSource("components/SettingsModal.tsx");
+  assert.match(settingsModal, /<SavaletMark\s+framed/);
+
+  const theme = clientSource("lib/theme.ts");
+  assert.match(theme, /syncFaviconTheme/);
+});
