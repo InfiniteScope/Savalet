@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -13,7 +14,7 @@ import {
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, platform, tmpdir } from "node:os";
-import { basename, dirname, join, parse as parsePath, resolve } from "node:path";
+import { basename, dirname, join, parse as parsePath, resolve, sep } from "node:path";
 import {
   IpcClientError,
   USER_PROFILE_CATEGORIES,
@@ -42,6 +43,7 @@ import {
   SlidingWindowRateLimiter,
   redactText,
   type AuditTrail,
+  type PolicyAction,
 } from "@savalet/policy-core";
 import {
   LlmGatewayError,
@@ -72,6 +74,7 @@ import {
 } from "@savalet/app-mcp-server";
 import { getWebConsoleAsset } from "@savalet/app-web-console";
 import {
+  DEFAULT_NOTES_WORKSPACE_ID,
   noteScopeForWorkspace,
   ownerVisibleScopes,
   readOwnerToken,
@@ -597,24 +600,115 @@ function localConfigPathFor(
   return resolve(resolvedCwd, "config", "savalet.local.yaml");
 }
 
+const DEFAULT_NOTES_PATH = "./.savalet/workspaces/local-notes";
+const DEFAULT_NOTES_NAME = "本地笔记库";
+const DEFAULT_NOTES_VISIBILITY = "ws:local_notes";
+const DEFAULT_NOTES_REQUIRED_MESSAGE =
+  "默认笔记产出目录需保持可写状态，如需更换位置请前往「设置 → 存储与数据」。";
+
+type WorkspaceDirectoryResult =
+  | { ok: true; path: string }
+  | { ok: false; error: "INVALID_ARGUMENTS" | "PATH_FORBIDDEN" };
+
+function workspacePathKey(path: string): string {
+  return platform() === "win32" ? path.toLowerCase() : path;
+}
+
+function pathsOverlap(first: string, second: string): boolean {
+  const a = workspacePathKey(resolve(first)).replace(/[\\/]+$/, "");
+  const b = workspacePathKey(resolve(second)).replace(/[\\/]+$/, "");
+  if (a === b) return true;
+  return a.startsWith(`${b}${sep}`) || b.startsWith(`${a}${sep}`);
+}
+
+function realPathOrSelf(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return path;
+  }
+}
+
+const SENSITIVE_NOTES_COMPONENTS = new Set([
+  ".ssh", ".aws", ".gnupg", ".git", ".hg", ".svn", ".kube", ".docker", ".azure", "node_modules",
+]);
+const POSIX_SYSTEM_ROOTS = new Set([
+  "bin", "boot", "dev", "etc", "lib", "lib64", "proc", "root", "run", "sbin", "sys", "usr",
+]);
+const WINDOWS_SYSTEM_ROOTS = new Set([
+  "windows", "winnt", "program files", "program files (x86)", "programdata", "system volume information", "$recycle.bin",
+]);
+
+function isForbiddenNotesDirectory(path: string): boolean {
+  const root = parsePath(path).root;
+  if (path === root) return true;
+  const key = workspacePathKey(path);
+  for (const home of [homedir(), process.env.HOME, process.env.USERPROFILE]) {
+    if (!home) continue;
+    const absoluteHome = resolve(home);
+    if (key === workspacePathKey(absoluteHome) || key === workspacePathKey(realPathOrSelf(absoluteHome))) {
+      return true;
+    }
+  }
+
+  const parts = path.slice(root.length).toLowerCase().split(sep);
+  if (parts.some((part, index) => SENSITIVE_NOTES_COMPONENTS.has(part) || isPreviewSensitiveFile(part) ||
+      (part === ".savalet" && (parts[index + 1] !== "workspaces" || index + 2 >= parts.length)))) {
+    return true;
+  }
+  const first = parts[0] ?? "";
+  if (platform() === "win32") {
+    return WINDOWS_SYSTEM_ROOTS.has(first) || parts.some((part) =>
+      /[:<>"|?*\x00-\x1f]|[ .]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(part),
+    );
+  }
+  return POSIX_SYSTEM_ROOTS.has(first) ||
+    (first === "private" && (parts[1] === "etc" || parts[1] === "var" && parts[2] === "db"));
+}
+
+function resolveNotesDirectory(absolute: string, allowMissing = false): WorkspaceDirectoryResult {
+  if (isForbiddenNotesDirectory(absolute)) return { ok: false, error: "PATH_FORBIDDEN" };
+
+  try {
+    // Check the nearest existing ancestor before a caller creates any missing components.
+    let ancestor = absolute;
+    let info = lstatSync(ancestor, { throwIfNoEntry: false });
+    while (!info) {
+      if (!allowMissing) return { ok: false, error: "INVALID_ARGUMENTS" };
+      const parent = dirname(ancestor);
+      if (parent === ancestor) return { ok: false, error: "INVALID_ARGUMENTS" };
+      ancestor = parent;
+      info = lstatSync(ancestor, { throwIfNoEntry: false });
+    }
+    if (info.isSymbolicLink()) return { ok: false, error: "PATH_FORBIDDEN" };
+    if (!info.isDirectory()) return { ok: false, error: "INVALID_ARGUMENTS" };
+    const canonical = realpathSync.native(ancestor);
+    if (workspacePathKey(canonical) !== workspacePathKey(ancestor)) {
+      return { ok: false, error: "PATH_FORBIDDEN" };
+    }
+    return { ok: true, path: absolute };
+  } catch {
+    return { ok: false, error: "INVALID_ARGUMENTS" };
+  }
+}
+
 function resolveWorkspaceDirectory(
   input: unknown,
-  cwd: string = process.cwd(),
-): {
-  ok: boolean;
-  error?: "INVALID_ARGUMENTS" | "PATH_FORBIDDEN";
-  path?: string;
-} {
-  if (typeof input !== "string" || input.trim().length === 0) {
+  cwd: string,
+  mode: "existing" | "notes-output" = "existing",
+): WorkspaceDirectoryResult {
+  if (typeof input !== "string" || input.trim().length === 0 || input.includes("\0")) {
     return { ok: false, error: "INVALID_ARGUMENTS" };
   }
   const absolute = resolve(cwd, input.trim());
-  let canonical = absolute;
-  try {
-    canonical = realpathSync.native(absolute);
-  } catch {
-    canonical = absolute;
+  if (mode === "notes-output") {
+    if (platform() === "win32" &&
+        (/^\\\\[?.]\\/.test(absolute) || /^[a-z]:(?![\\/])/i.test(input.trim()))) {
+      return { ok: false, error: "PATH_FORBIDDEN" };
+    }
+    return resolveNotesDirectory(absolute, true);
   }
+  const canonical = realPathOrSelf(absolute);
   let stats;
   try {
     stats = statSync(canonical);
@@ -1081,12 +1175,12 @@ function decisionOf(allowed: boolean, reason: PolicyReasonCode): PolicyDecision 
   return { allowed, reason_code: reason, policy_version: POLICY_VERSION };
 }
 
+function isPublicWorkspace(visibility: string): boolean {
+  return visibility === "blog-public" || visibility.startsWith("blog-public:");
+}
+
 function isWorkspaceOwnerWritable(workspace: WorkspaceConfig): boolean {
-  return (
-    workspace.allow_owner_write &&
-    workspace.visibility !== "blog-public" &&
-    !workspace.visibility.startsWith("blog-public:")
-  );
+  return workspace.allow_owner_write && !isPublicWorkspace(workspace.visibility);
 }
 
 /**
@@ -1623,6 +1717,7 @@ export async function createSavaletServer(
   const ownerToken = readOwnerToken(config, env);
   const deployment = config.deployment;
   let pendingPluginUpdate = Promise.resolve();
+  let pendingWorkspaceMutation = Promise.resolve();
   const sessionSecret = deriveSessionSecret(ownerToken, env.SAVALET_SESSION_SECRET);
   const revokedSessions = new Set<string>();
   const localAutoSessions = new Set<string>();
@@ -2112,6 +2207,18 @@ export async function createSavaletServer(
     const seenHintIds = new Set<string>();
     const deps: OrchestratorDeps = {
       ...baseDeps,
+      async agentLoopNotes(loopCtx) {
+        const notes = await baseDeps.agentLoopNotes?.(loopCtx) ?? [];
+        if (deployment.mode !== "local" || loopCtx.viewer.role !== "owner" ||
+            (!runtime.plugin_host.isEnabled("local-notes") &&
+              !runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID))) {
+          return notes;
+        }
+        const writableIds = config.workspaces.filter(isWorkspaceOwnerWritable).map(({ id }) => id);
+        return [...notes,
+          `默认可写笔记产出工作区为 ${DEFAULT_NOTES_WORKSPACE_ID}。当前可写工作区 ID：${writableIds.join("、") || "无"}。只读工作区不可编辑，每次写入均需人工明确确认。`,
+        ];
+      },
       ...(effectiveLlm ? { llm: effectiveLlm } : {}),
       userProfile: effectiveUserProfile,
       ...(owner
@@ -2316,14 +2423,41 @@ export async function createSavaletServer(
     return false;
   }
 
-  function workspaceListPayload(): Array<Record<string, unknown>> {
-    return config.workspaces.map((workspace) => ({
+  function workspaceSummary(workspace: WorkspaceConfig) {
+    return {
       id: workspace.id,
       name: workspace.name,
       visibility: workspace.visibility,
       default_depth: workspace.default_depth,
       allow_owner_write: workspace.allow_owner_write,
-    }));
+      is_default_notes: workspace.id === DEFAULT_NOTES_WORKSPACE_ID,
+    };
+  }
+
+  function workspaceListPayload() {
+    return config.workspaces.map(workspaceSummary);
+  }
+
+  function defaultNotesPayload() {
+    const workspace = config.workspaces.find(({ id }) => id === DEFAULT_NOTES_WORKSPACE_ID);
+    const path = workspace?.path ?? DEFAULT_NOTES_PATH;
+    const resolvedPath = resolve(cwd, path);
+    let exists = false;
+    try {
+      exists = statSync(resolvedPath, { throwIfNoEntry: false })?.isDirectory() ?? false;
+    } catch {
+      // An inaccessible path is unavailable to the server.
+    }
+    return {
+      workspace_id: DEFAULT_NOTES_WORKSPACE_ID,
+      name: workspace?.name ?? DEFAULT_NOTES_NAME,
+      path,
+      resolved_path: resolvedPath,
+      default_path: DEFAULT_NOTES_PATH,
+      is_custom: workspacePathKey(resolvedPath) !== workspacePathKey(resolve(cwd, DEFAULT_NOTES_PATH)),
+      exists,
+      editable: deployment.mode === "local",
+    };
   }
 
   function replaceMcpScopes(next: readonly string[]): void {
@@ -2337,6 +2471,151 @@ export async function createSavaletServer(
 
   function addMcpScopesForWorkspace(workspace: WorkspaceConfig): void {
     replaceMcpScopes([...config.mcp.allowed_scopes, ...workspaceScopeAliases(workspace)]);
+  }
+
+  async function updateWorkspaceRegistration(
+    next: WorkspaceConfig,
+    previous: WorkspaceConfig | undefined,
+    removeStaleIndex: boolean,
+  ): Promise<boolean> {
+    const registerWorkspace = options.ipc.registerWorkspace?.bind(options.ipc);
+    if (!registerWorkspace) return true;
+    const register = (workspace: WorkspaceConfig) => registerWorkspace({
+      workspace_id: workspace.id,
+      root_path: workspaceRoot(workspace, cwd),
+      visibility: workspace.visibility,
+      default_depth: workspace.default_depth,
+      allow_owner_write: workspace.allow_owner_write,
+    });
+    const unregisterWorkspace = options.ipc.unregisterWorkspace?.bind(options.ipc);
+    const purge = () => unregisterWorkspace?.({ workspace_id: next.id });
+    let purged = false;
+    try {
+      if (removeStaleIndex && unregisterWorkspace) {
+        await purge();
+        purged = true;
+      }
+      await register(next);
+      return true;
+    } catch (error) {
+      const detail = describeIpcError(error, "数据面更新工作区失败");
+      emitLog("error", "workspace_update_failed", detail.message, {
+        workspace_id: next.id, ipc_code: detail.code,
+      });
+      // Registration can change daemon state before it scans the directory and reports failure.
+      try {
+        try {
+          if (purged || !previous) await purge();
+        } finally {
+          if (previous) await register(previous);
+        }
+      } catch (rollbackError) {
+        const rollback = describeIpcError(rollbackError, "数据面恢复工作区失败");
+        emitLog("error", "workspace_update_rollback_failed", rollback.message, {
+          workspace_id: next.id, ipc_code: rollback.code,
+        });
+      }
+      return false;
+    }
+  }
+
+  async function updateWorkspaceWritePolicy(
+    req: IncomingMessage, res: ServerResponse, workspaceId: string,
+  ): Promise<void> {
+    const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+    if (!body.ok || !body.value) {
+      sendFailure(res, body.status, body.status === 400 ? "INVALID_ARGUMENTS" : body.error ?? "INVALID_BODY");
+      return;
+    }
+    const nextAllowWrite = body.value.allow_owner_write;
+    if (typeof nextAllowWrite !== "boolean") return sendFailure(res, 400, "INVALID_ARGUMENTS");
+    const workspace = config.workspaces.find(({ id }) => id === workspaceId);
+    if (!workspace) return sendFailure(res, 404, "WORKSPACE_NOT_FOUND");
+    if (nextAllowWrite && isPublicWorkspace(workspace.visibility)) {
+      return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+    }
+    if (!nextAllowWrite && workspace.id === DEFAULT_NOTES_WORKSPACE_ID) {
+      return sendFailure(res, 409, "DEFAULT_NOTES_MUST_BE_WRITABLE", {
+        message: DEFAULT_NOTES_REQUIRED_MESSAGE,
+      });
+    }
+    if (!await updateWorkspaceRegistration({ ...workspace, allow_owner_write: nextAllowWrite }, workspace, false)) {
+      return sendFailure(res, 502, "WORKSPACE_UPDATE_FAILED");
+    }
+    workspace.allow_owner_write = nextAllowWrite;
+    const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+    knowledgeOrg.syncWithWorkspaces(config.workspaces);
+    const ctx = ownerContext({ workspace_id: workspaceId }, "");
+    const meta = { workspace_id: workspaceId, allow_owner_write: nextAllowWrite };
+    activeAudit.record(ctx, "workspace.update_write_policy" as PolicyAction,
+      { scope: workspace.visibility }, decisionOf(true, "ALLOWED"));
+    emitLog("info", "workspace_write_policy_updated", "工作区写入权限已更新", { ...meta, persisted });
+    sendJson(res, 200, {
+      workspace: { ...workspaceSummary(workspace), path: workspace.path },
+      workspaces: workspaceListPayload(),
+      persisted,
+    });
+  }
+
+  async function updateDefaultNotes(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+    if (!body.ok || !body.value) {
+      return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+    }
+    const reset = body.value.reset === true;
+    const target = resolveWorkspaceDirectory(reset ? DEFAULT_NOTES_PATH : body.value.path, cwd, "notes-output");
+    if (!target.ok) return sendFailure(res, target.error === "PATH_FORBIDDEN" ? 403 : 400, target.error);
+
+    const existing = config.workspaces.find(({ id }) => id === DEFAULT_NOTES_WORKSPACE_ID);
+    if (existing && isPublicWorkspace(existing.visibility)) return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+    const targetKey = workspacePathKey(target.path);
+    const targetReal = realPathOrSelf(target.path);
+    for (const other of config.workspaces) {
+      if (other.id === DEFAULT_NOTES_WORKSPACE_ID) continue;
+      const otherRoot = workspaceRoot(other, cwd);
+      const otherReal = realPathOrSelf(otherRoot);
+      const overlaps =
+        pathsOverlap(target.path, otherRoot) ||
+        pathsOverlap(target.path, otherReal) ||
+        pathsOverlap(targetReal, otherRoot) ||
+        pathsOverlap(targetReal, otherReal);
+      if (overlaps) {
+        return sendFailure(res, isPublicWorkspace(other.visibility) ? 403 : 409,
+          isPublicWorkspace(other.visibility) ? "PATH_FORBIDDEN" : "WORKSPACE_EXISTS");
+      }
+    }
+    try {
+      mkdirSync(target.path, { recursive: true });
+    } catch {
+      return sendFailure(res, 400, "INVALID_ARGUMENTS");
+    }
+    const checked = resolveNotesDirectory(target.path);
+    if (!checked.ok) return sendFailure(res, checked.error === "PATH_FORBIDDEN" ? 403 : 400, checked.error);
+
+    const workspace: WorkspaceConfig = {
+      id: DEFAULT_NOTES_WORKSPACE_ID,
+      name: DEFAULT_NOTES_NAME,
+      visibility: DEFAULT_NOTES_VISIBILITY,
+      default_depth: "deep-index",
+      ...existing,
+      path: reset ? DEFAULT_NOTES_PATH : target.path,
+      allow_owner_write: true,
+    };
+    const moved = existing !== undefined && workspacePathKey(workspaceRoot(existing, cwd)) !== targetKey;
+    if (!await updateWorkspaceRegistration(workspace, existing, moved)) {
+      return sendFailure(res, 502, "WORKSPACE_UPDATE_FAILED");
+    }
+
+    config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
+    addMcpScopesForWorkspace(workspace);
+    const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+    knowledgeOrg.syncWithWorkspaces(config.workspaces);
+    const ctx = ownerContext({ workspace_id: workspace.id }, "");
+    const meta = { workspace_id: workspace.id, reset };
+    activeAudit.record(ctx, "workspace.update_default_notes" as PolicyAction,
+      { scope: workspace.visibility }, decisionOf(true, "ALLOWED"));
+    emitLog("info", "workspace_default_notes_updated", "默认笔记产出目录已更新", { ...meta, persisted });
+    sendJson(res, 200, { ...defaultNotesPayload(), persisted, workspaces: workspaceListPayload() });
   }
 
   async function removeWorkspaceById(
@@ -2648,7 +2927,31 @@ export async function createSavaletServer(
     url: URL,
   ): Promise<void> {
     if (!requireOwner(req, res)) return;
-    const path = url.pathname;
+    const method = req.method;
+    let path = url.pathname;
+    if (method === "POST" && /^\/api\/admin\/knowledge-partitions(?:\/[^/]+\/roots)?$/.test(path)) {
+      path = path.replace("/knowledge-partitions", "/partitions");
+    }
+    // A confirmed write must use the same workspace state for authorization and filesystem access.
+    const workspaceMutation = deployment.mode === "local" && (
+      (method === "PUT" && path === "/api/admin/workspaces/default-notes") ||
+      ((method === "PATCH" || method === "DELETE") &&
+        /^\/api\/admin\/(?:workspaces|partitions)\/[^/]+$/.test(path)) ||
+      (method === "DELETE" && /^\/api\/admin\/partitions\/[^/]+\/roots\/[^/]+$/.test(path)) ||
+      (method === "POST" && (
+        ["/api/admin/workspaces", "/api/admin/workspaces/remove", "/api/admin/partitions",
+          "/api/admin/notes/confirm"].includes(path) || /^\/api\/admin\/partitions\/[^/]+\/roots$/.test(path)
+      ))
+    );
+    if (!workspaceMutation) return handleAdminRequest(req, res, url, path);
+    const update = pendingWorkspaceMutation.then(() => handleAdminRequest(req, res, url, path));
+    pendingWorkspaceMutation = update.catch(() => undefined);
+    await update;
+  }
+
+  async function handleAdminRequest(
+    req: IncomingMessage, res: ServerResponse, url: URL, path: string,
+  ): Promise<void> {
     if (path === "/api/admin/chat/feedback" || path.startsWith("/api/admin/chat/feedback/")) {
       return handleChatFeedback(req, res, url);
     }
@@ -2787,6 +3090,13 @@ export async function createSavaletServer(
       return;
     }
 
+    if (path === "/api/admin/workspaces/default-notes") {
+      if (req.method === "GET") return sendJson(res, 200, defaultNotesPayload());
+      if (req.method !== "PUT") return sendMethodNotAllowed(res, "GET, PUT");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      return updateDefaultNotes(req, res);
+    }
+
     if (path === "/api/admin/workspaces/inspect") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       if (!requireLocalMachineAdmin(req, res)) return;
@@ -2876,11 +3186,11 @@ export async function createSavaletServer(
       return;
     }
 
-    const workspaceDelete = /^\/api\/admin\/workspaces\/([^/]+)$/.exec(path);
-    if (workspaceDelete) {
-      if (req.method !== "DELETE") return sendMethodNotAllowed(res, "DELETE");
+    const workspaceRoute = /^\/api\/admin\/workspaces\/([^/]+)$/.exec(path);
+    if (workspaceRoute) {
+      if (req.method !== "PATCH" && req.method !== "DELETE") return sendMethodNotAllowed(res, "PATCH, DELETE");
       if (!requireLocalMachineAdmin(req, res)) return;
-      let workspaceId = workspaceDelete[1] ?? "";
+      let workspaceId = workspaceRoute[1] ?? "";
       try {
         workspaceId = decodeURIComponent(workspaceId);
       } catch {
@@ -2891,8 +3201,8 @@ export async function createSavaletServer(
         sendFailure(res, 400, "INVALID_ARGUMENTS");
         return;
       }
-      await removeWorkspaceById(req, res, workspaceId);
-      return;
+      if (req.method === "PATCH") return updateWorkspaceWritePolicy(req, res, workspaceId);
+      return removeWorkspaceById(req, res, workspaceId);
     }
 
     async function collectWorkspaceFileStats(): Promise<
@@ -3054,7 +3364,7 @@ export async function createSavaletServer(
       return;
     }
 
-    if (path === "/api/admin/knowledge") {
+    if (path === "/api/admin/knowledge" || path === "/api/admin/knowledge-org") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       sendJson(res, 200, await knowledgeOrgPayload(req));
       return;

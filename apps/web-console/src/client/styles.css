@@ -5025,6 +5025,59 @@ button {
   color: var(--ink-muted);
 }
 
+.v2-notes-dir-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.v2-notes-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-surface-soft);
+  min-width: 0;
+}
+
+.v2-notes-path-code {
+  flex: 1 1 auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.v2-notes-path-row .v2-btn-pill {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.v2-notes-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-notes-manual-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-notes-manual-input {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
 .v2-source-btn {
   display: inline-flex;
   align-items: center;

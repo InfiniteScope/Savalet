@@ -228,7 +228,7 @@ const NAV_GROUPS: SettingsNavGroup[] = [
         heading: "存储与数据",
         subtitle: "本机数据位置与磁盘构成可视化、已归档对话管理与安全清理维护。",
         ownerOnly: true,
-        keywords: "storage 存储 磁盘 占用 数据 归档 archived 清理 日志 附件 sqlite",
+        keywords: "storage 存储 磁盘 占用 数据 归档 archived 清理 日志 附件 sqlite 默认笔记 笔记目录 工作区",
         icon: (s) => <DatabaseIcon width={s} height={s} />,
       },
       {
@@ -1016,6 +1016,7 @@ export function SettingsModal({
               <StorageSettingsPanel
                 {...(onNotify ? { onNotify } : {})}
                 {...(onSessionsChanged ? { onSessionsChanged } : {})}
+                {...(onPartitionUpdated ? { onWorkspacesChanged: onPartitionUpdated } : {})}
               />
             ) : null}
 

@@ -46,6 +46,7 @@ import type {
   EmbeddingProtocol,
   EmbeddingTestResult,
   EnrichedDocumentAnnotation,
+  DefaultNotesWorkspaceInfo,
   FolderPickResult,
   HarnessSettingsPatch,
   HarnessSettingsSnapshot,
@@ -269,9 +270,65 @@ function normalizeWorkspace(value: unknown): WorkspaceInfo | null {
     visibility: textOf(record.visibility) || "owner-private",
     default_depth: textOf(record.default_depth) || undefined,
     allow_owner_write: record.allow_owner_write === true,
+    is_default_notes: record.is_default_notes === true,
     ...(textOf(record.root_path ?? record.path)
       ? { root_path: textOf(record.root_path ?? record.path) }
       : {}),
+  };
+}
+
+/** 切换已有工作区的受控写入权限（仅本地主人模式；公开博客与默认笔记区受服务端红线保护）。 */
+export async function updateWorkspaceWritePolicy(
+  workspaceId: string,
+  allowOwnerWrite: boolean,
+): Promise<{ workspace: WorkspaceInfo | null; workspaces: WorkspaceInfo[]; persisted: boolean }> {
+  const payload = await requestJson<Record<string, unknown>>(
+    `/api/admin/workspaces/${encodeURIComponent(workspaceId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ allow_owner_write: allowOwnerWrite }),
+    },
+  );
+  const rawList = Array.isArray(payload.workspaces) ? payload.workspaces : [];
+  return {
+    workspace: normalizeWorkspace(payload.workspace),
+    workspaces: rawList
+      .map(normalizeWorkspace)
+      .filter((item): item is WorkspaceInfo => item !== null),
+    persisted: payload.persisted === true,
+  };
+}
+
+function normalizeDefaultNotesWorkspace(payload: Record<string, unknown>): DefaultNotesWorkspaceInfo {
+  return {
+    workspace_id: textOf(payload.workspace_id) || "ws_local_notes",
+    name: textOf(payload.name) || "本地笔记库",
+    path: textOf(payload.path),
+    resolved_path: textOf(payload.resolved_path) || textOf(payload.path),
+    default_path: textOf(payload.default_path) || "./.savalet/workspaces/local-notes",
+    is_custom: payload.is_custom === true,
+    exists: payload.exists === true,
+    editable: payload.editable === true,
+  };
+}
+
+/** 获取默认笔记产出目录配置。 */
+export async function fetchDefaultNotesWorkspace(): Promise<DefaultNotesWorkspaceInfo> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces/default-notes");
+  return normalizeDefaultNotesWorkspace(payload);
+}
+
+/** 更新或恢复默认笔记产出目录（仅本地主人模式）。 */
+export async function updateDefaultNotesWorkspace(
+  input: { path?: string; reset?: boolean },
+): Promise<DefaultNotesWorkspaceInfo & { persisted: boolean }> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces/default-notes", {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+  return {
+    ...normalizeDefaultNotesWorkspace(payload),
+    persisted: payload.persisted === true,
   };
 }
 

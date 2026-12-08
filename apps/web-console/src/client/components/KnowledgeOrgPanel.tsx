@@ -54,6 +54,8 @@ export interface KnowledgeOrgPanelProps {
   ) => Promise<void>;
   onDeletePartition: (partitionId: string) => Promise<void>;
   onRemovePartitionRoot: (partitionId: string, workspaceId: string) => Promise<void>;
+  onToggleRootWritePolicy?: (workspaceId: string, allowOwnerWrite: boolean) => Promise<void>;
+  onOpenDefaultNotesSettings?: () => void;
   onScanPartition: (partitionId: string, mode?: "incremental" | "full") => Promise<void>;
   onScanWorkspace: (workspaceId: string) => Promise<void>;
 }
@@ -368,6 +370,8 @@ export function KnowledgeOrgPanel({
   onUpdatePartition,
   onDeletePartition,
   onRemovePartitionRoot,
+  onToggleRootWritePolicy,
+  onOpenDefaultNotesSettings,
   onScanPartition,
   onScanWorkspace,
 }: KnowledgeOrgPanelProps) {
@@ -761,7 +765,29 @@ export function KnowledgeOrgPanel({
                     <span className="tag">
                       {root.indexed_count}/{root.file_count} 文档
                     </span>
-                    {root.allow_owner_write ? <span className="tag tag-jade">可写</span> : null}
+                    {root.is_default_notes ? (
+                      <span
+                        className="tag tag-jade"
+                        title="Savalet 新建的笔记与总结默认存放在这里"
+                      >
+                        默认笔记区
+                      </span>
+                    ) : selectedPartition.protected ? (
+                      <span className="tag" title="公开博客目录始终保持只读">
+                        只读
+                      </span>
+                    ) : (
+                      <span
+                        className={root.allow_owner_write ? "tag tag-jade" : "tag"}
+                        title={
+                          root.allow_owner_write
+                            ? "已允许 Savalet 对此目录发起笔记新建或修订（每次写盘均需你逐次确认）"
+                            : "当前为只读模式，Savalet 不会修改此目录内的任何文件"
+                        }
+                      >
+                        {root.allow_owner_write ? "可修订" : "只读"}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <p className="korg-root-path" title={root.path}>
@@ -783,6 +809,51 @@ export function KnowledgeOrgPanel({
                     <RefreshIcon />
                     {busyKey === `scan-ws-${root.workspace_id}` ? "扫描中…" : "增量扫描"}
                   </button>
+                  {canManageLocal && root.is_default_notes && onOpenDefaultNotesSettings ? (
+                    <button
+                      type="button"
+                      className="ghost-btn korg-mini-btn"
+                      disabled={busyKey !== null}
+                      title="前往「设置 → 存储与数据」自定义默认笔记目录路径"
+                      onClick={onOpenDefaultNotesSettings}
+                    >
+                      更改位置
+                    </button>
+                  ) : null}
+                  {canManageLocal &&
+                  !selectedPartition.protected &&
+                  !root.is_default_notes &&
+                  onToggleRootWritePolicy ? (
+                    <button
+                      type="button"
+                      className={
+                        root.allow_owner_write
+                          ? "ghost-btn korg-mini-btn korg-toggle-active"
+                          : "ghost-btn korg-mini-btn"
+                      }
+                      disabled={busyKey !== null}
+                      title={
+                        root.allow_owner_write
+                          ? "切换回只读模式，禁止对此目录发起笔记写入或修订"
+                          : "允许 Savalet 对此目录内的笔记发起新建或修订（每次写盘均需你逐次确认，修订现有笔记会展示 Diff 并自动备份）"
+                      }
+                      onClick={() =>
+                        void runAction(
+                          `write-ws-${root.workspace_id}`,
+                          () => onToggleRootWritePolicy(root.workspace_id, !root.allow_owner_write),
+                          root.allow_owner_write
+                            ? `已将「${root.name}」设为只读。`
+                            : `已允许对「${root.name}」发起笔记新建或修订（每次写盘均需你逐次确认）。`,
+                        )
+                      }
+                    >
+                      {busyKey === `write-ws-${root.workspace_id}`
+                        ? "更新中…"
+                        : root.allow_owner_write
+                          ? "设为只读"
+                          : "允许修订"}
+                    </button>
+                  ) : null}
                   {canManageLocal && !selectedPartition.protected && selectedPartition.roots.length > 1 ? (
                     <button
                       type="button"
@@ -890,6 +961,15 @@ export function KnowledgeOrgPanel({
             ) : null}
             {partition.effective_embed_enabled === false ? (
               <span className="tag">仅词法</span>
+            ) : null}
+            {partition.roots.some((root) => root.is_default_notes) ? (
+              <span className="tag tag-jade" title="Savalet 新建的笔记与总结默认存放在这里">
+                默认笔记区
+              </span>
+            ) : !partition.protected && partition.roots.some((root) => root.allow_owner_write) ? (
+              <span className="tag tag-jade" title="包含已允许受控修订的目录（写盘需逐次确认）">
+                可修订
+              </span>
             ) : null}
             {partition.protected ? <span className="tag tag-draft">公开</span> : null}
           </div>

@@ -616,7 +616,7 @@ export function WorkspaceConfirmDialog({
                 disabled={busy || inspection.already_registered}
                 onChange={(event) => setAllowWrite(event.target.checked)}
               />
-              允许受控写笔记（每次写盘仍需人工逐次确认）
+              允许 Savalet 对此目录内的笔记发起新建或修订（默认只读，每次写盘均需你逐次确认）
             </label>
             {inspection.already_registered ? (
               <p className="error-text" role="alert">

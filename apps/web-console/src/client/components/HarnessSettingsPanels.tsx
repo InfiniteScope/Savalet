@@ -4,7 +4,7 @@
  * 严格零内联样式（兼容严格 CSP `style-src 'self'`），所有视觉状态与分段条均通过 CSS 类与 SVG 属性表达。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   applyLocalAgentInstallApi,
   deletePersistedSession,
@@ -12,6 +12,7 @@ import {
   exportContextPackToDirectory,
   exportPersistedSession,
   fetchContextPackPreview,
+  fetchDefaultNotesWorkspace,
   fetchSessions,
   fetchStorageOverview,
   pickWorkspaceFolder,
@@ -19,6 +20,7 @@ import {
   resetHarnessSettings,
   runStorageMaintenance,
   saveHarnessSettings,
+  updateDefaultNotesWorkspace,
   updatePersistedSession,
 } from "../lib/api.ts";
 import type { SendKeyMode } from "../lib/ui-prefs.ts";
@@ -30,6 +32,7 @@ import type {
   CitationDensity,
   ContextPackExportResult,
   ContextPackPreviewPayload,
+  DefaultNotesWorkspaceInfo,
   DetectedLocalAgent,
   HarnessInstructionsSettings,
   HarnessOrchestrationSettings,
@@ -1726,34 +1729,46 @@ function buildSvgSegments(categories: StorageCategoryStat[], totalBytes: number)
 export interface StorageSettingsPanelProps {
   onNotify?: (message: string) => void;
   onSessionsChanged?: () => Promise<void> | void;
+  onWorkspacesChanged?: () => Promise<void> | void;
 }
 
 export function StorageSettingsPanel({
   onNotify,
   onSessionsChanged,
+  onWorkspacesChanged,
 }: StorageSettingsPanelProps) {
   const [overview, setOverview] = useState<StorageOverviewSnapshot | null>(null);
+  const [defaultNotes, setDefaultNotes] = useState<DefaultNotesWorkspaceInfo | null>(null);
+  const [showManualNotesPath, setShowManualNotesPath] = useState(false);
+  const [manualNotesPath, setManualNotesPath] = useState("");
+  const [notesError, setNotesError] = useState("");
   const [archivedSessions, setArchivedSessions] = useState<SessionSummaryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [storageData, archivedRes] = await Promise.all([
+      const [storageData, archivedRes, notesInfo] = await Promise.all([
         fetchStorageOverview(),
         fetchSessions({ archived: true }),
+        fetchDefaultNotesWorkspace().catch(() => null),
       ]);
       setOverview(storageData);
       setArchivedSessions(archivedRes.sessions);
+      if (notesInfo) {
+        setDefaultNotes(notesInfo);
+      }
     } catch (err) {
-      onNotify?.(err instanceof Error ? `读取存储信息失败：${err.message}` : "读取存储信息失败");
+      onNotifyRef.current?.(err instanceof Error ? `读取存储信息失败：${err.message}` : "读取存储信息失败");
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, []);
 
   useEffect(() => {
     void loadAll();
@@ -1843,8 +1858,166 @@ export function StorageSettingsPanel({
     }
   }
 
+  async function saveDefaultNotes(input: { path?: string; reset?: boolean }, successMessage: string) {
+    setBusyAction(input.reset ? "notes-reset" : "notes-save");
+    setNotesError("");
+    try {
+      const updated = await updateDefaultNotesWorkspace(input);
+      setDefaultNotes(updated);
+      setManualNotesPath(updated.resolved_path);
+      setShowManualNotesPath(false);
+      onNotifyRef.current?.(
+        updated.persisted
+          ? successMessage
+          : `${successMessage}（注意：未能写入本地配置文件，重启后可能还原）`,
+      );
+      await Promise.resolve(onWorkspacesChanged?.());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "更新默认笔记目录失败";
+      setNotesError(msg);
+      onNotify?.(`更新失败：${msg}`);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handlePickDefaultNotesFolder() {
+    setBusyAction("notes-pick");
+    setNotesError("");
+    try {
+      const picked = await pickWorkspaceFolder();
+      if (!picked.path) {
+        if (!picked.cancelled) {
+          setShowManualNotesPath(true);
+          setNotesError(picked.message || "系统文件夹选择器不可用，请直接在下方输入文件夹路径。");
+        }
+        return;
+      }
+      await saveDefaultNotes({ path: picked.path }, `已将默认笔记目录设为「${picked.path}」`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "无法打开文件夹选择器";
+      setNotesError(msg);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   return (
     <div className="v2-settings-pane">
+      {/* 默认笔记目录（双层写策略·第 1 层：不打扰用户现有代码与论文目录） */}
+      {defaultNotes ? (
+        <section className="v2-st-card v2-notes-dir-card">
+          <div className="v2-st-card-top">
+            <div>
+              <div className="v2-st-title">默认笔记目录</div>
+              <div className="v2-st-sub">
+                Savalet 帮你新建的笔记、综述和草稿会默认保存在这里，不改动你原有的代码与论文文件夹。
+              </div>
+            </div>
+            <span className={defaultNotes.is_custom ? "v2-pill-tag confirmed" : "v2-pill-tag"}>
+              {defaultNotes.is_custom ? "自定义目录" : "默认位置"}
+            </span>
+          </div>
+
+          <div className="v2-notes-path-row">
+            <code className="v2-notes-path-code" title={defaultNotes.resolved_path}>
+              {defaultNotes.resolved_path}
+            </code>
+            <button
+              type="button"
+              className="v2-btn-pill compact"
+              onClick={() => void handleCopyLocation("default-notes", defaultNotes.resolved_path)}
+            >
+              {copiedPath === "default-notes" ? "已复制" : "复制"}
+            </button>
+          </div>
+
+          {defaultNotes.editable ? (
+            <>
+              <div className="v2-notes-actions">
+                <button
+                  type="button"
+                  className="v2-btn-pill primary compact"
+                  disabled={busyAction !== null}
+                  onClick={() => void handlePickDefaultNotesFolder()}
+                >
+                  {busyAction === "notes-pick" ? "选择中…" : "选择文件夹"}
+                </button>
+                <button
+                  type="button"
+                  className="v2-btn-pill compact"
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    setShowManualNotesPath((open) => {
+                      const next = !open;
+                      if (next && defaultNotes) setManualNotesPath(defaultNotes.resolved_path);
+                      return next;
+                    });
+                    setNotesError("");
+                  }}
+                >
+                  {showManualNotesPath ? "收起输入框" : "手动输入路径"}
+                </button>
+                {defaultNotes.is_custom ? (
+                  <button
+                    type="button"
+                    className="v2-btn-pill compact"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void saveDefaultNotes({ reset: true }, "已恢复为 Savalet 内置默认笔记目录")
+                    }
+                  >
+                    {busyAction === "notes-reset" ? "恢复中…" : "恢复默认"}
+                  </button>
+                ) : null}
+              </div>
+
+              {showManualNotesPath ? (
+                <form
+                  className="v2-notes-manual-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const trimmed = manualNotesPath.trim();
+                    if (!trimmed) return;
+                    void saveDefaultNotes({ path: trimmed }, `已将默认笔记目录设为「${trimmed}」`);
+                  }}
+                >
+                  <input
+                    className="text-input v2-notes-manual-input"
+                    type="text"
+                    value={manualNotesPath}
+                    disabled={busyAction !== null}
+                    placeholder="例如：D:\Savalet（若文件夹不存在将自动创建）"
+                    aria-label="默认笔记目录路径"
+                    onChange={(event) => setManualNotesPath(event.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="v2-btn-pill primary compact"
+                    disabled={busyAction !== null || !manualNotesPath.trim()}
+                  >
+                    {busyAction === "notes-save" ? "保存中…" : "保存路径"}
+                  </button>
+                </form>
+              ) : null}
+
+              <div className="v2-st-row-desc">
+                已有项目目录默认保持只读；如需允许 Savalet 对某个项目内的笔记发起新建或修订，可在右侧「知识库」对应目录中单独开启。
+              </div>
+              {notesError ? (
+                <p className="v2-fb-error" role="alert">
+                  {notesError}
+                </p>
+              ) : null}
+            </>
+          ) : (
+            <div className="v2-st-row-desc">
+              服务器部署模式下不可远程修改宿主机本地笔记路径。
+            </div>
+          )}
+        </section>
+      ) : null}
+
       {/* 总览卡片（参考桌面端 Agent 磁盘可视化风格，严格零内联样式） */}
       <section className="v2-st-card">
         <div className="v2-st-card-top">

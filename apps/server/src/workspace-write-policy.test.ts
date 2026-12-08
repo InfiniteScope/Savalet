@@ -1,0 +1,469 @@
+import assert from "node:assert/strict";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, parse, resolve } from "node:path";
+import test, { type TestContext } from "node:test";
+import { createMockSavaletdClient, type WorkspaceRegisterParams } from "@savalet/contracts";
+import { MockLlmGateway } from "@savalet/llm-gateway";
+import { createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletServerOptions } from "./index.ts";
+
+const OWNER_TOKEN = "workspace-policy-test-owner-token";
+const WORKSPACES = "/api/admin/workspaces";
+const DEFAULT_NOTES = `${WORKSPACES}/default-notes`;
+const CONFIRM = "/api/admin/notes/confirm";
+const DEFAULT_ID = "ws_local_notes";
+const DEFAULT_PATH = "./.savalet/workspaces/local-notes";
+const MOUNTED_ID = "ws_mounted";
+
+interface FixtureOptions {
+  serverMode?: boolean;
+  defaultNotes?: boolean;
+  localNotes?: boolean;
+  research?: boolean;
+  handler?: SavaletServerOptions["handler"];
+  llm?: SavaletServerOptions["llm"];
+  register?: (params: WorkspaceRegisterParams) => void | Promise<void>;
+}
+
+async function start(t: TestContext, options: FixtureOptions = {}) {
+  const cwd = mkdtempSync(join(realpathSync.native(tmpdir()), "savalet-workspace-policy-"));
+  const localYaml = join(cwd, "savalet.local.yaml");
+  const mountedPath = join(cwd, "mounted");
+  mkdirSync(mountedPath);
+  const config = normalizeAppConfig({
+    deployment: { mode: options.serverMode ? "server" : "local" },
+    storage: { data_dir: join(cwd, "data"), sqlite_path: join(cwd, "data", "savalet.sqlite") },
+    local_admin: { enabled: true, allow_loopback_without_token: false },
+    plugins: {
+      "local-notes": { enabled: options.localNotes ?? true },
+      "research-agent": { enabled: options.research ?? true },
+    },
+    workspaces: [
+      { id: MOUNTED_ID, name: "Mounted", path: "./mounted", visibility: "ws:mounted", default_depth: "code-aware" },
+      { id: "ws_public", name: "Public", path: "./blog", visibility: "blog-public" },
+      { id: "ws_public_extra", name: "Public alias", path: "./blog-extra", visibility: "blog-public:extra", allow_owner_write: true },
+      ...(options.defaultNotes ? [{
+        id: DEFAULT_ID, name: "本地笔记库", path: DEFAULT_PATH,
+        visibility: "ws:local_notes", allow_owner_write: true,
+      }] : []),
+    ],
+  }, { SAVALET_OWNER_TOKEN: OWNER_TOKEN });
+  if (options.defaultNotes) mkdirSync(resolve(cwd, DEFAULT_PATH), { recursive: true });
+  const ipc = createMockSavaletdClient();
+  const checkPath = ipc.checkPath.bind(ipc);
+  const registrations = config.workspaces.map((workspace) => ({
+    workspace_id: workspace.id, root_path: resolve(cwd, workspace.path), visibility: workspace.visibility,
+    default_depth: workspace.default_depth, allow_owner_write: workspace.allow_owner_write,
+  }));
+  const live = new Map(registrations.map((registration) => [registration.workspace_id, registration]));
+  const changes: Array<WorkspaceRegisterParams | string> = [];
+  ipc.registerWorkspace = async (params) => {
+    changes.push(params);
+    live.set(params.workspace_id, params);
+    // The real daemon can update the mount before a scan fails.
+    await options.register?.(params);
+    return { workspace_id: params.workspace_id, scanned_files: 0, changes_count: 0 };
+  };
+  ipc.unregisterWorkspace = async ({ workspace_id }) => {
+    changes.push(workspace_id);
+    live.delete(workspace_id);
+    return { workspace_id, removed_files: 0 };
+  };
+  ipc.checkPath = async (params) => {
+    if (params.op === "write_note" && !live.get(params.workspace_id)?.allow_owner_write) {
+      return { allowed: false, reason_code: "ACTION_FORBIDDEN" };
+    }
+    return checkPath(params);
+  };
+  const server = await createSavaletServer({
+    config, ipc, cwd, config_path: localYaml, env: { SAVALET_OWNER_TOKEN: OWNER_TOKEN },
+    ...(options.handler ? { handler: options.handler } : {}),
+    ...(options.llm ? { llm: options.llm } : {}),
+  });
+  t.after(async () => {
+    await server.close();
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const { port } = await server.listen(0, "127.0.0.1");
+  async function request(method: string, path: string, body?: unknown, owner = true) {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method,
+      headers: {
+        ...(owner ? { Authorization: `Bearer ${OWNER_TOKEN}` } : {}),
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: response.status, allow: response.headers.get("Allow"), body: await response.json() };
+  }
+
+  async function root(id: string) {
+    const response = await request("GET", "/api/admin/knowledge-org");
+    assert.equal(response.status, 200);
+    return response.body.partitions.flatMap((partition: { roots: Array<{ workspace_id: string }> }) =>
+      partition.roots).find((entry: { workspace_id: string }) => entry.workspace_id === id);
+  }
+
+  return {
+    cwd, mountedPath, localYaml, config, server, ipc, live, changes, request, root,
+    patch: (id: string, value: unknown, owner = true) => request("PATCH", `${WORKSPACES}/${id}`, value, owner),
+    persisted: () => normalizeAppConfig(parseConfigYaml(readFileSync(localYaml, "utf8"))).workspaces,
+  };
+}
+
+const PATCH_NOTE = {
+  workspace_id: MOUNTED_ID, scope: "ws:mounted", rel_path: "research.md",
+  target_text: "original", replacement_text: "revised",
+};
+
+test("workspace write policy toggles both write paths, persistence and live registration", async (t) => {
+  const toolResults: unknown[] = [];
+  const fixture = await start(t, {
+    handler: async (ctx, deps) => {
+      const result = await deps.tools!.invoke(ctx, {
+        call_id: "patch-note", tool_name: "research.patch_note", arguments: PATCH_NOTE,
+      });
+      const content = result.content as { reason_code?: string };
+      toolResults.push([result.status, content.reason_code]);
+      return {
+        text: "Review the note.", route: "AGENT_LOOP", evidence_ids: [], content_version: "test", warnings: [],
+        usage: { model_calls: 0, model_tier: "none", input_tokens: 0, output_tokens: 0, cached_tokens: 0, latency_ms: 1 },
+      };
+    },
+  });
+  const { request, patch, root, mountedPath, live, changes, persisted, server } = fixture;
+  const note = join(mountedPath, PATCH_NOTE.rel_path);
+  writeFileSync(note, "# Research\noriginal\n");
+  const create = { workspace_id: MOUNTED_ID, rel_path: "created.md", content: "# Confirmed\n" };
+  const chat = () => request("POST", "/api/chat", { message: "Review the patch to the research note" });
+  assert.equal((await root(MOUNTED_ID)).allow_owner_write, false);
+  assert.equal((await request("POST", CONFIRM, create)).status, 403);
+  assert.equal((await request("POST", CONFIRM, PATCH_NOTE)).status, 403);
+  assert.deepEqual((await chat()).body.approvals, []);
+
+  const enable = await patch(MOUNTED_ID, { allow_owner_write: true });
+  assert.equal(enable.status, 200);
+  assert.deepEqual(enable.body.workspace, {
+    id: MOUNTED_ID, name: "Mounted", path: "./mounted", visibility: "ws:mounted",
+    default_depth: "code-aware", allow_owner_write: true, is_default_notes: false,
+  });
+  assert.equal(enable.body.persisted, true);
+  assert.equal(enable.body.workspaces.find((entry: { id: string }) => entry.id === MOUNTED_ID).allow_owner_write, true);
+  assert.equal(persisted().find(({ id }) => id === MOUNTED_ID)?.allow_owner_write, true);
+  assert.equal((await root(MOUNTED_ID)).allow_owner_write, true);
+  assert.equal((await root(MOUNTED_ID)).is_default_notes, false);
+  const expected = {
+    workspace_id: MOUNTED_ID, root_path: mountedPath, visibility: "ws:mounted",
+    default_depth: "code-aware", allow_owner_write: true,
+  };
+  assert.deepEqual(live.get(MOUNTED_ID), expected);
+  assert.equal((await request("POST", CONFIRM, create)).status, 200);
+  assert.equal(readFileSync(join(mountedPath, create.rel_path), "utf8"), create.content);
+  const { approvals } = (await chat()).body;
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].tool_name, "research.patch_note");
+  assert.match(approvals[0].arguments.diff_preview, /-original\n\+revised/);
+  assert.equal(readFileSync(note, "utf8"), "# Research\noriginal\n");
+  assert.equal((await request("POST", CONFIRM, approvals[0].arguments)).status, 200);
+  assert.equal(readFileSync(note, "utf8"), "# Research\nrevised\n");
+
+  const disable = await patch(MOUNTED_ID, { allow_owner_write: false });
+  assert.equal(disable.status, 200);
+  assert.equal(disable.body.persisted, true);
+  assert.equal(persisted().find(({ id }) => id === MOUNTED_ID)?.allow_owner_write, false);
+  assert.equal((await root(MOUNTED_ID)).allow_owner_write, false);
+  assert.deepEqual(changes, [expected, { ...expected, allow_owner_write: false }]);
+  assert.deepEqual(live.get(MOUNTED_ID), { ...expected, allow_owner_write: false });
+  assert.deepEqual((await chat()).body.approvals, []);
+  assert.deepEqual(toolResults, [
+    ["failed", "WORKSPACE_UNAVAILABLE"], ["pending_approval", "APPROVAL_REQUIRED"],
+    ["failed", "WORKSPACE_UNAVAILABLE"],
+  ]);
+  assert.equal((await request("POST", CONFIRM, { ...create, rel_path: "denied.md" })).status, 403);
+  assert.equal((await request("POST", CONFIRM, {
+    ...approvals[0].arguments, target_text: "revised", replacement_text: "denied",
+  })).status, 403);
+  assert.equal(existsSync(join(mountedPath, "denied.md")), false);
+  assert.equal(readFileSync(note, "utf8"), "# Research\nrevised\n");
+  assert.equal(server.runtime.audit.snapshot().filter((entry) => String(entry.action) === "workspace.update_write_policy").length, 2);
+  assert.ok(server.savalet_logger.query().entries.some((entry) => entry.event === "workspace_write_policy_updated"));
+});
+
+test("workspace PATCH rejects unauthorized or invalid updates and preserves DELETE", async (t) => {
+  const { patch, request, live, changes, localYaml } = await start(t, { defaultNotes: true });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true }, false)).status, 403);
+  for (const id of ["ws_public", "ws_public_extra"]) {
+    const response = await patch(id, { allow_owner_write: true });
+    assert.equal(response.status, 403);
+    assert.equal(response.body.error, "SCOPE_FORBIDDEN");
+  }
+  const defaultNotes = await patch(DEFAULT_ID, { allow_owner_write: false });
+  assert.equal(defaultNotes.status, 409);
+  assert.deepEqual(defaultNotes.body, {
+    error: "DEFAULT_NOTES_MUST_BE_WRITABLE",
+    message: "默认笔记产出目录需保持可写状态，如需更换位置请前往「设置 → 存储与数据」。",
+  });
+  for (const body of [{}, { allow_owner_write: "true" }, { allow_owner_write: 1 }, null, []]) {
+    const response = await patch(MOUNTED_ID, body);
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error, "INVALID_ARGUMENTS");
+  }
+  const missing = await patch("ws_missing", { allow_owner_write: true });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error, "WORKSPACE_NOT_FOUND");
+  const wrongMethod = await request("GET", `${WORKSPACES}/${MOUNTED_ID}`);
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.allow, "PATCH, DELETE");
+  assert.deepEqual(changes, []);
+  assert.equal(existsSync(localYaml), false);
+  assert.equal((await request("DELETE", `${WORKSPACES}/${MOUNTED_ID}`)).status, 200);
+  assert.equal(live.has(MOUNTED_ID), false);
+});
+
+test("failed policy registration restores the previous live permission and leaves config intact", async (t) => {
+  const { patch, config, live, localYaml, root, changes } = await start(t, {
+    register(params) {
+      if (params.allow_owner_write) throw new Error("failed after updating the daemon");
+    },
+  });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: false })).status, 200);
+  const before = readFileSync(localYaml, "utf8");
+  const failed = await patch(MOUNTED_ID, { allow_owner_write: true });
+  assert.equal(failed.status, 502);
+  assert.equal(failed.body.error, "WORKSPACE_UPDATE_FAILED");
+  assert.equal(config.workspaces.find(({ id }) => id === MOUNTED_ID)?.allow_owner_write, false);
+  assert.equal(readFileSync(localYaml, "utf8"), before);
+  assert.equal((await root(MOUNTED_ID)).allow_owner_write, false);
+  assert.equal(live.get(MOUNTED_ID)?.allow_owner_write, false);
+  assert.deepEqual(changes.map((change) => typeof change === "string" ? change : change.allow_owner_write),
+    [false, true, false]);
+});
+
+test("local owners can create, write to and reset the default notes directory", async (t) => {
+  const { cwd, request, root, persisted, config, live, changes, server } = await start(t);
+  const defaultResolved = resolve(cwd, DEFAULT_PATH);
+  const initial = await request("GET", DEFAULT_NOTES);
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.body, {
+    workspace_id: DEFAULT_ID, name: "本地笔记库", path: DEFAULT_PATH, resolved_path: defaultResolved,
+    default_path: DEFAULT_PATH, is_custom: false, exists: false, editable: true,
+  });
+  assert.equal(existsSync(defaultResolved), false);
+  assert.equal((await request("GET", DEFAULT_NOTES, undefined, false)).status, 403);
+  const method = await request("DELETE", DEFAULT_NOTES);
+  assert.equal(method.status, 405);
+  assert.equal(method.allow, "GET, PUT");
+
+  const custom = join(cwd, "my-notes");
+  assert.equal(existsSync(custom), false);
+  assert.equal((await request("PUT", DEFAULT_NOTES, { path: custom }, false)).status, 403);
+  assert.equal(existsSync(custom), false);
+  const update = await request("PUT", DEFAULT_NOTES, { path: "./my-notes" });
+  assert.equal(update.status, 200);
+  assert.deepEqual((await request("GET", DEFAULT_NOTES)).body, {
+    ...initial.body, path: custom, resolved_path: custom, is_custom: true, exists: true,
+  });
+  assert.equal(update.body.persisted, true);
+  assert.equal(update.body.is_custom, true);
+  assert.equal(update.body.resolved_path, custom);
+  assert.equal(update.body.workspaces.find((entry: { id: string }) => entry.id === DEFAULT_ID).is_default_notes, true);
+  assert.equal((await request("GET", WORKSPACES)).body.workspaces.find((entry: { id: string }) =>
+    entry.id === DEFAULT_ID).is_default_notes, true);
+  assert.deepEqual(persisted().find(({ id }) => id === DEFAULT_ID), {
+    id: DEFAULT_ID, name: "本地笔记库", path: custom, visibility: "ws:local_notes",
+    default_depth: "deep-index", allow_owner_write: true,
+  });
+  assert.equal((await root(DEFAULT_ID)).path, custom);
+  assert.equal((await root(DEFAULT_ID)).is_default_notes, true);
+  assert.equal((await root(DEFAULT_ID)).allow_owner_write, true);
+  assert.ok(config.mcp.allowed_scopes.includes("ws:local_notes"));
+  assert.ok(config.mcp.allowed_scopes.includes("ws:ws_local_notes"));
+  const registration = {
+    workspace_id: DEFAULT_ID, root_path: custom, visibility: "ws:local_notes",
+    default_depth: "deep-index", allow_owner_write: true,
+  };
+  assert.deepEqual(live.get(DEFAULT_ID), registration);
+  const note = { workspace_id: DEFAULT_ID, rel_path: "approved.md", content: "# Approved notes\n" };
+  assert.equal((await request("POST", CONFIRM, note)).status, 200);
+  assert.equal(readFileSync(join(custom, note.rel_path), "utf8"), note.content);
+
+  const reset = await request("PUT", DEFAULT_NOTES, { reset: true });
+  assert.equal(reset.status, 200);
+  assert.equal(reset.body.persisted, true);
+  assert.equal(reset.body.path, DEFAULT_PATH);
+  assert.equal(reset.body.resolved_path, defaultResolved);
+  assert.equal(reset.body.is_custom, false);
+  assert.equal(reset.body.exists, true);
+  assert.deepEqual(changes, [registration, DEFAULT_ID, { ...registration, root_path: defaultResolved }]);
+  assert.equal(persisted().find(({ id }) => id === DEFAULT_ID)?.path, DEFAULT_PATH);
+  assert.equal((await root(DEFAULT_ID)).path, DEFAULT_PATH);
+  assert.equal(readFileSync(join(custom, note.rel_path), "utf8"), note.content);
+  assert.equal((await request("POST", CONFIRM, note)).status, 200);
+  assert.equal(readFileSync(join(defaultResolved, note.rel_path), "utf8"), note.content);
+  assert.equal(server.runtime.audit.snapshot().filter((entry) => String(entry.action) === "workspace.update_default_notes").length, 2);
+});
+
+test("server owners can inspect default notes metadata and cannot change local workspace policy", async (t) => {
+  const { cwd, request, patch, changes } = await start(t, { serverMode: true, defaultNotes: true });
+  const read = await request("GET", DEFAULT_NOTES);
+  assert.equal(read.status, 200);
+  assert.equal(read.body.editable, false);
+  assert.equal(read.body.exists, true);
+  assert.equal(read.body.resolved_path, resolve(cwd, DEFAULT_PATH));
+  assert.equal((await request("GET", DEFAULT_NOTES, undefined, false)).status, 403);
+  assert.equal((await request("PUT", DEFAULT_NOTES, { reset: true })).status, 403);
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 403);
+  assert.deepEqual(changes, []);
+});
+
+test("default notes rejects unsafe paths before creating any directory or updating registration", async (t) => {
+  const { cwd, mountedPath, localYaml, request, changes } = await start(t);
+  const file = join(cwd, "file.md");
+  writeFileSync(file, "leave this alone\n");
+  const linked = join(cwd, "linked");
+  symlinkSync(mountedPath, linked, process.platform === "win32" ? "junction" : "dir");
+  const driveRoot = parse(cwd).root;
+  const systemPath = process.platform === "win32"
+    ? join(driveRoot, "Windows", "System32", "SavaletNotes") : "/etc/SavaletNotes";
+  const blocked = [".ssh", ".aws", ".gnupg", ".git", ".env.local", "node_modules"];
+  const collision = process.platform === "win32" ? join(cwd, "MOUNTED") : mountedPath;
+  const cases: Array<[unknown, number, string]> = [
+    [homedir(), 403, "PATH_FORBIDDEN"],
+    [driveRoot, 403, "PATH_FORBIDDEN"],
+    [systemPath, 403, "PATH_FORBIDDEN"],
+    [join(cwd, ".savalet", "data", "private-notes"), 403, "PATH_FORBIDDEN"],
+    ...blocked.map((component): [string, number, string] =>
+      [join(cwd, component, "new"), 403, "PATH_FORBIDDEN"]),
+    [linked, 403, "PATH_FORBIDDEN"],
+    [join(linked, "new"), 403, "PATH_FORBIDDEN"],
+    [join(linked, "nested", "new"), 403, "PATH_FORBIDDEN"],
+    [file, 400, "INVALID_ARGUMENTS"],
+    [join(file, "child"), 400, "INVALID_ARGUMENTS"],
+    [collision, 409, "WORKSPACE_EXISTS"],
+    ["   ", 400, "INVALID_ARGUMENTS"],
+    ["invalid\0path", 400, "INVALID_ARGUMENTS"],
+    [42, 400, "INVALID_ARGUMENTS"],
+  ];
+  for (const [path, status, error] of cases) {
+    const response = await request("PUT", DEFAULT_NOTES, { path });
+    assert.equal(response.status, status, JSON.stringify(path));
+    assert.equal(response.body.error, error, JSON.stringify(path));
+  }
+  for (const part of blocked) assert.equal(existsSync(join(cwd, part)), false);
+  assert.equal(existsSync(join(mountedPath, "new")), false);
+  assert.equal(existsSync(join(mountedPath, "nested")), false);
+  assert.equal(readFileSync(file, "utf8"), "leave this alone\n");
+  assert.equal(existsSync(localYaml), false);
+  assert.deepEqual(changes, []);
+});
+
+test("a failed default notes move restores the old live mount and preserves persisted state", async (t) => {
+  const { cwd, request, localYaml, root, live, changes } = await start(t, {
+    defaultNotes: true,
+    register(params) {
+      if (params.root_path.endsWith("new-notes")) throw new Error("scan failed after changing root");
+    },
+  });
+  assert.equal((await request("PUT", DEFAULT_NOTES, { reset: true })).status, 200);
+  const before = readFileSync(localYaml, "utf8");
+  const previous = live.get(DEFAULT_ID)!;
+  const customPath = join(cwd, "new-notes");
+  const failed = await request("PUT", DEFAULT_NOTES, { path: customPath });
+  assert.equal(failed.status, 502);
+  assert.equal(failed.body.error, "WORKSPACE_UPDATE_FAILED");
+  assert.deepEqual(changes, [previous, DEFAULT_ID, { ...previous, root_path: customPath }, DEFAULT_ID, previous]);
+  assert.deepEqual(live.get(DEFAULT_ID), previous);
+  assert.equal(readFileSync(localYaml, "utf8"), before);
+  assert.equal((await request("GET", DEFAULT_NOTES)).body.path, DEFAULT_PATH);
+  assert.equal((await root(DEFAULT_ID)).path, DEFAULT_PATH);
+  const note = { workspace_id: DEFAULT_ID, rel_path: "after-failure.md", content: "# Previous workspace\n" };
+  assert.equal((await request("POST", CONFIRM, note)).status, 200);
+  assert.equal(readFileSync(join(cwd, DEFAULT_PATH, note.rel_path), "utf8"), note.content);
+  assert.equal(existsSync(join(customPath, note.rel_path)), false);
+});
+
+test("workspace and partition creation keep mounted roots read-only unless explicitly enabled", async (t) => {
+  const { cwd, request, root, live, persisted } = await start(t);
+  const partitions = "/api/admin/knowledge-partitions";
+  let partitionId = "";
+  for (const allowOwnerWrite of [undefined, "true", true]) {
+    for (const kind of ["workspace", "partition", "root"]) {
+      const name = `${kind}-${typeof allowOwnerWrite}`;
+      const path = join(cwd, name);
+      mkdirSync(path);
+      const route = kind === "workspace" ? WORKSPACES : kind === "partition" ? partitions : `${partitions}/${partitionId}/roots`;
+      const response = await request("POST", route, { name, path, allow_owner_write: allowOwnerWrite });
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      if (kind === "partition") partitionId = response.body.partition.id;
+      const id = response.body.workspace?.id ?? response.body.root?.workspace_id ??
+        response.body.partition.roots[0].workspace_id;
+      const expected = allowOwnerWrite === true;
+      assert.equal(live.get(id)?.allow_owner_write, expected);
+      assert.equal((await root(id)).allow_owner_write, expected);
+      assert.equal(persisted().find((entry) => entry.id === id)?.allow_owner_write, expected);
+    }
+  }
+});
+
+test("agent loop write guidance is live, plugin-gated and restricted to local owners", async (t) => {
+  const message = "跨时间对比一下这些文章的变化";
+  for (const options of [
+    { localNotes: true, research: false },
+    { localNotes: false, research: true },
+    { localNotes: false, research: false },
+    { localNotes: true, research: true, serverMode: true },
+  ]) {
+    await t.test(JSON.stringify(options), async (child) => {
+      const llm = new MockLlmGateway({ handler: () => ({ text: "Summary." }) });
+      const { request, patch } = await start(child, { ...options, llm, defaultNotes: true });
+      const guidance = async (owner: boolean) => {
+        const before = llm.calls.length;
+        const response = await request("POST", "/api/chat", { message }, owner);
+        assert.equal(response.status, 200);
+        assert.equal(response.body.answer.route, "AGENT_LOOP");
+        const suffix = llm.calls[before]!.envelope.dynamic_suffix.join("\n");
+        return { suffix, line: suffix.split("\n").find((part) => part.includes("默认可写笔记产出工作区")) };
+      };
+
+      assert.doesNotMatch((await guidance(false)).suffix, /ws_local_notes/);
+      const localWithPlugin = !("serverMode" in options) && (options.localNotes || options.research);
+      const owner = await guidance(true);
+      if (!localWithPlugin) {
+        assert.equal(owner.line, undefined);
+        return;
+      }
+      assert.ok(owner.line);
+      assert.match(owner.line, /ws_local_notes/);
+      assert.match(owner.line, /只读工作区不可编辑.*人工明确确认/);
+      assert.doesNotMatch(owner.line, /ws_mounted|ws_public/);
+      assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+      assert.match((await guidance(true)).line ?? "", /当前可写工作区 ID：ws_mounted、ws_local_notes/);
+      assert.equal((await patch(MOUNTED_ID, { allow_owner_write: false })).status, 200);
+      assert.doesNotMatch((await guidance(true)).line ?? "", /ws_mounted/);
+    });
+  }
+});
+
+test("default notes rejects ancestor and descendant overlap with public or read-only workspaces", async (t) => {
+  const { cwd, mountedPath, config, request } = await start(t, { defaultNotes: true });
+  const publicWs = config.workspaces.find((ws) => ws.visibility === "blog-public");
+  assert.ok(publicWs);
+  const publicDir = resolve(cwd, publicWs.path);
+  const publicSub = join(publicDir, "nested-notes");
+  const mountedSub = join(mountedPath, "nested-notes");
+
+  const overlapPublicSub = await request("PUT", DEFAULT_NOTES, { path: publicSub });
+  assert.equal(overlapPublicSub.status, 403);
+  assert.equal(overlapPublicSub.body.error, "PATH_FORBIDDEN");
+  assert.equal(existsSync(publicSub), false);
+
+  const overlapMountedSub = await request("PUT", DEFAULT_NOTES, { path: mountedSub });
+  assert.equal(overlapMountedSub.status, 409);
+  assert.equal(overlapMountedSub.body.error, "WORKSPACE_EXISTS");
+  assert.equal(existsSync(mountedSub), false);
+
+  const overlapParent = await request("PUT", DEFAULT_NOTES, { path: cwd });
+  assert.ok(overlapParent.status === 403 || overlapParent.status === 409);
+});

@@ -161,8 +161,20 @@ export interface WorkspaceInfo {
   visibility: string;
   default_depth?: string;
   allow_owner_write?: boolean;
+  is_default_notes?: boolean;
   root_path?: string;
   path?: string;
+}
+
+export interface DefaultNotesWorkspaceInfo {
+  workspace_id: string;
+  name: string;
+  path: string;
+  resolved_path: string;
+  default_path: string;
+  is_custom: boolean;
+  exists: boolean;
+  editable: boolean;
 }
 
 export type IndexState = "pending" | "indexed" | "skipped" | "failed" | "deleted";
@@ -380,6 +392,7 @@ export interface PartitionRootInfo {
   name: string;
   path: string;
   allow_owner_write: boolean;
+  is_default_notes?: boolean;
   embed_enabled?: boolean;
   added_at: string;
   file_count: number;

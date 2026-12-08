@@ -8,7 +8,7 @@ import type {
   PartitionRagOverrides,
   PartitionRoot,
 } from "@savalet/contracts";
-import type { WorkspaceConfig } from "./config.ts";
+import { DEFAULT_NOTES_WORKSPACE_ID, type WorkspaceConfig } from "./config.ts";
 import { normalizePartitionRagOverrides } from "./rag-settings.ts";
 
 /**
@@ -70,10 +70,18 @@ export interface UpdatePartitionInput {
   rag_overrides?: PartitionRagOverrides | null;
 }
 
+interface KnowledgePartitionRoot extends PartitionRoot {
+  is_default_notes: boolean;
+}
+
+interface HydratedKnowledgePartition extends KnowledgePartition {
+  roots: KnowledgePartitionRoot[];
+}
+
 export interface KnowledgeOrgStore {
   readonly file_path: string;
   syncWithWorkspaces(workspaces: readonly WorkspaceConfig[], options?: { persist?: boolean }): void;
-  list(): { groups: KnowledgeGroup[]; partitions: KnowledgePartition[] };
+  list(): { groups: KnowledgeGroup[]; partitions: HydratedKnowledgePartition[] };
   findGroup(groupId: string): KnowledgeGroup | undefined;
   findPartition(partitionId: string): KnowledgePartition | undefined;
   findPartitionByScope(scope: string): KnowledgePartition | undefined;
@@ -377,10 +385,16 @@ export function createKnowledgeOrgStore(
     }
   }
 
-  function list(): { groups: KnowledgeGroup[]; partitions: KnowledgePartition[] } {
+  function list(): ReturnType<KnowledgeOrgStore["list"]> {
     return {
       groups: structuredClone(state.groups),
-      partitions: structuredClone(state.partitions),
+      partitions: structuredClone(state.partitions).map((partition) => ({
+        ...partition,
+        roots: partition.roots.map((root) => ({
+          ...root,
+          is_default_notes: root.workspace_id === DEFAULT_NOTES_WORKSPACE_ID,
+        })),
+      })),
     };
   }
 

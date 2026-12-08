@@ -59,6 +59,7 @@ import {
   updatePersistedSession,
   updateProfileEntry,
   updateSessionSettings,
+  updateWorkspaceWritePolicy,
   uploadAttachment,
 } from "./lib/api.ts";
 import type { ChatRequestBody } from "./lib/api.ts";
@@ -1486,6 +1487,26 @@ export function App() {
     },
     [loadKnowledgeOrg, showToast],
   );
+
+  const handleToggleWorkspaceWritePolicy = useCallback(
+    async (workspaceId: string, allowOwnerWrite: boolean): Promise<void> => {
+      try {
+        const res = await updateWorkspaceWritePolicy(workspaceId, allowOwnerWrite);
+        await loadKnowledgeOrg();
+        if (!res.persisted) {
+          showToast("写入权限已即时生效，但未能写入本地配置文件（重启后可能还原）。");
+        }
+      } catch (error) {
+        throw new Error(describeError(error, "更新目录写入权限失败"));
+      }
+    },
+    [loadKnowledgeOrg, showToast],
+  );
+
+  const handleOpenDefaultNotesSettings = useCallback(() => {
+    setSettingsTab("storage");
+    setSettingsOpen(true);
+  }, []);
 
   const handlePickFolder = useCallback(async () => {
     try {
@@ -3305,6 +3326,8 @@ export function App() {
                 onScanPartition={handleScanPartition}
                 onScanWorkspace={handleScanWorkspace}
                 onRemovePartitionRoot={handleRemovePartitionRoot}
+                onToggleRootWritePolicy={handleToggleWorkspaceWritePolicy}
+                onOpenDefaultNotesSettings={handleOpenDefaultNotesSettings}
                 onPickFolder={handlePickFolder}
                 onRequestImportDirectory={handleRequestImportDirectory}
               />

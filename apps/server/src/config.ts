@@ -40,6 +40,8 @@ export interface StorageConfig {
   sqlite_path: string;
 }
 
+export const DEFAULT_NOTES_WORKSPACE_ID = "ws_local_notes";
+
 export interface WorkspaceConfig {
   id: string;
   name: string;
