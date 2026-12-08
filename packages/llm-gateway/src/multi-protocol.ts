@@ -4,6 +4,7 @@ import {
   OpenAiCompatibleGateway,
   assemblePromptMessages,
   assertBudget,
+  createToolNameCodec,
   estimateTokens,
   type GatewayRequestOptions,
   type GatewayResponse,
@@ -11,6 +12,7 @@ import {
   type LlmGateway,
   type LlmToolCall,
   type PromptEnvelope,
+  type ToolNameCodec,
 } from "./index.ts";
 
 /** 支持的大语言模型协议格式。 */
@@ -228,9 +230,10 @@ export class AnthropicGateway implements LlmGateway {
     if (typeof temperature === "number" && Number.isFinite(temperature)) {
       requestBody.temperature = temperature;
     }
+    const toolCodec = createToolNameCodec(options.tools);
     if (Array.isArray(options.tools) && options.tools.length > 0) {
       requestBody.tools = options.tools.map((tool) => ({
-        name: tool.name,
+        name: toolCodec.toWire(tool.name),
         description: tool.description ?? "",
         input_schema: tool.parameters ?? { type: "object", properties: {} },
       }));
@@ -305,7 +308,15 @@ export class AnthropicGateway implements LlmGateway {
       }
 
       if (contentType.includes("text/event-stream") && response.body) {
-        return await this.parseStreamResponse(response, budget, estimate.input_tokens, startedAt, options, guard);
+        return await this.parseStreamResponse(
+          response,
+          budget,
+          estimate.input_tokens,
+          startedAt,
+          options,
+          guard,
+          toolCodec,
+        );
       }
 
       let data: unknown;
@@ -322,7 +333,15 @@ export class AnthropicGateway implements LlmGateway {
           status: response.status,
         });
       }
-      return this.parseJsonPayload(data, response.status, budget, estimate.input_tokens, startedAt, options);
+      return this.parseJsonPayload(
+        data,
+        response.status,
+        budget,
+        estimate.input_tokens,
+        startedAt,
+        options,
+        toolCodec,
+      );
     } finally {
       guard.cleanup();
     }
@@ -335,6 +354,7 @@ export class AnthropicGateway implements LlmGateway {
     estimatedInput: number,
     startedAt: number,
     options: GatewayRequestOptions,
+    toolCodec: ToolNameCodec,
   ): GatewayResponse {
     const blocks = Array.isArray(data.content) ? data.content : [];
     const texts: string[] = [];
@@ -350,7 +370,7 @@ export class AnthropicGateway implements LlmGateway {
       } else if (block.type === "tool_use" && typeof block.name === "string") {
         toolCalls.push({
           call_id: typeof block.id === "string" && block.id.length > 0 ? block.id : `ant_call_${index}`,
-          tool_name: block.name,
+          tool_name: toolCodec.fromWire(block.name),
           arguments: isRecord(block.input) ? block.input : {},
         });
       }
@@ -389,6 +409,7 @@ export class AnthropicGateway implements LlmGateway {
     startedAt: number,
     options: GatewayRequestOptions,
     guard: TimeoutController,
+    toolCodec: ToolNameCodec,
   ): Promise<GatewayResponse> {
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
@@ -500,7 +521,7 @@ export class AnthropicGateway implements LlmGateway {
             args = {};
           }
         }
-        return { call_id: entry.id, tool_name: entry.name, arguments: args };
+        return { call_id: entry.id, tool_name: toolCodec.fromWire(entry.name), arguments: args };
       });
 
     if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
@@ -627,11 +648,12 @@ export class GeminiGateway implements LlmGateway {
     if (system.length > 0) {
       requestBody.systemInstruction = { parts: [{ text: system }] };
     }
+    const toolCodec = createToolNameCodec(options.tools);
     if (Array.isArray(options.tools) && options.tools.length > 0) {
       requestBody.tools = [
         {
           functionDeclarations: options.tools.map((tool) => ({
-            name: tool.name,
+            name: toolCodec.toWire(tool.name),
             description: tool.description ?? "",
             parameters: tool.parameters ?? { type: "object", properties: {} },
           })),
@@ -705,7 +727,15 @@ export class GeminiGateway implements LlmGateway {
 
       const contentType = String(response.headers.get("content-type") ?? "").toLowerCase();
       if (contentType.includes("text/event-stream") && response.body) {
-        return await this.parseStreamResponse(response, budget, estimate.input_tokens, startedAt, options, guard);
+        return await this.parseStreamResponse(
+          response,
+          budget,
+          estimate.input_tokens,
+          startedAt,
+          options,
+          guard,
+          toolCodec,
+        );
       }
 
       let data: unknown;
@@ -722,7 +752,16 @@ export class GeminiGateway implements LlmGateway {
           status: response.status,
         });
       }
-      return this.parseChunkList([data], response.status, budget, estimate.input_tokens, startedAt, options, true);
+      return this.parseChunkList(
+        [data],
+        response.status,
+        budget,
+        estimate.input_tokens,
+        startedAt,
+        options,
+        true,
+        toolCodec,
+      );
     } finally {
       guard.cleanup();
     }
@@ -735,6 +774,7 @@ export class GeminiGateway implements LlmGateway {
     startedAt: number,
     options: GatewayRequestOptions,
     guard: TimeoutController,
+    toolCodec: ToolNameCodec,
   ): Promise<GatewayResponse> {
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
@@ -795,7 +835,16 @@ export class GeminiGateway implements LlmGateway {
         status: response.status,
       });
     }
-    return this.parseChunkList(chunks, response.status, budget, estimatedInput, startedAt, options, false);
+    return this.parseChunkList(
+      chunks,
+      response.status,
+      budget,
+      estimatedInput,
+      startedAt,
+      options,
+      false,
+      toolCodec,
+    );
   }
 
   private parseChunkList(
@@ -806,6 +855,7 @@ export class GeminiGateway implements LlmGateway {
     startedAt: number,
     options: GatewayRequestOptions,
     emitAtEnd: boolean,
+    toolCodec: ToolNameCodec,
   ): GatewayResponse {
     let text = "";
     let reasoning = "";
@@ -815,7 +865,7 @@ export class GeminiGateway implements LlmGateway {
     let cachedTokens = 0;
 
     for (const chunk of chunks) {
-      const extracted = extractGeminiParts(chunk);
+      const extracted = extractGeminiParts(chunk, toolCodec);
       text += extracted.text;
       reasoning += extracted.reasoning;
       toolCalls.push(...extracted.toolCalls);
@@ -873,7 +923,10 @@ export class GeminiGateway implements LlmGateway {
   }
 }
 
-function extractGeminiParts(payload: Record<string, unknown>): {
+function extractGeminiParts(
+  payload: Record<string, unknown>,
+  toolCodec?: ToolNameCodec,
+): {
   text: string;
   reasoning: string;
   toolCalls: LlmToolCall[];
@@ -898,7 +951,7 @@ function extractGeminiParts(payload: Record<string, unknown>): {
     if (isRecord(part.functionCall) && typeof part.functionCall.name === "string") {
       toolCalls.push({
         call_id: `gem_call_${Date.now()}_${index}`,
-        tool_name: part.functionCall.name,
+        tool_name: toolCodec ? toolCodec.fromWire(part.functionCall.name) : part.functionCall.name,
         arguments: isRecord(part.functionCall.args) ? part.functionCall.args : {},
       });
     }

@@ -28,6 +28,58 @@ export interface GatewayToolSpec {
   parameters: Record<string, unknown>;
 }
 
+const WIRE_TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * 协议层工具名双向编解码器：
+ * Savalet 内部工具使用命名空间点号格式（如 `knowledge.search`、`research.outline_read`），
+ * 而 OpenAI / DeepSeek / Anthropic / Gemini 要求函数名符合 `^[A-Za-z0-9_-]{1,64}$`。
+ * 发往上游时编码为合法线名（`.` → `__`），解析 `tool_calls` 时再无损还原为内部名。
+ */
+export interface ToolNameCodec {
+  toWire(original: string): string;
+  fromWire(wire: string): string;
+}
+
+export function createToolNameCodec(tools?: readonly GatewayToolSpec[]): ToolNameCodec {
+  const originalToWire = new Map<string, string>();
+  const wireToOriginal = new Map<string, string>();
+  const usedWireNames = new Set<string>();
+
+  if (Array.isArray(tools)) {
+    for (const tool of tools) {
+      const original = typeof tool?.name === "string" ? tool.name : "";
+      if (!original || originalToWire.has(original)) continue;
+
+      let candidate = WIRE_TOOL_NAME_RE.test(original)
+        ? original
+        : original
+            .replace(/\./g, "__")
+            .replace(/[^A-Za-z0-9_-]/g, "_")
+            .replace(/^[^A-Za-z0-9_]+/, "");
+      if (!candidate) candidate = "tool";
+      if (candidate.length > 64) candidate = candidate.slice(0, 64);
+
+      let unique = candidate;
+      let suffix = 2;
+      while (usedWireNames.has(unique)) {
+        const tag = `_${suffix}`;
+        unique = `${candidate.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
+        suffix += 1;
+      }
+
+      usedWireNames.add(unique);
+      originalToWire.set(original, unique);
+      wireToOriginal.set(unique, original);
+    }
+  }
+
+  return {
+    toWire: (original) => originalToWire.get(original) ?? original,
+    fromWire: (wire) => wireToOriginal.get(wire) ?? wire,
+  };
+}
+
 export interface GatewayStreamDelta {
   kind: "reasoning" | "text";
   delta: string;
@@ -467,7 +519,11 @@ function extractMessageText(content: unknown): string {
   return "";
 }
 
-function parseToolCalls(raw: unknown, callIndex: number): LlmToolCall[] {
+function parseToolCalls(
+  raw: unknown,
+  callIndex: number,
+  codec?: ToolNameCodec,
+): LlmToolCall[] {
   if (!Array.isArray(raw)) return [];
   const calls: LlmToolCall[] = [];
   for (let index = 0; index < raw.length; index += 1) {
@@ -494,7 +550,7 @@ function parseToolCalls(raw: unknown, callIndex: number): LlmToolCall[] {
         typeof entry.id === "string" && entry.id.length > 0
           ? entry.id
           : `call_${callIndex}_${index}`,
-      tool_name: name,
+      tool_name: codec ? codec.fromWire(name) : name,
       arguments: args,
     });
   }
@@ -631,7 +687,7 @@ function processStreamPayload(
   }
 }
 
-function finalizeStreamToolCalls(state: StreamAssembly): LlmToolCall[] {
+function finalizeStreamToolCalls(state: StreamAssembly, codec?: ToolNameCodec): LlmToolCall[] {
   const calls: LlmToolCall[] = [];
   const entries = [...state.toolCalls.entries()].sort((a, b) => a[0] - b[0]);
   for (const [index, entry] of entries) {
@@ -647,7 +703,7 @@ function finalizeStreamToolCalls(state: StreamAssembly): LlmToolCall[] {
     }
     calls.push({
       call_id: entry.id.length > 0 ? entry.id : `call_stream_${index}`,
-      tool_name: entry.name,
+      tool_name: codec ? codec.fromWire(entry.name) : entry.name,
       arguments: args,
     });
   }
@@ -774,11 +830,12 @@ export class OpenAiCompatibleGateway implements LlmGateway {
     if (typeof temperature === "number" && Number.isFinite(temperature)) {
       requestBody.temperature = temperature;
     }
+    const toolCodec = createToolNameCodec(options.tools);
     if (Array.isArray(options.tools) && options.tools.length > 0) {
       requestBody.tools = options.tools.map((tool) => ({
         type: "function",
         function: {
-          name: tool.name,
+          name: toolCodec.toWire(tool.name),
           description: tool.description ?? "",
           parameters: tool.parameters ?? { type: "object", properties: {} },
         },
@@ -904,7 +961,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
           : {};
         const text = extractMessageText(message.content);
         const reasoning = extractReasoningText(message);
-        const toolCalls = parseToolCalls(message.tool_calls, Date.now());
+        const toolCalls = parseToolCalls(message.tool_calls, Date.now(), toolCodec);
         if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
           throw new LlmGatewayError("INVALID_RESPONSE", "模型响应既没有正文也没有工具调用", {
             status: response.status,
@@ -1009,7 +1066,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         });
       }
 
-      const streamToolCalls = finalizeStreamToolCalls(assembly);
+      const streamToolCalls = finalizeStreamToolCalls(assembly, toolCodec);
       if (
         assembly.text.length === 0 &&
         assembly.reasoning.length === 0 &&

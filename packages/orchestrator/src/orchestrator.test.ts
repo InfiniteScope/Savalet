@@ -10,7 +10,7 @@ import {
   type ToolResult,
   type UserProfileEntry,
 } from "@savalet/contracts";
-import { MockLlmGateway } from "@savalet/llm-gateway";
+import { LlmGatewayError, MockLlmGateway } from "@savalet/llm-gateway";
 import { createAnnotationStore } from "@savalet/annotations";
 import { SlidingWindowRateLimiter } from "@savalet/policy-core";
 import { ToolRuntime } from "@savalet/tool-runtime";
@@ -2091,4 +2091,33 @@ test("user_profile.remember accepts domain:* scopes and terminology category, an
     },
   });
   assert.deepEqual(hinted, ["up_hint_1"]);
+});
+
+test("AGENT_LOOP surfaces sanitized upstream LLM error instead of misreporting budget exhaustion", async () => {
+  const failingLlm = {
+    async generate() {
+      throw new LlmGatewayError(
+        "UPSTREAM_ERROR",
+        "Invalid 'tools[0].function.name' with key sk-secret12345678",
+        { status: 400 },
+      );
+    },
+  };
+
+  const answer = await handleRequest(ownerCtx("帮我跨多个文档核对架构变化并整理成笔记"), {
+    ipc: makeDataset(),
+    llm: failingLlm,
+  });
+
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.equal(answer.warnings.includes("LLM_ERROR:UPSTREAM_ERROR"), true);
+  assert.doesNotMatch(answer.text, /已达到本次执行预算上限/);
+  assert.match(answer.text, /UPSTREAM_ERROR \/ HTTP 400/);
+  assert.match(answer.text, /Invalid 'tools\[0\]\.function\.name'/);
+  assert.doesNotMatch(answer.text, /sk-secret12345678/);
+  const llmTrace = (answer.trace ?? []).find((step) => step.tool_name === "llm.generate");
+  assert.ok(llmTrace);
+  assert.equal(llmTrace?.status, "failed");
+  assert.match(llmTrace?.result_summary ?? "", /UPSTREAM_ERROR \(HTTP 400\)/);
+  assert.doesNotMatch(llmTrace?.preview ?? "", /sk-secret12345678/);
 });

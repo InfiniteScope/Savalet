@@ -401,6 +401,12 @@ export async function withTimeout<T>(
   }
 }
 
+export interface LlmFailureDetail {
+  code: string;
+  message: string;
+  status?: number;
+}
+
 export async function tryGenerate(
   llm: LlmGateway,
   envelope: PromptEnvelope,
@@ -408,6 +414,7 @@ export async function tryGenerate(
   meter: UsageMeter,
   warnings: string[],
   options: GatewayRequestOptions = {},
+  onError?: (detail: LlmFailureDetail) => void,
 ): Promise<GatewayResponse | null> {
   try {
     const response = await withTimeout(
@@ -419,6 +426,14 @@ export async function tryGenerate(
     return response;
   } catch (error) {
     const code = error instanceof LlmGatewayError ? error.code : errorCode(error);
+    const status =
+      error instanceof LlmGatewayError && typeof error.status === "number"
+        ? error.status
+        : undefined;
+    const message = sanitizePreview(
+      error instanceof Error ? error.message : String(error),
+      240,
+    );
     warnings.push(`LLM_ERROR:${safeLabel(code)}`);
     if (
       code === "TIMEOUT" ||
@@ -427,6 +442,11 @@ export async function tryGenerate(
     ) {
       warnings.push("BUDGET_EXHAUSTED");
     }
+    onError?.({
+      code: safeLabel(code),
+      message,
+      ...(status !== undefined ? { status } : {}),
+    });
     return null;
   }
 }
@@ -491,13 +511,20 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   "userProfile": "读取局部画像",
   "knowledge.search": "检索知识库",
   "knowledge.outline": "读取文档章节大纲",
+  "knowledge.slice": "精读原文切片",
   "document.slice": "精读原文切片",
   "catalog.list": "列出知识库清单",
+  "catalog.query": "列出知识库清单",
   "changes.recent": "查询近期变更",
   "local_notes.write": "受控写入笔记",
+  "notes.create_note": "受控新建笔记",
   "user_profile.remember": "记录用户偏好",
+  "research.outline_read": "读取文档大纲与切片",
+  "research.propose_annotation": "提出知识批注草稿",
+  "research.patch_note": "准备笔记修订 Diff",
   "blog.search": "检索公开博客",
   "web.search": "站外联网检索",
+  "llm.generate": "模型调用",
 };
 
 export function toolLabel(toolName: string): string {
@@ -577,6 +604,7 @@ export async function generateWithTrace(
   meter: UsageMeter,
   warnings: string[],
   options: GatewayRequestOptions = {},
+  onError?: (detail: LlmFailureDetail) => void,
 ): Promise<GatewayResponse | null> {
   const harnessRules = buildHarnessInstructionRules(deps.harnessConfig);
   const effectiveEnvelope: PromptEnvelope =
@@ -594,13 +622,33 @@ export async function generateWithTrace(
       : options;
 
   const onTrace = deps.onTrace;
+  const startedAt = nowMs(deps);
+  const handleError = (detail: LlmFailureDetail): void => {
+    if (onTrace) {
+      const callId = nextTraceCallId("llm.generate");
+      const summary = detail.status !== undefined
+        ? `${detail.code} (HTTP ${detail.status})`
+        : detail.code;
+      onTrace({
+        type: "tool_end",
+        call_id: callId,
+        tool_name: "llm.generate",
+        label: toolLabel("llm.generate"),
+        status: "failed",
+        duration_ms: Math.max(0, nowMs(deps) - startedAt),
+        result_summary: summary,
+        ...(detail.message ? { preview: detail.message } : {}),
+      });
+    }
+    onError?.(detail);
+  };
+
   if (!onTrace || !isTraceStreaming(deps)) {
-    return tryGenerate(llm, effectiveEnvelope, budget, meter, warnings, effectiveOptions);
+    return tryGenerate(llm, effectiveEnvelope, budget, meter, warnings, effectiveOptions, handleError);
   }
 
   let thinking = "";
   let thinkingDone = false;
-  const startedAt = nowMs(deps);
   const finishThinking = (): void => {
     if (thinkingDone || thinking.length === 0) return;
     thinkingDone = true;
@@ -611,20 +659,28 @@ export async function generateWithTrace(
     });
   };
 
-  const response = await tryGenerate(llm, effectiveEnvelope, budget, meter, warnings, {
-    ...effectiveOptions,
-    onDelta: (chunk) => {
-      if (chunk.kind === "reasoning") {
-        if (thinkingDone) return;
-        thinking += chunk.delta;
-        onTrace({ type: "thinking_delta", text: chunk.delta });
-      } else {
-        // 正文开始时思考阶段即结束，前端可以立即收起思考面板。
-        finishThinking();
-        onTrace({ type: "text_delta", text: chunk.delta });
-      }
+  const response = await tryGenerate(
+    llm,
+    effectiveEnvelope,
+    budget,
+    meter,
+    warnings,
+    {
+      ...effectiveOptions,
+      onDelta: (chunk) => {
+        if (chunk.kind === "reasoning") {
+          if (thinkingDone) return;
+          thinking += chunk.delta;
+          onTrace({ type: "thinking_delta", text: chunk.delta });
+        } else {
+          // 正文开始时思考阶段即结束，前端可以立即收起思考面板。
+          finishThinking();
+          onTrace({ type: "text_delta", text: chunk.delta });
+        }
+      },
     },
-  });
+    handleError,
+  );
 
   if (thinking.length === 0 && response?.reasoning) {
     thinking = response.reasoning;

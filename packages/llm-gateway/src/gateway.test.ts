@@ -11,6 +11,7 @@ import {
   assertBudget,
   createMultiProviderGateway,
   createOpenAiCompatibleGateway,
+  createToolNameCodec,
   estimateTokens,
   testLlmConnection,
   zeroModelUsage,
@@ -587,4 +588,113 @@ test("MultiProviderGateway routes fast and main across different protocols and t
   assert.equal(failTest.ok, false);
   assert.ok(!failTest.error_message?.includes("AIzaSyLeakedSecretValue999999"));
   assert.match(failTest.error_message ?? "", /<redacted-secret>/);
+});
+
+test("tool name codec encodes dotted names to wire-safe identifiers and restores them across OpenAI, Anthropic, and Gemini", async () => {
+  const codec = createToolNameCodec([
+    { name: "knowledge.search", description: "a", parameters: { type: "object", properties: {} } },
+    { name: "knowledge__search", description: "b", parameters: { type: "object", properties: {} } },
+    { name: "research.outline_read", description: "c", parameters: { type: "object", properties: {} } },
+  ]);
+  const w1 = codec.toWire("knowledge.search");
+  const w2 = codec.toWire("knowledge__search");
+  const w3 = codec.toWire("research.outline_read");
+  assert.match(w1, /^[A-Za-z0-9_-]{1,64}$/);
+  assert.match(w2, /^[A-Za-z0-9_-]{1,64}$/);
+  assert.match(w3, /^[A-Za-z0-9_-]{1,64}$/);
+  assert.notEqual(w1, w2);
+  assert.equal(codec.fromWire(w1), "knowledge.search");
+  assert.equal(codec.fromWire(w2), "knowledge__search");
+  assert.equal(codec.fromWire(w3), "research.outline_read");
+
+  // 1) OpenAI-compatible JSON + SSE streaming round-trip
+  let openAiWireName = "";
+  const openAiGateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    fastModel: "deepseek-flash",
+    mainModel: "deepseek-flash",
+    fetch_impl: async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body)) as {
+        stream?: boolean;
+        tools?: Array<{ function: { name: string } }>;
+      };
+      openAiWireName = parsed.tools?.[0]?.function.name ?? "";
+      assert.match(openAiWireName, /^[A-Za-z0-9_-]{1,64}$/);
+      if (parsed.stream) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_s1", function: { name: openAiWireName, arguments: '{"doc_id":"d1"}' } }] } }] })}\n\n`,
+          "data: [DONE]\n\n",
+        ].join("");
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: null, tool_calls: [{ id: "call_j1", type: "function", function: { name: openAiWireName, arguments: '{"doc_id":"d1"}' } }] } }],
+          usage: { prompt_tokens: 15, completion_tokens: 5 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const researchTool = [
+    { name: "research.outline_read", description: "read outline", parameters: { type: "object", properties: { doc_id: { type: "string" } } } },
+  ];
+  const openAiJson = await openAiGateway.generate(ENVELOPE, budget(), { tools: researchTool });
+  assert.equal(openAiWireName, "research__outline_read");
+  assert.equal(openAiJson.tool_calls?.[0]?.tool_name, "research.outline_read");
+  const openAiStream = await openAiGateway.generate(ENVELOPE, budget(), {
+    tools: researchTool,
+    onDelta: () => {},
+  });
+  assert.equal(openAiStream.tool_calls?.[0]?.tool_name, "research.outline_read");
+
+  // 2) Anthropic round-trip
+  let anthropicWireName = "";
+  const anthropicGateway = new AnthropicGateway({
+    protocol: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    apiKey: "sk-ant-test",
+    model: "claude-sonnet-4-5",
+    fetch_impl: async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body)) as { tools?: Array<{ name: string }> };
+      anthropicWireName = parsed.tools?.[0]?.name ?? "";
+      assert.match(anthropicWireName, /^[A-Za-z0-9_-]{1,64}$/);
+      return new Response(
+        JSON.stringify({
+          content: [{ type: "tool_use", id: "toolu_1", name: anthropicWireName, input: { doc_id: "d1" } }],
+          usage: { input_tokens: 10, output_tokens: 4 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const anthropicRes = await anthropicGateway.generate(ENVELOPE, budget(), { tools: researchTool });
+  assert.equal(anthropicWireName, "research__outline_read");
+  assert.equal(anthropicRes.tool_calls?.[0]?.tool_name, "research.outline_read");
+
+  // 3) Gemini round-trip
+  let geminiWireName = "";
+  const geminiGateway = new GeminiGateway({
+    protocol: "gemini",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    apiKey: "AIzaSyTest",
+    model: "gemini-2.5-pro",
+    fetch_impl: async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body)) as {
+        tools?: Array<{ functionDeclarations: Array<{ name: string }> }>;
+      };
+      geminiWireName = parsed.tools?.[0]?.functionDeclarations?.[0]?.name ?? "";
+      assert.match(geminiWireName, /^[A-Za-z0-9_-]{1,64}$/);
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ functionCall: { name: geminiWireName, args: { doc_id: "d1" } } }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const geminiRes = await geminiGateway.generate(ENVELOPE, budget(), { tools: researchTool });
+  assert.equal(geminiWireName, "research__outline_read");
+  assert.equal(geminiRes.tool_calls?.[0]?.tool_name, "research.outline_read");
 });

@@ -42,6 +42,7 @@ import {
   truncate,
   uniqueStrings,
   versionFor,
+  type LlmFailureDetail,
 } from "../shared.ts";
 import { buildTemporalVersionCue, buildWorkspaceSkeletonSnippet } from "../temporal-context.ts";
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
@@ -305,6 +306,7 @@ export async function handleAgentLoop(
   let completed = false;
   let pendingApproval: string | undefined;
   let stoppedEarly = false;
+  let lastLlmError: LlmFailureDetail | undefined;
   let reasoningText = "";
   let annotationBlock = "";
   let temporalCue = "";
@@ -338,6 +340,9 @@ export async function handleAgentLoop(
         observations.length > 0
           ? `已有工具观察：\n${observations.join("\n\n")}`
           : "尚未调用工具。",
+        ...(step === budget.max_steps - 1 && observations.length > 0
+          ? ["提示：当前已是本次执行的最后一步预算，请直接基于已有工具观察给出自然、清晰的最终回答，不要再调用新工具。"]
+          : []),
         ...(annotationBlock ? [annotationBlock] : []),
         ...(temporalCue ? [temporalCue] : []),
       ],
@@ -351,6 +356,9 @@ export async function handleAgentLoop(
       meter,
       warnings,
       { tools: toolSpecs },
+      (detail) => {
+        lastLlmError = detail;
+      },
     );
     if (!response) {
       stoppedEarly = true;
@@ -466,6 +474,18 @@ export async function handleAgentLoop(
     );
     text = parsed.text;
     claimedEvidenceIds = parsed.evidence_ids;
+  } else if (lastLlmError) {
+    const codeLabel =
+      typeof lastLlmError.status === "number"
+        ? `${lastLlmError.code} / HTTP ${lastLlmError.status}`
+        : lastLlmError.code;
+    const detailText = lastLlmError.message ? `：${lastLlmError.message}` : "";
+    const collectedSection =
+      evidences.length > 0
+        ? `\n\n中断前已收集到的证据：\n${evidenceSummary(evidences)}`
+        : "";
+    text = `本次多步工具执行因上游模型调用失败而中断（${codeLabel}${detailText}）。${collectedSection}`;
+    claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   } else {
     if (completed) warnings.push("EMPTY_MODEL_RESPONSE");
     text = `已达到本次执行预算上限，以下是已收集到的结果：\n${evidenceSummary(evidences)}`;
