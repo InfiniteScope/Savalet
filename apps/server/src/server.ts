@@ -29,6 +29,8 @@ import {
   type PolicyReasonCode,
   type RequestContext,
   type SavaletdClient,
+  type ToolCall,
+  type ToolResult,
   type UserProfileCategory,
   type UserProfileEntry,
   type UserProfileEntryMeta,
@@ -41,6 +43,7 @@ import {
 import {
   POLICY_VERSION,
   SlidingWindowRateLimiter,
+  effectiveVisibleScopes,
   redactText,
   type AuditTrail,
   type PolicyAction,
@@ -61,10 +64,11 @@ import {
   normalizeProfileScopeInput,
   UserProfileError,
 } from "@savalet/profile-user";
-import { executeApprovedNoteWrite } from "@savalet/plugin-local-notes";
+import { executeApprovedNoteWrite, LOCAL_NOTES_PLUGIN_ID } from "@savalet/plugin-local-notes";
 import {
   executeApprovedNotePatch,
   RESEARCH_AGENT_PLUGIN_ID,
+  RESEARCH_PATCH_TOOL,
   type ResearchAgentServices,
 } from "@savalet/plugin-research-agent";
 import {
@@ -109,6 +113,7 @@ import {
 } from "./auth.ts";
 import {
   ApprovalCapturingRuntime,
+  AutoWriteToolRuntime,
   ReadOnlyToolRuntime,
   createDefaultAppServices,
   createAnnotationLookup,
@@ -1717,8 +1722,98 @@ export async function createSavaletServer(
   const handler = options.handler ?? handleRequest;
   const ownerToken = readOwnerToken(config, env);
   const deployment = config.deployment;
-  let pendingPluginUpdate = Promise.resolve();
   let pendingWorkspaceMutation = Promise.resolve();
+
+  function serializeWorkspaceMutation<T>(mutate: () => Promise<T>): Promise<T> {
+    const update = pendingWorkspaceMutation.then(mutate);
+    pendingWorkspaceMutation = update.then(() => undefined, () => undefined);
+    return update;
+  }
+
+  async function autoApproveNote(ctx: RequestContext, call: ToolCall): Promise<ToolResult> {
+    const result = (status: ToolResult["status"], content: ToolResult["content"]): ToolResult => ({
+      call_id: call.call_id, status, content, evidence_ids: [], truncated: false,
+    });
+    const denied = (reason_code: string) => result("denied", { auto_approved: false, reason_code });
+    const isPatch = call.tool_name === RESEARCH_PATCH_TOOL;
+    const pluginId = isPatch ? RESEARCH_AGENT_PLUGIN_ID : LOCAL_NOTES_PLUGIN_ID;
+    const pluginEnabled = () => runtime.plugin_host.isEnabled(pluginId);
+    if (ctx.viewer.role !== "owner" || deployment.mode !== "local" || !pluginEnabled()) {
+      return denied("ACTION_FORBIDDEN");
+    }
+
+    const args = call.arguments;
+    const workspaceId = typeof args.workspace_id === "string" ? args.workspace_id : "";
+    const workspace = config.workspaces.find(({ id }) => id === workspaceId);
+    const scope = noteScopeForWorkspace(config, workspaceId);
+    if (!workspace || !isWorkspaceOwnerWritable(workspace) || !scope ||
+        !effectiveVisibleScopes(ctx).includes(scope) ||
+        (args.scope !== undefined && args.scope !== "" && args.scope !== scope)) {
+      return denied("SCOPE_FORBIDDEN");
+    }
+
+    const { rel_path } = args;
+    if (typeof rel_path !== "string") return denied("INVALID_ARGUMENTS");
+    const root = workspaceRoot(workspace, cwd);
+    const confirmed_by = ctx.viewer.user_id;
+    const auditWrite = (entry: { allowed: boolean; reason_code: string; rel_path: string }) => {
+      activeAudit.record(ctx, "note.write", { scope, rel_path: entry.rel_path },
+        decisionOf(entry.allowed, policyReason(entry.reason_code)));
+    };
+    const mode = args.mode === "append" ? "append" : "create";
+    let writeResult;
+    if (isPatch) {
+      const { target_text, replacement_text, reason } = args;
+      if (typeof target_text !== "string" || typeof replacement_text !== "string" ||
+          (reason !== undefined && typeof reason !== "string")) {
+        return denied("INVALID_ARGUMENTS");
+      }
+      writeResult = await executeApprovedNotePatch(ctx, options.ipc, {
+        workspace_id: workspaceId, scope, rel_path, target_text, replacement_text, reason, confirmed_by,
+      }, {
+        deployment_mode: deployment.mode,
+        resolve_workspace: (id) => id === workspaceId ? { root, scope, visibility: workspace.visibility } : undefined,
+        still_enabled: pluginEnabled,
+        now: clock,
+      });
+      auditWrite(writeResult.audit);
+    } else {
+      if (typeof args.content !== "string" ||
+          (args.mode !== undefined && args.mode !== "create" && args.mode !== "append")) {
+        return denied("INVALID_ARGUMENTS");
+      }
+      writeResult = await executeApprovedNoteWrite(ctx, options.ipc, {
+        workspace_id: workspaceId, scope, rel_path, content: args.content, mode, confirmed_by,
+        confirmed_at: clock().toISOString(),
+      }, {
+        workspace_root: root,
+        workspace_visibility: workspace.visibility,
+        forbidden_workspace_ids: config.workspaces.filter(({ visibility }) => isPublicWorkspace(visibility)).map(({ id }) => id),
+        audit: auditWrite,
+        now: clock,
+      });
+    }
+    if (writeResult.status !== "success") {
+      return result(writeResult.status, { auto_approved: false, reason_code: writeResult.reason_code });
+    }
+
+    const backupPath = "backup_path" in writeResult ? writeResult.backup_path : undefined;
+    const content = {
+      auto_approved: true,
+      workspace_id: workspaceId,
+      scope,
+      rel_path: writeResult.rel_path,
+      bytes_written: writeResult.bytes_written,
+      ...(backupPath ? { backup_path: backupPath } : {}),
+      mode: isPatch ? "patch" : mode,
+    };
+    emitLog("info", isPatch ? "note_auto_patched" : "note_auto_written",
+      isPatch ? "已自动修订笔记" : "已自动写入笔记", {
+        ...content, permission_mode: "auto_write", confirmed_by,
+      });
+    return result("success", content);
+  }
+
   const sessionSecret = deriveSessionSecret(ownerToken, env.SAVALET_SESSION_SECRET);
   const revokedSessions = new Set<string>();
   const localAutoSessions = new Set<string>();
@@ -1988,21 +2083,28 @@ export async function createSavaletServer(
       }
     }
 
-    // G4: 写权限仅允许向只读收紧（访客永远只读，主人默认跟随 Harness 安全设置，可单轮收紧至 read_only）
+    // 自动写入仅接受本机直连主人的单轮显式选择。
     const activeHarness = harnessSettings.getSnapshot();
     let permissionMode: ChatPermissionMode = owner
       ? activeHarness.safety.default_permission_mode
       : "read_only";
-    if (body.value.permission_mode !== undefined && body.value.permission_mode !== null) {
+    if (owner && body.value.permission_mode !== undefined && body.value.permission_mode !== null) {
       if (
         body.value.permission_mode !== "controlled_write" &&
+        body.value.permission_mode !== "auto_write" &&
         body.value.permission_mode !== "read_only"
       ) {
         sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "permission_mode" });
         return;
       }
-      if (owner) {
-        permissionMode = body.value.permission_mode;
+      permissionMode = body.value.permission_mode;
+      if (permissionMode === "auto_write") {
+        const hasProxyHeaders = Object.keys(req.headers).some((header) =>
+          header === "forwarded" || header === "x-real-ip" || header.startsWith("x-forwarded-"));
+        const sameOriginOrBearer = auth.method === "bearer_token" || isSameOriginStateChange(req);
+        if (deployment.mode !== "local" || !isDirectLoopback(req) || hasProxyHeaders || !sameOriginOrBearer) {
+          permissionMode = "controlled_write";
+        }
       }
     }
 
@@ -2173,9 +2275,11 @@ export async function createSavaletServer(
 
     let emittedDelta = false;
     let capturedRouteReason: string | undefined;
-    const capturing = new ApprovalCapturingRuntime(
-      runtime.tools, (workspaceId) => noteScopeForWorkspace(config, workspaceId),
-    );
+    const turnTools = permissionMode === "auto_write"
+      ? new AutoWriteToolRuntime(runtime.tools, (toolCtx, call) =>
+          serializeWorkspaceMutation(() => autoApproveNote(toolCtx, call)))
+      : runtime.tools;
+    const capturing = new ApprovalCapturingRuntime(turnTools, (workspaceId) => noteScopeForWorkspace(config, workspaceId));
     const effectiveTools =
       permissionMode === "read_only" ? new ReadOnlyToolRuntime(capturing) : capturing;
     const activeBaseLlm =
@@ -2211,8 +2315,8 @@ export async function createSavaletServer(
       ...baseDeps,
       async agentLoopNotes(loopCtx) {
         const notes = await baseDeps.agentLoopNotes?.(loopCtx) ?? [];
-        if (deployment.mode !== "local" || loopCtx.viewer.role !== "owner" ||
-            (!runtime.plugin_host.isEnabled("local-notes") &&
+        if (deployment.mode !== "local" || loopCtx.viewer.role !== "owner" || permissionMode === "read_only" ||
+            (!runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID) &&
               !runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID))) {
           return notes;
         }
@@ -2228,8 +2332,11 @@ export async function createSavaletServer(
         const defaultTarget = writableWorkspaces.some(({ id }) => id === DEFAULT_NOTES_WORKSPACE_ID)
           ? `默认可写笔记产出工作区为 ${DEFAULT_NOTES_WORKSPACE_ID}。`
           : "";
+        const writeGuidance = permissionMode === "auto_write"
+          ? "本轮已启用 auto_write（自动写入·免确认）。符合条件的 .md / .markdown / .txt 文本笔记写入和修订会自动执行并记录审计日志，修订会创建 .savalet-bak 备份。禁止删除文件、写入只读或公开工作区、写入非文本后缀文件、执行 Shell 或运行代码。"
+          : "只读工作区不可编辑。受控笔记工具仅支持 .md / .markdown / .txt 文本笔记，禁止执行 Shell 或运行代码，每次写入均需人工明确确认。";
         const guidance = [
-          `${defaultTarget}当前可写工作区（workspace_id 和 scope）：${writableTargets.join("、") || "无"}。只读工作区不可编辑。受控笔记工具仅支持 .md / .markdown / .txt 文本笔记，禁止执行 Shell 或运行代码，每次写入均需人工明确确认。`,
+          `${defaultTarget}当前可写工作区（workspace_id 和 scope）：${writableTargets.join("、") || "无"}。${writeGuidance}`,
         ];
         if (selectedPartition) {
           const { name, scope, roots: partitionRoots } = selectedPartition;
@@ -2978,9 +3085,7 @@ export async function createSavaletServer(
       ))
     );
     if (!workspaceMutation) return handleAdminRequest(req, res, url, path);
-    const update = pendingWorkspaceMutation.then(() => handleAdminRequest(req, res, url, path));
-    pendingWorkspaceMutation = update.catch(() => undefined);
-    await update;
+    await serializeWorkspaceMutation(() => handleAdminRequest(req, res, url, path));
   }
 
   async function handleAdminRequest(
@@ -4315,7 +4420,8 @@ export async function createSavaletServer(
         return sendFailure(res, 403, "LOCAL_ONLY");
       }
 
-      const update = pendingPluginUpdate.then(async () => {
+      // Keep plugin availability stable through an automatic note write.
+      await serializeWorkspaceMutation(async () => {
         const wasEnabled = host.isEnabled(id);
         if (enabled === true && !(await host.enable(id))) {
           return sendFailure(res, 500, "PLUGIN_ENABLE_FAILED");
@@ -4339,8 +4445,6 @@ export async function createSavaletServer(
         });
         sendJson(res, 200, { plugin, plugins });
       });
-      pendingPluginUpdate = update.catch(() => undefined);
-      await update;
       return;
     }
 

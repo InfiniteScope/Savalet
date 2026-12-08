@@ -3181,6 +3181,7 @@ export function App() {
                   onStop={stopGenerating}
                   streaming={busy}
                   canManage={ownerView}
+                  canAutoWrite={canManageLocal}
                   placeholder={
                     uiPrefs.send_key === "ctrl_enter"
                       ? ownerView

@@ -28,6 +28,8 @@ export interface ComposerBarProps {
   onStop: () => void;
   streaming: boolean;
   canManage: boolean;
+  /** 仅本机部署主人可开启免确认「自动写入（Auto）」模式，服务器模式物理隐藏。 */
+  canAutoWrite?: boolean;
   placeholder: string;
   fastModelName: string;
   mainModelName: string;
@@ -67,6 +69,7 @@ export function ComposerBar({
   onStop,
   streaming,
   canManage,
+  canAutoWrite = false,
   placeholder,
   fastModelName,
   mainModelName,
@@ -150,7 +153,12 @@ export function ComposerBar({
     );
     return pinned?.display_name ?? modelOverride;
   })();
-  const permLabel = permissionMode === "read_only" ? "严格只读" : "受控写入 · 逐次确认";
+  const permLabel =
+    permissionMode === "read_only"
+      ? "严格只读"
+      : permissionMode === "auto_write" && canAutoWrite
+        ? "自动写入 · Auto"
+        : "受控写入 · 确认";
   const activePartition = partitions.find((item) => item.id === activePartitionId) ?? null;
   const workspaceLabel = activePartition ? activePartition.name : "全部知识库";
 
@@ -162,8 +170,8 @@ export function ComposerBar({
 
   return (
     <div className="v2-composer-dock">
-      <form className="v2-composer-shell" onSubmit={onSubmit}>
-        <div ref={wrapRef}>
+      <div className="v2-composer-layout" ref={wrapRef}>
+        <form className="v2-composer-shell" onSubmit={onSubmit}>
           {attachments.length > 0 || uploadingAttachment ? (
             <div className="v2-attach-strip">
               {attachments.map((att) => (
@@ -240,157 +248,6 @@ export function ComposerBar({
                         onOpenModelSettings={onOpenModelSettings}
                         onClose={() => setOpenMenu(null)}
                       />
-                    ) : null}
-                  </div>
-
-                  {/* Conversation Workspace Selector (Per-Session + Remembered Default) */}
-                  <div className="v2-pop-wrap">
-                    <button
-                      type="button"
-                      disabled={streaming}
-                      className={`v2-pop-trigger v2-ws-trigger${openMenu === "workspace" ? " open" : ""}${activePartition ? " active" : ""}`}
-                      aria-haspopup="listbox"
-                      aria-expanded={openMenu === "workspace"}
-                      title={
-                        activePartition
-                          ? `当前对话工作区：${activePartition.name}（点击切换，新对话将自动记住你的常用选择）`
-                          : "当前对话范围：全部知识库（点击为本对话指定专属工作区）"
-                      }
-                      onClick={() => setOpenMenu(openMenu === "workspace" ? null : "workspace")}
-                    >
-                      <FolderIcon width={14} height={14} />
-                      <span className="v2-ws-trigger-label">{workspaceLabel}</span>
-                      <ChevronDownIcon width={13} height={13} />
-                    </button>
-                    {openMenu === "workspace" ? (
-                      <div className="v2-pop-menu v2-ws-pop-menu open" role="listbox" aria-label="选择本对话工作区">
-                        <div className="v2-ws-pop-head">
-                          <span>本对话工作区</span>
-                          <span className="v2-ws-pop-sub">切换后自动记住为新对话默认</span>
-                        </div>
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={!activePartition}
-                          className={!activePartition ? "v2-pop-item selected" : "v2-pop-item"}
-                          onClick={() => {
-                            onSelectPartition("");
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span className="v2-pop-item-info">
-                            <span className="v2-pop-item-title">
-                              全部知识库
-                              {defaultPartitionId === null ? (
-                                <span className="v2-ws-mem-badge">默认</span>
-                              ) : null}
-                            </span>
-                            <span className="v2-pop-item-desc">
-                              跨所有目录检索 · 新建笔记默认存至本地笔记库
-                            </span>
-                          </span>
-                          <span className="v2-pop-check">✓</span>
-                        </button>
-                        {partitions.map((partition) => {
-                          const isDefaultNotes = partition.roots.some((r) => r.is_default_notes);
-                          const hasWritable =
-                            !partition.protected && partition.roots.some((r) => r.allow_owner_write);
-                          const statusTag = isDefaultNotes
-                            ? "默认笔记区"
-                            : hasWritable
-                              ? "可修订"
-                              : "只读";
-                          const isSelected = activePartitionId === partition.id;
-                          const isRemembered = defaultPartitionId === partition.id;
-                          return (
-                            <button
-                              key={partition.id}
-                              type="button"
-                              role="option"
-                              aria-selected={isSelected}
-                              className={isSelected ? "v2-pop-item selected" : "v2-pop-item"}
-                              onClick={() => {
-                                onSelectPartition(partition.id);
-                                setOpenMenu(null);
-                              }}
-                            >
-                              <span className="v2-pop-item-info">
-                                <span className="v2-pop-item-title">
-                                  <span className="v2-ws-opt-name">{partition.name}</span>
-                                  <span
-                                    className={
-                                      isDefaultNotes || hasWritable
-                                        ? "v2-ws-status-tag writable"
-                                        : "v2-ws-status-tag"
-                                    }
-                                  >
-                                    {statusTag}
-                                  </span>
-                                  {isRemembered ? <span className="v2-ws-mem-badge">默认</span> : null}
-                                </span>
-                                <span className="v2-pop-item-desc">
-                                  {partition.roots.length} 目录 · 已索引 {partition.indexed_count}/{partition.file_count} 文档
-                                </span>
-                              </span>
-                              <span className="v2-pop-check">✓</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : null}
-                  </div>
-
-                  {/* Custom Rounded Popover: Write Permission Tightening (G4) */}
-                  <div className="v2-pop-wrap">
-                    <button
-                      type="button"
-                      className={`v2-pop-trigger${openMenu === "perm" ? " open" : ""}${permissionMode === "read_only" ? " readonly-warn" : ""}`}
-                      aria-haspopup="listbox"
-                      aria-expanded={openMenu === "perm"}
-                      onClick={() => setOpenMenu(openMenu === "perm" ? null : "perm")}
-                    >
-                      <span>{permLabel}</span>
-                      <ChevronDownIcon width={13} height={13} />
-                    </button>
-                    {openMenu === "perm" ? (
-                      <div className="v2-pop-menu open" role="listbox" aria-label="本轮写入权限">
-                        <button
-                          type="button"
-                          className={
-                            permissionMode === "controlled_write" ? "v2-pop-item selected" : "v2-pop-item"
-                          }
-                          onClick={() => {
-                            onPermissionModeChange("controlled_write");
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span className="v2-pop-item-info">
-                            <span className="v2-pop-item-title">受控写入 · 逐次确认</span>
-                            <span className="v2-pop-item-desc">
-                              仅允许向受控笔记库发起提案，落盘前强制人工确认
-                            </span>
-                          </span>
-                          <span className="v2-pop-check">✓</span>
-                        </button>
-                        <button
-                          type="button"
-                          className={
-                            permissionMode === "read_only" ? "v2-pop-item selected" : "v2-pop-item"
-                          }
-                          onClick={() => {
-                            onPermissionModeChange("read_only");
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span className="v2-pop-item-info">
-                            <span className="v2-pop-item-title">严格只读</span>
-                            <span className="v2-pop-item-desc">
-                              本轮禁止一切写入提案与隐式画像提炼，仅检索与回答
-                            </span>
-                          </span>
-                          <span className="v2-pop-check">✓</span>
-                        </button>
-                      </div>
                     ) : null}
                   </div>
 
@@ -539,8 +396,192 @@ export function ComposerBar({
               )}
             </div>
           </div>
-        </div>
-      </form>
+        </form>
+
+        {/* External Workspace & Write-Mode Controls (side card on wide stage, clean strip below on compact stage) */}
+        {canManage ? (
+          <div className="v2-composer-aside" aria-label="工作区与写入权限设置">
+            <div className="v2-pop-wrap v2-aside-pop-wrap">
+              <button
+                type="button"
+                disabled={streaming}
+                className={`v2-pop-trigger v2-aside-trigger v2-ws-trigger${openMenu === "workspace" ? " open" : ""}${activePartition ? " active" : ""}`}
+                aria-haspopup="listbox"
+                aria-expanded={openMenu === "workspace"}
+                title={
+                  activePartition
+                    ? `当前对话工作区：${activePartition.name}（点击切换，新对话将自动记住你的常用选择）`
+                    : "当前对话范围：全部知识库（点击为本对话指定专属工作区）"
+                }
+                onClick={() => setOpenMenu(openMenu === "workspace" ? null : "workspace")}
+              >
+                <FolderIcon width={14} height={14} />
+                <span className="v2-ws-trigger-label">{workspaceLabel}</span>
+                <ChevronDownIcon width={13} height={13} />
+              </button>
+              {openMenu === "workspace" ? (
+                <div className="v2-pop-menu v2-aside-pop-menu v2-ws-pop-menu open" role="listbox" aria-label="选择本对话工作区">
+                  <div className="v2-ws-pop-head">
+                    <span>本对话工作区</span>
+                    <span className="v2-ws-pop-sub">切换后自动记住为新对话默认</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!activePartition}
+                    className={!activePartition ? "v2-pop-item selected" : "v2-pop-item"}
+                    onClick={() => {
+                      onSelectPartition("");
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <span className="v2-pop-item-info">
+                      <span className="v2-pop-item-title">
+                        全部知识库
+                        {defaultPartitionId === null ? (
+                          <span className="v2-ws-mem-badge">默认</span>
+                        ) : null}
+                      </span>
+                      <span className="v2-pop-item-desc">
+                        跨所有目录检索 · 新建笔记默认存至本地笔记库
+                      </span>
+                    </span>
+                    <span className="v2-pop-check">✓</span>
+                  </button>
+                  {partitions.map((partition) => {
+                    const isDefaultNotes = partition.roots.some((r) => r.is_default_notes);
+                    const hasWritable =
+                      !partition.protected && partition.roots.some((r) => r.allow_owner_write);
+                    const statusTag = isDefaultNotes
+                      ? "默认笔记区"
+                      : hasWritable
+                        ? "可修订"
+                        : "只读";
+                    const isSelected = activePartitionId === partition.id;
+                    const isRemembered = defaultPartitionId === partition.id;
+                    return (
+                      <button
+                        key={partition.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={isSelected ? "v2-pop-item selected" : "v2-pop-item"}
+                        onClick={() => {
+                          onSelectPartition(partition.id);
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span className="v2-pop-item-info">
+                          <span className="v2-pop-item-title">
+                            <span className="v2-ws-opt-name">{partition.name}</span>
+                            <span
+                              className={
+                                isDefaultNotes || hasWritable
+                                  ? "v2-ws-status-tag writable"
+                                  : "v2-ws-status-tag"
+                              }
+                            >
+                              {statusTag}
+                            </span>
+                            {isRemembered ? <span className="v2-ws-mem-badge">默认</span> : null}
+                          </span>
+                          <span className="v2-pop-item-desc">
+                            {partition.roots.length} 目录 · 已索引 {partition.indexed_count}/{partition.file_count} 文档
+                          </span>
+                        </span>
+                        <span className="v2-pop-check">✓</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="v2-pop-wrap v2-aside-pop-wrap">
+              <button
+                type="button"
+                disabled={streaming}
+                className={`v2-pop-trigger v2-aside-trigger${openMenu === "perm" ? " open" : ""}${permissionMode === "read_only" ? " readonly-warn" : ""}${permissionMode === "auto_write" && canAutoWrite ? " auto-write-warn" : ""}`}
+                aria-haspopup="listbox"
+                aria-expanded={openMenu === "perm"}
+                onClick={() => setOpenMenu(openMenu === "perm" ? null : "perm")}
+              >
+                <span className="v2-ws-trigger-label">{permLabel}</span>
+                <ChevronDownIcon width={13} height={13} />
+              </button>
+              {openMenu === "perm" ? (
+                <div className="v2-pop-menu v2-aside-pop-menu v2-perm-pop-menu open" role="listbox" aria-label="本轮写入权限">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={permissionMode === "controlled_write"}
+                    className={
+                      permissionMode === "controlled_write" ? "v2-pop-item selected" : "v2-pop-item"
+                    }
+                    onClick={() => {
+                      onPermissionModeChange("controlled_write");
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <span className="v2-pop-item-info">
+                      <span className="v2-pop-item-title">受控写入 · 逐次确认</span>
+                      <span className="v2-pop-item-desc">
+                        向已授权笔记目录发起提案，每次写盘前强制人工确认
+                      </span>
+                    </span>
+                    <span className="v2-pop-check">✓</span>
+                  </button>
+                  {canAutoWrite ? (
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={permissionMode === "auto_write"}
+                      className={
+                        permissionMode === "auto_write" ? "v2-pop-item selected" : "v2-pop-item"
+                      }
+                      onClick={() => {
+                        onPermissionModeChange("auto_write");
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span className="v2-pop-item-info">
+                        <span className="v2-pop-item-title">
+                          自动写入 · Auto
+                          <span className="v2-auto-badge">Bypass</span>
+                        </span>
+                        <span className="v2-pop-item-desc">
+                          对已授权可写目录的 .md/.txt 笔记免确认直接落盘并留备份；仍禁止删文件、改只读目录与 Shell
+                        </span>
+                      </span>
+                      <span className="v2-pop-check">✓</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={permissionMode === "read_only"}
+                    className={
+                      permissionMode === "read_only" ? "v2-pop-item selected" : "v2-pop-item"
+                    }
+                    onClick={() => {
+                      onPermissionModeChange("read_only");
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <span className="v2-pop-item-info">
+                      <span className="v2-pop-item-title">严格只读</span>
+                      <span className="v2-pop-item-desc">
+                        本轮禁止一切写入提案与隐式画像提炼，仅检索与回答
+                      </span>
+                    </span>
+                    <span className="v2-pop-check">✓</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }

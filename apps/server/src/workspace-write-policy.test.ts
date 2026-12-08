@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, parse, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
-import { createMockSavaletdClient, type WorkspaceRegisterParams } from "@savalet/contracts";
+import {
+  createMockSavaletdClient, type SecurityCheckPathParams, type ToolCall, type ToolResult, type WorkspaceRegisterParams,
+} from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import { createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletServerOptions } from "./index.ts";
 
@@ -89,16 +91,26 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
     rmSync(cwd, { recursive: true, force: true });
   });
   const { port } = await server.listen(0, "127.0.0.1");
-  async function request(method: string, path: string, body?: unknown, owner = true) {
+  async function request(method: string, path: string, body?: unknown, owner = true, headers: Record<string, string> = {}) {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
       method,
       headers: {
         ...(owner ? { Authorization: `Bearer ${OWNER_TOKEN}` } : {}),
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...headers,
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    return { status: response.status, allow: response.headers.get("Allow"), body: await response.json() };
+    const events = response.headers.get("Content-Type")?.startsWith("text/event-stream")
+      ? Array.from((await response.text()).matchAll(/^event: (.+)\ndata: (.+)$/gm), ([, event, data]) => ({
+        event, data: JSON.parse(data!),
+      }))
+      : undefined;
+    return {
+      status: response.status, allow: response.headers.get("Allow"), events,
+      cookie: response.headers.get("Set-Cookie")?.split(";")[0],
+      body: events ? events.find(({ event }) => event === "done")?.data : await response.json(),
+    };
   }
 
   async function root(id: string) {
@@ -563,6 +575,325 @@ test("chat never proposes writes for guests, server mode or ineligible workspace
       assert.ok(!existsSync(resolve(cwd, DEFAULT_PATH, args.rel_path)));
     });
   }
+});
+
+const AUTO_NOTE = { workspace_id: DEFAULT_ID, rel_path: "auto.md", content: "# 自动写入\n" };
+
+test("auto_write creates and patches notes in the agent loop with IPC checks, audit and backup", async (t) => {
+  let nextCall: ToolCall | undefined;
+  const llm = new MockLlmGateway({
+    handler: () => {
+      const call = nextCall;
+      nextCall = undefined;
+      return call ? { tool_calls: [call] } : { text: "笔记处理完成。" };
+    },
+  });
+  const { cwd, ipc, patch, request, server } = await start(t, { llm, defaultNotes: true, persistSessions: true });
+  const checkPath = ipc.checkPath.bind(ipc);
+  const checks: SecurityCheckPathParams[] = [];
+  ipc.checkPath = async (params) => {
+    if (params.op === "write_note") checks.push(params);
+    return checkPath(params);
+  };
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+  const researchPath = resolve(cwd, "mounted", PATCH_NOTE.rel_path);
+  const original = "# Research\noriginal\n";
+  const revised = "# Research\nrevised\n";
+  writeFileSync(researchPath, original);
+
+  const message = "帮我记一条笔记：整理 Tarjan 要点";
+  const session_id = "ses_auto_write";
+  const chat = { message, session_id, permission_mode: "auto_write" };
+  const notePath = resolve(cwd, DEFAULT_PATH, AUTO_NOTE.rel_path);
+  const createCall = { call_id: "auto-create", tool_name: "local_notes.write", arguments: AUTO_NOTE };
+  const patchCall = { call_id: "auto-patch", tool_name: "research.patch_note", arguments: PATCH_NOTE };
+  const cases = [
+    { call: createCall, endpoint: "/api/chat", path: notePath, text: AUTO_NOTE.content, scope: "ws:local_notes", event: "note_auto_written", mode: "create", checks: 1 },
+    { call: patchCall, endpoint: "/api/chat/stream", path: researchPath, text: revised, scope: "ws:mounted", event: "note_auto_patched", mode: "patch", checks: 2 },
+  ];
+  for (const operation of cases) {
+    const from = llm.calls.length;
+    checks.length = 0;
+    nextCall = operation.call;
+    const reply = await request("POST", operation.endpoint, chat);
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.answer.route, "AGENT_LOOP");
+    assert.equal(reply.body.answer.text, "笔记处理完成。");
+    assert.ok(!reply.body.answer.warnings.includes("APPROVAL_REQUIRED"));
+    assert.deepEqual(reply.body.approvals, []);
+    assert.equal(readFileSync(operation.path, "utf8"), operation.text);
+    assert.equal(checks.length, operation.checks);
+    for (const check of checks) {
+      assert.equal(check.workspace_id, operation.call.arguments.workspace_id);
+      assert.equal(check.rel_path, operation.call.arguments.rel_path);
+      assert.ok(check.visible_scopes.includes(operation.scope));
+    }
+
+    assert.equal(llm.calls.length - from, 2);
+    const instructions = llm.calls[from]!.envelope.dynamic_suffix.join("\n");
+    assert.match(instructions, /auto_write（自动写入·免确认）.*\.md \/ \.markdown \/ \.txt.*审计日志.*\.savalet-bak/);
+    assert.match(instructions, /禁止删除文件、写入只读或公开工作区、写入非文本后缀文件、执行 Shell 或运行代码/);
+    const observation = llm.calls[from + 1]!.envelope.dynamic_suffix.find((line) => line.startsWith("已有工具观察"));
+    const outcome = JSON.parse(observation!.slice(observation!.indexOf("{")));
+    const { backup_path } = outcome.content;
+    if (operation.mode === "patch") {
+      assert.match(backup_path, /^research\.md\.savalet-bak\.\d+\.[\w-]+$/);
+      assert.equal(readFileSync(resolve(cwd, "mounted", backup_path), "utf8"), original);
+      assert.equal(reply.events?.find(({ event }) => event === "tool_end")?.data.status, "success");
+      assert.ok(!reply.events?.some(({ event }) => event === "approval"));
+    } else {
+      assert.equal(backup_path, undefined);
+    }
+    assert.deepEqual(outcome, {
+      tool_name: operation.call.tool_name, status: "success", evidence_ids: [], truncated: false,
+      content: {
+        auto_approved: true, workspace_id: operation.call.arguments.workspace_id,
+        scope: operation.scope, rel_path: operation.call.arguments.rel_path,
+        bytes_written: Buffer.byteLength(operation.text), mode: operation.mode,
+        ...(backup_path ? { backup_path } : {}),
+      },
+    });
+    const entries = server.runtime.audit.snapshot().filter(({ action, target }) =>
+      action === "note.write" && target.rel_path === operation.call.arguments.rel_path);
+    assert.deepEqual(entries.map(({ role, user_id, allowed, reason_code }) => [role, user_id, allowed, reason_code]), [
+      ["owner", "owner", false, "APPROVAL_REQUIRED"], ["owner", "owner", true, "ALLOWED"],
+    ]);
+    assert.deepEqual(server.savalet_logger.query().entries.find(({ event }) => event === operation.event)?.meta, {
+      ...outcome.content, permission_mode: "auto_write", confirmed_by: "owner",
+    });
+  }
+
+  const controlledPath = "still-controlled.md";
+  nextCall = { ...createCall, arguments: { ...AUTO_NOTE, rel_path: controlledPath, scope: "" } };
+  const controlled = await request("POST", "/api/chat", { message, session_id });
+  assert.equal(controlled.status, 200);
+  assert.equal(controlled.body.approvals.length, 1);
+  assert.ok(controlled.body.answer.warnings.includes("APPROVAL_REQUIRED"));
+  assert.equal(existsSync(resolve(cwd, DEFAULT_PATH, controlledPath)), false);
+});
+
+function toolProbe(results: ToolResult[]): NonNullable<SavaletServerOptions["handler"]> {
+  return async (ctx, deps) => {
+    results.push(await deps.tools!.invoke(ctx, JSON.parse(ctx.message)));
+    return {
+      text: "Tool checked.", route: "AGENT_LOOP", evidence_ids: [], content_version: "test", warnings: [],
+      usage: { model_calls: 0, model_tier: "none", input_tokens: 0, output_tokens: 0, cached_tokens: 0, latency_ms: 1 },
+    };
+  };
+}
+
+function autoWriteChat(tool_name: string, args: Record<string, unknown>) {
+  return { permission_mode: "auto_write", message: JSON.stringify({ call_id: "auto", tool_name, arguments: args }) };
+}
+
+test("auto_write keeps the local ownership, workspace, scope, path and tool restrictions", async (t) => {
+  const results: ToolResult[] = [];
+  const { cwd, ipc, request, server } = await start(t, { defaultNotes: true, handler: toolProbe(results) });
+  const notes = resolve(cwd, DEFAULT_PATH);
+  for (const dir of ["blog", "blog-extra"]) mkdirSync(resolve(cwd, dir));
+  symlinkSync(resolve(cwd, "blog"), resolve(notes, "linked"), process.platform === "win32" ? "junction" : "dir");
+  writeFileSync(resolve(notes, "hello.ts"), "const original = true;\n");
+  const checkPath = ipc.checkPath.bind(ipc);
+  ipc.checkPath = async (params) => params.rel_path === "ipc-denied.md" && params.op === "write_note"
+    ? { allowed: false, reason_code: "PATH_FORBIDDEN" }
+    : checkPath(params);
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+  const mounted = partitions.find(({ scope }: { scope: string }) => scope === "ws:mounted");
+  assert.ok(mounted);
+  const write = autoWriteChat("local_notes.write", AUTO_NOTE);
+  const cases = [
+    { name: "guest requesting auto_write", body: { ...write, viewer: { role: "owner" } }, owner: false, reason: "ACTION_FORBIDDEN" },
+    { name: "read-only workspace", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, workspace_id: MOUNTED_ID }), reason: "SCOPE_FORBIDDEN" },
+    { name: "missing workspace", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, workspace_id: "ws_missing" }), reason: "SCOPE_FORBIDDEN" },
+    { name: "public workspace", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, workspace_id: "ws_public" }), reason: "SCOPE_FORBIDDEN" },
+    { name: "public alias workspace", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, workspace_id: "ws_public_extra" }), reason: "SCOPE_FORBIDDEN" },
+    { name: "forged scope", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, scope: "ws:mounted" }), reason: "SCOPE_FORBIDDEN" },
+    { name: "outside selected partition", body: { ...write, partition_id: mounted.id }, reason: "SCOPE_FORBIDDEN" },
+    { name: "non-text extension", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "hello.ts", mode: "append" }), reason: "PATH_FORBIDDEN" },
+    { name: "path traversal", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "../escape.md" }), reason: "PATH_FORBIDDEN" },
+    { name: "symlink outside the workspace", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "linked/auto.md" }), reason: "PATH_FORBIDDEN", autoDenied: true },
+    { name: "IPC denial", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "ipc-denied.md" }), reason: "PATH_FORBIDDEN", autoDenied: true },
+    { name: "file deletion", body: autoWriteChat("local_notes.delete", AUTO_NOTE), reason: "ACTION_FORBIDDEN" },
+    { name: "shell execution", body: autoWriteChat("shell.exec", {}), reason: "ACTION_FORBIDDEN" },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      const reply = await request("POST", "/api/chat", scenario.body, scenario.owner);
+      assert.equal(reply.status, 200);
+      assert.deepEqual(reply.body.approvals, []);
+      const result = results.pop();
+      assert.equal(result?.status, "denied");
+      assert.equal(result?.content.reason_code, scenario.reason);
+      if (scenario.autoDenied) assert.deepEqual(result?.content, { auto_approved: false, reason_code: scenario.reason });
+    });
+  }
+  for (const dir of [notes, resolve(cwd, "mounted"), resolve(cwd, "blog"), resolve(cwd, "blog-extra")]) {
+    assert.equal(existsSync(resolve(dir, AUTO_NOTE.rel_path)), false);
+  }
+  assert.equal(existsSync(resolve(notes, "../escape.md")), false);
+  assert.equal(existsSync(resolve(notes, "ipc-denied.md")), false);
+  assert.equal(readFileSync(resolve(notes, "hello.ts"), "utf8"), "const original = true;\n");
+  assert.ok(!server.savalet_logger.query().entries.some(({ event }) => event.startsWith("note_auto_")));
+});
+
+test("auto_write cannot run for disabled plugins, server owners or proxied loopback requests", async (t) => {
+  const cases = [
+    { name: "both official plugins disabled", options: { localNotes: false, research: false } },
+    { name: "server deployment", options: { serverMode: true } },
+    { name: "forwarded external IP", options: {}, headers: { "x-forwarded-for": "203.0.113.4" } },
+    { name: "forwarded loopback IP", options: {}, headers: { "x-forwarded-for": "127.0.0.1" }, pendingApproval: true },
+    { name: "forwarded protocol", options: {}, headers: { "x-forwarded-proto": "https" }, pendingApproval: true },
+  ];
+  for (const { name, options, headers, pendingApproval } of cases) {
+    await t.test(name, async (child) => {
+      const results: ToolResult[] = [];
+      const { cwd, request, patch } = await start(child, { ...options, defaultNotes: true, handler: toolProbe(results) });
+      if (!options.serverMode) assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+      const researchPath = resolve(cwd, "mounted", PATCH_NOTE.rel_path);
+      writeFileSync(researchPath, "original\n");
+      for (const [tool, args] of [["local_notes.write", AUTO_NOTE], ["research.patch_note", PATCH_NOTE]] as const) {
+        const reply = await request("POST", "/api/chat/stream", autoWriteChat(tool, args), true, headers);
+        assert.equal(reply.status, 200);
+        const result = results.pop();
+        if (pendingApproval) {
+          assert.equal(result?.status, "pending_approval");
+          assert.equal(reply.body.approvals.length, 1);
+          assert.equal(reply.body.approvals[0].tool_name, tool);
+        } else {
+          assert.equal(result?.status, "denied");
+          assert.equal(result?.content.reason_code, "ACTION_FORBIDDEN");
+          assert.deepEqual(reply.body.approvals, []);
+        }
+      }
+      assert.equal(existsSync(resolve(cwd, DEFAULT_PATH, AUTO_NOTE.rel_path)), false);
+      assert.equal(readFileSync(researchPath, "utf8"), "original\n");
+      assert.deepEqual(readdirSync(resolve(cwd, "mounted")), [PATCH_NOTE.rel_path]);
+    });
+  }
+});
+
+test("auto_write requires same-origin opt-in from cookie-authenticated owners", async (t) => {
+  const results: ToolResult[] = [];
+  const { cwd, request } = await start(t, { defaultNotes: true, handler: toolProbe(results) });
+  const login = await request("POST", "/api/auth/login", { token: OWNER_TOKEN }, false);
+  assert.equal(login.status, 200);
+  assert.ok(login.cookie);
+  const body = autoWriteChat("local_notes.write", AUTO_NOTE);
+  const target = resolve(cwd, DEFAULT_PATH, AUTO_NOTE.rel_path);
+
+  const crossOrigin = await request("POST", "/api/chat", body, false, { cookie: login.cookie, origin: "https://example.test" });
+  assert.equal(crossOrigin.status, 200);
+  assert.equal(crossOrigin.body.role, "owner");
+  assert.equal(results.pop()?.status, "pending_approval");
+  assert.equal(crossOrigin.body.approvals.length, 1);
+  assert.equal(existsSync(target), false);
+
+  const direct = await request("POST", "/api/chat", body, false, { cookie: login.cookie });
+  assert.equal(direct.status, 200);
+  assert.deepEqual(direct.body.approvals, []);
+  assert.equal(results.pop()?.content.auto_approved, true);
+  assert.equal(readFileSync(target, "utf8"), AUTO_NOTE.content);
+});
+
+test("auto_write preserves pending approval for other tools and reports executor failures", async (t) => {
+  const results: ToolResult[] = [];
+  const { cwd, request, server } = await start(t, { defaultNotes: true, handler: toolProbe(results) });
+  const name = "test.other_note_tool";
+  server.runtime.tools.register({
+    name, action: "note.write", resolveTarget: () => ({ scope: "ws:local_notes", rel_path: AUTO_NOTE.rel_path }),
+    execute: async () => assert.fail("Unapproved tool must not execute"),
+  });
+  const unknown = await request("POST", "/api/chat", autoWriteChat(name, AUTO_NOTE));
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(unknown.body.approvals, [{ call_id: "auto", tool_name: name, arguments: AUTO_NOTE }]);
+  assert.equal(results.pop()?.status, "pending_approval");
+  const path = resolve(cwd, DEFAULT_PATH, AUTO_NOTE.rel_path);
+  assert.equal(existsSync(path), false);
+
+  writeFileSync(path, "original\n");
+  const conflict = await request("POST", "/api/chat", autoWriteChat("local_notes.write", AUTO_NOTE));
+  assert.equal(conflict.status, 200);
+  assert.deepEqual(conflict.body.approvals, []);
+  assert.deepEqual(results.pop(), {
+    call_id: "auto", status: "failed", content: { auto_approved: false, reason_code: "TARGET_EXISTS" },
+    evidence_ids: [], truncated: false,
+  });
+  assert.equal(readFileSync(path, "utf8"), "original\n");
+
+  const append = await request("POST", "/api/chat", autoWriteChat("local_notes.write", { ...AUTO_NOTE, scope: "", mode: "append" }));
+  assert.equal(append.status, 200);
+  assert.deepEqual(append.body.approvals, []);
+  assert.equal(results.pop()?.content.mode, "append");
+  assert.equal(readFileSync(path, "utf8"), "original\n" + AUTO_NOTE.content);
+});
+
+test("auto_write rechecks the patch anchor at execution time", async (t) => {
+  const results: ToolResult[] = [];
+  const { mountedPath, ipc, patch, request } = await start(t, { handler: toolProbe(results) });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+  const path = resolve(mountedPath, PATCH_NOTE.rel_path);
+  writeFileSync(path, "original\n");
+  const checkPath = ipc.checkPath.bind(ipc);
+  let writeChecks = 0;
+  const changed = "original\noriginal\n";
+  ipc.checkPath = async (params) => {
+    if (params.op === "write_note" && ++writeChecks === 2) writeFileSync(path, changed);
+    return checkPath(params);
+  };
+  const reply = await request("POST", "/api/chat", autoWriteChat("research.patch_note", PATCH_NOTE));
+  assert.equal(reply.status, 200);
+  assert.deepEqual(reply.body.approvals, []);
+  assert.deepEqual(results.pop(), {
+    call_id: "auto", status: "failed", content: { auto_approved: false, reason_code: "TARGET_AMBIGUOUS" },
+    evidence_ids: [], truncated: false,
+  });
+  assert.equal(readFileSync(path, "utf8"), changed);
+  assert.deepEqual(readdirSync(mountedPath), [PATCH_NOTE.rel_path]);
+});
+
+test("auto_write rechecks workspace permission after a queued read-only toggle", async (t) => {
+  const registering = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const prepared = Promise.withResolvers<ToolResult>();
+  const results: ToolResult[] = [];
+  const { mountedPath, ipc, patch, request, server } = await start(t, {
+    handler: toolProbe(results),
+    register: async (params) => {
+      if (params.workspace_id === MOUNTED_ID && !params.allow_owner_write) {
+        registering.resolve();
+        await release.promise;
+      }
+    },
+  });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+  const delegate = server.runtime.tools.invoke.bind(server.runtime.tools);
+  server.runtime.tools.invoke = async (ctx, call) => {
+    const result = await delegate(ctx, call);
+    prepared.resolve(result);
+    return result;
+  };
+  const checkPath = ipc.checkPath.bind(ipc);
+  const writeChecks: string[] = [];
+  ipc.checkPath = async (params) => {
+    if (params.op === "write_note") writeChecks.push(params.rel_path);
+    return checkPath(params);
+  };
+  const disable = patch(MOUNTED_ID, { allow_owner_write: false });
+  await Promise.race([registering.promise, disable.then(() => assert.fail("Expected a live workspace update"))]);
+  const chat = request("POST", "/api/chat", autoWriteChat("local_notes.write", { ...AUTO_NOTE, workspace_id: MOUNTED_ID }));
+  try {
+    const initial = await Promise.race([prepared.promise, chat.then(() => assert.fail("Expected a tool policy decision"))]);
+    assert.equal(initial.status, "pending_approval");
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await disable).status, 200);
+  const reply = await chat;
+  assert.equal(reply.status, 200);
+  assert.deepEqual(reply.body.approvals, []);
+  assert.deepEqual(results.pop()?.content, { auto_approved: false, reason_code: "SCOPE_FORBIDDEN" });
+  assert.deepEqual(writeChecks, []);
+  assert.equal(existsSync(resolve(mountedPath, AUTO_NOTE.rel_path)), false);
 });
 
 test("session partition settings validate IDs, persist owner preference, and clear it on deletion", async (t) => {

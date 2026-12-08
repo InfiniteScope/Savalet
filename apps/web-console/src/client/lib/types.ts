@@ -538,7 +538,7 @@ export interface SessionCompactPayload {
 }
 
 export type ChatModelOverride = string;
-export type ChatPermissionMode = "controlled_write" | "read_only";
+export type ChatPermissionMode = "controlled_write" | "auto_write" | "read_only";
 
 export type LlmProtocol = "openai" | "anthropic" | "gemini";
 export type EmbeddingProtocol = "openai" | "gemini" | "local_hash";

@@ -371,7 +371,39 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
   }
 }
 
-export type ChatPermissionMode = "controlled_write" | "read_only";
+/** Applies request-scoped auto-approval only after the shared runtime requests approval. */
+export class AutoWriteToolRuntime extends ToolRuntime {
+  private readonly delegate: ToolRuntime;
+  private readonly approveNote: (ctx: RequestContext, call: ToolCall) => Promise<ToolResult>;
+
+  constructor(
+    delegate: ToolRuntime,
+    approveNote: (ctx: RequestContext, call: ToolCall) => Promise<ToolResult>,
+  ) {
+    super();
+    this.delegate = delegate;
+    this.approveNote = approveNote;
+  }
+
+  override has(toolName: string): boolean {
+    return this.delegate.has(toolName);
+  }
+
+  override listTools(): ToolDescriptor[] {
+    return this.delegate.listTools();
+  }
+
+  override async invoke(ctx: RequestContext, call: ToolCall): Promise<ToolResult> {
+    const result = await this.delegate.invoke(ctx, call);
+    if (result.status === "pending_approval" &&
+        (call.tool_name === LOCAL_NOTES_TOOL_NAME || call.tool_name === RESEARCH_PATCH_TOOL)) {
+      return this.approveNote(ctx, call);
+    }
+    return result;
+  }
+}
+
+export type ChatPermissionMode = "controlled_write" | "auto_write" | "read_only";
 export type ChatModelOverride = "auto" | "fast" | "main";
 
 function isWriteToolDescriptor(tool: ToolDescriptor | undefined, toolName: string): boolean {
