@@ -299,6 +299,42 @@ export async function updateWorkspaceWritePolicy(
   };
 }
 
+export interface QuickAttachWorkspaceInput {
+  path: string;
+  name?: string;
+  allow_owner_write?: boolean;
+  create_if_missing?: boolean;
+}
+
+export interface QuickAttachWorkspaceResult {
+  already_existed: boolean;
+  workspace: WorkspaceInfo | null;
+  partition: KnowledgePartitionInfo | null;
+  workspaces: WorkspaceInfo[];
+  persisted: boolean;
+}
+
+/** 一步快速挂载任意安全本机文件夹并绑定为对话工作区（仅本地主人模式）。 */
+export async function quickAttachWorkspace(
+  input: QuickAttachWorkspaceInput,
+): Promise<QuickAttachWorkspaceResult> {
+  const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces/quick-attach", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  const rawList = Array.isArray(payload.workspaces) ? payload.workspaces : [];
+  const rawPartition = asRecord(payload.partition);
+  return {
+    already_existed: payload.already_existed === true,
+    workspace: normalizeWorkspace(payload.workspace),
+    partition: rawPartition ? (rawPartition as unknown as KnowledgePartitionInfo) : null,
+    workspaces: rawList
+      .map(normalizeWorkspace)
+      .filter((item): item is WorkspaceInfo => item !== null),
+    persisted: payload.persisted === true,
+  };
+}
+
 function normalizeDefaultNotesWorkspace(payload: Record<string, unknown>): DefaultNotesWorkspaceInfo {
   return {
     workspace_id: textOf(payload.workspace_id) || "ws_local_notes",

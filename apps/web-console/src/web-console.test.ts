@@ -1454,3 +1454,25 @@ test("brand logos ship CSP-safe light/dark adaptive favicons and SavaletMark wor
   const theme = clientSource("lib/theme.ts");
   assert.match(theme, /syncFaviconTheme/);
 });
+
+test("composer dock equalizes height, supports arbitrary local quick-attach, and anchors resize seams flush", () => {
+  const api = clientSource("lib/api.ts");
+  assert.match(api, /export async function quickAttachWorkspace/);
+  assert.match(api, /\/api\/admin\/workspaces\/quick-attach/);
+
+  const composer = clientSource("components/ComposerBar.tsx");
+  assert.match(composer, /rows=\{1\}/);
+  assert.match(composer, /选择本机文件夹…/);
+  assert.match(composer, /输入路径/);
+  assert.match(composer, /onAttachWorkspacePath/);
+
+  const app = clientSource("App.tsx");
+  assert.match(app, /handleQuickAttachLocalPath/);
+  assert.match(app, /handlePickLocalWorkspaceForChat/);
+
+  const styles = clientSource("styles.css");
+  assert.match(styles, /@container \(min-width: 880px\)[\s\S]*?align-items:\s*stretch/);
+  assert.match(styles, /\.v2-resize-sash::before[\s\S]*?pointer-events:\s*none/);
+  assert.match(styles, /\.v2-resize-sash-left::after\s*\{\s*right:\s*-1px/);
+  assert.match(styles, /\.v2-resize-sash-right::after\s*\{\s*left:\s*-1px/);
+});

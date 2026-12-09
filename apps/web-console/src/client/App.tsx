@@ -44,6 +44,7 @@ import {
   logoutSession,
   patchLlmModel,
   pickWorkspaceFolder,
+  quickAttachWorkspace,
   removePartitionRoot,
   reportClientLog,
   restoreProfileEntry,
@@ -423,6 +424,8 @@ export function App() {
   const [compacting, setCompacting] = useState(false);
   const sessionsBootstrappedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   const workbenchRef = useRef<HTMLDivElement | null>(null);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
@@ -463,6 +466,7 @@ export function App() {
   const [knowledgePartitions, setKnowledgePartitions] = useState<KnowledgePartitionInfo[]>([]);
   const [knowledgeLoading, setKnowledgeLoading] = useState(false);
   const [canManageLocal, setCanManageLocal] = useState(false);
+  const [attachingWorkspace, setAttachingWorkspace] = useState(false);
   const [activePartitionId, setActivePartitionId] = useState("");
   const [catalogRefreshToken, setCatalogRefreshToken] = useState(0);
   const [profileEntries, setProfileEntries] = useState<ProfileEntry[]>([]);
@@ -928,16 +932,21 @@ export function App() {
   }, [defaultPartitionId, harnessSettings, knowledgePartitions, showToast]);
 
   const handleSelectConversationPartition = useCallback(
-    async (nextPartitionId: string, options?: { rememberDefault?: boolean }) => {
+    async (
+      nextPartitionId: string,
+      options?: { rememberDefault?: boolean; partitionNameOverride?: string; silent?: boolean },
+    ): Promise<boolean> => {
       const normalized = nextPartitionId.trim();
       setActivePartitionId(normalized);
       const partitionName =
-        normalized.length > 0
+        options?.partitionNameOverride?.trim() ||
+        (normalized.length > 0
           ? (knowledgePartitions.find((item) => item.id === normalized)?.name ?? normalized)
-          : "全部知识库";
+          : "全部知识库");
 
       const isPersistedSession = savedSessions.some((item) => item.session_id === sessionId);
       let sessionSaved = true;
+      let defaultSaved = true;
       if (ownerView && isPersistedSession) {
         try {
           await updatePersistedSession(sessionId, { partition_id: normalized || null });
@@ -957,7 +966,7 @@ export function App() {
         try {
           const res = await updateSessionSettings({ default_partition_id: normalized || null });
           setDefaultPartitionId(res.settings.default_partition_id ?? null);
-          if (sessionSaved) {
+          if (sessionSaved && !options?.silent) {
             showToast(
               normalized
                 ? `本对话已切换至「${partitionName}」（新对话将默认沿用）`
@@ -965,15 +974,91 @@ export function App() {
             );
           }
         } catch (error) {
+          defaultSaved = false;
           if (sessionSaved) {
             showToast(describeError(error, "保存默认工作区偏好失败"), "error");
           }
         }
-      } else if (sessionSaved) {
+      } else if (sessionSaved && !options?.silent) {
         showToast(normalized ? `本对话已限定工作区「${partitionName}」` : "本对话已切换至「全部知识库」");
       }
+      return sessionSaved && defaultSaved;
     },
     [knowledgePartitions, ownerView, savedSessions, sessionId, showToast],
+  );
+
+  const handleQuickAttachLocalPath = useCallback(
+    async (rawPath: string, createIfMissing: boolean, allowOwnerWrite: boolean): Promise<boolean> => {
+      if (!canManageLocal) return false;
+      const trimmed = rawPath.trim();
+      if (!trimmed) return false;
+      const originSessionId = sessionIdRef.current;
+      setAttachingWorkspace(true);
+      try {
+        const result = await quickAttachWorkspace({
+          path: trimmed,
+          allow_owner_write: allowOwnerWrite,
+          create_if_missing: createIfMissing,
+        });
+        await loadKnowledgeOrg();
+        setCatalogRefreshToken((token) => token + 1);
+        const partition = result.partition;
+        const displayName = partition?.name || result.workspace?.name || trimmed;
+        const switchedAway = sessionIdRef.current !== originSessionId;
+        let boundOk = true;
+        if (partition?.id && !switchedAway) {
+          boundOk = await handleSelectConversationPartition(partition.id, {
+            rememberDefault: true,
+            partitionNameOverride: displayName,
+            silent: true,
+          });
+        }
+        if (!boundOk) {
+          return true;
+        }
+        if (!result.persisted) {
+          showToast(
+            `工作区「${displayName}」已在本次会话挂载，但写入本地配置文件失败（重启后可能需重新挂载）`,
+            "error",
+          );
+        } else if (switchedAway) {
+          showToast(`已挂载本机目录「${displayName}」（可在工作区列表中随时切换）`);
+        } else if (result.already_existed) {
+          showToast(`已切换至已有工作区「${displayName}」（新对话将默认沿用）`);
+        } else if (result.workspace?.allow_owner_write) {
+          showToast(`已绑定本机目录「${displayName}」为当前对话工作区（已授权受控写入）`);
+        } else {
+          showToast(`已绑定本机目录「${displayName}」为当前对话工作区（默认只读，可在右侧知识库开启可修订）`);
+        }
+        return true;
+      } catch (error) {
+        throw new Error(describeError(error, "挂载本机目录失败，请确认路径安全有效"));
+      } finally {
+        setAttachingWorkspace(false);
+      }
+    },
+    [canManageLocal, handleSelectConversationPartition, loadKnowledgeOrg, showToast],
+  );
+
+  const handlePickLocalWorkspaceForChat = useCallback(
+    async (allowOwnerWrite: boolean): Promise<boolean> => {
+      if (!canManageLocal) return false;
+      setAttachingWorkspace(true);
+      try {
+        const picked = await pickWorkspaceFolder();
+        if (picked.cancelled) return false;
+        if (picked.unavailable || !picked.path) {
+          showToast(picked.message || "当前环境无法弹出系统目录框，可点击「输入路径」直接填写", "info");
+          return false;
+        }
+        return await handleQuickAttachLocalPath(picked.path, false, allowOwnerWrite);
+      } catch (error) {
+        throw new Error(describeError(error, "打开本机文件夹选择器失败，可点击「输入路径」填写"));
+      } finally {
+        setAttachingWorkspace(false);
+      }
+    },
+    [canManageLocal, handleQuickAttachLocalPath, showToast],
   );
 
   // 全局高频快捷键：Ctrl+N 新建对话 / Ctrl+K 搜索对话 / Ctrl+, 打开设置 / Ctrl+Shift+G 证据辅助线
@@ -3212,6 +3297,12 @@ export function App() {
                   activePartitionId={activePartitionId}
                   defaultPartitionId={defaultPartitionId}
                   onSelectPartition={(pid) => void handleSelectConversationPartition(pid, { rememberDefault: true })}
+                  canPickLocalWorkspace={canManageLocal}
+                  attachingWorkspace={attachingWorkspace}
+                  onPickLocalWorkspace={handlePickLocalWorkspaceForChat}
+                  onAttachWorkspacePath={(path, allowWrite) =>
+                    handleQuickAttachLocalPath(path, true, allowWrite)
+                  }
                   strictGrounding={strictGrounding}
                   onStrictGroundingChange={setStrictGrounding}
                   attachments={attachments}

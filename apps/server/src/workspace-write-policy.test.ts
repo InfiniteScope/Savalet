@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, parse, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
   createMockSavaletdClient, type SecurityCheckPathParams, type ToolCall, type ToolResult, type WorkspaceRegisterParams,
@@ -13,6 +14,7 @@ import { createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletS
 
 const OWNER_TOKEN = "workspace-policy-test-owner-token";
 const WORKSPACES = "/api/admin/workspaces";
+const QUICK_ATTACH = WORKSPACES + "/quick-attach";
 const DEFAULT_NOTES = `${WORKSPACES}/default-notes`;
 const CONFIRM = "/api/admin/notes/confirm";
 const DEFAULT_ID = "ws_local_notes";
@@ -82,6 +84,7 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
   };
   const server = await createSavaletServer({
     config, ipc, cwd, config_path: localYaml, env: { SAVALET_OWNER_TOKEN: OWNER_TOKEN },
+    knowledge_org_path: join(cwd, "data", "knowledge-org.json"),
     ...(options.persistSessions ? { sessions_dir: join(cwd, "sessions") } : {}),
     ...(options.handler ? { handler: options.handler } : {}),
     ...(options.llm ? { llm: options.llm } : {}),
@@ -685,6 +688,261 @@ function toolProbe(results: ToolResult[]): NonNullable<SavaletServerOptions["han
 function autoWriteChat(tool_name: string, args: Record<string, unknown>) {
   return { permission_mode: "auto_write", message: JSON.stringify({ call_id: "auto", tool_name, arguments: args }) };
 }
+
+test("quick-attach registers a writable partition for immediate controlled and auto note writes", async (t) => {
+  const results: ToolResult[] = [];
+  const { cwd, config, request, live, persisted, root, server } = await start(t, {
+    handler: toolProbe(results), persistSessions: true,
+  });
+  const path = join(cwd, "project");
+  mkdirSync(path);
+  const largeFile = join(path, "large.md");
+  writeFileSync(largeFile, "");
+  truncateSync(largeFile, 3 * 1024 * 1024);
+
+  const reply = await request("POST", QUICK_ATTACH, {
+    path, name: " Project ", allow_owner_write: true, embedding_policy: "embed_all",
+  });
+  assert.equal(reply.status, 200);
+  const { already_existed, workspace, partition, scan, workspaces, persisted: saved } = reply.body;
+  assert.equal(already_existed, false);
+  assert.equal(saved, true);
+  assert.match(workspace.id, /^ws_project_[a-f0-9]{4}$/);
+  assert.deepEqual(workspace, {
+    id: workspace.id, name: "Project", path, visibility: "ws:project",
+    allow_owner_write: true, default_depth: "deep-index", is_default_notes: false,
+  });
+  assert.deepEqual(live.get(workspace.id), {
+    workspace_id: workspace.id, root_path: path, visibility: workspace.visibility,
+    allow_owner_write: true, default_depth: "deep-index",
+  });
+  assert.deepEqual(scan, { workspace_id: workspace.id, scanned_files: 0, changes_count: 0 });
+  assert.equal(partition.scope, workspace.visibility);
+  assert.equal(partition.roots.length, 1);
+  assert.equal((await root(workspace.id)).workspace_id, workspace.id);
+  assert.equal(partition.roots[0].workspace_id, workspace.id);
+  assert.equal(partition.roots[0].path, path);
+  assert.ok(partition.roots[0].allow_owner_write);
+  assert.ok(config.mcp.allowed_scopes.includes(workspace.visibility));
+  assert.ok(config.mcp.allowed_scopes.includes("ws:" + workspace.id));
+  assert.ok(workspaces.some(({ id }: { id: string }) => id === workspace.id));
+  assert.deepEqual(persisted().find(({ id }) => id === workspace.id), {
+    id: workspace.id, name: "Project", path, visibility: workspace.visibility,
+    allow_owner_write: true, default_depth: "deep-index",
+  });
+  assert.ok(server.runtime.audit.snapshot().some(({ action, target, allowed }) =>
+    String(action) === "workspace.quick_attach" && target.scope === workspace.visibility && allowed));
+
+  const session_id = "quick_attach_session";
+  assert.equal((await request("POST", "/api/admin/sessions", { session_id })).status, 201);
+  const selected = await request("PATCH", "/api/admin/sessions/" + session_id, { partition_id: partition.id });
+  assert.equal(selected.status, 200);
+  assert.equal(selected.body.session.partition_id, partition.id);
+
+  const note = { ...AUTO_NOTE, workspace_id: workspace.id, scope: workspace.visibility };
+  const controlledNote = { ...note, rel_path: "controlled.md" };
+  const controlled = await request("POST", "/api/chat", {
+    ...autoWriteChat("local_notes.write", controlledNote), session_id, permission_mode: "controlled_write",
+  });
+  assert.equal(controlled.status, 200);
+  assert.equal(results.pop()?.status, "pending_approval");
+  assert.equal(controlled.body.approvals.length, 1);
+  assert.equal(existsSync(join(path, controlledNote.rel_path)), false);
+  assert.equal((await request("POST", CONFIRM, controlled.body.approvals[0].arguments)).status, 200);
+  assert.equal(readFileSync(join(path, controlledNote.rel_path), "utf8"), note.content);
+
+  const auto = await request("POST", "/api/chat", { ...autoWriteChat("local_notes.write", note), session_id });
+  assert.equal(auto.status, 200);
+  assert.deepEqual(auto.body.approvals, []);
+  assert.equal(results.pop()?.content.auto_approved, true);
+  assert.equal(readFileSync(join(path, note.rel_path), "utf8"), note.content);
+});
+
+test("quick-attach creates a requested private subfolder read-only by default (D029)", async (t) => {
+  const { mountedPath, request, config } = await start(t);
+  config.workspaces.find(({ id }) => id === MOUNTED_ID)!.default_depth = "metadata";
+  const path = join(mountedPath, "new", "demo");
+  const result = await request("POST", QUICK_ATTACH, { path, name: "Mounted", create_if_missing: true });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.already_existed, false);
+  assert.equal(result.body.persisted, true);
+  assert.deepEqual(readdirSync(path), []);
+  const { workspace, partition } = result.body;
+  assert.notEqual(workspace.id, MOUNTED_ID);
+  assert.match(workspace.visibility, /^ws:mounted-[a-f0-9]{4}$/);
+  assert.equal(partition.scope, workspace.visibility);
+  assert.equal(partition.roots.length, 1);
+  assert.equal(partition.roots[0].workspace_id, workspace.id);
+  assert.equal(partition.roots[0].allow_owner_write, false);
+  assert.equal(config.workspaces.find(({ id }) => id === MOUNTED_ID)?.allow_owner_write, false);
+  assert.equal((await request("POST", CONFIRM, { ...AUTO_NOTE, workspace_id: workspace.id })).status, 403);
+});
+
+test("quick-attach can mount an existing child of a read-only private workspace as explicitly writable", async (t) => {
+  const { mountedPath, request } = await start(t);
+  const path = join(mountedPath, "focused");
+  mkdirSync(path);
+  const parent = await request("POST", QUICK_ATTACH, { path: mountedPath });
+  const login = await request("POST", "/api/auth/login", { token: OWNER_TOKEN }, false);
+  assert.ok(login.cookie);
+  const child = await request("POST", QUICK_ATTACH, { path, allow_owner_write: true }, false, { cookie: login.cookie });
+  assert.equal(child.status, 200);
+  assert.equal(child.body.already_existed, false);
+  assert.equal(child.body.workspace.name, "focused");
+  assert.equal(child.body.workspace.allow_owner_write, true);
+  assert.notEqual(child.body.partition.id, parent.body.partition.id);
+  assert.equal(parent.body.workspace.allow_owner_write, false);
+});
+
+test("quick-attach reuses exact private and public roots without upgrading writes", async (t) => {
+  const { cwd, mountedPath, request, localYaml, changes, config } = await start(t);
+  mkdirSync(join(cwd, "blog"));
+  const scopes = [...config.mcp.allowed_scopes];
+  for (const [path, id] of [[mountedPath, MOUNTED_ID], [join(cwd, "blog"), "ws_public"]]) {
+    const reply = await request("POST", QUICK_ATTACH, { path, name: "Change name", allow_owner_write: true });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.already_existed, true);
+    assert.equal(reply.body.workspace.id, id);
+    assert.equal(reply.body.workspace.allow_owner_write, false);
+    assert.equal(reply.body.partition.roots[0].workspace_id, id);
+    assert.equal(reply.body.partition.roots[0].allow_owner_write, false);
+    assert.equal(reply.body.persisted, true);
+    assert.equal(reply.body.workspaces.length, 3);
+  }
+  assert.deepEqual(changes, []);
+  assert.deepEqual(config.mcp.allowed_scopes, scopes);
+  assert.equal(existsSync(localYaml), false);
+});
+
+test("quick-attach serializes concurrent requests for the same directory", async (t) => {
+  const { cwd, request, changes, persisted } = await start(t);
+  const path = join(cwd, "concurrent");
+  const replies = await Promise.all(Array.from({ length: 4 }, () =>
+    request("POST", QUICK_ATTACH, { path, create_if_missing: true })));
+  assert.ok(replies.every(({ status }) => status === 200));
+  assert.equal(replies.filter(({ body }) => body.already_existed === false).length, 1);
+  assert.equal(new Set(replies.map(({ body }) => body.workspace.id)).size, 1);
+  assert.equal(new Set(replies.map(({ body }) => body.partition.id)).size, 1);
+  assert.equal(changes.length, 1);
+  assert.equal(persisted().length, 4);
+});
+
+test("quick-attach requires a direct local owner using POST", async (t) => {
+  const { cwd, request, changes } = await start(t);
+  const path = join(cwd, "untouched");
+  const body = { path, create_if_missing: true };
+  assert.equal((await request("POST", QUICK_ATTACH, body, false)).status, 403);
+  for (const headers of [
+    { "x-forwarded-for": "203.0.113.4" },
+    { "x-forwarded-for": "127.0.0.1" },
+    { "x-real-ip": "127.0.0.1" },
+    { "x-forwarded-proto": "https" },
+    { forwarded: "for=127.0.0.1" },
+  ] as Record<string, string>[]) {
+    assert.equal((await request("POST", QUICK_ATTACH, body, true, headers)).status, 403);
+  }
+  for (const method of ["GET", "PATCH", "PUT", "DELETE"]) {
+    const reply = await request(method, QUICK_ATTACH);
+    assert.equal(reply.status, 405);
+    assert.equal(reply.allow, "POST");
+  }
+  const login = await request("POST", "/api/auth/login", { token: OWNER_TOKEN }, false);
+  assert.ok(login.cookie);
+  assert.equal((await request("POST", QUICK_ATTACH, body, false, {
+    cookie: login.cookie, origin: "https://example.test",
+  })).status, 403);
+  assert.deepEqual(changes, []);
+  assert.equal(existsSync(path), false);
+});
+
+test("quick-attach is unavailable to server-mode owners", async (t) => {
+  const { cwd, request, changes } = await start(t, { serverMode: true });
+  const path = join(cwd, "untouched");
+  const denied = await request("POST", QUICK_ATTACH, { path, create_if_missing: true });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error, "ACTION_FORBIDDEN");
+  assert.deepEqual(changes, []);
+  assert.equal(existsSync(path), false);
+});
+
+test("quick-attach rejects sensitive, public, invalid and symlinked paths before mounting", async (t) => {
+  const { cwd, mountedPath, request, changes, localYaml } = await start(t);
+  const blog = join(cwd, "blog");
+  const aliasTarget = join(cwd, "public-content");
+  const linked = join(mountedPath, "link");
+  const file = join(cwd, "file.md");
+  const missing = join(cwd, "missing");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  mkdirSync(join(blog, "existing"), { recursive: true });
+  mkdirSync(join(aliasTarget, "nested"), { recursive: true });
+  symlinkSync(blog, linked, linkType);
+  symlinkSync(aliasTarget, join(cwd, "blog-extra"), linkType);
+  writeFileSync(file, "unchanged");
+
+  const root = parse(cwd).root;
+  const systemPath = process.platform === "win32" ? join(root, "Windows", "System32") : "/etc";
+  const cases: ReadonlyArray<readonly [string, unknown, number, boolean?]> = [
+    ["empty", "", 400], ["whitespace", " ", 400], ["non-string", 42, 400], ["NUL", "bad\0path", 400],
+    ["home root", homedir(), 403], ["drive or filesystem root", root, 403], ["system directory", systemPath, 403],
+    ["ancestor of home root", dirname(homedir()), 403],
+    ...(process.platform === "win32"
+      ? [["other drive root", "D:/", 403], ["network share", "//server/share/directory", 403]] as const
+      : []),
+    ...[".ssh", ".git", ".aws", ".gnupg", ".hg", ".svn", ".kube", ".docker", "node_modules"]
+      .map((name): [string, string, number, boolean] => [name, join(cwd, name, "nested"), 403, true]),
+    ["Savalet internal data", join(cwd, ".savalet", "data"), 403, true],
+    ["ancestor of public root", cwd, 403],
+    ["existing public descendant", join(blog, "existing"), 403],
+    ["new public descendant", join(blog, "missing"), 403, true],
+    ["descendant of canonical public root", join(aliasTarget, "nested"), 403],
+    ["existing file", file, 400], ["ancestor file", join(file, "nested"), 400, true],
+    ["missing with no creation", missing, 400, false],
+    ["direct symlink", linked, 403],
+    ["symlinked ancestor", join(linked, "existing"), 403],
+    ["symlinked ancestor when creating", join(linked, "new"), 403, true],
+    ["symlinked ancestor with a missing child", join(linked, "new"), 403, false],
+  ];
+  for (const [label, path, status, create_if_missing] of cases) {
+    await t.test(label, async () => {
+      const reply = await request("POST", QUICK_ATTACH, { path, create_if_missing });
+      assert.equal(reply.status, status);
+      assert.equal(reply.body.error, status === 403 ? "PATH_FORBIDDEN" : "INVALID_ARGUMENTS");
+    });
+  }
+  assert.deepEqual(changes, []);
+  assert.equal(existsSync(localYaml), false);
+  for (const path of [missing, join(blog, "missing"), join(blog, "new"), join(cwd, ".ssh"), join(cwd, ".savalet")]) {
+    assert.equal(existsSync(path), false);
+  }
+  assert.equal(readFileSync(file, "utf8"), "unchanged");
+});
+
+test("quick-attach rolls back a partial daemon registration and leaves persisted state intact", async (t) => {
+  const { cwd, config, live, changes, localYaml, request, patch } = await start(t, {
+    register(params) {
+      if (params.workspace_id !== MOUNTED_ID) throw new Error("Scan failed after setting the daemon mount");
+    },
+  });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: false })).status, 200);
+  assert.equal((await request("POST", "/api/admin/groups", { name: "Existing group" })).status, 200);
+  const orgFile = join(cwd, "data", "knowledge-org.json");
+  const files = [localYaml, orgFile];
+  const originalFiles = files.map((file) => readFileSync(file, "utf8"));
+  const originalConfig = structuredClone(config);
+  const originalLive = new Map(live);
+  changes.length = 0;
+  const path = join(cwd, "scan-fails");
+  mkdirSync(path);
+  const reply = await request("POST", QUICK_ATTACH, { path });
+  assert.equal(reply.status, 502);
+  assert.equal(reply.body.error, "WORKSPACE_REGISTER_FAILED");
+  assert.deepEqual(config, originalConfig);
+  assert.deepEqual(live, originalLive);
+  assert.equal(changes.length, 2);
+  assert.equal(typeof changes[0], "object");
+  assert.equal(changes[1], (changes[0] as WorkspaceRegisterParams).workspace_id);
+  assert.deepEqual(files.map((file) => readFileSync(file, "utf8")), originalFiles);
+});
 
 test("auto_write keeps the local ownership, workspace, scope, path and tool restrictions", async (t) => {
   const results: ToolResult[] = [];

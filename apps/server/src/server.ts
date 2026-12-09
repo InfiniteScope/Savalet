@@ -34,6 +34,7 @@ import {
   type UserProfileCategory,
   type UserProfileEntry,
   type UserProfileEntryMeta,
+  type WorkspaceRegisterResult,
 } from "@savalet/contracts";
 import {
   createKnowledgeAtlasService,
@@ -608,6 +609,7 @@ function localConfigPathFor(
 }
 
 const DEFAULT_NOTES_PATH = "./.savalet/workspaces/local-notes";
+const QUICK_ATTACH_PATH = "/api/admin/workspaces/quick-attach";
 const DEFAULT_NOTES_NAME = "本地笔记库";
 const DEFAULT_NOTES_VISIBILITY = "ws:local_notes";
 const DEFAULT_NOTES_REQUIRED_MESSAGE =
@@ -636,6 +638,11 @@ function realPathOrSelf(path: string): string {
   }
 }
 
+function hasProxyHeaders(req: IncomingMessage): boolean {
+  return Object.keys(req.headers).some((header) =>
+    header === "forwarded" || header === "x-real-ip" || header.startsWith("x-forwarded-"));
+}
+
 const SENSITIVE_NOTES_COMPONENTS = new Set([
   ".ssh", ".aws", ".gnupg", ".git", ".hg", ".svn", ".kube", ".docker", ".azure", "node_modules",
 ]);
@@ -646,14 +653,15 @@ const WINDOWS_SYSTEM_ROOTS = new Set([
   "windows", "winnt", "program files", "program files (x86)", "programdata", "system volume information", "$recycle.bin",
 ]);
 
-function isForbiddenNotesDirectory(path: string): boolean {
+function isForbiddenNotesDirectory(path: string, forbidHomeAncestors: boolean): boolean {
   const root = parsePath(path).root;
   if (path === root) return true;
   const key = workspacePathKey(path);
   for (const home of [homedir(), process.env.HOME, process.env.USERPROFILE]) {
     if (!home) continue;
     const absoluteHome = resolve(home);
-    if (key === workspacePathKey(absoluteHome) || key === workspacePathKey(realPathOrSelf(absoluteHome))) {
+    const homeKeys = [absoluteHome, realPathOrSelf(absoluteHome)].map(workspacePathKey);
+    if (homeKeys.some((homeKey) => key === homeKey || (forbidHomeAncestors && homeKey.startsWith(key + sep)))) {
       return true;
     }
   }
@@ -673,15 +681,17 @@ function isForbiddenNotesDirectory(path: string): boolean {
     (first === "private" && (parts[1] === "etc" || parts[1] === "var" && parts[2] === "db"));
 }
 
-function resolveNotesDirectory(absolute: string, allowMissing = false): WorkspaceDirectoryResult {
-  if (isForbiddenNotesDirectory(absolute)) return { ok: false, error: "PATH_FORBIDDEN" };
+function resolveNotesDirectory(
+  absolute: string,
+  { allowMissing = false, forbidHomeAncestors = false } = {},
+): WorkspaceDirectoryResult {
+  if (isForbiddenNotesDirectory(absolute, forbidHomeAncestors)) return { ok: false, error: "PATH_FORBIDDEN" };
 
   try {
     // Check the nearest existing ancestor before a caller creates any missing components.
     let ancestor = absolute;
     let info = lstatSync(ancestor, { throwIfNoEntry: false });
     while (!info) {
-      if (!allowMissing) return { ok: false, error: "INVALID_ARGUMENTS" };
       const parent = dirname(ancestor);
       if (parent === ancestor) return { ok: false, error: "INVALID_ARGUMENTS" };
       ancestor = parent;
@@ -693,6 +703,7 @@ function resolveNotesDirectory(absolute: string, allowMissing = false): Workspac
     if (workspacePathKey(canonical) !== workspacePathKey(ancestor)) {
       return { ok: false, error: "PATH_FORBIDDEN" };
     }
+    if (!allowMissing && ancestor !== absolute) return { ok: false, error: "INVALID_ARGUMENTS" };
     return { ok: true, path: absolute };
   } catch {
     return { ok: false, error: "INVALID_ARGUMENTS" };
@@ -702,18 +713,22 @@ function resolveNotesDirectory(absolute: string, allowMissing = false): Workspac
 function resolveWorkspaceDirectory(
   input: unknown,
   cwd: string,
-  mode: "existing" | "notes-output" = "existing",
+  mode: "existing" | "notes-output" | "quick-attach" = "existing",
+  allowMissing = mode === "notes-output",
 ): WorkspaceDirectoryResult {
   if (typeof input !== "string" || input.trim().length === 0 || input.includes("\0")) {
     return { ok: false, error: "INVALID_ARGUMENTS" };
   }
   const absolute = resolve(cwd, input.trim());
-  if (mode === "notes-output") {
+  if (mode !== "existing") {
     if (platform() === "win32" &&
         (/^\\\\[?.]\\/.test(absolute) || /^[a-z]:(?![\\/])/i.test(input.trim()))) {
       return { ok: false, error: "PATH_FORBIDDEN" };
     }
-    return resolveNotesDirectory(absolute, true);
+    if (mode === "quick-attach" && platform() === "win32" && absolute.startsWith("\\\\")) {
+      return { ok: false, error: "PATH_FORBIDDEN" };
+    }
+    return resolveNotesDirectory(absolute, { allowMissing, forbidHomeAncestors: mode === "quick-attach" });
   }
   const canonical = realPathOrSelf(absolute);
   let stats;
@@ -2099,10 +2114,8 @@ export async function createSavaletServer(
       }
       permissionMode = body.value.permission_mode;
       if (permissionMode === "auto_write") {
-        const hasProxyHeaders = Object.keys(req.headers).some((header) =>
-          header === "forwarded" || header === "x-real-ip" || header.startsWith("x-forwarded-"));
         const sameOriginOrBearer = auth.method === "bearer_token" || isSameOriginStateChange(req);
-        if (deployment.mode !== "local" || !isDirectLoopback(req) || hasProxyHeaders || !sameOriginOrBearer) {
+        if (deployment.mode !== "local" || !isDirectLoopback(req) || hasProxyHeaders(req) || !sameOriginOrBearer) {
           permissionMode = "controlled_write";
         }
       }
@@ -2617,9 +2630,9 @@ export async function createSavaletServer(
     next: WorkspaceConfig,
     previous: WorkspaceConfig | undefined,
     removeStaleIndex: boolean,
-  ): Promise<boolean> {
+  ): Promise<{ scan?: WorkspaceRegisterResult } | null> {
     const registerWorkspace = options.ipc.registerWorkspace?.bind(options.ipc);
-    if (!registerWorkspace) return true;
+    if (!registerWorkspace) return {};
     const register = (workspace: WorkspaceConfig) => registerWorkspace({
       workspace_id: workspace.id,
       root_path: workspaceRoot(workspace, cwd),
@@ -2635,8 +2648,7 @@ export async function createSavaletServer(
         await purge();
         purged = true;
       }
-      await register(next);
-      return true;
+      return { scan: await register(next) };
     } catch (error) {
       const detail = describeIpcError(error, "数据面更新工作区失败");
       emitLog("error", "workspace_update_failed", detail.message, {
@@ -2655,8 +2667,130 @@ export async function createSavaletServer(
           workspace_id: next.id, ipc_code: rollback.code,
         });
       }
-      return false;
+      return null;
     }
+  }
+
+  const unpersistedWorkspaceIds = new Set<string>();
+
+  async function quickAttachWorkspace(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!requireLocalMachineAdmin(req, res)) return;
+    if (hasProxyHeaders(req) ||
+        (authenticateOwner(req).method === "session_cookie" && !isSameOriginStateChange(req))) {
+      return sendFailure(res, 403, "ACTION_FORBIDDEN");
+    }
+
+    const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+    if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+    const createIfMissing = body.value.create_if_missing === true;
+    const target = resolveWorkspaceDirectory(body.value.path, cwd, "quick-attach", createIfMissing);
+    if (!target.ok) return sendFailure(res, target.error === "PATH_FORBIDDEN" ? 403 : 400, target.error);
+
+    const targetKey = workspacePathKey(target.path);
+    const mounted = config.workspaces.map((workspace) => {
+      const root = workspaceRoot(workspace, cwd);
+      return { workspace, root, realRoot: realPathOrSelf(root) };
+    });
+    const existing = mounted.find(({ realRoot }) => workspacePathKey(realRoot) === targetKey)?.workspace;
+    const needsCreation = createIfMissing && !existsSync(target.path);
+    if ((!existing || needsCreation) && mounted.some(({ workspace, root, realRoot }) =>
+      isPublicWorkspace(workspace.visibility) &&
+      (pathsOverlap(target.path, root) || pathsOverlap(target.path, realRoot)))) {
+      return sendFailure(res, 403, "PATH_FORBIDDEN");
+    }
+    if (!existing && (!options.ipc.registerWorkspace || !options.ipc.unregisterWorkspace)) {
+      return sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+    }
+
+    if (needsCreation) {
+      try {
+        mkdirSync(target.path, { recursive: true });
+      } catch {
+        return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      }
+      const checked = resolveNotesDirectory(target.path, { forbidHomeAncestors: true });
+      if (!checked.ok) return sendFailure(res, checked.error === "PATH_FORBIDDEN" ? 403 : 400, checked.error);
+    }
+
+    if (existing) {
+      let persisted = !unpersistedWorkspaceIds.has(existing.id);
+      if (!persisted) {
+        persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+        if (persisted) unpersistedWorkspaceIds.clear();
+      }
+      sendJson(res, 200, {
+        already_existed: true,
+        workspace: workspaceSummary(existing),
+        partition: knowledgeOrg.findPartitionByWorkspace(existing.id),
+        workspaces: workspaceListPayload(),
+        persisted,
+      });
+      return;
+    }
+
+    // Re-validate the canonical directory immediately before daemon registration to shrink TOCTOU window.
+    const preRegisterCheck = resolveNotesDirectory(target.path, { forbidHomeAncestors: true });
+    if (!preRegisterCheck.ok) {
+      return sendFailure(res, preRegisterCheck.error === "PATH_FORBIDDEN" ? 403 : 400, preRegisterCheck.error);
+    }
+    const canonicalTarget = realPathOrSelf(preRegisterCheck.path);
+    if (workspacePathKey(canonicalTarget) !== targetKey || mounted.some(({ workspace, root, realRoot }) =>
+      isPublicWorkspace(workspace.visibility) &&
+      (pathsOverlap(canonicalTarget, root) || pathsOverlap(canonicalTarget, realRoot)))) {
+      return sendFailure(res, 403, "PATH_FORBIDDEN");
+    }
+
+    const name = typeof body.value.name === "string" && body.value.name.trim()
+      ? body.value.name.trim().slice(0, 80)
+      : basename(canonicalTarget);
+    const slug = workspaceSlug(name);
+    const hash4 = createHash("sha256").update(targetKey).digest("hex").slice(0, 4);
+    const scopes = new Set(ownerVisibleScopes(config));
+    const ids = new Set(config.workspaces.map(({ id }) => id));
+    const baseVisibility = `ws:${slug}`;
+    const useBaseVisibility = !scopes.has(baseVisibility);
+    const workspace: WorkspaceConfig = {
+      id: `ws_${slug}_${hash4}`,
+      name,
+      path: canonicalTarget,
+      visibility: useBaseVisibility ? baseVisibility : `${baseVisibility}-${hash4}`,
+      // deep-index applies the skip_large embedding policy in the data plane.
+      default_depth: "deep-index",
+      // Strict D029 read-only default: newly mounted user directories require explicit opt-in for writes.
+      allow_owner_write: body.value.allow_owner_write === true,
+    };
+    for (
+      let suffix = 2;
+      ids.has(workspace.id) || workspaceScopeAliases(workspace).some((scope) => scopes.has(scope));
+      suffix += 1
+    ) {
+      workspace.id = `ws_${slug}_${hash4}_${suffix}`;
+      if (!useBaseVisibility) workspace.visibility = `${baseVisibility}-${hash4}-${suffix}`;
+    }
+    const registration = await updateWorkspaceRegistration(workspace, undefined, false);
+    if (!registration?.scan) return sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+
+    config.workspaces.push(workspace);
+    addMcpScopesForWorkspace(workspace);
+    const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+    if (persisted) {
+      unpersistedWorkspaceIds.clear();
+    } else {
+      unpersistedWorkspaceIds.add(workspace.id);
+    }
+    knowledgeOrg.syncWithWorkspaces(config.workspaces);
+    const partition = knowledgeOrg.findPartitionByWorkspace(workspace.id);
+    const ctx = ownerContext({ workspace_id: workspace.id }, "");
+    activeAudit.record(ctx, "workspace.quick_attach" as PolicyAction,
+      { scope: workspace.visibility }, decisionOf(true, "ALLOWED"));
+    sendJson(res, 200, {
+      already_existed: false,
+      workspace: { ...workspaceSummary(workspace), path: workspace.path },
+      partition,
+      scan: registration.scan,
+      workspaces: workspaceListPayload(),
+      persisted,
+    });
   }
 
   async function updateWorkspaceWritePolicy(
@@ -3080,7 +3214,7 @@ export async function createSavaletServer(
         /^\/api\/admin\/(?:workspaces|partitions)\/[^/]+$/.test(path)) ||
       (method === "DELETE" && /^\/api\/admin\/partitions\/[^/]+\/roots\/[^/]+$/.test(path)) ||
       (method === "POST" && (
-        ["/api/admin/workspaces", "/api/admin/workspaces/remove", "/api/admin/partitions",
+        ["/api/admin/workspaces", QUICK_ATTACH_PATH, "/api/admin/workspaces/remove", "/api/admin/partitions",
           "/api/admin/notes/confirm"].includes(path) || /^\/api\/admin\/partitions\/[^/]+\/roots$/.test(path)
       ))
     );
@@ -3093,6 +3227,11 @@ export async function createSavaletServer(
   ): Promise<void> {
     if (path === "/api/admin/chat/feedback" || path.startsWith("/api/admin/chat/feedback/")) {
       return handleChatFeedback(req, res, url);
+    }
+
+    if (path === QUICK_ATTACH_PATH) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      return quickAttachWorkspace(req, res);
     }
 
     if (path === "/api/admin/workspaces") {
