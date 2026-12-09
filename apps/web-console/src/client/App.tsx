@@ -88,6 +88,7 @@ import type {
   ChatFeedbackItem,
   AuthMode,
   AuthSessionState,
+  ChatInteractionMode,
   ChatMessage,
   ChatModelOverride,
   ChatPermissionMode,
@@ -449,6 +450,7 @@ export function App() {
   } | null>(null);
   const [modelRegistry, setModelRegistry] = useState<ModelRegistrySnapshot | null>(null);
   const [modelOverride, setModelOverride] = useState<ChatModelOverride>("auto");
+  const [interactionMode, setInteractionMode] = useState<ChatInteractionMode>("chat");
   const [permissionMode, setPermissionMode] = useState<ChatPermissionMode>("controlled_write");
   const [strictGrounding, setStrictGrounding] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
@@ -1310,6 +1312,7 @@ export function App() {
         page_url: `${location.origin}${location.pathname}`,
         ...(ownerView ? { partition_id: activePartitionId.length > 0 ? activePartitionId : null } : {}),
         ...(ownerView && modelOverride !== "auto" ? { model_override: modelOverride } : {}),
+        ...(ownerView ? { interaction_mode: interactionMode } : {}),
         ...(ownerView ? { permission_mode: permissionMode } : {}),
         ...(ownerView ? { strict_grounding: strictGrounding } : {}),
         ...(attachedSnapshot.length > 0
@@ -1354,6 +1357,13 @@ export function App() {
             onToolStart: (step) => {
               patchMessage(assistantId, (message) => ({
                 trace: upsertTraceStep(message.trace, step),
+                ...(step.tool_name === "mode.switch_to_work"
+                  ? {
+                      text: "",
+                      escalatedToWork: true,
+                      escalationReason: step.summary || message.escalationReason,
+                    }
+                  : {}),
               }));
             },
             onToolEnd: (step) => {
@@ -1401,6 +1411,18 @@ export function App() {
                       ? answer.text
                       : message.text,
                   route: answer.route ?? message.route,
+                  interactionMode:
+                    done.interaction_mode ??
+                    answer.interaction_mode ??
+                    message.interactionMode ??
+                    (ownerView ? interactionMode : "chat"),
+                  escalatedToWork:
+                    done.escalated_to_work === true ||
+                    answer.escalated_to_work === true,
+                  escalationReason:
+                    done.escalated_to_work === true || answer.escalated_to_work === true
+                      ? (done.escalation_reason ?? answer.escalation_reason ?? message.escalationReason)
+                      : undefined,
                   usage: answer.usage ?? message.usage ?? null,
                   evidenceIds: Array.isArray(answer.evidence_ids)
                     ? answer.evidence_ids
@@ -1509,6 +1531,7 @@ export function App() {
       attachments,
       busy,
       input,
+      interactionMode,
       isOwner,
       loadProfile,
       loadSessions,
@@ -3171,6 +3194,25 @@ export function App() {
                                           {usageText(message.usage) ||
                                             (serverRole === "owner" ? "主人工作台" : "公开访客")}
                                         </span>
+                                        {ownerView && message.escalatedToWork ? (
+                                          <span
+                                            className="v2-mode-pill escalated"
+                                            title={
+                                              message.escalationReason
+                                                ? `本轮由 Chat 模式自动临时切换至 Work 执行：${message.escalationReason}`
+                                                : "本轮由 Chat 模式自动临时切换至 Work 工具循环执行"
+                                            }
+                                          >
+                                            Chat → Work
+                                          </span>
+                                        ) : ownerView && message.interactionMode === "work" ? (
+                                          <span
+                                            className="v2-mode-pill work"
+                                            title="本轮在 Work 工作模式下执行"
+                                          >
+                                            Work
+                                          </span>
+                                        ) : null}
                                         {ownerView && message.calibration?.level === "weak" ? (
                                           <span className="v2-cal-pill">弱参考</span>
                                         ) : null}
@@ -3272,12 +3314,16 @@ export function App() {
                       ? ownerView
                         ? strictGrounding
                           ? "仅限知识库内严格检索提问…（Ctrl+Enter 发送，Enter 换行）"
-                          : "提问、闲聊或围绕已挂载目录/附件探讨…（Ctrl+Enter 发送，Enter 换行）"
+                          : interactionMode === "work"
+                            ? "输入工作区任务：查目录、读文档或写笔记…（Ctrl+Enter 发送，Enter 换行）"
+                            : "提问、闲聊或围绕已挂载目录/附件探讨…（Ctrl+Enter 发送，Enter 换行）"
                         : "围绕公开文章提问…（Ctrl+Enter 发送，Enter 换行）"
                       : ownerView
                         ? strictGrounding
                           ? "仅限知识库内严格检索提问…（Enter 发送，Shift+Enter 换行）"
-                          : "提问、闲聊或围绕已挂载目录/附件探讨…（Enter 发送，Shift+Enter 换行）"
+                          : interactionMode === "work"
+                            ? "输入工作区任务：查目录、读文档或写笔记…（Enter 发送，Shift+Enter 换行）"
+                            : "提问、闲聊或围绕已挂载目录/附件探讨…（Enter 发送，Shift+Enter 换行）"
                         : "围绕公开文章提问…（Enter 发送，Shift+Enter 换行）"
                   }
                   fastModelName={fastModelName}
@@ -3291,6 +3337,8 @@ export function App() {
                     setSettingsTab("models");
                     setSettingsOpen(true);
                   }}
+                  interactionMode={interactionMode}
+                  onInteractionModeChange={setInteractionMode}
                   permissionMode={permissionMode}
                   onPermissionModeChange={setPermissionMode}
                   partitions={knowledgePartitions}

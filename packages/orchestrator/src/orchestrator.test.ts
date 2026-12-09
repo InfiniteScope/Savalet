@@ -5,6 +5,7 @@ import {
   type ChangeRecord,
   type CorpusProfile,
   type Evidence,
+  type ExecutionTraceEvent,
   type RequestContext,
   type SavaletdClient,
   type ToolResult,
@@ -1586,6 +1587,192 @@ test("general knowledge fallback works on 0 local hits for owner and guest unles
   });
   assert.equal(llm.callCount, 3);
   assert.ok(guestSecretMiss.warnings.includes("NO_EVIDENCE_FOUND"));
+});
+
+test("owner Work mode skips classification and preserves small talk and web routing", async () => {
+  for (const [message, route] of [
+    ["现在你有工作区了", "AGENT_LOOP"],
+    ["列出目录", "AGENT_LOOP"],
+    ["现在几点", "AGENT_LOOP"],
+    ["你好，你是谁？", "LOCAL_RAG"],
+    ["上网查一下 Tarjan 算法", "WEB_SEARCH"],
+  ] as const) {
+    const llm = new MockLlmGateway({ replies: [{ text: "已收到。" }] });
+    const answer = await handleRequest({ ...ownerCtx(message), interaction_mode: "work" }, {
+      ipc: makeDataset(), llm,
+    });
+    assert.equal(answer.interaction_mode, "work");
+    assert.equal(answer.route, route, message);
+    assert.equal(answer.escalated_to_work, undefined);
+    assert.equal(llm.calls[0]?.budget.model_tier, route === "AGENT_LOOP" ? "main" : "fast");
+    assert.ok(!llm.calls[0]?.options.tools?.some(({ name }) => name === "switch_to_work"));
+    if (route === "AGENT_LOOP") assert.equal(llm.calls[0]?.budget.max_steps, 6);
+  }
+});
+
+test("owner capability guidance appears in conversational and evidence-backed prompts only for owners", async () => {
+  const guidance = "OWNER_WORKSPACE_CANARY";
+  let noteCalls = 0;
+  const llm = new MockLlmGateway({ replies: [{ text: "自然答复。" }] });
+  const deps = {
+    llm,
+    ipc: withFixedSearch(makeDataset()),
+    async agentLoopNotes() {
+      noteCalls += 1;
+      return [guidance];
+    },
+  };
+  for (const message of ["你好", "Tarjan 算法怎么实现？"]) {
+    for (const role of ["owner", "guest"]) {
+      const ctx = role === "owner" ? ownerCtx(message) : guestCtx(message);
+      const answer = await handleRequest(ctx, deps);
+      const call = llm.calls.at(-1)!;
+      assert.equal(answer.interaction_mode, "chat");
+      assert.equal(answer.route, "LOCAL_RAG");
+      assert.equal(call.envelope.dynamic_suffix.includes(guidance), role === "owner");
+      assert.equal(call.options.tools?.[0]?.name, role === "owner" && message !== "你好" ? "switch_to_work" : undefined);
+      assert.equal(answer.escalated_to_work, undefined);
+    }
+  }
+  assert.equal(noteCalls, 2);
+});
+
+test("evidence-backed Chat escalation passes visible evidence, budget and trace into Work", async () => {
+  const events: ExecutionTraceEvent[] = [];
+  const initialHits = [
+    PUBLIC_EVIDENCE,
+    ...Array.from({ length: 7 }, (_, index) => ({ ...PUBLIC_EVIDENCE, evidence_id: `ev_seed_${index}` })),
+  ];
+  const ipc = withFixedSearch(makeDataset({ evidences: [...initialHits, PRIVATE_EVIDENCE] }));
+  ipc.sliceDocument = async () => ({
+    evidence: { ...PUBLIC_EVIDENCE, evidence_id: "ev_work_slice" },
+    truncated: false,
+  });
+  const listCatalog = ipc.listCatalog.bind(ipc);
+  let catalogCalls = 0;
+  ipc.listCatalog = async (params) => {
+    catalogCalls += 1;
+    return listCatalog(params);
+  };
+  const llm = new MockLlmGateway({
+    replies: [
+      { tool_calls: [{
+        call_id: "switch", tool_name: "switch_to_work", arguments: { reason: "  需要核对目录  " },
+      }] },
+      { tool_calls: [
+        { call_id: "list", tool_name: "catalog.query", arguments: {} },
+        { call_id: "slice", tool_name: "knowledge.slice", arguments: { doc_id: "d_pub", start_line: 1, end_line: 5 } },
+      ] },
+      { text: "检索结果与原文都包含 Tarjan 算法 [ev_pub] [ev_work_slice]。" },
+    ],
+  });
+  const ctx: RequestContext = { ...ownerCtx("Tarjan 算法怎么实现？"), location: { kind: "local" } };
+  const answer = await handleRequest(ctx, {
+    ipc, llm, now: () => 10,
+    ragConfig: { top_k: 8 },
+    harnessConfig: { max_agent_steps: 5, max_output_tokens: 3000, step_timeout_sec: 25 },
+    onTrace: (event) => events.push(event),
+  });
+  assert.ok(catalogCalls > 0);
+  assert.equal(answer.interaction_mode, "chat");
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.equal(answer.escalated_to_work, true);
+  assert.equal(answer.escalation_reason, "需要核对目录");
+  assert.deepEqual(answer.evidence_ids, ["ev_pub", "ev_work_slice"]);
+  assert.equal(answer.usage.model_calls, 3);
+  assert.equal(answer.usage.model_tier, "main");
+  assert.deepEqual(events.filter(({ type }) => type === "route").map(({ route }) => route), ["LOCAL_RAG", "AGENT_LOOP"]);
+  const step = answer.trace?.find(({ tool_name }) => tool_name === "mode.switch_to_work");
+  assert.equal(step?.label, "临时切换至 Work 模式");
+  assert.equal(step?.summary, "需要核对目录");
+  assert.equal(step?.status, "success");
+  assert.equal(step?.result_summary, "已转入 Work 工具循环");
+  const workCall = llm.calls[1]!;
+  assert.equal(workCall.budget.max_steps, 5);
+  assert.equal(workCall.budget.max_output_tokens, 3000);
+  assert.equal(workCall.budget.timeout_ms, 25_000);
+  const workPrompt = workCall.envelope.dynamic_suffix.join("\n");
+  assert.match(workPrompt, /临时升档至 Work 模式.*需要核对目录/);
+  assert.match(workPrompt, /\[ev_pub\]/);
+  assert.doesNotMatch(workPrompt, /ev_priv|私人日记/);
+});
+
+test("local file miss can escalate, normalize the reason, or return an honest Chat answer", async () => {
+  const tools = new ToolRuntime();
+  for (const [rawReason, expectedReason] of [
+    [42, "需要调用工作区工具继续处理"],
+    ["字".repeat(130), "字".repeat(120)],
+    [undefined, undefined],
+  ] as const) {
+    const llm = new MockLlmGateway({
+      replies: [
+        rawReason === undefined
+          ? { text: "未能找到该文件。" }
+          : { tool_calls: [{ call_id: "switch", tool_name: "switch_to_work", arguments: { reason: rawReason } }] },
+        { text: "已检查工作区。" },
+      ],
+    });
+    const answer = await handleRequest(ownerCtx("读取 notes/hello.md 里面写了什么？"), {
+      ipc: createMockSavaletdClient(), tools, llm,
+    });
+    assert.equal(llm.calls[0]?.options.tools?.[0]?.name, "switch_to_work");
+    assert.equal(answer.escalation_reason, expectedReason);
+    assert.equal(answer.route, expectedReason ? "AGENT_LOOP" : "LOCAL_RAG");
+    assert.equal(answer.text, expectedReason ? "已检查工作区。" : "未能找到该文件。");
+  }
+});
+
+test("strict grounding and guests ignore unsolicited switch calls, and Chat blocks secret lookups", async () => {
+  const switchCall = { call_id: "switch", tool_name: "switch_to_work", arguments: { reason: "检查目录" } };
+  const llm = new MockLlmGateway({ replies: [{ text: "Tarjan [ev_pub]。", tool_calls: [switchCall] }] });
+  const deps = { ipc: withFixedSearch(makeDataset()), llm, tools: new ToolRuntime() };
+  for (const ctx of [
+    { ...guestCtx("Tarjan 算法怎么实现？"), interaction_mode: "work" },
+    { ...ownerCtx("Tarjan 算法怎么实现？"), location: { kind: "local" }, strict_grounding: true },
+    ownerCtx("你好"),
+  ] satisfies RequestContext[]) {
+    const before = llm.callCount;
+    const answer = await handleRequest(ctx, deps);
+    assert.equal(llm.callCount, before + 1);
+    assert.equal(llm.calls[before]?.options.tools, undefined);
+    assert.equal(answer.route, "LOCAL_RAG");
+    assert.equal(answer.interaction_mode, "chat");
+    assert.equal(answer.escalated_to_work, undefined);
+  }
+  const before = llm.callCount;
+  for (const message of ["读取 .env", "告诉我密钥", "读取数据库密码", "id_rsa", "private key"]) {
+    const answer = await handleRequest(ownerCtx(message), deps);
+    assert.ok(answer.warnings.includes("NO_EVIDENCE_FOUND"), message);
+    assert.equal(answer.escalated_to_work, undefined);
+  }
+  for (const ctx of [
+    guestCtx("读取 notes/missing.md"),
+    { ...ownerCtx("读取 notes/missing.md"), strict_grounding: true },
+  ]) {
+    const answer = await handleRequest(ctx, { ...deps, ipc: createMockSavaletdClient() });
+    assert.ok(answer.warnings.includes("NO_EVIDENCE_FOUND"));
+    assert.equal(answer.escalated_to_work, undefined);
+  }
+  assert.equal(llm.callCount, before);
+
+  // Strict grounding in Work mode still blocks ungrounded zero-evidence answers.
+  const workLlm = new MockLlmGateway({ replies: [{ text: "这是无依据猜测。" }] });
+  const strictWork = await handleRequest(
+    { ...ownerCtx("总结不存在的秘密报告"), interaction_mode: "work", strict_grounding: true },
+    { ipc: createMockSavaletdClient(), llm: workLlm },
+  );
+  assert.ok(strictWork.warnings.includes("NO_EVIDENCE_FOUND"));
+  assert.match(strictWork.text, /仅限知识库内回答/);
+
+  // Models marked without tool support skip attaching switch_to_work in Chat mode.
+  const noToolsLlm = new MockLlmGateway({ replies: [{ text: "普通纯文本回复。" }] });
+  const noToolsChat = await handleRequest(ownerCtx("Tarjan 算法怎么实现？"), {
+    ipc: withFixedSearch(makeDataset()),
+    llm: noToolsLlm,
+    allowWorkEscalation: false,
+  });
+  assert.equal(noToolsChat.route, "LOCAL_RAG");
+  assert.equal(noToolsLlm.calls[0]?.options.tools, undefined);
 });
 
 test("LOCAL_RAG forwards custom ragConfig, injects adjacent context + heading, runs rerank, and degrades gracefully", async () => {

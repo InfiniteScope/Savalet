@@ -1,7 +1,7 @@
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
-import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
-import { isSmallTalkMessage } from "@savalet/router";
+import type { GatewayResponse, GatewayToolSpec, PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
+import { budgetForRoute, isSmallTalkMessage } from "@savalet/router";
 import {
   EMPTY_OWNER_PROFILE_CONTEXT,
   expandOwnerQueryWithAliases,
@@ -16,6 +16,7 @@ import { reviewAnswer, parseModelAnswer } from "../review.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
   MAX_PROMPT_EVIDENCE,
+  applyHarnessBudget,
   buildSessionHistoryEnvelopeParts,
   buildSystemRules,
   errorCode,
@@ -33,6 +34,90 @@ import {
   versionFor,
 } from "../shared.ts";
 import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
+import { handleAgentLoop } from "./agent-loop.ts";
+
+const WORK_ESCALATION_TOOL: GatewayToolSpec = {
+  name: "switch_to_work",
+  description:
+    "仅当主人当前的任务需要工作区工具时调用：列出目录或文件、读取尚未检索到的本地文件、多步跨文档研读，或受控创建/编辑 .md、.txt 笔记。普通聊天、寒暄或已有证据足以回答时直接作答。Work 模式禁止执行 Shell 和运行代码脚本，遇到此类请求应直接拒绝，禁止切换。",
+  parameters: {
+    type: "object",
+    properties: { reason: { type: "string", description: "需要调用工作区工具的简短原因" } },
+    required: ["reason"],
+    additionalProperties: false,
+  },
+};
+
+const WORK_ESCALATION_OPTIONS = { tools: [WORK_ESCALATION_TOOL], deferTextForToolCall: true };
+type ConversationMode = "small_talk" | "follow_up" | "general_fallback";
+
+function isSecretQuery(message: string): boolean {
+  return /(?:\.env|密钥|数据库密码|id_rsa|private\s*key)/i.test(message);
+}
+
+function canAutoEscalateToWork(
+  ctx: RequestContext,
+  deps: OrchestratorDeps,
+  mode?: ConversationMode,
+): boolean {
+  return ctx.viewer.role === "owner" &&
+    ctx.interaction_mode !== "work" &&
+    ctx.strict_grounding !== true &&
+    deps.allowWorkEscalation !== false &&
+    Boolean(deps.llm) &&
+    mode !== "small_talk" &&
+    !isSecretQuery(ctx.message);
+}
+
+async function loadCapabilityNotes(ctx: RequestContext, deps: OrchestratorDeps): Promise<readonly string[]> {
+  return ctx.viewer.role === "owner" ? await (deps.agentLoopNotes?.(ctx).catch(() => []) ?? []) : [];
+}
+
+async function maybeEscalateToWork(
+  ctx: RequestContext,
+  deps: OrchestratorDeps,
+  meter: UsageMeter,
+  start: number,
+  response: GatewayResponse,
+  warnings: string[],
+  evidences: readonly Evidence[],
+): Promise<RouteOutcome | undefined> {
+  const call = response.tool_calls?.find(({ tool_name }) => tool_name === WORK_ESCALATION_TOOL.name);
+  if (!call) return undefined;
+
+  const rawReason = call.arguments?.reason;
+  const reason = (typeof rawReason === "string" ? redactText(rawReason).trim().slice(0, 120) : "") ||
+    "需要调用工作区工具继续处理";
+  await traceStep(deps, {
+    tool_name: "mode.switch_to_work",
+    summary: reason,
+    result_summary: () => "已转入 Work 工具循环",
+  }, async () => ({ reason }));
+  const workDecision = applyHarnessBudget({
+    route: "AGENT_LOOP",
+    reason: "Chat 临时升档至 Work：" + reason,
+    planner: "model",
+    needs_web: false,
+    budget: budgetForRoute("AGENT_LOOP"),
+  }, deps.harnessConfig);
+  deps.onTrace?.({
+    type: "route",
+    route: "AGENT_LOOP",
+    reason: workDecision.reason,
+    model_tier: workDecision.budget.model_tier,
+  });
+  // LOCAL_RAG and AGENT_LOOP both require the knowledge.search entry policy.
+  const outcome = await handleAgentLoop(ctx, deps, workDecision, meter, start, {
+    escalationReason: reason,
+    initialEvidences: evidences,
+  });
+  return {
+    ...outcome,
+    warnings: uniqueStrings([...warnings, ...outcome.warnings]),
+    escalated_to_work: true,
+    escalation_reason: reason,
+  };
+}
 
 /**
  * 判断问题是否强依赖本地具体文件/私密配置：
@@ -41,7 +126,7 @@ import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
 export function isStrictLocalFileQuery(message: string): boolean {
   const text = typeof message === "string" ? message.trim() : "";
   if (text.length === 0) return false;
-  if (/(\.env|密钥|数据库密码|私密密钥|id_rsa|private\s*key)/i.test(text)) {
+  if (isSecretQuery(text)) {
     return true;
   }
   if (
@@ -100,8 +185,9 @@ async function generateConversationalAnswer(
   deps: OrchestratorDeps,
   decision: RouteDecision,
   meter: UsageMeter,
+  start: number,
   warnings: string[],
-  mode: "small_talk" | "follow_up" | "general_fallback",
+  mode: ConversationMode,
   scopes: string[],
   preloadedProfile?: LoadedOwnerProfileContext,
 ): Promise<RouteOutcome> {
@@ -123,6 +209,8 @@ async function generateConversationalAnswer(
 
   // `loadOwnerProfileContext` 内部对非 owner 固定返回空结构，确保公开访客零画像泄漏。
   const ownerProfile = preloadedProfile ?? (await loadOwnerProfileContext(ctx, deps, warnings));
+  const capabilityNotes = await loadCapabilityNotes(ctx, deps);
+  const canEscalate = canAutoEscalateToWork(ctx, deps, mode);
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const modeGuidance =
     mode === "small_talk"
@@ -142,6 +230,7 @@ async function generateConversationalAnswer(
     ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
       ...ownerProfile.domain_suffix,
+      ...capabilityNotes,
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       ...(mode === "general_fallback" ? ["知识库检索结果：0 条命中"] : []),
@@ -156,6 +245,7 @@ async function generateConversationalAnswer(
     decision.budget,
     meter,
     warnings,
+    canEscalate ? WORK_ESCALATION_OPTIONS : undefined,
   );
   if (!response) {
     return {
@@ -167,6 +257,11 @@ async function generateConversationalAnswer(
       content_version: "none",
       warnings: uniqueStrings([...warnings, ...(mode === "small_talk" ? [] : ["NO_EVIDENCE_FOUND"])]),
     };
+  }
+
+  if (canEscalate) {
+    const escalated = await maybeEscalateToWork(ctx, deps, meter, start, response, warnings, []);
+    if (escalated) return escalated;
   }
 
   const reasoning = sanitizeReasoning(response.reasoning);
@@ -216,6 +311,7 @@ export async function handleLocalRag(
   deps: OrchestratorDeps,
   decision: RouteDecision,
   meter: UsageMeter,
+  start: number,
 ): Promise<RouteOutcome> {
   const scopes = effectiveVisibleScopes(ctx);
   const workspaceId = ctx.location?.workspace_id;
@@ -223,6 +319,15 @@ export async function handleLocalRag(
   const collected = new Map<string, Evidence>();
   const isOwner = ctx.viewer.role === "owner";
   const strictGrounding = ctx.strict_grounding === true;
+
+  if (isSecretQuery(ctx.message)) {
+    return {
+      text: "当前无法提供密钥或私密配置内容。",
+      evidence_ids: [],
+      content_version: "none",
+      warnings: ["NO_EVIDENCE_FOUND"],
+    };
+  }
 
   // 纯日常问候/闲聊：跳过无意义的知识库关键词检索；开启严格仅限知识库模式或无模型时走 0 Token 导览，否则主人与访客均自然互动。
   if (isSmallTalkMessage(ctx.message)) {
@@ -234,12 +339,12 @@ export async function handleLocalRag(
         warnings: [],
       };
     }
-    return generateConversationalAnswer(ctx, deps, decision, meter, warnings, "small_talk", scopes);
+    return generateConversationalAnswer(ctx, deps, decision, meter, start, warnings, "small_talk", scopes);
   }
 
   // 顺着上文展开的短观点交流/追问（非严格模式）：跳过低信噪比关键词检索，避免无关噪声把对话带偏。
   if (!strictGrounding && deps.llm && isConversationalFollowUp(ctx)) {
-    return generateConversationalAnswer(ctx, deps, decision, meter, warnings, "follow_up", scopes);
+    return generateConversationalAnswer(ctx, deps, decision, meter, start, warnings, "follow_up", scopes);
   }
 
   const ragCfg = deps.ragConfig;
@@ -425,19 +530,21 @@ export async function handleLocalRag(
       isOwner &&
       typeof ctx.session_window?.summary === "string" &&
       ctx.session_window.summary.includes("--- 临时附件 #");
-    // 1) 主人附带了本轮临时附件，或 2) 未开启「仅限知识库内回答」且非强本地文件/密钥查询 -> 允许主人与公开访客平滑调用模型自然作答。
+    const strictLocalFile = isStrictLocalFileQuery(ctx.message);
+    // A local miss can enter Work when the caller supplies its workspace runtime.
+    const canExploreWorkspace = Boolean(deps.tools) && canAutoEscalateToWork(ctx, deps);
     if (
       deps.llm &&
-      (hasAttachedContext || (!strictGrounding && !isStrictLocalFileQuery(ctx.message)))
+      (hasAttachedContext || (!strictGrounding && (!strictLocalFile || canExploreWorkspace)))
     ) {
       const fallback = await generateConversationalAnswer(
-        ctx, deps, decision, meter, warnings, "general_fallback", scopes, ownerProfile,
+        ctx, deps, decision, meter, start, warnings, "general_fallback", scopes, ownerProfile,
       );
-      return { ...fallback, calibration };
+      return fallback.escalated_to_work ? fallback : { ...fallback, calibration };
     }
     const reasonText = strictGrounding
       ? "当前已开启「仅限知识库内回答」，在可见范围内未检索到相关证据，未调用模型生成回答。"
-      : isStrictLocalFileQuery(ctx.message)
+      : strictLocalFile
         ? isOwner
           ? "当前可见知识库内未检索到对应本地文档或记录，未调用模型生成回答。请确认目录已挂载并扫描，或更换关键词重试。"
           : "当前公开范围内未检索到对应文章或文件，未调用模型生成回答。"
@@ -459,6 +566,8 @@ export async function handleLocalRag(
     };
   }
 
+  const capabilityNotes = await loadCapabilityNotes(ctx, deps);
+  const canEscalate = canAutoEscalateToWork(ctx, deps);
   const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const [temporalEvidences, { block: annotationBlock, hasCorrection }] = await Promise.all([
     enrichEvidenceTimestamps(ctx, deps, evidences),
@@ -479,6 +588,7 @@ export async function handleLocalRag(
     ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
       ...ownerProfile.domain_suffix,
+      ...capabilityNotes,
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,
@@ -495,12 +605,18 @@ export async function handleLocalRag(
     decision.budget,
     meter,
     warnings,
+    canEscalate ? WORK_ESCALATION_OPTIONS : undefined,
   );
   if (!response) {
     return {
       ...extractiveOutcome(evidences, warnings, "none", { visible_scopes: scopes, route: "LOCAL_RAG" }),
       calibration,
     };
+  }
+
+  if (canEscalate) {
+    const escalated = await maybeEscalateToWork(ctx, deps, meter, start, response, warnings, temporalEvidences);
+    if (escalated) return escalated;
   }
 
   const reasoning = sanitizeReasoning(response.reasoning);

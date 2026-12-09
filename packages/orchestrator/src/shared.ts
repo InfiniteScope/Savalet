@@ -501,7 +501,27 @@ export function sanitizeReasoning(reasoning: string | undefined, maxChars = 8000
   return text.length > maxChars ? `${text.slice(0, maxChars)}\n…[truncated]` : text;
 }
 
+export function applyHarnessBudget(
+  decision: RouteDecision,
+  harness: OrchestratorDeps["harnessConfig"],
+): RouteDecision {
+  if (!harness || decision.budget.model_tier === "none") return decision;
+  const { max_agent_steps, max_output_tokens, step_timeout_sec } = harness;
+  const budget = { ...decision.budget };
+  if (decision.route === "AGENT_LOOP" && max_agent_steps !== undefined && Number.isFinite(max_agent_steps)) {
+    budget.max_steps = Math.max(2, Math.min(12, Math.round(max_agent_steps)));
+  }
+  if (max_output_tokens !== undefined && Number.isFinite(max_output_tokens) && max_output_tokens >= 1024) {
+    budget.max_output_tokens = Math.min(16384, Math.round(max_output_tokens));
+  }
+  if (step_timeout_sec !== undefined && Number.isFinite(step_timeout_sec) && step_timeout_sec >= 15) {
+    budget.timeout_ms = Math.min(180_000, Math.round(step_timeout_sec) * 1000);
+  }
+  return { ...decision, budget };
+}
+
 const TOOL_LABELS: Readonly<Record<string, string>> = {
+  "mode.switch_to_work": "临时切换至 Work 模式",
   "ipc.searchIndex": "检索知识库",
   "ipc.sliceDocument": "精读原文切片",
   "ipc.listCatalog": "列出知识库清单",
@@ -603,7 +623,7 @@ export async function generateWithTrace(
   budget: RouteDecision["budget"],
   meter: UsageMeter,
   warnings: string[],
-  options: GatewayRequestOptions = {},
+  { deferTextForToolCall = false, ...options }: GatewayRequestOptions & { deferTextForToolCall?: boolean } = {},
   onError?: (detail: LlmFailureDetail) => void,
 ): Promise<GatewayResponse | null> {
   const harnessRules = buildHarnessInstructionRules(deps.harnessConfig);
@@ -649,6 +669,10 @@ export async function generateWithTrace(
 
   let thinking = "";
   let thinkingDone = false;
+  const deferredText: string[] = [];
+  let deferredChars = 0;
+  let flushedDeferred = false;
+  const DEFER_TEXT_THRESHOLD = 120;
   const finishThinking = (): void => {
     if (thinkingDone || thinking.length === 0) return;
     thinkingDone = true;
@@ -675,7 +699,17 @@ export async function generateWithTrace(
         } else {
           // 正文开始时思考阶段即结束，前端可以立即收起思考面板。
           finishThinking();
-          onTrace({ type: "text_delta", text: chunk.delta });
+          if (deferTextForToolCall && !flushedDeferred) {
+            deferredText.push(chunk.delta);
+            deferredChars += chunk.delta.length;
+            if (deferredChars > DEFER_TEXT_THRESHOLD) {
+              flushedDeferred = true;
+              for (const pending of deferredText) onTrace({ type: "text_delta", text: pending });
+              deferredText.length = 0;
+            }
+          } else {
+            onTrace({ type: "text_delta", text: chunk.delta });
+          }
         }
       },
     },
@@ -687,6 +721,12 @@ export async function generateWithTrace(
     onTrace({ type: "thinking_delta", text: thinking });
   }
   finishThinking();
+  if (
+    response && !flushedDeferred && deferredText.length > 0 &&
+    !response.tool_calls?.some((call) => options.tools?.some((tool) => tool.name === call.tool_name))
+  ) {
+    for (const chunk of deferredText) onTrace({ type: "text_delta", text: chunk });
+  }
   return response;
 }
 

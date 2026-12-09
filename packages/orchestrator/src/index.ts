@@ -8,7 +8,7 @@ import type {
 } from "@savalet/contracts";
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
 import { UsageMeter } from "@savalet/llm-gateway";
-import { decideRouteByRules, planRoute } from "@savalet/router";
+import { budgetForRoute, decideRouteByRules, isSmallTalkMessage, planRoute } from "@savalet/router";
 import { handleAgentLoop } from "./routes/agent-loop.ts";
 import { handleDirectQuery } from "./routes/direct.ts";
 import {
@@ -18,7 +18,13 @@ import {
 } from "./routes/profile.ts";
 import { handleLocalRag, isConversationalFollowUp } from "./routes/rag.ts";
 import { handleWebSearch } from "./routes/web.ts";
-import { deniedAnswer, enableTraceStreaming, sanitizeReasoning, uniqueStrings } from "./shared.ts";
+import {
+  applyHarnessBudget,
+  deniedAnswer,
+  enableTraceStreaming,
+  sanitizeReasoning,
+  uniqueStrings,
+} from "./shared.ts";
 import type { OrchestratorDeps, RouteHandler } from "./types.ts";
 
 export type {
@@ -74,7 +80,7 @@ const ENTRY_ACTIONS: Record<RouteKind, PolicyAction> = {
 
 const ROUTE_HANDLERS: Record<RouteKind, RouteHandler> = {
   DIRECT_QUERY: (ctx, deps) => handleDirectQuery(ctx, deps),
-  LOCAL_RAG: (ctx, deps, decision, meter) => handleLocalRag(ctx, deps, decision, meter),
+  LOCAL_RAG: (ctx, deps, decision, meter, start) => handleLocalRag(ctx, deps, decision, meter, start),
   CORPUS_PROFILE: (ctx, deps, decision, meter) =>
     handleCorpusProfile(ctx, deps, decision, meter),
   WEB_SEARCH: (ctx, deps, decision, meter) => handleWebSearch(ctx, deps, decision, meter),
@@ -104,7 +110,8 @@ export async function handleRequest(
   deps: OrchestratorDeps,
 ): Promise<Answer> {
   const start = typeof deps.now === "function" ? deps.now() : Date.now();
-  const ruleRoute = decideRouteByRules(ctx).route;
+  const ruleRoute = decideRouteByRules(ctx);
+  const interactionMode = ctx.viewer?.role === "owner" ? ctx.interaction_mode ?? "chat" : "chat";
 
   // 轨迹在编排层统一收集：即使非流式请求也保留工具时间线；只有入口显式注入
   // `onTrace` 时才开启上游流式，避免普通请求被不必要地切成 SSE。
@@ -161,7 +168,10 @@ export async function handleRequest(
   const admission = evaluatePolicy(ctx, "knowledge.search");
   deps.audit?.record(ctx, "request.admit", {}, admission);
   if (!admission.allowed) {
-    return deniedAnswer(admission.reason_code, ruleRoute, new UsageMeter(), start, deps);
+    return {
+      ...deniedAnswer(admission.reason_code, ruleRoute.route, new UsageMeter(), start, deps),
+      interaction_mode: interactionMode,
+    };
   }
 
   if (deps.rateLimiter) {
@@ -172,53 +182,39 @@ export async function handleRequest(
         : ctx.viewer?.role ?? "anonymous");
     const status = deps.rateLimiter.check(key, start);
     if (!status.allowed) {
-      return deniedAnswer("RATE_LIMITED", ruleRoute, new UsageMeter(), start, deps);
+      return {
+        ...deniedAnswer("RATE_LIMITED", ruleRoute.route, new UsageMeter(), start, deps),
+        interaction_mode: interactionMode,
+      };
     }
   }
 
   const meter = new UsageMeter();
   let decision: RouteDecision;
   try {
-    if (ownerHarness?.enable_model_router_fallback === false || isConversationalFollowUp(ctx)) {
-      decision = decideRouteByRules(ctx);
+    if (interactionMode === "work") {
+      decision = ruleRoute.route === "WEB_SEARCH" || isSmallTalkMessage(ctx.message)
+        ? ruleRoute
+        : {
+            route: "AGENT_LOOP",
+            reason: "Work 模式启用受控工具循环",
+            planner: "rule",
+            needs_web: false,
+            budget: { ...budgetForRoute("AGENT_LOOP"), max_steps: 6 },
+          };
+    } else if (ownerHarness?.enable_model_router_fallback === false || isConversationalFollowUp(ctx)) {
+      decision = ruleRoute;
     } else {
       const plan = await planRoute(ctx, { fastGateway: deps.llm });
       decision = plan.decision;
       if (plan.classifier_usage) meter.record(plan.classifier_usage);
     }
   } catch {
-    decision = decideRouteByRules(ctx);
+    decision = ruleRoute;
   }
 
   // 应用主人级编排预算覆盖（仅放宽或收紧安全上限内的步数/输出/超时，绝不突破零模型直出规则）。
-  if (ownerHarness && decision.budget.model_tier !== "none") {
-    const nextBudget = { ...decision.budget };
-    if (
-      decision.route === "AGENT_LOOP" &&
-      typeof ownerHarness.max_agent_steps === "number" &&
-      Number.isFinite(ownerHarness.max_agent_steps)
-    ) {
-      nextBudget.max_steps = Math.max(2, Math.min(12, Math.round(ownerHarness.max_agent_steps)));
-    }
-    if (
-      typeof ownerHarness.max_output_tokens === "number" &&
-      Number.isFinite(ownerHarness.max_output_tokens) &&
-      ownerHarness.max_output_tokens >= 1024
-    ) {
-      nextBudget.max_output_tokens = Math.min(16384, Math.round(ownerHarness.max_output_tokens));
-    }
-    if (
-      typeof ownerHarness.step_timeout_sec === "number" &&
-      Number.isFinite(ownerHarness.step_timeout_sec) &&
-      ownerHarness.step_timeout_sec >= 15
-    ) {
-      nextBudget.timeout_ms = Math.max(
-        15_000,
-        Math.min(180_000, Math.round(ownerHarness.step_timeout_sec) * 1000),
-      );
-    }
-    decision = { ...decision, budget: nextBudget };
-  }
+  decision = applyHarnessBudget(decision, ownerHarness);
 
   traceDeps.onTrace?.({
     type: "route",
@@ -233,7 +229,10 @@ export async function handleRequest(
   const entryDecision = evaluatePolicy(ctx, entryAction, {});
   deps.audit?.record(ctx, entryAction, {}, entryDecision);
   if (!entryDecision.allowed) {
-    return deniedAnswer(entryDecision.reason_code, decision.route, meter, start, deps);
+    return {
+      ...deniedAnswer(entryDecision.reason_code, decision.route, meter, start, deps),
+      interaction_mode: interactionMode,
+    };
   }
 
   try {
@@ -264,7 +263,11 @@ export async function handleRequest(
     const reasoning = sanitizeReasoning(outcome.reasoning);
     return {
       text: outcome.text,
-      route: decision.route,
+      route: outcome.escalated_to_work ? "AGENT_LOOP" : decision.route,
+      interaction_mode: interactionMode,
+      ...(outcome.escalated_to_work
+        ? { escalated_to_work: true, escalation_reason: outcome.escalation_reason }
+        : {}),
       evidence_ids: outcome.evidence_ids,
       ...(outcome.calibration ? { calibration: outcome.calibration } : {}),
       ...(outcome.evidences && outcome.evidences.length > 0
@@ -276,13 +279,14 @@ export async function handleRequest(
       warnings: uniqueStrings(outcome.warnings),
       usage: meter.total(
         Math.max(0, (typeof deps.now === "function" ? deps.now() : Date.now()) - start),
-        decision.budget.model_tier,
+        outcome.escalated_to_work ? "main" : decision.budget.model_tier,
       ),
     };
   } catch {
     return {
       text: "处理请求时发生内部错误，请稍后重试。",
       route: decision.route,
+      interaction_mode: interactionMode,
       evidence_ids: [],
       ...(traceSteps.length > 0 ? { trace: traceSteps } : {}),
       content_version: "none",

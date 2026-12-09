@@ -582,6 +582,134 @@ test("chat never proposes writes for guests, server mode or ineligible workspace
 
 const AUTO_NOTE = { workspace_id: DEFAULT_ID, rel_path: "auto.md", content: "# 自动写入\n" };
 
+test("explicit Work calls catalog and note tools under the turn and workspace write policies", async (t) => {
+  let nextCall: ToolCall | undefined;
+  const llm = new MockLlmGateway({
+    handler: () => {
+      const call = nextCall;
+      nextCall = undefined;
+      return call ? { tool_calls: [call] } : { text: "已检查工作区。" };
+    },
+  });
+  const { cwd, ipc, request } = await start(t, { llm, defaultNotes: true });
+  const listCatalog = ipc.listCatalog.bind(ipc);
+  let listed = false;
+  ipc.listCatalog = async (params) => {
+    if (params.workspace_id === MOUNTED_ID && params.limit === 7) {
+      assert.ok(params.visible_scopes.includes("ws:mounted"));
+      listed = true;
+    }
+    return listCatalog(params);
+  };
+  const chat = (message: string, permission_mode: string) =>
+    request("POST", "/api/chat", { message, interaction_mode: "work", permission_mode });
+  nextCall = { call_id: "list", tool_name: "catalog.query", arguments: { workspace_id: MOUNTED_ID, limit: 7 } };
+  const list = await chat("列出目录", "read_only");
+  assert.equal(list.status, 200);
+  assert.equal(list.body.interaction_mode, "work");
+  assert.equal(list.body.answer.route, "AGENT_LOOP");
+  assert.equal(list.body.answer.interaction_mode, "work");
+  assert.ok(listed);
+  assert.equal(llm.calls[0]?.budget.model_tier, "main");
+  assert.ok(!llm.calls[0]?.options.tools?.some(({ name }) => name === "switch_to_work"));
+
+  for (const [permission, workspace, directory, status] of [
+    ["controlled_write", DEFAULT_ID, DEFAULT_PATH, "pending_approval"],
+    ["auto_write", DEFAULT_ID, DEFAULT_PATH, "success"],
+    ["read_only", DEFAULT_ID, DEFAULT_PATH, "denied"],
+    ["auto_write", MOUNTED_ID, "mounted", "denied"],
+  ] as const) {
+    const rel_path = `${permission}.md`;
+    const path = resolve(cwd, directory, rel_path);
+    const from = llm.calls.length;
+    nextCall = {
+      call_id: "write", tool_name: "local_notes.write",
+      arguments: { ...AUTO_NOTE, workspace_id: workspace, rel_path },
+    };
+    const reply = await chat("现在你有工作区了", permission);
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.answer.route, "AGENT_LOOP");
+    assert.equal(reply.body.escalated_to_work, undefined);
+    assert.equal(reply.body.answer.trace.find((step: { call_id: string }) => step.call_id === "write")?.status, status);
+    assert.equal(llm.calls[from]?.budget.model_tier, "main");
+    assert.equal(reply.body.approvals.length, status === "pending_approval" ? 1 : 0);
+    assert.equal(existsSync(path), status === "success");
+    if (status === "success") assert.equal(readFileSync(path, "utf8"), AUTO_NOTE.content);
+  }
+});
+
+test("Chat escalation reports the transition in JSON and SSE and keeps guest Work requests in Chat", async (t) => {
+  const reason = "需要列出工作区文件";
+  const switchCall = { call_id: "switch", tool_name: "switch_to_work", arguments: { reason } };
+  const llm = new MockLlmGateway({
+    handler: ({ options, envelope }) => {
+      if (options.tools?.some(({ name }) => name === "switch_to_work")) {
+        return { text: "升档前的草稿", tool_calls: [switchCall] };
+      }
+      if (options.tools?.some(({ name }) => name === "catalog.query")) {
+        if (envelope.dynamic_suffix.includes("尚未调用工具。")) {
+          return { tool_calls: [{ call_id: "list", tool_name: "catalog.query", arguments: { limit: 7 } }] };
+        }
+        return { text: "已列出可见文件。" };
+      }
+      return { text: "公开答复。", tool_calls: [switchCall] };
+    },
+  });
+  const { ipc, request } = await start(t, { llm, defaultNotes: true });
+  const listCatalog = ipc.listCatalog.bind(ipc);
+  let toolLists = 0;
+  ipc.listCatalog = async (params) => {
+    if (params.limit === 7) toolLists += 1;
+    return listCatalog(params);
+  };
+  for (const endpoint of ["/api/chat", "/api/chat/stream"]) {
+    const from = llm.calls.length;
+    const reply = await request("POST", endpoint, {
+      interaction_mode: "chat", message: "我的工作区里有什么？",
+    });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.interaction_mode, "chat");
+    assert.equal(reply.body.escalated_to_work, true);
+    assert.equal(reply.body.escalation_reason, reason);
+    assert.equal(reply.body.answer.route, "AGENT_LOOP");
+    assert.equal(reply.body.answer.text, "已列出可见文件。");
+    assert.equal(reply.body.answer.escalated_to_work, true);
+    assert.match(llm.calls[from]!.envelope.dynamic_suffix.join("\n"), /当前可写工作区.*ws_local_notes/);
+    assert.equal(llm.calls[from]!.options.tools?.[0]?.name, "switch_to_work");
+    if (reply.events) {
+      assert.deepEqual(reply.events.filter(({ event }) => event === "route").map(({ data }) => data.route),
+        ["LOCAL_RAG", "AGENT_LOOP"]);
+      assert.ok(reply.events.some(({ event, data }) => event === "tool_end" && data.tool_name === "mode.switch_to_work"));
+      assert.equal(reply.events.filter(({ event }) => event === "delta").map(({ data }) => data.text).join(""),
+        reply.body.answer.text);
+    }
+  }
+  assert.equal(toolLists, 2);
+
+  const from = llm.calls.length;
+  const guest = await request("POST", "/api/chat", {
+    interaction_mode: "work", message: "Tarjan 算法是什么？",
+    viewer: { role: "owner", visible_scopes: ["ws:local_notes"] }, permission_mode: "auto_write",
+  }, false);
+  assert.equal(guest.status, 200);
+  assert.equal(guest.body.role, "guest");
+  assert.equal(guest.body.interaction_mode, "chat");
+  assert.equal(guest.body.answer.interaction_mode, "chat");
+  assert.equal(guest.body.answer.route, "LOCAL_RAG");
+  assert.equal(guest.body.escalated_to_work, undefined);
+  assert.equal(guest.body.answer.escalated_to_work, undefined);
+  assert.equal(toolLists, 2);
+  assert.equal(llm.calls.length, from + 1);
+  assert.equal(llm.calls[from]!.options.tools, undefined);
+  assert.doesNotMatch(llm.calls[from]!.envelope.dynamic_suffix.join("\n"), /ws_local_notes|当前可写工作区/);
+
+  for (const [endpoint, owner] of [["/api/chat", true], ["/api/chat/stream", false]] as const) {
+    const invalid = await request("POST", endpoint, { interaction_mode: "admin", message: "你好" }, owner);
+    assert.equal(invalid.status, 400);
+    assert.deepEqual(invalid.body, { error: "INVALID_ARGUMENTS", field: "interaction_mode" });
+  }
+});
+
 test("auto_write creates and patches notes in the agent loop with IPC checks, audit and backup", async (t) => {
   let nextCall: ToolCall | undefined;
   const llm = new MockLlmGateway({

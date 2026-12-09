@@ -32,6 +32,7 @@ import type {
   ChatFeedbackItem,
   ChatFeedbackListPayload,
   ChatFeedbackReason,
+  ChatInteractionMode,
   ChatModelOverride,
   ChatPermissionMode,
   ChatStreamDone,
@@ -1109,6 +1110,7 @@ export interface ChatRequestBody {
   workspace_id?: string;
   partition_id?: string | null;
   model_override?: ChatModelOverride | string;
+  interaction_mode?: ChatInteractionMode;
   permission_mode?: ChatPermissionMode;
   strict_grounding?: boolean;
   attachment_ids?: string[];

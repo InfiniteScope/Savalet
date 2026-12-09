@@ -160,8 +160,10 @@ export interface OrchestratorDeps {
   ipc: SavaletdClient;
   llm?: LlmGateway;
   tools?: ToolRuntime;
-  /** Read-only plugin notes for the selected agent loop route. */
+  /** Workspace and capability guidance for owner prompts and the agent loop. */
   agentLoopNotes?: (ctx: RequestContext) => Promise<readonly string[]>;
+  /** Set false when the active model lacks tool-calling support so Chat skips `switch_to_work`. */
+  allowWorkEscalation?: boolean;
   audit?: AuditTrail;
   rateLimiter?: SlidingWindowRateLimiter;
   /** 默认使用 `viewer.user_id`；入口可注入基于 IP 的限流键。 */
@@ -193,6 +195,8 @@ export interface OrchestratorDeps {
 export interface RouteOutcome {
   text: string;
   evidence_ids: string[];
+  escalated_to_work?: true;
+  escalation_reason?: string;
   /** 可选：经终审校验且脱敏后的证据摘要。 */
   evidences?: EvidenceSummary[];
   calibration?: EvidenceCalibration;

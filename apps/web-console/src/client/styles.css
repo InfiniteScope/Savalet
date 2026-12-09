@@ -4869,7 +4869,8 @@ button {
 }
 
 .v2-cal-pill,
-.v2-fb-confirmation {
+.v2-fb-confirmation,
+.v2-mode-pill {
   display: inline-flex;
   align-items: center;
   height: 22px;
@@ -4879,6 +4880,19 @@ button {
   color: var(--ink-muted);
   font-size: 12px;
   white-space: nowrap;
+}
+
+.v2-mode-pill.work {
+  background: var(--accent-teal-soft);
+  color: var(--accent-teal);
+  font-weight: 550;
+}
+
+.v2-mode-pill.escalated {
+  background: var(--accent-teal-soft);
+  border: 1px solid var(--accent-teal-border);
+  color: var(--accent-teal);
+  font-weight: 600;
 }
 
 .v2-fb-confirmation {
@@ -5652,6 +5666,54 @@ button {
 .v2-composer-btn:hover {
   background: var(--bg-hover);
   color: var(--ink-primary);
+}
+
+.v2-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 2px;
+  border-radius: var(--r-pill);
+  background: var(--bg-surface-soft);
+  border: 1px solid var(--line-subtle);
+  gap: 2px;
+}
+
+.v2-mode-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  transition: background 140ms var(--ease), color 140ms var(--ease), box-shadow 140ms var(--ease);
+}
+
+.v2-mode-seg-btn:hover:not(:disabled) {
+  color: var(--ink-primary);
+}
+
+.v2-mode-seg-btn.active {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.v2-mode-seg-btn.work.active {
+  background: var(--accent-teal-soft);
+  color: var(--accent-teal);
+  box-shadow: inset 0 0 0 1px var(--accent-teal-border);
+}
+
+.v2-mode-seg-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .v2-pop-wrap {
@@ -14111,6 +14173,9 @@ button {
   .v2-ctx-gauge-btn,
   .v2-send-btn,
   .v2-grounding-toggle,
+  .v2-mode-seg,
+  .v2-mode-seg-btn,
+  .v2-mode-pill,
   .v2-ghost-pill,
   .v2-btn-pill,
   .v2-snippet-chip,
@@ -14175,6 +14240,9 @@ button {
   .v2-ctx-gauge-btn,
   .v2-send-btn,
   .v2-grounding-toggle,
+  .v2-mode-seg,
+  .v2-mode-seg-btn,
+  .v2-mode-pill,
   .v2-ghost-pill,
   .v2-btn-pill,
   .v2-snippet-chip,

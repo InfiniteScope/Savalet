@@ -1476,3 +1476,16 @@ test("composer dock equalizes height, supports arbitrary local quick-attach, and
   assert.match(styles, /\.v2-resize-sash-left::after\s*\{\s*right:\s*-1px/);
   assert.match(styles, /\.v2-resize-sash-right::after\s*\{\s*left:\s*-1px/);
 });
+
+test("composer bar wires owner-only Chat/Work mode switcher and escalation metadata", () => {
+  const composer = clientSource("components/ComposerBar.tsx");
+  assert.match(composer, /role="radiogroup"/);
+  assert.match(composer, /interactionMode === "work"/);
+  assert.match(composer, />\s*Chat\s*</);
+  assert.match(composer, />\s*Work\s*</);
+
+  const app = clientSource("App.tsx");
+  assert.match(app, /interaction_mode:\s*interactionMode/);
+  assert.match(app, /mode\.switch_to_work/);
+  assert.match(app, /Chat → Work/);
+});

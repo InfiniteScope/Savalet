@@ -31,6 +31,7 @@ import {
   buildSessionHistoryEnvelopeParts,
   buildSystemRules,
   evidenceSummary,
+  formatEvidenceList,
   generateWithTrace,
   isEvidenceLike,
   isRecord,
@@ -247,10 +248,19 @@ export async function handleAgentLoop(
   decision: RouteDecision,
   meter: UsageMeter,
   start: number,
+  extra?: { escalationReason?: string; initialEvidences?: readonly Evidence[] },
 ): Promise<RouteOutcome> {
   const scopes = effectiveVisibleScopes(ctx);
   const warnings: string[] = [];
   const collected = new Map<string, Evidence>();
+  for (const evidence of extra?.initialEvidences ?? []) {
+    if (isEvidenceLike(evidence) && evidence.source_type !== "web" && scopes.includes(evidence.visibility)) {
+      collected.set(evidence.evidence_id, evidence);
+    }
+  }
+  const initialEvidenceBlock = collected.size > 0
+    ? `Chat 已检索的证据：\n${formatEvidenceList([...collected.values()])}`
+    : undefined;
   const deniedCounts = new Map<string, number>();
   const budget = decision.budget;
   const explicitInstruction = isExplicitRememberMessage(ctx.message);
@@ -336,6 +346,10 @@ export async function handleAgentLoop(
         ...ownerProfile.domain_suffix,
         ...(workspaceSkeleton ? [workspaceSkeleton] : []),
         ...pluginNotes,
+        ...(extra?.escalationReason
+          ? [`本次由 Chat 模式临时升档至 Work 模式（原因：${extra.escalationReason}），请直接调用合适工具完成任务并给出最终答复。`]
+          : []),
+        ...(initialEvidenceBlock ? [initialEvidenceBlock] : []),
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
         observations.length > 0
@@ -462,13 +476,27 @@ export async function handleAgentLoop(
     warnings.push("BUDGET_EXHAUSTED");
   }
 
-  const evidences = [...collected.values()].slice(0, MAX_PROMPT_EVIDENCE);
+  // Seeded Chat hits must not crowd out citations from subsequent Work tool results.
+  const collectedEvidences = [...collected.values()];
+  const evidences = extra?.escalationReason
+    ? collectedEvidences
+    : collectedEvidences.slice(0, MAX_PROMPT_EVIDENCE);
   let text: string;
   let claimedEvidenceIds: string[] = [];
   let showDenialNotice = deniedCounts.size > 0;
 
   if (pendingApproval) {
     text = `操作需要人工确认后才能继续：${pendingApproval}`;
+  } else if (
+    ctx.strict_grounding === true &&
+    completed &&
+    !explicitSaved &&
+    evidences.length === 0 &&
+    !lastLlmError &&
+    !repeatedDenial
+  ) {
+    warnings.push("NO_EVIDENCE_FOUND");
+    text = "当前已开启「仅限知识库内回答」，在可见范围内未检索到相关证据，未生成无依据内容。";
   } else if (completed && finalText.length > 0) {
     const parsed = parseModelAnswer(
       finalText,

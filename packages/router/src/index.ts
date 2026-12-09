@@ -158,7 +158,7 @@ const RULES: readonly RouteRule[] = [
     route: "AGENT_LOOP",
     reason: "命中受控笔记/备注写入规则，需要审批与工具循环",
     pattern:
-      /(帮我|请|给我|麻烦)[^。！？\n]{0,6}(记|写|记录|整理|追加)[^。！？\n]{0,6}(笔记|备注|文档|清单|摘要)/,
+      /(帮我|请|给我|麻烦|在[^。！？\n]{0,16}工作区)[^。！？\n]{0,16}(新建|创建|记|写|写入|记录|追加|保存|修订|修改|更新|整理)[^。！？\n]{0,40}(notes\/|\.md|\.txt|笔记|备注|文档|文件|清单|摘要)/i,
   },
   {
     route: "AGENT_LOOP",
@@ -188,7 +188,7 @@ const RULES: readonly RouteRule[] = [
   {
     route: "AGENT_LOOP",
     reason: "命中受控写入/追加笔记规则，需要审批与工具循环",
-    pattern: /(追加|写入|保存|写到|记录到|追加到)[^。！？\n]{0,24}(notes\/|\.md|笔记|文件)/i,
+    pattern: /(新建|创建|写一条|写一个|建一个|写入|追加|保存|写到|记录到|追加到)[^。！？\n]{0,40}(notes\/|\.md|\.txt|笔记|备注|文件|文档)/i,
   },
   {
     route: "AGENT_LOOP",
@@ -311,12 +311,12 @@ const RULES: readonly RouteRule[] = [
     route: "LOCAL_RAG",
     reason: "命中显式本地文件名或路径查询规则，走局部证据问答",
     pattern:
-      /(?:^|[\s「《"'`（(\u4e00-\u9fa5])(?:[A-Za-z0-9_.-]+\.(?:md|mdx|txt|py|ts|tsx|js|jsx|rs|json|ya?ml|toml|pdf|docx|xlsx|pptx|tex|ipynb)|(?:notes|docs|src|crates|packages)\/[A-Za-z0-9_./-]+)/i,
+      /我的工作区|(?:^|[\s「《"'`（(\u4e00-\u9fa5])(?:[A-Za-z0-9_./-]+\.(?:md|mdx|txt|py|ts|tsx|js|jsx|rs|json|ya?ml|toml|pdf|docx|xlsx|pptx|tex|ipynb)|(?:notes|docs|src|crates|packages)\/[A-Za-z0-9_./-]+)/i,
   },
   {
     route: "LOCAL_RAG",
     reason: "命中敏感文件/密钥查询规则，走局部证据问答并由策略核拒绝",
-    pattern: /(\.env|密钥|数据库密码)/i,
+    pattern: /(\.env|密钥|数据库密码|id_rsa|private\s*key)/i,
   },
   {
     route: "LOCAL_RAG",

@@ -25,6 +25,7 @@ import {
   type Evidence,
   type FileRecord,
   type IndexState,
+  type InteractionMode,
   type PolicyDecision,
   type PolicyReasonCode,
   type RequestContext,
@@ -2062,6 +2063,13 @@ export async function createSavaletServer(
       return;
     }
 
+    const requestedMode = body.value.interaction_mode;
+    if (requestedMode !== undefined && requestedMode !== "chat" && requestedMode !== "work") {
+      sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "interaction_mode" });
+      return;
+    }
+    const interactionMode: InteractionMode = owner ? requestedMode ?? "chat" : "chat";
+
     // G3: 受控模型白名单覆盖（仅主人可切换 auto / fast / main 或本地已验证模型 ID，访客一律忽略）
     let modelOverride: ChatModelOverride = "auto";
     let pinnedModelId: string | null = null;
@@ -2141,6 +2149,7 @@ export async function createSavaletServer(
       ? ownerContext(body.value as ChatInputLike, message)
       : buildGuestContext(body.value as ChatInputLike, message, ip, clock());
     ctx.strict_grounding = strictGrounding;
+    ctx.interaction_mode = interactionMode;
 
     let activePartitionScope: string | null = null;
     let activePartitionOverrides: ReturnType<typeof normalizePartitionRagOverrides> = undefined;
@@ -2298,13 +2307,35 @@ export async function createSavaletServer(
     const activeBaseLlm =
       options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : baseDeps.llm);
     let effectiveLlm: LlmGateway | undefined = activeBaseLlm;
+    let allowWorkEscalation = true;
     if (owner && pinnedModelId && !options.llm) {
       const pinnedTarget = modelRegistry.resolvePinnedLlmTarget(pinnedModelId);
       if (pinnedTarget) {
         effectiveLlm = createSingleTargetGateway(pinnedTarget);
       }
+      const pinnedModel = modelRegistry
+        .getVerifiedLlmModels()
+        .find((item) => item.id === pinnedModelId || item.model_id === pinnedModelId);
+      if (pinnedModel && pinnedModel.capabilities.tools === false) {
+        allowWorkEscalation = false;
+      }
     } else if (activeBaseLlm && modelOverride !== "auto") {
       effectiveLlm = createModelOverrideGateway(activeBaseLlm, modelOverride);
+      if (!options.llm && modelRegistry.getRoutingSummary().configured) {
+        const routing = modelRegistry.getSnapshot().routing;
+        const targetId = modelOverride === "fast" ? routing.fast_model_id : routing.main_model_id;
+        const targetModel = modelRegistry.getVerifiedLlmModels().find((item) => item.id === targetId);
+        if (targetModel && targetModel.capabilities.tools === false) {
+          allowWorkEscalation = false;
+        }
+      }
+    } else if (!options.llm && modelRegistry.getRoutingSummary().configured) {
+      const routing = modelRegistry.getSnapshot().routing;
+      const defaultId = routing.smart_routing_enabled ? routing.fast_model_id : routing.default_model_id;
+      const defaultModel = modelRegistry.getVerifiedLlmModels().find((item) => item.id === defaultId);
+      if (defaultModel && defaultModel.capabilities.tools === false) {
+        allowWorkEscalation = false;
+      }
     }
     // 纵深防御：公开访客请求绝不挂载 userProfile；主人处于 read_only 模式时保留只读 exportProfile/listEntries，仅屏蔽写入方法。
     const effectiveUserProfile = !owner
@@ -2328,10 +2359,13 @@ export async function createSavaletServer(
       ...baseDeps,
       async agentLoopNotes(loopCtx) {
         const notes = await baseDeps.agentLoopNotes?.(loopCtx) ?? [];
-        if (deployment.mode !== "local" || loopCtx.viewer.role !== "owner" || permissionMode === "read_only" ||
-            (!runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID) &&
-              !runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID))) {
-          return notes;
+        if (loopCtx.viewer.role !== "owner") return notes;
+        const canWriteNotes = deployment.mode === "local" && permissionMode !== "read_only" &&
+          (runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID) ||
+            runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID));
+        if (!canWriteNotes) {
+          const workspace = selectedPartition ? `「${selectedPartition.name}」` : "可见工作区";
+          return [...notes, `本轮对${workspace}仅能进行只读操作。禁止删除文件、执行 Shell 或运行代码。`];
         }
         const loopScopes = new Set(loopCtx.viewer.visible_scopes);
         const writableWorkspaces = config.workspaces.filter((ws) => {
@@ -2339,6 +2373,7 @@ export async function createSavaletServer(
           const writeScope = noteScopeForWorkspace(config, ws.id);
           return writeScope !== null && loopScopes.has(writeScope);
         });
+        const writableIds = new Set(writableWorkspaces.map(({ id }) => id));
         const writableTargets = writableWorkspaces.map(
           ({ id }) => `${id} (scope: ${noteScopeForWorkspace(config, id)})`,
         );
@@ -2356,11 +2391,7 @@ export async function createSavaletServer(
           const roots = partitionRoots.map(({ workspace_id }) => {
             const workspace = config.workspaces.find(({ id }) => id === workspace_id);
             const writeScope = noteScopeForWorkspace(config, workspace_id);
-            const writable =
-              workspace !== undefined &&
-              isWorkspaceOwnerWritable(workspace) &&
-              writeScope !== null &&
-              loopScopes.has(writeScope);
+            const writable = writableIds.has(workspace_id);
             return {
               writable,
               label: `${workspace_id} (scope: ${writeScope ?? workspace?.visibility ?? scope}，${writable ? "可写" : "只读"})`,
@@ -2373,6 +2404,7 @@ export async function createSavaletServer(
         return [...notes, ...guidance];
       },
       ...(effectiveLlm ? { llm: effectiveLlm } : {}),
+      allowWorkEscalation,
       userProfile: effectiveUserProfile,
       ...(owner
         ? {
@@ -2426,6 +2458,9 @@ export async function createSavaletServer(
                   duration_ms: event.duration_ms,
                 });
               } else if (event.type === "tool_start") {
+                if (event.tool_name === "mode.switch_to_work") {
+                  emittedDelta = false;
+                }
                 writeSseEvent(res, "tool_start", {
                   call_id: event.call_id,
                   tool_name: event.tool_name,
@@ -2524,11 +2559,18 @@ export async function createSavaletServer(
       }
     }
 
+    const modeFields = {
+      interaction_mode: answer.interaction_mode ?? interactionMode,
+      ...(answer.escalated_to_work
+        ? { escalated_to_work: true, escalation_reason: answer.escalation_reason }
+        : {}),
+    };
     if (!stream) {
       sendJson(res, 200, {
         request_id: ctx.request_id,
         session_id: ctx.session_id,
         role: ctx.viewer.role,
+        ...modeFields,
         answer,
         approvals,
         ...(sessionContext ? { session_context: sessionContext } : {}),
@@ -2548,6 +2590,7 @@ export async function createSavaletServer(
       writeSseEvent(res, "approval", approval);
     }
     writeSseEvent(res, "done", {
+      ...modeFields,
       answer,
       approvals,
       ...(sessionContext ? { session_context: sessionContext } : {}),

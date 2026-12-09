@@ -113,6 +113,9 @@ export interface AnswerPayload {
   calibration?: EvidenceCalibration;
   text?: string;
   route?: string;
+  interaction_mode?: ChatInteractionMode;
+  escalated_to_work?: boolean;
+  escalation_reason?: string;
   evidence_ids?: string[];
   evidences?: EvidenceSummary[];
   /** 模型思考过程（脱敏后），供前端折叠展示。 */
@@ -151,6 +154,12 @@ export interface ChatMessage {
   routeReason?: string;
   /** 本次回答使用的模型档位。 */
   modelTier?: string;
+  /** 本轮交互模式（Chat 对话 / Work 工作）。 */
+  interactionMode?: ChatInteractionMode;
+  /** 本轮是否由 Chat 自动临时升档至 Work 执行。 */
+  escalatedToWork?: boolean;
+  /** 临时升档至 Work 的原因说明。 */
+  escalationReason?: string;
   /** 对话中捕捉到的轻量偏好建议（仅主人展示，可一键采纳或忽略）。 */
   profileHints?: ProfileHint[];
 }
@@ -317,6 +326,9 @@ export interface ChatStreamStart {
 
 export interface ChatStreamDone {
   answer?: AnswerPayload;
+  interaction_mode?: ChatInteractionMode;
+  escalated_to_work?: boolean;
+  escalation_reason?: string;
   approvals?: PendingApproval[];
   profile_hints?: ProfileHint[];
   session_context?: {
@@ -538,6 +550,7 @@ export interface SessionCompactPayload {
 }
 
 export type ChatModelOverride = string;
+export type ChatInteractionMode = "chat" | "work";
 export type ChatPermissionMode = "controlled_write" | "auto_write" | "read_only";
 
 export type LlmProtocol = "openai" | "anthropic" | "gemini";

@@ -104,6 +104,8 @@ export interface SessionWindow {
   auto_compact_threshold?: number;
 }
 
+export type InteractionMode = "chat" | "work";
+
 export interface RequestContext {
   request_id: string;
   session_id: string;
@@ -112,6 +114,7 @@ export interface RequestContext {
   viewer: ViewerIdentity;
   location: RequestLocation;
   session_window?: SessionWindow;
+  interaction_mode?: InteractionMode;
   /**
    * 仅限知识库内回答（严格取证模式）：
    * - 公开访客由控制面强制严格模式；
@@ -383,6 +386,9 @@ export interface EvidenceCalibration {
 export interface Answer {
   text: string;
   route: RouteKind;
+  interaction_mode?: InteractionMode;
+  escalated_to_work?: boolean;
+  escalation_reason?: string;
   evidence_ids: string[];
   /** 可选：经终审校验且脱敏后的证据摘要，供 WebUI 悬停预览与证据抽屉使用。 */
   evidences?: EvidenceSummary[];

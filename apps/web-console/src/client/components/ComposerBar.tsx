@@ -10,6 +10,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
 import type {
+  ChatInteractionMode,
   ChatModelOverride,
   ChatPermissionMode,
   KnowledgePartitionInfo,
@@ -39,6 +40,8 @@ export interface ComposerBarProps {
   onToggleSmartRouting: (enabled: boolean) => void;
   onToggleModelFavorite: (modelId: string, favorite: boolean) => void;
   onOpenModelSettings: () => void;
+  interactionMode: ChatInteractionMode;
+  onInteractionModeChange: (mode: ChatInteractionMode) => void;
   permissionMode: ChatPermissionMode;
   onPermissionModeChange: (mode: ChatPermissionMode) => void;
   partitions: KnowledgePartitionInfo[];
@@ -84,6 +87,8 @@ export function ComposerBar({
   onToggleSmartRouting,
   onToggleModelFavorite,
   onOpenModelSettings,
+  interactionMode,
+  onInteractionModeChange,
   permissionMode,
   onPermissionModeChange,
   partitions,
@@ -261,6 +266,43 @@ export function ComposerBar({
             <div className="v2-composer-tools-left">
               {canManage ? (
                 <>
+                  <div
+                    className="v2-mode-seg"
+                    role="radiogroup"
+                    aria-label="对话与工作模式"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={interactionMode === "chat"}
+                      disabled={streaming}
+                      className={
+                        interactionMode === "chat"
+                          ? "v2-mode-seg-btn active"
+                          : "v2-mode-seg-btn"
+                      }
+                      title="Chat 对话模式：轻快问答与知识检索；当模型判断需要工作区工具时可自动临时切换至 Work 执行"
+                      onClick={() => onInteractionModeChange("chat")}
+                    >
+                      Chat
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={interactionMode === "work"}
+                      disabled={streaming}
+                      className={
+                        interactionMode === "work"
+                          ? "v2-mode-seg-btn work active"
+                          : "v2-mode-seg-btn work"
+                      }
+                      title="Work 工作模式：直接启用受控工具循环，主动探查当前工作区目录、精读文档或受控写入笔记"
+                      onClick={() => onInteractionModeChange("work")}
+                    >
+                      Work
+                    </button>
+                  </div>
+
                   <input
                     ref={fileInputRef}
                     type="file"
