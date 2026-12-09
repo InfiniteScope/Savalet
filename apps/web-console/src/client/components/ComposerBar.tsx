@@ -45,14 +45,16 @@ export interface ComposerBarProps {
   permissionMode: ChatPermissionMode;
   onPermissionModeChange: (mode: ChatPermissionMode) => void;
   partitions: KnowledgePartitionInfo[];
+  /** 未入长期知识库索引、仅作工作目录（catalog-only）的工作区 ID 集合。 */
+  workOnlyWorkspaceIds?: ReadonlySet<string>;
   activePartitionId: string;
   defaultPartitionId: string | null;
   onSelectPartition: (partitionId: string) => void;
   /** 本机主人允许直接从对话工作区浮层选择/挂载任意安全本地目录。 */
   canPickLocalWorkspace?: boolean;
   attachingWorkspace?: boolean;
-  onPickLocalWorkspace?: (allowOwnerWrite: boolean) => Promise<boolean>;
-  onAttachWorkspacePath?: (path: string, allowOwnerWrite: boolean) => Promise<boolean>;
+  onPickLocalWorkspace?: (indexIntoKb: boolean) => Promise<boolean>;
+  onAttachWorkspacePath?: (path: string, indexIntoKb: boolean) => Promise<boolean>;
   strictGrounding: boolean;
   onStrictGroundingChange: (strict: boolean) => void;
   attachments: UploadedAttachment[];
@@ -92,6 +94,7 @@ export function ComposerBar({
   permissionMode,
   onPermissionModeChange,
   partitions,
+  workOnlyWorkspaceIds,
   activePartitionId,
   defaultPartitionId,
   onSelectPartition,
@@ -114,7 +117,7 @@ export function ComposerBar({
   const [manualPathOpen, setManualPathOpen] = useState(false);
   const [manualPath, setManualPath] = useState("");
   const [manualPathError, setManualPathError] = useState<string | null>(null);
-  const [allowWriteOnAttach, setAllowWriteOnAttach] = useState(false);
+  const [indexIntoKbOnAttach, setIndexIntoKbOnAttach] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -122,7 +125,7 @@ export function ComposerBar({
     if (openMenu !== "workspace") {
       setManualPathOpen(false);
       setManualPathError(null);
-      setAllowWriteOnAttach(false);
+      setIndexIntoKbOnAttach(false);
     }
   }, [openMenu]);
 
@@ -198,7 +201,7 @@ export function ComposerBar({
     if (!onPickLocalWorkspace || attachingWorkspace) return;
     setManualPathError(null);
     try {
-      const ok = await onPickLocalWorkspace(allowWriteOnAttach);
+      const ok = await onPickLocalWorkspace(indexIntoKbOnAttach);
       if (ok) {
         setOpenMenu(null);
       }
@@ -216,7 +219,7 @@ export function ComposerBar({
     }
     setManualPathError(null);
     try {
-      const ok = await onAttachWorkspacePath(trimmed, allowWriteOnAttach);
+      const ok = await onAttachWorkspacePath(trimmed, indexIntoKbOnAttach);
       if (ok) {
         setManualPath("");
         setManualPathOpen(false);
@@ -547,13 +550,21 @@ export function ComposerBar({
                     </button>
                     {partitions.map((partition) => {
                       const isDefaultNotes = partition.roots.some((r) => r.is_default_notes);
+                      const isWorkOnly =
+                        partition.roots.length > 0 &&
+                        Boolean(workOnlyWorkspaceIds) &&
+                        partition.roots.every((r) => workOnlyWorkspaceIds!.has(r.workspace_id));
                       const hasWritable =
                         !partition.protected && partition.roots.some((r) => r.allow_owner_write);
                       const statusTag = isDefaultNotes
                         ? "默认笔记区"
-                        : hasWritable
-                          ? "可修订"
-                          : "只读";
+                        : isWorkOnly
+                          ? hasWritable
+                            ? "工作目录 · 可写"
+                            : "工作目录 · 只读"
+                          : hasWritable
+                            ? "可修订"
+                            : "只读";
                       const isSelected = activePartitionId === partition.id;
                       const isRemembered = defaultPartitionId === partition.id;
                       return (
@@ -583,7 +594,9 @@ export function ComposerBar({
                               {isRemembered ? <span className="v2-ws-mem-badge">默认</span> : null}
                             </span>
                             <span className="v2-pop-item-desc">
-                              {partition.roots.length} 目录 · 已索引 {partition.indexed_count}/{partition.file_count} 文档
+                              {isWorkOnly
+                                ? `${partition.roots.length} 目录 · 仅作工作目录（不入长期知识库索引）`
+                                : `${partition.roots.length} 目录 · 已索引 ${partition.indexed_count}/${partition.file_count} 文档`}
                             </span>
                           </span>
                           <span className="v2-pop-check">✓</span>
@@ -596,11 +609,11 @@ export function ComposerBar({
                       <label className="v2-ws-write-opt">
                         <input
                           type="checkbox"
-                          checked={allowWriteOnAttach}
+                          checked={indexIntoKbOnAttach}
                           disabled={attachingWorkspace}
-                          onChange={(event) => setAllowWriteOnAttach(event.target.checked)}
+                          onChange={(event) => setIndexIntoKbOnAttach(event.target.checked)}
                         />
-                        <span>允许在此目录写入笔记（默认只读）</span>
+                        <span>同时加入长期知识库并建立索引（默认仅作可读写工作目录）</span>
                       </label>
                       <div className="v2-ws-pop-actions">
                         <button
@@ -699,7 +712,7 @@ export function ComposerBar({
                     <span className="v2-pop-item-info">
                       <span className="v2-pop-item-title">受控写入 · 逐次确认</span>
                       <span className="v2-pop-item-desc">
-                        向已授权笔记目录发起提案，每次写盘前强制人工确认
+                        向已授权可写目录发起笔记/纯文本源码提案，每次写盘前强制人工确认
                       </span>
                     </span>
                     <span className="v2-pop-check">✓</span>
@@ -723,7 +736,7 @@ export function ComposerBar({
                           <span className="v2-auto-badge">Bypass</span>
                         </span>
                         <span className="v2-pop-item-desc">
-                          对已授权可写目录的 .md/.txt 笔记免确认直接落盘并留备份；仍禁止删文件、改只读目录与 Shell
+                          对已授权可写目录的笔记与纯文本源码免确认直接落盘并留备份；仍禁止删文件、写敏感配置与改只读目录
                         </span>
                       </span>
                       <span className="v2-pop-check">✓</span>

@@ -26,6 +26,7 @@ import type { WebToolsService } from "@savalet/web-tools";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
 import { noteScopeForWorkspace, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
+import { createWorkspaceTools } from "./workspace-tools.ts";
 
 /**
  * 组装控制面运行时：核心只读工具 + 内置插件 + 策略审计。
@@ -35,6 +36,7 @@ import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./p
  */
 
 export interface PluginRuntimeOptions {
+  cwd?: string;
   plugin_settings?: PluginSettingsStore;
   audit?: AuditTrail;
   services?: Record<string, unknown>;
@@ -176,7 +178,7 @@ export async function createPluginRuntime(
     max_content_chars: 2400,
     max_items: 20,
   });
-  const coreTools = createCoreToolAdapters(ipc, { evidence_text_chars: 1600 });
+  const coreTools = [...createCoreToolAdapters(ipc, { evidence_text_chars: 1600 }), ...createWorkspaceTools(config, ipc, options.cwd)];
   const reserved = new Set<string>();
   for (const tool of coreTools) {
     tools.register(tool);

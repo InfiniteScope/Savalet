@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, writeFileSync, type Stats,
+} from "node:fs";
 import { dirname, extname, isAbsolute, relative, resolve } from "node:path";
 import type {
   PluginManifest,
@@ -11,6 +13,7 @@ import type {
 import {
   checkRelativePathSafety,
   effectiveVisibleScopes,
+  SAFE_WRITABLE_TEXT_EXTENSIONS as DEFAULT_ALLOWED_EXTENSIONS,
   type PluginToolDefinition,
   type SavaletPlugin,
 } from "@savalet/plugin-host";
@@ -45,7 +48,6 @@ export const localNotesManifest: PluginManifest = {
 };
 
 const DEFAULT_FORBIDDEN_WORKSPACES = ["ws_blog_public"];
-const DEFAULT_ALLOWED_EXTENSIONS = [".md", ".markdown", ".txt"];
 const DEFAULT_MAX_CONTENT_BYTES = 256 * 1024;
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 
@@ -180,7 +182,7 @@ function result(
 
 function isSafeExtension(relPath: string, allowed: readonly string[]): boolean {
   const extension = extname(relPath).toLowerCase();
-  return extension.length > 0 && allowed.includes(extension);
+  return DEFAULT_ALLOWED_EXTENSIONS.includes(extension) && allowed.includes(extension);
 }
 
 /**
@@ -210,6 +212,37 @@ function assertNoSymlinkComponents(root: string, target: string): boolean {
     if (!isLast && !info.isDirectory()) return false;
   }
   return true;
+}
+
+function appendExistingText(root: string, target: string, existing: Stats, content: string): boolean {
+  const fd = openSync(target, constants.O_RDWR | constants.O_APPEND |
+    (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.dev !== existing.dev || info.ino !== existing.ino) return false;
+    const buffer = Buffer.alloc(64 * 1024);
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    // Read the original bytes through the same descriptor used to append.
+    for (let offset = 0; offset < info.size;) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, info.size - offset), offset);
+      if (count === 0) return false;
+      const bytes = buffer.subarray(0, count);
+      if (bytes.includes(0)) return false;
+      try {
+        decoder.decode(bytes, { stream: offset + count < info.size });
+      } catch {
+        return false;
+      }
+      offset += count;
+    }
+    if (!assertNoSymlinkComponents(root, target) || fstatSync(fd).size !== info.size) return false;
+    const current = lstatSync(target);
+    if (current.dev !== info.dev || current.ino !== info.ino) return false;
+    writeFileSync(fd, content, "utf8");
+    return true;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -270,6 +303,8 @@ export async function executeApprovedNoteWrite(
     !WORKSPACE_ID_PATTERN.test(workspaceId) ||
     scope.length === 0 ||
     content.length === 0 ||
+    content.includes("\0") ||
+    !content.isWellFormed() ||
     Buffer.byteLength(content, "utf8") > maxBytes
   ) {
     return result("denied", "INVALID_ARGUMENTS", baseDraft.rel_path, 0, baseDraft, deps);
@@ -412,11 +447,14 @@ export async function executeApprovedNoteWrite(
   }
 
   try {
-    writeFileSync(target, content, {
-      encoding: "utf8",
-      flag: mode === "append" ? "a" : "wx",
-      mode: 0o600,
-    });
+    if (existing) {
+      if (!appendExistingText(rootReal, target, existing, content)) {
+        baseDraft.reason_code = "PATH_FORBIDDEN";
+        return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
+      }
+    } else {
+      writeFileSync(target, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    }
   } catch (error) {
     const code =
       error && typeof error === "object" && "code" in error
@@ -485,7 +523,17 @@ export function createLocalNotesPlugin(
     _ctx: RequestContext,
     args: Record<string, unknown>,
   ): Promise<ToolResult> {
-    const relPath = typeof args.rel_path === "string" ? args.rel_path.slice(0, 200) : "";
+    const path = checkRelativePathSafety(String(args.rel_path ?? ""));
+    if (!path.normalized || !isSafeExtension(path.normalized, DEFAULT_ALLOWED_EXTENSIONS)) {
+      return {
+        call_id: "",
+        status: "denied",
+        content: { reason_code: "PATH_FORBIDDEN" },
+        evidence_ids: [],
+        truncated: false,
+      };
+    }
+    const relPath = path.normalized.slice(0, 200);
     return {
       call_id: "",
       status: "pending_approval",
@@ -503,7 +551,7 @@ export function createLocalNotesPlugin(
     name: LOCAL_NOTES_TOOL_NAME,
     action: "note.write",
     description:
-      "请求向本地受控工作区写入一条笔记/备注；必须经主人逐次确认，确认前不会写盘。",
+      "在本地授权可写工作区创建或追加笔记、纯文本源码和数据文件。受控写入模式需主人确认。",
     parameters: {
       type: "object",
       properties: {

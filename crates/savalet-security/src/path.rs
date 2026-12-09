@@ -149,9 +149,19 @@ fn is_windows_reserved_name(part: &str) -> bool {
     RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name))
 }
 
-fn is_note_extension(file_name: &str) -> bool {
-    let name = file_name.to_lowercase();
-    name.ends_with(".md") || name.ends_with(".markdown") || name.ends_with(".txt")
+fn is_safe_writable_text_extension(path: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "md", "markdown", "txt", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "go",
+        "c", "h", "cpp", "hpp", "java", "json", "yaml", "yml", "toml", "csv", "tsv", "sql",
+        "html", "css", "scss", "xml", "svg", "tex", "ini", "cfg", "sh", "ps1", "bat",
+    ];
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXTENSIONS
+                .iter()
+                .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+        })
 }
 
 /// 纯词法边界检查（不接触磁盘，供不需要真实文件存在的调用方使用）。
@@ -189,16 +199,11 @@ pub fn resolve_path(
     }
 
     let (normalized, rel) = normalize_relative_path(rel_path, policy)?;
-    let file_name = normalized
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| deny(PolicyReasonCode::PathForbidden))?;
-
     if op == PathOperation::WriteNote {
         // 禁止对公开作用域写笔记；仅允许主人私有（owner-private）或工作区作用域（ws:*），且仅限文本扩展名。
         let writable_scope =
             workspace.visibility == "owner-private" || workspace.visibility.starts_with("ws:");
-        if !writable_scope || !is_note_extension(file_name) {
+        if !writable_scope || !is_safe_writable_text_extension(&normalized) {
             return Err(deny(PolicyReasonCode::PathForbidden));
         }
     }
@@ -206,6 +211,21 @@ pub fn resolve_path(
     let root = canonical_workspace_root(workspace)
         .map_err(|_| deny(PolicyReasonCode::PolicyError))?;
     let candidate = root.join(&normalized);
+
+    if op == PathOperation::WriteNote {
+        let mut current = root.clone();
+        for part in normalized.iter() {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(info) if info.file_type().is_symlink() => {
+                    return Err(deny(PolicyReasonCode::PathForbidden));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err(deny(PolicyReasonCode::PolicyError)),
+            }
+        }
+    }
 
     // 用 symlink_metadata 区分“不存在”和“损坏的软链接”。
     match std::fs::symlink_metadata(&candidate) {

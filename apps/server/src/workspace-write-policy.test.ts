@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -418,6 +418,7 @@ test("workspace and partition creation keep mounted roots read-only unless expli
         response.body.partition.roots[0].workspace_id;
       const expected = allowOwnerWrite === true;
       assert.equal(live.get(id)?.allow_owner_write, expected);
+      assert.equal(live.get(id)?.default_depth, "deep-index");
       assert.equal((await root(id)).allow_owner_write, expected);
       assert.equal(persisted().find((entry) => entry.id === id)?.allow_owner_write, expected);
     }
@@ -451,6 +452,7 @@ test("agent loop write guidance is live, plugin-gated and restricted to local ow
       const localWithPlugin = !("serverMode" in options) && (options.localNotes || options.research);
       const ownerGlobal = await guidance(true);
       const owner = await guidance(true, mountedPartition.id);
+      assert.match(owner.suffix, /workspace\.list_files.*workspace\.read_file.*catalog-only/);
       if (!localWithPlugin) {
         assert.equal(ownerGlobal.line, undefined);
         assert.equal(owner.line, undefined);
@@ -459,7 +461,9 @@ test("agent loop write guidance is live, plugin-gated and restricted to local ow
       }
       assert.ok(ownerGlobal.line);
       assert.match(ownerGlobal.line, /ws_local_notes \(scope: ws:local_notes\)/);
-      assert.match(ownerGlobal.line, /\.md \/ \.markdown \/ \.txt.*禁止执行 Shell 或运行代码.*人工明确确认/);
+      assert.match(ownerGlobal.line, /\.md、\.txt、\.py、\.ts.*人工明确确认.*Shell 命令或代码/);
+      assert.equal(ownerGlobal.line.includes("local_notes.write"), options.localNotes);
+      assert.equal(ownerGlobal.line.includes("research.patch_note"), options.research);
       assert.doesNotMatch(ownerGlobal.line, /ws_mounted|ws_public/);
       assert.ok(owner.line);
       assert.match(owner.line, /当前可写工作区（workspace_id 和 scope）：无/);
@@ -613,6 +617,28 @@ test("explicit Work calls catalog and note tools under the turn and workspace wr
   assert.equal(llm.calls[0]?.budget.model_tier, "main");
   assert.ok(!llm.calls[0]?.options.tools?.some(({ name }) => name === "switch_to_work"));
 
+  const directPath = join(cwd, "work-folder");
+  mkdirSync(directPath);
+  writeFileSync(join(directPath, "main.py"), "print(42)\n");
+  const attached = await request("POST", QUICK_ATTACH, { path: directPath });
+  assert.equal(attached.status, 200);
+  const workspace_id = attached.body.workspace.id;
+  assert.equal(attached.body.workspace.default_depth, "catalog-only");
+  for (const [tool_name, args] of [
+    ["workspace.list_files", {}],
+    ["workspace.read_file", { rel_path: "main.py" }],
+  ] as const) {
+    const from = llm.calls.length;
+    nextCall = { call_id: "direct", tool_name, arguments: { workspace_id, ...args } };
+    const reply = await request("POST", "/api/chat", {
+      message: "检查工作目录", interaction_mode: "work", permission_mode: "read_only",
+      partition_id: attached.body.partition.id,
+    });
+    assert.equal(reply.status, 200);
+    assert.ok(llm.calls[from]?.options.tools?.some(({ name }) => name === tool_name));
+    assert.equal(reply.body.answer.trace.find((step: { call_id: string }) => step.call_id === "direct")?.status, "success");
+  }
+
   for (const [permission, workspace, directory, status] of [
     ["controlled_write", DEFAULT_ID, DEFAULT_PATH, "pending_approval"],
     ["auto_write", DEFAULT_ID, DEFAULT_PATH, "success"],
@@ -762,8 +788,8 @@ test("auto_write creates and patches notes in the agent loop with IPC checks, au
 
     assert.equal(llm.calls.length - from, 2);
     const instructions = llm.calls[from]!.envelope.dynamic_suffix.join("\n");
-    assert.match(instructions, /auto_write（自动写入·免确认）.*\.md \/ \.markdown \/ \.txt.*审计日志.*\.savalet-bak/);
-    assert.match(instructions, /禁止删除文件、写入只读或公开工作区、写入非文本后缀文件、执行 Shell 或运行代码/);
+    assert.match(instructions, /\.py、\.ts.*\.savalet-bak.*auto_write（自动写入·免确认）.*审计日志/);
+    assert.match(instructions, /禁止删除文件、写入只读或公开工作区、写入 \.env、密钥或二进制文件，以及执行任意 Shell 命令或代码/);
     const observation = llm.calls[from + 1]!.envelope.dynamic_suffix.find((line) => line.startsWith("已有工具观察"));
     const outcome = JSON.parse(observation!.slice(observation!.indexOf("{")));
     const { backup_path } = outcome.content;
@@ -817,20 +843,14 @@ function autoWriteChat(tool_name: string, args: Record<string, unknown>) {
   return { permission_mode: "auto_write", message: JSON.stringify({ call_id: "auto", tool_name, arguments: args }) };
 }
 
-test("quick-attach registers a writable partition for immediate controlled and auto note writes", async (t) => {
+test("quick-attach defaults to a writable catalog-only partition and supports source writes and patches", async (t) => {
   const results: ToolResult[] = [];
   const { cwd, config, request, live, persisted, root, server } = await start(t, {
     handler: toolProbe(results), persistSessions: true,
   });
   const path = join(cwd, "project");
   mkdirSync(path);
-  const largeFile = join(path, "large.md");
-  writeFileSync(largeFile, "");
-  truncateSync(largeFile, 3 * 1024 * 1024);
-
-  const reply = await request("POST", QUICK_ATTACH, {
-    path, name: " Project ", allow_owner_write: true, embedding_policy: "embed_all",
-  });
+  const reply = await request("POST", QUICK_ATTACH, { path, name: " Project " });
   assert.equal(reply.status, 200);
   const { already_existed, workspace, partition, scan, workspaces, persisted: saved } = reply.body;
   assert.equal(already_existed, false);
@@ -838,11 +858,11 @@ test("quick-attach registers a writable partition for immediate controlled and a
   assert.match(workspace.id, /^ws_project_[a-f0-9]{4}$/);
   assert.deepEqual(workspace, {
     id: workspace.id, name: "Project", path, visibility: "ws:project",
-    allow_owner_write: true, default_depth: "deep-index", is_default_notes: false,
+    allow_owner_write: true, default_depth: "catalog-only", is_default_notes: false,
   });
   assert.deepEqual(live.get(workspace.id), {
     workspace_id: workspace.id, root_path: path, visibility: workspace.visibility,
-    allow_owner_write: true, default_depth: "deep-index",
+    allow_owner_write: true, default_depth: "catalog-only",
   });
   assert.deepEqual(scan, { workspace_id: workspace.id, scanned_files: 0, changes_count: 0 });
   assert.equal(partition.scope, workspace.visibility);
@@ -856,7 +876,7 @@ test("quick-attach registers a writable partition for immediate controlled and a
   assert.ok(workspaces.some(({ id }: { id: string }) => id === workspace.id));
   assert.deepEqual(persisted().find(({ id }) => id === workspace.id), {
     id: workspace.id, name: "Project", path, visibility: workspace.visibility,
-    allow_owner_write: true, default_depth: "deep-index",
+    allow_owner_write: true, default_depth: "catalog-only",
   });
   assert.ok(server.runtime.audit.snapshot().some(({ action, target, allowed }) =>
     String(action) === "workspace.quick_attach" && target.scope === workspace.visibility && allowed));
@@ -867,30 +887,74 @@ test("quick-attach registers a writable partition for immediate controlled and a
   assert.equal(selected.status, 200);
   assert.equal(selected.body.session.partition_id, partition.id);
 
-  const note = { ...AUTO_NOTE, workspace_id: workspace.id, scope: workspace.visibility };
-  const controlledNote = { ...note, rel_path: "controlled.md" };
-  const controlled = await request("POST", "/api/chat", {
-    ...autoWriteChat("local_notes.write", controlledNote), session_id, permission_mode: "controlled_write",
-  });
-  assert.equal(controlled.status, 200);
-  assert.equal(results.pop()?.status, "pending_approval");
-  assert.equal(controlled.body.approvals.length, 1);
-  assert.equal(existsSync(join(path, controlledNote.rel_path)), false);
-  assert.equal((await request("POST", CONFIRM, controlled.body.approvals[0].arguments)).status, 200);
-  assert.equal(readFileSync(join(path, controlledNote.rel_path), "utf8"), note.content);
-
-  const auto = await request("POST", "/api/chat", { ...autoWriteChat("local_notes.write", note), session_id });
-  assert.equal(auto.status, 200);
-  assert.deepEqual(auto.body.approvals, []);
-  assert.equal(results.pop()?.content.auto_approved, true);
-  assert.equal(readFileSync(join(path, note.rel_path), "utf8"), note.content);
+  for (const permission_mode of ["controlled_write", "auto_write"]) {
+    const controlled = permission_mode === "controlled_write";
+    const call = async (tool: string, args: Record<string, unknown>) => {
+      const response = await request("POST", "/api/chat", {
+        ...autoWriteChat(tool, args), session_id, permission_mode,
+      });
+      assert.equal(response.status, 200);
+      return { approvals: response.body.approvals, result: results.pop()! };
+    };
+    const confirm = async (attempt: Awaited<ReturnType<typeof call>>, checkBefore: () => void) => {
+      if (controlled) {
+        assert.equal(attempt.result.status, "pending_approval");
+        assert.equal(attempt.approvals.length, 1);
+        checkBefore();
+        assert.equal((await request("POST", CONFIRM, attempt.approvals[0].arguments)).status, 200);
+      } else {
+        assert.deepEqual(attempt.approvals, []);
+        assert.equal(attempt.result.status, "success");
+        assert.equal(attempt.result.content.auto_approved, true);
+      }
+    };
+    for (const [extension, content] of [["py", "ready = False\n"], ["ts", "const ready = false;\n"]]) {
+      const rel_path = `${permission_mode}.${extension}`;
+      const file = join(path, rel_path);
+      const target = { workspace_id: workspace.id, scope: workspace.visibility, rel_path };
+      await confirm(await call("local_notes.write", { ...target, content }), () => {
+        assert.equal(existsSync(file), false);
+      });
+      assert.equal(readFileSync(file, "utf8"), content);
+      const target_text = extension === "py" ? "False" : "false";
+      const replacement_text = extension === "py" ? "True" : "true";
+      await confirm(await call("research.patch_note", { ...target, target_text, replacement_text }), () => {
+        assert.equal(readFileSync(file, "utf8"), content);
+      });
+      assert.equal(readFileSync(file, "utf8"), content.replace(target_text, replacement_text));
+      const backups = readdirSync(path).filter((name) => name.startsWith(rel_path + ".savalet-bak."));
+      assert.equal(backups.length, 1);
+      assert.equal(readFileSync(join(path, backups[0]!), "utf8"), content);
+    }
+    const deniedTargets = [
+      ...["tool.exe", ".env", "credentials.json"].map((rel_path) => ({
+        workspace_id: workspace.id, scope: workspace.visibility, rel_path, reason: "PATH_FORBIDDEN",
+      })),
+      { workspace_id: MOUNTED_ID, scope: "ws:mounted", rel_path: "main.py", reason: "SCOPE_FORBIDDEN" },
+      { workspace_id: "ws_public", scope: "blog-public", rel_path: "main.ts", reason: "SCOPE_FORBIDDEN" },
+    ];
+    for (const { reason, ...target } of deniedTargets) {
+      for (const [tool, args] of [
+        ["local_notes.write", { ...target, content: "new" }],
+        ["research.patch_note", { ...target, target_text: "old", replacement_text: "new" }],
+      ] as const) {
+        const denied = await call(tool, args);
+        assert.deepEqual(denied.approvals, []);
+        const unavailable = tool === "research.patch_note" && target.workspace_id === MOUNTED_ID;
+        assert.equal(denied.result.status, unavailable ? "failed" : "denied", `${tool} ${JSON.stringify(target)}`);
+        assert.equal(denied.result.content.reason_code, unavailable ? "WORKSPACE_UNAVAILABLE" : reason);
+      }
+    }
+  }
 });
 
-test("quick-attach creates a requested private subfolder read-only by default (D029)", async (t) => {
-  const { mountedPath, request, config } = await start(t);
+test("quick-attach can create a private subfolder with explicit indexing and read-only access", async (t) => {
+  const { mountedPath, request, config, live } = await start(t);
   config.workspaces.find(({ id }) => id === MOUNTED_ID)!.default_depth = "metadata";
   const path = join(mountedPath, "new", "demo");
-  const result = await request("POST", QUICK_ATTACH, { path, name: "Mounted", create_if_missing: true });
+  const result = await request("POST", QUICK_ATTACH, {
+    path, name: "Mounted", create_if_missing: true, index_into_kb: true, allow_owner_write: false,
+  });
   assert.equal(result.status, 200);
   assert.equal(result.body.already_existed, false);
   assert.equal(result.body.persisted, true);
@@ -898,12 +962,138 @@ test("quick-attach creates a requested private subfolder read-only by default (D
   const { workspace, partition } = result.body;
   assert.notEqual(workspace.id, MOUNTED_ID);
   assert.match(workspace.visibility, /^ws:mounted-[a-f0-9]{4}$/);
+  assert.equal(workspace.default_depth, "deep-index");
+  assert.equal(live.get(workspace.id)?.default_depth, "deep-index");
+  assert.equal(live.get(workspace.id)?.allow_owner_write, false);
   assert.equal(partition.scope, workspace.visibility);
   assert.equal(partition.roots.length, 1);
   assert.equal(partition.roots[0].workspace_id, workspace.id);
   assert.equal(partition.roots[0].allow_owner_write, false);
   assert.equal(config.workspaces.find(({ id }) => id === MOUNTED_ID)?.allow_owner_write, false);
   assert.equal((await request("POST", CONFIRM, { ...AUTO_NOTE, workspace_id: workspace.id })).status, 403);
+});
+
+test("direct workspace tools read unindexed text and enforce owner, scope and path boundaries", async (t) => {
+  const results: ToolResult[] = [];
+  const { cwd, mountedPath, request, ipc, server } = await start(t, { handler: toolProbe(results) });
+  const path = join(cwd, "direct-work");
+  mkdirSync(join(path, "src"), { recursive: true });
+  const contents = "first\r\ntoken=secretabc123\r\nthird\r\n";
+  const manyLines = Array.from({ length: 205 }, (_, index) => `line ${index + 1}\n`).join("");
+  const pemText = "-----BEGIN PRIVATE KEY-----\nprivate-key-body\n-----END PRIVATE KEY-----\nlast\n";
+  writeFileSync(join(path, "src", "main.py"), contents);
+  writeFileSync(join(path, "lines.txt"), manyLines);
+  writeFileSync(join(path, "empty.txt"), "");
+  writeFileSync(join(path, "binary.dat"), Buffer.from([0x41, 0, 0x42]));
+  writeFileSync(join(path, "large.txt"), "a".repeat(512 * 1024 + 1));
+  writeFileSync(join(path, "pem-in-text.txt"), pemText);
+  for (const ignored of [".git", ".savalet", "node_modules", "target", "dist", "__pycache__", ".venv"]) {
+    mkdirSync(join(path, ignored));
+  }
+  for (const secret of [".env", ".env.test", ".envrc", "binary.pem", "private.key", "credentials.json", "secrets.yaml"]) {
+    writeFileSync(join(path, secret), "sensitive\n");
+  }
+  writeFileSync(join(mountedPath, "other.txt"), "outside\n");
+  symlinkSync(mountedPath, join(path, "outside"), process.platform === "win32" ? "junction" : "dir");
+  symlinkSync(join(path, "src"), join(path, "inside"), process.platform === "win32" ? "junction" : "dir");
+
+  const attached = await request("POST", QUICK_ATTACH, { path });
+  assert.equal(attached.status, 200);
+  const { workspace, partition } = attached.body;
+  assert.equal(workspace.default_depth, "catalog-only");
+  const checks: SecurityCheckPathParams[] = [];
+  const checkPath = ipc.checkPath.bind(ipc);
+  ipc.checkPath = async (params) => {
+    checks.push(params);
+    if (params.rel_path === "blocked.txt") return { allowed: false, reason_code: "PATH_FORBIDDEN" };
+    if (params.rel_path === "redirect.txt") {
+      return { allowed: true, resolved_rel_path: "src/main.py", reason_code: "ALLOWED" };
+    }
+    return checkPath(params);
+  };
+  for (const file of ["blocked.txt", "redirect.txt"]) writeFileSync(join(path, file), "not returned\n");
+
+  const call = async (name: string, args: Record<string, unknown>, owner = true) => {
+    const reply = await request("POST", "/api/chat", {
+      interaction_mode: "work", permission_mode: "read_only", partition_id: partition.id,
+      message: JSON.stringify({
+        call_id: "direct", tool_name: `workspace.${name}`, arguments: { workspace_id: workspace.id, ...args },
+      }),
+    }, owner);
+    assert.equal(reply.status, 200);
+    return results.pop()!;
+  };
+  const listing = await call("list_files", {});
+  assert.equal(listing.status, "success");
+  assert.equal(listing.content.workspace_id, workspace.id);
+  assert.equal(listing.content.rel_dir, "");
+  assert.equal(listing.content.truncated, false);
+  assert.deepEqual(listing.content.entries, [
+    { name: "binary.dat", rel_path: "binary.dat", kind: "file", size_bytes: 3 },
+    { name: "blocked.txt", rel_path: "blocked.txt", kind: "file", size_bytes: 13 },
+    { name: "empty.txt", rel_path: "empty.txt", kind: "file", size_bytes: 0 },
+    { name: "large.txt", rel_path: "large.txt", kind: "file", size_bytes: 512 * 1024 + 1 },
+    { name: "lines.txt", rel_path: "lines.txt", kind: "file", size_bytes: Buffer.byteLength(manyLines) },
+    { name: "pem-in-text.txt", rel_path: "pem-in-text.txt", kind: "file", size_bytes: Buffer.byteLength(pemText) },
+    { name: "redirect.txt", rel_path: "redirect.txt", kind: "file", size_bytes: 13 },
+    { name: "src", rel_path: "src", kind: "dir" },
+  ]);
+  assert.deepEqual((await call("list_files", { rel_dir: "src" })).content.entries, [
+    { name: "main.py", rel_path: "src/main.py", kind: "file", size_bytes: Buffer.byteLength(contents) },
+  ]);
+  const limited = await call("list_files", { max_entries: 0 });
+  assert.equal((limited.content.entries as unknown[]).length, 1);
+  assert.equal(limited.truncated, true);
+  mkdirSync(join(path, "many"));
+  for (let i = 0; i < 101; i++) writeFileSync(join(path, "many", `file-${i}.txt`), "");
+  for (const [args, expected] of [[{}, 50], [{ max_entries: 1000 }, 100]] as const) {
+    const page = await call("list_files", { rel_dir: "many", ...args });
+    assert.equal((page.content.entries as unknown[]).length, expected);
+    assert.equal(page.content.truncated, true);
+  }
+  assert.deepEqual(checks, []);
+
+  const slice = await call("read_file", { rel_path: "src\\main.py", start_line: 2, end_line: 3 });
+  assert.equal(slice.status, "success");
+  assert.deepEqual(slice.content, {
+    workspace_id: workspace.id, rel_path: "src/main.py", start_line: 2, end_line: 3, total_lines: 3,
+    content: "token=<redacted-secret>\nthird", truncated: false,
+  });
+  assert.deepEqual(checks, [{
+    visible_scopes: [workspace.visibility, "global"], workspace_id: workspace.id, rel_path: "src/main.py", op: "read",
+  }]);
+  const lines = await call("read_file", { rel_path: "lines.txt" });
+  assert.equal(lines.content.start_line, 1);
+  assert.equal(lines.content.end_line, 200);
+  assert.equal(lines.content.total_lines, 205);
+  assert.equal((lines.content.content as string).split("\n").length, 200);
+  assert.equal(lines.truncated, true);
+  assert.equal((await call("read_file", { rel_path: "empty.txt" })).content.total_lines, 0);
+  const keySlice = await call("read_file", { rel_path: "pem-in-text.txt", start_line: 2, end_line: 2 });
+  assert.equal(keySlice.content.content, "");
+  assert.equal(keySlice.content.total_lines, 4);
+  assert.equal(keySlice.content.truncated, true);
+
+  for (const rel_path of [
+    ".env", ".envrc", "credentials.json", "secrets.yaml", "../mounted/other.txt",
+    "%2e%2e/mounted/other.txt", "/src/main.py", "src/main.py\0", "outside/other.txt",
+    "inside/main.py", "binary.dat", "large.txt", "blocked.txt", "redirect.txt",
+  ]) {
+    const denied = await call("read_file", { rel_path });
+    assert.equal(denied.status, "denied", rel_path);
+    assert.equal(denied.content.reason_code, "PATH_FORBIDDEN", rel_path);
+  }
+  for (const rel_dir of [".git", "node_modules", "dist", "outside", "inside", "..", "/src"]) {
+    assert.equal((await call("list_files", { rel_dir })).content.reason_code, "PATH_FORBIDDEN", rel_dir);
+  }
+
+  for (const [tool, args] of [["list_files", {}], ["read_file", { rel_path: "other.txt" }]] as const) {
+    assert.equal((await call(tool, args, false)).content.reason_code, "ACTION_FORBIDDEN");
+    assert.equal((await call(tool, { ...args, workspace_id: MOUNTED_ID })).content.reason_code, "SCOPE_FORBIDDEN");
+    assert.equal((await call(tool, { ...args, workspace_id: "missing" })).content.reason_code, "SCOPE_FORBIDDEN");
+  }
+  assert.ok(server.runtime.audit.snapshot().some(({ role, reason_code }) =>
+    role === "guest" && reason_code === "ACTION_FORBIDDEN"));
 });
 
 test("quick-attach can mount an existing child of a read-only private workspace as explicitly writable", async (t) => {
@@ -927,11 +1117,12 @@ test("quick-attach reuses exact private and public roots without upgrading write
   mkdirSync(join(cwd, "blog"));
   const scopes = [...config.mcp.allowed_scopes];
   for (const [path, id] of [[mountedPath, MOUNTED_ID], [join(cwd, "blog"), "ws_public"]]) {
-    const reply = await request("POST", QUICK_ATTACH, { path, name: "Change name", allow_owner_write: true });
+    const reply = await request("POST", QUICK_ATTACH, { path, name: "Change name", allow_owner_write: true, index_into_kb: true });
     assert.equal(reply.status, 200);
     assert.equal(reply.body.already_existed, true);
     assert.equal(reply.body.workspace.id, id);
     assert.equal(reply.body.workspace.allow_owner_write, false);
+    assert.equal(reply.body.workspace.default_depth, config.workspaces.find((ws) => ws.id === id)?.default_depth);
     assert.equal(reply.body.partition.roots[0].workspace_id, id);
     assert.equal(reply.body.partition.roots[0].allow_owner_write, false);
     assert.equal(reply.body.persisted, true);
@@ -1078,7 +1269,7 @@ test("auto_write keeps the local ownership, workspace, scope, path and tool rest
   const notes = resolve(cwd, DEFAULT_PATH);
   for (const dir of ["blog", "blog-extra"]) mkdirSync(resolve(cwd, dir));
   symlinkSync(resolve(cwd, "blog"), resolve(notes, "linked"), process.platform === "win32" ? "junction" : "dir");
-  writeFileSync(resolve(notes, "hello.ts"), "const original = true;\n");
+  writeFileSync(resolve(notes, "hello.exe"), "binary\0");
   const checkPath = ipc.checkPath.bind(ipc);
   ipc.checkPath = async (params) => params.rel_path === "ipc-denied.md" && params.op === "write_note"
     ? { allowed: false, reason_code: "PATH_FORBIDDEN" }
@@ -1095,7 +1286,7 @@ test("auto_write keeps the local ownership, workspace, scope, path and tool rest
     { name: "public alias workspace", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, workspace_id: "ws_public_extra" }), reason: "SCOPE_FORBIDDEN" },
     { name: "forged scope", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, scope: "ws:mounted" }), reason: "SCOPE_FORBIDDEN" },
     { name: "outside selected partition", body: { ...write, partition_id: mounted.id }, reason: "SCOPE_FORBIDDEN" },
-    { name: "non-text extension", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "hello.ts", mode: "append" }), reason: "PATH_FORBIDDEN" },
+    { name: "non-text extension", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "hello.exe", mode: "append" }), reason: "PATH_FORBIDDEN" },
     { name: "path traversal", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "../escape.md" }), reason: "PATH_FORBIDDEN" },
     { name: "symlink outside the workspace", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "linked/auto.md" }), reason: "PATH_FORBIDDEN", autoDenied: true },
     { name: "IPC denial", body: autoWriteChat("local_notes.write", { ...AUTO_NOTE, rel_path: "ipc-denied.md" }), reason: "PATH_FORBIDDEN", autoDenied: true },
@@ -1118,7 +1309,7 @@ test("auto_write keeps the local ownership, workspace, scope, path and tool rest
   }
   assert.equal(existsSync(resolve(notes, "../escape.md")), false);
   assert.equal(existsSync(resolve(notes, "ipc-denied.md")), false);
-  assert.equal(readFileSync(resolve(notes, "hello.ts"), "utf8"), "const original = true;\n");
+  assert.equal(readFileSync(resolve(notes, "hello.exe"), "utf8"), "binary\0");
   assert.ok(!server.savalet_logger.query().entries.some(({ event }) => event.startsWith("note_auto_")));
 });
 

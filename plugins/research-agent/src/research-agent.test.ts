@@ -164,7 +164,7 @@ test("confirmed patches recheck policy, preserve exact original bytes and serial
 
   assert.equal((await patch(noteArgs, "someone-else")).reason_code, "CONFIRMATION_REQUIRED");
   assert.equal((await patch(noteArgs, "guest", guest)).reason_code, "ACTION_FORBIDDEN");
-  for (const rel_path of ["../note.md", "C:\\note.md", ".env", ".env/note.md", "script.js", "note.txt:foo.md"]) {
+  for (const rel_path of ["../note.md", "C:\\note.md", ".env", ".env/note.md", "script.exe", "note.txt:foo.md"]) {
     assert.equal((await patch({ ...noteArgs, rel_path })).reason_code, "PATH_FORBIDDEN");
   }
   assert.equal((await patch({ ...noteArgs, scope: "blog-public" })).reason_code, "SCOPE_FORBIDDEN");
@@ -217,4 +217,33 @@ test("patches reject redirected paths, symlink components and oversized notes", 
   assert.equal(readFileSync(join(outside, "note.md"), "utf8"), original);
   writeFileSync(join(root, "note.md"), original + "x".repeat(256 * 1024));
   assert.equal((await confirm()).reason_code, "CONTENT_TOO_LARGE");
+});
+
+test("source patches preserve backups and reject binaries and secret files", async (t) => {
+  const root = tempDir(t);
+  const ipc = createMockSavaletdClient();
+  const deps = {
+    deployment_mode: "local" as const,
+    resolve_workspace: () => ({ root, scope: "ws:notes", visibility: "owner-private" }),
+  };
+  const { tools } = await fixture(ipc, deps);
+  for (const [rel_path, source] of [["main.py", 'print("old")\n'], ["hello.TS", 'const label = "old";\n']]) {
+    const args = { ...noteArgs, rel_path, target_text: "old", replacement_text: "new" };
+    writeFileSync(join(root, rel_path), source);
+    assert.equal((await ask(tools, RESEARCH_PATCH_TOOL, args)).status, "pending_approval");
+    assert.equal(readFileSync(join(root, rel_path), "utf8"), source);
+    const patched = await executeApprovedNotePatch(owner, ipc, { ...args, confirmed_by: "owner" }, deps);
+    assert.equal(patched.status, "success");
+    assert.ok(patched.backup_path?.startsWith(rel_path + ".savalet-bak."));
+    assert.equal(readFileSync(join(root, patched.backup_path!), "utf8"), source);
+    assert.equal(readFileSync(join(root, rel_path), "utf8"), source.replace("old", "new"));
+  }
+  for (const rel_path of ["run.exe", "credentials.json", "secrets.yaml", ".env", ".envrc.ts", "private.key"]) {
+    const args = { ...noteArgs, rel_path };
+    writeFileSync(join(root, rel_path), original);
+    assert.equal((await ask(tools, RESEARCH_PATCH_TOOL, args)).content.reason_code, "PATH_FORBIDDEN", rel_path);
+    const denied = await executeApprovedNotePatch(owner, ipc, { ...args, confirmed_by: "owner" }, deps);
+    assert.equal(denied.reason_code, "PATH_FORBIDDEN", rel_path);
+    assert.equal(readFileSync(join(root, rel_path), "utf8"), original);
+  }
 });

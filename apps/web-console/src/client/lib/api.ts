@@ -304,6 +304,7 @@ export interface QuickAttachWorkspaceInput {
   path: string;
   name?: string;
   allow_owner_write?: boolean;
+  index_into_kb?: boolean;
   create_if_missing?: boolean;
 }
 

@@ -5,9 +5,9 @@ import {
 } from "node:fs";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { DeploymentMode, PolicyReasonCode, RequestContext, SavaletdClient } from "@savalet/contracts";
-import { checkRelativePathSafety, effectiveVisibleScopes } from "@savalet/plugin-host";
+import { checkRelativePathSafety, effectiveVisibleScopes, SAFE_WRITABLE_TEXT_EXTENSIONS } from "@savalet/plugin-host";
 
-const TEXT_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
+const TEXT_EXTENSIONS = new Set(SAFE_WRITABLE_TEXT_EXTENSIONS);
 const MAX_NOTE_BYTES = 256 * 1024;
 const MAX_DIFF_BYTES = 8 * 1024;
 

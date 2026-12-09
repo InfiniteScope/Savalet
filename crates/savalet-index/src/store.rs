@@ -53,7 +53,7 @@ fn max_embed_chunks_for_depth(
     local_embedding: bool,
 ) -> usize {
     match depth {
-        // Metadata / CatalogOnly / ManifestOnly：严格只建 FTS5 词法索引，零向量生成（防止超大代码仓线性扫描雪崩）。
+        // CatalogOnly 不索引正文。Metadata / ManifestOnly 仅建 FTS5 词法索引。
         ProcessingDepth::Metadata
         | ProcessingDepth::CatalogOnly
         | ProcessingDepth::ManifestOnly => 0,
@@ -523,15 +523,21 @@ impl SqliteIndex {
                 }
             }
 
-            tx.commit()?;
+            // A background job may have started before the workspace became catalog-only.
+            // Commit its chunks and index state together only while content indexing is enabled.
+            let updated = tx.execute(
+                "UPDATE files SET index_state = 'indexed', indexed_at = ?2, error_message = NULL
+                 WHERE file_id = ?1 AND EXISTS (
+                    SELECT 1 FROM workspaces w
+                    WHERE w.workspace_id = files.workspace_id AND w.default_depth <> 'catalog-only'
+                 )",
+                params![file.file_id, now_iso()],
+            )?;
+            if updated > 0 {
+                tx.commit()?;
+            }
         }
 
-        self.catalog.set_index_state(
-            &file.file_id,
-            IndexState::Indexed,
-            Some(&now_iso()),
-            None,
-        )?;
         Ok(())
     }
 

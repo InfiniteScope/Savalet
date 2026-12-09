@@ -256,6 +256,7 @@ impl SqliteCatalog {
             .map_err(|_| CatalogError::InvalidData("扫描锁已损坏".to_string()))?;
 
         let (visibility, depth) = self.ensure_workspace(workspace)?;
+        let catalog_only = depth == ProcessingDepth::CatalogOnly;
         let scan_workspace = WorkspaceRoot {
             workspace_id: workspace.workspace_id.clone(),
             root_path: workspace.root_path.clone(),
@@ -293,7 +294,7 @@ impl SqliteCatalog {
             let mtime = mtime_nanos(file.modified);
             let mime = classify_mime(&file.rel_path);
             let max_bytes = self.max_bytes_for_mime(mime);
-            let indexable = is_indexable_mime(mime) && file.size_bytes <= max_bytes;
+            let indexable = !catalog_only && is_indexable_mime(mime) && file.size_bytes <= max_bytes;
 
             // 增量快速路径：大小与 mtime 都没变就不读文件内容。
             // 若旧版本曾因未知 MIME（如 application/octet-stream）或旧体积上限跳过，
@@ -302,6 +303,7 @@ impl SqliteCatalog {
                 let upgraded_from_skip = prior_file.record.index_state == IndexState::Skipped
                     && indexable
                     && (prior_file.record.mime != mime
+                        || prior_file.record.processing_depth == ProcessingDepth::CatalogOnly
                         || prior_file
                             .record
                             .error_message
@@ -309,6 +311,7 @@ impl SqliteCatalog {
                             .is_some_and(|msg| msg.contains("超过索引上限")));
                 let quick_unchanged = mode == ScanMode::Incremental
                     && prior_file.record.index_state != IndexState::Deleted
+                    && (!catalog_only || prior_file.record.index_state == IndexState::Skipped)
                     && !upgraded_from_skip
                     && prior_file.record.size_bytes == file.size_bytes
                     && prior_file.mtime_ns == mtime;
@@ -323,8 +326,11 @@ impl SqliteCatalog {
             };
 
             let source_time = source_time_for_file(&file.abs_path, mime, file.modified);
-            let (state, error_message) =
-                desired_index_state(indexable, mime, file.size_bytes, max_bytes);
+            let (state, error_message) = if catalog_only {
+                (IndexState::Skipped, None)
+            } else {
+                desired_index_state(indexable, mime, file.size_bytes, max_bytes)
+            };
 
             let (file_id, doc_id, old_hash, change_type) = match prior_at_path {
                 Some(prior_file) => {
@@ -499,6 +505,17 @@ impl SqliteCatalog {
             }
         }
 
+        let mut removed_file_ids = deleted_ids;
+        if catalog_only {
+            // Also remove existing content indexes when a workspace switches to catalog-only.
+            removed_file_ids.extend(prior.values().filter_map(|file| {
+                (!matches!(file.record.index_state, IndexState::Deleted | IndexState::Skipped)
+                    && (current_paths.contains(&file.record.rel_path)
+                        || consumed_paths.contains(&file.record.rel_path)))
+                    .then(|| file.record.file_id.clone())
+            }));
+        }
+
         Ok(ScanOutcome {
             result: WorkspaceScanResult {
                 scanned_files: walked.len() as u64,
@@ -507,7 +524,7 @@ impl SqliteCatalog {
             },
             changes,
             changed_files,
-            removed_file_ids: deleted_ids,
+            removed_file_ids,
         })
     }
 

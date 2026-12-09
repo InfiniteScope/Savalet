@@ -188,41 +188,31 @@ mod tests {
         assert!(!denied.allowed);
         assert_eq!(denied.reason_code, PolicyReasonCode::PathForbidden);
 
-        // 私有工作区允许新建 Markdown 笔记
-        let allowed = check_path(
-            &policy,
-            &private_ws,
-            &["owner-private".to_string()],
-            "notes/new.md",
-            PathOperation::WriteNote,
-        );
-        assert!(allowed.allowed, "私有笔记应允许写入: {allowed:?}");
-
-        // ws:* 作用域的工作区同样允许受控写入笔记（实际写前仍受 daemon allow_owner_write 开关约束）
         let ws_scoped = WorkspaceRoot {
             workspace_id: "ws_notes".to_string(),
             root_path: private_ws.root_path.clone(),
             visibility: "ws:notes".to_string(),
         };
-        let ws_allowed = check_path(
-            &policy,
-            &ws_scoped,
-            &["ws:notes".to_string()],
-            "notes/new.md",
-            PathOperation::WriteNote,
+        for workspace in [&private_ws, &ws_scoped] {
+            let scopes = [workspace.visibility.clone()];
+            for path in ["notes/new.md", "main.py", "client.TS", "lib.rs", "config.json"] {
+                let allowed = check_path(&policy, workspace, &scopes, path, PathOperation::WriteNote);
+                assert!(allowed.allowed, "{path}: {allowed:?}");
+            }
+            for path in [
+                "tool.exe", "tool.dll", "lib.so", "installer.msi", "archive.zip", "image.png",
+                "report.pdf", ".env", ".env.local.ts", ".envrc.sh", "secrets.json",
+                "CREDENTIALS.JSON", ".git/config", "node_modules/pkg/main.ts", "CON.ts",
+            ] {
+                let denied = check_path(&policy, workspace, &scopes, path, PathOperation::WriteNote);
+                assert!(!denied.allowed, "{path}: {denied:?}");
+                assert_eq!(denied.reason_code, PolicyReasonCode::PathForbidden, "{path}");
+            }
+        }
+        let public_source = check_path(
+            &policy, &public_ws, &["blog-public".to_string()], "main.py", PathOperation::WriteNote,
         );
-        assert!(ws_allowed.allowed, "ws:* 笔记工作区应允许写入: {ws_allowed:?}");
-
-        // 非文本扩展名拒绝
-        let exe = check_path(
-            &policy,
-            &private_ws,
-            &["owner-private".to_string()],
-            "notes/tool.exe",
-            PathOperation::WriteNote,
-        );
-        assert!(!exe.allowed);
-        assert_eq!(exe.reason_code, PolicyReasonCode::PathForbidden);
+        assert_eq!(public_source.reason_code, PolicyReasonCode::PathForbidden);
     }
 
     #[test]

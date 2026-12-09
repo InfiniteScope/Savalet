@@ -201,7 +201,7 @@ function patchTool(
   return {
     name: RESEARCH_PATCH_TOOL,
     action: "note.write",
-    description: "在本地可写笔记中提出一处精确文本修订。返回差异，等待主人确认。",
+    description: "精确修订本地授权可写工作区中的笔记、纯文本源码或数据文件。受控写入模式返回差异供主人确认，执行修订时保留原文件备份。",
     parameters,
     validate: validateArgs(parameters),
     resolveTarget: (args) => ({

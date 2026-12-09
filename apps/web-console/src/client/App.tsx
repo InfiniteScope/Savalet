@@ -990,7 +990,7 @@ export function App() {
   );
 
   const handleQuickAttachLocalPath = useCallback(
-    async (rawPath: string, createIfMissing: boolean, allowOwnerWrite: boolean): Promise<boolean> => {
+    async (rawPath: string, createIfMissing: boolean, indexIntoKb: boolean): Promise<boolean> => {
       if (!canManageLocal) return false;
       const trimmed = rawPath.trim();
       if (!trimmed) return false;
@@ -999,7 +999,8 @@ export function App() {
       try {
         const result = await quickAttachWorkspace({
           path: trimmed,
-          allow_owner_write: allowOwnerWrite,
+          allow_owner_write: true,
+          index_into_kb: indexIntoKb,
           create_if_missing: createIfMissing,
         });
         await loadKnowledgeOrg();
@@ -1027,10 +1028,10 @@ export function App() {
           showToast(`已挂载本机目录「${displayName}」（可在工作区列表中随时切换）`);
         } else if (result.already_existed) {
           showToast(`已切换至已有工作区「${displayName}」（新对话将默认沿用）`);
-        } else if (result.workspace?.allow_owner_write) {
-          showToast(`已绑定本机目录「${displayName}」为当前对话工作区（已授权受控写入）`);
+        } else if (indexIntoKb) {
+          showToast(`已挂载并加入知识库「${displayName}」（可读写 · 正在建立索引）`);
         } else {
-          showToast(`已绑定本机目录「${displayName}」为当前对话工作区（默认只读，可在右侧知识库开启可修订）`);
+          showToast(`已绑定工作目录「${displayName}」（默认可读写 · 不入长期知识库索引）`);
         }
         return true;
       } catch (error) {
@@ -1043,7 +1044,7 @@ export function App() {
   );
 
   const handlePickLocalWorkspaceForChat = useCallback(
-    async (allowOwnerWrite: boolean): Promise<boolean> => {
+    async (indexIntoKb: boolean): Promise<boolean> => {
       if (!canManageLocal) return false;
       setAttachingWorkspace(true);
       try {
@@ -1053,7 +1054,7 @@ export function App() {
           showToast(picked.message || "当前环境无法弹出系统目录框，可点击「输入路径」直接填写", "info");
           return false;
         }
-        return await handleQuickAttachLocalPath(picked.path, false, allowOwnerWrite);
+        return await handleQuickAttachLocalPath(picked.path, false, indexIntoKb);
       } catch (error) {
         throw new Error(describeError(error, "打开本机文件夹选择器失败，可点击「输入路径」填写"));
       } finally {
@@ -3342,14 +3343,21 @@ export function App() {
                   permissionMode={permissionMode}
                   onPermissionModeChange={setPermissionMode}
                   partitions={knowledgePartitions}
+                  workOnlyWorkspaceIds={
+                    new Set(
+                      workspaces
+                        .filter((ws) => ws.default_depth === "catalog-only")
+                        .map((ws) => ws.id),
+                    )
+                  }
                   activePartitionId={activePartitionId}
                   defaultPartitionId={defaultPartitionId}
                   onSelectPartition={(pid) => void handleSelectConversationPartition(pid, { rememberDefault: true })}
                   canPickLocalWorkspace={canManageLocal}
                   attachingWorkspace={attachingWorkspace}
                   onPickLocalWorkspace={handlePickLocalWorkspaceForChat}
-                  onAttachWorkspacePath={(path, allowWrite) =>
-                    handleQuickAttachLocalPath(path, true, allowWrite)
+                  onAttachWorkspacePath={(path, indexIntoKb) =>
+                    handleQuickAttachLocalPath(path, true, indexIntoKb)
                   }
                   strictGrounding={strictGrounding}
                   onStrictGroundingChange={setStrictGrounding}

@@ -319,8 +319,17 @@ test("executeApprovedNoteWrite rejects traversal, absolute paths, .env and non-t
       "D:/notes/escape.md",
       "/etc/passwd",
       "notes/.env",
-      "notes/run.sh",
+      "notes/.env.local.ts",
+      "notes/.envrc.sh",
+      "notes/CREDENTIALS.JSON",
+      "notes/secrets.yaml",
+      "notes/machine.pem",
+      "notes/machine.key",
       "notes/binary.exe",
+      "notes/binary.dll",
+      "notes/image.png",
+      "notes/archive.zip",
+      "notes/nul\0.ts",
     ];
     for (const relPath of cases) {
       const result = await executeApprovedNoteWrite(
@@ -333,9 +342,42 @@ test("executeApprovedNoteWrite rejects traversal, absolute paths, .env and non-t
       assert.equal(result.reason_code, "PATH_FORBIDDEN", relPath);
     }
     assert.equal(calls.length, 0);
+    const binary = await executeApprovedNoteWrite(
+      ownerCtx(), ipc, baseParams({ rel_path: "main.py", content: "print(1)\0" }), deps,
+    );
+    assert.equal(binary.status, "denied");
+    assert.equal(calls.length, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("executeApprovedNoteWrite creates safe source and data files", async (t) => {
+  const root = makeTempRoot();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { ipc, calls } = makeIpc();
+  for (const [rel_path, content] of [
+    ["main.py", "print('ok')\n"],
+    ["hello.TS", "export const ready = true;\n"],
+    ["settings.json", '{"ready":true}\n'],
+    ["setup.sh", "echo ready\n"],
+  ]) {
+    const result = await executeApprovedNoteWrite(
+      ownerCtx(), ipc, baseParams({ rel_path, content }), { workspace_root: root },
+    );
+    assert.equal(result.status, "success", rel_path);
+    assert.equal(calls.at(-1)?.rel_path, rel_path);
+    assert.equal(readFileSync(join(root, rel_path), "utf8"), content);
+  }
+  const append = (rel_path: string, content: string) => executeApprovedNoteWrite(
+    ownerCtx(), ipc, baseParams({ rel_path, mode: "append", content }), { workspace_root: root },
+  );
+  assert.equal((await append("main.py", "print('again')\n")).status, "success");
+  assert.equal(readFileSync(join(root, "main.py"), "utf8"), "print('ok')\nprint('again')\n");
+  const binary = Buffer.from([0x61, 0, 0x62]);
+  writeFileSync(join(root, "binary.py"), binary);
+  assert.equal((await append("binary.py", "print('no')\n")).reason_code, "PATH_FORBIDDEN");
+  assert.deepEqual(readFileSync(join(root, "binary.py")), binary);
 });
 
 test("executeApprovedNoteWrite calls checkPath(write_note) before writing", async () => {
@@ -439,17 +481,17 @@ test("create mode refuses to overwrite; append mode appends to existing notes", 
   }
 });
 
-test("executeApprovedNoteWrite refuses symlinked targets and parent directories", async (t) => {
+test("executeApprovedNoteWrite refuses symlinked targets and parent directories", async () => {
   const root = makeTempRoot();
   const outside = makeTempRoot();
   try {
     writeFileSync(join(outside, "outside.md"), "outside", "utf8");
-    try {
+    if (process.platform === "win32") {
+      symlinkSync(outside, join(root, "link.md"), "junction");
+      symlinkSync(outside, join(root, "linkdir"), "junction");
+    } else {
       symlinkSync(join(outside, "outside.md"), join(root, "link.md"), "file");
       symlinkSync(outside, join(root, "linkdir"), "dir");
-    } catch (error) {
-      t.skip(`当前环境无法创建软链接：${String(error)}`);
-      return;
     }
 
     const { ipc } = makeIpc();

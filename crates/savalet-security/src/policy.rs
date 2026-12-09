@@ -35,8 +35,7 @@ pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
 
 /// 默认敏感文件模式（对应 `config/policy.default.yaml`）。
 pub const DEFAULT_FORBIDDEN_PATTERNS: &[&str] = &[
-    ".env",
-    ".env.*",
+    ".env*",
     "*.pem",
     "*.key",
     "*.p12",

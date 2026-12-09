@@ -27,6 +27,8 @@ export type PolicyAction =
 export interface PolicyTarget {
   scope?: string;
   rel_path?: string;
+  /** Set by the registered tool for reads reserved for the owner. */
+  owner_only?: boolean;
   /** Canonical scope from the workspace configuration, or null for an ineligible workspace. */
   workspace_scope?: string | null;
 }
@@ -211,6 +213,13 @@ export interface PathSafetyResult {
   normalized?: string;
 }
 
+export const SAFE_WRITABLE_TEXT_EXTENSIONS: readonly string[] = Object.freeze([
+  ".md", ".markdown", ".txt", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+  ".rs", ".go", ".c", ".h", ".cpp", ".hpp", ".java", ".json", ".yaml", ".yml",
+  ".toml", ".csv", ".tsv", ".sql", ".html", ".css", ".scss", ".xml", ".svg", ".tex",
+  ".ini", ".cfg", ".sh", ".ps1", ".bat",
+]);
+
 const SENSITIVE_DIRS: ReadonlySet<string> = new Set([
   ".git",
   ".savalet",
@@ -218,16 +227,17 @@ const SENSITIVE_DIRS: ReadonlySet<string> = new Set([
   ".aws",
   ".kube",
   ".gnupg",
+  "node_modules",
 ]);
 
 const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
-  /^\.env(\..*)?$/i,
+  /^\.env/i,
   /^\.npmrc$/i,
   /^\.netrc$/i,
   /^credentials\.json$/i,
   /^secrets(\..*)?$/i,
-  /^id_rsa(\..*)?$/i,
-  /^id_ed25519(\..*)?$/i,
+  /id_rsa/i,
+  /id_ed25519/i,
   /\.(pem|key|p12|pfx|sqlite|sqlite3)$/i,
 ];
 
@@ -283,6 +293,10 @@ export function checkRelativePathSafety(relPath: string): PathSafetyResult {
   for (const segment of segments) {
     if (segment.includes(":")) return { allowed: false, reason_code: "PATH_FORBIDDEN" };
     if (/[. ]$/.test(segment)) return { allowed: false, reason_code: "PATH_FORBIDDEN" };
+    const stem = segment.split(".", 1)[0]?.trimEnd();
+    if (stem && /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) {
+      return { allowed: false, reason_code: "PATH_FORBIDDEN" };
+    }
     if (isSensitiveName(segment)) return { allowed: false, reason_code: "PATH_FORBIDDEN" };
   }
 
@@ -322,6 +336,9 @@ export function evaluatePolicy(
     }
     if (typeof ctx.viewer.user_id !== "string" || ctx.viewer.user_id.length === 0) {
       return deny("AUTH_REQUIRED");
+    }
+    if (target.owner_only === true && role !== "owner") {
+      return deny("ACTION_FORBIDDEN");
     }
 
     const effectiveScopes = effectiveVisibleScopes(ctx);
@@ -419,13 +436,14 @@ export interface RedactionOptions {
   max_depth?: number;
   path_label?: string;
   secret_label?: string;
+  preserve_line_breaks?: boolean;
 }
 
 const PRIVATE_KEY_BLOCK =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi;
 const OPENAI_KEY = /\bsk-[A-Za-z0-9_-]{12,}\b/g;
 const AWS_ACCESS_KEY = /\bAKIA[0-9A-Z]{16}\b/g;
-const BEARER_TOKEN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/\-=]{8,}/gi;
+const BEARER_TOKEN = /\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/\-=]{8,}/gi;
 const KEY_ASSIGNMENT =
   /\b(api[_-]?key|access[_-]?key|secret|password|passwd|token)\b(\s*[:=]\s*)([^\s,;"'<>]+)/gi;
 const FILE_URL_PATH = /(^|[\s"'`=(:，。（）])file:\/\/\/?[^\s"'`<>)，。；;]*/gi;
@@ -487,12 +505,15 @@ export function redactText(text: string, options: RedactionOptions = {}): string
   if (typeof text !== "string" || text.length === 0) return "";
   const pathLabel = options.path_label ?? "<redacted-path>";
   const secretLabel = options.secret_label ?? "<redacted-secret>";
+  const lineBreaks = (match: string) => options.preserve_line_breaks ? match.replace(/[^\r\n]/g, "") : "";
 
   let output = text
-    .replace(PRIVATE_KEY_BLOCK, secretLabel)
+    .replace(PRIVATE_KEY_BLOCK, (match) => secretLabel + lineBreaks(match))
     .replace(OPENAI_KEY, secretLabel)
     .replace(AWS_ACCESS_KEY, secretLabel)
-    .replace(BEARER_TOKEN, (_match: string, scheme: string) => `${scheme} ${secretLabel}`)
+    .replace(BEARER_TOKEN, (_match: string, scheme: string, spacing: string) =>
+      `${scheme}${options.preserve_line_breaks ? spacing : " "}${secretLabel}`,
+    )
     .replace(
       KEY_ASSIGNMENT,
       (_match: string, key: string, separator: string) => `${key}${separator}${secretLabel}`,
@@ -501,7 +522,7 @@ export function redactText(text: string, options: RedactionOptions = {}): string
   output = replacePathPattern(output, FILE_URL_PATH, pathLabel);
   output = output.replace(
     QUOTED_ABSOLUTE_PATH,
-    (_match: string, quote: string) => `${quote}${pathLabel}${quote}`,
+    (match: string, quote: string) => `${quote}${pathLabel}${lineBreaks(match)}${quote}`,
   );
   output = replacePathPattern(output, WINDOWS_ABS_PATH_WITH_EXT, pathLabel);
   output = replacePathPattern(output, POSIX_ABS_PATH_WITH_EXT, pathLabel);

@@ -486,6 +486,65 @@ watcher:
     );
     assert_eq!(ok_result(&after_delete)["hits"], json!([]));
 
+    let work_root = temp.path.join("work-only");
+    write(&work_root.join("project.md"), "# catalogonlyuniquetoken\n");
+    let register_work_folder = |depth: &str| {
+        let response = call(
+            &endpoint,
+            "workspace.register",
+            json!({
+                "workspace_id": "ws_work_only",
+                "root_path": work_root.to_str().unwrap(),
+                "visibility": "ws:work-only",
+                "default_depth": depth,
+                "allow_owner_write": true,
+            }),
+        );
+        assert_eq!(ok_result(&response)["scanned_files"], 1);
+    };
+    let search_work_folder = |mode: &str| {
+        let response = call(
+            &endpoint,
+            "index.search",
+            json!({
+                "visible_scopes": ["ws:work-only"],
+                "query": "catalogonlyuniquetoken",
+                "mode": mode,
+                "top_k": 5,
+            }),
+        );
+        ok_result(&response)["hits"].as_array().unwrap().len()
+    };
+    register_work_folder("catalog-only");
+    let work_catalog = call(
+        &endpoint,
+        "catalog.list",
+        json!({
+            "visible_scopes": ["ws:work-only"], "workspace_id": "ws_work_only",
+            "limit": 10, "offset": 0,
+        }),
+    );
+    assert_eq!(ok_result(&work_catalog)["files"][0]["index_state"], "skipped");
+    let direct_read = call(
+        &endpoint,
+        "security.check_path",
+        json!({
+            "visible_scopes": ["ws:work-only"],
+            "workspace_id": "ws_work_only",
+            "rel_path": "project.md",
+            "op": "read",
+        }),
+    );
+    assert_eq!(ok_result(&direct_read)["allowed"], true);
+    assert_eq!(search_work_folder("lexical"), 0);
+    assert_eq!(search_work_folder("vector"), 0);
+    register_work_folder("deep-index");
+    assert!(search_work_folder("lexical") > 0);
+    assert!(search_work_folder("vector") > 0);
+    register_work_folder("catalog-only");
+    assert_eq!(search_work_folder("lexical"), 0);
+    assert_eq!(search_work_folder("vector"), 0);
+
     // 协议与错误分支
     let bad_version = http_post(
         &endpoint,

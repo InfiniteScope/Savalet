@@ -708,6 +708,8 @@ function validateContributions(
 }
 
 // 统一向插件暴露只读辅助实现，避免插件直接依赖 `policy-core` 或 `tool-runtime`。
-export { effectiveVisibleScopes, redactText, checkRelativePathSafety } from "@savalet/policy-core";
+export {
+  effectiveVisibleScopes, redactText, checkRelativePathSafety, SAFE_WRITABLE_TEXT_EXTENSIONS,
+} from "@savalet/policy-core";
 export type { ArgumentIssue, RegisteredTool } from "@savalet/tool-runtime";
 export type { AuditTrail } from "@savalet/policy-core";

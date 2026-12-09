@@ -62,7 +62,7 @@ pub struct ScanOutcome {
     pub changes: Vec<ChangeRecord>,
     /// 需要重新索引的文件（包含此前遗留的 pending 文件）。
     pub changed_files: Vec<FileRecord>,
-    /// 已被删除、需要从索引中清除的文件 ID。
+    /// 需要从正文索引中清除的文件 ID。
     pub removed_file_ids: Vec<String>,
 }
 

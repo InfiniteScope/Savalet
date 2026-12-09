@@ -178,6 +178,23 @@
 
 本地部署采用「默认笔记产出区（`ws_local_notes`，可自定义安全路径）+ 原位挂载目录默认只读、按需开启受控可写」的双层模型；每个对话支持在输入框外部独立绑定工作区并由服务端 `SessionSettings.default_partition_id` 记忆新建对话默认值。权限模式在默认 `controlled_write`（逐次确认）与 `read_only` 之外，仅面向直连回环的本地主人提供显式选用的 `auto_write`（自动写入 · Auto / Bypass）模式：免去每次弹窗确认，但 `policy-core` 与 Rust 路径校验保持不变，仍严格限定已授权可写目录内的 `.md/.markdown/.txt` 笔记、修订强制保留 `.savalet-bak.<timestamp>` 备份并完整记入审计日志，绝不允许公开访客、服务器部署或代理请求触发，且零 Shell、零文件删除红线不变。
 
+### D030：Chat/Work 双模式、自由工作目录按需入库、受控源码写入与桌面端 Scheme A 执行闭环
+
+为兼顾日常轻快问答与接近 PiAgent 的受控工作台能力，同时不破坏公网 Web 版的零 Shell 安全红线，确立以下升级决定：
+
+- **Chat / Work 双交互模式与自动升档**：本地/在线主人可在 `Chat`（轻快问答、默认）与 `Work`（直通受控工具循环）间一键切换；`Chat` 模式下附带轻量 `switch_to_work` 探针，模型判断需要查目录、读未召回文件或写文件时当轮无缝临时升档至 `Work` 执行（公开访客锁定 `Chat`，`strict_grounding` 严格拦截无证据文本）。
+- **「知识库挂载」与「聊天自由工作目录」分离**：
+  - 右侧「知识库」入口挂载的目录仍默认「入库建索引（`deep-index`）+ 默认只读」，保护长期资料库；
+  - 聊天输入框旁「工作区浮层」快速挂载的本机目录（`POST /api/admin/workspaces/quick-attach`）面向即时干活：**默认可读可写（`allow_owner_write: true`）且默认仅作为工作目录不入长期索引（`default_depth: "catalog-only"`，零向量消耗、不污染全部知识库检索）**，由用户通过显式选项决定是否「同时加入长期知识库并建立索引（`index_into_kb: true`）」。路径红线（禁磁盘根、家目录及其祖先、系统与敏感目录、符号链接逃逸、`blog-public` 重叠）保持不变。
+- **受控写入与修订扩展至安全纯文本源码/数据文件**：
+  - Rust `savalet-security`、`@savalet/plugin-local-notes` 与 `@savalet/plugin-research-agent` 统一同步扩展受控纯文本白名单，在 `.md/.markdown/.txt` 之外允许常见源码与结构化纯文本（`.py/.ts/.tsx/.js/.jsx/.mjs/.cjs/.rs/.go/.c/.h/.cpp/.hpp/.java/.json/.yaml/.yml/.toml/.csv/.tsv/.sql/.html/.css/.scss/.xml/.svg/.tex/.ini/.cfg/.sh/.ps1/.bat`）；
+  - 硬拦截 `.env` / 密钥 / 二进制 / 敏感目录与任何文件删除；修订强制保留 `.savalet-bak.<timestamp>` 备份并记入审计日志。
+- **直读/列目录工具补齐（Pi 风格轻量能力）**：为已鉴权主人在 `Work` 模式提供受 `savalet-security` 校验的 `workspace.list_files` 与 `workspace.read_file`，让未入库工作目录（`catalog-only`）也能被即时浏览与按行精读。
+- **阶段二 Tauri 2 桌面端专属能力（方案 A，仅本地桌面宿主进程启用，Web/公网版物理禁用）**：
+  - `apps/desktop`（Tauri 2）托管本地 `savaletd` + `server` 进程并通过启动期随机桌面桥接令牌向 `server` 证明桌面宿主身份；
+  - 内置官方插件 `harness-dock`：基于 Rust `portable-pty` 的多标签轻量终端坞，支持在当前工作区直接启动外部 CLI Agent（Claude Code / Codex / OpenCode / Kimi Code / DeepSeek Harness）；
+  - 内置官方插件 `desktop-verifier`（默认关闭、仅桌面宿主可用）：白名单只允许受限脚本验证器（`python -I -B`、`node`、`node --test`、`cargo test`），无任意 Shell 字符串执行、剥离密钥环境变量、强超时（≤ 30s）与输出上限，且**每次执行强制人工确认（不可被 `auto_write` 绕过）**。
+
 ## 待验证
 
 ### V001：目录画像是否带来足够收益

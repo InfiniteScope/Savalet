@@ -1236,6 +1236,7 @@ export async function createSavaletServer(
   const runtime =
     options.runtime ??
     (await createPluginRuntime(config, options.ipc, {
+      cwd,
       ...(options.audit ? { audit: options.audit } : {}),
       now: clock,
       plugin_settings: pluginSettings,
@@ -2360,12 +2361,15 @@ export async function createSavaletServer(
       async agentLoopNotes(loopCtx) {
         const notes = await baseDeps.agentLoopNotes?.(loopCtx) ?? [];
         if (loopCtx.viewer.role !== "owner") return notes;
+        const readGuidance = "使用 workspace.list_files 浏览可见工作区目录，使用 workspace.read_file 读取文本文件。两个工具均可访问未索引（catalog-only）的工作目录。";
+        const forbidden = "禁止删除文件、写入只读或公开工作区、写入 .env、密钥或二进制文件，以及执行任意 Shell 命令或代码。";
+        const localNotesEnabled = runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID);
+        const researchEnabled = runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID);
         const canWriteNotes = deployment.mode === "local" && permissionMode !== "read_only" &&
-          (runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID) ||
-            runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID));
+          (localNotesEnabled || researchEnabled);
         if (!canWriteNotes) {
           const workspace = selectedPartition ? `「${selectedPartition.name}」` : "可见工作区";
-          return [...notes, `本轮对${workspace}仅能进行只读操作。禁止删除文件、执行 Shell 或运行代码。`];
+          return [...notes, readGuidance, `本轮对${workspace}仅能进行只读操作。${forbidden}`];
         }
         const loopScopes = new Set(loopCtx.viewer.visible_scopes);
         const writableWorkspaces = config.workspaces.filter((ws) => {
@@ -2381,10 +2385,15 @@ export async function createSavaletServer(
           ? `默认可写笔记产出工作区为 ${DEFAULT_NOTES_WORKSPACE_ID}。`
           : "";
         const writeGuidance = permissionMode === "auto_write"
-          ? "本轮已启用 auto_write（自动写入·免确认）。符合条件的 .md / .markdown / .txt 文本笔记写入和修订会自动执行并记录审计日志，修订会创建 .savalet-bak 备份。禁止删除文件、写入只读或公开工作区、写入非文本后缀文件、执行 Shell 或运行代码。"
-          : "只读工作区不可编辑。受控笔记工具仅支持 .md / .markdown / .txt 文本笔记，禁止执行 Shell 或运行代码，每次写入均需人工明确确认。";
+          ? "本轮已启用 auto_write（自动写入·免确认），符合条件的写入会自动执行并记录审计日志。"
+          : "受控写入模式下，每次写入均需人工明确确认。";
         const guidance = [
-          `${defaultTarget}当前可写工作区（workspace_id 和 scope）：${writableTargets.join("、") || "无"}。${writeGuidance}`,
+          readGuidance,
+          `${defaultTarget}当前可写工作区（workspace_id 和 scope）：${writableTargets.join("、") || "无"}。` +
+            "支持笔记、纯文本源码和数据文件（例如 .md、.txt、.py、.ts、.js、.rs、.json、.yaml、.csv）。" +
+            (localNotesEnabled ? "使用 local_notes.write 创建或追加文件。" : "") +
+            (researchEnabled ? "使用 research.patch_note 精确修订并保留 .savalet-bak 备份。" : "") +
+            writeGuidance + forbidden,
         ];
         if (selectedPartition) {
           const { name, scope, roots: partitionRoots } = selectedPartition;
@@ -2797,10 +2806,8 @@ export async function createSavaletServer(
       name,
       path: canonicalTarget,
       visibility: useBaseVisibility ? baseVisibility : `${baseVisibility}-${hash4}`,
-      // deep-index applies the skip_large embedding policy in the data plane.
-      default_depth: "deep-index",
-      // Strict D029 read-only default: newly mounted user directories require explicit opt-in for writes.
-      allow_owner_write: body.value.allow_owner_write === true,
+      default_depth: body.value.index_into_kb === true ? "deep-index" : "catalog-only",
+      allow_owner_write: body.value.allow_owner_write === undefined || body.value.allow_owner_write === true,
     };
     for (
       let suffix = 2;

@@ -535,6 +535,8 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   "document.slice": "精读原文切片",
   "catalog.list": "列出知识库清单",
   "catalog.query": "列出知识库清单",
+  "workspace.list_files": "浏览工作区目录",
+  "workspace.read_file": "读取工作区文件",
   "changes.recent": "查询近期变更",
   "local_notes.write": "受控写入笔记",
   "notes.create_note": "受控新建笔记",
