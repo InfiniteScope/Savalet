@@ -26,6 +26,8 @@ importers:
         specifier: workspace:*
         version: link:../../plugins/local-notes
 
+  apps/desktop: {}
+
   apps/mcp-server:
     dependencies:
       '@savalet/annotations':
@@ -67,6 +69,9 @@ importers:
       '@savalet/plugin-blog-public':
         specifier: workspace:*
         version: link:../../plugins/blog-public
+      '@savalet/plugin-desktop-verifier':
+        specifier: workspace:*
+        version: link:../../plugins/desktop-verifier
       '@savalet/plugin-host':
         specifier: workspace:*
         version: link:../../packages/plugin-host
@@ -268,6 +273,18 @@ importers:
       '@savalet/tool-runtime':
         specifier: workspace:*
         version: link:../../packages/tool-runtime
+
+  plugins/desktop-verifier:
+    dependencies:
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@savalet/plugin-host':
+        specifier: workspace:*
+        version: link:../../packages/plugin-host
+      '@savalet/policy-core':
+        specifier: workspace:*
+        version: link:../../packages/policy-core
 
   plugins/local-notes:
     dependencies:

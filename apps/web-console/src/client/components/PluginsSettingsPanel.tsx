@@ -3,7 +3,11 @@ import { fetchAdminPlugins, patchAdminPlugin } from "../lib/api.ts";
 import type { AdminPluginView, AdminPluginsPayload } from "../lib/types.ts";
 import { ShieldIcon } from "./icons.tsx";
 
-export function PluginsSettingsPanel() {
+export interface PluginsSettingsPanelProps {
+  onPluginsChanged?: () => void;
+}
+
+export function PluginsSettingsPanel({ onPluginsChanged }: PluginsSettingsPanelProps = {}) {
   const [data, setData] = useState<AdminPluginsPayload | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -25,6 +29,7 @@ export function PluginsSettingsPanel() {
     try {
       const result = await patchAdminPlugin(plugin.id, { enabled: !plugin.enabled });
       setData((current) => current && { ...current, plugins: result.plugins });
+      onPluginsChanged?.();
     } catch {
       setError(`无法${plugin.enabled ? "停用" : "启用"}「${plugin.title}」。`);
       const refreshed = await fetchAdminPlugins().catch(() => null);
@@ -84,7 +89,10 @@ export function PluginsSettingsPanel() {
                 <p>{plugin.description}</p>
                 <span className="v2-plug-pill boundary">{plugin.security_boundary}</span>
                 {!plugin.toggleable && data.deployment_mode === "server" && (
-                  <p id={`locked-${plugin.id}`} className="v2-plug-locked">服务器模式禁用本地笔记写入</p>
+                  <p id={`locked-${plugin.id}`} className="v2-plug-locked">服务器模式禁用本地或桌面端插件</p>
+                )}
+                {!plugin.toggleable && data.deployment_mode === "local" && plugin.availability === "desktop_only" && (
+                  <p id={`locked-${plugin.id}`} className="v2-plug-locked">需在 Tauri 桌面端运行才可启用</p>
                 )}
                 {plugin.error && <p className="v2-plug-feedback">{plugin.error}</p>}
                 <details className="v2-plug-details">
@@ -103,21 +111,23 @@ export function PluginsSettingsPanel() {
               </article>
             ))}
           </section>
-          <section className="v2-plug-group">
-            <h3>即将推出与桌面端规划</h3>
-            {data.plugins.filter((plugin) => !plugin.installed).map((plugin) => (
-              <article className="v2-plug-card planned" key={plugin.id}>
-                <div className="v2-plug-card-head">
-                  <h4>{plugin.title}</h4>
-                  <span className="v2-plug-pill">
-                    {plugin.availability === "desktop_only" ? "阶段二 · 仅桌面端" : "即将推出"}
-                  </span>
-                </div>
-                <p>{plugin.description}</p>
-                <span className="v2-plug-pill boundary">{plugin.security_boundary}</span>
-              </article>
-            ))}
-          </section>
+          {data.plugins.some((plugin) => !plugin.installed) && (
+            <section className="v2-plug-group">
+              <h3>仅桌面端可用与后续规划</h3>
+              {data.plugins.filter((plugin) => !plugin.installed).map((plugin) => (
+                <article className="v2-plug-card planned" key={plugin.id}>
+                  <div className="v2-plug-card-head">
+                    <h4>{plugin.title}</h4>
+                    <span className="v2-plug-pill">
+                      {plugin.availability === "desktop_only" ? "仅 Tauri 桌面端可用" : "即将推出"}
+                    </span>
+                  </div>
+                  <p>{plugin.description}</p>
+                  <span className="v2-plug-pill boundary">{plugin.security_boundary}</span>
+                </article>
+              ))}
+            </section>
+          )}
         </>
       )}
     </div>

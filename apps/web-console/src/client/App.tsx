@@ -19,6 +19,7 @@ import {
   bootstrapAuth,
   compactPersistedSession,
   confirmNote,
+  confirmDesktopVerification,
   createKnowledgeGroup,
   createKnowledgePartition,
   deleteAttachment,
@@ -129,6 +130,7 @@ import { AnnotationsView } from "./components/AnnotationsView.tsx";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
 import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
 import { ComposerBar } from "./components/ComposerBar.tsx";
+import { TerminalDock } from "./components/TerminalDock.tsx";
 import { ChatFeedback } from "./components/ChatFeedback.tsx";
 import {
   ApprovalDialog,
@@ -468,6 +470,7 @@ export function App() {
   const [knowledgePartitions, setKnowledgePartitions] = useState<KnowledgePartitionInfo[]>([]);
   const [knowledgeLoading, setKnowledgeLoading] = useState(false);
   const [canManageLocal, setCanManageLocal] = useState(false);
+  const [terminalDockOpen, setTerminalDockOpen] = useState(false);
   const [attachingWorkspace, setAttachingWorkspace] = useState(false);
   const [activePartitionId, setActivePartitionId] = useState("");
   const [catalogRefreshToken, setCatalogRefreshToken] = useState(0);
@@ -2089,17 +2092,64 @@ export function App() {
   const handleConfirmNote = useCallback(async (): Promise<void> => {
     if (!approval) return;
     if (!isOwner) {
-      setApprovalStatus("需要主人身份才能确认写入；请先完成登录。");
+      setApprovalStatus("需要主人身份才能确认此操作；请先完成登录。");
       return;
     }
     setApprovalBusy(true);
-    setApprovalStatus("正在提交确认…");
+    const isVerifier =
+      approval.tool_name === "verifier.run_script" ||
+      approval.approval_kind === "verifier_run" ||
+      approval.arguments?.approval_kind === "verifier_run";
+    setApprovalStatus(isVerifier ? "正在桌面沙箱中运行验证…" : "正在提交确认…");
     try {
       const args = approval.arguments ?? {};
-      const result = await confirmNote(approval.tool_name === "research.patch_note" ? { ...args, mode: "patch" } : args);
-      const confirmation = result.backup_path
-        ? `已修订受控笔记：${result.rel_path ?? "-"}\n\n原文件备份：${result.backup_path}`
-        : `已写入受控笔记：${result.rel_path ?? "-"}（${result.bytes_written ?? 0} 字节）。`;
+      let confirmation: string;
+      if (isVerifier) {
+        const verifierPayload: Record<string, unknown> = {
+          workspace_id: args.workspace_id,
+          scope: args.scope,
+          runner: args.runner,
+          ...(typeof args.rel_path === "string" && args.rel_path.length > 0
+            ? { rel_path: args.rel_path }
+            : {}),
+          ...(typeof args.test_filter === "string" && args.test_filter.length > 0
+            ? { test_filter: args.test_filter }
+            : {}),
+          ...(typeof args.timeout_sec === "number" ? { timeout_sec: args.timeout_sec } : {}),
+          ...(typeof args.reason === "string" && args.reason.length > 0
+            ? { reason: args.reason }
+            : {}),
+        };
+        const res = await confirmDesktopVerification(verifierPayload);
+        const cmdLabel =
+          res.command_preview ||
+          String(approval.command_preview ?? args.command_preview ?? args.runner ?? "verifier");
+        const statusLabel = res.timed_out
+          ? "超时中止"
+          : res.exit_code === 0
+            ? "通过（exit 0）"
+            : `退出码 ${res.exit_code ?? "-"}`;
+        const blocks = [
+          `**受控验证结果**：\`${cmdLabel}\` · ${statusLabel} · ${res.duration_ms}ms`,
+        ];
+        if (res.stdout.trim()) {
+          blocks.push(`\`\`\`text\n${res.stdout.trimEnd()}\n\`\`\``);
+        }
+        if (res.stderr.trim()) {
+          blocks.push(`**stderr**\n\`\`\`text\n${res.stderr.trimEnd()}\n\`\`\``);
+        }
+        if (!res.stdout.trim() && !res.stderr.trim()) {
+          blocks.push("（无标准输出）");
+        }
+        confirmation = blocks.join("\n\n");
+      } else {
+        const result = await confirmNote(
+          approval.tool_name === "research.patch_note" ? { ...args, mode: "patch" } : args,
+        );
+        confirmation = result.backup_path
+          ? `已修订受控文件：${result.rel_path ?? "-"}\n\n原文件备份：${result.backup_path}`
+          : `已写入受控文件：${result.rel_path ?? "-"}（${result.bytes_written ?? 0} 字节）。`;
+      }
       setApproval(null);
       setApprovalStatus("");
       setMessages((previous) => [
@@ -2114,9 +2164,9 @@ export function App() {
           warnings: [],
         },
       ]);
-      showToast("受控写入已完成。");
+      showToast(isVerifier ? "桌面沙箱验证已完成。" : "受控写入已完成。");
     } catch (error) {
-      setApprovalStatus(describeError(error, "写入被拒绝或失败"));
+      setApprovalStatus(describeError(error, isVerifier ? "验证被拒绝或失败" : "写入被拒绝或失败"));
     } finally {
       setApprovalBusy(false);
     }
@@ -2642,6 +2692,19 @@ export function App() {
               onClick={() => openSettingsAt("appearance")}
             >
               <SettingsIcon width={16} height={16} />
+            </button>
+          ) : null}
+
+          {ownerView &&
+          health?.desktop_host === true &&
+          health?.plugins?.some((p) => p.id === "harness-dock" && p.enabled) ? (
+            <button
+              type="button"
+              className={terminalDockOpen ? "v2-ghost-pill active" : "v2-ghost-pill"}
+              title={terminalDockOpen ? "收起多 CLI Agent 终端坞" : "打开多 CLI Agent 终端坞"}
+              onClick={() => setTerminalDockOpen((prev) => !prev)}
+            >
+              终端坞
             </button>
           ) : null}
 
@@ -3371,6 +3434,31 @@ export function App() {
                   onManualCompact={() => void handleCompactNow()}
                 />
               </div>
+              {ownerView &&
+              health?.desktop_host === true &&
+              health?.plugins?.some((p) => p.id === "harness-dock" && p.enabled) ? (() => {
+                const isPrivateWorkspaceId = (wsId: string): boolean => {
+                  if (!wsId || wsId === "blog-public") return false;
+                  const meta = workspaces.find((w) => w.id === wsId);
+                  return !(meta?.visibility ?? "").startsWith("blog-public");
+                };
+                const partitionPrivateRoot = activePartition?.roots.find((r) =>
+                  isPrivateWorkspaceId(r.workspace_id),
+                );
+                const fallbackPrivateWs = workspaces.find((w) => isPrivateWorkspaceId(w.id));
+                const resolvedWsId = partitionPrivateRoot?.workspace_id ?? fallbackPrivateWs?.id ?? null;
+                const resolvedWsLabel = partitionPrivateRoot
+                  ? (activePartition?.name ?? "本地工作区")
+                  : (fallbackPrivateWs?.name ?? "本地工作区");
+                return (
+                  <TerminalDock
+                    open={terminalDockOpen}
+                    onClose={() => setTerminalDockOpen(false)}
+                    activeWorkspaceId={resolvedWsId}
+                    activeWorkspaceLabel={resolvedWsLabel}
+                  />
+                );
+              })() : null}
             </section>
           ) : null}
 
@@ -3620,6 +3708,19 @@ export function App() {
         onPartitionUpdated={loadKnowledgeOrg}
         onSessionsChanged={async () => {
           await loadSessions();
+        }}
+        onPluginsChanged={async () => {
+          const nextHealth = await fetchHealth().catch(() => null);
+          if (nextHealth) {
+            setHealth(nextHealth);
+            const dockEnabled = Boolean(
+              nextHealth.desktop_host &&
+                nextHealth.plugins?.some((item) => item.id === "harness-dock" && item.enabled),
+            );
+            if (!dockEnabled) {
+              setTerminalDockOpen(false);
+            }
+          }
         }}
         initialModelSubTab={settingsModelSubTab}
         initialRecallPartitionId={recallPartitionId}

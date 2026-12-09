@@ -65,6 +65,15 @@ test("guest effective scopes are always narrowed to blog-public", () => {
   assert.equal(denied.reason_code, "SCOPE_FORBIDDEN");
 });
 
+test("verification always requires owner approval", () => {
+  const guest = evaluatePolicy(guestCtx(), "verifier.run");
+  assert.equal(guest.allowed, false);
+  assert.equal(guest.reason_code, "ACTION_FORBIDDEN");
+  const owner = evaluatePolicy(ownerCtx(), "verifier.run", { scope: "ws:notes", rel_path: "test.py" });
+  assert.equal(owner.allowed, false);
+  assert.equal(owner.reason_code, "APPROVAL_REQUIRED");
+});
+
 test("path traversal, absolute paths and sensitive files are rejected by policy-core", () => {
   const traversals = [
     "../.env",

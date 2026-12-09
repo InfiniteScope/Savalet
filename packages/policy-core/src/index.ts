@@ -20,6 +20,7 @@ export type PolicyAction =
   | "annotation.read"
   | "annotation.write"
   | "note.write"
+  | "verifier.run"
   | "file.delete"
   | "shell.exec"
   | "web.fetch";
@@ -45,6 +46,7 @@ const KNOWN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   "annotation.read",
   "annotation.write",
   "note.write",
+  "verifier.run",
   "file.delete",
   "shell.exec",
   "web.fetch",
@@ -340,6 +342,9 @@ export function evaluatePolicy(
     if (target.owner_only === true && role !== "owner") {
       return deny("ACTION_FORBIDDEN");
     }
+    if (action === "verifier.run" && role !== "owner") {
+      return deny("ACTION_FORBIDDEN");
+    }
 
     const effectiveScopes = effectiveVisibleScopes(ctx);
     if (effectiveScopes.length === 0) {
@@ -422,6 +427,10 @@ export function evaluatePolicy(
         "APPROVAL_REQUIRED",
         `确认将内容写入受控笔记 ${normalizedRelPath} 吗？`,
       );
+    }
+
+    if (action === "verifier.run") {
+      return deny("APPROVAL_REQUIRED", "确认执行本次受控脚本验证吗？");
     }
 
     return allow();

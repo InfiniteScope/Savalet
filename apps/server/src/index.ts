@@ -5,6 +5,8 @@
  * 分别由服务端上下文构造、`policy-core` 与 Rust `savaletd` 负责。
  */
 
+export type { DesktopBridgeClient } from "./desktop-bridge.ts";
+
 export {
   ConfigError,
   findConfigPath,

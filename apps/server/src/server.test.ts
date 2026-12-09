@@ -964,12 +964,12 @@ test("owner plugin controls revoke live tools and hooks and restore persisted se
   assert.equal(research.installed, true);
   assert.equal(research.toggleable, true);
   assert.equal(research.enabled, false);
-  assert.equal(dock.planned, true);
+  assert.equal(dock.planned, false);
   assert.equal(dock.toggleable, false);
   assert.equal((await patch("third-party", { enabled: true })).status, 404);
   const dockResponse = await patch("harness-dock", { enabled: true });
-  assert.equal(dockResponse.status, 400);
-  assert.equal((await dockResponse.json()).error, "PLUGIN_NOT_AVAILABLE");
+  assert.equal(dockResponse.status, 403);
+  assert.equal((await dockResponse.json()).error, "DESKTOP_ONLY");
   assert.equal((await patch("blog-public", { enabled: "false" })).status, 400);
 
   const off = await patch("blog-public", { enabled: false, settings: { compact: true } });

@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { join, parse } from "node:path";
+import test, { type TestContext } from "node:test";
+import { createMockSavaletdClient, type ToolResult } from "@savalet/contracts";
+import { VERIFIER_RUN_TOOL } from "@savalet/plugin-desktop-verifier";
+import { createDesktopBridgeClient, type DesktopBridgeClient } from "./desktop-bridge.ts";
+import { createSavaletServer, normalizeAppConfig, type SavaletServerOptions } from "./index.ts";
+
+const CONFIRM = "/api/admin/verifier/confirm";
+const TERMINAL = "/api/admin/desktop/pty/sessions";
+const PICK_FOLDER = "/api/admin/workspaces/pick-folder";
+const PLUGINS = "/api/admin/plugins";
+const TOKEN = "desktop-test-owner";
+const args = { workspace_id: "ws_project", scope: "ws:project", runner: "node", rel_path: "verify.mjs" };
+
+async function start(t: TestContext, options: {
+  browser?: boolean;
+  serverMode?: boolean;
+  localAuto?: boolean;
+  handler?: SavaletServerOptions["handler"];
+} = {}) {
+  const cwd = mkdtempSync(join(realpathSync.native(tmpdir()), "savalet-desktop-plugins-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const root = join(cwd, "project");
+  mkdirSync(root);
+  writeFileSync(join(root, args.rel_path), "console.log(1 + 1);\n");
+  const env = { SAVALET_OWNER_TOKEN: TOKEN };
+  const config = normalizeAppConfig({
+    deployment: { mode: options.serverMode ? "server" : "local" },
+    storage: { data_dir: join(cwd, "data"), sqlite_path: join(cwd, "data", "savalet.sqlite") },
+    local_admin: { enabled: true, allow_loopback_without_token: options.localAuto ?? false },
+    workspaces: [{ id: args.workspace_id, name: "Project", path: root, visibility: args.scope }],
+  }, env);
+  const calls: unknown[] = [];
+  let folderState: "ok" | "cancel" | "unavailable" | "error" = "ok";
+  const desktop_bridge: DesktopBridgeClient = {
+    async pickFolder() {
+      calls.push("pickFolder");
+      if (folderState === "error") throw new Error("native dialog failed");
+      if (folderState === "cancel") return { cancelled: true };
+      if (folderState === "unavailable") return { cancelled: false, unavailable: true };
+      return { cancelled: false, path: root };
+    },
+    async request(method, path, payload) {
+      calls.push([method, path, payload]);
+      if (method === "DELETE") return { status: 204 };
+      if (method === "POST" && path === "/desktop/pty/sessions") return { status: 201, body: { id: "pty_1" } };
+      return { status: 200, body: { path } };
+    },
+  };
+  const ipc = createMockSavaletdClient();
+  const server = await createSavaletServer({
+    config, cwd, env, ipc, config_path: null, knowledge_org_path: join(cwd, "data", "knowledge-org.json"),
+    ...(options.browser ? {} : { desktop_bridge }),
+    ...(options.handler ? { handler: options.handler } : {}),
+    folder_picker: async () => {
+      calls.push("fallbackFolder");
+      return { cancelled: false, path: cwd };
+    },
+  });
+  t.after(() => server.close());
+  const { port } = await server.listen(0, "127.0.0.1");
+  const base = "http://127.0.0.1:" + port;
+  async function request(method: string, path: string, body?: unknown, auth = true, headers = {}) {
+    const response = await fetch(base + path, {
+      method,
+      headers: {
+        ...(auth ? { Authorization: "Bearer " + TOKEN } : {}),
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, body: response.status === 204 ? undefined : await response.json() };
+  }
+  return {
+    base, cwd, root, calls, ipc, server, request,
+    setFolderState: (state: typeof folderState) => { folderState = state; },
+    toggle: (plugin: string, enabled = true) => request("PATCH", PLUGINS + "/" + plugin, { enabled }),
+  };
+}
+
+test("desktop verifier proposal survives auto_write and runs only on local owner confirmation", async (t) => {
+  const results: ToolResult[] = [];
+  const loopNotes: string[][] = [];
+  const { root, server, ipc, request, toggle } = await start(t, {
+    handler: async (ctx, deps) => {
+      loopNotes.push(await deps.agentLoopNotes!(ctx));
+      results.push(await deps.tools!.invoke(ctx, { call_id: "verify", tool_name: VERIFIER_RUN_TOOL, arguments: args }));
+      return {
+        text: "Review the verification.", route: "AGENT_LOOP", evidence_ids: [], content_version: "test", warnings: [],
+        usage: { model_calls: 0, model_tier: "none", input_tokens: 0, output_tokens: 0, cached_tokens: 0, latency_ms: 0 },
+      };
+    },
+  });
+  assert.equal((await request("GET", "/health")).body.desktop_host, true);
+  assert.equal((await request("POST", CONFIRM, args)).body.error, "PLUGIN_DISABLED");
+  assert.equal((await toggle("desktop-verifier")).body.plugin.enabled, true);
+  const marker = join(root, "ran");
+  writeFileSync(join(root, args.rel_path), "import { writeFileSync } from 'node:fs';\n" +
+    "writeFileSync('ran', 'confirmed'); console.log(1 + 1);\n");
+
+  let checks = 0;
+  const checkPath = ipc.checkPath;
+  ipc.checkPath = async (params) => { checks++; return checkPath(params); };
+  const response = await request("POST", "/api/chat", { message: "Verify", interaction_mode: "work", permission_mode: "auto_write" });
+  assert.equal(response.status, 200);
+  assert.equal(results[0]?.status, "pending_approval");
+  assert.ok(loopNotes[0]?.some((line) => line.includes("本轮已启用 auto_write")));
+  assert.ok(loopNotes[0]?.some((line) => line.includes(VERIFIER_RUN_TOOL)));
+  assert.equal(existsSync(marker), false);
+  const [approval] = response.body.approvals;
+  assert.deepEqual(approval.arguments, args);
+  assert.equal(approval.approval_kind, "verifier_run");
+  assert.equal(approval.command_preview, "node --no-warnings verify.mjs");
+  assert.match(approval.script_preview, /console\.log/);
+  assert.equal((await request("POST", CONFIRM, args, false)).status, 403);
+  assert.equal((await request("POST", CONFIRM, args, true, { "x-forwarded-proto": "http" })).status, 403);
+  assert.equal((await request("POST", CONFIRM, { ...args, runner: "shell" })).status, 400);
+  assert.equal(checks, 1);
+
+  const confirmed = await request("POST", CONFIRM, approval.arguments);
+  assert.equal(confirmed.status, 200);
+  assert.equal(confirmed.body.status, "success");
+  assert.equal(confirmed.body.stdout, "2\n");
+  assert.equal(confirmed.body.audit.action, "verifier.run");
+  assert.equal(existsSync(marker), true);
+  assert.equal(checks, 2);
+  assert.equal(server.runtime.audit.snapshot().filter(({ action }) => action === "verifier.run").at(-1)?.allowed, true);
+  assert.equal((await toggle("desktop-verifier", false)).body.plugin.enabled, false);
+  assert.equal((await request("POST", CONFIRM, args)).body.error, "PLUGIN_DISABLED");
+});
+
+test("PTY routes forward validated arguments and are revoked on disable", async (t) => {
+  const { cwd, root, calls, request, toggle } = await start(t);
+  assert.equal((await request("GET", TERMINAL)).body.error, "PLUGIN_DISABLED");
+  const toggled = await toggle("harness-dock");
+  assert.equal(toggled.body.plugin.enabled, true);
+  assert.deepEqual(toggled.body.plugin.tools, []);
+  assert.equal((await request("GET", TERMINAL)).status, 200);
+  assert.equal((await request("POST", TERMINAL, { workspace_id: args.workspace_id, preset: "codex" })).status, 201);
+  assert.equal((await request("POST", TERMINAL, { cwd: root, preset: "shell" })).status, 201);
+  const session = TERMINAL + "/pty_1";
+  assert.equal((await request("GET", session + "/output?cursor=15")).body.path, "/desktop/pty/sessions/pty_1/output?cursor=15");
+  assert.equal((await request("POST", session + "/input", { data: "value\r" })).status, 200);
+  assert.equal((await request("POST", session + "/resize", { cols: 110, rows: 32 })).status, 200);
+  assert.equal((await request("DELETE", session)).status, 204);
+  const upstream = "/desktop/pty/sessions";
+  assert.deepEqual(calls, [
+    ["GET", upstream, undefined],
+    ["POST", upstream, { cwd: root, preset: "codex" }],
+    ["POST", upstream, { cwd: root, preset: "shell" }],
+    ["GET", upstream + "/pty_1/output?cursor=15", undefined],
+    ["POST", upstream + "/pty_1/input", { data: "value\r" }],
+    ["POST", upstream + "/pty_1/resize", { cols: 110, rows: 32 }],
+    ["DELETE", upstream + "/pty_1", undefined],
+  ]);
+  calls.length = 0;
+  for (const directory of [parse(root).root, homedir(), join(cwd, ".ssh")]) {
+    const response = await request("POST", TERMINAL, { cwd: directory, preset: "shell" });
+    assert.equal(response.status, 403);
+    assert.equal(response.body.error, "PATH_FORBIDDEN");
+  }
+  assert.equal((await request("POST", TERMINAL, { cwd: root, preset: "powershell" })).status, 400);
+  assert.equal((await request("POST", TERMINAL, { cwd: root, workspace_id: args.workspace_id, preset: "codex" })).status, 400);
+  assert.equal((await request("POST", TERMINAL, { workspace_id: "missing", preset: "codex" })).status, 403);
+  assert.equal((await request("POST", session + "/input", { data: "x".repeat(8193) })).status, 400);
+  assert.equal((await request("POST", session + "/input", { data: 5 })).status, 400);
+  assert.equal((await request("POST", session + "/resize", { cols: 110.1, rows: 32 })).status, 400);
+  assert.equal((await request("POST", session + "/resize", { cols: 65536, rows: 0 })).status, 400);
+  assert.equal((await request("GET", session + "/output?cursor=-1")).status, 400);
+  assert.equal((await request("GET", session + "/output?cursor=1&cursor=2")).status, 400);
+  assert.equal((await request("GET", TERMINAL + "/%2f/output")).status, 404);
+  assert.equal((await request("GET", TERMINAL, undefined, false)).status, 403);
+  assert.equal((await request("GET", TERMINAL, undefined, true, { "x-forwarded-for": "127.0.0.1" })).status, 403);
+  assert.equal((await toggle("harness-dock", false)).body.plugin.enabled, false);
+  // Disabling harness-dock lists active PTY sessions once to tear down stranded children.
+  assert.deepEqual(calls, [["GET", "/desktop/pty/sessions", undefined]]);
+  calls.length = 0;
+  assert.equal((await request("DELETE", session)).body.error, "PLUGIN_DISABLED");
+  assert.deepEqual(calls, []);
+});
+
+test("desktop-only endpoints and toggles are unavailable in local web and server modes", async (t) => {
+  for (const serverMode of [false, true]) {
+    await t.test(serverMode ? "server with injected bridge" : "local without bridge", async (subtest) => {
+      const { calls, request, toggle } = await start(subtest, { browser: !serverMode, serverMode });
+      assert.equal((await request("GET", "/health")).body.desktop_host, false);
+      for (const [method, path, body] of [["GET", TERMINAL], ["POST", CONFIRM, args]] as const) {
+        const denied = await request(method, path, body);
+        assert.equal(denied.status, 403);
+        assert.equal(denied.body.error, serverMode ? "ACTION_FORBIDDEN" : "DESKTOP_ONLY");
+      }
+      for (const id of ["desktop-verifier", "harness-dock"]) {
+        const denied = await toggle(id);
+        assert.equal(denied.status, 403);
+        assert.equal(denied.body.error, serverMode ? "LOCAL_ONLY" : "DESKTOP_ONLY");
+      }
+      assert.deepEqual(calls, []);
+    });
+  }
+});
+
+test("desktop routes require same origin or bearer and use native folder picking first", async (t) => {
+  const { cwd, root, base, calls, request, setFolderState, toggle } = await start(t, { localAuto: true });
+  assert.equal((await toggle("harness-dock")).status, 200);
+  assert.equal((await request("GET", TERMINAL, undefined, false, { Referer: base + "/" })).status, 200);
+  assert.equal((await request("GET", TERMINAL, undefined, false, { Referer: "http://example.test/" })).status, 403);
+  assert.equal((await request("DELETE", TERMINAL + "/pty_1", undefined, false, {
+    Origin: "http://example.test", "Sec-Fetch-Site": "cross-site",
+  })).status, 403);
+  calls.length = 0;
+  assert.deepEqual((await request("POST", PICK_FOLDER, {}, false, { Origin: base })).body, { cancelled: false, path: root });
+  setFolderState("cancel");
+  assert.deepEqual((await request("POST", PICK_FOLDER, {})).body, { cancelled: true });
+  setFolderState("unavailable");
+  assert.deepEqual((await request("POST", PICK_FOLDER, {})).body, { cancelled: false, path: cwd });
+  setFolderState("error");
+  assert.deepEqual((await request("POST", PICK_FOLDER, {})).body, { cancelled: false, path: cwd });
+  assert.deepEqual(calls, ["pickFolder", "pickFolder", "pickFolder", "fallbackFolder", "pickFolder", "fallbackFolder"]);
+});
+
+test("environment bridge accepts only the fixed loopback origin and carries its own bearer", async (t) => {
+  const bridgeEnv = {
+    SAVALET_DESKTOP_HOST: "1",
+    SAVALET_DESKTOP_BRIDGE_URL: "http://127.0.0.1:8000",
+    SAVALET_DESKTOP_BRIDGE_TOKEN: "desktop-bridge-secret",
+  };
+  for (const url of ["https://127.0.0.1:8000", "http://localhost:8000", "http://127.1:8000",
+    "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:8000/path",
+    "http://127.0.0.1:8000@other.test", "http://127.0.0.1:8000?x=1"]) {
+    assert.equal(createDesktopBridgeClient({ ...bridgeEnv, SAVALET_DESKTOP_BRIDGE_URL: url }), null);
+  }
+  assert.equal(createDesktopBridgeClient({ ...bridgeEnv, SAVALET_DESKTOP_HOST: "0" }), null);
+  assert.equal(createDesktopBridgeClient({ ...bridgeEnv, SAVALET_DESKTOP_BRIDGE_TOKEN: "" }), null);
+  const requests: unknown[] = [];
+  const upstream = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers.authorization]);
+    if (req.url === "/desktop/pick-folder") {
+      res.end('{"cancelled":true}');
+    } else {
+      res.writeHead(302, { Location: "/desktop/pick-folder" }).end();
+    }
+  });
+  t.after(() => new Promise<void>((resolve) => upstream.close(() => resolve())));
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const bridge = createDesktopBridgeClient({
+    ...bridgeEnv, SAVALET_DESKTOP_BRIDGE_URL: "http://127.0.0.1:" + (upstream.address() as AddressInfo).port,
+  })!;
+  assert.deepEqual(await bridge.pickFolder(), { cancelled: true });
+  await assert.rejects(bridge.request("GET", "/desktop/pty/sessions"));
+  assert.deepEqual(requests, [
+    ["POST", "/desktop/pick-folder", "Bearer desktop-bridge-secret"],
+    ["GET", "/desktop/pty/sessions", "Bearer desktop-bridge-secret"],
+  ]);
+});

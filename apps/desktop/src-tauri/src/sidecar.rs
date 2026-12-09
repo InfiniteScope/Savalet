@@ -1,0 +1,188 @@
+//! Savalet 本地一体服务（`scripts/start-local.mjs` -> `savaletd` + `server`）桌面端托管器。
+//!
+//! 职责：
+//! - 定位工作区根目录并拉起本地服务，仅通过子进程环境变量注入 `SAVALET_DESKTOP_HOST=1`
+//!   与每启动期随机桥接地址/令牌（绝不落盘）；
+//! - 轮询 `127.0.0.1:<port>` `/health` 等待就绪；
+//! - 桌面端关闭时清理整个子进程树，避免孤儿进程残留。
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_SERVER_PORT: u16 = 8787;
+
+#[derive(Clone)]
+pub struct SidecarSupervisor {
+    child: Arc<Mutex<Option<Child>>>,
+    pub server_url: String,
+    pub port: u16,
+}
+
+impl SidecarSupervisor {
+    pub fn start(
+        bridge_url: &str,
+        bridge_token: &str,
+    ) -> Result<Self, String> {
+        let port = std::env::var("SAVALET_SERVER_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_SERVER_PORT);
+        let server_url = format!("http://127.0.0.1:{port}");
+
+        // 若外部显式指定了复用已有服务（开发调试），直接跳过拉起。
+        if std::env::var("SAVALET_DESKTOP_REUSE_SERVER").as_deref() == Ok("1")
+            && probe_health_once(port)
+        {
+            return Ok(Self {
+                child: Arc::new(Mutex::new(None)),
+                server_url,
+                port,
+            });
+        }
+
+        let repo_root = resolve_repo_root()?;
+        let launcher = repo_root.join("scripts").join("start-local.mjs");
+        if !launcher.is_file() {
+            return Err(format!(
+                "未找到本地启动脚本：{}（请确认在 Savalet 仓库或打包目录中运行）",
+                launcher.display()
+            ));
+        }
+
+        let mut cmd = Command::new("node");
+        cmd.arg(&launcher)
+            .current_dir(&repo_root)
+            .env("SAVALET_SERVER_HOST", "127.0.0.1")
+            .env("SAVALET_SERVER_PORT", port.to_string())
+            .env("SAVALET_DESKTOP_HOST", "1")
+            .env("SAVALET_DESKTOP_BRIDGE_URL", bridge_url)
+            .env("SAVALET_DESKTOP_BRIDGE_TOKEN", bridge_token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|err| format!("拉起 Savalet 本地服务失败（请确认已安装 Node 22+）: {err}"))?;
+
+        Ok(Self {
+            child: Arc::new(Mutex::new(Some(child))),
+            server_url,
+            port,
+        })
+    }
+
+    pub fn wait_until_ready(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if probe_health_once(self.port) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        false
+    }
+
+    pub fn shutdown(&self) {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = guard.take() {
+            let pid = child.id();
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub fn resolve_repo_root() -> Result<PathBuf, String> {
+    if let Ok(explicit) = std::env::var("SAVALET_ROOT") {
+        let path = PathBuf::from(explicit);
+        if is_savalet_root(&path) {
+            return Ok(path);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(found) = walk_up_for_root(&cwd) {
+            return Ok(found);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if let Some(found) = walk_up_for_root(parent) {
+                return Ok(found);
+            }
+        }
+    }
+    Err("无法定位 Savalet 项目根目录，可通过环境变量 SAVALET_ROOT 指定。".to_string())
+}
+
+fn walk_up_for_root(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        if is_savalet_root(dir) {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn is_savalet_root(dir: &Path) -> bool {
+    dir.join("scripts").join("start-local.mjs").is_file() && dir.join("Cargo.toml").is_file()
+}
+
+pub fn probe_health_once(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 2048];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            let ok_status = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
+            ok_status && text.contains("\"desktop_host\":true")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_savalet_repo_root_from_src_tauri() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = walk_up_for_root(&manifest_dir).expect("should find Savalet repo root");
+        assert!(is_savalet_root(&root));
+    }
+}

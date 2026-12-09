@@ -74,6 +74,9 @@ import type {
   ProfileExportPayload,
   ProfileListPayload,
   ProfilePromptBudget,
+  PtyOutputPage,
+  PtyPreset,
+  PtySessionInfo,
   PublicEmbeddingConfig,
   PublicLlmModel,
   PublicRerankConfig,
@@ -93,6 +96,7 @@ import type {
   TraceStep,
   TraceStepStatus,
   UploadedAttachment,
+  VerifierConfirmResult,
   WorkspaceInfo,
   WorkspaceInspectPayload,
 } from "./types.ts";
@@ -314,6 +318,82 @@ export interface QuickAttachWorkspaceResult {
   partition: KnowledgePartitionInfo | null;
   workspaces: WorkspaceInfo[];
   persisted: boolean;
+}
+
+/** 桌面端受控脚本验证：人工确认后调用白名单验证器执行。 */
+export async function confirmDesktopVerification(
+  args: Record<string, unknown>,
+): Promise<VerifierConfirmResult> {
+  return requestJson<VerifierConfirmResult>("/api/admin/verifier/confirm", {
+    method: "POST",
+    body: JSON.stringify(args),
+  });
+}
+
+/** 桌面端多标签终端坞（harness-dock）：列出活跃 PTY 会话。 */
+export async function fetchDesktopPtySessions(): Promise<PtySessionInfo[]> {
+  const payload = await requestJson<{ sessions?: PtySessionInfo[] }>("/api/admin/desktop/pty/sessions");
+  return Array.isArray(payload.sessions) ? payload.sessions : [];
+}
+
+/** 桌面端多标签终端坞：在指定工作区或安全目录中启动新 PTY 会话。 */
+export async function spawnDesktopPtySession(input: {
+  workspace_id?: string;
+  cwd?: string;
+  preset?: PtyPreset;
+  title?: string;
+  cols?: number;
+  rows?: number;
+}): Promise<PtySessionInfo> {
+  const payload = await requestJson<{ session: PtySessionInfo }>("/api/admin/desktop/pty/sessions", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return payload.session;
+}
+
+/** 桌面端多标签终端坞：按游标增量读取 PTY 输出。 */
+export async function fetchDesktopPtyOutput(
+  sessionId: string,
+  cursor: number,
+): Promise<PtyOutputPage> {
+  return requestJson<PtyOutputPage>(
+    `/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}/output?cursor=${Math.max(0, Math.floor(cursor))}`,
+  );
+}
+
+/** 桌面端多标签终端坞：向 PTY 写入按键或命令。 */
+export async function sendDesktopPtyInput(sessionId: string, data: string): Promise<void> {
+  await requestJson<{ ok?: boolean }>(
+    `/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}/input`,
+    {
+      method: "POST",
+      body: JSON.stringify({ data }),
+    },
+  );
+}
+
+/** 桌面端多标签终端坞：调整 PTY 行列尺寸。 */
+export async function resizeDesktopPtySession(
+  sessionId: string,
+  cols: number,
+  rows: number,
+): Promise<void> {
+  await requestJson<{ ok?: boolean }>(
+    `/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}/resize`,
+    {
+      method: "POST",
+      body: JSON.stringify({ cols, rows }),
+    },
+  );
+}
+
+/** 桌面端多标签终端坞：终止并移除指定 PTY 会话。 */
+export async function killDesktopPtySession(sessionId: string): Promise<void> {
+  await requestJson<{ removed?: boolean }>(
+    `/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+  );
 }
 
 /** 一步快速挂载任意安全本机文件夹并绑定为对话工作区（仅本地主人模式）。 */

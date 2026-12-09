@@ -90,6 +90,7 @@ export interface SettingsModalProps {
   partitions?: KnowledgePartitionInfo[];
   onPartitionUpdated?: () => Promise<void> | void;
   onSessionsChanged?: () => Promise<void> | void;
+  onPluginsChanged?: () => Promise<void> | void;
   initialModelSubTab?: ModelConfigSubTab;
   initialRecallPartitionId?: string | null;
   onNotify?: (message: string) => void;
@@ -308,6 +309,7 @@ export function SettingsModal({
   partitions = [],
   onPartitionUpdated,
   onSessionsChanged,
+  onPluginsChanged,
   initialModelSubTab = "llm",
   initialRecallPartitionId = null,
   onNotify,
@@ -857,7 +859,9 @@ export function SettingsModal({
               />
             ) : null}
 
-            {resolvedTab === "plugins" && canManage ? <PluginsSettingsPanel /> : null}
+            {resolvedTab === "plugins" && canManage ? (
+              <PluginsSettingsPanel {...(onPluginsChanged ? { onPluginsChanged } : {})} />
+            ) : null}
 
             {/* ---------- 7. 跨端接入 ---------- */}
             {resolvedTab === "interop" && canManage ? (

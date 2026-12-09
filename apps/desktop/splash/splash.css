@@ -1,0 +1,59 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  font-family: "Inter", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif;
+  background: #f4f5f6;
+  color: #14171a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (prefers-color-scheme: dark) {
+  html,
+  body {
+    background: #101214;
+    color: #eef0f2;
+  }
+}
+
+.splash {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.mark {
+  width: 52px;
+  height: 52px;
+  border-radius: 15px;
+  background: #0f524c;
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 8px 24px rgba(15, 20, 26, 0.12);
+}
+
+h1 {
+  margin: 4px 0 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+p {
+  margin: 0;
+  font-size: 13px;
+  opacity: 0.68;
+}

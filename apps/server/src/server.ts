@@ -68,6 +68,9 @@ import {
 } from "@savalet/profile-user";
 import { executeApprovedNoteWrite, LOCAL_NOTES_PLUGIN_ID } from "@savalet/plugin-local-notes";
 import {
+  DESKTOP_VERIFIER_PLUGIN_ID, executeApprovedVerification, type VerifierRunParams,
+} from "@savalet/plugin-desktop-verifier";
+import {
   executeApprovedNotePatch,
   RESEARCH_AGENT_PLUGIN_ID,
   RESEARCH_PATCH_TOOL,
@@ -126,12 +129,17 @@ import {
   createOrchestratorDeps,
   isPublicWorkspace,
   isWorkspaceOwnerWritable,
+  resolveVerifierWorkspace,
   type AppServices,
   type ChatModelOverride,
   type ChatPermissionMode,
   type PendingApproval,
   type PluginRuntime,
 } from "./runtime.ts";
+import {
+  createDesktopBridgeClient, HARNESS_DOCK_PLUGIN_ID, isPtyPreset, isSameOriginDesktopRequest,
+  type DesktopBridgeClient,
+} from "./desktop-bridge.ts";
 import {
   createPluginSettingsStore,
   findOfficialPlugin,
@@ -386,10 +394,14 @@ function runProcess(
     let timedOut = false;
     let stdout = "";
     let stderr = "";
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...(extraEnv ?? {}) };
+    delete childEnv.SAVALET_DESKTOP_BRIDGE_TOKEN;
+    delete childEnv.SAVALET_DESKTOP_BRIDGE_URL;
+    delete childEnv.SAVALET_DESKTOP_HOST;
     const child = spawn(command, [...args], {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+      env: childEnv,
     });
     const finish = (code: number | null, missing = false): void => {
       if (settled) return;
@@ -984,6 +996,7 @@ export interface SavaletServerOptions {
   cwd?: string;
   llm?: LlmGateway;
   runtime?: PluginRuntime;
+  desktop_bridge?: DesktopBridgeClient;
   services?: AppServices;
   audit?: AuditTrail;
   /** 便于集成测试注入只做协议解析的 handler；默认使用完整 orchestrator。 */
@@ -1206,6 +1219,9 @@ export async function createSavaletServer(
 ): Promise<SavaletServer> {
   const config = options.config;
   const env = options.env ?? process.env;
+  const deployment = config.deployment;
+  const desktopBridge = options.desktop_bridge ?? createDesktopBridgeClient(env);
+  const isDesktopHost = deployment.mode === "local" && desktopBridge !== null;
   const now = options.now ?? Date.now;
   const clock = () => new Date(now());
   const cwd = options.cwd ?? process.cwd();
@@ -1237,12 +1253,13 @@ export async function createSavaletServer(
     options.runtime ??
     (await createPluginRuntime(config, options.ipc, {
       cwd,
+      desktop_host: isDesktopHost,
       ...(options.audit ? { audit: options.audit } : {}),
       now: clock,
       plugin_settings: pluginSettings,
       services: researchServices,
     }));
-  if (options.runtime) await applyOfficialPluginSettings(runtime.plugin_host, config, pluginSettings);
+  if (options.runtime) await applyOfficialPluginSettings(runtime.plugin_host, config, pluginSettings, isDesktopHost);
   const activeAudit = options.audit ?? runtime.audit;
   const modelRegistry =
     options.model_registry ??
@@ -1738,7 +1755,6 @@ export async function createSavaletServer(
   const baseDeps = createOrchestratorDeps(config, options.ipc, runtime, services, llm);
   const handler = options.handler ?? handleRequest;
   const ownerToken = readOwnerToken(config, env);
-  const deployment = config.deployment;
   let pendingWorkspaceMutation = Promise.resolve();
 
   function serializeWorkspaceMutation<T>(mutate: () => Promise<T>): Promise<T> {
@@ -1995,6 +2011,7 @@ export async function createSavaletServer(
       version: APP_SERVER_VERSION,
       time: clock().toISOString(),
       deployment_mode: deployment.mode,
+      desktop_host: isDesktopHost,
       ipc: ipcStatus,
       llm: {
         configured: Boolean(options.llm) || routingSummary.configured,
@@ -2361,6 +2378,11 @@ export async function createSavaletServer(
       async agentLoopNotes(loopCtx) {
         const notes = await baseDeps.agentLoopNotes?.(loopCtx) ?? [];
         if (loopCtx.viewer.role !== "owner") return notes;
+        const canVerify = isDesktopHost && permissionMode !== "read_only" &&
+          runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID);
+        if (canVerify) {
+          notes.push("可用 verifier.run_script 提出白名单脚本验证，每次执行均须主人明确确认，即使启用了 auto_write。");
+        }
         const readGuidance = "使用 workspace.list_files 浏览可见工作区目录，使用 workspace.read_file 读取文本文件。两个工具均可访问未索引（catalog-only）的工作目录。";
         const forbidden = "禁止删除文件、写入只读或公开工作区、写入 .env、密钥或二进制文件，以及执行任意 Shell 命令或代码。";
         const localNotesEnabled = runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID);
@@ -2369,7 +2391,8 @@ export async function createSavaletServer(
           (localNotesEnabled || researchEnabled);
         if (!canWriteNotes) {
           const workspace = selectedPartition ? `「${selectedPartition.name}」` : "可见工作区";
-          return [...notes, readGuidance, `本轮对${workspace}仅能进行只读操作。${forbidden}`];
+          const limits = canVerify ? "本轮工具无法直接修改文件。" : `本轮对${workspace}仅能进行只读操作。`;
+          return [...notes, readGuidance, limits + forbidden];
         }
         const loopScopes = new Set(loopCtx.viewer.visible_scopes);
         const writableWorkspaces = config.workspaces.filter((ws) => {
@@ -2626,6 +2649,108 @@ export async function createSavaletServer(
     if (deployment.mode === "local" && isDirectLoopback(req)) return true;
     sendFailure(res, 403, "ACTION_FORBIDDEN");
     return false;
+  }
+
+  function requireDesktopAdmin(req: IncomingMessage, res: ServerResponse, pluginId?: string): boolean {
+    if (!requireLocalMachineAdmin(req, res)) return false;
+    if (hasProxyHeaders(req) ||
+        (authenticateOwner(req).method !== "bearer_token" && !isSameOriginDesktopRequest(req))) {
+      sendFailure(res, 403, "ACTION_FORBIDDEN");
+      return false;
+    }
+    if (!isDesktopHost) {
+      sendFailure(res, 403, "DESKTOP_ONLY");
+      return false;
+    }
+    if (pluginId && !runtime.plugin_host.isEnabled(pluginId)) {
+      sendFailure(res, 403, "PLUGIN_DISABLED");
+      return false;
+    }
+    return true;
+  }
+
+  async function handleDesktopPty(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (!requireDesktopAdmin(req, res, HARNESS_DOCK_PLUGIN_ID) || !desktopBridge) return;
+    const route = /^\/api\/admin\/desktop\/pty\/sessions(?:\/([A-Za-z0-9_-]{1,128})(?:\/(output|input|resize))?)?$/
+      .exec(url.pathname);
+    if (!route) return sendFailure(res, 404, "NOT_FOUND");
+    const [, id, operation] = route;
+    const allow = !id ? "GET, POST" : !operation ? "DELETE" : operation === "output" ? "GET" : "POST";
+    const method = req.method;
+    if ((method !== "GET" && method !== "POST" && method !== "DELETE") || !allow.split(", ").includes(method)) {
+      return sendMethodNotAllowed(res, allow);
+    }
+    let path = url.pathname.slice("/api/admin".length);
+    let payload: Record<string, unknown> | undefined;
+    if (method === "POST") {
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      if (!runtime.plugin_host.isEnabled(HARNESS_DOCK_PLUGIN_ID)) return sendFailure(res, 403, "PLUGIN_DISABLED");
+      if (!id) {
+        const { workspace_id, cwd: requestedCwd, preset } = body.value;
+        if (!isPtyPreset(preset) || ((workspace_id === undefined) === (requestedCwd === undefined))) {
+          return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        }
+        let directory = requestedCwd;
+        if (workspace_id !== undefined) {
+          if (typeof workspace_id !== "string") return sendFailure(res, 400, "INVALID_ARGUMENTS");
+          const workspace = resolveVerifierWorkspace(config, cwd, workspace_id);
+          if (!workspace) return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+          directory = workspace.root;
+        }
+        const target = resolveWorkspaceDirectory(directory, cwd, "quick-attach", false);
+        if (!target.ok) return sendFailure(res, target.error === "PATH_FORBIDDEN" ? 403 : 400, target.error);
+        const targetReal = realPathOrSelf(target.path);
+        const overlapsPublic = config.workspaces.some((workspace) => {
+          if (!isPublicWorkspace(workspace.visibility) && workspace.id !== "blog-public") return false;
+          const pubRoot = workspaceRoot(workspace, cwd);
+          const pubReal = realPathOrSelf(pubRoot);
+          return (
+            pathsOverlap(target.path, pubRoot) ||
+            pathsOverlap(target.path, pubReal) ||
+            pathsOverlap(targetReal, pubRoot) ||
+            pathsOverlap(targetReal, pubReal)
+          );
+        });
+        if (overlapsPublic) return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+        const { title, cols, rows } = body.value;
+        payload = {
+          cwd: target.path,
+          preset,
+          ...(typeof title === "string" && title.trim().length > 0 ? { title: title.trim().slice(0, 48) } : {}),
+          ...(typeof cols === "number" && Number.isInteger(cols) && cols >= 40 && cols <= 240 ? { cols } : {}),
+          ...(typeof rows === "number" && Number.isInteger(rows) && rows >= 10 && rows <= 80 ? { rows } : {}),
+        };
+      } else if (operation === "input") {
+        const { data } = body.value;
+        if (typeof data !== "string" || data.length > 8192) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        payload = { data };
+      } else {
+        const { cols, rows } = body.value;
+        const valid = (value: unknown) =>
+          typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535;
+        if (!valid(cols) || !valid(rows)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        payload = { cols, rows };
+      }
+    } else if (operation === "output" && url.searchParams.has("cursor")) {
+      const cursor = url.searchParams.get("cursor")!;
+      if (!/^\d{1,16}$/.test(cursor) || !Number.isSafeInteger(Number(cursor)) ||
+          url.searchParams.getAll("cursor").length !== 1) {
+        return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      }
+      path += "?cursor=" + cursor;
+    }
+    try {
+      const response = await desktopBridge.request(method, path, payload);
+      if (response.body === undefined || response.status === 204) {
+        res.writeHead(response.status, securityHeaders({ "Cache-Control": "no-store" }));
+        res.end();
+      } else {
+        sendJson(res, response.status, response.body);
+      }
+    } catch {
+      sendFailure(res, 502, "DESKTOP_BRIDGE_UNAVAILABLE");
+    }
   }
 
   function workspaceSummary(workspace: WorkspaceConfig) {
@@ -3275,6 +3400,37 @@ export async function createSavaletServer(
   async function handleAdminRequest(
     req: IncomingMessage, res: ServerResponse, url: URL, path: string,
   ): Promise<void> {
+    if (path === "/api/admin/desktop/pty/sessions" || path.startsWith("/api/admin/desktop/pty/sessions/")) {
+      return handleDesktopPty(req, res, url);
+    }
+
+    if (path === "/api/admin/verifier/confirm") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireDesktopAdmin(req, res, DESKTOP_VERIFIER_PLUGIN_ID)) return;
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      if (!runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID)) return sendFailure(res, 403, "PLUGIN_DISABLED");
+      const ctx = ownerContext({}, "");
+      const params = body.value as unknown as VerifierRunParams;
+      const result = await executeApprovedVerification(ctx, options.ipc, {
+        ...params, confirmed_by: ctx.viewer.user_id,
+      }, {
+        deployment_mode: deployment.mode,
+        desktop_host: isDesktopHost,
+        resolve_workspace: (id) => resolveVerifierWorkspace(config, cwd, id),
+        still_enabled: () => runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID),
+        audit: activeAudit,
+      });
+      emitLog(result.status === "success" ? "info" : "warn", "verification_confirmed", "受控脚本验证确认结果", {
+        ...result.audit, status: result.status, reason_code: result.reason_code,
+        exit_code: result.exit_code, timed_out: result.timed_out, duration_ms: result.duration_ms,
+      });
+      if (result.status === "denied") {
+        return sendJson(res, result.reason_code === "INVALID_ARGUMENTS" ? 400 : 403, { error: result.reason_code, ...result });
+      }
+      return sendJson(res, 200, result);
+    }
+
     if (path === "/api/admin/chat/feedback" || path.startsWith("/api/admin/chat/feedback/")) {
       return handleChatFeedback(req, res, url);
     }
@@ -3476,8 +3632,10 @@ export async function createSavaletServer(
     if (path === "/api/admin/workspaces/pick-folder") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       if (!requireLocalMachineAdmin(req, res)) return;
+      if (isDesktopHost && !requireDesktopAdmin(req, res)) return;
       try {
-        const picked = await folderPicker();
+        const native = isDesktopHost && desktopBridge ? await desktopBridge.pickFolder().catch(() => null) : null;
+        const picked = native && !native.unavailable ? native : await folderPicker();
         sendJson(res, 200, {
           cancelled: picked.cancelled === true,
           ...(typeof picked.path === "string" && picked.path.length > 0 ? { path: picked.path } : {}),
@@ -4576,7 +4734,7 @@ export async function createSavaletServer(
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       sendJson(res, 200, {
         deployment_mode: deployment.mode,
-        plugins: listAdminPlugins(runtime.plugin_host, pluginSettings, deployment.mode),
+        plugins: listAdminPlugins(runtime.plugin_host, pluginSettings, deployment.mode, isDesktopHost),
         events: runtime.plugin_host.snapshotHistory().filter((event) => findOfficialPlugin(event.plugin_id)),
       });
       return;
@@ -4590,8 +4748,11 @@ export async function createSavaletServer(
       if (!official) return sendFailure(res, 404, "PLUGIN_NOT_FOUND");
 
       const host = runtime.plugin_host;
-      if (official.planned || official.availability === "desktop_only" ||
-          !host.list().some((plugin) => plugin.id === id)) {
+      if (official.availability === "desktop_only") {
+        if (deployment.mode !== "local") return sendFailure(res, 403, "LOCAL_ONLY");
+        if (!requireDesktopAdmin(req, res)) return;
+      }
+      if (official.planned || !host.list().some((plugin) => plugin.id === id)) {
         return sendFailure(res, 400, "PLUGIN_NOT_AVAILABLE");
       }
 
@@ -4627,7 +4788,27 @@ export async function createSavaletServer(
           emitLog("error", "plugin_settings_write_failed", "插件设置保存失败", { plugin_id: id });
           return sendFailure(res, 500, "PLUGIN_SETTINGS_WRITE_FAILED");
         }
-        const plugins = listAdminPlugins(host, pluginSettings, deployment.mode);
+        if (id === HARNESS_DOCK_PLUGIN_ID && enabled === false && desktopBridge) {
+          // 停用终端坞时自动清理残留 PTY 会话，避免孤立子进程持续运行。
+          try {
+            const listed = await desktopBridge.request("GET", "/desktop/pty/sessions");
+            const activeSessions =
+              listed.status === 200 &&
+              listed.body &&
+              typeof listed.body === "object" &&
+              Array.isArray((listed.body as { sessions?: unknown[] }).sessions)
+                ? (listed.body as { sessions: { session_id?: unknown }[] }).sessions
+                : [];
+            for (const item of activeSessions) {
+              if (typeof item.session_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(item.session_id)) {
+                await desktopBridge.request("DELETE", `/desktop/pty/sessions/${item.session_id}`).catch(() => {});
+              }
+            }
+          } catch {
+            // 桥接不可用时忽略清理失败。
+          }
+        }
+        const plugins = listAdminPlugins(host, pluginSettings, deployment.mode, isDesktopHost);
         const plugin = plugins.find((entry) => entry.id === id)!;
         emitLog("info", "plugin_settings_updated", "官方插件设置已更新", {
           plugin_id: id, enabled: plugin.enabled, settings_changed: settings !== undefined,

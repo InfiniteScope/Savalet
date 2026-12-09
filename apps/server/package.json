@@ -18,6 +18,7 @@
     "@savalet/llm-gateway": "workspace:*",
     "@savalet/orchestrator": "workspace:*",
     "@savalet/plugin-blog-public": "workspace:*",
+    "@savalet/plugin-desktop-verifier": "workspace:*",
     "@savalet/plugin-host": "workspace:*",
     "@savalet/plugin-local-notes": "workspace:*",
     "@savalet/plugin-research-agent": "workspace:*",

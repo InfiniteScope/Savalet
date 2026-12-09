@@ -521,6 +521,7 @@ export function applyHarnessBudget(
 }
 
 const TOOL_LABELS: Readonly<Record<string, string>> = {
+  "verifier.run_script": "受控运行验证脚本",
   "mode.switch_to_work": "临时切换至 Work 模式",
   "ipc.searchIndex": "检索知识库",
   "ipc.sliceDocument": "精读原文切片",

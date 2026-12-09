@@ -17,6 +17,7 @@ import {
 } from "@savalet/tool-runtime";
 import { PluginHost } from "@savalet/plugin-host";
 import { createBlogPublicPlugin } from "@savalet/plugin-blog-public";
+import { createDesktopVerifierPlugin, DESKTOP_VERIFIER_PLUGIN_ID, VERIFIER_RUN_TOOL } from "@savalet/plugin-desktop-verifier";
 import { createLocalNotesPlugin, LOCAL_NOTES_TOOL_NAME } from "@savalet/plugin-local-notes";
 import { createResearchAgentPlugin, RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
 import { createOpenAiCompatibleGateway, type LlmGateway } from "@savalet/llm-gateway";
@@ -24,7 +25,8 @@ import type { CorpusProfileService } from "@savalet/profile-corpus";
 import type { UserProfileService } from "@savalet/profile-user";
 import type { WebToolsService } from "@savalet/web-tools";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
-import { noteScopeForWorkspace, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
+import { noteScopeForWorkspace, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
+import { HARNESS_DOCK_PLUGIN_ID } from "./desktop-bridge.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
 
@@ -37,6 +39,7 @@ import { createWorkspaceTools } from "./workspace-tools.ts";
 
 export interface PluginRuntimeOptions {
   cwd?: string;
+  desktop_host?: boolean;
   plugin_settings?: PluginSettingsStore;
   audit?: AuditTrail;
   services?: Record<string, unknown>;
@@ -167,6 +170,12 @@ export function isWorkspaceOwnerWritable(workspace: WorkspaceConfig): boolean {
   return workspace.allow_owner_write && !isPublicWorkspace(workspace.visibility);
 }
 
+export function resolveVerifierWorkspace(config: SavaletAppConfig, cwd: string | undefined, workspaceId: string) {
+  const workspace = config.workspaces.find(({ id }) => id === workspaceId);
+  if (!workspace || isPublicWorkspace(workspace.visibility)) return undefined;
+  return { root: workspaceRoot(workspace, cwd), scope: workspace.visibility, visibility: workspace.visibility };
+}
+
 export async function createPluginRuntime(
   config: SavaletAppConfig,
   ipc: SavaletdClient,
@@ -204,7 +213,22 @@ export async function createPluginRuntime(
     },
   }));
   pluginHost.register(createResearchAgentPlugin({ deployment_mode: config.deployment.mode }));
-  await applyOfficialPluginSettings(pluginHost, config, options.plugin_settings);
+  if (config.deployment.mode === "local" && options.desktop_host === true) {
+    pluginHost.register(createDesktopVerifierPlugin({
+      deployment_mode: config.deployment.mode,
+      desktop_host: true,
+      resolve_workspace: (id) => resolveVerifierWorkspace(config, options.cwd, id),
+      still_enabled: () => pluginHost.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID),
+    }));
+    pluginHost.register({
+      manifest: {
+        id: HARNESS_DOCK_PLUGIN_ID, version: "0.1.0", provides: { routes: [], tools: [] },
+        requires: { services: [] }, hooks: [],
+      },
+      createContributions: () => ({}),
+    });
+  }
+  await applyOfficialPluginSettings(pluginHost, config, options.plugin_settings, options.desktop_host);
 
   return { tools, plugin_host: pluginHost, audit };
 }
@@ -213,12 +237,13 @@ export async function applyOfficialPluginSettings(
   host: PluginHost,
   config: SavaletAppConfig,
   store?: PluginSettingsStore,
+  desktopHost = false,
 ): Promise<void> {
   const registered = new Set(host.list().map((plugin) => plugin.id));
   const useCatalogDefaults = Object.keys(config.plugins).length === 0;
   await host.applyConfig(Object.fromEntries(
     OFFICIAL_PLUGINS.filter(({ id }) => registered.has(id)).map((plugin) => [plugin.id, {
-      enabled: canEnablePlugin(plugin, config.deployment.mode) &&
+      enabled: canEnablePlugin(plugin, config.deployment.mode, desktopHost) &&
         (store?.get(plugin.id)?.enabled ?? config.plugins[plugin.id]?.enabled ??
           (useCatalogDefaults && plugin.defaultEnabled)),
     }]),
@@ -296,6 +321,10 @@ export interface PendingApproval {
   call_id: string;
   tool_name: string;
   arguments: Record<string, unknown>;
+  approval_kind?: "verifier_run";
+  prompt?: string;
+  command_preview?: string;
+  script_preview?: string;
 }
 
 /**
@@ -347,9 +376,14 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
         },
       );
       if (!exists) {
+        const { prompt, command_preview, script_preview } = result.content;
         this.pending.push({
           call_id: typeof call.call_id === "string" ? call.call_id : "",
           tool_name: call.tool_name,
+          ...(call.tool_name === VERIFIER_RUN_TOOL &&
+            typeof prompt === "string" && typeof command_preview === "string" && typeof script_preview === "string"
+            ? { approval_kind: "verifier_run", prompt, command_preview, script_preview }
+            : {}),
           arguments: {
             ...args,
             ...(call.tool_name === RESEARCH_PATCH_TOOL && typeof result.content.diff_preview === "string"
@@ -410,7 +444,7 @@ export type ChatModelOverride = "auto" | "fast" | "main";
 
 function isWriteToolDescriptor(tool: ToolDescriptor | undefined, toolName: string): boolean {
   const action = typeof tool?.action === "string" ? tool.action.toLowerCase() : "";
-  if (action.endsWith(".write") || action.includes("write") || action.includes("delete")) {
+  if (action === "verifier.run" || action.endsWith(".write") || action.includes("write") || action.includes("delete")) {
     return true;
   }
   const lower = toolName.toLowerCase();

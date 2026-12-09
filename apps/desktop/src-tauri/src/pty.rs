@@ -1,0 +1,500 @@
+//! 基于 `portable-pty` 的多标签轻量终端会话管理器（仅 Tauri 桌面端本地宿主可用）。
+//!
+//! 安全边界：
+//! - 只由本机受随机令牌保护的回环桥调用，且上层 `apps/server` 已做 `harness-dock` 开关与路径边界校验；
+//! - 输出采用有界环形缓冲区（上限 512 块 / 256 KiB）防止长日志撑爆内存；
+//! - 桌面端退出时自动终止所有残留子进程。
+
+use chrono::Utc;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+const MAX_SESSIONS: usize = 8;
+const MAX_CHUNKS_PER_SESSION: usize = 512;
+const MAX_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_INPUT_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtySessionInfo {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub preset: String,
+    pub command: String,
+    pub alive: bool,
+    pub exit_code: Option<u32>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtyOutputChunk {
+    pub seq: u64,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtyOutputPage {
+    pub session_id: String,
+    pub chunks: Vec<PtyOutputChunk>,
+    pub next_cursor: u64,
+    pub alive: bool,
+    pub exit_code: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SpawnPtyRequest {
+    pub cwd: String,
+    pub title: Option<String>,
+    pub preset: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+}
+
+struct OutputBuffer {
+    chunks: VecDeque<PtyOutputChunk>,
+    total_bytes: usize,
+    next_seq: u64,
+    alive: bool,
+    exit_code: Option<u32>,
+}
+
+impl OutputBuffer {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            total_bytes: 0,
+            next_seq: 1,
+            alive: true,
+            exit_code: None,
+        }
+    }
+
+    fn push(&mut self, data: String) {
+        if data.is_empty() {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.total_bytes += data.len();
+        self.chunks.push_back(PtyOutputChunk { seq, data });
+        while self.chunks.len() > MAX_CHUNKS_PER_SESSION || self.total_bytes > MAX_BUFFER_BYTES {
+            if let Some(removed) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+struct PtySession {
+    info: PtySessionInfo,
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    output: Arc<Mutex<OutputBuffer>>,
+}
+
+struct PtyPool {
+    sessions: HashMap<String, PtySession>,
+    pending_spawns: usize,
+}
+
+#[derive(Clone)]
+pub struct PtyManager {
+    pool: Arc<Mutex<PtyPool>>,
+}
+
+struct SpawnSlotGuard {
+    pool: Arc<Mutex<PtyPool>>,
+    committed: bool,
+}
+
+impl Drop for SpawnSlotGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_spawns = guard.pending_spawns.saturating_sub(1);
+        }
+    }
+}
+
+impl Default for PtyManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtyManager {
+    pub fn new() -> Self {
+        Self {
+            pool: Arc::new(Mutex::new(PtyPool {
+                sessions: HashMap::new(),
+                pending_spawns: 0,
+            })),
+        }
+    }
+
+    pub fn list(&self) -> Vec<PtySessionInfo> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = Vec::with_capacity(guard.sessions.len());
+        for session in guard.sessions.values_mut() {
+            refresh_child_status(session);
+            let buf = session.output.lock().unwrap_or_else(|e| e.into_inner());
+            let mut info = session.info.clone();
+            info.alive = buf.alive;
+            info.exit_code = buf.exit_code;
+            list.push(info);
+        }
+        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list
+    }
+
+    pub fn spawn(&self, req: SpawnPtyRequest) -> Result<PtySessionInfo, String> {
+        let cwd_path = validate_pty_cwd(&req.cwd)?;
+        {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.sessions.len() + guard.pending_spawns >= MAX_SESSIONS {
+                return Err(format!("最多同时打开 {MAX_SESSIONS} 个终端会话，请先关闭闲置标签。"));
+            }
+            guard.pending_spawns += 1;
+        }
+        let mut slot_guard = SpawnSlotGuard {
+            pool: Arc::clone(&self.pool),
+            committed: false,
+        };
+
+        let preset = req
+            .preset
+            .as_deref()
+            .unwrap_or("shell")
+            .trim()
+            .to_lowercase();
+        let (program, args, display_cmd, default_title) = resolve_preset(&preset)?;
+        let cols = req.cols.unwrap_or(100).clamp(40, 240);
+        let rows = req.rows.unwrap_or(24).clamp(10, 80);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| format!("创建本地 PTY 失败: {err}"))?;
+
+        let mut cmd = CommandBuilder::new(&program);
+        for arg in &args {
+            cmd.arg(arg);
+        }
+        cmd.cwd(&cwd_path);
+        cmd.env("TERM", "xterm-256color");
+        // 不向交互终端透传桌面桥接内部密钥，避免子进程误用内部通道。
+        cmd.env_remove("SAVALET_DESKTOP_HOST");
+        cmd.env_remove("SAVALET_DESKTOP_BRIDGE_TOKEN");
+        cmd.env_remove("SAVALET_DESKTOP_BRIDGE_URL");
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| format!("启动终端命令 `{program}` 失败: {err}"))?;
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| format!("读取 PTY 输出流失败: {err}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|err| format!("获取 PTY 输入流失败: {err}"))?;
+
+        let output = Arc::new(Mutex::new(OutputBuffer::new()));
+        let output_reader = Arc::clone(&output);
+        std::thread::Builder::new()
+            .name("savalet-pty-reader".to_string())
+            .spawn(move || {
+                let mut raw = [0u8; 4096];
+                loop {
+                    match reader.read(&mut raw) {
+                        Ok(0) => {
+                            let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.alive = false;
+                            break;
+                        }
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&raw[..n]).into_owned();
+                            let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.push(text);
+                        }
+                        Err(_) => {
+                            let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.alive = false;
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|err| format!("启动终端输出读取线程失败: {err}"))?;
+
+        let session_id = format!("pty_{}", Uuid::new_v4().simple());
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(48).collect::<String>())
+            .unwrap_or_else(|| default_title.to_string());
+
+        let info = PtySessionInfo {
+            session_id: session_id.clone(),
+            title,
+            cwd: cwd_path.to_string_lossy().into_owned(),
+            preset,
+            command: display_cmd,
+            alive: true,
+            exit_code: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_spawns = guard.pending_spawns.saturating_sub(1);
+        slot_guard.committed = true;
+        guard.sessions.insert(
+            session_id,
+            PtySession {
+                info: info.clone(),
+                master: pair.master,
+                writer,
+                child,
+                output,
+            },
+        );
+        Ok(info)
+    }
+
+    pub fn read_output(&self, session_id: &str, cursor: u64) -> Result<PtyOutputPage, String> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "PTY_SESSION_NOT_FOUND".to_string())?;
+        refresh_child_status(session);
+        let buf = session.output.lock().unwrap_or_else(|e| e.into_inner());
+        let chunks: Vec<PtyOutputChunk> = buf
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.seq > cursor)
+            .cloned()
+            .collect();
+        let next_cursor = chunks
+            .last()
+            .map(|c| c.seq)
+            .unwrap_or_else(|| buf.next_seq.saturating_sub(1).max(cursor));
+        Ok(PtyOutputPage {
+            session_id: session_id.to_string(),
+            chunks,
+            next_cursor,
+            alive: buf.alive,
+            exit_code: buf.exit_code,
+        })
+    }
+
+    pub fn write_input(&self, session_id: &str, data: &str) -> Result<(), String> {
+        if data.len() > MAX_INPUT_BYTES {
+            return Err("输入长度超出单次 8 KiB 上限".to_string());
+        }
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "PTY_SESSION_NOT_FOUND".to_string())?;
+        session
+            .writer
+            .write_all(data.as_bytes())
+            .map_err(|err| format!("写入终端失败: {err}"))?;
+        let _ = session.writer.flush();
+        Ok(())
+    }
+
+    pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "PTY_SESSION_NOT_FOUND".to_string())?;
+        session
+            .master
+            .resize(PtySize {
+                rows: rows.clamp(10, 80),
+                cols: cols.clamp(40, 240),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| format!("调整终端尺寸失败: {err}"))
+    }
+
+    pub fn kill(&self, session_id: &str) -> Result<bool, String> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut session) = guard.sessions.remove(session_id) {
+            let _ = session.child.kill();
+            let mut buf = session.output.lock().unwrap_or_else(|e| e.into_inner());
+            buf.alive = false;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn kill_all(&self) {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut session) in guard.sessions.drain() {
+            let _ = session.child.kill();
+        }
+    }
+}
+
+fn refresh_child_status(session: &mut PtySession) {
+    if let Ok(Some(status)) = session.child.try_wait() {
+        let mut buf = session.output.lock().unwrap_or_else(|e| e.into_inner());
+        buf.alive = false;
+        buf.exit_code = Some(status.exit_code());
+    }
+}
+
+fn validate_pty_cwd(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("无效的工作目录路径".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_dir() {
+        return Err("目标工作目录不存在".to_string());
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| "无法解析目标工作目录".to_string())?;
+    if canonical.parent().is_none() {
+        return Err("禁止直接在磁盘或文件系统根目录启动终端".to_string());
+    }
+    Ok(canonical)
+}
+
+fn resolve_preset(preset: &str) -> Result<(String, Vec<String>, String, &'static str), String> {
+    #[cfg(windows)]
+    let default_shell = (
+        "powershell.exe".to_string(),
+        vec!["-NoLogo".to_string()],
+        "powershell.exe".to_string(),
+        "PowerShell",
+    );
+    #[cfg(not(windows))]
+    let default_shell = {
+        let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        (sh.clone(), vec![], sh, "Shell")
+    };
+
+    match preset {
+        "" | "shell" => Ok(default_shell),
+        "claude" => Ok(wrap_cli_preset("claude", "Claude Code")),
+        "codex" => Ok(wrap_cli_preset("codex", "Codex")),
+        "opencode" => Ok(wrap_cli_preset("opencode", "OpenCode")),
+        "kimi" => Ok(wrap_cli_preset("kimi", "Kimi Code")),
+        "dsh" => Ok(wrap_cli_preset("dsh", "DeepSeek Harness")),
+        _ => Err(format!("不支持的终端预设: {preset}")),
+    }
+}
+
+fn wrap_cli_preset(binary: &str, label: &'static str) -> (String, Vec<String>, String, &'static str) {
+    #[cfg(windows)]
+    {
+        // 通过交互式 PowerShell 启动目标 CLI；若本机未安装则给出清晰提示而不立即闪退窗口。
+        let init_cmd = format!(
+            "if (Get-Command {binary} -ErrorAction SilentlyContinue) {{ {binary} }} else {{ Write-Host '[Savalet] 未在 PATH 中找到 {binary}，当前已停留在交互终端，可自行输入命令。' -ForegroundColor Yellow }}"
+        );
+        (
+            "powershell.exe".to_string(),
+            vec!["-NoLogo".to_string(), "-NoExit".to_string(), "-Command".to_string(), init_cmd],
+            binary.to_string(),
+            label,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        let init_cmd = format!(
+            "if command -v {binary} >/dev/null 2>&1; then exec {binary}; else echo '[Savalet] 未找到 {binary}，已停留在交互终端。'; exec {sh}; fi"
+        );
+        (
+            sh,
+            vec!["-c".to_string(), init_cmd],
+            binary.to_string(),
+            label,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn rejects_invalid_and_root_cwd() {
+        assert!(validate_pty_cwd("").is_err());
+        #[cfg(windows)]
+        assert!(validate_pty_cwd("C:\\").is_err());
+        #[cfg(not(windows))]
+        assert!(validate_pty_cwd("/").is_err());
+    }
+
+    #[test]
+    fn spawns_real_pty_writes_command_reads_output_and_kills() {
+        let manager = PtyManager::new();
+        let cwd = std::env::current_dir().unwrap();
+        let session = manager
+            .spawn(SpawnPtyRequest {
+                cwd: cwd.to_string_lossy().into_owned(),
+                title: Some("Smoke".to_string()),
+                preset: Some("shell".to_string()),
+                cols: Some(90),
+                rows: Some(24),
+            })
+            .expect("should spawn local shell PTY");
+
+        assert_eq!(session.title, "Smoke");
+        assert!(manager.list().iter().any(|s| s.session_id == session.session_id));
+
+        manager
+            .resize(&session.session_id, 110, 30)
+            .expect("resize should succeed");
+        manager
+            .write_input(&session.session_id, "echo SAVALET_PTY_OK\r\n")
+            .expect("write should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut cursor = 0u64;
+        let mut collected = String::new();
+        while Instant::now() < deadline {
+            let page = manager.read_output(&session.session_id, cursor).unwrap();
+            cursor = page.next_cursor;
+            for chunk in page.chunks {
+                collected.push_str(&chunk.data);
+            }
+            if collected.contains("SAVALET_PTY_OK") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            collected.contains("SAVALET_PTY_OK"),
+            "expected PTY echo output, got: {collected:?}"
+        );
+
+        assert!(manager.kill(&session.session_id).unwrap());
+        assert!(manager.list().is_empty());
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "savalet-desktop"
+version = "0.1.0"
+description = "Savalet Tauri 2 lightweight desktop shell with managed local sidecars and portable-pty terminal bridge"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# Standalone Cargo package so root `cargo test --workspace` stays fast and WebView2-free on headless VPS/CI,
+# while desktop builds & tests run cleanly via `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`.
+[workspace]
+
+[lib]
+name = "savalet_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+portable-pty = "0.9"
+rand = "0.8"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -134,35 +134,75 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
   const workspaceId = textOf(args.workspace_id, "-");
   const relPath = textOf(args.rel_path, "-");
   const mode = textOf(args.mode, "create");
-  const isPatch = approval.tool_name === "research.patch_note" || mode === "patch";
+  const isVerifier =
+    approval.tool_name === "verifier.run_script" ||
+    approval.approval_kind === "verifier_run" ||
+    args.approval_kind === "verifier_run";
+  const isPatch = !isVerifier && (approval.tool_name === "research.patch_note" || mode === "patch");
   const content = textOf(args.content, "");
   const diff = textOf(args.diff_preview, "");
+  const commandPreview = textOf(approval.command_preview ?? args.command_preview, "");
+  const scriptPreview = textOf(approval.script_preview ?? args.script_preview, "");
+  const runner = textOf(args.runner, "-");
+  const timeoutSec = typeof args.timeout_sec === "number" ? args.timeout_sec : 15;
 
   return (
     <div className="savalet-sheet-layer">
       <div className="savalet-sheet-box" role="dialog" aria-modal="true" aria-labelledby="approval-title">
         <h2 id="approval-title" className="modal-title">
-          {isPatch ? "待确认的受控笔记修订（Diff）" : "待确认的受控写入"}
+          {isVerifier
+            ? "待确认的受控验证脚本执行（桌面沙箱）"
+            : isPatch
+              ? "待确认的受控笔记修订（Diff）"
+              : "待确认的受控写入"}
         </h2>
         <p className="modal-text">
-          {isPatch
-            ? "确认后，服务端会重新校验目标并自动创建 .savalet-bak 备份，再写入修订。"
-            : "模型请求写入受控笔记。确认前不会落盘；确认后服务端仍会重新执行路径、工作区与插件开关校验。"}
+          {isVerifier
+            ? "仅在桌面端白名单验证器中运行，已剥离所有密钥环境变量、禁止裸 Shell、超时自动终止。每次执行均需人工明确确认。"
+            : isPatch
+              ? "确认后，服务端会重新校验目标并自动创建 .savalet-bak 备份，再写入修订。"
+              : "模型请求写入受控文件。确认前不会落盘；确认后服务端仍会重新执行路径、工作区与插件开关校验。"}
         </p>
         <dl className="modal-dl">
           <dt>工具</dt>
           <dd>{textOf(approval.tool_name, "local_notes.write")}</dd>
           <dt>工作区</dt>
           <dd>{workspaceId}</dd>
-          <dt>目标路径</dt>
-          <dd>{relPath}</dd>
-          <dt>写入模式</dt>
-          <dd>{isPatch ? "精确替换（patch）" : mode === "append" ? "追加（append）" : "新建（create）"}</dd>
-          {isPatch && typeof args.reason === "string" && args.reason ? (
-            <><dt>修订原因</dt><dd>{args.reason}</dd></>
+          {isVerifier ? (
+            <>
+              <dt>白名单验证器</dt>
+              <dd>{runner}</dd>
+              <dt>目标脚本</dt>
+              <dd>{relPath}</dd>
+              <dt>超时上限</dt>
+              <dd>{timeoutSec}s</dd>
+              {commandPreview ? (
+                <>
+                  <dt>执行命令</dt>
+                  <dd>{commandPreview}</dd>
+                </>
+              ) : null}
+            </>
+          ) : (
+            <>
+              <dt>目标路径</dt>
+              <dd>{relPath}</dd>
+              <dt>写入模式</dt>
+              <dd>{isPatch ? "精确替换（patch）" : mode === "append" ? "追加（append）" : "新建（create）"}</dd>
+            </>
+          )}
+          {typeof args.reason === "string" && args.reason ? (
+            <>
+              <dt>{isVerifier ? "验证说明" : "修订原因"}</dt>
+              <dd>{args.reason}</dd>
+            </>
           ) : null}
         </dl>
-        {isPatch ? (
+        {isVerifier ? (
+          <pre className="approval-preview" aria-label="验证脚本预览">
+            {scriptPreview || commandPreview || "（无脚本预览）"}
+          </pre>
+        ) : isPatch ? (
           <pre className="approval-preview approval-diff" aria-label="笔记修订差异">
             {diff ? diff.split("\n").map((line, index) => {
               const tone = line.startsWith("@@") || index < 2 ? "header"
@@ -174,14 +214,23 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
           <pre className="approval-preview">{content.length > 0 ? content : "（空内容）"}</pre>
         )}
         <p className="modal-status" role="status">
-          {status || "在此确认后才会调用 /api/admin/notes/confirm。"}
+          {status ||
+            (isVerifier
+              ? "在此确认后才会调用 /api/admin/verifier/confirm。"
+              : "在此确认后才会调用 /api/admin/notes/confirm。")}
         </p>
         <div className="modal-actions">
           <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
-            取消（不落盘）
+            {isVerifier ? "取消（不执行）" : "取消（不落盘）"}
           </button>
           <button type="button" className="primary-btn" onClick={onConfirm} disabled={busy || (isPatch && !diff)}>
-            {busy ? "正在写入…" : "确认写入"}
+            {busy
+              ? isVerifier
+                ? "正在验证…"
+                : "正在写入…"
+              : isVerifier
+                ? "确认运行验证"
+                : "确认写入"}
           </button>
         </div>
       </div>

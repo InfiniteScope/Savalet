@@ -46,12 +46,20 @@ export const OFFICIAL_PLUGINS: readonly OfficialPlugin[] = [
   {
     id: "harness-dock",
     title: "多 CLI Agent 终端坞",
-    description: "在桌面端集中查看本地 CLI Agent 会话。",
+    description: "在 Tauri 桌面端从指定工作区启动并操作本地终端和 CLI Agent 会话。",
     availability: "desktop_only",
     category: "interop",
     defaultEnabled: false,
-    planned: true,
-    security_boundary: "阶段二 Tauri 桌面端本地可选插件 · Web/服务器版物理禁用（零 Shell 红线）",
+    security_boundary: "仅 Tauri 桌面端本机主人 · 原生 PTY · 无模型工具",
+  },
+  {
+    id: "desktop-verifier",
+    title: "桌面端受控验证沙箱",
+    description: "仅在 Tauri 桌面端提供白名单脚本验算（Python/Node/Test），每次执行前强制人工确认。",
+    availability: "desktop_only",
+    category: "agent",
+    defaultEnabled: false,
+    security_boundary: "仅 Tauri 桌面端 · 无裸 Shell · 剥离密钥 · 30s 超时 · 每次强制人工确认",
   },
 ];
 
@@ -80,9 +88,10 @@ export function findOfficialPlugin(id: string): OfficialPlugin | undefined {
   return OFFICIAL_PLUGINS.find((plugin) => plugin.id === id);
 }
 
-export function canEnablePlugin(plugin: OfficialPlugin, mode: DeploymentMode): boolean {
-  return !plugin.planned && plugin.availability !== "desktop_only" &&
-    (plugin.availability !== "local_only" || mode === "local");
+export function canEnablePlugin(plugin: OfficialPlugin, mode: DeploymentMode, desktopHost = false): boolean {
+  if (plugin.planned) return false;
+  if (plugin.availability === "desktop_only") return mode === "local" && desktopHost;
+  return plugin.availability === "all" || mode === "local";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -148,16 +157,18 @@ export function listAdminPlugins(
   host: PluginHost,
   store: PluginSettingsStore,
   mode: DeploymentMode,
+  desktopHost = false,
 ): AdminPluginView[] {
   const live = new Map(host.list().map((plugin) => [plugin.id, plugin]));
   return OFFICIAL_PLUGINS.map((plugin) => {
     const { id, title, description, availability, category, security_boundary } = plugin;
-    const status = availability === "desktop_only" ? undefined : live.get(id);
+    const eligible = canEnablePlugin(plugin, mode, desktopHost);
+    const status = availability === "desktop_only" && !eligible ? undefined : live.get(id);
     return {
       id, title, description, availability, category, security_boundary,
       installed: status !== undefined,
       planned: plugin.planned ?? false,
-      toggleable: status !== undefined && canEnablePlugin(plugin, mode),
+      toggleable: status !== undefined && eligible,
       enabled: status?.enabled ?? false,
       version: status?.version ?? null,
       error: status?.error ?? null,

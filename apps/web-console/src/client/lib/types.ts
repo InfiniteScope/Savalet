@@ -17,6 +17,7 @@ export interface AuthSessionState {
 export interface HealthPayload {
   status?: string;
   deployment_mode?: DeploymentMode;
+  desktop_host?: boolean;
   ipc?: {
     ok?: boolean;
     version?: string;
@@ -315,6 +316,10 @@ export interface ProfileListPayload {
 export interface PendingApproval {
   call_id?: string;
   tool_name?: string;
+  approval_kind?: string;
+  prompt?: string;
+  command_preview?: string;
+  script_preview?: string;
   arguments?: Record<string, unknown>;
 }
 
@@ -552,6 +557,44 @@ export interface SessionCompactPayload {
 export type ChatModelOverride = string;
 export type ChatInteractionMode = "chat" | "work";
 export type ChatPermissionMode = "controlled_write" | "auto_write" | "read_only";
+
+export type PtyPreset = "shell" | "claude" | "codex" | "opencode" | "kimi" | "dsh";
+
+export interface PtySessionInfo {
+  session_id: string;
+  title: string;
+  cwd: string;
+  preset: string;
+  command: string;
+  alive: boolean;
+  exit_code?: number | null;
+  created_at: string;
+}
+
+export interface PtyOutputChunk {
+  seq: number;
+  data: string;
+}
+
+export interface PtyOutputPage {
+  session_id: string;
+  chunks: PtyOutputChunk[];
+  next_cursor: number;
+  alive: boolean;
+  exit_code?: number | null;
+}
+
+export interface VerifierConfirmResult {
+  status: "success" | "failed" | "denied";
+  reason_code: string;
+  exit_code: number | null;
+  timed_out: boolean;
+  duration_ms: number;
+  stdout: string;
+  stderr: string;
+  truncated?: boolean;
+  command_preview?: string;
+}
 
 export type LlmProtocol = "openai" | "anthropic" | "gemini";
 export type EmbeddingProtocol = "openai" | "gemini" | "local_hash";

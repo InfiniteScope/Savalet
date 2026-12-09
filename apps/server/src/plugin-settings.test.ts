@@ -3,7 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { OFFICIAL_PLUGINS, createPluginSettingsStore } from "./plugin-settings.ts";
+import { createMockSavaletdClient } from "@savalet/contracts";
+import { normalizeAppConfig } from "./config.ts";
+import { canEnablePlugin, listAdminPlugins, OFFICIAL_PLUGINS, createPluginSettingsStore } from "./plugin-settings.ts";
+import { createPluginRuntime } from "./runtime.ts";
 
 test("official plugin settings are isolated in tests unless given an explicit file", (t) => {
   const root = mkdtempSync(join(tmpdir(), "savalet-plugin-settings-"));
@@ -19,7 +22,38 @@ test("official plugin settings are isolated in tests unless given an explicit fi
   assert.equal(original.get("local-notes")?.enabled, false);
   assert.deepEqual(OFFICIAL_PLUGINS.map(({ id, defaultEnabled }) => [id, defaultEnabled]), [
     ["blog-public", true], ["local-notes", true], ["research-agent", false], ["harness-dock", false],
+    ["desktop-verifier", false],
   ]);
+});
+
+test("desktop plugins appear and toggle only for a local desktop host", async (t) => {
+  const data_dir = mkdtempSync(join(tmpdir(), "savalet-desktop-settings-"));
+  t.after(() => rmSync(data_dir, { recursive: true, force: true }));
+  const config = normalizeAppConfig({ deployment: { mode: "local" } });
+  const ipc = createMockSavaletdClient();
+  const store = createPluginSettingsStore({ data_dir });
+  const browser = await createPluginRuntime(config, ipc, { plugin_settings: store });
+  const { plugin_host: desktop } = await createPluginRuntime(config, ipc, { plugin_settings: store, desktop_host: true });
+  for (const plugin of OFFICIAL_PLUGINS.filter(({ availability }) => availability === "desktop_only")) {
+    const { id } = plugin;
+    assert.equal(canEnablePlugin(plugin, "local"), false);
+    assert.equal(canEnablePlugin(plugin, "server", true), false);
+    assert.equal(canEnablePlugin(plugin, "local", true), true);
+    assert.equal(browser.plugin_host.list().some((entry) => entry.id === id), false);
+    const initial = listAdminPlugins(desktop, store, "local", true).find((entry) => entry.id === id)!;
+    assert.equal(initial.installed, true);
+    assert.equal(initial.toggleable, true);
+    assert.equal(initial.enabled, false);
+    assert.equal(initial.planned, false);
+    assert.equal(await desktop.enable(id), true);
+    assert.equal(listAdminPlugins(desktop, store, "local", true).find((entry) => entry.id === id)?.enabled, true);
+    for (const [mode, desktopHost] of [["local", false], ["server", true]] as const) {
+      const entry = listAdminPlugins(desktop, store, mode, desktopHost).find((entry) => entry.id === id)!;
+      assert.deepEqual([entry.installed, entry.toggleable, entry.enabled], [false, false, false]);
+    }
+    await desktop.disable(id);
+    assert.equal(desktop.isEnabled(id), false);
+  }
 });
 
 test("official plugin settings atomically replace their file and round-trip independent entries", (t) => {

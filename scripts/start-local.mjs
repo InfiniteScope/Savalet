@@ -155,9 +155,15 @@ function startSavaletd() {
     if (configPath) args.push("--config", configPath);
     args.push("--port", ipcPort);
 
+    // 不向 Rust 数据面子进程透传桌面桥接令牌（savaletd 无需调用桌面端 PTY 或文件对话框）。
+    const daemonEnv = { ...process.env };
+    delete daemonEnv.SAVALET_DESKTOP_BRIDGE_TOKEN;
+    delete daemonEnv.SAVALET_DESKTOP_BRIDGE_URL;
+    delete daemonEnv.SAVALET_DESKTOP_HOST;
+
     const child = spawn(bin.command, args, {
       cwd,
-      env: process.env,
+      env: daemonEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
 

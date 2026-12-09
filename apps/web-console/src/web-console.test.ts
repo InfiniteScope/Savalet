@@ -1489,3 +1489,23 @@ test("composer bar wires owner-only Chat/Work mode switcher and escalation metad
   assert.match(app, /mode\.switch_to_work/);
   assert.match(app, /Chat → Work/);
 });
+
+test("desktop-only TerminalDock and verifier approval dialog stay strict-CSP compliant", () => {
+  const api = clientSource("lib/api.ts");
+  assert.match(api, /\/api\/admin\/verifier\/confirm/);
+  assert.match(api, /\/api\/admin\/desktop\/pty\/sessions/);
+
+  const dock = clientSource("components/TerminalDock.tsx");
+  assert.match(dock, /多 CLI Agent 终端坞/);
+  assert.match(dock, /Claude/);
+  assert.match(dock, /Codex/);
+  assert.doesNotMatch(dock, /dangerouslySetInnerHTML|innerHTML|style=\{\{/);
+
+  const dialogs = clientSource("components/Dialogs.tsx");
+  assert.match(dialogs, /verifier\.run_script/);
+  assert.match(dialogs, /确认运行验证/);
+
+  const app = clientSource("App.tsx");
+  assert.match(app, /health\?\.desktop_host === true/);
+  assert.match(app, /<TerminalDock\b/);
+});
