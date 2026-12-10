@@ -12,10 +12,11 @@ pub mod sidecar;
 
 use crate::bridge::start_desktop_bridge;
 use crate::pty::PtyManager;
-use crate::sidecar::SidecarSupervisor;
+use crate::sidecar::{resolve_repo_root, SidecarSupervisor};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, WebviewWindowBuilder, WindowEvent};
 
 struct DesktopRuntimeState {
     pty: Mutex<Option<PtyManager>>,
@@ -38,6 +39,28 @@ impl DesktopRuntimeState {
     }
 }
 
+fn resolve_writable_webview_dir(app: &tauri::App) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(repo_root) = resolve_repo_root() {
+        candidates.push(repo_root.join(".savalet").join("webview2"));
+    }
+    if let Ok(local_data) = app.path().app_local_data_dir() {
+        candidates.push(local_data);
+    }
+    candidates.push(std::env::temp_dir().join("savalet-webview2"));
+
+    for dir in candidates {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let probe = dir.join(".savalet-write-probe");
+            if std::fs::write(&probe, b"ok").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let runtime_state = Arc::new(DesktopRuntimeState {
@@ -49,6 +72,16 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(move |app| {
+            // 显式选择确认可写的 WebView2 数据目录（优先 <repo>/.savalet/webview2），
+            // 避免部分 Windows 环境下 AppData\Local ACL 限制触发 os error 5。
+            if let Some(win_cfg) = app.config().app.windows.first().cloned() {
+                let mut builder = WebviewWindowBuilder::from_config(app.handle(), &win_cfg)?;
+                if let Some(data_dir) = resolve_writable_webview_dir(app) {
+                    builder = builder.data_directory(data_dir);
+                }
+                builder.build()?;
+            }
+
             let handle = app.handle().clone();
             let state = Arc::clone(&setup_state);
             tauri::async_runtime::spawn(async move {
@@ -72,19 +105,29 @@ pub fn run() {
                 *state.sidecar.lock().unwrap_or_else(|e| e.into_inner()) = Some(supervisor.clone());
 
                 let ready = tokio::task::spawn_blocking(move || {
-                    supervisor.wait_until_ready(Duration::from_secs(30))
+                    supervisor.wait_until_ready(Duration::from_secs(60))
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or_else(|_| Err("等待本地服务线程异常中止".to_string()));
 
-                if ready {
-                    if let Some(window) = handle.get_webview_window("main") {
-                        if let Ok(parsed) = tauri::Url::parse(&target_url) {
-                            let _ = window.navigate(parsed);
+                match ready {
+                    Ok(()) => {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            if let Ok(parsed) = tauri::Url::parse(&target_url) {
+                                let _ = window.navigate(parsed);
+                            }
                         }
                     }
-                } else {
-                    eprintln!("[savalet-desktop] 等待本地服务就绪超时（30s）：{target_url}");
+                    Err(reason) => {
+                        eprintln!("[savalet-desktop] {reason}");
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let safe_json = serde_json::to_string(&reason).unwrap_or_else(|_| "\"启动失败\"".to_string());
+                            let script = format!(
+                                "document.querySelectorAll('.splash p').forEach(el => {{ el.textContent = {safe_json}; }});"
+                            );
+                            let _ = window.eval(&script);
+                        }
+                    }
                 }
             });
             Ok(())

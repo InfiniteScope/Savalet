@@ -11,6 +11,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Savalet · 本地知识与工作台",
         "width": 1440,
         "height": 900,

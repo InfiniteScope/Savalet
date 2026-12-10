@@ -1,6 +1,7 @@
 # 构建产物与依赖目录
 /target/
 **/target/
+apps/desktop/src-tauri/gen/
 node_modules/
 **/node_modules/
 dist/

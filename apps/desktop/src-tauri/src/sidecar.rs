@@ -83,15 +83,30 @@ impl SidecarSupervisor {
         })
     }
 
-    pub fn wait_until_ready(&self, timeout: Duration) -> bool {
+    pub fn wait_until_ready(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if probe_health_once(self.port) {
-                return true;
+                return Ok(());
+            }
+            // 若托管子进程已提前退出（例如旧的 pnpm start 占用 8787/8789 端口），立即报错而非干等超时。
+            if let Some(code) = self.child_exit_code() {
+                return Err(format!(
+                    "本地 Savalet 服务已提前退出（退出码 {code}）。若此前开着浏览器版 `pnpm start`，请先关闭旧的 node / savaletd 进程后重试。"
+                ));
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        false
+        Err(format!("等待本地服务就绪超时（{}s）：{}", timeout.as_secs(), self.server_url))
+    }
+
+    fn child_exit_code(&self) -> Option<i32> {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let child = guard.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+            _ => None,
+        }
     }
 
     pub fn shutdown(&self) {
@@ -158,21 +173,21 @@ pub fn probe_health_once(port: u16) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 2048];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => {
-            let text = String::from_utf8_lossy(&buf[..n]);
-            let ok_status = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
-            ok_status && text.contains("\"desktop_host\":true")
-        }
-        _ => false,
+    // 必须读完 headers + body（Node http 往往分两个 TCP 包发送），限制 16 KiB 上限防止异常大包。
+    let mut buf = Vec::with_capacity(1024);
+    let _ = stream.take(16 * 1024).read_to_end(&mut buf);
+    if buf.is_empty() {
+        return false;
     }
+    let text = String::from_utf8_lossy(&buf);
+    let ok_status = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
+    ok_status && (text.contains("\"desktop_host\":true") || text.contains("\"desktop_host\": true"))
 }
 
 #[cfg(test)]

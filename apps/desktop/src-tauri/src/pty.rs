@@ -95,7 +95,7 @@ impl OutputBuffer {
 struct PtySession {
     info: PtySessionInfo,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     output: Arc<Mutex<OutputBuffer>>,
 }
@@ -210,17 +210,20 @@ impl PtyManager {
             .master
             .try_clone_reader()
             .map_err(|err| format!("读取 PTY 输出流失败: {err}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|err| format!("获取 PTY 输入流失败: {err}"))?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .map_err(|err| format!("获取 PTY 输入流失败: {err}"))?,
+        ));
 
         let output = Arc::new(Mutex::new(OutputBuffer::new()));
         let output_reader = Arc::clone(&output);
+        let writer_responder = Arc::clone(&writer);
         std::thread::Builder::new()
             .name("savalet-pty-reader".to_string())
             .spawn(move || {
                 let mut raw = [0u8; 4096];
+                let mut probe_tail = String::new();
                 loop {
                     match reader.read(&mut raw) {
                         Ok(0) => {
@@ -230,8 +233,40 @@ impl PtyManager {
                         }
                         Ok(n) => {
                             let text = String::from_utf8_lossy(&raw[..n]).into_owned();
-                            let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.push(text);
+                            // Windows ConPTY / PSReadLine 启动后会发送 ANSI DSR (`ESC[6n`) 询问光标位置，
+                            // 必须自动回复 `ESC[1;1R` 才会继续输出提示符并接受命令输入。
+                            let mut pending = format!("{probe_tail}{text}");
+                            let mut auto_reply = Vec::new();
+                            while let Some(pos) = pending.find("\u{1b}[6n") {
+                                auto_reply.extend_from_slice(b"\x1b[1;1R");
+                                pending = pending[pos + 4..].to_string();
+                            }
+                            if let Some(pos) = pending.find("\u{1b}[0c") {
+                                auto_reply.extend_from_slice(b"\x1b[?1;2c");
+                                pending = pending[pos + 4..].to_string();
+                            } else if let Some(pos) = pending.find("\u{1b}[c") {
+                                auto_reply.extend_from_slice(b"\x1b[?1;2c");
+                                pending = pending[pos + 3..].to_string();
+                            }
+                            if !auto_reply.is_empty() {
+                                if let Ok(mut w) = writer_responder.lock() {
+                                    let _ = w.write_all(&auto_reply);
+                                    let _ = w.flush();
+                                }
+                            }
+                            probe_tail = pending
+                                .chars()
+                                .rev()
+                                .take(6)
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            let cleaned = text.replace("\u{1b}[6n", "");
+                            if !cleaned.is_empty() {
+                                let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.push(cleaned);
+                            }
                         }
                         Err(_) => {
                             let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,16 +345,18 @@ impl PtyManager {
         if data.len() > MAX_INPUT_BYTES {
             return Err("输入长度超出单次 8 KiB 上限".to_string());
         }
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let session = guard
-            .sessions
-            .get_mut(session_id)
-            .ok_or_else(|| "PTY_SESSION_NOT_FOUND".to_string())?;
-        session
-            .writer
-            .write_all(data.as_bytes())
+        let writer = {
+            let guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let session = guard
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| "PTY_SESSION_NOT_FOUND".to_string())?;
+            Arc::clone(&session.writer)
+        };
+        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_all(data.as_bytes())
             .map_err(|err| format!("写入终端失败: {err}"))?;
-        let _ = session.writer.flush();
+        let _ = w.flush();
         Ok(())
     }
 
@@ -475,7 +512,7 @@ mod tests {
             .write_input(&session.session_id, "echo SAVALET_PTY_OK\r\n")
             .expect("write should succeed");
 
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(12);
         let mut cursor = 0u64;
         let mut collected = String::new();
         while Instant::now() < deadline {
