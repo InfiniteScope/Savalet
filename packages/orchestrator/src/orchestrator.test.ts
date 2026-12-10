@@ -2363,3 +2363,131 @@ test("AGENT_LOOP surfaces sanitized upstream LLM error instead of misreporting b
   assert.match(llmTrace?.result_summary ?? "", /UPSTREAM_ERROR \(HTTP 400\)/);
   assert.doesNotMatch(llmTrace?.preview ?? "", /sk-secret12345678/);
 });
+
+test("AGENT_LOOP gives each step full idle timeout and extends outer watchdog during live streaming", async () => {
+  let fakeNow = 1000;
+  const recordedTimeouts: number[] = [];
+  let callIndex = 0;
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const streamingMultiStepLlm = {
+    async generate(
+      _envelope: unknown,
+      budget: { timeout_ms: number; model_tier: "fast" | "main" },
+      options?: { onActivity?: () => void; onDelta?: (chunk: { kind: "reasoning" | "text"; delta: string }) => void },
+    ) {
+      callIndex += 1;
+      recordedTimeouts.push(budget.timeout_ms);
+      if (callIndex === 1) {
+        // 模拟第一步思考模型花了 42 秒才返回工具调用（旧实现会把第 2 步压榨到仅剩 18 秒）
+        fakeNow += 42_000;
+        return {
+          text: "",
+          reasoning: "先查看工作区文件列表。",
+          tool_calls: [{ call_id: "call_list_1", tool_name: "catalog.list", arguments: {} }],
+          usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 100, output_tokens: 40, cached_tokens: 0, latency_ms: 42_000 },
+        };
+      }
+      // 模拟第二步持续流式输出（超过 60ms 的小测试窗口，但通过 onActivity / onDelta 持续续期）
+      for (const delta of ["思考状态转移...", "整理 01 背包", "与完全背包代码板子。"]) {
+        await sleep(20);
+        options?.onActivity?.();
+        options?.onDelta?.({ kind: delta.startsWith("思考") ? "reasoning" : "text", delta });
+      }
+      fakeNow += 35_000;
+      return {
+        text: "整理 01 背包与完全背包代码板子。",
+        reasoning: "思考状态转移...",
+        usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 180, output_tokens: 90, cached_tokens: 0, latency_ms: 35_000 },
+      };
+    },
+  };
+
+  const answer = await handleRequest(
+    { ...ownerCtx("帮我跨多个文档核对架构变化并整理成笔记"), interaction_mode: "work" },
+    {
+      ipc: makeDataset(),
+      llm: streamingMultiStepLlm,
+      now: () => fakeNow,
+      harnessConfig: { step_timeout_sec: 60 },
+      onTrace: () => {},
+    },
+  );
+
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.deepEqual(recordedTimeouts, [60_000, 60_000]);
+  assert.ok(!answer.warnings.includes("LLM_ERROR:TIMEOUT"));
+  assert.match(answer.text, /01 背包/);
+
+  // 额外校验外层 tryGenerate 在极短 budget.timeout_ms(50ms) 下，只要持续触发 onActivity 也不会误杀
+  const fastBudgetLlm = {
+    async generate(
+      _envelope: unknown,
+      budget: { timeout_ms: number; model_tier: "fast" | "main" },
+      options?: { onActivity?: () => void },
+    ) {
+      for (let i = 0; i < 4; i += 1) {
+        await sleep(25);
+        options?.onActivity?.();
+      }
+      return {
+        text: "流式活跃续期成功。",
+        usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 10, output_tokens: 10, cached_tokens: 0, latency_ms: 100 },
+      };
+    },
+  };
+  const activeAnswer = await handleRequest(ownerCtx("你好"), {
+    ipc: makeDataset(),
+    llm: fastBudgetLlm,
+    routeDecisionOverride: {
+      route: "LOCAL_RAG",
+      reason: "test",
+      planner: "rule",
+      needs_web: false,
+      budget: { model_tier: "fast", max_steps: 1, max_input_tokens: 4096, max_output_tokens: 256, timeout_ms: 50 },
+    },
+  });
+  assert.ok(!activeAnswer.warnings.includes("LLM_ERROR:TIMEOUT"));
+  assert.match(activeAnswer.text, /流式活跃续期成功/);
+});
+
+test("AGENT_LOOP surfaces truncated tool_call JSON as recoverable parse failure instead of security denial", async () => {
+  let step = 0;
+  const recoveringLlm = {
+    async generate(envelope: { dynamic_suffix: string[] }, budget: { model_tier: "fast" | "main" }) {
+      step += 1;
+      if (step === 1) {
+        return {
+          text: "",
+          tool_calls: [
+            {
+              call_id: "call_trunc_1",
+              tool_name: "local_notes.write",
+              arguments: {},
+              arguments_parse_error: "工具参数 JSON 因达到单次输出上限（max_tokens）被截断",
+            },
+          ],
+          usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 100, output_tokens: 8192, cached_tokens: 0, latency_ms: 1000 },
+        };
+      }
+      const prompt = envelope.dynamic_suffix.join("\n");
+      assert.match(prompt, /非权限拒绝/);
+      assert.match(prompt, /拆分为更小的文件/);
+      return {
+        text: "已精简并完成动态规划背包模板说明。",
+        usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 150, output_tokens: 200, cached_tokens: 0, latency_ms: 500 },
+      };
+    },
+  };
+
+  const answer = await handleRequest(
+    { ...ownerCtx("帮我写一个动态规划背包问题的综合复习代码板子，附上文档说明"), interaction_mode: "work" },
+    { ipc: makeDataset(), llm: recoveringLlm },
+  );
+
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.ok(answer.warnings.includes("TOOL_ARGS_INVALID:local_notes.write"));
+  assert.ok(!answer.warnings.includes("TOOL_DENIED:local_notes.write"));
+  assert.ok(!answer.warnings.includes("TOOL_DENIED_REPEATED"));
+  assert.match(answer.text, /动态规划背包模板/);
+});

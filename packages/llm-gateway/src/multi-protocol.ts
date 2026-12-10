@@ -4,8 +4,10 @@ import {
   OpenAiCompatibleGateway,
   assemblePromptMessages,
   assertBudget,
+  createActivityTimeoutController,
   createToolNameCodec,
   estimateTokens,
+  type ActivityTimeoutController,
   type GatewayRequestOptions,
   type GatewayResponse,
   type GatewayStreamDelta,
@@ -128,58 +130,16 @@ function buildAlternatingTurns(
   return { system, turns: merged };
 }
 
-interface TimeoutController {
-  controller: AbortController;
-  timeoutPromise: Promise<never>;
-  isTimedOut: () => boolean;
-  isAbortedExternally: () => boolean;
-  cleanup: () => void;
-}
-
-function createTimeoutController(
-  timeoutMs: number,
-  tierLabel: string,
-  externalSignal?: AbortSignal,
-): TimeoutController {
-  const controller = new AbortController();
-  let timedOut = false;
-  let abortedExternally = false;
-  let rejectTimeout: ((reason?: unknown) => void) | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    rejectTimeout = reject;
-  });
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-    rejectTimeout?.(
-      new LlmGatewayError("TIMEOUT", `模型请求超时（>${timeoutMs}ms，档位 ${tierLabel}）`),
-    );
-  }, timeoutMs);
-
-  const onExternalAbort = () => {
-    abortedExternally = true;
-    controller.abort();
-  };
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      clearTimeout(timer);
-      throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消");
-    }
-    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+function notifyStreamActivity(
+  guard: ActivityTimeoutController,
+  onActivity?: () => void,
+): void {
+  guard.touch();
+  try {
+    onActivity?.();
+  } catch {
+    // 活动回调异常不影响主流程。
   }
-
-  return {
-    controller,
-    timeoutPromise,
-    isTimedOut: () => timedOut,
-    isAbortedExternally: () => abortedExternally,
-    cleanup: () => {
-      clearTimeout(timer);
-      if (externalSignal) {
-        externalSignal.removeEventListener("abort", onExternalAbort);
-      }
-    },
-  };
 }
 
 // ---------- Anthropic Messages API 适配器 ----------
@@ -265,7 +225,7 @@ export class AnthropicGateway implements LlmGateway {
         ? Math.floor(this.target.timeout_ms)
         : budgetTimeout;
     const timeoutMs = Math.max(1, Math.min(budgetTimeout, configuredTimeout));
-    const guard = createTimeoutController(timeoutMs, budget.model_tier, options.signal);
+    const guard = createActivityTimeoutController(timeoutMs, budget.model_tier, options.signal, "Anthropic");
     const startedAt = Date.now();
 
     try {
@@ -283,13 +243,14 @@ export class AnthropicGateway implements LlmGateway {
       } catch (cause) {
         if (cause instanceof LlmGatewayError) throw cause;
         if (guard.isTimedOut()) {
-          throw new LlmGatewayError("TIMEOUT", `Anthropic 请求超时（>${timeoutMs}ms）`, { cause });
+          throw new LlmGatewayError("TIMEOUT", guard.timeoutMessage(), { cause });
         }
         if (guard.isAbortedExternally()) {
           throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", { cause });
         }
         throw new LlmGatewayError("UPSTREAM_ERROR", "无法连接 Anthropic 接口", { cause });
       }
+      notifyStreamActivity(guard, options.onActivity);
 
       const contentType = String(response.headers.get("content-type") ?? "").toLowerCase();
       if (!response.ok) {
@@ -409,7 +370,7 @@ export class AnthropicGateway implements LlmGateway {
     estimatedInput: number,
     startedAt: number,
     options: GatewayRequestOptions,
-    guard: TimeoutController,
+    guard: ActivityTimeoutController,
     toolCodec: ToolNameCodec,
   ): Promise<GatewayResponse> {
     const reader = response.body!.getReader();
@@ -420,6 +381,7 @@ export class AnthropicGateway implements LlmGateway {
     let inputTokens = 0;
     let outputTokens = 0;
     let cachedTokens = 0;
+    let stopReason: string | null = null;
     let sawData = false;
     const toolMap = new Map<number, { id: string; name: string; json: string }>();
 
@@ -438,8 +400,13 @@ export class AnthropicGateway implements LlmGateway {
         const u = parsed.message.usage;
         inputTokens = nonNegInt(u.input_tokens, inputTokens);
         cachedTokens = nonNegInt(u.cache_read_input_tokens, cachedTokens);
-      } else if (type === "message_delta" && isRecord(parsed.usage)) {
-        outputTokens = nonNegInt(parsed.usage.output_tokens, outputTokens);
+      } else if (type === "message_delta") {
+        if (isRecord(parsed.delta) && typeof parsed.delta.stop_reason === "string") {
+          stopReason = parsed.delta.stop_reason;
+        }
+        if (isRecord(parsed.usage)) {
+          outputTokens = nonNegInt(parsed.usage.output_tokens, outputTokens);
+        }
       } else if (type === "content_block_start" && isRecord(parsed.content_block)) {
         const idx = typeof parsed.index === "number" ? parsed.index : toolMap.size;
         const block = parsed.content_block;
@@ -481,6 +448,9 @@ export class AnthropicGateway implements LlmGateway {
           for (;;) {
             const chunk = await reader.read();
             if (chunk.done) break;
+            if (chunk.value && chunk.value.byteLength > 0) {
+              notifyStreamActivity(guard, options.onActivity);
+            }
             buffer = `${buffer}${decoder.decode(chunk.value, { stream: true })}`.replace(/\r\n/g, "\n");
             let sep = buffer.indexOf("\n\n");
             while (sep >= 0) {
@@ -497,7 +467,10 @@ export class AnthropicGateway implements LlmGateway {
     } catch (cause) {
       if (cause instanceof LlmGatewayError) throw cause;
       if (guard.isTimedOut()) {
-        throw new LlmGatewayError("TIMEOUT", "Anthropic 流式请求超时", { status: response.status, cause });
+        throw new LlmGatewayError("TIMEOUT", guard.timeoutMessage(), { status: response.status, cause });
+      }
+      if (guard.isAbortedExternally()) {
+        throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", { status: response.status, cause });
       }
       throw new LlmGatewayError("UPSTREAM_ERROR", "Anthropic 流式响应中断", { status: response.status, cause });
     } finally {
@@ -514,15 +487,29 @@ export class AnthropicGateway implements LlmGateway {
       .sort((a, b) => a[0] - b[0])
       .map(([, entry]) => {
         let args: Record<string, unknown> = {};
+        let parseError: string | undefined;
         if (entry.json.trim().length > 0) {
           try {
             const parsed = JSON.parse(entry.json);
-            if (isRecord(parsed)) args = parsed;
+            if (isRecord(parsed)) {
+              args = parsed;
+            } else {
+              parseError = "工具参数 JSON 不是对象结构";
+            }
           } catch {
             args = {};
+            parseError =
+              stopReason === "max_tokens"
+                ? "工具参数 JSON 因达到单次输出上限（max_tokens）被截断"
+                : "工具参数 JSON 格式不完整，无法解析";
           }
         }
-        return { call_id: entry.id, tool_name: toolCodec.fromWire(entry.name), arguments: args };
+        return {
+          call_id: entry.id,
+          tool_name: toolCodec.fromWire(entry.name),
+          arguments: args,
+          ...(parseError ? { arguments_parse_error: parseError } : {}),
+        };
       });
 
     if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
@@ -684,7 +671,7 @@ export class GeminiGateway implements LlmGateway {
         ? Math.floor(this.target.timeout_ms)
         : budgetTimeout;
     const timeoutMs = Math.max(1, Math.min(budgetTimeout, configuredTimeout));
-    const guard = createTimeoutController(timeoutMs, budget.model_tier, options.signal);
+    const guard = createActivityTimeoutController(timeoutMs, budget.model_tier, options.signal, "Gemini");
     const startedAt = Date.now();
 
     try {
@@ -702,13 +689,14 @@ export class GeminiGateway implements LlmGateway {
       } catch (cause) {
         if (cause instanceof LlmGatewayError) throw cause;
         if (guard.isTimedOut()) {
-          throw new LlmGatewayError("TIMEOUT", `Gemini 请求超时（>${timeoutMs}ms）`, { cause });
+          throw new LlmGatewayError("TIMEOUT", guard.timeoutMessage(), { cause });
         }
         if (guard.isAbortedExternally()) {
           throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", { cause });
         }
         throw new LlmGatewayError("UPSTREAM_ERROR", "无法连接 Gemini 接口", { cause });
       }
+      notifyStreamActivity(guard, options.onActivity);
 
       if (!response.ok) {
         let msg = `Gemini 请求失败（HTTP ${response.status}）`;
@@ -774,7 +762,7 @@ export class GeminiGateway implements LlmGateway {
     estimatedInput: number,
     startedAt: number,
     options: GatewayRequestOptions,
-    guard: TimeoutController,
+    guard: ActivityTimeoutController,
     toolCodec: ToolNameCodec,
   ): Promise<GatewayResponse> {
     const reader = response.body!.getReader();
@@ -808,6 +796,9 @@ export class GeminiGateway implements LlmGateway {
           for (;;) {
             const chunk = await reader.read();
             if (chunk.done) break;
+            if (chunk.value && chunk.value.byteLength > 0) {
+              notifyStreamActivity(guard, options.onActivity);
+            }
             buffer = `${buffer}${decoder.decode(chunk.value, { stream: true })}`.replace(/\r\n/g, "\n");
             let sep = buffer.indexOf("\n\n");
             while (sep >= 0) {
@@ -824,7 +815,10 @@ export class GeminiGateway implements LlmGateway {
     } catch (cause) {
       if (cause instanceof LlmGatewayError) throw cause;
       if (guard.isTimedOut()) {
-        throw new LlmGatewayError("TIMEOUT", "Gemini 流式请求超时", { status: response.status, cause });
+        throw new LlmGatewayError("TIMEOUT", guard.timeoutMessage(), { status: response.status, cause });
+      }
+      if (guard.isAbortedExternally()) {
+        throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", { status: response.status, cause });
       }
       throw new LlmGatewayError("UPSTREAM_ERROR", "Gemini 流式响应中断", { status: response.status, cause });
     } finally {

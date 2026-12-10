@@ -418,12 +418,77 @@ export async function tryGenerate(
   options: GatewayRequestOptions = {},
   onError?: (detail: LlmFailureDetail) => void,
 ): Promise<GatewayResponse | null> {
-  try {
-    const response = await withTimeout(
-      llm.generate(envelope, budget, options),
-      budget.timeout_ms,
-      "模型请求超出预算超时时间",
+  const idleBudgetMs = Math.max(1, Math.floor(budget.timeout_ms));
+  // 外层看门狗略晚于内层 llm-gateway，保留内层更精确的诊断文案；同时在任何流式增量或活动帧到达时续期。
+  const outerIdleMs = idleBudgetMs + (idleBudgetMs >= 1000 ? 1500 : 20);
+  const outerWallCapMs =
+    idleBudgetMs >= 1000
+      ? Math.max(idleBudgetMs * 6 + 5000, 610_000)
+      : Math.max(idleBudgetMs * 6 + 50, outerIdleMs);
+  const controller = new AbortController();
+  let settled = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let wallTimer: ReturnType<typeof setTimeout> | undefined;
+  let rejectWatchdog: ((reason?: unknown) => void) | undefined;
+  const watchdogPromise = new Promise<never>((_resolve, reject) => {
+    rejectWatchdog = reject;
+  });
+  watchdogPromise.catch(() => {});
+
+  const fireWatchdog = (label: string): void => {
+    if (settled) return;
+    settled = true;
+    if (idleTimer) clearTimeout(idleTimer);
+    if (wallTimer) clearTimeout(wallTimer);
+    controller.abort();
+    rejectWatchdog?.(new LlmGatewayError("TIMEOUT", label));
+  };
+  const touchWatchdog = (): void => {
+    if (settled) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(
+      () => fireWatchdog(`模型无响应超时（静默 >${idleBudgetMs}ms）`),
+      outerIdleMs,
     );
+  };
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      controller.abort();
+    } else {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  touchWatchdog();
+  wallTimer = setTimeout(
+    () => fireWatchdog(`模型单步总耗时超过上限（>${outerWallCapMs}ms）`),
+    outerWallCapMs,
+  );
+
+  const wrappedOptions: GatewayRequestOptions = {
+    ...options,
+    signal: controller.signal,
+    onActivity: () => {
+      touchWatchdog();
+      options.onActivity?.();
+    },
+    ...(typeof options.onDelta === "function"
+      ? {
+          onDelta: (chunk) => {
+            touchWatchdog();
+            options.onDelta?.(chunk);
+          },
+        }
+      : {}),
+  };
+
+  try {
+    const response = await Promise.race([
+      llm.generate(envelope, budget, wrappedOptions),
+      watchdogPromise,
+    ]);
     meter.record(response.usage);
     return response;
   } catch (error) {
@@ -450,6 +515,13 @@ export async function tryGenerate(
       ...(status !== undefined ? { status } : {}),
     });
     return null;
+  } finally {
+    settled = true;
+    if (idleTimer) clearTimeout(idleTimer);
+    if (wallTimer) clearTimeout(wallTimer);
+    if (options.signal) {
+      options.signal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 

@@ -2534,9 +2534,28 @@ export async function createSavaletServer(
     };
 
     let answer: Answer;
+    let sseKeepaliveTimer: ReturnType<typeof setInterval> | undefined;
+    const stopSseKeepalive = (): void => {
+      if (sseKeepaliveTimer) {
+        clearInterval(sseKeepaliveTimer);
+        sseKeepaliveTimer = undefined;
+      }
+    };
+    if (stream) {
+      sseKeepaliveTimer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          stopSseKeepalive();
+          return;
+        }
+        res.write(": keepalive\n\n");
+      }, 15_000);
+      sseKeepaliveTimer.unref?.();
+      res.once("close", stopSseKeepalive);
+    }
     try {
       answer = await handler(ctx, deps);
     } catch (error) {
+      stopSseKeepalive();
       const reasonCode =
         error instanceof LlmGatewayError ? error.code : "INTERNAL_ERROR";
       logEvent(options.logger, {
@@ -2553,6 +2572,9 @@ export async function createSavaletServer(
         sendFailure(res, reasonCode === "TIMEOUT" ? 504 : 500, reasonCode);
       }
       return;
+    } finally {
+      stopSseKeepalive();
+      res.off("close", stopSseKeepalive);
     }
 
     const approvals: PendingApproval[] = owner ? capturing.takePendingApprovals() : [];
@@ -7416,6 +7438,7 @@ function writeSseEvent(res: ServerResponse, event: string, payload: unknown): vo
 
 function startSse(res: ServerResponse): void {
   if (res.headersSent) return;
+  res.setTimeout?.(0);
   res.writeHead(
     200,
     securityHeaders({

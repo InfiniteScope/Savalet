@@ -19,6 +19,8 @@ export interface LlmToolCall {
   call_id: string;
   tool_name: string;
   arguments: Record<string, unknown>;
+  /** 工具参数 JSON 解析失败原因（例如输出达到 max_tokens 上限被截断）。 */
+  arguments_parse_error?: string;
 }
 
 export interface GatewayToolSpec {
@@ -93,6 +95,125 @@ export interface GatewayRequestOptions {
   signal?: AbortSignal;
   /** 传入后启用真实 SSE 流式输出，逐块回调思考过程与正文。 */
   onDelta?: (chunk: GatewayStreamDelta) => void;
+  /** 上游返回响应头或任意流式数据块（含思考、正文、工具参数与心跳）时触发，用于续期空闲超时看门狗。 */
+  onActivity?: () => void;
+}
+
+export interface ActivityTimeoutController {
+  controller: AbortController;
+  timeoutPromise: Promise<never>;
+  touch: () => void;
+  isTimedOut: () => boolean;
+  isAbortedExternally: () => boolean;
+  timeoutMessage: () => string;
+  cleanup: () => void;
+}
+
+/**
+ * 活动感知空闲超时控制器：
+ * - 只要上游仍在持续吐出响应头或流式分块（思考/正文/工具参数），就自动重置空闲计时器；
+ * - 真正静默超过 `idleTimeoutMs` 或达到单步绝对安全上限 `maxWallMs` 时才中止请求并抛出 `TIMEOUT`。
+ */
+export function createActivityTimeoutController(
+  idleTimeoutMs: number,
+  tierLabel: string,
+  externalSignal?: AbortSignal,
+  labelPrefix = "模型",
+): ActivityTimeoutController {
+  const safeIdleMs = Math.max(1, Math.floor(idleTimeoutMs));
+  const maxWallMs =
+    safeIdleMs >= 1000
+      ? Math.max(safeIdleMs * 6, 600_000)
+      : Math.max(safeIdleMs * 6, safeIdleMs);
+  const controller = new AbortController();
+  let settled = false;
+  let timedOut = false;
+  let abortedExternally = false;
+  let lastTimeoutMessage = `${labelPrefix}无响应超时（静默 >${safeIdleMs}ms，档位 ${tierLabel}）`;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let wallTimer: ReturnType<typeof setTimeout> | undefined;
+  let rejectTimeout: ((reason?: unknown) => void) | undefined;
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    rejectTimeout = reject;
+  });
+  // 防止在 fetch 完成与开始读流之间的微任务缝隙里触发未捕获拒绝。
+  timeoutPromise.catch(() => {});
+
+  const fireTimeout = (message: string): void => {
+    if (settled || timedOut || abortedExternally) return;
+    timedOut = true;
+    lastTimeoutMessage = message;
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    if (wallTimer) {
+      clearTimeout(wallTimer);
+      wallTimer = undefined;
+    }
+    controller.abort();
+    rejectTimeout?.(new LlmGatewayError("TIMEOUT", message));
+  };
+
+  const resetIdleTimer = (): void => {
+    if (settled || timedOut || abortedExternally) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      fireTimeout(`${labelPrefix}无响应超时（静默 >${safeIdleMs}ms，档位 ${tierLabel}）`);
+    }, safeIdleMs);
+  };
+
+  const onExternalAbort = (): void => {
+    if (settled || timedOut) return;
+    abortedExternally = true;
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    if (wallTimer) {
+      clearTimeout(wallTimer);
+      wallTimer = undefined;
+    }
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消");
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  resetIdleTimer();
+  wallTimer = setTimeout(() => {
+    fireTimeout(`${labelPrefix}单步总耗时超过上限（>${maxWallMs}ms，档位 ${tierLabel}）`);
+  }, maxWallMs);
+
+  return {
+    controller,
+    timeoutPromise,
+    touch: () => {
+      resetIdleTimer();
+    },
+    isTimedOut: () => timedOut,
+    isAbortedExternally: () => abortedExternally,
+    timeoutMessage: () => lastTimeoutMessage,
+    cleanup: () => {
+      settled = true;
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = undefined;
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    },
+  };
 }
 
 export interface GatewayResponse {
@@ -525,6 +646,7 @@ function parseToolCalls(
   raw: unknown,
   callIndex: number,
   codec?: ToolNameCodec,
+  finishReason?: string,
 ): LlmToolCall[] {
   if (!Array.isArray(raw)) return [];
   const calls: LlmToolCall[] = [];
@@ -536,12 +658,21 @@ function parseToolCalls(
     if (name.length === 0) continue;
 
     let args: Record<string, unknown> = {};
+    let parseError: string | undefined;
     if (typeof fn.arguments === "string" && fn.arguments.trim().length > 0) {
       try {
         const parsed = JSON.parse(fn.arguments);
-        if (isRecord(parsed)) args = parsed;
+        if (isRecord(parsed)) {
+          args = parsed;
+        } else {
+          parseError = "工具参数 JSON 不是对象结构";
+        }
       } catch {
         args = {};
+        parseError =
+          finishReason === "length"
+            ? "工具参数 JSON 因达到单次输出上限（max_tokens）被截断"
+            : "工具参数 JSON 格式不完整，无法解析";
       }
     } else if (isRecord(fn.arguments)) {
       args = fn.arguments;
@@ -554,6 +685,7 @@ function parseToolCalls(
           : `call_${callIndex}_${index}`,
       tool_name: codec ? codec.fromWire(name) : name,
       arguments: args,
+      ...(parseError ? { arguments_parse_error: parseError } : {}),
     });
   }
   return calls;
@@ -596,6 +728,7 @@ interface StreamAssembly {
   reasoning: string;
   toolCalls: Map<number, StreamToolCallState>;
   usage: Record<string, unknown> | null;
+  finishReason: string | null;
   sawData: boolean;
   raw: string;
 }
@@ -606,6 +739,7 @@ function createStreamAssembly(): StreamAssembly {
     reasoning: "",
     toolCalls: new Map<number, StreamToolCallState>(),
     usage: null,
+    finishReason: null,
     sawData: false,
     raw: "",
   };
@@ -639,6 +773,9 @@ function processStreamPayload(
   const choices = Array.isArray(payload.choices) ? payload.choices : [];
   for (const rawChoice of choices) {
     if (!isRecord(rawChoice)) continue;
+    if (typeof rawChoice.finish_reason === "string" && rawChoice.finish_reason.length > 0) {
+      state.finishReason = rawChoice.finish_reason;
+    }
     const delta: Record<string, unknown> = isRecord(rawChoice.delta)
       ? rawChoice.delta
       : isRecord(rawChoice.message)
@@ -695,18 +832,28 @@ function finalizeStreamToolCalls(state: StreamAssembly, codec?: ToolNameCodec): 
   for (const [index, entry] of entries) {
     if (entry.name.length === 0) continue;
     let args: Record<string, unknown> = {};
+    let parseError: string | undefined;
     if (entry.arguments.trim().length > 0) {
       try {
         const parsed = JSON.parse(entry.arguments);
-        if (isRecord(parsed)) args = parsed;
+        if (isRecord(parsed)) {
+          args = parsed;
+        } else {
+          parseError = "工具参数 JSON 不是对象结构";
+        }
       } catch {
         args = {};
+        parseError =
+          state.finishReason === "length"
+            ? "工具参数 JSON 因达到单次输出上限（max_tokens）被截断"
+            : "工具参数 JSON 格式不完整，无法解析";
       }
     }
     calls.push({
       call_id: entry.id.length > 0 ? entry.id : `call_stream_${index}`,
       tool_name: codec ? codec.fromWire(entry.name) : entry.name,
       arguments: args,
+      ...(parseError ? { arguments_parse_error: parseError } : {}),
     });
   }
   return calls;
@@ -715,6 +862,7 @@ function finalizeStreamToolCalls(state: StreamAssembly, codec?: ToolNameCodec): 
 async function consumeSseResponse(
   response: Response,
   onDelta: GatewayRequestOptions["onDelta"],
+  onChunk?: () => void,
 ): Promise<StreamAssembly> {
   const state = createStreamAssembly();
   const body = response.body;
@@ -746,6 +894,9 @@ async function consumeSseResponse(
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
+      if (chunk.value && chunk.value.byteLength > 0) {
+        onChunk?.();
+      }
       const decoded = decoder.decode(chunk.value, { stream: true });
       state.raw += decoded;
       // 统一处理 \n\n 与 \r\n\r\n 两种 SSE 分帧。
@@ -872,34 +1023,15 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         : budgetTimeout;
     const timeoutMs = Math.max(1, Math.min(budgetTimeout, configuredTimeout));
 
-    const controller = new AbortController();
-    let timedOut = false;
-    let abortedExternally = false;
-    let rejectTimeout: ((reason?: unknown) => void) | undefined;
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      rejectTimeout = reject;
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-      rejectTimeout?.(
-        new LlmGatewayError(
-          "TIMEOUT",
-          `模型请求超时（>${timeoutMs}ms，档位 ${budget.model_tier}）`,
-        ),
-      );
-    }, timeoutMs);
-    const onExternalAbort = () => {
-      abortedExternally = true;
-      controller.abort();
-    };
-    if (options.signal) {
-      if (options.signal.aborted) {
-        clearTimeout(timer);
-        throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消");
+    const guard = createActivityTimeoutController(timeoutMs, budget.model_tier, options.signal);
+    const notifyActivity = (): void => {
+      guard.touch();
+      try {
+        options.onActivity?.();
+      } catch {
+        // 活动回调异常不得影响主流程。
       }
-      options.signal.addEventListener("abort", onExternalAbort, { once: true });
-    }
+    };
 
     const startedAt = Date.now();
     try {
@@ -910,24 +1042,21 @@ export class OpenAiCompatibleGateway implements LlmGateway {
             method: "POST",
             headers,
             body: JSON.stringify(requestBody),
-            signal: controller.signal,
+            signal: guard.controller.signal,
           }),
-          timeoutPromise,
+          guard.timeoutPromise,
         ]);
       } catch (cause) {
         if (cause instanceof LlmGatewayError) throw cause;
-        if (timedOut) {
-          throw new LlmGatewayError(
-            "TIMEOUT",
-            `模型请求超时（>${timeoutMs}ms，档位 ${budget.model_tier}）`,
-            { cause },
-          );
+        if (guard.isTimedOut()) {
+          throw new LlmGatewayError("TIMEOUT", guard.timeoutMessage(), { cause });
         }
-        if (abortedExternally) {
+        if (guard.isAbortedExternally()) {
           throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", { cause });
         }
         throw new LlmGatewayError("UPSTREAM_ERROR", "无法连接模型服务", { cause });
       }
+      notifyActivity();
 
       const contentType = String(response.headers.get("content-type") ?? "").toLowerCase();
       const isEventStream = contentType.includes("text/event-stream");
@@ -967,7 +1096,9 @@ export class OpenAiCompatibleGateway implements LlmGateway {
           : {};
         const text = extractMessageText(message.content);
         const reasoning = extractReasoningText(message);
-        const toolCalls = parseToolCalls(message.tool_calls, Date.now(), toolCodec);
+        const finishReason =
+          typeof firstChoice.finish_reason === "string" ? firstChoice.finish_reason : undefined;
+        const toolCalls = parseToolCalls(message.tool_calls, Date.now(), toolCodec, finishReason);
         if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
           throw new LlmGatewayError("INVALID_RESPONSE", "模型响应既没有正文也没有工具调用", {
             status: response.status,
@@ -1043,19 +1174,18 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       let assembly: StreamAssembly;
       try {
         assembly = await Promise.race([
-          consumeSseResponse(response, options.onDelta),
-          timeoutPromise,
+          consumeSseResponse(response, options.onDelta, notifyActivity),
+          guard.timeoutPromise,
         ]);
       } catch (cause) {
         if (cause instanceof LlmGatewayError) throw cause;
-        if (timedOut) {
-          throw new LlmGatewayError(
-            "TIMEOUT",
-            `模型流式请求超时（>${timeoutMs}ms，档位 ${budget.model_tier}）`,
-            { status: response.status, cause },
-          );
+        if (guard.isTimedOut()) {
+          throw new LlmGatewayError("TIMEOUT", guard.timeoutMessage(), {
+            status: response.status,
+            cause,
+          });
         }
-        if (abortedExternally) {
+        if (guard.isAbortedExternally()) {
           throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", {
             status: response.status,
             cause,
@@ -1126,10 +1256,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         ...(assembly.reasoning.length > 0 ? { reasoning: assembly.reasoning } : {}),
       };
     } finally {
-      clearTimeout(timer);
-      if (options.signal) {
-        options.signal.removeEventListener("abort", onExternalAbort);
-      }
+      guard.cleanup();
     }
   }
 }

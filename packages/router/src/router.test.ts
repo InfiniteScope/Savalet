@@ -102,7 +102,7 @@ test("route budgets follow the frozen contract defaults", () => {
   assert.equal(budgetForRoute("WEB_SEARCH").max_output_tokens, 4096);
   assert.equal(budgetForRoute("WEB_SEARCH").timeout_ms, 45000);
   assert.equal(budgetForRoute("AGENT_LOOP").model_tier, "main");
-  assert.equal(budgetForRoute("AGENT_LOOP").max_output_tokens, 8192);
+  assert.equal(budgetForRoute("AGENT_LOOP").max_output_tokens, 16384);
   assert.equal(budgetForRoute("AGENT_LOOP").timeout_ms, 90000);
   assert.ok(budgetForRoute("AGENT_LOOP").max_steps >= 2);
 

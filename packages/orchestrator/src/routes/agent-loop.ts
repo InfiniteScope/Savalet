@@ -311,7 +311,14 @@ export async function handleAgentLoop(
     parameters: tool.parameters,
   }));
   const observations: string[] = [];
-  const deadline = start + budget.timeout_ms;
+  // `budget.timeout_ms` 是单步无响应（空闲）超时，而非把所有多步思考压在同一个 60s 倒计时里；
+  // 同时设置整轮绝对安全上限，避免异常死循环无限占用资源。
+  const stepTimeoutMs = Math.max(1, Math.floor(budget.timeout_ms));
+  const turnHardCapMs =
+    stepTimeoutMs >= 1000
+      ? Math.max(stepTimeoutMs * Math.max(budget.max_steps, 4), 10 * 60_000)
+      : stepTimeoutMs * Math.max(budget.max_steps, 1);
+  const turnDeadline = start + turnHardCapMs;
   let finalText = "";
   let completed = false;
   let pendingApproval: string | undefined;
@@ -324,19 +331,23 @@ export async function handleAgentLoop(
 
   for (let step = 0; step < budget.max_steps; step += 1) {
     const current = nowMs(deps);
-    if (current >= deadline) {
+    if (current >= turnDeadline) {
       warnings.push("BUDGET_EXHAUSTED", "TIMEOUT");
       stoppedEarly = true;
       break;
     }
-    const remainingTimeout = Math.max(1, deadline - current);
-    const stepBudget = { ...budget, timeout_ms: remainingTimeout };
+    const remainingTurnMs = Math.max(1, turnDeadline - current);
+    const stepBudget = {
+      ...budget,
+      timeout_ms: Math.min(stepTimeoutMs, remainingTurnMs),
+    };
     const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
         ...ownerProfile.core_prefix,
         "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。拿到足够信息后直接用自然、清晰的语言给出最终回答，不必重复罗列中间工具过程。",
+        "写入长代码或文档时保持思考简洁，不要在思考阶段先完整重写全文再调用写入工具；同时需要产出代码和说明文档时，优先拆成独立小文件分次调用 local_notes.write，避免单次输出超限导致参数截断。",
         "阅读长文档时，先用 knowledge.outline 定位章节，再用 knowledge.slice 读取相关行；目录骨架仅供导航。",
         MARKDOWN_ANSWER_INSTRUCTION,
         ...checkpointPrefix,
@@ -398,6 +409,29 @@ export async function handleAgentLoop(
     let stopAfterTools = false;
     const evidenceCount = collected.size;
     for (const call of toolCalls) {
+      if (call.arguments_parse_error) {
+        const parseErr = call.arguments_parse_error;
+        await traceStep(
+          deps,
+          {
+            tool_name: call.tool_name,
+            call_id: call.call_id,
+            summary: "参数解析失败",
+            status: () => "failed",
+            result_summary: () => "参数被截断或格式不完整",
+            preview: () => parseErr,
+          },
+          async () => ({ ok: false }),
+        );
+        warnings.push(`TOOL_ARGS_INVALID:${safeLabel(call.tool_name)}`);
+        observations.push(
+          `工具 ${call.tool_name} 未执行（非权限拒绝）：${parseErr}。请精简思考过程，将长代码与说明文档拆分为更小的文件分次写入，或直接精炼作答。`,
+        );
+        while (observations.length > MAX_AGENT_OBSERVATIONS) {
+          observations.shift();
+        }
+        continue;
+      }
       const result = await traceStep(
         deps,
         {
@@ -524,8 +558,14 @@ export async function handleAgentLoop(
     text = `部分工具调用连续被安全策略拒绝，已停止继续尝试。${collectedSection}`;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
     showDenialNotice = false;
+  } else if (completed) {
+    warnings.push("EMPTY_MODEL_RESPONSE");
+    text =
+      reasoningText.trim().length > 0
+        ? "模型思考阶段耗尽了本次输出上限，未能产出最终正文；请适当调高「编排与预算 → 最大输出 Token」或拆分任务后重试。"
+        : "模型本次返回了空正文，请重试或补充更具体的任务说明。";
+    claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   } else {
-    if (completed) warnings.push("EMPTY_MODEL_RESPONSE");
     text = `已达到本次执行预算上限，以下是已收集到的结果：\n${evidenceSummary(evidences)}`;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   }

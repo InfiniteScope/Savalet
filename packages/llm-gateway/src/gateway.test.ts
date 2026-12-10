@@ -738,3 +738,97 @@ test("tool name codec encodes dotted names to wire-safe identifiers and restores
   assert.equal(geminiWireName, "research__outline_read");
   assert.equal(geminiRes.tool_calls?.[0]?.tool_name, "research.outline_read");
 });
+
+test("streaming thinking model keeps idle timeout alive across chunks beyond idle window and aborts only on stall", async () => {
+  const encoder = new TextEncoder();
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // 1) 持续流式思考 + 正文输出（总耗时 > idle timeout_ms，但任意两帧间隔 < idle timeout_ms）应成功完成
+  let activityCount = 0;
+  const activeStreamFetch: typeof fetch = async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const frames = [
+          { choices: [{ delta: { reasoning_content: "先梳理 01 背包、" } }] },
+          { choices: [{ delta: { reasoning_content: "完全背包与多重背包的状态转移。" } }] },
+          { choices: [{ delta: { content: "以下是动态规划背包问题" } }] },
+          { choices: [{ delta: { content: "的综合复习板子。" } }] },
+          { choices: [], usage: { prompt_tokens: 20, completion_tokens: 30 } },
+        ];
+        for (const frame of frames) {
+          await sleep(25);
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+        }
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    });
+  };
+
+  const activeGateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    fastModel: "deepseek-flash",
+    mainModel: "deepseek-flash",
+    fetch_impl: activeStreamFetch,
+  });
+
+  const deltas: Array<{ kind: string; delta: string }> = [];
+  const res = await activeGateway.generate(
+    ENVELOPE,
+    budget({ timeout_ms: 60 }),
+    {
+      onDelta: (chunk) => deltas.push(chunk),
+      onActivity: () => {
+        activityCount += 1;
+      },
+    },
+  );
+  assert.equal(res.text, "以下是动态规划背包问题的综合复习板子。");
+  assert.equal(res.reasoning, "先梳理 01 背包、完全背包与多重背包的状态转移。");
+  assert.ok(activityCount >= 5, `expected activity heartbeats >= 5, got ${activityCount}`);
+  assert.ok(deltas.some((d) => d.kind === "reasoning"));
+  assert.ok(deltas.some((d) => d.kind === "text"));
+
+  // 2) 中途彻底卡死静默超过 idle timeout_ms 时，必须触发 TIMEOUT 并中止上游
+  const stalledStreamFetch: typeof fetch = async (_input, init) => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "开始思考..." } }] })}\n\n`),
+        );
+        init?.signal?.addEventListener("abort", () => {
+          try {
+            controller.error(new DOMException("Aborted", "AbortError"));
+          } catch {
+            // ignore
+          }
+        });
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    });
+  };
+
+  const stalledGateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    fastModel: "deepseek-flash",
+    mainModel: "deepseek-flash",
+    fetch_impl: stalledStreamFetch,
+  });
+
+  await assert.rejects(
+    () =>
+      stalledGateway.generate(
+        ENVELOPE,
+        budget({ timeout_ms: 45 }),
+        { onDelta: () => {} },
+      ),
+    (error: unknown) => error instanceof LlmGatewayError && error.code === "TIMEOUT",
+  );
+});

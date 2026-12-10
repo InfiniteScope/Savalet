@@ -358,7 +358,7 @@ const ROUTE_BUDGETS: Record<RouteKind, ExecutionBudget> = {
     model_tier: "main",
     max_steps: 4,
     max_input_tokens: 128000,
-    max_output_tokens: 8192,
+    max_output_tokens: 16384,
     timeout_ms: 90000,
   },
 };
