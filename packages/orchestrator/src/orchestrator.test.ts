@@ -1908,6 +1908,7 @@ test("HarnessRuntimeConfig customizes owner prompt/temperature/steps and is stri
   const ownerCall = ownerLlm.calls.at(-1);
   assert.ok(ownerCall, "主人问答应调用模型");
   assert.equal(ownerCall.options?.temperature, 0.65);
+  assert.equal(ownerCall.options?.reasoning_effort, "high");
   assert.equal(ownerCall.budget.max_output_tokens, 4096);
   const ownerStaticPrefix = ownerCall.envelope.stable_prefix.join("\n");
   const idxRedLine = ownerStaticPrefix.indexOf("不可信资料");
@@ -1915,6 +1916,7 @@ test("HarnessRuntimeConfig customizes owner prompt/temperature/steps and is stri
   assert.ok(idxRedLine >= 0 && idxCustom > idxRedLine, "主人自定义指令必须追加在内核安全底线之后");
   assert.match(ownerStaticPrefix, /极致简洁/);
   assert.match(ownerStaticPrefix, /引用密度要求（严格）/);
+  assert.match(ownerStaticPrefix, /推理节奏（深度）/);
 
   // 2) 公开访客会话：即使调用方误传 harnessConfig，编排器也必须彻底剥离，绝不泄漏主人指令或温度
   const guestLlm = new MockLlmGateway({
@@ -1938,6 +1940,20 @@ test("HarnessRuntimeConfig customizes owner prompt/temperature/steps and is stri
     !guestStaticPrefix.includes("OWNER_SECRET_INSTRUCTION_DO_NOT_LEAK"),
     "主人自定义指令绝不可泄漏至公开访客上下文",
   );
+});
+
+test("low and medium reasoning effort apply distinct guidance and gateway options", async () => {
+  const dataset = withFixedSearch(makeDataset());
+  for (const [effort, guidance] of [["low", "轻度"], ["medium", "适中"]] as const) {
+    const llm = new MockLlmGateway({ replies: [{ text: "Tarjan 使用栈维护低链值 [ev_pub]。" }] });
+    await handleRequest(ownerCtx("解释一下我博客里的 Tarjan 强连通分量实现"), {
+      ipc: dataset,
+      llm,
+      harnessConfig: { reasoning_effort: effort },
+    });
+    assert.equal(llm.calls.at(-1)?.options.reasoning_effort, effort);
+    assert.ok(llm.calls.at(-1)?.envelope.stable_prefix.some((line) => line.includes(`推理节奏（${guidance}）`)));
+  }
 });
 
 test("buildSystemRules toggles between natural conversation rules and strict grounding rules", () => {

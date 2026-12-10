@@ -71,6 +71,12 @@ test("Harness settings store clamps values, strips control chars, persists, and 
     assert.deepEqual(reloaded.orchestration, updated.orchestration);
     assert.deepEqual(reloaded.safety, updated.safety);
 
+    const scoped = store.reset("orchestration");
+    assert.deepEqual(scoped.orchestration, initial.orchestration);
+    assert.deepEqual(scoped.instructions, updated.instructions);
+    assert.deepEqual(scoped.safety, updated.safety);
+    assert.deepEqual(createHarnessSettingsStore({ file_path: filePath }).getSnapshot(), scoped);
+
     const reset = store.reset();
     assert.equal(reset.instructions.tone, "partner");
     assert.equal(reset.instructions.custom_prompt, "");
@@ -264,6 +270,30 @@ test("Harness settings, storage analytics, safe maintenance, and session archivi
         await fetch(`${baseUrl}/api/admin/sessions`, { headers: ownerHeaders })
       ).json()) as { sessions: Array<{ session_id: string }> };
       assert.ok(activeAfterRestore.sessions.some((s) => s.session_id === sesId));
+
+      const invalidReset = await fetch(`${baseUrl}/api/admin/harness-settings/reset`, {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ section: "unknown" }),
+      });
+      assert.equal(invalidReset.status, 400);
+      const scopedReset = await fetch(`${baseUrl}/api/admin/harness-settings/reset`, {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ section: "orchestration" }),
+      });
+      assert.equal(scopedReset.status, 200);
+      const scopedSettings = (await scopedReset.json()).settings;
+      assert.deepEqual(scopedSettings.orchestration, initJson.orchestration);
+      assert.deepEqual(scopedSettings.instructions, putJson.settings.instructions);
+      assert.deepEqual(scopedSettings.safety, putJson.settings.safety);
+
+      const defaultReset = await fetch(`${baseUrl}/api/admin/harness-settings/reset`, {
+        method: "POST",
+        headers: ownerHeaders,
+      });
+      assert.equal(defaultReset.status, 200);
+      assert.deepEqual((await defaultReset.json()).settings.instructions, initJson.instructions);
 
       // 5) DELETE 恢复默认 Harness 设置
       const delRes = await fetch(`${baseUrl}/api/admin/harness-settings`, {

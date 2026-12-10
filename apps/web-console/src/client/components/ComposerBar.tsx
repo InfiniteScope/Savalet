@@ -20,8 +20,11 @@ import type {
 } from "../lib/types.ts";
 import { ArrowUpIcon, ChevronDownIcon, FolderIcon, PlusIcon, StopIcon } from "./icons.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
+import { t } from "../lib/i18n.ts";
+import type { UiLanguage } from "../lib/theme.ts";
 
 export interface ComposerBarProps {
+  language?: UiLanguage;
   input: string;
   onInputChange: (value: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
@@ -72,6 +75,7 @@ type OpenMenu = null | "model" | "workspace" | "perm" | "ctx";
 const GAUGE_ARC_LEN = 44.77; // 270 deg of r=9.5 circle
 
 export function ComposerBar({
+  language = "zh",
   input,
   onInputChange,
   onSubmit,
@@ -162,7 +166,7 @@ export function ComposerBar({
     modelOverride === "auto" && (routing ? routing.smart_routing_enabled : true);
 
   const resolvedModelLabel = (() => {
-    if (smartRoutingActive) return "智能路由";
+    if (smartRoutingActive) return language === "en" ? "Smart Route" : "智能路由";
     if (modelOverride === "fast") {
       const m = verifiedModels.find((item) => item.id === routing?.fast_model_id);
       return m?.display_name ?? fastModelName;
@@ -184,12 +188,12 @@ export function ComposerBar({
   })();
   const permLabel =
     permissionMode === "read_only"
-      ? "严格只读"
+      ? t(language, "composer.writeReadOnly")
       : permissionMode === "auto_write" && canAutoWrite
-        ? "自动写入 · Auto"
-        : "受控写入 · 确认";
+        ? t(language, "composer.writeAuto")
+        : t(language, "composer.writeAsk");
   const activePartition = partitions.find((item) => item.id === activePartitionId) ?? null;
-  const workspaceLabel = activePartition ? activePartition.name : "全部知识库";
+  const workspaceLabel = activePartition ? activePartition.name : t(language, "nav.allKb");
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -321,7 +325,11 @@ export function ComposerBar({
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <PlusIcon width={15} height={15} />
-                    <span>{uploadingAttachment ? "解析中…" : "附件"}</span>
+                    <span>
+                      {uploadingAttachment
+                        ? (language === "en" ? "Parsing…" : "解析中…")
+                        : t(language, "composer.attach")}
+                    </span>
                   </button>
 
                   {/* Chatbox 风格多提供商模型选择器 + 智能路由开关 */}
@@ -370,7 +378,7 @@ export function ComposerBar({
                     <span className="v2-grounding-track" aria-hidden="true">
                       <span className="v2-grounding-thumb" />
                     </span>
-                    <span>仅限知识库内回答</span>
+                    <span>{language === "en" ? t(language, "composer.kbOnly") : "仅限知识库内回答"}</span>
                   </button>
                 </>
               ) : (
@@ -481,7 +489,7 @@ export function ComposerBar({
               {streaming ? (
                 <button type="button" className="v2-send-btn stop" onClick={onStop}>
                   <StopIcon width={14} height={14} />
-                  <span>停止</span>
+                  <span>{t(language, "composer.stop")}</span>
                 </button>
               ) : (
                 <button
@@ -489,7 +497,7 @@ export function ComposerBar({
                   className="v2-send-btn"
                   disabled={input.trim().length === 0 || uploadingAttachment}
                 >
-                  <span>发送</span>
+                  <span>{t(language, "composer.send")}</span>
                   <ArrowUpIcon width={14} height={14} />
                 </button>
               )}

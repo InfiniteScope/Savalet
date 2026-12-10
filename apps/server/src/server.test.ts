@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { join, parse as parsePath } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   Answer,
   Evidence,
@@ -19,6 +20,7 @@ import { createDefaultAppServices, createPluginRuntime, type PluginRuntime } fro
 import { createAnnotationStore, type AnnotationStore } from "@savalet/annotations";
 import { createAgentTelemetryStore } from "./telemetry.ts";
 import { createPluginSettingsStore } from "./plugin-settings.ts";
+import { createHarnessSettingsStore, type HarnessSettingsStore } from "./harness-settings.ts";
 import { buildOwnerContext } from "./context.ts";
 import { createUserProfileService, type UserProfileService } from "@savalet/profile-user";
 import {
@@ -99,6 +101,7 @@ async function startServer(
     config?: SavaletAppConfig;
     handler?: (ctx: RequestContext, deps: unknown) => Promise<Answer>;
     profile?: UserProfileService;
+    harnessSettings?: HarnessSettingsStore;
     ipc?: SavaletdClient;
     llm?: import("@savalet/llm-gateway").LlmGateway;
     env?: Record<string, string | undefined>;
@@ -139,6 +142,7 @@ async function startServer(
     ...(options.handler ? { handler: options.handler } : {}),
     ...(options.llm ? { llm: options.llm } : {}),
     ...(options.profile ? { services: { profile_user: options.profile } } : {}),
+    ...(options.harnessSettings ? { harness_settings: options.harnessSettings } : {}),
     ...(options.folderPicker ? { folder_picker: options.folderPicker } : {}),
     ...(options.knowledge_org_path ? { knowledge_org_path: options.knowledge_org_path } : {}),
     ...(options.annotations_db_path ? { annotations_db_path: options.annotations_db_path } : {}),
@@ -2810,6 +2814,60 @@ test("server exposes layered document outline, cross-agent annotations with drif
   });
   const serverModeDetect = await fetch(`${serverModeBase}/api/admin/agents/detect`, { headers });
   assert.equal(serverModeDetect.status, 403);
+});
+
+test("profile reads return during synthesis and automatic triggers respect the setting", { timeout: 10_000 }, async (t) => {
+  const ipc = createMockSavaletdClient({
+    files: [{
+      file_id: "file_note",
+      doc_id: "doc_note",
+      workspace_id: "ws_notes",
+      rel_path: "note.md",
+      mime: "text/markdown",
+      size_bytes: 64,
+      content_hash: "hash_note",
+      processing_depth: "deep-index",
+      visibility: "owner-private",
+      index_state: "indexed",
+      source_updated_at: null,
+      indexed_at: null,
+      error_message: null,
+    }],
+  });
+  const settings = createHarnessSettingsStore();
+  settings.update({ safety: { auto_extract_profile_drafts: false } });
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  let calls = 0;
+  const profile = createUserProfileService({});
+  profile.synthesizeFromKnowledge = async () => {
+    calls += 1;
+    started.resolve();
+    await release.promise;
+    return [];
+  };
+  const { base } = await startServer(t, { ipc, profile, harnessSettings: settings });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+  const profileUrl = base + "/api/admin/profile";
+  const getProfile = () => fetch(profileUrl, { headers, signal: AbortSignal.timeout(2000) });
+  assert.equal((await getProfile()).status, 200);
+  assert.equal((await postJson(base, "/api/admin/scan", { workspace_id: "ws_notes" }, headers)).status, 200);
+  await delay(1600);
+  assert.equal(calls, 0);
+
+  settings.update({ safety: { auto_extract_profile_drafts: true } });
+  const first = await getProfile();
+  assert.equal(first.status, 200);
+  assert.deepEqual((await first.json()).entries, []);
+  await started.promise;
+  assert.equal((await getProfile()).status, 200);
+  release.resolve();
+
+  settings.update({ safety: { auto_extract_profile_drafts: false } });
+  const manual = await fetch(profileUrl + "/synthesize", { method: "POST", headers });
+  assert.equal(manual.status, 200);
+  assert.equal(calls, 2);
 });
 
 test("Wave 2B: admin profile CRUD (keyless POST, PATCH, restore, purge DELETE, prompt_budget), sliceDocument synthesis, read_only profile injection & guest isolation", async (t) => {

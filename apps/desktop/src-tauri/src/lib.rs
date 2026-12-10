@@ -14,26 +14,31 @@ use crate::bridge::start_desktop_bridge;
 use crate::pty::PtyManager;
 use crate::sidecar::{resolve_repo_root, SidecarSupervisor};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, WebviewWindowBuilder, WindowEvent};
 
 struct DesktopRuntimeState {
-    pty: Mutex<Option<PtyManager>>,
-    sidecar: Mutex<Option<SidecarSupervisor>>,
+    closing: AtomicBool,
+    resources: Mutex<DesktopResources>,
+}
+
+#[derive(Default)]
+struct DesktopResources {
+    pty: Option<PtyManager>,
+    sidecar: Option<SidecarSupervisor>,
 }
 
 impl DesktopRuntimeState {
     fn shutdown_all(&self) {
-        if let Some(pty) = self.pty.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            pty.kill_all();
+        self.closing.store(true, Ordering::Release);
+        let DesktopResources { pty, sidecar } =
+            std::mem::take(&mut *self.resources.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(pty) = pty {
+            pty.shutdown();
         }
-        if let Some(sidecar) = self
-            .sidecar
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(sidecar) = sidecar {
             sidecar.shutdown();
         }
     }
@@ -64,8 +69,8 @@ fn resolve_writable_webview_dir(app: &tauri::App) -> Option<PathBuf> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let runtime_state = Arc::new(DesktopRuntimeState {
-        pty: Mutex::new(None),
-        sidecar: Mutex::new(None),
+        closing: AtomicBool::new(false),
+        resources: Mutex::new(DesktopResources::default()),
     });
     let setup_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);
@@ -83,26 +88,34 @@ pub fn run() {
             }
 
             let handle = app.handle().clone();
+            let window = app.get_webview_window("main");
             let state = Arc::clone(&setup_state);
             tauri::async_runtime::spawn(async move {
-                let bridge = match start_desktop_bridge().await {
+                let bridge = match start_desktop_bridge(window).await {
                     Ok(b) => b,
                     Err(err) => {
                         eprintln!("[savalet-desktop] 启动回环桌面桥失败: {err}");
                         return;
                     }
                 };
-                *state.pty.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge.pty.clone());
-
-                let supervisor = match SidecarSupervisor::start(&bridge.url, &bridge.token) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        eprintln!("[savalet-desktop] 启动本地 Savalet 引擎失败: {err}");
+                let supervisor = {
+                    let mut resources = state.resources.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.closing.load(Ordering::Acquire) {
                         return;
+                    }
+                    resources.pty = Some(bridge.pty.clone());
+                    match SidecarSupervisor::start(&bridge.url, &bridge.token) {
+                        Ok(supervisor) => {
+                            resources.sidecar = Some(supervisor.clone());
+                            supervisor
+                        }
+                        Err(err) => {
+                            eprintln!("[savalet-desktop] 启动本地 Savalet 引擎失败: {err}");
+                            return;
+                        }
                     }
                 };
                 let target_url = supervisor.server_url.clone();
-                *state.sidecar.lock().unwrap_or_else(|e| e.into_inner()) = Some(supervisor.clone());
 
                 let ready = tokio::task::spawn_blocking(move || {
                     supervisor.wait_until_ready(Duration::from_secs(60))
@@ -110,6 +123,9 @@ pub fn run() {
                 .await
                 .unwrap_or_else(|_| Err("等待本地服务线程异常中止".to_string()));
 
+                if state.closing.load(Ordering::Acquire) {
+                    return;
+                }
                 match ready {
                     Ok(()) => {
                         if let Some(window) = handle.get_webview_window("main") {
@@ -132,9 +148,26 @@ pub fn run() {
             });
             Ok(())
         })
-        .on_window_event(move |_window, event| {
-            if matches!(event, WindowEvent::Destroyed) {
-                close_state.shutdown_all();
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    if !close_state.closing.swap(true, Ordering::AcqRel) {
+                        let state = Arc::clone(&close_state);
+                        let window = window.clone();
+                        tauri::async_runtime::spawn(async move {
+                            // Give the loopback proxy time to deliver the close response.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let _ = tokio::task::spawn_blocking(move || state.shutdown_all()).await;
+                            let _ = window.destroy();
+                        });
+                    }
+                }
+                WindowEvent::Destroyed => close_state.shutdown_all(),
+                _ => {}
             }
         })
         .run(tauri::generate_context!())

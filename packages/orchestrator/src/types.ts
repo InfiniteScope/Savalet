@@ -6,6 +6,7 @@ import type {
   EvidenceSummary,
   ExecutionTraceEvent,
   RequestContext,
+  ReasoningEffort,
   RouteDecision,
   SavaletdClient,
   SearchMode,
@@ -141,7 +142,7 @@ export interface HarnessRuntimeConfig {
   max_agent_steps?: number;
   max_output_tokens?: number;
   temperature?: number;
-  reasoning_effort?: "auto" | "low" | "medium" | "high";
+  reasoning_effort?: ReasoningEffort;
   step_timeout_sec?: number;
   enable_model_router_fallback?: boolean;
   auto_extract_profile_drafts?: boolean;

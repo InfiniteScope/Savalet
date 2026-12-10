@@ -4,10 +4,10 @@ use crate::chunk::{
     build_fts_query, build_fts_relaxed_query, chunk_text_with_config, extract_title,
     source_type_for, tokenize_for_fts, RelaxedFtsQuery,
 };
-use crate::embedding::{blob_to_vector, cosine_similarity, vector_to_blob, EmbeddingProvider};
+use crate::embedding::{vector_to_blob, EmbeddingProvider};
 use crate::parser::DocumentParser;
 use crate::{IndexError, SearchEngine, DEFAULT_MAX_SLICE_LINES, RRF_K};
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 use savalet_catalog::{classify_mime, is_rich_document_mime, now_iso, SqliteCatalog};
 use savalet_protocol::{
@@ -523,15 +523,14 @@ impl SqliteIndex {
                 }
             }
 
-            // A background job may have started before the workspace became catalog-only.
-            // Commit its chunks and index state together only while content indexing is enabled.
+            // A newer scan may supersede this file while embedding is in flight.
             let updated = tx.execute(
                 "UPDATE files SET index_state = 'indexed', indexed_at = ?2, error_message = NULL
-                 WHERE file_id = ?1 AND EXISTS (
+                 WHERE file_id = ?1 AND content_hash = ?3 AND index_state <> 'deleted' AND EXISTS (
                     SELECT 1 FROM workspaces w
                     WHERE w.workspace_id = files.workspace_id AND w.default_depth <> 'catalog-only'
                  )",
-                params![file.file_id, now_iso()],
+                params![file.file_id, now_iso(), file.content_hash],
             )?;
             if updated > 0 {
                 tx.commit()?;
@@ -607,12 +606,19 @@ impl SqliteIndex {
         let Some(embedder) = &self.embedder else {
             return Ok(Vec::new());
         };
+        let limit = limit as usize;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let query_vector = embedder.embed(query)?;
+        let query_norm_squared: f32 = query_vector.iter().map(|value| value * value).sum();
+        if query_norm_squared <= f32::EPSILON {
+            return Ok(Vec::new());
+        }
+        let query_norm = query_norm_squared.sqrt();
 
         let mut sql = format!(
-            "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
-                    c.rel_path, c.workspace_id, c.content_hash, f.visibility,
-                    c.file_id, c.heading, v.vector
+            "SELECT v.chunk_id, v.vector
              FROM chunks c
              JOIN files f ON f.file_id = c.file_id
              JOIN chunk_vectors v ON v.chunk_id = c.id
@@ -646,30 +652,59 @@ impl SqliteIndex {
             0.0
         };
 
-        // 首版采用线性余弦扫描；核心文档库规模下（~7.5k 块）仅需十余毫秒，超大代码仓已跳过向量化。
-        let mut hits = Vec::new();
+        let vector_bytes = query_vector.len() * size_of::<f32>();
+        let mut winners = Vec::<(i64, f32)>::with_capacity(limit);
         while let Some(row) = rows.next()? {
-            let chunk = row_to_chunk(row)?;
-            let blob: Vec<u8> = row.get(12)?;
-            let Some(vector) = blob_to_vector(&blob) else {
-                continue;
+            let chunk_id = row.get(0)?;
+            let blob = match row.get_ref(1)? {
+                ValueRef::Blob(blob) => blob,
+                value => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        1,
+                        "vector".into(),
+                        value.data_type(),
+                    )
+                    .into());
+                }
             };
-            if vector.len() != query_vector.len() {
+            if blob.len() != vector_bytes {
                 continue;
             }
-            let score = cosine_similarity(&query_vector, &vector);
+
+            let (mut dot, mut norm_squared) = (0.0f32, 0.0f32);
+            for (query_value, bytes) in query_vector.iter().zip(blob.chunks_exact(4)) {
+                let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                dot += query_value * value;
+                norm_squared += value * value;
+            }
+            if norm_squared <= f32::EPSILON {
+                continue;
+            }
+            let score = dot / (query_norm * norm_squared.sqrt());
             if score > min_cosine {
-                hits.push((chunk, score));
+                let position = winners.partition_point(|&(id, current)| {
+                    current > score || (current == score && id < chunk_id)
+                });
+                if position < limit {
+                    if winners.len() == limit {
+                        winners.pop();
+                    }
+                    winners.insert(position, (chunk_id, score));
+                }
             }
         }
+        drop(rows);
 
-        hits.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
-        });
-        hits.truncate(limit as usize);
-        Ok(hits)
+        let mut chunks = conn.prepare(
+            "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
+                    c.rel_path, c.workspace_id, c.content_hash, f.visibility, c.file_id, c.heading
+             FROM chunks c JOIN files f ON f.file_id = c.file_id
+             WHERE c.id = ?1",
+        )?;
+        winners
+            .into_iter()
+            .map(|(id, score)| Ok((chunks.query_row([id], row_to_chunk)?, score)))
+            .collect()
     }
 
     /// 第二/三阶段渐进降级词法检索（先高辨识度强词项 OR，不足时再回落中文二元组 OR），

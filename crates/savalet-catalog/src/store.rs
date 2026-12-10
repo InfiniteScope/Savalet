@@ -132,6 +132,16 @@ impl SqliteCatalog {
         }
     }
 
+    /// 检查工作区是否已有编目记录。
+    pub fn workspace_has_files(&self, workspace_id: &str) -> Result<bool, CatalogError> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE workspace_id = ?1)",
+            [workspace_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// 注册或更新工作区。根目录必须真实存在。
     pub fn register_workspace(
         &self,

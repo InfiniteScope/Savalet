@@ -17,6 +17,7 @@ import {
   addPartitionRoot,
   addProfileEntry,
   bootstrapAuth,
+  closeDesktopWindow,
   compactPersistedSession,
   confirmNote,
   confirmDesktopVerification,
@@ -31,6 +32,7 @@ import {
   exportProfile,
   fetchAgentTelemetry,
   fetchAnnotations,
+  fetchDesktopWindowState,
   fetchHarnessSettings,
   fetchHealth,
   fetchKnowledgeOrg,
@@ -43,11 +45,13 @@ import {
   inspectWorkspace,
   loginWithToken,
   logoutSession,
+  minimizeDesktopWindow,
   patchLlmModel,
   pickWorkspaceFolder,
   quickAttachWorkspace,
   removePartitionRoot,
   reportClientLog,
+  requestDesktopAttention,
   restoreProfileEntry,
   reviewProfile,
   reviewProfileBatch,
@@ -55,6 +59,7 @@ import {
   scanWorkspace,
   streamChat,
   synthesizeProfileFromKnowledge,
+  toggleMaximizeDesktopWindow,
   updateKnowledgeGroup,
   updateKnowledgePartition,
   updateModelRouting,
@@ -76,6 +81,7 @@ import {
   subscribeSystemTheme,
 } from "./lib/theme.ts";
 import type { FontScale, Theme, ThemeMode, UiLanguage } from "./lib/theme.ts";
+import { t } from "./lib/i18n.ts";
 import {
   applyUiPreferencesToDom,
   readUiPreferences,
@@ -174,6 +180,10 @@ import {
   SunIcon,
   TrashIcon,
   UserIcon,
+  WindowCloseIcon,
+  WindowMaximizeIcon,
+  WindowMinimizeIcon,
+  WindowRestoreIcon,
 } from "./components/icons.tsx";
 
 type CenterView = "chat" | "telemetry" | "atlas" | "annotations" | "profile";
@@ -471,6 +481,7 @@ export function App() {
   const [knowledgeLoading, setKnowledgeLoading] = useState(false);
   const [canManageLocal, setCanManageLocal] = useState(false);
   const [terminalDockOpen, setTerminalDockOpen] = useState(false);
+  const [windowMaximized, setWindowMaximized] = useState(false);
   const [attachingWorkspace, setAttachingWorkspace] = useState(false);
   const [activePartitionId, setActivePartitionId] = useState("");
   const [catalogRefreshToken, setCatalogRefreshToken] = useState(0);
@@ -616,7 +627,10 @@ export function App() {
       }
     };
     void load();
-    const timer = window.setInterval(() => void load(), 60_000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void load();
+    }, 60_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -865,11 +879,46 @@ export function App() {
     openSavedSession,
   ]);
 
-  // 后台存在待索引队列时自动每 5 秒刷新健康进度与知识库统计，归零后自动停止。
+  // 仅在 Tauri 桌面端同步自定义无边框窗口的最大化状态，确保双击标题栏/快捷键贴边后图标一致。
+  useEffect(() => {
+    if (!health?.desktop_host) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const syncState = () => {
+      void fetchDesktopWindowState()
+        .then((res) => {
+          if (!cancelled) setWindowMaximized(Boolean(res.maximized));
+        })
+        .catch(() => {});
+    };
+    syncState();
+    const onResize = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(syncState, 180);
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("resize", onResize);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [health?.desktop_host]);
+
+  const handleToggleMaximizeWindow = useCallback(async () => {
+    try {
+      const res = await toggleMaximizeDesktopWindow();
+      setWindowMaximized(Boolean(res.maximized));
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  // 后台存在待索引队列时自动每 5 秒刷新健康进度与知识库统计，归零或窗口隐藏时自动暂停。
   const indexQueueDepth = health?.ipc?.index_queue_depth ?? 0;
   useEffect(() => {
     if (!ownerView || indexQueueDepth <= 0) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void fetchHealth().then(setHealth).catch(() => {});
       void loadKnowledgeOrg();
     }, 5000);
@@ -1468,20 +1517,29 @@ export function App() {
                   void loadProfile();
                 }, 600);
               }
-              if (
-                uiPrefs.notify_on_complete &&
-                typeof document !== "undefined" &&
-                document.hidden &&
-                typeof window !== "undefined" &&
-                "Notification" in window &&
-                Notification.permission === "granted"
-              ) {
-                try {
-                  const snippet =
-                    typeof answer.text === "string" ? answer.text.trim().slice(0, 72) : "回答已完成";
-                  new Notification("Savalet 回答已完成", { body: snippet });
-                } catch {
-                  // ignore notification failure
+              if (uiPrefs.notify_on_complete && typeof document !== "undefined" && document.hidden) {
+                if (health?.desktop_host) {
+                  void requestDesktopAttention().catch(() => {});
+                }
+                if (
+                  typeof window !== "undefined" &&
+                  "Notification" in window &&
+                  Notification.permission === "granted"
+                ) {
+                  try {
+                    const snippet =
+                      typeof answer.text === "string"
+                        ? answer.text.trim().slice(0, 72)
+                        : language === "en"
+                          ? "Response ready"
+                          : "回答已完成";
+                    new Notification(
+                      language === "en" ? "Savalet response ready" : "Savalet 回答已完成",
+                      { body: snippet },
+                    );
+                  } catch {
+                    // ignore notification failure
+                  }
                 }
               }
             },
@@ -2503,7 +2561,10 @@ export function App() {
                 : "公开博客";
   const crumbSecondary =
     centerView === "chat"
-      ? activeSessionSummary?.title || (messages.length > 0 ? "当前对话" : "新会话")
+      ? activeSessionSummary?.title ||
+        (messages.length > 0
+          ? (language === "en" ? "Current Chat" : "当前对话")
+          : (language === "en" ? "New Chat" : "新会话"))
       : "";
 
   const fastModelName = health?.llm?.fast_model ?? "deepseek-flash";
@@ -2512,17 +2573,17 @@ export function App() {
     authMode === "legacy" ? "legacy" : authMode === "local" ? "local" : "server";
 
   const authPrimaryLabel = !authReady
-    ? "正在鉴权…"
+    ? (language === "en" ? "Authenticating…" : "正在鉴权…")
     : ownerView
       ? authMode === "local"
-        ? "本地主人"
-        : "主人工作台"
-      : "公开访客";
+        ? t(language, "nav.localOwner")
+        : t(language, "nav.serverOwner")
+      : t(language, "nav.guest");
   const authSubLabel = ownerView
     ? authMode === "local"
-      ? "127.0.0.1 · 自动鉴权"
-      : "已认证 · 点击切换访客预览"
-    : "严格只读 · 仅公开文章";
+      ? t(language, "nav.localAutoAuth")
+      : (language === "en" ? "Signed in · Switch to guest preview" : "已认证 · 点击切换访客预览")
+    : (language === "en" ? "Read-only · Public posts only" : "严格只读 · 仅公开文章");
 
   if (publicAtlasRoute) {
     return (
@@ -2606,13 +2667,13 @@ export function App() {
   }
 
   return (
-    <div className="v2-shell">
-      {/* ==================== SEAMLESS MINIMAL TOP BAR ==================== */}
-      <header className="v2-topbar">
+    <div className={health?.desktop_host ? "v2-shell v2-desktop-shell" : "v2-shell"}>
+      {/* ==================== INTEGRATED ANTIGRAVITY-STYLE TOP BAR ==================== */}
+      <header className={health?.desktop_host ? "v2-topbar v2-topbar-desktop" : "v2-topbar"}>
         <div className="v2-topbar-left">
           <div className="v2-brand">
             <span className="v2-brand-mark" aria-hidden="true">
-              <SavaletMark width={24} height={24} />
+              <SavaletMark width={21} height={21} />
             </span>
             <span className="v2-brand-name">Savalet</span>
           </div>
@@ -2621,18 +2682,20 @@ export function App() {
             <button
               type="button"
               className={leftOpen ? "v2-icon-btn active" : "v2-icon-btn"}
-              title={leftOpen ? "收起左侧栏" : "展开左侧栏"}
-              aria-label="切换左侧栏"
+              title={leftOpen ? t(language, "topbar.collapseLeft") : t(language, "topbar.expandLeft")}
+              aria-label={leftOpen ? t(language, "topbar.collapseLeft") : t(language, "topbar.expandLeft")}
               onClick={() => setLeftOpen((prev) => !prev)}
             >
-              <LeftPanelIcon width={16} height={16} />
+              <LeftPanelIcon width={15} height={15} />
             </button>
           ) : null}
 
           <div className="v2-topbar-sep" />
 
           <div className="v2-breadcrumb">
-            <span className="v2-breadcrumb-part">{crumbPrimary}</span>
+            <span className="v2-breadcrumb-part">
+              {crumbPrimary === "全部知识库" ? t(language, "nav.allKb") : crumbPrimary}
+            </span>
             {crumbSecondary ? (
               <>
                 <span className="v2-breadcrumb-sep">/</span>
@@ -2642,8 +2705,9 @@ export function App() {
           </div>
         </div>
 
+        <div className="v2-topbar-drag-fill" aria-hidden="true" />
+
         <div className="v2-topbar-right">
-          {/* Silent when healthy; vivid crimson alert ONLY when degraded/broken */}
           {systemFaultText ? (
             <button
               type="button"
@@ -2655,7 +2719,6 @@ export function App() {
             </button>
           ) : null}
 
-          {/* Guest mode (server/public) clean sign-in & return-to-owner switch */}
           {!ownerView ? (
             <button
               type="button"
@@ -2663,7 +2726,7 @@ export function App() {
               onClick={() => navigatePublicAtlas(true)}
             >
               <AtlasIcon width={14} height={14} />
-              <span>知识图谱</span>
+              <span>{t(language, "topbar.atlas")}</span>
             </button>
           ) : null}
           {!ownerView && isOwner ? (
@@ -2675,23 +2738,23 @@ export function App() {
                 setLeftOpen(true);
               }}
             >
-              返回主人工作台
+              {t(language, "topbar.backOwner")}
             </button>
           ) : null}
           {!isOwner && canLogin ? (
             <button type="button" className="v2-ghost-pill" onClick={() => setLoginOpen(true)}>
-              主人登录
+              {t(language, "topbar.ownerLogin")}
             </button>
           ) : null}
           {!ownerView ? (
             <button
               type="button"
               className="v2-icon-btn"
-              title="外观设置"
-              aria-label="外观设置"
+              title={t(language, "topbar.appearance")}
+              aria-label={t(language, "topbar.appearance")}
               onClick={() => openSettingsAt("appearance")}
             >
-              <SettingsIcon width={16} height={16} />
+              <SettingsIcon width={15} height={15} />
             </button>
           ) : null}
 
@@ -2701,10 +2764,14 @@ export function App() {
             <button
               type="button"
               className={terminalDockOpen ? "v2-ghost-pill active" : "v2-ghost-pill"}
-              title={terminalDockOpen ? "收起多 CLI Agent 终端坞" : "打开多 CLI Agent 终端坞"}
+              title={
+                terminalDockOpen
+                  ? t(language, "topbar.terminalCloseTip")
+                  : t(language, "topbar.terminalOpenTip")
+              }
               onClick={() => setTerminalDockOpen((prev) => !prev)}
             >
-              终端坞
+              {t(language, "topbar.terminalDock")}
             </button>
           ) : null}
 
@@ -2716,32 +2783,68 @@ export function App() {
                 : "v2-icon-btn v2-guide-toggle"
             }
             onClick={toggleGuideLines}
-            title={guideLinesEnabled ? "关闭证据引用辅助线" : "开启证据引用辅助线"}
-            aria-label="切换证据引用辅助线"
+            title={guideLinesEnabled ? t(language, "topbar.guidesOn") : t(language, "topbar.guidesOff")}
+            aria-label={guideLinesEnabled ? t(language, "topbar.guidesOn") : t(language, "topbar.guidesOff")}
             aria-pressed={guideLinesEnabled}
           >
-            <GuideArrowIcon width={17} height={17} />
+            <GuideArrowIcon width={16} height={16} />
           </button>
 
           <button
             type="button"
             className="v2-icon-btn"
             onClick={toggleQuickTheme}
-            title={resolvedTheme === "light" ? "切换到深色外观" : "切换到浅色外观"}
-            aria-label="切换深浅外观"
+            title={resolvedTheme === "light" ? t(language, "topbar.themeDark") : t(language, "topbar.themeLight")}
+            aria-label={resolvedTheme === "light" ? t(language, "topbar.themeDark") : t(language, "topbar.themeLight")}
           >
-            {resolvedTheme === "light" ? <MoonIcon width={16} height={16} /> : <SunIcon width={16} height={16} />}
+            {resolvedTheme === "light" ? <MoonIcon width={15} height={15} /> : <SunIcon width={15} height={15} />}
           </button>
 
           <button
             type="button"
             className={rightOpen ? "v2-icon-btn active" : "v2-icon-btn"}
-            title={rightOpen ? "收起右侧知识库与证据" : "展开右侧知识库与证据"}
-            aria-label="切换右侧知识库与证据栏"
+            title={rightOpen ? t(language, "topbar.collapseRight") : t(language, "topbar.expandRight")}
+            aria-label={rightOpen ? t(language, "topbar.collapseRight") : t(language, "topbar.expandRight")}
             onClick={() => setRightOpen((prev) => !prev)}
           >
-            <PanelIcon width={16} height={16} />
+            <PanelIcon width={15} height={15} />
           </button>
+
+          {health?.desktop_host ? (
+            <div className="v2-win-controls" role="group" aria-label="Window controls">
+              <button
+                type="button"
+                className="v2-win-btn"
+                title={t(language, "window.minimize")}
+                aria-label={t(language, "window.minimize")}
+                onClick={() => void minimizeDesktopWindow().catch(() => {})}
+              >
+                <WindowMinimizeIcon width={11} height={11} />
+              </button>
+              <button
+                type="button"
+                className="v2-win-btn"
+                title={windowMaximized ? t(language, "window.restore") : t(language, "window.maximize")}
+                aria-label={windowMaximized ? t(language, "window.restore") : t(language, "window.maximize")}
+                onClick={() => void handleToggleMaximizeWindow()}
+              >
+                {windowMaximized ? (
+                  <WindowRestoreIcon width={11} height={11} />
+                ) : (
+                  <WindowMaximizeIcon width={11} height={11} />
+                )}
+              </button>
+              <button
+                type="button"
+                className="v2-win-btn close"
+                title={t(language, "window.close")}
+                aria-label={t(language, "window.close")}
+                onClick={() => void closeDesktopWindow().catch(() => {})}
+              >
+                <WindowCloseIcon width={11} height={11} />
+              </button>
+            </div>
+          ) : null}
         </div>
       </header>
 
@@ -2758,8 +2861,8 @@ export function App() {
                 className="v2-search-input"
                 value={sessionQuery}
                 onChange={(event) => setSessionQuery(event.target.value)}
-                placeholder="查找历史对话…（Ctrl+K）"
-                aria-label="查找历史对话"
+                placeholder={t(language, "nav.searchPlaceholder")}
+                aria-label={t(language, "nav.searchAria")}
               />
             </div>
           </div>
@@ -2772,14 +2875,13 @@ export function App() {
             >
               <span className="v2-nav-row-left">
                 <ActivityIcon width={15} height={15} />
-                <span>调用监测</span>
+                <span>{t(language, "nav.telemetry")}</span>
               </span>
               {telemetryCount7d !== null ? (
                 <span className="v2-nav-pill">{telemetryCount7d}</span>
               ) : null}
             </button>
 
-            {/* 图谱位于「调用监测」与「用户画像」之间 */}
             <button
               type="button"
               className={centerView === "atlas" ? "v2-nav-row active" : "v2-nav-row"}
@@ -2790,7 +2892,7 @@ export function App() {
             >
               <span className="v2-nav-row-left">
                 <AtlasIcon width={15} height={15} />
-                <span>图谱</span>
+                <span>{t(language, "nav.atlas")}</span>
               </span>
               {atlasSummary ? (
                 <span
@@ -2799,13 +2901,12 @@ export function App() {
                   }
                 >
                   {atlasSummary.pending_docs > 0
-                    ? `${atlasSummary.pending_docs} 待整理`
+                    ? (language === "en" ? `${atlasSummary.pending_docs} new` : `${atlasSummary.pending_docs} 待整理`)
                     : atlasSummary.total_docs}
                 </span>
               ) : null}
             </button>
 
-            {/* 知识批注位于「图谱」与「用户画像」之间 */}
             <button
               type="button"
               className={centerView === "annotations" ? "v2-nav-row active" : "v2-nav-row"}
@@ -2813,13 +2914,17 @@ export function App() {
             >
               <span className="v2-nav-row-left">
                 <BookmarkNoteIcon width={15} height={15} />
-                <span>知识批注</span>
+                <span>{t(language, "nav.annotations")}</span>
               </span>
               {annotationStats ? (
                 annotationStats.draft > 0 ? (
-                  <span className="v2-nav-pill notice">{annotationStats.draft} 待审</span>
+                  <span className="v2-nav-pill notice">
+                    {t(language, "nav.pendingCount", { n: annotationStats.draft })}
+                  </span>
                 ) : annotationStats.stale > 0 ? (
-                  <span className="v2-nav-pill notice">{annotationStats.stale} 过时</span>
+                  <span className="v2-nav-pill notice">
+                    {t(language, "nav.staleCount", { n: annotationStats.stale })}
+                  </span>
                 ) : annotationStats.active > 0 ? (
                   <span className="v2-nav-pill">{annotationStats.active}</span>
                 ) : null
@@ -2833,23 +2938,24 @@ export function App() {
             >
               <span className="v2-nav-row-left">
                 <UserIcon width={15} height={15} />
-                <span>用户画像</span>
+                <span>{t(language, "nav.profile")}</span>
               </span>
               {draftProfileCount > 0 ? (
-                <span className="v2-nav-pill">{draftProfileCount} 待审</span>
+                <span className="v2-nav-pill">
+                  {t(language, "nav.pendingCount", { n: draftProfileCount })}
+                </span>
               ) : null}
             </button>
 
-            {/* + 新建对话 positioned directly below 用户画像 */}
             <button
               type="button"
               className="v2-new-chat-btn"
               onClick={resetConversation}
-              title="开启新会话（Ctrl+N）"
+              title={`${t(language, "nav.newChat")} (Ctrl+N)`}
             >
               <span className="v2-new-chat-left">
                 <PlusIcon width={15} height={15} />
-                <span>新建对话</span>
+                <span>{t(language, "nav.newChat")}</span>
               </span>
               <span className="v2-kbd-hint">Ctrl+N</span>
             </button>
@@ -3011,11 +3117,11 @@ export function App() {
             <button
               type="button"
               className="v2-icon-btn v2-footer-settings-btn"
-              title="设置（Ctrl+,）"
+              title={`${t(language, "nav.settings")} (Ctrl+,)`}
               onClick={() => openSettingsAt("general")}
             >
-              <SettingsIcon width={16} height={16} />
-              <span>设置</span>
+              <SettingsIcon width={15} height={15} />
+              <span>{t(language, "nav.settings")}</span>
             </button>
           </div>
         </aside>
@@ -3067,9 +3173,9 @@ export function App() {
                   >
                     {ownerView
                       ? activePartition
-                        ? `检索范围 · ${activePartition.name} ×`
-                        : "检索范围 · 全部知识库"
-                      : "公开访客 · 仅公开博客文章"}
+                        ? `${t(language, "stage.scopePrefix")} · ${activePartition.name} ×`
+                        : `${t(language, "stage.scopePrefix")} · ${t(language, "nav.allKb")}`
+                      : (language === "en" ? "Public Guest · Blog Posts Only" : "公开访客 · 仅公开博客文章")}
                   </button>
                 </div>
                 <div className="v2-stage-header-actions">
@@ -3098,11 +3204,15 @@ export function App() {
                     {messages.length === 0 ? (
                       <div className="v2-welcome">
                         <h2 className="v2-welcome-title">
-                          {ownerView ? "今天想从哪部分资料开始？" : "在公开书库里，问点什么。"}
+                          {ownerView
+                            ? (language === "en" ? t(language, "stage.emptyTitle") : "今天想从哪部分资料开始？")
+                            : (language === "en" ? "Ask anything about the public library." : "在公开书库里，问点什么。")}
                         </h2>
                         <p className="v2-welcome-sub">
                           {ownerView
-                            ? "所有回答均以真实目录证据为依据，点击正文中的 [ev_xxx] 角标可在右侧精确定位原文；支持临时上传 PDF/Office/代码附件与单轮切换只读模式。"
+                            ? (language === "en"
+                                ? t(language, "stage.emptyHint")
+                                : "基于本地知识库与目录证据作答，点击 [ev_xxx] 精确定位原文；支持临时附件与单轮切换只读模式。")
                             : "公开访客严格只读，仅检索 blog-public 公开文章；点击回答中的引用角标可在右侧核对出处。"}
                         </p>
                         <div className="v2-prompt-grid">
@@ -3365,6 +3475,7 @@ export function App() {
 
                 {/* Floating Rounded v2.3 Composer Dock */}
                 <ComposerBar
+                  language={language}
                   input={input}
                   onInputChange={setInput}
                   onSubmit={onSubmit}
@@ -3558,7 +3669,7 @@ export function App() {
                   className={rightTab === "knowledge" ? "v2-pill-tab active" : "v2-pill-tab"}
                   onClick={() => setRightTab("knowledge")}
                 >
-                  <span>知识库</span>
+                  <span>{t(language, "right.tabKnowledge")}</span>
                   <span className="v2-tab-count">{knowledgePartitions.length}</span>
                 </button>
               ) : null}
@@ -3571,7 +3682,7 @@ export function App() {
                 }
                 onClick={() => setRightTab("evidence")}
               >
-                <span>证据</span>
+                <span>{t(language, "right.tabEvidence")}</span>
                 <span className="v2-tab-count">{activeEvidences.length}</span>
               </button>
             </div>
@@ -3580,6 +3691,7 @@ export function App() {
           <div className="v2-right-body" ref={rightBodyRef}>
             {ownerView && rightTab === "knowledge" ? (
               <KnowledgeOrgPanel
+                language={language}
                 groups={knowledgeGroups}
                 partitions={knowledgePartitions}
                 ragSettings={ragSettings}

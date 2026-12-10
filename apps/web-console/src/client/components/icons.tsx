@@ -594,3 +594,37 @@ export function SavaletMark(props: IconProps & { framed?: boolean }) {
     </svg>
   );
 }
+
+/** 自定义无边框桌面窗口控制图标（1px 精密线性风格，对齐 Antigravity / Windows 11）。 */
+export function WindowMinimizeIcon(props: IconProps) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" {...props}>
+      <path d="M2 6.5h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function WindowMaximizeIcon(props: IconProps) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" {...props}>
+      <rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2" stroke="currentColor" strokeWidth="1.2" />
+    </svg>
+  );
+}
+
+export function WindowRestoreIcon(props: IconProps) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" {...props}>
+      <rect x="2" y="3.6" width="6.4" height="6.4" rx="1" stroke="currentColor" strokeWidth="1.15" />
+      <path d="M4.2 3.6V2.5a.9.9 0 0 1 .9-.9h4.4a.9.9 0 0 1 .9.9v4.4a.9.9 0 0 1-.9.9H8.4" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function WindowCloseIcon(props: IconProps) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" {...props}>
+      <path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    </svg>
+  );
+}

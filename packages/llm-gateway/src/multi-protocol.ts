@@ -23,6 +23,7 @@ export interface LlmTargetConfig {
   baseUrl: string;
   apiKey?: string;
   model: string;
+  capabilities?: { reasoning?: boolean };
   timeout_ms?: number;
   temperature?: number;
   extra_headers?: Record<string, string>;
@@ -974,6 +975,7 @@ export function createSingleTargetGateway(target: LlmTargetConfig): LlmGateway {
     ...(target.apiKey !== undefined ? { apiKey: target.apiKey } : {}),
     fastModel: target.model,
     mainModel: target.model,
+    ...(target.capabilities ? { model_capabilities: { [target.model]: target.capabilities } } : {}),
     ...(target.timeout_ms !== undefined ? { timeout_ms: target.timeout_ms } : {}),
     ...(target.temperature !== undefined ? { temperature: target.temperature } : {}),
     ...(target.extra_headers ? { extra_headers: target.extra_headers } : {}),

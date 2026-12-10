@@ -20,9 +20,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run().await {
+fn main() {
+    if let Err(err) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .map_err(Box::<dyn Error>::from)
+        .and_then(|runtime| runtime.block_on(run()))
+    {
         eprintln!("savaletd: {err}");
         std::process::exit(1);
     }
@@ -69,6 +75,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // 启动脚本与集成测试依赖这一行拿到真实端口。
     println!("savaletd listening on http://{bound}/ipc/v1");
     std::io::stdout().flush()?;
+    start_startup_reconcile(Arc::clone(&daemon));
 
     if runtime.watcher_enabled {
         start_watcher(Arc::clone(&daemon), Arc::clone(&policy), &runtime);
@@ -77,6 +84,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     server::serve(daemon, listener).await?;
     Ok(())
+}
+
+fn start_startup_reconcile(daemon: Arc<Daemon>) {
+    if daemon.deferred_startup_workspaces().is_empty() {
+        return;
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("savalet-startup-reconcile".to_string())
+        .spawn(move || daemon.scan_on_start(daemon.deferred_startup_workspaces()))
+    {
+        eprintln!("savaletd: 无法启动增量对账线程：{err}");
+    }
 }
 
 fn start_watcher(

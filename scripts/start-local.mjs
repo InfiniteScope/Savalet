@@ -160,6 +160,7 @@ function startSavaletd() {
     delete daemonEnv.SAVALET_DESKTOP_BRIDGE_TOKEN;
     delete daemonEnv.SAVALET_DESKTOP_BRIDGE_URL;
     delete daemonEnv.SAVALET_DESKTOP_HOST;
+    delete daemonEnv.SAVALET_DESKTOP_INSTANCE_ID;
 
     const child = spawn(bin.command, args, {
       cwd,

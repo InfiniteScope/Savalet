@@ -139,7 +139,8 @@ pub(crate) fn vector_to_blob(vector: &[f32]) -> Vec<u8> {
     blob
 }
 
-pub(crate) fn blob_to_vector(blob: &[u8]) -> Option<Vec<f32>> {
+#[cfg(test)]
+fn blob_to_vector(blob: &[u8]) -> Option<Vec<f32>> {
     if blob.len() % 4 != 0 {
         return None;
     }

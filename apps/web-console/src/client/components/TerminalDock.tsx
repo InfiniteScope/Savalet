@@ -77,7 +77,21 @@ export function TerminalDock({
   useEffect(() => {
     if (!open || !activeId) return;
     let cancelled = false;
+    let inFlight = false;
+    let timer: number | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      timer = window.setTimeout(() => void poll(), delayMs);
+    };
+
     const poll = async () => {
+      if (cancelled || inFlight) return;
+      if (document.hidden) {
+        scheduleNext(1200);
+        return;
+      }
+      inFlight = true;
       try {
         const cursor = cursorsRef.current[activeId] ?? 0;
         const page = await fetchDesktopPtyOutput(activeId, cursor);
@@ -105,13 +119,24 @@ export function TerminalDock({
         );
       } catch {
         // 终端关闭期间忽略单次轮询失败
+      } finally {
+        inFlight = false;
+        scheduleNext(500);
       }
     };
+
+    const onVisibility = () => {
+      if (!document.hidden && !cancelled) {
+        if (timer !== null) window.clearTimeout(timer);
+        void poll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void poll();
-    const timer = window.setInterval(() => void poll(), 350);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [open, activeId]);
 

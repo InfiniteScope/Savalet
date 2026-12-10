@@ -18,6 +18,7 @@ pub const DEFAULT_SERVER_PORT: u16 = 8787;
 #[derive(Clone)]
 pub struct SidecarSupervisor {
     child: Arc<Mutex<Option<Child>>>,
+    instance_id: Option<String>,
     pub server_url: String,
     pub port: u16,
 }
@@ -35,10 +36,11 @@ impl SidecarSupervisor {
 
         // 若外部显式指定了复用已有服务（开发调试），直接跳过拉起。
         if std::env::var("SAVALET_DESKTOP_REUSE_SERVER").as_deref() == Ok("1")
-            && probe_health_once(port)
+            && probe_health_once(port, None)
         {
             return Ok(Self {
                 child: Arc::new(Mutex::new(None)),
+                instance_id: None,
                 server_url,
                 port,
             });
@@ -53,12 +55,14 @@ impl SidecarSupervisor {
             ));
         }
 
+        let instance_id = uuid::Uuid::new_v4().to_string();
         let mut cmd = Command::new("node");
         cmd.arg(&launcher)
             .current_dir(&repo_root)
             .env("SAVALET_SERVER_HOST", "127.0.0.1")
             .env("SAVALET_SERVER_PORT", port.to_string())
             .env("SAVALET_DESKTOP_HOST", "1")
+            .env("SAVALET_DESKTOP_INSTANCE_ID", &instance_id)
             .env("SAVALET_DESKTOP_BRIDGE_URL", bridge_url)
             .env("SAVALET_DESKTOP_BRIDGE_TOKEN", bridge_token)
             .stdin(Stdio::null())
@@ -78,6 +82,7 @@ impl SidecarSupervisor {
 
         Ok(Self {
             child: Arc::new(Mutex::new(Some(child))),
+            instance_id: Some(instance_id),
             server_url,
             port,
         })
@@ -86,49 +91,56 @@ impl SidecarSupervisor {
     pub fn wait_until_ready(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if probe_health_once(self.port) {
-                return Ok(());
-            }
+            let healthy = probe_health_once(self.port, self.instance_id.as_deref());
             // 若托管子进程已提前退出（例如旧的 pnpm start 占用 8787/8789 端口），立即报错而非干等超时。
             if let Some(code) = self.child_exit_code() {
                 return Err(format!(
                     "本地 Savalet 服务已提前退出（退出码 {code}）。若此前开着浏览器版 `pnpm start`，请先关闭旧的 node / savaletd 进程后重试。"
                 ));
             }
-            std::thread::sleep(Duration::from_millis(250));
+            if healthy {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         Err(format!("等待本地服务就绪超时（{}s）：{}", timeout.as_secs(), self.server_url))
     }
 
     fn child_exit_code(&self) -> Option<i32> {
         let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        let child = guard.as_mut()?;
+        self.instance_id.as_ref()?;
+        let Some(child) = guard.as_mut() else {
+            return Some(-1);
+        };
         match child.try_wait() {
             Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
-            _ => None,
+            Ok(None) => None,
+            Err(_) => Some(-1),
         }
     }
 
     pub fn shutdown(&self) {
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut child) = guard.take() {
-            let pid = child.id();
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child {
             #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+            kill_windows_process_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn kill_windows_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 pub fn resolve_repo_root() -> Result<PathBuf, String> {
@@ -168,7 +180,7 @@ fn is_savalet_root(dir: &Path) -> bool {
     dir.join("scripts").join("start-local.mjs").is_file() && dir.join("Cargo.toml").is_file()
 }
 
-pub fn probe_health_once(port: u16) -> bool {
+fn probe_health_once(port: u16, instance_id: Option<&str>) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
         return false;
@@ -182,12 +194,21 @@ pub fn probe_health_once(port: u16) -> bool {
     // 必须读完 headers + body（Node http 往往分两个 TCP 包发送），限制 16 KiB 上限防止异常大包。
     let mut buf = Vec::with_capacity(1024);
     let _ = stream.take(16 * 1024).read_to_end(&mut buf);
-    if buf.is_empty() {
+    is_desktop_health(&String::from_utf8_lossy(&buf), instance_id)
+}
+
+fn is_desktop_health(response: &str, instance_id: Option<&str>) -> bool {
+    let Some((headers, body)) = response.split_once("\r\n\r\n") else {
+        return false;
+    };
+    if !headers.starts_with("HTTP/1.1 200 ") && !headers.starts_with("HTTP/1.0 200 ") {
         return false;
     }
-    let text = String::from_utf8_lossy(&buf);
-    let ok_status = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
-    ok_status && (text.contains("\"desktop_host\":true") || text.contains("\"desktop_host\": true"))
+    let Ok(health) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    health["desktop_host"].as_bool() == Some(true)
+        && instance_id.is_none_or(|id| health["desktop_instance_id"].as_str() == Some(id))
 }
 
 #[cfg(test)]
@@ -199,5 +220,18 @@ mod tests {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let root = walk_up_for_root(&manifest_dir).expect("should find Savalet repo root");
         assert!(is_savalet_root(&root));
+    }
+
+    #[test]
+    fn owned_sidecar_requires_the_current_desktop_instance() {
+        let response = |body| format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+        let good = response(r#"{"desktop_host":true,"desktop_instance_id":"current"}"#);
+        assert!(is_desktop_health(&good, Some("current")));
+        assert!(!is_desktop_health(&good, Some("previous")));
+        let old = response(r#"{"desktop_host":true}"#);
+        assert!(!is_desktop_health(&old, Some("current")));
+        assert!(is_desktop_health(&old, None));
+        let browser = response(r#"{"desktop_host":false,"desktop_instance_id":"current"}"#);
+        assert!(!is_desktop_health(&browser, Some("current")));
     }
 }

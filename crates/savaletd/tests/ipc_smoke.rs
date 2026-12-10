@@ -6,11 +6,11 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -59,6 +59,36 @@ fn write(path: &Path, content: &str) {
 
 fn yaml_path(path: &Path) -> String {
     format!("\"{}\"", path.display().to_string().replace('\\', "/"))
+}
+
+fn start_daemon(config_path: &Path) -> (ChildGuard, String) {
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_savaletd"))
+            .arg("--config")
+            .arg(config_path)
+            .arg("--no-watch")
+            .env_remove("SAVALET_EMBED_BRIDGE_ENDPOINT")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("启动 savaletd 失败"),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(address) = line
+                .strip_prefix("savaletd listening on http://")
+                .and_then(|value| value.strip_suffix("/ipc/v1"))
+            {
+                let _ = sender.send(address.to_string());
+                break;
+            }
+        }
+    });
+    let endpoint = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("savaletd 未输出监听地址");
+    (child, endpoint)
 }
 
 fn http_post(endpoint: &str, body: &str) -> Value {
@@ -122,6 +152,118 @@ fn ok_result(response: &Value) -> &Value {
     &response["result"]
 }
 
+fn wait_for<T>(description: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(result) = check() {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {description}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn accept_embedding(listener: &TcpListener) -> TcpStream {
+    wait_for("reconciliation to request an embedding", || {
+        match listener.accept() {
+            Ok((stream, _)) => Some(stream),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(err) => panic!("embedding listener failed: {err}"),
+        }
+    })
+}
+
+fn finish_embedding(mut stream: TcpStream) {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut content_length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(length) = line.strip_prefix("Content-Length: ") {
+            content_length = length.trim().parse().unwrap();
+        }
+    }
+    let mut request = vec![0; content_length];
+    reader.read_exact(&mut request).unwrap();
+    let body = r#"{"embedding":[1.0,0.0]}"#;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ).unwrap();
+}
+
+#[test]
+fn warm_restart_serves_cached_searches_before_reconciliation_finishes() {
+    let temp = TempDir::new("warm-start");
+    let root = temp.path.join("notes");
+    let config_path = temp.path.join("savalet.yaml");
+    let config = format!(
+        r#"ipc:
+  transport: loopback_http
+  endpoint: http://127.0.0.1:0
+storage:
+  sqlite_path: {sqlite}
+workspaces:
+  - id: ws_notes
+    path: {root}
+    visibility: owner-private
+    default_depth: deep-index
+embedding:
+  provider: disabled
+  dimensions: 2
+watcher:
+  enabled: false
+  reconcile_interval_secs: 0
+"#,
+        sqlite = yaml_path(&temp.path.join("data/savalet.sqlite")),
+        root = yaml_path(&root),
+    );
+    let search = |endpoint: &str, query: &str| {
+        let response = call(endpoint, "index.search", json!({
+            "visible_scopes": ["owner-private"], "mode": "lexical", "query": query, "top_k": 5,
+        }));
+        ok_result(&response)["hits"].as_array().unwrap().len()
+    };
+
+    write(&config_path, &config);
+    write(&root.join("cached.md"), "# evergreen\n");
+    write(&root.join("edited.md"), "# originaltext\n");
+    write(&root.join("removed.md"), "# obsoletecontent\n");
+    let (cold, endpoint) = start_daemon(&config_path);
+    assert_eq!(search(&endpoint, "evergreen"), 1);
+    assert_eq!(search(&endpoint, "originaltext"), 1);
+    assert_eq!(search(&endpoint, "obsoletecontent"), 1);
+    drop(cold);
+
+    write(&root.join("added.md"), "# freshaddition\n");
+    write(&root.join("edited.md"), "# revisedcontent\n");
+    std::fs::remove_file(root.join("removed.md")).unwrap();
+    let embedding = TcpListener::bind("127.0.0.1:0").unwrap();
+    embedding.set_nonblocking(true).unwrap();
+    write(&config_path, &config.replace(
+        "provider: disabled",
+        &format!("provider: loopback_http\n  bridge_endpoint: http://{}/embed", embedding.local_addr().unwrap()),
+    ));
+    let (_warm, endpoint) = start_daemon(&config_path);
+    let blocked_embedding = accept_embedding(&embedding);
+    assert_eq!(search(&endpoint, "evergreen"), 1);
+    let health = call(&endpoint, "system.health", json!({}));
+    assert_eq!(ok_result(&health)["workspaces_ready"], 1);
+
+    finish_embedding(blocked_embedding);
+    finish_embedding(accept_embedding(&embedding));
+    wait_for("added and modified files to become searchable", || {
+        (search(&endpoint, "freshaddition") == 1 && search(&endpoint, "revisedcontent") == 1).then_some(())
+    });
+    assert_eq!(search(&endpoint, "originaltext"), 0);
+    assert_eq!(search(&endpoint, "obsoletecontent"), 0);
+}
+
 #[test]
 fn ipc_smoke_covers_contract_methods_and_scope_isolation() {
     let temp = TempDir::new("smoke");
@@ -180,44 +322,7 @@ watcher:
     );
     write(&config_path, &config);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_savaletd"))
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--no-watch")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动 savaletd 失败");
-
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let mut endpoint = None;
-
-    for _ in 0..80 {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("savaletd listening on ") {
-            let address = rest
-                .strip_prefix("http://")
-                .and_then(|value| value.strip_suffix("/ipc/v1"))
-                .expect("监听地址格式异常");
-            endpoint = Some(address.to_string());
-            break;
-        }
-    }
-
-    let Some(endpoint) = endpoint else {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        let _ = child.kill();
-        panic!("savaletd 未输出监听地址。stderr:\n{stderr}");
-    };
-    let _guard = ChildGuard(child);
+    let (_guard, endpoint) = start_daemon(&config_path);
 
     // 1. system.health
     let health = call(&endpoint, "system.health", json!({}));

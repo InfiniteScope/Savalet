@@ -78,6 +78,9 @@ const KIND_LABEL: Record<AtlasNode["kind"], string> = {
 
 function prefersReducedMotion(): boolean {
   try {
+    const pref = document.documentElement.dataset.motion;
+    if (pref === "reduced") return true;
+    if (pref === "full") return false;
     return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   } catch {
     return false;

@@ -10,6 +10,7 @@ export const IPC_PROTOCOL_VERSION = "v1" as const;
 export type ViewerRole = "guest" | "owner";
 export type LocationKind = "web" | "local";
 export type ModelTier = "none" | "fast" | "main";
+export type ReasoningEffort = "auto" | "low" | "medium" | "high";
 export type RouteKind =
   | "DIRECT_QUERY"
   | "LOCAL_RAG"

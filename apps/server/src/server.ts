@@ -187,6 +187,7 @@ import {
 import {
   createHarnessSettingsStore,
   type HarnessSettingsPatch,
+  type HarnessSettingsSection,
   type HarnessSettingsStore,
 } from "./harness-settings.ts";
 import {
@@ -1222,6 +1223,11 @@ export async function createSavaletServer(
   const deployment = config.deployment;
   const desktopBridge = options.desktop_bridge ?? createDesktopBridgeClient(env);
   const isDesktopHost = deployment.mode === "local" && desktopBridge !== null;
+  const launchId = env.SAVALET_DESKTOP_INSTANCE_ID;
+  const desktopInstanceId =
+    isDesktopHost && launchId && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(launchId)
+      ? launchId
+      : undefined;
   const now = options.now ?? Date.now;
   const clock = () => new Date(now());
   const cwd = options.cwd ?? process.cwd();
@@ -1610,8 +1616,9 @@ export async function createSavaletServer(
         // 会话读取失败不阻断知识库归纳。
       }
 
-      lastAutoProfileSyncAt = Date.now();
-      if (sources.length === 0 && conversations.length === 0) {
+      const hasSources = sources.length > 0 || conversations.length > 0;
+      if (!hasSources || (trigger === "auto" && !isAutoProfileSyncEnabled())) {
+        if (!hasSources) lastAutoProfileSyncAt = Date.now();
         return {
           created: [],
           entries: await service.listEntries(ctx),
@@ -1641,6 +1648,7 @@ export async function createSavaletServer(
         conversations,
         mode: synthMode,
       });
+      lastAutoProfileSyncAt = Date.now();
       const entries = await service.listEntries(ctx);
       if (trigger === "manual" || created.length > 0) {
         emitLog(
@@ -1675,12 +1683,16 @@ export async function createSavaletServer(
     }
   }
 
+  function isAutoProfileSyncEnabled(): boolean {
+    return !serverClosed && harnessSettings.getSnapshot().safety.auto_extract_profile_drafts;
+  }
+
   function scheduleAutoProfileSync(delayMs = 1200): void {
-    if (serverClosed || typeof services.profile_user?.synthesizeFromKnowledge !== "function") return;
+    if (!isAutoProfileSyncEnabled() || typeof services.profile_user?.synthesizeFromKnowledge !== "function") return;
     if (profileSyncTimer) clearTimeout(profileSyncTimer);
     profileSyncTimer = setTimeout(() => {
       profileSyncTimer = null;
-      if (serverClosed) return;
+      if (!isAutoProfileSyncEnabled()) return;
       void runProfileSynthesis("programmatic", "auto").catch(() => undefined);
     }, delayMs);
     profileSyncTimer.unref?.();
@@ -1978,7 +1990,7 @@ export async function createSavaletServer(
     return buildOwnerContext(input, message, config, clock());
   }
 
-  async function handleHealth(res: ServerResponse): Promise<void> {
+  async function handleHealth(res: ServerResponse, includeDesktopInstanceId: boolean): Promise<void> {
     let ipcStatus: {
       ok: boolean;
       version?: string;
@@ -2012,6 +2024,7 @@ export async function createSavaletServer(
       time: clock().toISOString(),
       deployment_mode: deployment.mode,
       desktop_host: isDesktopHost,
+      ...(includeDesktopInstanceId && desktopInstanceId ? { desktop_instance_id: desktopInstanceId } : {}),
       ipc: ipcStatus,
       llm: {
         configured: Boolean(options.llm) || routingSummary.configured,
@@ -2667,6 +2680,24 @@ export async function createSavaletServer(
       return false;
     }
     return true;
+  }
+
+  async function handleDesktopWindow(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    if (!requireDesktopAdmin(req, res) || !desktopBridge) return;
+    if ((req.headers.origin || req.headers.referer || req.headers["sec-fetch-site"]) &&
+        !isSameOriginDesktopRequest(req)) {
+      return sendFailure(res, 403, "ACTION_FORBIDDEN");
+    }
+    const action = /^\/api\/admin\/desktop\/window\/(state|minimize|toggle-maximize|close|attention)$/.exec(path)?.[1];
+    if (!action) return sendFailure(res, 404, "NOT_FOUND");
+    const method = action === "state" ? "GET" : "POST";
+    if (req.method !== method) return sendMethodNotAllowed(res, method);
+    try {
+      const response = await desktopBridge.request(method, `/desktop/window/${action}`);
+      sendJson(res, response.status, response.body ?? {});
+    } catch {
+      sendFailure(res, 502, "DESKTOP_BRIDGE_UNAVAILABLE");
+    }
   }
 
   async function handleDesktopPty(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -3400,6 +3431,10 @@ export async function createSavaletServer(
   async function handleAdminRequest(
     req: IncomingMessage, res: ServerResponse, url: URL, path: string,
   ): Promise<void> {
+    if (path.startsWith("/api/admin/desktop/window/")) {
+      return handleDesktopWindow(req, res, path);
+    }
+
     if (path === "/api/admin/desktop/pty/sessions" || path.startsWith("/api/admin/desktop/pty/sessions/")) {
       return handleDesktopPty(req, res, url);
     }
@@ -4987,16 +5022,6 @@ export async function createSavaletServer(
         decisionOf(true, "ALLOWED"),
       );
       try {
-        // 首次打开“用户画像”或尚未执行过自动整理时，即时执行一次 0-LLM 纯程序化整理（< 20ms），无需用户手动点击。
-        if (
-          lastAutoProfileSyncAt === 0 &&
-          typeof service.synthesizeFromKnowledge === "function" &&
-          !status &&
-          !scope &&
-          !process.env.NODE_TEST_CONTEXT
-        ) {
-          await runProfileSynthesis("programmatic", "auto").catch(() => undefined);
-        }
         const entries = await service.listEntries(ctx, {
           ...(status ? { status } : {}),
           ...(scope ? { scope } : {}),
@@ -5024,6 +5049,9 @@ export async function createSavaletServer(
           },
           auto_synced_at: lastAutoProfileSyncAt > 0 ? new Date(lastAutoProfileSyncAt).toISOString() : null,
         });
+        if (lastAutoProfileSyncAt === 0 && !profileSyncInFlight && !status && !scope) {
+          scheduleAutoProfileSync(0);
+        }
       } catch {
         sendFailure(res, 400, "PROFILE_READ_FAILED");
       }
@@ -6215,18 +6243,34 @@ export async function createSavaletServer(
       return;
     }
 
+    if (path === "/api/admin/harness-settings/reset" ||
+        (path === "/api/admin/harness-settings" && req.method === "DELETE")) {
+      const scopedReset = path.endsWith("/reset");
+      if (scopedReset && req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      let section: HarnessSettingsSection = "all";
+      if (scopedReset && (Number(req.headers["content-length"]) > 0 || req.headers["transfer-encoding"])) {
+        const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+        if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        const requested = body.value.section;
+        if (requested !== undefined) {
+          if (requested !== "instructions" && requested !== "orchestration" && requested !== "safety" && requested !== "all") {
+            return sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "section" });
+          }
+          section = requested;
+        }
+      }
+      const settings = harnessSettings.reset(section);
+      if (section === "all" || section === "orchestration") {
+        sessionStore.updateSettings({ min_tail_turns: settings.orchestration.compaction_tail_turns });
+      }
+      emitLog("info", "harness_settings_reset", "已恢复 Agent Harness 个性化设置为默认值", { section });
+      sendJson(res, 200, { settings, reset: true });
+      return;
+    }
+
     if (path === "/api/admin/harness-settings") {
       if (req.method === "GET") {
         sendJson(res, 200, harnessSettings.getSnapshot());
-        return;
-      }
-      if (req.method === "DELETE") {
-        const settings = harnessSettings.reset();
-        sessionStore.updateSettings({
-          min_tail_turns: settings.orchestration.compaction_tail_turns,
-        });
-        emitLog("info", "harness_settings_reset", "已恢复 Agent Harness 个性化设置为默认值");
-        sendJson(res, 200, { settings, reset: true });
         return;
       }
       if (req.method !== "PUT") return sendMethodNotAllowed(res, "GET, PUT, DELETE");
@@ -7149,7 +7193,7 @@ export async function createSavaletServer(
 
     if (path === "/health" || path === "/api/health") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
-      await handleHealth(res);
+      await handleHealth(res, path === "/health");
       return;
     }
 
@@ -7335,6 +7379,7 @@ export async function createSavaletServer(
           enabled: plugin.enabled,
         })),
       });
+      scheduleAutoProfileSync();
       return address;
     },
     async close(): Promise<void> {

@@ -396,6 +396,29 @@ export async function killDesktopPtySession(sessionId: string): Promise<void> {
   );
 }
 
+/** 桌面端自定义无边框窗口控制（仅 Tauri 桌面端回环宿主可用）。 */
+export async function fetchDesktopWindowState(): Promise<{ maximized: boolean }> {
+  return requestJson<{ maximized: boolean }>("/api/admin/desktop/window/state");
+}
+
+export async function minimizeDesktopWindow(): Promise<void> {
+  await requestJson<{ ok?: boolean }>("/api/admin/desktop/window/minimize", { method: "POST" });
+}
+
+export async function toggleMaximizeDesktopWindow(): Promise<{ maximized: boolean }> {
+  return requestJson<{ maximized: boolean }>("/api/admin/desktop/window/toggle-maximize", {
+    method: "POST",
+  });
+}
+
+export async function closeDesktopWindow(): Promise<void> {
+  await requestJson<{ ok?: boolean }>("/api/admin/desktop/window/close", { method: "POST" });
+}
+
+export async function requestDesktopAttention(): Promise<void> {
+  await requestJson<{ ok?: boolean }>("/api/admin/desktop/window/attention", { method: "POST" });
+}
+
 /** 一步快速挂载任意安全本机文件夹并绑定为对话工作区（仅本地主人模式）。 */
 export async function quickAttachWorkspace(
   input: QuickAttachWorkspaceInput,
@@ -1643,10 +1666,21 @@ export async function saveHarnessSettings(
   });
 }
 
-export async function resetHarnessSettings(): Promise<{
+export async function resetHarnessSettings(
+  section?: "instructions" | "orchestration" | "safety" | "all",
+): Promise<{
   settings: HarnessSettingsSnapshot;
   reset: boolean;
 }> {
+  if (section && section !== "all") {
+    return requestJson<{ settings: HarnessSettingsSnapshot; reset: boolean }>(
+      "/api/admin/harness-settings/reset",
+      {
+        method: "POST",
+        body: JSON.stringify({ section }),
+      },
+    );
+  }
   return requestJson<{ settings: HarnessSettingsSnapshot; reset: boolean }>(
     "/api/admin/harness-settings",
     { method: "DELETE" },

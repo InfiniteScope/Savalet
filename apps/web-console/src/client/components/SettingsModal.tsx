@@ -9,6 +9,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { saveHarnessSettings } from "../lib/api.ts";
+import { t, type I18nKey } from "../lib/i18n.ts";
 import type { FontScale, ThemeMode, UiLanguage } from "../lib/theme.ts";
 import type { UiPreferences } from "../lib/ui-prefs.ts";
 import type {
@@ -103,9 +104,9 @@ export interface SettingsModalProps {
 
 interface SettingsNavItem {
   id: SettingsTab;
-  label: string;
-  heading: string;
-  subtitle: string;
+  labelKey: I18nKey;
+  headingKey: I18nKey;
+  subtitleKey: I18nKey;
   ownerOnly: boolean;
   keywords: string;
   icon: (size: number) => ReactNode;
@@ -113,38 +114,38 @@ interface SettingsNavItem {
 
 interface SettingsNavGroup {
   id: string;
-  title: string;
+  titleKey: I18nKey;
   items: SettingsNavItem[];
 }
 
 const NAV_GROUPS: SettingsNavGroup[] = [
   {
     id: "personal",
-    title: "个人与交互",
+    titleKey: "settings.group.personal",
     items: [
       {
         id: "general",
-        label: "常规",
-        heading: "常规与交互偏好",
-        subtitle: "发送快捷键、执行轨迹展开、完成提醒与新建对话默认行为。",
+        labelKey: "settings.tab.general",
+        headingKey: "settings.general.heading",
+        subtitleKey: "settings.general.subtitle",
         ownerOnly: true,
         keywords: "general 常规 发送 enter ctrl 通知 轨迹 思考 辅助线 新建对话",
         icon: (s) => <SlidersIcon width={s} height={s} />,
       },
       {
         id: "appearance",
-        label: "外观",
-        heading: "外观与语言",
-        subtitle: "深浅色主题、正文字号、代码块密度、界面语言与动效偏好。",
+        labelKey: "settings.tab.appearance",
+        headingKey: "settings.appearance.heading",
+        subtitleKey: "settings.appearance.subtitle",
         ownerOnly: false,
-        keywords: "appearance 外观 主题 深色 浅色 跟随系统 字号 代码 语言 动效 font theme",
+        keywords: "appearance 外观 主题 深色 浅色 跟随系统 字号 代码 语言 动效 font theme language",
         icon: (s) => <PaletteIcon width={s} height={s} />,
       },
       {
         id: "shortcuts",
-        label: "键盘快捷键",
-        heading: "键盘快捷键",
-        subtitle: "高频工作台快捷键速查，随发送键设置自动同步。",
+        labelKey: "settings.tab.shortcuts",
+        headingKey: "settings.shortcuts.heading",
+        subtitleKey: "settings.shortcuts.subtitle",
         ownerOnly: false,
         keywords: "shortcuts 快捷键 keyboard ctrl 组合键 导航",
         icon: (s) => <KeyboardIcon width={s} height={s} />,
@@ -153,31 +154,31 @@ const NAV_GROUPS: SettingsNavGroup[] = [
   },
   {
     id: "agent",
-    title: "智能体与编排",
+    titleKey: "settings.group.agent",
     items: [
       {
         id: "models",
-        label: "模型与 RAG",
-        heading: "模型配置与 RAG",
-        subtitle: "管理大语言模型、向量模型、重排接口、全局 RAG 参数与零成本召回测试。",
+        labelKey: "settings.tab.models",
+        headingKey: "settings.models.heading",
+        subtitleKey: "settings.models.subtitle",
         ownerOnly: true,
         keywords: "models 模型配置 rag llm embedding 向量 rerank 重排 召回测试 分块 top-k",
         icon: (s) => <CpuIcon width={s} height={s} />,
       },
       {
         id: "instructions",
-        label: "指令与性格",
-        heading: "指令与性格",
-        subtitle: "定制回答风格、默认语言、引用密度与全局自定义指令（类似 CLAUDE.md）。",
+        labelKey: "settings.tab.instructions",
+        headingKey: "settings.instructions.heading",
+        subtitleKey: "settings.instructions.subtitle",
         ownerOnly: true,
         keywords: "instructions 指令 性格 风格 提示词 prompt claude.md agents.md 引用密度 语言",
         icon: (s) => <SparklesDocIcon width={s} height={s} />,
       },
       {
         id: "orchestration",
-        label: "编排与预算",
-        heading: "编排与预算",
-        subtitle: "控制 Agent 最大步数、温度、推理深度、输出上限、超时与上下文压缩策略。",
+        labelKey: "settings.tab.orchestration",
+        headingKey: "settings.orchestration.heading",
+        subtitleKey: "settings.orchestration.subtitle",
         ownerOnly: true,
         keywords:
           "orchestration 编排 预算 步数 steps temperature 温度 reasoning 推理 上下文 压缩 context token 路由",
@@ -185,24 +186,24 @@ const NAV_GROUPS: SettingsNavGroup[] = [
       },
       {
         id: "plugins",
-        label: "官方插件",
-        heading: "官方插件",
-        subtitle: "",
+        labelKey: "settings.tab.plugins",
+        headingKey: "settings.plugins.heading",
+        subtitleKey: "settings.plugins.subtitle",
         ownerOnly: true,
-        keywords: "插件 官方插件 plugin tools hooks research",
+        keywords: "插件 官方插件 plugin tools hooks research desktop terminal verifier",
         icon: (s) => <PuzzlePluginIcon width={s} height={s} />,
       },
     ],
   },
   {
     id: "interop_security",
-    title: "互联与安全",
+    titleKey: "settings.group.interop",
     items: [
       {
         id: "interop",
-        label: "跨端接入",
-        heading: "跨端接入与镜像",
-        subtitle: "自由选择无服务 CLI+Skill、离线直读 MCP stdio、常驻 HTTP 或静态上下文镜像导出。",
+        labelKey: "settings.tab.interop",
+        headingKey: "settings.interop.heading",
+        subtitleKey: "settings.interop.subtitle",
         ownerOnly: true,
         keywords:
           "mcp 跨端 接入 cli skill 离线 sqlite context pack 镜像 导出 claude opencode codex kimi deepseek antigravity stdio http brief",
@@ -210,9 +211,9 @@ const NAV_GROUPS: SettingsNavGroup[] = [
       },
       {
         id: "security",
-        label: "安全与权限",
-        heading: "安全与权限",
-        subtitle: "鉴权会话、默认写入护栏、站外联网开关、自动画像提炼与内核安全红线。",
+        labelKey: "settings.tab.security",
+        headingKey: "settings.security.heading",
+        subtitleKey: "settings.security.subtitle",
         ownerOnly: false,
         keywords: "security 安全 权限 鉴权 登录 退出 只读 写入 联网 画像 草稿 红线",
         icon: (s) => <ShieldIcon width={s} height={s} />,
@@ -221,31 +222,31 @@ const NAV_GROUPS: SettingsNavGroup[] = [
   },
   {
     id: "ops",
-    title: "存储与运维",
+    titleKey: "settings.group.ops",
     items: [
       {
         id: "storage",
-        label: "存储与数据",
-        heading: "存储与数据",
-        subtitle: "本机数据位置与磁盘构成可视化、已归档对话管理与安全清理维护。",
+        labelKey: "settings.tab.storage",
+        headingKey: "settings.storage.heading",
+        subtitleKey: "settings.storage.subtitle",
         ownerOnly: true,
         keywords: "storage 存储 磁盘 占用 数据 归档 archived 清理 日志 附件 sqlite 默认笔记 笔记目录 工作区",
         icon: (s) => <DatabaseIcon width={s} height={s} />,
       },
       {
         id: "logs",
-        label: "诊断日志",
-        heading: "诊断日志",
-        subtitle: "按级别与来源筛选服务端、savaletd 守护进程与检索诊断记录。",
+        labelKey: "settings.tab.logs",
+        headingKey: "settings.logs.heading",
+        subtitleKey: "settings.logs.subtitle",
         ownerOnly: true,
         keywords: "logs 日志 诊断 排查 报错 debug error savaletd",
         icon: (s) => <TerminalDocIcon width={s} height={s} />,
       },
       {
         id: "about",
-        label: "关于",
-        heading: "关于 Savalet",
-        subtitle: "本地优先的个人知识库 Agent Harness · 运行状态与架构边界说明。",
+        labelKey: "settings.tab.about",
+        headingKey: "settings.about.heading",
+        subtitleKey: "settings.about.subtitle",
         ownerOnly: false,
         keywords: "about 关于 版本 架构 savalet 知侍",
         icon: (s) => <InfoCircleIcon width={s} height={s} />,
@@ -358,15 +359,15 @@ export function SettingsModal({
         if (item.ownerOnly && !canManage) return false;
         if (!q) return true;
         return (
-          item.label.toLowerCase().includes(q) ||
-          item.heading.toLowerCase().includes(q) ||
-          item.subtitle.toLowerCase().includes(q) ||
+          t(language, item.labelKey).toLowerCase().includes(q) ||
+          t(language, item.headingKey).toLowerCase().includes(q) ||
+          t(language, item.subtitleKey).toLowerCase().includes(q) ||
           item.keywords.toLowerCase().includes(q)
         );
       });
       return { ...group, items };
     }).filter((g) => g.items.length > 0);
-  }, [canManage, searchQuery]);
+  }, [canManage, language, searchQuery]);
 
   if (!open) return null;
 
@@ -389,35 +390,56 @@ export function SettingsModal({
     }
   }
 
+  const notifyStatusBadge = (() => {
+    if (health?.desktop_host) return t(language, "settings.general.notifyDesktop");
+    if (typeof window === "undefined" || !("Notification" in window)) return "";
+    if (Notification.permission === "granted") return t(language, "settings.general.notifyGranted");
+    if (Notification.permission === "denied") return t(language, "settings.general.notifyDenied");
+    return "";
+  })();
+
   async function handleToggleDesktopNotify() {
     if (uiPrefs.notify_on_complete) {
       onUiPrefsChange({ notify_on_complete: false });
-      onNotify?.("已关闭后台完成桌面通知");
+      onNotify?.(language === "en" ? "Background completion alerts disabled" : "已关闭后台完成提醒");
+      return;
+    }
+    // 桌面端原生窗口支持任务栏闪烁提醒，无需依赖浏览器 Notification 弹窗授权。
+    if (health?.desktop_host) {
+      onUiPrefsChange({ notify_on_complete: true });
+      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
+        Notification.requestPermission().catch(() => {});
+      }
+      onNotify?.(language === "en" ? "Desktop completion alerts enabled" : "已开启桌面完成提醒");
       return;
     }
     if (typeof window === "undefined" || !("Notification" in window)) {
-      onNotify?.("当前浏览器环境不支持桌面通知");
+      onNotify?.(language === "en" ? "Notifications are unavailable in this browser" : "当前环境不支持桌面通知");
       return;
     }
     if (Notification.permission === "granted") {
       onUiPrefsChange({ notify_on_complete: true });
-      onNotify?.("已开启后台完成桌面通知");
+      onNotify?.(language === "en" ? "Background completion alerts enabled" : "已开启后台完成提醒");
       return;
     }
     if (Notification.permission === "denied") {
-      onNotify?.("浏览器已禁止此站点通知权限，请在地址栏权限设置中开启");
+      onNotify?.(
+        language === "en"
+          ? "Notifications are blocked in browser site settings"
+          : "浏览器已禁止通知权限，请在地址栏权限中开启",
+      );
       return;
     }
     try {
       const perm = await Notification.requestPermission();
       if (perm === "granted") {
         onUiPrefsChange({ notify_on_complete: true });
-        onNotify?.("已授权并开启后台完成桌面通知");
+        onNotify?.(language === "en" ? "Background completion alerts enabled" : "已授权并开启后台完成提醒");
       } else {
-        onNotify?.("未授予通知权限，保持关闭");
+        onNotify?.(language === "en" ? "Notification permission declined" : "未授予通知权限，保持关闭");
       }
     } catch {
-      onNotify?.("无法请求桌面通知权限");
+      onNotify?.(language === "en" ? "Unable to request notification permission" : "无法请求通知权限");
     }
   }
 
@@ -435,9 +457,9 @@ export function SettingsModal({
     >
       {/* 固定宽高工作台窗口，切换任何标签均不改变外部尺寸 */}
       <div className="v2-modal-card">
-        <aside className="v2-modal-nav" aria-label="设置导航">
+        <aside className="v2-modal-nav" aria-label={t(language, "settings.title")}>
           <div className="v2-modal-nav-top">
-            <div className="v2-modal-nav-title">设置</div>
+            <div className="v2-modal-nav-title">{t(language, "settings.title")}</div>
             <div className="v2-modal-search">
               <SearchIcon width={14} height={14} className="v2-modal-search-icon" />
               <input
@@ -450,19 +472,19 @@ export function SettingsModal({
                     onTabChange(filteredGroups[0].items[0].id);
                   }
                 }}
-                placeholder="搜索设置…"
-                aria-label="搜索设置"
+                placeholder={t(language, "settings.searchPlaceholder")}
+                aria-label={t(language, "settings.searchPlaceholder")}
               />
             </div>
           </div>
 
-          <div className="v2-modal-nav-scroll" role="tablist" aria-label="设置分类">
+          <div className="v2-modal-nav-scroll" role="tablist" aria-label={t(language, "settings.title")}>
             {filteredGroups.length === 0 ? (
-              <div className="v2-modal-nav-empty">没有找到匹配的设置项</div>
+              <div className="v2-modal-nav-empty">{t(language, "settings.noMatches")}</div>
             ) : (
               filteredGroups.map((group) => (
                 <div key={group.id} className="v2-modal-cat">
-                  <div className="v2-modal-cat-title">{group.title}</div>
+                  <div className="v2-modal-cat-title">{t(language, group.titleKey)}</div>
                   {group.items.map((item) => {
                     const active = resolvedTab === item.id;
                     return (
@@ -475,7 +497,7 @@ export function SettingsModal({
                         onClick={() => onTabChange(item.id)}
                       >
                         <span className="v2-modal-tab-icon">{item.icon(15)}</span>
-                        <span className="v2-modal-tab-label">{item.label}</span>
+                        <span className="v2-modal-tab-label">{t(language, item.labelKey)}</span>
                       </button>
                     );
                   })}
@@ -488,15 +510,15 @@ export function SettingsModal({
         <div className="v2-modal-content">
           <div className="v2-modal-header">
             <div className="v2-modal-header-text">
-              <h3 id="settings-modal-heading">{activeMeta.heading}</h3>
-              {activeMeta.subtitle && <p className="v2-modal-subtitle">{activeMeta.subtitle}</p>}
+              <h3 id="settings-modal-heading">{t(language, activeMeta.headingKey)}</h3>
+              <p className="v2-modal-subtitle">{t(language, activeMeta.subtitleKey)}</p>
             </div>
             <button
               type="button"
               className="v2-icon-btn"
               onClick={onClose}
-              title="关闭设置"
-              aria-label="关闭设置"
+              title={t(language, "window.close")}
+              aria-label={t(language, "window.close")}
             >
               <CloseIcon width={16} height={16} />
             </button>
@@ -508,15 +530,13 @@ export function SettingsModal({
               <div className="v2-settings-pane">
                 <section className="v2-st-section">
                   <div className="v2-st-section-head">
-                    <h4>对话交互与效率</h4>
+                    <h4>{t(language, "settings.general.secInteraction")}</h4>
                   </div>
 
                   <div className="v2-setting-row">
                     <div className="v2-setting-info">
-                      <span className="v2-setting-label">发送消息快捷键</span>
-                      <span className="v2-setting-desc">
-                        写长提示或贴代码时建议切换为「Ctrl / ⌘ + Enter 发送」，Enter 直接换行
-                      </span>
+                      <span className="v2-setting-label">{t(language, "settings.general.sendKey")}</span>
+                      <span className="v2-setting-desc">{t(language, "settings.general.sendKeyHint")}</span>
                     </div>
                     <div className="v2-seg-pills">
                       <button
@@ -524,7 +544,7 @@ export function SettingsModal({
                         className={uiPrefs.send_key === "enter" ? "v2-seg-pill active" : "v2-seg-pill"}
                         onClick={() => onUiPrefsChange({ send_key: "enter" })}
                       >
-                        Enter 发送
+                        {t(language, "settings.general.sendEnter")}
                       </button>
                       <button
                         type="button"
@@ -540,10 +560,8 @@ export function SettingsModal({
 
                   <div className="v2-setting-row">
                     <div className="v2-setting-info">
-                      <span className="v2-setting-label">默认展开执行轨迹与思考过程</span>
-                      <span className="v2-setting-desc">
-                        开启后，助手完成回复仍保持思考过程与工具调用详情展开，便于深度调试检索路径
-                      </span>
+                      <span className="v2-setting-label">{t(language, "settings.general.autoTrace")}</span>
+                      <span className="v2-setting-desc">{t(language, "settings.general.autoTraceHint")}</span>
                     </div>
                     <button
                       type="button"
@@ -560,10 +578,8 @@ export function SettingsModal({
 
                   <div className="v2-setting-row">
                     <div className="v2-setting-info">
-                      <span className="v2-setting-label">启动时默认开启「证据引用辅助线」</span>
-                      <span className="v2-setting-desc">
-                        打开工作台时自动开启角标到右侧证据卡片的手绘虚线指引（亦可按 Ctrl+Shift+G 随时切换）
-                      </span>
+                      <span className="v2-setting-label">{t(language, "settings.general.defaultGuides")}</span>
+                      <span className="v2-setting-desc">{t(language, "settings.general.defaultGuidesHint")}</span>
                     </div>
                     <button
                       type="button"
@@ -582,10 +598,13 @@ export function SettingsModal({
 
                   <div className="v2-setting-row">
                     <div className="v2-setting-info">
-                      <span className="v2-setting-label">后台长回复完成桌面通知</span>
-                      <span className="v2-setting-desc">
-                        当你切去写代码或浏览其它窗口时，复杂多跳研究完成后发送一条轻量系统通知
+                      <span className="v2-setting-label">
+                        {t(language, "settings.general.notify")}
+                        {notifyStatusBadge ? (
+                          <span className="v2-setting-badge">{notifyStatusBadge}</span>
+                        ) : null}
                       </span>
+                      <span className="v2-setting-desc">{t(language, "settings.general.notifyHint")}</span>
                     </div>
                     <button
                       type="button"
@@ -601,22 +620,19 @@ export function SettingsModal({
 
                 <section className="v2-st-section">
                   <div className="v2-st-section-head">
-                    <h4>新建对话默认行为</h4>
-                    <span className="v2-muted-hint">持久化至本机，新建会话自动套用</span>
+                    <h4>{t(language, "settings.general.secDefaults")}</h4>
                   </div>
 
                   <div className="v2-setting-row">
                     <div className="v2-setting-info">
-                      <span className="v2-setting-label">默认写入权限模式</span>
-                      <span className="v2-setting-desc">
-                        可在输入框左下角单轮覆盖；选择「严格只读」可确保日常问答绝不触发写入提案
-                      </span>
+                      <span className="v2-setting-label">{t(language, "settings.general.defaultWrite")}</span>
+                      <span className="v2-setting-desc">{t(language, "settings.general.defaultWriteHint")}</span>
                     </div>
                     <div className="v2-seg-pills">
                       {(
                         [
-                          ["controlled_write", "受控写入"],
-                          ["read_only", "严格只读"],
+                          ["controlled_write", t(language, "settings.general.writeControlled")],
+                          ["read_only", t(language, "settings.general.writeReadOnly")],
                         ] as ReadonlyArray<[DefaultPermissionMode, string]>
                       ).map(([val, label]) => (
                         <button
@@ -631,7 +647,7 @@ export function SettingsModal({
                           onClick={() =>
                             void patchSafety(
                               { default_permission_mode: val },
-                              `新建对话默认写入模式已设为「${label}」`,
+                              language === "en" ? `Default write mode: ${label}` : `默认写入模式：${label}`,
                             )
                           }
                         >
@@ -643,10 +659,8 @@ export function SettingsModal({
 
                   <div className="v2-setting-row">
                     <div className="v2-setting-info">
-                      <span className="v2-setting-label">默认开启「仅限知识库内回答」</span>
-                      <span className="v2-setting-desc">
-                        开启后新对话与公开访客默认严格依据知识库证据作答，未命中时不调用模型发散
-                      </span>
+                      <span className="v2-setting-label">{t(language, "settings.general.defaultKbOnly")}</span>
+                      <span className="v2-setting-desc">{t(language, "settings.general.defaultKbOnlyHint")}</span>
                     </div>
                     <button
                       type="button"
@@ -665,8 +679,8 @@ export function SettingsModal({
                               !effectiveHarness.safety.default_strict_grounding,
                           },
                           effectiveHarness.safety.default_strict_grounding
-                            ? "已关闭新对话默认严格仅限知识库"
-                            : "已开启新对话默认严格仅限知识库",
+                            ? (language === "en" ? "Strict KB-only default disabled" : "已关闭默认仅限知识库")
+                            : (language === "en" ? "Strict KB-only default enabled" : "已开启默认仅限知识库"),
                         )
                       }
                     >
@@ -682,17 +696,15 @@ export function SettingsModal({
               <div className="v2-settings-pane">
                 <div className="v2-setting-row">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">界面外观</span>
-                    <span className="v2-setting-desc">
-                      支持跟随系统深浅色，或手动固定为浅色（云雾翡翠）/ 深色（曜石翡翠）
-                    </span>
+                    <span className="v2-setting-label">{t(language, "settings.appearance.theme")}</span>
+                    <span className="v2-setting-desc">{t(language, "settings.appearance.themeHint")}</span>
                   </div>
                   <div className="v2-seg-pills">
                     {(
                       [
-                        ["system", "跟随系统"],
-                        ["light", "浅色"],
-                        ["dark", "深色"],
+                        ["system", t(language, "settings.appearance.themeSystem")],
+                        ["light", t(language, "settings.appearance.themeLight")],
+                        ["dark", t(language, "settings.appearance.themeDark")],
                       ] as const
                     ).map(([val, label]) => (
                       <button
@@ -709,17 +721,15 @@ export function SettingsModal({
 
                 <div className="v2-setting-row">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">对话正文字号</span>
-                    <span className="v2-setting-desc">
-                      针对高分屏与 2K 显示器优化，全界面保持清晰可读字号下限
-                    </span>
+                    <span className="v2-setting-label">{t(language, "settings.appearance.font")}</span>
+                    <span className="v2-setting-desc">{t(language, "settings.appearance.fontHint")}</span>
                   </div>
                   <div className="v2-seg-pills">
                     {(
                       [
-                        ["sm", "紧凑"],
-                        ["md", "标准"],
-                        ["lg", "舒展"],
+                        ["sm", t(language, "settings.appearance.compact")],
+                        ["md", t(language, "settings.appearance.normal")],
+                        ["lg", t(language, "settings.appearance.relaxed")],
                       ] as const
                     ).map(([val, label]) => (
                       <button
@@ -736,17 +746,15 @@ export function SettingsModal({
 
                 <div className="v2-setting-row">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">代码块与等宽字体密度</span>
-                    <span className="v2-setting-desc">
-                      独立调节 Markdown 代码块、工具轨迹预览与配置片段的字号与行高
-                    </span>
+                    <span className="v2-setting-label">{t(language, "settings.appearance.codeFont")}</span>
+                    <span className="v2-setting-desc">{t(language, "settings.appearance.codeFontHint")}</span>
                   </div>
                   <div className="v2-seg-pills">
                     {(
                       [
-                        ["compact", "紧凑"],
-                        ["normal", "标准"],
-                        ["relaxed", "舒展"],
+                        ["compact", t(language, "settings.appearance.compact")],
+                        ["normal", t(language, "settings.appearance.normal")],
+                        ["relaxed", t(language, "settings.appearance.relaxed")],
                       ] as const
                     ).map(([val, label]) => (
                       <button
@@ -765,8 +773,8 @@ export function SettingsModal({
 
                 <div className="v2-setting-row">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">界面语言</span>
-                    <span className="v2-setting-desc">切换主界面核心导航与提示语语言</span>
+                    <span className="v2-setting-label">{t(language, "settings.appearance.language")}</span>
+                    <span className="v2-setting-desc">{t(language, "settings.appearance.languageHint")}</span>
                   </div>
                   <div className="v2-seg-pills">
                     <button
@@ -788,10 +796,8 @@ export function SettingsModal({
 
                 <div className="v2-setting-row">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">过渡动效偏好</span>
-                    <span className="v2-setting-desc">
-                      「精简动效」关闭弹窗缩放与抽屉滑动过渡，带来更干脆的瞬时响应
-                    </span>
+                    <span className="v2-setting-label">{t(language, "settings.appearance.motion")}</span>
+                    <span className="v2-setting-desc">{t(language, "settings.appearance.motionHint")}</span>
                   </div>
                   <div className="v2-seg-pills">
                     <button
@@ -801,7 +807,7 @@ export function SettingsModal({
                       }
                       onClick={() => onUiPrefsChange({ motion_pref: "system" })}
                     >
-                      跟随系统
+                      {t(language, "settings.appearance.motionSystem")}
                     </button>
                     <button
                       type="button"
@@ -810,7 +816,7 @@ export function SettingsModal({
                       }
                       onClick={() => onUiPrefsChange({ motion_pref: "reduced" })}
                     >
-                      精简动效
+                      {t(language, "settings.appearance.motionReduced")}
                     </button>
                   </div>
                 </div>
@@ -878,24 +884,24 @@ export function SettingsModal({
               <div className="v2-settings-pane">
                 <div className="v2-setting-row">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">当前运行与鉴权模式</span>
+                    <span className="v2-setting-label">{t(language, "settings.security.mode")}</span>
                     <span className="v2-setting-desc">
                       {authMode === "local"
-                        ? "本地部署模式：仅 127.0.0.1 回环请求自动换取 HttpOnly 主人会话。"
+                        ? t(language, "settings.security.modeLocal")
                         : authSession?.authenticated
-                          ? "服务器部署模式：已通过 HttpOnly 会话验证为主人。"
-                          : "服务器部署模式：当前为严格只读的公开访客视图。"}
+                          ? t(language, "settings.security.modeServerOwner")
+                          : t(language, "settings.security.modeServerGuest")}
                     </span>
                   </div>
                   <div className="v2-btn-row">
                     {authSession?.can_login_with_token && !authSession.authenticated ? (
                       <button type="button" className="v2-btn-pill primary" onClick={onOpenLogin}>
-                        主人登录
+                        {t(language, "topbar.ownerLogin")}
                       </button>
                     ) : null}
                     {authSession?.can_logout ? (
                       <button type="button" className="v2-btn-pill" onClick={onLogout}>
-                        退出登录
+                        {t(language, "settings.security.logout")}
                       </button>
                     ) : null}
                     {authMode === "local" ? (
@@ -908,10 +914,8 @@ export function SettingsModal({
                   <>
                     <div className="v2-setting-row">
                       <div className="v2-setting-info">
-                        <span className="v2-setting-label">允许站外安全联网检索</span>
-                        <span className="v2-setting-desc">
-                          关闭后强制离线运行，所有外网搜索工具与 URL 抓取将被网关拦截（SSRF 防护始终启用）
-                        </span>
+                        <span className="v2-setting-label">{t(language, "settings.security.webSearch")}</span>
+                        <span className="v2-setting-desc">{t(language, "settings.security.webSearchHint")}</span>
                       </div>
                       <button
                         type="button"
@@ -925,8 +929,8 @@ export function SettingsModal({
                           void patchSafety(
                             { allow_web_search: !effectiveHarness.safety.allow_web_search },
                             effectiveHarness.safety.allow_web_search
-                              ? "已关闭站外安全联网检索（纯本地模式）"
-                              : "已开启站外安全联网检索",
+                              ? (language === "en" ? "Web search disabled (offline)" : "已关闭站外联网检索")
+                              : (language === "en" ? "Web search enabled" : "已开启站外联网检索"),
                           )
                         }
                       >
@@ -936,10 +940,8 @@ export function SettingsModal({
 
                     <div className="v2-setting-row">
                       <div className="v2-setting-info">
-                        <span className="v2-setting-label">对话后自动提炼用户画像草稿</span>
-                        <span className="v2-setting-desc">
-                          后台以 0-LLM 规则提炼工作偏好并标记为待审核草稿，关闭后仅在手动点击时同步画像
-                        </span>
+                        <span className="v2-setting-label">{t(language, "settings.security.autoProfile")}</span>
+                        <span className="v2-setting-desc">{t(language, "settings.security.autoProfileHint")}</span>
                       </div>
                       <button
                         type="button"
@@ -958,8 +960,8 @@ export function SettingsModal({
                                 !effectiveHarness.safety.auto_extract_profile_drafts,
                             },
                             effectiveHarness.safety.auto_extract_profile_drafts
-                              ? "已暂停对话后自动提炼画像草稿"
-                              : "已开启对话后自动提炼画像草稿",
+                              ? (language === "en" ? "Auto profile synthesis paused" : "已暂停自动归纳画像草稿")
+                              : (language === "en" ? "Auto profile synthesis enabled" : "已开启自动归纳画像草稿"),
                           )
                         }
                       >
@@ -969,11 +971,8 @@ export function SettingsModal({
 
                     <div className="v2-setting-row">
                       <div className="v2-setting-info">
-                        <span className="v2-setting-label">允许受信任本机 Agent 批注免审直接生效</span>
-                        <span className="v2-setting-desc">
-                          默认关闭（外部 Agent 提交的批注进入待审草稿）；开启后仅在本机主人模式下，Antigravity /
-                          Claude Code / OpenCode 等提交的知识批注将自动生效并随检索浮现——仍严格写入独立批注层，绝不修改原文件，随时可在「知识批注」退回。
-                        </span>
+                        <span className="v2-setting-label">{t(language, "settings.security.autoAnnotate")}</span>
+                        <span className="v2-setting-desc">{t(language, "settings.security.autoAnnotateHint")}</span>
                       </div>
                       <button
                         type="button"
@@ -992,8 +991,8 @@ export function SettingsModal({
                                 !effectiveHarness.safety.auto_approve_local_agent_annotations,
                             },
                             effectiveHarness.safety.auto_approve_local_agent_annotations
-                              ? "已关闭本机 Agent 批注免审（恢复进入待审草稿）"
-                              : "已开启本机 Agent 批注免审（仅写独立批注层，绝不改原文件）",
+                              ? (language === "en" ? "Local agent annotations require review" : "已关闭本机 Agent 批注免审")
+                              : (language === "en" ? "Local agent annotations auto-activated" : "已开启本机 Agent 批注免审"),
                           )
                         }
                       >
@@ -1005,12 +1004,14 @@ export function SettingsModal({
 
                 <div className="v2-setting-row">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">内核级安全红线</span>
+                    <span className="v2-setting-label">{t(language, "settings.security.redlinesTitle")}</span>
                     <span className="v2-setting-desc">
-                      禁止挂载整个家目录、禁止文件删除与任意 Shell 命令；公开访客严格只读且与主人指令隔离；受控笔记写入强制逐次人工确认。
+                      {language === "en"
+                        ? "No home-root mount, no file deletion, no raw shell; public guests stay strictly read-only."
+                        : "禁止家目录托管、删除文件与任意 Shell；公开访客严格只读。"}
                     </span>
                   </div>
-                  <span className="v2-pill-tag confirmed">内核锁定</span>
+                  <span className="v2-pill-tag confirmed">{language === "en" ? "Locked" : "内核锁定"}</span>
                 </div>
               </div>
             ) : null}

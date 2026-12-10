@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExecutionBudget } from "@savalet/contracts";
+import type { ExecutionBudget, ReasoningEffort } from "@savalet/contracts";
 import {
   AnthropicGateway,
   GeminiGateway,
@@ -63,6 +63,46 @@ test("budget guard rejects model_tier none and oversized input before any call",
   assert.throws(
     () => assertBudget(ENVELOPE, budget({ max_output_tokens: 0 })),
     (error: unknown) => error instanceof LlmGatewayError && error.code === "OUTPUT_BUDGET_EXCEEDED",
+  );
+});
+
+test("OpenAI payloads include explicit effort only for the selected reasoning model", async () => {
+  const requests: Record<string, unknown>[] = [];
+  const fetch_impl: typeof fetch = async (_url, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return Response.json({ choices: [{ message: { content: "ok" } }] });
+  };
+  const target = { protocol: "openai", baseUrl: "http://localhost/v1", fetch_impl } as const;
+  const gateway = createMultiProviderGateway({
+    resolveTarget: (tier) => tier === "main"
+      ? { ...target, model: "reasoning-model", capabilities: { reasoning: true } }
+      : { ...target, model: "deepseek-chat", capabilities: { reasoning: false } },
+  });
+  for (const reasoning_effort of ["low", "medium", "high", "auto"] satisfies ReasoningEffort[]) {
+    await gateway.generate(ENVELOPE, budget({ model_tier: "main" }), { reasoning_effort });
+  }
+  await gateway.generate(ENVELOPE, budget(), { reasoning_effort: "high" });
+
+  const direct = createOpenAiCompatibleGateway({
+    baseUrl: target.baseUrl,
+    fetch_impl,
+    fastModel: "qwen",
+    mainModel: "reasoning-model",
+    model_capabilities: { "reasoning-model": { reasoning: true } },
+  });
+  await direct.generate(ENVELOPE, budget(), { reasoning_effort: "medium" });
+  await direct.generate(ENVELOPE, budget({ model_tier: "main" }), { reasoning_effort: "medium" });
+  assert.deepEqual(
+    requests.map((body) => [body.model, Object.hasOwn(body, "reasoning_effort"), body.reasoning_effort]),
+    [
+      ["reasoning-model", true, "low"],
+      ["reasoning-model", true, "medium"],
+      ["reasoning-model", true, "high"],
+      ["reasoning-model", false, undefined],
+      ["deepseek-chat", false, undefined],
+      ["qwen", false, undefined],
+      ["reasoning-model", true, "medium"],
+    ],
   );
 });
 

@@ -913,6 +913,7 @@ export function createModelRegistryStore(
       baseUrl: provider.base_url,
       ...(provider.api_key.length > 0 ? { apiKey: provider.api_key } : {}),
       model: model.model_id,
+      capabilities: { reasoning: model.capabilities.reasoning },
       fetch_impl: fetchImpl,
     };
   }

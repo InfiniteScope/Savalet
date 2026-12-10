@@ -9,7 +9,7 @@ use crate::pty::{PtyManager, SpawnPtyRequest};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 pub struct BridgeState {
     pub token: Arc<String>,
     pub pty: PtyManager,
+    pub window: Option<tauri::WebviewWindow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,10 +228,76 @@ async fn kill_pty(
     Ok(Json(json!({ "removed": removed })))
 }
 
+type WindowResponse = Result<Json<Value>, (StatusCode, Json<Value>)>;
+type WindowActions = Arc<tokio::sync::Mutex<()>>;
+
+fn authorized_window<'a>(
+    state: &'a BridgeState,
+    headers: &HeaderMap,
+) -> Result<&'a tauri::WebviewWindow, (StatusCode, Json<Value>)> {
+    authorize(headers, &state.token)?;
+    state.window.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "DESKTOP_WINDOW_UNAVAILABLE" })),
+        )
+    })
+}
+
+fn window_error(err: tauri::Error) -> (StatusCode, Json<Value>) {
+    eprintln!("[savalet-desktop] Window operation failed: {err}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "DESKTOP_WINDOW_OPERATION_FAILED" })),
+    )
+}
+
+async fn window_state(
+    State(state): State<BridgeState>,
+    Extension(actions): Extension<WindowActions>,
+    headers: HeaderMap,
+) -> WindowResponse {
+    let win = authorized_window(&state, &headers)?;
+    let _guard = actions.lock().await;
+    let maximized = win.is_maximized().map_err(window_error)?;
+    Ok(Json(json!({ "maximized": maximized })))
+}
+
+async fn window_action(
+    State(state): State<BridgeState>,
+    Extension(actions): Extension<WindowActions>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+) -> WindowResponse {
+    let win = authorized_window(&state, &headers)?;
+    let _guard = actions.lock().await;
+    match action.as_str() {
+        "minimize" => win.minimize().map_err(window_error)?,
+        "toggle-maximize" => {
+            let maximized = !win.is_maximized().map_err(window_error)?;
+            if maximized {
+                win.maximize().map_err(window_error)?;
+            } else {
+                win.unmaximize().map_err(window_error)?;
+            }
+            return Ok(Json(json!({ "ok": true, "maximized": maximized })));
+        }
+        "close" => win.close().map_err(window_error)?,
+        "attention" => win
+            .request_user_attention(Some(tauri::UserAttentionType::Informational))
+            .map_err(window_error)?,
+        _ => return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "NOT_FOUND" })))),
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
 pub fn build_bridge_router(state: BridgeState) -> Router {
     Router::new()
         .route("/desktop/health", get(desktop_health))
         .route("/desktop/pick-folder", post(pick_folder))
+        .route("/desktop/window/state", get(window_state))
+        .route("/desktop/window/{action}", post(window_action))
+        .route_layer(Extension(WindowActions::default()))
         .route("/desktop/pty/sessions", get(list_pty).post(spawn_pty))
         .route("/desktop/pty/sessions/{id}/output", get(read_pty_output))
         .route("/desktop/pty/sessions/{id}/input", post(write_pty_input))
@@ -245,7 +312,9 @@ pub struct RunningDesktopBridge {
     pub pty: PtyManager,
 }
 
-pub async fn start_desktop_bridge() -> Result<RunningDesktopBridge, String> {
+pub async fn start_desktop_bridge(
+    window: Option<tauri::WebviewWindow>,
+) -> Result<RunningDesktopBridge, String> {
     let mut token_bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut token_bytes);
     let token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -253,6 +322,7 @@ pub async fn start_desktop_bridge() -> Result<RunningDesktopBridge, String> {
     let state = BridgeState {
         token: Arc::new(token.clone()),
         pty: pty.clone(),
+        window,
     };
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -283,8 +353,36 @@ mod tests {
         let state = BridgeState {
             token: Arc::new("secret-bridge-token".to_string()),
             pty: PtyManager::new(),
+            window: None,
         };
         let app = build_bridge_router(state);
+
+        for (method, path) in [
+            ("GET", "/desktop/window/state"),
+            ("POST", "/desktop/window/minimize"),
+            ("POST", "/desktop/window/toggle-maximize"),
+            ("POST", "/desktop/window/close"),
+            ("POST", "/desktop/window/attention"),
+        ] {
+            for (token, expected) in [
+                ("Bearer wrong-token", StatusCode::UNAUTHORIZED),
+                ("Bearer secret-bridge-token", StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header("authorization", token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected);
+            }
+        }
 
         // 缺少令牌 -> 401
         let unauth = app

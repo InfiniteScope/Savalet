@@ -122,13 +122,11 @@ pub struct Daemon {
     policy: Arc<SecurityPolicy>,
     workspaces: RwLock<BTreeMap<String, WorkspaceEntry>>,
     active_bg_scans: Arc<Mutex<HashSet<String>>>,
+    deferred_startup_workspaces: Vec<String>,
 }
 
 impl Daemon {
-    /// 打开数据库、注册工作区，并在开始监听前做一次增量扫描。
-    ///
-    /// 先扫描再对外服务，保证 `system.health` 返回时索引已经可用；
-    /// 单个工作区失败只记录日志，不影响其他工作区启动。
+    /// 打开数据库并注册工作区。空工作区先扫描，已有编目数据的工作区在启动后增量对账。
     #[allow(dead_code)]
     pub fn new(
         config: &RuntimeConfig,
@@ -230,21 +228,33 @@ impl Daemon {
             }
         }
 
+        let (mut cold_workspaces, mut deferred_startup_workspaces) = (Vec::new(), Vec::new());
+        for workspace_id in workspaces.keys() {
+            if catalog.workspace_has_files(workspace_id)? {
+                deferred_startup_workspaces.push(workspace_id.clone());
+            } else {
+                cold_workspaces.push(workspace_id.clone());
+            }
+        }
         let daemon = Self {
             catalog,
             index,
             policy,
             workspaces: RwLock::new(workspaces),
             active_bg_scans: Arc::new(Mutex::new(HashSet::new())),
+            deferred_startup_workspaces,
         };
-        daemon.scan_all_on_start();
+        daemon.scan_on_start(&cold_workspaces);
         Ok(daemon)
     }
 
-    fn scan_all_on_start(&self) {
-        let ids = self.workspace_ids();
+    pub fn deferred_startup_workspaces(&self) -> &[String] {
+        &self.deferred_startup_workspaces
+    }
+
+    pub fn scan_on_start(&self, ids: &[String]) {
         for workspace_id in ids {
-            match self.scan_workspace(&workspace_id, ScanMode::Incremental) {
+            match self.scan_workspace(workspace_id, ScanMode::Incremental) {
                 Ok(result) if result.changes_count > 0 => eprintln!(
                     "savaletd: 工作区 {workspace_id} 启动扫描完成：{} 个文件，{} 条变更",
                     result.scanned_files, result.changes_count
@@ -288,20 +298,20 @@ impl Daemon {
         workspace_id: &str,
         mode: ScanMode,
     ) -> Result<WorkspaceScanResult, DaemonError> {
-        let entry = self
-            .workspaces
-            .read()
-            .ok()
-            .and_then(|map| map.get(workspace_id).cloned())
-            .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.to_string()))?;
-
-        let outcome = self
-            .catalog
-            .scan_workspace_detailed(&entry.root, mode)?;
-
-        for file_id in &outcome.removed_file_ids {
-            self.index.remove_file(file_id)?;
-        }
+        let (entry, outcome) = {
+            // Keep registration stable until the catalog scan finishes so that a scan
+            // cannot recreate a workspace that was just removed.
+            let workspaces = self.workspaces.read().ok();
+            let entry = workspaces
+                .as_ref()
+                .and_then(|map| map.get(workspace_id))
+                .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.to_string()))?;
+            let outcome = self.catalog.scan_workspace_detailed(&entry.root, mode)?;
+            for file_id in &outcome.removed_file_ids {
+                self.index.remove_file(file_id)?;
+            }
+            (entry.clone(), outcome)
+        };
 
         let has_rich_docs = outcome
             .changed_files

@@ -12,9 +12,18 @@ import { createSavaletServer, normalizeAppConfig, type SavaletServerOptions } fr
 
 const CONFIRM = "/api/admin/verifier/confirm";
 const TERMINAL = "/api/admin/desktop/pty/sessions";
+const WINDOW = "/api/admin/desktop/window";
+const WINDOW_ROUTES = [
+  ["GET", "state", { maximized: false }],
+  ["POST", "minimize", { ok: true }],
+  ["POST", "toggle-maximize", { ok: true, maximized: true }],
+  ["POST", "close", { ok: true }],
+  ["POST", "attention", { ok: true }],
+] as const;
 const PICK_FOLDER = "/api/admin/workspaces/pick-folder";
 const PLUGINS = "/api/admin/plugins";
 const TOKEN = "desktop-test-owner";
+const INSTANCE_ID = "450bfe71-74d3-4de2-9753-5464f38d4465";
 const args = { workspace_id: "ws_project", scope: "ws:project", runner: "node", rel_path: "verify.mjs" };
 
 async function start(t: TestContext, options: {
@@ -28,7 +37,7 @@ async function start(t: TestContext, options: {
   const root = join(cwd, "project");
   mkdirSync(root);
   writeFileSync(join(root, args.rel_path), "console.log(1 + 1);\n");
-  const env = { SAVALET_OWNER_TOKEN: TOKEN };
+  const env = { SAVALET_OWNER_TOKEN: TOKEN, SAVALET_DESKTOP_INSTANCE_ID: INSTANCE_ID };
   const config = normalizeAppConfig({
     deployment: { mode: options.serverMode ? "server" : "local" },
     storage: { data_dir: join(cwd, "data"), sqlite_path: join(cwd, "data", "savalet.sqlite") },
@@ -49,6 +58,8 @@ async function start(t: TestContext, options: {
       calls.push([method, path, payload]);
       if (method === "DELETE") return { status: 204 };
       if (method === "POST" && path === "/desktop/pty/sessions") return { status: 201, body: { id: "pty_1" } };
+      const windowRoute = WINDOW_ROUTES.find(([verb, action]) => verb === method && path === "/desktop/window/" + action);
+      if (windowRoute) return { status: 200, body: windowRoute[2] };
       return { status: 200, body: { path } };
     },
   };
@@ -189,9 +200,16 @@ test("desktop-only endpoints and toggles are unavailable in local web and server
   for (const serverMode of [false, true]) {
     await t.test(serverMode ? "server with injected bridge" : "local without bridge", async (subtest) => {
       const { calls, request, toggle } = await start(subtest, { browser: !serverMode, serverMode });
-      assert.equal((await request("GET", "/health")).body.desktop_host, false);
+      const health = (await request("GET", "/health")).body;
+      assert.equal(health.desktop_host, false);
+      assert.equal(health.desktop_instance_id, undefined);
       for (const [method, path, body] of [["GET", TERMINAL], ["POST", CONFIRM, args]] as const) {
         const denied = await request(method, path, body);
+        assert.equal(denied.status, 403);
+        assert.equal(denied.body.error, serverMode ? "ACTION_FORBIDDEN" : "DESKTOP_ONLY");
+      }
+      for (const [method, action] of WINDOW_ROUTES) {
+        const denied = await request(method, WINDOW + "/" + action);
         assert.equal(denied.status, 403);
         assert.equal(denied.body.error, serverMode ? "ACTION_FORBIDDEN" : "DESKTOP_ONLY");
       }
@@ -203,6 +221,22 @@ test("desktop-only endpoints and toggles are unavailable in local web and server
       assert.deepEqual(calls, []);
     });
   }
+});
+
+test("desktop window routes use the bridge without plugins and reject cross-origin requests", async (t) => {
+  const { base, calls, request } = await start(t, { localAuto: true });
+  const health = (await request("GET", "/health")).body;
+  assert.equal(health.desktop_host, true);
+  assert.equal(health.desktop_instance_id, INSTANCE_ID);
+  assert.equal((await request("GET", "/api/health")).body.desktop_instance_id, undefined);
+  for (const [method, action, body] of WINDOW_ROUTES) {
+    const path = WINDOW + "/" + action;
+    assert.deepEqual(await request(method, path, undefined, false, { Origin: base }), { status: 200, body });
+    const denied = await request(method, path, undefined, true, { Origin: "http://example.test" });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.error, "ACTION_FORBIDDEN");
+  }
+  assert.deepEqual(calls, WINDOW_ROUTES.map(([method, action]) => [method, "/desktop/window/" + action, undefined]));
 });
 
 test("desktop routes require same origin or bearer and use native folder picking first", async (t) => {

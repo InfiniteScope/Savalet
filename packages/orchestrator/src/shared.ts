@@ -115,6 +115,8 @@ export function buildHarnessInstructionRules(config?: HarnessRuntimeConfig): str
 
   if (config.reasoning_effort === "low") {
     lines.push("推理节奏（轻度）：快速直达结论，避免过度展开多分支推演。");
+  } else if (config.reasoning_effort === "medium") {
+    lines.push("推理节奏（适中）：核对关键证据和假设，再简明给出结论。");
   } else if (config.reasoning_effort === "high") {
     lines.push("推理节奏（深度）：充分交叉核对多份证据、检查反例与边界情况后再组织最终结论。");
   }
@@ -637,12 +639,14 @@ export async function generateWithTrace(
           stable_prefix: [...envelope.stable_prefix, ...harnessRules],
         }
       : envelope;
-  const effectiveOptions: GatewayRequestOptions =
-    options.temperature === undefined &&
-    typeof deps.harnessConfig?.temperature === "number" &&
-    Number.isFinite(deps.harnessConfig.temperature)
-      ? { ...options, temperature: deps.harnessConfig.temperature }
-      : options;
+  const effectiveOptions = { ...options };
+  const { temperature, reasoning_effort } = deps.harnessConfig ?? {};
+  if (effectiveOptions.temperature === undefined && typeof temperature === "number" && Number.isFinite(temperature)) {
+    effectiveOptions.temperature = temperature;
+  }
+  if (effectiveOptions.reasoning_effort === undefined && reasoning_effort !== undefined) {
+    effectiveOptions.reasoning_effort = reasoning_effort;
+  }
 
   const onTrace = deps.onTrace;
   const startedAt = nowMs(deps);

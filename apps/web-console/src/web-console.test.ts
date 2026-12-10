@@ -634,7 +634,8 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
   assert.match(composer, /严格只读/);
 
   const settings = clientSource("components/SettingsModal.tsx");
-  assert.match(settings, /跟随系统/);
+  const i18n = clientSource("lib/i18n.ts");
+  assert.match(`${settings}\n${i18n}`, /跟随系统/);
   assert.match(settings, /LogsPanel/);
   assert.match(settings, /ModelConfigPanel/);
   assert.match(settings, /模型配置/);
@@ -656,9 +657,9 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
 
   // Knowledge Atlas 入口必须置于「调用监测」与「用户画像」之间，并接入双视角 API
   assert.match(app, /AtlasView/);
-  const idxTelemetry = app.indexOf("<span>调用监测</span>");
-  const idxAtlas = app.indexOf("<span>图谱</span>");
-  const idxProfile = app.indexOf("<span>用户画像</span>");
+  const idxTelemetry = app.indexOf('t(language, "nav.telemetry")');
+  const idxAtlas = app.indexOf('t(language, "nav.atlas")');
+  const idxProfile = app.indexOf('t(language, "nav.profile")');
   assert.ok(
     idxTelemetry > 0 && idxAtlas > idxTelemetry && idxProfile > idxAtlas,
     "左侧栏「图谱」按钮必须位于「调用监测」与「用户画像」之间",
@@ -898,8 +899,9 @@ test("redesigned User Profile workbench exposes 7 categories, terminology builde
   assert.match(app, /handleUpdateProfileEntry/);
   assert.match(app, /handleRestoreProfileEntry/);
   assert.match(app, /捕捉到偏好建议/);
-  assert.ok(
-    app.includes('<span className="v2-nav-pill">{draftProfileCount} 待审</span>'),
+  assert.match(
+    app,
+    /<span className="v2-nav-pill">\s*\{t\(language,\s*"nav\.pendingCount",\s*\{\s*n:\s*draftProfileCount\s*\}\)\}\s*<\/span>/,
     "侧栏待审画像角标应保持温和非打扰样式",
   );
 
@@ -914,8 +916,8 @@ test("redesigned User Profile workbench exposes 7 categories, terminology builde
 test("hand-drawn citation guide overlay wires topbar button left of theme toggle and builds natural curves", () => {
   const app = clientSource("App.tsx");
   const idxGuide = app.indexOf("GuideArrowIcon");
-  const idxGuideBtn = app.indexOf("切换证据引用辅助线");
-  const idxThemeBtn = app.lastIndexOf("切换深浅外观");
+  const idxGuideBtn = app.indexOf("v2-guide-toggle");
+  const idxThemeBtn = app.lastIndexOf("toggleQuickTheme");
   assert.ok(idxGuide > 0, "App.tsx 应引入 GuideArrowIcon");
   assert.ok(
     idxGuideBtn > 0 && idxThemeBtn > idxGuideBtn,
@@ -1033,8 +1035,9 @@ test("RAG settings, Rerank subtab, Recall Test workbench, and partition override
   }
 
   const settings = clientSource("components/SettingsModal.tsx");
-  assert.match(settings, /模型配置与 RAG/);
-  assert.match(settings, /模型与 RAG/);
+  const i18n = clientSource("lib/i18n.ts");
+  assert.match(settings, /settings\.models\.heading/);
+  assert.match(i18n, /模型与 RAG/);
   assert.match(settings, /ModelConfigPanel/);
 
   const modelConfig = clientSource("components/ModelConfigPanel.tsx");
@@ -1244,10 +1247,12 @@ test("fixed-size categorized settings workbench wires icons, search, Harness per
   );
 
   const settings = clientSource("components/SettingsModal.tsx");
+  const i18n = clientSource("lib/i18n.ts");
   assert.ok(
     !settings.includes("v2-modal-card wide"),
     "设置窗口必须保持固定宽高，禁止按栏目切换 .wide 缩放尺寸",
   );
+  const settingsText = `${settings}\n${i18n}`;
   for (const label of [
     "个人与交互",
     "智能体与编排",
@@ -1256,7 +1261,7 @@ test("fixed-size categorized settings workbench wires icons, search, Harness per
     "搜索设置",
     "常规",
     "外观",
-    "键盘快捷键",
+    "快捷键",
     "模型与 RAG",
     "指令与性格",
     "编排与预算",
@@ -1266,7 +1271,7 @@ test("fixed-size categorized settings workbench wires icons, search, Harness per
     "诊断日志",
     "关于",
   ]) {
-    assert.ok(settings.includes(label), `SettingsModal.tsx 缺少设置分类或栏目：${label}`);
+    assert.ok(settingsText.includes(label), `SettingsModal/i18n 缺少设置分类或栏目：${label}`);
   }
   for (const iconName of [
     "SlidersIcon",
@@ -1508,4 +1513,27 @@ test("desktop-only TerminalDock and verifier approval dialog stay strict-CSP com
   const app = clientSource("App.tsx");
   assert.match(app, /health\?\.desktop_host === true/);
   assert.match(app, /<TerminalDock\b/);
+});
+
+test("frameless desktop window controls, real zh/en i18n, and placeholder settings fixes are wired", async () => {
+  const { I18N_MESSAGES, t } = await import("./client/lib/i18n.ts");
+  const zhKeys = Object.keys(I18N_MESSAGES.zh).sort();
+  const enKeys = Object.keys(I18N_MESSAGES.en).sort();
+  assert.deepEqual(enKeys, zhKeys, "中英文词典键名必须完全对齐");
+  assert.equal(t("zh", "nav.newChat"), "新建对话");
+  assert.equal(t("en", "nav.newChat"), "New Conversation");
+  assert.equal(t("en", "nav.pendingCount", { n: 3 }), "3 pending");
+
+  const app = clientSource("App.tsx");
+  assert.match(app, /v2-win-controls/);
+  assert.match(app, /minimizeDesktopWindow/);
+  assert.match(app, /toggleMaximizeDesktopWindow/);
+  assert.match(app, /closeDesktopWindow/);
+  assert.match(app, /requestDesktopAttention/);
+
+  const atlas = clientSource("components/AtlasView.tsx");
+  assert.match(atlas, /document\.documentElement\.dataset\.motion/);
+
+  const panels = clientSource("components/HarnessSettingsPanels.tsx");
+  assert.match(panels, /resetHarnessSettings\("orchestration"\)/);
 });

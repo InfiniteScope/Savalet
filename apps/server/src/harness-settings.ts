@@ -1,5 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { ReasoningEffort } from "@savalet/contracts";
+
+export type { ReasoningEffort } from "@savalet/contracts";
 
 /**
  * Savalet Agent Harness 个性化运行设置存储（对标 Claude Code / Codex / Kimi Code）。
@@ -12,7 +15,6 @@ import { dirname } from "node:path";
 export type ResponseTone = "partner" | "concise" | "deep" | "academic";
 export type OutputLanguagePref = "auto" | "zh" | "en";
 export type CitationDensity = "standard" | "strict" | "minimal";
-export type ReasoningEffort = "auto" | "low" | "medium" | "high";
 export type DefaultPermissionMode = "controlled_write" | "read_only";
 
 export interface HarnessInstructionsSettings {
@@ -67,10 +69,12 @@ export interface HarnessSettingsPatch {
   safety?: Partial<HarnessSafetySettings>;
 }
 
+export type HarnessSettingsSection = "instructions" | "orchestration" | "safety" | "all";
+
 export interface HarnessSettingsStore {
   getSnapshot(): HarnessSettingsSnapshot;
   update(patch: HarnessSettingsPatch): HarnessSettingsSnapshot;
-  reset(): HarnessSettingsSnapshot;
+  reset(section?: HarnessSettingsSection): HarnessSettingsSnapshot;
 }
 
 export interface HarnessSettingsStoreOptions {
@@ -299,8 +303,11 @@ export function createHarnessSettingsStore(
       return cloneState();
     },
 
-    reset(): HarnessSettingsSnapshot {
-      state = makeDefaults();
+    reset(section: HarnessSettingsSection = "all"): HarnessSettingsSnapshot {
+      const defaults = makeDefaults();
+      state = section === "all"
+        ? defaults
+        : { ...state, updated_at: defaults.updated_at, [section]: defaults[section] };
       persistState();
       return cloneState();
     },

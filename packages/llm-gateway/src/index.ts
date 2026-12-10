@@ -1,4 +1,4 @@
-import type { AnswerUsage, ExecutionBudget, ModelTier } from "@savalet/contracts";
+import type { AnswerUsage, ExecutionBudget, ModelTier, ReasoningEffort } from "@savalet/contracts";
 
 /** 多轮历史消息（置于稳定系统前缀之后、本轮动态证据与提问之前，最大化命中前缀缓存）。 */
 export interface PromptHistoryMessage {
@@ -89,6 +89,7 @@ export interface GatewayRequestOptions {
   tools?: GatewayToolSpec[];
   tool_choice?: "auto" | "none";
   temperature?: number;
+  reasoning_effort?: ReasoningEffort;
   signal?: AbortSignal;
   /** 传入后启用真实 SSE 流式输出，逐块回调思考过程与正文。 */
   onDelta?: (chunk: GatewayStreamDelta) => void;
@@ -477,6 +478,7 @@ export interface OpenAiCompatibleConfig {
   apiKey?: string;
   fastModel: string;
   mainModel: string;
+  model_capabilities?: Readonly<Record<string, { reasoning?: boolean }>>;
   timeout_ms?: number;
   temperature?: number;
   organization?: string;
@@ -825,6 +827,10 @@ export class OpenAiCompatibleGateway implements LlmGateway {
     };
     if (streaming) {
       requestBody.stream_options = { include_usage: true };
+    }
+    const effort = options.reasoning_effort;
+    if (effort && effort !== "auto" && this.config.model_capabilities?.[model]?.reasoning === true) {
+      requestBody.reasoning_effort = effort;
     }
     const temperature = options.temperature ?? this.config.temperature;
     if (typeof temperature === "number" && Number.isFinite(temperature)) {

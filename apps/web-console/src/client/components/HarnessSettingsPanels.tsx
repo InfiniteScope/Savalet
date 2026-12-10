@@ -464,8 +464,8 @@ export function OrchestrationSettingsPanel({
 
   const presets =
     compactPresets.length > 0 ? compactPresets : [32000, 48000, 64000, 96000, 128000];
-  const fastModel = health?.llm?.fast_model ?? "deepseek-flash";
-  const mainModel = health?.llm?.main_model ?? "deepseek-v4-pro";
+  const fastModel = health?.llm?.fast_model?.trim() || "—";
+  const mainModel = health?.llm?.main_model?.trim() || "—";
 
   async function handleSave() {
     setSaving(true);
@@ -483,9 +483,9 @@ export function OrchestrationSettingsPanel({
   async function handleResetAll() {
     setSaving(true);
     try {
-      const res = await resetHarnessSettings();
+      const res = await resetHarnessSettings("orchestration");
       onUpdated(res.settings);
-      onNotify?.("已恢复全部 Harness 编排参数为默认值");
+      onNotify?.("已恢复编排与预算参数为默认值");
     } catch (err) {
       onNotify?.(err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认失败");
     } finally {
@@ -660,9 +660,9 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">单步模型超时上限</span>
+            <span className="v2-setting-label">单轮任务超时上限</span>
             <span className="v2-setting-desc">
-              深度推理模型或本地大上下文生成耗时较长时可适当调高
+              Agent 多步循环的总超时上限（秒）
             </span>
           </div>
           <div className="v2-seg-pills">

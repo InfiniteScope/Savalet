@@ -103,6 +103,7 @@ struct PtySession {
 struct PtyPool {
     sessions: HashMap<String, PtySession>,
     pending_spawns: usize,
+    closed: bool,
 }
 
 #[derive(Clone)]
@@ -136,6 +137,7 @@ impl PtyManager {
             pool: Arc::new(Mutex::new(PtyPool {
                 sessions: HashMap::new(),
                 pending_spawns: 0,
+                closed: false,
             })),
         }
     }
@@ -159,6 +161,9 @@ impl PtyManager {
         let cwd_path = validate_pty_cwd(&req.cwd)?;
         {
             let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err("PTY_MANAGER_CLOSED".to_string());
+            }
             if guard.sessions.len() + guard.pending_spawns >= MAX_SESSIONS {
                 return Err(format!("最多同时打开 {MAX_SESSIONS} 个终端会话，请先关闭闲置标签。"));
             }
@@ -200,12 +205,6 @@ impl PtyManager {
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_TOKEN");
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_URL");
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|err| format!("启动终端命令 `{program}` 失败: {err}"))?;
-        drop(pair.slave);
-
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -219,7 +218,17 @@ impl PtyManager {
         let output = Arc::new(Mutex::new(OutputBuffer::new()));
         let output_reader = Arc::clone(&output);
         let writer_responder = Arc::clone(&writer);
-        std::thread::Builder::new()
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err("PTY_MANAGER_CLOSED".to_string());
+        }
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| format!("启动终端命令 `{program}` 失败: {err}"))?;
+        drop(pair.slave);
+
+        let reader_thread = std::thread::Builder::new()
             .name("savalet-pty-reader".to_string())
             .spawn(move || {
                 let mut raw = [0u8; 4096];
@@ -275,8 +284,11 @@ impl PtyManager {
                         }
                     }
                 }
-            })
-            .map_err(|err| format!("启动终端输出读取线程失败: {err}"))?;
+            });
+        if let Err(err) = reader_thread {
+            let _ = child.kill();
+            return Err(format!("启动终端输出读取线程失败: {err}"));
+        }
 
         let session_id = format!("pty_{}", Uuid::new_v4().simple());
         let title = req
@@ -298,7 +310,6 @@ impl PtyManager {
             created_at: Utc::now().to_rfc3339(),
         };
 
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending_spawns = guard.pending_spawns.saturating_sub(1);
         slot_guard.committed = true;
         guard.sessions.insert(
@@ -388,9 +399,17 @@ impl PtyManager {
         Ok(false)
     }
 
-    pub fn kill_all(&self) {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, mut session) in guard.sessions.drain() {
+    pub fn shutdown(&self) {
+        let sessions = {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            std::mem::take(&mut guard.sessions)
+        };
+        for (_, mut session) in sessions {
+            #[cfg(windows)]
+            if let Some(pid) = session.child.process_id() {
+                crate::sidecar::kill_windows_process_tree(pid);
+            }
             let _ = session.child.kill();
         }
     }
