@@ -283,6 +283,37 @@ pub struct WorkspaceScanResult {
     pub dirty_dirs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceListDirParams {
+    pub visible_scopes: Vec<String>,
+    pub workspace_id: String,
+    pub rel_dir: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceListDirResult {
+    pub workspace_id: String,
+    pub rel_dir: String,
+    pub entries: Vec<WorkspaceDirEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceDirEntry {
+    pub rel_path: String,
+    pub name: String,
+    pub kind: WorkspaceDirEntryKind,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceDirEntryKind {
+    File,
+    Dir,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceRegisterParams {
     pub workspace_id: String,

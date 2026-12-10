@@ -22,7 +22,7 @@ pub use path::{
 pub use policy::{
     SecurityPolicy, DEFAULT_FORBIDDEN_PATTERNS, DEFAULT_IGNORED_DIRS, MANDATORY_IGNORED_DIRS,
 };
-pub use scan::WorkspaceFile;
+pub use scan::{WorkspaceFile, WorkspaceWalk};
 
 use thiserror::Error;
 

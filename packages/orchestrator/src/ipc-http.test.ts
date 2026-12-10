@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import {
   IpcClientError,
   createHttpSavaletdClient,
@@ -13,7 +13,7 @@ interface TestServer {
 }
 
 async function startServer(
-  handler: (body: Record<string, unknown>, response: ServerResponse) => void,
+  handler: (body: Record<string, unknown>, response: ServerResponse, request: IncomingMessage) => void,
 ): Promise<TestServer> {
   const server = createServer((request, response) => {
     let raw = "";
@@ -30,7 +30,7 @@ async function startServer(
       } catch {
         body = {};
       }
-      handler(body, response);
+      handler(body, response, request);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -44,6 +44,29 @@ async function startServer(
     },
   };
 }
+
+test("HTTP IPC sends bearer authentication and workspace.list_dir to /ipc/v1", async () => {
+  const params = { visible_scopes: ["ws:notes"], workspace_id: "ws_notes", rel_dir: "docs", limit: 2 };
+  const result = {
+    workspace_id: "ws_notes", rel_dir: "docs", truncated: true,
+    entries: [
+      { rel_path: "docs/guide.md", name: "guide.md", kind: "file", size_bytes: 34 },
+      { rel_path: "docs/research", name: "research", kind: "dir", size_bytes: 0 },
+    ],
+  };
+  const seen: Array<{ method: unknown; params: unknown; url?: string; authorization?: string }> = [];
+  const server = await startServer((body, response, request) => {
+    seen.push({ method: body.method, params: body.params, url: request.url, authorization: request.headers.authorization });
+    response.end(JSON.stringify({ protocol_version: "v1", request_id: body.request_id, ok: true, result }));
+  });
+  try {
+    const client = createHttpSavaletdClient(server.url, { auth_token: "test-ipc-token" });
+    assert.deepEqual(await client.listDir!(params), result);
+    assert.deepEqual(seen, [{ method: "workspace.list_dir", params, url: "/ipc/v1", authorization: "Bearer test-ipc-token" }]);
+  } finally {
+    await server.close();
+  }
+});
 
 test("HTTP IPC client sends v1 envelope and reads result", async () => {
   const seen: Array<Record<string, unknown>> = [];

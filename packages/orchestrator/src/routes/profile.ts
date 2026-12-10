@@ -249,7 +249,7 @@ export async function handleCorpusProfile(
     (observation) => `- ${redactText(observation.claim)}`,
   );
   const ownerProfile = await loadOwnerProfileContext(ctx, deps, warnings);
-  const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
+  const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
@@ -260,6 +260,7 @@ export async function handleCorpusProfile(
     ],
     ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
+      ...attachmentsSuffix,
       ...ownerProfile.domain_suffix,
       `目录画像版本：${redactText(profile.profile_version)}`,
       `画像摘要：${redactText(summary)}`,

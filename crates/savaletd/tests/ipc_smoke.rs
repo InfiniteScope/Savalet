@@ -62,11 +62,22 @@ fn yaml_path(path: &Path) -> String {
 }
 
 fn start_daemon(config_path: &Path) -> (ChildGuard, String) {
+    spawn_daemon(config_path, false, None)
+}
+
+fn spawn_daemon(config_path: &Path, watch: bool, token: Option<&str>) -> (ChildGuard, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_savaletd"));
+    command.arg("--config").arg(config_path);
+    if !watch {
+        command.arg("--no-watch");
+    }
+    if let Some(token) = token {
+        command.env("SAVALET_IPC_TOKEN", token);
+    } else {
+        command.env_remove("SAVALET_IPC_TOKEN");
+    }
     let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_savaletd"))
-            .arg("--config")
-            .arg(config_path)
-            .arg("--no-watch")
+        command
             .env_remove("SAVALET_EMBED_BRIDGE_ENDPOINT")
             .stdout(Stdio::piped())
             .spawn()
@@ -96,6 +107,12 @@ fn http_post(endpoint: &str, body: &str) -> Value {
 }
 
 fn http_post_path(endpoint: &str, path: &str, body: &str) -> Value {
+    let (status, response) = http_post_with_token(endpoint, path, body, None);
+    assert_eq!(status, 200, "{response}");
+    response
+}
+
+fn http_post_with_token(endpoint: &str, path: &str, body: &str, token: Option<&str>) -> (u16, Value) {
     let mut stream = TcpStream::connect(endpoint).expect("连接 savaletd 失败");
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
@@ -104,8 +121,9 @@ fn http_post_path(endpoint: &str, path: &str, body: &str) -> Value {
         .set_write_timeout(Some(Duration::from_secs(20)))
         .unwrap();
 
+    let auth = token.map_or_else(String::new, |token| format!("Authorization: Bearer {token}\r\n"));
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).unwrap();
@@ -118,11 +136,8 @@ fn http_post_path(endpoint: &str, path: &str, body: &str) -> Value {
     let (headers, body) = text
         .split_once("\r\n\r\n")
         .expect("HTTP 响应缺少头部分隔符");
-    assert!(
-        headers.starts_with("HTTP/1.1 200"),
-        "非 200 响应: {headers}"
-    );
-    serde_json::from_str(body).expect("响应不是合法 JSON")
+    let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).expect("响应不是合法 JSON"))
 }
 
 fn call(endpoint: &str, method: &str, params: Value) -> Value {
@@ -150,6 +165,96 @@ fn ok_result(response: &Value) -> &Value {
         response["error"]
     );
     &response["result"]
+}
+
+#[test]
+fn protected_ipc_lists_allowed_directories_and_watches_runtime_workspaces() {
+    let temp = TempDir::new("directory-ipc");
+    let root = temp.path.join("workspace");
+    write(&root.join("notes/a.md"), "abc");
+    write(&root.join("notes/b.md"), "second");
+    write(&root.join(".git/config"), "ignored");
+    write(&root.join("node_modules/package/index.js"), "ignored");
+    write(&root.join(".env.local/nested/hidden.md"), "hidden");
+    write(&root.join("secrets.json"), "{}");
+    write(&temp.path.join("outside/hidden.md"), "outside");
+    let outside = temp.path.join("outside");
+    let link = root.join("escape");
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_dir(outside, link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside, link).unwrap();
+
+    let config_path = temp.path.join("savalet.yaml");
+    write(&config_path, &format!(
+        "ipc:\n  endpoint: http://127.0.0.1:0\nstorage:\n  sqlite_path: {}\n\
+         workspaces: []\nwatcher:\n  enabled: true\n  debounce_ms: 50\n  reconcile_interval_secs: 0\n",
+        yaml_path(&temp.path.join("db.sqlite")),
+    ));
+
+    let token = "test-launch-capability";
+    let (_daemon, endpoint) = spawn_daemon(&config_path, true, Some(token));
+    let envelope = |method: &str, params| json!({
+        "protocol_version": "v1", "request_id": "test-request", "method": method, "params": params,
+    }).to_string();
+    let health = envelope("system.health", json!({}));
+    for path in ["/ipc/v1", "/"] {
+        for provided in [None, Some("test-launch-capabilitY")] {
+            let (status, response) = http_post_with_token(&endpoint, path, &health, provided);
+            assert_eq!(status, 401);
+            assert_eq!(response["request_id"], "test-request");
+            assert_eq!(response["error"]["code"], "UNAUTHORIZED");
+        }
+        assert_eq!(http_post_with_token(&endpoint, path, &health, Some(token)).0, 200);
+    }
+    assert_eq!(http_post_with_token(&endpoint, "/ipc/v1", "{", None).0, 401);
+
+    let call = |method, params| {
+        let (status, response) = http_post_with_token(
+            &endpoint, "/ipc/v1", &envelope(method, params), Some(token),
+        );
+        assert_eq!(status, 200, "{response}");
+        response
+    };
+    let registered = call("workspace.register", json!({
+        "workspace_id": "ws_runtime", "root_path": root, "visibility": "owner-private",
+        "default_depth": "deep-index", "allow_owner_write": false,
+    }));
+    assert_eq!(ok_result(&registered)["workspace_id"], "ws_runtime");
+
+    let list = |scope: &str, dir: Option<&str>, limit: Option<usize>| call(
+        "workspace.list_dir",
+        json!({"visible_scopes": [scope], "workspace_id": "ws_runtime", "rel_dir": dir, "limit": limit}),
+    );
+    let root_page = list("owner-private", None, None);
+    assert_eq!(ok_result(&root_page), &json!({
+        "workspace_id": "ws_runtime", "rel_dir": ".", "truncated": false,
+        "entries": [{"rel_path": "notes", "name": "notes", "kind": "dir", "size_bytes": 0}],
+    }));
+    let notes = list("owner-private", Some("./notes/"), Some(1));
+    assert_eq!(ok_result(&notes), &json!({
+        "workspace_id": "ws_runtime", "rel_dir": "notes", "truncated": true,
+        "entries": [{"rel_path": "notes/a.md", "name": "a.md", "kind": "file", "size_bytes": 3}],
+    }));
+    assert_eq!(list("blog-public", None, None)["error"]["code"], "SCOPE_FORBIDDEN");
+    for dir in ["../outside", "escape", ".git", "node_modules", ".env.local/nested", "notes/a.md"] {
+        assert_eq!(
+            list("owner-private", Some(dir), None)["error"]["code"], "PATH_FORBIDDEN", "{dir}"
+        );
+    }
+
+    write(&root.join("notes/watch.md"), "runtime watcher");
+    let catalog_params = json!({"visible_scopes": ["owner-private"], "limit": 20, "offset": 0});
+    wait_for("runtime watcher scan", || {
+        let catalog = call("catalog.list", catalog_params.clone());
+        ok_result(&catalog)["files"].as_array().unwrap().iter().any(|file| {
+            file["rel_path"] == "notes/watch.md"
+        }).then_some(())
+    });
+
+    let removed = call("workspace.remove", json!({"workspace_id": "ws_runtime"}));
+    assert_eq!(ok_result(&removed)["removed_files"], 3);
+    assert_eq!(list("owner-private", None, None)["error"]["code"], "WORKSPACE_NOT_FOUND");
 }
 
 fn wait_for<T>(description: &str, mut check: impl FnMut() -> Option<T>) -> T {

@@ -688,11 +688,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       if (persist) {
         const path = sessionFilePath(validId);
         if (existsSync(path)) {
-          try {
-            unlinkSync(path);
-          } catch {
-            // ignore
-          }
+          unlinkSync(path);
         }
       }
       return existed;
@@ -885,6 +881,10 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       }
 
       const nowIso = clock().toISOString();
+      // 异步压缩恢复前检查会话是否已被删除或替换，避免把已删除会话“复活”写回内存与磁盘。
+      if (memorySessions.get(validId) !== session) {
+        throw new SessionStoreError(404, "SESSION_NOT_FOUND", `会话在压缩期间已被删除：${validId}`);
+      }
       const tentativeCheckpoint: CompactionCheckpoint = {
         checkpoint_id: generateId("chk"),
         created_at: nowIso,

@@ -1,4 +1,4 @@
-import type { AnswerUsage, ExecutionBudget, ModelTier, ReasoningEffort } from "@savalet/contracts";
+import type { AnswerUsage, ExecutionBudget, ModelTier, ReasoningEffort, ToolCall } from "@savalet/contracts";
 
 /** 多轮历史消息（置于稳定系统前缀之后、本轮动态证据与提问之前，最大化命中前缀缓存）。 */
 export interface PromptHistoryMessage {
@@ -15,13 +15,7 @@ export interface PromptEnvelope {
   dynamic_suffix: string[];
 }
 
-export interface LlmToolCall {
-  call_id: string;
-  tool_name: string;
-  arguments: Record<string, unknown>;
-  /** 工具参数 JSON 解析失败原因（例如输出达到 max_tokens 上限被截断）。 */
-  arguments_parse_error?: string;
-}
+export type LlmToolCall = ToolCall;
 
 export interface GatewayToolSpec {
   name: string;
@@ -676,6 +670,8 @@ function parseToolCalls(
       }
     } else if (isRecord(fn.arguments)) {
       args = fn.arguments;
+    } else if (fn.arguments !== undefined && typeof fn.arguments !== "string") {
+      parseError = "工具参数 JSON 不是对象结构";
     }
 
     calls.push({
@@ -723,6 +719,29 @@ interface StreamToolCallState {
   arguments: string;
 }
 
+const MAX_STREAM_BYTES = 4 * 1024 * 1024;
+const MAX_STREAM_ARGUMENT_BYTES = 1024 * 1024;
+const MAX_STREAM_FALLBACK_BYTES = 64 * 1024;
+
+export class StreamOutputBudget {
+  #streamBytes = 0;
+  #argumentBytes = 0;
+
+  addStreamBytes(bytes: number): void {
+    this.#streamBytes += bytes;
+    if (this.#streamBytes > MAX_STREAM_BYTES) {
+      throw new LlmGatewayError("OUTPUT_BUDGET_EXCEEDED", "模型流式响应超过 4 MiB");
+    }
+  }
+
+  addArguments(fragment: string): void {
+    this.#argumentBytes += Buffer.byteLength(fragment, "utf8");
+    if (this.#argumentBytes > MAX_STREAM_ARGUMENT_BYTES) {
+      throw new LlmGatewayError("OUTPUT_BUDGET_EXCEEDED", "模型流式工具参数超过 1 MiB");
+    }
+  }
+}
+
 interface StreamAssembly {
   text: string;
   reasoning: string;
@@ -731,6 +750,7 @@ interface StreamAssembly {
   finishReason: string | null;
   sawData: boolean;
   raw: string;
+  budget: StreamOutputBudget;
 }
 
 function createStreamAssembly(): StreamAssembly {
@@ -742,6 +762,7 @@ function createStreamAssembly(): StreamAssembly {
     finishReason: null,
     sawData: false,
     raw: "",
+    budget: new StreamOutputBudget(),
   };
 }
 
@@ -765,6 +786,7 @@ function processStreamPayload(
 ): void {
   if (!isRecord(payload)) return;
   state.sawData = true;
+  state.raw = "";
 
   if (isRecord(payload.usage)) {
     state.usage = payload.usage;
@@ -812,14 +834,11 @@ function processStreamPayload(
           current.name += fn.name;
         }
       }
-      if (typeof fn.arguments === "string") {
-        current.arguments += fn.arguments;
-      } else if (isRecord(fn.arguments)) {
-        try {
-          current.arguments += JSON.stringify(fn.arguments);
-        } catch {
-          // 忽略不可序列化的参数片段。
-        }
+      const fragment = typeof fn.arguments === "string" ? fn.arguments :
+        isRecord(fn.arguments) ? JSON.stringify(fn.arguments) : "";
+      if (fragment) {
+        state.budget.addArguments(fragment);
+        current.arguments += fragment;
       }
       state.toolCalls.set(index, current);
     });
@@ -871,6 +890,13 @@ async function consumeSseResponse(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let rawBytes = 0;
+
+  const retainFallback = (decoded: string): void => {
+    if (state.sawData || rawBytes > MAX_STREAM_FALLBACK_BYTES) return;
+    rawBytes += Buffer.byteLength(decoded, "utf8");
+    state.raw = rawBytes <= MAX_STREAM_FALLBACK_BYTES ? state.raw + decoded : "";
+  };
 
   const flushBlock = (block: string): void => {
     const dataLines: string[] = [];
@@ -883,22 +909,26 @@ async function consumeSseResponse(
     if (dataLines.length === 0) return;
     const data = dataLines.join("\n").trim();
     if (data.length === 0 || data === "[DONE]") return;
+    let payload: unknown;
     try {
-      processStreamPayload(JSON.parse(data), state, onDelta);
+      payload = JSON.parse(data);
     } catch {
       // 单帧损坏不终止整个流；其余帧继续解析。
+      return;
     }
+    processStreamPayload(payload, state, onDelta);
   };
 
   try {
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
+      state.budget.addStreamBytes(chunk.value.byteLength);
       if (chunk.value && chunk.value.byteLength > 0) {
         onChunk?.();
       }
       const decoded = decoder.decode(chunk.value, { stream: true });
-      state.raw += decoded;
+      retainFallback(decoded);
       // 统一处理 \n\n 与 \r\n\r\n 两种 SSE 分帧。
       buffer = `${buffer}${decoded}`.replace(/\r\n/g, "\n");
       let boundary = buffer.indexOf("\n\n");
@@ -909,20 +939,25 @@ async function consumeSseResponse(
       }
     }
     const tail = decoder.decode();
-    state.raw += tail;
+    retainFallback(tail);
     buffer = `${buffer}${tail}`.replace(/\r\n/g, "\n");
     if (buffer.trim().length > 0) flushBlock(buffer);
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
   } finally {
     reader.releaseLock();
   }
 
   // 某些兼容端点声明 event-stream 却直接返回普通 JSON；这里兜底按 JSON 解析。
   if (!state.sawData && state.raw.trim().startsWith("{")) {
+    let payload: unknown;
     try {
-      processStreamPayload(JSON.parse(state.raw), state, onDelta);
+      payload = JSON.parse(state.raw);
     } catch {
       // 保持 sawData=false，由调用方报告 INVALID_RESPONSE。
     }
+    processStreamPayload(payload, state, onDelta);
   }
   return state;
 }

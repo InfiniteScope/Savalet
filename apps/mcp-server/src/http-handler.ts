@@ -204,7 +204,7 @@ function resolveAuthScopes(
   auth: McpHttpAuthContext,
 ): string[] {
   const permitted =
-    Array.isArray(auth.allowed_scopes) && auth.allowed_scopes.length > 0
+    auth.allowed_scopes !== undefined
       ? new Set(auth.allowed_scopes)
       : null;
   const scopes = baseScopes.filter(

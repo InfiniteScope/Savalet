@@ -414,6 +414,7 @@ export function decideRouteByRules(ctx: RequestContext): RouteDecision {
 export interface RoutePlannerDeps {
   /** 仅用于规则未命中时的 `fast` 兜底分类；传入完整网关即可。 */
   fastGateway?: LlmGateway;
+  signal?: AbortSignal;
 }
 
 export interface RoutePlan {
@@ -446,13 +447,10 @@ const CLASSIFIER_ROUTES: readonly RouteKind[] = [
 ];
 
 function parseRouteLabel(text: string): RouteKind | null {
-  const upper = typeof text === "string" ? text.toUpperCase() : "";
-  if (upper.length === 0) return null;
-  for (const route of CLASSIFIER_ROUTES) {
-    if (upper.includes(route)) return route;
-  }
-  if (upper.includes("DIRECT QUERY")) return "DIRECT_QUERY";
-  return null;
+  const upper = typeof text === "string" ? text.toUpperCase().replace(/\bDIRECT QUERY\b/g, "DIRECT_QUERY") : "";
+  const tokens = new Set(upper.match(/[\p{L}\p{N}_]+/gu));
+  const labels = CLASSIFIER_ROUTES.filter((route) => tokens.has(route));
+  return labels.length === 1 ? labels[0] ?? null : null;
 }
 
 /**
@@ -470,7 +468,7 @@ export async function planRoute(
     return { decision: decisionFor(match.route, match.reason, "rule") };
   }
 
-  if (!deps.fastGateway) {
+  if (!deps.fastGateway || deps.signal?.aborted) {
     return {
       decision: defaultLocalRag("规则未匹配且未配置 fast 兜底模型，安全回退 LOCAL_RAG"),
     };
@@ -485,6 +483,7 @@ export async function planRoute(
         dynamic_suffix: [`用户问题：${message}`, "路由标签："],
       },
       { ...ROUTE_CLASSIFIER_BUDGET },
+      deps.signal ? { signal: deps.signal } : undefined,
     );
     const route = parseRouteLabel(response.text);
     if (!route || route === "DIRECT_QUERY") {

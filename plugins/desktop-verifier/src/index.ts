@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { delimiter, extname, isAbsolute, join, relative, sep } from "node:path";
 import type { DeploymentMode, PluginManifest, PolicyReasonCode, RequestContext, SavaletdClient, ToolResult } from "@savalet/contracts";
@@ -22,6 +23,7 @@ export interface VerifierRunParams {
   test_filter?: string;
   timeout_sec?: number;
   reason?: string;
+  expected_sha256?: string;
 }
 
 interface VerifierExecution {
@@ -30,6 +32,7 @@ interface VerifierExecution {
   cwd: string;
   env: NodeJS.ProcessEnv;
   timeout_ms: number;
+  signal?: AbortSignal;
 }
 
 interface VerifierOutput {
@@ -40,7 +43,8 @@ interface VerifierOutput {
   truncated: boolean;
 }
 
-type VerifierReason = PolicyReasonCode | "INVALID_ARGUMENTS" | "VERIFICATION_FAILED" | "VERIFICATION_TIMEOUT";
+type VerifierReason = PolicyReasonCode | "INVALID_ARGUMENTS" | "VERIFICATION_FAILED" | "VERIFICATION_TIMEOUT" |
+  "TARGET_CHANGED" | "ABORTED";
 
 export interface VerifierRunResult extends VerifierOutput {
   status: "success" | "failed" | "denied";
@@ -55,6 +59,7 @@ export interface VerifierDeps {
   desktop_host: boolean;
   resolve_workspace(workspaceId: string): { root: string; scope: string; visibility: string } | undefined;
   still_enabled?: () => boolean;
+  signal?: AbortSignal;
   runner_exec?: (execution: VerifierExecution) => Promise<VerifierOutput>;
   audit?: AuditTrail;
 }
@@ -101,7 +106,7 @@ function assertDesktopOwner(ctx: RequestContext, deps: VerifierDeps): void {
   }
 }
 
-function parseArgs(args: Record<string, unknown>): VerifierRunParams & { timeout_sec: number } {
+function parseArgs(args: Record<string, unknown>): Omit<VerifierRunParams, "expected_sha256"> & { timeout_sec: number } {
   const { workspace_id, scope, runner, rel_path, test_filter, timeout_sec, reason } = args;
   if (Object.keys(args).some((key) => !Object.hasOwn(PROPERTIES, key)) ||
       typeof workspace_id !== "string" || !workspace_id || typeof scope !== "string" || !scope ||
@@ -164,7 +169,7 @@ function checkedFile(root: string, relPath: string) {
   }
 }
 
-function readPreview(root: string, relPath: string): string {
+function readScriptSnapshot(root: string, relPath: string, includePreview = false) {
   const { path, info } = checkedFile(root, relPath);
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
@@ -174,10 +179,27 @@ function readPreview(root: string, relPath: string): string {
         opened.dev !== current.dev || opened.ino !== current.ino) {
       throw new VerifierError("PATH_FORBIDDEN");
     }
-    const bytes = Buffer.alloc(PREVIEW_CHARS * 4);
-    const count = readSync(fd, bytes, 0, bytes.length, 0);
-    const preview = bytes.toString("utf8", 0, count).split(/\r\n|[\r\n]/).slice(0, 40).join("\n");
-    return redactText(preview, { preserve_line_breaks: true }).slice(0, PREVIEW_CHARS);
+    const bytes = Buffer.alloc(64 * 1024);
+    const previewBytes = Buffer.alloc(includePreview ? PREVIEW_CHARS * 4 : 0);
+    const hash = createHash("sha256");
+    for (let offset = 0; offset < opened.size;) {
+      const count = readSync(fd, bytes, 0, Math.min(bytes.length, opened.size - offset), offset);
+      if (count === 0) throw new VerifierError("TARGET_CHANGED");
+      hash.update(bytes.subarray(0, count));
+      if (offset < previewBytes.length) bytes.copy(previewBytes, offset, 0, count);
+      offset += count;
+    }
+    const latest = checkedFile(root, relPath).info;
+    if (latest.dev !== opened.dev || latest.ino !== opened.ino || latest.size !== opened.size ||
+        latest.mtimeMs !== opened.mtimeMs || latest.ctimeMs !== opened.ctimeMs) {
+      throw new VerifierError("TARGET_CHANGED");
+    }
+    const preview = previewBytes.toString("utf8", 0, Math.min(opened.size, previewBytes.length))
+      .split(/\r\n|[\r\n]/).slice(0, 40).join("\n");
+    return {
+      preview: redactText(preview, { preserve_line_breaks: true }).slice(0, PREVIEW_CHARS),
+      sha256: hash.digest("hex"),
+    };
   } finally {
     closeSync(fd);
   }
@@ -201,13 +223,13 @@ async function validateRun(
         !(args.runner === "python" ? extname(file) === ".py" : NODE_EXTENSIONS.has(extname(file)))) {
       throw new VerifierError("INVALID_ARGUMENTS");
     }
-    const checked = await ipc.checkPath({
-      visible_scopes: effectiveVisibleScopes(ctx), workspace_id: args.workspace_id, rel_path: file, op: "read",
-    });
-    if (!checked.allowed) throw new VerifierError(checked.reason_code);
-    if (checked.resolved_rel_path !== undefined && checked.resolved_rel_path.replaceAll("\\", "/") !== file) {
-      throw new VerifierError("PATH_FORBIDDEN");
-    }
+  }
+  const checked = await ipc.checkPath({
+    visible_scopes: effectiveVisibleScopes(ctx), workspace_id: args.workspace_id, rel_path: file, op: "read",
+  });
+  if (!checked.allowed) throw new VerifierError(checked.reason_code);
+  if (checked.resolved_rel_path !== undefined && checked.resolved_rel_path.replaceAll("\\", "/") !== file) {
+    throw new VerifierError("PATH_FORBIDDEN");
   }
   assertDesktopOwner(ctx, deps);
   if (workspaceFor(ctx, args, deps).root !== workspace.root) throw new VerifierError("PATH_FORBIDDEN");
@@ -290,17 +312,29 @@ function resolveSystemBinary(cmd: string, workspaceCwd: string, env: NodeJS.Proc
   throw new Error(`EXECUTABLE_NOT_FOUND:${cmd}`);
 }
 
-function killProcessTree(pid: number | undefined, env: NodeJS.ProcessEnv): void {
+async function killProcessTree(pid: number | undefined, env: NodeJS.ProcessEnv): Promise<void> {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === "win32") {
     const sysRoot = env.SystemRoot ?? env.SYSTEMROOT ?? "C:\\Windows";
     const taskkill = join(sysRoot, "System32", "taskkill.exe");
     try {
-      spawn(taskkill, ["/PID", String(pid), "/T", "/F"], {
+      const killer = spawn(taskkill, ["/PID", String(pid), "/T", "/F"], {
         env,
         shell: false,
         windowsHide: true,
         stdio: "ignore",
+      });
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          try { killer.kill(); } catch { /* Best effort. */ }
+          finish();
+        }, 2000);
+        killer.once("error", finish);
+        killer.once("close", finish);
       });
     } catch {
       // fallback to direct child.kill below
@@ -314,8 +348,12 @@ function killProcessTree(pid: number | undefined, env: NodeJS.ProcessEnv): void 
   }
 }
 
-function spawnVerification({ cmd, argv, cwd, env, timeout_ms }: VerifierExecution): Promise<VerifierOutput> {
+function spawnVerification({ cmd, argv, cwd, env, timeout_ms, signal }: VerifierExecution): Promise<VerifierOutput> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new VerifierError("ABORTED"));
+      return;
+    }
     let resolvedCmd: string;
     try {
       resolvedCmd = resolveSystemBinary(cmd, cwd, env);
@@ -334,31 +372,41 @@ function spawnVerification({ cmd, argv, cwd, env, timeout_ms }: VerifierExecutio
     const stdout = outputBuffer();
     const stderr = outputBuffer();
     let timedOut = false;
+    let stopping: Promise<void> | undefined;
     child.stdout.on("data", stdout.append);
     child.stderr.on("data", stderr.append);
+    const stop = () => {
+      stopping ??= (async () => {
+        // Give taskkill time to identify the descendants while the parent still exists.
+        await killProcessTree(child.pid, env);
+        try { child.kill("SIGKILL"); } catch { /* Best effort. */ }
+        child.stdout.destroy();
+        child.stderr.destroy();
+      })();
+    };
     const timer = setTimeout(() => {
+      if (stopping) return;
       timedOut = true;
-      killProcessTree(child.pid, env);
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-      // Descendants can inherit the write ends even after the runner exits.
-      child.stdout.destroy();
-      child.stderr.destroy();
+      stop();
     }, timeout_ms);
-    child.once("error", (error) => {
+    const cleanup = () => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+    };
+    child.once("error", (error) => {
+      cleanup();
       reject(error);
     });
-    child.once("close", (exit_code) => {
-      clearTimeout(timer);
+    child.once("close", async (exit_code) => {
+      cleanup();
+      await stopping;
       resolve({
-        exit_code, timed_out: timedOut, stdout: stdout.text(), stderr: stderr.text(),
+        exit_code: stopping ? null : exit_code, timed_out: timedOut, stdout: stdout.text(), stderr: stderr.text(),
         truncated: stdout.truncated() || stderr.truncated(),
       });
     });
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
   });
 }
 
@@ -367,7 +415,7 @@ export async function executeApprovedVerification(
   params: VerifierRunParams & { confirmed_by: string }, deps: VerifierDeps,
 ): Promise<VerifierRunResult> {
   const start = performance.now();
-  const { confirmed_by, ...input } = params;
+  const { confirmed_by, expected_sha256, ...input } = params;
   const audit = deps.audit ?? fallbackAudit;
   const target = { scope: input.scope, rel_path: input.rel_path };
   let command_preview = "";
@@ -380,20 +428,33 @@ export async function executeApprovedVerification(
     audit: audit.record(ctx, "verifier.run", target, {
       allowed: approved,
       reason_code: approved ? "ALLOWED" : reason_code === "INVALID_ARGUMENTS" ||
-          reason_code === "VERIFICATION_FAILED" || reason_code === "VERIFICATION_TIMEOUT" ? "POLICY_ERROR" : reason_code,
+          reason_code === "VERIFICATION_FAILED" || reason_code === "VERIFICATION_TIMEOUT" ||
+          reason_code === "TARGET_CHANGED" || reason_code === "ABORTED" ? "POLICY_ERROR" : reason_code,
       policy_version: POLICY_VERSION,
     }),
   });
   try {
     assertDesktopOwner(ctx, deps);
     if (!confirmed_by || confirmed_by !== ctx.viewer.user_id) throw new VerifierError("APPROVAL_REQUIRED");
+    if (expected_sha256 !== undefined &&
+        (typeof expected_sha256 !== "string" || !/^[a-fA-F0-9]{64}$/.test(expected_sha256))) {
+      throw new VerifierError("INVALID_ARGUMENTS");
+    }
+    if (deps.signal?.aborted) throw new VerifierError("ABORTED");
     const { args, cwd, file } = await validateRun(ctx, ipc, input, deps);
     const command = commandFor(args.runner, file, args.test_filter);
     command_preview = commandPreview(command);
+    if (deps.signal?.aborted) throw new VerifierError("ABORTED");
+    if (expected_sha256 !== undefined &&
+        readScriptSnapshot(cwd, file).sha256 !== expected_sha256.toLowerCase()) {
+      throw new VerifierError("TARGET_CHANGED");
+    }
     approved = true;
     const output = await (deps.runner_exec ?? spawnVerification)({
       cmd: command.cmd, argv: command.argv, cwd, env: sanitizedEnv(), timeout_ms: args.timeout_sec * 1000,
+      ...(deps.signal ? { signal: deps.signal } : {}),
     });
+    if (deps.signal?.aborted && !output.timed_out) return complete("failed", "ABORTED");
     const stdout = Buffer.from(redactText(output.stdout));
     const stderr = Buffer.from(redactText(output.stderr));
     const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -406,7 +467,7 @@ export async function executeApprovedVerification(
         truncated: output.truncated || stdout.length > MAX_OUTPUT_BYTES || stderr.length > MAX_OUTPUT_BYTES,
       });
   } catch (error) {
-    return approved ? complete("failed", "VERIFICATION_FAILED")
+    return approved ? complete("failed", deps.signal?.aborted ? "ABORTED" : "VERIFICATION_FAILED")
       : complete("denied", error instanceof VerifierError ? error.reason_code : "POLICY_ERROR");
   }
 }
@@ -431,13 +492,15 @@ export function createDesktopVerifierPlugin(deps: VerifierDeps): SavaletPlugin {
           if (!ipc) return result("denied", { reason_code: "POLICY_ERROR" });
           try {
             const { args, cwd, file } = await validateRun(ctx, ipc, input, deps);
+            const { preview, sha256 } = readScriptSnapshot(cwd, file, true);
             return result("pending_approval", {
               approval_required: true,
               approval_kind: "verifier_run",
               reason_code: "APPROVAL_REQUIRED",
               prompt: "请检查目标脚本或项目是否可信，再确认本次验证。程序将以当前系统用户权限运行。",
               command_preview: commandPreview(commandFor(args.runner, file, args.test_filter)),
-              script_preview: readPreview(cwd, file),
+              script_preview: preview,
+              expected_sha256: sha256,
               workspace_id: args.workspace_id,
               scope: args.scope,
               runner: args.runner,

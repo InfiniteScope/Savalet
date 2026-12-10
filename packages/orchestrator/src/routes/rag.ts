@@ -211,7 +211,7 @@ async function generateConversationalAnswer(
   const ownerProfile = preloadedProfile ?? (await loadOwnerProfileContext(ctx, deps, warnings));
   const capabilityNotes = await loadCapabilityNotes(ctx, deps);
   const canEscalate = canAutoEscalateToWork(ctx, deps, mode);
-  const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
+  const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
   const modeGuidance =
     mode === "small_talk"
       ? "当前为日常问候或轻松寒暄，未检索知识库。请像真人一样自然、简洁、友好地回应，不要机械提及“证据”或编造任何 [ev_xxx] 编号。"
@@ -230,6 +230,7 @@ async function generateConversationalAnswer(
     ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
       ...ownerProfile.domain_suffix,
+      ...attachmentsSuffix,
       ...capabilityNotes,
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
@@ -525,11 +526,9 @@ export async function handleLocalRag(
   const evidences = [...collected.values()].slice(0, promptEvidenceCap);
   // The slice is a follow-up read and has no retrieval score of its own.
   const calibration = assessEvidenceCalibration(baseSearchQuery, ordered.slice(0, promptEvidenceCap));
+  const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
   if (evidences.length === 0) {
-    const hasAttachedContext =
-      isOwner &&
-      typeof ctx.session_window?.summary === "string" &&
-      ctx.session_window.summary.includes("--- 临时附件 #");
+    const hasAttachedContext = isOwner && attachmentsSuffix.length > 0;
     const strictLocalFile = isStrictLocalFileQuery(ctx.message);
     // A local miss can enter Work when the caller supplies its workspace runtime.
     const canExploreWorkspace = Boolean(deps.tools) && canAutoEscalateToWork(ctx, deps);
@@ -568,7 +567,6 @@ export async function handleLocalRag(
 
   const capabilityNotes = await loadCapabilityNotes(ctx, deps);
   const canEscalate = canAutoEscalateToWork(ctx, deps);
-  const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
   const [temporalEvidences, { block: annotationBlock, hasCorrection }] = await Promise.all([
     enrichEvidenceTimestamps(ctx, deps, evidences),
     renderEvidenceAnnotations(ctx, deps, evidences),
@@ -588,6 +586,7 @@ export async function handleLocalRag(
     ...(history.length > 0 ? { history } : {}),
     dynamic_suffix: [
       ...ownerProfile.domain_suffix,
+      ...attachmentsSuffix,
       ...capabilityNotes,
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,

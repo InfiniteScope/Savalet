@@ -149,6 +149,19 @@ test("model fallback never emits DIRECT_QUERY and rejects unknown labels", async
   assert.equal(unknownPlan.decision.planner, "rule");
 });
 
+test("model fallback requires whole route labels and rejects ambiguous labels", async () => {
+  for (const text of ["NOT_WEB_SEARCH", "WEB_SEARCHER", "WEB_SEARCH or AGENT_LOOP", "WEB_SEARCH / DIRECT QUERY"]) {
+    const fastGateway = new MockLlmGateway({ replies: [{ text }] });
+    const { decision } = await planRoute(makeCtx("随便聊聊"), { fastGateway });
+    assert.equal(decision.route, "LOCAL_RAG", text);
+    assert.equal(decision.planner, "rule", text);
+  }
+  const fastGateway = new MockLlmGateway({ replies: [{ text: "Label: `web_search`" }] });
+  const { decision } = await planRoute(makeCtx("随便聊聊"), { fastGateway });
+  assert.equal(decision.route, "WEB_SEARCH");
+  assert.equal(decision.planner, "model");
+});
+
 test("model fallback failure safely falls back to LOCAL_RAG", async () => {
   const gateway = new MockLlmGateway({
     handler: () => {

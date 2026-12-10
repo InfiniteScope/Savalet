@@ -25,7 +25,7 @@ import {
   sanitizeReasoning,
   uniqueStrings,
 } from "./shared.ts";
-import type { OrchestratorDeps, RouteHandler } from "./types.ts";
+import type { OrchestratorDeps, RouteHandler, RouteOutcome } from "./types.ts";
 
 export type {
   CorpusProfileProvider,
@@ -205,7 +205,7 @@ export async function handleRequest(
     } else if (ownerHarness?.enable_model_router_fallback === false || isConversationalFollowUp(ctx)) {
       decision = ruleRoute;
     } else {
-      const plan = await planRoute(ctx, { fastGateway: deps.llm });
+      const plan = await planRoute(ctx, { fastGateway: deps.llm, signal: deps.signal });
       decision = plan.decision;
       if (plan.classifier_usage) meter.record(plan.classifier_usage);
     }
@@ -236,10 +236,13 @@ export async function handleRequest(
   }
 
   try {
-    const outcome = await dispatchRoute(ctx, traceDeps, decision, meter, start);
+    const outcome: RouteOutcome = deps.signal?.aborted
+      ? { text: "本次请求已取消。", evidence_ids: [], content_version: "none", warnings: ["ABORTED"] }
+      : await dispatchRoute(ctx, traceDeps, decision, meter, start);
 
     // 仅在主人非直出且非显式记忆对话后，基于主人原始输入提炼隐式偏好草稿（绝不传入网页/文章原文）。
     if (
+      !deps.signal?.aborted &&
       ctx.viewer.role === "owner" &&
       ownerHarness?.auto_extract_profile_drafts !== false &&
       decision.route !== "DIRECT_QUERY" &&

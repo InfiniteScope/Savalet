@@ -223,14 +223,25 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
           <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
             {isVerifier ? "取消（不执行）" : "取消（不落盘）"}
           </button>
-          <button type="button" className="primary-btn" onClick={onConfirm} disabled={busy || (isPatch && !diff)}>
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={onConfirm}
+            disabled={
+              busy ||
+              (isPatch && !diff) ||
+              /APPROVAL_EXPIRED|APPROVAL_MISMATCH|TARGET_EXISTS|TARGET_CHANGED/.test(status)
+            }
+          >
             {busy
               ? isVerifier
                 ? "正在验证…"
                 : "正在写入…"
-              : isVerifier
-                ? "确认运行验证"
-                : "确认写入"}
+              : status
+                ? "重试确认"
+                : isVerifier
+                  ? "确认运行验证"
+                  : "确认写入"}
           </button>
         </div>
       </div>

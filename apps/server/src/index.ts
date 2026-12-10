@@ -391,7 +391,7 @@ export async function startServerFromConfig(
       persist: true,
       mirror_console: true,
     });
-  const ipc = createIpcClient(loaded.config);
+  const ipc = createIpcClient(loaded.config, env);
   const server = await createSavaletServer({
     config: loaded.config,
     ipc,

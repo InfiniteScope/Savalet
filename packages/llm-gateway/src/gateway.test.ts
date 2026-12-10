@@ -11,6 +11,7 @@ import {
   assertBudget,
   createMultiProviderGateway,
   createOpenAiCompatibleGateway,
+  createSingleTargetGateway,
   createToolNameCodec,
   estimateTokens,
   testLlmConnection,
@@ -219,6 +220,87 @@ test("openai-compatible adapter parses tool calls", async () => {
       arguments: { query: "tarjan", top_k: 3 },
     },
   ]);
+});
+
+test("OpenAI JSON responses flag every non-object argument except empty and omitted arguments", async () => {
+  const args = [undefined, "", "  ", "{}", { limit: 5 }, "[]", "null", "true", "3", '"value"', "{", [], null, true, 3];
+  const gateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:1234", fastModel: "fast", mainModel: "main",
+    fetch_impl: async () => Response.json({
+      choices: [{ message: { tool_calls: args.map((value, index) => ({
+        id: String(index), function: { name: "lookup", arguments: value },
+      })) } }],
+      usage: { prompt_tokens: 10, completion_tokens: 10 },
+    }),
+  });
+  const result = await gateway.generate(ENVELOPE, budget());
+  assert.equal(result.tool_calls?.length, args.length);
+  assert.deepEqual(result.tool_calls?.slice(0, 5).map((call) => call.arguments), [{}, {}, {}, {}, { limit: 5 }]);
+  for (const [index, call] of (result.tool_calls ?? []).entries()) {
+    assert.equal(Boolean(call.arguments_parse_error), index >= 5, JSON.stringify(args[index]));
+  }
+});
+
+test("OpenAI SSE uses at most 64 KiB for plain JSON fallback while still parsing later SSE frames", async () => {
+  const payload = { choices: [{ message: { content: "ready" } }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
+  const data = JSON.stringify(payload);
+  let body = data;
+  const gateway = createOpenAiCompatibleGateway({
+    baseUrl: "http://127.0.0.1:1234", fastModel: "fast", mainModel: "main",
+    fetch_impl: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+  });
+  const generate = () => gateway.generate(ENVELOPE, budget(), { onDelta: () => {} });
+  assert.equal((await generate()).text, "ready");
+  body = JSON.stringify({ ...payload, padding: "界".repeat(22_000) });
+  await assert.rejects(generate, { code: "INVALID_RESPONSE" });
+  body = `: ${"a".repeat(66_000)}\n\ndata: ${data}\n\n`;
+  assert.equal((await generate()).text, "ready");
+});
+
+test("all SSE providers bound total UTF-8 bytes and combined tool argument bytes", async (t) => {
+  const frame = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
+  const argument = "界".repeat(180_000);
+  const oversizedStream = Array(5).fill(`: ${"界".repeat(350_000)}\n\n`);
+  for (const protocol of ["openai", "anthropic", "gemini"] as const) {
+    await t.test(protocol, async () => {
+      let chunks: string[] = oversizedStream;
+      let cancelled = false;
+      const gateway = createSingleTargetGateway({
+        protocol, baseUrl: "http://127.0.0.1:1234", model: "test", apiKey: "test-key",
+        fetch_impl: async () => {
+          const encoder = new TextEncoder();
+          let index = 0;
+          return new Response(new ReadableStream({
+            pull(controller) {
+              const chunk = chunks[index++];
+              if (chunk === undefined) controller.close();
+              else controller.enqueue(encoder.encode(chunk));
+            },
+            cancel() { cancelled = true; },
+          }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
+        },
+      });
+      const generate = () => gateway.generate(ENVELOPE, budget(), { onDelta: () => {} });
+      await assert.rejects(generate, { code: "OUTPUT_BUDGET_EXCEEDED", message: /4 MiB/ });
+      assert.equal(cancelled, true);
+
+      const json = JSON.stringify({ argument });
+      const fragments = [0, 1].flatMap((index) => {
+        if (protocol === "anthropic") return [
+          frame({ type: "content_block_start", index, content_block: { type: "tool_use", name: "lookup", input: {} } }),
+          frame({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: json } }),
+        ];
+        if (protocol === "gemini") return [frame({
+          candidates: [{ content: { parts: [{ functionCall: { name: "lookup", args: { argument } } }] } }],
+        })];
+        return [frame({ choices: [{ delta: { tool_calls: [{ index, function: { name: "lookup", arguments: json } }] } }] })];
+      });
+      chunks = fragments;
+      cancelled = false;
+      await assert.rejects(generate, { code: "OUTPUT_BUDGET_EXCEEDED", message: /1 MiB/ });
+      assert.equal(cancelled, true);
+    });
+  }
 });
 
 test("openai-compatible adapter converts upstream errors and enforces output budget", async () => {

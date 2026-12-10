@@ -1,9 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createMockSavaletdClient, IPC_PROTOCOL_VERSION } from "./index.ts";
+import { createHttpSavaletdClient, createMockSavaletdClient, IPC_PROTOCOL_VERSION } from "./index.ts";
 
 test("IPC protocol version is locked to v1", () => {
   assert.equal(IPC_PROTOCOL_VERSION, "v1");
+});
+
+test("HTTP IPC uses the configured path and leaves Authorization absent by default", async () => {
+  const client = createHttpSavaletdClient("http://127.0.0.1:8788/custom", {
+    fetch_impl: async (url, init) => {
+      assert.equal(new URL(String(url)).pathname, "/custom");
+      assert.equal(new Headers(init?.headers).has("authorization"), false);
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.method, "workspace.list_dir");
+      assert.deepEqual(body.params, { visible_scopes: ["ws:notes"], workspace_id: "ws_notes" });
+      return Response.json({
+        protocol_version: IPC_PROTOCOL_VERSION, request_id: body.request_id, ok: true,
+        result: { workspace_id: "ws_notes", rel_dir: "", entries: [], truncated: false },
+      });
+    },
+  });
+  assert.deepEqual(await client.listDir!({ visible_scopes: ["ws:notes"], workspace_id: "ws_notes" }), {
+    workspace_id: "ws_notes", rel_dir: "", entries: [], truncated: false,
+  });
 });
 
 test("mock client filters catalog and search by visible_scopes", async () => {

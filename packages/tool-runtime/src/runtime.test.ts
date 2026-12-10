@@ -243,6 +243,14 @@ test("argument validation and runtime-controlled arguments block execution", asy
   });
   assert.equal(controlled.status, "failed");
   assert.equal(controlled.content.reason_code, "INVALID_ARGUMENTS");
+  const malformed = await runtime.invoke(guestCtx(), {
+    call_id: "c3",
+    tool_name: "demo.controlled",
+    arguments: {},
+    arguments_parse_error: "Expected a JSON object",
+  });
+  assert.equal(malformed.status, "failed");
+  assert.equal(malformed.content.reason_code, "INVALID_ARGUMENTS");
   assert.equal(executed, false);
 });
 

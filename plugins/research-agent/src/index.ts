@@ -7,7 +7,7 @@ import { effectiveVisibleScopes, type PluginToolDefinition, type SavaletPlugin }
 import { prepareNotePatch, type NotePatchArgs, type NotePatchWorkspace } from "./note-patch.ts";
 
 export { executeApprovedNotePatch } from "./note-patch.ts";
-export type { NotePatchArgs, NotePatchResult, NotePatchWorkspace } from "./note-patch.ts";
+export type { NotePatchArgs, NotePatchParams, NotePatchResult, NotePatchWorkspace } from "./note-patch.ts";
 
 export const RESEARCH_AGENT_PLUGIN_ID = "research-agent";
 export const RESEARCH_PATCH_TOOL = "research.patch_note";

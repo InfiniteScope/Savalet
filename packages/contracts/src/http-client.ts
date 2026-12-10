@@ -16,6 +16,8 @@ import type {
   SavaletdClient,
   SecurityCheckPathParams,
   SecurityCheckPathResult,
+  WorkspaceListDirParams,
+  WorkspaceListDirResult,
   WorkspaceRegisterParams,
   WorkspaceRegisterResult,
   WorkspaceScanParams,
@@ -56,6 +58,7 @@ export class IpcClientError extends Error {
 }
 
 export interface HttpSavaletdClientOptions {
+  auth_token?: string;
   /** 单次常规 IPC 请求超时，默认 10 秒。 */
   timeout_ms?: number;
   /** 工作区注册/扫描专用超时，默认 120 秒，避免大目录编目阶段误超时。 */
@@ -226,7 +229,9 @@ export function createHttpSavaletdClient(
     throw new IpcClientError("IPC_HTTP_ERROR", "当前 Node.js 运行时不支持原生 fetch");
   }
 
+  if (endpoint.pathname === "/") endpoint.pathname = "/ipc/v1";
   const href = endpoint.toString().replace(/\/+$/, "");
+  const authToken = options.auth_token;
 
   async function request<T>(
     method: string,
@@ -258,6 +263,7 @@ export function createHttpSavaletdClient(
           headers: {
             "content-type": "application/json",
             accept: "application/json",
+            ...(authToken !== undefined ? { authorization: `Bearer ${authToken}` } : {}),
           },
           body: JSON.stringify({
             protocol_version: IPC_PROTOCOL_VERSION,
@@ -385,6 +391,10 @@ export function createHttpSavaletdClient(
 
     async scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult> {
       return request<WorkspaceScanResult>("workspace.scan", params, scanTimeoutMs);
+    },
+
+    async listDir(params: WorkspaceListDirParams): Promise<WorkspaceListDirResult> {
+      return request<WorkspaceListDirResult>("workspace.list_dir", params);
     },
 
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {

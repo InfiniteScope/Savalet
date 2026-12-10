@@ -8,11 +8,14 @@ use crate::DirtySubtreeEvent;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+const MAX_DIRS_PER_WORKSPACE: usize = 256;
+
 #[derive(Debug)]
 struct PendingWorkspace {
     dirty_dirs: BTreeSet<String>,
     first_seen: Instant,
     last_event: Instant,
+    whole_workspace: bool,
 }
 
 /// 去抖聚合器。时间由调用方传入，便于单测使用合成时钟。
@@ -50,14 +53,56 @@ impl DebounceAggregator {
                 dirty_dirs: BTreeSet::new(),
                 first_seen: now,
                 last_event: now,
+                whole_workspace: false,
             });
 
         for dir in dirty_dirs {
+            if entry.whole_workspace {
+                break;
+            }
             if !dir.is_empty() {
                 entry.dirty_dirs.insert(dir);
             }
+            if entry.dirty_dirs.len() > MAX_DIRS_PER_WORKSPACE {
+                entry.dirty_dirs.clear();
+                entry.dirty_dirs.insert(".".to_string());
+                entry.whole_workspace = true;
+            }
         }
         entry.last_event = now;
+    }
+
+    pub(crate) fn remove(&mut self, workspace_id: &str) {
+        self.pending.remove(workspace_id);
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.pending.values().filter_map(|pending| {
+            [
+                pending.last_event.checked_add(self.debounce),
+                pending.first_seen.checked_add(self.max_delay),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        }).min()
+    }
+
+    pub(crate) fn take_ready(&mut self, now: Instant) -> Option<DirtySubtreeEvent> {
+        let workspace_id = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                now.saturating_duration_since(pending.last_event) >= self.debounce
+                    || now.saturating_duration_since(pending.first_seen) >= self.max_delay
+            })
+            .min_by_key(|(_, pending)| pending.first_seen)
+            .map(|(id, _)| id.clone())?;
+        let pending = self.pending.remove(&workspace_id)?;
+        Some(DirtySubtreeEvent {
+            workspace_id,
+            dirty_rel_dirs: pending.dirty_dirs.into_iter().collect(),
+        })
     }
 
     /// 取出所有已经静默足够久的聚合事件。

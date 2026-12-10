@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import fs, { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -137,6 +139,7 @@ test("patch requests preview the unique change without touching disk", async (t)
   assert.equal(pending.status, "pending_approval");
   assert.deepEqual(pending.content, {
     ...noteArgs, mode: "patch", reason_code: "APPROVAL_REQUIRED",
+    expected_sha256: createHash("sha256").update(original).digest("hex"),
     diff_preview: "--- a/note.md\n+++ b/note.md\n@@ -2,1 +2,1 @@\n-旧文字\r\n+新文字\r\n",
     approval_prompt: "请核对笔记修订差异。确认后会先保留原文件备份。",
   });
@@ -189,6 +192,81 @@ test("confirmed patches recheck policy, preserve exact original bytes and serial
   assert.deepEqual(check.mock.calls.at(-1)?.arguments[0], {
     visible_scopes: owner.viewer.visible_scopes, workspace_id: "ws_notes", rel_path: "note.md", op: "write_note",
   });
+});
+
+test("confirmation rejects a note changed since preview even if the patch anchor is unchanged", async (t) => {
+  const root = tempDir(t);
+  const note = join(root, noteArgs.rel_path);
+  writeFileSync(note, original);
+  const ipc = createMockSavaletdClient();
+  const deps = {
+    deployment_mode: "local" as const,
+    resolve_workspace: () => ({ root, scope: "ws:notes", visibility: "owner-private" }),
+  };
+  const { tools } = await fixture(ipc, deps);
+  const { content } = await ask(tools, RESEARCH_PATCH_TOOL, noteArgs);
+  assert.equal(typeof content.expected_sha256, "string");
+  const args = { ...noteArgs, confirmed_by: "owner", expected_sha256: String(content.expected_sha256) };
+  writeFileSync(note, original + "\nextra line");
+  const changed = await executeApprovedNotePatch(owner, ipc, args, deps);
+  assert.equal(changed.reason_code, "TARGET_CHANGED");
+  assert.equal(changed.bytes_written, 0);
+  assert.deepEqual(readdirSync(root), ["note.md"]);
+  assert.equal(readFileSync(note, "utf8"), original + "\nextra line");
+
+  writeFileSync(note, Buffer.from([0xff, 0]));
+  assert.equal((await executeApprovedNotePatch(owner, ipc, args, deps)).reason_code, "TARGET_CHANGED");
+  writeFileSync(note, original);
+  assert.equal((await executeApprovedNotePatch(owner, ipc, args, deps)).status, "success");
+});
+
+test("patch confirmation reports redacted final lstat and atomic rename errors", async (t) => {
+  const root = realpathSync.native(tempDir(t));
+  const note = join(root, noteArgs.rel_path);
+  writeFileSync(note, original);
+  const ipc = createMockSavaletdClient();
+  const deps = {
+    deployment_mode: "local" as const,
+    resolve_workspace: () => ({ root, scope: "ws:notes", visibility: "owner-private" }),
+  };
+  const originalLstat = fs.lstatSync;
+  let noteStats = 0;
+  const lstat = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof originalLstat>) => {
+    if (args[0] === note && ++noteStats === 2) {
+      throw Object.assign(new Error(note), { syscall: "lstat", code: "EACCES", path: note });
+    }
+    return originalLstat(...args);
+  });
+  syncBuiltinESMExports();
+  const confirm = () => executeApprovedNotePatch(owner, ipc, { ...noteArgs, confirmed_by: "owner" }, deps);
+  try {
+    const deniedByOS = await confirm();
+    assert.equal(deniedByOS.status, "failed");
+    assert.deepEqual(deniedByOS.error_detail, {
+      stage: "target_lstat", syscall: "lstat", code: "EACCES", message: "Filesystem operation failed (EACCES)",
+    });
+  } finally {
+    lstat.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  const rename = t.mock.method(fs, "renameSync", (source, dest) => {
+    throw Object.assign(new Error(`${source} -> ${dest}`), { syscall: "rename", code: "EBUSY", path: source, dest });
+  });
+  syncBuiltinESMExports();
+  try {
+    const failed = await confirm();
+    assert.equal(failed.reason_code, "WRITE_FAILED");
+    assert.deepEqual(failed.error_detail, {
+      stage: "rename", syscall: "rename", code: "EBUSY", message: "Filesystem operation failed (EBUSY)",
+    });
+    assert.ok(failed.backup_path);
+    assert.deepEqual(readdirSync(root).sort(), ["note.md", failed.backup_path].sort());
+    assert.equal(readFileSync(note, "utf8"), original);
+  } finally {
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("patches reject redirected paths, symlink components and oversized notes", async (t) => {

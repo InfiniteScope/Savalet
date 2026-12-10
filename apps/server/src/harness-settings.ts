@@ -261,12 +261,12 @@ export function createHarnessSettingsStore(
     }
   }
 
-  function persistState(): void {
+  function persistSnapshot(candidate: HarnessSettingsSnapshot): void {
     if (!filePath) return;
     const dir = dirname(filePath);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     const tmp = `${filePath}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    writeFileSync(tmp, `${JSON.stringify(candidate, null, 2)}\n`, "utf8");
     renameSync(tmp, filePath);
   }
 
@@ -286,7 +286,7 @@ export function createHarnessSettingsStore(
     },
 
     update(patch: HarnessSettingsPatch): HarnessSettingsSnapshot {
-      state = {
+      const candidate: HarnessSettingsSnapshot = {
         schema_version: "savalet.harness_settings.v1",
         updated_at: clock().toISOString(),
         instructions: patch.instructions
@@ -299,16 +299,19 @@ export function createHarnessSettingsStore(
           ? normalizeHarnessSafety(patch.safety, state.safety)
           : { ...state.safety },
       };
-      persistState();
+      // 先原子落盘再发布内存态，避免写入失败时内存被脏改。
+      persistSnapshot(candidate);
+      state = candidate;
       return cloneState();
     },
 
     reset(section: HarnessSettingsSection = "all"): HarnessSettingsSnapshot {
       const defaults = makeDefaults();
-      state = section === "all"
+      const candidate: HarnessSettingsSnapshot = section === "all"
         ? defaults
         : { ...state, updated_at: defaults.updated_at, [section]: defaults[section] };
-      persistState();
+      persistSnapshot(candidate);
+      state = candidate;
       return cloneState();
     },
   };

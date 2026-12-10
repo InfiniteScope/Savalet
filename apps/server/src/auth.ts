@@ -217,35 +217,50 @@ export function isHttpsRequest(req: IncomingMessage): boolean {
   return raw.split(",")[0]?.trim().toLowerCase() === "https";
 }
 
-function sameOrigin(value: string, host: string | undefined): boolean {
+function sameOrigin(
+  value: string,
+  host: string | undefined,
+  expectedProtocol: "http:" | "https:",
+): boolean {
   if (typeof host !== "string" || host.length === 0) return false;
   try {
     const parsed = new URL(value);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.protocol !== expectedProtocol) return false;
     return parsed.host.toLowerCase() === host.trim().toLowerCase();
   } catch {
     return false;
   }
 }
 
+const MUTATING_METHODS: ReadonlySet<string> = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
 /**
- * 防 CSRF：Cookie 鉴权下的 POST 状态变更必须同源。
+ * 防 CSRF：Cookie 鉴权下的所有状态变更请求（POST/PUT/PATCH/DELETE）必须同源（含协议与主机端口一致）。
  *
- * 优先校验 `Origin`，其次 `Referer`；两者都没有时要求
- * `Content-Type: application/json`（跨站表单无法直接携带该类型）。
+ * 优先校验 `Origin`，其次 `Referer`；两者均缺失时：
+ * - `POST` 要求 `Content-Type: application/json`（跨站 HTML 表单无法直接携带该类型）；
+ * - `PUT` / `PATCH` / `DELETE` 若携带 `Sec-Fetch-Site` 则必须为 `same-origin` 或 `none`。
  */
 export function isSameOriginStateChange(req: IncomingMessage): boolean {
   const method = String(req.method ?? "GET").toUpperCase();
-  if (method !== "POST") return true;
+  if (!MUTATING_METHODS.has(method)) return true;
   const host = req.headers.host;
+  const expectedProtocol: "http:" | "https:" = isHttpsRequest(req) ? "https:" : "http:";
   const origin = req.headers.origin;
   if (typeof origin === "string" && origin.length > 0) {
-    return sameOrigin(origin, host);
+    return sameOrigin(origin, host, expectedProtocol);
   }
   const referer = req.headers.referer;
   if (typeof referer === "string" && referer.length > 0) {
-    return sameOrigin(referer, host);
+    return sameOrigin(referer, host, expectedProtocol);
   }
-  const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
-  return contentType.includes("application/json");
+  const fetchSite = String(req.headers["sec-fetch-site"] ?? "").trim().toLowerCase();
+  if (fetchSite.length > 0 && fetchSite !== "same-origin" && fetchSite !== "none") {
+    return false;
+  }
+  if (method === "POST") {
+    const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+    return contentType.includes("application/json");
+  }
+  return true;
 }

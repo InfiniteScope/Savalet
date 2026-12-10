@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, writeFileSync, type Stats,
 } from "node:fs";
-import { dirname, extname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import type {
+  FilesystemErrorDetail,
   PluginManifest,
   PolicyReasonCode,
   RequestContext,
@@ -12,6 +13,7 @@ import type {
 } from "@savalet/contracts";
 import {
   checkRelativePathSafety,
+  describeFilesystemError,
   effectiveVisibleScopes,
   SAFE_WRITABLE_TEXT_EXTENSIONS as DEFAULT_ALLOWED_EXTENSIONS,
   type PluginToolDefinition,
@@ -49,6 +51,7 @@ export const localNotesManifest: PluginManifest = {
 
 const DEFAULT_FORBIDDEN_WORKSPACES = ["ws_blog_public"];
 const DEFAULT_MAX_CONTENT_BYTES = 256 * 1024;
+const MAX_EXISTING_NOTE_BYTES = 8 * 1024 * 1024;
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 export type LocalNoteWriteMode = "create" | "append";
@@ -105,6 +108,7 @@ export interface LocalNoteWriteResult {
   rel_path: string;
   bytes_written: number;
   audit: LocalNoteAuditEntry;
+  error_detail?: FilesystemErrorDetail;
 }
 
 export interface LocalNotesPluginOptions {
@@ -124,8 +128,8 @@ interface AuditDraft {
   path_check: "allowed" | "denied" | "not_called";
 }
 
-function normalizeMode(value: unknown): LocalNoteWriteMode | null {
-  if (value === undefined || value === null || value === "") return "create";
+export function parseLocalNoteWriteMode(value: unknown): LocalNoteWriteMode | null {
+  if (value === undefined) return "create";
   if (value === "create" || value === "append") return value;
   return null;
 }
@@ -170,13 +174,15 @@ function result(
   bytes_written: number,
   draft: AuditDraft,
   deps: LocalNotesWriteDeps,
+  error_detail?: FilesystemErrorDetail,
 ): LocalNoteWriteResult {
   return {
     status,
     reason_code,
     rel_path,
     bytes_written,
-    audit: recordAudit(draft, deps),
+    audit: recordAudit({ ...draft, reason_code }, deps),
+    ...(error_detail ? { error_detail } : {}),
   };
 }
 
@@ -191,7 +197,7 @@ function isSafeExtension(relPath: string, allowed: readonly string[]): boolean {
  */
 function assertNoSymlinkComponents(root: string, target: string): boolean {
   const relativeTarget = relative(root, target);
-  if (relativeTarget.length === 0 || relativeTarget.startsWith("..") || isAbsolute(relativeTarget)) {
+  if (relativeTarget === ".." || relativeTarget.startsWith(".." + sep) || isAbsolute(relativeTarget)) {
     return false;
   }
   const segments = relativeTarget.split(/[\\/]/).filter(Boolean);
@@ -200,12 +206,7 @@ function assertNoSymlinkComponents(root: string, target: string): boolean {
     const segment = segments[index];
     if (!segment) continue;
     current = resolve(current, segment);
-    let info;
-    try {
-      info = lstatSync(current, { throwIfNoEntry: false });
-    } catch {
-      return false;
-    }
+    const info = lstatSync(current, { throwIfNoEntry: false });
     if (!info) continue;
     if (info.isSymbolicLink()) return false;
     const isLast = index === segments.length - 1;
@@ -214,12 +215,24 @@ function assertNoSymlinkComponents(root: string, target: string): boolean {
   return true;
 }
 
-function appendExistingText(root: string, target: string, existing: Stats, content: string): boolean {
+type NoteWriteStage = "workspace_realpath" | "path_components" | "parent_lstat" | "parent_mkdir" |
+  "parent_realpath" | "target_lstat" | "append_open" | "append_read" | "append_recheck" |
+  "append_close" | "create_open" | "write_or_close";
+
+function appendExistingText(
+  root: string, target: string, existing: Stats, content: string, setStage: (stage: NoteWriteStage) => void,
+): boolean {
+  if (existing.size > MAX_EXISTING_NOTE_BYTES || existing.nlink > 1) return false;
+  setStage("append_open");
   const fd = openSync(target, constants.O_RDWR | constants.O_APPEND |
     (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  let writeStarted = false;
+  let failed = false;
   try {
+    setStage("append_read");
     const info = fstatSync(fd);
-    if (!info.isFile() || info.dev !== existing.dev || info.ino !== existing.ino) return false;
+    if (!info.isFile() || info.dev !== existing.dev || info.ino !== existing.ino ||
+        info.nlink > 1 || info.size > MAX_EXISTING_NOTE_BYTES) return false;
     const buffer = Buffer.alloc(64 * 1024);
     const decoder = new TextDecoder("utf-8", { fatal: true });
     // Read the original bytes through the same descriptor used to append.
@@ -235,13 +248,27 @@ function appendExistingText(root: string, target: string, existing: Stats, conte
       }
       offset += count;
     }
-    if (!assertNoSymlinkComponents(root, target) || fstatSync(fd).size !== info.size) return false;
+    setStage("append_recheck");
+    const latest = fstatSync(fd);
+    if (!assertNoSymlinkComponents(root, dirname(target)) ||
+        latest.size !== info.size || latest.nlink > 1) return false;
     const current = lstatSync(target);
-    if (current.dev !== info.dev || current.ino !== info.ino) return false;
+    if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino ||
+        current.nlink > 1 || current.size !== info.size) return false;
+    setStage("write_or_close");
+    writeStarted = true;
     writeFileSync(fd, content, "utf8");
     return true;
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    closeSync(fd);
+    if (!failed && !writeStarted) setStage("append_close");
+    try {
+      closeSync(fd);
+    } catch (error) {
+      if (!failed) throw error;
+    }
   }
 }
 
@@ -257,7 +284,7 @@ export async function executeApprovedNoteWrite(
   params: LocalNotesWriteParams,
   deps: LocalNotesWriteDeps,
 ): Promise<LocalNoteWriteResult> {
-  const mode = normalizeMode(params?.mode);
+  const mode = parseLocalNoteWriteMode(params?.mode);
   const rawRelPath = typeof params?.rel_path === "string" ? params.rel_path : "";
   const confirmedBy = typeof params?.confirmed_by === "string" ? params.confirmed_by.trim() : "";
   const workspaceId = typeof params?.workspace_id === "string" ? params.workspace_id : "";
@@ -385,90 +412,59 @@ export async function executeApprovedNoteWrite(
   }
 
   // 6. 文件系统纵深防御：工作区根必须真实存在，目标不得借助软链接逃逸。
-  let rootReal: string;
+  const fail = (status: "denied" | "failed", reason: LocalNoteWriteReason, detail?: FilesystemErrorDetail) =>
+    result(status, reason, finalRelPath, 0, baseDraft, deps, detail);
+  let stage: NoteWriteStage = "workspace_realpath";
+  const setStage = (next: NoteWriteStage) => { stage = next; };
   try {
-    rootReal = realpathSync(resolve(deps.workspace_root));
-  } catch {
-    baseDraft.reason_code = "WORKSPACE_UNAVAILABLE";
-    return result("failed", "WORKSPACE_UNAVAILABLE", finalRelPath, 0, baseDraft, deps);
-  }
-  const target = resolve(rootReal, finalRelPath);
-  const relativeTarget = relative(rootReal, target);
-  if (
-    relativeTarget.length === 0 ||
-    relativeTarget.startsWith("..") ||
-    isAbsolute(relativeTarget)
-  ) {
-    baseDraft.reason_code = "PATH_FORBIDDEN";
-    return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
-  }
-  if (!assertNoSymlinkComponents(rootReal, target)) {
-    baseDraft.reason_code = "PATH_FORBIDDEN";
-    return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
-  }
+    const rootReal = realpathSync.native(resolve(deps.workspace_root));
+    const target = resolve(rootReal, finalRelPath);
+    const parent = dirname(target);
+    setStage("path_components");
+    if (!assertNoSymlinkComponents(rootReal, parent)) return fail("denied", "PATH_FORBIDDEN");
 
-  const parent = dirname(target);
-  try {
+    setStage("parent_lstat");
     const parentInfo = lstatSync(parent, { throwIfNoEntry: false });
-    if (parentInfo?.isSymbolicLink()) {
-      baseDraft.reason_code = "PATH_FORBIDDEN";
-      return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
-    }
+    if (parentInfo && !parentInfo.isDirectory()) return fail("denied", "PATH_FORBIDDEN");
     if (!parentInfo) {
+      setStage("parent_mkdir");
       mkdirSync(parent, { recursive: true, mode: 0o700 });
     }
-    const parentReal = realpathSync(parent);
+    setStage("parent_realpath");
+    const parentReal = realpathSync.native(parent);
     const parentRelative = relative(rootReal, parentReal);
-    if (parentRelative.startsWith("..") || isAbsolute(parentRelative)) {
-      baseDraft.reason_code = "PATH_FORBIDDEN";
-      return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
+    if (parentRelative === ".." || parentRelative.startsWith(".." + sep) || isAbsolute(parentRelative)) {
+      return fail("denied", "PATH_FORBIDDEN");
     }
-    if (!assertNoSymlinkComponents(rootReal, target)) {
-      baseDraft.reason_code = "PATH_FORBIDDEN";
-      return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
-    }
-  } catch {
-    baseDraft.reason_code = "WRITE_FAILED";
-    return result("failed", "WRITE_FAILED", finalRelPath, 0, baseDraft, deps);
-  }
+    setStage("path_components");
+    if (!assertNoSymlinkComponents(rootReal, parent)) return fail("denied", "PATH_FORBIDDEN");
 
-  const existing = lstatSync(target, { throwIfNoEntry: false });
-  if (existing?.isSymbolicLink()) {
-    baseDraft.reason_code = "PATH_FORBIDDEN";
-    return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
-  }
-  if (existing && !existing.isFile()) {
-    baseDraft.reason_code = "PATH_FORBIDDEN";
-    return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
-  }
-  if (existing && mode === "create") {
-    baseDraft.reason_code = "TARGET_EXISTS";
-    return result("failed", "TARGET_EXISTS", finalRelPath, 0, baseDraft, deps);
-  }
+    setStage("target_lstat");
+    const existing = lstatSync(target, { throwIfNoEntry: false });
+    if (existing && !existing.isFile()) return fail("denied", "PATH_FORBIDDEN");
+    if (existing && mode === "create") return fail("failed", "TARGET_EXISTS");
 
-  try {
     if (existing) {
-      if (!appendExistingText(rootReal, target, existing, content)) {
-        baseDraft.reason_code = "PATH_FORBIDDEN";
-        return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
+      if (!appendExistingText(rootReal, target, existing, content, setStage)) {
+        return fail("denied", "PATH_FORBIDDEN");
       }
     } else {
-      writeFileSync(target, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      setStage("create_open");
+      const fd = openSync(target, "wx", 0o600);
+      setStage("write_or_close");
+      try {
+        writeFileSync(fd, content, "utf8");
+      } catch (error) {
+        try { closeSync(fd); } catch { /* Preserve the write error. */ }
+        throw error;
+      }
+      closeSync(fd);
     }
   } catch (error) {
-    const code =
-      error && typeof error === "object" && "code" in error
-        ? (error as { code?: unknown }).code
-        : undefined;
-    baseDraft.reason_code = code === "EEXIST" ? "TARGET_EXISTS" : "WRITE_FAILED";
-    return result(
-      "failed",
-      baseDraft.reason_code,
-      finalRelPath,
-      0,
-      baseDraft,
-      deps,
-    );
+    const detail = describeFilesystemError(stage, error);
+    const reason = detail.stage === "workspace_realpath" ? "WORKSPACE_UNAVAILABLE" :
+      detail.stage === "create_open" && detail.code === "EEXIST" ? "TARGET_EXISTS" : "WRITE_FAILED";
+    return fail("failed", reason, detail);
   }
 
   baseDraft.allowed = true;
@@ -578,7 +574,7 @@ export function createLocalNotesPlugin(
         : textArgument(args, "scope", { required: true, min: 1, max: 128 })),
       ...textArgument(args, "rel_path", { required: true, min: 1, max: 512 }),
       ...textArgument(args, "content", { required: true, min: 1, max: 65536 }),
-      ...(args.mode === undefined || args.mode === "create" || args.mode === "append"
+      ...(parseLocalNoteWriteMode(args.mode) !== null
         ? []
         : [{ field: "mode", message: "参数 mode 必须是 create 或 append" }]),
     ],

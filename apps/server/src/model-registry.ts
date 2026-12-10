@@ -844,12 +844,40 @@ export function createModelRegistryStore(
     return state.providers.find((p) => p.id === id);
   }
 
-  function resolveApiKey(explicitKey: string | undefined, providerId: string | undefined): string {
+  function urlOriginOf(url: string): string {
+    try {
+      return new URL(url).origin.toLowerCase();
+    } catch {
+      return url.trim().toLowerCase();
+    }
+  }
+
+  function resolveApiKey(
+    explicitKey: string | undefined,
+    providerId: string | undefined,
+    targetProtocol?: LlmProtocol,
+    targetBaseUrl?: string,
+  ): string {
     if (typeof explicitKey === "string" && explicitKey.trim().length > 0) {
       return explicitKey.trim();
     }
     const existing = findProvider(providerId);
-    return existing?.api_key ?? "";
+    if (!existing || !existing.api_key) return "";
+    if (targetProtocol && existing.protocol !== targetProtocol) {
+      throw new ModelRegistryError(
+        400,
+        "API_KEY_REQUIRED_ON_ORIGIN_CHANGE",
+        "修改模型协议时必须重新提供 API Key，防止旧密钥发往不兼容端点",
+      );
+    }
+    if (targetBaseUrl && urlOriginOf(existing.base_url) !== urlOriginOf(targetBaseUrl)) {
+      throw new ModelRegistryError(
+        400,
+        "API_KEY_REQUIRED_ON_ORIGIN_CHANGE",
+        "修改模型接口域名/端口时必须重新提供 API Key，防止旧密钥泄露至新地址",
+      );
+    }
+    return existing.api_key;
   }
 
   function toPublicProvider(p: StoredProvider): PublicModelProvider {
@@ -989,7 +1017,7 @@ export function createModelRegistryStore(
       if (!modelId) {
         throw new ModelRegistryError(400, "INVALID_MODEL_ID", "模型 ID 不能为空");
       }
-      const apiKey = resolveApiKey(input.api_key, input.provider_id);
+      const apiKey = resolveApiKey(input.api_key, input.provider_id, protocol, baseUrl);
       const result = await testLlmConnection({
         protocol,
         baseUrl,
@@ -1031,7 +1059,7 @@ export function createModelRegistryStore(
             p.base_url.toLowerCase() === baseUrl.toLowerCase() &&
             p.name.toLowerCase() === providerName.toLowerCase(),
         );
-      const apiKey = resolveApiKey(input.api_key, existingProvider?.id);
+      const apiKey = resolveApiKey(input.api_key, existingProvider?.id, protocol, baseUrl);
 
       // 硬性门禁：必须有与当前完全一致的 test_token，或现场实测连通成功，否则坚决不放行。
       const fp = fingerprintOf([protocol, baseUrl, apiKey, modelId]);
@@ -1058,93 +1086,114 @@ export function createModelRegistryStore(
       }
 
       const nowIso = new Date(now()).toISOString();
-      let provider: StoredProvider;
-      if (existingProvider) {
-        existingProvider.name = providerName;
-        existingProvider.protocol = protocol;
-        existingProvider.base_url = baseUrl;
-        if (apiKey.length > 0) existingProvider.api_key = apiKey;
-        existingProvider.source = "user";
-        existingProvider.updated_at = nowIso;
-        provider = existingProvider;
-      } else {
-        provider = {
-          id: `prov_${slugify(providerName)}_${randomBytes(3).toString("hex")}`,
-          name: providerName,
-          protocol,
-          base_url: baseUrl,
-          api_key: apiKey,
-          source: "user",
-          created_at: nowIso,
-          updated_at: nowIso,
-        };
-        state.providers.push(provider);
-      }
-
-      const defaults = inferCapabilities(modelId);
-      const capabilities: ModelCapabilities = {
-        reasoning: input.capabilities?.reasoning ?? existingModel?.capabilities.reasoning ?? defaults.reasoning,
-        vision: input.capabilities?.vision ?? existingModel?.capabilities.vision ?? defaults.vision,
-        tools: input.capabilities?.tools ?? existingModel?.capabilities.tools ?? defaults.tools,
-      };
-
-      let saved: StoredLlmModel;
-      if (existingModel) {
-        existingModel.provider_id = provider.id;
-        existingModel.model_id = modelId;
-        existingModel.display_name = displayName;
-        existingModel.capabilities = capabilities;
-        if (typeof input.favorite === "boolean") existingModel.favorite = input.favorite;
-        existingModel.verified = true;
-        existingModel.last_tested_at = nowIso;
-        existingModel.last_latency_ms = latencyMs;
-        existingModel.last_error = null;
-        existingModel.source = "user";
-        existingModel.updated_at = nowIso;
-        saved = existingModel;
-      } else {
-        // 若同一提供商下已有同 model_id，直接更新避免重复条目。
-        const dup = state.llm_models.find(
-          (m) => m.provider_id === provider.id && m.model_id === modelId,
-        );
-        if (dup) {
-          dup.display_name = displayName;
-          dup.capabilities = capabilities;
-          if (typeof input.favorite === "boolean") dup.favorite = input.favorite;
-          dup.verified = true;
-          dup.last_tested_at = nowIso;
-          dup.last_latency_ms = latencyMs;
-          dup.last_error = null;
-          dup.source = "user";
-          dup.updated_at = nowIso;
-          saved = dup;
+      const backupState = structuredClone(state);
+      try {
+        let provider: StoredProvider;
+        let providerEndpointChanged = false;
+        if (existingProvider) {
+          providerEndpointChanged =
+            existingProvider.protocol !== protocol ||
+            existingProvider.base_url.toLowerCase() !== baseUrl.toLowerCase();
+          existingProvider.name = providerName;
+          existingProvider.protocol = protocol;
+          existingProvider.base_url = baseUrl;
+          if (apiKey.length > 0) existingProvider.api_key = apiKey;
+          existingProvider.source = "user";
+          existingProvider.updated_at = nowIso;
+          provider = existingProvider;
         } else {
-          saved = {
-            id: `llm_${slugify(modelId)}_${randomBytes(3).toString("hex")}`,
-            provider_id: provider.id,
-            model_id: modelId,
-            display_name: displayName,
-            capabilities,
-            favorite: Boolean(input.favorite),
-            verified: true,
-            last_tested_at: nowIso,
-            last_latency_ms: latencyMs,
-            last_error: null,
+          provider = {
+            id: `prov_${slugify(providerName)}_${randomBytes(3).toString("hex")}`,
+            name: providerName,
+            protocol,
+            base_url: baseUrl,
+            api_key: apiKey,
             source: "user",
             created_at: nowIso,
             updated_at: nowIso,
           };
-          state.llm_models.push(saved);
+          state.providers.push(provider);
         }
-      }
 
-      // 若尚无 Fast/Main/Default 绑定，自动指向刚验证通过的模型。
-      if (!state.routing.fast_model_id) state.routing.fast_model_id = saved.id;
-      if (!state.routing.main_model_id) state.routing.main_model_id = saved.id;
-      if (!state.routing.default_model_id) state.routing.default_model_id = saved.id;
-      ensureValidRoutingPointers();
-      persist();
-      return toPublicModel(saved);
+        const defaults = inferCapabilities(modelId);
+        const capabilities: ModelCapabilities = {
+          reasoning: input.capabilities?.reasoning ?? existingModel?.capabilities.reasoning ?? defaults.reasoning,
+          vision: input.capabilities?.vision ?? existingModel?.capabilities.vision ?? defaults.vision,
+          tools: input.capabilities?.tools ?? existingModel?.capabilities.tools ?? defaults.tools,
+        };
+
+        let saved: StoredLlmModel;
+        if (existingModel) {
+          existingModel.provider_id = provider.id;
+          existingModel.model_id = modelId;
+          existingModel.display_name = displayName;
+          existingModel.capabilities = capabilities;
+          if (typeof input.favorite === "boolean") existingModel.favorite = input.favorite;
+          existingModel.verified = true;
+          existingModel.last_tested_at = nowIso;
+          existingModel.last_latency_ms = latencyMs;
+          existingModel.last_error = null;
+          existingModel.source = "user";
+          existingModel.updated_at = nowIso;
+          saved = existingModel;
+        } else {
+          // 若同一提供商下已有同 model_id，直接更新避免重复条目。
+          const dup = state.llm_models.find(
+            (m) => m.provider_id === provider.id && m.model_id === modelId,
+          );
+          if (dup) {
+            dup.display_name = displayName;
+            dup.capabilities = capabilities;
+            if (typeof input.favorite === "boolean") dup.favorite = input.favorite;
+            dup.verified = true;
+            dup.last_tested_at = nowIso;
+            dup.last_latency_ms = latencyMs;
+            dup.last_error = null;
+            dup.source = "user";
+            dup.updated_at = nowIso;
+            saved = dup;
+          } else {
+            saved = {
+              id: `llm_${slugify(modelId)}_${randomBytes(3).toString("hex")}`,
+              provider_id: provider.id,
+              model_id: modelId,
+              display_name: displayName,
+              capabilities,
+              favorite: Boolean(input.favorite),
+              verified: true,
+              last_tested_at: nowIso,
+              last_latency_ms: latencyMs,
+              last_error: null,
+              source: "user",
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+            state.llm_models.push(saved);
+          }
+        }
+
+        // 若共享供应商的协议或端点地址被修改，吊销同供应商下其他兄弟模型的已验证标记。
+        if (providerEndpointChanged) {
+          for (const sibling of state.llm_models) {
+            if (sibling.provider_id === provider.id && sibling.id !== saved.id) {
+              sibling.verified = false;
+              sibling.last_error = "供应商接口地址已变更，需重新测试连通性";
+              sibling.updated_at = nowIso;
+            }
+          }
+        }
+
+        // 若尚无 Fast/Main/Default 绑定，自动指向刚验证通过的模型。
+        if (!state.routing.fast_model_id) state.routing.fast_model_id = saved.id;
+        if (!state.routing.main_model_id) state.routing.main_model_id = saved.id;
+        if (!state.routing.default_model_id) state.routing.default_model_id = saved.id;
+        ensureValidRoutingPointers();
+        persist();
+        return toPublicModel(saved);
+      } catch (error) {
+        state = backupState;
+        throw error;
+      }
     },
 
     patchLlmModel(id: string, patch: PatchLlmModelInput): PublicLlmModel {
@@ -1189,7 +1238,7 @@ export function createModelRegistryStore(
     async discoverModels(input: DiscoverModelsInput): Promise<DiscoverModelsOutput> {
       const protocol = normalizeProtocol(input.protocol);
       const baseUrl = normalizeHttpUrl(input.base_url, "LLM 接口");
-      const apiKey = resolveApiKey(input.api_key, input.provider_id);
+      const apiKey = resolveApiKey(input.api_key, input.provider_id, protocol, baseUrl);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), DISCOVER_TIMEOUT_MS);
 

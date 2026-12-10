@@ -316,6 +316,7 @@ export interface ProfileListPayload {
 export interface PendingApproval {
   call_id?: string;
   tool_name?: string;
+  approval_id?: string;
   approval_kind?: string;
   prompt?: string;
   command_preview?: string;
@@ -580,6 +581,8 @@ export interface PtyOutputPage {
   session_id: string;
   chunks: PtyOutputChunk[];
   next_cursor: number;
+  first_seq?: number;
+  dropped?: boolean;
   alive: boolean;
   exit_code?: number | null;
 }

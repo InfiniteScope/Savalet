@@ -395,22 +395,44 @@ export function createEmbeddingBridgeServer(
             throw new Error(rawMsg ? `HTTP ${upstream.status}: ${rawMsg}` : `HTTP ${upstream.status}`);
           }
           const rows = Array.isArray(data.data) ? data.data : [];
-          const sorted = [...rows]
-            .map((row, fallbackIndex) => {
-              const rec = row as Record<string, unknown> | undefined;
-              const idx =
-                typeof rec?.index === "number" && Number.isFinite(rec.index)
-                  ? rec.index
-                  : fallbackIndex;
-              const emb = Array.isArray(rec?.embedding) ? (rec.embedding as number[]) : null;
-              return { idx, emb };
-            })
-            .sort((a, b) => a.idx - b.idx);
           const expectedCount = Array.isArray(inputPayload) ? inputPayload.length : 1;
-          if (sorted.length !== expectedCount || sorted.some((item) => !item.emb || item.emb.length === 0)) {
+          if (rows.length !== expectedCount) {
             throw new Error("INVALID_EMBED_RESPONSE");
           }
-          return sorted.map((item) => item.emb!);
+          const ordered = new Array<number[] | undefined>(expectedCount);
+          let expectedDim: number | null = null;
+          for (let fallbackIndex = 0; fallbackIndex < rows.length; fallbackIndex += 1) {
+            const rec = rows[fallbackIndex] as Record<string, unknown> | undefined;
+            const rawIdx = rec?.index;
+            const idx = rawIdx === undefined ? fallbackIndex : rawIdx;
+            if (
+              typeof idx !== "number" ||
+              !Number.isInteger(idx) ||
+              idx < 0 ||
+              idx >= expectedCount ||
+              ordered[idx] !== undefined
+            ) {
+              throw new Error("INVALID_EMBED_RESPONSE");
+            }
+            const emb = Array.isArray(rec?.embedding) ? (rec.embedding as unknown[]) : null;
+            if (
+              !emb ||
+              emb.length === 0 ||
+              emb.some((v) => typeof v !== "number" || !Number.isFinite(v))
+            ) {
+              throw new Error("INVALID_EMBED_RESPONSE");
+            }
+            if (expectedDim === null) {
+              expectedDim = emb.length;
+            } else if (emb.length !== expectedDim) {
+              throw new Error("INVALID_EMBED_RESPONSE");
+            }
+            ordered[idx] = emb as number[];
+          }
+          if (ordered.some((item) => item === undefined)) {
+            throw new Error("INVALID_EMBED_RESPONSE");
+          }
+          return ordered as number[][];
         } finally {
           clearTimeout(timer);
         }

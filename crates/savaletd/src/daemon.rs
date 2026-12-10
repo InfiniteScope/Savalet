@@ -14,16 +14,18 @@ use savalet_protocol::{
     HealthParams, HealthResult, IndexConfigureParams, IndexConfigureResult, IndexSearchParams,
     IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation,
     PolicyReasonCode, ScanMode, SecurityCheckPathParams, SecurityCheckPathResult,
-    WorkspaceRegisterParams, WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult,
+    WorkspaceListDirParams, WorkspaceListDirResult, WorkspaceRegisterParams, WorkspaceRegisterResult,
+    WorkspaceScanParams, WorkspaceScanResult,
     WorkspaceUnregisterParams, WorkspaceUnregisterResult, IPC_PROTOCOL_VERSION,
 };
 use savalet_security::{check_path, SecurityPolicy, WorkspaceRoot};
+use savalet_watcher::WatcherHandle;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use thiserror::Error;
 
 const SYNC_INDEX_THRESHOLD: usize = 25;
@@ -54,7 +56,7 @@ fn index_changed_files(
                     failed += 1;
                 }
                 if let Err(db_err) =
-                    catalog.set_index_state(&file.file_id, state, None, Some(&message))
+                    catalog.set_index_state(file, state, None, Some(&message))
                 {
                     if log_progress {
                         eprintln!(
@@ -121,6 +123,7 @@ pub struct Daemon {
     index: Arc<SqliteIndex>,
     policy: Arc<SecurityPolicy>,
     workspaces: RwLock<BTreeMap<String, WorkspaceEntry>>,
+    watcher: OnceLock<Arc<WatcherHandle>>,
     active_bg_scans: Arc<Mutex<HashSet<String>>>,
     deferred_startup_workspaces: Vec<String>,
 }
@@ -175,11 +178,11 @@ impl Daemon {
         let mut workspaces = BTreeMap::new();
         for settings in &config.workspaces {
             match register(&catalog, settings) {
-                Ok(()) => {
+                Ok(root) => {
                     workspaces.insert(
                         settings.root.workspace_id.clone(),
                         WorkspaceEntry {
-                            root: settings.root.clone(),
+                            root,
                             allow_owner_write: settings.allow_owner_write,
                         },
                     );
@@ -241,6 +244,7 @@ impl Daemon {
             index,
             policy,
             workspaces: RwLock::new(workspaces),
+            watcher: OnceLock::new(),
             active_bg_scans: Arc::new(Mutex::new(HashSet::new())),
             deferred_startup_workspaces,
         };
@@ -280,6 +284,10 @@ impl Daemon {
             .read()
             .map(|map| map.values().map(|entry| entry.root.clone()).collect())
             .unwrap_or_default()
+    }
+
+    pub fn attach_watcher(&self, watcher: Arc<WatcherHandle>) {
+        let _ = self.watcher.set(watcher);
     }
 
     pub fn workspace_ids(&self) -> Vec<String> {
@@ -439,11 +447,12 @@ impl Daemon {
                 let result = self.register_workspace(params)?;
                 to_value(result)
             }
-            "workspace.unregister" => {
+            "workspace.unregister" | "workspace.remove" => {
                 let params: WorkspaceUnregisterParams = parse_params(params)?;
                 let result = self.unregister_workspace(params)?;
                 to_value(result)
             }
+            "workspace.list_dir" => to_value(self.list_workspace_dir(parse_params(params)?)?),
             "catalog.list" => {
                 let params: CatalogListParams = parse_params(params)?;
                 let (files, total) = self.catalog.list_files_filtered(
@@ -514,6 +523,24 @@ impl Daemon {
         }
     }
 
+    fn list_workspace_dir(
+        &self,
+        params: WorkspaceListDirParams,
+    ) -> Result<WorkspaceListDirResult, DaemonError> {
+        let workspaces = self.workspaces.read().unwrap();
+        let entry = workspaces
+            .get(&params.workspace_id)
+            .ok_or_else(|| DaemonError::UnknownWorkspace(params.workspace_id.clone()))?;
+        self.policy
+            .list_dir(
+                &entry.root,
+                &params.visible_scopes,
+                params.rel_dir.as_deref().unwrap_or("."),
+                params.limit.unwrap_or(200).min(1000),
+            )
+            .map_err(|outcome| DaemonError::ListDirDenied(outcome.reason_code))
+    }
+
     fn register_workspace(
         &self,
         params: WorkspaceRegisterParams,
@@ -565,8 +592,14 @@ impl Daemon {
             root_path: canonical,
             visibility,
         };
-        self.catalog.register_workspace(&root, params.default_depth)?;
-        if let Ok(mut map) = self.workspaces.write() {
+        {
+            let mut map = self.workspaces.write().unwrap();
+            self.catalog.register_workspace(&root, params.default_depth)?;
+            if let Some(watcher) = self.watcher.get() {
+                if let Err(err) = watcher.register(&root) {
+                    eprintln!("savaletd: 文件监听警告 {workspace_id}: {err}");
+                }
+            }
             map.insert(
                 workspace_id.clone(),
                 WorkspaceEntry {
@@ -591,10 +624,17 @@ impl Daemon {
         if workspace_id.is_empty() {
             return Err(DaemonError::InvalidParams("workspace_id 不能为空".to_string()));
         }
-        if let Ok(mut map) = self.workspaces.write() {
+        let file_ids = {
+            let mut map = self.workspaces.write().unwrap();
+            let file_ids = self.catalog.purge_workspace(&workspace_id)?;
             map.remove(&workspace_id);
-        }
-        let file_ids = self.catalog.purge_workspace(&workspace_id)?;
+            if let Some(watcher) = self.watcher.get() {
+                if let Err(err) = watcher.unregister(&workspace_id) {
+                    eprintln!("savaletd: 停止文件监听失败 {workspace_id}: {err}");
+                }
+            }
+            file_ids
+        };
         let removed_files = u64::try_from(file_ids.len()).unwrap_or(u64::MAX);
         for file_id in file_ids {
             let _ = self.index.remove_file(&file_id);
@@ -643,8 +683,14 @@ impl Daemon {
     }
 }
 
-fn register(catalog: &SqliteCatalog, settings: &WorkspaceSettings) -> Result<(), CatalogError> {
-    catalog.register_workspace(&settings.root, settings.default_depth)
+fn register(
+    catalog: &SqliteCatalog,
+    settings: &WorkspaceSettings,
+) -> Result<WorkspaceRoot, CatalogError> {
+    let mut root = settings.root.clone();
+    root.root_path = savalet_security::canonical_workspace_root(&root)?;
+    catalog.register_workspace(&root, settings.default_depth)?;
+    Ok(root)
 }
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, DaemonError> {
@@ -675,6 +721,8 @@ pub enum DaemonError {
     UnknownMethod(String),
     #[error("参数无效: {0}")]
     InvalidParams(String),
+    #[error("无法列出工作区目录")]
+    ListDirDenied(PolicyReasonCode),
     #[error("编目错误: {0}")]
     Catalog(#[from] CatalogError),
     #[error("索引错误: {0}")]
@@ -689,6 +737,8 @@ impl DaemonError {
             DaemonError::UnknownWorkspace(_) => "WORKSPACE_NOT_FOUND",
             DaemonError::UnknownMethod(_) => "METHOD_NOT_FOUND",
             DaemonError::InvalidParams(_) => "INVALID_PARAMS",
+            DaemonError::ListDirDenied(PolicyReasonCode::ScopeForbidden) => "SCOPE_FORBIDDEN",
+            DaemonError::ListDirDenied(_) => "PATH_FORBIDDEN",
             DaemonError::Catalog(CatalogError::WorkspaceNotFound(_)) => "WORKSPACE_NOT_FOUND",
             DaemonError::Catalog(_) => "CATALOG_ERROR",
             DaemonError::Index(IndexError::DocumentUnavailable(_)) => "DOCUMENT_UNAVAILABLE",
@@ -706,6 +756,7 @@ impl DaemonError {
             DaemonError::UnknownWorkspace(_) => Some(PolicyReasonCode::PolicyError),
             DaemonError::UnknownMethod(_) => None,
             DaemonError::InvalidParams(_) => Some(PolicyReasonCode::PolicyError),
+            DaemonError::ListDirDenied(reason) => Some(*reason),
             DaemonError::Catalog(_) => Some(PolicyReasonCode::PolicyError),
             DaemonError::Index(IndexError::DocumentUnavailable(_)) => {
                 Some(PolicyReasonCode::ScopeForbidden)

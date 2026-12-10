@@ -145,16 +145,47 @@ export function createWorkspaceTools(
     },
     resolveTarget: (args) => resolveTarget(args.workspace_id, args.rel_dir),
     async execute(ctx: RequestContext, args) {
+      const scopes = effectiveVisibleScopes(ctx);
       const current = workspace(args.workspace_id);
-      if (!current || !effectiveVisibleScopes(ctx).includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
+      if (!current || !scopes.includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
       const relDir = args.rel_dir === undefined ? "" : safeRelativePath(args.rel_dir);
       if (relDir === undefined) return deny("PATH_FORBIDDEN");
       const maxEntries = args.max_entries ?? 50;
       if (typeof maxEntries !== "number" || !Number.isSafeInteger(maxEntries)) {
         return result("failed", { reason_code: "INVALID_ARGUMENTS" });
       }
+      const limit = Math.max(1, Math.min(100, maxEntries));
+      // 优先经由 Rust savaletd `workspace.list_dir` 执行统一安全边界校验与目录枚举；
+      // 仅在单测注入的精简 mock IPC 未实现 `listDir` 时回退本地受控遍历。
+      if (typeof ipc.listDir === "function") {
+        try {
+          const listing = await ipc.listDir({
+            visible_scopes: scopes,
+            workspace_id: current.id,
+            rel_dir: relDir,
+            limit,
+          });
+          if (workspace(current.id) !== current) return deny("SCOPE_FORBIDDEN");
+          return result(
+            "success",
+            {
+              workspace_id: listing.workspace_id,
+              rel_dir: listing.rel_dir,
+              entries: listing.entries,
+              truncated: listing.truncated,
+            },
+            listing.truncated,
+          );
+        } catch (error) {
+          const reason =
+            error && typeof error === "object" && "reason_code" in error && typeof (error as { reason_code?: unknown }).reason_code === "string"
+              ? (error as { reason_code: string }).reason_code
+              : "PATH_FORBIDDEN";
+          return deny(reason);
+        }
+      }
       try {
-        const listing = listDirectory(workspaceRoot(current, cwd), relDir, Math.max(1, Math.min(100, maxEntries)));
+        const listing = listDirectory(workspaceRoot(current, cwd), relDir, limit);
         return result("success", { workspace_id: current.id, rel_dir: relDir, ...listing }, listing.truncated);
       } catch {
         return deny("PATH_FORBIDDEN");

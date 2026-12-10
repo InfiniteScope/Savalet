@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import childProcess, { type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { createMockSavaletdClient, type RequestContext, type SecurityCheckPathParams } from "@savalet/contracts";
 import { AuditTrail } from "@savalet/policy-core";
@@ -51,13 +56,15 @@ function fixture(t: TestContext) {
 test("proposal is read-only, clamps timeout and returns a bounded redacted preview", async (t) => {
   const { write, checks, deps, propose } = fixture(t);
   deps.runner_exec = async () => assert.fail("A proposal must never spawn a runner");
-  write(base.rel_path, ["// sk-abcdefghijklmnopqrstuv", ...Array(39).fill("// 123"), "// hidden"].join("\n"));
+  const script = ["// sk-abcdefghijklmnopqrstuv", ...Array(39).fill("// 123"), "// hidden"].join("\n");
+  write(base.rel_path, script);
   const proposal = await propose({ timeout_sec: 40 });
   assert.equal(proposal.status, "pending_approval");
   assert.deepEqual(proposal.content, {
     approval_required: true, approval_kind: "verifier_run", reason_code: "APPROVAL_REQUIRED",
     prompt: proposal.content.prompt, command_preview: "node --no-warnings verify.mjs",
     script_preview: ["// <redacted-secret>", ...Array(39).fill("// 123")].join("\n"),
+    expected_sha256: createHash("sha256").update(script).digest("hex"),
     workspace_id: base.workspace_id, scope: base.scope, runner: "node", rel_path: base.rel_path, timeout_sec: 30,
   });
   assert.equal(typeof proposal.content.prompt, "string");
@@ -68,6 +75,42 @@ test("proposal is read-only, clamps timeout and returns a bounded redacted previ
   assert.equal(String((await propose({ timeout_sec: 0 })).content.script_preview).length, 2400);
   assert.equal((await propose({ timeout_sec: 0 })).content.timeout_sec, 1);
   assert.equal((await propose()).content.timeout_sec, 15);
+});
+
+test("Cargo's default manifest requires Rust path authorization on proposal and confirmation", async (t) => {
+  const { ipc, write, deps, execute, propose } = fixture(t);
+  write("Cargo.toml", "[workspace]\n");
+  const check = t.mock.method(ipc, "checkPath", async () => ({
+    allowed: false, reason_code: "PATH_FORBIDDEN" as const,
+  }));
+  deps.runner_exec = async () => assert.fail("An unauthorized Cargo test must not run");
+  const args = { runner: "cargo_test", rel_path: undefined } as const;
+  assert.equal((await propose(args)).content.reason_code, "PATH_FORBIDDEN");
+  assert.equal((await execute(args)).reason_code, "PATH_FORBIDDEN");
+  assert.deepEqual(check.mock.calls.map(({ arguments: [request] }) => request), [
+    { visible_scopes: owner.viewer.visible_scopes, workspace_id: base.workspace_id, rel_path: "Cargo.toml", op: "read" },
+    { visible_scopes: owner.viewer.visible_scopes, workspace_id: base.workspace_id, rel_path: "Cargo.toml", op: "read" },
+  ]);
+});
+
+test("verification compares the complete script to its preview digest before starting the runner", async (t) => {
+  const { write, deps, execute, propose } = fixture(t);
+  const script = "// " + "x".repeat(70 * 1024);
+  write(base.rel_path, script);
+  const { content } = await propose();
+  assert.equal(content.expected_sha256, createHash("sha256").update(script).digest("hex"));
+  let runs = 0;
+  deps.runner_exec = async () => {
+    runs += 1;
+    return { exit_code: 0, timed_out: false, stdout: "", stderr: "", truncated: false };
+  };
+  const expected_sha256 = String(content.expected_sha256);
+  write(base.rel_path, script + "y");
+  assert.equal((await execute({ expected_sha256 })).reason_code, "TARGET_CHANGED");
+  assert.equal(runs, 0);
+  write(base.rel_path, script);
+  assert.equal((await execute({ expected_sha256 })).status, "success");
+  assert.equal(runs, 1);
 });
 
 test("all approved runners use exact argv and sanitized output is audited", async (t) => {
@@ -223,4 +266,52 @@ test("real Node child is killed at the timeout", async (t) => {
   const pid = Number(result.stdout.trim());
   assert.ok(pid > 0, "Runner must have started before it was killed");
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("Windows timeout and abort terminate the process tree before the direct kill fallback", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  for (const aborted of [false, true]) {
+    await t.test(aborted ? "abort with failed taskkill" : "timeout", async (t) => {
+      const { deps, execute } = fixture(t);
+      const controller = new AbortController();
+      deps.signal = controller.signal;
+      const calls: string[] = [];
+      const child = Object.assign(new EventEmitter(), {
+        pid: 123,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill() {
+          calls.push("fallback");
+          queueMicrotask(() => child.emit("close", null));
+          return true;
+        },
+      });
+      const spawn = t.mock.method(childProcess, "spawn", (cmd: string, argv: string[]) => {
+        if (cmd === process.execPath) {
+          if (aborted) queueMicrotask(() => controller.abort());
+          return child as unknown as ChildProcess;
+        }
+        assert.match(cmd, /[\\/]System32[\\/]taskkill\.exe$/i);
+        assert.deepEqual(argv, ["/PID", "123", "/T", "/F"]);
+        calls.push("taskkill");
+        const killer = new EventEmitter();
+        queueMicrotask(() => {
+          calls.push("taskkill finished");
+          if (aborted) killer.emit("error", new Error("taskkill unavailable"));
+          else killer.emit("close", 0);
+        });
+        return killer as ChildProcess;
+      });
+      syncBuiltinESMExports();
+      try {
+        const result = await execute({ timeout_sec: 1 });
+        assert.equal(result.reason_code, aborted ? "ABORTED" : "VERIFICATION_TIMEOUT");
+        assert.deepEqual(calls, ["taskkill", "taskkill finished", "fallback"]);
+      } finally {
+        spawn.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  }
 });

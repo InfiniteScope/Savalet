@@ -28,5 +28,8 @@ tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

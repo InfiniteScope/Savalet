@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -66,9 +67,14 @@ import {
   normalizeProfileScopeInput,
   UserProfileError,
 } from "@savalet/profile-user";
-import { executeApprovedNoteWrite, LOCAL_NOTES_PLUGIN_ID } from "@savalet/plugin-local-notes";
 import {
-  DESKTOP_VERIFIER_PLUGIN_ID, executeApprovedVerification, type VerifierRunParams,
+  executeApprovedNoteWrite,
+  LOCAL_NOTES_PLUGIN_ID,
+  LOCAL_NOTES_TOOL_NAME,
+  parseLocalNoteWriteMode,
+} from "@savalet/plugin-local-notes";
+import {
+  DESKTOP_VERIFIER_PLUGIN_ID, VERIFIER_RUN_TOOL, executeApprovedVerification, type VerifierRunParams,
 } from "@savalet/plugin-desktop-verifier";
 import {
   executeApprovedNotePatch,
@@ -342,46 +348,63 @@ function deduplicateWorkspaces(workspaces: readonly WorkspaceConfig[]): Workspac
   return [...map.values()];
 }
 
+type PersistWorkspacesOutcome = "persisted" | "skipped" | "failed";
+
 /**
- * 只回写 `workspaces` 段，保留本地配置文件的其余内容；绝不触碰 example 文件。
- * 写盘前按 `id` 自动去重，彻底杜绝并发或重复注册造成同名工作区污染配置导致重启失败。
- * 返回是否实际落盘。
+ * 原子回写 `workspaces` 段（写临时文件 + rename 替换），保留本地配置文件其余内容；绝不触碰 example 文件。
+ * 区分「跳过 example 文件」与「真实落盘 I/O 失败」，以便权限撤销在写盘失败时可靠回滚。
  */
-function persistLocalWorkspaces(filePath: string, workspaces: readonly WorkspaceConfig[]): boolean {
-  if (basename(filePath).toLowerCase().includes("example")) return false;
+function persistLocalWorkspacesDetailed(
+  filePath: string,
+  workspaces: readonly WorkspaceConfig[],
+): PersistWorkspacesOutcome {
+  if (basename(filePath).toLowerCase().includes("example")) return "skipped";
   const unique = deduplicateWorkspaces(workspaces);
   const body = unique.map(serializeWorkspaceYaml).join("\n");
   const block = unique.length > 0 ? `workspaces:\n${body}\n` : "workspaces: []\n";
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
     mkdirSync(dirname(filePath), { recursive: true });
+    let nextContent: string;
     if (!existsSync(filePath)) {
-      writeFileSync(filePath, block, "utf8");
-      return true;
-    }
-    const original = readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
-    const lines = original.split("\n");
-    const start = lines.findIndex((line) => /^workspaces\s*:/.test(line));
-    if (start < 0) {
-      const suffix = original.endsWith("\n") || original.length === 0 ? "" : "\n";
-      writeFileSync(filePath, `${original}${suffix}\n${block}`, "utf8");
-      return true;
-    }
-    let end = lines.length;
-    for (let index = start + 1; index < lines.length; index += 1) {
-      const line = lines[index] ?? "";
-      if (line.trim().length === 0 || line.trimStart().startsWith("#")) continue;
-      if (!/^\s/.test(line)) {
-        end = index;
-        break;
+      nextContent = block;
+    } else {
+      const original = readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+      const lines = original.split("\n");
+      const start = lines.findIndex((line) => /^workspaces\s*:/.test(line));
+      if (start < 0) {
+        const suffix = original.endsWith("\n") || original.length === 0 ? "" : "\n";
+        nextContent = `${original}${suffix}\n${block}`;
+      } else {
+        let end = lines.length;
+        for (let index = start + 1; index < lines.length; index += 1) {
+          const line = lines[index] ?? "";
+          if (line.trim().length === 0 || line.trimStart().startsWith("#")) continue;
+          if (!/^\s/.test(line)) {
+            end = index;
+            break;
+          }
+        }
+        const replacement = block.replace(/\n$/, "").split("\n");
+        const next = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
+        nextContent = `${next.join("\n").replace(/\n+$/, "")}\n`;
       }
     }
-    const replacement = block.replace(/\n$/, "").split("\n");
-    const next = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
-    writeFileSync(filePath, `${next.join("\n").replace(/\n+$/, "")}\n`, "utf8");
-    return true;
+    writeFileSync(tmpPath, nextContent, "utf8");
+    renameSync(tmpPath, filePath);
+    return "persisted";
   } catch {
-    return false;
+    try {
+      if (existsSync(tmpPath)) rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    return "failed";
   }
+}
+
+function persistLocalWorkspaces(filePath: string, workspaces: readonly WorkspaceConfig[]): boolean {
+  return persistLocalWorkspacesDetailed(filePath, workspaces) === "persisted";
 }
 
 function runProcess(
@@ -1775,11 +1798,102 @@ export async function createSavaletServer(
     return update;
   }
 
-  async function autoApproveNote(ctx: RequestContext, call: ToolCall): Promise<ToolResult> {
+  interface StoredApprovalRecord {
+    approval_id: string;
+    tool_name: string;
+    owner_user_id: string;
+    session_id: string;
+    fingerprint: string;
+    expected_sha256?: string;
+    created_at: number;
+    consumed: boolean;
+    cached_response?: { status: number; body: Record<string, unknown> };
+  }
+  const APPROVAL_TTL_MS = 15 * 60_000;
+  const MAX_STORED_APPROVALS = 500;
+  const pendingApprovalRegistry = new Map<string, StoredApprovalRecord>();
+
+  function approvalFingerprint(toolName: string, args: Record<string, unknown>): string {
+    const normalized: Record<string, unknown> = {};
+    for (const key of Object.keys(args).sort()) {
+      if (key === "approval_id" || key === "diff_preview" || key === "expected_sha256") continue;
+      const val = args[key];
+      if (val !== undefined) normalized[key] = val;
+    }
+    return createHash("sha256")
+      .update(`${toolName}\u0000${JSON.stringify(normalized)}`)
+      .digest("hex");
+  }
+
+  const CONFIRMABLE_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
+    LOCAL_NOTES_TOOL_NAME,
+    RESEARCH_PATCH_TOOL,
+    VERIFIER_RUN_TOOL,
+  ]);
+
+  function registerPendingApprovals(
+    ownerUserId: string,
+    sessionId: string,
+    approvals: PendingApproval[],
+  ): PendingApproval[] {
+    const cutoff = now() - APPROVAL_TTL_MS;
+    for (const [id, rec] of pendingApprovalRegistry.entries()) {
+      if (rec.created_at < cutoff) pendingApprovalRegistry.delete(id);
+    }
+    return approvals.map((approval) => {
+      if (!CONFIRMABLE_APPROVAL_TOOLS.has(approval.tool_name)) {
+        return approval;
+      }
+      const approvalId = `apr_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+      const expectedSha =
+        typeof approval.expected_sha256 === "string" && approval.expected_sha256.length > 0
+          ? approval.expected_sha256
+          : typeof approval.arguments?.expected_sha256 === "string" &&
+              approval.arguments.expected_sha256.length > 0
+            ? approval.arguments.expected_sha256
+            : undefined;
+      pendingApprovalRegistry.set(approvalId, {
+        approval_id: approvalId,
+        tool_name: approval.tool_name,
+        owner_user_id: ownerUserId,
+        session_id: sessionId,
+        fingerprint: approvalFingerprint(approval.tool_name, approval.arguments ?? {}),
+        ...(expectedSha ? { expected_sha256: expectedSha } : {}),
+        created_at: now(),
+        consumed: false,
+      });
+      while (pendingApprovalRegistry.size > MAX_STORED_APPROVALS) {
+        const oldestKey = pendingApprovalRegistry.keys().next().value;
+        if (!oldestKey) break;
+        pendingApprovalRegistry.delete(oldestKey);
+      }
+      return {
+        ...approval,
+        approval_id: approvalId,
+      };
+    });
+  }
+
+  function extractWriteErrorDetail(value: unknown): Record<string, unknown> | undefined {
+    if (!value || typeof value !== "object" || !("error_detail" in value)) return undefined;
+    const raw = (value as { error_detail?: unknown }).error_detail;
+    return raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : undefined;
+  }
+
+  async function autoApproveNote(
+    ctx: RequestContext,
+    call: ToolCall,
+    opts?: { signal?: AbortSignal; allowedWorkspaceIds?: ReadonlySet<string> },
+  ): Promise<ToolResult> {
     const result = (status: ToolResult["status"], content: ToolResult["content"]): ToolResult => ({
       call_id: call.call_id, status, content, evidence_ids: [], truncated: false,
     });
     const denied = (reason_code: string) => result("denied", { auto_approved: false, reason_code });
+    if (opts?.signal?.aborted) {
+      return result("cancelled", { auto_approved: false, reason_code: "ABORTED" });
+    }
     const isPatch = call.tool_name === RESEARCH_PATCH_TOOL;
     const pluginId = isPatch ? RESEARCH_AGENT_PLUGIN_ID : LOCAL_NOTES_PLUGIN_ID;
     const pluginEnabled = () => runtime.plugin_host.isEnabled(pluginId);
@@ -1789,6 +1903,9 @@ export async function createSavaletServer(
 
     const args = call.arguments;
     const workspaceId = typeof args.workspace_id === "string" ? args.workspace_id : "";
+    if (opts?.allowedWorkspaceIds && !opts.allowedWorkspaceIds.has(workspaceId)) {
+      return denied("SCOPE_FORBIDDEN");
+    }
     const workspace = config.workspaces.find(({ id }) => id === workspaceId);
     const scope = noteScopeForWorkspace(config, workspaceId);
     if (!workspace || !isWorkspaceOwnerWritable(workspace) || !scope ||
@@ -1799,13 +1916,17 @@ export async function createSavaletServer(
 
     const { rel_path } = args;
     if (typeof rel_path !== "string") return denied("INVALID_ARGUMENTS");
+    if (opts?.signal?.aborted) {
+      return result("cancelled", { auto_approved: false, reason_code: "ABORTED" });
+    }
     const root = workspaceRoot(workspace, cwd);
     const confirmed_by = ctx.viewer.user_id;
     const auditWrite = (entry: { allowed: boolean; reason_code: string; rel_path: string }) => {
       activeAudit.record(ctx, "note.write", { scope, rel_path: entry.rel_path },
         decisionOf(entry.allowed, policyReason(entry.reason_code)));
     };
-    const mode = args.mode === "append" ? "append" : "create";
+    const parsedMode = parseLocalNoteWriteMode(args.mode);
+    const mode = parsedMode ?? "create";
     let writeResult;
     if (isPatch) {
       const { target_text, replacement_text, reason } = args;
@@ -1823,12 +1944,11 @@ export async function createSavaletServer(
       });
       auditWrite(writeResult.audit);
     } else {
-      if (typeof args.content !== "string" ||
-          (args.mode !== undefined && args.mode !== "create" && args.mode !== "append")) {
+      if (typeof args.content !== "string" || parsedMode === null) {
         return denied("INVALID_ARGUMENTS");
       }
       writeResult = await executeApprovedNoteWrite(ctx, options.ipc, {
-        workspace_id: workspaceId, scope, rel_path, content: args.content, mode, confirmed_by,
+        workspace_id: workspaceId, scope, rel_path, content: args.content, mode: parsedMode, confirmed_by,
         confirmed_at: clock().toISOString(),
       }, {
         workspace_root: root,
@@ -1839,7 +1959,24 @@ export async function createSavaletServer(
       });
     }
     if (writeResult.status !== "success") {
-      return result(writeResult.status, { auto_approved: false, reason_code: writeResult.reason_code });
+      const errorDetail = extractWriteErrorDetail(writeResult);
+      if (writeResult.status === "failed") {
+        emitLog("error", isPatch ? "auto_patch_failed" : "auto_write_failed",
+          `受控自动写入失败（${writeResult.reason_code}）`, {
+            request_id: ctx.request_id,
+            workspace_id: workspaceId,
+            rel_path: writeResult.rel_path || rel_path,
+            mode: isPatch ? "patch" : mode,
+            status: writeResult.status,
+            reason_code: writeResult.reason_code,
+            ...(errorDetail ? { error_detail: errorDetail } : {}),
+          });
+      }
+      return result(writeResult.status, {
+        auto_approved: false,
+        reason_code: writeResult.reason_code,
+        ...(errorDetail ? { error_detail: errorDetail } : {}),
+      });
     }
 
     const backupPath = "backup_path" in writeResult ? writeResult.backup_path : undefined;
@@ -1911,11 +2048,28 @@ export async function createSavaletServer(
       typeof req.headers.origin === "string" &&
       req.headers.origin.trim().length > 0 &&
       !isSameOriginStateChange(req);
+    const rawHost = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+    const hostHostname = rawHost
+      ? (() => {
+          try {
+            return new URL(`http://${rawHost}`).hostname.toLowerCase();
+          } catch {
+            return "";
+          }
+        })()
+      : "";
+    const hasLoopbackHost =
+      rawHost.length === 0 ||
+      hostHostname === "127.0.0.1" ||
+      hostHostname === "localhost" ||
+      hostHostname === "::1" ||
+      hostHostname === "[::1]";
     if (
       deployment.mode === "local" &&
       config.local_admin.enabled &&
       config.local_admin.allow_loopback_without_token &&
       isDirectLoopback(req) &&
+      hasLoopbackHost &&
       !hasCrossOriginHeader
     ) {
       return { authenticated: true, method: "local_auto" };
@@ -2189,14 +2343,24 @@ export async function createSavaletServer(
         ? body.value.partition_id.trim()
         : null;
     let selectedPartition: ReturnType<typeof knowledgeOrg.findPartition>;
+    let allowedAutoWriteWorkspaces: ReadonlySet<string> | undefined;
     if (owner) {
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
       const matchedPartition = requestedPartitionId
         ? knowledgeOrg.findPartition(requestedPartitionId)
         : undefined;
+      if (requestedPartitionId && (!matchedPartition || !ctx.viewer.visible_scopes.includes(matchedPartition.scope))) {
+        if (interactionMode === "work" || permissionMode === "auto_write") {
+          sendFailure(res, 404, "PARTITION_NOT_FOUND", {
+            message: "所选工作区/分区已失效或不可见，为避免越权扩大写入范围已拒绝本次执行；请重新选择工作区。",
+          });
+          return;
+        }
+      }
       if (matchedPartition && ctx.viewer.visible_scopes.includes(matchedPartition.scope)) {
         // 仅在主人已有可见范围内收窄到目标分区（可保留 global 用于用户画像读取），绝不扩大权限。
         const narrowed = [matchedPartition.scope];
+        allowedAutoWriteWorkspaces = new Set(matchedPartition.roots.map((root) => root.workspace_id));
         for (const root of matchedPartition.roots) {
           const writeScope = noteScopeForWorkspace(config, root.workspace_id);
           if (writeScope && ctx.viewer.visible_scopes.includes(writeScope) && !narrowed.includes(writeScope)) {
@@ -2216,6 +2380,7 @@ export async function createSavaletServer(
         }
       } else if (ctx.location.workspace_id) {
         selectedPartition = knowledgeOrg.findPartitionByWorkspace(ctx.location.workspace_id);
+        allowedAutoWriteWorkspaces = new Set([ctx.location.workspace_id]);
       } else {
         // 未显式指定分区或工作区（含历史会话引用了已删除分区）时，遵循分区级「排除默认全局检索」设置。
         const { partitions } = knowledgeOrg.list();
@@ -2285,7 +2450,7 @@ export async function createSavaletServer(
       }
     }
 
-    // G2: 解析本轮主人主动上传的临时附件（访客忽略；仅注入受控「不可信资料」上下文块）
+    // G2: 解析本轮主人主动上传的临时附件（访客忽略；放进独立 attachments_context 由编排器放入 user/dynamic 数据段，严禁混入 system 角色）
     let resolvedAttachments: StoredAttachmentWithText[] = [];
     if (owner && Array.isArray(body.value.attachment_ids) && body.value.attachment_ids.length > 0) {
       const ids = body.value.attachment_ids.filter(
@@ -2294,11 +2459,10 @@ export async function createSavaletServer(
       resolvedAttachments = attachmentStore.getMany(ids);
       const attBlock = formatAttachmentsForPrompt(resolvedAttachments);
       if (attBlock.length > 0) {
-        const existing = ctx.session_window?.summary;
         ctx.session_window = {
           ...(ctx.session_window ?? { recent_turns: 0 }),
           recent_turns: ctx.session_window?.recent_turns ?? 0,
-          summary: [...(existing ? [existing] : []), attBlock].join("\n\n"),
+          attachments_context: attBlock,
         };
       }
     }
@@ -2326,11 +2490,16 @@ export async function createSavaletServer(
       // Hook 失败不影响主流程，也不能让请求因此获得额外权限。
     }
 
+    const turnAbort = new AbortController();
     let emittedDelta = false;
     let capturedRouteReason: string | undefined;
     const turnTools = permissionMode === "auto_write"
       ? new AutoWriteToolRuntime(runtime.tools, (toolCtx, call) =>
-          serializeWorkspaceMutation(() => autoApproveNote(toolCtx, call)))
+          serializeWorkspaceMutation(() =>
+            autoApproveNote(toolCtx, call, {
+              signal: turnAbort.signal,
+              ...(allowedAutoWriteWorkspaces ? { allowedWorkspaceIds: allowedAutoWriteWorkspaces } : {}),
+            })))
       : runtime.tools;
     const capturing = new ApprovalCapturingRuntime(turnTools, (workspaceId) => noteScopeForWorkspace(config, workspaceId));
     const effectiveTools =
@@ -2485,6 +2654,7 @@ export async function createSavaletServer(
       ragConfig: effectiveRagConfig,
       ...(activeRerankExecutor ? { rerank: activeRerankExecutor } : {}),
       tools: effectiveTools,
+      signal: turnAbort.signal,
       ...(stream
         ? {
             onTrace: (event) => {
@@ -2541,6 +2711,13 @@ export async function createSavaletServer(
         sseKeepaliveTimer = undefined;
       }
     };
+    const onResponseClosed = (): void => {
+      stopSseKeepalive();
+      if (!res.writableEnded) {
+        turnAbort.abort();
+      }
+    };
+    res.once("close", onResponseClosed);
     if (stream) {
       sseKeepaliveTimer = setInterval(() => {
         if (res.writableEnded || res.destroyed) {
@@ -2550,7 +2727,6 @@ export async function createSavaletServer(
         res.write(": keepalive\n\n");
       }, 15_000);
       sseKeepaliveTimer.unref?.();
-      res.once("close", stopSseKeepalive);
     }
     try {
       answer = await handler(ctx, deps);
@@ -2574,13 +2750,19 @@ export async function createSavaletServer(
       return;
     } finally {
       stopSseKeepalive();
-      res.off("close", stopSseKeepalive);
+      res.off("close", onResponseClosed);
     }
 
-    const approvals: PendingApproval[] = owner ? capturing.takePendingApprovals() : [];
+    const rawApprovals: PendingApproval[] = owner ? capturing.takePendingApprovals() : [];
     if (!owner) capturing.takePendingApprovals();
+    const approvals: PendingApproval[] = owner
+      ? registerPendingApprovals(ctx.viewer.user_id, ctx.session_id, rawApprovals)
+      : [];
     if (!owner) {
       addGuestTokens(answer.usage.input_tokens + answer.usage.output_tokens);
+    }
+    if (turnAbort.signal.aborted && (res.writableEnded || res.destroyed)) {
+      return;
     }
 
     let sessionContext:
@@ -3044,8 +3226,19 @@ export async function createSavaletServer(
     if (!await updateWorkspaceRegistration({ ...workspace, allow_owner_write: nextAllowWrite }, workspace, false)) {
       return sendFailure(res, 502, "WORKSPACE_UPDATE_FAILED");
     }
+    const previousAllowWrite = workspace.allow_owner_write;
     workspace.allow_owner_write = nextAllowWrite;
-    const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+    const persistOutcome = persistLocalWorkspacesDetailed(localConfigPath, config.workspaces);
+    if (persistOutcome === "failed") {
+      workspace.allow_owner_write = previousAllowWrite;
+      await updateWorkspaceRegistration(workspace, { ...workspace, allow_owner_write: nextAllowWrite }, false).catch(() => {});
+      emitLog("error", "workspace_write_policy_persist_failed", "工作区写入权限持久化失败，已回滚", {
+        workspace_id: workspaceId,
+        attempted_allow_owner_write: nextAllowWrite,
+      });
+      return sendFailure(res, 500, "CONFIG_PERSIST_FAILED");
+    }
+    const persisted = persistOutcome === "persisted";
     knowledgeOrg.syncWithWorkspaces(config.workspaces);
     const ctx = ownerContext({ workspace_id: workspaceId }, "");
     const meta = { workspace_id: workspaceId, allow_owner_write: nextAllowWrite };
@@ -3468,9 +3661,25 @@ export async function createSavaletServer(
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       if (!runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID)) return sendFailure(res, 403, "PLUGIN_DISABLED");
       const ctx = ownerContext({}, "");
+      const approvalId = typeof body.value.approval_id === "string" ? body.value.approval_id.trim() : "";
+      let boundApproval: StoredApprovalRecord | undefined;
+      if (approvalId.length > 0) {
+        boundApproval = pendingApprovalRegistry.get(approvalId);
+        if (!boundApproval || now() - boundApproval.created_at > APPROVAL_TTL_MS || boundApproval.tool_name !== VERIFIER_RUN_TOOL) {
+          return sendFailure(res, 410, "APPROVAL_EXPIRED");
+        }
+        if (boundApproval.consumed && boundApproval.cached_response) {
+          return sendJson(res, boundApproval.cached_response.status, boundApproval.cached_response.body);
+        }
+        if (boundApproval.fingerprint !== approvalFingerprint(VERIFIER_RUN_TOOL, body.value)) {
+          return sendFailure(res, 409, "APPROVAL_MISMATCH");
+        }
+      }
       const params = body.value as unknown as VerifierRunParams;
       const result = await executeApprovedVerification(ctx, options.ipc, {
-        ...params, confirmed_by: ctx.viewer.user_id,
+        ...params,
+        ...(boundApproval?.expected_sha256 ? { expected_sha256: boundApproval.expected_sha256 } : {}),
+        confirmed_by: ctx.viewer.user_id,
       }, {
         deployment_mode: deployment.mode,
         desktop_host: isDesktopHost,
@@ -3482,10 +3691,21 @@ export async function createSavaletServer(
         ...result.audit, status: result.status, reason_code: result.reason_code,
         exit_code: result.exit_code, timed_out: result.timed_out, duration_ms: result.duration_ms,
       });
-      if (result.status === "denied") {
-        return sendJson(res, result.reason_code === "INVALID_ARGUMENTS" ? 400 : 403, { error: result.reason_code, ...result });
+      const responseStatus =
+        result.status === "denied"
+          ? (result.reason_code === "INVALID_ARGUMENTS" ? 400 : 403)
+          : result.reason_code === "TARGET_CHANGED"
+            ? 409
+            : 200;
+      const responseBody =
+        responseStatus === 200
+          ? (result as unknown as Record<string, unknown>)
+          : ({ error: result.reason_code, ...result } as unknown as Record<string, unknown>);
+      if (boundApproval) {
+        boundApproval.consumed = true;
+        boundApproval.cached_response = { status: responseStatus, body: responseBody };
       }
-      return sendJson(res, 200, result);
+      return sendJson(res, responseStatus, responseBody);
     }
 
     if (path === "/api/admin/chat/feedback" || path.startsWith("/api/admin/chat/feedback/")) {
@@ -3582,6 +3802,8 @@ export async function createSavaletServer(
           allow_owner_write: workspace.allow_owner_write,
         });
       } catch (error) {
+        // 补偿清理守护进程中可能已登记但扫描失败的残留注册。
+        await options.ipc.removeWorkspace({ workspace_id: workspace.id }).catch(() => {});
         const detail = describeIpcError(error, "数据面注册工作区失败");
         emitLog("error", "workspace_register_failed", detail.message, {
           workspace_id: workspace.id,
@@ -4066,6 +4288,8 @@ export async function createSavaletServer(
           allow_owner_write: workspace.allow_owner_write,
         });
       } catch (error) {
+        // 补偿清理守护进程中可能已登记但扫描失败的残留注册。
+        await options.ipc.removeWorkspace({ workspace_id: workspace.id }).catch(() => {});
         const detail = describeIpcError(error, "数据面注册工作区失败");
         emitLog("error", "workspace_register_failed", detail.message, {
           workspace_id: workspace.id,
@@ -4209,6 +4433,8 @@ export async function createSavaletServer(
           allow_owner_write: workspace.allow_owner_write,
         });
       } catch (error) {
+        // 补偿清理守护进程中可能已登记但扫描失败的残留注册。
+        await options.ipc.removeWorkspace({ workspace_id: workspace.id }).catch(() => {});
         const detail = describeIpcError(error, "数据面注册工作区失败");
         emitLog("error", "workspace_register_failed", detail.message, {
           workspace_id: workspace.id,
@@ -5481,6 +5707,30 @@ export async function createSavaletServer(
         return sendFailure(res, 403, "SCOPE_FORBIDDEN");
       }
       const ctx = ownerContext({ workspace_id: workspaceId }, "");
+      const approvalId = typeof body.value.approval_id === "string" ? body.value.approval_id.trim() : "";
+      const expectedToolName = isPatch ? RESEARCH_PATCH_TOOL : LOCAL_NOTES_TOOL_NAME;
+      let boundApproval: StoredApprovalRecord | undefined;
+      if (approvalId.length > 0) {
+        boundApproval = pendingApprovalRegistry.get(approvalId);
+        if (!boundApproval || now() - boundApproval.created_at > APPROVAL_TTL_MS || boundApproval.tool_name !== expectedToolName) {
+          return sendFailure(res, 410, "APPROVAL_EXPIRED");
+        }
+        if (boundApproval.consumed && boundApproval.cached_response) {
+          return sendJson(res, boundApproval.cached_response.status, boundApproval.cached_response.body);
+        }
+        const compareArgs = { ...body.value };
+        if (isPatch) delete compareArgs.mode;
+        if (boundApproval.fingerprint !== approvalFingerprint(expectedToolName, compareArgs)) {
+          return sendFailure(res, 409, "APPROVAL_MISMATCH");
+        }
+      }
+      const finishConfirm = (status: number, payload: Record<string, unknown>): void => {
+        if (boundApproval) {
+          boundApproval.consumed = true;
+          boundApproval.cached_response = { status, body: payload };
+        }
+        sendJson(res, status, payload);
+      };
       if (isPatch) {
         const { rel_path, target_text, replacement_text, reason } = body.value;
         if (typeof rel_path !== "string" || typeof target_text !== "string" ||
@@ -5489,6 +5739,7 @@ export async function createSavaletServer(
         }
         const patch = await executeApprovedNotePatch(ctx, options.ipc, {
           workspace_id: workspaceId, scope, rel_path, target_text, replacement_text, reason,
+          ...(boundApproval?.expected_sha256 ? { expected_sha256: boundApproval.expected_sha256 } : {}),
           confirmed_by: ctx.viewer.user_id,
         }, {
           deployment_mode: deployment.mode,
@@ -5498,12 +5749,26 @@ export async function createSavaletServer(
         });
         activeAudit.record(ctx, "note.write", { scope, rel_path: patch.rel_path },
           decisionOf(patch.audit.allowed, policyReason(patch.reason_code)));
+        const patchErrDetail = extractWriteErrorDetail(patch);
         emitLog(patch.audit.allowed ? "info" : "warn", "note_patch_confirmed", "受控笔记修订确认结果", {
           ...patch.audit, status: patch.status, backup_path: patch.backup_path,
+          ...(patchErrDetail ? { error_detail: patchErrDetail } : {}),
         });
-        if (patch.status === "success") return sendJson(res, 200, patch);
+        if (patch.status === "success") {
+          finishConfirm(200, patch as unknown as Record<string, unknown>);
+          return;
+        }
         const conflict = ["TARGET_NOT_FOUND", "TARGET_AMBIGUOUS", "TARGET_CHANGED"].includes(patch.reason_code);
-        return sendFailure(res, patch.status === "denied" ? 403 : conflict ? 409 : 500, patch.reason_code, { ...patch });
+        finishConfirm(patch.status === "denied" ? 403 : conflict ? 409 : 500, {
+          error: patch.reason_code,
+          ...(patch as unknown as Record<string, unknown>),
+        });
+        return;
+      }
+      const writeMode = parseLocalNoteWriteMode(body.value.mode);
+      if (writeMode === null) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return;
       }
       const result = await executeApprovedNoteWrite(
         ctx,
@@ -5513,7 +5778,7 @@ export async function createSavaletServer(
           scope,
           rel_path: typeof body.value.rel_path === "string" ? body.value.rel_path : "",
           content: typeof body.value.content === "string" ? body.value.content : "",
-          mode: body.value.mode === "append" ? "append" : "create",
+          mode: writeMode,
           confirmed_by: ctx.viewer.user_id,
           confirmed_at: clock().toISOString(),
         },
@@ -5540,22 +5805,47 @@ export async function createSavaletServer(
       );
 
       if (result.status === "success") {
-        sendJson(res, 200, {
+        finishConfirm(200, {
           status: result.status,
           rel_path: result.rel_path,
           bytes_written: result.bytes_written,
         });
         return;
       }
+      const errorDetail = extractWriteErrorDetail(result);
+      emitLog("error", "note_write_confirm_failed", `受控写入确认失败（${result.reason_code}）`, {
+        request_id: ctx.request_id,
+        workspace_id: workspaceId,
+        rel_path: result.rel_path || (typeof body.value.rel_path === "string" ? body.value.rel_path : ""),
+        mode: writeMode,
+        status: result.status,
+        reason_code: result.reason_code,
+        ...(errorDetail ? { error_detail: errorDetail } : {}),
+      });
       if (result.reason_code === "TARGET_EXISTS") {
-        sendFailure(res, 409, "TARGET_EXISTS", { reason_code: result.reason_code });
+        finishConfirm(409, {
+          error: "TARGET_EXISTS",
+          reason_code: result.reason_code,
+          request_id: ctx.request_id,
+          ...(errorDetail ? { error_detail: errorDetail } : {}),
+        });
         return;
       }
       if (result.status === "denied") {
-        sendFailure(res, 403, result.reason_code);
+        finishConfirm(403, {
+          error: result.reason_code,
+          reason_code: result.reason_code,
+          request_id: ctx.request_id,
+          ...(errorDetail ? { error_detail: errorDetail } : {}),
+        });
         return;
       }
-      sendFailure(res, 500, result.reason_code);
+      finishConfirm(500, {
+        error: result.reason_code,
+        reason_code: result.reason_code,
+        request_id: ctx.request_id,
+        ...(errorDetail ? { error_detail: errorDetail } : {}),
+      });
       return;
     }
 

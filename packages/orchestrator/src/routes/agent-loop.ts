@@ -106,6 +106,19 @@ function describeToolCall(call: { tool_name: string; arguments: Record<string, u
   }
 }
 
+function failedToolKey(call: ToolCall, result: ToolResult): string {
+  const args = call.arguments ?? {};
+  const targetKeys = [
+    "target", "query", "doc_id", "file_id", "rel_path", "rel_dir", "path", "url", "workspace_id", "key", "scope",
+  ];
+  const target = targetKeys.filter((key) => Object.hasOwn(args, key)).map((key) => [key, args[key]]);
+  return JSON.stringify([
+    call.tool_name,
+    target.length > 0 ? target : Object.entries(args).sort(([a], [b]) => a.localeCompare(b)),
+    result.content.reason_code,
+  ]);
+}
+
 function traceStatusFor(result: ToolResult): "success" | "denied" | "failed" | "pending_approval" {
   if (
     result.status === "success" ||
@@ -263,6 +276,7 @@ export async function handleAgentLoop(
     : undefined;
   const deniedCounts = new Map<string, number>();
   const budget = decision.budget;
+  const maxTotalToolCalls = Math.max(budget.max_steps * 4, 16);
   const explicitInstruction = isExplicitRememberMessage(ctx.message);
 
   if (budget.model_tier === "none" || budget.max_steps <= 0) {
@@ -319,29 +333,41 @@ export async function handleAgentLoop(
       ? Math.max(stepTimeoutMs * Math.max(budget.max_steps, 4), 10 * 60_000)
       : stepTimeoutMs * Math.max(budget.max_steps, 1);
   const turnDeadline = start + turnHardCapMs;
+  let toolCallCount = 0;
+  let previousFailure: string | undefined;
   let finalText = "";
   let completed = false;
   let pendingApproval: string | undefined;
   let stoppedEarly = false;
   let repeatedDenial = false;
+  let repeatedFailure = false;
   let lastLlmError: LlmFailureDetail | undefined;
   let reasoningText = "";
   let annotationBlock = "";
   let temporalCue = "";
 
-  for (let step = 0; step < budget.max_steps; step += 1) {
-    const current = nowMs(deps);
+  const canContinue = (current = nowMs(deps)) => {
+    if (deps.signal?.aborted) {
+      warnings.push("ABORTED");
+      stoppedEarly = true;
+      return false;
+    }
     if (current >= turnDeadline) {
       warnings.push("BUDGET_EXHAUSTED", "TIMEOUT");
       stoppedEarly = true;
-      break;
+      return false;
     }
+    return true;
+  };
+  const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
+  for (let step = 0; step < budget.max_steps; step += 1) {
+    const current = nowMs(deps);
+    if (!canContinue(current)) break;
     const remainingTurnMs = Math.max(1, turnDeadline - current);
     const stepBudget = {
       ...budget,
       timeout_ms: Math.min(stepTimeoutMs, remainingTurnMs),
     };
-    const { checkpointPrefix, history } = buildSessionHistoryEnvelopeParts(ctx);
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
@@ -355,6 +381,7 @@ export async function handleAgentLoop(
       ...(history.length > 0 ? { history } : {}),
       dynamic_suffix: [
         ...ownerProfile.domain_suffix,
+        ...attachmentsSuffix,
         ...(workspaceSkeleton ? [workspaceSkeleton] : []),
         ...pluginNotes,
         ...(extra?.escalationReason
@@ -374,6 +401,7 @@ export async function handleAgentLoop(
       ],
     };
 
+    if (!canContinue()) break;
     const response = await generateWithTrace(
       deps.llm,
       deps,
@@ -409,7 +437,18 @@ export async function handleAgentLoop(
     let stopAfterTools = false;
     const evidenceCount = collected.size;
     for (const call of toolCalls) {
+      if (!canContinue()) {
+        stopAfterTools = true;
+        break;
+      }
+      if (toolCallCount >= maxTotalToolCalls) {
+        warnings.push("BUDGET_EXHAUSTED", "TOOL_CALL_LIMIT_REACHED");
+        stoppedEarly = stopAfterTools = true;
+        break;
+      }
+      toolCallCount += 1;
       if (call.arguments_parse_error) {
+        previousFailure = undefined;
         const parseErr = call.arguments_parse_error;
         await traceStep(
           deps,
@@ -432,26 +471,37 @@ export async function handleAgentLoop(
         }
         continue;
       }
-      const result = await traceStep(
+      const result = await traceStep<ToolResult | undefined>(
         deps,
         {
           tool_name: call.tool_name,
           call_id: call.call_id,
           summary: describeToolCall(call),
-          status: traceStatusFor,
+          status: (value) => value ? traceStatusFor(value) : "failed",
           result_summary: (value) =>
-            value.status === "success"
+            !value ? "调用已停止" : value.status === "success"
               ? `返回 ${Array.isArray(value.evidence_ids) ? value.evidence_ids.length : 0} 条证据`
               : `状态：${value.status}`,
-          preview: (value) => JSON.stringify(value.content ?? {}),
+          preview: (value) => value ? JSON.stringify(value.content ?? {}) : undefined,
         },
-        () => runtime.invoke(ctx, call),
+        async () => canContinue() ? runtime.invoke(ctx, call) : undefined,
       );
+      if (!result) {
+        stopAfterTools = true;
+        break;
+      }
       collectToolEvidence(result, scopes, collected);
       observations.push(formatToolObservation(call, result));
       while (observations.length > MAX_AGENT_OBSERVATIONS) {
         observations.shift();
       }
+      const failure = result.status === "failed" ? failedToolKey(call, result) : undefined;
+      if (failure !== undefined && failure === previousFailure) {
+        warnings.push(`TOOL_FAILED:${safeLabel(call.tool_name)}`, "TOOL_FAILED_REPEATED");
+        stoppedEarly = stopAfterTools = repeatedFailure = true;
+        break;
+      }
+      previousFailure = failure;
 
       if (result.status === "pending_approval") {
         pendingApproval =
@@ -491,6 +541,8 @@ export async function handleAgentLoop(
 
   // 若主人下达了明确的“请记住：...”指令但模型未调用写入工具，兜底走策略核并显式写入 active。
   if (
+    !deps.signal?.aborted &&
+    !stoppedEarly &&
     explicitInstruction &&
     !explicitSaved &&
     ctx.viewer.role === "owner" &&
@@ -519,7 +571,11 @@ export async function handleAgentLoop(
   let claimedEvidenceIds: string[] = [];
   let showDenialNotice = deniedCounts.size > 0;
 
-  if (pendingApproval) {
+  if (deps.signal?.aborted || warnings.includes("ABORTED")) {
+    warnings.push("ABORTED");
+    text = "本次多步工具执行已取消。";
+    claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
+  } else if (pendingApproval) {
     text = `操作需要人工确认后才能继续：${pendingApproval}`;
   } else if (
     ctx.strict_grounding === true &&
@@ -551,13 +607,15 @@ export async function handleAgentLoop(
         : "";
     text = `本次多步工具执行因上游模型调用失败而中断（${codeLabel}${detailText}）。${collectedSection}`;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
-  } else if (repeatedDenial && !completed) {
+  } else if (repeatedFailure || repeatedDenial) {
     const collectedSection = evidences.length > 0
       ? `\n\n已收集到的参考证据：\n${evidenceSummary(evidences)}`
       : "";
-    text = `部分工具调用连续被安全策略拒绝，已停止继续尝试。${collectedSection}`;
+    text = repeatedFailure
+      ? `同一工具对同一目标连续两次返回相同错误，已停止继续尝试。${collectedSection}`
+      : `部分工具调用连续被安全策略拒绝，已停止继续尝试。${collectedSection}`;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
-    showDenialNotice = false;
+    if (repeatedDenial) showDenialNotice = false;
   } else if (completed) {
     warnings.push("EMPTY_MODEL_RESPONSE");
     text =

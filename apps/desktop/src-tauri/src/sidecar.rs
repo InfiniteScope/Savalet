@@ -208,6 +208,7 @@ fn is_desktop_health(response: &str, instance_id: Option<&str>) -> bool {
         return false;
     };
     health["desktop_host"].as_bool() == Some(true)
+        && health["ipc"]["ok"].as_bool() == Some(true)
         && instance_id.is_none_or(|id| health["desktop_instance_id"].as_str() == Some(id))
 }
 
@@ -224,14 +225,20 @@ mod tests {
 
     #[test]
     fn owned_sidecar_requires_the_current_desktop_instance() {
-        let response = |body| format!("HTTP/1.1 200 OK\r\n\r\n{body}");
-        let good = response(r#"{"desktop_host":true,"desktop_instance_id":"current"}"#);
+        let response = |body: &str| format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+        let good = response(r#"{"desktop_host":true,"desktop_instance_id":"current","ipc":{"ok":true}}"#);
         assert!(is_desktop_health(&good, Some("current")));
         assert!(!is_desktop_health(&good, Some("previous")));
-        let old = response(r#"{"desktop_host":true}"#);
+        let old = response(r#"{"desktop_host":true,"ipc":{"ok":true}}"#);
         assert!(!is_desktop_health(&old, Some("current")));
         assert!(is_desktop_health(&old, None));
-        let browser = response(r#"{"desktop_host":false,"desktop_instance_id":"current"}"#);
+        let browser = response(r#"{"desktop_host":false,"desktop_instance_id":"current","ipc":{"ok":true}}"#);
         assert!(!is_desktop_health(&browser, Some("current")));
+        for ipc in ["{}", r#"{"ok":false}"#, r#"{"ok":"true"}"#] {
+            let unhealthy = response(&format!(
+                r#"{{"desktop_host":true,"desktop_instance_id":"current","ipc":{ipc}}}"#
+            ));
+            assert!(!is_desktop_health(&unhealthy, Some("current")));
+        }
     }
 }

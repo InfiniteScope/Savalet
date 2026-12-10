@@ -12,6 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_SESSIONS: usize = 8;
@@ -42,6 +43,8 @@ pub struct PtyOutputPage {
     pub session_id: String,
     pub chunks: Vec<PtyOutputChunk>,
     pub next_cursor: u64,
+    pub first_seq: u64,
+    pub dropped: bool,
     pub alive: bool,
     pub exit_code: Option<u32>,
 }
@@ -59,6 +62,7 @@ struct OutputBuffer {
     chunks: VecDeque<PtyOutputChunk>,
     total_bytes: usize,
     next_seq: u64,
+    first_seq: u64,
     alive: bool,
     exit_code: Option<u32>,
 }
@@ -69,6 +73,7 @@ impl OutputBuffer {
             chunks: VecDeque::new(),
             total_bytes: 0,
             next_seq: 1,
+            first_seq: 1,
             alive: true,
             exit_code: None,
         }
@@ -85,10 +90,62 @@ impl OutputBuffer {
         while self.chunks.len() > MAX_CHUNKS_PER_SESSION || self.total_bytes > MAX_BUFFER_BYTES {
             if let Some(removed) = self.chunks.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+                self.first_seq = removed.seq + 1;
             } else {
                 break;
             }
         }
+    }
+
+    fn page(&self, session_id: &str, cursor: u64) -> PtyOutputPage {
+        let chunks = self.chunks.iter().filter(|chunk| chunk.seq > cursor).cloned().collect();
+        PtyOutputPage {
+            session_id: session_id.to_string(),
+            chunks,
+            next_cursor: self.next_seq.saturating_sub(1).max(cursor),
+            first_seq: self.first_seq,
+            dropped: self.first_seq > 1 && cursor < self.first_seq,
+            alive: self.alive,
+            exit_code: self.exit_code,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Utf8Decoder {
+    tail: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.tail.extend_from_slice(bytes);
+        let mut remaining = self.tail.as_slice();
+        let mut text = String::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    remaining = &[];
+                }
+                Err(error) => {
+                    let (valid, rest) = remaining.split_at(error.valid_up_to());
+                    text.push_str(std::str::from_utf8(valid).expect("valid UTF-8 prefix"));
+                    remaining = rest;
+                    let Some(invalid_bytes) = error.error_len() else {
+                        break;
+                    };
+                    text.push('\u{fffd}');
+                    remaining = &remaining[invalid_bytes..];
+                }
+            }
+        }
+        let consumed = self.tail.len() - remaining.len();
+        self.tail.drain(..consumed);
+        text
+    }
+
+    fn finish(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.tail)).into_owned()
     }
 }
 
@@ -204,6 +261,7 @@ impl PtyManager {
         cmd.env_remove("SAVALET_DESKTOP_HOST");
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_TOKEN");
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_URL");
+        cmd.env_remove("SAVALET_IPC_TOKEN");
 
         let mut reader = pair
             .master
@@ -233,15 +291,17 @@ impl PtyManager {
             .spawn(move || {
                 let mut raw = [0u8; 4096];
                 let mut probe_tail = String::new();
+                let mut decoder = Utf8Decoder::default();
                 loop {
                     match reader.read(&mut raw) {
-                        Ok(0) => {
+                        Ok(0) | Err(_) => {
                             let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.push(decoder.finish());
                             guard.alive = false;
                             break;
                         }
                         Ok(n) => {
-                            let text = String::from_utf8_lossy(&raw[..n]).into_owned();
+                            let text = decoder.push(&raw[..n]);
                             // Windows ConPTY / PSReadLine 启动后会发送 ANSI DSR (`ESC[6n`) 询问光标位置，
                             // 必须自动回复 `ESC[1;1R` 才会继续输出提示符并接受命令输入。
                             let mut pending = format!("{probe_tail}{text}");
@@ -277,16 +337,11 @@ impl PtyManager {
                                 guard.push(cleaned);
                             }
                         }
-                        Err(_) => {
-                            let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.alive = false;
-                            break;
-                        }
                     }
                 }
             });
         if let Err(err) = reader_thread {
-            let _ = child.kill();
+            let _ = terminate_child(child.as_mut());
             return Err(format!("启动终端输出读取线程失败: {err}"));
         }
 
@@ -333,23 +388,7 @@ impl PtyManager {
             .ok_or_else(|| "PTY_SESSION_NOT_FOUND".to_string())?;
         refresh_child_status(session);
         let buf = session.output.lock().unwrap_or_else(|e| e.into_inner());
-        let chunks: Vec<PtyOutputChunk> = buf
-            .chunks
-            .iter()
-            .filter(|chunk| chunk.seq > cursor)
-            .cloned()
-            .collect();
-        let next_cursor = chunks
-            .last()
-            .map(|c| c.seq)
-            .unwrap_or_else(|| buf.next_seq.saturating_sub(1).max(cursor));
-        Ok(PtyOutputPage {
-            session_id: session_id.to_string(),
-            chunks,
-            next_cursor,
-            alive: buf.alive,
-            exit_code: buf.exit_code,
-        })
+        Ok(buf.page(session_id, cursor))
     }
 
     pub fn write_input(&self, session_id: &str, data: &str) -> Result<(), String> {
@@ -390,13 +429,12 @@ impl PtyManager {
 
     pub fn kill(&self, session_id: &str) -> Result<bool, String> {
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut session) = guard.sessions.remove(session_id) {
-            let _ = session.child.kill();
-            let mut buf = session.output.lock().unwrap_or_else(|e| e.into_inner());
-            buf.alive = false;
-            return Ok(true);
-        }
-        Ok(false)
+        let Some(session) = guard.sessions.get_mut(session_id) else {
+            return Ok(false);
+        };
+        terminate_child(session.child.as_mut())?;
+        guard.sessions.remove(session_id);
+        Ok(true)
     }
 
     pub fn shutdown(&self) {
@@ -406,11 +444,29 @@ impl PtyManager {
             std::mem::take(&mut guard.sessions)
         };
         for (_, mut session) in sessions {
-            #[cfg(windows)]
-            if let Some(pid) = session.child.process_id() {
-                crate::sidecar::kill_windows_process_tree(pid);
+            let _ = terminate_child(session.child.as_mut());
+        }
+    }
+}
+
+fn terminate_child(child: &mut dyn Child) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(pid) = child.process_id() {
+        crate::sidecar::kill_windows_process_tree(pid);
+    }
+    let kill_result = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                return Err(kill_result.err().map_or_else(
+                    || "等待终端退出超时".to_string(),
+                    |err| format!("停止终端失败: {err}"),
+                ));
             }
-            let _ = session.child.kill();
+            Err(err) => return Err(format!("检查终端退出状态失败: {err}")),
         }
     }
 }
@@ -497,6 +553,32 @@ fn wrap_cli_preset(binary: &str, label: &'static str) -> (String, Vec<String>, S
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn preserves_utf8_characters_split_across_reads() {
+        let mut decoder = Utf8Decoder::default();
+        let bytes = "中🦀".as_bytes();
+        assert_eq!(decoder.push(&bytes[..2]), "");
+        assert_eq!(decoder.push(&bytes[2..6]), "中");
+        assert_eq!(decoder.push(&bytes[6..]), "🦀");
+        assert_eq!(decoder.push(&[0xff, b'x', 0xe4]), "�x");
+        assert_eq!(decoder.finish(), "�");
+    }
+
+    #[test]
+    fn reports_the_first_retained_sequence_after_eviction() {
+        let mut buffer = OutputBuffer::new();
+        buffer.push("initial".to_string());
+        assert!(!buffer.page("session", 0).dropped);
+        for _ in 0..MAX_CHUNKS_PER_SESSION {
+            buffer.push("chunk".to_string());
+        }
+        let page = buffer.page("session", 0);
+        assert!(page.dropped);
+        assert_eq!(page.first_seq, 2);
+        assert_eq!(page.first_seq, page.chunks[0].seq);
+        assert!(!buffer.page("session", page.next_cursor).dropped);
+    }
 
     #[test]
     fn rejects_invalid_and_root_cwd() {

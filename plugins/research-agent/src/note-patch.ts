@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readSync, realpathSync,
   renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { DeploymentMode, PolicyReasonCode, RequestContext, SavaletdClient } from "@savalet/contracts";
-import { checkRelativePathSafety, effectiveVisibleScopes, SAFE_WRITABLE_TEXT_EXTENSIONS } from "@savalet/plugin-host";
+import type { DeploymentMode, FilesystemErrorDetail, PolicyReasonCode, RequestContext, SavaletdClient } from "@savalet/contracts";
+import { checkRelativePathSafety, describeFilesystemError, effectiveVisibleScopes, SAFE_WRITABLE_TEXT_EXTENSIONS } from "@savalet/plugin-host";
 
 const TEXT_EXTENSIONS = new Set(SAFE_WRITABLE_TEXT_EXTENSIONS);
 const MAX_NOTE_BYTES = 256 * 1024;
@@ -26,11 +26,18 @@ export interface NotePatchArgs {
   reason?: string;
 }
 
+export interface NotePatchParams extends NotePatchArgs {
+  confirmed_by: string;
+  expected_sha256?: string;
+}
+
 type PatchReason = PolicyReasonCode | "CONFIRMATION_REQUIRED" | "INVALID_ARGUMENTS" |
   "WORKSPACE_UNAVAILABLE" | "TARGET_NOT_FOUND" | "TARGET_AMBIGUOUS" | "TARGET_CHANGED" |
   "CONTENT_TOO_LARGE" | "READ_FAILED" | "WRITE_FAILED";
 
-type PatchFailure = { status: "denied" | "failed"; reason_code: PatchReason };
+type PatchFailure = { status: "denied" | "failed"; reason_code: PatchReason; error_detail?: FilesystemErrorDetail };
+type PatchStage = "workspace_lstat" | "workspace_realpath" | "path_components" | "target_realpath" |
+  "target_lstat" | "target_open" | "target_read" | "target_close" | "backup_write" | "scratch_write" | "rename";
 type PathCheck = "allowed" | "denied" | "not_called";
 
 type PatchDeps = {
@@ -65,6 +72,7 @@ export interface NotePatchResult {
   backup_path?: string;
   bytes_written: number;
   audit: NotePatchAudit;
+  error_detail?: FilesystemErrorDetail;
 }
 
 class PatchError extends Error {
@@ -78,9 +86,13 @@ class PatchError extends Error {
   }
 }
 
-function patchFailure(error: unknown, fallback: PatchReason): PatchFailure {
+function patchFailure(error: unknown, fallback: PatchReason, stage?: PatchStage): PatchFailure {
   if (error instanceof PatchError) return { status: error.status, reason_code: error.reason_code };
-  return { status: "failed", reason_code: fallback };
+  const detail = stage ? describeFilesystemError(stage, error) : undefined;
+  const reason = stage === "workspace_lstat" || stage === "workspace_realpath" ? "WORKSPACE_UNAVAILABLE" :
+    detail?.code === "ENOENT" && stage !== "backup_write" && stage !== "scratch_write" && stage !== "rename"
+      ? "TARGET_NOT_FOUND" : fallback;
+  return { status: "failed", reason_code: reason, ...(detail ? { error_detail: detail } : {}) };
 }
 
 function safeTextPath(path: string): string {
@@ -141,31 +153,42 @@ function configuredWorkspace(args: NotePatchArgs, deps: PatchDeps): NotePatchWor
   return workspace;
 }
 
-function readNote(root: string, relPath: string) {
-  const rootInfo = lstatSync(root, { throwIfNoEntry: false });
-  if (!rootInfo) throw new PatchError("WORKSPACE_UNAVAILABLE");
+function readNote(
+  root: string, relPath: string, setStage: (stage: PatchStage) => void, expectedSha256?: string,
+) {
+  setStage("workspace_lstat");
+  const rootInfo = lstatSync(root);
   if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw new PatchError("PATH_FORBIDDEN", "denied");
-  const rootReal = realpathSync(root);
+  setStage("workspace_realpath");
+  const rootReal = realpathSync.native(root);
   let target = rootReal;
+  setStage("path_components");
   for (const component of relPath.split("/")) {
     target = resolve(target, component);
-    const info = lstatSync(target, { throwIfNoEntry: false });
-    if (!info) throw new PatchError("TARGET_NOT_FOUND");
+    const info = lstatSync(target);
     if (info.isSymbolicLink()) throw new PatchError("PATH_FORBIDDEN", "denied");
   }
-  const rel = relative(rootReal, realpathSync(target));
+  setStage("target_realpath");
+  const rel = relative(rootReal, realpathSync.native(target));
   if (rel === "" || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
     throw new PatchError("PATH_FORBIDDEN", "denied");
   }
+  setStage("target_lstat");
   const before = lstatSync(target);
   if (!before.isFile() || before.isSymbolicLink()) throw new PatchError("PATH_FORBIDDEN", "denied");
+  setStage("target_open");
   const fd = openSync(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  let failed = false;
   try {
+    setStage("target_read");
     const info = fstatSync(fd);
-    if (!info.isFile() || info.ino !== before.ino || info.dev !== before.dev || realpathSync(target) !== target) {
+    if (!info.isFile() || info.ino !== before.ino || info.dev !== before.dev ||
+        relative(target, realpathSync.native(target)) !== "") {
       throw new PatchError("PATH_FORBIDDEN", "denied");
     }
-    if (info.size > MAX_NOTE_BYTES) throw new PatchError("CONTENT_TOO_LARGE", "denied");
+    const oversized = () => expectedSha256 === undefined
+      ? new PatchError("CONTENT_TOO_LARGE", "denied") : new PatchError("TARGET_CHANGED");
+    if (info.size > MAX_NOTE_BYTES) throw oversized();
     const buffer = Buffer.alloc(MAX_NOTE_BYTES + 1);
     let size = 0;
     while (size < buffer.length) {
@@ -173,13 +196,24 @@ function readNote(root: string, relPath: string) {
       if (read === 0) break;
       size += read;
     }
-    if (size > MAX_NOTE_BYTES) throw new PatchError("CONTENT_TOO_LARGE", "denied");
+    if (size > MAX_NOTE_BYTES) throw oversized();
     const bytes = buffer.subarray(0, size);
+    if (expectedSha256 !== undefined && createHash("sha256").update(bytes).digest("hex") !== expectedSha256) {
+      throw new PatchError("TARGET_CHANGED");
+    }
     const text = bytes.toString("utf8");
     if (text.includes("\0") || !Buffer.from(text).equals(bytes)) throw new PatchError("PATH_FORBIDDEN", "denied");
     return { target, bytes, text, info };
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    closeSync(fd);
+    if (!failed) setStage("target_close");
+    try {
+      closeSync(fd);
+    } catch (error) {
+      if (!failed) throw error;
+    }
   }
 }
 
@@ -218,23 +252,25 @@ function diffPreview(relPath: string, before: string, after: string): string {
 export async function prepareNotePatch(
   ctx: RequestContext, ipc: SavaletdClient, args: NotePatchArgs, deps: PatchDeps,
 ) {
+  let stage: PatchStage | undefined;
   try {
     const relPath = validatePatch(ctx, args, deps);
     configuredWorkspace(args, deps);
     await checkPath(ipc, ctx, args, relPath);
-    const note = readNote(configuredWorkspace(args, deps).root, relPath);
+    const note = readNote(configuredWorkspace(args, deps).root, relPath, (next) => { stage = next; });
     const updated = applyPatch(note.text, args);
     return {
       status: "pending_approval" as const,
       content: {
         ...args, mode: "patch", rel_path: relPath, diff_preview: diffPreview(relPath, note.text, updated),
+        expected_sha256: createHash("sha256").update(note.bytes).digest("hex"),
         reason_code: "APPROVAL_REQUIRED",
         approval_prompt: "请核对笔记修订差异。确认后会先保留原文件备份。",
       },
     };
   } catch (error) {
-    const failure = patchFailure(error, "READ_FAILED");
-    return { status: failure.status, content: { reason_code: failure.reason_code } };
+    const { status, ...content } = patchFailure(error, "READ_FAILED", stage);
+    return { status, content };
   }
 }
 
@@ -260,7 +296,7 @@ function discardScratchFile(path: string) {
 
 /** The HTTP owner confirmation supplies confirmed_by and a trusted workspace resolver. */
 export async function executeApprovedNotePatch(
-  ctx: RequestContext, ipc: SavaletdClient, args: NotePatchArgs & { confirmed_by: string },
+  ctx: RequestContext, ipc: SavaletdClient, args: NotePatchParams,
   deps: ApprovedPatchDeps,
 ): Promise<NotePatchResult> {
   let relPath = args.rel_path;
@@ -268,34 +304,42 @@ export async function executeApprovedNotePatch(
   let backupPath: string | undefined;
   let bytesWritten = 0;
   const now = (deps.now ?? (() => new Date()))();
-  let outcome: Pick<NotePatchResult, "status" | "reason_code">;
+  let outcome: Pick<NotePatchResult, "status" | "reason_code" | "error_detail">;
+  let stage: PatchStage | undefined;
+  const setStage = (next: PatchStage) => { stage = next; };
   try {
     relPath = validatePatch(ctx, args, deps);
     if (args.confirmed_by !== ctx.viewer.user_id) throw new PatchError("CONFIRMATION_REQUIRED", "denied");
+    if (args.expected_sha256 !== undefined &&
+        (typeof args.expected_sha256 !== "string" || !/^[a-fA-F0-9]{64}$/.test(args.expected_sha256))) {
+      throw new PatchError("INVALID_ARGUMENTS", "denied");
+    }
     configuredWorkspace(args, deps);
     pathCheck = "denied";
     await checkPath(ipc, ctx, args, relPath);
     pathCheck = "allowed";
     if (deps.still_enabled?.() === false) throw new PatchError("ACTION_FORBIDDEN", "denied");
     const workspace = configuredWorkspace(args, deps);
-    const note = readNote(workspace.root, relPath);
+    const note = readNote(workspace.root, relPath, setStage, args.expected_sha256?.toLowerCase());
     const updated = applyPatch(note.text, args);
     diffPreview(relPath, note.text, updated);
 
     const id = randomUUID();
     const suffix = ".savalet-bak." + now.getTime() + "." + id;
     const temp = note.target + ".savalet-tmp." + id;
+    setStage("backup_write");
     writeExclusive(note.target + suffix, note.bytes, 0o600);
     backupPath = relPath + suffix;
+    setStage("scratch_write");
     writeExclusive(temp, updated, note.info.mode & 0o777);
     try {
-      const current = readNote(workspace.root, relPath);
-      // Recheck the match and original bytes before replacing the current file.
-      applyPatch(current.text, args);
+      const current = readNote(workspace.root, relPath, setStage);
+      // Recheck the identity and original bytes before replacing the current file.
       if (current.target !== note.target || current.info.dev !== note.info.dev ||
           current.info.ino !== note.info.ino || !current.bytes.equals(note.bytes)) {
         throw new PatchError("TARGET_CHANGED");
       }
+      setStage("rename");
       renameSync(temp, note.target);
     } catch (error) {
       discardScratchFile(temp);
@@ -304,7 +348,7 @@ export async function executeApprovedNotePatch(
     bytesWritten = Buffer.byteLength(updated);
     outcome = { status: "success", reason_code: "ALLOWED" };
   } catch (error) {
-    outcome = patchFailure(error, "WRITE_FAILED");
+    outcome = patchFailure(error, "WRITE_FAILED", stage);
   }
   return {
     ...outcome, rel_path: relPath, bytes_written: bytesWritten,

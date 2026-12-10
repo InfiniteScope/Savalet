@@ -1,4 +1,5 @@
 import type {
+  FilesystemErrorDetail,
   PluginHookSpec,
   PluginManifest,
   RequestContext,
@@ -713,3 +714,17 @@ export {
 } from "@savalet/policy-core";
 export type { ArgumentIssue, RegisteredTool } from "@savalet/tool-runtime";
 export type { AuditTrail } from "@savalet/policy-core";
+
+export function describeFilesystemError(stage: string, error: unknown): FilesystemErrorDetail {
+  const os = typeof error === "object" && error !== null ? error as NodeJS.ErrnoException : {};
+  const code = typeof os.code === "string" && /^[A-Z][A-Z0-9_]*$/.test(os.code) ? os.code : undefined;
+  const syscall = typeof os.syscall === "string" && /^[a-z][a-z0-9_]*$/.test(os.syscall) ? os.syscall : undefined;
+  // Node's error message, path and dest can all contain absolute host paths.
+  return {
+    stage,
+    ...(syscall ? { syscall } : {}),
+    ...(code ? { code } : {}),
+    ...(typeof os.errno === "number" && Number.isInteger(os.errno) ? { errno: os.errno } : {}),
+    message: code ? `Filesystem operation failed (${code})` : "Filesystem operation failed",
+  };
+}

@@ -3086,6 +3086,7 @@ dependencies = [
  "tokio",
  "tower",
  "uuid",
+ "webview2-com",
 ]
 
 [[package]]

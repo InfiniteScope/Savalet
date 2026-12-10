@@ -130,13 +130,38 @@ async function rawRequest(path: string, init: RequestInit = {}): Promise<Respons
 
 async function errorInfo(response: Response): Promise<{ code: string; detail: string }> {
   try {
-    const payload = (await response.json()) as { error?: unknown; message?: unknown };
+    const payload = (await response.json()) as {
+      error?: unknown;
+      message?: unknown;
+      request_id?: unknown;
+      error_detail?: unknown;
+    };
     const code =
       typeof payload.error === "string" && payload.error.length > 0
         ? payload.error
         : `HTTP_${response.status}`;
-    const detail = typeof payload.message === "string" ? payload.message.trim() : "";
-    return { code, detail };
+    const parts: string[] = [];
+    if (typeof payload.message === "string" && payload.message.trim().length > 0) {
+      parts.push(payload.message.trim());
+    }
+    const ed = asRecord(payload.error_detail);
+    if (ed) {
+      const stage = textOf(ed.stage);
+      const syscall = textOf(ed.syscall);
+      const osCode = textOf(ed.code);
+      const summary = [
+        stage ? `阶段=${stage}` : "",
+        syscall ? `syscall=${syscall}` : "",
+        osCode ? `错误码=${osCode}` : "",
+      ]
+        .filter(Boolean)
+        .join("，");
+      if (summary) parts.push(summary);
+    }
+    if (typeof payload.request_id === "string" && payload.request_id.trim().length > 0) {
+      parts.push(`req=${payload.request_id.trim()}`);
+    }
+    return { code, detail: parts.join(" · ") };
   } catch {
     /* 非 JSON 错误响应。 */
   }
@@ -1024,11 +1049,15 @@ export async function confirmNote(input: NoteConfirmInput): Promise<NoteConfirmR
     workspace_id: typeof input.workspace_id === "string" ? input.workspace_id : "",
     rel_path: typeof input.rel_path === "string" ? input.rel_path : "",
   };
+  const approvalId = typeof input.approval_id === "string" && input.approval_id.trim().length > 0
+    ? { approval_id: input.approval_id.trim() }
+    : {};
   return requestJson<NoteConfirmResult>("/api/admin/notes/confirm", {
     method: "POST",
     body: JSON.stringify(input.mode === "patch" || typeof input.target_text === "string"
       ? {
           ...target,
+          ...approvalId,
           mode: "patch",
           scope: input.scope,
           target_text: input.target_text,
@@ -1038,9 +1067,10 @@ export async function confirmNote(input: NoteConfirmInput): Promise<NoteConfirmR
         }
       : {
           ...target,
+          ...approvalId,
           ...(typeof input.scope === "string" && input.scope.length > 0 ? { scope: input.scope } : {}),
           content: typeof input.content === "string" ? input.content : "",
-          mode: input.mode === "append" ? "append" : "create",
+          ...(input.mode !== undefined ? { mode: input.mode } : {}),
         }),
   });
 }
@@ -1265,6 +1295,7 @@ const TOOL_STATUSES: readonly TraceStepStatus[] = [
 
 export interface StreamOutcome {
   aborted: boolean;
+  interrupted?: boolean;
 }
 
 function toolStepFromPayload(payload: unknown, fallbackStatus: TraceStepStatus): TraceStep | null {
@@ -1370,6 +1401,18 @@ export async function streamChat(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let sawTerminal = false;
+  const trackedHandlers: ChatStreamHandlers = {
+    ...handlers,
+    onDone: (payload) => {
+      sawTerminal = true;
+      handlers.onDone?.(payload);
+    },
+    onError: (reason) => {
+      sawTerminal = true;
+      handlers.onError?.(reason);
+    },
+  };
 
   try {
     for (;;) {
@@ -1378,14 +1421,14 @@ export async function streamChat(
       buffer += decoder.decode(chunk.value, { stream: true });
       let boundary = buffer.indexOf("\n\n");
       while (boundary >= 0) {
-        dispatchSseBlock(buffer.slice(0, boundary), handlers);
+        dispatchSseBlock(buffer.slice(0, boundary), trackedHandlers);
         buffer = buffer.slice(boundary + 2);
         boundary = buffer.indexOf("\n\n");
       }
     }
     buffer += decoder.decode();
-    if (buffer.trim().length > 0) dispatchSseBlock(buffer, handlers);
-    return { aborted: false };
+    if (buffer.trim().length > 0) dispatchSseBlock(buffer, trackedHandlers);
+    return { aborted: false, interrupted: !sawTerminal };
   } catch (error) {
     if (signal.aborted) return { aborted: true };
     throw error;

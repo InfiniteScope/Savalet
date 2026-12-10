@@ -250,8 +250,17 @@ export async function applyOfficialPluginSettings(
   ));
 }
 
-export function createIpcClient(config: SavaletAppConfig): SavaletdClient {
-  return createHttpSavaletdClient(config.ipc.endpoint, { timeout_ms: 10_000 });
+export function createIpcClient(
+  config: SavaletAppConfig,
+  env: Record<string, string | undefined> = process.env,
+): SavaletdClient {
+  const token = typeof env.SAVALET_IPC_TOKEN === "string" && env.SAVALET_IPC_TOKEN.trim().length > 0
+    ? env.SAVALET_IPC_TOKEN.trim()
+    : undefined;
+  return createHttpSavaletdClient(config.ipc.endpoint, {
+    timeout_ms: 10_000,
+    ...(token ? { auth_token: token } : {}),
+  });
 }
 
 export function createLlmGateway(
@@ -320,6 +329,8 @@ export function createOrchestratorDeps(
 export interface PendingApproval {
   call_id: string;
   tool_name: string;
+  approval_id?: string;
+  expected_sha256?: string;
   arguments: Record<string, unknown>;
   approval_kind?: "verifier_run";
   prompt?: string;
@@ -376,10 +387,19 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
         },
       );
       if (!exists) {
-        const { prompt, command_preview, script_preview } = result.content;
+        const { prompt, command_preview, script_preview, expected_sha256, target_sha256, script_sha256 } = result.content;
+        const expectedSha =
+          typeof expected_sha256 === "string" && expected_sha256.length > 0
+            ? expected_sha256
+            : typeof target_sha256 === "string" && target_sha256.length > 0
+              ? target_sha256
+              : typeof script_sha256 === "string" && script_sha256.length > 0
+                ? script_sha256
+                : undefined;
         this.pending.push({
           call_id: typeof call.call_id === "string" ? call.call_id : "",
           tool_name: call.tool_name,
+          ...(expectedSha ? { expected_sha256: expectedSha } : {}),
           ...(call.tool_name === VERIFIER_RUN_TOOL &&
             typeof prompt === "string" && typeof command_preview === "string" && typeof script_preview === "string"
             ? { approval_kind: "verifier_run", prompt, command_preview, script_preview }

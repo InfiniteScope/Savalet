@@ -984,6 +984,25 @@ test("createMcpHttpHandler supports dynamic allowed_scopes getter for newly moun
   });
 });
 
+test("HTTP MCP and context brief deny an explicit empty authorization scope list", async () => {
+  const options = {
+    ipc: makeIpc(),
+    allowed_scopes: ["blog-public", "ws:notes"],
+    authenticate: () => ({ role: "owner" as const, user_id: "owner", allowed_scopes: [] }),
+  };
+  const rpc = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+  await withHttpServer(createMcpHttpHandler(options), async (base) => {
+    const response = await postJson(`${base}/mcp`, rpc);
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: "SCOPE_FORBIDDEN" });
+  });
+  await withHttpServer(createContextBriefHttpHandler(options), async (base) => {
+    const response = await postJson(`${base}/api/context/brief`, { query: "notes" });
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: "SCOPE_FORBIDDEN" });
+  });
+});
+
 test("loadMcpEnvOptions discovers sqlite_path for offline direct-SQLite fallback", () => {
   const opts = loadMcpEnvOptions({
     SAVALET_IPC_ENDPOINT: "http://127.0.0.1:18788",

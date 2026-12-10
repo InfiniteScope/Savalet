@@ -519,10 +519,13 @@ test("chat note writes infer scope and require owner confirmation before writing
     assert.equal(chat.status, 200);
     assert.equal(chat.body.answer.route, "AGENT_LOOP");
     assert.ok(chat.body.answer.warnings.includes("APPROVAL_REQUIRED"));
-    assert.deepEqual(chat.body.approvals, [{
+    assert.equal(chat.body.approvals.length, 1);
+    assert.match(String(chat.body.approvals[0]?.approval_id ?? ""), /^apr_/);
+    const { approval_id: _approvalId, ...approvalWithoutId } = chat.body.approvals[0];
+    assert.deepEqual(approvalWithoutId, {
       call_id: "write", tool_name: "local_notes.write",
       arguments: { workspace_id: DEFAULT_ID, rel_path: relPath, content, scope: "ws:local_notes" },
-    }]);
+    });
     assert.ok(!existsSync(path));
     assert.ok(!checkedPaths.includes(relPath));
 

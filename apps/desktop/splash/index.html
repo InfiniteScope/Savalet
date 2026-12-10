@@ -30,7 +30,13 @@
         </svg>
       </div>
       <h1>Savalet</h1>
-      <p>正在启动本地知识引擎…</p>
+      <p id="startup-status" role="status">正在启动本地知识引擎…</p>
+      <section id="startup-error" class="error-panel" role="alert" hidden>
+        <h2>启动失败</h2>
+        <p id="startup-error-message"></p>
+        <a class="retry" href="?splash=retry">重试</a>
+      </section>
+      <a class="close" href="?splash=close">关闭</a>
     </main>
   </body>
 </html>

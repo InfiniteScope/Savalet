@@ -310,6 +310,13 @@ pub struct RunningDesktopBridge {
     pub url: String,
     pub token: String,
     pub pty: PtyManager,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningDesktopBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 pub async fn start_desktop_bridge(
@@ -331,13 +338,14 @@ pub async fn start_desktop_bridge(
         .local_addr()
         .map_err(|err| format!("读取桌面回环桥地址失败: {err}"))?;
     let router = build_bridge_router(state);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
     Ok(RunningDesktopBridge {
         url: format!("http://127.0.0.1:{}", local_addr.port()),
         token,
         pty,
+        task,
     })
 }
 

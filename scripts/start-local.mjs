@@ -9,7 +9,7 @@
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import process from "node:process";
 import {
@@ -27,6 +27,7 @@ import {
 
 const cwd = process.cwd();
 loadDotEnvFiles(cwd, process.env);
+process.env.SAVALET_IPC_TOKEN ||= randomBytes(32).toString("base64url");
 
 const loaded = loadAppConfig({ cwd, env: process.env });
 const config = loaded.config;
@@ -138,13 +139,28 @@ if (needsEmbedBridge || needsParseBridge) {
 
 function resolveSavaletdBinary() {
   const exe = process.platform === "win32" ? "savaletd.exe" : "savaletd";
-  for (const profile of ["release", "debug"]) {
+  const preferred = process.env.SAVALET_DAEMON_PROFILE;
+  const explicitProfile = preferred === "release" || preferred === "debug" ? preferred : null;
+  const profiles = explicitProfile ? [explicitProfile] : ["release", "debug"];
+  let selected;
+  for (const profile of profiles) {
     const candidate = resolve(cwd, "target", profile, exe);
-    if (existsSync(candidate)) {
-      return { command: candidate, prefixArgs: [] };
+    const stat = statSync(candidate, { throwIfNoEntry: false });
+    if (stat?.isFile() && (!selected || stat.mtimeMs > selected.stat.mtimeMs)) {
+      selected = { candidate, stat };
     }
   }
-  return { command: "cargo", prefixArgs: ["run", "--offline", "-p", "savaletd", "--"] };
+  if (selected) {
+    const mtime = selected.stat.mtime.toISOString();
+    console.log(`[savaletd] 使用二进制文件 ${selected.candidate} (mtime ${mtime})`);
+    savaletLogger.info("launcher", "daemon_binary", "已选择 savaletd 二进制文件", {
+      path: selected.candidate,
+      mtime,
+    });
+    return { command: selected.candidate, prefixArgs: [] };
+  }
+  const profileArgs = explicitProfile === "release" ? ["--release"] : [];
+  return { command: "cargo", prefixArgs: ["run", "--offline", ...profileArgs, "-p", "savaletd", "--"] };
 }
 
 function startSavaletd() {
@@ -165,8 +181,11 @@ function startSavaletd() {
     const child = spawn(bin.command, args, {
       cwd,
       env: daemonEnv,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
+    daemonChild = child;
+    daemonClosed = new Promise((resolveClosed) => child.once("close", resolveClosed));
 
     let settled = false;
     const timer = setTimeout(() => {
@@ -190,7 +209,7 @@ function startSavaletd() {
         if (!settled && line.includes("savaletd listening on")) {
           settled = true;
           clearTimeout(timer);
-          resolveReady(child);
+          resolveReady();
         }
       }
     });
@@ -234,23 +253,60 @@ function startSavaletd() {
 }
 
 let daemonChild = null;
+let daemonClosed = null;
 let appServer = null;
+let shutdownPromise = null;
+let shutdownCode = 0;
 
-async function shutdown() {
-  console.log("\n正在停止 Savalet 服务…");
-  await appServer?.close().catch(() => {});
-  if (daemonChild && !daemonChild.killed) {
-    daemonChild.kill("SIGTERM");
+async function stopDaemon() {
+  const child = daemonChild;
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) {
+    await daemonClosed;
+    return;
   }
-  await bridge?.close().catch(() => {});
-  process.exit(0);
+
+  if (process.platform === "win32") {
+    // Cargo can be the direct child when no binary has been built yet.
+    await new Promise((done) => {
+      const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.once("error", done);
+      killer.once("close", done);
+    });
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+  } else {
+    const signalGroup = (signal) => {
+      try {
+        process.kill(-child.pid, signal);
+      } catch (err) {
+        if (err.code !== "ESRCH") throw err;
+      }
+    };
+    signalGroup("SIGTERM");
+    const escalation = setTimeout(() => signalGroup("SIGKILL"), 2000);
+    await daemonClosed.finally(() => clearTimeout(escalation));
+    return;
+  }
+  await daemonClosed;
+}
+
+function shutdown(exitCode = 0) {
+  shutdownCode = Math.max(shutdownCode, exitCode);
+  shutdownPromise ??= (async () => {
+    console.log("\n正在停止 Savalet 服务…");
+    await Promise.allSettled([stopDaemon(), appServer?.close(), bridge?.close()]);
+    process.exit(shutdownCode);
+  })();
+  return shutdownPromise;
 }
 
 process.once("SIGINT", () => void shutdown());
 process.once("SIGTERM", () => void shutdown());
 
 try {
-  daemonChild = await startSavaletd();
+  await startSavaletd();
   console.log(`[2/3] Rust 数据面 savaletd 已就绪：${config.ipc.endpoint}`);
 
   const started = await startServerFromConfig({
@@ -288,6 +344,5 @@ try {
   console.log("按 Ctrl+C 停止全部服务。");
 } catch (error) {
   console.error("Savalet 启动失败：", error instanceof Error ? error.message : String(error));
-  await shutdown();
-  process.exit(1);
+  await shutdown(1);
 }

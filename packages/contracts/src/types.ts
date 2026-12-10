@@ -97,6 +97,7 @@ export interface ConversationHistoryTurn {
 export interface SessionWindow {
   recent_turns: number;
   summary?: string;
+  attachments_context?: string;
   /** 检查点之后按时间正序保留的最近原文尾窗轮次。 */
   recent_messages?: ConversationHistoryTurn[];
   /** 当前活跃上下文的估算 Token 数。 */
@@ -305,6 +306,8 @@ export interface ToolCall {
   call_id: string;
   tool_name: string;
   arguments: Record<string, unknown>;
+  /** Reason why the model's tool arguments could not be parsed. */
+  arguments_parse_error?: string;
 }
 
 export interface PolicyDecision {
@@ -571,6 +574,28 @@ export interface WorkspaceUnregisterResult {
   removed_files: number;
 }
 
+export interface WorkspaceListDirParams {
+  visible_scopes: string[];
+  workspace_id: string;
+  rel_dir?: string;
+  limit?: number;
+}
+
+export interface WorkspaceListDirResult {
+  workspace_id: string;
+  rel_dir: string;
+  entries: Array<{ rel_path: string; name: string; kind: "file" | "dir"; size_bytes: number }>;
+  truncated: boolean;
+}
+
+export interface FilesystemErrorDetail {
+  stage: string;
+  syscall?: string;
+  code?: string;
+  errno?: number;
+  message?: string;
+}
+
 export interface SavaletdClient {
   health(): Promise<HealthResult>;
   scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult>;
@@ -578,6 +603,7 @@ export interface SavaletdClient {
   unregisterWorkspace?(params: WorkspaceUnregisterParams): Promise<WorkspaceUnregisterResult>;
   configureIndex?(params: IndexConfigureParams): Promise<IndexConfigureResult>;
   listCatalog(params: CatalogListParams): Promise<CatalogListResult>;
+  listDir?(params: WorkspaceListDirParams): Promise<WorkspaceListDirResult>;
   recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;
   searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;
   sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult>;

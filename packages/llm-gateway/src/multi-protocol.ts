@@ -2,6 +2,7 @@ import type { AnswerUsage, ExecutionBudget } from "@savalet/contracts";
 import {
   LlmGatewayError,
   OpenAiCompatibleGateway,
+  StreamOutputBudget,
   assemblePromptMessages,
   assertBudget,
   createActivityTimeoutController,
@@ -383,6 +384,7 @@ export class AnthropicGateway implements LlmGateway {
     let cachedTokens = 0;
     let stopReason: string | null = null;
     let sawData = false;
+    const outputBudget = new StreamOutputBudget();
     const toolMap = new Map<number, { id: string; name: string; json: string }>();
 
     const handleFrame = (rawData: string): void => {
@@ -411,10 +413,13 @@ export class AnthropicGateway implements LlmGateway {
         const idx = typeof parsed.index === "number" ? parsed.index : toolMap.size;
         const block = parsed.content_block;
         if (block.type === "tool_use" && typeof block.name === "string") {
+          const json = isRecord(block.input) && Object.keys(block.input).length > 0
+            ? JSON.stringify(block.input) : "";
+          outputBudget.addArguments(json);
           toolMap.set(idx, {
             id: typeof block.id === "string" ? block.id : `ant_call_${idx}`,
             name: block.name,
-            json: "",
+            json,
           });
         }
       } else if (type === "content_block_delta" && isRecord(parsed.delta)) {
@@ -428,7 +433,10 @@ export class AnthropicGateway implements LlmGateway {
           emitDelta(options.onDelta, "reasoning", delta.thinking);
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
           const current = toolMap.get(idx);
-          if (current) current.json += delta.partial_json;
+          if (current) {
+            outputBudget.addArguments(delta.partial_json);
+            current.json += delta.partial_json;
+          }
         }
       }
     };
@@ -448,6 +456,7 @@ export class AnthropicGateway implements LlmGateway {
           for (;;) {
             const chunk = await reader.read();
             if (chunk.done) break;
+            outputBudget.addStreamBytes(chunk.value.byteLength);
             if (chunk.value && chunk.value.byteLength > 0) {
               notifyStreamActivity(guard, options.onActivity);
             }
@@ -474,6 +483,7 @@ export class AnthropicGateway implements LlmGateway {
       }
       throw new LlmGatewayError("UPSTREAM_ERROR", "Anthropic 流式响应中断", { status: response.status, cause });
     } finally {
+      void reader.cancel().catch(() => {});
       reader.releaseLock();
     }
 
@@ -741,15 +751,16 @@ export class GeminiGateway implements LlmGateway {
           status: response.status,
         });
       }
-      return this.parseChunkList(
-        [data],
+      const assembly = createGeminiAssembly();
+      appendGeminiChunk(assembly, data, toolCodec);
+      return this.finishResponse(
+        assembly,
         response.status,
         budget,
         estimate.input_tokens,
         startedAt,
         options,
         true,
-        toolCodec,
       );
     } finally {
       guard.cleanup();
@@ -768,7 +779,9 @@ export class GeminiGateway implements LlmGateway {
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    const chunks: Record<string, unknown>[] = [];
+    const assembly = createGeminiAssembly();
+    const outputBudget = new StreamOutputBudget();
+    let sawData = false;
 
     const consumeBlock = (block: string): void => {
       const dataLines: string[] = [];
@@ -778,16 +791,18 @@ export class GeminiGateway implements LlmGateway {
       }
       const raw = dataLines.join("\n").trim();
       if (!raw || raw === "[DONE]") return;
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(raw);
-        if (!isRecord(parsed)) return;
-        chunks.push(parsed);
-        const extracted = extractGeminiParts(parsed);
-        emitDelta(options.onDelta, "reasoning", extracted.reasoning);
-        emitDelta(options.onDelta, "text", extracted.text);
+        parsed = JSON.parse(raw);
       } catch {
         // 单帧损坏不终止流
+        return;
       }
+      if (!isRecord(parsed)) return;
+      sawData = true;
+      const extracted = appendGeminiChunk(assembly, parsed, toolCodec, outputBudget);
+      emitDelta(options.onDelta, "reasoning", extracted.reasoning);
+      emitDelta(options.onDelta, "text", extracted.text);
     };
 
     try {
@@ -796,6 +811,7 @@ export class GeminiGateway implements LlmGateway {
           for (;;) {
             const chunk = await reader.read();
             if (chunk.done) break;
+            outputBudget.addStreamBytes(chunk.value.byteLength);
             if (chunk.value && chunk.value.byteLength > 0) {
               notifyStreamActivity(guard, options.onActivity);
             }
@@ -822,55 +838,36 @@ export class GeminiGateway implements LlmGateway {
       }
       throw new LlmGatewayError("UPSTREAM_ERROR", "Gemini 流式响应中断", { status: response.status, cause });
     } finally {
+      void reader.cancel().catch(() => {});
       reader.releaseLock();
     }
 
-    if (chunks.length === 0) {
+    if (!sawData) {
       throw new LlmGatewayError("INVALID_RESPONSE", "Gemini 流式响应无有效帧", {
         status: response.status,
       });
     }
-    return this.parseChunkList(
-      chunks,
+    return this.finishResponse(
+      assembly,
       response.status,
       budget,
       estimatedInput,
       startedAt,
       options,
       false,
-      toolCodec,
     );
   }
 
-  private parseChunkList(
-    chunks: Record<string, unknown>[],
+  private finishResponse(
+    assembly: GeminiAssembly,
     status: number,
     budget: ExecutionBudget,
     estimatedInput: number,
     startedAt: number,
     options: GatewayRequestOptions,
     emitAtEnd: boolean,
-    toolCodec: ToolNameCodec,
   ): GatewayResponse {
-    let text = "";
-    let reasoning = "";
-    const toolCalls: LlmToolCall[] = [];
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cachedTokens = 0;
-
-    for (const chunk of chunks) {
-      const extracted = extractGeminiParts(chunk, toolCodec);
-      text += extracted.text;
-      reasoning += extracted.reasoning;
-      toolCalls.push(...extracted.toolCalls);
-      if (isRecord(chunk.usageMetadata)) {
-        const u = chunk.usageMetadata;
-        inputTokens = nonNegInt(u.promptTokenCount, inputTokens);
-        outputTokens = nonNegInt(u.candidatesTokenCount, outputTokens);
-        cachedTokens = nonNegInt(u.cachedContentTokenCount, cachedTokens);
-      }
-    }
+    const { text, reasoning, toolCalls, inputTokens, outputTokens, cachedTokens } = assembly;
 
     if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
       throw new LlmGatewayError("INVALID_RESPONSE", "Gemini 响应既没有正文也没有工具调用", { status });
@@ -918,9 +915,45 @@ export class GeminiGateway implements LlmGateway {
   }
 }
 
+interface GeminiAssembly {
+  text: string;
+  reasoning: string;
+  toolCalls: LlmToolCall[];
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+}
+
+function createGeminiAssembly(): GeminiAssembly {
+  return { text: "", reasoning: "", toolCalls: [], inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+}
+
+function appendGeminiChunk(
+  assembly: GeminiAssembly,
+  chunk: Record<string, unknown>,
+  toolCodec: ToolNameCodec,
+  outputBudget?: StreamOutputBudget,
+) {
+  const extracted = extractGeminiParts(chunk, toolCodec, assembly.toolCalls.length);
+  for (const call of extracted.toolCalls) {
+    if (outputBudget) outputBudget.addArguments(JSON.stringify(call.arguments));
+    assembly.toolCalls.push(call);
+  }
+  assembly.text += extracted.text;
+  assembly.reasoning += extracted.reasoning;
+  if (isRecord(chunk.usageMetadata)) {
+    const usage = chunk.usageMetadata;
+    assembly.inputTokens = nonNegInt(usage.promptTokenCount, assembly.inputTokens);
+    assembly.outputTokens = nonNegInt(usage.candidatesTokenCount, assembly.outputTokens);
+    assembly.cachedTokens = nonNegInt(usage.cachedContentTokenCount, assembly.cachedTokens);
+  }
+  return extracted;
+}
+
 function extractGeminiParts(
   payload: Record<string, unknown>,
-  toolCodec?: ToolNameCodec,
+  toolCodec: ToolNameCodec,
+  callOffset: number,
 ): {
   text: string;
   reasoning: string;
@@ -934,7 +967,7 @@ function extractGeminiParts(
   let reasoning = "";
   const toolCalls: LlmToolCall[] = [];
 
-  parts.forEach((part, index) => {
+  parts.forEach((part) => {
     if (!isRecord(part)) return;
     if (typeof part.text === "string") {
       if (part.thought === true) {
@@ -945,8 +978,8 @@ function extractGeminiParts(
     }
     if (isRecord(part.functionCall) && typeof part.functionCall.name === "string") {
       toolCalls.push({
-        call_id: `gem_call_${Date.now()}_${index}`,
-        tool_name: toolCodec ? toolCodec.fromWire(part.functionCall.name) : part.functionCall.name,
+        call_id: `gem_call_${Date.now()}_${callOffset + toolCalls.length}`,
+        tool_name: toolCodec.fromWire(part.functionCall.name),
         arguments: isRecord(part.functionCall.args) ? part.functionCall.args : {},
       });
     }

@@ -60,6 +60,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let policy = config::load_policy(args.policy.as_deref())?;
     let embedder = build_embedder(&runtime)?;
     let parser = build_document_parser(&runtime)?;
+    let ipc_token = match std::env::var("SAVALET_IPC_TOKEN") {
+        Ok(token) => Some(token),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => return Err("SAVALET_IPC_TOKEN 必须是 UTF-8".into()),
+    };
 
     // 先绑定端口拿到实际地址（支持 port=0 的测试场景），再初始化数据库与索引。
     let listener = tokio::net::TcpListener::bind(runtime.bind_addr).await?;
@@ -77,12 +82,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
     std::io::stdout().flush()?;
     start_startup_reconcile(Arc::clone(&daemon));
 
-    if runtime.watcher_enabled {
-        start_watcher(Arc::clone(&daemon), Arc::clone(&policy), &runtime);
-    }
+    let watcher = runtime
+        .watcher_enabled
+        .then(|| start_watcher(&daemon, policy, &runtime))
+        .flatten();
     start_reconciler(Arc::clone(&daemon), &runtime);
 
-    server::serve(daemon, listener).await?;
+    let result = server::serve(daemon, listener, ipc_token).await;
+    if let Some(watcher) = watcher {
+        watcher.stop();
+    }
+    result?;
     Ok(())
 }
 
@@ -99,10 +109,10 @@ fn start_startup_reconcile(daemon: Arc<Daemon>) {
 }
 
 fn start_watcher(
-    daemon: Arc<Daemon>,
+    daemon: &Arc<Daemon>,
     policy: Arc<savalet_security::SecurityPolicy>,
     runtime: &RuntimeConfig,
-) {
+) -> Option<Arc<savalet_watcher::WatcherHandle>> {
     match savalet_watcher::start_watcher(
         daemon.workspace_roots(),
         policy,
@@ -113,10 +123,16 @@ fn start_watcher(
                 eprintln!("savaletd: 文件监听警告：{warning}");
             }
 
+            let handle = Arc::new(handle);
+            let consumer = Arc::clone(&handle);
+            let weak_daemon = Arc::downgrade(daemon);
             let result = std::thread::Builder::new()
                 .name("savalet-watcher-consumer".to_string())
                 .spawn(move || {
-                    while let Some(event) = handle.recv() {
+                    while let Some(event) = consumer.recv() {
+                        let Some(daemon) = weak_daemon.upgrade() else {
+                            break;
+                        };
                         // 监听只负责标脏；真正扫描与索引在这里串行执行。
                         if let Err(err) = daemon.scan_workspace(
                             &event.workspace_id,
@@ -132,10 +148,14 @@ fn start_watcher(
 
             if let Err(err) = result {
                 eprintln!("savaletd: 无法启动监听消费线程：{err}");
+                return None;
             }
+            daemon.attach_watcher(Arc::clone(&handle));
+            Some(handle)
         }
         Err(err) => {
             eprintln!("savaletd: 文件监听未启动，将依赖手动/定期对账：{err}");
+            None
         }
     }
 }

@@ -159,6 +159,7 @@ export interface AnnotationLookupService {
 
 export interface OrchestratorDeps {
   ipc: SavaletdClient;
+  signal?: AbortSignal;
   llm?: LlmGateway;
   tools?: ToolRuntime;
   /** Workspace and capability guidance for owner prompts and the agent loop. */

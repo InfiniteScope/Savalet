@@ -380,6 +380,16 @@ export class ToolRuntime {
       };
     }
 
+    if (call.arguments_parse_error !== undefined) {
+      return {
+        call_id: callId,
+        status: "failed",
+        content: { reason_code: "INVALID_ARGUMENTS" },
+        evidence_ids: [],
+        truncated: false,
+      };
+    }
+
     if (targetError !== undefined) {
       return {
         call_id: callId,

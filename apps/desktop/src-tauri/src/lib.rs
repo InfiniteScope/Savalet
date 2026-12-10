@@ -10,33 +10,40 @@ pub mod bridge;
 pub mod pty;
 pub mod sidecar;
 
-use crate::bridge::start_desktop_bridge;
-use crate::pty::PtyManager;
+use crate::bridge::{RunningDesktopBridge, start_desktop_bridge};
 use crate::sidecar::{resolve_repo_root, SidecarSupervisor};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tauri::{Manager, WebviewWindowBuilder, WindowEvent};
+use tauri::webview::PageLoadEvent;
+use tauri::{Manager, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 struct DesktopRuntimeState {
     closing: AtomicBool,
+    launching: AtomicBool,
+    splash_url: OnceLock<Url>,
+    startup_error: Mutex<Option<String>>,
     resources: Mutex<DesktopResources>,
 }
 
 #[derive(Default)]
 struct DesktopResources {
-    pty: Option<PtyManager>,
+    bridge: Option<RunningDesktopBridge>,
     sidecar: Option<SidecarSupervisor>,
 }
 
 impl DesktopRuntimeState {
     fn shutdown_all(&self) {
         self.closing.store(true, Ordering::Release);
-        let DesktopResources { pty, sidecar } =
+        self.stop_resources();
+    }
+
+    fn stop_resources(&self) {
+        let DesktopResources { bridge, sidecar } =
             std::mem::take(&mut *self.resources.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(pty) = pty {
-            pty.shutdown();
+        if let Some(bridge) = bridge {
+            bridge.pty.shutdown();
         }
         if let Some(sidecar) = sidecar {
             sidecar.shutdown();
@@ -66,10 +73,161 @@ fn resolve_writable_webview_dir(app: &tauri::App) -> Option<PathBuf> {
     None
 }
 
+fn render_startup_error(window: &WebviewWindow, reason: &str) {
+    let reason = serde_json::to_string(reason).expect("serialize startup error");
+    let script = format!(
+        "document.querySelector('#startup-status').hidden = true;
+         document.querySelector('#startup-error-message').textContent = {reason};
+         document.querySelector('#startup-error').hidden = false;"
+    );
+    let _ = window.eval(&script);
+}
+
+fn launch_from_splash(window: WebviewWindow, state: Arc<DesktopRuntimeState>) {
+    if state.closing.load(Ordering::Acquire) || state.launching.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    state.startup_error.lock().unwrap().take();
+    let _ = window.eval(
+        "document.querySelector('#startup-error').hidden = true;
+         document.querySelector('#startup-status').hidden = false;",
+    );
+
+    tauri::async_runtime::spawn(async move {
+        if let Err(reason) = launch_workbench(&window, &state).await {
+            eprintln!("[savalet-desktop] {reason}");
+            let cleanup = Arc::clone(&state);
+            let _ = tokio::task::spawn_blocking(move || cleanup.stop_resources()).await;
+            *state.startup_error.lock().unwrap() = Some(reason.clone());
+            state.launching.store(false, Ordering::Release);
+            if !state.closing.load(Ordering::Acquire) {
+                if let Some(splash) = state.splash_url.get() {
+                    if window.url().as_ref().is_ok_and(|url| url == splash) {
+                        render_startup_error(&window, &reason);
+                    } else if let Err(err) = window.navigate(splash.clone()) {
+                        eprintln!("[savalet-desktop] 无法返回启动页面: {err}");
+                    }
+                }
+            }
+        } else {
+            state.launching.store(false, Ordering::Release);
+        }
+    });
+}
+
+async fn launch_workbench(window: &WebviewWindow, state: &DesktopRuntimeState) -> Result<(), String> {
+    let bridge = start_desktop_bridge(Some(window.clone()))
+        .await
+        .map_err(|err| format!("启动回环桌面桥失败: {err}"))?;
+    let supervisor = {
+        let mut resources = state.resources.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let supervisor = SidecarSupervisor::start(&bridge.url, &bridge.token)
+            .map_err(|err| format!("启动本地 Savalet 引擎失败: {err}"))?;
+        resources.bridge = Some(bridge);
+        resources.sidecar = Some(supervisor.clone());
+        supervisor
+    };
+    let target = Url::parse(&supervisor.server_url)
+        .map_err(|err| format!("本地工作台地址无效: {err}"))?;
+    tokio::task::spawn_blocking(move || supervisor.wait_until_ready(Duration::from_secs(60)))
+        .await
+        .map_err(|err| format!("等待本地服务线程异常中止: {err}"))??;
+    if state.closing.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    open_workbench(window, target).await
+}
+
+#[cfg(not(windows))]
+async fn open_workbench(window: &WebviewWindow, target: Url) -> Result<(), String> {
+    window
+        .navigate(target)
+        .map_err(|err| format!("打开本地工作台失败: {err}"))
+}
+
+#[cfg(windows)]
+async fn open_workbench(window: &WebviewWindow, target: Url) -> Result<(), String> {
+    use tokio::sync::oneshot;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    };
+    use webview2_com::NavigationCompletedEventHandler;
+
+    let (installed, installation) = oneshot::channel();
+    let (completed, completion) = oneshot::channel();
+    // WebView2 exposes the actual page load result through its completion event.
+    window
+        .with_webview(move |platform| {
+            let mut completed = Some(completed);
+            let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut success = Default::default();
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    // This callback runs on the WebView2 controller's UI thread.
+                    unsafe {
+                        args.IsSuccess(&mut success)?;
+                        args.WebErrorStatus(&mut status)?;
+                    }
+                    if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                        if let Some(completed) = completed.take() {
+                            let result = if success.as_bool() {
+                                Ok(())
+                            } else {
+                                Err(format!("打开本地工作台失败 (WebView2 {})", status.0))
+                            };
+                            let _ = completed.send(result);
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            // with_webview runs on the UI thread which owns the controller.
+            let result = unsafe {
+                platform.controller().CoreWebView2().and_then(|webview| {
+                    let mut token = 0;
+                    webview.add_NavigationCompleted(&handler, &mut token)?;
+                    if installed.send(token).is_err() {
+                        webview.remove_NavigationCompleted(token)?;
+                    }
+                    Ok(())
+                })
+            };
+            if let Err(err) = result {
+                eprintln!("[savalet-desktop] 无法监听 WebView2 导航: {err}");
+            }
+        })
+        .map_err(|err| format!("初始化工作台导航失败: {err}"))?;
+
+    let token = tokio::time::timeout(Duration::from_secs(5), installation)
+        .await
+        .map_err(|_| "等待 WebView2 导航初始化超时".to_string())?
+        .map_err(|_| "无法监听 WebView2 导航".to_string())?;
+    let result = match window.navigate(target) {
+        Ok(()) => tokio::time::timeout(Duration::from_secs(15), completion)
+            .await
+            .map_err(|_| "打开本地工作台超时".to_string())
+            .and_then(|result| result.map_err(|_| "工作台导航中止".to_string()))
+            .and_then(|result| result),
+        Err(err) => Err(format!("打开本地工作台失败: {err}")),
+    };
+    let _ = window.with_webview(move |platform| unsafe {
+        if let Ok(webview) = platform.controller().CoreWebView2() {
+            let _ = webview.remove_NavigationCompleted(token);
+        }
+    });
+    result
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let runtime_state = Arc::new(DesktopRuntimeState {
         closing: AtomicBool::new(false),
+        launching: AtomicBool::new(false),
+        splash_url: OnceLock::new(),
+        startup_error: Mutex::new(None),
         resources: Mutex::new(DesktopResources::default()),
     });
     let setup_state = Arc::clone(&runtime_state);
@@ -84,68 +242,58 @@ pub fn run() {
                 if let Some(data_dir) = resolve_writable_webview_dir(app) {
                     builder = builder.data_directory(data_dir);
                 }
-                builder.build()?;
-            }
-
-            let handle = app.handle().clone();
-            let window = app.get_webview_window("main");
-            let state = Arc::clone(&setup_state);
-            tauri::async_runtime::spawn(async move {
-                let bridge = match start_desktop_bridge(window).await {
-                    Ok(b) => b,
-                    Err(err) => {
-                        eprintln!("[savalet-desktop] 启动回环桌面桥失败: {err}");
-                        return;
-                    }
-                };
-                let supervisor = {
-                    let mut resources = state.resources.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.closing.load(Ordering::Acquire) {
-                        return;
-                    }
-                    resources.pty = Some(bridge.pty.clone());
-                    match SidecarSupervisor::start(&bridge.url, &bridge.token) {
-                        Ok(supervisor) => {
-                            resources.sidecar = Some(supervisor.clone());
-                            supervisor
+                let navigation = Arc::clone(&setup_state);
+                let handle = app.handle().clone();
+                let page_load = Arc::clone(&setup_state);
+                builder
+                    .on_navigation(move |url| {
+                        let action = match url.query() {
+                            Some("splash=retry") => "retry",
+                            Some("splash=close") => "close",
+                            _ => return true,
+                        };
+                        let mut source = url.clone();
+                        source.set_query(None);
+                        if navigation.splash_url.get() != Some(&source) {
+                            return true;
                         }
-                        Err(err) => {
-                            eprintln!("[savalet-desktop] 启动本地 Savalet 引擎失败: {err}");
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let state = Arc::clone(&navigation);
+                            tauri::async_runtime::spawn(async move {
+                                if window.url().ok().as_ref() != Some(&source) {
+                                    return;
+                                }
+                                if action == "close" {
+                                    let _ = window.close();
+                                } else {
+                                    let can_retry = state.startup_error.lock().unwrap().is_some();
+                                    if can_retry {
+                                        launch_from_splash(window, state);
+                                    }
+                                }
+                            });
+                        }
+                        false
+                    })
+                    .on_page_load(move |window, page| {
+                        if page.event() != PageLoadEvent::Finished
+                            || !matches!(
+                                (page.url().scheme(), page.url().host_str()),
+                                ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
+                            )
+                        {
                             return;
                         }
-                    }
-                };
-                let target_url = supervisor.server_url.clone();
-
-                let ready = tokio::task::spawn_blocking(move || {
-                    supervisor.wait_until_ready(Duration::from_secs(60))
-                })
-                .await
-                .unwrap_or_else(|_| Err("等待本地服务线程异常中止".to_string()));
-
-                if state.closing.load(Ordering::Acquire) {
-                    return;
-                }
-                match ready {
-                    Ok(()) => {
-                        if let Some(window) = handle.get_webview_window("main") {
-                            if let Ok(parsed) = tauri::Url::parse(&target_url) {
-                                let _ = window.navigate(parsed);
+                        if page_load.splash_url.set(page.url().clone()).is_ok() {
+                            launch_from_splash(window, Arc::clone(&page_load));
+                        } else if page_load.splash_url.get() == Some(page.url()) {
+                            if let Some(reason) = page_load.startup_error.lock().unwrap().as_deref() {
+                                render_startup_error(&window, reason);
                             }
                         }
-                    }
-                    Err(reason) => {
-                        eprintln!("[savalet-desktop] {reason}");
-                        if let Some(window) = handle.get_webview_window("main") {
-                            let safe_json = serde_json::to_string(&reason).unwrap_or_else(|_| "\"启动失败\"".to_string());
-                            let script = format!(
-                                "document.querySelectorAll('.splash p').forEach(el => {{ el.textContent = {safe_json}; }});"
-                            );
-                            let _ = window.eval(&script);
-                        }
-                    }
-                }
-            });
+                    })
+                    .build()?;
+            }
             Ok(())
         })
         .on_window_event(move |window, event| {

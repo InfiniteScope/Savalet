@@ -277,7 +277,7 @@ impl SqliteIndex {
         content_hash: &str,
         expected_fingerprint: Option<&str>,
     ) -> Result<Option<String>, IndexError> {
-        let conn = self.catalog.conn()?;
+        let conn = self.catalog.read_conn()?;
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT text, parser_fingerprint FROM parsed_documents
@@ -453,6 +453,19 @@ impl SqliteIndex {
         {
             let mut conn = self.catalog.conn()?;
             let tx = conn.transaction()?;
+            // A newer scan may supersede this file while embedding is in flight.
+            let updated = tx.execute(
+                "UPDATE files SET index_state = 'indexed', indexed_at = ?2, error_message = NULL
+                 WHERE file_id = ?1 AND content_hash = ?3 AND rel_path = ?4
+                   AND index_state <> 'deleted' AND EXISTS (
+                     SELECT 1 FROM workspaces w
+                     WHERE w.workspace_id = files.workspace_id AND w.default_depth <> 'catalog-only'
+                   )",
+                params![file.file_id, now_iso(), file.content_hash, file.rel_path],
+            )?;
+            if updated == 0 {
+                return Ok(());
+            }
             delete_chunks(&tx, &file.file_id)?;
 
             if let Some((parser_used, parser_fingerprint)) = &parsed_to_store {
@@ -523,18 +536,7 @@ impl SqliteIndex {
                 }
             }
 
-            // A newer scan may supersede this file while embedding is in flight.
-            let updated = tx.execute(
-                "UPDATE files SET index_state = 'indexed', indexed_at = ?2, error_message = NULL
-                 WHERE file_id = ?1 AND content_hash = ?3 AND index_state <> 'deleted' AND EXISTS (
-                    SELECT 1 FROM workspaces w
-                    WHERE w.workspace_id = files.workspace_id AND w.default_depth <> 'catalog-only'
-                 )",
-                params![file.file_id, now_iso(), file.content_hash],
-            )?;
-            if updated > 0 {
-                tx.commit()?;
-            }
+            tx.commit()?;
         }
 
         Ok(())
@@ -584,7 +586,7 @@ impl SqliteIndex {
         sql.push_str(" ORDER BY bm25(chunk_fts) ASC, c.id ASC LIMIT ?");
         values.push(Value::Integer(i64::from(limit)));
 
-        let conn = self.catalog.conn()?;
+        let conn = self.catalog.read_conn()?;
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values.iter()), row_to_chunk)?;
 
@@ -636,7 +638,7 @@ impl SqliteIndex {
             values.push(Value::Text(workspace_id.to_string()));
         }
 
-        let conn = self.catalog.conn()?;
+        let conn = self.catalog.read_conn()?;
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values.iter()))?;
 
@@ -979,7 +981,7 @@ impl SqliteIndex {
             placeholders(file_ids.len())
         );
         let values: Vec<Value> = file_ids.into_iter().map(Value::Text).collect();
-        let conn = self.catalog.conn()?;
+        let conn = self.catalog.read_conn()?;
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values.iter()))?;
 

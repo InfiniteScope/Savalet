@@ -78,6 +78,7 @@ export function TerminalDock({
     if (!open || !activeId) return;
     let cancelled = false;
     let inFlight = false;
+    let consecutiveFailures = 0;
     let timer: number | null = null;
 
     const scheduleNext = (delayMs: number) => {
@@ -96,9 +97,11 @@ export function TerminalDock({
         const cursor = cursorsRef.current[activeId] ?? 0;
         const page = await fetchDesktopPtyOutput(activeId, cursor);
         if (cancelled) return;
+        consecutiveFailures = 0;
         cursorsRef.current[activeId] = page.next_cursor;
-        if (page.chunks.length > 0) {
-          const appended = stripAnsi(page.chunks.map((chunk) => chunk.data).join(""));
+        if (page.dropped || page.chunks.length > 0) {
+          const gapBanner = page.dropped ? "\n[输出过快，部分较早日志已被终端缓冲区回收]\n" : "";
+          const appended = `${gapBanner}${stripAnsi(page.chunks.map((chunk) => chunk.data).join(""))}`;
           if (appended.length > 0) {
             setOutputs((prev) => {
               const merged = `${prev[activeId] ?? ""}${appended}`;
@@ -118,10 +121,13 @@ export function TerminalDock({
           ),
         );
       } catch {
-        // 终端关闭期间忽略单次轮询失败
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 3 && !cancelled) {
+          setError("终端输出通道暂时断开，正在尝试重新连接…");
+        }
       } finally {
         inFlight = false;
-        scheduleNext(500);
+        scheduleNext(consecutiveFailures >= 3 ? 1500 : 500);
       }
     };
 

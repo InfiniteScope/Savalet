@@ -42,7 +42,7 @@ pub struct ResolvedPath {
     pub rel_path: String,
 }
 
-fn deny(reason: PolicyReasonCode) -> PathCheckOutcome {
+pub(crate) fn deny(reason: PolicyReasonCode) -> PathCheckOutcome {
     PathCheckOutcome {
         allowed: false,
         resolved_rel_path: None,
@@ -50,7 +50,7 @@ fn deny(reason: PolicyReasonCode) -> PathCheckOutcome {
     }
 }
 
-fn scope_allowed(workspace: &WorkspaceRoot, visible_scopes: &[String]) -> bool {
+pub(crate) fn scope_allowed(workspace: &WorkspaceRoot, visible_scopes: &[String]) -> bool {
     !visible_scopes.is_empty() && visible_scopes.iter().any(|s| s == &workspace.visibility)
 }
 
@@ -115,7 +115,7 @@ pub fn normalize_relative_path(
     if policy.has_ignored_component(&rel) {
         return Err(deny(PolicyReasonCode::PathForbidden));
     }
-    if policy.is_forbidden_rel_path(&rel) {
+    if rel.split(['/', '\\']).any(|part| policy.is_forbidden_filename(part)) {
         return Err(deny(PolicyReasonCode::PathForbidden));
     }
 

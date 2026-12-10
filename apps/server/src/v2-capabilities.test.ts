@@ -208,6 +208,7 @@ test("G1: external MCP and Context Brief calls record persistent telemetry and i
 test("G2, G3, G4: attachment upload/injection, allowlisted model override, and read_only tightening", async () => {
   const seenTiers: Array<ExecutionBudget["model_tier"]> = [];
   const seenSummaries: string[] = [];
+  const seenAttachments: string[] = [];
   const seenWriteToolsCount: number[] = [];
 
   const mockLlm: LlmGateway = {
@@ -234,6 +235,7 @@ test("G2, G3, G4: attachment upload/injection, allowlisted model override, and r
     llm: mockLlm,
     handler: async (ctx, deps): Promise<Answer> => {
       seenSummaries.push(ctx.session_window?.summary ?? "");
+      seenAttachments.push(ctx.session_window?.attachments_context ?? "");
       const writeTools = deps.tools
         .listTools()
         .filter((t) => t.action.includes("write") || t.name.includes("write"));
@@ -355,9 +357,11 @@ test("G2, G3, G4: attachment upload/injection, allowlisted model override, and r
     assert.equal(chatRes.status, 200);
     assert.equal(seenTiers.at(-1), "main");
     assert.equal(seenWriteToolsCount.at(-1), 0);
-    assert.match(seenSummaries.at(-1) ?? "", /不可信参考资料/);
-    assert.match(seenSummaries.at(-1) ?? "", /paper-notes\.md/);
-    assert.match(seenSummaries.at(-1) ?? "", /动态图持久社区核心笔记/);
+    // 附件内容必须严格放入 attachments_context（dynamic_suffix / user 角色），不得混入 system summary！
+    assert.doesNotMatch(seenSummaries.at(-1) ?? "", /不可信参考资料|动态图持久社区核心笔记/);
+    assert.match(seenAttachments.at(-1) ?? "", /不可信参考资料/);
+    assert.match(seenAttachments.at(-1) ?? "", /paper-notes\.md/);
+    assert.match(seenAttachments.at(-1) ?? "", /动态图持久社区核心笔记/);
 
     // Guest cannot escalate model_override or permission_mode
     const guestChat = await fetch(`${server.url}/api/chat`, {

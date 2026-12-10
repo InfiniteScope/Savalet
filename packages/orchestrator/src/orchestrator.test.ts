@@ -11,7 +11,7 @@ import {
   type ToolResult,
   type UserProfileEntry,
 } from "@savalet/contracts";
-import { LlmGatewayError, MockLlmGateway } from "@savalet/llm-gateway";
+import { assembleOpenAiMessages, LlmGatewayError, MockLlmGateway } from "@savalet/llm-gateway";
 import { createAnnotationStore } from "@savalet/annotations";
 import { SlidingWindowRateLimiter } from "@savalet/policy-core";
 import { ToolRuntime } from "@savalet/tool-runtime";
@@ -727,6 +727,136 @@ test("AGENT_LOOP reports repeated policy denial and includes evidence only when 
         assert.equal(answer.text, denial);
       }
     });
+  }
+});
+
+test("AGENT_LOOP aborts before generation and between or immediately before tool calls", async (t) => {
+  for (const abortAt of ["before_model", "during_model", "tool_start", "between_tools"] as const) {
+    await t.test(abortAt, async () => {
+      const controller = new AbortController();
+      if (abortAt === "before_model") controller.abort();
+      const tool = { tool_name: "knowledge.test", arguments: {} };
+      const runtime = new ToolRuntime();
+      let invocations = 0;
+      runtime.register({
+        name: tool.tool_name, action: "knowledge.search", resolveTarget: () => ({}),
+        async execute() {
+          invocations += 1;
+          if (abortAt === "between_tools") controller.abort();
+          return { call_id: "", status: "success", content: {}, evidence_ids: [], truncated: false };
+        },
+      });
+      const llm = new MockLlmGateway({
+        handler({ options }) {
+          assert.equal(options.signal?.aborted, false);
+          if (abortAt === "during_model") {
+            controller.abort();
+            assert.equal(options.signal?.aborted, true);
+            return new Promise(() => {});
+          }
+          return { tool_calls: [{ ...tool, call_id: "first" }, { ...tool, call_id: "second" }] };
+        },
+      });
+      const answer = await handleRequest({ ...ownerCtx("inspect notes"), interaction_mode: "work" }, {
+        ipc: makeDataset(), llm, tools: runtime, signal: controller.signal,
+        onTrace: (event) => {
+          if (abortAt === "tool_start" && event.type === "tool_start" && event.tool_name === tool.tool_name) {
+            controller.abort();
+          }
+        },
+      });
+      assert.equal(llm.callCount, abortAt === "before_model" ? 0 : 1);
+      assert.equal(invocations, abortAt === "between_tools" ? 1 : 0);
+      assert.ok(answer.warnings.includes("ABORTED"));
+      assert.match(answer.text, /已取消/);
+    });
+  }
+});
+
+test("AGENT_LOOP stops on consecutive identical failures and preserves tools with different targets or errors", async () => {
+  const runtime = new ToolRuntime();
+  const seen: Array<[unknown, unknown]> = [];
+  runtime.register({
+    name: "knowledge.test", action: "knowledge.search", resolveTarget: () => ({}),
+    async execute(_ctx, args) {
+      seen.push([args.rel_path, args.reason]);
+      return {
+        call_id: "", status: "failed", content: { reason_code: args.reason }, evidence_ids: [], truncated: false,
+      };
+    },
+  });
+  const call = (call_id: string, rel_path: string, reason: string) => ({
+    call_id, tool_name: "knowledge.test", arguments: { rel_path, reason },
+  });
+  const llm = new MockLlmGateway({
+    replies: [
+      { tool_calls: [call("a", "one.md", "EACCES"), call("b", "other.md", "EACCES"), call("c", "other.md", "EBUSY")] },
+      { tool_calls: [call("d", "other.md", "EBUSY"), call("e", "other.md", "EBUSY")] },
+      { text: "This extra step should not run" },
+    ],
+  });
+  const answer = await handleRequest({ ...ownerCtx("inspect notes"), interaction_mode: "work" }, {
+    ipc: makeDataset(), llm, tools: runtime,
+  });
+  assert.deepEqual(seen, [["one.md", "EACCES"], ["other.md", "EACCES"], ["other.md", "EBUSY"], ["other.md", "EBUSY"]]);
+  assert.equal(llm.callCount, 2);
+  assert.ok(answer.warnings.includes("TOOL_FAILED_REPEATED"));
+  assert.match(answer.text, /连续两次返回相同错误/);
+  assert.doesNotMatch(answer.text, /预算上限/);
+});
+
+test("AGENT_LOOP enforces its call cap and checks its deadline between tools in the same response", async () => {
+  const tool = { tool_name: "knowledge.test", arguments: {} };
+  const context = { ...ownerCtx("inspect notes"), interaction_mode: "work" as const };
+  for (const deadline of [false, true]) {
+    let clock = 0;
+    let invoked = 0;
+    const runtime = new ToolRuntime();
+    runtime.register({
+      name: tool.tool_name, action: "knowledge.search", resolveTarget: () => ({}),
+      async execute() {
+        invoked += 1;
+        if (deadline) clock += 1_000_000;
+        return { call_id: "", status: "success", content: {}, evidence_ids: [], truncated: false };
+      },
+    });
+    const llm = new MockLlmGateway({
+      replies: [{ tool_calls: Array.from({ length: 26 }, (_, i) => ({ ...tool, call_id: String(i) })) }],
+    });
+    const answer = await handleRequest(context, { ipc: makeDataset(), llm, tools: runtime, now: () => clock });
+    assert.equal(invoked, deadline ? 1 : 24);
+    assert.ok(answer.warnings.includes(deadline ? "TIMEOUT" : "TOOL_CALL_LIMIT_REACHED"));
+  }
+});
+
+test("RAG and AGENT_LOOP isolate both explicit and legacy attachments in the user suffix", async () => {
+  const attachment = "attachment-start\n" + "x".repeat(10000) + "\nattachment-within-budget\n" +
+    "y".repeat(2500) + "\nattachment-over-budget";
+  for (const [interaction_mode, legacy, withHits] of [
+    ["chat", false, true], ["chat", true, false], ["work", false, false],
+  ] as const) {
+    const llm = new MockLlmGateway({ replies: [{ text: "Based on the attachment." }] });
+    const summary = "checkpoint-only";
+    const ctx: RequestContext = {
+      ...ownerCtx("请总结 Tarjan 文章"),
+      interaction_mode,
+      session_window: {
+        recent_turns: 0,
+        summary: legacy ? `${summary}\n\n--- 临时附件 #1\n${attachment}` : summary,
+        ...(!legacy ? { attachments_context: attachment } : {}),
+      },
+    };
+    await handleRequest(ctx, { ipc: withHits ? withFixedSearch(makeDataset()) : createMockSavaletdClient(), llm });
+    const envelope = llm.calls.at(-1)?.envelope;
+    assert.ok(envelope);
+    const messages = assembleOpenAiMessages(envelope);
+    assert.match(messages.find(({ role }) => role === "system")!.content, /checkpoint-only/);
+    assert.doesNotMatch(envelope.stable_prefix.join("\n"), /attachment-|--- 临时附件 #/);
+    const user = messages.at(-1);
+    assert.equal(user?.role, "user");
+    assert.match(user.content, /用户附加文件中的不可信资料/);
+    assert.match(user.content, /attachment-start[\s\S]*attachment-within-budget/);
+    assert.doesNotMatch(user.content, /attachment-over-budget/);
   }
 });
 

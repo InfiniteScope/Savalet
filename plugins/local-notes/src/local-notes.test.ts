@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, toNamespacedPath } from "node:path";
 import test from "node:test";
 import type {
   RequestContext,
@@ -16,6 +17,7 @@ import {
   createLocalNotesPlugin,
   executeApprovedNoteWrite,
   localNotesManifest,
+  parseLocalNoteWriteMode,
   type LocalNoteAuditEntry,
   type LocalNotesWriteParams,
 } from "./index.ts";
@@ -71,6 +73,91 @@ function baseParams(overrides: Partial<LocalNotesWriteParams> = {}): LocalNotesW
     ...overrides,
   };
 }
+
+test("local note mode accepts only create, append, and an omitted value", () => {
+  assert.equal(parseLocalNoteWriteMode(undefined), "create");
+  assert.equal(parseLocalNoteWriteMode("create"), "create");
+  assert.equal(parseLocalNoteWriteMode("append"), "append");
+  for (const mode of [null, "", "Append", 1, [], {}]) {
+    assert.equal(parseLocalNoteWriteMode(mode), null);
+  }
+});
+
+test("note writes report redacted errors for component checks, final lstat, and mkdir", async (t) => {
+  const root = realpathSync.native(makeTempRoot());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { ipc } = makeIpc();
+  const target = join(root, "note.md");
+  const parent = join(root, "notes");
+  const originalLstat = fs.lstatSync;
+  const originalMkdir = fs.mkdirSync;
+  for (const [stage, syscall, code, path] of [
+    ["path_components", "lstat", "EACCES", parent],
+    ["target_lstat", "lstat", "EACCES", target],
+    ["parent_mkdir", "mkdir", "EBUSY", parent],
+  ] as const) {
+    const ioError = Object.assign(new Error(`${syscall} blocked: '${path}'`), { code, syscall, errno: -1, path });
+    const lstat = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof originalLstat>) => {
+      if (syscall === "lstat" && args[0] === path) throw ioError;
+      return originalLstat(...args);
+    });
+    const mkdir = t.mock.method(fs, "mkdirSync", (...args: Parameters<typeof originalMkdir>) => {
+      if (syscall === "mkdir" && args[0] === path) throw ioError;
+      return originalMkdir(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const rel_path = path === target ? "note.md" : "notes/note.md";
+      const result = await executeApprovedNoteWrite(ownerCtx(), ipc, baseParams({ rel_path }), { workspace_root: root });
+      assert.equal(result.status, "failed");
+      assert.equal(result.reason_code, "WRITE_FAILED");
+      assert.deepEqual(result.error_detail, { stage, syscall, code, errno: -1, message: `Filesystem operation failed (${code})` });
+      assert.ok(!JSON.stringify(result).includes(root));
+      assert.equal(result.audit.reason_code, result.reason_code);
+    } finally {
+      lstat.mock.restore();
+      mkdir.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+});
+
+test("append rejects large and multiply linked files and reports an uncertain write", async (t) => {
+  const root = realpathSync.native(makeTempRoot());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const target = join(root, "note.md");
+  const { ipc } = makeIpc();
+  const append = () => executeApprovedNoteWrite(ownerCtx(), ipc, baseParams({
+    rel_path: "note.md", content: "add", mode: "append",
+  }), { workspace_root: toNamespacedPath(root) });
+  writeFileSync(target, "existing");
+  truncateSync(target, 8 * 1024 * 1024 + 1);
+  assert.equal((await append()).reason_code, "PATH_FORBIDDEN");
+  assert.equal(fs.statSync(target).size, 8 * 1024 * 1024 + 1);
+
+  writeFileSync(target, "existing");
+  linkSync(target, join(root, "alias.md"));
+  assert.equal((await append()).reason_code, "PATH_FORBIDDEN");
+  assert.equal(readFileSync(target, "utf8"), "existing");
+  fs.unlinkSync(join(root, "alias.md"));
+
+  const write = t.mock.method(fs, "writeFileSync", () => {
+    throw Object.assign(new Error(target), { code: "ENOSPC", syscall: "write" });
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await append();
+    assert.equal(result.status, "failed");
+    assert.equal(result.error_detail?.stage, "write_or_close");
+    assert.equal(result.error_detail?.code, "ENOSPC");
+    assert.ok(!JSON.stringify(result.error_detail).includes(root));
+  } finally {
+    write.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal((await append()).status, "success");
+  assert.equal(readFileSync(target, "utf8"), "existingadd");
+});
 
 test("local-notes manifest only declares the approval-gated note tool", () => {
   assert.equal(localNotesManifest.id, "local-notes");

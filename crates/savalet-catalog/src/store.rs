@@ -7,13 +7,14 @@ use crate::{
     ScanOutcome, DEFAULT_MAX_INDEXABLE_BYTES, DEFAULT_MAX_RICH_BYTES,
 };
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use savalet_protocol::{
     CatalogFilters, ChangeRecord, ChangeType, FileRecord, IndexState, ProcessingDepth, ScanMode,
     WorkspaceScanResult,
 };
 use savalet_security::{
     dirty_ancestors, path_is_still_canonical, SecurityError, SecurityPolicy, WorkspaceRoot,
+    WorkspaceWalk,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
@@ -47,10 +48,10 @@ struct FileWrite {
 
 /// 基于 SQLite 的编目存储。
 ///
-/// 同一个连接通过 `Arc<Mutex<Connection>>` 与 `savalet-index` 共享，
-/// 避免两个 crate 各自打开连接造成写锁竞争与状态不一致。
+/// 编目与索引共享一个写连接，文件数据库的查询使用独立的 WAL 读连接。
 pub struct SqliteCatalog {
-    conn: Arc<Mutex<Connection>>,
+    conn: Mutex<Connection>,
+    reader: Option<Mutex<Connection>>,
     policy: Arc<SecurityPolicy>,
     max_indexable_bytes: u64,
     max_rich_bytes: u64,
@@ -95,8 +96,18 @@ impl SqliteCatalog {
         )?;
         migrate(&conn)?;
 
+        let reader = if let Some(path) = conn.path().filter(|path| !path.is_empty()) {
+            let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            reader.busy_timeout(std::time::Duration::from_secs(5))?;
+            reader.execute_batch("PRAGMA temp_store = MEMORY;")?;
+            Some(Mutex::new(reader))
+        } else {
+            None
+        };
+
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Mutex::new(conn),
+            reader,
             policy,
             max_indexable_bytes,
             max_rich_bytes: max_rich_bytes.max(max_indexable_bytes),
@@ -109,6 +120,15 @@ impl SqliteCatalog {
         self.conn
             .lock()
             .map_err(|_| CatalogError::InvalidData("catalog 连接锁已损坏".to_string()))
+    }
+
+    pub fn read_conn(&self) -> Result<MutexGuard<'_, Connection>, CatalogError> {
+        match &self.reader {
+            Some(reader) => reader
+                .lock()
+                .map_err(|_| CatalogError::InvalidData("catalog 读连接锁已损坏".to_string())),
+            None => self.conn(),
+        }
     }
 
     pub fn policy(&self) -> &Arc<SecurityPolicy> {
@@ -134,7 +154,7 @@ impl SqliteCatalog {
 
     /// 检查工作区是否已有编目记录。
     pub fn workspace_has_files(&self, workspace_id: &str) -> Result<bool, CatalogError> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE workspace_id = ?1)",
             [workspace_id],
@@ -160,8 +180,9 @@ impl SqliteCatalog {
             )));
         }
 
-        let conn = self.conn()?;
-        conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO workspaces (workspace_id, root_path, visibility, default_depth, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(workspace_id) DO UPDATE SET
@@ -179,21 +200,22 @@ impl SqliteCatalog {
         )?;
 
         // 工作区可见性变更后，已有文件必须跟着变，否则范围过滤会使用旧标签。
-        conn.execute(
+        tx.execute(
             "UPDATE files SET visibility = ?1 WHERE workspace_id = ?2",
             params![workspace.visibility, workspace.workspace_id],
         )?;
         // 历史变更记录也跟随当前工作区可见性，避免“工作区已转私有但旧记录仍公开”。
-        conn.execute(
+        tx.execute(
             "UPDATE changes SET visibility = ?1 WHERE workspace_id = ?2",
             params![workspace.visibility, workspace.workspace_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     /// 找不到工作区时返回 `None`。
     pub fn find_workspace(&self, workspace_id: &str) -> Result<Option<WorkspaceRoot>, CatalogError> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let row = conn
             .query_row(
                 "SELECT root_path, visibility FROM workspaces WHERE workspace_id = ?1",
@@ -210,7 +232,7 @@ impl SqliteCatalog {
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRoot>, CatalogError> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let mut stmt =
             conn.prepare("SELECT workspace_id, root_path, visibility FROM workspaces ORDER BY workspace_id")?;
         let rows = stmt.query_map([], |row| {
@@ -266,14 +288,35 @@ impl SqliteCatalog {
             .map_err(|_| CatalogError::InvalidData("扫描锁已损坏".to_string()))?;
 
         let (visibility, depth) = self.ensure_workspace(workspace)?;
-        let catalog_only = depth == ProcessingDepth::CatalogOnly;
         let scan_workspace = WorkspaceRoot {
             workspace_id: workspace.workspace_id.clone(),
             root_path: workspace.root_path.clone(),
             visibility: visibility.clone(),
         };
 
-        let walked = self.policy.walk_workspace(&scan_workspace)?;
+        let walk = self.policy.walk_workspace_detailed(&scan_workspace)?;
+        self.sync_workspace_files(workspace, mode, visibility, depth, walk)
+    }
+
+    fn sync_workspace_files(
+        &self,
+        workspace: &WorkspaceRoot,
+        mode: ScanMode,
+        visibility: String,
+        depth: ProcessingDepth,
+        walk: WorkspaceWalk,
+    ) -> Result<ScanOutcome, CatalogError> {
+        let catalog_only = depth == ProcessingDepth::CatalogOnly;
+        let WorkspaceWalk {
+            files: walked,
+            incomplete_dirs,
+        } = walk;
+        let incomplete: HashSet<_> = incomplete_dirs.iter().map(String::as_str).collect();
+        let was_observed = |rel_path: &str| {
+            !incomplete.contains(".")
+                && !incomplete.contains(rel_path)
+                && rel_path.match_indices('/').all(|(end, _)| !incomplete.contains(&rel_path[..end]))
+        };
         let prior = self.load_prior_files(&workspace.workspace_id)?;
         let current_paths: HashSet<String> = walked.iter().map(|f| f.rel_path.clone()).collect();
 
@@ -283,6 +326,7 @@ impl SqliteCatalog {
         for prior_file in prior.values() {
             if prior_file.record.index_state != IndexState::Deleted
                 && !current_paths.contains(&prior_file.record.rel_path)
+                && was_observed(&prior_file.record.rel_path)
             {
                 rename_candidates
                     .entry(prior_file.record.content_hash.clone())
@@ -468,6 +512,7 @@ impl SqliteCatalog {
             if record.index_state == IndexState::Deleted
                 || current_paths.contains(&record.rel_path)
                 || consumed_paths.contains(&record.rel_path)
+                || !was_observed(&record.rel_path)
             {
                 continue;
             }
@@ -539,7 +584,7 @@ impl SqliteCatalog {
     }
 
     pub fn get_file_by_doc_id(&self, doc_id: &str) -> Result<Option<FileRecord>, CatalogError> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let sql = format!("SELECT {FILE_COLUMNS} FROM files WHERE doc_id = ?1");
         Ok(conn
             .query_row(&sql, [doc_id], row_to_file)
@@ -547,7 +592,7 @@ impl SqliteCatalog {
     }
 
     pub fn get_file_by_id(&self, file_id: &str) -> Result<Option<FileRecord>, CatalogError> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let sql = format!("SELECT {FILE_COLUMNS} FROM files WHERE file_id = ?1");
         Ok(conn
             .query_row(&sql, [file_id], row_to_file)
@@ -556,7 +601,7 @@ impl SqliteCatalog {
 
     /// 列出某工作区所有等待索引的文件。
     pub fn list_pending_files(&self, workspace_id: &str) -> Result<Vec<FileRecord>, CatalogError> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {FILE_COLUMNS} FROM files \
              WHERE workspace_id = ?1 AND index_state = 'pending' ORDER BY rel_path"
@@ -571,10 +616,10 @@ impl SqliteCatalog {
         Ok(files)
     }
 
-    /// 更新索引状态。`indexed_at` 只在成功时写入，失败时清空。
+    /// Update the pending version captured by the indexing worker.
     pub fn set_index_state(
         &self,
-        file_id: &str,
+        file: &FileRecord,
         state: IndexState,
         indexed_at: Option<&str>,
         error_message: Option<&str>,
@@ -582,12 +627,15 @@ impl SqliteCatalog {
         let conn = self.conn()?;
         conn.execute(
             "UPDATE files SET index_state = ?2, indexed_at = ?3, error_message = ?4 \
-             WHERE file_id = ?1",
+             WHERE file_id = ?1 AND content_hash = ?5 AND rel_path = ?6
+               AND index_state = 'pending'",
             params![
-                file_id,
+                file.file_id,
                 index_state_to_str(state),
                 indexed_at,
-                error_message
+                error_message,
+                file.content_hash,
+                file.rel_path,
             ],
         )?;
         Ok(())
@@ -617,14 +665,14 @@ impl SqliteCatalog {
             values.push(Value::Text(workspace_id.to_string()));
         }
 
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let count: i64 = conn.query_row(&sql, params_from_iter(values.iter()), |row| row.get(0))?;
         Ok(count.max(0) as u64)
     }
 
     /// 统计所有工作区的待索引数量（`system.health` 使用）。
     pub fn count_pending_all(&self) -> Result<u64, CatalogError> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM files WHERE index_state = 'pending'",
             [],
@@ -638,7 +686,7 @@ impl SqliteCatalog {
         workspace: &WorkspaceRoot,
     ) -> Result<(String, ProcessingDepth), CatalogError> {
         let existing = {
-            let conn = self.conn()?;
+            let conn = self.read_conn()?;
             conn.query_row(
                 "SELECT visibility, default_depth FROM workspaces WHERE workspace_id = ?1",
                 [&workspace.workspace_id],
@@ -663,7 +711,7 @@ impl SqliteCatalog {
         &self,
         workspace_id: &str,
     ) -> Result<HashMap<String, PriorFile>, CatalogError> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {FILE_COLUMNS}, mtime_ns FROM files WHERE workspace_id = ?1"
         );
@@ -686,7 +734,7 @@ impl SqliteCatalog {
     fn new_file_id(&self) -> Result<String, CatalogError> {
         for _ in 0..8 {
             let id = format!("fl_{}", random_hex(16));
-            let conn = self.conn()?;
+            let conn = self.read_conn()?;
             let exists = conn
                 .query_row("SELECT 1 FROM files WHERE file_id = ?1", [&id], |_| Ok(()))
                 .optional()?
@@ -701,7 +749,7 @@ impl SqliteCatalog {
     fn new_doc_id(&self) -> Result<String, CatalogError> {
         for _ in 0..8 {
             let id = format!("d_{}", random_hex(8));
-            let conn = self.conn()?;
+            let conn = self.read_conn()?;
             let exists = conn
                 .query_row("SELECT 1 FROM files WHERE doc_id = ?1", [&id], |_| Ok(()))
                 .optional()?
@@ -781,7 +829,7 @@ impl CatalogStore for SqliteCatalog {
             }
         }
 
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let count_sql = format!("SELECT COUNT(*) FROM files WHERE {where_clause}");
         let total: i64 =
             conn.query_row(&count_sql, params_from_iter(values.iter()), |row| row.get(0))?;
@@ -846,7 +894,7 @@ impl CatalogStore for SqliteCatalog {
         );
         values.push(Value::Integer(i64::from(limit.min(MAX_QUERY_LIMIT))));
 
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values.iter()), row_to_change)?;
 
@@ -1220,6 +1268,100 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_walk_preserves_unobserved_files() {
+        let temp = TempDir::new("partial-scan");
+        let ws = workspace(temp.path(), "blog-public");
+        let catalog = open_catalog();
+        let depth = ProcessingDepth::DeepIndex;
+        catalog.register_workspace(&ws, depth).unwrap();
+        write(&temp.path().join("blocked/nested/keep.md"), "same content");
+        write(&temp.path().join("blocked-other/remove.md"), "deleted");
+        let initial = catalog.scan_workspace_detailed(&ws, ScanMode::Full).unwrap();
+        let kept = initial.changed_files.iter().find(|file| file.rel_path == "blocked/nested/keep.md").unwrap();
+        let removed = initial.changed_files.iter().find(|file| file.rel_path == "blocked-other/remove.md").unwrap();
+        let sync = |walk| catalog.sync_workspace_files(
+            &ws, ScanMode::Full, ws.visibility.clone(), depth, walk,
+        ).unwrap();
+
+        // Inject the read_dir failure instead of relying on platform ACLs in tests.
+        let root_failed = sync(WorkspaceWalk { files: vec![], incomplete_dirs: vec![".".into()] });
+        assert!(root_failed.changes.is_empty());
+
+        write(&temp.path().join("copy.md"), "same content");
+        let mut walk = catalog.policy.walk_workspace_detailed(&ws).unwrap();
+        walk.files.retain(|file| file.rel_path == "copy.md");
+        walk.incomplete_dirs.push("blocked".into());
+        let partial = sync(walk);
+        assert_eq!(partial.removed_file_ids, [removed.file_id.clone()]);
+        assert_eq!(partial.changes.len(), 2);
+        assert!(partial.changes.iter().any(|change| {
+            change.change_type == ChangeType::Added && change.rel_path == "copy.md"
+        }));
+        assert_ne!(catalog.get_file_by_id(&kept.file_id).unwrap().unwrap().index_state, IndexState::Deleted);
+    }
+
+    #[test]
+    fn stale_index_failures_preserve_the_current_file_version() {
+        let temp = TempDir::new("stale-failure");
+        let ws = workspace(temp.path(), "blog-public");
+        let catalog = open_catalog();
+        catalog.register_workspace(&ws, ProcessingDepth::DeepIndex).unwrap();
+        let path = temp.path().join("note.md");
+        let scan = || catalog.scan_workspace_detailed(&ws, ScanMode::Full).unwrap();
+        write(&path, "initial");
+        let old = scan().changed_files.pop().unwrap();
+        write(&path, "replacement");
+        let current = scan().changed_files.pop().unwrap();
+        let load = || catalog.get_file_by_id(&old.file_id).unwrap().unwrap();
+
+        for state in [IndexState::Failed, IndexState::Pending, IndexState::Skipped] {
+            catalog.set_index_state(&old, state, None, Some("stale")).unwrap();
+            assert_eq!(load().index_state, IndexState::Pending);
+            assert_eq!(load().error_message, None);
+        }
+        catalog.set_index_state(&current, IndexState::Indexed, Some("2026-11-18T10:05:00Z"), None).unwrap();
+        catalog.set_index_state(&current, IndexState::Failed, None, Some("late")).unwrap();
+        assert_eq!(load().index_state, IndexState::Indexed);
+
+        std::fs::remove_file(&path).unwrap();
+        scan();
+        catalog.set_index_state(&current, IndexState::Failed, None, Some("late")).unwrap();
+        assert_eq!(load().index_state, IndexState::Deleted);
+        assert_eq!(load().error_message, None);
+    }
+
+    #[test]
+    fn file_backed_reads_use_the_last_commit_during_a_write() {
+        let temp = TempDir::new("reader");
+        let catalog = Arc::new(SqliteCatalog::open(
+            CatalogConfig {
+                db_path: temp.path().join("catalog.sqlite"),
+                max_indexable_bytes: DEFAULT_MAX_INDEXABLE_BYTES,
+                max_rich_bytes: DEFAULT_MAX_RICH_BYTES,
+            },
+            Arc::new(SecurityPolicy::default()),
+        ).unwrap());
+        let ws = workspace(temp.path(), "blog-public");
+        catalog.register_workspace(&ws, ProcessingDepth::DeepIndex).unwrap();
+
+        let mut writer = catalog.conn().unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute("UPDATE workspaces SET visibility = 'owner-private'", []).unwrap();
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&catalog);
+        let thread = std::thread::spawn(move || {
+            let _ = send.send(reader.list_workspaces());
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(3));
+        tx.commit().unwrap();
+        drop(writer);
+        thread.join().unwrap();
+        assert_eq!(result.unwrap().unwrap()[0].visibility, "blog-public");
+        assert_eq!(catalog.list_workspaces().unwrap()[0].visibility, "owner-private");
+    }
+
+    #[test]
     fn lifecycle_add_modify_rename_delete_with_dual_time() {
         let temp = TempDir::new("lifecycle");
         let root = temp.path().join("workspace");
@@ -1256,7 +1398,7 @@ mod tests {
 
         catalog
             .set_index_state(
-                &file.file_id,
+                &file,
                 IndexState::Indexed,
                 Some("2026-11-18T10:00:00Z"),
                 None,
@@ -1287,7 +1429,7 @@ mod tests {
         assert_eq!(modified.changed_files[0].file_id, file.file_id);
 
         catalog
-            .set_index_state(&file.file_id, IndexState::Indexed, Some("2026-11-18T10:05:00Z"), None)
+            .set_index_state(&modified.changed_files[0], IndexState::Indexed, Some("2026-11-18T10:05:00Z"), None)
             .unwrap();
 
         // 重命名：内容哈希不变，应复用 file_id / doc_id。
@@ -1310,7 +1452,7 @@ mod tests {
         );
 
         catalog
-            .set_index_state(&file.file_id, IndexState::Indexed, Some("2026-11-18T10:10:00Z"), None)
+            .set_index_state(&rename_outcome.changed_files[0], IndexState::Indexed, Some("2026-11-18T10:10:00Z"), None)
             .unwrap();
 
         // 删除：状态标为 deleted，活跃清单不再包含，索引侧会收到 file_id。

@@ -1565,6 +1565,11 @@ export function App() {
                 ? `${message.text}\n\n（已停止本次生成）`
                 : "（已停止本次生成）",
           }));
+        } else if (outcome.interrupted) {
+          patchMessage(assistantId, (message) => ({
+            streaming: false,
+            error: message.error || "流式连接在回复完成前中断，以上内容可能不完整，请重试。",
+          }));
         } else {
           patchMessage(assistantId, (message) => (message.streaming ? { streaming: false } : {}));
         }
@@ -2162,8 +2167,13 @@ export function App() {
     try {
       const args = approval.arguments ?? {};
       let confirmation: string;
+      const boundApprovalId =
+        typeof approval.approval_id === "string" && approval.approval_id.length > 0
+          ? { approval_id: approval.approval_id }
+          : {};
       if (isVerifier) {
         const verifierPayload: Record<string, unknown> = {
+          ...boundApprovalId,
           workspace_id: args.workspace_id,
           scope: args.scope,
           runner: args.runner,
@@ -2202,7 +2212,9 @@ export function App() {
         confirmation = blocks.join("\n\n");
       } else {
         const result = await confirmNote(
-          approval.tool_name === "research.patch_note" ? { ...args, mode: "patch" } : args,
+          approval.tool_name === "research.patch_note"
+            ? { ...args, ...boundApprovalId, mode: "patch" }
+            : { ...args, ...boundApprovalId },
         );
         confirmation = result.backup_path
           ? `已修订受控文件：${result.rel_path ?? "-"}\n\n原文件备份：${result.backup_path}`
