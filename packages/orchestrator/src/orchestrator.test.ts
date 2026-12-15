@@ -2724,3 +2724,91 @@ test("specific example follow-up uses conversation history without unrelated ret
   assert.match(llm.calls[0]!.envelope.stable_prefix.join("\n"), /具体场景/);
   assert.ok(!result.trace?.some(item => item.tool_name === "ipc.searchIndex"));
 });
+
+const replyWindow = { recent_turns: 1, recent_messages: [
+  { role: "user" as const, content: "怎么安排吉他练习" },
+  { role: "assistant" as const, content: "平日练半小时。" },
+] };
+
+test("ambiguous conversation uses one classifier and one answer, keeps roles separate and offers no tools", async () => {
+  for (const [message, label, mode] of [
+    ["可我只有周日早上有空呀", "FOLLOW_UP", "只回应这轮"],
+    ["今天第一次弹完整首曲子，挺想和人分享的", "SMALL_TALK", "日常聊天"],
+  ] as const) {
+    const llm = new MockLlmGateway({ replies: [{ text: label }, { text: "接着聊。" }] });
+    const answer = await handleRequest({ ...ownerCtx(message), session_window: replyWindow },
+      { ipc: makeDataset(), llm, allowWorkEscalation: true });
+    assert.equal(answer.text, "接着聊。");
+    assert.equal(answer.usage.model_calls, 2);
+    assert.equal(llm.calls.length, 2);
+    assert.equal(llm.calls[1]!.options.tools, undefined);
+    assert.equal(answer.trace?.some(step => step.tool_name === "ipc.searchIndex") ?? false, false);
+    const { stable_prefix, history } = llm.calls[1]!.envelope;
+    assert.equal(history?.at(-1)?.content, "平日练半小时。");
+    assert.ok(stable_prefix.some(line => line.includes(mode)));
+    assert.doesNotMatch(stable_prefix.join(""), /平日练半小时|当前可写工作区/);
+  }
+});
+
+test("negated lookups do not turn into tool calls and restrictions survive strict mode", async () => {
+  for (const message of ["别给我找网上的教程，换个例子讲", "先不管笔记里记录的做法，只按上文解释", "只根据上文，压缩到两句"]) {
+    const llm = new MockLlmGateway({ replies: [{ text: "回答" }] });
+    let searches = 0;
+    const result = await handleRequest({ ...ownerCtx(message), session_window: replyWindow },
+      { ipc: makeDataset(), llm, webSearch: async () => { searches++; return { evidences: [] }; } });
+    assert.equal(result.text, "回答");
+    assert.equal(searches, 0);
+    assert.equal(llm.callCount, 1);
+    assert.equal(llm.calls[0]!.options.tools, undefined);
+    assert.ok(!result.trace?.some(step => step.tool_name === "ipc.searchIndex"));
+  }
+  const llm = new MockLlmGateway({ replies: [] });
+  const strict = await handleRequest({ ...ownerCtx("不要查知识库，只按上文讲"), strict_grounding: true },
+    { ipc: makeDataset(), llm });
+  assert.equal(llm.callCount, 0);
+  assert.match(strict.text, /没有检索/);
+});
+
+test("a private source beats a conversational opener, and only explicit public terms reach web search", async () => {
+  const queries: string[] = [];
+  const deps = { ipc: makeDataset(), webSearch: async (ctx: RequestContext) => {
+    assert.equal(ctx.session_window, undefined);
+    queries.push(ctx.message);
+    return { evidences: [] };
+  } };
+  for (const message of ["感觉不对，我保存的培训合同里写的是几天？", "别联网，翻我写的排练日志"]) {
+    const result = await handleRequest({ ...ownerCtx(message), session_window: replyWindow }, deps);
+    assert.ok(result.trace?.some(step => step.tool_name === "ipc.searchIndex"));
+  }
+  assert.equal(queries.length, 0);
+  const reply = await handleRequest({ ...ownerCtx("不用查我的私人笔记，直接上网查木吉他保养方法"), session_window: replyWindow }, deps);
+  assert.ok(!reply.trace?.some(step => step.tool_name === "ipc.searchIndex"));
+  assert.equal(queries.length, 1);
+  assert.match(queries[0]!, /木吉他/);
+  assert.doesNotMatch(queries[0]!, /笔记|私人|练习/);
+});
+
+test("a demonstrative follows a named item only when it occurs in the previous answer", () => {
+  const ctx = { ...ownerCtx("平日那个安排能拆开吗"), session_window: replyWindow };
+  assert.ok(isConversationalFollowUp(ctx));
+  assert.ok(!isConversationalFollowUp({ ...ctx, message: "周末那个安排能拆开吗" }));
+  assert.ok(!isConversationalFollowUp({ ...ctx, message: "平日那个安排在我的笔记里吗" }));
+  assert.ok(!isConversationalFollowUp({ ...ctx, strict_grounding: true }));
+});
+
+test("withdrawn searches cannot leak the earlier topic, or trigger a write based on a past-tense verb", async () => {
+  for (const message of [
+    "本来想请你上网搜教程，算了都别查，就按经验讲。",
+    "我之前记的指法笔记好像写过这个，不用翻我的文档，继续讲原理。",
+    "别急着让我上网查攻略，你去核实一下电脑里那份《排练台账》。",
+  ]) {
+    const llm = new MockLlmGateway({ replies: [{ text: "接着说。" }] });
+    let searches = 0;
+    const answer = await handleRequest({ ...ownerCtx(message), session_window: replyWindow }, {
+      ipc: makeDataset(), llm, webSearch: async () => { searches++; return { evidences: [] }; },
+    });
+    assert.equal(searches, 0);
+    assert.equal(answer.route, "LOCAL_RAG");
+    assert.equal(!!answer.trace?.some(s => s.tool_name === "ipc.searchIndex"), message.includes("台账"));
+  }
+});

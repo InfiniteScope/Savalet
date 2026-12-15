@@ -214,3 +214,37 @@ test("colloquial web search and greetings match deterministic rules with zero cl
   assert.equal(greetPlan.decision.planner, "rule");
   assert.equal(gateway.callCount, 0, "口语联网与日常问候不得浪费 fast 路由分类模型调用");
 });
+
+test("one fallback classifies an indirect continuation without copying private context or creating a new route", async () => {
+  const ctx = {
+    ...makeCtx("可我平时就周末有空呀"),
+    viewer: { role: "owner" as const, user_id: "test", visible_scopes: ["ws:private"] },
+    session_window: { recent_turns: 1, summary: "秘密摘要", recent_messages: [
+      { role: "user" as const, content: "私人日程" }, { role: "assistant" as const, content: "排班建议" },
+    ] },
+  };
+  const fastGateway = new MockLlmGateway({ replies: [{ text: "FOLLOW_UP" }] });
+  const result = await planRoute(ctx, { fastGateway });
+  assert.equal(result.dialogue, "follow_up");
+  assert.equal(result.decision.route, "LOCAL_RAG");
+  assert.equal(result.classifier_usage?.model_calls, 1);
+  assert.equal(fastGateway.callCount, 1);
+  const input = JSON.stringify(fastGateway.calls[0]!.envelope);
+  assert.match(input, /有上文/);
+  assert.doesNotMatch(input, /私人日程|排班建议|秘密摘要|ws:private/);
+
+  for (const variant of [
+    { ...ctx, strict_grounding: true }, { ...ctx, session_window: undefined },
+    { ...ctx, session_window: { ...ctx.session_window, attachments_context: "附件" } },
+    { ...ctx, interaction_mode: "work" as const }, { ...ctx, viewer: makeCtx("").viewer },
+  ]) {
+    const rejected = await planRoute(variant, { fastGateway: new MockLlmGateway({ replies: [{ text: "FOLLOW_UP" }] }) });
+    assert.equal(rejected.dialogue, undefined);
+    assert.equal(rejected.decision.route, "LOCAL_RAG");
+  }
+  for (const text of ["FOLLOW_UP WEB_SEARCH", "SMALL_TALK AGENT_LOOP", "FOLLOW_UP because ..."]) {
+    const result = await planRoute(ctx, { fastGateway: new MockLlmGateway({ replies: [{ text }] }) });
+    assert.equal(result.dialogue, undefined);
+    assert.equal(result.decision.route, "LOCAL_RAG");
+  }
+});

@@ -22,8 +22,46 @@ export function webCapabilityReply(ctx: RequestContext, deps: OrchestratorDeps):
     : "可以。我能搜索公开网页，回答时会附上用到的来源。";
 }
 
+// Negative instructions can refer to a different source than the request.
+// Keep the original text for the answer, but never join private clauses to
+// an outbound query. A later cancellation vetoes even an explicit web request.
+const CLAUSE = /[，。！？,;；\n]/;
+const WEB_SOURCE = /联网|上网|网上|全网|外网|互联网|在线搜/;
+const LOCAL_SOURCE = /本地|电脑|文档|笔记|文件|资料库|知识库|收藏夹|草稿|工作区|目录|备忘录|日记|台账|我.{0,8}(?:写的|存的|记的)/;
+const CANCEL = /不要|不必|禁止|别(?!人|的)|无需|不用|不允许|不准|不需要|不打算|不去|先不|懒得|算了/;
+const LOOKUP = /查|搜|核对|核实|翻|检索|参考|读取|打开|找|管|看/;
+const WEB_REQUEST = /^(?:你|请|只|直接|再|就|帮我|麻烦|改为|去|到|在){0,5}(?:联网|上网|网上|全网)(?:帮我|给我|去)?(?:搜索|检索|查询|查查|查一下|搜搜|搜一下|查|搜|找)(.+)$/;
+
+function cancelled(clause: string, source: RegExp): boolean {
+  const offset = clause.search(CANCEL);
+  if (offset < 0) return false;
+  const tail = clause.slice(offset);
+  return source.test(tail) && (LOOKUP.test(tail) || /联网|上网|使用|调用/.test(tail));
+}
+
 export function declinesWeb(text: string): boolean {
-  return /(?:不要|不必|禁止|别|无需|不用|不允许|不准)(?:再|去|使用)?(?:上网|联网|网上|外网|互联网|在线搜)/.test(text);
+  return text.split(CLAUSE).some(part => cancelled(part, WEB_SOURCE) ||
+    /(?:都别查|不要搜|不用搜|别搜|别去搜|别给我搜|不要在网上)/.test(part)) ||
+    /(?:don['’]t|do not|without)\s+(?:search(?:ing)?|brows(?:e|ing))\s+(?:the\s+)?(?:web|internet)/i.test(text);
+}
+
+export function declinesLocalLookup(text: string): boolean {
+  return text.split(CLAUSE).some(part => cancelled(part, LOCAL_SOURCE)) ||
+    /都别查|(?:只|仅)(?:根据|凭|用|看|按)(?:刚才的|当前的|这段)?(?:对话|上文|聊天记录)/.test(text);
+}
+
+export function webOnlyClause(ctx: RequestContext): string | undefined {
+  if (ctx.viewer.role !== "owner" || ctx.strict_grounding || declinesWeb(ctx.message)) return;
+  const clauses = ctx.message.split(CLAUSE).map(s => s.trim()).filter(Boolean);
+  if (clauses.length < 2) return;
+  const last = clauses.at(-1) ?? "";
+  const query = WEB_REQUEST.exec(last)?.[1]?.trim();
+  if (!query || query.length < 2 || LOCAL_SOURCE.test(query) || /我的|[\\/@=]|https?:|token|密钥/i.test(query)) return;
+  return query;
+}
+
+export function requestsLocalLookup(text: string): boolean {
+  return text.split(CLAUSE).some(part => LOCAL_SOURCE.test(part) && !cancelled(part, LOCAL_SOURCE));
 }
 
 // A follow-up may refer to a private conversation. Only synthesize queries

@@ -4,6 +4,7 @@
 
 | 任务 | 先查这里 | 实现与核对点 |
 |---|---|---|
+| 知侍的语气、追问和检索选择 | [回答流程](init/architecture.md#dialogue) · [对话评测](../eval/runners/reports/dialogue-2026-12-15.md) | [角色和本轮指引](../packages/orchestrator/src/dialogue.ts) · [路由](../packages/router/src/index.ts) |
 | 个人兴趣、每日论文、反馈 | [发现与记忆](discovery.md) · D031 | [匹配与更新](../apps/server/src/discovery.ts) · [测试](../apps/server/src/discovery.test.ts) |
 | 项目决定、经验与跨会话复用 | [使用示例与边界](discovery.md#experience) · [筛选与实测](../eval/runners/reports/transfer-2026-12-14.md) | [经验提炼](../packages/profile-user/src/lessons.ts) · [任务意图](../packages/profile-user/src/practice.ts) |
 | 画像来源、任务偏好、接入效果 | [日常学习](discovery.md#对话里怎样学到偏好) · [画像与作用域](init/architecture.md) · [个性化评测](../eval/README.md#personalization) | [共享筛选规则](../packages/profile-user/src/task-profile.ts) · [对照结果](../eval/runners/reports/personalization-2026-12-13.md) |

@@ -384,12 +384,13 @@ export async function loadOwnerProfileContext(
   ctx: RequestContext,
   deps: OrchestratorDeps,
   warnings: string[],
+  casual = false,
 ): Promise<LoadedOwnerProfileContext> {
   if (ctx?.viewer?.role !== "owner" || !deps.userProfile) {
     return EMPTY_OWNER_PROFILE_CONTEXT;
   }
   ctx = profileContext(ctx, deps);
-  const smallTalk = isSmallTalkMessage(ctx.message) || isOwnerPersonalStatement(ctx);
+  const smallTalk = casual || isSmallTalkMessage(ctx.message) || isOwnerPersonalStatement(ctx);
   const available = resolveUserProfileScopeFilter(ctx);
   const baseFilter = (smallTalk || available.length > 2) && !resolveWorkspaceScope(ctx) ? ["global"] : available;
   const activeDomain = smallTalk ? "domain:casual_chat" : inferActiveScenarioDomain(ctx);

@@ -2,7 +2,8 @@ import { webAvailable } from "../web-intent.ts";
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { GatewayResponse, GatewayToolSpec, PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
-import { budgetForRoute, isSmallTalkMessage } from "@savalet/router";
+import { budgetForRoute, hasReplyContext, isSmallTalkMessage, referencesLocalMaterial } from "@savalet/router";
+import { conversationInstruction, type ConversationMode, type DialogueMode } from "../dialogue.ts";
 import {
   EMPTY_OWNER_PROFILE_CONTEXT,
   expandOwnerQueryWithAliases,
@@ -51,7 +52,6 @@ const WORK_ESCALATION_TOOL: GatewayToolSpec = {
 };
 
 const WORK_ESCALATION_OPTIONS = { tools: [WORK_ESCALATION_TOOL], deferTextForToolCall: true };
-type ConversationMode = "small_talk" | "follow_up" | "general_fallback";
 
 function isSecretQuery(message: string): boolean {
   return /(?:\.env|密钥|数据库密码|id_rsa|private\s*key)/i.test(message);
@@ -67,20 +67,16 @@ function canAutoEscalateToWork(
     ctx.strict_grounding !== true &&
     deps.allowWorkEscalation !== false &&
     Boolean(deps.llm) &&
-    mode !== "small_talk" &&
-    !(mode === "follow_up" && /例子|举例|一句话|简短|口语化/.test(ctx.message)) &&
+    (mode === undefined || mode === "general_fallback") &&
     !isSecretQuery(ctx.message);
 }
 
-function conversationGuidance(ctx: RequestContext, deps: OrchestratorDeps): string[] {
-  if (ctx.viewer.role !== "owner" || ctx.strict_grounding || ctx.message.length > 72 ||
-      deps.harnessConfig?.tone === "deep" || deps.harnessConfig?.tone === "academic" ||
-      /详细|深入|展开|举.{0,2}(?:几|两|三|多个|\d+).{0,5}例|多个例子|完整|长文|分步|写代码|逐步|不要举例|不用举例/.test(ctx.message)) return [];
-  if (/举.{0,15}例|给.{0,6}例子|来个例子/.test(ctx.message) && isConversationalFollowUp(ctx))
-    return ["本轮只讲一个贴近日常的例子，点明它与上文的对应关系就结束。不要第二个例子、方案清单或额外建议。"];
-  if (/^(?:什么是|怎么理解|如何理解|请解释)|是什么[呢啊?？。]*$/.test(ctx.message))
-    return ["默认用一两小段讲清当前概念，约 150 字。若有举例偏好，用一个短例子。除非用户要求，不扩展到相关概念、解决方案或面试知识点。"];
-  return [];
+function conceptGuidance(ctx: RequestContext, deps: OrchestratorDeps): string[] {
+  if (ctx.viewer.role !== "owner" || ctx.strict_grounding || deps.harnessConfig?.tone === "deep" ||
+      deps.harnessConfig?.tone === "academic") return [];
+  return /^(?:什么是|怎么理解|如何理解|请解释)[^，,。？！?]{1,32}[呢啊?？。]*$|^[^，,。？！?]{1,32}是什么[呢啊?？。]*$/.test(ctx.message)
+    ? ["单问概念时，默认一两小段讲清。举例只需一个。用户指定的篇幅、深度、例子数量和格式优先。"]
+    : [];
 }
 
 async function loadCapabilityNotes(ctx: RequestContext, deps: OrchestratorDeps): Promise<readonly string[]> {
@@ -146,7 +142,7 @@ async function maybeEscalateToWork(
 export function isStrictLocalFileQuery(message: string): boolean {
   const text = typeof message === "string" ? message.trim() : "";
   if (text.length === 0) return false;
-  if (isSecretQuery(text)) {
+  if (isSecretQuery(text) || referencesLocalMaterial(text)) {
     return true;
   }
   if (
@@ -166,27 +162,21 @@ export function isStrictLocalFileQuery(message: string): boolean {
   return false;
 }
 
-const FOLLOW_UP_REACTION_PATTERN =
-  /^(?:感觉|我觉得|我感觉|我猜|看来|听起来|好像|似乎|确实|有道理|很有道理|不太认同|不对吧|但是|不过|可是|那(?:这个|这样|它|岂不是|也就是说)|这样(?:的话|看来)|也就是说|换句话说|展开(?:说说|讲讲)|详细(?:说说|讲讲)|能举个例子|举(?:个|一个|两|几|一|现实|生活|中|的|具体|实际|简单|小){0,12}例|给个例子|再通俗|通俗点|白话一点|你觉得|你怎么看|为什么这么说|具体指什么|还有吗|然后呢|继续|说得对|确实如此|确实是|嗯[，,。！!]?|i\s+feel|i\s+think|sounds\s+like|makes\s+sense|fair\s+enough|wait\b|but\s+|so\s+basically|can\s+you\s+elaborate|give\s+me\s+an\s+example|what\s+do\s+you\s+think|why\s+is\s+that)/i;
+// Keep only inexpensive, high-confidence shortcuts. Less obvious reactions
+// use the router's existing fast fallback rather than a second classifier.
+const REACTION = /^(?:感觉|我觉得|我感觉|听起来|好像|不太认同|不对吧|那(?:这样|它|岂不是)|也就是说|换句话说|i\s+(?:feel|think)|sounds\s+like)/i;
+const RESTATE = /^(?:(?:这次|这轮|这回|刚才|上面)?(?:回答)?(?:太长了|太啰嗦了|太学术了|太复杂了)?[，, ]*(?:请|再|说得|讲得)?(?:简洁|精简|简短|详细|通俗|口语化|自然|轻松)(?:一?点|一些|些)|(?:这次|本轮|这回|这条)?(?:不要|不用|别|无需)(?:再)?(?:举例|用例子|类比|展开|列举|解释|给代码)|(?:请|再)?(?:只)?用一句话|(?:能|请|再)?(?:举|给).{0,14}例|展开说说|详细讲讲|为什么这么说|具体指什么|还有吗|然后呢|继续(?:说|讲|聊)|give me an example|can you elaborate)/i;
 
-const EXPLICIT_LOOKUP_INTENT_PATTERN =
-  /(查一下|搜一下|检索|找一下|翻一下|看看(?:书房|博客|文章|笔记|库)|原文|引用|哪篇|有没有写|有没有提到|给我找|列出|目录|文件)/;
-
-/**
- * 判断本轮是否为顺着上文展开的短观点反馈/追问（非严格取证模式且存在历史轮次）：
- * 此类消息往往不包含新检索词，强行触发关键词检索只会召回无关噪声片段并诱发生硬类比。
- */
 export function isConversationalFollowUp(ctx: RequestContext): boolean {
-  if (ctx.strict_grounding === true) return false;
-  const recent = ctx.session_window?.recent_messages;
-  if (!Array.isArray(recent) || recent.length < 2) return false;
+  if (ctx.strict_grounding || ctx.session_window?.attachments_context || !hasReplyContext(ctx)) return false;
   const text = typeof ctx.message === "string" ? ctx.message.trim() : "";
-  if (text.length === 0 || text.length > 64) return false;
-  if (isStrictLocalFileQuery(text)) return false;
-  if (EXPLICIT_LOOKUP_INTENT_PATTERN.test(text)) return false;
-  if (/^(?:这次|这轮|刚才|上面)?(?:回答)?(?:太长了|太啰嗦了|太学术了|太复杂了)?[，, ]*(?:请|再|说得|讲得)?(?:简洁|精简|简短|详细|通俗|口语化|自然|轻松)(?:一?点|一些|些)(?:吧|就好)?[。！!]*$/.test(text)) return true;
-  if (/^(?:这次|本轮|这回|这条)?(?:不要|不用|别|无需)(?:再)?(?:举例|用例子|类比|展开|列举|解释|给代码)|^(?:请|再)?(?:只)?用一句话(?:说|讲|解释)/.test(text)) return true;
-  return FOLLOW_UP_REACTION_PATTERN.test(text);
+  if (!text || text.length > 64 || isStrictLocalFileQuery(text)) return false;
+  if (/查一下|搜一下|检索|找一下|翻一下|原文|引用|哪篇|有没有写|有没有提到|给我找|列出|目录|文件|笔记|知识库|联网|网上|上网|全网|最新|搜索|查证|保存|写入|修改|运行/.test(text)) return false;
+  // A short noun followed by a demonstrative refers back only if the assistant
+  // actually mentioned it. Check locally without sending the noun to a planner.
+  const anchor = /^([\p{L}\p{N}+#-]{2,18})(?:那[个种项步]|这[个种项步])/u.exec(text)?.[1];
+  const previous = ctx.session_window?.recent_messages?.at(-1)?.content;
+  return !!(anchor && previous?.includes(anchor)) || REACTION.test(text) || RESTATE.test(text);
 }
 
 function buildZeroTokenGreeting(role: "owner" | "guest", strictGrounding: boolean): string {
@@ -230,23 +220,18 @@ async function generateConversationalAnswer(
   }
 
   // `loadOwnerProfileContext` 内部对非 owner 固定返回空结构，确保公开访客零画像泄漏。
-  const ownerProfile = preloadedProfile ?? (await loadOwnerProfileContext(ctx, deps, warnings));
-  const capabilityNotes = (mode === "small_talk" || (mode === "follow_up" && !canAutoEscalateToWork(ctx, deps, mode))) && !/(能做什么|可以做什么|会什么|怎么用你)/.test(ctx.message)
-    ? [] : await loadCapabilityNotes(ctx, deps);
+  const ownerProfile = mode === "no_lookup" ? EMPTY_OWNER_PROFILE_CONTEXT :
+    preloadedProfile ?? await loadOwnerProfileContext(ctx, deps, warnings, mode === "small_talk");
   const canEscalate = canAutoEscalateToWork(ctx, deps, mode);
+  const capabilityNotes = mode === "general_fallback" || (mode === "small_talk" && /能做什么|可以做什么|会什么|怎么用你|工具|联网/.test(ctx.message))
+    ? await loadCapabilityNotes(ctx, deps) : [];
   const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
-  const modeGuidance =
-    mode === "small_talk"
-      ? "当前为日常聊天，未检索知识库。问候和致谢简短回应即可。分享心情时先回应具体感受，别急着列建议或猜测原因。分享兴趣时顺着话题交流，不声称已记住或订阅。遵循本轮口吻要求，不提画像或证据，不编造 [ev_xxx] 编号。"
-      : mode === "follow_up"
-        ? "当前是用户顺着上文展开的观点交流或追问，未重复检索无关的本地文档。若用户纠正了表达方式，优先按本轮要求重答，不声称已永久记住。仅当追问例子时，从熟悉的具体场景讲起，对应到刚才的问题，不先重复定义。紧扣历史对话自然交流，不强拉无关文档或编造 [ev_xxx] 编号。"
-        : "当前知识库中未检索到直接相关的记录。若上下文附带了临时附件请直接基于附件回答；否则直接基于你的知识自然、清晰地作答即可——不必在开头套用「未在知识库中找到记录」这类刻板模板，仅当用户明显在找某份具体文章或本地文件时再自然带一句暂未收录。严禁编造任何 [ev_xxx] 编号或假装读过未提供的文件。";
 
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(role, { strict_grounding: false }),
       ...ownerProfile.core_prefix,
-      modeGuidance,
+      conversationInstruction(mode),
       MARKDOWN_ANSWER_INSTRUCTION,
       ...checkpointPrefix,
     ],
@@ -255,7 +240,7 @@ async function generateConversationalAnswer(
       ...ownerProfile.domain_suffix,
       ...attachmentsSuffix,
       ...capabilityNotes,
-      ...conversationGuidance(ctx, deps),
+      ...(mode === "general_fallback" ? conceptGuidance(ctx, deps) : []),
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       ...(mode === "general_fallback" ? ["知识库检索结果：0 条命中"] : []),
@@ -337,6 +322,7 @@ export async function handleLocalRag(
   decision: RouteDecision,
   meter: UsageMeter,
   start: number,
+  dialogue?: DialogueMode,
 ): Promise<RouteOutcome> {
   const scopes = effectiveVisibleScopes(ctx);
   const workspaceId = ctx.location?.workspace_id;
@@ -354,8 +340,16 @@ export async function handleLocalRag(
     };
   }
 
+  if (dialogue === "no_lookup") {
+    if (strictGrounding || !deps.llm) {
+      return { text: strictGrounding ? "当前只允许依据知识库回答。按你的要求，这轮没有检索资料。" : "这轮没有检索资料，当前也没有可用的对话模型。",
+        evidence_ids: [], content_version: "none", warnings: [strictGrounding ? "NO_EVIDENCE_FOUND" : "LLM_GATEWAY_NOT_CONFIGURED"] };
+    }
+    return generateConversationalAnswer(ctx, deps, decision, meter, start, warnings, dialogue, scopes);
+  }
+
   // 纯日常问候/闲聊：跳过无意义的知识库关键词检索；开启严格仅限知识库模式或无模型时走 0 Token 导览，否则主人与访客均自然互动。
-  if (isSmallTalkMessage(ctx.message) || isOwnerPersonalStatement(ctx)) {
+  if (dialogue === "small_talk" || isSmallTalkMessage(ctx.message) || isOwnerPersonalStatement(ctx)) {
     if (strictGrounding || !deps.llm) {
       return {
         text: isOwnerPersonalStatement(ctx)
@@ -370,7 +364,7 @@ export async function handleLocalRag(
   }
 
   // 顺着上文展开的短观点交流/追问（非严格模式）：跳过低信噪比关键词检索，避免无关噪声把对话带偏。
-  if (!strictGrounding && deps.llm && isConversationalFollowUp(ctx)) {
+  if (!strictGrounding && deps.llm && (dialogue === "follow_up" || isConversationalFollowUp(ctx))) {
     return generateConversationalAnswer(ctx, deps, decision, meter, start, warnings, "follow_up", scopes);
   }
 
@@ -614,7 +608,7 @@ export async function handleLocalRag(
       ...ownerProfile.domain_suffix,
       ...attachmentsSuffix,
       ...capabilityNotes,
-      ...conversationGuidance(ctx, deps),
+      ...conceptGuidance(ctx, deps),
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,

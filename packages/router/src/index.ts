@@ -1,5 +1,5 @@
-import type { ExecutionBudget, RequestContext, RouteDecision, RouteKind } from "@savalet/contracts";
-import type { AnswerUsage, LlmGateway } from "@savalet/llm-gateway";
+import type { AnswerUsage, ExecutionBudget, RequestContext, RouteDecision, RouteKind } from "@savalet/contracts";
+import type { LlmGateway } from "@savalet/llm-gateway";
 
 /**
  * 确定性规则优先路由器。
@@ -377,6 +377,19 @@ export interface RouteRuleMatch {
   reason: string;
 }
 
+/** Personal sources must not be mistaken for reactions, even after a conversational opener. */
+export function referencesLocalMaterial(message: string): boolean {
+  return /(?:我的|我(?:存|写|记|收录|收藏|保存)的|本地|库里|工作区|之前写的|上次写的|那份|那篇|这份|这篇|电脑里)[^。！？\n]{0,18}(?:笔记|文档|合同|草稿|稿子|文件|日记|记录|清单|文章|博客|工作区|知识库|表格|资料|日志|报告|台账|备忘|《)|(?:笔记|文档|知识库|草稿|文件|收藏夹|日记)(?:里|中|上)|\b(?:my|local) (?:notes?|documents?|files?|drafts?)\b/i.test(message);
+}
+
+export function hasReplyContext(ctx: RequestContext): boolean {
+  const recent = ctx.session_window?.recent_messages;
+  if (!Array.isArray(recent)) return false;
+  const [question, reply] = recent.slice(-2);
+  return question?.role === "user" && typeof question.content === "string" && !!question.content.trim() &&
+    reply?.role === "assistant" && typeof reply.content === "string" && !!reply.content.trim();
+}
+
 export function matchRouteByRules(ctx: RequestContext): RouteRuleMatch | null {
   const message = typeof ctx?.message === "string" ? ctx.message.trim() : "";
   if (message.length === 0) return null;
@@ -390,6 +403,9 @@ export function matchRouteByRules(ctx: RequestContext): RouteRuleMatch | null {
     if (rule.pattern.test(message)) {
       return { route: rule.route, reason: rule.reason };
     }
+  }
+  if (referencesLocalMaterial(message)) {
+    return { route: "LOCAL_RAG", reason: "问题指向已有的个人资料，先查本地依据" };
   }
   return null;
 }
@@ -427,7 +443,11 @@ export interface RoutePlannerDeps {
   signal?: AbortSignal;
 }
 
+/** An internal hint for answering LOCAL_RAG. Never a new IPC route or tool grant. */
+export type DialogueHint = "follow_up" | "small_talk";
+
 export interface RoutePlan {
+  dialogue?: DialogueHint;
   decision: RouteDecision;
   /** 兜底分类实际产生的模型用量；规则命中或模型失败时为 undefined。 */
   classifier_usage?: AnswerUsage;
@@ -446,6 +466,12 @@ const CLASSIFIER_STABLE_PREFIX = [
   "你是 Savalet（知侍）的路由分类器。只输出一个路由标签，不要解释，不要输出其他文字。",
   "可用标签：LOCAL_RAG（具体事实、单篇内容、代码/函数/文件查询）；CORPUS_PROFILE（博客/项目整体主题、风格、结构）；WEB_SEARCH（站外推荐、外部资料、联网检索）；AGENT_LOOP（跨时间对比、多步深挖、受控写笔记）。",
   "无法判断时输出 LOCAL_RAG。",
+];
+
+const DIALOGUE_CLASSIFIER = [
+  ...CLASSIFIER_STABLE_PREFIX,
+  "还可选 SMALL_TALK（日常分享、倾诉或只想聊天）、FOLLOW_UP（有上文，用户补充条件、质疑、追问或要求重说，仅凭对话与常识就能回答）。",
+  "判断这一次要做的事，不按开场白分类。要求核对本地资料用 LOCAL_RAG，明确要求联网才用 WEB_SEARCH，涉及实际操作时不要选聊天标签。",
 ];
 
 const CLASSIFIER_ROUTES: readonly RouteKind[] = [
@@ -486,16 +512,30 @@ export async function planRoute(
 
   const message =
     typeof ctx?.message === "string" ? ctx.message.trim().slice(0, 1200) : "";
+  // Only disclose whether a reply exists. The classifier gets no earlier text,
+  // attachments, profile or search results. Reuse the existing single call.
+  const allowDialogue = ctx.viewer.role === "owner" && !ctx.strict_grounding &&
+    ctx.interaction_mode !== "work" && !ctx.session_window?.attachments_context && typeof ctx.message === "string" && ctx.message.length <= 1200;
+  const hasContext = allowDialogue && hasReplyContext(ctx);
   try {
     const response = await deps.fastGateway.generate(
       {
-        stable_prefix: CLASSIFIER_STABLE_PREFIX,
-        dynamic_suffix: [`用户问题：${message}`, "路由标签："],
+        stable_prefix: allowDialogue ? DIALOGUE_CLASSIFIER : CLASSIFIER_STABLE_PREFIX,
+        dynamic_suffix: [...(allowDialogue ? [hasContext ? "有上文" : "无上文"] : []), `用户问题：${message}`, "路由标签："],
       },
       { ...ROUTE_CLASSIFIER_BUDGET },
       deps.signal ? { signal: deps.signal } : undefined,
     );
-    const route = parseRouteLabel(response.text);
+    const label = response.text.trim().toUpperCase();
+    if (allowDialogue && (label === "SMALL_TALK" || (label === "FOLLOW_UP" && hasContext))) {
+      const followUp = label === "FOLLOW_UP";
+      return {
+        decision: decisionFor("LOCAL_RAG", followUp ? "根据对话上文接着回答" : "日常交流，跳过资料检索", "model"),
+        dialogue: followUp ? "follow_up" : "small_talk",
+        classifier_usage: response.usage,
+      };
+    }
+    const route = /\b(?:SMALL_TALK|FOLLOW_UP)\b/.test(label) ? null : parseRouteLabel(response.text);
     if (!route || route === "DIRECT_QUERY") {
       return {
         decision: defaultLocalRag("兜底分类结果不可用，安全回退 LOCAL_RAG"),

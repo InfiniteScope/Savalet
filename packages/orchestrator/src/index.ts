@@ -1,4 +1,4 @@
-import { declinesWeb, publicSearchTopics, webAvailable, webCapabilityReply } from "./web-intent.ts";
+import { declinesLocalLookup, declinesWeb, publicSearchTopics, requestsLocalLookup, webOnlyClause, webAvailable, webCapabilityReply } from "./web-intent.ts";
 import type {
   Answer,
   ExecutionTraceEvent,
@@ -9,7 +9,8 @@ import type {
 } from "@savalet/contracts";
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
 import { UsageMeter } from "@savalet/llm-gateway";
-import { budgetForRoute, decideRouteByRules, isSmallTalkMessage, planRoute } from "@savalet/router";
+import { budgetForRoute, decideRouteByRules, hasReplyContext, isSmallTalkMessage, planRoute } from "@savalet/router";
+import type { DialogueMode } from "./dialogue.ts";
 import { handleAgentLoop } from "./routes/agent-loop.ts";
 import { handleDirectQuery } from "./routes/direct.ts";
 import {
@@ -17,7 +18,7 @@ import {
   handleCorpusProfile,
   handleUserProfileDirectQuery,
 } from "./routes/profile.ts";
-import { handleLocalRag, isConversationalFollowUp } from "./routes/rag.ts";
+import { handleLocalRag, isConversationalFollowUp, isStrictLocalFileQuery } from "./routes/rag.ts";
 import { handleWebSearch } from "./routes/web.ts";
 import {
   applyHarnessBudget,
@@ -79,9 +80,8 @@ const ENTRY_ACTIONS: Record<RouteKind, PolicyAction> = {
   AGENT_LOOP: "knowledge.search",
 };
 
-const ROUTE_HANDLERS: Record<RouteKind, RouteHandler> = {
+const ROUTE_HANDLERS: Record<Exclude<RouteKind, "LOCAL_RAG">, RouteHandler> = {
   DIRECT_QUERY: (ctx, deps) => handleDirectQuery(ctx, deps),
-  LOCAL_RAG: (ctx, deps, decision, meter, start) => handleLocalRag(ctx, deps, decision, meter, start),
   CORPUS_PROFILE: (ctx, deps, decision, meter) =>
     handleCorpusProfile(ctx, deps, decision, meter),
   WEB_SEARCH: (ctx, deps, decision, meter) => handleWebSearch(ctx, deps, decision, meter),
@@ -95,7 +95,11 @@ async function dispatchRoute(
   decision: RouteDecision,
   meter: UsageMeter,
   start: number,
+  dialogue?: DialogueMode,
 ) {
+  if (decision.route === "LOCAL_RAG") {
+    return handleLocalRag(ctx, deps, decision, meter, start, dialogue);
+  }
   if (decision.route === "DIRECT_QUERY" && detectUserProfileIntent(ctx.message)) {
     return handleUserProfileDirectQuery(ctx, deps);
   }
@@ -193,11 +197,21 @@ export async function handleRequest(
   const meter = new UsageMeter();
   const capability = webCapabilityReply(ctx, deps);
   let decision: RouteDecision;
+  let dialogue: DialogueMode | undefined;
   try {
     if (capability) {
       decision = { route: "DIRECT_QUERY", planner: "rule", reason: "查询当前会话联网权限",
         needs_web: false, budget: budgetForRoute("DIRECT_QUERY") };
+    } else if (webOnlyClause(ctx)) {
+      decision = { route: "WEB_SEARCH", planner: "rule", reason: "仅检索明确指定的公开主题",
+        needs_web: true, budget: budgetForRoute("WEB_SEARCH") };
+    } else if (declinesLocalLookup(ctx.message)) {
+      dialogue = "no_lookup";
+      decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮按要求仅使用对话或附件",
+        needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
     } else if (declinesWeb(ctx.message)) {
+      if (!ctx.strict_grounding && hasReplyContext(ctx) && !isStrictLocalFileQuery(ctx.message) &&
+          !requestsLocalLookup(ctx.message)) dialogue = "follow_up";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮不使用联网检索",
         needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
     } else if (publicSearchTopics(ctx) && webAvailable(ctx, deps)) {
@@ -223,6 +237,7 @@ export async function handleRequest(
     } else {
       const plan = await planRoute(ctx, { fastGateway: deps.llm, signal: deps.signal });
       decision = plan.decision;
+      dialogue = plan.dialogue;
       if (plan.classifier_usage) meter.record(plan.classifier_usage);
     }
   } catch {
@@ -256,7 +271,7 @@ export async function handleRequest(
       ? { text: "本次请求已取消。", evidence_ids: [], content_version: "none", warnings: ["ABORTED"] }
       : capability
         ? { text: capability, evidence_ids: [], content_version: "none", warnings: [] }
-        : await dispatchRoute(ctx, traceDeps, decision, meter, start);
+        : await dispatchRoute(ctx, traceDeps, decision, meter, start, dialogue);
 
     // 仅在主人非直出且非显式记忆对话后，基于主人原始输入提炼隐式偏好草稿（绝不传入网页/文章原文）。
     if (

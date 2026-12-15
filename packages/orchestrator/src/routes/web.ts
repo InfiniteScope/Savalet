@@ -1,4 +1,4 @@
-import { publicSearchTopics } from "../web-intent.ts";
+import { publicSearchTopics, webOnlyClause } from "../web-intent.ts";
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
@@ -121,7 +121,8 @@ export async function handleWebSearch(
     ? await loadOwnerProfileContext(ctx, deps, warnings)
     : EMPTY_OWNER_PROFILE_CONTEXT;
   // Pure public freshness requests do not benefit from unrelated private files.
-  const publicTopics = publicSearchTopics(ctx);
+  const webOnly = webOnlyClause(ctx);
+  const publicTopics = webOnly ? topicsFromMessage(webOnly) : publicSearchTopics(ctx);
   if (!publicTopics) {
     const baseSearchQuery = buildSearchQuery(ctx.message);
     const searchQuery = isOwner
@@ -331,7 +332,7 @@ export async function handleWebSearch(
       ...buildSystemRules(ctx.viewer.role, { strict_grounding: strictGrounding }),
       ...ownerProfile.core_prefix,
       webTaskGuidance,
-      ...(publicTopics ? ["结合用户上文的选型条件，优先给出两三个可核实的结果、日期和来源。若在纠正过时信息，直接说明更新了什么，不重复旧清单。"] : []),
+      ...(publicTopics && !webOnly ? ["结合用户上文的选型条件，优先给出两三个可核实的结果、日期和来源。若在纠正过时信息，直接说明更新了什么，不重复旧清单。"] : []),
       ...(warnings.includes("WEB_SEARCH_CATALOG_FALLBACK") ? ["本轮来自 Hugging Face 下载量靠前的 200 个文本生成模型仓库，按名称筛选。可以给出候选及仓库链接。创建日期不代表发布日期，名称不证明实际参数、中文效果、内存要求或评测排名。"] : []),
       ...(warnings.includes("WEB_SEARCH_FEED_FALLBACK") ? ["当前仅检索到技术博客文章。说明来源和日期，不扩大为全网趋势、最新排名或完整榜单，不编造参数。"] : []),
       MARKDOWN_ANSWER_INSTRUCTION,
