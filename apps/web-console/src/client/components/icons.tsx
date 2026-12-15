@@ -392,14 +392,15 @@ export function ScopeFolderIcon(props: IconProps) {
   );
 }
 
-/** 外观与主题图标（简洁调色盘）。 */
+/** 外观与主题图标（标准几何调色盘）。 */
 export function PaletteIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
-      <path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1-2-2c0-1.1.9-2 2-2h3.5a5.5 5.5 0 0 0 5.5-5.5A3.5 3.5 0 0 0 17.5 3H12Z" />
-      <circle cx="7.5" cy="10.5" r="1" fill="currentColor" stroke="none" />
-      <circle cx="10.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
-      <circle cx="15" cy="7.5" r="1" fill="currentColor" stroke="none" />
+      <path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z" />
+      <circle cx="13.5" cy="6.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="17.5" cy="10.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="6.5" cy="12.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="8.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
     </svg>
   );
 }
