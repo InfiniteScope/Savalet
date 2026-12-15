@@ -9,7 +9,12 @@ export type { ReasoningEffort } from "@savalet/contracts";
  *
  * - 持久化于 `<data_dir>/harness-settings.json`；
  * - 仅允许已鉴权主人读写，公开访客永远隔离（不读取主人自定义指令与编排偏置）；
- * - 严格守住安全红线：自定义指令注入在不可覆盖的系统安全底线之后，严禁削弱任何权限校验。
+ * - 严格守住安全红线：自定义指令注入在不可覆盖的系统安全底线之后，严禁削弱任何权限校验；
+ * - `onboarding.getting_started_seen` 记录首次使用引导的一次性完成状态（独立于端口与浏览器本地存储）：
+ *   1) 若磁盘已有非空旧版持久化设置（缺少 `onboarding` 字段），默认视为 `true` 以免打扰已配置的老用户；
+ *   2) 若服务端启动时检测到已有历史会话或用户已配置模型（`assume_getting_started_seen: true`），在无显式磁盘记录时默认视为 `true`；
+ *   3) 若无上述可靠历史使用信号，则默认 `false`，按首次引导功能上线后的首次访问弹出一次；
+ *   4) 磁盘显式保存的布尔值始终优先；重置 Harness 设置不会清空 `onboarding.getting_started_seen`。
  */
 
 export type ResponseTone = "partner" | "concise" | "deep" | "academic";
@@ -55,19 +60,30 @@ export interface HarnessSafetySettings {
   auto_approve_local_agent_annotations: boolean;
 }
 
+export interface HarnessOnboardingSettings {
+  /** 是否已完成、跳过或关闭首次引导（手动重播不受此状态限制）。 */
+  getting_started_seen: boolean;
+}
+
 export interface HarnessSettingsSnapshot {
   schema_version: "savalet.harness_settings.v1";
   updated_at: string;
   instructions: HarnessInstructionsSettings;
   orchestration: HarnessOrchestrationSettings;
   safety: HarnessSafetySettings;
+  onboarding: HarnessOnboardingSettings;
 }
 
 export interface HarnessSettingsPatch {
   instructions?: Partial<HarnessInstructionsSettings>;
   orchestration?: Partial<HarnessOrchestrationSettings>;
   safety?: Partial<HarnessSafetySettings>;
+  onboarding?: Partial<HarnessOnboardingSettings>;
 }
+
+export type ParseHarnessSettingsPatchResult =
+  | { ok: true; patch: HarnessSettingsPatch }
+  | { ok: false; field: string; message: string };
 
 export type HarnessSettingsSection = "instructions" | "orchestration" | "safety" | "all";
 
@@ -80,6 +96,8 @@ export interface HarnessSettingsStore {
 export interface HarnessSettingsStoreOptions {
   file_path?: string;
   now?: () => Date;
+  /** 尚无显式 onboarding 记录时（如已有历史会话或用户已配置模型），默认视为已看过首次引导。 */
+  assume_getting_started_seen?: boolean;
 }
 
 export const DEFAULT_HARNESS_INSTRUCTIONS: HarnessInstructionsSettings = {
@@ -105,6 +123,10 @@ export const DEFAULT_HARNESS_SAFETY: HarnessSafetySettings = {
   allow_web_search: true,
   auto_extract_profile_drafts: true,
   auto_approve_local_agent_annotations: false,
+};
+
+export const DEFAULT_HARNESS_ONBOARDING: HarnessOnboardingSettings = {
+  getting_started_seen: false,
 };
 
 const VALID_TONES: ReadonlySet<string> = new Set(["partner", "concise", "deep", "academic"]);
@@ -222,11 +244,84 @@ export function normalizeHarnessSafety(
   };
 }
 
+export function normalizeHarnessOnboarding(
+  raw: unknown,
+  base: HarnessOnboardingSettings = DEFAULT_HARNESS_ONBOARDING,
+): HarnessOnboardingSettings {
+  if (!isRecord(raw)) return { ...base };
+  return {
+    getting_started_seen:
+      typeof raw.getting_started_seen === "boolean"
+        ? raw.getting_started_seen
+        : base.getting_started_seen,
+  };
+}
+
+export function parseHarnessSettingsPatch(raw: unknown): ParseHarnessSettingsPatchResult {
+  if (!isRecord(raw)) {
+    return { ok: false, field: "body", message: "请求体必须是 JSON 对象" };
+  }
+  const patch: HarnessSettingsPatch = {};
+  if (raw.instructions !== undefined) {
+    if (!isRecord(raw.instructions)) {
+      return { ok: false, field: "instructions", message: "instructions 必须是对象" };
+    }
+    patch.instructions = raw.instructions as Partial<HarnessInstructionsSettings>;
+  }
+  if (raw.orchestration !== undefined) {
+    if (!isRecord(raw.orchestration)) {
+      return { ok: false, field: "orchestration", message: "orchestration 必须是对象" };
+    }
+    patch.orchestration = raw.orchestration as Partial<HarnessOrchestrationSettings>;
+  }
+  if (raw.safety !== undefined) {
+    if (!isRecord(raw.safety)) {
+      return { ok: false, field: "safety", message: "safety 必须是对象" };
+    }
+    patch.safety = raw.safety as Partial<HarnessSafetySettings>;
+  }
+  if (raw.onboarding !== undefined) {
+    if (!isRecord(raw.onboarding)) {
+      return { ok: false, field: "onboarding", message: "onboarding 必须是对象" };
+    }
+    const onboarding: Partial<HarnessOnboardingSettings> = {};
+    for (const [key, value] of Object.entries(raw.onboarding)) {
+      if (key !== "getting_started_seen") {
+        return {
+          ok: false,
+          field: `onboarding.${key}`,
+          message: `不支持的 onboarding 字段：${key}`,
+        };
+      }
+      if (typeof value !== "boolean") {
+        return {
+          ok: false,
+          field: "onboarding.getting_started_seen",
+          message: "onboarding.getting_started_seen 必须是布尔值",
+        };
+      }
+      onboarding.getting_started_seen = value;
+    }
+    patch.onboarding = onboarding;
+  }
+  return { ok: true, patch };
+}
+
+function hasLegacyPersistedSettings(raw: Record<string, unknown>): boolean {
+  return (
+    isRecord(raw.instructions) ||
+    isRecord(raw.orchestration) ||
+    isRecord(raw.safety) ||
+    (typeof raw.schema_version === "string" && raw.schema_version.trim().length > 0)
+  );
+}
+
 export function createHarnessSettingsStore(
   options: HarnessSettingsStoreOptions = {},
 ): HarnessSettingsStore {
   const clock = options.now ?? (() => new Date());
   const filePath = options.file_path;
+  const assumeGettingStartedSeen = options.assume_getting_started_seen === true;
 
   function makeDefaults(): HarnessSettingsSnapshot {
     return {
@@ -235,6 +330,9 @@ export function createHarnessSettingsStore(
       instructions: { ...DEFAULT_HARNESS_INSTRUCTIONS },
       orchestration: { ...DEFAULT_HARNESS_ORCHESTRATION },
       safety: { ...DEFAULT_HARNESS_SAFETY },
+      onboarding: {
+        getting_started_seen: assumeGettingStartedSeen,
+      },
     };
   }
 
@@ -244,6 +342,12 @@ export function createHarnessSettingsStore(
     try {
       const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
       if (isRecord(parsed)) {
+        const hasExplicitOnboarding =
+          isRecord(parsed.onboarding) &&
+          typeof parsed.onboarding.getting_started_seen === "boolean";
+        const fallbackOnboarding: HarnessOnboardingSettings = {
+          getting_started_seen: assumeGettingStartedSeen || hasLegacyPersistedSettings(parsed),
+        };
         state = {
           schema_version: "savalet.harness_settings.v1",
           updated_at:
@@ -253,6 +357,9 @@ export function createHarnessSettingsStore(
           instructions: normalizeHarnessInstructions(parsed.instructions),
           orchestration: normalizeHarnessOrchestration(parsed.orchestration),
           safety: normalizeHarnessSafety(parsed.safety),
+          onboarding: hasExplicitOnboarding
+            ? normalizeHarnessOnboarding(parsed.onboarding)
+            : fallbackOnboarding,
         };
       }
     } catch {
@@ -277,6 +384,7 @@ export function createHarnessSettingsStore(
       instructions: { ...state.instructions },
       orchestration: { ...state.orchestration },
       safety: { ...state.safety },
+      onboarding: { ...state.onboarding },
     };
   }
 
@@ -298,6 +406,9 @@ export function createHarnessSettingsStore(
         safety: patch.safety
           ? normalizeHarnessSafety(patch.safety, state.safety)
           : { ...state.safety },
+        onboarding: patch.onboarding
+          ? normalizeHarnessOnboarding(patch.onboarding, state.onboarding)
+          : { ...state.onboarding },
       };
       // 先原子落盘再发布内存态，避免写入失败时内存被脏改。
       persistSnapshot(candidate);
@@ -307,9 +418,16 @@ export function createHarnessSettingsStore(
 
     reset(section: HarnessSettingsSection = "all"): HarnessSettingsSnapshot {
       const defaults = makeDefaults();
-      const candidate: HarnessSettingsSnapshot = section === "all"
-        ? defaults
-        : { ...state, updated_at: defaults.updated_at, [section]: defaults[section] };
+      const preservedOnboarding: HarnessOnboardingSettings = { ...state.onboarding };
+      const candidate: HarnessSettingsSnapshot =
+        section === "all"
+          ? { ...defaults, onboarding: preservedOnboarding }
+          : {
+              ...cloneState(),
+              updated_at: defaults.updated_at,
+              [section]: defaults[section],
+              onboarding: preservedOnboarding,
+            };
       persistSnapshot(candidate);
       state = candidate;
       return cloneState();

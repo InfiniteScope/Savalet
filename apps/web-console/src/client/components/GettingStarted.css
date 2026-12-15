@@ -1,0 +1,577 @@
+/* Savalet 首次引导弹窗（独立命名空间 .gs-*，严格零内联样式，适配亮/暗主题、窄屏与精简动效）。 */
+
+.gs-dialog {
+  --gs-orange: #ff5a1f;
+  --gs-orange-fold: #d9410c;
+  --gs-orange-soft: rgb(255 90 31 / 12%);
+
+  margin: auto;
+  padding: 0;
+  width: min(640px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(600px, calc(100dvh - 24px));
+  border: 1px solid var(--line-strong);
+  border-radius: 20px;
+  background: var(--bg-stage);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-modal);
+  font-family: var(--font-sans);
+  overflow: hidden;
+  outline: none;
+}
+
+dialog.gs-dialog:focus,
+dialog.gs-dialog:focus-visible {
+  outline: none;
+}
+
+.gs-dialog:not([open]) {
+  display: none;
+}
+
+.gs-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  height: min(496px, calc(100dvh - 24px));
+  animation: gs-dialog-in 180ms var(--ease);
+}
+
+[data-theme="dark"] .gs-dialog {
+  --gs-orange: #ff6b35;
+  --gs-orange-fold: #e05220;
+  --gs-orange-soft: rgb(255 107 53 / 16%);
+}
+
+.gs-dialog::backdrop {
+  background: var(--scrim, rgb(0 0 0 / 24%));
+  backdrop-filter: blur(6px);
+}
+
+[data-theme="dark"] .gs-dialog::backdrop {
+  background: var(--scrim, rgb(0 0 0 / 56%));
+}
+
+@supports (corner-shape: squircle) {
+  .gs-dialog,
+  .gs-dialog :where(button) {
+    corner-shape: superellipse(1.68);
+  }
+
+  .gs-dialog .gs-step-dot,
+  .gs-dialog .gs-brand-dot {
+    corner-shape: round;
+  }
+}
+
+.gs-frame {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+  max-height: inherit;
+  flex: 1 1 auto;
+}
+
+.gs-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* ---------- 顶部统一固定视觉区 ---------- */
+
+.gs-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  height: 256px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.gs-stage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 44px;
+  padding: 12px 12px 0 24px;
+  flex-shrink: 0;
+}
+
+.gs-stage-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  letter-spacing: 0.01em;
+  user-select: none;
+}
+
+.gs-brand-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--gs-orange);
+  flex-shrink: 0;
+}
+
+.gs-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink-muted);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.gs-close-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.gs-close-btn:active {
+  background: var(--bg-active);
+}
+
+.gs-close-btn:focus-visible {
+  outline: 2px solid var(--accent-teal);
+  outline-offset: 2px;
+}
+
+.gs-art-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0 16px 12px;
+  animation: gs-step-fade 160ms var(--ease);
+}
+
+.gs-art-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 560px;
+  max-height: 200px;
+}
+
+/* ---------- 微型界面插画语义着色 ---------- */
+
+.gs-svg-shell {
+  fill: var(--bg-shell);
+}
+
+.gs-svg-stage {
+  fill: var(--bg-stage);
+}
+
+.gs-svg-panel {
+  fill: var(--bg-panel);
+}
+
+.gs-svg-hover {
+  fill: var(--bg-hover);
+}
+
+.gs-svg-active {
+  fill: var(--bg-active);
+}
+
+.gs-svg-stroke {
+  fill: none;
+  stroke: var(--line-strong);
+}
+
+.gs-svg-stroke-subtle {
+  fill: none;
+  stroke: var(--line-subtle);
+}
+
+.gs-svg-ink {
+  fill: var(--ink-primary);
+}
+
+.gs-svg-ink-2 {
+  fill: var(--ink-secondary);
+}
+
+.gs-svg-ink-muted {
+  fill: var(--ink-muted);
+}
+
+.gs-svg-ink-faint {
+  fill: var(--ink-faint);
+}
+
+.gs-svg-ink-stroke {
+  fill: none;
+  stroke: var(--ink-secondary);
+}
+
+.gs-svg-muted-stroke {
+  fill: none;
+  stroke: var(--ink-muted);
+}
+
+.gs-svg-teal {
+  fill: var(--accent-teal);
+}
+
+.gs-svg-teal-cta {
+  fill: var(--accent-cta-bg);
+}
+
+.gs-svg-teal-soft {
+  fill: var(--accent-teal-soft);
+}
+
+.gs-svg-teal-stroke {
+  fill: none;
+  stroke: var(--accent-teal);
+}
+
+.gs-svg-orange {
+  fill: var(--gs-orange);
+}
+
+.gs-svg-orange-fold {
+  fill: var(--gs-orange-fold);
+}
+
+.gs-svg-orange-soft {
+  fill: var(--gs-orange-soft);
+}
+
+.gs-svg-inverse {
+  fill: var(--accent-cta-ink);
+}
+
+.gs-svg-inverse-stroke {
+  fill: none;
+  stroke: var(--accent-cta-ink);
+}
+
+.gs-svg-dim {
+  opacity: 0.45;
+}
+
+.gs-svg-soft {
+  opacity: 0.72;
+}
+
+.gs-svg-text {
+  font-family: var(--font-sans);
+  user-select: none;
+}
+
+.gs-svg-mono {
+  font-family: var(--font-mono);
+  user-select: none;
+}
+
+/* ---------- 文案区 ---------- */
+
+.gs-content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px 24px 16px;
+}
+
+.gs-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+  color: var(--ink-primary);
+}
+
+.gs-desc {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--ink-secondary);
+  text-wrap: pretty;
+}
+
+.gs-inline-action {
+  display: flex;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.gs-model-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.gs-model-btn:hover {
+  background: var(--accent-teal-soft);
+  border-color: var(--accent-teal);
+  color: var(--accent-teal);
+}
+
+.gs-model-btn:focus-visible {
+  outline: 2px solid var(--accent-teal);
+  outline-offset: 2px;
+}
+
+/* ---------- 底栏进度与操作 ---------- */
+
+.gs-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-shrink: 0;
+  padding: 16px 24px;
+  border-top: 1px solid var(--line-subtle);
+  background: var(--bg-stage);
+}
+
+.gs-steps {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gs-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+}
+
+.gs-step-btn:focus-visible {
+  outline: 2px solid var(--accent-teal);
+  outline-offset: 2px;
+}
+
+.gs-step-dot {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transition: width 180ms var(--ease), background-color 180ms var(--ease);
+}
+
+.gs-step-btn:hover .gs-step-dot {
+  background: var(--ink-muted);
+}
+
+.gs-step-btn.active .gs-step-dot {
+  width: 20px;
+  background: var(--accent-teal);
+}
+
+.gs-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gs-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.gs-btn:focus-visible {
+  outline: 2px solid var(--accent-teal);
+  outline-offset: 2px;
+}
+
+.gs-btn-skip {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  padding: 0 10px;
+}
+
+.gs-btn-skip:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.gs-btn-secondary {
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--ink-secondary);
+}
+
+.gs-btn-secondary:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.gs-btn-primary {
+  border: 1px solid transparent;
+  background: var(--accent-cta-bg);
+  color: var(--accent-cta-ink);
+  font-weight: 550;
+  padding: 0 16px;
+}
+
+.gs-btn-primary:hover {
+  background: var(--accent-cta-hover);
+}
+
+/* ---------- 动效与精简动效 ---------- */
+
+@keyframes gs-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes gs-step-fade {
+  from {
+    opacity: 0.4;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+[data-motion="reduced"] .gs-dialog[open],
+[data-motion="reduced"] .gs-art-wrap {
+  animation: none;
+}
+
+[data-motion="reduced"] .gs-close-btn,
+[data-motion="reduced"] .gs-model-btn,
+[data-motion="reduced"] .gs-step-dot,
+[data-motion="reduced"] .gs-btn {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gs-dialog[open],
+  .gs-art-wrap {
+    animation: none;
+  }
+
+  .gs-close-btn,
+  .gs-model-btn,
+  .gs-step-dot,
+  .gs-btn {
+    transition: none;
+  }
+}
+
+/* ---------- 窄屏与矮视口适配 ---------- */
+
+@media (max-height: 520px) {
+  .gs-stage {
+    height: 192px;
+  }
+
+  .gs-content {
+    padding: 16px 24px;
+  }
+
+  .gs-footer {
+    padding: 12px 24px;
+  }
+}
+
+@media (max-width: 560px) {
+  .gs-dialog {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    border-radius: 16px;
+  }
+
+  .gs-dialog[open] {
+    height: min(424px, calc(100dvh - 16px));
+  }
+
+  .gs-stage {
+    height: auto;
+    min-height: 184px;
+  }
+
+  .gs-stage-bar {
+    height: 40px;
+    padding: 8px 8px 0 16px;
+  }
+
+  .gs-art-wrap {
+    padding: 0 12px 12px;
+  }
+
+  .gs-art-svg {
+    height: auto;
+    aspect-ratio: 560 / 216;
+  }
+
+  .gs-content {
+    padding: 16px;
+  }
+
+  .gs-title {
+    font-size: 16.5px;
+  }
+
+  .gs-desc {
+    font-size: 13.5px;
+  }
+
+  .gs-footer {
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    gap: 12px;
+  }
+
+  .gs-actions {
+    margin-left: auto;
+  }
+}

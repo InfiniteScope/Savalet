@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import { normalizeAppConfig } from "./config.ts";
-import { createHarnessSettingsStore } from "./harness-settings.ts";
+import {
+  createHarnessSettingsStore,
+  parseHarnessSettingsPatch,
+} from "./harness-settings.ts";
 import { createSavaletLogger } from "./logger.ts";
 import { createSavaletServer } from "./server.ts";
 
@@ -84,6 +87,275 @@ test("Harness settings store clamps values, strips control chars, persists, and 
     assert.equal(reset.safety.allow_web_search, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Harness onboarding state handles legacy files, existing usage hints, patch validation, and preserves other sections", () => {
+  const dir = makeTempDir("savalet-harness-onboarding-");
+  try {
+    // 1) 新安装（无文件、无历史信号）默认未看过引导，且可单独更新 onboarding 不覆写其它配置
+    const freshPath = join(dir, "fresh.json");
+    const fresh = createHarnessSettingsStore({ file_path: freshPath });
+    assert.equal(fresh.getSnapshot().onboarding.getting_started_seen, false);
+    fresh.update({
+      instructions: { tone: "deep", custom_prompt: "保持简洁" },
+      orchestration: { max_agent_steps: 6 },
+      safety: { allow_web_search: false },
+    });
+    assert.equal(fresh.getSnapshot().onboarding.getting_started_seen, false);
+    const afterSeen = fresh.update({ onboarding: { getting_started_seen: true } });
+    assert.equal(afterSeen.onboarding.getting_started_seen, true);
+    assert.equal(afterSeen.instructions.tone, "deep");
+    assert.equal(afterSeen.instructions.custom_prompt, "保持简洁");
+    assert.equal(afterSeen.orchestration.max_agent_steps, 6);
+    assert.equal(afterSeen.safety.allow_web_search, false);
+
+    // 重新加载与重置 Harness 参数均不应把已看过的首次引导重置回 false
+    assert.equal(
+      createHarnessSettingsStore({ file_path: freshPath }).getSnapshot().onboarding.getting_started_seen,
+      true,
+    );
+    assert.equal(fresh.reset("orchestration").onboarding.getting_started_seen, true);
+    assert.equal(fresh.reset("all").onboarding.getting_started_seen, true);
+    assert.equal(
+      createHarnessSettingsStore({ file_path: freshPath }).getSnapshot().onboarding.getting_started_seen,
+      true,
+    );
+
+    // 2) 旧版非空持久化文件（不含 onboarding 字段）默认自动略过，避免打扰已配置的老用户
+    const legacyPath = join(dir, "legacy.json");
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        schema_version: "savalet.harness_settings.v1",
+        updated_at: "2026-01-01T00:00:00.000Z",
+        instructions: { tone: "concise", output_language: "zh", citation_density: "standard", custom_prompt: "" },
+        orchestration: { max_agent_steps: 4 },
+        safety: { allow_web_search: true },
+      }),
+      "utf8",
+    );
+    const legacyStore = createHarnessSettingsStore({ file_path: legacyPath });
+    assert.equal(legacyStore.getSnapshot().onboarding.getting_started_seen, true);
+    assert.equal(legacyStore.getSnapshot().instructions.tone, "concise");
+
+    // 3) 空对象文件不视为已配置老用户；已有使用痕迹选项在无显式记录时自动略过，显式 false 优先生效
+    const emptyPath = join(dir, "empty.json");
+    writeFileSync(emptyPath, "{}", "utf8");
+    assert.equal(
+      createHarnessSettingsStore({ file_path: emptyPath }).getSnapshot().onboarding.getting_started_seen,
+      false,
+    );
+    assert.equal(
+      createHarnessSettingsStore({
+        file_path: join(dir, "missing-with-history.json"),
+        assume_getting_started_seen: true,
+      }).getSnapshot().onboarding.getting_started_seen,
+      true,
+    );
+    const explicitFalsePath = join(dir, "explicit-false.json");
+    writeFileSync(
+      explicitFalsePath,
+      JSON.stringify({
+        schema_version: "savalet.harness_settings.v1",
+        onboarding: { getting_started_seen: false },
+      }),
+      "utf8",
+    );
+    assert.equal(
+      createHarnessSettingsStore({
+        file_path: explicitFalsePath,
+        assume_getting_started_seen: true,
+      }).getSnapshot().onboarding.getting_started_seen,
+      false,
+    );
+
+    // 4) Patch 校验逻辑覆盖非法类型与未知字段
+    assert.deepEqual(parseHarnessSettingsPatch({ onboarding: { getting_started_seen: true } }), {
+      ok: true,
+      patch: { onboarding: { getting_started_seen: true } },
+    });
+    assert.equal(parseHarnessSettingsPatch(null).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ onboarding: true }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ onboarding: null }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ onboarding: { getting_started_seen: "yes" } }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ onboarding: { extra_flag: true } }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ instructions: "bad" }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ orchestration: [] }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ safety: 123 }).ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Harness onboarding PUT persists across port changes, enforces owner auth, and skips existing-session users", async () => {
+  const dir = makeTempDir("savalet-harness-onboarding-api-");
+  const wsDir = makeTempDir("savalet-harness-onboarding-ws-");
+  try {
+    const sqlitePath = join(dir, "savalet.sqlite");
+    writeFileSync(sqlitePath, "sqlite-dummy", "utf8");
+    const harnessPath = join(dir, "harness-settings.json");
+    const sessionsDir = join(dir, "sessions");
+    const config = normalizeAppConfig({
+      deployment: { mode: "server" },
+      server: { host: "127.0.0.1", port: 0 },
+      storage: { data_dir: dir, sqlite_path: sqlitePath },
+      workspaces: [
+        {
+          id: "ws_notes",
+          name: "个人笔记",
+          path: wsDir,
+          visibility: "ws:notes",
+          default_depth: "deep-index",
+          allow_owner_write: false,
+        },
+      ],
+      local_admin: {
+        enabled: true,
+        owner_token_env: "SAVALET_OWNER_TOKEN",
+        require_loopback: true,
+      },
+    });
+    const ownerHeaders = {
+      Authorization: "Bearer test-owner-secret",
+      "Content-Type": "application/json",
+    };
+
+    // 第一次启动：全新目录 -> getting_started_seen 为 false
+    const server1 = await createSavaletServer({
+      config,
+      ipc: createMockSavaletdClient(),
+      env: { SAVALET_OWNER_TOKEN: "test-owner-secret" },
+      cwd: dir,
+      harness_settings_path: harnessPath,
+      sessions_dir: sessionsDir,
+    });
+    const addr1 = await server1.listen(0, "127.0.0.1");
+    const base1 = `http://127.0.0.1:${addr1.port}`;
+    try {
+      // 访客 PUT 必须拒绝
+      const guestPut = await fetch(`${base1}/api/admin/harness-settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ onboarding: { getting_started_seen: true } }),
+      });
+      assert.ok(guestPut.status === 401 || guestPut.status === 403);
+
+      // 不额外开放 PATCH HTTP 方法，沿用已支持部分保存的 PUT
+      const methodNotAllowed = await fetch(`${base1}/api/admin/harness-settings`, {
+        method: "PATCH",
+        headers: ownerHeaders,
+        body: JSON.stringify({ onboarding: { getting_started_seen: true } }),
+      });
+      assert.equal(methodNotAllowed.status, 405);
+
+      const initRes = await fetch(`${base1}/api/admin/harness-settings`, { headers: ownerHeaders });
+      assert.equal(initRes.status, 200);
+      const initSnap = (await initRes.json()) as {
+        onboarding: { getting_started_seen: boolean };
+      };
+      assert.equal(initSnap.onboarding.getting_started_seen, false);
+
+      // 先保存个性化指令，再仅 PUT onboarding，确认其他设置不被覆盖
+      const putCustom = await fetch(`${base1}/api/admin/harness-settings`, {
+        method: "PUT",
+        headers: ownerHeaders,
+        body: JSON.stringify({ instructions: { tone: "academic", custom_prompt: "先给要点" } }),
+      });
+      assert.equal(putCustom.status, 200);
+
+      // 非法 onboarding payload 返回 400 且不污染现有配置
+      const badPut = await fetch(`${base1}/api/admin/harness-settings`, {
+        method: "PUT",
+        headers: ownerHeaders,
+        body: JSON.stringify({ onboarding: { getting_started_seen: "true" } }),
+      });
+      assert.equal(badPut.status, 400);
+      const badExtra = await fetch(`${base1}/api/admin/harness-settings`, {
+        method: "PUT",
+        headers: ownerHeaders,
+        body: JSON.stringify({ onboarding: { getting_started_seen: true, rogue: 1 } }),
+      });
+      assert.equal(badExtra.status, 400);
+
+      // 合法部分 PUT 仅更新 onboarding
+      const okPut = await fetch(`${base1}/api/admin/harness-settings`, {
+        method: "PUT",
+        headers: ownerHeaders,
+        body: JSON.stringify({ onboarding: { getting_started_seen: true } }),
+      });
+      assert.equal(okPut.status, 200);
+      const updatedBody = (await okPut.json()) as {
+        settings: {
+          instructions: { tone: string; custom_prompt: string };
+          onboarding: { getting_started_seen: boolean };
+        };
+      };
+      assert.equal(updatedBody.settings.onboarding.getting_started_seen, true);
+      assert.equal(updatedBody.settings.instructions.tone, "academic");
+      assert.equal(updatedBody.settings.instructions.custom_prompt, "先给要点");
+    } finally {
+      await server1.close();
+    }
+
+    // 第二次启动（不同端口）：持久化状态独立于端口，保持 getting_started_seen === true
+    const server2 = await createSavaletServer({
+      config,
+      ipc: createMockSavaletdClient(),
+      env: { SAVALET_OWNER_TOKEN: "test-owner-secret" },
+      cwd: dir,
+      harness_settings_path: harnessPath,
+      sessions_dir: sessionsDir,
+    });
+    const addr2 = await server2.listen(0, "127.0.0.1");
+    const base2 = `http://127.0.0.1:${addr2.port}`;
+    try {
+      const snap2 = (await (
+        await fetch(`${base2}/api/admin/harness-settings`, { headers: ownerHeaders })
+      ).json()) as {
+        instructions: { tone: string };
+        onboarding: { getting_started_seen: boolean };
+      };
+      assert.equal(snap2.onboarding.getting_started_seen, true);
+      assert.equal(snap2.instructions.tone, "academic");
+
+      // 创建一个持久化会话，随后删掉 harness-settings.json 模拟「老用户已有会话但未写过 harness-settings」
+      const created = await fetch(`${base2}/api/admin/sessions`, {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ title: "已有历史会话" }),
+      });
+      assert.equal(created.status, 201);
+    } finally {
+      await server2.close();
+    }
+
+    rmSync(harnessPath, { force: true });
+    const server3 = await createSavaletServer({
+      config,
+      ipc: createMockSavaletdClient(),
+      env: { SAVALET_OWNER_TOKEN: "test-owner-secret" },
+      cwd: dir,
+      harness_settings_path: harnessPath,
+      sessions_dir: sessionsDir,
+    });
+    const addr3 = await server3.listen(0, "127.0.0.1");
+    const base3 = `http://127.0.0.1:${addr3.port}`;
+    try {
+      const snap3 = (await (
+        await fetch(`${base3}/api/admin/harness-settings`, { headers: ownerHeaders })
+      ).json()) as { onboarding: { getting_started_seen: boolean } };
+      assert.equal(
+        snap3.onboarding.getting_started_seen,
+        true,
+        "已有历史会话的老用户即使没有 harness-settings.json 也应自动略过首次引导",
+      );
+    } finally {
+      await server3.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(wsDir, { recursive: true, force: true });
   }
 });
 

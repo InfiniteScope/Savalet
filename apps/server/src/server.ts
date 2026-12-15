@@ -200,7 +200,7 @@ import {
 } from "./rag-settings.ts";
 import {
   createHarnessSettingsStore,
-  type HarnessSettingsPatch,
+  parseHarnessSettingsPatch,
   type HarnessSettingsSection,
   type HarnessSettingsStore,
 } from "./harness-settings.ts";
@@ -300,6 +300,17 @@ function isAbsolutePathLike(value: string): boolean {
     value.startsWith("file:") ||
     value.startsWith("~")
   );
+}
+
+function hasPersistedSessionFiles(sessionsDir: string | undefined): boolean {
+  if (!sessionsDir || !existsSync(sessionsDir)) return false;
+  try {
+    return readdirSync(sessionsDir).some(
+      (entry) => entry.endsWith(".json") && entry !== "settings.json" && entry !== "index.json",
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1406,10 +1417,19 @@ export async function createSavaletServer(
     }
   }
   clearMissingDefaultPartition();
+  const hasPersistedHarnessFile =
+    Boolean(options.harness_settings_path) && existsSync(options.harness_settings_path!);
   const harnessSettings =
     options.harness_settings ??
     createHarnessSettingsStore({
       ...(options.harness_settings_path ? { file_path: options.harness_settings_path } : {}),
+      ...(!hasPersistedHarnessFile
+        ? {
+            assume_getting_started_seen:
+              hasPersistedSessionFiles(options.sessions_dir) ||
+              (Boolean(options.models_path) && existsSync(options.models_path!)),
+          }
+        : {}),
       now: clock,
     });
   sessionStore.updateSettings({
@@ -6679,25 +6699,26 @@ export async function createSavaletServer(
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
       }
-      const patch: HarnessSettingsPatch = {};
-      if (isRecord(body.value.instructions)) {
-        patch.instructions = body.value.instructions as Partial<HarnessSettingsPatch["instructions"]>;
+      const parsedPatch = parseHarnessSettingsPatch(body.value);
+      if (!parsedPatch.ok) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", {
+          field: parsedPatch.field,
+          message: parsedPatch.message,
+        });
+        return;
       }
-      if (isRecord(body.value.orchestration)) {
-        patch.orchestration = body.value.orchestration as Partial<HarnessSettingsPatch["orchestration"]>;
+      const settings = harnessSettings.update(parsedPatch.patch);
+      if (parsedPatch.patch.orchestration) {
+        sessionStore.updateSettings({
+          min_tail_turns: settings.orchestration.compaction_tail_turns,
+        });
       }
-      if (isRecord(body.value.safety)) {
-        patch.safety = body.value.safety as Partial<HarnessSettingsPatch["safety"]>;
-      }
-      const settings = harnessSettings.update(patch);
-      sessionStore.updateSettings({
-        min_tail_turns: settings.orchestration.compaction_tail_turns,
-      });
       emitLog("info", "harness_settings_updated", "已更新 Agent Harness 个性化运行设置", {
         tone: settings.instructions.tone,
         max_agent_steps: settings.orchestration.max_agent_steps,
         temperature: settings.orchestration.temperature,
         allow_web_search: settings.safety.allow_web_search,
+        getting_started_seen: settings.onboarding.getting_started_seen,
       });
       sendJson(res, 200, { settings });
       return;

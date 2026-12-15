@@ -3,40 +3,161 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>Savalet</title>
     <link rel="stylesheet" href="./splash.css" />
   </head>
-  <body>
-    <main class="splash">
-      <div class="mark" aria-hidden="true">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="56" height="56">
-          <path
-            d="M32 0.8 C49.9 0.8 56.6 0.8 60.0 4.2 C63.2 7.4 63.2 14.1 63.2 32 C63.2 49.9 63.2 56.6 60.0 60.0 C56.6 63.2 49.9 63.2 32 63.2 C14.1 63.2 7.4 63.2 4.2 60.0 C0.8 56.6 0.8 49.9 0.8 32 C0.8 14.1 0.8 7.4 4.2 4.2 C7.4 0.8 14.1 0.8 32 0.8 Z"
-            fill="#FFFFFF"
-            stroke="#0F141A"
-            stroke-opacity="0.10"
-            stroke-width="1.2"
-          />
-          <g transform="translate(32 32) scale(0.104) translate(-512 -512)">
-            <path d="M 672 332 L 700 360 C 706 366 706 375 700 381 L 624 457 C 619 462 613 464 606 464 L 494 464 L 494 524 L 438.12 468.12 A 42.25 42.25 0 0 1 468 396 L 594 396 Z" fill="#1B6D65" fill-opacity="0.15" />
-            <path d="M 352 692 L 324 664 C 318 658 318 649 324 643 L 400 567 C 405 562 411 560 418 560 L 530 560 L 530 500 L 585.88 555.88 A 42.25 42.25 0 0 1 556 628 L 430 628 Z" fill="#1B6D65" fill-opacity="0.15" />
-            <path fill="#FFFFFF" d="M 443.94 312 L 665.93 312 A 5 5 0 0 1 669.46 320.54 L 594 396 L 468 396 A 42.25 42.25 0 0 0 438.12 468.12 L 530 560 L 433.94 560 A 24 24 0 0 1 416.97 552.97 L 319.14 455.14 A 20 20 0 0 1 319.14 426.86 L 426.97 319.03 A 24 24 0 0 1 443.94 312 Z" />
-            <path fill="#0F524C" fill-rule="evenodd" d="M 443.94 312 L 665.93 312 A 5 5 0 0 1 669.46 320.54 L 594 396 L 468 396 A 42.25 42.25 0 0 0 438.12 468.12 L 530 560 L 433.94 560 A 24 24 0 0 1 416.97 552.97 L 319.14 455.14 A 20 20 0 0 1 319.14 426.86 L 426.97 319.03 A 24 24 0 0 1 443.94 312 Z M 443.94 326 A 10 10 0 0 0 436.87 328.93 L 329.04 436.76 A 6 6 0 0 0 329.04 445.24 L 426.87 543.07 A 10 10 0 0 0 433.94 546 L 496.20 546 L 428.23 478.02 A 56.25 56.25 0 0 1 468 382 L 588.20 382 L 644.20 326 Z" />
-            <path fill="#FFFFFF" d="M 580.06 712 L 358.07 712 A 5 5 0 0 1 354.54 703.46 L 430 628 L 556 628 A 42.25 42.25 0 0 0 585.88 555.88 L 494 464 L 590.06 464 A 24 24 0 0 1 607.03 471.03 L 704.86 568.86 A 20 20 0 0 1 704.86 597.14 L 597.03 704.97 A 24 24 0 0 1 580.06 712 Z" />
-            <path fill="#0F524C" fill-rule="evenodd" d="M 580.06 712 L 358.07 712 A 5 5 0 0 1 354.54 703.46 L 430 628 L 556 628 A 42.25 42.25 0 0 0 585.88 555.88 L 494 464 L 590.06 464 A 24 24 0 0 1 607.03 471.03 L 704.86 568.86 A 20 20 0 0 1 704.86 597.14 L 597.03 704.97 A 24 24 0 0 1 580.06 712 Z M 580.06 698 A 10 10 0 0 0 587.13 695.07 L 694.96 587.24 A 6 6 0 0 0 694.96 578.76 L 597.13 480.93 A 10 10 0 0 0 590.06 478 L 527.80 478 L 595.77 545.98 A 56.25 56.25 0 0 1 556 642 L 435.80 642 L 379.80 698 Z" />
-            <polygon points="494,464 530,500 530,560 494,524" fill="#FF5A1F" />
-            <polygon points="494,464 530,500 530,518" fill="#D9410C" />
-          </g>
-        </svg>
-      </div>
-      <h1>Savalet</h1>
-      <p id="startup-status" role="status">正在启动本地知识引擎…</p>
-      <section id="startup-error" class="error-panel" role="alert" hidden>
-        <h2>启动失败</h2>
-        <p id="startup-error-message"></p>
-        <a class="retry" href="?splash=retry">重试</a>
-      </section>
-      <a class="close" href="?splash=close">关闭</a>
-    </main>
+  <body class="splash-body">
+    <div class="splash-shell" data-tauri-drag-region>
+      <header class="splash-topbar" data-tauri-drag-region>
+        <a
+          class="splash-close"
+          href="?splash=close"
+          aria-label="关闭"
+          title="关闭"
+        >
+          <svg
+            class="splash-close-icon"
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 12 12"
+            width="12"
+            height="12"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8" />
+          </svg>
+          <span class="splash-sr-only">关闭</span>
+        </a>
+      </header>
+
+      <main class="splash-stage" data-tauri-drag-region>
+        <div class="splash-hero" data-tauri-drag-region>
+          <div class="splash-mark" aria-hidden="true">
+            <svg
+              class="splash-mark-svg"
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="288 288 448 448"
+              width="72"
+              height="72"
+              fill="none"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <defs>
+                <mask
+                  id="splash-mask-top"
+                  maskUnits="userSpaceOnUse"
+                  maskContentUnits="userSpaceOnUse"
+                  x="240"
+                  y="240"
+                  width="544"
+                  height="544"
+                >
+                  <path
+                    class="splash-mask-stroke splash-mask-stroke-top"
+                    d="M 676 354 L 444 354 L 365 440 L 440 518 L 540 518"
+                  />
+                </mask>
+                <mask
+                  id="splash-mask-bottom"
+                  maskUnits="userSpaceOnUse"
+                  maskContentUnits="userSpaceOnUse"
+                  x="240"
+                  y="240"
+                  width="544"
+                  height="544"
+                >
+                  <path
+                    class="splash-mask-stroke splash-mask-stroke-bottom"
+                    d="M 348 670 L 580 670 L 659 584 L 584 506 L 484 506"
+                  />
+                </mask>
+              </defs>
+
+              <g class="splash-mark-half splash-mark-half-upper">
+                <path
+                  class="splash-mark-fold"
+                  d="M 672 332 L 700 360 C 706 366 706 375 700 381 L 624 457 C 619 462 613 464 606 464 L 494 464 L 494 524 L 438.12 468.12 A 42.25 42.25 0 0 1 468 396 L 594 396 Z"
+                />
+              </g>
+              <g class="splash-mark-half splash-mark-half-lower">
+                <path
+                  class="splash-mark-fold"
+                  d="M 352 692 L 324 664 C 318 658 318 649 324 643 L 400 567 C 405 562 411 560 418 560 L 530 560 L 530 500 L 585.88 555.88 A 42.25 42.25 0 0 1 556 628 L 430 628 Z"
+                />
+              </g>
+
+              <g class="splash-mark-half splash-mark-half-upper">
+                <g class="splash-mark-ribbon" mask="url(#splash-mask-top)">
+                  <path
+                    class="splash-mark-core"
+                    d="M 443.94 312 L 665.93 312 A 5 5 0 0 1 669.46 320.54 L 594 396 L 468 396 A 42.25 42.25 0 0 0 438.12 468.12 L 530 560 L 433.94 560 A 24 24 0 0 1 416.97 552.97 L 319.14 455.14 A 20 20 0 0 1 319.14 426.86 L 426.97 319.03 A 24 24 0 0 1 443.94 312 Z"
+                  />
+                  <path
+                    class="splash-mark-frame"
+                    fill-rule="evenodd"
+                    d="M 443.94 312 L 665.93 312 A 5 5 0 0 1 669.46 320.54 L 594 396 L 468 396 A 42.25 42.25 0 0 0 438.12 468.12 L 530 560 L 433.94 560 A 24 24 0 0 1 416.97 552.97 L 319.14 455.14 A 20 20 0 0 1 319.14 426.86 L 426.97 319.03 A 24 24 0 0 1 443.94 312 Z M 443.94 326 A 10 10 0 0 0 436.87 328.93 L 329.04 436.76 A 6 6 0 0 0 329.04 445.24 L 426.87 543.07 A 10 10 0 0 0 433.94 546 L 496.20 546 L 428.23 478.02 A 56.25 56.25 0 0 1 468 382 L 588.20 382 L 644.20 326 Z"
+                  />
+                </g>
+              </g>
+              <g class="splash-mark-half splash-mark-half-lower">
+                <g class="splash-mark-ribbon" mask="url(#splash-mask-bottom)">
+                  <path
+                    class="splash-mark-core"
+                    d="M 580.06 712 L 358.07 712 A 5 5 0 0 1 354.54 703.46 L 430 628 L 556 628 A 42.25 42.25 0 0 0 585.88 555.88 L 494 464 L 590.06 464 A 24 24 0 0 1 607.03 471.03 L 704.86 568.86 A 20 20 0 0 1 704.86 597.14 L 597.03 704.97 A 24 24 0 0 1 580.06 712 Z"
+                  />
+                  <path
+                    class="splash-mark-frame"
+                    fill-rule="evenodd"
+                    d="M 580.06 712 L 358.07 712 A 5 5 0 0 1 354.54 703.46 L 430 628 L 556 628 A 42.25 42.25 0 0 0 585.88 555.88 L 494 464 L 590.06 464 A 24 24 0 0 1 607.03 471.03 L 704.86 568.86 A 20 20 0 0 1 704.86 597.14 L 597.03 704.97 A 24 24 0 0 1 580.06 712 Z M 580.06 698 A 10 10 0 0 0 587.13 695.07 L 694.96 587.24 A 6 6 0 0 0 694.96 578.76 L 597.13 480.93 A 10 10 0 0 0 590.06 478 L 527.80 478 L 595.77 545.98 A 56.25 56.25 0 0 1 556 642 L 435.80 642 L 379.80 698 Z"
+                  />
+                </g>
+              </g>
+
+              <g class="splash-mark-bridge-enter">
+                <g class="splash-mark-bridge-wait">
+                  <polygon
+                    class="splash-mark-bridge"
+                    points="494,464 530,500 530,560 494,524"
+                  />
+                  <polygon
+                    class="splash-mark-bridge-fold"
+                    points="494,464 530,500 530,518"
+                  />
+                </g>
+              </g>
+            </svg>
+          </div>
+
+          <h1 class="splash-title">Savalet</h1>
+          <p id="startup-status" class="splash-status" role="status" aria-live="polite">
+            正在启动本地知识引擎…
+          </p>
+        </div>
+
+        <section
+          id="startup-error"
+          class="splash-error"
+          role="alert"
+          aria-labelledby="splash-error-heading"
+          hidden
+        >
+          <div class="splash-error-head">
+            <span class="splash-error-dot" aria-hidden="true"></span>
+            <h2 id="splash-error-heading" class="splash-error-title">启动失败</h2>
+          </div>
+          <p
+            id="startup-error-message"
+            class="splash-error-message"
+            tabindex="0"
+          ></p>
+          <div class="splash-error-actions">
+            <a class="splash-retry" href="?splash=retry">重试</a>
+          </div>
+        </section>
+      </main>
+    </div>
   </body>
 </html>

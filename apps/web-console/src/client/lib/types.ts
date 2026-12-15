@@ -1050,18 +1050,25 @@ export interface HarnessSafetySettings {
   auto_approve_local_agent_annotations: boolean;
 }
 
+export interface HarnessOnboardingSettings {
+  getting_started_seen: boolean;
+}
+
 export interface HarnessSettingsSnapshot {
   schema_version: "savalet.harness_settings.v1";
   updated_at: string;
   instructions: HarnessInstructionsSettings;
   orchestration: HarnessOrchestrationSettings;
   safety: HarnessSafetySettings;
+  /** 首次使用引导的一次性状态；旧版服务端或默认回退快照可能省略。 */
+  onboarding?: HarnessOnboardingSettings;
 }
 
 export interface HarnessSettingsPatch {
   instructions?: Partial<HarnessInstructionsSettings>;
   orchestration?: Partial<HarnessOrchestrationSettings>;
   safety?: Partial<HarnessSafetySettings>;
+  onboarding?: Partial<HarnessOnboardingSettings>;
 }
 
 export type StorageCategoryId =

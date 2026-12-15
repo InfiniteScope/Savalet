@@ -6,7 +6,7 @@
  * - 严格零内联样式，完全兼容严格 CSP（`style-src 'self'`）。
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { settingsDestinations } from "../lib/settings-search.ts";
 import { saveHarnessSettings } from "../lib/api.ts";
@@ -34,11 +34,13 @@ import {
 import { PluginsSettingsPanel } from "./PluginsSettingsPanel.tsx";
 import { LogsPanel } from "./LogsPanel.tsx";
 import { ModelConfigPanel, type ModelConfigSubTab } from "./ModelConfigPanel.tsx";
+import type { UsageHelpProps } from "./UsageHelp.tsx";
 import {
   CheckIcon,
   CloseIcon,
   CpuIcon,
   DatabaseIcon,
+  HelpCircleIcon,
   InfoCircleIcon,
   KeyboardIcon,
   PaletteIcon,
@@ -65,6 +67,7 @@ export type SettingsTab =
   | "security"
   | "storage"
   | "logs"
+  | "help"
   | "about";
 
 export interface SettingsModalProps {
@@ -102,6 +105,7 @@ export interface SettingsModalProps {
   canManage: boolean;
   onOpenLogin: () => void;
   onLogout: () => void;
+  onReplayGuide: () => void;
 }
 
 interface SettingsNavItem {
@@ -245,6 +249,16 @@ const NAV_GROUPS: SettingsNavGroup[] = [
         icon: (s) => <TerminalDocIcon width={s} height={s} />,
       },
       {
+        id: "help",
+        labelKey: "settings.tab.help",
+        headingKey: "settings.help.heading",
+        subtitleKey: "settings.help.subtitle",
+        ownerOnly: true,
+        keywords:
+          "help 使用帮助 帮助 指南 入门 指引 教程 faq 问答 重播 重看 添加目录 范围 引用 证据 偏好 画像 发现 work chat 写入 权限 guide onboarding tutorial replay workspace scope citations profile discover write mode mcp",
+        icon: (s) => <HelpCircleIcon width={s} height={s} />,
+      },
+      {
         id: "about",
         labelKey: "settings.tab.about",
         headingKey: "settings.about.heading",
@@ -258,6 +272,40 @@ const NAV_GROUPS: SettingsNavGroup[] = [
 ];
 
 const ALL_NAV_ITEMS: SettingsNavItem[] = NAV_GROUPS.flatMap((g) => g.items);
+
+function UsageHelpLoadError({ language, onNavigateTab, onReplayGuide }: UsageHelpProps) {
+  return (
+    <div className="v2-settings-pane">
+      <div className="v2-st-empty" role="alert">
+        {language === "en"
+          ? "Usage Help could not be loaded right now. Switch to another settings tab or close Settings and try again."
+          : "使用帮助暂时无法加载。可切换其他设置栏目，或关闭设置后重试。"}
+      </div>
+      <div className="v2-st-maint-row">
+        <button
+          type="button"
+          className="v2-btn-pill compact"
+          onClick={() => onNavigateTab("general")}
+        >
+          {t(language, "settings.tab.general")}
+        </button>
+        <button
+          type="button"
+          className="v2-btn-pill compact"
+          onClick={onReplayGuide}
+        >
+          {t(language, "settings.help.replayGuide")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const LazyUsageHelp = lazy(() =>
+  import("./UsageHelp.tsx")
+    .then((mod) => ({ default: mod.UsageHelp }))
+    .catch(() => ({ default: UsageHelpLoadError })),
+);
 
 const FALLBACK_HARNESS_SETTINGS: HarnessSettingsSnapshot = {
   schema_version: "savalet.harness_settings.v1",
@@ -321,6 +369,7 @@ export function SettingsModal({
   canManage,
   onOpenLogin,
   onLogout,
+  onReplayGuide,
 }: SettingsModalProps) {
   const [modelSubTab, setModelSubTab] = useState<ModelConfigSubTab>(initialModelSubTab);
   const [searchQuery, setSearchQuery] = useState("");
@@ -1142,7 +1191,25 @@ export function SettingsModal({
               </div>
             ) : null}
 
-            {/* ---------- 11. 关于 ---------- */}
+            {/* ---------- 11. 使用帮助 ---------- */}
+            {resolvedTab === "help" && canManage ? (
+              <Suspense
+                fallback={
+                  <div className="v2-st-empty" role="status">
+                    {t(language, "settings.help.loading")}
+                  </div>
+                }
+              >
+                <LazyUsageHelp
+                  language={language}
+                  canManage={canManage}
+                  onNavigateTab={(tab) => navigate(tab)}
+                  onReplayGuide={onReplayGuide}
+                />
+              </Suspense>
+            ) : null}
+
+            {/* ---------- 12. 关于 ---------- */}
             {resolvedTab === "about" ? (
               <div className="v2-settings-pane">
                 <section className="v2-about-hero">

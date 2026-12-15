@@ -8,8 +8,8 @@
  * - 视图切换只改变展示，权限判断始终在服务端完成。
  */
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
+import { Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ComponentType, FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import {
   ApiError,
   addPartitionRoot,
@@ -53,6 +53,7 @@ import {
   restoreProfileEntry,
   reviewProfile,
   reviewProfileBatch,
+  saveHarnessSettings,
   scanPartition,
   scanWorkspace,
   streamChat,
@@ -135,6 +136,16 @@ import { AtlasView } from "./components/AtlasView.tsx";
 import { AnnotationsView } from "./components/AnnotationsView.tsx";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
 import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
+import {
+  evaluateGettingStartedAutoOpen,
+  gettingStartedSaveFailedMessage,
+  mergeFetchedHarnessSettings,
+  mergeOnboardingSnapshot,
+  resolveGuideCloseDestination,
+  shouldBlockGlobalShortcuts,
+  shouldPersistGettingStartedSeen,
+  type GettingStartedOpenSource,
+} from "./lib/getting-started-host.ts";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import { TerminalDock } from "./components/TerminalDock.tsx";
 import { writeFailureLabel } from "./lib/writeFailure.ts";
@@ -355,6 +366,51 @@ function isPublicAtlasPath(): boolean {
   }
 }
 
+interface GettingStartedHostProps {
+  language: UiLanguage;
+  onDismiss: () => void;
+  onOpenModels: () => void;
+}
+
+function GettingStartedLoadFallback({ language, onDismiss }: GettingStartedHostProps) {
+  const en = language === "en";
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onDismiss();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onDismiss]);
+  return (
+    <div className="savalet-sheet-layer" onClick={onDismiss}>
+      <div
+        className="savalet-sheet-box"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="guide-load-fallback-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <h2 id="guide-load-fallback-title" className="modal-title">
+          {en ? "Unable to load guide" : "暂时无法加载使用引导"}
+        </h2>
+        <p className="modal-text">
+          {en
+            ? "The guide failed to load. You can close this dialog and retry later from Settings → Help."
+            : "引导模块加载失败，不影响正常使用。可关闭此窗口，稍后在「设置 → 使用帮助」重试。"}
+        </p>
+        <div className="modal-actions">
+          <button type="button" className="primary-btn" autoFocus onClick={onDismiss}>
+            {en ? "Close" : "关闭"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function App() {
   // ---------- 独立公开只读图谱路由（/atlas） ----------
   const [publicAtlasRoute, setPublicAtlasRoute] = useState<boolean>(() => isPublicAtlasPath());
@@ -415,14 +471,6 @@ export function App() {
     media.addEventListener("change", resize);
     return () => media.removeEventListener("change", resize);
   }, []);
-  useEffect(() => {
-    if (!drawer) return;
-    const dismiss = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) setDrawer(null);
-    };
-    window.addEventListener("keydown", dismiss);
-    return () => window.removeEventListener("keydown", dismiss);
-  }, [drawer]);
   const [rightTab, setRightTab] = useState<RightTab>("evidence");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
@@ -431,8 +479,49 @@ export function App() {
   const [ragSettings, setRagSettings] = useState<RagSettingsSnapshot | null>(null);
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => readUiPreferences());
   const [harnessSettings, setHarnessSettings] = useState<HarnessSettingsSnapshot | null>(null);
+  const [harnessLoaded, setHarnessLoaded] = useState(false);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const [guideSource, setGuideSource] = useState<GettingStartedOpenSource | null>(null);
+  const guideOpen = guideSource !== null;
+  const [guideLoadAttempt, setGuideLoadAttempt] = useState(0);
+  const guideLoadFailedRef = useRef(false);
+  const LazyGettingStarted = useMemo(
+    () =>
+      lazy<ComponentType<GettingStartedHostProps>>(() =>
+        import("./components/GettingStarted.tsx")
+          .then((mod) => {
+            guideLoadFailedRef.current = false;
+            return { default: mod.GettingStarted };
+          })
+          .catch(() => {
+            guideLoadFailedRef.current = true;
+            return { default: GettingStartedLoadFallback };
+          }),
+      ),
+    [guideLoadAttempt],
+  );
+  const guideSourceRef = useRef<GettingStartedOpenSource | null>(null);
+  guideSourceRef.current = guideSource;
+  const guideAutoDecidedRef = useRef(false);
+  const guideSeenPersistedRef = useRef(false);
+  const guidePersistInFlightRef = useRef<Promise<void> | null>(null);
+  const ownerLoadEpochRef = useRef(0);
+  const harnessFetchSeqRef = useRef(0);
+  const harnessMutationSeqRef = useRef(0);
+  const sessionsFetchSeqRef = useRef(0);
   const harnessDefaultsAppliedRef = useRef(false);
   const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!drawer) return;
+    const dismiss = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && !settingsOpen && !guideOpen) {
+        setDrawer(null);
+      }
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [drawer, guideOpen, settingsOpen]);
 
   // ---------- 服务健康与提示 ----------
   const [health, setHealth] = useState<HealthPayload | null>(null);
@@ -750,8 +839,13 @@ export function App() {
 
   const loadSessions = useCallback(async (): Promise<SessionSummaryItem[]> => {
     if (!isOwner) return [];
+    const epoch = ownerLoadEpochRef.current;
+    const fetchSeq = ++sessionsFetchSeqRef.current;
     try {
       const payload = await fetchSessions();
+      if (epoch !== ownerLoadEpochRef.current || fetchSeq !== sessionsFetchSeqRef.current) {
+        return payload.sessions;
+      }
       setSavedSessions(payload.sessions);
       setAutoCompactTokens(payload.settings.auto_compact_tokens);
       const nextDefaultPartition = payload.settings.default_partition_id ?? null;
@@ -763,6 +857,10 @@ export function App() {
       return payload.sessions;
     } catch {
       return [];
+    } finally {
+      if (epoch === ownerLoadEpochRef.current && fetchSeq === sessionsFetchSeqRef.current) {
+        setSessionsLoaded(true);
+      }
     }
   }, [isOwner]);
 
@@ -839,9 +937,23 @@ export function App() {
 
   const loadHarnessSettings = useCallback(async () => {
     if (!isOwner) return;
+    const epoch = ownerLoadEpochRef.current;
+    const fetchSeq = ++harnessFetchSeqRef.current;
+    const mutationSeqAtStart = harnessMutationSeqRef.current;
     try {
       const snapshot = await fetchHarnessSettings();
-      setHarnessSettings(snapshot);
+      if (epoch !== ownerLoadEpochRef.current || fetchSeq !== harnessFetchSeqRef.current) {
+        return;
+      }
+      if (mutationSeqAtStart !== harnessMutationSeqRef.current) {
+        return;
+      }
+      if (snapshot.onboarding?.getting_started_seen === true) {
+        guideSeenPersistedRef.current = true;
+      }
+      setHarnessSettings((prev) =>
+        mergeFetchedHarnessSettings(prev, snapshot, guideSeenPersistedRef.current),
+      );
       if (!harnessDefaultsAppliedRef.current) {
         harnessDefaultsAppliedRef.current = true;
         setPermissionMode(snapshot.safety.default_permission_mode);
@@ -849,6 +961,10 @@ export function App() {
       }
     } catch {
       // Harness 个性化设置暂不可用时沿用默认。
+    } finally {
+      if (epoch === ownerLoadEpochRef.current && fetchSeq === harnessFetchSeqRef.current) {
+        setHarnessLoaded(true);
+      }
     }
   }, [isOwner]);
 
@@ -932,6 +1048,68 @@ export function App() {
     loadHarnessSettings,
     loadSessions,
     openSavedSession,
+  ]);
+
+  useEffect(() => {
+    if (isOwner) return;
+    ownerLoadEpochRef.current += 1;
+    guideAutoDecidedRef.current = false;
+    guideSeenPersistedRef.current = false;
+    guidePersistInFlightRef.current = null;
+    harnessDefaultsAppliedRef.current = false;
+    setHarnessSettings(null);
+    setHarnessLoaded(false);
+    setSessionsLoaded(false);
+    setSavedSessions([]);
+    setGuideSource((cur) => {
+      if (cur === "auto") {
+        guideSourceRef.current = null;
+        return null;
+      }
+      return cur;
+    });
+  }, [isOwner]);
+
+  useEffect(() => {
+    if (!ownerView && guideSource === "auto") {
+      guideSourceRef.current = null;
+      setGuideSource(null);
+    }
+  }, [guideSource, ownerView]);
+
+  useEffect(() => {
+    const decision = evaluateGettingStartedAutoOpen({
+      authReady,
+      ownerView,
+      publicAtlasRoute,
+      harnessLoaded,
+      sessionsLoaded,
+      harnessSettings,
+      savedSessionsCount: savedSessions.length,
+      hasBlockingOverlay: settingsOpen || loginOpen || approval !== null || pendingImport !== null,
+      guideOpen,
+      autoDecided: guideAutoDecidedRef.current,
+    });
+    if (decision === "wait") return;
+    guideAutoDecidedRef.current = true;
+    if (decision === "open") {
+      setDrawer(null);
+      guideSourceRef.current = "auto";
+      setGuideSource("auto");
+    }
+  }, [
+    approval,
+    authReady,
+    guideOpen,
+    harnessLoaded,
+    harnessSettings,
+    loginOpen,
+    ownerView,
+    pendingImport,
+    publicAtlasRoute,
+    savedSessions.length,
+    sessionsLoaded,
+    settingsOpen,
   ]);
 
   // 仅在 Tauri 桌面端同步自定义无边框窗口的最大化状态，确保双击标题栏/快捷键贴边后图标一致。
@@ -1174,7 +1352,18 @@ export function App() {
   // 全局高频快捷键：Ctrl+N 新建对话 / Ctrl+K 搜索对话 / Ctrl+, 打开设置 / Ctrl+Shift+G 证据辅助线
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || settingsOpen || (event.target instanceof Element && event.target.closest(".v2-term-dock"))) return;
+      if (
+        event.defaultPrevented ||
+        shouldBlockGlobalShortcuts({
+          settingsOpen,
+          guideOpen,
+          loginOpen,
+          approvalOpen: approval !== null,
+        }) ||
+        (event.target instanceof Element && event.target.closest(".v2-term-dock"))
+      ) {
+        return;
+      }
       if (!(event.ctrlKey || event.metaKey)) return;
       const key = event.key.toLowerCase();
       if (key === "n" && !event.shiftKey) {
@@ -1204,7 +1393,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [ownerView, resetConversation, settingsOpen]);
+  }, [approval, guideOpen, loginOpen, ownerView, resetConversation, setLeftOpen, settingsOpen]);
 
   const handleRenameSession = useCallback(
     async (targetId: string, title: string): Promise<void> => {
@@ -1787,6 +1976,8 @@ export function App() {
     setProfilePromptBudget(null);
     setExportPreview(null);
     setSettingsOpen(false);
+    guideSourceRef.current = null;
+    setGuideSource(null);
     resetConversation();
     showToast("已退出主人会话。");
   }, [authMode, resetConversation, showToast]);
@@ -2493,6 +2684,83 @@ export function App() {
     setSettingsTab("models");
     setSettingsOpen(true);
   }, []);
+
+  const handleHarnessSettingsUpdated = useCallback((next: HarnessSettingsSnapshot) => {
+    harnessMutationSeqRef.current += 1;
+    if (next.onboarding?.getting_started_seen === true) {
+      guideSeenPersistedRef.current = true;
+    }
+    setHarnessSettings((prev) =>
+      mergeFetchedHarnessSettings(prev, next, guideSeenPersistedRef.current),
+    );
+  }, []);
+
+  const persistGettingStartedSeen = useCallback(() => {
+    if (
+      !shouldPersistGettingStartedSeen({
+        ownerView,
+        harnessSettings,
+        persistedLocally: guideSeenPersistedRef.current,
+      })
+    ) {
+      return;
+    }
+    if (guidePersistInFlightRef.current) return;
+    const epoch = ownerLoadEpochRef.current;
+    harnessMutationSeqRef.current += 1;
+    const task = saveHarnessSettings({ onboarding: { getting_started_seen: true } })
+      .then((res) => {
+        if (epoch !== ownerLoadEpochRef.current) return;
+        guideSeenPersistedRef.current = true;
+        setHarnessSettings((prev) => mergeOnboardingSnapshot(prev, res.settings));
+      })
+      .catch(() => {
+        if (epoch !== ownerLoadEpochRef.current) return;
+        showToast(gettingStartedSaveFailedMessage(language), "info");
+      })
+      .finally(() => {
+        if (guidePersistInFlightRef.current === task) {
+          guidePersistInFlightRef.current = null;
+        }
+      });
+    guidePersistInFlightRef.current = task;
+  }, [harnessSettings, language, ownerView, showToast]);
+
+  const handleReplayGuide = useCallback(() => {
+    guideAutoDecidedRef.current = true;
+    setDrawer(null);
+    setSettingsOpen(false);
+    guideSourceRef.current = "replay";
+    setGuideSource("replay");
+  }, []);
+
+  const handleDismissGuide = useCallback(() => {
+    const activeSource = guideSourceRef.current;
+    if (!activeSource) return;
+    guideSourceRef.current = null;
+    guideAutoDecidedRef.current = true;
+    setGuideSource(null);
+    if (guideLoadFailedRef.current) {
+      guideLoadFailedRef.current = false;
+      setGuideLoadAttempt((attempt) => attempt + 1);
+    } else {
+      persistGettingStartedSeen();
+    }
+    const destination = resolveGuideCloseDestination(activeSource, "dismiss");
+    if (destination === "help") {
+      openSettingsAt("help");
+    }
+  }, [openSettingsAt, persistGettingStartedSeen]);
+
+  const handleOpenModelsFromGuide = useCallback(() => {
+    const activeSource = guideSourceRef.current;
+    if (!activeSource) return;
+    guideSourceRef.current = null;
+    guideAutoDecidedRef.current = true;
+    setGuideSource(null);
+    persistGettingStartedSeen();
+    openSettingsAt("models");
+  }, [openSettingsAt, persistGettingStartedSeen]);
 
   const handleAskFromAtlas = useCallback(
     (prompt: string, targetPartitionId?: string | null) => {
@@ -3954,7 +4222,7 @@ export function App() {
         uiPrefs={uiPrefs}
         onUiPrefsChange={handleUiPrefsChange}
         harnessSettings={harnessSettings}
-        onHarnessSettingsUpdated={setHarnessSettings}
+        onHarnessSettingsUpdated={handleHarnessSettingsUpdated}
         autoCompactTokens={autoCompactTokens}
         compactPresets={thresholdPresets}
         onCompactThresholdChange={(tokens) => void handleChangeCompactThreshold(tokens)}
@@ -3995,7 +4263,18 @@ export function App() {
           setLoginOpen(true);
         }}
         onLogout={() => void handleLogout()}
+        onReplayGuide={handleReplayGuide}
       />
+
+      {guideOpen ? (
+        <Suspense fallback={null}>
+          <LazyGettingStarted
+            language={language}
+            onDismiss={handleDismissGuide}
+            onOpenModels={handleOpenModelsFromGuide}
+          />
+        </Suspense>
+      ) : null}
 
       <LoginDialog
         open={loginOpen}

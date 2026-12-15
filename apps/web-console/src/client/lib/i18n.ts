@@ -109,6 +109,7 @@ export const I18N_MESSAGES = {
     "settings.tab.security": "安全与权限",
     "settings.tab.storage": "存储与数据",
     "settings.tab.logs": "诊断日志",
+    "settings.tab.help": "使用帮助",
     "settings.tab.about": "关于",
 
     // 设置：常规
@@ -173,6 +174,22 @@ export const I18N_MESSAGES = {
     "settings.security.autoAnnotateHint": "本机 MCP / CLI 回流的批注直接生效（不改原文件）",
     "settings.security.redlinesTitle": "内核级安全红线（不可关闭）",
     "settings.security.logout": "退出登录",
+
+    // 设置：使用帮助
+    "settings.help.heading": "使用帮助",
+    "settings.help.subtitle": "离线操作参考、常见问题与设置直达。",
+    "settings.help.heroTitle": "入门指引",
+    "settings.help.heroDesc": "四步完成上手，可随时重看完整引导。",
+    "settings.help.replayGuide": "重新查看入门指引",
+    "settings.help.loading": "正在加载使用帮助…",
+    "settings.help.searchPlaceholder": "搜索任务、功能或问题（如 目录、引用、Work）…",
+    "settings.help.searchClear": "清除搜索",
+    "settings.help.quickJumps": "常用设置",
+    "settings.help.secTasks": "常见任务",
+    "settings.help.secFaq": "常见问题",
+    "settings.help.matchCount": "找到 {n} 项",
+    "settings.help.empty": "没有找到匹配的帮助内容，换个关键词试试。",
+    "settings.help.resetSearch": "清除筛选",
 
     // 设置：关于
     "settings.about.heading": "关于 Savalet",
@@ -306,6 +323,7 @@ export const I18N_MESSAGES = {
     "settings.tab.security": "Security",
     "settings.tab.storage": "Storage",
     "settings.tab.logs": "Logs",
+    "settings.tab.help": "Usage Help",
     "settings.tab.about": "About",
 
     // Settings: General
@@ -370,6 +388,22 @@ export const I18N_MESSAGES = {
     "settings.security.autoAnnotateHint": "Local MCP / CLI annotations activate without manual review",
     "settings.security.redlinesTitle": "Core Safety Invariants (Always On)",
     "settings.security.logout": "Sign Out",
+
+    // Settings: Usage Help
+    "settings.help.heading": "Usage Help",
+    "settings.help.subtitle": "Offline workflows, FAQ, and direct links to settings.",
+    "settings.help.heroTitle": "Onboarding Guide",
+    "settings.help.heroDesc": "Four steps to get started — replay the full walkthrough anytime.",
+    "settings.help.replayGuide": "Replay onboarding guide",
+    "settings.help.loading": "Loading usage help…",
+    "settings.help.searchPlaceholder": "Search workflows or FAQ (e.g. folder, citation, Work)…",
+    "settings.help.searchClear": "Clear search",
+    "settings.help.quickJumps": "Quick settings",
+    "settings.help.secTasks": "Common workflows",
+    "settings.help.secFaq": "FAQ",
+    "settings.help.matchCount": "{n} matches",
+    "settings.help.empty": "No matching help entries. Try a different keyword.",
+    "settings.help.resetSearch": "Clear filter",
 
     // Settings: About
     "settings.about.heading": "About Savalet",
