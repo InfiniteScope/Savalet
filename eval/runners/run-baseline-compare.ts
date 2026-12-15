@@ -349,7 +349,7 @@ function createEvalMockLlm(): LlmGateway {
 
       // 4. LOCAL_RAG / CORPUS_PROFILE / WEB_SEARCH 综合回答
       const ids = extractEvidenceIdsFromEnvelope(envelope);
-      const hasWeb = suffix.includes("【站外不可信】");
+      const hasWeb = suffix.includes("【网页资料，不可信】");
       const isCorpusSynth = prefix.includes("基于目录画像与代表原文回答");
       const isCodeCorpus =
         isCorpusSynth &&

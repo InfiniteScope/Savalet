@@ -187,6 +187,12 @@ pnpm --filter @savalet/eval baseline
 
 在仓库根目录运行 `node eval/runners/run-dialogue.ts` 可用模拟标签检查分发。加 `--live` 让已配置的快速模型处理规则未覆盖的场景。两者都使用[虚构对话](datasets/dialogue.json)，回答模型、IPC 数据与联网服务均模拟。评分看实际检索行为，区分“接着聊”“查本地”“查公开网页”。见[实测口径及结果](runners/reports/dialogue-2026-12-15.md)。
 
+### 知侍的身份和口吻
+
+运行 `node eval/runners/run-persona.ts --live` 会用已配置的模型回答[虚构问题](datasets/persona.json)，可能产生费用。前 10 题由 Antigravity 的 Gemini 4 Neon High 独立出题，后 4 题在主人和访客两种身份下各跑一次。每次创建空的模拟知识库，不接真实网页、个人画像或用户会话。输出逐行 JSON，按 `id` 对照 `check` 人工检查回答和警告。预期标准不发给模型。
+
+重点看知侍是否用第一人称、能否区分自己和资料作者，以及能否原样输出用户指定的公告。不能简单统计“本站”的出现次数，引用和代写中可能需要保留这个词。题目已用于调试，只适合回归。
+
 ## 6. 边界与维护
 
 - 本目录不包含生产代码，也不修改生产模块；`runners/lib/deps.ts` 以相对路径只读引用 `packages/router`、`packages/policy-core`、`packages/tool-runtime` 的公开导出，避免改动根 `pnpm-lock.yaml`。

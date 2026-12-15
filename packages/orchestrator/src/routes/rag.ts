@@ -180,16 +180,36 @@ export function isConversationalFollowUp(ctx: RequestContext): boolean {
 }
 
 function buildZeroTokenGreeting(role: "owner" | "guest", strictGrounding: boolean): string {
-  if (role === "guest") {
-    if (strictGrounding) {
-      return "你好！当前站点已开启「仅限知识库内回答」严格模式。你可以直接问我某篇公开文章的核心要点、按主题检索公开内容，或查看最近更新了哪些文章。";
-    }
-    return "你好！我是这个站点的知识助手 Savalet（知侍）。你可以直接聊想法、问某篇公开文章的要点，或让我帮你按主题找文章。";
-  }
   if (strictGrounding) {
-    return "你好！当前已开启「仅限知识库内回答」严格模式。你可以直接围绕已挂载目录或附件提问；如需日常闲聊或模型通识拓展，可先在输入框左下角关闭该开关。";
+    return role === "guest"
+      ? "你好，我是知侍。现在是「仅限知识库内回答」模式，我可以帮你查公开文章。"
+      : "你好，我是知侍。现在是「仅限知识库内回答」模式，我会根据你的资料回答。";
   }
-  return "你好！我是你的本地知识助手 Savalet（知侍），随时可以聊想法、查本地资料或一起推进手头的任务。";
+  return role === "guest"
+    ? "你好，我是知侍。我可以帮你找公开文章。"
+    : "你好，我是知侍。我可以帮你找资料。";
+}
+
+// Recognize reasoning about a supplied passage, not a request to recover a file.
+function asksAboutExcerpt(message: string): boolean {
+  if (/查找|搜索|检索|核对|原文在哪|打开|读取|联网|帮我查|翻一翻/.test(message)) return false;
+  const [intro, passage] = message.split(/[：:]/, 2);
+  if (!intro || !passage || !/笔记|记下|记录|日记|摘录|原文/.test(intro)) return false;
+  const end = passage.search(/[。！？!?\n]/);
+  if (end < 1 || !passage.slice(0, end).trim()) return false;
+  return /(?:能否|能不能|可以|能|足以)(?:据此|由此|就)?(?:说明|证明|推断|得出|断定|推出)/.test(passage.slice(end + 1));
+}
+
+// A missing article says nothing about the assistant's identity. Clarify the
+// distinction without guessing authorship or generating a claim about the file.
+function missingMaterialReply(ctx: RequestContext): string {
+  if (ctx.strict_grounding) return "我没找到相关依据。「仅限知识库内回答」模式下，我无法确认这一点。";
+  if (/你(?:现在|就|也|到底|真的|难道){0,3}是(?:不是)?[^，。！？\n]{0,18}(?:站长|站主|博主|网站的客服|网站的作者)/.test(ctx.message)) {
+    return "我是知侍，帮你读资料的搭档。网页是我参考的资料，我不负责运营。我没找到那篇文章，暂时没法核对署名。";
+  }
+  return ctx.viewer.role === "owner"
+    ? "我没在知识库里找到这份资料。可以告诉我文件名，或贴出相关片段。"
+    : "我没在公开资料里找到对应的文章。";
 }
 
 async function generateConversationalAnswer(
@@ -209,7 +229,7 @@ async function generateConversationalAnswer(
       text:
         mode === "small_talk"
           ? buildZeroTokenGreeting(role, false)
-          : "当前可见范围内未检索到相关证据，且尚未配置可用语言模型。",
+          : "还没配置对话模型，我暂时无法回答这个问题。",
       evidence_ids: [],
       content_version: "none",
       warnings: uniqueStrings([
@@ -229,7 +249,7 @@ async function generateConversationalAnswer(
 
   const envelope: PromptEnvelope = {
     stable_prefix: [
-      ...buildSystemRules(role, { strict_grounding: false }),
+      ...buildSystemRules(role, { strict_grounding: ctx.strict_grounding === true }),
       ...ownerProfile.core_prefix,
       conversationInstruction(mode),
       MARKDOWN_ANSWER_INSTRUCTION,
@@ -242,7 +262,6 @@ async function generateConversationalAnswer(
       ...capabilityNotes,
       ...(mode === "general_fallback" ? conceptGuidance(ctx, deps) : []),
       `请求时间：${ctx.received_at}`,
-      `当前位置：${redactText(locationLabel(ctx))}`,
       ...(mode === "general_fallback" ? ["知识库检索结果：0 条命中"] : []),
       `用户消息：${ctx.message}`,
     ],
@@ -262,7 +281,7 @@ async function generateConversationalAnswer(
       text:
         mode === "small_talk"
           ? buildZeroTokenGreeting(role, false)
-          : "当前可见范围内未检索到相关证据，且模型调用失败，请稍后重试。",
+          : "这次调用对话模型失败了，请稍后再试。",
       evidence_ids: [],
       content_version: "none",
       warnings: uniqueStrings([...warnings, ...(mode === "small_talk" ? [] : ["NO_EVIDENCE_FOUND"])]),
@@ -286,13 +305,14 @@ async function generateConversationalAnswer(
   });
 
   return {
-    text: review.text.length > 0 ? review.text : buildZeroTokenGreeting(role, false),
+    text: review.text || "我这次没能生成有效回答，请再试一次。",
     evidence_ids: [],
     ...(reasoning.length > 0 ? { reasoning } : {}),
     content_version: "none",
     warnings: uniqueStrings([
       ...warnings,
       ...review.warnings,
+      ...(!review.text ? ["EMPTY_MODEL_RESPONSE"] : []),
       ...(mode === "general_fallback" ? ["GENERAL_KNOWLEDGE_FALLBACK"] : []),
     ]),
   };
@@ -555,6 +575,14 @@ export async function handleLocalRag(
   if (evidences.length === 0) {
     const hasAttachedContext = isOwner && attachmentsSuffix.length > 0;
     const strictLocalFile = isStrictLocalFileQuery(ctx.message);
+    // A supplied excerpt can support reasoning, never a claim about the unseen original.
+    if (isOwner && !strictGrounding && strictLocalFile && deps.llm && ctx.interaction_mode !== "work" &&
+        asksAboutExcerpt(ctx.message)) {
+      const reply = await generateConversationalAnswer(
+        ctx, deps, decision, meter, start, warnings, "provided_text", scopes, EMPTY_OWNER_PROFILE_CONTEXT,
+      );
+      return { ...reply, calibration };
+    }
     // A local miss can enter Work when the caller supplies its workspace runtime.
     const canExploreWorkspace = Boolean(deps.tools) && canAutoEscalateToWork(ctx, deps);
     if (
@@ -566,13 +594,9 @@ export async function handleLocalRag(
       );
       return fallback.escalated_to_work ? fallback : { ...fallback, calibration };
     }
-    const reasonText = strictGrounding
-      ? "当前已开启「仅限知识库内回答」，在可见范围内未检索到相关证据，未调用模型生成回答。"
-      : strictLocalFile
-        ? isOwner
-          ? "当前可见知识库内未检索到对应本地文档或记录，未调用模型生成回答。请确认目录已挂载并扫描，或更换关键词重试。"
-          : "当前公开范围内未检索到对应文章或文件，未调用模型生成回答。"
-        : "当前可见范围内未检索到相关证据，未调用模型生成回答。";
+    const reasonText = strictGrounding || strictLocalFile
+      ? missingMaterialReply(ctx)
+      : "我没找到相关资料，目前也没有可用的对话模型。";
     return {
       text: reasonText,
       calibration,

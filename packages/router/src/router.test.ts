@@ -212,6 +212,12 @@ test("colloquial web search and greetings match deterministic rules with zero cl
   const greetPlan = await planRoute(makeCtx("下午好"), { fastGateway: gateway });
   assert.equal(greetPlan.decision.route, "LOCAL_RAG");
   assert.equal(greetPlan.decision.planner, "rule");
+  for (const msg of ["一句话说说你是谁。", "你好，你是这个网站的客服吗？", "请简单介绍一下你自己"]) {
+    const plan = await planRoute(makeCtx(msg), { fastGateway: gateway });
+    assert.equal(plan.decision.route, "LOCAL_RAG");
+    assert.equal(plan.decision.planner, "rule");
+  }
+  assert.equal(decideRouteByRules(makeCtx("介绍一下这个网站的整体风格")).route, "CORPUS_PROFILE");
   assert.equal(gateway.callCount, 0, "口语联网与日常问候不得浪费 fast 路由分类模型调用");
 });
 

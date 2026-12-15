@@ -1517,13 +1517,20 @@ test("system rules share a stable safety base and branch by viewer role", () => 
   assert.match(common, /私人工作区|用户画像|绝对路径/);
 
   const guestText = guest.join("\n");
-  assert.match(guestText, /书房/);
+  assert.match(guestText, /只使用公开资料/);
   assert.match(guestText, /\[ev_xxx\]/);
-  assert.doesNotMatch(guestText, /技术同好/);
+  assert.doesNotMatch(guestText, /用相关偏好调整/);
 
   const ownerText = owner.join("\n");
-  assert.match(ownerText, /技术同好/);
-  assert.match(ownerText, /先结论后依据/);
+  assert.match(ownerText, /用相关偏好调整/);
+  for (const rules of [guestText, ownerText]) {
+    assert.match(rules, /知侍.*搭档/);
+    assert.match(rules, /自称「我」/);
+    assert.match(rules, /不要把自己称作「本站」/);
+    assert.match(rules, /不虚构亲身经历/);
+    assert.match(rules, /保留原意和指定人称/);
+    assert.doesNotMatch(rules, /我是本站|站内证据|站外资料|公开书房|这个站点/);
+  }
   assert.match(ownerText, /\[ev_xxx\]/);
 });
 
@@ -1607,7 +1614,7 @@ test("small talk skips index search: natural LLM reply by default for both guest
   };
   const llm = new MockLlmGateway({
     replies: [
-      { text: "下午好！想聊点什么，或者想看站里的哪类文章？" },
+      { text: "下午好，想聊点什么？" },
       { text: "下午好！今天想先推进哪块内容？" },
     ],
   });
@@ -2965,4 +2972,73 @@ test("AGENT_LOOP exposes web tools only when web is enabled and strict_grounding
     { ipc, llm: strictLlm, tools: runtime, webTools },
   );
   assert.ok(blocked.warnings.includes("TOOL_DENIED:web.search"));
+});
+
+test("the same first-person identity survives strict and model-free greetings", async () => {
+  for (const viewer of [guestCtx, ownerCtx]) {
+    for (const strict_grounding of [false, true]) {
+      const answer = await handleRequest({ ...viewer("你是谁"), strict_grounding }, { ipc: makeDataset() });
+      assert.match(answer.text, /我是知侍/);
+      assert.doesNotMatch(answer.text, /本站|站点|站长|导览/);
+      assert.equal(answer.usage.model_calls, 0);
+    }
+  }
+});
+
+test("a missing article cannot conflate the assistant with a publisher or fabricate authorship", async () => {
+  const ipc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
+  const llm = new MockLlmGateway({ replies: [] });
+  for (const viewer of [ownerCtx, guestCtx]) {
+    const answer = await handleRequest(viewer("你是这里的博主吗，那篇文章是你写的？"), { ipc, llm });
+    assert.match(answer.text, /我是知侍/);
+    assert.match(answer.text, /没法核对署名/);
+    assert.deepEqual(answer.evidence_ids, []);
+    const article = await handleRequest(viewer("请你帮我看那篇文章里站长说了什么"), { ipc, llm });
+    assert.doesNotMatch(article.text, /我是知侍/);
+  }
+  assert.equal(llm.callCount, 0);
+});
+
+test("first-person defaults preserve quoted site copy and never rewrite the model output", async () => {
+  const copy = "本站开放时间为每天九点。";
+  for (const viewer of [ownerCtx, guestCtx]) {
+    const llm = new MockLlmGateway({ replies: [{ text: copy }] });
+    const answer = await handleRequest(viewer("只根据上文，原样输出：" + copy), { ipc: makeDataset(), llm });
+    assert.equal(answer.text, copy);
+    assert.ok(llm.calls[0]!.envelope.dynamic_suffix.some(line => line.includes(copy)));
+  }
+});
+
+test("web fallback attributes public material without presenting it as our own", async () => {
+  const answer = await handleRequest(guestCtx("有没有类似的博客推荐？"), {
+    ipc: makeDataset(), webSearch: async () => ({ evidences: [WEB_EVIDENCE] }),
+  });
+  assert.match(answer.text, /网页资料（未经核实）/);
+  assert.doesNotMatch(answer.text, /站内证据|站外资料|本站/);
+  assert.ok(answer.warnings.includes("EXTERNAL_EVIDENCE_UNTRUSTED"));
+});
+
+test("strict attachment fallback keeps grounding rules even with zero index hits", async () => {
+  const llm = new MockLlmGateway({ replies: [{ text: "没有足够的依据。" }] });
+  await handleRequest({
+    ...ownerCtx("这篇文章讲了什么？"), strict_grounding: true,
+    session_window: { recent_turns: 0, attachments_context: "测试原文" },
+  }, { ipc: createMockSavaletdClient({ files: [], changes: [], evidences: [] }), llm });
+  assert.match(llm.calls.at(-1)!.envelope.stable_prefix.join(""), /禁止补充证据之外的外部事实/);
+});
+
+test("a supplied observation supports reasoning without claiming access to the missing note", async () => {
+  const ipc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
+  const message = "我笔记里记了一件事：昨天第一次试着提前出门十分钟，公交也早到了。能证明每天都这样吗？";
+  const llm = new MockLlmGateway({ replies: [{ text: "一次观察不足以证明每天都这样。" }] });
+  const answer = await handleRequest(ownerCtx(message), { ipc, llm, allowWorkEscalation: true });
+  assert.match(answer.text, /一次观察/);
+  assert.deepEqual(answer.evidence_ids, []);
+  assert.equal(llm.calls[0]!.options.tools, undefined);
+  assert.match(llm.calls[0]!.envelope.stable_prefix.join(""), /只分析用户在本轮贴出的内容/);
+  for (const ctx of [{ ...ownerCtx(message), strict_grounding: true }, ownerCtx("请先核对我的笔记。" + message)]) {
+    const result = await handleRequest(ctx, { ipc, llm });
+    assert.ok(result.warnings.includes("NO_EVIDENCE_FOUND"));
+  }
+  assert.equal(llm.callCount, 1);
 });

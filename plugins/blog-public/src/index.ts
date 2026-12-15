@@ -526,7 +526,7 @@ export function createBlogPublicPlugin(options: BlogPublicPluginOptions = {}): S
             handler: () => ({
               handled: true,
               notes: [
-                "公开博客模式：仅可引用 content/blog/ 下的公开文章，URL 已映射到公开站点；不得读取本地私人工作区或 user_profile。",
+                "公开博客模式：只可引用 content/blog/ 下的公开文章，使用映射后的公开 URL。注明文章出处，不代表作者发言。不得读取本地私人工作区或 user_profile。",
               ],
             }),
           },
@@ -546,4 +546,3 @@ function compareChangeRecency(a: ChangeRecord, b: ChangeRecord): number {
   const detectedB = Date.parse(b.detected_at);
   return (Number.isNaN(detectedB) ? 0 : detectedB) - (Number.isNaN(detectedA) ? 0 : detectedA);
 }
-

@@ -1122,7 +1122,7 @@ export function createWebToolAdapters(
       name: "web.search",
       action: "web.fetch",
       description:
-        "搜索站外公开网页，返回标题、链接、发布日期和摘要。必须传入精炼关键词（去掉口语废话；关注近期/新发布动态时带上当前年份），严禁把本地路径、私人笔记原文或密钥放入 query。",
+        "搜索公开网页，返回标题、链接、发布日期和摘要。必须传入精炼关键词（去掉口语废话；关注近期/新发布动态时带上当前年份），严禁把本地路径、私人笔记原文或密钥放入 query。",
       parameters: {
         type: "object",
         properties: {

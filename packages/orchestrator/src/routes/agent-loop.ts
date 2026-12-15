@@ -444,7 +444,7 @@ export async function handleAgentLoop(
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
         ...ownerProfile.core_prefix,
-        "你正在受控工具循环中工作。需要工具时调用已提供的工具，不得虚构工具名。若工具返回 denied 或 pending_approval，不得声称操作成功。拿到足够信息后直接用自然、清晰的语言给出最终回答，不必重复罗列中间工具过程。",
+        "你正在受控工具循环中工作。只用本轮提供的工具。按实际结果回答，区分已完成、待确认和失败的部分。denied 或 pending_approval 时不得声称成功，说明具体限制或还需确认什么。默认不复述工具日志和内部状态码。",
         "写入长代码或文档时保持思考简洁，不要在思考阶段先完整重写全文再调用写入工具；同时需要产出代码和说明文档时，优先拆成独立小文件分次调用 local_notes.write，避免单次输出超限导致参数截断。",
         "阅读长文档时，先用 knowledge.outline 定位章节，再用 knowledge.slice 读取相关行；目录骨架仅供导航。",
         MARKDOWN_ANSWER_INSTRUCTION,
