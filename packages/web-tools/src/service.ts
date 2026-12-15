@@ -2,7 +2,16 @@ import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import type { Evidence, RequestContext } from "@savalet/contracts";
-import type { WebFetchResult, WebToolsConfig, WebToolsService } from "./index.ts";
+import type {
+  WebFetchOptions,
+  WebFetchResult,
+  WebSearchFreshness,
+  WebSearchOptions,
+  WebSearchOutput,
+  WebSearchProviderKind,
+  WebToolsConfig,
+  WebToolsService,
+} from "./index.ts";
 
 export type WebToolsErrorCode =
   | "CONFIG_ERROR"
@@ -44,11 +53,20 @@ export interface WebToolsOptions {
   dns_lookup?: WebDnsLookup;
   /** Local matching against fixed public feeds. No query sent to feed hosts. */
   feed_search?: (topics: readonly string[]) => Promise<SearchResult[]>;
+  /** 可选环境变量映射，用于读取搜索 API Key（默认读取 process.env）。 */
+  env?: Record<string, string | undefined>;
 }
 
 const MAX_REDIRECTS = 3;
 const MAX_MARKDOWN_CHARS = 60_000;
 const USER_AGENT = "Savalet/0.1 (+https://github.com/InfiniteScope/savalet)";
+const DEFAULT_ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8";
+const RSS_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  "application/rss+xml",
+  "application/atom+xml",
+  "application/xml",
+  "text/xml",
+]);
 const HTML_CONTENT_TYPES: ReadonlySet<string> = new Set([
   "text/html",
   "application/xhtml+xml",
@@ -129,11 +147,22 @@ function uniqueStrings(values: readonly string[]): string[] {
   return [...new Set(values.filter((value) => typeof value === "string" && value.length > 0))];
 }
 
-function clampMarkdown(value: string): { markdown: string; truncated: boolean } {
-  if (value.length <= MAX_MARKDOWN_CHARS) return { markdown: value, truncated: false };
+function clampMarkdown(
+  value: string,
+  maxChars: number = MAX_MARKDOWN_CHARS,
+  offset = 0,
+): { markdown: string; truncated: boolean; totalChars: number } {
+  const safeMax = Math.max(500, Math.min(MAX_MARKDOWN_CHARS, Math.floor(maxChars)));
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const totalChars = value.length;
+  const sliced = safeOffset > 0 ? value.slice(safeOffset) : value;
+  if (sliced.length <= safeMax) {
+    return { markdown: sliced, truncated: false, totalChars };
+  }
   return {
-    markdown: `${value.slice(0, MAX_MARKDOWN_CHARS)}\n…[truncated]`,
+    markdown: `${sliced.slice(0, safeMax)}\n…[truncated]`,
     truncated: true,
+    totalChars,
   };
 }
 
@@ -175,6 +204,25 @@ function safeHttpUrl(raw: string, base?: string): string | null {
   }
 }
 
+function extractPrimaryHtmlRegion(html: string): string {
+  if (!/<body\b/i.test(html)) return html;
+  for (const tag of ["article", "main"] as const) {
+    const regex = new RegExp(`<\\s*${tag}\\b[^>]*>([\\s\\S]*?)<\\s*\\/\\s*${tag}\\s*>`, "gi");
+    const blocks: string[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(html)) !== null) {
+      if (match[1]) blocks.push(match[1]);
+    }
+    if (blocks.length > 0) {
+      const joined = blocks.join("\n");
+      if (stripTags(joined).length >= 240) {
+        return joined;
+      }
+    }
+  }
+  return html;
+}
+
 export function htmlToMarkdown(html: string, baseUrl?: string): string {
   if (typeof html !== "string" || html.length === 0) return "";
   let output = html.replace(/\r\n?/g, "\n");
@@ -187,6 +235,17 @@ export function htmlToMarkdown(html: string, baseUrl?: string): string {
       "",
     )
     .replace(/<\s*head[^>]*>[\s\S]*?<\s*\/\s*head\s*>/gi, "");
+
+  output = extractPrimaryHtmlRegion(output);
+
+  // 对完整网页剔除导航栏、页脚与侧边栏噪声；仅在剩余正文充足时生效，避免误删简短页面。
+  const withoutChrome = output.replace(
+    /<\s*(nav|footer|aside|form|dialog)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
+    "",
+  );
+  if (stripTags(withoutChrome).length >= 120) {
+    output = withoutChrome;
+  }
 
   output = output.replace(
     /<\s*a\b[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\s*\/\s*a\s*>/gi,
@@ -261,7 +320,49 @@ export function htmlToMarkdown(html: string, baseUrl?: string): string {
 
 function extractHtmlTitle(html: string): string {
   const match = /<\s*title\b[^>]*>([\s\S]*?)<\s*\/\s*title\s*>/i.exec(html);
-  return match?.[1] ? stripTags(match[1]).slice(0, 200) : "";
+  if (match?.[1]) return stripTags(match[1]).slice(0, 200);
+  const ogTitle =
+    /<\s*meta\b[^>]*property\s*=\s*["']og:title["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(
+      html,
+    ) ??
+    /<\s*meta\b[^>]*content\s*=\s*["']([^"']+)["'][^>]*property\s*=\s*["']og:title["'][^>]*>/i.exec(
+      html,
+    );
+  return ogTitle?.[1] ? decodeEntities(ogTitle[1]).trim().slice(0, 200) : "";
+}
+
+function normalizeIsoDate(raw: string | undefined): string | undefined {
+  if (!raw || typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length < 6) return undefined;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return undefined;
+  return new Date(parsed).toISOString().slice(0, 10);
+}
+
+function extractHtmlMetadata(html: string): { description?: string; published_at?: string } {
+  const descMatch =
+    /<\s*meta\b[^>]*name\s*=\s*["'](?:description|twitter:description)["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(
+      html,
+    ) ??
+    /<\s*meta\b[^>]*content\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["'](?:description|twitter:description)["'][^>]*>/i.exec(
+      html,
+    ) ??
+    /<\s*meta\b[^>]*property\s*=\s*["']og:description["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(
+      html,
+    );
+  const description = descMatch?.[1] ? decodeEntities(descMatch[1]).replace(/\s+/g, " ").trim().slice(0, 400) : undefined;
+
+  const dateMatch =
+    /<\s*meta\b[^>]*(?:property|name)\s*=\s*["'](?:article:published_time|datePublished|publishdate|pubdate|DC\.date\.issued)["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(
+      html,
+    ) ??
+    /<\s*time\b[^>]*datetime\s*=\s*["']([^"']+)["'][^>]*>/i.exec(html);
+  const published_at = normalizeIsoDate(dateMatch?.[1]);
+  return {
+    ...(description ? { description } : {}),
+    ...(published_at ? { published_at } : {}),
+  };
 }
 
 function parseIpv4(value: string): number[] | null {
@@ -369,6 +470,7 @@ interface ValidatedTarget {
 
 interface FetchDocument {
   finalUrl: string;
+  status: number;
   bytes: Uint8Array;
   text: string;
   contentType: string;
@@ -380,6 +482,7 @@ interface SearchResult {
   url: string;
   title: string;
   snippet: string;
+  published_at?: string;
 }
 
 function withDeadline<T>(promise: Promise<T>, deadline: number, message: string): Promise<T> {
@@ -450,14 +553,19 @@ async function readLimitedBody(
   return { bytes, truncated };
 }
 
+function isDuckDuckGoChallenge(html: string): boolean {
+  return /anomaly\.js|bots use duckduckgo|challenge-form|cc=botnet/i.test(html);
+}
+
 function parseSearchResults(html: string, baseUrl: string): SearchResult[] {
+  if (!html || isDuckDuckGoChallenge(html)) return [];
   const results: SearchResult[] = [];
   const anchorRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
   let match: RegExpExecArray | null;
   while ((match = anchorRegex.exec(html)) !== null) {
     const attributes = match[1] ?? "";
     const className = /class\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1] ?? "";
-    if (!/result__a/i.test(className)) continue;
+    if (!/(?:result__a|result-link)/i.test(className)) continue;
     const href =
       /href\s*=\s*["']([^"']+)["']/i.exec(attributes)?.[1] ??
       /href\s*=\s*([^\s>]+)/i.exec(attributes)?.[1];
@@ -490,12 +598,72 @@ function parseSearchResults(html: string, baseUrl: string): SearchResult[] {
 
     const tail = html.slice(anchorRegex.lastIndex, anchorRegex.lastIndex + 4000);
     const snippetMatch =
-      /<(?:a|div|span|td)\b[^>]*class\s*=\s*["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span|td)>/i.exec(
+      /<(?:a|div|span|td)\b[^>]*class\s*=\s*["'][^"']*(?:result__snippet|result-snippet)[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span|td)>/i.exec(
         tail,
       );
     const snippet = snippetMatch?.[1] ? stripTags(snippetMatch[1]).slice(0, 600) : "";
     results.push({ url: candidate.toString(), title, snippet });
-    if (results.length >= 8) break;
+    if (results.length >= 10) break;
+  }
+  return results;
+}
+
+function unwrapCdata(raw: string): string {
+  const trimmed = raw.trim();
+  const cdata = /^<!\[CDATA\[([\s\S]*?)\]\]>$/.exec(trimmed);
+  return cdata?.[1] ?? trimmed;
+}
+
+function unwrapBingLink(rawUrl: string): string | null {
+  let candidate: URL;
+  try {
+    candidate = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (candidate.hostname.endsWith("bing.com") && candidate.pathname.startsWith("/ck/a")) {
+    const encoded = candidate.searchParams.get("u");
+    if (encoded && encoded.startsWith("a1")) {
+      try {
+        const b64 = encoded.slice(2).replace(/-/g, "+").replace(/_/g, "/");
+        const decoded = Buffer.from(b64, "base64").toString("utf8");
+        candidate = new URL(decoded);
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (candidate.protocol !== "http:" && candidate.protocol !== "https:") return null;
+  if (candidate.username.length > 0 || candidate.password.length > 0) return null;
+  return candidate.toString();
+}
+
+/** 解析 Bing RSS 搜索结果（结构化 XML，无需抓取不稳定 HTML 类名）。 */
+export function parseBingRss(xml: string, maxResults = 10): SearchResult[] {
+  if (typeof xml !== "string" || !/<item\b/i.test(xml)) return [];
+  const results: SearchResult[] = [];
+  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = itemRegex.exec(xml)) !== null) {
+    const block = match[1] ?? "";
+    const titleRaw = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(block)?.[1] ?? "";
+    const linkRaw = /<link\b[^>]*>([\s\S]*?)<\/link>/i.exec(block)?.[1] ?? "";
+    const descRaw = /<description\b[^>]*>([\s\S]*?)<\/description>/i.exec(block)?.[1] ?? "";
+    const dateRaw = /<pubDate\b[^>]*>([\s\S]*?)<\/pubDate>/i.exec(block)?.[1];
+
+    const url = unwrapBingLink(decodeEntities(unwrapCdata(linkRaw)).trim());
+    if (!url) continue;
+    const title = stripTags(unwrapCdata(titleRaw)).slice(0, 200);
+    if (!title) continue;
+    const snippet = stripTags(unwrapCdata(descRaw)).slice(0, 800);
+    const published_at = normalizeIsoDate(dateRaw ? unwrapCdata(dateRaw) : undefined);
+    results.push({
+      url,
+      title,
+      snippet,
+      ...(published_at ? { published_at } : {}),
+    });
+    if (results.length >= maxResults) break;
   }
   return results;
 }
@@ -514,17 +682,50 @@ function sanitizeTopic(value: string): string {
     .slice(0, 80);
 }
 
-function buildSearchEvidence(result: SearchResult, index: number): Evidence {
+/** 清洗发往站外搜索引擎的查询词，剥离本地路径、邮箱、密钥与控制字符。 */
+export function sanitizeSearchQuery(value: string): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/(?:[A-Za-z]:[\\/]|\/)[^\s，。；;]+/g, " ")
+    .replace(/\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b/g, " ")
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}|tvly-[A-Za-z0-9_-]{8,})\b/g, " ")
+    .replace(/\b(api[_-]?key|access[_-]?key|secret|password|passwd|token)\b\s*[:=]\s*[^\s,;]+/gi, " ")
+    .replace(/\.env\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+function canonicalResultKey(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}${parsed.search}`.toLowerCase();
+  } catch {
+    return rawUrl.toLowerCase();
+  }
+}
+
+function buildSearchEvidence(result: SearchResult, index: number, provider?: string): Evidence {
+  const datePrefix = result.published_at ? `[发布日期: ${result.published_at}] ` : "";
+  const body = `${result.title}\n\n${datePrefix}${result.snippet}`.trim().slice(0, 2400);
   const contentVersion = `sha256:${sha256(`${result.url}\n${result.title}\n${result.snippet}`)}`;
   const urlHash = sha256(result.url).slice(0, 16);
+  const host = (() => {
+    try {
+      return new URL(result.url).hostname;
+    } catch {
+      return "unknown";
+    }
+  })();
   return {
     evidence_id: `ev_web_${urlHash}_${index}`,
     doc_id: `d_web_${urlHash}`,
     source_type: "web",
-    source_id: `web-search:${new URL(result.url).hostname}`,
+    source_id: provider ? `web-search:${provider}:${host}` : `web-search:${host}`,
     title: result.title || result.url,
     locator: { workspace_id: null, path: null, url: result.url },
-    text: `${result.title}\n\n${result.snippet}`.trim().slice(0, 2000),
+    text: body,
     content_version: contentVersion,
     visibility: "external-untrusted",
     score: null,
@@ -550,6 +751,7 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
 
   const timeoutMs = Math.floor(config.timeout_ms);
   const maxBytes = Math.floor(config.max_response_bytes);
+  const envMap = options.env ?? process.env;
   const fetchImpl = options.fetch_impl ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
     throw new WebToolsError("CONFIG_ERROR", "当前 Node.js 运行时不支持原生 fetch");
@@ -640,7 +842,8 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
             redirect: "manual",
             signal: controller.signal,
             headers: {
-              accept: "text/html,application/xhtml+xml,text/plain,application/json;q=0.8,*/*;q=0.1",
+              accept: "text/html,application/xhtml+xml,application/rss+xml,application/xml,text/plain,application/json;q=0.8,*/*;q=0.1",
+              "accept-language": DEFAULT_ACCEPT_LANGUAGE,
               "user-agent": USER_AGENT,
             },
           }),
@@ -711,7 +914,7 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
         .toLowerCase();
       if (feed === "catalog" ? contentType !== "application/json"
           : feed ? !["application/atom+xml", "application/rss+xml", "text/xml", "application/xml", "text/html"].includes(contentType)
-          : contentType.length > 0 && !HTML_CONTENT_TYPES.has(contentType) && !TEXT_CONTENT_TYPES.has(contentType)) {
+          : contentType.length > 0 && !HTML_CONTENT_TYPES.has(contentType) && !TEXT_CONTENT_TYPES.has(contentType) && !RSS_CONTENT_TYPES.has(contentType)) {
         throw new WebToolsError(
           "UNSUPPORTED_CONTENT_TYPE",
           `不支持的内容类型：${contentType}`,
@@ -723,6 +926,7 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
       const title = HTML_CONTENT_TYPES.has(contentType) ? extractHtmlTitle(text) : "";
       return {
         finalUrl: target.url.toString(),
+        status: hop.response.status,
         bytes,
         text,
         contentType,
@@ -734,16 +938,78 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
     throw new WebToolsError("TOO_MANY_REDIRECTS", `重定向超过 ${MAX_REDIRECTS} 次`);
   }
 
-  async function fetchUrl(rawUrl: string): Promise<WebFetchResult> {
+  async function requestJsonApi(
+    rawUrl: string,
+    init: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string },
+    deadline: number,
+  ): Promise<unknown> {
+    assertEnabled();
+    const target = await validateTarget(rawUrl);
+    if (Date.now() >= deadline) {
+      throw new WebToolsError("TIMEOUT", "搜索接口请求超时");
+    }
+    const remaining = Math.max(1, deadline - Date.now());
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), remaining);
+    try {
+      let response: Response;
+      try {
+        response = await withDeadline(
+          fetchImpl(target.url.toString(), {
+            method: init.method,
+            redirect: "manual",
+            signal: controller.signal,
+            headers: {
+              accept: "application/json",
+              "user-agent": USER_AGENT,
+              ...(init.headers ?? {}),
+            },
+            ...(init.body !== undefined ? { body: init.body } : {}),
+          }),
+          deadline,
+          "搜索接口请求超时",
+        );
+      } catch (error) {
+        if (error instanceof WebToolsError) throw error;
+        if (controller.signal.aborted) throw new WebToolsError("TIMEOUT", "搜索接口请求超时");
+        throw new WebToolsError("FETCH_FAILED", "无法连接搜索服务");
+      }
+
+      if (isRedirectStatus(response.status)) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new WebToolsError("INVALID_URL", "搜索 API 不允许重定向");
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new WebToolsError("HTTP_ERROR", `搜索服务返回 HTTP ${response.status}`, response.status);
+      }
+      const limited = await withDeadline(
+        readLimitedBody(response, maxBytes),
+        deadline,
+        "读取搜索结果超时",
+      );
+      const rawText = decodeBody(limited.bytes, response.headers.get("content-type") ?? "application/json");
+      return JSON.parse(rawText) as unknown;
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  }
+
+  async function fetchUrl(rawUrl: string, fetchOptions?: WebFetchOptions): Promise<WebFetchResult> {
     const document = await fetchDocument(rawUrl);
     const looksLikeHtml =
       (document.contentType.length === 0 || document.contentType === "text/plain") &&
       /^\s*<(?:!doctype|html|head|body)\b/i.test(document.text);
     const isHtml = HTML_CONTENT_TYPES.has(document.contentType) || looksLikeHtml;
-    const converted = isHtml
+    const meta = isHtml ? extractHtmlMetadata(document.text) : {};
+    let converted = isHtml
       ? htmlToMarkdown(document.text, document.finalUrl)
       : document.text.trim();
-    const limited = clampMarkdown(converted);
+    if (converted.length < 40 && meta.description) {
+      converted = converted.length > 0 ? `${meta.description}\n\n${converted}` : meta.description;
+    }
+    const limited = clampMarkdown(converted, fetchOptions?.max_chars, fetchOptions?.offset);
     const markdown = limited.markdown.length > 0 ? limited.markdown : "(无正文)";
     const truncated = document.truncated || limited.truncated;
     const contentHash = sha256(document.bytes);
@@ -783,30 +1049,437 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
       title: evidence.title,
       markdown,
       truncated,
+      total_chars: limited.totalChars,
+      ...(meta.published_at ? { published_at: meta.published_at } : {}),
       evidence,
     };
+  }
+
+  function resolveApiKey(provider: "tavily" | "exa" | "brave" | "bocha"): string | undefined {
+    const candidates: string[] = [];
+    if (config.search_provider === provider && config.search_api_key_env) {
+      candidates.push(config.search_api_key_env);
+    }
+    if (provider === "tavily") candidates.push("SAVALET_TAVILY_API_KEY", "TAVILY_API_KEY");
+    if (provider === "exa") candidates.push("SAVALET_EXA_API_KEY", "EXA_API_KEY");
+    if (provider === "brave") candidates.push("SAVALET_BRAVE_API_KEY", "BRAVE_API_KEY");
+    if (provider === "bocha") candidates.push("SAVALET_BOCHA_API_KEY", "BOCHA_API_KEY");
+    for (const keyName of candidates) {
+      const val = envMap[keyName];
+      if (typeof val === "string" && val.trim().length > 0) return val.trim();
+    }
+    return undefined;
+  }
+
+  async function searchTavily(
+    query: string,
+    maxResults: number,
+    freshness: WebSearchFreshness | undefined,
+    deadline: number,
+  ): Promise<SearchResult[]> {
+    const apiKey = resolveApiKey("tavily");
+    if (!apiKey) throw new WebToolsError("CONFIG_ERROR", "未配置 Tavily API Key");
+    const body: Record<string, unknown> = {
+      api_key: apiKey,
+      query,
+      search_depth: "basic",
+      max_results: maxResults,
+      include_answer: false,
+      ...(freshness ? { time_range: freshness } : {}),
+    };
+    const data = (await requestJsonApi(
+      "https://api.tavily.com/search",
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+      deadline,
+    )) as { results?: Array<Record<string, unknown>> };
+    const rows = Array.isArray(data?.results) ? data.results : [];
+    const results: SearchResult[] = [];
+    for (const row of rows) {
+      const url = typeof row?.url === "string" ? safeHttpUrl(row.url) : null;
+      const title = typeof row?.title === "string" ? row.title.trim().slice(0, 200) : "";
+      const snippet = typeof row?.content === "string" ? row.content.replace(/\s+/g, " ").trim().slice(0, 1000) : "";
+      const published_at = normalizeIsoDate(typeof row?.published_date === "string" ? row.published_date : undefined);
+      if (!url || !title) continue;
+      results.push({ url, title, snippet, ...(published_at ? { published_at } : {}) });
+      if (results.length >= maxResults) break;
+    }
+    return results;
+  }
+
+  async function searchExa(
+    query: string,
+    maxResults: number,
+    freshness: WebSearchFreshness | undefined,
+    deadline: number,
+  ): Promise<SearchResult[]> {
+    const apiKey = resolveApiKey("exa");
+    if (!apiKey) throw new WebToolsError("CONFIG_ERROR", "未配置 Exa API Key");
+    const daysMap: Record<WebSearchFreshness, number> = { day: 1, week: 7, month: 30, year: 365 };
+    const startPublishedDate = freshness
+      ? new Date(Date.now() - daysMap[freshness] * 86_400_000).toISOString()
+      : undefined;
+    const body: Record<string, unknown> = {
+      query,
+      numResults: maxResults,
+      contents: { text: { maxCharacters: 1200 } },
+      ...(startPublishedDate ? { startPublishedDate } : {}),
+    };
+    const data = (await requestJsonApi(
+      "https://api.exa.ai/search",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": apiKey },
+        body: JSON.stringify(body),
+      },
+      deadline,
+    )) as { results?: Array<Record<string, unknown>> };
+    const rows = Array.isArray(data?.results) ? data.results : [];
+    const results: SearchResult[] = [];
+    for (const row of rows) {
+      const url = typeof row?.url === "string" ? safeHttpUrl(row.url) : null;
+      const title = typeof row?.title === "string" ? row.title.trim().slice(0, 200) : "";
+      const rawText = typeof row?.text === "string" ? row.text : typeof row?.summary === "string" ? row.summary : "";
+      const snippet = rawText.replace(/\s+/g, " ").trim().slice(0, 1000);
+      const published_at = normalizeIsoDate(typeof row?.publishedDate === "string" ? row.publishedDate : undefined);
+      if (!url || !title) continue;
+      results.push({ url, title, snippet, ...(published_at ? { published_at } : {}) });
+      if (results.length >= maxResults) break;
+    }
+    return results;
+  }
+
+  async function searchBrave(
+    query: string,
+    maxResults: number,
+    freshness: WebSearchFreshness | undefined,
+    deadline: number,
+  ): Promise<SearchResult[]> {
+    const apiKey = resolveApiKey("brave");
+    if (!apiKey) throw new WebToolsError("CONFIG_ERROR", "未配置 Brave Search API Key");
+    const freshnessParam: Record<WebSearchFreshness, string> = { day: "pd", week: "pw", month: "pm", year: "py" };
+    const url = new URL("https://api.search.brave.com/res/v1/web/search");
+    url.searchParams.set("q", query);
+    url.searchParams.set("count", String(maxResults));
+    if (freshness) url.searchParams.set("freshness", freshnessParam[freshness]);
+    const data = (await requestJsonApi(
+      url.toString(),
+      { method: "GET", headers: { "x-subscription-token": apiKey } },
+      deadline,
+    )) as { web?: { results?: Array<Record<string, unknown>> } };
+    const rows = Array.isArray(data?.web?.results) ? data.web.results : [];
+    const results: SearchResult[] = [];
+    for (const row of rows) {
+      const itemUrl = typeof row?.url === "string" ? safeHttpUrl(row.url) : null;
+      const title = typeof row?.title === "string" ? stripTags(row.title).slice(0, 200) : "";
+      const snippet = typeof row?.description === "string" ? stripTags(row.description).slice(0, 1000) : "";
+      const published_at = normalizeIsoDate(typeof row?.page_age === "string" ? row.page_age : undefined);
+      if (!itemUrl || !title) continue;
+      results.push({ url: itemUrl, title, snippet, ...(published_at ? { published_at } : {}) });
+      if (results.length >= maxResults) break;
+    }
+    return results;
+  }
+
+  async function searchBocha(
+    query: string,
+    maxResults: number,
+    freshness: WebSearchFreshness | undefined,
+    deadline: number,
+  ): Promise<SearchResult[]> {
+    const apiKey = resolveApiKey("bocha");
+    if (!apiKey) throw new WebToolsError("CONFIG_ERROR", "未配置 Bocha API Key");
+    const freshnessMap: Record<WebSearchFreshness, string> = {
+      day: "oneDay",
+      week: "oneWeek",
+      month: "oneMonth",
+      year: "oneYear",
+    };
+    const body: Record<string, unknown> = {
+      query,
+      count: maxResults,
+      summary: true,
+      freshness: freshness ? freshnessMap[freshness] : "noLimit",
+    };
+    const data = (await requestJsonApi(
+      "https://api.bochaai.com/v1/web-search",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify(body),
+      },
+      deadline,
+    )) as { data?: { webPages?: { value?: Array<Record<string, unknown>> } } };
+    const rows = Array.isArray(data?.data?.webPages?.value) ? data.data.webPages.value : [];
+    const results: SearchResult[] = [];
+    for (const row of rows) {
+      const itemUrl = typeof row?.url === "string" ? safeHttpUrl(row.url) : null;
+      const title = typeof row?.name === "string" ? row.name.trim().slice(0, 200) : "";
+      const rawSnippet = typeof row?.summary === "string" && row.summary.trim().length > 0
+        ? row.summary
+        : typeof row?.snippet === "string" ? row.snippet : "";
+      const snippet = rawSnippet.replace(/\s+/g, " ").trim().slice(0, 1000);
+      const published_at = normalizeIsoDate(typeof row?.datePublished === "string" ? row.datePublished : undefined);
+      if (!itemUrl || !title) continue;
+      results.push({ url: itemUrl, title, snippet, ...(published_at ? { published_at } : {}) });
+      if (results.length >= maxResults) break;
+    }
+    return results;
+  }
+
+  async function searchSearxng(
+    query: string,
+    maxResults: number,
+    freshness: WebSearchFreshness | undefined,
+    deadline: number,
+  ): Promise<SearchResult[]> {
+    const base = typeof config.searxng_url === "string" ? config.searxng_url.trim() : "";
+    if (!base) throw new WebToolsError("CONFIG_ERROR", "未配置 searxng_url");
+    const url = new URL("/search", base);
+    url.searchParams.set("format", "json");
+    url.searchParams.set("q", query);
+    if (freshness) url.searchParams.set("time_range", freshness);
+    const data = (await requestJsonApi(url.toString(), { method: "GET" }, deadline)) as {
+      results?: Array<Record<string, unknown>>;
+    };
+    const rows = Array.isArray(data?.results) ? data.results : [];
+    const results: SearchResult[] = [];
+    for (const row of rows) {
+      const itemUrl = typeof row?.url === "string" ? safeHttpUrl(row.url) : null;
+      const title = typeof row?.title === "string" ? stripTags(row.title).slice(0, 200) : "";
+      const snippet = typeof row?.content === "string" ? stripTags(row.content).slice(0, 1000) : "";
+      const published_at = normalizeIsoDate(typeof row?.publishedDate === "string" ? row.publishedDate : undefined);
+      if (!itemUrl || !title) continue;
+      results.push({ url: itemUrl, title, snippet, ...(published_at ? { published_at } : {}) });
+      if (results.length >= maxResults) break;
+    }
+    return results;
+  }
+
+  async function searchBingRss(
+    query: string,
+    maxResults: number,
+    language: "auto" | "zh" | "en",
+  ): Promise<{ results: SearchResult[]; truncated: boolean }> {
+    const prefersZh = language === "zh" || (language === "auto" && /[\u4e00-\u9fa5]/.test(query));
+    const hosts = prefersZh ? ["cn.bing.com", "www.bing.com"] : ["www.bing.com", "cn.bing.com"];
+    let lastError: unknown;
+    for (const host of hosts) {
+      const rssUrl = `https://${host}/search?format=rss&q=${encodeURIComponent(query)}`;
+      try {
+        const doc = await fetchDocument(rssUrl);
+        const parsed = parseBingRss(doc.text, maxResults);
+        if (parsed.length > 0) {
+          return { results: parsed, truncated: doc.truncated };
+        }
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError) throw lastError;
+    return { results: [], truncated: false };
+  }
+
+  async function searchDuckDuckGo(
+    query: string,
+    maxResults: number,
+  ): Promise<{ results: SearchResult[]; truncated: boolean }> {
+    const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+    const document = await fetchDocument(searchUrl);
+    if (document.status === 202 || isDuckDuckGoChallenge(document.text)) {
+      return { results: [], truncated: document.truncated };
+    }
+    return {
+      results: parseSearchResults(document.text, document.finalUrl).slice(0, maxResults),
+      truncated: document.truncated,
+    };
+  }
+
+  function resolveSearchProviders(): Array<Exclude<WebSearchProviderKind, "auto">> {
+    const configured = config.search_provider ?? "auto";
+    const apiOrder: Array<"tavily" | "exa" | "brave" | "bocha"> = ["tavily", "exa", "brave", "bocha"];
+    const order: Array<Exclude<WebSearchProviderKind, "auto">> = [];
+    const pushUnique = (provider: Exclude<WebSearchProviderKind, "auto">) => {
+      if (!order.includes(provider)) order.push(provider);
+    };
+
+    if (configured !== "auto") {
+      pushUnique(configured);
+    }
+    for (const apiProvider of apiOrder) {
+      if (resolveApiKey(apiProvider)) pushUnique(apiProvider);
+    }
+    if (typeof config.searxng_url === "string" && config.searxng_url.trim().length > 0) {
+      pushUnique("searxng");
+    }
+    pushUnique("bing");
+    pushUnique("duckduckgo");
+    return order;
   }
 
   // Fixed public snapshot. Filter size and freshness locally. Never interpret
   // active-parameter suffixes (e.g. 24B-A2B) as total model size.
   async function modelCatalog(size: number | undefined): Promise<SearchResult[]> {
-    const doc = await fetchDocument("https://huggingface.co/api/models?pipeline_tag=text-generation&sort=downloads&direction=-1&limit=200&expand[]=lastModified&expand[]=createdAt", "catalog");
+    const doc = await fetchDocument(
+      "https://huggingface.co/api/models?pipeline_tag=text-generation&sort=downloads&direction=-1&limit=200&expand[]=lastModified&expand[]=createdAt",
+      "catalog",
+    );
     const rows: unknown = JSON.parse(doc.text);
     if (!Array.isArray(rows) || doc.truncated) return [];
     const picks = new Map<string, SearchResult>();
     for (const row of rows.slice(0, 200)) {
-      if (typeof row?.id !== "string" || !/^[\w-]{1,64}\/[\w][\w.-]{1,120}$/.test(row.id) ||
-          typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt))) continue;
+      if (
+        typeof row?.id !== "string" ||
+        !/^[\w-]{1,64}\/[\w][\w.-]{1,120}$/.test(row.id) ||
+        typeof row.createdAt !== "string" ||
+        !Number.isFinite(Date.parse(row.createdAt))
+      ) {
+        continue;
+      }
       const total = /[-_](\d+(?:\.\d+)?)B(?:[-_]|$)/i.exec(row.id);
-      if (!total || /[-_]A\d+(?:\.\d+)?B|[-_]\d+x\d+|embedding|reranker|[-_]base\b/i.test(row.id)) continue;
+      if (!total || /[-_]A\d+(?:\.\d+)?B|[-_]\d+x\d+|embedding|reranker|[-_]base\b/i.test(row.id)) {
+        continue;
+      }
       const params = Number(total[1]);
       if (params <= 0 || (size ? Math.abs(params - size) > size * 0.25 : params > 4)) continue;
       const family = row.id.replace(/[-_](?:GGUF|GPTQ|AWQ|MLX|Int[48])\b.*/i, "").toLowerCase();
       const date = new Date(row.createdAt).toISOString().slice(0, 10);
-      if (!picks.has(family)) picks.set(family, { title: row.id, url: "https://huggingface.co/" + row.id,
-        snippet: date + " 创建于 Hugging Face 的文本生成模型仓库。名称标称 " + params + "B。" });
+      if (!picks.has(family)) {
+        picks.set(family, {
+          title: row.id,
+          url: "https://huggingface.co/" + row.id,
+          snippet: date + " 创建于 Hugging Face 的文本生成模型仓库。名称标称 " + params + "B。",
+        });
+      }
     }
     return [...picks.values()].sort((a, b) => b.snippet.localeCompare(a.snippet)).slice(0, 5);
+  }
+
+  async function executeWebSearch(
+    ctx: RequestContext,
+    rawQuery: string,
+    searchOptions: WebSearchOptions = {},
+    topicsForFallback?: readonly string[],
+  ): Promise<WebSearchOutput> {
+    assertEnabled();
+    const warnings: string[] = [];
+    const query = sanitizeSearchQuery(rawQuery);
+    if (query.length < 2) {
+      return { evidences: [], warnings: ["WEB_SEARCH_EMPTY_QUERY"], query };
+    }
+    const maxResults = Math.max(1, Math.min(10, Math.floor(searchOptions.max_results ?? 6)));
+    const freshness = searchOptions.freshness;
+    const language = searchOptions.language ?? "auto";
+    const providers = resolveSearchProviders();
+    const deadline = Date.now() + timeoutMs * 2;
+
+    let parsed: SearchResult[] = [];
+    let usedProvider: string | undefined;
+    const providerFailures: string[] = [];
+    for (const provider of providers) {
+      if (Date.now() >= deadline) break;
+      try {
+        if (provider === "tavily") {
+          parsed = await searchTavily(query, maxResults, freshness, deadline);
+        } else if (provider === "exa") {
+          parsed = await searchExa(query, maxResults, freshness, deadline);
+        } else if (provider === "brave") {
+          parsed = await searchBrave(query, maxResults, freshness, deadline);
+        } else if (provider === "bocha") {
+          parsed = await searchBocha(query, maxResults, freshness, deadline);
+        } else if (provider === "searxng") {
+          parsed = await searchSearxng(query, maxResults, freshness, deadline);
+        } else if (provider === "bing") {
+          const bing = await searchBingRss(query, maxResults, language);
+          parsed = bing.results;
+          if (bing.truncated) warnings.push("WEB_SEARCH_RESPONSE_TRUNCATED");
+        } else {
+          const ddg = await searchDuckDuckGo(query, maxResults);
+          parsed = ddg.results;
+          if (ddg.truncated) warnings.push("WEB_SEARCH_RESPONSE_TRUNCATED");
+        }
+        if (parsed.length > 0) {
+          usedProvider = provider;
+          break;
+        }
+      } catch (error) {
+        const code = error instanceof WebToolsError ? error.code : "FETCH_FAILED";
+        providerFailures.push(`${provider}:${code}`);
+      }
+    }
+    if (parsed.length === 0 && providerFailures.length > 0) {
+      const lastFailure = providerFailures.at(-1) ?? "FETCH_FAILED";
+      const code = lastFailure.split(":")[1] ?? "FETCH_FAILED";
+      warnings.push(`WEB_SEARCH_FAILED:${code}`);
+    }
+
+    const catalog = /^small language models (?:([1-9](?:\.\d)?)B )?local inference recent releases$/.exec(query);
+    if (!parsed.length && ctx?.viewer?.role === "owner" && catalog) {
+      try {
+        parsed = await modelCatalog(catalog[1] ? Number(catalog[1]) : undefined);
+        if (parsed.length) {
+          usedProvider = "hf-catalog";
+          warnings.push("WEB_SEARCH_CATALOG_FALLBACK");
+        }
+      } catch {
+        warnings.push("WEB_CATALOG_UNAVAILABLE");
+      }
+    }
+    if (!parsed.length && ctx?.viewer?.role === "owner" && options.feed_search && !catalog) {
+      try {
+        const feedTopics = topicsForFallback && topicsForFallback.length > 0 ? topicsForFallback : [query];
+        parsed = (await options.feed_search(feedTopics)).slice(0, 5);
+        if (parsed.length) {
+          usedProvider = "feed";
+          warnings.push("WEB_SEARCH_FEED_FALLBACK");
+        }
+      } catch {
+        warnings.push("WEB_FEED_UNAVAILABLE");
+      }
+    }
+
+    const evidences: Evidence[] = [];
+    const seenUrls = new Set<string>();
+    for (const [index, result] of parsed.entries()) {
+      const key = canonicalResultKey(result.url);
+      if (seenUrls.has(key)) continue;
+      try {
+        await validateTarget(result.url);
+      } catch (error) {
+        const code = error instanceof WebToolsError ? error.code : "PRIVATE_NETWORK_BLOCKED";
+        warnings.push(`WEB_SEARCH_RESULT_BLOCKED:${code}`);
+        continue;
+      }
+      seenUrls.add(key);
+      evidences.push(buildSearchEvidence(result, index, usedProvider));
+      if (evidences.length >= maxResults) break;
+    }
+
+    if (evidences.length === 0) {
+      return {
+        evidences: [],
+        warnings: uniqueStrings([...warnings, "WEB_SEARCH_EMPTY_RESULTS", "EXTERNAL_EVIDENCE_UNTRUSTED"]),
+        query,
+        ...(usedProvider ? { provider: usedProvider } : {}),
+      };
+    }
+    warnings.push("WEB_SEARCH_RESULTS_UNTRUSTED", "EXTERNAL_EVIDENCE_UNTRUSTED");
+    if (ctx?.viewer?.role !== "owner" && ctx?.viewer?.role !== "guest") {
+      warnings.push("WEB_SEARCH_CONTEXT_INVALID");
+    }
+    return {
+      evidences,
+      warnings: uniqueStrings(warnings),
+      query,
+      ...(usedProvider ? { provider: usedProvider } : {}),
+    };
+  }
+
+  async function searchWeb(
+    ctx: RequestContext,
+    query: string,
+    searchOptions?: WebSearchOptions,
+  ): Promise<WebSearchOutput> {
+    return executeWebSearch(ctx, query, searchOptions);
   }
 
   async function searchRelated(
@@ -814,7 +1487,6 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
     localTopics: readonly string[],
   ): Promise<{ evidences: Evidence[]; warnings: string[] }> {
     assertEnabled();
-    const warnings: string[] = [];
     const topics = uniqueStrings(
       (Array.isArray(localTopics) ? localTopics : [])
         .map((topic) => sanitizeTopic(topic))
@@ -823,65 +1495,13 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
     if (topics.length === 0) {
       return { evidences: [], warnings: ["WEB_SEARCH_EMPTY_QUERY"] };
     }
-
     // 只发送经过清洗的主题词，不把本地原文、路径或密钥带到站外。
     const query = topics.join(" ").slice(0, 200);
-    const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-    let parsed: SearchResult[] = [];
-    try {
-      const document = await fetchDocument(searchUrl);
-      parsed = parseSearchResults(document.text, document.finalUrl);
-      if (document.truncated) warnings.push("WEB_SEARCH_RESPONSE_TRUNCATED");
-    } catch (error) {
-      const code = error instanceof WebToolsError ? error.code : "FETCH_FAILED";
-      warnings.push(`WEB_SEARCH_FAILED:${code}`);
-    }
-
-    const catalog = /^small language models (?:([1-9](?:\.\d)?)B )?local inference recent releases$/.exec(query);
-    if (!parsed.length && ctx?.viewer?.role === "owner" && catalog) {
-      try {
-        parsed = await modelCatalog(catalog[1] ? Number(catalog[1]) : undefined);
-        if (parsed.length) warnings.push("WEB_SEARCH_CATALOG_FALLBACK");
-      } catch {
-        warnings.push("WEB_CATALOG_UNAVAILABLE");
-      }
-    }
-    if (!parsed.length && ctx?.viewer?.role === "owner" && options.feed_search && !catalog) {
-      try {
-        parsed = (await options.feed_search(topics)).slice(0, 5);
-        if (parsed.length) warnings.push("WEB_SEARCH_FEED_FALLBACK");
-      } catch {
-        warnings.push("WEB_FEED_UNAVAILABLE");
-      }
-    }
-
-    const evidences: Evidence[] = [];
-    for (const [index, result] of parsed.entries()) {
-      try {
-        await validateTarget(result.url);
-      } catch (error) {
-        const code = error instanceof WebToolsError ? error.code : "PRIVATE_NETWORK_BLOCKED";
-        warnings.push(`WEB_SEARCH_RESULT_BLOCKED:${code}`);
-        continue;
-      }
-      evidences.push(buildSearchEvidence(result, index));
-      if (evidences.length >= 5) break;
-    }
-
-    if (evidences.length === 0) {
-      return {
-        evidences: [],
-        warnings: uniqueStrings([...warnings, "WEB_SEARCH_EMPTY_RESULTS", "EXTERNAL_EVIDENCE_UNTRUSTED"]),
-      };
-    }
-    warnings.push("WEB_SEARCH_RESULTS_UNTRUSTED", "EXTERNAL_EVIDENCE_UNTRUSTED");
-    if (ctx?.viewer?.role !== "owner" && ctx?.viewer?.role !== "guest") {
-      warnings.push("WEB_SEARCH_CONTEXT_INVALID");
-    }
-    return { evidences, warnings: uniqueStrings(warnings) };
+    const out = await executeWebSearch(ctx, query, { max_results: 5 }, topics);
+    return { evidences: out.evidences, warnings: out.warnings };
   }
 
-  return { fetchUrl, searchRelated, fetchDocument };
+  return { fetchUrl, searchWeb, searchRelated, fetchDocument };
 }
 
 /** 固定公开学科，不将个人兴趣、画像或知识库内容发给第三方。 */
@@ -918,6 +1538,6 @@ export function createWebToolsService(
   config: WebToolsConfig,
   options: WebToolsOptions = {},
 ): WebToolsService {
-  const { fetchUrl, searchRelated } = createService(config, options);
-  return { fetchUrl, searchRelated };
+  const { fetchUrl, searchWeb, searchRelated } = createService(config, options);
+  return { fetchUrl, searchWeb, searchRelated };
 }

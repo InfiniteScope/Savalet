@@ -566,15 +566,15 @@ export function createLocalNotesPlugin(
     name: LOCAL_NOTES_TOOL_NAME,
     action: "note.write",
     description:
-      "在本地授权可写工作区创建或追加笔记、纯文本源码和数据文件。受控写入模式需主人确认。",
+      "在本地授权可写工作区新建（mode=create）或末尾追加（mode=append）笔记、纯文本源码或数据文件。mode=create 不会覆盖已有文件；若需精确修改已有文件内容，请改用 research.patch_note。受控写入模式下需主人确认后才会落盘。",
     parameters: {
       type: "object",
       properties: {
-        workspace_id: { type: "string", maxLength: 128 },
-        scope: { type: "string", maxLength: 128 },
-        rel_path: { type: "string", minLength: 1, maxLength: 512 },
-        content: { type: "string", minLength: 1, maxLength: 65536 },
-        mode: { type: "string", enum: ["create", "append"] },
+        workspace_id: { type: "string", maxLength: 128, description: "目标可写工作区 ID（来自当前工作区上下文）" },
+        scope: { type: "string", maxLength: 128, description: "工作区作用域（若工作区已绑定可省略，系统会自动解析）" },
+        rel_path: { type: "string", minLength: 1, maxLength: 512, description: "工作区内相对文件路径（如 notes/summary.md 或 src/demo.py）" },
+        content: { type: "string", minLength: 1, maxLength: 65536, description: "要写入的完整 UTF-8 文本内容" },
+        mode: { type: "string", enum: ["create", "append"], description: "create=新建文件（已存在会报 TARGET_EXISTS）；append=末尾追加（默认 create）" },
       },
       required: resolveWorkspaceScope
         ? ["workspace_id", "rel_path", "content"]

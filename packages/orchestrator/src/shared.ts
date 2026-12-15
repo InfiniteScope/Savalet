@@ -90,8 +90,8 @@ export const MARKDOWN_ANSWER_INSTRUCTION =
 
 export const MAX_PROMPT_EVIDENCE = 8;
 export const MAX_PROMPT_EVIDENCE_CHARS = 3200;
-export const MAX_AGENT_OBSERVATIONS = 8;
-export const MAX_AGENT_OBSERVATION_CHARS = 1800;
+export const MAX_AGENT_OBSERVATIONS = 10;
+export const MAX_AGENT_OBSERVATION_CHARS = 6000;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -578,6 +578,7 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   "catalog.query": "列出知识库清单",
   "workspace.list_files": "浏览工作区目录",
   "workspace.read_file": "读取工作区文件",
+  "workspace.search_files": "搜索工作区文件",
   "changes.recent": "查询近期变更",
   "local_notes.write": "受控写入笔记",
   "notes.create_note": "受控新建笔记",
@@ -587,6 +588,7 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   "research.patch_note": "准备笔记修订 Diff",
   "blog.search": "检索公开博客",
   "web.search": "站外联网检索",
+  "web.fetch": "抓取网页正文",
   "llm.generate": "模型调用",
 };
 

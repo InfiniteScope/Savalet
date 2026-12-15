@@ -13,6 +13,7 @@ import {
 import {
   ToolRuntime,
   createCoreToolAdapters,
+  createWebToolAdapters,
   type ToolDescriptor,
 } from "@savalet/tool-runtime";
 import { PluginHost } from "@savalet/plugin-host";
@@ -154,6 +155,7 @@ export async function createDefaultAppServices(
             options?: Record<string, unknown>,
           ) => WebToolsService
         )(config.web_tools, {
+          env,
           feed_search: async (topics: readonly string[]) =>
             (await import("./discovery.ts")).searchRecentPosts(config.web_tools, topics),
         });
@@ -234,6 +236,16 @@ export async function createPluginRuntime(
   await applyOfficialPluginSettings(pluginHost, config, options.plugin_settings, options.desktop_host);
 
   return { tools, plugin_host: pluginHost, audit };
+}
+
+export function registerWebToolsOnRuntime(
+  tools: ToolRuntime,
+  webTools: WebToolsService | undefined,
+): void {
+  if (!webTools || tools.has("web.search")) return;
+  for (const tool of createWebToolAdapters(webTools)) {
+    tools.register(tool);
+  }
 }
 
 export async function applyOfficialPluginSettings(
@@ -374,8 +386,16 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
     const result = await this.delegate.invoke(ctx, call);
     if (result.status === "pending_approval") {
       const args = structuredClone(call.arguments ?? {});
-      if (call.tool_name === LOCAL_NOTES_TOOL_NAME && (args.scope === undefined || args.scope === "")) {
-        const scope = this.resolveWorkspaceScope?.(String(args.workspace_id ?? ""));
+      if (
+        (call.tool_name === LOCAL_NOTES_TOOL_NAME ||
+          call.tool_name === RESEARCH_PATCH_TOOL ||
+          call.tool_name === VERIFIER_RUN_TOOL) &&
+        (args.scope === undefined || args.scope === "")
+      ) {
+        const scope =
+          (typeof result.content.scope === "string" && result.content.scope.length > 0
+            ? result.content.scope
+            : undefined) ?? this.resolveWorkspaceScope?.(String(args.workspace_id ?? ""));
         if (scope) args.scope = scope;
       }
       const signature = `${call.tool_name}\u0000${JSON.stringify(args)}`;

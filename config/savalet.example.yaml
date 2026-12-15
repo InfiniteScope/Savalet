@@ -71,12 +71,17 @@ context_compaction:
   min_tail_turns: 4                # 压缩时至少保留最近 4 轮完整对话原文
   max_summary_tokens: 2048         # 检查点结构化摘要输出上限
 
-# 轻量联网工具配置（D014：OpenCode 风格 webfetch，内置防 SSRF）
+# 轻量联网工具配置（D014：多后端安全联网搜索 + OpenCode 风格 webfetch，内置防 SSRF）
 web_tools:
   enabled: true
   timeout_ms: 10000
   max_response_bytes: 524288
   block_private_networks: true
+  # 搜索后端：auto（已配置 API Key -> Bing RSS -> DuckDuckGo）| bing | tavily | exa | brave | bocha | searxng | duckduckgo
+  search_provider: auto
+  # 可选：在 .env.local 中配置任一标准密钥即可自动启用对应 AI 搜索后端：
+  # TAVILY_API_KEY / EXA_API_KEY / BRAVE_API_KEY / BOCHA_API_KEY
+  # searxng_url: https://your-searxng.example.com
 
 # 仓库内置插件启用开关（D010：变更后重启生效）
 plugins:

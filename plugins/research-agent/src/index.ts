@@ -29,12 +29,12 @@ export interface ResearchAgentServices {
 }
 
 type ResearchToolSchema = NonNullable<PluginToolDefinition["parameters"]> & {
-  properties: Record<string, { type: string; minLength?: number; maxLength?: number; enum?: string[] }>;
+  properties: Record<string, { type: string; minLength?: number; maxLength?: number; enum?: string[]; description?: string }>;
 };
 
 const ANNOTATION_KINDS = ["insight", "pitfall", "summary", "correction", "todo"] as const;
-const DOC_ID = { type: "string", minLength: 1, maxLength: 128 };
-const NODE_ID = { type: "string", minLength: 1, maxLength: 128 };
+const DOC_ID = { type: "string", minLength: 1, maxLength: 128, description: "目标文档 doc_id（来自 knowledge.search 或 catalog.query）" };
+const NODE_ID = { type: "string", minLength: 1, maxLength: 128, description: "可选：章节节点 node_id（来自大纲返回）" };
 
 function schema(
   properties: ResearchToolSchema["properties"], required: string[],
@@ -84,7 +84,7 @@ function outlineTool(ipc: SavaletdClient): PluginToolDefinition {
   const parameters = schema({
     doc_id: DOC_ID,
     node_id: NODE_ID,
-    section_query: { type: "string", minLength: 1, maxLength: 200 },
+    section_query: { type: "string", minLength: 1, maxLength: 200, description: "可选：按章节标题关键词匹配并直接读取该章节原文" },
   }, ["doc_id"]);
   return {
     name: OUTLINE_TOOL,
@@ -142,9 +142,9 @@ function annotationTool(
   const parameters = schema({
     doc_id: DOC_ID,
     node_id: NODE_ID,
-    kind: { type: "string", enum: [...ANNOTATION_KINDS] },
-    title: { type: "string", minLength: 1, maxLength: 160 },
-    body: { type: "string", minLength: 1, maxLength: 4000 },
+    kind: { type: "string", enum: [...ANNOTATION_KINDS], description: "批注类型：insight | pitfall | summary | correction | todo" },
+    title: { type: "string", minLength: 1, maxLength: 160, description: "简明批注标题" },
+    body: { type: "string", minLength: 1, maxLength: 4000, description: "批注正文内容（Markdown 文本）" },
   }, ["doc_id", "title", "body"]);
   return {
     name: ANNOTATION_TOOL,
@@ -185,15 +185,22 @@ function patchTool(
   ipc: SavaletdClient, deployment: DeploymentMode | undefined, resolveWorkspace: ResearchAgentServices["resolve_workspace"],
 ): PluginToolDefinition {
   const parameters = schema({
-    workspace_id: { type: "string", minLength: 1, maxLength: 128 },
-    scope: { type: "string", minLength: 1, maxLength: 128 },
-    rel_path: { type: "string", minLength: 1, maxLength: 512 },
-    target_text: { type: "string", minLength: 1, maxLength: 8192 },
-    replacement_text: { type: "string", maxLength: 8192 },
-    reason: { type: "string", maxLength: 512 },
-  }, ["workspace_id", "scope", "rel_path", "target_text", "replacement_text"]);
+    workspace_id: { type: "string", minLength: 1, maxLength: 128, description: "目标可写工作区 ID" },
+    scope: { type: "string", minLength: 1, maxLength: 128, description: "工作区作用域（若省略则按 workspace_id 自动解析）" },
+    rel_path: { type: "string", minLength: 1, maxLength: 512, description: "要修订的已有文件相对路径" },
+    target_text: { type: "string", minLength: 1, maxLength: 8192, description: "原文件中需要被替换的精确片段（必须在文件中唯一匹配；调用前请先读取原文）" },
+    replacement_text: { type: "string", maxLength: 8192, description: "替换后的新文本（可为空字符串以删除该片段）" },
+    reason: { type: "string", maxLength: 512, description: "可选：本次修订的简短说明" },
+  }, resolveWorkspace
+    ? ["workspace_id", "rel_path", "target_text", "replacement_text"]
+    : ["workspace_id", "scope", "rel_path", "target_text", "replacement_text"]);
+  const withResolvedScope = (args: Record<string, unknown>): NotePatchArgs => {
+    const explicit = typeof args.scope === "string" && args.scope.trim().length > 0 ? args.scope : undefined;
+    const resolved = explicit ?? resolveWorkspace?.(String(args.workspace_id ?? ""))?.scope ?? "";
+    return { ...(args as unknown as NotePatchArgs), scope: resolved };
+  };
   const prepare: PluginToolDefinition["execute"] = async (ctx, args) => {
-    const patch = await prepareNotePatch(ctx, ipc, args as unknown as NotePatchArgs, {
+    const patch = await prepareNotePatch(ctx, ipc, withResolvedScope(args), {
       deployment_mode: deployment, resolve_workspace: resolveWorkspace,
     });
     return toolResult(patch.status, patch.content);
@@ -201,13 +208,18 @@ function patchTool(
   return {
     name: RESEARCH_PATCH_TOOL,
     action: "note.write",
-    description: "精确修订本地授权可写工作区中的笔记、纯文本源码或数据文件。受控写入模式返回差异供主人确认，执行修订时保留原文件备份。",
+    description:
+      "精确修订本地授权可写工作区中已存在的笔记、纯文本源码或数据文件（按 target_text 唯一匹配替换）。调用前请先读取目标文件确保 target_text 准确无误；受控写入模式会返回 Diff 供主人确认并自动备份原文件。",
     parameters,
     validate: validateArgs(parameters),
-    resolveTarget: (args) => ({
-      scope: typeof args.scope === "string" ? args.scope : undefined,
-      rel_path: typeof args.rel_path === "string" ? args.rel_path : undefined,
-    }),
+    resolveTarget: (args) => {
+      const explicit = typeof args.scope === "string" && args.scope.trim().length > 0 ? args.scope : undefined;
+      const workspaceScope = resolveWorkspace?.(String(args.workspace_id ?? ""))?.scope;
+      return {
+        scope: explicit ?? workspaceScope,
+        rel_path: typeof args.rel_path === "string" ? args.rel_path : undefined,
+      };
+    },
     prepareApproval: prepare,
     execute: prepare,
   };

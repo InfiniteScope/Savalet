@@ -5,6 +5,7 @@ import {
   createWebToolsService,
   htmlToMarkdown,
   isBlockedAddress,
+  parseBingRss,
   WebToolsError,
   type WebToolsOptions,
 } from "./index.ts";
@@ -395,4 +396,119 @@ test("feed fallback remains owner-only and revalidates every result URL", async 
   assert.equal(calls, 1);
   assert.deepEqual(result.evidences.map(e => e.locator.url), ["https://example.org/post"]);
   assert.ok(result.warnings.includes("WEB_SEARCH_FEED_FALLBACK"));
+});
+
+test("searchWeb uses Bing RSS with pubDate, CDATA, deduplication and SSRF result validation", async () => {
+  const rss = `<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title><![CDATA[DeepSeek V4.1 发布说明]]></title>
+        <link>https://example.org/deepseek-v4</link>
+        <description><![CDATA[支持 1M 上下文与自主工具执行。]]></description>
+        <pubDate>Tue, 10 Dec 2026 08:00:00 GMT</pubDate>
+      </item>
+      <item>
+        <title>内网伪造项</title>
+        <link>http://127.0.0.1/secret</link>
+        <description>不应通过 SSRF</description>
+      </item>
+      <item>
+        <title>重复链接项</title>
+        <link>https://example.org/deepseek-v4/</link>
+        <description>重复结果应去重</description>
+      </item>
+    </channel></rss>`;
+  let hitUrl = "";
+  const service = createWebToolsService(CONFIG, {
+    dns_lookup: publicDns({ "cn.bing.com": ["204.79.197.200"] }),
+    fetch_impl: (async (input: RequestInfo | URL) => {
+      hitUrl = String(input);
+      return new Response(rss, {
+        status: 200,
+        headers: { "content-type": "application/rss+xml; charset=utf-8" },
+      });
+    }) as typeof fetch,
+  });
+
+  const out = await service.searchWeb!(guestCtx(), "DeepSeek 新模型 2026");
+  assert.match(hitUrl, /^https:\/\/cn\.bing\.com\/search\?format=rss&q=/);
+  assert.equal(out.provider, "bing");
+  assert.equal(out.evidences.length, 1);
+  assert.equal(out.evidences[0]?.locator.url, "https://example.org/deepseek-v4");
+  assert.match(out.evidences[0]?.text ?? "", /2026-12-10/);
+  assert.ok(out.warnings.some((w) => w.startsWith("WEB_SEARCH_RESULT_BLOCKED")));
+  assert.equal(parseBingRss(rss).length, 3);
+});
+
+test("searchWeb auto-selects configured Tavily/Bocha API provider and falls back on DDG 202 challenge", async () => {
+  const seenUrls: string[] = [];
+  const tavilyService = createWebToolsService(CONFIG, {
+    env: { TAVILY_API_KEY: "tvly-test-key" },
+    dns_lookup: publicDns({ "api.tavily.com": ["54.1.2.3"] }),
+    fetch_impl: (async (input: RequestInfo | URL) => {
+      seenUrls.push(String(input));
+      return Response.json({
+        results: [
+          {
+            title: "DeepSeek Release Notes",
+            url: "https://example.com/release",
+            content: "Official model benchmark and API pricing details.",
+            published_date: "2026-12-01",
+          },
+        ],
+      });
+    }) as typeof fetch,
+  });
+  const tavilyOut = await tavilyService.searchWeb!(guestCtx(), "DeepSeek release 2026", {
+    freshness: "month",
+  });
+  assert.equal(seenUrls[0], "https://api.tavily.com/search");
+  assert.equal(tavilyOut.provider, "tavily");
+  assert.equal(tavilyOut.evidences.length, 1);
+  assert.match(tavilyOut.evidences[0]?.text ?? "", /2026-12-01/);
+
+  // DuckDuckGo HTTP 202 anti-bot page must fail closed to empty and fall back cleanly.
+  const ddg202Service = createWebToolsService(
+    { ...CONFIG, search_provider: "duckduckgo" },
+    {
+      dns_lookup: publicDns(),
+      fetch_impl: (async () =>
+        new Response("<html><body>anomaly.js bots use DuckDuckGo</body></html>", {
+          status: 202,
+          headers: { "content-type": "text/html" },
+        })) as typeof fetch,
+    },
+  );
+  const ddgOut = await ddg202Service.searchWeb!(guestCtx(), "DeepSeek");
+  assert.equal(ddgOut.evidences.length, 0);
+  assert.ok(ddgOut.warnings.includes("WEB_SEARCH_EMPTY_RESULTS"));
+});
+
+test("fetchUrl prioritizes article/main content, strips nav/footer chrome, extracts metadata and paginates", async () => {
+  const articleBody = "DeepSeek 新模型引入了更高效的多头潜在注意力机制与长上下文推理能力。".repeat(24);
+  const html = `<!doctype html>
+    <html>
+      <head>
+        <title>模型发布公告</title>
+        <meta property="article:published_time" content="2026-12-12T09:00:00Z" />
+      </head>
+      <body>
+        <nav><a href="/home">首页</a> <a href="/pricing">价格</a> 导航噪声链接</nav>
+        <main><article><h1>发布详情</h1><p>${articleBody}</p></article></main>
+        <footer>版权所有 © 2026 页脚噪声</footer>
+      </body>
+    </html>`;
+  const service = createWebToolsService(CONFIG, {
+    dns_lookup: publicDns(),
+    fetch_impl: (async () => htmlResponse(html)) as typeof fetch,
+  });
+  const first = await service.fetchUrl("https://example.com/post", { max_chars: 500, offset: 0 });
+  assert.equal(first.published_at, "2026-12-12");
+  assert.match(first.markdown, /# 发布详情/);
+  assert.doesNotMatch(first.markdown, /导航噪声链接|页脚噪声/);
+  assert.equal(first.truncated, true);
+  assert.ok((first.total_chars ?? 0) > 500);
+  const second = await service.fetchUrl("https://example.com/post", { max_chars: 500, offset: 500 });
+  assert.equal(second.truncated, false);
+  assert.ok(second.markdown.length > 100);
 });

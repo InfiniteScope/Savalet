@@ -136,6 +136,11 @@ const RULES: readonly RouteRule[] = [
   },
   {
     route: "WEB_SEARCH",
+    reason: "命中显式外网链接抓取/阅读规则",
+    pattern: /https?:\/\/(?!(?:localhost|127\.0\.0\.1|\[::1\]|infinitescope\.site)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/i,
+  },
+  {
+    route: "WEB_SEARCH",
     reason: "命中英文联网搜索规则",
     pattern: /\b(search|look up)\b[^.\n]{0,12}\b(web|internet|online)\b/i,
   },
@@ -353,7 +358,7 @@ const ROUTE_BUDGETS: Record<RouteKind, ExecutionBudget> = {
   },
   WEB_SEARCH: {
     model_tier: "fast",
-    max_steps: 2,
+    max_steps: 3,
     max_input_tokens: 128000,
     max_output_tokens: 4096,
     timeout_ms: 45000,

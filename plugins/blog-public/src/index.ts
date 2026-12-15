@@ -296,13 +296,13 @@ export function createBlogPublicPlugin(options: BlogPublicPluginOptions = {}): S
     {
       name: "blog.search",
       action: "knowledge.search",
-      description: "在公开博客文章中做只读检索，返回带公开 URL 与行号定位的原文片段。",
+      description: "在公开博客文章中做只读检索，返回带公开 URL 与行号定位的原文片段。query 应使用精炼关键词而非整句口语。",
       parameters: {
         type: "object",
         properties: {
-          query: { type: "string", minLength: 1, maxLength: 500 },
-          top_k: { type: "integer", minimum: 1, maximum: 10 },
-          workspace_id: { type: "string", maxLength: 128 },
+          query: { type: "string", minLength: 1, maxLength: 500, description: "精炼搜索关键词（文章主题、算法名或术语）" },
+          top_k: { type: "integer", minimum: 1, maximum: 10, description: "返回条数（1–10，默认 5）" },
+          workspace_id: { type: "string", maxLength: 128, description: "可选：限定公开博客工作区 ID" },
         },
         required: ["query"],
         additionalProperties: false,
@@ -355,13 +355,13 @@ export function createBlogPublicPlugin(options: BlogPublicPluginOptions = {}): S
     {
       name: "blog.read",
       action: "knowledge.slice",
-      description: "按 doc_id 与行号范围读取公开博客原文片段，并返回公开 URL。",
+      description: "按 doc_id 与行号范围读取公开博客原文片段（单次最多 240 行），并返回公开 URL。",
       parameters: {
         type: "object",
         properties: {
-          doc_id: { type: "string", minLength: 1, maxLength: 128 },
-          start_line: { type: "integer", minimum: 1 },
-          end_line: { type: "integer", minimum: 1 },
+          doc_id: { type: "string", minLength: 1, maxLength: 128, description: "公开文章 doc_id（来自 blog.search）" },
+          start_line: { type: "integer", minimum: 1, description: "起始行号（从 1 开始）" },
+          end_line: { type: "integer", minimum: 1, description: "结束行号（默认向后读 80 行）" },
         },
         required: ["doc_id"],
         additionalProperties: false,
@@ -434,13 +434,13 @@ export function createBlogPublicPlugin(options: BlogPublicPluginOptions = {}): S
     {
       name: "blog.recent",
       action: "catalog.read",
-      description: "查询公开博客近期文章变化（只读，排除 README 与已删除文章，按来源时间排序）。",
+      description: "查询公开博客近期文章变化（只读，排除 README 与已删除文章，按来源时间降序排序）。",
       parameters: {
         type: "object",
         properties: {
-          limit: { type: "integer", minimum: 1, maximum: 30 },
-          since: { type: "string", maxLength: 64 },
-          workspace_id: { type: "string", maxLength: 128 },
+          limit: { type: "integer", minimum: 1, maximum: 30, description: "返回条数（1–30，默认 10）" },
+          since: { type: "string", maxLength: 64, description: "可选：起始 ISO 8601 时间" },
+          workspace_id: { type: "string", maxLength: 128, description: "可选：限定公开博客工作区 ID" },
         },
         additionalProperties: false,
       },

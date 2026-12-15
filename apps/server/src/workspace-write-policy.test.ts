@@ -7,10 +7,12 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
-  createMockSavaletdClient, type SecurityCheckPathParams, type ToolCall, type ToolResult, type WorkspaceRegisterParams,
+  createMockSavaletdClient, type RequestContext, type SecurityCheckPathParams, type ToolCall, type ToolResult, type WorkspaceRegisterParams,
 } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
+import { ToolRuntime } from "@savalet/tool-runtime";
 import { createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletServerOptions } from "./index.ts";
+import { createWorkspaceTools } from "./workspace-tools.ts";
 
 const OWNER_TOKEN = "workspace-policy-test-owner-token";
 const WORKSPACES = "/api/admin/workspaces";
@@ -1569,4 +1571,58 @@ test("default notes rejects ancestor and descendant overlap with public or read-
 
   const overlapParent = await request("PUT", DEFAULT_NOTES, { path: cwd });
   assert.ok(overlapParent.status === 403 || overlapParent.status === 409);
+});
+
+test("workspace.search_files finds filenames and content safely while skipping ignored dirs and redacting secrets", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-ws-search-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "src"), { recursive: true });
+  mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
+  writeFileSync(join(dir, "src", "algo.ts"), "export function tarjanScc() {\n  const token = 'sk-1234567890abcdef123456';\n  return token;\n}\n");
+  writeFileSync(join(dir, "node_modules", "pkg", "ignored.ts"), "export function tarjanScc() {}");
+
+  const config = normalizeAppConfig({
+    workspaces: [
+      { id: "ws_code", name: "Code", path: dir, visibility: "ws:code", default_depth: "catalog-only", allow_owner_write: true },
+    ],
+  });
+  const ipc = createMockSavaletdClient();
+  const runtime = new ToolRuntime();
+  for (const tool of createWorkspaceTools(config, ipc, dir)) runtime.register(tool);
+  const ownerCtx: RequestContext = {
+    request_id: "req_search",
+    session_id: "ses_search",
+    message: "搜索 tarjanScc",
+    received_at: "2026-12-15T12:00:00Z",
+    viewer: { role: "owner", user_id: "owner", visible_scopes: ["ws:code"] },
+    location: { kind: "local", workspace_id: "ws_code" },
+  };
+
+  const contentHit = await runtime.invoke(ownerCtx, {
+    call_id: "c_s1",
+    tool_name: "workspace.search_files",
+    arguments: { workspace_id: "ws_code", query: "tarjanScc" },
+  });
+  assert.equal(contentHit.status, "success");
+  const matches = contentHit.content.matches as Array<{ rel_path: string; line: number; text: string }>;
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0]?.rel_path, "src/algo.ts");
+  assert.equal(matches[0]?.line, 1);
+
+  const secretHit = await runtime.invoke(ownerCtx, {
+    call_id: "c_s2",
+    tool_name: "workspace.search_files",
+    arguments: { workspace_id: "ws_code", query: "token =" },
+  });
+  assert.equal(secretHit.status, "success");
+  const secretText = JSON.stringify(secretHit.content.matches);
+  assert.doesNotMatch(secretText, /sk-1234567890abcdef/);
+
+  const globHit = await runtime.invoke(ownerCtx, {
+    call_id: "c_s3",
+    tool_name: "workspace.search_files",
+    arguments: { workspace_id: "ws_code", path_pattern: "*.ts" },
+  });
+  assert.equal(globHit.status, "success");
+  assert.deepEqual(globHit.content.files, ["src/algo.ts"]);
 });

@@ -91,6 +91,27 @@ export interface CorpusProfileService {
 
 /** 与 `@savalet/web-tools` 的 `WebToolsService` 结构化兼容的最小接口。 */
 export interface WebToolsService {
+  fetchUrl?(
+    url: string,
+    options?: { max_chars?: number; offset?: number },
+  ): Promise<{
+    url: string;
+    title: string;
+    markdown: string;
+    truncated: boolean;
+    total_chars?: number;
+    published_at?: string;
+    evidence: Evidence;
+  }>;
+  searchWeb?(
+    ctx: RequestContext,
+    query: string,
+    options?: {
+      max_results?: number;
+      freshness?: "day" | "week" | "month" | "year";
+      language?: "auto" | "zh" | "en";
+    },
+  ): Promise<{ evidences: Evidence[]; warnings: string[]; provider?: string; query: string }>;
   searchRelated(
     ctx: RequestContext,
     localTopics: readonly string[],

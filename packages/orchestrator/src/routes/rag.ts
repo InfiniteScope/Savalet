@@ -298,18 +298,23 @@ async function generateConversationalAnswer(
   };
 }
 
-/** 去掉提问框架词，尽量给检索器一个短而具体的查询。 */
+/** 去掉口语提问框架词与语气助词，尽量给检索器一个短而高信噪比的查询。 */
 export function buildSearchQuery(message: string): string {
   const original = typeof message === "string" ? message.trim() : "";
   let cleaned = original
-    .replace(/^(请问|请|麻烦|帮我|我想|想|能不能|可以)+/g, " ")
+    .replace(/^(?:请问|请|麻烦你?|帮我|给我|替我|我想|想|能不能|可以帮我|可以|你能|你帮我|你给我)+/g, " ")
+    .replace(/(?:给我|帮我|替我|麻烦你|请问|告诉我|介绍一下|介绍下|讲解一下|讲讲|说说|聊聊|看看|查一下|查一查|查查|搜一下|搜一搜|搜搜|上网|联网|网上|全网|互联网)/g, " ")
     .replace(/(这篇文章|该文章|这个文件|该文件|这个函数|这个模块|这段代码|这个类|这篇|这个)/g, " ")
     .replace(/(总结|概括|摘要|提炼|解释|介绍|说明|分析|查找|搜索|检索|定位|一下)/g, " ")
     .replace(
-      /(讲了什么|说了什么|写的是什么|主要内容|核心内容|是什么意思|是什么|有什么|有哪些|怎么样|怎么|如何|为什么|吗|呢|吧)/g,
+      /(讲了什么|说了什么|写的是什么|主要内容|核心内容|是什么意思|是什么|有什么|有哪些|怎么样|怎么|如何|为什么|吗|呢|吧|啊|呀)/g,
       " ",
     )
     .replace(/[？?！!。；;，,、：:]/g, " ")
+    .replace(/(?:^|\s)下(?=\s|$)/g, " ")
+    .replace(/([A-Za-z0-9])([\u4e00-\u9fa5])/g, "$1 $2")
+    .replace(/([\u4e00-\u9fa5])([A-Za-z0-9])/g, "$1 $2")
+    .replace(/了(?=\s|$)/g, "")
     .replace(/\s+/g, " ")
     .trim();
   if (cleaned.length === 0) cleaned = original;

@@ -1,3 +1,4 @@
+import { webAvailable } from "../web-intent.ts";
 import {
   USER_PROFILE_CATEGORIES,
   type Evidence,
@@ -58,6 +59,7 @@ function collectToolEvidence(
   result: ToolResult,
   visibleScopes: readonly string[],
   collected: Map<string, Evidence>,
+  allowWebEvidence = false,
 ): void {
   if (!isRecord(result?.content)) return;
   const candidates: unknown[] = [];
@@ -65,14 +67,34 @@ function collectToolEvidence(
   if (Array.isArray(result.content.hits)) candidates.push(...result.content.hits);
   if (result.content.evidence !== undefined) candidates.push(result.content.evidence);
   for (const candidate of candidates) {
-    if (
-      isEvidenceLike(candidate) &&
-      candidate.source_type !== "web" &&
-      visibleScopes.includes(candidate.visibility)
-    ) {
+    if (!isEvidenceLike(candidate)) continue;
+    if (candidate.source_type === "web") {
+      if (allowWebEvidence && candidate.visibility === "external-untrusted") {
+        collected.set(candidate.evidence_id, candidate);
+      }
+      continue;
+    }
+    if (visibleScopes.includes(candidate.visibility)) {
       collected.set(candidate.evidence_id, candidate);
     }
   }
+}
+
+function compactObservationContent(toolName: string, rawContent: Record<string, unknown>): Record<string, unknown> {
+  const content = { ...rawContent };
+  // 去除与主字段重复的冗余副本，避免观测窗口被同一份文本占用双倍长度而提前截断。
+  if (Array.isArray(content.hits) && Array.isArray(content.evidences)) {
+    delete content.evidences;
+  } else if (typeof content.text === "string" && Array.isArray(content.evidences)) {
+    delete content.evidences;
+  }
+  if (toolName === "knowledge.outline" && Array.isArray(content.nodes) && typeof content.markdown === "string") {
+    delete content.markdown;
+  }
+  if (toolName === "research.outline_read" && content.matched_node && content.evidence && content.outline) {
+    delete content.outline;
+  }
+  return content;
 }
 
 function formatToolObservation(call: { tool_name: string }, result: ToolResult): string {
@@ -80,13 +102,20 @@ function formatToolObservation(call: { tool_name: string }, result: ToolResult):
   const osDenied = (call.tool_name === "local_notes.write" || call.tool_name === "research.patch_note") &&
     result.status === "failed" && detail && typeof detail === "object" &&
     "code" in detail && (detail.code === "EPERM" || detail.code === "EACCES");
+  const targetExistsHint =
+    call.tool_name === "local_notes.write" &&
+    result.status === "failed" &&
+    result.content.reason_code === "TARGET_EXISTS"
+      ? "目标文件已存在（mode=create 不会覆盖已有文件）。若要精确修改已有内容，请先读取原文再调用 research.patch_note；若要在末尾追加，请传 mode='append'。"
+      : undefined;
   const payload = {
     tool_name: call.tool_name,
     status: result.status,
     ...(osDenied ? { diagnosis: "message" in detail && detail.message === "WINDOWS_LOW_INTEGRITY"
       ? "Savalet 在 Windows 低完整性环境中运行。请用户退出后从普通桌面启动新版，不要要求管理员权限或反复授权。"
       : "操作系统拒绝文件操作。告知用户失败阶段和错误码，请检查目录写权限或安全软件。不要要求重复授权插件，不要自动换路径或重试。" } : {}),
-    content: result.content,
+    ...(targetExistsHint ? { hint: targetExistsHint } : {}),
+    content: compactObservationContent(call.tool_name, result.content),
     evidence_ids: result.evidence_ids,
     truncated: result.truncated,
     ...(result.next_cursor ? { next_cursor: result.next_cursor } : {}),
@@ -102,7 +131,10 @@ function formatToolObservation(call: { tool_name: string }, result: ToolResult):
 
 function describeToolCall(call: { tool_name: string; arguments: Record<string, unknown> }): string {
   const args = call.arguments ?? {};
-  const priorityKeys = ["query", "doc_id", "rel_path", "path", "workspace_id", "key", "scope"];
+  const priorityKeys = [
+    "query", "url", "path_pattern", "rel_path", "rel_dir", "doc_id", "section_query",
+    "runner", "path", "workspace_id", "key", "scope",
+  ];
   for (const key of priorityKeys) {
     const value = args[key];
     if (typeof value === "string" && value.length > 0) {
@@ -166,8 +198,26 @@ function buildAgentToolRuntime(
   const canRemember =
     ctx.viewer.role === "owner" && isExplicitRememberMessage(ctx.message) &&
     typeof deps.userProfile?.upsertEntry === "function";
+  const allowWebTools = ctx.strict_grounding !== true && webAvailable(ctx, deps);
+  const isBlockedWebTool = (name: string) => !allowWebTools && (name === "web.search" || name === "web.fetch");
+  const baseToolsFiltered = () => base.listTools().filter((tool) => !isBlockedWebTool(tool.name));
+  const invokeBase = (callCtx: RequestContext, call: ToolCall): Promise<ToolResult> => {
+    if (isBlockedWebTool(call.tool_name)) {
+      return Promise.resolve({
+        call_id: call.call_id || "",
+        status: "denied",
+        content: { reason_code: "ACTION_FORBIDDEN", detail: "当前请求未启用联网工具或处于严格仅限知识库模式。" },
+        evidence_ids: [],
+        truncated: false,
+      });
+    }
+    return base.invoke(callCtx, call);
+  };
   if (!canRemember || base.has(USER_PROFILE_REMEMBER_TOOL)) {
-    return base;
+    return {
+      listTools: baseToolsFiltered,
+      invoke: invokeBase,
+    };
   }
 
   const localOverlay = new ToolRuntime({ audit: deps.audit });
@@ -258,11 +308,11 @@ function buildAgentToolRuntime(
   });
 
   return {
-    listTools: () => [...base.listTools(), ...localOverlay.listTools()],
+    listTools: () => [...baseToolsFiltered(), ...localOverlay.listTools()],
     invoke: (callCtx, call) =>
       call.tool_name === USER_PROFILE_REMEMBER_TOOL
         ? localOverlay.invoke(callCtx, call)
-        : base.invoke(callCtx, call),
+        : invokeBase(callCtx, call),
   };
 }
 
@@ -410,6 +460,7 @@ export async function handleAgentLoop(
           ? [`本次由 Chat 模式临时升档至 Work 模式（原因：${extra.escalationReason}），请直接调用合适工具完成任务并给出最终答复。`]
           : []),
         ...(initialEvidenceBlock ? [initialEvidenceBlock] : []),
+        `请求时间：${ctx.received_at}`,
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
         observations.length > 0
@@ -512,7 +563,7 @@ export async function handleAgentLoop(
         stopAfterTools = true;
         break;
       }
-      collectToolEvidence(result, scopes, collected);
+      collectToolEvidence(result, scopes, collected, ctx.strict_grounding !== true && webAvailable(ctx, deps));
       observations.push(formatToolObservation(call, result));
       while (observations.length > MAX_AGENT_OBSERVATIONS) {
         observations.shift();
@@ -584,11 +635,8 @@ export async function handleAgentLoop(
     warnings.push("BUDGET_EXHAUSTED");
   }
 
-  // Seeded Chat hits must not crowd out citations from subsequent Work tool results.
-  const collectedEvidences = [...collected.values()];
-  const evidences = extra?.escalationReason
-    ? collectedEvidences
-    : collectedEvidences.slice(0, MAX_PROMPT_EVIDENCE);
+  // Keep all verified evidences collected during this turn for final citation review so later slices/fetches are never dropped.
+  const evidences = [...collected.values()];
   let text: string;
   let claimedEvidenceIds: string[] = [];
   let showDenialNotice = deniedCounts.size > 0;
@@ -664,6 +712,14 @@ export async function handleAgentLoop(
     collected_evidence: evidences,
     visible_scopes: scopes,
   });
+  if (
+    review.evidence_ids.some((id) => {
+      const ev = evidences.find((item) => item.evidence_id === id);
+      return ev?.source_type === "web";
+    })
+  ) {
+    warnings.push("EXTERNAL_EVIDENCE_UNTRUSTED");
+  }
 
   return {
     text: review.text,

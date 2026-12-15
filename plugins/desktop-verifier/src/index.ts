@@ -80,13 +80,23 @@ const ENV_KEYS = [
 ] as const;
 const NODE_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".ts", ".mts"]);
 const PROPERTIES = {
-  workspace_id: { type: "string" },
-  scope: { type: "string" },
-  runner: { type: "string", enum: [...VERIFIER_RUNNERS] },
-  rel_path: { type: "string" },
-  test_filter: { type: "string" },
-  timeout_sec: { type: "number" },
-  reason: { type: "string" },
+  workspace_id: { type: "string", description: "目标本地工作区 ID" },
+  scope: { type: "string", description: "可选：工作区作用域（省略时按 workspace_id 自动解析）" },
+  runner: {
+    type: "string",
+    enum: [...VERIFIER_RUNNERS],
+    description: "白名单执行器：python(.py) / node(.js,.ts,.mjs,.cjs,.mts) / node_test / cargo_test",
+  },
+  rel_path: {
+    type: "string",
+    description: "要运行的相对脚本路径；python/node/node_test 必填，cargo_test 禁止填写",
+  },
+  test_filter: {
+    type: "string",
+    description: "仅 cargo_test 可选：测试名称过滤词（禁止以 - 开头）；其他 runner 禁止填写",
+  },
+  timeout_sec: { type: "number", description: "可选超时秒数（1–30，默认 15）" },
+  reason: { type: "string", description: "可选：向主人说明本次运行验证的目的" },
 } as const;
 const fallbackAudit = new AuditTrail();
 
@@ -482,16 +492,21 @@ export function createDesktopVerifierPlugin(deps: VerifierDeps): SavaletPlugin {
       const tool: PluginToolDefinition = {
         name: VERIFIER_RUN_TOOL,
         action: "verifier.run",
-        description: "在本地桌面工作区提出白名单脚本验证请求，每次必须由主人确认后才能运行。",
+        description:
+          "在本地桌面工作区发起受控白名单脚本/测试验证（python/node/node_test 必须传 rel_path 且不能传 test_filter；cargo_test 不能传 rel_path，可选传 test_filter）。每次必须由主人手动确认后才执行。",
         parameters: {
           type: "object", properties: PROPERTIES,
-          required: ["workspace_id", "scope", "runner"], additionalProperties: false,
+          required: ["workspace_id", "runner"], additionalProperties: false,
         },
         resolveTarget: () => ({ owner_only: true }),
         async prepareApproval(ctx, input) {
           if (!ipc) return result("denied", { reason_code: "POLICY_ERROR" });
           try {
-            const { args, cwd, file } = await validateRun(ctx, ipc, input, deps);
+            const effectiveInput =
+              (input.scope === undefined || input.scope === "") && typeof input.workspace_id === "string"
+                ? { ...input, scope: deps.resolve_workspace(input.workspace_id)?.scope ?? "" }
+                : input;
+            const { args, cwd, file } = await validateRun(ctx, ipc, effectiveInput, deps);
             const { preview, sha256 } = readScriptSnapshot(cwd, file, true);
             return result("pending_approval", {
               approval_required: true,

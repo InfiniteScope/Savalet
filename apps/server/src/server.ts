@@ -140,6 +140,7 @@ import {
   createLlmGateway,
   createModelOverrideGateway,
   createOrchestratorDeps,
+  registerWebToolsOnRuntime,
   isPublicWorkspace,
   isWorkspaceOwnerWritable,
   resolveVerifierWorkspace,
@@ -1782,6 +1783,7 @@ export async function createSavaletServer(
     ...(await createDefaultAppServices(config, options.ipc, serviceLlm, cwd, env)),
     ...(options.services ?? {}),
   };
+  registerWebToolsOnRuntime(runtime.tools, services.web_tools);
   const defaultAtlasDir = join(resolvedDataDir, "knowledge-atlas");
   const atlasDir =
     options.atlas_dir ??

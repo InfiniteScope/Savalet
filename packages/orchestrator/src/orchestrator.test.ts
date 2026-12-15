@@ -2812,3 +2812,157 @@ test("withdrawn searches cannot leak the earlier topic, or trigger a write based
     assert.equal(!!answer.trace?.some(s => s.tool_name === "ipc.searchIndex"), message.includes("台账"));
   }
 });
+
+test("buildSearchQuery strips colloquial filler and separates Latin/CJK boundaries cleanly", () => {
+  assert.equal(buildSearchQuery("DeepSeek发新模型了，给我介绍下"), "DeepSeek 发新模型");
+  assert.equal(buildSearchQuery("帮我介绍一下React19新特性吧"), "React19 新特性");
+});
+
+test("WEB_SEARCH agentic loop lets LLM reformulate search query, fetch authoritative page, and cite web evidence", async () => {
+  const searchedQueries: string[] = [];
+  const fetchedUrls: string[] = [];
+  const webTools = {
+    async searchRelated() {
+      return { evidences: [], warnings: [] };
+    },
+    async searchWeb(_ctx: RequestContext, query: string) {
+      searchedQueries.push(query);
+      return {
+        query,
+        provider: "bing",
+        warnings: ["EXTERNAL_EVIDENCE_UNTRUSTED"],
+        evidences: [
+          {
+            evidence_id: "ev_web_ds_0",
+            doc_id: "d_web_ds",
+            source_type: "web" as const,
+            source_id: "web-search:bing:example.com",
+            title: "DeepSeek V4.1 发布说明",
+            locator: { workspace_id: null, path: null, url: "https://example.com/deepseek-v4" },
+            text: "DeepSeek V4.1 发布说明\n\n[发布日期: 2026-12-10] 支持长上下文与工具调用。",
+            content_version: "sha256:ds1",
+            visibility: "external-untrusted",
+            score: null,
+          },
+        ],
+      };
+    },
+    async fetchUrl(url: string) {
+      fetchedUrls.push(url);
+      const evidence: Evidence = {
+        evidence_id: "ev_web_ds_full",
+        doc_id: "d_web_ds_full",
+        source_type: "web",
+        source_id: "web:example.com",
+        title: "DeepSeek V4.1 发布说明",
+        locator: { workspace_id: null, path: null, url },
+        text: "# DeepSeek V4.1\n主打自主工具调用、1M 上下文与低成本推理。",
+        content_version: "sha256:dsfull",
+        visibility: "external-untrusted",
+        score: null,
+      };
+      return {
+        url,
+        title: evidence.title,
+        markdown: evidence.text,
+        truncated: false,
+        published_at: "2026-12-10",
+        evidence,
+      };
+    },
+  };
+  const llm = new MockLlmGateway({
+    replies: [
+      // 1) fast route classifier -> WEB_SEARCH
+      { text: "WEB_SEARCH" },
+      // 2) model reformulates colloquial prompt into crisp search query
+      {
+        text: "",
+        tool_calls: [
+          {
+            call_id: "call_ws_1",
+            tool_name: "web.search",
+            arguments: { query: "DeepSeek 新模型 发布 2026", freshness: "month" },
+          },
+        ],
+      },
+      // 3) model fetches the official page for details
+      {
+        text: "",
+        tool_calls: [
+          {
+            call_id: "call_wf_1",
+            tool_name: "web.fetch",
+            arguments: { url: "https://example.com/deepseek-v4", max_chars: 4000 },
+          },
+        ],
+      },
+      // 4) model synthesizes cited natural response
+      {
+        text: "DeepSeek 最近发布了 **DeepSeek V4.1**，主打自主工具调用与 1M 上下文 [ev_web_ds_full]。",
+      },
+    ],
+  });
+
+  const answer = await handleRequest(ownerCtx("DeepSeek发新模型了，给我介绍下"), {
+    ipc: makeDataset(),
+    llm,
+    webTools,
+  });
+  assert.equal(answer.route, "WEB_SEARCH");
+  assert.deepEqual(searchedQueries, ["DeepSeek 新模型 发布 2026"]);
+  assert.deepEqual(fetchedUrls, ["https://example.com/deepseek-v4"]);
+  assert.deepEqual(answer.evidence_ids, ["ev_web_ds_full"]);
+  assert.ok(answer.warnings.includes("EXTERNAL_EVIDENCE_UNTRUSTED"));
+  assert.match(answer.text, /DeepSeek V4\.1/);
+});
+
+test("AGENT_LOOP exposes web tools only when web is enabled and strict_grounding is off", async () => {
+  const { createWebToolAdapters } = await import("@savalet/tool-runtime");
+  const ipc = makeDataset();
+  const webTools = {
+    async searchRelated() {
+      return { evidences: [WEB_EVIDENCE], warnings: ["EXTERNAL_EVIDENCE_UNTRUSTED"] };
+    },
+    async searchWeb(_ctx: RequestContext, query: string) {
+      return { query, provider: "bing", evidences: [WEB_EVIDENCE], warnings: ["EXTERNAL_EVIDENCE_UNTRUSTED"] };
+    },
+    async fetchUrl(url: string) {
+      return { url, title: "T", markdown: "body", truncated: false, evidence: WEB_EVIDENCE };
+    },
+  };
+  const runtime = new ToolRuntime();
+  for (const t of createWebToolAdapters(webTools)) runtime.register(t);
+
+  const workLlm = new MockLlmGateway({
+    replies: [
+      {
+        text: "",
+        tool_calls: [{ call_id: "c_w1", tool_name: "web.search", arguments: { query: "Tarjan blog" } }],
+      },
+      { text: "参考站外博客 [ev_web]。" },
+    ],
+  });
+  const ok = await handleRequest(
+    { ...ownerCtx("帮我调研 Tarjan 算法的工程优化思路"), interaction_mode: "work" },
+    { ipc, llm: workLlm, tools: runtime, webTools },
+  );
+  assert.equal(ok.route, "AGENT_LOOP");
+  assert.deepEqual(ok.evidence_ids, ["ev_web"]);
+  assert.ok(ok.warnings.includes("EXTERNAL_EVIDENCE_UNTRUSTED"));
+
+  const strictLlm = new MockLlmGateway({
+    replies: [
+      {
+        text: "",
+        tool_calls: [{ call_id: "c_w2", tool_name: "web.search", arguments: { query: "Tarjan blog" } }],
+      },
+      { text: "严格模式下无法联网。" },
+    ],
+  });
+  const blocked = await handleRequest(
+    { ...ownerCtx("帮我调研 Tarjan 算法的工程优化思路"), interaction_mode: "work", strict_grounding: true },
+    { ipc, llm: strictLlm, tools: runtime, webTools },
+  );
+  assert.ok(blocked.warnings.includes("TOOL_DENIED:web.search"));
+});

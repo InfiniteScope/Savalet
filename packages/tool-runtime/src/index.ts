@@ -599,13 +599,16 @@ export function createCoreToolAdapters(
     {
       name: "catalog.query",
       action: "catalog.read",
-      description: "列出当前请求可见范围内的文件清单（只读）。",
+      description:
+        "列出当前请求可见范围内的已索引文件清单（只读）。支持按 path_prefix 或 name_contains 筛选，快速定位目标 doc_id 后再调用 knowledge.outline / knowledge.slice。",
       parameters: {
         type: "object",
         properties: {
-          workspace_id: { type: "string", maxLength: 128 },
-          limit: { type: "integer", minimum: 1, maximum: 100 },
-          offset: { type: "integer", minimum: 0, maximum: 1_000_000 },
+          workspace_id: { type: "string", maxLength: 128, description: "可选：限定只查看某个工作区 ID" },
+          path_prefix: { type: "string", maxLength: 200, description: "可选：按相对路径前缀过滤（如 docs/ 或 src/）" },
+          name_contains: { type: "string", maxLength: 120, description: "可选：按文件名或路径子串过滤（不区分大小写）" },
+          limit: { type: "integer", minimum: 1, maximum: 100, description: "返回条数，默认 20，最大 100" },
+          offset: { type: "integer", minimum: 0, maximum: 1_000_000, description: "分页偏移量，默认 0" },
         },
         additionalProperties: false,
       },
@@ -614,6 +617,8 @@ export function createCoreToolAdapters(
           max_length: 128,
           pattern: workspacePattern,
         }),
+        ...validateStringArgument(args, "path_prefix", { max_length: 200 }),
+        ...validateStringArgument(args, "name_contains", { max_length: 120 }),
         ...validateIntegerArgument(args, "limit", { min: 1, max: 100 }),
         ...validateIntegerArgument(args, "offset", { min: 0, max: 1_000_000 }),
       ],
@@ -623,14 +628,40 @@ export function createCoreToolAdapters(
         const limit = integerOrDefault(args.limit, defaultCatalogPageSize);
         const offset = integerOrDefault(args.offset, 0);
         const workspaceId = stringOrDefault(args.workspace_id, ctx.location?.workspace_id ?? "");
+        const pathPrefix =
+          typeof args.path_prefix === "string"
+            ? args.path_prefix.trim().replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase()
+            : "";
+        const nameContains =
+          typeof args.name_contains === "string" ? args.name_contains.trim().toLowerCase() : "";
+        const hasFilter = pathPrefix.length > 0 || nameContains.length > 0;
         const result = await ipc.listCatalog({
           visible_scopes: scopes,
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
-          limit,
-          offset,
+          limit: hasFilter ? Math.min(500, Math.max(limit * 10, 200)) : limit,
+          offset: hasFilter ? 0 : offset,
         });
         const rawFiles = Array.isArray(result.files) ? result.files : [];
-        const files = rawFiles.filter((file) => scopes.includes(file.visibility));
+        let files = rawFiles.filter((file) => scopes.includes(file.visibility));
+        if (hasFilter) {
+          files = files.filter((file) => {
+            const rel = (file.rel_path ?? "").replace(/\\/g, "/").toLowerCase();
+            if (pathPrefix && !rel.startsWith(pathPrefix)) return false;
+            if (nameContains && !rel.includes(nameContains)) return false;
+            return true;
+          });
+          const filteredTotal = files.length;
+          const paged = files.slice(offset, offset + limit);
+          const nextCursor = offset + limit < filteredTotal ? `offset:${offset + limit}` : undefined;
+          return {
+            call_id: "",
+            status: "success",
+            content: { files: paged.map(compactFile), total: filteredTotal },
+            evidence_ids: [],
+            truncated: filteredTotal > offset + paged.length,
+            ...(nextCursor ? { next_cursor: nextCursor } : {}),
+          };
+        }
         const total =
           files.length === rawFiles.length && typeof result.total === "number"
             ? result.total
@@ -651,13 +682,13 @@ export function createCoreToolAdapters(
     {
       name: "changes.recent",
       action: "catalog.read",
-      description: "查询当前请求可见范围内的近期变更（只读，按 source_time 优先）。",
+      description: "查询当前请求可见范围内的近期文件变更记录（只读，按 source_time 优先排序）。",
       parameters: {
         type: "object",
         properties: {
-          workspace_id: { type: "string", maxLength: 128 },
-          since: { type: "string", maxLength: 64 },
-          limit: { type: "integer", minimum: 1, maximum: 100 },
+          workspace_id: { type: "string", maxLength: 128, description: "可选：限定某个工作区 ID" },
+          since: { type: "string", maxLength: 64, description: "可选：起始 ISO 8601 时间（如 2026-12-01T00:00:00Z）" },
+          limit: { type: "integer", minimum: 1, maximum: 100, description: "返回条数，默认 20，最大 100" },
         },
         additionalProperties: false,
       },
@@ -720,14 +751,15 @@ export function createCoreToolAdapters(
     {
       name: "knowledge.search",
       action: "knowledge.search",
-      description: "在当前请求可见范围内做混合检索，返回带行号定位的证据片段。",
+      description:
+        "在当前请求可见的知识库索引中做混合检索，返回带 doc_id 与行号定位的证据片段。query 应传入精炼关键词、实体名、术语或报错片段（不要直接传入整句口语提问）。找到目标文档后可用 knowledge.outline / knowledge.slice 精读上下文。",
       parameters: {
         type: "object",
         properties: {
-          query: { type: "string", minLength: 1, maxLength: 500 },
-          workspace_id: { type: "string", maxLength: 128 },
-          mode: { type: "string", enum: ["hybrid", "lexical", "vector"] },
-          top_k: { type: "integer", minimum: 1, maximum: 20 },
+          query: { type: "string", minLength: 1, maxLength: 500, description: "精炼检索关键词（如函数名、专有名词、核心概念）" },
+          workspace_id: { type: "string", maxLength: 128, description: "可选：限定检索单个工作区 ID" },
+          mode: { type: "string", enum: ["hybrid", "lexical", "vector"], description: "检索模式：默认 hybrid；精确查函数/报错用 lexical；查语义概念用 vector" },
+          top_k: { type: "integer", minimum: 1, maximum: 20, description: "返回条数，默认 5，最大 20" },
         },
         required: ["query"],
         additionalProperties: false,
@@ -798,13 +830,13 @@ export function createCoreToolAdapters(
     {
       name: "knowledge.slice",
       action: "knowledge.slice",
-      description: "按 doc_id 与行号范围读取原文片段（只读，保留续读游标）。",
+      description: "按 doc_id 与行号范围精准读取已索引文档的原文片段（只读，超长时返回 next_cursor 便于续读）。",
       parameters: {
         type: "object",
         properties: {
-          doc_id: { type: "string", minLength: 1, maxLength: 128 },
-          start_line: { type: "integer", minimum: 1 },
-          end_line: { type: "integer", minimum: 1 },
+          doc_id: { type: "string", minLength: 1, maxLength: 128, description: "目标文档 doc_id（来自 knowledge.search 或 catalog.query）" },
+          start_line: { type: "integer", minimum: 1, description: "起始行号（从 1 开始，默认 1）" },
+          end_line: { type: "integer", minimum: 1, description: "结束行号（默认向后读 80 行，单次最多 400 行）" },
         },
         required: ["doc_id"],
         additionalProperties: false,
@@ -934,6 +966,7 @@ export function createCoreToolAdapters(
           status: "success",
           content: {
             title: compacted.evidence.title,
+            line_range: `L${locatorStart}-L${compacted.evidence.locator?.end_line ?? endLine}`,
             text: compacted.evidence.text,
             locator: compacted.evidence.locator,
             evidences: [compacted.evidence],
@@ -953,8 +986,8 @@ export function createCoreToolAdapters(
       parameters: {
         type: "object",
         properties: {
-          doc_id: { type: "string", minLength: 1, maxLength: 128 },
-          max_depth: { type: "integer", minimum: 1, maximum: 6 },
+          doc_id: { type: "string", minLength: 1, maxLength: 128, description: "目标文档 doc_id（来自 knowledge.search 或 catalog.query）" },
+          max_depth: { type: "integer", minimum: 1, maximum: 6, description: "章节树最大展开深度（1–6，默认 4）" },
         },
         required: ["doc_id"],
         additionalProperties: false,
@@ -1045,4 +1078,204 @@ export function registerCoreToolAdapters(
     runtime.register(tool);
   }
   return runtime;
+}
+
+/** 与 `@savalet/web-tools` 结构兼容的最小联网服务接口（避免跨包循环依赖）。 */
+export interface WebToolsRuntimeAdapterTarget {
+  fetchUrl(
+    url: string,
+    options?: { max_chars?: number; offset?: number },
+  ): Promise<{
+    url: string;
+    title: string;
+    markdown: string;
+    truncated: boolean;
+    total_chars?: number;
+    published_at?: string;
+    evidence: Evidence;
+  }>;
+  searchWeb?(
+    ctx: RequestContext,
+    query: string,
+    options?: {
+      max_results?: number;
+      freshness?: "day" | "week" | "month" | "year";
+      language?: "auto" | "zh" | "en";
+    },
+  ): Promise<{ evidences: Evidence[]; warnings: string[]; provider?: string; query: string }>;
+  searchRelated(
+    ctx: RequestContext,
+    localTopics: readonly string[],
+  ): Promise<{ evidences: Evidence[]; warnings: string[] }>;
+}
+
+/**
+ * 创建面向 AGENT_LOOP（Work 模式）的受控联网工具：`web.search` 与 `web.fetch`。
+ * 两次调用均经 `policy-core` 的 `web.fetch` 权限核验，且输出严格标记 `external-untrusted`。
+ */
+export function createWebToolAdapters(
+  webTools: WebToolsRuntimeAdapterTarget,
+): RegisteredTool[] {
+  const freshnessValues = ["day", "week", "month", "year"] as const;
+  return [
+    {
+      name: "web.search",
+      action: "web.fetch",
+      description:
+        "搜索站外公开网页，返回标题、链接、发布日期和摘要。必须传入精炼关键词（去掉口语废话；关注近期/新发布动态时带上当前年份），严禁把本地路径、私人笔记原文或密钥放入 query。",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            minLength: 2,
+            maxLength: 160,
+            description: "精炼公开搜索关键词（如 'DeepSeek 新模型 2026' 或 'Rust 1.85 release notes'）",
+          },
+          freshness: {
+            type: "string",
+            enum: [...freshnessValues],
+            description: "可选时效过滤：day | week | month | year",
+          },
+          max_results: {
+            type: "integer",
+            minimum: 1,
+            maximum: 8,
+            description: "返回条数（1–8，默认 6）",
+          },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      validate: (args) => {
+        const issues = [
+          ...validateStringArgument(args, "query", { required: true, min_length: 2, max_length: 160 }),
+          ...validateEnumArgument(args, "freshness", freshnessValues),
+          ...validateIntegerArgument(args, "max_results", { min: 1, max: 8 }),
+        ];
+        if (issues.length === 0 && typeof args.query === "string" && hasControlCharacters(args.query)) {
+          issues.push({ field: "query", message: "query 不能包含控制字符" });
+        }
+        return issues;
+      },
+      resolveTarget: () => ({}),
+      async execute(ctx, args): Promise<ToolResult> {
+        const query = stringOrDefault(args.query, "").trim();
+        const maxResults = integerOrDefault(args.max_results, 6);
+        const freshness =
+          args.freshness === "day" ||
+          args.freshness === "week" ||
+          args.freshness === "month" ||
+          args.freshness === "year"
+            ? args.freshness
+            : undefined;
+        const out =
+          typeof webTools.searchWeb === "function"
+            ? await webTools.searchWeb(ctx, query, {
+                max_results: maxResults,
+                ...(freshness ? { freshness } : {}),
+              })
+            : {
+                ...(await webTools.searchRelated(ctx, query.split(/\s+/).filter((t) => t.length >= 2))),
+                query,
+              };
+        const items = (Array.isArray(out.evidences) ? out.evidences : []).filter(
+          (evidence) =>
+            isUsableEvidence(evidence) &&
+            evidence.source_type === "web" &&
+            evidence.visibility === "external-untrusted",
+        );
+        return {
+          call_id: "",
+          status: "success",
+          content: {
+            query: out.query ?? query,
+            ...(out.provider ? { provider: out.provider } : {}),
+            hits: items.map((item) => ({
+              evidence_id: item.evidence_id,
+              title: item.title,
+              url: item.locator?.url ?? "",
+              text: item.text,
+            })),
+            evidences: items,
+            warnings: out.warnings ?? [],
+          },
+          evidence_ids: [...new Set(items.map((item) => item.evidence_id))],
+          truncated: false,
+        };
+      },
+    },
+    {
+      name: "web.fetch",
+      action: "web.fetch",
+      description:
+        "抓取单个公开网页的正文 Markdown（内置防 SSRF 与主正文提取）。当需要核实文档细节、参数规格或完整公告时调用；超长页面可用 offset 续读。",
+      parameters: {
+        type: "object",
+        properties: {
+          url: {
+            type: "string",
+            minLength: 8,
+            maxLength: 1024,
+            description: "要读取的公开 http:// 或 https:// 网址",
+          },
+          max_chars: {
+            type: "integer",
+            minimum: 500,
+            maximum: 12000,
+            description: "最多返回的字符数（默认 6000）",
+          },
+          offset: {
+            type: "integer",
+            minimum: 0,
+            maximum: 100000,
+            description: "可选：长网页续读的字符偏移量（默认 0）",
+          },
+        },
+        required: ["url"],
+        additionalProperties: false,
+      },
+      validate: (args) => {
+        const issues = [
+          ...validateStringArgument(args, "url", { required: true, min_length: 8, max_length: 1024 }),
+          ...validateIntegerArgument(args, "max_chars", { min: 500, max: 12000 }),
+          ...validateIntegerArgument(args, "offset", { min: 0, max: 100000 }),
+        ];
+        if (issues.length === 0 && typeof args.url === "string") {
+          try {
+            const parsed = new URL(args.url.trim());
+            if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+              issues.push({ field: "url", message: "仅支持 http:// 或 https:// 网址" });
+            }
+          } catch {
+            issues.push({ field: "url", message: "url 不是合法的网址" });
+          }
+        }
+        return issues;
+      },
+      resolveTarget: () => ({}),
+      async execute(_ctx, args): Promise<ToolResult> {
+        const url = stringOrDefault(args.url, "").trim();
+        const maxChars = integerOrDefault(args.max_chars, 6000);
+        const offset = integerOrDefault(args.offset, 0);
+        const fetched = await webTools.fetchUrl(url, { max_chars: maxChars, offset });
+        const nextCursor = fetched.truncated ? `offset:${offset + maxChars}` : undefined;
+        return {
+          call_id: "",
+          status: "success",
+          content: {
+            url: fetched.url,
+            title: fetched.title,
+            ...(fetched.published_at ? { published_at: fetched.published_at } : {}),
+            ...(typeof fetched.total_chars === "number" ? { total_chars: fetched.total_chars } : {}),
+            text: fetched.markdown,
+            evidences: [fetched.evidence],
+          },
+          evidence_ids: [fetched.evidence.evidence_id],
+          truncated: fetched.truncated,
+          ...(nextCursor ? { next_cursor: nextCursor } : {}),
+        };
+      },
+    },
+  ];
 }

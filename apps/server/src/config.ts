@@ -94,11 +94,24 @@ export interface ContextCompactionConfig {
   max_summary_tokens: number;
 }
 
+export type WebSearchProviderConfig =
+  | "auto"
+  | "bing"
+  | "duckduckgo"
+  | "tavily"
+  | "exa"
+  | "brave"
+  | "bocha"
+  | "searxng";
+
 export interface WebToolsConfig {
   enabled: boolean;
   timeout_ms: number;
   max_response_bytes: number;
   block_private_networks: boolean;
+  search_provider?: WebSearchProviderConfig;
+  search_api_key_env?: string;
+  searxng_url?: string;
 }
 
 export interface PluginSwitch {
@@ -515,6 +528,23 @@ function normalizeDocumentParserProvider(value: unknown): DocumentParserProvider
   }
 }
 
+function normalizeWebSearchProvider(value: unknown): WebSearchProviderConfig {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  switch (raw) {
+    case "auto":
+    case "bing":
+    case "duckduckgo":
+    case "tavily":
+    case "exa":
+    case "brave":
+    case "bocha":
+    case "searxng":
+      return raw;
+    default:
+      return "auto";
+  }
+}
+
 function normalizeDeploymentMode(value: unknown): DeploymentMode {
   const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
   return raw === "server" ? "server" : "local";
@@ -767,6 +797,17 @@ export function normalizeAppConfig(
       timeout_ms: integerOf(webRaw.timeout_ms, 10_000, 100, 120_000),
       max_response_bytes: integerOf(webRaw.max_response_bytes, 524_288, 1024, 20 * 1024 * 1024),
       block_private_networks: booleanOf(webRaw.block_private_networks, true),
+      search_provider: normalizeWebSearchProvider(
+        env.SAVALET_WEB_SEARCH_PROVIDER ?? webRaw.search_provider,
+      ),
+      ...(() => {
+        const keyEnv = stringOf(env.SAVALET_WEB_SEARCH_API_KEY_ENV ?? webRaw.search_api_key_env, "");
+        return keyEnv ? { search_api_key_env: keyEnv } : {};
+      })(),
+      ...(() => {
+        const sxUrl = stringOf(env.SAVALET_SEARXNG_URL ?? webRaw.searxng_url, "");
+        return sxUrl ? { searxng_url: requireHttpUrl(sxUrl, "web_tools.searxng_url") } : {};
+      })(),
     },
     plugins: pluginSwitches,
     local_admin: {

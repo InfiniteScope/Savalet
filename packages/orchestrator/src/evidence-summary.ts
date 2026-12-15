@@ -21,7 +21,7 @@ export const MAX_EVIDENCE_SUMMARIES = 8;
 const ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:|\\\\|\/|~[\\/]|~$|file:)/i;
 
 /**
- * 站外证据只在 WEB_SEARCH 中作为不可信资料使用；
+ * 站外证据只在 WEB_SEARCH 与 AGENT_LOOP 中作为不可信资料使用（绝不混入 LOCAL_RAG/直出）；
  * 本地证据必须落在当前请求的 `visible_scopes` 内。
  */
 export function evidenceVisibleForRoute(
@@ -30,7 +30,10 @@ export function evidenceVisibleForRoute(
   route: RouteKind,
 ): boolean {
   if (evidence.source_type === "web") {
-    return route === "WEB_SEARCH" && evidence.visibility === "external-untrusted";
+    return (
+      (route === "WEB_SEARCH" || route === "AGENT_LOOP") &&
+      evidence.visibility === "external-untrusted"
+    );
   }
   return visibleScopes.includes(evidence.visibility);
 }

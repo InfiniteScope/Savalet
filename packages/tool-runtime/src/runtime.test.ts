@@ -12,6 +12,7 @@ import { AuditTrail } from "@savalet/policy-core";
 import {
   ToolRuntime,
   createCoreToolAdapters,
+  createWebToolAdapters,
   registerCoreToolAdapters,
   sanitizeToolResult,
 } from "./index.ts";
@@ -454,4 +455,87 @@ test("knowledge.outline adapter returns L0/L1 outline within visible_scopes and 
   });
   assert.equal(denied.status, "denied");
   assert.equal(denied.content.reason_code, "SCOPE_FORBIDDEN");
+});
+
+test("catalog.query filters by path_prefix and name_contains within visible_scopes", async () => {
+  const runtime = new ToolRuntime();
+  registerCoreToolAdapters(runtime, makeIpc());
+
+  const matched = await runtime.invoke(guestCtx(), {
+    call_id: "c_cat_filter",
+    tool_name: "catalog.query",
+    arguments: { path_prefix: "content/blog/", name_contains: "tarjan" },
+  });
+  assert.equal(matched.status, "success");
+  assert.equal(matched.content.total, 1);
+  assert.equal((matched.content.files as Array<{ rel_path: string }>)[0]?.rel_path, "content/blog/tarjan.md");
+
+  const empty = await runtime.invoke(guestCtx(), {
+    call_id: "c_cat_miss",
+    tool_name: "catalog.query",
+    arguments: { name_contains: "diary" },
+  });
+  assert.equal(empty.status, "success");
+  assert.equal(empty.content.total, 0);
+});
+
+test("createWebToolAdapters validates arguments and preserves external-untrusted evidence boundary", async () => {
+  const runtime = new ToolRuntime();
+  const webEvidence: Evidence = {
+    evidence_id: "ev_web_1",
+    doc_id: "d_web_1",
+    source_type: "web",
+    source_id: "web-search:bing:example.com",
+    title: "Example Release",
+    locator: { workspace_id: null, path: null, url: "https://example.com/release" },
+    text: "Release notes body",
+    content_version: "sha256:abc",
+    visibility: "external-untrusted",
+    score: null,
+  };
+  for (const tool of createWebToolAdapters({
+    async searchWeb(_ctx, query) {
+      return { query, provider: "bing", evidences: [webEvidence], warnings: ["EXTERNAL_EVIDENCE_UNTRUSTED"] };
+    },
+    async searchRelated() {
+      return { evidences: [webEvidence], warnings: [] };
+    },
+    async fetchUrl(url) {
+      return {
+        url,
+        title: "Example Release",
+        markdown: "# Release\nDetails",
+        truncated: true,
+        total_chars: 9000,
+        published_at: "2026-12-10",
+        evidence: webEvidence,
+      };
+    },
+  })) {
+    runtime.register(tool);
+  }
+
+  const badUrl = await runtime.invoke(guestCtx(), {
+    call_id: "c_bad_url",
+    tool_name: "web.fetch",
+    arguments: { url: "file:///etc/passwd" },
+  });
+  assert.equal(badUrl.status, "failed");
+  assert.equal(badUrl.content.reason_code, "INVALID_ARGUMENTS");
+
+  const searchRes = await runtime.invoke(guestCtx(), {
+    call_id: "c_ws",
+    tool_name: "web.search",
+    arguments: { query: "DeepSeek 2026", freshness: "month" },
+  });
+  assert.equal(searchRes.status, "success");
+  assert.deepEqual(searchRes.evidence_ids, ["ev_web_1"]);
+
+  const fetchRes = await runtime.invoke(guestCtx(), {
+    call_id: "c_wf",
+    tool_name: "web.fetch",
+    arguments: { url: "https://example.com/release", max_chars: 2000, offset: 0 },
+  });
+  assert.equal(fetchRes.status, "success");
+  assert.equal(fetchRes.next_cursor, "offset:2000");
 });
