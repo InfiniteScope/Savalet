@@ -31,6 +31,25 @@ import {
   computeActiveTurnIndex,
   extractCleanSnippet,
 } from "./client/lib/chat-turns.ts";
+import {
+  buildPromptHistory,
+  canStepPromptHistory,
+  eventToKeyCombo,
+  findShortcutConflict,
+  formatKeyComboCompact,
+  formatKeyComboParts,
+  matchesKeyCombo,
+  normalizeKeyCombo,
+  resolveShortcutMap,
+  stepPromptHistory,
+  validateCustomCombo,
+} from "./client/lib/shortcuts.ts";
+import {
+  buildContextThresholdPresets,
+  formatContextTokensShort,
+  inferModelMaxContextTokens,
+  resolveActiveModelContextLimit,
+} from "./client/lib/context-limits.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = join(SRC_DIR, "..");
@@ -1623,4 +1642,116 @@ test("settings search locates individual controls, routes models and respects gu
     const hit = settingsDestinations(term, "zh", true)[0];
     assert.ok(hit && modal.includes(`data-setting="${hit.id}"`), term);
   }
+});
+
+test("customizable shortcuts normalize, validate, detect conflicts, and format cross-platform", () => {
+  assert.equal(normalizeKeyCombo("ctrl + shift + g"), "Mod+Shift+G");
+  assert.equal(normalizeKeyCombo("Cmd+,"), "Mod+,");
+  assert.equal(normalizeKeyCombo("alt + b"), "Alt+B");
+  assert.equal(normalizeKeyCombo("f2"), "F2");
+
+  assert.deepEqual(validateCustomCombo("Mod+Shift+B"), { ok: true, combo: "Mod+Shift+B" });
+  assert.deepEqual(validateCustomCombo("F4"), { ok: true, combo: "F4" });
+  assert.deepEqual(validateCustomCombo("A"), { ok: false, reason: "modifier_required" });
+  assert.deepEqual(validateCustomCombo("Mod+C"), { ok: false, reason: "reserved" });
+
+  assert.equal(
+    eventToKeyCombo({ key: "G", code: "KeyG", ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }),
+    "Mod+Shift+G",
+  );
+  assert.equal(
+    eventToKeyCombo({ key: "Control", code: "ControlLeft", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }),
+    null,
+  );
+  assert.equal(
+    eventToKeyCombo({ key: "n", code: "KeyN", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, isComposing: true }),
+    null,
+  );
+
+  const resolved = resolveShortcutMap({
+    new_chat: "Alt+N",
+    toggle_left_sidebar: "Mod+B",
+    invalid_action: "Mod+X",
+    open_settings: "Mod+C", // reserved -> ignored
+  });
+  assert.equal(resolved.new_chat, "Alt+N");
+  assert.equal(resolved.open_settings, "Mod+,");
+  assert.equal(findShortcutConflict("focus_composer", "Alt+N", resolved), "new_chat");
+  assert.equal(findShortcutConflict("new_chat", "Alt+N", resolved), null);
+  assert.equal(
+    matchesKeyCombo(
+      { key: "n", code: "KeyN", ctrlKey: false, metaKey: false, altKey: true, shiftKey: false },
+      resolved.new_chat,
+    ),
+    true,
+  );
+
+  assert.deepEqual(formatKeyComboParts("Mod+Shift+G", false), ["Ctrl", "Shift", "G"]);
+  assert.deepEqual(formatKeyComboParts("Mod+Shift+G", true), ["⌘", "⇧", "G"]);
+  assert.equal(formatKeyComboCompact("Mod+N", false), "Ctrl+N");
+  assert.equal(formatKeyComboCompact("Mod+N", true), "⌘N");
+});
+
+test("composer Up/Down prompt history preserves draft and respects multiline cursor boundaries", () => {
+  const history = buildPromptHistory(
+    [
+      { role: "user", text: "[已附加文件：paper.pdf]\n第一轮提问" },
+      { role: "assistant", text: "回答一" },
+      { role: "user", text: "第二轮提问" },
+    ],
+    ["前置提问", "第一轮提问"],
+  );
+  assert.deepEqual(history, ["前置提问", "第一轮提问", "第二轮提问"]);
+
+  // 多行输入中：不在首行时不允许 ↑ 抢占光标移动；不在末行或未进入历史态时不允许 ↓
+  assert.equal(canStepPromptHistory("prev", "第一行\n第二行", 5, 5, -1), false);
+  assert.equal(canStepPromptHistory("prev", "第一行\n第二行", 2, 2, -1), true);
+  assert.equal(canStepPromptHistory("prev", "选中文本", 0, 2, -1), false);
+  assert.equal(canStepPromptHistory("next", "草稿", 2, 2, -1), false);
+  assert.equal(canStepPromptHistory("next", "第一行\n第二行", 1, 1, 1), false);
+  assert.equal(canStepPromptHistory("next", "第一行\n第二行", 6, 6, 1), true);
+
+  // 完整回溯：↑ 保存当前草稿并倒序步进，↓ 顺序前进并恢复原草稿
+  const s1 = stepPromptHistory({ history, index: -1, draft: "", value: "写到一半的草稿" }, "prev");
+  assert.deepEqual(s1, { index: 2, draft: "写到一半的草稿", value: "第二轮提问", changed: true });
+
+  const s2 = stepPromptHistory({ history, index: s1.index, draft: s1.draft, value: s1.value }, "prev");
+  assert.equal(s2.index, 1);
+  assert.equal(s2.value, "第一轮提问");
+
+  const s3 = stepPromptHistory({ history, index: s2.index, draft: s2.draft, value: s2.value }, "next");
+  assert.equal(s3.index, 2);
+  assert.equal(s3.value, "第二轮提问");
+
+  const s4 = stepPromptHistory({ history, index: s3.index, draft: s3.draft, value: s3.value }, "next");
+  assert.deepEqual(s4, { index: -1, draft: "", value: "写到一半的草稿", changed: true });
+});
+
+test("context length helpers scale from 0 to active model max and wire slider/input controls", () => {
+  assert.equal(inferModelMaxContextTokens("gemini-2.5-pro", "gemini"), 1_000_000);
+  assert.equal(inferModelMaxContextTokens("deepseek-v4-pro", "openai"), 1_000_000);
+  assert.equal(inferModelMaxContextTokens("claude-3-7-sonnet", "anthropic"), 200_000);
+  assert.equal(inferModelMaxContextTokens("kimi-k2-256k", "openai"), 256_000);
+  assert.equal(inferModelMaxContextTokens("deepseek-chat", "openai"), 128_000);
+
+  const limit = resolveActiveModelContextLimit({
+    modelRegistry: null,
+    health: { llm: { configured: true, fast_model: "deepseek-flash", main_model: "deepseek-v4-pro" } },
+    currentThreshold: 64_000,
+  });
+  assert.equal(limit.maxTokens, 1_000_000);
+  assert.deepEqual(buildContextThresholdPresets(1_000_000), [0, 64_000, 128_000, 256_000, 512_000, 1_000_000]);
+  assert.deepEqual(buildContextThresholdPresets(128_000), [0, 32_000, 64_000, 96_000, 128_000]);
+  assert.equal(formatContextTokensShort(0, "zh"), "关闭");
+  assert.equal(formatContextTokensShort(0, "en"), "Off");
+  assert.equal(formatContextTokensShort(64_000), "64k");
+  assert.equal(formatContextTokensShort(1_000_000), "1M");
+
+  const panels = clientSource("components/HarnessSettingsPanels.tsx");
+  assert.match(panels, /className="v2-ctx-range"/);
+  assert.match(panels, /className="v2-ctx-num-input"/);
+  assert.match(panels, /v2-kbd-record-btn/);
+  const appSrc = clientSource("App.tsx");
+  assert.match(appSrc, /canStepPromptHistory/);
+  assert.match(appSrc, /resolveShortcutMap/);
 });

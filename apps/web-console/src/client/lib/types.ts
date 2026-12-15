@@ -1054,6 +1054,9 @@ export interface HarnessOnboardingSettings {
   getting_started_seen: boolean;
 }
 
+export type HarnessShortcutsSettings = Record<string, string>;
+export type HarnessShortcutsPatch = Record<string, string | null>;
+
 export interface HarnessSettingsSnapshot {
   schema_version: "savalet.harness_settings.v1";
   updated_at: string;
@@ -1062,6 +1065,8 @@ export interface HarnessSettingsSnapshot {
   safety: HarnessSafetySettings;
   /** 首次使用引导的一次性状态；旧版服务端或默认回退快照可能省略。 */
   onboarding?: HarnessOnboardingSettings;
+  /** 用户自定义的全局快捷键覆盖映射（动作 ID → 规范组合键）。 */
+  shortcuts?: HarnessShortcutsSettings;
 }
 
 export interface HarnessSettingsPatch {
@@ -1069,6 +1074,7 @@ export interface HarnessSettingsPatch {
   orchestration?: Partial<HarnessOrchestrationSettings>;
   safety?: Partial<HarnessSafetySettings>;
   onboarding?: Partial<HarnessOnboardingSettings>;
+  shortcuts?: HarnessShortcutsPatch;
 }
 
 export type StorageCategoryId =

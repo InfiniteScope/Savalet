@@ -34,8 +34,9 @@ import type { SavaletLogger } from "./logger.ts";
  * - 第 3 层（Deterministic Fallback）：fast 档模型不可用或超时时自动退化为确定性摘要 + 尾窗裁剪，绝不阻塞正常对话。
  */
 
-export const MIN_AUTO_COMPACT_TOKENS = 16_000;
-export const MAX_AUTO_COMPACT_TOKENS = 128_000;
+/** 0 表示关闭自动上下文压缩（仅在手动点击压缩时生效）。 */
+export const MIN_AUTO_COMPACT_TOKENS = 0;
+export const MAX_AUTO_COMPACT_TOKENS = 2_000_000;
 export const DEFAULT_AUTO_COMPACT_TOKENS = 64_000;
 export const COMPACT_THRESHOLD_PRESETS: readonly number[] = [
   32_000,
@@ -492,6 +493,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     const minNeededForAuto = Math.max(4, compactionConfig.min_tail_turns * 2 + 2);
     const needsCompaction =
       compactionConfig.enabled &&
+      threshold > 0 &&
       activeTokens >= threshold &&
       tailPersisted.length >= minNeededForAuto;
 

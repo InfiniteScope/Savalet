@@ -24,6 +24,22 @@ import {
   updatePersistedSession,
 } from "../lib/api.ts";
 import type { SendKeyMode } from "../lib/ui-prefs.ts";
+import type { UiLanguage } from "../lib/theme.ts";
+import {
+  buildContextThresholdPresets,
+  formatContextTokensShort,
+  sliderStepForMaxTokens,
+  type ActiveModelContextLimit,
+} from "../lib/context-limits.ts";
+import {
+  SHORTCUT_DEFINITIONS,
+  eventToKeyCombo,
+  findShortcutConflict,
+  formatKeyComboParts,
+  resolveShortcutMap,
+  validateCustomCombo,
+  type ShortcutActionId,
+} from "../lib/shortcuts.ts";
 import type {
   AgentInstallApplyResponse,
   AgentInstallComponentState,
@@ -37,6 +53,7 @@ import type {
   HarnessInstructionsSettings,
   HarnessOrchestrationSettings,
   HarnessSettingsSnapshot,
+  HarnessShortcutsPatch,
   HealthPayload,
   LocalAgentId,
   OutputLanguagePref,
@@ -422,6 +439,8 @@ export interface OrchestrationSettingsPanelProps {
   onUpdated: (next: HarnessSettingsSnapshot) => void;
   autoCompactTokens: number;
   compactPresets: number[];
+  modelContextLimit?: ActiveModelContextLimit;
+  language?: UiLanguage;
   onCompactThresholdChange: (tokens: number) => void;
   health: HealthPayload | null;
   onNotify?: (message: string) => void;
@@ -442,16 +461,25 @@ export function OrchestrationSettingsPanel({
   onUpdated,
   autoCompactTokens,
   compactPresets,
+  modelContextLimit,
+  language = "zh",
   onCompactThresholdChange,
   health,
   onNotify,
 }: OrchestrationSettingsPanelProps) {
   const [draft, setDraft] = useState<HarnessOrchestrationSettings>(settings.orchestration);
   const [saving, setSaving] = useState(false);
+  const [thresholdDraft, setThresholdDraft] = useState<number>(autoCompactTokens);
+  const [thresholdInput, setThresholdInput] = useState<string>(String(autoCompactTokens));
 
   useEffect(() => {
     setDraft(settings.orchestration);
   }, [settings.orchestration]);
+
+  useEffect(() => {
+    setThresholdDraft(autoCompactTokens);
+    setThresholdInput(String(autoCompactTokens));
+  }, [autoCompactTokens]);
 
   const dirty =
     draft.max_agent_steps !== settings.orchestration.max_agent_steps ||
@@ -462,8 +490,44 @@ export function OrchestrationSettingsPanel({
     draft.compaction_tail_turns !== settings.orchestration.compaction_tail_turns ||
     draft.enable_model_router_fallback !== settings.orchestration.enable_model_router_fallback;
 
-  const presets =
-    compactPresets.length > 0 ? compactPresets : [32000, 48000, 64000, 96000, 128000];
+  const maxContextTokens = Math.max(
+    16_000,
+    modelContextLimit?.maxTokens ?? Math.max(128_000, autoCompactTokens),
+  );
+  const modelMaxLabel = modelContextLimit?.modelLabel ?? (health?.llm?.main_model?.trim() || "Default");
+  const presets = useMemo(() => {
+    const dynamicPresets = buildContextThresholdPresets(maxContextTokens);
+    if (dynamicPresets.length > 0) return dynamicPresets;
+    return compactPresets.length > 0 ? [0, ...compactPresets] : [0, 32000, 64000, 96000, 128000];
+  }, [compactPresets, maxContextTokens]);
+  const sliderStep = sliderStepForMaxTokens(maxContextTokens);
+
+  const commitThreshold = useCallback(
+    (raw: number) => {
+      const clamped = Math.max(0, Math.min(maxContextTokens, Math.round(raw)));
+      setThresholdDraft(clamped);
+      setThresholdInput(String(clamped));
+      if (clamped !== autoCompactTokens) {
+        onCompactThresholdChange(clamped);
+      }
+    },
+    [autoCompactTokens, maxContextTokens, onCompactThresholdChange],
+  );
+
+  const commitThresholdInput = useCallback(() => {
+    const trimmed = thresholdInput.trim();
+    if (!trimmed) {
+      setThresholdInput(String(thresholdDraft));
+      return;
+    }
+    const parsed = Number.parseInt(trimmed.replace(/,/g, ""), 10);
+    if (!Number.isFinite(parsed)) {
+      setThresholdInput(String(thresholdDraft));
+      return;
+    }
+    commitThreshold(parsed);
+  }, [commitThreshold, thresholdDraft, thresholdInput]);
+
   const fastModel = health?.llm?.fast_model?.trim() || "—";
   const mainModel = health?.llm?.main_model?.trim() || "—";
 
@@ -493,32 +557,94 @@ export function OrchestrationSettingsPanel({
     }
   }
 
+  const en = language === "en";
+
   return (
     <div className="v2-settings-pane">
       <section className="v2-st-section">
         <div className="v2-st-section-head">
-          <h4>上下文窗口与检查点压缩</h4>
-          <span className="v2-muted-hint">本地完整原文始终保留，压缩仅作用于发往模型的上下文窗口</span>
+          <h4>{en ? "Context window & checkpoint compaction" : "上下文窗口与检查点压缩"}</h4>
+          <span className="v2-muted-hint">
+            {en
+              ? "Full local history is always preserved; compaction only trims the model prompt window."
+              : "本地完整原文始终保留，压缩仅作用于发往模型的上下文窗口"}
+          </span>
         </div>
 
-        <div className="v2-setting-row">
+        <div className="v2-setting-row v2-ctx-threshold-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">自动上下文压缩阈值</span>
+            <span className="v2-setting-label">
+              {en ? "Auto-compaction threshold" : "自动上下文压缩阈值"}
+            </span>
             <span className="v2-setting-desc">
-              达到阈值后压缩上下文，原始对话保留。
+              {en
+                ? `Set 0 to disable auto-compact, or pick any value up to ${modelMaxLabel} (${formatContextTokensShort(maxContextTokens, "en")}).`
+                : `0 表示关闭自动压缩；支持预设或按当前模型（${modelMaxLabel} · 上限 ${formatContextTokensShort(maxContextTokens, "zh")}）连续调节与直接输入。`}
             </span>
           </div>
-          <div className="v2-seg-pills">
-            {presets.map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                className={autoCompactTokens === preset ? "v2-seg-pill active" : "v2-seg-pill"}
-                onClick={() => onCompactThresholdChange(preset)}
-              >
-                {`${Math.round(preset / 1000)}k`}
-              </button>
-            ))}
+          <div className="v2-ctx-threshold-ctrl">
+            <div
+              className="v2-seg-pills"
+              role="group"
+              aria-label={en ? "Context threshold presets" : "上下文长度预设档位"}
+            >
+              {presets.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  aria-pressed={thresholdDraft === preset}
+                  className={thresholdDraft === preset ? "v2-seg-pill active" : "v2-seg-pill"}
+                  onClick={() => commitThreshold(preset)}
+                >
+                  {formatContextTokensShort(preset, language)}
+                </button>
+              ))}
+            </div>
+            <div className="v2-ctx-custom-row">
+              <input
+                type="range"
+                className="v2-ctx-range"
+                min={0}
+                max={maxContextTokens}
+                step={sliderStep}
+                value={Math.min(maxContextTokens, Math.max(0, thresholdDraft))}
+                aria-label={en ? "Context length slider" : "上下文长度连续滑块"}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setThresholdDraft(next);
+                  setThresholdInput(String(next));
+                }}
+                onPointerUp={() => commitThreshold(thresholdDraft)}
+                onKeyUp={() => commitThreshold(thresholdDraft)}
+                onBlur={() => commitThreshold(thresholdDraft)}
+              />
+              <div className="v2-ctx-num-wrap">
+                <input
+                  type="number"
+                  className="v2-ctx-num-input"
+                  min={0}
+                  max={maxContextTokens}
+                  step={1000}
+                  inputMode="numeric"
+                  value={thresholdInput}
+                  aria-label={en ? "Exact context tokens" : "自定义上下文 Token 数值"}
+                  onChange={(e) => setThresholdInput(e.target.value)}
+                  onBlur={commitThresholdInput}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitThresholdInput();
+                    }
+                  }}
+                />
+                <span className="v2-ctx-num-unit">tok</span>
+              </div>
+              <span className="v2-ctx-num-badge">
+                {thresholdDraft <= 0
+                  ? (en ? "Off" : "不自动压缩")
+                  : formatContextTokensShort(thresholdDraft, language)}
+              </span>
+            </div>
           </div>
         </div>
 
@@ -2271,77 +2397,308 @@ export function StorageSettingsPanel({
 
 export interface ShortcutsSettingsPanelProps {
   sendKeyMode: SendKeyMode;
+  language?: UiLanguage;
+  canManage?: boolean;
+  desktopTerminalAvailable?: boolean;
+  customShortcuts?: Record<string, string>;
+  onSaveShortcuts?: (patch: HarnessShortcutsPatch) => Promise<void> | void;
+  onResetAllShortcuts?: () => Promise<void> | void;
 }
 
-export function ShortcutsSettingsPanel({ sendKeyMode }: ShortcutsSettingsPanelProps) {
-  const rows: ReadonlyArray<{ group: string; label: string; desc: string; keys: string[] }> = [
+export function ShortcutsSettingsPanel({
+  sendKeyMode,
+  language = "zh",
+  canManage = false,
+  desktopTerminalAvailable = false,
+  customShortcuts,
+  onSaveShortcuts,
+  onResetAllShortcuts,
+}: ShortcutsSettingsPanelProps) {
+  const en = language === "en";
+  const resolved = useMemo(() => resolveShortcutMap(customShortcuts), [customShortcuts]);
+  const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
+  const [feedback, setFeedback] = useState<{ actionId: ShortcutActionId; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const visibleDefs = useMemo(
+    () =>
+      SHORTCUT_DEFINITIONS.filter((def) => {
+        if (def.ownerOnly && !canManage) return false;
+        if (def.desktopOnly && !desktopTerminalAvailable) return false;
+        return true;
+      }),
+    [canManage, desktopTerminalAvailable],
+  );
+
+  const hasCustomOverrides = useMemo(
+    () => visibleDefs.some((def) => resolved[def.id] !== def.defaultCombo),
+    [resolved, visibleDefs],
+  );
+
+  const applyBinding = useCallback(
+    async (actionId: ShortcutActionId, nextCombo: string | null) => {
+      if (!onSaveShortcuts || saving) return;
+      setSaving(true);
+      try {
+        await onSaveShortcuts({ [actionId]: nextCombo });
+        setFeedback(null);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [onSaveShortcuts, saving],
+  );
+
+  useEffect(() => {
+    if (!recordingId) return;
+    const targetDef = SHORTCUT_DEFINITIONS.find((d) => d.id === recordingId);
+    if (!targetDef) return;
+
+    const onCaptureKey = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        setRecordingId(null);
+        setFeedback(null);
+        return;
+      }
+
+      if (
+        (event.key === "Backspace" || event.key === "Delete") &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        setRecordingId(null);
+        if (resolved[recordingId] !== targetDef.defaultCombo) {
+          void applyBinding(recordingId, null);
+        }
+        return;
+      }
+
+      const combo = eventToKeyCombo(event);
+      if (!combo) return;
+
+      const checked = validateCustomCombo(combo);
+      if (!checked.ok) {
+        setFeedback({
+          actionId: recordingId,
+          text:
+            checked.reason === "reserved"
+              ? (en ? "System edit shortcuts cannot be overridden." : "系统编辑快捷键不可覆盖，请换一个组合")
+              : (en ? "Include Ctrl / Cmd / Alt, or use F1–F12." : "请搭配 Ctrl / ⌘ / Alt 修饰键，或使用 F1–F12"),
+        });
+        return;
+      }
+
+      const conflictId = findShortcutConflict(recordingId, checked.combo, resolved);
+      if (conflictId) {
+        const conflictDef = SHORTCUT_DEFINITIONS.find((d) => d.id === conflictId);
+        const conflictLabel = conflictDef ? (en ? conflictDef.labelEn : conflictDef.labelZh) : conflictId;
+        setFeedback({
+          actionId: recordingId,
+          text: en
+            ? `Already assigned to "${conflictLabel}".`
+            : `已与「${conflictLabel}」冲突，请换一个组合`,
+        });
+        return;
+      }
+
+      setRecordingId(null);
+      setFeedback(null);
+      const patchValue = checked.combo === targetDef.defaultCombo ? null : checked.combo;
+      void applyBinding(recordingId, patchValue);
+    };
+
+    window.addEventListener("keydown", onCaptureKey, true);
+    return () => window.removeEventListener("keydown", onCaptureKey, true);
+  }, [applyBinding, en, recordingId, resolved]);
+
+  const builtinRows: ReadonlyArray<{ id: string; label: string; desc: string; keys: string[] }> = [
     {
-      group: "输入与发送",
-      label: "发送当前问题",
-      desc: "可在「常规」中切换 Enter 或 Ctrl/Cmd + Enter 发送",
+      id: "history",
+      label: en ? "Previous / next sent message" : "调出历史提问 / 恢复草稿",
+      desc: en
+        ? "Press ↑ on the first line to recall sent prompts; ↓ returns to your current draft"
+        : "输入框首行按 ↑ 快速调出已发消息，按 ↓ 顺序返回或恢复当前草稿",
+      keys: ["↑", "↓"],
+    },
+    {
+      id: "send",
+      label: en ? "Send message" : "发送当前问题",
+      desc: en
+        ? "Switch between Enter and Ctrl/⌘ + Enter in General settings"
+        : "可在「常规」中切换 Enter 或 Ctrl/⌘ + Enter 发送",
       keys: sendKeyMode === "ctrl_enter" ? ["Ctrl / ⌘", "Enter"] : ["Enter"],
     },
     {
-      group: "输入与发送",
-      label: "输入框内换行",
-      desc: "插入多行问题、粘贴长段落或结构化提示",
+      id: "newline",
+      label: en ? "Insert newline" : "输入框内换行",
+      desc: en ? "Add multi-line text in the composer" : "在输入框中插入换行",
       keys: sendKeyMode === "ctrl_enter" ? ["Enter"] : ["Shift", "Enter"],
     },
     {
-      group: "工作台导航",
-      label: "新建对话",
-      desc: "开启一段全新对话并默认检索全部知识库",
-      keys: ["Ctrl / ⌘", "N"],
-    },
-    {
-      group: "工作台导航",
-      label: "聚焦历史对话搜索",
-      desc: "快速按关键词筛选左侧历史会话",
-      keys: ["Ctrl / ⌘", "K"],
-    },
-    {
-      group: "工作台导航",
-      label: "打开设置中心",
-      desc: "直达统一设置工作台（支持内置搜索）",
-      keys: ["Ctrl / ⌘", ","],
-    },
-    {
-      group: "阅读与取证",
-      label: "切换「证据引用辅助线」",
-      desc: "快速显示或隐藏角标与右侧证据源的连线指引",
-      keys: ["Ctrl / ⌘", "Shift", "G"],
-    },
-    {
-      group: "通用操作",
-      label: "关闭弹层 / 取消编辑",
-      desc: "关闭设置窗口、抽屉、大图或退出标题重命名",
+      id: "dismiss",
+      label: en ? "Close dialog / cancel" : "关闭弹层 / 取消编辑",
+      desc: en ? "Close modals, menus, or cancel inline edits" : "关闭弹窗、浮层或取消重命名与录制",
       keys: ["Esc"],
     },
   ];
 
   return (
     <div className="v2-settings-pane">
-      <div className="v2-st-list-card">
-        {rows.map((row) => (
-          <div key={row.label} className="v2-shortcut-row">
-            <div className="v2-shortcut-info">
-              <div className="v2-shortcut-title">
-                <strong>{row.label}</strong>
-                <span className="v2-shortcut-group">{row.group}</span>
-              </div>
-              <div className="v2-st-row-desc">{row.desc}</div>
-            </div>
-            <div className="v2-kbd-group">
-              {row.keys.map((k, idx) => (
-                <span key={`${row.label}-${k}-${idx}`} className="v2-kbd-item">
-                  {idx > 0 ? <span className="v2-kbd-plus">+</span> : null}
-                  <kbd className="v2-kbd">{k}</kbd>
-                </span>
-              ))}
-            </div>
+      <section className="v2-st-section">
+        <div className="v2-st-section-head v2-shortcut-head">
+          <div>
+            <h4>{en ? "Workspace shortcuts" : "工作台快捷键"}</h4>
+            <span className="v2-muted-hint">
+              {canManage
+                ? (en
+                    ? "Click any binding to record a new shortcut (Esc cancels, Backspace resets)."
+                    : "点击任意键帽即可自定义；录制时按 Esc 取消，按 Backspace 恢复默认。")
+                : (en ? "Built-in workspace shortcuts." : "工作台高频导航快捷键。")}
+            </span>
           </div>
-        ))}
-      </div>
+          {canManage && hasCustomOverrides && onResetAllShortcuts ? (
+            <button
+              type="button"
+              className="v2-ghost-pill v2-shortcut-reset-all"
+              disabled={saving}
+              onClick={() => {
+                setRecordingId(null);
+                setFeedback(null);
+                void onResetAllShortcuts();
+              }}
+            >
+              {en ? "Reset defaults" : "恢复全部默认"}
+            </button>
+          ) : null}
+        </div>
+
+        <div className="v2-st-list-card">
+          {visibleDefs.map((def) => {
+            const combo = resolved[def.id];
+            const isCustomized = combo !== def.defaultCombo;
+            const isRecording = recordingId === def.id;
+            const keyParts = formatKeyComboParts(combo);
+            const rowFeedback = feedback?.actionId === def.id ? feedback.text : null;
+
+            return (
+              <div key={def.id} className="v2-shortcut-row">
+                <div className="v2-shortcut-info">
+                  <div className="v2-shortcut-title">
+                    <strong>{en ? def.labelEn : def.labelZh}</strong>
+                  </div>
+                  <div className="v2-st-row-desc">{en ? def.descEn : def.descZh}</div>
+                  {rowFeedback ? (
+                    <div className="v2-shortcut-error" role="alert">
+                      {rowFeedback}
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="v2-shortcut-actions">
+                  {canManage && isCustomized && !isRecording ? (
+                    <button
+                      type="button"
+                      className="v2-shortcut-reset-one"
+                      disabled={saving}
+                      title={en ? "Reset to default" : "恢复默认快捷键"}
+                      aria-label={en ? `Reset ${def.labelEn}` : `恢复${def.labelZh}默认快捷键`}
+                      onClick={() => void applyBinding(def.id, null)}
+                    >
+                      {en ? "Reset" : "恢复"}
+                    </button>
+                  ) : null}
+
+                  {canManage ? (
+                    <button
+                      type="button"
+                      className={
+                        isRecording
+                          ? "v2-kbd-record-btn recording"
+                          : isCustomized
+                            ? "v2-kbd-record-btn customized"
+                            : "v2-kbd-record-btn"
+                      }
+                      disabled={saving}
+                      aria-pressed={isRecording}
+                      title={
+                        isRecording
+                          ? (en ? "Press new shortcut, or Esc to cancel" : "请按下新的组合键，按 Esc 取消")
+                          : (en ? "Click to change shortcut" : "点击修改快捷键")
+                      }
+                      onClick={() => {
+                        setFeedback(null);
+                        setRecordingId((cur) => (cur === def.id ? null : def.id));
+                      }}
+                    >
+                      {isRecording ? (
+                        <span className="v2-kbd-recording-label">
+                          {en ? "Press keys…" : "按下组合键…"}
+                        </span>
+                      ) : (
+                        <span className="v2-kbd-group">
+                          {keyParts.map((k, idx) => (
+                            <span key={`${def.id}-${k}-${idx}`} className="v2-kbd-item">
+                              {idx > 0 ? <span className="v2-kbd-plus">+</span> : null}
+                              <kbd className="v2-kbd">{k}</kbd>
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </button>
+                  ) : (
+                    <div className="v2-kbd-group">
+                      {keyParts.map((k, idx) => (
+                        <span key={`${def.id}-${k}-${idx}`} className="v2-kbd-item">
+                          {idx > 0 ? <span className="v2-kbd-plus">+</span> : null}
+                          <kbd className="v2-kbd">{k}</kbd>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      <section className="v2-st-section">
+        <div className="v2-st-section-head">
+          <h4>{en ? "Composer & general" : "输入框与通用"}</h4>
+          <span className="v2-muted-hint">
+            {en ? "Built-in interactions." : "内置交互快捷键。"}
+          </span>
+        </div>
+
+        <div className="v2-st-list-card">
+          {builtinRows.map((row) => (
+            <div key={row.id} className="v2-shortcut-row">
+              <div className="v2-shortcut-info">
+                <div className="v2-shortcut-title">
+                  <strong>{row.label}</strong>
+                </div>
+                <div className="v2-st-row-desc">{row.desc}</div>
+              </div>
+              <div className="v2-kbd-group">
+                {row.keys.map((k, idx) => (
+                  <span key={`${row.id}-${k}-${idx}`} className="v2-kbd-item">
+                    {idx > 0 ? (
+                      <span className="v2-kbd-plus">{row.id === "history" ? "/" : "+"}</span>
+                    ) : null}
+                    <kbd className="v2-kbd">{k}</kbd>
+                  </span>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }

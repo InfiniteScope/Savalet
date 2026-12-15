@@ -88,6 +88,18 @@ import {
   type UiPreferences,
 } from "./lib/ui-prefs.ts";
 import { clearLegacyToken, readLegacyToken, writeLegacyToken } from "./lib/storage.ts";
+import {
+  buildPromptHistory,
+  canStepPromptHistory,
+  formatKeyComboCompact,
+  matchesKeyCombo,
+  resolveShortcutMap,
+  stepPromptHistory,
+} from "./lib/shortcuts.ts";
+import {
+  formatContextTokensShort,
+  resolveActiveModelContextLimit,
+} from "./lib/context-limits.ts";
 import type {
   AnnotationStats,
   AnswerUsage,
@@ -511,6 +523,10 @@ export function App() {
   const sessionsFetchSeqRef = useRef(0);
   const harnessDefaultsAppliedRef = useRef(false);
   const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const sentPromptHistoryRef = useRef<string[]>([]);
+  const promptHistoryIdxRef = useRef<number>(-1);
+  const promptHistoryDraftRef = useRef<string>("");
 
   useEffect(() => {
     if (!drawer) return;
@@ -1349,7 +1365,38 @@ export function App() {
     [canManageLocal, handleQuickAttachLocalPath, showToast],
   );
 
-  // 全局高频快捷键：Ctrl+N 新建对话 / Ctrl+K 搜索对话 / Ctrl+, 打开设置 / Ctrl+Shift+G 证据辅助线
+  const resolvedShortcuts = useMemo(
+    () => resolveShortcutMap(harnessSettings?.shortcuts),
+    [harnessSettings?.shortcuts],
+  );
+  const desktopTerminalAvailable = Boolean(
+    ownerView &&
+      health?.desktop_host === true &&
+      health?.plugins?.some((item) => item.id === "harness-dock" && item.enabled),
+  );
+  const activeModelContextLimit = useMemo(
+    () =>
+      resolveActiveModelContextLimit({
+        modelRegistry,
+        modelOverride,
+        health,
+        currentThreshold: autoCompactTokens,
+      }),
+    [modelRegistry, modelOverride, health, autoCompactTokens],
+  );
+
+  useEffect(() => {
+    promptHistoryIdxRef.current = -1;
+    promptHistoryDraftRef.current = "";
+  }, [sessionId]);
+
+  const handleComposerInputChange = useCallback((value: string) => {
+    promptHistoryIdxRef.current = -1;
+    promptHistoryDraftRef.current = "";
+    setInput(value);
+  }, []);
+
+  // 全局高频快捷键（支持在 设置 -> 快捷键 中自由调整）
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (
@@ -1364,14 +1411,13 @@ export function App() {
       ) {
         return;
       }
-      if (!(event.ctrlKey || event.metaKey)) return;
-      const key = event.key.toLowerCase();
-      if (key === "n" && !event.shiftKey) {
+
+      if (matchesKeyCombo(event, resolvedShortcuts.new_chat)) {
         event.preventDefault();
         resetConversation();
         return;
       }
-      if (key === "k" && !event.shiftKey && ownerView) {
+      if (ownerView && matchesKeyCombo(event, resolvedShortcuts.search_sessions)) {
         event.preventDefault();
         setLeftOpen(true);
         window.setTimeout(() => {
@@ -1380,20 +1426,91 @@ export function App() {
         }, 40);
         return;
       }
-      if (event.key === "," && !event.shiftKey) {
+      if (matchesKeyCombo(event, resolvedShortcuts.focus_composer)) {
+        event.preventDefault();
+        setCenterView("chat");
+        window.setTimeout(() => {
+          composerInputRef.current?.focus();
+        }, 20);
+        return;
+      }
+      if (matchesKeyCombo(event, resolvedShortcuts.toggle_left_sidebar)) {
+        event.preventDefault();
+        setLeftOpen(!leftOpen);
+        return;
+      }
+      if (matchesKeyCombo(event, resolvedShortcuts.toggle_right_sidebar)) {
+        event.preventDefault();
+        if (!compact && centerView === "discovery") {
+          setInspectDigest(!rightOpen);
+        } else {
+          setRightOpen(!rightOpen);
+        }
+        return;
+      }
+      if (matchesKeyCombo(event, resolvedShortcuts.open_settings)) {
         event.preventDefault();
         setSettingsTab((cur) => (ownerView ? cur : "appearance"));
         setSettingsOpen(true);
         return;
       }
-      if (key === "g" && event.shiftKey) {
+      if (ownerView && matchesKeyCombo(event, resolvedShortcuts.toggle_interaction_mode)) {
+        event.preventDefault();
+        setInteractionMode((prev) => {
+          const next = prev === "work" ? "chat" : "work";
+          showToast(
+            next === "work"
+              ? (language === "en" ? "Switched to Work mode" : "已切换到 Work 模式")
+              : (language === "en" ? "Switched to Chat mode" : "已切换到 Chat 模式"),
+          );
+          return next;
+        });
+        return;
+      }
+      if (ownerView && matchesKeyCombo(event, resolvedShortcuts.toggle_strict_grounding)) {
+        event.preventDefault();
+        setStrictGrounding((prev) => {
+          const next = !prev;
+          showToast(
+            next
+              ? (language === "en" ? "KB-only grounding enabled" : "已开启「仅限知识库内回答」")
+              : (language === "en" ? "KB-only grounding disabled" : "已关闭「仅限知识库内回答」"),
+          );
+          return next;
+        });
+        return;
+      }
+      if (matchesKeyCombo(event, resolvedShortcuts.toggle_guide_lines)) {
         event.preventDefault();
         setGuideLinesEnabled((prev) => !prev);
+        return;
+      }
+      if (desktopTerminalAvailable && matchesKeyCombo(event, resolvedShortcuts.toggle_terminal)) {
+        event.preventDefault();
+        setCenterView("chat");
+        setTerminalDockOpen((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [approval, guideOpen, loginOpen, ownerView, resetConversation, setLeftOpen, settingsOpen]);
+  }, [
+    approval,
+    centerView,
+    compact,
+    desktopTerminalAvailable,
+    guideOpen,
+    language,
+    leftOpen,
+    loginOpen,
+    ownerView,
+    resetConversation,
+    resolvedShortcuts,
+    rightOpen,
+    setLeftOpen,
+    setRightOpen,
+    settingsOpen,
+    showToast,
+  ]);
 
   const handleRenameSession = useCallback(
     async (targetId: string, title: string): Promise<void> => {
@@ -1465,10 +1582,18 @@ export function App() {
               res.settings.auto_compact_tokens > 0
                 ? activeSessionStats.active_tokens / res.settings.auto_compact_tokens
                 : 0,
-            needs_compaction: activeSessionStats.active_tokens >= res.settings.auto_compact_tokens,
+            needs_compaction:
+              res.settings.auto_compact_tokens > 0 &&
+              activeSessionStats.active_tokens >= res.settings.auto_compact_tokens,
           });
         }
-        showToast(`自动压缩阈值已更新为 ${formatCompactTokens(res.settings.auto_compact_tokens)}`);
+        showToast(
+          res.settings.auto_compact_tokens === 0
+            ? (language === "en" ? "Auto-compaction disabled (manual still available)" : "已关闭自动上下文压缩（保留手动压缩）")
+            : (language === "en"
+                ? `Auto-compact threshold set to ${formatContextTokensShort(res.settings.auto_compact_tokens, "en")}`
+                : `自动压缩阈值已更新为 ${formatContextTokensShort(res.settings.auto_compact_tokens, "zh")}（${res.settings.auto_compact_tokens.toLocaleString()} tokens）`),
+        );
       } catch (error) {
         showToast(describeError(error, "更新压缩阈值失败"), "error");
       }
@@ -1567,6 +1692,15 @@ export function App() {
     async (raw?: string): Promise<void> => {
       const text = (raw ?? input).trim();
       if (text.length === 0 || busy) return;
+
+      // 记录已发送消息，供输入框上下键快速回溯（去重相邻重复项，上限 50 条）
+      const ring = sentPromptHistoryRef.current;
+      if (ring[ring.length - 1] !== text) {
+        ring.push(text);
+        if (ring.length > 50) ring.splice(0, ring.length - 50);
+      }
+      promptHistoryIdxRef.current = -1;
+      promptHistoryDraftRef.current = "";
 
       const attachedSnapshot = ownerView ? [...attachments] : [];
       const nowIso = new Date().toISOString();
@@ -2655,8 +2789,43 @@ export function App() {
   }, [health, healthChecked]);
 
   const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key !== "Enter") return;
     if (event.nativeEvent.isComposing) return;
+    if (
+      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      const direction = event.key === "ArrowUp" ? "prev" : "next";
+      const el = event.currentTarget;
+      const selStart = el.selectionStart ?? 0;
+      const selEnd = el.selectionEnd ?? 0;
+      if (canStepPromptHistory(direction, el.value, selStart, selEnd, promptHistoryIdxRef.current)) {
+        const history = buildPromptHistory(messages, sentPromptHistoryRef.current);
+        const stepped = stepPromptHistory(
+          {
+            history,
+            index: promptHistoryIdxRef.current,
+            draft: promptHistoryDraftRef.current,
+            value: el.value,
+          },
+          direction,
+        );
+        if (stepped.changed) {
+          event.preventDefault();
+          promptHistoryIdxRef.current = stepped.index;
+          promptHistoryDraftRef.current = stepped.draft;
+          setInput(stepped.value);
+          const nextPos = stepped.value.length;
+          window.requestAnimationFrame(() => {
+            composerInputRef.current?.setSelectionRange(nextPos, nextPos);
+          });
+        }
+      }
+      return;
+    }
+    if (event.key !== "Enter") return;
     if (uiPrefs.send_key === "ctrl_enter") {
       if (!(event.ctrlKey || event.metaKey)) return;
     } else if (event.shiftKey) {
@@ -3245,13 +3414,13 @@ export function App() {
               type="button"
               className="v2-new-chat-btn"
               onClick={resetConversation}
-              title={`${t(language, "nav.newChat")} (Ctrl+N)`}
+              title={`${t(language, "nav.newChat")} (${formatKeyComboCompact(resolvedShortcuts.new_chat)})`}
             >
               <span className="v2-new-chat-left">
                 <PlusIcon width={15} height={15} />
                 <span>{t(language, "nav.newChat")}</span>
               </span>
-              <span className="v2-kbd-hint">Ctrl+N</span>
+              <span className="v2-kbd-hint">{formatKeyComboCompact(resolvedShortcuts.new_chat)}</span>
             </button>
             <div className="v2-search-box">
               <SearchIcon className="v2-search-icon" width={14} height={14} />
@@ -3264,7 +3433,11 @@ export function App() {
                 placeholder={t(language, "nav.searchPlaceholder")}
                 aria-label={t(language, "nav.searchAria")}
               />
-              {!sessionQuery && <kbd className="v2-kbd-hint">Ctrl+K</kbd>}
+              {!sessionQuery && (
+                <kbd className="v2-kbd-hint">
+                  {formatKeyComboCompact(resolvedShortcuts.search_sessions)}
+                </kbd>
+              )}
             </div>
           </div>
 
@@ -3899,7 +4072,8 @@ export function App() {
                 <ComposerBar
                   language={language}
                   input={input}
-                  onInputChange={setInput}
+                  textareaRef={composerInputRef}
+                  onInputChange={handleComposerInputChange}
                   onSubmit={onSubmit}
                   onKeyDown={onComposerKeyDown}
                   onStop={stopGenerating}
@@ -3952,6 +4126,7 @@ export function App() {
                   onRemoveAttachment={(id) => void handleRemoveAttachment(id)}
                   contextStats={activeSessionStats}
                   autoCompactTokens={autoCompactTokens}
+                  modelMaxTokens={activeModelContextLimit.maxTokens}
                   compacting={compacting}
                   onManualCompact={() => void handleCompactNow()}
                 />
@@ -4225,6 +4400,8 @@ export function App() {
         onHarnessSettingsUpdated={handleHarnessSettingsUpdated}
         autoCompactTokens={autoCompactTokens}
         compactPresets={thresholdPresets}
+        modelContextLimit={activeModelContextLimit}
+        desktopTerminalAvailable={desktopTerminalAvailable}
         onCompactThresholdChange={(tokens) => void handleChangeCompactThreshold(tokens)}
         health={health}
         modelRegistry={modelRegistry}

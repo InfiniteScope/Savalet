@@ -588,3 +588,54 @@ test("Harness settings, storage analytics, safe maintenance, and session archivi
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test("Harness shortcuts overrides validate, persist, delete single keys, and reset independently", () => {
+  const dir = makeTempDir("savalet-harness-shortcuts-");
+  try {
+    const filePath = join(dir, "harness-settings.json");
+    const store = createHarnessSettingsStore({ file_path: filePath });
+    assert.deepEqual(store.getSnapshot().shortcuts, {});
+
+    const updated = store.update({
+      shortcuts: {
+        new_chat: "Mod+Shift+N",
+        toggle_left_sidebar: "Alt+B",
+      },
+    });
+    assert.deepEqual(updated.shortcuts, {
+      new_chat: "Mod+Shift+N",
+      toggle_left_sidebar: "Alt+B",
+    });
+
+    // 重新加载磁盘文件应保持自定义快捷键
+    const reloaded = createHarnessSettingsStore({ file_path: filePath }).getSnapshot();
+    assert.deepEqual(reloaded.shortcuts, {
+      new_chat: "Mod+Shift+N",
+      toggle_left_sidebar: "Alt+B",
+    });
+
+    // 传入 null 或空串可单条恢复默认，不影响其它绑定
+    const clearedOne = store.update({
+      shortcuts: { new_chat: null },
+    });
+    assert.deepEqual(clearedOne.shortcuts, { toggle_left_sidebar: "Alt+B" });
+
+    // 仅重置 shortcuts 不影响 instructions
+    store.update({ instructions: { tone: "concise" } });
+    const resetShortcuts = store.reset("shortcuts");
+    assert.deepEqual(resetShortcuts.shortcuts, {});
+    assert.equal(resetShortcuts.instructions.tone, "concise");
+
+    // 非法 patch 校验
+    assert.equal(parseHarnessSettingsPatch({ shortcuts: "Mod+N" }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ shortcuts: { BadKey: "Mod+N" } }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ shortcuts: { new_chat: 123 } }).ok, false);
+    assert.equal(parseHarnessSettingsPatch({ shortcuts: { new_chat: "Mod+\u0007" } }).ok, false);
+    assert.deepEqual(
+      parseHarnessSettingsPatch({ shortcuts: { new_chat: "Mod+N", search_sessions: null } }),
+      { ok: true, patch: { shortcuts: { new_chat: "Mod+N", search_sessions: null } } },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

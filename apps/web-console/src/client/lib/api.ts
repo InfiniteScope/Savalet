@@ -1730,7 +1730,7 @@ export async function saveHarnessSettings(
 }
 
 export async function resetHarnessSettings(
-  section?: "instructions" | "orchestration" | "safety" | "all",
+  section?: "instructions" | "orchestration" | "safety" | "shortcuts" | "all",
 ): Promise<{
   settings: HarnessSettingsSnapshot;
   reset: boolean;

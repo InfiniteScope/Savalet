@@ -780,8 +780,8 @@ export function normalizeAppConfig(
       auto_compact_tokens: integerOf(
         env.SAVALET_AUTO_COMPACT_TOKENS ?? compactRaw.auto_compact_tokens,
         64_000,
-        16_000,
-        128_000,
+        0,
+        2_000_000,
       ),
       tail_budget_tokens: integerOf(
         env.SAVALET_COMPACT_TAIL_TOKENS ?? compactRaw.tail_budget_tokens,

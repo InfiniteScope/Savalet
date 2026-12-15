@@ -6673,7 +6673,13 @@ export async function createSavaletServer(
         if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         const requested = body.value.section;
         if (requested !== undefined) {
-          if (requested !== "instructions" && requested !== "orchestration" && requested !== "safety" && requested !== "all") {
+          if (
+            requested !== "instructions" &&
+            requested !== "orchestration" &&
+            requested !== "safety" &&
+            requested !== "shortcuts" &&
+            requested !== "all"
+          ) {
             return sendFailure(res, 400, "INVALID_ARGUMENTS", { field: "section" });
           }
           section = requested;

@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
+import type { ChangeEvent, FormEvent, KeyboardEvent, RefObject } from "react";
 import type {
   ChatInteractionMode,
   ChatModelOverride,
@@ -20,12 +20,14 @@ import type {
 } from "../lib/types.ts";
 import { CheckIcon, ArrowUpIcon, ChevronDownIcon, FolderIcon, PlusIcon, StopIcon } from "./icons.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
+import { formatContextTokensShort } from "../lib/context-limits.ts";
 import { t } from "../lib/i18n.ts";
 import type { UiLanguage } from "../lib/theme.ts";
 
 export interface ComposerBarProps {
   language?: UiLanguage;
   input: string;
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
   onInputChange: (value: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -67,6 +69,7 @@ export interface ComposerBarProps {
   onRemoveAttachment: (attachmentId: string) => void;
   contextStats: SessionContextStats | null;
   autoCompactTokens: number;
+  modelMaxTokens?: number;
   compacting: boolean;
   onManualCompact: () => void;
 }
@@ -78,6 +81,7 @@ const GAUGE_ARC_LEN = 44.77; // 270 deg of r=9.5 circle
 export function ComposerBar({
   language = "zh",
   input,
+  textareaRef,
   onInputChange,
   onSubmit,
   onKeyDown,
@@ -116,6 +120,7 @@ export function ComposerBar({
   onRemoveAttachment,
   contextStats,
   autoCompactTokens,
+  modelMaxTokens = 128_000,
   compacting,
   onManualCompact,
 }: ComposerBarProps) {
@@ -156,10 +161,12 @@ export function ComposerBar({
 
   const activeTokens = contextStats?.active_tokens ?? 0;
   const thresholdTokens = contextStats?.threshold_tokens ?? autoCompactTokens;
-  const ratio = thresholdTokens > 0 ? Math.min(1, activeTokens / thresholdTokens) : 0;
+  const autoCompactOff = thresholdTokens <= 0;
+  const gaugeDenom = autoCompactOff ? Math.max(16_000, modelMaxTokens) : thresholdTokens;
+  const ratio = gaugeDenom > 0 ? Math.min(1, activeTokens / gaugeDenom) : 0;
   const pct = Math.round(ratio * 100);
   const nearLimit = pct >= 80;
-  const remainTokens = Math.max(0, thresholdTokens - activeTokens);
+  const remainTokens = Math.max(0, gaugeDenom - activeTokens);
   const filledArc = (GAUGE_ARC_LEN * pct) / 100;
   const needleDeg = -135 + (270 * pct) / 100;
 
@@ -263,6 +270,7 @@ export function ComposerBar({
           ) : null}
 
           <textarea
+            ref={textareaRef}
             className="v2-composer-input"
             rows={1}
             value={input}
@@ -406,7 +414,15 @@ export function ComposerBar({
                     className={`v2-ctx-gauge-btn${openMenu === "ctx" ? " open" : ""}${nearLimit ? " near-limit" : ""}`}
                     aria-haspopup="dialog"
                     aria-expanded={openMenu === "ctx"}
-                    title={`上下文占用 ${pct}%（${Math.round(activeTokens / 1000)}k / ${Math.round(thresholdTokens / 1000)}k）· 点击查看数值与手动压缩`}
+                    title={
+                      autoCompactOff
+                        ? (language === "en"
+                            ? `Auto-compaction off · ${activeTokens.toLocaleString()} tokens used · Click to compact manually`
+                            : `自动压缩已关闭 · 当前 ${activeTokens.toLocaleString()} tokens · 点击查看详情与手动压缩`)
+                        : (language === "en"
+                            ? `Context ${pct}% (${formatContextTokensShort(activeTokens, "en")} / ${formatContextTokensShort(thresholdTokens, "en")}) · Click to inspect or compact`
+                            : `上下文占用 ${pct}%（${formatContextTokensShort(activeTokens, "zh")} / ${formatContextTokensShort(thresholdTokens, "zh")}）· 点击查看数值与手动压缩`)
+                    }
                     onClick={() => setOpenMenu(openMenu === "ctx" ? null : "ctx")}
                   >
                     <svg className="v2-ctx-gauge-svg" viewBox="0 0 28 28" aria-hidden="true">
@@ -467,17 +483,25 @@ export function ComposerBar({
                         <div className="v2-ctx-stat-row">
                           <span>已用 Token</span>
                           <span className="v2-ctx-stat-val">
-                            {activeTokens.toLocaleString()} / {thresholdTokens.toLocaleString()}
+                            {autoCompactOff
+                              ? `${activeTokens.toLocaleString()} tokens`
+                              : `${activeTokens.toLocaleString()} / ${thresholdTokens.toLocaleString()}`}
                           </span>
                         </div>
                         <div className="v2-ctx-stat-row">
-                          <span>剩余可用</span>
-                          <span className="v2-ctx-stat-val">{remainTokens.toLocaleString()} tokens</span>
+                          <span>{autoCompactOff ? "模型参考上限" : "剩余可用"}</span>
+                          <span className="v2-ctx-stat-val">
+                            {autoCompactOff
+                              ? `${gaugeDenom.toLocaleString()} tokens`
+                              : `${remainTokens.toLocaleString()} tokens`}
+                          </span>
                         </div>
                         <div className="v2-ctx-stat-row">
                           <span>自动压缩阈值</span>
                           <span className="v2-ctx-stat-val">
-                            {Math.round(thresholdTokens / 1000)}k（可在设置调整）
+                            {autoCompactOff
+                              ? "已关闭（仅手动压缩）"
+                              : `${formatContextTokensShort(thresholdTokens, language)}（可在设置调整）`}
                           </span>
                         </div>
                       </div>

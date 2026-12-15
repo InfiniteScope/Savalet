@@ -219,7 +219,7 @@ export const I18N_MESSAGES = {
     "settings.models.heading": "模型与 RAG",
     "settings.models.subtitle": "大语言模型、向量、重排与检索参数。",
     "settings.shortcuts.heading": "快捷键",
-    "settings.shortcuts.subtitle": "高频工作台快捷键速查。",
+    "settings.shortcuts.subtitle": "自定义工作台快捷键，并支持上下键回溯历史提问。",
   },
   en: {
     // Topbar & window controls
@@ -433,7 +433,7 @@ export const I18N_MESSAGES = {
     "settings.models.heading": "Models & RAG",
     "settings.models.subtitle": "LLM, embedding, rerank, and retrieval tuning.",
     "settings.shortcuts.heading": "Shortcuts",
-    "settings.shortcuts.subtitle": "Essential keyboard shortcuts.",
+    "settings.shortcuts.subtitle": "Customize workspace shortcuts and recall prompt history with ↑ / ↓.",
   },
 } as const;
 

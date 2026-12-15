@@ -65,6 +65,11 @@ export interface HarnessOnboardingSettings {
   getting_started_seen: boolean;
 }
 
+/** 用户自定义的全局快捷键覆盖映射（动作 ID → 规范组合键，如 `Mod+B`；未列出则使用内置默认）。 */
+export type HarnessShortcutsSettings = Record<string, string>;
+/** 局部更新时允许传 `null` 或空字符串以恢复对应动作的默认快捷键。 */
+export type HarnessShortcutsPatch = Record<string, string | null>;
+
 export interface HarnessSettingsSnapshot {
   schema_version: "savalet.harness_settings.v1";
   updated_at: string;
@@ -72,6 +77,7 @@ export interface HarnessSettingsSnapshot {
   orchestration: HarnessOrchestrationSettings;
   safety: HarnessSafetySettings;
   onboarding: HarnessOnboardingSettings;
+  shortcuts: HarnessShortcutsSettings;
 }
 
 export interface HarnessSettingsPatch {
@@ -79,13 +85,19 @@ export interface HarnessSettingsPatch {
   orchestration?: Partial<HarnessOrchestrationSettings>;
   safety?: Partial<HarnessSafetySettings>;
   onboarding?: Partial<HarnessOnboardingSettings>;
+  shortcuts?: HarnessShortcutsPatch;
 }
 
 export type ParseHarnessSettingsPatchResult =
   | { ok: true; patch: HarnessSettingsPatch }
   | { ok: false; field: string; message: string };
 
-export type HarnessSettingsSection = "instructions" | "orchestration" | "safety" | "all";
+export type HarnessSettingsSection =
+  | "instructions"
+  | "orchestration"
+  | "safety"
+  | "shortcuts"
+  | "all";
 
 export interface HarnessSettingsStore {
   getSnapshot(): HarnessSettingsSnapshot;
@@ -128,6 +140,12 @@ export const DEFAULT_HARNESS_SAFETY: HarnessSafetySettings = {
 export const DEFAULT_HARNESS_ONBOARDING: HarnessOnboardingSettings = {
   getting_started_seen: false,
 };
+
+export const DEFAULT_HARNESS_SHORTCUTS: HarnessShortcutsSettings = {};
+
+const SHORTCUT_ACTION_ID_RE = /^[a-z][a-z0-9_]{1,40}$/;
+const SHORTCUT_COMBO_RE = /^[A-Za-z0-9+\-,./;'[\]\\`= ]{1,40}$/;
+const MAX_SHORTCUT_OVERRIDES = 32;
 
 const VALID_TONES: ReadonlySet<string> = new Set(["partner", "concise", "deep", "academic"]);
 const VALID_LANGS: ReadonlySet<string> = new Set(["auto", "zh", "en"]);
@@ -257,6 +275,31 @@ export function normalizeHarnessOnboarding(
   };
 }
 
+export function normalizeHarnessShortcuts(
+  raw: unknown,
+  base: HarnessShortcutsSettings = DEFAULT_HARNESS_SHORTCUTS,
+): HarnessShortcutsSettings {
+  if (!isRecord(raw)) return { ...base };
+  const next: HarnessShortcutsSettings = { ...base };
+  for (const [actionId, value] of Object.entries(raw)) {
+    if (!SHORTCUT_ACTION_ID_RE.test(actionId)) continue;
+    if (value === null) {
+      delete next[actionId];
+      continue;
+    }
+    if (typeof value !== "string") continue;
+    const cleaned = value.trim();
+    if (cleaned.length === 0) {
+      delete next[actionId];
+      continue;
+    }
+    if (!SHORTCUT_COMBO_RE.test(cleaned)) continue;
+    if (!(actionId in next) && Object.keys(next).length >= MAX_SHORTCUT_OVERRIDES) continue;
+    next[actionId] = cleaned;
+  }
+  return next;
+}
+
 export function parseHarnessSettingsPatch(raw: unknown): ParseHarnessSettingsPatchResult {
   if (!isRecord(raw)) {
     return { ok: false, field: "body", message: "请求体必须是 JSON 对象" };
@@ -304,6 +347,51 @@ export function parseHarnessSettingsPatch(raw: unknown): ParseHarnessSettingsPat
     }
     patch.onboarding = onboarding;
   }
+  if (raw.shortcuts !== undefined) {
+    if (!isRecord(raw.shortcuts)) {
+      return { ok: false, field: "shortcuts", message: "shortcuts 必须是对象" };
+    }
+    const shortcuts: HarnessShortcutsPatch = {};
+    let entryCount = 0;
+    for (const [key, value] of Object.entries(raw.shortcuts)) {
+      if (!SHORTCUT_ACTION_ID_RE.test(key)) {
+        return {
+          ok: false,
+          field: `shortcuts.${key}`,
+          message: `非法的快捷键动作 ID：${key}`,
+        };
+      }
+      entryCount += 1;
+      if (entryCount > MAX_SHORTCUT_OVERRIDES) {
+        return {
+          ok: false,
+          field: "shortcuts",
+          message: `自定义快捷键条目不能超过 ${MAX_SHORTCUT_OVERRIDES} 项`,
+        };
+      }
+      if (value === null) {
+        shortcuts[key] = null;
+        continue;
+      }
+      if (typeof value !== "string") {
+        return {
+          ok: false,
+          field: `shortcuts.${key}`,
+          message: "快捷键绑定必须是字符串或 null",
+        };
+      }
+      const trimmed = value.trim();
+      if (trimmed.length > 0 && !SHORTCUT_COMBO_RE.test(trimmed)) {
+        return {
+          ok: false,
+          field: `shortcuts.${key}`,
+          message: `快捷键组合格式不合法：${trimmed}`,
+        };
+      }
+      shortcuts[key] = trimmed;
+    }
+    patch.shortcuts = shortcuts;
+  }
   return { ok: true, patch };
 }
 
@@ -333,6 +421,7 @@ export function createHarnessSettingsStore(
       onboarding: {
         getting_started_seen: assumeGettingStartedSeen,
       },
+      shortcuts: { ...DEFAULT_HARNESS_SHORTCUTS },
     };
   }
 
@@ -360,6 +449,7 @@ export function createHarnessSettingsStore(
           onboarding: hasExplicitOnboarding
             ? normalizeHarnessOnboarding(parsed.onboarding)
             : fallbackOnboarding,
+          shortcuts: normalizeHarnessShortcuts(parsed.shortcuts),
         };
       }
     } catch {
@@ -385,6 +475,7 @@ export function createHarnessSettingsStore(
       orchestration: { ...state.orchestration },
       safety: { ...state.safety },
       onboarding: { ...state.onboarding },
+      shortcuts: { ...state.shortcuts },
     };
   }
 
@@ -409,6 +500,9 @@ export function createHarnessSettingsStore(
         onboarding: patch.onboarding
           ? normalizeHarnessOnboarding(patch.onboarding, state.onboarding)
           : { ...state.onboarding },
+        shortcuts: patch.shortcuts
+          ? normalizeHarnessShortcuts(patch.shortcuts, state.shortcuts)
+          : { ...state.shortcuts },
       };
       // 先原子落盘再发布内存态，避免写入失败时内存被脏改。
       persistSnapshot(candidate);

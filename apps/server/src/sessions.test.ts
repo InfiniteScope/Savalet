@@ -365,3 +365,49 @@ test("HTTP session APIs enforce owner-only access, inject multi-turn history int
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("auto_compact_tokens supports 0 (disabled) and custom values up to model max", async () => {
+  const config = normalizeAppConfig({
+    context_compaction: {
+      enabled: true,
+      auto_compact_tokens: 0,
+      tail_budget_tokens: 4_000,
+      min_tail_turns: 2,
+      max_summary_tokens: 1024,
+    },
+  });
+  assert.equal(config.context_compaction.auto_compact_tokens, 0);
+
+  const store = createSessionStore({
+    persist: false,
+    compaction: config.context_compaction,
+  });
+  assert.equal(store.getSettings().auto_compact_tokens, 0);
+
+  // 写入多轮较长对话：阈值为 0 时必须禁用自动压缩，但仍允许手动压缩。
+  const bigChunk = "长上下文测试内容。".repeat(200);
+  for (let i = 1; i <= 5; i += 1) {
+    store.recordExchange("sess_zero_threshold", {
+      user_message: `第 ${i} 轮：${bigChunk}`,
+      user_created_at: `2026-12-15T10:0${i}:00.000Z`,
+      answer: sampleAnswer(`回答 ${i}：${bigChunk}`),
+    });
+  }
+
+  const projZero = store.projectContext("sess_zero_threshold");
+  assert.equal(projZero.stats.threshold_tokens, 0);
+  assert.equal(projZero.stats.usage_ratio, 0);
+  assert.equal(projZero.stats.needs_compaction, false);
+
+  const autoSkip = await store.compactSession("sess_zero_threshold", { mode: "auto" });
+  assert.equal(autoSkip.compacted, false);
+
+  const manualOk = await store.compactSession("sess_zero_threshold", { mode: "manual" });
+  assert.equal(manualOk.compacted, true);
+
+  // 支持任意正整数直至大上下文上限（如 256k / 1M），负值钳位到 0。
+  assert.equal(store.updateSettings({ auto_compact_tokens: 256_000 }).auto_compact_tokens, 256_000);
+  assert.equal(store.updateSettings({ auto_compact_tokens: 1_000_000 }).auto_compact_tokens, 1_000_000);
+  assert.equal(store.updateSettings({ auto_compact_tokens: 12_345 }).auto_compact_tokens, 12_345);
+  assert.equal(store.updateSettings({ auto_compact_tokens: -50 }).auto_compact_tokens, 0);
+});

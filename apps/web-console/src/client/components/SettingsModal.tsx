@@ -9,7 +9,8 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { settingsDestinations } from "../lib/settings-search.ts";
-import { saveHarnessSettings } from "../lib/api.ts";
+import { resetHarnessSettings, saveHarnessSettings } from "../lib/api.ts";
+import type { ActiveModelContextLimit } from "../lib/context-limits.ts";
 import { t, type I18nKey } from "../lib/i18n.ts";
 import type { FontScale, ThemeMode, UiLanguage } from "../lib/theme.ts";
 import type { UiPreferences } from "../lib/ui-prefs.ts";
@@ -19,6 +20,7 @@ import type {
   DefaultPermissionMode,
   HarnessSafetySettings,
   HarnessSettingsSnapshot,
+  HarnessShortcutsPatch,
   HealthPayload,
   KnowledgePartitionInfo,
   ModelRegistrySnapshot,
@@ -87,6 +89,8 @@ export interface SettingsModalProps {
   onHarnessSettingsUpdated: (next: HarnessSettingsSnapshot) => void;
   autoCompactTokens: number;
   compactPresets: number[];
+  modelContextLimit?: ActiveModelContextLimit;
+  desktopTerminalAvailable?: boolean;
   onCompactThresholdChange: (tokens: number) => void;
   health: HealthPayload | null;
   modelRegistry: ModelRegistrySnapshot | null;
@@ -351,6 +355,8 @@ export function SettingsModal({
   onHarnessSettingsUpdated,
   autoCompactTokens,
   compactPresets,
+  modelContextLimit,
+  desktopTerminalAvailable = false,
   onCompactThresholdChange,
   health,
   modelRegistry,
@@ -440,6 +446,28 @@ export function SettingsModal({
     typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8787";
   const mcpEndpoint = `${origin}/mcp`;
   const briefEndpoint = `${origin}/api/context/brief`;
+
+  async function patchShortcuts(patch: HarnessShortcutsPatch) {
+    if (!canManage) return;
+    try {
+      const res = await saveHarnessSettings({ shortcuts: patch });
+      onHarnessSettingsUpdated(res.settings);
+      onNotify?.(language === "en" ? "Shortcut updated" : "快捷键已更新");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `保存快捷键失败：${err.message}` : "保存快捷键失败");
+    }
+  }
+
+  async function resetAllShortcuts() {
+    if (!canManage) return;
+    try {
+      const res = await resetHarnessSettings("shortcuts");
+      onHarnessSettingsUpdated(res.settings);
+      onNotify?.(language === "en" ? "Shortcuts reset to defaults" : "已恢复全部快捷键为默认");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认快捷键失败");
+    }
+  }
 
   async function patchSafety(patch: Partial<HarnessSafetySettings>, toastText: string) {
     if (!canManage || savingSafety) return;
@@ -983,7 +1011,15 @@ export function SettingsModal({
 
             {/* ---------- 3. 键盘快捷键 ---------- */}
             {resolvedTab === "shortcuts" ? (
-              <ShortcutsSettingsPanel sendKeyMode={uiPrefs.send_key} />
+              <ShortcutsSettingsPanel
+                sendKeyMode={uiPrefs.send_key}
+                language={language}
+                canManage={canManage}
+                desktopTerminalAvailable={desktopTerminalAvailable}
+                {...(effectiveHarness.shortcuts ? { customShortcuts: effectiveHarness.shortcuts } : {})}
+                onSaveShortcuts={patchShortcuts}
+                onResetAllShortcuts={resetAllShortcuts}
+              />
             ) : null}
 
             {/* ---------- 4. 模型与 RAG ---------- */}
@@ -1018,6 +1054,8 @@ export function SettingsModal({
                 onUpdated={onHarnessSettingsUpdated}
                 autoCompactTokens={autoCompactTokens}
                 compactPresets={compactPresets}
+                {...(modelContextLimit ? { modelContextLimit } : {})}
+                language={language}
                 onCompactThresholdChange={onCompactThresholdChange}
                 health={health}
                 {...(onNotify ? { onNotify } : {})}
