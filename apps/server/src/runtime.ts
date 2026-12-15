@@ -153,7 +153,10 @@ export async function createDefaultAppServices(
             webConfig: SavaletAppConfig["web_tools"],
             options?: Record<string, unknown>,
           ) => WebToolsService
-        )(config.web_tools);
+        )(config.web_tools, {
+          feed_search: async (topics: readonly string[]) =>
+            (await import("./discovery.ts")).searchRecentPosts(config.web_tools, topics),
+        });
       }
     } catch {
       // 联网工具不可用时，WEB_SEARCH 会安全降级。

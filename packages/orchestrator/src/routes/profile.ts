@@ -1,9 +1,11 @@
 import type { CorpusProfile, Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, evaluatePolicy, redactText } from "@savalet/policy-core";
-import { buildAgentProfileMarkdown } from "@savalet/profile-user";
+import { allBuiltinDomainScopes, buildAgentProfileMarkdown, formatOwnerPortrait, isCurrentInterest, isLesson, matchesLesson, parseLesson } from "@savalet/profile-user";
+import { profileQueryKind } from "@savalet/router";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import {
   loadOwnerProfileContext,
+  profileContext,
   resolveUserProfileScopeFilter,
   resolveWorkspaceScope,
 } from "../profile-context.ts";
@@ -340,13 +342,7 @@ export async function handleCorpusProfile(
  * 与 router 的 DIRECT_QUERY 规则保持同一语义：写入型“记住…”或访客诱导导出不在此列。
  */
 export function detectUserProfileIntent(message: unknown): boolean {
-  const text = typeof message === "string" ? message : "";
-  if (text.length === 0) return false;
-  return (
-    /(偏好|用户画像|user_profile|画像)[^。！？\n]{0,12}(是什么|有哪些|哪些|什么|清单|导出|查询|查看|列出|显示)|(导出|列出|查看|查询|显示|告诉我)[^。！？\n]{0,16}(偏好|用户画像|user_profile|画像)/i.test(
-      text,
-    )
-  );
+  return profileQueryKind(message) !== null;
 }
 
 /** 主人显式查询/导出 user_profile：零模型结构化直出。 */
@@ -373,7 +369,13 @@ export async function handleUserProfileDirectQuery(
     };
   }
 
-  const scopeFilter = resolveUserProfileScopeFilter(ctx);
+  ctx = profileContext(ctx, deps);
+  const kind = profileQueryKind(ctx.message);
+  const recap = kind === "experience" || kind === "memory" || kind === "interest" || kind === "basis";
+  const workspace = resolveWorkspaceScope(ctx);
+  const scopeFilter = recap
+    ? ["global", ...allBuiltinDomainScopes(), ...(workspace?.startsWith("ws:") ? [workspace] : [])]
+    : resolveUserProfileScopeFilter(ctx);
   try {
     const exported = await traceStep(
       deps,
@@ -393,6 +395,7 @@ export async function handleUserProfileDirectQuery(
         deps.userProfile!.exportProfile(ctx, {
           scope_filter: scopeFilter,
           include_drafts: false,
+          ...(recap ? { omit_markdown: true } : {}),
         }),
     );
     const entries = (Array.isArray(exported.entries) ? exported.entries : []).filter(
@@ -401,6 +404,35 @@ export async function handleUserProfileDirectQuery(
         entry.visibility === "owner-private" &&
         entry.status === "active",
     );
+    if (kind === "experience") {
+      const hits = entries.filter(e => isLesson(e.key) && (e.scope === workspace ||
+        (e.scope === "global" && e.key.startsWith("episode_"))) && matchesLesson(e, ctx.message))
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 3);
+      return {
+        text: hits.length ? hits.map(e => {
+          const reason = e.key.startsWith("decision_") && e.value === parseLesson(e.evidence.excerpt)?.value
+            ? e.evidence.excerpt : e.value;
+          const safe = redactText(reason).replace(/\s+/g, " ").replace(/[\\`*_{}[\]()<>#!|]/g, "\\$&");
+          return "- 记录于 " + e.created_at.slice(0, 10) + " · " + safe;
+        }).join("\n") : "当前范围内没有匹配的已确认记录。可以选择对应项目，或在用户画像中查看待审建议。",
+        evidence_ids: [], content_version: "user_profile:" + exported.exported_at,
+        warnings: hits.length ? [] : ["USER_PROFILE_EMPTY"],
+      };
+    }
+    if (recap) {
+      const items = entries.filter(entry =>
+        scopeFilter.includes(entry.scope) && isCurrentInterest(entry, deps.now?.()) &&
+        (kind !== "interest" || entry.category === "interest"));
+      const subject = kind === "interest" ? "兴趣" : "偏好";
+      return {
+        text: items.length
+          ? redactText(formatOwnerPortrait(items, kind))
+          : `当前范围内还没有已确认的${subject}。你可以在用户画像中查看待确认的草稿。`,
+        evidence_ids: [],
+        content_version: `user_profile:${exported.exported_at}`,
+        warnings: items.length ? [] : ["USER_PROFILE_EMPTY"],
+      };
+    }
     const scopeLabel = scopeFilter.join(" + ");
     const renderedMarkdown =
       typeof exported.markdown_snippet === "string" && exported.markdown_snippet.trim().length > 0
@@ -414,7 +446,7 @@ export async function handleUserProfileDirectQuery(
             )
           : "";
     const text =
-      entries.length === 0
+      !renderedMarkdown.trim()
         ? `用户偏好（作用域：${scopeLabel}）：\n当前作用域下没有已确认的偏好条目。`
         : renderedMarkdown;
     return {

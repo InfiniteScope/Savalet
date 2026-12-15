@@ -1,3 +1,4 @@
+import { webAvailable } from "../web-intent.ts";
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { GatewayResponse, GatewayToolSpec, PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
@@ -5,6 +6,7 @@ import { budgetForRoute, isSmallTalkMessage } from "@savalet/router";
 import {
   EMPTY_OWNER_PROFILE_CONTEXT,
   expandOwnerQueryWithAliases,
+  isOwnerPersonalStatement,
   loadOwnerProfileContext,
   type LoadedOwnerProfileContext,
 } from "../profile-context.ts";
@@ -66,11 +68,29 @@ function canAutoEscalateToWork(
     deps.allowWorkEscalation !== false &&
     Boolean(deps.llm) &&
     mode !== "small_talk" &&
+    !(mode === "follow_up" && /例子|举例|一句话|简短|口语化/.test(ctx.message)) &&
     !isSecretQuery(ctx.message);
 }
 
+function conversationGuidance(ctx: RequestContext, deps: OrchestratorDeps): string[] {
+  if (ctx.viewer.role !== "owner" || ctx.strict_grounding || ctx.message.length > 72 ||
+      deps.harnessConfig?.tone === "deep" || deps.harnessConfig?.tone === "academic" ||
+      /详细|深入|展开|举.{0,2}(?:几|两|三|多个|\d+).{0,5}例|多个例子|完整|长文|分步|写代码|逐步|不要举例|不用举例/.test(ctx.message)) return [];
+  if (/举.{0,15}例|给.{0,6}例子|来个例子/.test(ctx.message) && isConversationalFollowUp(ctx))
+    return ["本轮只讲一个贴近日常的例子，点明它与上文的对应关系就结束。不要第二个例子、方案清单或额外建议。"];
+  if (/^(?:什么是|怎么理解|如何理解|请解释)|是什么[呢啊?？。]*$/.test(ctx.message))
+    return ["默认用一两小段讲清当前概念，约 150 字。若有举例偏好，用一个短例子。除非用户要求，不扩展到相关概念、解决方案或面试知识点。"];
+  return [];
+}
+
 async function loadCapabilityNotes(ctx: RequestContext, deps: OrchestratorDeps): Promise<readonly string[]> {
-  return ctx.viewer.role === "owner" ? await (deps.agentLoopNotes?.(ctx).catch(() => []) ?? []) : [];
+  if (ctx.viewer.role !== "owner") return [];
+  const needsWorkspace = !!ctx.location?.workspace_id ||
+    /工具|能力|你(?:能|可以|会)|权限|工作区|文件|目录|笔记|项目|读写|保存|导出|创建|修改|写入|生成|编辑|代码|实现/.test(ctx.message);
+  const tools = needsWorkspace ? await (deps.agentLoopNotes?.(ctx).catch(() => []) ?? []) : [];
+  return [...tools, webAvailable(ctx, deps)
+    ? "联网检索由系统单独调度，本轮没有网页结果。不要声称无法联网，也不要假装已查过或给出未经核实的最新排名。"
+    : "本轮未启用联网检索，不承诺能立即上网。"];
 }
 
 async function maybeEscalateToWork(
@@ -147,7 +167,7 @@ export function isStrictLocalFileQuery(message: string): boolean {
 }
 
 const FOLLOW_UP_REACTION_PATTERN =
-  /^(?:感觉|我觉得|我感觉|我猜|看来|听起来|好像|似乎|确实|有道理|很有道理|不太认同|不对吧|但是|不过|可是|那(?:这个|这样|它|岂不是|也就是说)|这样(?:的话|看来)|也就是说|换句话说|展开(?:说说|讲讲)|详细(?:说说|讲讲)|能举个例子|举个例子|再通俗|通俗点|白话一点|你觉得|你怎么看|为什么这么说|具体指什么|还有吗|然后呢|继续|说得对|确实如此|确实是|嗯[，,。！!]?|i\s+feel|i\s+think|sounds\s+like|makes\s+sense|fair\s+enough|wait\b|but\s+|so\s+basically|can\s+you\s+elaborate|give\s+me\s+an\s+example|what\s+do\s+you\s+think|why\s+is\s+that)/i;
+  /^(?:感觉|我觉得|我感觉|我猜|看来|听起来|好像|似乎|确实|有道理|很有道理|不太认同|不对吧|但是|不过|可是|那(?:这个|这样|它|岂不是|也就是说)|这样(?:的话|看来)|也就是说|换句话说|展开(?:说说|讲讲)|详细(?:说说|讲讲)|能举个例子|举(?:个|一个|两|几|一|现实|生活|中|的|具体|实际|简单|小){0,12}例|给个例子|再通俗|通俗点|白话一点|你觉得|你怎么看|为什么这么说|具体指什么|还有吗|然后呢|继续|说得对|确实如此|确实是|嗯[，,。！!]?|i\s+feel|i\s+think|sounds\s+like|makes\s+sense|fair\s+enough|wait\b|but\s+|so\s+basically|can\s+you\s+elaborate|give\s+me\s+an\s+example|what\s+do\s+you\s+think|why\s+is\s+that)/i;
 
 const EXPLICIT_LOOKUP_INTENT_PATTERN =
   /(查一下|搜一下|检索|找一下|翻一下|看看(?:书房|博客|文章|笔记|库)|原文|引用|哪篇|有没有写|有没有提到|给我找|列出|目录|文件)/;
@@ -164,6 +184,8 @@ export function isConversationalFollowUp(ctx: RequestContext): boolean {
   if (text.length === 0 || text.length > 64) return false;
   if (isStrictLocalFileQuery(text)) return false;
   if (EXPLICIT_LOOKUP_INTENT_PATTERN.test(text)) return false;
+  if (/^(?:这次|这轮|刚才|上面)?(?:回答)?(?:太长了|太啰嗦了|太学术了|太复杂了)?[，, ]*(?:请|再|说得|讲得)?(?:简洁|精简|简短|详细|通俗|口语化|自然|轻松)(?:一?点|一些|些)(?:吧|就好)?[。！!]*$/.test(text)) return true;
+  if (/^(?:这次|本轮|这回|这条)?(?:不要|不用|别|无需)(?:再)?(?:举例|用例子|类比|展开|列举|解释|给代码)|^(?:请|再)?(?:只)?用一句话(?:说|讲|解释)/.test(text)) return true;
   return FOLLOW_UP_REACTION_PATTERN.test(text);
 }
 
@@ -209,14 +231,15 @@ async function generateConversationalAnswer(
 
   // `loadOwnerProfileContext` 内部对非 owner 固定返回空结构，确保公开访客零画像泄漏。
   const ownerProfile = preloadedProfile ?? (await loadOwnerProfileContext(ctx, deps, warnings));
-  const capabilityNotes = await loadCapabilityNotes(ctx, deps);
+  const capabilityNotes = (mode === "small_talk" || (mode === "follow_up" && !canAutoEscalateToWork(ctx, deps, mode))) && !/(能做什么|可以做什么|会什么|怎么用你)/.test(ctx.message)
+    ? [] : await loadCapabilityNotes(ctx, deps);
   const canEscalate = canAutoEscalateToWork(ctx, deps, mode);
   const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
   const modeGuidance =
     mode === "small_talk"
-      ? "当前为日常问候或轻松寒暄，未检索知识库。请像真人一样自然、简洁、友好地回应，不要机械提及“证据”或编造任何 [ev_xxx] 编号。"
+      ? "当前为日常聊天，未检索知识库。问候和致谢简短回应即可。分享心情时先回应具体感受，别急着列建议或猜测原因。分享兴趣时顺着话题交流，不声称已记住或订阅。遵循本轮口吻要求，不提画像或证据，不编造 [ev_xxx] 编号。"
       : mode === "follow_up"
-        ? "当前是用户顺着上文展开的观点交流或追问，未重复检索无关的本地文档。请紧扣历史对话自然深入探讨、直给观点，不要强拉无关知识库文档，也绝不编造任何 [ev_xxx] 编号。"
+        ? "当前是用户顺着上文展开的观点交流或追问，未重复检索无关的本地文档。若用户纠正了表达方式，优先按本轮要求重答，不声称已永久记住。仅当追问例子时，从熟悉的具体场景讲起，对应到刚才的问题，不先重复定义。紧扣历史对话自然交流，不强拉无关文档或编造 [ev_xxx] 编号。"
         : "当前知识库中未检索到直接相关的记录。若上下文附带了临时附件请直接基于附件回答；否则直接基于你的知识自然、清晰地作答即可——不必在开头套用「未在知识库中找到记录」这类刻板模板，仅当用户明显在找某份具体文章或本地文件时再自然带一句暂未收录。严禁编造任何 [ev_xxx] 编号或假装读过未提供的文件。";
 
   const envelope: PromptEnvelope = {
@@ -232,6 +255,7 @@ async function generateConversationalAnswer(
       ...ownerProfile.domain_suffix,
       ...attachmentsSuffix,
       ...capabilityNotes,
+      ...conversationGuidance(ctx, deps),
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       ...(mode === "general_fallback" ? ["知识库检索结果：0 条命中"] : []),
@@ -331,10 +355,12 @@ export async function handleLocalRag(
   }
 
   // 纯日常问候/闲聊：跳过无意义的知识库关键词检索；开启严格仅限知识库模式或无模型时走 0 Token 导览，否则主人与访客均自然互动。
-  if (isSmallTalkMessage(ctx.message)) {
+  if (isSmallTalkMessage(ctx.message) || isOwnerPersonalStatement(ctx)) {
     if (strictGrounding || !deps.llm) {
       return {
-        text: buildZeroTokenGreeting(isOwner ? "owner" : "guest", strictGrounding),
+        text: isOwnerPersonalStatement(ctx)
+          ? "明白了。你可以在用户画像中查看和管理已确认的偏好与草稿。"
+          : buildZeroTokenGreeting(isOwner ? "owner" : "guest", strictGrounding),
         evidence_ids: [],
         content_version: "none",
         warnings: [],
@@ -588,6 +614,7 @@ export async function handleLocalRag(
       ...ownerProfile.domain_suffix,
       ...attachmentsSuffix,
       ...capabilityNotes,
+      ...conversationGuidance(ctx, deps),
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,

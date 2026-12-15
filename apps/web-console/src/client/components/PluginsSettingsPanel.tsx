@@ -48,7 +48,7 @@ export function PluginsSettingsPanel({ onPluginsChanged }: PluginsSettingsPanelP
     <div className="v2-plug-panel">
       <div className="v2-plug-banner">
         <ShieldIcon />
-        <span>仅官方内置插件 · 绝不开放第三方市场 · 核心安全边界不可关闭</span>
+        <span>仅支持官方插件，安全策略始终生效</span>
       </div>
       {error && (
         <div className="v2-plug-feedback" role="alert">

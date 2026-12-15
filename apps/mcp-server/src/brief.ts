@@ -23,7 +23,7 @@ import {
   redactText,
   type AuditTrail,
 } from "@savalet/policy-core";
-import type { UserProfileService } from "@savalet/profile-user";
+import { classifyScenarioDomain, formatTaskBrief, selectTaskPreferences, type UserProfileService } from "@savalet/profile-user";
 
 /**
  * 单次高密度上下文打包（D019）。
@@ -274,12 +274,16 @@ function dedupe(evidences: readonly Evidence[], limit: number): Evidence[] {
   return result;
 }
 
-async function loadProfileMarkdown(
+export async function loadProfileMarkdown(
   options: ContextBriefOptions,
   ctx: RequestContext,
   scopes: readonly string[],
-  requestedDomain?: string,
-): Promise<string | undefined> {
+  query: string,
+  budget: number,
+  { workspaceId, requestedDomain, allowImplicitWorkspace = false }: {
+    workspaceId?: string; requestedDomain?: string; allowImplicitWorkspace?: boolean;
+  } = {},
+): Promise<{ text: string; truncated: boolean } | undefined> {
   if (!options.profile_user) return undefined;
   if (ctx.viewer.role !== "owner") return undefined;
   // 仅允许公开只读作用域时，绝不拼接画像。
@@ -289,28 +293,39 @@ async function loadProfileMarkdown(
   const decision = policyFor(options, ctx, "profile.user.read");
   if (!decision.allowed) return undefined;
 
-  let scopeFilter = ownerScopes;
+  const workspaces = ownerScopes.filter(s => s.startsWith("ws:"));
+  const workspace = workspaceId
+    ? workspaces.find(s => s === workspaceId || s === `ws:${workspaceId.replace(/^ws[_-]/, "")}`)
+    : allowImplicitWorkspace && workspaces.length === 1 ? workspaces[0] : undefined;
+  let scopeFilter = [...(workspace ? [workspace] : []), "global"];
+  let domain: string = classifyScenarioDomain(query);
   if (typeof requestedDomain === "string" && requestedDomain.trim().length > 0) {
     const raw = requestedDomain.trim().toLowerCase();
     if (raw === "global") {
       scopeFilter = ["global"];
+      domain = "global";
     } else {
       const domainScope = raw.startsWith("domain:") ? raw : `domain:${raw}`;
-      if (/^domain:[a-z0-9_-]{2,40}$/.test(domainScope)) {
-        scopeFilter = ["global", domainScope];
-      }
+      if (!/^domain:[a-z0-9_-]{2,40}$/.test(domainScope)) return undefined;
+      scopeFilter = ["global"];
+      domain = domainScope;
     }
   }
+  if (domain !== "global") scopeFilter.push(domain);
 
   try {
     const exported = await options.profile_user.exportProfile(ctx, {
       scope_filter: scopeFilter,
       include_drafts: false,
+      omit_markdown: true,
     });
-    if (exported.entries.length === 0) return undefined;
-    const snippet = typeof exported.markdown_snippet === "string" ? exported.markdown_snippet : "";
-    const trimmed = snippet.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
+    const entries = selectTaskPreferences(exported.entries, {
+      user_id: ctx.viewer.user_id, query, scopes: scopeFilter, domain, now: Date.parse(ctx.received_at),
+      workspaceScope: workspaceId ? workspace : undefined,
+      small_talk: domain === "domain:casual_chat",
+    });
+    const result = formatTaskBrief(entries, budget);
+    return { ...result, text: redactText(result.text) };
   } catch {
     // 画像不可用时退化：仍然返回证据，不让整次打包失败。
     return undefined;
@@ -385,15 +400,12 @@ export async function buildContextBrief(
   // 1) 画像摘要：严格 active-only，且最多占预算 30%；支持外部 Agent 按场景领域精准拉取。
   const requestedDomain =
     typeof request.domain === "string" ? request.domain : undefined;
-  const profileSource = includeProfile
-    ? await loadProfileMarkdown(options, ctx, scopes, requestedDomain)
-    : undefined;
   const profileBudget = Math.min(MAX_PROFILE_CHARS, Math.floor(maxChars * 0.3));
-  const profileClip = profileSource
-    ? clip(profileSource, profileBudget)
-    : { text: "", truncated: false };
-  if (profileClip.truncated) truncated = true;
-  const userProfileMarkdown = profileClip.text.length > 0 ? profileClip.text : undefined;
+  const profileClip = includeProfile
+    ? await loadProfileMarkdown(options, ctx, scopes, query, profileBudget, { workspaceId, requestedDomain, allowImplicitWorkspace: true })
+    : undefined;
+  if (profileClip?.truncated) truncated = true;
+  const userProfileMarkdown = profileClip?.text || undefined;
 
   // 2) 先固定头部与章节标题，再把剩余预算平均分给证据。
   const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopes.join(", ")}\n`;

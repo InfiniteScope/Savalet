@@ -1,6 +1,19 @@
-# Savalet 验收与对照评测集（工作包 C）
+# Savalet 验收与对照评测集
 
-本目录用于独立评测与对照验证（对应 `docs/init/mvp-scope.md` 与 `decisions.md` 中的 `V001`、`V003`），只依赖仓库内已有包，不修改 `crates/`、`packages/`、`plugins/`、`apps/` 或 `docs/`。
+本目录用于独立评测与对照验证。标准基线与个性化评测各自运行，真实模型调用仅在显式启用时执行。
+
+<a id="personalization"></a>
+## 个性化对照
+
+- `pnpm eval:transfer` 在隔离画像中放入四条已确认习惯，回放 24 条虚构请求。分别检查聊天与 MCP 是否遗漏、误用或同时引入多条习惯。见[筛选结果与 Neon 三组回答对照](runners/reports/transfer-2026-12-14.md)。该命令本身不调用模型。
+
+- `node --test eval/runners/routine-transfer.test.ts` 用[四组虚构习惯](runners/routine-transfer.test.ts)检查待审隔离、跨会话采用、一次性例外、无关任务及后续恢复。让四条习惯同时存在，分别核对聊天和 MCP 的实际入选条目，不调用模型。
+- `pnpm eval:personalization` 在临时目录创建合成画像，用生产画像服务、聊天编排和 MCP 简报检查 7 项任务。知识检索使用模拟 IPC。检查两端选中项、无关项、来源隔离和画像估算 Token，结果写入 `target/personalization.json`。
+- `pnpm eval:personalization --live` 通过本地项目配置的 fast 模型进行配对比较，会产生模型费用。只发送[固定测试任务与虚构偏好](runners/lib/personalization.ts)及首轮生成结果，不读取用户会话或实际知识库。每组每题至多补充一次，最多共 28 次调用，单次最多 1024 输出 Token。结果写入 `target/personalization-live.json`，不保存密钥、请求或回答正文。
+- [OpenCode 和 DSH 双向偏好验证](runners/reports/feedback-loop-2026-12-14.md)记录提案、审核、跨端复用和临时例外。
+- [OpenCode 和 DSH 主动读取偏好的对照](runners/reports/proactive-preferences-2026-12-14.md)区分客户端发现、调用与实际采用。
+- [OpenCode 和 DSH 的 12 份对照回答及一次 MCP 调用](runners/reports/profile-agents-2026-12-13.md)记录了场景筛选、示例偏好与临时指令覆盖。
+- [2026-12-13 样本结果](runners/reports/personalization-2026-12-13.md)列出自动评分口径和局限。分数用于检查特定偏好能否生效，不宜外推到普通问答或整体开发效率。
 
 ## 目录结构
 

@@ -6,7 +6,8 @@
 //! - 轮询 `127.0.0.1:<port>` `/health` 等待就绪；
 //! - 桌面端关闭时清理整个子进程树，避免孤儿进程残留。
 
-use std::io::{Read, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,12 +16,77 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_SERVER_PORT: u16 = 8787;
 
+#[derive(Default)]
+struct StartupOutput {
+    port: Option<u16>,
+    failure: Option<String>,
+    recent: VecDeque<String>,
+    closed: bool,
+}
+
+impl StartupOutput {
+    fn record(&mut self, line: &str) {
+        if let Some(port) = line.strip_prefix("SAVALET_READY_PORT ") {
+            self.port = port.parse().ok().filter(|port| *port != 0);
+        } else if let Some(reason) = line.strip_prefix("Savalet 启动失败：") {
+            self.failure = Some(reason.chars().take(800).collect());
+        } else if !line.trim().is_empty() && !line.trim_start().starts_with("at ") {
+            if self.recent.len() == 5 {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(line.chars().take(240).collect());
+        }
+    }
+
+    fn detail(&self) -> String {
+        self.failure.clone().unwrap_or_else(|| {
+            self.recent.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct SidecarSupervisor {
     child: Arc<Mutex<Option<Child>>>,
     instance_id: Option<String>,
-    pub server_url: String,
-    pub port: u16,
+    reused_port: Option<u16>,
+    startup: Arc<Mutex<StartupOutput>>,
+}
+
+/// 仅诊断当前进程的完整性级别，不改变宿主或子进程权限。
+#[cfg(windows)]
+fn low_integrity() -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+            TOKEN_QUERY, TokenIntegrityLevel,
+        },
+        System::{
+            SystemServices::SECURITY_MANDATORY_MEDIUM_RID,
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    };
+    // SAFETY: 只查询自己的令牌。对齐缓冲区容纳标签及其 SID，查询成功前不解引用。
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut buffer = [0usize; 32];
+        let mut len = 0;
+        let ok = GetTokenInformation(
+            token, TokenIntegrityLevel, buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32, &mut len,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return false;
+        }
+        let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        count > 0 && *GetSidSubAuthority(sid, u32::from(count - 1)) < SECURITY_MANDATORY_MEDIUM_RID as u32
+    }
 }
 
 impl SidecarSupervisor {
@@ -32,8 +98,6 @@ impl SidecarSupervisor {
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(DEFAULT_SERVER_PORT);
-        let server_url = format!("http://127.0.0.1:{port}");
-
         // 若外部显式指定了复用已有服务（开发调试），直接跳过拉起。
         if std::env::var("SAVALET_DESKTOP_REUSE_SERVER").as_deref() == Ok("1")
             && probe_health_once(port, None)
@@ -41,8 +105,8 @@ impl SidecarSupervisor {
             return Ok(Self {
                 child: Arc::new(Mutex::new(None)),
                 instance_id: None,
-                server_url,
-                port,
+                reused_port: Some(port),
+                startup: Arc::default(),
             });
         }
 
@@ -60,50 +124,77 @@ impl SidecarSupervisor {
         cmd.arg(&launcher)
             .current_dir(&repo_root)
             .env("SAVALET_SERVER_HOST", "127.0.0.1")
-            .env("SAVALET_SERVER_PORT", port.to_string())
             .env("SAVALET_DESKTOP_HOST", "1")
             .env("SAVALET_DESKTOP_INSTANCE_ID", &instance_id)
             .env("SAVALET_DESKTOP_BRIDGE_URL", bridge_url)
             .env("SAVALET_DESKTOP_BRIDGE_TOKEN", bridge_token)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
 
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.env("SAVALET_DESKTOP_LOW_INTEGRITY", if low_integrity() { "1" } else { "0" });
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
-            .map_err(|err| format!("拉起 Savalet 本地服务失败（请确认已安装 Node 22+）: {err}"))?;
+            .map_err(|err| format!("无法启动 Node.js 本地服务：{err}"))?;
+
+        let startup = Arc::new(Mutex::new(StartupOutput::default()));
+        let reader_startup = Arc::clone(&startup);
+        let stderr = child.stderr.take().expect("piped sidecar stderr");
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let decoded = String::from_utf8_lossy(&line);
+                let line = decoded.trim_end();
+                if !line.starts_with("SAVALET_READY_PORT ") {
+                    eprintln!("{line}");
+                }
+                reader_startup.lock().unwrap_or_else(|e| e.into_inner()).record(line);
+            }
+            reader_startup.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        });
 
         Ok(Self {
             child: Arc::new(Mutex::new(Some(child))),
             instance_id: Some(instance_id),
-            server_url,
-            port,
+            reused_port: None,
+            startup,
         })
     }
 
-    pub fn wait_until_ready(&self, timeout: Duration) -> Result<(), String> {
+    pub fn wait_until_ready(&self, timeout: Duration) -> Result<u16, String> {
+        if let Some(port) = self.reused_port {
+            return Ok(port);
+        }
         let deadline = Instant::now() + timeout;
+        let mut exit_seen_at = None;
         while Instant::now() < deadline {
-            let healthy = probe_health_once(self.port, self.instance_id.as_deref());
-            // 若托管子进程已提前退出（例如旧的 pnpm start 占用 8787/8789 端口），立即报错而非干等超时。
             if let Some(code) = self.child_exit_code() {
-                return Err(format!(
-                    "本地 Savalet 服务已提前退出（退出码 {code}）。若此前开着浏览器版 `pnpm start`，请先关闭旧的 node / savaletd 进程后重试。"
-                ));
-            }
-            if healthy {
-                return Ok(());
+                let output = self.startup.lock().unwrap_or_else(|e| e.into_inner());
+                let exit_seen_at = exit_seen_at.get_or_insert_with(Instant::now);
+                // 进程退出后给管道一点时间读到最后的错误输出。
+                if output.closed || exit_seen_at.elapsed() >= Duration::from_millis(300) {
+                    let message = format!("本地 Savalet 服务已提前退出（退出码 {code}）");
+                    return Err(with_startup_detail(message, &output.detail()));
+                }
+            } else {
+                let port = self.startup.lock().unwrap_or_else(|e| e.into_inner()).port;
+                if let Some(port) = port {
+                    if probe_health_once(port, self.instance_id.as_deref()) {
+                        return Ok(port);
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        Err(format!("等待本地服务就绪超时（{}s）：{}", timeout.as_secs(), self.server_url))
+        let output = self.startup.lock().unwrap_or_else(|e| e.into_inner());
+        let message = format!("等待本地服务就绪超时（{}s）", timeout.as_secs());
+        Err(with_startup_detail(message, &output.detail()))
     }
 
     fn child_exit_code(&self) -> Option<i32> {
@@ -127,6 +218,14 @@ impl SidecarSupervisor {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+fn with_startup_detail(message: String, detail: &str) -> String {
+    if detail.is_empty() {
+        message
+    } else {
+        format!("{message}\n{detail}")
     }
 }
 
@@ -240,5 +339,20 @@ mod tests {
             ));
             assert!(!is_desktop_health(&unhealthy, Some("current")));
         }
+    }
+
+    #[test]
+    fn reads_assigned_port_and_keeps_the_actual_startup_failure() {
+        let mut output = StartupOutput::default();
+        output.record("SAVALET_READY_PORT 0");
+        assert_eq!(output.port, None);
+        output.record("SAVALET_READY_PORT 49720");
+        assert_eq!(output.port, Some(49720));
+        output.record("Savalet 启动失败：启动工作台 HTTP 服务失败：listen EADDRINUSE 127.0.0.1:18787");
+        output.record("正在停止 Savalet 服务…");
+        assert_eq!(
+            output.detail(),
+            "启动工作台 HTTP 服务失败：listen EADDRINUSE 127.0.0.1:18787"
+        );
     }
 }

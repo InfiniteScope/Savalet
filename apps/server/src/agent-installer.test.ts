@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  configurePreferenceClients,
   applyLocalAgentInstall,
   detectLocalAgents,
   previewLocalAgentInstall,
@@ -137,4 +138,45 @@ test("local agent installer detects installed agents, previews diffs, creates ba
   });
   assert.equal(badPreview.plans[0]?.action, "error");
   assert.match(badPreview.plans[0]?.error ?? "", /合法 JSON/);
+});
+
+test("read-only preferences use existing OpenCode and DSH profiles and preserve unrelated entries", t => {
+  const home = mkdtempSync(join(tmpdir(), "savalet-prefs-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const opts = { home_dir: home, repo_root: join(home, "my repo") };
+  const clients = ["opencode", "dsh-headless", "dsh-desktop"] as const;
+  const dir = join(home, ".config/opencode");
+  mkdirSync(dir, { recursive: true });
+  const oc = join(dir, "opencode.json");
+  const initial = { model: "my-model", mcp: { savalet: { type: "remote", enabled: true } } };
+  writeFileSync(oc, JSON.stringify(initial));
+  for (const profile of ["headless", "desktop"]) {
+    const path = join(home, ".dsh/profiles", profile);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "cordis.patch.yml"), profile === "desktop" ? "- id: existing\n  disabled: true\n" : "# header\n[]\n");
+  }
+  const preview = configurePreferenceClients(opts, [...clients]);
+  assert.equal(preview.length, 3);
+  assert.ok(!JSON.stringify(preview).includes("my-model"));
+  assert.deepEqual(JSON.parse(readFileSync(oc, "utf8")), initial);
+  const results = configurePreferenceClients(opts, [...clients], "apply");
+  for (const result of results) {
+    assert.ok(existsSync(result.backup_path!));
+    assert.match(readFileSync(result.target_path, "utf8"), /--preferences-only/);
+  }
+  assert.ok(configurePreferenceClients(opts, [...clients], "apply").every(p => p.action === "unchanged"));
+  for (const result of configurePreferenceClients(opts, [...clients], "apply", true)) {
+    assert.ok(existsSync(result.backup_path!));
+    assert.ok(readFileSync(result.target_path, "utf8").includes("--feedback-client=" + result.agent_name));
+  }
+  assert.ok(configurePreferenceClients(opts, [...clients], "apply", true).every(p => p.action === "unchanged"));
+  for (const result of configurePreferenceClients(opts, [...clients], "apply")) {
+    assert.match(readFileSync(result.target_path, "utf8"), /--preferences-only/);
+  }
+  configurePreferenceClients(opts, [...clients], "remove");
+  assert.deepEqual(JSON.parse(readFileSync(oc, "utf8")), initial);
+  assert.equal(readFileSync(results[1]!.target_path, "utf8"), "# header\n[]\n");
+  assert.equal(readFileSync(results[2]!.target_path, "utf8"), "- id: existing\n  disabled: true\n");
+  writeFileSync(oc, '{"mcp":{"prefs":{"enabled":false}}}');
+  assert.throws(() => configurePreferenceClients(opts, ["opencode"], "apply"), /保留/);
 });

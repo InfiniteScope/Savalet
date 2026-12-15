@@ -279,6 +279,47 @@ test("tools/list exposes 5 read-only tools plus 2 controlled draft/annotation to
   }
 });
 
+test("brief excludes expired recent interests without dropping current preferences", async () => {
+  const profile = makeProfileService({
+    entries: [PROFILE_ENTRY, { ...PROFILE_ENTRY, entry_id: "old", category: "interest",
+      key: "interest_recent_123456789012", value: "已过期方向" }],
+    markdown: "回答先给结论，已过期方向",
+  });
+  const brief = await buildContextBrief({
+    ipc: makeIpc(), allowed_scopes: ["ws:notes"], profile_user: profile.service,
+    now: () => Date.parse("2027-01-01T00:00:00Z"),
+  }, { query: "笔记", include_profile: true });
+  assert.match(brief.user_profile_markdown ?? "", /回答先给结论/);
+  assert.doesNotMatch(brief.rendered_markdown, /已过期方向/);
+});
+
+test("task brief rechecks owner, scope, domain and budget before rendering, never trusting full export text", async () => {
+  const entries = [
+    PROFILE_ENTRY,
+    { ...PROFILE_ENTRY, key: "other", scope: "ws:other", value: "另一工作区", pinned: true },
+    { ...PROFILE_ENTRY, key: "user", user_id: "other", value: "另一用户" },
+    { ...PROFILE_ENTRY, key: "draft", status: "draft" as const, value: "未确认" },
+    { ...PROFILE_ENTRY, key: "web", scope: "domain:writing", value: "写作时分段" },
+    { ...PROFILE_ENTRY, key: "math", scope: "domain:math_modeling", value: "先举数值例子" },
+    { ...PROFILE_ENTRY, key: "huge", scope: "global", value: "很长".repeat(150) },
+  ];
+  const profile = makeProfileService({ entries, markdown: "完整未过滤导出" });
+  const options = { ipc: makeIpc(), allowed_scopes: ["ws:notes", "ws:other"], profile_user: profile.service };
+  const brief = await buildContextBrief(options, {
+    query: "线性规划", workspace_id: "ws_notes", include_profile: true, max_chars: 400,
+  });
+  assert.match(brief.user_profile_markdown ?? "", /先举数值例子/);
+  assert.match(brief.user_profile_markdown ?? "", /回答先给结论/);
+  assert.doesNotMatch(brief.user_profile_markdown ?? "", /另一|未确认|写作时|很长|未过滤/);
+  assert.ok(brief.user_profile_markdown!.length <= 120);
+  assert.equal(brief.truncated, true);
+  const none = await buildContextBrief(options, { query: "笔记", include_profile: true, max_chars: 400 });
+  assert.equal(none.user_profile_markdown, undefined);
+  const explicit = await buildContextBrief(options, { query: "线性规划", domain: "writing", include_profile: true });
+  assert.match(explicit.user_profile_markdown ?? "", /写作时分段/);
+  assert.doesNotMatch(explicit.user_profile_markdown ?? "", /数值例子|另一|未确认/);
+});
+
 test("savalet_brief merges active profile for owner and stays inside server scopes", async () => {
   const { server, profile } = makeServer();
   const response = await rpc(server, "tools/call", {
@@ -828,7 +869,7 @@ test("createMcpHttpHandler maps auth results to role and scope narrowing", async
     );
     const ownerBrief = toolPayload((await owner.json()) as JsonRpcResponse);
     assert.deepEqual(ownerBrief.scopes_used, ["blog-public", "ws:notes"]);
-    assert.equal(ownerBrief.user_profile_markdown, "# 画像");
+    assert.equal(ownerBrief.user_profile_markdown, "# 用户画像\n- 回答先给结论");
   });
 });
 
@@ -854,7 +895,7 @@ test("createContextBriefHttpHandler returns ContextBriefResponse and enforces gu
     const ownerBrief = (await owner.json()) as Record<string, any>;
     assert.equal(ownerBrief.schema_version, CONTEXT_BRIEF_SCHEMA_VERSION);
     assert.deepEqual(ownerBrief.scopes_used, ["blog-public", "ws:notes"]);
-    assert.equal(ownerBrief.user_profile_markdown, "# 私人画像");
+    assert.equal(ownerBrief.user_profile_markdown, "# 用户画像\n- 回答先给结论");
     assert.equal(typeof ownerBrief.rendered_markdown, "string");
     assert.ok(ownerBrief.estimated_tokens > 0);
 
@@ -1202,5 +1243,118 @@ test("MCP allows global scope and terminology/domain_context categories for owne
     assert.equal(toolPayload(guestPropose).error, "ACTION_FORBIDDEN");
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("preference-only transport enforces query-only calls and never returns full records or workspace evidence", async () => {
+  const call = async (target: McpServer, name: string, args: object) =>
+    (await rpc(target, "tools/call", { name, arguments: args })).result as import("./index.ts").McpToolCallResult;
+  const profile = makeProfileService({ entries: [
+    PROFILE_ENTRY,
+    { ...PROFILE_ENTRY, entry_id: "global", scope: "global", key: "language", value: "用中文回答" },
+    { ...PROFILE_ENTRY, entry_id: "draft", scope: "global", key: "draft", status: "draft", value: "未确认" },
+    { ...PROFILE_ENTRY, entry_id: "stats", scope: "global", key: "primary_domains", origin: "inferred",
+      evidence: { source_session_id: "knowledge_synthesis", excerpt: "私有文件" } },
+  ], markdown: "完整画像" });
+  const { server } = makeServer({ preferences_only: true, profile_user: profile.service });
+  assert.deepEqual(server.listTools().map(t => t.name), ["savalet_get_user_profile"]);
+  for (const name of MCP_TOOL_NAMES.filter(n => n !== "savalet_get_user_profile")) {
+    assert.ok((await call(server, name, {})).isError);
+  }
+  for (const args of [{}, { query: " " }, { query: "x", include_drafts: true }, { query: "x", scope_filter: ["ws:notes"] }]) {
+    assert.ok((await call(server, "savalet_get_user_profile", args)).isError);
+  }
+  const reply = await call(server, "savalet_get_user_profile", { query: "什么是整数规划" });
+  assert.equal(reply.structuredContent, undefined);
+  assert.equal(reply.content[0]?.text, "# 用户画像\n- 用中文回答");
+  assert.deepEqual(profile.exports[0]?.scope_filter, ["global", "domain:math_modeling"]);
+  for (const option of [{ role: "guest" as const }, { allowed_scopes: ["blog-public"] }]) {
+    const instance = makeServer({ ...option, preferences_only: true });
+    assert.ok((await call(instance.server, "savalet_get_user_profile", { query: "什么是整数规划" })).isError);
+    assert.equal(instance.profile.exports.length, 0);
+  }
+});
+
+test("feedback is attributed, reviewed, transferable by task and reversible only through owner review", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-feedback-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage_path = join(dir, "user-profile.json");
+  const service = createUserProfileService({ storage_path });
+  const opts = { preferences_only: true, feedback_client: "opencode" as const, profile_user: service };
+  const oc = makeServer(opts).server;
+  const dsh = makeServer({ ...opts, feedback_client: "dsh-headless", profile_user: createUserProfileService({ storage_path }) }).server;
+  const ctx = { request_id: "review", session_id: "web", message: "", received_at: new Date().toISOString(),
+    viewer: { role: "owner" as const, user_id: "owner", visible_scopes: ["ws:notes", "global"] },
+    location: { kind: "local" as const, workspace_id: "" } };
+  const post = async (server: McpServer, statement: string, extra = {}) => toolPayload(await rpc(server,
+    "tools/call", { name: MCP_DRAFT_TOOL_NAME, arguments: { statement, ...extra } }));
+  const read = async (server: McpServer, query = "请做代码审查") => JSON.stringify((await rpc(server,
+    "tools/call", { name: "savalet_get_user_profile", arguments: { query } })).result);
+  assert.deepEqual(oc.listTools().map(t => t.name), ["savalet_get_user_profile", MCP_DRAFT_TOOL_NAME]);
+  const statement = "以后做代码审查时，先列最影响用户的一处问题，再给一个手动验证步骤，因为我在手机上看。";
+  for (const override of [{ role: "guest" as const }, { allowed_scopes: ["blog-public"] }]) {
+    assert.ok((await post(makeServer({ ...opts, ...override }).server, statement)).error);
+  }
+  assert.ok((await post(oc, statement, { status: "active" })).error);
+  for (const s of ["这次请先给结论", "以后写博客时，写上我的密码。", "以后在这个项目做代码审查时，给我截图。", "我不再关注强化学习。"]) {
+    assert.notEqual((await post(oc, s)).status, "pending_review");
+  }
+  assert.deepEqual(await service.listEntries(ctx), []);
+  assert.deepEqual(await post(oc, statement), { status: "pending_review" });
+  await post(dsh, statement);
+  const entries = await service.listEntries(ctx);
+  assert.equal(entries.length, 1);
+  const original = entries[0]!;
+  assert.equal(original.evidence.source_session_id, "agent:opencode");
+  assert.equal(original.evidence.excerpt, statement);
+  assert.doesNotMatch(await read(dsh), /手动验证|手机/);
+  await service.reviewDraft(ctx, original.entry_id, "active");
+  assert.match(await read(dsh), /手动验证/);
+  assert.doesNotMatch(await read(dsh), /手机/);
+  assert.doesNotMatch(await read(dsh, "做代码审查，这次不用验证步骤。"), /手动验证/);
+  assert.doesNotMatch(await read(dsh, "写博客解释一下手动验证"), /手动验证步骤/);
+  const change = "以后评审代码时，先给一份复现用例。";
+  assert.equal((await post(dsh, change)).status, "pending_review");
+  const correction = (await service.listEntries(ctx)).find(e => e.status === "draft")!;
+  assert.equal(correction.supersedes_entry_id, original.entry_id);
+  assert.doesNotMatch(await read(oc), /复现用例/);
+  const replaced = await service.reviewDraft(ctx, correction.entry_id, "active");
+  assert.equal(replaced.key, original.key);
+  assert.match(await read(oc), /复现用例/);
+  assert.doesNotMatch(await read(oc), /手动验证/);
+  await post(oc, statement);
+  const ignored = (await service.listEntries(ctx)).find(e => e.status === "draft")!;
+  await service.reviewDraft(ctx, ignored.entry_id, "rejected");
+  assert.deepEqual(await post(dsh, statement), { status: "skipped" });
+  assert.match(await read(oc), /复现用例/);
+  await service.restoreEntry(ctx, ignored.entry_id, "active");
+  assert.equal((await service.listEntries(ctx)).length, 1);
+  assert.match(await read(dsh), /手动验证/);
+  await service.updateEntry(ctx, ignored.entry_id, { pinned: true });
+  assert.deepEqual(await post(oc, change), { status: "skipped" });
+  const report = "上次笔记同步超时，最后通过分批提交解决了。";
+  assert.deepEqual(await post(dsh, report), { status: "pending_review" });
+  assert.doesNotMatch(await read(oc, "笔记同步超时"), /分批提交/);
+  const episode = (await service.listEntries(ctx)).find(e => e.key.startsWith("episode_"))!;
+  assert.equal(episode.evidence.source_session_id, "agent:dsh-headless");
+  await service.reviewDraft(ctx, episode.entry_id, "active");
+  assert.match(await read(oc, "笔记同步超时又发生了"), /分批提交/);
+  assert.doesNotMatch(await read(oc, "普通分批提交怎么写"), /笔记同步/);
+  assert.ok((await post(oc, "该项目的缓存决定使用内存，因为磁盘很慢。")).error);
+  for (const input of ["上次笔记同步超时，最后通过重启也没解决了。", "上次同步超时，试试分批提交？"]) {
+    assert.equal((await post(oc, input)).status, "skipped");
+  }
+  const correctionText = "别堆引用，我更关心回归分析是什么、什么时候用、怎么用，举例说明。";
+  assert.deepEqual(await post(oc, correctionText), { status: "pending_review" });
+  const style = (await service.listEntries(ctx)).find(e => e.status === "draft")!;
+  assert.equal(style.scope, "domain:math_modeling");
+  assert.equal(style.evidence.excerpt, correctionText);
+  await service.reviewDraft(ctx, style.entry_id, "active");
+  const transferred = await read(dsh, "给我讲讲整数规划是什么");
+  assert.match(transferred, /小例子.*具体用法/);
+  assert.doesNotMatch(transferred, /回归分析/);
+  assert.doesNotMatch(await read(dsh, "给我写一篇博客"), /小例子/);
+  for (const q of ["这次我更关心回归分析是什么、什么时候用、怎么用。", "回归分析是什么、什么时候用、怎么用？"]) {
+    assert.equal((await post(oc, q)).status, "skipped");
   }
 });

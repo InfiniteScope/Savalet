@@ -505,7 +505,7 @@ export function OrchestrationSettingsPanel({
           <div className="v2-setting-info">
             <span className="v2-setting-label">自动上下文压缩阈值</span>
             <span className="v2-setting-desc">
-              达到上限自动触发三层非破坏性检查点压缩（默认 64k）
+              达到阈值后压缩上下文，原始对话保留。
             </span>
           </div>
           <div className="v2-seg-pills">
@@ -524,9 +524,9 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">压缩保留原文尾窗轮数</span>
+            <span className="v2-setting-label">保留最近对话</span>
             <span className="v2-setting-desc">
-              每次压缩后原样保留最近 {draft.compaction_tail_turns} 轮完整对话，防止丢失眼前上下文
+              最近 {draft.compaction_tail_turns} 轮对话保留原文。
             </span>
           </div>
           <div className="v2-slider-ctrl">
@@ -542,7 +542,7 @@ export function OrchestrationSettingsPanel({
                   compaction_tail_turns: Number(e.target.value),
                 }))
               }
-              aria-label="压缩保留原文尾窗轮数"
+              aria-label="保留最近对话"
             />
             <span className="v2-slider-val">{draft.compaction_tail_turns} 轮</span>
           </div>
@@ -552,7 +552,7 @@ export function OrchestrationSettingsPanel({
       <section className="v2-st-section">
         <div className="v2-st-section-head">
           <h4>Agent 取证循环与推理预算</h4>
-          <span className="v2-muted-hint">对标 Codex / Claude Code 的步数、温度与推理努力度控制</span>
+          <span className="v2-muted-hint">设置单次任务的执行步数、温度与推理强度。</span>
         </div>
 
         <div className="v2-setting-row">
@@ -1057,7 +1057,7 @@ export function InteropSettingsPanel({
         `本机 Agent 接入完成：写入/合并 ${res.summary.succeeded} 项，自动备份 ${res.summary.backups_created} 份原配置`,
       );
     } catch (err) {
-      onNotify?.(err instanceof Error ? `接入失败：${err.message}` : "一键接入失败");
+      onNotify?.(err instanceof Error ? `接入失败：${err.message}` : "接入失败");
     } finally {
       setWizardApplying(false);
     }
@@ -1167,9 +1167,9 @@ export function InteropSettingsPanel({
         <section className="v2-st-section v2-wizard-card">
           <div className="v2-st-section-head">
             <div>
-              <h4>一键扫描并无损接入本机 Agent（零手改 JSON / TOML）</h4>
+              <h4>接入本机 Agent</h4>
               <span className="v2-muted-hint">
-                自动检测本机已装 AI 工具，写入前展示预览并自动创建 <code>.savalet-bak</code> 原配置备份，绝不覆盖你现有的其他 MCP 服务
+                写入前可预览变更。自动备份原配置至 <code>.savalet-bak</code>，保留其他 MCP 服务。
               </span>
             </div>
             <button
@@ -1202,7 +1202,7 @@ export function InteropSettingsPanel({
                   <div className="v2-wizard-agent-top">
                     <span className="v2-wizard-agent-name">
                       <span className={checked ? "v2-wizard-check on" : "v2-wizard-check"}>
-                        {checked ? "✓" : ""}
+                        {checked && <CheckIcon width={14} height={14}/>}
                       </span>
                       <strong>{agent.name}</strong>
                     </span>
@@ -1257,7 +1257,7 @@ export function InteropSettingsPanel({
                     setWizardPreview(null);
                   }}
                 />
-                <span>合并 MCP stdio 配置（离线 SQLite 兜底 · 无损保留原服务）</span>
+                <span>合并 MCP stdio 配置，保留离线 SQLite 支持</span>
               </label>
             </div>
 
@@ -1276,7 +1276,7 @@ export function InteropSettingsPanel({
                 disabled={wizardApplying || selectedAgents.length === 0 || (!installSkill && !installMcp)}
                 onClick={() => void handleApplyWizard()}
               >
-                {wizardApplying ? "正在安全接入…" : `一键安全接入 (${selectedAgents.length})`}
+                {wizardApplying ? "接入中…" : `确认接入 (${selectedAgents.length})`}
               </button>
             </div>
           </div>
@@ -1623,7 +1623,7 @@ export function InteropSettingsPanel({
             <div className="v2-setting-info">
               <span className="v2-setting-label">同步导出到本机文件夹（Git / 云盘跨设备同步）</span>
               <span className="v2-setting-desc">
-                仅写入 PROFILE.md、MAP.md、MANIFEST.json 与 digests/*.md，绝不删除目标目录内其他文件
+                仅写入 PROFILE.md、MAP.md、MANIFEST.json 与 digests/*.md，保留其他文件
               </span>
             </div>
           </div>
@@ -2240,7 +2240,7 @@ export function StorageSettingsPanel({
       {/* 安全维护操作 */}
       <section className="v2-st-section">
         <div className="v2-st-section-head">
-          <h4>安全维护（绝不触碰你的知识库原文件）</h4>
+          <h4>维护（保留原文件）</h4>
         </div>
         <div className="v2-st-maint-row">
           <button

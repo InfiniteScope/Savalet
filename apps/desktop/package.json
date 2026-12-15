@@ -5,8 +5,8 @@
   "description": "Savalet Tauri 2 lightweight desktop shell with managed local sidecars, native OS dialogs, and portable-pty terminal bridge",
   "type": "module",
   "scripts": {
-    "dev": "cargo run --manifest-path src-tauri/Cargo.toml",
-    "build": "cargo build --release --manifest-path src-tauri/Cargo.toml",
+    "dev": "node desktop.mjs dev",
+    "build": "node desktop.mjs build",
     "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
   }

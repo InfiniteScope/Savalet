@@ -50,6 +50,7 @@ const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const BASE_PROMPT_OVERHEAD_TOKENS = 2_400;
 
 export interface PersistedMessage {
+  exclude_from_profile?: boolean;
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -196,6 +197,7 @@ export interface SessionStore {
       answer: Answer;
       partition_id?: string | null;
       route_reason?: string;
+      exclude_from_profile?: boolean;
     },
   ): { session: PersistedSession; stats: SessionContextStats; assistant_message_id: string };
   compactSession(
@@ -719,6 +721,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         id: generateId("msg_u"),
         role: "user",
         text: exchange.user_message,
+        ...(exchange.exclude_from_profile ? { exclude_from_profile: true } : {}),
         created_at: exchange.user_created_at,
       };
       const evidenceRefs = buildCompactEvidenceRefs(exchange.answer.evidences);
@@ -726,6 +729,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         id: generateId("msg_a"),
         role: "assistant",
         text: exchange.answer.text,
+        ...(exchange.exclude_from_profile ? { exclude_from_profile: true } : {}),
         created_at: assistantAt,
         route: exchange.answer.route,
         ...(exchange.route_reason ? { route_reason: exchange.route_reason } : {}),

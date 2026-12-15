@@ -1,10 +1,10 @@
 # 设计决定与待决问题
 
-本文记录项目当前决定。状态分为：
+本页按编号保留决策演变。D012 的写入范围与审批例外见 D028–D030，D019 的大纲与批注扩展见 D023、D024。编号不代表实现或验证完成。
 
-- **已接受**：开发应按此执行，修改需要指挥者批准并同步更新相关文档；
+- **已接受**：适用条款指导开发，修改需明确审定并同步相关文档；
 - **待验证**：需要通过对照评测验证效果，不能预设结论；
-- **待决定**：仍存在多种工程选择，由指挥者在对应阶段前明确。
+- **待决定**：仍有多个选项，确定方案后再更新状态。
 
 ## 已接受
 
@@ -57,7 +57,7 @@
 
 ### D010：首版插件来源与开关
 
-只支持仓库内置插件（位于 `plugins/`），由管理员在配置或本地控制台中启用或停用，不开发第三方插件市场。增删插件代码可要求重启生效（原 `O004` 已定型）。
+只支持官方内置插件（含 `plugins/` 与宿主提供的能力），由管理员在配置或本地控制台中启用或停用，不开发第三方插件市场。增删插件代码可要求重启生效（原 `O004` 已定型）。
 
 ### D011：安全能力不可被插件关闭
 
@@ -80,8 +80,8 @@
 
 为兼顾个人电脑开箱即用与服务器长期在线托管，Savalet 区分两种运行模式（`deployment.mode: "local" | "server"`）并共享同一套核心服务与现代 WebUI：
 
-- **本地版（`local`）**：配合 Tauri 2 轻量桌面壳运行，由启动器/桌面壳自动生成随机本机会话密钥并注入内嵌前端与本机网关（严守 `127.0.0.1` 直连回环约束），主人无需每次手动输入 Token，开箱即用；
-- **服务器版（`server`）**：公开访客继续免登录只读访问 `blog-public`；主人远程管理通过首次登录或一次性私有入口链接自动换取 `HttpOnly + SameSite=Lax`（HTTPS 下附 `Secure`）的 HMAC 签名持久会话 Cookie，后续访问自动鉴权免再手填 Token；外部脚本与远端 MCP 客户端继续使用 `Authorization: Bearer <token>` 自动鉴权。
+- **本地版（`local`）**：启动器在缺少主人令牌时生成临时令牌，保留在服务进程环境中。前端通过直连回环请求由服务端签发会话 Cookie，详见[接口 §13](interface-contracts.md)。
+- **服务器版（`server`）**：公开访客继续免登录只读访问 `blog-public`；主人远程管理通过主人令牌登录换取 `HttpOnly + SameSite=Lax`（HTTPS 下附 `Secure`）的 HMAC 签名持久会话 Cookie，后续访问自动鉴权免再手填 Token；外部脚本与远端 MCP 客户端继续使用 `Authorization: Bearer <token>` 自动鉴权。
 
 ### D017：Tauri 2 桌面壳与“现代数字书斋”WebUI（第三波次）
 
@@ -101,7 +101,7 @@
 为使 OpenCode、Claude Code、Codex、DeepSeekHarness、Hermes、Antigravity、ZCode 等外部 Agent Harness 以**极低 Token 占用、极少交互轮次、零源码侵入**的方式复用 Savalet 的知识库与用户画像：
 
 - **压缩工具表与交互轮次**：提供单次复合上下文打包接口 **`savalet_brief`**（以及对应轻量 HTTP 接口 `POST /api/context/brief`），一次调用完成混合检索、按 Token 预算裁剪证据、可选拼接生效的 `user_profile` 摘要，替代多轮 `list -> search -> slice -> profile` 往返；
-- **读为主 + 受控草稿回流**：对外暴露 4 个高频极简 MCP 工具（`savalet_brief`、`savalet_slice_evidence`、`savalet_get_user_profile`、`savalet_propose_profile_draft`，并保留 `savalet_search_evidence` 向后兼容）；外部 Agent 提交的偏好只能以 `status: "draft"` 写入待审队列，绝不允许直接写本地文件或跳过人工确认激活画像；
+- **读为主 + 受控草稿回流**：首批提供简报、切片、画像读取和画像草稿提交，保留检索兼容入口。现行工具见[接口 §14](interface-contracts.md#agent-interop)；外部 Agent 提交的偏好只能以 `status: "draft"` 写入待审队列，绝不允许直接写本地文件或跳过人工确认激活画像；
 - **双传输 + 零侵入一键接入**：同时支持 **MCP stdio**（本机客户端零配置拉起，复用同一常驻 `savaletd`）与 **MCP Streamable HTTP**（`POST /mcp` + Bearer Token，远程与多客户端共享同一常驻实例零冷启动），并配套通用 `skills/savalet-context/SKILL.md` 与 `savalet integrate` 一键配置生成命令。
 
 ### D020：富文档多格式解析与解析产物持久化架构（方案二）
@@ -194,6 +194,12 @@
   - `apps/desktop`（Tauri 2）托管本地 `savaletd` + `server` 进程并通过启动期随机桌面桥接令牌向 `server` 证明桌面宿主身份；
   - 内置官方插件 `harness-dock`：基于 Rust `portable-pty` 的多标签轻量终端坞，支持在当前工作区直接启动外部 CLI Agent（Claude Code / Codex / OpenCode / Kimi Code / DeepSeek Harness）；
   - 内置官方插件 `desktop-verifier`（默认关闭、仅桌面宿主可用）：白名单只允许受限脚本验证器（`python -I -B`、`node`、`node --test`、`cargo test`），无任意 Shell 字符串执行、剥离密钥环境变量、强超时（≤ 30s）与输出上限，且**每次执行强制人工确认（不可被 `auto_write` 绕过）**。
+
+### D031：以用户为中心的外部知识、记忆与主动发现
+
+Savalet 为用户及其选择的 Agent 持续提供个人知识、历史偏好与经验。优先本地处理、低常驻开销、少量按需上下文和可迁移的记忆。用户可以检查、纠正与控制回流。内置 Agent、桌面终端属于可选能力，不应成为外部接入前提。TUI 是候选入口。
+
+主动发现根据确认的兴趣筛选公开资料。推荐池与正式知识库分离，默认不联网订阅，不自动写入画像或工作区。优先程序化匹配，保留来源与推荐理由。首版行为和后续验证见[个人知识与发现](../discovery.md)。
 
 ## 待验证
 

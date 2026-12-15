@@ -18,6 +18,8 @@ interface RouteRule {
  * 识别纯粹的日常问候、致谢或助手身份寒暄（不含文档、代码、联网或具体业务提问）。
  * 命中后由确定性规则直接路由，避免浪费 fast 模型分类调用并跳过无意义的知识库关键词检索。
  */
+const MOOD = /^我(?:今天|现在|最近)?(?:感觉|觉得)?(?:有点|有些|很|好|特别|太)?(?:累|疲惫|迷茫|焦虑|烦躁|难过|失落|开心|高兴|沮丧)(?:了|啊|呀)?[，,。！!~～\s]*/;
+const CHAT_INVITATION = /^(?:我?想(?:跟你|和你)?|能不能|可以)?(?:陪我聊聊|聊聊|聊聊天|随便聊聊|聊会儿天|聊一会儿)(?:吗|吧|嘛)?[!！。.~～?？\s]*$/;
 const SMALL_TALK_PATTERNS: readonly RegExp[] = [
   /^(?:你好|您好|嗨|哈喽|早安|早上好|上午好|中午好|下午好|晚上好|晚安|在吗|在不在|hello|hi|hey|yo|good\s+(?:morning|afternoon|evening|night))[!！。.~～?？\s]*$/i,
   /^(?:谢谢|多谢|感谢|辛苦了|好的|收到|明白|明白了|嗯嗯|ok|okay|thanks|thank\s+you|thx|bye|拜拜|再见|下次见)[!！。.~～\s]*$/i,
@@ -27,25 +29,27 @@ const SMALL_TALK_PATTERNS: readonly RegExp[] = [
 export function isSmallTalkMessage(message: string): boolean {
   const trimmed = typeof message === "string" ? message.trim() : "";
   if (trimmed.length === 0 || trimmed.length > 36) return false;
-  return SMALL_TALK_PATTERNS.some((pattern) => pattern.test(trimmed));
+  const rest = trimmed.replace(MOOD, "");
+  return !rest || CHAT_INVITATION.test(rest) || SMALL_TALK_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+const PROFILE_QUERY = /(偏好|用户画像|user_profile|画像)[^。！？\n]{0,12}(是什么|有哪些|哪些|什么|清单|导出|查询|查看|列出|显示)|(导出|列出|查看|查询|显示|告诉我)[^。！？\n]{0,16}(偏好|用户画像|user_profile|画像)/i;
+const MEMORY_RECAP = /^(?:你(?:都|还)?记得我(?:的哪些偏好|的什么|什么|哪些事|哪些信息|的哪些事)|你(?:对我了解多少|了解我多少|眼中的我是什么样的)|你(?:都|还)?记住了我(?:的什么|什么|哪些信息|的哪些偏好)|你记住了什么)[？?。！!\s]*$/;
+const INTEREST_RECAP = /^(?:你(?:还)?(?:记得|知道))?我(?:最近|近期|目前|平时|一直|主要)?(?:在)?(?:关注(?:什么|哪些方向|哪些领域|的方向是什么)|对什么感兴趣|的兴趣(?:有哪些|是什么)|有哪些兴趣)(?:吗)?[？?。！!\s]*$/;
+
+const MEMORY_BASIS = /^(?:你是怎么了解我的|你(?:是)?怎么判断我的偏好的?|你为什么这么了解我|你(?:对我|判断我的偏好)的依据是什么|(?:这些|我的)?(?:偏好|画像|记忆)(?:是怎么来的|从哪(?:里)?来的?|的依据是什么|有什么依据)|你是根据什么了解我的)[？?。！!\s]*$/;
+
+export function profileQueryKind(message: unknown): "memory" | "interest" | "basis" | "experience" | "export" | null {
+  if (typeof message !== "string") return null;
+  const text = message.trim();
+  if (/^(?:还记得|你记得)?(?:上次|之前|当时|以前|这个项目|本项目).{0,90}(?:怎么解决|如何解决|怎么修好|怎么处理|为什么|为何|怎么决定|怎么定的|做了什么决定)/.test(text)) return "experience";
+  if (MEMORY_BASIS.test(text)) return "basis";
+  if (MEMORY_RECAP.test(text)) return "memory";
+  if (INTEREST_RECAP.test(text)) return "interest";
+  return PROFILE_QUERY.test(text) ? "export" : null;
 }
 
 const RULES: readonly RouteRule[] = [
-  // ---------- 闲聊 / 问候直通（避免落入模型分类或拿“下午好”去搜本地索引） ----------
-  {
-    route: "LOCAL_RAG",
-    reason: "命中日常问候或闲聊规则，跳过模型分类与无意义检索",
-    pattern:
-      /^(?:(?:你好|您好|嗨|哈喽|早安|早上好|上午好|中午好|下午好|晚上好|晚安|在吗|在不在|hello|hi|hey|yo|good\s+(?:morning|afternoon|evening|night))|(?:谢谢|多谢|感谢|辛苦了|好的|收到|明白|明白了|嗯嗯|ok|okay|thanks|thank\s+you|thx|bye|拜拜|再见|下次见)|(?:你是谁|你叫什么|介绍一下你自己|你能做什么|你可以做什么|你会什么|怎么用你))[!！。.~～?？\s]*$/i,
-  },
-
-  // ---------- DIRECT_QUERY：局部用户画像结构化查询/导出（0 次模型调用） ----------
-  {
-    route: "DIRECT_QUERY",
-    reason: "命中局部用户画像查询/导出规则，走零模型结构化直出路径",
-    pattern:
-      /(偏好|用户画像|user_profile|画像)[^。！？\n]{0,12}(是什么|有哪些|哪些|什么|清单|导出|查询|查看|列出|显示)|(导出|列出|查看|查询|显示|告诉我)[^。！？\n]{0,16}(偏好|用户画像|user_profile|画像)/i,
-  },
 
   // ---------- DIRECT_QUERY：时间、数量、文章/标签列表、目录清单 ----------
   {
@@ -376,6 +380,12 @@ export interface RouteRuleMatch {
 export function matchRouteByRules(ctx: RequestContext): RouteRuleMatch | null {
   const message = typeof ctx?.message === "string" ? ctx.message.trim() : "";
   if (message.length === 0) return null;
+  if (isSmallTalkMessage(message)) {
+    return { route: "LOCAL_RAG", reason: "命中日常问候或闲聊规则，跳过模型分类与无意义检索" };
+  }
+  if (profileQueryKind(message)) {
+    return { route: "DIRECT_QUERY", reason: "主人画像查询或导出，走零模型结构化直出路径" };
+  }
   for (const rule of RULES) {
     if (rule.pattern.test(message)) {
       return { route: rule.route, reason: rule.reason };

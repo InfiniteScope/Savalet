@@ -1,3 +1,4 @@
+import { declinesWeb, publicSearchTopics, webAvailable, webCapabilityReply } from "./web-intent.ts";
 import type {
   Answer,
   ExecutionTraceEvent,
@@ -68,7 +69,7 @@ export {
   saveExplicitUserPreference,
   type LoadedOwnerProfileContext,
 } from "./profile-context.ts";
-import { isExplicitRememberMessage } from "./profile-context.ts";
+import { isExplicitRememberMessage, isOwnerPersonalStatement, profileContext } from "./profile-context.ts";
 
 const ENTRY_ACTIONS: Record<RouteKind, PolicyAction> = {
   DIRECT_QUERY: "catalog.read",
@@ -190,10 +191,25 @@ export async function handleRequest(
   }
 
   const meter = new UsageMeter();
+  const capability = webCapabilityReply(ctx, deps);
   let decision: RouteDecision;
   try {
-    if (interactionMode === "work") {
-      decision = ruleRoute.route === "WEB_SEARCH" || isSmallTalkMessage(ctx.message)
+    if (capability) {
+      decision = { route: "DIRECT_QUERY", planner: "rule", reason: "查询当前会话联网权限",
+        needs_web: false, budget: budgetForRoute("DIRECT_QUERY") };
+    } else if (declinesWeb(ctx.message)) {
+      decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮不使用联网检索",
+        needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
+    } else if (publicSearchTopics(ctx) && webAvailable(ctx, deps)) {
+      decision = { route: "WEB_SEARCH", planner: "rule", reason: "用公开主题核实近期进展或更新过时的推荐",
+        needs_web: true, budget: budgetForRoute("WEB_SEARCH") };
+    } else if (isOwnerPersonalStatement(ctx)) {
+      decision = {
+        route: "LOCAL_RAG", planner: "rule", reason: "主人分享个人偏好，跳过分类与检索",
+        needs_web: false, budget: budgetForRoute("LOCAL_RAG"),
+      };
+    } else if (interactionMode === "work") {
+      decision = ruleRoute.route === "WEB_SEARCH" || isSmallTalkMessage(ctx.message) || detectUserProfileIntent(ctx.message)
         ? ruleRoute
         : {
             route: "AGENT_LOOP",
@@ -238,7 +254,9 @@ export async function handleRequest(
   try {
     const outcome: RouteOutcome = deps.signal?.aborted
       ? { text: "本次请求已取消。", evidence_ids: [], content_version: "none", warnings: ["ABORTED"] }
-      : await dispatchRoute(ctx, traceDeps, decision, meter, start);
+      : capability
+        ? { text: capability, evidence_ids: [], content_version: "none", warnings: [] }
+        : await dispatchRoute(ctx, traceDeps, decision, meter, start);
 
     // 仅在主人非直出且非显式记忆对话后，基于主人原始输入提炼隐式偏好草稿（绝不传入网页/文章原文）。
     if (
@@ -250,7 +268,7 @@ export async function handleRequest(
       deps.userProfile?.extractImplicitDrafts
     ) {
       try {
-        const extractedDrafts = await deps.userProfile.extractImplicitDrafts(ctx, ctx.message);
+        const extractedDrafts = await deps.userProfile.extractImplicitDrafts(profileContext(ctx, deps), ctx.message);
         if (Array.isArray(extractedDrafts) && extractedDrafts.length > 0) {
           try {
             deps.onProfileHints?.(extractedDrafts);

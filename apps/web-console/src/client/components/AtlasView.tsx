@@ -38,6 +38,7 @@ import type {
   DocumentSlice,
 } from "../lib/types.ts";
 import {
+  ChevronLeftIcon,
   CloseIcon,
   EditIcon,
   PinIcon,
@@ -1163,12 +1164,12 @@ export function AtlasView({
           </button>
         ) : null}
 
-        {/* ==================== RIGHT FLOATING `IN FOCUS` INSPECTOR ==================== */}
+        {/* ==================== Selected node ==================== */}
         {selectedNode ? (
           <aside className="atlas-focus-card" aria-label="聚焦节点详情">
             <div className="atlas-focus-head">
               <div className="atlas-focus-eyebrow">
-                <span>IN FOCUS · {KIND_LABEL[selectedNode.kind]}</span>
+                <span>当前节点 · {KIND_LABEL[selectedNode.kind]}</span>
                 {selectedNode.pinned ? <span className="atlas-badge pinned">已钉选</span> : null}
                 {selectedNode.recently_active ? (
                   <span className="atlas-badge recent">近期活跃</span>
@@ -1197,7 +1198,7 @@ export function AtlasView({
                     className="atlas-inline-link"
                     onClick={() => setReader(null)}
                   >
-                    ← 返回节点列表
+                    <ChevronLeftIcon /> 返回节点列表
                   </button>
                   {reader.node.partition_name ? (
                     <span className="atlas-badge">{reader.node.partition_name}</span>
@@ -1438,7 +1439,7 @@ export function AtlasView({
                             <span className="atlas-list-row-main">
                               <span className={`atlas-dot ${topic.kind}`} />
                               <span className="atlas-list-row-title">
-                                {topic.pinned ? `★ ${topic.label}` : topic.label}
+                                {topic.pinned && <PinIcon width={14} height={14}/>} {topic.label}
                               </span>
                             </span>
                             <span className="atlas-list-row-count">{topic.doc_count} 篇</span>
@@ -1463,7 +1464,7 @@ export function AtlasView({
                         >
                           <span className="atlas-list-row-col">
                             <span className="atlas-list-row-title">
-                              {doc.pinned ? `★ ${doc.label}` : doc.label}
+                              {doc.pinned && <PinIcon width={14} height={14}/>} {doc.label}
                             </span>
                             <span className="atlas-list-row-sub">
                               {doc.partition_name ? `${doc.partition_name} · ` : ""}

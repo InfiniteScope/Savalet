@@ -20,7 +20,7 @@ import type {
 } from "../lib/types.ts";
 import type { DirectoryImportMode } from "./Dialogs.tsx";
 import { CatalogPanel } from "./CatalogPanel.tsx";
-import { PlusIcon, RefreshIcon } from "./icons.tsx";
+import { ChatFolderIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FolderIcon, MoreIcon, PlusIcon, RefreshIcon } from "./icons.tsx";
 import { t } from "../lib/i18n.ts";
 import type { UiLanguage } from "../lib/theme.ts";
 
@@ -177,7 +177,7 @@ function PartitionRagOverrideBox({
         onClick={() => setOpen((v) => !v)}
       >
         <span className="korg-rag-toggle-title">
-          {open ? "▾ 分区检索与分块覆盖" : "▸ 分区检索与分块覆盖"}
+          {open ? <ChevronDownIcon /> : <ChevronRightIcon />} 检索与分块设置
         </span>
         <span className={overrideCount > 0 ? "tag tag-jade" : "tag"}>
           {overrideCount > 0 ? `已自定义 ${overrideCount} 项` : "继承全局"}
@@ -385,6 +385,7 @@ export function KnowledgeOrgPanel({
   const [newGroupName, setNewGroupName] = useState("");
   const [showManualPath, setShowManualPath] = useState(false);
   const [manualPath, setManualPath] = useState("");
+  const [manageGroup, setManageGroup] = useState<string | null>(null);
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editingGroupName, setEditingGroupName] = useState("");
   const [editingPartitionName, setEditingPartitionName] = useState<string | null>(null);
@@ -405,11 +406,6 @@ export function KnowledgeOrgPanel({
   const selectedPartition =
     selectedPartitionId !== null
       ? (partitions.find((item) => item.id === selectedPartitionId) ?? null)
-      : null;
-
-  const activeChatPartition =
-    activePartitionId.length > 0
-      ? (partitions.find((item) => item.id === activePartitionId) ?? null)
       : null;
 
   const runAction = async (key: string, fn: () => Promise<void>, successText?: string) => {
@@ -520,7 +516,7 @@ export function KnowledgeOrgPanel({
               setShowManualPath(false);
             }}
           >
-            ← 返回总览
+            <ChevronLeftIcon /> 返回总览
           </button>
           <button
             type="button"
@@ -896,7 +892,7 @@ export function KnowledgeOrgPanel({
               <div className="korg-confirm-bar">
                 <span className="muted-small">
                   确定解绑分区「{selectedPartition.name}」及其下 {selectedPartition.roots.length}{" "}
-                  个目录？（绝不删除磁盘文件）
+                  个目录？（保留磁盘文件）
                 </span>
                 <div className="korg-btn-row">
                   <button
@@ -943,97 +939,42 @@ export function KnowledgeOrgPanel({
   const renderPartitionCard = (partition: KnowledgePartitionInfo) => {
     const isCurrentChat = activePartitionId === partition.id;
     const primaryPath = partition.roots[0]?.path ?? "";
-    const extraRoots = Math.max(0, partition.roots.length - 1);
+    const scopeLabel = t(language, isCurrentChat ? "korg.clearScope" : "korg.useInChat");
     return (
-      <article
-        key={partition.id}
-        className={isCurrentChat ? "korg-pt-card korg-pt-card-active" : "korg-pt-card"}
-      >
-        <div className="korg-pt-head">
-          <button
-            type="button"
-            className="korg-pt-title-btn"
-            title={`${partition.name} (${partition.scope})`}
-            onClick={() => setSelectedPartitionId(partition.id)}
-          >
-            {partition.name}
-          </button>
-          <div className="korg-btn-row korg-nowrap-row">
-            {isCurrentChat ? <span className="tag tag-jade">{t(language, "korg.inChat")}</span> : null}
-            {partition.rag_overrides?.include_in_default_search === false ? (
-              <span className="tag">{t(language, "korg.manualOnly")}</span>
-            ) : null}
-            {partition.effective_embed_enabled === false ? (
-              <span className="tag">{t(language, "korg.lexicalOnly")}</span>
-            ) : null}
-            {partition.roots.some((root) => root.is_default_notes) ? (
-              <span className="tag tag-jade" title="Savalet 默认笔记产出目录">
-                {t(language, "korg.defaultNotes")}
-              </span>
-            ) : !partition.protected && partition.roots.some((root) => root.allow_owner_write) ? (
-              <span className="tag tag-jade" title="允许受控写入（逐次确认）">
-                {t(language, "korg.writable")}
-              </span>
-            ) : null}
-            {partition.protected ? <span className="tag tag-draft">{t(language, "korg.public")}</span> : null}
-          </div>
-        </div>
-        <div className="korg-pt-meta-row" title={primaryPath || partition.scope}>
-          <span className="korg-pt-meta">
-            {t(language, "korg.dirsAndIndexed", {
-              roots: partition.roots.length,
-              indexed: partition.indexed_count,
-              total: partition.file_count,
-            })}
-          </span>
-          {primaryPath ? (
-            <span className="korg-pt-path-inline">
-              {primaryPath}
-              {extraRoots > 0 ? ` (+${extraRoots})` : ""}
+      <article key={partition.id} className={isCurrentChat ? "korg-pt-card korg-pt-card-active" : "korg-pt-card"}>
+        <button type="button" className="korg-open" title={partition.name + "\n" + (primaryPath || partition.scope)}
+          aria-label={t(language, "korg.enter") + " " + partition.name}
+          onClick={() => setSelectedPartitionId(partition.id)}>
+          <FolderIcon width={17} height={17}/>
+          <span className="korg-info">
+            <strong>{partition.name}</strong>
+            <span className="korg-attributes">
+              <span>{t(language, "korg.dirsAndIndexed", {
+                roots: partition.roots.length, indexed: partition.indexed_count, total: partition.file_count,
+              })}</span>
+              {partition.rag_overrides?.include_in_default_search === false ? (
+                <span className="tag">{t(language, "korg.manualOnly")}</span>
+              ) : null}
+              {partition.effective_embed_enabled === false ? (
+                <span className="tag">{t(language, "korg.lexicalOnly")}</span>
+              ) : null}
+              {partition.roots.some((root) => root.is_default_notes) ? (
+                <span className="tag" title="Savalet 默认笔记产出目录">
+                  {t(language, "korg.defaultNotes")}
+                </span>
+              ) : !partition.protected && partition.roots.some((root) => root.allow_owner_write) ? (
+                <span className="tag" title="允许受控写入（逐次确认）">
+                  {t(language, "korg.writable")}
+                </span>
+              ) : null}
+              {partition.protected ? <span className="tag">{t(language, "korg.public")}</span> : null}
             </span>
-          ) : null}
-        </div>
-        <div className="korg-pt-footer">
-          {canManageLocal ? (
-            <select
-              className="select-input korg-group-select"
-              aria-label={`修改分区 ${partition.name} 所属分组`}
-              value={partition.group_id ?? ""}
-              disabled={busyKey !== null}
-              onChange={(event) => {
-                const nextGroupId = event.target.value || null;
-                void runAction(
-                  `move-${partition.id}`,
-                  () => onUpdatePartition(partition.id, { group_id: nextGroupId }),
-                  `已更新「${partition.name}」的所属分组。`,
-                );
-              }}
-            >
-              <option value="">{t(language, "korg.ungrouped")}</option>
-              {groups.map((group) => (
-                <option key={group.id} value={group.id}>
-                  {group.name}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          <div className="korg-btn-row korg-nowrap-row">
-            <button
-              type="button"
-              className="ghost-btn korg-mini-btn"
-              onClick={() => setSelectedPartitionId(partition.id)}
-            >
-              {t(language, "korg.enter")}
-            </button>
-            <button
-              type="button"
-              className={isCurrentChat ? "primary-btn korg-mini-btn" : "ghost-btn korg-mini-btn"}
-              onClick={() => onSelectChatPartition(isCurrentChat ? "" : partition.id)}
-            >
-              {isCurrentChat ? t(language, "korg.clearScope") : t(language, "korg.useInChat")}
-            </button>
-          </div>
-        </div>
+          </span>
+        </button>
+        <button type="button" className="korg-use" title={scopeLabel} aria-label={scopeLabel + " · " + partition.name}
+          aria-pressed={isCurrentChat} onClick={() => onSelectChatPartition(isCurrentChat ? "" : partition.id)}>
+          {isCurrentChat ? <CheckIcon/> : <ChatFolderIcon/>}
+        </button>
       </article>
     );
   };
@@ -1041,33 +982,40 @@ export function KnowledgeOrgPanel({
   return (
     <section className="korg-panel">
       {importPreviewSlot}
-      <div className="panel-head">
-        <h3 className="panel-title">{t(language, "korg.title")}</h3>
-        <button
-          type="button"
-          className="ghost-btn korg-mini-btn"
-          disabled={loading || busyKey !== null}
-          onClick={() => void onRefresh()}
-        >
-          <RefreshIcon />
-          {loading ? t(language, "korg.loading") : t(language, "korg.refresh")}
-        </button>
-      </div>
-
-      {activeChatPartition ? (
-        <div className="korg-scope-banner">
-          <span>
-            {t(language, "stage.scopePrefix")}：<strong>{activeChatPartition.name}</strong>
-          </span>
+      <div className="korg-controls">
+        {canManageLocal && <>
           <button
             type="button"
-            className="ghost-btn korg-mini-btn"
-            onClick={() => onSelectChatPartition("")}
+            className="korg-tool-btn korg-add"
+            disabled={busyKey !== null}
+            onClick={() => void handlePickForMode("new_partition")}
           >
-            {t(language, "korg.scopeReset")}
+            <PlusIcon />
+            <span>{busyKey === "pick" ? t(language, "korg.picking") : t(language, "korg.addDir")}</span>
           </button>
-        </div>
-      ) : null}
+          <button
+            type="button"
+            className="korg-tool-btn"
+            disabled={busyKey !== null}
+            onClick={() => setShowManualPath((open) => !open)}
+          >
+            <span>{t(language, "korg.pastePath")}</span>
+          </button>
+          <button
+            type="button"
+            className="korg-tool-btn"
+            disabled={busyKey !== null}
+            onClick={() => setShowNewGroup((open) => !open)}
+          >
+            <span>{t(language, "korg.newGroup")}</span>
+          </button>
+        </>}
+        <button type="button" className="korg-refresh" aria-label={t(language, "korg.refresh")}
+          title={t(language, loading ? "korg.loading" : "korg.refresh")}
+          disabled={loading || busyKey !== null} onClick={() => void onRefresh()}>
+          <RefreshIcon/>
+        </button>
+      </div>
 
       {indexQueueDepth > 0 ? (
         <div className="korg-queue-banner" role="status">
@@ -1081,37 +1029,6 @@ export function KnowledgeOrgPanel({
             onClick={() => void onRefresh()}
           >
             {t(language, "korg.refresh")}
-          </button>
-        </div>
-      ) : null}
-
-      {canManageLocal ? (
-        <div className="korg-toolbar korg-toolbar-compact">
-          <button
-            type="button"
-            className="primary-btn korg-tool-btn"
-            disabled={busyKey !== null}
-            onClick={() => void handlePickForMode("new_partition")}
-          >
-            <PlusIcon />
-            <span>{busyKey === "pick" ? t(language, "korg.picking") : t(language, "korg.addDir")}</span>
-          </button>
-          <button
-            type="button"
-            className="ghost-btn korg-tool-btn"
-            disabled={busyKey !== null}
-            onClick={() => setShowManualPath((open) => !open)}
-          >
-            <span>{t(language, "korg.pastePath")}</span>
-          </button>
-          <button
-            type="button"
-            className="ghost-btn korg-tool-btn"
-            disabled={busyKey !== null}
-            onClick={() => setShowNewGroup((open) => !open)}
-          >
-            <PlusIcon />
-            <span>{t(language, "korg.newGroup")}</span>
           </button>
         </div>
       ) : null}
@@ -1213,12 +1130,13 @@ export function KnowledgeOrgPanel({
                   <button
                     type="button"
                     className="korg-group-toggle"
+                    aria-expanded={!collapsed}
                     title={group.name}
                     onClick={() =>
                       setCollapsedGroups((prev) => ({ ...prev, [group.id]: !collapsed }))
                     }
                   >
-                    <span className="korg-caret">{collapsed ? "▸" : "▾"}</span>
+                    {collapsed ? <ChevronRightIcon/> : <ChevronDownIcon/>}
                     <strong className="korg-group-name">{group.name}</strong>
                     <span className="korg-count-pill">{members.length}</span>
                   </button>
@@ -1228,47 +1146,58 @@ export function KnowledgeOrgPanel({
                         type="button"
                         className="ghost-btn korg-xs-btn"
                         disabled={busyKey !== null}
-                        title={`选择本机目录并直接新建分区归入「${group.name}」分组`}
+                        title={language === "en" ? `Add folder to ${group.name}` : `向「${group.name}」添加目录`}
                         onClick={() => void handlePickForMode("new_partition", null, group.id)}
                       >
-                        + 目录
+                        <PlusIcon width={16} height={16}/>
                       </button>
-                      <button
-                        type="button"
-                        className="ghost-btn korg-xs-btn"
-                        onClick={() => {
-                          setEditingGroupId(group.id);
-                          setEditingGroupName(group.name);
-                        }}
-                      >
-                        重命名
-                      </button>
-                      <button
-                        type="button"
-                        className="ghost-btn korg-xs-btn"
-                        title="仅删除分组本身，成员分区将自动退回“未分组”，不删文件"
-                        disabled={busyKey !== null}
-                        onClick={() =>
-                          void runAction(
-                            `del-grp-${group.id}`,
-                            () => onDeleteGroup(group.id),
-                            `已删除分组「${group.name}」，成员分区已保留并退回未分组。`,
-                          )
-                        }
-                      >
-                        删组
+                      <button type="button" className="korg-more" aria-expanded={manageGroup === group.id}
+                        title={language === "en" ? "Manage group" : "管理分组"}
+                        aria-label={(language === "en" ? "Manage group " : "管理分组 ") + group.name}
+                        onClick={() => setManageGroup(manageGroup === group.id ? null : group.id)}>
+                        <MoreIcon/>
                       </button>
                     </div>
                   ) : null}
                 </>
               )}
             </div>
+            {manageGroup === group.id && canManageLocal && (
+              <div className="korg-group-edit">
+                <button
+                  type="button"
+                  className="ghost-btn korg-xs-btn"
+                  onClick={() => {
+                    setManageGroup(null);
+                    setEditingGroupId(group.id);
+                    setEditingGroupName(group.name);
+                  }}
+                >
+                  重命名
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn korg-xs-btn"
+                  title="仅删除分组本身，成员分区将自动退回“未分组”，不删文件"
+                  disabled={busyKey !== null}
+                  onClick={() =>
+                    void runAction(
+                      `del-grp-${group.id}`,
+                      () => onDeleteGroup(group.id),
+                      `已删除分组「${group.name}」，成员分区已保留并退回未分组。`,
+                    )
+                  }
+                >
+                  删除分组
+                </button>
+              </div>
+            )}
             {!collapsed ? (
               members.length > 0 ? (
                 <div className="korg-pt-list">{members.map(renderPartitionCard)}</div>
               ) : (
                 <p className="muted-small korg-empty-group">
-                  该分组下暂无分区，可在任意分区卡片的分组下拉框中归入此组。
+                  {language === "en" ? "Open a partition to change its group." : "暂无分区。进入分区详情可更改所属分组。"}
                 </p>
               )
             ) : null}
@@ -1281,11 +1210,12 @@ export function KnowledgeOrgPanel({
           <button
             type="button"
             className="korg-group-toggle"
+            aria-expanded={!collapsedGroups.__ungrouped}
             onClick={() =>
               setCollapsedGroups((prev) => ({ ...prev, __ungrouped: !prev.__ungrouped }))
             }
           >
-            <span className="korg-caret">{collapsedGroups.__ungrouped ? "▸" : "▾"}</span>
+            {collapsedGroups.__ungrouped ? <ChevronRightIcon/> : <ChevronDownIcon/>}
             <strong className="korg-group-name">
               {language === "en" ? t(language, "korg.ungrouped") : "未分组分区"}
             </strong>

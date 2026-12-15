@@ -8,6 +8,8 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import { CheckIcon, CloseIcon, RecentClockIcon, BulbIcon, ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
+import { SyntaxCode } from "./SyntaxCode.tsx";
 import type { TraceStep, TraceStepStatus } from "../lib/types.ts";
 
 function formatSeconds(value: number | null): string | null {
@@ -43,20 +45,20 @@ function StatusMark({ status }: { status: TraceStepStatus }) {
   if (status === "success") {
     return (
       <span className="tool-status-mark tool-status-success" aria-label="完成">
-        ✓
+        <CheckIcon width={14} height={14}/>
       </span>
     );
   }
   if (status === "pending_approval") {
     return (
       <span className="tool-status-mark tool-status-pending" aria-label="待确认">
-        ⏳
+        <RecentClockIcon width={14} height={14}/>
       </span>
     );
   }
   return (
     <span className="tool-status-mark tool-status-failed" aria-label={STATUS_LABEL[status]}>
-      ✗
+      <CloseIcon width={14} height={14}/>
     </span>
   );
 }
@@ -123,7 +125,7 @@ function ThinkingBlock({
           <span className="thinking-live-dot" aria-hidden="true" />
         ) : (
           <span className="thinking-glyph" aria-hidden="true">
-            ✦
+            <BulbIcon width={14} height={14}/>
           </span>
         )}
         {active ? (
@@ -135,7 +137,7 @@ function ThinkingBlock({
           <>
             <span className="thinking-title">思考过程</span>
             {elapsed ? <span className="thinking-time">· {elapsed}</span> : null}
-            <span className="thinking-toggle">{open ? "收起 ▴" : "展开 ▾"}</span>
+            <span className="thinking-toggle">{open ? <>收起 <ChevronDownIcon /></> : <>展开 <ChevronRightIcon /></>}</span>
           </>
         )}
       </button>
@@ -179,13 +181,15 @@ function ToolStepRow({
         <span className="tool-step-right">
           {rightText ? <span className="tool-step-result">{rightText}</span> : null}
           {duration ? <span className="tool-step-duration">· {duration}</span> : null}
-          <span className="tool-step-chevron">{open ? "▴" : "▸"}</span>
+          <span className="tool-step-chevron">{open ? <ChevronDownIcon width={14} height={14}/> : <ChevronRightIcon width={14} height={14}/>}</span>
         </span>
       </button>
       {open ? (
         <div className="tool-step-body">
           {preview ? (
-            <pre className="tool-step-preview">{preview}</pre>
+            <pre className="tool-step-preview"><SyntaxCode code={preview}
+              lang={preview.trimStart().startsWith("{") ? "json" : /^@@|^--- /m.test(preview) ? "diff"
+                : (step.summary ?? "").match(/\.([a-z0-9]+)\b/i)?.[1] ?? ""} /></pre>
           ) : hasBody ? (
             <p className="tool-step-preview-text">{step.result_summary}</p>
           ) : (

@@ -9,6 +9,8 @@
  * - 严格遵守 CSP：全文件零内联样式、零直连 fetch。
  */
 
+import { isProfileObservation, isTopicSpecificGlobal, profileDisplayText } from "@savalet/contracts/profile-observation";
+import { Markdown } from "./Markdown.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ManualProfileInput,
@@ -246,6 +248,7 @@ function categoryLabel(category: string): string {
 }
 
 function entryDisplayTitle(entry: ProfileEntry): string | null {
+  if (isProfileObservation(entry)) return null;
   if (entry.label && entry.label.trim().length > 0) return entry.label.trim();
   const mapped = LEGACY_KEY_TITLES[entry.key];
   if (mapped) return mapped;
@@ -297,8 +300,24 @@ function formatCompactAge(iso?: string): string {
   return `${Math.floor(diffDay / 30)}mo 前`;
 }
 
+function sourceLabel(entry: ProfileEntry): string {
+  switch (entry.evidence?.source_session_id) {
+    case "agent:opencode": return "OpenCode";
+    case "agent:dsh-headless": return "DSH CLI";
+    case "agent:dsh-desktop": return "DSH 桌面";
+    default: return "";
+  }
+}
+
 function formatLearningSignal(entry: ProfileEntry): string {
   const parts: string[] = [];
+  if (entry.key.startsWith("interest_recent_") && !entry.pinned) {
+    const elapsed = Date.now() - Date.parse(entry.last_seen_at ?? entry.updated_at ?? "");
+    if (Number.isFinite(elapsed)) {
+      const left = Math.ceil(30 - elapsed / 86_400_000);
+      parts.push(left > 0 ? "近期 · 剩 " + Math.min(30, left) + " 天" : "近期 · 已过期");
+    }
+  } else if (entry.key.startsWith("interest_long_")) parts.push("长期");
   if (typeof entry.observation_count === "number" && entry.observation_count > 1) {
     parts.push(`命中 ${entry.observation_count} 次`);
   }
@@ -340,7 +359,7 @@ export function ProfileView({
   exporting,
 }: ProfileSectionProps) {
   const [activeTab, setActiveTab] = useState<"active" | "draft">("active");
-  const [selectedScope, setSelectedScope] = useState<string>("all");
+  const selectedScope = exportScope || "all";
   const [searchQuery, setSearchQuery] = useState("");
   const [ignoredOpen, setIgnoredOpen] = useState(false);
 
@@ -428,7 +447,8 @@ export function ProfileView({
     () => activeEntries.filter((e) => isManualEntry(e)).length,
     [activeEntries],
   );
-  const inferredActiveCount = activeEntries.length - manualActiveCount;
+  const observationCount = activeEntries.filter(isProfileObservation).length;
+  const preferenceCount = activeEntries.length - observationCount;
 
   const scopeOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -457,6 +477,7 @@ export function ProfileView({
   // 按场景 + 搜索过滤
   const matchesFilter = (entry: ProfileEntry): boolean => {
     if (selectedScope !== "all") {
+      if (selectedScope.startsWith("domain:") && isTopicSpecificGlobal(entry) && !isProfileObservation(entry)) return false;
       if (selectedScope === "global") {
         if (entry.scope !== "global") return false;
       } else if (entry.scope !== selectedScope && entry.scope !== "global") {
@@ -466,6 +487,8 @@ export function ProfileView({
     const q = searchQuery.trim().toLowerCase();
     if (q.length > 0) {
       const haystack = [
+        sourceLabel(entry),
+        profileDisplayText(entry),
         entry.value,
         entry.label ?? "",
         entry.key,
@@ -496,13 +519,18 @@ export function ProfileView({
   // 按 7 大类优先级分组（组内：置顶优先 -> 手动设定优先 -> 最近更新）
   const groupedActive = useMemo(() => {
     const map = new Map<string, ProfileEntry[]>();
+    const observations: ProfileEntry[] = [];
     for (const entry of filteredActive) {
+      if (isProfileObservation(entry)) {
+        observations.push(entry);
+        continue;
+      }
       const cat = CATEGORY_MAP.has(entry.category) ? entry.category : "communication";
       const list = map.get(cat) ?? [];
       list.push(entry);
       map.set(cat, list);
     }
-    const sections: Array<{ spec: CategorySpec; items: ProfileEntry[] }> = [];
+    const sections: Array<{ spec: CategorySpec | null; items: ProfileEntry[] }> = [];
     for (const spec of CATEGORIES) {
       const items = map.get(spec.id);
       if (!items || items.length === 0) continue;
@@ -515,11 +543,13 @@ export function ProfileView({
       });
       sections.push({ spec, items });
     }
+    if (observations.length) sections.push({ spec: null, items: observations });
     return sections;
   }, [filteredActive]);
 
   const handleScopeSelect = (nextScope: string): void => {
-    setSelectedScope(nextScope);
+    onCloseExportPreview?.();
+    setBriefCopied(false);
     if (nextScope === "all") {
       onExportScopeChange("");
     } else {
@@ -819,7 +849,7 @@ export function ProfileView({
             className="v2-scope-pill prof-privacy-pill"
             title={
               activeEntries.length > 0
-                ? `仅本地主人可见，访客隔离 · 已生效 ${activeEntries.length} 条（手动 ${manualActiveCount} / 演进 ${inferredActiveCount}）`
+                ? `仅本地主人可见 · 偏好 ${preferenceCount} 条 · 线索 ${observationCount} 条`
                 : "仅本地主人可见，公开访客完全隔离"
             }
           >
@@ -854,7 +884,7 @@ export function ProfileView({
                       title="0 模型调用增量归纳目录与近期对话"
                     >
                       <RefreshIcon width={13} height={13} />
-                      <span>{synthesizing ? "归纳中…" : "刷新归纳"}</span>
+                      <span>{synthesizing ? "归纳中…" : "更新画像"}</span>
                     </button>
                     <button
                       type="button"
@@ -879,8 +909,8 @@ export function ProfileView({
                           onSynthesizeFromKnowledge("programmatic");
                         }}
                       >
-                        <span className="prof-menu-title">0-LLM 增量归纳</span>
-                        <span className="prof-menu-desc">快速扫描目录与对话，不消耗模型额度</span>
+                        <span className="prof-menu-title">本地归纳</span>
+                        <span className="prof-menu-desc">分析目录和对话，不调用模型</span>
                       </button>
                       <button
                         type="button"
@@ -891,8 +921,8 @@ export function ProfileView({
                           onSynthesizeFromKnowledge("hybrid");
                         }}
                       >
-                        <span className="prof-menu-title">AI 深度演进归纳</span>
-                        <span className="prof-menu-desc">结合模型提炼更细微的协作与表达习惯</span>
+                        <span className="prof-menu-title">模型归纳</span>
+                        <span className="prof-menu-desc">将近期用户发言交给模型，补充有原话依据的偏好</span>
                       </button>
                       <div className="prof-menu-sep" />
                       <button
@@ -918,7 +948,7 @@ export function ProfileView({
                     className="ghost-btn prof-btn-sm prof-split-main"
                     disabled={exporting || loading}
                     onClick={() => void handleQuickCopyBrief()}
-                    title="一键复制当前范围的 Markdown 画像简报给外部 Agent"
+                    title="复制当前范围的画像简报"
                   >
                     {briefCopied ? (
                       <CheckIcon width={13} height={13} />
@@ -951,7 +981,7 @@ export function ProfileView({
                           void handleQuickCopyBrief();
                         }}
                       >
-                        <span className="prof-menu-title">一键复制 Markdown</span>
+                        <span className="prof-menu-title">复制 Markdown</span>
                         <span className="prof-menu-desc">直接粘贴给 Claude / Cursor / Codex 等外部 Agent</span>
                       </button>
                     ) : null}
@@ -1005,9 +1035,12 @@ export function ProfileView({
                       <input
                         type="checkbox"
                         checked={includeDrafts}
-                        onChange={(e) => onIncludeDraftsChange(e.target.checked)}
+                        onChange={(e) => {
+                          onCloseExportPreview?.();
+                          onIncludeDraftsChange(e.target.checked);
+                        }}
                       />
-                      <span>包含待审建议</span>
+                      <span>JSON 包含待审建议</span>
                     </label>
                   </div>
                 ) : null}
@@ -1041,7 +1074,7 @@ export function ProfileView({
                       className={activeTab === "active" ? "prof-tab active" : "prof-tab"}
                       onClick={() => setActiveTab("active")}
                     >
-                      <span>生效画像</span>
+                      <span>我的画像</span>
                       <span className="prof-tab-count">{activeEntries.length}</span>
                     </button>
                     <button
@@ -1066,13 +1099,13 @@ export function ProfileView({
                   {promptBudget && promptBudget.budget_chars > 0 ? (
                     <span
                       className="prof-budget-pill"
-                      title={`每次主人对话自动注入核心画像（手动 ${manualActiveCount} / 演进 ${inferredActiveCount} · 已用 ${promptBudget.used_chars} / ${promptBudget.budget_chars} 字，共 ${promptBudget.injected_count} 条）`}
+                      title={`当前范围有 ${promptBudget.injected_count} 条偏好可用，实际发送内容按任务筛选`}
                     >
-                      注入 {promptBudget.used_chars} / {promptBudget.budget_chars} 字
+                      预计 {promptBudget.used_chars} / {promptBudget.budget_chars} 字
                     </span>
                   ) : activeEntries.length > 0 ? (
                     <span className="prof-budget-pill">
-                      手动 {manualActiveCount} · 演进 {inferredActiveCount}
+                      手动 {manualActiveCount} · 归纳 {preferenceCount - manualActiveCount} · 线索 {observationCount}
                     </span>
                   ) : null}
                 </div>
@@ -1115,7 +1148,7 @@ export function ProfileView({
               {activeTab === "active" && draftEntries.length > 0 && !composerOpen ? (
                 <div className="prof-pending-strip">
                   <span className="prof-pending-text">
-                    有 <strong>{draftEntries.length}</strong> 条新提炼建议待确认
+                    有 <strong>{draftEntries.length}</strong> 条建议待确认
                   </span>
                   <div className="prof-pending-actions">
                     <button
@@ -1125,21 +1158,7 @@ export function ProfileView({
                     >
                       去审阅
                     </button>
-                    {onBatchReview ? (
-                      <button
-                        type="button"
-                        className="primary-btn prof-btn-xs"
-                        disabled={reviewingId !== null}
-                        onClick={() =>
-                          onBatchReview(
-                            draftEntries.map((d) => d.entry_id),
-                            "confirm",
-                          )
-                        }
-                      >
-                        全部采纳
-                      </button>
-                    ) : null}
+
                   </div>
                 </div>
               ) : null}
@@ -1170,7 +1189,7 @@ export function ProfileView({
                       <span>
                         {exportPreview.format === "json"
                           ? "JSON 画像预览"
-                          : "外部 Agent 简报预览（Markdown）"}
+                          : "发给 Agent 的偏好"}
                       </span>
                     </span>
                     <div className="prof-preview-actions">
@@ -1206,7 +1225,13 @@ export function ProfileView({
                       ) : null}
                     </div>
                   </div>
-                  <pre className="prof-preview-code">{exportPreview.text}</pre>
+                  {exportPreview.format === "markdown" ? (
+                    <div className="prof-preview-brief">
+                      <Markdown source={exportPreview.text} />
+                    </div>
+                  ) : (
+                    <pre className="prof-preview-code">{exportPreview.text}</pre>
+                  )}
                 </div>
               ) : null}
 
@@ -1363,13 +1388,13 @@ export function ProfileView({
                 </section>
               ) : null}
 
-              {/* 视图 A：生效画像（按 7 类清晰分组） */}
+              {/* 视图 A：我的画像（按 7 类清晰分组） */}
               {activeTab === "active" ? (
                 groupedActive.length === 0 ? (
                   activeEntries.length === 0 ? (
                     <div className="prof-empty">
                       <p className="prof-empty-title">
-                        {loading ? "正在同步画像…" : "还没有生效的个人偏好"}
+                        {loading ? "正在同步画像…" : "暂无生效偏好"}
                       </p>
                       {!loading ? (
                         <div className="prof-starter-grid">
@@ -1392,7 +1417,7 @@ export function ProfileView({
                               applyPreset(PRESET_TEMPLATES[2]!);
                             }}
                           >
-                            <span className="prof-starter-head">设定默认专业语境</span>
+                            <span className="prof-starter-head">设置专业领域</span>
                             <span className="prof-starter-desc">如默认计算机 / 电子信息背景</span>
                           </button>
                           {onSynthesizeFromKnowledge ? (
@@ -1402,8 +1427,8 @@ export function ProfileView({
                               disabled={synthesizing}
                               onClick={() => onSynthesizeFromKnowledge("programmatic")}
                             >
-                              <span className="prof-starter-head">从知识库首次归纳</span>
-                              <span className="prof-starter-desc">0 模型调用快速提炼候选偏好</span>
+                              <span className="prof-starter-head">从知识库归纳</span>
+                              <span className="prof-starter-desc">本地分析，确认后生效</span>
                             </button>
                           ) : null}
                         </div>
@@ -1427,24 +1452,31 @@ export function ProfileView({
                 ) : (
                   <div className="prof-sections">
                     {groupedActive.map(({ spec, items }) => {
-                      const isTermSection = spec.id === "terminology";
+                      const isTermSection = spec?.id === "terminology";
                       return (
-                        <section key={spec.id} className="prof-cat-section">
+                        <section key={spec?.id ?? "observations"} className="prof-cat-section">
                           <div className="prof-cat-head">
                             <div className="prof-cat-head-left">
-                              <h4 className="prof-cat-title">{spec.label}</h4>
+                              <h4 className="prof-cat-title">{spec?.label ?? "资料与对话线索"}</h4>
                               <span className="prof-cat-count">{items.length}</span>
                             </div>
-                            <button
-                              type="button"
-                              className="prof-cat-add"
-                              onClick={() => openComposerForCategory(spec.id)}
-                              title={`添加一条「${spec.label}」`}
-                            >
-                              <PlusIcon width={12} height={12} />
-                              <span>添加</span>
-                            </button>
+                            {spec ? (
+                              <button
+                                type="button"
+                                className="prof-cat-add"
+                                onClick={() => openComposerForCategory(spec.id)}
+                                title={`添加一条「${spec.label}」`}
+                              >
+                                <PlusIcon width={12} height={12} />
+                                <span>添加</span>
+                              </button>
+                            ) : null}
                           </div>
+                          {!spec ? (
+                            <p className="prof-observation-note">
+                              这些线索不随任务发送。想让 Agent 沿用某条做法，可以编辑后转为手动偏好，或直接置顶。
+                            </p>
+                          ) : null}
 
                           {isTermSection ? (
                             <div className="prof-term-grid">
@@ -1537,7 +1569,7 @@ export function ProfileView({
                                                 : "prof-chip-badge inferred"
                                             }
                                           >
-                                            {manual ? "手动" : "演进"}
+                                            {manual ? "手动" : "归纳"}
                                           </span>
                                           {entry.pinned ? (
                                             <span className="prof-chip-badge manual">置顶</span>
@@ -1591,10 +1623,10 @@ export function ProfileView({
                                               title={
                                                 manual
                                                   ? "手动设定：最高优先级，系统归纳不会覆盖"
-                                                  : "系统从对话或知识库演进归纳"
+                                                  : "根据对话或知识库归纳"
                                               }
                                             >
-                                              {manual ? "手动" : "自动演进"}
+                                              {manual ? "手动" : sourceLabel(entry) || (isProfileObservation(entry) ? "线索" : "自动归纳")}
                                             </span>
                                             {entry.pinned ? (
                                               <span className="prof-chip-badge manual">置顶</span>
@@ -1684,7 +1716,7 @@ export function ProfileView({
                                           </div>
                                         </div>
 
-                                        <p className="prof-card-value">{entry.value}</p>
+                                        <p className="prof-card-value">{profileDisplayText(entry)}</p>
 
                                         {hasExcerpt ? (
                                           <div className="prof-evidence-wrap">
@@ -1726,7 +1758,7 @@ export function ProfileView({
                   {filteredDrafts.length > 0 ? (
                     <div className="prof-draft-bar">
                       <span className="muted-small">
-                        采纳后生效，永久忽略后后续扫描与对话不再重复提醒。
+                        确认后才会用于后续对话。外部建议可展开核对原话。
                       </span>
                       {onBatchReview ? (
                         <div className="prof-draft-batch">
@@ -1775,6 +1807,8 @@ export function ProfileView({
                         const hasExcerpt = Boolean(entry.evidence?.excerpt?.trim());
                         const excerptOpen = expandedEvidenceIds.has(entry.entry_id);
                         const editing = editingId === entry.entry_id;
+                        const previous = entry.supersedes_entry_id
+                          ? activeEntries.find(item => item.entry_id === entry.supersedes_entry_id) : undefined;
                         const highFreq = (entry.observation_count ?? 1) >= 3;
 
                         return (
@@ -1785,8 +1819,9 @@ export function ProfileView({
                               <>
                                 <div className="prof-card-head">
                                   <div className="prof-card-badges">
+                                    {sourceLabel(entry) && <span className="prof-chip-badge scope">{sourceLabel(entry)}</span>}
                                     <span className="prof-chip-badge cat">
-                                      {categoryLabel(entry.category)}
+                                      {isProfileObservation(entry) ? "资料线索" : categoryLabel(entry.category)}
                                     </span>
                                     {entry.scope !== "global" ? (
                                       <span className="prof-chip-badge scope">
@@ -1802,7 +1837,7 @@ export function ProfileView({
                                       </span>
                                     ) : null}
                                     {highFreq ? (
-                                      <span className="prof-chip-badge manual">高频确认</span>
+                                      <span className="prof-chip-badge manual">多次出现</span>
                                     ) : null}
                                     {title ? (
                                       <span className="prof-card-title">{title}</span>
@@ -1811,7 +1846,8 @@ export function ProfileView({
                                   {signal ? <span className="prof-signal">{signal}</span> : null}
                                 </div>
 
-                                <p className="prof-card-value">{entry.value}</p>
+                                {previous && <p className="prof-evidence-text">原做法 · {profileDisplayText(previous)}</p>}
+                                <p className="prof-card-value">{profileDisplayText(entry)}</p>
 
                                 {hasExcerpt ? (
                                   <div className="prof-evidence-wrap">
@@ -1898,7 +1934,7 @@ export function ProfileView({
                         <div key={entry.entry_id} className="prof-ignored-row">
                           <div className="prof-ignored-main">
                             <span className="prof-chip-badge inferred">
-                              {categoryLabel(entry.category)}
+                              {isProfileObservation(entry) ? "资料线索" : categoryLabel(entry.category)}
                             </span>
                             {entry.scope !== "global" ? (
                               <span className="prof-chip-badge scope">

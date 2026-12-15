@@ -1,16 +1,6 @@
-# Savalet 推荐架构
+# Savalet 架构与模块边界
 
-## 架构目标
-
-为实现**高速、高性能、低 Token 消费、快响应**并保证后期多 Agent 协同开发的可维护性与可拓展性，Savalet 采用**数据面与控制面分离的模块化混合架构**：
-
-- **确定性高速工作沉入 Rust 常驻守护进程（`savaletd`）**：文件扫描、忽略过滤、内容哈希、OS 文件监听、SQLite 清单、FTS5 / 向量混合检索、行号切片取证与路径沙箱硬校验，全部本地原生高速执行。
-- **智能编排与多端接入留在 TypeScript 控制面（`packages/*` + `apps/*`）**：身份策略门禁、五类路由、双档模型调度、提示词前缀缓存、三类画像编译与外部协议适配（HTTP SSE / CLI / MCP / Web）。
-- **单向依赖、契约解耦**：Rust 与 TypeScript 通过版本化的本地 IPC（进程间通信，如 Unix Domain Socket / Windows Named Pipe / 回环端口）交互；各模块严禁跨层直连私有数据库或绕过安全核。
-
-![Savalet 工作流程](agent-workflow-revised.png)
-
----
+Rust 数据面维护工作区和索引，TypeScript 控制面负责身份、路由、工具与回答。在线通信使用[本地 IPC v1](interface-contracts.md#ipc-v1)。
 
 ## 模块化仓库结构与依赖方向
 
@@ -21,13 +11,15 @@ savalet/
 │   ├── savalet-protocol       # 共享 IPC 协议、错误码与数据结构（零业务逻辑）
 │   ├── savalet-security       # 路径规范化、软链接逃逸阻断、敏感文件名拦截、默认拒绝
 │   ├── savalet-catalog        # 文件扫描、忽略规则、内容哈希、SQLite 清单与双时态变更表
-│   ├── savalet-index          # 分块、SQLite FTS5 / Tantivy 词法检索、轻量向量索引、RRF 与行段切片读
+│   ├── savalet-index          # 分块、SQLite FTS5 词法检索、轻量向量索引、RRF 与行段切片读
 │   ├── savalet-watcher        # OS 文件监听、去抖、脏子树标记与定期对账任务
 │   └── savaletd               # 常驻守护进程：装配上述 crates 并暴露 Local IPC
 ├── packages/                  # 【TypeScript 控制面】pnpm Workspace
-│   ├── contracts              # 共享 TS 类型、Zod Schema 与 SavaletdClient（对齐 savalet-protocol）
+│   ├── annotations            # 独立批注与内容漂移检测
+│   ├── knowledge-atlas        # 知识图谱数据组织
+│   ├── contracts              # 共享 TS 类型与 SavaletdClient（对齐 savalet-protocol）
 │   ├── policy-core            # 不可关闭的核心安全网关：鉴权、作用域过滤、APPROVAL_REQUIRED、限流、审计
-│   ├── llm-gateway            # OpenAI-compatible 双档模型调度（fast/main）、前缀缓存排序与预算熔断
+│   ├── llm-gateway            # 多协议双档模型调度（fast/main）、前缀缓存排序与预算熔断
 │   ├── router                 # 确定性规则优先路由器 + 快模型兜底分类器
 │   ├── profile-corpus         # corpus_profile、change_profile、LIBRARY.md 生成与一致性 Lint
 │   ├── profile-user           # 局部 user_profile 双轨提炼（生效/草稿）、作用域合并、JSON/MD 导出
@@ -35,27 +27,26 @@ savalet/
 │   ├── web-tools              # OpenCode 风格轻量 webfetch 与站外搜索（防 SSRF、不可信标记）
 │   ├── plugin-host            # 内置插件注册、启停与 Hook 调度（严禁绕过 policy-core）
 │   └── orchestrator           # 主请求管线：整合上下文、路由、快捷路径/多步循环与回答终审
-├── plugins/                   # 【内置可启停插件】仅依赖 contracts 与 plugin-host 接口
+├── plugins/                   # 【内置插件】经 plugin-host 注册
 │   ├── blog-public            # InfBlog 公开适配器（frontmatter/feed.xml 映射、公开 URL 定位）
-│   └── local-notes            # 本地主人受控笔记/备注写入（强制经过 APPROVAL_REQUIRED 审批）
-├── apps/                      # 【交付端入口】只负责协议转换与界面展示，不含核心逻辑
+│   ├── local-notes            # 受控创建与追加
+│   ├── research-agent         # 大纲、切片、批注和差异修订
+│   └── desktop-verifier       # 桌面验证器，白名单脚本逐次确认
+├── apps/                      # 【交付端入口】协议适配、服务装配与交互
 │   ├── server                 # 统一 HTTP SSE 网关（支持 local/server 双模式自动鉴权、Streamable HTTP MCP 与 Context API）
-│   ├── cli                    # 本地 CLI（工作区管理、问答、画像草稿确认、导出、savalet integrate 一键配置生成）
+│   ├── cli                    # 本地 CLI（扫描、问答、简报、批注、画像、导出与接入配置生成）
 │   ├── mcp-server             # 高性能跨 Harness 协作服务（stdio + Streamable HTTP 双传输、savalet_brief 上下文打包与受控草稿回流）
 │   ├── web-console            # 现代数字书斋 WebUI（Vite + React + Tailwind 构建，供服务器版与桌面版共用）
-│   └── desktop                # 【第三波次阶段二】Tauri 2 轻量桌面壳（托管本机 savaletd/网关、自动签发本机密钥、托盘与目录配置）
+│   └── desktop                # Tauri 2 桌面宿主，托管本机服务、原生桥和终端
 ├── skills/                    # 【外部 Agent 零侵入适配】通用 SKILL.md（指导外部 Harness 优先单次调用 savalet_brief）
 └── eval/                      # 【独立验收测试集】黑盒评测、平铺 RAG 基线对比与越权金丝雀
 ```
 
 ### 强制依赖规则（防止架构腐化）
 
-1. **契约先行**：`savalet-protocol`（Rust）与 `contracts`（TS）是所有模块的唯一底层依赖，不得引入任何上层业务包。
-2. **安全底座不可反转**：`savalet-security` 位于 Rust 最底层，`policy-core` 位于 TS 最底层；`tool-runtime` 与 `orchestrator` 必须依赖它们，而它们绝不依赖插件、路由或模型。
-3. **跨面禁止直连存储**：TypeScript 层（除只读调试工具外）不得直接打开 `savaletd` 的内部 SQLite 文件写入或旁路查询，所有数据读写必须走 `contracts` 封装的 Local IPC。
-4. **插件与交付端瘦身**：`plugins/*` 只能通过 `plugin-host` 暴露的工具与 Hook 接口注册能力；`apps/*` 只能调用 `orchestrator`、`profile-user` 与 `contracts` 客户端，不得自行拼装提示词或直接调模型。
-
----
+1. 共享类型与协议不依赖业务包。跨面只通过 `contracts` 客户端，禁止循环依赖。
+2. [离线适配器](../../packages/contracts/src/sqlite-client.ts)供本地 CLI 和 MCP stdio 在 IPC 不可用时只读查询索引，仍按作用域过滤。不能回退到直接写库或放行路径校验。
+3. 插件通过 `plugin-host` 注册能力。交付端装配服务，工具经 `tool-runtime` 和 `policy-core`，路径校验留在 `savalet-security`。模块输入输出见[接口 §11](interface-contracts.md)。
 
 ## 一次请求的处理管线
 
@@ -68,7 +59,7 @@ savalet/
 
 ### 2. 确定性优先路由（`router`）
 
-先走纯程序规则（耗时 < 1ms），仅在规则置信度不足时调用快模型兜底：
+优先匹配程序规则，低置信度时可用快模型分类。以下列出主要路径。
 
 | 路由 | 适用问题 | 模型调用与核心动作 |
 |---|---|---|
@@ -76,7 +67,7 @@ savalet/
 | `LOCAL_RAG` | 单篇总结、特定概念/代码查找 | Rust 混合检索（FTS5 + 向量）+ 必要时行号切片续读 → **单次**模型依据 `Evidence` 生成。 |
 | `CORPUS_PROFILE` | 博客/项目整体风格、目录职责、主要主题 | 读取作用域对应 `corpus_profile` + 抽样代表原文核对 → 主模型归纳回答。 |
 | `WEB_SEARCH` | 类似博客推荐、站外资料对照 | 先提取本地主题特征，再经 `web-tools` 安全抓取/检索，站内与站外来源严格分栏展示。 |
-| `AGENT_LOOP` | 跨时段对比、多文件深挖、受控记笔记 | 在 `ExecutionBudget`（最大步数、超时、Token 上限）内驱动工具循环；写操作触发人工确认。 |
+| `AGENT_LOOP` | 跨时段对比、多文件深挖、受控记笔记 | 在 `ExecutionBudget`（最大步数、超时、Token 上限）内驱动工具循环；写操作按下文插件审批规则处理。 |
 
 ### 3. 前缀缓存友好的上下文拼装（`llm-gateway`）
 
@@ -95,7 +86,7 @@ savalet/
 |---|---|---|
 | 入口鉴权与限流 | `apps/server` + `policy-core` | 确认 `viewer`、会话归属、公开访客 IP/Token 限流；未通过直接拒绝。 |
 | 检索范围过滤 | `savaletd` (`savalet-catalog` / `index`) | 仅在 `visible_scopes` 内检索，私密文件与未授权工作区绝不进入候选列表。 |
-| 每次工具调用前 | `tool-runtime` → `policy-core` | 校验 `viewer + action + resource + arguments`；受控写操作（`local-notes`）返回 `APPROVAL_REQUIRED` 等待主人显式确认；禁止删除与 Shell。 |
+| 每次工具调用前 | `tool-runtime` → `policy-core` | 逐项检查身份、动作、目标和参数，按工具类型进入审批流程，记录审计。 |
 | 底层路径与敏感文件硬拦截 | `savaletd` (`savalet-security`) | 路径规范化、解析真实软链接目标防逃逸、拦截 `.env` / 私钥 / 证书，异常时默认拒绝（`POLICY_ERROR` / `PATH_FORBIDDEN`）。 |
 | 工具输出与回答终审 | `tool-runtime` + `orchestrator` | 截断超大输出并保留续读游标；核验回答引用 `evidence_id` 全部真实存在且未混入越权作用域或未标注的站外内容。 |
 
@@ -127,34 +118,24 @@ savalet-index（增量分块、FTS5 + 轻量向量更新，staging 切换防止�
 - **`corpus_profile`（`profile-corpus`）**：仅对标为 `dirty` 的目录及祖先按需重算；派生生成根/目录级 `LIBRARY.md`（人机可读 L0 导航视图），并保留独立的用户手工备注区块（`override`）不被覆盖；内置定期 **Lint** 任务检查死链、已删除残留与过期版本指纹。
 - **`change_profile`（`profile-corpus`）**：按时间窗口聚合双时态 `ChangeRecord`，标注尚未完成索引的待处理项，支撑 `DIRECT_QUERY` 零模型回答。
 - **`user_profile`（`profile-user`）**：
-  - **作用域隔离**：支持 `global`（本人跨工作区通用偏好）与 `workspace:<id>`（特定工作区局部偏好），查询时按“工作区覆盖全局”合并，**公开访客永远读取空集**。
-  - **双轨沉淀**：主人显式陈述（“以后回答用简洁条目”）直接记为 `active`；会话结束后由快模型异步/空闲时提炼的隐式习惯先记为 `draft` 并绑定 `source_session_id` 与证据原话，待主人经 CLI 或 Web 控制台一键确认或驳回。
+  - 主人画像分为 `global`、`ws:<id>` 和 `domain:<slug>`。访客不能读取或写入。寒暄时只加载相关范围内的沟通习惯、约束和钉选项，优先使用闲聊场景，画像预算为 640 字符。
+  - 可写模式下，主人用“记住：”明确要求保存的偏好可直接生效。开启自动提炼后，普通对话的偏好先进入 `draft`，保留会话和原话。明确的兴趣、称呼和闲聊口吻由本地规则提取，其余有线索的消息可调用快模型。确认后状态为 `active`，保留原始来源。纠偏草稿经确认后替换同作用域的旧偏好。
+  - [项目决定与排障经验](../discovery.md#experience)复用 `workflow` 记录。决定按项目和主题区分，已有做法的变更须审核后替换。多目录分区使用服务端已校验的 `selectedProfileScope`，仅作用于画像读写，不改变检索或工具的目标。项目决定需显式选择对应工作区。任务按主题读取结论，主人主动追问可在原项目查看依据。
+  - [任务筛选评测](../../eval/README.md#personalization)分别检查需要、误用、漏用的偏好。意图识别优先判断本轮要执行的动作，场景词作为补充，不参与授权。
+  - “你记得我什么？”和“我最近在关注什么？”按类别归纳已确认的偏好，最多列出六条。主人问“这些偏好是怎么来的？”可核对保存方式、来源片段和记录时间。近期兴趣的有效期与[发现建议](../discovery.md)一致。完整画像仍可查阅历史条目。
+  - 聊天与 `savalet_brief` 共用[任务筛选](../../packages/profile-user/src/task-profile.ts)。优先钉选、约束、命中术语和任务相关习惯，按主题选兴趣。多个可见工作区且未指定目标时，不混入各工作区的局部条目。每次先重新验证范围、归属、状态和有效期，再复用会话内相同条目的渲染结果。来源片段不随简报传递。
   - **双轨导出**：支持导出为标准 JSON 与结构化 Markdown（可直接拼入其他 Agent 的 `AGENTS.md` / `CLAUDE.md`），并通过 `apps/mcp-server` 提供只读工具供外部 Agent 实时查询。
 
 ---
 
 ## 内置插件与扩展边界
 
-首版插件全部位于 `plugins/`，通过 `plugin-host` 声明 `PluginManifest`（提供哪些路由、工具与 Hook），由管理员在配置文件中启停：
+停用插件时撤销工具与 Hook。插件、模型与外部内容均无权更改身份或关闭安全核。写入演进见[决策 D028–D030](decisions.md)，验收用[工作区测试](../../apps/server/src/workspace-write-policy.test.ts)。
 
-- **`blog-public`**：InfBlog 文章/`/feed.xml` 解析增强、URL 到文章 ID 映射、公开访客问答工具（`blog.search`、`blog.read`、`blog.recent`）。
-- **`local-notes`**：面向本地工作区主人的受控笔记/备注创建与追加工具（必须命中 `policy-core` 的 `APPROVAL_REQUIRED` 审批流）。
+- `local-notes` 创建或追加，`research-agent` 修订时校验原文并保留备份。目标必须在允许写入的工作区和受控文件类型内。默认走 `APPROVAL_REQUIRED`。仅本地直连主人显式选择 `auto_write` 时可自动批准文件写入或修订，仍执行策略和路径检查。
+- 知识库普通挂载默认只读。聊天快速挂载的工作目录默认可写、仅编目，可显式选择入库。两种入口都禁止越过工作区边界。
+- `harness-dock` 由[桌面宿主](../../apps/desktop/README.md)提供交互式终端，仅供主人操作。`desktop-verifier` 仅执行受限验证且逐次确认，不能用自动写入放行。浏览器独立部署和服务器部署没有宿主能力。
 
-停用插件时，`plugin-host` 同步注销其注册的工具与监听 Hook；任何插件无法禁用 `policy-core`、`savalet-security`、审计日志或预算熔断。
+## 部署与外部接入
 
----
-
-## 双版本部署与外部 Harness 互联（第三波次）
-
-### 1. 本地版（`local`）与服务器版（`server`）运行拓扑
-
-- **本地桌面版（`deployment.mode: "local"`）**：由 Tauri 2 桌面壳或 `pnpm start` 在启动时自动生成随机本机会话密钥（仅存内存，不写盘、不入 Git），前端通过本机直连鉴权自动进入主人工作台，免去每次手填 Token；
-- **服务器部署版（`deployment.mode: "server"`）**：`app-server` 监听 `127.0.0.1:8787`，对外由 Nginx/Caddy 终止 HTTPS。公开访客零配置访问 `blog-public`；主人远程管理通过 `POST /api/auth/login` 或私有入口换取带签名的 `HttpOnly + SameSite=Lax` 持久会话 Cookie，实现后续自动鉴权；同时在 `server` 模式下默认仍拒绝任何未携带有效 Cookie 或 Bearer Token 的管理请求。
-
-### 2. 面向外部 Agent Harness 的高性能协作层
-
-外部编码/对话 Agent（OpenCode、Claude Code、Codex、DeepSeekHarness、Hermes、Antigravity、ZCode 等）可通过三种零侵入方式接入同一个常驻 `savaletd`：
-
-1. **MCP stdio**（本机单机直连）：通过 `savalet-mcp` 启动轻量 JSON-RPC 适配进程；
-2. **MCP Streamable HTTP**（`POST /mcp`，Bearer Token 鉴权）：多客户端与远端环境共享同一个常驻 `app-server` + `savaletd`，零冷启动；
-3. **轻量 Context API（`POST /api/context/brief`）+ 通用 `skills/savalet-context/SKILL.md`**：适合希望进一步减少 MCP 工具 Schema Token 占用的客户端，单次调用即可拿回带出处与画像的精炼 Markdown 上下文包。
+本地直连与服务器会话使用[接口 §13](interface-contracts.md)的鉴权规则。部署参数见[运行指南](../usage-and-deploy.md)。CLI、MCP stdio、Streamable HTTP 与 Context API 的调用方式见[接入指南](../../skills/savalet-context/SKILL.md)和[接口 §14](interface-contracts.md#agent-interop)。

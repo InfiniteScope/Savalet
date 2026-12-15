@@ -8,6 +8,7 @@ import {
   type UserProfileCategory,
 } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
+import { parsePersonalStatement } from "@savalet/profile-user";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import {
   ToolRuntime,
@@ -16,6 +17,8 @@ import {
 } from "@savalet/tool-runtime";
 import {
   buildExplicitPreferenceInput,
+  profileContext,
+  explicitRememberValue,
   isExplicitRememberMessage,
   loadOwnerProfileContext,
   saveExplicitUserPreference,
@@ -73,9 +76,16 @@ function collectToolEvidence(
 }
 
 function formatToolObservation(call: { tool_name: string }, result: ToolResult): string {
+  const detail = result.content.error_detail;
+  const osDenied = (call.tool_name === "local_notes.write" || call.tool_name === "research.patch_note") &&
+    result.status === "failed" && detail && typeof detail === "object" &&
+    "code" in detail && (detail.code === "EPERM" || detail.code === "EACCES");
   const payload = {
     tool_name: call.tool_name,
     status: result.status,
+    ...(osDenied ? { diagnosis: "message" in detail && detail.message === "WINDOWS_LOW_INTEGRITY"
+      ? "Savalet 在 Windows 低完整性环境中运行。请用户退出后从普通桌面启动新版，不要要求管理员权限或反复授权。"
+      : "操作系统拒绝文件操作。告知用户失败阶段和错误码，请检查目录写权限或安全软件。不要要求重复授权插件，不要自动换路径或重试。" } : {}),
     content: result.content,
     evidence_ids: result.evidence_ids,
     truncated: result.truncated,
@@ -154,7 +164,8 @@ function buildAgentToolRuntime(
 ): { listTools: () => ToolDescriptor[]; invoke: (ctx: RequestContext, call: ToolCall) => Promise<ToolResult> } {
   const base = resolveBaseRuntime(deps);
   const canRemember =
-    ctx.viewer.role === "owner" && typeof deps.userProfile?.upsertEntry === "function";
+    ctx.viewer.role === "owner" && isExplicitRememberMessage(ctx.message) &&
+    typeof deps.userProfile?.upsertEntry === "function";
   if (!canRemember || base.has(USER_PROFILE_REMEMBER_TOOL)) {
     return base;
   }
@@ -188,7 +199,7 @@ function buildAgentToolRuntime(
       additionalProperties: false,
     },
     resolveTarget: (args) => {
-      const prepared = buildExplicitPreferenceInput(ctx, {
+      const prepared = buildExplicitPreferenceInput(profileContext(ctx, deps), {
         ...(typeof args.scope === "string" ? { scope: args.scope } : {}),
         ...(typeof args.category === "string" && VALID_CATEGORIES.has(args.category)
           ? { category: args.category as UserProfileCategory }
@@ -277,7 +288,8 @@ export async function handleAgentLoop(
   const deniedCounts = new Map<string, number>();
   const budget = decision.budget;
   const maxTotalToolCalls = Math.max(budget.max_steps * 4, 16);
-  const explicitInstruction = isExplicitRememberMessage(ctx.message);
+  const rememberValue = explicitRememberValue(ctx.message);
+  const explicitInstruction = !!rememberValue;
 
   if (budget.model_tier === "none" || budget.max_steps <= 0) {
     return {
@@ -288,19 +300,29 @@ export async function handleAgentLoop(
     };
   }
 
-  // 未配置 LLM 时，如果为主人显式偏好指令且画像服务就绪，走确定性策略校验与显式写入闭环。
-  if (!deps.llm) {
+  // 独立自述直接使用用户原文，避免模型改写内容、期限或作用域。
+  const directPreference = rememberValue && parsePersonalStatement(rememberValue);
+  if (!deps.llm || directPreference) {
     if (explicitInstruction && ctx.viewer.role === "owner" && deps.userProfile?.upsertEntry) {
       const saved = await saveExplicitUserPreference(ctx, deps);
       if (saved.ok) {
         return {
-          text: `已记录到局部用户画像（作用域 ${saved.entry.scope}，状态 ${saved.entry.status}）：[${saved.entry.category}] ${saved.entry.key} = ${saved.entry.value}`,
+          text: directPreference
+            ? `已记住你的${saved.entry.label}（${saved.entry.scope === "global" ? "全局" : saved.entry.scope === "domain:casual_chat" ? "日常闲聊" : "仅当前工作区"}）。${saved.entry.value}`
+            : `已记录到局部用户画像（作用域 ${saved.entry.scope}，状态 ${saved.entry.status}）：[${saved.entry.category}] ${saved.entry.key} = ${saved.entry.value}`,
           evidence_ids: [],
           content_version: `user-profile:${saved.entry.entry_id}`,
           warnings,
         };
       }
       warnings.push(`USER_PROFILE_WRITE_DENIED:${saved.reason_code}`);
+    }
+    if (directPreference) {
+      return {
+        text: "当前无法写入用户画像，这条偏好没有保存。",
+        evidence_ids: [], content_version: "none",
+        warnings: uniqueStrings([...warnings, "USER_PROFILE_WRITE_UNAVAILABLE"]),
+      };
     }
     return {
       text: "未配置模型网关，无法执行多步循环。",

@@ -542,9 +542,15 @@ export function applyLocalAgentInstall(
   options: LocalAgentInstallerOptions,
   request: AgentInstallRequest,
 ): AgentInstallApplyResult {
+  return applyPlans(options, buildPlannedChanges(options, request));
+}
+
+function applyPlans(
+  options: LocalAgentInstallerOptions,
+  internalPlans: Array<PlannedFileChange & { full_after_content?: string }>,
+): AgentInstallApplyResult {
   const clock = options.now ?? (() => new Date());
   const stamp = backupTimestamp(clock());
-  const internalPlans = buildPlannedChanges(options, request);
 
   const applied: AppliedFileChange[] = [];
   let succeeded = 0;
@@ -583,6 +589,7 @@ export function applyLocalAgentInstall(
       let backupPath: string | undefined;
       if (plan.will_backup && existsSync(plan.target_path)) {
         backupPath = `${plan.target_path}.savalet-bak.${stamp}`;
+        if (existsSync(backupPath)) backupPath += "." + process.hrtime.bigint();
         copyFileSync(plan.target_path, backupPath);
         backupsCreated += 1;
       }
@@ -622,4 +629,86 @@ export function applyLocalAgentInstall(
       backups_created: backupsCreated,
     },
   };
+}
+
+export type PreferenceClient = "opencode" | "dsh-headless" | "dsh-desktop";
+
+/** 本地命令专用。只给已有客户端添加偏好服务，不改变其他 MCP、模型、权限或插件。 */
+export function configurePreferenceClients(
+  options: LocalAgentInstallerOptions,
+  clients: PreferenceClient[],
+  mode: "preview" | "apply" | "remove" = "preview",
+  feedback = false,
+): AppliedFileChange[] {
+  const home = options.home_dir ?? homedir();
+  const entry = resolve(options.repo_root, "apps/mcp-server/src/main.ts");
+
+  const plans = [...new Set(clients)].map(client => {
+    const oc = client === "opencode";
+    const readOnly = [process.execPath, entry, "--preferences-only"];
+    const withFeedback = [process.execPath, entry, "--feedback-client=" + client];
+    const command = feedback ? withFeedback : readOnly;
+    const alternate = feedback ? readOnly : withFeedback;
+    if (!oc && client !== "dsh-headless" && client !== "dsh-desktop") throw new Error("未知客户端");
+    const file = oc ? join(home, ".config/opencode/opencode.json")
+      : join(home, ".dsh/profiles", client === "dsh-headless" ? "headless" : "desktop", "cordis.patch.yml");
+    const raw = readFileSync(file, "utf8");
+    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+    let next = raw;
+    if (oc) {
+      let data: unknown;
+      try { data = JSON.parse(raw); } catch { throw new Error("请检查 opencode.json 格式"); }
+      if (!isRecord(data) || (data.mcp !== undefined && !isRecord(data.mcp))) throw new Error("OpenCode 配置格式不符");
+      const mcp = isRecord(data.mcp) ? data.mcp : {};
+      const desired = { type: "local", command, enabled: true };
+      const isCurrent = JSON.stringify(mcp.prefs) === JSON.stringify(desired);
+      const isAlternate = JSON.stringify(mcp.prefs) === JSON.stringify({ ...desired, command: alternate });
+      if (Object.hasOwn(mcp, "prefs") && !isCurrent && !isAlternate) {
+        throw new Error("OpenCode 中已有不同的 prefs 配置，已保留");
+      }
+      if (mode === "remove" ? Object.hasOwn(mcp, "prefs") : !isCurrent) {
+        if (mode === "remove") delete mcp.prefs;
+        else mcp.prefs = desired;
+        data.mcp = mcp;
+        next = JSON.stringify(data, null, 2).replace(/\n/g, eol) + eol;
+      }
+    } else {
+      const begin = "# Savalet preferences begin";
+      const renderBlock = (args: string[]) => [
+        begin, "- insert:", "    - id: mcp-savalet-preferences",
+        "      name: '@deepseek-ai/dsh-mcp-client'", "      config:",
+        "        serverName: prefs", "        transport: stdio",
+        "        command: " + JSON.stringify(command[0]),
+        "        args: " + JSON.stringify(args.slice(1)),
+        "# Savalet preferences end", "",
+      ].join(eol);
+      const block = renderBlock(command);
+      if (raw.includes(begin)) {
+        const previous = raw.includes(block) ? block : renderBlock(alternate);
+        if (!raw.includes(previous)) throw new Error(client + " 的 Savalet 接入项已改动，已保留");
+        next = raw.replace(previous, block);
+        if (mode === "remove") {
+          next = raw.replace(previous, "");
+          if (!next.replace(/^\s*#.*$/gm, "").trim()) next += "[]" + eol;
+        }
+      } else if (mode !== "remove") {
+        const body = raw.replace(/^\s*#.*$/gm, "").trim();
+        if ((body && body !== "[]" && !body.startsWith("- ")) ||
+            /mcp-savalet-preferences|serverName:\s*['"]?prefs\b|^(?:---|\.\.\.)/m.test(raw)) {
+          throw new Error(client + " 的补丁格式或命名冲突，已保留");
+        }
+        const base = body === "[]" ? raw.replace(/^\[\][ \t]*\r?\n?/m, "") : raw;
+        next = base + (base && !base.endsWith("\n") ? eol : "") + block;
+      }
+    }
+    return {
+      agent_id: (oc ? "opencode" : "deepseek-harness") as LocalAgentId,
+      agent_name: client, component: "mcp" as const, target_path: file,
+      action: (next === raw ? "unchanged" : "merge") as PlannedFileAction,
+      will_backup: next !== raw, before_preview: "", after_preview: "", full_after_content: next,
+    };
+  });
+  if (mode === "preview") return plans.map(({ agent_id, agent_name, component, target_path, action }) =>
+    ({ agent_id, agent_name, component, target_path, action }));
+  return applyPlans(options, plans).applied;
 }

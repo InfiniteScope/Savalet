@@ -343,8 +343,8 @@ export interface StartServerOptions extends LoadAppConfigOptions {
   rag_settings?: RagSettingsStore;
 }
 
-/** CLI `serve` 与生产入口共用的启动函数。 */
-export async function startServerFromConfig(
+/** 装配应用服务，供启动器在监听时处理本机端口回退。 */
+export async function createServerFromConfig(
   options: StartServerOptions = {},
 ): Promise<{ server: SavaletServer; source_path: string | null; log_file: string | null }> {
   const loaded = loadAppConfig(options);
@@ -412,10 +412,16 @@ export async function startServerFromConfig(
     outline_cache_path: outlineCachePath,
     config_path: loaded.source_path,
   });
-  await server.listen();
   return {
     server,
     source_path: loaded.source_path,
     log_file: savaletLogger.currentLogFile(),
   };
+}
+
+/** CLI `serve` 与生产入口共用的启动函数。 */
+export async function startServerFromConfig(options: StartServerOptions = {}) {
+  const started = await createServerFromConfig(options);
+  await started.server.listen();
+  return started;
 }

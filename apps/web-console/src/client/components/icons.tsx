@@ -11,13 +11,28 @@ function base(props: IconProps) {
     viewBox: "0 0 24 24",
     fill: "none",
     stroke: "currentColor",
-    strokeWidth: 1.7,
+    strokeWidth: 1.5,
     strokeLinecap: "round" as const,
     strokeLinejoin: "round" as const,
     "aria-hidden": true,
     focusable: false,
     ...props,
   };
+}
+
+export function MoreIcon(props: IconProps) {
+  return <svg {...base(props)}><path d="M5 12h.5m6.25 0h.5m6.25 0h.5" strokeWidth="2.5"/></svg>;
+}
+
+export function ChatFolderIcon(props: IconProps) {
+  return <svg {...base(props)}>
+    <path d="M6 18H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-5 3v-3Z"/>
+    <path d="M9 11h6m-3-3v6"/>
+  </svg>;
+}
+
+export function ArrowOutIcon(props: IconProps) {
+  return <svg {...base(props)}><path d="M6 18 18 6M7 6h11v11"/></svg>;
 }
 
 export function SunIcon(props: IconProps) {
@@ -67,6 +82,14 @@ export function PlusIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
       <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+
+export function ArrowDownIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M12 4v16m-7-7 7 7 7-7" />
     </svg>
   );
 }
@@ -200,6 +223,10 @@ export function StarIcon(props: IconProps & { filled?: boolean }) {
       <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
     </svg>
   );
+}
+
+export function ChevronLeftIcon(props: IconProps) {
+  return <svg {...base(props)}><polyline points="15 18 9 12 15 6" /></svg>;
 }
 
 export function ChevronRightIcon(props: IconProps) {

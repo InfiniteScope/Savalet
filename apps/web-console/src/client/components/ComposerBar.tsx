@@ -18,7 +18,7 @@ import type {
   SessionContextStats,
   UploadedAttachment,
 } from "../lib/types.ts";
-import { ArrowUpIcon, ChevronDownIcon, FolderIcon, PlusIcon, StopIcon } from "./icons.tsx";
+import { CheckIcon, ArrowUpIcon, ChevronDownIcon, FolderIcon, PlusIcon, StopIcon } from "./icons.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 import { t } from "../lib/i18n.ts";
 import type { UiLanguage } from "../lib/theme.ts";
@@ -35,6 +35,7 @@ export interface ComposerBarProps {
   /** 仅本机部署主人可开启免确认「自动写入（Auto）」模式，服务器模式物理隐藏。 */
   canAutoWrite?: boolean;
   placeholder: string;
+  sendShortcut: string;
   fastModelName: string;
   mainModelName: string;
   modelRegistry: ModelRegistrySnapshot | null;
@@ -85,6 +86,7 @@ export function ComposerBar({
   canManage,
   canAutoWrite = false,
   placeholder,
+  sendShortcut,
   fastModelName,
   mainModelName,
   modelRegistry,
@@ -123,6 +125,7 @@ export function ComposerBar({
   const [manualPathError, setManualPathError] = useState<string | null>(null);
   const [indexIntoKbOnAttach, setIndexIntoKbOnAttach] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const modelButton = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -141,7 +144,7 @@ export function ComposerBar({
       }
     };
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setOpenMenu(null);
+      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) setOpenMenu(null);
     };
     document.addEventListener("click", onDocClick);
     document.addEventListener("keydown", onKey);
@@ -266,6 +269,7 @@ export function ComposerBar({
             onChange={(event) => onInputChange(event.target.value)}
             onKeyDown={onKeyDown}
             placeholder={placeholder}
+            title={sendShortcut}
             aria-label="提问输入框"
           />
 
@@ -332,9 +336,11 @@ export function ComposerBar({
                     </span>
                   </button>
 
-                  {/* Chatbox 风格多提供商模型选择器 + 智能路由开关 */}
-                  <div className="v2-pop-wrap">
+                  <div className="v2-pop-wrap model-wrap">
                     <button
+                      ref={modelButton}
+                      title={resolvedModelLabel}
+                      aria-label={(language === "en" ? "Choose model · " : "选择模型 · ") + resolvedModelLabel}
                       type="button"
                       className={openMenu === "model" ? "v2-pop-trigger open" : "v2-pop-trigger"}
                       aria-haspopup="dialog"
@@ -346,6 +352,7 @@ export function ComposerBar({
                     </button>
                     {openMenu === "model" ? (
                       <ModelPickerPopover
+                        language={language}
                         models={modelRegistry?.llm_models ?? []}
                         routing={routing}
                         modelOverride={modelOverride}
@@ -353,7 +360,10 @@ export function ComposerBar({
                         onToggleSmartRouting={(enabled) => onToggleSmartRouting(enabled)}
                         onToggleFavorite={(modelId, fav) => onToggleModelFavorite(modelId, fav)}
                         onOpenModelSettings={onOpenModelSettings}
-                        onClose={() => setOpenMenu(null)}
+                        onClose={() => {
+                          setOpenMenu(null);
+                          modelButton.current?.focus({ preventScroll: true });
+                        }}
                       />
                     ) : null}
                   </div>
@@ -363,6 +373,7 @@ export function ComposerBar({
                     type="button"
                     role="switch"
                     aria-checked={strictGrounding}
+                    aria-label={language === "en" ? "Library only" : "仅限知识库内回答"}
                     className={
                       strictGrounding
                         ? "v2-grounding-toggle active"
@@ -370,15 +381,15 @@ export function ComposerBar({
                     }
                     title={
                       strictGrounding
-                        ? "已开启：仅依据本地知识库证据作答，未命中时拦截不调用模型（零幻觉核验）"
-                        : "当前为智能模式：优先检索本地知识库，未命中时允许模型结合通用知识拓展回答；点击可切换为仅限知识库内回答"
+                        ? "仅使用本地资料，未找到证据时不调用模型。"
+                        : "未找到本地证据时，允许使用模型的通用知识。"
                     }
                     onClick={() => onStrictGroundingChange(!strictGrounding)}
                   >
                     <span className="v2-grounding-track" aria-hidden="true">
                       <span className="v2-grounding-thumb" />
                     </span>
-                    <span>{language === "en" ? t(language, "composer.kbOnly") : "仅限知识库内回答"}</span>
+                    <span>{language === "en" ? t(language, "composer.kbOnly") : "仅知识库"}</span>
                   </button>
                 </>
               ) : (
@@ -495,6 +506,7 @@ export function ComposerBar({
                 <button
                   type="submit"
                   className="v2-send-btn"
+                  title={sendShortcut}
                   disabled={input.trim().length === 0 || uploadingAttachment}
                 >
                   <span>{t(language, "composer.send")}</span>
@@ -554,7 +566,7 @@ export function ComposerBar({
                           跨所有目录检索 · 新建笔记默认存至本地笔记库
                         </span>
                       </span>
-                      <span className="v2-pop-check">✓</span>
+                      <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
                     </button>
                     {partitions.map((partition) => {
                       const isDefaultNotes = partition.roots.some((r) => r.is_default_notes);
@@ -607,7 +619,7 @@ export function ComposerBar({
                                 : `${partition.roots.length} 目录 · 已索引 ${partition.indexed_count}/${partition.file_count} 文档`}
                             </span>
                           </span>
-                          <span className="v2-pop-check">✓</span>
+                          <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
                         </button>
                       );
                     })}
@@ -723,7 +735,7 @@ export function ComposerBar({
                         向已授权可写目录发起笔记/纯文本源码提案，每次写盘前强制人工确认
                       </span>
                     </span>
-                    <span className="v2-pop-check">✓</span>
+                    <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
                   </button>
                   {canAutoWrite ? (
                     <button
@@ -747,7 +759,7 @@ export function ComposerBar({
                           对已授权可写目录的笔记与纯文本源码免确认直接落盘并留备份；仍禁止删文件、写敏感配置与改只读目录
                         </span>
                       </span>
-                      <span className="v2-pop-check">✓</span>
+                      <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
                     </button>
                   ) : null}
                   <button
@@ -768,7 +780,7 @@ export function ComposerBar({
                         本轮禁止一切写入提案与隐式画像提炼，仅检索与回答
                       </span>
                     </span>
-                    <span className="v2-pop-check">✓</span>
+                    <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
                   </button>
                 </div>
               ) : null}

@@ -359,3 +359,40 @@ test("htmlToMarkdown handles relative links, entities and fenced code", () => {
   assert.doesNotMatch(markdown, /javascript:/);
   assert.match(markdown, /x < y/);
 });
+
+test("model fallback filters a fixed public catalog locally, excludes MoE active sizes and untrusted ids", async () => {
+  const urls: string[] = [];
+  const service = createWebToolsService(CONFIG, {
+    dns_lookup: publicDns({ "huggingface.co": ["93.184.216.34"] }),
+    fetch_impl: async input => {
+      urls.push(String(input));
+      if (urls.length === 1) return htmlResponse("<html></html>");
+      return Response.json(["lab/good-2B", "lab/good-2B-GGUF", "lab/large-24B-A2B", "lab/other-20B", "lab/../../bad-2B"]
+        .map(id => ({ id, createdAt: "2026-05-01" })));
+    },
+  });
+  const result = await service.searchRelated({ ...guestCtx(), viewer: { ...guestCtx().viewer, role: "owner" } },
+    ["small language models", "2B", "local inference", "recent releases"]);
+  assert.equal(urls.length, 2);
+  assert.doesNotMatch(urls[1]!, /2B|small language/);
+  assert.deepEqual(result.evidences.map(e => e.title), ["lab/good-2B"]);
+  assert.equal(result.evidences[0]?.visibility, "external-untrusted");
+  assert.ok(result.warnings.includes("WEB_SEARCH_CATALOG_FALLBACK"));
+});
+
+test("feed fallback remains owner-only and revalidates every result URL", async () => {
+  let calls = 0;
+  const service = createWebToolsService(CONFIG, {
+    dns_lookup: publicDns(), fetch_impl: async () => htmlResponse("<html></html>"),
+    feed_search: async () => {
+      calls++;
+      return ["http://127.0.0.1/admin", "https://example.org/post"].map(url => ({ title: "post", snippet: "news", url }));
+    },
+  });
+  await service.searchRelated(guestCtx(), ["recent news"]);
+  assert.equal(calls, 0);
+  const result = await service.searchRelated({ ...guestCtx(), viewer: { ...guestCtx().viewer, role: "owner" } }, ["recent news"]);
+  assert.equal(calls, 1);
+  assert.deepEqual(result.evidences.map(e => e.locator.url), ["https://example.org/post"]);
+  assert.ok(result.warnings.includes("WEB_SEARCH_FEED_FALLBACK"));
+});

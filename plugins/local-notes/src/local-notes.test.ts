@@ -122,6 +122,47 @@ test("note writes report redacted errors for component checks, final lstat, and 
   }
 });
 
+test("create retries transient mkdir/open only after fresh path checks and audits once", async (t) => {
+  const root = realpathSync.native(makeTempRoot());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { ipc, calls } = makeIpc();
+  const audit: LocalNoteAuditEntry[] = [];
+  const mkdir = fs.mkdirSync;
+  const open = fs.openSync;
+  const busy = (syscall: string) => Object.assign(new Error("blocked"), {
+    code: process.platform === "win32" ? "EPERM" : "EBUSY", syscall,
+  });
+  let creates = 0;
+  let opens = 0;
+  const m = t.mock.method(fs, "mkdirSync", (...args: Parameters<typeof mkdir>) => {
+    if (++creates === 1) throw busy("mkdir");
+    return mkdir(...args);
+  });
+  const o = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (args[1] === "wx" && ++opens === 1) throw busy("open");
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const input = baseParams({ rel_path: "demo/index.html", content: "验证" });
+    const deps = { workspace_root: root, audit: (entry: LocalNoteAuditEntry) => audit.push(entry) };
+    const result = await executeApprovedNoteWrite(ownerCtx(), ipc, input, deps);
+    assert.equal(result.status, "success");
+    assert.equal(readFileSync(join(root, input.rel_path), "utf8"), input.content);
+    assert.equal(calls.length, 3);
+    assert.equal(audit.length, 1);
+    opens = 0;
+    const blocked = await executeApprovedNoteWrite(ownerCtx(), ipc, { ...input, rel_path: "other.html" },
+      { ...deps, still_enabled: () => opens === 0 });
+    assert.equal(blocked.reason_code, "ACTION_FORBIDDEN");
+    assert.equal(fs.existsSync(join(root, "other.html")), false);
+  } finally {
+    m.mock.restore();
+    o.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("append rejects large and multiply linked files and reports an uncertain write", async (t) => {
   const root = realpathSync.native(makeTempRoot());
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -7,6 +7,7 @@
  * - 统一错误结构与 SSE 解析，避免各组件自行拼接请求。
  */
 
+import type { DiscoveryAction, DiscoveryState } from "@savalet/contracts";
 import { readLegacyToken } from "./storage.ts";
 import type {
   AgentInstallApplyResponse,
@@ -115,6 +116,21 @@ export class ApiError extends Error {
   }
 }
 
+export function discoveryRequest(action?: DiscoveryAction): Promise<DiscoveryState> {
+  return requestJson("/api/admin/discovery", action
+    ? { method: "POST", body: JSON.stringify(action) } : {});
+}
+
+export function discoverySummary(): Promise<{ daily: boolean; count: number }> {
+  return requestJson("/api/admin/discovery?view=summary");
+}
+
+export function summarizeArticle(id: string, en: boolean, signal: AbortSignal): Promise<{ body: string; partial: boolean }> {
+  return requestJson("/api/admin/discovery", {
+    method: "POST", body: JSON.stringify({ action: "summarize", id, en }), signal,
+  });
+}
+
 async function rawRequest(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers ?? undefined);
   if (init.body !== undefined && !headers.has("Content-Type")) {
@@ -146,6 +162,9 @@ async function errorInfo(response: Response): Promise<{ code: string; detail: st
     }
     const ed = asRecord(payload.error_detail);
     if (ed) {
+      if (ed.message === "WINDOWS_LOW_INTEGRITY") {
+        parts.push("Savalet 处于 Windows 低完整性环境，请退出后从普通桌面重新启动");
+      }
       const stage = textOf(ed.stage);
       const syscall = textOf(ed.syscall);
       const osCode = textOf(ed.code);
@@ -1026,6 +1045,7 @@ export async function exportProfile(
 }
 
 export interface NoteConfirmInput {
+  approval_id?: string;
   workspace_id?: unknown;
   rel_path?: unknown;
   content?: unknown;

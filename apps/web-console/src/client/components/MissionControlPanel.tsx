@@ -54,21 +54,21 @@ export function MissionControlPanel({
   }
 
   const reviewItems = data ? [
-    { id: "annotations", label: "待审知识批注", count: data.inflow.pending_annotations, action: "查看知识批注" },
-    { id: "profile", label: "待审用户画像", count: data.inflow.pending_profile_drafts, action: "查看用户画像" },
-    { id: "recall", label: "召回错题", count: data.inflow.missed_retrievals, action: "打开召回测试" },
+    { id: "annotations", label: "知识批注", count: data.inflow.pending_annotations, action: "查看知识批注" },
+    { id: "profile", label: "画像草稿", count: data.inflow.pending_profile_drafts, action: "查看用户画像" },
+    { id: "recall", label: "漏检记录", count: data.inflow.missed_retrievals, action: "打开召回测试" },
   ] as const : [];
 
   return (
     <div className="v2-mc-hub-scroll" aria-busy={loading}>
       <section className="v2-mc-hub-section">
         <header className="v2-mc-hub-head">
-          <h2>活跃外部 Agent 雷达</h2>
+          <h2>近期 Agent</h2>
           <button type="button" className="v2-ghost-pill" onClick={refresh} disabled={loading}>
             <RefreshIcon width={14} height={14} /> 刷新
           </button>
         </header>
-        {error && <p className="v2-mc-hub-error" role="alert">无法读取协作驾驶舱，请刷新重试。</p>}
+        {error && <p className="v2-mc-hub-error" role="alert">无法读取协作概览，请刷新重试。</p>}
         {!data && loading && <p className="v2-empty-hint" role="status">正在读取协作活动…</p>}
         {data && (data.agents.length ? (
           <div className="v2-mc-hub-agent-grid">
@@ -103,7 +103,7 @@ export function MissionControlPanel({
       {data && (
         <>
           <section className="v2-mc-hub-section">
-            <header className="v2-mc-hub-head"><h2>跨端知识回流待办</h2></header>
+            <header className="v2-mc-hub-head"><h2>待处理</h2></header>
             <div className="v2-mc-hub-metrics">
               {reviewItems.map(({ id, label, count, action }) => (
                 <div className="v2-mc-hub-metric" key={id}>
@@ -119,7 +119,7 @@ export function MissionControlPanel({
           </section>
 
           <section className="v2-mc-hub-section">
-            <header className="v2-mc-hub-head"><h2>一键生成 CLI Agent 启动上下文</h2></header>
+            <header className="v2-mc-hub-head"><h2>CLI 启动提示</h2></header>
             <div className="v2-mc-hub-starter">
               <div className="v2-mc-hub-fields">
                 <label>

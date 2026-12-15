@@ -7,13 +7,17 @@ import {
   type UserProfileEntryMeta,
 } from "@savalet/contracts";
 import { effectiveVisibleScopes, evaluatePolicy, redactText } from "@savalet/policy-core";
+import { isSmallTalkMessage } from "@savalet/router";
 import {
   classifyScenarioDomain,
   extractDomainContextCandidates,
   extractTerminologyCandidates,
   formatPromptProfileSnapshot,
+  selectTaskPreferences,
   isDomainScope,
   normalizeProfileScopeInput,
+  parsePersonalStatement,
+  projectStatement,
   type PromptProfileSnapshot,
 } from "@savalet/profile-user";
 import type { OrchestratorDeps, UpsertUserProfileInput } from "./types.ts";
@@ -25,8 +29,9 @@ const MAX_SESSION_SNAPSHOT_CACHE = 200;
 
 interface CachedSessionCoreSnapshot {
   version_key: string;
+  snapshot: PromptProfileSnapshot;
   core_block: string;
-  active_aliases: Array<{ from: string; to: string }>;
+  domain_block: string;
 }
 
 const sessionCoreCache = new Map<string, CachedSessionCoreSnapshot>();
@@ -97,6 +102,15 @@ export function resolveWorkspaceScope(ctx: RequestContext): string | null {
   return null;
 }
 
+// Multi-root partitions have a scope but no single filesystem workspace.
+// Project this only for profile calls. Do not change retrieval or tool targets.
+export function profileContext(ctx: RequestContext, deps: OrchestratorDeps): RequestContext {
+  const scope = deps.selectedProfileScope;
+  if (ctx.viewer.role !== "owner" || !scope?.startsWith("ws:") ||
+      !effectiveVisibleScopes(ctx).includes(scope)) return ctx;
+  return { ...ctx, location: { ...ctx.location, workspace_id: scope } };
+}
+
 /** 导出/查询用户画像时使用的 `[global, ...具体工作区]` 作用域顺序。 */
 export function resolveUserProfileScopeFilter(ctx: RequestContext): string[] {
   const current = resolveWorkspaceScope(ctx);
@@ -106,9 +120,17 @@ export function resolveUserProfileScopeFilter(ctx: RequestContext): string[] {
 }
 
 /** 判断消息是否是“记住：/请记住：/记下：”类的显式用户画像写入指令。 */
+export function explicitRememberValue(message: string): string | undefined {
+  if (typeof message !== "string") return undefined;
+  return /^(?:请|帮我)?(?:记住|记下)[：:，,\s]+(\S.*)$/s.exec(message.trim())?.[1];
+}
+
 export function isExplicitRememberMessage(message: string): boolean {
-  if (typeof message !== "string") return false;
-  return /(?:^|[\s，,])(?:请?记住|记下)[：:，,\s]+/.test(message.trim());
+  return !!explicitRememberValue(message);
+}
+
+export function isOwnerPersonalStatement(ctx: RequestContext): boolean {
+  return ctx.viewer.role === "owner" && !!parsePersonalStatement(ctx.message);
 }
 
 function defaultWriteScope(ctx: RequestContext): string {
@@ -145,14 +167,17 @@ function inferCategoryAndKey(valueText: string): {
       forceGlobal: true,
     };
   }
-  if (/(Rust|TypeScript|Python|Go|Java|C\+\+|代码风格|示例代码|编程语言|优先用)/i.test(valueText)) {
+  if (/(Rust|TypeScript|Python|\bGo\b|Java|C\+\+|代码风格|示例代码|编程语言)/i.test(valueText)) {
     return { category: "coding_style", key: "preferred_language" };
   }
   if (/(先给结论|先说结论|先结论|用表格|分点)/.test(valueText)) {
     return { category: "communication", key: "response_structure" };
   }
-  if (/(简洁|简短|精简|少废话|别啰嗦)/.test(valueText)) {
+  if (/(简洁|简短|精简|少废话|别啰嗦|回答.{0,6}详细|详细(?:回答|解释))/.test(valueText)) {
     return { category: "communication", key: "response_conciseness" };
+  }
+  if (/(像朋友|口语化|轻松一点|别太正式|语气正式|正式一点)/.test(valueText)) {
+    return { category: "communication", key: "chat_tone" };
   }
   if (/(通俗|说人话|别.*列公式|先讲思路)/.test(valueText)) {
     return { category: "communication", key: "explanation_style" };
@@ -190,11 +215,11 @@ export function buildExplicitPreferenceInput(
   ctx: RequestContext,
   overrides: ExplicitPreferenceOverrides = {},
 ): UpsertUserProfileInput | null {
-  const rawMatch = /(?:请?记住|记下)[：:，,\s]+(.+)$/s.exec(ctx.message.trim());
-  const extractedValue = (overrides.value ?? rawMatch?.[1] ?? ctx.message).trim();
+  const extractedValue = (overrides.value ?? explicitRememberValue(ctx.message) ?? ctx.message).trim();
   if (extractedValue.length === 0) return null;
 
-  const inferred = inferCategoryAndKey(extractedValue);
+  const personal = parsePersonalStatement(extractedValue);
+  const inferred: ReturnType<typeof inferCategoryAndKey> = personal ?? inferCategoryAndKey(extractedValue);
   const category: UserProfileCategory =
     overrides.category && VALID_CATEGORIES.has(overrides.category)
       ? overrides.category
@@ -214,6 +239,7 @@ export function buildExplicitPreferenceInput(
     targetScope = "global";
   } else {
     targetScope = defaultWriteScope(ctx);
+    if (targetScope === "global" && personal) targetScope = personal.scope;
   }
 
   if (targetScope === "blog-public" || targetScope.startsWith("blog-public:")) {
@@ -227,6 +253,7 @@ export function buildExplicitPreferenceInput(
     return null;
   }
 
+  if (projectStatement(extractedValue) && (!targetScope.startsWith("ws:") || targetScope !== resolveWorkspaceScope(ctx))) return null;
   const label = overrides.label ?? inferred.label;
   const meta = overrides.meta ?? inferred.meta;
   return {
@@ -235,7 +262,7 @@ export function buildExplicitPreferenceInput(
     category,
     key: overrides.key ?? inferred.key,
     ...(label ? { label } : {}),
-    value: extractedValue.slice(0, 400),
+    value: (personal?.value ?? extractedValue).slice(0, 400),
     origin: "explicit",
     source_session_id: ctx.session_id,
     excerpt: ctx.message.trim().slice(0, 240),
@@ -258,7 +285,7 @@ export async function saveExplicitUserPreference(
   if (!deps.userProfile?.upsertEntry) {
     return { ok: false, reason_code: "PROFILE_SERVICE_UNAVAILABLE" };
   }
-  const input = buildExplicitPreferenceInput(ctx, overrides);
+  const input = buildExplicitPreferenceInput(profileContext(ctx, deps), overrides);
   if (!input) {
     return { ok: false, reason_code: "INVALID_ARGUMENTS" };
   }
@@ -276,6 +303,8 @@ export async function saveExplicitUserPreference(
 
 /** 复用 `@savalet/profile-user` 的统一场景领域分类器，消除重复正则漂移。 */
 function inferActiveScenarioDomain(ctx: RequestContext): string | null {
+  const current = classifyScenarioDomain(ctx.message);
+  if (current !== "global") return current;
   const recentText = Array.isArray(ctx.session_window?.recent_messages)
     ? ctx.session_window.recent_messages
         .slice(-3)
@@ -334,24 +363,13 @@ export function expandOwnerQueryWithAliases(
   return expanded.slice(0, maxLength).trim();
 }
 
-function buildCoreVersionKey(
-  scopeFilter: readonly string[],
-  entries: readonly UserProfileEntry[],
-): string {
-  const coreEntries = entries
-    .filter(
-      (e) =>
-        e.pinned === true ||
-        e.category === "terminology" ||
-        e.category === "domain_context" ||
-        !isDomainScope(e.scope),
-    )
-    .map(
-      (e) =>
-        `${e.entry_id}:${e.updated_at}:${e.pinned ? 1 : 0}:${e.category}:${e.label ?? ""}:${e.value}`,
-    )
-    .sort();
-  return `${scopeFilter.join("|")}::${coreEntries.join("||")}`;
+function buildProfileVersionKey(scopes: readonly string[], entries: readonly UserProfileEntry[]): string {
+  // 只缓存定长摘要和有预算的渲染结果，不在每个会话重复存放整份画像或证据片段。
+  const data = entries.map(e => [
+    e.entry_id, e.scope, e.key, e.category, e.value, e.label, e.pinned, e.meta,
+    e.origin, e.updated_at, e.last_seen_at, e.observation_count, e.confidence,
+  ]);
+  return createHash("sha256").update(JSON.stringify([scopes, data])).digest("hex");
 }
 
 /**
@@ -370,90 +388,76 @@ export async function loadOwnerProfileContext(
   if (ctx?.viewer?.role !== "owner" || !deps.userProfile) {
     return EMPTY_OWNER_PROFILE_CONTEXT;
   }
-  const baseFilter = resolveUserProfileScopeFilter(ctx);
-  const activeDomain = inferActiveScenarioDomain(ctx);
+  ctx = profileContext(ctx, deps);
+  const smallTalk = isSmallTalkMessage(ctx.message) || isOwnerPersonalStatement(ctx);
+  const available = resolveUserProfileScopeFilter(ctx);
+  const baseFilter = (smallTalk || available.length > 2) && !resolveWorkspaceScope(ctx) ? ["global"] : available;
+  const activeDomain = smallTalk ? "domain:casual_chat" : inferActiveScenarioDomain(ctx);
   const scopeFilter =
     activeDomain && !baseFilter.includes(activeDomain)
       ? [...baseFilter, activeDomain]
       : baseFilter;
 
   try {
-    const exported = await traceStep(
+    const visibleEntries = await traceStep(
       deps,
       {
         tool_name: "userProfile",
         label: "读取局部画像",
         summary: `作用域：${scopeFilter.join(" + ")}`,
         result_summary: (value) =>
-          `偏好 ${Array.isArray(value.entries) ? value.entries.length : 0} 条`,
+          `本轮选用 ${value.length} 条偏好`,
         preview: (value) =>
-          (Array.isArray(value.entries) ? value.entries : [])
+          value
             .slice(0, 3)
             .map((entry) => `[${entry.category}] ${entry.label ?? entry.key}`)
             .join("\n"),
       },
-      () =>
-        deps.userProfile!.exportProfile(ctx, {
+      async () => {
+        const exported = await deps.userProfile!.exportProfile(ctx, {
           scope_filter: scopeFilter,
           include_drafts: false,
-        }),
-    );
-
-    const entries = Array.isArray(exported?.entries) ? exported.entries : [];
-    const visibleEntries = entries.filter(
-      (entry) =>
-        entry.user_id === ctx.viewer.user_id &&
-        entry.visibility === "owner-private" &&
-        entry.status === "active",
+          omit_markdown: true,
+        });
+        return selectTaskPreferences(exported.entries, {
+          user_id: ctx.viewer.user_id, query: ctx.message, scopes: scopeFilter,
+          domain: activeDomain, small_talk: smallTalk, workspaceScope: resolveWorkspaceScope(ctx), now: deps.now?.(),
+        });
+      },
     );
     if (visibleEntries.length === 0) {
       return { ...EMPTY_OWNER_PROFILE_CONTEXT, active_domain: activeDomain };
     }
 
-    const snapshot = formatPromptProfileSnapshot(visibleEntries, {
-      max_chars: 1600,
-      active_domain: activeDomain,
-    });
-
-    const usageRuleLine =
-      "使用守则：主动识别个人简称并按默认专业语境理解；表达与工程风格默默生效，无需提及「根据你的画像」；无关项目或兴趣完全忽略，严禁强行把无关项目或兴趣拿来做类比。";
-
-    const normalizeCoreBlock = (block: string): string => {
-      const renamed = block.replace(
-        "[主人个人画像与协作基准（仅主人可见，静默生效，不得扩大可见范围）]",
-        "[主人已确认的局部偏好与协作基准（仅主人可见，静默生效，不得扩大可见范围）]",
-      );
-      return `${renamed}\n${usageRuleLine}`;
-    };
-
-    const rawCore = snapshot.core_block ? redactText(normalizeCoreBlock(snapshot.core_block)) : "";
-    const rawDomain = snapshot.domain_block ? redactText(snapshot.domain_block) : "";
-
-    // 会话级冻结核心块缓存：只要核心条目内容与作用域未变化，严格复用字节一致的 core_block 以命中前缀缓存
+    // 每轮先重做权限、有效期和相关性筛选，再复用同一组选中条目的渲染结果。
     const cacheKey = sessionCacheKey(ctx.viewer.user_id, ctx.session_id || "default");
-    const versionKey = buildCoreVersionKey(baseFilter, visibleEntries);
-    const cached = sessionCoreCache.get(cacheKey);
-    let frozenCore = rawCore;
-    let frozenAliases = snapshot.active_aliases;
-    if (cached && cached.version_key === versionKey) {
-      frozenCore = cached.core_block;
-      frozenAliases = cached.active_aliases;
-    } else {
-      sessionCoreCache.set(cacheKey, {
-        version_key: versionKey,
-        core_block: rawCore,
-        active_aliases: snapshot.active_aliases,
+    const versionKey = buildProfileVersionKey([...scopeFilter, smallTalk ? "chat" : "full"], visibleEntries);
+    let cached = sessionCoreCache.get(cacheKey);
+    if (!cached || cached.version_key !== versionKey) {
+      const snapshot = formatPromptProfileSnapshot(visibleEntries, {
+        max_chars: smallTalk ? 640 : 1600,
+        active_domain: activeDomain,
+        now: deps.now?.(),
       });
+      const usageRule = "使用守则：仅作个人偏好参考，当前明确要求优先。严禁强行把无关项目或兴趣拿来做类比。";
+      const core = snapshot.core_block.replace("主人个人画像与协作基准", "主人已确认的局部偏好与协作基准");
+      cached = {
+        version_key: versionKey,
+        snapshot,
+        core_block: core ? redactText(`${core}\n${usageRule}`) : "",
+        domain_block: redactText(snapshot.domain_block),
+      };
+      sessionCoreCache.set(cacheKey, cached);
       if (sessionCoreCache.size > MAX_SESSION_SNAPSHOT_CACHE) {
         const oldestKey = sessionCoreCache.keys().next().value;
         if (typeof oldestKey === "string") sessionCoreCache.delete(oldestKey);
       }
     }
-
+    const snapshot = { ...cached.snapshot, active_aliases: cached.snapshot.active_aliases.map(pair => ({ ...pair })) };
     return {
-      core_prefix: frozenCore.length > 0 ? [frozenCore] : [],
-      domain_suffix: rawDomain.length > 0 ? [rawDomain] : [],
-      active_aliases: frozenAliases,
+      core_prefix: cached.core_block ? [cached.core_block] : [],
+      domain_suffix: cached.domain_block ? [cached.domain_block] : [],
+      active_aliases: snapshot.active_aliases,
       active_domain: activeDomain,
       snapshot,
     };

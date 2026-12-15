@@ -6,7 +6,13 @@ const entry = process.argv[1];
 const isMain = typeof entry === "string" && import.meta.url === pathToFileURL(entry).href;
 
 if (isMain) {
-  main().catch((error: unknown) => {
+  const flags = process.argv.slice(2).filter(arg => arg.startsWith("--feedback-client"));
+  const source = flags[0]?.match(/^--feedback-client=(.+)$/)?.[1];
+  const feedback = source === "opencode" || source === "dsh-headless" || source === "dsh-desktop" ? source : undefined;
+  if (flags.length && (!feedback || flags.length !== 1 || process.argv.includes("--preferences-only"))) {
+    process.stderr.write("[savalet-mcp] 请选择一种有效的偏好接入模式\n");
+    process.exitCode = 2;
+  } else main(process.env, process.argv.includes("--preferences-only") || !!feedback, feedback).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     // stdout 保留给 JSON-RPC；启动诊断只能写 stderr。
     process.stderr.write(`[savalet-mcp] 启动失败：${message.slice(0, 300)}\n`);

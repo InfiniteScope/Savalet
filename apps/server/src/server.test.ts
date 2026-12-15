@@ -155,17 +155,7 @@ async function startServer(
     ...(options.savalet_logger ? { savalet_logger: options.savalet_logger } : {}),
     config_path: options.configPath ?? options.config_path ?? null,
   });
-  // Windows 随机端口偶发分配到 Fetch/Undici 禁用的安全保留端口（WHATWG Fetch bad port list），
-  // 遇到时关闭并重试一次，避免测试环境偶发 bad port。
-  const FETCH_BAD_PORTS = new Set([
-    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
-    6697, 10080,
-  ]);
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const addr = await server.listen(0, "127.0.0.1");
-    if (!FETCH_BAD_PORTS.has(addr.port)) break;
-    await server.close();
-  }
+  await server.listen(0, "127.0.0.1");
   const base = server.url ?? "";
   t.after(async () => {
     await server.close();
@@ -500,6 +490,16 @@ test("owner feedback routes corrections, inferred drafts and recall misses and r
   const cleared = await (await fetch(base + path + "?reason=missed_retrieval", { headers })).json();
   assert.deepEqual(cleared.items, []);
   assert.equal(cleared.stats.total, 4);
+  for (const note of ["本轮写博客时，只给标题。", "在这个项目里请使用内部术语。"]) {
+    assert.equal((await (await post("style_or_term", note)).json()).item.routed_id, undefined);
+  }
+  const routine = "以后写博客时，先给两个标题，因为我要对比风格。";
+  const id = (await (await post("style_or_term", routine)).json()).item.routed_id;
+  assert.ok(id);
+  const pending = await (await fetch(base + "/api/admin/profile?status=draft", { headers })).json();
+  const proposal = pending.entries.find((e: UserProfileEntry) => e.entry_id === id);
+  assert.equal(proposal.value, "写博客时，先给两个标题。");
+  assert.equal(proposal.evidence.excerpt, routine);
 });
 
 test("admin is disabled when config disables local management", async (t) => {
@@ -748,8 +748,9 @@ test("admin profile synthesize scans catalogRes.files and owner sessions program
   const exportRes = await fetch(`${base}/api/admin/profile/export`, { headers });
   assert.equal(exportRes.status, 200);
   const exportBody = (await exportRes.json()) as UserProfileExport;
-  assert.match(exportBody.markdown_snippet, /### 个人画像速览/);
-  assert.match(exportBody.markdown_snippet, /### 协作指引/);
+  assert.match(exportBody.markdown_snippet, /^## 协作偏好/);
+  assert.doesNotMatch(exportBody.markdown_snippet, /个人画像速览|资料涉及|资料中出现|长期深耕/);
+  assert.ok(exportBody.entries.some(e => e.key === "primary_domains"));
   assert.doesNotMatch(exportBody.markdown_snippet, /Rust/);
 });
 
@@ -3082,4 +3083,33 @@ test("Wave 2B: admin profile CRUD (keyless POST, PATCH, restore, purge DELETE, p
   assert.equal(guestBody.profile_hints, undefined, "公开访客绝不得收到 profile_hints");
   const guestLlmPrefix = llm.calls.at(-1)?.envelope.stable_prefix.join("\n") ?? "";
   assert.doesNotMatch(guestLlmPrefix, /DeepSeekHarness|CS\/EE/, "公开访客绝不得注入主人画像");
+});
+
+test("chat learns across sessions without reading opted-out or read-only exchanges back into profile drafts", async t => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "savalet-chat-learning-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const profile = createUserProfileService({ storage_path: join(tmpDir, "profile.json") });
+  const settings = createHarnessSettingsStore();
+  const { base } = await startServer(t, { profile, harnessSettings: settings });
+  const headers = { Authorization: "Bearer " + OWNER_TOKEN };
+  const ask = async (session_id: string, message: string, readOnly = false) => {
+    const res = await postJson(base, "/api/chat", { message, session_id,
+      ...(readOnly ? { permission_mode: "read_only" } : {}) }, headers);
+    assert.equal(res.status, 200);
+    return (await res.json()).profile_hints ?? [];
+  };
+  settings.update({ safety: { auto_extract_profile_drafts: false } });
+  await ask("ses_off", "请举例说明缓存");
+  settings.update({ safety: { auto_extract_profile_drafts: true } });
+  await ask("ses_read", "请举例说明线程", true);
+  assert.deepEqual(await ask("ses_first", "什么是队列，请举例说明"), []);
+  const hints = await ask("ses_next", "解释栈，举个例子");
+  assert.equal(hints.length, 1);
+  assert.match(hints[0].value, /具体例子/);
+  const res = await fetch(base + "/api/admin/profile/synthesize", { method: "POST", headers });
+  assert.equal(res.status, 200);
+  const listed = await fetch(base + "/api/admin/profile?status=draft", { headers });
+  const draft = (await listed.json()).entries.find((item: UserProfileEntry) => item.key === "behavior_examples");
+  assert.equal(draft.observation_count, 2);
+  assert.equal(draft.status, "draft");
 });

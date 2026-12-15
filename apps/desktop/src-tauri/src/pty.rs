@@ -488,7 +488,8 @@ fn validate_pty_cwd(raw: &str) -> Result<PathBuf, String> {
     if !path.is_dir() {
         return Err("目标工作目录不存在".to_string());
     }
-    let canonical = std::fs::canonicalize(path).map_err(|_| "无法解析目标工作目录".to_string())?;
+    // 保留真实路径检查，仅在安全等价时移除 Windows 扩展路径前缀，兼容 PowerShell。
+    let canonical = dunce::canonicalize(path).map_err(|_| "无法解析目标工作目录".to_string())?;
     if canonical.parent().is_none() {
         return Err("禁止直接在磁盘或文件系统根目录启动终端".to_string());
     }

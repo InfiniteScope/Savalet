@@ -10,134 +10,46 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
+import { isIP } from "node:net";
 import { join, resolve } from "node:path";
 import process from "node:process";
+import { createInterface } from "node:readline";
 import {
   createEmbeddingBridgeServer,
   createModelRegistryStore,
   createRagSettingsStore,
   createSavaletLogger,
+  createServerFromConfig,
   findConfigPath,
   loadAppConfig,
   loadDotEnvFiles,
   parserFingerprint,
   readOwnerToken,
-  startServerFromConfig,
+  redactText,
 } from "../apps/server/src/index.ts";
 
 const cwd = process.cwd();
-loadDotEnvFiles(cwd, process.env);
-process.env.SAVALET_IPC_TOKEN ||= randomBytes(32).toString("base64url");
 
-const loaded = loadAppConfig({ cwd, env: process.env });
-const config = loaded.config;
-const configPath = loaded.source_path ?? findConfigPath({ cwd, env: process.env });
-const logDir =
-  typeof process.env.SAVALET_LOG_DIR === "string" && process.env.SAVALET_LOG_DIR.trim().length > 0
-    ? resolve(cwd, process.env.SAVALET_LOG_DIR.trim())
-    : join(resolve(cwd, config.storage.data_dir), "logs");
-const savaletLogger = createSavaletLogger({
-  log_dir: logDir,
-  persist: true,
-  mirror_console: false,
-});
-savaletLogger.info("launcher", "startup", "正在启动 Savalet 本机一体化服务", {
-  config_path: configPath ?? "(default)",
-  deployment_mode: config.deployment.mode,
-});
-
-// 本地版零配置：未显式配置主人 Token 时，在内存中生成一次性随机密钥，
-// 只注入当前进程与子进程环境，绝不写入磁盘或打印明文。
-const ownerTokenConfigured = Boolean(readOwnerToken(config, process.env));
-let generatedOwnerToken = false;
-if (!ownerTokenConfigured && config.deployment.mode === "local") {
-  process.env[config.local_admin.owner_token_env] = randomBytes(32).toString("base64url");
-  // 标记该 Token 为本机零配置启动器自动生成的内存密钥，让本机直连回环的无头外部 Agent
-  // （Claude Code / OpenCode / Kimi Code / DSH）无需手工抄密钥即可正常读取主人知识库与画像。
-  process.env.SAVALET_LOCAL_EPHEMERAL_TOKEN = "1";
-  generatedOwnerToken = true;
+function isLoopbackHost(host) {
+  return host === "localhost" || host === "::1" || host === "[::1]" ||
+    (isIP(host) === 4 && host.startsWith("127."));
 }
 
-const modelsPath =
-  typeof process.env.SAVALET_MODELS_PATH === "string" && process.env.SAVALET_MODELS_PATH.trim().length > 0
-    ? resolve(cwd, process.env.SAVALET_MODELS_PATH.trim())
-    : join(resolve(cwd, config.storage.data_dir), "models.json");
-const modelRegistry = createModelRegistryStore({
-  config,
-  env: process.env,
-  file_path: modelsPath,
-});
-const ragSettingsPath =
-  typeof process.env.SAVALET_RAG_SETTINGS_PATH === "string" &&
-  process.env.SAVALET_RAG_SETTINGS_PATH.trim().length > 0
-    ? resolve(cwd, process.env.SAVALET_RAG_SETTINGS_PATH.trim())
-    : join(resolve(cwd, config.storage.data_dir), "rag-settings.json");
-const ragSettings = createRagSettingsStore({
-  config,
-  env: process.env,
-  file_path: ragSettingsPath,
-});
-
-let bridge = null;
-const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
-const activeParser = ragSettings.getEffectiveDocumentParserConfig().config;
-const needsEmbedBridge =
-  activeEmbed.protocol !== "local_hash" ||
-  config.embedding.provider === "remote_openai_compat" ||
-  config.embedding.provider === "loopback_http" ||
-  config.embedding.provider === "bridge";
-const needsParseBridge = activeParser.provider !== "disabled";
-
-if (needsEmbedBridge || needsParseBridge) {
-  bridge = createEmbeddingBridgeServer({
-    config,
-    env: process.env,
-    savalet_logger: savaletLogger,
-    resolve_embedding: () => modelRegistry.getActiveEmbeddingTarget(),
-    resolve_document_parser: () => ragSettings.getEffectiveDocumentParserConfig(),
-  });
+async function listenLocal(listen, { host, port, defaultPort, local, label }) {
   try {
-    await bridge.listen();
-  } catch (err) {
-    const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
-    if (code === "EADDRINUSE") {
-      const bridgePort = new URL(config.embedding.bridge_endpoint).port || "8789";
-      console.error(
-        `Savalet 启动失败：端口 127.0.0.1:${bridgePort} 已被旧的 Savalet 进程占用。请先结束残留的 node / savaletd 进程后再重新运行 pnpm start。`,
-      );
-      process.exit(1);
+    return await listen(port, host);
+  } catch (error) {
+    if (process.platform !== "win32" || !local || !isLoopbackHost(host) ||
+        port !== defaultPort || error?.code !== "EACCES") {
+      throw error;
     }
-    throw err;
+    const address = await listen(0, host);
+    console.warn(`[launcher] Windows 拒绝绑定${label}端口 ${port}，已改用回环端口 ${address.port}`);
+    return address;
   }
-  const hasEmbedUpstream =
-    activeEmbed.protocol !== "local_hash" &&
-    (Boolean(activeEmbed.api_key) || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(activeEmbed.base_url));
-  if (needsEmbedBridge && hasEmbedUpstream) {
-    process.env.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint ?? config.embedding.bridge_endpoint;
-    console.log(
-      `[1/3] 回环桥已启动：Embedding ${bridge.endpoint} -> ${activeEmbed.model_id} (${activeEmbed.protocol}, ${activeEmbed.dimensions} 维)`,
-    );
-  } else if (needsEmbedBridge) {
-    process.env.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint ?? config.embedding.bridge_endpoint;
-    console.warn(
-      `[1/3] 回环桥已启动（可在 Web 设置 → 模型配置中配置并测试 Embedding，未配置前按词法 FTS5 降级运行）`,
-    );
-  } else {
-    console.log(`[1/3] 回环文档解析桥已启动：${bridge.parse_endpoint}`);
-  }
-  if (needsParseBridge) {
-    process.env.SAVALET_PARSE_BRIDGE_ENDPOINT =
-      bridge.parse_endpoint ?? config.document_parser.bridge_endpoint;
-    process.env.SAVALET_DOCUMENT_PARSER_FINGERPRINT = parserFingerprint(activeParser);
-    console.log(
-      `      富文档解析：${process.env.SAVALET_PARSE_BRIDGE_ENDPOINT}（模式 ${activeParser.provider}，上限 ${activeParser.max_file_mb} MiB）`,
-    );
-  }
-} else {
-  console.log(`[1/3] Embedding 模式：${activeEmbed.protocol}，富文档解析已关闭（无需启动回环桥）`);
 }
 
-function resolveSavaletdBinary() {
+function resolveSavaletdBinary(savaletLogger) {
   const exe = process.platform === "win32" ? "savaletd.exe" : "savaletd";
   const preferred = process.env.SAVALET_DAEMON_PROFILE;
   const explicitProfile = preferred === "release" || preferred === "debug" ? preferred : null;
@@ -163,9 +75,9 @@ function resolveSavaletdBinary() {
   return { command: "cargo", prefixArgs: ["run", "--offline", ...profileArgs, "-p", "savaletd", "--"] };
 }
 
-function startSavaletd() {
+function startSavaletd(config, configPath, savaletLogger) {
   return new Promise((resolveReady, rejectReady) => {
-    const bin = resolveSavaletdBinary();
+    const bin = resolveSavaletdBinary(savaletLogger);
     const ipcPort = new URL(config.ipc.endpoint).port || "8788";
     const args = [...bin.prefixArgs];
     if (configPath) args.push("--config", configPath);
@@ -177,6 +89,11 @@ function startSavaletd() {
     delete daemonEnv.SAVALET_DESKTOP_BRIDGE_URL;
     delete daemonEnv.SAVALET_DESKTOP_HOST;
     delete daemonEnv.SAVALET_DESKTOP_INSTANCE_ID;
+    if (config.deployment.mode === "local") {
+      daemonEnv.SAVALET_LOCAL_IPC_PORT_FALLBACK = "1";
+    } else {
+      delete daemonEnv.SAVALET_LOCAL_IPC_PORT_FALLBACK;
+    }
 
     const child = spawn(bin.command, args, {
       cwd,
@@ -195,43 +112,35 @@ function startSavaletd() {
       }
     }, 60_000);
 
-    let stdoutBuffer = "";
-    child.stdout.on("data", (chunk) => {
-      const text = chunk.toString("utf8");
-      stdoutBuffer += text;
-      const lines = stdoutBuffer.split(/\r?\n/);
-      stdoutBuffer = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.trim().length > 0) {
-          console.log(`[savaletd] ${line}`);
-          savaletLogger.info("savaletd", "stdout", line.trim());
-        }
-        if (!settled && line.includes("savaletd listening on")) {
-          settled = true;
-          clearTimeout(timer);
-          resolveReady();
-        }
+    let lastError = "";
+    let lastStderr = "";
+    const readyPrefix = "savaletd listening on ";
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+      if (line.trim().length > 0) {
+        console.log(`[savaletd] ${line}`);
+        savaletLogger.info("savaletd", "stdout", line.trim());
+      }
+      if (!settled && line.startsWith(readyPrefix)) {
+        settled = true;
+        clearTimeout(timer);
+        resolveReady(line.slice(readyPrefix.length));
       }
     });
 
-    let stderrBuffer = "";
-    child.stderr.on("data", (chunk) => {
-      stderrBuffer += chunk.toString("utf8");
-      const lines = stderrBuffer.split(/\r?\n/);
-      stderrBuffer = lines.pop() ?? "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.length === 0) continue;
-        console.error(`[savaletd] ${trimmed}`);
-        const isError = /(失败|异常|error|panic)/i.test(trimmed);
-        const isWarn = /(跳过|降级|warn|超时)/i.test(trimmed);
-        savaletLogger.record({
-          level: isError ? "error" : isWarn ? "warn" : "info",
-          source: "savaletd",
-          event: "daemon_log",
-          message: trimmed,
-        });
-      }
+    createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", (line) => {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) return;
+      lastStderr = trimmed;
+      const isError = /(^savaletd: |失败|异常|error|panic)/i.test(trimmed);
+      const isWarn = /(跳过|降级|warn|超时)/i.test(trimmed);
+      if (isError) lastError = trimmed;
+      console.error(`[savaletd] ${trimmed}`);
+      savaletLogger.record({
+        level: isError ? "error" : isWarn ? "warn" : "info",
+        source: "savaletd",
+        event: "daemon_log",
+        message: trimmed,
+      });
     });
 
     child.on("error", (err) => {
@@ -242,11 +151,12 @@ function startSavaletd() {
       }
     });
 
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
-        rejectReady(new Error(`savaletd 提前退出（exit=${code ?? "null"}）`));
+        const detail = lastError || lastStderr;
+        rejectReady(new Error(detail || `savaletd 提前退出（exit=${code ?? "null"}）`));
       }
     });
   });
@@ -255,6 +165,9 @@ function startSavaletd() {
 let daemonChild = null;
 let daemonClosed = null;
 let appServer = null;
+let bridge = null;
+let savaletLogger;
+let startupStage = "读取本地配置";
 let shutdownPromise = null;
 let shutdownCode = 0;
 
@@ -305,11 +218,107 @@ function shutdown(exitCode = 0) {
 process.once("SIGINT", () => void shutdown());
 process.once("SIGTERM", () => void shutdown());
 
-try {
-  await startSavaletd();
-  console.log(`[2/3] Rust 数据面 savaletd 已就绪：${config.ipc.endpoint}`);
+async function startLocal() {
+  loadDotEnvFiles(cwd, process.env);
+  process.env.SAVALET_IPC_TOKEN ||= randomBytes(32).toString("base64url");
 
-  const started = await startServerFromConfig({
+  const loaded = loadAppConfig({ cwd, env: process.env });
+  const config = loaded.config;
+  const configPath = loaded.source_path ?? findConfigPath({ cwd, env: process.env });
+  const local = config.deployment.mode === "local";
+  const dataDir = resolve(cwd, config.storage.data_dir);
+  const logDir = process.env.SAVALET_LOG_DIR?.trim();
+  savaletLogger = createSavaletLogger({
+    log_dir: logDir ? resolve(cwd, logDir) : join(dataDir, "logs"),
+    persist: true,
+    mirror_console: false,
+  });
+  savaletLogger.info("launcher", "startup", "正在启动 Savalet 本机一体化服务", {
+    config_path: configPath ?? "(default)",
+    deployment_mode: config.deployment.mode,
+  });
+
+  // 本地零配置的主人密钥仅保留在进程环境中。
+  const generatedOwnerToken = local && !readOwnerToken(config, process.env);
+  if (generatedOwnerToken) {
+    process.env[config.local_admin.owner_token_env] = randomBytes(32).toString("base64url");
+    process.env.SAVALET_LOCAL_EPHEMERAL_TOKEN = "1";
+  }
+
+  const modelsPath = process.env.SAVALET_MODELS_PATH?.trim();
+  const modelRegistry = createModelRegistryStore({
+    config,
+    env: process.env,
+    file_path: modelsPath ? resolve(cwd, modelsPath) : join(dataDir, "models.json"),
+  });
+  const ragSettingsPath = process.env.SAVALET_RAG_SETTINGS_PATH?.trim();
+  const ragSettings = createRagSettingsStore({
+    config,
+    env: process.env,
+    file_path: ragSettingsPath ? resolve(cwd, ragSettingsPath) : join(dataDir, "rag-settings.json"),
+  });
+
+  startupStage = "启动向量与文档解析桥";
+  const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
+  const activeParser = ragSettings.getEffectiveDocumentParserConfig().config;
+  const needsEmbedBridge =
+    activeEmbed.protocol !== "local_hash" ||
+    config.embedding.provider === "remote_openai_compat" ||
+    config.embedding.provider === "loopback_http" ||
+    config.embedding.provider === "bridge";
+  const needsParseBridge = activeParser.provider !== "disabled";
+  if (needsEmbedBridge || needsParseBridge) {
+    bridge = createEmbeddingBridgeServer({
+      config,
+      env: process.env,
+      savalet_logger: savaletLogger,
+      resolve_embedding: () => modelRegistry.getActiveEmbeddingTarget(),
+      resolve_document_parser: () => ragSettings.getEffectiveDocumentParserConfig(),
+    });
+    const endpoint = new URL(config.embedding.bridge_endpoint);
+    await listenLocal(bridge.listen, {
+      host: endpoint.hostname.replace(/^\[|\]$/g, ""),
+      port: Number(endpoint.port || 8789),
+      defaultPort: 8789,
+      local,
+      label: "解析桥",
+    });
+    const hasEmbedUpstream =
+      activeEmbed.protocol !== "local_hash" &&
+      (Boolean(activeEmbed.api_key) || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(activeEmbed.base_url));
+    if (needsEmbedBridge) {
+      process.env.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint ?? config.embedding.bridge_endpoint;
+      if (hasEmbedUpstream) {
+        console.log(`[1/3] 回环桥已启动：Embedding ${bridge.endpoint} -> ${activeEmbed.model_id} (${activeEmbed.protocol}, ${activeEmbed.dimensions} 维)`);
+      } else {
+        console.warn("[1/3] 回环桥已启动（可在 Web 设置 → 模型配置中配置并测试 Embedding，未配置前按词法 FTS5 降级运行）");
+      }
+    } else {
+      console.log(`[1/3] 回环文档解析桥已启动：${bridge.parse_endpoint}`);
+    }
+    if (needsParseBridge) {
+      process.env.SAVALET_PARSE_BRIDGE_ENDPOINT =
+        bridge.parse_endpoint ?? config.document_parser.bridge_endpoint;
+      process.env.SAVALET_DOCUMENT_PARSER_FINGERPRINT = parserFingerprint(activeParser);
+      console.log(`      富文档解析：${process.env.SAVALET_PARSE_BRIDGE_ENDPOINT}（模式 ${activeParser.provider}，上限 ${activeParser.max_file_mb} MiB）`);
+    }
+  } else {
+    console.log(`[1/3] Embedding 模式：${activeEmbed.protocol}，富文档解析已关闭（无需启动回环桥）`);
+  }
+
+  startupStage = "启动 Rust 数据面";
+  const ipc = new URL(await startSavaletd(config, configPath, savaletLogger));
+  if (ipc.protocol !== "http:" || !isLoopbackHost(ipc.hostname) || !ipc.port ||
+      ipc.username || ipc.password || ipc.pathname !== "/ipc/v1" || ipc.search || ipc.hash) {
+    throw new Error("savaletd 返回了无效的回环 IPC 地址");
+  }
+  if (ipc.port !== (new URL(config.ipc.endpoint).port || "8788")) {
+    process.env.SAVALET_IPC_ENDPOINT = ipc.href;
+  }
+  console.log(`[2/3] Rust 数据面 savaletd 已就绪：${ipc.href}`);
+
+  startupStage = "启动工作台 HTTP 服务";
+  const started = await createServerFromConfig({
     cwd,
     env: process.env,
     savalet_logger: savaletLogger,
@@ -318,6 +327,17 @@ try {
     ...(configPath ? { config_path: configPath } : {}),
   });
   appServer = started.server;
+  const address = await listenLocal(appServer.listen, {
+    host: appServer.config.server.host,
+    port: appServer.config.server.port,
+    defaultPort: 8787,
+    local,
+    label: "工作台",
+  });
+  if (process.env.SAVALET_DESKTOP_HOST === "1") {
+    // 桌面壳随后仍通过 /health 校验本次启动的实例 ID。
+    console.error(`SAVALET_READY_PORT ${address.port}`);
+  }
 
   const routingSummary = modelRegistry.getRoutingSummary();
   const ownerConfigured = Boolean(readOwnerToken(config, process.env));
@@ -342,7 +362,15 @@ try {
     }`,
   );
   console.log("按 Ctrl+C 停止全部服务。");
+}
+
+try {
+  await startLocal();
 } catch (error) {
-  console.error("Savalet 启动失败：", error instanceof Error ? error.message : String(error));
+  const detail = redactText(error instanceof Error ? error.message : String(error))
+    .replace(/\s+/g, " ").slice(0, 800);
+  const message = `${startupStage}失败：${detail}`;
+  console.error(`Savalet 启动失败：${message}`);
+  savaletLogger?.error("launcher", "startup_failed", message);
   await shutdown(1);
 }

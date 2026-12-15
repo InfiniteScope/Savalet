@@ -74,13 +74,6 @@ function statusMeta(status: string): { label: string; className: string } {
   return { label: "失败", className: "tel-status-pill denied" };
 }
 
-function latencyBadge(ms: number): { label: string; className: string } {
-  if (ms <= 0) return { label: "待采样", className: "tel-chip neutral" };
-  if (ms < 140) return { label: "极速", className: "tel-chip good" };
-  if (ms < 360) return { label: "流畅", className: "tel-chip teal" };
-  return { label: "偏慢", className: "tel-chip warn" };
-}
-
 function buildFallbackDailyTrend(
   range: AgentTelemetryRange,
   recent: AgentTelemetryEvent[],
@@ -164,7 +157,7 @@ function TokenMethodPopover({ align = "left", onClose }: TokenMethodPopoverProps
         </div>
         <div className="tel-help-item">
           <span className="tel-help-badge">参考说明</span>
-          <p>用于衡量「一跳打包摘要」相对「多轮全库盲扫」的省流趋势，非模型账单精确计费值。</p>
+          <p>估算摘要检索节省的输入量，实际用量以模型账单为准。</p>
         </div>
       </div>
     </div>
@@ -172,8 +165,8 @@ function TokenMethodPopover({ align = "left", onClose }: TokenMethodPopoverProps
 }
 
 const TELEMETRY_TABS = [
-  { id: "mission", label: "协作驾驶舱" },
-  { id: "logs", label: "调用监测与日志" },
+  { id: "mission", label: "协作概览" },
+  { id: "logs", label: "用量与日志" },
 ] as const;
 
 export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoaded }: TelemetryViewProps) {
@@ -212,6 +205,7 @@ export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoad
             >{label}</button>
           ))}
         </div>
+        <button type="button" className="v2-ghost-pill" onClick={onBackToChat}>返回对话</button>
       </header>
       <div className="v2-subview v2-mc-hub-tabpanel" id="telemetry-panel-mission" role="tabpanel"
         aria-labelledby="telemetry-tab-mission" hidden={tab !== "mission"}>
@@ -219,7 +213,7 @@ export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoad
       </div>
       <div className="v2-subview v2-mc-hub-tabpanel" id="telemetry-panel-logs" role="tabpanel"
         aria-labelledby="telemetry-tab-logs" hidden={tab !== "logs"}>
-        {logsOpened && <TelemetryLogs canManage={canManage} onBackToChat={onBackToChat}
+        {logsOpened && <TelemetryLogs canManage={canManage}
           onSummaryLoaded={onSummaryLoaded} />}
       </div>
     </div>
@@ -228,9 +222,8 @@ export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoad
 
 function TelemetryLogs({
   canManage,
-  onBackToChat,
   onSummaryLoaded,
-}: Omit<TelemetryViewProps, "onReview">) {
+}: Omit<TelemetryViewProps, "onReview" | "onBackToChat">) {
   const [range, setRange] = useState<AgentTelemetryRange>("7d");
   const [data, setData] = useState<AgentTelemetrySummary | null>(null);
   const [loading, setLoading] = useState(false);
@@ -481,7 +474,6 @@ function TelemetryLogs({
     });
   }, [totalCalls, allowedCount, draftCount, deniedCount, errorCount]);
 
-  const speedInfo = latencyBadge(data?.avg_duration_ms ?? 0);
   const sparkMax = Math.max(1, ...dailyTrend.map((d) => d.calls));
 
   // Trend chart layout geometry (360 x 118 viewBox)
@@ -492,10 +484,21 @@ function TelemetryLogs({
   const chartHeight = chartBottom - chartTop;
   const chartWidth = chartRight - chartLeft;
   const barStep = dailyTrend.length > 0 ? chartWidth / dailyTrend.length : chartWidth;
-  const barWidth =
-    dailyTrend.length <= 7
-      ? Math.min(26, Math.max(10, barStep * 0.48))
-      : Math.max(4, barStep * 0.62);
+  const barWidth = Math.min(16, barStep * 0.46);
+  const centerX = (i: number) => chartLeft + (i + 0.5) * barStep;
+  const tokenY = (i: number) =>
+    chartBottom - ((dailyTrend[i]?.tokens_saved ?? 0) / trendStats.maxTokens) * chartHeight;
+  // Each segment stays within its endpoints, including runs of zeroes.
+  const tokenCurve = trendMetric === "tokens" ? dailyTrend.map((_, i) => {
+    const x = centerX(i);
+    const y = tokenY(i);
+    if (!i) return `M${x} ${y}`;
+    const mid = x - barStep / 2;
+    return `C${mid} ${tokenY(i - 1)} ${mid} ${y} ${x} ${y}`;
+  }).join(" ") : "";
+  const activeIndex = hoveredDayIndex ?? Math.max(trendStats.peakIndex, 0);
+  const pointerX = centerX(activeIndex);
+  const tooltipX = Math.max(0, Math.min(262, pointerX - 49));
 
   const xTickIndices = useMemo(() => {
     const n = dailyTrend.length;
@@ -511,7 +514,6 @@ function TelemetryLogs({
     <div className="v2-subview">
       <div className="v2-stage-header">
         <div className="v2-stage-header-left">
-          <span className="v2-stage-title">调用监测</span>
           <div className="v2-seg-pills tel-range-pills" role="tablist" aria-label="统计时间范围">
             <button
               type="button"
@@ -548,9 +550,6 @@ function TelemetryLogs({
           >
             <RefreshIcon width={14} height={14} />
             <span>{loading ? "刷新中…" : "刷新"}</span>
-          </button>
-          <button type="button" className="v2-ghost-pill" onClick={onBackToChat}>
-            返回对话
           </button>
         </div>
       </div>
@@ -664,7 +663,6 @@ function TelemetryLogs({
             <div className="tel-kpi-card">
               <div className="tel-kpi-top">
                 <span className="tel-kpi-label">平均耗时</span>
-                <span className={speedInfo.className}>{speedInfo.label}</span>
               </div>
               <div className="tel-kpi-main">
                 <span className="tel-kpi-value mono">
@@ -778,7 +776,7 @@ function TelemetryLogs({
                     </svg>
                     <div className="tel-donut-center">
                       <span className="tel-donut-val mono">
-                        {activeDonutSlice ? `${activeDonutSlice.share_pct}%` : totalCalls}
+                        {activeDonutSlice ? `${Math.round(activeDonutSlice.share_pct * 10) / 10}%` : totalCalls}
                       </span>
                       <span className="tel-donut-sub" title={activeDonutSlice?.label ?? "总调用"}>
                         {activeDonutSlice ? activeDonutSlice.label : "总调用"}
@@ -805,7 +803,7 @@ function TelemetryLogs({
                             </span>
                             <span className="tel-rank-nums mono">
                               <strong>{item.calls}</strong>
-                              <span className="tel-rank-pct">{item.share_pct}%</span>
+                              <span className="tel-rank-pct">{Math.round(item.share_pct * 10) / 10}%</span>
                               {item.tokens_saved > 0 ? (
                                 <span className="tel-rank-saved">
                                   省{formatTokens(item.tokens_saved)}
@@ -817,7 +815,7 @@ function TelemetryLogs({
                             className="tel-rank-bar-svg"
                             viewBox="0 0 200 6"
                             preserveAspectRatio="none"
-                            aria-label={`${item.client_name} ${item.share_pct}%`}
+                            aria-label={`${item.client_name} ${Math.round(item.share_pct * 10) / 10}%`}
                           >
                             <rect
                               x="0"
@@ -855,7 +853,7 @@ function TelemetryLogs({
                 </div>
               ) : (
                 <p className="v2-empty-hint">
-                  暂无调用数据。外部 Agent 接入 <code className="md-inline-code">/mcp</code> 后自动统计。
+                  暂无外部调用
                 </p>
               )}
             </div>
@@ -870,7 +868,7 @@ function TelemetryLogs({
                     role="tab"
                     aria-selected={trendMetric === "calls"}
                     className={trendMetric === "calls" ? "tel-mini-tab active" : "tel-mini-tab"}
-                    onClick={() => setTrendMetric("calls")}
+                    onClick={() => { setTrendMetric("calls"); setHoveredDayIndex(null); }}
                   >
                     次数
                   </button>
@@ -879,9 +877,9 @@ function TelemetryLogs({
                     role="tab"
                     aria-selected={trendMetric === "tokens"}
                     className={trendMetric === "tokens" ? "tel-mini-tab active" : "tel-mini-tab"}
-                    onClick={() => setTrendMetric("tokens")}
+                    onClick={() => { setTrendMetric("tokens"); setHoveredDayIndex(null); }}
                   >
-                    省流
+                    节省 Token
                   </button>
                 </div>
               </div>
@@ -897,21 +895,41 @@ function TelemetryLogs({
                       {activeDay.denied > 0 ? `（阻断 ${activeDay.denied}）` : ""}
                     </span>
                     <span className="tel-readout-saved">
-                      省 {formatTokens(activeDay.tokens_saved)}
+                      节省 {formatTokens(activeDay.tokens_saved)} Token
                     </span>
                   </>
                 ) : (
-                  <span className="tel-meta-muted">窗口内暂无活跃记录</span>
+                  <span className="tel-meta-muted">暂无记录</span>
                 )}
               </div>
 
               <svg
                 className="tel-trend-svg"
                 viewBox="0 0 360 118"
-                role="img"
-                aria-label="每日调用趋势柱状图"
+                role="slider"
+                tabIndex={0}
+                aria-label={trendMetric === "calls" ? "每日调用次数" : "每日节省 Token"}
+                aria-valuemin={0}
+                aria-valuemax={Math.max(0, dailyTrend.length - 1)}
+                aria-valuenow={Math.min(activeIndex, Math.max(0, dailyTrend.length - 1))}
+                aria-valuetext={activeDay ? `${activeDay.label}，${activeDay.calls} 次，节省 ${activeDay.tokens_saved} Token` : "暂无记录"}
+                onBlur={() => setHoveredDayIndex(null)}
+                onFocus={() => setHoveredDayIndex(activeIndex)}
+                onKeyDown={event => {
+                  if (!dailyTrend.length) return;
+                  if (event.key === "Escape") setHoveredDayIndex(null);
+                  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                  event.preventDefault();
+                  setHoveredDayIndex(Math.max(0, Math.min(dailyTrend.length - 1,
+                    activeIndex + (event.key === "ArrowLeft" ? -1 : 1))));
+                }}
               >
-                {/* 柔和参考网格线 */}
+                <defs>
+                  <pattern id="tel-denied-stripes" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(40)">
+                    <rect width="4" height="4" fill="var(--line-strong)" />
+                    <line x1="0" y1="0" x2="0" y2="4" stroke="var(--ink-secondary)" strokeWidth="2" />
+                  </pattern>
+                </defs>
                 <line x1={chartLeft} y1={chartTop} x2={chartRight} y2={chartTop} className="tel-grid-line" />
                 <line
                   x1={chartLeft}
@@ -922,138 +940,44 @@ function TelemetryLogs({
                 />
                 <line x1={chartLeft} y1={chartBottom} x2={chartRight} y2={chartBottom} className="tel-axis-line" />
 
-                <text x={chartLeft} y={12} className="tel-axis-label">
+                <text x={chartLeft} y={12} className="tel-axis-label" opacity={hoveredDayIndex !== null && tooltipX < 68 ? 0 : 1}>
                   {trendMetric === "calls"
                     ? `${trendStats.maxCalls} 次`
                     : formatTokens(trendStats.maxTokens)}
                 </text>
 
+                {tokenCurve && <path className="tel-curve" d={tokenCurve}/>}
                 {dailyTrend.map((point, idx) => {
-                  const slotX = chartLeft + idx * barStep;
-                  const bx = slotX + (barStep - barWidth) / 2;
-                  const isHovered = hoveredDayIndex === idx;
-
-                  if (trendMetric === "tokens") {
-                    const h =
-                      point.tokens_saved > 0
-                        ? Math.max(4, (point.tokens_saved / trendStats.maxTokens) * chartHeight)
-                        : 2;
-                    const by = chartBottom - h;
-                    return (
-                      <g
-                        key={point.date}
-                        onMouseEnter={() => setHoveredDayIndex(idx)}
-                        onMouseLeave={() => setHoveredDayIndex(null)}
-                      >
-                        <rect
-                          x={slotX}
-                          y={chartTop - 4}
-                          width={barStep}
-                          height={chartHeight + 8}
-                          rx="4"
-                          className={isHovered ? "tel-col-hit active" : "tel-col-hit"}
-                        />
-                        <rect
-                          x={bx}
-                          y={by}
-                          width={barWidth}
-                          height={h}
-                          rx={Math.min(4, barWidth / 2)}
-                          className={
-                            point.tokens_saved > 0
-                              ? isHovered
-                                ? "tel-col-tokens active"
-                                : "tel-col-tokens"
-                              : "tel-col-empty"
-                          }
-                        />
-                        {xTickIndices.has(idx) ? (
-                          <text
-                            x={slotX + barStep / 2}
-                            y={111}
-                            textAnchor="middle"
-                            className={isHovered ? "tel-axis-label active" : "tel-axis-label"}
-                          >
-                            {point.label}
-                          </text>
-                        ) : null}
-                      </g>
-                    );
-                  }
-
-                  const totalH =
-                    point.calls > 0
-                      ? Math.max(4, (point.calls / trendStats.maxCalls) * chartHeight)
-                      : 2;
-                  const deniedH =
-                    point.denied > 0 && point.calls > 0
-                      ? Math.min(totalH, Math.max(3, (point.denied / point.calls) * totalH))
-                      : 0;
-                  const okH = Math.max(0, totalH - deniedH);
-                  const topY = chartBottom - totalH;
-                  const okY = chartBottom - okH;
-                  const radius = Math.min(4, barWidth / 2);
-
-                  return (
-                    <g
-                      key={point.date}
-                      onMouseEnter={() => setHoveredDayIndex(idx)}
-                      onMouseLeave={() => setHoveredDayIndex(null)}
-                    >
-                      <rect
-                        x={slotX}
-                        y={chartTop - 4}
-                        width={barStep}
-                        height={chartHeight + 8}
-                        rx="4"
-                        className={isHovered ? "tel-col-hit active" : "tel-col-hit"}
-                      />
-                      {point.calls === 0 ? (
-                        <rect
-                          x={bx}
-                          y={chartBottom - 2}
-                          width={barWidth}
-                          height={2}
-                          rx={1}
-                          className="tel-col-empty"
-                        />
-                      ) : (
-                        <>
-                          {okH > 0 ? (
-                            <rect
-                              x={bx}
-                              y={okY}
-                              width={barWidth}
-                              height={okH}
-                              rx={deniedH > 0 ? 1.5 : radius}
-                              className={isHovered ? "tel-col-ok active" : "tel-col-ok"}
-                            />
-                          ) : null}
-                          {deniedH > 0 ? (
-                            <rect
-                              x={bx}
-                              y={topY}
-                              width={barWidth}
-                              height={deniedH}
-                              rx={radius}
-                              className={isHovered ? "tel-col-denied active" : "tel-col-denied"}
-                            />
-                          ) : null}
-                        </>
-                      )}
-                      {xTickIndices.has(idx) ? (
-                        <text
-                          x={slotX + barStep / 2}
-                          y={111}
-                          textAnchor="middle"
-                          className={isHovered ? "tel-axis-label active" : "tel-axis-label"}
-                        >
-                          {point.label}
-                        </text>
-                      ) : null}
-                    </g>
-                  );
+                  const x = centerX(idx);
+                  const total = point.calls / trendStats.maxCalls * chartHeight;
+                  const denied = point.calls ? Math.min(total, total * point.denied / point.calls) : 0;
+                  const active = hoveredDayIndex === idx;
+                  return <g key={point.date}
+                    onMouseEnter={() => setHoveredDayIndex(idx)}
+                    onMouseLeave={() => setHoveredDayIndex(null)}
+                    onClick={() => setHoveredDayIndex(idx)}>
+                    <rect x={x - barStep / 2} y={chartTop - 4} width={barStep} height={chartHeight + 8}
+                      className="tel-col-hit" />
+                    {trendMetric === "tokens" ? (
+                      <circle cx={x} cy={tokenY(idx)} r={active ? 3.5 : dailyTrend.length > 7 ? 1.5 : 2.5}
+                        className="tel-curve-point"/>
+                    ) : total > 0 ? <>
+                      <rect x={x - barWidth / 2} y={chartBottom - total + denied} width={barWidth} height={total - denied}
+                        rx={Math.min(3, barWidth / 2, (total - denied) / 2)} className={active ? "tel-col-ok active" : "tel-col-ok"}/>
+                      {denied > 0 && <rect x={x - barWidth / 2} y={chartBottom - total} width={barWidth}
+                        height={denied} rx={Math.min(2, denied / 2)} fill="url(#tel-denied-stripes)" pointerEvents="none"/>}
+                    </> : null}
+                    {xTickIndices.has(idx) && <text x={Math.max(16, Math.min(x, 344))} y={111}
+                      textAnchor="middle" className={active ? "tel-axis-label active" : "tel-axis-label"}>{point.label}</text>}
+                  </g>;
                 })}
+                {hoveredDayIndex !== null && activeDay && <g className="tel-crosshair" pointerEvents="none">
+                  <line x1={pointerX} x2={pointerX} y1={chartTop} y2={chartBottom} />
+                  <rect x={tooltipX} y={0} width={98} height={18} rx={6}/>
+                  <text x={tooltipX + 49} y={12} textAnchor="middle">
+                    {activeDay.label} · {trendMetric === "tokens" ? formatTokens(activeDay.tokens_saved) : activeDay.calls + " 次"}
+                  </text>
+                </g>}
               </svg>
 
               {/* 工具调用结构（紧凑分段条 + 图例） */}
@@ -1333,7 +1257,7 @@ function TelemetryLogs({
                 ) : null}
               </>
             ) : (
-              <p className="v2-empty-hint">当前筛选条件下暂无调用记录。</p>
+              <p className="v2-empty-hint">暂无匹配记录</p>
             )}
           </div>
         </div>

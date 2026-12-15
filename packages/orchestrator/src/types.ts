@@ -67,7 +67,7 @@ export interface UpsertUserProfileInput {
 export interface UserProfileService {
   exportProfile(
     ctx: RequestContext,
-    options: { scope_filter: string[]; include_drafts?: boolean },
+    options: { scope_filter: string[]; include_drafts?: boolean; omit_markdown?: boolean },
   ): Promise<UserProfileExport>;
   listEntries?(
     ctx: RequestContext,
@@ -178,6 +178,8 @@ export interface OrchestratorDeps {
   webTools?: WebToolsService;
   /** 仅允许主人注入已确认的 user_profile；访客路径永远不会读取。 */
   userProfile?: UserProfileService;
+  /** 由服务端已选择的分区提供，仅在用户画像流程中收窄范围。 */
+  selectedProfileScope?: string;
   /** 可选：跨 Agent 知识批注只读查询器（按角色与作用域过滤，附漂移状态）。 */
   annotations?: AnnotationLookupService;
   /** 可选：当前请求生效的 RAG 检索参数（Top-K、相邻分块、向量权重等）。 */

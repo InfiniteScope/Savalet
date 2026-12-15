@@ -115,7 +115,7 @@ function readCssPalette(el: HTMLElement): AtlasCanvasPalette {
   const cs = window.getComputedStyle(el);
   const pick = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
   return {
-    bg: pick("--atlas-canvas-bg", "#f8f9fa"),
+    bg: pick("--atlas-canvas-bg", "#f7f7f7"),
     orbitStroke: pick("--atlas-orbit-stroke", "rgba(15, 20, 26, 0.10)"),
     orbitCore: pick("--atlas-orbit-core", "rgba(15, 82, 76, 0.22)"),
     bandEdge: pick("--atlas-band-edge", "rgba(15, 82, 76, 0.045)"),
@@ -123,16 +123,16 @@ function readCssPalette(el: HTMLElement): AtlasCanvasPalette {
     edgeHierarchy: pick("--atlas-edge-hierarchy", "rgba(15, 82, 76, 0.19)"),
     edgeHierarchyActive: pick("--atlas-edge-hierarchy-active", "rgba(30, 126, 116, 0.62)"),
     edgeTag: pick("--atlas-edge-tag", "rgba(100, 116, 139, 0.17)"),
-    edgeTagActive: pick("--atlas-edge-tag-active", "rgba(255, 90, 31, 0.52)"),
+    edgeTagActive: pick("--atlas-edge-tag-active", "rgba(17, 102, 94, 0.52)"),
     centerFill: pick("--atlas-center-fill", "#ffffff"),
     centerStroke: pick("--atlas-center-stroke", "#0f524c"),
     domainFill: pick("--atlas-domain-fill", "#0f524c"),
     topicFill: pick("--atlas-topic-fill", "#1e7e74"),
-    docFill: pick("--atlas-doc-fill", "#2e6f95"),
+    docFill: pick("--atlas-doc-fill", "#858585"),
     tagFill: pick("--atlas-tag-fill", "#ffffff"),
     tagStroke: pick("--atlas-tag-stroke", "#6d817e"),
-    haloSelected: pick("--atlas-halo-selected", "rgba(255, 90, 31, 0.56)"),
-    haloPinned: pick("--atlas-halo-pinned", "rgba(255, 90, 31, 0.48)"),
+    haloSelected: pick("--atlas-halo-selected", "rgba(17, 102, 94, 0.56)"),
+    haloPinned: pick("--atlas-halo-pinned", "rgba(17, 102, 94, 0.48)"),
     haloRecent: pick("--atlas-halo-recent", "rgba(30, 126, 116, 0.46)"),
     inkPrimary: pick("--ink-primary", "#10201e"),
     inkSecondary: pick("--ink-secondary", "#415653"),
@@ -643,7 +643,7 @@ export function createAtlasCanvasController(
       ctx.font = `${weight} ${fontSize}px ${family}`;
 
       const rawLabel = n.pinned
-        ? `★ ${truncateText(n.label, n.kind === "domain" ? 14 : 18)}`
+        ? `• ${truncateText(n.label, n.kind === "domain" ? 14 : 18)}`
         : truncateText(n.label, n.kind === "domain" ? 14 : 18);
 
       const angle = Math.atan2(c.body.y, c.body.x);

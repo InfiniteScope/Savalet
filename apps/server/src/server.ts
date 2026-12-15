@@ -1,4 +1,6 @@
+import { listenHttp } from "./listen.ts";
 import { spawn } from "node:child_process";
+import { Discovery, interestWeights } from "./discovery.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
@@ -47,6 +49,7 @@ import {
   POLICY_VERSION,
   SlidingWindowRateLimiter,
   effectiveVisibleScopes,
+  evaluatePolicy,
   redactText,
   type AuditTrail,
   type PolicyAction,
@@ -63,7 +66,11 @@ import {
   type OrchestratorDeps,
 } from "@savalet/orchestrator";
 import {
+  type ConversationProfileSource,
   formatPromptProfileSnapshot,
+  isTemporaryPreference,
+  parsePersonalStatement,
+  projectStatement,
   normalizeProfileScopeInput,
   UserProfileError,
 } from "@savalet/profile-user";
@@ -1313,6 +1320,14 @@ export async function createSavaletServer(
     data_dir: resolvedDataDir, storage_path: options.chat_feedback_path, now: clock,
   });
   const isIsolatedTestDataDir = isNodeTest && !isInsideDirectory(resolvedDataDir, sysTmp);
+  let discovery: Discovery | undefined;
+  if (deployment.mode === "local") {
+    try {
+      discovery = new Discovery(config.web_tools, isIsolatedTestDataDir ? undefined : join(resolvedDataDir, "discovery.json"));
+    } catch {
+      console.warn("[discovery] Cannot load discovery.json, keeping original data");
+    }
+  }
   const localConfigPath = localConfigPathFor(options.config_path, cwd, config.storage.data_dir);
   const explicitKnowledgeOrgPath =
     options.knowledge_org_path ??
@@ -1456,9 +1471,40 @@ export async function createSavaletServer(
       relPath,
     );
 
+  function recentProfileConversations(): ConversationProfileSource[] {
+    const conversations: ConversationProfileSource[] = [];
+    try {
+      const recentSummaries = sessionStore.listSessions().slice(0, 30);
+      for (const item of recentSummaries) {
+        const loaded = sessionStore.getSession(item.session_id);
+        if (!loaded || loaded.session.messages.length === 0) continue;
+        conversations.push({
+          session_id: loaded.session.session_id,
+          title: loaded.session.messages.some(msg => msg.exclude_from_profile) ? "" : loaded.session.title,
+          partition_id: loaded.session.partition_id,
+          updated_at: loaded.session.updated_at,
+          turns: loaded.session.messages.slice(-24).filter(msg => !msg.exclude_from_profile).map((msg) => ({
+            role: msg.role,
+            text: msg.text.slice(0, 1200),
+            created_at: msg.created_at,
+            ...(msg.evidence_refs && msg.evidence_refs.length > 0
+              ? { evidence_refs: msg.evidence_refs }
+              : {}),
+            ...(msg.route ? { route: msg.route } : {}),
+          })),
+        });
+      }
+    } catch {
+      // 会话读取失败不阻断知识库归纳。
+    }
+
+    return conversations;
+  }
+
   async function runProfileSynthesis(
     synthMode: "programmatic" | "hybrid" = "programmatic",
     trigger: "manual" | "auto" = "manual",
+    conversationsOnly = false,
   ): Promise<{
     created: UserProfileEntry[];
     entries: UserProfileEntry[];
@@ -1484,7 +1530,7 @@ export async function createSavaletServer(
     }
 
     const work = (async () => {
-      const privateWorkspaces = config.workspaces.filter(
+      const privateWorkspaces = conversationsOnly ? [] : config.workspaces.filter(
         (ws) =>
           !ws.visibility.startsWith("blog-public") &&
           ctx.viewer.visible_scopes.includes(ws.visibility),
@@ -1601,43 +1647,7 @@ export async function createSavaletServer(
         }
       }
 
-      const conversations: Array<{
-        session_id: string;
-        title: string;
-        partition_id?: string | null;
-        updated_at?: string;
-        turns: Array<{
-          role: "user" | "assistant";
-          text: string;
-          created_at?: string;
-          evidence_refs?: string[];
-          route?: string;
-        }>;
-      }> = [];
-      try {
-        const recentSummaries = sessionStore.listSessions().slice(0, 30);
-        for (const item of recentSummaries) {
-          const loaded = sessionStore.getSession(item.session_id);
-          if (!loaded || loaded.session.messages.length === 0) continue;
-          conversations.push({
-            session_id: loaded.session.session_id,
-            title: loaded.session.title,
-            partition_id: loaded.session.partition_id,
-            updated_at: loaded.session.updated_at,
-            turns: loaded.session.messages.slice(-24).map((msg) => ({
-              role: msg.role,
-              text: msg.text.slice(0, 1200),
-              created_at: msg.created_at,
-              ...(msg.evidence_refs && msg.evidence_refs.length > 0
-                ? { evidence_refs: msg.evidence_refs }
-                : {}),
-              ...(msg.route ? { route: msg.route } : {}),
-            })),
-          });
-        }
-      } catch {
-        // 会话读取失败不阻断知识库归纳。
-      }
+      const conversations = recentProfileConversations();
 
       const hasSources = sources.length > 0 || conversations.length > 0;
       if (!hasSources || (trigger === "auto" && !isAutoProfileSyncEnabled())) {
@@ -1710,13 +1720,21 @@ export async function createSavaletServer(
     return !serverClosed && harnessSettings.getSnapshot().safety.auto_extract_profile_drafts;
   }
 
-  function scheduleAutoProfileSync(delayMs = 1200): void {
+  let pendingKnowledgeSync = false;
+  function scheduleAutoProfileSync(delayMs = 1200, conversationsOnly = false): void {
     if (!isAutoProfileSyncEnabled() || typeof services.profile_user?.synthesizeFromKnowledge !== "function") return;
+    pendingKnowledgeSync ||= !conversationsOnly;
     if (profileSyncTimer) clearTimeout(profileSyncTimer);
     profileSyncTimer = setTimeout(() => {
       profileSyncTimer = null;
       if (!isAutoProfileSyncEnabled()) return;
-      void runProfileSynthesis("programmatic", "auto").catch(() => undefined);
+      if (profileSyncInFlight) {
+        scheduleAutoProfileSync(1200, true);
+        return;
+      }
+      const onlyChat = !pendingKnowledgeSync;
+      pendingKnowledgeSync = false;
+      void runProfileSynthesis("programmatic", "auto", onlyChat).catch(() => undefined);
     }, delayMs);
     profileSyncTimer.unref?.();
   }
@@ -1877,9 +1895,13 @@ export async function createSavaletServer(
   function extractWriteErrorDetail(value: unknown): Record<string, unknown> | undefined {
     if (!value || typeof value !== "object" || !("error_detail" in value)) return undefined;
     const raw = (value as { error_detail?: unknown }).error_detail;
-    return raw && typeof raw === "object" && !Array.isArray(raw)
-      ? (raw as Record<string, unknown>)
-      : undefined;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const detail = raw as Record<string, unknown>;
+    if (isDesktopHost && env.SAVALET_DESKTOP_LOW_INTEGRITY === "1" &&
+        (detail.code === "EPERM" || detail.code === "EACCES")) {
+      return { ...detail, message: "WINDOWS_LOW_INTEGRITY" };
+    }
+    return detail;
   }
 
   async function autoApproveNote(
@@ -1952,6 +1974,7 @@ export async function createSavaletServer(
         confirmed_at: clock().toISOString(),
       }, {
         workspace_root: root,
+        still_enabled: () => pluginEnabled() && !opts?.signal?.aborted,
         workspace_visibility: workspace.visibility,
         forbidden_workspace_ids: config.workspaces.filter(({ visibility }) => isPublicWorkspace(visibility)).map(({ id }) => id),
         audit: auditWrite,
@@ -2537,6 +2560,9 @@ export async function createSavaletServer(
         allowWorkEscalation = false;
       }
     }
+    const learnFromExchange = owner && permissionMode !== "read_only" &&
+      (!requestedPartitionId || !!selectedPartition) && activeHarness.safety.auto_extract_profile_drafts &&
+      resolvedAttachments.length === 0;
     // 纵深防御：公开访客请求绝不挂载 userProfile；主人处于 read_only 模式时保留只读 exportProfile/listEntries，仅屏蔽写入方法。
     const effectiveUserProfile = !owner
       ? undefined
@@ -2547,7 +2573,13 @@ export async function createSavaletServer(
               ? { listEntries: baseDeps.userProfile.listEntries.bind(baseDeps.userProfile) }
               : {}),
           }
-        : baseDeps.userProfile;
+        : baseDeps.userProfile && services.profile_user
+          ? {
+              ...baseDeps.userProfile,
+              extractImplicitDrafts: (context: RequestContext, text: string) =>
+                services.profile_user!.extractImplicitDrafts(context, text, recentProfileConversations),
+            }
+          : baseDeps.userProfile;
     const capturedProfileHints: Array<{
       entry_id: string;
       category: string;
@@ -2558,7 +2590,7 @@ export async function createSavaletServer(
     const deps: OrchestratorDeps = {
       ...baseDeps,
       async agentLoopNotes(loopCtx) {
-        const notes = await baseDeps.agentLoopNotes?.(loopCtx) ?? [];
+        const notes = [...(await baseDeps.agentLoopNotes?.(loopCtx) ?? [])];
         if (loopCtx.viewer.role !== "owner") return notes;
         const canVerify = isDesktopHost && permissionMode !== "read_only" &&
           runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID);
@@ -2620,6 +2652,7 @@ export async function createSavaletServer(
       ...(effectiveLlm ? { llm: effectiveLlm } : {}),
       allowWorkEscalation,
       userProfile: effectiveUserProfile,
+      ...(owner && activePartitionScope?.startsWith("ws:") ? { selectedProfileScope: activePartitionScope } : {}),
       ...(owner
         ? {
             onProfileHints: (drafts: UserProfileEntry[]) => {
@@ -2646,8 +2679,7 @@ export async function createSavaletServer(
             harnessConfig: {
               ...activeHarness.instructions,
               ...activeHarness.orchestration,
-              auto_extract_profile_drafts:
-                permissionMode !== "read_only" && activeHarness.safety.auto_extract_profile_drafts,
+              auto_extract_profile_drafts: learnFromExchange,
             },
           }
         : {}),
@@ -2782,6 +2814,7 @@ export async function createSavaletServer(
             : message;
         const recorded = sessionStore.recordExchange(ctx.session_id, {
           user_message: recordedMessage,
+          exclude_from_profile: !learnFromExchange,
           user_created_at: ctx.received_at,
           answer,
           partition_id: selectedPartition?.id ?? null,
@@ -2795,9 +2828,7 @@ export async function createSavaletServer(
           ...(autoCompactedCheckpoint ? { compacted_checkpoint: autoCompactedCheckpoint } : {}),
         };
         // 主人每轮对话结束后异步去抖触发纯程序化（0 模型调用）画像整理，即时捕获追问风格调整与细分场景。
-        if (permissionMode !== "read_only" && activeHarness.safety.auto_extract_profile_drafts) {
-          scheduleAutoProfileSync(1200);
-        }
+        if (learnFromExchange) scheduleAutoProfileSync(1200, true);
       } catch (err) {
         emitLog(
           "warn",
@@ -3522,7 +3553,8 @@ export async function createSavaletServer(
       (!docId && start !== undefined)
     ) return sendFailure(res, 400, "INVALID_ARGUMENTS");
 
-    const messages = sessionStore.getSession(sessionId)?.session.messages ?? [];
+    const feedbackSession = sessionStore.getSession(sessionId)?.session;
+    const messages = feedbackSession?.messages ?? [];
     const turnIndex = messages.findIndex((message) => message.id === messageId && message.role === "assistant");
     const recordedReply = messages[turnIndex];
     const previous = messages[turnIndex - 1];
@@ -3583,22 +3615,35 @@ export async function createSavaletServer(
       const service = services.profile_user;
       if (!service) return sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
       const ctx = ownerContext({ session_id: sessionId }, note);
-      const draft = await service.upsertEntry(ctx, {
-        user_id: ctx.viewer.user_id,
-        scope: "global",
-        category: "communication",
-        value: note,
-        origin: "inferred",
-        source_session_id: sessionId,
-        excerpt: note,
-      });
-      if (draft.status === "draft") {
-        itemInput.routed_id = draft.entry_id;
-        message = "已生成用户画像建议";
-      } else if (draft.status === "rejected") {
-        message = "已记录指正，保留该偏好的忽略设置";
+      const partitionId = feedbackSession?.partition_id;
+      const scope = partitionId ? knowledgeOrg.findPartition(partitionId)?.scope : undefined;
+      const scoped = scope?.startsWith("ws:") && ctx.viewer.visible_scopes.includes(scope) ? scope : undefined;
+      if (isTemporaryPreference(note)) {
+        message = "已记录本轮指正，不加入长期画像";
+      } else if (!scoped && (partitionId || projectStatement(note))) {
+        message = "已记录项目指正，未加入全局画像";
       } else {
-        message = "已记录指正，该偏好已生效";
+        const personal = parsePersonalStatement(note);
+        const draft = await service.upsertEntry(ctx, {
+          user_id: ctx.viewer.user_id,
+          scope: scoped ?? personal?.scope ?? "global",
+          category: personal?.category ?? "communication",
+          key: personal?.key,
+          label: personal?.label,
+          meta: personal?.meta,
+          value: personal?.value ?? note,
+          origin: "inferred",
+          source_session_id: sessionId,
+          excerpt: note,
+        });
+        if (draft.status === "draft") {
+          itemInput.routed_id = draft.entry_id;
+          message = "已生成用户画像建议";
+        } else if (draft.status === "rejected") {
+          message = "已记录指正，保留该偏好的忽略设置";
+        } else {
+          message = "已记录指正，该偏好已生效";
+        }
       }
     } else if (itemInput.routed_to === "recall_miss") {
       message = "已记入召回错题本";
@@ -3646,6 +3691,46 @@ export async function createSavaletServer(
   async function handleAdminRequest(
     req: IncomingMessage, res: ServerResponse, url: URL, path: string,
   ): Promise<void> {
+    if (path === "/api/admin/discovery") {
+      if (deployment.mode !== "local" || hasForwardedHeaders(req) || !isDirectLoopback(req)) {
+        return sendFailure(res, 403, "LOCAL_ONLY");
+      }
+      if (!discovery) return sendFailure(res, 503, "DISCOVERY_STORE_UNAVAILABLE");
+      if (req.method === "GET" && url.searchParams.get("view") === "summary") {
+        return sendJson(res, 200, discovery.summary());
+      }
+      if (req.method === "POST") {
+        if (!isSameOriginStateChange(req)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        const body = await readJsonBody(req, 8192);
+        if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        if (body.value.action === "summarize") {
+          if (typeof body.value.id !== "string") return sendFailure(res, 400, "INVALID_ARGUMENTS");
+          const ctx = ownerContext({}, "");
+          const decision = evaluatePolicy(ctx, "web.fetch", {});
+          activeAudit.record(ctx, "web.fetch", {}, decision);
+          if (!decision.allowed || !config.web_tools.enabled) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+          const gateway = options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : llm);
+          if (!gateway) return sendFailure(res, 503, "LLM_GATEWAY_NOT_CONFIGURED");
+          if (!rateLimiter.check("discovery:summary", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
+          const abort = new AbortController();
+          const cancel = () => abort.abort();
+          res.once("close", cancel);
+          try {
+            const result = await discovery.summarize(body.value.id, gateway, body.value.en === true, abort.signal);
+            if (!result) return sendFailure(res, 404, "ARTICLE_NOT_FOUND");
+            return sendJson(res, 200, result);
+          } catch (error) {
+            if (abort.signal.aborted) return;
+            if (error instanceof Error && error.message === "SUMMARY_BUSY") return sendFailure(res, 409, "SUMMARY_BUSY");
+            return sendFailure(res, 502, "ARTICLE_SUMMARY_FAILED");
+          } finally { res.off("close", cancel); }
+        }
+        if (body.value.action === "refresh") await discovery.refresh();
+        else if (!discovery.update(body.value)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      } else if (req.method !== "GET") return sendMethodNotAllowed(res, "GET, POST");
+      const profile = await services.profile_user?.listEntries(ownerContext({}, ""), { status: "active" });
+      return sendJson(res, 200, discovery.view(interestWeights(profile ?? [])));
+    }
     if (path.startsWith("/api/admin/desktop/window/")) {
       return handleDesktopWindow(req, res, path);
     }
@@ -5784,6 +5869,7 @@ export async function createSavaletServer(
         },
         {
           workspace_root: workspaceRoot(workspace, options.cwd),
+          still_enabled: () => runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID),
           workspace_visibility: workspace.visibility,
           forbidden_workspace_ids: config.workspaces
             .filter(
@@ -7663,23 +7749,7 @@ export async function createSavaletServer(
       return serverUrl;
     },
     async listen(port = config.server.port, host = config.server.host): Promise<AddressInfo> {
-      await new Promise<void>((resolve, reject) => {
-        const onError = (error: Error) => {
-          server.off("listening", onListening);
-          reject(error);
-        };
-        const onListening = () => {
-          server.off("error", onError);
-          resolve();
-        };
-        server.once("error", onError);
-        server.once("listening", onListening);
-        server.listen(port, host);
-      });
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        throw new Error("HTTP 服务未返回有效监听地址");
-      }
+      const address = await listenHttp(server, port, host);
       serverUrl = `http://${address.address.includes(":") ? `[${address.address}]` : address.address}:${address.port}`;
       emitLog("info", "server_listening", `HTTP 服务已监听 ${serverUrl}`, {
         url: serverUrl,
@@ -7692,10 +7762,12 @@ export async function createSavaletServer(
         })),
       });
       scheduleAutoProfileSync();
+      discovery?.start();
       return address;
     },
     async close(): Promise<void> {
       serverClosed = true;
+      discovery?.close();
       if (profileSyncTimer) {
         clearTimeout(profileSyncTimer);
         profileSyncTimer = null;

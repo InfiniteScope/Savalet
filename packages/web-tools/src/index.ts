@@ -35,6 +35,10 @@ export interface WebToolsService {
 
 export {
   createWebToolsService,
+  fetchArxivFeed,
+  BLOG_FEEDS,
+  fetchBlogDocument,
+  type BlogSource,
   htmlToMarkdown,
   isBlockedAddress,
   WebToolsError,

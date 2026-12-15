@@ -91,6 +91,7 @@ export interface LocalNoteAuditEntry {
 }
 
 export interface LocalNotesWriteDeps {
+  still_enabled?: () => boolean;
   /** 由服务端配置解析得到的受控工作区根目录，绝不接受客户端传入。 */
   workspace_root: string;
   /** 工作区可见范围；为 `blog-public` 时禁止写入。 */
@@ -366,117 +367,135 @@ export async function executeApprovedNoteWrite(
     return result("denied", "PATH_FORBIDDEN", relPath, 0, baseDraft, deps);
   }
 
-  // 5. 必须经 Rust 数据面 checkPath(write_note) 校验。
-  let pathCheckResult;
-  try {
-    pathCheckResult = await ipc.checkPath({
-      visible_scopes: scopes,
-      workspace_id: workspaceId,
-      rel_path: relPath,
-      op: "write_note",
-    });
-  } catch {
-    baseDraft.reason_code = "POLICY_ERROR";
-    baseDraft.path_check = "denied";
-    return result("denied", "POLICY_ERROR", relPath, 0, baseDraft, deps);
-  }
-  if (!pathCheckResult || pathCheckResult.allowed !== true) {
-    baseDraft.reason_code = pathCheckResult?.reason_code ?? "PATH_FORBIDDEN";
-    baseDraft.path_check = "denied";
+  // 只对尚未打开文件的创建操作重试。重新经过 Rust 和本地路径校验，最终仅审计一次。
+  const retryDelays = [60, 180];
+  const attempt = async (index: number): Promise<LocalNoteWriteResult> => {
+    if (deps.still_enabled && !deps.still_enabled()) {
+      return result("denied", "ACTION_FORBIDDEN", relPath, 0, baseDraft, deps);
+    }
+    // 5. 必须经 Rust 数据面 checkPath(write_note) 校验。
+    let pathCheckResult;
+    try {
+      pathCheckResult = await ipc.checkPath({
+        visible_scopes: scopes,
+        workspace_id: workspaceId,
+        rel_path: relPath,
+        op: "write_note",
+      });
+    } catch {
+      baseDraft.reason_code = "POLICY_ERROR";
+      baseDraft.path_check = "denied";
+      return result("denied", "POLICY_ERROR", relPath, 0, baseDraft, deps);
+    }
+    if (!pathCheckResult || pathCheckResult.allowed !== true) {
+      baseDraft.reason_code = pathCheckResult?.reason_code ?? "PATH_FORBIDDEN";
+      baseDraft.path_check = "denied";
+      return result(
+        "denied",
+        baseDraft.reason_code,
+        relPath,
+        0,
+        baseDraft,
+        deps,
+      );
+    }
+    baseDraft.path_check = "allowed";
+    if (deps.still_enabled && !deps.still_enabled()) {
+      return result("denied", "ACTION_FORBIDDEN", relPath, 0, baseDraft, deps);
+    }
+
+    const resolvedRelPath =
+      typeof pathCheckResult.resolved_rel_path === "string" &&
+      pathCheckResult.resolved_rel_path.length > 0
+        ? pathCheckResult.resolved_rel_path
+        : relPath;
+    const resolvedCheck = checkRelativePathSafety(resolvedRelPath);
+    if (!resolvedCheck.allowed || !resolvedCheck.normalized) {
+      baseDraft.reason_code = "PATH_FORBIDDEN";
+      return result("denied", "PATH_FORBIDDEN", relPath, 0, baseDraft, deps);
+    }
+    const finalRelPath = resolvedCheck.normalized;
+    baseDraft.rel_path = finalRelPath;
+    if (!isSafeExtension(finalRelPath, allowedExtensions)) {
+      baseDraft.reason_code = "PATH_FORBIDDEN";
+      return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
+    }
+
+    // 6. 文件系统纵深防御：工作区根必须真实存在，目标不得借助软链接逃逸。
+    const fail = (status: "denied" | "failed", reason: LocalNoteWriteReason, detail?: FilesystemErrorDetail) =>
+      result(status, reason, finalRelPath, 0, baseDraft, deps, detail);
+    let stage: NoteWriteStage = "workspace_realpath";
+    const setStage = (next: NoteWriteStage) => { stage = next; };
+    try {
+      const rootReal = realpathSync.native(resolve(deps.workspace_root));
+      const target = resolve(rootReal, finalRelPath);
+      const parent = dirname(target);
+      setStage("path_components");
+      if (!assertNoSymlinkComponents(rootReal, parent)) return fail("denied", "PATH_FORBIDDEN");
+
+      setStage("parent_lstat");
+      const parentInfo = lstatSync(parent, { throwIfNoEntry: false });
+      if (parentInfo && !parentInfo.isDirectory()) return fail("denied", "PATH_FORBIDDEN");
+      if (!parentInfo) {
+        setStage("parent_mkdir");
+        mkdirSync(parent, { recursive: true, mode: 0o700 });
+      }
+      setStage("parent_realpath");
+      const parentReal = realpathSync.native(parent);
+      const parentRelative = relative(rootReal, parentReal);
+      if (parentRelative === ".." || parentRelative.startsWith(".." + sep) || isAbsolute(parentRelative)) {
+        return fail("denied", "PATH_FORBIDDEN");
+      }
+      setStage("path_components");
+      if (!assertNoSymlinkComponents(rootReal, parent)) return fail("denied", "PATH_FORBIDDEN");
+
+      setStage("target_lstat");
+      const existing = lstatSync(target, { throwIfNoEntry: false });
+      if (existing && !existing.isFile()) return fail("denied", "PATH_FORBIDDEN");
+      if (existing && mode === "create") return fail("failed", "TARGET_EXISTS");
+
+      if (existing) {
+        if (!appendExistingText(rootReal, target, existing, content, setStage)) {
+          return fail("denied", "PATH_FORBIDDEN");
+        }
+      } else {
+        setStage("create_open");
+        const fd = openSync(target, "wx", 0o600);
+        setStage("write_or_close");
+        try {
+          writeFileSync(fd, content, "utf8");
+        } catch (error) {
+          try { closeSync(fd); } catch { /* Preserve the write error. */ }
+          throw error;
+        }
+        closeSync(fd);
+      }
+    } catch (error) {
+      const detail = describeFilesystemError(stage, error);
+      const delay = retryDelays[index];
+      if (mode === "create" && delay !== undefined &&
+          (detail.stage === "parent_mkdir" || detail.stage === "create_open") &&
+          (detail.code === "EBUSY" || (process.platform === "win32" && detail.code === "EPERM"))) {
+        await new Promise((resume) => setTimeout(resume, delay));
+        return attempt(index + 1);
+      }
+      const reason = detail.stage === "workspace_realpath" ? "WORKSPACE_UNAVAILABLE" :
+        detail.stage === "create_open" && detail.code === "EEXIST" ? "TARGET_EXISTS" : "WRITE_FAILED";
+      return fail("failed", reason, detail);
+    }
+
+    baseDraft.allowed = true;
+    baseDraft.reason_code = "ALLOWED";
     return result(
-      "denied",
-      baseDraft.reason_code,
-      relPath,
-      0,
+      "success",
+      "ALLOWED",
+      finalRelPath,
+      Buffer.byteLength(content, "utf8"),
       baseDraft,
       deps,
     );
-  }
-  baseDraft.path_check = "allowed";
-
-  const resolvedRelPath =
-    typeof pathCheckResult.resolved_rel_path === "string" &&
-    pathCheckResult.resolved_rel_path.length > 0
-      ? pathCheckResult.resolved_rel_path
-      : relPath;
-  const resolvedCheck = checkRelativePathSafety(resolvedRelPath);
-  if (!resolvedCheck.allowed || !resolvedCheck.normalized) {
-    baseDraft.reason_code = "PATH_FORBIDDEN";
-    return result("denied", "PATH_FORBIDDEN", relPath, 0, baseDraft, deps);
-  }
-  const finalRelPath = resolvedCheck.normalized;
-  baseDraft.rel_path = finalRelPath;
-  if (!isSafeExtension(finalRelPath, allowedExtensions)) {
-    baseDraft.reason_code = "PATH_FORBIDDEN";
-    return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
-  }
-
-  // 6. 文件系统纵深防御：工作区根必须真实存在，目标不得借助软链接逃逸。
-  const fail = (status: "denied" | "failed", reason: LocalNoteWriteReason, detail?: FilesystemErrorDetail) =>
-    result(status, reason, finalRelPath, 0, baseDraft, deps, detail);
-  let stage: NoteWriteStage = "workspace_realpath";
-  const setStage = (next: NoteWriteStage) => { stage = next; };
-  try {
-    const rootReal = realpathSync.native(resolve(deps.workspace_root));
-    const target = resolve(rootReal, finalRelPath);
-    const parent = dirname(target);
-    setStage("path_components");
-    if (!assertNoSymlinkComponents(rootReal, parent)) return fail("denied", "PATH_FORBIDDEN");
-
-    setStage("parent_lstat");
-    const parentInfo = lstatSync(parent, { throwIfNoEntry: false });
-    if (parentInfo && !parentInfo.isDirectory()) return fail("denied", "PATH_FORBIDDEN");
-    if (!parentInfo) {
-      setStage("parent_mkdir");
-      mkdirSync(parent, { recursive: true, mode: 0o700 });
-    }
-    setStage("parent_realpath");
-    const parentReal = realpathSync.native(parent);
-    const parentRelative = relative(rootReal, parentReal);
-    if (parentRelative === ".." || parentRelative.startsWith(".." + sep) || isAbsolute(parentRelative)) {
-      return fail("denied", "PATH_FORBIDDEN");
-    }
-    setStage("path_components");
-    if (!assertNoSymlinkComponents(rootReal, parent)) return fail("denied", "PATH_FORBIDDEN");
-
-    setStage("target_lstat");
-    const existing = lstatSync(target, { throwIfNoEntry: false });
-    if (existing && !existing.isFile()) return fail("denied", "PATH_FORBIDDEN");
-    if (existing && mode === "create") return fail("failed", "TARGET_EXISTS");
-
-    if (existing) {
-      if (!appendExistingText(rootReal, target, existing, content, setStage)) {
-        return fail("denied", "PATH_FORBIDDEN");
-      }
-    } else {
-      setStage("create_open");
-      const fd = openSync(target, "wx", 0o600);
-      setStage("write_or_close");
-      try {
-        writeFileSync(fd, content, "utf8");
-      } catch (error) {
-        try { closeSync(fd); } catch { /* Preserve the write error. */ }
-        throw error;
-      }
-      closeSync(fd);
-    }
-  } catch (error) {
-    const detail = describeFilesystemError(stage, error);
-    const reason = detail.stage === "workspace_realpath" ? "WORKSPACE_UNAVAILABLE" :
-      detail.stage === "create_open" && detail.code === "EEXIST" ? "TARGET_EXISTS" : "WRITE_FAILED";
-    return fail("failed", reason, detail);
-  }
-
-  baseDraft.allowed = true;
-  baseDraft.reason_code = "ALLOWED";
-  return result(
-    "success",
-    "ALLOWED",
-    finalRelPath,
-    Buffer.byteLength(content, "utf8"),
-    baseDraft,
-    deps,
-  );
+  };
+  return attempt(0);
 }
 
 function textArgument(

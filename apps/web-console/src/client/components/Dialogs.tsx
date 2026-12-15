@@ -10,6 +10,7 @@ import type {
   WorkspaceInspectPayload,
 } from "../lib/types.ts";
 import { KeyIcon } from "./icons.tsx";
+import { languageOf, SyntaxCode } from "./SyntaxCode.tsx";
 
 export interface LoginDialogProps {
   open: boolean;
@@ -161,7 +162,7 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
             ? "仅在桌面端白名单验证器中运行，已剥离所有密钥环境变量、禁止裸 Shell、超时自动终止。每次执行均需人工明确确认。"
             : isPatch
               ? "确认后，服务端会重新校验目标并自动创建 .savalet-bak 备份，再写入修订。"
-              : "模型请求写入受控文件。确认前不会落盘；确认后服务端仍会重新执行路径、工作区与插件开关校验。"}
+              : "确认前不会写入文件。确认后服务端会重新检查路径、工作区与插件开关。"}
         </p>
         <dl className="modal-dl">
           <dt>工具</dt>
@@ -200,7 +201,7 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
         </dl>
         {isVerifier ? (
           <pre className="approval-preview" aria-label="验证脚本预览">
-            {scriptPreview || commandPreview || "（无脚本预览）"}
+            <SyntaxCode lang={relPath === "-" ? runner : languageOf(relPath)} code={scriptPreview || commandPreview || "（无脚本预览）"} />
           </pre>
         ) : isPatch ? (
           <pre className="approval-preview approval-diff" aria-label="笔记修订差异">
@@ -211,7 +212,7 @@ export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: 
             }) : "差异预览不可用"}
           </pre>
         ) : (
-          <pre className="approval-preview">{content.length > 0 ? content : "（空内容）"}</pre>
+          <pre className="approval-preview"><SyntaxCode lang={languageOf(relPath)} code={content || "（空内容）"} /></pre>
         )}
         <p className="modal-status" role="status">
           {status ||

@@ -415,6 +415,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
 
     const server = createMcpServer({
       ipc: options.ipc,
+      preferences_only: options.preferences_only === true,
       allowed_scopes: scopes,
       role: auth.role,
       ...(auth.user_id ? { user_id: auth.user_id } : {}),

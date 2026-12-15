@@ -67,7 +67,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
 
     // 先绑定端口拿到实际地址（支持 port=0 的测试场景），再初始化数据库与索引。
-    let listener = tokio::net::TcpListener::bind(runtime.bind_addr).await?;
+    let listener = match tokio::net::TcpListener::bind(runtime.bind_addr).await {
+        #[cfg(windows)]
+        Err(err)
+            if err.raw_os_error() == Some(10013)
+                && runtime.bind_addr.port() == 8788
+                && std::env::var("SAVALET_LOCAL_IPC_PORT_FALLBACK").as_deref() == Ok("1") =>
+        {
+            let mut addr = runtime.bind_addr;
+            addr.set_port(0);
+            eprintln!("savaletd: Windows 拒绝绑定 {}，改用系统分配的回环端口", runtime.bind_addr);
+            tokio::net::TcpListener::bind(addr).await?
+        }
+        result => result?,
+    };
     let bound = listener.local_addr()?;
 
     let daemon = Arc::new(Daemon::new_with_parser(

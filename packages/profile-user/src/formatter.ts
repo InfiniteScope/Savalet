@@ -1,7 +1,10 @@
 import type { UserProfileCategory, UserProfileEntry, UserProfileExport } from "@savalet/contracts";
 import type { PromptProfileSnapshot, PromptProfileSnapshotOptions } from "./index.ts";
-import { getDomainLabel, isDomainScope } from "./domains.ts";
+import { getDomainLabel, getDomainShortLabel, isDomainScope } from "./domains.ts";
 import { computeEntrySalience, extractAliasPair } from "./lifecycle.ts";
+import { isProfileObservation, isTopicSpecificGlobal } from "@savalet/contracts/profile-observation";
+import { preferenceText } from "./task-profile.ts";
+import { isCurrentInterest } from "./interests.ts";
 
 export const CATEGORY_TITLES: Record<UserProfileCategory, string> = {
   terminology: "个人术语与简称",
@@ -22,6 +25,57 @@ const CATEGORY_ORDER: readonly UserProfileCategory[] = [
   "workflow",
   "interest",
 ];
+
+/** 仅在主人主动查看画像时渲染依据。来源与观察次数不进入自动注入的提示词或 MCP 简报。 */
+export function formatOwnerPortrait(entries: readonly UserProfileEntry[], kind: "memory" | "interest" | "basis"): string {
+  const groups = new Map<string, UserProfileEntry[]>();
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const group = entry.key.startsWith("decision_") ? "项目决定" : entry.key.startsWith("episode_") ? "排障经验"
+      : isProfileObservation(entry) ? "资料与对话记录" : entry.category === "interest"
+      ? entry.key.startsWith("interest_recent_") ? "近期关注" : "兴趣与研究方向"
+      : CATEGORY_TITLES[entry.category];
+    const identity = [entry.scope, group, entry.value.trim().toLowerCase().replace(/\s+/g, " ")].join("\n");
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    const list = groups.get(group) ?? [];
+    list.push(entry);
+    groups.set(group, list);
+  }
+  // 各维度轮流取一条，避免高频术语或单个项目挤占整份画像。
+  const sections: string[] = [];
+  const short = (value: string, max: number) => {
+    const clean = value.replace(/\s+/g, " ").trim();
+    return clean.length > max ? clean.slice(0, max - 1) + "…" : clean;
+  };
+  for (let i = 0; sections.length < Math.min(6, seen.size); i++) {
+    for (const [group, list] of groups) {
+      const item = list[i];
+      if (!item || sections.length >= 6) continue;
+      const scope = item.scope === "global" ? "" : `（${getDomainShortLabel(item.scope)}）`;
+      const title = item.label && item.label !== group && !isProfileObservation(item) ? `${group} · ${short(item.label, 40)}` : group;
+      let line = `- **${title}**${scope} · ${short(preferenceText(item), 160)}`;
+      if (kind === "basis") {
+        const notes = [item.origin === "explicit" ? "主动保存" : "草稿经确认"];
+        const sessions = new Set(item.session_ids ?? []).size;
+        if (sessions > 1) notes.push(`有 ${sessions} 个来源会话记录`);
+        const date = item.last_seen_at ?? item.updated_at;
+        if (/^\d{4}-\d{2}-\d{2}/.test(date)) notes.push(`最近记录于 ${date.slice(0, 10)}`);
+        const excerpt = short(item.evidence.excerpt, 96);
+        if (excerpt && excerpt !== item.value) notes.push(`来源片段「${excerpt}」`);
+        line += `\n  - ${notes.join("，")}`;
+      }
+      sections.push(line);
+    }
+  }
+  const heading = kind === "basis" ? "偏好的来源"
+    : groups.has("资料与对话记录") ? (groups.size === 1 ? "资料与对话线索" : "偏好与线索")
+    : kind === "interest" ? "已确认的兴趣" : "已确认的偏好";
+  const rest = seen.size - sections.length;
+  return [`**${heading}**`, ...sections,
+    ...(rest ? [`另有 ${rest} 条，可在用户画像中查看。`] : []),
+    ...(kind === "basis" ? ["可在用户画像中修改、钉选或删除这些记录。"] : [])].join("\n");
+}
 
 /** 常见规范键名的中文自然语言标题映射。 */
 const KEY_LABELS: Readonly<Record<string, string>> = {
@@ -106,176 +160,39 @@ export function cleanScopeList(scopes: readonly string[]): string[] {
   return result.length > 0 ? result : ["global"];
 }
 
-function trimSentenceEnd(text: string): string {
-  return text.trim().replace(/[。；;]+$/u, "");
-}
-
-function summarizeLeadClause(entry: UserProfileEntry, maxChars = 76): string {
-  const clean = entry.value.replace(/\s+/g, " ").trim();
-  const firstSentence = clean.split(/[。！？]/u).find((s) => s.trim().length > 0)?.trim() ?? clean;
-  if (firstSentence.length <= maxChars) return trimSentenceEnd(firstSentence);
-  return `${trimSentenceEnd(firstSentence.slice(0, maxChars))}…`;
-}
-
-function buildExecutiveSummary(
-  entries: readonly UserProfileEntry[],
-  focusDomain: string | null,
-): string {
-  const byCategory = new Map<UserProfileCategory, UserProfileEntry[]>();
-  for (const entry of entries) {
-    const list = byCategory.get(entry.category) ?? [];
-    list.push(entry);
-    byCategory.set(entry.category, list);
-  }
-  const clauses: string[] = [];
-  const pick = (cat: UserProfileCategory, preferredKeys: readonly string[], maxLen: number) => {
-    const list = byCategory.get(cat) ?? [];
-    if (list.length === 0) return;
-    // 导出特定细分场景时，速览优先概括该场景专属条目，再由全局通用条补全；手动显式条目优先。
-    const domainScoped = focusDomain ? list.filter((e) => e.scope === focusDomain) : [];
-    const pool = domainScoped.length > 0 ? domainScoped : list;
-    const chosen =
-      pool.find((e) => e.pinned || e.origin === "explicit") ??
-      pool.find((e) => preferredKeys.includes(e.key)) ??
-      pool[0]!;
-    clauses.push(summarizeLeadClause(chosen, maxLen));
-  };
-
-  pick("domain_context", ["default_domain_context"], 72);
-  pick("interest", ["primary_domains", "recent_focus", "dialogue_focus", "knowledge_domains"], 88);
-  pick("coding_style", ["tech_stack", "modeling_tooling", "coding_conventions"], 76);
-  pick("communication", ["response_structure", "domain_communication_style", "explanation_style", "communication_style"], 76);
-  pick("constraint", ["hard_constraints", "engineering_constraints", "visual_design_taste"], 76);
-
-  if (clauses.length === 0) {
-    pick("workflow", ["knowledge_workflow", "collaboration_pattern"], 88);
-  }
-  return clauses.length > 0 ? `${clauses.join("；")}。` : "";
-}
-
-/**
- * 生成自然流畅、像本人向新协作伙伴口述一样易懂的 Agent 画像简报：
- * - 单一细分场景导出时，开头自然引入「先介绍下我的 AI 助手整理出来的我在「XX」方面的偏好：」；
- * - 跨场景汇总时，清晰标注每个条目的生效领域，避免不同场景偏好混为一谈；
- * - 同分类下手动设定与钉选条目排在系统归纳之前；
- * - 保留 `## User Preferences (Scope: ...)` 与标准分类三级标题，确保全部既有下游与测试契约兼容。
- */
+/** Markdown 面向协作者，原始记录和来源保留在主人导出的 entries 中。 */
 export function buildAgentProfileMarkdown(exported: UserProfileExport): string {
-  const cleanScopes = cleanScopeList(exported.scope_filter);
-  const scopeText = cleanScopes.join(" + ");
-
-  const requestedDomains = cleanScopes.filter((s) => isDomainScope(s));
-  const entryDomains = [...new Set(exported.entries.map((e) => e.scope).filter((s) => isDomainScope(s)))];
-  const primaryFocusDomain =
-    requestedDomains.length === 1
-      ? requestedDomains[0]!
-      : requestedDomains.length === 0 && entryDomains.length === 1
-        ? entryDomains[0]!
-        : null;
-
-  if (exported.entries.length === 0) {
-    return [
-      `## User Preferences (Scope: ${scopeText})`,
-      "",
-      "_当前范围内暂无已生效的用户画像条目。你可以手动添加偏好或在待审建议中采纳。_",
-    ].join("\n");
+  const scopes = cleanScopeList(exported.scope_filter);
+  const domains = scopes.filter(isDomainScope);
+  const focus = domains.length === 1 ? domains[0] : undefined;
+  const now = Date.parse(exported.exported_at) || Date.now();
+  const items = exported.entries.filter(entry =>
+    entry.visibility === "owner-private" && entry.user_id === exported.user_id &&
+    (entry.status === "active" || (exported.include_drafts && entry.status === "draft")) &&
+    !isProfileObservation(entry) && isCurrentInterest(entry, now) &&
+    (!focus || !isDomainScope(entry.scope) || entry.scope === focus) &&
+    (!focus || !isTopicSpecificGlobal(entry)));
+  const title = focus ? "协作偏好 · " + getDomainShortLabel(focus) : "协作偏好";
+  const lines = ["## " + title];
+  const seen = new Set<string>();
+  const ordered = items.sort((a, b) =>
+    Number(b.status === "active") - Number(a.status === "active") ||
+    Number(!!b.pinned) - Number(!!a.pinned) ||
+    Number(b.scope === focus) - Number(a.scope === focus) ||
+    CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category));
+  for (const item of ordered) {
+    const value = preferenceText(item);
+    const key = value.toLowerCase().replace(/[。.!！]+$/, "");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const prefix = item.scope !== "global" && item.scope !== focus
+      ? "【" + getDomainShortLabel(item.scope) + "】" : "";
+    const pending = item.status === "draft" ? "待确认，暂不采用 · " : "";
+    lines.push("- " + pending + prefix + value);
   }
-
-  const naturalIntro = primaryFocusDomain
-    ? `先介绍下我的 AI 助手整理出来的我在「${getDomainLabel(primaryFocusDomain)}」方面的偏好，希望你在接下来的协作中直接贴合这些习惯：`
-    : cleanScopes.length === 1 && cleanScopes[0] === "global"
-      ? "先介绍下我的 AI 助手整理出来的我的全局通用偏好，希望你在接下来的对话与协作中直接沿用："
-      : "先介绍下我的 AI 助手整理出来的我在不同场景下的个人偏好与工作习惯，请结合当前任务场景直接参考：";
-
-  const lines: string[] = [
-    naturalIntro,
-    "",
-    `## User Preferences (Scope: ${scopeText})`,
-    "",
-  ];
-
-  const summary = buildExecutiveSummary(exported.entries, primaryFocusDomain);
-  if (summary.length > 0) {
-    lines.push("### 个人画像速览", summary, "");
-  }
-
-  const byCategory = new Map<UserProfileCategory, UserProfileEntry[]>();
-  for (const entry of exported.entries) {
-    const list = byCategory.get(entry.category) ?? [];
-    list.push(entry);
-    byCategory.set(entry.category, list);
-  }
-
-  const hasMultipleDomains =
-    new Set(exported.entries.map((e) => e.scope)).size > 1;
-
-  for (const category of CATEGORY_ORDER) {
-    const list = byCategory.get(category);
-    if (!list || list.length === 0) continue;
-    // 同分类下：钉选 -> 手动显式 -> 目标细分领域 -> 显著性降序
-    const ordered = [...list].sort((a, b) => {
-      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
-      if (pinDiff !== 0) return pinDiff;
-      const originDiff = (b.origin === "explicit" ? 1 : 0) - (a.origin === "explicit" ? 1 : 0);
-      if (originDiff !== 0) return originDiff;
-      const aSpec = a.scope === primaryFocusDomain ? 0 : a.scope === "global" ? 2 : 1;
-      const bSpec = b.scope === primaryFocusDomain ? 0 : b.scope === "global" ? 2 : 1;
-      if (aSpec !== bSpec) return aSpec - bSpec;
-      return computeEntrySalience(b) - computeEntrySalience(a);
-    });
-    lines.push(`### ${CATEGORY_TITLES[category]}`);
-    for (const entry of ordered) {
-      const draftTag = entry.status === "draft" ? "（待确认）" : "";
-      const scopeTag = hasMultipleDomains
-        ? `【${getDomainLabel(entry.scope)}】`
-        : entry.scope !== "global" && !isDomainScope(entry.scope)
-          ? ` [${entry.scope}]`
-          : "";
-      const cleanVal = entry.value.replace(/\s+/g, " ").trim();
-      if (category === "terminology") {
-        const pair = extractAliasPair(entry);
-        if (pair) {
-          lines.push(`- ${scopeTag}**${pair.from}** = ${pair.to}${draftTag}`);
-          continue;
-        }
-      }
-      const label = humanizeProfileKey(entry.category, entry.key, entry.label);
-      lines.push(`- ${scopeTag}**${label}**${draftTag}：${cleanVal}`);
-    }
-    lines.push("");
-  }
-
-  const guidePoints: string[] = [];
-  if (primaryFocusDomain) {
-    guidePoints.push(
-      `当前会话聚焦「${getDomainLabel(primaryFocusDomain)}」，优先遵守该场景专属偏好，并叠加全局通用习惯。`,
-    );
-  }
-  if (byCategory.has("terminology")) {
-    guidePoints.push("遇到上述个人术语与简称时请直接按映射理解并自然沿用，无需反复确认含义。");
-  }
-  if (byCategory.has("domain_context")) {
-    guidePoints.push("遇到多义专业名词时优先按「默认专业语境」理解，直接进入专业讨论。");
-  }
-  if (byCategory.has("communication")) {
-    guidePoints.push("直接按上述表达结构、通俗度与中文习惯作答，无需反复寒暄或反问基础背景。");
-  }
-  if (byCategory.has("coding_style")) {
-    guidePoints.push("涉及代码实现与工具选型时，优先对齐上述语言与工具生态。");
-  }
-  if (byCategory.has("constraint")) {
-    guidePoints.push("「边界与约束」为明确红线，提出方案或动手执行时请主动规避其中的禁忌项。");
-  }
-
-  if (guidePoints.length > 0) {
-    lines.push("### 协作指引");
-    for (const point of guidePoints) {
-      lines.push(`- ${point}`);
-    }
-    lines.push("");
-  }
-
-  return lines.join("\n").trimEnd();
+  if (!seen.size) return "";
+  lines.splice(1, 0, "", "这次有具体要求时，以这次为准。", "");
+  return lines.join("\n");
 }
 
 const DEFAULT_PROMPT_BUDGET_CHARS = 1600;
@@ -287,7 +204,7 @@ function formatCompactLine(entry: UserProfileEntry, maxLineChars = 220): string 
       return `   - ${pair.from} = ${pair.to}`.slice(0, maxLineChars);
     }
   }
-  const cleanVal = entry.value.replace(/\s+/g, " ").trim();
+  const cleanVal = preferenceText(entry);
   const label = typeof entry.label === "string" && entry.label.trim().length > 0
     ? entry.label.trim()
     : "";
@@ -315,8 +232,9 @@ export function formatPromptProfileSnapshot(
       ? opts.active_domain
       : null;
 
+  const now = opts.now ?? Date.now();
   const activeEntries = entries.filter(
-    (entry) => entry && entry.status === "active" && entry.visibility === "owner-private",
+    (entry) => entry && entry.status === "active" && entry.visibility === "owner-private" && isCurrentInterest(entry, now) && !isProfileObservation(entry),
   );
 
   const ranked = [...activeEntries].sort((a, b) => {
@@ -324,7 +242,7 @@ export function formatPromptProfileSnapshot(
     if (pinDiff !== 0) return pinDiff;
     const originDiff = (b.origin === "explicit" ? 1 : 0) - (a.origin === "explicit" ? 1 : 0);
     if (originDiff !== 0) return originDiff;
-    return computeEntrySalience(b) - computeEntrySalience(a);
+    return computeEntrySalience(b, now) - computeEntrySalience(a, now);
   });
 
   // 收集全部活跃术语简称（全局可用，用于查询扩展与提示词首要段落）
@@ -377,14 +295,14 @@ export function formatPromptProfileSnapshot(
       match: (e) => e.category === "domain_context",
     },
     {
-      title: "回答风格与工程习惯（直接按此执行，不要提及「根据你的画像」）：",
+      title: "表达与工作习惯（本次明确要求优先，无需复述偏好）：",
       match: (e) =>
         e.category === "communication" ||
         e.category === "coding_style" ||
         e.category === "workflow",
     },
     {
-      title: "硬性边界与约束（严禁违背）：",
+      title: "协作限制（不改变权限）：",
       match: (e) => e.category === "constraint",
     },
     {

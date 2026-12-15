@@ -1,75 +1,59 @@
-# Savalet 本机运行与服务器部署指南
+# 本机运行与部署
 
-本文说明如何在**个人电脑本地**安全跑通 Savalet（含 Web 控制台、DeepSeek 对话与智谱 GLM 向量检索），以及后续如何将它部署到 **VPS（云服务器）** 上长期运行。
+## 准备配置
 
----
+在仓库根目录执行[本地试用命令](../README.md)。Node.js 24 可直接加载项目的 TypeScript 入口。需要桌面窗口时选用[桌面命令](../apps/desktop/README.md)，无需再开一份 `pnpm start`。
 
-## 1. 密钥与私有配置隔离原则
+1. 需要自定义目录时，将 [savalet.example.yaml](../config/savalet.example.yaml) 复制为 `config/savalet.local.yaml`。已有本机配置请保留。只登记指定目录，区分 `blog-public` 和私人作用域。也可通过 `SAVALET_CONFIG` 指定配置路径。
+2. 参照 [.env.example](../.env.example) 将所用服务的密钥放在 `.env.local`。模型和向量服务分别使用 `SAVALET_LLM_API_KEY`、`SAVALET_EMBED_API_KEY` 等变量，名称与所选配置一致。不要把密钥写进前端或提交私人配置。
+3. [启动器](../scripts/start-local.mjs)读取环境和[应用配置](../apps/server/src/config.ts)。`local` 模式未配置主人令牌时会生成临时令牌。本机直连可通过 `/api/auth/local-bootstrap` 建立主人会话。转发请求不享受本机自动登录，身份和写入权限由服务端核验，见[接口 §13](init/interface-contracts.md)。
 
-为了防止 API Key 或私人目录路径被误提交到 GitHub 或泄露给前端页面：
+## 启动与排障
 
-1. **环境变量放 `.env.local`**：存放 `SAVALET_OWNER_TOKEN`、`SAVALET_LLM_API_KEY`、`SAVALET_EMBED_API_KEY`；
-2. **本机工作区路径放 `config/savalet.local.yaml`**：存放你的本地工作区目录（如博客源码、个人笔记、代码仓库）以及非敏感模型名称；
-3. `.gitignore` 已忽略 `.env`、`.env.*`（`.env.example` 除外）、`config/savalet.local.yaml` 和 `.savalet/`；
-4. Rust 数据面 `savaletd` **不读取也不持有外部 API Key**，外部 GLM Embedding 请求通过控制面提供的本机回环代理桥（`127.0.0.1:8789`）转发，避免数据面直接访问公网。
+| 服务 | 默认回环地址 | 覆盖项 |
+|---|---|---|
+| Web 工作台与 API | `http://127.0.0.1:8787` | `SAVALET_SERVER_PORT` |
+| Rust 数据面 | `http://127.0.0.1:8788/ipc/v1` | `SAVALET_IPC_ENDPOINT` |
+| 按需启用的向量与解析桥 | `127.0.0.1:8789` | `SAVALET_EMBED_BRIDGE_ENDPOINT`、`SAVALET_PARSE_BRIDGE_ENDPOINT` |
 
----
+- 以启动日志中的实际地址为准，工作台可通过 `GET /health` 检查。Windows 本机模式遇到默认回环端口被系统拒绝绑定时可改用系统分配的端口。端口占用、显式非默认端口及其他错误要看实际报错。
+- 前端构建后重启对应服务以加载新的静态资源。
+- 仅查询已索引内容可按[CLI 与 MCP 指南](../skills/savalet-context/SKILL.md)使用离线只读适配器。变更索引或执行路径校验需要可用的 IPC 服务。
 
-## 2. 本机快速启动（Windows / macOS / Linux）
+## OpenCode 和 DSH 按任务读取偏好
 
-### 第一步：构建 Rust 数据面
+本机主人可给已有客户端增加一个独立的 MCP 服务（默认只读） `prefs`。任选下列客户端名，默认仅预览。启用后，客户端模型可以看到本轮选中的偏好，使用远程模型时这些内容会发送给模型服务。仅在信任的客户端和模型上启用。
 
-```bash
-cargo build -p savaletd
+```powershell
+pnpm connect:preferences opencode dsh-headless dsh-desktop
+pnpm connect:preferences --apply opencode dsh-headless dsh-desktop
+pnpm connect:preferences --remove opencode dsh-headless dsh-desktop
 ```
 
-### 第二步：准备本机配置与环境变量
+[接入命令](../scripts/connect-preferences.ts)针对默认目录中的已有配置，分别为 `~/.config/opencode/opencode.json` 与 `~/.dsh/profiles/{headless,desktop}/cordis.patch.yml`。修改前在原目录备份，不替换已有的 `savalet` 服务。若已有不同的 `prefs` 项会停止合并。重新启动客户端让新配置生效。移除时只清理本命令管理的条目。仓库或 Node 路径要变更时先移除再重新安装。
 
-1. 复制 `.env.example` 为 `.env.local`，填入你的真实密钥：
-   - `SAVALET_OWNER_TOKEN`：本机主人操作密码（自己随机设定一段长字符串即可）；
-   - `SAVALET_LLM_API_KEY`：DeepSeek API Key；
-   - `SAVALET_EMBED_API_KEY`：智谱 GLM API Key。
-2. 复制 `config/savalet.example.yaml` 为 `config/savalet.local.yaml`，按需填写：
-   - `llm.base_url`: `https://api.deepseek.com`
-   - `llm.fast_model` / `llm.main_model`: 注意 DeepSeek API 实际对外暴露的模型名是 `deepseek-flash`（对应 DeepSeek-V4.1-Flash）与 `deepseek-v4-pro`；
-   - `embedding`: `provider: remote_openai_compat`、`model: embedding-3`、`base_url: https://open.bigmodel.cn/api/paas/v4/embeddings`、`dimensions: 1024`、`bridge_endpoint: http://127.0.0.1:8789/embeddings`；
-   - `workspaces`: 只登记需要被检索或记笔记的受控目录（公开博客用 `visibility: blog-public`，私人目录用 `visibility: owner-private` 或 `ws:<名称>`）。
+服务通过本机 Node 启动 `apps/mcp-server/src/main.ts --preferences-only`，无需打开 Savalet 窗口。模型通过工具描述和 MCP 指引判断是否先取偏好，每轮最多建议一次。用“什么是线性规划？”测试，可在工具轨迹查找 `prefs_savalet_get_user_profile` 或 `mcp__prefs__savalet_get_user_profile`。具体调用取决于模型和客户端权限，问候、简单计算等适合直接作答。此模式只接受任务摘要，不接受工作区、草稿、知识检索或写入请求。其他已安装工具仍按各自配置工作。
 
-### 第三步：一键启动全部本机服务
+### 允许客户端提交待审建议
 
-```bash
-pnpm start
+在上述命令中加 `--feedback`。下列两条分别用于预览和启用。要切回只读，重新执行不带 `--feedback` 的 `--apply`，然后重启客户端。切换模式不会清空已提交的建议。
+
+```powershell
+pnpm connect:preferences --feedback opencode dsh-headless dsh-desktop
+pnpm connect:preferences --apply --feedback opencode dsh-headless dsh-desktop
 ```
 
-启动器会依次拉起：
-1. 本机回环 Embedding 桥（`http://127.0.0.1:8789/embeddings`）
-2. Rust 数据面守护进程 `savaletd`（`http://127.0.0.1:8788/ipc/v1`）
-3. Web 控制台与 HTTP/SSE 服务（`http://127.0.0.1:8787`）
+例如在 OpenCode 说“以后做代码审查时，先指出用户会碰到的问题，因为我在手机上看。”打开 Savalet 的「用户画像 → 待审建议」，核对来源、原话和拟采用的做法。采纳后，在 DSH 新对话做代码审查时即可读取该做法。这里的原因保留在本地依据中，不进入任务简报。来源标签表示提交渠道，无法证明模型逐字转述了用户的话。可编辑后采纳或永久忽略。更改已有做法需再次审核，手动保护或置顶的记录请在 Savalet 中直接编辑。
 
-浏览器打开 `http://127.0.0.1:8787` 即可使用：
-- **公开访客体验**：仅能问答 `blog-public` 范围内的文档，严格只读；
-- **本地主人工作台**：输入 `.env.local` 中的 `SAVALET_OWNER_TOKEN` 并点击保存，可校验工作区列表、手动触发索引扫描、查看与审核局部用户画像草稿，以及在模型请求写入受控笔记时弹出人工确认。
+近期关注从最后一次有效观察起保留 30 天的自动推荐权重，过期后记录仍可查看，置顶可继续使用。发现页在已有订阅中优先排列符合置顶、近期、长期关注的资料。仅改变本地顺序，不自动订阅，也不因画像启动联网或定时任务。
 
----
+## 公开博客部署示例
 
-## 3. WebUI 与服务端的通信机制
+以下示例面向只提供公开问答的实例。部署参数仍有[待决定项 O006](init/decisions.md)。
 
-- Web 控制台静态页面（`/`、`/app.js`、`/console.css`）与 API（`/health`、`/api/chat`、`/api/chat/stream`、`/api/admin/*`）由同一个 `@savalet/app-server` 同源托管，不依赖前端打包工具，也无需放开跨域通配符；
-- 对话流式接口 `POST /api/chat/stream` 使用 **SSE（Server-Sent Events）** 协议，服务端显式设置 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform` 防止反向代理缓存分片；
-- 前端顶部视图切换按钮只影响展示，真实权限完全由服务端按“本机直连回环 + `Authorization: Bearer <SAVALET_OWNER_TOKEN>`”判定。一旦校验未通过或请求经过反代代理转发（携带 `X-Forwarded-For` / `X-Real-IP` / `Forwarded` 头），所有管理接口返回 `403 AUTH_REQUIRED`，对话接口降级为 `guest`。
-
----
-
-## 4. 部署到服务器（VPS）与生产安全清单
-
-当你准备在个人博客服务器部署 InfBlog 公开问答时：
-
-1. **进程隔离与密钥文件**：
-   - 将仓库部署在独立系统用户（如 `savalet`）目录下，密钥放在 `/etc/savalet/savalet.env`（权限 `chmod 600`），不要放进代码库或容器镜像；
-   - 公网服务器上建议在配置中明确关闭本地管理端或移除私人工作区：仅挂载公开博客目录（`visibility: blog-public`、`allow_owner_write: false`），并设置 `SAVALET_LOCAL_ADMIN=false`。
-2. **反向代理配置（Nginx 示例）**：
-   - `app-server` 保持只监听 `127.0.0.1:8787`，对外由 Nginx/Caddy 终止 HTTPS；
-   - 必须关闭 SSE 代理缓冲并拒绝外部访问 `/api/admin/`：
+- 使用独立系统用户和受限环境文件，设置 `SAVALET_DEPLOYMENT_MODE=server`。只挂载公开目录，设置 `visibility: blog-public`、`allow_owner_write: false` 和 `SAVALET_LOCAL_ADMIN=false`。该配置关闭管理功能，SSH 转发不会恢复已关闭的功能。
+- 应用监听回环，由反向代理终止 HTTPS。禁止代理访问管理接口，数据面和解析桥不对外暴露。对 `POST /api/chat/stream` 关闭缓冲和缓存，保留 SSE 流式输出。
+- 以下 Nginx 片段只展示路径转发。按实际环境配置 TLS、限流、公开路由和进程守护。若仅提供问答，另行限制不需公开的鉴权和 MCP 等路由。
 
 ```nginx
 location /api/admin/ {
@@ -97,6 +81,3 @@ location / {
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
-
-3. **如需在远程维护服务器上执行主人管理操作**：
-   - 不要放开公网 `/api/admin/`，改用 SSH 端口转发在本机直连：`ssh -L 8787:127.0.0.1:8787 user@your-vps`。

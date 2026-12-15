@@ -7,6 +7,7 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
+import { ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
 import { ApiError, resetRagSettings, saveRagSettings } from "../lib/api.ts";
 import type {
   DocumentParserProvider,
@@ -184,7 +185,7 @@ export function RagSettingsPanel({
           </div>
         </div>
         <button type="button" className="v2-mc-primary-sm" onClick={onOpenRecallTest}>
-          去召回测试 →
+          召回测试 <ChevronRightIcon />
         </button>
       </div>
 
@@ -364,7 +365,7 @@ export function RagSettingsPanel({
             <div className="v2-btn-row">
               {!rerankReady ? (
                 <button type="button" className="v2-btn-quiet" onClick={onOpenRerankConfig}>
-                  去配置重排模型 →
+                  配置重排模型 <ChevronRightIcon />
                 </button>
               ) : (
                 <button
@@ -387,7 +388,7 @@ export function RagSettingsPanel({
             <div className="v2-rag-row-info">
               <span className="v2-setting-label">分层文档大纲默认启用模型摘要（L0/L1）</span>
               <span className="v2-setting-desc">
-                默认关闭（0-LLM 毫秒确定性解析章节树与行号）；开启后首次打开长论文/文档大纲时调用快模型补全每章一句话摘要，并按内容哈希持久化缓存。
+                默认在本地解析章节和行号。开启后，首次打开长文大纲会调用快模型生成章节摘要，并在本地缓存。
               </span>
             </div>
             <button
@@ -489,7 +490,8 @@ export function RagSettingsPanel({
           aria-expanded={showAdvancedChunk}
           onClick={() => setShowAdvancedChunk((v) => !v)}
         >
-          <span>{showAdvancedChunk ? "▾ 收起高级分块选项" : "▸ 展开高级分块选项（自定义分隔符 / 单块行数上限）"}</span>
+          {showAdvancedChunk ? <ChevronDownIcon /> : <ChevronRightIcon />}
+          <span>高级分块选项</span>
         </button>
 
         {showAdvancedChunk ? (

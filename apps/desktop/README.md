@@ -6,8 +6,8 @@ Tauri 2 lightweight desktop shell for Savalet (`D027`, `D030`).
 
 1. **Authenticated Loopback Desktop Bridge (`src-tauri/src/bridge.rs`)**: binds exclusively to `127.0.0.1:0` with a per-launch random 32-byte Bearer token (never persisted to disk). Provides:
    - Native OS folder picker (`rfd`);
-   - Multi-tab local terminal sessions (`portable-pty` via `src-tauri/src/pty.rs`) with bounded 256 KiB ring buffers and clean process teardown on exit.
-2. **Managed Local Sidecar Supervisor (`src-tauri/src/sidecar.rs`)**: spawns `node scripts/start-local.mjs` (`savaletd` + `apps/server`), injects `SAVALET_DESKTOP_HOST=1` + bridge URL/token only into child process memory, waits for `/health`, navigates the WebView2 window to `http://127.0.0.1:8787/`, and tears down the child process tree cleanly on window close.
+   - Multi-tab local terminal sessions (`portable-pty` via `src-tauri/src/pty.rs`) with bounded 256 KiB ring buffers. The WebUI loads xterm.js on demand for direct keyboard input, ANSI rendering and resize. Hiding the panel preserves sessions. Closing a live tab requires confirmation.
+2. **Managed Local Sidecar Supervisor (`src-tauri/src/sidecar.rs`)**. Starts `node scripts/start-local.mjs` and passes desktop bridge credentials in the child process environment. On Windows, if the system denies a default loopback port, the launcher uses an OS-assigned loopback port. The shell checks `/health` on the reported workbench port, displays startup errors in the splash window, and stops its child process tree on close.
 3. **Security Isolation**: browser-only local sessions and VPS/server deployments never receive desktop bridge credentials, so `harness-dock` and `desktop-verifier` remain physically disabled (`403 DESKTOP_ONLY`) outside the desktop shell.
 
 ## Commands
@@ -25,3 +25,5 @@ pnpm --filter @savalet/app-desktop dev
 # Build release binary
 pnpm --filter @savalet/app-desktop build
 ```
+
+On Windows the desktop scripts build under `%LOCALAPPDATA%\Savalet\build\desktop` unless you set `CARGO_TARGET_DIR`. An executable built inside a low-integrity checkout can inherit that label. Windows can then deny writes to ordinary folders even after workspace approval. Launch from a regular user terminal with the dev command above. Existing shortcuts to the old executable still run that binary. Administrator privileges are unnecessary.

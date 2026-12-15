@@ -49,7 +49,9 @@ savalet export-pack --out ./savalet-context-pack
 
 ### 通道 B：MCP 工具（stdio 自动拉起 + 离线直读 SQLite 兜底 / Streamable HTTP）
 
-如果当前 Agent 已挂载 Savalet MCP（无论是 `stdio` 还是 `Streamable HTTP`），优先按以下顺序协作：
+解释概念、给方案、写代码或长文时，如有 `prefs` 的 `savalet_get_user_profile`，先以 `query` 传入任务主题和本轮要求。仅用相关偏好，不复述画像。跳过简单计算、问候和用户明确要求不用画像的场合。无需发送密钥、路径或原文。工具出错时直接完成任务。已通过 `savalet_brief` 取得偏好时无需重复读取。
+
+需要检索知识库时，按任务使用以下工具。
 1. `savalet_brief`：单跳获取证据片段（带 `doc_id`）、关联知识批注（带漂移标记）与分域用户画像；
 2. `savalet_get_outline`：阅读长论文（PDF）或大文件代码时，先拿 L0 概览与 L1 章节树；
 3. `savalet_slice_evidence`：根据章节树返回的行号范围，精准精读所需小节；
@@ -57,10 +59,10 @@ savalet export-pack --out ./savalet-context-pack
 
 ## 四条黄金法则
 
-1. **一跳优先**：先用 1 次 `savalet brief`（CLI）或 `savalet_brief`（MCP）拿到按预算裁剪的证据、批注与画像。
+1. **知识检索**：先用 1 次 `savalet brief`（CLI）或 `savalet_brief`（MCP）拿到按预算裁剪的证据、批注与画像。
 2. **先树后片（读长论文/大源码必用）**：拿到长文档 `doc_id` 后，先调用 `savalet outline` / `savalet_get_outline` 看清全篇章节树，再按行号精准 `slice`，不靠盲猜多次检索浪费 Token。
 3. **跨端批注复利**：遇到值得长期复用的论文勘误、踩坑总结、架构洞见时，用 `savalet annotate` / `savalet_propose_annotation` 沉淀到独立批注层（默认进待审草稿；若本机主人已显式开启信任免审则自动生效，且绝不改原文件）。
-4. **克制画像回流**：只有用户明确表达跨会话长期偏好时，才调用 `savalet_propose_profile_draft`（强制 `draft` 待审核）。
+4. 用户明确表达今后要沿用的做法、纠正或个人兴趣时，可调用一次 `savalet_propose_profile_draft`。若 `prefs` 工具只接受 `statement`，仅摘录一句本人原话，保留条件。跳过临时要求、引文、敏感或项目私有内容和用户要求不记的内容。提案待主人审核，不能声称已生效。
 
 ## 工具速查
 

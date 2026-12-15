@@ -338,7 +338,7 @@ export interface AnswerUsage {
 export interface EvidenceSummary {
   evidence_id: string;
   doc_id: string;
-  source_type: SourceType;
+  source_type: EvidenceSourceType;
   title: string;
   excerpt: string;
   locator: EvidenceLocator;
@@ -634,6 +634,31 @@ export interface ContextBriefRequest {
   max_evidence?: number;
   max_chars?: number;
   mode?: SearchMode;
+}
+
+/** 仅本地主人可见的发现页。反馈不授予写入工作区或画像的权限。 */
+export interface DiscoveryPaper {
+  blog?: { source: "github" | "cloudflare" | "huggingface"; name: string; url: string };
+  id: string;
+  title: string;
+  summary: string;
+  authors: string[];
+  published: string;
+}
+export type DiscoveryMark = "saved" | "hidden" | "none";
+export type DiscoveryAction =
+  | { action: "settings"; topics: string[]; daily: boolean; blogs?: boolean }
+  | { action: "refresh" }
+  | { action: "mark"; id: string; mark: DiscoveryMark };
+export interface DiscoveryState {
+  blogs?: boolean;
+  unavailable_sources?: string[];
+  topics: string[];
+  daily: boolean;
+  checked_at: string | null;
+  issue: "limited" | "unavailable" | "empty" | "disabled" | null;
+  suggestions: string[];
+  papers: (DiscoveryPaper & { matches: string[]; mark: DiscoveryMark })[];
 }
 
 export interface ContextBriefResponse {

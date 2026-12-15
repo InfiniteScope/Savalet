@@ -6,6 +6,7 @@
  */
 
 import { useState } from "react";
+import { SyntaxCode } from "./SyntaxCode.tsx";
 import type { ReactNode } from "react";
 import { normalizeMarkdownSource, parseMarkdown } from "../lib/markdown.ts";
 import type { InlineToken, MarkdownBlock, TableAlign } from "../lib/markdown.ts";
@@ -151,7 +152,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         </button>
       </figcaption>
       <pre className="code-body">
-        <code>{code}</code>
+        <SyntaxCode lang={lang} code={code} />
       </pre>
     </figure>
   );

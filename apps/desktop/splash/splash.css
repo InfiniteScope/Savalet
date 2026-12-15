@@ -72,7 +72,10 @@ p {
 
 .error-panel p {
   opacity: 1;
+  max-height: 40vh;
+  overflow-y: auto;
   overflow-wrap: anywhere;
+  white-space: pre-line;
   user-select: text;
 }
 

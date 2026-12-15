@@ -1,8 +1,6 @@
 /**
  * Savalet（知侍）WebUI v2.3 主工作台。
  *
- * 设计语言：低饱和青黛主题（#2C7878）× 醒目预警语义 × 大 R 角嵌套呼吸布局 × 纵向渐变发丝描边。
- *
  * 关键安全约束：
  * - 回答正文只经安全 Markdown 语法树渲染；
  * - 全组件零内联样式，严格兼容 Content-Security-Policy；
@@ -10,7 +8,7 @@
  * - 视图切换只改变展示，权限判断始终在服务端完成。
  */
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import {
   ApiError,
@@ -131,12 +129,15 @@ import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { ProfileView } from "./components/ProfileView.tsx";
 import { TelemetryView } from "./components/TelemetryView.tsx";
+import { DiscoveryView } from "./components/DiscoveryView.tsx";
+import { discoverySummary } from "./lib/api.ts";
 import { AtlasView } from "./components/AtlasView.tsx";
 import { AnnotationsView } from "./components/AnnotationsView.tsx";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
 import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import { TerminalDock } from "./components/TerminalDock.tsx";
+import { writeFailureLabel } from "./lib/writeFailure.ts";
 import { ChatFeedback } from "./components/ChatFeedback.tsx";
 import {
   ApprovalDialog,
@@ -162,7 +163,12 @@ import {
 } from "./lib/chat-turns.ts";
 import {
   ActivityIcon,
+  ArrowOutIcon,
+  CloseIcon,
+  DownloadIcon,
+  TerminalDocIcon,
   ArchiveIcon,
+  ArrowDownIcon,
   AtlasIcon,
   BookmarkNoteIcon,
   CreatedCalendarIcon,
@@ -186,9 +192,15 @@ import {
   WindowRestoreIcon,
 } from "./components/icons.tsx";
 
-type CenterView = "chat" | "telemetry" | "atlas" | "annotations" | "profile";
+type CenterView = "chat" | "discovery" | "telemetry" | "atlas" | "annotations" | "profile";
 type RightTab = "knowledge" | "evidence";
 type Notice = { text: string; tone: "info" | "error" } | null;
+
+const CHAT_BOTTOM_THRESHOLD = 8;
+
+function isNearChatBottom(element: HTMLDivElement, scrollTop = element.scrollTop): boolean {
+  return element.scrollHeight - element.clientHeight - scrollTop <= CHAT_BOTTOM_THRESHOLD;
+}
 
 const ACTIVE_SESSION_STORAGE_KEY = "savalet.active_session_id";
 
@@ -323,16 +335,16 @@ function usageText(usage?: AnswerUsage | null): string {
 }
 
 const OWNER_PROMPTS = [
-  "总结当前分区最近新增或改动的关键笔记",
-  "帮我对比几篇论文/技术方案的核心取舍并列出证据",
-  "检索我的笔记中关于架构约束与安全边界的记录",
-];
+  [RecentClockIcon, "总结最近新增或改动的笔记", "Summarize recently added or edited notes"],
+  [AtlasIcon, "对比几篇论文的核心观点，并列出证据", "Compare the main claims of several papers and cite the evidence"],
+  [SearchIcon, "查找笔记里关于架构约束的记录", "Find architecture constraints in my notes"],
+] as const;
 
 const GUEST_PROMPTS = [
-  "最近更新了哪些公开文章？",
-  "帮我概括这座博客的写作脉络与核心关注方向",
-  "有哪些代表性的工程实践文章值得先读？",
-];
+  [RecentClockIcon, "最近更新了哪些公开文章？", "Which public posts were updated recently?"],
+  [AtlasIcon, "概括博客的写作脉络与关注方向", "Summarize the main themes of this blog"],
+  [SearchIcon, "有哪些工程实践文章值得先读？", "Which engineering posts should I read first?"],
+] as const;
 
 function isPublicAtlasPath(): boolean {
   try {
@@ -382,20 +394,35 @@ export function App() {
 
   // ---------- 布局导航 ----------
   const [centerView, setCenterView] = useState<CenterView>("chat");
-  const [leftOpen, setLeftOpen] = useState(() => {
-    try {
-      return window.innerWidth > 960;
-    } catch {
-      return true;
-    }
-  });
-  const [rightOpen, setRightOpen] = useState(() => {
-    try {
-      return window.innerWidth > 1160;
-    } catch {
-      return true;
-    }
-  });
+  const [leftPinned, setLeftPinned] = useState(true);
+  const [rightPinned, setRightPinned] = useState(true);
+  const [inspectDigest, setInspectDigest] = useState(false);
+  const [compact, setCompact] = useState(() => window.innerWidth <= 1080);
+  const [drawer, setDrawer] = useState<"left" | "right" | null>(null);
+  const leftOpen = compact ? drawer === "left" : leftPinned;
+  const rightOpen = compact ? drawer === "right" : centerView === "discovery" ? inspectDigest : rightPinned;
+  const setLeftOpen = useCallback((open: boolean) => {
+    if (window.innerWidth <= 1080) setDrawer(open ? "left" : null);
+    else setLeftPinned(open);
+  }, []);
+  const setRightOpen = useCallback((open: boolean) => {
+    if (window.innerWidth <= 1080) setDrawer(open ? "right" : null);
+    else setRightPinned(open);
+  }, []);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1080px)");
+    const resize = () => { setCompact(media.matches); setDrawer(null); };
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+  useEffect(() => {
+    if (!drawer) return;
+    const dismiss = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setDrawer(null);
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [drawer]);
   const [rightTab, setRightTab] = useState<RightTab>("evidence");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
@@ -442,8 +469,11 @@ export function App() {
   const workbenchRef = useRef<HTMLDivElement | null>(null);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatThreadRef = useRef<HTMLDivElement | null>(null);
+  const followLatestRef = useRef(true);
+  const lastFollowScrollTopRef = useRef<number | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const rightBodyRef = useRef<HTMLDivElement | null>(null);
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
   const profileRefreshTimerRef = useRef<number | null>(null);
 
   // ---------- 左右侧边栏拖拽宽度（仅当前会话有效，重启自动恢复默认宽度） ----------
@@ -517,6 +547,22 @@ export function App() {
     Boolean(session?.authenticated && session.role === "owner") ||
     (authMode === "legacy" && legacyOwner);
   const ownerView = view === "owner" && isOwner;
+  const [discoveryCount, setDiscoveryCount] = useState(0);
+  useEffect(() => {
+    if (!ownerView || !canManageLocal || centerView === "discovery") return;
+    let stopped = false;
+    let timer = 0;
+    async function checkDigest() {
+      try {
+        const result = await discoverySummary();
+        if (stopped) return;
+        setDiscoveryCount(result.count);
+        if (result.daily) timer = window.setTimeout(checkDigest, 30 * 60_000);
+      } catch { /* 摘要不可用时保留主界面。 */ }
+    }
+    void checkDigest();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [ownerView, canManageLocal, centerView === "discovery"]);
   const canLogin =
     authMode === "legacy" || authMode === "offline" || Boolean(session?.can_login_with_token);
   const canLogout = Boolean(session?.can_logout) || (authMode === "legacy" && legacyOwner);
@@ -694,6 +740,14 @@ export function App() {
     }
   }, [isOwner, authMode, showToast]);
 
+  // 外部 Agent 可以在窗口失焦期间提交建议，返回时刷新一次，无需常驻轮询。
+  useEffect(() => {
+    if (!ownerView) return;
+    const refresh = () => { void loadProfile(); };
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [ownerView, loadProfile]);
+
   const loadSessions = useCallback(async (): Promise<SessionSummaryItem[]> => {
     if (!isOwner) return [];
     try {
@@ -738,6 +792,7 @@ export function App() {
       abortRef.current?.abort();
       try {
         const detail = await fetchSessionDetail(targetSessionId);
+        followLatestRef.current = true;
         setSessionId(detail.session.session_id);
         rememberSessionId(detail.session.session_id);
         setMessages(detail.session.messages.map(persistedToChatMessage));
@@ -982,7 +1037,7 @@ export function App() {
       setStrictGrounding(harnessSettings.safety.default_strict_grounding);
     }
     setCenterView("chat");
-    showToast("已开启新会话");
+    showToast("新对话");
   }, [defaultPartitionId, harnessSettings, knowledgePartitions, showToast]);
 
   const handleSelectConversationPartition = useCallback(
@@ -1119,6 +1174,7 @@ export function App() {
   // 全局高频快捷键：Ctrl+N 新建对话 / Ctrl+K 搜索对话 / Ctrl+, 打开设置 / Ctrl+Shift+G 证据辅助线
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || settingsOpen || (event.target instanceof Element && event.target.closest(".v2-term-dock"))) return;
       if (!(event.ctrlKey || event.metaKey)) return;
       const key = event.key.toLowerCase();
       if (key === "n" && !event.shiftKey) {
@@ -1148,7 +1204,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [ownerView, resetConversation]);
+  }, [ownerView, resetConversation, settingsOpen]);
 
   const handleRenameSession = useCallback(
     async (targetId: string, title: string): Promise<void> => {
@@ -1338,6 +1394,7 @@ export function App() {
         warnings: [],
       };
       const assistantId = newMessageId("a");
+      followLatestRef.current = true;
       setMessages((previous) => [
         ...previous,
         userMessage,
@@ -1617,15 +1674,62 @@ export function App() {
     abortRef.current?.abort();
   }, []);
 
-  // 流式输出仅在底部附近才跟随滚动（作用于内部 .v2-chat-scroll 容器）
-  useEffect(() => {
-    const el = chatScrollRef.current;
-    if (!el) return;
-    const distance = el.scrollHeight - (el.scrollTop + el.clientHeight);
-    if (distance < 180) {
-      chatEndRef.current?.scrollIntoView({ block: "end" });
+  const syncChatScroll = useCallback(() => {
+    const element = chatScrollRef.current;
+    if (!element) return;
+    if (followLatestRef.current) {
+      element.scrollTop = element.scrollHeight;
+      lastFollowScrollTopRef.current = element.scrollTop;
     }
-  }, [messages]);
+    setShowJumpToLatest(!isNearChatBottom(element));
+  }, []);
+
+  const handleChatScroll = useCallback(() => {
+    const element = chatScrollRef.current;
+    if (!element) return;
+    // 内容可能在程序滚动和 scroll 事件之间增高，不能因此退出跟随。
+    if (element.scrollTop === lastFollowScrollTopRef.current) return;
+    lastFollowScrollTopRef.current = null;
+    const atBottom = isNearChatBottom(element);
+    followLatestRef.current = atBottom;
+    setShowJumpToLatest(!atBottom);
+  }, []);
+
+  const handleTurnNavigation = useCallback((targetScrollTop: number) => {
+    const element = chatScrollRef.current;
+    if (element && !isNearChatBottom(element, targetScrollTop)) {
+      followLatestRef.current = false;
+    }
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    followLatestRef.current = true;
+    chatScrollRef.current?.focus({ preventScroll: true });
+    syncChatScroll();
+  }, [syncChatScroll]);
+
+  const hasChatMessages = messages.length > 0;
+  useLayoutEffect(() => {
+    const element = chatScrollRef.current;
+    const thread = chatThreadRef.current;
+    if (!element || !thread) return;
+    followLatestRef.current = true;
+    if (!hasChatMessages) {
+      element.scrollTop = 0;
+      setShowJumpToLatest(false);
+      return;
+    }
+    syncChatScroll();
+    const observer = new ResizeObserver(syncChatScroll);
+    observer.observe(element);
+    observer.observe(thread);
+    return () => observer.disconnect();
+  }, [centerView, hasChatMessages, syncChatScroll]);
+
+  useLayoutEffect(() => {
+    // 先沿用滚动事件记录的跟随状态，再按提交后的内容高度对齐。
+    if (messages.length > 0) syncChatScroll();
+  }, [messages, syncChatScroll]);
 
   // ---------- 登录与登出 ----------
   const handleLogin = useCallback(
@@ -2055,19 +2159,15 @@ export function App() {
       setExporting(true);
       const effectiveScope = overrideScope !== undefined ? overrideScope : exportScope;
       try {
-        const payload = await exportProfile(effectiveScope, includeDrafts);
+        const payload = await exportProfile(effectiveScope, false);
         const text = String(payload.markdown_snippet ?? "").trim();
-        const entriesCount = Array.isArray(payload.entries) ? payload.entries.length : 0;
-        if (entriesCount === 0) {
-          showToast(
-            "当前场景暂无可导出的已生效条目；请先确认待审核草稿，或勾选「包含待审核草稿」。",
-            "error",
-          );
+        if (!text) {
+          showToast("这个场景还没有可分享的偏好。可以添加一条，或从线索中选定想沿用的做法。", "error");
           return false;
         }
         await navigator.clipboard.writeText(text);
         setExportPreview({ format: "markdown", text });
-        showToast(`已复制自然语言画像简报（含 ${entriesCount} 条偏好），可直接粘贴给任意 AI Agent。`);
+        showToast("已复制协作偏好");
         return true;
       } catch (error) {
         showToast(describeError(error, "复制 Agent 画像失败"), "error");
@@ -2076,7 +2176,7 @@ export function App() {
         setExporting(false);
       }
     },
-    [exportScope, includeDrafts, showToast],
+    [exportScope, showToast],
   );
 
   const handleCleanupLegacyProfileEntries = useCallback(
@@ -2118,11 +2218,15 @@ export function App() {
     async (format: "json" | "markdown", mode: "preview" | "download" = "preview"): Promise<void> => {
       setExporting(true);
       try {
-        const payload = await exportProfile(exportScope, includeDrafts);
+        const payload = await exportProfile(exportScope, format === "json" && includeDrafts);
         const text =
           format === "markdown"
             ? String(payload.markdown_snippet ?? "")
             : JSON.stringify(payload, null, 2);
+        if (!text.trim()) {
+          showToast("这个场景还没有可分享的偏好。可以添加一条，或从线索中选定想沿用的做法。", "error");
+          return;
+        }
         if (mode === "download") {
           const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
           const ext = format === "markdown" ? "md" : "json";
@@ -2425,7 +2529,7 @@ export function App() {
         const otherW =
           rightSidebarWidth ??
           workbenchRef.current?.querySelector<HTMLElement>(".v2-right-rail")?.getBoundingClientRect().width ??
-          364;
+          344;
         return clampSidebarWidth({
           side: "left",
           requestedWidth: cur,
@@ -2439,7 +2543,7 @@ export function App() {
         const otherW =
           leftSidebarWidth ??
           workbenchRef.current?.querySelector<HTMLElement>(".v2-left-rail")?.getBoundingClientRect().width ??
-          276;
+          260;
         return clampSidebarWidth({
           side: "right",
           requestedWidth: cur,
@@ -2472,8 +2576,8 @@ export function App() {
       const containerWidth = wb.getBoundingClientRect().width;
       const leftRailEl = wb.querySelector<HTMLElement>(".v2-left-rail");
       const rightRailEl = wb.querySelector<HTMLElement>(".v2-right-rail");
-      const measuredLeft = leftRailEl?.getBoundingClientRect().width ?? 276;
-      const measuredRight = rightRailEl?.getBoundingClientRect().width ?? 364;
+      const measuredLeft = leftRailEl?.getBoundingClientRect().width ?? 260;
+      const measuredRight = rightRailEl?.getBoundingClientRect().width ?? 344;
 
       const startX = event.clientX;
       const startWidth = side === "left" ? measuredLeft : measuredRight;
@@ -2533,8 +2637,8 @@ export function App() {
             ? step
             : -step;
       const containerWidth = wb.getBoundingClientRect().width;
-      const measuredLeft = wb.querySelector<HTMLElement>(".v2-left-rail")?.getBoundingClientRect().width ?? 276;
-      const measuredRight = wb.querySelector<HTMLElement>(".v2-right-rail")?.getBoundingClientRect().width ?? 364;
+      const measuredLeft = wb.querySelector<HTMLElement>(".v2-left-rail")?.getBoundingClientRect().width ?? 260;
+      const measuredRight = wb.querySelector<HTMLElement>(".v2-right-rail")?.getBoundingClientRect().width ?? 344;
       const clamped = clampSidebarWidth({
         side,
         requestedWidth: (side === "left" ? measuredLeft : measuredRight) + delta,
@@ -2558,6 +2662,7 @@ export function App() {
     .join(" ");
 
   const crumbPrimary =
+    centerView === "discovery" ? (language === "en" ? "Discover" : "发现") :
     centerView === "telemetry"
       ? "调用监测"
       : centerView === "atlas"
@@ -2696,7 +2801,7 @@ export function App() {
               className={leftOpen ? "v2-icon-btn active" : "v2-icon-btn"}
               title={leftOpen ? t(language, "topbar.collapseLeft") : t(language, "topbar.expandLeft")}
               aria-label={leftOpen ? t(language, "topbar.collapseLeft") : t(language, "topbar.expandLeft")}
-              onClick={() => setLeftOpen((prev) => !prev)}
+              onClick={() => setLeftOpen(!leftOpen)}
             >
               <LeftPanelIcon width={15} height={15} />
             </button>
@@ -2783,7 +2888,7 @@ export function App() {
               }
               onClick={() => setTerminalDockOpen((prev) => !prev)}
             >
-              {t(language, "topbar.terminalDock")}
+              <TerminalDocIcon width={16} height={16}/> {t(language, "topbar.terminalDock")}
             </button>
           ) : null}
 
@@ -2817,7 +2922,7 @@ export function App() {
             className={rightOpen ? "v2-icon-btn active" : "v2-icon-btn"}
             title={rightOpen ? t(language, "topbar.collapseRight") : t(language, "topbar.expandRight")}
             aria-label={rightOpen ? t(language, "topbar.collapseRight") : t(language, "topbar.expandRight")}
-            onClick={() => setRightOpen((prev) => !prev)}
+            onClick={() => !compact && centerView === "discovery" ? setInspectDigest(!rightOpen) : setRightOpen(!rightOpen)}
           >
             <PanelIcon width={15} height={15} />
           </button>
@@ -2863,8 +2968,23 @@ export function App() {
       {/* ==================== 3-COLUMN BREATHING WORKBENCH ==================== */}
       <div className={workbenchClass} ref={workbenchRef}>
         {/* LEFT SIDEBAR: Owner full workbench (auto-hidden for Public Guest) */}
-        <aside className="v2-left-rail" aria-label="对话与工作台导航">
+        <aside className="v2-left-rail" aria-label="对话与工作台导航" inert={!showLeftSidebar}
+          onClick={event => {
+            if (compact && (event.target as Element).closest(".v2-nav-row,.v2-new-chat-btn,.v2-session-item-btn")) setDrawer(null);
+          }}>
           <div className="v2-left-top">
+            <button
+              type="button"
+              className="v2-new-chat-btn"
+              onClick={resetConversation}
+              title={`${t(language, "nav.newChat")} (Ctrl+N)`}
+            >
+              <span className="v2-new-chat-left">
+                <PlusIcon width={15} height={15} />
+                <span>{t(language, "nav.newChat")}</span>
+              </span>
+              <span className="v2-kbd-hint">Ctrl+N</span>
+            </button>
             <div className="v2-search-box">
               <SearchIcon className="v2-search-icon" width={14} height={14} />
               <input
@@ -2876,10 +2996,24 @@ export function App() {
                 placeholder={t(language, "nav.searchPlaceholder")}
                 aria-label={t(language, "nav.searchAria")}
               />
+              {!sessionQuery && <kbd className="v2-kbd-hint">Ctrl+K</kbd>}
             </div>
           </div>
 
           <nav className="v2-left-nav">
+            {ownerView && canManageLocal && (
+              <button type="button" className={centerView === "discovery" ? "v2-nav-row active" : "v2-nav-row"}
+                onClick={() => setCenterView("discovery")}>
+                <span className="v2-nav-row-left">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                    <circle cx="10" cy="10" r="8.3"/><path d="m14 6-2.5 5.5L6 14l2.5-5.5Z"/>
+                  </svg>
+                  <span>{language === "en" ? "Discover" : "发现"}</span>
+                </span>
+                {discoveryCount > 0 && centerView !== "discovery" && <span className="v2-nav-pill notice"
+                  title={language === "en" ? "New matches in the latest update" : "最近一次更新的新匹配"}>{discoveryCount}</span>}
+              </button>
+            )}
             <button
               type="button"
               className={centerView === "telemetry" ? "v2-nav-row active" : "v2-nav-row"}
@@ -2959,18 +3093,6 @@ export function App() {
               ) : null}
             </button>
 
-            <button
-              type="button"
-              className="v2-new-chat-btn"
-              onClick={resetConversation}
-              title={`${t(language, "nav.newChat")} (Ctrl+N)`}
-            >
-              <span className="v2-new-chat-left">
-                <PlusIcon width={15} height={15} />
-                <span>{t(language, "nav.newChat")}</span>
-              </span>
-              <span className="v2-kbd-hint">Ctrl+N</span>
-            </button>
           </nav>
 
           <div className="v2-session-scroll">
@@ -3002,7 +3124,7 @@ export function App() {
                     <p className="v2-empty-sessions">
                       {sessionQuery.trim()
                         ? "没有匹配的历史对话"
-                        : "暂无历史对话，发送首条消息自动保存"}
+                        : "暂无历史对话"}
                     </p>
                   </>
                 );
@@ -3150,7 +3272,7 @@ export function App() {
           aria-label="拖拽调整左侧边栏宽度（双击恢复默认）"
           aria-valuemin={LEFT_SIDEBAR_MIN}
           aria-valuemax={LEFT_SIDEBAR_MAX}
-          aria-valuenow={leftSidebarWidth ?? 276}
+          aria-valuenow={leftSidebarWidth ?? 260}
           tabIndex={showLeftSidebar ? 0 : -1}
           title="左右拖拽调整左侧边栏宽度（双击恢复默认）"
           onPointerDown={(event) => beginSidebarResize("left", event)}
@@ -3161,7 +3283,7 @@ export function App() {
         </div>
 
         {/* CENTER MAIN STAGE: Large-R Inset Panel + Directional Gradient Border */}
-        <main className="v2-stage-panel">
+        <main className="v2-stage-panel" inert={compact && (showLeftSidebar || rightOpen)}>
           {centerView === "chat" ? (
             <section className="v2-center-view">
               <div className="v2-stage-header">
@@ -3183,11 +3305,10 @@ export function App() {
                       }
                     }}
                   >
-                    {ownerView
-                      ? activePartition
-                        ? `${t(language, "stage.scopePrefix")} · ${activePartition.name} ×`
-                        : `${t(language, "stage.scopePrefix")} · ${t(language, "nav.allKb")}`
-                      : (language === "en" ? "Public Guest · Blog Posts Only" : "公开访客 · 仅公开博客文章")}
+                    <ScopeFolderIcon width={16} height={16}/>
+                    <span>{ownerView ? activePartition?.name || t(language, "nav.allKb")
+                      : (language === "en" ? "Public articles" : "公开文章")}</span>
+                    {ownerView && activePartition && <CloseIcon width={14} height={14}/>}
                   </button>
                 </div>
                 <div className="v2-stage-header-actions">
@@ -3195,9 +3316,10 @@ export function App() {
                     <button
                       type="button"
                       className="v2-ghost-pill"
+                      title={language === "en" ? "Export Markdown" : "导出 Markdown"}
                       onClick={() => void handleExportSessionMarkdown(sessionId)}
                     >
-                      导出 Markdown
+                      <DownloadIcon width={16} height={16}/>{language === "en" ? "Export" : "导出"}
                     </button>
                   ) : null}
                 </div>
@@ -3209,37 +3331,44 @@ export function App() {
                   messages={messages}
                   scrollContainerRef={chatScrollRef}
                   viewportRef={chatViewportRef}
+                  onNavigate={handleTurnNavigation}
                 />
 
-                <div className="v2-chat-scroll" ref={chatScrollRef}>
-                  <div className="v2-chat-thread">
+                <div
+                  className="v2-chat-scroll"
+                  id="chat-messages"
+                  ref={chatScrollRef}
+                  tabIndex={-1}
+                  onScroll={hasChatMessages ? handleChatScroll : undefined}
+                >
+                  <div className="v2-chat-thread" ref={chatThreadRef}>
                     {messages.length === 0 ? (
                       <div className="v2-welcome">
                         <h2 className="v2-welcome-title">
-                          {ownerView
-                            ? (language === "en" ? t(language, "stage.emptyTitle") : "今天想从哪部分资料开始？")
-                            : (language === "en" ? "Ask anything about the public library." : "在公开书库里，问点什么。")}
+                          {ownerView ? t(language, "stage.emptyTitle")
+                            : language === "en" ? "Explore the public library" : "想了解哪些公开文章？"}
                         </h2>
                         <p className="v2-welcome-sub">
-                          {ownerView
-                            ? (language === "en"
-                                ? t(language, "stage.emptyHint")
-                                : "基于本地知识库与目录证据作答，点击 [ev_xxx] 精确定位原文；支持临时附件与单轮切换只读模式。")
-                            : "公开访客严格只读，仅检索 blog-public 公开文章；点击回答中的引用角标可在右侧核对出处。"}
+                          {ownerView ? t(language, "stage.emptyHint")
+                            : language === "en" ? "Search public articles and follow citations to the original text."
+                            : "在公开文章中查找答案，点击引用可核对原文。"}
                         </p>
                         <div className="v2-prompt-grid">
-                          {(ownerView ? OWNER_PROMPTS : GUEST_PROMPTS).map((prompt) => (
-                            <button
-                              key={prompt}
-                              type="button"
-                              className="v2-prompt-chip"
-                              disabled={busy}
-                              onClick={() => void sendMessage(prompt)}
-                            >
-                              {prompt}
-                            </button>
-                          ))}
+                          {(ownerView ? OWNER_PROMPTS : GUEST_PROMPTS).map(([Icon, zh, en]) => {
+                            const prompt = language === "en" ? en : zh;
+                            return <button key={zh} type="button" className="v2-prompt-chip"
+                              disabled={busy} onClick={() => void sendMessage(prompt)}>
+                              <Icon width={17} height={17}/><span>{prompt}</span>
+                              <ArrowOutIcon width={16} height={16}/>
+                            </button>;
+                          })}
                         </div>
+                        {ownerView && canManageLocal && <button type="button" className="v2-digest-link"
+                          onClick={() => setCenterView("discovery")}>
+                          <BookmarkNoteIcon width={16} height={16}/>
+                          {language === "en" ? "Discover papers and engineering blogs" : "发现论文与技术博客"}
+                          {discoveryCount > 0 && <span className="v2-nav-pill notice">{discoveryCount}</span>}
+                        </button>}
                       </div>
                     ) : (
                       messages.map((message, index) => {
@@ -3302,8 +3431,8 @@ export function App() {
                                                 ? "站外实时检索暂不可用"
                                                 : w === "EXTERNAL_EVIDENCE_UNTRUSTED" ||
                                                     w === "WEB_SEARCH_RESULTS_UNTRUSTED"
-                                                  ? "含站外参考资料（仅供参考）"
-                                                  : w;
+                                                  ? "含外部资料，请核对来源"
+                                                  : writeFailureLabel(w, message.trace);
                                           return (
                                             <span
                                               key={w}
@@ -3321,11 +3450,11 @@ export function App() {
                                   !message.streaming &&
                                   message.profileHints &&
                                   message.profileHints.length > 0 ? (
-                                    <div className="prof-hint-strip" aria-label="捕捉到的偏好建议">
+                                    <div className="prof-hint-strip" aria-label="偏好建议">
                                       {message.profileHints.map((hint) => (
                                         <div key={hint.entry_id} className="prof-hint-chip">
                                           <span className="prof-hint-text">
-                                            捕捉到偏好建议：{hint.label || hint.value}
+                                            偏好建议 · {hint.label || hint.value}
                                           </span>
                                           <button
                                             type="button"
@@ -3476,14 +3605,27 @@ export function App() {
                     {approval ? (
                       <div className="v2-approval-inline">
                         <div className="v2-approval-banner">
-                          <span>待人工确认受控写入提案（仅受控笔记库可写，绝不删除文件）</span>
+                          <span>待确认写入 · 仅限已授权的笔记库</span>
                         </div>
                       </div>
                     ) : null}
-
-                    <div ref={chatEndRef} />
                   </div>
                 </div>
+
+                {hasChatMessages && showJumpToLatest ? (
+                  <div className="v2-chat-scroll-actions">
+                    <button
+                      type="button"
+                      className="v2-chat-jump-latest"
+                      aria-controls="chat-messages"
+                      aria-label={t(language, "stage.jumpToLatest")}
+                      title={t(language, "stage.jumpToLatest")}
+                      onClick={jumpToLatest}
+                    >
+                      <ArrowDownIcon width={22} height={22} />
+                    </button>
+                  </div>
+                ) : null}
 
                 {/* Floating Rounded v2.3 Composer Dock */}
                 <ComposerBar
@@ -3496,23 +3638,12 @@ export function App() {
                   streaming={busy}
                   canManage={ownerView}
                   canAutoWrite={canManageLocal}
-                  placeholder={
-                    uiPrefs.send_key === "ctrl_enter"
-                      ? ownerView
-                        ? strictGrounding
-                          ? "仅限知识库内严格检索提问…（Ctrl+Enter 发送，Enter 换行）"
-                          : interactionMode === "work"
-                            ? "输入工作区任务：查目录、读文档或写笔记…（Ctrl+Enter 发送，Enter 换行）"
-                            : "提问、闲聊或围绕已挂载目录/附件探讨…（Ctrl+Enter 发送，Enter 换行）"
-                        : "围绕公开文章提问…（Ctrl+Enter 发送，Enter 换行）"
-                      : ownerView
-                        ? strictGrounding
-                          ? "仅限知识库内严格检索提问…（Enter 发送，Shift+Enter 换行）"
-                          : interactionMode === "work"
-                            ? "输入工作区任务：查目录、读文档或写笔记…（Enter 发送，Shift+Enter 换行）"
-                            : "提问、闲聊或围绕已挂载目录/附件探讨…（Enter 发送，Shift+Enter 换行）"
-                        : "围绕公开文章提问…（Enter 发送，Shift+Enter 换行）"
-                  }
+                  sendShortcut={uiPrefs.send_key === "ctrl_enter"
+                    ? (language === "en" ? "Ctrl+Enter · Enter for newline" : "Ctrl+Enter 发送，Enter 换行")
+                    : (language === "en" ? "Enter · Shift+Enter for newline" : "Enter 发送，Shift+Enter 换行")}
+                  placeholder={!ownerView ? (language === "en" ? "Ask about the public articles" : "向公开文章提问")
+                    : strictGrounding ? (language === "en" ? "Ask your library" : "在知识库中提问")
+                    : t(language, interactionMode === "work" ? "composer.placeholderWork" : "composer.placeholderChat")}
                   fastModelName={fastModelName}
                   mainModelName={mainModelName}
                   modelRegistry={modelRegistry}
@@ -3563,28 +3694,33 @@ export function App() {
                 const isPrivateWorkspaceId = (wsId: string): boolean => {
                   if (!wsId || wsId === "blog-public") return false;
                   const meta = workspaces.find((w) => w.id === wsId);
-                  return !(meta?.visibility ?? "").startsWith("blog-public");
+                  return !!meta && !meta.visibility.startsWith("blog-public");
                 };
                 const partitionPrivateRoot = activePartition?.roots.find((r) =>
                   isPrivateWorkspaceId(r.workspace_id),
                 );
-                const fallbackPrivateWs = workspaces.find((w) => isPrivateWorkspaceId(w.id));
-                const resolvedWsId = partitionPrivateRoot?.workspace_id ?? fallbackPrivateWs?.id ?? null;
-                const resolvedWsLabel = partitionPrivateRoot
-                  ? (activePartition?.name ?? "本地工作区")
-                  : (fallbackPrivateWs?.name ?? "本地工作区");
+                const choices = workspaces.filter((w) => isPrivateWorkspaceId(w.id));
                 return (
                   <TerminalDock
                     open={terminalDockOpen}
                     onClose={() => setTerminalDockOpen(false)}
-                    activeWorkspaceId={resolvedWsId}
-                    activeWorkspaceLabel={resolvedWsLabel}
+                    workspaces={choices}
+                    activeWorkspaceId={partitionPrivateRoot?.workspace_id ?? (!activePartition ? choices[0]?.id : undefined)}
+                    theme={resolvedTheme}
+                    language={language}
                   />
                 );
               })() : null}
             </section>
           ) : null}
 
+          {centerView === "discovery" && ownerView && canManageLocal ? (
+            <DiscoveryView en={language === "en"} onSaved={message => { showToast(message); void loadKnowledgeOrg(); }}
+              onBack={() => setCenterView("chat")}
+              workspaces={health?.plugins?.some(p => p.id === "local-notes" && p.enabled)
+                ? workspaces.filter(w => w.allow_owner_write && w.default_depth !== "catalog-only" && !w.visibility.startsWith("blog-public"))
+                : []} />
+          ) : null}
           {centerView === "telemetry" && ownerView ? (
             <TelemetryView
               canManage={ownerView}
@@ -3659,7 +3795,7 @@ export function App() {
           aria-label="拖拽调整右侧边栏宽度（双击恢复默认）"
           aria-valuemin={RIGHT_SIDEBAR_MIN}
           aria-valuemax={RIGHT_SIDEBAR_MAX}
-          aria-valuenow={rightSidebarWidth ?? 364}
+          aria-valuenow={rightSidebarWidth ?? 344}
           tabIndex={rightOpen ? 0 : -1}
           title="左右拖拽调整右侧边栏宽度（双击恢复默认）"
           onPointerDown={(event) => beginSidebarResize("right", event)}
@@ -3670,7 +3806,7 @@ export function App() {
         </div>
 
         {/* RIGHT FLOATING INSPECTOR: Knowledge Base + Click-to-Jump Evidence */}
-        <aside className="v2-right-rail" aria-label="知识库与证据检查栏">
+        <aside className="v2-right-rail" aria-label="知识库与证据检查栏" inert={!rightOpen}>
           <div className="v2-right-head">
             <div className="v2-pill-tabs" role="tablist">
               {ownerView ? (
@@ -3743,6 +3879,7 @@ export function App() {
                   ]);
                 }}
                 onSelectChatPartition={(pid) => {
+                  setDrawer(null);
                   void handleSelectConversationPartition(pid, { rememberDefault: true });
                   setCenterView("chat");
                 }}
@@ -3762,8 +3899,7 @@ export function App() {
             ) : (
               <div className="v2-evidence-pane">
                 <p className="v2-ev-hint">
-                  点击对话正文中的 <code className="md-inline-code">[ev_xxx]</code>{" "}
-                  标签即可自动定位并高亮对应原文；鼠标划过标签不会触发滚动。
+                  {language === "en" ? "Select a citation to view its source." : "点选正文引用，查看原文。"}
                 </p>
                 <EvidencePanel
                   evidences={activeEvidences}
@@ -3774,6 +3910,8 @@ export function App() {
             )}
           </div>
         </aside>
+        {compact && (showLeftSidebar || rightOpen) && <button type="button" className="v2-drawer-backdrop"
+          aria-label={language === "en" ? "Close sidebar" : "收起侧栏"} onClick={() => setDrawer(null)}/>}
       </div>
 
       {/* ==================== HAND-DRAWN CITATION GUIDE OVERLAY ==================== */}

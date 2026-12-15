@@ -23,6 +23,7 @@ export interface TurnMinimapRailProps {
   messages: readonly ChatMessage[];
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   viewportRef: RefObject<HTMLDivElement | null>;
+  onNavigate: (targetScrollTop: number) => void;
 }
 
 const CLICK_SCROLL_TOP_MARGIN = 24;
@@ -33,6 +34,7 @@ export function TurnMinimapRail({
   messages,
   scrollContainerRef,
   viewportRef,
+  onNavigate,
 }: TurnMinimapRailProps) {
   const turns = useMemo(() => buildChatTurns(messages), [messages]);
   const [activeIndex, setActiveIndex] = useState<number>(() => Math.max(0, turns.length - 1));
@@ -195,9 +197,10 @@ export function TurnMinimapRail({
 
       scrollLockRef.current = { index, until: Date.now() + 520 };
       setActiveIndex(index);
+      onNavigate(desiredTop);
       container.scrollTo({ top: desiredTop, behavior: "smooth" });
     },
-    [scrollContainerRef],
+    [onNavigate, scrollContainerRef],
   );
 
   if (turns.length === 0) return null;

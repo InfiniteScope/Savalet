@@ -1,0 +1,19 @@
+# Savalet 文档索引
+
+按任务选择一行。表中的 § 是文档内的章节号，D、V、O 是[决策记录](init/decisions.md)中的编号。
+
+| 任务 | 先查这里 | 实现与核对点 |
+|---|---|---|
+| 个人兴趣、每日论文、反馈 | [发现与记忆](discovery.md) · D031 | [匹配与更新](../apps/server/src/discovery.ts) · [测试](../apps/server/src/discovery.test.ts) |
+| 项目决定、经验与跨会话复用 | [使用示例与边界](discovery.md#experience) · [筛选与实测](../eval/runners/reports/transfer-2026-12-14.md) | [经验提炼](../packages/profile-user/src/lessons.ts) · [任务意图](../packages/profile-user/src/practice.ts) |
+| 画像来源、任务偏好、接入效果 | [日常学习](discovery.md#对话里怎样学到偏好) · [画像与作用域](init/architecture.md) · [个性化评测](../eval/README.md#personalization) | [共享筛选规则](../packages/profile-user/src/task-profile.ts) · [对照结果](../eval/runners/reports/personalization-2026-12-13.md) |
+| 安装、端口、配置、公开部署 | [运行指南](usage-and-deploy.md) | [启动器](../scripts/start-local.mjs) · [配置解析](../apps/server/src/config.ts) |
+| 桌面壳、终端、验证器 | [桌面端](../apps/desktop/README.md) · D027、D030 | [宿主桥](../apps/desktop/src-tauri/src/bridge.rs) · [服务端](../apps/server/src/server.ts) |
+| 页面、交互、CSP | [工作台](../apps/web-console/src/client/) | [前端](../apps/web-console/src/client/) · [构建检查](../apps/web-console/src/web-console.test.ts) |
+| 模块归属、检索、路由、画像 | [架构与请求管线](init/architecture.md) · [术语](init/project-overview.md) | [Rust 数据面](../crates/) · [TS 控制面](../packages/) |
+| IPC、路径与索引 | [接口 §10](init/interface-contracts.md#ipc-v1) | [Rust 分派](../crates/savaletd/src/daemon.rs) · [TS 客户端](../packages/contracts/src/http-client.ts) |
+| 鉴权、插件、文件写入 | [接口 §8–9、§13](init/interface-contracts.md) · D012、D016、D028–D030 | [策略](../packages/policy-core/) · [路径](../crates/savalet-security/) · [写入测试](../apps/server/src/workspace-write-policy.test.ts) |
+| CLI、MCP、上下文简报 | [使用示例](../skills/savalet-context/SKILL.md) · [接口 §14](init/interface-contracts.md#agent-interop) | [CLI](../apps/cli/) · [MCP 工具](../apps/mcp-server/src/index.ts) |
+| 查项目进度或历史原因 | [首版资料与图示](init/README.md) | 对照当前工作树和相关提交 |
+
+**判断依据**　已接受且仍适用的决定优先于设计说明，后续明确修订覆盖原条款。协议以[接口约定](init/interface-contracts.md)和两端类型共同核对。实际行为查实现与测试，发现偏差时明确指出并同步受影响的规范。

@@ -6,8 +6,9 @@
  * - 严格零内联样式，完全兼容严格 CSP（`style-src 'self'`）。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { settingsDestinations } from "../lib/settings-search.ts";
 import { saveHarnessSettings } from "../lib/api.ts";
 import { t, type I18nKey } from "../lib/i18n.ts";
 import type { FontScale, ThemeMode, UiLanguage } from "../lib/theme.ts";
@@ -34,6 +35,7 @@ import { PluginsSettingsPanel } from "./PluginsSettingsPanel.tsx";
 import { LogsPanel } from "./LogsPanel.tsx";
 import { ModelConfigPanel, type ModelConfigSubTab } from "./ModelConfigPanel.tsx";
 import {
+  CheckIcon,
   CloseIcon,
   CpuIcon,
   DatabaseIcon,
@@ -322,6 +324,12 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [modelSubTab, setModelSubTab] = useState<ModelConfigSubTab>(initialModelSubTab);
   const [searchQuery, setSearchQuery] = useState("");
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const destinations = useMemo(
+    () => settingsDestinations(searchQuery, language, canManage), [searchQuery, language, canManage],
+  );
   const [savingSafety, setSavingSafety] = useState(false);
 
   useEffect(() => {
@@ -329,17 +337,25 @@ export function SettingsModal({
   }, [initialModelSubTab, open]);
 
   useEffect(() => {
-    if (!open) setSearchQuery("");
+    if (!open) {
+      setSearchQuery("");
+      return;
+    }
+    const previous = document.activeElement;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    bodyRef.current?.scrollTo(0, 0);
+    dialogRef.current?.querySelector(".v2-modal-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (activeTab === "models") {
+      bodyRef.current?.querySelector(".v2-mc-subtab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [activeTab, modelSubTab, open]);
 
   const effectiveHarness = harnessSettings ?? FALLBACK_HARNESS_SETTINGS;
 
@@ -445,9 +461,60 @@ export function SettingsModal({
 
   const resolvedTab = activeMeta.id;
 
+  function navigate(tab: SettingsTab, hit?: (typeof destinations)[number]) {
+    setSearchQuery("");
+    if (hit?.tab === "models") setModelSubTab(hit.id);
+    onTabChange(tab);
+    requestAnimationFrame(() => {
+      const row = hit && hit.tab !== "models"
+        ? bodyRef.current?.querySelector('[data-setting="' + hit.id + '"]')
+        : null;
+      const target = row?.querySelector<HTMLElement>("button[aria-pressed=true], [role=switch]") ??
+        (hit?.tab === "models" ? bodyRef.current?.querySelector<HTMLElement>(".v2-mc-subtab.active") : null) ??
+        dialogRef.current?.querySelector<HTMLElement>(".v2-modal-tab.active");
+      const focusTarget = target?.getClientRects().length ? target : dialogRef.current?.querySelector<HTMLElement>(".v2-modal-jump");
+      focusTarget?.focus({ preventScroll: true });
+      (row ?? focusTarget)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+  }
+
+
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="v2-modal-backdrop"
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+        // Chromium dispatches keys from the option while the picker is in the top layer.
+        if (event.target instanceof HTMLOptionElement ||
+            (event.target instanceof HTMLSelectElement && CSS.supports("selector(:open)") && event.target.matches(":open"))) {
+          event.stopPropagation();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (searchQuery) {
+            setSearchQuery("");
+            searchRef.current?.focus();
+          } else onClose();
+        } else if ((event.ctrlKey || event.metaKey) && ["f", "k"].includes(event.key.toLowerCase())) {
+          event.preventDefault();
+          searchRef.current?.focus();
+          searchRef.current?.select();
+        } else if (event.key === "Tab") {
+          const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>(
+            'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex="0"]',
+          )].filter(el => el.tabIndex >= 0 && el.getClientRects().length);
+          const first = nodes[0];
+          const last = nodes.at(-1);
+          if (event.target === (event.shiftKey ? first : last) || event.target === event.currentTarget) {
+            event.preventDefault();
+            (event.shiftKey ? last : first)?.focus();
+          }
+        }
+      }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-modal-heading"
@@ -463,13 +530,22 @@ export function SettingsModal({
             <div className="v2-modal-search">
               <SearchIcon width={14} height={14} className="v2-modal-search-icon" />
               <input
+                ref={searchRef}
                 type="search"
                 className="v2-modal-search-input"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && filteredGroups[0]?.items[0]) {
-                    onTabChange(filteredGroups[0].items[0].id);
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter" && searchQuery.trim()) {
+                    const hit = destinations[0];
+                    const tab = hit?.tab ?? filteredGroups[0]?.items[0]?.id;
+                    if (tab) navigate(tab, hit);
+                  } else if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    const first = dialogRef.current?.querySelector<HTMLElement>(".v2-modal-nav-scroll button");
+                    if (first?.getClientRects().length) first.focus();
+                    else dialogRef.current?.querySelector<HTMLElement>(".v2-modal-jump")?.focus();
                   }
                 }}
                 placeholder={t(language, "settings.searchPlaceholder")}
@@ -478,8 +554,27 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div className="v2-modal-nav-scroll" role="tablist" aria-label={t(language, "settings.title")}>
-            {filteredGroups.length === 0 ? (
+          <div className="v2-modal-nav-scroll" data-searching={!!searchQuery.trim()} onKeyDown={event => {
+            if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+            event.preventDefault();
+            const items = [...event.currentTarget.querySelectorAll("button")];
+            const next = items.indexOf(event.target as HTMLButtonElement) +
+              (["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1);
+            (items[next] ?? searchRef.current)?.focus();
+          }}>
+            {destinations.length > 0 && (
+              <div className="v2-modal-cat">
+                <div className="v2-modal-cat-title">{language === "en" ? "Options" : "设置项"}</div>
+                {destinations.map(hit => (
+                  <button key={hit.id} type="button" className="v2-modal-tab v2-option-link"
+                    onClick={() => navigate(hit.tab, hit)}>
+                    <span>{hit.label}</span>
+                    <small>{t(language, ("settings.tab." + hit.tab) as I18nKey)}</small>
+                  </button>
+                ))}
+              </div>
+            )}
+            {!filteredGroups.length && !destinations.length ? (
               <div className="v2-modal-nav-empty">{t(language, "settings.noMatches")}</div>
             ) : (
               filteredGroups.map((group) => (
@@ -491,10 +586,9 @@ export function SettingsModal({
                       <button
                         key={item.id}
                         type="button"
-                        role="tab"
-                        aria-selected={active}
+                        aria-current={active ? "page" : undefined}
                         className={active ? "v2-modal-tab active" : "v2-modal-tab"}
-                        onClick={() => onTabChange(item.id)}
+                        onClick={() => navigate(item.id)}
                       >
                         <span className="v2-modal-tab-icon">{item.icon(15)}</span>
                         <span className="v2-modal-tab-label">{t(language, item.labelKey)}</span>
@@ -509,6 +603,15 @@ export function SettingsModal({
 
         <div className="v2-modal-content">
           <div className="v2-modal-header">
+            <select className="v2-modal-jump" aria-label={language === "en" ? "Settings category" : "设置栏目"}
+              value={resolvedTab} onChange={event => {
+                const item = ALL_NAV_ITEMS.find(entry => entry.id === event.target.value);
+                if (item && (canManage || !item.ownerOnly)) navigate(item.id);
+              }}>
+              {ALL_NAV_ITEMS.filter(item => canManage || !item.ownerOnly).map(item => (
+                <option key={item.id} value={item.id}>{t(language, item.labelKey)}</option>
+              ))}
+            </select>
             <div className="v2-modal-header-text">
               <h3 id="settings-modal-heading">{t(language, activeMeta.headingKey)}</h3>
               <p className="v2-modal-subtitle">{t(language, activeMeta.subtitleKey)}</p>
@@ -524,23 +627,26 @@ export function SettingsModal({
             </button>
           </div>
 
-          <div className="v2-modal-body">
+          <div className="v2-modal-body" ref={bodyRef}>
             {/* ---------- 1. 常规 ---------- */}
             {resolvedTab === "general" && canManage ? (
-              <div className="v2-settings-pane">
+              <div className="v2-settings-pane st-general">
                 <section className="v2-st-section">
                   <div className="v2-st-section-head">
                     <h4>{t(language, "settings.general.secInteraction")}</h4>
                   </div>
 
-                  <div className="v2-setting-row">
+                  <div className="v2-setting-row" data-setting="sendKey">
                     <div className="v2-setting-info">
                       <span className="v2-setting-label">{t(language, "settings.general.sendKey")}</span>
-                      <span className="v2-setting-desc">{t(language, "settings.general.sendKeyHint")}</span>
+                      <span className="v2-setting-desc">{uiPrefs.send_key === "enter"
+                        ? t(language, "settings.general.sendKeyHint")
+                        : language === "en" ? "Use Enter for a new line" : "按 Enter 换行"}</span>
                     </div>
-                    <div className="v2-seg-pills">
+                    <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.general.sendKey")}>
                       <button
                         type="button"
+                        aria-pressed={uiPrefs.send_key === "enter"}
                         className={uiPrefs.send_key === "enter" ? "v2-seg-pill active" : "v2-seg-pill"}
                         onClick={() => onUiPrefsChange({ send_key: "enter" })}
                       >
@@ -548,24 +654,23 @@ export function SettingsModal({
                       </button>
                       <button
                         type="button"
-                        className={
-                          uiPrefs.send_key === "ctrl_enter" ? "v2-seg-pill active" : "v2-seg-pill"
-                        }
+                        aria-pressed={uiPrefs.send_key === "ctrl_enter"}
+                        className={uiPrefs.send_key === "ctrl_enter" ? "v2-seg-pill active" : "v2-seg-pill"}
                         onClick={() => onUiPrefsChange({ send_key: "ctrl_enter" })}
                       >
-                        Ctrl/⌘ + Enter
+                        {/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"} + Enter
                       </button>
                     </div>
                   </div>
 
-                  <div className="v2-setting-row">
+                  <div className="v2-setting-row" data-setting="autoTrace">
                     <div className="v2-setting-info">
                       <span className="v2-setting-label">{t(language, "settings.general.autoTrace")}</span>
                       <span className="v2-setting-desc">{t(language, "settings.general.autoTraceHint")}</span>
                     </div>
                     <button
                       type="button"
-                      role="switch"
+                      role="switch" aria-label={t(language, "settings.general.autoTrace")}
                       aria-checked={uiPrefs.auto_expand_trace}
                       className={uiPrefs.auto_expand_trace ? "v2-switch on" : "v2-switch"}
                       onClick={() =>
@@ -576,14 +681,14 @@ export function SettingsModal({
                     </button>
                   </div>
 
-                  <div className="v2-setting-row">
+                  <div className="v2-setting-row" data-setting="defaultGuides">
                     <div className="v2-setting-info">
                       <span className="v2-setting-label">{t(language, "settings.general.defaultGuides")}</span>
                       <span className="v2-setting-desc">{t(language, "settings.general.defaultGuidesHint")}</span>
                     </div>
                     <button
                       type="button"
-                      role="switch"
+                      role="switch" aria-label={t(language, "settings.general.defaultGuides")}
                       aria-checked={uiPrefs.default_citation_guides}
                       className={uiPrefs.default_citation_guides ? "v2-switch on" : "v2-switch"}
                       onClick={() =>
@@ -596,7 +701,7 @@ export function SettingsModal({
                     </button>
                   </div>
 
-                  <div className="v2-setting-row">
+                  <div className="v2-setting-row" data-setting="notify">
                     <div className="v2-setting-info">
                       <span className="v2-setting-label">
                         {t(language, "settings.general.notify")}
@@ -608,7 +713,7 @@ export function SettingsModal({
                     </div>
                     <button
                       type="button"
-                      role="switch"
+                      role="switch" aria-label={t(language, "settings.general.notify")}
                       aria-checked={uiPrefs.notify_on_complete}
                       className={uiPrefs.notify_on_complete ? "v2-switch on" : "v2-switch"}
                       onClick={() => void handleToggleDesktopNotify()}
@@ -623,12 +728,12 @@ export function SettingsModal({
                     <h4>{t(language, "settings.general.secDefaults")}</h4>
                   </div>
 
-                  <div className="v2-setting-row">
+                  <div className="v2-setting-row" data-setting="defaultWrite">
                     <div className="v2-setting-info">
                       <span className="v2-setting-label">{t(language, "settings.general.defaultWrite")}</span>
                       <span className="v2-setting-desc">{t(language, "settings.general.defaultWriteHint")}</span>
                     </div>
-                    <div className="v2-seg-pills">
+                    <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.general.defaultWrite")}>
                       {(
                         [
                           ["controlled_write", t(language, "settings.general.writeControlled")],
@@ -639,11 +744,8 @@ export function SettingsModal({
                           key={val}
                           type="button"
                           disabled={savingSafety}
-                          className={
-                            effectiveHarness.safety.default_permission_mode === val
-                              ? "v2-seg-pill active"
-                              : "v2-seg-pill"
-                          }
+                          aria-pressed={effectiveHarness.safety.default_permission_mode === val}
+                          className={effectiveHarness.safety.default_permission_mode === val ? "v2-seg-pill active" : "v2-seg-pill"}
                           onClick={() =>
                             void patchSafety(
                               { default_permission_mode: val },
@@ -657,14 +759,14 @@ export function SettingsModal({
                     </div>
                   </div>
 
-                  <div className="v2-setting-row">
+                  <div className="v2-setting-row" data-setting="defaultKbOnly">
                     <div className="v2-setting-info">
                       <span className="v2-setting-label">{t(language, "settings.general.defaultKbOnly")}</span>
                       <span className="v2-setting-desc">{t(language, "settings.general.defaultKbOnlyHint")}</span>
                     </div>
                     <button
                       type="button"
-                      role="switch"
+                      role="switch" aria-label={t(language, "settings.general.defaultKbOnly")}
                       disabled={savingSafety}
                       aria-checked={effectiveHarness.safety.default_strict_grounding}
                       className={
@@ -693,13 +795,13 @@ export function SettingsModal({
 
             {/* ---------- 2. 外观 ---------- */}
             {resolvedTab === "appearance" ? (
-              <div className="v2-settings-pane">
-                <div className="v2-setting-row">
+              <div className="v2-settings-pane st-appearance">
+                <div className="v2-setting-row" data-setting="theme">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.appearance.theme")}</span>
                     <span className="v2-setting-desc">{t(language, "settings.appearance.themeHint")}</span>
                   </div>
-                  <div className="v2-seg-pills">
+                  <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.theme")}>
                     {(
                       [
                         ["system", t(language, "settings.appearance.themeSystem")],
@@ -710,21 +812,28 @@ export function SettingsModal({
                       <button
                         key={val}
                         type="button"
+                        aria-pressed={themeMode === val}
                         className={themeMode === val ? "v2-seg-pill active" : "v2-seg-pill"}
                         onClick={() => onThemeModeChange(val)}
                       >
-                        {label}
+                        <span className={"st-sample " + val} aria-hidden="true">
+                          <span className="st-demo light"><i /><i /></span>
+                          <span className="st-demo dark"><i /><i /></span>
+                        </span>
+                        <span className="st-theme-label">{label}
+                          {themeMode === val && <CheckIcon width={14} height={14} />}
+                        </span>
                       </button>
                     ))}
                   </div>
                 </div>
 
-                <div className="v2-setting-row">
+                <div className="v2-setting-row" data-setting="font">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.appearance.font")}</span>
                     <span className="v2-setting-desc">{t(language, "settings.appearance.fontHint")}</span>
                   </div>
-                  <div className="v2-seg-pills">
+                  <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.font")}>
                     {(
                       [
                         ["sm", t(language, "settings.appearance.compact")],
@@ -735,6 +844,7 @@ export function SettingsModal({
                       <button
                         key={val}
                         type="button"
+                        aria-pressed={fontScale === val}
                         className={fontScale === val ? "v2-seg-pill active" : "v2-seg-pill"}
                         onClick={() => onFontScaleChange(val)}
                       >
@@ -744,12 +854,12 @@ export function SettingsModal({
                   </div>
                 </div>
 
-                <div className="v2-setting-row">
+                <div className="v2-setting-row" data-setting="codeFont">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.appearance.codeFont")}</span>
                     <span className="v2-setting-desc">{t(language, "settings.appearance.codeFontHint")}</span>
                   </div>
-                  <div className="v2-seg-pills">
+                  <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.codeFont")}>
                     {(
                       [
                         ["compact", t(language, "settings.appearance.compact")],
@@ -760,9 +870,8 @@ export function SettingsModal({
                       <button
                         key={val}
                         type="button"
-                        className={
-                          uiPrefs.code_font_scale === val ? "v2-seg-pill active" : "v2-seg-pill"
-                        }
+                        aria-pressed={uiPrefs.code_font_scale === val}
+                        className={uiPrefs.code_font_scale === val ? "v2-seg-pill active" : "v2-seg-pill"}
                         onClick={() => onUiPrefsChange({ code_font_scale: val })}
                       >
                         {label}
@@ -771,14 +880,15 @@ export function SettingsModal({
                   </div>
                 </div>
 
-                <div className="v2-setting-row">
+                <div className="v2-setting-row" data-setting="language">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.appearance.language")}</span>
                     <span className="v2-setting-desc">{t(language, "settings.appearance.languageHint")}</span>
                   </div>
-                  <div className="v2-seg-pills">
+                  <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.language")}>
                     <button
                       type="button"
+                      aria-pressed={language === "zh"}
                       className={language === "zh" ? "v2-seg-pill active" : "v2-seg-pill"}
                       onClick={() => onLanguageChange("zh")}
                     >
@@ -786,6 +896,7 @@ export function SettingsModal({
                     </button>
                     <button
                       type="button"
+                      aria-pressed={language === "en"}
                       className={language === "en" ? "v2-seg-pill active" : "v2-seg-pill"}
                       onClick={() => onLanguageChange("en")}
                     >
@@ -794,26 +905,24 @@ export function SettingsModal({
                   </div>
                 </div>
 
-                <div className="v2-setting-row">
+                <div className="v2-setting-row" data-setting="motion">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.appearance.motion")}</span>
                     <span className="v2-setting-desc">{t(language, "settings.appearance.motionHint")}</span>
                   </div>
-                  <div className="v2-seg-pills">
+                  <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.motion")}>
                     <button
                       type="button"
-                      className={
-                        uiPrefs.motion_pref === "system" ? "v2-seg-pill active" : "v2-seg-pill"
-                      }
+                      aria-pressed={uiPrefs.motion_pref === "system"}
+                      className={uiPrefs.motion_pref === "system" ? "v2-seg-pill active" : "v2-seg-pill"}
                       onClick={() => onUiPrefsChange({ motion_pref: "system" })}
                     >
                       {t(language, "settings.appearance.motionSystem")}
                     </button>
                     <button
                       type="button"
-                      className={
-                        uiPrefs.motion_pref === "reduced" ? "v2-seg-pill active" : "v2-seg-pill"
-                      }
+                      aria-pressed={uiPrefs.motion_pref === "reduced"}
+                      className={uiPrefs.motion_pref === "reduced" ? "v2-seg-pill active" : "v2-seg-pill"}
                       onClick={() => onUiPrefsChange({ motion_pref: "reduced" })}
                     >
                       {t(language, "settings.appearance.motionReduced")}
@@ -835,7 +944,8 @@ export function SettingsModal({
                 onRegistryUpdated={onModelRegistryUpdated}
                 partitions={partitions}
                 ragSettings={ragSettings}
-                initialSubTab={modelSubTab}
+                subTab={modelSubTab}
+                onSubTabChange={setModelSubTab}
                 initialRecallPartitionId={initialRecallPartitionId}
                 {...(onRagSettingsUpdated ? { onRagSettingsUpdated } : {})}
                 {...(onPartitionUpdated ? { onPartitionUpdated } : {})}
@@ -882,7 +992,7 @@ export function SettingsModal({
             {/* ---------- 8. 安全与权限 ---------- */}
             {resolvedTab === "security" ? (
               <div className="v2-settings-pane">
-                <div className="v2-setting-row">
+                <div className="v2-setting-row" data-setting="mode">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.security.mode")}</span>
                     <span className="v2-setting-desc">
@@ -912,14 +1022,14 @@ export function SettingsModal({
 
                 {canManage ? (
                   <>
-                    <div className="v2-setting-row">
+                    <div className="v2-setting-row" data-setting="webSearch">
                       <div className="v2-setting-info">
                         <span className="v2-setting-label">{t(language, "settings.security.webSearch")}</span>
                         <span className="v2-setting-desc">{t(language, "settings.security.webSearchHint")}</span>
                       </div>
                       <button
                         type="button"
-                        role="switch"
+                        role="switch" aria-label={t(language, "settings.security.webSearch")}
                         disabled={savingSafety}
                         aria-checked={effectiveHarness.safety.allow_web_search}
                         className={
@@ -938,14 +1048,14 @@ export function SettingsModal({
                       </button>
                     </div>
 
-                    <div className="v2-setting-row">
+                    <div className="v2-setting-row" data-setting="autoProfile">
                       <div className="v2-setting-info">
                         <span className="v2-setting-label">{t(language, "settings.security.autoProfile")}</span>
                         <span className="v2-setting-desc">{t(language, "settings.security.autoProfileHint")}</span>
                       </div>
                       <button
                         type="button"
-                        role="switch"
+                        role="switch" aria-label={t(language, "settings.security.autoProfile")}
                         disabled={savingSafety}
                         aria-checked={effectiveHarness.safety.auto_extract_profile_drafts}
                         className={
@@ -969,14 +1079,14 @@ export function SettingsModal({
                       </button>
                     </div>
 
-                    <div className="v2-setting-row">
+                    <div className="v2-setting-row" data-setting="autoAnnotate">
                       <div className="v2-setting-info">
                         <span className="v2-setting-label">{t(language, "settings.security.autoAnnotate")}</span>
                         <span className="v2-setting-desc">{t(language, "settings.security.autoAnnotateHint")}</span>
                       </div>
                       <button
                         type="button"
-                        role="switch"
+                        role="switch" aria-label={t(language, "settings.security.autoAnnotate")}
                         disabled={savingSafety}
                         aria-checked={effectiveHarness.safety.auto_approve_local_agent_annotations}
                         className={
@@ -1002,7 +1112,7 @@ export function SettingsModal({
                   </>
                 ) : null}
 
-                <div className="v2-setting-row">
+                <div className="v2-setting-row" data-setting="redlinesTitle">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.security.redlinesTitle")}</span>
                     <span className="v2-setting-desc">
@@ -1091,7 +1201,7 @@ export function SettingsModal({
                         <strong>非破坏性与零越权承诺</strong>
                       </div>
                       <div className="v2-st-detail-desc">
-                        绝不挂载整个家目录，绝不执行文件删除或任意 Shell 命令，绝不开放不可信第三方插件；外部 Agent 仅限只读与草稿级画像回流。
+                        禁止挂载整个主目录、删除文件、执行任意 Shell 命令和加载不可信插件。外部 Agent 可读取授权内容并提交画像草稿。
                       </div>
                     </div>
                   </div>

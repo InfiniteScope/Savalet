@@ -16,6 +16,7 @@ export type WebToolsErrorCode =
   | "TOO_MANY_REDIRECTS"
   | "REDIRECT_WITHOUT_LOCATION"
   | "HTTP_ERROR"
+  | "FEED_TOO_LARGE"
   | "UNSUPPORTED_CONTENT_TYPE"
   | "FETCH_FAILED";
 
@@ -41,6 +42,8 @@ export type WebDnsLookup = (hostname: string) => Promise<readonly WebDnsRecord[]
 export interface WebToolsOptions {
   fetch_impl?: typeof fetch;
   dns_lookup?: WebDnsLookup;
+  /** Local matching against fixed public feeds. No query sent to feed hosts. */
+  feed_search?: (topics: readonly string[]) => Promise<SearchResult[]>;
 }
 
 const MAX_REDIRECTS = 3;
@@ -528,7 +531,7 @@ function buildSearchEvidence(result: SearchResult, index: number): Evidence {
   };
 }
 
-function createService(config: WebToolsConfig, options: WebToolsOptions = {}): WebToolsService {
+function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
   if (!config || typeof config !== "object") {
     throw new WebToolsError("CONFIG_ERROR", "缺少 WebToolsConfig");
   }
@@ -646,6 +649,7 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}): W
         );
       } catch (error) {
         if (error instanceof WebToolsError) throw error;
+        if (controller.signal.aborted) throw new WebToolsError("TIMEOUT", "网页抓取超时");
         throw new WebToolsError("FETCH_FAILED", "无法连接目标网站");
       }
 
@@ -673,7 +677,7 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}): W
     }
   }
 
-  async function fetchDocument(rawUrl: string): Promise<FetchDocument> {
+  async function fetchDocument(rawUrl: string, feed: boolean | "catalog" = false): Promise<FetchDocument> {
     assertEnabled();
     if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
       throw new WebToolsError("INVALID_URL", "URL 不能为空");
@@ -685,6 +689,7 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}): W
       const target = await validateTarget(current);
       const hop = await requestHop(target.url, deadline);
       if (isRedirectStatus(hop.response.status)) {
+        if (feed) throw new WebToolsError("INVALID_URL", "订阅源不接受重定向");
         if (redirect >= MAX_REDIRECTS) {
           throw new WebToolsError("TOO_MANY_REDIRECTS", `重定向超过 ${MAX_REDIRECTS} 次`);
         }
@@ -704,7 +709,9 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}): W
         .split(";")[0]!
         .trim()
         .toLowerCase();
-      if (contentType.length > 0 && !HTML_CONTENT_TYPES.has(contentType) && !TEXT_CONTENT_TYPES.has(contentType)) {
+      if (feed === "catalog" ? contentType !== "application/json"
+          : feed ? !["application/atom+xml", "application/rss+xml", "text/xml", "application/xml", "text/html"].includes(contentType)
+          : contentType.length > 0 && !HTML_CONTENT_TYPES.has(contentType) && !TEXT_CONTENT_TYPES.has(contentType)) {
         throw new WebToolsError(
           "UNSUPPORTED_CONTENT_TYPE",
           `不支持的内容类型：${contentType}`,
@@ -780,6 +787,28 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}): W
     };
   }
 
+  // Fixed public snapshot. Filter size and freshness locally. Never interpret
+  // active-parameter suffixes (e.g. 24B-A2B) as total model size.
+  async function modelCatalog(size: number | undefined): Promise<SearchResult[]> {
+    const doc = await fetchDocument("https://huggingface.co/api/models?pipeline_tag=text-generation&sort=downloads&direction=-1&limit=200&expand[]=lastModified&expand[]=createdAt", "catalog");
+    const rows: unknown = JSON.parse(doc.text);
+    if (!Array.isArray(rows) || doc.truncated) return [];
+    const picks = new Map<string, SearchResult>();
+    for (const row of rows.slice(0, 200)) {
+      if (typeof row?.id !== "string" || !/^[\w-]{1,64}\/[\w][\w.-]{1,120}$/.test(row.id) ||
+          typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt))) continue;
+      const total = /[-_](\d+(?:\.\d+)?)B(?:[-_]|$)/i.exec(row.id);
+      if (!total || /[-_]A\d+(?:\.\d+)?B|[-_]\d+x\d+|embedding|reranker|[-_]base\b/i.test(row.id)) continue;
+      const params = Number(total[1]);
+      if (params <= 0 || (size ? Math.abs(params - size) > size * 0.25 : params > 4)) continue;
+      const family = row.id.replace(/[-_](?:GGUF|GPTQ|AWQ|MLX|Int[48])\b.*/i, "").toLowerCase();
+      const date = new Date(row.createdAt).toISOString().slice(0, 10);
+      if (!picks.has(family)) picks.set(family, { title: row.id, url: "https://huggingface.co/" + row.id,
+        snippet: date + " 创建于 Hugging Face 的文本生成模型仓库。名称标称 " + params + "B。" });
+    }
+    return [...picks.values()].sort((a, b) => b.snippet.localeCompare(a.snippet)).slice(0, 5);
+  }
+
   async function searchRelated(
     ctx: RequestContext,
     localTopics: readonly string[],
@@ -798,20 +827,32 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}): W
     // 只发送经过清洗的主题词，不把本地原文、路径或密钥带到站外。
     const query = topics.join(" ").slice(0, 200);
     const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-    let document: FetchDocument;
+    let parsed: SearchResult[] = [];
     try {
-      document = await fetchDocument(searchUrl);
+      const document = await fetchDocument(searchUrl);
+      parsed = parseSearchResults(document.text, document.finalUrl);
+      if (document.truncated) warnings.push("WEB_SEARCH_RESPONSE_TRUNCATED");
     } catch (error) {
       const code = error instanceof WebToolsError ? error.code : "FETCH_FAILED";
-      return { evidences: [], warnings: [`WEB_SEARCH_FAILED:${code}`] };
+      warnings.push(`WEB_SEARCH_FAILED:${code}`);
     }
 
-    const parsed = parseSearchResults(document.text, document.finalUrl);
-    if (parsed.length === 0) {
-      return {
-        evidences: [],
-        warnings: ["WEB_SEARCH_EMPTY_RESULTS", "EXTERNAL_EVIDENCE_UNTRUSTED"],
-      };
+    const catalog = /^small language models (?:([1-9](?:\.\d)?)B )?local inference recent releases$/.exec(query);
+    if (!parsed.length && ctx?.viewer?.role === "owner" && catalog) {
+      try {
+        parsed = await modelCatalog(catalog[1] ? Number(catalog[1]) : undefined);
+        if (parsed.length) warnings.push("WEB_SEARCH_CATALOG_FALLBACK");
+      } catch {
+        warnings.push("WEB_CATALOG_UNAVAILABLE");
+      }
+    }
+    if (!parsed.length && ctx?.viewer?.role === "owner" && options.feed_search && !catalog) {
+      try {
+        parsed = (await options.feed_search(topics)).slice(0, 5);
+        if (parsed.length) warnings.push("WEB_SEARCH_FEED_FALLBACK");
+      } catch {
+        warnings.push("WEB_FEED_UNAVAILABLE");
+      }
     }
 
     const evidences: Evidence[] = [];
@@ -834,19 +875,49 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}): W
       };
     }
     warnings.push("WEB_SEARCH_RESULTS_UNTRUSTED", "EXTERNAL_EVIDENCE_UNTRUSTED");
-    if (document.truncated) warnings.push("WEB_SEARCH_RESPONSE_TRUNCATED");
     if (ctx?.viewer?.role !== "owner" && ctx?.viewer?.role !== "guest") {
       warnings.push("WEB_SEARCH_CONTEXT_INVALID");
     }
     return { evidences, warnings: uniqueStrings(warnings) };
   }
 
-  return { fetchUrl, searchRelated };
+  return { fetchUrl, searchRelated, fetchDocument };
+}
+
+/** 固定公开学科，不将个人兴趣、画像或知识库内容发给第三方。 */
+export async function fetchArxivFeed(config: WebToolsConfig, page: "atom" | "ai" | "lg", options: WebToolsOptions = {}) {
+  const source = page === "ai" ? "https://arxiv.org/list/cs.AI/recent?show=100"
+    : page === "lg" ? "https://arxiv.org/list/cs.LG/recent?show=100"
+    : "https://rss.arxiv.org/atom/cs.AI+cs.LG+cs.MA";
+  const service = createService({ ...config, max_response_bytes: Math.min(config.max_response_bytes, 2_097_152) }, options);
+  const doc = await service.fetchDocument(source, true);
+  if (doc.truncated) throw new WebToolsError("FEED_TOO_LARGE", "订阅源超出响应上限");
+  return doc.text;
+}
+
+export const BLOG_FEEDS = {
+  huggingface: { name: "Hugging Face", feed: "https://huggingface.co/blog/feed.xml", prefix: "/blog/" },
+  cloudflare: { name: "Cloudflare", feed: "https://blog.cloudflare.com/rss/", prefix: "/" },
+  github: { name: "GitHub", feed: "https://blog.github.com/feed/", prefix: "/" },
+} as const;
+
+export type BlogSource = keyof typeof BLOG_FEEDS;
+
+/** 仅允许固定订阅源或同站文章。沿用 DNS、响应大小、超时检查并拒绝跳转。 */
+export async function fetchBlogDocument(config: WebToolsConfig, source: BlogSource, article?: string, options: WebToolsOptions = {}) {
+  const site = BLOG_FEEDS[source];
+  const url = new URL(article ?? site.feed);
+  if (url.origin !== new URL(site.feed).origin || url.username || url.password ||
+      !url.pathname.startsWith(site.prefix) || url.search || url.hash) throw new WebToolsError("INVALID_URL", "不是受支持的博客地址");
+  const service = createService({ ...config, block_private_networks: true,
+    max_response_bytes: Math.min(config.max_response_bytes, 2_097_152) }, options);
+  return service.fetchDocument(url.href, true);
 }
 
 export function createWebToolsService(
   config: WebToolsConfig,
   options: WebToolsOptions = {},
 ): WebToolsService {
-  return createService(config, options);
+  const { fetchUrl, searchRelated } = createService(config, options);
+  return { fetchUrl, searchRelated };
 }

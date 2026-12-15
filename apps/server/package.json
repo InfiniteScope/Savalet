@@ -27,6 +27,7 @@
     "@savalet/profile-user": "workspace:*",
     "@savalet/tool-runtime": "workspace:*",
     "@savalet/web-tools": "workspace:*",
+    "@xmldom/xmldom": "0.8.15",
     "jszip": "^3.10.2",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^6.5.438"

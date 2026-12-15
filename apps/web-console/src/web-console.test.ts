@@ -21,6 +21,8 @@ import { buildAgentStarter, STARTER_AGENTS } from "./client/lib/mission-control.
 import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
 import { createAtlasPhysicsState, stepAtlasPhysics } from "./client/lib/atlas-physics.ts";
 import { computeCitationGuides } from "./client/lib/citation-guides.ts";
+import { settingsDestinations } from "./client/lib/settings-search.ts";
+import { highlight } from "./client/lib/syntax.ts";
 import { normalizeMarkdownSource, parseInline, parseMarkdown } from "./client/lib/markdown.ts";
 import { groupSessions, nextSessionGroupMode } from "./client/lib/session-grouping.ts";
 import {
@@ -136,8 +138,8 @@ test("official plugin settings and mission control are wired into the existing o
   assert.match(settings, /resolvedTab === "plugins" && canManage/);
   assert.match(plugins, /role="switch"[\s\S]*?disabled=\{!plugin.toggleable/);
   assert.match(plugins, /patchAdminPlugin\(plugin.id/);
-  assert.match(telemetry, /协作驾驶舱/);
-  assert.match(telemetry, /调用监测与日志/);
+  assert.match(telemetry, /协作概览/);
+  assert.match(telemetry, /用量与日志/);
   assert.match(mission, /navigator.clipboard.writeText\(prompt\)/);
   assert.match(mission, /onReview\(id\)/);
 });
@@ -291,7 +293,7 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   const profileView = clientSource("components/ProfileView.tsx");
   assert.match(profileView, /用户画像/);
   assert.match(profileView, /添加偏好/);
-  assert.match(profileView, /刷新归纳/);
+  assert.match(profileView, /更新画像/);
   assert.match(profileView, /采纳/);
   assert.match(profileView, /永久忽略/);
   assert.match(profileView, /包含待审建议/);
@@ -674,7 +676,7 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
   assert.match(atlasView, /语义主题/);
   assert.match(atlasView, /分区结构/);
   assert.match(atlasView, /分区 \+ 语义/);
-  assert.match(atlasView, /IN FOCUS/);
+  assert.match(atlasView, /当前节点/);
   assert.match(atlasView, /图谱选项/);
   assert.match(atlasView, /图层与聚焦/);
   assert.match(atlasView, /动效与引力/);
@@ -852,7 +854,7 @@ test("composer bar exposes owner-only knowledge-only strict grounding switch", (
   assert.match(app, /通用知识回答 · 未命中本地文档/);
 
   const profileView = clientSource("components/ProfileView.tsx");
-  assert.match(profileView, /0-LLM 增量归纳/);
+  assert.match(profileView, /本地归纳/);
   assert.match(profileView, /数学建模与科研/);
   assert.match(profileView, /开源与工程/);
 });
@@ -872,7 +874,7 @@ test("redesigned User Profile workbench exposes 7 categories, terminology builde
     "默认计算机/电子信息语境",
     "手动设定立即生效且优先于系统归纳",
     "转为手动保护",
-    "自动演进",
+    "自动归纳",
     "待审建议",
     "永久忽略",
     "演化更新",
@@ -898,7 +900,7 @@ test("redesigned User Profile workbench exposes 7 categories, terminology builde
   assert.match(app, /<ProfileView/);
   assert.match(app, /handleUpdateProfileEntry/);
   assert.match(app, /handleRestoreProfileEntry/);
-  assert.match(app, /捕捉到偏好建议/);
+  assert.match(app, /aria-label="偏好建议"/);
   assert.match(
     app,
     /<span className="v2-nav-pill">\s*\{t\(language,\s*"nav\.pendingCount",\s*\{\s*n:\s*draftProfileCount\s*\}\)\}\s*<\/span>/,
@@ -1495,6 +1497,30 @@ test("composer bar wires owner-only Chat/Work mode switcher and escalation metad
   assert.match(app, /Chat → Work/);
 });
 
+test("PTY input respects the 8 KiB byte limit without splitting Unicode", async () => {
+  const { terminalInputChunks } = await import("./client/lib/terminalInput.ts");
+  const input = "x".repeat(8191) + "中🚀".repeat(5000) + "\x1b[A\r";
+  const chunks = Array.from(terminalInputChunks(input));
+  assert.equal(chunks.join(""), input);
+  assert.ok(chunks.every(s => s.isWellFormed() && Buffer.byteLength(s) <= 8192));
+});
+
+test("write warnings explain OS failures even for saved conversations and suppress raw preview text", async () => {
+  const { writeFailureLabel } = await import("./client/lib/writeFailure.ts");
+  const warning = "TOOL_FAILED:local_notes.write";
+  const step = { tool_name: "local_notes.write", status: "failed" as const, call_id: "1", label: "", summary: "" };
+  const preview = JSON.stringify({ reason_code: "WRITE_FAILED", error_detail: {
+    stage: "parent_mkdir", code: "EPERM", message: "private-root",
+  } });
+  const label = writeFailureLabel(warning, [{ ...step, preview }]);
+  assert.match(label, /创建目录.*EPERM.*系统拒绝/);
+  assert.doesNotMatch(label, /private-root/);
+  const low = writeFailureLabel(warning, [{ ...step, preview: preview.replace("private-root", "WINDOWS_LOW_INTEGRITY") }]);
+  assert.match(low, /Windows 低完整性/);
+  assert.match(writeFailureLabel(warning, [{ ...step, preview: "{" }]), /写入失败/);
+  assert.equal(writeFailureLabel("OTHER"), "OTHER");
+});
+
 test("desktop-only TerminalDock and verifier approval dialog stay strict-CSP compliant", () => {
   const api = clientSource("lib/api.ts");
   assert.match(api, /\/api\/admin\/verifier\/confirm/);
@@ -1536,4 +1562,65 @@ test("frameless desktop window controls, real zh/en i18n, and placeholder settin
 
   const panels = clientSource("components/HarnessSettingsPanels.tsx");
   assert.match(panels, /resetHarnessSettings\("orchestration"\)/);
+});
+
+test("Agent language fences preserve source, syntax tokens are text and spans only", () => {
+  const blocks = parseMarkdown("~~~c# filename=Main.cs\nclass Example {}\n~~~\n\n~~~ts:app.ts\nconst n = 2;");
+  assert.deepEqual(blocks, [
+    { kind: "code", lang: "c#", code: "class Example {}" },
+    { kind: "code", lang: "ts", code: "const n = 2;" },
+  ]);
+  assert.equal((parseMarkdown("~~~index.html\n<h1>Hi</h1>\n~~~")[0] as { lang: string }).lang, "html");
+  const samples = [
+    ["tsx", "const answer: number = 42;"], ["py", "def f(): return True"], ["rs", "fn main() {}"],
+    ["ps1", "Get-Content -Path file.txt"], ["html", "<script>alert(1)</script>"], ["json", '{"value":1}'],
+    ["diff", "+ changed"], ["c++", "int main() {}"],
+  ];
+  type Node = NonNullable<ReturnType<typeof highlight>>[number];
+  function flatten(node: Node): string {
+    if (node.type === "text") return node.value;
+    assert.equal(node.type, "element");
+    assert.equal(node.tagName, "span");
+    return node.children.map(flatten).join("");
+  }
+  for (const [lang, source] of samples) {
+    const nodes = highlight(lang, source);
+    assert.ok(nodes?.some(node => node.type === "element"), lang);
+    assert.equal(nodes?.map(flatten).join(""), source);
+  }
+  assert.equal(highlight("unknown", "foo"), undefined);
+  assert.equal(highlight("js", "x".repeat(60001)), undefined);
+});
+
+test("workbench keeps continuous corners, neutral controls and accessible trend navigation", () => {
+  const css = clientSource("styles.css");
+  assert.match(css, /::-webkit-scrollbar-thumb/);
+  assert.match(css, /scrollbar-width: thin/);
+  assert.match(css, /font-variant-numeric: tabular-nums/);
+  assert.doesNotMatch(css, /text-transform:\s*uppercase|box-shadow:\s*0 0 0 [1-9]px var\(--accent/);
+  const view = clientSource("components/TelemetryView.tsx");
+  assert.match(view, /tel-denied-stripes/);
+  assert.match(view, /tel-crosshair/);
+  assert.match(view, /role="slider"[\s\S]*?aria-valuetext=[\s\S]*?ArrowLeft[\s\S]*?ArrowRight/);
+  const groups = clientSource("components/KnowledgeOrgPanel.tsx");
+  assert.match(groups, /className="korg-use"[\s\S]*?aria-pressed=\{isCurrentChat\}/);
+  assert.match(groups, /id="detail-group-select"/);
+  assert.match(groups, /aria-expanded=\{manageGroup === group.id\}/);
+});
+
+test("settings search locates individual controls, routes models and respects guest visibility", () => {
+  assert.deepEqual(settingsDestinations("  ", "zh", true), []);
+  assert.equal(settingsDestinations("只读", "zh", true)[0]?.id, "defaultWrite");
+  assert.equal(settingsDestinations("代码 字号", "zh", true)[0]?.id, "codeFont");
+  assert.equal(settingsDestinations("重排", "zh", true)[0]?.id, "rerank");
+  assert.equal(settingsDestinations("RECALL test", "en", true)[0]?.id, "recall");
+  assert.equal(settingsDestinations("Dark", "en", false)[0]?.id, "theme");
+  for (const term of ["画像", "联网", "只读", "rerank", "embedding", "notify", "LLM"]) {
+    assert.deepEqual(settingsDestinations(term, "zh", false), []);
+  }
+  const modal = clientSource("components/SettingsModal.tsx");
+  for (const term of ["代码", "语言", "写入", "动效", "发送", "轨迹", "通知", "辅助线", "批注", "联网", "画像", "知识库"]) {
+    const hit = settingsDestinations(term, "zh", true)[0];
+    assert.ok(hit && modal.includes(`data-setting="${hit.id}"`), term);
+  }
 });

@@ -1,0 +1,297 @@
+import { strict as assert } from "node:assert";
+import { test } from "node:test";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createMockSavaletdClient } from "@savalet/contracts";
+import { MockLlmGateway } from "@savalet/llm-gateway";
+import { createUserProfileService, parseInterestStatement } from "@savalet/profile-user";
+import { fetchArxivFeed, fetchBlogDocument } from "@savalet/web-tools";
+import { Discovery, searchRecentPosts, parseBlogFeed, parseArxiv, parseRecent, interestWeights, suggestedTopics } from "./discovery.ts";
+import { createSavaletServer, normalizeAppConfig } from "./index.ts";
+
+const config = { enabled: true, timeout_ms: 4000, max_response_bytes: 524288, block_private_networks: true };
+const settings = { action: "settings", topics: ["强化学习", "Agent 工程"], daily: false };
+function entry(id: string, title: string) {
+  return `<entry><id>http://arxiv.org/abs/${id}</id><title>${title}</title>
+    <summary>Machine learning</summary><author><name>Example</name></author></entry>`;
+}
+const feed = '<feed xmlns="http://www.w3.org/2005/Atom">' +
+  entry("2612.12341v1", "Reinforcement Learning for Agents") +
+  entry("2612.12341v2", "Reinforcement Learning for Agents") +
+  entry("2612.12342", "Language agents") + entry("2612.12343", "Other") + "</feed>";
+
+test("feed accepts only arXiv ids, merges versions, rejects DTD and malformed sources", () => {
+  assert.equal(parseArxiv(feed).length, 3);
+  assert.throws(() => parseArxiv("<!DOCTYPE feed><feed/>"));
+  assert.throws(() => parseArxiv("<html/>"));
+  assert.throws(() => parseArxiv('<feed><entry><id>https://example.org/abs/2612.12345</id></entry></feed>'));
+  assert.equal(parseRecent(`<dt><a href="/abs/2612.12345"></a></dt><dd>
+    <div class="list-title mathjax"><span>Title:</span>Agents</div></dd>`)[0]?.title, "Agents");
+});
+
+test("interest suggestions exclude unreviewed, scoped and mined preferences", () => {
+  const p = { origin: "explicit", scope: "global", category: "interest", status: "active", value: "强化学习" };
+  assert.deepEqual(suggestedTopics([p, { ...p, status: "draft", value: "推理" },
+    { ...p, scope: "private", value: "大模型" }, { ...p, origin: "inferred", value: "Agent 工程" }]), ["强化学习"]);
+});
+
+test("owner chat → draft → review → local recap and Discovery, with no automatic subscription", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "memory-discovery-"));
+  const env = { SAVALET_OWNER_TOKEN: "memory-test-owner" };
+  const llm = new MockLlmGateway({ handler: () => ({ text: "这个方向里，你最想探索什么？" }) });
+  const profile = createUserProfileService({ storage_path: join(cwd, "profile.json"), llm });
+  let searches = 0;
+  const ipc = createMockSavaletdClient();
+  const app = await createSavaletServer({ cwd, env, llm, services: { profile_user: profile },
+    ipc: { ...ipc, searchIndex: async args => { searches++; return ipc.searchIndex(args); } },
+    config: normalizeAppConfig({ deployment: { mode: "local" }, storage: { data_dir: cwd },
+      local_admin: { enabled: true }, workspaces: [] }, env) });
+  t.after(async () => { await app.close(); rmSync(cwd, { recursive: true, force: true }); });
+  const { port } = await app.listen(0, "127.0.0.1");
+  const api = async (path: string, body?: object) => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/${path}`, {
+      headers: { authorization: "Bearer " + env.SAVALET_OWNER_TOKEN, "content-type": "application/json" },
+      ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const chat = (message: string) => api("chat", { message, permission_mode: "controlled_write" });
+  const first = await chat("我最近在关注强化学习、Agent工程。");
+  assert.equal(first.profile_hints?.[0]?.category, "interest");
+  assert.equal(llm.callCount, 1);
+  assert.deepEqual((await api("admin/discovery")).suggestions, []);
+  assert.doesNotMatch((await chat("我最近在关注什么？")).answer.text, /强化学习/);
+  await api("admin/profile/confirm", { entry_id: first.profile_hints[0].entry_id });
+  assert.match((await chat("你记得我什么？")).answer.text, /近期关注.*强化学习/);
+  assert.match((await chat("我对什么感兴趣？")).answer.text, /强化学习/);
+  const discovered = await api("admin/discovery");
+  assert.deepEqual(discovered.suggestions, ["强化学习", "Agent 工程"]);
+  assert.deepEqual(discovered.topics, []);
+  assert.equal(discovered.daily, false);
+  assert.match((await chat("请记住：我对上下文工程感兴趣。")).answer.text, /已记住/);
+  assert.equal(llm.callCount, 1);
+  assert.equal(searches, 0);
+  assert.ok((await api("admin/discovery")).suggestions.includes("上下文工程"));
+  await api("chat", { message: "记住：我对大模型感兴趣。", permission_mode: "read_only" });
+  assert.ok(!(await api("admin/discovery")).suggestions.includes("大模型"));
+  const basis = await chat("这些偏好是怎么来的？");
+  assert.match(basis.answer.text, /草稿经确认/);
+  assert.match(basis.answer.text, /主动保存/);
+  assert.doesNotMatch(basis.answer.text, /大模型/);
+  assert.equal(basis.answer.usage.model_calls, 0);
+  const nickname = await chat("以后叫我小岚吧");
+  assert.match(nickname.profile_hints[0].value, /称呼我为小岚$/);
+  assert.doesNotMatch((await chat("你记得我什么？")).answer.text, /小岚/);
+  await api("admin/profile/confirm", { entry_id: nickname.profile_hints[0].entry_id });
+  const change = await chat("以后请叫我小林");
+  assert.match((await chat("你记得我什么？")).answer.text, /小岚/);
+  await api("admin/profile/confirm", { entry_id: change.profile_hints[0].entry_id });
+  const updated = await chat("你记得我什么？");
+  assert.match(updated.answer.text, /小林/);
+  assert.doesNotMatch(updated.answer.text, /小岚/);
+  assert.equal(llm.callCount, 3);
+});
+
+test("manual by default, coalesces refresh, preserves feedback across restart", async t => {
+  const root = mkdtempSync(join(tmpdir(), "discover-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "discover.json");
+  let calls = 0;
+  const d = new Discovery(config, file, async () => { calls++; return feed; });
+  d.start();
+  assert.equal(d.update({ ...settings, daily: true, topics: [] }), false);
+  assert.ok(d.update(settings));
+  assert.equal(calls, 0);
+  await Promise.all([d.refresh(), d.refresh()]);
+  assert.equal(calls, 1);
+  assert.deepEqual(d.view().papers.map(p => p.id), ["2612.12341", "2612.12342"]);
+  assert.equal(d.update({ action: "mark", id: "__proto__", mark: "saved" }), false);
+  assert.ok(d.update({ action: "mark", id: "2612.12341", mark: "saved" }));
+  d.close();
+  const restored = new Discovery(config, file);
+  assert.equal(restored.view().papers[0]?.mark, "saved");
+  restored.close();
+});
+
+test("daily starts only when opted in and respects network switch and throttling", async () => {
+  const d = new Discovery(config, undefined, async () => { throw Object.assign(new Error(), { status: 429 }); });
+  assert.equal(d.update({ ...settings, daily: true }), true);
+  await d.refresh();
+  assert.equal(d.view().issue, "limited");
+  d.close();
+  const off = new Discovery({ ...config, enabled: false });
+  assert.equal(off.update({ ...settings, daily: true }), false);
+  assert.equal(off.view().issue, "disabled");
+  await assert.rejects(fetchArxivFeed(config, "atom", { dns_lookup: async () => ["127.0.0.1"] }), { code: "PRIVATE_NETWORK_BLOCKED" });
+});
+
+test("daily digest checks once per local day, retains saved records on outage and never transmits interests", async t => {
+  const root = mkdtempSync(join(tmpdir(), "digest-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "discovery.json");
+  let requests = 0;
+  const load = async (cfg: typeof config, page: "atom" | "ai" | "lg") => {
+    requests++;
+    return fetchArxivFeed(cfg, page, {
+      dns_lookup: async () => ["8.8.8.8"],
+      fetch_impl: async url => {
+        assert.equal(String(url), "https://rss.arxiv.org/atom/cs.AI+cs.LG+cs.MA");
+        return new Response(feed, { headers: { "Content-Type": "application/atom+xml" } });
+      },
+    });
+  };
+  const first = new Discovery(config, file, load);
+  assert.ok(first.update({ ...settings, daily: true }));
+  await first.refresh();
+  assert.deepEqual(first.summary(), { daily: true, count: 2 });
+  first.update({ action: "mark", id: "2612.12341", mark: "saved" });
+  assert.equal(first.summary().count, 1);
+  first.close();
+  const second = new Discovery(config, file, load);
+  second.start();
+  await second.refresh();
+  second.close();
+  assert.equal(requests, 1);
+  const stored = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...stored, checked_at: "2000-01-01T00:00:00Z" }));
+  const offline = new Discovery(config, file, async () => { throw new Error("offline"); });
+  offline.start();
+  await offline.refresh();
+  assert.equal(offline.view().issue, "unavailable");
+  assert.equal(offline.view().papers[0]?.mark, "saved");
+  offline.close();
+});
+
+test("discovery requires direct local owner, rejects forwarded, cross-origin and server requests", async t => {
+  for (const mode of ["local", "server"]) {
+    const cwd = mkdtempSync(join(tmpdir(), "discovery-api-"));
+    const env = { SAVALET_OWNER_TOKEN: "discovery-test-owner" };
+    const app = await createSavaletServer({ cwd, env, ipc: createMockSavaletdClient(),
+      config: normalizeAppConfig({ deployment: { mode }, storage: { data_dir: cwd }, local_admin: { enabled: true } }, env) });
+    t.after(async () => { await app.close(); rmSync(cwd, { recursive: true, force: true }); });
+    const { port } = await app.listen(0, "127.0.0.1");
+    const url = "http://127.0.0.1:" + port + "/api/admin/discovery";
+    const headers = { authorization: "Bearer " + env.SAVALET_OWNER_TOKEN, "content-type": "application/json" };
+    assert.equal((await fetch(url, { headers })).status, mode === "local" ? 200 : 403);
+    assert.ok((await fetch(url)).status >= 400);
+    assert.equal((await fetch(url, { headers: { ...headers, "x-real-ip": "127.0.0.1" } })).status, 403);
+    assert.equal((await fetch(url, { method: "POST", headers: { ...headers, origin: "https://other.test" },
+      body: JSON.stringify(settings) })).status, 403);
+  }
+});
+
+const blogFeed = `<rss version="2.0"><channel>
+  <item><title>Reinforcement learning for agents</title><link>https://huggingface.co/blog/agents</link>
+  <description><![CDATA[<p>Offline RL for agents.</p>]]></description></item>
+  <item><title>Invalid</title><link>https://huggingface.co.evil.example/blog/agents</link></item>
+  <item><title>Private</title><link>http://127.0.0.1/blog/agents</link></item>
+  <item><title>Other path</title><link>https://huggingface.co/user</link></item>
+</channel></rss>`;
+
+test("blogs only accept fixed public origins, with no redirects, entities or arbitrary targets", async () => {
+  const items = parseBlogFeed("huggingface", blogFeed);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].summary, "Offline RL for agents.");
+  assert.throws(() => parseBlogFeed("huggingface", "<!DOCTYPE rss>" + blogFeed));
+  assert.throws(() => parseBlogFeed("github", blogFeed));
+  await assert.rejects(fetchBlogDocument(config, "github", "https://example.com/"), { code: "INVALID_URL" });
+  await assert.rejects(fetchBlogDocument({ ...config, block_private_networks: false }, "github", undefined,
+    { dns_lookup: async () => ["127.0.0.1"] }), { code: "PRIVATE_NETWORK_BLOCKED" });
+  await assert.rejects(fetchBlogDocument(config, "cloudflare", undefined, {
+    dns_lookup: async () => ["8.8.8.8"],
+    fetch_impl: async () => new Response(null, { status: 302, headers: { Location: "https://example.com/" } }),
+  }), { code: "INVALID_URL" });
+});
+
+test("subscription is opt-in, isolates source outages and summarizes a stored article on demand", async () => {
+  let feeds = 0;
+  let reads = 0;
+  const discovery = new Discovery(config, undefined, async () => feed, async (cfg, source, article) => {
+    if (!article) feeds++;
+    if (source !== "huggingface") throw new Error("offline");
+    return fetchBlogDocument(cfg, source, article, {
+      dns_lookup: async () => ["8.8.8.8"],
+      fetch_impl: async url => {
+        if (!article) {
+          assert.equal(String(url), "https://huggingface.co/blog/feed.xml");
+          return new Response(blogFeed, { headers: { "Content-Type": "application/rss+xml" } });
+        }
+        reads++;
+        assert.equal(String(url), "https://huggingface.co/blog/agents");
+        const html = "<main><nav>PRIVATE_NAV</nav>" + "RL for models. ".repeat(1200)
+          + '<div data-target="DiscussionEvents">COMMENTS</div><article>unrelated</article></main>';
+        return new Response(html, { headers: { "Content-Type": "text/html" } });
+      },
+    });
+  });
+  discovery.update(settings);
+  await discovery.refresh();
+  assert.equal(feeds, 0);
+  assert.equal(discovery.update({ ...settings, blogs: "true" }), false);
+  discovery.update({ ...settings, blogs: true });
+  await discovery.refresh();
+  assert.equal(feeds, 3);
+  assert.deepEqual(discovery.view().unavailable_sources, ["Cloudflare", "GitHub"]);
+  assert.equal(discovery.view().papers.length, 3);
+  const article = discovery.view().papers.find(p => p.blog)!;
+  assert.ok(article.blog);
+  const gateway = new MockLlmGateway({ handler: () => ({ text: "## 结论" }) });
+  assert.equal(await discovery.summarize("https://example.com", gateway, false), null);
+  assert.equal(await discovery.summarize("2612.12341", gateway, false), null);
+  assert.equal(reads, 0);
+  const pending = discovery.summarize(article.id, gateway, false);
+  await assert.rejects(discovery.summarize(article.id, gateway, false), /SUMMARY_BUSY/);
+  assert.deepEqual(await pending, { body: "## 结论", partial: true });
+  assert.equal(reads, 1);
+  assert.equal(gateway.callCount, 1);
+  const { envelope, options } = gateway.calls[0];
+  assert.equal(options.tools, undefined);
+  const data = JSON.parse(envelope.dynamic_suffix[0]);
+  assert.match(data.text, /RL for models/);
+  assert.doesNotMatch(data.text, /PRIVATE_NAV|COMMENTS|unrelated/);
+  assert.equal(data.text.length, 16000);
+  assert.deepEqual(Object.keys(data).sort(), ["text", "title"]);
+  discovery.update({ action: "mark", id: article.id, mark: "saved" });
+  discovery.update({ ...settings, blogs: false });
+  assert.equal(discovery.view().papers.find(p => p.blog)?.mark, "saved");
+  discovery.close();
+});
+
+test("local Discovery ranking follows confirmed current interests and pins without changing subscriptions", async () => {
+  const d = new Discovery(config, undefined, async () => "<feed>" +
+    entry("2612.12341", "Reinforcement Learning") + entry("2612.12342", "Language agents") + "</feed>");
+  assert.ok(d.update(settings));
+  await d.refresh();
+  const now = Date.parse("2026-12-01");
+  const profile = ["我最近在研究强化学习。", "我长期关注Agent工程。"].map(text => ({
+    ...parseInterestStatement(text)!, status: "active", origin: "inferred",
+    evidence: { excerpt: text }, last_seen_at: new Date(now).toISOString(),
+  })) as import("@savalet/contracts").UserProfileEntry[];
+  const later = now + 30 * 86400000;
+  assert.equal(d.view(interestWeights(profile, now)).papers[0]?.id, "2612.12341");
+  assert.equal(interestWeights(profile, now + 15 * 86400000).get("强化学习"), 1.5);
+  assert.deepEqual([...interestWeights(profile, later).keys()], ["Agent 工程"]);
+  assert.equal(d.view(interestWeights(profile, later)).papers[0]?.id, "2612.12342");
+  profile[0]!.pinned = true;
+  assert.equal(d.view(interestWeights(profile, later)).papers[0]?.id, "2612.12341");
+  assert.deepEqual(d.view().topics, settings.topics);
+  assert.equal(d.view().daily, false);
+});
+
+test("public news fallback filters by topic and date and tolerates partial feed outages", async () => {
+  let calls = 0;
+  const load = async (_: unknown, source: string) => {
+    calls++;
+    if (source === "cloudflare") throw new Error("timeout");
+    return { text: blogFeed.replace("<description>", "<pubDate>2026-03-12</pubDate><description>") };
+  };
+  assert.deepEqual(await searchRecentPosts(config, ["private note"], load), []);
+  assert.equal(calls, 0);
+  const topics = ["AI agent engineering", "recent news"];
+  const result = await searchRecentPosts(config, topics, load, Date.parse("2026-03-15"));
+  assert.equal(result.length, 1);
+  assert.match(result[0]!.snippet, /2026-03-12/);
+  assert.deepEqual(await searchRecentPosts(config, topics, load, Date.parse("2026-05-01")), []);
+});

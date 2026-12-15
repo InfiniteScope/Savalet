@@ -24,7 +24,7 @@ import type {
   EnrichedDocumentAnnotation,
   WorkspaceInfo,
 } from "../lib/types.ts";
-import { BookmarkNoteIcon, CheckIcon, OutlineTreeIcon, RefreshIcon } from "./icons.tsx";
+import { BookmarkNoteIcon, CheckIcon, ChevronLeftIcon, OutlineTreeIcon, RefreshIcon } from "./icons.tsx";
 
 export interface CatalogPanelProps {
   workspaces: WorkspaceInfo[];
@@ -296,7 +296,7 @@ export function CatalogPanel({
               outlineError:
                 res.outline.summary_source === "llm"
                   ? ""
-                  : "当前未配置可用快模型，仍展示 0-LLM 结构大纲。",
+                  : "未配置快模型，显示本地大纲。",
             }
           : cur,
       );
@@ -411,7 +411,7 @@ export function CatalogPanel({
       <section className="catalog-preview">
         <div className="catalog-preview-head">
           <button type="button" className="ghost-btn" onClick={() => setPreview(null)}>
-            ← 返回知识库
+            <ChevronLeftIcon /> 返回知识库
           </button>
           <button
             type="button"
@@ -475,7 +475,7 @@ export function CatalogPanel({
                 <div className="v2-outline-l0">
                   <div className="v2-outline-l0-head">
                     <span className="v2-pill-tag">
-                      {preview.outline.summary_source === "llm" ? "LLM 章节摘要" : "0-LLM 结构解析"}
+                      {preview.outline.summary_source === "llm" ? "章节摘要" : "本地大纲"}
                     </span>
                     <button
                       type="button"

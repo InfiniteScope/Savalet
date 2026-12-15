@@ -245,12 +245,6 @@ function classifyFormatGroup(ext: string, mime: string): string {
   return "其他资料";
 }
 
-function formatShare(part: number, total: number): string {
-  if (total <= 0) return "";
-  const pct = Math.round((part / total) * 100);
-  return pct >= 5 ? `（约 ${pct}%）` : "";
-}
-
 /**
  * 纯程序化分析用户的私有知识库（0 LLM 调用）：
  * 自动将知识库中的发现智能划分到「全局通用」与细分场景领域（开源项目与代码工程、数学建模与科研分析、界面与视觉设计等）。
@@ -265,10 +259,8 @@ export function analyzeKnowledgeSourcesProgrammatically(
   if (privateSources.length === 0) return [];
 
   const totalFiles = privateSources.reduce((sum, src) => sum + Math.max(src.file_count, src.sample_files.length), 0);
-  const workspaceNames = privateSources.map((src) => src.workspace_name).filter((n) => n.trim().length > 0);
 
   const domainScores = new Map<string, { label: string; targetScope: string; score: number; hits: number }>();
-  const dirCounts = new Map<string, number>();
   const langCounts = new Map<string, { label: string; domain: LanguageDef["domain"]; count: number }>();
   const toolCounts = new Map<string, { label: string; domain: ToolDef["domain"]; score: number }>();
   const formatCounts = new Map<string, number>();
@@ -313,9 +305,6 @@ export function analyzeKnowledgeSourcesProgrammatically(
       scoreText(`${relPath} ${file.title ?? ""}`, 2.5, true);
 
       const dir = getMeaningfulDir(relPath);
-      if (dir) {
-        dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
-      }
 
       const group = classifyFormatGroup(ext, mime);
       formatCounts.set(group, (formatCounts.get(group) ?? 0) + 1);
@@ -401,41 +390,17 @@ export function analyzeKnowledgeSourcesProgrammatically(
   const rankedDomains = [...domainScores.values()]
     .filter((d) => d.score >= 3)
     .sort((a, b) => b.score - a.score);
-  const totalDomainScore = rankedDomains.reduce((s, d) => s + d.score, 0);
 
-  const topDirs = [...dirCounts.entries()]
-    .filter(([, count]) => count >= 2)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5)
-    .map(([name]) => name);
-
+  // 文件量和关键词命中数仅用于排序，不能换算成专业程度或兴趣占比。
   if (rankedDomains.length > 0) {
-    const primaryList = rankedDomains
-      .slice(0, 4)
-      .map((d) => `${d.label}${formatShare(d.score, totalDomainScore)}`)
-      .join("、");
-    const wsHighlight = workspaceNames.slice(0, 4).join("」「");
-    const dirSuffix =
-      topDirs.length > 0 ? `，代表专题目录包括「${topDirs.slice(0, 3).join("」「")}」` : "";
+    const topics = rankedDomains.slice(0, 4).map(d => d.label).join("、");
     candidates.push({
       scope: "global",
       category: "interest",
       key: "primary_domains",
-      value: `核心关注：${primaryList}（覆盖「${wsHighlight}」等 ${privateSources.length} 个工作区、约 ${totalFiles} 份资料${dirSuffix}）。`,
-      confidence: Math.min(0.92, 0.72 + Math.min(0.2, sampledFileCount / 200)),
-      excerpt: `扫描 ${privateSources.length} 个私有工作区、${sampledFileCount || totalFiles} 份文档特征`,
-      source_session_id: "knowledge_synthesis",
-    });
-  } else {
-    const wsHighlight = workspaceNames.slice(0, 5).join("、");
-    const dirPart = topDirs.length > 0 ? `，高频目录：${topDirs.slice(0, 4).join("、")}` : "";
-    candidates.push({
-      scope: "global",
-      category: "interest",
-      key: "primary_domains",
-      value: `私有知识库涵盖 ${wsHighlight}（共 ${totalFiles} 份资料${dirPart}）。`,
-      confidence: 0.74,
-      excerpt: `扫描私有工作区：${wsHighlight}`,
+      value: `资料中有${topics}相关内容。`,
+      confidence: 0.7,
+      excerpt: `来自 ${privateSources.length} 个私有工作区的 ${sampledFileCount || totalFiles} 份资料。只反映资料分布。`,
       source_session_id: "knowledge_synthesis",
     });
   }
@@ -458,7 +423,7 @@ export function analyzeKnowledgeSourcesProgrammatically(
       scope: recentScope,
       category: "interest",
       key: "recent_focus",
-      value: `近 30 天重点活跃于 ${topRecent.join("、")}（新增或更新 ${recentFiles.length} 份文档）。`,
+      value: `近 30 天有文档更新的目录包括 ${topRecent.join("、")}（新增或更新 ${recentFiles.length} 份文档）。`,
       confidence: 0.8,
       excerpt: `近 30 天文档更新统计（${recentFiles.length} 份，归类至「${getDomainLabel(recentScope)}」）`,
       source_session_id: "knowledge_synthesis",
@@ -480,15 +445,15 @@ export function analyzeKnowledgeSourcesProgrammatically(
   if (openSourceLangs.length > 0 || openSourceTools.length > 0 || hasTests >= 2) {
     const parts: string[] = [];
     if (openSourceLangs.length > 0) {
-      parts.push(`代码工程主力语言为 ${openSourceLangs.slice(0, 4).map((l) => l.label).join("、")}`);
+      parts.push(`代码里有 ${openSourceLangs.slice(0, 4).map((l) => l.label).join("、")}`);
     } else if (rankedLangs.length > 0) {
-      parts.push(`常用编程语言以 ${rankedLangs.slice(0, 3).map((l) => l.label).join("、")} 为主`);
+      parts.push(`代码里以 ${rankedLangs.slice(0, 3).map((l) => l.label).join("、")} 为主`);
     }
     if (openSourceTools.length > 0) {
-      parts.push(`常用工具链包括 ${openSourceTools.slice(0, 3).map((t) => t.label).join("、")}`);
+      parts.push(`项目中出现过 ${openSourceTools.slice(0, 3).map((t) => t.label).join("、")}`);
     }
     if (hasTests >= 2) {
-      parts.push("代码仓库注重自动化单元测试与边界核验");
+      parts.push("仓库中有测试文件");
     }
     candidates.push({
       scope: "domain:open_source",
@@ -507,7 +472,7 @@ export function analyzeKnowledgeSourcesProgrammatically(
       scope: modelingLangs.length > 0 ? "domain:math_modeling" : "domain:open_source",
       category: "coding_style",
       key: "tech_stack",
-      value: `主力技术栈：${langDesc || toolDesc}${langDesc && toolDesc ? `，搭配 ${toolDesc}` : ""}。`,
+      value: `代码资料涉及 ${langDesc || toolDesc}${langDesc && toolDesc ? `，搭配 ${toolDesc}` : ""}。`,
       confidence: 0.78,
       excerpt: `基于代码文件与文档片段统计`,
       source_session_id: "knowledge_synthesis",
@@ -521,13 +486,13 @@ export function analyzeKnowledgeSourcesProgrammatically(
   if (hasMathDomain && (modelingLangs.length > 0 || modelingTools.length > 0 || hasLatexMath >= 1)) {
     const parts: string[] = [];
     if (modelingLangs.length > 0) {
-      parts.push(`建模与科研脚本优先使用 ${modelingLangs.slice(0, 4).map((l) => l.label).join("、")}`);
+      parts.push(`建模与科研脚本中有 ${modelingLangs.slice(0, 4).map((l) => l.label).join("、")}`);
     }
     if (modelingTools.length > 0) {
-      parts.push(`高频搭配 ${modelingTools.slice(0, 3).map((t) => t.label).join("、")}`);
+      parts.push(`资料中还出现了 ${modelingTools.slice(0, 3).map((t) => t.label).join("、")}`);
     }
     if (hasLatexMath >= 1) {
-      parts.push("论文与笔记中常需要规范的 LaTeX 数学表达与定量推导");
+      parts.push("文档中有 LaTeX 公式");
     }
     candidates.push({
       scope: "domain:math_modeling",
@@ -546,7 +511,7 @@ export function analyzeKnowledgeSourcesProgrammatically(
       scope: "domain:design_ui",
       category: "coding_style",
       key: "ui_engineering",
-      value: `前端与可视化实现常用 ${uiTools.slice(0, 3).map((t) => t.label).join("、")}，注重高性能渲染与清晰信息层级。`,
+      value: `前端资料中出现过 ${uiTools.slice(0, 3).map((t) => t.label).join("、")}。`,
       confidence: 0.78,
       excerpt: `基于前端组件、Canvas/样式配置与文档摘录特征`,
       source_session_id: "knowledge_synthesis",
@@ -562,21 +527,21 @@ export function analyzeKnowledgeSourcesProgrammatically(
   if (rankedFormats.length > 0 && totalFormatFiles > 0) {
     const topFormatDesc = rankedFormats
       .slice(0, 3)
-      .map(([group, count]) => `${group}${formatShare(count, totalFormatFiles)}`)
+      .map(([group]) => group)
       .join("、");
     const habits: string[] = [];
-    if (privateSources.length >= 2) habits.push("习惯按主题与项目分区归档资料");
-    if (hasLatexMath >= 1) habits.push("文档中常结合数学公式与定量推导");
-    if (hasCodeBlocks >= 1) habits.push("笔记注重配合可执行代码示例");
-    if (hasFrontmatter >= 1) habits.push("习惯用 Frontmatter 元数据管理结构");
-    if (hasReadmeOrDocs >= 1) habits.push("重视架构说明、交接文档与决策记录");
+    if (privateSources.length >= 2) habits.push("资料分布在多个工作区");
+    if (hasLatexMath >= 1) habits.push("含数学公式");
+    if (hasCodeBlocks >= 1) habits.push("含代码块");
+    if (hasFrontmatter >= 1) habits.push("含 Frontmatter 元数据");
+    if (hasReadmeOrDocs >= 1) habits.push("含项目说明文档");
 
     const habitText = habits.length > 0 ? `；${habits.slice(0, 3).join("，")}` : "";
     candidates.push({
       scope: "global",
       category: "workflow",
       key: "knowledge_workflow",
-      value: `日常资料沉淀以 ${topFormatDesc} 为主${habitText}。`,
+      value: `已收录的资料以 ${topFormatDesc} 为主${habitText}。`,
       confidence: 0.78,
       excerpt: `基于 ${totalFormatFiles} 份已索引文件的载体结构与排版习惯分析`,
       source_session_id: "knowledge_synthesis",

@@ -1,0 +1,83 @@
+import { createHash } from "node:crypto";
+import { practiceFor } from "./practice.ts";
+import { classifyScenarioDomain } from "./domains.ts";
+import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
+
+// Keep a user's explanation as private evidence. The action, not the explanation,
+// is shared with a client. Avoid losing qualifications that follow a reason.
+const ROUTINE = /^(?:以后|今后|下次起|每次|平时|我希望以后|我习惯在)(?:请)?([^，,。！？!?\n]{2,40}?)(?:的时候|时)[，, ]+(.{2,180})$/u;
+const CUE = /^(?:以后|今后|平时|每次|我希望以后|下次起|我习惯在|我(?:更|比较)?(?:喜欢|偏好|习惯)|请记住|默认)/;
+
+export function durableStatement(text: string): boolean {
+  return text.length <= 240 && !/[\r\n?？]|这次|今天先|本轮|这条回答|仅此一次|别记|不用记|不要记|不要保存|不要存|不要分享|不要同步|不必保存|不要告诉|(?:他|她|用户|文档|原文)说/.test(text) &&
+    CUE.test(text);
+}
+
+// Keep the original common trigger keys when the same habit is rephrased.
+function canonicalTrigger(text: string): string {
+  if (/^(?:做)?(?:代码审查|代码评审|代码走查|审查代码|评审代码|review 代码)$/i.test(text)) return "做代码审查";
+  if (/^(?:撰写|写)(?:博客|博文)$/.test(text)) return "写博客";
+  if (/^(?:阅读|研读|读)论文$/.test(text)) return "读论文";
+  if (text === "编写代码") return "写代码";
+  return text;
+}
+
+export function parseRoutine(text: string): ProgrammaticCandidate | null {
+  const statement = text.trim();
+  if (!durableStatement(statement)) return null;
+  const match = ROUTINE.exec(statement);
+  if (!match) return null;
+  const trigger = match[1]!.trim();
+  if (!trigger || /(?:这个|本|当前)(?:项目|工作区|仓库)|仅限/.test(trigger)) return null;
+  const full = match[2]!.replace(/[。！!]+$/, "").trim();
+  const action = full.split(/(?:[，,。]\s*)?(?:因为|原因是|这样我|方便我)/)[0]!.trim();
+  if (/[。！!]/.test(action) || action.length < 2 || (full !== action && /例外|除非|但|除了|如果/.test(full.slice(action.length)))) return null;
+  return {
+    scope: classifyScenarioDomain(canonicalTrigger(trigger)), category: "workflow",
+    key: "routine_" + createHash("sha256").update(canonicalTrigger(trigger).normalize("NFKC").toLowerCase().replace(/\s+/g, "")).digest("hex").slice(0, 12),
+    label: trigger, value: trigger + "时，" + action + "。",
+    excerpt: statement, confidence: 0.8, source_session_id: "dialogue_extraction",
+  };
+}
+
+/** Match the situation, not words in the preferred answer or a personal reason. */
+export function routineApplies(value: string, query: string, label?: string): boolean {
+  const trigger = (value.match(/^(.{2,40}?)时，/)?.[1] ?? label)?.trim().toLowerCase();
+  if (!trigger) return false;
+  // A shared object doesn't imply a shared task (write vs review code).
+  const canonical = canonicalTrigger(trigger);
+  if (/^(?:写代码|写博客|读论文|做代码审查)$/.test(canonical)) {
+    const practice = practiceFor(canonical);
+    return practice !== null && practice === practiceFor(query);
+  }
+  const topic = trigger.replace(/^(?:帮我|给我|讨论|解释|阅读|写作|设计|修改|整理|处理|分析|编写|做|写|读|看)/, "").trim();
+  if (query.includes(trigger) || (topic.length >= 2 && query.includes(topic))) return true;
+  if (/^(?:代码审查|代码评审|审查代码|review 代码)$/.test(topic)) return /代码审查|代码评审|(?:审查|评审)(?:这段)?代码|代码走查|review\b/.test(query);
+  return topic === "代码" && /写(?:一个|个|一段)?(?:函数|脚本|程序)|实现(?:一个)?函数/.test(query);
+}
+
+/** A correction can express a reusable teaching preference without saying “remember”. */
+export function parseExplanationCorrection(text: string): ProgrammaticCandidate | null {
+  const statement = text.trim();
+  if (statement.length > 240 || /[\r\n?？]|这次|本轮|这回|别记|不要记|不用记|不要保存|仅限|(?:本|这个|当前)(?:项目|仓库|工作区)/.test(statement)) return null;
+  const match = /^(?:(不要这么多证据(?:的说明)?|少列证据|别堆引用|少堆引用)[，,。；; ]+)?我更(?:在意|关心|看重)(.+)$/u.exec(statement);
+  if (!match) return null;
+  if (/除非|如果|但是|例外/.test(match[2]!)) return null;
+  const focus = match[2]!.split(/[，,。]\s*(?:因为|原因是|这样我|方便我)/)[0]!;
+  if (/不|没有|别|无需|除非|如果|但是|而是|是否|能否|[吗呢]/.test(focus)) return null;
+  const definition = /是什么|什么是|定义/.test(focus);
+  const usage = /怎么用|如何使用|具体用法|实际用法/.test(focus);
+  const context = /用于什么场景|适用场景|什么时候用|什么情况下用|在哪些场景/.test(focus);
+  const example = /举例|例子|实例/.test(focus);
+  if (!usage || !context || !(definition || example)) return null;
+  const scope = classifyScenarioDomain(focus);
+  // A named domain or explicit request about explanations is needed to generalize.
+  if (scope === "global" && !/解释|讲解|介绍|概念|方法/.test(focus)) return null;
+  const action = (definition ? "先用一句话说清是什么，再" : "") +
+    (example ? "用一个小例子" : "") + "讲适用场景和具体用法。";
+  return {
+    category: "communication", scope, key: scope === "global" ? "explanation_focus" : "domain_communication_style",
+    label: "讲解方式", value: "解释方法时，" + action + (match[1] ? "少堆引文。" : ""),
+    source_session_id: "dialogue_extraction", excerpt: statement, confidence: 0.75,
+  };
+}

@@ -6,8 +6,14 @@ import { join } from "node:path";
 import type { RequestContext, UserProfileEntry } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import {
+  analyzeConversationHistoryProgrammatically,
+  extractCanonicalDialogueDrafts,
+  formatTaskBrief,
+  selectTaskPreferences,
   createUserProfileService,
   formatPromptProfileSnapshot,
+  isCurrentInterest,
+  parseInterestStatement,
   USER_PROFILE_CATEGORIES,
   UserProfileError,
   type UserProfileService,
@@ -200,7 +206,7 @@ test("workspace scope overrides global on export and drafts are opt-in", async (
     assert.ok(!notesKeys.includes("answer_structure"));
     const codeStyle = notesExport.entries.find((entry) => entry.key === "code_example_style");
     assert.equal(codeStyle?.value, "使用 TypeScript");
-    assert.match(notesExport.markdown_snippet, /## User Preferences \(Scope: global \+ ws:notes\)/);
+    assert.match(notesExport.markdown_snippet, /【工作区 notes】使用二级标题分节/);
     assert.doesNotMatch(notesExport.markdown_snippet, /Rust/);
 
     const savaletExport = await service.exportProfile(ownerCtx("ws_savalet"), {
@@ -442,6 +448,59 @@ test("owner cannot write another user's profile or export an invisible scope", a
   });
 });
 
+test("personal statements stay local, age out of automatic use, and only repeated evidence reinforces them", async () => {
+  const llm = new MockLlmGateway({ replies: [] });
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    const text = "我最近在关注 Agent 工程。";
+    const [draft] = await service.extractImplicitDrafts(ctx, text);
+    assert.equal(draft.scope, "global");
+    assert.equal(draft.status, "draft");
+    assert.equal(draft.label, "近期关注");
+    assert.equal(draft.key, parseInterestStatement("我最近对Agent工程很感兴趣")?.key);
+    const [retry] = await service.extractImplicitDrafts(ctx, text);
+    assert.equal(retry.observation_count, 1);
+    const [repeat] = await service.extractImplicitDrafts({ ...ctx, session_id: "next" }, text);
+    assert.equal(repeat.observation_count, 2);
+    assert.equal(repeat.entry_id, draft.entry_id);
+    const accepted = await service.reviewDraft(ctx, draft.entry_id, "active");
+    const after = Date.parse(accepted.last_seen_at!) + 30 * 86_400_000;
+    assert.equal(isCurrentInterest(accepted, after - 1), true);
+    assert.equal(isCurrentInterest(accepted, after), false);
+    assert.equal(isCurrentInterest({ ...accepted, pinned: true }, after), true);
+    assert.equal((await service.listEntries(ctx, { status: "active" })).length, 1);
+    const [long] = await service.extractImplicitDrafts(ownerCtx(), "我长期关注强化学习");
+    assert.equal(long.scope, "ws:savalet");
+    assert.equal(long.label, "长期兴趣");
+    assert.equal(isCurrentInterest(long, after), true);
+    await service.reviewDraft(ownerCtx(), long.entry_id, "rejected");
+    assert.deepEqual(await service.extractImplicitDrafts(ownerCtx(), "我对强化学习感兴趣"), []);
+    for (const input of ["这次请用英文回答。", "我关注哪些方向？", "我对推理不感兴趣",
+      "我最近不再关注强化学习", "他对大模型感兴趣", "“我对强化学习感兴趣”", "请帮我查一下强化学习"]) {
+      assert.deepEqual(await service.extractImplicitDrafts(ctx, input), [], input);
+    }
+    assert.equal(llm.callCount, 0);
+  }, { llm });
+});
+
+test("casual tone reversals require review and reuse the original key across batch and individual approvals", async () => {
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    const [casual] = await service.extractImplicitDrafts(ctx, "以后闲聊时像朋友一样就好。");
+    assert.equal(casual.scope, "domain:casual_chat");
+    await service.reviewDraft(ctx, casual.entry_id, "active");
+    const [formal] = await service.extractImplicitDrafts(ctx, "以后聊天时正式一点。");
+    assert.equal(formal.supersedes_entry_id, casual.entry_id);
+    assert.deepEqual((await service.listEntries(ctx, { status: "active" })).map(e => e.value), [casual.value]);
+    const [approved] = await service.reviewDraftsBatch!(ctx, [formal.entry_id], "active");
+    assert.equal(approved.key, "chat_tone");
+    const [again] = await service.extractImplicitDrafts(ctx, "闲聊时轻松一点。");
+    assert.equal(again.supersedes_entry_id, formal.entry_id);
+    assert.equal((await service.reviewDraft(ctx, again.entry_id, "active")).key, "chat_tone");
+    assert.deepEqual((await service.listEntries(ctx, { status: "active" })).map(e => e.value), [again.value]);
+  });
+});
+
 test("extractImplicitDrafts preserves ws: prefixed workspace_id as ws scope", async () => {
   await withService(async (service) => {
     const ctx = ownerCtx("ws:savalet");
@@ -485,7 +544,7 @@ test("extractImplicitDrafts ignores pure questions and respects empty LLM extrac
   });
 });
 
-test("synthesizeFromKnowledge distills drafts from private indexed workspaces and supports deleteEntry", async () => {
+test("hybrid synthesis checks quotes against user turns, keeps files local and supports deletion", async () => {
   const llm = new MockLlmGateway({
     replies: [
       {
@@ -494,9 +553,13 @@ test("synthesizeFromKnowledge distills drafts from private indexed workspaces an
             {
               category: "interest",
               key: "graph_community_search",
-              value: "长期关注图数据挖掘与社区搜索算法（VLDB/KDD/ICDE 顶会论文）及数学建模数据分析。",
+              value: "正在做图数据挖掘与社区搜索。",
               confidence: 0.85,
-              excerpt: "导师论文与数学建模工作区",
+              excerpt: "我一直在做图数据挖掘与社区搜索",
+            },
+            {
+              category: "communication", key: "invented", value: "偏好表格。", confidence: 0.8,
+              excerpt: "喜欢用表格",
             },
           ],
         }),
@@ -525,24 +588,35 @@ test("synthesizeFromKnowledge distills drafts from private indexed workspaces an
           excerpts: [],
         },
       ]);
-      assert.equal(created.length, 1);
-      assert.equal(created[0]?.status, "draft");
-      assert.equal(created[0]?.key, "graph_community_search");
-      assert.equal(created[0]?.evidence.source_session_id, "knowledge_synthesis");
-
-      const confirmed = await service.reviewDraft(ctx, created[0]!.entry_id, "active");
+      assert.equal(llm.callCount, 0);
+      assert.ok(!created.some(e => e.key === "graph_community_search"));
+      const suggestions = await service.synthesizeFromKnowledge!(ctx, [{
+        workspace_id: "ws_savalet", workspace_name: "导师论文", visibility: "ws:savalet",
+        file_count: 1, sample_files: [], excerpts: [{ rel_path: "private.md", text: "私有原文" }],
+      }], { mode: "hybrid", conversations: [{
+        title: "讨论", session_id: "research", turns: [
+          { role: "user", text: "我一直在做图数据挖掘与社区搜索" },
+          { role: "assistant", text: "喜欢用表格" },
+        ],
+      }] });
+      assert.doesNotMatch(llm.calls[0]!.envelope.dynamic_suffix.join(" "), /喜欢用表格|私有原文|导师论文/);
+      assert.ok(!suggestions.some(e => e.key === "invented"));
+      const item = suggestions.find(e => e.key === "graph_community_search")!;
+      assert.equal(item.status, "draft");
+      assert.equal(item.evidence.source_session_id, "conversation_synthesis");
+      const confirmed = await service.reviewDraft(ctx, item.entry_id, "active");
       assert.equal(confirmed.status, "active");
 
       const exported = await service.exportProfile(ctx, {
-        scope_filter: ["global", "ws:savalet"],
+        scope_filter: ["global", item.scope],
       });
-      assert.match(exported.markdown_snippet, /### 研究与关注领域/);
-      assert.match(exported.markdown_snippet, /graph_community_search/);
+      assert.match(exported.markdown_snippet, /图数据挖掘/);
+      assert.doesNotMatch(exported.markdown_snippet, /graph_community_search/);
 
       const deleted = await service.deleteEntry!(ctx, confirmed.entry_id);
       assert.equal(deleted, true);
       const after = await service.listEntries(ctx);
-      assert.equal(after.length, 0);
+      assert.ok(!after.some(e => e.entry_id === item.entry_id));
     },
     { llm },
   );
@@ -641,7 +715,7 @@ test("programmatic synthesis analyzes knowledge base + conversation history with
       assert.ok(keys.has("knowledge_workflow"), "应归纳知识沉淀与文档习惯");
       assert.ok(keys.has("dialogue_focus"), "应结合历史问答与回复引用归纳高频主题");
       assert.ok(
-        keys.has("communication_style") || keys.has("domain_communication_style"),
+        keys.has("response_structure") && keys.has("response_conciseness"),
         "应从对话反馈归纳表达风格",
       );
       assert.ok(
@@ -675,13 +749,10 @@ test("programmatic synthesis analyzes knowledge base + conversation history with
       const exported = await service.exportProfile(ctx, {
         scope_filter: ["global", "ws:savalet"],
       });
-      assert.match(exported.markdown_snippet, /## User Preferences \(Scope: global \+ ws:savalet\)/);
-      assert.match(exported.markdown_snippet, /### 个人画像速览/);
-      assert.match(exported.markdown_snippet, /### 研究与关注领域/);
-      assert.match(exported.markdown_snippet, /\*\*核心研究与关注方向\*\*/);
-      assert.match(exported.markdown_snippet, /\*\*主力编程语言与工具栈\*\*/);
-      assert.match(exported.markdown_snippet, /### 边界与约束/);
-      assert.match(exported.markdown_snippet, /### 协作指引/);
+      assert.match(exported.markdown_snippet, /^## 协作偏好/);
+      assert.match(exported.markdown_snippet, /先给结论/);
+      assert.doesNotMatch(exported.markdown_snippet, /画像速览|资料涉及|资料中出现|长期深耕|约.*%/);
+      assert.ok(exported.entries.some(e => e.key === "primary_domains"));
       assert.doesNotMatch(exported.markdown_snippet, /\[coding_style\]/);
     },
     { llm },
@@ -769,7 +840,7 @@ test("follow-up style adjustments after CP-SAT classify into math_modeling domai
     });
     assert.match(
       mathExport.markdown_snippet,
-      /^先介绍下我的 AI 助手整理出来的我在「数学建模与科研分析」方面的偏好/,
+      /^## 协作偏好 · 数学建模与科研/,
     );
     assert.match(mathExport.markdown_snippet, /通俗|思路/);
     assert.doesNotMatch(mathExport.markdown_snippet, /像朋友一样交流/);
@@ -781,7 +852,7 @@ test("follow-up style adjustments after CP-SAT classify into math_modeling domai
     });
     assert.match(
       ossExport.markdown_snippet,
-      /^先介绍下我的 AI 助手整理出来的我在「开源项目与代码工程」方面的偏好/,
+      /^## 协作偏好 · 开源与工程/,
     );
     assert.match(ossExport.markdown_snippet, /TypeScript/);
     assert.doesNotMatch(ossExport.markdown_snippet, /像朋友一样交流/);
@@ -942,7 +1013,9 @@ test("rejected draft NEVER resurrects across synthesis, live extraction, or sibl
             excerpts: [],
           },
         ],
-        { mode: "hybrid" },
+        { mode: "hybrid", conversations: [{
+          session_id: "ses_revisit", title: "偏好", turns: [{ role: "user", text: "以后回答先给结论。" }],
+        }] },
       );
       const synthCall = llm.calls[llm.calls.length - 1];
       assert.ok(synthCall, "hybrid 模式应调用一次 LLM");
@@ -1381,4 +1454,180 @@ test("formatPromptProfileSnapshot enforces bounded char budget, prioritizes pinn
   assert.match(snapshot.domain_block, /数学建模与科研分析/);
   assert.match(snapshot.domain_block, /先讲建模思路/);
   assert.deepEqual(snapshot.active_aliases, [{ from: "DSH", to: "DeepSeekHarness" }]);
+});
+
+test("assistant formatting, a single question and temporary directions are not preferences", () => {
+  const candidates = analyzeConversationHistoryProgrammatically(
+    ["一", "二", "三"].map(session_id => ({
+      session_id, title: "咨询",
+      turns: [
+        { role: "user", text: "这个具体怎么做？" },
+        { role: "assistant", text: "以后先给结论，优先用 Rust。| A | B |\n|---|---|\n|1|2|" },
+        { role: "user", text: "这次先给结论，优先用 Python。" },
+      ],
+    })),
+  );
+  assert.deepEqual(candidates.map(c => c.key), []);
+  assert.ok(!extractCanonicalDialogueDrafts("以后不要用连续曲率圆角。").some(c => c.key === "surface_corners"));
+});
+
+test("task briefs use reviewed actions, respect overrides and keep legacy observations local", async () => {
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    for (const text of ["以后设置页面板用连续曲率圆角。把低频操作收进更多菜单。", "以后给代码示例优先用 Rust。"]) {
+      const drafts = await service.extractImplicitDrafts(ctx, text);
+      assert.ok(drafts.length);
+      for (const draft of drafts) await service.reviewDraft(ctx, draft.entry_id, "active");
+    }
+    const observed = await service.upsertEntry(ctx, {
+      user_id: "local_owner", scope: "global", category: "interest", key: "primary_domains",
+      value: "长期深耕的核心方向为数学建模（约 70%）。", origin: "inferred",
+      source_session_id: "knowledge_synthesis", excerpt: "私人目录样本",
+    });
+    await service.reviewDraft(ctx, observed.entry_id, "active");
+    const [example] = await service.extractImplicitDrafts(ctx, "讲强化学习时，我习惯用仓库拣货机器人的路线选择来理解。");
+    assert.equal(example?.status, "draft");
+    await service.reviewDraft(ctx, example!.entry_id, "active");
+    const scopes = ["global", "domain:design_ui", "domain:open_source"];
+    const { entries } = await service.exportProfile(ctx, { scope_filter: scopes });
+    const brief = (query: string, domain: string | null) => formatTaskBrief(selectTaskPreferences(
+      entries, { user_id: "local_owner", scopes, domain, query },
+    ), 500).text;
+    const ui = brief("设置页面板怎么设计？", "domain:design_ui");
+    assert.match(ui, /连续曲率圆角/);
+    assert.match(ui, /低频操作/);
+    assert.doesNotMatch(ui, /仓库|Rust|数学建模|样本/);
+    assert.match(brief("解释强化学习中的探索和利用", null), /拣货机器人/);
+    assert.equal(brief("如何规划仓库拣货机器人的路线", null), "");
+    assert.match(brief("写一个求和函数", "domain:open_source"), /Rust/);
+    assert.equal(brief("这次只用 Python 写求和函数", "domain:open_source"), "");
+    assert.equal(brief("别用 Rust，改成 Python", "domain:open_source"), "");
+    assert.match(brief("不用 Python，改成 Rust", "domain:open_source"), /Rust/);
+    assert.equal(brief("聊聊数学建模", null), "");
+    const exported = await service.exportProfile(ctx, { scope_filter: ["global", "domain:design_ui"] });
+    assert.ok(exported.entries.some(e => e.value.includes("70%")));
+    assert.doesNotMatch(exported.markdown_snippet, /仓库|数学建模|样本/);
+    assert.equal(exported.markdown_snippet.match(/连续曲率圆角/g)?.length, 1);
+  });
+});
+
+test("task preferences respect explanation intent, domain limits, exclusions and language overrides", async () => {
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    for (const [scope, key, value] of [
+      ["global", "language", "用中文回答。"],
+      ["domain:casual_chat", "analogy", "用类比解释陌生概念。"],
+      ["domain:math_modeling", "domain_communication_style", "我想知道某个求解器是什么、适用场景、怎么用，举例说明。"],
+    ] as const) {
+      const draft = await service.upsertEntry(ctx, {
+        user_id: "local_owner", scope, key, category: "communication",
+        value, origin: "inferred", source_session_id: "example", excerpt: value,
+      });
+      await service.reviewDraft(ctx, draft.entry_id, "active");
+    }
+    const entries = await service.listEntries(ctx, { status: "active" });
+    const reply = (query: string, domain = "domain:math_modeling") =>
+      formatTaskBrief(selectTaskPreferences(entries, {
+        user_id: "local_owner", domain, scopes: ["global", domain], query,
+      }), 500).text;
+    assert.match(reply("什么是整数规划"), /小例子/);
+    assert.doesNotMatch(reply("什么是整数规划"), /某个求解器|类比/);
+    assert.doesNotMatch(reply("列出整数规划的论文"), /例子/);
+    assert.match(reply("通俗讲讲成本是什么", "domain:casual_chat"), /类比/);
+    assert.doesNotMatch(reply("早安", "domain:casual_chat"), /类比/);
+    assert.equal(reply("什么是整数规划，不要举例，用英文回答"), "");
+    assert.equal(reply("What is integer programming? English only. No examples."), "");
+    assert.equal(reply("不要参考我的偏好，解释整数规划"), "");
+  });
+});
+
+test("concurrent profile writers merge independent updates without truncating the store", async () => {
+  await withService(async (service, storage_path) => {
+    const ctx = ownerCtx("");
+    await Promise.all(Array.from({ length: 10 }, (_, i) =>
+      createUserProfileService({ storage_path }).upsertEntry(ctx, {
+        user_id: "local_owner", origin: "explicit", scope: "global", category: "workflow",
+        key: "independent_" + i, value: "做法 " + i, source_session_id: "web", excerpt: "做法 " + i,
+      })));
+    assert.equal((await service.listEntries(ctx)).length, 10);
+  });
+});
+
+test("only unscoped durable user routines are recovered from history, without sharing reasons", () => {
+  const text = "以后写博客时，先给两个标题备选，再写正文，因为我要对比风格。";
+  const candidates = analyzeConversationHistoryProgrammatically([
+    { title: "旧做法", session_id: "old", updated_at: "2026-01-01", turns: [
+      { role: "user", text: "以后写博客时，先给大纲。" }] },
+    { title: "测试", session_id: "a", updated_at: "2026-02-01", turns: [{ role: "user", text }, { role: "user", text },
+      { role: "assistant", text: "以后写报告时，先做表格。" }] },
+    { title: "测试", session_id: "b", turns: [{ role: "user", text }, { role: "user", text: "这次写博客时，先做表格。" }] },
+    { title: "测试", session_id: "c", partition_id: "private", turns: [{ role: "user", text: "以后写代码时，先写测试。" }] },
+  ]).filter(c => c.key.startsWith("routine_"));
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0]!.observation_count, 2);
+  assert.equal(candidates[0]!.value, "写博客时，先给两个标题备选，再写正文。");
+  assert.equal(candidates[0]!.excerpt, text);
+});
+
+test("independent requests lead to one reviewable example preference, never to a copied project detail", async () => {
+  const ctx = ownerCtx("");
+  const llm = new MockLlmGateway({ replies: [] });
+  await withService(async service => {
+    const user = (text: string) => ({ role: "user" as const, text });
+    const one = { session_id: "prior", title: "", partition_id: "private",
+      turns: [user("机密甲是什么，请举例说明"), user("机密甲是什么，请举例说明")] };
+    const text = "请举一个现实生活中的例子说明";
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, text, () => []), []);
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, text, () => [{ ...one, turns: [user(text)] }]), []);
+    const [draft] = await service.extractImplicitDrafts(ctx, text, () => [one]);
+    assert.equal(draft?.key, "behavior_examples");
+    assert.equal(draft.status, "draft");
+    assert.equal(draft.observation_count, 2);
+    assert.doesNotMatch(draft.value + draft.evidence.excerpt, /机密|private/);
+    const tasks = (entry: UserProfileEntry, query: string) =>
+      selectTaskPreferences([entry], { user_id: ctx.viewer.user_id, scopes: ["global"], query, domain: null });
+    assert.deepEqual(tasks(draft, "什么是事务"), []);
+    const active = await service.reviewDraft(ctx, draft.entry_id, "active");
+    assert.equal(tasks(active, "怎么理解事务隔离级别").length, 1);
+    for (const q of ["解释事务，不用例子", "我的博客是什么风格", "帮我写代码", "最近有什么新工具"]) {
+      assert.deepEqual(tasks(active, q), []);
+    }
+    await service.synthesizeFromKnowledge!(ctx, [], { conversations: [one, { session_id: ctx.session_id, title: "", turns: [user(text)] }] });
+    assert.equal((await service.listEntries(ctx))[0]?.observation_count, 2);
+    assert.equal(llm.calls.length, 0);
+  }, { llm });
+});
+
+test("learning needs a user signal, respects rejections, and keeps casual disclosures local", async () => {
+  const ctx = ownerCtx("");
+  const llm = new MockLlmGateway({ replies: [] });
+  await withService(async service => {
+    for (const text of ["今天先直接给我例子", "这趟就说重点", "我可能喜欢哪些书？",
+      "同事说“我习惯先看例子”", "我一般看例子，别记住", "继续", "今天这个例子没用"]) {
+      assert.deepEqual(await service.extractImplicitDrafts(ctx, text), [], text);
+    }
+    const [draft] = await service.extractImplicitDrafts(ctx, "我一般得先看个具体例子才能理解");
+    assert.equal(draft?.key, "behavior_examples");
+    await service.reviewDraft(ctx, draft.entry_id, "rejected");
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, "我习惯先看例子"), []);
+    assert.equal(llm.calls.length, 0);
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, "我不太喜欢看例子"), []);
+  }, { llm });
+});
+
+test("corrections, explicit choices and reuse of a filled comparison table count, mere assistant output does not", () => {
+  const pair = (answer: string, feedback: string) => [
+    { role: "assistant" as const, text: answer }, { role: "user" as const, text: feedback },
+  ];
+  const table = "|方案|费用|\n|---|---|\n|甲|100|";
+  const keys = (turns: ReturnType<typeof pair>) =>
+    analyzeConversationHistoryProgrammatically([{ session_id: "s", title: "", turns }])
+      .filter(row => row.key.startsWith("behavior_")).map(row => row.key);
+  assert.deepEqual(keys([...pair(table, "可以"), ...pair(table, "我填了\n" + table)]), []);
+  assert.deepEqual(keys([...pair(table, "我加了\n" + table + "\n|乙|50|"),
+    ...pair(table, "我改了\n" + table + "\n|乙|75|")]), ["behavior_compare"]);
+  assert.deepEqual(keys([...pair("第一版", "太啰嗦了，说重点"), ...pair("第二版", "太长了，简短点")]), ["behavior_brief"]);
+  assert.deepEqual(keys([...pair("原理", "举个例子"), ...pair("比如排队", "这个例子让我一下就懂了")]), ["behavior_examples"]);
+  assert.deepEqual(keys([...pair("原理", "举个例子"), ...pair("未展示案例", "这个例子让我一下就懂了")]), []);
+  assert.deepEqual(keys([...pair("精简版和长版", "就用精简版"), ...pair("精简版如下", "选了精简版")]), ["behavior_brief"]);
 });

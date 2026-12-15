@@ -60,9 +60,12 @@ export interface DeleteProfileEntryOptions {
 export interface UserProfileExportOptions {
   scope_filter: string[];
   include_drafts?: boolean;
+  /** 仅供进程内按任务渲染使用，省去完整 Markdown 构造。 */
+  omit_markdown?: boolean;
 }
 
 export interface PromptProfileSnapshotOptions {
+  now?: number;
   /** 注入提示词的字符预算上限（默认 1600 字，约 500–600 Token）。 */
   max_chars?: number;
   /** 当前提问命中到的细分场景作用域（如 `domain:math_modeling`），用于生成动态场景增量块。 */
@@ -190,6 +193,7 @@ export interface UserProfileService {
   extractImplicitDrafts(
     ctx: RequestContext,
     conversationSnippet: string,
+    recentHistory?: () => readonly ConversationProfileSource[],
   ): Promise<UserProfileEntry[]>;
 
   /** 基于已索引私有知识库目录、文件清单、正文摘录与历史对话归纳用户画像草稿。 */
@@ -217,6 +221,7 @@ export {
   buildAgentProfileMarkdown,
   CATEGORY_TITLES,
   formatPromptProfileSnapshot,
+  formatOwnerPortrait,
   humanizeProfileKey,
   isLegacyHashKey,
 } from "./formatter.ts";
@@ -245,7 +250,12 @@ export {
   hasPotentialPreferenceCue,
   isFollowUpStyleAdjustment,
   isInterrogativeQuestion,
+  isTemporaryPreference,
+  parsePersonalStatement,
 } from "./conversation-analyzer.ts";
+export { durableStatement, parseRoutine } from "./experiences.ts";
+export { isCurrentInterest, parseInterestStatement } from "./interests.ts";
+export { formatTaskBrief, selectTaskPreferences } from "./task-profile.ts";
 export {
   buildTombstoneFromEntry,
   computeCompoundedConfidence,
@@ -261,3 +271,5 @@ export {
   tokenizeNormalizedText,
   type ExclusiveDimensionSpec,
 } from "./lifecycle.ts";
+
+export { isLesson, matchesLesson, parseLesson, projectStatement } from "./lessons.ts";

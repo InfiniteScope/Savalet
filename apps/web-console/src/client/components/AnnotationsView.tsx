@@ -148,7 +148,7 @@ export function AnnotationsView({
       <div className="v2-stage-header">
         <div className="v2-stage-header-left">
           <span className="v2-stage-title">知识批注与漂移检测</span>
-          <span className="v2-scope-pill">独立批注层 · 绝不改原文件</span>
+          <span className="v2-scope-pill">原文只读</span>
         </div>
         <div className="v2-stage-header-actions">
           <button
@@ -236,7 +236,7 @@ export function AnnotationsView({
               <h4>当前筛选下暂无知识批注</h4>
               <p>
                 你可以在右侧「知识库」打开任意论文或笔记后直接记一条批注，或者在 Antigravity / Claude Code /
-                OpenCode 中通过 <code>savalet_propose_annotation</code> 或 <code>savalet annotate</code> 回流经验。
+                OpenCode 中通过 <code>savalet_propose_annotation</code> 或 <code>savalet annotate</code> 添加批注。
                 已生效批注将在后续所有检索与对话中自动随原文浮现。
               </p>
             </div>

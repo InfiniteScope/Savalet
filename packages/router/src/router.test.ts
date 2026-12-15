@@ -112,8 +112,20 @@ test("route budgets follow the frozen contract defaults", () => {
   assert.equal(budgetForRoute("LOCAL_RAG").max_steps, 1);
 });
 
+test("casual invitations and personal recaps bypass model classification without swallowing lookup tasks", async () => {
+  const fastGateway = new MockLlmGateway({ replies: [] });
+  for (const message of ["随便聊聊", "我今天有点累，陪我聊聊吧", "我有点迷茫"]) {
+    assert.equal((await planRoute(makeCtx(message), { fastGateway })).decision.route, "LOCAL_RAG");
+  }
+  for (const message of ["我最近在关注什么？", "你记得我什么？", "你对我了解多少？"]) {
+    assert.equal((await planRoute(makeCtx(message), { fastGateway })).decision.route, "DIRECT_QUERY");
+  }
+  assert.equal(fastGateway.callCount, 0);
+  assert.equal(decideRouteByRules(makeCtx("我有点累，帮我上网查一下强化学习")).route, "WEB_SEARCH");
+});
+
 test("rules miss returns null, while rule-based decision safely defaults to LOCAL_RAG", () => {
-  const ctx = makeCtx("随便聊聊");
+  const ctx = makeCtx("这件事该从哪里开始");
   assert.equal(matchRouteByRules(ctx), null);
   const decision = decideRouteByRules(ctx);
   assert.equal(decision.route, "LOCAL_RAG");
@@ -122,7 +134,7 @@ test("rules miss returns null, while rule-based decision safely defaults to LOCA
 
 test("fast model fallback runs only when rules miss and marks planner=model", async () => {
   const gateway = new MockLlmGateway({ replies: [{ text: "AGENT_LOOP" }] });
-  const plan = await planRoute(makeCtx("随便聊聊"), { fastGateway: gateway });
+  const plan = await planRoute(makeCtx("这件事该从哪里开始"), { fastGateway: gateway });
 
   assert.equal(plan.decision.route, "AGENT_LOOP");
   assert.equal(plan.decision.planner, "model");
@@ -138,13 +150,13 @@ test("fast model fallback runs only when rules miss and marks planner=model", as
 
 test("model fallback never emits DIRECT_QUERY and rejects unknown labels", async () => {
   const directGateway = new MockLlmGateway({ replies: [{ text: "DIRECT_QUERY" }] });
-  const directPlan = await planRoute(makeCtx("随便聊聊"), { fastGateway: directGateway });
+  const directPlan = await planRoute(makeCtx("这件事该从哪里开始"), { fastGateway: directGateway });
   assert.equal(directPlan.decision.route, "LOCAL_RAG");
   assert.equal(directPlan.decision.planner, "rule");
   assert.equal(directPlan.classifier_usage?.model_calls, 1);
 
   const unknownGateway = new MockLlmGateway({ replies: [{ text: "NOT_A_ROUTE" }] });
-  const unknownPlan = await planRoute(makeCtx("随便聊聊"), { fastGateway: unknownGateway });
+  const unknownPlan = await planRoute(makeCtx("这件事该从哪里开始"), { fastGateway: unknownGateway });
   assert.equal(unknownPlan.decision.route, "LOCAL_RAG");
   assert.equal(unknownPlan.decision.planner, "rule");
 });
@@ -152,12 +164,12 @@ test("model fallback never emits DIRECT_QUERY and rejects unknown labels", async
 test("model fallback requires whole route labels and rejects ambiguous labels", async () => {
   for (const text of ["NOT_WEB_SEARCH", "WEB_SEARCHER", "WEB_SEARCH or AGENT_LOOP", "WEB_SEARCH / DIRECT QUERY"]) {
     const fastGateway = new MockLlmGateway({ replies: [{ text }] });
-    const { decision } = await planRoute(makeCtx("随便聊聊"), { fastGateway });
+    const { decision } = await planRoute(makeCtx("这件事该从哪里开始"), { fastGateway });
     assert.equal(decision.route, "LOCAL_RAG", text);
     assert.equal(decision.planner, "rule", text);
   }
   const fastGateway = new MockLlmGateway({ replies: [{ text: "Label: `web_search`" }] });
-  const { decision } = await planRoute(makeCtx("随便聊聊"), { fastGateway });
+  const { decision } = await planRoute(makeCtx("这件事该从哪里开始"), { fastGateway });
   assert.equal(decision.route, "WEB_SEARCH");
   assert.equal(decision.planner, "model");
 });
@@ -168,7 +180,7 @@ test("model fallback failure safely falls back to LOCAL_RAG", async () => {
       throw new Error("router classifier offline");
     },
   });
-  const plan = await planRoute(makeCtx("随便聊聊"), { fastGateway: gateway });
+  const plan = await planRoute(makeCtx("这件事该从哪里开始"), { fastGateway: gateway });
   assert.equal(plan.decision.route, "LOCAL_RAG");
   assert.equal(plan.decision.planner, "rule");
   assert.equal(plan.classifier_usage, undefined);

@@ -1,0 +1,42 @@
+import { t, type I18nKey } from "./i18n.ts";
+import type { UiLanguage } from "./theme.ts";
+
+const fields = [
+  ["general", "sendKey", "发送快捷键 enter ctrl send newline 换行"],
+  ["general", "autoTrace", "执行轨迹 工具详情 思考 trace"],
+  ["general", "defaultGuides", "引用 辅助线 证据 连线 citations"],
+  ["general", "notify", "通知 后台 桌面 提醒 notification"],
+  ["general", "defaultWrite", "写入 只读 受控 权限 read only write"],
+  ["general", "defaultKbOnly", "知识库 证据 grounding kb only"],
+  ["appearance", "theme", "主题 深色 浅色 系统 dark light system theme"],
+  ["appearance", "font", "字体 字号 正文 font size"],
+  ["appearance", "codeFont", "代码 字号 等宽 code font"],
+  ["appearance", "language", "语言 英文 中文 english chinese"],
+  ["appearance", "motion", "动画 动效 精简 reduce motion"],
+  ["security", "webSearch", "联网 网络 搜索 web search"],
+  ["security", "autoProfile", "画像 偏好 草稿 归纳 profile"],
+  ["security", "autoAnnotate", "批注 自动批准 annotation"],
+] as const;
+
+const models = [
+  ["llm", "大语言模型", "Language models", "llm api key 路由 提供商"],
+  ["embedding", "向量模型", "Embedding", "embedding 嵌入"],
+  ["rerank", "重排模型", "Rerank", "rerank 排序"],
+  ["rag", "RAG 参数", "RAG settings", "rag 分块 检索 top-k"],
+  ["recall", "召回测试", "Recall test", "recall test"],
+] as const;
+
+export function settingsDestinations(query: string, language: UiLanguage, canManage: boolean) {
+  const terms = query.toLowerCase().trim().split(/\s+/);
+  if (!terms[0]) return [];
+  const matches = (text: string) => terms.every(term => text.toLowerCase().includes(term));
+  const rows = fields.flatMap(([tab, id, aliases]) => {
+    if (!canManage && tab !== "appearance") return [];
+    const label = t(language, `settings.${tab}.${id}` as I18nKey);
+    return matches(label + " " + aliases) ? [{ tab, id, label }] : [];
+  });
+  const tabs = canManage ? models.flatMap(([id, zh, en, aliases]) =>
+    matches([zh, en, aliases].join(" ")) ? [{ tab: "models" as const, id, label: language === "en" ? en : zh }] : []
+  ) : [];
+  return [...rows, ...tabs];
+}

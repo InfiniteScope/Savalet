@@ -40,7 +40,7 @@ const LINK = /^\[([^\]\n]{1,200})\]\(([^)\s]{1,500})\)/;
 const HEADING = /^(#{1,6})\s+(.+)$/;
 const LIST_ITEM = /^([ \t]*)([-*+]|\d{1,3}[.)])[ \t]+(.*)$/;
 const DIVIDER = /^(?:-{3,}|\*{3,}|_{3,})$/;
-const FENCE = /^(`{3,}|~{3,})\s*([A-Za-z0-9_+-]{0,24})\s*$/;
+const FENCE = /^(`{3,}|~{3,})\s*(?:\{\.)?([A-Za-z0-9_+#.-]{0,64})\}?(?:[ \t:]+[^`\n]*)?$/;
 const ESCAPE = /^\\([\\`*_{}[\]()#+\-.!~>|])/;
 const MAX_INLINE_DEPTH = 4;
 
@@ -373,12 +373,13 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
     const fence = FENCE.exec(line);
     if (fence) {
       const marker = fence[1];
-      const lang = fence[2] ?? "";
+      const info = (fence[2] ?? "").replace(/^language-/i, "");
+      const lang = info.split(".").pop() ?? "";
       const codeLines: string[] = [];
       index += 1;
       while (index < lines.length) {
         const candidate = stripIndent(lines[index]);
-        if (candidate.startsWith(marker)) {
+        if (candidate.startsWith(marker) && /^[`~]+\s*$/.test(candidate)) {
           index += 1;
           break;
         }

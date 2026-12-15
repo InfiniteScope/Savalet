@@ -45,7 +45,8 @@ export interface ModelConfigPanelProps {
   ragSettings?: RagSettingsSnapshot | null;
   onRagSettingsUpdated?: (next: RagSettingsSnapshot) => void;
   onPartitionUpdated?: () => Promise<void> | void;
-  initialSubTab?: ModelConfigSubTab;
+  subTab: ModelConfigSubTab;
+  onSubTabChange: (next: ModelConfigSubTab) => void;
   initialRecallPartitionId?: string | null;
   onNotify?: (message: string) => void;
 }
@@ -224,16 +225,11 @@ export function ModelConfigPanel({
   ragSettings = null,
   onRagSettingsUpdated,
   onPartitionUpdated,
-  initialSubTab = "llm",
+  subTab,
+  onSubTabChange: setSubTab,
   initialRecallPartitionId = null,
   onNotify,
 }: ModelConfigPanelProps) {
-  const [subTab, setSubTab] = useState<ModelConfigSubTab>(initialSubTab);
-
-  useEffect(() => {
-    setSubTab(initialSubTab);
-  }, [initialSubTab]);
-
   // ---------- LLM 表单状态 ----------
   const [showLlmForm, setShowLlmForm] = useState(false);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
@@ -725,7 +721,9 @@ export function ModelConfigPanel({
               <div>
                 <div className="v2-mc-card-title">智能双档路由</div>
                 <div className="v2-mc-card-desc">
-                  简单问答自动走快速模型省 Token，复杂推理与多文档综合自动升档复杂模型；支持跨提供商混搭。
+                  {registry?.routing.smart_routing_enabled
+                    ? "按问题复杂度自动选择模型。手动选定模型后，当前对话优先使用该模型。"
+                    : "开启后，根据问题复杂度自动选择以下模型。"}
                 </div>
               </div>
               <button
@@ -747,7 +745,7 @@ export function ModelConfigPanel({
 
             <div className="v2-mc-route-grid">
               <label className="v2-mc-field">
-                <span className="v2-mc-label">简单问题模型（Fast）</span>
+                <span className="v2-mc-label">简单问答</span>
                 <select
                   className="v2-mc-select"
                   value={registry?.routing.fast_model_id ?? ""}
@@ -761,7 +759,7 @@ export function ModelConfigPanel({
                   ) : (
                     verifiedModels.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.provider_name} · {m.display_name} ({PROTOCOL_LABEL[m.protocol]})
+                        {m.provider_name} · {m.display_name}
                       </option>
                     ))
                   )}
@@ -769,7 +767,7 @@ export function ModelConfigPanel({
               </label>
 
               <label className="v2-mc-field">
-                <span className="v2-mc-label">复杂场景模型（Main）</span>
+                <span className="v2-mc-label">复杂任务</span>
                 <select
                   className="v2-mc-select"
                   value={registry?.routing.main_model_id ?? ""}
@@ -783,7 +781,7 @@ export function ModelConfigPanel({
                   ) : (
                     verifiedModels.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.provider_name} · {m.display_name} ({PROTOCOL_LABEL[m.protocol]})
+                        {m.provider_name} · {m.display_name}
                       </option>
                     ))
                   )}
@@ -884,7 +882,7 @@ export function ModelConfigPanel({
 
               <label className="v2-mc-field">
                 <span className="v2-mc-label">
-                  API Key（仅存本机，绝不上传或展示明文）
+                  API Key（保存在本机，输入后隐藏）
                 </span>
                 <input
                   type="password"
@@ -1058,8 +1056,9 @@ export function ModelConfigPanel({
                         <span className={`v2-mp-proto proto-${model.protocol}`}>
                           {PROTOCOL_LABEL[model.protocol]}
                         </span>
-                        {isFast ? <span className="v2-mp-role-tag">简单档</span> : null}
-                        {isMain ? <span className="v2-mp-role-tag main">复杂档</span> : null}
+                        {(isFast || isMain) && (
+                          <span className="v2-mp-role-tag">{isFast && isMain ? "双档" : isFast ? "简单" : "复杂"}</span>
+                        )}
                       </div>
                       <div className="v2-mc-model-meta">
                         <span>{model.provider_name}</span>

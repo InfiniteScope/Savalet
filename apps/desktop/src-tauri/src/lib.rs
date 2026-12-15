@@ -3,10 +3,11 @@
 //! 负责按安全顺序启动：
 //! 1. 受随机 Bearer 令牌保护的回环桌面宿主桥（原生文件夹选择器 + `portable-pty` 终端管理器）；
 //! 2. 本地 Savalet 引擎（`savaletd` + `server`），将桌面桥接凭证仅注入内存环境；
-//! 3. 待 `/health` 就绪后，将原生 WebView2 窗口平滑切换至 `http://127.0.0.1:8787/`；
+//! 3. 待实际回环端口上的 `/health` 就绪后，打开 WebView2 工作台；
 //! 4. 退出时自动清理所有终端会话与后台引擎进程树。
 
 pub mod bridge;
+mod external;
 pub mod pty;
 pub mod sidecar;
 
@@ -130,14 +131,14 @@ async fn launch_workbench(window: &WebviewWindow, state: &DesktopRuntimeState) -
         resources.sidecar = Some(supervisor.clone());
         supervisor
     };
-    let target = Url::parse(&supervisor.server_url)
-        .map_err(|err| format!("本地工作台地址无效: {err}"))?;
-    tokio::task::spawn_blocking(move || supervisor.wait_until_ready(Duration::from_secs(60)))
+    let port = tokio::task::spawn_blocking(move || supervisor.wait_until_ready(Duration::from_secs(60)))
         .await
         .map_err(|err| format!("等待本地服务线程异常中止: {err}"))??;
     if state.closing.load(Ordering::Acquire) {
         return Ok(());
     }
+    let target = Url::parse(&format!("http://127.0.0.1:{port}/"))
+        .map_err(|err| format!("本地工作台地址无效: {err}"))?;
     open_workbench(window, target).await
 }
 
@@ -246,6 +247,12 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let page_load = Arc::clone(&setup_state);
                 builder
+                    .on_new_window(|url, _| {
+                        if external::public_web_link(&url) {
+                            tauri::async_runtime::spawn_blocking(move || external::open(&url));
+                        }
+                        tauri::webview::NewWindowResponse::Deny
+                    })
                     .on_navigation(move |url| {
                         let action = match url.query() {
                             Some("splash=retry") => "retry",

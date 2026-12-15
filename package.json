@@ -18,6 +18,9 @@
     "test:rust": "cargo test --workspace",
     "test:ts": "pnpm -r --if-present test",
     "typecheck": "pnpm -r --if-present typecheck",
-    "eval:baseline": "pnpm --filter @savalet/eval baseline"
+    "connect:preferences": "node scripts/connect-preferences.ts",
+    "eval:baseline": "pnpm --filter @savalet/eval baseline",
+    "eval:transfer": "node eval/runners/run-transfer.ts",
+    "eval:personalization": "node eval/runners/run-personalization.ts"
   }
 }

@@ -1,6 +1,8 @@
 # 模块接口约定
 
-本文是跨语言（Rust ↔ TypeScript）与多 Agent（Antigravity / OpenCode / KimiWork）并行协作的唯一契约依据。字段命名一经冻结，不得在各模块内擅自发明同义字段；确需变更时，由指挥者更新本文与 `savalet-protocol` / `packages/contracts` 后再同步相关模块。
+共享字段、枚举、错误码及权限语义见本文。示例只展示相关字段，完整类型核对 [Rust 协议](../../crates/savalet-protocol/src/lib.rs)和 [TypeScript 契约](../../packages/contracts/src/types.ts)。新增或变更同步两端、调用方与测试，不在局部模块另造同义字段。
+
+**速查**　§1–3 请求与路由 · §4–7 编目、证据与画像 · §8–9 工具与插件 · [§10 IPC](#ipc-v1) · §11–12 模块与回答 · §13 鉴权 · [§14 MCP 与简报](#agent-interop) · §15 论文发现
 
 ---
 
@@ -38,7 +40,7 @@ viewer:
 location:
   kind: local
   workspace_id: ws_savalet
-  workspace_path: D:/SampleWork/Projects/demo
+  workspace_path: D:/work/savalet
 ```
 
 约束规则：
@@ -225,13 +227,18 @@ scope_filter: [global, ws:savalet]
 include_drafts: false            # 默认仅导出 active 条目
 entries: []                      # 合并解析后的 UserProfileEntry[]
 markdown_snippet: |
-  ## User Preferences (Scope: global + ws:savalet)
-  - [coding_style] 技术讨论优先直接给出模块化目录结构与取舍对比
+  ## 协作偏好
+
+  这次有具体要求时，以这次为准。
+
+  - 【工作区 savalet】技术讨论先给出模块目录与取舍对比。
 ```
 
 约束规则：
 - 公开访客请求永远无权读取或导出任何 `UserProfileEntry`；
 - `inferred` 隐式提炼条目默认 `status: draft`，必须附带 `source_session_id` 与原文 `excerpt`，未确认前不参与强制导出；
+- `entries` 保留所选范围内的原始记录和依据。`markdown_snippet` 只列去重后的可用偏好，无可用项时为空字符串。单领域简报省略未置顶的全局兴趣和带主题条件的举例习惯。显式请求包含草稿时，简报标注待确认。
+- 目录、依赖、文件占比和对话频率等自动归纳仅作线索。主人置顶或转为手动偏好后才参与任务筛选。默认本地归纳，混合模式可将近期用户发言及避重键名交给模型补充草稿，摘录须可在用户原话中找到。
 - 作用域合并优先级：`ws:<workspace_id>` 覆盖同 `key` 的 `global` 条目。
 
 ---
@@ -316,14 +323,25 @@ hooks:
 
 ---
 
+<a id="ipc-v1"></a>
+
 ## 10. Rust `savaletd` ↔ TypeScript 本地 IPC 协议（`v1`）
 
-通信载体：本地 Unix Domain Socket（Linux/macOS）、Windows Named Pipe 或受限回环 HTTP（`127.0.0.1`），统一采用 JSON 请求/响应信封。**所有读检索类调用必须显式传入 `visible_scopes`，由 Rust 核心二次过滤。**
+当前实现使用回环 HTTP `POST /ipc/v1`，启动器生成或沿用 `SAVALET_IPC_TOKEN`，客户端用 Bearer 认证。JSON 信封如下。
+
+- 请求包含 `protocol_version: "v1"`、`request_id`、`method`、`params`。
+- 响应包含 `protocol_version`、`request_id`、`ok`，成功读取 `result`，失败读取 `error`。
+- 内容检索、列目录、切片和路径检查显式传入 `visible_scopes`，由 Rust 复核。管理操作须在控制面先鉴权。
+
+核对[路由](../../crates/savaletd/src/server.rs)、[方法分派](../../crates/savaletd/src/daemon.rs)和[客户端](../../packages/contracts/src/http-client.ts)。`workspace.remove` 是服务端兼容别名，客户端使用 `workspace.unregister`，仅移除登记和索引，不删除源文件。
 
 | IPC 方法 | 请求核心字段 | 返回核心字段 |
 |---|---|---|
 | `system.health` | `{}` | `{ version, workspaces_ready, index_queue_depth }` |
 | `workspace.scan` | `{ workspace_id, mode: "incremental" \| "full" }` | `{ scanned_files, changes_count, dirty_dirs[] }` |
+| `workspace.register` | `{ workspace_id, root_path, visibility, default_depth, allow_owner_write }` | `{ workspace_id, scanned_files, changes_count }` |
+| `workspace.unregister` | `{ workspace_id }` | `{ workspace_id, removed_files }` |
+| `workspace.list_dir` | `{ visible_scopes, workspace_id, rel_dir?, limit? }` | `{ workspace_id, rel_dir, entries[], truncated }` |
 | `catalog.list` | `{ visible_scopes, workspace_id?, filters?: { processing_depth?, index_state?, path_prefix? }, limit, offset }` | `{ files: FileRecord[], total }` |
 | `changes.recent` | `{ visible_scopes, workspace_id?, since?, limit }` | `{ changes: ChangeRecord[], pending_count }` |
 | `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
@@ -392,11 +410,13 @@ can_logout: true
 | `/api/auth/session` | `GET` | 返回当前请求的 `AuthSessionState`（绝不返回任何密钥、Token 或 Cookie 原文）。 |
 | `/api/auth/login` | `POST` | 请求体 `{ token }`；常量时间校验 `SAVALET_OWNER_TOKEN` 通过后下发 HMAC-SHA256 签名的 `HttpOnly; SameSite=Lax; Path=/` 会话 Cookie（HTTPS 或反代 `X-Forwarded-Proto: https` 时附 `Secure`），支持后续自动鉴权。 |
 | `/api/auth/logout` | `POST` | 清除并吊销服务端会话 Cookie（`Max-Age=0`）。 |
-| `/api/auth/local-bootstrap` | `GET` | **仅 `deployment.mode === "local"` 且严格通过 `isDirectLoopback(req)` 时开启**；由本机启动器/桌面壳自动完成本地会话 Cookie 签发（或校验桌面壳注入的一次性启动密钥），使本地打开 GUI 免手动输入 Token；`server` 模式下强制返回 `404` / `403`。 |
+| `/api/auth/local-bootstrap` | `GET` | 仅 `local` 且无转发头、直连回环时由服务端签发会话 Cookie。非直连返回 `403`，`server` 返回 `404`。 |
 
-> 防 CSRF 与反代说明：在 `server` 模式下，使用会话 Cookie 调用 `POST /api/admin/*` 与 `POST /api/auth/logout` 时，服务端校验 `Origin` / `Referer` 同源（或要求 `X-Requested-With` / `Content-Type: application/json`），避免跨站表单触发写操作。
+会话 Cookie 写请求的同源检查见[鉴权实现](../../apps/server/src/auth.ts)。优先校验 `Origin`，其次为 `Referer`。两者都缺失时检查 `Sec-Fetch-Site`，POST 还须使用 JSON。各端点的鉴权条件由[服务端](../../apps/server/src/server.ts)执行。
 
 ---
+
+<a id="agent-interop"></a>
 
 ## 14. 跨 Agent Harness 高性能协作协议（`v1`）
 
@@ -408,6 +428,7 @@ can_logout: true
 # ContextBriefRequest
 query: Tarjan 算法缩点实现与我的编码偏好
 workspace_id: ws_local_notes     # 可选，受服务端 allowed_scopes 约束
+domain: ai_agent                 # 可选，按领域筛选偏好
 include_profile: true            # 默认 true（仅返回 active 条目，且 guest 永远为空）
 max_evidence: 5                  # 上限 10，默认 5
 max_chars: 6000                  # 返回上下文总字符预算，上限 24000，默认 6000
@@ -418,24 +439,44 @@ schema_version: savalet.context_brief.v1
 query: Tarjan 算法缩点实现与我的编码偏好
 scopes_used: [blog-public, ws:notes]
 evidences: [EvidenceSummary...]
+annotations: [EnrichedDocumentAnnotation...]  # 可选，含内容漂移状态
 user_profile_markdown: "# 用户画像\n- 回答先给结论..."
 truncated: false
 estimated_tokens: 1420
 rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（含 [ev_xxx] 与行号）"
 ```
 
-### 2. MCP 工具表（极简 4 核心工具 + 1 兼容别名）
+### 2. MCP 工具表
+
+[服务端工具清单](../../apps/mcp-server/src/index.ts)列出可注册的工具，实际可用范围取决于配置和身份。
 
 | 工具名 | 权限 | 用途 |
 |---|---|---|
-| `savalet_brief` | 只读 | **首选高频工具**：单次调用返回按预算裁剪的证据摘要 + 可选生效用户画像 Markdown，替代多轮检索/切片/画像往返。 |
+| `savalet_brief` | 只读 | 单次返回证据摘要与可选的任务相关偏好。画像最多占 30% 字符预算且不超过 2400 字符，仅输出完整条目，无匹配时省略该字段。显式指定 `domain` 时只取全局与该领域。 |
+| `savalet_get_outline` | 只读 | 读取文档大纲和章节行号，供切片定位。 |
 | `savalet_slice_evidence` | 只读 | 按 `doc_id` + 行号精确精读某段原文，带续读游标 `next_cursor`。 |
-| `savalet_get_user_profile` | 只读 | 按作用域导出当前用户画像（默认仅 `active`）。 |
-| `savalet_propose_profile_draft` | 受控写草稿 | 提交一条用户偏好草稿（服务端强制 `origin: "inferred"` → `status: "draft"`，必须附 `source_session_id` 与 `excerpt`，**绝不直接生效，绝不写磁盘笔记**）。 |
+| `savalet_get_user_profile` | 只读 | 仅传 `query`（1–500 字符）时，返回任务相关的生效全局与场景偏好，纯文本最多 500 字符，不返回来源、原始记录或工作区偏好。普通模式省略 `query` 时沿用按作用域导出画像的行为。独立 `--preferences-only` 模式仅允许此工具的 `query` 调用。 |
+| `savalet_propose_profile_draft` | 受控写草稿 | 普通模式提交一条用户偏好草稿（服务端强制 `origin: "inferred"` → `status: "draft"`，必须附 `source_session_id` 与 `excerpt`，**绝不直接生效，绝不写磁盘笔记**）。 |
+| `savalet_propose_annotation` | 受控批注 | 写入独立批注层，默认草稿。仅本地主人显式开通信任免审时可直接生效，不改原文。 |
 | `savalet_search_evidence` | 只读（向后兼容） | 保留第二波次细粒度检索工具签名，避免既有调用方断裂。 |
+
+本地主人可选用 stdio 参数 `--feedback-client=opencode`、`--feedback-client=dsh-headless` 或 `--feedback-client=dsh-desktop`。此模式只提供上述按任务查询和精简版草稿工具，和 `--preferences-only` 互斥。精简版 `savalet_propose_profile_draft` 仅接收 `{ statement: string }`（4–240 字符的单句用户原话）。服务端推断作用域及键，记录 `agent:<client>` 来源，拒绝额外字段和敏感输入。成功返回 `{ status: "pending_review" | "skipped" }`，不返回条目或原因。须经主人审核才可供后续任务读取。客户端来源用于展示，不参与授权。普通模式不得自报保留来源。
 
 ### 3. MCP 双传输与接入约定
 
 - **stdio**：`savalet-mcp` 继续支持按行分隔的 JSON-RPC 2.0；
 - **Streamable HTTP**：在 `app-server` 上挂载 `POST /mcp`（JSON-RPC 2.0 请求/响应，兼容 `Accept: application/json`），强制经 `Authorization: Bearer <SAVALET_OWNER_TOKEN>`（或配置限定的公开只读作用域）鉴权，零冷启动复用常驻 `savaletd`；
 - **一键接入与通用 Skill**：CLI 提供 `savalet integrate [target]` 输出 OpenCode / Claude Code / Codex / Antigravity / Hermes / ZCode 的即插即用配置片段，仓库根目录提供 [skills/savalet-context/SKILL.md](../../skills/savalet-context/SKILL.md)。
+
+## 15. 本机知识发现
+
+仅限本地主人直连，拒绝代理和跨站写请求。类型见 [DiscoveryAction、DiscoveryState](../../packages/contracts/src/types.ts)，行为见[发现说明](../discovery.md)。
+
+| 请求 | 输入与返回 |
+|---|---|
+| `GET /api/admin/discovery` | 返回兴趣、更新状态、候选方向和匹配列表。兼容原有 `papers` 字段，博客条目带 `blog`（source、name、url），`unavailable_sources` 记录未能更新的博客源 |
+| `GET /api/admin/discovery?view=summary` | 返回 `{ daily, count }`，供侧栏显示，不触发网络同步 |
+| `POST /api/admin/discovery` | `settings` 保存 `topics`、`daily` 和可选 `blogs`，`refresh` 按限频刷新，`mark` 提交条目 `id` 与 `mark`（saved、hidden、none）。成功返回更新后状态 |
+| `POST /api/admin/discovery` 总结 | `{action:"summarize",id,en?:boolean}` 仅按缓存中的博客 ID 获取正文。成功返回 `{body:string,partial:boolean}`，不改订阅或写文件 |
+
+发现入口无任意 URL 或写工作区接口。将题录或文章总结存为笔记复用本地主人的受控创建和审批流程。
