@@ -388,178 +388,233 @@ export function WorkspaceConfirmDialog({
     });
   };
 
+  const hasExtraDetails = inspection.top_entries.length > 0 || inspection.will_actions.length > 0;
+  const visibleLargeFiles = largeFiles.slice(0, 3);
+  const hiddenLargeFiles = largeFiles.slice(3, 12);
+
   const innerContent = (
     <>
-      <h2 id="ws-confirm-title" className={inline ? "korg-import-title" : "modal-title"}>
-        确认让 Savalet 开始阅读此目录？
-      </h2>
+      <div className="korg-import-head">
+        <h2 id="ws-confirm-title" className={inline ? "korg-import-title" : "modal-title"}>
+          {inline ? "入库确认" : "确认让 Savalet 开始阅读此目录？"}
+        </h2>
+        {inline ? (
+          <button
+            type="button"
+            className="korg-import-close"
+            onClick={onCancel}
+            disabled={busy}
+            aria-label="取消入库"
+            title="取消"
+          >
+            ×
+          </button>
+        ) : null}
+      </div>
       <form onSubmit={submit} className={inline ? "import-form" : "import-form modal-card-form"}>
         <div className={inline ? "korg-import-body" : "modal-scroll-body"}>
-            <p className="modal-text">
-              点击确认前不会扫描或入库任何文件；确认后将自动执行增量扫描、RAG 知识库入库与文档画像归纳：
-            </p>
-            <dl className="modal-dl">
-              <dt>所选目录</dt>
-              <dd className="mono-path">{inspection.path}</dd>
-              <dt>预计文件</dt>
-              <dd>
+          <div className="import-summary-card">
+            <div className="import-summary-path" title={inspection.path}>
+              {inspection.path}
+            </div>
+            <div className="import-summary-metrics">
+              <span className="import-metric-pill">
                 {inspection.estimated_files}
-                {inspection.count_capped ? "+" : ""} 个非敏感可读文件
-                {typeof inspection.total_bytes === "number" && inspection.total_bytes > 0
-                  ? ` · 约 ${formatBytesLabel(inspection.total_bytes)}`
-                  : ""}
-              </dd>
-              <dt>向量估算</dt>
-              <dd>
-                {inspection.embedding_mode === "remote" ? (
-                  <>
-                    约 {formatTokenCount(inspection.estimated_embed_tokens ?? 0)} tokens
-                    {inspection.embedding_model ? `（当前模型：${inspection.embedding_model}）` : "（远程 Embedding API）"}
-                  </>
-                ) : (
-                  "本机哈希向量模式（不消耗远程 Embedding API 额度）"
-                )}
-              </dd>
-              <dt>顶层内容</dt>
-              <dd>
-                {inspection.top_entries.length > 0
-                  ? inspection.top_entries.join("、")
-                  : "（当前目录下暂无可读文件）"}
-              </dd>
-            </dl>
-            {requiresLargeConfirm ? (
-              <div className="import-cost-warn" role="alert">
-                <div className="import-cost-warn-head">
-                  <strong>
-                    检测到较大文档 / 高向量消耗风险
-                    {largeFilesCount > 0 ? `（共 ${largeFilesCount} 个大文档）` : ""}
-                  </strong>
-                  <span className="import-cost-warn-tag">额度保护提醒</span>
+                {inspection.count_capped ? "+" : ""} 文件
+              </span>
+              {typeof inspection.total_bytes === "number" && inspection.total_bytes > 0 ? (
+                <span className="import-metric-pill">{formatBytesLabel(inspection.total_bytes)}</span>
+              ) : null}
+              {inspection.embedding_mode === "remote" ? (
+                <span
+                  className="import-metric-pill"
+                  title={inspection.embedding_model ? `模型：${inspection.embedding_model}` : "远程 Embedding API"}
+                >
+                  约 {formatTokenCount(inspection.estimated_embed_tokens ?? 0)} tok
+                </span>
+              ) : (
+                <span className="import-metric-pill" title="本机哈希向量模式，不消耗远程 Embedding API 额度">
+                  本机哈希
+                </span>
+              )}
+            </div>
+            {hasExtraDetails ? (
+              <details className="import-details">
+                <summary className="import-details-toggle">
+                  查看目录预览与执行步骤
+                  {inspection.top_entries.length > 0 ? `（${inspection.top_entries.length} 项）` : ""}
+                </summary>
+                <div className="import-details-body">
+                  {inspection.top_entries.length > 0 ? (
+                    <p className="import-details-entries">
+                      <strong>顶层内容：</strong>
+                      {inspection.top_entries.join("、")}
+                    </p>
+                  ) : null}
+                  {inspection.will_actions.length > 0 ? (
+                    <ul className="import-details-list">
+                      {inspection.will_actions.map((action, index) => (
+                        <li key={index}>{action}</li>
+                      ))}
+                    </ul>
+                  ) : null}
                 </div>
-                <p className="import-cost-warn-desc">
-                  目录内包含较大文档或密集表格/数据文件，若全量调用远程 Embedding API，容易消耗大量额度并让大文档占满向量库。默认已为您勾选「跳过大文档向量化，保留全文词法检索」；如需对大文档也做向量化，请在下方主动切换并二次确认。
-                </p>
-                {largeFiles.length > 0 ? (
-                  <ul className="import-large-list">
-                    {largeFiles.slice(0, 8).map((item) => (
-                      <li key={item.rel_path} className="import-large-row">
-                        <span className="import-large-path" title={item.rel_path}>
-                          {item.rel_path}
-                        </span>
-                        <span className="import-large-meta">
-                          {formatBytesLabel(item.size_bytes)} · 约 {formatTokenCount(item.estimated_embed_tokens)} tok
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-                {largeFilesCount > 8 ? (
-                  <p className="import-cost-warn-more">
-                    仅展示体积最大的前 8 个文件，其余 {largeFilesCount - 8} 个大文档同样适用以下策略。
-                  </p>
-                ) : null}
+              </details>
+            ) : null}
+          </div>
+
+          {requiresLargeConfirm ? (
+            <div className="import-cost-warn" role="alert">
+              <div className="import-cost-warn-head">
+                <strong>
+                  含大文档{largeFilesCount > 0 ? `（${largeFilesCount} 个 > ${thresholdMb} MB）` : ""}
+                </strong>
+                <span className="import-cost-warn-tag">额度保护</span>
               </div>
-            ) : null}
-            {inspection.will_actions.length > 0 ? (
-              <ul className="modal-list">
-                {inspection.will_actions.map((action, index) => (
-                  <li key={index}>{action}</li>
-                ))}
-              </ul>
-            ) : null}
+              <p className="import-cost-warn-desc">
+                默认仅建词法索引以省额度；若需语义搜索可在下方切换全量向量化。
+              </p>
+              {visibleLargeFiles.length > 0 ? (
+                <ul className="import-large-list">
+                  {visibleLargeFiles.map((item) => (
+                    <li key={item.rel_path} className="import-large-row">
+                      <span className="import-large-path" title={item.rel_path}>
+                        {item.rel_path}
+                      </span>
+                      <span className="import-large-meta">
+                        {formatBytesLabel(item.size_bytes)} · {formatTokenCount(item.estimated_embed_tokens)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {hiddenLargeFiles.length > 0 || largeFilesCount > visibleLargeFiles.length ? (
+                <details className="import-large-more">
+                  <summary className="import-details-toggle">
+                    展开其余 {Math.max(hiddenLargeFiles.length, largeFilesCount - visibleLargeFiles.length)} 个大文档
+                  </summary>
+                  {hiddenLargeFiles.length > 0 ? (
+                    <ul className="import-large-list">
+                      {hiddenLargeFiles.map((item) => (
+                        <li key={item.rel_path} className="import-large-row">
+                          <span className="import-large-path" title={item.rel_path}>
+                            {item.rel_path}
+                          </span>
+                          <span className="import-large-meta">
+                            {formatBytesLabel(item.size_bytes)} · {formatTokenCount(item.estimated_embed_tokens)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </details>
+              ) : null}
+            </div>
+          ) : null}
 
-            <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
-              <legend className="field-label">向量化与 API 额度保护策略</legend>
+          <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
+            <legend className="field-label">
+              {inline ? "向量化策略" : "向量化与 API 额度保护策略"}
+            </legend>
+            <label
+              className={
+                embeddingPolicy === "skip_large"
+                  ? "import-mode-card import-mode-card-active"
+                  : "import-mode-card"
+              }
+            >
+              <input
+                type="radio"
+                name="import-embedding-policy"
+                value="skip_large"
+                checked={embeddingPolicy === "skip_large"}
+                onChange={() => {
+                  setEmbeddingPolicy("skip_large");
+                  setConfirmLargeEmbed(false);
+                }}
+              />
+              <span>
+                <span className="import-card-title-row">
+                  <strong>{inline ? "跳过大文档" : "跳过大文档向量化"}</strong>
+                  <em className="import-opt-badge recommended">推荐</em>
+                </span>
+                <small>
+                  常规混合检索；&gt; {thresholdMb} MB 仅建词法（上限 48 段/文件）
+                </small>
+              </span>
+            </label>
+            <label
+              className={
+                embeddingPolicy === "lexical_only"
+                  ? "import-mode-card import-mode-card-active"
+                  : "import-mode-card"
+              }
+            >
+              <input
+                type="radio"
+                name="import-embedding-policy"
+                value="lexical_only"
+                checked={embeddingPolicy === "lexical_only"}
+                onChange={() => {
+                  setEmbeddingPolicy("lexical_only");
+                  setConfirmLargeEmbed(false);
+                }}
+              />
+              <span>
+                <span className="import-card-title-row">
+                  <strong>{inline ? "仅词法检索" : "整个目录仅词法检索"}</strong>
+                  <em className="import-opt-badge">零额度</em>
+                </span>
+                <small>仅本地 FTS5 全文检索，不调用 Embedding API</small>
+              </span>
+            </label>
+            <label
+              className={
+                embeddingPolicy === "embed_all"
+                  ? "import-mode-card import-mode-card-active import-mode-card-warn"
+                  : "import-mode-card"
+              }
+            >
+              <input
+                type="radio"
+                name="import-embedding-policy"
+                value="embed_all"
+                checked={embeddingPolicy === "embed_all"}
+                onChange={() => setEmbeddingPolicy("embed_all")}
+              />
+              <span>
+                <span className="import-card-title-row">
+                  <strong>全量向量化</strong>
+                  <em className="import-opt-badge warn">含大文档</em>
+                </span>
+                <small>全部建向量（上限 200 段/文件，消耗较多额度）</small>
+              </span>
+            </label>
+          </fieldset>
+
+          {needsExplicitAck ? (
+            <label className="checkbox-row import-confirm-ack">
+              <input
+                type="checkbox"
+                checked={confirmLargeEmbed}
+                disabled={busy || inspection.already_registered}
+                onChange={(event) => setConfirmLargeEmbed(event.target.checked)}
+              />
+              <span>已知晓全量向量化会消耗较多 Embedding 额度，确认继续</span>
+            </label>
+          ) : null}
+
+          <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
+            <legend className="field-label">{inline ? "分区归属" : "接入方式（分区归属）"}</legend>
+            <div className="import-mode-grid-2">
               <label
                 className={
-                  embeddingPolicy === "skip_large"
-                    ? "import-mode-card import-mode-card-active"
-                    : "import-mode-card"
+                  mode === "new_partition"
+                    ? "import-mode-card import-mode-card-compact import-mode-card-active"
+                    : "import-mode-card import-mode-card-compact"
                 }
+                title="新建独立知识库分区（独立权限作用域与目录画像）"
               >
-                <input
-                  type="radio"
-                  name="import-embedding-policy"
-                  value="skip_large"
-                  checked={embeddingPolicy === "skip_large"}
-                  onChange={() => {
-                    setEmbeddingPolicy("skip_large");
-                    setConfirmLargeEmbed(false);
-                  }}
-                />
-                <span>
-                  <strong>
-                    跳过大文档向量化（推荐 · 省额度）
-                  </strong>
-                  <small>
-                    常规文档启用语义向量 + 词法混合检索；超过 {thresholdMb} MB 的大文档自动仅建全文词法检索（单文件向量上限 48 段），既可检索又不刷爆 API 额度。
-                  </small>
-                </span>
-              </label>
-              <label
-                className={
-                  embeddingPolicy === "lexical_only"
-                    ? "import-mode-card import-mode-card-active"
-                    : "import-mode-card"
-                }
-              >
-                <input
-                  type="radio"
-                  name="import-embedding-policy"
-                  value="lexical_only"
-                  checked={embeddingPolicy === "lexical_only"}
-                  onChange={() => {
-                    setEmbeddingPolicy("lexical_only");
-                    setConfirmLargeEmbed(false);
-                  }}
-                />
-                <span>
-                  <strong>整个目录仅词法检索（零远程 Embedding 消耗）</strong>
-                  <small>
-                    不调用任何远程 Embedding API，仍完整建立 SQLite FTS5 全文倒排索引与原文阅读，适合归档资料、大表格集或海量日志。
-                  </small>
-                </span>
-              </label>
-              <label
-                className={
-                  embeddingPolicy === "embed_all"
-                    ? "import-mode-card import-mode-card-active import-mode-card-warn"
-                    : "import-mode-card"
-                }
-              >
-                <input
-                  type="radio"
-                  name="import-embedding-policy"
-                  value="embed_all"
-                  checked={embeddingPolicy === "embed_all"}
-                  onChange={() => setEmbeddingPolicy("embed_all")}
-                />
-                <span>
-                  <strong>全量开启向量化（包含大文档）</strong>
-                  <small>
-                    对目录内全部文档启用深度向量检索（单文件安全硬顶 200 段）；将消耗较多 Embedding API 额度，仅建议确需语义搜索大文档时启用。
-                  </small>
-                </span>
-              </label>
-            </fieldset>
-
-            {needsExplicitAck ? (
-              <label className="checkbox-row import-confirm-ack">
-                <input
-                  type="checkbox"
-                  checked={confirmLargeEmbed}
-                  disabled={busy || inspection.already_registered}
-                  onChange={(event) => setConfirmLargeEmbed(event.target.checked)}
-                />
-                <span>
-                  我已核对上述大文档清单，知晓全量向量化会消耗较多 Embedding API 额度，确认允许继续执行向量化。
-                </span>
-              </label>
-            ) : null}
-
-            <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
-              <legend className="field-label">接入方式（分区归属）</legend>
-              <label className={mode === "new_partition" ? "import-mode-card import-mode-card-active" : "import-mode-card"}>
                 <input
                   type="radio"
                   name="import-mode"
@@ -568,17 +623,22 @@ export function WorkspaceConfirmDialog({
                   onChange={() => setMode("new_partition")}
                 />
                 <span>
-                  <strong>作为新的顶级分区根目录</strong>
-                  <small>新建独立知识库分区（独立权限作用域与目录画像），后续还可继续往此分区追加其他目录。</small>
+                  <strong>{inline ? "新建独立分区" : "作为新的顶级分区根目录"}</strong>
+                  <small>独立作用域与画像</small>
                 </span>
               </label>
               <label
                 className={
                   mode === "append_root"
-                    ? "import-mode-card import-mode-card-active"
+                    ? "import-mode-card import-mode-card-compact import-mode-card-active"
                     : !canAppend
-                      ? "import-mode-card import-mode-card-disabled"
-                      : "import-mode-card"
+                      ? "import-mode-card import-mode-card-compact import-mode-card-disabled"
+                      : "import-mode-card import-mode-card-compact"
+                }
+                title={
+                  canAppend
+                    ? "增量扫描并归入目标分区，共用 RAG 检索与统一画像"
+                    : "当前尚无已创建的个人分区，请先新建分区"
                 }
               >
                 <input
@@ -590,20 +650,18 @@ export function WorkspaceConfirmDialog({
                   onChange={() => setMode("append_root")}
                 />
                 <span>
-                  <strong>添加到已有分区（合并入同一知识库）</strong>
-                  <small>
-                    {canAppend
-                      ? "增量扫描并归入目标分区，与该分区原有目录共用 RAG 检索与统一文档画像。"
-                      : "当前尚无已创建的个人分区，请先新建顶级分区。"}
-                  </small>
+                  <strong>添加到已有分区</strong>
+                  <small>{canAppend ? "并入同一知识库" : "暂无可用分区"}</small>
                 </span>
               </label>
-            </fieldset>
+            </div>
+          </fieldset>
 
-            {mode === "new_partition" ? (
-              <>
+          {mode === "new_partition" ? (
+            <div className="import-fields-stack">
+              <div className="import-field-item">
                 <label className="field-label" htmlFor="confirm-ws-name">
-                  顶级分区名称
+                  分区名称
                 </label>
                 <input
                   id="confirm-ws-name"
@@ -611,11 +669,18 @@ export function WorkspaceConfirmDialog({
                   type="text"
                   value={name}
                   disabled={busy || inspection.already_registered}
-                  placeholder="例如：InfBlog、npm-safe"
+                  placeholder="例如：InfBlog、计组笔记"
                   onChange={(event) => setName(event.target.value)}
                 />
-                <label className="field-label" htmlFor="confirm-group-select">
-                  归入分组（可选，纯展示分类，不影响知识库检索边界）
+              </div>
+              <div className="import-field-item">
+                <label
+                  className="field-label import-label-inline"
+                  htmlFor="confirm-group-select"
+                  title="仅用于侧栏展示分类，不影响检索与权限边界"
+                >
+                  <span>归入分组</span>
+                  <span className="import-label-opt">可选 · 仅展示分类</span>
                 </label>
                 <select
                   id="confirm-group-select"
@@ -624,18 +689,20 @@ export function WorkspaceConfirmDialog({
                   disabled={busy || inspection.already_registered}
                   onChange={(event) => setGroupId(event.target.value)}
                 >
-                  <option value="">暂不分组（未分组）</option>
+                  <option value="">未分组</option>
                   {groups.map((group) => (
                     <option key={group.id} value={group.id}>
                       {group.name}
                     </option>
                   ))}
                 </select>
-              </>
-            ) : (
-              <>
+              </div>
+            </div>
+          ) : (
+            <div className="import-fields-stack">
+              <div className="import-field-item">
                 <label className="field-label" htmlFor="confirm-target-partition">
-                  选择要追加到的分区
+                  目标分区
                 </label>
                 <select
                   id="confirm-target-partition"
@@ -646,12 +713,14 @@ export function WorkspaceConfirmDialog({
                 >
                   {writablePartitions.map((partition) => (
                     <option key={partition.id} value={partition.id}>
-                      {partition.name}（已有 {partition.roots.length} 个目录 · {partition.scope}）
+                      {partition.name}（{partition.roots.length} 目录）
                     </option>
                   ))}
                 </select>
+              </div>
+              <div className="import-field-item">
                 <label className="field-label" htmlFor="confirm-root-name">
-                  该目录在分区内的备注名称
+                  目录备注名
                 </label>
                 <input
                   id="confirm-root-name"
@@ -662,59 +731,63 @@ export function WorkspaceConfirmDialog({
                   placeholder="例如：博客暂存处"
                   onChange={(event) => setName(event.target.value)}
                 />
-                {targetPartition ? (
-                  <p className="muted-small">
-                    确认后将增量扫描此目录并更新「{targetPartition.name}」的 RAG 索引与统一目录画像。
-                  </p>
-                ) : null}
-              </>
-            )}
+              </div>
+              {targetPartition ? (
+                <p className="muted-small import-target-hint">
+                  将并入「{targetPartition.name}」并增量更新索引。
+                </p>
+              ) : null}
+            </div>
+          )}
 
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={allowWrite}
-                disabled={busy || inspection.already_registered}
-                onChange={(event) => setAllowWrite(event.target.checked)}
-              />
-              允许 Savalet 对此目录内的笔记发起新建或修订（默认只读，每次写盘均需你逐次确认）
-            </label>
-            {inspection.already_registered ? (
-              <p className="error-text" role="alert">
-                该目录已经挂载在知识库中，无需重复添加。
-              </p>
-            ) : null}
-            {error ? (
-              <p className="error-text" role="alert">
-                {error}
-              </p>
-            ) : null}
-          </div>
-          <div className={inline ? "modal-actions korg-import-actions" : "modal-actions modal-sticky-actions"}>
-            <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
-              取消（暂不读取）
-            </button>
-            <button
-              type="submit"
-              className="primary-btn"
-              disabled={
-                busy ||
-                inspection.already_registered ||
-                submitBlockedByAck ||
-                (mode === "append_root" && !targetPartitionId)
-              }
-            >
-              {busy
-                ? "正在扫描入库与编译画像…"
-                : submitBlockedByAck
-                  ? "请先勾选上方大文档额度确认"
-                  : mode === "append_root"
-                    ? "确认追加目录并增量入库"
-                    : "确认建为顶级分区并入库"}
-            </button>
-          </div>
-        </form>
-      </>
+          <label className="checkbox-row import-write-check">
+            <input
+              type="checkbox"
+              checked={allowWrite}
+              disabled={busy || inspection.already_registered}
+              onChange={(event) => setAllowWrite(event.target.checked)}
+            />
+            <span className="import-write-copy">
+              <strong>允许受控写入笔记</strong>
+              <small>默认只读；写入或修订前需逐次确认</small>
+            </span>
+          </label>
+          {inspection.already_registered ? (
+            <p className="error-text" role="alert">
+              该目录已在知识库中，无需重复添加。
+            </p>
+          ) : null}
+          {error ? (
+            <p className="error-text" role="alert">
+              {error}
+            </p>
+          ) : null}
+        </div>
+        <div className={inline ? "modal-actions korg-import-actions" : "modal-actions modal-sticky-actions"}>
+          <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
+            取消
+          </button>
+          <button
+            type="submit"
+            className="primary-btn"
+            disabled={
+              busy ||
+              inspection.already_registered ||
+              submitBlockedByAck ||
+              (mode === "append_root" && !targetPartitionId)
+            }
+          >
+            {busy
+              ? "正在入库…"
+              : submitBlockedByAck
+                ? "请先勾选额度确认"
+                : mode === "append_root"
+                  ? "确认追加目录"
+                  : "确认入库"}
+          </button>
+        </div>
+      </form>
+    </>
   );
 
   if (inline) {

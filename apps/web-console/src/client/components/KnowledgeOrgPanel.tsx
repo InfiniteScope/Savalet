@@ -186,14 +186,17 @@ function PartitionRagOverrideBox({
 
       {open ? (
         <div className="korg-rag-body">
-          <label className="korg-rag-check-row">
+          <label
+            className="korg-rag-check-row"
+            title="关闭后仅在手动选中该分区时参与检索"
+          >
             <input
               type="checkbox"
               checked={includeDefault}
               disabled={disabled}
               onChange={(e) => setIncludeDefault(e.target.checked)}
             />
-            <span>参与默认全局检索（关闭则仅手动选中时查）</span>
+            <span>参与默认全局检索</span>
           </label>
 
           <div className="korg-rag-field">
@@ -324,7 +327,7 @@ function PartitionRagOverrideBox({
           </label>
 
           <p className="korg-rag-note">
-            分块或向量开关修改仅影响后续文档，存量文档需点击上方「全量重建」。
+            仅对后续文档生效；存量文档请点上方「全量重建」。
           </p>
 
           <div className="korg-rag-actions">
@@ -521,9 +524,10 @@ export function KnowledgeOrgPanel({
           <button
             type="button"
             className={isCurrentChat ? "primary-btn korg-mini-btn" : "ghost-btn korg-mini-btn"}
+            title={isCurrentChat ? "点击恢复检索全部知识库" : "限定当前对话仅检索此分区"}
             onClick={() => onSelectChatPartition(isCurrentChat ? "" : selectedPartition.id)}
           >
-            {isCurrentChat ? "当前对话中 · 取消" : "用于当前对话"}
+            {isCurrentChat ? "当前范围 ✓" : "用于当前对话"}
           </button>
         </div>
 
@@ -922,9 +926,10 @@ export function KnowledgeOrgPanel({
               <button
                 type="button"
                 className="ghost-btn korg-mini-btn korg-danger-trigger"
+                title="仅移除知识库记录，不会删除本机磁盘上的文件"
                 onClick={() => setConfirmDeletePartitionId(selectedPartition.id)}
               >
-                解绑整个分区（仅移除记录，不删磁盘文件）
+                解绑分区（保留本地文件）
               </button>
             )}
           </div>
@@ -1036,7 +1041,7 @@ export function KnowledgeOrgPanel({
       {showNewGroup && canManageLocal ? (
         <form className="korg-inline-box" onSubmit={(event) => void handleCreateGroupSubmit(event)}>
           <label className="field-label" htmlFor="new-group-name">
-            新建分组名称（例如：开源项目、个人写作）
+            新建分组
           </label>
           <div className="korg-inline-form">
             <input
@@ -1044,7 +1049,7 @@ export function KnowledgeOrgPanel({
               className="text-input"
               type="text"
               value={newGroupName}
-              placeholder="输入分组名"
+              placeholder="例如：开源项目、个人写作"
               onChange={(event) => setNewGroupName(event.target.value)}
             />
             <button type="submit" className="primary-btn" disabled={busyKey !== null}>
@@ -1060,7 +1065,7 @@ export function KnowledgeOrgPanel({
           onSubmit={(event) => void handleManualSubmit(event, "new_partition")}
         >
           <label className="field-label" htmlFor="manual-dir-path">
-            手动输入本机目录绝对路径（预览确认后才开始扫描入库）
+            本机目录路径
           </label>
           <div className="korg-inline-form">
             <input
@@ -1068,11 +1073,11 @@ export function KnowledgeOrgPanel({
               className="text-input"
               type="text"
               value={manualPath}
-              placeholder="例如：D:\Notes\Articles"
+              placeholder="粘贴绝对路径，预览确认后入库"
               onChange={(event) => setManualPath(event.target.value)}
             />
             <button type="submit" className="primary-btn" disabled={busyKey !== null}>
-              预览确认
+              预览
             </button>
           </div>
         </form>
@@ -1197,7 +1202,7 @@ export function KnowledgeOrgPanel({
                 <div className="korg-pt-list">{members.map(renderPartitionCard)}</div>
               ) : (
                 <p className="muted-small korg-empty-group">
-                  {language === "en" ? "Open a partition to change its group." : "暂无分区。进入分区详情可更改所属分组。"}
+                  {language === "en" ? "No partitions yet." : "暂无分区"}
                 </p>
               )
             ) : null}
@@ -1226,7 +1231,9 @@ export function KnowledgeOrgPanel({
           ungroupedPartitions.length > 0 ? (
             <div className="korg-pt-list">{ungroupedPartitions.map(renderPartitionCard)}</div>
           ) : (
-            <p className="muted-small korg-empty-group">所有分区均已归入分组。</p>
+            <p className="muted-small korg-empty-group">
+              {language === "en" ? "All partitions grouped." : "均已分组"}
+            </p>
           )
         ) : null}
       </div>

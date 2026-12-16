@@ -14054,3 +14054,419 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
     align-items: flex-start;
   }
 }
+
+/* ---------- Right Sidebar & Inline Directory Import: Decluttered, Overflow-Safe ---------- */
+.v2-right-body {
+  min-width: 0;
+  overflow-x: hidden;
+  container: right-rail / inline-size;
+}
+
+.korg-panel,
+.korg-import-card,
+.korg-import-body,
+.import-form,
+.import-mode-group,
+.korg-detail-head,
+.korg-root-card {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.korg-import-card {
+  padding: 14px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--accent-teal-border);
+  background: var(--bg-stage);
+  gap: 10px;
+  overflow: hidden;
+}
+
+.korg-import-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.korg-import-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink-primary);
+  min-width: 0;
+}
+
+.korg-import-close {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.korg-import-close:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.korg-import-body {
+  gap: 10px;
+}
+
+.import-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-panel);
+  min-width: 0;
+}
+
+.import-summary-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-primary);
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+
+.import-summary-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.import-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-stage);
+  border: 1px solid var(--line-subtle);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.import-details,
+.import-large-more {
+  min-width: 0;
+}
+
+.import-details-toggle {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ink-muted);
+  user-select: none;
+  line-height: 1.45;
+}
+
+.import-details-toggle:hover {
+  color: var(--ink-primary);
+}
+
+.import-details-body {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.import-details-entries {
+  margin: 0;
+}
+
+.import-details-entries strong {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.import-details-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.korg-import-card .import-cost-warn {
+  margin: 0;
+  padding: 10px 11px;
+  gap: 6px;
+}
+
+.korg-import-card .import-cost-warn-head {
+  font-size: 12.5px;
+}
+
+.korg-import-card .import-cost-warn-desc {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.korg-import-card .import-large-list {
+  padding: 6px 8px;
+  gap: 3px;
+}
+
+.korg-import-card .import-large-row {
+  font-size: 11.5px;
+}
+
+.korg-import-card .import-mode-group {
+  gap: 6px;
+  margin: 0;
+}
+
+.korg-import-card .field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.import-mode-card {
+  padding: 8px 10px;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.import-mode-card span {
+  min-width: 0;
+  flex: 1;
+}
+
+.import-mode-card strong {
+  font-size: 12.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.import-mode-card small {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.import-card-title-row {
+  display: inline-flex;
+  flex-direction: row !important;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.import-opt-badge {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 560;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface-soft);
+  color: var(--ink-muted);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.import-opt-badge.recommended {
+  background: var(--accent-teal-soft);
+  color: var(--accent-teal);
+}
+
+.import-opt-badge.warn {
+  background: var(--accent-amber-soft, rgba(194, 120, 3, 0.14));
+  color: var(--accent-amber, #9a5b00);
+}
+
+.import-mode-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.import-mode-card-compact {
+  padding: 8px 9px;
+}
+
+.import-fields-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.import-field-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.import-label-inline {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.import-label-opt {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+
+.import-form .text-input,
+.import-form .select-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.import-target-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* Fix checkbox-row overflow inside narrow sidebar & import forms */
+.import-form .checkbox-row,
+.korg-panel .checkbox-row,
+.import-confirm-ack,
+.import-write-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.import-form .checkbox-row input[type="checkbox"],
+.korg-panel .checkbox-row input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.import-form .checkbox-row > span,
+.korg-panel .checkbox-row > span {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.import-confirm-ack {
+  margin-top: 2px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.import-write-check {
+  padding: 6px 2px 2px;
+  color: var(--ink-secondary);
+}
+
+.import-write-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.import-write-copy strong {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--ink-primary);
+}
+
+.import-write-copy small {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.korg-import-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-subtle);
+}
+
+.korg-import-actions .ghost-btn {
+  flex: 0 0 auto;
+  padding-inline: 12px;
+}
+
+.korg-import-actions .primary-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Harden narrow-sidebar wrapping in KnowledgeOrgPanel detail/overview */
+.korg-rag-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.korg-rag-check-row input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.korg-detail-bar,
+.korg-root-head,
+.korg-root-actions {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+@container right-rail (max-width: 295px) {
+  .import-mode-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}

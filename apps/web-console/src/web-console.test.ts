@@ -1755,3 +1755,14 @@ test("context length helpers scale from 0 to active model max and wire slider/in
   assert.match(appSrc, /canStepPromptHistory/);
   assert.match(appSrc, /resolveShortcutMap/);
 });
+
+test("right sidebar inline import card wraps checkboxes cleanly and folds verbose details", () => {
+  const dialogs = clientSource("components/Dialogs.tsx");
+  assert.match(dialogs, /import-summary-card/);
+  assert.match(dialogs, /import-details/);
+  assert.match(dialogs, /import-mode-grid-2/);
+  assert.match(dialogs, /import-write-check/);
+  const css = clientSource("styles.css");
+  assert.match(css, /\.import-form \.checkbox-row[\s\S]*?white-space:\s*normal/);
+  assert.match(css, /@container right-rail/);
+});
