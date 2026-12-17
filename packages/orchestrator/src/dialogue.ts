@@ -15,6 +15,9 @@ const NATURAL = [
 const STRICT = [
   "当前仅限知识库内回答。禁止补充证据之外的外部事实。每项事实用本轮真实证据 [ev_xxx] 标注。依据不足就说缺少什么。",
 ];
+const FILE_ANSWER = [
+  "依据本轮实际读到的文件内容回答。需要说明来源时直接用文件名或行号。省略工作区内部编号、读取过程和引用格式说明。按要求只答一行时，不要另加解释或备注。",
+];
 
 const STYLE = [
   "当轮明确的时间、资源、语气、篇幅和格式优先，历史偏好只补充未指定的部分。建议必须完全符合限制，连可选项也一样。默认简短直答，不复述、不套模板、不例行邀请追问。",
@@ -29,10 +32,12 @@ const ROLES: Record<ViewerRole, string> = {
 
 export interface SystemRuleOptions {
   strict_grounding?: boolean;
+  file_answer?: boolean;
 }
 
 export function buildSystemRules(role: ViewerRole, options: SystemRuleOptions = {}): string[] {
-  return [...SYSTEM, ...(options.strict_grounding ? STRICT : NATURAL), ...STYLE, ROLES[role]];
+  const evidence = options.strict_grounding ? STRICT : options.file_answer ? FILE_ANSWER : NATURAL;
+  return [...SYSTEM, ...evidence, ...STYLE, ROLES[role]];
 }
 
 export type DialogueMode = DialogueHint | "no_lookup" | "planning";

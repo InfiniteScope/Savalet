@@ -563,7 +563,7 @@ test("repeating a read while editing leaves a bounded opportunity to propose the
   const partition_id = partitions.find(({ scope }: { scope: string }) => scope === "ws:mounted").id;
   const { body } = await request("POST", "/api/chat", {
     interaction_mode: "chat", permission_mode: "controlled_write", partition_id,
-    message: "把工作区 research.md 的「original」修订为「revised」。",
+    message: "修改 research.md，把「original」修订为「revised」。",
   });
   assert.equal(offered.length, 3);
   assert.ok(!offered[2]?.includes("workspace.read_file"));
@@ -572,6 +572,34 @@ test("repeating a read while editing leaves a bounded opportunity to propose the
   assert.equal(body.approvals.length, 1);
   assert.equal(body.approvals[0].tool_name, "research.patch_note");
   assert.equal(readFileSync(path, "utf8"), "original");
+
+});
+
+test("a named replacement reads the source before offering just the patch tool", async (t) => {
+  const offered: string[][] = [];
+  const directLlm = new MockLlmGateway({
+    handler: ({ options, envelope }) => {
+      offered.push(options.tools?.map(tool => tool.name) ?? []);
+      assert.match(envelope.dynamic_suffix.join("\n"), /"content":"original"/);
+      return { text: "", tool_calls: [{ call_id: "patch", tool_name: "research.patch_note", arguments: PATCH_NOTE }] };
+    },
+  });
+  const next = await start(t, { llm: directLlm });
+  await next.patch(MOUNTED_ID, { allow_owner_write: true });
+  const source = join(next.mountedPath, PATCH_NOTE.rel_path);
+  const replace = () => next.request("POST", "/api/chat", {
+    interaction_mode: "chat", permission_mode: "controlled_write", workspace_id: MOUNTED_ID,
+    message: "把工作区 research.md 的「original」修订为「revised」。",
+  });
+  const missing = await replace();
+  assert.match(missing.body.answer.text, /指定路径未找到/);
+  assert.deepEqual(offered, []);
+  assert.deepEqual(missing.body.approvals, []);
+  writeFileSync(source, "original");
+  const direct = await replace();
+  assert.deepEqual(offered, [["research.patch_note"]]);
+  assert.equal(direct.body.approvals[0].tool_name, "research.patch_note");
+  assert.equal(readFileSync(source, "utf8"), "original");
 });
 
 test("a confirmed multi-file task continues one step at a time and cannot replay prior writes", async (t) => {
@@ -716,6 +744,12 @@ test("Work narrows unambiguous file reads and restores discovery tools after a m
   assert.equal(direct.body.answer.route, "AGENT_LOOP");
   assert.deepEqual(rounds, [["workspace.read_file"]]);
   assert.equal(direct.body.answer.trace.find(({ call_id }) => call_id === "direct_read")?.status, "success");
+  writeFileSync(join(mountedPath, "other.csv"), "id,n\na,2");
+  const both = await chat("读取 project.md 和 other.csv，合并成一句话。");
+  assert.deepEqual(rounds, [[]]);
+  assert.equal(both.trace.filter(step => step.tool_name === "workspace.read_file" && step.status === "success").length, 2);
+  await chat("读取 project.md 和 missing.md，分别说明内容。");
+  assert.ok(rounds[0]?.includes("workspace.search_files"));
   await chat(byName, "", true);
   assert.deepEqual(rounds[0], ["catalog.query"]);
   assert.ok(rounds[1]?.includes("workspace.search_files"));

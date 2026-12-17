@@ -1,6 +1,6 @@
 import { webAvailable } from "../web-intent.ts";
 import { namedFileTask } from "@savalet/router";
-import { asksToStopIfMissing, firstFileTool, initialRead, readableTextPath } from "./file-task.ts";
+import { asksToStopIfMissing, fileTaskGuidance, firstFileTool, initialReads, patchSource, readableTextPath } from "./file-task.ts";
 import { confirmedWrite, describeToolCall, describeToolResult, formatToolObservation } from "./tool-observation.ts";
 import {
   USER_PROFILE_CATEGORIES,
@@ -33,6 +33,7 @@ import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
   MAX_AGENT_OBSERVATIONS,
+  MAX_AGENT_OBSERVATION_CHARS,
   MAX_PROMPT_EVIDENCE,
   buildSessionHistoryEnvelopeParts,
   buildSystemRules,
@@ -346,20 +347,24 @@ export async function handleAgentLoop(
   const written = new Set<string>();
   let finishAfterRepeat = false;
   const hasTool = (name: string) => toolSpecs.some((tool) => tool.name === name);
-  const firstName = budget.max_steps >= 3 && !explicitInstruction ? firstFileTool(ctx) : undefined;
+  const canPlan = budget.max_steps >= 3 && !explicitInstruction && ctx.viewer.role === "owner";
+  const firstName = canPlan ? firstFileTool(ctx) : undefined;
   const readTool = toolSpecs.find((tool) => tool.name === "workspace.read_file");
+  const editTools = namedFileTask(ctx.message) === "edit"
+    ? toolSpecs.filter(({ name }) => name === "research.patch_note" || name === "local_notes.write")
+    : [];
+  const patchTool = editTools.find(tool => tool.name === "research.patch_note");
+  const source = canPlan && readTool && patchTool ? patchSource(ctx) : undefined;
   let focusedTool = readTool && toolSpecs.find((tool) => tool.name === firstName);
-  const firstRead = focusedTool === readTool && readTool ? initialRead(ctx) : undefined;
+  const firstReads = focusedTool === readTool && readTool ? initialReads(ctx) : undefined;
   const followUp = deps.fileFollowUp;
-  const readBack: ToolCall[] = followUp?.kind === "read_back" && readTool && ctx.viewer.role === "owner" &&
-    followUp.workspace_id === ctx.location?.workspace_id && budget.max_steps >= 3 && !ctx.strict_grounding
+  const readBack: ToolCall[] = canPlan && followUp?.kind === "read_back" && readTool &&
+    followUp.workspace_id === ctx.location?.workspace_id && !ctx.strict_grounding
     ? followUp.paths.slice(0, 2).map((rel_path, i) => ({
       call_id: "read_back_" + i, tool_name: readTool.name, arguments: { workspace_id: followUp.workspace_id, rel_path },
     })) : [];
   let verifiedFiles = 0;
-  const editTools = namedFileTask(ctx.message) === "edit"
-    ? toolSpecs.filter(({ name }) => name === "research.patch_note" || name === "local_notes.write")
-    : [];
+  const plannedReads = source ? [source] : firstReads ?? readBack;
   let retryEdit = false;
   let retriedEdit = false;
   let readCompleted = false;
@@ -401,8 +406,7 @@ export async function handleAgentLoop(
   const nextCalls = async (step: number, current: number): Promise<readonly ToolCall[] | undefined> => {
     // A literal read consumes a normal loop step and goes through the same tool budget,
     // authorization, trace and observation path as a model-requested read.
-    if (step === 0 && firstRead) return [firstRead];
-    if (step === 0 && readBack.length) return readBack;
+    if (step === 0 && plannedReads.length) return plannedReads;
     const remainingTurnMs = Math.max(1, turnDeadline - current);
     const stepBudget = {
       ...budget,
@@ -410,12 +414,16 @@ export async function handleAgentLoop(
     };
     // Reserve the last round for an answer, including on providers that
     // ignore a textual "no more tools" instruction.
-    const answerOnly = finishAfterRepeat || (readBack.length > 0 && verifiedFiles === readBack.length) ||
+    const completeList = (readBack.length > 0 || plannedReads.length > 1) && verifiedFiles === plannedReads.length;
+    const answerOnly = finishAfterRepeat || completeList ||
       (observations.length > 0 && step === budget.max_steps - 1);
     const offered = retryEdit ? editTools : focusedTool ? [focusedTool] : toolSpecs;
     const envelope: PromptEnvelope = {
       stable_prefix: [
-        ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
+        ...buildSystemRules(ctx.viewer.role, {
+          strict_grounding: ctx.strict_grounding === true,
+          file_answer: collected.size === 0 && (readCompleted || verifiedFiles > 0),
+        }),
         ...ownerProfile.core_prefix,
         "你正在受控工具循环中工作。只用本轮提供的工具。按实际结果回答，区分已完成、待确认和失败的部分。denied 或 pending_approval 时不得声称成功，说明具体限制或还需确认什么。默认不复述工具日志和内部状态码。",
         ...(hasTool("local_notes.write") ? ["写入代码或文档时直接生成文件内容。多文件分次调用 local_notes.write，写入成功的文件不要重复提交。"] : []),
@@ -433,11 +441,7 @@ export async function handleAgentLoop(
         ...(retryEdit && !answerOnly
           ? ["刚才请求的原文已经读过，见已有工具观察。只改用户点名的内容，局部替换前务必匹配原文。只用可用的工具，缺少必要信息就说明。"]
           : []),
-        ...(focusedTool && !answerOnly ? [readCompleted
-          ? "已读到目标文件。信息足够就直接回答，缺具体行时再续读。"
-          : focusedTool === readTool
-            ? "直接读取目标文件。只问结尾时先传 tail_lines（未指定行数可取 8），不从头翻页。找不到时再扩大搜索。"
-            : "先按名称片段定位文件。找到唯一目标后直接读正文。"] : []),
+        ...(focusedTool && !answerOnly ? [fileTaskGuidance(focusedTool.name, readCompleted)] : []),
         ...(extra?.escalationReason
           ? [`本次由 Chat 模式临时升档至 Work 模式（原因：${extra.escalationReason}），请直接调用合适工具完成任务并给出最终答复。`]
           : []),
@@ -558,9 +562,11 @@ export async function handleAgentLoop(
         break;
       }
       collectToolEvidence(result, scopes, collected, ctx.strict_grounding !== true && webAvailable(ctx, deps));
-      if (toolCalls === readBack && result.status === "success" && !result.truncated &&
-          result.content.start_line === 1 && result.content.end_line === result.content.total_lines) {
+      if (toolCalls === plannedReads && result.status === "success" && !result.truncated &&
+          result.content.start_line === 1 && result.content.end_line === result.content.total_lines &&
+          JSON.stringify(result.content).length < MAX_AGENT_OBSERVATION_CHARS - 256) {
         verifiedFiles += 1;
+        if (call === source) focusedTool = patchTool;
       }
       // Any miss, ambiguity, partial result or second read reopens all tools.
       if (focus && toolCalls.length === 1 && call.tool_name === focus.name && result.status === "success") {
@@ -584,7 +590,7 @@ export async function handleAgentLoop(
       }
       const missing = call.tool_name === "workspace.read_file" && result.status === "failed" &&
         result.content.reason_code === "PATH_NOT_FOUND";
-      if (missing && call === firstRead && asksToStopIfMissing(ctx.message)) {
+      if (missing && (call === source || (firstReads?.length === 1 && firstReads[0] === call && asksToStopIfMissing(ctx.message)))) {
         finalText = `在当前工作区的指定路径未找到 \`${call.arguments.rel_path}\`。`;
         completed = stopAfterTools = true;
         break;

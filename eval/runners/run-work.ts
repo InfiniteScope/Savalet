@@ -9,6 +9,7 @@ import {
 import type { PendingApproval } from "../../apps/server/src/runtime.ts";
 import type { LlmGateway } from "../../packages/llm-gateway/src/index.ts";
 import { withEvaluationIndex } from "./evaluation-index.ts";
+import { runFileSequence } from "./work-sequence.ts";
 
 const root = resolve(import.meta.dirname, "../..");
 const scope = { workspace_id: "ws_notes", visible_scopes: ["ws:notes"] };
@@ -40,8 +41,12 @@ function createFixtures(dir: string) {
 }
 
 async function run() {
-  const [, , flag, executable] = process.argv;
-  if (flag !== "--live") throw new Error("Usage: node eval/runners/run-work.ts --live [savaletd]");
+  const [, , flag, ...flags] = process.argv;
+  const sequence = flags[0] === "--sequence";
+  const executable = flags[sequence ? 1 : 0];
+  if (flag !== "--live" || flags.length > (sequence ? 2 : 1) || executable?.startsWith("--")) {
+    throw new Error("Usage: node eval/runners/run-work.ts --live [--sequence] [savaletd]");
+  }
   const auth = { ...process.env };
   loadDotEnvFiles(root, auth);
   const setup = loadAppConfig({ cwd: root, env: auth }).config;
@@ -101,6 +106,12 @@ async function run() {
       const org = await request<KnowledgeOrganization>("/api/admin/knowledge-org");
       const partition = org.partitions.find((p) => p.roots.some((r) => r.workspace_id === scope.workspace_id));
       if (!partition) throw new Error("Missing test partition");
+      if (sequence) {
+        await runFileSequence({
+          notes, partition: partition.id, workspace: scope.workspace_id, scope: scope.visible_scopes[0]!, calls, request,
+        });
+        return;
+      }
       for (const [id, message, mode] of cases) {
         calls.length = 0;
         inherited = false;
