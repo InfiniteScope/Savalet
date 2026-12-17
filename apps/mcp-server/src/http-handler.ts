@@ -5,7 +5,8 @@ import {
   ContextBriefError,
   type ContextBriefOptions,
 } from "./brief.ts";
-import { createMcpServer, type McpServerOptions } from "./index.ts";
+import { createMcpServer } from "./tools.ts";
+import type { McpServerOptions } from "./tool-catalog.ts";
 
 /**
  * MCP Streamable HTTP 与轻量 Context API 的 `node:http` 处理器。

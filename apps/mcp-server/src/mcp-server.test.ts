@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -705,11 +707,16 @@ test("stdio discovery and per-request tool calls work without initialize and don
   const listed = await rpc(next, "tools/list", { _meta: modernMeta }, 0);
   const list = listed.result as Record<string, any>;
   assert.equal(list.resultType, "complete");
+  for (const description of [result, list]) {
+    assert.equal(description.cacheScope, "private");
+    assert.equal(description.ttlMs, 60_000);
+  }
   assert.deepEqual(list.tools.map((t: { name: string }) => t.name), ["savalet_get_user_profile"]);
   const called = await rpc(next, "tools/call", {
     _meta: modernMeta, name: "savalet_get_user_profile", arguments: { query: "如何回答技术问题" },
   });
   assert.equal((called.result as Record<string, any>).resultType, "complete");
+  assert.equal((called.result as Record<string, any>).ttlMs, undefined);
   assert.match(JSON.stringify(called.result), /回答先给结论/);
   const old = await rpc(server, "tools/list", { _meta: { progressToken: 1 } });
   assert.deepEqual(old.result, { tools: list.tools });
@@ -825,6 +832,72 @@ test("stdio runner emits one JSON-RPC response per request line in order", async
   assert.equal(second.id, 2);
   assert.equal((second.result as { tools: unknown[] }).tools.length, 7);
   assert.equal(_unused.listTools().length, 7);
+});
+
+test("production stdio entry discovers tools without touching storage and lazy-loads reviewed preferences", async t => {
+  const home = await mkdtemp(join(tmpdir(), "savalet-stdio-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const storage_path = join(home, "user-profile.json");
+  const dataDir = join(home, ".savalet", "data");
+  const send = (flags: string[], requests: Array<{method: string; params?: object}>) => {
+    const input = requests.map(({ method, params }, id) => JSON.stringify({
+      jsonrpc: "2.0", id, method, params: { _meta: modernMeta, ...params },
+    })).join("\n") + "\n";
+    const proc = spawnSync(process.execPath, [join(import.meta.dirname, "main.ts"), ...flags], {
+      input, encoding: "utf8", timeout: 10_000, cwd: home, windowsHide: true,
+      env: { SystemRoot: process.env.SystemRoot, SAVALET_HOME: home,
+        SAVALET_PROFILE_USER_PATH: storage_path, SAVALET_IPC_ENDPOINT: "http://127.0.0.1:1" },
+    });
+    assert.equal(proc.status, 0, proc.stderr || proc.error?.message);
+    const replies = proc.stdout.trim().split(/\r?\n/).map(row => JSON.parse(row));
+    assert.deepEqual(replies.map(r => r.id), requests.map((_, id) => id));
+    return replies.map(r => r.result);
+  };
+  const discovery = send([], [{ method: "server/discover" }, { method: "tools/list" }]);
+  assert.equal(discovery[0].resultType, "complete");
+  assert.equal(discovery[1].tools.length, 7);
+  assert.deepEqual(await readdir(home), []);
+
+  const statement = "以后做代码审查时，先列最影响用户的一处问题，再给一个手动验证步骤。";
+  const submit = { method: "tools/call", params: { name: MCP_DRAFT_TOOL_NAME, arguments: { statement } } };
+  const query = { method: "tools/call", params: { name: "savalet_get_user_profile", arguments: { query: "请做代码审查" } } };
+  const [denied] = send(["--preferences-only"], [submit]);
+  assert.equal(denied.isError, true);
+  assert.deepEqual(await readdir(home), []);
+  const [created, before] = send(["--feedback-client=dsh-headless"], [submit, query]);
+  assert.match(JSON.stringify(created), /pending_review/);
+  assert.doesNotMatch(JSON.stringify(before), /手动验证/);
+
+  const service = createUserProfileService({ storage_path });
+  const ctx = { request_id: "review", session_id: "web", message: "", received_at: new Date().toISOString(),
+    viewer: { role: "owner" as const, user_id: "owner", visible_scopes: ["global"] },
+    location: { kind: "local" as const, workspace_id: "" } };
+  const entries = await service.listEntries(ctx);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]!.evidence.source_session_id, "agent:dsh-headless");
+  await service.reviewDraft(ctx, entries[0]!.entry_id, "active");
+  const [after] = send(["--preferences-only"], [query]);
+  assert.match(JSON.stringify(after), /手动验证/);
+  assert.ok(!existsSync(dataDir));
+});
+
+test("offline embedding discovery only accepts actual loopback hosts without URL credentials", async t => {
+  const home = await mkdtemp(join(tmpdir(), "savalet-mcp-endpoint-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dataDir = join(home, ".savalet", "data");
+  await mkdir(dataDir, { recursive: true });
+  const read = async (base_url: string) => {
+    await writeFile(join(dataDir, "models.json"), JSON.stringify({
+      embedding: { protocol: "openai", base_url, model_id: "local" },
+    }));
+    return loadMcpEnvOptions({ SAVALET_HOME: home }).embedding;
+  };
+  for (const value of ["http://127.example.test/v1", "https://user@localhost/v1", "file://localhost/tmp"]) {
+    assert.equal(await read(value), null);
+  }
+  for (const value of ["http://localhost/v1", "http://127.0.0.2:123/v1", "http://[::1]:234/v1"]) {
+    assert.equal((await read(value))?.url, value + "/embeddings");
+  }
 });
 
 test("MCP env options validate endpoint and parse allowed scopes", () => {

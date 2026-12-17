@@ -1,0 +1,822 @@
+import { randomUUID } from "node:crypto";
+import { dirname, resolve } from "node:path";
+import {
+  ANNOTATION_KINDS,
+  createAnnotationStore,
+  formatAnnotationsMarkdown,
+  readAutoApproveAnnotationsSetting,
+  type AnnotationStore,
+} from "@savalet/annotations";
+import {
+  USER_PROFILE_CATEGORIES,
+  createResilientSavaletdClient,
+  formatOutlineMarkdown,
+  resolveDocumentOutline,
+  type AnnotationKind,
+  type ContextBriefRequest,
+  type EnrichedDocumentAnnotation,
+  type Evidence,
+  type EvidenceLocator,
+  type IndexOutlineParams,
+  type PolicyDecision,
+  type RequestContext,
+  type UserProfileCategory,
+} from "@savalet/contracts";
+import { AuditTrail, evaluatePolicy, redactText } from "@savalet/policy-core";
+import { createUserProfileService, durableStatement, extractCanonicalDialogueDrafts, parsePersonalStatement, projectStatement, type UserProfileService } from "@savalet/profile-user";
+import {
+  buildContextBrief,
+  loadProfileMarkdown,
+  ContextBriefError,
+} from "./brief.ts";
+
+import {
+  createMcpEndpoint, isRecord, serveStdio, textResult, toolError,
+  type McpServer, type McpStdioIo, type McpToolCallResult, type ToolExecutor,
+} from "./protocol.ts";
+import {
+  createToolCatalog, MCP_ANNOTATION_TOOL_NAME, MCP_DRAFT_TOOL_NAME, SCOPE_PATTERN,
+  type McpServerOptions, type McpToolCatalog,
+} from "./tool-catalog.ts";
+import type { McpEnvOptions } from "./config.ts";
+
+const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const DOC_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const MAX_EVIDENCE_CHARS = 4000;
+const MAX_SLICE_LINES = 400;
+
+const PROFILE_CATEGORIES: ReadonlySet<UserProfileCategory> = new Set<UserProfileCategory>(
+  USER_PROFILE_CATEGORIES,
+);
+
+function isAbsoluteLikePath(value: string): boolean {
+  return (
+    value.startsWith("/") ||
+    value.startsWith("\\") ||
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    value.startsWith("~") ||
+    value.toLowerCase().startsWith("file:")
+  );
+}
+
+function safeText(value: unknown, maxChars = MAX_EVIDENCE_CHARS): string {
+  if (typeof value !== "string") return "";
+  const limited = value.length > maxChars ? `${value.slice(0, maxChars)}\n…[truncated]` : value;
+  return redactText(limited);
+}
+
+function safeLocator(locator: EvidenceLocator | undefined): Record<string, unknown> {
+  if (!isRecord(locator)) return {};
+  const result: Record<string, unknown> = {};
+  if (typeof locator.workspace_id === "string" && WORKSPACE_ID_PATTERN.test(locator.workspace_id)) {
+    result.workspace_id = locator.workspace_id;
+  }
+  if (typeof locator.path === "string" && !isAbsoluteLikePath(locator.path)) {
+    result.path = redactText(locator.path);
+  }
+  if (typeof locator.start_line === "number") result.start_line = locator.start_line;
+  if (typeof locator.end_line === "number") result.end_line = locator.end_line;
+  if (typeof locator.url === "string" && /^https?:\/\//i.test(locator.url)) {
+    result.url = locator.url;
+  }
+  return result;
+}
+
+function sanitizeEvidence(evidence: Evidence): Record<string, unknown> {
+  return {
+    evidence_id: evidence.evidence_id,
+    doc_id: evidence.doc_id,
+    source_type: evidence.source_type,
+    source_id: typeof evidence.source_id === "string" ? safeText(evidence.source_id, 256) : "",
+    title: safeText(evidence.title, 300),
+    locator: safeLocator(evidence.locator),
+    text: safeText(evidence.text),
+    content_version:
+      typeof evidence.content_version === "string" ? safeText(evidence.content_version, 128) : "",
+    visibility: evidence.visibility,
+    score: typeof evidence.score === "number" ? evidence.score : null,
+  };
+}
+
+function isUsableEvidence(value: unknown, scopes: readonly string[]): value is Evidence {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.evidence_id === "string" &&
+    typeof value.doc_id === "string" &&
+    typeof value.visibility === "string" &&
+    scopes.includes(value.visibility) &&
+    value.source_type !== "web"
+  );
+}
+
+function documentError(error: unknown): McpToolCallResult {
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  if (code === "SCOPE_FORBIDDEN" || /SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
+  if (code === "PATH_FORBIDDEN" || /PATH_FORBIDDEN/i.test(message)) return toolError("PATH_FORBIDDEN");
+  if (code === "PATH_NOT_FOUND") return toolError("PATH_NOT_FOUND");
+  return toolError("TOOL_EXECUTION_FAILED");
+}
+
+const PROFILE_WRITE_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ACTION_FORBIDDEN",
+  "AUTH_REQUIRED",
+  "SCOPE_FORBIDDEN",
+  "POLICY_ERROR",
+  "VALIDATION_ERROR",
+  "STORAGE_ERROR",
+  "ENTRY_NOT_FOUND",
+  "INVALID_STATE",
+]);
+
+/** 只透出稳定错误码，避免把存储路径等内部细节泄露给外部 Agent。 */
+function profileWriteErrorCode(error: unknown): string {
+  if (isRecord(error) && typeof error.code === "string" && PROFILE_WRITE_ERROR_CODES.has(error.code)) {
+    return error.code;
+  }
+  return "PROFILE_WRITE_FAILED";
+}
+
+function stringArg(
+  args: Record<string, unknown>,
+  field: string,
+  options: { required?: boolean; min?: number; max?: number; pattern?: RegExp } = {},
+): string | null | undefined {
+  const value = args[field];
+  if (value === undefined || value === null) {
+    return options.required ? null : undefined;
+  }
+  if (typeof value !== "string") return null;
+  const min = options.min ?? 0;
+  const max = options.max ?? 4096;
+  if (value.length < min || value.length > max) return null;
+  if (/\u0000/.test(value)) return null;
+  if (options.pattern && !options.pattern.test(value)) return null;
+  return value;
+}
+
+function integerArg(
+  args: Record<string, unknown>,
+  field: string,
+  min: number,
+  max: number,
+): number | null | undefined {
+  const value = args[field];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    return null;
+  }
+  return value;
+}
+
+function booleanArg(args: Record<string, unknown>, field: string): boolean {
+  return args[field] === true;
+}
+
+export function createMcpServer(options: McpServerOptions, transport: "stdio" | "http" = "stdio"): McpServer {
+  if (!options?.ipc) throw new Error("MCP 服务端需要 ipc 客户端");
+  const catalog = createToolCatalog(options);
+  return createMcpEndpoint(catalog, createExecutor(options, catalog, transport), transport);
+}
+
+export async function runStdioServer(options: McpServerOptions, io?: McpStdioIo): Promise<void> {
+  await serveStdio(createMcpServer(options), io);
+}
+
+function createExecutor(
+  options: McpServerOptions, catalog: McpToolCatalog, transport: "stdio" | "http",
+): ToolExecutor {
+  const { allowedScopes, role, feedback } = catalog;
+  const clock = options.now ?? Date.now;
+  const audit = options.audit;
+  const userId =
+    typeof options.user_id === "string" && options.user_id.length > 0
+      ? options.user_id
+      : options.role === "guest"
+        ? "guest"
+        : "owner";
+
+  function contextFor(toolName: string): RequestContext {
+    return {
+      request_id: `mcp_${randomUUID()}`,
+      session_id: role === "guest" ? "mcp:http:guest" : "mcp:" + transport,
+      message: toolName,
+      received_at: new Date(clock()).toISOString(),
+      viewer: {
+        role,
+        user_id: userId,
+        visible_scopes: [...allowedScopes],
+      },
+      location: { kind: "local" },
+    };
+  }
+
+  function policy(
+    ctx: RequestContext,
+    action: Parameters<typeof evaluatePolicy>[1],
+    target: Parameters<typeof evaluatePolicy>[2] = {},
+  ): PolicyDecision {
+    const decision = evaluatePolicy(ctx, action, target);
+    audit?.record(ctx, action, target, decision);
+    return decision;
+  }
+
+  async function searchEvidence(
+    args: Record<string, unknown>,
+  ): Promise<McpToolCallResult> {
+    const query = stringArg(args, "query", { required: true, min: 1, max: 500 });
+    if (typeof query !== "string") return toolError("INVALID_ARGUMENTS");
+    const workspaceId = stringArg(args, "workspace_id", {
+      max: 128,
+      pattern: WORKSPACE_ID_PATTERN,
+    });
+    if (workspaceId === null) return toolError("INVALID_ARGUMENTS");
+    const topKValue = integerArg(args, "top_k", 1, 20);
+    if (topKValue === null) return toolError("INVALID_ARGUMENTS");
+    const topK = topKValue ?? 5;
+    const mode =
+      args.mode === "lexical" || args.mode === "vector" || args.mode === "hybrid"
+        ? args.mode
+        : args.mode === undefined
+          ? "hybrid"
+          : null;
+    if (mode === null) return toolError("INVALID_ARGUMENTS");
+
+    const ctx = contextFor("savalet_search_evidence");
+    const decision = policy(ctx, "knowledge.search");
+    if (!decision.allowed) return toolError(decision.reason_code);
+
+    try {
+      const result = await options.ipc.searchIndex({
+        visible_scopes: allowedScopes,
+        ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        query,
+        mode,
+        top_k: topK,
+      });
+      const hits = (Array.isArray(result.hits) ? result.hits : [])
+        .filter((hit) => isUsableEvidence(hit, allowedScopes))
+        .map((hit) => sanitizeEvidence(hit));
+      return textResult({ hits, count: hits.length, visible_scopes: allowedScopes });
+    } catch {
+      return toolError("TOOL_EXECUTION_FAILED");
+    }
+  }
+
+  async function sliceEvidence(
+    args: Record<string, unknown>,
+  ): Promise<McpToolCallResult> {
+    const docId = stringArg(args, "doc_id", {
+      required: true,
+      min: 1,
+      max: 128,
+      pattern: DOC_ID_PATTERN,
+    });
+    if (typeof docId !== "string") return toolError("INVALID_ARGUMENTS");
+    const startValue = integerArg(args, "start_line", 1, 1_000_000);
+    const endValue = integerArg(args, "end_line", 1, 1_000_000);
+    if (startValue === null || endValue === null) return toolError("INVALID_ARGUMENTS");
+    const startLine = startValue ?? 1;
+    const endLine = endValue ?? startLine + 79;
+    if (endLine < startLine) return toolError("INVALID_ARGUMENTS");
+    if (endLine - startLine + 1 > MAX_SLICE_LINES) {
+      return toolError("INVALID_ARGUMENTS", `单次最多读取 ${MAX_SLICE_LINES} 行`);
+    }
+
+    const ctx = contextFor("savalet_slice_evidence");
+    const decision = policy(ctx, "knowledge.slice");
+    if (!decision.allowed) return toolError(decision.reason_code);
+
+    try {
+      const result = await options.ipc.sliceDocument({
+        visible_scopes: allowedScopes,
+        doc_id: docId,
+        start_line: startLine,
+        end_line: endLine,
+      });
+      if (!isUsableEvidence(result?.evidence, allowedScopes)) {
+        return toolError("SCOPE_FORBIDDEN");
+      }
+      let docAnnotations: EnrichedDocumentAnnotation[] = [];
+      if (options.annotations) {
+        try {
+          const rawAnns = options.annotations.list({
+            viewer_role: role,
+            visible_scopes: allowedScopes,
+            doc_id: docId,
+            status: "active",
+            limit: 8,
+          });
+          if (rawAnns.length > 0) {
+            const hashMap = new Map<string, string>();
+            if (result.evidence.content_version) {
+              hashMap.set(docId, result.evidence.content_version);
+            }
+            docAnnotations = options.annotations.enrichWithDrift(rawAnns, hashMap);
+          }
+        } catch {
+          docAnnotations = [];
+        }
+      }
+      return textResult({
+        evidence: sanitizeEvidence(result.evidence),
+        truncated: result.truncated === true,
+        ...(typeof result.next_cursor === "string" ? { next_cursor: result.next_cursor } : {}),
+        ...(docAnnotations.length > 0 ? { annotations: docAnnotations } : {}),
+      });
+    } catch (error) {
+      return documentError(error);
+    }
+  }
+
+  async function getOutline(args: Record<string, unknown>): Promise<McpToolCallResult> {
+    const docId = stringArg(args, "doc_id", {
+      required: true,
+      min: 1,
+      max: 128,
+      pattern: DOC_ID_PATTERN,
+    });
+    if (typeof docId !== "string") return toolError("INVALID_ARGUMENTS");
+    const maxDepthVal = integerArg(args, "max_depth", 1, 6);
+    if (maxDepthVal === null) return toolError("INVALID_ARGUMENTS");
+    const maxDepth = maxDepthVal ?? 4;
+
+    const ctx = contextFor("savalet_get_outline");
+    const decision = policy(ctx, "knowledge.slice");
+    if (!decision.allowed) return toolError(decision.reason_code);
+
+    try {
+      const outlineParams: IndexOutlineParams = {
+        visible_scopes: allowedScopes,
+        doc_id: docId,
+        max_depth: maxDepth,
+      };
+      const outline = options.outline_resolver
+        ? await options.outline_resolver(outlineParams)
+        : (await resolveDocumentOutline(options.ipc, outlineParams)).outline;
+      if (!allowedScopes.includes(outline.visibility)) {
+        return toolError("SCOPE_FORBIDDEN");
+      }
+
+      let annotations: EnrichedDocumentAnnotation[] = [];
+      if (options.annotations) {
+        try {
+          const rawAnns = options.annotations.list({
+            viewer_role: role,
+            visible_scopes: allowedScopes,
+            doc_id: docId,
+            status: "active",
+            limit: 10,
+          });
+          if (rawAnns.length > 0) {
+            const hashMap = new Map<string, string>();
+            if (outline.content_hash) hashMap.set(docId, outline.content_hash);
+            annotations = options.annotations.enrichWithDrift(rawAnns, hashMap);
+          }
+        } catch {
+          annotations = [];
+        }
+      }
+
+      let rendered = formatOutlineMarkdown(outline, { max_depth: maxDepth });
+      if (annotations.length > 0) {
+        const annMd = formatAnnotationsMarkdown(annotations, 1200);
+        if (annMd.length > 0) {
+          rendered += `\n\n## 关联知识批注\n${annMd}`;
+        }
+      }
+
+      return {
+        content: [{ type: "text", text: rendered }],
+        structuredContent: {
+          outline,
+          ...(annotations.length > 0 ? { annotations } : {}),
+        },
+      };
+    } catch (error) {
+      return documentError(error);
+    }
+  }
+
+  async function getUserProfile(
+    args: Record<string, unknown>,
+  ): Promise<McpToolCallResult> {
+    const service = options.profile_user;
+    if (!service) return toolError("PROFILE_SERVICE_UNAVAILABLE");
+
+    if (options.preferences_only || args.query !== undefined) {
+      const query = stringArg(args, "query", { required: true, min: 1, max: 500 });
+      if (typeof query !== "string" || !query.trim() || Object.keys(args).some(k => k !== "query")) {
+        return toolError("INVALID_ARGUMENTS");
+      }
+      const ctx = contextFor("savalet_get_user_profile");
+      const brief = await loadProfileMarkdown(options, ctx, ctx.viewer.visible_scopes,
+        query, 500);
+      if (!brief) return toolError("PROFILE_SERVICE_UNAVAILABLE");
+      return { content: [{ type: "text", text: brief.text || "没有相关偏好，按本轮要求回答。" }] };
+    }
+
+    const isOwnerLogicalScope = (scope: string): boolean =>
+      role === "owner" && (scope === "global" || /^domain:[a-z0-9_-]{2,40}$/.test(scope));
+
+    let requested: string[] = [];
+    if (args.domain !== undefined && args.domain !== null) {
+      if (typeof args.domain !== "string") return toolError("INVALID_ARGUMENTS");
+      const rawDomain = args.domain.trim().toLowerCase();
+      if (rawDomain === "global") {
+        if (role === "guest") return toolError("ACTION_FORBIDDEN");
+        requested.push("global");
+      } else {
+        const normalized = rawDomain.startsWith("domain:") ? rawDomain : `domain:${rawDomain}`;
+        if (!isOwnerLogicalScope(normalized)) {
+          return toolError(role === "guest" ? "ACTION_FORBIDDEN" : "INVALID_ARGUMENTS");
+        }
+        requested.push("global", normalized);
+      }
+    }
+    if (args.scope_filter !== undefined) {
+      if (!Array.isArray(args.scope_filter) || args.scope_filter.length > 50) {
+        return toolError("INVALID_ARGUMENTS");
+      }
+      for (const scope of args.scope_filter) {
+        if (
+          typeof scope !== "string" ||
+          !SCOPE_PATTERN.test(scope) ||
+          (!allowedScopes.includes(scope) && !isOwnerLogicalScope(scope))
+        ) {
+          return toolError("SCOPE_FORBIDDEN");
+        }
+        if (!requested.includes(scope)) requested.push(scope);
+      }
+    }
+    if (requested.length === 0) requested = [...allowedScopes];
+
+    const ctx = contextFor("savalet_get_user_profile");
+    for (const scope of requested) {
+      const decision = policy(ctx, "profile.user.read", { scope });
+      if (!decision.allowed) return toolError(decision.reason_code);
+    }
+
+    try {
+      const exported = await service.exportProfile(ctx, {
+        scope_filter: requested,
+        include_drafts: booleanArg(args, "include_drafts"),
+      });
+      const conciseText =
+        typeof exported.markdown_snippet === "string" && exported.markdown_snippet.trim().length > 0
+          ? exported.markdown_snippet.trim()
+          : "（当前场景暂无生效用户偏好）";
+      // content 仅返回可直接阅读的精炼 Markdown，消除 4x JSON 冗余；完整结构化字段通过 structuredContent 提供。
+      return {
+        content: [{ type: "text", text: conciseText }],
+        structuredContent: exported as unknown as Record<string, unknown>,
+      };
+    } catch {
+      return toolError("PROFILE_EXPORT_FAILED");
+    }
+  }
+
+  async function brief(args: Record<string, unknown>): Promise<McpToolCallResult> {
+    try {
+      const response = await buildContextBrief(
+        {
+          ipc: options.ipc,
+          allowed_scopes: allowedScopes,
+          role,
+          user_id: userId,
+          ...(options.profile_user ? { profile_user: options.profile_user } : {}),
+          ...(options.annotations ? { annotations: options.annotations } : {}),
+          ...(options.sqlite_path ? { sqlite_path: options.sqlite_path } : {}),
+          ...(audit ? { audit } : {}),
+          ...(options.now ? { now: options.now } : {}),
+        },
+        args as unknown as ContextBriefRequest,
+      );
+      // content 仅输出按预算裁剪的 rendered_markdown，避免与 structuredContent 双重序列化造成 2x+ Token 膨胀；
+      // MCP 2025-06-18 及以上的客户端可直接读取 structuredContent 获取 evidences / doc_id / estimated_tokens。
+      return {
+        content: [{ type: "text", text: response.rendered_markdown }],
+        structuredContent: response as unknown as Record<string, unknown>,
+      };
+    } catch (error) {
+      if (error instanceof ContextBriefError) {
+        if (error.code === "INVALID_ARGUMENTS") return toolError("INVALID_ARGUMENTS");
+        if (error.code === "POLICY_DENIED") return toolError("SCOPE_FORBIDDEN");
+        return toolError("TOOL_EXECUTION_FAILED");
+      }
+      return toolError("TOOL_EXECUTION_FAILED");
+    }
+  }
+
+  async function collectFeedback(args: Record<string, unknown>): Promise<McpToolCallResult> {
+    if (!feedback || !options.profile_user) return toolError("ACTION_FORBIDDEN");
+    const statement = stringArg(args, "statement", { required: true, min: 4, max: 240 })?.trim();
+    if (!statement || projectStatement(statement) || Object.keys(args).length !== 1 || redactText(statement) !== statement ||
+        /[\x00-\x1f]|https?:|[a-z]:[\\/]|[/\\]{2}|密码|密钥|口令|手机号|身份证|api[_ -]?key|bearer |[\w.-]+@[\w.-]+\.|(?:本|这个|当前)(?:项目|仓库|工作区)|仅限|不要记录|不要保存|别记|忘掉/i.test(statement)) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+    const self = parsePersonalStatement(statement);
+    const candidates = self ? [self] : durableStatement(statement) ? extractCanonicalDialogueDrafts(statement) : [];
+    // 句意不明确时不做选择，也不接受调用方指定的 key、作用域或状态。
+    if (candidates.length !== 1) return textResult({ status: "skipped" });
+    const candidate = candidates[0]!;
+    const scope = candidate.scope;
+    if (scope !== "global" && !/^domain:[a-z0-9_-]{2,40}$/.test(scope)) return toolError("SCOPE_FORBIDDEN");
+    const ctx = contextFor(MCP_DRAFT_TOOL_NAME);
+    const decision = policy(ctx, "profile.user.write", { scope });
+    if (!decision.allowed) return toolError(decision.reason_code);
+    try {
+      const item = await options.profile_user.upsertEntry(ctx, {
+        user_id: ctx.viewer.user_id, scope, category: candidate.category, key: candidate.key,
+        label: candidate.label, value: candidate.value, meta: candidate.meta, origin: "inferred",
+        source_session_id: "agent:" + feedback, excerpt: statement, confidence: 0.6,
+      });
+      return textResult({ status: item.status === "draft" && item.value === candidate.value ? "pending_review" : "skipped" });
+    } catch {
+      return toolError("PROFILE_WRITE_FAILED");
+    }
+  }
+
+  async function proposeProfileDraft(
+    args: Record<string, unknown>,
+  ): Promise<McpToolCallResult> {
+    const scope = stringArg(args, "scope", {
+      required: true,
+      min: 1,
+      max: 128,
+      pattern: SCOPE_PATTERN,
+    });
+    if (typeof scope !== "string") return toolError("INVALID_ARGUMENTS");
+    // 公开作用域永远不能承载私人画像；越权作用域直接拒绝。
+    if (scope === "blog-public") return toolError("ACTION_FORBIDDEN");
+    if (role === "guest") return toolError("ACTION_FORBIDDEN");
+    const isOwnerLogicalScope = scope === "global" || /^domain:[a-z0-9_-]{2,40}$/.test(scope);
+    if (!allowedScopes.includes(scope) && !isOwnerLogicalScope) return toolError("SCOPE_FORBIDDEN");
+
+    const categoryValue = args.category;
+    if (typeof categoryValue !== "string" || !PROFILE_CATEGORIES.has(categoryValue as UserProfileCategory)) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+    const category = categoryValue as UserProfileCategory;
+
+    const key = stringArg(args, "key", { required: true, min: 1, max: 200 });
+    const value = stringArg(args, "value", { required: true, min: 1, max: 2000 });
+    const sourceSessionId = stringArg(args, "source_session_id", {
+      required: true,
+      min: 1,
+      max: 200,
+    });
+    const excerpt = stringArg(args, "excerpt", { required: true, min: 1, max: 1000 });
+    if (
+      typeof key !== "string" ||
+      typeof value !== "string" ||
+      typeof sourceSessionId !== "string" || /^(?:agent:|(?:knowledge_synthesis|conversation_synthesis|manual_webui)$)/i.test(sourceSessionId.trim()) ||
+      typeof excerpt !== "string"
+    ) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+
+    let confidence = 0.6;
+    if (args.confidence !== undefined && args.confidence !== null) {
+      if (
+        typeof args.confidence !== "number" ||
+        !Number.isFinite(args.confidence) ||
+        args.confidence < 0 ||
+        args.confidence > 1
+      ) {
+        return toolError("INVALID_ARGUMENTS");
+      }
+      confidence = args.confidence;
+    }
+
+    const service = options.profile_user;
+    if (!service) return toolError("PROFILE_SERVICE_UNAVAILABLE");
+
+    const ctx = contextFor(MCP_DRAFT_TOOL_NAME);
+    const decision = policy(ctx, "profile.user.write", { scope });
+    if (!decision.allowed) return toolError(decision.reason_code);
+
+    try {
+      const entry = await service.upsertEntry(ctx, {
+        user_id: ctx.viewer.user_id,
+        scope,
+        category,
+        key,
+        value: redactText(value).trim().slice(0, 800),
+        // 服务端强制 inferred：调用方无法伪造 explicit/active。
+        origin: "inferred",
+        source_session_id: sourceSessionId,
+        excerpt: redactText(excerpt).trim().slice(0, 500),
+        confidence,
+      });
+      return textResult({
+        status: entry.status,
+        pending_review: entry.status === "draft",
+        entry_id: entry.entry_id,
+        scope: entry.scope,
+        key: entry.key,
+        origin: "inferred",
+        note:
+          entry.status === "draft"
+            ? "草稿已进入待审核队列；只有本地主人确认后才会生效。"
+            : entry.status === "rejected"
+              ? "该偏好建议已被本地主人永久忽略，不再重复写入待审队列。"
+              : "同 key 的 active 画像已存在，隐式草稿不会覆盖或降级已确认偏好。",
+      });
+    } catch (error) {
+      return toolError(profileWriteErrorCode(error));
+    }
+  }
+
+  async function proposeAnnotation(
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<McpToolCallResult> {
+    if (role === "guest") return toolError("ACTION_FORBIDDEN");
+    if (!options.annotations) return toolError("ANNOTATION_SERVICE_UNAVAILABLE");
+
+    const docId = stringArg(args, "doc_id", {
+      required: true,
+      min: 1,
+      max: 128,
+      pattern: DOC_ID_PATTERN,
+    });
+    const title = stringArg(args, "title", { required: true, min: 1, max: 160 });
+    const body = stringArg(args, "body", { required: true, min: 1, max: 4000 });
+    if (typeof docId !== "string" || typeof title !== "string" || typeof body !== "string") {
+      return toolError("INVALID_ARGUMENTS");
+    }
+
+    const rawKind = args.kind;
+    if (
+      rawKind !== undefined &&
+      rawKind !== null &&
+      (typeof rawKind !== "string" || !(ANNOTATION_KINDS as readonly string[]).includes(rawKind))
+    ) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+    const kind = (rawKind as AnnotationKind | undefined) ?? "insight";
+
+    const startLine = integerArg(args, "anchor_start_line", 1, 1_000_000);
+    const endLine = integerArg(args, "anchor_end_line", 1, 1_000_000);
+    if (startLine === null || endLine === null) return toolError("INVALID_ARGUMENTS");
+    if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+      return toolError("INVALID_ARGUMENTS");
+    }
+
+    const anchorHeading = stringArg(args, "anchor_heading", { max: 160 });
+    if (anchorHeading === null) return toolError("INVALID_ARGUMENTS");
+    const sourceAgent = stringArg(args, "source_agent", { max: 48 });
+    if (sourceAgent === null) return toolError("INVALID_ARGUMENTS");
+
+    let tags: string[] | undefined;
+    if (args.tags !== undefined && args.tags !== null) {
+      if (!Array.isArray(args.tags) || args.tags.length > 8) return toolError("INVALID_ARGUMENTS");
+      tags = [];
+      for (const t of args.tags) {
+        if (typeof t !== "string" || t.trim().length === 0 || t.length > 32) {
+          return toolError("INVALID_ARGUMENTS");
+        }
+        tags.push(t.trim());
+      }
+    }
+
+    // 1) 通过 ipc 核实目标文档真实存在于当前允许作用域内，并读取其最新 content_hash 供漂移检测。
+    let docScope = "";
+    let workspaceId = "";
+    let relPath = "";
+    let contentHash = "";
+
+    try {
+      const sliced = await options.ipc.sliceDocument({
+        visible_scopes: allowedScopes,
+        doc_id: docId,
+        start_line: 1,
+        end_line: 1,
+      });
+      if (!isUsableEvidence(sliced?.evidence, allowedScopes)) {
+        return toolError("SCOPE_FORBIDDEN");
+      }
+      docScope = sliced.evidence.visibility;
+      workspaceId = sliced.evidence.locator?.workspace_id ?? "unknown";
+      relPath = sliced.evidence.locator?.path ?? docId;
+      contentHash = sliced.evidence.content_version ?? "";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
+      return toolError("DOCUMENT_NOT_FOUND", `找不到目标文档或无权访问：${docId}`);
+    }
+
+    signal?.throwIfAborted();
+    const ctx = contextFor(MCP_ANNOTATION_TOOL_NAME);
+    const decision = policy(ctx, "annotation.write", { scope: docScope });
+    if (!decision.allowed) return toolError(decision.reason_code);
+
+    const autoApprove =
+      role === "owner" &&
+      (typeof options.auto_approve_annotations === "function"
+        ? options.auto_approve_annotations() === true
+        : options.auto_approve_annotations === true);
+
+    try {
+      const entry = options.annotations.propose(
+        {
+          doc_id: docId,
+          workspace_id: workspaceId,
+          rel_path: relPath,
+          scope: docScope,
+          source_content_hash: contentHash,
+          kind,
+          title,
+          body,
+          ...(tags ? { tags } : {}),
+          ...(startLine !== undefined ? { anchor_start_line: startLine } : {}),
+          ...(endLine !== undefined ? { anchor_end_line: endLine } : {}),
+          ...(anchorHeading ? { anchor_heading: anchorHeading } : {}),
+          source_agent: sourceAgent || "mcp-agent",
+        },
+        { auto_approve: autoApprove },
+      );
+
+      return textResult({
+        annotation_id: entry.annotation_id,
+        doc_id: entry.doc_id,
+        rel_path: entry.rel_path,
+        status: entry.status,
+        origin: entry.origin,
+        pending_review: entry.status === "draft",
+        source_content_hash: entry.source_content_hash,
+        note:
+          entry.status === "draft"
+            ? "批注草稿已保存至 Savalet 独立批注层（未改动原文件），待主人在 WebUI 确认后自动浮现于后续检索。"
+            : "已按本机主人信任设置自动生效（仅写入 Savalet 独立批注层，未改动原文件，可在 WebUI 随时退回或归档）。",
+      });
+    } catch {
+      return toolError("ANNOTATION_WRITE_FAILED");
+    }
+  }
+
+  return async function callTool(name, args, signal) {
+    if (!catalog.canCall(name)) return toolError("ACTION_FORBIDDEN");
+    if (options.preferences_only && name === MCP_DRAFT_TOOL_NAME) return collectFeedback(args);
+    switch (name) {
+      case "savalet_brief":
+        return brief(args);
+      case "savalet_get_outline":
+        return getOutline(args);
+      case "savalet_get_user_profile":
+        return getUserProfile(args);
+      case "savalet_search_evidence":
+        return searchEvidence(args);
+      case "savalet_slice_evidence":
+        return sliceEvidence(args);
+      case MCP_DRAFT_TOOL_NAME:
+        return proposeProfileDraft(args);
+      case MCP_ANNOTATION_TOOL_NAME:
+        return proposeAnnotation(args, signal);
+      default:
+        // 白名单之外的工具不存在，包括 local_notes.write 等直接写盘能力。
+        return toolError("ACTION_FORBIDDEN");
+    }
+  };
+}
+
+// 生产 stdio 进程仅在首个已获准的工具调用到达时才会走到这里。
+export function openStdioTools(config: McpEnvOptions, catalog: McpToolCatalog, preferencesOnly: boolean) {
+  const dataDir = dirname(config.sqlite_path);
+  const ipc = createResilientSavaletdClient({
+    ipc_endpoint: config.ipc_endpoint,
+    sqlite_path: config.sqlite_path,
+    embedding: preferencesOnly ? null : config.embedding,
+  });
+  let profile: UserProfileService | null | undefined;
+  let store: AnnotationStore | null | undefined;
+  const execute = createExecutor({
+    ipc, allowed_scopes: catalog.allowedScopes, user_id: config.user_id,
+    preferences_only: preferencesOnly, sqlite_path: config.sqlite_path,
+    get profile_user() {
+      if (profile === undefined && config.profile_storage_path) {
+        try {
+          profile = createUserProfileService({ storage_path: config.profile_storage_path });
+        } catch {
+          profile = null;
+        }
+      }
+      return profile ?? undefined;
+    },
+    get annotations() {
+      if (preferencesOnly) return undefined;
+      if (store === undefined) {
+        try {
+          store = createAnnotationStore({ db_path: resolve(dataDir, "annotations.sqlite") });
+        } catch {
+          store = null;
+        }
+      }
+      return store ?? undefined;
+    },
+    auto_approve_annotations: () => readAutoApproveAnnotationsSetting(dataDir),
+    audit: new AuditTrail({ max_entries: 1000 }),
+  }, catalog, "stdio");
+  return { execute, close: () => store?.close() };
+}

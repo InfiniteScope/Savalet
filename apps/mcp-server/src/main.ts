@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { pathToFileURL } from "node:url";
-import { main } from "./index.ts";
+import { main } from "./stdio.ts";
 
 const entry = process.argv[1];
 const isMain = typeof entry === "string" && import.meta.url === pathToFileURL(entry).href;

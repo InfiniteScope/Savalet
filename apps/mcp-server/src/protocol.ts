@@ -1,0 +1,234 @@
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import type { PolicyReasonCode } from "@savalet/contracts";
+import { MCP_TOOL_NAMES, type McpToolCatalog, type McpToolDefinition } from "./tool-catalog.ts";
+
+export const APP_MCP_SERVER_NAME = "@savalet/app-mcp-server";
+export const MCP_SERVER_VERSION = "0.1.0";
+export const MCP_DEFAULT_PROTOCOL_VERSION = "2024-11-05";
+export const MCP_STDIO_PROTOCOL_VERSION = "2026-07-28";
+const PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+
+/** 仍通过 initialize 协商的旧版协议，两个传输均可用。 */
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
+  "2024-11-05",
+  "2025-03-26",
+  "2025-06-18",
+] as const;
+
+export interface JsonRpcErrorObject {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result?: unknown;
+  error?: JsonRpcErrorObject;
+}
+
+export interface McpToolCallResult {
+  content: Array<{ type: "text"; text: string }>;
+  /** 可选的结构化结果（MCP 2025-06-18）；文本内容仍保留可直接注入的 Markdown。 */
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+
+export interface McpServer {
+  listTools(): McpToolDefinition[];
+  handleLine(line: string): Promise<string | null>;
+  handleMessage(message: unknown, signal?: AbortSignal): Promise<JsonRpcResponse | null>;
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isRequestId(value: unknown): value is string | number {
+  return typeof value === "string" || Number.isSafeInteger(value);
+}
+
+function errorResponse(
+  id: string | number | null,
+  code: number,
+  message: string,
+  data?: unknown,
+): JsonRpcResponse {
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: { code, message, ...(data !== undefined ? { data } : {}) },
+  };
+}
+
+function resultResponse(id: string | number | null, result: unknown): JsonRpcResponse {
+  return { jsonrpc: "2.0", id, result };
+}
+
+export function textResult(payload: unknown, isError = false): McpToolCallResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+export function toolError(reason: PolicyReasonCode | string, message?: string): McpToolCallResult {
+  return textResult(
+    { error: reason, ...(message ? { message } : {}) },
+    true,
+  );
+}
+
+export type ToolExecutor = (
+  name: string, args: Record<string, unknown>, signal?: AbortSignal,
+) => Promise<McpToolCallResult>;
+
+export function createMcpEndpoint(
+  catalog: McpToolCatalog, callTool: ToolExecutor, transport: "stdio" | "http" = "stdio",
+): McpServer {
+  const { instructions, listTools } = catalog;
+  async function dispatch(message: unknown, signal?: AbortSignal): Promise<JsonRpcResponse | null> {
+    if (!isRecord(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
+      return errorResponse(null, -32600, "Invalid Request");
+    }
+    if (!Object.hasOwn(message, "id")) return null;
+    const { id, method } = message;
+    if (!isRequestId(id)) return errorResponse(null, -32600, "Invalid Request");
+    if (message.params !== undefined && !isRecord(message.params)) {
+      return errorResponse(id, -32602, "Invalid params");
+    }
+    const params = message.params ?? {};
+    const meta = isRecord(params._meta) ? params._meta : {};
+    const modern = method === "server/discover" || Object.hasOwn(meta, PROTOCOL_VERSION) ||
+      Object.hasOwn(meta, CLIENT_CAPABILITIES) || Object.hasOwn(meta, "io.modelcontextprotocol/clientInfo");
+    const versions = [MCP_STDIO_PROTOCOL_VERSION, ...MCP_SUPPORTED_PROTOCOL_VERSIONS];
+    if (modern) {
+      // HTTP 尚未协商新版的协议头与响应状态码，不把新版调用静默当作旧版执行。
+      if (transport !== "stdio") return errorResponse(id, -32601, "Method not found");
+      const version = meta[PROTOCOL_VERSION];
+      if (typeof version !== "string" || !isRecord(meta[CLIENT_CAPABILITIES])) {
+        return errorResponse(id, -32602, "Missing or invalid request metadata");
+      }
+      if (version !== MCP_STDIO_PROTOCOL_VERSION) {
+        return errorResponse(id, -32022, "Unsupported protocol version", { requested: version, supported: versions });
+      }
+    }
+    const serverInfo = { name: "savalet", version: MCP_SERVER_VERSION };
+    const complete = (result: object) => resultResponse(id, modern
+      ? {
+        ...result, resultType: "complete", _meta: { [SERVER_INFO]: serverInfo },
+        // 只有发现和工具说明可按当前身份短时缓存。工具调用不返回缓存指令。
+        ...(method === "server/discover" || method === "tools/list"
+          ? { ttlMs: 60_000, cacheScope: "private" } : {}),
+      } : result);
+    if (method === "server/discover") {
+      return complete({ supportedVersions: versions, capabilities: { tools: {} }, instructions });
+    }
+    if (method === "initialize" && !modern) {
+      const requested = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
+      const protocolVersion = (MCP_SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+        ? requested : MCP_DEFAULT_PROTOCOL_VERSION;
+      return complete({ protocolVersion, capabilities: { tools: { listChanged: false } }, serverInfo, instructions });
+    }
+    if (method === "ping") return complete({});
+    if (method === "tools/list") return complete({ tools: listTools() });
+    if (method === "tools/call") {
+      const name = typeof params.name === "string" ? params.name : "";
+      if (!(MCP_TOOL_NAMES as readonly string[]).includes(name)) {
+        return errorResponse(id, -32602, "Unknown tool");
+      }
+      if (params.arguments !== undefined && !isRecord(params.arguments)) {
+        return errorResponse(id, -32602, "Invalid tool arguments");
+      }
+      if (!catalog.canCall(name)) return complete(toolError("ACTION_FORBIDDEN"));
+      return complete(await callTool(name, params.arguments ?? {}, signal));
+    }
+    return errorResponse(id, -32601, "Method not found");
+  }
+
+  const handleMessage = async (message: unknown, signal?: AbortSignal): Promise<JsonRpcResponse | null> => {
+    if (signal?.aborted) return null;
+    try {
+      const response = await dispatch(message, signal);
+      return signal?.aborted ? null : response;
+    } catch {
+      const id = isRecord(message) && isRequestId(message.id) ? message.id : null;
+      return signal?.aborted ? null : errorResponse(id, -32603, "Internal error");
+    }
+  };
+
+  return {
+    listTools,
+    handleMessage,
+    async handleLine(line: string): Promise<string | null> {
+      const parsed = parseStdioMessage(line);
+      if (!parsed) return null;
+      const response = "error" in parsed ? parsed.error : await handleMessage(parsed.message);
+      return response ? JSON.stringify(response) : null;
+    },
+  };
+}
+
+function parseStdioMessage(line: string): { message: unknown } | { error: JsonRpcResponse } | null {
+  if (typeof line !== "string" || !line.trim()) return null;
+  try {
+    return { message: JSON.parse(line) };
+  } catch {
+    return { error: errorResponse(null, -32700, "Parse error") };
+  }
+}
+
+export interface McpStdioIo {
+  input: Readable;
+  output: Writable;
+}
+
+/**
+ * 标准 MCP stdio 运行器：逐行读取 JSON-RPC，逐行写回响应。
+ * stdout 只用于协议消息；诊断信息必须写到 stderr。
+ */
+export async function serveStdio(
+  server: McpServer,
+  io: McpStdioIo = { input: process.stdin, output: process.stdout },
+): Promise<void> {
+  const reader = createInterface({ input: io.input, crlfDelay: Infinity });
+  let chain = Promise.resolve();
+  const closed = new Promise<void>((resolve) => {
+    reader.on("close", () => resolve());
+  });
+  const pending = new Map<string | number, AbortController>();
+  reader.on("line", (line) => {
+    // 收到时解析，取消通知不能排在它要取消的慢查询之后。工具本身仍串行执行。
+    const parsed = parseStdioMessage(line);
+    if (!parsed) return;
+    const msg = "message" in parsed && isRecord(parsed.message) ? parsed.message : undefined;
+    if (msg?.jsonrpc === "2.0" && !Object.hasOwn(msg, "id") && typeof msg.method === "string") {
+      if (msg.method === "notifications/cancelled" && isRecord(msg.params) && isRequestId(msg.params.requestId)) {
+        pending.get(msg.params.requestId)?.abort();
+      }
+      return;
+    }
+    const id = msg?.id;
+    const duplicate = isRequestId(id) && pending.has(id);
+    const controller = isRequestId(id) && !duplicate ? new AbortController() : undefined;
+    if (controller && isRequestId(id)) pending.set(id, controller);
+    chain = chain.then(async () => {
+      try {
+        const response = "error" in parsed ? parsed.error
+          : duplicate ? errorResponse(null, -32600, "Duplicate request ID")
+          : await server.handleMessage(parsed.message, controller?.signal);
+        if (response && !controller?.signal.aborted) {
+          io.output.write(JSON.stringify(response) + "\n");
+        }
+      } finally {
+        if (controller && isRequestId(id)) pending.delete(id);
+      }
+    });
+  });
+  await closed;
+  await chain;
+}
