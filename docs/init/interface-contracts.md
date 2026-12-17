@@ -501,7 +501,8 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `GET /api/admin/mission-control/counts` | 返回最近 7 天调用数 `calls_7d`，待审、生效和过时批注数，画像草稿数 `pending_profile_drafts` 与归纳状态 `profile_sync_pending`。加 `?profile_only=1` 仅返回后两项。不含正文、预览、分区清单或查询日志 |
 | `GET /api/admin/catalog` | 按分区、工作区和索引状态收窄范围。参数 `q` 为相对路径字面子串，交给 [catalog.list](#ipc-v1) 在分页前过滤。`total` 为匹配文件总数，含尚未索引的文件。WebUI 每页 50 条 |
 | `GET /api/admin/knowledge` | 用一次 [catalog.summary](#ipc-v1) 汇总每个已挂载目录和分区的 `file_count` 与 `indexed_count`。旧版服务按目录分别计数 |
-| `GET /api/admin/context-pack/preview` | 预览 `PROFILE.md` 与 `MAP.md` 的合并简报。默认仅含生效偏好，`domain` 限定偏好场景。文件示例在同一分区内按目录轮流选取。只有授权范围与全量指纹一致才使用目录画像缓存，预览和导出均不触发模型生成 |
+| `GET /api/admin/context-pack/preview` | 默认合并生效偏好与全部可见分区的地图。`profile_only=1` 排除知识库与工作区偏好，和 `partition_id` 互斥。可设 `domain` 仅带全局和指定场景，`include_drafts=1` 附带待审项。返回本次选择、`combined_markdown`、文件清单、统计及 `preview_hash`。文件示例按目录轮选，授权范围与全量指纹一致才复用摘要 |
+| `POST /api/admin/context-pack/export` | 仅本机直连主人。JSON 提交相同选项（开关用布尔值）和 `target_dir`。设置页同时提交 `preview_hash`，内容变化返回 409 `CONTEXT_PACK_CHANGED`，旧调用方可省略。分区不可用返回 404，同名冲突或改过的旧包返回 409 `CONTEXT_PACK_CONFLICT`。两端均不触发模型生成 |
 | `GET /api/admin/annotations` | 可按 `status`、`doc_id`、`kind`、`drift` 过滤。先过滤，再按 `offset`（从 0 开始）、`limit`（1–300，默认 300）分页。返回当前页 `annotations`、匹配数 `total`、`offset`、`limit`，以及不随筛选和翻页变化的可见范围统计 `stats` |
 | `POST /api/admin/annotations/:id/reverify` | WebUI 携带 `If-Match`，值为已查看切片的 `content_version`（带双引号）。原文版本已改变返回 412，无法确认当前版本返回 404。兼容旧客户端省略请求头 |
 

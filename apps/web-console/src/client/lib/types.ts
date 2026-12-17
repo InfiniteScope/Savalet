@@ -1164,8 +1164,18 @@ export interface ContextPackStats {
   source_mode: "daemon" | "sqlite_readonly" | "unknown";
 }
 
+export interface ContextPackSelection {
+  domain?: string;
+  include_drafts?: boolean;
+  profile_only?: boolean;
+  partition_id?: string;
+}
+
 export interface ContextPackPreviewPayload {
   schema_version: "savalet.context_pack.v1";
+  preview_hash: string;
+  profile_only: boolean;
+  partition_id?: string;
   generated_at: string;
   domain_filter: string | null;
   include_drafts: boolean;

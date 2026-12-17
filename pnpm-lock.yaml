@@ -25,6 +25,13 @@ importers:
       '@savalet/plugin-local-notes':
         specifier: workspace:*
         version: link:../../plugins/local-notes
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.5
+        version: 24.19.5
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
 
   apps/desktop: {}
 

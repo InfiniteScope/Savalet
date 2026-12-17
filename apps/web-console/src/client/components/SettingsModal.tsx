@@ -30,6 +30,7 @@ import type {
 import {
   InstructionsSettingsPanel,
   InteropSettingsPanel,
+  type InteropView,
   OrchestrationSettingsPanel,
   ShortcutsSettingsPanel,
   StorageSettingsPanel,
@@ -383,6 +384,7 @@ export function SettingsModal({
   onReplayGuide,
 }: SettingsModalProps) {
   const [modelSubTab, setModelSubTab] = useState<ModelConfigSubTab>(initialModelSubTab);
+  const [interopView, setInteropView] = useState<InteropView>(authMode === "local" ? "local" : "pack");
   const [searchQuery, setSearchQuery] = useState("");
   const dialogRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -551,6 +553,7 @@ export function SettingsModal({
   function navigate(tab: SettingsTab, hit?: (typeof destinations)[number]) {
     setSearchQuery("");
     if (hit?.tab === "models") setModelSubTab(hit.id);
+    if (hit?.tab === "interop") setInteropView(hit.id);
     onTabChange(tab);
     requestAnimationFrame(() => {
       const row = hit && hit.tab !== "models"
@@ -1080,6 +1083,9 @@ export function SettingsModal({
             {/* ---------- 7. 跨端接入 ---------- */}
             {resolvedTab === "interop" && canManage ? (
               <InteropSettingsPanel
+                view={authMode !== "local" && interopView === "local" ? "pack" : interopView}
+                onViewChange={setInteropView}
+                partitions={partitions}
                 mcpEndpoint={mcpEndpoint}
                 briefEndpoint={briefEndpoint}
                 authMode={authMode}

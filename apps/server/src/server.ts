@@ -3556,6 +3556,24 @@ export async function createSavaletServer(
     sendJson(res, 201, { item, message });
   }
 
+  function compileOwnerPack(input: Record<string, unknown>) {
+    const { profile_only, partition_id, domain, include_drafts } = input;
+    if ((profile_only !== undefined && typeof profile_only !== "boolean") ||
+        (include_drafts !== undefined && typeof include_drafts !== "boolean") ||
+        (partition_id !== undefined && (typeof partition_id !== "string" || !partition_id.trim())) ||
+        (domain !== undefined && typeof domain !== "string")) {
+      throw new ContextPackError("INVALID_ARGUMENTS", "请重新选择画像场景和知识范围。");
+    }
+    const org = knowledgeOrg.list();
+    return compileContextPack({
+      ipc: options.ipc, allowed_scopes: ownerVisibleScopes(config),
+      groups: org.groups, partitions: org.partitions,
+      profile_user: services.profile_user, profile_corpus: services.corpus_profile,
+      user_id: OWNER_USER_ID, source_mode: "daemon", now: clock,
+      domain, include_drafts, profile_only, partition_id,
+    });
+  }
+
   async function handleAdmin(
     req: IncomingMessage,
     res: ServerResponse,
@@ -6541,26 +6559,25 @@ export async function createSavaletServer(
     if (path === "/api/admin/context-pack/preview") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       try {
-        const domainParam = url.searchParams.get("domain") ?? undefined;
-        const includeDrafts = url.searchParams.get("include_drafts") === "1";
-        const org = knowledgeOrg.list();
-        const pack = await compileContextPack({
-          ipc: options.ipc,
-          allowed_scopes: ownerVisibleScopes(config),
-          groups: org.groups,
-          partitions: org.partitions,
-          ...(services.profile_user ? { profile_user: services.profile_user } : {}),
-          ...(services.corpus_profile ? { profile_corpus: services.corpus_profile } : {}),
-          user_id: OWNER_USER_ID,
-          ...(domainParam ? { domain: domainParam } : {}),
-          include_drafts: includeDrafts,
-          source_mode: "daemon",
-          now: clock,
+        const flag = (key: string) => {
+          const value = url.searchParams.get(key);
+          if (value !== null && value !== "0" && value !== "1") {
+            throw new ContextPackError("INVALID_ARGUMENTS", "请重新选择导出范围。");
+          }
+          return value === "1";
+        };
+        const pack = await compileOwnerPack({
+          domain: url.searchParams.get("domain") ?? undefined,
+          include_drafts: flag("include_drafts"), profile_only: flag("profile_only"),
+          partition_id: url.searchParams.get("partition_id") ?? undefined,
         });
         sendJson(res, 200, {
           schema_version: pack.schema_version,
+          preview_hash: pack.preview_hash,
           generated_at: pack.generated_at,
           domain_filter: pack.domain_filter,
+          profile_only: pack.profile_only,
+          partition_id: pack.partition_id,
           include_drafts: pack.include_drafts,
           stats: pack.stats,
           files: pack.files.map((f) => ({ rel_path: f.rel_path, bytes: f.bytes })),
@@ -6591,24 +6608,11 @@ export async function createSavaletServer(
       }
       const targetDir =
         typeof body.value.target_dir === "string" ? body.value.target_dir.trim() : "";
-      const domainParam =
-        typeof body.value.domain === "string" ? body.value.domain.trim() : undefined;
-      const includeDrafts = body.value.include_drafts === true;
       try {
-        const org = knowledgeOrg.list();
-        const pack = await compileContextPack({
-          ipc: options.ipc,
-          allowed_scopes: ownerVisibleScopes(config),
-          groups: org.groups,
-          partitions: org.partitions,
-          ...(services.profile_user ? { profile_user: services.profile_user } : {}),
-          ...(services.corpus_profile ? { profile_corpus: services.corpus_profile } : {}),
-          user_id: OWNER_USER_ID,
-          ...(domainParam ? { domain: domainParam } : {}),
-          include_drafts: includeDrafts,
-          source_mode: "daemon",
-          now: clock,
-        });
+        const pack = await compileOwnerPack(body.value);
+        if (body.value.preview_hash !== undefined && body.value.preview_hash !== pack.preview_hash) {
+          throw new ContextPackError("CONTEXT_PACK_CHANGED", "预览后内容发生了变化。请刷新预览，核对后再导出。", 409);
+        }
         const written = writeContextPackToDir(pack, targetDir, { workspaces: config.workspaces, cwd });
         emitLog("info", "context_pack_exported", `已导出静态上下文镜像（${written.written_files.length} 个文件）`, {
           files_count: written.written_files.length,

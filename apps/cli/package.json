@@ -16,7 +16,12 @@
     "@savalet/orchestrator": "workspace:*",
     "@savalet/plugin-local-notes": "workspace:*"
   },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^7.0.2"
+  },
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "test": "node --test \"src/**/*.test.ts\""
   }
 }

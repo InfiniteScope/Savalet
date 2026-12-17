@@ -6,6 +6,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiError,
   applyLocalAgentInstallApi,
   deletePersistedSession,
   detectLocalAgentsApi,
@@ -55,6 +56,7 @@ import type {
   HarnessSettingsSnapshot,
   HarnessShortcutsPatch,
   HealthPayload,
+  KnowledgePartitionInfo,
   LocalAgentId,
   OutputLanguagePref,
   ReasoningEffort,
@@ -893,39 +895,20 @@ type ClientKey =
   | "kimi-code"
   | "deepseek-harness";
 
-type InteropModeKey = "cli-skill" | "stdio" | "http" | "context-pack";
+type InteropModeKey = "cli-skill" | "stdio" | "http";
+export type InteropView = "local" | "manual" | "pack";
 
-const INTEROP_MODES: ReadonlyArray<{
-  id: InteropModeKey;
-  title: string;
-  badge: string;
-  desc: string;
-}> = [
-  {
-    id: "cli-skill",
-    title: "CLI + Skill 无服务模式",
-    badge: "免后台 · 推荐",
-    desc: "无需启动 pnpm start 或买服务器；Agent 按需执行 savalet brief 直读本地 SQLite，零 MCP 工具定义开销。",
-  },
-  {
-    id: "stdio",
-    title: "MCP stdio（离线直读兜底）",
-    badge: "自动拉起",
-    desc: "由外部 Agent 按需拉起 savalet-mcp 子进程；常驻服务开着走实时 IPC，未启动自动只读直连 SQLite。",
-  },
-  {
-    id: "http",
-    title: "MCP Streamable HTTP",
-    badge: "常驻复用",
-    desc: "直连本机或自建服务器 /mcp 端点，复用常驻 savaletd 与模型连接，零冷启动、支持远程跨机访问。",
-  },
-  {
-    id: "context-pack",
-    title: "静态上下文镜像",
-    badge: "0 LLM · 网页可用",
-    desc: "纯程序化编译 Context Pack（PROFILE.md + MAP.md + 分区摘要），支持云盘/Git 同步或粘贴到 Claude / ChatGPT / Gemini Projects。",
-  },
-];
+const INTEROP_VIEWS = [
+  { id: "local", title: "本机接入", desc: "选择客户端，预览配置变更" },
+  { id: "pack", title: "导出简报", desc: "自选偏好与资料，复制或下载" },
+  { id: "manual", title: "手动配置", desc: "查看命令与 MCP 配置示例" },
+] as const;
+
+const INTEROP_MODES = [
+  { id: "cli-skill", title: "CLI + Skill", desc: "CLI + Skill 无服务模式，适合可以执行命令的本机 Agent。" },
+  { id: "stdio", title: "MCP stdio", desc: "MCP stdio（离线直读兜底）由客户端启动，未运行后台服务时只读访问本机索引。" },
+  { id: "http", title: "MCP HTTP", desc: "通过 Streamable HTTP 连接已运行的 Savalet 服务。" },
+] as const;
 
 const INTEROP_CLIENTS: ReadonlyArray<{
   id: ClientKey;
@@ -984,7 +967,7 @@ const CONTEXT_PACK_DOMAIN_OPTIONS: ReadonlyArray<{ value: string; label: string 
 
 function buildClientSnippet(
   client: ClientKey,
-  mode: Exclude<InteropModeKey, "context-pack">,
+  mode: InteropModeKey,
   mcpEndpoint: string,
   briefEndpoint: string,
 ): string {
@@ -1071,6 +1054,9 @@ function buildClientSnippet(
 }
 
 export interface InteropSettingsPanelProps {
+  view: InteropView;
+  onViewChange: (view: InteropView) => void;
+  partitions: KnowledgePartitionInfo[];
   mcpEndpoint: string;
   briefEndpoint: string;
   authMode?: AuthMode;
@@ -1093,17 +1079,21 @@ const ACTION_LABEL: Record<string, string> = {
 };
 
 export function InteropSettingsPanel({
+  view,
+  onViewChange,
+  partitions,
   mcpEndpoint,
   briefEndpoint,
   authMode = "local",
   onNotify,
 }: InteropSettingsPanelProps) {
   const [mode, setMode] = useState<InteropModeKey>("cli-skill");
-  const [client, setClient] = useState<ClientKey>("antigravity");
+  const [client, setClient] = useState<ClientKey>("opencode");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // 一键扫描并无损接入本机 Agent 向导状态（仅本地版）
   const [detectedAgents, setDetectedAgents] = useState<DetectedLocalAgent[]>([]);
+  const [detectionError, setDetectionError] = useState(false);
   const [detectingAgents, setDetectingAgents] = useState<boolean>(false);
   const [selectedAgents, setSelectedAgents] = useState<LocalAgentId[]>([]);
   const [installSkill, setInstallSkill] = useState<boolean>(true);
@@ -1116,24 +1106,23 @@ export function InteropSettingsPanel({
   const scanLocalAgents = useCallback(async () => {
     if (authMode !== "local") return;
     setDetectingAgents(true);
+    setDetectionError(false);
+    setWizardPreview(null);
+    setWizardApplied(null);
     try {
       const res = await detectLocalAgentsApi();
       setDetectedAgents(res.agents);
-      setSelectedAgents((prev) => {
-        if (prev.length > 0) return prev;
-        const recommended = res.agents.filter((a) => a.recommended_selected).map((a) => a.id);
-        return recommended.length > 0 ? recommended : ["antigravity"];
-      });
+      setSelectedAgents(prev => prev.filter(id => res.agents.some(a => a.id === id)));
     } catch {
-      // 非本地模式或暂不可用时静默跳过
+      setDetectionError(true);
     } finally {
       setDetectingAgents(false);
     }
   }, [authMode]);
 
   useEffect(() => {
-    void scanLocalAgents();
-  }, [scanLocalAgents]);
+    if (view === "local") void scanLocalAgents();
+  }, [scanLocalAgents, view]);
 
   function toggleAgentSelection(id: LocalAgentId) {
     setWizardPreview(null);
@@ -1149,6 +1138,7 @@ export function InteropSettingsPanel({
       return;
     }
     setWizardPreviewing(true);
+    setWizardPreview(null);
     setWizardApplied(null);
     try {
       const res = await previewLocalAgentInstallApi({
@@ -1165,6 +1155,7 @@ export function InteropSettingsPanel({
   }
 
   async function handleApplyWizard() {
+    if (!wizardPreview || wizardApplying || wizardPreviewing) return;
     if (selectedAgents.length === 0 || (!installSkill && !installMcp)) {
       onNotify?.("请至少勾选一个本机 Agent 与一项接入方式");
       return;
@@ -1183,51 +1174,19 @@ export function InteropSettingsPanel({
         `本机 Agent 接入完成：写入/合并 ${res.summary.succeeded} 项，自动备份 ${res.summary.backups_created} 份原配置`,
       );
     } catch (err) {
+      setWizardPreview(null);
       onNotify?.(err instanceof Error ? `接入失败：${err.message}` : "接入失败");
     } finally {
       setWizardApplying(false);
     }
   }
 
-  // 方案三：静态上下文镜像（Context Pack）状态
-  const [packDomain, setPackDomain] = useState<string>("all");
-  const [packIncludeDrafts, setPackIncludeDrafts] = useState<boolean>(false);
-  const [packPreview, setPackPreview] = useState<ContextPackPreviewPayload | null>(null);
-  const [packLoading, setPackLoading] = useState<boolean>(false);
-  const [packShowMarkdown, setPackShowMarkdown] = useState<boolean>(false);
-  const [packTargetDir, setPackTargetDir] = useState<string>("");
-  const [packExporting, setPackExporting] = useState<boolean>(false);
-  const [packLastExport, setPackLastExport] = useState<ContextPackExportResult | null>(null);
-
-  const loadContextPackPreview = useCallback(async () => {
-    setPackLoading(true);
-    try {
-      const res = await fetchContextPackPreview({
-        domain: packDomain,
-        include_drafts: packIncludeDrafts,
-      });
-      setPackPreview(res);
-    } catch (err) {
-      onNotify?.(
-        err instanceof Error ? `加载静态镜像预览失败：${err.message}` : "加载静态镜像预览失败",
-      );
-    } finally {
-      setPackLoading(false);
-    }
-  }, [packDomain, packIncludeDrafts, onNotify]);
-
-  useEffect(() => {
-    if (mode === "context-pack") {
-      void loadContextPackPreview();
-    }
-  }, [mode, loadContextPackPreview]);
+  const wizardBusy = wizardApplying || wizardPreviewing;
 
   const activeClient = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
   const snippet = useMemo(
     () =>
-      mode === "context-pack"
-        ? ""
-        : buildClientSnippet(client, mode, mcpEndpoint, briefEndpoint),
+      buildClientSnippet(client, mode, mcpEndpoint, briefEndpoint),
     [client, mode, mcpEndpoint, briefEndpoint],
   );
 
@@ -1244,64 +1203,39 @@ export function InteropSettingsPanel({
     }
   }
 
-  async function handlePickExportDir() {
-    try {
-      const picked = await pickWorkspaceFolder();
-      if (picked.cancelled) return;
-      if (picked.unavailable || !picked.path) {
-        onNotify?.(picked.message || "当前环境不支持系统目录选择器，请手动输入目标路径");
-        return;
-      }
-      setPackTargetDir(picked.path);
-    } catch (err) {
-      onNotify?.(err instanceof Error ? `选择目录失败：${err.message}` : "选择目录失败");
-    }
-  }
-
-  async function handleExportToDir() {
-    const dir = packTargetDir.trim();
-    if (!dir) {
-      onNotify?.("请先输入或选择导出目标目录");
-      return;
-    }
-    setPackExporting(true);
-    try {
-      const res = await exportContextPackToDirectory({
-        target_dir: dir,
-        domain: packDomain,
-        include_drafts: packIncludeDrafts,
-      });
-      setPackLastExport(res);
-      onNotify?.(`已导出 ${res.written_files.length} 个静态上下文镜像文件至目标目录`);
-    } catch (err) {
-      onNotify?.(err instanceof Error ? `导出失败：${err.message}` : "导出静态镜像失败");
-    } finally {
-      setPackExporting(false);
-    }
-  }
-
-  function handleDownloadCombined() {
-    if (!packPreview) return;
-    const suffix = packDomain === "all" ? "all" : packDomain;
-    triggerMarkdownDownload(`savalet-context-pack-${suffix}.md`, packPreview.combined_markdown);
-    onNotify?.("已开始下载静态上下文简报（Markdown）");
-  }
-
   return (
-    <div className="v2-settings-pane">
-      {authMode === "local" ? (
+    <div className="v2-settings-pane v2-interop">
+      <div className="v2-interop-mode-grid" role="group" aria-label="外部接入模式" data-setting={view}>
+        {INTEROP_VIEWS.map(item => item.id === "local" && authMode !== "local" ? null : (
+          <button
+            key={item.id}
+            type="button"
+            className={view === item.id ? "v2-interop-mode-card active" : "v2-interop-mode-card"}
+            aria-pressed={view === item.id}
+            disabled={wizardBusy}
+            onClick={() => onViewChange(item.id)}
+          >
+            <span className="v2-interop-mode-title">{item.title}</span>
+            <span className="v2-interop-mode-desc">{item.desc}</span>
+          </button>
+        ))}
+      </div>
+      {view === "pack" ? (
+        <ContextPackPanel partitions={partitions} {...(onNotify ? { onNotify } : {})} />
+      ) : null}
+      {view === "local" && authMode === "local" ? (
         <section className="v2-st-section v2-wizard-card">
           <div className="v2-st-section-head">
             <div>
               <h4>接入本机 Agent</h4>
               <span className="v2-muted-hint">
-                写入前可预览变更。自动备份原配置至 <code>.savalet-bak</code>，保留其他 MCP 服务。
+                选择要接入的客户端，预览文件变更。确认后写入并备份原配置。
               </span>
             </div>
             <button
               type="button"
               className="v2-btn-pill"
-              disabled={detectingAgents}
+              disabled={wizardBusy || detectingAgents}
               onClick={() => void scanLocalAgents()}
             >
               <RefreshIcon width={13} height={13} />
@@ -1309,6 +1243,7 @@ export function InteropSettingsPanel({
             </button>
           </div>
 
+          {detectionError && <div role="alert" className="answer-error">无法读取本机客户端，请重新扫描或使用手动配置。</div>}
           <div className="v2-wizard-agent-grid">
             {detectedAgents.map((agent) => {
               const checked = selectedAgents.includes(agent.id);
@@ -1323,9 +1258,11 @@ export function InteropSettingsPanel({
                         ? "v2-wizard-agent-card detected"
                         : "v2-wizard-agent-card"
                   }
+                  disabled={wizardBusy || detectingAgents}
+                  aria-pressed={checked}
                   onClick={() => toggleAgentSelection(agent.id)}
                 >
-                  <div className="v2-wizard-agent-top">
+                  <span className="v2-wizard-agent-top">
                     <span className="v2-wizard-agent-name">
                       <span className={checked ? "v2-wizard-check on" : "v2-wizard-check"}>
                         {checked && <CheckIcon width={14} height={14}/>}
@@ -1335,8 +1272,8 @@ export function InteropSettingsPanel({
                     <span className={agent.detected ? "v2-pill-tag confirmed" : "v2-pill-tag"}>
                       {agent.detected ? "已检测到" : "未检测到"}
                     </span>
-                  </div>
-                  <div className="v2-wizard-agent-pills">
+                  </span>
+                  <span className="v2-wizard-agent-pills">
                     <span
                       className={
                         agent.skill_status === "installed" ? "v2-wizard-mini ok" : "v2-wizard-mini"
@@ -1355,7 +1292,7 @@ export function InteropSettingsPanel({
                     >
                       MCP: {AGENT_STATUS_LABEL[agent.mcp_status]}
                     </span>
-                  </div>
+                  </span>
                 </button>
               );
             })}
@@ -1366,24 +1303,28 @@ export function InteropSettingsPanel({
               <label className="v2-wizard-opt">
                 <input
                   type="checkbox"
+                  disabled={wizardBusy}
                   checked={installSkill}
                   onChange={(e) => {
                     setInstallSkill(e.target.checked);
                     setWizardPreview(null);
+                    setWizardApplied(null);
                   }}
                 />
-                <span>写入 CLI + Skill（零后台 · 含 outline / annotate 规范）</span>
+                <span>安装 Savalet 技能（CLI）</span>
               </label>
               <label className="v2-wizard-opt">
                 <input
                   type="checkbox"
+                  disabled={wizardBusy}
                   checked={installMcp}
                   onChange={(e) => {
                     setInstallMcp(e.target.checked);
                     setWizardPreview(null);
+                    setWizardApplied(null);
                   }}
                 />
-                <span>合并 MCP stdio 配置，保留离线 SQLite 支持</span>
+                <span>合并 MCP stdio 配置</span>
               </label>
             </div>
 
@@ -1391,15 +1332,15 @@ export function InteropSettingsPanel({
               <button
                 type="button"
                 className="v2-btn-pill"
-                disabled={wizardPreviewing || selectedAgents.length === 0 || (!installSkill && !installMcp)}
+                disabled={wizardBusy || detectingAgents || detectionError || selectedAgents.length === 0 || (!installSkill && !installMcp)}
                 onClick={() => void handlePreviewWizard()}
               >
-                {wizardPreviewing ? "生成预览…" : "预览变更（Diff）"}
+                {wizardPreviewing ? "生成预览…" : "预览变更"}
               </button>
               <button
                 type="button"
                 className="v2-btn-pill primary"
-                disabled={wizardApplying || selectedAgents.length === 0 || (!installSkill && !installMcp)}
+                disabled={wizardBusy || !wizardPreview || detectingAgents || detectionError}
                 onClick={() => void handleApplyWizard()}
               >
                 {wizardApplying ? "接入中…" : `确认接入 (${selectedAgents.length})`}
@@ -1469,42 +1410,28 @@ export function InteropSettingsPanel({
         </section>
       ) : null}
 
-      <section className="v2-st-section">
-        <div className="v2-st-section-head">
-          <h4>选择外部 Agent 接入方式</h4>
-          <span className="v2-muted-hint">按你的使用习惯任选其一或组合使用，无需租用在线服务器</span>
-        </div>
-
-        <div className="v2-interop-mode-grid" role="tablist" aria-label="外部接入模式">
-          {INTEROP_MODES.map((item) => {
-            const active = mode === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={active ? "v2-interop-mode-card active" : "v2-interop-mode-card"}
-                onClick={() => setMode(item.id)}
-              >
-                <div className="v2-interop-mode-head">
-                  <span className="v2-interop-mode-title">{item.title}</span>
-                  <span className="v2-interop-mode-badge">{item.badge}</span>
-                </div>
-                <span className="v2-interop-mode-desc">{item.desc}</span>
+      {view === "manual" ? (
+        <>
+          <div className="v2-interop-tabs" role="group" aria-label="配置方式">
+            {INTEROP_MODES.map(item => (
+              <button type="button" key={item.id} aria-pressed={mode === item.id}
+                className={mode === item.id ? "v2-interop-tab active" : "v2-interop-tab"}
+                onClick={() => { setMode(item.id); setCopiedId(null); }}>
+                {item.title}
               </button>
-            );
-          })}
-        </div>
-      </section>
+            ))}
+          </div>
+          <div className="v2-setting-desc">{INTEROP_MODES.find(item => item.id === mode)?.desc}</div>
+        </>
+      ) : null}
 
-      {mode === "http" ? (
+      {view === "manual" && mode === "http" ? (
         <>
           <div className="v2-setting-row">
             <div className="v2-setting-info">
               <span className="v2-setting-label">MCP Streamable HTTP 端点</span>
               <span className="v2-setting-desc">
-                供外部编码 Agent 复用常驻 savaletd（零冷启动），支持 savalet_brief 与只读检索工具
+                用于支持 MCP 的客户端，可按需检索资料。
               </span>
             </div>
             <div className="v2-copy-inline">
@@ -1550,30 +1477,29 @@ export function InteropSettingsPanel({
         </>
       ) : null}
 
-      {mode !== "context-pack" ? (
+      {view === "manual" ? (
         <section className="v2-st-section">
           <div className="v2-st-section-head">
             <h4>
               {mode === "cli-skill"
-                ? "各 Agent 零服务 CLI + Skill 安装指引"
+                ? "安装技能"
                 : mode === "stdio"
-                  ? "MCP stdio 配置模板（内置离线直读 SQLite 兜底）"
-                  : "MCP Streamable HTTP 配置模板"}
+                  ? "MCP stdio 配置"
+                  : "MCP HTTP 配置"}
             </h4>
             <span className="v2-muted-mono">
               {mode === "cli-skill" ? "skills/savalet-context/SKILL.md" : activeClient.configPath}
             </span>
           </div>
 
-          <div className="v2-interop-tabs" role="tablist" aria-label="目标 Agent 客户端">
+          <div className="v2-interop-tabs" role="group" aria-label="目标 Agent 客户端">
             {INTEROP_CLIENTS.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                role="tab"
-                aria-selected={client === item.id}
+                aria-pressed={client === item.id}
                 className={client === item.id ? "v2-interop-tab active" : "v2-interop-tab"}
-                onClick={() => setClient(item.id)}
+                onClick={() => { setClient(item.id); setCopiedId(null); }}
               >
                 {item.label}
               </button>
@@ -1609,199 +1535,237 @@ export function InteropSettingsPanel({
             <pre className="v2-code-block">{snippet}</pre>
           </div>
         </section>
-      ) : (
-        <section className="v2-st-section">
-          <div className="v2-st-section-head">
-            <h4>静态上下文镜像编译与导出（Context Pack）</h4>
-            <button
-              type="button"
-              className="v2-btn-pill compact"
-              disabled={packLoading}
-              onClick={() => void loadContextPackPreview()}
-            >
-              <RefreshIcon width={13} height={13} />
-              <span>{packLoading ? "编译中…" : "重新编译预览"}</span>
-            </button>
-          </div>
+      ) : null}
 
-          <div className="v2-setting-row">
-            <div className="v2-setting-info">
-              <span className="v2-setting-label">画像场景范围</span>
-              <span className="v2-setting-desc">
-                选择导出全部场景的偏好汇总，或仅导出特定场景避免跨任务串味
-              </span>
-            </div>
-            <div className="v2-seg-pills">
-              {CONTEXT_PACK_DOMAIN_OPTIONS.slice(0, 5).map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  className={packDomain === opt.value ? "v2-seg-pill active" : "v2-seg-pill"}
-                  onClick={() => setPackDomain(opt.value)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="v2-setting-row">
-            <div className="v2-setting-info">
-              <span className="v2-setting-label">包含待审核草稿画像</span>
-              <span className="v2-setting-desc">
-                默认仅导出已确认生效（active）的偏好条目，防止未审核推断污染外部 AI
-              </span>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={packIncludeDrafts}
-              className={packIncludeDrafts ? "v2-switch on" : "v2-switch"}
-              onClick={() => setPackIncludeDrafts((v) => !v)}
-            >
-              <span className="v2-switch-thumb" />
-            </button>
-          </div>
-
-          {packPreview ? (
-            <>
-              <div className="v2-ctxpack-kpis">
-                <div className="v2-ctxpack-kpi">
-                  <span className="v2-ctxpack-kpi-label">知识分区</span>
-                  <span className="v2-ctxpack-kpi-val">{packPreview.stats.partitions_count}</span>
-                </div>
-                <div className="v2-ctxpack-kpi">
-                  <span className="v2-ctxpack-kpi-label">编目文档</span>
-                  <span className="v2-ctxpack-kpi-val">{packPreview.stats.documents_count}</span>
-                </div>
-                <div className="v2-ctxpack-kpi">
-                  <span className="v2-ctxpack-kpi-label">画像条目</span>
-                  <span className="v2-ctxpack-kpi-val">
-                    {packPreview.stats.profile_entries_count}
-                  </span>
-                </div>
-                <div className="v2-ctxpack-kpi">
-                  <span className="v2-ctxpack-kpi-label">合并简报约算</span>
-                  <span className="v2-ctxpack-kpi-val">
-                    {`${packPreview.stats.estimated_combined_tokens} tok`}
-                  </span>
-                </div>
-              </div>
-
-              <div className="v2-ctxpack-files" aria-label="镜像包含文件">
-                {packPreview.files.map((file) => (
-                  <span key={file.rel_path} className="v2-ctxpack-file-chip">
-                    <span>{file.rel_path}</span>
-                    <span>{formatBytes(file.bytes)}</span>
-                  </span>
-                ))}
-              </div>
-
-              <div className="v2-ctxpack-actions">
-                <button
-                  type="button"
-                  className="v2-btn-pill primary"
-                  onClick={() =>
-                    void handleCopy(
-                      "ctxpack-md",
-                      packPreview.combined_markdown,
-                      "静态上下文合并简报",
-                    )
-                  }
-                >
-                  {copiedId === "ctxpack-md" ? (
-                    <CheckIcon width={13} height={13} />
-                  ) : (
-                    <CopyIcon width={13} height={13} />
-                  )}
-                  <span>
-                    {copiedId === "ctxpack-md" ? "已复制简报" : "复制合并简报（网页端 AI）"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="v2-btn-pill"
-                  onClick={handleDownloadCombined}
-                >
-                  <DownloadIcon width={13} height={13} />
-                  <span>下载 .md 单文件</span>
-                </button>
-                <button
-                  type="button"
-                  className="v2-link-btn"
-                  onClick={() => setPackShowMarkdown((v) => !v)}
-                >
-                  {packShowMarkdown ? "收起内容预览" : "展开合并简报预览"}
-                </button>
-              </div>
-
-              {packShowMarkdown ? (
-                <pre className="v2-code-block">{packPreview.combined_markdown}</pre>
-              ) : null}
-            </>
-          ) : (
-            <div className="v2-muted-hint">
-              {packLoading ? "正在纯程序化编译知识库与偏好镜像…" : "点击「重新编译预览」生成最新镜像。"}
-            </div>
-          )}
-
-          <div className="v2-setting-row">
-            <div className="v2-setting-info">
-              <span className="v2-setting-label">同步导出到本机文件夹（Git / 云盘跨设备同步）</span>
-              <span className="v2-setting-desc">
-                仅写入 PROFILE.md、MAP.md、MANIFEST.json 与 digests/*.md，保留其他文件
-              </span>
-            </div>
-          </div>
-
-          <div className="v2-ctxpack-dir-row">
-            <input
-              type="text"
-              className="v2-ctxpack-dir-input"
-              value={packTargetDir}
-              onChange={(e) => setPackTargetDir(e.target.value)}
-              placeholder="输入或选择导出目录（例如 D:\Sync\savalet-context-pack）"
-              aria-label="静态上下文镜像导出目录"
-            />
-            <button
-              type="button"
-              className="v2-btn-pill compact"
-              onClick={() => void handlePickExportDir()}
-            >
-              选择目录
-            </button>
-            <button
-              type="button"
-              className="v2-btn-pill primary compact"
-              disabled={packExporting || !packTargetDir.trim()}
-              onClick={() => void handleExportToDir()}
-            >
-              {packExporting ? "导出中…" : "写入目录"}
-            </button>
-          </div>
-
-          {packLastExport ? (
-            <div className="v2-muted-hint">
-              最近导出：{packLastExport.target_dir}（{packLastExport.written_files.length} 个文件，
-              {formatBytes(packLastExport.total_bytes)} · {formatDateTime(packLastExport.generated_at)}）
-            </div>
-          ) : null}
-        </section>
+      {view === "manual" && mode === "http" && (
+        <div className="v2-harness-banner">
+          <strong>访问凭据</strong>
+          <span>示例只包含占位符。请通过客户端的凭据设置提供令牌，不要把真实令牌提交到仓库。</span>
+        </div>
       )}
-
-      <div className="v2-harness-banner">
-        <strong>外部 Agent 安全护栏（全模式统一生效）</strong>
-        <span>
-          无论 CLI 无服务直读、MCP 离线兜底还是静态镜像，均严格只读且自动脱敏密钥与宿主机绝对路径；外部写回仅限{" "}
-          <code>draft</code> 级用户画像草稿，需人工审核后才会生效；配置模板一律使用{" "}
-          <code>{"${SAVALET_OWNER_TOKEN}"}</code> 占位符。
-        </span>
-      </div>
-
-      <div className="v2-ctxpack-roadmap-note">
-        后续规划：阶段二封装轻量桌面端（Tauri 2 MVP）时，将额外提供「系统托盘静默常驻 / 开机自启」模式，实现零感知后台守护与文件变化自动实时同步。
-      </div>
     </div>
+  );
+}
+
+type PackSelectionProps = Pick<InteropSettingsPanelProps, "partitions" | "onNotify">;
+
+function ContextPackPanel({ partitions, onNotify }: PackSelectionProps) {
+  const [knowledge, setKnowledge] = useState("profile");
+  const [domain, setDomain] = useState("all");
+  const [drafts, setDrafts] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [snapshot, setSnapshot] = useState<{
+    request: object;
+    preview?: ContextPackPreviewPayload;
+    error?: string;
+  }>();
+  const [dir, setDir] = useState("");
+  const [busy, setBusy] = useState<"pick" | "export" | null>(null);
+  const [exported, setExported] = useState<ContextPackExportResult>();
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState("");
+  const profileOnly = knowledge === "profile";
+  const partitionId = knowledge.startsWith("partition:") ? knowledge.slice("partition:".length) : undefined;
+  const missing = partitionId !== undefined && !partitions.some(p => p.id === partitionId);
+  // Retain the identity of the request, including explicit refreshes. A previous
+  // result must never become actionable while a narrower preview is loading.
+  const request = useMemo(() => ({
+    revision, missing,
+    selection: {
+      domain, include_drafts: drafts, profile_only: profileOnly,
+      ...(partitionId !== undefined ? { partition_id: partitionId } : {}),
+    },
+  }), [domain, drafts, profileOnly, partitionId, revision, missing]);
+  const current = snapshot?.request === request ? snapshot : undefined;
+  const preview = current?.preview;
+  const loading = !current && !missing;
+
+  useEffect(() => {
+    setError("");
+    setCopied("");
+    setExported(undefined);
+    setSnapshot(undefined);
+    if (request.missing) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void fetchContextPackPreview(request.selection, signal).then(result => {
+      if (!signal.aborted) setSnapshot({ request, preview: result });
+    }, err => {
+      if (!signal.aborted) {
+        setSnapshot({ request, error: err instanceof ApiError && err.detail || "暂时无法预览，请重试。" });
+      }
+    });
+    return () => controller.abort();
+  }, [request]);
+
+  function changeDir(value: string) {
+    setDir(value);
+    setExported(undefined);
+    setError("");
+  }
+
+  async function pickDir() {
+    setBusy("pick");
+    try {
+      const picked = await pickWorkspaceFolder();
+      if (!picked.cancelled) {
+        if (picked.path && !picked.unavailable) changeDir(picked.path);
+        else setError(picked.message || "请手动输入目标目录。");
+      }
+    } catch {
+      setError("无法打开文件夹选择器，请手动输入目标目录。");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function exportDir() {
+    if (!preview || !dir.trim() || busy) return;
+    setBusy("export");
+    setError("");
+    setExported(undefined);
+    try {
+      const result = await exportContextPackToDirectory({
+        ...request.selection, target_dir: dir.trim(), preview_hash: preview.preview_hash,
+      });
+      setExported(result);
+      onNotify?.(`已写入 ${result.written_files.length} 个文件`);
+    } catch (err) {
+      const reason = err instanceof ApiError && err.detail || "导出失败。请检查目标目录，再试一次。";
+      if (err instanceof ApiError && err.code === "CONTEXT_PACK_CHANGED") {
+        setSnapshot({ request, error: reason });
+      } else setError(reason);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function copyPreview() {
+    if (!preview) return;
+    if (await copyPlainText(preview.combined_markdown)) {
+      setCopied(preview.preview_hash);
+      onNotify?.("已复制简报");
+    } else onNotify?.("复制失败，请展开简报并手动复制。");
+  }
+
+  return (
+    <section className="v2-ctxpack" aria-label="静态上下文镜像">
+      <div className="v2-ctxpack-filters">
+        <label>
+          <span className="v2-setting-label">画像场景</span>
+          <select aria-label="画像场景" className="select-input" value={domain} disabled={!!busy} onChange={e => setDomain(e.target.value)}>
+            {CONTEXT_PACK_DOMAIN_OPTIONS.map(opt => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span className="v2-setting-label">知识范围</span>
+          <select aria-label="知识范围" className="select-input" value={knowledge} disabled={!!busy} onChange={e => setKnowledge(e.target.value)}>
+            <option value="profile">仅协作偏好</option>
+            {missing && <option disabled value={knowledge}>所选分区不可用</option>}
+            {partitions.length > 0 && (
+              <optgroup label="附带一个分区">
+                {partitions.map(p => (
+                  <option key={p.id} value={`partition:${p.id}`}>{p.name} · {p.file_count} 个文件</option>
+                ))}
+              </optgroup>
+            )}
+            <option value="all">附带全部可见分区</option>
+          </select>
+        </label>
+      </div>
+      <div className="v2-setting-desc">
+        {domain !== "all" && domain !== "global" && "此场景同时保留全局偏好。"}
+        {profileOnly
+          ? "不含工作区偏好、目录和文件名。"
+          : `将包含所选范围的分区说明、文件名和已有摘要${domain === "all" ? "及工作区偏好" : ""}。分享前请核对内容。`}
+      </div>
+      <div className="v2-setting-row">
+        <div className="v2-setting-info">
+          <span className="v2-setting-label">包含待审偏好</span>
+          <span className="v2-setting-desc">{drafts ? "草稿会出现在简报里，标为待确认。" : "只带入已生效的偏好。"}</span>
+        </div>
+        <button type="button" role="switch" aria-label="包含待审偏好" aria-checked={drafts} disabled={!!busy}
+          className={drafts ? "v2-switch on" : "v2-switch"} onClick={() => setDrafts(v => !v)}>
+          <span className="v2-switch-thumb" />
+        </button>
+      </div>
+      <div className="v2-ctxpack-head">
+        <h4>简报预览</h4>
+        <button type="button" className="v2-btn-pill compact" disabled={loading || missing || !!busy}
+          onClick={() => setRevision(v => v + 1)}>
+          <RefreshIcon width={13} height={13} />
+          {loading ? "正在生成…" : "刷新预览"}
+        </button>
+      </div>
+      {missing || current?.error ? (
+        <div role="alert" className="answer-error">{missing ? "分区已移除，请重新选择知识范围。" : current?.error}</div>
+      ) : null}
+      {preview && (
+        <>
+          <div className="v2-ctxpack-kpis" aria-live="polite">
+            {[
+              ["协作偏好", preview.stats.profile_entries_count],
+              ["知识分区", preview.stats.partitions_count],
+              ["编目文件", preview.stats.documents_count],
+              ["预计 Token", preview.stats.estimated_combined_tokens],
+            ].map(([label, value]) => (
+              <div key={label} className="v2-ctxpack-kpi">
+                <span className="v2-ctxpack-kpi-label">{label}</span>
+                <span className="v2-ctxpack-kpi-val">{value}</span>
+              </div>
+            ))}
+          </div>
+          <details className="v2-ctxpack-detail">
+            <summary>查看简报正文</summary>
+            <pre className="v2-code-block">{preview.combined_markdown}</pre>
+          </details>
+          <div className="v2-ctxpack-actions">
+            <button type="button" className="v2-btn-pill primary" onClick={() => void copyPreview()}>
+              {copied === preview.preview_hash ? <CheckIcon width={13} height={13} /> : <CopyIcon width={13} height={13} />}
+              {copied === preview.preview_hash ? "已复制" : "复制简报"}
+            </button>
+            <button type="button" className="v2-btn-pill" onClick={() =>
+              triggerMarkdownDownload(`savalet-brief-${domain}.md`, preview.combined_markdown)
+            }>
+              <DownloadIcon width={13} height={13} />
+              下载 Markdown
+            </button>
+          </div>
+        </>
+      )}
+      <div className="v2-ctxpack-head"><h4>导出到文件夹</h4></div>
+      <div className="v2-setting-desc">仅本机直连可用。建议选择空目录，只更新上次导出后未被改动的文件。</div>
+      {preview && (
+        <details className="v2-ctxpack-detail">
+          <summary>文件清单 · {preview.files.length} 个文件 · {formatBytes(preview.stats.total_bytes)}</summary>
+          <div className="v2-ctxpack-files">
+            {preview.files.map(file => (
+              <span key={file.rel_path} className="v2-ctxpack-file-chip">
+                <span>{file.rel_path}</span>
+                <span>{formatBytes(file.bytes)}</span>
+              </span>
+            ))}
+          </div>
+        </details>
+      )}
+      <div className="v2-ctxpack-dir-row">
+        <input type="text" className="v2-ctxpack-dir-input" aria-label="简报导出目录" value={dir} disabled={!!busy}
+          onChange={e => changeDir(e.target.value)} placeholder="输入或选择目标目录" />
+        <button type="button" className="v2-btn-pill compact" disabled={!!busy} onClick={() => void pickDir()}>
+          选择目录
+        </button>
+        <button type="button" className="v2-btn-pill compact" disabled={!!busy || !preview || !dir.trim()}
+          onClick={() => void exportDir()}>
+          {busy === "export" ? "正在导出…" : "写入目录"}
+        </button>
+      </div>
+      {error && <div role="alert" className="answer-error">{error}</div>}
+      {exported && <div role="status" className="v2-muted-hint">
+        已写入 {exported.written_files.length} 个文件 · {exported.target_dir} · {formatDateTime(exported.generated_at)}
+      </div>}
+    </section>
   );
 }
 

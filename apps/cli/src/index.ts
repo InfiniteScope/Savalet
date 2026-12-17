@@ -14,6 +14,7 @@ import {
 import type {
   AnnotationKind,
   Answer,
+  EnrichedDocumentAnnotation,
   RequestContext,
   SavaletdClient,
   SearchMode,
@@ -407,6 +408,7 @@ const CLI_OPTIONS = {
   transport: { type: "string" as const },
   url: { type: "string" as const },
   "include-drafts": { type: "boolean" as const },
+  "profile-only": { type: "boolean" as const },
   "exclude-drafts": { type: "boolean" as const },
 };
 
@@ -442,7 +444,7 @@ const USAGE = `Savalet（知侍）本地 CLI
   savalet slice <doc_id> [--start <行号>] [--end <行号>] [--format md|json]
   savalet annotate <doc_id> --title "<标题>" --body "<批注内容>" [--kind insight|pitfall|summary|correction|todo] [--lines <起始-结束>] [--heading "<章节>"] [--tags "t1,t2"] [--agent <名称>] [--format md|json]
   savalet annotations [--status draft|active|all] [--doc <doc_id>] [--kind <类型>] [--format md|json]
-  savalet export-pack [--out <目录>] [--domain <场景>] [--include-drafts] [--format md|json]
+  savalet export-pack [--out <目录>] [--profile-only | --partition <分区>] [--domain <场景>] [--include-drafts] [--format md|json]
   savalet scan [--workspace <id>] [--full] [--config <path>]
   savalet ask "<问题>" [--workspace <id>] [--config <path>]
   savalet profile list [--status draft|active|rejected] [--scope <scope>]
@@ -767,7 +769,7 @@ function createLightweightContext(
         storage_path: join(dataDir, "user-profile.json"),
       }),
       profile_corpus: createCorpusProfileService({
-        storage_path: join(dataDir, "corpus-profiles.json"),
+        data_dir: dataDir,
         ipc: providedRuntime.ipc,
       }),
     };
@@ -808,7 +810,7 @@ function createLightweightContext(
       storage_path: join(dataDir, "user-profile.json"),
     }),
     profile_corpus: createCorpusProfileService({
-      storage_path: join(dataDir, "corpus-profiles.json"),
+      data_dir: dataDir,
       ipc,
     }),
   };
@@ -965,7 +967,7 @@ async function commandOutline(
       doc_id: docId,
       max_depth: maxDepth,
     });
-    let docAnns = [];
+    let docAnns: EnrichedDocumentAnnotation[] = [];
     if (annotations) {
       const raw = annotations.list({
         viewer_role: "owner",
@@ -1244,8 +1246,24 @@ async function commandExportPack(
   const ctx = createLightweightContext(parsed, providedRuntime);
   const org = ctx.knowledge_org.list();
   try {
+    const selector = typeof parsed.values.partition === "string" ? parsed.values.partition.trim() : undefined;
+    const profileOnly = parsed.values["profile-only"] === true;
+    let partitionId: string | undefined;
+    if (selector !== undefined) {
+      const needle = selector.toLowerCase();
+      const available = org.partitions.filter(p => ctx.allowed_scopes.includes(p.scope));
+      const exact = available.find(p => p.id === selector);
+      const matches = exact ? [exact] : available.filter(p =>
+        [p.name, p.scope, p.scope.replace(/^ws:/, "")].some(value => value.toLowerCase() === needle));
+      if (!needle || matches.length !== 1) {
+        io.err("分区不存在或名称不唯一，请指定可见分区的 ID。");
+        return 2;
+      }
+      partitionId = matches[0]!.id;
+    }
     const rawMode = typeof ctx.ipc.lastMode === "function" ? ctx.ipc.lastMode() : "unknown";
     const pack = await compileContextPack({
+      profile_only: profileOnly, partition_id: partitionId,
       ipc: ctx.ipc,
       allowed_scopes: ctx.allowed_scopes,
       groups: org.groups,

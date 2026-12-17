@@ -14,7 +14,9 @@ import {
   cancelApproval,
   confirmNote,
   dispatchSseBlock,
+  exportContextPackToDirectory,
   fetchAdminPlugins,
+  fetchContextPackPreview,
   fetchMissionControl,
   patchAdminPlugin,
 } from "./client/lib/api.ts";
@@ -94,6 +96,42 @@ test("official plugin and mission requests use the authenticated same-origin API
   assert.equal(requests[0]?.init?.signal, controller.signal);
   assert.equal(requests[1]?.init?.body, '{"enabled":false}');
   assert.equal(requests[2]?.init?.signal, controller.signal);
+});
+
+test("a context pack cannot silently widen the selected profile, drafts or knowledge scope", async (t) => {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const preview_hash = "a".repeat(64);
+  const selection = { domain: "writing", include_drafts: false, profile_only: true };
+  const profile = { domain_filter: "writing", profile_only: true, include_drafts: false, preview_hash };
+  let result: Record<string, unknown> = profile;
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    requests.push({ url, init });
+    return Response.json(result);
+  });
+  const controller = new AbortController();
+  const preview = await fetchContextPackPreview(selection, controller.signal);
+  assert.equal(requests[0]?.url, "/api/admin/context-pack/preview?domain=writing&profile_only=1");
+  assert.equal(requests[0]?.init?.signal, controller.signal);
+  const input = { ...selection, target_dir: "out", preview_hash: preview.preview_hash };
+  await exportContextPackToDirectory(input);
+  assert.equal(requests[1]?.url, "/api/admin/context-pack/export");
+  assert.equal(requests[1]?.init?.method, "POST");
+  assert.equal(requests[1]?.init?.credentials, "same-origin");
+  assert.deepEqual(JSON.parse(String(requests[1]?.init?.body)), input);
+  for (const invalid of [
+    { profile_only: false }, { domain_filter: null }, { partition_id: "other" },
+    { include_drafts: true }, { preview_hash: undefined },
+  ]) {
+    result = { ...profile, ...invalid };
+    await assert.rejects(fetchContextPackPreview(selection), { code: "CONTEXT_PACK_MISMATCH" });
+  }
+  result = { ...profile, profile_only: false, include_drafts: true, domain_filter: null, partition_id: "id&1" };
+  await fetchContextPackPreview({ partition_id: "id&1", include_drafts: true });
+  assert.equal(requests.at(-1)?.url, "/api/admin/context-pack/preview?include_drafts=1&partition_id=id%261");
+  const panel = clientSource("components/HarnessSettingsPanels.tsx");
+  assert.match(panel, /CONTEXT_PACK_DOMAIN_OPTIONS\.map/);
+  assert.match(panel, /snapshot\?\.request === request/);
+  assert.doesNotMatch(panel, /return recommended.length.+antigravity/);
 });
 
 test("chat warnings deduplicate equal notices but preserve specific file problems and diagnostic codes", async () => {
@@ -1696,6 +1734,9 @@ test("settings search locates individual controls, routes models and respects gu
   assert.equal(settingsDestinations("代码 字号", "zh", true)[0]?.id, "codeFont");
   assert.equal(settingsDestinations("重排", "zh", true)[0]?.id, "rerank");
   assert.equal(settingsDestinations("RECALL test", "en", true)[0]?.id, "recall");
+  assert.equal(settingsDestinations("导出 画像", "zh", true)[0]?.id, "pack");
+  assert.equal(settingsDestinations("MCP HTTP", "en", true)[0]?.id, "manual");
+  assert.deepEqual(settingsDestinations("context pack", "en", false), []);
   assert.equal(settingsDestinations("Dark", "en", false)[0]?.id, "theme");
   for (const term of ["画像", "联网", "只读", "rerank", "embedding", "notify", "LLM"]) {
     assert.deepEqual(settingsDestinations(term, "zh", false), []);

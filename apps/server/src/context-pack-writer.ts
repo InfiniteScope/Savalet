@@ -35,12 +35,16 @@ const DIGEST = /^digests\/[a-z0-9_\u4e00-\u9fff-]+\.md$/i;
 const RESERVED = /^digests\/(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\.md$/i;
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
-export function manifestContent(metadata: Record<string, unknown>, files: ContextPackFile[]): string {
+export function manifestContent(metadata: Record<string, unknown>, files: ContextPackFile[]) {
   const payload = {
     ...metadata,
     files: files.map(({ rel_path, bytes, content }) => ({ rel_path, bytes, sha256: sha256(content) })),
   };
-  return JSON.stringify({ ...payload, checksum: sha256(JSON.stringify(payload)) }, null, 2) + "\n";
+  // A later export should match exactly what the owner previewed, excluding only the clock.
+  return {
+    content: JSON.stringify({ ...payload, checksum: sha256(JSON.stringify(payload)) }, null, 2) + "\n",
+    preview_hash: sha256(JSON.stringify({ ...payload, generated_at: undefined })),
+  };
 }
 
 type ExportLocation = { workspaces: readonly WorkspaceConfig[]; cwd?: string };
@@ -105,7 +109,7 @@ function priorExport(dir: string) {
           !Number.isSafeInteger(bytes) || bytes < 0 || !/^[0-9a-f]{64}$/.test(hash)) throw new Error();
       prior.set(rel_path, { bytes, sha256: hash });
     }
-    if (!prior.has("PROFILE.md") || !prior.has("MAP.md")) throw new Error();
+    if (!prior.has("PROFILE.md") || (data.profile_only === true ? prior.size !== 1 : !prior.has("MAP.md"))) throw new Error();
   } catch {
     conflict("已有 MANIFEST.json 可能来自旧版本或已被修改，无法确认文件归属。");
   }

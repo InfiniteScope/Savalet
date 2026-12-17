@@ -43,6 +43,7 @@ import type {
   CompactionCheckpoint,
   ContextPackExportResult,
   ContextPackPreviewPayload,
+  ContextPackSelection,
   DetectedLocalAgent,
   DiscoverModelsResult,
   DocumentOutlineResponse,
@@ -1789,23 +1790,32 @@ export async function runStorageMaintenance(
 
 // ---------- 静态上下文镜像（Context Pack / 方案三） ----------
 
-export async function fetchContextPackPreview(options: {
-  domain?: string;
-  include_drafts?: boolean;
-} = {}): Promise<ContextPackPreviewPayload> {
+export async function fetchContextPackPreview(
+  options: ContextPackSelection = {},
+  signal?: AbortSignal,
+): Promise<ContextPackPreviewPayload> {
   const qs = new URLSearchParams();
   if (options.domain && options.domain !== "all") qs.set("domain", options.domain);
   if (options.include_drafts) qs.set("include_drafts", "1");
+  if (options.profile_only) qs.set("profile_only", "1");
+  if (options.partition_id) qs.set("partition_id", options.partition_id);
   const query = qs.toString();
-  return requestJson<ContextPackPreviewPayload>(
+  const pack = await requestJson<ContextPackPreviewPayload>(
     query ? `/api/admin/context-pack/preview?${query}` : "/api/admin/context-pack/preview",
+    signal ? { signal } : {},
   );
+  const domain = options.domain?.trim().toLowerCase().replace(/^domain:/, "");
+  if (pack.profile_only !== !!options.profile_only || pack.partition_id !== options.partition_id ||
+      pack.domain_filter !== (domain && domain !== "all" ? domain : null) ||
+      pack.include_drafts !== !!options.include_drafts || !/^[0-9a-f]{64}$/.test(pack.preview_hash)) {
+    throw new ApiError(409, "CONTEXT_PACK_MISMATCH", "服务返回的范围和当前选择不一致，请更新服务并刷新预览。");
+  }
+  return pack;
 }
 
-export async function exportContextPackToDirectory(input: {
+export async function exportContextPackToDirectory(input: ContextPackSelection & {
   target_dir: string;
-  domain?: string;
-  include_drafts?: boolean;
+  preview_hash: string;
 }): Promise<ContextPackExportResult> {
   return requestJson<ContextPackExportResult>("/api/admin/context-pack/export", {
     method: "POST",

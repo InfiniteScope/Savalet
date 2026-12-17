@@ -26,6 +26,11 @@ const models = [
   ["recall", "召回测试", "Recall test", "recall test"],
 ] as const;
 
+const interop = [
+  ["pack", "导出简报", "Export brief", "静态 上下文 镜像 画像 场景 偏好 分区 context pack markdown"],
+  ["manual", "手动配置", "Manual setup", "cli skill mcp stdio http 配置 示例 命令"],
+] as const;
+
 export function settingsDestinations(query: string, language: UiLanguage, canManage: boolean) {
   const terms = query.toLowerCase().trim().split(/\s+/);
   if (!terms[0]) return [];
@@ -38,5 +43,8 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
   const tabs = canManage ? models.flatMap(([id, zh, en, aliases]) =>
     matches([zh, en, aliases].join(" ")) ? [{ tab: "models" as const, id, label: language === "en" ? en : zh }] : []
   ) : [];
-  return [...rows, ...tabs];
+  const connections = canManage ? interop.flatMap(([id, zh, en, aliases]) =>
+    matches([zh, en, aliases].join(" ")) ? [{ tab: "interop" as const, id, label: language === "en" ? en : zh }] : []
+  ) : [];
+  return [...rows, ...tabs, ...connections];
 }

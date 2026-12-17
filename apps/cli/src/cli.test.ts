@@ -12,6 +12,7 @@ import type {
 } from "@savalet/contracts";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import {
+  createCorpusProfileService,
   createOrchestratorDeps,
   createPluginRuntime,
   normalizeAppConfig,
@@ -633,6 +634,29 @@ test("savalet brief, slice, export-pack and integrate cli-skill work offline wit
   assert.match(packIo.outLines.join("\n"), /已导出静态上下文镜像/);
   assert.match(readFileSync(join(outDir, "MAP.md"), "utf8"), /research\/agent-harness\.md/);
   assert.match(readFileSync(join(outDir, "PROFILE.md"), "utf8"), /Savalet 用户偏好画像/);
+
+  const exportPack = (args: string[], io = makeIo()) => runCli(["export-pack", ...args], { ...runtime, io });
+  const profileDir = join(dir, "preferences");
+  for (let i = 0; i < 2; i += 1) {
+    const io = makeIo();
+    assert.equal(await exportPack(["--profile-only", "--out", profileDir], io), 0, io.errLines.join("\n"));
+  }
+  assert.throws(() => readFileSync(join(profileDir, "MAP.md")), { code: "ENOENT" });
+  assert.doesNotMatch(readFileSync(join(profileDir, "PROFILE.md"), "utf8"), /agent-harness/);
+  const partitionIo = makeIo();
+  const corpus = createCorpusProfileService({ ipc, data_dir: join(dir, runtime.config.storage.data_dir) });
+  await corpus.getOrCompile({
+    request_id: "cli", session_id: "preview", message: "test", received_at: new Date().toISOString(),
+    viewer: { role: "owner", user_id: "owner", visible_scopes: ["ws:notes"] }, location: { kind: "local" },
+  }, "ws_notes", "ws:notes");
+  assert.equal(await exportPack(["--partition", "ws:notes", "--format", "json"], partitionIo), 0);
+  const selected = JSON.parse(partitionIo.outLines.join("\n"));
+  assert.equal(selected.stats.partitions_count, 1);
+  assert.match(selected.combined_markdown, /agent-harness/);
+  assert.match(selected.combined_markdown, /摘要：共 1 个文件/);
+  assert.equal(await exportPack(["--profile-only", "--partition", "ws:notes"]), 2);
+  assert.equal(await exportPack(["--partition", "pt_missing", "--out", join(dir, "missing")]), 2);
+  assert.throws(() => readFileSync(join(dir, "missing", "MANIFEST.json")), { code: "ENOENT" });
 
   const intIo = makeIo();
   const intCode = await runCli(

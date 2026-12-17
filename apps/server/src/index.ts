@@ -293,6 +293,7 @@ export {
   type CompileContextPackOptions,
   type CompiledContextPack,
   type ContextPackFile,
+  type ContextPackScope,
   type ContextPackStats,
   type WriteContextPackResult,
 } from "./context-pack.ts";

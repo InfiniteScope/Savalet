@@ -40,8 +40,9 @@ savalet annotate <doc_id> --title "公式 (4) 实现细节" --body "实际代码
 # 查看现有知识批注与内容漂移状态（原文变更会自动标注「可能过时」）
 savalet annotations --status active --doc <doc_id>
 
-# 5) 导出静态上下文镜像（0 LLM 调用，用于跨设备同步或网页端 AI Projects）
-savalet export-pack --out ./savalet-context-pack
+# 5) 用户要求导出时，先核对偏好和资料范围。省略范围将包含全部可见分区
+savalet export-pack --profile-only --domain writing
+savalet export-pack --partition Harness-Paper --out ./savalet-context-pack
 ```
 
 > Windows 若未将 `bin/` 加入全局 `PATH`，可直接调用仓库内启动器：
