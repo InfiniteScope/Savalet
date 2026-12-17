@@ -9,6 +9,7 @@
 import { Fragment, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { t } from "../lib/i18n.ts";
+import { formatKeyComboParts } from "../lib/shortcuts.ts";
 import type { UiLanguage } from "../lib/theme.ts";
 import type { SettingsTab } from "./SettingsModal.tsx";
 import "./UsageHelp.css";
@@ -16,6 +17,7 @@ import "./UsageHelp.css";
 export interface UsageHelpProps {
   language: UiLanguage;
   canManage: boolean;
+  guideLinesShortcut: string;
   onNavigateTab: (tab: SettingsTab) => void;
   onReplayGuide: () => void;
 }
@@ -58,11 +60,6 @@ interface HelpFaqItem {
   readonly keywords: string;
 }
 
-function isMacPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /Mac|iPhone|iPad/i.test(navigator.platform);
-}
-
 function partsToPlainText(parts: ReadonlyArray<TextPart>): string {
   return parts
     .map((part) => {
@@ -72,7 +69,7 @@ function partsToPlainText(parts: ReadonlyArray<TextPart>): string {
     .join("");
 }
 
-function renderParts(parts: ReadonlyArray<TextPart>, modKey: string) {
+function renderParts(parts: ReadonlyArray<TextPart>) {
   return parts.map((part, idx) => {
     if (typeof part === "string") {
       return <Fragment key={idx}>{part}</Fragment>;
@@ -84,10 +81,9 @@ function renderParts(parts: ReadonlyArray<TextPart>, modKey: string) {
         </span>
       );
     }
-    const label = part.kbd === "$MOD" ? modKey : part.kbd;
     return (
       <kbd key={idx} className="sv-help-kbd">
-        {label}
+        {part.kbd}
       </kbd>
     );
   });
@@ -124,9 +120,14 @@ const QUICK_JUMPS: ReadonlyArray<JumpTarget> = [
   { tab: "general", zh: "常规", en: "General" },
 ];
 
-const WORKFLOWS: ReadonlyArray<HelpWorkflow> = [
-  {
-    id: "folders-scope",
+function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<HelpWorkflow> {
+  const guideKbdParts: TextPart[] = guideLinesKeyParts.flatMap((key, idx) =>
+    idx > 0 ? [" + ", { kbd: key }] : [{ kbd: key }],
+  );
+
+  return [
+    {
+      id: "folders-scope",
     index: "01",
     title: {
       zh: "添加目录与范围",
@@ -211,11 +212,7 @@ const WORKFLOWS: ReadonlyArray<HelpWorkflow> = [
         ],
         [
           "按 ",
-          { kbd: "$MOD" },
-          " + ",
-          { kbd: "Shift" },
-          " + ",
-          { kbd: "G" },
+          ...guideKbdParts,
           " 或顶栏按钮开关",
           { term: "证据辅助线" },
           "，连线对照正文与来源。",
@@ -236,11 +233,7 @@ const WORKFLOWS: ReadonlyArray<HelpWorkflow> = [
         ],
         [
           "Press ",
-          { kbd: "$MOD" },
-          " + ",
-          { kbd: "Shift" },
-          " + ",
-          { kbd: "G" },
+          ...guideKbdParts,
           " or the topbar toggle for ",
           { term: "citation guide lines" },
           ".",
@@ -453,7 +446,8 @@ const WORKFLOWS: ReadonlyArray<HelpWorkflow> = [
     keywords:
       "工作模式 chat work 写入 权限 受控写入 确认 自动写入 只读 步数 编排 红线 mode write permission confirm auto read only orchestration safety",
   },
-];
+  ];
+}
 
 const FAQ_ITEMS: ReadonlyArray<HelpFaqItem> = [
   {
@@ -690,6 +684,7 @@ function HelpChevronIcon() {
 export function UsageHelp({
   language,
   canManage,
+  guideLinesShortcut,
   onNavigateTab,
   onReplayGuide,
 }: UsageHelpProps) {
@@ -701,7 +696,10 @@ export function UsageHelp({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const faqBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const modKey = useMemo(() => (isMacPlatform() ? "⌘" : "Ctrl"), []);
+  const workflows = useMemo(
+    () => buildWorkflows(formatKeyComboParts(guideLinesShortcut)),
+    [guideLinesShortcut],
+  );
   const terms = useMemo(
     () =>
       query
@@ -714,8 +712,8 @@ export function UsageHelp({
   const hasQuery = terms.length > 0;
 
   const filteredWorkflows = useMemo(() => {
-    if (!hasQuery) return WORKFLOWS;
-    return WORKFLOWS.filter((item) => {
+    if (!hasQuery) return workflows;
+    return workflows.filter((item) => {
       const haystack = [
         item.title.zh,
         item.title.en,
@@ -730,7 +728,7 @@ export function UsageHelp({
         .toLowerCase();
       return terms.every((term) => haystack.includes(term));
     });
-  }, [hasQuery, terms]);
+  }, [hasQuery, terms, workflows]);
 
   const filteredFaqs = useMemo(() => {
     if (!hasQuery) return FAQ_ITEMS;
@@ -952,7 +950,7 @@ export function UsageHelp({
                       {stepList.map((parts, idx) => (
                         <li key={idx} className="sv-help-step">
                           <span className="sv-help-step-num">{idx + 1}.</span>
-                          <span className="sv-help-step-text">{renderParts(parts, modKey)}</span>
+                          <span className="sv-help-step-text">{renderParts(parts)}</span>
                         </li>
                       ))}
                     </ol>

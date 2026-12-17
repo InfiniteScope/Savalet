@@ -12,6 +12,7 @@ import { settingsDestinations } from "../lib/settings-search.ts";
 import { resetHarnessSettings, saveHarnessSettings } from "../lib/api.ts";
 import type { ActiveModelContextLimit } from "../lib/context-limits.ts";
 import { t, type I18nKey } from "../lib/i18n.ts";
+import { resolveShortcutMap } from "../lib/shortcuts.ts";
 import type { FontScale, ThemeMode, UiLanguage } from "../lib/theme.ts";
 import type { UiPreferences } from "../lib/ui-prefs.ts";
 import type {
@@ -413,6 +414,11 @@ export function SettingsModal({
   }, [activeTab, modelSubTab, open]);
 
   const effectiveHarness = harnessSettings ?? FALLBACK_HARNESS_SETTINGS;
+
+  const resolvedShortcuts = useMemo(
+    () => resolveShortcutMap(effectiveHarness.shortcuts),
+    [effectiveHarness.shortcuts],
+  );
 
   // 若当前处于访客视角但 activeTab 指向仅主人可见栏目，安全回落至「外观」。
   const activeMeta = useMemo(() => {
@@ -1241,6 +1247,7 @@ export function SettingsModal({
                 <LazyUsageHelp
                   language={language}
                   canManage={canManage}
+                  guideLinesShortcut={resolvedShortcuts.toggle_guide_lines}
                   onNavigateTab={(tab) => navigate(tab)}
                   onReplayGuide={onReplayGuide}
                 />
