@@ -268,7 +268,7 @@ export async function handleCorpusProfile(
       `画像摘要：${redactText(summary)}`,
       `主题：\n${themeLines.length > 0 ? themeLines.join("\n") : "(无)"}`,
       `风格观察：\n${styleLines.length > 0 ? styleLines.join("\n") : "(无)"}`,
-      `代表原文证据：\n${formatEvidenceList(evidences)}`,
+      `代表原文证据：\n${formatEvidenceList(evidences, ctx.message)}`,
       `用户问题：${ctx.message}`,
     ],
   };

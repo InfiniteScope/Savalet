@@ -279,7 +279,7 @@ export async function handleAgentLoop(
     }
   }
   const initialEvidenceBlock = collected.size > 0
-    ? `Chat 已检索的证据：\n${formatEvidenceList([...collected.values()])}`
+    ? `Chat 已检索的证据：\n${formatEvidenceList([...collected.values()], ctx.message)}`
     : undefined;
   const deniedCounts = new Map<string, number>();
   const budget = decision.budget;

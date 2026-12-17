@@ -2009,6 +2009,29 @@ test("strict grounding and guests ignore unsolicited switch calls, and Chat bloc
   assert.equal(noToolsLlm.calls[0]?.options.tools, undefined);
 });
 
+test("LOCAL_RAG skips identical follow-up slices, keeps new passages and rejects a different document", async () => {
+  const hit = { ...PUBLIC_EVIDENCE, text: PUBLIC_EVIDENCE.text.repeat(120) };
+  for (const [patch, keep] of [
+    [{}, false], [{ text: hit.text + "补充" }, true], [{ content_version: "v2" }, true],
+    [{ locator: { ...hit.locator, end_line: 69 } }, true],
+    [{ doc_id: "d_other", text: "其他内容" }, false],
+  ] as const) {
+    const ipc = makeDataset();
+    ipc.searchIndex = async () => ({ hits: [hit] });
+    let reads = 0;
+    ipc.sliceDocument = async () => {
+      reads++;
+      return { truncated: false, evidence: { ...hit, evidence_id: "ev_slice", ...patch } };
+    };
+    const llm = new MockLlmGateway({ replies: [{ text: "Tarjan [ev_pub]" }] });
+    await handleRequest({ ...guestCtx("Tarjan 算法怎么实现？"), strict_grounding: true }, { ipc, llm });
+    assert.equal(reads, 1);
+    const prompt = llm.calls.at(-1)!.envelope.dynamic_suffix.join("\n");
+    assert.ok(prompt.includes("[ev_pub]"));
+    assert.equal(prompt.includes("[ev_slice]"), keep);
+  }
+});
+
 test("LOCAL_RAG forwards custom ragConfig, injects adjacent context + heading, runs rerank, and degrades gracefully", async () => {
   const evA: Evidence = {
     evidence_id: "ev_rank_a",

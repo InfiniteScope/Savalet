@@ -10,6 +10,7 @@
 在仓库根目录运行 `cargo build --release -p savaletd`。下列脚本会启动单独的回环服务，临时数据库与运行结果保存在 `target/`，不挂载个人工作区。
 
 - [公开检索集的准备方式与对照结果](runners/reports/retrieval-2026-12-17.md)覆盖 BEIR 和中文 5k 子集。使用 [prepare-retrieval.py](runners/prepare-retrieval.py) 转换指定的本地快照，再运行 `node eval/runners/run-retrieval.ts <数据目录> lexical`。选择 `hashing` 可离线测混合排序，`qwen3 --defaults` 需要本机 Ollama。
+- [原文交付和引用](runners/run-grounding.ts)用 5 篇合成文档验证 6 种严格取证场景。运行 `node eval/runners/run-grounding.ts` 离线检查送给模型的内容，追加 `--live` 可按本机配置付费检查模型回答和引用。结果见[检索对照](runners/reports/retrieval-2026-12-17.md#从文档命中到实际回答)。
 - [多轮对话和文件工具实测](runners/reports/work-2026-12-17.md)用 `node eval/runners/run-work.ts --live` 复现。会按本机 LLM 配置计费。脚本用合成文件测试真实对话、工具调用和写入确认，自动检查部分事实与调用行为。语气、计算和答案完整性需人工复核。
 - 追加 `--sequence` 运行 10 轮[连续文件任务](runners/work-sequence.ts)。涵盖跨文件问答、路径缺失、分次确认、取消修订与重新读盘。脚本只在新建的测试目录确认符合固定预期的提案。
 

@@ -528,6 +528,11 @@ export async function planRoute(
     return { decision: decisionFor(match.route, match.reason, "rule") };
   }
 
+  // 严格取证下，未命中显式操作的提问先查本地。避免把未命中的
+  // 私人问题发给分类器，也避免模型将它重新解释为联网或工具任务。
+  if (ctx.strict_grounding) {
+    return { decision: defaultLocalRag("严格取证，先查可见范围内的本地依据") };
+  }
   if (!deps.fastGateway || deps.signal?.aborted) {
     return {
       decision: defaultLocalRag("规则未匹配且未配置 fast 兜底模型，安全回退 LOCAL_RAG"),
@@ -538,7 +543,7 @@ export async function planRoute(
     typeof ctx?.message === "string" ? ctx.message.trim().slice(0, 1200) : "";
   // Only disclose whether a reply exists. The classifier gets no earlier text,
   // attachments, profile or search results. Reuse the existing single call.
-  const allowDialogue = ctx.viewer.role === "owner" && !ctx.strict_grounding &&
+  const allowDialogue = ctx.viewer.role === "owner" &&
     ctx.interaction_mode !== "work" && !ctx.session_window?.attachments_context && typeof ctx.message === "string" && ctx.message.length <= 1200;
   const hasContext = allowDialogue && hasReplyContext(ctx);
   try {

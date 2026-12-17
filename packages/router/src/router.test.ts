@@ -11,6 +11,21 @@ import {
   planRoute,
 } from "./index.ts";
 
+test("strict questions with no rule match go straight to local retrieval without disclosure to a classifier", async () => {
+  const fastGateway = new MockLlmGateway({ replies: [{ text: "WEB_SEARCH" }] });
+  for (const ctx of [makeCtx("赤湾汇演票价是多少？"), {
+    ...makeCtx("赤湾汇演票价是多少？"),
+    viewer: { role: "owner" as const, user_id: "sample", visible_scopes: ["ws:notes"] },
+  }]) {
+    assert.equal(matchRouteByRules(ctx), null);
+    const result = await planRoute({ ...ctx, strict_grounding: true }, { fastGateway });
+    assert.equal(result.decision.route, "LOCAL_RAG");
+    assert.equal(result.decision.planner, "rule");
+    assert.equal(result.classifier_usage, undefined);
+  }
+  assert.equal(fastGateway.callCount, 0);
+});
+
 function makeCtx(message: string): RequestContext {
   return {
     request_id: "req_r1",

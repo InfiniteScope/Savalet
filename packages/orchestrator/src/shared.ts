@@ -10,6 +10,7 @@ import type {
 } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
 import { buildEvidenceSummaries } from "./evidence-summary.ts";
+import { evidenceWindow } from "./evidence-window.ts";
 import {
   LlmGatewayError,
   type GatewayRequestOptions,
@@ -85,7 +86,7 @@ export const MARKDOWN_ANSWER_INSTRUCTION =
   '直接写回答正文。默认用自然的 Markdown，需要时才分条或加标题。用户要求原样输出、指定格式或代拟时，只给所需内容。不要用 {"answer": ...} 包装回答。';
 
 export const MAX_PROMPT_EVIDENCE = 8;
-export const MAX_PROMPT_EVIDENCE_CHARS = 3200;
+export { MAX_PROMPT_EVIDENCE_CHARS } from "./evidence-window.ts";
 export const MAX_AGENT_OBSERVATIONS = 10;
 export const MAX_AGENT_OBSERVATION_CHARS = 6000;
 
@@ -202,7 +203,8 @@ export function evidenceTimestamp(value: unknown): string | undefined {
   return Number.isFinite(time) ? new Date(time).toISOString() : undefined;
 }
 
-export function formatEvidenceForPrompt(evidence: TemporalEvidence): string {
+export function formatEvidenceForPrompt(evidence: TemporalEvidence, query = ""): string {
+  const window = evidenceWindow(evidence, query);
   const locator = evidence.locator ?? {};
   const locationParts: string[] = [];
   if (evidence.source_type !== "web") {
@@ -218,14 +220,8 @@ export function formatEvidenceForPrompt(evidence: TemporalEvidence): string {
   if (typeof locator.path === "string" && locator.path.length > 0) {
     locationParts.push(locator.path);
   }
-  const startLine =
-    typeof evidence.context_start_line === "number"
-      ? evidence.context_start_line
-      : locator.start_line;
-  const endLine =
-    typeof evidence.context_end_line === "number"
-      ? evidence.context_end_line
-      : locator.end_line;
+  const startLine = window.hasBefore ? evidence.context_start_line ?? locator.start_line : locator.start_line;
+  const endLine = window.hasAfter ? evidence.context_end_line ?? locator.end_line : locator.end_line;
   if (typeof startLine === "number") {
     locationParts.push(typeof endLine === "number" ? `L${startLine}-${endLine}` : `L${startLine}`);
   }
@@ -241,32 +237,20 @@ export function formatEvidenceForPrompt(evidence: TemporalEvidence): string {
     typeof evidence.heading === "string" && evidence.heading.trim().length > 0
       ? ` § ${evidence.heading.trim()}`
       : "";
-  const before =
-    typeof evidence.context_before === "string" && evidence.context_before.trim().length > 0
-      ? `[相邻前文]\n${evidence.context_before.trim()}\n`
-      : "";
-  const after =
-    typeof evidence.context_after === "string" && evidence.context_after.trim().length > 0
-      ? `\n[相邻后文]\n${evidence.context_after.trim()}`
-      : "";
-  const core = typeof evidence.text === "string" ? evidence.text : "";
-  const text = `${before}${core}${after}`;
-  const clipped =
-    text.length > MAX_PROMPT_EVIDENCE_CHARS
-      ? `${text.slice(0, MAX_PROMPT_EVIDENCE_CHARS)}\n…[truncated]`
-      : text;
+
   const label = `${marker}${title}${headingSuffix}${locationParts.length > 0 ? ` | ${locationParts.join(" ")}` : ""}`;
-  return `[${evidence.evidence_id}] ${redactText(label)}\n${redactText(clipped)}`;
+  return `[${evidence.evidence_id}] ${redactText(label)}\n${window.text}`;
 }
 
 export function formatEvidenceList(
   evidences: readonly TemporalEvidence[],
+  query: string,
   maxCount: number = MAX_PROMPT_EVIDENCE,
 ): string {
   const limit = Math.max(1, Math.min(30, Math.floor(maxCount)));
   return evidences
     .slice(0, limit)
-    .map((evidence) => formatEvidenceForPrompt(evidence))
+    .map((evidence) => formatEvidenceForPrompt(evidence, query))
     .join("\n\n");
 }
 

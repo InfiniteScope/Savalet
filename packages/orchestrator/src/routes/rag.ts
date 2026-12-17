@@ -348,6 +348,17 @@ export function buildSearchQuery(message: string): string {
   return cleaned.slice(0, 120);
 }
 
+// A follow-up read of a single long paragraph can get a new evidence ID
+// despite returning exactly the same passage as the ranked hit.
+function repeatsHit(read: Evidence, hit: Evidence): boolean {
+  return read.doc_id === hit.doc_id && read.visibility === hit.visibility &&
+    read.content_version === hit.content_version &&
+    read.locator?.workspace_id === hit.locator?.workspace_id &&
+    read.locator?.start_line === hit.locator?.start_line &&
+    read.locator?.end_line === hit.locator?.end_line &&
+    read.text === hit.text && !read.context_before && !read.context_after;
+}
+
 export async function handleLocalRag(
   ctx: RequestContext,
   deps: OrchestratorDeps,
@@ -566,12 +577,11 @@ export async function handleLocalRag(
             end_line: endLine,
           }),
       );
-      if (
-        isEvidenceLike(slice.evidence) &&
-        slice.evidence.source_type !== "web" &&
-        scopes.includes(slice.evidence.visibility)
-      ) {
-        collected.set(slice.evidence.evidence_id, slice.evidence);
+      const read = slice.evidence;
+      if (isEvidenceLike(read) && read.source_type !== "web" &&
+          read.doc_id === primary.doc_id && scopes.includes(read.visibility) &&
+          !ordered.some(hit => repeatsHit(read, hit))) {
+        collected.set(read.evidence_id, read);
       }
     } catch {
       warnings.push(`SLICE_UNAVAILABLE:${safeLabel(primary.doc_id)}`);
@@ -634,8 +644,8 @@ export async function handleLocalRag(
   const temporalCue = buildTemporalVersionCue(temporalEvidences, hasCorrection);
   const calibrationCue = buildCalibrationGuidance(calibration, strictGrounding);
   const evidenceBlock = strictGrounding
-    ? `证据列表：\n${formatEvidenceList(temporalEvidences, promptEvidenceCap)}`
-    : `以下是知识库自动召回的候选参考片段（可能包含无关噪声；仅采纳真正有助于回答当前问题的片段并用 [ev_xxx] 标注，无关或牵强的片段请直接静默忽略）：\n${formatEvidenceList(temporalEvidences, promptEvidenceCap)}`;
+    ? `证据列表：\n${formatEvidenceList(temporalEvidences, ctx.message, promptEvidenceCap)}`
+    : `以下是知识库自动召回的候选参考片段（可能包含无关噪声；仅采纳真正有助于回答当前问题的片段并用 [ev_xxx] 标注，无关或牵强的片段请直接静默忽略）：\n${formatEvidenceList(temporalEvidences, ctx.message, promptEvidenceCap)}`;
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role, { strict_grounding: strictGrounding }),
