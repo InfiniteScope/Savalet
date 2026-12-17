@@ -541,6 +541,39 @@ test("Chat offers targeted patches without web and a read-only instruction beats
   assert.equal(readFileSync(path, "utf8"), "revised");
 });
 
+test("repeating a read while editing leaves a bounded opportunity to propose the change", async (t) => {
+  const offered: string[][] = [];
+  const llm = new MockLlmGateway({
+    handler: ({ options }) => {
+      offered.push(options.tools?.map(tool => tool.name) ?? []);
+      if (offered.length <= 2) return { text: "", tool_calls: [{
+        call_id: "read" + offered.length, tool_name: "workspace.read_file",
+        arguments: { workspace_id: MOUNTED_ID, rel_path: PATCH_NOTE.rel_path },
+      }] };
+      return offered.at(-1)?.includes("research.patch_note") ? { text: "", tool_calls: [{
+        call_id: "patch", tool_name: "research.patch_note", arguments: PATCH_NOTE,
+      }] } : { text: "No tools" };
+    },
+  });
+  const { request, mountedPath, patch } = await start(t, { llm });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+  const path = join(mountedPath, PATCH_NOTE.rel_path);
+  writeFileSync(path, "original");
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+  const partition_id = partitions.find(({ scope }: { scope: string }) => scope === "ws:mounted").id;
+  const { body } = await request("POST", "/api/chat", {
+    interaction_mode: "chat", permission_mode: "controlled_write", partition_id,
+    message: "把工作区 research.md 的「original」修订为「revised」。",
+  });
+  assert.equal(offered.length, 3);
+  assert.ok(!offered[2]?.includes("workspace.read_file"));
+  assert.ok(offered[2]?.includes("research.patch_note"));
+  assert.equal(body.answer.trace.filter(({ tool_name }) => tool_name === "workspace.read_file").length, 1);
+  assert.equal(body.approvals.length, 1);
+  assert.equal(body.approvals[0].tool_name, "research.patch_note");
+  assert.equal(readFileSync(path, "utf8"), "original");
+});
+
 test("Work narrows unambiguous file reads and restores discovery tools after a miss or partial result", async (t) => {
   const rounds: string[][] = [];
   let read = "";
@@ -551,7 +584,7 @@ test("Work narrows unambiguous file reads and restores discovery tools after a m
       if (find && rounds.length === 1) return { text: "", tool_calls: [{
         call_id: "catalog", tool_name: "catalog.query", arguments: { name_contains: "project" },
       }] };
-      if (read && rounds.length === (find ? 2 : 1)) return { text: "", tool_calls: [{
+      if (read && find && rounds.length === 2) return { text: "", tool_calls: [{
         call_id: "read", tool_name: "workspace.read_file", arguments: { workspace_id: MOUNTED_ID, rel_path: read },
       }] };
       return { text: "Done" };
@@ -570,6 +603,7 @@ test("Work narrows unambiguous file reads and restores discovery tools after a m
       message, interaction_mode: "work", permission_mode: "read_only", partition_id,
     });
     assert.equal(response.status, 200);
+    return response.body.answer;
   };
   const byName = "找文件名包含 project 的文档并说明内容";
   read = "project.md";
@@ -577,7 +611,8 @@ test("Work narrows unambiguous file reads and restores discovery tools after a m
     message: "不要联网，读取 project.md。", interaction_mode: "chat", permission_mode: "read_only", partition_id,
   });
   assert.equal(direct.body.answer.route, "AGENT_LOOP");
-  assert.deepEqual(rounds[0], ["workspace.read_file"]);
+  assert.deepEqual(rounds, [["workspace.read_file"]]);
+  assert.equal(direct.body.answer.trace.find(({ call_id }) => call_id === "direct_read")?.status, "success");
   await chat(byName, "", true);
   assert.deepEqual(rounds[0], ["catalog.query"]);
   assert.ok(rounds[1]?.includes("workspace.search_files"));
@@ -594,10 +629,16 @@ test("Work narrows unambiguous file reads and restores discovery tools after a m
   assert.deepEqual(rounds.slice(0, 2), [["catalog.query"], ["workspace.read_file"]]);
   assert.ok(!rounds[2]?.includes("workspace.search_files"));
   for (const path of ["missing.md", "large.md"]) {
-    await chat("读取 " + path, path);
-    assert.deepEqual(rounds[0], ["workspace.read_file"]);
-    assert.ok(rounds[1]?.includes("workspace.search_files"));
+    const answer = await chat("读取 " + path, path);
+    assert.equal(answer.trace.find(({ call_id }) => call_id === "direct_read")?.status,
+      path === "missing.md" ? "failed" : "success");
+    assert.equal(rounds.length, 1);
+    assert.ok(rounds[0]?.includes("workspace.search_files"));
   }
+  const miss = await chat("读取 missing.md 的编号。如果没找到就直说。");
+  assert.equal(rounds.length, 0);
+  assert.match(miss.text, /指定路径未找到 .*missing\.md/);
+  assert.deepEqual(miss.warnings, []);
   for (const message of ["读取报告.pdf", "读取 project.md 并创建副本", "在目录下搜索 *.ts"]) {
     await chat(message);
     assert.ok(rounds[0]?.includes("workspace.search_files"));

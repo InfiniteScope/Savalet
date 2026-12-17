@@ -1,5 +1,6 @@
 import { webAvailable } from "../web-intent.ts";
 import { namedFileTask } from "@savalet/router";
+import { asksToStopIfMissing, firstFileTool, initialRead, readableTextPath } from "./file-task.ts";
 import { confirmedWrite, describeToolCall, describeToolResult, formatToolObservation } from "./tool-observation.ts";
 import {
   USER_PROFILE_CATEGORIES,
@@ -94,30 +95,12 @@ function readKey(call: ToolCall): string | undefined {
   return JSON.stringify([call.tool_name, Object.keys(args).sort().map((key) => [key, args[key]])]);
 }
 
-const TEXT_FILE = /[\w\u4e00-\u9fff-]\.(?:md|mdx|txt|csv|tsv|log|[jt]sx?|[cm]js|jsonl?|py|rs|toml|ya?ml|css|html|sql)\b/i;
-
-// Focus the model on a specific read before offering overlapping searches.
-// Tool selection never grants access. The runtime still checks each call.
-function firstFileTool(ctx: RequestContext): string | undefined {
-  if ((ctx.interaction_mode !== "work" && namedFileTask(ctx.message) !== "read") ||
-      ctx.viewer.role !== "owner" || ctx.strict_grounding ||
-      ctx.session_window?.attachments_context || !ctx.location?.workspace_id) return;
-  const text = ctx.message.trim();
-  if (text.length > 240 || /https?:|写入|新建|创建|修改|替换|保存|修订|删除|批注|验证|脚本|记住|\b(?:write|create|edit|update|run|save|verify)\b/i.test(text)) return;
-  if (/(?:文件名|文档名|路径)(?:中|里)?(?:包?含|带有)|\b(?:file\s*name|path)\s+(?:contains?|containing)\b/i.test(text)) {
-    return "catalog.query";
-  }
-  if (/(?:读取|阅读|读一下|读下|查看|打开|\b(?:read|open|inspect)\b)/i.test(text) &&
-      TEXT_FILE.test(text) && !/\*|全文检索|搜索|目录下|查找|\b(?:search|find|grep)\b/i.test(text)) {
-    return "workspace.read_file";
-  }
-}
 
 function singleReadableMatch(result: ToolResult): boolean {
   const { total, files } = result.content;
   if (result.truncated || total !== 1 || !Array.isArray(files) || files.length !== 1) return false;
   const file = files[0];
-  return isRecord(file) && typeof file.rel_path === "string" && TEXT_FILE.test(file.rel_path) &&
+  return isRecord(file) && typeof file.rel_path === "string" && readableTextPath(file.rel_path) &&
     typeof file.size_bytes === "number" && file.size_bytes <= 512 * 1024;
 }
 
@@ -314,7 +297,8 @@ export async function handleAgentLoop(
 
   // 独立自述直接使用用户原文，避免模型改写内容、期限或作用域。
   const directPreference = rememberValue && parsePersonalStatement(rememberValue);
-  if (!deps.llm || directPreference) {
+  const llm = deps.llm;
+  if (!llm || directPreference) {
     if (explicitInstruction && ctx.viewer.role === "owner" && deps.userProfile?.upsertEntry) {
       const saved = await saveExplicitUserPreference(ctx, deps);
       if (saved.ok) {
@@ -365,6 +349,12 @@ export async function handleAgentLoop(
   const firstName = budget.max_steps >= 3 && !explicitInstruction ? firstFileTool(ctx) : undefined;
   const readTool = toolSpecs.find((tool) => tool.name === "workspace.read_file");
   let focusedTool = readTool && toolSpecs.find((tool) => tool.name === firstName);
+  const firstRead = focusedTool === readTool && readTool ? initialRead(ctx) : undefined;
+  const editTools = namedFileTask(ctx.message) === "edit"
+    ? toolSpecs.filter(({ name }) => name === "research.patch_note" || name === "local_notes.write")
+    : [];
+  let retryEdit = false;
+  let retriedEdit = false;
   let readCompleted = false;
   // `budget.timeout_ms` 是单步无响应（空闲）超时，而非把所有多步思考压在同一个 60s 倒计时里；
   // 同时设置整轮绝对安全上限，避免异常死循环无限占用资源。
@@ -401,9 +391,10 @@ export async function handleAgentLoop(
     return true;
   };
   const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
-  for (let step = 0; step < budget.max_steps; step += 1) {
-    const current = nowMs(deps);
-    if (!canContinue(current)) break;
+  const nextCalls = async (step: number, current: number): Promise<readonly ToolCall[] | undefined> => {
+    // A literal read consumes a normal loop step and goes through the same tool budget,
+    // authorization, trace and observation path as a model-requested read.
+    if (step === 0 && firstRead) return [firstRead];
     const remainingTurnMs = Math.max(1, turnDeadline - current);
     const stepBudget = {
       ...budget,
@@ -412,7 +403,7 @@ export async function handleAgentLoop(
     // Reserve the last round for an answer, including on providers that
     // ignore a textual "no more tools" instruction.
     const answerOnly = finishAfterRepeat || (observations.length > 0 && step === budget.max_steps - 1);
-    const offered = focusedTool ? [focusedTool] : toolSpecs;
+    const offered = retryEdit ? editTools : focusedTool ? [focusedTool] : toolSpecs;
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
@@ -430,6 +421,9 @@ export async function handleAgentLoop(
         ...attachmentsSuffix,
         ...(workspaceSkeleton ? [workspaceSkeleton] : []),
         ...pluginNotes,
+        ...(retryEdit && !answerOnly
+          ? ["刚才请求的原文已经读过，见已有工具观察。只改用户点名的内容，局部替换前务必匹配原文。只用可用的工具，缺少必要信息就说明。"]
+          : []),
         ...(focusedTool && !answerOnly ? [readCompleted
           ? "已读到目标文件。信息足够就直接回答，缺具体行时再续读。"
           : focusedTool === readTool
@@ -455,9 +449,9 @@ export async function handleAgentLoop(
       ],
     };
 
-    if (!canContinue()) break;
+    if (!canContinue()) return;
     const response = await generateWithTrace(
-      deps.llm,
+      llm,
       deps,
       envelope,
       stepBudget,
@@ -470,7 +464,7 @@ export async function handleAgentLoop(
     );
     if (!response) {
       stoppedEarly = true;
-      break;
+      return;
     }
     if (typeof response.reasoning === "string" && response.reasoning.trim().length > 0) {
       reasoningText += `${reasoningText.length > 0 ? "\n\n" : ""}${response.reasoning}`;
@@ -481,10 +475,16 @@ export async function handleAgentLoop(
     if (toolCalls.length === 0) {
       finalText = responseText;
       completed = true;
-      break;
+      return;
     }
-    if (answerOnly) break;
+    if (!answerOnly) return toolCalls;
+  };
 
+  for (let step = 0; step < budget.max_steps; step += 1) {
+    const current = nowMs(deps);
+    if (!canContinue(current)) break;
+    const toolCalls = await nextCalls(step, current);
+    if (!toolCalls) break;
     let stopAfterTools = false;
     const focus = focusedTool;
     focusedTool = undefined;
@@ -571,6 +571,11 @@ export async function handleAgentLoop(
       }
       const missing = call.tool_name === "workspace.read_file" && result.status === "failed" &&
         result.content.reason_code === "PATH_NOT_FOUND";
+      if (missing && call === firstRead && asksToStopIfMissing(ctx.message)) {
+        finalText = `在当前工作区的指定路径未找到 \`${call.arguments.rel_path}\`。`;
+        completed = stopAfterTools = true;
+        break;
+      }
       const failure = result.status === "failed" ? failedToolKey(call, result) : undefined;
       if (failure !== undefined && failure === previousFailure) {
         warnings.push(`TOOL_FAILED:${safeLabel(call.tool_name)}`, "TOOL_FAILED_REPEATED");
@@ -600,7 +605,12 @@ export async function handleAgentLoop(
     }
 
     if (stopAfterTools) break;
-    finishAfterRepeat = onlyRepeatedReads;
+    // One bounded recovery for an explicit edit. Suppress the repeated read itself
+    // without taking away the tools needed to propose the requested change.
+    retryEdit = onlyRepeatedReads && !retriedEdit && editTools.length > 0 && !written.size &&
+      toolCalls.some((call) => call.tool_name === "workspace.read_file");
+    if (retryEdit) retriedEdit = true;
+    finishAfterRepeat = onlyRepeatedReads && !retryEdit;
     if ([...deniedCounts.values()].some((count) => count >= 2)) {
       warnings.push("TOOL_DENIED_REPEATED");
       repeatedDenial = true;
