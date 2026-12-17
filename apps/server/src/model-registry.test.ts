@@ -142,6 +142,31 @@ function createFakeMultiUpstreamFetch(seenUrls: string[]): typeof fetch {
   };
 }
 
+test("disabled and hashing providers use no external URL, credentials or upstream requests", async (t) => {
+  for (const provider of ["hashing", "disabled"]) {
+    const env = { SAVALET_EMBED_API_KEY: "unused-key" };
+    const config = normalizeAppConfig({ embedding: { provider, dimensions: 32 } }, env);
+    const registry = createModelRegistryStore({ config, env });
+    assert.deepEqual(registry.getActiveEmbeddingTarget(), {
+      protocol: "local_hash", model_id: "local_hash", dimensions: 32, base_url: "", api_key: "",
+    });
+    let requests = 0;
+    const bridge = createEmbeddingBridgeServer({
+      config, env,
+      fetch_impl: async () => { requests++; return Response.json({}); },
+    });
+    await bridge.listen(0, "127.0.0.1");
+    t.after(() => bridge.close());
+    const res = await fetch(bridge.endpoint!, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "local fixture" }),
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error, "EMBED_LOCAL_HASH_ONLY");
+    assert.equal(requests, 0);
+  }
+});
+
 test("model registry enforces mandatory connectivity tests, masks local secrets, and supports OpenAI/Anthropic/Gemini", async () => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-models-"));
   const modelsPath = join(dir, "models.json");

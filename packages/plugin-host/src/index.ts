@@ -668,7 +668,8 @@ function validateContributions(
     if (FORBIDDEN_TOOL_ACTIONS.has(String(tool.action))) {
       throw new Error(`插件不得注册危险动作：${String(tool.action)}`);
     }
-    if (FORBIDDEN_TOOL_PREFIXES.some((prefix) => tool.name.startsWith(prefix))) {
+    const toolName = tool.name;
+    if (FORBIDDEN_TOOL_PREFIXES.some((prefix) => toolName.startsWith(prefix))) {
       throw new Error(`插件不得占用核心工具名前缀：${tool.name}`);
     }
     if (options.reserved.has(tool.name) || options.runtime.has(tool.name)) {
@@ -716,7 +717,7 @@ export type { ArgumentIssue, RegisteredTool } from "@savalet/tool-runtime";
 export type { AuditTrail } from "@savalet/policy-core";
 
 export function describeFilesystemError(stage: string, error: unknown): FilesystemErrorDetail {
-  const os = typeof error === "object" && error !== null ? error as NodeJS.ErrnoException : {};
+  const os = isRecord(error) ? error : {};
   const code = typeof os.code === "string" && /^[A-Z][A-Z0-9_]*$/.test(os.code) ? os.code : undefined;
   const syscall = typeof os.syscall === "string" && /^[a-z][a-z0-9_]*$/.test(os.syscall) ? os.syscall : undefined;
   // Node's error message, path and dest can all contain absolute host paths.

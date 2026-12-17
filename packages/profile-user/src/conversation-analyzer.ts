@@ -466,7 +466,7 @@ export function parsePersonalStatement(text: string): ProgrammaticCandidate | nu
   if (selfReport) return selfReport;
   // 限定明确的称呼请求，避免从自我介绍、提问或第三方姓名推断。
   const address = /^(?:请|希望你|我希望你)?(?:以后|今后|平时|从现在起)(?:请|可以|就|都)?(?:叫我|称呼我为?)\s*([\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9_-]{0,19}?)(?:就好|就行|吧)?[。！!]*$/u.exec(text.trim());
-  if (address && !/(?:什么|怎么|如何|不要|不是|可以吗|的时候|帮我|起床|吃饭|开会|提醒|[吗呢]$)/.test(address[1])) {
+  if (address?.[1] && !/(?:什么|怎么|如何|不要|不是|可以吗|的时候|帮我|起床|吃饭|开会|提醒|[吗呢]$)/.test(address[1])) {
     return {
       scope: "global", category: "communication", key: "preferred_address", label: "偏好称呼",
       value: `称呼我为${address[1]}`, excerpt: text.trim(), confidence: 0.85,

@@ -52,7 +52,6 @@ import {
   evaluatePolicy,
   redactText,
   type AuditTrail,
-  type PolicyAction,
 } from "@savalet/policy-core";
 import {
   LlmGatewayError,
@@ -107,6 +106,7 @@ import {
 } from "./config.ts";
 import {
   OWNER_USER_ID,
+  PUBLIC_GUEST_SCOPE,
   PUBLIC_GUEST_SCOPES,
   activeScopeFor,
   buildGuestContext,
@@ -1456,7 +1456,7 @@ export async function createSavaletServer(
     ...(resolvedOutlineCachePath ? { cache_path: resolvedOutlineCachePath } : {}),
     get_llm: () =>
       options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : llm),
-    get_model_label: () => modelRegistry.resolveLlmTarget("fast")?.model_id ?? config.llm?.fast_model,
+    get_model_label: () => modelRegistry.resolveLlmTarget("fast")?.model ?? config.llm.fast_model,
     now: clock,
   });
   const folderPicker =
@@ -2376,7 +2376,7 @@ export async function createSavaletServer(
         }
       }
     } else {
-      const publicPartition = knowledgeOrg.findPartitionByScope(PUBLIC_GUEST_SCOPES[0]);
+      const publicPartition = knowledgeOrg.findPartitionByScope(PUBLIC_GUEST_SCOPE);
       activePartitionOverrides = publicPartition?.rag_overrides;
     }
     const effectiveRagConfig = ragSettings.resolveRetrieval(activePartitionOverrides);
@@ -3229,7 +3229,7 @@ export async function createSavaletServer(
     knowledgeOrg.syncWithWorkspaces(config.workspaces);
     const partition = knowledgeOrg.findPartitionByWorkspace(workspace.id);
     const ctx = ownerContext({ workspace_id: workspace.id }, "");
-    activeAudit.record(ctx, "workspace.quick_attach" as PolicyAction,
+    activeAudit.record(ctx, "workspace.quick_attach",
       { scope: workspace.visibility }, decisionOf(true, "ALLOWED"));
     sendJson(res, 200, {
       already_existed: false,
@@ -3279,7 +3279,7 @@ export async function createSavaletServer(
     knowledgeOrg.syncWithWorkspaces(config.workspaces);
     const ctx = ownerContext({ workspace_id: workspaceId }, "");
     const meta = { workspace_id: workspaceId, allow_owner_write: nextAllowWrite };
-    activeAudit.record(ctx, "workspace.update_write_policy" as PolicyAction,
+    activeAudit.record(ctx, "workspace.update_write_policy",
       { scope: workspace.visibility }, decisionOf(true, "ALLOWED"));
     emitLog("info", "workspace_write_policy_updated", "工作区写入权限已更新", { ...meta, persisted });
     sendJson(res, 200, {
@@ -3343,7 +3343,7 @@ export async function createSavaletServer(
     knowledgeOrg.syncWithWorkspaces(config.workspaces);
     const ctx = ownerContext({ workspace_id: workspace.id }, "");
     const meta = { workspace_id: workspace.id, reset };
-    activeAudit.record(ctx, "workspace.update_default_notes" as PolicyAction,
+    activeAudit.record(ctx, "workspace.update_default_notes",
       { scope: workspace.visibility }, decisionOf(true, "ALLOWED"));
     emitLog("info", "workspace_default_notes_updated", "默认笔记产出目录已更新", { ...meta, persisted });
     sendJson(res, 200, { ...defaultNotesPayload(), persisted, workspaces: workspaceListPayload() });
@@ -4705,7 +4705,7 @@ export async function createSavaletServer(
       activeAudit.record(
         ctx,
         "workspace.unregister",
-        { partition_id: partitionId, workspace_ids: removedIds },
+        { partition_id: partitionId, workspaces: removedIds.length },
         decisionOf(true, "ALLOWED"),
       );
       sendJson(res, 200, {
@@ -5168,7 +5168,7 @@ export async function createSavaletServer(
         activeAudit.record(
           ctx,
           "profile.user.write",
-          { scope: normalizedScope, category, ...(rawKey ? { key: rawKey } : {}) },
+          { scope: normalizedScope, category },
           decisionOf(true, "ALLOWED"),
         );
         try {

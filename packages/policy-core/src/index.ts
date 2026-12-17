@@ -605,9 +605,38 @@ export function redactToolResult(
 
 // ---------- 不可变审计日志 ----------
 
+/** 已鉴权的管理端事件可记入审计，但不能注册成工具动作或参与授权。 */
+export type AuditAction = PolicyAction
+  | "workspace.register"
+  | "workspace.unregister"
+  | "workspace.quick_attach"
+  | "workspace.update_write_policy"
+  | "workspace.update_default_notes"
+  | "workspace.scan"
+  | "document.read"
+  | "atlas.refresh"
+  | "atlas.patch_node";
+
 export interface AuditTarget {
   scope?: string;
   rel_path?: string;
+  workspace_id?: string;
+  partition_id?: string;
+  doc_id?: string;
+  node_id?: string;
+  entry_id?: string;
+  mode?: string;
+  strategy?: string;
+  action?: string;
+  status?: string;
+  target_status?: string;
+  category?: string;
+  count?: number;
+  workspaces?: number;
+  files?: number;
+  sessions?: number;
+  renamed?: boolean;
+  pinned?: boolean;
 }
 
 export interface AuditEntry {
@@ -616,7 +645,7 @@ export interface AuditEntry {
   session_id: string;
   user_id: string;
   role: ViewerRole;
-  action: PolicyAction;
+  action: AuditAction;
   target: Readonly<AuditTarget>;
   allowed: boolean;
   reason_code: PolicyReasonCode;
@@ -658,13 +687,26 @@ export class AuditTrail {
 
   record(
     ctx: RequestContext,
-    action: PolicyAction,
-    target: PolicyTarget,
+    action: AuditAction,
+    target: AuditTarget,
     decision: PolicyDecision,
   ): Readonly<AuditEntry> {
     const safeTarget: AuditTarget = {};
     if (typeof target?.scope === "string") {
-      safeTarget.scope = target.scope.slice(0, 128);
+      safeTarget.scope = redactText(target.scope.slice(0, 128));
+    }
+    // 仅接受有界标识符、计数和开关。禁止展开调用方的对象或记录用户偏好正文。
+    for (const key of ["workspace_id", "partition_id", "doc_id", "node_id", "entry_id",
+      "mode", "strategy", "action", "status", "target_status", "category"] as const) {
+      const value = target?.[key];
+      if (typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) safeTarget[key] = redactText(value);
+    }
+    for (const key of ["count", "workspaces", "files", "sessions"] as const) {
+      const value = target?.[key];
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) safeTarget[key] = value;
+    }
+    for (const key of ["renamed", "pinned"] as const) {
+      if (typeof target?.[key] === "boolean") safeTarget[key] = target[key];
     }
     if (typeof target?.rel_path === "string") {
       const pathCheck = checkRelativePathSafety(target.rel_path);

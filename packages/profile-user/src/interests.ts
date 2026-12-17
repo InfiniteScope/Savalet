@@ -5,7 +5,7 @@ import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 /** 以条件中的主题匹配任务，不能用例子里的名词反向触发。 */
 export function exampleTopic(text: string): string | null {
   const match = /^(?:以后|平时)?(?:讲解?|解释|学习|讨论)\s*([\p{L}\p{N}][\p{L}\p{N} +#/-]{1,39}?)(?:时|的时候)[，, ]*我(?:更)?(?:习惯|喜欢|偏好)用[\p{L}\p{N} +#/-]{2,64}(?:来理解|作例子|做例子|举例|打比方)[。！!]?$/u.exec(text.trim());
-  return match && !/不要|不再|这次|仅限|不用记/.test(text) ? match[1].trim() : null;
+  return match?.[1] && !/不要|不再|这次|仅限|不用记/.test(text) ? match[1].trim() : null;
 }
 
 export function parseExamplePreference(text: string): ProgrammaticCandidate | null {
@@ -25,7 +25,7 @@ export function parseInterestStatement(message: string): ProgrammaticCandidate |
   const match = /^我(最近|近期|这段时间|目前|一直|长期|平时)?(?:在|很|特别|比较|主要)?(?:(?:关注|研究|学习)(?:的(?:方向|领域)是)?\s*(.+?)|对\s*(.+?)\s*(?:很|特别|比较|非常)?感兴趣|的(?:兴趣|研究方向|关注领域)(?:是|包括)\s*(.+?))[。！!]*$/u.exec(text);
   if (!match) return null;
   if (!match[1] && /^我(?:在)?(?:研究|学习)/.test(text)) return null;
-  const topic = (match[2] ?? match[3] ?? match[4]).trim();
+  const topic = (match[2] ?? match[3] ?? match[4] ?? "").trim();
   if (!/^[\p{L}\p{N}][\p{L}\p{N} .+#、&/-]{1,79}$/u.test(topic) ||
       /(?:不要|不再|不太|不喜欢|不感兴趣|不$|没$|并非|除了|但是|而是|今天|这次|帮我|请你|告诉我|什么|哪些|如何|怎么|是否|为什么|[吗呢吧]|的原因|^一下|^的)/u.test(topic)) return null;
   const recent = /^(最近|近期|这段时间|目前)$/.test(match[1] ?? "");

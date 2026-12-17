@@ -106,7 +106,7 @@ function extractArticle(source: BlogSource, html: string): string {
   // Hugging Face uses <article> for dataset cards. The post itself is in <main>.
   const main = html.match(/<main\b[^>]*>([\s\S]*?)(?:<\/main>|$)/i)?.[1] ?? html;
   const article = source === "huggingface"
-    ? main.split(/<[^<>]*data-target=["'](?:BlogThumbnail|DiscussionEvents)["']/i, 1)[0]
+    ? main.split(/<[^<>]*data-target=["'](?:BlogThumbnail|DiscussionEvents)["']/i, 1)[0] ?? ""
     : main.match(/<article\b[^>]*>([\s\S]*?)(?:<\/article>|$)/i)?.[1] ?? main;
   const cleaned = article.replace(/<h1\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, "<h1>");
   return htmlToMarkdown(cleaned.replace(/<(nav|footer|aside|header)\b[^>]*>[\s\S]*?<\/\1>/gi, ""))
@@ -314,7 +314,10 @@ export class Discovery {
     if (this.closed) return;
     if (this.state.blogs) results.forEach((result, index) => {
       if (result.status === "fulfilled") fresh.push(...result.value);
-      else unavailable_sources.push(BLOG_FEEDS[sources[index]].name);
+      else {
+        const source = sources[index];
+        if (source) unavailable_sources.push(BLOG_FEEDS[source].name);
+      }
     });
     const { items, marks } = this.state;
     const pool = new Map(items.map(p => [p.id, p]));

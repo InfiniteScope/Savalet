@@ -914,8 +914,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
     // 公开作用域永远不能承载私人画像；越权作用域直接拒绝。
     if (scope === "blog-public") return toolError("ACTION_FORBIDDEN");
     if (role === "guest") return toolError("ACTION_FORBIDDEN");
-    const isOwnerLogicalScope =
-      role === "owner" && (scope === "global" || /^domain:[a-z0-9_-]{2,40}$/.test(scope));
+    const isOwnerLogicalScope = scope === "global" || /^domain:[a-z0-9_-]{2,40}$/.test(scope);
     if (!allowedScopes.includes(scope) && !isOwnerLogicalScope) return toolError("SCOPE_FORBIDDEN");
 
     const categoryValue = args.category;
@@ -954,7 +953,6 @@ export function createMcpServer(options: McpServerOptions): McpServer {
       confidence = args.confidence;
     }
 
-    if (role === "guest") return toolError("ACTION_FORBIDDEN");
     const service = options.profile_user;
     if (!service) return toolError("PROFILE_SERVICE_UNAVAILABLE");
 

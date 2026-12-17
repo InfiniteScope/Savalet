@@ -2,11 +2,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import type { EmbeddingPurpose } from "@savalet/contracts";
 import { listenHttp } from "@savalet/contracts/listen";
-import { readEmbedApiKey, type DocumentParserConfig, type SavaletAppConfig } from "./config.ts";
+import type { DocumentParserConfig, SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
 import { parseDocumentBuffer, parserFingerprint } from "./doc-parser.ts";
 import type { SavaletLogger } from "./logger.ts";
-import { resolveGeminiEmbedUrl, type ActiveEmbeddingTarget } from "./model-registry.ts";
+import { configuredEmbeddingTarget, resolveGeminiEmbedUrl, type ActiveEmbeddingTarget } from "./model-registry.ts";
 
 /**
  * 本机回环代理桥（Embedding + 富文档多格式解析）。
@@ -120,13 +120,7 @@ export function createEmbeddingBridgeServer(
   const timeoutMs = Math.max(500, options.timeout_ms ?? DEFAULT_TIMEOUT_MS);
   const resolveTarget = (): ActiveEmbeddingTarget => {
     if (options.resolve_embedding) return options.resolve_embedding();
-    return {
-      protocol: config.embedding.provider === "local_hash" ? "local_hash" : "openai",
-      base_url: config.embedding.base_url,
-      api_key: readEmbedApiKey(config, env) ?? "",
-      model_id: config.embedding.model,
-      dimensions: config.embedding.dimensions,
-    };
+    return configuredEmbeddingTarget(config, env);
   };
   const resolveParser = () =>
     options.resolve_document_parser

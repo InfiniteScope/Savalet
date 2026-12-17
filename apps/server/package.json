@@ -32,7 +32,12 @@
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^6.5.438"
   },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^7.0.2"
+  },
   "scripts": {
-    "test": "node --test \"src/**/*.test.ts\""
+    "test": "node --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
   }
 }

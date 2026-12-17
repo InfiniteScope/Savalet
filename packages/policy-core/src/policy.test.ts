@@ -172,6 +172,20 @@ test("tool content redaction removes server paths, secrets and private metadata"
   assert.notEqual(sanitized.content, result.content);
 });
 
+test("administrative audit actions never grant tool rights and only retain bounded metadata", () => {
+  const ctx = ownerCtx();
+  const audit = new AuditTrail();
+  const target = {
+    partition_id: "pt_notes", workspace_id: "C:/secret/file", workspaces: 2, files: -1,
+    key: "private", value: "personal text", entry_id: "sk-1234567890abcdef123456",
+  };
+  const entry = audit.record(ctx, "workspace.register", target,
+    { allowed: true, reason_code: "ALLOWED", policy_version: POLICY_VERSION });
+  assert.deepEqual(entry.target, { partition_id: "pt_notes", workspaces: 2, entry_id: "<redacted-secret>" });
+  // Simulate a tool specifying an administrative action at runtime.
+  assert.equal(Reflect.apply(evaluatePolicy, null, [ctx, entry.action, {}]).allowed, false);
+});
+
 test("audit trail records immutable decisions without private message text", () => {
   const audit = new AuditTrail({ now: () => new Date("2026-11-18T10:00:00Z") });
   const allowedEntry = audit.record(

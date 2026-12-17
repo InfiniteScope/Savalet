@@ -597,13 +597,24 @@ export async function runEmbeddingProbe(
   }
 }
 
+/** YAML 的 hashing 由 Rust 处理，disabled 仅用词法检索，两者都不需要上游凭据。 */
+export function configuredEmbeddingTarget(
+  config: SavaletAppConfig,
+  env: Record<string, string | undefined>,
+): ActiveEmbeddingTarget {
+  const { provider, model, base_url, dimensions } = config.embedding;
+  if (provider === "hashing" || provider === "disabled") {
+    return { protocol: "local_hash", base_url: "", api_key: "", model_id: "local_hash", dimensions };
+  }
+  return { protocol: "openai", base_url, api_key: readEmbedApiKey(config, env)?.trim() ?? "", model_id: model, dimensions };
+}
+
 function buildSeedState(
   config: SavaletAppConfig,
   env: Record<string, string | undefined>,
   nowIso: string,
 ): PersistedRegistryFile {
   const llmKey = (env[config.llm.api_key_env] ?? env.SAVALET_LLM_API_KEY ?? "").trim();
-  const embedKey = (readEmbedApiKey(config, env) ?? "").trim();
   const providers: StoredProvider[] = [];
   const llmModels: StoredLlmModel[] = [];
   let fastId: string | null = null;
@@ -644,19 +655,14 @@ function buildSeedState(
     }
   }
 
-  const embedProtocol: EmbeddingProtocol =
-    config.embedding.provider === "local_hash" ? "local_hash" : "openai";
+  const target = configuredEmbeddingTarget(config, env);
   const embedding: StoredEmbeddingConfig = {
-    protocol: embedProtocol,
+    ...target,
     provider_name:
-      embedProtocol === "local_hash"
-        ? "本地离线词法回退"
+      target.protocol === "local_hash"
+        ? (config.embedding.provider === "hashing" ? "本地哈希向量" : "仅词法检索")
         : inferProviderNameFromUrl(config.embedding.base_url, "openai"),
-    base_url: config.embedding.base_url,
-    api_key: embedKey,
-    model_id: config.embedding.model,
-    dimensions: config.embedding.dimensions,
-    verified: embedProtocol === "local_hash" || embedKey.length > 0,
+    verified: target.protocol === "local_hash" || target.api_key.length > 0,
     last_tested_at: null,
     last_latency_ms: null,
     last_error: null,
@@ -737,7 +743,8 @@ export function createModelRegistryStore(
           typeof raw.routing?.default_model_id === "string" ? raw.routing.default_model_id : null,
       };
       const embedding: StoredEmbeddingConfig =
-        raw.embedding && typeof raw.embedding.model_id === "string"
+        raw.embedding && typeof raw.embedding.model_id === "string" &&
+        (raw.embedding.source === "user" || seed.embedding.protocol !== "local_hash")
           ? {
               protocol:
                 raw.embedding.protocol === "gemini" || raw.embedding.protocol === "local_hash"

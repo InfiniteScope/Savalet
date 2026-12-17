@@ -12,8 +12,11 @@ export function topicTokens(text: string): Set<string> {
   const tokens = new Set<string>();
   for (const term of terms) {
     if (/^\p{Script=Han}/u.test(term)) {
-      const chars = Array.from(term);
-      for (let i = 1; i < chars.length; i++) tokens.add(chars[i - 1] + chars[i]);
+      let previous = "";
+      for (const char of term) {
+        if (previous) tokens.add(previous + char);
+        previous = char;
+      }
     } else if (term.length > 1 && !STOP_WORDS.has(term) && !/^\d+$/.test(term)) {
       tokens.add(term);
     }

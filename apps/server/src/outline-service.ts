@@ -189,6 +189,7 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
     });
 
     try {
+      const model = options.get_model_label?.();
       const response = await llm.generate(
         {
           stable_prefix: [
@@ -235,7 +236,7 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
         content_hash: outline.content_hash,
         l0_summary: l0,
         node_summaries: nodeSummaries,
-        ...(options.get_model_label?.() ? { model: options.get_model_label() } : {}),
+        ...(model ? { model } : {}),
         updated_at: clock().toISOString(),
       };
       entries.set(cacheKey(outline.doc_id, outline.content_hash), cached);

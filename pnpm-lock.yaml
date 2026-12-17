@@ -108,6 +108,13 @@ importers:
       pdfjs-dist:
         specifier: ^6.5.438
         version: 6.5.438
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.5
+        version: 24.19.5
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
 
   apps/web-console:
     dependencies:
