@@ -2810,6 +2810,72 @@ test("listening and terse edits stay conversational even with a workspace and av
   assert.ok(!isConversationalFollowUp(ownerCtx("那第二个呢？")));
 });
 
+test("short contextual edits and listening need only one reply, with no planner, retrieval or tools", async () => {
+  const previous = "方案一：两项各 40 分钟。\n方案二：先写 50 分钟，再读 30 分钟。";
+  const session_window = { recent_turns: 1, recent_messages: [
+    { role: "user" as const, content: "怎样安排 80 分钟的读写练习？" },
+    { role: "assistant" as const, content: previous },
+  ] };
+  for (const message of [
+    "我喜欢第二项。保留这个顺序，分成三行。",
+    "用第二套吧。只有 60 分钟了，缩短第一段，按执行顺序写。",
+    "等等，地点改到四楼，其他都不变。",
+    "再短点，只给我改完那句话。",
+    "你确定？我算出来是 70。",
+    "改了五遍又改回第一版，就想跟你吐槽两句，不用帮我想办法。",
+    "终于把那个测试跑完了，看到结果的一瞬间我笑出声了。",
+    "倒也不生气，觉得有点好笑。",
+  ]) {
+    const llm = new MockLlmGateway({ replies: [{ text: "明白了。" }] });
+    const answer = await handleRequest({ ...ownerCtx(message), session_window }, {
+      ipc: makeDataset(), llm, allowWorkEscalation: true,
+    });
+    assert.equal(llm.callCount, 1, message);
+    const call = llm.calls[0]!;
+    assert.equal(call.options.tools, undefined, message);
+    assert.equal(call.envelope.history?.at(-1)?.content, previous);
+    assert.ok(!answer.trace?.some(t => t.tool_name === "ipc.searchIndex"));
+    const prefix = call.envelope.stable_prefix.join("\n");
+    assert.ok(!prefix.includes(message));
+    if (message.includes("执行顺序")) assert.match(prefix, /原时长.*执行顺序.*原排列/);
+  }
+  for (const message of [
+    "选第二项，执行它。", "我喜欢第二套，帮我搜索论文。", "选第二项，记住这个偏好。",
+    "其他不变，保存到 notes.md", "第二套方案出自我的哪份资料？",
+    "我喜欢第二个，请打开目录。", "我喜欢第二个，请发给客户。",
+    "你确定？我算出来是 45，联网核实一下。",
+  ]) assert.ok(!isConversationalFollowUp({ ...ownerCtx(message), session_window }), message);
+  assert.ok(!isConversationalFollowUp({ ...ownerCtx("我喜欢第二个，能展开说吗？"), session_window: replyWindow }));
+  assert.ok(!isConversationalFollowUp({ ...ownerCtx("保留第二个，其他不变。"), session_window, strict_grounding: true }));
+});
+
+test("explicit bare integer answers are local, exact and never capture ambiguous inputs", async () => {
+  const { exactIntegerReply, isCasualShare } = await import("./dialogue.ts");
+  const llm = new MockLlmGateway({ replies: [{ text: "unexpected" }] });
+  for (const [message, value] of [
+    ["换个话题，17 乘 23 是多少？只写数字。", "391"], ["13 减去 13，只输出结果", "0"],
+    ["-15 ÷ 3 = 只给答案", "-5"], ["999999999999999999 + 1，只返回最终结果", "1000000000000000000"],
+  ] as const) {
+    const answer = await handleRequest(ownerCtx(message), { ipc: makeDataset(), llm });
+    assert.equal(answer.route, "DIRECT_QUERY");
+    assert.equal(answer.text, value);
+    assert.ok(!answer.trace?.length);
+  }
+  assert.equal(llm.callCount, 0);
+  for (const message of ["3 除以 0，只给数字", "1 ÷ 3，只给结果", "2026-12-17", "1+2*3，只给结果",
+    "11+23，解释每一步", "帮我运行 1+2，只给结果", "根据我的草稿，4+5，只给结果"]) {
+    assert.equal(exactIntegerReply(ownerCtx(message)), undefined, message);
+  }
+  const ctx = ownerCtx("1+2，只给数字");
+  assert.equal(exactIntegerReply({ ...ctx, strict_grounding: true }), undefined);
+  assert.equal(exactIntegerReply({ ...ctx, interaction_mode: "work" }), undefined);
+  assert.equal(exactIntegerReply(guestCtx(ctx.message)), undefined);
+  for (const message of ["终于有点开心了，可你能帮我查一下笔记吗？", "就想吐槽一下，先帮我打开文件。",
+    "我只想说说，你觉得怎么办？", "就想跟你说说，顺便搜一下最新进展。"]) {
+    assert.equal(isCasualShare(ownerCtx(message)), false, message);
+  }
+});
+
 test("a self-contained schedule uses the supplied budget without invoking a planner or looking up private records", async () => {
   for (const message of ["我有三门课要复习，只有两小时，给我两个分配方案，每个一句话。", "每天30分钟，怎么安排吉他练习？"]) {
     const llm = new MockLlmGateway({ replies: [{ text: "安排好了。" }] });

@@ -2,7 +2,10 @@
 
 本目录用于独立评测与对照验证。标准基线与个性化评测各自运行，真实模型调用仅在显式启用时执行。
 
-## 检索与 Work 实测
+<a id="检索与-work-实测"></a>
+## 检索、对话与 Work 实测
+
+- [日常对话和外部客户端实测](runners/reports/conversation-2026-12-18.md)包含 13 道日常追问与 OpenCode、DSH 的偏好读取对照。`node eval/runners/run-chat.ts --live` 使用真实模型和合成上文，按配置计费。
 
 在仓库根目录运行 `cargo build --release -p savaletd`。下列脚本会启动单独的回环服务，临时数据库与运行结果保存在 `target/`，不挂载个人工作区。
 

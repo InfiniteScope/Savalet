@@ -55,16 +55,62 @@ export function isTimeBoxedPlan(ctx: RequestContext): boolean {
     /怎么(?:分配|安排|规划)|(?:帮我|给我|能否|如何|请).{0,14}(?:方案|分配|计划|安排|规划)/.test(text);
 }
 
+// These short messages can be answered from the conversation alone. Unknown
+// requests still go through the planner. Never use sentiment to veto an action.
+const EXTERNAL_ACTION = /https?:|查阅|帮我查|查一下|查找|检索|搜索|搜一下|核实|对照原文|引用|最新|联网|网上|打开|下载|保存|写入|执行(?!顺序|次序)|运行|安排提醒|提醒我|预约|记住|记下|发给|发送|发到|提交|删除|文件|目录|文档|知识库|笔记|日记|工作区|代码库|画像|偏好/i;
+
+export function isCasualShare(ctx: RequestContext): boolean {
+  if (ctx.strict_grounding || ctx.interaction_mode === "work" || ctx.session_window?.attachments_context) return false;
+  const text = ctx.message.trim();
+  if (!text || text.length > 180 || /[?？]|请你|(?<!不用|不必|无需)帮我|教我|怎么|如何|能否|能不能|建议一下|给我|为什么|是否|要不要|吗\s*[。！!…]*$/.test(text) ||
+      referencesLocalMaterial(text) || EXTERNAL_ACTION.test(text)) return false;
+  // Explicit listening, or a short personal update that ends in an emotion.
+  if (/(?:只|就)(?:是)?想(?:跟你|和你|找个人)?(?:吐槽|说说|聊聊)|听我(?:说说|吐槽)(?:就好|就行)|不想听建议/.test(text)) return true;
+  return /^(?:我|最近|今天|刚|终于|总算|好不容易|可算|倒也).*(?:笑出声|好笑|挺开心|太高兴|开心死|松了口气|有成就感|特别沮丧|有点难过|挺失落)(?:了|啊|呀|呢)?[！!。…~～]*$/.test(text);
+}
+
+export function editsPreviousReply(text: string, previous: string): boolean {
+  if (EXTERNAL_ACTION.test(text)) return false;
+  // A choice only refers back if a list or alternatives were actually offered.
+  const choice = /第\s*[一二三四五六七八九十\d]+\s*(?:个|项|套|种|版|条|步|段|点|组|款)|(?:方案|选项)\s*[一二三四五六七八九十\dA-Z]/i;
+  if (choice.test(text) && /(?:^|\n)\s*(?:[*-]\s+|\d+[)）.、])|(?:方案|选项)\s*[一二三四五六七八九十\dA-Z]|第一[个种套步版]/i.test(previous) &&
+      /喜欢|就用|选择|选了|保留|继续|换成|只剩|缩短|展开|具体|细化|怎么做|讲讲|解释|[呢吧]/.test(text)) return true;
+  if (/(?:其他|其它|其余|剩下的)(?:都)?(?:不变|别改|照旧|保持)|只(?:给我|输出|发)(?:改完|修改后|润色后)(?:的|那)|^(?:请)?(?:再|稍微)(?:短|长|简短|精简|具体|详细|口语化)(?:点|些|一点|一些)/.test(text)) return true;
+  return /^(?:你确定|确定吗|你算错了|算错了吧|不对吧)[？?，,。\s]/.test(text) &&
+    /(?:我(?:觉得|认为|算|记得)|应该|明明|难道|怎么会).{0,16}\d/.test(text) && /\d/.test(previous);
+}
+
+// Only literal two-integer questions asking for a bare result. Do not interpret
+// code, dates, units, multi-step word problems, rounded division or expressions.
+export function exactIntegerReply(ctx: RequestContext): string | undefined {
+  if (ctx.viewer.role !== "owner" || ctx.interaction_mode === "work" || ctx.strict_grounding ||
+      ctx.session_window?.attachments_context || ctx.message.length > 100) return;
+  const match = /^(?:换个话题[，,。]\s*)?(?:(?:请|帮我)?(?:算一下|算算)\s*)?(-?\d{1,18})\s*(加上?|减去?|乘以?|除以|[+\-*×÷])\s*(-?\d{1,18})\s*(?:等于多少|是多少|等于几|多少|=)?[？?。 ，,]*只(?:需|要)?(?:给我?|写|输出|返回|答)(?:最终)?(?:结果|数字|答案)[。！!？?]*$/u.exec(ctx.message.trim());
+  if (!match) return;
+  const a = BigInt(match[1]!);
+  const b = BigInt(match[3]!);
+  switch (match[2]![0]) {
+    case "加": case "+": return String(a + b);
+    case "减": case "-": return String(a - b);
+    case "乘": case "×": case "*": return String(a * b);
+    case "除": case "÷": return b !== 0n && a % b === 0n ? String(a / b) : undefined;
+  }
+}
+
 // This is the current turn's job. It must not be learned as an enduring trait.
 const TURN_RULES: Record<ConversationMode, string> = {
-  small_talk: "日常聊天，未检索资料。问候时不报功能清单。倾听时用对方自己的用词，宁可少说，也别替对方补全故事。",
-  follow_up: "只回应这轮新增的问题，默认两三句。结合上轮回答理解指代，沿用没变的限制。给出安排前核对总量，附加步骤也算在预算内。条件变了就舍弃不合适的旧建议。纠错只给更正和一句理由，只问一个例子时用一个具体场景讲清就停。要求详述时再展开。",
+  small_talk: "日常聊天，未检索资料。跟着对方此刻的语气聊，回应一个具体细节。分享喜事就一起高兴，吐槽时别急着分析。对方纠正了你的理解就跟着改。别替人定性感受或得失，不强行找好处、不复述整句话、不报功能清单。",
+  follow_up: "只回应这轮新增的问题，默认两三句。用户选了一个方案，就只展开选中的那个。以最近一次更正为准，保留没改的名称、数值、先后和限制。改写只交付成稿，纠错给依据，只问一个例子就用一个具体场景讲清。",
   no_lookup: "本轮按要求不查资料、不执行操作。结合当前对话和用户提供的附件回答，缺少必要信息时说明缺口。",
-  planning: "按要求的方案数和篇幅直接给安排。统一时间单位，逐段扣减预算，最后一项只用剩余时间。用连续的起止时间或简单比例，确保每段衔接、终点符合总时长。没有要求时省去额外的休息、准备和收尾。优先级未知时，说明如何选，别假定实际权重。",
+  planning: "按要求的方案数和篇幅直接给安排。按执行顺序写，每项紧跟时长。统一时间单位，逐段扣减预算，最后一项只用剩余时间，核对总时长。没要求就不额外加休息或收尾。优先级未知时说清选择依据。",
   provided_text: "只分析用户在本轮贴出的内容，明确结论的适用范围。没有查到对应原文，不能声称看过笔记或补写其中的内容。",
   general_fallback: "没有找到相关本地记录。根据用户给出的材料和常识回答，不声称读过未提供的文件。闲聊、改写或推理时不必汇报检索过程。",
 };
 
-export function conversationInstruction(mode: ConversationMode): string {
-  return TURN_RULES[mode] + " 本轮没有可引用的证据编号。";
+export function conversationInstruction(mode: ConversationMode, ctx?: RequestContext): string {
+  const timing = mode === "follow_up" && ctx &&
+    /[0-9一二两三四五六七八九十半]\s*(?:分钟|小时|天|周)|时长|用时/.test(ctx.message + (ctx.session_window?.recent_messages?.at(-1)?.content ?? ""))
+    ? " 先把每项和原时长对应好。有明确的执行顺序就遵守，否则沿用原排列。只改受新条件影响的部分。每项标明时长，细分后核对总量，末尾不重复报数。"
+    : "";
+  return TURN_RULES[mode] + timing + " 本轮没有可引用的证据编号。";
 }

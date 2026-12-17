@@ -87,7 +87,7 @@ budget:
 
 | 值 | 含义 | 默认模型档位 |
 |---|---|---|
-| `DIRECT_QUERY` | 直接查询日期、标签、统计、清单等结构化记录。 | `none`（0 次模型调用） |
+| `DIRECT_QUERY` | 直接查询日期、标签、统计、清单等结构化记录。Chat 主人明确只要结果的双整数加减乘与整除也可本地直出，附件、严格知识库模式和 Work 除外。 | `none`（0 次模型调用） |
 | `LOCAL_RAG` | Rust 混合检索 + 行号切片续读后单次生成回答。 | `fast` 或 `main` |
 | `CORPUS_PROFILE` | 读取 `corpus_profile` 并抽样代表原文核对后归纳。 | `main` |
 | `WEB_SEARCH` | 提取本地特征后调用 `web-tools` 安全抓取/检索，分栏作答。 | `fast` / `main` |

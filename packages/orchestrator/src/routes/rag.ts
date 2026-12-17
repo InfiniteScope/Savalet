@@ -3,7 +3,7 @@ import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { GatewayResponse, GatewayToolSpec, PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import { budgetForRoute, hasReplyContext, isSmallTalkMessage, referencesLocalMaterial } from "@savalet/router";
-import { conversationInstruction, type ConversationMode, type DialogueMode } from "../dialogue.ts";
+import { conversationInstruction, editsPreviousReply, type ConversationMode, type DialogueMode } from "../dialogue.ts";
 import {
   EMPTY_OWNER_PROFILE_CONTEXT,
   expandOwnerQueryWithAliases,
@@ -182,7 +182,7 @@ export function isConversationalFollowUp(ctx: RequestContext): boolean {
   const previous = ctx.session_window?.recent_messages?.at(-1)?.content;
   const clauses = text.split(/[?？。]+/).map((part) => part.trim()).filter(Boolean);
   const edit = clauses.length > 0 && clauses.length <= 2 && clauses.every((part) => REVISE_REPLY.test(part));
-  return !!(anchor && previous?.includes(anchor)) || edit ||
+  return !!(anchor && previous?.includes(anchor)) || edit || editsPreviousReply(text, previous ?? "") ||
     REACTION.test(text) || RESTATE.test(text);
 }
 
@@ -258,7 +258,7 @@ async function generateConversationalAnswer(
     stable_prefix: [
       ...buildSystemRules(role, { strict_grounding: ctx.strict_grounding === true }),
       ...ownerProfile.core_prefix,
-      conversationInstruction(mode),
+      conversationInstruction(mode, ctx),
       MARKDOWN_ANSWER_INSTRUCTION,
       ...checkpointPrefix,
     ],

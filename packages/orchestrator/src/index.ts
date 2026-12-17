@@ -10,7 +10,7 @@ import type {
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
 import { UsageMeter } from "@savalet/llm-gateway";
 import { budgetForRoute, decideRouteByRules, hasReplyContext, isSmallTalkMessage, namedFileTask, planRoute } from "@savalet/router";
-import { isTimeBoxedPlan, type DialogueMode } from "./dialogue.ts";
+import { exactIntegerReply, isCasualShare, isTimeBoxedPlan, type DialogueMode } from "./dialogue.ts";
 import { handleAgentLoop } from "./routes/agent-loop.ts";
 import { handleDirectQuery } from "./routes/direct.ts";
 import {
@@ -197,12 +197,14 @@ export async function handleRequest(
 
   const meter = new UsageMeter();
   const capability = webCapabilityReply(ctx, deps);
+  const arithmetic = exactIntegerReply(ctx);
+  const directText = capability ?? arithmetic;
   const fileTask = ctx.viewer.role === "owner" ? namedFileTask(ctx.message) : undefined;
   let decision: RouteDecision;
   let dialogue: DialogueMode | undefined;
   try {
-    if (capability) {
-      decision = { route: "DIRECT_QUERY", planner: "rule", reason: "查询当前会话联网权限",
+    if (directText !== undefined) {
+      decision = { route: "DIRECT_QUERY", planner: "rule", reason: arithmetic !== undefined ? "直接计算整数结果" : "查询当前会话联网权限",
         needs_web: false, budget: budgetForRoute("DIRECT_QUERY") };
     } else if (webOnlyClause(ctx)) {
       decision = { route: "WEB_SEARCH", planner: "rule", reason: "仅检索明确指定的公开主题",
@@ -247,6 +249,9 @@ export async function handleRequest(
             needs_web: false,
             budget: { ...budgetForRoute("AGENT_LOOP"), max_steps: 6 },
           };
+    } else if (ruleRoute.route === "LOCAL_RAG" && isCasualShare(ctx) && !fileTask && !requestsLocalLookup(ctx.message)) {
+      dialogue = "small_talk";
+      decision = { ...ruleRoute, reason: "日常分享或倾诉，仅使用当前对话" };
     } else if (ruleRoute.route === "LOCAL_RAG" && isTimeBoxedPlan(ctx) && !requestsLocalLookup(ctx.message)) {
       dialogue = "planning";
       decision = { ...ruleRoute, planner: "rule", reason: "根据本轮给定的目标和时长规划" };
@@ -287,8 +292,8 @@ export async function handleRequest(
   try {
     const outcome: RouteOutcome = deps.signal?.aborted
       ? { text: "本次请求已取消。", evidence_ids: [], content_version: "none", warnings: ["ABORTED"] }
-      : capability
-        ? { text: capability, evidence_ids: [], content_version: "none", warnings: [] }
+      : directText !== undefined
+        ? { text: directText, evidence_ids: [], content_version: "none", warnings: [] }
         : await dispatchRoute(ctx, traceDeps, decision, meter, start, dialogue);
 
     // 仅在主人非直出且非显式记忆对话后，基于主人原始输入提炼隐式偏好草稿（绝不传入网页/文章原文）。
