@@ -17,6 +17,7 @@ import {
   bootstrapAuth,
   closeDesktopWindow,
   compactPersistedSession,
+  cancelApproval,
   confirmNote,
   confirmDesktopVerification,
   createKnowledgeGroup,
@@ -117,6 +118,7 @@ import type {
   ManualProfileInput,
   ModelRegistrySnapshot,
   PartitionRagOverrides,
+  ApprovalReceipt,
   PendingApproval,
   PersistedSessionMessage,
   ProfileEntry,
@@ -155,7 +157,7 @@ import {
 } from "./lib/getting-started-host.ts";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import { TerminalDock } from "./components/TerminalDock.tsx";
-import { writeFailureLabel } from "./lib/writeFailure.ts";
+import { chatWarnings } from "./lib/chatWarnings.ts";
 import { ChatFeedback } from "./components/ChatFeedback.tsx";
 import {
   ApprovalDialog,
@@ -2569,8 +2571,29 @@ export function App() {
     [exportScope, includeDrafts, showToast],
   );
 
+  const settleApproval = useCallback((receipt: ApprovalReceipt, verification?: string) => {
+    if (receipt.message_id) {
+      patchMessage(receipt.message_id, message => {
+        const trace = message.trace?.map(step =>
+          step.tool_name === receipt.tool_name && step.call_id === receipt.call_id && step.status === "pending_approval"
+            ? { ...step, status: receipt.status, result_summary: receipt.summary, preview: undefined }
+            : step,
+        );
+        return {
+          text: verification ? receipt.text + "\n\n" + verification : receipt.text,
+          trace,
+          warnings: trace?.some(step => step.status === "pending_approval")
+            ? message.warnings : message.warnings.filter(code => code !== "APPROVAL_REQUIRED"),
+        };
+      });
+    }
+    setApproval(null);
+    setApprovalStatus("");
+    window.requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
+  }, [patchMessage]);
+
   const handleConfirmNote = useCallback(async (): Promise<void> => {
-    if (!approval) return;
+    if (!approval || approvalBusy) return;
     if (!isOwner) {
       setApprovalStatus("需要主人身份才能确认此操作；请先完成登录。");
       return;
@@ -2580,10 +2603,11 @@ export function App() {
       approval.tool_name === "verifier.run_script" ||
       approval.approval_kind === "verifier_run" ||
       approval.arguments?.approval_kind === "verifier_run";
-    setApprovalStatus(isVerifier ? "正在桌面沙箱中运行验证…" : "正在提交确认…");
+    setApprovalStatus(language === "en" ? "Processing…" : isVerifier ? "正在运行验证…" : "正在写入…");
     try {
       const args = approval.arguments ?? {};
       let confirmation: string;
+      let receipt: ApprovalReceipt | undefined;
       const boundApprovalId =
         typeof approval.approval_id === "string" && approval.approval_id.length > 0
           ? { approval_id: approval.approval_id }
@@ -2606,6 +2630,7 @@ export function App() {
             : {}),
         };
         const res = await confirmDesktopVerification(verifierPayload);
+        receipt = res.approval_receipt;
         const cmdLabel =
           res.command_preview ||
           String(approval.command_preview ?? args.command_preview ?? args.runner ?? "verifier");
@@ -2633,9 +2658,14 @@ export function App() {
             ? { ...args, ...boundApprovalId, mode: "patch" }
             : { ...args, ...boundApprovalId },
         );
+        receipt = result.approval_receipt;
         confirmation = result.backup_path
           ? `已修订受控文件：${result.rel_path ?? "-"}\n\n原文件备份：${result.backup_path}`
           : `已写入受控文件：${result.rel_path ?? "-"}（${result.bytes_written ?? 0} 字节）。`;
+      }
+      if (receipt?.message_id) {
+        settleApproval(receipt, isVerifier ? confirmation : undefined);
+        return;
       }
       setApproval(null);
       setApprovalStatus("");
@@ -2651,19 +2681,39 @@ export function App() {
           warnings: [],
         },
       ]);
-      showToast(isVerifier ? "桌面沙箱验证已完成。" : "受控写入已完成。");
+      showToast(receipt?.summary ?? (isVerifier ? "验证已结束。" : "已写入。"));
     } catch (error) {
+      if (error instanceof ApiError && error.receipt) {
+        settleApproval(error.receipt);
+        return;
+      }
       setApprovalStatus(describeError(error, isVerifier ? "验证被拒绝或失败" : "写入被拒绝或失败"));
     } finally {
       setApprovalBusy(false);
     }
-  }, [approval, isOwner, showToast]);
+  }, [approval, approvalBusy, isOwner, language, settleApproval, showToast]);
 
-  const handleCancelApproval = useCallback(() => {
-    setApproval(null);
-    setApprovalStatus("");
-    showToast("已取消写入，未落盘。");
-  }, [showToast]);
+  const handleCancelApproval = useCallback(async () => {
+    if (!approval || approvalBusy) return;
+    if (!approval.approval_id) {
+      setApproval(null);
+      setApprovalStatus("");
+      return;
+    }
+    setApprovalBusy(true);
+    try {
+      settleApproval(await cancelApproval(approval.approval_id));
+    } catch (error) {
+      setApproval(null);
+      setApprovalStatus("");
+      const expired = error instanceof ApiError && error.code === "APPROVAL_EXPIRED";
+      showToast(expired
+        ? (language === "en" ? "Request expired. Check the target before trying again." : "提案已过期，请核对目标后再试。")
+        : (language === "en" ? "No cancellation receipt. Check the result." : "未收到取消回执，请核对执行结果。"), "error");
+    } finally {
+      setApprovalBusy(false);
+    }
+  }, [approval, approvalBusy, language, settleApproval, showToast]);
 
   // ---------- 派生数据 ----------
   const activeEvidences = useMemo<EvidenceSummary[]>(() => {
@@ -3812,6 +3862,8 @@ export function App() {
                                     thinkingStartedAt={message.thinkingStartedAt}
                                     thinkingDurationMs={message.thinkingDurationMs}
                                     trace={message.trace ?? []}
+                                    streaming={!!message.streaming}
+                                    en={language === "en"}
                                     defaultExpanded={uiPrefs.auto_expand_trace}
                                   />
 
@@ -3831,42 +3883,11 @@ export function App() {
 
                                   {message.warnings.length > 0 ? (
                                     <div className="v2-warning-strip">
-                                      {message.warnings
-                                        .filter((w, idx, arr) => {
-                                          // 站外检索结果会同时带两个同义提示码，界面上合并展示为一条温和中文提示。
-                                          if (
-                                            w === "WEB_SEARCH_RESULTS_UNTRUSTED" &&
-                                            arr.includes("EXTERNAL_EVIDENCE_UNTRUSTED")
-                                          ) {
-                                            return false;
-                                          }
-                                          return arr.indexOf(w) === idx;
-                                        })
-                                        .map((w) => {
-                                          const isInfo =
-                                            w === "GENERAL_KNOWLEDGE_FALLBACK" ||
-                                            w === "WEB_SEARCH_UNAVAILABLE" ||
-                                            w === "EXTERNAL_EVIDENCE_UNTRUSTED" ||
-                                            w === "WEB_SEARCH_RESULTS_UNTRUSTED";
-                                          const label =
-                                            w === "GENERAL_KNOWLEDGE_FALLBACK"
-                                              ? "通用知识回答 · 未命中本地文档"
-                                              : w === "WEB_SEARCH_UNAVAILABLE"
-                                                ? "站外实时检索暂不可用"
-                                                : w === "EXTERNAL_EVIDENCE_UNTRUSTED" ||
-                                                    w === "WEB_SEARCH_RESULTS_UNTRUSTED"
-                                                  ? "含外部资料，请核对来源"
-                                                  : writeFailureLabel(w, message.trace);
-                                          return (
-                                            <span
-                                              key={w}
-                                              className={isInfo ? "v2-pill-tag info" : "v2-pill-tag draft"}
-                                              title={w}
-                                            >
-                                              {label}
-                                            </span>
-                                          );
-                                        })}
+                                      {chatWarnings(message.warnings, message.trace).map(({ code, label, info }) => (
+                                        <span key={code} className={info ? "v2-pill-tag info" : "v2-pill-tag draft"} title={code}>
+                                          {label}
+                                        </span>
+                                      ))}
                                     </div>
                                   ) : null}
 
@@ -4024,14 +4045,6 @@ export function App() {
                       })
                     )}
 
-                    {/* Controlled-Write Pending Approval Card */}
-                    {approval ? (
-                      <div className="v2-approval-inline">
-                        <div className="v2-approval-banner">
-                          <span>待确认写入 · 仅限已授权的笔记库</span>
-                        </div>
-                      </div>
-                    ) : null}
                   </div>
                 </div>
 
@@ -4464,10 +4477,12 @@ export function App() {
 
       <ApprovalDialog
         approval={approval}
+        en={language === "en"}
+        workspace={workspaces.find(item => item.id === approval?.arguments?.workspace_id)}
         busy={approvalBusy}
         status={approvalStatus}
         onConfirm={() => void handleConfirmNote()}
-        onCancel={handleCancelApproval}
+        onCancel={() => void handleCancelApproval()}
       />
     </div>
   );

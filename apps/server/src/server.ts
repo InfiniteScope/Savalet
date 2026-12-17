@@ -87,6 +87,7 @@ import {
   executeApprovedNotePatch,
   RESEARCH_AGENT_PLUGIN_ID,
   RESEARCH_PATCH_TOOL,
+  type NotePatchArgs,
   type ResearchAgentServices,
 } from "@savalet/plugin-research-agent";
 import {
@@ -147,7 +148,6 @@ import {
   type AppServices,
   type ChatModelOverride,
   type ChatPermissionMode,
-  type PendingApproval,
   type PluginRuntime,
 } from "./runtime.ts";
 import {
@@ -179,6 +179,7 @@ import {
   type CompactionCheckpoint,
   type SessionContextStats,
 } from "./sessions.ts";
+import { createApprovalRegistry } from "./approvals.ts";
 import {
   createAgentTelemetryStore,
   type AgentTelemetryRange,
@@ -1839,82 +1840,14 @@ export async function createSavaletServer(
     return update;
   }
 
-  interface StoredApprovalRecord {
-    approval_id: string;
-    tool_name: string;
-    owner_user_id: string;
-    session_id: string;
-    fingerprint: string;
-    expected_sha256?: string;
-    created_at: number;
-    consumed: boolean;
-    cached_response?: { status: number; body: Record<string, unknown> };
-  }
-  const APPROVAL_TTL_MS = 15 * 60_000;
-  const MAX_STORED_APPROVALS = 500;
-  const pendingApprovalRegistry = new Map<string, StoredApprovalRecord>();
-
-  function approvalFingerprint(toolName: string, args: Record<string, unknown>): string {
-    const normalized: Record<string, unknown> = {};
-    for (const key of Object.keys(args).sort()) {
-      if (key === "approval_id" || key === "diff_preview" || key === "expected_sha256") continue;
-      const val = args[key];
-      if (val !== undefined) normalized[key] = val;
-    }
-    return createHash("sha256")
-      .update(`${toolName}\u0000${JSON.stringify(normalized)}`)
-      .digest("hex");
-  }
-
-  const CONFIRMABLE_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
-    LOCAL_NOTES_TOOL_NAME,
-    RESEARCH_PATCH_TOOL,
-    VERIFIER_RUN_TOOL,
-  ]);
-
-  function registerPendingApprovals(
-    ownerUserId: string,
-    sessionId: string,
-    approvals: PendingApproval[],
-  ): PendingApproval[] {
-    const cutoff = now() - APPROVAL_TTL_MS;
-    for (const [id, rec] of pendingApprovalRegistry.entries()) {
-      if (rec.created_at < cutoff) pendingApprovalRegistry.delete(id);
-    }
-    return approvals.map((approval) => {
-      if (!CONFIRMABLE_APPROVAL_TOOLS.has(approval.tool_name)) {
-        return approval;
-      }
-      const approvalId = `apr_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-      const expectedSha =
-        typeof approval.expected_sha256 === "string" && approval.expected_sha256.length > 0
-          ? approval.expected_sha256
-          : typeof approval.arguments?.expected_sha256 === "string" &&
-              approval.arguments.expected_sha256.length > 0
-            ? approval.arguments.expected_sha256
-            : undefined;
-      pendingApprovalRegistry.set(approvalId, {
-        approval_id: approvalId,
-        tool_name: approval.tool_name,
-        owner_user_id: ownerUserId,
-        session_id: sessionId,
-        fingerprint: approvalFingerprint(approval.tool_name, approval.arguments ?? {}),
-        ...(expectedSha ? { expected_sha256: expectedSha } : {}),
-        created_at: now(),
-        consumed: false,
-      });
-      while (pendingApprovalRegistry.size > MAX_STORED_APPROVALS) {
-        const oldestKey = pendingApprovalRegistry.keys().next().value;
-        if (!oldestKey) break;
-        pendingApprovalRegistry.delete(oldestKey);
-      }
-      return {
-        ...approval,
-        approval_id: approvalId,
-      };
-    });
-  }
-
+  const approvalRegistry = createApprovalRegistry({
+    now, sessions: sessionStore,
+    workspaceRoot: (id) => {
+      const workspace = config.workspaces.find(item => item.id === id);
+      return workspace ? workspaceRoot(workspace, options.cwd) : undefined;
+    },
+    onHistoryError: () => emitLog("warn", "approval_history_failed", "操作已有结果，本次回执未能保存到对话。"),
+  });
   function extractWriteErrorDetail(value: unknown): Record<string, unknown> | undefined {
     if (!value || typeof value !== "object" || !("error_detail" in value)) return undefined;
     const raw = (value as { error_detail?: unknown }).error_detail;
@@ -2814,11 +2747,8 @@ export async function createSavaletServer(
       res.off("close", onResponseClosed);
     }
 
-    const rawApprovals: PendingApproval[] = owner ? capturing.takePendingApprovals() : [];
-    if (!owner) capturing.takePendingApprovals();
-    const approvals: PendingApproval[] = owner
-      ? registerPendingApprovals(ctx.viewer.user_id, ctx.session_id, rawApprovals)
-      : [];
+    const rawApprovals = capturing.takePendingApprovals();
+
     if (!owner) {
       addGuestTokens(answer.usage.input_tokens + answer.usage.output_tokens);
     }
@@ -2868,6 +2798,9 @@ export async function createSavaletServer(
       }
     }
 
+    const approvals = owner
+      ? approvalRegistry.register(ctx.viewer.user_id, ctx.session_id, sessionContext?.assistant_message_id, rawApprovals)
+      : [];
     const modeFields = {
       interaction_mode: answer.interaction_mode ?? interactionMode,
       ...(answer.escalated_to_work
@@ -3768,6 +3701,15 @@ export async function createSavaletServer(
       return handleDesktopPty(req, res, url);
     }
 
+    if (path === "/api/admin/approvals/cancel") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      const body = await readJsonBody(req, 1024);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      const reply = approvalRegistry.cancel(ownerContext({}, "").viewer.user_id, body.value.approval_id);
+      return sendJson(res, reply.status, reply.body);
+    }
+
     if (path === "/api/admin/verifier/confirm") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       if (!requireDesktopAdmin(req, res, DESKTOP_VERIFIER_PLUGIN_ID)) return;
@@ -3775,23 +3717,11 @@ export async function createSavaletServer(
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       if (!runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID)) return sendFailure(res, 403, "PLUGIN_DISABLED");
       const ctx = ownerContext({}, "");
-      const approvalId = typeof body.value.approval_id === "string" ? body.value.approval_id.trim() : "";
-      let boundApproval: StoredApprovalRecord | undefined;
-      if (approvalId.length > 0) {
-        boundApproval = pendingApprovalRegistry.get(approvalId);
-        if (!boundApproval || now() - boundApproval.created_at > APPROVAL_TTL_MS || boundApproval.tool_name !== VERIFIER_RUN_TOOL) {
-          return sendFailure(res, 410, "APPROVAL_EXPIRED");
-        }
-        if (boundApproval.consumed && boundApproval.cached_response) {
-          return sendJson(res, boundApproval.cached_response.status, boundApproval.cached_response.body);
-        }
-        if (boundApproval.fingerprint !== approvalFingerprint(VERIFIER_RUN_TOOL, body.value)) {
-          return sendFailure(res, 409, "APPROVAL_MISMATCH");
-        }
-      }
-      const params = body.value as unknown as VerifierRunParams;
+      const { entry: boundApproval, reply } = approvalRegistry.begin(ctx.viewer.user_id, VERIFIER_RUN_TOOL, body.value);
+      if (reply) return sendJson(res, reply.status, reply.body);
+      const { approval_id: _id, ...params } = body.value;
       const result = await executeApprovedVerification(ctx, options.ipc, {
-        ...params,
+        ...(params as unknown as VerifierRunParams),
         ...(boundApproval?.expected_sha256 ? { expected_sha256: boundApproval.expected_sha256 } : {}),
         confirmed_by: ctx.viewer.user_id,
       }, {
@@ -3815,11 +3745,8 @@ export async function createSavaletServer(
         responseStatus === 200
           ? (result as unknown as Record<string, unknown>)
           : ({ error: result.reason_code, ...result } as unknown as Record<string, unknown>);
-      if (boundApproval) {
-        boundApproval.consumed = true;
-        boundApproval.cached_response = { status: responseStatus, body: responseBody };
-      }
-      return sendJson(res, responseStatus, responseBody);
+      const finished = approvalRegistry.finish(boundApproval, responseStatus, responseBody);
+      return sendJson(res, finished.status, finished.body);
     }
 
     if (path === "/api/admin/chat/feedback" || path.startsWith("/api/admin/chat/feedback/")) {
@@ -5789,38 +5716,27 @@ export async function createSavaletServer(
         return sendFailure(res, 403, "SCOPE_FORBIDDEN");
       }
       const ctx = ownerContext({ workspace_id: workspaceId }, "");
-      const approvalId = typeof body.value.approval_id === "string" ? body.value.approval_id.trim() : "";
-      const expectedToolName = isPatch ? RESEARCH_PATCH_TOOL : LOCAL_NOTES_TOOL_NAME;
-      let boundApproval: StoredApprovalRecord | undefined;
-      if (approvalId.length > 0) {
-        boundApproval = pendingApprovalRegistry.get(approvalId);
-        if (!boundApproval || now() - boundApproval.created_at > APPROVAL_TTL_MS || boundApproval.tool_name !== expectedToolName) {
-          return sendFailure(res, 410, "APPROVAL_EXPIRED");
-        }
-        if (boundApproval.consumed && boundApproval.cached_response) {
-          return sendJson(res, boundApproval.cached_response.status, boundApproval.cached_response.body);
-        }
-        const compareArgs = { ...body.value };
-        if (isPatch) delete compareArgs.mode;
-        if (boundApproval.fingerprint !== approvalFingerprint(expectedToolName, compareArgs)) {
-          return sendFailure(res, 409, "APPROVAL_MISMATCH");
-        }
-      }
-      const finishConfirm = (status: number, payload: Record<string, unknown>): void => {
-        if (boundApproval) {
-          boundApproval.consumed = true;
-          boundApproval.cached_response = { status, body: payload };
-        }
-        sendJson(res, status, payload);
-      };
+      const writeMode = isPatch ? "create" : parseLocalNoteWriteMode(body.value.mode);
+      if (writeMode === null) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      let patchArgs: NotePatchArgs | undefined;
       if (isPatch) {
         const { rel_path, target_text, replacement_text, reason } = body.value;
         if (typeof rel_path !== "string" || typeof target_text !== "string" ||
             typeof replacement_text !== "string" || (reason !== undefined && typeof reason !== "string")) {
           return sendFailure(res, 400, "INVALID_ARGUMENTS");
         }
+        patchArgs = { workspace_id: workspaceId, scope, rel_path, target_text, replacement_text, reason };
+      }
+      const tool = isPatch ? RESEARCH_PATCH_TOOL : LOCAL_NOTES_TOOL_NAME;
+      const { entry: boundApproval, reply } = approvalRegistry.begin(ctx.viewer.user_id, tool, body.value);
+      if (reply) return sendJson(res, reply.status, reply.body);
+      const finishConfirm = (status: number, payload: Record<string, unknown>): void => {
+        const finished = approvalRegistry.finish(boundApproval, status, payload);
+        sendJson(res, finished.status, finished.body);
+      };
+      if (patchArgs) {
         const patch = await executeApprovedNotePatch(ctx, options.ipc, {
-          workspace_id: workspaceId, scope, rel_path, target_text, replacement_text, reason,
+          ...patchArgs,
           ...(boundApproval?.expected_sha256 ? { expected_sha256: boundApproval.expected_sha256 } : {}),
           confirmed_by: ctx.viewer.user_id,
         }, {
@@ -5847,11 +5763,7 @@ export async function createSavaletServer(
         });
         return;
       }
-      const writeMode = parseLocalNoteWriteMode(body.value.mode);
-      if (writeMode === null) {
-        sendFailure(res, 400, "INVALID_ARGUMENTS");
-        return;
-      }
+
       const result = await executeApprovedNoteWrite(
         ctx,
         options.ipc,

@@ -503,3 +503,17 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `POST /api/admin/annotations/:id/reverify` | WebUI 携带 `If-Match`，值为已查看切片的 `content_version`（带双引号）。原文版本已改变返回 412，无法确认当前版本返回 404。兼容旧客户端省略请求头 |
 
 聊天页根据归纳状态短暂复查画像草稿数，最多 3 次。只有打开画像页才为展示获取偏好正文，计数接口不触发新归纳。
+
+## 17. Work 提案与回执
+
+本机主人在对话中收到 `local_notes.write`、`research.patch_note` 或 `verifier.run_script` 的人工确认提案时，使用返回的 `approval_id`。服务端内存最多保留 500 条，15 分钟有效，重启失效。编号不替代身份和每次执行前的路径、插件与权限检查。
+
+| 请求 | 行为 |
+|---|---|
+| `POST /api/admin/notes/confirm` | 传入提案参数与编号。修订时使用申请时的文件哈希，原文有变动返回 409。发现页等直接由主人发起的另存操作仍可不传编号 |
+| `POST /api/admin/verifier/confirm` | 仅桌面端，逐次确认。编号只用于 HTTP 提案核对，不传入验证器的脚本参数 |
+| `POST /api/admin/approvals/cancel` | 仅传 `{ approval_id }`。已确认则返回实际回执，不撤销操作。已取消的提案再次确认返回 409 |
+
+编号绑定主人、会话消息、工具、工作区根和参数。参数改变、执行中重试返回 409。过期或原会话已删除返回 410。已完成的同一请求返回缓存结果。带编号的操作完成后在响应中附加 `approval_receipt`，包含 `message_id?`、`call_id`、`tool_name`、`status`（`success`、`failed`、`cancelled`）、`summary` 与 `text`。执行失败时也检查回执。验证器返回 HTTP 200 时仍须核对退出状态。
+
+回执更新当前会话中原来的助手消息及对应步骤。后续对话可读到实际结果。回执不把提案内容、命令输出或编号追加到模型历史。此状态只涉及 TypeScript 对话、HTTP 和 WebUI，Rust IPC 无新增字段。

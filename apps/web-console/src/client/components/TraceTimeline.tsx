@@ -28,6 +28,7 @@ const STATUS_LABEL: Record<TraceStepStatus, string> = {
   denied: "已拒绝",
   failed: "失败",
   pending_approval: "待确认",
+  cancelled: "已取消",
 };
 
 const STATUS_CLASS: Record<TraceStepStatus, string> = {
@@ -36,6 +37,7 @@ const STATUS_CLASS: Record<TraceStepStatus, string> = {
   denied: "tool-status-denied",
   failed: "tool-status-failed",
   pending_approval: "tool-status-pending",
+  cancelled: "tool-status-cancelled",
 };
 
 function StatusMark({ status }: { status: TraceStepStatus }) {
@@ -57,7 +59,7 @@ function StatusMark({ status }: { status: TraceStepStatus }) {
     );
   }
   return (
-    <span className="tool-status-mark tool-status-failed" aria-label={STATUS_LABEL[status]}>
+    <span className={`tool-status-mark ${STATUS_CLASS[status]}`} aria-label={STATUS_LABEL[status]}>
       <CloseIcon width={14} height={14}/>
     </span>
   );
@@ -164,6 +166,7 @@ function ToolStepRow({
   const duration =
     typeof step.duration_ms === "number" ? `${Math.round(step.duration_ms)}ms` : "";
   const rightText = step.result_summary ?? "";
+  const target = step.summary?.replace(/^(?:rel_path|query|name_contains):\s*/, "");
   const preview = step.preview ?? "";
   const hasBody = preview.length > 0 || (step.result_summary?.length ?? 0) > 0;
 
@@ -177,7 +180,7 @@ function ToolStepRow({
       >
         <StatusMark status={step.status} />
         <span className="tool-step-name">{step.label || step.tool_name}</span>
-        {step.summary ? <span className="tool-step-summary">· {step.summary}</span> : null}
+        {target ? <span className="tool-step-summary" title={target}>· {target}</span> : null}
         <span className="tool-step-right">
           {rightText ? <span className="tool-step-result">{rightText}</span> : null}
           {duration ? <span className="tool-step-duration">· {duration}</span> : null}
@@ -212,6 +215,8 @@ export interface TraceTimelineProps {
   thinkingStartedAt?: number | null;
   thinkingDurationMs?: number | null;
   trace: TraceStep[];
+  streaming?: boolean;
+  en?: boolean;
   defaultExpanded?: boolean;
 }
 
@@ -221,11 +226,17 @@ export function TraceTimeline({
   thinkingStartedAt,
   thinkingDurationMs,
   trace,
+  streaming = false,
+  en = false,
   defaultExpanded = false,
 }: TraceTimelineProps) {
+  const [manual, setManual] = useState<boolean>();
   const hasThinking = thinking.trim().length > 0;
   const hasTrace = trace.length > 0;
   if (!hasThinking && !hasTrace) return null;
+  const attention = trace.some(step => ["running", "pending_approval", "failed", "denied"].includes(step.status));
+  const open = manual ?? (defaultExpanded || streaming || attention);
+  const count = en ? `${trace.length} tool ${trace.length === 1 ? "step" : "steps"}` : `工具记录 · ${trace.length} 步`;
 
   return (
     <div className="trace-region">
@@ -239,11 +250,17 @@ export function TraceTimeline({
         />
       ) : null}
       {hasTrace ? (
-        <ol className="trace-timeline" aria-label="工具调用轨迹">
-          {trace.map((step) => (
-            <ToolStepRow key={step.call_id} step={step} defaultExpanded={defaultExpanded} />
-          ))}
-        </ol>
+        <div>
+          <button type="button" className="trace-disclosure" aria-expanded={open} onClick={() => setManual(!open)}>
+            {open ? <ChevronDownIcon width={14} height={14}/> : <ChevronRightIcon width={14} height={14}/>}
+            {count}
+          </button>
+          {open && <ol className="trace-timeline" aria-label={en ? "Tool history" : "工具调用轨迹"}>
+            {trace.map((step) => (
+              <ToolStepRow key={step.call_id} step={step} defaultExpanded={defaultExpanded} />
+            ))}
+          </ol>}
+        </div>
       ) : null}
     </div>
   );

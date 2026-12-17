@@ -7,10 +7,12 @@ import type {
   KnowledgeGroup,
   KnowledgePartitionInfo,
   PendingApproval,
+  WorkspaceInfo,
   WorkspaceInspectPayload,
 } from "../lib/types.ts";
 import { KeyIcon } from "./icons.tsx";
 import { languageOf, SyntaxCode } from "./SyntaxCode.tsx";
+import { parsePatchPreview } from "../lib/patch-preview.ts";
 
 export interface LoginDialogProps {
   open: boolean;
@@ -119,6 +121,8 @@ export function LoginDialog({ open, mode, canLogin, onClose, onSubmit }: LoginDi
 
 export interface ApprovalDialogProps {
   approval: PendingApproval | null;
+  en: boolean;
+  workspace?: WorkspaceInfo;
   busy: boolean;
   status: string;
   onCancel: () => void;
@@ -129,127 +133,115 @@ function textOf(value: unknown, fallback: string): string {
   return typeof value === "string" && value.length > 0 ? value : fallback;
 }
 
-export function ApprovalDialog({ approval, busy, status, onCancel, onConfirm }: ApprovalDialogProps) {
-  if (!approval) return null;
-  const args = approval.arguments ?? {};
-  const workspaceId = textOf(args.workspace_id, "-");
-  const relPath = textOf(args.rel_path, "-");
-  const mode = textOf(args.mode, "create");
-  const isVerifier =
-    approval.tool_name === "verifier.run_script" ||
-    approval.approval_kind === "verifier_run" ||
-    args.approval_kind === "verifier_run";
-  const isPatch = !isVerifier && (approval.tool_name === "research.patch_note" || mode === "patch");
-  const content = textOf(args.content, "");
-  const diff = textOf(args.diff_preview, "");
-  const commandPreview = textOf(approval.command_preview ?? args.command_preview, "");
-  const scriptPreview = textOf(approval.script_preview ?? args.script_preview, "");
-  const runner = textOf(args.runner, "-");
-  const timeoutSec = typeof args.timeout_sec === "number" ? args.timeout_sec : 15;
-
+function PatchPreview({ diff, en, label }: { diff: string; en: boolean; label: string }) {
+  const [raw, setRaw] = useState(false);
+  const parsed = parsePatchPreview(diff);
   return (
-    <div className="savalet-sheet-layer">
-      <div className="savalet-sheet-box" role="dialog" aria-modal="true" aria-labelledby="approval-title">
-        <h2 id="approval-title" className="modal-title">
-          {isVerifier
-            ? "待确认的受控验证脚本执行（桌面沙箱）"
-            : isPatch
-              ? "待确认的受控笔记修订（Diff）"
-              : "待确认的受控写入"}
-        </h2>
-        <p className="modal-text">
-          {isVerifier
-            ? "仅在桌面端白名单验证器中运行，已剥离所有密钥环境变量、禁止裸 Shell、超时自动终止。每次执行均需人工明确确认。"
-            : isPatch
-              ? "确认后，服务端会重新校验目标并自动创建 .savalet-bak 备份，再写入修订。"
-              : "确认前不会写入文件。确认后服务端会重新检查路径、工作区与插件开关。"}
-        </p>
-        <dl className="modal-dl">
-          <dt>工具</dt>
-          <dd>{textOf(approval.tool_name, "local_notes.write")}</dd>
-          <dt>工作区</dt>
-          <dd>{workspaceId}</dd>
-          {isVerifier ? (
-            <>
-              <dt>白名单验证器</dt>
-              <dd>{runner}</dd>
-              <dt>目标脚本</dt>
-              <dd>{relPath}</dd>
-              <dt>超时上限</dt>
-              <dd>{timeoutSec}s</dd>
-              {commandPreview ? (
-                <>
-                  <dt>执行命令</dt>
-                  <dd>{commandPreview}</dd>
-                </>
-              ) : null}
-            </>
-          ) : (
-            <>
-              <dt>目标路径</dt>
-              <dd>{relPath}</dd>
-              <dt>写入模式</dt>
-              <dd>{isPatch ? "精确替换（patch）" : mode === "append" ? "追加（append）" : "新建（create）"}</dd>
-            </>
-          )}
-          {typeof args.reason === "string" && args.reason ? (
-            <>
-              <dt>{isVerifier ? "验证说明" : "修订原因"}</dt>
-              <dd>{args.reason}</dd>
-            </>
-          ) : null}
-        </dl>
-        {isVerifier ? (
-          <pre className="approval-preview" aria-label="验证脚本预览">
-            <SyntaxCode lang={relPath === "-" ? runner : languageOf(relPath)} code={scriptPreview || commandPreview || "（无脚本预览）"} />
-          </pre>
-        ) : isPatch ? (
-          <pre className="approval-preview approval-diff" aria-label="笔记修订差异">
-            {diff ? diff.split("\n").map((line, index) => {
-              const tone = line.startsWith("@@") || index < 2 ? "header"
-                : line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "context";
-              return <span className={`approval-diff-${tone}`} key={index}>{line}{"\n"}</span>;
-            }) : "差异预览不可用"}
-          </pre>
-        ) : (
-          <pre className="approval-preview"><SyntaxCode lang={languageOf(relPath)} code={content || "（空内容）"} /></pre>
-        )}
-        <p className="modal-status" role="status">
-          {status ||
-            (isVerifier
-              ? "在此确认后才会调用 /api/admin/verifier/confirm。"
-              : "在此确认后才会调用 /api/admin/notes/confirm。")}
-        </p>
-        <div className="modal-actions">
-          <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
-            {isVerifier ? "取消（不执行）" : "取消（不落盘）"}
-          </button>
-          <button
-            type="button"
-            className="primary-btn"
-            onClick={onConfirm}
-            disabled={
-              busy ||
-              (isPatch && !diff) ||
-              /APPROVAL_EXPIRED|APPROVAL_MISMATCH|TARGET_EXISTS|TARGET_CHANGED/.test(status)
-            }
-          >
-            {busy
-              ? isVerifier
-                ? "正在验证…"
-                : "正在写入…"
-              : status
-                ? "重试确认"
-                : isVerifier
-                  ? "确认运行验证"
-                  : "确认写入"}
-          </button>
-        </div>
-      </div>
-    </div>
+    <>
+      {parsed && <div className="v2-patch-bar">
+        <span>{en ? `${parsed.removed} removed · ${parsed.added} added` : `移除 ${parsed.removed} 行 · 新增 ${parsed.added} 行`}</span>
+        <button type="button" className="v2-ghost-pill" aria-pressed={raw} onClick={() => setRaw(!raw)}>
+          {en ? "Raw diff" : "原始 Diff"}
+        </button>
+      </div>}
+      <pre className="approval-preview approval-diff" tabIndex={0} aria-label={label}>
+        {parsed && !raw ? parsed.rows.map((row, index) => (
+          <span key={index} className={row.added ? "approval-diff-added" : "approval-diff-removed"}>
+            <span className="v2-patch-num">{row.line}</span><span>{row.added ? "+" : "−"}</span>
+            <span>{row.text}{row.noNewline && <small>{en ? "No final newline" : "末尾无换行"}</small>}</span>
+          </span>
+        )) : diff || (en ? "No preview available" : "差异预览不可用")}
+      </pre>
+    </>
   );
 }
 
+export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel, onConfirm }: ApprovalDialogProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const id = approval?.approval_id ?? approval?.call_id;
+  const visible = !!approval;
+  useEffect(() => {
+    const el = dialog.current;
+    if (!visible || !el) return;
+    el.showModal();
+    cancel.current?.focus({ preventScroll: true });
+    return () => el.close();
+  }, [visible, id]);
+
+  if (!approval) return null;
+  const args = approval.arguments ?? {};
+  const workspaceId = textOf(args.workspace_id, "-");
+  const relPath = textOf(args.rel_path, "");
+  const isVerifier = approval.tool_name === "verifier.run_script" ||
+    approval.approval_kind === "verifier_run" || args.approval_kind === "verifier_run";
+  const isPatch = !isVerifier && (approval.tool_name === "research.patch_note" || args.mode === "patch");
+  const content = textOf(args.content, "");
+  const diff = textOf(args.diff_preview, "");
+  const command = textOf(approval.command_preview ?? args.command_preview, "");
+  const script = textOf(approval.script_preview ?? args.script_preview, "");
+  const runner = textOf(args.runner, "");
+  const title = isVerifier ? (en ? "Run verification" : "运行验证")
+    : isPatch ? (en ? "Review changes" : "核对修订")
+    : args.mode === "append" ? (en ? "Append to file" : "追加内容")
+    : (en ? "Create file" : "新建文件");
+  const explanation = isVerifier
+    ? (en ? "Only this command is approved. Each run needs confirmation." : "仅运行本次确认的命令。每次验证都需要你确认。")
+    : isPatch
+      ? (en ? "A .savalet-bak copy is saved first. Changes to the original stop this edit."
+        : "修订前保留 .savalet-bak 备份。原文有变动时会中止本次修订。")
+      : args.mode === "append"
+        ? (en ? "Adds the previewed text at the end of the file." : "预览内容会写到文件末尾，保留原有内容。")
+        : (en ? "Existing files will not be overwritten." : "遇到同名文件会停止写入，原文件保持不变。");
+  const immutable = /APPROVAL_EXPIRED|APPROVAL_MISMATCH|TARGET_EXISTS|TARGET_CHANGED/.test(status);
+  const action = isVerifier ? (en ? "Run" : "确认运行验证") : (en ? "Write file" : "确认写入");
+  const preview = isVerifier ? script || command : content;
+  const root = workspace?.root_path ?? workspace?.path;
+  const previewLabel = isVerifier ? (en ? "Script preview" : "验证脚本预览")
+    : isPatch ? (en ? "Changes" : "笔记修订差异") : (en ? "File preview" : "写入预览");
+
+  return (
+    <dialog ref={dialog} className="v2-approval" aria-labelledby="approval-title" aria-describedby="approval-description"
+      onCancel={event => { event.preventDefault(); if (!busy) onCancel(); }}>
+      <div className="v2-approval-content">
+        <h2 id="approval-title">{title}</h2>
+        <p id="approval-description">{explanation}</p>
+        <dl>
+          <dt>{en ? "Target" : "目标"}</dt>
+          <dd><strong>{relPath || command || runner}</strong></dd>
+          <dt>{en ? "Workspace" : "工作区"}</dt>
+          <dd title={workspaceId}>{workspace?.name || workspaceId}{root && <small>{root}</small>}</dd>
+          {isVerifier && command && !!relPath && <>
+            <dt>{en ? "Command" : "命令"}</dt><dd><code>{command}</code></dd>
+          </>}
+          {isVerifier && <>
+            <dt>{en ? "Timeout" : "超时"}</dt><dd>{typeof args.timeout_sec === "number" ? args.timeout_sec : 15} s</dd>
+          </>}
+          {typeof args.reason === "string" && args.reason && <>
+            <dt>{en ? "Reason" : "原因"}</dt><dd>{args.reason}</dd>
+          </>}
+        </dl>
+        {isPatch ? (
+          <PatchPreview key={id} diff={diff} en={en} label={previewLabel}/>
+        ) : (
+          <pre className="approval-preview" tabIndex={0} aria-label={previewLabel}>
+            <SyntaxCode lang={relPath ? languageOf(relPath) : runner} code={preview || (en ? "(empty)" : "（空内容）")} />
+          </pre>
+        )}
+      </div>
+      <footer>
+        {status && <p role="status">{status}</p>}
+        <button ref={cancel} type="button" className="v2-ghost-pill" onClick={onCancel} disabled={busy}>
+          {en ? "Cancel" : "取消"}
+        </button>
+        <button type="button" className="v2-btn-pill primary" onClick={onConfirm}
+          disabled={busy || (isPatch && !diff) || (isVerifier && !command) || immutable}>
+          {!busy && status ? (en ? "Retry" : "重试确认") : action}
+        </button>
+      </footer>
+    </dialog>
+  );
+}
 export type DirectoryImportMode = "new_partition" | "append_root";
 
 function formatBytesLabel(bytes: number): string {

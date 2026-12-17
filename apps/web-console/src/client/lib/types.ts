@@ -58,7 +58,7 @@ export interface EvidenceSummary {
   score?: number;
 }
 
-export type TraceStepStatus = "running" | "success" | "denied" | "failed" | "pending_approval";
+export type TraceStepStatus = "running" | "success" | "denied" | "failed" | "pending_approval" | "cancelled";
 
 /** 与 `@savalet/contracts` 中 `TraceStep` 对齐的助手执行轨迹步骤。 */
 export interface TraceStep {
@@ -312,6 +312,15 @@ export interface ProfileListPayload {
   draft_count?: number;
   rejected_count?: number;
   prompt_budget?: ProfilePromptBudget;
+}
+
+export interface ApprovalReceipt {
+  message_id?: string;
+  call_id: string;
+  tool_name: string;
+  status: "success" | "failed" | "cancelled";
+  text: string;
+  summary: string;
 }
 
 export interface PendingApproval {
@@ -589,6 +598,7 @@ export interface PtyOutputPage {
 }
 
 export interface VerifierConfirmResult {
+  approval_receipt?: ApprovalReceipt;
   status: "success" | "failed" | "denied";
   reason_code: string;
   exit_code: number | null;

@@ -132,17 +132,6 @@ function failedToolKey(call: ToolCall, result: ToolResult): string {
   ]);
 }
 
-function traceStatusFor(result: ToolResult): "success" | "denied" | "failed" | "pending_approval" {
-  if (
-    result.status === "success" ||
-    result.status === "denied" ||
-    result.status === "pending_approval"
-  ) {
-    return result.status;
-  }
-  return "failed";
-}
-
 function resolveBaseRuntime(deps: OrchestratorDeps): ToolRuntime {
   if (deps.tools) return deps.tools;
   const runtime = new ToolRuntime({
@@ -365,7 +354,7 @@ export async function handleAgentLoop(
   const toolSpecs = runtime.listTools().map((tool) => ({
     name: tool.name,
     description: tool.description,
-    parameters: tool.parameters,
+    parameters: { ...tool.parameters },
   }));
   const observations: { text: string; key?: string }[] = [];
   const written = new Set<string>();
@@ -547,7 +536,7 @@ export async function handleAgentLoop(
           tool_name: call.tool_name,
           call_id: call.call_id,
           summary: describeToolCall(call),
-          status: (value) => value ? traceStatusFor(value) : "failed",
+          status: (value) => value?.status ?? "failed",
           result_summary: (value) => describeToolResult(call.tool_name, value),
           preview: (value) => value ? JSON.stringify(value.content ?? {}) : undefined,
         },

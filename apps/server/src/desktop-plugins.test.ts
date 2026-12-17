@@ -134,8 +134,16 @@ test("desktop verifier proposal survives auto_write and runs only on local owner
   assert.equal((await request("POST", CONFIRM, { ...args, runner: "shell" })).status, 400);
   assert.equal(checks, 1);
 
-  const confirmed = await request("POST", CONFIRM, approval.arguments);
+  const payload = { ...approval.arguments, approval_id: approval.approval_id };
+  const [confirmed, concurrent] = (await Promise.all([
+    request("POST", CONFIRM, payload), request("POST", CONFIRM, payload),
+  ])).sort((a, b) => a.status - b.status);
+  assert.ok(concurrent.body.error === "APPROVAL_IN_PROGRESS" || concurrent.status === 200);
   assert.equal(confirmed.status, 200);
+  assert.equal(confirmed.body.approval_receipt.status, "success");
+  assert.match(confirmed.body.approval_receipt.text, /验证.*通过/);
+  assert.deepEqual((await request("POST", CONFIRM, payload)).body, confirmed.body);
+  assert.equal((await request("POST", CONFIRM, { ...payload, runner: "other" })).status, 409);
   assert.equal(confirmed.body.status, "success");
   assert.equal(confirmed.body.stdout, "2\n");
   assert.equal(confirmed.body.audit.action, "verifier.run");

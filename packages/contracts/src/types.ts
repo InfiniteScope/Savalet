@@ -352,7 +352,7 @@ export interface TraceStep {
   tool_name: string;
   label: string;
   summary: string;
-  status: "running" | "success" | "denied" | "failed" | "pending_approval";
+  status: "running" | ToolStatus;
   duration_ms?: number;
   result_summary?: string;
   preview?: string;
@@ -374,7 +374,7 @@ export type ExecutionTraceEvent =
       call_id: string;
       tool_name: string;
       label: string;
-      status: "success" | "denied" | "failed" | "pending_approval";
+      status: ToolStatus;
       duration_ms: number;
       result_summary: string;
       preview?: string;

@@ -201,6 +201,10 @@ export interface SessionStore {
       exclude_from_profile?: boolean;
     },
   ): { session: PersistedSession; stats: SessionContextStats; assistant_message_id: string };
+  settleApproval(
+    sessionId: string, messageId: string, callId: string, tool: string,
+    status: "success" | "failed" | "cancelled", summary: string, text: string,
+  ): string | undefined;
   compactSession(
     sessionId: string,
     options: {
@@ -755,6 +759,27 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       saveSession(session);
       const { stats } = computeProjection(session);
       return { session, stats, assistant_message_id: assistantMsg.id };
+    },
+
+    settleApproval(sessionId, messageId, callId, tool, status, summary, text) {
+      const session = memorySessions.get(assertValidSessionId(sessionId));
+      const message = session?.messages.find(m => m.id === messageId && m.role === "assistant");
+      if (!session || !message) return;
+      // Preserve earlier successful writes and any unrelated tool warnings.
+      message.trace = message.trace?.map(step =>
+        step.status === "pending_approval" && step.tool_name === tool && step.call_id === callId
+          ? { ...step, status, result_summary: summary, preview: undefined }
+          : step,
+      );
+      if (!message.trace?.some(step => step.status === "pending_approval")) {
+        message.warnings = message.warnings?.filter(code => code !== "APPROVAL_REQUIRED");
+      }
+      const prompt = "操作需要人工确认后才能继续：";
+      const before = message.text.startsWith(prompt) ? "" : message.text.split("\n\n" + prompt, 1)[0];
+      message.text = before ? before + "\n\n" + text : text;
+      session.updated_at = clock().toISOString();
+      saveSession(session);
+      return message.text;
     },
 
     async compactSession(sessionId, compactOptions): Promise<CompactSessionResult> {

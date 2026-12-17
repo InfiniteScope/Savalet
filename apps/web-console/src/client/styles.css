@@ -1224,6 +1224,43 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   word-break: break-all;
 }
 
+.v2-approval {
+  margin: auto;
+  padding: 0;
+  width: min(640px, 100% - 32px);
+  max-width: none;
+  max-height: calc(100dvh - 32px);
+  border: 0;
+  border-radius: 20px;
+  color: var(--ink-primary);
+  background: var(--bg-stage);
+  box-shadow: var(--shadow-modal);
+}
+.v2-approval[open] { display: flex; flex-direction: column; }
+.v2-approval::backdrop { background: rgb(0 0 0 / 32%); }
+.v2-approval-content { overflow: auto; padding: 24px 24px 0; }
+.v2-approval h2 { margin: 0; font-size: 18px; font-weight: 600; }
+.v2-approval p { margin: 8px 0 0; color: var(--ink-muted); font-size: 13px; overflow-wrap: anywhere; }
+.v2-approval dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 20px 0 16px;
+  font-size: 13px;
+}
+.v2-approval dt { color: var(--ink-muted); }
+.v2-approval dd { margin: 0; overflow-wrap: anywhere; }
+.v2-approval dd small { display: block; color: var(--ink-muted); font-size: 12px; }
+.v2-approval footer { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; padding: 16px 24px 24px; }
+.v2-approval footer p { margin: 0; flex: 1 1 180px; align-self: center; }
+.v2-approval footer button { min-height: 36px; padding-inline: 16px; }
+.v2-approval .approval-preview { max-height: min(44dvh, 400px); white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .v2-approval-content { padding: 16px 16px 0; }
+  .v2-approval footer { padding: 16px; }
+  .v2-approval dl { gap: 8px; }
+}
+
 .approval-preview {
   margin: 0;
   padding: 16px;
@@ -1239,13 +1276,18 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   word-break: break-word;
 }
 
-.approval-diff-header {
-  color: var(--ink-soft);
-  font-weight: 600;
-}
+.v2-patch-bar { display: flex; justify-content: space-between; align-items: center; color: var(--ink-muted); font-size: 12px; margin-bottom: 8px; }
+.v2-patch-bar button[aria-pressed="true"] { background: var(--bg-panel); color: var(--accent-teal); }
+.v2-patch-num { text-align: end; font-size: 12px; color: var(--ink-muted); user-select: none; }
+.approval-diff:has(.v2-patch-num) { padding: 0; }
+.approval-diff small { margin-inline-start: 8px; color: var(--ink-muted); font-size: 11px; font-family: var(--font-sans); }
 
 .approval-diff-added,
 .approval-diff-removed {
+  display: grid;
+  grid-template-columns: 4ch 1ch minmax(0, 1fr);
+  gap: 8px;
+  padding: 4px 8px;
   background: color-mix(in srgb, currentColor 9%, transparent);
 }
 
@@ -1632,8 +1674,23 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin: 0 0 13px;
+  margin: 0 0 8px;
 }
+
+.trace-disclosure {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  padding: 4px 8px;
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+.trace-disclosure:hover { background: var(--bg-hover); color: var(--ink-primary); }
+.tool-status-mark.tool-status-cancelled { color: var(--ink-muted); }
 
 .thinking-block {
   border: 1px solid var(--line);
@@ -5115,16 +5172,6 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   color: var(--ink-secondary);
   line-height: 1.65;
   white-space: pre-wrap;
-}
-
-.v2-approval-inline {
-  padding: 11px 14px;
-  border-radius: var(--r-card);
-  border: 1px solid var(--accent-amber-border);
-  background: var(--accent-amber-soft);
-  color: var(--accent-amber);
-  font-size: 13px;
-  font-weight: 550;
 }
 
 /* ---------- Floating Rounded Composer Dock + Custom Popovers + Radial Gauge ---------- */

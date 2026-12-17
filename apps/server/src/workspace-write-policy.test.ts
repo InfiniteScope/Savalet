@@ -29,6 +29,7 @@ interface FixtureOptions {
   localNotes?: boolean;
   research?: boolean;
   persistSessions?: boolean;
+  now?: () => number;
   handler?: SavaletServerOptions["handler"];
   llm?: SavaletServerOptions["llm"];
   register?: (params: WorkspaceRegisterParams) => void | Promise<void>;
@@ -88,6 +89,7 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
     config, ipc, cwd, config_path: localYaml, env: { SAVALET_OWNER_TOKEN: OWNER_TOKEN },
     knowledge_org_path: join(cwd, "data", "knowledge-org.json"),
     ...(options.persistSessions ? { sessions_dir: join(cwd, "sessions") } : {}),
+    ...(options.now ? { now: options.now } : {}),
     ...(options.handler ? { handler: options.handler } : {}),
     ...(options.llm ? { llm: options.llm } : {}),
   });
@@ -596,12 +598,101 @@ test("chat note writes infer scope and require owner confirmation before writing
     assert.ok(!existsSync(path));
     assert.ok(!checkedPaths.includes(relPath));
 
-    const confirmation = await request("POST", CONFIRM, args);
+    const bound = { ...args, approval_id: _approvalId };
+    const confirmation = await request("POST", CONFIRM, bound);
     assert.equal(confirmation.status, 200);
     assert.equal(confirmation.body.status, "success");
+    const receipt = confirmation.body.approval_receipt;
+    assert.equal(receipt.message_id, chat.body.session_context.assistant_message_id);
+    assert.equal(receipt.status, "success");
+    assert.ok(receipt.text.includes(relPath));
+    assert.ok(!receipt.text.includes("需要人工确认"));
+    assert.ok(!JSON.stringify(receipt).includes(content.trim()));
+    const session = (await request("GET", "/api/admin/sessions/" + encodeURIComponent(chat.body.session_id))).body.session;
+    const settled = session.messages.find(item => item.id === receipt.message_id);
+    assert.equal(settled.text, receipt.text);
+    assert.ok(!settled.warnings?.includes("APPROVAL_REQUIRED"));
+    assert.equal(settled.trace.find(item => item.call_id === "write").status, "success");
+    assert.deepEqual((await request("POST", "/api/admin/approvals/cancel", { approval_id: _approvalId })).body.approval_receipt, receipt);
+    assert.deepEqual((await request("POST", CONFIRM, bound)).body, confirmation.body);
+    assert.equal(checkedPaths.filter(p => p === relPath).length, 1);
     assert.equal(checkedPaths.at(-1), relPath);
     assert.equal(readFileSync(path, "utf8"), content);
   }
+});
+
+test("cancel and failed confirm settle the original Work turn without executing a later replay", async (t) => {
+  const rel_path = "history.md";
+  const content = "not a chat message";
+  const llm = new MockLlmGateway({
+    handler: () => ({ tool_calls: [{
+      call_id: "note", tool_name: "local_notes.write", arguments: { workspace_id: DEFAULT_ID, rel_path, content },
+    }] }),
+  });
+  const { request, cwd } = await start(t, { defaultNotes: true, llm, persistSessions: true });
+  const path = resolve(cwd, DEFAULT_PATH, rel_path);
+  const cancel = "/api/admin/approvals/cancel";
+  const chat = async () => (await request("POST", "/api/chat/stream", {
+    session_id: "outcomes", message: "新建笔记 history.md", interaction_mode: "work",
+  })).body;
+  const first = await chat();
+  const url = "/api/admin/sessions/" + encodeURIComponent(first.session_context.session_id);
+  const proposal = first.approvals[0];
+  const id = { approval_id: proposal.approval_id };
+  const args = { ...proposal.arguments, ...id };
+  assert.equal((await request("POST", cancel, id, false)).status, 403);
+  assert.equal((await request("POST", cancel, { approval_id: "expired" })).status, 410);
+  const cancelled = await request("POST", cancel, id);
+  assert.equal(cancelled.status, 200);
+  assert.equal(cancelled.body.approval_receipt.status, "cancelled");
+  assert.deepEqual((await request("POST", cancel, id)).body, cancelled.body);
+  assert.equal((await request("POST", CONFIRM, args)).body.error, "APPROVAL_CANCELLED");
+  assert.equal(existsSync(path), false);
+  const second = await chat();
+  assert.ok(JSON.stringify(llm.calls.at(-1)?.envelope).includes("已取消新建"));
+  writeFileSync(path, "existing");
+  const next = second.approvals[0];
+  const failed = await request("POST", CONFIRM, { ...next.arguments, approval_id: next.approval_id });
+  assert.equal(failed.status, 409);
+  assert.equal(failed.body.approval_receipt.status, "failed");
+  assert.match(failed.body.approval_receipt.text, /已存在，未覆盖/);
+  assert.equal(failed.body.error, "TARGET_EXISTS");
+  const saved = (await request("GET", url)).body.session.messages.filter(m => m.role === "assistant");
+  assert.deepEqual(saved.map(m => m.trace.at(-1).status), ["cancelled", "failed"]);
+  assert.equal(saved[0].text, cancelled.body.approval_receipt.text);
+  assert.equal(saved[1].text, failed.body.approval_receipt.text);
+  assert.ok(!JSON.stringify(saved).includes(content));
+  assert.equal(readFileSync(path, "utf8"), "existing");
+});
+
+test("expired or orphaned proposals never append, repeated confirmation appends only once", async (t) => {
+  const rel_path = "append.md";
+  const llm = new MockLlmGateway({
+    handler: () => ({ tool_calls: [{
+      call_id: "add", tool_name: "local_notes.write",
+      arguments: { workspace_id: DEFAULT_ID, rel_path, mode: "append", content: "once\n" },
+    }] }),
+  });
+  let time = Date.now();
+  const { request, cwd } = await start(t, { defaultNotes: true, llm, now: () => time });
+  const propose = async (session_id: string) => {
+    const chat = await request("POST", "/api/chat", { session_id, message: "追加到笔记 append.md", interaction_mode: "work" });
+    const [p] = chat.body.approvals;
+    return { ...p.arguments, approval_id: p.approval_id };
+  };
+  const target = resolve(cwd, DEFAULT_PATH, rel_path);
+  const expired = await propose("expiring");
+  time += 15 * 60_000 + 1;
+  assert.equal((await request("POST", CONFIRM, expired)).status, 410);
+  const deleted = await propose("removed");
+  assert.equal((await request("DELETE", "/api/admin/sessions/removed")).status, 200);
+  assert.equal((await request("POST", CONFIRM, deleted)).status, 410);
+  assert.equal(existsSync(target), false);
+  const fresh = await propose("repeated");
+  const [a, b] = await Promise.all([request("POST", CONFIRM, fresh), request("POST", CONFIRM, fresh)]);
+  assert.equal(a.status, 200);
+  assert.deepEqual(a.body, b.body);
+  assert.equal(readFileSync(target, "utf8"), "once\n");
 });
 
 test("chat never proposes writes for guests, server mode or ineligible workspaces", async (t) => {

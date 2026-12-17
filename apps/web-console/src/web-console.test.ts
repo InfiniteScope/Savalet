@@ -11,6 +11,7 @@ import {
 } from "./index.ts";
 import { FALLBACK_ASSETS, loadWebConsoleAssets } from "./assets.ts";
 import {
+  cancelApproval,
   confirmNote,
   dispatchSseBlock,
   fetchAdminPlugins,
@@ -95,10 +96,55 @@ test("official plugin and mission requests use the authenticated same-origin API
   assert.equal(requests[2]?.init?.signal, controller.signal);
 });
 
+test("chat warnings deduplicate equal notices but preserve specific file problems and diagnostic codes", async () => {
+  const { chatWarnings } = await import("./client/lib/chatWarnings.ts");
+  const rows = chatWarnings(["EXTERNAL_EVIDENCE_UNTRUSTED", "WEB_SEARCH_RESULTS_UNTRUSTED",
+    "BUDGET_EXHAUSTED", "TIMEOUT", "TOOL_FAILED:local_notes.write", "APPROVAL_REQUIRED"]);
+  assert.deepEqual(rows.map(row => row.label), [
+    "含外部资料，请核对来源", "操作超时", "文件写入失败，请查看工具调用详情", "还没有执行回执",
+  ]);
+  assert.equal(rows[0].info, true);
+  assert.equal(rows[3].code, "APPROVAL_REQUIRED");
+  assert.match(chatWarnings(["GENERAL_KNOWLEDGE_FALLBACK"])[0].label, /未命中本地资料.*通用知识/);
+});
+
+test("cancellation submits only the proposal id and failed writes expose the server receipt", async (t) => {
+  const receipt = { message_id: "a", status: "cancelled", text: "已取消", summary: "已取消",
+    call_id: "tool-1", tool_name: "local_notes.write" };
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    if (path === "/api/admin/approvals/cancel") {
+      assert.equal(init.method, "POST");
+      assert.deepEqual(JSON.parse(String(init.body)), { approval_id: "apr_id" });
+      return Response.json({ approval_receipt: receipt });
+    }
+    assert.equal(JSON.parse(String(init.body)).approval_id, "apr_id");
+    return Response.json({ error: "APPROVAL_CANCELLED", approval_receipt: receipt }, { status: 409 });
+  });
+  assert.deepEqual(await cancelApproval("apr_id"), receipt);
+  await assert.rejects(confirmNote({ approval_id: "apr_id" }), { code: "APPROVAL_CANCELLED", receipt });
+});
+
+test("patch preview preserves numbered blank lines and file endings, falls back to raw for unknown hunks", async () => {
+  const { parsePatchPreview } = await import("./client/lib/patch-preview.ts");
+  const start = "--- a/文档.md\n+++ b/文档.md\n";
+  const diff = start + "@@ -4,2 +4,1 @@\n-\r\n-old\r\n+new\n\\ No newline at end of file\n";
+  assert.deepEqual(parsePatchPreview(diff), { removed: 2, added: 1, rows: [
+    { added: false, line: 4, text: "\r" }, { added: false, line: 5, text: "old\r" },
+    { added: true, line: 4, text: "new", noNewline: true },
+  ] });
+  assert.equal(parsePatchPreview(start + "@@ -1,1 +0,0 @@\n-discard\n")?.added, 0);
+  assert.equal(parsePatchPreview(diff.replace("-4,2", "-4,4")), undefined);
+  assert.equal(parsePatchPreview(diff + "@@ -7,1 +9,0 @@\n-extra\n"), undefined);
+  assert.equal(parsePatchPreview("unexpected"), undefined);
+});
+
 test("patch approval displays the Diff and backup notice and submits the exact text", async (t) => {
   const dialog = clientSource("components/Dialogs.tsx");
   assert.match(dialog, /research\.patch_note/);
-  assert.ok(dialog.includes("待确认的受控笔记修订（Diff）"));
+  assert.ok(dialog.includes("核对修订"));
+  assert.match(dialog, /showModal\(\)/);
+  assert.match(dialog, /cancel\.current\?\.focus/);
+  assert.doesNotMatch(dialog, /\/api\/admin\/(notes|verifier)\/confirm/);
   assert.ok(dialog.includes("args.diff_preview"));
   assert.ok(dialog.includes("approval-diff"));
   assert.ok(dialog.includes(".savalet-bak"));
@@ -885,7 +931,7 @@ test("composer bar exposes owner-only knowledge-only strict grounding switch", (
 
   const app = clientSource("App.tsx");
   assert.match(app, /strict_grounding:\s*strictGrounding/);
-  assert.match(app, /通用知识回答 · 未命中本地文档/);
+  assert.match(app, /chatWarnings\(message\.warnings, message\.trace\)/);
 
   const profileView = clientSource("components/ProfileView.tsx");
   assert.match(profileView, /本地归纳/);

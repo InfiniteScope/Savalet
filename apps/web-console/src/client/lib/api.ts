@@ -71,6 +71,7 @@ import type {
   ModelRegistrySnapshot,
   PartitionRagOverrides,
   PartitionRootInfo,
+  ApprovalReceipt,
   PendingApproval,
   ProfileEntry,
   ProfileEntryPatch,
@@ -108,13 +109,15 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly detail: string;
+  readonly receipt?: ApprovalReceipt;
 
-  constructor(status: number, code: string, detail = "") {
+  constructor(status: number, code: string, detail = "", receipt?: ApprovalReceipt) {
     super(detail ? `${status} ${code}: ${detail}` : `${status} ${code}`);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.detail = detail;
+    this.receipt = receipt;
   }
 }
 
@@ -146,13 +149,14 @@ async function rawRequest(path: string, init: RequestInit = {}): Promise<Respons
   return fetch(path, { ...init, headers, credentials: "same-origin" });
 }
 
-async function errorInfo(response: Response): Promise<{ code: string; detail: string }> {
+async function errorInfo(response: Response): Promise<{ code: string; detail: string; receipt?: ApprovalReceipt }> {
   try {
     const payload = (await response.json()) as {
       error?: unknown;
       message?: unknown;
       request_id?: unknown;
       error_detail?: unknown;
+      approval_receipt?: ApprovalReceipt;
     };
     const code =
       typeof payload.error === "string" && payload.error.length > 0
@@ -182,7 +186,7 @@ async function errorInfo(response: Response): Promise<{ code: string; detail: st
     if (typeof payload.request_id === "string" && payload.request_id.trim().length > 0) {
       parts.push(`req=${payload.request_id.trim()}`);
     }
-    return { code, detail: parts.join(" · ") };
+    return { code, detail: parts.join(" · "), receipt: payload.approval_receipt };
   } catch {
     /* 非 JSON 错误响应。 */
   }
@@ -193,7 +197,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   const response = await rawRequest(path, init);
   if (!response.ok) {
     const info = await errorInfo(response);
-    throw new ApiError(response.status, info.code, info.detail);
+    throw new ApiError(response.status, info.code, info.detail, info.receipt);
   }
   return (await response.json()) as T;
 }
@@ -1061,10 +1065,18 @@ export interface NoteConfirmInput {
 }
 
 export interface NoteConfirmResult {
+  approval_receipt?: ApprovalReceipt;
   status?: string;
   rel_path?: string;
   bytes_written?: number;
   backup_path?: string;
+}
+
+export async function cancelApproval(id: string): Promise<ApprovalReceipt> {
+  const result = await requestJson<{ approval_receipt: ApprovalReceipt }>("/api/admin/approvals/cancel", {
+    method: "POST", body: JSON.stringify({ approval_id: id }),
+  });
+  return result.approval_receipt;
 }
 
 export async function confirmNote(input: NoteConfirmInput): Promise<NoteConfirmResult> {
@@ -1322,6 +1334,7 @@ const TOOL_STATUSES: readonly TraceStepStatus[] = [
   "denied",
   "failed",
   "pending_approval",
+  "cancelled",
 ];
 
 export interface StreamOutcome {

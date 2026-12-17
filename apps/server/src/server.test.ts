@@ -1107,7 +1107,10 @@ test("research agent toggles live, publishes a read-only patch approval, and bac
   assert.equal((await postJson(base, confirm, { ...patchArgs, scope: "blog-public" }, headers)).status, 403);
   assert.equal((await postJson(base, confirm, { ...patchArgs, workspace_id: "ws_blog_public" }, headers)).status, 403);
 
-  const response = await postJson(base, confirm, approvals[0].arguments, headers);
+  const bound = { ...approvals[0].arguments, approval_id: approvals[0].approval_id };
+  assert.match(bound.approval_id, /^apr_/);
+  assert.equal((await postJson(base, confirm, { ...bound, replacement_text: "other" }, headers)).status, 409);
+  const response = await postJson(base, confirm, bound, headers);
   assert.equal(response.status, 200);
   const result = await response.json();
   assert.equal(result.status, "success");
@@ -1115,6 +1118,9 @@ test("research agent toggles live, publishes a read-only patch approval, and bac
   assert.equal(result.audit.confirmed_by, "owner");
   assert.equal(result.audit.path_check, "allowed");
   assert.match(result.backup_path, /^research\.md\.savalet-bak\./);
+  assert.deepEqual(await (await postJson(base, confirm, bound, headers)).json(), result);
+  assert.equal((await postJson(base, confirm, { ...bound, target_text: "other" }, headers)).status, 409);
+  assert.equal((await postJson(base, confirm, { ...bound, mode: "append" }, headers)).status, 409);
   assert.equal(readFileSync(join(notesRoot, result.backup_path), "utf8"), original);
   const updated = original.replace(args.target_text, args.replacement_text);
   assert.equal(readFileSync(note, "utf8"), updated);
@@ -1125,6 +1131,20 @@ test("research agent toggles live, publishes a read-only patch approval, and bac
   const stale = await postJson(base, confirm, args, headers);
   assert.equal(stale.status, 409);
   assert.equal((await stale.json()).reason_code, "TARGET_NOT_FOUND");
+  writeFileSync(note, original);
+  const second = await (await postJson(base, "/api/chat", { message: "Check the snapshot" }, headers)).json();
+  const proposal = second.approvals[0];
+  const changed = original + "Separate edit\r\n";
+  writeFileSync(note, changed);
+  const changedResponse = await postJson(base, confirm, {
+    ...proposal.arguments, approval_id: proposal.approval_id,
+  }, headers);
+  assert.equal(changedResponse.status, 409);
+  const changedResult = await changedResponse.json();
+  assert.equal(changedResult.error, "TARGET_CHANGED");
+  assert.match(changedResult.approval_receipt.text, /原文已变动/);
+  assert.equal(readFileSync(note, "utf8"), changed);
+  writeFileSync(note, updated);
   assert.equal((await toggle(false)).status, 200);
   for (const tool of toolNames) assert.equal(server.runtime.tools.has(tool), false);
   assert.equal((await hook()).handlers, 0);
