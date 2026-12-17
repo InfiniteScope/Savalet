@@ -92,6 +92,33 @@ function readKey(call: ToolCall): string | undefined {
   const args = call.arguments ?? {};
   return JSON.stringify([call.tool_name, Object.keys(args).sort().map((key) => [key, args[key]])]);
 }
+
+const TEXT_FILE = /[\w\u4e00-\u9fff-]\.(?:md|mdx|txt|csv|tsv|log|[jt]sx?|[cm]js|jsonl?|py|rs|toml|ya?ml|css|html|sql)\b/i;
+
+// Focus the model on a specific read before offering overlapping searches.
+// Tool selection never grants access. The runtime still checks each call.
+function firstFileTool(ctx: RequestContext): string | undefined {
+  if (ctx.interaction_mode !== "work" || ctx.viewer.role !== "owner" || ctx.strict_grounding ||
+      ctx.session_window?.attachments_context || !ctx.location?.workspace_id) return;
+  const text = ctx.message.trim();
+  if (text.length > 240 || /https?:|写入|新建|创建|修改|替换|保存|修订|删除|批注|验证|脚本|记住|\b(?:write|create|edit|update|run|save|verify)\b/i.test(text)) return;
+  if (/(?:文件名|文档名|路径)(?:中|里)?(?:包?含|带有)|\b(?:file\s*name|path)\s+(?:contains?|containing)\b/i.test(text)) {
+    return "catalog.query";
+  }
+  if (/(?:读取|阅读|读一下|读下|查看|打开|\b(?:read|open|inspect)\b)/i.test(text) &&
+      TEXT_FILE.test(text) && !/\*|全文检索|搜索|目录下|查找|\b(?:search|find|grep)\b/i.test(text)) {
+    return "workspace.read_file";
+  }
+}
+
+function singleReadableMatch(result: ToolResult): boolean {
+  const { total, files } = result.content;
+  if (result.truncated || total !== 1 || !Array.isArray(files) || files.length !== 1) return false;
+  const file = files[0];
+  return isRecord(file) && typeof file.rel_path === "string" && TEXT_FILE.test(file.rel_path) &&
+    typeof file.size_bytes === "number" && file.size_bytes <= 512 * 1024;
+}
+
 function failedToolKey(call: ToolCall, result: ToolResult): string {
   const args = call.arguments ?? {};
   const targetKeys = [
@@ -344,6 +371,10 @@ export async function handleAgentLoop(
   const written = new Set<string>();
   let finishAfterRepeat = false;
   const hasTool = (name: string) => toolSpecs.some((tool) => tool.name === name);
+  const firstName = budget.max_steps >= 3 && !explicitInstruction ? firstFileTool(ctx) : undefined;
+  const readTool = toolSpecs.find((tool) => tool.name === "workspace.read_file");
+  let focusedTool = readTool && toolSpecs.find((tool) => tool.name === firstName);
+  let readCompleted = false;
   // `budget.timeout_ms` 是单步无响应（空闲）超时，而非把所有多步思考压在同一个 60s 倒计时里；
   // 同时设置整轮绝对安全上限，避免异常死循环无限占用资源。
   const stepTimeoutMs = Math.max(1, Math.floor(budget.timeout_ms));
@@ -390,6 +421,7 @@ export async function handleAgentLoop(
     // Reserve the last round for an answer, including on providers that
     // ignore a textual "no more tools" instruction.
     const answerOnly = finishAfterRepeat || (observations.length > 0 && step === budget.max_steps - 1);
+    const offered = focusedTool ? [focusedTool] : toolSpecs;
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
@@ -407,6 +439,11 @@ export async function handleAgentLoop(
         ...attachmentsSuffix,
         ...(workspaceSkeleton ? [workspaceSkeleton] : []),
         ...pluginNotes,
+        ...(focusedTool && !answerOnly ? [readCompleted
+          ? "已读到目标文件。信息足够就直接回答，缺具体行时再续读。"
+          : focusedTool === readTool
+            ? "直接读取目标文件。只问结尾时先传 tail_lines（未指定行数可取 8），不从头翻页。找不到时再扩大搜索。"
+            : "先按名称片段定位文件。找到唯一目标后直接读正文。"] : []),
         ...(extra?.escalationReason
           ? [`本次由 Chat 模式临时升档至 Work 模式（原因：${extra.escalationReason}），请直接调用合适工具完成任务并给出最终答复。`]
           : []),
@@ -435,7 +472,7 @@ export async function handleAgentLoop(
       stepBudget,
       meter,
       warnings,
-      answerOnly ? {} : { tools: toolSpecs, deferTextForToolCall: true },
+      answerOnly ? {} : { tools: offered, deferTextForToolCall: true },
       (detail) => {
         lastLlmError = detail;
       },
@@ -458,6 +495,8 @@ export async function handleAgentLoop(
     if (answerOnly) break;
 
     let stopAfterTools = false;
+    const focus = focusedTool;
+    focusedTool = undefined;
     let onlyRepeatedReads = true;
     const evidenceCount = collected.size;
     for (const call of toolCalls) {
@@ -519,6 +558,17 @@ export async function handleAgentLoop(
         break;
       }
       collectToolEvidence(result, scopes, collected, ctx.strict_grounding !== true && webAvailable(ctx, deps));
+      // Any miss, ambiguity, partial result or second read reopens all tools.
+      if (focus && toolCalls.length === 1 && call.tool_name === focus.name && result.status === "success") {
+        if (call.tool_name === "catalog.query" && singleReadableMatch(result)) {
+          focusedTool = readTool;
+        } else if (call.tool_name === "workspace.read_file" && !readCompleted && !result.truncated &&
+                   (result.content.start_line === 1 || typeof call.arguments.tail_lines === "number") &&
+                   result.content.end_line === result.content.total_lines) {
+          focusedTool = readTool;
+          readCompleted = true;
+        }
+      }
       const receipt = confirmedWrite(call.tool_name, result);
       if (receipt) written.add(receipt);
       observations.push({

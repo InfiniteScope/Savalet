@@ -2817,7 +2817,7 @@ test("a self-contained schedule uses the supplied budget without invoking a plan
     assert.equal(answer.text, "安排好了。");
     assert.equal(llm.callCount, 1);
     assert.equal(llm.calls[0]?.options.tools, undefined);
-    assert.match(llm.calls[0]!.envelope.stable_prefix.join(""), /相加核对总量/);
+    assert.match(llm.calls[0]!.envelope.stable_prefix.join(""), /逐段扣减预算.*剩余时间.*总时长/);
     assert.ok(!answer.trace?.some((t) => t.tool_name === "ipc.searchIndex"));
   }
   const lookup = await handleRequest(ownerCtx("看看我的笔记，只有两小时，怎么安排复习？"), { ipc: makeDataset() });

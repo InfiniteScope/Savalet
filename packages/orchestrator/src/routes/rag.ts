@@ -42,7 +42,7 @@ import { handleAgentLoop } from "./agent-loop.ts";
 const WORK_ESCALATION_TOOL: GatewayToolSpec = {
   name: "switch_to_work",
   description:
-    "仅当主人当前的任务需要工作区工具时调用：列出目录或文件、读取尚未检索到的本地文件、多步跨文档研读，或受控创建/编辑 .md、.txt 笔记。普通聊天、寒暄或已有证据足以回答时直接作答。Work 模式禁止执行 Shell 和运行代码脚本，遇到此类请求应直接拒绝，禁止切换。",
+    "仅当主人的任务需要工作区工具时调用，例如浏览目录、读取未检索到的文件、跨文档研读、受控创建或修改笔记、源码和数据文件。权限以当前工作区和启用的工具为准。普通聊天或已有证据足够时直接回答。禁止切换来执行任意命令或脚本。",
   parameters: {
     type: "object",
     properties: { reason: { type: "string", description: "需要调用工作区工具的简短原因" } },

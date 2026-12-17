@@ -427,6 +427,63 @@ test("workspace and partition creation keep mounted roots read-only unless expli
   }
 });
 
+test("Work narrows unambiguous file reads and restores discovery tools after a miss or partial result", async (t) => {
+  const rounds: string[][] = [];
+  let read = "";
+  let find = false;
+  const llm = new MockLlmGateway({
+    handler: ({ options }) => {
+      rounds.push(options.tools?.map((tool) => tool.name) ?? []);
+      if (find && rounds.length === 1) return { text: "", tool_calls: [{
+        call_id: "catalog", tool_name: "catalog.query", arguments: { name_contains: "project" },
+      }] };
+      if (read && rounds.length === (find ? 2 : 1)) return { text: "", tool_calls: [{
+        call_id: "read", tool_name: "workspace.read_file", arguments: { workspace_id: MOUNTED_ID, rel_path: read },
+      }] };
+      return { text: "Done" };
+    },
+  });
+  const { mountedPath, request, ipc } = await start(t, { llm });
+  writeFileSync(join(mountedPath, "project.md"), "One line");
+  writeFileSync(join(mountedPath, "large.md"), "partial\n".repeat(500));
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+  const partition_id = partitions.find(({ scope }: { scope: string }) => scope === "ws:mounted").id;
+  const chat = async (message: string, file = "", byName = false) => {
+    rounds.length = 0;
+    read = file;
+    find = byName;
+    const response = await request("POST", "/api/chat", {
+      message, interaction_mode: "work", permission_mode: "read_only", partition_id,
+    });
+    assert.equal(response.status, 200);
+  };
+  const byName = "找文件名包含 project 的文档并说明内容";
+  await chat(byName, "", true);
+  assert.deepEqual(rounds[0], ["catalog.query"]);
+  assert.ok(rounds[1]?.includes("workspace.search_files"));
+  const list = ipc.listCatalog;
+  ipc.listCatalog = async (params) => params.filters?.name_contains === "project" ? {
+    total: 1, files: [{
+      file_id: "file1", doc_id: "doc1", workspace_id: MOUNTED_ID, rel_path: "project.md",
+      mime: "text/markdown", size_bytes: 8, content_hash: "test", visibility: "ws:mounted",
+      processing_depth: "code-aware", index_state: "indexed",
+      indexed_at: null, source_updated_at: null, error_message: null,
+    }],
+  } : list(params);
+  await chat(byName, "project.md", true);
+  assert.deepEqual(rounds.slice(0, 2), [["catalog.query"], ["workspace.read_file"]]);
+  assert.ok(!rounds[2]?.includes("workspace.search_files"));
+  for (const path of ["missing.md", "large.md"]) {
+    await chat("读取 " + path, path);
+    assert.deepEqual(rounds[0], ["workspace.read_file"]);
+    assert.ok(rounds[1]?.includes("workspace.search_files"));
+  }
+  for (const message of ["读取报告.pdf", "读取 project.md 并创建副本", "在目录下搜索 *.ts"]) {
+    await chat(message);
+    assert.ok(rounds[0]?.includes("workspace.search_files"));
+  }
+});
+
 test("agent loop write guidance is live, plugin-gated and restricted to local owners", async (t) => {
   const message = "跨时间对比一下这些文章的变化";
   for (const options of [

@@ -2,6 +2,13 @@
 
 本目录用于独立评测与对照验证。标准基线与个性化评测各自运行，真实模型调用仅在显式启用时执行。
 
+## 检索与 Work 实测
+
+在仓库根目录运行 `cargo build --release -p savaletd`。下列脚本会启动单独的回环服务，临时数据库与运行结果保存在 `target/`，不挂载个人工作区。
+
+- [公开检索集的准备方式与对照结果](runners/reports/retrieval-2026-12-17.md)覆盖 BEIR 和中文 5k 子集。使用 [prepare-retrieval.py](runners/prepare-retrieval.py) 转换指定的本地快照，再运行 `node eval/runners/run-retrieval.ts <数据目录> lexical`。选择 `hashing` 可离线测混合排序，`qwen3 --defaults` 需要本机 Ollama。
+- [多轮对话和文件工具实测](runners/reports/work-2026-12-17.md)用 `node eval/runners/run-work.ts --live` 复现。会按本机 LLM 配置计费。脚本用合成文件测试真实对话、工具调用和写入确认，自动检查部分事实与调用行为。语气、计算和答案完整性需人工复核。
+
 <a id="personalization"></a>
 ## 个性化对照
 
