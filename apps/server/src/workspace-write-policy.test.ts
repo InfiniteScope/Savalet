@@ -405,6 +405,69 @@ test("a failed default notes move restores the old live mount and preserves pers
   assert.equal(existsSync(join(customPath, note.rel_path)), false);
 });
 
+test("each import cancels a partially registered mount when the scan fails", async (t) => {
+  const { request, live, cwd, config, localYaml, ipc } = await start(t, {
+    register(params) { if (params.root_path.endsWith("fail")) throw new Error("test scan interrupted"); },
+  });
+  const partition = (await request("GET", "/api/admin/knowledge-org")).body.partitions
+    .find(p => p.roots.some(r => r.workspace_id === MOUNTED_ID));
+  const path = join(cwd, "fail");
+  mkdirSync(path);
+  const before = [...live.entries()];
+  const saved = JSON.stringify([config.workspaces, config.mcp.allowed_scopes]);
+  const disk = existsSync(localYaml) ? readFileSync(localYaml, "utf8") : "";
+  const routes = [WORKSPACES, "/api/admin/partitions", `/api/admin/knowledge-partitions/${partition.id}/roots`];
+  for (const url of routes) {
+    await t.test(url, async () => {
+      const response = await request("POST", url, { path, allow_owner_write: true });
+      assert.equal(response.status, 502);
+      assert.equal(response.body.error, "WORKSPACE_REGISTER_FAILED");
+      assert.match(response.body.message, /test scan interrupted/);
+      assert.deepEqual([...live.entries()], before);
+      assert.equal(JSON.stringify([config.workspaces, config.mcp.allowed_scopes]), saved);
+      assert.equal(existsSync(localYaml) ? readFileSync(localYaml, "utf8") : "", disk);
+    });
+  }
+  ipc.unregisterWorkspace = undefined;
+  const missingRollback = await request("POST", WORKSPACES, { path });
+  assert.equal(missingRollback.status, 502);
+  assert.equal(missingRollback.body.rollback_failed, true);
+  ipc.registerWorkspace = undefined;
+  assert.equal((await request("POST", WORKSPACES, { path })).status, 501);
+});
+
+test("import roots compare canonical paths from the configured cwd and isolate public directories", async (t) => {
+  const { request, cwd, mountedPath, changes } = await start(t);
+  const inspection = await request("POST", WORKSPACES + "/inspect", { path: mountedPath });
+  assert.equal(inspection.body.already_registered, true);
+  const partition = (await request("GET", "/api/admin/knowledge-org")).body.partitions
+    .find(p => p.roots.some(r => r.workspace_id === MOUNTED_ID));
+  const child = join(cwd, "blog", "posts");
+  mkdirSync(child, { recursive: true });
+  for (const url of [WORKSPACES, "/api/admin/partitions", `/api/admin/partitions/${partition.id}/roots`]) {
+    const existing = await request("POST", url, { name: "renamed", path: mountedPath, allow_owner_write: true });
+    assert.equal(existing.status, 409);
+    assert.equal(existing.body.error, "WORKSPACE_EXISTS");
+    for (const path of [cwd, child]) {
+      const result = await request("POST", url, { path, allow_owner_write: true });
+      assert.equal(result.status, 403);
+      assert.equal(result.body.error, "PATH_FORBIDDEN");
+    }
+  }
+  assert.deepEqual(changes, []);
+});
+
+test("workspace rollback failures are visible and do not mask the original scan error", async (t) => {
+  const { request, cwd, ipc } = await start(t, { register() { throw new Error("scan stopped"); } });
+  ipc.unregisterWorkspace = async () => { throw new Error("remove stopped"); };
+  const path = join(cwd, "test-recovery");
+  mkdirSync(path);
+  const result = await request("POST", WORKSPACES, { path });
+  assert.equal(result.status, 502);
+  assert.equal(result.body.rollback_failed, true);
+  assert.match(result.body.message, /scan stopped.*重启/);
+});
+
 test("workspace and partition creation keep mounted roots read-only unless explicitly enabled", async (t) => {
   const { cwd, request, root, live, persisted } = await start(t);
   const partitions = "/api/admin/knowledge-partitions";

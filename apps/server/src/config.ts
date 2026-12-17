@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { DeploymentMode } from "@savalet/contracts";
+import type { DeploymentMode, ProcessingDepth } from "@savalet/contracts";
 
 /**
  * Savalet 运行时配置加载。
@@ -47,7 +47,7 @@ export interface WorkspaceConfig {
   name: string;
   path: string;
   visibility: string;
-  default_depth: string;
+  default_depth: ProcessingDepth;
   allow_owner_write: boolean;
   /** 可选的工作区级向量化开关：`false` 显式跳过向量生成，仅走 FTS5 词法索引。 */
   embed_enabled?: boolean;
@@ -167,13 +167,13 @@ const DEFAULT_PUBLIC_BASE_URL = "https://infinitescope.site";
 const DEFAULT_FAST_MODEL = "deepseek-flash";
 const DEFAULT_MAIN_MODEL = "deepseek-v4-pro";
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
-const ALLOWED_DEPTHS: ReadonlySet<string> = new Set([
+const ALLOWED_DEPTHS: readonly ProcessingDepth[] = [
   "catalog-only",
   "metadata",
   "deep-index",
   "code-aware",
   "manifest-only",
-]);
+];
 
 // ---------- YAML 子集解析 ----------
 
@@ -580,7 +580,7 @@ function normalizeWorkspaces(value: unknown): WorkspaceConfig[] {
       name: stringOf(item.name, id),
       path: workspacePath,
       visibility: stringOf(item.visibility, "owner-private"),
-      default_depth: ALLOWED_DEPTHS.has(depth) ? depth : "deep-index",
+      default_depth: ALLOWED_DEPTHS.find(value => value === depth) ?? "deep-index",
       allow_owner_write: booleanOf(item.allow_owner_write, false),
       ...(embedEnabled !== undefined ? { embed_enabled: embedEnabled } : {}),
     });

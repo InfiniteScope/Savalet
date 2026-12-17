@@ -3035,9 +3035,13 @@ export async function createSavaletServer(
     next: WorkspaceConfig,
     previous: WorkspaceConfig | undefined,
     removeStaleIndex: boolean,
-  ): Promise<{ scan?: WorkspaceRegisterResult } | null> {
+  ): Promise<{ ok: true; scan: WorkspaceRegisterResult } |
+    { ok: false; ipc_code: string; message: string; rollback_failed?: boolean }> {
     const registerWorkspace = options.ipc.registerWorkspace?.bind(options.ipc);
-    if (!registerWorkspace) return {};
+    const unregisterWorkspace = options.ipc.unregisterWorkspace?.bind(options.ipc);
+    if (!registerWorkspace || (removeStaleIndex && !unregisterWorkspace)) {
+      return { ok: false, ipc_code: "WORKSPACE_REGISTER_UNAVAILABLE", message: "当前数据服务无法更新工作区。" };
+    }
     const register = (workspace: WorkspaceConfig) => registerWorkspace({
       workspace_id: workspace.id,
       root_path: workspaceRoot(workspace, cwd),
@@ -3045,15 +3049,17 @@ export async function createSavaletServer(
       default_depth: workspace.default_depth,
       allow_owner_write: workspace.allow_owner_write,
     });
-    const unregisterWorkspace = options.ipc.unregisterWorkspace?.bind(options.ipc);
-    const purge = () => unregisterWorkspace?.({ workspace_id: next.id });
+    const purge = () => {
+      if (!unregisterWorkspace) throw new Error("数据服务未提供 workspace.unregister");
+      return unregisterWorkspace({ workspace_id: next.id });
+    };
     let purged = false;
     try {
       if (removeStaleIndex && unregisterWorkspace) {
         await purge();
         purged = true;
       }
-      return { scan: await register(next) };
+      return { ok: true, scan: await register(next) };
     } catch (error) {
       const detail = describeIpcError(error, "数据面更新工作区失败");
       emitLog("error", "workspace_update_failed", detail.message, {
@@ -3071,9 +3077,48 @@ export async function createSavaletServer(
         emitLog("error", "workspace_update_rollback_failed", rollback.message, {
           workspace_id: next.id, ipc_code: rollback.code,
         });
+        return {
+          ok: false, ipc_code: detail.code, rollback_failed: true,
+          message: `${detail.message}。未能恢复后台挂载，请重启本地服务后核对目录。`,
+        };
       }
-      return null;
+      return { ok: false, ipc_code: detail.code, message: detail.message };
     }
+  }
+
+  async function registerImport(res: ServerResponse, workspace: WorkspaceConfig) {
+    const result = await updateWorkspaceRegistration(workspace, undefined, false);
+    if (result.ok) return result.scan;
+    const { ok: _, ...detail } = result;
+    const unavailable = result.ipc_code === "WORKSPACE_REGISTER_UNAVAILABLE";
+    sendFailure(res, unavailable ? 501 : 502, unavailable ? result.ipc_code : "WORKSPACE_REGISTER_FAILED", detail);
+    return null;
+  }
+
+  function mountedAt(path: string) {
+    const key = workspacePathKey(path);
+    return config.workspaces.find(ws => workspacePathKey(realPathOrSelf(workspaceRoot(ws, cwd))) === key);
+  }
+
+  function resolveImport(res: ServerResponse, path: unknown) {
+    const result = resolveWorkspaceDirectory(path, cwd);
+    if (!result.ok) {
+      sendFailure(res, result.error === "PATH_FORBIDDEN" ? 403 : 400, result.error);
+      return;
+    }
+    if (mountedAt(result.path)) {
+      sendFailure(res, 409, "WORKSPACE_EXISTS");
+      return;
+    }
+    for (const ws of config.workspaces) {
+      if (!isPublicWorkspace(ws.visibility)) continue;
+      const root = workspaceRoot(ws, cwd);
+      if (pathsOverlap(result.path, root) || pathsOverlap(result.path, realPathOrSelf(root))) {
+        sendFailure(res, 403, "PATH_FORBIDDEN", { message: "此目录与公开博客重叠，请选择独立的私人目录。" });
+        return;
+      }
+    }
+    return result;
   }
 
   const unpersistedWorkspaceIds = new Set<string>();
@@ -3170,8 +3215,8 @@ export async function createSavaletServer(
       workspace.id = `ws_${slug}_${hash4}_${suffix}`;
       if (!useBaseVisibility) workspace.visibility = `${baseVisibility}-${hash4}-${suffix}`;
     }
-    const registration = await updateWorkspaceRegistration(workspace, undefined, false);
-    if (!registration?.scan) return sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED");
+    const scan = await registerImport(res, workspace);
+    if (!scan) return;
 
     config.workspaces.push(workspace);
     addMcpScopesForWorkspace(workspace);
@@ -3190,7 +3235,7 @@ export async function createSavaletServer(
       already_existed: false,
       workspace: { ...workspaceSummary(workspace), path: workspace.path },
       partition,
-      scan: registration.scan,
+      scan,
       workspaces: workspaceListPayload(),
       persisted,
     });
@@ -3216,9 +3261,8 @@ export async function createSavaletServer(
         message: DEFAULT_NOTES_REQUIRED_MESSAGE,
       });
     }
-    if (!await updateWorkspaceRegistration({ ...workspace, allow_owner_write: nextAllowWrite }, workspace, false)) {
-      return sendFailure(res, 502, "WORKSPACE_UPDATE_FAILED");
-    }
+    const update = await updateWorkspaceRegistration({ ...workspace, allow_owner_write: nextAllowWrite }, workspace, false);
+    if (!update.ok) return sendFailure(res, 502, "WORKSPACE_UPDATE_FAILED", { message: update.message });
     const previousAllowWrite = workspace.allow_owner_write;
     workspace.allow_owner_write = nextAllowWrite;
     const persistOutcome = persistLocalWorkspacesDetailed(localConfigPath, config.workspaces);
@@ -3290,9 +3334,8 @@ export async function createSavaletServer(
       allow_owner_write: true,
     };
     const moved = existing !== undefined && workspacePathKey(workspaceRoot(existing, cwd)) !== targetKey;
-    if (!await updateWorkspaceRegistration(workspace, existing, moved)) {
-      return sendFailure(res, 502, "WORKSPACE_UPDATE_FAILED");
-    }
+    const update = await updateWorkspaceRegistration(workspace, existing, moved);
+    if (!update.ok) return sendFailure(res, 502, "WORKSPACE_UPDATE_FAILED", { message: update.message });
 
     config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
     addMcpScopesForWorkspace(workspace);
@@ -3770,15 +3813,8 @@ export async function createSavaletServer(
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
       }
-      const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
-      if (!resolved.ok || !resolved.path) {
-        sendFailure(res, resolved.error === "PATH_FORBIDDEN" ? 403 : 400, resolved.error ?? "INVALID_ARGUMENTS");
-        return;
-      }
-      if (typeof options.ipc.registerWorkspace !== "function") {
-        sendFailure(res, 501, "WORKSPACE_REGISTER_UNAVAILABLE");
-        return;
-      }
+      const resolved = resolveImport(res, body.value.path);
+      if (!resolved) return;
       const name =
         typeof body.value.name === "string" && body.value.name.trim().length > 0
           ? body.value.name.trim().slice(0, 80)
@@ -3810,14 +3846,8 @@ export async function createSavaletServer(
         // 同名目录不能共享 visibility，否则会互相扩大可见范围。
         requestedVisibility = `ws:${slug}-${hash4}`;
       }
-      if (
-        config.workspaces.some(
-          (workspace) =>
-            workspace.id === workspaceId || resolve(workspace.path) === resolve(resolved.path!),
-        )
-      ) {
-        sendFailure(res, 409, "WORKSPACE_EXISTS");
-        return;
+      if (config.workspaces.some(workspace => workspace.id === workspaceId)) {
+        return sendFailure(res, 409, "WORKSPACE_EXISTS");
       }
       const allowOwnerWrite = body.value.allow_owner_write === true;
       const depthPlan = resolveImportEmbeddingDepth(body.value, resolved.path);
@@ -3833,29 +3863,8 @@ export async function createSavaletServer(
         default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
       };
-      let scan;
-      try {
-        scan = await options.ipc.registerWorkspace({
-          workspace_id: workspace.id,
-          root_path: workspace.path,
-          visibility: workspace.visibility,
-          default_depth: workspace.default_depth,
-          allow_owner_write: workspace.allow_owner_write,
-        });
-      } catch (error) {
-        // 补偿清理守护进程中可能已登记但扫描失败的残留注册。
-        await options.ipc.removeWorkspace({ workspace_id: workspace.id }).catch(() => {});
-        const detail = describeIpcError(error, "数据面注册工作区失败");
-        emitLog("error", "workspace_register_failed", detail.message, {
-          workspace_id: workspace.id,
-          ipc_code: detail.code,
-        });
-        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED", {
-          ipc_code: detail.code,
-          message: detail.message,
-        });
-        return;
-      }
+      const scan = await registerImport(res, workspace);
+      if (!scan) return;
       config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
       addMcpScopesForWorkspace(workspace);
       const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
@@ -3910,17 +3919,8 @@ export async function createSavaletServer(
         return;
       }
       const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
-      if (!resolved.ok || !resolved.path) {
-        sendFailure(
-          res,
-          resolved.error === "PATH_FORBIDDEN" ? 403 : 400,
-          resolved.error ?? "INVALID_ARGUMENTS",
-        );
-        return;
-      }
-      const alreadyRegistered = config.workspaces.some(
-        (workspace) => resolve(workspace.path).toLowerCase() === resolve(resolved.path!).toLowerCase(),
-      );
+      if (!resolved.ok) return sendFailure(res, resolved.error === "PATH_FORBIDDEN" ? 403 : 400, resolved.error);
+      const alreadyRegistered = !!mountedAt(resolved.path);
       const preview = inspectWorkspaceDirectory(resolved.path);
       const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
       const embeddingMode =
@@ -4251,19 +4251,8 @@ export async function createSavaletServer(
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
       }
-      const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
-      if (!resolved.ok || !resolved.path) {
-        sendFailure(
-          res,
-          resolved.error === "PATH_FORBIDDEN" ? 403 : 400,
-          resolved.error ?? "INVALID_ARGUMENTS",
-        );
-        return;
-      }
-      if (typeof options.ipc.registerWorkspace !== "function") {
-        sendFailure(res, 501, "WORKSPACE_REGISTER_UNAVAILABLE");
-        return;
-      }
+      const resolved = resolveImport(res, body.value.path);
+      if (!resolved) return;
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
       const groupId =
         typeof body.value.group_id === "string" && body.value.group_id.trim().length > 0
@@ -4273,15 +4262,7 @@ export async function createSavaletServer(
         sendFailure(res, 404, "GROUP_NOT_FOUND");
         return;
       }
-      if (
-        config.workspaces.some(
-          (workspace) =>
-            resolve(workspace.path).toLowerCase() === resolve(resolved.path!).toLowerCase(),
-        )
-      ) {
-        sendFailure(res, 409, "WORKSPACE_EXISTS");
-        return;
-      }
+
       const partitionName =
         typeof body.value.name === "string" && body.value.name.trim().length > 0
           ? body.value.name.trim().slice(0, 80)
@@ -4319,29 +4300,8 @@ export async function createSavaletServer(
         default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
       };
-      let scan;
-      try {
-        scan = await options.ipc.registerWorkspace({
-          workspace_id: workspace.id,
-          root_path: workspace.path,
-          visibility: workspace.visibility,
-          default_depth: workspace.default_depth,
-          allow_owner_write: workspace.allow_owner_write,
-        });
-      } catch (error) {
-        // 补偿清理守护进程中可能已登记但扫描失败的残留注册。
-        await options.ipc.removeWorkspace({ workspace_id: workspace.id }).catch(() => {});
-        const detail = describeIpcError(error, "数据面注册工作区失败");
-        emitLog("error", "workspace_register_failed", detail.message, {
-          workspace_id: workspace.id,
-          ipc_code: detail.code,
-        });
-        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED", {
-          ipc_code: detail.code,
-          message: detail.message,
-        });
-        return;
-      }
+      const scan = await registerImport(res, workspace);
+      if (!scan) return;
       config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
       addMcpScopesForWorkspace(workspace);
       const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
@@ -4414,28 +4374,8 @@ export async function createSavaletServer(
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
       }
-      const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
-      if (!resolved.ok || !resolved.path) {
-        sendFailure(
-          res,
-          resolved.error === "PATH_FORBIDDEN" ? 403 : 400,
-          resolved.error ?? "INVALID_ARGUMENTS",
-        );
-        return;
-      }
-      if (typeof options.ipc.registerWorkspace !== "function") {
-        sendFailure(res, 501, "WORKSPACE_REGISTER_UNAVAILABLE");
-        return;
-      }
-      if (
-        config.workspaces.some(
-          (workspace) =>
-            resolve(workspace.path).toLowerCase() === resolve(resolved.path!).toLowerCase(),
-        )
-      ) {
-        sendFailure(res, 409, "WORKSPACE_EXISTS");
-        return;
-      }
+      const resolved = resolveImport(res, body.value.path);
+      if (!resolved) return;
       const rootName =
         typeof body.value.name === "string" && body.value.name.trim().length > 0
           ? body.value.name.trim().slice(0, 80)
@@ -4464,29 +4404,8 @@ export async function createSavaletServer(
         default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
       };
-      let scan;
-      try {
-        scan = await options.ipc.registerWorkspace({
-          workspace_id: workspace.id,
-          root_path: workspace.path,
-          visibility: workspace.visibility,
-          default_depth: workspace.default_depth,
-          allow_owner_write: workspace.allow_owner_write,
-        });
-      } catch (error) {
-        // 补偿清理守护进程中可能已登记但扫描失败的残留注册。
-        await options.ipc.removeWorkspace({ workspace_id: workspace.id }).catch(() => {});
-        const detail = describeIpcError(error, "数据面注册工作区失败");
-        emitLog("error", "workspace_register_failed", detail.message, {
-          workspace_id: workspace.id,
-          ipc_code: detail.code,
-        });
-        sendFailure(res, 502, "WORKSPACE_REGISTER_FAILED", {
-          ipc_code: detail.code,
-          message: detail.message,
-        });
-        return;
-      }
+      const scan = await registerImport(res, workspace);
+      if (!scan) return;
       config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
       addMcpScopesForWorkspace(workspace);
       const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
