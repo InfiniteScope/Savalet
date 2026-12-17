@@ -164,38 +164,18 @@ function stdioNotes(): string[] {
 
 function httpNotes(endpoint: string): string[] {
   return [
-    `HTTP 模式连接 ${endpoint}，复用常驻 app-server 与 savaletd，零冷启动。`,
-    "配置中的 ${SAVALET_OWNER_TOKEN} 是占位符：运行时请通过环境变量注入真实 Token，切勿写进仓库。",
+    `HTTP 模式连接 ${endpoint}，需要运行中的 Savalet 服务。`,
+    "需要认证时，通过客户端的凭据设置或环境变量 SAVALET_OWNER_TOKEN 提供令牌。不要将真实令牌写进仓库。",
     `同时安装通用技能：${INTEGRATE_SKILL_PATH}，让 Agent 优先单次调用 savalet_brief。`,
   ];
 }
 
 function opencodeConfig(transport: IntegrateTransport, endpoint: string): string {
-  if (transport === "http") {
-    return pretty({
-      $schema: "https://opencode.ai/config.json",
-      mcp: {
-        savalet: {
-          type: "remote",
-          url: endpoint,
-          enabled: true,
-          headers: remoteHeaders(),
-        },
-      },
-    });
-  }
-  return pretty({
-    $schema: "https://opencode.ai/config.json",
-    mcp: {
-      savalet: {
-        type: "local",
-        command: [INTEGRATE_STDIO_COMMAND],
-        enabled: true,
-      },
-    },
-  });
+  const savalet = transport === "http"
+    ? { type: "remote", url: endpoint, oauth: false, headers: { Authorization: "Bearer {env:SAVALET_OWNER_TOKEN}" } }
+    : { type: "local", command: [INTEGRATE_STDIO_COMMAND] };
+  return pretty({ $schema: "https://opencode.ai/config.json", mcp: { servers: { savalet } } });
 }
-
 function claudeCodeConfig(transport: IntegrateTransport, endpoint: string): string {
   if (transport === "http") {
     return pretty({
@@ -294,25 +274,32 @@ function kimiCodeConfig(transport: IntegrateTransport, endpoint: string): string
 }
 
 function deepseekHarnessConfig(transport: IntegrateTransport, endpoint: string): string {
-  const briefEndpoint = endpoint
-    ? endpoint.replace(/\/mcp\/?$/, "/api/context/brief")
-    : `${INTEGRATE_DEFAULT_SERVER_URL}/api/context/brief`;
-  return [
-    "# 追加到 ~/.dsh/profiles/desktop/cordis.patch.yml 的 patch 列表：",
-    "# 通过 DSH 内置技能目录挂入 Savalet 通用技能，让 DeepSeek Harness 单跳调用本地知识库与分域画像。",
+  if (transport === "cli-skill") return [
+    "# 将 skills 的绝对路径追加到 customSkillDirs，保留原有的目录",
     "- id: skill-filesystem",
-    '  name: "@deepseek-ai/dsh-skill-filesystem"',
     "  config:",
     "    customSkillDirs:",
-    '      - "<你的 Savalet 仓库路径>/skills"',
-    `# Savalet HTTP 端点（${transport === "http" ? endpoint : briefEndpoint}）`,
-    transport === "stdio"
-      ? `# 若启用了 DSH MCP stdio 桥接，命令使用：${INTEGRATE_STDIO_COMMAND}`
-      : `# 若启用了远程/Token 鉴权，请设置环境变量 Authorization: Bearer ${INTEGRATE_TOKEN_PLACEHOLDER}`,
-    "",
+    '      - "<Savalet>/skills"',
+  ].join("\n");
+  return [
+    "# 在 desktop 或 headless 的 cordis.patch.yml 顶层列表中追加，空列表 [] 则替换",
+    "- insert:",
+    "    - id: mcp-savalet",
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    "      config:",
+    "        serverName: savalet",
+    ...(transport === "http" ? [
+      "        transport: streamable-http",
+      "        url: " + JSON.stringify(endpoint),
+      "        headers:",
+      "          Authorization: !!js '\"Bearer \" + process.env.SAVALET_OWNER_TOKEN'",
+    ] : [
+      "        transport: stdio",
+      "        command: savalet-mcp",
+      "        args: []",
+    ]),
   ].join("\n");
 }
-
 const TARGET_SKILL_DIRS: Record<IntegrateTarget, string> = {
   opencode: ".opencode/skills/savalet-context/SKILL.md",
   "claude-code": ".claude/skills/savalet-context/SKILL.md",
@@ -335,7 +322,7 @@ export function buildIntegration(
       : options.transport === "cli-skill"
         ? "cli-skill"
         : "stdio";
-  if (transport === "cli-skill") {
+  if (transport === "cli-skill" && target !== "deepseek-harness") {
     const skillDir = TARGET_SKILL_DIRS[target];
     return {
       target,
@@ -393,9 +380,8 @@ export function buildIntegration(
         config_format: "yaml",
         config: deepseekHarnessConfig(transport, endpoint),
         notes: [
-          "DeepSeek Harness 通过 @deepseek-ai/dsh-skill-filesystem 加载 Savalet 技能目录，并在对话中通过本地 HTTP /api/context/brief 或 /mcp 单跳获取证据与分域画像。",
-          `请将 <你的 Savalet 仓库路径>/skills 替换为真实路径（包含 ${INTEGRATE_SKILL_PATH}）。`,
-          `本机单人模式直连 http://127.0.0.1:8787 无需 Token；若开启 Token 鉴权，请在环境变量中注入 ${INTEGRATE_TOKEN_PLACEHOLDER}。`,
+          "选择对应的 DSH profile。命令行版使用 ~/.dsh/profiles/headless/cordis.patch.yml。",
+          ...(transport === "cli-skill" ? ["将 <Savalet> 替换为仓库的绝对路径。"] : notes),
         ],
       };
     case "codex":

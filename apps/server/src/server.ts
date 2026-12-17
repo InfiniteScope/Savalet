@@ -219,10 +219,12 @@ import {
 } from "@savalet/annotations";
 import { formatOutlineMarkdown } from "@savalet/contracts";
 import {
+  AgentPreviewChanged,
   applyLocalAgentInstall,
   detectLocalAgents,
   previewLocalAgentInstall,
   SUPPORTED_LOCAL_AGENT_IDS,
+  type AgentInstallRequest,
   type LocalAgentId,
 } from "./agent-installer.ts";
 import { createOutlineService } from "./outline-service.ts";
@@ -6967,9 +6969,9 @@ export async function createSavaletServer(
       path === "/api/admin/agents/preview" ||
       path === "/api/admin/agents/apply"
     ) {
-      if (deployment.mode !== "local") {
+      if (deployment.mode !== "local" || !isDirectLoopback(req) || hasProxyHeaders(req)) {
         sendFailure(res, 403, "LOCAL_ONLY", {
-          message: "一键接入本机 Agent 向导仅在本地桌面/本机模式可用，服务器部署模式下已禁用。",
+          message: "接入向导仅限本机直连。请打开桌面端或使用手动配置。",
         });
         return;
       }
@@ -6985,6 +6987,9 @@ export async function createSavaletServer(
         return;
       }
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (authenticateOwner(req).method === "session_cookie" && !isSameOriginStateChange(req)) {
+        return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      }
       const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
       if (!body.ok || !body.value) {
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
@@ -6995,34 +7000,43 @@ export async function createSavaletServer(
         (id): id is LocalAgentId =>
           typeof id === "string" && (SUPPORTED_LOCAL_AGENT_IDS as readonly string[]).includes(id),
       );
-      if (agents.length === 0) {
-        sendFailure(res, 400, "INVALID_ARGUMENTS", { message: "请至少选择一个本机 Agent" });
+      const { preferences, install_skill, install_mcp, preview_hash } = body.value;
+      if (agents.length === 0 || agents.length !== rawAgents.length ||
+          (preferences !== undefined && preferences !== "read" && preferences !== "remove") ||
+          (preferences && agents.some(id => !["opencode", "deepseek-harness", "dsh-headless"].includes(id))) ||
+          (install_skill !== undefined && typeof install_skill !== "boolean") ||
+          (install_mcp !== undefined && typeof install_mcp !== "boolean") ||
+          (preview_hash !== undefined && (typeof preview_hash !== "string" || !/^[0-9a-f]{64}$/.test(preview_hash)))) {
+        sendFailure(res, 400, "INVALID_ARGUMENTS", { message: "请检查所选客户端和接入方式。" });
         return;
       }
-      const installSkill = body.value.install_skill !== false;
-      const installMcp = body.value.install_mcp !== false;
+      const installSkill = !preferences && install_skill !== false;
+      const installMcp = !!preferences || install_mcp !== false;
       if (!installSkill && !installMcp) {
         sendFailure(res, 400, "INVALID_ARGUMENTS", { message: "请至少勾选 CLI+Skill 或 MCP stdio 中的一项" });
         return;
       }
+      const request: AgentInstallRequest = {
+        agents, install_skill: installSkill, install_mcp: installMcp,
+        ...(preferences ? { preferences } : {}),
+        ...(preview_hash ? { preview_hash } : {}),
+      };
       if (path === "/api/admin/agents/preview") {
-        const preview = previewLocalAgentInstall(installerOpts, {
-          agents,
-          install_skill: installSkill,
-          install_mcp: installMcp,
-        });
-        sendJson(res, 200, preview);
+        sendJson(res, 200, previewLocalAgentInstall(installerOpts, request));
         return;
       }
-      const result = applyLocalAgentInstall(installerOpts, {
-        agents,
-        install_skill: installSkill,
-        install_mcp: installMcp,
-      });
+      let result;
+      try {
+        result = applyLocalAgentInstall(installerOpts, request);
+      } catch (error) {
+        if (error instanceof AgentPreviewChanged) return sendFailure(res, 409, "AGENT_CONFIG_CHANGED", { message: error.message });
+        throw error;
+      }
       emitLog("info", "local_agents_installed", `已完成一键接入本机 Agent（成功 ${result.summary.succeeded} 项，备份 ${result.summary.backups_created} 份）`, {
         agents,
         install_skill: installSkill,
         install_mcp: installMcp,
+        preferences,
         ...result.summary,
       });
       sendJson(res, 200, {

@@ -2896,13 +2896,26 @@ test("server exposes layered document outline, cross-agent annotations with drif
     headers,
   );
   assert.equal(previewRes.status, 200);
-  const previewBody = (await previewRes.json()) as { summary: { total_files: number } };
+  const previewBody = (await previewRes.json()) as { summary: { total_files: number }; preview_hash: string };
   assert.equal(previewBody.summary.total_files, 2);
+  assert.match(previewBody.preview_hash, /^[0-9a-f]{64}$/);
+  assert.doesNotMatch(JSON.stringify(previewBody), /keepMe/);
+  const changed = await postJson(base, "/api/admin/agents/apply", {
+    agents: ["claude-code"], install_skill: false, install_mcp: true, preview_hash: previewBody.preview_hash,
+  }, headers);
+  assert.equal(changed.status, 409);
+  assert.match(await changed.text(), /AGENT_CONFIG_CHANGED/);
+  const invalid = await postJson(base, "/api/admin/agents/preview", {
+    agents: ["opencode"], preferences: "arbitrary",
+  }, headers);
+  assert.equal(invalid.status, 400);
+  const proxiedDetect = await fetch(`${base}/api/admin/agents/detect`, { headers: { ...headers, "X-Forwarded-Host": "example" } });
+  assert.equal(proxiedDetect.status, 403);
 
   const applyRes = await postJson(
     base,
     "/api/admin/agents/apply",
-    { agents: ["claude-code"], install_skill: true, install_mcp: true },
+    { agents: ["claude-code"], install_skill: true, install_mcp: true, preview_hash: previewBody.preview_hash },
     headers,
   );
   assert.equal(applyRes.status, 200);

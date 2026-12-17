@@ -19,6 +19,8 @@ import {
   fetchContextPackPreview,
   fetchMissionControl,
   patchAdminPlugin,
+  previewLocalAgentInstallApi,
+  applyLocalAgentInstallApi,
 } from "./client/lib/api.ts";
 import { buildAgentStarter, STARTER_AGENTS } from "./client/lib/mission-control.ts";
 import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
@@ -96,6 +98,25 @@ test("official plugin and mission requests use the authenticated same-origin API
   assert.equal(requests[0]?.init?.signal, controller.signal);
   assert.equal(requests[1]?.init?.body, '{"enabled":false}');
   assert.equal(requests[2]?.init?.signal, controller.signal);
+});
+
+test("local agent setup ties changes to a reviewed preview and keeps profile-only mode separate", async t => {
+  const requested: Array<{ url: string; init?: RequestInit }> = [];
+  const preview_hash = "1".repeat(64);
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    requested.push({ url, init });
+    return Response.json(requested.length === 1 ? {} : { preview_hash });
+  });
+  const request = {
+    agents: ["dsh-headless" as const], install_mcp: true, install_skill: false, preferences: "read" as const,
+  };
+  await assert.rejects(previewLocalAgentInstallApi(request), { code: "AGENT_PREVIEW_UNAVAILABLE" });
+  const preview = await previewLocalAgentInstallApi(request);
+  await applyLocalAgentInstallApi({ ...request, preview_hash: preview.preview_hash });
+  assert.equal(requested[1]?.url, "/api/admin/agents/preview");
+  assert.equal(requested[2]?.url, "/api/admin/agents/apply");
+  assert.deepEqual(JSON.parse(String(requested[2]?.init?.body)), { ...request, preview_hash });
+  assert.ok(requested.every(item => item.init?.credentials === "same-origin" && item.init.method === "POST"));
 });
 
 test("a context pack cannot silently widen the selected profile, drafts or knowledge scope", async (t) => {

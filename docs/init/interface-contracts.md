@@ -503,6 +503,8 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `GET /api/admin/knowledge` | 用一次 [catalog.summary](#ipc-v1) 汇总每个已挂载目录和分区的 `file_count` 与 `indexed_count`。旧版服务按目录分别计数 |
 | `GET /api/admin/context-pack/preview` | 默认合并生效偏好与全部可见分区的地图。`profile_only=1` 排除知识库与工作区偏好，和 `partition_id` 互斥。可设 `domain` 仅带全局和指定场景，`include_drafts=1` 附带待审项。返回本次选择、`combined_markdown`、文件清单、统计及 `preview_hash`。文件示例按目录轮选，授权范围与全量指纹一致才复用摘要 |
 | `POST /api/admin/context-pack/export` | 仅本机直连主人。JSON 提交相同选项（开关用布尔值）和 `target_dir`。设置页同时提交 `preview_hash`，内容变化返回 409 `CONTEXT_PACK_CHANGED`，旧调用方可省略。分区不可用返回 404，同名冲突或改过的旧包返回 409 `CONTEXT_PACK_CONFLICT`。两端均不触发模型生成 |
+| `GET /api/admin/agents/detect` | 本地模式直连主人。返回固定客户端路径与本机配置状态，不检测运行时连接。DSH 的 `deepseek-harness` 指桌面版，`dsh-headless` 指命令行版 |
+| `POST /api/admin/agents/preview`、`/apply` | 同上。选择 `agents`、`install_skill`、`install_mcp`，或用 `preferences: "read" / "remove"` 单独管理 OpenCode 或 DSH 的偏好服务。预览只返回计划写入的 Savalet 片段，设置页提交 `preview_hash` 校验确认前的变更，失配返回 409 `AGENT_CONFIG_CHANGED`。逐文件备份和写入，检查返回的每项结果 |
 | `GET /api/admin/annotations` | 可按 `status`、`doc_id`、`kind`、`drift` 过滤。先过滤，再按 `offset`（从 0 开始）、`limit`（1–300，默认 300）分页。返回当前页 `annotations`、匹配数 `total`、`offset`、`limit`，以及不随筛选和翻页变化的可见范围统计 `stats` |
 | `POST /api/admin/annotations/:id/reverify` | WebUI 携带 `If-Match`，值为已查看切片的 `content_version`（带双引号）。原文版本已改变返回 412，无法确认当前版本返回 404。兼容旧客户端省略请求头 |
 

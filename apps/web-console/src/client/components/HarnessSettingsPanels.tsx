@@ -45,6 +45,7 @@ import type {
   AgentInstallApplyResponse,
   AgentInstallComponentState,
   AgentInstallPreview,
+  AgentInstallRequest,
   AuthMode,
   CitationDensity,
   ContextPackExportResult,
@@ -965,12 +966,40 @@ const CONTEXT_PACK_DOMAIN_OPTIONS: ReadonlyArray<{ value: string; label: string 
   { value: "casual_chat", label: "日常闲聊" },
 ];
 
+function dshSettings(mode: InteropModeKey, mcpEndpoint: string) {
+  if (mode === "cli-skill") return [
+    "# 将 skills 的绝对路径追加到 customSkillDirs，保留原有的目录",
+    "- id: skill-filesystem",
+    "  config:",
+    "    customSkillDirs:",
+    '      - "<Savalet>/skills"',
+  ].join("\n");
+  return [
+    "# 在 desktop 或 headless 的 cordis.patch.yml 顶层列表中追加，空列表 [] 则替换",
+    "- insert:",
+    "    - id: mcp-savalet",
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    "      config:",
+    "        serverName: savalet",
+    ...(mode === "http" ? [
+      "        transport: streamable-http",
+      "        url: " + JSON.stringify(mcpEndpoint),
+      "        headers:",
+      "          Authorization: !!js '\"Bearer \" + process.env.SAVALET_OWNER_TOKEN'",
+    ] : [
+      "        transport: stdio",
+      "        command: savalet-mcp",
+      "        args: []",
+    ]),
+  ].join("\n");
+}
+
 function buildClientSnippet(
   client: ClientKey,
   mode: InteropModeKey,
   mcpEndpoint: string,
-  briefEndpoint: string,
 ): string {
+  if (client === "deepseek-harness") return dshSettings(mode, mcpEndpoint);
   const tokenPlaceholder = "${SAVALET_OWNER_TOKEN}";
   const authHeader = { Authorization: `Bearer ${tokenPlaceholder}` };
 
@@ -1004,11 +1033,14 @@ function buildClientSnippet(
       mode === "http"
         ? {
             $schema: "https://opencode.ai/config.json",
-            mcp: { savalet: { type: "remote", url: mcpEndpoint, enabled: true, headers: authHeader } },
+            mcp: { servers: { savalet: {
+              type: "remote", url: mcpEndpoint, oauth: false,
+              headers: { Authorization: "Bearer {env:SAVALET_OWNER_TOKEN}" },
+            } } },
           }
         : {
             $schema: "https://opencode.ai/config.json",
-            mcp: { savalet: { type: "local", command: ["savalet-mcp"], enabled: true } },
+            mcp: { servers: { savalet: { type: "local", command: ["savalet-mcp"] } } },
           },
       null,
       2,
@@ -1023,36 +1055,14 @@ function buildClientSnippet(
         ].join("\n")
       : ["[mcp_servers.savalet]", 'command = "savalet-mcp"', "args = []"].join("\n");
   }
-  if (client === "kimi-code") {
-    return JSON.stringify(
-      mode === "http"
-        ? { mcpServers: { savalet: { url: mcpEndpoint, headers: authHeader } } }
-        : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
-      null,
-      2,
-    );
-  }
-  if (client === "antigravity") {
-    return JSON.stringify(
-      mode === "http"
-        ? { mcpServers: { savalet: { url: mcpEndpoint, headers: authHeader } } }
-        : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
-      null,
-      2,
-    );
-  }
-  return [
-    "# 追加到 ~/.dsh/profiles/desktop/cordis.patch.yml 的 patch 列表：",
-    "- id: skill-filesystem",
-    '  name: "@deepseek-ai/dsh-skill-filesystem"',
-    "  config:",
-    "    customSkillDirs:",
-    '      - "<你的 Savalet 仓库路径>/skills"',
-    `# Savalet HTTP 端点：${mode === "http" ? mcpEndpoint : briefEndpoint}`,
-    `# 如需远程鉴权，请设置 Authorization: Bearer ${tokenPlaceholder}`,
-  ].join("\n");
+  return JSON.stringify(
+    mode === "http"
+      ? { mcpServers: { savalet: { url: mcpEndpoint, headers: authHeader } } }
+      : { mcpServers: { savalet: { command: "savalet-mcp", args: [] } } },
+    null,
+    2,
+  );
 }
-
 export interface InteropSettingsPanelProps {
   view: InteropView;
   onViewChange: (view: InteropView) => void;
@@ -1064,7 +1074,7 @@ export interface InteropSettingsPanelProps {
 }
 
 const AGENT_STATUS_LABEL: Record<AgentInstallComponentState, string> = {
-  installed: "已接入",
+  installed: "已配置",
   outdated: "可更新",
   missing: "未配置",
   invalid_config: "配置异常",
@@ -1072,7 +1082,7 @@ const AGENT_STATUS_LABEL: Record<AgentInstallComponentState, string> = {
 
 const ACTION_LABEL: Record<string, string> = {
   create: "新建文件",
-  merge: "无损合并",
+  merge: "合并",
   update: "更新内容",
   unchanged: "已是最新",
   error: "跳过（异常）",
@@ -1096,16 +1106,31 @@ export function InteropSettingsPanel({
   const [detectionError, setDetectionError] = useState(false);
   const [detectingAgents, setDetectingAgents] = useState<boolean>(false);
   const [selectedAgents, setSelectedAgents] = useState<LocalAgentId[]>([]);
+  const [feature, setFeature] = useState<"tools" | "read" | "remove">("tools");
+  const [wizardError, setWizardError] = useState("");
   const [installSkill, setInstallSkill] = useState<boolean>(true);
   const [installMcp, setInstallMcp] = useState<boolean>(true);
   const [wizardPreview, setWizardPreview] = useState<AgentInstallPreview | null>(null);
   const [wizardPreviewing, setWizardPreviewing] = useState<boolean>(false);
   const [wizardApplying, setWizardApplying] = useState<boolean>(false);
   const [wizardApplied, setWizardApplied] = useState<AgentInstallApplyResponse | null>(null);
+  const showTools = feature === "tools";
+  const install: AgentInstallRequest = {
+    agents: selectedAgents,
+    install_skill: showTools && installSkill,
+    install_mcp: !showTools || installMcp,
+    ...(feature !== "tools" ? { preferences: feature } : {}),
+  };
+  const wizardBusy = wizardApplying || wizardPreviewing;
+  const canPreview = !wizardBusy && !detectingAgents && !detectionError &&
+    selectedAgents.length > 0 && (install.install_skill || install.install_mcp);
+  const changedFiles = wizardPreview ? wizardPreview.summary.total_files -
+    wizardPreview.summary.unchanged_count - wizardPreview.summary.error_count : 0;
 
   const scanLocalAgents = useCallback(async () => {
     if (authMode !== "local") return;
     setDetectingAgents(true);
+    setWizardError("");
     setDetectionError(false);
     setWizardPreview(null);
     setWizardApplied(null);
@@ -1125,6 +1150,7 @@ export function InteropSettingsPanel({
   }, [scanLocalAgents, view]);
 
   function toggleAgentSelection(id: LocalAgentId) {
+    setWizardError("");
     setWizardPreview(null);
     setWizardApplied(null);
     setSelectedAgents((prev) =>
@@ -1133,61 +1159,46 @@ export function InteropSettingsPanel({
   }
 
   async function handlePreviewWizard() {
-    if (selectedAgents.length === 0 || (!installSkill && !installMcp)) {
-      onNotify?.("请至少勾选一个本机 Agent 与一项接入方式");
-      return;
-    }
+    if (!canPreview) return;
+    setWizardError("");
     setWizardPreviewing(true);
     setWizardPreview(null);
     setWizardApplied(null);
     try {
-      const res = await previewLocalAgentInstallApi({
-        agents: selectedAgents,
-        install_skill: installSkill,
-        install_mcp: installMcp,
-      });
+      const res = await previewLocalAgentInstallApi(install);
       setWizardPreview(res);
     } catch (err) {
-      onNotify?.(err instanceof Error ? `预览失败：${err.message}` : "预览配置变更失败");
+      setWizardError(err instanceof ApiError && err.detail || "预览配置变更失败，请重试。");
     } finally {
       setWizardPreviewing(false);
     }
   }
 
   async function handleApplyWizard() {
-    if (!wizardPreview || wizardApplying || wizardPreviewing) return;
-    if (selectedAgents.length === 0 || (!installSkill && !installMcp)) {
-      onNotify?.("请至少勾选一个本机 Agent 与一项接入方式");
-      return;
-    }
+    if (!canPreview || !wizardPreview || !changedFiles || wizardPreview.summary.error_count) return;
+    setWizardError("");
     setWizardApplying(true);
     try {
       const res = await applyLocalAgentInstallApi({
-        agents: selectedAgents,
-        install_skill: installSkill,
-        install_mcp: installMcp,
+        ...install, preview_hash: wizardPreview.preview_hash,
       });
       setWizardApplied(res);
       setDetectedAgents(res.agents);
       setWizardPreview(null);
-      onNotify?.(
-        `本机 Agent 接入完成：写入/合并 ${res.summary.succeeded} 项，自动备份 ${res.summary.backups_created} 份原配置`,
-      );
+      onNotify?.(`已更新 ${res.summary.succeeded} 个配置文件${res.summary.failed ? "，部分文件未写入" : ""}`);
     } catch (err) {
       setWizardPreview(null);
-      onNotify?.(err instanceof Error ? `接入失败：${err.message}` : "接入失败");
+      setWizardError(err instanceof ApiError && err.detail || "未能写入配置，请重新预览。");
     } finally {
       setWizardApplying(false);
     }
   }
 
-  const wizardBusy = wizardApplying || wizardPreviewing;
-
   const activeClient = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
   const snippet = useMemo(
     () =>
-      buildClientSnippet(client, mode, mcpEndpoint, briefEndpoint),
-    [client, mode, mcpEndpoint, briefEndpoint],
+      buildClientSnippet(client, mode, mcpEndpoint),
+    [client, mode, mcpEndpoint],
   );
 
   async function handleCopy(id: string, value: string, label: string) {
@@ -1226,11 +1237,19 @@ export function InteropSettingsPanel({
       {view === "local" && authMode === "local" ? (
         <section className="v2-st-section v2-wizard-card">
           <div className="v2-st-section-head">
-            <div>
-              <h4>接入本机 Agent</h4>
-              <span className="v2-muted-hint">
-                选择要接入的客户端，预览文件变更。确认后写入并备份原配置。
-              </span>
+            <div className="v2-interop-tabs" role="group" aria-label="接入内容">
+              {([["tools", "知识库与工具"], ["read", "只读偏好"], ["remove", "断开偏好服务"]] as const).map(([key, label]) => (
+                <button type="button" disabled={wizardBusy} aria-pressed={feature === key} key={key}
+                  className={feature === key ? "v2-interop-tab active" : "v2-interop-tab"}
+                  onClick={() => {
+                    if (key === feature) return;
+                    setFeature(key);
+                    setSelectedAgents([]);
+                    setWizardPreview(null);
+                    setWizardApplied(null);
+                    setWizardError("");
+                  }}>{label}</button>
+              ))}
             </div>
             <button
               type="button"
@@ -1244,9 +1263,16 @@ export function InteropSettingsPanel({
           </div>
 
           {detectionError && <div role="alert" className="answer-error">无法读取本机客户端，请重新扫描或使用手动配置。</div>}
+          <div className="v2-setting-desc">
+            {showTools ? "允许可信客户端查询本机资料与偏好。客户端使用远程模型时，结果可能发送给模型服务。"
+              : feature === "read"
+                ? "添加只读 prefs 服务，让客户端按任务获取生效偏好。可能发送给远程模型。已安装的其他工具不受影响。"
+                : "只移除 Savalet 添加的 prefs 接入项。保留本地画像、知识库和其他工具。"}
+          </div>
           <div className="v2-wizard-agent-grid">
-            {detectedAgents.map((agent) => {
+            {detectedAgents.filter(agent => showTools || agent.preferences_status).map((agent) => {
               const checked = selectedAgents.includes(agent.id);
+              const needInit = !agent.detected && (!showTools || agent.id === "dsh-headless" || agent.id === "deepseek-harness");
               return (
                 <button
                   key={agent.id}
@@ -1258,7 +1284,7 @@ export function InteropSettingsPanel({
                         ? "v2-wizard-agent-card detected"
                         : "v2-wizard-agent-card"
                   }
-                  disabled={wizardBusy || detectingAgents}
+                  disabled={wizardBusy || detectingAgents || needInit}
                   aria-pressed={checked}
                   onClick={() => toggleAgentSelection(agent.id)}
                 >
@@ -1270,16 +1296,16 @@ export function InteropSettingsPanel({
                       <strong>{agent.name}</strong>
                     </span>
                     <span className={agent.detected ? "v2-pill-tag confirmed" : "v2-pill-tag"}>
-                      {agent.detected ? "已检测到" : "未检测到"}
+                      {agent.detected ? "已检测到" : needInit ? "请先启动客户端" : "未检测到"}
                     </span>
                   </span>
-                  <span className="v2-wizard-agent-pills">
+                  {showTools ? <span className="v2-wizard-agent-pills">
                     <span
                       className={
                         agent.skill_status === "installed" ? "v2-wizard-mini ok" : "v2-wizard-mini"
                       }
                     >
-                      Skill: {AGENT_STATUS_LABEL[agent.skill_status]}
+                      技能 · {AGENT_STATUS_LABEL[agent.skill_status]}
                     </span>
                     <span
                       className={
@@ -1290,16 +1316,18 @@ export function InteropSettingsPanel({
                             : "v2-wizard-mini"
                       }
                     >
-                      MCP: {AGENT_STATUS_LABEL[agent.mcp_status]}
+                      MCP · {AGENT_STATUS_LABEL[agent.mcp_status]}
                     </span>
-                  </span>
+                  </span> : <span className="v2-setting-desc">
+                    prefs · {agent.preferences_status === "outdated" ? "可切换为只读" : AGENT_STATUS_LABEL[agent.preferences_status ?? "missing"]}
+                  </span>}
                 </button>
               );
             })}
           </div>
 
           <div className="v2-wizard-controls">
-            <div className="v2-wizard-checks">
+            {showTools ? <div className="v2-wizard-checks">
               <label className="v2-wizard-opt">
                 <input
                   type="checkbox"
@@ -1307,6 +1335,7 @@ export function InteropSettingsPanel({
                   checked={installSkill}
                   onChange={(e) => {
                     setInstallSkill(e.target.checked);
+                    setWizardError("");
                     setWizardPreview(null);
                     setWizardApplied(null);
                   }}
@@ -1320,42 +1349,34 @@ export function InteropSettingsPanel({
                   checked={installMcp}
                   onChange={(e) => {
                     setInstallMcp(e.target.checked);
+                    setWizardError("");
                     setWizardPreview(null);
                     setWizardApplied(null);
                   }}
                 />
                 <span>合并 MCP stdio 配置</span>
               </label>
-            </div>
+            </div> : <span className="v2-setting-desc">已选 {selectedAgents.length} 个客户端</span>}
 
             <div className="v2-btn-row">
               <button
                 type="button"
-                className="v2-btn-pill"
-                disabled={wizardBusy || detectingAgents || detectionError || selectedAgents.length === 0 || (!installSkill && !installMcp)}
+                className={wizardPreview ? "v2-btn-pill" : "v2-btn-pill primary"}
+                disabled={!canPreview}
                 onClick={() => void handlePreviewWizard()}
               >
                 {wizardPreviewing ? "生成预览…" : "预览变更"}
               </button>
-              <button
-                type="button"
-                className="v2-btn-pill primary"
-                disabled={wizardBusy || !wizardPreview || detectingAgents || detectionError}
-                onClick={() => void handleApplyWizard()}
-              >
-                {wizardApplying ? "接入中…" : `确认接入 (${selectedAgents.length})`}
-              </button>
             </div>
           </div>
 
+          {wizardError && <div role="alert" className="answer-error">{wizardError}</div>}
           {wizardPreview ? (
             <div className="v2-wizard-preview">
-              <div className="v2-wizard-preview-head">
-                <strong>
-                  变更预览：共 {wizardPreview.summary.total_files} 个文件（新建{" "}
-                  {wizardPreview.summary.create_count} / 合并 {wizardPreview.summary.merge_count} / 更新{" "}
-                  {wizardPreview.summary.update_count} / 无需改动 {wizardPreview.summary.unchanged_count}）
-                </strong>
+              <div className="v2-wizard-preview-head" role="status">
+                <strong>{wizardPreview.summary.error_count
+                  ? "有配置需要核对，请处理后重新预览或取消选择对应客户端。"
+                  : changedFiles ? `将变更 ${changedFiles} 个文件，写入前会备份已有文件。` : "配置已符合选择，无需写入。"}</strong>
               </div>
               <div className="v2-wizard-plan-list">
                 {wizardPreview.plans.map((plan) => (
@@ -1365,12 +1386,12 @@ export function InteropSettingsPanel({
                   >
                     <div className="v2-wizard-plan-top">
                       <span>
-                        <strong>{plan.agent_name}</strong> · {plan.component.toUpperCase()}
+                        <strong>{plan.agent_name}</strong> · {{ skill: "技能", patch: "DSH 补丁", mcp: "MCP", prefs: "偏好服务" }[plan.component]}
                       </span>
                       <span className="v2-wizard-plan-badges">
                         <span className="v2-pill-tag">{ACTION_LABEL[plan.action] ?? plan.action}</span>
                         {plan.will_backup ? (
-                          <span className="v2-pill-tag confirmed">将自动备份 .bak</span>
+                          <span className="v2-pill-tag confirmed">保留备份</span>
                         ) : null}
                       </span>
                     </div>
@@ -1382,15 +1403,20 @@ export function InteropSettingsPanel({
                   </div>
                 ))}
               </div>
+              {changedFiles > 0 && !wizardPreview.summary.error_count && (
+                <button type="button" className="v2-btn-pill primary" disabled={!canPreview}
+                  onClick={() => void handleApplyWizard()}>
+                  {wizardApplying ? "正在更新…" : feature === "remove" ? "确认断开偏好服务" : "确认写入配置"}
+                </button>
+              )}
             </div>
           ) : null}
 
           {wizardApplied ? (
-            <div className="v2-wizard-result">
+            <div className="v2-wizard-result" role="status">
               <strong>
-                接入完成：成功处理 {wizardApplied.summary.succeeded} 项，已是最新{" "}
-                {wizardApplied.summary.unchanged} 项，自动备份 {wizardApplied.summary.backups_created} 份
-                {wizardApplied.summary.failed > 0 ? `，失败 ${wizardApplied.summary.failed} 项` : ""}
+                已更新 {wizardApplied.summary.succeeded} 个文件，已备份 {wizardApplied.summary.backups_created} 份
+                {wizardApplied.summary.failed > 0 ? `，失败 ${wizardApplied.summary.failed} 项` : "。请重启客户端检查连接。"}
               </strong>
               <ul className="v2-wizard-result-list">
                 {wizardApplied.applied.map((item) => (
@@ -1488,7 +1514,7 @@ export function InteropSettingsPanel({
                   : "MCP HTTP 配置"}
             </h4>
             <span className="v2-muted-mono">
-              {mode === "cli-skill" ? "skills/savalet-context/SKILL.md" : activeClient.configPath}
+              {mode === "cli-skill" && client !== "deepseek-harness" ? "skills/savalet-context/SKILL.md" : activeClient.configPath}
             </span>
           </div>
 
@@ -1509,7 +1535,7 @@ export function InteropSettingsPanel({
           <div className="v2-code-card">
             <div className="v2-code-card-head">
               <span className="v2-muted-mono">
-                {mode === "cli-skill"
+                {client === "deepseek-harness" ? "选择 desktop 或 headless 对应的 cordis.patch.yml" : mode === "cli-skill"
                   ? `技能路径：${activeClient.skillPath}`
                   : `建议文件：${activeClient.configPath}`}
               </span>

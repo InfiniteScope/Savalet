@@ -12,6 +12,7 @@ import { readLegacyToken } from "./storage.ts";
 import type {
   AgentInstallApplyResponse,
   AgentInstallPreview,
+  AgentInstallRequest,
   AdminPluginView,
   AdminPluginsPayload,
   MissionControlPayload,
@@ -62,7 +63,6 @@ import type {
   LlmProtocol,
   LlmRoutingConfig,
   LlmTestResult,
-  LocalAgentId,
   LogEntry,
   LogLevel,
   LogQueryResult,
@@ -2057,22 +2057,20 @@ export async function detectLocalAgentsApi(): Promise<{ agents: DetectedLocalAge
   return requestJson<{ agents: DetectedLocalAgent[] }>("/api/admin/agents/detect");
 }
 
-export async function previewLocalAgentInstallApi(input: {
-  agents: LocalAgentId[];
-  install_skill: boolean;
-  install_mcp: boolean;
-}): Promise<AgentInstallPreview> {
-  return requestJson<AgentInstallPreview>("/api/admin/agents/preview", {
+export async function previewLocalAgentInstallApi(input: AgentInstallRequest): Promise<AgentInstallPreview> {
+  const preview = await requestJson<AgentInstallPreview>("/api/admin/agents/preview", {
     method: "POST",
     body: JSON.stringify(input),
   });
+  if (!/^[a-f0-9]{64}$/.test(preview.preview_hash)) {
+    throw new ApiError(409, "AGENT_PREVIEW_UNAVAILABLE", "无法校验变更，请更新本机服务再试。");
+  }
+  return preview;
 }
 
-export async function applyLocalAgentInstallApi(input: {
-  agents: LocalAgentId[];
-  install_skill: boolean;
-  install_mcp: boolean;
-}): Promise<AgentInstallApplyResponse> {
+export async function applyLocalAgentInstallApi(
+  input: AgentInstallRequest & { preview_hash: string },
+): Promise<AgentInstallApplyResponse> {
   return requestJson<AgentInstallApplyResponse>("/api/admin/agents/apply", {
     method: "POST",
     body: JSON.stringify(input),

@@ -1295,7 +1295,8 @@ export type LocalAgentId =
   | "opencode"
   | "codex"
   | "kimi-code"
-  | "deepseek-harness";
+  | "deepseek-harness"
+  | "dsh-headless";
 
 export type AgentInstallComponentState = "installed" | "outdated" | "missing" | "invalid_config";
 export type PlannedFileAction = "create" | "merge" | "update" | "unchanged" | "error";
@@ -1309,13 +1310,14 @@ export interface DetectedLocalAgent {
   skill_path: string;
   mcp_status: AgentInstallComponentState;
   skill_status: AgentInstallComponentState;
+  preferences_status?: AgentInstallComponentState;
   recommended_selected: boolean;
 }
 
 export interface PlannedFileChange {
   agent_id: LocalAgentId;
   agent_name: string;
-  component: "skill" | "mcp";
+  component: "skill" | "mcp" | "prefs" | "patch";
   target_path: string;
   action: PlannedFileAction;
   will_backup: boolean;
@@ -1324,7 +1326,15 @@ export interface PlannedFileChange {
   error?: string;
 }
 
+export interface AgentInstallRequest {
+  agents: LocalAgentId[];
+  install_skill: boolean;
+  install_mcp: boolean;
+  preferences?: "read" | "remove";
+}
+
 export interface AgentInstallPreview {
+  preview_hash: string;
   plans: PlannedFileChange[];
   summary: {
     total_files: number;
@@ -1339,7 +1349,7 @@ export interface AgentInstallPreview {
 export interface AppliedFileChange {
   agent_id: LocalAgentId;
   agent_name: string;
-  component: "skill" | "mcp";
+  component: PlannedFileChange["component"];
   target_path: string;
   action: PlannedFileAction;
   backup_path?: string;

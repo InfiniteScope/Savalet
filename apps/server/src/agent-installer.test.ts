@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
   configurePreferenceClients,
+  AgentPreviewChanged,
   applyLocalAgentInstall,
   detectLocalAgents,
   previewLocalAgentInstall,
@@ -96,8 +97,11 @@ test("local agent installer detects installed agents, previews diffs, creates ba
   const claudeJson = JSON.parse(readFileSync(join(homeDir, ".claude.json"), "utf8"));
   assert.equal(claudeJson.theme, "dark");
   assert.deepEqual(claudeJson.mcpServers.otherServer, { command: "npx", args: ["-y", "other-mcp"] });
-  assert.match(claudeJson.mcpServers.savalet.command, /savalet-mcp\.cmd$/);
+  assert.equal(claudeJson.mcpServers.savalet.command, process.execPath);
+  assert.deepEqual(claudeJson.mcpServers.savalet.args, [join(repoRoot, "apps", "mcp-server", "src", "main.ts")]);
   assert.equal(existsSync(join(homeDir, ".claude.json.savalet-bak.20261204-120000")), true);
+  const skill = readFileSync(join(homeDir, ".claude/skills/savalet-context/SKILL.md"), "utf8");
+  assert.match(skill, /```powershell\n& '.*savalet\.cmd' brief/);
 
   // OpenCode 合并保留 `existing`
   const opencodeJson = JSON.parse(
@@ -127,6 +131,12 @@ test("local agent installer detects installed agents, previews diffs, creates ba
   });
   assert.equal(secondApply.summary.unchanged, 6);
   assert.equal(secondApply.summary.backups_created, 0);
+  const custom = codexToml + 'enabled = false\n';
+  writeFileSync(join(homeDir, ".codex", "config.toml"), custom);
+  assert.equal(applyLocalAgentInstall(opts, {
+    agents: ["codex"], install_skill: false, install_mcp: true,
+  }).summary.failed, 1);
+  assert.equal(readFileSync(join(homeDir, ".codex", "config.toml"), "utf8"), custom);
 
   // 5) 损坏的 JSON 文件必须拒绝覆盖
   mkdirSync(join(homeDir, ".kimi"), { recursive: true });
@@ -179,4 +189,99 @@ test("read-only preferences use existing OpenCode and DSH profiles and preserve 
   assert.equal(readFileSync(results[2]!.target_path, "utf8"), "- id: existing\n  disabled: true\n");
   writeFileSync(oc, '{"mcp":{"prefs":{"enabled":false}}}');
   assert.throws(() => configurePreferenceClients(opts, ["opencode"], "apply"), /保留/);
+});
+
+test("client previews only include managed entries and do not accept a changed selection or file", t => {
+  const home = mkdtempSync(join(tmpdir(), "savalet-preview-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const opts = { home_dir: home, repo_root: join(home, "我的 repo") };
+  const dir = join(home, ".config/opencode");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "opencode.json");
+  const initial = { provider: { secret: "private-value" }, mcp: { servers: { myTool: { type: "remote", url: "private-url" } } } };
+  writeFileSync(path, JSON.stringify(initial));
+  const request = { agents: ["opencode" as const], install_skill: false, install_mcp: true, preferences: "read" as const };
+  const preview = previewLocalAgentInstall(opts, request);
+  assert.match(preview.plans[0]!.after_preview, /--preferences-only/);
+  assert.doesNotMatch(JSON.stringify(preview), /private-url|private-value|myTool|original_hash|full_after/);
+  const before = { ...request, preview_hash: preview.preview_hash };
+  assert.throws(() => applyLocalAgentInstall(opts, { ...before, preferences: "remove" }), AgentPreviewChanged);
+  writeFileSync(path, JSON.stringify(initial) + "\r\n");
+  assert.throws(() => applyLocalAgentInstall(opts, before), AgentPreviewChanged);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), initial);
+  const apply = applyLocalAgentInstall(opts, { ...request, preview_hash: previewLocalAgentInstall(opts, request).preview_hash });
+  assert.equal(apply.summary.succeeded, 1);
+  assert.equal(apply.summary.backups_created, 1);
+  const v2 = JSON.parse(readFileSync(path, "utf8"));
+  assert.deepEqual(v2.mcp.servers.myTool, initial.mcp.servers.myTool);
+  assert.equal(v2.mcp.servers.prefs.codemode, false);
+  assert.equal(v2.mcp.servers.prefs.command.at(-1), "--preferences-only");
+  assert.equal(v2.mcp.prefs, undefined);
+  assert.equal(v2.mcp.servers.savalet, undefined);
+  assert.equal(detectLocalAgents(opts).find(client => client.id === "opencode")?.preferences_status, "installed");
+  applyLocalAgentInstall(opts, { ...request, preferences: "remove" });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), initial);
+  applyLocalAgentInstall(opts, { ...request, preferences: undefined });
+  const full = JSON.parse(readFileSync(path, "utf8"));
+  assert.deepEqual(full.mcp.servers.myTool, initial.mcp.servers.myTool);
+  assert.equal(full.mcp.servers.savalet.command[0], process.execPath);
+  writeFileSync(path, '{"mcp":{"servers":false}}');
+  assert.equal(applyLocalAgentInstall(opts, { ...request, preferences: undefined }).summary.failed, 1);
+  assert.equal(readFileSync(path, "utf8"), '{"mcp":{"servers":false}}');
+});
+
+test("DSH patches keep desktop and headless separate and preserve unrelated entries and read-only prefs", t => {
+  const home = mkdtempSync(join(tmpdir(), "savalet-dsh-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const opts = { home_dir: home, repo_root: join(home, "my repo") };
+  const dir = join(home, ".dsh/profiles/headless");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "cordis.patch.yml");
+  const existing = "- id: other\r\n  disabled: true\r\n  # private-value\r\n";
+  writeFileSync(path, existing);
+  const agents = detectLocalAgents(opts);
+  assert.equal(agents.find(a => a.id === "deepseek-harness")?.detected, false);
+  assert.equal(agents.find(a => a.id === "dsh-headless")?.detected, true);
+  const request = { agents: ["dsh-headless" as const], install_mcp: true, install_skill: true };
+  assert.equal(applyLocalAgentInstall(opts, { ...request, agents: ["deepseek-harness"] }).summary.failed, 1);
+  assert.equal(existsSync(join(home, ".deepseek-harness")), false);
+  const preview = previewLocalAgentInstall(opts, request);
+  assert.equal(preview.summary.total_files, 1);
+  assert.doesNotMatch(JSON.stringify(preview), /private-value/);
+  assert.equal(applyLocalAgentInstall(opts, request).summary.succeeded, 1);
+  const current = readFileSync(path, "utf8");
+  assert.ok(current.startsWith(existing));
+  assert.match(current, /customSkillDirs:/);
+  assert.match(current, /serverName: savalet\r\n/);
+  assert.doesNotMatch(current, /(?<!\r)\n/);
+  assert.equal(applyLocalAgentInstall(opts, request).summary.unchanged, 1);
+  assert.equal(applyLocalAgentInstall(opts, { ...request, preferences: "read" }).summary.succeeded, 1);
+  assert.match(readFileSync(path, "utf8"), /--preferences-only/);
+  assert.equal(applyLocalAgentInstall(opts, request).summary.unchanged, 1);
+  assert.equal(applyLocalAgentInstall(opts, { ...request, preferences: "remove" }).summary.succeeded, 1);
+  assert.equal(readFileSync(path, "utf8"), current);
+  for (const custom of [existing + "- id: skill-filesystem\n", existing + "- insert:\n    - id: mcp-savalet\n",
+    current.replace("serverName: savalet", "serverName: custom")]) {
+    writeFileSync(path, custom);
+    assert.equal(applyLocalAgentInstall(opts, request).summary.failed, 1);
+    assert.equal(readFileSync(path, "utf8"), custom);
+  }
+});
+
+test("installer skips linked files and redirected directories without including their contents", t => {
+  const home = mkdtempSync(join(tmpdir(), "savalet-redirect-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const opts = { home_dir: home, repo_root: join(home, "repo") };
+  const keep = join(home, "separate");
+  mkdirSync(keep);
+  const secret = join(keep, "config.toml");
+  writeFileSync(secret, "private-value\n");
+  symlinkSync(keep, join(home, ".codex"), process.platform === "win32" ? "junction" : "dir");
+  linkSync(secret, join(home, ".claude.json"));
+  const request = { agents: ["codex" as const, "claude-code" as const], install_skill: false, install_mcp: true };
+  const preview = previewLocalAgentInstall(opts, request);
+  assert.equal(preview.summary.error_count, 2);
+  assert.doesNotMatch(JSON.stringify(preview), /private-value/);
+  assert.equal(applyLocalAgentInstall(opts, request).summary.failed, 2);
+  assert.equal(readFileSync(secret, "utf8"), "private-value\n");
 });

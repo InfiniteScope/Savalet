@@ -13139,6 +13139,11 @@ select.v2-modal-jump:not([multiple]):not([size]) { display: none; }
   border-color: var(--line-strong);
 }
 
+.v2-wizard-agent-card:disabled { cursor: default; opacity: 0.7; }
+.v2-wizard-card .v2-st-section-head { gap: 8px; }
+.v2-wizard-card .v2-wizard-preview { margin-top: 8px; }
+.v2-wizard-preview > button { align-self: flex-end; }
+
 .v2-wizard-agent-card.detected {
   background: var(--bg-surface);
 }

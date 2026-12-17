@@ -237,6 +237,16 @@ test("CLI integrate emits valid MCP snippets for every supported harness", async
     if (snippet.config_format === "json") {
       assert.doesNotThrow(() => JSON.parse(snippet.config));
     }
+    if (target === "opencode") {
+      const mcp = JSON.parse(snippet.config).mcp;
+      assert.deepEqual(mcp.servers.savalet.command, ["savalet-mcp"]);
+      assert.equal(mcp.savalet, undefined);
+    }
+    if (target === "deepseek-harness") {
+      assert.match(snippet.config, /dsh-mcp-client/);
+      assert.match(snippet.config, /transport: stdio/);
+      assert.doesNotMatch(snippet.config, /customSkillDirs/);
+    }
     assert.ok(!snippet.config.includes(".env.local"));
     assert.ok(!/sk-[A-Za-z0-9]{12,}/.test(snippet.config));
   }
@@ -290,6 +300,22 @@ test("CLI integrate HTTP mode uses the /mcp endpoint and token placeholder only"
   assert.match(codexText, /https:\/\/savalet\.example\.com\/mcp/);
   assert.match(codexText, /bearer_token_env_var = "SAVALET_OWNER_TOKEN"/);
   assert.ok(!codexText.includes("Bearer "));
+
+  for (const client of ["opencode", "deepseek-harness"]) {
+    runtime.outLines.length = 0;
+    const code = await runCli(["integrate", client, "--transport", "http",
+      "--url", "https://example.com", "--format", "json"], runtime);
+    assert.equal(code, 0);
+    const snippet = JSON.parse(runtime.outLines.join("\n")).snippets[0];
+    if (client === "opencode") {
+      const remote = JSON.parse(snippet.config).mcp.servers.savalet;
+      assert.equal(remote.oauth, false);
+      assert.equal(remote.headers.Authorization, "Bearer {env:SAVALET_OWNER_TOKEN}");
+    } else {
+      assert.match(snippet.config, /transport: streamable-http/);
+      assert.match(snippet.config, /process.env.SAVALET_OWNER_TOKEN/);
+    }
+  }
 
   const missingUrl = await runCli(["integrate", "opencode", "--transport", "http"], runtime);
   assert.equal(missingUrl, 2);

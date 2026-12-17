@@ -1,6 +1,13 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { AgentConfigError, fingerprint, readAgentFile, writeAgentFile } from "./agent-files.ts";
+import {
+  editDsh, editOpenCode, jsonEdit, parseAgentJson,
+  type Command, type Edit, type PreferenceChange, type PreferenceClient,
+} from "./agent-formats.ts";
+export type { PreferenceClient } from "./agent-formats.ts";
 
 /**
  * 一键本机 Agent 无损接入向导后端引擎（D025）。
@@ -19,7 +26,8 @@ export type LocalAgentId =
   | "opencode"
   | "codex"
   | "kimi-code"
-  | "deepseek-harness";
+  | "deepseek-harness"
+  | "dsh-headless";
 
 export type AgentInstallComponentState = "installed" | "outdated" | "missing" | "invalid_config";
 export type PlannedFileAction = "create" | "merge" | "update" | "unchanged" | "error";
@@ -29,7 +37,8 @@ export interface LocalAgentDescriptor {
   name: string;
   description: string;
   mcp_path: string;
-  mcp_format: "json_mcpServers" | "json_opencode" | "toml_codex";
+  mcp_format: "json_mcpServers" | "json_opencode" | "toml_codex" | "dsh_patch";
+  preference_client?: PreferenceClient;
   skill_path: string;
   detect_paths: string[];
 }
@@ -43,6 +52,7 @@ export interface DetectedLocalAgent {
   skill_path: string;
   mcp_status: AgentInstallComponentState;
   skill_status: AgentInstallComponentState;
+  preferences_status?: AgentInstallComponentState;
   recommended_selected: boolean;
 }
 
@@ -50,12 +60,14 @@ export interface AgentInstallRequest {
   agents: LocalAgentId[];
   install_skill: boolean;
   install_mcp: boolean;
+  preferences?: "read" | "remove";
+  preview_hash?: string;
 }
 
 export interface PlannedFileChange {
   agent_id: LocalAgentId;
   agent_name: string;
-  component: "skill" | "mcp";
+  component: "skill" | "mcp" | "patch" | "prefs";
   target_path: string;
   action: PlannedFileAction;
   will_backup: boolean;
@@ -65,6 +77,7 @@ export interface PlannedFileChange {
 }
 
 export interface AgentInstallPreview {
+  preview_hash: string;
   plans: PlannedFileChange[];
   summary: {
     total_files: number;
@@ -79,7 +92,7 @@ export interface AgentInstallPreview {
 export interface AppliedFileChange {
   agent_id: LocalAgentId;
   agent_name: string;
-  component: "skill" | "mcp";
+  component: PlannedFileChange["component"];
   target_path: string;
   action: PlannedFileAction;
   backup_path?: string;
@@ -97,7 +110,7 @@ export interface AgentInstallApplyResult {
 }
 
 export interface LocalAgentInstallerOptions {
-  /** Savalet 仓库根目录（用于定位 `bin/savalet-mcp.cmd`、`bin/savalet.cmd` 与 `skills/savalet-context/SKILL.md`）。 */
+  /** Savalet 仓库根目录，用于定位本机 CLI、MCP 和技能文件。 */
   repo_root: string;
   /** 可选注入用户家目录（单测必须注入临时目录，绝不触碰真实宿主家目录）。 */
   home_dir?: string;
@@ -113,11 +126,8 @@ export const SUPPORTED_LOCAL_AGENT_IDS: readonly LocalAgentId[] = [
   "codex",
   "kimi-code",
   "deepseek-harness",
+  "dsh-headless",
 ];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
   return [
@@ -145,6 +155,7 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
       description: "OpenCode 全局配置（~/.config/opencode/opencode.json）与 Skill",
       mcp_path: join(homeDir, ".config", "opencode", "opencode.json"),
       mcp_format: "json_opencode",
+      preference_client: "opencode",
       skill_path: join(homeDir, ".config", "opencode", "skills", "savalet-context", "SKILL.md"),
       detect_paths: [join(homeDir, ".config", "opencode")],
     },
@@ -166,39 +177,30 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
       skill_path: join(homeDir, ".kimi", "skills", "savalet-context", "SKILL.md"),
       detect_paths: [join(homeDir, ".kimi")],
     },
-    {
-      id: "deepseek-harness",
-      name: "DeepSeek Harness",
-      description: "DeepSeek Harness（~/.deepseek-harness/mcp.json）与全局 Skill",
-      mcp_path: join(homeDir, ".deepseek-harness", "mcp.json"),
-      mcp_format: "json_mcpServers",
-      skill_path: join(homeDir, ".deepseek-harness", "skills", "savalet-context", "SKILL.md"),
-      detect_paths: [join(homeDir, ".deepseek-harness")],
-    },
+    ...(["desktop", "headless"] as const).map((profile): LocalAgentDescriptor => {
+      const path = join(homeDir, ".dsh", "profiles", profile, "cordis.patch.yml");
+      return {
+        id: profile === "desktop" ? "deepseek-harness" : "dsh-headless",
+        name: profile === "desktop" ? "DSH 桌面版" : "DSH Headless",
+        description: `DeepSeek Harness · ${profile}`,
+        mcp_path: path, mcp_format: "dsh_patch", preference_client: `dsh-${profile}`,
+        skill_path: path, detect_paths: [path],
+      };
+    }),
   ];
 }
 
-function mcpStdioSpec(
-  repoRoot: string,
-  platform: NodeJS.Platform,
-): { command: string; args: string[] } {
-  if (platform === "win32") {
-    return {
-      command: join(repoRoot, "bin", "savalet-mcp.cmd"),
-      args: [],
-    };
-  }
-  return {
-    command: "node",
-    args: [join(repoRoot, "apps", "mcp-server", "src", "main.ts")],
-  };
+function mcpStdioSpec(repoRoot: string): Command {
+  // Spawn node directly. Windows stdio hosts may not launch .cmd via a shell.
+  return { command: process.execPath, args: [join(repoRoot, "apps", "mcp-server", "src", "main.ts")] };
 }
 
 function cliCommandHint(repoRoot: string, platform: NodeJS.Platform): string {
   if (platform === "win32") {
-    return join(repoRoot, "bin", "savalet.cmd");
+    return "& '" + join(repoRoot, "bin", "savalet.cmd").replaceAll("'", "''") + "'";
   }
-  return `node ${join(repoRoot, "apps", "cli", "src", "main.ts")}`;
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  return quote(process.execPath) + " " + quote(join(repoRoot, "apps", "cli", "src", "main.ts"));
 }
 
 export function renderInstalledSkillMarkdown(
@@ -207,11 +209,19 @@ export function renderInstalledSkillMarkdown(
 ): string {
   const sourceSkillPath = join(repoRoot, "skills", "savalet-context", "SKILL.md");
   const cliCmd = cliCommandHint(repoRoot, platform);
+  const examples = [
+    platform === "win32" ? "```powershell" : "```bash",
+    `${cliCmd} brief "你的查询词" --domain open_source`,
+    `${cliCmd} outline "doc_id"`,
+    `${cliCmd} slice "doc_id" --start 1 --end 80`,
+    `${cliCmd} annotate "doc_id" --title "要点" --body "结论" --kind insight`,
+    "```",
+  ].join("\n");
   if (existsSync(sourceSkillPath)) {
     try {
       const raw = readFileSync(sourceSkillPath, "utf8").replace(/\r\n/g, "\n").trimEnd();
       if (raw.includes(cliCmd)) return `${raw}\n`;
-      return `${raw}\n\n## 本机直连绝对路径（由 Savalet 一键向导自动写入）\n\n\`\`\`bash\n"${cliCmd}" brief "<查询词>" --domain open_source\n"${cliCmd}" outline <doc_id>\n"${cliCmd}" slice <doc_id> --start 1 --end 80\n"${cliCmd}" annotate <doc_id> --title "<要点>" --body "<结论>" --kind insight\n\`\`\`\n`;
+      return `${raw}\n\n## 本机命令示例\n\n${examples}\n`;
     } catch {
       // 回退到内建精简模板
     }
@@ -226,12 +236,7 @@ export function renderInstalledSkillMarkdown(
     "",
     "优先使用以下零守护进程命令（支持常驻 IPC 与离线只读 SQLite 自动切换）：",
     "",
-    "```bash",
-    `"${cliCmd}" brief "<查询词>" --domain open_source`,
-    `"${cliCmd}" outline <doc_id>`,
-    `"${cliCmd}" slice <doc_id> --start 1 --end 80`,
-    `"${cliCmd}" annotate <doc_id> --title "<要点>" --body "<结论>" --kind pitfall`,
-    "```",
+    examples,
     "",
     "如已挂载 Savalet MCP 工具，可按 `savalet_brief` → `savalet_get_outline` → `savalet_slice_evidence` → `savalet_propose_annotation` 顺序协作。",
     "",
@@ -252,159 +257,82 @@ function buildCodexTomlBlock(spec: { command: string; args: string[] }): string 
 }
 
 function mergeCodexToml(existing: string, block: string): { content: string; changed: boolean } {
+  // Only replace simple command/args sections previously generated by the
+  // installer. Custom permissions, environment and other client options belong
+  // to the owner. Ambiguous TOML is left for the manual editor.
   const normalized = existing.replace(/\r\n/g, "\n");
   const lines = normalized.split("\n");
-  let startIdx = -1;
-  let endIdx = lines.length;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i]!.trim();
-    if (startIdx < 0) {
-      if (trimmed === "[mcp_servers.savalet]") {
-        startIdx = i;
-      }
-    } else if (/^\[[^\]]+\]/.test(trimmed)) {
-      endIdx = i;
-      break;
-    }
+  const sections = lines.map((line, index) => ({ line: line.trim(), index }))
+    .filter(({ line }) => /^\[\s*["']?mcp_servers["']?\s*\.\s*["']?savalet\b/.test(line));
+  if (!sections.length) {
+    const separator = !normalized || normalized.endsWith("\n\n") ? "" : normalized.endsWith("\n") ? "\n" : "\n\n";
+    return { content: normalized + separator + block + "\n", changed: true };
   }
-
-  let next: string;
-  if (startIdx >= 0) {
-    const before = lines.slice(0, startIdx).join("\n").trimEnd();
-    const after = lines.slice(endIdx).join("\n").trimStart();
-    const parts = [before, block, after].filter((p) => p.length > 0);
-    next = `${parts.join("\n\n")}\n`;
-  } else {
-    const base = normalized.trimEnd();
-    next = base.length > 0 ? `${base}\n\n${block}\n` : `${block}\n`;
+  const first = sections[0]!;
+  const old = lines.slice(first.index, first.index + 3);
+  const rest = lines.slice(first.index + 3).find(line => line.trim());
+  if (sections.length !== 1 || first.line !== "[mcp_servers.savalet]" ||
+      !/^command = "[^\n]*"$/.test(old[1] ?? "") || !/^args = \[.*\]$/.test(old[2] ?? "") ||
+      (rest && !rest.trim().startsWith("["))) {
+    throw new AgentConfigError("Codex 中已有自定义 Savalet 配置，请手动合并。");
   }
-
-  return { content: next, changed: next !== (normalized.endsWith("\n") ? normalized : `${normalized}\n`) };
+  lines.splice(first.index, old.length, block);
+  const content = lines.join("\n");
+  return { content, changed: content !== normalized };
 }
-
-function mergeMcpConfig(
-  descriptor: LocalAgentDescriptor,
-  existingRaw: string | null,
-  spec: { command: string; args: string[] },
-): { ok: true; content: string; action: PlannedFileAction; before: string } | { ok: false; error: string; before: string } {
-  const before = existingRaw ?? "";
-  if (descriptor.mcp_format === "toml_codex") {
+function mergeMcpConfig(desc: LocalAgentDescriptor, raw: string, spec: Command): Edit {
+  if (desc.mcp_format === "toml_codex") {
     const block = buildCodexTomlBlock(spec);
-    if (existingRaw === null) {
-      return { ok: true, content: `${block}\n`, action: "create", before: "" };
-    }
-    const merged = mergeCodexToml(existingRaw, block);
+    const present = /^\s*\[mcp_servers\.savalet\]\s*$/m.test(raw);
+    const merged = mergeCodexToml(raw, block);
     return {
-      ok: true,
-      content: merged.content,
-      action: merged.changed ? "merge" : "unchanged",
-      before,
+      content: merged.changed ? merged.content.replace(/\n/g, raw.includes("\r\n") ? "\r\n" : "\n") : raw,
+      present, preview: block,
     };
   }
-
-  let parsed: Record<string, unknown> = {};
-  if (existingRaw !== null && existingRaw.trim().length > 0) {
-    try {
-      const rawObj: unknown = JSON.parse(existingRaw.replace(/^\uFEFF/, ""));
-      if (!isRecord(rawObj)) {
-        return { ok: false, error: "现有配置文件根节点不是 JSON 对象，已跳过以免覆盖。", before };
-      }
-      parsed = rawObj;
-    } catch {
-      return { ok: false, error: "现有配置文件不是合法 JSON，已拒绝覆写以保护原配置。", before };
-    }
+  if (desc.mcp_format === "json_opencode") return editOpenCode(raw, spec);
+  if (desc.mcp_format === "dsh_patch") return editDsh(raw, { mcp: spec });
+  const config = parseAgentJson(raw);
+  if (config.mcpServers !== undefined &&
+      (!config.mcpServers || Array.isArray(config.mcpServers) || typeof config.mcpServers !== "object")) {
+    throw new AgentConfigError("原 mcpServers 不是对象，已保留原配置。");
   }
-
-  const next = structuredClone(parsed);
-  if (descriptor.mcp_format === "json_opencode") {
-    const existingMcp = isRecord(next.mcp) ? { ...next.mcp } : {};
-    const desiredEntry = {
-      type: "local",
-      command: [spec.command, ...spec.args],
-      enabled: true,
-    };
-    const same = JSON.stringify(existingMcp.savalet) === JSON.stringify(desiredEntry);
-    existingMcp.savalet = desiredEntry;
-    next.mcp = existingMcp;
-    const content = `${JSON.stringify(next, null, 2)}\n`;
-    return {
-      ok: true,
-      content,
-      action: existingRaw === null ? "create" : same ? "unchanged" : "merge",
-      before,
-    };
+  const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
+  const present = Object.hasOwn(servers, "savalet");
+  const changed = !isDeepStrictEqual(servers.savalet, spec);
+  const previous = servers.savalet;
+  if (present && changed && (!previous || typeof previous !== "object" ||
+      !("command" in previous) || Object.keys(previous).some(key => key !== "command" && key !== "args"))) {
+    throw new AgentConfigError("已有自定义 savalet 服务，请手动合并。");
   }
-
-  // Standard `mcpServers.savalet` (Antigravity, Claude Code, Kimi Code, DeepSeek Harness)
-  const existingServers = isRecord(next.mcpServers) ? { ...next.mcpServers } : {};
-  const desiredEntry = {
-    command: spec.command,
-    args: spec.args,
-  };
-  const same = JSON.stringify(existingServers.savalet) === JSON.stringify(desiredEntry);
-  existingServers.savalet = desiredEntry;
-  next.mcpServers = existingServers;
-  const content = `${JSON.stringify(next, null, 2)}\n`;
-  return {
-    ok: true,
-    content,
-    action: existingRaw === null ? "create" : same ? "unchanged" : "merge",
-    before,
-  };
+  config.mcpServers = { ...servers, savalet: spec };
+  return jsonEdit(raw, config, { mcpServers: { savalet: spec } }, changed, present);
 }
 
-function inspectMcpStatus(
-  descriptor: LocalAgentDescriptor,
-  spec: { command: string; args: string[] },
-): AgentInstallComponentState {
-  if (!existsSync(descriptor.mcp_path)) return "missing";
-  let raw = "";
-  try {
-    raw = readFileSync(descriptor.mcp_path, "utf8");
-  } catch {
-    return "invalid_config";
-  }
-
-  if (descriptor.mcp_format === "toml_codex") {
-    if (!raw.includes("[mcp_servers.savalet]")) return "missing";
-    const expected = buildCodexTomlBlock(spec);
-    return raw.replace(/\r\n/g, "\n").includes(expected) ? "installed" : "outdated";
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
-    if (!isRecord(parsed)) return "invalid_config";
-    if (descriptor.mcp_format === "json_opencode") {
-      const mcp = isRecord(parsed.mcp) ? parsed.mcp : null;
-      const entry = mcp && isRecord(mcp.savalet) ? mcp.savalet : null;
-      if (!entry) return "missing";
-      const desired = { type: "local", command: [spec.command, ...spec.args], enabled: true };
-      return JSON.stringify(entry) === JSON.stringify(desired) ? "installed" : "outdated";
-    }
-    const servers = isRecord(parsed.mcpServers) ? parsed.mcpServers : null;
-    const entry = servers && isRecord(servers.savalet) ? servers.savalet : null;
-    if (!entry) return "missing";
-    const desired = { command: spec.command, args: spec.args };
-    return JSON.stringify(entry) === JSON.stringify(desired) ? "installed" : "outdated";
-  } catch {
-    return "invalid_config";
-  }
+function preferenceEdit(desc: LocalAgentDescriptor, raw: string, spec: Command, change: PreferenceChange): Edit {
+  if (!desc.preference_client) throw new AgentConfigError("此客户端暂不支持独立偏好服务。");
+  const readOnly = { command: spec.command, args: [...spec.args, "--preferences-only"] };
+  const withFeedback = { command: spec.command, args: [...spec.args, "--feedback-client=" + desc.preference_client] };
+  const [desired, alternate] = change === "feedback" ? [withFeedback, readOnly] : [readOnly, withFeedback];
+  return desc.mcp_format === "json_opencode"
+    ? editOpenCode(raw, desired, change, alternate)
+    : editDsh(raw, { mcp: desired, preference: change, alternate });
 }
 
-function inspectSkillStatus(skillPath: string, desiredContent: string): AgentInstallComponentState {
-  if (!existsSync(skillPath)) return "missing";
+function state(raw: string | null, edit: (text: string) => Edit): AgentInstallComponentState {
+  if (raw === null) return "missing";
   try {
-    const current = readFileSync(skillPath, "utf8").replace(/\r\n/g, "\n");
-    return current === desiredContent.replace(/\r\n/g, "\n") ? "installed" : "outdated";
-  } catch {
-    return "invalid_config";
-  }
+    const next = edit(raw);
+    if (!next.present) return "missing";
+    return raw === next.content ? "installed" : "outdated";
+  } catch { return "invalid_config"; }
 }
 
-function clipPreview(text: string, maxChars = 1600): string {
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}\n…[已截断，共 ${text.length} 字符]`;
+function readConfig(home: string, desc: LocalAgentDescriptor) {
+  if (desc.id === "opencode" && existsSync(desc.mcp_path + "c")) {
+    throw new AgentConfigError("检测到 opencode.jsonc，请使用手动配置，避免多份配置冲突。");
+  }
+  return readAgentFile(home, desc.mcp_path);
 }
 
 function backupTimestamp(date: Date): string {
@@ -413,127 +341,125 @@ function backupTimestamp(date: Date): string {
 }
 
 export function detectLocalAgents(options: LocalAgentInstallerOptions): DetectedLocalAgent[] {
-  const homeDir = resolve(options.home_dir ?? homedir());
-  const repoRoot = resolve(options.repo_root);
-  const platform = options.platform ?? process.platform;
-  const spec = mcpStdioSpec(repoRoot, platform);
-  const skillContent = renderInstalledSkillMarkdown(repoRoot, platform);
-  const descriptors = buildDescriptors(homeDir);
-
-  return descriptors.map((desc) => {
-    const detected = desc.detect_paths.some((p) => existsSync(p));
-    const mcpStatus = inspectMcpStatus(desc, spec);
-    const skillStatus = inspectSkillStatus(desc.skill_path, skillContent);
+  const home = resolve(options.home_dir ?? homedir());
+  const repo = resolve(options.repo_root);
+  const spec = mcpStdioSpec(repo);
+  const skill = renderInstalledSkillMarkdown(repo, options.platform ?? process.platform);
+  return buildDescriptors(home).map(desc => {
+    const detected = desc.detect_paths.some(p => existsSync(p));
+    let skillStatus: AgentInstallComponentState = "invalid_config";
+    let mcpStatus: AgentInstallComponentState = "invalid_config";
+    let preferences: AgentInstallComponentState = "invalid_config";
+    try {
+      const raw = readConfig(home, desc);
+      mcpStatus = state(raw, existing => mergeMcpConfig(desc, existing, spec));
+      if (desc.preference_client) preferences = state(raw, existing => preferenceEdit(desc, existing, spec, "read"));
+      if (desc.mcp_format === "dsh_patch") {
+        skillStatus = state(raw, existing => editDsh(existing, { skillDir: join(repo, "skills") }));
+      }
+    } catch { /* Report an unreadable or linked file without exposing its contents. */ }
+    if (desc.mcp_format !== "dsh_patch") {
+      try {
+        const raw = readAgentFile(home, desc.skill_path);
+        skillStatus = raw === null ? "missing" : raw.replace(/\r\n/g, "\n") === skill ? "installed" : "outdated";
+      } catch { /* Keep invalid_config. */ }
+    }
     return {
-      id: desc.id,
-      name: desc.name,
-      description: desc.description,
-      detected,
-      mcp_path: desc.mcp_path,
-      skill_path: desc.skill_path,
-      mcp_status: mcpStatus,
-      skill_status: skillStatus,
-      recommended_selected: detected,
+      id: desc.id, name: desc.name, description: desc.description, detected, recommended_selected: detected,
+      mcp_path: desc.mcp_path, skill_path: desc.skill_path, mcp_status: mcpStatus, skill_status: skillStatus,
+      ...(desc.preference_client ? { preferences_status: preferences } : {}),
     };
   });
+}
+
+type Plan = PlannedFileChange & { original_hash?: string | null; content?: string };
+
+function planFile(
+  desc: LocalAgentDescriptor, target: string, component: PlannedFileChange["component"],
+  read: () => string | null, makeEdit: (raw: string | null) => Edit,
+): Plan {
+  const base = { agent_id: desc.id, agent_name: desc.name, component, target_path: target };
+  try {
+    const raw = read();
+    const edit = makeEdit(raw);
+    const action = raw === null ? "create" :
+      raw === edit.content ? "unchanged" : edit.present ? "update" : "merge";
+    return {
+      ...base, action, will_backup: raw !== null && action !== "unchanged",
+      before_preview: "", after_preview: edit.preview,
+      original_hash: fingerprint(raw), content: edit.content,
+    };
+  } catch (error) {
+    return {
+      ...base, action: "error", will_backup: false, before_preview: "", after_preview: "",
+      error: error instanceof AgentConfigError ? error.message : "无法读取配置，请检查文件权限。",
+    };
+  }
 }
 
 function buildPlannedChanges(
   options: LocalAgentInstallerOptions,
   request: AgentInstallRequest,
-): Array<PlannedFileChange & { full_after_content?: string }> {
-  const homeDir = resolve(options.home_dir ?? homedir());
-  const repoRoot = resolve(options.repo_root);
-  const platform = options.platform ?? process.platform;
-  const spec = mcpStdioSpec(repoRoot, platform);
-  const skillContent = renderInstalledSkillMarkdown(repoRoot, platform);
-  const descriptorsById = new Map(buildDescriptors(homeDir).map((d) => [d.id, d]));
+  preference: PreferenceChange | undefined = request.preferences,
+): Plan[] {
+  const home = resolve(options.home_dir ?? homedir());
+  const repo = resolve(options.repo_root);
+  const spec = mcpStdioSpec(repo);
+  const descriptors = buildDescriptors(home);
+  const plans: Plan[] = [];
+  const skill = request.install_skill && !preference
+    ? renderInstalledSkillMarkdown(repo, options.platform ?? process.platform) : "";
 
-  const requestedIds = [
-    ...new Set(
-      (Array.isArray(request.agents) ? request.agents : []).filter((id): id is LocalAgentId =>
-        descriptorsById.has(id),
-      ),
-    ),
-  ];
-
-  const plans: Array<PlannedFileChange & { full_after_content?: string }> = [];
-
-  for (const agentId of requestedIds) {
-    const desc = descriptorsById.get(agentId)!;
-
-    if (request.install_skill) {
-      const exists = existsSync(desc.skill_path);
-      const before = exists ? readFileSync(desc.skill_path, "utf8").replace(/\r\n/g, "\n") : "";
-      const action: PlannedFileAction = !exists
-        ? "create"
-        : before === skillContent
-          ? "unchanged"
-          : "update";
-      plans.push({
-        agent_id: desc.id,
-        agent_name: desc.name,
-        component: "skill",
-        target_path: desc.skill_path,
-        action,
-        will_backup: exists && action !== "unchanged",
-        before_preview: clipPreview(before),
-        after_preview: clipPreview(skillContent),
-        full_after_content: skillContent,
-      });
+  for (const agentId of new Set(request.agents)) {
+    const desc = descriptors.find(d => d.id === agentId);
+    if (!desc) continue;
+    const read = () => readConfig(home, desc);
+    if (preference || desc.mcp_format === "dsh_patch") {
+      plans.push(planFile(desc, desc.mcp_path, preference ? "prefs" : "patch", read, raw => {
+        if (raw === null) throw new AgentConfigError("请先启动对应的客户端，完成初次配置后重新扫描。");
+        if (preference) return preferenceEdit(desc, raw, spec, preference);
+        return editDsh(raw, {
+          ...(request.install_skill ? { skillDir: join(repo, "skills") } : {}),
+          ...(request.install_mcp ? { mcp: spec } : {}),
+        });
+      }));
+      continue;
     }
-
+    if (request.install_skill) {
+      plans.push(planFile(desc, desc.skill_path, "skill", () => readAgentFile(home, desc.skill_path),
+        raw => ({
+          content: raw !== null && raw.replace(/\r\n/g, "\n") === skill ? raw : skill,
+          present: raw !== null, preview: "savalet-context · 本地知识检索、偏好与批注操作说明",
+        })));
+    }
     if (request.install_mcp) {
-      const exists = existsSync(desc.mcp_path);
-      const existingRaw = exists ? readFileSync(desc.mcp_path, "utf8") : null;
-      const merged = mergeMcpConfig(desc, existingRaw, spec);
-      if (!merged.ok) {
-        plans.push({
-          agent_id: desc.id,
-          agent_name: desc.name,
-          component: "mcp",
-          target_path: desc.mcp_path,
-          action: "error",
-          will_backup: false,
-          before_preview: clipPreview(merged.before),
-          after_preview: "",
-          error: merged.error,
-        });
-      } else {
-        plans.push({
-          agent_id: desc.id,
-          agent_name: desc.name,
-          component: "mcp",
-          target_path: desc.mcp_path,
-          action: merged.action,
-          will_backup: exists && merged.action !== "unchanged",
-          before_preview: clipPreview(merged.before),
-          after_preview: clipPreview(merged.content),
-          full_after_content: merged.content,
-        });
-      }
+      plans.push(planFile(desc, desc.mcp_path, "mcp", read, raw => mergeMcpConfig(desc, raw ?? "", spec)));
     }
   }
-
   return plans;
+}
+
+export class AgentPreviewChanged extends Error {}
+
+function hashPlans(plans: Plan[]) {
+  return fingerprint(JSON.stringify(plans))!;
 }
 
 export function previewLocalAgentInstall(
   options: LocalAgentInstallerOptions,
   request: AgentInstallRequest,
 ): AgentInstallPreview {
-  const internalPlans = buildPlannedChanges(options, request);
-  const plans: PlannedFileChange[] = internalPlans.map(({ full_after_content: _ignored, ...rest }) => rest);
-
+  const changes = buildPlannedChanges(options, request);
+  const plans = changes.map(({ original_hash: _before, content: _after, ...summary }) => summary);
   return {
-    plans,
+    preview_hash: hashPlans(changes), plans,
     summary: {
       total_files: plans.length,
-      create_count: plans.filter((p) => p.action === "create").length,
-      merge_count: plans.filter((p) => p.action === "merge").length,
-      update_count: plans.filter((p) => p.action === "update").length,
-      unchanged_count: plans.filter((p) => p.action === "unchanged").length,
-      error_count: plans.filter((p) => p.action === "error").length,
+      create_count: plans.filter(p => p.action === "create").length,
+      merge_count: plans.filter(p => p.action === "merge").length,
+      update_count: plans.filter(p => p.action === "update").length,
+      unchanged_count: plans.filter(p => p.action === "unchanged").length,
+      error_count: plans.filter(p => p.action === "error").length,
     },
   };
 }
@@ -542,172 +468,63 @@ export function applyLocalAgentInstall(
   options: LocalAgentInstallerOptions,
   request: AgentInstallRequest,
 ): AgentInstallApplyResult {
-  return applyPlans(options, buildPlannedChanges(options, request));
+  const changes = buildPlannedChanges(options, request);
+  if (request.preview_hash !== undefined && request.preview_hash !== hashPlans(changes)) {
+    throw new AgentPreviewChanged("配置在预览后已改变。请重新预览，再确认写入。");
+  }
+  return applyPlans(options, changes);
 }
 
 function applyPlans(
   options: LocalAgentInstallerOptions,
-  internalPlans: Array<PlannedFileChange & { full_after_content?: string }>,
+  plans: Plan[],
 ): AgentInstallApplyResult {
-  const clock = options.now ?? (() => new Date());
-  const stamp = backupTimestamp(clock());
-
-  const applied: AppliedFileChange[] = [];
-  let succeeded = 0;
-  let unchanged = 0;
-  let failed = 0;
-  let backupsCreated = 0;
-
-  for (const plan of internalPlans) {
-    if (plan.action === "error") {
-      failed += 1;
-      applied.push({
-        agent_id: plan.agent_id,
-        agent_name: plan.agent_name,
-        component: plan.component,
-        target_path: plan.target_path,
-        action: "error",
-        ...(plan.error ? { error: plan.error } : {}),
-      });
-      continue;
+  const home = resolve(options.home_dir ?? homedir());
+  const stamp = backupTimestamp(options.now?.() ?? new Date());
+  const summary = { succeeded: 0, unchanged: 0, failed: 0, backups_created: 0 };
+  const applied: AppliedFileChange[] = plans.map(plan => {
+    const { agent_id, agent_name, component, target_path, action } = plan;
+    const base = { agent_id, agent_name, component, target_path };
+    if (action === "unchanged") {
+      summary.unchanged++;
+      return { ...base, action };
     }
-
-    if (plan.action === "unchanged") {
-      unchanged += 1;
-      applied.push({
-        agent_id: plan.agent_id,
-        agent_name: plan.agent_name,
-        component: plan.component,
-        target_path: plan.target_path,
-        action: "unchanged",
-      });
-      continue;
+    if (action === "error" || plan.content === undefined || plan.original_hash === undefined) {
+      summary.failed++;
+      return { ...base, action: "error", error: plan.error ?? "无法生成变更。" };
     }
-
     try {
-      mkdirSync(dirname(plan.target_path), { recursive: true });
-      let backupPath: string | undefined;
-      if (plan.will_backup && existsSync(plan.target_path)) {
-        backupPath = `${plan.target_path}.savalet-bak.${stamp}`;
-        if (existsSync(backupPath)) backupPath += "." + process.hrtime.bigint();
-        copyFileSync(plan.target_path, backupPath);
-        backupsCreated += 1;
-      }
-
-      const tmp = `${plan.target_path}.savalet-tmp.${process.pid}.${Date.now()}`;
-      writeFileSync(tmp, plan.full_after_content ?? "", "utf8");
-      renameSync(tmp, plan.target_path);
-
-      succeeded += 1;
-      applied.push({
-        agent_id: plan.agent_id,
-        agent_name: plan.agent_name,
-        component: plan.component,
-        target_path: plan.target_path,
-        action: plan.action,
-        ...(backupPath ? { backup_path: backupPath } : {}),
-      });
+      const backup = writeAgentFile(home, target_path, plan.original_hash, plan.content, stamp);
+      if (backup) summary.backups_created++;
+      summary.succeeded++;
+      return { ...base, action, ...(backup ? { backup_path: backup } : {}) };
     } catch (error) {
-      failed += 1;
-      applied.push({
-        agent_id: plan.agent_id,
-        agent_name: plan.agent_name,
-        component: plan.component,
-        target_path: plan.target_path,
-        action: "error",
-        error: error instanceof Error ? error.message : "写入配置文件失败",
-      });
+      summary.failed++;
+      return { ...base, action: "error", error: error instanceof AgentConfigError ? error.message : "无法写入配置，请检查文件权限。" };
     }
-  }
-
-  return {
-    applied,
-    summary: {
-      succeeded,
-      unchanged,
-      failed,
-      backups_created: backupsCreated,
-    },
-  };
+  });
+  return { applied, summary };
 }
 
-export type PreferenceClient = "opencode" | "dsh-headless" | "dsh-desktop";
-
-/** 本地命令专用。只给已有客户端添加偏好服务，不改变其他 MCP、模型、权限或插件。 */
+/** Local CLI and desktop share the same preference adapter. Only the CLI can opt into feedback. */
 export function configurePreferenceClients(
   options: LocalAgentInstallerOptions,
   clients: PreferenceClient[],
   mode: "preview" | "apply" | "remove" = "preview",
   feedback = false,
 ): AppliedFileChange[] {
-  const home = options.home_dir ?? homedir();
-  const entry = resolve(options.repo_root, "apps/mcp-server/src/main.ts");
-
-  const plans = [...new Set(clients)].map(client => {
-    const oc = client === "opencode";
-    const readOnly = [process.execPath, entry, "--preferences-only"];
-    const withFeedback = [process.execPath, entry, "--feedback-client=" + client];
-    const command = feedback ? withFeedback : readOnly;
-    const alternate = feedback ? readOnly : withFeedback;
-    if (!oc && client !== "dsh-headless" && client !== "dsh-desktop") throw new Error("未知客户端");
-    const file = oc ? join(home, ".config/opencode/opencode.json")
-      : join(home, ".dsh/profiles", client === "dsh-headless" ? "headless" : "desktop", "cordis.patch.yml");
-    const raw = readFileSync(file, "utf8");
-    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-    let next = raw;
-    if (oc) {
-      let data: unknown;
-      try { data = JSON.parse(raw); } catch { throw new Error("请检查 opencode.json 格式"); }
-      if (!isRecord(data) || (data.mcp !== undefined && !isRecord(data.mcp))) throw new Error("OpenCode 配置格式不符");
-      const mcp = isRecord(data.mcp) ? data.mcp : {};
-      const desired = { type: "local", command, enabled: true };
-      const isCurrent = JSON.stringify(mcp.prefs) === JSON.stringify(desired);
-      const isAlternate = JSON.stringify(mcp.prefs) === JSON.stringify({ ...desired, command: alternate });
-      if (Object.hasOwn(mcp, "prefs") && !isCurrent && !isAlternate) {
-        throw new Error("OpenCode 中已有不同的 prefs 配置，已保留");
-      }
-      if (mode === "remove" ? Object.hasOwn(mcp, "prefs") : !isCurrent) {
-        if (mode === "remove") delete mcp.prefs;
-        else mcp.prefs = desired;
-        data.mcp = mcp;
-        next = JSON.stringify(data, null, 2).replace(/\n/g, eol) + eol;
-      }
-    } else {
-      const begin = "# Savalet preferences begin";
-      const renderBlock = (args: string[]) => [
-        begin, "- insert:", "    - id: mcp-savalet-preferences",
-        "      name: '@deepseek-ai/dsh-mcp-client'", "      config:",
-        "        serverName: prefs", "        transport: stdio",
-        "        command: " + JSON.stringify(command[0]),
-        "        args: " + JSON.stringify(args.slice(1)),
-        "# Savalet preferences end", "",
-      ].join(eol);
-      const block = renderBlock(command);
-      if (raw.includes(begin)) {
-        const previous = raw.includes(block) ? block : renderBlock(alternate);
-        if (!raw.includes(previous)) throw new Error(client + " 的 Savalet 接入项已改动，已保留");
-        next = raw.replace(previous, block);
-        if (mode === "remove") {
-          next = raw.replace(previous, "");
-          if (!next.replace(/^\s*#.*$/gm, "").trim()) next += "[]" + eol;
-        }
-      } else if (mode !== "remove") {
-        const body = raw.replace(/^\s*#.*$/gm, "").trim();
-        if ((body && body !== "[]" && !body.startsWith("- ")) ||
-            /mcp-savalet-preferences|serverName:\s*['"]?prefs\b|^(?:---|\.\.\.)/m.test(raw)) {
-          throw new Error(client + " 的补丁格式或命名冲突，已保留");
-        }
-        const base = body === "[]" ? raw.replace(/^\[\][ \t]*\r?\n?/m, "") : raw;
-        next = base + (base && !base.endsWith("\n") ? eol : "") + block;
-      }
-    }
-    return {
-      agent_id: (oc ? "opencode" : "deepseek-harness") as LocalAgentId,
-      agent_name: client, component: "mcp" as const, target_path: file,
-      action: (next === raw ? "unchanged" : "merge") as PlannedFileAction,
-      will_backup: next !== raw, before_preview: "", after_preview: "", full_after_content: next,
-    };
+  const descriptors = buildDescriptors(resolve(options.home_dir ?? homedir()));
+  const agents = [...new Set(clients)].map(client => {
+    const desc = descriptors.find(item => item.preference_client === client);
+    if (!desc) throw new Error("未知客户端");
+    return desc.id;
   });
+  const plans = buildPlannedChanges(options, { agents, install_skill: false, install_mcp: true },
+    mode === "remove" ? "remove" : feedback ? "feedback" : "read");
+  for (const plan of plans) {
+    if (plan.error) throw new AgentConfigError(plan.error);
+    plan.agent_name = descriptors.find(item => item.id === plan.agent_id)!.preference_client!;
+  }
   if (mode === "preview") return plans.map(({ agent_id, agent_name, component, target_path, action }) =>
     ({ agent_id, agent_name, component, target_path, action }));
   return applyPlans(options, plans).applied;
