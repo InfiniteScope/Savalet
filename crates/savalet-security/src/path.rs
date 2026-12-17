@@ -268,11 +268,7 @@ pub fn resolve_path(
             })
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if op != PathOperation::WriteNote {
-                return Err(deny(PolicyReasonCode::PathForbidden));
-            }
-
-            // 新笔记文件尚不存在：规范化最近的已存在父目录，再拼回剩余文件名。
+            // 先验证最近存在的父目录。不可把越界链接下的路径是否存在透露给调用方。
             let mut existing_parent = candidate
                 .parent()
                 .ok_or_else(|| deny(PolicyReasonCode::PathForbidden))?;
@@ -280,6 +276,14 @@ pub fn resolve_path(
                 match std::fs::canonicalize(existing_parent) {
                     Ok(path) => break path,
                     Err(parent_err) if parent_err.kind() == std::io::ErrorKind::NotFound => {
+                        // Broken links are not evidence of an absent file in this workspace.
+                        if !existing_parent.starts_with(&root)
+                            || existing_parent == root
+                            || !matches!(std::fs::symlink_metadata(existing_parent),
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            return Err(deny(PolicyReasonCode::PathForbidden));
+                        }
                         existing_parent = existing_parent
                             .parent()
                             .ok_or_else(|| deny(PolicyReasonCode::PathForbidden))?;
@@ -290,6 +294,13 @@ pub fn resolve_path(
 
             if !canonical_parent.starts_with(&root) || !canonical_parent.is_dir() {
                 return Err(deny(PolicyReasonCode::PathForbidden));
+            }
+            if op == PathOperation::Read {
+                return Err(deny(if canonical_parent == existing_parent {
+                    PolicyReasonCode::PathNotFound
+                } else {
+                    PolicyReasonCode::PathForbidden
+                }));
             }
 
             let tail = candidate

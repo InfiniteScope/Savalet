@@ -1239,6 +1239,7 @@ function policyReason(value: string): PolicyReasonCode {
     case "SCOPE_FORBIDDEN":
     case "ACTION_FORBIDDEN":
     case "PATH_FORBIDDEN":
+    case "PATH_NOT_FOUND":
     case "RATE_LIMITED":
     case "APPROVAL_REQUIRED":
     case "POLICY_ERROR":

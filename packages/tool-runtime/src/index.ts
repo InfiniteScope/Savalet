@@ -902,6 +902,12 @@ export function createCoreToolAdapters(
               truncated: false,
             };
           }
+          if (code === "PATH_NOT_FOUND") {
+            return {
+              call_id: "", status: "failed", content: { reason_code: code, hint: "原文件已不在此前路径，请刷新目录。" },
+              evidence_ids: [], truncated: false,
+            };
+          }
           if (
             /PATH_FORBIDDEN/i.test(message) ||
             code === "PATH_FORBIDDEN"

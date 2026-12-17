@@ -158,8 +158,8 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
           error && typeof error === "object" && "code" in error
             ? (error as { code?: unknown }).code
             : undefined;
-        // 权限错误绝不绕过或降级
-        if (code === "SCOPE_FORBIDDEN" || code === "PATH_FORBIDDEN") throw error;
+        // 权限错误或原文已不可用时，不能展示本地旧副本。
+        if (code === "SCOPE_FORBIDDEN" || code === "PATH_FORBIDDEN" || code === "PATH_NOT_FOUND") throw error;
       }
     }
     if (sqliteClient && options.sqlite_path && existsSync(options.sqlite_path)) {
@@ -171,7 +171,7 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
           error && typeof error === "object" && "code" in error
             ? (error as { code?: unknown }).code
             : undefined;
-        if (code === "SCOPE_FORBIDDEN" || code === "PATH_FORBIDDEN") throw error;
+        if (code === "SCOPE_FORBIDDEN" || code === "PATH_FORBIDDEN" || code === "PATH_NOT_FOUND") throw error;
       }
     }
     const fallback = await resolveDocumentOutline(options.ipc, params);

@@ -620,6 +620,19 @@ watcher:
     );
     assert_eq!(ok_result(&env)["reason_code"], "PATH_FORBIDDEN");
 
+    let missing = call(
+        &endpoint,
+        "security.check_path",
+        json!({
+            "visible_scopes": ["blog-public"],
+            "workspace_id": "ws_public",
+            "rel_path": "content/no-such-file.md",
+            "op": "read"
+        }),
+    );
+    assert_eq!(ok_result(&missing)["allowed"], false);
+    assert_eq!(ok_result(&missing)["reason_code"], "PATH_NOT_FOUND");
+
     let normal = call(
         &endpoint,
         "security.check_path",

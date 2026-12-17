@@ -569,6 +569,8 @@ export async function handleAgentLoop(
       while (observations.length > MAX_AGENT_OBSERVATIONS) {
         observations.shift();
       }
+      const missing = call.tool_name === "workspace.read_file" && result.status === "failed" &&
+        result.content.reason_code === "PATH_NOT_FOUND";
       const failure = result.status === "failed" ? failedToolKey(call, result) : undefined;
       if (failure !== undefined && failure === previousFailure) {
         warnings.push(`TOOL_FAILED:${safeLabel(call.tool_name)}`, "TOOL_FAILED_REPEATED");
@@ -590,7 +592,7 @@ export async function handleAgentLoop(
       if (result.status === "denied") {
         warnings.push(`TOOL_DENIED:${safeLabel(call.tool_name)}`);
         deniedCounts.set(call.tool_name, (deniedCounts.get(call.tool_name) ?? 0) + 1);
-      } else if (result.status === "failed") {
+      } else if (result.status === "failed" && !missing) {
         warnings.push(`TOOL_FAILED:${safeLabel(call.tool_name)}`);
       } else if (result.status === "cancelled") {
         warnings.push(`TOOL_CANCELLED:${safeLabel(call.tool_name)}`);

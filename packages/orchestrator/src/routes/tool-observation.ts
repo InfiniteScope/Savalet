@@ -120,6 +120,7 @@ export function confirmedWrite(name: string, result: ToolResult): string | undef
 
 export function describeToolResult(name: string, result?: ToolResult): string {
   if (!result) return "调用已停止";
+  if (name === "workspace.read_file" && result.content.reason_code === "PATH_NOT_FOUND") return "指定路径未找到文件";
   if (result.status !== "success") {
     return { pending_approval: "等待确认", denied: "权限不足，未执行", cancelled: "已取消", failed: "执行失败" }[result.status];
   }

@@ -18,6 +18,7 @@ pub enum PolicyReasonCode {
     ScopeForbidden,
     ActionForbidden,
     PathForbidden,
+    PathNotFound,
     RateLimited,
     ApprovalRequired,
     PolicyError,

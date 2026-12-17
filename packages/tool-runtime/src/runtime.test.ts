@@ -382,6 +382,22 @@ test("core slice adapter maps IpcClientError scope denials to denied", async () 
   assert.equal(result.content.reason_code, "SCOPE_FORBIDDEN");
 });
 
+test("a vanished source fails a slice without returning cached text or reporting a scope denial", async () => {
+  const runtime = new ToolRuntime();
+  registerCoreToolAdapters(runtime, {
+    ...makeIpc(),
+    async sliceDocument() {
+      throw new IpcClientError("PATH_NOT_FOUND", "unavailable");
+    },
+  });
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "c1", tool_name: "knowledge.slice", arguments: { doc_id: "d_pub", start_line: 1, end_line: 20 },
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.content.reason_code, "PATH_NOT_FOUND");
+  assert.deepEqual(result.evidence_ids, []);
+});
+
 test("core adapters reject attempts to supply visible_scopes", async () => {
   const runtime = new ToolRuntime();
   registerCoreToolAdapters(runtime, makeIpc());

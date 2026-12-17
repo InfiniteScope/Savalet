@@ -262,7 +262,7 @@ arguments:
 
 ```yaml
 allowed: false
-reason_code: APPROVAL_REQUIRED   # ALLOWED | AUTH_REQUIRED | SCOPE_FORBIDDEN | ACTION_FORBIDDEN | PATH_FORBIDDEN | RATE_LIMITED | APPROVAL_REQUIRED | POLICY_ERROR
+reason_code: APPROVAL_REQUIRED   # ALLOWED | AUTH_REQUIRED | SCOPE_FORBIDDEN | ACTION_FORBIDDEN | PATH_FORBIDDEN | PATH_NOT_FOUND | RATE_LIMITED | APPROVAL_REQUIRED | POLICY_ERROR
 policy_version: savalet-policy-v1
 approval_prompt: "确认将总结追加到 notes/tarjan-review.md 吗？"  # 仅 APPROVAL_REQUIRED 时存在
 ```
@@ -354,7 +354,7 @@ hooks:
 | `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
 | `index.configure` | `{ chunking?: ChunkingConfig, workspace_overrides?: Record<workspace_id, WorkspaceIndexOverride> }` | `{ applied: true, chunking: ChunkingConfig, workspace_override_count }` |
 | `index.slice` | `{ visible_scopes, doc_id, start_line, end_line }` | `{ evidence: Evidence, truncated, next_cursor? }` |
-| `security.check_path` | `{ visible_scopes, workspace_id, rel_path, op: "read" \| "write_note" }` | `{ allowed, resolved_rel_path?, reason_code }` |
+| `security.check_path` | `{ visible_scopes, workspace_id, rel_path, op: "read" \| "write_note" }` | `{ allowed, resolved_rel_path?, reason_code }`。可见工作区内的合法读取目标缺失时返回 `allowed: false` 与 `PATH_NOT_FOUND`。越界、敏感路径仍拒绝，不能据此探测是否存在。仅 `allowed: true` 可继续读取 |
 
 ---
 

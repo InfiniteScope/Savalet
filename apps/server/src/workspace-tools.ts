@@ -29,6 +29,13 @@ function deny(reason_code: string, hint?: string): ToolResult {
   return result("denied", hint ? { reason_code, hint } : { reason_code });
 }
 
+function fileNotFound(workspace_id: string, rel_path: string): ToolResult {
+  return result("failed", {
+    reason_code: "PATH_NOT_FOUND", workspace_id, rel_path,
+    hint: "指定路径没有这个文件。用户只要求核实这一位置时直接说明未找到。需要在其他目录定位时，先按文件名查询，避免逐页展开目录。",
+  });
+}
+
 function safeRelativePath(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const { normalized } = checkRelativePathSafety(value);
@@ -321,12 +328,12 @@ export function createWorkspaceTools(
       const checked = await ipc.checkPath({
         visible_scopes: scopes, workspace_id: current.id, rel_path: relPath, op: "read",
       }).catch(() => undefined);
+      if (workspace(current.id) !== current) return deny("SCOPE_FORBIDDEN");
+      if (!checked?.allowed && checked?.reason_code === "PATH_NOT_FOUND") return fileNotFound(current.id, relPath);
       if (!checked?.allowed) return deny(checked?.reason_code ?? "POLICY_ERROR");
       if (checked.resolved_rel_path !== undefined && checked.resolved_rel_path !== relPath) {
         return deny("PATH_FORBIDDEN");
       }
-      if (workspace(current.id) !== current) return deny("SCOPE_FORBIDDEN");
-
       try {
         const text = readDirectText(workspaceRoot(current, cwd), relPath);
         const lines = redactText(text, { preserve_line_breaks: true }).split(/\r\n|\n|\r/);
@@ -368,9 +375,7 @@ export function createWorkspaceTools(
       } catch (error) {
         const code = error instanceof Error ? error.message : "";
         const errCode = (error as NodeJS.ErrnoException)?.code;
-        if (errCode === "ENOENT") {
-          return deny("PATH_FORBIDDEN", "目标文件不存在，请先用 workspace.list_files 或 workspace.search_files 确认相对路径。");
-        }
+        if (errCode === "ENOENT") return fileNotFound(current.id, relPath);
         if (code === "FILE_TOO_LARGE") {
           return deny("PATH_FORBIDDEN", "文件超过 512KB 读取上限，请改用知识库切片工具或缩小范围。");
         }

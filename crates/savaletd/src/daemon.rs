@@ -752,6 +752,9 @@ impl DaemonError {
             DaemonError::Index(IndexError::DocumentUnavailable(_)) => "DOCUMENT_UNAVAILABLE",
             DaemonError::Index(IndexError::InvalidRange(_)) => "INVALID_RANGE",
             DaemonError::Index(IndexError::StaleContent(_)) => "INDEX_STALE",
+            DaemonError::Index(IndexError::PathForbidden(PolicyReasonCode::PathNotFound)) => {
+                "PATH_NOT_FOUND"
+            }
             DaemonError::Index(IndexError::PathForbidden(_)) => "PATH_FORBIDDEN",
             DaemonError::Index(IndexError::Unsupported(_)) => "UNSUPPORTED_CONTENT",
             DaemonError::Index(_) => "INDEX_ERROR",

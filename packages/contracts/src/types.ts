@@ -56,6 +56,7 @@ export type PolicyReasonCode =
   | "SCOPE_FORBIDDEN"
   | "ACTION_FORBIDDEN"
   | "PATH_FORBIDDEN"
+  | "PATH_NOT_FOUND"
   | "RATE_LIMITED"
   | "APPROVAL_REQUIRED"
   | "POLICY_ERROR";

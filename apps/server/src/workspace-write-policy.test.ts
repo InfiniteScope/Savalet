@@ -1277,6 +1277,7 @@ test("direct workspace tools read unindexed text and enforce owner, scope and pa
   ipc.checkPath = async (params) => {
     checks.push(params);
     if (params.rel_path === "blocked.txt") return { allowed: false, reason_code: "PATH_FORBIDDEN" };
+    if (params.rel_path === "gone.txt") return { allowed: false, reason_code: "PATH_NOT_FOUND" };
     if (params.rel_path === "redirect.txt") {
       return { allowed: true, resolved_rel_path: "src/main.py", reason_code: "ALLOWED" };
     }
@@ -1340,6 +1341,13 @@ test("direct workspace tools read unindexed text and enforce owner, scope and pa
   assert.equal((lines.content.content as string).split("\n").length, 200);
   assert.equal(lines.truncated, true);
   assert.equal((await call("read_file", { rel_path: "empty.txt" })).content.total_lines, 0);
+  writeFileSync(join(path, "gone.txt"), "a denied read must never fall through to the filesystem");
+  for (const rel_path of ["gone.txt", "no-such-file.txt"]) {
+    const missing = await call("read_file", { rel_path });
+    assert.equal(missing.status, "failed");
+    assert.equal(missing.content.reason_code, "PATH_NOT_FOUND");
+    assert.equal(missing.content.content, undefined);
+  }
   const keySlice = await call("read_file", { rel_path: "pem-in-text.txt", start_line: 2, end_line: 2 });
   assert.equal(keySlice.content.content, "");
   assert.equal(keySlice.content.total_lines, 4);

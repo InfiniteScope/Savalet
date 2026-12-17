@@ -247,6 +247,15 @@ function textResult(payload: unknown, isError = false): McpToolCallResult {
   };
 }
 
+function documentError(error: unknown): McpToolCallResult {
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  if (code === "SCOPE_FORBIDDEN" || /SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
+  if (code === "PATH_FORBIDDEN" || /PATH_FORBIDDEN/i.test(message)) return toolError("PATH_FORBIDDEN");
+  if (code === "PATH_NOT_FOUND") return toolError("PATH_NOT_FOUND");
+  return toolError("TOOL_EXECUTION_FAILED");
+}
+
 function toolError(reason: PolicyReasonCode | string, message?: string): McpToolCallResult {
   return textResult(
     { error: reason, ...(message ? { message } : {}) },
@@ -683,10 +692,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         ...(docAnnotations.length > 0 ? { annotations: docAnnotations } : {}),
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (/SCOPE_FORBIDDEN/i.test(message)) return toolError("SCOPE_FORBIDDEN");
-      if (/PATH_FORBIDDEN/i.test(message)) return toolError("PATH_FORBIDDEN");
-      return toolError("TOOL_EXECUTION_FAILED");
+      return documentError(error);
     }
   }
 
@@ -755,10 +761,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         },
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (/SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
-      if (/PATH_FORBIDDEN/i.test(message)) return toolError("PATH_FORBIDDEN");
-      return toolError("TOOL_EXECUTION_FAILED");
+      return documentError(error);
     }
   }
 

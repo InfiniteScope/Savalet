@@ -483,6 +483,19 @@ test("search rejects invalid arguments without throwing", async () => {
   assert.equal((badMode.result as { isError?: boolean }).isError, true);
 });
 
+test("MCP distinguishes missing sources from forbidden ones without forwarding host errors", async () => {
+  for (const code of ["SCOPE_FORBIDDEN", "PATH_FORBIDDEN", "PATH_NOT_FOUND"]) {
+    const ipc = makeIpc();
+    ipc.sliceDocument = async () => { throw Object.assign(new Error("C:/private/notes.md"), { code }); };
+    const { server } = makeServer({ ipc });
+    const result = await rpc(server, "tools/call", {
+      name: "savalet_slice_evidence", arguments: { doc_id: "doc_public", start_line: 10, end_line: 20 },
+    });
+    assert.equal(toolPayload(result).error, code);
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+  }
+});
+
 test("slice evidence sanitizes locators and refuses out-of-scope or oversized reads", async () => {
   const { server } = makeServer();
   const ok = await rpc(server, "tools/call", {

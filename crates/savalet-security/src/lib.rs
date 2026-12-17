@@ -150,7 +150,24 @@ mod tests {
             PathOperation::Read,
         );
         assert!(!missing.allowed);
-
+        assert_eq!(missing.reason_code, PolicyReasonCode::PathNotFound);
+        assert!(missing.resolved_rel_path.is_none());
+        let nested_missing = check_path(
+            &policy,
+            &workspace,
+            &scopes,
+            "new/sub/lost.md",
+            PathOperation::Read,
+        );
+        assert_eq!(nested_missing.reason_code, PolicyReasonCode::PathNotFound);
+        let hidden = check_path(
+            &policy,
+            &workspace,
+            &[],
+            "new/sub/lost.md",
+            PathOperation::Read,
+        );
+        assert_eq!(hidden.reason_code, PolicyReasonCode::ScopeForbidden);
         // 扫描结果同样跳过敏感文件与忽略目录
         let files = policy.walk_workspace(&workspace).unwrap();
         let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
@@ -248,6 +265,11 @@ mod tests {
         );
         assert!(!res.allowed, "指向工作区外的软链接必须拒绝");
         assert_eq!(res.reason_code, PolicyReasonCode::PathForbidden);
+        for path in ["escape/absent.md", "escape/sub/absent.md"] {
+            let missing = check_path(&policy, &workspace, &scopes, path, PathOperation::Read);
+            assert!(!missing.allowed);
+            assert_eq!(missing.reason_code, PolicyReasonCode::PathForbidden);
+        }
 
         // 扫描不跟随软链接
         let files = policy.walk_workspace(&workspace).unwrap();
