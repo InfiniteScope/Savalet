@@ -1298,7 +1298,7 @@ test("mission control aggregates recent agent activity, scoped inflow and partit
       ...source, doc_id: `doc_draft_${index}`, title: `Annotation ${index}`,
     });
   }
-  annotations.propose({ ...source, scope: "ws:unconfigured", title: "Invisible" });
+  const invisible = annotations.propose({ ...source, scope: "ws:unconfigured", title: "Invisible" });
   const ipc = createMockSavaletdClient({
     files: [{
       ...source, file_id: "file_public", size_bytes: 400, mime: "text/markdown",
@@ -1348,6 +1348,35 @@ test("mission control aggregates recent agent activity, scoped inflow and partit
   assert.doesNotMatch(readFileSync(telemetryPath, "utf8"), /private-secret-value|guest-only topic|private\.md/);
   const logs = await (await fetch(base + "/api/admin/telemetry/agents", { headers })).json();
   assert.ok(logs.recent.every((entry: object) => !("query_preview" in entry)));
+  const countUrl = base + "/api/admin/mission-control/counts";
+  assert.equal((await fetch(countUrl)).status, 403);
+  const counts = await (await fetch(countUrl, { headers })).json();
+  assert.equal(typeof counts.profile_sync_pending, "boolean");
+  assert.deepEqual(counts, {
+    active_annotations: 1, pending_annotations: 501, stale_annotations: 1, calls_7d: logs.total_calls,
+    pending_profile_drafts: 1, profile_sync_pending: counts.profile_sync_pending,
+  });
+  const profileOnly = await (await fetch(countUrl + "?profile_only=1", { headers })).json();
+  assert.deepEqual(profileOnly, { pending_profile_drafts: 1, profile_sync_pending: profileOnly.profile_sync_pending });
+  const annUrl = base + "/api/admin/annotations";
+  const last = await (await fetch(annUrl + "?limit=50&offset=500", { headers })).json();
+  assert.equal(last.stats.total, 502);
+  assert.equal(last.stats.stale, 1);
+  assert.equal(last.stats.draft, 501);
+  assert.equal(last.stats.active, 1);
+  assert.equal(last.total, 502);
+  assert.equal(last.annotations.length, 2);
+  assert.equal(last.annotations[1].title, "Stale annotation");
+  const changed = await (await fetch(annUrl + "?status=active&drift=stale&limit=1", { headers })).json();
+  assert.equal(changed.total, 1);
+  assert.equal(changed.annotations[0].title, "Stale annotation");
+  assert.deepEqual(changed.stats, last.stats);
+  assert.equal((await fetch(annUrl + "?offset=-1", { headers })).status, 400);
+  assert.equal((await fetch(annUrl + "?limit=301", { headers })).status, 400);
+  const hidden = annUrl + "/" + invisible.annotation_id;
+  assert.equal((await postJson(hidden, "/approve", {}, headers)).status, 404);
+  assert.equal((await fetch(hidden, { method: "DELETE", headers })).status, 404);
+  assert.equal(annotations.getById(invisible.annotation_id)?.status, "draft");
   assert.equal(mission.inflow.pending_annotations, 501);
   assert.equal(mission.inflow.stale_annotations, 1);
   assert.equal(mission.inflow.pending_profile_drafts, 1);
@@ -2793,12 +2822,10 @@ test("server exposes layered document outline, cross-agent annotations with drif
   assert.equal(staleBody.annotations[0]?.drift_status, "stale");
   assert.equal(staleBody.stats.stale, 1);
 
-  const verified = await postJson(
-    base,
-    `/api/admin/annotations/${createdId}/reverify`,
-    {},
-    headers,
-  );
+  const verifyPath = `/api/admin/annotations/${createdId}/reverify`;
+  const outdated = await postJson(base, verifyPath, {}, { ...headers, "If-Match": '"blake3:paper_old"' });
+  assert.equal(outdated.status, 412);
+  const verified = await postJson(base, verifyPath, {}, { ...headers, "If-Match": JSON.stringify(currentHash) });
   assert.equal(verified.status, 200);
   const verifiedBody = (await verified.json()) as { annotation: { drift_status: string } };
   assert.equal(verifiedBody.annotation.drift_status, "fresh");

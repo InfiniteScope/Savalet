@@ -15,6 +15,8 @@ import type {
   AdminPluginView,
   AdminPluginsPayload,
   MissionControlPayload,
+  ProfileDraftCounts,
+  SidebarCounts,
   AgentTelemetryRange,
   AgentTelemetrySummary,
   AnnotationDriftStatus,
@@ -865,13 +867,13 @@ export interface DocumentQuery {
 }
 
 /** 读取文档切片；`next_cursor` 用于继续向后翻页。 */
-export async function fetchDocumentSlice(query: DocumentQuery): Promise<DocumentSlice> {
+export async function fetchDocumentSlice(query: DocumentQuery, signal?: AbortSignal): Promise<DocumentSlice> {
   const params = new URLSearchParams();
   params.set("doc_id", query.doc_id);
   params.set("start_line", String(query.start_line ?? 1));
   params.set("end_line", String(query.end_line ?? 120));
   if (query.cursor) params.set("cursor", query.cursor);
-  const payload = await requestJson<Record<string, unknown>>(`/api/admin/document?${params.toString()}`);
+  const payload = await requestJson<Record<string, unknown>>(`/api/admin/document?${params.toString()}`, { signal });
   const evidence = asRecord(payload.evidence);
   const locator = asRecord(evidence?.locator);
   const startLine =
@@ -893,7 +895,8 @@ export async function fetchDocumentSlice(query: DocumentQuery): Promise<Document
         ? String(rawCursor)
         : undefined;
   return {
-    doc_id: textOf(payload.doc_id) || query.doc_id,
+    doc_id: textOf(payload.doc_id ?? evidence?.doc_id) || query.doc_id,
+    content_version: textOf(evidence?.content_version) || undefined,
     text,
     start_line: startLine,
     end_line: endLine,
@@ -1216,6 +1219,14 @@ export function patchAdminPlugin(
 
 export function fetchMissionControl(signal?: AbortSignal): Promise<MissionControlPayload> {
   return requestJson("/api/admin/mission-control", { signal });
+}
+
+export function fetchSidebarCounts(signal?: AbortSignal): Promise<SidebarCounts> {
+  return requestJson("/api/admin/mission-control/counts", { signal });
+}
+
+export function fetchProfileDraftCounts(signal?: AbortSignal): Promise<ProfileDraftCounts> {
+  return requestJson("/api/admin/mission-control/counts?profile_only=1", { signal });
 }
 
 export async function fetchAgentTelemetry(
@@ -1897,15 +1908,19 @@ export async function fetchAnnotations(params: {
   doc_id?: string;
   kind?: AnnotationKind;
   drift?: AnnotationDriftStatus;
-} = {}): Promise<AnnotationsListResponse> {
+  limit?: number;
+  offset?: number;
+} = {}, signal?: AbortSignal): Promise<AnnotationsListResponse> {
   const qs = new URLSearchParams();
   if (params.status) qs.set("status", params.status);
   if (params.doc_id) qs.set("doc_id", params.doc_id);
   if (params.kind) qs.set("kind", params.kind);
   if (params.drift) qs.set("drift", params.drift);
+  if (params.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params.offset !== undefined) qs.set("offset", String(params.offset));
   const query = qs.toString();
   return requestJson<AnnotationsListResponse>(
-    query ? `/api/admin/annotations?${query}` : "/api/admin/annotations",
+    query ? `/api/admin/annotations?${query}` : "/api/admin/annotations", { signal },
   );
 }
 
@@ -1992,11 +2007,13 @@ export async function archiveAnnotation(
 
 export async function reverifyAnnotation(
   annotationId: string,
+  contentVersion: string,
 ): Promise<{ annotation: EnrichedDocumentAnnotation }> {
   return requestJson<{ annotation: EnrichedDocumentAnnotation }>(
     `/api/admin/annotations/${encodeURIComponent(annotationId)}/reverify`,
     {
       method: "POST",
+      headers: { "If-Match": JSON.stringify(contentVersion) },
       body: JSON.stringify({}),
     },
   );

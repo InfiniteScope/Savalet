@@ -64,6 +64,7 @@ export interface ProposeAnnotationOptions {
 export interface AnnotationListFilter {
   viewer_role?: ViewerRole;
   visible_scopes?: readonly string[];
+  annotation_ids?: readonly string[];
   doc_id?: string;
   doc_ids?: readonly string[];
   status?: AnnotationStatus | "all";
@@ -93,6 +94,18 @@ export interface AnnotationStats {
   by_kind: Record<AnnotationKind, number>;
 }
 
+export type AnnotationIndexRow = Pick<DocumentAnnotation,
+  "annotation_id" | "doc_id" | "source_content_hash" | "status" | "kind">;
+
+export function annotationDrift(
+  row: Pick<AnnotationIndexRow, "doc_id" | "source_content_hash">,
+  hashes: ReadonlyMap<string, string>,
+): AnnotationDriftStatus {
+  const hash = hashes.get(row.doc_id);
+  if (hash === undefined) return hashes.size ? "orphaned" : "fresh";
+  return hash && row.source_content_hash && row.source_content_hash !== hash ? "stale" : "fresh";
+}
+
 export interface AnnotationStore {
   propose(input: AnnotationProposalInput, options?: ProposeAnnotationOptions): DocumentAnnotation;
   list(filter?: AnnotationListFilter): DocumentAnnotation[];
@@ -107,9 +120,11 @@ export interface AnnotationStore {
     entries: readonly DocumentAnnotation[],
     hashByDocId: ReadonlyMap<string, string>,
   ): EnrichedDocumentAnnotation[];
-  stats(hashByDocId?: ReadonlyMap<string, string>): AnnotationStats;
-  reviewQueue(visibleScopes: readonly string[]): {
+  reviewIndex(visibleScopes: readonly string[]): AnnotationIndexRow[];
+  stats(hashByDocId?: ReadonlyMap<string, string>, rows?: readonly AnnotationIndexRow[]): AnnotationStats;
+  reviewQueue(visibleScopes: readonly string[], includePreviews?: boolean): {
     pending_count: number;
+    active_count: number;
     pending: DocumentAnnotation[];
     active_anchors: Array<{ doc_id: string; source_content_hash: string; count: number }>;
   };
@@ -383,6 +398,12 @@ export function createAnnotationStore(options: AnnotationStoreOptions): Annotati
       params.push(...scopes);
     }
 
+    if (filter.annotation_ids) {
+      if (!filter.annotation_ids.length) return [];
+      clauses.push(`annotation_id IN (${filter.annotation_ids.map(() => "?").join(", ")})`);
+      params.push(...filter.annotation_ids);
+    }
+
     if (typeof filter.doc_id === "string" && filter.doc_id.trim().length > 0) {
       clauses.push("doc_id = ?");
       params.push(filter.doc_id.trim());
@@ -404,7 +425,7 @@ export function createAnnotationStore(options: AnnotationStoreOptions): Annotati
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = db
       .prepare(
-        `SELECT * FROM annotations ${whereSql} ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
+        `SELECT * FROM annotations ${whereSql} ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT ?`,
       )
       .all(...params, limit) as Array<Record<string, unknown>>;
 
@@ -526,34 +547,29 @@ export function createAnnotationStore(options: AnnotationStoreOptions): Annotati
     entries: readonly DocumentAnnotation[],
     hashByDocId: ReadonlyMap<string, string>,
   ): EnrichedDocumentAnnotation[] {
-    return entries.map((entry) => {
-      const currentHash = hashByDocId.get(entry.doc_id) ?? null;
-      let driftStatus: AnnotationDriftStatus = "fresh";
-      if (hashByDocId.size > 0 || currentHash === null) {
-        if (currentHash === null) {
-          driftStatus = hashByDocId.size > 0 ? "orphaned" : "fresh";
-        } else if (
-          entry.source_content_hash.length > 0 &&
-          currentHash.length > 0 &&
-          entry.source_content_hash !== currentHash
-        ) {
-          driftStatus = "stale";
-        }
-      }
-      return {
-        ...entry,
-        drift_status: driftStatus,
-        current_content_hash: currentHash,
-      };
-    });
+    return entries.map(entry => ({
+      ...entry, drift_status: annotationDrift(entry, hashByDocId),
+      current_content_hash: hashByDocId.get(entry.doc_id) ?? null,
+    }));
   }
 
-  function reviewQueue(visibleScopes: readonly string[]): ReturnType<AnnotationStore["reviewQueue"]> {
+  // Only load titles, bodies and tags for the visible page. Match list() ordering even on timestamp ties.
+  function reviewIndex(visibleScopes?: readonly string[]): AnnotationIndexRow[] {
     const scopes = [...new Set(visibleScopes)];
-    if (scopes.length === 0) return { pending_count: 0, pending: [], active_anchors: [] };
+    if (visibleScopes && !scopes.length) return [];
+    const where = visibleScopes ? `WHERE scope IN (${scopes.map(() => "?").join(", ")})` : "";
+    return db.prepare(
+      `SELECT annotation_id, doc_id, source_content_hash, status, kind FROM annotations ${where}
+       ORDER BY updated_at DESC, created_at DESC, rowid DESC`,
+    ).all(...scopes) as AnnotationIndexRow[];
+  }
+
+  function reviewQueue(visibleScopes: readonly string[], includePreviews = true): ReturnType<AnnotationStore["reviewQueue"]> {
+    const scopes = [...new Set(visibleScopes)];
+    if (scopes.length === 0) return { pending_count: 0, active_count: 0, pending: [], active_anchors: [] };
     const visible = `scope IN (${scopes.map(() => "?").join(", ")})`;
-    const draftCount = db.prepare(
-      `SELECT COUNT(*) AS count FROM annotations WHERE ${visible} AND status = 'draft'`,
+    const counts = db.prepare(
+      `SELECT SUM(status = 'draft') AS drafts, SUM(status = 'active') AS active FROM annotations WHERE ${visible}`,
     ).get(...scopes);
     const anchors = db.prepare(
       `SELECT doc_id, source_content_hash, COUNT(*) AS count FROM annotations
@@ -561,15 +577,14 @@ export function createAnnotationStore(options: AnnotationStoreOptions): Annotati
        GROUP BY doc_id, source_content_hash`,
     ).all(...scopes) as Array<{ doc_id: string; source_content_hash: string; count: number }>;
     return {
-      pending_count: Number(draftCount?.count ?? 0),
-      pending: list({ visible_scopes: scopes, status: "draft", limit: 5 }),
+      pending_count: Number(counts?.drafts ?? 0),
+      active_count: Number(counts?.active ?? 0),
+      pending: includePreviews ? list({ visible_scopes: scopes, status: "draft", limit: 5 }) : [],
       active_anchors: anchors,
     };
   }
 
-  function stats(hashByDocId?: ReadonlyMap<string, string>): AnnotationStats {
-    const all = list({ status: "all", limit: 500 });
-    const enriched = hashByDocId ? enrichWithDrift(all, hashByDocId) : null;
+  function stats(hashByDocId?: ReadonlyMap<string, string>, all: readonly AnnotationIndexRow[] = reviewIndex()): AnnotationStats {
     const byKind: Record<AnnotationKind, number> = {
       insight: 0,
       pitfall: 0,
@@ -592,7 +607,7 @@ export function createAnnotationStore(options: AnnotationStoreOptions): Annotati
       else if (item.status === "rejected") rejected += 1;
       else if (item.status === "archived") archived += 1;
 
-      const drift = enriched?.[i]?.drift_status;
+      const drift = hashByDocId && annotationDrift(item, hashByDocId);
       if (item.status === "active" && drift === "stale") stale += 1;
       if (item.status === "active" && drift === "orphaned") orphaned += 1;
     }
@@ -620,6 +635,7 @@ export function createAnnotationStore(options: AnnotationStoreOptions): Annotati
     reverify,
     remove,
     enrichWithDrift,
+    reviewIndex,
     stats,
     reviewQueue,
     close() {

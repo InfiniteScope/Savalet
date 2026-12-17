@@ -28,8 +28,6 @@ import {
   deleteProfileEntry,
   exportPersistedSession,
   exportProfile,
-  fetchAgentTelemetry,
-  fetchAnnotations,
   fetchDesktopWindowState,
   fetchHarnessSettings,
   fetchHealth,
@@ -103,7 +101,6 @@ import {
 import { autoWriteScope, resolveWriteChoice } from "./lib/composer-choices.ts";
 import type { NewFolderOptions, WriteChoice } from "./lib/composer-choices.ts";
 import type {
-  AnnotationStats,
   AnswerUsage,
   ChatFeedbackItem,
   AuthMode,
@@ -141,6 +138,7 @@ import { CitationGuideOverlay } from "./components/CitationGuideOverlay.tsx";
 import { TurnMinimapRail } from "./components/TurnMinimapRail.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
+import { useSidebarCounts } from "./lib/use-sidebar-counts.ts";
 import { deferredPanel } from "./components/DeferredPanel.tsx";
 import { discoverySummary } from "./lib/api.ts";
 import type { SettingsTab } from "./components/SettingsModal.tsx";
@@ -586,7 +584,7 @@ export function App() {
   const lastFollowScrollTopRef = useRef<number | null>(null);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const rightBodyRef = useRef<HTMLDivElement | null>(null);
-  const profileRefreshTimerRef = useRef<number | null>(null);
+  const profileFetchSeqRef = useRef(0);
 
   // ---------- 左右侧边栏拖拽宽度（仅当前会话有效，重启自动恢复默认宽度） ----------
   const [leftSidebarWidth, setLeftSidebarWidth] = useState<number | null>(null);
@@ -595,8 +593,6 @@ export function App() {
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   // ---------- G1/G2/G3/G4 与多协议模型注册表状态 ----------
-  const [telemetryCount7d, setTelemetryCount7d] = useState<number | null>(null);
-  const [annotationStats, setAnnotationStats] = useState<AnnotationStats | null>(null);
   const [atlasSummary, setAtlasSummary] = useState<{
     domains: number;
     total_docs: number;
@@ -851,26 +847,27 @@ export function App() {
 
   const loadProfile = useCallback(async (): Promise<void> => {
     if (!isOwner) return;
+    const epoch = ownerLoadEpochRef.current;
+    const seq = ++profileFetchSeqRef.current;
+    const current = () => epoch === ownerLoadEpochRef.current && seq === profileFetchSeqRef.current;
     setProfileLoading(true);
     try {
       const snapshot = await fetchProfileSnapshot();
+      if (!current()) return;
       setProfileEntries(snapshot.entries);
       setProfilePromptBudget(snapshot.prompt_budget ?? null);
     } catch (error) {
+      if (!current()) return;
       if (authMode === "legacy") setLegacyOwner(false);
       showToast(describeError(error, "读取用户画像失败"), "error");
     } finally {
-      setProfileLoading(false);
+      if (current()) setProfileLoading(false);
     }
   }, [isOwner, authMode, showToast]);
 
-  // 外部 Agent 可以在窗口失焦期间提交建议，返回时刷新一次，无需常驻轮询。
-  useEffect(() => {
-    if (!ownerView) return;
-    const refresh = () => { void loadProfile(); };
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
-  }, [ownerView, loadProfile]);
+  const {
+    telemetryCount7d, setTelemetryCount7d, annotationStats, setAnnotationStats, draftProfileCount, refreshSidebar,
+  } = useSidebarCounts(ownerView, centerView === "profile", profileEntries, loadProfile);
 
   const loadSessions = useCallback(async (): Promise<SessionSummaryItem[]> => {
     if (!isOwner) return [];
@@ -896,26 +893,6 @@ export function App() {
       if (epoch === ownerLoadEpochRef.current && fetchSeq === sessionsFetchSeqRef.current) {
         setSessionsLoaded(true);
       }
-    }
-  }, [isOwner]);
-
-  const loadTelemetryCount = useCallback(async (): Promise<void> => {
-    if (!isOwner) return;
-    try {
-      const summary = await fetchAgentTelemetry("7d");
-      setTelemetryCount7d(summary.total_calls);
-    } catch {
-      /* ignore silent badge refresh failure */
-    }
-  }, [isOwner]);
-
-  const loadAnnotationStats = useCallback(async (): Promise<void> => {
-    if (!isOwner) return;
-    try {
-      const res = await fetchAnnotations({ status: "all" });
-      setAnnotationStats(res.stats);
-    } catch {
-      /* ignore silent annotation badge refresh failure */
     }
   }, [isOwner]);
 
@@ -1057,9 +1034,6 @@ export function App() {
   useEffect(() => {
     if (!ownerView) return;
     void loadKnowledgeOrg();
-    void loadProfile();
-    void loadTelemetryCount();
-    void loadAnnotationStats();
     void loadModelRegistry();
     void loadRagSettings();
     void loadHarnessSettings();
@@ -1075,9 +1049,6 @@ export function App() {
   }, [
     ownerView,
     loadKnowledgeOrg,
-    loadProfile,
-    loadTelemetryCount,
-    loadAnnotationStats,
     loadModelRegistry,
     loadRagSettings,
     loadHarnessSettings,
@@ -1096,6 +1067,9 @@ export function App() {
     setHarnessLoaded(false);
     setSessionsLoaded(false);
     setSavedSessions([]);
+    setProfileEntries([]);
+    setProfilePromptBudget(null);
+    setProfileLoading(false);
     setGuideSource((cur) => {
       if (cur === "auto") {
         guideSourceRef.current = null;
@@ -1225,10 +1199,6 @@ export function App() {
   // ---------- 会话管理 ----------
   const resetConversation = useCallback(() => {
     abortRef.current?.abort();
-    if (profileRefreshTimerRef.current !== null) {
-      window.clearTimeout(profileRefreshTimerRef.current);
-      profileRefreshTimerRef.current = null;
-    }
     const freshId = newSessionId();
     setMessages([]);
     setSessionId(freshId);
@@ -1913,13 +1883,7 @@ export function App() {
               }
               if (isOwner) {
                 void loadSessions();
-                if (profileRefreshTimerRef.current !== null) {
-                  window.clearTimeout(profileRefreshTimerRef.current);
-                }
-                profileRefreshTimerRef.current = window.setTimeout(() => {
-                  profileRefreshTimerRef.current = null;
-                  void loadProfile();
-                }, 600);
+                refreshSidebar(true);
               }
               if (uiPrefs.notify_on_complete && typeof document !== "undefined" && document.hidden) {
                 if (health?.desktop_host) {
@@ -2004,7 +1968,7 @@ export function App() {
       input,
       interactionMode,
       isOwner,
-      loadProfile,
+      refreshSidebar,
       loadSessions,
       modelOverride,
       ownerView,
@@ -2754,11 +2718,6 @@ export function App() {
       return next;
     });
   }, [centerView]);
-
-  const draftProfileCount = useMemo(
-    () => profileEntries.filter((e) => e.status === "draft").length,
-    [profileEntries],
-  );
 
   const activePartition = useMemo(
     () => knowledgePartitions.find((p) => p.id === activePartitionId) ?? null,
@@ -4023,8 +3982,7 @@ export function App() {
                                           query={messages[index - 1]?.text.replace(/^\[已附加文件：[^\n]*\]\n/, "") ?? ""}
                                           message={message}
                                           onSaved={(item: ChatFeedbackItem) => {
-                                            if (item.routed_to === "annotation" && item.routed_id) void loadAnnotationStats();
-                                            if (item.routed_to === "profile" && item.routed_id) void loadProfile();
+                                            if (item.routed_id && (item.routed_to === "annotation" || item.routed_to === "profile")) refreshSidebar();
                                           }}
                                         />
                                       ) : null}

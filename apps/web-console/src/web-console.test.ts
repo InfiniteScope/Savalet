@@ -561,8 +561,7 @@ test("owner reply feedback, calibration and recall notebook use the central API"
   assert.match(app, /calibration: msg\.calibration/);
   assert.match(app, /calibration: answer\.calibration/);
   assert.match(app, /done\.session_context\?\.assistant_message_id/);
-  assert.match(app, /item\.routed_to === "annotation".*loadAnnotationStats/);
-  assert.match(app, /item\.routed_to === "profile".*loadProfile/);
+  assert.match(app, /item\.routed_to === "annotation".*item\.routed_to === "profile".*refreshSidebar/);
   for (const reason of ["wrong_understanding", "outdated_source", "missed_retrieval", "style_or_term"]) {
     assert.ok(card.includes(reason));
   }

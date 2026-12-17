@@ -490,3 +490,15 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `POST /api/admin/discovery` 总结 | `{action:"summarize",id,en?:boolean}` 仅按缓存中的博客 ID 获取正文。成功返回 `{body:string,partial:boolean}`，不改订阅或写文件 |
 
 发现入口无任意 URL 或写工作区接口。将题录或文章总结存为笔记复用本地主人的受控创建和审批流程。
+
+## 16. 侧栏与知识批注
+
+以下 HTTP 接口只接受已鉴权的主人，按当前可见范围统计和操作。类型见 [WebUI 类型](../../apps/web-console/src/client/lib/types.ts)。
+
+| 请求 | 输入与返回 |
+|---|---|
+| `GET /api/admin/mission-control/counts` | 返回最近 7 天调用数 `calls_7d`，待审、生效和过时批注数，画像草稿数 `pending_profile_drafts` 与归纳状态 `profile_sync_pending`。加 `?profile_only=1` 仅返回后两项。不含正文、预览、分区清单或查询日志 |
+| `GET /api/admin/annotations` | 可按 `status`、`doc_id`、`kind`、`drift` 过滤。先过滤，再按 `offset`（从 0 开始）、`limit`（1–300，默认 300）分页。返回当前页 `annotations`、匹配数 `total`、`offset`、`limit`，以及不随筛选和翻页变化的可见范围统计 `stats` |
+| `POST /api/admin/annotations/:id/reverify` | WebUI 携带 `If-Match`，值为已查看切片的 `content_version`（带双引号）。原文版本已改变返回 412，无法确认当前版本返回 404。兼容旧客户端省略请求头 |
+
+聊天页根据归纳状态短暂复查画像草稿数，最多 3 次。只有打开画像页才为展示获取偏好正文，计数接口不触发新归纳。

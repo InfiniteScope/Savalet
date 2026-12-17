@@ -347,13 +347,14 @@ export function CatalogPanel({
     async (annotationId: string): Promise<void> => {
       if (!preview) return;
       try {
-        await reverifyAnnotation(annotationId);
+        if (!preview.slice.content_version) throw new Error("无法核对原文版本，请刷新后重试。");
+        await reverifyAnnotation(annotationId, preview.slice.content_version);
         const refreshed = await fetchDocumentOutline(preview.file.doc_id).catch(() => null);
         if (refreshed?.annotations) {
-          setPreview((cur) => (cur ? { ...cur, annotations: refreshed.annotations ?? [] } : cur));
+          setPreview((cur) => (cur?.file.doc_id === preview.file.doc_id ? { ...cur, annotations: refreshed.annotations ?? [] } : cur));
         }
       } catch (caught) {
-        setPreview((cur) => (cur ? { ...cur, error: errorText(caught, "核实批注失败") } : cur));
+        setPreview((cur) => (cur?.file.doc_id === preview.file.doc_id ? { ...cur, error: errorText(caught, "核实批注失败") } : cur));
       }
     },
     [preview],
@@ -371,7 +372,10 @@ export function CatalogPanel({
         ...(preview.slice.next_cursor ? { cursor: preview.slice.next_cursor } : {}),
       });
       setPreview((current) => {
-        if (!current) return current;
+        if (!current || current.slice !== preview.slice) return current;
+        if (next.content_version !== current.slice.content_version) {
+          return { ...current, loadingMore: false, error: "原文已更新，请刷新后继续阅读。" };
+        }
         const separator =
           current.slice.text.length > 0 && !current.slice.text.endsWith("\n") ? "\n" : "";
         return {
@@ -387,7 +391,7 @@ export function CatalogPanel({
       });
     } catch (caught) {
       setPreview((current) =>
-        current
+        current?.slice === preview.slice
           ? { ...current, loadingMore: false, error: errorText(caught, "加载更多行失败") }
           : current,
       );

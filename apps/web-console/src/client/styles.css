@@ -12885,14 +12885,28 @@ select.v2-modal-jump:not([multiple]):not([size]) { display: none; }
   box-shadow: var(--shadow-xs);
 }
 
-.v2-ann-card.draft {
-  border-color: var(--accent-teal-border);
+.v2-ann-pages, .v2-ann-confirm, .v2-ann-source-bar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px; color: var(--ink-secondary);
 }
-
-.v2-ann-card.stale {
-  border-color: var(--accent-amber-border);
+.v2-ann-pages { justify-content: flex-end; }
+.v2-ann-pages > span, .v2-ann-source-bar > span { margin-right: auto; }
+.v2-ann-pages svg, .v2-ann-source-bar svg { width: 14px; height: 14px; }
+.v2-ann-source {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  padding: 16px; min-width: 0; background: var(--bg-panel); border-radius: 14px;
 }
-
+.v2-ann-author { color: var(--ink-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.v2-ann-source-bar { width: 100%; }
+.v2-ann-source pre {
+  width: 100%; margin: 0; max-height: min(320px, 40dvh); overflow: auto; overscroll-behavior: contain;
+  white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; font-family: inherit; color: var(--ink-primary);
+}
+.v2-ann-wrap .v2-seg-pills { flex-wrap: wrap; min-width: 0; }
+@container (max-width: 580px) {
+  .v2-ann-wrap .v2-ann-summary-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .v2-ann-wrap .v2-ann-metric { padding: 8px 16px; }
+  .v2-ann-actions .v2-btn-pill { padding-inline: 8px; }
+}
 .v2-ann-card-head {
   display: flex;
   align-items: center;
@@ -12920,35 +12934,6 @@ select.v2-modal-jump:not([multiple]):not([size]) { display: none; }
   color: var(--ink-secondary);
 }
 
-.v2-ann-kind.kind-pitfall {
-  background: var(--accent-amber-soft);
-  border-color: var(--accent-amber-border);
-  color: var(--accent-amber);
-}
-
-.v2-ann-kind.kind-insight {
-  background: var(--accent-teal-soft);
-  border-color: var(--accent-teal-border);
-  color: var(--accent-teal);
-}
-
-.v2-ann-kind.kind-correction {
-  background: var(--accent-red-soft);
-  border-color: var(--accent-red-border);
-  color: var(--accent-red);
-}
-
-.v2-ann-kind.kind-summary {
-  background: var(--bg-surface-soft);
-  border-color: var(--line-strong);
-  color: var(--ink-primary);
-}
-
-.v2-ann-kind.kind-todo {
-  background: var(--accent-lava-soft);
-  border-color: var(--accent-lava-border);
-  color: var(--accent-lava-ink);
-}
 
 .v2-ann-drift-badge {
   display: inline-flex;

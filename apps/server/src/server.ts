@@ -206,6 +206,7 @@ import {
 } from "./harness-settings.ts";
 import {
   ANNOTATION_KINDS,
+  annotationDrift,
   createAnnotationStore,
   loadDocContentHashMapFromSqlite,
   type AnnotationStore,
@@ -6189,15 +6190,26 @@ export async function createSavaletServer(
       return sendMethodNotAllowed(res, "GET, PATCH, DELETE");
     }
 
-    if (path === "/api/admin/mission-control") {
+    if (path === "/api/admin/mission-control" || path === "/api/admin/mission-control/counts") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       const ctx = ownerContext({}, "");
       const visibleScopes = ctx.viewer.visible_scopes;
-      const annotations = annotationStore.reviewQueue(visibleScopes);
+      const countsOnly = path.endsWith("/counts");
+      const syncPending = !!profileSyncTimer || !!profileSyncInFlight;
+      if (services.profile_user) activeAudit.record(ctx, "profile.user.read", { status: "draft" }, decisionOf(true, "ALLOWED"));
+      const draftRequest = services.profile_user?.listEntries(ctx, { status: "draft" }) ?? Promise.resolve([]);
+      if (countsOnly && url.searchParams.get("profile_only") === "1") {
+        const drafts = await draftRequest;
+        return sendJson(res, 200, {
+          pending_profile_drafts: drafts.length,
+          profile_sync_pending: syncPending || !!profileSyncTimer || !!profileSyncInFlight,
+        });
+      }
+      const annotations = annotationStore.reviewQueue(visibleScopes, !countsOnly);
       const [hashes, drafts, partitions] = await Promise.all([
         resolveLiveHashMap([...new Set(annotations.active_anchors.map((item) => item.doc_id))]),
-        services.profile_user?.listEntries(ctx, { status: "draft" }) ?? [],
-        Promise.all(knowledgeOrg.list().partitions
+        draftRequest,
+        countsOnly ? [] : Promise.all(knowledgeOrg.list().partitions
           .filter(({ scope }) => visibleScopes.includes(scope))
           .map(async ({ id, name, scope }) => {
             const listing = await options.ipc.listCatalog({ visible_scopes: [scope], limit: 1, offset: 0 })
@@ -6205,18 +6217,25 @@ export async function createSavaletServer(
             return { id, name, scope, doc_count: listing?.total ?? listing?.files.length ?? 0 };
           })),
       ]);
+      const counts = {
+        pending_annotations: annotations.pending_count,
+        stale_annotations: annotations.active_anchors.reduce((count, anchor) =>
+          count + (annotationDrift(anchor, hashes) === "stale" ? anchor.count : 0), 0),
+        pending_profile_drafts: drafts.length,
+      };
+      if (countsOnly) return sendJson(res, 200, {
+        ...counts,
+        active_annotations: annotations.active_count,
+        calls_7d: telemetryStore.count("7d"),
+        profile_sync_pending: syncPending || !!profileSyncTimer || !!profileSyncInFlight,
+      });
       const preview = (value: string, limit: number) =>
         redactText(value).replace(/\s+/g, " ").trim().slice(0, limit);
 
       sendJson(res, 200, {
         agents: telemetryStore.recentAgents(),
         inflow: {
-          pending_annotations: annotations.pending_count,
-          stale_annotations: annotations.active_anchors.reduce((count, anchor) => {
-            const liveHash = hashes.get(anchor.doc_id);
-            return liveHash && liveHash !== anchor.source_content_hash ? count + anchor.count : count;
-          }, 0),
-          pending_profile_drafts: drafts.length,
+          ...counts,
           missed_retrievals: feedbackStore.stats().missed_retrieval,
           annotation_previews: annotations.pending.map((item) => ({
             id: item.annotation_id,
@@ -7021,28 +7040,29 @@ export async function createSavaletServer(
         const kindParam = (url.searchParams.get("kind") ?? "").trim();
         const driftParam = (url.searchParams.get("drift") ?? "").trim();
         const scopes = ownerVisibleScopes(config);
-        const raw = annotationStore.list({
-          viewer_role: "owner",
-          visible_scopes: scopes,
-          status: ["draft", "active", "rejected", "archived", "all"].includes(statusParam)
-            ? (statusParam as "draft" | "active" | "rejected" | "archived" | "all")
-            : "all",
-          ...(docIdParam ? { doc_id: docIdParam } : {}),
-          ...(kindParam && (ANNOTATION_KINDS as readonly string[]).includes(kindParam)
-            ? { kind: kindParam as (typeof ANNOTATION_KINDS)[number] }
-            : {}),
-          limit: 300,
-        });
-        const allForStats = annotationStore.list({ viewer_role: "owner", visible_scopes: scopes, status: "all", limit: 500 });
-        const docIds = [...new Set([...raw, ...allForStats].map((a) => a.doc_id))];
-        const hashMap = await resolveLiveHashMap(docIds);
-        let enriched = annotationStore.enrichWithDrift(raw, hashMap);
-        if (driftParam === "stale" || driftParam === "orphaned" || driftParam === "fresh") {
-          enriched = enriched.filter((item) => item.drift_status === driftParam);
+        const limit = Number(url.searchParams.get("limit") ?? 300);
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 300 || !Number.isSafeInteger(offset) || offset < 0) {
+          return sendFailure(res, 400, "INVALID_ARGUMENTS");
         }
+        const rows = annotationStore.reviewIndex(scopes);
+        const status = ["draft", "active", "rejected", "archived"].includes(statusParam) ? statusParam : "";
+        const kind = (ANNOTATION_KINDS as readonly string[]).includes(kindParam) ? kindParam : "";
+        const drift = ["stale", "orphaned", "fresh"].includes(driftParam) ? driftParam : "";
+        const filtered = rows.filter(row =>
+          (!docIdParam || row.doc_id === docIdParam) && (!status || status === row.status) && (!kind || kind === row.kind));
+        const docIds = new Set(rows.filter(row => row.status === "active").map(row => row.doc_id));
+        for (const row of drift ? filtered : filtered.slice(offset, offset + limit)) docIds.add(row.doc_id);
+        const hashMap = await resolveLiveHashMap([...docIds]);
+        const matches = drift ? filtered.filter(row => annotationDrift(row, hashMap) === drift) : filtered;
+        const raw = annotationStore.list({
+          viewer_role: "owner", visible_scopes: scopes, limit,
+          annotation_ids: matches.slice(offset, offset + limit).map(row => row.annotation_id),
+        });
         sendJson(res, 200, {
-          annotations: enriched,
-          stats: annotationStore.stats(hashMap),
+          annotations: annotationStore.enrichWithDrift(raw, hashMap),
+          stats: annotationStore.stats(hashMap, rows),
+          total: matches.length, limit, offset,
         });
         return;
       }
@@ -7134,7 +7154,7 @@ export async function createSavaletServer(
       const annId = decodeURIComponent(annActionMatch[1] ?? "").trim();
       const action = annActionMatch[2] as "approve" | "reject" | "archive" | "reverify";
       const existing = annotationStore.getById(annId);
-      if (!existing) {
+      if (!existing || !ownerVisibleScopes(config).includes(existing.scope)) {
         sendFailure(res, 404, "ANNOTATION_NOT_FOUND");
         return;
       }
@@ -7167,7 +7187,12 @@ export async function createSavaletServer(
       }
       // reverify: 同步当前源文档最新 content_hash
       const hashMap = await resolveLiveHashMap([existing.doc_id]);
-      const liveHash = hashMap.get(existing.doc_id) ?? existing.source_content_hash;
+      const liveHash = hashMap.get(existing.doc_id);
+      if (!liveHash) return sendFailure(res, 404, "DOCUMENT_UNAVAILABLE");
+      const expected = req.headers["if-match"];
+      if (expected !== undefined && expected !== JSON.stringify(liveHash)) {
+        return sendFailure(res, 412, "PRECONDITION_FAILED", { message: "原文已再次更新，请重新查看原文。" });
+      }
       const updated = annotationStore.reverify(annId, liveHash);
       emitLog("info", "annotation_reverified", `已核实批注仍适用于最新版本：${existing.title}`, {
         annotation_id: annId,
@@ -7182,6 +7207,10 @@ export async function createSavaletServer(
     const annItemMatch = /^\/api\/admin\/annotations\/([^/]+)$/.exec(path);
     if (annItemMatch) {
       const annId = decodeURIComponent(annItemMatch[1] ?? "").trim();
+      const existing = annotationStore.getById(annId);
+      if (!existing || !ownerVisibleScopes(config).includes(existing.scope)) {
+        return sendFailure(res, 404, "ANNOTATION_NOT_FOUND");
+      }
       if (req.method === "PATCH") {
         const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
         if (!body.ok || !body.value) {

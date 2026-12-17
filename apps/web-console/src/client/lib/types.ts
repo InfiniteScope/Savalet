@@ -222,6 +222,7 @@ export interface CatalogResult {
 /** 文档切片响应（`GET /api/admin/document`）。 */
 export interface DocumentSlice {
   doc_id: string;
+  content_version?: string;
   text: string;
   start_line: number;
   end_line: number;
@@ -856,6 +857,18 @@ export interface AdminPluginsPayload {
   }>;
 }
 
+export interface ProfileDraftCounts {
+  pending_profile_drafts: number;
+  profile_sync_pending: boolean;
+}
+
+export interface SidebarCounts extends ProfileDraftCounts {
+  pending_annotations: number;
+  active_annotations: number;
+  stale_annotations: number;
+  calls_7d: number;
+}
+
 export interface MissionControlPayload {
   agents: Array<{
     client: string;
@@ -1246,6 +1259,9 @@ export interface AnnotationStats {
 export interface AnnotationsListResponse {
   annotations: EnrichedDocumentAnnotation[];
   stats: AnnotationStats;
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 // ---------- 一键本机 Agent 无损接入向导（D025） ----------

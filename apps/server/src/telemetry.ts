@@ -96,6 +96,7 @@ type StoredTelemetryEvent = AgentTelemetryEvent & { query_preview?: string };
 export interface AgentTelemetryStore {
   record(input: AgentTelemetryRecordInput): AgentTelemetryEvent;
   query(range?: AgentTelemetryRange, nowMs?: number): AgentTelemetrySummary;
+  count(range?: AgentTelemetryRange, nowMs?: number): number;
   recentAgents(): MissionControlAgent[];
 }
 
@@ -221,7 +222,19 @@ export function createAgentTelemetryStore(
     ? parsePersistedEvents(filePath, maxEvents)
     : [];
 
+  function inRange(range: AgentTelemetryRange, time: number) {
+    const cutoff = time - (range === "30d" ? 30 : 7) * DAY_MS;
+    return (event: StoredTelemetryEvent) => {
+      const timestamp = Date.parse(event.timestamp);
+      return Number.isNaN(timestamp) || timestamp >= cutoff;
+    };
+  }
+
   return {
+    count(range = "7d", nowMs = now()) {
+      const include = inRange(range, nowMs);
+      return events.reduce((count, event) => count + Number(include(event)), 0);
+    },
     record(input: AgentTelemetryRecordInput): AgentTelemetryEvent {
       const preview = input.role === "owner" && input.status === "allowed" ? queryPreview(input.query) : "";
       const entry: AgentTelemetryEvent = {
@@ -299,12 +312,7 @@ export function createAgentTelemetryStore(
       const effectiveRange: AgentTelemetryRange = range === "30d" ? "30d" : "7d";
       const days = effectiveRange === "30d" ? 30 : 7;
       const currentMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : now();
-      const cutoff = currentMs - days * DAY_MS;
-
-      const filtered = events.filter((ev) => {
-        const ts = Date.parse(ev.timestamp);
-        return Number.isNaN(ts) || ts >= cutoff;
-      });
+      const filtered = events.filter(inRange(effectiveRange, currentMs));
 
       const anchor = new Date(currentMs);
       const dailyTrend: AgentTelemetryDailyPoint[] = [];
