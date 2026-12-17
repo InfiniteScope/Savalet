@@ -172,6 +172,68 @@ test("corpus profile uses fingerprint cache and makes zero extra model calls", a
   }
 });
 
+test("large profiles fingerprint unseen files and verify cache hits without listing or generating", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-large-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const files = Array.from({ length: 5501 }, (_, i) => ({
+    ...FILES[0]!, doc_id: "d_" + i, file_id: "f_" + i, rel_path: String(i).padStart(5, "0") + ".md",
+  }));
+  const ipc = createMockSavaletdClient({ files, evidences: [], changes: [] });
+  const list = ipc.listCatalog;
+  const seen = new Set<string>();
+  let pages = 0;
+  ipc.listCatalog = async (params) => {
+    pages++;
+    const page = await list(params);
+    for (const file of page.files) seen.add(file.doc_id);
+    return page;
+  };
+  const profile = createCorpusProfileService({ ipc, data_dir: dataDir });
+  const fresh = await profile.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+  assert.equal(fresh?.state, "fresh");
+  assert.equal(fresh?.source_snapshot, computeCorpusSnapshot(files));
+  assert.match(fresh!.summary, /5501.*5000/);
+  assert.ok(seen.has("d_0") && seen.has("d_5500"));
+  assert.equal(seen.size, 5000);
+  assert.equal(pages, 10);
+  const llm = new MockLlmGateway({ handler: () => { throw new Error("unexpected generation"); } });
+  const reader = createCorpusProfileService({ ipc, data_dir: dataDir, llm });
+  const read = () => reader.readCurrent(guestCtx(), "ws_blog", "blog-public", ["ws_blog"]);
+  assert.deepEqual(await read(), fresh);
+  assert.equal(await reader.readCurrent(guestCtx(), "ws_blog", "blog-public", ["ws_elsewhere"]), null);
+  files.find(file => !seen.has(file.doc_id))!.content_hash = "blake3:changed";
+  assert.equal(await read(), null);
+  assert.equal(pages, 10);
+  assert.equal(llm.callCount, 0);
+  const updated = await profile.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+  assert.notEqual(updated?.source_snapshot, fresh?.source_snapshot);
+  assert.equal(updated?.source_snapshot, computeCorpusSnapshot(files));
+  delete ipc.catalogSummary;
+  assert.equal(await read(), null);
+  assert.equal((await profile.getOrCompile(guestCtx(), "ws_blog", "blog-public"))?.state, "stale");
+});
+
+test("a scope change or catalog edit during generation prevents a verified export", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-corpus-stale-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const files = FILES.map(file => ({ ...file }));
+  const ipc = createMockSavaletdClient({ files, changes: [], evidences: EVIDENCES });
+  const llm = new MockLlmGateway({ handler() {
+    files[0]!.content_hash = "new hash";
+    return { text: JSON.stringify({ summary: "outdated" }) };
+  } });
+  const service = createCorpusProfileService({ ipc, data_dir: dir, llm });
+  const profile = await service.getOrCompile(guestCtx(), "pt_blog", "blog-public");
+  assert.equal(profile?.state, "stale");
+  assert.equal(await service.readCurrent(guestCtx(), "pt_blog", "blog-public", ["ws_blog"]), null);
+  const verified = await service.getOrCompile(guestCtx(), "pt_blog", "blog-public");
+  assert.equal(verified?.state, "fresh");
+  assert.equal(await service.readCurrent(guestCtx(), "pt_blog", "blog-public", ["ws_new"]), null);
+  const ctx = guestCtx();
+  ctx.viewer.visible_scopes = ["owner-private", "blog-public"];
+  assert.equal(await service.readCurrent(ctx, "ws_notes", "owner-private", ["ws_notes"]), null);
+});
+
 test("content hash change invalidates cache and recompiles with the model", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-"));
   try {

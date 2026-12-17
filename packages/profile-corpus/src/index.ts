@@ -22,6 +22,11 @@ export interface LibraryRenderOptions {
 }
 
 export interface CorpusProfileService {
+  /** 仅返回范围及内容指纹仍匹配的缓存，导出时不调用模型或写盘。 */
+  readCurrent(
+    ctx: RequestContext, workspaceId: string, scope: string, allowedWorkspaceIds: readonly string[],
+  ): Promise<CorpusProfile | null>;
+
   /** 读取或按内容快照按需编译指定工作区目录画像（未变化时不重复调用模型）。 */
   getOrCompile(
     ctx: RequestContext,

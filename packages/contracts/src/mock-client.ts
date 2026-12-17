@@ -1,5 +1,7 @@
 import { buildDocumentOutline } from "./outline.ts";
+import { catalogSnapshot } from "./catalog-snapshot.ts";
 import type {
+  CatalogCount,
   CatalogListParams,
   CatalogListResult,
   ChangeRecord,
@@ -55,6 +57,22 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
         changes_count: 0,
         dirty_dirs: [],
       };
+    },
+
+    async catalogSummary(params) {
+      if (!params.visible_scopes.length) return { workspaces: [] };
+      const visible = files.filter(file => file.index_state !== "deleted" &&
+        params.visible_scopes.includes(file.visibility) &&
+        (params.workspace_id === undefined || file.workspace_id === params.workspace_id));
+      const counts = new Map<string, CatalogCount>();
+      for (const { workspace_id, visibility, index_state } of visible) {
+        const key = workspace_id + "\0" + visibility;
+        const row = counts.get(key) ?? { workspace_id, visibility, file_count: 0, indexed_count: 0 };
+        row.file_count++;
+        if (index_state === "indexed") row.indexed_count++;
+        counts.set(key, row);
+      }
+      return { workspaces: [...counts.values()], ...(params.include_snapshot ? { source_snapshot: catalogSnapshot(visible) } : {}) };
     },
 
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {

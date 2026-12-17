@@ -3,6 +3,7 @@ import { IPC_PROTOCOL_VERSION } from "./types.ts";
 import type {
   CatalogListParams,
   CatalogListResult,
+  CatalogSummary,
   ChangesRecentParams,
   ChangesRecentResult,
   HealthResult,
@@ -397,11 +398,25 @@ export function createHttpSavaletdClient(
       return request<WorkspaceListDirResult>("workspace.list_dir", params);
     },
 
+    async catalogSummary(params) {
+      const scopes = normalizeVisibleScopes(params.visible_scopes);
+      if (!scopes.length) return { workspaces: [] };
+      const result = await request<CatalogSummary>("catalog.summary", params);
+      if (!Array.isArray(result.workspaces)) throw new IpcClientError("INVALID_RESPONSE", "缺少目录统计");
+      const workspaces = filterByVisibleScopes(result.workspaces, scopes)
+        .filter(item => params.workspace_id === undefined || item.workspace_id === params.workspace_id);
+      // A digest over a wider scope cannot be used to validate a narrower profile.
+      const valid = params.include_snapshot && workspaces.length === result.workspaces.length
+        && /^sha256:[0-9a-f]{64}$/.test(result.source_snapshot ?? "");
+      return { workspaces, ...(valid ? { source_snapshot: result.source_snapshot } : {}) };
+    },
+
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {
       const result = await request<CatalogListResult>("catalog.list", params);
       const files = Array.isArray(result.files) ? result.files : [];
       const scopes = normalizeVisibleScopes(params.visible_scopes);
-      const filtered = filterByVisibleScopes(files, scopes);
+      const filtered = filterByVisibleScopes(files, scopes)
+        .filter(file => params.workspace_id === undefined || file.workspace_id === params.workspace_id);
       const total =
         filtered.length === files.length
           ? typeof result.total === "number"

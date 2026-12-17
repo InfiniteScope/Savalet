@@ -6,16 +6,17 @@ use crate::{
     depth_from_str, depth_to_str, CatalogConfig, CatalogError, CatalogStore, RecentChanges,
     ScanOutcome, DEFAULT_MAX_INDEXABLE_BYTES, DEFAULT_MAX_RICH_BYTES,
 };
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use savalet_protocol::{
-    CatalogFilters, ChangeRecord, ChangeType, FileRecord, IndexState, ProcessingDepth, ScanMode,
-    WorkspaceScanResult,
+    CatalogCount, CatalogFilters, CatalogSummary, CatalogSummaryParams, ChangeRecord, ChangeType,
+    FileRecord, IndexState, ProcessingDepth, ScanMode, WorkspaceScanResult,
 };
 use savalet_security::{
     dirty_ancestors, path_is_still_canonical, SecurityError, SecurityPolicy, WorkspaceRoot,
     WorkspaceWalk,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -775,6 +776,74 @@ impl SqliteCatalog {
         Err(CatalogError::InvalidData("无法生成唯一 file_id".to_string()))
     }
 
+    /// Count visible active files without materializing file metadata. When checking a
+    /// corpus profile, compute its existing SHA-256 fingerprint in the same read snapshot.
+    pub fn summary(&self, params: &CatalogSummaryParams) -> Result<CatalogSummary, CatalogError> {
+        if params.visible_scopes.is_empty() {
+            return Ok(CatalogSummary::default());
+        }
+        let mut filter = format!(
+            "visibility IN ({}) AND index_state <> 'deleted'",
+            placeholders(params.visible_scopes.len())
+        );
+        let mut values: Vec<&str> = params.visible_scopes.iter().map(String::as_str).collect();
+        if let Some(id) = params.workspace_id.as_deref() {
+            filter.push_str(" AND workspace_id = ?");
+            values.push(id);
+        }
+        let conn = self.read_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let workspaces = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT workspace_id, visibility, COUNT(*), SUM(index_state = 'indexed')
+                 FROM files WHERE {filter} GROUP BY workspace_id, visibility"
+            ))?;
+            stmt.query_map(params_from_iter(&values), |row| {
+                Ok(CatalogCount {
+                    workspace_id: row.get(0)?,
+                    visibility: row.get(1)?,
+                    file_count: row.get::<_, i64>(2)? as u64,
+                    indexed_count: row.get::<_, i64>(3)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let source_snapshot = if params.include_snapshot {
+            let mut digest = Sha256::new();
+            let mut stmt = tx.prepare(&format!(
+                "SELECT doc_id, content_hash FROM files WHERE {filter} ORDER BY doc_id"
+            ))?;
+            let mut rows = stmt.query(params_from_iter(&values))?;
+            let mut first = true;
+            while let Some(row) = rows.next()? {
+                if !first {
+                    digest.update(b"\n");
+                }
+                first = false;
+                let (ValueRef::Text(id), ValueRef::Text(hash)) = (row.get_ref(0)?, row.get_ref(1)?)
+                else {
+                    return Err(CatalogError::InvalidData("文档指纹字段无效".into()));
+                };
+                digest.update(id);
+                digest.update(b":");
+                digest.update(hash);
+            }
+            use std::fmt::Write;
+            let mut encoded = String::with_capacity(71);
+            encoded.push_str("sha256:");
+            for byte in digest.finalize() {
+                write!(encoded, "{byte:02x}").expect("writing hex to String cannot fail");
+            }
+            Some(encoded)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(CatalogSummary {
+            workspaces,
+            source_snapshot,
+        })
+    }
     fn new_doc_id(&self) -> Result<String, CatalogError> {
         for _ in 0..8 {
             let id = format!("d_{}", random_hex(8));
@@ -1705,6 +1774,62 @@ mod tests {
         assert_eq!(recent.changes[0].rel_path, "content/new.md");
     }
 
+    #[test]
+    fn catalog_summary_matches_visible_files_and_snapshot() {
+        let temp = TempDir::new("summary");
+        let public = workspace(&temp.path().join("public"), "blog-public");
+        let mut private = workspace(&temp.path().join("notes"), "ws:private");
+        private.workspace_id = "ws_notes".to_string();
+        let catalog = open_catalog();
+        for ws in [&public, &private] {
+            catalog
+                .register_workspace(ws, ProcessingDepth::DeepIndex)
+                .unwrap();
+            write(&ws.root_path.join("second.md"), "second");
+            write(&ws.root_path.join("first.md"), "first");
+            catalog
+                .scan_workspace_detailed(ws, ScanMode::Incremental)
+                .unwrap();
+        }
+        let mut query = CatalogSummaryParams {
+            visible_scopes: vec!["blog-public".into()],
+            workspace_id: None,
+            include_snapshot: false,
+        };
+        let (mut files, _) = catalog
+            .list_files(&query.visible_scopes, None, 10, 0)
+            .unwrap();
+        files.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+        catalog
+            .set_index_state(&files[0], IndexState::Indexed, None, None)
+            .unwrap();
+        let before = catalog.summary(&query).unwrap();
+        assert_eq!(before.workspaces.len(), 1);
+        assert_eq!(before.workspaces[0].file_count, 2);
+        assert_eq!(before.workspaces[0].indexed_count, 1);
+        assert!(before.source_snapshot.is_none());
+        query.include_snapshot = true;
+        let content = format!(
+            "{}:{}\n{}:{}",
+            files[0].doc_id, files[0].content_hash, files[1].doc_id, files[1].content_hash
+        );
+        let actual = catalog.summary(&query).unwrap().source_snapshot.unwrap();
+        let expected = Sha256::digest(content);
+        for (i, byte) in expected.iter().enumerate() {
+            assert_eq!(&actual[7 + i * 2..9 + i * 2], format!("{byte:02x}"));
+        }
+        std::fs::remove_file(public.root_path.join("second.md")).unwrap();
+        catalog
+            .scan_workspace_detailed(&public, ScanMode::Incremental)
+            .unwrap();
+        let after = catalog.summary(&query).unwrap();
+        assert_eq!(after.workspaces[0].file_count, 1);
+        assert_ne!(after.source_snapshot.unwrap(), actual);
+        query.workspace_id = Some(private.workspace_id);
+        assert!(catalog.summary(&query).unwrap().workspaces.is_empty());
+        query.visible_scopes.clear();
+        assert_eq!(catalog.summary(&query).unwrap(), CatalogSummary::default());
+    }
     #[test]
     fn list_files_filtered_applies_optional_filters() {
         let temp = TempDir::new("filters");

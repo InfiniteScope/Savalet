@@ -297,6 +297,13 @@ test("createSqliteReadonlySavaletdClient enforces visible_scopes and supports CJ
     });
     assert.equal(guestCatalog.total, 1);
     assert.equal(guestCatalog.files[0]?.doc_id, "doc_tarjan");
+    const { catalogSnapshot } = await import("./index.ts");
+    const counts = await client.catalogSummary!({ visible_scopes: ["blog-public"], include_snapshot: true });
+    assert.equal(counts.workspaces.length, 1);
+    assert.equal(counts.workspaces[0]?.visibility, "blog-public");
+    assert.equal(counts.workspaces[0]?.indexed_count, 1);
+    assert.equal(counts.source_snapshot, catalogSnapshot(guestCatalog.files));
+    assert.deepEqual(await client.catalogSummary!({ visible_scopes: [], include_snapshot: true }), { workspaces: [] });
     for (const [prefix, name, expected] of [
       ["POSTS/", "TS\\Tarjan", 1], ["po_ts/", "tarjan", 0], ["posts/", "%", 0], ["", "secret", 0],
     ] as const) {
@@ -445,6 +452,10 @@ test("createResilientSavaletdClient falls back on network failure but never bypa
       async scanWorkspace() {
         throw new IpcClientError("IPC_NETWORK_ERROR", "ECONNREFUSED");
       },
+      async catalogSummary() {
+        httpCalls += 1;
+        throw new IpcClientError("SCOPE_FORBIDDEN", "denied");
+      },
       async listCatalog() {
         httpCalls += 1;
         throw new IpcClientError("IPC_NETWORK_ERROR", "ECONNREFUSED");
@@ -488,6 +499,8 @@ test("createResilientSavaletdClient falls back on network failure but never bypa
     // Second read within retry window goes straight to SQLite without wasting a probe
     const res2 = await resilient.health();
     assert.equal(res2.workspaces_ready, 2);
+    const counts = await resilient.catalogSummary!({ visible_scopes: ["blog-public"] });
+    assert.equal(counts.workspaces[0]?.file_count, 1);
     assert.equal(httpCalls, 1);
 
     // After retry cooldown, daemon error SCOPE_FORBIDDEN MUST propagate (never fallback!)
@@ -503,6 +516,11 @@ test("createResilientSavaletdClient falls back on network failure but never bypa
       (err: unknown) => err instanceof IpcClientError && err.code === "SCOPE_FORBIDDEN",
     );
     assert.equal(httpCalls, 2);
+    await assert.rejects(
+      () => resilient.catalogSummary!({ visible_scopes: ["blog-public"] }),
+      (err: unknown) => err instanceof IpcClientError && err.code === "SCOPE_FORBIDDEN",
+    );
+    assert.equal(httpCalls, 3);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

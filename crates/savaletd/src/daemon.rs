@@ -10,12 +10,12 @@ use savalet_index::{
     DEFAULT_MAX_SLICE_LINES,
 };
 use savalet_protocol::{
-    CatalogListParams, CatalogListResult, ChangesRecentParams, ChangesRecentResult, FileRecord,
-    HealthParams, HealthResult, IndexConfigureParams, IndexConfigureResult, IndexSearchParams,
-    IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation,
-    PolicyReasonCode, ScanMode, SecurityCheckPathParams, SecurityCheckPathResult,
-    WorkspaceListDirParams, WorkspaceListDirResult, WorkspaceRegisterParams, WorkspaceRegisterResult,
-    WorkspaceScanParams, WorkspaceScanResult,
+    CatalogListParams, CatalogListResult, CatalogSummaryParams, ChangesRecentParams,
+    ChangesRecentResult, FileRecord, HealthParams, HealthResult, IndexConfigureParams,
+    IndexConfigureResult, IndexSearchParams, IndexSliceParams, IndexSliceResult, IndexState,
+    IpcRequest, IpcResponse, PathOperation, PolicyReasonCode, ScanMode, SecurityCheckPathParams,
+    SecurityCheckPathResult, WorkspaceListDirParams, WorkspaceListDirResult,
+    WorkspaceRegisterParams, WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult,
     WorkspaceUnregisterParams, WorkspaceUnregisterResult, IPC_PROTOCOL_VERSION,
 };
 use savalet_security::{check_path, SecurityPolicy, WorkspaceRoot};
@@ -457,6 +457,10 @@ impl Daemon {
                 to_value(result)
             }
             "workspace.list_dir" => to_value(self.list_workspace_dir(parse_params(params)?)?),
+            "catalog.summary" => {
+                let params: CatalogSummaryParams = parse_params(params)?;
+                to_value(self.catalog.summary(&params)?)
+            }
             "catalog.list" => {
                 let params: CatalogListParams = parse_params(params)?;
                 let (files, total) = self.catalog.list_files_filtered(

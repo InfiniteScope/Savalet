@@ -466,6 +466,24 @@ export interface CatalogListResult {
   total: number;
 }
 
+export interface CatalogSummaryParams {
+  visible_scopes: string[];
+  workspace_id?: string;
+  include_snapshot?: boolean;
+}
+
+export interface CatalogCount {
+  workspace_id: string;
+  visibility: string;
+  file_count: number;
+  indexed_count: number;
+}
+
+export interface CatalogSummary {
+  workspaces: CatalogCount[];
+  source_snapshot?: string;
+}
+
 export interface ChangesRecentParams {
   visible_scopes: string[];
   workspace_id?: string;
@@ -606,6 +624,7 @@ export interface SavaletdClient {
   unregisterWorkspace?(params: WorkspaceUnregisterParams): Promise<WorkspaceUnregisterResult>;
   configureIndex?(params: IndexConfigureParams): Promise<IndexConfigureResult>;
   listCatalog(params: CatalogListParams): Promise<CatalogListResult>;
+  catalogSummary?(params: CatalogSummaryParams): Promise<CatalogSummary>;
   listDir?(params: WorkspaceListDirParams): Promise<WorkspaceListDirResult>;
   recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;
   searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;

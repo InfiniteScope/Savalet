@@ -4015,6 +4015,22 @@ export async function createSavaletServer(
       Map<string, { file_count: number; indexed_count: number }>
     > {
       const counts = new Map<string, { file_count: number; indexed_count: number }>();
+      if (options.ipc.catalogSummary) {
+        try {
+          const scopes = new Map(config.workspaces.map(ws => [ws.id, workspaceScopeAliases(ws)]));
+          const result = await options.ipc.catalogSummary({ visible_scopes: ownerVisibleScopes(config) });
+          for (const row of result.workspaces) {
+            if (!scopes.get(row.workspace_id)?.includes(row.visibility)) continue;
+            const current = counts.get(row.workspace_id) ?? { file_count: 0, indexed_count: 0 };
+            current.file_count += row.file_count;
+            current.indexed_count += row.indexed_count;
+            counts.set(row.workspace_id, current);
+          }
+          return counts;
+        } catch {
+          counts.clear(); // Older daemons only support catalog.list.
+        }
+      }
       // 按每个工作区独立查询精确总数（limit=1 取 SQLite COUNT(*)），
       // 避免超大代码仓占满全局翻页上限导致排在后面的分区显示为 0/0，并显著降低 IPC 传输开销。
       await Promise.all(

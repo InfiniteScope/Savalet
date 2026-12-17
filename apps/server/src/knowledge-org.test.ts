@@ -191,9 +191,23 @@ test("GET /api/admin/knowledge reports accurate per-workspace counts even when a
         },
       ],
     });
+    let counts = 0;
+    let lists = 0;
+    let legacy = false;
     const ipc = {
       ...baseMock,
+      async catalogSummary(params: Parameters<NonNullable<typeof baseMock.catalogSummary>>[0]) {
+        counts++;
+        if (legacy) throw new Error("unknown method catalog.summary");
+        const res = await baseMock.catalogSummary!(params);
+        res.workspaces.push(
+          { workspace_id: "ws_giant_code", visibility: "ws:myprojects", file_count: 48301, indexed_count: 22789 },
+          { workspace_id: "ws_harness_paper", visibility: "ws:unrelated", file_count: 701, indexed_count: 701 },
+        );
+        return res;
+      },
       async listCatalog(params: Parameters<typeof baseMock.listCatalog>[0]) {
+        lists++;
         if (params.workspace_id === "ws_giant_code") {
           const total = params.filters?.index_state === "indexed" ? 22789 : 48301;
           return { files: [], total };
@@ -252,6 +266,14 @@ test("GET /api/admin/knowledge reports accurate per-workspace counts even when a
       assert.equal(giant?.indexed_count, 22789);
       assert.equal(harness?.file_count, 2);
       assert.equal(harness?.indexed_count, 2);
+      assert.equal(counts, 1);
+      assert.equal(lists, 0);
+      legacy = true;
+      const fallback = await fetch(`http://127.0.0.1:${addr.port}/api/admin/knowledge`, {
+        headers: { Authorization: "Bearer test-secret" },
+      });
+      assert.deepEqual((await fallback.json()).partitions, data.partitions);
+      assert.equal(lists, 4);
     } finally {
       await server.close();
     }

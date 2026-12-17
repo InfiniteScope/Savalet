@@ -375,6 +375,29 @@ pub struct CatalogListResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSummaryParams {
+    pub visible_scopes: Vec<String>,
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub include_snapshot: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogCount {
+    pub workspace_id: String,
+    pub visibility: String,
+    pub file_count: u64,
+    pub indexed_count: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSummary {
+    pub workspaces: Vec<CatalogCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangesRecentParams {
     pub visible_scopes: Vec<String>,
     pub workspace_id: Option<String>,

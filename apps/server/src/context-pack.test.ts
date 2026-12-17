@@ -3,7 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createMockSavaletdClient } from "@savalet/contracts";
+import { createMockSavaletdClient, type FileRecord, type RequestContext } from "@savalet/contracts";
+import { MockLlmGateway } from "@savalet/llm-gateway";
+import { createCorpusProfileService } from "@savalet/profile-corpus";
 import { createUserProfileService } from "@savalet/profile-user";
 import {
   CONTEXT_PACK_SCHEMA_VERSION,
@@ -145,6 +147,68 @@ test("compileContextPack builds PROFILE.md, MAP.md, digests and combined markdow
   assert.equal(readFileSync(join(exportDir, "USER_KEEP.txt"), "utf8"), "keep me");
   assert.equal(existsSync(join(exportDir, "PROFILE.md")), true);
   assert.equal(existsSync(join(exportDir, "MANIFEST.json")), true);
+});
+
+test("context pack verifies cached summaries, balances roots and distinguishes indexed documents from files", async (t) => {
+  const data_dir = mkdtempSync(join(tmpdir(), "savalet-ctxpack-cache-"));
+  t.after(() => rmSync(data_dir, { recursive: true, force: true }));
+  const now = "2026-12-01T00:00:00Z";
+  const scope = "ws:papers";
+  const ctx: RequestContext = {
+    request_id: "test", session_id: "test", message: "preview", received_at: now,
+    viewer: { role: "owner", user_id: "owner", visible_scopes: [scope] }, location: { kind: "local" },
+  };
+  const files: FileRecord[] = Array.from({ length: 221 }, (_, i) => ({
+    file_id: "f" + i, doc_id: "d" + i, workspace_id: i < 220 ? "ws_a" : "ws_b",
+    rel_path: i < 220 ? "paper/" + i + ".md" : "notes/last.md",
+    mime: "text/markdown", size_bytes: 120, content_hash: "hash" + i, processing_depth: "deep-index",
+    visibility: scope, index_state: i < 210 ? "indexed" : "pending",
+    source_updated_at: now, indexed_at: null, error_message: null,
+  }));
+  const roots = ["ws_a", "ws_b"].map(id => ({
+    workspace_id: id, path: "C:/private/" + id, name: id, allow_owner_write: false, added_at: now,
+  }));
+  const partition = {
+    id: "pt_papers", name: "Papers", scope, group_id: null, roots, created_at: now, updated_at: now,
+  };
+  const ipc = createMockSavaletdClient({ files, evidences: [], changes: [] });
+  const compiler = createCorpusProfileService({ ipc, data_dir });
+  const current = await compiler.getOrCompile(ctx, partition.id, scope);
+  assert.equal(current?.state, "fresh");
+  const llm = new MockLlmGateway({ handler: () => { throw new Error("no model during preview"); } });
+  const reader = createCorpusProfileService({ ipc, llm, data_dir });
+  const options = { ipc, profile_corpus: reader, allowed_scopes: [scope], max_docs_per_partition: 10 };
+  const compile = () => compileContextPack({ ...options, partitions: [partition] });
+  const pack = await compile();
+  const digest = pack.files.find(f => f.rel_path.startsWith("digests/"))!.content;
+  assert.match(digest, /编目文件 221 个，已索引 210/);
+  assert.match(digest, /目录 paper/);
+  assert.match(digest, /文件示例（10 \/ 221）/);
+  assert.match(pack.combined_markdown, /摘要：共 221 个文件/);
+  assert.match(pack.combined_markdown, /ws_b\/notes\/last.md/);
+  assert.doesNotMatch(pack.combined_markdown, /C:\/private/);
+  assert.equal((await compileContextPack(options)).stats.partitions_count, 2);
+
+  files[175]!.content_hash = "changed";
+  assert.doesNotMatch((await compile()).combined_markdown, /摘要：共 221/);
+  await compiler.getOrCompile(ctx, "ws_a", scope);
+  const one = await compileContextPack({ ...options, partitions: [{ ...partition, roots: roots.slice(0, 1) }] });
+  assert.match(one.combined_markdown, /摘要：共 220 个文件/);
+  assert.doesNotMatch(one.combined_markdown, /ws_b|last.md/);
+  delete ipc.catalogSummary;
+  const legacy = await compile();
+  assert.doesNotMatch(legacy.combined_markdown, /摘要：共 221/);
+  assert.match(legacy.combined_markdown, /已索引 210/);
+  assert.match(legacy.combined_markdown, /ws_b\/notes\/last.md/);
+  const list = ipc.listCatalog;
+  ipc.listCatalog = async params => {
+    if (params.workspace_id === "ws_a") throw new Error("offline");
+    return list(params);
+  };
+  const partial = await compile();
+  assert.match(partial.combined_markdown, /1 个目录暂时无法读取/);
+  assert.match(partial.combined_markdown, /ws_b\/notes\/last.md/);
+  assert.equal(llm.callCount, 0);
 });
 
 test("validateContextPackTargetDir blocks filesystem roots and home root", () => {

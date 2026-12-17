@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createHttpSavaletdClient, createMockSavaletdClient, IPC_PROTOCOL_VERSION } from "./index.ts";
+import { catalogSnapshot, createHttpSavaletdClient, createMockSavaletdClient, IPC_PROTOCOL_VERSION } from "./index.ts";
 
 test("IPC protocol version is locked to v1", () => {
   assert.equal(IPC_PROTOCOL_VERSION, "v1");
@@ -23,6 +23,24 @@ test("HTTP IPC uses the configured path and leaves Authorization absent by defau
   assert.deepEqual(await client.listDir!({ visible_scopes: ["ws:notes"], workspace_id: "ws_notes" }), {
     workspace_id: "ws_notes", rel_dir: "", entries: [], truncated: false,
   });
+});
+
+test("HTTP summary enforces the requested scope and workspace and drops a broader digest", async () => {
+  const counts = { workspace_id: "ws_notes", visibility: "ws:notes", file_count: 7, indexed_count: 2 };
+  const client = createHttpSavaletdClient("http://127.0.0.1:8788", {
+    fetch_impl: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.method, "catalog.summary");
+      return Response.json({
+        protocol_version: IPC_PROTOCOL_VERSION, request_id: body.request_id, ok: true,
+        result: { workspaces: [counts, { ...counts, visibility: "hidden" }, { ...counts, workspace_id: "other" }],
+          source_snapshot: "sha256:" + "f".repeat(64) },
+      });
+    },
+  });
+  assert.deepEqual(await client.catalogSummary!({
+    visible_scopes: ["ws:notes"], workspace_id: "ws_notes", include_snapshot: true,
+  }), { workspaces: [counts] });
 });
 
 test("mock client filters catalog and search by visible_scopes", async () => {
@@ -68,6 +86,11 @@ test("mock client filters catalog and search by visible_scopes", async () => {
   });
   assert.equal(guestCatalog.total, 1);
   assert.equal(guestCatalog.files[0]?.doc_id, "d_pub");
+  const summary = await client.catalogSummary!({ visible_scopes: ["blog-public"], include_snapshot: true });
+  assert.deepEqual(summary, {
+    workspaces: [{ workspace_id: "ws_blog", visibility: "blog-public", file_count: 1, indexed_count: 1 }],
+    source_snapshot: catalogSnapshot(guestCatalog.files),
+  });
 
   const filteredCatalog = await client.listCatalog({
     visible_scopes: ["blog-public"],

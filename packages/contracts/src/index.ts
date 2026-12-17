@@ -1,4 +1,5 @@
 export * from "./types.ts";
+export { catalogSnapshot } from "./catalog-snapshot.ts";
 export {
   applyCachedOutlineSummaries,
   buildDocumentOutline,

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { orderedCatalogSnapshot } from "./catalog-snapshot.ts";
 import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
 import {
   applyCachedOutlineSummaries,
@@ -9,6 +10,7 @@ import {
   type CachedOutlineSummary,
 } from "./outline.ts";
 import type {
+  CatalogCount,
   CatalogListParams,
   CatalogListResult,
   ChangeRecord,
@@ -873,6 +875,32 @@ export function createSqliteReadonlySavaletdClient(
       return daemonRequired("workspace.scan");
     },
 
+    async catalogSummary(params) {
+      const scopes = normalizeScopes(params.visible_scopes);
+      if (!scopes.length) return { workspaces: [] };
+      return withDb(db => {
+        if (!tableExists(db, "files")) return { workspaces: [] };
+        const values = [...scopes];
+        let where = `visibility IN (${placeholders(scopes.length)}) AND index_state != 'deleted'`;
+        if (params.workspace_id !== undefined) {
+          where += " AND workspace_id = ?";
+          values.push(params.workspace_id);
+        }
+        db.exec("BEGIN");
+        try {
+          const workspaces = db.prepare(`SELECT workspace_id, visibility, COUNT(*) AS file_count,
+            SUM(index_state = 'indexed') AS indexed_count FROM files WHERE ${where}
+            GROUP BY workspace_id, visibility`).all(...values) as unknown as CatalogCount[];
+          if (!params.include_snapshot) return { workspaces };
+          const rows = db.prepare(`SELECT doc_id, content_hash FROM files WHERE ${where} ORDER BY doc_id`)
+            .iterate(...values) as unknown as Iterable<{ doc_id: string; content_hash: string }>;
+          return { workspaces, source_snapshot: orderedCatalogSnapshot(rows) };
+        } finally {
+          db.exec("ROLLBACK");
+        }
+      });
+    },
+
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {
       const scopes = normalizeScopes(params.visible_scopes);
       if (scopes.length === 0) return { files: [], total: 0 };
@@ -1540,6 +1568,13 @@ export function createResilientSavaletdClient(
         () => sqliteClient.health(),
       );
     },
+
+    ...(httpClient.catalogSummary ? {
+      catalogSummary: (params) => readWithFallback(
+        () => httpClient.catalogSummary!(params),
+        () => sqliteClient.catalogSummary!(params),
+      ),
+    } : {}),
 
     listCatalog(params) {
       return readWithFallback(

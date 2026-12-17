@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { catalogSnapshot } from "@savalet/contracts";
 import type {
+  CatalogSummary,
   ChangeRecord,
   CorpusProfile,
   CorpusTheme,
@@ -24,6 +26,9 @@ import type {
 export const DEFAULT_CORPUS_PROFILE_DATA_DIR = join(".savalet", "data", "profile-corpus");
 
 const CACHE_SCHEMA_VERSION = "savalet.corpus_profile_cache.v1";
+const CATALOG_PAGE_SIZE = 500;
+const CATALOG_SAMPLE_PAGES = 10;
+const MAX_CATALOG_SAMPLE = CATALOG_PAGE_SIZE * CATALOG_SAMPLE_PAGES;
 const MAX_SAMPLE_DOCS = 12;
 const MAX_SAMPLE_LINES = 200;
 const MAX_FILE_LIST_FOR_PROMPT = 60;
@@ -119,24 +124,26 @@ function activeFilesFor(
 
 /** 按稳定顺序把可见文件的内容哈希串成快照指纹。 */
 export function computeCorpusSnapshot(files: readonly FileRecord[]): string {
-  const hashes = files
-    .map((file) => `${file.doc_id}:${file.content_hash}`)
-    .sort((a, b) => a.localeCompare(b))
-    .join("\n");
-  return `sha256:${sha256(hashes)}`;
+  return catalogSnapshot(files);
 }
 
 function isCorpusProfile(value: unknown): value is CorpusProfile {
   if (!isRecord(value)) return false;
+  const strings = (items: unknown) => Array.isArray(items) && items.every((s) => typeof s === "string");
   return (
     typeof value.scope === "string" &&
+    value.visibility === value.scope &&
     typeof value.workspace_id === "string" &&
     typeof value.profile_version === "string" &&
     typeof value.source_snapshot === "string" &&
+    typeof value.generator_model === "string" &&
+    typeof value.generated_at === "string" &&
     typeof value.summary === "string" &&
-    Array.isArray(value.themes) &&
-    Array.isArray(value.style_observations) &&
-    Array.isArray(value.representative_doc_ids)
+    Array.isArray(value.themes) && value.themes.every((t) => isRecord(t) &&
+      typeof t.name === "string" && typeof t.confidence === "number" && strings(t.evidence_doc_ids)) &&
+    Array.isArray(value.style_observations) && value.style_observations.every((o) => isRecord(o) &&
+      typeof o.claim === "string" && strings(o.evidence_doc_ids)) &&
+    strings(value.representative_doc_ids)
   );
 }
 
@@ -172,28 +179,34 @@ async function writeCache(path: string, profile: CorpusProfile): Promise<void> {
   }
 }
 
-async function listAllFiles(
+async function sampleCatalog(
   ipc: SavaletdClient,
-  visibleScopes: readonly string[],
   workspaceId: string,
-  scope?: string,
-): Promise<FileRecord[]> {
-  const pageSize = 200;
+  scope: string,
+  knownTotal?: number,
+) {
+  const pageSize = CATALOG_PAGE_SIZE;
+  const pages = CATALOG_SAMPLE_PAGES;
   const files: FileRecord[] = [];
   const multiRoot = isMultiRootPartitionId(workspaceId);
-  const queryScopes = multiRoot && scope ? [scope] : [...visibleScopes];
-  for (let offset = 0; offset < 5000; offset += pageSize) {
+  let total = knownTotal;
+  for (let i = 0; i < pages; i++) {
+    // Cover both ends of large catalogs while keeping the historical 5,000-row budget.
+    const offset = total !== undefined && total > pages * pageSize
+      ? Math.round(i * (total - pageSize) / (pages - 1)) : i * pageSize;
+    if (total !== undefined && offset >= total) break;
     const page = await ipc.listCatalog({
-      visible_scopes: queryScopes,
+      visible_scopes: [scope],
       ...(multiRoot ? {} : { workspace_id: workspaceId }),
       limit: pageSize,
       offset,
     });
-    const pageFiles = Array.isArray(page.files) ? page.files : [];
+    total ??= page.total;
+    const pageFiles = activeFilesFor(page.files, workspaceId, scope, [scope]);
     files.push(...pageFiles);
     if (pageFiles.length < pageSize) break;
   }
-  return files;
+  return { files, total: total ?? files.length };
 }
 
 function isSecondaryMetaFile(relPath: string): boolean {
@@ -236,6 +249,8 @@ async function sampleEvidence(
       if (
         evidence &&
         typeof evidence.evidence_id === "string" &&
+        evidence.doc_id === file.doc_id &&
+        (!evidence.locator?.workspace_id || evidence.locator.workspace_id === file.workspace_id) &&
         evidence.source_type !== "web" &&
         visibleScopes.includes(evidence.visibility)
       ) {
@@ -259,6 +274,7 @@ function deterministicProfile(
   scope: string,
   snapshot: string,
   files: readonly FileRecord[],
+  total: number,
 ): CorpusProfile {
   const groups = new Map<string, string[]>();
   for (const file of files) {
@@ -279,7 +295,7 @@ function deterministicProfile(
   const summary =
     files.length === 0
       ? `工作区 ${workspaceId} 在作用域 ${scope} 下暂无可用文件。`
-      : `工作区 ${workspaceId} 在作用域 ${scope} 下共有 ${files.length} 个文件，主要由 ${mimeTypes.join("、") || "未知类型"} 组成。`;
+      : `共 ${total} 个文件。${total > files.length ? `抽样 ${files.length} 个文件，` : ""}主要类型为 ${mimeTypes.join("、") || "未知类型"}。`;
   return {
     scope,
     workspace_id: workspaceId,
@@ -510,10 +526,11 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
   const dataDir = deps.data_dir ?? DEFAULT_CORPUS_PROFILE_DATA_DIR;
   const memory = new Map<string, CorpusProfile>();
 
-  async function getOrCompile(
+  async function resolveProfile(
     ctx: RequestContext,
     workspaceId: string,
     scope: string,
+    exportRoots?: readonly string[],
   ): Promise<CorpusProfile | null> {
     if (!ctx || typeof ctx !== "object" || !ctx.viewer) return null;
     if (typeof workspaceId !== "string" || workspaceId.length === 0) return null;
@@ -529,55 +546,59 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
     if (!visibleScopes.includes(scope)) return null;
 
     const key = `${workspaceId}\u0000${scope}`;
-    const cachedInMemory = memory.get(key) ?? null;
+    const readOnly = exportRoots !== undefined;
+    const multiRoot = isMultiRootPartitionId(workspaceId);
+    if (exportRoots && (!exportRoots.length || (!multiRoot && !exportRoots.includes(workspaceId)))) return null;
+    const cached = memory.get(key) ?? await readCache(cachePath(dataDir, workspaceId, scope));
+    // 导出和预览只允许消费当前的已编译版本，不能触发重新生成。
+    const usable = cached?.state === "fresh" && cached.workspace_id === workspaceId &&
+      cached.scope === scope && cached.visibility === scope &&
+      (readOnly || !deps.llm || !cached.generator_model.startsWith("deterministic"));
+    if (readOnly && !usable) return null;
 
-    let files: FileRecord[];
-    try {
-      files = activeFilesFor(
-        await listAllFiles(deps.ipc, visibleScopes, workspaceId, scope),
-        workspaceId,
-        scope,
-        visibleScopes,
-      );
-    } catch {
-      return cachedInMemory;
-    }
-
-    const snapshot = computeCorpusSnapshot(files);
-    const cacheStillUsable = (candidate: CorpusProfile | null): candidate is CorpusProfile => {
-      if (!candidate) return false;
-      return (
-        candidate.source_snapshot === snapshot &&
-        candidate.state === "fresh" &&
-        // 之前没有模型时生成的确定性画像，在配置模型后应允许升级重编译。
-        !(deps.llm && candidate.generator_model.startsWith("deterministic"))
-      );
+    const query = {
+      visible_scopes: [scope],
+      ...(multiRoot ? {} : { workspace_id: workspaceId }),
+      include_snapshot: true,
     };
-
-    if (cacheStillUsable(cachedInMemory)) {
-      return cachedInMemory;
-    }
-
-    let cachedOnDisk: CorpusProfile | null = null;
+    let summary: CatalogSummary | undefined;
     try {
-      cachedOnDisk = await readCache(cachePath(dataDir, workspaceId, scope));
+      summary = await deps.ipc.catalogSummary?.(query);
     } catch {
-      cachedOnDisk = null;
+      // 老版本服务仍可用完整的小目录清单生成画像，导出时跳过无法校验的缓存。
     }
-    if (
-      cacheStillUsable(cachedOnDisk) &&
-      cachedOnDisk.workspace_id === workspaceId &&
-      cachedOnDisk.scope === scope
-    ) {
-      memory.set(key, cachedOnDisk);
-      return cachedOnDisk;
+    if (summary?.workspaces.some((row) => row.visibility !== scope ||
+      (!multiRoot && row.workspace_id !== workspaceId) ||
+      (exportRoots && !exportRoots.includes(row.workspace_id)))) return null;
+    const current = summary?.source_snapshot;
+    if (usable && cached.source_snapshot === current) {
+      memory.set(key, cached);
+      return cached;
     }
+    if (readOnly) return null;
 
-    const base = deterministicProfile(workspaceId, scope, snapshot, files);
+    const knownTotal = summary?.workspaces.reduce((sum, row) => sum + row.file_count, 0);
+    let sample: Awaited<ReturnType<typeof sampleCatalog>>;
+    try {
+      sample = await sampleCatalog(deps.ipc, workspaceId, scope, knownTotal);
+    } catch {
+      return null;
+    }
+    const { files, total } = sample;
+    const sampled = files.length < total;
+    const snapshot = sampled && current ? current : computeCorpusSnapshot(files);
+    if (usable && cached.source_snapshot === snapshot) {
+      memory.set(key, cached);
+      return cached;
+    }
+    const base = deterministicProfile(workspaceId, scope, snapshot, files, total);
+    if ((sampled && !current) || (current && snapshot !== current) || files.length !== Math.min(total, MAX_CATALOG_SAMPLE)) {
+      return { ...base, state: "stale" };
+    }
     let profile = base;
     if (deps.llm && files.length > 0) {
       const samples = representativeFiles(files);
-      const evidences = await sampleEvidence(deps.ipc, visibleScopes, samples);
+      const evidences = await sampleEvidence(deps.ipc, [scope], samples);
       if (evidences.length > 0) {
         try {
           profile = await compileWithModel(deps.llm, base, files, evidences);
@@ -588,6 +609,11 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
       }
     }
 
+    // A scan or edit may have finished while the model was running or pages were loading.
+    if (profile.state === "fresh" && current && (sampled || profile !== base)) {
+      const latest = await deps.ipc.catalogSummary?.(query).catch(() => undefined);
+      if (latest?.source_snapshot !== current) return { ...profile, state: "stale" };
+    }
     if (profile.state === "fresh") {
       memory.set(key, profile);
       try {
@@ -710,7 +736,12 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
     return issues;
   }
 
-  return { getOrCompile, renderLibraryMarkdown, lint };
+  return {
+    getOrCompile: (ctx, id, scope) => resolveProfile(ctx, id, scope),
+    readCurrent: (ctx, id, scope, roots) => resolveProfile(ctx, id, scope, roots ?? []),
+    renderLibraryMarkdown,
+    lint,
+  };
 }
 
 export function createCorpusProfileService(
