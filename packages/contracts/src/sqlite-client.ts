@@ -565,33 +565,51 @@ function loadAdjacentContext(
   radius: number,
 ): Map<number, AdjacentContext> {
   const out = new Map<number, AdjacentContext>();
-  if (radius <= 0 || anchors.length === 0) return out;
-  const fileIds = [...new Set(anchors.map((a) => a.file_id))];
-  if (fileIds.length === 0) return out;
+  if (anchors.length === 0 || radius <= 0) return out;
 
-  const rows = db
-    .prepare(
-      `SELECT id, file_id, start_line, end_line, text
-       FROM chunks
-       WHERE file_id IN (${placeholders(fileIds.length)})
-       ORDER BY file_id ASC, chunk_index ASC, id ASC`,
-    )
-    .all(...fileIds) as Array<Record<string, unknown>>;
+  // 与 Rust 的 load_adjacent_context 保持一致。按复合索引从命中块两端
+  // 各读至多 radius 块，兼容旧库中有重复或缺号的 chunk_index。
+  const requested = anchors.map(() => "(?, ?, ?, ?, ?)").join(",");
+  const values = anchors.flatMap(a => [a.chunk_id, a.file_id, a.content_hash, a.workspace_id, a.visibility]);
+  const rows = db.prepare(
+    `WITH requested(chunk_id, file_id, content_hash, workspace_id, visibility) AS (VALUES ${requested}),
+     anchors AS (
+       SELECT c.id, c.file_id, c.chunk_index, c.content_hash, c.workspace_id
+       FROM requested r JOIN chunks c ON c.id = r.chunk_id JOIN files f ON f.file_id = c.file_id
+       WHERE c.file_id = r.file_id AND c.content_hash = r.content_hash AND c.workspace_id = r.workspace_id
+         AND f.workspace_id = r.workspace_id AND f.content_hash = r.content_hash
+         AND f.visibility = r.visibility AND f.index_state = 'indexed'
+     )
+     SELECT a.id AS anchor_id, n.id, n.start_line, n.text
+     FROM anchors a CROSS JOIN chunks n
+     WHERE n.id IN (
+       SELECT id FROM (
+         SELECT id FROM chunks WHERE file_id = a.file_id AND (chunk_index, id) < (a.chunk_index, a.id)
+         ORDER BY chunk_index DESC, id DESC LIMIT ?
+       )
+       UNION ALL SELECT a.id
+       UNION ALL SELECT id FROM (
+         SELECT id FROM chunks WHERE file_id = a.file_id AND (chunk_index, id) > (a.chunk_index, a.id)
+         ORDER BY chunk_index, id LIMIT ?
+       )
+     ) AND n.content_hash = a.content_hash AND n.workspace_id = a.workspace_id
+     ORDER BY a.id, n.chunk_index, n.id`,
+  ).all(...values, radius, radius) as Array<Record<string, unknown>>;
 
-  const byFile = new Map<string, Array<{ chunk_id: number; start_line: number; text: string }>>();
+  const neighbors = new Map<number, Array<{ chunk_id: number; start_line: number; text: string }>>();
   for (const row of rows) {
-    const fileId = String(row.file_id ?? "");
-    const list = byFile.get(fileId) ?? [];
+    const anchorId = Number(row.anchor_id);
+    const list = neighbors.get(anchorId) ?? [];
     list.push({
-      chunk_id: Number(row.id ?? 0),
+      chunk_id: Number(row.id),
       start_line: Math.max(1, Number(row.start_line ?? 1)),
       text: String(row.text ?? ""),
     });
-    byFile.set(fileId, list);
+    neighbors.set(anchorId, list);
   }
 
   for (const anchor of anchors) {
-    const list = byFile.get(anchor.file_id);
+    const list = neighbors.get(anchor.chunk_id);
     if (!list) continue;
     const pos = list.findIndex((c) => c.chunk_id === anchor.chunk_id);
     if (pos < 0) continue;
@@ -626,16 +644,25 @@ function loadAdjacentContext(
     }
     const after = trimAfterLines(afterLines, anchor.end_line, MAX_SIDE_CHARS);
 
-    if (before.text !== undefined || after.text !== undefined) {
-      out.set(anchor.chunk_id, {
-        ...(before.text !== undefined ? { before: before.text } : {}),
-        ...(after.text !== undefined ? { after: after.text } : {}),
-        start_line: before.startLine,
-        end_line: after.endLine,
-      });
-    }
+    out.set(anchor.chunk_id, {
+      ...(before.text !== undefined ? { before: before.text } : {}),
+      ...(after.text !== undefined ? { after: after.text } : {}),
+      start_line: before.startLine,
+      end_line: after.endLine,
+    });
   }
   return out;
+}
+
+function samePassage(a: ChunkRow, ctx: AdjacentContext, b: ChunkRow, other: AdjacentContext): boolean {
+  if (a.file_id !== b.file_id || a.content_hash !== b.content_hash || (!ctx.before && !ctx.after) ||
+      ctx.start_line !== other.start_line || ctx.end_line !== other.end_line) return false;
+  const lines = (chunk: ChunkRow, window: AdjacentContext) =>
+    [window.before, chunk.text, window.after]
+      .filter((part): part is string => part !== undefined)
+      .map(part => part.replaceAll("\r\n", "\n").replace(/\n$/, ""))
+      .join("\n");
+  return lines(a, ctx) === lines(b, other);
 }
 
 function asFileRecord(row: Record<string, unknown>): FileRecord {
@@ -1166,33 +1193,36 @@ export function createSqliteReadonlySavaletdClient(
             ? Math.floor(params.max_chunks_per_doc)
             : 0;
         const selected: typeof ranked = [];
-        if (perDocCap > 0) {
-          const counts = new Map<string, number>();
-          for (const item of ranked) {
-            const docId = item.entry.chunk.doc_id;
-            const prev = counts.get(docId) ?? 0;
-            if (prev >= perDocCap) continue;
-            counts.set(docId, prev + 1);
+        const radius = typeof params.adjacent_chunks === "number" && params.adjacent_chunks > 0
+          ? Math.min(3, Math.floor(params.adjacent_chunks))
+          : 0;
+        const counts = new Map<string, number>();
+        const adjacentMap = new Map<number, AdjacentContext>();
+        let cursor = 0;
+        while (cursor < ranked.length && selected.length < topK) {
+          const batch: typeof ranked = [];
+          while (cursor < ranked.length && batch.length < topK) {
+            const item = ranked[cursor++]!;
+            if (!perDocCap || (counts.get(item.entry.chunk.doc_id) ?? 0) < perDocCap) batch.push(item);
+          }
+          if (radius) {
+            const contexts = loadAdjacentContext(db, batch.map(item => item.entry.chunk), radius);
+            for (const [id, ctx] of contexts) adjacentMap.set(id, ctx);
+          }
+          for (const item of batch) {
+            const chunk = item.entry.chunk;
+            const count = counts.get(chunk.doc_id) ?? 0;
+            if (perDocCap && count >= perDocCap) continue;
+            if (radius) {
+              const ctx = adjacentMap.get(chunk.chunk_id);
+              if (!ctx || selected.some(({ entry: { chunk: other } }) =>
+                samePassage(chunk, ctx, other, adjacentMap.get(other.chunk_id)!))) continue;
+            }
+            if (perDocCap) counts.set(chunk.doc_id, count + 1);
             selected.push(item);
             if (selected.length >= topK) break;
           }
-        } else {
-          selected.push(...ranked.slice(0, topK));
         }
-
-        const radius =
-          typeof params.adjacent_chunks === "number" && params.adjacent_chunks > 0
-            ? Math.min(3, Math.floor(params.adjacent_chunks))
-            : 0;
-        const adjacentMap =
-          radius > 0
-            ? loadAdjacentContext(
-                db,
-                selected.map((s) => s.entry.chunk),
-                radius,
-              )
-            : new Map<number, AdjacentContext>();
-
         const hits: Evidence[] = selected.map(({ entry, score, quality_weight }) => {
           const chunk = entry.chunk;
           const adj = adjacentMap.get(chunk.chunk_id);
@@ -1215,7 +1245,7 @@ export function createSqliteReadonlySavaletdClient(
             ...(chunk.heading.trim().length > 0 ? { heading: chunk.heading } : {}),
             ...(adj?.before ? { context_before: adj.before } : {}),
             ...(adj?.after ? { context_after: adj.after } : {}),
-            ...(adj ? { context_start_line: adj.start_line, context_end_line: adj.end_line } : {}),
+            ...(adj?.before || adj?.after ? { context_start_line: adj.start_line, context_end_line: adj.end_line } : {}),
             ...(params.include_diagnostics
               ? {
                   score_breakdown: {

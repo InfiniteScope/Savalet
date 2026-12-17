@@ -388,6 +388,48 @@ test("createSqliteReadonlySavaletdClient enforces visible_scopes and supports CJ
   }
 });
 
+test("adjacent SQLite reads use sequence order, refill duplicate windows and recheck versions", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-adjacent-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = createFixtureDb(dir);
+  const client = createSqliteReadonlySavaletdClient({ sqlite_path: path });
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("CREATE INDEX idx_chunks_file_seq ON chunks(file_id, chunk_index, id)");
+    // 让第三条文档作为较低排名的候选，补足两个重复的 Tarjan 片段。
+    db.prepare("UPDATE chunk_fts SET text = ? WHERE rowid = 3").run("Tarjan " + "appendix ".repeat(60));
+    const lookup = (radius: number, max = 0) => client.searchIndex({
+      visible_scopes: ["blog-public", "ws:notes"],
+      query: "Tarjan", top_k: 2, mode: "lexical", adjacent_chunks: radius, max_chunks_per_doc: max,
+    });
+    const plain = await lookup(0);
+    assert.deepEqual(plain.hits.map(h => h.doc_id), ["doc_tarjan", "doc_tarjan"]);
+    for (const position of [0, 17]) {
+      db.prepare("UPDATE chunks SET chunk_index = ? WHERE id = 2").run(position);
+      const result = await lookup(1);
+      assert.deepEqual(result.hits.map(h => h.doc_id), ["doc_tarjan", "doc_secret"]);
+      assert.equal(result.hits[0]?.evidence_id, plain.hits[0]?.evidence_id);
+      assert.equal(result.hits[0]?.context_start_line, 1);
+      assert.equal(result.hits[0]?.context_end_line, 5);
+      assert.equal(result.hits[1]?.context_start_line, undefined);
+    }
+
+    db.exec(`INSERT INTO chunks
+        (file_id, doc_id, workspace_id, rel_path, start_line, end_line, title, text, content_hash, heading, chunk_index)
+      SELECT file_id, doc_id, workspace_id, rel_path, 6, 6, title, 'new context', content_hash, heading, 28
+      FROM chunks WHERE id = 2`);
+    const partial = await lookup(1);
+    assert.deepEqual(partial.hits.map(h => h.doc_id), ["doc_tarjan", "doc_tarjan"]);
+    assert.ok(partial.hits.some(h => h.context_after?.includes("new context")));
+    assert.deepEqual((await lookup(1, 1)).hits.map(h => h.doc_id), ["doc_tarjan", "doc_secret"]);
+
+    db.exec("UPDATE files SET content_hash = 'changed' WHERE file_id = 'f_pub'");
+    assert.deepEqual((await lookup(1)).hits.map(h => h.doc_id), ["doc_secret"]);
+  } finally {
+    db.close();
+  }
+});
+
 test("createSqliteReadonlySavaletdClient performs vector RRF when embedding endpoint responds and degrades smoothly offline", async () => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-vec-"));
   try {

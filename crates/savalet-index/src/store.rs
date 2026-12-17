@@ -948,36 +948,60 @@ impl SqliteIndex {
                 .then_with(|| a.0.chunk.chunk_id.cmp(&b.0.chunk.chunk_id))
         });
 
-        // 单文档最大命中块数限制（0 = 不限），防止单篇长文档霸占全部 Top-K 席位。
+        // 先保留排名靠前的命中。扩展后完全相同的窗口不重复占名额，
+        // 继续从本次召回的候选里递补，绝不因同文档或部分重叠丢掉其他段落。
+        let radius = options.adjacent_chunks.min(3);
         let per_doc_cap = options.max_chunks_per_doc as usize;
-        let selected: Vec<(FusedEntry, f32, f32)> = if per_doc_cap > 0 {
-            let mut per_doc: HashMap<String, usize> = HashMap::new();
-            let mut kept = Vec::with_capacity(top_k as usize);
-            for item in results {
-                let count = per_doc.entry(item.0.chunk.doc_id.clone()).or_insert(0);
-                if *count >= per_doc_cap {
-                    continue;
+        let limit = top_k as usize;
+        let mut per_doc: HashMap<String, usize> = HashMap::new();
+        let mut selected: Vec<(FusedEntry, f32, f32)> = Vec::with_capacity(limit);
+        let mut adjacent_map = HashMap::new();
+        let mut candidates = results.into_iter();
+        while selected.len() < limit {
+            let batch: Vec<_> = candidates
+                .by_ref()
+                .filter(|(e, _, _)| {
+                    per_doc_cap == 0
+                        || per_doc.get(&e.chunk.doc_id).copied().unwrap_or(0) < per_doc_cap
+                })
+                .take(limit)
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            if radius > 0 {
+                let anchors: Vec<_> = batch.iter().map(|(e, _, _)| &e.chunk).collect();
+                adjacent_map.extend(self.load_adjacent_context(&anchors, radius)?);
+            }
+            for item in batch {
+                let chunk = &item.0.chunk;
+                if radius > 0 {
+                    // 再读取期间文档版本或可见性发生变化，跳过失效的命中。
+                    let Some(adj) = adjacent_map.get(&chunk.chunk_id) else {
+                        continue;
+                    };
+                    if selected.iter().any(|(prior, _, _)| {
+                        let other = &prior.chunk;
+                        chunk.file_id == other.file_id
+                            && chunk.content_hash == other.content_hash
+                            && adj.same_passage(chunk, &adjacent_map[&other.chunk_id], other)
+                    }) {
+                        continue;
+                    }
                 }
-                *count += 1;
-                kept.push(item);
-                if kept.len() >= top_k as usize {
+                if per_doc_cap > 0 {
+                    let count = per_doc.entry(chunk.doc_id.clone()).or_insert(0);
+                    if *count >= per_doc_cap {
+                        continue;
+                    }
+                    *count += 1;
+                }
+                selected.push(item);
+                if selected.len() >= limit {
                     break;
                 }
             }
-            kept
-        } else {
-            results.truncate(top_k as usize);
-            results
-        };
-
-        let radius = options.adjacent_chunks.min(3);
-        let adjacent_map = if radius > 0 && !selected.is_empty() {
-            let anchor_refs: Vec<&ChunkRow> = selected.iter().map(|(e, _, _)| &e.chunk).collect();
-            self.load_adjacent_context(&anchor_refs, radius)?
-        } else {
-            HashMap::new()
-        };
-
+        }
         Ok(selected
             .into_iter()
             .map(|(entry, score, quality_weight)| {
@@ -988,7 +1012,9 @@ impl SqliteIndex {
                 } else {
                     Some(chunk.heading)
                 };
-                let adj = adjacent_map.get(&chunk.chunk_id);
+                let adj = adjacent_map
+                    .get(&chunk.chunk_id)
+                    .filter(|ctx| ctx.has_neighbors());
                 let score_breakdown = if options.include_diagnostics {
                     Some(ScoreBreakdown {
                         fused_score: score,
@@ -1036,21 +1062,48 @@ impl SqliteIndex {
         anchors: &[&ChunkRow],
         radius: u8,
     ) -> Result<HashMap<i64, AdjacentContext>, IndexError> {
-        let mut file_ids: Vec<String> = anchors.iter().map(|c| c.file_id.clone()).collect();
-        file_ids.sort();
-        file_ids.dedup();
-        if file_ids.is_empty() {
+        if anchors.is_empty() || radius == 0 {
             return Ok(HashMap::new());
         }
 
+        // (file_id, chunk_index, id) 索引允许跳过长文的其余正文。
+        // 旧库可能有重复或不连续的 chunk_index，用 id 决定同序号的顺序。
+        let requested = vec!["(?, ?, ?, ?, ?)"; anchors.len()].join(",");
         let sql = format!(
-            "SELECT id, file_id, start_line, end_line, text
-             FROM chunks
-             WHERE file_id IN ({})
-             ORDER BY file_id ASC, chunk_index ASC, id ASC",
-            placeholders(file_ids.len())
+            "WITH requested(chunk_id, file_id, content_hash, workspace_id, visibility) AS (VALUES {requested}),
+             anchors AS (
+               SELECT c.id, c.file_id, c.chunk_index, c.content_hash, c.workspace_id
+               FROM requested r JOIN chunks c ON c.id = r.chunk_id JOIN files f ON f.file_id = c.file_id
+               WHERE c.file_id = r.file_id AND c.content_hash = r.content_hash AND c.workspace_id = r.workspace_id
+                 AND f.workspace_id = r.workspace_id AND f.content_hash = r.content_hash
+                 AND f.visibility = r.visibility AND f.index_state = 'indexed'
+             )
+             SELECT a.id, n.id, n.start_line, n.text
+             FROM anchors a CROSS JOIN chunks n
+             WHERE n.id IN (
+               SELECT id FROM (
+                 SELECT id FROM chunks WHERE file_id = a.file_id AND (chunk_index, id) < (a.chunk_index, a.id)
+                 ORDER BY chunk_index DESC, id DESC LIMIT ?
+               )
+               UNION ALL SELECT a.id
+               UNION ALL SELECT id FROM (
+                 SELECT id FROM chunks WHERE file_id = a.file_id AND (chunk_index, id) > (a.chunk_index, a.id)
+                 ORDER BY chunk_index, id LIMIT ?
+               )
+             ) AND n.content_hash = a.content_hash AND n.workspace_id = a.workspace_id
+             ORDER BY a.id, n.chunk_index, n.id"
         );
-        let values: Vec<Value> = file_ids.into_iter().map(Value::Text).collect();
+        let mut values = Vec::with_capacity(anchors.len() * 5 + 2);
+        for anchor in anchors {
+            values.extend([
+                Value::Integer(anchor.chunk_id),
+                Value::Text(anchor.file_id.clone()),
+                Value::Text(anchor.content_hash.clone()),
+                Value::Text(anchor.workspace_id.clone()),
+                Value::Text(anchor.visibility.clone()),
+            ]);
+        }
+        values.extend([Value::Integer(radius.into()), Value::Integer(radius.into())]);
         let conn = self.catalog.read_conn()?;
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values.iter()))?;
@@ -1061,22 +1114,23 @@ impl SqliteIndex {
             text: String,
         }
 
-        let mut by_file: HashMap<String, Vec<NeighborChunk>> = HashMap::new();
+        let mut neighbors: HashMap<i64, Vec<NeighborChunk>> = HashMap::new();
         while let Some(row) = rows.next()? {
-            let file_id: String = row.get(1)?;
-            by_file.entry(file_id).or_default().push(NeighborChunk {
-                chunk_id: row.get(0)?,
-                start_line: row.get::<_, i64>(2)?.max(1) as u32,
-                text: row.get(4)?,
-            });
+            neighbors
+                .entry(row.get(0)?)
+                .or_default()
+                .push(NeighborChunk {
+                    chunk_id: row.get(1)?,
+                    start_line: row.get::<_, i64>(2)?.max(1) as u32,
+                    text: row.get(3)?,
+                });
         }
-
         const MAX_SIDE_CHARS: usize = 2400;
         let radius = radius as usize;
         let mut out = HashMap::with_capacity(anchors.len());
 
         for anchor in anchors {
-            let Some(list) = by_file.get(&anchor.file_id) else {
+            let Some(list) = neighbors.get(&anchor.chunk_id) else {
                 continue;
             };
             let Some(pos) = list.iter().position(|c| c.chunk_id == anchor.chunk_id) else {
@@ -1116,17 +1170,15 @@ impl SqliteIndex {
             let (after_text, ctx_end_line) =
                 trim_after_lines(&after_lines, anchor.end_line, MAX_SIDE_CHARS);
 
-            if before_text.is_some() || after_text.is_some() {
-                out.insert(
-                    anchor.chunk_id,
-                    AdjacentContext {
-                        before: before_text,
-                        after: after_text,
-                        start_line: ctx_start_line,
-                        end_line: ctx_end_line,
-                    },
-                );
-            }
+            out.insert(
+                anchor.chunk_id,
+                AdjacentContext {
+                    before: before_text,
+                    after: after_text,
+                    start_line: ctx_start_line,
+                    end_line: ctx_end_line,
+                },
+            );
         }
 
         Ok(out)
@@ -1138,6 +1190,28 @@ struct AdjacentContext {
     after: Option<String>,
     start_line: u32,
     end_line: u32,
+}
+
+impl AdjacentContext {
+    fn has_neighbors(&self) -> bool {
+        self.before.is_some() || self.after.is_some()
+    }
+
+    fn lines<'a>(&'a self, chunk: &'a ChunkRow) -> impl Iterator<Item = &'a str> {
+        self.before
+            .as_deref()
+            .into_iter()
+            .chain(std::iter::once(chunk.text.as_str()))
+            .chain(self.after.as_deref())
+            .flat_map(str::lines)
+    }
+
+    fn same_passage(&self, chunk: &ChunkRow, other: &Self, prior: &ChunkRow) -> bool {
+        self.has_neighbors()
+            && self.start_line == other.start_line
+            && self.end_line == other.end_line
+            && self.lines(chunk).eq(other.lines(prior))
+    }
 }
 
 fn trim_before_lines(
@@ -2364,6 +2438,104 @@ mod tests {
         assert!(ooc_hits.is_empty(), "expected 0 out-of-corpus hits, got: {ooc_hits:?}");
     }
 
+    #[test]
+    fn adjacent_windows_only_collapse_equal_passages_and_refill_from_the_same_candidates() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let root = &fixture.public_ws.root_path;
+        // 标题和长段各自命中，同一篇文档扩展后应只占一个位置。
+        write(
+            &root.join("first.md"),
+            &format!("# orbit\n\norbit {}", "context ".repeat(170)),
+        );
+        write(&root.join("second.md"), "orbit backup");
+        scan_and_index(&fixture.catalog, &fixture.index, &fixture.public_ws);
+        let mut chunks = fixture
+            .index
+            .search_lexical(&["blog-public".to_string()], None, "orbit", 10)
+            .unwrap();
+        chunks.sort_by_key(|chunk| (chunk.rel_path.clone(), chunk.start_line));
+        assert_eq!(chunks.len(), 3);
+        let first = chunks[0].clone();
+        let second = chunks[1].clone();
+        assert_eq!(first.doc_id, second.doc_id);
+        assert_ne!(first.doc_id, chunks[2].doc_id);
+
+        // 迁移前的旧库可能整篇都为 0，仍须按 id 找对相邻块。
+        let set_position = |position: i64| {
+            fixture
+                .catalog
+                .conn()
+                .unwrap()
+                .execute(
+                    "UPDATE chunks SET chunk_index = ? WHERE id = ?",
+                    params![position, second.chunk_id],
+                )
+                .unwrap();
+        };
+        let search = |radius| {
+            fixture
+                .index
+                .fuse(
+                    "orbit",
+                    chunks.clone(),
+                    Vec::new(),
+                    2,
+                    &SearchOptions {
+                        adjacent_chunks: radius,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let plain = search(0);
+        assert_eq!(plain[0].doc_id, plain[1].doc_id);
+        for position in [0, 17] {
+            set_position(position);
+            let expanded = search(1);
+            assert_eq!(expanded.len(), 2);
+            assert_eq!(expanded[0].evidence_id, plain[0].evidence_id);
+            assert_eq!(
+                expanded[0].context_after.as_deref(),
+                Some(second.text.as_str())
+            );
+            assert_eq!(expanded[1].doc_id, chunks[2].doc_id);
+            assert!(expanded[1].context_start_line.is_none());
+        }
+        // 正文和权限均须与第一次命中时一致。
+        let mut changed = first.clone();
+        changed.content_hash = "old-version".to_string();
+        let mut revoked = second.clone();
+        revoked.visibility = "owner-private".to_string();
+        assert!(
+            fixture
+                .index
+                .load_adjacent_context(&[&changed, &revoked], 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 新增第三块后，同一文件的两个命中都有独立上下文，应允许同时返回。
+        fixture
+            .catalog
+            .conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO chunks (file_id, doc_id, workspace_id, rel_path, start_line, end_line,
+                                 title, text, content_hash, heading, chunk_index)
+             SELECT file_id, doc_id, workspace_id, rel_path, 5, 5,
+                    title, 'additional context', content_hash, heading, 21
+             FROM chunks WHERE id = ?",
+                [second.chunk_id],
+            )
+            .unwrap();
+        let partial = search(1);
+        assert_eq!(partial[1].evidence_id, plain[1].evidence_id);
+        assert_eq!(
+            partial[1].context_after.as_deref(),
+            Some("additional context")
+        );
+        assert!(partial[0].context_end_line < partial[1].context_end_line);
+    }
     #[test]
     fn adjacent_chunks_deduplicate_overlap_and_per_doc_cap_works() {
         let temp = TempDir::new("adjacent-rag-options");
