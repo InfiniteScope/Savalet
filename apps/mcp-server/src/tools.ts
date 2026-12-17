@@ -176,7 +176,7 @@ function booleanArg(args: Record<string, unknown>, field: string): boolean {
 export function createMcpServer(options: McpServerOptions, transport: "stdio" | "http" = "stdio"): McpServer {
   if (!options?.ipc) throw new Error("MCP 服务端需要 ipc 客户端");
   const catalog = createToolCatalog(options);
-  return createMcpEndpoint(catalog, createExecutor(options, catalog, transport), transport);
+  return createMcpEndpoint(catalog, createExecutor(options, catalog, transport));
 }
 
 export async function runStdioServer(options: McpServerOptions, io?: McpStdioIo): Promise<void> {

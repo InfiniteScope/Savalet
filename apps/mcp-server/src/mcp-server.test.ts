@@ -950,6 +950,143 @@ async function postJson(url: string, body: unknown, headers: Record<string, stri
   });
 }
 
+function modernHttp(method: string, params: Record<string, unknown> = {}) {
+  const headers: Record<string, string> = {
+    Accept: "application/json, text/event-stream",
+    "MCP-Protocol-Version": modernMeta["io.modelcontextprotocol/protocolVersion"],
+    "Mcp-Method": method,
+    ...(typeof params.name === "string" ? { "Mcp-Name": params.name } : {}),
+  };
+  return { body: { jsonrpc: "2.0", id: 0, method, params: { _meta: modernMeta, ...params } }, headers };
+}
+
+test("modern HTTP discovers and executes without a session, with a fresh permission check on every call", async () => {
+  const profile = makeProfileService({ entries: [{ ...PROFILE_ENTRY, scope: "global" }] });
+  const handler = createMcpHttpHandler({
+    ipc: makeIpc(), allowed_scopes: ["blog-public", "ws:notes"], profile_user: profile.service,
+    authenticate: (req) => req.headers.authorization === "Bearer owner" ? { role: "owner" } : { role: "guest" },
+  });
+  await withHttpServer(handler, async (base) => {
+    const post = async (method: string, owner: boolean, params: Record<string, unknown> = {}, encoded = false) => {
+      const { body, headers } = modernHttp(method, params);
+      if (owner) headers.Authorization = "Bearer owner";
+      if (encoded) headers["Mcp-Name"] = "=?base64?" + Buffer.from(String(params.name)).toString("base64") + "?=";
+      const res = await postJson(base + "/mcp?role=owner", body, { ...headers, Origin: base });
+      assert.equal(res.status, 200);
+      const response = await res.json() as JsonRpcResponse;
+      assert.equal(response.id, 0);
+      const result = response.result as Record<string, any>;
+      assert.equal(result.resultType, "complete");
+      assert.equal(result._meta["io.modelcontextprotocol/serverInfo"].name, "savalet");
+      if (method === "tools/call") {
+        assert.equal(result.ttlMs, undefined);
+        return toolPayload(response);
+      }
+      assert.equal(result.cacheScope, "private");
+      assert.equal(result.ttlMs, 60_000);
+      return result;
+    };
+    assert.deepEqual((await post("server/discover", true)).capabilities, { tools: {} });
+    assert.equal((await post("tools/list", true)).tools.length, 7);
+    const params = { name: "savalet_get_user_profile", arguments: { domain: "global" } };
+    assert.match(JSON.stringify(await post("tools/call", true, params)), /回答先给结论/);
+    assert.equal((await post("tools/list", false)).tools.length, 4);
+    assert.equal((await post("tools/call", false, {
+      ...params, _meta: { ...modernMeta, "io.modelcontextprotocol/clientInfo": { name: "owner", version: "1" } },
+    })).error, "ACTION_FORBIDDEN");
+    assert.equal(profile.exports.length, 1);
+    assert.match(JSON.stringify(await post("tools/call", true, params, true)), /回答先给结论/);
+    assert.equal(profile.exports.length, 2);
+  });
+});
+
+test("modern HTTP rejects malformed headers, origins and mixed batches before any call", async () => {
+  const profile = makeProfileService();
+  const handler = createMcpHttpHandler({
+    ipc: makeIpc(), allowed_scopes: ["blog-public", "ws:notes"], profile_user: profile.service,
+    authenticate: () => ({ role: "owner" }),
+  });
+  await withHttpServer(handler, async (base) => {
+    const url = base + "/mcp";
+    const params = { name: "savalet_get_user_profile", arguments: { domain: "global" } };
+    const { body, headers } = modernHttp("tools/call", params);
+    const reject = async (payload: unknown, requestHeaders: Record<string, string>, code: number, status = 400) => {
+      const res = await postJson(url, payload, requestHeaders);
+      assert.equal(res.status, status);
+      assert.equal((await res.json() as JsonRpcResponse).error?.code, code);
+    };
+    for (const origin of ["null", "https://example.invalid", base.replace("http:", "https:"), base + "/path"]) {
+      assert.equal((await postJson(url, body, { ...headers, Origin: origin })).status, 403);
+    }
+    assert.equal((await postJson(url, body, { ...headers, "Sec-Fetch-Site": "cross-site" })).status, 403);
+    for (const key of ["MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"]) {
+      const missing = { ...headers };
+      delete missing[key];
+      await reject(body, missing, -32020);
+    }
+    await reject(body, { ...headers, "Mcp-Method": "tools/list" }, -32020);
+    await reject(body, { ...headers, "MCP-Protocol-Version": "2025-06-18" }, -32020);
+    await reject(body, { ...headers, "Mcp-Name": "savalet_brief" }, -32020);
+    const encoded = Buffer.from(params.name).toString("base64");
+    await reject(body, { ...headers, "Mcp-Name": "=?base64?" + encoded + "!?=" }, -32020);
+    const invalidMeta = (version: string) => ({ ...body, params: { ...params, _meta: {
+      "io.modelcontextprotocol/protocolVersion": version,
+    } } });
+    await reject(invalidMeta("2026-07-28"), headers, -32602);
+    await reject(invalidMeta("2099-12-01"), { ...headers, "MCP-Protocol-Version": "2099-12-01" }, -32022);
+    await reject({ ...body, params }, headers, -32602);
+    await reject([{ ...body, params }, body], {}, -32600);
+    const unknown = modernHttp("bad/method");
+    await reject(unknown.body, unknown.headers, -32601, 404);
+    assert.equal(profile.exports.length, 0);
+  });
+});
+
+test("modern HTTP disconnect during a document read leaves no annotation behind", { timeout: 7500 }, async () => {
+  const annotations = createAnnotationStore({ db_path: ":memory:" });
+  const ipc = makeIpc();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const handler = createMcpHttpHandler({
+    ipc: { ...ipc, async sliceDocument(input) {
+      entered.resolve();
+      await release.promise;
+      return ipc.sliceDocument(input);
+    } },
+    annotations, allowed_scopes: ["blog-public", "ws:notes"],
+    authenticate: () => ({ role: "owner" }),
+  });
+  await withHttpServer(async (req, res) => {
+    res.once("close", () => closed.resolve());
+    try {
+      return await handler(req, res);
+    } finally {
+      finished.resolve();
+    }
+  }, async (base) => {
+    const { headers, body } = modernHttp("tools/call", {
+      name: MCP_ANNOTATION_TOOL_NAME, arguments: { doc_id: "doc_note", title: "读到这里", body: "这条应取消。" },
+    });
+    const controller = new AbortController();
+    const pending = fetch(base + "/mcp", {
+      method: "POST", body: JSON.stringify(body), signal: controller.signal,
+      headers: { ...headers, "Content-Type": "application/json" },
+    });
+    try {
+      await Promise.race([entered.promise, pending.then(() => assert.fail("document was not read"))]);
+      controller.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+      await closed.promise;
+    } finally {
+      release.resolve();
+    }
+    await finished.promise;
+    assert.deepEqual(annotations.list(), []);
+  });
+});
+
 test("createMcpHttpHandler serves initialize, tools/list and batch JSON-RPC over real HTTP", async () => {
   const handler = createMcpHttpHandler({
     ipc: makeIpc(),
@@ -977,7 +1114,8 @@ test("createMcpHttpHandler serves initialize, tools/list and batch JSON-RPC over
     const discovery = await postJson(`${base}/mcp`, {
       jsonrpc: "2.0", id: "discovery", method: "server/discover", params: { _meta: modernMeta },
     });
-    assert.equal(((await discovery.json()) as JsonRpcResponse).error?.code, -32601);
+    assert.equal(discovery.status, 400);
+    assert.equal(((await discovery.json()) as JsonRpcResponse).error?.code, -32020);
 
     const batch = await postJson(`${base}/mcp`, [
       { jsonrpc: "2.0", id: 3, method: "ping" },

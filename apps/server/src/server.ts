@@ -1862,7 +1862,7 @@ export async function createSavaletServer(
    * 主人鉴权：Bearer Token 或 HMAC 会话 Cookie。
    * 身份只在服务端判定，客户端传入的 role / viewer 一律不参与。
    */
-  function authenticateOwner(req: IncomingMessage): OwnerAuth {
+  function authenticateOwner(req: IncomingMessage, allowLocalAuto = true): OwnerAuth {
     const bearer = parseBearerToken(req);
     if (bearer) {
       // 本地模式必须同时满足直连回环与常量时间 Token 匹配；
@@ -1906,7 +1906,7 @@ export async function createSavaletServer(
     if (
       deployment.mode === "local" &&
       config.local_admin.enabled &&
-      config.local_admin.allow_loopback_without_token &&
+      allowLocalAuto && config.local_admin.allow_loopback_without_token &&
       isDirectLoopback(req) &&
       hasLoopbackHost &&
       !hasCrossOriginHeader
@@ -7246,37 +7246,18 @@ export async function createSavaletServer(
   }
 
   function authenticateInterop(req: IncomingMessage): McpHttpAuthContext | null {
-    const auth = authenticateOwner(req);
-    if (auth.authenticated && config.local_admin.enabled) {
-      if (auth.method === "session_cookie" && !isSameOriginStateChange(req)) {
-        return null;
-      }
-      return {
-        role: "owner",
-        user_id: OWNER_USER_ID,
-        allowed_scopes: currentMcpBaseScopes(),
-      };
-    }
-    if (typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0) {
-      return null;
-    }
-    // 本机桌面单人模式（deployment.mode === "local"）且未配置 SAVALET_OWNER_TOKEN 时：
-    // 允许本机直连回环的无头外部 Agent（Claude Code / OpenCode / Kimi Code / DSH 等，无跨域 Origin）
-    // 自动以本地主人身份接入；一旦显式配置了 SAVALET_OWNER_TOKEN 或处于 server 部署模式，
-    // 未携带合法凭据的请求仍严格降级为 guest（仅可见 blog-public，严禁暴露用户画像）。
-    const hasCrossOriginHeader =
-      typeof req.headers.origin === "string" &&
-      req.headers.origin.trim().length > 0 &&
-      !isSameOriginStateChange(req);
-    const hasExplicitOwnerToken =
-      Boolean(ownerToken) && env.SAVALET_LOCAL_EPHEMERAL_TOKEN !== "1";
-    if (
-      deployment.mode === "local" &&
-      config.local_admin.enabled &&
-      !hasExplicitOwnerToken &&
-      isDirectLoopback(req) &&
-      !hasCrossOriginHeader
-    ) {
+    const auth = authenticateOwner(req, false);
+    const hasExplicitOwnerToken = Boolean(ownerToken) && env.SAVALET_LOCAL_EPHEMERAL_TOKEN !== "1";
+    // Explicit credentials win. Never promote a request because it came from
+    // a local proxy or from a browser using a non-loopback Host.
+    const automatic = deployment.mode === "local" && config.local_admin.enabled &&
+      !hasExplicitOwnerToken && req.headers.authorization === undefined && isDirectLoopback(req) &&
+      !hasForwardedHeaders(req) && !req.headers["x-forwarded-host"] && !req.headers["x-forwarded-proto"] &&
+      /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host ?? "") &&
+      isSameOriginStateChange(req);
+    if (req.headers.authorization !== undefined && auth.method !== "bearer_token") return null;
+    if (auth.method === "session_cookie" && !isSameOriginStateChange(req)) return null;
+    if (automatic || (auth.authenticated && config.local_admin.enabled)) {
       return {
         role: "owner",
         user_id: OWNER_USER_ID,
@@ -7326,8 +7307,7 @@ export async function createSavaletServer(
   });
 
   function checkGuestInteropRateLimit(req: IncomingMessage, res: ServerResponse): boolean {
-    const auth = authenticateOwner(req);
-    if (auth.authenticated) return true;
+    if (authenticateInterop(req)?.role === "owner") return true;
     const ip = clientIp(req);
     const limit = rateLimiter.check(ip, now());
     if (limit.allowed) return true;

@@ -1752,6 +1752,45 @@ test("session cookie marks Secure behind HTTPS proxy unless disabled", async (t)
   assert.doesNotMatch(neverLogin.headers.get("set-cookie") ?? "", /;\s*Secure/i);
 });
 
+test("modern /mcp separates direct loopback, forwarded guests and explicit owner credentials", async (t) => {
+  const version = "2026-07-28";
+  const list = async (base: string, extra: Record<string, string> = {}, status = 200) => {
+    const res = await postJson(base, "/mcp", {
+      jsonrpc: "2.0", id: 0, method: "tools/list",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {} } },
+    }, { "MCP-Protocol-Version": version, "Mcp-Method": "tools/list", ...extra });
+    assert.equal(res.status, status);
+    if (status !== 200) return [];
+    const { result } = await res.json() as { result: { tools: { name: string }[] } };
+    return result.tools.map(({ name }) => name);
+  };
+  const root = mkdtempSync(join(tmpdir(), "savalet-http-interop-"));
+  const config = makeConfig(root, { local_admin: { enabled: true, allow_loopback_without_token: true } });
+  const { base } = await startServer(t, { notesRoot: root, config, env: {} });
+  assert.equal((await list(base)).length, 7);
+  for (const header of ["X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"]) {
+    const names = await list(base, { [header]: "127.0.0.1" });
+    assert.equal(names.length, 4);
+    assert.ok(!names.includes("savalet_get_user_profile"));
+  }
+  await list(base, { Origin: "https://example.invalid" }, 403);
+  await list(base, { Authorization: "Basic denied" }, 401);
+  assert.equal((await list(base, { Referer: "https://example.invalid/" })).length, 4);
+  const other = mkdtempSync(join(tmpdir(), "savalet-http-token-"));
+  const secured = await startServer(t, {
+    notesRoot: other,
+    config: makeConfig(other, {
+      local_admin: { enabled: true, allow_loopback_without_token: true },
+      server: { host: "127.0.0.1", port: 0, guest_rate_limit: { requests_per_minute: 1, daily_token_budget: 0 } },
+    }),
+  });
+  assert.equal((await list(secured.base)).length, 4);
+  await list(secured.base, {}, 429);
+  const owner = await list(secured.base, { Authorization: "Bearer " + OWNER_TOKEN });
+  assert.equal(owner.length, 7);
+  assert.ok(owner.includes("savalet_get_user_profile"));
+});
+
 test("mounted Streamable HTTP /mcp and /api/context/brief enforce owner vs guest boundaries", async (t) => {
   const notesRoot = mkdtempSync(join(tmpdir(), "savalet-server-mcp-"));
   const profile = makeProfileService();

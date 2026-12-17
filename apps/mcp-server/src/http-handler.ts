@@ -6,6 +6,7 @@ import {
   type ContextBriefOptions,
 } from "./brief.ts";
 import { createMcpServer } from "./tools.ts";
+import { acceptsMcpOrigin, checkMcpBinding, mcpHttpStatus } from "./http-binding.ts";
 import type { McpServerOptions } from "./tool-catalog.ts";
 
 /**
@@ -367,6 +368,10 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
 
   return async function handleMcpHttp(req, res): Promise<boolean> {
     if (!matchesPath(req, path)) return false;
+    if (!acceptsMcpOrigin(req)) {
+      sendJson(res, 403, { error: "ACTION_FORBIDDEN" });
+      return true;
+    }
     if (req.method !== "POST") {
       sendJson(res, 405, { error: "METHOD_NOT_ALLOWED" }, { Allow: "POST" });
       return true;
@@ -414,6 +419,11 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       return true;
     }
 
+    const binding = checkMcpBinding(req, payload);
+    if (binding.error) {
+      sendJson(res, mcpHttpStatus(binding.error, binding), binding.error);
+      return true;
+    }
     const server = createMcpServer({
       ipc: options.ipc,
       preferences_only: options.preferences_only === true,
@@ -431,7 +441,11 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       ...(options.now ? { now: options.now } : {}),
     }, "http");
 
+    const controller = new AbortController();
+    const disconnect = () => { if (!res.writableEnded) controller.abort(); };
+    res.once("close", disconnect);
     try {
+      if (res.destroyed) return true;
       if (Array.isArray(payload)) {
         if (payload.length === 0) {
           sendJson(res, 200, {
@@ -444,7 +458,8 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
         const responses: unknown[] = [];
         for (const message of payload) {
           const msgStart = resolveNowMs(options.now as (() => Date | number) | undefined);
-          const response = await server.handleMessage(message);
+          const response = await server.handleMessage(message, controller.signal);
+          if (controller.signal.aborted) return true;
           const msgDur = Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - msgStart);
           recordMcpMessageTelemetry(
             options.on_telemetry,
@@ -465,7 +480,8 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
         return true;
       }
 
-      const response = await server.handleMessage(payload);
+      const response = await server.handleMessage(payload, controller.signal);
+      if (controller.signal.aborted) return true;
       const dur = Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt);
       recordMcpMessageTelemetry(
         options.on_telemetry,
@@ -480,11 +496,13 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
         sendEmpty(res, 202);
         return true;
       }
-      sendJson(res, 200, response);
+      sendJson(res, mcpHttpStatus(response, binding), response);
       return true;
     } catch {
       sendJson(res, 500, { error: "INTERNAL_ERROR" });
       return true;
+    } finally {
+      res.off("close", disconnect);
     }
   };
 }

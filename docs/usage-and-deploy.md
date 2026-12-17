@@ -62,6 +62,17 @@ pnpm connect:preferences --remove opencode dsh-headless dsh-desktop
 
 服务通过本机 Node 启动 `apps/mcp-server/src/main.ts --preferences-only`，无需打开 Savalet 窗口。模型通过工具描述和 MCP 指引判断是否先取偏好，每轮最多建议一次。用“什么是线性规划？”测试，可在工具轨迹查找 `prefs_savalet_get_user_profile` 或 `mcp__prefs__savalet_get_user_profile`。具体调用取决于模型和客户端权限，问候、简单计算等适合直接作答。此模式只接受任务摘要，不接受工作区、草稿、知识检索或写入请求。其他已安装工具仍按各自配置工作。
 
+### 复用运行中的 Savalet
+
+如果需要让客户端搜索知识库，可用 [Streamable HTTP](init/interface-contracts.md#3-mcp-双传输与接入约定) 复用本地服务。这样无需为每次连接另启 MCP 进程。它会提供当前身份可用的整套工具，包括主人可用的批注与画像草稿。只需偏好时请用上面的只读接入。
+
+```powershell
+savalet integrate opencode --transport http --url http://127.0.0.1:8787
+savalet integrate deepseek-harness --transport http --url http://127.0.0.1:8787
+```
+
+命令只生成配置片段。把示例端口换成实际监听端口。已设置主人令牌时，在客户端环境中提供 `SAVALET_OWNER_TOKEN`，不要把值写进仓库。可信单机未配置令牌时，可去掉生成片段中的授权头，直连本地回环地址。管理服务开启后，其他本机进程也可能拥有同样的权限。共用机器建议显式配置令牌。
+
 ### 允许客户端提交待审建议
 
 在上述命令中加 `--feedback`。下列两条分别用于预览和启用。要切回只读，重新执行不带 `--feedback` 的 `--apply`，然后重启客户端。切换模式不会清空已提交的建议。

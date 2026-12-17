@@ -6,8 +6,8 @@ import { MCP_TOOL_NAMES, type McpToolCatalog, type McpToolDefinition } from "./t
 export const APP_MCP_SERVER_NAME = "@savalet/app-mcp-server";
 export const MCP_SERVER_VERSION = "0.1.0";
 export const MCP_DEFAULT_PROTOCOL_VERSION = "2024-11-05";
-export const MCP_STDIO_PROTOCOL_VERSION = "2026-07-28";
-const PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
+export const MCP_CURRENT_PROTOCOL_VERSION = "2026-07-28";
+export const PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO = "io.modelcontextprotocol/serverInfo";
 
@@ -48,11 +48,11 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isRequestId(value: unknown): value is string | number {
+export function isRequestId(value: unknown): value is string | number {
   return typeof value === "string" || Number.isSafeInteger(value);
 }
 
-function errorResponse(
+export function errorResponse(
   id: string | number | null,
   code: number,
   message: string,
@@ -87,8 +87,21 @@ export type ToolExecutor = (
   name: string, args: Record<string, unknown>, signal?: AbortSignal,
 ) => Promise<McpToolCallResult>;
 
+export function isModernRequest(request: unknown): boolean {
+  if (!isRecord(request)) return false;
+  const meta = isRecord(request.params) && isRecord(request.params._meta) ? request.params._meta : {};
+  return request.method === "server/discover" || Object.hasOwn(meta, PROTOCOL_VERSION) ||
+    Object.hasOwn(meta, CLIENT_CAPABILITIES) || Object.hasOwn(meta, "io.modelcontextprotocol/clientInfo");
+}
+
+export function unsupportedVersion(id: string | number | null, requested: string): JsonRpcResponse {
+  return errorResponse(id, -32022, "Unsupported protocol version", {
+    requested, supported: [MCP_CURRENT_PROTOCOL_VERSION, ...MCP_SUPPORTED_PROTOCOL_VERSIONS],
+  });
+}
+
 export function createMcpEndpoint(
-  catalog: McpToolCatalog, callTool: ToolExecutor, transport: "stdio" | "http" = "stdio",
+  catalog: McpToolCatalog, callTool: ToolExecutor,
 ): McpServer {
   const { instructions, listTools } = catalog;
   async function dispatch(message: unknown, signal?: AbortSignal): Promise<JsonRpcResponse | null> {
@@ -103,19 +116,13 @@ export function createMcpEndpoint(
     }
     const params = message.params ?? {};
     const meta = isRecord(params._meta) ? params._meta : {};
-    const modern = method === "server/discover" || Object.hasOwn(meta, PROTOCOL_VERSION) ||
-      Object.hasOwn(meta, CLIENT_CAPABILITIES) || Object.hasOwn(meta, "io.modelcontextprotocol/clientInfo");
-    const versions = [MCP_STDIO_PROTOCOL_VERSION, ...MCP_SUPPORTED_PROTOCOL_VERSIONS];
+    const modern = isModernRequest(message);
     if (modern) {
-      // HTTP 尚未协商新版的协议头与响应状态码，不把新版调用静默当作旧版执行。
-      if (transport !== "stdio") return errorResponse(id, -32601, "Method not found");
       const version = meta[PROTOCOL_VERSION];
       if (typeof version !== "string" || !isRecord(meta[CLIENT_CAPABILITIES])) {
         return errorResponse(id, -32602, "Missing or invalid request metadata");
       }
-      if (version !== MCP_STDIO_PROTOCOL_VERSION) {
-        return errorResponse(id, -32022, "Unsupported protocol version", { requested: version, supported: versions });
-      }
+      if (version !== MCP_CURRENT_PROTOCOL_VERSION) return unsupportedVersion(id, version);
     }
     const serverInfo = { name: "savalet", version: MCP_SERVER_VERSION };
     const complete = (result: object) => resultResponse(id, modern
@@ -126,7 +133,10 @@ export function createMcpEndpoint(
           ? { ttlMs: 60_000, cacheScope: "private" } : {}),
       } : result);
     if (method === "server/discover") {
-      return complete({ supportedVersions: versions, capabilities: { tools: {} }, instructions });
+      return complete({
+        supportedVersions: [MCP_CURRENT_PROTOCOL_VERSION, ...MCP_SUPPORTED_PROTOCOL_VERSIONS],
+        capabilities: { tools: {} }, instructions,
+      });
     }
     if (method === "initialize" && !modern) {
       const requested = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
