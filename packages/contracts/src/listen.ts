@@ -1,7 +1,7 @@
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-// https://fetch.spec.whatwg.org/#port-blocking (non-privileged range).
+// https://fetch.spec.whatwg.org/#port-blocking plus Undici's 6679 (Node 24).
 // Some Windows hosts allocate dynamic ports starting at 1024.
 import blockedPorts from "../../../config/fetch-blocked-ports.json" with { type: "json" };
 const FETCH_BAD_PORTS = new Set(blockedPorts);

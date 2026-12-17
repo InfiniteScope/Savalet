@@ -19,11 +19,12 @@ test("ephemeral HTTP retries a browser-blocked port without disposing applicatio
   const address = server.address.bind(server);
   let retries = 0;
   t.mock.method(server, "address", () => {
-    if (retries++ === 0) return { port: 6000, address: "127.0.0.1", family: "IPv4" };
+    const blocked = [6000, 6679][retries++];
+    if (blocked) return { port: blocked, address: "127.0.0.1", family: "IPv4" };
     return address();
   });
   const result = await listenHttp(server, 0, "127.0.0.1");
-  assert.ok(retries >= 2);
+  assert.ok(retries >= 3);
   assert.equal(await (await fetch(`http://127.0.0.1:${result.port}`)).text(), "ready");
 });
 
