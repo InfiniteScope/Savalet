@@ -185,6 +185,8 @@ export interface OrchestratorDeps {
   tools?: ToolRuntime;
   /** Workspace and capability guidance for owner prompts and the agent loop. */
   agentLoopNotes?: (ctx: RequestContext) => Promise<readonly string[]>;
+  /** Matched by the host against a settled receipt and this turn's selected workspace. */
+  fileFollowUp?: { kind: "continue" | "read_back"; workspace_id: string; paths: readonly string[] };
   /** Set false when the active model lacks tool-calling support so Chat skips `switch_to_work`. */
   allowWorkEscalation?: boolean;
   audit?: AuditTrail;

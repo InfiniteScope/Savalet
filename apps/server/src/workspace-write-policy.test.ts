@@ -574,6 +574,109 @@ test("repeating a read while editing leaves a bounded opportunity to propose the
   assert.equal(readFileSync(path, "utf8"), "original");
 });
 
+test("a confirmed multi-file task continues one step at a time and cannot replay prior writes", async (t) => {
+  const offered: string[][] = [];
+  const write = (rel_path: string, content: string, mode = "create") => ({
+    call_id: rel_path + mode, tool_name: "local_notes.write",
+    arguments: { workspace_id: MOUNTED_ID, scope: "ws:mounted", rel_path, mode, content },
+  });
+  let calls = [write("first.md", "one")];
+  const answerSteps: string[] = [];
+  const llm = new MockLlmGateway({
+    handler: ({ options, envelope }) => {
+      offered.push(options.tools?.map(tool => tool.name) ?? []);
+      answerSteps.push(envelope.dynamic_suffix.join("\n"));
+      return calls.length ? { text: "", tool_calls: calls.splice(0) } : { text: "核对完毕" };
+    },
+  });
+  const { request, mountedPath, patch } = await start(t, { llm, defaultNotes: true });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+  const partition_id = partitions.find(({ scope }) => scope === "ws:mounted").id;
+  const chat = async (params: Record<string, unknown>) => {
+    offered.length = 0;
+    const response = await request("POST", "/api/chat", {
+      interaction_mode: "chat", permission_mode: "controlled_write", partition_id, ...params,
+    });
+    assert.equal(response.status, 200);
+    return response.body;
+  };
+  const confirm = async (result: { approvals: Array<{ approval_id: string; arguments: Record<string, unknown> }> }) => {
+    assert.equal(result.approvals.length, 1);
+    const item = result.approvals[0]!;
+    const response = await request("POST", CONFIRM, { ...item.arguments, approval_id: item.approval_id });
+    assert.equal(response.status, 200);
+    return response.body.approval_receipt;
+  };
+  const first = await chat({
+    message: "依次创建 first.md、second.md 和 third.md，内容分别是 one、two 和 three。",
+    interaction_mode: "work",
+  });
+  const { session_id } = first;
+  const next = (rel_path: string) => ({ workspace_id: MOUNTED_ID, rel_path });
+  assert.deepEqual((await confirm(first)).next_file, next("second.md"));
+  calls = [write("first.md", "bad", "append"), write("second.md", "two")];
+  const second = await chat({ session_id, message: "请继续。", permission_mode: "auto_write" });
+  assert.equal(second.answer.route, "AGENT_LOOP");
+  assert.deepEqual(offered, [["local_notes.write"]]);
+  assert.ok(second.answer.trace.some(({ status }) => status === "denied"));
+  assert.equal(readFileSync(join(mountedPath, "first.md"), "utf8"), "one");
+  assert.equal(existsSync(join(mountedPath, "second.md")), false);
+  assert.deepEqual((await confirm(second)).next_file, next("third.md"));
+  calls = [write("third.md", "three")];
+  const third = await chat({ session_id, message: "Please continue." });
+  assert.deepEqual(offered, [["local_notes.write"]]);
+  assert.equal((await confirm(third)).next_file, undefined);
+  writeFileSync(join(mountedPath, "second.md"), "changed outside");
+  const verified = await chat({ session_id, message: "核对这两个文件的内容。", permission_mode: "auto_write" });
+  assert.deepEqual(verified.approvals, []);
+  assert.equal(verified.answer.trace.filter(step => step.tool_name === "workspace.read_file").length, 2);
+  assert.deepEqual(offered, [[]]);
+  assert.match(answerSteps.at(-1)!, /changed outside/);
+  assert.match(answerSteps.at(-1)!, /three/);
+});
+
+test("continuation cannot revive a cancelled proposal or carry a write to another partition", async (t) => {
+  const offered: string[][] = [];
+  let pending = "";
+  const llm = new MockLlmGateway({
+    handler: ({ options }) => {
+      offered.push(options.tools?.map(tool => tool.name) ?? []);
+      if (!pending) return { text: "已停止" };
+      const rel_path = pending;
+      pending = "";
+      return { text: "", tool_calls: [{ call_id: "write", tool_name: "local_notes.write",
+        arguments: { workspace_id: MOUNTED_ID, rel_path, content: "one" } }] };
+    },
+  });
+  const { request, mountedPath, patch } = await start(t, { llm, defaultNotes: true });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+  const partition_id = partitions.find(({ scope }) => scope === "ws:mounted").id;
+  const other = partitions.find(({ scope }) => scope === "ws:local_notes").id;
+  for (const action of ["cancel", "change", "read_only"]) {
+    pending = action + ".md";
+    const { body } = await request("POST", "/api/chat", {
+      interaction_mode: "work", partition_id, message: "创建 " + pending + " 和 next.md，内容为 one。",
+    });
+    const item = body.approvals[0];
+    const result = action === "cancel"
+      ? await request("POST", "/api/admin/approvals/cancel", { approval_id: item.approval_id })
+      : await request("POST", CONFIRM, { ...item.arguments, approval_id: item.approval_id });
+    assert.equal(result.status, 200);
+    offered.length = 0;
+    pending = "next.md";
+    const reply = await request("POST", "/api/chat", {
+      session_id: body.session_id, interaction_mode: "work", permission_mode: action === "read_only" ? "read_only" : "auto_write",
+      partition_id: action === "change" ? other : partition_id, message: "继续",
+    });
+    assert.equal(reply.status, 200);
+    assert.ok(offered.every(tools => !tools.includes("local_notes.write")));
+    assert.deepEqual(reply.body.approvals, []);
+    assert.equal(existsSync(join(mountedPath, "next.md")), false);
+  }
+});
+
 test("Work narrows unambiguous file reads and restores discovery tools after a miss or partial result", async (t) => {
   const rounds: string[][] = [];
   let read = "";

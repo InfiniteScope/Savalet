@@ -182,6 +182,7 @@ import {
   type SessionContextStats,
 } from "./sessions.ts";
 import { createApprovalRegistry } from "./approvals.ts";
+import { FileFollowUpRuntime, fileBinding, fileFollowUp, isFileContinuation, type FileFollowUp } from "./file-follow-up.ts";
 import {
   createAgentTelemetryStore,
   type AgentTelemetryRange,
@@ -1843,12 +1844,12 @@ export async function createSavaletServer(
     return update;
   }
 
+  function approvalRoot(id: string) {
+    const workspace = config.workspaces.find(item => item.id === id);
+    return workspace ? realPathOrSelf(workspaceRoot(workspace, options.cwd)) : undefined;
+  }
   const approvalRegistry = createApprovalRegistry({
-    now, sessions: sessionStore,
-    workspaceRoot: (id) => {
-      const workspace = config.workspaces.find(item => item.id === id);
-      return workspace ? workspaceRoot(workspace, options.cwd) : undefined;
-    },
+    now, sessions: sessionStore, workspaceRoot: approvalRoot,
     onHistoryError: () => emitLog("warn", "approval_history_failed", "操作已有结果，本次回执未能保存到对话。"),
   });
   function extractWriteErrorDetail(value: unknown): Record<string, unknown> | undefined {
@@ -2475,6 +2476,26 @@ export async function createSavaletServer(
     }
 
     const turnAbort = new AbortController();
+    let followUp: FileFollowUp | undefined;
+    if (owner && ctx.session_window) {
+      const { messages } = sessionStore.ensureSession(ctx.session_id);
+      if (messages.at(-1)?.file_receipt) {
+        const active = config.workspaces.find(item => item.id === ctx.location?.workspace_id);
+        const root = active && approvalRoot(active.id);
+        if (active && root && ctx.viewer.visible_scopes.includes(active.visibility)) {
+          followUp = fileFollowUp(ctx, messages, fileBinding(ctx.viewer.user_id, active.id, root));
+        }
+        if (followUp?.kind === "continue") {
+          if (permissionMode === "read_only" || deployment.mode !== "local" ||
+              !noteScopeForWorkspace(config, followUp.workspace_id) || !runtime.tools.has(LOCAL_NOTES_TOOL_NAME)) {
+            followUp = undefined;
+          } else {
+            permissionMode = "controlled_write";
+          }
+        }
+        if (followUp?.kind === "read_back" || (!followUp && isFileContinuation(message))) permissionMode = "read_only";
+      }
+    }
     let emittedDelta = false;
     let capturedRouteReason: string | undefined;
     const turnTools = permissionMode === "auto_write"
@@ -2486,8 +2507,9 @@ export async function createSavaletServer(
             })))
       : runtime.tools;
     const capturing = new ApprovalCapturingRuntime(turnTools, (workspaceId) => noteScopeForWorkspace(config, workspaceId));
-    const effectiveTools =
+    const permittedTools =
       permissionMode === "read_only" ? new ReadOnlyToolRuntime(capturing) : capturing;
+    const effectiveTools = followUp ? new FileFollowUpRuntime(permittedTools, followUp) : permittedTools;
     const activeBaseLlm =
       options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : baseDeps.llm);
     let effectiveLlm: LlmGateway | undefined = activeBaseLlm;
@@ -2550,9 +2572,17 @@ export async function createSavaletServer(
     const seenHintIds = new Set<string>();
     const deps: OrchestratorDeps = {
       ...baseDeps,
+      ...(followUp ? { fileFollowUp: followUp } : {}),
       async agentLoopNotes(loopCtx) {
         const notes = [...(await baseDeps.agentLoopNotes?.(loopCtx) ?? [])];
         if (loopCtx.viewer.role !== "owner") return notes;
+        if (followUp?.kind === "continue") {
+          const scope = noteScopeForWorkspace(config, followUp.workspace_id);
+          return [...notes, `上一份文件已确认创建，不要重复提交。根据原用户要求，本轮只提出下一份文件的创建申请，仍须主人确认。workspace_id=${followUp.workspace_id}，scope=${scope}，rel_path=${followUp.paths[0]}。如果缺原始要求，请先说明，勿猜测内容。`];
+        }
+        if (followUp?.kind === "read_back") {
+          return [...notes, `根据本轮读取的实际内容核对上次文件操作。上轮回执只说明当时结果。工作区 ${followUp.workspace_id}，核对文件 ${followUp.paths.join("、")}。`];
+        }
         const canVerify = isDesktopHost && permissionMode !== "read_only" &&
           runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID);
         if (canVerify) {

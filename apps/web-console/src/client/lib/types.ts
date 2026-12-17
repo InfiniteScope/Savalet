@@ -130,6 +130,7 @@ export interface AnswerPayload {
 }
 
 export interface ChatMessage {
+  nextFile?: { workspace_id: string; rel_path: string };
   calibration?: EvidenceCalibration;
   id: string;
   role: "user" | "assistant";
@@ -315,6 +316,7 @@ export interface ProfileListPayload {
 }
 
 export interface ApprovalReceipt {
+  next_file?: ChatMessage["nextFile"];
   message_id?: string;
   call_id: string;
   tool_name: string;
@@ -495,6 +497,7 @@ export interface SessionContextStats {
 }
 
 export interface PersistedSessionMessage {
+  file_receipt?: { workspace_id: string; remaining?: string[] };
   calibration?: EvidenceCalibration;
   id: string;
   role: "user" | "assistant";

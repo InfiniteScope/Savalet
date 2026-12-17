@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { nextCreates, type FileReceipt } from "./file-follow-up.ts";
 import {
   existsSync,
   mkdirSync,
@@ -51,6 +52,7 @@ const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const BASE_PROMPT_OVERHEAD_TOKENS = 2_400;
 
 export interface PersistedMessage {
+  file_receipt?: FileReceipt;
   exclude_from_profile?: boolean;
   id: string;
   role: "user" | "assistant";
@@ -204,7 +206,8 @@ export interface SessionStore {
   settleApproval(
     sessionId: string, messageId: string, callId: string, tool: string,
     status: "success" | "failed" | "cancelled", summary: string, text: string,
-  ): string | undefined;
+    file?: FileReceipt,
+  ): { text: string; next_file?: { workspace_id: string; rel_path: string } } | undefined;
   compactSession(
     sessionId: string,
     options: {
@@ -761,10 +764,18 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       return { session, stats, assistant_message_id: assistantMsg.id };
     },
 
-    settleApproval(sessionId, messageId, callId, tool, status, summary, text) {
+    settleApproval(sessionId, messageId, callId, tool, status, summary, text, file) {
       const session = memorySessions.get(assertValidSessionId(sessionId));
-      const message = session?.messages.find(m => m.id === messageId && m.role === "assistant");
-      if (!session || !message) return;
+      if (!session) return;
+      const index = session.messages.findIndex(m => m.id === messageId && m.role === "assistant");
+      const message = session.messages[index];
+      if (!message?.trace?.some(step => step.status === "pending_approval" &&
+          step.tool_name === tool && step.call_id === callId)) return;
+      const request = session.messages[index - 1];
+      if (file && request?.role === "user") {
+        const remaining = nextCreates(request.text, file, session.messages[index - 2]?.file_receipt);
+        message.file_receipt = { ...file, ...(remaining ? { remaining } : {}) };
+      }
       // Preserve earlier successful writes and any unrelated tool warnings.
       message.trace = message.trace?.map(step =>
         step.status === "pending_approval" && step.tool_name === tool && step.call_id === callId
@@ -779,7 +790,11 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       message.text = before ? before + "\n\n" + text : text;
       session.updated_at = clock().toISOString();
       saveSession(session);
-      return message.text;
+      const next = message.file_receipt?.remaining?.[0];
+      return {
+        text: message.text,
+        ...(file && next ? { next_file: { workspace_id: file.workspace_id, rel_path: next } } : {}),
+      };
     },
 
     async compactSession(sessionId, compactOptions): Promise<CompactSessionResult> {

@@ -350,6 +350,13 @@ export async function handleAgentLoop(
   const readTool = toolSpecs.find((tool) => tool.name === "workspace.read_file");
   let focusedTool = readTool && toolSpecs.find((tool) => tool.name === firstName);
   const firstRead = focusedTool === readTool && readTool ? initialRead(ctx) : undefined;
+  const followUp = deps.fileFollowUp;
+  const readBack: ToolCall[] = followUp?.kind === "read_back" && readTool && ctx.viewer.role === "owner" &&
+    followUp.workspace_id === ctx.location?.workspace_id && budget.max_steps >= 3 && !ctx.strict_grounding
+    ? followUp.paths.slice(0, 2).map((rel_path, i) => ({
+      call_id: "read_back_" + i, tool_name: readTool.name, arguments: { workspace_id: followUp.workspace_id, rel_path },
+    })) : [];
+  let verifiedFiles = 0;
   const editTools = namedFileTask(ctx.message) === "edit"
     ? toolSpecs.filter(({ name }) => name === "research.patch_note" || name === "local_notes.write")
     : [];
@@ -395,6 +402,7 @@ export async function handleAgentLoop(
     // A literal read consumes a normal loop step and goes through the same tool budget,
     // authorization, trace and observation path as a model-requested read.
     if (step === 0 && firstRead) return [firstRead];
+    if (step === 0 && readBack.length) return readBack;
     const remainingTurnMs = Math.max(1, turnDeadline - current);
     const stepBudget = {
       ...budget,
@@ -402,7 +410,8 @@ export async function handleAgentLoop(
     };
     // Reserve the last round for an answer, including on providers that
     // ignore a textual "no more tools" instruction.
-    const answerOnly = finishAfterRepeat || (observations.length > 0 && step === budget.max_steps - 1);
+    const answerOnly = finishAfterRepeat || (readBack.length > 0 && verifiedFiles === readBack.length) ||
+      (observations.length > 0 && step === budget.max_steps - 1);
     const offered = retryEdit ? editTools : focusedTool ? [focusedTool] : toolSpecs;
     const envelope: PromptEnvelope = {
       stable_prefix: [
@@ -549,6 +558,10 @@ export async function handleAgentLoop(
         break;
       }
       collectToolEvidence(result, scopes, collected, ctx.strict_grounding !== true && webAvailable(ctx, deps));
+      if (toolCalls === readBack && result.status === "success" && !result.truncated &&
+          result.content.start_line === 1 && result.content.end_line === result.content.total_lines) {
+        verifiedFiles += 1;
+      }
       // Any miss, ambiguity, partial result or second read reopens all tools.
       if (focus && toolCalls.length === 1 && call.tool_name === focus.name && result.status === "success") {
         if (call.tool_name === "catalog.query" && singleReadableMatch(result)) {

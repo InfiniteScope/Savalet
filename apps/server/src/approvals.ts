@@ -4,6 +4,7 @@ import { RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
 import { VERIFIER_RUN_TOOL } from "@savalet/plugin-desktop-verifier";
 import type { PendingApproval } from "./runtime.ts";
 import type { SessionStore } from "./sessions.ts";
+import { fileBinding, type FileReceipt } from "./file-follow-up.ts";
 
 type Payload = Record<string, unknown>;
 type Reply = { status: number; body: Payload };
@@ -17,6 +18,7 @@ type Approval = {
   workspace: string;
   root?: string;
   target: string;
+  fileAction?: FileReceipt["action"];
   action: string;
   expected_sha256?: string;
   created: number;
@@ -108,6 +110,9 @@ export function createApprovalRegistry(options: {
         action: tool === VERIFIER_RUN_TOOL ? "验证" : tool === RESEARCH_PATCH_TOOL ? "修订"
           : args.mode === "append" ? "追加" : "新建",
         target: label(args.rel_path || args.runner),
+        ...(tool !== VERIFIER_RUN_TOOL && typeof args.rel_path === "string" && args.rel_path === label(args.rel_path)
+          ? { fileAction: tool === RESEARCH_PATCH_TOOL ? "patch" : args.mode === "append" ? "append" : "create" }
+          : {}),
         ...(typeof expected === "string" && expected ? { expected_sha256: expected } : {}),
       });
       while (entries.size > MAX_ENTRIES) entries.delete(entries.keys().next().value!);
@@ -148,8 +153,13 @@ export function createApprovalRegistry(options: {
     const receipt = { status: result, text, message_id: entry.message };
     if (entry.message) {
       try {
-        const settled = options.sessions.settleApproval(entry.session, entry.message, entry.call, entry.tool, result, summary, text);
-        if (settled) receipt.text = settled;
+        const file: FileReceipt | undefined = entry.fileAction && entry.root ? {
+          binding: fileBinding(entry.owner, entry.workspace, entry.root),
+          workspace_id: entry.workspace, rel_path: entry.target.replaceAll("\\", "/"),
+          action: entry.fileAction, status: result,
+        } : undefined;
+        const settled = options.sessions.settleApproval(entry.session, entry.message, entry.call, entry.tool, result, summary, text, file);
+        if (settled) Object.assign(receipt, settled);
       } catch {
         options.onHistoryError();
       }

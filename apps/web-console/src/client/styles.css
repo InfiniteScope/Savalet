@@ -5098,6 +5098,33 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   min-width: 0;
 }
 
+.v2-next-file {
+  display: inline-flex;
+  align-self: flex-start;
+  width: fit-content;
+  gap: 8px;
+  align-items: center;
+  max-width: 100%;
+  padding: 8px 12px;
+  margin-top: 8px;
+  color: var(--accent-teal);
+  background: var(--bg-surface-soft);
+  border: 0;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.v2-next-file span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.v2-next-file svg { flex-shrink: 0; }
+.v2-next-file:hover { background: var(--accent-teal-soft); }
+
 .v2-source-btn {
   display: inline-flex;
   align-items: center;

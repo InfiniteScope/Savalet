@@ -211,6 +211,12 @@ export async function handleRequest(
       dialogue = "no_lookup";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮按要求仅使用对话或附件",
         needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
+    } else if (interactionMode === "chat" && deps.fileFollowUp &&
+               deps.fileFollowUp.workspace_id === ctx.location?.workspace_id && canAutoEscalateToWork(ctx, deps) &&
+               deps.tools?.has(deps.fileFollowUp.kind === "continue" ? "local_notes.write" : "workspace.read_file")) {
+      decision = { route: "AGENT_LOOP", planner: "rule",
+        reason: deps.fileFollowUp.kind === "continue" ? "继续已确认的分步创建任务" : "核对上次操作涉及的文件",
+        needs_web: false, budget: budgetForRoute("AGENT_LOOP") };
     } else if (interactionMode === "chat" && fileTask === "read" && ctx.location?.workspace_id &&
                !ctx.session_window?.attachments_context && canAutoEscalateToWork(ctx, deps) &&
                deps.tools?.has("workspace.read_file")) {

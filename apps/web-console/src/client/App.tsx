@@ -189,6 +189,7 @@ import {
   TerminalDocIcon,
   ArchiveIcon,
   ArrowDownIcon,
+  ChevronRightIcon,
   AtlasIcon,
   BookmarkNoteIcon,
   CreatedCalendarIcon,
@@ -252,7 +253,9 @@ function rememberSessionId(id: string): void {
 }
 
 function persistedToChatMessage(msg: PersistedSessionMessage): ChatMessage {
+  const nextFile = msg.file_receipt?.remaining?.[0];
   return {
+    ...(nextFile && msg.file_receipt ? { nextFile: { workspace_id: msg.file_receipt.workspace_id, rel_path: nextFile } } : {}),
     id: msg.id,
     role: msg.role,
     text: msg.text,
@@ -2581,6 +2584,7 @@ export function App() {
         );
         return {
           text: verification ? receipt.text + "\n\n" + verification : receipt.text,
+          nextFile: receipt.next_file,
           trace,
           warnings: trace?.some(step => step.status === "pending_approval")
             ? message.warnings : message.warnings.filter(code => code !== "APPROVAL_REQUIRED"),
@@ -3879,6 +3883,19 @@ export function App() {
                                     </div>
                                   ) : message.streaming ? (
                                     <p className="v2-streaming-hint">正在检索证据并组织回答…</p>
+                                  ) : null}
+
+                                  {ownerView && message.nextFile && index === messages.length - 1 &&
+                                   !busy && !approval && !input && !attachments.length && !strictGrounding &&
+                                   permissionMode !== "read_only" && activePartition?.roots.length === 1 &&
+                                   activePartition.roots[0]?.workspace_id === message.nextFile.workspace_id ? (
+                                    <button type="button" className="v2-next-file"
+                                      onClick={() => void sendMessage(language === "en" ? "Please continue." : "请继续。")}
+                                      title={language === "en" ? "Review before creating" : "查看下一份文件的内容，确认后创建"}>
+                                      {language === "en" ? "Continue" : "继续创建"}
+                                      <span>{message.nextFile.rel_path}</span>
+                                      <ChevronRightIcon width={14} height={14} />
+                                    </button>
                                   ) : null}
 
                                   {message.warnings.length > 0 ? (
