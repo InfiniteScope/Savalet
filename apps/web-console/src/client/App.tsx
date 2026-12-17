@@ -141,13 +141,9 @@ import { CitationGuideOverlay } from "./components/CitationGuideOverlay.tsx";
 import { TurnMinimapRail } from "./components/TurnMinimapRail.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
-import { ProfileView } from "./components/ProfileView.tsx";
-import { TelemetryView } from "./components/TelemetryView.tsx";
-import { DiscoveryView } from "./components/DiscoveryView.tsx";
+import { deferredPanel } from "./components/DeferredPanel.tsx";
 import { discoverySummary } from "./lib/api.ts";
-import { AtlasView } from "./components/AtlasView.tsx";
-import { AnnotationsView } from "./components/AnnotationsView.tsx";
-import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
+import type { SettingsTab } from "./components/SettingsModal.tsx";
 import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
 import {
   evaluateGettingStartedAutoOpen,
@@ -219,6 +215,16 @@ import {
 type CenterView = "chat" | "discovery" | "telemetry" | "atlas" | "annotations" | "profile";
 type RightTab = "knowledge" | "evidence";
 type Notice = { text: string; tone: "info" | "error" } | null;
+
+const ProfileView = deferredPanel(() => import("./components/ProfileView.tsx").then(m => m.ProfileView));
+const TelemetryView = deferredPanel(() => import("./components/TelemetryView.tsx").then(m => m.TelemetryView));
+const DiscoveryView = deferredPanel(() => import("./components/DiscoveryView.tsx").then(m => m.DiscoveryView));
+const AtlasView = deferredPanel(() => import("./components/AtlasView.tsx").then(m => m.AtlasView));
+const AnnotationsView = deferredPanel(() => import("./components/AnnotationsView.tsx").then(m => m.AnnotationsView));
+const SettingsModal = deferredPanel(
+  () => import("./components/SettingsModal.tsx").then(m => m.SettingsModal),
+  props => props.onClose(),
+);
 
 const CHAT_BOTTOM_THRESHOLD = 8;
 
@@ -4405,7 +4411,7 @@ export function App() {
       ) : null}
 
       {/* ==================== MODALS ==================== */}
-      <SettingsModal
+      {settingsOpen && <SettingsModal
         open={settingsOpen}
         activeTab={settingsTab}
         onTabChange={setSettingsTab}
@@ -4478,7 +4484,7 @@ export function App() {
         }}
         onLogout={() => void handleLogout()}
         onReplayGuide={handleReplayGuide}
-      />
+      />}
 
       {guideOpen ? (
         <Suspense fallback={null}>

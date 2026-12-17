@@ -632,6 +632,19 @@ test("built assets satisfy strict CSP and contain no injection sinks", { skip: !
   }
 });
 
+test("secondary views load separately and are included in the server asset allowlist", { skip: !HAS_BUILD }, () => {
+  const html = read(join(DIST_DIR, "index.html"));
+  const appJs = read(join(DIST_DIR, "app.js"));
+  for (const name of ["SettingsModal", "ProfileView", "TelemetryView", "DiscoveryView", "AtlasView", "AnnotationsView"]) {
+    const chunk = appJs.match(new RegExp("chunks/" + name + "-[A-Za-z0-9_-]+\\.js"))?.[0];
+    assert.ok(chunk, name + " should have a separate module");
+    assert.ok(!html.includes(chunk), name + " should not be preloaded");
+    const asset = getWebConsoleAsset("/" + chunk);
+    assert.ok(asset?.body);
+    assert.doesNotMatch(asset.body, /dangerouslySetInnerHTML|innerHTML|document\.write/);
+  }
+});
+
 test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navigation", () => {
   const app = clientSource("App.tsx");
   assert.match(app, /TelemetryView/);

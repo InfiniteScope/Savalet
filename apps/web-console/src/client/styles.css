@@ -7300,6 +7300,16 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 }
 
 /* ---------- Settings Fixed-Size Categorized Modal (v2.5) ---------- */
+.v2-panel-status {
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap;
+  padding: 24px; gap: 16px; font-size: 14px; color: var(--ink-secondary);
+}
+.v2-panel-status-dialog {
+  margin: auto; padding: 0; background: var(--bg-stage);
+  border: none; border-radius: 16px; box-shadow: var(--shadow-modal);
+}
+.v2-panel-status-dialog::backdrop { background: var(--scrim); }
+
 .v2-modal-backdrop {
   position: fixed;
   inset: 0;
