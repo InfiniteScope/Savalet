@@ -61,8 +61,8 @@ export const I18N_MESSAGES = {
     "composer.stop": "停止",
     "composer.modeChat": "Chat",
     "composer.modeWork": "Work",
-    "composer.writeAsk": "受控写入 · 确认",
-    "composer.writeAuto": "受控写入 · 自动",
+    "composer.writeAsk": "写入前确认",
+    "composer.writeAuto": "自动写入",
     "composer.writeReadOnly": "严格只读",
 
     // 右侧栏（知识库 / 证据）
@@ -275,8 +275,8 @@ export const I18N_MESSAGES = {
     "composer.stop": "Stop",
     "composer.modeChat": "Chat",
     "composer.modeWork": "Work",
-    "composer.writeAsk": "Write · Confirm",
-    "composer.writeAuto": "Write · Auto",
+    "composer.writeAsk": "Ask to write",
+    "composer.writeAuto": "Auto write",
     "composer.writeReadOnly": "Read Only",
 
     // Right panel

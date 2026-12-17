@@ -652,7 +652,7 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
   const composer = clientSource("components/ComposerBar.tsx");
   assert.match(composer, /v2-ctx-gauge-svg/);
   assert.match(composer, /立即手动压缩/);
-  assert.match(composer, /严格只读/);
+  assert.match(clientSource("components/ComposerMenus.tsx"), /严格只读/);
 
   const settings = clientSource("components/SettingsModal.tsx");
   const i18n = clientSource("lib/i18n.ts");
@@ -1226,8 +1226,9 @@ test("sidebar session list supports 3 grouping modes (updated, created, last-tur
   assert.match(resetBlock, /defaultPartitionId/, "新建对话应继承用户记忆的默认工作区");
   assert.match(resetBlock, /:\s*""/, "未设置默认工作区时必须默认回退为全部知识库");
   const composer = clientSource("components/ComposerBar.tsx");
-  assert.match(composer, /本对话工作区/);
-  assert.match(composer, /全部知识库/);
+  assert.match(composer, /<WorkspaceMenu/);
+  assert.match(clientSource("components/ComposerMenus.tsx"), /本对话工作区/);
+  assert.match(clientSource("lib/i18n.ts"), /"nav.allKb": "全部知识库"/);
   assert.match(app, /default_partition_id/);
 
   const scopeStart = icons.indexOf("export function ScopeFolderIcon");
@@ -1488,8 +1489,9 @@ test("composer dock equalizes height, supports arbitrary local quick-attach, and
 
   const composer = clientSource("components/ComposerBar.tsx");
   assert.match(composer, /rows=\{1\}/);
-  assert.match(composer, /选择本机文件夹…/);
-  assert.match(composer, /输入路径/);
+  const menus = clientSource("components/ComposerMenus.tsx");
+  assert.match(menus, /选择本机文件夹…/);
+  assert.match(menus, /输入路径/);
   assert.match(composer, /onAttachWorkspacePath/);
 
   const app = clientSource("App.tsx");

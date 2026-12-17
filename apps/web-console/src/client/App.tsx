@@ -100,6 +100,8 @@ import {
   formatContextTokensShort,
   resolveActiveModelContextLimit,
 } from "./lib/context-limits.ts";
+import { autoWriteScope, resolveWriteChoice } from "./lib/composer-choices.ts";
+import type { NewFolderOptions, WriteChoice } from "./lib/composer-choices.ts";
 import type {
   AnnotationStats,
   AnswerUsage,
@@ -109,7 +111,6 @@ import type {
   ChatInteractionMode,
   ChatMessage,
   ChatModelOverride,
-  ChatPermissionMode,
   CompactionCheckpoint,
   EvidenceSummary,
   HarnessSettingsSnapshot,
@@ -598,7 +599,7 @@ export function App() {
   const [modelRegistry, setModelRegistry] = useState<ModelRegistrySnapshot | null>(null);
   const [modelOverride, setModelOverride] = useState<ChatModelOverride>("auto");
   const [interactionMode, setInteractionMode] = useState<ChatInteractionMode>("chat");
-  const [permissionMode, setPermissionMode] = useState<ChatPermissionMode>("controlled_write");
+  const [writeChoice, setWriteChoice] = useState<WriteChoice | null>(null);
   const [strictGrounding, setStrictGrounding] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
@@ -652,6 +653,18 @@ export function App() {
     Boolean(session?.authenticated && session.role === "owner") ||
     (authMode === "legacy" && legacyOwner);
   const ownerView = view === "owner" && isOwner;
+  const writeScope = useMemo(
+    () => autoWriteScope(sessionId, activePartitionId, knowledgePartitions, canManageLocal && ownerView),
+    [sessionId, activePartitionId, knowledgePartitions, canManageLocal, ownerView],
+  );
+  const defaultWrite = harnessSettings?.safety.default_permission_mode ?? "controlled_write";
+  const permissionMode = resolveWriteChoice(writeChoice ?? defaultWrite, writeScope, defaultWrite);
+  useEffect(() => {
+    // Revoke a stale choice permanently, even if the previous conversation is reopened later.
+    if (writeChoice && typeof writeChoice === "object" && writeChoice.autoWriteScope !== writeScope) {
+      setWriteChoice(defaultWrite);
+    }
+  }, [writeChoice, writeScope, defaultWrite]);
   const [discoveryCount, setDiscoveryCount] = useState(0);
   useEffect(() => {
     if (!ownerView || !canManageLocal || centerView === "discovery") return;
@@ -972,7 +985,7 @@ export function App() {
       );
       if (!harnessDefaultsAppliedRef.current) {
         harnessDefaultsAppliedRef.current = true;
-        setPermissionMode(snapshot.safety.default_permission_mode);
+        setWriteChoice(current => current ?? snapshot.safety.default_permission_mode);
         setStrictGrounding(snapshot.safety.default_strict_grounding);
       }
     } catch {
@@ -1227,8 +1240,8 @@ export function App() {
     setSelectedEvidenceId(null);
     setServerRole(null);
     setAttachments([]);
+    setWriteChoice(harnessSettings?.safety.default_permission_mode ?? null);
     if (harnessSettings) {
-      setPermissionMode(harnessSettings.safety.default_permission_mode);
       setStrictGrounding(harnessSettings.safety.default_strict_grounding);
     }
     setCenterView("chat");
@@ -1292,7 +1305,7 @@ export function App() {
   );
 
   const handleQuickAttachLocalPath = useCallback(
-    async (rawPath: string, createIfMissing: boolean, indexIntoKb: boolean): Promise<boolean> => {
+    async (rawPath: string, createIfMissing: boolean, { indexIntoKb, allowWrite }: NewFolderOptions): Promise<boolean> => {
       if (!canManageLocal) return false;
       const trimmed = rawPath.trim();
       if (!trimmed) return false;
@@ -1301,7 +1314,7 @@ export function App() {
       try {
         const result = await quickAttachWorkspace({
           path: trimmed,
-          allow_owner_write: true,
+          allow_owner_write: allowWrite,
           index_into_kb: indexIntoKb,
           create_if_missing: createIfMissing,
         });
@@ -1321,19 +1334,23 @@ export function App() {
         if (!boundOk) {
           return true;
         }
+        const writable = result.workspace?.allow_owner_write ?? allowWrite;
+        const en = language === "en";
+        const access = en ? (writable ? "writable" : "read only") : (writable ? "可写" : "只读");
         if (!result.persisted) {
           showToast(
             `工作区「${displayName}」已在本次会话挂载，但写入本地配置文件失败（重启后可能需重新挂载）`,
             "error",
           );
         } else if (switchedAway) {
-          showToast(`已挂载本机目录「${displayName}」（可在工作区列表中随时切换）`);
+          showToast(en ? `Added ${displayName} · ${access}` : `已添加「${displayName}」· ${access}`);
         } else if (result.already_existed) {
-          showToast(`已切换至已有工作区「${displayName}」（新对话将默认沿用）`);
+          showToast(en ? `${displayName} already exists · Kept original access (${access}) and indexing`
+            : `「${displayName}」已存在，沿用原有权限（${access}）和索引设置`);
         } else if (indexIntoKb) {
-          showToast(`已挂载并加入知识库「${displayName}」（可读写 · 正在建立索引）`);
+          showToast(en ? `Indexing ${displayName} · ${access}` : `「${displayName}」正在建立索引 · ${access}`);
         } else {
-          showToast(`已绑定工作目录「${displayName}」（默认可读写 · 不入长期知识库索引）`);
+          showToast(en ? `${displayName} · Work only · ${access}` : `「${displayName}」仅作工作目录 · ${access}`);
         }
         return true;
       } catch (error) {
@@ -1342,11 +1359,11 @@ export function App() {
         setAttachingWorkspace(false);
       }
     },
-    [canManageLocal, handleSelectConversationPartition, loadKnowledgeOrg, showToast],
+    [canManageLocal, handleSelectConversationPartition, language, loadKnowledgeOrg, showToast],
   );
 
   const handlePickLocalWorkspaceForChat = useCallback(
-    async (indexIntoKb: boolean): Promise<boolean> => {
+    async (options: NewFolderOptions): Promise<boolean> => {
       if (!canManageLocal) return false;
       setAttachingWorkspace(true);
       try {
@@ -1356,7 +1373,7 @@ export function App() {
           showToast(picked.message || "当前环境无法弹出系统目录框，可点击「输入路径」直接填写", "info");
           return false;
         }
-        return await handleQuickAttachLocalPath(picked.path, false, indexIntoKb);
+        return await handleQuickAttachLocalPath(picked.path, false, options);
       } catch (error) {
         throw new Error(describeError(error, "打开本机文件夹选择器失败，可点击「输入路径」填写"));
       } finally {
@@ -4080,7 +4097,7 @@ export function App() {
                   onStop={stopGenerating}
                   streaming={busy}
                   canManage={ownerView}
-                  canAutoWrite={canManageLocal}
+                  canAutoWrite={writeScope !== null}
                   sendShortcut={uiPrefs.send_key === "ctrl_enter"
                     ? (language === "en" ? "Ctrl+Enter · Enter for newline" : "Ctrl+Enter 发送，Enter 换行")
                     : (language === "en" ? "Enter · Shift+Enter for newline" : "Enter 发送，Shift+Enter 换行")}
@@ -4101,8 +4118,12 @@ export function App() {
                   interactionMode={interactionMode}
                   onInteractionModeChange={setInteractionMode}
                   permissionMode={permissionMode}
-                  onPermissionModeChange={setPermissionMode}
+                  onPermissionModeChange={mode => {
+                    if (mode !== "auto_write") setWriteChoice(mode);
+                    else if (writeScope) setWriteChoice({ autoWriteScope: writeScope });
+                  }}
                   partitions={knowledgePartitions}
+                  groups={knowledgeGroups}
                   workOnlyWorkspaceIds={
                     new Set(
                       workspaces
@@ -4116,8 +4137,8 @@ export function App() {
                   canPickLocalWorkspace={canManageLocal}
                   attachingWorkspace={attachingWorkspace}
                   onPickLocalWorkspace={handlePickLocalWorkspaceForChat}
-                  onAttachWorkspacePath={(path, indexIntoKb) =>
-                    handleQuickAttachLocalPath(path, true, indexIntoKb)
+                  onAttachWorkspacePath={(path, options) =>
+                    handleQuickAttachLocalPath(path, true, options)
                   }
                   strictGrounding={strictGrounding}
                   onStrictGroundingChange={setStrictGrounding}

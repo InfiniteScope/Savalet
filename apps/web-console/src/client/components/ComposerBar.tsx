@@ -13,16 +13,19 @@ import type {
   ChatInteractionMode,
   ChatModelOverride,
   ChatPermissionMode,
+  KnowledgeGroup,
   KnowledgePartitionInfo,
   ModelRegistrySnapshot,
   SessionContextStats,
   UploadedAttachment,
 } from "../lib/types.ts";
-import { CheckIcon, ArrowUpIcon, ChevronDownIcon, FolderIcon, PlusIcon, StopIcon } from "./icons.tsx";
+import { PermissionMenu, WorkspaceMenu } from "./ComposerMenus.tsx";
+import { ArrowUpIcon, ChevronDownIcon, FolderIcon, PlusIcon, StopIcon } from "./icons.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 import { formatContextTokensShort } from "../lib/context-limits.ts";
 import { t } from "../lib/i18n.ts";
 import type { UiLanguage } from "../lib/theme.ts";
+import type { NewFolderOptions } from "../lib/composer-choices.ts";
 
 export interface ComposerBarProps {
   language?: UiLanguage;
@@ -51,6 +54,7 @@ export interface ComposerBarProps {
   permissionMode: ChatPermissionMode;
   onPermissionModeChange: (mode: ChatPermissionMode) => void;
   partitions: KnowledgePartitionInfo[];
+  groups: KnowledgeGroup[];
   /** 未入长期知识库索引、仅作工作目录（catalog-only）的工作区 ID 集合。 */
   workOnlyWorkspaceIds?: ReadonlySet<string>;
   activePartitionId: string;
@@ -59,8 +63,8 @@ export interface ComposerBarProps {
   /** 本机主人允许直接从对话工作区浮层选择/挂载任意安全本地目录。 */
   canPickLocalWorkspace?: boolean;
   attachingWorkspace?: boolean;
-  onPickLocalWorkspace?: (indexIntoKb: boolean) => Promise<boolean>;
-  onAttachWorkspacePath?: (path: string, indexIntoKb: boolean) => Promise<boolean>;
+  onPickLocalWorkspace?: (options: NewFolderOptions) => Promise<boolean>;
+  onAttachWorkspacePath?: (path: string, options: NewFolderOptions) => Promise<boolean>;
   strictGrounding: boolean;
   onStrictGroundingChange: (strict: boolean) => void;
   attachments: UploadedAttachment[];
@@ -104,6 +108,7 @@ export function ComposerBar({
   permissionMode,
   onPermissionModeChange,
   partitions,
+  groups,
   workOnlyWorkspaceIds,
   activePartitionId,
   defaultPartitionId,
@@ -125,36 +130,30 @@ export function ComposerBar({
   onManualCompact,
 }: ComposerBarProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
-  const [manualPathOpen, setManualPathOpen] = useState(false);
-  const [manualPath, setManualPath] = useState("");
-  const [manualPathError, setManualPathError] = useState<string | null>(null);
-  const [indexIntoKbOnAttach, setIndexIntoKbOnAttach] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const menuWrap = useRef<HTMLDivElement>(null);
+  const closeMenu = () => {
+    menuWrap.current?.querySelector<HTMLButtonElement>(":scope > button")?.focus({ preventScroll: true });
+    setOpenMenu(null);
+  };
   const modelButton = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (openMenu !== "workspace") {
-      setManualPathOpen(false);
-      setManualPathError(null);
-      setIndexIntoKbOnAttach(false);
-    }
-  }, [openMenu]);
-
-  useEffect(() => {
     if (!openMenu) return;
-    const onDocClick = (event: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
-        setOpenMenu(null);
-      }
+    const outside = (event: Event) => {
+      if (menuWrap.current && !menuWrap.current.contains(event.target as Node)) setOpenMenu(null);
     };
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) setOpenMenu(null);
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      event.preventDefault();
+      closeMenu();
     };
-    document.addEventListener("click", onDocClick);
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
       document.removeEventListener("keydown", onKey);
     };
   }, [openMenu]);
@@ -211,42 +210,13 @@ export function ComposerBar({
     if (file) onUploadFile(file);
   };
 
-  const handlePickLocalFolder = async () => {
-    if (!onPickLocalWorkspace || attachingWorkspace) return;
-    setManualPathError(null);
-    try {
-      const ok = await onPickLocalWorkspace(indexIntoKbOnAttach);
-      if (ok) {
-        setOpenMenu(null);
-      }
-    } catch (error) {
-      setManualPathError(error instanceof Error ? error.message : "选择本机目录失败");
-    }
-  };
-
-  const handleAttachManualPath = async () => {
-    if (!onAttachWorkspacePath || attachingWorkspace) return;
-    const trimmed = manualPath.trim();
-    if (!trimmed) {
-      setManualPathError("请输入本机文件夹路径");
-      return;
-    }
-    setManualPathError(null);
-    try {
-      const ok = await onAttachWorkspacePath(trimmed, indexIntoKbOnAttach);
-      if (ok) {
-        setManualPath("");
-        setManualPathOpen(false);
-        setOpenMenu(null);
-      }
-    } catch (error) {
-      setManualPathError(error instanceof Error ? error.message : "挂载目录失败");
-    }
-  };
+  const en = language === "en";
+  const workspaceTitle = (en ? "Choose workspace · " : "切换工作区 · ") + workspaceLabel;
+  const permissionTitle = (en ? "Write permissions · " : "写入权限 · ") + permLabel;
 
   return (
     <div className="v2-composer-dock">
-      <div className="v2-composer-layout" ref={wrapRef}>
+      <div className="v2-composer-layout">
         <form className="v2-composer-shell" onSubmit={onSubmit}>
           {attachments.length > 0 || uploadingAttachment ? (
             <div className="v2-attach-strip">
@@ -344,7 +314,7 @@ export function ComposerBar({
                     </span>
                   </button>
 
-                  <div className="v2-pop-wrap model-wrap">
+                  <div className="v2-pop-wrap model-wrap" ref={openMenu === "model" ? menuWrap : null}>
                     <button
                       ref={modelButton}
                       title={resolvedModelLabel}
@@ -408,7 +378,7 @@ export function ComposerBar({
             <div className="v2-composer-tools-right">
               {/* Compact 24px 270° Radial Context Usage Gauge -> Click opens stats & manual compact */}
               {canManage ? (
-                <div className="v2-pop-wrap">
+                <div className="v2-pop-wrap" ref={openMenu === "ctx" ? menuWrap : null}>
                   <button
                     type="button"
                     className={`v2-ctx-gauge-btn${openMenu === "ctx" ? " open" : ""}${nearLimit ? " near-limit" : ""}`}
@@ -541,276 +511,42 @@ export function ComposerBar({
           </div>
         </form>
 
-        {/* External Workspace & Write-Mode Controls (side card on wide stage, clean strip below on compact stage) */}
-        {canManage ? (
-          <div className="v2-composer-aside" aria-label="工作区与写入权限设置">
-            <div className="v2-pop-wrap v2-aside-pop-wrap">
-              <button
-                type="button"
-                disabled={streaming}
+        {canManage && (
+          <div className="v2-composer-aside" role="group" aria-label={en ? "Workspace and permissions" : "工作区与写入权限"}>
+            <div className="v2-pop-wrap v2-aside-pop-wrap" ref={openMenu === "workspace" ? menuWrap : null}>
+              <button type="button" disabled={streaming || attachingWorkspace}
                 className={`v2-pop-trigger v2-aside-trigger v2-ws-trigger${openMenu === "workspace" ? " open" : ""}${activePartition ? " active" : ""}`}
-                aria-haspopup="listbox"
-                aria-expanded={openMenu === "workspace"}
-                title={
-                  activePartition
-                    ? `当前对话工作区：${activePartition.name}（点击切换，新对话将自动记住你的常用选择）`
-                    : "当前对话范围：全部知识库（点击为本对话指定专属工作区）"
-                }
-                onClick={() => setOpenMenu(openMenu === "workspace" ? null : "workspace")}
-              >
+                aria-haspopup="dialog" aria-expanded={openMenu === "workspace"} aria-label={workspaceTitle} title={workspaceTitle}
+                onClick={() => setOpenMenu(openMenu === "workspace" ? null : "workspace")}>
                 <FolderIcon width={14} height={14} />
                 <span className="v2-ws-trigger-label">{workspaceLabel}</span>
                 <ChevronDownIcon width={13} height={13} />
               </button>
-              {openMenu === "workspace" ? (
-                <div className="v2-pop-menu v2-aside-pop-menu v2-ws-pop-menu open" role="listbox" aria-label="选择本对话工作区">
-                  <div className="v2-ws-pop-head">
-                    <span>本对话工作区</span>
-                    <span className="v2-ws-pop-sub">切换后自动记住为新对话默认</span>
-                  </div>
-                  <div className="v2-ws-pop-list">
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={!activePartition}
-                      className={!activePartition ? "v2-pop-item selected" : "v2-pop-item"}
-                      onClick={() => {
-                        onSelectPartition("");
-                        setOpenMenu(null);
-                      }}
-                    >
-                      <span className="v2-pop-item-info">
-                        <span className="v2-pop-item-title">
-                          全部知识库
-                          {defaultPartitionId === null ? (
-                            <span className="v2-ws-mem-badge">默认</span>
-                          ) : null}
-                        </span>
-                        <span className="v2-pop-item-desc">
-                          跨所有目录检索 · 新建笔记默认存至本地笔记库
-                        </span>
-                      </span>
-                      <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
-                    </button>
-                    {partitions.map((partition) => {
-                      const isDefaultNotes = partition.roots.some((r) => r.is_default_notes);
-                      const isWorkOnly =
-                        partition.roots.length > 0 &&
-                        Boolean(workOnlyWorkspaceIds) &&
-                        partition.roots.every((r) => workOnlyWorkspaceIds!.has(r.workspace_id));
-                      const hasWritable =
-                        !partition.protected && partition.roots.some((r) => r.allow_owner_write);
-                      const statusTag = isDefaultNotes
-                        ? "默认笔记区"
-                        : isWorkOnly
-                          ? hasWritable
-                            ? "工作目录 · 可写"
-                            : "工作目录 · 只读"
-                          : hasWritable
-                            ? "可修订"
-                            : "只读";
-                      const isSelected = activePartitionId === partition.id;
-                      const isRemembered = defaultPartitionId === partition.id;
-                      return (
-                        <button
-                          key={partition.id}
-                          type="button"
-                          role="option"
-                          aria-selected={isSelected}
-                          className={isSelected ? "v2-pop-item selected" : "v2-pop-item"}
-                          onClick={() => {
-                            onSelectPartition(partition.id);
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span className="v2-pop-item-info">
-                            <span className="v2-pop-item-title">
-                              <span className="v2-ws-opt-name">{partition.name}</span>
-                              <span
-                                className={
-                                  isDefaultNotes || hasWritable
-                                    ? "v2-ws-status-tag writable"
-                                    : "v2-ws-status-tag"
-                                }
-                              >
-                                {statusTag}
-                              </span>
-                              {isRemembered ? <span className="v2-ws-mem-badge">默认</span> : null}
-                            </span>
-                            <span className="v2-pop-item-desc">
-                              {isWorkOnly
-                                ? `${partition.roots.length} 目录 · 仅作工作目录（不入长期知识库索引）`
-                                : `${partition.roots.length} 目录 · 已索引 ${partition.indexed_count}/${partition.file_count} 文档`}
-                            </span>
-                          </span>
-                          <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {canPickLocalWorkspace ? (
-                    <div className="v2-ws-pop-footer">
-                      <label className="v2-ws-write-opt">
-                        <input
-                          type="checkbox"
-                          checked={indexIntoKbOnAttach}
-                          disabled={attachingWorkspace}
-                          onChange={(event) => setIndexIntoKbOnAttach(event.target.checked)}
-                        />
-                        <span>同时加入长期知识库并建立索引（默认仅作可读写工作目录）</span>
-                      </label>
-                      <div className="v2-ws-pop-actions">
-                        <button
-                          type="button"
-                          className="v2-ws-pick-btn"
-                          disabled={attachingWorkspace}
-                          onClick={() => void handlePickLocalFolder()}
-                        >
-                          <PlusIcon width={13} height={13} />
-                          <span>{attachingWorkspace ? "挂载中…" : "选择本机文件夹…"}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className={manualPathOpen ? "v2-ws-path-toggle active" : "v2-ws-path-toggle"}
-                          disabled={attachingWorkspace}
-                          onClick={() => {
-                            setManualPathOpen((prev) => !prev);
-                            setManualPathError(null);
-                          }}
-                        >
-                          输入路径
-                        </button>
-                      </div>
-                      {manualPathOpen ? (
-                        <div className="v2-ws-manual-row">
-                          <input
-                            type="text"
-                            className="v2-ws-manual-input"
-                            value={manualPath}
-                            disabled={attachingWorkspace}
-                            placeholder="如 D:\Savalet\my-project"
-                            aria-label="输入本机文件夹路径"
-                            onChange={(event) => {
-                              setManualPath(event.target.value);
-                              if (manualPathError) setManualPathError(null);
-                            }}
-                            onKeyDown={(event) => {
-                              if (
-                                event.key === "Enter" &&
-                                !event.nativeEvent.isComposing &&
-                                event.keyCode !== 229
-                              ) {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                void handleAttachManualPath();
-                              }
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="v2-ws-manual-submit"
-                            disabled={attachingWorkspace || manualPath.trim().length === 0}
-                            onClick={() => void handleAttachManualPath()}
-                          >
-                            绑定
-                          </button>
-                        </div>
-                      ) : null}
-                      {manualPathError ? (
-                        <div className="v2-ws-pop-err" role="alert">
-                          {manualPathError}
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
+              {openMenu === "workspace" && !streaming && (
+                <WorkspaceMenu language={language} partitions={partitions} groups={groups} activeId={activePartitionId}
+                  defaultId={defaultPartitionId} workOnlyIds={workOnlyWorkspaceIds} onSelect={onSelectPartition}
+                  allowWriteByDefault={permissionMode !== "read_only"}
+                  onClose={closeMenu} attaching={!!attachingWorkspace}
+                  pick={canPickLocalWorkspace ? onPickLocalWorkspace : undefined}
+                  attach={canPickLocalWorkspace ? onAttachWorkspacePath : undefined}/>
+              )}
             </div>
-
-            <div className="v2-pop-wrap v2-aside-pop-wrap">
-              <button
-                type="button"
-                disabled={streaming}
+            <div className="v2-pop-wrap v2-aside-pop-wrap" ref={openMenu === "perm" ? menuWrap : null}>
+              <button type="button" disabled={streaming || attachingWorkspace}
                 className={`v2-pop-trigger v2-aside-trigger${openMenu === "perm" ? " open" : ""}${permissionMode === "read_only" ? " readonly-warn" : ""}${permissionMode === "auto_write" && canAutoWrite ? " auto-write-warn" : ""}`}
-                aria-haspopup="listbox"
-                aria-expanded={openMenu === "perm"}
-                onClick={() => setOpenMenu(openMenu === "perm" ? null : "perm")}
-              >
+                aria-label={permissionTitle} title={permissionTitle}
+                aria-haspopup="listbox" aria-expanded={openMenu === "perm"}
+                onClick={() => setOpenMenu(openMenu === "perm" ? null : "perm")}>
                 <span className="v2-ws-trigger-label">{permLabel}</span>
                 <ChevronDownIcon width={13} height={13} />
               </button>
-              {openMenu === "perm" ? (
-                <div className="v2-pop-menu v2-aside-pop-menu v2-perm-pop-menu open" role="listbox" aria-label="本轮写入权限">
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={permissionMode === "controlled_write"}
-                    className={
-                      permissionMode === "controlled_write" ? "v2-pop-item selected" : "v2-pop-item"
-                    }
-                    onClick={() => {
-                      onPermissionModeChange("controlled_write");
-                      setOpenMenu(null);
-                    }}
-                  >
-                    <span className="v2-pop-item-info">
-                      <span className="v2-pop-item-title">受控写入 · 逐次确认</span>
-                      <span className="v2-pop-item-desc">
-                        向已授权可写目录发起笔记/纯文本源码提案，每次写盘前强制人工确认
-                      </span>
-                    </span>
-                    <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
-                  </button>
-                  {canAutoWrite ? (
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={permissionMode === "auto_write"}
-                      className={
-                        permissionMode === "auto_write" ? "v2-pop-item selected" : "v2-pop-item"
-                      }
-                      onClick={() => {
-                        onPermissionModeChange("auto_write");
-                        setOpenMenu(null);
-                      }}
-                    >
-                      <span className="v2-pop-item-info">
-                        <span className="v2-pop-item-title">
-                          自动写入 · Auto
-                          <span className="v2-auto-badge">Bypass</span>
-                        </span>
-                        <span className="v2-pop-item-desc">
-                          对已授权可写目录的笔记与纯文本源码免确认直接落盘并留备份；仍禁止删文件、写敏感配置与改只读目录
-                        </span>
-                      </span>
-                      <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={permissionMode === "read_only"}
-                    className={
-                      permissionMode === "read_only" ? "v2-pop-item selected" : "v2-pop-item"
-                    }
-                    onClick={() => {
-                      onPermissionModeChange("read_only");
-                      setOpenMenu(null);
-                    }}
-                  >
-                    <span className="v2-pop-item-info">
-                      <span className="v2-pop-item-title">严格只读</span>
-                      <span className="v2-pop-item-desc">
-                        本轮禁止一切写入提案与隐式画像提炼，仅检索与回答
-                      </span>
-                    </span>
-                    <span className="v2-pop-check"><CheckIcon width={14} height={14}/></span>
-                  </button>
-                </div>
-              ) : null}
+              {openMenu === "perm" && !streaming && (
+                <PermissionMenu language={language} mode={permissionMode} canAutoWrite={canAutoWrite} all={!activePartitionId}
+                  onSelect={mode => { onPermissionModeChange(mode); closeMenu(); }}/>
+              )}
             </div>
           </div>
-        ) : null}
+        )}
       </div>
     </div>
   );
