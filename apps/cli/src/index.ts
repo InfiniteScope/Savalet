@@ -1259,7 +1259,7 @@ async function commandExportPack(
     });
 
     if (outDir.length > 0) {
-      const written = writeContextPackToDir(pack, outDir);
+      const written = writeContextPackToDir(pack, outDir, { workspaces: ctx.config.workspaces, cwd: ctx.root_dir });
       if (formatRaw === "json") {
         io.out(JSON.stringify({ stats: pack.stats, ...written }, null, 2));
       } else {

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createMockSavaletdClient, type FileRecord, type RequestContext } from "@savalet/contracts";
+import { createMockSavaletdClient, type FileRecord, type RequestContext, type UserProfileEntry } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import { createCorpusProfileService } from "@savalet/profile-corpus";
 import { createUserProfileService } from "@savalet/profile-user";
@@ -149,6 +149,45 @@ test("compileContextPack builds PROFILE.md, MAP.md, digests and combined markdow
   assert.equal(existsSync(join(exportDir, "MANIFEST.json")), true);
 });
 
+test("a single profile snapshot separates workspace keys and omits expired, unconfirmed and inferred statistics", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-profile-pack-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const user = createUserProfileService({ storage_path: join(dir, "profile.json") });
+  const entry = (scope: string, value: string, extra: Partial<UserProfileEntry> = {}): UserProfileEntry => ({
+    entry_id: value, scope, value, key: "output_order", category: "communication", user_id: "owner",
+    origin: "explicit", status: "active", visibility: "owner-private", updated_at: "2026-10-01", ...extra,
+  } as UserProfileEntry);
+  let reads = 0;
+  user.listEntries = async () => {
+    reads += 1;
+    return [
+      entry("global", "用中文回复"), entry("ws:a", "先给公式"), entry("ws:b", "先解释图例"),
+      entry("domain:robotics", "先列出传感器约束"), entry("domain:writing", "先给提纲", { status: "draft" }),
+      entry("domain:ai_agent", "过期兴趣", { category: "interest", key: "interest_recent_old" }),
+      entry("domain:ai_agent", "长期深耕的核心方向是工业控制", { origin: "inferred" }),
+      entry("ws:hidden", "未授权范围"), entry("global", "其他人", { user_id: "another" }),
+    ];
+  };
+  const options = {
+    ipc: createMockSavaletdClient(), profile_user: user, allowed_scopes: ["global", "ws:a", "ws:b"],
+    now: () => new Date("2026-12-01T00:00:00Z"),
+  };
+  const all = await compileContextPack(options);
+  assert.equal(reads, 1);
+  assert.equal(all.stats.profile_entries_count, 4);
+  assert.match(all.combined_markdown, /【工作区 a】先给公式/);
+  assert.match(all.combined_markdown, /【工作区 b】先解释图例/);
+  assert.match(all.combined_markdown, /【robotics】先列出传感器约束/);
+  assert.doesNotMatch(all.combined_markdown, /先给提纲|过期兴趣|长期深耕|未授权范围|其他人|output_order/);
+  const focused = await compileContextPack({ ...options, domain: "writing", include_drafts: true });
+  assert.equal(focused.stats.profile_entries_count, 2);
+  assert.match(focused.combined_markdown, /待确认，暂不采用 .*先给提纲/);
+  assert.doesNotMatch(focused.combined_markdown, /传感器|公式|图例/);
+  user.listEntries = async () => { throw new Error("sensitive path"); };
+  await assert.rejects(compileContextPack(options), (error: unknown) =>
+    error instanceof ContextPackError && error.code === "PROFILE_UNAVAILABLE" && !error.message.includes("sensitive"));
+});
+
 test("context pack verifies cached summaries, balances roots and distinguishes indexed documents from files", async (t) => {
   const data_dir = mkdtempSync(join(tmpdir(), "savalet-ctxpack-cache-"));
   t.after(() => rmSync(data_dir, { recursive: true, force: true }));
@@ -209,6 +248,74 @@ test("context pack verifies cached summaries, balances roots and distinguishes i
   assert.match(partial.combined_markdown, /1 个目录暂时无法读取/);
   assert.match(partial.combined_markdown, /ws_b\/notes\/last.md/);
   assert.equal(llm.callCount, 0);
+});
+
+test("a pack refresh preflights every destination, preserves user notes and blocks linked or public roots", async (t) => {
+  const dir = mkdtempSync(join(realpathSync.native(tmpdir()), "savalet-pack-guard-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const scope = "ws:private";
+  const workspace = "ws_private";
+  const options = {
+    allowed_scopes: [scope], ipc: createMockSavaletdClient(),
+    partitions: [{
+      id: "p1", scope, name: "Research", group_id: null, created_at: "", updated_at: "",
+      roots: [{ workspace_id: workspace, path: dir, name: "notes", added_at: "", allow_owner_write: true }],
+    }],
+  };
+  const pack = await compileContextPack({ ...options, now: () => new Date("2026-09-01T00:00:00Z") });
+  const newer = await compileContextPack({ ...options, now: () => new Date("2026-09-02T00:00:00Z") });
+  const changed = (error: unknown) => error instanceof ContextPackError && error.status === 409;
+  const blocked = (error: unknown) => error instanceof ContextPackError && error.code === "FORBIDDEN_TARGET_DIR";
+  const write = (target: string) => writeContextPackToDir(pack, target);
+  const profile = "PROFILE.md", map = "MAP.md", sentinel = "留给我自己的笔记";
+  for (const [name, file] of [["conflict", map], ["unmanaged", profile], ["foreign-manifest", "MANIFEST.json"]]) {
+    const target = join(dir, name);
+    mkdirSync(target);
+    writeFileSync(join(target, file), sentinel);
+    assert.throws(() => write(target), changed);
+    assert.deepEqual(readdirSync(target), [file]);
+    assert.equal(readFileSync(join(target, file), "utf8"), sentinel);
+  }
+  const refresh = join(dir, "refresh");
+  write(refresh);
+  writeContextPackToDir(newer, refresh);
+  const previous = readFileSync(join(refresh, profile), "utf8");
+  assert.match(previous, /2026-09-02/);
+  const digest = pack.files.find(file => file.rel_path.startsWith("digests/"))!.rel_path;
+  const smaller = await compileContextPack({ ...options, partitions: [] });
+  assert.throws(() => writeContextPackToDir(smaller, refresh), changed);
+  assert.ok(existsSync(join(refresh, digest)));
+  writeFileSync(join(refresh, digest), sentinel);
+  assert.throws(() => write(refresh), changed);
+  assert.equal(readFileSync(join(refresh, digest), "utf8"), sentinel);
+  assert.equal(readFileSync(join(refresh, profile), "utf8"), previous);
+
+  const outside = join(dir, "separate"), linked = join(dir, "linked");
+  mkdirSync(outside);
+  mkdirSync(linked);
+  symlinkSync(outside, join(linked, "digests"), process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => write(linked), blocked);
+  assert.throws(() => write(join(linked, "digests", "subdir")), blocked);
+  assert.deepEqual(readdirSync(outside), []);
+  assert.deepEqual(readdirSync(linked), ["digests"]);
+  const hard = join(dir, "hard");
+  mkdirSync(hard);
+  writeFileSync(join(outside, "private.md"), sentinel);
+  linkSync(join(outside, "private.md"), join(hard, profile));
+  assert.throws(() => write(hard), changed);
+  assert.equal(readFileSync(join(outside, "private.md"), "utf8"), sentinel);
+
+  const blog = join(dir, "blog");
+  const location = { cwd: dir, workspaces: [{ id: "blog", path: "./blog", visibility: "blog-public:news" }] };
+  assert.throws(() => writeContextPackToDir(pack, join(blog, "export"), location), blocked);
+  assert.throws(() => writeContextPackToDir(pack, dir, location), blocked);
+  assert.equal(existsSync(blog), false);
+  for (const rel_path of ["custom.md", "../notes.md", "digests/../MAP.md", "digests/con.md", "digests/x.json", profile]) {
+    assert.throws(() => writeContextPackToDir({
+      files: [...pack.files, { rel_path, content: "x", bytes: 1 }],
+    }, join(dir, "invalid")), (e: unknown) => e instanceof ContextPackError && e.code === "INVALID_PACK_PATH");
+    assert.equal(existsSync(join(dir, "invalid")), false);
+  }
 });
 
 test("validateContextPackTargetDir blocks filesystem roots and home root", () => {
@@ -307,6 +414,12 @@ test("server exposes owner-only /api/admin/context-pack/preview and /export endp
 
   // Export to isolated temp subdirectory
   const outDir = join(dir, "exported-pack");
+  const proxied = await fetch(`${baseUrl}/api/admin/context-pack/export`, {
+    method: "POST", headers: { ...authHeaders, "X-Forwarded-For": "127.0.0.1" },
+    body: JSON.stringify({ target_dir: outDir }),
+  });
+  assert.equal(proxied.status, 403);
+  assert.equal(existsSync(outDir), false);
   const exportRes = await fetch(`${baseUrl}/api/admin/context-pack/export`, {
     method: "POST",
     headers: authHeaders,
@@ -316,4 +429,11 @@ test("server exposes owner-only /api/admin/context-pack/preview and /export endp
   assert.equal(existsSync(join(outDir, "PROFILE.md")), true);
   assert.equal(existsSync(join(outDir, "MAP.md")), true);
   assert.equal(existsSync(join(outDir, "MANIFEST.json")), true);
+  writeFileSync(join(outDir, "PROFILE.md"), "my notes");
+  const repeat = await fetch(`${baseUrl}/api/admin/context-pack/export`, {
+    method: "POST", headers: authHeaders, body: JSON.stringify({ target_dir: outDir }),
+  });
+  assert.equal(repeat.status, 409);
+  assert.match(await repeat.text(), /CONTEXT_PACK_CONFLICT/);
+  assert.equal(readFileSync(join(outDir, "PROFILE.md"), "utf8"), "my notes");
 });

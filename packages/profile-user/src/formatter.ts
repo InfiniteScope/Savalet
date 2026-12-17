@@ -162,6 +162,13 @@ export function cleanScopeList(scopes: readonly string[]): string[] {
 
 /** Markdown 面向协作者，原始记录和来源保留在主人导出的 entries 中。 */
 export function buildAgentProfileMarkdown(exported: UserProfileExport): string {
+  return buildAgentProfileBrief(exported).markdown;
+}
+
+/** Count only the entries actually shown to the collaborator. */
+export function buildAgentProfileBrief(
+  exported: Pick<UserProfileExport, "scope_filter" | "exported_at" | "entries" | "user_id" | "include_drafts">,
+): { markdown: string; entryCount: number } {
   const scopes = cleanScopeList(exported.scope_filter);
   const domains = scopes.filter(isDomainScope);
   const focus = domains.length === 1 ? domains[0] : undefined;
@@ -182,17 +189,18 @@ export function buildAgentProfileMarkdown(exported: UserProfileExport): string {
     CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category));
   for (const item of ordered) {
     const value = preferenceText(item);
-    const key = value.toLowerCase().replace(/[。.!！]+$/, "");
-    if (!key || seen.has(key)) continue;
+    const text = value.toLowerCase().replace(/[。.!！]+$/, "");
+    const key = item.scope + "\0" + text;
+    if (!text || seen.has(key)) continue;
     seen.add(key);
     const prefix = item.scope !== "global" && item.scope !== focus
       ? "【" + getDomainShortLabel(item.scope) + "】" : "";
     const pending = item.status === "draft" ? "待确认，暂不采用 · " : "";
     lines.push("- " + pending + prefix + value);
   }
-  if (!seen.size) return "";
+  if (!seen.size) return { markdown: "", entryCount: 0 };
   lines.splice(1, 0, "", "这次有具体要求时，以这次为准。", "");
-  return lines.join("\n");
+  return { markdown: lines.join("\n"), entryCount: seen.size };
 }
 
 const DEFAULT_PROMPT_BUDGET_CHARS = 1600;

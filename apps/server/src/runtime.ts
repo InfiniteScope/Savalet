@@ -26,7 +26,7 @@ import type { CorpusProfileService } from "@savalet/profile-corpus";
 import type { UserProfileService } from "@savalet/profile-user";
 import type { WebToolsService } from "@savalet/web-tools";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
-import { noteScopeForWorkspace, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
+import { isPublicWorkspace, noteScopeForWorkspace, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
 import { HARNESS_DOCK_PLUGIN_ID } from "./desktop-bridge.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
@@ -167,9 +167,7 @@ export async function createDefaultAppServices(
   return services;
 }
 
-export function isPublicWorkspace(visibility: string): boolean {
-  return visibility === "blog-public" || visibility.startsWith("blog-public:");
-}
+export { isPublicWorkspace };
 
 export function isWorkspaceOwnerWritable(workspace: WorkspaceConfig): boolean {
   return workspace.allow_owner_write && !isPublicWorkspace(workspace.visibility);

@@ -218,6 +218,7 @@ export {
 } from "./service.ts";
 export type { UserProfileErrorCode } from "./service.ts";
 export {
+  buildAgentProfileBrief,
   buildAgentProfileMarkdown,
   CATEGORY_TITLES,
   formatPromptProfileSnapshot,

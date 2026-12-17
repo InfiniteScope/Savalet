@@ -4,11 +4,9 @@ import { Discovery, interestWeights } from "./discovery.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -17,7 +15,11 @@ import {
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, platform, tmpdir } from "node:os";
-import { basename, dirname, join, parse as parsePath, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+  isPreviewSensitiveFile, pathsOverlap, realPathOrSelf, resolveNotesDirectory,
+  resolveWorkspaceDirectory, workspacePathKey,
+} from "./local-directory.ts";
 import {
   IpcClientError,
   USER_PROFILE_CATEGORIES,
@@ -676,149 +678,12 @@ const DEFAULT_NOTES_VISIBILITY = "ws:local_notes";
 const DEFAULT_NOTES_REQUIRED_MESSAGE =
   "默认笔记产出目录需保持可写状态，如需更换位置请前往「设置 → 存储与数据」。";
 
-type WorkspaceDirectoryResult =
-  | { ok: true; path: string }
-  | { ok: false; error: "INVALID_ARGUMENTS" | "PATH_FORBIDDEN" };
-
-function workspacePathKey(path: string): string {
-  return platform() === "win32" ? path.toLowerCase() : path;
-}
-
-function pathsOverlap(first: string, second: string): boolean {
-  const a = workspacePathKey(resolve(first)).replace(/[\\/]+$/, "");
-  const b = workspacePathKey(resolve(second)).replace(/[\\/]+$/, "");
-  if (a === b) return true;
-  return a.startsWith(`${b}${sep}`) || b.startsWith(`${a}${sep}`);
-}
-
-function realPathOrSelf(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return path;
-  }
-}
 
 function hasProxyHeaders(req: IncomingMessage): boolean {
   return Object.keys(req.headers).some((header) =>
     header === "forwarded" || header === "x-real-ip" || header.startsWith("x-forwarded-"));
 }
 
-const SENSITIVE_NOTES_COMPONENTS = new Set([
-  ".ssh", ".aws", ".gnupg", ".git", ".hg", ".svn", ".kube", ".docker", ".azure", "node_modules",
-]);
-const POSIX_SYSTEM_ROOTS = new Set([
-  "bin", "boot", "dev", "etc", "lib", "lib64", "proc", "root", "run", "sbin", "sys", "usr",
-]);
-const WINDOWS_SYSTEM_ROOTS = new Set([
-  "windows", "winnt", "program files", "program files (x86)", "programdata", "system volume information", "$recycle.bin",
-]);
-
-function isForbiddenNotesDirectory(path: string, forbidHomeAncestors: boolean): boolean {
-  const root = parsePath(path).root;
-  if (path === root) return true;
-  const key = workspacePathKey(path);
-  for (const home of [homedir(), process.env.HOME, process.env.USERPROFILE]) {
-    if (!home) continue;
-    const absoluteHome = resolve(home);
-    const homeKeys = [absoluteHome, realPathOrSelf(absoluteHome)].map(workspacePathKey);
-    if (homeKeys.some((homeKey) => key === homeKey || (forbidHomeAncestors && homeKey.startsWith(key + sep)))) {
-      return true;
-    }
-  }
-
-  const parts = path.slice(root.length).toLowerCase().split(sep);
-  if (parts.some((part, index) => SENSITIVE_NOTES_COMPONENTS.has(part) || isPreviewSensitiveFile(part) ||
-      (part === ".savalet" && (parts[index + 1] !== "workspaces" || index + 2 >= parts.length)))) {
-    return true;
-  }
-  const first = parts[0] ?? "";
-  if (platform() === "win32") {
-    return WINDOWS_SYSTEM_ROOTS.has(first) || parts.some((part) =>
-      /[:<>"|?*\x00-\x1f]|[ .]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(part),
-    );
-  }
-  return POSIX_SYSTEM_ROOTS.has(first) ||
-    (first === "private" && (parts[1] === "etc" || parts[1] === "var" && parts[2] === "db"));
-}
-
-function resolveNotesDirectory(
-  absolute: string,
-  { allowMissing = false, forbidHomeAncestors = false } = {},
-): WorkspaceDirectoryResult {
-  if (isForbiddenNotesDirectory(absolute, forbidHomeAncestors)) return { ok: false, error: "PATH_FORBIDDEN" };
-
-  try {
-    // Check the nearest existing ancestor before a caller creates any missing components.
-    let ancestor = absolute;
-    let info = lstatSync(ancestor, { throwIfNoEntry: false });
-    while (!info) {
-      const parent = dirname(ancestor);
-      if (parent === ancestor) return { ok: false, error: "INVALID_ARGUMENTS" };
-      ancestor = parent;
-      info = lstatSync(ancestor, { throwIfNoEntry: false });
-    }
-    if (info.isSymbolicLink()) return { ok: false, error: "PATH_FORBIDDEN" };
-    if (!info.isDirectory()) return { ok: false, error: "INVALID_ARGUMENTS" };
-    const canonical = realpathSync.native(ancestor);
-    if (workspacePathKey(canonical) !== workspacePathKey(ancestor)) {
-      return { ok: false, error: "PATH_FORBIDDEN" };
-    }
-    if (!allowMissing && ancestor !== absolute) return { ok: false, error: "INVALID_ARGUMENTS" };
-    return { ok: true, path: absolute };
-  } catch {
-    return { ok: false, error: "INVALID_ARGUMENTS" };
-  }
-}
-
-function resolveWorkspaceDirectory(
-  input: unknown,
-  cwd: string,
-  mode: "existing" | "notes-output" | "quick-attach" = "existing",
-  allowMissing = mode === "notes-output",
-): WorkspaceDirectoryResult {
-  if (typeof input !== "string" || input.trim().length === 0 || input.includes("\0")) {
-    return { ok: false, error: "INVALID_ARGUMENTS" };
-  }
-  const absolute = resolve(cwd, input.trim());
-  if (mode !== "existing") {
-    if (platform() === "win32" &&
-        (/^\\\\[?.]\\/.test(absolute) || /^[a-z]:(?![\\/])/i.test(input.trim()))) {
-      return { ok: false, error: "PATH_FORBIDDEN" };
-    }
-    if (mode === "quick-attach" && platform() === "win32" && absolute.startsWith("\\\\")) {
-      return { ok: false, error: "PATH_FORBIDDEN" };
-    }
-    return resolveNotesDirectory(absolute, { allowMissing, forbidHomeAncestors: mode === "quick-attach" });
-  }
-  const canonical = realPathOrSelf(absolute);
-  let stats;
-  try {
-    stats = statSync(canonical);
-  } catch {
-    return { ok: false, error: "INVALID_ARGUMENTS" };
-  }
-  if (!stats.isDirectory()) return { ok: false, error: "INVALID_ARGUMENTS" };
-
-  const normalized = canonical.replace(/[\\/]+$/, "");
-  const root = parsePath(canonical).root.replace(/[\\/]+$/, "");
-  if (normalized.length === 0 || normalized === root) {
-    return { ok: false, error: "PATH_FORBIDDEN" };
-  }
-  let home = "";
-  try {
-    home = realpathSync.native(homedir()).replace(/[\\/]+$/, "");
-  } catch {
-    home = resolve(homedir()).replace(/[\\/]+$/, "");
-  }
-  const caseInsensitive = platform() === "win32" || platform() === "darwin";
-  const equals = (a: string, b: string): boolean =>
-    caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
-  if (home.length > 0 && equals(normalized, home)) {
-    return { ok: false, error: "PATH_FORBIDDEN" };
-  }
-  return { ok: true, path: canonical };
-}
 
 const PREVIEW_IGNORED_DIRS = new Set([
   ".git",
@@ -839,17 +704,6 @@ const PREVIEW_IGNORED_DIRS = new Set([
   "venv",
 ]);
 
-function isPreviewSensitiveFile(name: string): boolean {
-  const lower = name.toLowerCase();
-  return (
-    lower === ".env" ||
-    lower.startsWith(".env.") ||
-    lower.endsWith(".pem") ||
-    lower.endsWith(".key") ||
-    lower.endsWith(".p12") ||
-    lower.endsWith(".pfx")
-  );
-}
 
 const LARGE_FILE_THRESHOLD_BYTES = 2 * 1024 * 1024;
 const DENSE_DATA_LARGE_THRESHOLD_BYTES = 512 * 1024;
@@ -6726,6 +6580,10 @@ export async function createSavaletServer(
 
     if (path === "/api/admin/context-pack/export") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!isDirectLoopback(req) || hasProxyHeaders(req) ||
+          (authenticateOwner(req).method === "session_cookie" && !isSameOriginStateChange(req))) {
+        return sendFailure(res, 403, "ACTION_FORBIDDEN", { message: "仅本机直连可写入导出目录。可改为下载简报。" });
+      }
       const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
       if (!body.ok || !body.value) {
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
@@ -6751,7 +6609,7 @@ export async function createSavaletServer(
           source_mode: "daemon",
           now: clock,
         });
-        const written = writeContextPackToDir(pack, targetDir);
+        const written = writeContextPackToDir(pack, targetDir, { workspaces: config.workspaces, cwd });
         emitLog("info", "context_pack_exported", `已导出静态上下文镜像（${written.written_files.length} 个文件）`, {
           files_count: written.written_files.length,
           total_bytes: written.total_bytes,

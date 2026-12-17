@@ -956,6 +956,10 @@ export function workspaceRoot(
   return resolve(cwd, workspace.path);
 }
 
+export function isPublicWorkspace(visibility: string): boolean {
+  return visibility === "blog-public" || visibility.startsWith("blog-public:");
+}
+
 /**
  * 计算受控写入使用的作用域：优先 `ws:<id>`，否则使用工作区 visibility。
  * blog-public 工作区永远返回 null。
@@ -966,7 +970,7 @@ export function noteScopeForWorkspace(
 ): string | null {
   const workspace = config.workspaces.find((item) => item.id === workspaceId);
   if (!workspace || !workspace.allow_owner_write) return null;
-  if (workspace.visibility === "blog-public" || workspace.visibility.startsWith("blog-public:")) {
+  if (isPublicWorkspace(workspace.visibility)) {
     return null;
   }
   if (workspace.visibility.startsWith("ws:")) return workspace.visibility;

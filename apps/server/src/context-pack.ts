@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, parse, resolve, sep } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  CONTEXT_PACK_SCHEMA_VERSION, ContextPackError, manifestContent, type ContextPackFile,
+} from "./context-pack-writer.ts";
 import type {
   CatalogCount,
   CorpusProfile,
@@ -9,11 +11,10 @@ import type {
   KnowledgePartition,
   RequestContext,
   SavaletdClient,
-  UserProfileExport,
 } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
 import type { CorpusProfileService } from "@savalet/profile-corpus";
-import type { UserProfileService } from "@savalet/profile-user";
+import { buildAgentProfileBrief, isDomainScope, PROFILE_DOMAIN_SPECS, type UserProfileService } from "@savalet/profile-user";
 
 /**
  * 方案三：静态上下文镜像（Static Context Pack）纯程序化编译器（0 LLM 调用）。
@@ -30,23 +31,12 @@ import type { UserProfileService } from "@savalet/profile-user";
  * - 导出写盘只覆盖自身清单中的 4 类文件，绝不删除目标目录内任何已有无关文件，并拒绝写入磁盘根或系统目录。
  */
 
-export const CONTEXT_PACK_SCHEMA_VERSION = "savalet.context_pack.v1" as const;
-
-export const CONTEXT_PACK_DOMAINS = [
-  { key: "open_source", label: "开源项目与软件工程" },
-  { key: "math_modeling", label: "数学建模与科研分析" },
-  { key: "ai_agent", label: "AI / Agent / RAG 研发" },
-  { key: "design_ui", label: "前端交互与视觉设计" },
-  { key: "writing", label: "文档写作与知识整理" },
-  { key: "casual_chat", label: "日常闲聊与通识探索" },
-] as const;
-
-export interface ContextPackFile {
-  rel_path: string;
-  content: string;
-  bytes: number;
-}
-
+export {
+  CONTEXT_PACK_SCHEMA_VERSION, ContextPackError, validateContextPackTargetDir, writeContextPackToDir,
+  type ContextPackFile, type WriteContextPackResult,
+} from "./context-pack-writer.ts";
+export const CONTEXT_PACK_DOMAINS = PROFILE_DOMAIN_SPECS.filter(spec => spec.scope !== "global")
+  .map(({ slug, label }) => ({ key: slug, label }));
 export interface ContextPackStats {
   groups_count: number;
   partitions_count: number;
@@ -83,23 +73,6 @@ export interface CompileContextPackOptions {
   now?: () => Date;
 }
 
-export interface WriteContextPackResult {
-  target_dir: string;
-  written_files: Array<{ rel_path: string; bytes: number }>;
-  total_bytes: number;
-}
-
-export class ContextPackError extends Error {
-  readonly code: string;
-  readonly status: number;
-
-  constructor(code: string, message: string, status = 400) {
-    super(message);
-    this.name = "ContextPackError";
-    this.code = code;
-    this.status = status;
-  }
-}
 
 function estimateTokens(text: string): number {
   let ascii = 0;
@@ -268,97 +241,32 @@ async function compileProfileMarkdown(
   includeDrafts: boolean,
   nowIso: string,
 ): Promise<{ markdown: string; entryCount: number }> {
-  if (!profileUser) {
-    return {
-      markdown: [
-        "# Savalet 用户偏好画像（PROFILE）",
-        `> 生成时间：${nowIso}`,
-        "",
-        "（当前未启用或暂无已保存的用户偏好画像）",
-        "",
-      ].join("\n"),
-      entryCount: 0,
-    };
-  }
-
-  const lines: string[] = [
+  // One owner-scoped snapshot keeps each workspace's same-key preferences
+  // separate. Export formatting drops statistics, expired interests and duplicates.
+  const entries = profileUser
+    ? await profileUser.listEntries(ctx, includeDrafts ? {} : { status: "active" }).catch(() => {
+      throw new ContextPackError("PROFILE_UNAVAILABLE", "无法读取当前画像，请稍后重试。", 503);
+    })
+    : [];
+  const focus = domainFilter && domainFilter !== "global" ? "domain:" + domainFilter : undefined;
+  const brief = buildAgentProfileBrief({
+    user_id: ctx.viewer.user_id,
+    exported_at: nowIso,
+    scope_filter: focus ? ["global", focus] : ["global"],
+    include_drafts: includeDrafts,
+    entries: entries.filter(({ scope }) => scope === "global" || (domainFilter
+      ? scope === focus
+      : isDomainScope(scope) || (scope.startsWith("ws:") && allowedScopes.includes(scope)))),
+  });
+  const markdown = [
     "# Savalet 用户偏好画像（PROFILE）",
-    `> 生成时间：${nowIso} · 模式：${includeDrafts ? "包含待审核草稿" : "仅已生效（active）偏好"}`,
-    "> 用途：可直接粘贴为外部 Agent 系统提示词，或放入 Claude / ChatGPT / Gemini Projects 知识文件。",
+    `> ${nowIso} · ${includeDrafts ? "包含待确认草稿，仅供核对" : "仅含生效偏好"}`,
     "",
-  ];
-  const seenIds = new Set<string>();
-
-  const exportBlock = async (scopeFilter: string[]): Promise<UserProfileExport | null> => {
-    try {
-      return await profileUser.exportProfile(ctx, {
-        scope_filter: scopeFilter,
-        include_drafts: includeDrafts,
-      });
-    } catch {
-      return null;
-    }
-  };
-
-  if (domainFilter) {
-    const filter = domainFilter === "global" ? ["global"] : ["global", `domain:${domainFilter}`];
-    const exp = await exportBlock(filter);
-    if (exp && exp.entries.length > 0) {
-      exp.entries.forEach((e) => seenIds.add(e.entry_id));
-      lines.push(redactText(exp.markdown_snippet).trim(), "");
-    } else {
-      lines.push(`（场景 \`${domainFilter}\` 下暂无生效偏好条目）`, "");
-    }
-    return { markdown: lines.join("\n"), entryCount: seenIds.size };
-  }
-
-  // 1) 全局通用偏好
-  const globalExp = await exportBlock(["global"]);
-  if (globalExp && globalExp.entries.length > 0) {
-    globalExp.entries.forEach((e) => seenIds.add(e.entry_id));
-    lines.push("## 全局通用偏好（global）", "", redactText(globalExp.markdown_snippet).trim(), "");
-  }
-
-  // 2) 各细分场景专属偏好
-  for (const domain of CONTEXT_PACK_DOMAINS) {
-    const scope = `domain:${domain.key}`;
-    const exp = await exportBlock([scope]);
-    const ownEntries = (exp?.entries ?? []).filter((e) => e.scope === scope);
-    if (ownEntries.length === 0) continue;
-    ownEntries.forEach((e) => seenIds.add(e.entry_id));
-    lines.push(`## 场景：${domain.label}（\`${domain.key}\`）`, "");
-    for (const entry of ownEntries) {
-      const badge = entry.status === "draft" ? "[草稿] " : "";
-      lines.push(`- ${badge}**${redactText(entry.key)}**：${redactText(entry.value)}`);
-    }
-    lines.push("");
-  }
-
-  // 3) 工作区级偏好（若有）
-  const wsScopes = allowedScopes.filter((s) => s.startsWith("ws:"));
-  if (wsScopes.length > 0) {
-    const wsExp = await exportBlock(wsScopes);
-    const wsOwn = (wsExp?.entries ?? []).filter((e) => !seenIds.has(e.entry_id));
-    if (wsOwn.length > 0) {
-      wsOwn.forEach((e) => seenIds.add(e.entry_id));
-      lines.push("## 工作区定向偏好", "");
-      for (const entry of wsOwn) {
-        const badge = entry.status === "draft" ? "[草稿] " : "";
-        lines.push(
-          `- ${badge}\`${entry.scope}\` · **${redactText(entry.key)}**：${redactText(entry.value)}`,
-        );
-      }
-      lines.push("");
-    }
-  }
-
-  if (seenIds.size === 0) {
-    lines.push("（当前暂无生效的用户偏好条目；可在 Savalet「用户画像」中一键从知识库归纳或手动添加）", "");
-  }
-
-  return { markdown: lines.join("\n"), entryCount: seenIds.size };
+    brief.markdown ? redactText(brief.markdown) : "当前范围没有可用偏好。",
+    "",
+  ].join("\n");
+  return { markdown, entryCount: brief.entryCount };
 }
-
 function summarizeTopFolders(files: readonly FileRecord[]): Array<{ dir: string; count: number }> {
   const counts = new Map<string, number>();
   for (const file of files) {
@@ -606,15 +514,14 @@ export async function compileContextPack(
     partitions_count: mapEntries.length,
     documents_count: totalDocuments,
     profile_entries_count: profileResult.entryCount,
-    files: coreFiles.map((f) => ({ rel_path: f.rel_path, bytes: f.bytes })),
   };
-  const manifestContent = `${JSON.stringify(manifestObj, null, 2)}\n`;
+  const manifest = manifestContent(manifestObj, coreFiles);
   const allFiles: ContextPackFile[] = [
     ...coreFiles,
     {
       rel_path: "MANIFEST.json",
-      content: manifestContent,
-      bytes: Buffer.byteLength(manifestContent, "utf8"),
+      content: manifest,
+      bytes: Buffer.byteLength(manifest, "utf8"),
     },
   ];
   const totalBytes = allFiles.reduce((sum, f) => sum + f.bytes, 0);
@@ -639,78 +546,6 @@ export async function compileContextPack(
   };
 }
 
-function normalizeDirPath(p: string): string {
-  return resolve(p).replace(/[\\/]+$/, "").toLowerCase();
-}
-
-/**
- * 校验导出目标目录：拒绝文件系统根、用户家目录根与敏感系统目录，
- * 且只写入 Context Pack 自身的清单文件，绝不删除目标目录内其他文件。
- */
-export function validateContextPackTargetDir(rawDir: string): string {
-  if (typeof rawDir !== "string" || rawDir.trim().length === 0) {
-    throw new ContextPackError("INVALID_TARGET_DIR", "请提供有效的导出目录路径");
-  }
-  if (/[\u0000-\u001f\u007f]/.test(rawDir)) {
-    throw new ContextPackError("INVALID_TARGET_DIR", "目录路径包含非法控制字符");
-  }
-  const abs = resolve(rawDir.trim());
-  const parsed = parse(abs);
-  if (normalizeDirPath(abs) === normalizeDirPath(parsed.root)) {
-    throw new ContextPackError("FORBIDDEN_TARGET_DIR", "禁止直接导出到磁盘根目录，请指定子文件夹");
-  }
-  const home = homedir();
-  if (home && normalizeDirPath(abs) === normalizeDirPath(home)) {
-    throw new ContextPackError("FORBIDDEN_TARGET_DIR", "禁止直接导出到用户家目录根，请指定专门的子目录（如 savalet-context-pack）");
-  }
-  const lower = abs.replace(/\\/g, "/").toLowerCase();
-  if (
-    lower === "/etc" ||
-    lower.startsWith("/etc/") ||
-    lower === "/usr" ||
-    lower.startsWith("/usr/") ||
-    lower === "/bin" ||
-    lower.startsWith("/bin/") ||
-    lower.startsWith("c:/windows") ||
-    lower.startsWith("c:/program files")
-  ) {
-    throw new ContextPackError("FORBIDDEN_TARGET_DIR", "禁止导出到系统受保护目录");
-  }
-  return abs;
-}
-
-export function writeContextPackToDir(
-  pack: CompiledContextPack,
-  rawTargetDir: string,
-): WriteContextPackResult {
-  const targetDir = validateContextPackTargetDir(rawTargetDir);
-  mkdirSync(targetDir, { recursive: true });
-
-  const written: Array<{ rel_path: string; bytes: number }> = [];
-  let totalBytes = 0;
-
-  for (const file of pack.files) {
-    const safeRel = file.rel_path.replace(/\\/g, "/");
-    if (safeRel.startsWith("/") || safeRel.includes("..")) {
-      throw new ContextPackError("INVALID_PACK_PATH", `非法包内路径：${file.rel_path}`);
-    }
-    const dest = resolve(targetDir, safeRel);
-    const prefix = targetDir.endsWith(sep) ? targetDir : `${targetDir}${sep}`;
-    if (!dest.startsWith(prefix)) {
-      throw new ContextPackError("INVALID_PACK_PATH", `包内路径越界：${file.rel_path}`);
-    }
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, file.content, "utf8");
-    written.push({ rel_path: safeRel, bytes: file.bytes });
-    totalBytes += file.bytes;
-  }
-
-  return {
-    target_dir: targetDir,
-    written_files: written,
-    total_bytes: totalBytes,
-  };
-}
 
 /** 从 `<data_dir>/models.json` 读取本机回环 Embedding 端点（如 Ollama），绝不触碰远端密钥。 */
 export function discoverLoopbackEmbeddingEndpoint(
