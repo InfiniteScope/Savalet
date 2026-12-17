@@ -619,7 +619,7 @@ async function buildProductionRuntime(tempDir: string) {
         value: fixtureEntry.value,
         origin: "explicit",
         source_session_id: fixtureEntry.source_session_id ?? "ses_seed",
-        excerpt: fixtureEntry.excerpt,
+        excerpt: fixtureEntry.excerpt ?? "",
         confidence: fixtureEntry.confidence ?? 1.0,
       });
     }

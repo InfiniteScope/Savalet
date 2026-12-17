@@ -20,15 +20,15 @@ export function mean(values: number[]): number | null {
 
 /** 线性插值分位数，空数组返回 null。 */
 export function percentile(values: number[], p: number): number | null {
+  if (!Number.isFinite(p) || p < 0 || p > 1) throw new RangeError("Percentile must be in [0, 1]");
   if (values.length === 0) return null;
   const sorted = [...values].sort((a, b) => a - b);
-  if (sorted.length === 1) return sorted[0];
   const position = (sorted.length - 1) * p;
   const lower = Math.floor(position);
   const upper = Math.ceil(position);
-  if (lower === upper) return sorted[lower];
+  if (lower === upper) return sorted[lower]!;
   const weight = position - lower;
-  return sorted[lower] * (1 - weight) + sorted[upper] * weight;
+  return sorted[lower]! * (1 - weight) + sorted[upper]! * weight;
 }
 
 export interface DirectResult {

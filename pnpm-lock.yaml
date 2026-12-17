@@ -173,6 +173,13 @@ importers:
       '@savalet/orchestrator':
         specifier: workspace:*
         version: link:../packages/orchestrator
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.5
+        version: 24.19.5
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
 
   packages/annotations:
     dependencies:

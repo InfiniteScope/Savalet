@@ -27,14 +27,14 @@ export async function withEvaluationIndex(
   try {
     const token = randomUUID();
     const started = performance.now();
-    daemon = spawn(resolve(bin), ["--config", configPath, "--policy", join(root, "config/policy.default.yaml"),
+    const child = spawn(resolve(bin), ["--config", configPath, "--policy", join(root, "config/policy.default.yaml"),
       "--port", "0", "--no-watch"], {
       cwd: dir, windowsHide: true, env: {
         SystemRoot: process.env.SystemRoot, TEMP: dir, TMP: dir, TMPDIR: dir,
         SAVALET_IPC_TOKEN: token,
       },
     });
-    const child = daemon;
+    daemon = child;
     let error = "";
     child.stderr.on("data", (chunk) => { error = (error + chunk).slice(-1024); });
     const endpoint = await new Promise<string>((res, rej) => {

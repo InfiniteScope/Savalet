@@ -114,20 +114,13 @@ export function parseFrontmatter(raw: string): ParsedFrontmatter {
     return { data: {}, body: normalized, body_start_line: 1 };
   }
 
-  let closingIndex = -1;
-  for (let i = 1; i < lines.length; i += 1) {
-    if (lines[i].trim() === "---") {
-      closingIndex = i;
-      break;
-    }
-  }
+  const closingIndex = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
   if (closingIndex < 0) {
     throw new Error("frontmatter 缺少结束的 ---");
   }
 
   const data: Record<string, unknown> = {};
-  for (let i = 1; i < closingIndex; i += 1) {
-    const line = lines[i];
+  for (const line of lines.slice(1, closingIndex)) {
     if (!line.trim() || line.trimStart().startsWith("#")) continue;
     const colon = line.indexOf(":");
     if (colon < 0) continue;
@@ -149,7 +142,7 @@ export function parseCodeHeader(raw: string): { data: Record<string, string>; bo
   const data: Record<string, string> = {};
   for (const line of lines.slice(0, 16)) {
     const match = line.match(/^\s*\/\/\s*@savalet\s+([a-zA-Z0-9_]+)=(.*)$/);
-    if (match) data[match[1]] = match[2].trim();
+    if (match) data[match[1]!] = match[2]!.trim();
   }
   return { data, body: normalized };
 }
@@ -323,9 +316,9 @@ export function chunkDoc(doc: FixtureDoc): FixtureChunk[] {
   for (const line of lines) {
     const match = line.match(/^(#{1,6})\s+(.*)$/);
     if (match) {
-      const level = match[1].length;
+      const level = match[1]!.length;
       headings.length = level;
-      headings[level - 1] = match[2].trim();
+      headings[level - 1] = match[2]!.trim();
     }
     headingAtLine.push(headings.filter(Boolean).slice(-2).join(" > "));
   }
@@ -336,8 +329,8 @@ export function chunkDoc(doc: FixtureDoc): FixtureChunk[] {
     const endExclusive = Math.min(start + CHUNK_LINES, lines.length);
     let first = start;
     let last = endExclusive - 1;
-    while (first <= last && lines[first].trim() === "") first += 1;
-    while (last >= first && lines[last].trim() === "") last -= 1;
+    while (first <= last && !lines[first]?.trim()) first += 1;
+    while (last >= first && !lines[last]?.trim()) last -= 1;
     if (first > last) {
       if (endExclusive === lines.length) break;
       continue;

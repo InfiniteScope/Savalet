@@ -77,7 +77,7 @@ async function evaluate(client: SavaletdClient, data: Dataset, mode: SearchMode,
     return { qid: query.qid, ms, ranked, ...scoreRanking(ranked, query.qrels, top_k) };
   };
   for (const query of data.queries.slice(0, 5)) await search(query);
-  const rows = [];
+  const rows: Awaited<ReturnType<typeof search>>[] = [];
   for (const query of data.queries) rows.push(await search(query));
   const latency = rows.map((r) => r.ms).sort((a, b) => a - b);
   const percentile = (p: number) => +latency[Math.ceil(p * rows.length) - 1]!.toFixed(2);

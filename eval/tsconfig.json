@@ -1,0 +1,9 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "target": "ES2024",
+    "types": ["node"]
+  },
+  "include": ["runners/**/*.ts"],
+  "exclude": ["runners/**/*.test.ts"]
+}

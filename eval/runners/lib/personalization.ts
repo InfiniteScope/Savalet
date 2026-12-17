@@ -92,6 +92,7 @@ export async function compareAnswers(gateway: LlmGateway, comparisons: Awaited<R
   const rows = [];
   for (const [index, task] of cases.entries()) {
     const candidate = comparisons[index];
+    if (candidate?.id !== task.id) throw new Error("Missing or misaligned comparison for " + task.id);
     // 轮换先后顺序。两组只差画像片段，首轮未通过时最多补充一条相同的需求。
     for (const withMemory of index % 2 ? [true, false] : [false, true]) {
       const envelope: PromptEnvelope = {

@@ -19,6 +19,7 @@ test("chat and MCP select the same applicable preferences including a neutral co
 test("quality evaluation counts only one correction and includes both attempts in usage", async () => {
   const rows = await prepareComparison();
   const llm = new MockLlmGateway({ handler: () => ({ text: "51", input_tokens: 15, output_tokens: 2 }) });
+  await assert.rejects(compareAnswers(llm, rows.slice(1)), /misaligned comparison/);
   const results = await compareAnswers(llm, rows);
   assert.equal(results.length, cases.length * 2);
   for (const row of results) {

@@ -85,7 +85,8 @@ export function createEvalIpcClient(fixtures: {
         (chunk) =>
           chunk.doc_id === params.doc_id && params.visible_scopes.includes(chunk.visibility),
       );
-      if (candidates.length === 0) {
+      const first = candidates[0];
+      if (!first) {
         throw new Error(`SCOPE_FORBIDDEN or not found: ${params.doc_id}`);
       }
       const containing =
@@ -97,7 +98,7 @@ export function createEvalIpcClient(fixtures: {
           (chunk) =>
             chunk.start_line <= params.start_line && params.start_line <= chunk.end_line,
         ) ??
-        candidates[0];
+        first;
 
       const evidence: Evidence = {
         ...containing.evidence,
