@@ -684,6 +684,118 @@ test("MCP rejects unknown tools, unknown methods, bad JSON and invalid requests"
   assert.equal(notification, null);
 });
 
+const modernMeta = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientCapabilities": {},
+};
+
+test("stdio discovery and per-request tool calls work without initialize and don't change legacy behavior", async () => {
+  const { server } = makeServer({ preferences_only: true });
+  const discovered = await rpc(server, "server/discover", { _meta: modernMeta }, "first");
+  assert.equal(discovered.id, "first");
+  const result = discovered.result as Record<string, any>;
+  assert.equal(result.resultType, "complete");
+  assert.equal(result.supportedVersions[0], "2026-07-28");
+  assert.equal(result._meta["io.modelcontextprotocol/serverInfo"].name, "savalet");
+  assert.deepEqual(result.capabilities, { tools: {} });
+  assert.match(result.instructions, /savalet_get_user_profile/);
+  // DSH may open a fresh process for the next request.
+  const profile = makeProfileService({ entries: [{ ...PROFILE_ENTRY, scope: "global" }] });
+  const next = makeServer({ preferences_only: true, profile_user: profile.service }).server;
+  const listed = await rpc(next, "tools/list", { _meta: modernMeta }, 0);
+  const list = listed.result as Record<string, any>;
+  assert.equal(list.resultType, "complete");
+  assert.deepEqual(list.tools.map((t: { name: string }) => t.name), ["savalet_get_user_profile"]);
+  const called = await rpc(next, "tools/call", {
+    _meta: modernMeta, name: "savalet_get_user_profile", arguments: { query: "如何回答技术问题" },
+  });
+  assert.equal((called.result as Record<string, any>).resultType, "complete");
+  assert.match(JSON.stringify(called.result), /回答先给结论/);
+  const old = await rpc(server, "tools/list", { _meta: { progressToken: 1 } });
+  assert.deepEqual(old.result, { tools: list.tools });
+});
+
+test("stdio rejects incomplete metadata, bad IDs and unsupported versions before invoking tools", async () => {
+  const { server, profile } = makeServer();
+  const wrong = { ...modernMeta, "io.modelcontextprotocol/protocolVersion": "2099-12-30" };
+  for (const _meta of [undefined, {}, { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+    { ...modernMeta, "io.modelcontextprotocol/clientCapabilities": [] }]) {
+    assert.equal((await rpc(server, "server/discover", { _meta })).error?.code, -32602);
+  }
+  const mismatch = await rpc(server, "tools/call", {
+    _meta: wrong, name: "savalet_get_user_profile", arguments: { domain: "global" },
+  });
+  assert.equal(mismatch.error?.code, -32022);
+  assert.equal((mismatch.error?.data as any).requested, "2099-12-30");
+  assert.ok((mismatch.error?.data as any).supported.includes("2026-07-28"));
+  for (const id of [null, 1.5]) {
+    const denied = await server.handleMessage({ jsonrpc: "2.0", id, method: "tools/call", params: {
+      _meta: modernMeta, name: "savalet_get_user_profile", arguments: { domain: "global" },
+    } });
+    assert.equal(denied?.error?.code, -32600);
+  }
+  assert.equal(profile.exports.length, 0);
+});
+
+test("guest tools keep server-side visibility when config and client metadata include private scopes", async () => {
+  const ipc = makeIpc();
+  const seen: string[][] = [];
+  const { server, profile } = makeServer({
+    role: "guest",
+    ipc: { ...ipc, async searchIndex(input) {
+      seen.push([...input.visible_scopes]);
+      return { hits: [NOTE_EVIDENCE, PUBLIC_EVIDENCE] };
+    } },
+  });
+  const _meta = { ...modernMeta, "io.modelcontextprotocol/clientCapabilities": { role: "owner", feedback: true } };
+  const list = await rpc(server, "tools/list", { _meta });
+  assert.deepEqual((list.result as any).tools.map((t: {name: string}) => t.name),
+    ["savalet_brief", "savalet_get_outline", "savalet_search_evidence", "savalet_slice_evidence"]);
+  const searched = await rpc(server, "tools/call", {
+    _meta, name: "savalet_search_evidence", arguments: { query: "笔记", visible_scopes: ["ws:notes"] },
+  });
+  assert.deepEqual(seen, [["blog-public"]]);
+  assert.equal(toolPayload(searched).count, 1);
+  assert.ok(!JSON.stringify(searched).includes("ev_note"));
+  for (const name of ["savalet_get_user_profile", MCP_DRAFT_TOOL_NAME, MCP_ANNOTATION_TOOL_NAME]) {
+    const response = await rpc(server, "tools/call", { _meta, name, arguments: { query: "笔记" } });
+    assert.equal(toolPayload(response).error, "ACTION_FORBIDDEN");
+  }
+  assert.equal(profile.exports.length + profile.upserts.length, 0);
+  assert.deepEqual(makeServer({ role: "guest", allowed_scopes: ["ws:notes"] }).server.listTools(), []);
+});
+
+test("stdio cancels active and queued work without replying or beginning a queued tool call", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let received = "";
+  output.on("data", chunk => { received += chunk.toString(); });
+  const entered = Promise.withResolvers<void>();
+  const slow = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const running = runStdioServer({
+    ipc: { ...makeIpc(), async searchIndex({ query }) {
+      calls.push(query);
+      entered.resolve();
+      await slow.promise;
+      return { hits: [] };
+    } },
+    allowed_scopes: ["blog-public"],
+  }, { input, output });
+  const write = (message: object) => input.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+  for (const id of [1, "2"]) write({ id, method: "tools/call", params: {
+    _meta: modernMeta, name: "savalet_search_evidence", arguments: { query: "Q" + id },
+  } });
+  await entered.promise;
+  for (const requestId of [1, "2"]) write({ method: "notifications/cancelled", params: { requestId } });
+  write({ id: 2, method: "ping", params: { _meta: modernMeta } });
+  slow.resolve();
+  input.end();
+  await running;
+  assert.deepEqual(calls, ["Q1"]);
+  assert.equal(JSON.parse(received).id, 2);
+});
+
 test("stdio runner emits one JSON-RPC response per request line in order", async () => {
   const { server: _unused } = makeServer();
   const input = new PassThrough();
@@ -788,6 +900,11 @@ test("createMcpHttpHandler serves initialize, tools/list and batch JSON-RPC over
     assert.equal(list.status, 200);
     const listBody = (await list.json()) as JsonRpcResponse;
     assert.equal((listBody.result as { tools: unknown[] }).tools.length, 7);
+
+    const discovery = await postJson(`${base}/mcp`, {
+      jsonrpc: "2.0", id: "discovery", method: "server/discover", params: { _meta: modernMeta },
+    });
+    assert.equal(((await discovery.json()) as JsonRpcResponse).error?.code, -32601);
 
     const batch = await postJson(`${base}/mcp`, [
       { jsonrpc: "2.0", id: 3, method: "ping" },

@@ -49,6 +49,13 @@ importers:
       '@savalet/profile-user':
         specifier: workspace:*
         version: link:../../packages/profile-user
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.5
+        version: 24.19.5
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
 
   apps/server:
     dependencies:

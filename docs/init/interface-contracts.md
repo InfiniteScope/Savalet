@@ -475,9 +475,10 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 
 ### 3. MCP 双传输与接入约定
 
-- **stdio**：`savalet-mcp` 继续支持按行分隔的 JSON-RPC 2.0；
+- **stdio** 使用逐行 JSON-RPC 2.0。支持 [2026-07-28 发现协议](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)，`server/discover`、`tools/list`、`tools/call` 可以分进程执行。新版请求按次携带版本及客户端能力元数据，成功返回 `resultType: "complete"`。缺少必填元数据返回 `-32602`，不支持的版本返回 `-32022`。保留旧客户端 `initialize` 流程。取消通知阻止排队的调用并停止返回结果，已完成的写入不会回滚。
+- 客户端元数据不能增加权限。访客只列出公开简报、检索、大纲和切片，实际调用再次按 `blog-public` 与服务允许范围的交集校验，不开放画像和批注写入。
 - **Streamable HTTP**：在 `app-server` 上挂载 `POST /mcp`（JSON-RPC 2.0 请求/响应，兼容 `Accept: application/json`），强制经 `Authorization: Bearer <SAVALET_OWNER_TOKEN>`（或配置限定的公开只读作用域）鉴权，零冷启动复用常驻 `savaletd`；
-- **一键接入与通用 Skill**：CLI 提供 `savalet integrate [target]` 输出 OpenCode / Claude Code / Codex / Antigravity / Hermes / ZCode 的即插即用配置片段，仓库根目录提供 [skills/savalet-context/SKILL.md](../../skills/savalet-context/SKILL.md)。
+- **接入与通用 Skill** 可通过 `savalet integrate [target]` 生成 OpenCode、DSH 等客户端的配置片段，仓库根目录提供 [skills/savalet-context/SKILL.md](../../skills/savalet-context/SKILL.md)。
 
 ## 15. 本机知识发现
 

@@ -428,7 +428,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
         : {}),
       ...(options.audit ? { audit: options.audit } : {}),
       ...(options.now ? { now: options.now } : {}),
-    });
+    }, "http");
 
     try {
       if (Array.isArray(payload)) {
