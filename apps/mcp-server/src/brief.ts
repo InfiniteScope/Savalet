@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { roleForScopes } from "./access.ts";
 import {
   formatAnnotationsMarkdown,
   loadDocContentHashMapFromSqlite,
@@ -228,8 +229,8 @@ function buildContext(options: ContextBriefOptions, now: number): {
   ctx: RequestContext;
   scopes: string[];
 } {
-  const role: ViewerRole = options.role === "guest" ? "guest" : "owner";
   const scopes = [...new Set(options.allowed_scopes.filter((scope) => typeof scope === "string"))];
+  const role = roleForScopes(options.role, scopes);
   const ctx: RequestContext = {
     request_id: `brief_${randomUUID()}`,
     session_id: role === "guest" ? "mcp:http:guest" : "mcp:brief",

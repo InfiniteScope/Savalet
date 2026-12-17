@@ -403,6 +403,35 @@ test("savalet_brief respects character budget, truncation and evidence clamping"
   );
 });
 
+test("a public-only owner grant cannot export or change private data through other MCP tools", async () => {
+  const { server, profile } = makeServer({ role: "owner", allowed_scopes: ["blog-public"] });
+  assert.deepEqual(server.listTools().map(t => t.name),
+    ["savalet_brief", "savalet_get_outline", "savalet_search_evidence", "savalet_slice_evidence"]);
+  for (const args of [{}, { query: "解释概念" }, { domain: "global" }, { scope_filter: ["global"], include_drafts: true }]) {
+    const res = await rpc(server, "tools/call", { name: "savalet_get_user_profile", arguments: args });
+    assert.equal(toolPayload(res).error, "ACTION_FORBIDDEN");
+  }
+  for (const name of [MCP_DRAFT_TOOL_NAME, MCP_ANNOTATION_TOOL_NAME]) {
+    const res = await rpc(server, "tools/call", { name, arguments: { scope: "global" } });
+    assert.equal(toolPayload(res).error, "ACTION_FORBIDDEN");
+  }
+  assert.equal(profile.exports.length + profile.upserts.length, 0);
+  assert.deepEqual(makeServer({ preferences_only: true, allowed_scopes: ["blog-public"] }).server.listTools(), []);
+});
+
+test("task preferences reject mixed export options and explain the minimal retry", async () => {
+  const { server, profile } = makeServer();
+  const args = { query: "解释概念", domain: "global" };
+  const res = await rpc(server, "tools/call", { name: "savalet_get_user_profile", arguments: args });
+  const payload = toolPayload(res);
+  assert.equal(payload.error, "INVALID_ARGUMENTS");
+  assert.match(payload.message, /只传 query/);
+  assert.equal(profile.exports.length, 0);
+  const description = server.listTools().find(t => t.name === "savalet_get_user_profile")!.description;
+  assert.match(description, /只传 query/);
+  assert.match(description, /拒绝使用工具或画像时跳过/);
+});
+
 test("savalet_brief skips profile for public-only scopes or guest role", async () => {
   const profile = makeProfileService({ entries: [PROFILE_ENTRY], markdown: "# 私人画像\n" });
 
@@ -830,7 +859,7 @@ test("stdio runner emits one JSON-RPC response per request line in order", async
   const second = JSON.parse(lines[1] ?? "{}") as JsonRpcResponse;
   assert.equal(first.id, 1);
   assert.equal(second.id, 2);
-  assert.equal((second.result as { tools: unknown[] }).tools.length, 7);
+  assert.equal((second.result as { tools: unknown[] }).tools.length, 4);
   assert.equal(_unused.listTools().length, 7);
 });
 
@@ -1109,7 +1138,7 @@ test("createMcpHttpHandler serves initialize, tools/list and batch JSON-RPC over
     const list = await postJson(`${base}/mcp`, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.equal(list.status, 200);
     const listBody = (await list.json()) as JsonRpcResponse;
-    assert.equal((listBody.result as { tools: unknown[] }).tools.length, 7);
+    assert.equal((listBody.result as { tools: unknown[] }).tools.length, 4);
 
     const discovery = await postJson(`${base}/mcp`, {
       jsonrpc: "2.0", id: "discovery", method: "server/discover", params: { _meta: modernMeta },

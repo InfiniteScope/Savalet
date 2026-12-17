@@ -477,7 +477,7 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 
 - 两种传输都支持 [2026-07-28 发现协议](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)，`server/discover`、`tools/list`、`tools/call` 可独立执行。新版请求在 `params._meta` 中带 `io.modelcontextprotocol/protocolVersion` 和 `io.modelcontextprotocol/clientCapabilities`，成功返回 `resultType: "complete"`。元数据不完整返回 `-32602`，版本不支持返回 `-32022`。仅发现与工具列表可在同一授权上下文内缓存 60 秒（`cacheScope: "private"`）。保留旧版 `initialize`。
 - **stdio** 使用逐行 JSON-RPC 2.0。首次获准执行工具时才加载执行模块，发现与工具列表不打开数据库、不读取模型配置和个人偏好。取消通知阻止排队的调用并停止返回结果，已完成的写入不会回滚。
-- 客户端元数据不能增加权限。访客只列出公开简报、检索、大纲和切片，实际调用再次按 `blog-public` 与服务允许范围的交集校验，不开放画像和批注写入。
+- 客户端元数据不能增加权限。访客只列出公开简报、检索、大纲和切片，实际调用再次按 `blog-public` 与服务允许范围的交集校验，不开放画像和批注写入。若服务只允许 `blog-public`，即使客户端有主人凭据也只提供上述公开视图，偏好专用接入不提供工具。本地主人默认范围另含 `global`。
 - [**Streamable HTTP**](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) 在 `app-server` 上用 `POST /mcp` 返回 JSON。新版单请求的 `MCP-Protocol-Version`、`Mcp-Method` 和工具调用的 `Mcp-Name` 须与正文一致，否则返回 HTTP 400（`-32020`）。未知方法返回 404，旧版仍可批处理。客户端断开后跳过尚未提交的批注，已写入的内容不会回滚。未提供 SSE 或订阅。
 - HTTP 每请求鉴权。无效凭据返回 401，跨源 `Origin` 访问 `/mcp` 返回 403。使用主人 Bearer 令牌或同源主人会话。本地模式启用管理且未显式配置主人令牌时，无凭据、无转发头、回环 Host 的本机直连客户端可自动接入。其余匿名调用按访客限流与授权。仅限可信本机使用自动接入。
 - **接入与通用 Skill** 可通过 `savalet integrate [target]` 生成 OpenCode、DSH 等客户端的配置片段，仓库根目录提供 [skills/savalet-context/SKILL.md](../../skills/savalet-context/SKILL.md)。

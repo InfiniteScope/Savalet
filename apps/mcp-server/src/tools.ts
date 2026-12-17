@@ -192,7 +192,7 @@ function createExecutor(
   const userId =
     typeof options.user_id === "string" && options.user_id.length > 0
       ? options.user_id
-      : options.role === "guest"
+      : role === "guest"
         ? "guest"
         : "owner";
 
@@ -407,7 +407,7 @@ function createExecutor(
     if (options.preferences_only || args.query !== undefined) {
       const query = stringArg(args, "query", { required: true, min: 1, max: 500 });
       if (typeof query !== "string" || !query.trim() || Object.keys(args).some(k => k !== "query")) {
-        return toolError("INVALID_ARGUMENTS");
+        return toolError("INVALID_ARGUMENTS", "按任务读取偏好时只传 query，省略其他参数。");
       }
       const ctx = contextFor("savalet_get_user_profile");
       const brief = await loadProfileMarkdown(options, ctx, ctx.viewer.visible_scopes,
