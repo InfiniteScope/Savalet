@@ -16,7 +16,7 @@ export const PUBLIC_GUEST_SCOPE = "blog-public";
 export const PUBLIC_GUEST_SCOPES: readonly string[] = Object.freeze([PUBLIC_GUEST_SCOPE]);
 export const OWNER_USER_ID = "owner";
 
-const SESSION_PATTERN = /^[A-Za-z0-9_.:-]{1,80}$/;
+const SESSION_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 
 export interface ChatInputLike {
   message?: unknown;
@@ -79,9 +79,11 @@ export function sanitizePageUrl(value: unknown): string | undefined {
 }
 
 export function normalizeSessionId(value: unknown, prefix: "guest" | "owner"): string {
-  if (typeof value === "string" && SESSION_PATTERN.test(value.trim())) {
-    return `${prefix}:${value.trim()}`;
-  }
+  // API responses carry a role prefix. Accept the response verbatim on the
+  // next request, but only for the role already established by the server.
+  const raw = typeof value === "string" ? value.trim() : "";
+  const id = raw.startsWith(prefix + ":") ? raw.slice(prefix.length + 1) : raw;
+  if (SESSION_PATTERN.test(id)) return `${prefix}:${id}`;
   return `${prefix}:${randomUUID()}`;
 }
 

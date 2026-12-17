@@ -865,6 +865,21 @@ pub fn build_fts_relaxed_query(query: &str) -> Option<RelaxedFtsQuery> {
         push_unique(&mut fts_terms, fallback);
     }
 
+    // 只扩展简短的英文自然语言检索；精确阶段、代码标识符、中英混排均不改写。
+    // 长句扩展会让同一词的不同形式反复贡献 BM25 分数，反而挤掉稀有术语。
+    if match_terms.len() <= 2
+        && query
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
+    {
+        for term in &match_terms {
+            if let Some(other) = english_number_variant(term) {
+                let quoted = format!("\"{other}\"");
+                push_unique(&mut strong_fts_terms, quoted.clone());
+                push_unique(&mut fts_terms, quoted);
+            }
+        }
+    }
     // 按词项长度降序保留高辨识度强词项，控制单次 OR 子句数确保 160k 分块仍保持毫秒级。
     strong_fts_terms.sort_by(|a, b| b.len().cmp(&a.len()));
     strong_fts_terms.truncate(8);
@@ -882,6 +897,39 @@ pub fn build_fts_relaxed_query(query: &str) -> Option<RelaxedFtsQuery> {
         match_terms,
         strong_terms,
     })
+}
+
+fn english_number_variant(term: &str) -> Option<String> {
+    if term.len() < 4
+        || term.ends_with("ss")
+        || term.ends_with("us")
+        || term.ends_with("is")
+        || matches!(term, "species" | "series")
+    {
+        return None;
+    }
+    let takes_es = |word: &str| word.ends_with('x') || word.ends_with("sh") || word.ends_with("ch");
+    if takes_es(term) {
+        return Some(format!("{term}es"));
+    }
+    if let Some(base) = term
+        .strip_suffix("es")
+        .filter(|s| s.len() >= 4 && takes_es(s))
+    {
+        return Some(base.to_string());
+    }
+    if let Some(base) = term.strip_suffix("ies").filter(|s| s.len() >= 2) {
+        return Some(format!("{base}y"));
+    }
+    if let Some(base) = term.strip_suffix('s') {
+        return (base.len() >= 4).then(|| base.to_string());
+    }
+    if let Some(base) = term.strip_suffix('y')
+        && !base.ends_with(['a', 'e', 'i', 'o', 'u'])
+    {
+        return Some(format!("{base}ies"));
+    }
+    Some(format!("{term}s"))
 }
 
 fn flush_query_word(word: &mut String, terms: &mut Vec<String>) {
@@ -1018,6 +1066,61 @@ mod tests {
         assert!(natural.match_terms.iter().any(|t| t == "离群"));
         assert!(natural.match_terms.iter().any(|t| t == "预处理"));
         assert!(!natural.match_terms.iter().any(|t| t.contains("怎么")));
+    }
+
+    #[test]
+    fn relaxed_english_expansion_preserves_identifiers_and_long_queries() {
+        for (word, variant) in [
+            ("pineapples", "pineapple"),
+            ("battery", "batteries"),
+            ("batteries", "battery"),
+            ("airport scanners", "scanner"),
+            ("index", "indexes"),
+            ("patches", "patch"),
+            ("hash", "hashes"),
+        ] {
+            assert!(
+                build_fts_relaxed_query(word)
+                    .unwrap()
+                    .fts_expr
+                    .contains(&format!("\"{variant}\""))
+            );
+            assert!(
+                !build_fts_query(word)
+                    .unwrap()
+                    .contains(&format!("\"{variant}\""))
+            );
+        }
+        for query in [
+            "status",
+            "analysis",
+            "process",
+            "users_table",
+            "v2",
+            "species",
+            "series",
+        ] {
+            assert!(
+                !build_fts_relaxed_query(query)
+                    .unwrap()
+                    .fts_expr
+                    .contains(" OR ")
+            );
+        }
+        assert!(
+            !build_fts_relaxed_query("index.search")
+                .unwrap()
+                .fts_expr
+                .contains("indexs")
+        );
+        for query in ["battery cells performance", "中文 battery"] {
+            assert!(
+                !build_fts_relaxed_query(query)
+                    .unwrap()
+                    .fts_expr
+                    .contains("batteries")
+            );
+        }
     }
 
     #[test]

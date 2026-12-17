@@ -1,3 +1,5 @@
+import { textPage } from "./text-page.ts";
+export { textPage, tailPage } from "./text-page.ts";
 import {
   formatOutlineMarkdown,
   resolveDocumentOutline,
@@ -42,7 +44,7 @@ export interface RegisteredTool {
   resolveTarget(args: Record<string, unknown>): PolicyTarget;
   /** Read-only proposal preparation after policy requires human approval. */
   prepareApproval?(ctx: RequestContext, args: Record<string, unknown>): Promise<ToolResult>;
-  execute(ctx: RequestContext, args: Record<string, unknown>): Promise<ToolResult>;
+  execute(ctx: RequestContext, args: Record<string, unknown>, limits?: ToolPageLimits): Promise<ToolResult>;
 }
 
 export interface ToolDescriptor {
@@ -178,6 +180,19 @@ export interface ToolResultLimits {
   max_items?: number;
 }
 
+interface ToolPageLimits {
+  max_content_chars: number;
+  max_items: number;
+}
+
+function pageLimits(limits: ToolResultLimits): ToolPageLimits {
+  return {
+    max_content_chars: typeof limits.max_content_chars === "number" && limits.max_content_chars >= 1
+      ? Math.floor(limits.max_content_chars) : 4000,
+    max_items: typeof limits.max_items === "number" && limits.max_items >= 1 ? Math.floor(limits.max_items) : 20,
+  };
+}
+
 const TRUNCATION_MARKER = "\n…[truncated]";
 const RESULT_ARRAY_FIELDS = ["hits", "files", "changes", "evidences", "results"] as const;
 
@@ -203,14 +218,7 @@ export function sanitizeToolResult(
   limits: ToolResultLimits = {},
 ): ToolResult {
   const redacted = redactToolResult(result, limits.redaction);
-  const maxChars =
-    typeof limits.max_content_chars === "number" && limits.max_content_chars > 0
-      ? Math.floor(limits.max_content_chars)
-      : 4000;
-  const maxItems =
-    typeof limits.max_items === "number" && limits.max_items > 0
-      ? Math.floor(limits.max_items)
-      : 20;
+  const { max_content_chars: maxChars, max_items: maxItems } = pageLimits(limits);
 
   let content: Record<string, unknown> = isRecord(redacted.content)
     ? { ...redacted.content }
@@ -447,7 +455,7 @@ export class ToolRuntime {
     try {
       result = prepareApproval
         ? await prepareApproval.call(tool, ctx, args)
-        : await tool.execute(ctx, args);
+        : await tool.execute(ctx, args, pageLimits(this.options));
     } catch (error) {
       return {
         call_id: callId,
@@ -600,15 +608,15 @@ export function createCoreToolAdapters(
       name: "catalog.query",
       action: "catalog.read",
       description:
-        "列出当前请求可见范围内的已索引文件清单（只读）。支持按 path_prefix 或 name_contains 筛选，快速定位目标 doc_id 后再调用 knowledge.outline / knowledge.slice。",
+        "按路径前缀或名称片段查已编目的文件（只读，含仅编目的目录）。已知路径可直接读取。读已索引文档时可用 doc_id 调用 knowledge.outline / knowledge.slice。",
       parameters: {
         type: "object",
         properties: {
           workspace_id: { type: "string", maxLength: 128, description: "可选：限定只查看某个工作区 ID" },
           path_prefix: { type: "string", maxLength: 200, description: "可选：按相对路径前缀过滤（如 docs/ 或 src/）" },
-          name_contains: { type: "string", maxLength: 120, description: "可选：按文件名或路径子串过滤（不区分大小写）" },
+          name_contains: { type: "string", maxLength: 120, description: "按文件名或路径子串过滤（不含通配符，忽略英文字母大小写）" },
           limit: { type: "integer", minimum: 1, maximum: 100, description: "返回条数，默认 20，最大 100" },
-          offset: { type: "integer", minimum: 0, maximum: 1_000_000, description: "分页偏移量，默认 0" },
+          offset: { type: "integer", minimum: 0, maximum: 1_000_000, description: "默认 0。翻页时使用 next_cursor 中 offset: 后的数字，保持筛选条件不变" },
         },
         additionalProperties: false,
       },
@@ -623,43 +631,32 @@ export function createCoreToolAdapters(
         ...validateIntegerArgument(args, "offset", { min: 0, max: 1_000_000 }),
       ],
       resolveTarget: () => ({}),
-      async execute(ctx, args): Promise<ToolResult> {
+      async execute(ctx, args, limits): Promise<ToolResult> {
         const scopes = effectiveVisibleScopes(ctx);
-        const limit = integerOrDefault(args.limit, defaultCatalogPageSize);
+        const limit = Math.min(integerOrDefault(args.limit, defaultCatalogPageSize), limits?.max_items ?? 100);
         const offset = integerOrDefault(args.offset, 0);
         const workspaceId = stringOrDefault(args.workspace_id, ctx.location?.workspace_id ?? "");
-        const pathPrefix =
-          typeof args.path_prefix === "string"
-            ? args.path_prefix.trim().replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase()
-            : "";
-        const nameContains =
-          typeof args.name_contains === "string" ? args.name_contains.trim().toLowerCase() : "";
-        const hasFilter = pathPrefix.length > 0 || nameContains.length > 0;
+        const pathPrefix = typeof args.path_prefix === "string"
+          ? args.path_prefix.trim().replace(/\\/g, "/").replace(/^\/+/, "") : "";
+        const nameContains = typeof args.name_contains === "string"
+          ? args.name_contains.trim().replace(/\\/g, "/") : "";
         const result = await ipc.listCatalog({
           visible_scopes: scopes,
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
-          limit: hasFilter ? Math.min(500, Math.max(limit * 10, 200)) : limit,
-          offset: hasFilter ? 0 : offset,
+          ...(pathPrefix || nameContains ? { filters: {
+            ...(pathPrefix ? { path_prefix: pathPrefix } : {}),
+            ...(nameContains ? { name_contains: nameContains } : {}),
+          } } : {}),
+          limit, offset,
         });
         const rawFiles = Array.isArray(result.files) ? result.files : [];
-        let files = rawFiles.filter((file) => scopes.includes(file.visibility));
-        if (hasFilter) {
-          files = files.filter((file) => {
-            const rel = (file.rel_path ?? "").replace(/\\/g, "/").toLowerCase();
-            if (pathPrefix && !rel.startsWith(pathPrefix)) return false;
-            if (nameContains && !rel.includes(nameContains)) return false;
-            return true;
-          });
-          const filteredTotal = files.length;
-          const paged = files.slice(offset, offset + limit);
-          const nextCursor = offset + limit < filteredTotal ? `offset:${offset + limit}` : undefined;
+        const files = rawFiles.filter((file) => scopes.includes(file.visibility));
+        // Older daemons ignore unknown filter fields. Never present unrelated rows as matches.
+        if (nameContains && files.some((file) =>
+          !file.rel_path.replace(/\\/g, "/").toLowerCase().includes(nameContains.toLowerCase()))) {
           return {
-            call_id: "",
-            status: "success",
-            content: { files: paged.map(compactFile), total: filteredTotal },
-            evidence_ids: [],
-            truncated: filteredTotal > offset + paged.length,
-            ...(nextCursor ? { next_cursor: nextCursor } : {}),
+            call_id: "", status: "failed", evidence_ids: [], truncated: false,
+            content: { reason_code: "CATALOG_FILTER_UNSUPPORTED", detail: "请重启新版数据服务后按文件名查找。" },
           };
         }
         const total =
@@ -667,7 +664,7 @@ export function createCoreToolAdapters(
             ? result.total
             : files.length;
         const nextCursor =
-          offset + limit < total ? `offset:${offset + limit}` : undefined;
+          files.length > 0 && offset + files.length < total ? `offset:${offset + files.length}` : undefined;
         return {
           call_id: "",
           status: "success",
@@ -830,12 +827,13 @@ export function createCoreToolAdapters(
     {
       name: "knowledge.slice",
       action: "knowledge.slice",
-      description: "按 doc_id 与行号范围精准读取已索引文档的原文片段（只读，超长时返回 next_cursor 便于续读）。",
+      description: "按 doc_id 与行号读取已索引文档。续读时按 next_cursor 的 line 和可选 column 设置 start_line、start_column。",
       parameters: {
         type: "object",
         properties: {
           doc_id: { type: "string", minLength: 1, maxLength: 128, description: "目标文档 doc_id（来自 knowledge.search 或 catalog.query）" },
           start_line: { type: "integer", minimum: 1, description: "起始行号（从 1 开始，默认 1）" },
+          start_column: { type: "integer", minimum: 1, description: "仅在续读超长单行时填写游标中的列号" },
           end_line: { type: "integer", minimum: 1, description: "结束行号（默认向后读 80 行，单次最多 400 行）" },
         },
         required: ["doc_id"],
@@ -850,6 +848,7 @@ export function createCoreToolAdapters(
             pattern: docIdPattern,
           }),
           ...validateIntegerArgument(args, "start_line", { min: 1 }),
+          ...validateIntegerArgument(args, "start_column", { min: 1 }),
           ...validateIntegerArgument(args, "end_line", { min: 1 }),
         ];
         if (issues.length === 0) {
@@ -867,7 +866,7 @@ export function createCoreToolAdapters(
         return issues;
       },
       resolveTarget: () => ({}),
-      async execute(ctx, args): Promise<ToolResult> {
+      async execute(ctx, args, limits): Promise<ToolResult> {
         const scopes = effectiveVisibleScopes(ctx);
         const docId = stringOrDefault(args.doc_id, "");
         const startLine = Math.max(1, integerOrDefault(args.start_line, 1));
@@ -946,32 +945,34 @@ export function createCoreToolAdapters(
           };
         }
 
-        const compacted = compactEvidence(result.evidence, maxEvidenceChars);
-        const truncated = result.truncated === true || compacted.text_truncated;
-        const locatorStart = compacted.evidence.locator?.start_line ?? startLine;
-        const serverNext =
-          typeof result.next_cursor === "string" && result.next_cursor.length > 0
-            ? result.next_cursor
-            : undefined;
-        const nextCursor =
-          serverNext ??
-          (truncated
-            ? compacted.text_truncated
-              ? `line:${locatorStart + compacted.kept_lines}`
-              : `line:${(compacted.evidence.locator?.end_line ?? endLine) + 1}`
-            : undefined);
+        const locatorStart = result.evidence.locator?.start_line ?? startLine;
+        const column = integerOrDefault(args.start_column, 1);
+        const lines = redactText(result.evidence.text, { preserve_line_breaks: true }).split(/\r\n|\n|\r/);
+        const page = textPage(lines, locatorStart, column, Math.min(maxEvidenceChars, limits?.max_content_chars ?? Infinity));
+        if (!page) return {
+          call_id: "", status: "failed", content: { reason_code: "INVALID_ARGUMENTS" },
+          truncated: false, evidence_ids: [],
+        };
+        // The IPC cursor may be far beyond the actual text budget of this turn.
+        const truncated = result.truncated || !!page.next;
+        const nextCursor = page.next ?? result.next_cursor ?? (truncated ? `line:${page.end + 1}` : undefined);
+        const evidence = {
+          ...result.evidence, text: page.text,
+          locator: { ...result.evidence.locator, start_line: locatorStart, end_line: page.end },
+        };
 
         return {
           call_id: "",
           status: "success",
           content: {
-            title: compacted.evidence.title,
-            line_range: `L${locatorStart}-L${compacted.evidence.locator?.end_line ?? endLine}`,
-            text: compacted.evidence.text,
-            locator: compacted.evidence.locator,
-            evidences: [compacted.evidence],
+            title: evidence.title,
+            line_range: `L${locatorStart}-L${page.end}`,
+            ...(column > 1 ? { start_column: column } : {}),
+            text: evidence.text,
+            locator: evidence.locator,
+            evidences: [evidence],
           },
-          evidence_ids: [compacted.evidence.evidence_id],
+          evidence_ids: [evidence.evidence_id],
           truncated,
           ...(nextCursor ? { next_cursor: nextCursor } : {}),
         };

@@ -12,6 +12,7 @@ import type {
   UserProfileExport,
 } from "@savalet/contracts";
 import { createMockSavaletdClient } from "@savalet/contracts";
+import { listenHttp } from "@savalet/contracts/listen";
 import { AuditTrail } from "@savalet/policy-core";
 import { createUserProfileService, type UserProfileService, type UpsertProfileInput } from "@savalet/profile-user";
 import {
@@ -735,9 +736,7 @@ async function withHttpServer(
         res.end("internal error");
       });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : 0;
+  const { port } = await listenHttp(server, 0, "127.0.0.1");
   try {
     await run(`http://127.0.0.1:${port}`);
   } finally {

@@ -294,7 +294,20 @@ fn finish_embedding(mut stream: TcpStream) {
     }
     let mut request = vec![0; content_length];
     reader.read_exact(&mut request).unwrap();
-    let body = r#"{"embedding":[1.0,0.0]}"#;
+    let payload: Value = serde_json::from_slice(&request).unwrap();
+    assert_eq!(payload["purpose"], "document");
+    let inputs = payload["input"]
+        .as_array()
+        .expect("two files should share one batch");
+    assert_eq!(inputs.len(), 2);
+    for expected in ["freshaddition", "revisedcontent"] {
+        assert!(
+            inputs
+                .iter()
+                .any(|v| v.as_str().unwrap().contains(expected))
+        );
+    }
+    let body = r#"{"data":[{"index":1,"embedding":[1.0,0.0]},{"index":0,"embedding":[0.0,1.0]}]}"#;
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -361,7 +374,6 @@ watcher:
     assert_eq!(ok_result(&health)["workspaces_ready"], 1);
 
     finish_embedding(blocked_embedding);
-    finish_embedding(accept_embedding(&embedding));
     wait_for("added and modified files to become searchable", || {
         (search(&endpoint, "freshaddition") == 1 && search(&endpoint, "revisedcontent") == 1).then_some(())
     });
@@ -466,6 +478,17 @@ watcher:
     assert_eq!(catalog["files"][0]["rel_path"], "content/tarjan.md");
     assert_eq!(catalog["files"][0]["visibility"], "blog-public");
     assert_eq!(catalog["files"][0]["index_state"], "indexed");
+    for (needle, total) in [("NT\\Tarjan", 1), ("tar_an", 0), ("%", 0), ("secret", 0)] {
+        let page = call(
+            &endpoint,
+            "catalog.list",
+            json!({
+                "visible_scopes": ["blog-public"], "limit": 1, "offset": 0,
+                "filters": { "path_prefix": "CONTENT/", "name_contains": needle },
+            }),
+        );
+        assert_eq!(ok_result(&page)["total"], total, "{needle}");
+    }
 
     // 4. changes.recent：双时态字段
     let changes = call(

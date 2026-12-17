@@ -3,7 +3,8 @@ import { evaluatePolicy } from "@savalet/policy-core";
 import type { OrchestratorDeps } from "./types.ts";
 
 export function webAvailable(ctx: RequestContext, deps: OrchestratorDeps): boolean {
-  return !!(deps.webSearch || deps.webTools) && evaluatePolicy(ctx, "web.fetch", {}).allowed;
+  return !declinesWeb(ctx.message) && !!(deps.webSearch || deps.webTools) &&
+    evaluatePolicy(ctx, "web.fetch", {}).allowed;
 }
 
 function asksWebCapability(message: string): boolean {
@@ -46,6 +47,8 @@ export function declinesWeb(text: string): boolean {
 }
 
 export function declinesLocalLookup(text: string): boolean {
+  if (/(?:别|不要|不用|不必|无需|禁止|先不)(?:再|去)?(?:查|搜|检索|查找|搜索)(?:任何|其他|别的)?资料(?:[，,。！!？?；;\s]|$)/.test(text) ||
+      /(?:只|仅)(?:根据|凭|用|看|按)(?:这轮|本轮|我|这次)(?:发的|贴的|给的|提供的)(?:材料|内容|文字|文本|附件)/.test(text)) return true;
   return text.split(CLAUSE).some(part => cancelled(part, LOCAL_SOURCE)) ||
     /都别查|(?:只|仅)(?:根据|凭|用|看|按)(?:刚才的|当前的|这段)?(?:对话|上文|聊天记录)/.test(text);
 }

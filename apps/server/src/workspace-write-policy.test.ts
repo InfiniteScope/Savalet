@@ -1573,6 +1573,58 @@ test("default notes rejects ancestor and descendant overlap with public or read-
   assert.ok(overlapParent.status === 403 || overlapParent.status === 409);
 });
 
+test("workspace.read_file resumes by the visible lines and columns, including escaped source", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-work-pages-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const lines = ["first", '"'.repeat(4300), ...Array.from({ length: 210 }, (_, i) => "line " + i)];
+  writeFileSync(join(dir, "sample.md"), lines.join("\r\n"));
+  const config = normalizeAppConfig({ workspaces: [
+    { id: "ws_code", name: "Code", path: dir, visibility: "ws:code", default_depth: "catalog-only" },
+  ] });
+  const runtime = new ToolRuntime();
+  const ipc = createMockSavaletdClient();
+  let checks = 0;
+  for (const tool of createWorkspaceTools(config, {
+    ...ipc, async checkPath(req) { checks++; return ipc.checkPath(req); },
+  }, dir)) runtime.register(tool);
+  const ctx: RequestContext = {
+    request_id: "page", session_id: "page", received_at: "2026-12-17T00:00:00Z", message: "读取文件",
+    viewer: { role: "owner", user_id: "owner", visible_scopes: ["ws:code"] },
+    location: { kind: "local", workspace_id: "ws_code" },
+  };
+  let cursor: string | undefined = "line:1";
+  let text = "";
+  for (let i = 0; cursor && i < 10; i++) {
+    const [, line, , column] = cursor.split(":");
+    const page = await runtime.invoke(ctx, {
+      call_id: "page" + i, tool_name: "workspace.read_file",
+      arguments: { workspace_id: "ws_code", rel_path: "sample.md", start_line: Number(line), start_column: Number(column ?? 1) },
+    });
+    assert.equal(page.status, "success");
+    assert.ok(JSON.stringify(page.content).length < 5500);
+    text += (i && !column ? "\n" : "") + page.content.content;
+    cursor = page.next_cursor;
+    assert.equal(checks, i + 1);
+  }
+  assert.equal(cursor, undefined);
+  assert.equal(text, lines.join("\n"));
+  const tail = (options: Record<string, unknown>) => runtime.invoke(ctx, {
+    call_id: "tail", tool_name: "workspace.read_file",
+    arguments: { workspace_id: "ws_code", rel_path: "sample.md", tail_lines: 2, ...options },
+  });
+  const last = await tail({});
+  assert.equal(last.content.content, lines.slice(-2).join("\n"));
+  assert.equal(last.content.start_line, lines.length - 1);
+  assert.equal(last.next_cursor, undefined);
+  assert.equal((await tail({ start_line: 1 })).status, "failed");
+  assert.equal((await tail({ tail_lines: 201 })).status, "failed");
+  writeFileSync(join(dir, "sample.md"), "a".repeat(7000) + "only-at-end");
+  const long = await tail({});
+  assert.equal(long.truncated, true);
+  assert.ok(String(long.content.content).endsWith("only-at-end"));
+  assert.equal(long.content.start_column, 3012);
+});
+
 test("workspace.search_files finds filenames and content safely while skipping ignored dirs and redacting secrets", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-ws-search-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1580,6 +1632,8 @@ test("workspace.search_files finds filenames and content safely while skipping i
   mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
   writeFileSync(join(dir, "src", "algo.ts"), "export function tarjanScc() {\n  const token = 'sk-1234567890abcdef123456';\n  return token;\n}\n");
   writeFileSync(join(dir, "node_modules", "pkg", "ignored.ts"), "export function tarjanScc() {}");
+  writeFileSync(join(dir, "src", "other.tsx"), "export const other = 1;");
+  writeFileSync(join(dir, "src", "hidden.ts"), "export const hidden = 1;");
 
   const config = normalizeAppConfig({
     workspaces: [
@@ -1588,7 +1642,13 @@ test("workspace.search_files finds filenames and content safely while skipping i
   });
   const ipc = createMockSavaletdClient();
   const runtime = new ToolRuntime();
-  for (const tool of createWorkspaceTools(config, ipc, dir)) runtime.register(tool);
+  for (const tool of createWorkspaceTools(config, {
+    ...ipc,
+    async checkPath(args) {
+      if (args.rel_path === "src/hidden.ts") return { allowed: false, reason_code: "PATH_FORBIDDEN" as const };
+      return ipc.checkPath(args);
+    },
+  }, dir)) runtime.register(tool);
   const ownerCtx: RequestContext = {
     request_id: "req_search",
     session_id: "ses_search",
@@ -1625,4 +1685,30 @@ test("workspace.search_files finds filenames and content safely while skipping i
   });
   assert.equal(globHit.status, "success");
   assert.deepEqual(globHit.content.files, ["src/algo.ts"]);
+  assert.equal(globHit.content.total_matched_files, 1);
+  for (const [path_pattern, case_sensitive, files] of [
+    ["SRC\\AL?O.TS", false, ["src/algo.ts"]], ["SRC/*.TS", true, []],
+    ["*.tsx", true, ["src/other.tsx"]], ["hidden", false, []],
+  ] as const) {
+    const page = await runtime.invoke(ownerCtx, {
+      call_id: "case", tool_name: "workspace.search_files",
+      arguments: { workspace_id: "ws_code", path_pattern, case_sensitive },
+    });
+    assert.deepEqual(page.content.files, files);
+  }
+  const sensitive = await runtime.invoke(ownerCtx, {
+    call_id: "sensitive", tool_name: "workspace.search_files",
+    arguments: { workspace_id: "ws_code", query: "sk-1234567890abcdef" },
+  });
+  assert.deepEqual(sensitive.content.matches, []);
+
+  // A sparse pattern must let the server process concurrent workspace changes.
+  for (let i = 0; i < 70; i++) writeFileSync(join(dir, `fixture-${i}.txt`), "");
+  setImmediate(() => { config.workspaces.splice(0); });
+  const removed = await runtime.invoke(ownerCtx, {
+    call_id: "unmounted", tool_name: "workspace.search_files",
+    arguments: { workspace_id: "ws_code", path_pattern: "*.ts" },
+  });
+  assert.equal(removed.status, "denied");
+  assert.equal(removed.content.reason_code, "SCOPE_FORBIDDEN");
 });

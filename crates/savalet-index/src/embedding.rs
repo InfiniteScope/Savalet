@@ -6,6 +6,7 @@
 
 use crate::chunk::is_cjk;
 use crate::IndexError;
+use savalet_protocol::EmbeddingPurpose;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -15,6 +16,11 @@ use std::time::Duration;
 pub trait EmbeddingProvider: Send + Sync {
     fn dimensions(&self) -> usize;
     fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError>;
+
+    /// 对称模型复用文档向量化，非对称模型在桥端单独处理查询。
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>, IndexError> {
+        self.embed(query)
+    }
 
     /// 批量向量化；默认逐条调用 `embed`，远程回环桥可覆盖为单次批量请求以降低往返延迟。
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
@@ -279,16 +285,11 @@ impl LoopbackHttpEmbedding {
         }
         Ok(vector)
     }
-}
 
-impl EmbeddingProvider for LoopbackHttpEmbedding {
-    fn dimensions(&self) -> usize {
-        self.dimensions
-    }
-
-    fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError> {
+    fn embed_one(&self, text: &str, purpose: EmbeddingPurpose) -> Result<Vec<f32>, IndexError> {
         let payload = serde_json::json!({
             "input": text,
+            "purpose": purpose,
             "dimensions": self.dimensions,
         })
         .to_string();
@@ -298,6 +299,20 @@ impl EmbeddingProvider for LoopbackHttpEmbedding {
             .or_else(|| parsed.get("data")?.get(0)?.get("embedding"))
             .ok_or_else(|| IndexError::Embedding("回环 Embedding 响应缺少向量数组".to_string()))?;
         self.parse_vector_value(vector_value)
+    }
+}
+
+impl EmbeddingProvider for LoopbackHttpEmbedding {
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError> {
+        self.embed_one(text, EmbeddingPurpose::Document)
+    }
+
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>, IndexError> {
+        self.embed_one(query, EmbeddingPurpose::Query)
     }
 
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
@@ -310,6 +325,7 @@ impl EmbeddingProvider for LoopbackHttpEmbedding {
 
         let payload = serde_json::json!({
             "input": texts,
+            "purpose": EmbeddingPurpose::Document,
             "dimensions": self.dimensions,
         })
         .to_string();
@@ -328,17 +344,22 @@ impl EmbeddingProvider for LoopbackHttpEmbedding {
 
         let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
         for (fallback_idx, item) in data.iter().enumerate() {
-            let idx = item
-                .get("index")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(fallback_idx);
+            let idx = match item.get("index") {
+                None => fallback_idx,
+                Some(index) => index
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| IndexError::Embedding("批量向量序号无效".into()))?,
+            };
             let vec_val = item
                 .get("embedding")
                 .ok_or_else(|| IndexError::Embedding("回环批量 Embedding 项缺少 embedding".to_string()))?;
             indexed.push((idx, self.parse_vector_value(vec_val)?));
         }
         indexed.sort_by_key(|(idx, _)| *idx);
+        if indexed.iter().enumerate().any(|(i, (idx, _))| i != *idx) {
+            return Err(IndexError::Embedding("批量向量序号缺失、越界或重复".into()));
+        }
         Ok(indexed.into_iter().map(|(_, vec)| vec).collect())
     }
 }
@@ -425,6 +446,25 @@ fn decode_chunked_body(mut raw: &[u8]) -> Result<Vec<u8>, IndexError> {
 mod tests {
     use super::*;
 
+    fn read_payload(stream: &mut TcpStream) -> Value {
+        use std::io::{BufRead, BufReader};
+
+        let mut reader = BufReader::new(stream);
+        let mut len = None;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                len = Some(value.parse::<usize>().unwrap());
+            }
+        }
+        let mut bytes = vec![0; len.unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     #[test]
     fn hashing_embedding_is_deterministic_and_normalized() {
         let embedder = HashingEmbedding::new(256).unwrap();
@@ -476,8 +516,11 @@ mod tests {
         let handle = std::thread::spawn(move || {
             for idx in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut req_buf = [0u8; 2048];
-                let _ = stream.read(&mut req_buf);
+                let request = read_payload(&mut stream);
+                assert_eq!(
+                    request["purpose"],
+                    if idx == 0 { "document" } else { "query" }
+                );
                 let body = if idx == 0 {
                     r#"{"embedding":[0.6,0.8,0.0]}"#
                 } else {
@@ -494,10 +537,37 @@ mod tests {
 
         let embedder =
             LoopbackHttpEmbedding::new(&format!("http://{addr}/embeddings"), 3).unwrap();
-        let v1 = embedder.embed("hello").unwrap();
+        let v1 = embedder.embed_batch(&["hello"]).unwrap().pop().unwrap();
         assert_eq!(v1, vec![0.6f32, 0.8, 0.0]);
-        let v2 = embedder.embed("world").unwrap();
+        let v2 = embedder.embed_query("world").unwrap();
         assert_eq!(v2, vec![0.1f32, 0.2, 0.3]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_batch_indices_never_attach_a_vector_to_another_document() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for idx in [-1, 0, 2] {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_payload(&mut stream);
+                let body = serde_json::json!({"data": [
+                    {"index": 0, "embedding": [1.]}, {"index": idx, "embedding": [2.]}
+                ]})
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let embedder = LoopbackHttpEmbedding::new(&format!("http://{addr}/embeddings"), 1).unwrap();
+        for _ in 0..3 {
+            assert!(embedder.embed_batch(&["first", "second"]).is_err());
+        }
         handle.join().unwrap();
     }
 
@@ -510,8 +580,7 @@ mod tests {
 
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 4096];
-            let _ = stream.read(&mut req_buf);
+            assert_eq!(read_payload(&mut stream)["purpose"], "document");
             // 故意乱序 index:1 在前，验证客户端按 index 正确排序还原。
             let body = r#"{"data":[{"index":1,"embedding":[0.4,0.5,0.6]},{"index":0,"embedding":[0.1,0.2,0.3]}]}"#;
             let resp = format!(

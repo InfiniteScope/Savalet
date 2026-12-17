@@ -179,6 +179,14 @@ pub enum SearchMode {
     Vector,
 }
 
+/// 本机向量桥的输入用途。单个分块和单个查询不能按输入形状区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingPurpose {
+    Document,
+    Query,
+}
+
 /// 扫描模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -346,6 +354,8 @@ pub struct CatalogFilters {
     pub processing_depth: Option<ProcessingDepth>,
     pub index_state: Option<IndexState>,
     pub path_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_contains: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

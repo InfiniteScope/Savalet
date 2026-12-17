@@ -1,5 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { EmbeddingPurpose } from "@savalet/contracts";
+import { listenHttp } from "@savalet/contracts/listen";
 import { readEmbedApiKey, type DocumentParserConfig, type SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
 import { parseDocumentBuffer, parserFingerprint } from "./doc-parser.ts";
@@ -22,6 +24,16 @@ const MAX_EMBED_INPUT_CHARS = 1800;
 /** 允许最多 64 MiB 原始文件经 Base64 编码后（约 85.4 MiB + JSON 封装）投递。 */
 const PARSE_BODY_LIMIT = 96 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
+
+// Qwen3-Embedding uses asymmetric retrieval. Never infer purpose from a singleton:
+// a one-paragraph note and a retried document chunk are singletons too.
+const QWEN_QUERY_PREFIX = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ";
+
+function prepareInput(text: string, purpose: EmbeddingPurpose, model: string): string {
+  const clipped = clipEmbedInput(text);
+  if (purpose !== "query" || !/(?:^|\/)qwen3-embedding(?:$|[:-])/i.test(model.trim())) return clipped;
+  return clipped.startsWith(QWEN_QUERY_PREFIX) ? clipped : QWEN_QUERY_PREFIX + clipped;
+}
 
 function clipEmbedInput(text: string): string {
   const trimmed = text.trim();
@@ -247,7 +259,8 @@ export function createEmbeddingBridgeServer(
         body.input.every((item): item is string => typeof item === "string" && item.trim().length > 0)
           ? body.input
           : null;
-      if (!body || (!isSingle && !batchInputs)) {
+      const purpose = body?.purpose === undefined ? "document" : body.purpose;
+      if (!body || (!isSingle && !batchInputs) || (purpose !== "document" && purpose !== "query")) {
         sendJson(res, 400, { error: "INVALID_INPUT" });
         return;
       }
@@ -441,9 +454,9 @@ export function createEmbeddingBridgeServer(
       try {
         let vectors: number[][];
         if (isSingle) {
-          vectors = await requestEmbeddings(clipEmbedInput(body.input as string));
+          vectors = await requestEmbeddings(prepareInput(body.input as string, purpose, active.model_id));
         } else {
-          const clippedBatch = batchInputs!.map(clipEmbedInput);
+          const clippedBatch = batchInputs!.map((text) => prepareInput(text, purpose, active.model_id));
           try {
             vectors = await requestEmbeddings(clippedBatch);
           } catch (batchErr) {
@@ -528,23 +541,7 @@ export function createEmbeddingBridgeServer(
       return currentParseEndpoint;
     },
     async listen(port = defaultPort, host = defaultHost): Promise<AddressInfo> {
-      await new Promise<void>((resolve, reject) => {
-        const onError = (err: Error) => {
-          server.off("listening", onListen);
-          reject(err);
-        };
-        const onListen = () => {
-          server.off("error", onError);
-          resolve();
-        };
-        server.once("error", onError);
-        server.once("listening", onListen);
-        server.listen(port, host);
-      });
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        throw new Error("Embedding bridge 未返回有效监听地址");
-      }
+      const address = await listenHttp(server, port, host);
       const hostFormatted = address.address.includes(":")
         ? `[${address.address}]`
         : address.address;

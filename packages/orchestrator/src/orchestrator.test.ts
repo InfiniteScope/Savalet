@@ -537,7 +537,7 @@ test("AGENT_LOOP stops at max_steps with BUDGET_EXHAUSTED instead of looping for
         {
           call_id: `call_${call_index}`,
           tool_name: "knowledge.search",
-          arguments: { query: "tarjan", top_k: 2 },
+          arguments: { query: "tarjan", top_k: 2 + call_index },
         },
       ],
     }),
@@ -551,9 +551,62 @@ test("AGENT_LOOP stops at max_steps with BUDGET_EXHAUSTED instead of looping for
   assert.equal(answer.route, "AGENT_LOOP");
   assert.equal(llm.callCount, 4);
   assert.equal(answer.usage.model_calls, 4);
+  assert.equal(llm.calls.at(-1)?.options.tools, undefined);
+  assert.equal(answer.trace?.filter((t) => t.tool_name === "knowledge.search").length, 3);
   assert.ok(answer.warnings.includes("BUDGET_EXHAUSTED"));
   assert.match(answer.text, /预算上限/);
   assert.ok(answer.evidence_ids.includes("ev_pub"));
+});
+
+test("repeated successful reads trigger one answer-only turn without repeating the I/O", async () => {
+  const llm = new MockLlmGateway({ handler: ({ call_index, options }) => options.tools
+    ? { text: "我来查一下。", tool_calls: [{
+        call_id: String(call_index), tool_name: "catalog.query",
+        arguments: call_index === 0 ? { name_contains: "tarjan", offset: 0 } : { offset: 0, name_contains: "tarjan" },
+      }] }
+    : { text: "找到了 tarjan.md。" } });
+  const events: ExecutionTraceEvent[] = [];
+  const answer = await handleRequest({
+    ...ownerCtx("看看工作区的 Tarjan 文件"), interaction_mode: "work", location: { kind: "local", workspace_id: "ws_blog" },
+  }, { ipc: makeDataset(), llm, onTrace: (e) => events.push(e) });
+  assert.equal(answer.usage.model_calls, 3);
+  assert.equal(answer.text, "找到了 tarjan.md。");
+  assert.ok(!answer.warnings.includes("BUDGET_EXHAUSTED"));
+  const trace = answer.trace?.filter((step) => step.tool_name === "catalog.query");
+  assert.equal(trace?.length, 1);
+  assert.match(trace![0]!.result_summary ?? "", /找到 1 个文件/);
+  assert.ok(!events.some((e) => e.type === "text_delta" && e.text.includes("我来查")));
+  const prompt = llm.calls.at(-1)!.envelope.dynamic_suffix.join("\n");
+  assert.match(prompt, /tarjan\.md/);
+  assert.doesNotMatch(prompt, /private\/diary/);
+});
+
+test("Work allows a new page and re-reads after a write, with a receipt if the model then fails", async () => {
+  const seen: string[] = [];
+  class TestRuntime extends ToolRuntime {
+    override async invoke(_ctx: RequestContext, call: Parameters<ToolRuntime["invoke"]>[1]): Promise<ToolResult> {
+      seen.push(call.call_id);
+      return {
+        call_id: call.call_id, status: "success", truncated: false, evidence_ids: [],
+        content: call.tool_name === "local_notes.write"
+          ? { rel_path: "actual.md", bytes_written: 4, auto_approved: true }
+          : { total: 2, files: [] },
+      };
+    }
+  }
+  const read = (call_id: string, offset: number) => ({ call_id, tool_name: "catalog.query", arguments: { offset } });
+  const llm = new MockLlmGateway({ handler: ({ call_index }) => {
+    if (call_index === 0) return { tool_calls: [read("first", 0), read("same", 0), read("next", 1)] };
+    if (call_index === 1) return { tool_calls: [
+      { call_id: "write", tool_name: "local_notes.write", arguments: { rel_path: "guessed.md" } }, read("again", 0),
+    ] };
+    throw new Error("model stopped");
+  } });
+  const answer = await handleRequest({ ...ownerCtx("整理目录"), interaction_mode: "work" },
+    { ipc: makeDataset(), llm, tools: new TestRuntime() });
+  assert.deepEqual(seen, ["first", "next", "write", "again"]);
+  assert.match(answer.text, /已写入 .*actual\.md/);
+  assert.doesNotMatch(answer.text, /guessed/);
 });
 
 test("AGENT_LOOP completes when the model stops requesting tools", async () => {
@@ -2736,6 +2789,66 @@ const replyWindow = { recent_turns: 1, recent_messages: [
   { role: "user" as const, content: "怎么安排吉他练习" },
   { role: "assistant" as const, content: "平日练半小时。" },
 ] };
+
+test("listening and terse edits stay conversational even with a workspace and available tools", async () => {
+  for (const message of [
+    "唉，今天真的有点累。", "有点烦，只想吐槽一下。", "我现在好迷茫，不想听建议。",
+    "我想找个人说说话", "早啊", "嗯，好。", "说人话。", "那第二个呢？", "没听懂，换个说法吧",
+    "用表格对比一下", "能再短一点吗？", "你确定？", "我指的是第一步，能再说具体点吗？", "那第二个呢？能再说具体点吗？",
+  ]) {
+    const llm = new MockLlmGateway({ replies: [{ text: "好。" }] });
+    const answer = await handleRequest({ ...ownerCtx(message), session_window: replyWindow },
+      { ipc: makeDataset(), llm, allowWorkEscalation: true });
+    assert.equal(answer.text, "好。", message);
+    assert.equal(llm.callCount, 1, message);
+    assert.equal(llm.calls[0]!.options.tools, undefined, message);
+    assert.ok(!answer.trace?.some((t) => t.tool_name === "ipc.searchIndex"), message);
+  }
+  for (const message of ["你确定有论文支持吗？", "我觉得不对，日记里写的是什么？", "那第二个文件呢？", "你确定？换个主题呢？"]) {
+    assert.ok(!isConversationalFollowUp({ ...ownerCtx(message), session_window: replyWindow }));
+  }
+  assert.ok(!isConversationalFollowUp(ownerCtx("那第二个呢？")));
+});
+
+test("a self-contained schedule uses the supplied budget without invoking a planner or looking up private records", async () => {
+  for (const message of ["我有三门课要复习，只有两小时，给我两个分配方案，每个一句话。", "每天30分钟，怎么安排吉他练习？"]) {
+    const llm = new MockLlmGateway({ replies: [{ text: "安排好了。" }] });
+    const answer = await handleRequest(ownerCtx(message), { ipc: makeDataset(), llm });
+    assert.equal(answer.text, "安排好了。");
+    assert.equal(llm.callCount, 1);
+    assert.equal(llm.calls[0]?.options.tools, undefined);
+    assert.match(llm.calls[0]!.envelope.stable_prefix.join(""), /相加核对总量/);
+    assert.ok(!answer.trace?.some((t) => t.tool_name === "ipc.searchIndex"));
+  }
+  const lookup = await handleRequest(ownerCtx("看看我的笔记，只有两小时，怎么安排复习？"), { ipc: makeDataset() });
+  assert.ok(lookup.trace?.some((t) => t.tool_name === "ipc.searchIndex"));
+});
+
+test("Work keeps local reads when web is declined and blocks unadvertised web calls", async () => {
+  let ran = false;
+  const runtime = new ToolRuntime();
+  runtime.register({
+    name: "web.search", action: "web.fetch", resolveTarget: () => ({}),
+    execute: async () => { ran = true; throw new Error("unexpected web request"); },
+  });
+  const llm = new MockLlmGateway({ replies: [
+    { tool_calls: [{ call_id: "web", tool_name: "web.search", arguments: { query: "private" } }] },
+    { text: "没有联网。" },
+  ] });
+  const answer = await handleRequest({ ...ownerCtx("不要联网，在工作区找到笔记后总结"), interaction_mode: "work" },
+    { ipc: makeDataset(), llm, tools: runtime, webSearch: async () => ({ evidences: [] }) });
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.equal(ran, false);
+  assert.ok(!llm.calls[0]?.options.tools?.some((tool) => tool.name === "web.search"));
+  assert.ok(answer.warnings.includes("TOOL_DENIED:web.search"));
+  const localOnly = new MockLlmGateway({ replies: [{ text: "就用这段。" }] });
+  const plain = await handleRequest({
+    ...ownerCtx("别查资料，只凭这轮给的内容说"), interaction_mode: "work",
+  }, { ipc: makeDataset(), llm: localOnly, tools: runtime });
+  assert.equal(plain.text, "就用这段。");
+  assert.equal(localOnly.calls[0]?.options.tools, undefined);
+  assert.ok(!plain.trace?.length);
+});
 
 test("ambiguous conversation uses one classifier and one answer, keeps roles separate and offers no tools", async () => {
   for (const [message, label, mode] of [

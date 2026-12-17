@@ -1,0 +1,148 @@
+import type { ToolCall, ToolResult } from "@savalet/contracts";
+import { redactText, redactToolResult } from "@savalet/policy-core";
+import { MAX_AGENT_OBSERVATION_CHARS, isRecord, safeLabel } from "../shared.ts";
+
+function shortHit(hit: unknown, chars: number): unknown {
+  if (!isRecord(hit)) return hit;
+  const { evidence_id, doc_id, title, locator, text, text_truncated } = hit;
+  return {
+    evidence_id, doc_id, title: typeof title === "string" ? title.slice(0, 100) : undefined,
+    ...(isRecord(locator) ? { start_line: locator.start_line, end_line: locator.end_line } : {}),
+    ...(typeof text === "string" ? {
+      text: text.slice(0, chars), text_truncated: !!text_truncated || text.length > chars,
+    } : {}),
+  };
+}
+
+function compactObservationContent(toolName: string, rawContent: Record<string, unknown>): Record<string, unknown> {
+  const content = { ...rawContent };
+  if (toolName === "workspace.list_files" && Array.isArray(content.entries)) {
+    // The parent directory is already in rel_dir. Avoid repeating it for every entry.
+    content.entries = content.entries.map((entry) => isRecord(entry) && typeof entry.name === "string"
+      ? entry.name + (entry.kind === "dir" ? "/" : "") : entry);
+  }
+  // 去除与主字段重复的冗余副本，避免观测窗口被同一份文本占用双倍长度而提前截断。
+  if (Array.isArray(content.hits) && Array.isArray(content.evidences)) {
+    delete content.evidences;
+  } else if (typeof content.text === "string" && Array.isArray(content.evidences)) {
+    delete content.evidences;
+  }
+  if (toolName === "knowledge.outline" && Array.isArray(content.nodes) && typeof content.markdown === "string") {
+    delete content.markdown;
+  }
+  if (toolName === "research.outline_read" && content.matched_node && content.evidence && content.outline) {
+    delete content.outline;
+  }
+  return content;
+}
+
+export function formatToolObservation(call: ToolCall, rawResult: ToolResult): string {
+  const result = redactToolResult(rawResult);
+  const detail = result.content.error_detail;
+  const osDenied = (call.tool_name === "local_notes.write" || call.tool_name === "research.patch_note") &&
+    result.status === "failed" && detail && typeof detail === "object" &&
+    "code" in detail && (detail.code === "EPERM" || detail.code === "EACCES");
+  const targetExistsHint =
+    call.tool_name === "local_notes.write" &&
+    result.status === "failed" &&
+    result.content.reason_code === "TARGET_EXISTS"
+      ? "目标文件已存在（mode=create 不会覆盖已有文件）。若要精确修改已有内容，请先读取原文再调用 research.patch_note；若要在末尾追加，请传 mode='append'。"
+      : undefined;
+  const meta = {
+    tool_name: safeLabel(call.tool_name),
+    status: result.status,
+    ...(osDenied ? { diagnosis: "message" in detail && detail.message === "WINDOWS_LOW_INTEGRITY"
+      ? "Savalet 在 Windows 低完整性环境中运行。请用户退出后从普通桌面启动新版，不要要求管理员权限或反复授权。"
+      : "操作系统拒绝文件操作。告知用户失败阶段和错误码，请检查目录写权限或安全软件。不要要求重复授权插件，不要自动换路径或重试。" } : {}),
+    ...(targetExistsHint ? { hint: targetExistsHint } : {}),
+    evidence_ids: result.evidence_ids,
+    truncated: result.truncated,
+    next_cursor: result.next_cursor,
+  };
+  const content = compactObservationContent(call.tool_name, result.content);
+  const limit = MAX_AGENT_OBSERVATION_CHARS;
+  const label = `工具 ${meta.tool_name} 返回：`;
+  const full = JSON.stringify({ ...meta, content });
+  if (full.length <= limit) return label + full;
+  // Trim whole rows, not the serialized JSON. Never advance past an unseen file.
+  if (call.tool_name === "catalog.query" && Array.isArray(content.files)) {
+    const files = content.files.filter(isRecord).map(({ doc_id, workspace_id, rel_path, index_state, size_bytes, source_updated_at }) =>
+      ({ doc_id, workspace_id, rel_path, index_state, size_bytes, source_updated_at }));
+    const count = files.length;
+    const offset = typeof call.arguments.offset === "number" ? call.arguments.offset : 0;
+    while (files.length) {
+      const next_cursor = files.length < count ? `offset:${offset + files.length}` : meta.next_cursor;
+      const row = JSON.stringify({ ...meta, truncated: true, next_cursor, content: { files, total: content.total } });
+      if (row.length <= limit) return label + row;
+      files.pop();
+    }
+  }
+  // Give each result a snippet and a location instead of losing later hits.
+  if (call.tool_name === "knowledge.search" && Array.isArray(content.hits)) {
+    for (const size of [900, 480, 240, 120, 48, 0]) {
+      const hits = content.hits.map((hit) => shortHit(hit, size));
+      const row = JSON.stringify({ ...meta, truncated: true, content: { hits } });
+      if (row.length <= limit) return label + row;
+    }
+  }
+  const preview = JSON.stringify(content);
+  for (let size = limit - 300; size > 0; size = Math.floor(size * 0.75)) {
+    const row = JSON.stringify({ ...meta, truncated: true, content: { preview: preview.slice(0, size) } });
+    if (row.length <= limit) return label + row;
+  }
+  return label + JSON.stringify({ tool_name: meta.tool_name, status: meta.status, truncated: true });
+}
+
+export function describeToolCall(call: { tool_name: string; arguments: Record<string, unknown> }): string {
+  const args = call.arguments ?? {};
+  const priorityKeys = [
+    "query", "name_contains", "path_prefix", "url", "path_pattern", "rel_path", "rel_dir", "doc_id", "section_query",
+    "runner", "path", "workspace_id", "key", "scope",
+  ];
+  for (const key of priorityKeys) {
+    const value = args[key];
+    if (typeof value === "string" && value.length > 0) {
+      return `${key}: ${value}`;
+    }
+  }
+  return typeof args.offset === "number" ? `offset: ${args.offset}` : call.tool_name;
+}
+
+export function confirmedWrite(name: string, result: ToolResult): string | undefined {
+  if (result.status !== "success" || (name !== "local_notes.write" && name !== "research.patch_note")) return;
+  const { rel_path, bytes_written } = result.content;
+  if (typeof rel_path !== "string" || !rel_path || rel_path.length > 256 ||
+      typeof bytes_written !== "number" || !Number.isSafeInteger(bytes_written) || bytes_written < 0 ||
+      /^[\\/]|[:\x00-\x1f`<>]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rel_path) ||
+      redactText(rel_path) !== rel_path) return;
+  return rel_path;
+}
+
+export function describeToolResult(name: string, result?: ToolResult): string {
+  if (!result) return "调用已停止";
+  if (result.status !== "success") {
+    return { pending_approval: "等待确认", denied: "权限不足，未执行", cancelled: "已取消", failed: "执行失败" }[result.status];
+  }
+  const { files, total, nodes, hits, changes, entries, matches, start_line, end_line, total_lines } = result.content;
+  if (name === "catalog.query" && Array.isArray(files)) {
+    if (!files.length) return total ? "本页没有文件" : "没有匹配的文件";
+    return typeof total === "number" && total > files.length
+      ? `显示 ${files.length} 个文件，共 ${total} 个` : `找到 ${files.length} 个文件`;
+  }
+  const written = confirmedWrite(name, result);
+  if (written) return `已写入 ${written}`;
+  if (name === "workspace.read_file" && typeof start_line === "number" && typeof end_line === "number") {
+    if (!total_lines) return "文件为空";
+    if (end_line < start_line) return "已到文件末尾";
+    return `第 ${start_line}–${end_line} 行，共 ${total_lines} 行`;
+  }
+  if (Array.isArray(entries)) return `${entries.length} 项${result.truncated ? "，仅显示部分" : ""}`;
+  if (name === "workspace.search_files") {
+    const found = Array.isArray(matches) ? `${matches.length} 处匹配` : `${Array.isArray(files) ? files.length : 0} 个文件`;
+    return result.truncated ? `${found}，仅搜索部分内容` : found;
+  }
+  if (Array.isArray(nodes)) return `${nodes.length} 个章节`;
+  if (Array.isArray(changes)) return `${changes.length} 条变更`;
+  if (Array.isArray(hits) && !hits.length) return "没有找到相关内容";
+  return result.evidence_ids.length ? `返回 ${result.evidence_ids.length} 条证据` : "已完成";
+}

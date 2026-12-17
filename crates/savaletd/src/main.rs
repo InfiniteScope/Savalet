@@ -34,6 +34,20 @@ fn main() {
     }
 }
 
+async fn bind_ipc_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    // A successful bind(0) can still be unusable by the Node Fetch client.
+    const BLOCKED: &[u16] = &include!("../../../config/fetch-blocked-ports.json");
+    for _ in 0..8 {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        if addr.port() != 0 || !BLOCKED.contains(&listener.local_addr()?.port()) {
+            return Ok(listener);
+        }
+    }
+    Err(std::io::Error::other(
+        "系统连续分配了 Fetch 不可用的 IPC 端口",
+    ))
+}
+
 async fn run() -> Result<(), Box<dyn Error>> {
     let args = parse_args(std::env::args().skip(1))?;
 
@@ -67,7 +81,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
 
     // 先绑定端口拿到实际地址（支持 port=0 的测试场景），再初始化数据库与索引。
-    let listener = match tokio::net::TcpListener::bind(runtime.bind_addr).await {
+    let listener = match bind_ipc_listener(runtime.bind_addr).await {
         #[cfg(windows)]
         Err(err)
             if err.raw_os_error() == Some(10013)
@@ -77,12 +91,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let mut addr = runtime.bind_addr;
             addr.set_port(0);
             eprintln!("savaletd: Windows 拒绝绑定 {}，改用系统分配的回环端口", runtime.bind_addr);
-            tokio::net::TcpListener::bind(addr).await?
+            bind_ipc_listener(addr).await?
         }
         result => result?,
     };
     let bound = listener.local_addr()?;
 
+    let vectors_enabled = embedder.is_some();
     let daemon = Arc::new(Daemon::new_with_parser(
         &runtime,
         Arc::clone(&policy),
@@ -100,6 +115,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .then(|| start_watcher(&daemon, policy, &runtime))
         .flatten();
     start_reconciler(Arc::clone(&daemon), &runtime);
+    if vectors_enabled {
+        let weak = Arc::downgrade(&daemon);
+        tokio::spawn(async move {
+            let idle = Duration::from_secs(15);
+            loop {
+                tokio::time::sleep(idle).await;
+                let Some(daemon) = weak.upgrade() else { break };
+                daemon.release_idle_vector_pages(idle);
+            }
+        });
+    }
 
     let result = server::serve(daemon, listener, ipc_token).await;
     if let Some(watcher) = watcher {
@@ -323,6 +349,17 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn binding_a_busy_explicit_port_does_not_silently_change_it() {
+        let listener = bind_ipc_listener("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+        assert!(bind_ipc_listener(addr).await.is_err());
+    }
 
     #[test]
     fn parses_cli_flags() {

@@ -1,5 +1,5 @@
-import type { ViewerRole } from "@savalet/contracts";
-import type { DialogueHint } from "@savalet/router";
+import type { RequestContext, ViewerRole } from "@savalet/contracts";
+import { referencesLocalMaterial, type DialogueHint } from "@savalet/router";
 
 // Keep identity and evidence policy stable across turns. No message, model
 // output, workspace path or profile entry belongs in these role defaults.
@@ -35,14 +35,27 @@ export function buildSystemRules(role: ViewerRole, options: SystemRuleOptions = 
   return [...SYSTEM, ...(options.strict_grounding ? STRICT : NATURAL), ...STYLE, ROLES[role]];
 }
 
-export type DialogueMode = DialogueHint | "no_lookup";
+export type DialogueMode = DialogueHint | "no_lookup" | "planning";
 export type ConversationMode = DialogueMode | "general_fallback" | "provided_text";
+
+// A request for a plan with its own explicit time budget is usually complete.
+// Existing records, external facts and actual scheduling must use normal routing.
+export function isTimeBoxedPlan(ctx: RequestContext): boolean {
+  if (ctx.viewer.role !== "owner" || ctx.strict_grounding || ctx.interaction_mode === "work" ||
+      ctx.session_window?.attachments_context) return false;
+  const text = ctx.message.trim();
+  if (text.length > 160 || referencesLocalMaterial(text) ||
+      /查|搜|参考|根据|笔记|资料|日历|日程|文档|文件|项目|上次|之前|最新|在线|提醒|保存|创建|记录|记住|写入|执行|预约|订票|https?:|[\\/]/i.test(text)) return false;
+  return /(?:只有|只剩|一共|总共|每天|我有|能用|最多|预算|抽出)\s*[一二两三四五六七八九十半\d.]+\s*(?:个半?|半)?(?:小时|分钟|天|周)/.test(text) &&
+    /怎么(?:分配|安排|规划)|(?:帮我|给我|能否|如何|请).{0,14}(?:方案|分配|计划|安排|规划)/.test(text);
+}
 
 // This is the current turn's job. It must not be learned as an enduring trait.
 const TURN_RULES: Record<ConversationMode, string> = {
   small_talk: "日常聊天，未检索资料。问候时不报功能清单。倾听时用对方自己的用词，宁可少说，也别替对方补全故事。",
-  follow_up: "只回应这轮新增的问题，默认两三句。条件变了就舍弃不合适的旧建议，不另加任务。纠错只给更正和一句理由，只问一个例子时用一个具体场景讲清就停。要求详述时再展开。",
+  follow_up: "只回应这轮新增的问题，默认两三句。结合上轮回答理解指代，沿用没变的限制。给出安排前核对总量，附加步骤也算在预算内。条件变了就舍弃不合适的旧建议。纠错只给更正和一句理由，只问一个例子时用一个具体场景讲清就停。要求详述时再展开。",
   no_lookup: "本轮按要求不查资料、不执行操作。结合当前对话和用户提供的附件回答，缺少必要信息时说明缺口。",
+  planning: "根据目标和时长直接给方案。先把每项用时相加核对总量，包括休息和准备。时间用尽就不再安排其他事项。按要求的方案数和篇幅回答，省去开场、总结和追问。",
   provided_text: "只分析用户在本轮贴出的内容，明确结论的适用范围。没有查到对应原文，不能声称看过笔记或补写其中的内容。",
   general_fallback: "没有找到相关本地记录。根据用户给出的材料和常识回答，不声称读过未提供的文件。闲聊、改写或推理时不必汇报检索过程。",
 };

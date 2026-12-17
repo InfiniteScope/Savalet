@@ -1,4 +1,5 @@
 import { webAvailable } from "../web-intent.ts";
+import { confirmedWrite, describeToolCall, describeToolResult, formatToolObservation } from "./tool-observation.ts";
 import {
   USER_PROFILE_CATEGORIES,
   type Evidence,
@@ -30,7 +31,6 @@ import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
   MAX_AGENT_OBSERVATIONS,
-  MAX_AGENT_OBSERVATION_CHARS,
   MAX_PROMPT_EVIDENCE,
   buildSessionHistoryEnvelopeParts,
   buildSystemRules,
@@ -44,7 +44,6 @@ import {
   safeLabel,
   sanitizeReasoning,
   traceStep,
-  truncate,
   uniqueStrings,
   versionFor,
   type LlmFailureDetail,
@@ -80,74 +79,19 @@ function collectToolEvidence(
   }
 }
 
-function compactObservationContent(toolName: string, rawContent: Record<string, unknown>): Record<string, unknown> {
-  const content = { ...rawContent };
-  // 去除与主字段重复的冗余副本，避免观测窗口被同一份文本占用双倍长度而提前截断。
-  if (Array.isArray(content.hits) && Array.isArray(content.evidences)) {
-    delete content.evidences;
-  } else if (typeof content.text === "string" && Array.isArray(content.evidences)) {
-    delete content.evidences;
-  }
-  if (toolName === "knowledge.outline" && Array.isArray(content.nodes) && typeof content.markdown === "string") {
-    delete content.markdown;
-  }
-  if (toolName === "research.outline_read" && content.matched_node && content.evidence && content.outline) {
-    delete content.outline;
-  }
-  return content;
-}
+// Only collapse identical, successful reads inside one turn. No result is
+// cached or replayed across changes, requests or permission checks.
+const REPEATABLE_READS = new Set([
+  "catalog.query", "knowledge.search", "knowledge.outline", "knowledge.slice",
+  "workspace.list_files", "workspace.read_file", "workspace.search_files",
+  "changes.recent", "research.outline_read", "web.search", "web.fetch",
+]);
 
-function formatToolObservation(call: { tool_name: string }, result: ToolResult): string {
-  const detail = result.content.error_detail;
-  const osDenied = (call.tool_name === "local_notes.write" || call.tool_name === "research.patch_note") &&
-    result.status === "failed" && detail && typeof detail === "object" &&
-    "code" in detail && (detail.code === "EPERM" || detail.code === "EACCES");
-  const targetExistsHint =
-    call.tool_name === "local_notes.write" &&
-    result.status === "failed" &&
-    result.content.reason_code === "TARGET_EXISTS"
-      ? "目标文件已存在（mode=create 不会覆盖已有文件）。若要精确修改已有内容，请先读取原文再调用 research.patch_note；若要在末尾追加，请传 mode='append'。"
-      : undefined;
-  const payload = {
-    tool_name: call.tool_name,
-    status: result.status,
-    ...(osDenied ? { diagnosis: "message" in detail && detail.message === "WINDOWS_LOW_INTEGRITY"
-      ? "Savalet 在 Windows 低完整性环境中运行。请用户退出后从普通桌面启动新版，不要要求管理员权限或反复授权。"
-      : "操作系统拒绝文件操作。告知用户失败阶段和错误码，请检查目录写权限或安全软件。不要要求重复授权插件，不要自动换路径或重试。" } : {}),
-    ...(targetExistsHint ? { hint: targetExistsHint } : {}),
-    content: compactObservationContent(call.tool_name, result.content),
-    evidence_ids: result.evidence_ids,
-    truncated: result.truncated,
-    ...(result.next_cursor ? { next_cursor: result.next_cursor } : {}),
-  };
-  let serialized = "";
-  try {
-    serialized = JSON.stringify(payload);
-  } catch {
-    serialized = `{"tool_name":"${call.tool_name}","status":"${result.status}"}`;
-  }
-  return `工具 ${call.tool_name} 返回：${redactText(truncate(serialized, MAX_AGENT_OBSERVATION_CHARS))}`;
-}
-
-function describeToolCall(call: { tool_name: string; arguments: Record<string, unknown> }): string {
+function readKey(call: ToolCall): string | undefined {
+  if (!REPEATABLE_READS.has(call.tool_name)) return;
   const args = call.arguments ?? {};
-  const priorityKeys = [
-    "query", "url", "path_pattern", "rel_path", "rel_dir", "doc_id", "section_query",
-    "runner", "path", "workspace_id", "key", "scope",
-  ];
-  for (const key of priorityKeys) {
-    const value = args[key];
-    if (typeof value === "string" && value.length > 0) {
-      return `${key}: ${value}`;
-    }
-  }
-  try {
-    return JSON.stringify(args);
-  } catch {
-    return call.tool_name;
-  }
+  return JSON.stringify([call.tool_name, Object.keys(args).sort().map((key) => [key, args[key]])]);
 }
-
 function failedToolKey(call: ToolCall, result: ToolResult): string {
   const args = call.arguments ?? {};
   const targetKeys = [
@@ -396,7 +340,10 @@ export async function handleAgentLoop(
     description: tool.description,
     parameters: tool.parameters,
   }));
-  const observations: string[] = [];
+  const observations: { text: string; key?: string }[] = [];
+  const written = new Set<string>();
+  let finishAfterRepeat = false;
+  const hasTool = (name: string) => toolSpecs.some((tool) => tool.name === name);
   // `budget.timeout_ms` 是单步无响应（空闲）超时，而非把所有多步思考压在同一个 60s 倒计时里；
   // 同时设置整轮绝对安全上限，避免异常死循环无限占用资源。
   const stepTimeoutMs = Math.max(1, Math.floor(budget.timeout_ms));
@@ -440,13 +387,17 @@ export async function handleAgentLoop(
       ...budget,
       timeout_ms: Math.min(stepTimeoutMs, remainingTurnMs),
     };
+    // Reserve the last round for an answer, including on providers that
+    // ignore a textual "no more tools" instruction.
+    const answerOnly = finishAfterRepeat || (observations.length > 0 && step === budget.max_steps - 1);
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, { strict_grounding: ctx.strict_grounding === true }),
         ...ownerProfile.core_prefix,
         "你正在受控工具循环中工作。只用本轮提供的工具。按实际结果回答，区分已完成、待确认和失败的部分。denied 或 pending_approval 时不得声称成功，说明具体限制或还需确认什么。默认不复述工具日志和内部状态码。",
-        "写入长代码或文档时保持思考简洁，不要在思考阶段先完整重写全文再调用写入工具；同时需要产出代码和说明文档时，优先拆成独立小文件分次调用 local_notes.write，避免单次输出超限导致参数截断。",
-        "阅读长文档时，先用 knowledge.outline 定位章节，再用 knowledge.slice 读取相关行；目录骨架仅供导航。",
+        ...(hasTool("local_notes.write") ? ["写入代码或文档时直接生成文件内容。多文件分次调用 local_notes.write，写入成功的文件不要重复提交。"] : []),
+        ...(hasTool("knowledge.outline") && hasTool("knowledge.slice")
+          ? ["阅读长文档时先用 knowledge.outline 定位章节，再用 knowledge.slice 读取相关行。目录仅供导航，翻页使用 next_cursor。"] : []),
         MARKDOWN_ANSWER_INSTRUCTION,
         ...checkpointPrefix,
       ],
@@ -464,10 +415,12 @@ export async function handleAgentLoop(
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
         observations.length > 0
-          ? `已有工具观察：\n${observations.join("\n\n")}`
+          ? `已有工具观察：\n${observations.map(({ text }) => text).join("\n\n")}`
           : "尚未调用工具。",
-        ...(step === budget.max_steps - 1 && observations.length > 0
-          ? ["提示：当前已是本次执行的最后一步预算，请直接基于已有工具观察给出自然、清晰的最终回答，不要再调用新工具。"]
+        ...(answerOnly
+          ? [finishAfterRepeat
+            ? "上一步只请求了已完成的相同读取。根据已有结果直接回答，缺少关键信息时说明还缺什么。"
+            : "请根据已有结果直接给出最终回答，说明未完成的部分，不再调用工具。"]
           : []),
         ...(annotationBlock ? [annotationBlock] : []),
         ...(temporalCue ? [temporalCue] : []),
@@ -482,7 +435,7 @@ export async function handleAgentLoop(
       stepBudget,
       meter,
       warnings,
-      { tools: toolSpecs },
+      answerOnly ? {} : { tools: toolSpecs, deferTextForToolCall: true },
       (detail) => {
         lastLlmError = detail;
       },
@@ -502,12 +455,10 @@ export async function handleAgentLoop(
       completed = true;
       break;
     }
-
-    if (responseText.length > 0) {
-      observations.push(`模型说明：${truncate(responseText, 600)}`);
-    }
+    if (answerOnly) break;
 
     let stopAfterTools = false;
+    let onlyRepeatedReads = true;
     const evidenceCount = collected.size;
     for (const call of toolCalls) {
       if (!canContinue()) {
@@ -521,6 +472,7 @@ export async function handleAgentLoop(
       }
       toolCallCount += 1;
       if (call.arguments_parse_error) {
+        onlyRepeatedReads = false;
         previousFailure = undefined;
         const parseErr = call.arguments_parse_error;
         await traceStep(
@@ -536,13 +488,19 @@ export async function handleAgentLoop(
           async () => ({ ok: false }),
         );
         warnings.push(`TOOL_ARGS_INVALID:${safeLabel(call.tool_name)}`);
-        observations.push(
-          `工具 ${call.tool_name} 未执行（非权限拒绝）：${parseErr}。请精简思考过程，将长代码与说明文档拆分为更小的文件分次写入，或直接精炼作答。`,
-        );
+        observations.push({
+          text: `工具 ${safeLabel(call.tool_name)} 未执行（非权限拒绝）：${redactText(parseErr).slice(0, 360)}。请精简思考过程，将长代码与说明文档拆分为更小的文件分次写入，或直接精炼作答。`,
+        });
         while (observations.length > MAX_AGENT_OBSERVATIONS) {
           observations.shift();
         }
         continue;
+      }
+      const key = readKey(call);
+      if (key && observations.some((entry) => entry.key === key)) continue;
+      onlyRepeatedReads = false;
+      if (!key) {
+        for (const entry of observations) delete entry.key;
       }
       const result = await traceStep<ToolResult | undefined>(
         deps,
@@ -551,10 +509,7 @@ export async function handleAgentLoop(
           call_id: call.call_id,
           summary: describeToolCall(call),
           status: (value) => value ? traceStatusFor(value) : "failed",
-          result_summary: (value) =>
-            !value ? "调用已停止" : value.status === "success"
-              ? `返回 ${Array.isArray(value.evidence_ids) ? value.evidence_ids.length : 0} 条证据`
-              : `状态：${value.status}`,
+          result_summary: (value) => describeToolResult(call.tool_name, value),
           preview: (value) => value ? JSON.stringify(value.content ?? {}) : undefined,
         },
         async () => canContinue() ? runtime.invoke(ctx, call) : undefined,
@@ -564,7 +519,12 @@ export async function handleAgentLoop(
         break;
       }
       collectToolEvidence(result, scopes, collected, ctx.strict_grounding !== true && webAvailable(ctx, deps));
-      observations.push(formatToolObservation(call, result));
+      const receipt = confirmedWrite(call.tool_name, result);
+      if (receipt) written.add(receipt);
+      observations.push({
+        text: formatToolObservation(call, result),
+        ...(key && result.status === "success" ? { key } : {}),
+      });
       while (observations.length > MAX_AGENT_OBSERVATIONS) {
         observations.shift();
       }
@@ -597,6 +557,7 @@ export async function handleAgentLoop(
     }
 
     if (stopAfterTools) break;
+    finishAfterRepeat = onlyRepeatedReads;
     if ([...deniedCounts.values()].some((count) => count >= 2)) {
       warnings.push("TOOL_DENIED_REPEATED");
       repeatedDenial = true;
@@ -631,7 +592,7 @@ export async function handleAgentLoop(
     }
   }
 
-  if (!completed && !pendingApproval && !stoppedEarly) {
+  if (!completed && !pendingApproval && !stoppedEarly && !finishAfterRepeat) {
     warnings.push("BUDGET_EXHAUSTED");
   }
 
@@ -686,6 +647,10 @@ export async function handleAgentLoop(
       : `部分工具调用连续被安全策略拒绝，已停止继续尝试。${collectedSection}`;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
     if (repeatedDenial) showDenialNotice = false;
+  } else if (finishAfterRepeat && !completed) {
+    text = evidences.length ? `已停止重复读取。找到的相关内容如下。\n${evidenceSummary(evidences)}`
+      : "已停止重复读取，模型未能根据现有结果完成回答。";
+    claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   } else if (completed) {
     warnings.push("EMPTY_MODEL_RESPONSE");
     text =
@@ -698,6 +663,9 @@ export async function handleAgentLoop(
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   }
 
+  if (written.size && (!completed || !finalText || (ctx.strict_grounding && !evidences.length))) {
+    text = `已写入 ${[...written].map((path) => "`" + path + "`").join("、")}。\n\n${text}`;
+  }
   if (showDenialNotice) {
     text = `注意：部分工具调用被安全策略拒绝，相关操作未执行。\n\n${text}`;
   }

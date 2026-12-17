@@ -319,6 +319,23 @@ impl Drop for RunningDesktopBridge {
     }
 }
 
+async fn bind_desktop_listener() -> Result<(TcpListener, SocketAddr), String> {
+    // The desktop bridge is called from Node Fetch, just like the IPC server.
+    const BLOCKED: &[u16] = &include!("../../../../config/fetch-blocked-ports.json");
+    for _ in 0..8 {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .map_err(|err| format!("绑定桌面回环桥失败: {err}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|err| format!("读取桌面回环桥地址失败: {err}"))?;
+        if !BLOCKED.contains(&addr.port()) {
+            return Ok((listener, addr));
+        }
+    }
+    Err("系统连续分配了 Fetch 不可用的桌面桥端口".into())
+}
+
 pub async fn start_desktop_bridge(
     window: Option<tauri::WebviewWindow>,
 ) -> Result<RunningDesktopBridge, String> {
@@ -331,12 +348,7 @@ pub async fn start_desktop_bridge(
         pty: pty.clone(),
         window,
     };
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .map_err(|err| format!("绑定桌面回环桥失败: {err}"))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|err| format!("读取桌面回环桥地址失败: {err}"))?;
+    let (listener, local_addr) = bind_desktop_listener().await?;
     let router = build_bridge_router(state);
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
@@ -355,6 +367,16 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn desktop_listener_keeps_the_usable_loopback_socket_open() {
+        let (listener, addr) = bind_desktop_listener().await.unwrap();
+        assert_eq!(addr, listener.local_addr().unwrap());
+        assert!(addr.ip().is_loopback());
+        assert!(addr.port() > 0);
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
 
     #[tokio::test]
     async fn enforces_bearer_token_on_all_bridge_endpoints() {

@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./listen": "./src/listen.ts",
     "./profile-observation": "./src/profile-observation.ts"
   },
   "scripts": {

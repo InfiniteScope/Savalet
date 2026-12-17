@@ -297,6 +297,15 @@ test("createSqliteReadonlySavaletdClient enforces visible_scopes and supports CJ
     });
     assert.equal(guestCatalog.total, 1);
     assert.equal(guestCatalog.files[0]?.doc_id, "doc_tarjan");
+    for (const [prefix, name, expected] of [
+      ["POSTS/", "TS\\Tarjan", 1], ["po_ts/", "tarjan", 0], ["posts/", "%", 0], ["", "secret", 0],
+    ] as const) {
+      const result = await client.listCatalog({
+        visible_scopes: ["blog-public"], limit: 1, offset: 0,
+        filters: { path_prefix: prefix, name_contains: name },
+      });
+      assert.equal(result.total, expected);
+    }
 
     const guestSearch = await client.searchIndex({
       visible_scopes: ["blog-public"],

@@ -3,6 +3,16 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { listenHttp } from "./listen.ts";
 
+test("a configured port never silently switches to another port", async t => {
+  const server = createServer();
+  t.after(() => { server.close(); });
+  const original = server.listen.bind(server);
+  t.mock.method(server, "listen", () => original(0, "127.0.0.1"));
+  t.mock.method(server, "address", () => ({ port: 6000, address: "127.0.0.1", family: "IPv4" }));
+  const result = await listenHttp(server, 6000, "127.0.0.1");
+  assert.equal(result.port, 6000);
+});
+
 test("ephemeral HTTP retries a browser-blocked port without disposing application services", async t => {
   const server = createServer((_req, res) => res.end("ready"));
   t.after(() => { server.close(); });

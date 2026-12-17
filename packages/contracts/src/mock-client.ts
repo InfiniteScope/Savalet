@@ -59,14 +59,18 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
 
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {
       const filters = params.filters;
-      const prefix = filters?.path_prefix?.replace(/\\/g, "/");
+      const fold = (s: string) => s.replace(/\\/g, "/").replace(/[A-Z]/g, (c) => c.toLowerCase());
+      const prefix = fold(filters?.path_prefix ?? "");
+      const needle = fold(filters?.name_contains ?? "");
       const scoped = files.filter(
         (f) =>
           params.visible_scopes.includes(f.visibility) &&
           (!params.workspace_id || f.workspace_id === params.workspace_id) &&
           (!filters?.processing_depth || f.processing_depth === filters.processing_depth) &&
           (!filters?.index_state || f.index_state === filters.index_state) &&
-          (!prefix || f.rel_path.startsWith(prefix)),
+          f.index_state !== "deleted" &&
+          (!prefix || fold(f.rel_path).startsWith(prefix)) &&
+          (!needle || fold(f.rel_path).includes(needle)),
       );
       const sliced = scoped.slice(params.offset, params.offset + params.limit);
       return { files: sliced, total: scoped.length };

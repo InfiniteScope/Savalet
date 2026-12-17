@@ -8,6 +8,8 @@
 
 ## 1. 请求上下文 `RequestContext`
 
+聊天 API 可以传入 1–80 位的裸会话 ID（字母、数字、下划线、短横线），也可以原样回传上一轮的 `session_id`。服务端按已鉴权身份添加一次 `owner:` 或 `guest:`。前缀跨角色或格式无效时新建会话，不能凭会话 ID 切换身份。
+
 ```yaml
 request_id: req_01H...
 session_id: ses_01H...
@@ -278,6 +280,10 @@ truncated: true
 next_cursor: line:69
 ```
 
+工具的 `next_cursor` 以实际返回的内容为准。`catalog.query` 的 `offset:N` 对应下一次的 `offset`。`knowledge.slice` 与 `workspace.read_file` 的 `line:N` 对应 `start_line`，超长单行用 `line:N:column:M`，同时传 `start_column`。行、列从 1 开始，列按脱敏后的 UTF-16 单元计。列偏移只在工具层处理，IPC `index.slice` 仍按行读取。
+
+`workspace.read_file` 还可用 `tail_lines`（1–200）从末尾取行，与 `start_line`、`end_line`、`start_column` 互斥。超出文本预算时保留结尾，并返回实际起始行和可选列号。
+
 ### `Answer`
 
 ```yaml
@@ -342,7 +348,7 @@ hooks:
 | `workspace.register` | `{ workspace_id, root_path, visibility, default_depth, allow_owner_write }` | `{ workspace_id, scanned_files, changes_count }` |
 | `workspace.unregister` | `{ workspace_id }` | `{ workspace_id, removed_files }` |
 | `workspace.list_dir` | `{ visible_scopes, workspace_id, rel_dir?, limit? }` | `{ workspace_id, rel_dir, entries[], truncated }` |
-| `catalog.list` | `{ visible_scopes, workspace_id?, filters?: { processing_depth?, index_state?, path_prefix? }, limit, offset }` | `{ files: FileRecord[], total }` |
+| `catalog.list` | `{ visible_scopes, workspace_id?, filters?: { processing_depth?, index_state?, path_prefix?, name_contains? }, limit, offset }` | `{ files: FileRecord[], total }`，按相对路径前缀与子串做字面匹配，统一斜杠，忽略 ASCII 大小写。先按权限和条件过滤，再计数、分页。 |
 | `changes.recent` | `{ visible_scopes, workspace_id?, since?, limit }` | `{ changes: ChangeRecord[], pending_count }` |
 | `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
 | `index.configure` | `{ chunking?: ChunkingConfig, workspace_overrides?: Record<workspace_id, WorkspaceIndexOverride> }` | `{ applied: true, chunking: ChunkingConfig, workspace_override_count }` |
@@ -350,6 +356,10 @@ hooks:
 | `security.check_path` | `{ visible_scopes, workspace_id, rel_path, op: "read" \| "write_note" }` | `{ allowed, resolved_rel_path?, reason_code }` |
 
 ---
+
+### 本机向量桥
+
+Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[], dimensions, purpose?: "document" | "query" }`。索引单块、批量及失败重试均用 `document`，检索用 `query`。未标用途的旧请求保留原输入。控制面只对明确标记的 Qwen3-Embedding 查询加检索指令，正文向量保持兼容。批响应按 `index` 对应输入，序号不能越界或重复。用途不参与授权，也不转发给上游。
 
 ## 11. TypeScript 内部模块调用边界
 

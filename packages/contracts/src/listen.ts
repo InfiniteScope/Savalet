@@ -1,11 +1,10 @@
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-// Fetch / WebView 禁用的非特权端口。部分 Windows 主机的动态端口范围从 1024 开始。
-const FETCH_BAD_PORTS = new Set([
-  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
-  6665, 6666, 6667, 6668, 6669, 6697, 10080,
-]);
+// https://fetch.spec.whatwg.org/#port-blocking (non-privileged range).
+// Some Windows hosts allocate dynamic ports starting at 1024.
+import blockedPorts from "../../../config/fetch-blocked-ports.json" with { type: "json" };
+const FETCH_BAD_PORTS = new Set(blockedPorts);
 
 export async function listenHttp(server: Server, port: number, host: string): Promise<AddressInfo> {
   for (let attempt = 0; attempt < 8; attempt++) {

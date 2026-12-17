@@ -167,16 +167,23 @@ export function isStrictLocalFileQuery(message: string): boolean {
 const REACTION = /^(?:感觉|我觉得|我感觉|听起来|好像|不太认同|不对吧|那(?:这样|它|岂不是)|也就是说|换句话说|i\s+(?:feel|think)|sounds\s+like)/i;
 const RESTATE = /^(?:(?:这次|这轮|这回|刚才|上面)?(?:回答)?(?:太长了|太啰嗦了|太学术了|太复杂了)?[，, ]*(?:请|再|说得|讲得)?(?:简洁|精简|简短|详细|通俗|口语化|自然|轻松)(?:一?点|一些|些)|(?:这次|本轮|这回|这条)?(?:不要|不用|别|无需)(?:再)?(?:举例|用例子|类比|展开|列举|解释|给代码)|(?:请|再)?(?:只)?用一句话|(?:能|请|再)?(?:举|给).{0,14}例|展开说说|详细讲讲|为什么这么说|具体指什么|还有吗|然后呢|继续(?:说|讲|聊)|give me an example|can you elaborate)/i;
 
+// Short, self-contained edits to the last reply. A new subject or a request
+// for evidence must still go through normal routing.
+const REVISE_REPLY = /^(?:没听懂[，, ]*|我指的是第[一二三四五六七八九十\d]+(?:点|个|步)[，, ]*)?(?:那|能不能|能|可以|请)?(?:再)?(?:说人话|换个说法|换种说法|短一点|简短点|说具体点|说清楚点|用表格(?:对比|整理|列出)(?:一下)?|你确定|确定|第[一二三四五六七八九十\d]+(?:点|个|步|条|种)(?:呢|怎么做|是什么意思)|再说一遍|能举个例子|say that again|make (?:it|that) shorter|are you sure)(?:吗|吧|呢|呀)?[?？!！。.…\s]*$/i;
+
 export function isConversationalFollowUp(ctx: RequestContext): boolean {
   if (ctx.strict_grounding || ctx.session_window?.attachments_context || !hasReplyContext(ctx)) return false;
   const text = typeof ctx.message === "string" ? ctx.message.trim() : "";
-  if (!text || text.length > 64 || isStrictLocalFileQuery(text)) return false;
-  if (/查一下|搜一下|检索|找一下|翻一下|原文|引用|哪篇|有没有写|有没有提到|给我找|列出|目录|文件|笔记|知识库|联网|网上|上网|全网|最新|搜索|查证|保存|写入|修改|运行/.test(text)) return false;
+  if (!text || text.length > 64 || isStrictLocalFileQuery(text) || referencesLocalMaterial(text)) return false;
+  if (/查一下|搜一下|检索|找一下|翻一下|原文|引用|哪篇|有没有写|有没有提到|给我找|列出|目录|文件|笔记|知识库|日记|文献|论文|出处|联网|网上|上网|全网|最新|搜索|查证|保存|写入|修改|运行/.test(text)) return false;
   // A short noun followed by a demonstrative refers back only if the assistant
   // actually mentioned it. Check locally without sending the noun to a planner.
   const anchor = /^([\p{L}\p{N}+#-]{2,18})(?:那[个种项步]|这[个种项步])/u.exec(text)?.[1];
   const previous = ctx.session_window?.recent_messages?.at(-1)?.content;
-  return !!(anchor && previous?.includes(anchor)) || REACTION.test(text) || RESTATE.test(text);
+  const clauses = text.split(/[?？。]+/).map((part) => part.trim()).filter(Boolean);
+  const edit = clauses.length > 0 && clauses.length <= 2 && clauses.every((part) => REVISE_REPLY.test(part));
+  return !!(anchor && previous?.includes(anchor)) || edit ||
+    REACTION.test(text) || RESTATE.test(text);
 }
 
 function buildZeroTokenGreeting(role: "owner" | "guest", strictGrounding: boolean): string {
@@ -363,6 +370,10 @@ export async function handleLocalRag(
       content_version: "none",
       warnings: ["NO_EVIDENCE_FOUND"],
     };
+  }
+
+  if (dialogue === "planning" && !strictGrounding && deps.llm) {
+    return generateConversationalAnswer(ctx, deps, decision, meter, start, warnings, dialogue, scopes);
   }
 
   if (dialogue === "no_lookup") {

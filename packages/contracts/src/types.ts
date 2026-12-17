@@ -68,6 +68,7 @@ export type ToolStatus =
   | "pending_approval";
 
 export type SearchMode = "hybrid" | "lexical" | "vector";
+export type EmbeddingPurpose = "document" | "query";
 export type ScanMode = "incremental" | "full";
 export type PathOperation = "read" | "write_note";
 
@@ -448,6 +449,8 @@ export interface CatalogFilters {
   processing_depth?: ProcessingDepth;
   index_state?: IndexState;
   path_prefix?: string;
+  /** Literal substring of the relative path, before counting or pagination. */
+  name_contains?: string;
 }
 
 export interface CatalogListParams {

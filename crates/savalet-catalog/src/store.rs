@@ -21,7 +21,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FILE_COLUMNS: &str = "file_id, doc_id, workspace_id, rel_path, mime, size_bytes, \
      content_hash, processing_depth, visibility, index_state, source_updated_at, indexed_at, \
@@ -52,6 +52,7 @@ struct FileWrite {
 pub struct SqliteCatalog {
     conn: Mutex<Connection>,
     reader: Option<Mutex<Connection>>,
+    last_vector_read: Mutex<Option<Instant>>,
     policy: Arc<SecurityPolicy>,
     max_indexable_bytes: u64,
     max_rich_bytes: u64,
@@ -108,6 +109,7 @@ impl SqliteCatalog {
         Ok(Self {
             conn: Mutex::new(conn),
             reader,
+            last_vector_read: Mutex::new(None),
             policy,
             max_indexable_bytes,
             max_rich_bytes: max_rich_bytes.max(max_indexable_bytes),
@@ -128,6 +130,33 @@ impl SqliteCatalog {
                 .lock()
                 .map_err(|_| CatalogError::InvalidData("catalog 读连接锁已损坏".to_string())),
             None => self.conn(),
+        }
+    }
+
+    /// 只对向量扫描按需映射最多 64 MiB 只读数据库页，保留 WAL 快照语义。
+    /// 不支持 mmap 的 SQLite 或文件系统仍然走普通读取。
+    pub fn vector_read_conn(&self) -> Result<MutexGuard<'_, Connection>, CatalogError> {
+        let conn = self.read_conn()?;
+        if self.reader.is_some()
+            && let Ok(mut last) = self.last_vector_read.lock()
+        {
+            if last.is_none() {
+                let _ = conn.execute_batch("PRAGMA mmap_size = 67108864;");
+            }
+            *last = Some(Instant::now());
+        }
+        Ok(conn)
+    }
+
+    /// 不阻塞正在执行的读取，也不让词法查询维持不必要的向量工作集。
+    pub fn release_idle_vector_pages(&self, idle: Duration) {
+        if let Some(reader) = &self.reader
+            && let Ok(conn) = reader.try_lock()
+            && let Ok(mut last) = self.last_vector_read.try_lock()
+            && last.is_some_and(|time| time.elapsed() >= idle)
+            && conn.execute_batch("PRAGMA mmap_size = 0;").is_ok()
+        {
+            *last = None;
         }
     }
 
@@ -827,6 +856,10 @@ impl CatalogStore for SqliteCatalog {
                     values.push(Value::Text(format!("{escaped}%")));
                 }
             }
+            if let Some(needle) = filters.name_contains.as_deref().filter(|s| !s.is_empty()) {
+                where_clause.push_str(" AND instr(lower(rel_path), lower(?)) > 0");
+                values.push(Value::Text(needle.replace('\\', "/")));
+            }
         }
 
         let conn = self.read_conn()?;
@@ -836,7 +869,7 @@ impl CatalogStore for SqliteCatalog {
 
         let sql = format!(
             "SELECT {FILE_COLUMNS} FROM files WHERE {where_clause} \
-             ORDER BY rel_path ASC LIMIT ? OFFSET ?"
+             ORDER BY rel_path ASC, file_id ASC LIMIT ? OFFSET ?"
         );
         let mut page_values = values;
         page_values.push(Value::Integer(i64::from(limit.min(MAX_QUERY_LIMIT))));
@@ -1331,6 +1364,33 @@ mod tests {
     }
 
     #[test]
+    fn vector_mapping_is_lazy_and_released_only_when_idle() {
+        let temp = TempDir::new("vector-reader");
+        let catalog = SqliteCatalog::open(
+            CatalogConfig {
+                db_path: temp.path().join("catalog.sqlite"),
+                max_indexable_bytes: DEFAULT_MAX_INDEXABLE_BYTES,
+                max_rich_bytes: DEFAULT_MAX_RICH_BYTES,
+            },
+            Arc::new(SecurityPolicy::default()),
+        )
+        .unwrap();
+        let active = || catalog.last_vector_read.lock().unwrap().is_some();
+        assert!(!active());
+        for _ in 0..2 {
+            let reader = catalog.vector_read_conn().unwrap();
+            assert!(active());
+            catalog.release_idle_vector_pages(Duration::ZERO);
+            assert!(active(), "a running query must keep its mapping");
+            drop(reader);
+            catalog.release_idle_vector_pages(Duration::from_secs(60));
+            assert!(active());
+            catalog.release_idle_vector_pages(Duration::ZERO);
+            assert!(!active());
+        }
+    }
+
+    #[test]
     fn file_backed_reads_use_the_last_commit_during_a_write() {
         let temp = TempDir::new("reader");
         let catalog = Arc::new(SqliteCatalog::open(
@@ -1665,6 +1725,7 @@ mod tests {
             processing_depth: Some(ProcessingDepth::DeepIndex),
             index_state: Some(IndexState::Pending),
             path_prefix: Some("content/blog/".to_string()),
+            name_contains: Some("BLOG\\A.".to_string()),
         };
         let (files, total) = catalog
             .list_files_filtered(&["blog-public".to_string()], None, Some(&filters), 10, 0)

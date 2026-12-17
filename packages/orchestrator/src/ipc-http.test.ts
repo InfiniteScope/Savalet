@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { listenHttp } from "@savalet/contracts/listen";
 import {
   IpcClientError,
   createHttpSavaletdClient,
@@ -33,9 +34,7 @@ async function startServer(
       handler(body, response, request);
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : 0;
+  const { port } = await listenHttp(server, 0, "127.0.0.1");
   return {
     url: `http://127.0.0.1:${port}`,
     async close() {

@@ -18,9 +18,11 @@ interface RouteRule {
  * 识别纯粹的日常问候、致谢或助手身份寒暄（不含文档、代码、联网或具体业务提问）。
  * 命中后由确定性规则直接路由，避免浪费 fast 模型分类调用并跳过无意义的知识库关键词检索。
  */
-const MOOD = /^我(?:今天|现在|最近)?(?:感觉|觉得)?(?:有点|有些|很|好|特别|太)?(?:累|疲惫|迷茫|焦虑|烦躁|难过|失落|开心|高兴|沮丧)(?:了|啊|呀)?[，,。！!~～\s]*/;
+const MOOD = /^(?:唉|哎)?[，, ]*(?:我)?(?:今天|现在|最近)?(?:我)?(?:感觉|觉得)?(?:真的|实在)?(?:有点|有些|很|好|特别|太)?(?:累|疲惫|迷茫|焦虑|烦躁?|难过|失落|开心|高兴|沮丧)(?:了|啊|呀)?[，,。！!~～…\s]*/;
+const JUST_LISTEN = /^(?:我)?(?:就|只)?(?:想(?:找个人|跟你|和你)?(?:说说话|聊会儿|吐槽一下|倾诉一下)|不想听建议|听我说(?:说)?(?:就好|就行)?)[，,。！!~～…\s]*$/;
 const CHAT_INVITATION = /^(?:我?想(?:跟你|和你)?|能不能|可以)?(?:陪我聊聊|聊聊|聊聊天|随便聊聊|聊会儿天|聊一会儿)(?:吗|吧|嘛)?[!！。.~～?？\s]*$/;
 const SMALL_TALK_PATTERNS: readonly RegExp[] = [
+  /^(?:早[呀啊哇]?|嗯[，, ]*好(?:的|吧)?|好[呀啊哇嘞]|懂了|谢谢你)[!！。.~～\s]*$/,
   /^(?:你好[，,\s]*)?(?:请)?(?:用)?(?:一句话|简单|简短|简要)?(?:说说|说一下|介绍一下|介绍下)?(?:你是谁|你叫什么名字|你是(?:不是)?(?:这个网站的|这里的)?(?:站长|客服|博主|真人|AI)(?:吗)?)[!！。.~～?？\s]*$/i,
   /^(?:你好|您好|嗨|哈喽|早安|早上好|上午好|中午好|下午好|晚上好|晚安|在吗|在不在|hello|hi|hey|yo|good\s+(?:morning|afternoon|evening|night))[!！。.~～?？\s]*$/i,
   /^(?:谢谢|多谢|感谢|辛苦了|好的|收到|明白|明白了|嗯嗯|ok|okay|thanks|thank\s+you|thx|bye|拜拜|再见|下次见)[!！。.~～\s]*$/i,
@@ -32,7 +34,8 @@ export function isSmallTalkMessage(message: string): boolean {
   const trimmed = typeof message === "string" ? message.trim() : "";
   if (trimmed.length === 0 || trimmed.length > 36) return false;
   const rest = trimmed.replace(MOOD, "");
-  return !rest || CHAT_INVITATION.test(rest) || SMALL_TALK_PATTERNS.some((pattern) => pattern.test(trimmed));
+  return !rest || JUST_LISTEN.test(rest) || CHAT_INVITATION.test(rest) ||
+    SMALL_TALK_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
 const PROFILE_QUERY = /(偏好|用户画像|user_profile|画像)[^。！？\n]{0,12}(是什么|有哪些|哪些|什么|清单|导出|查询|查看|列出|显示)|(导出|列出|查看|查询|显示|告诉我)[^。！？\n]{0,16}(偏好|用户画像|user_profile|画像)/i;

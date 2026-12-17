@@ -2,9 +2,10 @@ import {
   closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync,
 } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { setImmediate as yieldToServer } from "node:timers/promises";
 import type { RequestContext, SavaletdClient, ToolResult } from "@savalet/contracts";
 import { checkRelativePathSafety, effectiveVisibleScopes, redactText } from "@savalet/policy-core";
-import type { RegisteredTool } from "@savalet/tool-runtime";
+import { tailPage, textPage, type RegisteredTool } from "@savalet/tool-runtime";
 import { workspaceRoot, type SavaletAppConfig } from "./config.ts";
 
 const IGNORED_DIRECTORIES = new Set([".git", ".savalet", "node_modules", "target", "dist", "__pycache__", ".venv"]);
@@ -98,14 +99,14 @@ function readDirectText(root: string, relPath: string): string {
         resolveDirectPath(root, relPath) !== target) {
       throw new Error("PATH_FORBIDDEN");
     }
-    const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+    const buffer = Buffer.alloc(info.size + 1);
     let size = 0;
     while (size < buffer.length) {
       const count = readSync(fd, buffer, size, buffer.length - size, null);
       if (count === 0) break;
       size += count;
     }
-    if (size > MAX_FILE_BYTES || resolveDirectPath(root, relPath) !== target) {
+    if (size !== info.size || resolveDirectPath(root, relPath) !== target) {
       throw new Error("PATH_FORBIDDEN");
     }
     const bytes = buffer.subarray(0, size);
@@ -121,26 +122,52 @@ function readDirectText(root: string, relPath: string): string {
 
 const MAX_SEARCH_SCANNED_FILES = 250;
 const MAX_SEARCH_DEPTH = 8;
+// A restrictive glob may otherwise walk a whole repository without ever
+// reaching the matching-file limit. Do not monopolize the HTTP event loop.
+const MAX_SEARCH_ENTRIES = 10_000;
 
-function globMatch(relPath: string, pattern: string): boolean {
-  const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return new RegExp(escaped, "i").test(relPath);
+// Literal names remain substring searches. Glob patterns match the whole
+// filename (or relative path when a slash is supplied), including the suffix.
+function matchesPath(relPath: string, pattern: string, sensitive: boolean): boolean {
+  let candidate = relPath;
+  if (!sensitive) {
+    candidate = candidate.toLowerCase();
+    pattern = pattern.toLowerCase();
+  }
+  if (!/[*?]/.test(pattern)) return candidate.includes(pattern);
+  if (!pattern.includes("/")) candidate = candidate.slice(candidate.lastIndexOf("/") + 1);
+  let i = 0, j = 0, star = -1, resume = 0;
+  while (i < candidate.length) {
+    if (pattern[j] === "*") {
+      star = j++;
+      resume = i;
+    } else if (pattern[j] === "?" || pattern[j] === candidate[i]) {
+      i++;
+      j++;
+    } else if (star >= 0) {
+      j = star + 1;
+      i = ++resume;
+    } else {
+      return false;
+    }
+  }
+  while (pattern[j] === "*") j++;
+  return j === pattern.length;
 }
 
-function collectSearchableFiles(
+async function collectSearchableFiles(
   root: string,
   relDir: string,
   pathPattern: string,
+  sensitive: boolean,
   maxFiles = MAX_SEARCH_SCANNED_FILES,
-): { files: string[]; truncated: boolean } {
+): Promise<{ files: string[]; truncated: boolean }> {
   const found: string[] = [];
+  let visited = 0;
   let truncated = false;
   const queue: Array<{ dir: string; depth: number }> = [{ dir: relDir, depth: 0 }];
-  while (queue.length > 0) {
-    const next = queue.shift()!;
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const next = queue[cursor]!;
     let currentPath: string;
     try {
       currentPath = resolveDirectPath(root, next.dir);
@@ -155,19 +182,20 @@ function collectSearchableFiles(
     }
     try {
       for (let entry = handle.readSync(); entry; entry = handle.readSync()) {
+        if (++visited > MAX_SEARCH_ENTRIES) return { files: found, truncated: true };
+        if (visited % 64 === 0) await yieldToServer();
         if (entry.isSymbolicLink()) continue;
         const entryRel = next.dir ? `${next.dir}/${entry.name}` : entry.name;
         if (safeRelativePath(entryRel) !== entryRel) continue;
+        if (entry.isFile() && pathPattern && !matchesPath(entryRel, pathPattern, sensitive)) continue;
         const info = lstatSync(resolve(currentPath, entry.name), { throwIfNoEntry: false });
         if (!info || info.isSymbolicLink()) continue;
         if (info.isDirectory()) {
-          if (next.depth < MAX_SEARCH_DEPTH) {
-            queue.push({ dir: entryRel, depth: next.depth + 1 });
-          }
+          if (next.depth < MAX_SEARCH_DEPTH) queue.push({ dir: entryRel, depth: next.depth + 1 });
+          else truncated = true;
           continue;
         }
-        if (!info.isFile() || info.size > MAX_FILE_BYTES) continue;
-        if (pathPattern && !globMatch(entryRel, pathPattern)) continue;
+        if (!entry.isFile() || !info.isFile() || info.size > MAX_FILE_BYTES) continue;
         found.push(entryRel);
         if (found.length >= maxFiles) {
           truncated = true;
@@ -200,7 +228,7 @@ export function createWorkspaceTools(
       type: "object",
       properties: {
         workspace_id: workspaceId,
-        rel_dir: { type: "string", description: "相对目录路径，省略时浏览根目录" },
+        rel_dir: { type: "string", description: "相对子目录；浏览根目录时不要传此字段，禁止传绝对路径或 /" },
         max_entries: { type: "integer", description: "结果条数，默认 50，范围 1 到 100" },
       },
       required: ["workspace_id"],
@@ -258,28 +286,35 @@ export function createWorkspaceTools(
     name: "workspace.read_file",
     action: "index.read",
     description:
-      "读取可见工作区的 UTF-8 文本文件（支持未建立索引的工作目录，每次最多读取 200 行，超长时返回 next_cursor 便于续读）。读取前建议先用 workspace.list_files 或 workspace.search_files 确认路径。",
+      "读取工作区 UTF-8 文本，包括未索引的文件。要看结尾可直接传 tail_lines。顺序读时按 next_cursor 设置 start_line 和可选的 start_column。",
     parameters: {
       type: "object",
       properties: {
         workspace_id: workspaceId,
         rel_path: { type: "string", description: "相对于工作区根目录的文件路径（使用正斜杠，如 src/main.ts）" },
         start_line: { type: "integer", minimum: 1, description: "起始行号（从 1 开始，默认 1）" },
+        start_column: { type: "integer", minimum: 1, description: "仅在续读超长单行时填写游标中的列号" },
         end_line: { type: "integer", minimum: 1, description: "结束行号（默认向后最多读 200 行）" },
+        tail_lines: { type: "integer", minimum: 1, maximum: MAX_LINES, description: "读取末尾 N 行，不能与行号或列号同时设置" },
       },
       required: ["workspace_id", "rel_path"],
       additionalProperties: false,
     },
     resolveTarget: (args) => resolveTarget(args.workspace_id, args.rel_path),
-    async execute(ctx: RequestContext, args) {
+    async execute(ctx: RequestContext, args, limits) {
       const scopes = effectiveVisibleScopes(ctx);
       const current = workspace(args.workspace_id);
       if (!current || !scopes.includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
       const relPath = safeRelativePath(args.rel_path);
       if (!relPath) return deny("PATH_FORBIDDEN");
       const start = args.start_line ?? 1;
+      const column = args.start_column ?? 1;
       const end = args.end_line;
+      const tail = args.tail_lines;
       if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 1 ||
+          typeof column !== "number" || !Number.isSafeInteger(column) || column < 1 ||
+          (tail !== undefined && (typeof tail !== "number" || !Number.isSafeInteger(tail) || tail < 1 || tail > MAX_LINES ||
+            args.start_line !== undefined || args.start_column !== undefined || end !== undefined)) ||
           (end !== undefined && (typeof end !== "number" || !Number.isSafeInteger(end) || end < start))) {
         return result("failed", { reason_code: "INVALID_ARGUMENTS" });
       }
@@ -296,10 +331,23 @@ export function createWorkspaceTools(
         const text = readDirectText(workspaceRoot(current, cwd), relPath);
         const lines = redactText(text, { preserve_line_breaks: true }).split(/\r\n|\n|\r/);
         if (lines.at(-1) === "") lines.pop();
+        const chars = limits?.max_content_chars ?? 4000;
+        if (typeof tail === "number") {
+          const page = tailPage(lines, tail, chars);
+          if (!page) return result("failed", { reason_code: "INVALID_ARGUMENTS" });
+          return result("success", {
+            workspace_id: current.id, rel_path: relPath,
+            start_line: page.start, end_line: lines.length, total_lines: lines.length,
+            ...(page.column > 1 ? { start_column: page.column } : {}),
+            content: page.text, truncated: page.clipped,
+          }, page.clipped);
+        }
         const startLine = Math.min(start, lines.length + 1);
         const endLine = Math.min(lines.length, startLine + MAX_LINES - 1, typeof end === "number" ? end : Infinity);
-        const truncated = endLine < lines.length;
-        const nextCursor = truncated ? `line:${endLine + 1}` : undefined;
+        const page = textPage(lines.slice(startLine - 1, endLine), startLine, column, chars);
+        if (!page) return result("failed", { reason_code: "INVALID_ARGUMENTS" });
+        const nextCursor = page.next ?? (endLine < lines.length ? `line:${endLine + 1}` : undefined);
+        const truncated = !!nextCursor;
         return {
           call_id: "",
           status: "success",
@@ -307,9 +355,10 @@ export function createWorkspaceTools(
             workspace_id: current.id,
             rel_path: relPath,
             start_line: startLine,
-            end_line: endLine,
+            ...(column > 1 ? { start_column: column } : {}),
+            end_line: page.end,
             total_lines: lines.length,
-            content: lines.slice(startLine - 1, endLine).join("\n"),
+            content: page.text,
             truncated,
           },
           evidence_ids: [],
@@ -350,14 +399,17 @@ export function createWorkspaceTools(
       additionalProperties: false,
     },
     resolveTarget: (args) => resolveTarget(args.workspace_id, args.rel_dir),
-    async execute(ctx: RequestContext, args) {
+    async execute(ctx: RequestContext, args, limits) {
       const scopes = effectiveVisibleScopes(ctx);
       const current = workspace(args.workspace_id);
       if (!current || !scopes.includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
       const relDir = args.rel_dir === undefined ? "" : safeRelativePath(args.rel_dir);
       if (relDir === undefined) return deny("PATH_FORBIDDEN");
       const query = typeof args.query === "string" ? args.query.trim() : "";
-      const pathPattern = typeof args.path_pattern === "string" ? args.path_pattern.trim() : "";
+      const pathPattern = typeof args.path_pattern === "string" ? args.path_pattern.trim().replace(/\\/g, "/") : "";
+      if (pathPattern.length > 160 || query.length > 160) {
+        return result("failed", { reason_code: "INVALID_ARGUMENTS" });
+      }
       if (query.length === 0 && pathPattern.length === 0) {
         return result("failed", {
           reason_code: "INVALID_ARGUMENTS",
@@ -368,7 +420,7 @@ export function createWorkspaceTools(
       if (typeof rawMax !== "number" || !Number.isSafeInteger(rawMax)) {
         return result("failed", { reason_code: "INVALID_ARGUMENTS" });
       }
-      const maxMatches = Math.max(1, Math.min(50, rawMax));
+      const maxMatches = Math.max(1, Math.min(50, rawMax, limits?.max_items ?? 50));
       const caseSensitive = args.case_sensitive === true;
       const needle = caseSensitive ? query : query.toLowerCase();
       const root = workspaceRoot(current, cwd);
@@ -379,24 +431,11 @@ export function createWorkspaceTools(
         return deny("PATH_FORBIDDEN");
       }
 
-      const { files, truncated: scanTruncated } = collectSearchableFiles(root, relDir, pathPattern);
-      if (query.length === 0) {
-        const sliced = files.slice(0, maxMatches);
-        const truncated = scanTruncated || files.length > sliced.length;
-        return result(
-          "success",
-          {
-            workspace_id: current.id,
-            rel_dir: relDir,
-            files: sliced,
-            total_matched_files: files.length,
-            truncated,
-          },
-          truncated,
-        );
-      }
-
+      const { files, truncated: scanTruncated } = await collectSearchableFiles(root, relDir, pathPattern, caseSensitive);
+      if (workspace(current.id) !== current) return deny("SCOPE_FORBIDDEN");
       const matches: Array<{ rel_path: string; line: number; text: string }> = [];
+      const allowedNames: string[] = [];
+      let scanned = 0;
       let truncated = scanTruncated;
       for (const relPath of files) {
         if (matches.length >= maxMatches) {
@@ -406,15 +445,21 @@ export function createWorkspaceTools(
         const checked = await ipc.checkPath({
           visible_scopes: scopes, workspace_id: current.id, rel_path: relPath, op: "read",
         }).catch(() => undefined);
-        if (!checked?.allowed) continue;
-        if (checked.resolved_rel_path !== undefined && checked.resolved_rel_path !== relPath) continue;
+        if (workspace(current.id) !== current) return deny("SCOPE_FORBIDDEN");
+        if (!checked) return deny("POLICY_ERROR");
+        if (!checked.allowed || (checked.resolved_rel_path !== undefined && checked.resolved_rel_path !== relPath)) continue;
+        if (!query) {
+          allowedNames.push(relPath);
+          continue;
+        }
         let text: string;
         try {
           text = readDirectText(root, relPath);
         } catch {
           continue;
         }
-        const lines = text.split(/\r\n|\n|\r/);
+        scanned++;
+        const lines = redactText(text, { preserve_line_breaks: true }).split(/\r\n|\n|\r/);
         for (let idx = 0; idx < lines.length; idx += 1) {
           const lineText = lines[idx] ?? "";
           const hay = caseSensitive ? lineText : lineText.toLowerCase();
@@ -422,7 +467,7 @@ export function createWorkspaceTools(
             matches.push({
               rel_path: relPath,
               line: idx + 1,
-              text: redactText(lineText.trim()).slice(0, 240),
+              text: lineText.trim().slice(0, 240),
             });
             if (matches.length >= maxMatches) {
               truncated = true;
@@ -432,6 +477,13 @@ export function createWorkspaceTools(
         }
       }
 
+      if (!query) {
+        truncated ||= allowedNames.length > maxMatches;
+        return result("success", {
+          workspace_id: current.id, rel_dir: relDir, files: allowedNames.slice(0, maxMatches),
+          total_matched_files: allowedNames.length, truncated,
+        }, truncated);
+      }
       return result(
         "success",
         {
@@ -439,7 +491,7 @@ export function createWorkspaceTools(
           rel_dir: relDir,
           query,
           matches,
-          scanned_files: files.length,
+          scanned_files: scanned,
           truncated,
         },
         truncated,

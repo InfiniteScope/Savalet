@@ -143,6 +143,17 @@ struct IndexRuntimeSettings {
     disabled_embed_workspaces: HashSet<String>,
 }
 
+const EMBED_BATCH_SIZE: usize = 16;
+const SMALL_TEXT_BYTES: u64 = 16 * 1024;
+
+struct PreparedFile<'a> {
+    file: &'a FileRecord,
+    title: String,
+    chunks: Vec<crate::TextChunk>,
+    parsed: Option<(String, String, String)>,
+    embed_limit: usize,
+}
+
 /// SQLite 混合索引。
 pub struct SqliteIndex {
     catalog: Arc<SqliteCatalog>,
@@ -293,15 +304,61 @@ impl SqliteIndex {
         }
     }
 
-    /// 建立或重建一个文件的全部索引。
-    ///
-    /// 写入顺序：先清理旧分块，再在同一个事务里写 parsed_documents（如有）/ chunks / FTS / 向量，
-    /// 最后把编目状态改成 indexed。任一步失败都不会留下“半套索引 + indexed 状态”。
+    /// 限定在同一工作区内合并短文本的向量请求。长文件与富文档独立处理，
+    /// 避免批量持有解析结果。每个文件独立提交、报错，保持输入顺序。
+    pub fn index_files<'a>(
+        &'a self,
+        workspace: &'a WorkspaceRoot,
+        files: &'a [FileRecord],
+    ) -> impl Iterator<Item = (&'a FileRecord, Result<(), IndexError>)> + 'a {
+        let short_text =
+            |f: &FileRecord| f.size_bytes <= SMALL_TEXT_BYTES && !is_rich_document_mime(&f.mime);
+        let batch_size = if self.embedder.is_some() {
+            EMBED_BATCH_SIZE
+        } else {
+            1
+        };
+        files
+            .chunks(batch_size)
+            .flat_map(move |window| window.chunk_by(move |a, b| short_text(a) && short_text(b)))
+            .flat_map(move |batch| {
+                let prepared: Vec<_> = batch
+                    .iter()
+                    .map(|f| self.prepare_file(workspace, f))
+                    .collect();
+                let inputs: Vec<_> = prepared
+                    .iter()
+                    .flatten()
+                    .flat_map(|p| p.chunks.iter().take(p.embed_limit).map(|c| c.text.as_str()))
+                    .collect();
+                let vectors = self.embed_documents(&inputs);
+                let mut offset = 0;
+                batch.iter().zip(prepared.into_iter().map(move |result| {
+                    let doc = result?;
+                    let start = offset;
+                    // 提交失败或文件过期也必须消费自己的向量，不能串到下一篇。
+                    offset += doc.embed_limit;
+                    self.commit_file(doc, &vectors[start..offset])
+                }))
+            })
+    }
+
     pub fn index_file(
         &self,
         workspace: &WorkspaceRoot,
         file: &FileRecord,
     ) -> Result<(), IndexError> {
+        self.index_files(workspace, std::slice::from_ref(file))
+            .next()
+            .expect("one result per file")
+            .1
+    }
+
+    fn prepare_file<'a>(
+        &self,
+        workspace: &WorkspaceRoot,
+        file: &'a FileRecord,
+    ) -> Result<PreparedFile<'a>, IndexError> {
         if file.workspace_id != workspace.workspace_id {
             return Err(IndexError::Unsupported(
                 "文件不属于指定工作区".to_string(),
@@ -382,74 +439,73 @@ impl SqliteIndex {
 
         // 向量化属于耗时/计费网络操作，必须在获取 SQLite 连接锁之前批量完成，
         // 同时按工作区策略、处理深度与单文件体积/分块上限进行保护，并遇到欠费/限流立即熔断降级至 FTS5。
-        let embed_budget = if self.is_workspace_embed_disabled(&file.workspace_id) {
+        let embed_budget = if self.embedder.is_none()
+            || self.is_workspace_embed_disabled(&file.workspace_id)
+        {
             0
         } else {
             max_embed_chunks_for_depth(file.processing_depth, file.size_bytes, self.local_embedding)
         };
-        let chunk_vectors: Vec<Option<Vec<f32>>> = if let Some(embedder) = &self.embedder {
-            if embed_budget == 0 {
-                vec![None; chunks.len()]
-            } else {
-                const EMBED_BATCH_SIZE: usize = 16;
-                let mut vectors = Vec::with_capacity(chunks.len());
-                let embed_limit = chunks.len().min(embed_budget);
-                let mut circuit_tripped = false;
-                let mut consecutive_failures: usize = 0;
+        Ok(PreparedFile {
+            file,
+            title,
+            embed_limit: chunks.len().min(embed_budget),
+            chunks,
+            parsed: parsed_to_store.map(|(parser, fingerprint)| (parser, fingerprint, text)),
+        })
+    }
 
-                for group in chunks[..embed_limit].chunks(EMBED_BATCH_SIZE) {
-                    if circuit_tripped {
-                        vectors.extend(std::iter::repeat_n(None, group.len()));
-                        continue;
-                    }
-                    let batch_texts: Vec<&str> = group.iter().map(|c| c.text.as_str()).collect();
-                    match embedder.embed_batch(&batch_texts) {
-                        Ok(batch_vecs) if batch_vecs.len() == group.len() => {
-                            consecutive_failures = 0;
-                            for vec in batch_vecs {
-                                vectors.push(Some(vec));
-                            }
-                        }
-                        Err(err) if is_fatal_embed_error(&err) => {
-                            // 欠费/额度耗尽/密钥缺失：立刻熔断当前文件剩余分块，绝不逐条重试雪上加霜。
-                            circuit_tripped = true;
-                            vectors.extend(std::iter::repeat_n(None, group.len()));
-                        }
-                        _ => {
-                            consecutive_failures += 1;
-                            if consecutive_failures >= 2 {
-                                circuit_tripped = true;
-                                vectors.extend(std::iter::repeat_n(None, group.len()));
-                            } else {
-                                // 仅首次非欠费批失败时尝试逐条降级，一旦遇到欠费立即熔断。
-                                for chunk in group {
-                                    if circuit_tripped {
-                                        vectors.push(None);
-                                        continue;
-                                    }
-                                    match embedder.embed(&chunk.text) {
-                                        Ok(vec) => vectors.push(Some(vec)),
-                                        Err(err) => {
-                                            if is_fatal_embed_error(&err) {
-                                                circuit_tripped = true;
-                                            }
-                                            vectors.push(None);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                while vectors.len() < chunks.len() {
-                    vectors.push(None);
-                }
-                vectors
-            }
-        } else {
-            vec![None; chunks.len()]
+    /// 每个输入留一个槽位。批失败时只重试一次单条，额度错误直接熔断，
+    /// 其余分块仍然建立词法索引。网络调用期间不占用 SQLite 连接。
+    fn embed_documents(&self, texts: &[&str]) -> Vec<Option<Vec<f32>>> {
+        let Some(embedder) = &self.embedder else {
+            return Vec::new();
         };
+        let mut vectors = vec![None; texts.len()];
+        let mut last_failed = false;
+        'batches: for (group, slots) in texts
+            .chunks(EMBED_BATCH_SIZE)
+            .zip(vectors.chunks_mut(EMBED_BATCH_SIZE))
+        {
+            match embedder.embed_batch(group) {
+                Ok(batch) if batch.len() == group.len() => {
+                    for (slot, vector) in slots.iter_mut().zip(batch) {
+                        *slot = Some(vector);
+                    }
+                    last_failed = false;
+                }
+                Err(err) if is_fatal_embed_error(&err) => break,
+                _ if last_failed => break,
+                _ => {
+                    last_failed = true;
+                    for (slot, text) in slots.iter_mut().zip(group) {
+                        match embedder.embed(text) {
+                            Ok(vector) => {
+                                *slot = Some(vector);
+                                last_failed = false;
+                            }
+                            Err(err) if is_fatal_embed_error(&err) => break 'batches,
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        vectors
+    }
 
+    fn commit_file(
+        &self,
+        doc: PreparedFile<'_>,
+        chunk_vectors: &[Option<Vec<f32>>],
+    ) -> Result<(), IndexError> {
+        let PreparedFile {
+            file,
+            title,
+            chunks,
+            parsed,
+            ..
+        } = doc;
         {
             let mut conn = self.catalog.conn()?;
             let tx = conn.transaction()?;
@@ -468,7 +524,7 @@ impl SqliteIndex {
             }
             delete_chunks(&tx, &file.file_id)?;
 
-            if let Some((parser_used, parser_fingerprint)) = &parsed_to_store {
+            if let Some((parser_used, parser_fingerprint, text)) = &parsed {
                 tx.execute(
                     "INSERT INTO parsed_documents (
                         file_id, doc_id, content_hash, parser_fingerprint, text, parser_used, updated_at
@@ -492,9 +548,7 @@ impl SqliteIndex {
                 )?;
             }
 
-            for (chunk_idx, (chunk, vector_opt)) in
-                chunks.iter().zip(chunk_vectors.iter()).enumerate()
-            {
+            for (chunk_idx, chunk) in chunks.iter().enumerate() {
                 let heading_str = chunk.heading.as_deref().unwrap_or("");
                 tx.execute(
                     "INSERT INTO chunks (
@@ -527,7 +581,7 @@ impl SqliteIndex {
                     params![chunk_id, tokenize_for_fts(&fts_source)],
                 )?;
 
-                if let Some(vector) = vector_opt {
+                if let Some(Some(vector)) = chunk_vectors.get(chunk_idx) {
                     tx.execute(
                         "INSERT INTO chunk_vectors (chunk_id, dim, vector)
                          VALUES (?1, ?2, ?3)",
@@ -612,7 +666,7 @@ impl SqliteIndex {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query_vector = embedder.embed(query)?;
+        let query_vector = embedder.embed_query(query)?;
         let query_norm_squared: f32 = query_vector.iter().map(|value| value * value).sum();
         if query_norm_squared <= f32::EPSILON {
             return Ok(Vec::new());
@@ -638,8 +692,10 @@ impl SqliteIndex {
             values.push(Value::Text(workspace_id.to_string()));
         }
 
-        let conn = self.catalog.read_conn()?;
-        let mut stmt = conn.prepare(&sql)?;
+        let conn = self.catalog.vector_read_conn()?;
+        // 在同一快照内校验范围、排序并取回正文，避免两次 SELECT 之间看到不同的权限或版本。
+        let snapshot = conn.unchecked_transaction()?;
+        let mut stmt = snapshot.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values.iter()))?;
 
         let min_cosine = if let Some(custom) = min_score_override {
@@ -696,8 +752,9 @@ impl SqliteIndex {
             }
         }
         drop(rows);
+        drop(stmt);
 
-        let mut chunks = conn.prepare(
+        let mut chunks = snapshot.prepare(
             "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                     c.rel_path, c.workspace_id, c.content_hash, f.visibility, c.file_id, c.heading
              FROM chunks c JOIN files f ON f.file_id = c.file_id
@@ -739,6 +796,15 @@ impl SqliteIndex {
         }
 
         let total_terms = relaxed.match_terms.len();
+        let ascii = relaxed.match_terms.iter().all(|term| term.is_ascii());
+        // 单、双词的英文查询只需一次命中，包含单复数变体。SQL 已按 BM25 排序。
+        if ascii && (1..=2).contains(&total_terms) {
+            return Ok(raw_hits
+                .into_iter()
+                .filter(|hit| !exclude_ids.contains(&hit.chunk_id))
+                .take(limit as usize)
+                .collect());
+        }
         let total_strong = relaxed.strong_terms.len();
         let min_matches = if total_terms <= 2 {
             1
@@ -784,11 +850,15 @@ impl SqliteIndex {
             }
         }
 
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
+        // 长英文查询仍需通过覆盖度门槛，再保留 BM25 的稀有术语权重。
+        // 中文及混合文本优先考虑完整词项，避免重叠二元组主导排序。
+        if !ascii {
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+        }
         scored.truncate(limit as usize);
         Ok(scored.into_iter().map(|(_, _, _, chunk)| chunk).collect())
     }
@@ -2001,6 +2071,128 @@ mod tests {
             .load_cached_parsed_text(&pdf_file.file_id, &pdf_file.content_hash, None)
             .unwrap();
         assert!(cached.is_none());
+    }
+
+    #[test]
+    fn english_relaxed_search_preserves_precision_and_visibility() {
+        let temp = TempDir::new("english");
+        let root = temp.path.join("ws");
+        write(&root.join("match.md"), "Pineapple market");
+        write(&root.join("unrelated.md"), "Market report");
+        let ws = WorkspaceRoot {
+            workspace_id: "english".into(),
+            root_path: root,
+            visibility: "owner-private".into(),
+        };
+        let catalog =
+            Arc::new(SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap());
+        catalog
+            .register_workspace(&ws, ProcessingDepth::DeepIndex)
+            .unwrap();
+        let index = SqliteIndex::new(catalog.clone()).unwrap();
+        scan_and_index(&catalog, &index, &ws);
+        let search = |scope: &str, query: &str| {
+            index
+                .search(&[scope.into()], None, query, SearchMode::Lexical, 5)
+                .unwrap()
+        };
+        assert_eq!(search("owner-private", "pineapples").len(), 1);
+        assert!(search("blog-public", "pineapples").is_empty());
+        assert!(search("owner-private", "polar market geology").is_empty());
+    }
+
+    #[test]
+    fn short_file_batches_preserve_mapping_across_invalid_and_skipped_files() {
+        struct ByText(AtomicU64);
+        impl EmbeddingProvider for ByText {
+            fn dimensions(&self) -> usize {
+                2
+            }
+            fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError> {
+                Ok(if text.contains("violet") {
+                    vec![1., 0.]
+                } else {
+                    vec![0., 1.]
+                })
+            }
+            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
+                assert!(texts.len() <= EMBED_BATCH_SIZE);
+                assert!(texts.iter().all(|s| !s.contains("private")));
+                self.0.fetch_add(1, Ordering::SeqCst);
+                texts.iter().map(|s| self.embed(s)).collect()
+            }
+        }
+        let dir = TempDir::new("batch");
+        let ws = WorkspaceRoot {
+            workspace_id: "notes".into(),
+            root_path: dir.path.join("notes"),
+            visibility: "owner-private".into(),
+        };
+        for i in 0..20 {
+            let text = match i {
+                1 | 2 | 3 => "private",
+                8 => "violet",
+                _ => "green",
+            };
+            write(&ws.root_path.join(format!("{i:02}.md")), text);
+        }
+        let catalog =
+            Arc::new(SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap());
+        catalog
+            .register_workspace(&ws, ProcessingDepth::DeepIndex)
+            .unwrap();
+        let mut files = catalog
+            .scan_workspace_detailed(&ws, ScanMode::Full)
+            .unwrap()
+            .changed_files;
+        files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        files[1].processing_depth = ProcessingDepth::Metadata;
+        files[2].workspace_id = "other".into();
+        write(&ws.root_path.join("03.md"), "changed");
+        let embedder = Arc::new(ByText(AtomicU64::new(0)));
+        let index = SqliteIndex::with_embedding(catalog, embedder.clone()).unwrap();
+        let results: Vec<_> = index.index_files(&ws, &files).map(|(_, r)| r).collect();
+        assert_eq!(results.len(), 20);
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 2);
+        assert!(matches!(results[2], Err(IndexError::Unsupported(_))));
+        assert!(matches!(results[3], Err(IndexError::StaleContent(_))));
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 2);
+        let hits = index
+            .search(&[ws.visibility], None, "violet", SearchMode::Vector, 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].locator.path.as_deref(), Some("08.md"));
+    }
+
+    #[test]
+    fn single_input_fallback_continues_across_batches_without_shifting_failures() {
+        struct Singles;
+        impl EmbeddingProvider for Singles {
+            fn dimensions(&self) -> usize {
+                1
+            }
+            fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError> {
+                match text {
+                    "missing" => Err(IndexError::Embedding("unavailable".into())),
+                    "last" => Ok(vec![2.]),
+                    _ => Ok(vec![1.]),
+                }
+            }
+            fn embed_batch(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
+                Err(IndexError::Embedding("no batch support".into()))
+            }
+        }
+        let catalog =
+            Arc::new(SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap());
+        let index = SqliteIndex::with_embedding(catalog, Arc::new(Singles)).unwrap();
+        let mut inputs = vec!["normal"; EMBED_BATCH_SIZE + 2];
+        inputs[EMBED_BATCH_SIZE] = "missing";
+        inputs[EMBED_BATCH_SIZE + 1] = "last";
+        let output = index.embed_documents(&inputs);
+        assert_eq!(output.len(), inputs.len());
+        assert_eq!(output[EMBED_BATCH_SIZE - 1], Some(vec![1.]));
+        assert_eq!(output[EMBED_BATCH_SIZE], None);
+        assert_eq!(output[EMBED_BATCH_SIZE + 1], Some(vec![2.]));
     }
 
     #[test]

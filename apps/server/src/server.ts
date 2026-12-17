@@ -1,4 +1,4 @@
-import { listenHttp } from "./listen.ts";
+import { listenHttp } from "@savalet/contracts/listen";
 import { spawn } from "node:child_process";
 import { Discovery, interestWeights } from "./discovery.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -2619,7 +2619,13 @@ export async function createSavaletServer(
         if (canVerify) {
           notes.push("可用 verifier.run_script 提出白名单脚本验证，每次执行均须主人明确确认，即使启用了 auto_write。");
         }
-        const readGuidance = "使用 workspace.list_files 浏览可见工作区目录，使用 workspace.read_file 读取文本文件。两个工具均可访问未索引（catalog-only）的工作目录。";
+        const scopeIds = new Set(loopCtx.viewer.visible_scopes);
+        const readable = config.workspaces.filter((ws) => scopeIds.has(ws.visibility) &&
+          (!selectedPartition || selectedPartition.roots.some((root) => root.workspace_id === ws.id)));
+        const readGuidance = [
+          readable.length ? `可读 workspace_id：${readable.map((ws) => ws.id).slice(0, 16).join("、")}。` : "",
+          "目录只展示样本，浏览用 workspace.list_files。定位同一文件每次只选一种方法。已知具体文件名或相对路径就直接 workspace.read_file，读结尾用 tail_lines。只知名称片段时先用 catalog.query 的 name_contains。路径找不到、尚未收录或需查仅编目（catalog-only）目录的正文时再用 workspace.search_files。",
+        ].join("");
         const forbidden = "禁止删除文件、写入只读或公开工作区、写入 .env、密钥或二进制文件，以及执行任意 Shell 命令或代码。";
         const localNotesEnabled = runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID);
         const researchEnabled = runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID);

@@ -103,13 +103,18 @@ export async function buildWorkspaceSkeletonSnippet(
   if (scopes.length === 0) return "";
   try {
     const { files } = await withTimeout(
-      deps.ipc.listCatalog({ visible_scopes: scopes, limit: 64, offset: 0 }),
+      deps.ipc.listCatalog({
+        visible_scopes: scopes,
+        ...(ctx.location?.workspace_id ? { workspace_id: ctx.location.workspace_id } : {}),
+        limit: 64, offset: 0,
+      }),
       CATALOG_TIMEOUT_MS,
       "Workspace catalog lookup timed out",
     );
     const directories = new Map<string, Set<string>>();
     for (const file of files) {
-      if (!scopes.includes(file.visibility) || file.index_state === "deleted") continue;
+      if (!scopes.includes(file.visibility) || file.index_state === "deleted" ||
+          (ctx.location?.workspace_id && ctx.location.workspace_id !== file.workspace_id)) continue;
       const parts = file.rel_path.split(/[\\/]/);
       const dir = parts.length > 1 ? parts.slice(0, Math.min(parts.length - 1, 2)).join("/") : "（根目录）";
       const paths = directories.get(file.workspace_id) ?? new Set<string>();

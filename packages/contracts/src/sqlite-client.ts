@@ -892,16 +892,19 @@ export function createSqliteReadonlySavaletdClient(
           clauses.push("processing_depth = ?");
           values.push(params.filters.processing_depth);
         }
+        clauses.push("index_state != 'deleted'");
         if (params.filters?.index_state) {
           clauses.push("index_state = ?");
           values.push(params.filters.index_state);
-        } else {
-          clauses.push("index_state != 'deleted'");
         }
         if (params.filters?.path_prefix) {
-          const prefix = params.filters.path_prefix.replace(/\\/g, "/");
-          clauses.push("rel_path LIKE ?");
+          const prefix = params.filters.path_prefix.replace(/\\/g, "/").replace(/[%_]/g, "\\$&");
+          clauses.push("rel_path LIKE ? ESCAPE '\\'");
           values.push(`${prefix}%`);
+        }
+        if (params.filters?.name_contains) {
+          clauses.push("instr(lower(rel_path), lower(?)) > 0");
+          values.push(params.filters.name_contains.replace(/\\/g, "/"));
         }
 
         const whereSql = clauses.join(" AND ");

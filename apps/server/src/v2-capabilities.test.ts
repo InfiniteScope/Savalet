@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { Answer, ExecutionBudget, SavaletdClient } from "@savalet/contracts";
+import { listenHttp } from "@savalet/contracts/listen";
 import type { LlmGateway } from "@savalet/llm-gateway";
 import { normalizeAppConfig } from "./config.ts";
 import { createEmbeddingBridgeServer } from "./embed-bridge.ts";
@@ -591,9 +592,7 @@ test("embed-bridge trips quota circuit breaker on HTTP 402 and resets automatica
     );
   });
 
-  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", () => resolve()));
-  const upstreamAddr = upstream.address();
-  const upstreamPort = typeof upstreamAddr === "object" && upstreamAddr ? upstreamAddr.port : 0;
+  const { port: upstreamPort } = await listenHttp(upstream, 0, "127.0.0.1");
 
   const bridge = createEmbeddingBridgeServer({
     config: normalizeAppConfig({}, {}),

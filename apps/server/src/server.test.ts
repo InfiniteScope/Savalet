@@ -229,6 +229,34 @@ test("guest chat ignores forged viewer, role, scopes and workspace_id", async (t
   assert.match(captured?.session_window?.summary ?? "", /公开博客模式/);
 });
 
+test("chat response session IDs round-trip with history without crossing authenticated roles", async (t) => {
+  const contexts: RequestContext[] = [];
+  const { base } = await startServer(t, {
+    handler: async (ctx) => {
+      contexts.push(ctx);
+      return answer("第二项是练琴。", "LOCAL_RAG");
+    },
+  });
+  async function chat(session_id: string | undefined, owner: boolean) {
+    const res = await postJson(base, "/api/chat", { session_id, message: "帮我安排一下" },
+      owner ? { Authorization: `Bearer ${OWNER_TOKEN}` } : {});
+    assert.equal(res.status, 200);
+    return (await res.json()).session_id as string;
+  }
+  for (const id of [undefined, "s".repeat(80)]) {
+    const first = await chat(id, true);
+    assert.match(first, /^owner:[\w-]+$/);
+    assert.equal(await chat(first, true), first);
+    assert.equal(contexts.at(-1)?.session_window?.recent_messages?.at(-1)?.content, "第二项是练琴。");
+    const guest = await chat(first, false);
+    assert.match(guest, /^guest:[\w-]+$/);
+    assert.equal(await chat(guest, false), guest);
+    assert.ok(!contexts.at(-1)?.session_window?.recent_messages?.length);
+    assert.notEqual(await chat(guest, true), first);
+    assert.ok(!contexts.at(-1)?.session_window?.recent_messages?.length);
+  }
+});
+
 test("owner token creates owner context; wrong token stays guest", async (t) => {
   const contexts: RequestContext[] = [];
   const { base } = await startServer(t, {

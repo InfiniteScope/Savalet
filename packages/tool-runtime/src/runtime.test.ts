@@ -457,6 +457,40 @@ test("knowledge.outline adapter returns L0/L1 outline within visible_scopes and 
   assert.equal(denied.content.reason_code, "SCOPE_FORBIDDEN");
 });
 
+test("slice resumes before the backend cursor and never loses the end of a long line", async () => {
+  const runtime = new ToolRuntime({ max_content_chars: 7 });
+  const lines = ["abc", "123456𐐀9abcd", "end", "extra"];
+  registerCoreToolAdapters(runtime, {
+    ...makeIpc(),
+    async sliceDocument({ start_line }) {
+      const start = start_line ?? 1;
+      return {
+        evidence: {
+          ...PUBLIC_EVIDENCE, text: lines.slice(start - 1, 3).join("\n"),
+          locator: { ...PUBLIC_EVIDENCE.locator, start_line: start, end_line: 3 },
+        },
+        truncated: true, next_cursor: "line:4",
+      };
+    },
+  });
+  const read = (start_line: number, start_column = 1) => runtime.invoke(guestCtx(), {
+    call_id: "slice", tool_name: "knowledge.slice", arguments: { doc_id: "d_pub", start_line, start_column },
+  });
+  const head = await read(1);
+  assert.equal(head.content.text, "abc");
+  assert.equal(head.content.line_range, "L1-L1");
+  assert.equal(head.next_cursor, "line:2");
+  const left = await read(2);
+  assert.equal(left.content.text, "123456");
+  assert.equal(left.next_cursor, "line:2:column:7");
+  const right = await read(2, 7);
+  assert.equal(String(left.content.text) + right.content.text, lines[1]);
+  assert.equal(right.next_cursor, "line:3");
+  assert.equal((await read(3)).next_cursor, "line:4");
+  assert.equal((await read(2, 8)).status, "failed");
+  assert.equal((await read(2, 1000)).status, "failed");
+});
+
 test("catalog.query filters by path_prefix and name_contains within visible_scopes", async () => {
   const runtime = new ToolRuntime();
   registerCoreToolAdapters(runtime, makeIpc());
@@ -477,6 +511,30 @@ test("catalog.query filters by path_prefix and name_contains within visible_scop
   });
   assert.equal(empty.status, "success");
   assert.equal(empty.content.total, 0);
+});
+
+test("catalog.query paginates matches beyond the initial catalog window without leaking private counts", async () => {
+  const fixture = await makeIpc().listCatalog({ visible_scopes: ["blog-public"], offset: 0, limit: 1 });
+  const files = Array.from({ length: 605 }, (_, i) => ({
+    ...fixture.files[0]!, doc_id: "doc_" + i, file_id: "file_" + i,
+    visibility: i === 604 ? "owner-private" : "blog-public",
+    rel_path: i < 600 ? `a/${i}.md` : `Z_100%/Study_${i}.md`,
+  }));
+  const ipc = createMockSavaletdClient({ files });
+  const runtime = new ToolRuntime({ max_items: 2 });
+  registerCoreToolAdapters(runtime, ipc);
+  for (const offset of [0, 2]) {
+    const page = await runtime.invoke(guestCtx(), {
+      call_id: "page_" + offset, tool_name: "catalog.query",
+      arguments: { path_prefix: "z_100%\\", name_contains: "STUDY_", limit: 50, offset },
+    });
+    assert.equal(page.status, "success");
+    assert.equal(page.content.total, 4);
+    assert.deepEqual((page.content.files as Array<{ doc_id: string }>).map((f) => f.doc_id),
+      ["doc_" + (600 + offset), "doc_" + (601 + offset)]);
+    assert.equal(page.next_cursor, offset === 0 ? "offset:2" : undefined);
+    assert.equal(page.truncated, offset === 0);
+  }
 });
 
 test("createWebToolAdapters validates arguments and preserves external-untrusted evidence boundary", async () => {

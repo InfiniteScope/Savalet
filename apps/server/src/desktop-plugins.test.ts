@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { listenHttp } from "@savalet/contracts/listen";
 import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -281,9 +281,9 @@ test("environment bridge accepts only the fixed loopback origin and carries its 
     }
   });
   t.after(() => new Promise<void>((resolve) => upstream.close(() => resolve())));
-  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const { port } = await listenHttp(upstream, 0, "127.0.0.1");
   const bridge = createDesktopBridgeClient({
-    ...bridgeEnv, SAVALET_DESKTOP_BRIDGE_URL: "http://127.0.0.1:" + (upstream.address() as AddressInfo).port,
+    ...bridgeEnv, SAVALET_DESKTOP_BRIDGE_URL: "http://127.0.0.1:" + port,
   })!;
   assert.deepEqual(await bridge.pickFolder(), { cancelled: true });
   await assert.rejects(bridge.request("GET", "/desktop/pty/sessions"));

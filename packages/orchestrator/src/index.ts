@@ -10,7 +10,7 @@ import type {
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
 import { UsageMeter } from "@savalet/llm-gateway";
 import { budgetForRoute, decideRouteByRules, hasReplyContext, isSmallTalkMessage, planRoute } from "@savalet/router";
-import type { DialogueMode } from "./dialogue.ts";
+import { isTimeBoxedPlan, type DialogueMode } from "./dialogue.ts";
 import { handleAgentLoop } from "./routes/agent-loop.ts";
 import { handleDirectQuery } from "./routes/direct.ts";
 import {
@@ -209,7 +209,7 @@ export async function handleRequest(
       dialogue = "no_lookup";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮按要求仅使用对话或附件",
         needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
-    } else if (declinesWeb(ctx.message)) {
+    } else if (declinesWeb(ctx.message) && !(interactionMode === "work" && requestsLocalLookup(ctx.message))) {
       if (!ctx.strict_grounding && hasReplyContext(ctx) && !isStrictLocalFileQuery(ctx.message) &&
           !requestsLocalLookup(ctx.message)) dialogue = "follow_up";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮不使用联网检索",
@@ -223,7 +223,8 @@ export async function handleRequest(
         needs_web: false, budget: budgetForRoute("LOCAL_RAG"),
       };
     } else if (interactionMode === "work") {
-      decision = ruleRoute.route === "WEB_SEARCH" || isSmallTalkMessage(ctx.message) || detectUserProfileIntent(ctx.message)
+      decision = (ruleRoute.route === "WEB_SEARCH" && !declinesWeb(ctx.message)) ||
+          isSmallTalkMessage(ctx.message) || detectUserProfileIntent(ctx.message)
         ? ruleRoute
         : {
             route: "AGENT_LOOP",
@@ -232,6 +233,9 @@ export async function handleRequest(
             needs_web: false,
             budget: { ...budgetForRoute("AGENT_LOOP"), max_steps: 6 },
           };
+    } else if (ruleRoute.route === "LOCAL_RAG" && isTimeBoxedPlan(ctx) && !requestsLocalLookup(ctx.message)) {
+      dialogue = "planning";
+      decision = { ...ruleRoute, planner: "rule", reason: "根据本轮给定的目标和时长规划" };
     } else if (ownerHarness?.enable_model_router_fallback === false || isConversationalFollowUp(ctx)) {
       decision = ruleRoute;
     } else {

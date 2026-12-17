@@ -43,8 +43,8 @@ fn index_changed_files(
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
-    for (idx, file) in files.iter().enumerate() {
-        match index.index_file(root, file) {
+    for (idx, (file, result)) in index.index_files(root, files).enumerate() {
+        match result {
             Ok(_) => {
                 indexed_ok += 1;
             }
@@ -295,6 +295,10 @@ impl Daemon {
             .read()
             .map(|map| map.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    pub fn release_idle_vector_pages(&self, idle: std::time::Duration) {
+        self.catalog.release_idle_vector_pages(idle);
     }
 
     /// 扫描工作区，并把新增/修改/重命名的文件写入索引。
