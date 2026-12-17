@@ -1130,7 +1130,8 @@ export function App() {
 
   // 仅在 Tauri 桌面端同步自定义无边框窗口的最大化状态，确保双击标题栏/快捷键贴边后图标一致。
   useEffect(() => {
-    if (!health?.desktop_host) return;
+    // /health is public and may resolve before the local session cookie exists.
+    if (!health?.desktop_host || !authReady || !isOwner) return;
     let cancelled = false;
     let timer: number | null = null;
     const syncState = () => {
@@ -1151,7 +1152,7 @@ export function App() {
       window.removeEventListener("resize", onResize);
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [health?.desktop_host]);
+  }, [health?.desktop_host, authReady, isOwner]);
 
   const handleToggleMaximizeWindow = useCallback(async () => {
     try {
@@ -4416,6 +4417,21 @@ export function App() {
         onSessionsChanged={async () => {
           await loadSessions();
         }}
+        onPluginExample={ownerView && !busy && !input && !attachments.length && !approval ? (text) => {
+          setSettingsOpen(false);
+          setDrawer(null);
+          setCenterView("chat");
+          setInteractionMode("work");
+          handleComposerInputChange(text);
+          window.requestAnimationFrame(() => composerInputRef.current?.focus());
+          showToast(language === "en" ? "Draft ready. Check the workspace and permissions before sending." : "已填入示例，发送前请核对工作区和权限。");
+        } : undefined}
+        onOpenTerminal={desktopTerminalAvailable ? () => {
+          setSettingsOpen(false);
+          setDrawer(null);
+          setCenterView("chat");
+          setTerminalDockOpen(true);
+        } : undefined}
         onPluginsChanged={async () => {
           const nextHealth = await fetchHealth().catch(() => null);
           if (nextHealth) {

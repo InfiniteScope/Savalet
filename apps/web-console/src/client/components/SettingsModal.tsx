@@ -102,6 +102,8 @@ export interface SettingsModalProps {
   onPartitionUpdated?: () => Promise<void> | void;
   onSessionsChanged?: () => Promise<void> | void;
   onPluginsChanged?: () => Promise<void> | void;
+  onPluginExample?: ((text: string) => void) | undefined;
+  onOpenTerminal?: (() => void) | undefined;
   initialModelSubTab?: ModelConfigSubTab;
   initialRecallPartitionId?: string | null;
   onNotify?: (message: string) => void;
@@ -201,7 +203,7 @@ const NAV_GROUPS: SettingsNavGroup[] = [
         headingKey: "settings.plugins.heading",
         subtitleKey: "settings.plugins.subtitle",
         ownerOnly: true,
-        keywords: "插件 官方插件 plugin tools hooks research desktop terminal verifier",
+        keywords: "插件 笔记 公开博客 文件写入 文档研读 研究 批注 终端 验证 脚本 plugin tools hooks research desktop terminal verifier CLI Pi",
         icon: (s) => <PuzzlePluginIcon width={s} height={s} />,
       },
     ],
@@ -368,6 +370,8 @@ export function SettingsModal({
   onPartitionUpdated,
   onSessionsChanged,
   onPluginsChanged,
+  onPluginExample,
+  onOpenTerminal,
   initialModelSubTab = "llm",
   initialRecallPartitionId = null,
   onNotify,
@@ -1069,7 +1073,8 @@ export function SettingsModal({
             ) : null}
 
             {resolvedTab === "plugins" && canManage ? (
-              <PluginsSettingsPanel {...(onPluginsChanged ? { onPluginsChanged } : {})} />
+              <PluginsSettingsPanel language={language} onPluginsChanged={onPluginsChanged}
+                onPluginExample={onPluginExample} onOpenTerminal={onOpenTerminal} />
             ) : null}
 
             {/* ---------- 7. 跨端接入 ---------- */}

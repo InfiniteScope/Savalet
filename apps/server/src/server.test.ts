@@ -990,7 +990,10 @@ test("owner plugin controls revoke live tools and hooks and restore persisted se
   assert.equal(initial.deployment_mode, "local");
   const [blog, notes, research, dock] = initial.plugins;
   assert.equal(blog.enabled, true);
-  assert.equal(blog.title, "公开博客只读插件");
+  assert.equal(blog.title, "公开博客检索");
+  assert.match(blog.security_boundary, /只读/);
+  assert.match(notes.security_boundary, /默认逐次确认.*自动写入/);
+  assert.match(dock.security_boundary, /停用会结束所有会话/);
   assert.ok(blog.tools.includes("blog.search"));
   assert.ok(blog.hooks.some((hook: { event: string }) => hook.event === "context.assemble"));
   assert.equal(notes.toggleable, true);

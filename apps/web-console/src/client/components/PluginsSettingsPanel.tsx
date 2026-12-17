@@ -1,135 +1,222 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fetchAdminPlugins, patchAdminPlugin } from "../lib/api.ts";
+import { pluginGuide } from "../lib/plugin-guide.ts";
+import type { UiLanguage } from "../lib/theme.ts";
 import type { AdminPluginView, AdminPluginsPayload } from "../lib/types.ts";
-import { ShieldIcon } from "./icons.tsx";
+import {
+  ArrowOutIcon, BookIcon, CheckIcon, ChevronDownIcon, CopyIcon, EditIcon, OutlineTreeIcon,
+  PuzzlePluginIcon, ShieldIcon, TerminalDocIcon, WrenchIcon,
+} from "./icons.tsx";
 
 export interface PluginsSettingsPanelProps {
-  onPluginsChanged?: () => void;
+  language: UiLanguage;
+  onPluginsChanged?: (() => Promise<void> | void) | undefined;
+  onPluginExample?: ((text: string) => void) | undefined;
+  onOpenTerminal?: (() => void) | undefined;
 }
 
-export function PluginsSettingsPanel({ onPluginsChanged }: PluginsSettingsPanelProps = {}) {
+const icons: Record<string, typeof BookIcon> = {
+  "blog-public": BookIcon,
+  "local-notes": EditIcon,
+  "research-agent": OutlineTreeIcon,
+  "harness-dock": TerminalDocIcon,
+  "desktop-verifier": WrenchIcon,
+};
+
+export function PluginsSettingsPanel({
+  language, onPluginsChanged, onPluginExample, onOpenTerminal,
+}: PluginsSettingsPanelProps) {
+  const en = language === "en";
   const [data, setData] = useState<AdminPluginsPayload | null>(null);
-  const [pendingId, setPendingId] = useState<string | null>(null);
+  const [pending, setPending] = useState("");
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [expanded, setExpanded] = useState("");
+  const [confirmStop, setConfirmStop] = useState(false);
+  const [copied, setCopied] = useState("");
+  const cancelStop = useRef<HTMLButtonElement>(null);
+  const dockSwitch = useRef<HTMLButtonElement>(null);
+  const openRow = useRef<HTMLElement>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     fetchAdminPlugins(controller.signal)
-      .then(setData)
-      .catch(() => {
-        if (!controller.signal.aborted) setError("无法读取官方插件。");
-      });
+      .then((value) => { if (!controller.signal.aborted) setData(value); })
+      .catch(() => { if (!controller.signal.aborted) setError("load"); });
     return () => controller.abort();
   }, [attempt]);
 
+  useEffect(() => {
+    if (confirmStop) cancelStop.current?.focus({ preventScroll: true });
+    openRow.current?.scrollIntoView({ block: "nearest" });
+  }, [expanded, confirmStop]);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(""), 2200);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  function cancel() {
+    setConfirmStop(false);
+    window.requestAnimationFrame(() => dockSwitch.current?.focus({ preventScroll: true }));
+  }
+
   async function toggle(plugin: AdminPluginView) {
-    setPendingId(plugin.id);
+    if (pending || !plugin.toggleable) return;
+    setPending(plugin.id);
     setError("");
+    setConfirmStop(false);
     try {
       const result = await patchAdminPlugin(plugin.id, { enabled: !plugin.enabled });
       setData((current) => current && { ...current, plugins: result.plugins });
-      onPluginsChanged?.();
+      await onPluginsChanged?.();
     } catch {
-      setError(`无法${plugin.enabled ? "停用" : "启用"}「${plugin.title}」。`);
+      setError(plugin.id);
       const refreshed = await fetchAdminPlugins().catch(() => null);
       if (refreshed) setData(refreshed);
     } finally {
-      setPendingId(null);
+      setPending("");
     }
   }
 
-  function retry() {
-    setError("");
-    setAttempt((current) => current + 1);
+  async function copy(text: string, id: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(id);
+    } catch {
+      setCopied("failed-" + id);
+    }
   }
 
+  if (!data) return error ? (
+    <div className="v2-plug-feedback" role="alert">
+      {en ? "Could not load plugins." : "未能加载插件。"}
+      <button type="button" className="v2-ghost-pill" onClick={() => { setError(""); setAttempt(n => n + 1); }}>
+        {en ? "Retry" : "重试"}
+      </button>
+    </div>
+  ) : <p className="v2-empty-hint" role="status">{en ? "Loading plugins…" : "正在读取插件…"}</p>;
+
   return (
-    <div className="v2-plug-panel">
-      <div className="v2-plug-banner">
-        <ShieldIcon />
-        <span>仅支持官方插件，安全策略始终生效</span>
-      </div>
-      {error && (
-        <div className="v2-plug-feedback" role="alert">
-          <span>{error}</span>
-          {!data && <button type="button" className="v2-ghost-pill" onClick={retry}>重试</button>}
-        </div>
-      )}
-      {!data && !error && <p className="v2-empty-hint" role="status">正在读取插件…</p>}
-      {data && (
-        <>
-          <section className="v2-plug-group">
-            <h3>已安装官方插件</h3>
-            {data.plugins.filter((plugin) => plugin.installed).map((plugin) => (
-              <article className="v2-plug-card" key={plugin.id} aria-busy={pendingId === plugin.id}>
-                <div className="v2-plug-card-head">
-                  <div className="v2-plug-title">
-                    <h4>{plugin.title}</h4>
-                    <span className="v2-plug-version">v{plugin.version}</span>
-                  </div>
-                  <div className="v2-plug-controls">
-                    <span className={plugin.enabled ? "v2-plug-pill enabled" : "v2-plug-pill"}>
-                      {pendingId === plugin.id ? "更新中" : plugin.enabled ? "已启用" : "已停用"}
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-label={plugin.title}
-                      aria-checked={plugin.enabled}
-                      aria-describedby={plugin.toggleable ? undefined : `locked-${plugin.id}`}
-                      className={plugin.enabled ? "v2-switch on" : "v2-switch"}
-                      disabled={!plugin.toggleable || pendingId !== null}
-                      onClick={() => void toggle(plugin)}
-                    >
-                      <span className="v2-switch-thumb" />
-                    </button>
-                  </div>
-                </div>
-                <p>{plugin.description}</p>
-                <span className="v2-plug-pill boundary">{plugin.security_boundary}</span>
-                {!plugin.toggleable && data.deployment_mode === "server" && (
-                  <p id={`locked-${plugin.id}`} className="v2-plug-locked">服务器模式禁用本地或桌面端插件</p>
-                )}
-                {!plugin.toggleable && data.deployment_mode === "local" && plugin.availability === "desktop_only" && (
-                  <p id={`locked-${plugin.id}`} className="v2-plug-locked">需在 Tauri 桌面端运行才可启用</p>
-                )}
-                {plugin.error && <p className="v2-plug-feedback">{plugin.error}</p>}
-                <details className="v2-plug-details">
-                  <summary>已注册工具与 Hook</summary>
-                  {plugin.tools.length + plugin.hooks.length > 0 ? (
-                    <ul>
-                      {plugin.tools.map((tool) => <li key={tool}><code>{tool}</code></li>)}
-                      {plugin.hooks.map((hook) => (
-                        <li key={`${hook.event}/${hook.matcher}/${hook.priority}`}>
-                          <code>{hook.event} · {hook.matcher}</code>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : <p>暂无已注册工具或 Hook</p>}
-                </details>
-              </article>
-            ))}
+    <div className="v2-plug-panel" onKeyDown={event => {
+      if (event.key !== "Escape" || event.nativeEvent.isComposing || !confirmStop) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    }}>
+      {[false, true].map(desktop => {
+        const items = data.plugins.filter(p => (p.availability === "desktop_only") === desktop);
+        if (!items.length) return null;
+        const available = items.filter(p => p.toggleable);
+        const count = available.filter(p => p.enabled).length;
+        return (
+          <section key={String(desktop)} className="v2-plug-group">
+            <div className="v2-plug-group-head">
+              <h3>{desktop ? en ? "Desktop tools" : "桌面工具" : en ? "Knowledge and writing" : "知识与写作"}</h3>
+              {available.length > 0 && <span aria-live="polite">
+                {en ? `${count} of ${available.length} enabled` : `已启用 ${count} / ${available.length}`}
+              </span>}
+            </div>
+            <div className="v2-plug-list">
+              {items.map(plugin => {
+                const { id, enabled } = plugin;
+                const { unavailable, title, description, boundary, example } = pluginGuide(plugin, data.deployment_mode, language);
+                const Icon = icons[id] ?? PuzzlePluginIcon;
+                const isDock = id === "harness-dock";
+                const open = expanded === id;
+                const ready = enabled && !unavailable && !plugin.error && !pending;
+                const status = pending === id ? en ? "Saving…" : "保存中" : unavailable;
+                return (
+                  <article key={id} className="v2-plug-row" aria-busy={pending === id} ref={open ? openRow : null}>
+                    <div className="v2-plug-head">
+                      <button type="button" className="v2-plug-toggle" aria-expanded={open}
+                        aria-controls={`guide-${id}`} aria-label={title} aria-describedby={`description-${id}`}
+                        onClick={() => { setConfirmStop(false); setExpanded(open ? "" : id); }}>
+                        <span className="v2-plug-icon"><Icon width={20} height={20}/></span>
+                        <span className="v2-plug-label">
+                          <strong>{title}<ChevronDownIcon width={14} height={14}/></strong>
+                          <span id={`description-${id}`}>{description}</span>
+                        </span>
+                      </button>
+                      {status && <span className="v2-plug-state" role="status">{status}</span>}
+                      {!unavailable && (
+                        <button type="button" role="switch" aria-checked={enabled} aria-label={title}
+                          ref={isDock ? dockSwitch : null}
+                          className={enabled ? "v2-switch on" : "v2-switch"}
+                          disabled={!plugin.toggleable || !!pending || confirmStop}
+                          onClick={() => {
+                            if (isDock && enabled) { setExpanded(id); setConfirmStop(true); }
+                            else void toggle(plugin);
+                          }}>
+                          <span className="v2-switch-thumb" />
+                        </button>
+                      )}
+                    </div>
+                    {(error === id || plugin.error) && (
+                      <p className="v2-plug-feedback" role="alert">{plugin.error ||
+                        (en ? "Could not save this change. Check the current state and retry." : "未能保存改动，请核对开关状态后重试。")}</p>
+                    )}
+                    <div className="v2-plug-body" id={`guide-${id}`} hidden={!open}>
+                      {isDock && confirmStop ? (
+                        <div className="v2-plug-confirm" role="group" aria-labelledby="plug-stop-warning">
+                          <strong id="plug-stop-warning">{en
+                            ? "Turning off the terminal ends all sessions and interrupts running tasks."
+                            : "停用会关闭全部终端会话，中断正在运行的任务。"}</strong>
+                          <div className="v2-plug-actions">
+                            <button type="button" className="v2-ghost-pill" ref={cancelStop} onClick={cancel}>{en ? "Cancel" : "取消"}</button>
+                            <button type="button" className="v2-ghost-pill v2-plug-stop" onClick={() => void toggle(plugin)}>
+                              {en ? "End sessions and turn off" : "结束会话并停用"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : open && (
+                        <>
+                          <p className="v2-plug-boundary"><ShieldIcon/>{boundary}</p>
+                          {example && (
+                            <div className="v2-plug-example">
+                              <p>{example}</p>
+                              <div className="v2-plug-actions">
+                                {ready && onPluginExample && (
+                                  <button type="button" className="v2-ghost-pill" onClick={() => onPluginExample(example)}>
+                                    <ArrowOutIcon/>{en ? "Draft in Work" : "填入 Work"}
+                                  </button>
+                                )}
+                                <button type="button" className="v2-ghost-pill" onClick={() => void copy(example, id)}>
+                                  {copied === id ? <CheckIcon/> : <CopyIcon/>}
+                                  {copied === id ? en ? "Copied" : "已复制" : en ? "Copy example" : "复制示例"}
+                                </button>
+                                {copied === "failed-" + id && <span role="alert">{en ? "Select and copy the text above." : "请选中上方文字复制。"}</span>}
+                              </div>
+                            </div>
+                          )}
+                          {isDock && ready && onOpenTerminal && (
+                            <button type="button" className="v2-ghost-pill" onClick={onOpenTerminal}>
+                              <TerminalDocIcon/>{en ? "Open terminal" : "打开终端"}
+                            </button>
+                          )}
+                          <div className="v2-plug-meta">
+                            <code>{id}{plugin.version ? " · v" + plugin.version : ""}</code>
+                            {enabled && (plugin.tools.length > 0 || plugin.hooks.length > 0) && (
+                              <details>
+                                <summary>{en ? "Active tools and hooks" : "工具与钩子"}</summary>
+                                {plugin.tools.map(name => <code key={name}>{name}</code>)}
+                                {plugin.hooks.map(hook => (
+                                  <code key={`${hook.event}/${hook.matcher}/${hook.priority}`}>{hook.event} · {hook.matcher}</code>
+                                ))}
+                              </details>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
           </section>
-          {data.plugins.some((plugin) => !plugin.installed) && (
-            <section className="v2-plug-group">
-              <h3>仅桌面端可用与后续规划</h3>
-              {data.plugins.filter((plugin) => !plugin.installed).map((plugin) => (
-                <article className="v2-plug-card planned" key={plugin.id}>
-                  <div className="v2-plug-card-head">
-                    <h4>{plugin.title}</h4>
-                    <span className="v2-plug-pill">
-                      {plugin.availability === "desktop_only" ? "仅 Tauri 桌面端可用" : "即将推出"}
-                    </span>
-                  </div>
-                  <p>{plugin.description}</p>
-                  <span className="v2-plug-pill boundary">{plugin.security_boundary}</span>
-                </article>
-              ))}
-            </section>
-          )}
-        </>
-      )}
+        );
+      })}
     </div>
   );
 }
