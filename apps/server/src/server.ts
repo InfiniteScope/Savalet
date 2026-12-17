@@ -60,7 +60,9 @@ import {
   type LlmGateway,
 } from "@savalet/llm-gateway";
 import {
+  declinesFileChanges,
   handleRequest,
+  namedFileTask,
   invalidateSessionProfileCache,
   type OrchestratorDeps,
 } from "@savalet/orchestrator";
@@ -2293,6 +2295,9 @@ export async function createSavaletServer(
       }
     }
 
+    // 文字只允许收紧本轮权限。即使模型忽略要求或沿用上一轮工具，也不得执行或提出写入。
+    if (owner && declinesFileChanges(message)) permissionMode = "read_only";
+
     // 检索严谨度：默认跟随 Harness 安全设置（主人与公开访客默认自然对话，仅在开启「仅限知识库内回答」时启用硬门禁）。
     // 主人可按轮次自由切换；公开访客仅允许单向收紧至 true，不得放宽站点默认开启的严格门禁。
     let strictGrounding = activeHarness.safety.default_strict_grounding;
@@ -2329,12 +2334,10 @@ export async function createSavaletServer(
         ? knowledgeOrg.findPartition(requestedPartitionId)
         : undefined;
       if (requestedPartitionId && (!matchedPartition || !ctx.viewer.visible_scopes.includes(matchedPartition.scope))) {
-        if (interactionMode === "work" || permissionMode === "auto_write") {
-          sendFailure(res, 404, "PARTITION_NOT_FOUND", {
-            message: "所选工作区/分区已失效或不可见，为避免越权扩大写入范围已拒绝本次执行；请重新选择工作区。",
-          });
-          return;
-        }
+        sendFailure(res, 404, "PARTITION_NOT_FOUND", {
+          message: "所选工作区已移除或不可见，请重新选择工作区后再发送。",
+        });
+        return;
       }
       if (matchedPartition && ctx.viewer.visible_scopes.includes(matchedPartition.scope)) {
         // 仅在主人已有可见范围内收窄到目标分区（可保留 global 用于用户画像读取），绝不扩大权限。
@@ -2360,8 +2363,12 @@ export async function createSavaletServer(
       } else if (ctx.location.workspace_id) {
         selectedPartition = knowledgeOrg.findPartitionByWorkspace(ctx.location.workspace_id);
         allowedAutoWriteWorkspaces = new Set([ctx.location.workspace_id]);
+      } else if (typeof body.value.workspace_id === "string" && body.value.workspace_id.trim() &&
+                 (interactionMode === "work" || permissionMode === "auto_write" || namedFileTask(message))) {
+        sendFailure(res, 404, "WORKSPACE_NOT_FOUND", { message: "所选目录已不可用，请重新选择后再执行文件任务。" });
+        return;
       } else {
-        // 未显式指定分区或工作区（含历史会话引用了已删除分区）时，遵循分区级「排除默认全局检索」设置。
+        // 未显式指定分区或工作区时，遵循分区级「排除默认全局检索」设置。
         const { partitions } = knowledgeOrg.list();
         const excludedScopes = new Set(
           partitions
@@ -2369,10 +2376,7 @@ export async function createSavaletServer(
             .map((pt) => pt.scope),
         );
         if (excludedScopes.size > 0) {
-          const filtered = ctx.viewer.visible_scopes.filter((scope) => !excludedScopes.has(scope));
-          if (filtered.length > 0) {
-            ctx.viewer.visible_scopes = filtered;
-          }
+          ctx.viewer.visible_scopes = ctx.viewer.visible_scopes.filter((scope) => !excludedScopes.has(scope));
         }
       }
     } else {

@@ -1,5 +1,8 @@
 import type { AnswerUsage, ExecutionBudget, RequestContext, RouteDecision, RouteKind } from "@savalet/contracts";
 import type { LlmGateway } from "@savalet/llm-gateway";
+import { declinesFileChanges, isFileEditQuestion, namedFileTask } from "./file-intent.ts";
+
+export { declinesFileChanges, namedFileTask };
 
 /**
  * 确定性规则优先路由器。
@@ -12,6 +15,7 @@ interface RouteRule {
   route: RouteKind;
   reason: string;
   pattern: RegExp;
+  fileWrite?: true;
 }
 
 /**
@@ -170,17 +174,20 @@ const RULES: readonly RouteRule[] = [
   },
   {
     route: "AGENT_LOOP",
+    fileWrite: true,
     reason: "命中受控笔记/备注写入规则，需要审批与工具循环",
     pattern:
       /(帮我|请|给我|麻烦|在[^。！？\n]{0,16}工作区)[^。！？\n]{0,16}(新建|创建|记|写|写入|记录|追加|保存|修订|修改|更新|整理)[^。！？\n]{0,40}(notes\/|\.md|\.txt|笔记|备注|文档|文件|清单|摘要)/i,
   },
   {
     route: "AGENT_LOOP",
+    fileWrite: true,
     reason: "命中受控笔记/备注写入规则，需要审批与工具循环",
     pattern: /(记|写|记录|追加|保存)[^。！？\n]{0,4}(一条|一个|一下|个)?[^。！？\n]{0,4}(笔记|备注)/,
   },
   {
     route: "AGENT_LOOP",
+    fileWrite: true,
     reason: "命中整理成笔记/文档规则，需要多步取证与受控写入",
     pattern: /(整理|汇总|归纳)[^。！？\n]{0,6}(成|为|到)[^。！？\n]{0,6}(笔记|文档|清单)/,
   },
@@ -201,6 +208,7 @@ const RULES: readonly RouteRule[] = [
   },
   {
     route: "AGENT_LOOP",
+    fileWrite: true,
     reason: "命中受控写入/追加笔记规则，需要审批与工具循环",
     pattern: /(新建|创建|写一条|写一个|建一个|写入|追加|保存|写到|记录到|追加到)[^。！？\n]{0,40}(notes\/|\.md|\.txt|笔记|备注|文件|文档)/i,
   },
@@ -409,8 +417,14 @@ export function matchRouteByRules(ctx: RequestContext): RouteRuleMatch | null {
   if (profileQueryKind(message)) {
     return { route: "DIRECT_QUERY", reason: "主人画像查询或导出，走零模型结构化直出路径" };
   }
+  if (ctx.viewer?.role === "owner" && namedFileTask(message) === "edit") {
+    return { route: "AGENT_LOOP", reason: "按指定文件生成受控修改提案" };
+  }
   for (const rule of RULES) {
     if (rule.pattern.test(message)) {
+      if (rule.fileWrite && (declinesFileChanges(message) || isFileEditQuestion(message))) {
+        return { route: "LOCAL_RAG", reason: "用户只需解释或查阅，跳过写入任务" };
+      }
       return { route: rule.route, reason: rule.reason };
     }
   }

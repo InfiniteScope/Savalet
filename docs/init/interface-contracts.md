@@ -509,6 +509,8 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 
 ## 17. Work 提案与回执
 
+主人在 Chat 中点名修改文件时也可进入工具循环，权限与 Work 一致。明确要求「只读」或「不要写入」时，本轮收紧为只读，不改变设置。显式指定的分区不可用时返回 404 `PARTITION_NOT_FOUND`，不自动扩大范围。直接按文件名读取要求当前目录可用、允许工具且未启用严格证据模式。
+
 本机主人在对话中收到 `local_notes.write`、`research.patch_note` 或 `verifier.run_script` 的人工确认提案时，使用返回的 `approval_id`。服务端内存最多保留 500 条，15 分钟有效，重启失效。编号不替代身份和每次执行前的路径、插件与权限检查。
 
 | 请求 | 行为 |

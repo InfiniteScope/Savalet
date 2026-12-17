@@ -5,7 +5,9 @@ import { MockLlmGateway } from "@savalet/llm-gateway";
 import {
   budgetForRoute,
   decideRouteByRules,
+  declinesFileChanges,
   matchRouteByRules,
+  namedFileTask,
   planRoute,
 } from "./index.ts";
 
@@ -19,6 +21,33 @@ function makeCtx(message: string): RequestContext {
     location: { kind: "web", page_url: "https://infinitescope.site/" },
   };
 }
+
+test("owner file commands accept natural word order and quoted sentences without generating a grant", () => {
+  const owner = makeCtx("");
+  owner.viewer = { role: "owner", user_id: "owner", visible_scopes: ["ws:notes"] };
+  for (const message of [
+    "把工作区 design.md 的「周五回看检索报告。」修订为「周三回看检索报告。」。",
+    "计划.md 的日期换成周三", "请在 `memo.txt` 末尾追加一项",
+    "不要联网，更新 src/App.tsx 里的标题", "把今日结论保存到 docs/复盘.md",
+    "Please replace the date in plan.md with Friday.", "In notes/summary.md change Tuesday to Friday.",
+  ]) {
+    assert.equal(namedFileTask(message), "edit", message);
+    assert.equal(decideRouteByRules({ ...owner, message }).route, "AGENT_LOOP", message);
+    assert.equal(declinesFileChanges(message), false);
+  }
+  for (const message of ["查看变更.md", "读一下 compare.csv 最后一行", "不要联网，打开 README.md", "Read plan.md"]) {
+    assert.equal(namedFileTask(message), "read", message);
+  }
+  for (const message of [
+    "请解释怎么修改 design.md", "如何写入 notes/week.md？", "计划.md 更新了什么？",
+    "只给建议，别修改 design.md", "不要创建笔记，先回答", "请帮我整理一下这段文案",
+    "How do I change the date in notes.md?", "I changed plan.md today.",
+  ]) {
+    assert.notEqual(namedFileTask(message), "edit", message);
+    assert.notEqual(decideRouteByRules({ ...owner, message }).route, "AGENT_LOOP", message);
+  }
+  assert.notEqual(decideRouteByRules(makeCtx("把 design.md 的日期改成周三")).route, "AGENT_LOOP");
+});
 
 test("routes recent/count queries to zero-LLM DIRECT_QUERY", () => {
   const decision = decideRouteByRules(makeCtx("最近更新了哪些文章？"));

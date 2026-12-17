@@ -1,4 +1,5 @@
 import { webAvailable } from "../web-intent.ts";
+import { namedFileTask } from "@savalet/router";
 import { confirmedWrite, describeToolCall, describeToolResult, formatToolObservation } from "./tool-observation.ts";
 import {
   USER_PROFILE_CATEGORIES,
@@ -98,7 +99,8 @@ const TEXT_FILE = /[\w\u4e00-\u9fff-]\.(?:md|mdx|txt|csv|tsv|log|[jt]sx?|[cm]js|
 // Focus the model on a specific read before offering overlapping searches.
 // Tool selection never grants access. The runtime still checks each call.
 function firstFileTool(ctx: RequestContext): string | undefined {
-  if (ctx.interaction_mode !== "work" || ctx.viewer.role !== "owner" || ctx.strict_grounding ||
+  if ((ctx.interaction_mode !== "work" && namedFileTask(ctx.message) !== "read") ||
+      ctx.viewer.role !== "owner" || ctx.strict_grounding ||
       ctx.session_window?.attachments_context || !ctx.location?.workspace_id) return;
   const text = ctx.message.trim();
   if (text.length > 240 || /https?:|写入|新建|创建|修改|替换|保存|修订|删除|批注|验证|脚本|记住|\b(?:write|create|edit|update|run|save|verify)\b/i.test(text)) return;

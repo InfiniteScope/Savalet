@@ -57,7 +57,7 @@ function isSecretQuery(message: string): boolean {
   return /(?:\.env|密钥|数据库密码|id_rsa|private\s*key)/i.test(message);
 }
 
-function canAutoEscalateToWork(
+export function canAutoEscalateToWork(
   ctx: RequestContext,
   deps: OrchestratorDeps,
   mode?: ConversationMode,

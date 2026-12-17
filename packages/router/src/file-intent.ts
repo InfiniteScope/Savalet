@@ -1,0 +1,38 @@
+// A filename is a routing hint, never evidence that the file exists or permission to write it.
+const FILE = /[\p{L}\p{N}_-]\.(?:md|markdown|mdx|txt|csv|tsv|log|jsonl?|ya?ml|toml|xml|ini|cfg|[jt]sx?|[cm]js|py|go|rs|java|[ch](?:pp)?|sql|html|s?css|svg|tex|ps1|sh|bat)(?![a-z0-9_-])/iu;
+const OPENING = /^(?:请你?|麻烦你?|帮我|给我|先|再|直接|在(?:当前)?工作区[里中]?|please\b|\s)+/i;
+const READ = /^(?:打开|查看|看一下|看看|读一下|读下|读取|阅读|检查|核对|对比|比较|(?:read|open|inspect|compare|check)\b)/i;
+const EDIT = /^(?:(?:修改|改下|改一下|编辑|更新|修订|修正|替换|重写|新建|创建|写入|保存|追加|补充)(?!了|过|前|后|时|方法|历史|记录|建议|方案)|(?:edit|create|write|replace|update|change|append|save|fix|patch|rewrite)\b)/i;
+const REPLACEMENT = /(?:替换|换|改|修改|修订|更新|调整|设置|重写|保存)(?:一下)?(?:为|成|到)|(?:末尾|最后|开头|里面?|中|后面?|前面?)\s*(?:加上?|补上|添加|追加|插入|写入)|\b(?:replace|change|append|add)\b/i;
+
+// Restrict only this turn. A positive phrase never grants rights.
+export function declinesFileChanges(message: string): boolean {
+  return /(?:不要|不用|不许|禁止|无需|先不|别|不需要|不允许|不必)\s*(?:直接|实际|真的|帮我|再|去|给我|执行|进行|做任何|做)?\s*(?:改|修改|变更|替换|编辑|覆盖|写(?:入|回|文件|到|盘|任何|[\s。！,，]|$)|落盘|新建|创建|追加|保存|动(?:原|这个|任何|我的|文件|代码|工作区|\s))/m.test(message) ||
+    /(?:不要|别|不许|禁止|先不)(?:把|将|对|在)[^。！？\n，,]{1,80}(?:改成|修改|换成|覆盖|写入|保存|追加)/.test(message) ||
+    /(?:只读|仅查看|只看)(?:模式|操作|检查|分析|文件|一下)?(?:[，,。！!?？；;\s]|$)|(?:只|仅)(?:给|提供|展示|输出)(?:我|出)?(?:修改)?(?:建议|方案|思路|补丁|diff)/i.test(message) ||
+    /\b(?:don['’]t|do not|never|without)\s+(?:actually\s+)?(?:edit|writ|chang|modif|sav|patch|creat|updat)|\bread[- ]only\b|\bno (?:edits?|changes?|writes?)\b/i.test(message);
+}
+
+export function isFileEditQuestion(message: string): boolean {
+  return /(?:怎么|如何|怎样|能否|是否|为什么|可不可以|能不能|应该|要不要|如果|假如|想了解|教我|解释)[^，,。！？\n]{0,40}(?:改|编辑|更新|替换|创建|写入|保存|追加)/.test(message) ||
+    /(?:修改|创建|写入|保存|更新)(?:了什么|过吗|了吗|之后|之前|方法|教程|历史|记录|建议|方案)|\b(?:how|why|what|should|would|did|if)\b[^?!\n]{0,48}\b(?:edit|change|update|save|write|create)\b/i.test(message);
+}
+
+export function namedFileTask(message: string): "edit" | "read" | undefined {
+  const head = message.trim().slice(0, 1200);
+  if (!FILE.test(head) || /https?:\/\//i.test(head)) return;
+  const noEdit = declinesFileChanges(message) || isFileEditQuestion(head);
+  // Keep sentence punctuation inside quoted replacement strings, e.g. 把计划.md 的「周五。」改成「周三。」
+  let read = false;
+  for (const clause of head.split(/[，,；;\n]/)) {
+    const text = clause.trim().replace(OPENING, "");
+    if (!FILE.test(text)) continue;
+    if (!noEdit && EDIT.test(text)) return "edit";
+    if (READ.test(text)) read = true;
+    if (noEdit || !REPLACEMENT.test(text)) continue;
+    // After a filename, require a concrete replacement or insertion rather than a bare “更新”.
+    if (/^(?:给|把|将|在|对|往|向|工作区|(?:in|inside)\s)/i.test(text) ||
+        FILE.test(text.split(/[\s的里中，。]/, 1)[0] ?? "")) return "edit";
+  }
+  return read ? "read" : undefined;
+}

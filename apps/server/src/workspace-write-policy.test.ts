@@ -492,6 +492,55 @@ test("workspace and partition creation keep mounted roots read-only unless expli
   }
 });
 
+test("Chat offers targeted patches without web and a read-only instruction beats auto_write for one turn", async (t) => {
+  let offered: string[][] = [];
+  const llm = new MockLlmGateway({
+    handler: ({ options }) => {
+      offered.push(options.tools?.map(tool => tool.name) ?? []);
+      // Deliberately ignore the model's tool list. The server must enforce the veto at invocation too.
+      if (offered.length === 1) return { text: "", tool_calls: [
+        { call_id: "patch", tool_name: "research.patch_note", arguments: PATCH_NOTE },
+      ] };
+      return { text: "只提供建议。" };
+    },
+  });
+  const { request, mountedPath, patch } = await start(t, { llm });
+  assert.equal((await patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+  const path = join(mountedPath, PATCH_NOTE.rel_path);
+  writeFileSync(path, "original");
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+  const partition_id = partitions.find(({ scope }: { scope: string }) => scope === "ws:mounted").id;
+  const message = "不要联网，把工作区 research.md 的「original」修订为「revised」。";
+  const input = { interaction_mode: "chat", partition_id, message };
+  const stale = await request("POST", "/api/chat", { ...input, partition_id: "pt_missing" });
+  assert.equal(stale.status, 404);
+  assert.equal((await request("POST", "/api/chat", { message, workspace_id: "ws_missing" })).status, 404);
+  assert.equal(offered.length, 0);
+  for (const instruction of ["只给建议，别修改文件。", "不要写入，仅读取原文。", "Do not edit any files."]) {
+    offered = [];
+    const denied = await request("POST", "/api/chat", {
+      ...input, interaction_mode: "work", permission_mode: "auto_write",
+      message: "检查 research.md 里面的安排。" + instruction,
+    });
+    assert.equal(denied.status, 200);
+    assert.ok(offered.length);
+    assert.ok(offered.every(names => !names.includes("research.patch_note") && !names.includes("local_notes.write")));
+    assert.deepEqual(denied.body.approvals, []);
+    assert.equal(readFileSync(path, "utf8"), "original");
+  }
+  offered = [];
+  const response = await request("POST", "/api/chat", input);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.answer.route, "AGENT_LOOP");
+  assert.ok(offered[0]?.includes("research.patch_note"));
+  assert.ok(!offered[0]?.some(name => name.startsWith("web.")));
+  assert.equal(response.body.approvals.length, 1);
+  assert.equal(readFileSync(path, "utf8"), "original");
+  const { approval_id, arguments: args } = response.body.approvals[0];
+  assert.equal((await request("POST", CONFIRM, { ...args, approval_id })).status, 200);
+  assert.equal(readFileSync(path, "utf8"), "revised");
+});
+
 test("Work narrows unambiguous file reads and restores discovery tools after a miss or partial result", async (t) => {
   const rounds: string[][] = [];
   let read = "";
@@ -523,6 +572,12 @@ test("Work narrows unambiguous file reads and restores discovery tools after a m
     assert.equal(response.status, 200);
   };
   const byName = "找文件名包含 project 的文档并说明内容";
+  read = "project.md";
+  const direct = await request("POST", "/api/chat", {
+    message: "不要联网，读取 project.md。", interaction_mode: "chat", permission_mode: "read_only", partition_id,
+  });
+  assert.equal(direct.body.answer.route, "AGENT_LOOP");
+  assert.deepEqual(rounds[0], ["workspace.read_file"]);
   await chat(byName, "", true);
   assert.deepEqual(rounds[0], ["catalog.query"]);
   assert.ok(rounds[1]?.includes("workspace.search_files"));

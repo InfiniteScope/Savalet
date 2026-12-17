@@ -9,7 +9,7 @@ import type {
 } from "@savalet/contracts";
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
 import { UsageMeter } from "@savalet/llm-gateway";
-import { budgetForRoute, decideRouteByRules, hasReplyContext, isSmallTalkMessage, planRoute } from "@savalet/router";
+import { budgetForRoute, decideRouteByRules, hasReplyContext, isSmallTalkMessage, namedFileTask, planRoute } from "@savalet/router";
 import { isTimeBoxedPlan, type DialogueMode } from "./dialogue.ts";
 import { handleAgentLoop } from "./routes/agent-loop.ts";
 import { handleDirectQuery } from "./routes/direct.ts";
@@ -18,7 +18,7 @@ import {
   handleCorpusProfile,
   handleUserProfileDirectQuery,
 } from "./routes/profile.ts";
-import { handleLocalRag, isConversationalFollowUp, isStrictLocalFileQuery } from "./routes/rag.ts";
+import { canAutoEscalateToWork, handleLocalRag, isConversationalFollowUp, isStrictLocalFileQuery } from "./routes/rag.ts";
 import { handleWebSearch } from "./routes/web.ts";
 import {
   applyHarnessBudget,
@@ -59,6 +59,7 @@ export type {
   ReviewAnswerResult,
 } from "./review.ts";
 export { buildSearchQuery, isConversationalFollowUp, isStrictLocalFileQuery } from "./routes/rag.ts";
+export { declinesFileChanges, namedFileTask } from "@savalet/router";
 export { detectUserProfileIntent, handleUserProfileDirectQuery } from "./routes/profile.ts";
 export {
   expandOwnerQueryWithAliases,
@@ -196,6 +197,7 @@ export async function handleRequest(
 
   const meter = new UsageMeter();
   const capability = webCapabilityReply(ctx, deps);
+  const fileTask = ctx.viewer.role === "owner" ? namedFileTask(ctx.message) : undefined;
   let decision: RouteDecision;
   let dialogue: DialogueMode | undefined;
   try {
@@ -209,7 +211,13 @@ export async function handleRequest(
       dialogue = "no_lookup";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮按要求仅使用对话或附件",
         needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
-    } else if (declinesWeb(ctx.message) && !(interactionMode === "work" && requestsLocalLookup(ctx.message))) {
+    } else if (interactionMode === "chat" && fileTask === "read" && ctx.location?.workspace_id &&
+               !ctx.session_window?.attachments_context && canAutoEscalateToWork(ctx, deps) &&
+               deps.tools?.has("workspace.read_file")) {
+      decision = { route: "AGENT_LOOP", planner: "rule", reason: "按指定文件名读取当前工作区原文",
+        needs_web: false, budget: budgetForRoute("AGENT_LOOP") };
+    } else if (declinesWeb(ctx.message) && !(interactionMode === "work" && (requestsLocalLookup(ctx.message) || fileTask)) &&
+               fileTask !== "edit") {
       if (!ctx.strict_grounding && hasReplyContext(ctx) && !isStrictLocalFileQuery(ctx.message) &&
           !requestsLocalLookup(ctx.message)) dialogue = "follow_up";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮不使用联网检索",
