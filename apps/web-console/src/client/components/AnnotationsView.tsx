@@ -24,7 +24,8 @@ import type {
   DocumentSlice,
   EnrichedDocumentAnnotation,
 } from "../lib/types.ts";
-import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, RefreshIcon } from "./icons.tsx";
+import { CheckIcon, RefreshIcon } from "./icons.tsx";
+import { PageNav } from "./PageNav.tsx";
 
 export interface AnnotationsViewProps {
   onBackToChat: () => void;
@@ -200,16 +201,10 @@ export function AnnotationsView({
     }
   }
 
-  const pagination = total > PAGE_SIZE && (
-    <nav aria-label="批注分页" className="v2-ann-pages">
-      <span aria-live="polite">{page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, total)} / {total}</span>
-      <button type="button" className="v2-ghost-pill" disabled={!page || loading || !!busyId}
-        onClick={() => setPage(page - 1)}><ChevronLeftIcon/>上一页</button>
-      <button type="button" className="v2-ghost-pill" disabled={(page + 1) * PAGE_SIZE >= total || loading || !!busyId}
-        onClick={() => setPage(page + 1)}>下一页<ChevronRightIcon/></button>
-    </nav>
+  const pagination = (
+    <PageNav label="批注分页" page={page} size={PAGE_SIZE} total={total}
+      disabled={loading || !!busyId} onPage={setPage}/>
   );
-
   function startEdit(ann: EnrichedDocumentAnnotation) {
     setDeleteId("");
     setEditingId(ann.annotation_id);
@@ -555,7 +550,7 @@ export function AnnotationsView({
               );
             })}
           </div>
-          {pagination}
+          {items.length > 3 && pagination}
         </div>
       </div>
     </div>

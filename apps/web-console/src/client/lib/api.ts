@@ -828,7 +828,7 @@ function normalizeCatalogFile(value: unknown): CatalogFile | null {
 }
 
 /** 读取已入 RAG 知识库的文件清单。 */
-export async function fetchCatalog(query: CatalogQuery = {}): Promise<CatalogResult> {
+export async function fetchCatalog(query: CatalogQuery = {}, signal?: AbortSignal): Promise<CatalogResult> {
   const params = new URLSearchParams();
   if (query.workspace_id) params.set("workspace_id", query.workspace_id);
   if (query.partition_id) params.set("partition_id", query.partition_id);
@@ -845,7 +845,7 @@ export async function fetchCatalog(query: CatalogQuery = {}): Promise<CatalogRes
   }
   params.set("limit", String(query.limit ?? 200));
   params.set("offset", String(query.offset ?? 0));
-  const payload = await requestJson<Record<string, unknown>>(`/api/admin/catalog?${params.toString()}`);
+  const payload = await requestJson<Record<string, unknown>>(`/api/admin/catalog?${params.toString()}`, { signal });
   const rawFiles = Array.isArray(payload.files) ? payload.files : [];
   const files = rawFiles
     .map(normalizeCatalogFile)

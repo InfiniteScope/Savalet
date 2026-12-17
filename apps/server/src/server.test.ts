@@ -1965,6 +1965,37 @@ test("SSE stream forwards route, thinking, tool and delta events before done", a
   assert.equal(done?.data.answer.trace[0].tool_name, "ipc.searchIndex");
 });
 
+test("admin catalog searches beyond the first 5,000 files in one scoped IPC request per page", async (t) => {
+  const files = Array.from({ length: 5103 }, (_, i) => ({
+    file_id: "fl_" + i, doc_id: "d_" + i, workspace_id: "ws_notes",
+    rel_path: i < 5100 ? `notes/${i}.md` : `zz_论文/Work_2026%复盘${i}.md`,
+    mime: "text/markdown", size_bytes: 80, content_hash: "h" + i, processing_depth: "deep-index" as const,
+    visibility: "owner-private", index_state: i === 5102 ? "failed" as const : "indexed" as const,
+    source_updated_at: null, indexed_at: null, error_message: null,
+  }));
+  const ipc = createMockSavaletdClient({ files, changes: [], evidences: [] });
+  const requests: Parameters<typeof ipc.listCatalog>[0][] = [];
+  const list = ipc.listCatalog.bind(ipc);
+  ipc.listCatalog = async (params) => {
+    if (params.workspace_id === "ws_notes" && params.filters?.index_state === "indexed") requests.push(params);
+    return list(params);
+  };
+  const { base } = await startServer(t, { ipc });
+  const keyword = "论文\\work_2026%复盘";
+  const query = new URLSearchParams({ q: keyword, workspace_id: "ws_notes", limit: "1", offset: "1", index_state: "indexed" });
+  const path = `${base}/api/admin/catalog?${query}`;
+  assert.equal((await fetch(path)).status, 403);
+  const reply = await fetch(path, { headers: { Authorization: `Bearer ${OWNER_TOKEN}` } });
+  assert.equal(reply.status, 200);
+  const result = await reply.json();
+  assert.equal(result.total, 2);
+  assert.deepEqual(result.files.map((f: { doc_id: string }) => f.doc_id), ["d_5101"]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.filters?.name_contains, keyword);
+  assert.equal(requests[0]?.limit, 1);
+  assert.equal(requests[0]?.offset, 1);
+});
+
 test("admin catalog and document endpoints filter paths and support keyword paging", async (t) => {
   const files = [
     {

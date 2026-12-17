@@ -345,6 +345,9 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
 
   const catalog = clientSource("components/CatalogPanel.tsx");
   assert.match(catalog, /fetchCatalog/);
+  assert.match(catalog, /offset: page \* PAGE_SIZE/);
+  assert.match(catalog, /<PageNav/);
+  assert.match(clientSource("components/AnnotationsView.tsx"), /<PageNav/);
   assert.match(catalog, /fetchDocumentSlice/);
   assert.match(catalog, /加载更多行/);
   assert.match(catalog, /已索引/);

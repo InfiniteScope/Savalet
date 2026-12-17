@@ -498,6 +498,7 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | 请求 | 输入与返回 |
 |---|---|
 | `GET /api/admin/mission-control/counts` | 返回最近 7 天调用数 `calls_7d`，待审、生效和过时批注数，画像草稿数 `pending_profile_drafts` 与归纳状态 `profile_sync_pending`。加 `?profile_only=1` 仅返回后两项。不含正文、预览、分区清单或查询日志 |
+| `GET /api/admin/catalog` | 按分区、工作区和索引状态收窄范围。参数 `q` 为相对路径字面子串，交给 [catalog.list](#ipc-v1) 在分页前过滤。`total` 为匹配文件总数，含尚未索引的文件。WebUI 每页 50 条 |
 | `GET /api/admin/annotations` | 可按 `status`、`doc_id`、`kind`、`drift` 过滤。先过滤，再按 `offset`（从 0 开始）、`limit`（1–300，默认 300）分页。返回当前页 `annotations`、匹配数 `total`、`offset`、`limit`，以及不随筛选和翻页变化的可见范围统计 `stats` |
 | `POST /api/admin/annotations/:id/reverify` | WebUI 携带 `If-Match`，值为已查看切片的 `content_version`（带双引号）。原文版本已改变返回 412，无法确认当前版本返回 404。兼容旧客户端省略请求头 |
 

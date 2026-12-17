@@ -26,7 +26,7 @@ import {
   type AuthMethod,
   type AuthSessionState,
   type Evidence,
-  type FileRecord,
+
   type IndexState,
   type InteractionMode,
   type PolicyDecision,
@@ -4890,7 +4890,7 @@ export async function createSavaletServer(
         ? Math.min(500, Math.max(1, Math.floor(limitRaw)))
         : 100;
       const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
-      const query = (url.searchParams.get("q") ?? "").trim().slice(0, 200).toLowerCase();
+      const query = (url.searchParams.get("q") ?? "").trim().slice(0, 200);
       const ctx = ownerContext(workspaceId ? { workspace_id: workspaceId } : {}, "");
       activeAudit.record(
         ctx,
@@ -4899,50 +4899,18 @@ export async function createSavaletServer(
         decisionOf(true, "ALLOWED"),
       );
       try {
-        const baseParams = {
+        const listing = await options.ipc.listCatalog({
           visible_scopes: scopedVisibleScopes,
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
-          ...(indexState ? { filters: { index_state: indexState as IndexState } } : {}),
-        };
-        let files: FileRecord[];
-        let total: number;
-        if (query.length > 0) {
-          const matched: FileRecord[] = [];
-          const seen = new Set<string>();
-          let pageOffset = 0;
-          let available = Number.POSITIVE_INFINITY;
-          // 关键词过滤在本地相对路径上完成，因此分页拉取后再统一截取。
-          while (pageOffset < available && pageOffset < 5000) {
-            const listing = await options.ipc.listCatalog({
-              ...baseParams,
-              limit: 500,
-              offset: pageOffset,
-            });
-            if (typeof listing.total === "number") available = listing.total;
-            const batch = Array.isArray(listing.files) ? listing.files : [];
-            if (batch.length === 0) break;
-            let progressed = 0;
-            for (const file of batch) {
-              if (seen.has(file.file_id)) continue;
-              seen.add(file.file_id);
-              progressed += 1;
-              if (file.rel_path.toLowerCase().includes(query)) matched.push(file);
-            }
-            // 防御异常 IPC 反复返回同一页，避免死循环或重复计数。
-            if (progressed === 0) break;
-            pageOffset += batch.length;
-            if (batch.length < 500) break;
-          }
-          total = matched.length;
-          files = matched.slice(offset, offset + limit);
-        } else {
-          const listing = await options.ipc.listCatalog({ ...baseParams, limit, offset });
-          files = Array.isArray(listing.files) ? listing.files : [];
-          total = typeof listing.total === "number" ? listing.total : files.length;
-        }
+          filters: {
+            ...(indexState ? { index_state: indexState as IndexState } : {}),
+            ...(query ? { name_contains: query } : {}),
+          },
+          limit, offset,
+        });
         sendJson(res, 200, {
-          files,
-          total,
+          files: listing.files,
+          total: listing.total ?? listing.files.length,
           workspaces: workspaceListPayload(),
         });
       } catch {

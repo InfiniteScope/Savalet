@@ -1,5 +1,5 @@
 /**
- * 知识库面板：浏览已入 RAG 的文件清单，并在侧栏内翻页阅读文档切片。
+ * 知识库面板：分页浏览目录清单，并在侧栏内阅读文档切片。
  *
  * 所有网络请求都经由 `lib/api.ts`；这里只负责展示与本地交互状态。
  * 原文以纯文本渲染并手工加行号。
@@ -25,6 +25,7 @@ import type {
   WorkspaceInfo,
 } from "../lib/types.ts";
 import { BookmarkNoteIcon, CheckIcon, ChevronLeftIcon, OutlineTreeIcon, RefreshIcon } from "./icons.tsx";
+import { PageNav } from "./PageNav.tsx";
 
 export interface CatalogPanelProps {
   workspaces: WorkspaceInfo[];
@@ -53,6 +54,7 @@ interface PreviewState {
 }
 
 const PAGE_LINES = 120;
+const PAGE_SIZE = 50;
 
 const KIND_LABEL: Record<AnnotationKind, string> = {
   insight: "洞见",
@@ -79,6 +81,7 @@ function stateClass(state: string): string {
 
 function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
+    if (error.status === 412) return "原文已改变，请刷新后重新核对。";
     if (error.status === 401 || error.status === 403) return `${fallback}：需要主人身份。`;
     return `${fallback}（HTTP ${error.status} · ${error.code}）`;
   }
@@ -154,11 +157,31 @@ export function CatalogPanel({
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<PreviewState | null>(null);
-  const requestRef = useRef(0);
+  const [page, setPage] = useState(0);
+  const [revision, setRevision] = useState(0);
+  const panel = useRef<HTMLElement>(null);
+  const previewHead = useRef<HTMLButtonElement>(null);
+  const returnTo = useRef("");
+  const previewSeq = useRef(0);
+  const lastQuery = useRef("");
+  const [opening, setOpening] = useState("");
+
+  useEffect(() => {
+    if (preview) {
+      previewHead.current?.focus({ preventScroll: true });
+      previewHead.current?.scrollIntoView({ block: "nearest" });
+    } else if (returnTo.current) {
+      const target = Array.from(panel.current?.querySelectorAll<HTMLButtonElement>(".catalog-item") ?? [])
+        .find(item => item.dataset.docId === returnTo.current);
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "nearest" });
+      returnTo.current = "";
+    }
+  }, [preview?.file.doc_id]);
 
   useEffect(() => {
     setWorkspaceFilter("");
-    setPreview(null);
+    setPage(0);
   }, [partitionId]);
 
   const workspaceName = useCallback(
@@ -169,43 +192,52 @@ export function CatalogPanel({
     [workspaces],
   );
 
-  const loadCatalog = useCallback(async (): Promise<void> => {
+  useEffect(() => {
     if (!canManage) return;
-    const requestId = requestRef.current + 1;
-    requestRef.current = requestId;
+    const controller = new AbortController();
+    const term = pathQuery.trim();
     setLoading(true);
     setError("");
-    try {
-      const result = await fetchCatalog({
-        ...(partitionId && !workspaceFilter ? { partition_id: partitionId } : {}),
-        ...(workspaceFilter ? { workspace_id: workspaceFilter } : {}),
-        ...(pathQuery.trim().length > 0 ? { path: pathQuery.trim() } : {}),
-        ...(stateFilter ? { index_state: stateFilter } : {}),
-        limit: 300,
-      });
-      if (requestRef.current !== requestId) return;
-      setFiles(result.files);
-      setTotal(result.total);
-      setLoaded(true);
-    } catch (caught) {
-      if (requestRef.current !== requestId) return;
-      setError(errorText(caught, "读取知识库失败"));
-      setFiles([]);
-      setTotal(0);
-    } finally {
-      if (requestRef.current === requestId) setLoading(false);
-    }
-  }, [canManage, partitionId, workspaceFilter, pathQuery, stateFilter]);
+    const timer = window.setTimeout(async () => {
+      lastQuery.current = term;
+      try {
+        const result = await fetchCatalog({
+          ...(partitionId ? { partition_id: partitionId } : {}),
+          ...(workspaceFilter ? { workspace_id: workspaceFilter } : {}),
+          ...(term ? { path: term } : {}),
+          ...(stateFilter ? { index_state: stateFilter } : {}),
+          limit: PAGE_SIZE, offset: page * PAGE_SIZE,
+        }, controller.signal);
+        if (controller.signal.aborted) return;
+        setTotal(result.total);
+        if (page && page * PAGE_SIZE >= result.total) {
+          setPage(Math.max(0, Math.ceil(result.total / PAGE_SIZE) - 1));
+          return;
+        }
+        setFiles(result.files);
+        setLoaded(true);
+      } catch (caught) {
+        if (controller.signal.aborted) return;
+        setError(errorText(caught, "读取知识库失败"));
+        setFiles([]);
+        setTotal(0);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }, term && term !== lastQuery.current ? 240 : 0);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [canManage, partitionId, workspaceFilter, pathQuery, stateFilter, page, refreshToken, revision]);
 
   useEffect(() => {
-    if (!canManage) return;
-    const timer = window.setTimeout(() => void loadCatalog(), pathQuery.length > 0 ? 260 : 0);
-    return () => window.clearTimeout(timer);
-  }, [canManage, loadCatalog, pathQuery, refreshToken]);
-
-  useEffect(() => {
+    previewSeq.current++;
+    setOpening("");
     setPreview(null);
-  }, [workspaceFilter, stateFilter]);
+    setFiles([]);
+    setLoaded(false);
+  }, [partitionId, workspaceFilter, stateFilter, pathQuery, page]);
 
   const [noteTitle, setNoteTitle] = useState("");
   const [noteBody, setNoteBody] = useState("");
@@ -213,6 +245,8 @@ export function CatalogPanel({
   const [noteSaving, setNoteSaving] = useState(false);
 
   const openFile = useCallback(async (file: CatalogFile): Promise<void> => {
+    const request = ++previewSeq.current;
+    setOpening(file.doc_id);
     setPreview(null);
     setNoteTitle("");
     setNoteBody("");
@@ -227,6 +261,7 @@ export function CatalogPanel({
         }),
         fetchDocumentOutline(file.doc_id).catch(() => null),
       ]);
+      if (request !== previewSeq.current) return;
       const hasRichOutline = Boolean(outlineRes && outlineRes.outline.nodes.length >= 2);
       setPreview({
         file,
@@ -241,6 +276,7 @@ export function CatalogPanel({
         annotations: outlineRes?.annotations ?? [],
       });
     } catch (caught) {
+      if (request !== previewSeq.current) return;
       setPreview({
         file,
         slice: {
@@ -258,12 +294,14 @@ export function CatalogPanel({
         outlineError: "",
         annotations: [],
       });
+    } finally {
+      if (request === previewSeq.current) setOpening("");
     }
   }, []);
 
   const jumpToOutlineNode = useCallback(
     async (node: DocumentOutlineNode): Promise<void> => {
-      if (!preview) return;
+      if (!preview || preview.loadingMore) return;
       const targetEnd = Math.min(node.end_line, node.start_line + PAGE_LINES - 1);
       setPreview((cur) => (cur ? { ...cur, tab: "slice", loadingMore: true, error: "" } : cur));
       try {
@@ -272,10 +310,10 @@ export function CatalogPanel({
           start_line: node.start_line,
           end_line: targetEnd,
         });
-        setPreview((cur) => (cur ? { ...cur, slice: nextSlice, loadingMore: false } : cur));
+        setPreview((cur) => (cur?.slice === preview.slice ? { ...cur, slice: nextSlice, loadingMore: false } : cur));
       } catch (caught) {
         setPreview((cur) =>
-          cur ? { ...cur, loadingMore: false, error: errorText(caught, "跳转章节切片失败") } : cur,
+          cur?.slice === preview.slice ? { ...cur, loadingMore: false, error: errorText(caught, "跳转章节切片失败") } : cur,
         );
       }
     },
@@ -288,7 +326,7 @@ export function CatalogPanel({
     try {
       const res = await summarizeDocumentOutline(preview.file.doc_id);
       setPreview((cur) =>
-        cur
+        cur?.file.doc_id === preview.file.doc_id
           ? {
               ...cur,
               outline: res.outline,
@@ -302,7 +340,7 @@ export function CatalogPanel({
       );
     } catch (caught) {
       setPreview((cur) =>
-        cur
+        cur?.file.doc_id === preview.file.doc_id
           ? {
               ...cur,
               outlineSummarizing: false,
@@ -315,6 +353,7 @@ export function CatalogPanel({
 
   const handleCreateDocNote = useCallback(async (): Promise<void> => {
     if (!preview || !noteTitle.trim() || !noteBody.trim() || noteSaving) return;
+    const request = previewSeq.current;
     setNoteSaving(true);
     try {
       await createAnnotation({
@@ -328,15 +367,16 @@ export function CatalogPanel({
         workspace_id: preview.file.workspace_id,
         rel_path: preview.file.rel_path,
       });
+      if (request !== previewSeq.current) return;
       setNoteTitle("");
       setNoteBody("");
       const refreshed = await fetchDocumentOutline(preview.file.doc_id).catch(() => null);
       if (refreshed?.annotations) {
-        setPreview((cur) => (cur ? { ...cur, annotations: refreshed.annotations ?? [] } : cur));
+        setPreview((cur) => (cur?.file.doc_id === preview.file.doc_id ? { ...cur, annotations: refreshed.annotations ?? [] } : cur));
       }
     } catch (caught) {
       setPreview((cur) =>
-        cur ? { ...cur, error: errorText(caught, "保存知识批注失败") } : cur,
+        cur?.file.doc_id === preview.file.doc_id ? { ...cur, error: errorText(caught, "保存知识批注失败") } : cur,
       );
     } finally {
       setNoteSaving(false);
@@ -398,7 +438,13 @@ export function CatalogPanel({
     }
   }, [preview]);
 
-  const indexedCount = files.filter((file) => file.index_state === "indexed").length;
+  const pagination = loaded && (
+    <PageNav label="文件分页" page={page} size={PAGE_SIZE} total={total} disabled={loading}
+      onPage={next => {
+        setPage(next);
+        panel.current?.scrollIntoView({ block: "start" });
+      }}/>
+  );
 
   if (!canManage) {
     return (
@@ -414,7 +460,11 @@ export function CatalogPanel({
     return (
       <section className="catalog-preview">
         <div className="catalog-preview-head">
-          <button type="button" className="ghost-btn" onClick={() => setPreview(null)}>
+          <button type="button" ref={previewHead} className="ghost-btn" onClick={() => {
+            previewSeq.current++;
+            returnTo.current = preview.file.doc_id;
+            setPreview(null);
+          }}>
             <ChevronLeftIcon /> 返回知识库
           </button>
           <button
@@ -631,20 +681,18 @@ export function CatalogPanel({
   }
 
   return (
-    <section className="catalog-panel">
+    <section className="catalog-panel" ref={panel}>
       <div className="korg-sec-head">
         <div className="korg-sec-title-wrap">
           <h3 className={compact ? "korg-section-title" : "panel-title"}>
-            {compact ? "已入库文档" : "RAG 知识库"}
+            {compact ? "文件" : "知识库文件"}
           </h3>
-          <span className="korg-count-pill" title={`共 ${total} 个文件，已索引 ${indexedCount} 个`}>
-            {indexedCount}/{total}
-          </span>
+          {loaded && <span className="korg-count-pill" title="符合当前筛选的全部文件">{total.toLocaleString("zh-CN")}</span>}
         </div>
         <button
           type="button"
           className="ghost-btn korg-mini-btn"
-          onClick={() => void loadCatalog()}
+          onClick={() => setRevision(value => value + 1)}
           disabled={loading}
         >
           <RefreshIcon />
@@ -652,7 +700,7 @@ export function CatalogPanel({
         </button>
       </div>
       {!compact ? (
-        <p className="panel-hint">已入索引的目录文件。点击任意文件可在侧栏内阅读带行号的原文切片。</p>
+        <p className="panel-hint">选择文件查看带行号的原文。</p>
       ) : null}
 
       <div className="catalog-filters">
@@ -661,7 +709,7 @@ export function CatalogPanel({
             className="select-input"
             aria-label="按目录筛选"
             value={workspaceFilter}
-            onChange={(event) => setWorkspaceFilter(event.target.value)}
+            onChange={(event) => { setWorkspaceFilter(event.target.value); setPage(0); }}
           >
             <option value="">{compact ? "本分区全部目录" : "全部工作区"}</option>
             {workspaces.map((workspace) => (
@@ -678,13 +726,14 @@ export function CatalogPanel({
             value={pathQuery}
             placeholder="搜索文件名或路径…"
             aria-label="按路径关键词过滤"
-            onChange={(event) => setPathQuery(event.target.value)}
+            maxLength={200}
+            onChange={(event) => { setPathQuery(event.target.value); setPage(0); }}
           />
           <select
             className="select-input catalog-state-select"
             aria-label="按索引状态筛选"
             value={stateFilter}
-            onChange={(event) => setStateFilter(event.target.value)}
+            onChange={(event) => { setStateFilter(event.target.value); setPage(0); }}
           >
             <option value="">全部状态</option>
             <option value="indexed">已索引</option>
@@ -695,53 +744,48 @@ export function CatalogPanel({
         </div>
       </div>
 
-      {loading ? <p className="muted-small catalog-syncing">正在同步索引清单…</p> : null}
+      {loading ? <p className="muted-small catalog-syncing">正在读取文件…</p> : null}
 
       {error ? <p className="answer-error">{error}</p> : null}
 
       {!loading && loaded && files.length === 0 && !error ? (
-        <p className="korg-empty-card">当前筛选条件下还没有已入库文件。</p>
+        <p className="korg-empty-card">没有符合条件的文件。</p>
       ) : null}
 
-      <ul className="catalog-list">
-        {files.map((file) => (
-          <li key={file.doc_id || `${file.workspace_id}:${file.rel_path}`}>
-            <button
-              type="button"
-              className="catalog-item"
-              onClick={() => void openFile(file)}
-              title={file.error_message ? `${file.rel_path}\n${file.error_message}` : file.rel_path}
-            >
-              <span className="catalog-item-main">
-                <span className="catalog-item-name">{basename(file.rel_path)}</span>
-                <span className="catalog-item-path">{file.rel_path}</span>
-              </span>
-              <span className="catalog-item-tags">
-                <span className="tag">{workspaceName(file.workspace_id)}</span>
+      {pagination}
+      <ul className="catalog-list" aria-busy={loading}>
+        {files.map((file) => {
+          const name = basename(file.rel_path);
+          const parent = file.rel_path.slice(0, -(name.length + 1));
+          const workspace = workspaces.length > 1 ? workspaceName(file.workspace_id) : "";
+          const location = [workspace, parent].filter(Boolean).join(" / ");
+          const pending = opening === file.doc_id && !!opening;
+          return (
+            <li key={file.file_id || file.doc_id || `${file.workspace_id}:${file.rel_path}`}>
+              <button type="button" className="catalog-item" onClick={() => void openFile(file)}
+                data-doc-id={file.doc_id}
+                disabled={pending || !file.doc_id} aria-busy={pending}
+                title={file.error_message ? `${file.rel_path}\n${file.error_message}` : file.rel_path}>
+                <span className="catalog-item-name">{name}</span>
                 <span className={stateClass(file.index_state)}>
-                  {STATE_LABEL[file.index_state] ?? file.index_state}
+                  {pending ? "打开中…" : STATE_LABEL[file.index_state] ?? file.index_state}
                 </span>
-              </span>
-              <span className="catalog-item-meta">
-                <span>{formatDate(file.source_updated_at ?? file.indexed_at)}</span>
-                <span>{formatSize(file.size_bytes)}</span>
-              </span>
-              {file.error_message &&
-              (file.index_state === "skipped" || file.index_state === "failed") ? (
-                <span
-                  className={
-                    file.index_state === "failed"
-                      ? "catalog-item-reason catalog-item-reason-failed"
-                      : "catalog-item-reason"
-                  }
-                >
-                  {file.error_message}
+                {location && <span className="catalog-item-path">{location}</span>}
+                <span className="catalog-item-meta">
+                  <span>{formatDate(file.source_updated_at ?? file.indexed_at)}</span>
+                  <span>{formatSize(file.size_bytes)}</span>
                 </span>
-              ) : null}
-            </button>
-          </li>
-        ))}
+                {file.error_message && (file.index_state === "skipped" || file.index_state === "failed") && (
+                  <span className={file.index_state === "failed" ? "catalog-item-reason catalog-item-reason-failed" : "catalog-item-reason"}>
+                    {file.error_message}
+                  </span>
+                )}
+              </button>
+            </li>
+          );
+        })}
       </ul>
+      {files.length > 8 && pagination}
     </section>
   );
 }
