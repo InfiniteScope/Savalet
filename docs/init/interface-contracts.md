@@ -352,7 +352,8 @@ hooks:
 | `catalog.summary` | `{ visible_scopes, workspace_id?, include_snapshot?: boolean }` | `{ workspaces: { workspace_id, visibility, file_count, indexed_count }[], source_snapshot? }`。仅统计可见且未删除的记录，按工作区与作用域分组。显式请求指纹时，同一事务内按 `doc_id` 升序将全范围 `doc_id:content_hash` 以 LF 连接（末尾无换行），返回 `sha256:` 加小写十六进制摘要。空作用域返回空数组且无指纹。 |
 | `changes.recent` | `{ visible_scopes, workspace_id?, since?, limit }` | `{ changes: ChangeRecord[], pending_count }` |
 | `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
-| `index.configure` | `{ chunking?: ChunkingConfig, workspace_overrides?: Record<workspace_id, WorkspaceIndexOverride> }` | `{ applied: true, chunking: ChunkingConfig, workspace_override_count }` |
+| `index.configure` | `{ chunking?: ChunkingConfig, workspace_overrides?: WorkspaceIndexOverride[], embedding?: EmbeddingRuntime }` | `{ ok: true, applied_workspaces, embedding?: EmbeddingRuntime }` |
+| `index.embedding_status` | `{ visible_scopes, workspace_id? }` | `{ runtime?: EmbeddingRuntime, workspaces: [{ workspace_id, visibility, compatible, different, unmarked }] }` |
 | `index.slice` | `{ visible_scopes, doc_id, start_line, end_line }` | `{ evidence: Evidence, truncated, next_cursor? }` |
 | `security.check_path` | `{ visible_scopes, workspace_id, rel_path, op: "read" \| "write_note" }` | `{ allowed, resolved_rel_path?, reason_code }`。可见工作区内的合法读取目标缺失时返回 `allowed: false` 与 `PATH_NOT_FOUND`。越界、敏感路径仍拒绝，不能据此探测是否存在。仅 `allowed: true` 可继续读取 |
 
@@ -364,7 +365,11 @@ hooks:
 
 ### 本机向量桥
 
-Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[], dimensions, purpose?: "document" | "query" }`。索引单块、批量及失败重试均用 `document`，检索用 `query`。未标用途的旧请求保留原输入。控制面只对明确标记的 Qwen3-Embedding 查询加检索指令，正文向量保持兼容。批响应按 `index` 对应输入，序号不能越界或重复。用途不参与授权，也不转发给上游。
+`EmbeddingRuntime` 分三种。仅关键词是 `{ mode: "disabled" }`，本地哈希是 `{ mode: "hashing", dimensions }`，回环桥是 `{ mode: "bridge", dimensions, space_id, local }`。一体启动时由启动器传入运行配置和实际桥地址，IPC 不传凭据或地址。独立进程使用启动配置。主人保存向量模型时，只有数据面完整回显才返回 `applied: true`。`changed` 表示模型空间或维度改变，单独更新密钥不会触发重建提示。并发保存返回 409 `EMBEDDING_SAVE_BUSY`。
+
+Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[], dimensions, purpose?: "document" | "query", space_id?, local? }`。一体启动时要求当前标识、维度和本机标记全部匹配，否则在转发前返回 409 `EMBEDDING_MODEL_CHANGED`。独立启动的桥可在首次响应时绑定标识。索引单块、批量及失败重试均用 `document`，检索用 `query`。控制面只对明确标记的 Qwen3-Embedding 查询加检索指令。批响应按 `index` 对应输入，序号不能越界或重复。用途不参与授权，也不转发给上游。
+
+`chunk_vectors` 按 `space_id` 与 `dim` 同时匹配。本地哈希使用 `hashing-v1`，桥接模型按协议、规范化服务地址和模型名计算 128 位摘要，不包含密钥字段。检索先检查作用域内是否有匹配向量，取回查询向量后再次核对。旧行保留空标记，使用词法检索。状态统计仅计已索引文件的已存向量，依次统计匹配、其他模型或维度、未标记。主人专用的 `GET /api/admin/models/embedding/status` 返回保存时间、模式、应用状态和工作区计数。无法确认运行配置时 `applied` 为 `null`，旧服务缺少统计时返回 503 `EMBEDDING_STATUS_UNAVAILABLE`。
 
 向量桥与只读客户端共用查询预处理。设置页探测和向量桥都验证每个分量可表示为有限 `f32`、维度为 1–8192 且同批一致。运行时采用已配置的维度，服务返回不同维度时回退词法。测试票据对应的维度被改动时保存返回 409 `EMBEDDING_TEST_STALE`。
 

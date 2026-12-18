@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { prepareEmbeddingInput } from "@savalet/contracts/embedding";
+import { embeddingSpaceId, prepareEmbeddingInput } from "@savalet/contracts/embedding";
 import { listenHttp } from "@savalet/contracts/listen";
 import type { DocumentParserConfig, SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
@@ -34,6 +34,8 @@ export interface EmbedBridgeOptions {
   savalet_logger?: SavaletLogger;
   /** 可选实时配置解析器（接入 ModelRegistryStore 后无需重启即可热切换 Embedding）。 */
   resolve_embedding?: () => ActiveEmbeddingTarget;
+  /** Reject legacy or stale daemons before any document reaches the selected provider. */
+  require_binding?: boolean;
   /** 可选实时文档解析配置解析器（接入 RagSettingsStore 后无需重启即可热切换内置 / MinerU 解析器）。 */
   resolve_document_parser?: () => {
     config: DocumentParserConfig;
@@ -130,7 +132,7 @@ export function createEmbeddingBridgeServer(
       const activeParser = resolveParser().config;
       sendJson(res, 200, {
         status: "ok",
-        provider: active.protocol === "local_hash" ? "local_hash" : config.embedding.provider,
+        provider: active.protocol === "local_hash" || active.protocol === "disabled" ? active.protocol : config.embedding.provider,
         protocol: active.protocol,
         model: active.model_id,
         dimensions: active.dimensions,
@@ -233,8 +235,16 @@ export function createEmbeddingBridgeServer(
         return;
       }
       const active = resolveTarget();
-      if (active.protocol === "local_hash") {
-        sendJson(res, 503, { error: "EMBED_LOCAL_HASH_ONLY" });
+      if (active.protocol === "local_hash" || active.protocol === "disabled") {
+        sendJson(res, 503, { error: active.protocol === "disabled" ? "EMBED_DISABLED" : "EMBED_LOCAL_HASH_ONLY" });
+        return;
+      }
+      const space = embeddingSpaceId(active.protocol, active.base_url, active.model_id);
+      const isLocalLoopbackUpstream = isLoopbackUrl(active.base_url);
+      if ((options.require_binding || body.space_id !== undefined) &&
+          (body.space_id !== space || body.dimensions !== active.dimensions ||
+            ((options.require_binding || body.local !== undefined) && body.local !== isLocalLoopbackUpstream))) {
+        sendJson(res, 409, { error: "EMBEDDING_MODEL_CHANGED" });
         return;
       }
       const activeFingerprint = `${active.protocol}|${active.base_url}|${active.model_id}|${active.api_key.slice(-6)}`;
@@ -250,7 +260,6 @@ export function createEmbeddingBridgeServer(
         return;
       }
       const apiKey = active.api_key;
-      const isLocalLoopbackUpstream = isLoopbackUrl(active.base_url);
       if (!apiKey && !isLocalLoopbackUpstream) {
         sendJson(res, 503, { error: "EMBED_API_KEY_MISSING" });
         return;
@@ -270,6 +279,7 @@ export function createEmbeddingBridgeServer(
         }
         sendJson(res, 200, {
           object: "list",
+          space_id: space,
           model: active.model_id,
           dimensions: first.length,
           ...(isSingle ? { embedding: first } : {}),

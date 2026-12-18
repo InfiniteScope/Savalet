@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { embeddingSpaceId } from "./embedding.ts";
 import { IpcClientError } from "./http-client.ts";
 import {
   buildSqliteFtsQuery,
@@ -430,11 +431,60 @@ test("adjacent SQLite reads use sequence order, refill duplicate windows and rec
   }
 });
 
+test("offline searches check the model, dimension and scope before sending any text and again after fetch", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-vector-scope-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = createFixtureDb(dir);
+  const url = "http://127.0.0.1:11434/v1/embeddings";
+  const space = embeddingSpaceId("openai", url, "alpha");
+  const update = (sql: string) => {
+    const db = new DatabaseSync(path);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  const requests: unknown[] = [];
+  let changeDuringFetch = false;
+  const search = async (model = "alpha", dimensions = 4, workspace_id?: string) => {
+    const client = createSqliteReadonlySavaletdClient({
+      sqlite_path: path, embedding: { url, model, dimensions },
+      fetch_impl: async (_, opts) => {
+        requests.push(JSON.parse(String(opts?.body)).dimensions);
+        if (changeDuringFetch) update("UPDATE chunk_vectors SET space_id = 'new model'");
+        return Response.json({ data: [{ embedding: [1, 0, 0, 0] }] });
+      },
+    });
+    const result = await client.searchIndex({
+      visible_scopes: ["blog-public"], query: "Tarjan", mode: "vector", workspace_id,
+      vector_min_score: 0, top_k: 3, include_diagnostics: true,
+    });
+    assert.ok(result.hits.length > 0);
+    assert.ok(result.hits.every(h => h.doc_id !== "doc_secret"));
+    return result.diagnostics?.effective_mode;
+  };
+  assert.equal(await search(), "lexical"); // old schema
+  update("ALTER TABLE chunk_vectors ADD COLUMN space_id TEXT NOT NULL DEFAULT ''");
+  assert.equal(await search(), "lexical"); // unmarked rows after migration
+  update(`UPDATE chunk_vectors SET space_id='${space}' WHERE chunk_id=3`);
+  assert.equal(await search(), "lexical"); // only a private row is compatible
+  update(`UPDATE chunk_vectors SET space_id='${space}'`);
+  assert.equal(await search("bravo"), "lexical"); // different model, same dimension
+  assert.equal(await search("alpha", 3), "lexical");
+  assert.deepEqual(requests, []);
+  assert.equal(await search("alpha", 4, "ws_blog"), "vector");
+  changeDuringFetch = true;
+  assert.equal(await search(), "lexical");
+  assert.deepEqual(requests, [4, 4]);
+});
+
 test("createSqliteReadonlySavaletdClient performs vector RRF when embedding endpoint responds and degrades smoothly offline", async () => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-vec-"));
   try {
     const dbPath = createFixtureDb(dir);
-
+    const db = new DatabaseSync(dbPath);
+    db.exec("ALTER TABLE chunk_vectors ADD COLUMN space_id TEXT NOT NULL DEFAULT ''");
+    db.prepare("UPDATE chunk_vectors SET space_id=?").run(
+      embeddingSpaceId("openai", "http://127.0.0.1:11434/api/embed", "qwen3-embedding:0.6b"),
+    );
+    db.close();
     // Mock Ollama /api/embed returning [0, 1, 0, 0] -> matches doc_secret semantically even without lexical match!
     const hybridClient = createSqliteReadonlySavaletdClient({
       sqlite_path: dbPath,

@@ -386,7 +386,7 @@ export interface WorkspaceInspectPayload {
   large_files_count?: number;
   large_file_threshold_mb?: number;
   requires_large_file_confirm?: boolean;
-  embedding_mode?: "remote" | "local_hash";
+  embedding_mode?: "remote" | "local_bridge" | "local_hash" | "disabled";
   embedding_model?: string;
 }
 
@@ -614,7 +614,7 @@ export interface VerifierConfirmResult {
 }
 
 export type LlmProtocol = "openai" | "anthropic" | "gemini";
-export type EmbeddingProtocol = "openai" | "gemini" | "local_hash";
+export type EmbeddingProtocol = "openai" | "gemini" | "local_hash" | "disabled";
 
 export interface ModelCapabilities {
   reasoning: boolean;
@@ -813,6 +813,7 @@ export interface LlmTestResult {
 
 export interface EmbeddingTestResult {
   ok: boolean;
+  changes_index?: boolean;
   protocol: EmbeddingProtocol;
   model_id: string;
   dimensions: number;
@@ -820,6 +821,13 @@ export interface EmbeddingTestResult {
   error_code?: string;
   error_message?: string;
   test_token?: string;
+}
+
+export interface EmbeddingIndexStatus {
+  updated_at: string;
+  applied: boolean | null;
+  mode: "disabled" | "hashing" | "bridge";
+  workspaces: Array<{ id: string; name: string; compatible: number; different: number; unmarked: number }>;
 }
 
 export interface DiscoverModelsResult {

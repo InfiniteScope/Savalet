@@ -135,6 +135,7 @@ export {
 export {
   ModelRegistryError,
   createModelRegistryStore,
+  embeddingRuntime,
   maskSecretKey,
   resolveGeminiEmbedUrl,
   runEmbeddingProbe,

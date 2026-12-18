@@ -20,7 +20,7 @@ const fields = [
 
 const models = [
   ["llm", "大语言模型", "Language models", "llm api key 路由 提供商"],
-  ["embedding", "向量模型", "Embedding", "embedding 嵌入"],
+  ["embedding", "向量模型", "Embedding", "embedding 嵌入 索引 重建 关键词 本地哈希 维度"],
   ["rerank", "重排模型", "Rerank", "rerank 排序"],
   ["rag", "RAG 参数", "RAG settings", "rag 分块 检索 top-k"],
   ["recall", "召回测试", "Recall test", "recall test"],

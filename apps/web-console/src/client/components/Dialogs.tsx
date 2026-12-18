@@ -422,11 +422,13 @@ export function WorkspaceConfirmDialog({
                   className="import-metric-pill"
                   title={inspection.embedding_model ? `模型：${inspection.embedding_model}` : "远程 Embedding API"}
                 >
-                  约 {formatTokenCount(inspection.estimated_embed_tokens ?? 0)} tok
+                  远程向量 · 约 {formatTokenCount(inspection.estimated_embed_tokens ?? 0)} tok
                 </span>
               ) : (
-                <span className="import-metric-pill" title="本机哈希向量模式，不消耗远程 Embedding API 额度">
-                  本机哈希
+                <span className="import-metric-pill" title={inspection.embedding_model}>
+                  {inspection.embedding_mode === "local_hash" ? "本地哈希"
+                    : inspection.embedding_mode === "local_bridge" ? "本地向量服务"
+                    : inspection.embedding_mode === "disabled" ? "仅关键词" : "向量模式未知"}
                 </span>
               )}
             </div>

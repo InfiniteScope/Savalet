@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { embeddingSpaceId } from "@savalet/contracts/embedding";
 import { createEmbeddingBridgeServer } from "./embed-bridge.ts";
 import { normalizeAppConfig } from "./config.ts";
 import { createModelRegistryStore, runEmbeddingProbe } from "./model-registry.ts";
@@ -10,6 +11,29 @@ const local = {
   base_url: "http://127.0.0.1:11434/v1", dimensions: 2,
 };
 const signal = new AbortController().signal;
+
+test("a managed bridge refuses another model's documents before invoking any upstream", async t => {
+  const id = embeddingSpaceId("openai", local.base_url, local.model_id);
+  assert.equal(id, embeddingSpaceId("openai", local.base_url + "/embeddings/", local.model_id));
+  assert.notEqual(id, embeddingSpaceId("openai", local.base_url, "other"));
+  assert.notEqual(id, embeddingSpaceId("openai", "http://localhost/v1", local.model_id));
+  assert.notEqual(id, embeddingSpaceId("gemini", local.base_url, local.model_id));
+  let sent = 0;
+  const bridge = createEmbeddingBridgeServer({
+    config: normalizeAppConfig({}, {}), require_binding: true, resolve_embedding: () => local,
+    fetch_impl: async () => { sent++; return Response.json({ data: [{ embedding: [1, 0] }] }); },
+  });
+  await bridge.listen(0, "127.0.0.1");
+  t.after(() => bridge.close());
+  const request = (body: object) => fetch(bridge.endpoint!, { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ input: "test", ...body }) });
+  const matching = { space_id: id, dimensions: 2, local: true };
+  for (const stale of [{}, { ...matching, space_id: "a".repeat(32) }, { ...matching, dimensions: 3 },
+    { ...matching, local: false }]) assert.equal((await request(stale)).status, 409);
+  assert.equal(sent, 0);
+  assert.equal((await (await request(matching)).json()).space_id, id);
+  assert.equal(sent, 1);
+});
 
 test("batch authentication failures, outages, quota and invalid results do not fan out", async () => {
   for (const status of [200, 401, 403, 402, 429, 500, 502, 503]) {

@@ -537,14 +537,41 @@ export interface WorkspaceIndexOverride {
   chunking?: ChunkingConfig | null;
 }
 
+/** Launcher supplied model coordinates. IPC never carries a key or a new network address. */
+export type EmbeddingRuntime =
+  | { mode: "disabled" }
+  | { mode: "hashing"; dimensions: number }
+  | { mode: "bridge"; dimensions: number; space_id: string; local: boolean };
+
+export interface EmbeddingStatusParams {
+  visible_scopes: string[];
+  workspace_id?: string;
+}
+
+export interface WorkspaceVectorCounts {
+  workspace_id: string;
+  visibility: string;
+  compatible: number;
+  unmarked: number;
+  different: number;
+}
+
+export interface EmbeddingStatus {
+  /** Absent when an independently started bridge has not supplied its identity yet. */
+  runtime?: EmbeddingRuntime;
+  workspaces: WorkspaceVectorCounts[];
+}
+
 export interface IndexConfigureParams {
   chunking?: ChunkingConfig;
   workspace_overrides?: WorkspaceIndexOverride[];
+  embedding?: EmbeddingRuntime;
 }
 
 export interface IndexConfigureResult {
   ok: boolean;
   applied_workspaces: number;
+  embedding?: EmbeddingRuntime;
 }
 
 export interface IndexSliceParams {
@@ -624,6 +651,7 @@ export interface SavaletdClient {
   registerWorkspace?(params: WorkspaceRegisterParams): Promise<WorkspaceRegisterResult>;
   unregisterWorkspace?(params: WorkspaceUnregisterParams): Promise<WorkspaceUnregisterResult>;
   configureIndex?(params: IndexConfigureParams): Promise<IndexConfigureResult>;
+  embeddingStatus?(params: EmbeddingStatusParams): Promise<EmbeddingStatus>;
   listCatalog(params: CatalogListParams): Promise<CatalogListResult>;
   catalogSummary?(params: CatalogSummaryParams): Promise<CatalogSummary>;
   listDir?(params: WorkspaceListDirParams): Promise<WorkspaceListDirResult>;

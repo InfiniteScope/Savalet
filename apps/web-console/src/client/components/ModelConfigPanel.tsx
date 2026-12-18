@@ -33,6 +33,7 @@ import type {
   RerankTestResult,
 } from "../lib/types.ts";
 import { RagSettingsPanel } from "./RagSettingsPanel.tsx";
+import { EmbeddingStatusCard } from "./EmbeddingIndexStatus.tsx";
 import { RecallTestPanel } from "./RecallTestPanel.tsx";
 import { PlusIcon, TrashIcon } from "./icons.tsx";
 
@@ -45,6 +46,7 @@ export interface ModelConfigPanelProps {
   ragSettings?: RagSettingsSnapshot | null;
   onRagSettingsUpdated?: (next: RagSettingsSnapshot) => void;
   onPartitionUpdated?: () => Promise<void> | void;
+  onOpenPartition?: ((id: string) => void) | undefined;
   subTab: ModelConfigSubTab;
   onSubTabChange: (next: ModelConfigSubTab) => void;
   initialRecallPartitionId?: string | null;
@@ -162,12 +164,16 @@ const EMBED_PRESETS: EmbedPreset[] = [
     dimensions: "",
   },
   {
-    label: "离线词法回退",
-    provider_name: "本地离线词法回退",
+    label: "本地哈希",
+    provider_name: "本地哈希",
     protocol: "local_hash",
     base_url: "",
     model_id: "local_hash",
     dimensions: "256",
+  },
+  {
+    label: "仅关键词", provider_name: "仅关键词检索", protocol: "disabled",
+    base_url: "", model_id: "disabled", dimensions: "",
   },
 ];
 
@@ -235,6 +241,7 @@ export function ModelConfigPanel({
   ragSettings = null,
   onRagSettingsUpdated,
   onPartitionUpdated,
+  onOpenPartition,
   subTab,
   onSubTabChange: setSubTab,
   initialRecallPartitionId = null,
@@ -525,22 +532,24 @@ export function ModelConfigPanel({
     invalidateEmbedTest();
   };
 
+  const localIndex = embedProtocol === "local_hash" || embedProtocol === "disabled";
+  const requestedDimension = embedDimensions.trim() ? Number(embedDimensions) : undefined;
+  const validDimension = requestedDimension === undefined ||
+    (Number.isInteger(requestedDimension) && requestedDimension >= 1 && requestedDimension <= 8192);
+  const embeddingInput = {
+    protocol: embedProtocol, model_id: localIndex ? embedProtocol : embedModelId.trim(),
+    ...(!localIndex ? { base_url: embedBaseUrl.trim() } : {}),
+    ...(!localIndex && embedApiKey.trim() ? { api_key: embedApiKey.trim() } : {}),
+    ...(requestedDimension && embedProtocol !== "disabled" ? { dimensions: requestedDimension } : {}),
+  };
   const handleTestEmbedding = async () => {
+    if (localIndex || !validDimension) return;
     const revision = ++revisions.current.embed;
     setTestingEmbed(true);
     setEmbedFormError(null);
     setEmbedTestResult(null);
     try {
-      const parsedDim = Number.parseInt(embedDimensions.trim(), 10);
-      const res = await testEmbeddingModel({
-        protocol: embedProtocol,
-        ...(embedProtocol !== "local_hash" ? { base_url: embedBaseUrl.trim() } : {}),
-        ...(embedProtocol !== "local_hash" && embedApiKey.trim()
-          ? { api_key: embedApiKey.trim() }
-          : {}),
-        ...(embedProtocol !== "local_hash" ? { model_id: embedModelId.trim() } : { model_id: "local_hash" }),
-        ...(Number.isFinite(parsedDim) && parsedDim > 0 ? { dimensions: parsedDim } : {}),
-      });
+      const res = await testEmbeddingModel(embeddingInput);
       if (revision !== revisions.current.embed) return;
       setEmbedTestResult(res);
       if (res.ok && res.dimensions > 0) {
@@ -554,29 +563,24 @@ export function ModelConfigPanel({
   };
 
   const handleSaveEmbedding = async () => {
-    if (!embedTestResult?.ok || !embedTestResult.test_token) {
-      setEmbedFormError("请先点击「测试向量接口」并确保连接通过后再保存。");
+    if (!validDimension || (!localIndex && (!embedTestResult?.ok || !embedTestResult.test_token))) {
+      setEmbedFormError("请检查维度并先测试向量连接。");
       return;
     }
     setSavingEmbed(true);
     setEmbedFormError(null);
     try {
-      const parsedDim = Number.parseInt(embedDimensions.trim(), 10);
       const res = await saveEmbeddingModel({
-        protocol: embedProtocol,
+        ...embeddingInput,
         provider_name: embedProviderName.trim(),
-        ...(embedProtocol !== "local_hash" ? { base_url: embedBaseUrl.trim() } : {}),
-        ...(embedProtocol !== "local_hash" && embedApiKey.trim()
-          ? { api_key: embedApiKey.trim() }
-          : {}),
-        model_id: embedProtocol === "local_hash" ? "local_hash" : embedModelId.trim(),
-        ...(Number.isFinite(parsedDim) && parsedDim > 0 ? { dimensions: parsedDim } : {}),
-        test_token: embedTestResult.test_token,
+        ...(embedTestResult?.test_token ? { test_token: embedTestResult.test_token } : {}),
       });
       onRegistryUpdated(res.registry);
       setEmbedApiKey("");
       setEmbedTestResult(null);
-      onNotify?.(`已验证并应用 Embedding 模型「${res.embedding.model_id}」(${res.embedding.dimensions} 维)`);
+      onNotify?.(!res.applied ? "配置已保存，数据服务尚未确认。请重启 Savalet 后核对。"
+        : res.embedding.protocol === "disabled" ? "已切换为仅关键词检索"
+        : res.changed ? "向量配置已应用。旧索引保留，未自动重建。" : "向量配置已应用");
     } catch (err) {
       invalidateEmbedTest();
       setEmbedFormError(formatApiError(err, "保存 Embedding 失败"));
@@ -672,81 +676,48 @@ export function ModelConfigPanel({
   };
 
   const editingProvider = registry?.providers.find(provider => provider.id === editingProviderId);
-  const dimChanged =
-    embedTestResult?.ok &&
-    registry?.embedding.dimensions &&
-    embedTestResult.dimensions !== registry.embedding.dimensions;
+  const embeddingChanged = embedTestResult?.ok && (embedTestResult.changes_index ??
+    (registry && (registry.embedding.model_id !== embedTestResult.model_id ||
+      registry.embedding.dimensions !== embedTestResult.dimensions)));
 
   const canSaveLlm = Boolean(llmTestResult?.ok && llmTestResult.test_token) && !savingLlm && !testingLlm;
   const canSaveEmbed =
-    Boolean(embedTestResult?.ok && embedTestResult.test_token) && !savingEmbed && !testingEmbed;
+    validDimension && (localIndex || Boolean(embedTestResult?.ok && embedTestResult.test_token)) &&
+    !savingEmbed && !testingEmbed;
   const canSaveRerank =
     Boolean(rerankTestResult?.ok && rerankTestResult.test_token) && !savingRerank && !testingRerank;
 
   return (
     <div className="v2-mc-root">
-      <div className="v2-mc-subtabs" role="tablist" aria-label="模型配置与召回验证分类">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "llm"}
-          className={subTab === "llm" ? "v2-mc-subtab active" : "v2-mc-subtab"}
-          onClick={() => setSubTab("llm")}
-        >
-          大语言模型 (LLM)
-          <span className="v2-mc-subtab-badge">{verifiedModels.length}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "embedding"}
-          className={subTab === "embedding" ? "v2-mc-subtab active" : "v2-mc-subtab"}
-          onClick={() => setSubTab("embedding")}
-        >
-          向量模型
-          <span className="v2-mc-subtab-badge">
-            {registry?.embedding.dimensions ? `${registry.embedding.dimensions}d` : "未测"}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "rerank"}
-          className={subTab === "rerank" ? "v2-mc-subtab active" : "v2-mc-subtab"}
-          onClick={() => setSubTab("rerank")}
-        >
-          重排模型
-          <span className="v2-mc-subtab-badge">
-            {registry?.rerank?.verified
-              ? registry.rerank.enabled
-                ? "已启"
-                : "暂停"
-              : "未配"}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "rag"}
-          className={subTab === "rag" ? "v2-mc-subtab active" : "v2-mc-subtab"}
-          onClick={() => setSubTab("rag")}
-        >
-          RAG 参数
-          <span className="v2-mc-subtab-badge">
-            K={ragSettings?.retrieval.top_k ?? 6}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "recall"}
-          className={subTab === "recall" ? "v2-mc-subtab active" : "v2-mc-subtab"}
-          onClick={() => setSubTab("recall")}
-        >
-          召回测试
-        </button>
+      <div className="v2-mc-subtabs" role="tablist" aria-label="模型配置与召回验证分类"
+        onKeyDown={event => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+          const current = tabs.findIndex(tab => tab === document.activeElement);
+          const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 :
+            (current + tabs.length + (event.key === "ArrowRight" ? 1 : -1)) % tabs.length;
+          tabs[next]?.focus();
+          tabs[next]?.click();
+        }}>
+        {([
+          ["llm", "大语言模型 (LLM)", "对话", verifiedModels.length],
+          ["embedding", "向量模型", "向量", registry?.embedding.protocol === "disabled" ? "关闭" :
+            registry?.embedding.dimensions ? `${registry.embedding.dimensions}d` : "未测"],
+          ["rerank", "重排模型", "重排", registry?.rerank?.verified ? registry.rerank.enabled ? "已启" : "暂停" : "未配"],
+          ["rag", "RAG 参数", "检索", `K=${ragSettings?.retrieval.top_k ?? 6}`],
+          ["recall", "召回测试", "测试", null],
+        ] as const).map(([key, title, short, count]) => (
+          <button key={key} type="button" role="tab" aria-label={title} title={title}
+            tabIndex={subTab === key ? 0 : -1} aria-selected={subTab === key}
+            className={subTab === key ? "v2-mc-subtab active" : "v2-mc-subtab"}
+            onClick={() => setSubTab(key)}>
+            <span className="mc-tab-title">{title}</span>
+            <span className="mc-tab-short">{short}</span>
+            {count !== null && <span className="v2-mc-subtab-badge">{count}</span>}
+          </button>
+        ))}
       </div>
-
       {subTab === "llm" ? (
         <div className="v2-mc-pane">
           {/* 智能双档路由配置卡 */}
@@ -1141,87 +1112,31 @@ export function ModelConfigPanel({
         </div>
       ) : subTab === "embedding" ? (
         <div className="v2-mc-pane">
-          {/* 当前生效 Embedding 概览 */}
-          <div className="v2-mc-card">
-            <div className="v2-mc-card-head">
-              <div>
-                <div className="v2-mc-card-title">当前生效向量模型</div>
-                <div className="v2-mc-card-desc">
-                  保存通过测试的 Embedding 后，本机回环向量桥立即热生效，无需重启服务。
-                </div>
-              </div>
-              <span className={registry?.embedding.verified ? "v2-mc-status ok" : "v2-mc-status warn"}>
-                {registry?.embedding.verified ? "已验证" : "待测试"}
-              </span>
-            </div>
-            <div className="v2-mc-embed-summary">
-              <span>提供商：{registry?.embedding.provider_name ?? "未配置"}</span>
-              <span>·</span>
-              <span>协议：{registry?.embedding.protocol ?? "openai"}</span>
-              <span>·</span>
-              <span>模型：{registry?.embedding.model_id ?? "-"}</span>
-              <span>·</span>
-              <span>维度：{registry?.embedding.dimensions ?? 0} 维</span>
-              {registry?.embedding.api_key_masked ? (
-                <>
-                  <span>·</span>
-                  <span>Key {registry.embedding.api_key_masked}</span>
-                </>
-              ) : null}
-            </div>
-          </div>
-
-          {/* Embedding 编辑与强制测试表单 */}
-          <div className="v2-mc-form-card">
+          {registry && <EmbeddingStatusCard key={registry.embedding.updated_at}
+            saved={registry.embedding} partitions={partitions} onOpenPartition={onOpenPartition} />}
+          <fieldset className="v2-mc-form-card mc-embed-form" disabled={savingEmbed} aria-label="选择检索方式">
             <div className="v2-mc-presets">
-              {EMBED_PRESETS.map((preset) => (
-                <button
-                  key={preset.label}
-                  type="button"
-                  className={
-                    embedProviderName === preset.provider_name && embedProtocol === preset.protocol
-                      ? "v2-mc-preset active"
-                      : "v2-mc-preset"
-                  }
-                  onClick={() => applyEmbedPreset(preset)}
-                >
-                  {preset.label}
-                </button>
+              {EMBED_PRESETS.filter(p => p.protocol === "openai" || p.protocol === "gemini").map(preset => (
+                <button key={preset.label} type="button"
+                  className={embedProtocol === preset.protocol && embedBaseUrl === preset.base_url &&
+                    embedModelId === preset.model_id ? "v2-mc-preset active" : "v2-mc-preset"}
+                  onClick={() => applyEmbedPreset(preset)}>{preset.label}</button>
               ))}
             </div>
-
             <div className="v2-mc-proto-row">
-              <span className="v2-mc-label">Embedding 协议</span>
+              <span className="v2-mc-label">检索方式</span>
               <div className="v2-seg-pills">
-                {(
-                  [
-                    ["openai", "OpenAI 兼容"],
-                    ["gemini", "Gemini"],
-                    ["local_hash", "离线回退"],
-                  ] as const
-                ).map(([p, label]) => (
-                  <button
-                    key={p}
-                    type="button"
-                    className={embedProtocol === p ? "v2-seg-pill active" : "v2-seg-pill"}
-                    onClick={() => {
-                      if (p === embedProtocol) return;
-                      setEmbedApiKey("");
-                      setEmbedProtocol(p);
-                      if (p === "local_hash") {
-                        setEmbedModelId("local_hash");
-                        setEmbedDimensions("256");
-                      }
-                      invalidateEmbedTest();
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
+                {([["openai", "OpenAI 兼容"], ["gemini", "Gemini"], ["local_hash", "本地哈希"], ["disabled", "仅关键词"]] as const)
+                  .map(([p, label]) => (
+                    <button key={p} type="button" aria-pressed={embedProtocol === p}
+                      className={embedProtocol === p ? "v2-seg-pill active" : "v2-seg-pill"}
+                      onClick={() => {
+                        if (p !== embedProtocol) applyEmbedPreset(EMBED_PRESETS.find(item => item.protocol === p)!);
+                      }}>{label}</button>
+                  ))}
               </div>
             </div>
-
-            {embedProtocol !== "local_hash" ? (
+            {!localIndex ? (
               <>
                 <div className="v2-mc-grid-2">
                   <label className="v2-mc-field">
@@ -1291,6 +1206,7 @@ export function ModelConfigPanel({
                     <input
                       type="number"
                       className="v2-mc-input"
+                      min={1} max={8192} step={1} aria-invalid={!validDimension}
                       value={embedDimensions}
                       onChange={(event) => {
                         setEmbedDimensions(event.target.value);
@@ -1303,10 +1219,12 @@ export function ModelConfigPanel({
               </>
             ) : (
               <div className="v2-mc-hint">
-                离线回退模式不访问外部网络，仅使用本地轻量哈希向量与 SQLite FTS5 词法检索。
+                {embedProtocol === "disabled"
+                  ? "只按关键词检索，停止向量计算。保留现有索引，不调用向量服务。"
+                  : `本机计算 ${requestedDimension ?? 256} 维哈希向量，适合词语相近的资料。无需下载模型，也不访问外部服务。`}
               </div>
             )}
-
+            {!validDimension && <div className="v2-mc-banner err" role="alert">维度请输入 1 至 8192 的整数，或留空自动探测。</div>}
             {embedTestResult ? (
               <div
                 className={embedTestResult.ok ? "v2-mc-banner ok" : "v2-mc-banner err"}
@@ -1326,12 +1244,11 @@ export function ModelConfigPanel({
               </div>
             ) : null}
 
-            {dimChanged ? (
+            {embeddingChanged && (
               <div className="v2-mc-banner warn" role="note">
-                新模型维度（{embedTestResult?.dimensions} 维）与原维度（{registry?.embedding.dimensions} 维）不同；保存后建议在右侧「知识库」触发重新扫描以重建向量索引。
+                新旧模型的向量不能混用。切换后，未匹配的资料仍可按关键词查找，可按分区手动重建索引。
               </div>
-            ) : null}
-
+            )}
             {embedFormError ? (
               <div className="v2-mc-banner err" role="alert">
                 {embedFormError}
@@ -1339,28 +1256,20 @@ export function ModelConfigPanel({
             ) : null}
 
             <div className="v2-mc-form-actions">
-              <button
-                type="button"
-                className="v2-btn-quiet"
-                disabled={
-                  testingEmbed ||
-                  (embedProtocol !== "local_hash" && (!embedBaseUrl.trim() || !embedModelId.trim()))
-                }
-                onClick={() => void handleTestEmbedding()}
-              >
-                {testingEmbed ? "正在测试向量接口…" : "1. 测试向量连接"}
-              </button>
-              <button
-                type="button"
-                className="v2-mc-primary"
-                disabled={!canSaveEmbed}
-                title={canSaveEmbed ? "保存并立即热生效" : "必须先通过向量连通性测试才可保存"}
-                onClick={() => void handleSaveEmbedding()}
-              >
-                {savingEmbed ? "应用中…" : "2. 保存并应用 Embedding"}
+              {!localIndex && (
+                <button type="button" className="v2-btn-quiet"
+                  disabled={!validDimension || testingEmbed || !embedBaseUrl.trim() || !embedModelId.trim()}
+                  onClick={() => void handleTestEmbedding()}>
+                  {testingEmbed ? "正在测试…" : "1. 测试向量连接"}
+                </button>
+              )}
+              <button type="button" className="v2-mc-primary" disabled={!canSaveEmbed}
+                onClick={() => void handleSaveEmbedding()}>
+                {savingEmbed ? "保存中…" : embedProtocol === "disabled" ? "应用仅关键词检索"
+                  : embedProtocol === "local_hash" ? "应用本地哈希" : "2. 保存并应用"}
               </button>
             </div>
-          </div>
+          </fieldset>
         </div>
       ) : subTab === "rerank" ? (
         <div className="v2-mc-pane">

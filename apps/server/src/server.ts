@@ -16,6 +16,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { homedir, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   isPreviewSensitiveFile, pathsOverlap, realPathOrSelf, resolveNotesDirectory,
   resolveWorkspaceDirectory, workspacePathKey,
@@ -197,6 +198,8 @@ import {
 import {
   ModelRegistryError,
   createModelRegistryStore,
+  embeddingRuntime,
+  type EmbeddingProtocol,
   type ModelRegistryStore,
 } from "./model-registry.ts";
 import {
@@ -1228,6 +1231,7 @@ export async function createSavaletServer(
       ...(options.rag_settings_path ? { file_path: options.rag_settings_path } : {}),
     });
 
+  let savingEmbedding = false;
   async function syncIndexConfigure(): Promise<boolean> {
     if (typeof options.ipc.configureIndex !== "function") return false;
     try {
@@ -2007,9 +2011,11 @@ export async function createSavaletServer(
     }
     const routingSummary = modelRegistry.getRoutingSummary();
     const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
-    const isLocalOllamaEmbed =
-      activeEmbed.protocol !== "local_hash" &&
-      /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):11434\b/i.test(activeEmbed.base_url);
+    const binding = embeddingRuntime(activeEmbed);
+    const embedProvider = binding.mode === "bridge"
+      ? (binding.local ? (new URL(activeEmbed.base_url).port === "11434" ? "ollama_local" : "local_bridge")
+        : activeEmbed.protocol === "gemini" ? "gemini" : "remote_openai_compat")
+      : activeEmbed.protocol;
     sendJson(res, 200, {
       status: ipcStatus.ok ? "ok" : "degraded",
       service: APP_SERVER_NAME,
@@ -2026,12 +2032,7 @@ export async function createSavaletServer(
         smart_routing_enabled: routingSummary.smart_routing_enabled,
       },
       embedding: {
-        provider:
-          activeEmbed.protocol === "local_hash"
-            ? "local_hash"
-            : isLocalOllamaEmbed
-              ? "ollama_local"
-              : config.embedding.provider,
+        provider: embedProvider,
         protocol: activeEmbed.protocol,
         model: activeEmbed.model_id,
         dimensions: activeEmbed.dimensions,
@@ -3832,8 +3833,9 @@ export async function createSavaletServer(
       const alreadyRegistered = !!mountedAt(resolved.path);
       const preview = inspectWorkspaceDirectory(resolved.path);
       const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
-      const embeddingMode =
-        activeEmbed.protocol === "local_hash" ? "local_hash" : "remote";
+      const binding = embeddingRuntime(activeEmbed);
+      const embeddingMode = binding.mode === "bridge" ? (binding.local ? "local_bridge" : "remote")
+        : activeEmbed.protocol;
       sendJson(res, 200, {
         path: resolved.path,
         suggested_name: basename(resolved.path) || resolved.path,
@@ -6269,6 +6271,33 @@ export async function createSavaletServer(
       return;
     }
 
+    if (path === "/api/admin/models/embedding/status") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      if (!options.ipc.embeddingStatus) return sendFailure(res, 503, "EMBEDDING_STATUS_UNAVAILABLE");
+      try {
+        const visible_scopes = ownerVisibleScopes(config);
+        const status = await options.ipc.embeddingStatus({ visible_scopes });
+        const saved = modelRegistry.getSnapshot().embedding;
+        const expected = embeddingRuntime(saved);
+        const workspaces = status.workspaces.flatMap(item => {
+          const workspace = config.workspaces.find(w => w.id === item.workspace_id && w.visibility === item.visibility);
+          if (!workspace || !visible_scopes.includes(workspace.visibility)) return [];
+          return [{
+            id: workspace.id, name: workspace.name, compatible: item.compatible,
+            different: item.different, unmarked: item.unmarked,
+          }];
+        });
+        sendJson(res, 200, {
+          updated_at: saved.updated_at, mode: expected.mode,
+          applied: status.runtime ? isDeepStrictEqual(status.runtime, expected) : null,
+          workspaces,
+        });
+      } catch {
+        sendFailure(res, 503, "EMBEDDING_STATUS_UNAVAILABLE", { detail: "无法读取向量索引状态，请检查本地数据服务版本和连接" });
+      }
+      return;
+    }
+
     if (path === "/api/admin/models/embedding/test") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
@@ -6278,7 +6307,7 @@ export async function createSavaletServer(
       }
       try {
         const result = await modelRegistry.testEmbedding({
-          protocol: body.value.protocol as "openai" | "gemini" | "local_hash",
+          protocol: body.value.protocol as EmbeddingProtocol,
           ...(typeof body.value.base_url === "string" ? { base_url: body.value.base_url } : {}),
           ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
           ...(typeof body.value.model_id === "string" ? { model_id: body.value.model_id } : {}),
@@ -6310,9 +6339,12 @@ export async function createSavaletServer(
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
       }
+      if (savingEmbedding) return sendFailure(res, 409, "EMBEDDING_SAVE_BUSY", { detail: "正在保存向量模型，请稍后再试" });
+      savingEmbedding = true;
       try {
+        const previous = embeddingRuntime(modelRegistry.getActiveEmbeddingTarget());
         const saved = await modelRegistry.saveEmbedding({
-          protocol: body.value.protocol as "openai" | "gemini" | "local_hash",
+          protocol: body.value.protocol as EmbeddingProtocol,
           ...(typeof body.value.provider_name === "string"
             ? { provider_name: body.value.provider_name }
             : {}),
@@ -6322,19 +6354,30 @@ export async function createSavaletServer(
           ...(typeof body.value.dimensions === "number" ? { dimensions: body.value.dimensions } : {}),
           ...(typeof body.value.test_token === "string" ? { test_token: body.value.test_token } : {}),
         });
+        const embedding = embeddingRuntime(saved);
+        // Older or separately launched daemons may not support rebinding. Only
+        // report a live switch after an exact acknowledgement from the data plane.
+        let applied = false;
+        try {
+          const result = await options.ipc.configureIndex?.({ embedding });
+          applied = result?.ok === true && isDeepStrictEqual(result.embedding, embedding);
+        } catch { /* The model is saved. Its next startup will negotiate the binding. */ }
+        const changed = !isDeepStrictEqual(previous, embedding);
         emitLog(
-          "info",
+          applied ? "info" : "warn",
           "model_embedding_saved",
-          `已验证并应用 Embedding 模型：${saved.model_id} (${saved.protocol}, ${saved.dimensions} 维)`,
+          `向量模型 ${saved.model_id}（${saved.dimensions} 维）已保存，${applied ? "已应用" : "数据服务尚未确认，需重启核对"}`,
           { protocol: saved.protocol, model_id: saved.model_id, dimensions: saved.dimensions },
         );
-        sendJson(res, 200, { embedding: saved, registry: modelRegistry.getSnapshot() });
+        sendJson(res, 200, { embedding: saved, registry: modelRegistry.getSnapshot(), applied, changed });
       } catch (err) {
         if (err instanceof ModelRegistryError) {
           sendFailure(res, err.status, err.code, { detail: err.message });
         } else {
           sendFailure(res, 500, "EMBEDDING_SAVE_ERROR");
         }
+      } finally {
+        savingEmbedding = false;
       }
       return;
     }

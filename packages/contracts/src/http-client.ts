@@ -4,6 +4,7 @@ import type {
   CatalogListParams,
   CatalogListResult,
   CatalogSummary,
+  EmbeddingStatus,
   ChangesRecentParams,
   ChangesRecentResult,
   HealthResult,
@@ -479,6 +480,20 @@ export function createHttpSavaletdClient(
       params: WorkspaceUnregisterParams,
     ): Promise<WorkspaceUnregisterResult> {
       return request<WorkspaceUnregisterResult>("workspace.unregister", params);
+    },
+
+    async embeddingStatus(params) {
+      const scopes = normalizeVisibleScopes(params.visible_scopes);
+      if (!scopes.length) return { workspaces: [] };
+      const result = await request<EmbeddingStatus>("index.embedding_status", params);
+      if (!Array.isArray(result.workspaces)) throw new IpcClientError("INVALID_RESPONSE", "缺少向量统计");
+      const workspaces = filterByVisibleScopes(result.workspaces, scopes)
+        .filter(w => params.workspace_id === undefined || w.workspace_id === params.workspace_id);
+      if (!workspaces.every(w => [w.compatible, w.different, w.unmarked]
+        .every(count => Number.isSafeInteger(count) && count >= 0))) {
+        throw new IpcClientError("INVALID_RESPONSE", "向量统计无效");
+      }
+      return { ...result, workspaces };
     },
 
     async configureIndex(params: IndexConfigureParams): Promise<IndexConfigureResult> {

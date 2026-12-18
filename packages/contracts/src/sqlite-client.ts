@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { orderedCatalogSnapshot } from "./catalog-snapshot.ts";
-import { prepareEmbeddingInput, validEmbedding } from "./embedding.ts";
+import { embeddingQuotaError, embeddingSpaceId, prepareEmbeddingInput, validDimensions, validEmbedding } from "./embedding.ts";
 import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
 import {
   applyCachedOutlineSummaries,
@@ -56,6 +56,7 @@ export interface SqliteEmbeddingEndpoint {
   /** 本机 Ollama（`/api/embed` 或 `/v1/embeddings`）或 OpenAI 兼容 `/embeddings` 地址。 */
   url: string;
   model: string;
+  dimensions?: number;
   api_key?: string;
   /** 单次查询向量化超时，默认 1500ms；超时平滑降级纯词法，不阻塞主链路。 */
   timeout_ms?: number;
@@ -407,20 +408,16 @@ function blobToFloat32Array(blob: unknown): Float32Array | null {
   return aligned;
 }
 
-function cosineSimilarity(a: Float32Array, b: Float32Array): number {
-  const len = Math.min(a.length, b.length);
-  if (len === 0) return 0;
+function cosineSimilarity(a: Float32Array, normA: number, b: Float32Array): number {
   let dot = 0;
-  let normA = 0;
   let normB = 0;
-  for (let i = 0; i < len; i += 1) {
+  for (let i = 0; i < a.length; i += 1) {
     const va = a[i]!;
     const vb = b[i]!;
     dot += va * vb;
-    normA += va * va;
     normB += vb * vb;
   }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  const denom = normA * Math.sqrt(normB);
   return denom > 0 ? dot / denom : 0;
 }
 
@@ -443,28 +440,34 @@ async function fetchQueryEmbedding(
     if (endpoint.api_key && endpoint.api_key.trim().length > 0) {
       headers.authorization = `Bearer ${endpoint.api_key.trim()}`;
     }
-    const isOllamaNative = /\/api\/embed(?:dings)?\/?$/i.test(endpoint.url);
+    const isOllamaNative = /\/api\/embed(?:dings)?\/?$/i.test(new URL(endpoint.url).pathname);
     const input = prepareEmbeddingInput(query, "query", endpoint.model);
-    const body = JSON.stringify({ model: endpoint.model, input: isOllamaNative ? [input] : input });
-
-    const response = await fetchImpl(endpoint.url, {
+    const post = (dimensions?: number) => fetchImpl(endpoint.url, {
       method: "POST",
       redirect: "error",
       headers,
-      body,
+      body: JSON.stringify({ model: endpoint.model, input: isOllamaNative ? [input] : input, dimensions }),
       signal: controller.signal,
     });
+    const dimensions = isOllamaNative ? undefined : endpoint.dimensions;
+    let response = await post(dimensions);
+    if (dimensions && (response.status === 400 || response.status === 422)) {
+      const reason = await response.text().catch(() => "");
+      if (controller.signal.aborted || embeddingQuotaError(reason)) return null;
+      response = await post();
+    }
     if (!response.ok) return null;
     const payload = (await response.json()) as Record<string, unknown>;
     let rawVec: unknown = null;
-    if (Array.isArray(payload.embeddings) && Array.isArray(payload.embeddings[0])) {
+    if (Array.isArray(payload.embeddings) && payload.embeddings.length === 1) {
       rawVec = payload.embeddings[0];
     } else if (Array.isArray(payload.embedding)) {
       rawVec = payload.embedding;
-    } else if (Array.isArray(payload.data) && payload.data[0] && typeof payload.data[0] === "object") {
+    } else if (Array.isArray(payload.data) && payload.data.length === 1 && payload.data[0] &&
+        (payload.data[0].index === undefined || payload.data[0].index === 0)) {
       rawVec = (payload.data[0] as Record<string, unknown>).embedding;
     }
-    return validEmbedding(rawVec) ? new Float32Array(rawVec) : null;
+    return validEmbedding(rawVec, endpoint.dimensions) ? new Float32Array(rawVec) : null;
   } catch {
     return null;
   } finally {
@@ -821,30 +824,45 @@ export function createSqliteReadonlySavaletdClient(
     return scored.slice(0, limit).map((item) => item.chunk);
   }
 
+  // Old databases have no way to tell apart two different models of the same width.
+  function vectorFilter(
+    db: DatabaseSync,
+    scopes: readonly string[],
+    workspaceId: string | undefined,
+    spaceId: string,
+    dimensions?: number,
+  ) {
+    if (!scopes.length || !tableExists(db, "chunks") || !tableExists(db, "files") ||
+        !db.prepare("SELECT 1 FROM pragma_table_info('chunk_vectors') WHERE name='space_id'").get()) return null;
+    let sql = `FROM chunk_vectors v
+               JOIN chunks c ON c.id = v.chunk_id
+               JOIN files f ON f.file_id = c.file_id
+               WHERE v.space_id = ? AND f.index_state = 'indexed'
+                 AND f.visibility IN (${placeholders(scopes.length)})`;
+    const args: Array<string | number> = [spaceId, ...scopes];
+    if (workspaceId) {
+      sql += " AND f.workspace_id = ?";
+      args.push(workspaceId);
+    }
+    if (dimensions !== undefined) {
+      sql += " AND v.dim = ?";
+      args.push(dimensions);
+    }
+    return { sql, args };
+  }
+
   function runVector(
     db: DatabaseSync,
     scopes: readonly string[],
     workspaceId: string | undefined,
+    spaceId: string,
     queryVector: Float32Array,
     limit: number,
     minScoreOverride?: number,
-  ): Array<{ chunk: ChunkRow; score: number }> {
-    if (scopes.length === 0 || !tableExists(db, "chunk_vectors")) return [];
-    // 内连接 chunk_vectors：仅扫描已向量化的核心文档块，自动跳过十万级未向量化代码仓。
-    let sql = `SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
-                      c.rel_path, c.workspace_id, c.content_hash, f.visibility,
-                      c.file_id, COALESCE(c.heading, '') AS heading, v.vector
-               FROM chunks c
-               JOIN files f ON f.file_id = c.file_id
-               JOIN chunk_vectors v ON v.chunk_id = c.id
-               WHERE f.index_state = 'indexed'
-                 AND f.visibility IN (${placeholders(scopes.length)})`;
-    const params: Array<string | number> = [...scopes];
-    if (workspaceId) {
-      sql += " AND f.workspace_id = ?";
-      params.push(workspaceId);
-    }
-
+  ): Array<{ chunk: ChunkRow; score: number }> | null {
+    const filter = vectorFilter(db, scopes, workspaceId, spaceId, queryVector.length);
+    if (!filter) return null;
+    const { sql, args } = filter;
     const minCosine =
       typeof minScoreOverride === "number" && Number.isFinite(minScoreOverride)
         ? Math.min(0.95, Math.max(0, minScoreOverride))
@@ -852,20 +870,40 @@ export function createSqliteReadonlySavaletdClient(
           ? DENSE_VECTOR_MIN_COSINE
           : 0.0;
 
-    const hits: Array<{ chunk: ChunkRow; score: number }> = [];
-    const stmt = db.prepare(sql);
-    for (const row of stmt.iterate(...params) as Iterable<Record<string, unknown>>) {
+    // Keep at most 3 × top_k scores (at least 12). Load text only for winners in the same read snapshot.
+    const winners: Array<{ id: number; score: number }> = [];
+    const norm = Math.sqrt(queryVector.reduce((sum, x) => sum + x * x, 0));
+    const stmt = db.prepare(`SELECT v.chunk_id, v.vector ${sql}`);
+    let available = false;
+    for (const row of stmt.iterate(...args)) {
       const vec = blobToFloat32Array(row.vector);
       if (!vec || vec.length !== queryVector.length) continue;
-      const score = cosineSimilarity(queryVector, vec);
-      if (score > minCosine) {
-        hits.push({ chunk: asChunkRow(row), score });
+      available = true;
+      const score = cosineSimilarity(queryVector, norm, vec);
+      if (!(score > minCosine)) continue;
+      const id = Number(row.chunk_id);
+      const last = winners[limit - 1];
+      if (last && (last.score > score || (last.score === score && last.id < id))) continue;
+      let lo = 0;
+      let hi = winners.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const entry = winners[mid]!;
+        if (entry.score > score || (entry.score === score && entry.id < id)) lo = mid + 1;
+        else hi = mid;
       }
+      winners.splice(lo, 0, { id, score });
+      if (winners.length > limit) winners.pop();
     }
-    hits.sort((a, b) => b.score - a.score || a.chunk.chunk_id - b.chunk.chunk_id);
-    return hits.slice(0, limit);
+    if (!winners.length) return available ? [] : null;
+    const rows = db.prepare(`SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
+                      c.rel_path, c.workspace_id, c.content_hash, f.visibility,
+                      c.file_id, COALESCE(c.heading, '') AS heading
+                      ${sql} AND c.id IN (${placeholders(winners.length)})`)
+      .all(...args, ...winners.map(w => w.id));
+    const byId = new Map(rows.map(row => [Number(row.id), asChunkRow(row)]));
+    return winners.map(({ id, score }) => ({ chunk: byId.get(id)!, score }));
   }
-
   function daemonRequired(action: string): never {
     throw new IpcClientError(
       "DAEMON_REQUIRED",
@@ -1059,13 +1097,27 @@ export function createSqliteReadonlySavaletdClient(
         };
       }
 
-      // 如需向量检索，在打开 SQLite 前先发单次轻量 Embedding 请求（离线/超时立即降级词法）。
+      // Check compatibility inside the requested scope before sending a query. Never hold a DB lock across fetch.
       let queryVector: Float32Array | null = null;
-      if (mode !== "lexical" && options.embedding) {
-        queryVector = await fetchQueryEmbedding(options.embedding, query, fetchImpl);
+      let spaceId = "";
+      const endpoint = mode !== "lexical" ? options.embedding : null;
+      if (endpoint && (endpoint.dimensions === undefined || validDimensions(endpoint.dimensions))) {
+        try {
+          spaceId = embeddingSpaceId("openai", endpoint.url, endpoint.model);
+        } catch {
+          // Malformed optional endpoint. Local lexical search is still usable.
+        }
+        if (spaceId && withDb(db => {
+          const filter = vectorFilter(db, scopes, params.workspace_id, spaceId, endpoint.dimensions);
+          return filter && db.prepare(`SELECT 1 ${filter.sql} LIMIT 1`).get(...filter.args);
+        })) {
+          queryVector = await fetchQueryEmbedding(endpoint, query, fetchImpl);
+        }
       }
 
       return withDb((db) => {
+        // Closed by withDb after the synchronous lookup, including on errors.
+        db.exec("BEGIN");
         if (!tableExists(db, "chunks") || !tableExists(db, "chunk_fts") || !tableExists(db, "files")) {
           return { hits: [] };
         }
@@ -1095,46 +1147,15 @@ export function createSqliteReadonlySavaletdClient(
           return lexical;
         };
 
-        let lexicalHits: ChunkRow[] = [];
-        let vectorHits: Array<{ chunk: ChunkRow; score: number }> = [];
-        const vectorAvailable = queryVector !== null;
-        let effectiveMode: SearchMode = mode;
-
-        if (mode === "lexical") {
-          lexicalHits = execLexical();
-          effectiveMode = "lexical";
-        } else if (mode === "hybrid") {
-          lexicalHits = execLexical();
-          if (queryVector) {
-            vectorHits = runVector(
-              db,
-              scopes,
-              params.workspace_id,
-              queryVector,
-              candidateLimit,
-              params.vector_min_score,
-            );
-          }
-          effectiveMode = vectorAvailable && vectorHits.length > 0 ? "hybrid" : "lexical";
-        } else {
-          if (queryVector) {
-            vectorHits = runVector(
-              db,
-              scopes,
-              params.workspace_id,
-              queryVector,
-              candidateLimit,
-              params.vector_min_score,
-            );
-          }
-          if (vectorHits.length === 0 && (!vectorAvailable || params.vector_min_score === undefined)) {
-            lexicalHits = execLexical();
-            effectiveMode = "lexical";
-          } else {
-            effectiveMode = "vector";
-          }
-        }
-
+        const compatibleHits = queryVector
+          ? runVector(db, scopes, params.workspace_id, spaceId, queryVector, candidateLimit, params.vector_min_score)
+          : null;
+        const vectorAvailable = compatibleHits !== null;
+        const vectorHits = compatibleHits ?? [];
+        const useLexical = mode !== "vector" ||
+          (!vectorHits.length && (!vectorAvailable || params.vector_min_score === undefined));
+        const lexicalHits = useLexical ? execLexical() : [];
+        const effectiveMode: SearchMode = !useLexical ? "vector" : vectorHits.length ? "hybrid" : "lexical";
         const rrfWeight =
           typeof params.rrf_vector_weight === "number" && Number.isFinite(params.rrf_vector_weight)
             ? Math.min(5.0, Math.max(0.1, params.rrf_vector_weight))
@@ -1655,6 +1676,9 @@ export function createResilientSavaletdClient(
       : {}),
     ...(httpClient.configureIndex
       ? { configureIndex: (params) => httpClient.configureIndex!(params) }
+      : {}),
+    ...(httpClient.embeddingStatus
+      ? { embeddingStatus: (params) => httpClient.embeddingStatus!(params) }
       : {}),
   };
 }

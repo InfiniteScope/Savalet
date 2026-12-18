@@ -10,11 +10,14 @@ use savalet_protocol::EmbeddingPurpose;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Embedding 提供方抽象。
 pub trait EmbeddingProvider: Send + Sync {
     fn dimensions(&self) -> usize;
+    /// Only vectors with a known matching model identity and dimension are comparable.
+    fn space_id(&self) -> Option<&str>;
     fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError>;
 
     /// 对称模型复用文档向量化，非对称模型在桥端单独处理查询。
@@ -51,6 +54,10 @@ impl HashingEmbedding {
 }
 
 impl EmbeddingProvider for HashingEmbedding {
+    fn space_id(&self) -> Option<&str> {
+        Some("hashing-v1")
+    }
+
     fn dimensions(&self) -> usize {
         self.dimensions
     }
@@ -176,6 +183,8 @@ pub struct LoopbackHttpEmbedding {
     path: String,
     dimensions: usize,
     timeout: Duration,
+    space_id: OnceLock<Option<String>>,
+    local_limits: Option<bool>,
 }
 
 impl LoopbackHttpEmbedding {
@@ -190,7 +199,32 @@ impl LoopbackHttpEmbedding {
             path,
             dimensions,
             timeout: Duration::from_millis(DEFAULT_EMBEDDING_TIMEOUT_MS),
+            space_id: OnceLock::new(),
+            local_limits: None,
         })
+    }
+
+    pub fn with_space(mut self, id: &str, local: bool) -> Result<Self, IndexError> {
+        self.check_space(Some(id))?;
+        self.local_limits = Some(local);
+        Ok(self)
+    }
+
+    fn check_space(&self, id: Option<&str>) -> Result<(), IndexError> {
+        // Pin even the absence of a tag. Untagged calls must never inherit
+        // another concurrent request's model identity.
+        if id.is_some_and(|v| v.len() != 32 || !v.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(IndexError::Embedding("向量模型标识不合法".into()));
+        }
+        if self
+            .space_id
+            .get_or_init(|| id.map(str::to_owned))
+            .as_deref()
+            == id
+        {
+            return Ok(());
+        }
+        Err(IndexError::Embedding("向量模型标识缺失或已变更".into()))
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -198,7 +232,14 @@ impl LoopbackHttpEmbedding {
         self
     }
 
-    fn post_json(&self, payload: &str) -> Result<Value, IndexError> {
+    fn post_json(&self, mut body: Value) -> Result<Value, IndexError> {
+        if let Some(id) = self.space_id() {
+            body["space_id"] = Value::String(id.into());
+        }
+        if let Some(local) = self.local_limits {
+            body["local"] = Value::Bool(local);
+        }
+        let payload = body.to_string();
         let request = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
             self.path,
@@ -261,8 +302,10 @@ impl LoopbackHttpEmbedding {
             raw_body.to_vec()
         };
 
-        serde_json::from_slice(&body_bytes)
-            .map_err(|err| IndexError::Embedding(format!("解析回环 Embedding JSON 失败: {err}")))
+        let parsed: Value = serde_json::from_slice(&body_bytes)
+            .map_err(|err| IndexError::Embedding(format!("解析回环 Embedding JSON 失败: {err}")))?;
+        self.check_space(parsed.get("space_id").and_then(Value::as_str))?;
+        Ok(parsed)
     }
 
     fn parse_vector_value(&self, vector_value: &Value) -> Result<Vec<f32>, IndexError> {
@@ -296,9 +339,8 @@ impl LoopbackHttpEmbedding {
             "input": text,
             "purpose": purpose,
             "dimensions": self.dimensions,
-        })
-        .to_string();
-        let parsed = self.post_json(&payload)?;
+        });
+        let parsed = self.post_json(payload)?;
         let vector_value = parsed
             .get("embedding")
             .or_else(|| parsed.get("data")?.get(0)?.get("embedding"))
@@ -308,6 +350,10 @@ impl LoopbackHttpEmbedding {
 }
 
 impl EmbeddingProvider for LoopbackHttpEmbedding {
+    fn space_id(&self) -> Option<&str> {
+        self.space_id.get().and_then(Option::as_deref)
+    }
+
     fn handles_batch_fallback(&self) -> bool {
         true
     }
@@ -336,9 +382,8 @@ impl EmbeddingProvider for LoopbackHttpEmbedding {
             "input": texts,
             "purpose": EmbeddingPurpose::Document,
             "dimensions": self.dimensions,
-        })
-        .to_string();
-        let parsed = self.post_json(&payload)?;
+        });
+        let parsed = self.post_json(payload)?;
         let data = parsed
             .get("data")
             .and_then(Value::as_array)
@@ -503,6 +548,27 @@ mod tests {
         let blob = vector_to_blob(&vector);
         assert_eq!(blob_to_vector(&blob).unwrap(), vector);
         assert!(blob_to_vector(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn bridge_rejects_identity_and_dimension_changes() {
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let bridge = || LoopbackHttpEmbedding::new("http://127.0.0.1:8899/embed", 2).unwrap();
+        let pinned = bridge().with_space(&a, true).unwrap();
+        assert!(pinned.check_space(Some(&a)).is_ok());
+        assert!(pinned.check_space(Some(&b)).is_err());
+        assert!(pinned.check_space(None).is_err());
+        assert!(
+            pinned
+                .parse_vector_value(&serde_json::json!([0, 1, 2]))
+                .is_err()
+        );
+        assert!(bridge().with_space("untrusted", false).is_err());
+        let unmarked = bridge();
+        assert!(unmarked.check_space(None).is_ok());
+        assert!(unmarked.check_space(Some(&a)).is_err());
+        assert!(unmarked.space_id().is_none());
     }
 
     #[test]

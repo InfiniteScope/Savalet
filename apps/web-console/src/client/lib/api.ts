@@ -51,6 +51,7 @@ import type {
   DocumentSlice,
   EmbeddingProtocol,
   EmbeddingTestResult,
+  EmbeddingIndexStatus,
   EnrichedDocumentAnnotation,
   DefaultNotesWorkspaceInfo,
   FolderPickResult,
@@ -561,7 +562,9 @@ export async function inspectWorkspace(path: string): Promise<WorkspaceInspectPa
     large_files_count: numberOf(payload.large_files_count) ?? largeFiles.length,
     large_file_threshold_mb: numberOf(payload.large_file_threshold_mb) ?? 2,
     requires_large_file_confirm: payload.requires_large_file_confirm === true,
-    embedding_mode: payload.embedding_mode === "remote" ? "remote" : "local_hash",
+    ...(payload.embedding_mode === "remote" || payload.embedding_mode === "local_bridge" ||
+        payload.embedding_mode === "local_hash" || payload.embedding_mode === "disabled"
+      ? { embedding_mode: payload.embedding_mode } : {}),
     embedding_model: textOf(payload.embedding_model),
   };
 }
@@ -1606,10 +1609,19 @@ export interface SaveEmbeddingPayload extends TestEmbeddingPayload {
   test_token?: string;
 }
 
-export async function saveEmbeddingModel(
-  payload: SaveEmbeddingPayload,
-): Promise<{ embedding: PublicEmbeddingConfig; registry: ModelRegistrySnapshot }> {
-  return requestJson<{ embedding: PublicEmbeddingConfig; registry: ModelRegistrySnapshot }>(
+export async function getEmbeddingStatus(signal: AbortSignal): Promise<EmbeddingIndexStatus> {
+  return requestJson<EmbeddingIndexStatus>("/api/admin/models/embedding/status", { signal, cache: "no-store" });
+}
+
+interface SavedEmbedding {
+  embedding: PublicEmbeddingConfig;
+  registry: ModelRegistrySnapshot;
+  applied?: boolean;
+  changed?: boolean;
+}
+
+export async function saveEmbeddingModel(payload: SaveEmbeddingPayload): Promise<SavedEmbedding> {
+  return requestJson<SavedEmbedding>(
     "/api/admin/models/embedding",
     {
       method: "PUT",

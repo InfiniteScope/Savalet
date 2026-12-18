@@ -6,17 +6,18 @@ use savalet_catalog::{
     DEFAULT_MAX_INDEXABLE_BYTES,
 };
 use savalet_index::{
-    DocumentParser, EmbeddingProvider, IndexError, SearchEngine, SearchOptions, SqliteIndex,
-    DEFAULT_MAX_SLICE_LINES,
+    DEFAULT_MAX_SLICE_LINES, DocumentParser, EmbeddingProvider, HashingEmbedding, IndexError,
+    LoopbackHttpEmbedding, SearchEngine, SearchOptions, SqliteIndex,
 };
 use savalet_protocol::{
     CatalogListParams, CatalogListResult, CatalogSummaryParams, ChangesRecentParams,
-    ChangesRecentResult, FileRecord, HealthParams, HealthResult, IndexConfigureParams,
-    IndexConfigureResult, IndexSearchParams, IndexSliceParams, IndexSliceResult, IndexState,
-    IpcRequest, IpcResponse, PathOperation, PolicyReasonCode, ScanMode, SecurityCheckPathParams,
-    SecurityCheckPathResult, WorkspaceListDirParams, WorkspaceListDirResult,
-    WorkspaceRegisterParams, WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult,
-    WorkspaceUnregisterParams, WorkspaceUnregisterResult, IPC_PROTOCOL_VERSION,
+    ChangesRecentResult, EmbeddingRuntime, FileRecord, HealthParams, HealthResult,
+    IPC_PROTOCOL_VERSION, IndexConfigureParams, IndexConfigureResult, IndexSearchParams,
+    IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation,
+    PolicyReasonCode, ScanMode, SecurityCheckPathParams, SecurityCheckPathResult,
+    WorkspaceListDirParams, WorkspaceListDirResult, WorkspaceRegisterParams,
+    WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult, WorkspaceUnregisterParams,
+    WorkspaceUnregisterResult,
 };
 use savalet_security::{check_path, SecurityPolicy, WorkspaceRoot};
 use savalet_watcher::WatcherHandle;
@@ -117,6 +118,39 @@ impl Drop for BgScanGuard {
     }
 }
 
+/// A control-plane model change never supplies a new hostname or port.
+pub fn managed_provider(
+    profile: &EmbeddingRuntime,
+    endpoint: &str,
+) -> Result<Option<Arc<dyn EmbeddingProvider>>, DaemonError> {
+    let dimensions = match profile {
+        EmbeddingRuntime::Disabled => return Ok(None),
+        EmbeddingRuntime::Hashing { dimensions } | EmbeddingRuntime::Bridge { dimensions, .. } => {
+            if !(1..=8192).contains(dimensions) {
+                return Err(DaemonError::InvalidParams("向量维度超出范围".into()));
+            }
+            *dimensions as usize
+        }
+    };
+    if let EmbeddingRuntime::Bridge {
+        space_id, local, ..
+    } = profile
+    {
+        if endpoint.is_empty() {
+            return Err(DaemonError::InvalidParams("启动时未开启向量桥".into()));
+        }
+        let bridge =
+            LoopbackHttpEmbedding::new(endpoint, dimensions)?.with_space(space_id, *local)?;
+        Ok(Some(Arc::new(bridge)))
+    } else {
+        Ok(Some(Arc::new(HashingEmbedding::new(dimensions)?)))
+    }
+}
+
+fn allow_local_limits(profile: &EmbeddingRuntime) -> bool {
+    matches!(profile, EmbeddingRuntime::Bridge { local: true, .. })
+}
+
 /// 常驻数据面状态。
 pub struct Daemon {
     catalog: Arc<SqliteCatalog>,
@@ -126,6 +160,7 @@ pub struct Daemon {
     watcher: OnceLock<Arc<WatcherHandle>>,
     active_bg_scans: Arc<Mutex<HashSet<String>>>,
     deferred_startup_workspaces: Vec<String>,
+    managed_bridge: Option<String>,
 }
 
 impl Daemon {
@@ -170,7 +205,10 @@ impl Daemon {
                 parser,
                 DEFAULT_MAX_SLICE_LINES,
             )?
-            .with_local_embedding(is_local_embedding_base_url(&config.embedding_base_url))
+            .with_local_embedding(config.managed_embedding.as_ref().map_or_else(
+                || is_local_embedding_base_url(&config.embedding_base_url),
+                allow_local_limits,
+            ))
             .with_chunking_config(config.chunking.clone())
             .with_disabled_embed_workspaces(disabled_embed_workspaces),
         );
@@ -247,6 +285,10 @@ impl Daemon {
             watcher: OnceLock::new(),
             active_bg_scans: Arc::new(Mutex::new(HashSet::new())),
             deferred_startup_workspaces,
+            managed_bridge: config
+                .managed_embedding
+                .as_ref()
+                .map(|_| config.embedding_bridge_endpoint.clone()),
         };
         daemon.scan_on_start(&cold_workspaces);
         Ok(daemon)
@@ -504,12 +546,25 @@ impl Daemon {
                 )?;
                 to_value(result)
             }
+            "index.embedding_status" => {
+                let params = parse_params(params)?;
+                to_value(self.index.embedding_status(&params)?)
+            }
             "index.configure" => {
                 let params: IndexConfigureParams = parse_params(params)?;
+                if let Some(profile) = &params.embedding {
+                    let endpoint = self.managed_bridge.as_deref().ok_or_else(|| {
+                        DaemonError::InvalidParams("独立数据面使用启动配置".into())
+                    })?;
+                    let provider = managed_provider(profile, endpoint)?;
+                    self.index
+                        .replace_embedding(provider, allow_local_limits(profile))?;
+                }
                 let applied_workspaces = self.index.configure(&params);
                 to_value(IndexConfigureResult {
                     ok: true,
                     applied_workspaces,
+                    embedding: params.embedding,
                 })
             }
             "index.slice" => {

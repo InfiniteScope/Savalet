@@ -915,18 +915,23 @@ test("offline embedding discovery only accepts actual loopback hosts without URL
   t.after(() => rm(home, { recursive: true, force: true }));
   const dataDir = join(home, ".savalet", "data");
   await mkdir(dataDir, { recursive: true });
-  const read = async (base_url: string) => {
+  const read = async (base_url: string, dimensions?: unknown) => {
     await writeFile(join(dataDir, "models.json"), JSON.stringify({
-      embedding: { protocol: "openai", base_url, model_id: "local" },
+      embedding: { protocol: "openai", base_url, model_id: "local", dimensions },
     }));
     return loadMcpEnvOptions({ SAVALET_HOME: home }).embedding;
   };
-  for (const value of ["http://127.example.test/v1", "https://user@localhost/v1", "file://localhost/tmp"]) {
+  for (const value of ["http://127.example.test/v1", "https://user@localhost/v1", "file://localhost/tmp",
+    "http://localhost/v1?api_key=fixture", "http://localhost/v1?token=fixture"]) {
     assert.equal(await read(value), null);
   }
   for (const value of ["http://localhost/v1", "http://127.0.0.2:123/v1", "http://[::1]:234/v1"]) {
     assert.equal((await read(value))?.url, value + "/embeddings");
   }
+  for (const dim of [0, "768", -1, 1.2, 8193]) assert.equal(await read("http://localhost/v1", dim), null);
+  assert.deepEqual(await read("http://localhost/v1/?version=1", 768), {
+    url: "http://localhost/v1/embeddings?version=1", dimensions: 768, model: "local", timeout_ms: 1500,
+  });
 });
 
 test("MCP env options validate endpoint and parse allowed scopes", () => {

@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
-import { isIPv4 } from "node:net";
+import { discoverLoopbackEmbeddingEndpoint } from "@savalet/contracts/embedding";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SqliteEmbeddingEndpoint } from "@savalet/contracts";
-import { isRecord } from "./protocol.ts";
+
 import { SCOPE_PATTERN } from "./tool-catalog.ts";
 
 export interface McpEnvOptions {
@@ -44,31 +44,6 @@ interface DiscoveredLocalConfig {
   profile_storage_path?: string;
 }
 
-/** 从本机 `<data_dir>/models.json` 读取回环 Ollama/OpenAI 兼容 Embedding 端点，绝不读取远端 API Key。 */
-function discoverLoopbackEmbedding(dataDirPath: string): SqliteEmbeddingEndpoint | null {
-  const modelsPath = resolve(dataDirPath, "models.json");
-  if (!existsSync(modelsPath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(modelsPath, "utf8")) as Record<string, unknown>;
-    const emb = isRecord(raw.embedding) ? raw.embedding : null;
-    if (!emb || emb.protocol !== "openai") return null;
-    const baseUrl = typeof emb.base_url === "string" ? emb.base_url.trim() : "";
-    const model = typeof emb.model_id === "string" ? emb.model_id.trim() : "";
-    if (!baseUrl || !model) return null;
-    const parsed = new URL(baseUrl);
-    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    const isLoopback =
-      host === "localhost" || host === "::1" || (isIPv4(host) && host.startsWith("127."));
-    if (!isLoopback || !["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) return null;
-    const clean = baseUrl.replace(/\/+$/, "");
-    const url = /\/(?:embeddings|api\/embed(?:dings)?)$/i.test(clean)
-      ? clean
-      : `${clean}/embeddings`;
-    return { url, model, timeout_ms: 1500 };
-  } catch {
-    return null;
-  }
-}
 
 /**
  * 轻量解析 Savalet 本地 YAML（仅抽取 ipc.endpoint、storage.data_dir/sqlite_path 与 workspaces 作用域，
@@ -201,7 +176,7 @@ export function loadMcpEnvOptions(
     sqlite_path: env.SAVALET_SQLITE_PATH?.trim()
       ? resolve(env.SAVALET_SQLITE_PATH.trim())
       : discovered.sqlite_path,
-    get embedding() { return discoverLoopbackEmbedding(discovered.data_dir); },
+    get embedding() { return discoverLoopbackEmbeddingEndpoint(discovered.data_dir); },
     allowed_scopes: scopes.length > 0 ? scopes : ["blog-public"],
     user_id: env.SAVALET_MCP_USER_ID ?? "owner",
     profile_storage_path:

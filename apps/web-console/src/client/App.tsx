@@ -498,6 +498,7 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [settingsModelSubTab, setSettingsModelSubTab] = useState<ModelConfigSubTab>("llm");
   const [recallPartitionId, setRecallPartitionId] = useState<string | null>(null);
+  const [partitionDetail, setPartitionDetail] = useState<string | null>(null);
   const [ragSettings, setRagSettings] = useState<RagSettingsSnapshot | null>(null);
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => readUiPreferences());
   const [harnessSettings, setHarnessSettings] = useState<HarnessSettingsSnapshot | null>(null);
@@ -4298,6 +4299,8 @@ export function App() {
           <div className="v2-right-body" ref={rightBodyRef}>
             {ownerView && rightTab === "knowledge" ? (
               <KnowledgeOrgPanel
+                selectedPartitionId={partitionDetail}
+                onSelectDetail={setPartitionDetail}
                 language={language}
                 groups={knowledgeGroups}
                 partitions={knowledgePartitions}
@@ -4429,6 +4432,13 @@ export function App() {
         onRagSettingsUpdated={setRagSettings}
         partitions={knowledgePartitions}
         onPartitionUpdated={loadKnowledgeOrg}
+        onOpenPartition={id => {
+          setSettingsOpen(false);
+          setCenterView("chat");
+          setRightTab("knowledge");
+          setRightOpen(true);
+          setPartitionDetail(id);
+        }}
         onSessionsChanged={async () => {
           await loadSessions();
         }}

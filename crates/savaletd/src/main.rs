@@ -67,6 +67,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .ok_or("找不到配置文件；请用 --config 指定，或创建 config/savalet.local.yaml")?;
 
     let mut runtime = config::load(&config_path, args.port)?;
+    if let Some(raw) = std::env::var_os("SAVALET_EMBED_RUNTIME") {
+        runtime.managed_embedding = Some(serde_json::from_str(
+            raw.to_str().ok_or("向量运行配置必须是 UTF-8")?,
+        )?);
+        // Managed instances use only the launcher's actual listener, never a
+        // YAML default port which might belong to another local service.
+        runtime.embedding_bridge_endpoint =
+            std::env::var("SAVALET_EMBED_BRIDGE_ENDPOINT").unwrap_or_default();
+    }
     if args.no_watch {
         runtime.watcher_enabled = false;
     }
@@ -97,7 +106,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     let bound = listener.local_addr()?;
 
-    let vectors_enabled = embedder.is_some();
+    let vectors_enabled = embedder.is_some() || runtime.managed_embedding.is_some();
     let daemon = Arc::new(Daemon::new_with_parser(
         &runtime,
         Arc::clone(&policy),
@@ -227,6 +236,12 @@ fn start_reconciler(daemon: Arc<Daemon>, runtime: &RuntimeConfig) {
 fn build_embedder(
     runtime: &RuntimeConfig,
 ) -> Result<Option<Arc<dyn EmbeddingProvider>>, Box<dyn Error>> {
+    if let Some(profile) = &runtime.managed_embedding {
+        return Ok(daemon::managed_provider(
+            profile,
+            &runtime.embedding_bridge_endpoint,
+        )?);
+    }
     match runtime.embedding_provider.to_lowercase().as_str() {
         "" | "disabled" => Ok(None),
         "hashing" => Ok(Some(Arc::new(HashingEmbedding::new(

@@ -101,6 +101,7 @@ export interface SettingsModalProps {
   onRagSettingsUpdated?: (next: RagSettingsSnapshot) => void;
   partitions?: KnowledgePartitionInfo[];
   onPartitionUpdated?: () => Promise<void> | void;
+  onOpenPartition?: (id: string) => void;
   onSessionsChanged?: () => Promise<void> | void;
   onPluginsChanged?: () => Promise<void> | void;
   onPluginExample?: ((text: string) => void) | undefined;
@@ -369,6 +370,7 @@ export function SettingsModal({
   onRagSettingsUpdated,
   partitions = [],
   onPartitionUpdated,
+  onOpenPartition,
   onSessionsChanged,
   onPluginsChanged,
   onPluginExample,
@@ -1047,6 +1049,7 @@ export function SettingsModal({
                 initialRecallPartitionId={initialRecallPartitionId}
                 {...(onRagSettingsUpdated ? { onRagSettingsUpdated } : {})}
                 {...(onPartitionUpdated ? { onPartitionUpdated } : {})}
+                onOpenPartition={onOpenPartition}
                 {...(onNotify ? { onNotify } : {})}
               />
             ) : null}

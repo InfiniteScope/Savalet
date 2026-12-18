@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,6 +8,7 @@ import {
   createEmbeddingBridgeServer,
   createModelRegistryStore,
   createSavaletServer,
+  embeddingRuntime,
   normalizeAppConfig,
 } from "./index.ts";
 
@@ -205,9 +206,9 @@ test("disabled and hashing providers use no external URL, credentials or upstrea
     const env = { SAVALET_EMBED_API_KEY: "unused-key" };
     const config = normalizeAppConfig({ embedding: { provider, dimensions: 32 } }, env);
     const registry = createModelRegistryStore({ config, env });
-    assert.deepEqual(registry.getActiveEmbeddingTarget(), {
-      protocol: "local_hash", model_id: "local_hash", dimensions: 32, base_url: "", api_key: "",
-    });
+    assert.deepEqual(registry.getActiveEmbeddingTarget(), provider === "disabled"
+      ? { protocol: "disabled", model_id: "disabled", dimensions: 0, base_url: "", api_key: "" }
+      : { protocol: "local_hash", model_id: "local_hash", dimensions: 32, base_url: "", api_key: "" });
     let requests = 0;
     const bridge = createEmbeddingBridgeServer({
       config, env,
@@ -220,9 +221,85 @@ test("disabled and hashing providers use no external URL, credentials or upstrea
       body: JSON.stringify({ input: "local fixture" }),
     });
     assert.equal(res.status, 503);
-    assert.equal((await res.json()).error, "EMBED_LOCAL_HASH_ONLY");
+    assert.equal((await res.json()).error, provider === "disabled" ? "EMBED_DISABLED" : "EMBED_LOCAL_HASH_ONLY");
     assert.equal(requests, 0);
   }
+});
+
+test("saved embedding models survive restart, but changing deployment to offline suppresses a stale remote", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-embedding-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file_path = join(dir, "models.json");
+  const create = (provider = "remote_openai_compat") => createModelRegistryStore({
+    file_path, config: normalizeAppConfig({ embedding: { provider } }, {}), env: {},
+    fetch_impl: async () => Response.json({ data: [{ embedding: [1, 0] }] }),
+  });
+  const remote = { protocol: "openai" as const, base_url: "https://models.example/v1",
+    api_key: "first", model_id: "alpha", dimensions: 2 };
+  const store = create();
+  await store.saveEmbedding(remote);
+  const restarted = create();
+  assert.equal(restarted.getActiveEmbeddingTarget().model_id, "alpha");
+  assert.equal((await restarted.testEmbedding({ ...remote, api_key: "second" })).changes_index, false);
+  assert.equal((await restarted.testEmbedding({ ...remote, model_id: "bravo" })).changes_index, true);
+  assert.equal(embeddingRuntime(create("hashing").getActiveEmbeddingTarget()).mode, "hashing");
+  const offline = create("disabled");
+  assert.deepEqual(embeddingRuntime(offline.getActiveEmbeddingTarget()), { mode: "disabled" });
+  assert.equal(offline.getActiveEmbeddingTarget().api_key, "");
+  await offline.saveEmbedding(remote);
+  assert.equal(create("disabled").getActiveEmbeddingTarget().model_id, "alpha");
+  const persisted = JSON.parse(readFileSync(file_path, "utf8"));
+  for (const base_url of ["invalid", "file:///tmp", "http://user:password@localhost/"]) {
+    persisted.embedding.base_url = base_url;
+    writeFileSync(file_path, JSON.stringify(persisted));
+    assert.equal(create("disabled").getActiveEmbeddingTarget().protocol, "disabled");
+  }
+  await offline.saveEmbedding({ protocol: "disabled" });
+  assert.deepEqual(embeddingRuntime(create().getActiveEmbeddingTarget()), { mode: "disabled" });
+  assert.equal(create().getActiveEmbeddingTarget().api_key, "");
+});
+
+test("only the owner sees scoped embedding counts and only an exact daemon acknowledgement confirms the change", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "savalet-embedding-status-"));
+  const env = { SAVALET_OWNER_TOKEN: "fixture-owner-token" };
+  const config = normalizeAppConfig({ local_admin: { enabled: true }, workspaces: [
+    { id: "notes", name: "Notes", path: "./notes", visibility: "ws:notes" },
+  ] }, env);
+  const ipc = fakeIpc();
+  let runtime = embeddingRuntime({ protocol: "disabled", dimensions: 0, model_id: "", base_url: "" });
+  let exact = false;
+  ipc.configureIndex = async params => {
+    if (params.embedding && exact) runtime = params.embedding;
+    return { ok: true, embedding: runtime, applied_workspaces: 0 };
+  };
+  const count = { workspace_id: "notes", visibility: "ws:notes", compatible: 1, different: 2, unmarked: 3 };
+  let queries = 0;
+  ipc.embeddingStatus = async params => {
+    queries++;
+    assert.ok(params.visible_scopes.includes("ws:notes"));
+    return { runtime, workspaces: [count, { ...count, visibility: "unknown" }, { ...count, workspace_id: "hidden" }] };
+  };
+  const server = await createSavaletServer({ config, ipc, env, cwd });
+  await server.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await server.close();
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const headers = { "content-type": "application/json", authorization: "Bearer fixture-owner-token" };
+  const url = server.url + "/api/admin/models/embedding";
+  const status = async () => (await fetch(url + "/status", { headers })).json();
+  assert.equal((await fetch(url + "/status")).status, 403);
+  assert.equal(queries, 0);
+  const options = { method: "PUT", headers, body: JSON.stringify({ protocol: "local_hash", dimensions: 16 }) };
+  const save = async () => (await fetch(url, options)).json();
+  assert.equal((await save()).applied, false);
+  assert.equal((await status()).applied, false);
+  exact = true;
+  const second = await save();
+  assert.equal(second.applied, true);
+  assert.equal(second.changed, false);
+  assert.deepEqual(await status(), { updated_at: second.embedding.updated_at, mode: "hashing", applied: true,
+    workspaces: [{ id: "notes", name: "Notes", compatible: 1, different: 2, unmarked: 3 }] });
 });
 
 test("model registry enforces mandatory connectivity tests, masks local secrets, and supports OpenAI/Anthropic/Gemini", async () => {
@@ -440,6 +517,9 @@ test("model registry enforces mandatory connectivity tests, masks local secrets,
       }),
     });
     assert.equal(saveEmbed.status, 200);
+    const savedModel = await saveEmbed.json();
+    assert.equal(savedModel.applied, false);
+    assert.equal(savedModel.changed, true);
 
     // Reload from disk into a fresh store and test live embed-bridge hot-reload with Gemini protocol!
     const reloaded = createModelRegistryStore({

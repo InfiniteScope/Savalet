@@ -1,8 +1,8 @@
-import { validEmbedding } from "@savalet/contracts/embedding";
+import { embeddingQuotaError, openAiEmbeddingUrl, validEmbedding } from "@savalet/contracts/embedding";
 import { sanitizeProtocolError } from "@savalet/llm-gateway";
 
 interface EmbeddingConnection {
-  protocol: "openai" | "gemini" | "local_hash";
+  protocol: "openai" | "gemini" | "local_hash" | "disabled";
   base_url: string;
   api_key: string;
   model_id: string;
@@ -27,8 +27,7 @@ export class EmbeddingHttpError extends Error {
   constructor(status: number, detail: string) {
     super(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`);
     this.status = status;
-    this.quota = status === 402 || status === 429 ||
-      /(insufficient|quota|balance|credit|billing|欠费|余额|额度|rate.?limit)/i.test(detail);
+    this.quota = status === 402 || status === 429 || embeddingQuotaError(detail);
   }
 }
 
@@ -43,7 +42,7 @@ export async function requestEmbeddings(
   fetchImpl: typeof fetch,
   signal: AbortSignal,
 ): Promise<number[][]> {
-  if (target.protocol === "local_hash") throw new Error("EMBED_LOCAL_HASH_ONLY");
+  if (target.protocol === "disabled" || target.protocol === "local_hash") throw new Error("EMBED_LOCAL_ONLY");
   const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json" };
   const post = async (url: string, payload: unknown) => {
     signal.throwIfAborted();
@@ -85,8 +84,7 @@ export async function requestEmbeddings(
   }
 
   if (target.api_key) headers.Authorization = `Bearer ${target.api_key}`;
-  const base = target.base_url.trim().replace(/\/+$/, "");
-  const url = base.endsWith("/embeddings") ? base : `${base}/embeddings`;
+  const url = openAiEmbeddingUrl(target.base_url);
   const payload = { model: target.model_id, input };
   let data: Record<string, unknown>;
   try {

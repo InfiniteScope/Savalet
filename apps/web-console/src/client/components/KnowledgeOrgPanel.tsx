@@ -39,6 +39,8 @@ export interface KnowledgeOrgPanelProps {
   refreshToken: number;
   onSelectChatPartition: (partitionId: string) => void;
   onOpenRecallTestForPartition?: (partitionId: string) => void;
+  selectedPartitionId: string | null;
+  onSelectDetail: (id: string | null) => void;
   onRefresh: () => Promise<void>;
   onPickFolder: () => Promise<FolderPickResult>;
   onRequestImportDirectory: (input: {
@@ -368,6 +370,8 @@ export function KnowledgeOrgPanel({
   refreshToken,
   onSelectChatPartition,
   onOpenRecallTestForPartition,
+  selectedPartitionId,
+  onSelectDetail: setSelectedPartitionId,
   onRefresh,
   onPickFolder,
   onRequestImportDirectory,
@@ -382,7 +386,6 @@ export function KnowledgeOrgPanel({
   onScanPartition,
   onScanWorkspace,
 }: KnowledgeOrgPanelProps) {
-  const [selectedPartitionId, setSelectedPartitionId] = useState<string | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showNewGroup, setShowNewGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
@@ -393,6 +396,13 @@ export function KnowledgeOrgPanel({
   const [editingGroupName, setEditingGroupName] = useState("");
   const [editingPartitionName, setEditingPartitionName] = useState<string | null>(null);
   const [confirmDeletePartitionId, setConfirmDeletePartitionId] = useState<string | null>(null);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
+  useEffect(() => {
+    setConfirmRebuild(false);
+    setConfirmDeletePartitionId(null);
+    setEditingPartitionName(null);
+    setShowManualPath(false);
+  }, [selectedPartitionId]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; tone: "info" | "error" } | null>(null);
 
@@ -652,17 +662,26 @@ export function KnowledgeOrgPanel({
               className="ghost-btn korg-mini-btn"
               disabled={busyKey !== null}
               title="按当前分块与向量配置对分区内全部文档重新切块与索引"
-              onClick={() =>
-                void runAction(
-                  `rebuild-pt-${selectedPartition.id}`,
-                  () => onScanPartition(selectedPartition.id, "full"),
-                  "已启动分区全量重建索引，将在后台按最新分块与向量设置重算。",
-                )
-              }
+              aria-expanded={confirmRebuild}
+              onClick={() => setConfirmRebuild(open => !open)}
             >
               {busyKey === `rebuild-pt-${selectedPartition.id}` ? "重建中…" : "全量重建索引"}
             </button>
           </div>
+          {confirmRebuild && (
+            <div className="mc-rebuild-confirm">
+              <p>按当前配置重新处理“{selectedPartition.name}”的 {selectedPartition.file_count.toLocaleString()} 个文件。启用远程解析或向量模型时，文档内容会发送到所选服务，可能产生费用。</p>
+              <div className="korg-rag-quick-row">
+                <button type="button" className="ghost-btn korg-mini-btn" onClick={() => setConfirmRebuild(false)}>取消</button>
+                <button type="button" className="v2-mc-primary" disabled={busyKey !== null}
+                  onClick={() => {
+                    setConfirmRebuild(false);
+                    void runAction(`rebuild-pt-${selectedPartition.id}`,
+                      () => onScanPartition(selectedPartition.id, "full"), "已提交分区重建任务。");
+                  }}>确认重建</button>
+              </div>
+            </div>
+          )}
         </div>
 
         {canManageLocal ? (

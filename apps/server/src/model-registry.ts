@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { validDimensions } from "@savalet/contracts/embedding";
+import type { EmbeddingRuntime } from "@savalet/contracts";
+import { isDeepStrictEqual } from "node:util";
+import { embeddingSpaceId, validDimensions } from "@savalet/contracts/embedding";
 import {
   sanitizeProtocolError,
   testLlmConnection,
@@ -24,7 +26,7 @@ export { resolveGeminiEmbedUrl } from "./embedding-upstream.ts";
  * - 支持智能双档路由（用户自由指定简单/快速模型 Fast 与复杂/深度模型 Main，并可随时开关）。
  */
 
-export type EmbeddingProtocol = "openai" | "gemini" | "local_hash";
+export type EmbeddingProtocol = "openai" | "gemini" | "local_hash" | "disabled";
 
 export interface ModelCapabilities {
   reasoning: boolean;
@@ -67,6 +69,8 @@ export interface LlmRoutingConfig {
 }
 
 export interface StoredEmbeddingConfig {
+  /** An existing remote registration must not override a newly chosen offline configuration. */
+  configured_provider?: SavaletAppConfig["embedding"]["provider"];
   protocol: EmbeddingProtocol;
   provider_name: string;
   base_url: string;
@@ -231,6 +235,7 @@ export interface EmbeddingTestInput {
 
 export interface EmbeddingTestOutput {
   ok: boolean;
+  changes_index?: boolean;
   protocol: EmbeddingProtocol;
   model_id: string;
   dimensions: number;
@@ -353,8 +358,8 @@ function normalizeProtocol(raw: unknown): LlmProtocol {
 }
 
 function normalizeEmbeddingProtocol(raw: unknown): EmbeddingProtocol {
-  if (raw === "openai" || raw === "gemini" || raw === "local_hash") return raw;
-  throw new ModelRegistryError(400, "INVALID_PROTOCOL", "Embedding 协议仅支持 openai、gemini 或 local_hash");
+  if (raw === "openai" || raw === "gemini" || raw === "local_hash" || raw === "disabled") return raw;
+  throw new ModelRegistryError(400, "INVALID_PROTOCOL", "未识别的向量模型类型");
 }
 
 function normalizeHttpUrl(raw: unknown, label: string): string {
@@ -430,6 +435,7 @@ export async function runEmbeddingProbe(
 ): Promise<{ ok: boolean; dimensions: number; latency_ms: number; error_code?: string; error_message?: string }> {
   const startedAt = Date.now();
   const elapsed = () => Math.max(1, Date.now() - startedAt);
+  if (target.protocol === "disabled") return { ok: true, dimensions: 0, latency_ms: 0 };
   if (target.dimensions !== undefined && !validDimensions(target.dimensions)) {
     return { ok: false, dimensions: 0, latency_ms: elapsed(), error_code: "INVALID_DIMENSIONS",
       error_message: "向量维度应为 1 到 8192 的整数" };
@@ -459,12 +465,25 @@ export async function runEmbeddingProbe(
     clearTimeout(timer);
   }
 }
+export function embeddingRuntime(target: Pick<PublicEmbeddingConfig, "protocol" | "dimensions" | "base_url" | "model_id">): EmbeddingRuntime {
+  if (target.protocol === "disabled") return { mode: "disabled" };
+  if (target.protocol === "local_hash") return { mode: "hashing", dimensions: target.dimensions };
+  return {
+    mode: "bridge", dimensions: target.dimensions,
+    space_id: embeddingSpaceId(target.protocol, target.base_url, target.model_id),
+    local: isLoopbackUrl(target.base_url),
+  };
+}
+
 export function configuredEmbeddingTarget(
   config: SavaletAppConfig,
   env: Record<string, string | undefined>,
 ): ActiveEmbeddingTarget {
   const { provider, model, base_url, dimensions } = config.embedding;
-  if (provider === "hashing" || provider === "disabled") {
+  if (provider === "disabled") {
+    return { protocol: "disabled", model_id: "disabled", dimensions: 0, base_url: "", api_key: "" };
+  }
+  if (provider === "hashing") {
     return { protocol: "local_hash", base_url: "", api_key: "", model_id: "local_hash", dimensions };
   }
   return { protocol: "openai", base_url, api_key: readEmbedApiKey(config, env)?.trim() ?? "", model_id: model, dimensions };
@@ -520,10 +539,10 @@ function buildSeedState(
   const embedding: StoredEmbeddingConfig = {
     ...target,
     provider_name:
-      target.protocol === "local_hash"
-        ? (config.embedding.provider === "hashing" ? "本地哈希向量" : "仅词法检索")
+      target.protocol === "disabled" ? "仅关键词检索" : target.protocol === "local_hash"
+        ? "本地哈希向量"
         : inferProviderNameFromUrl(config.embedding.base_url, "openai"),
-    verified: target.protocol === "local_hash" || target.api_key.length > 0,
+    verified: target.protocol === "disabled" || target.protocol === "local_hash",
     last_tested_at: null,
     last_latency_ms: null,
     last_error: null,
@@ -568,10 +587,42 @@ export function createModelRegistryStore(
   const filePath = options.file_path;
   const tickets = new Map<string, VerifiedTicket>();
 
+  const seed = buildSeedState(options.config, env, new Date(now()).toISOString());
+  const defaultEmbedding = seed.embedding;
   let state: PersistedRegistryFile = loadOrSeed();
 
+  function activeEmbedding(): StoredEmbeddingConfig {
+    const saved = state.embedding;
+    if ((defaultEmbedding.protocol === "disabled" || defaultEmbedding.protocol === "local_hash") &&
+        saved.protocol !== "local_hash" && saved.protocol !== "disabled" &&
+        saved.configured_provider !== options.config.embedding.provider) return defaultEmbedding;
+    return saved;
+  }
+
+  function restoredEmbedding(raw: StoredEmbeddingConfig | undefined): StoredEmbeddingConfig {
+    if (raw?.source !== "user") return defaultEmbedding;
+    try {
+      const protocol = normalizeEmbeddingProtocol(raw.protocol);
+      const local = protocol === "disabled" || protocol === "local_hash";
+      if (protocol !== "disabled" && !validDimensions(raw.dimensions)) return defaultEmbedding;
+      const model = local ? protocol : typeof raw.model_id === "string" ? raw.model_id.trim() : "";
+      if (!model) return defaultEmbedding;
+      return {
+        ...(raw.configured_provider ? { configured_provider: raw.configured_provider } : {}),
+        protocol, model_id: model, dimensions: protocol === "disabled" ? 0 : raw.dimensions,
+        provider_name: typeof raw.provider_name === "string" ? raw.provider_name : "自定义向量模型",
+        base_url: local ? "" : normalizeHttpUrl(raw.base_url, "Embedding 接口"),
+        api_key: !local && typeof raw.api_key === "string" ? raw.api_key : "",
+        verified: Boolean(raw.verified), last_tested_at: raw.last_tested_at ?? null,
+        last_latency_ms: raw.last_latency_ms ?? null, last_error: raw.last_error ?? null,
+        source: "user", updated_at: raw.updated_at ?? new Date(now()).toISOString(),
+      };
+    } catch {
+      return defaultEmbedding;
+    }
+  }
+
   function loadOrSeed(): PersistedRegistryFile {
-    const seed = buildSeedState(options.config, env, new Date(now()).toISOString());
     if (!filePath || !existsSync(filePath)) return seed;
     try {
       const raw = JSON.parse(readFileSync(filePath, "utf8")) as Partial<PersistedRegistryFile>;
@@ -603,31 +654,7 @@ export function createModelRegistryStore(
         default_model_id:
           typeof raw.routing?.default_model_id === "string" ? raw.routing.default_model_id : null,
       };
-      const embedding: StoredEmbeddingConfig =
-        raw.embedding && typeof raw.embedding.model_id === "string" &&
-        (raw.embedding.source === "user" || seed.embedding.protocol !== "local_hash")
-          ? {
-              protocol:
-                raw.embedding.protocol === "gemini" || raw.embedding.protocol === "local_hash"
-                  ? raw.embedding.protocol
-                  : "openai",
-              provider_name: raw.embedding.provider_name || "自定义 Embedding",
-              base_url: raw.embedding.base_url || "",
-              api_key: typeof raw.embedding.api_key === "string" ? raw.embedding.api_key : "",
-              model_id: raw.embedding.model_id,
-              dimensions:
-                typeof raw.embedding.dimensions === "number" && raw.embedding.dimensions > 0
-                  ? Math.floor(raw.embedding.dimensions)
-                  : options.config.embedding.dimensions,
-              verified: Boolean(raw.embedding.verified),
-              last_tested_at: raw.embedding.last_tested_at ?? null,
-              last_latency_ms: raw.embedding.last_latency_ms ?? null,
-              last_error: raw.embedding.last_error ?? null,
-              source: raw.embedding.source === "user" ? "user" : "env_default",
-              updated_at: raw.embedding.updated_at ?? new Date(now()).toISOString(),
-            }
-          : seed.embedding;
-
+      const embedding = restoredEmbedding(raw.embedding);
       const rerank: StoredRerankConfig =
         raw.rerank && typeof raw.rerank.model_id === "string"
           ? {
@@ -709,6 +736,9 @@ export function createModelRegistryStore(
 
   function embeddingInput(input: EmbeddingTestInput) {
     const protocol = normalizeEmbeddingProtocol(input.protocol);
+    if (protocol === "disabled") return {
+      protocol, base_url: "", api_key: "", model_id: protocol, dimensions: 0,
+    };
     if (input.dimensions !== undefined && !validDimensions(input.dimensions)) {
       throw new ModelRegistryError(400, "INVALID_DIMENSIONS", "向量维度应为 1 到 8192 的整数");
     }
@@ -716,7 +746,7 @@ export function createModelRegistryStore(
     const base_url = local ? "" : normalizeHttpUrl(input.base_url, "Embedding 接口");
     const model_id = local ? "local_hash" : typeof input.model_id === "string" ? input.model_id.trim() : "";
     if (!model_id) throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
-    const api_key = local ? "" : retrievalApiKey(input.api_key, state.embedding, base_url, protocol);
+    const api_key = local ? "" : retrievalApiKey(input.api_key, activeEmbedding(), base_url, protocol);
     return { protocol, base_url, api_key, model_id,
       ...(input.dimensions === undefined ? {} : { dimensions: input.dimensions }) };
   }
@@ -901,7 +931,7 @@ export function createModelRegistryStore(
         providers: state.providers.map(toPublicProvider),
         llm_models: state.llm_models.map(toPublicModel),
         routing: { ...state.routing },
-        embedding: toPublicEmbedding(state.embedding),
+        embedding: toPublicEmbedding(activeEmbedding()),
         rerank: toPublicRerank(currentRerank()),
       };
     },
@@ -1248,6 +1278,8 @@ export function createModelRegistryStore(
       const testToken = issueTicket("embedding", fp, probe.latency_ms, probe.dimensions);
       return {
         ok: true,
+        changes_index: !isDeepStrictEqual(embeddingRuntime(activeEmbedding()),
+          embeddingRuntime({ ...target, dimensions: probe.dimensions })),
         protocol,
         model_id: modelId,
         dimensions: probe.dimensions,
@@ -1285,12 +1317,13 @@ export function createModelRegistryStore(
       const nowIso = new Date(now()).toISOString();
       const previous = state.embedding;
       state.embedding = {
+        configured_provider: options.config.embedding.provider,
         protocol,
         provider_name:
           typeof input.provider_name === "string" && input.provider_name.trim().length > 0
             ? input.provider_name.trim().slice(0, 64)
-            : protocol === "local_hash"
-              ? "本地哈希"
+            : protocol === "disabled" ? "仅关键词检索" : protocol === "local_hash"
+              ? "本地哈希向量"
               : inferProviderNameFromUrl(baseUrl, protocol === "gemini" ? "gemini" : "openai"),
         base_url: baseUrl,
         api_key: apiKey,
@@ -1488,12 +1521,13 @@ export function createModelRegistryStore(
     },
 
     getActiveEmbeddingTarget(): ActiveEmbeddingTarget {
+      const active = activeEmbedding();
       return {
-        protocol: state.embedding.protocol,
-        base_url: state.embedding.base_url,
-        api_key: state.embedding.api_key,
-        model_id: state.embedding.model_id,
-        dimensions: state.embedding.dimensions,
+        protocol: active.protocol,
+        base_url: active.base_url,
+        api_key: active.api_key,
+        model_id: active.model_id,
+        dimensions: active.dimensions,
       };
     },
 

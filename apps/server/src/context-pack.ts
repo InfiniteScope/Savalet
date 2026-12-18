@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   CONTEXT_PACK_SCHEMA_VERSION, ContextPackError, manifestContent, type ContextPackFile,
 } from "./context-pack-writer.ts";
@@ -557,30 +555,4 @@ export async function compileContextPack(
 }
 
 
-/** 从 `<data_dir>/models.json` 读取本机回环 Embedding 端点（如 Ollama），绝不触碰远端密钥。 */
-export function discoverLoopbackEmbeddingEndpoint(
-  dataDir: string,
-): { url: string; model: string } | null {
-  const modelsPath = join(dataDir, "models.json");
-  if (!existsSync(modelsPath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(modelsPath, "utf8")) as Record<string, unknown>;
-    const emb = raw.embedding as Record<string, unknown> | undefined;
-    if (!emb || emb.protocol !== "openai") return null;
-    const baseUrl = typeof emb.base_url === "string" ? emb.base_url.trim() : "";
-    const model = typeof emb.model_id === "string" ? emb.model_id.trim() : "";
-    if (!baseUrl || !model) return null;
-    const parsed = new URL(baseUrl);
-    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    const isLoopback =
-      host === "localhost" || host === "::1" || host === "127.0.0.1" || /^127\./.test(host);
-    if (!isLoopback) return null;
-    const clean = baseUrl.replace(/\/+$/, "");
-    const url = /\/(?:embeddings|api\/embed(?:dings)?)$/i.test(clean)
-      ? clean
-      : `${clean}/embeddings`;
-    return { url, model };
-  } catch {
-    return null;
-  }
-}
+export { discoverLoopbackEmbeddingEndpoint } from "@savalet/contracts/embedding";

@@ -7774,6 +7774,7 @@ select.v2-modal-jump:not([multiple]):not([size]) { display: none; }
 /* ==================== SETTINGS -> MODEL CONFIG PANEL ==================== */
 
 .v2-mc-root {
+  container: model-panel / inline-size;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -7822,6 +7823,26 @@ select.v2-modal-jump:not([multiple]):not([size]) { display: none; }
   background: var(--accent-teal-soft);
   color: var(--accent-teal);
   font-weight: 600;
+}
+
+.mc-tab-short { display: none; }
+
+@container model-panel (max-width: 680px) {
+  .v2-mc-subtab-badge { display: none; }
+  .v2-mc-subtabs { width: 100%; }
+  .v2-mc-subtab { flex: 1; padding-inline: 4px; justify-content: center; }
+}
+
+@container model-panel (max-width: 480px) {
+  .mc-tab-title { display: none; }
+  .mc-tab-short { display: inline; }
+  .v2-mc-root .mc-embed-form .v2-seg-pills {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .v2-mc-root .v2-mc-grid-2,
+  .v2-mc-root .v2-mc-route-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 .v2-mc-pane {
@@ -8198,12 +8219,76 @@ select.v2-modal-jump:not([multiple]):not([size]) { display: none; }
   color: var(--accent-amber);
 }
 
-.v2-mc-embed-summary {
-  display: flex;
+.mc-embed-form {
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.mc-embed-form .v2-seg-pills {
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mc-index .v2-mc-card-head,
+.mc-index-details li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.mc-index-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.mc-index-actions button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+}
+
+.mc-index-details, .mc-rebuild-confirm {
   font-size: 13px;
   color: var(--ink-secondary);
+}
+
+.mc-index-details summary {
+  cursor: pointer;
+  color: var(--ink-primary);
+}
+
+.mc-index-details ul {
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 216px;
+  overflow: auto;
+}
+
+.mc-index-details li {
+  padding: 8px 0;
+  border-block-start: 1px solid var(--line-subtle);
+}
+
+.mc-index-details button {
+  flex: none;
+  padding: 8px;
+}
+
+.mc-index-details p, .mc-rebuild-confirm p {
+  line-height: 1.6;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+
+.mc-rebuild-confirm {
+  padding: 8px 16px;
+  border-radius: 12px;
+  background: var(--bg-panel);
 }
 
 @media (max-width: 720px) {

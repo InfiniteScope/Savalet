@@ -517,18 +517,60 @@ pub struct WorkspaceIndexOverride {
     pub chunking: Option<ChunkingConfig>,
 }
 
+/// No target URL or credential: the launcher pins the bridge endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EmbeddingRuntime {
+    Disabled,
+    Hashing {
+        dimensions: u32,
+    },
+    Bridge {
+        dimensions: u32,
+        space_id: String,
+        local: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingStatusParams {
+    pub visible_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceVectorCounts {
+    pub workspace_id: String,
+    pub visibility: String,
+    pub compatible: u64,
+    pub unmarked: u64,
+    pub different: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<EmbeddingRuntime>,
+    pub workspaces: Vec<WorkspaceVectorCounts>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexConfigureParams {
     #[serde(default)]
     pub chunking: Option<ChunkingConfig>,
     #[serde(default)]
     pub workspace_overrides: Vec<WorkspaceIndexOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingRuntime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexConfigureResult {
     pub ok: bool,
     pub applied_workspaces: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingRuntime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +606,20 @@ pub struct SecurityCheckPathResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_configuration_preserves_old_clients_and_rejects_network_targets() {
+        let old: IndexConfigureParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.embedding, None);
+        let runtime = serde_json::json!({
+            "mode": "bridge", "dimensions": 256, "space_id": "a".repeat(32), "local": false
+        });
+        let mut raw = serde_json::json!({ "embedding": runtime });
+        let params: IndexConfigureParams = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(params).unwrap()["embedding"], runtime);
+        raw["embedding"]["endpoint"] = "http://example.invalid".into();
+        assert!(serde_json::from_value::<IndexConfigureParams>(raw).is_err());
+    }
 
     #[test]
     fn policy_reason_code_serializes_as_screaming_snake_case() {

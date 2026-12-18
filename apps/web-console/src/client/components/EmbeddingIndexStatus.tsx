@@ -1,0 +1,116 @@
+import { useEffect, useState } from "react";
+import { getEmbeddingStatus } from "../lib/api.ts";
+import type { EmbeddingIndexStatus, KnowledgePartitionInfo, PublicEmbeddingConfig } from "../lib/types.ts";
+import { RefreshIcon } from "./icons.tsx";
+
+interface Props {
+  saved: PublicEmbeddingConfig;
+  partitions: KnowledgePartitionInfo[];
+  onOpenPartition?: ((id: string) => void) | undefined;
+}
+
+function groupCounts(counts: EmbeddingIndexStatus["workspaces"], partitions: KnowledgePartitionInfo[]) {
+  const byRoot = new Map(partitions.flatMap(p => p.roots.map(root => [root.workspace_id, p] as const)));
+  const groups = new Map<string, {
+    name: string; partition?: KnowledgePartitionInfo; compatible: number; different: number; unmarked: number;
+  }>();
+  for (const row of counts) {
+    const partition = byRoot.get(row.id);
+    const key = partition ? "p:" + partition.id : "w:" + row.id;
+    const group = groups.get(key) ?? {
+      name: partition?.name ?? row.name, ...(partition ? { partition } : {}),
+      compatible: 0, different: 0, unmarked: 0,
+    };
+    group.compatible += row.compatible;
+    group.different += row.different;
+    group.unmarked += row.unmarked;
+    groups.set(key, group);
+  }
+  return [...groups.entries()].sort(([, a], [, b]) => (b.different + b.unmarked) - (a.different + a.unmarked));
+}
+
+export function EmbeddingStatusCard({ saved, partitions, onOpenPartition }: Props) {
+  const [refresh, setRefresh] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [status, setStatus] = useState<EmbeddingIndexStatus | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    setError("");
+    setLoading(true);
+    void getEmbeddingStatus(controller.signal).then(next => {
+      if (controller.signal.aborted) return;
+      if (next.updated_at !== saved.updated_at) {
+        setStatus(null);
+        setError("其他窗口已更改模型，请重新打开设置。");
+        return;
+      }
+      setStatus(next);
+    }).catch(() => {
+      if (controller.signal.aborted) return;
+      setStatus(null);
+      setError("无法核对索引。请检查本地数据服务是否已启动并更新。");
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [saved.updated_at, refresh]);
+
+  const disabled = saved.protocol === "disabled";
+  const label = disabled ? "仅关键词检索" : saved.protocol === "local_hash" ? "本地哈希" : saved.model_id;
+  const groups = groupCounts(status?.workspaces ?? [], partitions);
+  const compatible = groups.reduce((n, [, g]) => n + g.compatible, 0);
+  const stale = groups.reduce((n, [, g]) => n + g.different + g.unmarked, 0);
+  const applied = status?.applied === true;
+  return (
+    <section className="v2-mc-card mc-index" aria-label="向量索引状态">
+      <div className="v2-mc-card-head">
+        <div>
+          <div className="v2-mc-card-title">{label}{disabled ? "" : ` · ${saved.dimensions} 维`}</div>
+          <div className="v2-mc-card-desc" aria-live="polite">
+            {loading ? "核对运行状态…" : error || (status?.applied === false
+              ? "已保存，数据服务仍在使用原配置。请重启 Savalet 后再重建索引。"
+              : !applied ? "数据服务尚未确认模型，请重启后再核对。"
+              : disabled ? "不生成向量。已有向量暂停使用，关键词检索可用。"
+              : !groups.length ? "还没有已存向量。已有资料可在知识库的分区详情中重建索引。"
+              : `已存 ${(compatible + stale).toLocaleString()} 条向量，${compatible.toLocaleString()} 条与当前模型匹配。`)}
+          </div>
+        </div>
+        <div className="mc-index-actions">
+          <span className={applied && !loading ? "v2-mc-status ok" : "v2-mc-status"}>
+            {loading ? "核对中" : applied ? "已应用" : status?.applied === false ? "待重启" : "未确认"}
+          </span>
+          <button type="button" className="ghost-btn" title="刷新索引状态" aria-label="刷新索引状态"
+            disabled={loading} onClick={() => setRefresh(n => n + 1)}><RefreshIcon width={15} height={15} /></button>
+        </div>
+      </div>
+      {applied && !disabled && groups.length > 0 && (
+        <details className="mc-index-details">
+          <summary>{stale ? `${stale.toLocaleString()} 条向量已跳过 · 查看受影响分区` : "按分区查看"}</summary>
+          {stale > 0 && <p className="v2-mc-hint">
+            其他模型或旧版未标记的片段仍支持关键词检索。要更新向量，请进入分区，检查向量开关后选择“全量重建索引”。远程模型可能产生费用。
+          </p>}
+          <ul>
+            {groups.map(([key, group]) => (
+              <li key={key}>
+                <div>
+                  <strong>{group.name}</strong>
+                  <div className="v2-mc-hint">
+                    匹配 {group.compatible.toLocaleString()}
+                    {group.different ? ` · 其他模型或维度 ${group.different.toLocaleString()}` : ""}
+                    {group.unmarked ? ` · 未标记 ${group.unmarked.toLocaleString()}` : ""}
+                    {group.partition?.effective_embed_enabled === false ? " · 已关闭向量索引" : ""}
+                  </div>
+                </div>
+                {group.partition && onOpenPartition && (
+                  <button className="ghost-btn" type="button" disabled={loading} aria-label={`查看分区 ${group.name}`}
+                    onClick={() => onOpenPartition(group.partition!.id)}>查看分区</button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}

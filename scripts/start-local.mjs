@@ -17,6 +17,7 @@ import { createInterface } from "node:readline";
 import {
   createEmbeddingBridgeServer,
   createModelRegistryStore,
+  embeddingRuntime,
   createRagSettingsStore,
   createSavaletLogger,
   createServerFromConfig,
@@ -75,7 +76,7 @@ function resolveSavaletdBinary(savaletLogger) {
   return { command: "cargo", prefixArgs: ["run", "--offline", ...profileArgs, "-p", "savaletd", "--"] };
 }
 
-function startSavaletd(config, configPath, savaletLogger) {
+function startSavaletd(config, configPath, savaletLogger, embedding) {
   return new Promise((resolveReady, rejectReady) => {
     const bin = resolveSavaletdBinary(savaletLogger);
     const ipcPort = new URL(config.ipc.endpoint).port || "8788";
@@ -83,21 +84,27 @@ function startSavaletd(config, configPath, savaletLogger) {
     if (configPath) args.push("--config", configPath);
     args.push("--port", ipcPort);
 
-    // 不向 Rust 数据面子进程透传桌面桥接令牌（savaletd 无需调用桌面端 PTY 或文件对话框）。
-    const daemonEnv = { ...process.env };
-    delete daemonEnv.SAVALET_DESKTOP_BRIDGE_TOKEN;
-    delete daemonEnv.SAVALET_DESKTOP_BRIDGE_URL;
-    delete daemonEnv.SAVALET_DESKTOP_HOST;
-    delete daemonEnv.SAVALET_DESKTOP_INSTANCE_ID;
+    // Keep OS/build settings. Only the control plane needs model, search, parser and desktop credentials.
+    const privateNames = new Set([config.llm.api_key_env, config.embedding.api_key_env,
+      config.local_admin.owner_token_env, config.document_parser.mineru_api_key_env,
+      config.web_tools.search_api_key_env].filter(Boolean).map(name => name.toUpperCase()));
+    const allowed = new Set(["SAVALET_IPC_TOKEN", "SAVALET_PARSE_BRIDGE_ENDPOINT",
+      "SAVALET_DOCUMENT_PARSER_FINGERPRINT", "SAVALET_MAX_EMBED_FILE_BYTES", "SAVALET_MAX_EMBED_CHUNKS_PER_FILE"]);
+    const daemonEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => {
+      const key = name.toUpperCase();
+      if (key === "SAVALET_IPC_TOKEN") return true;
+      return !privateNames.has(key) && (!key.startsWith("SAVALET_") || allowed.has(key));
+    }));
+    daemonEnv.SAVALET_EMBED_RUNTIME = JSON.stringify(embedding);
+    if (bridge?.endpoint) daemonEnv.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint;
     if (config.deployment.mode === "local") {
       daemonEnv.SAVALET_LOCAL_IPC_PORT_FALLBACK = "1";
-    } else {
-      delete daemonEnv.SAVALET_LOCAL_IPC_PORT_FALLBACK;
     }
 
     const child = spawn(bin.command, args, {
       cwd,
       env: daemonEnv,
+      windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -260,9 +267,10 @@ async function startLocal() {
 
   startupStage = "启动向量与文档解析桥";
   const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
+  const embedding = embeddingRuntime(activeEmbed);
   const activeParser = ragSettings.getEffectiveDocumentParserConfig().config;
   const needsEmbedBridge =
-    activeEmbed.protocol !== "local_hash" ||
+    embedding.mode === "bridge" ||
     config.embedding.provider === "remote_openai_compat" ||
     config.embedding.provider === "loopback_http" ||
     config.embedding.provider === "bridge";
@@ -273,6 +281,7 @@ async function startLocal() {
       env: process.env,
       savalet_logger: savaletLogger,
       resolve_embedding: () => modelRegistry.getActiveEmbeddingTarget(),
+      require_binding: true,
       resolve_document_parser: () => ragSettings.getEffectiveDocumentParserConfig(),
     });
     const endpoint = new URL(config.embedding.bridge_endpoint);
@@ -284,8 +293,7 @@ async function startLocal() {
       label: "解析桥",
     });
     const hasEmbedUpstream =
-      activeEmbed.protocol !== "local_hash" &&
-      (Boolean(activeEmbed.api_key) || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(activeEmbed.base_url));
+      embedding.mode === "bridge" && (Boolean(activeEmbed.api_key) || embedding.local);
     if (needsEmbedBridge) {
       process.env.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint ?? config.embedding.bridge_endpoint;
       if (hasEmbedUpstream) {
@@ -307,7 +315,7 @@ async function startLocal() {
   }
 
   startupStage = "启动 Rust 数据面";
-  const ipc = new URL(await startSavaletd(config, configPath, savaletLogger));
+  const ipc = new URL(await startSavaletd(config, configPath, savaletLogger, embedding));
   if (ipc.protocol !== "http:" || !isLoopbackHost(ipc.hostname) || !ipc.port ||
       ipc.username || ipc.password || ipc.pathname !== "/ipc/v1" || ipc.search || ipc.hash) {
     throw new Error("savaletd 返回了无效的回环 IPC 地址");

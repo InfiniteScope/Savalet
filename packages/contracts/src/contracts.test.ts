@@ -43,6 +43,27 @@ test("HTTP summary enforces the requested scope and workspace and drops a broade
   }), { workspaces: [counts] });
 });
 
+test("embedding status is scoped and rejects invalid counts", async () => {
+  let compatible = 4;
+  const counts = { workspace_id: "a", visibility: "ws:a", compatible, unmarked: 2, different: 1 };
+  const client = createHttpSavaletdClient("http://127.0.0.1:8788", {
+    fetch_impl: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.method, "index.embedding_status");
+      return Response.json({
+        protocol_version: IPC_PROTOCOL_VERSION, request_id: body.request_id, ok: true,
+        result: { runtime: { mode: "hashing", dimensions: 64 }, workspaces: [
+          { ...counts, compatible }, { ...counts, visibility: "owner-private" }, { ...counts, workspace_id: "b" },
+        ] },
+      });
+    },
+  });
+  const query = () => client.embeddingStatus!({ visible_scopes: ["ws:a"], workspace_id: "a" });
+  assert.deepEqual(await query(), { runtime: { mode: "hashing", dimensions: 64 }, workspaces: [counts] });
+  compatible = -1;
+  await assert.rejects(query(), { code: "INVALID_RESPONSE" });
+});
+
 test("mock client filters catalog and search by visible_scopes", async () => {
   const client = createMockSavaletdClient({
     files: [

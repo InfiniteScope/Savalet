@@ -7,7 +7,7 @@
 //! 这与 `config/savalet.example.yaml` 里 `./eval/datasets/...` 的写法一致
 //! （示例配置放在 `config/`，但路径是相对仓库根目录）。
 
-use savalet_protocol::{ChunkingConfig, ProcessingDepth};
+use savalet_protocol::{ChunkingConfig, EmbeddingRuntime, ProcessingDepth};
 use savalet_security::{SecurityPolicy, WorkspaceRoot};
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -40,6 +40,7 @@ pub struct RuntimeConfig {
     pub embedding_base_url: String,
     pub embedding_dimensions: usize,
     pub embedding_bridge_endpoint: String,
+    pub managed_embedding: Option<EmbeddingRuntime>,
     pub document_parser_provider: String,
     pub document_parser_bridge_endpoint: String,
     pub document_parser_timeout_ms: u64,
@@ -341,6 +342,7 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
         embedding_base_url: config.embedding.base_url,
         embedding_dimensions: config.embedding.dimensions,
         embedding_bridge_endpoint: config.embedding.bridge_endpoint,
+        managed_embedding: None,
         document_parser_provider: config.document_parser.provider,
         document_parser_bridge_endpoint: config.document_parser.bridge_endpoint,
         document_parser_timeout_ms: config.document_parser.timeout_ms.clamp(5_000, 600_000),
@@ -355,12 +357,24 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
 /// 判断配置的 Embedding 上游地址是否为本机回环服务（如本机 Ollama `127.0.0.1:11434`）。
 pub fn is_local_embedding_base_url(raw: &str) -> bool {
     let trimmed = raw.trim().to_ascii_lowercase();
-    trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
-        || trimmed.starts_with("https://127.0.0.1")
-        || trimmed.starts_with("https://localhost")
-        || trimmed.starts_with("https://[::1]")
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if let Ok(addr) = authority.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    authority == "localhost"
+        || authority == "[::1]"
+        || authority
+            .strip_prefix("localhost:")
+            .is_some_and(|p| p.parse::<u16>().is_ok())
+        || authority
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// 加载安全策略；配置只会在内置默认规则上追加，不会放宽。
@@ -476,6 +490,22 @@ watcher:
   debounce_ms: 30
   reconcile_interval_secs: 60
 "#;
+
+    #[test]
+    fn local_embedding_limits_require_an_actual_loopback_authority() {
+        for host in ["localhost:11434", "127.0.0.2:8080", "[::1]", "[::1]:1122"] {
+            assert!(is_local_embedding_base_url(&format!("http://{host}/v1")));
+        }
+        for host in [
+            "127.0.0.1.example",
+            "localhost.example",
+            "localhost@remote",
+            "localhost:foo",
+            "127.0.0.12evil",
+        ] {
+            assert!(!is_local_embedding_base_url(&format!("https://{host}/v1")));
+        }
+    }
 
     #[test]
     fn parses_runtime_config() {

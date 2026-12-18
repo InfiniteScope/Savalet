@@ -804,7 +804,11 @@ test("WebUI v2.3 wires G1-G5 capabilities and enforces click-only evidence navig
   assert.match(configPanel, /1\. 测试连接/);
   assert.match(configPanel, /2\. 保存并启用模型/);
   assert.match(configPanel, /1\. 测试向量连接/);
-  assert.match(configPanel, /2\. 保存并应用 Embedding/);
+  assert.match(configPanel, /2\. 保存并应用/);
+  assert.match(configPanel, /应用仅关键词检索/);
+  assert.match(configPanel, /应用本地哈希/);
+  assert.match(configPanel, /changes_index/);
+  assert.doesNotMatch(configPanel, /立即热生效/);
 
   // Knowledge Atlas 入口必须置于「调用监测」与「用户画像」之间，并接入双视角 API
   assert.match(app, /AtlasView/);
