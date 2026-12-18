@@ -455,7 +455,7 @@ impl SqliteIndex {
         })
     }
 
-    /// 每个输入留一个槽位。批失败时只重试一次单条，额度错误直接熔断，
+    /// 每个输入留一个槽位。仅在提供方未处理拆批时尝试单条，额度错误直接熔断，
     /// 其余分块仍然建立词法索引。网络调用期间不占用 SQLite 连接。
     fn embed_documents(&self, texts: &[&str]) -> Vec<Option<Vec<f32>>> {
         let Some(embedder) = &self.embedder else {
@@ -474,7 +474,7 @@ impl SqliteIndex {
                     }
                     last_failed = false;
                 }
-                Err(err) if is_fatal_embed_error(&err) => break,
+                Err(err) if embedder.handles_batch_fallback() || is_fatal_embed_error(&err) => break,
                 _ if last_failed => break,
                 _ => {
                     last_failed = true;
@@ -2236,6 +2236,29 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].locator.path.as_deref(), Some("08.md"));
+    }
+
+    #[test]
+    fn a_failed_bridge_batch_does_not_trigger_individual_retries() {
+        struct OfflineBridge;
+        impl EmbeddingProvider for OfflineBridge {
+            fn dimensions(&self) -> usize {
+                3
+            }
+            fn embed(&self, _: &str) -> Result<Vec<f32>, IndexError> {
+                panic!("already handled by the bridge");
+            }
+            fn embed_batch(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
+                Err(IndexError::Embedding("service unavailable".into()))
+            }
+            fn handles_batch_fallback(&self) -> bool {
+                true
+            }
+        }
+        let catalog =
+            Arc::new(SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap());
+        let index = SqliteIndex::with_embedding(catalog, Arc::new(OfflineBridge)).unwrap();
+        assert_eq!(index.embed_documents(&["a", "b", "c"]), vec![None; 3]);
     }
 
     #[test]

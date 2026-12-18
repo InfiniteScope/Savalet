@@ -1,13 +1,14 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { EmbeddingPurpose } from "@savalet/contracts";
+import { prepareEmbeddingInput } from "@savalet/contracts/embedding";
 import { listenHttp } from "@savalet/contracts/listen";
 import type { DocumentParserConfig, SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
 import { parseDocumentBuffer, parserFingerprint } from "./doc-parser.ts";
+import { EmbeddingHttpError, embedWithFallback } from "./embedding-upstream.ts";
 import type { SavaletLogger } from "./logger.ts";
 import { isLoopbackUrl } from "./rerank.ts";
-import { configuredEmbeddingTarget, resolveGeminiEmbedUrl, type ActiveEmbeddingTarget } from "./model-registry.ts";
+import { configuredEmbeddingTarget, type ActiveEmbeddingTarget } from "./model-registry.ts";
 
 /**
  * 本机回环代理桥（Embedding + 富文档多格式解析）。
@@ -20,29 +21,11 @@ import { configuredEmbeddingTarget, resolveGeminiEmbedUrl, type ActiveEmbeddingT
 
 /** 允许单次批量（最多 64 个文本块）Embedding 请求。 */
 const EMBED_BODY_LIMIT = 2 * 1024 * 1024;
-/** 单条向量化输入的最大字符数（约 600–900 Token），防止超长单行 PDF/CSV 撑爆本地模型上下文并拖慢批量推理。 */
-const MAX_EMBED_INPUT_CHARS = 1800;
+
 /** 允许最多 64 MiB 原始文件经 Base64 编码后（约 85.4 MiB + JSON 封装）投递。 */
 const PARSE_BODY_LIMIT = 96 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 60_000;
-
-// Qwen3-Embedding uses asymmetric retrieval. Never infer purpose from a singleton:
-// a one-paragraph note and a retried document chunk are singletons too.
-const QWEN_QUERY_PREFIX = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ";
-
-function prepareInput(text: string, purpose: EmbeddingPurpose, model: string): string {
-  const clipped = clipEmbedInput(text);
-  if (purpose !== "query" || !/(?:^|\/)qwen3-embedding(?:$|[:-])/i.test(model.trim())) return clipped;
-  return clipped.startsWith(QWEN_QUERY_PREFIX) ? clipped : QWEN_QUERY_PREFIX + clipped;
-}
-
-function clipEmbedInput(text: string): string {
-  const trimmed = text.trim();
-  return trimmed.length > MAX_EMBED_INPUT_CHARS
-    ? trimmed.slice(0, MAX_EMBED_INPUT_CHARS)
-    : trimmed;
-}
-
+// Finish before the daemon's 30 s socket deadline.
+const DEFAULT_TIMEOUT_MS = 28_000;
 export interface EmbedBridgeOptions {
   config: SavaletAppConfig;
   env?: Record<string, string | undefined>;
@@ -64,11 +47,6 @@ export interface EmbedBridgeServer {
   parse_endpoint: string | null;
   listen(port?: number, host?: string): Promise<AddressInfo>;
   close(): Promise<void>;
-}
-
-function resolveEmbeddingsUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
-  return trimmed.endsWith("/embeddings") ? trimmed : `${trimmed}/embeddings`;
 }
 
 function sanitizeSecretMessage(message: string): string {
@@ -139,11 +117,6 @@ export function createEmbeddingBridgeServer(
   let quotaTrippedUntil = 0;
   let quotaTrippedFingerprint = "";
   let lastUpstreamWarnAt = 0;
-
-  const isQuotaError = (status: number, message: string): boolean =>
-    status === 402 ||
-    status === 429 ||
-    /(insufficient|quota|balance|credit|billing|欠费|余额|额度|rate.?limit)/i.test(message);
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!isDirectLoopback(req)) {
@@ -282,201 +255,19 @@ export function createEmbeddingBridgeServer(
         sendJson(res, 503, { error: "EMBED_API_KEY_MISSING" });
         return;
       }
-      const dimensions =
-        typeof body.dimensions === "number" && Number.isFinite(body.dimensions) && body.dimensions > 0
-          ? Math.floor(body.dimensions)
-          : active.dimensions;
-
-      const requestEmbeddings = async (inputPayload: string | string[]): Promise<number[][]> => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-          if (active.protocol === "gemini") {
-            const items = Array.isArray(inputPayload) ? inputPayload : [inputPayload];
-            const cleanModel = active.model_id.trim().replace(/^models\//, "");
-            const headers: Record<string, string> = {
-              "Content-Type": "application/json",
-              Accept: "application/json",
-            };
-            if (apiKey) headers["x-goog-api-key"] = apiKey;
-
-            if (items.length === 1) {
-              const url = resolveGeminiEmbedUrl(active.base_url, cleanModel, false);
-              const payload: Record<string, unknown> = {
-                content: { parts: [{ text: items[0] }] },
-                ...(dimensions > 0 ? { outputDimensionality: dimensions } : {}),
-              };
-              const upstream = await fetchImpl(url, {
-                method: "POST",
-                redirect: "error",
-                headers,
-                body: JSON.stringify(payload),
-                signal: controller.signal,
-              });
-              const data = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
-              if (!upstream.ok || !data) {
-                const msg =
-                  data && typeof data.error === "object" && data.error !== null && "message" in data.error
-                    ? sanitizeSecretMessage(String((data.error as Record<string, unknown>).message ?? ""))
-                    : `HTTP ${upstream.status}`;
-                throw new Error(msg);
-              }
-              const values = (data.embedding as Record<string, unknown> | undefined)?.values;
-              if (!Array.isArray(values) || values.length === 0) {
-                throw new Error("INVALID_EMBED_RESPONSE");
-              }
-              return [values as number[]];
-            }
-
-            const batchUrl = resolveGeminiEmbedUrl(active.base_url, cleanModel, true);
-            const upstream = await fetchImpl(batchUrl, {
-              method: "POST",
-              redirect: "error",
-              headers,
-              body: JSON.stringify({
-                requests: items.map((text) => ({
-                  model: `models/${cleanModel}`,
-                  content: { parts: [{ text }] },
-                  ...(dimensions > 0 ? { outputDimensionality: dimensions } : {}),
-                })),
-              }),
-              signal: controller.signal,
-            });
-            const data = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
-            if (!upstream.ok || !data) {
-              const msg =
-                data && typeof data.error === "object" && data.error !== null && "message" in data.error
-                  ? sanitizeSecretMessage(String((data.error as Record<string, unknown>).message ?? ""))
-                  : `HTTP ${upstream.status}`;
-              throw new Error(msg);
-            }
-            const embeddings = Array.isArray(data.embeddings) ? data.embeddings : [];
-            const vectors = embeddings
-              .map((row) => ((row as Record<string, unknown> | undefined)?.values as number[] | undefined))
-              .filter((v): v is number[] => Array.isArray(v) && v.length > 0);
-            if (vectors.length !== items.length) {
-              throw new Error("INVALID_EMBED_RESPONSE");
-            }
-            return vectors;
-          }
-
-          const upstreamUrl = resolveEmbeddingsUrl(active.base_url);
-          const headers: Record<string, string> = {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          };
-          if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-          const postOpenAiEmbed = async (includeDimensions: boolean): Promise<{
-            res: Response;
-            data: Record<string, unknown> | null;
-          }> => {
-            const payload: Record<string, unknown> = {
-              model: active.model_id,
-              input: inputPayload,
-              ...(includeDimensions && dimensions > 0 ? { dimensions } : {}),
-            };
-            const res = await fetchImpl(upstreamUrl, {
-              method: "POST",
-              redirect: "error",
-              headers,
-              body: JSON.stringify(payload),
-              signal: controller.signal,
-            });
-            const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-            return { res, data: json };
-          };
-
-          let { res: upstream, data } = await postOpenAiEmbed(dimensions > 0);
-          // 兼容部分本机 Ollama / OpenAI 兼容端点不接受 dimensions 参数的场景：自动降级重试一次。
-          if (!upstream.ok && dimensions > 0 && (upstream.status === 400 || upstream.status === 422)) {
-            const retry = await postOpenAiEmbed(false);
-            if (retry.res.ok && retry.data) {
-              upstream = retry.res;
-              data = retry.data;
-            }
-          }
-          if (!upstream.ok || !data) {
-            const rawMsg =
-              data && typeof data.error === "object" && data.error !== null && "message" in data.error
-                ? sanitizeSecretMessage(String((data.error as Record<string, unknown>).message ?? ""))
-                : "";
-            throw new Error(rawMsg ? `HTTP ${upstream.status}: ${rawMsg}` : `HTTP ${upstream.status}`);
-          }
-          const rows = Array.isArray(data.data) ? data.data : [];
-          const expectedCount = Array.isArray(inputPayload) ? inputPayload.length : 1;
-          if (rows.length !== expectedCount) {
-            throw new Error("INVALID_EMBED_RESPONSE");
-          }
-          const ordered = new Array<number[] | undefined>(expectedCount);
-          let expectedDim: number | null = null;
-          for (let fallbackIndex = 0; fallbackIndex < rows.length; fallbackIndex += 1) {
-            const rec = rows[fallbackIndex] as Record<string, unknown> | undefined;
-            const rawIdx = rec?.index;
-            const idx = rawIdx === undefined ? fallbackIndex : rawIdx;
-            if (
-              typeof idx !== "number" ||
-              !Number.isInteger(idx) ||
-              idx < 0 ||
-              idx >= expectedCount ||
-              ordered[idx] !== undefined
-            ) {
-              throw new Error("INVALID_EMBED_RESPONSE");
-            }
-            const emb = Array.isArray(rec?.embedding) ? (rec.embedding as unknown[]) : null;
-            if (
-              !emb ||
-              emb.length === 0 ||
-              emb.some((v) => typeof v !== "number" || !Number.isFinite(v))
-            ) {
-              throw new Error("INVALID_EMBED_RESPONSE");
-            }
-            if (expectedDim === null) {
-              expectedDim = emb.length;
-            } else if (emb.length !== expectedDim) {
-              throw new Error("INVALID_EMBED_RESPONSE");
-            }
-            ordered[idx] = emb as number[];
-          }
-          if (ordered.some((item) => item === undefined)) {
-            throw new Error("INVALID_EMBED_RESPONSE");
-          }
-          return ordered as number[][];
-        } finally {
-          clearTimeout(timer);
-        }
-      };
-
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const cancel = () => controller.abort();
+      res.once("close", cancel);
       try {
-        let vectors: number[][];
-        if (isSingle) {
-          vectors = await requestEmbeddings(prepareInput(body.input as string, purpose, active.model_id));
-        } else {
-          const clippedBatch = batchInputs!.map((text) => prepareInput(text, purpose, active.model_id));
-          try {
-            vectors = await requestEmbeddings(clippedBatch);
-          } catch (batchErr) {
-            const batchMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
-            const batchStatusMatch = /HTTP\s+(402|429)\b/.exec(batchMsg);
-            if (isQuotaError(batchStatusMatch ? Number(batchStatusMatch[1]) : 0, batchMsg)) {
-              throw batchErr;
-            }
-            // 若部分第三方接口暂不支持数组批量 input，按 4 路并发平滑回退单条调用。
-            vectors = new Array<number[]>(clippedBatch.length);
-            let cursor = 0;
-            const workers = Array.from({ length: Math.min(4, clippedBatch.length) }, async () => {
-              while (cursor < clippedBatch.length) {
-                const idx = cursor;
-                cursor += 1;
-                const [vec] = await requestEmbeddings(clippedBatch[idx]!);
-                vectors[idx] = vec!;
-              }
-            });
-            await Promise.all(workers);
-          }
-        }
-
+        const input = isSingle
+          ? prepareEmbeddingInput(body.input as string, purpose, active.model_id)
+          : batchInputs!.map(text => prepareEmbeddingInput(text, purpose, active.model_id));
+        const vectors = await embedWithFallback(active, input, fetchImpl, controller.signal);
         const first = vectors[0]!;
+        if (first.length !== active.dimensions) {
+          throw new Error(`向量维度不匹配，当前配置 ${active.dimensions}，服务返回 ${first.length}。请重新测试并保存模型。`);
+        }
         sendJson(res, 200, {
           object: "list",
           model: active.model_id,
@@ -485,12 +276,10 @@ export function createEmbeddingBridgeServer(
           data: vectors.map((embedding, index) => ({ index, embedding })),
         });
       } catch (error) {
-        const detail = error instanceof Error ? sanitizeSecretMessage(error.message) : "NETWORK_ERROR";
-        const quotaHit = isQuotaError(
-          /HTTP\s+(402|429)\b/.test(detail) ? Number(/HTTP\s+(402|429)\b/.exec(detail)![1]) : 0,
-          detail,
-        );
-        if (quotaHit) {
+        if (res.destroyed) return;
+        const detail = controller.signal.aborted ? "向量服务请求超时" :
+          error instanceof Error ? sanitizeSecretMessage(error.message) : "NETWORK_ERROR";
+        if (error instanceof EmbeddingHttpError && error.quota) {
           quotaTrippedUntil = Date.now() + 5 * 60_000;
           quotaTrippedFingerprint = activeFingerprint;
           logger?.error(
@@ -514,6 +303,10 @@ export function createEmbeddingBridgeServer(
           );
         }
         sendJson(res, 502, { error: errCode, detail });
+      } finally {
+        clearTimeout(timer);
+        res.off("close", cancel);
+        controller.abort();
       }
       return;
     }

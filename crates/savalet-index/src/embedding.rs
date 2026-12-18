@@ -26,6 +26,11 @@ pub trait EmbeddingProvider: Send + Sync {
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
         texts.iter().map(|text| self.embed(text)).collect()
     }
+
+    /// A bridge that already handles unsupported batch formats owns the retry.
+    fn handles_batch_fallback(&self) -> bool {
+        false
+    }
 }
 
 /// 本地确定性哈希向量。
@@ -303,6 +308,10 @@ impl LoopbackHttpEmbedding {
 }
 
 impl EmbeddingProvider for LoopbackHttpEmbedding {
+    fn handles_batch_fallback(&self) -> bool {
+        true
+    }
+
     fn dimensions(&self) -> usize {
         self.dimensions
     }

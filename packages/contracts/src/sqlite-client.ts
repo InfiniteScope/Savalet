@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { orderedCatalogSnapshot } from "./catalog-snapshot.ts";
+import { prepareEmbeddingInput, validEmbedding } from "./embedding.ts";
 import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
 import {
   applyCachedOutlineSummaries,
@@ -443,12 +444,12 @@ async function fetchQueryEmbedding(
       headers.authorization = `Bearer ${endpoint.api_key.trim()}`;
     }
     const isOllamaNative = /\/api\/embed(?:dings)?\/?$/i.test(endpoint.url);
-    const body = isOllamaNative
-      ? JSON.stringify({ model: endpoint.model, input: [query] })
-      : JSON.stringify({ model: endpoint.model, input: query });
+    const input = prepareEmbeddingInput(query, "query", endpoint.model);
+    const body = JSON.stringify({ model: endpoint.model, input: isOllamaNative ? [input] : input });
 
     const response = await fetchImpl(endpoint.url, {
       method: "POST",
+      redirect: "error",
       headers,
       body,
       signal: controller.signal,
@@ -463,14 +464,7 @@ async function fetchQueryEmbedding(
     } else if (Array.isArray(payload.data) && payload.data[0] && typeof payload.data[0] === "object") {
       rawVec = (payload.data[0] as Record<string, unknown>).embedding;
     }
-    if (!Array.isArray(rawVec) || rawVec.length === 0) return null;
-    const out = new Float32Array(rawVec.length);
-    for (let i = 0; i < rawVec.length; i += 1) {
-      const n = Number(rawVec[i]);
-      if (!Number.isFinite(n)) return null;
-      out[i] = n;
-    }
-    return out;
+    return validEmbedding(rawVec) ? new Float32Array(rawVec) : null;
   } catch {
     return null;
   } finally {

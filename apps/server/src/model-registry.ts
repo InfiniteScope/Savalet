@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { validDimensions } from "@savalet/contracts/embedding";
 import {
   sanitizeProtocolError,
   testLlmConnection,
@@ -9,7 +10,10 @@ import {
   type LlmTargetConfig,
 } from "@savalet/llm-gateway";
 import { readEmbedApiKey, type SavaletAppConfig } from "./config.ts";
+import { requestEmbeddings } from "./embedding-upstream.ts";
 import { isLoopbackUrl, probeRerankEndpoint, type ActiveRerankTarget } from "./rerank.ts";
+
+export { resolveGeminiEmbedUrl } from "./embedding-upstream.ts";
 
 /**
  * 本地模型注册表与连通性验证门禁（LLM + Embedding）。
@@ -414,29 +418,6 @@ function fingerprintOf(parts: readonly string[]): string {
   return createHash("sha256").update(parts.join("\u0000")).digest("hex");
 }
 
-function resolveOpenAiEmbeddingsUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
-  return trimmed.endsWith("/embeddings") ? trimmed : `${trimmed}/embeddings`;
-}
-
-export function resolveGeminiEmbedUrl(
-  baseUrl: string,
-  modelId: string,
-  batch = false,
-): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
-  const cleanModel = modelId.trim().replace(/^models\//, "");
-  const encoded = encodeURIComponent(cleanModel);
-  const suffix = batch ? ":batchEmbedContents" : ":embedContent";
-  if (trimmed.includes(":embedContent") || trimmed.includes(":batchEmbedContents")) {
-    return trimmed;
-  }
-  if (/\/v1(beta|alpha)?$/i.test(trimmed)) {
-    return `${trimmed}/models/${encoded}${suffix}`;
-  }
-  return `${trimmed}/v1beta/models/${encoded}${suffix}`;
-}
-
 export async function runEmbeddingProbe(
   target: {
     protocol: EmbeddingProtocol;
@@ -448,161 +429,36 @@ export async function runEmbeddingProbe(
   fetchImpl: typeof fetch,
 ): Promise<{ ok: boolean; dimensions: number; latency_ms: number; error_code?: string; error_message?: string }> {
   const startedAt = Date.now();
-  if (target.protocol === "local_hash") {
-    return {
-      ok: true,
-      dimensions: target.dimensions && target.dimensions > 0 ? Math.floor(target.dimensions) : 256,
-      latency_ms: 1,
-    };
+  const elapsed = () => Math.max(1, Date.now() - startedAt);
+  if (target.dimensions !== undefined && !validDimensions(target.dimensions)) {
+    return { ok: false, dimensions: 0, latency_ms: elapsed(), error_code: "INVALID_DIMENSIONS",
+      error_message: "向量维度应为 1 到 8192 的整数" };
   }
-
+  if (target.protocol === "local_hash") {
+    return { ok: true, dimensions: target.dimensions ?? 256, latency_ms: elapsed() };
+  }
+  if (!target.api_key && !isLoopbackUrl(target.base_url)) {
+    return { ok: false, dimensions: 0, latency_ms: elapsed(), error_code: "API_KEY_REQUIRED",
+      error_message: "远程向量接口需要填写 API Key" };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), EMBED_TEST_TIMEOUT_MS);
   try {
-    if (target.protocol === "gemini") {
-      const url = resolveGeminiEmbedUrl(target.base_url, target.model_id, false);
-      const body: Record<string, unknown> = {
-        content: { parts: [{ text: "savalet embedding connectivity test" }] },
-      };
-      if (target.dimensions && target.dimensions > 0) {
-        body.outputDimensionality = Math.floor(target.dimensions);
-      }
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      };
-      if (target.api_key.length > 0) headers["x-goog-api-key"] = target.api_key;
-
-      const res = await fetchImpl(url, {
-        method: "POST",
-        redirect: "error",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-      if (!res.ok || !json) {
-        const msg =
-          json && typeof json.error === "object" && json.error !== null && "message" in json.error
-            ? sanitizeProtocolError(String((json.error as Record<string, unknown>).message ?? ""))
-            : `HTTP ${res.status}`;
-        return {
-          ok: false,
-          dimensions: 0,
-          latency_ms: Math.max(1, Date.now() - startedAt),
-          error_code: "UPSTREAM_ERROR",
-          error_message: msg,
-        };
-      }
-      const embeddingObj = json.embedding as Record<string, unknown> | undefined;
-      const values = Array.isArray(embeddingObj?.values) ? embeddingObj.values : null;
-      if (!values || values.length === 0 || typeof values[0] !== "number") {
-        return {
-          ok: false,
-          dimensions: 0,
-          latency_ms: Math.max(1, Date.now() - startedAt),
-          error_code: "INVALID_RESPONSE",
-          error_message: "Gemini Embedding 响应缺少有效的向量数组",
-        };
-      }
-      return {
-        ok: true,
-        dimensions: values.length,
-        latency_ms: Math.max(1, Date.now() - startedAt),
-      };
-    }
-
-    // OpenAI-compatible embeddings
-    const url = resolveOpenAiEmbeddingsUrl(target.base_url);
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    };
-    if (target.api_key.length > 0) {
-      headers.Authorization = `Bearer ${target.api_key}`;
-    }
-    const postProbe = async (includeDimensions: boolean): Promise<{
-      res: Response;
-      json: Record<string, unknown> | null;
-    }> => {
-      const payload: Record<string, unknown> = {
-        model: target.model_id,
-        input: "savalet embedding connectivity test",
-      };
-      if (includeDimensions && target.dimensions && target.dimensions > 0) {
-        payload.dimensions = Math.floor(target.dimensions);
-      }
-      const response = await fetchImpl(url, {
-        method: "POST",
-        redirect: "error",
-        headers,
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      const parsed = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-      return { res: response, json: parsed };
-    };
-
-    let { res, json } = await postProbe(Boolean(target.dimensions && target.dimensions > 0));
-    if (
-      !res.ok &&
-      target.dimensions &&
-      target.dimensions > 0 &&
-      (res.status === 400 || res.status === 422)
-    ) {
-      const retry = await postProbe(false);
-      if (retry.res.ok && retry.json) {
-        res = retry.res;
-        json = retry.json;
-      }
-    }
-    if (!res.ok || !json) {
-      const msg =
-        json && typeof json.error === "object" && json.error !== null && "message" in json.error
-          ? sanitizeProtocolError(String((json.error as Record<string, unknown>).message ?? ""))
-          : `HTTP ${res.status}`;
-      return {
-        ok: false,
-        dimensions: 0,
-        latency_ms: Math.max(1, Date.now() - startedAt),
-        error_code: "UPSTREAM_ERROR",
-        error_message: msg,
-      };
-    }
-    const rows = Array.isArray(json.data) ? json.data : [];
-    const firstRow = rows[0] as Record<string, unknown> | undefined;
-    const vec = Array.isArray(firstRow?.embedding) ? firstRow.embedding : null;
-    if (!vec || vec.length === 0 || typeof vec[0] !== "number") {
-      return {
-        ok: false,
-        dimensions: 0,
-        latency_ms: Math.max(1, Date.now() - startedAt),
-        error_code: "INVALID_RESPONSE",
-        error_message: "Embedding 响应缺少有效的 data[0].embedding 向量",
-      };
-    }
-    return {
-      ok: true,
-      dimensions: vec.length,
-      latency_ms: Math.max(1, Date.now() - startedAt),
-    };
+    const [vector] = await requestEmbeddings(target, "savalet embedding connectivity test", fetchImpl, controller.signal);
+    return { ok: true, dimensions: vector!.length, latency_ms: elapsed() };
   } catch (error) {
-    const isAbort = error instanceof Error && error.name === "AbortError";
+    const detail = error instanceof Error ? error.message : "向量服务连接失败";
+    const invalid = detail === "INVALID_EMBED_RESPONSE";
     return {
-      ok: false,
-      dimensions: 0,
-      latency_ms: Math.max(1, Date.now() - startedAt),
-      error_code: isAbort ? "TIMEOUT" : "UPSTREAM_ERROR",
-      error_message: isAbort
-        ? `Embedding 连接测试超时（>${EMBED_TEST_TIMEOUT_MS}ms）`
-        : sanitizeProtocolError(error instanceof Error ? error.message : String(error)),
+      ok: false, dimensions: 0, latency_ms: elapsed(),
+      error_code: controller.signal.aborted ? "TIMEOUT" : invalid ? "INVALID_RESPONSE" : "UPSTREAM_ERROR",
+      error_message: controller.signal.aborted ? `向量连接测试超时（>${EMBED_TEST_TIMEOUT_MS}ms）`
+        : invalid ? "向量服务返回了无效的数值、维度或序号" : sanitizeProtocolError(detail),
     };
   } finally {
     clearTimeout(timer);
   }
 }
-
-/** YAML 的 hashing 由 Rust 处理，disabled 仅用词法检索，两者都不需要上游凭据。 */
 export function configuredEmbeddingTarget(
   config: SavaletAppConfig,
   env: Record<string, string | undefined>,
@@ -849,6 +705,20 @@ export function createModelRegistryStore(
     if (!ticket || ticket.kind !== kind || ticket.fingerprint !== fingerprint) return null;
     tickets.delete(token);
     return ticket;
+  }
+
+  function embeddingInput(input: EmbeddingTestInput) {
+    const protocol = normalizeEmbeddingProtocol(input.protocol);
+    if (input.dimensions !== undefined && !validDimensions(input.dimensions)) {
+      throw new ModelRegistryError(400, "INVALID_DIMENSIONS", "向量维度应为 1 到 8192 的整数");
+    }
+    const local = protocol === "local_hash";
+    const base_url = local ? "" : normalizeHttpUrl(input.base_url, "Embedding 接口");
+    const model_id = local ? "local_hash" : typeof input.model_id === "string" ? input.model_id.trim() : "";
+    if (!model_id) throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
+    const api_key = local ? "" : retrievalApiKey(input.api_key, state.embedding, base_url, protocol);
+    return { protocol, base_url, api_key, model_id,
+      ...(input.dimensions === undefined ? {} : { dimensions: input.dimensions }) };
   }
 
   function findProvider(id: string | undefined): StoredProvider | undefined {
@@ -1359,45 +1229,9 @@ export function createModelRegistryStore(
     },
 
     async testEmbedding(input: EmbeddingTestInput): Promise<EmbeddingTestOutput> {
-      const protocol = normalizeEmbeddingProtocol(input.protocol);
-      if (protocol === "local_hash") {
-        const dims =
-          typeof input.dimensions === "number" && input.dimensions > 0
-            ? Math.floor(input.dimensions)
-            : 256;
-        const fp = fingerprintOf([protocol, "", "", "local_hash"]);
-        return {
-          ok: true,
-          protocol,
-          model_id: "local_hash",
-          dimensions: dims,
-          latency_ms: 1,
-          test_token: issueTicket("embedding", fp, 1, dims),
-        };
-      }
-
-      const baseUrl = normalizeHttpUrl(input.base_url, "Embedding 接口");
-      const modelId = typeof input.model_id === "string" ? input.model_id.trim() : "";
-      if (!modelId) {
-        throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
-      }
-      const apiKey = retrievalApiKey(input.api_key, state.embedding, baseUrl, protocol);
-      const requestedDim =
-        typeof input.dimensions === "number" && Number.isFinite(input.dimensions) && input.dimensions > 0
-          ? Math.floor(input.dimensions)
-          : undefined;
-
-      const probe = await runEmbeddingProbe(
-        {
-          protocol,
-          base_url: baseUrl,
-          api_key: apiKey,
-          model_id: modelId,
-          ...(requestedDim !== undefined ? { dimensions: requestedDim } : {}),
-        },
-        fetchImpl,
-      );
-
+      const target = embeddingInput(input);
+      const { protocol, base_url: baseUrl, model_id: modelId, api_key: apiKey } = target;
+      const probe = await runEmbeddingProbe(target, fetchImpl);
       if (!probe.ok) {
         return {
           ok: false,
@@ -1423,39 +1257,20 @@ export function createModelRegistryStore(
     },
 
     async saveEmbedding(input: SaveEmbeddingInput): Promise<PublicEmbeddingConfig> {
-      const protocol = normalizeEmbeddingProtocol(input.protocol);
-      const baseUrl =
-        protocol === "local_hash" ? "" : normalizeHttpUrl(input.base_url, "Embedding 接口");
-      const modelId =
-        protocol === "local_hash"
-          ? "local_hash"
-          : typeof input.model_id === "string"
-            ? input.model_id.trim()
-            : "";
-      if (!modelId) {
-        throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
-      }
-      const apiKey = protocol === "local_hash" ? "" : retrievalApiKey(input.api_key, state.embedding, baseUrl, protocol);
+      const target = embeddingInput(input);
+      const { protocol, base_url: baseUrl, model_id: modelId, api_key: apiKey } = target;
       const fp = fingerprintOf([protocol, baseUrl, apiKey, modelId]);
       const ticket = consumeTicket(input.test_token, "embedding", fp);
       let dimensions: number;
       let latencyMs: number;
-      if (ticket) {
-        dimensions = ticket.dimensions ?? (input.dimensions || 1024);
+      if (ticket?.dimensions !== undefined) {
+        if (input.dimensions !== undefined && ticket.dimensions !== input.dimensions) {
+          throw new ModelRegistryError(409, "EMBEDDING_TEST_STALE", "向量维度已修改，请重新测试");
+        }
+        dimensions = ticket.dimensions;
         latencyMs = ticket.latency_ms;
       } else {
-        const probe = await runEmbeddingProbe(
-          {
-            protocol,
-            base_url: baseUrl,
-            api_key: apiKey,
-            model_id: modelId,
-            ...(typeof input.dimensions === "number" && input.dimensions > 0
-              ? { dimensions: Math.floor(input.dimensions) }
-              : {}),
-          },
-          fetchImpl,
-        );
+        const probe = await runEmbeddingProbe(target, fetchImpl);
         if (!probe.ok) {
           throw new ModelRegistryError(
             400,
@@ -1468,13 +1283,14 @@ export function createModelRegistryStore(
       }
 
       const nowIso = new Date(now()).toISOString();
+      const previous = state.embedding;
       state.embedding = {
         protocol,
         provider_name:
           typeof input.provider_name === "string" && input.provider_name.trim().length > 0
             ? input.provider_name.trim().slice(0, 64)
             : protocol === "local_hash"
-              ? "本地离线词法回退"
+              ? "本地哈希"
               : inferProviderNameFromUrl(baseUrl, protocol === "gemini" ? "gemini" : "openai"),
         base_url: baseUrl,
         api_key: apiKey,
@@ -1487,7 +1303,12 @@ export function createModelRegistryStore(
         source: "user",
         updated_at: nowIso,
       };
-      persist();
+      try {
+        persist();
+      } catch (error) {
+        state.embedding = previous;
+        throw error;
+      }
       return toPublicEmbedding(state.embedding);
     },
 

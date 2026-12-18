@@ -439,11 +439,15 @@ test("createSqliteReadonlySavaletdClient performs vector RRF when embedding endp
     const hybridClient = createSqliteReadonlySavaletdClient({
       sqlite_path: dbPath,
       embedding: { url: "http://127.0.0.1:11434/api/embed", model: "qwen3-embedding:0.6b" },
-      fetch_impl: async () =>
-        new Response(JSON.stringify({ embeddings: [[0, 1, 0, 0]] }), {
+      fetch_impl: async (_, options) => {
+        const { input } = JSON.parse(String(options?.body));
+        assert.match(input[0], /^Instruct: .*\nQuery: unrelated semantic query$/);
+        assert.equal(options?.redirect, "error");
+        return new Response(JSON.stringify({ embeddings: [[0, 1, 0, 0]] }), {
           status: 200,
           headers: { "content-type": "application/json" },
-        }),
+        });
+      },
     });
 
     const semantic = await hybridClient.searchIndex({
