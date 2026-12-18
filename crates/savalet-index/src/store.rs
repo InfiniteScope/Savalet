@@ -318,15 +318,9 @@ impl SqliteIndex {
         self
     }
 
-    pub fn with_disabled_embed_workspaces(
-        mut self,
-        workspaces: HashSet<String>,
-    ) -> Result<Self, IndexError> {
-        self.persist_exclusions(&workspaces)?;
-        self.runtime_settings
-            .get_mut()
-            .map_err(|_| IndexError::Embedding("无法更新向量策略".into()))?
-            .disabled_embed_workspaces = workspaces;
+    pub fn with_initial_settings(self, params: &IndexConfigureParams) -> Result<Self, IndexError> {
+        // Also write an empty set on startup to clear exclusions from a previous run.
+        self.apply_settings(params, true)?;
         Ok(self)
     }
 
@@ -349,6 +343,14 @@ impl SqliteIndex {
 
     /// 运行时热更新全局分块参数及工作区级覆盖（向量开关、独立分块），无需重启 `savaletd`。
     pub fn configure(&self, params: &IndexConfigureParams) -> Result<u32, IndexError> {
+        self.apply_settings(params, false)
+    }
+
+    fn apply_settings(
+        &self,
+        params: &IndexConfigureParams,
+        initial: bool,
+    ) -> Result<u32, IndexError> {
         let mut settings = self
             .runtime_settings
             .write()
@@ -380,7 +382,7 @@ impl SqliteIndex {
             }
             applied = applied.saturating_add(1);
         }
-        if guard.disabled_embed_workspaces != settings.disabled_embed_workspaces {
+        if initial || guard.disabled_embed_workspaces != settings.disabled_embed_workspaces {
             self.persist_exclusions(&guard.disabled_embed_workspaces)?;
         }
         *settings = guard;

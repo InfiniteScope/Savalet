@@ -192,12 +192,6 @@ impl Daemon {
             },
             Arc::clone(&policy),
         )?);
-        let disabled_embed_workspaces: HashSet<String> = config
-            .workspaces
-            .iter()
-            .filter(|w| w.embed_enabled == Some(false))
-            .map(|w| w.root.workspace_id.clone())
-            .collect();
         let index = Arc::new(
             SqliteIndex::with_options_and_parser(
                 Arc::clone(&catalog),
@@ -209,8 +203,7 @@ impl Daemon {
                 || is_local_embedding_base_url(&config.embedding_base_url),
                 allow_local_limits,
             ))
-            .with_chunking_config(config.chunking.clone())
-            .with_disabled_embed_workspaces(disabled_embed_workspaces)?,
+            .with_initial_settings(&config.initial_index)?,
         );
 
         let mut workspaces = BTreeMap::new();

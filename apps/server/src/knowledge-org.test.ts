@@ -80,6 +80,11 @@ test("knowledge-org preserves group_id and metadata across restarts, empty syncs
         path: "d:/code/myprojects/",
       },
     ];
+    const beforePreview = readFileSync(filePath, "utf8");
+    const preview = createKnowledgeOrgStore({ file_path: filePath });
+    preview.syncWithWorkspaces(migratedWorkspaces, { persist: false });
+    assert.equal(preview.findPartitionByWorkspace("ws_papers_v2")?.rag_overrides?.top_k, 12);
+    assert.equal(readFileSync(filePath, "utf8"), beforePreview);
     afterEmpty.syncWithWorkspaces(migratedWorkspaces);
     const migratedPapers = afterEmpty.findPartitionByWorkspace("ws_papers_v2");
     const migratedProjects = afterEmpty.findPartitionByWorkspace("ws_projects_v2");

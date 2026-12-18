@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -70,7 +70,7 @@ async function start() {
   });
   child.stderr!.on("data", b => { log += b; });
   child.stdout!.on("data", b => { log += b; });
-  for (let i = 0; i < 250 && child.exitCode === null; i++) {
+  for (let i = 0; i < 250 && child.exitCode === null && child.signalCode === null; i++) {
     const endpoint = /http:\/\/127\.0\.0\.1:\d+\/ipc\/v1/.exec(log);
     if (endpoint && log.includes("[3/3]")) {
       ipc = createHttpSavaletdClient(endpoint[0], { auth_token: token });
@@ -79,15 +79,19 @@ async function start() {
     }
     await delay(40);
   }
-  throw new Error("Fixture startup timeout\n" + log.slice(-800));
+  throw new Error(`Fixture startup failed (exit=${child.exitCode ?? child.signalCode ?? "timeout"})\n` + log.slice(-800));
 }
 
 async function stop() {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const exit = once(child, "exit");
-  child.send("stop");
+  if (child.connected) {
+    child.send("stop", (error) => {
+      if (error && (!("code" in error) || error.code !== "ERR_IPC_CHANNEL_CLOSED")) console.error(error.message);
+    });
+  }
   const [code] = await exit;
-  assert.equal(code, 0);
+  assert.equal(code, 0, "Fixture exited before clean shutdown");
 }
 
 async function call(method: string, path = "", payload?: object) {
@@ -184,7 +188,9 @@ workspaces:
     .find((p: { scope: string }) => p.scope === scope.visible_scopes[0]);
   const setOverride = async (value: boolean | null) => {
     const result = await call("PATCH", "/api/admin/partitions/" + partition.id, {
-      rag_overrides: value === null ? null : { embed_enabled: value },
+      rag_overrides: value === null ? null : {
+        embed_enabled: value, chunk_size_chars: 200, chunk_overlap_chars: 0,
+      },
     });
     assert.equal(result.index_synced, true);
   };
@@ -201,6 +207,7 @@ workspaces:
     assert.deepEqual(response.hits.map(hit => hit.title), ["APPLE ORCHARD"]);
     assert.equal(trace.length, before);
   };
+  const oldYaml = readFileSync(config, "utf8");
   await setOverride(false);
   await check("lexical partition", "lexical", [2, 0, 0]);
   await verifyNoQuery(ipc);
@@ -209,6 +216,26 @@ workspaces:
   await verifyNoQuery(staleClient);
   await start();
   await check("lexical restart", "lexical", [2, 0, 0]);
+  await stop();
+  // Older versions only persisted the policy in knowledge-org.json. Use an empty
+  // database so the daemon has to scan before it can accept index.configure.
+  const updatedYaml = readFileSync(config, "utf8");
+  writeFileSync(config, oldYaml.replace("data/swap.sqlite", "data/upgrade.sqlite"));
+  const pear = join(home, "notes/PEAR.md");
+  const original = readFileSync(pear, "utf8");
+  writeFileSync(pear, original + "\n\n" + "seedling seasonal pruning notes for the fruit tree\n\n".repeat(16));
+  const requestsBeforeScan = trace.length;
+  await start();
+  assert.equal(trace.length, requestsBeforeScan, "upgraded lexical-only partition sent document text before IPC was ready");
+  await check("legacy policy on first scan", "lexical", []);
+  const split = await ipc.searchIndex({
+    ...scope, mode: "lexical", query: "seedling", top_k: 10, max_chunks_per_doc: 0,
+  });
+  assert.ok(split.hits.length >= 3, "initial scan must respect the saved partition chunk size");
+  await stop();
+  writeFileSync(pear, original);
+  writeFileSync(config, updatedYaml);
+  await start();
   await setOverride(null);
   await check("partition restored", "vector", [2, 0, 0]);
   await save("bravo", 2);
@@ -265,7 +292,10 @@ workspaces:
   assert.equal(trace.length, count);
 } finally {
   release.resolve();
-  await stop();
-  upstream.close();
-  rmSync(home, { recursive: true, force: true, maxRetries: 4 });
+  try {
+    await stop();
+  } finally {
+    upstream.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 4 });
+  }
 }

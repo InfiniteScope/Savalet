@@ -13,9 +13,9 @@ use savalet_index::{
     DocumentParser, EmbeddingProvider, HashingEmbedding, LoopbackHttpDocumentParser,
     LoopbackHttpEmbedding,
 };
-use savalet_protocol::ScanMode;
+use savalet_protocol::{IndexConfigureParams, ScanMode};
 use std::error::Error;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +67,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .ok_or("找不到配置文件；请用 --config 指定，或创建 config/savalet.local.yaml")?;
 
     let mut runtime = config::load(&config_path, args.port)?;
+    if args.index_stdin {
+        read_initial_index(&mut runtime.initial_index, std::io::stdin().lock())?;
+    }
     if let Some(raw) = std::env::var_os("SAVALET_EMBED_RUNTIME") {
         runtime.managed_embedding = Some(serde_json::from_str(
             raw.to_str().ok_or("向量运行配置必须是 UTF-8")?,
@@ -141,6 +144,33 @@ async fn run() -> Result<(), Box<dyn Error>> {
         watcher.stop();
     }
     result?;
+    Ok(())
+}
+
+fn read_initial_index(
+    target: &mut IndexConfigureParams,
+    reader: impl Read,
+) -> Result<(), Box<dyn Error>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT as usize {
+        return Err("初始索引设置过大".into());
+    }
+    let patch: IndexConfigureParams = serde_json::from_slice(&bytes)?;
+    // Only allow chunking and opt-outs. Never re-enable a directory disabled in YAML.
+    if patch.embedding.is_some()
+        || patch
+            .workspace_overrides
+            .iter()
+            .any(|row| row.embed_enabled == Some(true) || row.workspace_id.trim().is_empty())
+    {
+        return Err("初始索引设置仅支持分块规则和关闭目录向量".into());
+    }
+    if patch.chunking.is_some() {
+        target.chunking = patch.chunking;
+    }
+    target.workspace_overrides.extend(patch.workspace_overrides);
     Ok(())
 }
 
@@ -303,6 +333,7 @@ struct Args {
     policy: Option<PathBuf>,
     port: Option<u16>,
     no_watch: bool,
+    index_stdin: bool,
     help: bool,
     version: bool,
 }
@@ -335,6 +366,7 @@ where
                 );
             }
             "--no-watch" => parsed.no_watch = true,
+            "--index-stdin" => parsed.index_stdin = true,
             "--help" | "-h" => parsed.help = true,
             "--version" | "-V" => parsed.version = true,
             other => return Err(format!("未知参数: {other}（使用 --help 查看用法）")),
@@ -355,6 +387,7 @@ fn print_help() {
            --policy <路径>   安全策略文件（默认 config/policy.default.yaml）\n\
            --port <端口>     覆盖 ipc.endpoint 中的端口，0 表示随机可用端口\n\
            --no-watch        关闭 OS 文件监听，仅保留手动/定期对账\n\
+           --index-stdin     在扫描前从标准输入读取分块规则及目录向量停用设置\n\
            -h, --help        显示帮助\n\
            -V, --version     显示版本",
         env!("CARGO_PKG_VERSION")
@@ -364,6 +397,30 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_policy_only_accepts_chunking_and_exclusions() {
+        assert!(
+            parse_args(["--index-stdin".to_owned()])
+                .unwrap()
+                .index_stdin
+        );
+        let mut settings = IndexConfigureParams::default();
+        let input = br#"{"chunking":{"chunk_size_chars":600},"workspace_overrides":[{"workspace_id":"a","embed_enabled":false}]}"#;
+        read_initial_index(&mut settings, input.as_slice()).unwrap();
+        assert_eq!(settings.chunking.as_ref().unwrap().chunk_size_chars, 600);
+        assert_eq!(settings.workspace_overrides[0].embed_enabled, Some(false));
+        let before = settings.clone();
+        for invalid in [
+            r#"{"workspace_overrides":[{"workspace_id":"a","embed_enabled":true}]}"#,
+            r#"{"workspace_overrides":[{"workspace_id":" ","embed_enabled":false}]}"#,
+            r#"{"embedding":{"mode":"disabled"}}"#,
+            "{",
+        ] {
+            assert!(read_initial_index(&mut settings, invalid.as_bytes()).is_err());
+            assert_eq!(settings, before);
+        }
+    }
 
     #[tokio::test]
     async fn binding_a_busy_explicit_port_does_not_silently_change_it() {

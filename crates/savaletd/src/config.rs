@@ -7,7 +7,9 @@
 //! 这与 `config/savalet.example.yaml` 里 `./eval/datasets/...` 的写法一致
 //! （示例配置放在 `config/`，但路径是相对仓库根目录）。
 
-use savalet_protocol::{ChunkingConfig, EmbeddingRuntime, ProcessingDepth};
+use savalet_protocol::{
+    ChunkingConfig, EmbeddingRuntime, IndexConfigureParams, ProcessingDepth, WorkspaceIndexOverride,
+};
 use savalet_security::{SecurityPolicy, WorkspaceRoot};
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -48,7 +50,7 @@ pub struct RuntimeConfig {
     pub watcher_enabled: bool,
     pub debounce_ms: u64,
     pub reconcile_interval_secs: u64,
-    pub chunking: ChunkingConfig,
+    pub initial_index: IndexConfigureParams,
 }
 
 /// 一个受控工作区的运行时设置。
@@ -57,8 +59,6 @@ pub struct WorkspaceSettings {
     pub root: WorkspaceRoot,
     pub default_depth: ProcessingDepth,
     pub allow_owner_write: bool,
-    /// 可选的工作区级向量开关：`Some(false)` 显式跳过向量化（仅建 FTS5），`None` 跟随 `default_depth`。
-    pub embed_enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -297,6 +297,10 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
     }
 
     let mut workspaces = Vec::with_capacity(config.workspaces.len());
+    let mut initial_index = IndexConfigureParams {
+        chunking: Some(config.rag.chunking.clamped()),
+        ..Default::default()
+    };
     let mut seen_ids = std::collections::HashSet::new();
 
     for workspace in config.workspaces {
@@ -316,6 +320,15 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
             )));
         }
 
+        if workspace.embed_enabled == Some(false) {
+            initial_index
+                .workspace_overrides
+                .push(WorkspaceIndexOverride {
+                    workspace_id: workspace.id.clone(),
+                    embed_enabled: Some(false),
+                    chunking: None,
+                });
+        }
         workspaces.push(WorkspaceSettings {
             root: WorkspaceRoot {
                 workspace_id: workspace.id,
@@ -324,7 +337,6 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
             },
             default_depth: parse_depth(&workspace.default_depth)?,
             allow_owner_write: workspace.allow_owner_write,
-            embed_enabled: workspace.embed_enabled,
         });
     }
 
@@ -350,7 +362,7 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
         watcher_enabled: config.watcher.enabled,
         debounce_ms: config.watcher.debounce_ms.max(50),
         reconcile_interval_secs: config.watcher.reconcile_interval_secs,
-        chunking: config.rag.chunking.clamped(),
+        initial_index,
     })
 }
 

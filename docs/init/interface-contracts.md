@@ -373,6 +373,8 @@ Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[]
 
 工作区的 `embed_enabled: false` 同时禁止新向量生成和使用已有向量。分区覆盖生效时，本机配置以 `embed_default` 记录原目录设置，`embed_enabled` 用于启动时的首次扫描。SQLite 只读适配器按 `vector_exclusions` 排除停用工作区，并在存在 `vector_binding` 记录时核对模型与维度。兼容性计数描述存量，停用分区不会删除已存向量。
 
+一体启动器在有非默认分块或向量停用规则时使用 `savaletd --index-stdin`，经子进程标准输入发送单个 `IndexConfigureParams` JSON 后关闭写端。上限 4 MiB。首次扫描前应用全局与分区分块规则，并合并 YAML 和分区中的停用目录。此通道拒绝 `embedding` 和 `embed_enabled: true`。数据面不直接读取控制面的分区存储。此后使用常规 `index.configure` 热更新。
+
 更改 `PATCH /api/admin/partitions/:id` 的 `rag_overrides` 后，以 `index.configure` 确认的工作区数计算 `index_synced`。返回 `false` 时提醒主人重试。启动配置写入失败返回 500 `INDEX_POLICY_NOT_PERSISTED`。向停用向量的分区添加目录时，必须在 `workspace.register` 触发首次扫描前确认该目录已停用向量，否则返回 503 `INDEX_POLICY_UNCONFIRMED` 并取消挂载。
 
 `GET /api/admin/knowledge-org` 的分区字段 `effective_embed_enabled` 表示分区策略允许至少一个目录使用向量，不代表全局模型已配置。返回的目录中，`embed_default` 仅用于预览恢复按目录后的策略。仅词法目录的召回测试将 `effective_params.search_mode` 固定为 `lexical`。同时指定分区和目录时，目录不属于该分区则返回 404 `WORKSPACE_NOT_FOUND`。

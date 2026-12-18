@@ -380,7 +380,7 @@ export function createKnowledgeOrgStore(
     };
 
     const changed = JSON.stringify(state) !== before;
-    if (shouldPersist && (syncOptions.persist === true || (changed && existsSync(filePath)))) {
+    if (shouldPersist && (syncOptions.persist ?? (changed && existsSync(filePath)))) {
       persist();
     }
   }

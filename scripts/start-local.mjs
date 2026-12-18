@@ -16,11 +16,13 @@ import process from "node:process";
 import { createInterface } from "node:readline";
 import {
   createEmbeddingBridgeServer,
+  createKnowledgeOrgStore,
   createModelRegistryStore,
   embeddingRuntime,
   createRagSettingsStore,
   createSavaletLogger,
   createServerFromConfig,
+  DEFAULT_RAG_CHUNKING,
   findConfigPath,
   loadAppConfig,
   loadDotEnvFiles,
@@ -76,13 +78,37 @@ function resolveSavaletdBinary(savaletLogger) {
   return { command: "cargo", prefixArgs: ["run", "--offline", ...profileArgs, "-p", "savaletd", "--"] };
 }
 
-function startSavaletd(config, configPath, savaletLogger, embedding) {
+// A new database is scanned before IPC is ready. Pass the same index.configure
+// fields as the server, without giving the daemon access to private TS stores.
+function startupIndexSettings(config, dataDir, ragSettings) {
+  const orgPath = process.env.SAVALET_KNOWLEDGE_ORG_PATH?.trim();
+  const org = createKnowledgeOrgStore({
+    file_path: orgPath ? resolve(cwd, orgPath) : join(dataDir, "knowledge-org.json"),
+  });
+  org.syncWithWorkspaces(config.workspaces, { persist: false });
+  const { chunking, workspace_overrides } = ragSettings.buildIndexConfigureParams(
+    config.workspaces, org.list().partitions,
+  );
+  const customChunks = Object.entries(DEFAULT_RAG_CHUNKING).some(([key, value]) => chunking[key] !== value);
+  const overrides = workspace_overrides
+    .filter(row => row.embed_enabled === false || row.chunking)
+    .map(row => ({
+      workspace_id: row.workspace_id,
+      ...(row.embed_enabled === false ? { embed_enabled: false } : {}),
+      ...(row.chunking ? { chunking: row.chunking } : {}),
+    }));
+  if (!customChunks && overrides.length === 0) return null;
+  return { ...(customChunks ? { chunking } : {}), workspace_overrides: overrides };
+}
+
+function startSavaletd(config, configPath, savaletLogger, embedding, initialIndex) {
   return new Promise((resolveReady, rejectReady) => {
     const bin = resolveSavaletdBinary(savaletLogger);
     const ipcPort = new URL(config.ipc.endpoint).port || "8788";
     const args = [...bin.prefixArgs];
     if (configPath) args.push("--config", configPath);
     args.push("--port", ipcPort);
+    if (initialIndex) args.push("--index-stdin");
 
     // Keep OS/build settings. Only the control plane needs model, search, parser and desktop credentials.
     const privateNames = new Set([config.llm.api_key_env, config.embedding.api_key_env,
@@ -106,7 +132,7 @@ function startSavaletd(config, configPath, savaletLogger, embedding) {
       env: daemonEnv,
       windowsHide: true,
       detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [initialIndex ? "pipe" : "ignore", "pipe", "pipe"],
     });
     daemonChild = child;
     daemonClosed = new Promise((resolveClosed) => child.once("close", resolveClosed));
@@ -121,6 +147,11 @@ function startSavaletd(config, configPath, savaletLogger, embedding) {
 
     let lastError = "";
     let lastStderr = "";
+    if (initialIndex) {
+      // Use a private pipe rather than putting per-directory settings in the command line.
+      child.stdin.on("error", error => { lastStderr = `发送初始索引设置失败：${error.message}`; });
+      child.stdin.end(JSON.stringify(initialIndex));
+    }
     const readyPrefix = "savaletd listening on ";
     createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
       if (line.trim().length > 0) {
@@ -162,7 +193,9 @@ function startSavaletd(config, configPath, savaletLogger, embedding) {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
-        const detail = lastError || lastStderr;
+        const detail = lastError.includes("未知参数: --index-stdin")
+          ? "数据服务版本过旧，无法在首次扫描前应用分区设置。请更新 Savalet 或运行 cargo build --release -p savaletd。"
+          : lastError || lastStderr;
         rejectReady(new Error(detail || `savaletd 提前退出（exit=${code ?? "null"}）`));
       }
     });
@@ -315,7 +348,8 @@ async function startLocal() {
   }
 
   startupStage = "启动 Rust 数据面";
-  const ipc = new URL(await startSavaletd(config, configPath, savaletLogger, embedding));
+  const initialIndex = startupIndexSettings(config, dataDir, ragSettings);
+  const ipc = new URL(await startSavaletd(config, configPath, savaletLogger, embedding, initialIndex));
   if (ipc.protocol !== "http:" || !isLoopbackHost(ipc.hostname) || !ipc.port ||
       ipc.username || ipc.password || ipc.pathname !== "/ipc/v1" || ipc.search || ipc.hash) {
     throw new Error("savaletd 返回了无效的回环 IPC 地址");
