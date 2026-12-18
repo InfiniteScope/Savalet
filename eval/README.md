@@ -5,6 +5,7 @@
 <a id="检索与-work-实测"></a>
 ## 检索、对话与 Work 实测
 
+- [Windows 工作台实测](runners/reports/workbench-2026-12-18.md)记录桌面端口回退与原窗口重试、首屏加载、分区列表、文件搜索、目录画像和插件交互。
 - [日常对话和外部客户端实测](runners/reports/conversation-2026-12-18.md)包含 13 道日常追问与 OpenCode、DSH 的偏好读取对照。`node eval/runners/run-chat.ts --live` 使用真实模型和合成上文，按配置计费。
 - 构建 `cargo build --offline --release -p savaletd` 后，运行 [`node eval/runners/run-embedding-switch.ts`](runners/run-embedding-switch.ts) 检查切换、重启、并发与旧库升级。使用隔离的临时目录、两个合成文档和回环测试服务。
 
