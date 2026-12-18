@@ -405,6 +405,46 @@ test("a failed default notes move restores the old live mount and preserves pers
   assert.equal(existsSync(join(customPath, note.rel_path)), false);
 });
 
+test("lexical-only partitions protect the initial scan and restore each root's original setting", async t => {
+  const events: string[] = [];
+  const { request, cwd, config, ipc, persisted } = await start(t, {
+    register(params) { events.push("register " + params.workspace_id); },
+  });
+  const mounted = config.workspaces.find(ws => ws.id === MOUNTED_ID)!;
+  const partition = (await request("GET", "/api/admin/knowledge-org")).body.partitions
+    .find(p => p.roots.some(r => r.workspace_id === MOUNTED_ID));
+  const path = join(cwd, "second");
+  mkdirSync(path);
+  const base = "/api/admin/partitions/" + partition.id;
+  const apply = (embed_enabled?: boolean) => request("PATCH", base, {
+    rag_overrides: embed_enabled === undefined ? null : { embed_enabled },
+  });
+  const setting = () => persisted().find(ws => ws.id === MOUNTED_ID)!;
+  mounted.embed_enabled = false;
+  assert.equal((await apply(true)).body.index_synced, true);
+  assert.equal(setting().embed_enabled, true);
+  assert.equal((await apply()).body.index_synced, true);
+  assert.equal(setting().embed_enabled, false);
+  assert.equal((await apply(false)).body.index_synced, true);
+  const configure = ipc.configureIndex!;
+  ipc.configureIndex = async () => ({ ok: true, applied_workspaces: 0 });
+  assert.equal((await request("POST", base + "/roots", { path })).status, 503);
+  assert.deepEqual(events, []);
+  ipc.configureIndex = async params => {
+    for (const w of params.workspace_overrides ?? []) events.push(`configure ${w.workspace_id} ${w.embed_enabled}`);
+    return configure(params);
+  };
+  const response = await request("POST", base + "/roots", { path });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const added = persisted().find(ws => ws.path === path)!;
+  assert.equal(added.embed_enabled, false);
+  assert.deepEqual(events.slice(0, 2), ["configure " + added.id + " false", "register " + added.id]);
+  assert.equal((await apply()).body.index_synced, true);
+  assert.equal(persisted().find(ws => ws.id === added.id)?.embed_enabled, true);
+  assert.equal(setting().embed_enabled, false);
+  assert.equal(setting().embed_default, undefined);
+});
+
 test("each import cancels a partially registered mount when the scan fails", async (t) => {
   const { request, live, cwd, config, localYaml, ipc } = await start(t, {
     register(params) { if (params.root_path.endsWith("fail")) throw new Error("test scan interrupted"); },

@@ -137,7 +137,7 @@ struct ChunkRow {
     visibility: String,
 }
 
-/// Clone once per input batch. Model, cost limits and output identity must
+/// Pin for an indexing pass. Model, cost limits and output identity must
 /// refer to the same configuration even while another thread changes models.
 #[derive(Clone, Default)]
 struct EmbeddingSnapshot {
@@ -145,7 +145,7 @@ struct EmbeddingSnapshot {
     local: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct IndexRuntimeSettings {
     embedding: EmbeddingSnapshot,
     default_chunking: ChunkingConfig,
@@ -204,6 +204,7 @@ impl SqliteIndex {
         {
             let conn = catalog.conn()?;
             migrate(&conn)?;
+            store_vector_binding(&conn, embedder.as_deref())?;
         }
         Ok(Self {
             catalog,
@@ -305,6 +306,7 @@ impl SqliteIndex {
             .runtime_settings
             .write()
             .map_err(|_| IndexError::Embedding("无法更新向量模型".into()))?;
+        store_vector_binding(&*self.catalog.conn()?, provider.as_deref())?;
         guard.embedding = EmbeddingSnapshot { provider, local };
         Ok(())
     }
@@ -316,18 +318,42 @@ impl SqliteIndex {
         self
     }
 
-    pub fn with_disabled_embed_workspaces(self, workspaces: HashSet<String>) -> Self {
-        if let Ok(mut guard) = self.runtime_settings.write() {
-            guard.disabled_embed_workspaces = workspaces;
+    pub fn with_disabled_embed_workspaces(
+        mut self,
+        workspaces: HashSet<String>,
+    ) -> Result<Self, IndexError> {
+        self.persist_exclusions(&workspaces)?;
+        self.runtime_settings
+            .get_mut()
+            .map_err(|_| IndexError::Embedding("无法更新向量策略".into()))?
+            .disabled_embed_workspaces = workspaces;
+        Ok(self)
+    }
+
+    // Offline readers must see the same exclusions after a clean shutdown.
+    // Keep compatible vectors intact so turning retrieval back on is reversible.
+    fn persist_exclusions(&self, disabled: &HashSet<String>) -> Result<(), IndexError> {
+        let mut conn = self.catalog.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vector_exclusions", [])?;
+        {
+            let mut insert =
+                tx.prepare("INSERT INTO vector_exclusions(workspace_id) VALUES (?)")?;
+            for id in disabled {
+                insert.execute([id])?;
+            }
         }
-        self
+        tx.commit()?;
+        Ok(())
     }
 
     /// 运行时热更新全局分块参数及工作区级覆盖（向量开关、独立分块），无需重启 `savaletd`。
-    pub fn configure(&self, params: &IndexConfigureParams) -> u32 {
-        let Ok(mut guard) = self.runtime_settings.write() else {
-            return 0;
-        };
+    pub fn configure(&self, params: &IndexConfigureParams) -> Result<u32, IndexError> {
+        let mut settings = self
+            .runtime_settings
+            .write()
+            .map_err(|_| IndexError::Embedding("无法更新向量策略".into()))?;
+        let mut guard = settings.clone();
         if let Some(chunking) = &params.chunking {
             guard.default_chunking = chunking.clamped();
         }
@@ -354,7 +380,11 @@ impl SqliteIndex {
             }
             applied = applied.saturating_add(1);
         }
-        applied
+        if guard.disabled_embed_workspaces != settings.disabled_embed_workspaces {
+            self.persist_exclusions(&guard.disabled_embed_workspaces)?;
+        }
+        *settings = guard;
+        Ok(applied)
     }
 
     fn effective_chunking(&self, workspace_id: &str) -> ChunkingConfig {
@@ -374,8 +404,19 @@ impl SqliteIndex {
     fn is_workspace_embed_disabled(&self, workspace_id: &str) -> bool {
         self.runtime_settings
             .read()
-            .ok()
-            .is_some_and(|guard| guard.disabled_embed_workspaces.contains(workspace_id))
+            .map(|guard| guard.disabled_embed_workspaces.contains(workspace_id))
+            .unwrap_or(true)
+    }
+
+    fn binding_current(&self, expected: &EmbeddingSnapshot, workspace_id: Option<&str>) -> bool {
+        let Ok(settings) = self.runtime_settings.read() else {
+            return false;
+        };
+        let (Some(current), Some(old)) = (&settings.embedding.provider, &expected.provider) else {
+            return false;
+        };
+        Arc::ptr_eq(current, old)
+            && !workspace_id.is_some_and(|id| settings.disabled_embed_workspaces.contains(id))
     }
 
     fn load_cached_parsed_text(
@@ -409,7 +450,8 @@ impl SqliteIndex {
     ) -> impl Iterator<Item = (&'a FileRecord, Result<(), IndexError>)> + 'a {
         let short_text =
             |f: &FileRecord| f.size_bytes <= SMALL_TEXT_BYTES && !is_rich_document_mime(&f.mime);
-        let batch_size = if self.embedding().provider.is_some() {
+        let embedding = self.embedding();
+        let batch_size = if embedding.provider.is_some() {
             EMBED_BATCH_SIZE
         } else {
             1
@@ -418,7 +460,6 @@ impl SqliteIndex {
             .chunks(batch_size)
             .flat_map(move |window| window.chunk_by(move |a, b| short_text(a) && short_text(b)))
             .flat_map(move |batch| {
-                let embedding = self.embedding();
                 let prepared: Vec<_> = batch
                     .iter()
                     .map(|f| self.prepare_file(workspace, f, &embedding))
@@ -429,7 +470,9 @@ impl SqliteIndex {
                     .flat_map(|p| p.chunks.iter().take(p.embed_limit).map(|c| c.text.as_str()))
                     .collect();
                 let provider = embedding.provider.as_deref();
-                let vectors = Self::embed_documents(provider, &inputs);
+                let vectors = Self::embed_documents(provider, &inputs, || {
+                    self.binding_current(&embedding, Some(&workspace.workspace_id))
+                });
                 let space = provider
                     .and_then(EmbeddingProvider::space_id)
                     .map(str::to_owned);
@@ -562,16 +605,20 @@ impl SqliteIndex {
     fn embed_documents(
         provider: Option<&dyn EmbeddingProvider>,
         texts: &[&str],
+        mut enabled: impl FnMut() -> bool,
     ) -> Vec<Option<Vec<f32>>> {
-        let Some(embedder) = provider else {
-            return Vec::new();
-        };
         let mut vectors = vec![None; texts.len()];
+        let Some(embedder) = provider else {
+            return vectors;
+        };
         let mut last_failed = false;
         'batches: for (group, slots) in texts
             .chunks(EMBED_BATCH_SIZE)
             .zip(vectors.chunks_mut(EMBED_BATCH_SIZE))
         {
+            if !enabled() {
+                break;
+            }
             match embedder.embed_batch(group) {
                 Ok(batch) if batch.len() == group.len() => {
                     for (slot, vector) in slots.iter_mut().zip(batch) {
@@ -584,6 +631,9 @@ impl SqliteIndex {
                 _ => {
                     last_failed = true;
                     for (slot, text) in slots.iter_mut().zip(group) {
+                        if !enabled() {
+                            break 'batches;
+                        }
                         match embedder.embed(text) {
                             Ok(vector) => {
                                 *slot = Some(vector);
@@ -779,6 +829,7 @@ impl SqliteIndex {
               JOIN files f ON f.file_id = c.file_id
               JOIN chunk_vectors v ON v.chunk_id = c.id
               WHERE f.index_state = 'indexed'
+                AND f.workspace_id NOT IN (SELECT workspace_id FROM vector_exclusions)
                 AND f.visibility IN ({}) AND v.dim = ?",
             placeholders(visible_scopes.len())
         );
@@ -806,6 +857,9 @@ impl SqliteIndex {
             return Err(unavailable());
         }
         let query_vector = embedder.embed_query(query)?;
+        if !self.binding_current(&binding, workspace_id) {
+            return Err(unavailable());
+        }
         if known.is_none() {
             from.push_str(" AND v.space_id = ?");
             values.push(Value::Text(
@@ -1707,6 +1761,31 @@ impl SearchEngine for SqliteIndex {
     }
 }
 
+// Only store the public identity needed by the read-only adapter. Standalone
+// bridges learn their identity at first use, so leave their binding unspecified.
+fn store_vector_binding(
+    conn: &Connection,
+    provider: Option<&dyn EmbeddingProvider>,
+) -> rusqlite::Result<()> {
+    let (space, dim) = match provider {
+        None => ("", 0),
+        Some(p) => match p.space_id() {
+            Some(space) => (space, p.dimensions() as i64),
+            None => {
+                conn.execute("DELETE FROM vector_binding", [])?;
+                return Ok(());
+            }
+        },
+    };
+    conn.execute(
+        "INSERT INTO vector_binding(id, space_id, dim) VALUES(1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET space_id=excluded.space_id, dim=excluded.dim
+         WHERE space_id<>excluded.space_id OR dim<>excluded.dim",
+        params![space, dim],
+    )?;
+    Ok(())
+}
+
 fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
     // 使用内存临时区，避免在存量大型索引库上建索引或排序时受宿主机 %TEMP% 权限/杀软文件锁干扰导致 SQLITE_CANTOPEN。
     conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
@@ -1737,6 +1816,16 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
             dim INTEGER NOT NULL,
             space_id TEXT NOT NULL DEFAULT '',
             vector BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS vector_exclusions (
+            workspace_id TEXT PRIMARY KEY NOT NULL
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS vector_binding (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            space_id TEXT NOT NULL,
+            dim INTEGER NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS parsed_documents (
@@ -2531,8 +2620,11 @@ mod tests {
         let catalog =
             Arc::new(SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap());
         let index = SqliteIndex::with_embedding(catalog, Arc::new(OfflineBridge)).unwrap();
-        let result =
-            SqliteIndex::embed_documents(index.embedding().provider.as_deref(), &["a", "b", "c"]);
+        let result = SqliteIndex::embed_documents(
+            index.embedding().provider.as_deref(),
+            &["a", "b", "c"],
+            || true,
+        );
         assert_eq!(result, vec![None; 3]);
     }
 
@@ -2564,11 +2656,70 @@ mod tests {
         let mut inputs = vec!["normal"; EMBED_BATCH_SIZE + 2];
         inputs[EMBED_BATCH_SIZE] = "missing";
         inputs[EMBED_BATCH_SIZE + 1] = "last";
-        let output = SqliteIndex::embed_documents(index.embedding().provider.as_deref(), &inputs);
+        let output =
+            SqliteIndex::embed_documents(index.embedding().provider.as_deref(), &inputs, || true);
         assert_eq!(output.len(), inputs.len());
         assert_eq!(output[EMBED_BATCH_SIZE - 1], Some(vec![1.]));
         assert_eq!(output[EMBED_BATCH_SIZE], None);
         assert_eq!(output[EMBED_BATCH_SIZE + 1], Some(vec![2.]));
+    }
+
+    #[test]
+    fn workspace_exclusions_pause_queries_and_remaining_document_batches_without_losing_vectors() {
+        let fixture = Fixture::new(
+            Some(Arc::new(HashingEmbedding::new(64).unwrap())),
+            DEFAULT_MAX_SLICE_LINES,
+        );
+        let index = &fixture.index;
+        let binding = index.embedding();
+        let toggle = |enabled: bool| {
+            index
+                .configure(&IndexConfigureParams {
+                    workspace_overrides: vec![savalet_protocol::WorkspaceIndexOverride {
+                        workspace_id: "ws_public".into(),
+                        embed_enabled: Some(enabled),
+                        chunking: None,
+                    }],
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let mut calls = 0;
+        let result = SqliteIndex::embed_documents(
+            binding.provider.as_deref(),
+            &["test"; EMBED_BATCH_SIZE * 3],
+            || {
+                calls += 1;
+                if calls == 2 {
+                    assert_eq!(toggle(false), 1);
+                }
+                index.binding_current(&binding, Some("ws_public"))
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(result.len(), EMBED_BATCH_SIZE * 3);
+        assert_eq!(result.iter().flatten().count(), EMBED_BATCH_SIZE);
+        let public = ["blog-public".to_string()];
+        for ws in [None, Some("ws_public")] {
+            assert!(
+                index
+                    .search_vector(&public, ws, "Tarjan", 3, Some(0.0))
+                    .is_err()
+            );
+        }
+        let both = ["blog-public".to_string(), "owner-private".to_string()];
+        let mixed = index
+            .search_vector(&both, None, "私有笔记", 3, Some(0.0))
+            .unwrap();
+        assert!(!mixed.is_empty());
+        assert!(mixed.iter().all(|(c, _)| c.workspace_id == "ws_private"));
+        assert_eq!(toggle(true), 1);
+        assert!(
+            !index
+                .search_vector(&public, None, "Tarjan", 3, Some(0.0))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

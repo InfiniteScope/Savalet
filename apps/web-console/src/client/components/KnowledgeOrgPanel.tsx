@@ -82,13 +82,7 @@ function PartitionRagOverrideBox({
     ov?.include_in_default_search !== false,
   );
   const [embedMode, setEmbedMode] = useState<"default" | "on" | "off">(
-    typeof ov?.embed_enabled === "boolean"
-      ? ov.embed_enabled
-        ? "on"
-        : "off"
-      : partition.effective_embed_enabled === false
-        ? "off"
-        : "default",
+    typeof ov?.embed_enabled === "boolean" ? ov.embed_enabled ? "on" : "off" : "default",
   );
   const [searchMode, setSearchMode] = useState<"" | SearchMode>(ov?.search_mode ?? "");
   const [topK, setTopK] = useState<string>(ov?.top_k !== undefined ? String(ov.top_k) : "");
@@ -111,15 +105,7 @@ function PartitionRagOverrideBox({
   useEffect(() => {
     const nextOv = partition.rag_overrides;
     setIncludeDefault(nextOv?.include_in_default_search !== false);
-    setEmbedMode(
-      typeof nextOv?.embed_enabled === "boolean"
-        ? nextOv.embed_enabled
-          ? "on"
-          : "off"
-        : partition.effective_embed_enabled === false
-          ? "off"
-          : "default",
-    );
+    setEmbedMode(typeof nextOv?.embed_enabled === "boolean" ? nextOv.embed_enabled ? "on" : "off" : "default");
     setSearchMode(nextOv?.search_mode ?? "");
     setTopK(nextOv?.top_k !== undefined ? String(nextOv.top_k) : "");
     setAdjacent(nextOv?.adjacent_chunks !== undefined ? String(nextOv.adjacent_chunks) : "");
@@ -206,7 +192,7 @@ function PartitionRagOverrideBox({
             <div className="korg-seg-3">
               {(
                 [
-                  ["default", "默认"],
+                  ["default", "按目录"],
                   ["on", "开启向量"],
                   ["off", "仅词法"],
                 ] as const
@@ -329,7 +315,9 @@ function PartitionRagOverrideBox({
           </label>
 
           <p className="korg-rag-note">
-            仅对后续文档生效；存量文档请点上方「全量重建」。
+            {embedMode === "off" ? "保存后只用关键词检索，暂停使用已存向量。" :
+              embedMode === "default" ? "沿用各目录的向量设置。" : "保存后可复用当前模型的向量。"}
+            更改分块规则后，已有资料需手动重建索引。
           </p>
 
           <div className="korg-rag-actions">
@@ -695,7 +683,7 @@ export function KnowledgeOrgPanel({
                 () => onUpdatePartition(selectedPartition.id, { rag_overrides: nextOverrides }),
                 nextOverrides
                   ? "已保存该分区的检索与分块覆盖设置。"
-                  : "已清空分区覆写，恢复继承全局设置。",
+                  : "已恢复目录与全局设置。",
               )
             }
           />

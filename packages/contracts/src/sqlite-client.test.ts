@@ -470,6 +470,17 @@ test("offline searches check the model, dimension and scope before sending any t
   assert.equal(await search("alpha", 3), "lexical");
   assert.deepEqual(requests, []);
   assert.equal(await search("alpha", 4, "ws_blog"), "vector");
+  update(`CREATE TABLE vector_exclusions (workspace_id TEXT PRIMARY KEY NOT NULL);
+          INSERT INTO vector_exclusions VALUES ('ws_blog')`);
+  assert.equal(await search(), "lexical");
+  update(`DELETE FROM vector_exclusions;
+          CREATE TABLE vector_binding (id INTEGER PRIMARY KEY, space_id TEXT, dim INTEGER);
+          INSERT INTO vector_binding VALUES(1, '', 0)`);
+  assert.equal(await search(), "lexical"); // saved local target predates a system-wide disable
+  update(`UPDATE vector_binding SET space_id='${space}', dim=3`);
+  assert.equal(await search(), "lexical");
+  assert.deepEqual(requests, [4]);
+  update("UPDATE vector_binding SET dim=4");
   changeDuringFetch = true;
   assert.equal(await search(), "lexical");
   assert.deepEqual(requests, [4, 4]);

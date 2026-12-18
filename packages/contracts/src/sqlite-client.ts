@@ -840,6 +840,16 @@ export function createSqliteReadonlySavaletdClient(
                WHERE v.space_id = ? AND f.index_state = 'indexed'
                  AND f.visibility IN (${placeholders(scopes.length)})`;
     const args: Array<string | number> = [spaceId, ...scopes];
+    if (tableExists(db, "vector_binding")) {
+      const active = db.prepare("SELECT space_id, dim FROM vector_binding WHERE id=1").get();
+      if (active && (active.space_id !== spaceId || (dimensions !== undefined && dimensions !== active.dim))) {
+        return null;
+      }
+      if (active && dimensions === undefined) dimensions = Number(active.dim);
+    }
+    if (tableExists(db, "vector_exclusions")) {
+      sql += " AND f.workspace_id NOT IN (SELECT workspace_id FROM vector_exclusions)";
+    }
     if (workspaceId) {
       sql += " AND f.workspace_id = ?";
       args.push(workspaceId);

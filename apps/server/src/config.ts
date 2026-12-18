@@ -51,6 +51,8 @@ export interface WorkspaceConfig {
   allow_owner_write: boolean;
   /** 可选的工作区级向量化开关：`false` 显式跳过向量生成，仅走 FTS5 词法索引。 */
   embed_enabled?: boolean;
+  /** Original per-directory preference while a partition overrides embed_enabled for startup. */
+  embed_default?: boolean;
 }
 
 export interface LlmConfig {
@@ -583,6 +585,7 @@ function normalizeWorkspaces(value: unknown): WorkspaceConfig[] {
       default_depth: ALLOWED_DEPTHS.find(value => value === depth) ?? "deep-index",
       allow_owner_write: booleanOf(item.allow_owner_write, false),
       ...(embedEnabled !== undefined ? { embed_enabled: embedEnabled } : {}),
+      ...(typeof item.embed_default === "boolean" ? { embed_default: item.embed_default } : {}),
     });
   }
   return workspaces;

@@ -694,13 +694,16 @@ export async function updateKnowledgePartition(
     rag_overrides?: PartitionRagOverrides | null;
   },
 ): Promise<KnowledgePartitionInfo> {
-  const payload = await requestJson<{ partition: KnowledgePartitionInfo }>(
+  const payload = await requestJson<{ partition: KnowledgePartitionInfo; index_synced?: boolean }>(
     `/api/admin/partitions/${encodeURIComponent(partitionId)}`,
     {
       method: "PATCH",
       body: JSON.stringify(input),
     },
   );
+  if (payload.index_synced === false) {
+    throw new Error("分区设置已保存，但数据服务尚未确认。请检查服务并重新保存，再执行扫描。");
+  }
   return payload.partition;
 }
 

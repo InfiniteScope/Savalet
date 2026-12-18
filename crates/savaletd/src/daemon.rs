@@ -210,7 +210,7 @@ impl Daemon {
                 allow_local_limits,
             ))
             .with_chunking_config(config.chunking.clone())
-            .with_disabled_embed_workspaces(disabled_embed_workspaces),
+            .with_disabled_embed_workspaces(disabled_embed_workspaces)?,
         );
 
         let mut workspaces = BTreeMap::new();
@@ -560,7 +560,7 @@ impl Daemon {
                     self.index
                         .replace_embedding(provider, allow_local_limits(profile))?;
                 }
-                let applied_workspaces = self.index.configure(&params);
+                let applied_workspaces = self.index.configure(&params)?;
                 to_value(IndexConfigureResult {
                     ok: true,
                     applied_workspaces,

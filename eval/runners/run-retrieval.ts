@@ -113,8 +113,9 @@ async function run() {
   };
   let requests = 0, inputs = 0, failures = 0;
   const bridge = createEmbeddingBridgeServer({
-    config: normalizeAppConfig({ embedding }), env: {},
+    config: normalizeAppConfig({ embedding }, {}), env: {},
     async fetch_impl(url, options) {
+      if (String(url) !== embedding.base_url + "/embeddings") throw new Error("Unexpected benchmark upstream");
       const { input } = JSON.parse(String(options?.body));
       requests++;
       inputs += Array.isArray(input) ? input.length : 1;

@@ -15,7 +15,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createHttpSavaletdClient, type SavaletdClient } from "@savalet/contracts";
+import { createHttpSavaletdClient, createSqliteReadonlySavaletdClient, type SavaletdClient } from "@savalet/contracts";
 
 const root = resolve(import.meta.dirname, "../..");
 const exe = process.platform === "win32" ? "savaletd.exe" : "savaletd";
@@ -56,7 +56,7 @@ async function listen(server: Server) {
 }
 
 let origin: string;
-let ipc: SavaletdClient;
+let ipc!: SavaletdClient; // assigned only after the launcher reports the actual listener
 let child: ChildProcess | undefined;
 async function start() {
   let log = "";
@@ -91,7 +91,7 @@ async function stop() {
 }
 
 async function call(method: string, path = "", payload?: object) {
-  const res = await fetch(origin + base + path, {
+  const res = await fetch(origin + (path.startsWith("/api/") ? path : base + path), {
     method, headers: { authorization: "Bearer " + auth, "content-type": "application/json", origin },
     signal: AbortSignal.timeout(10_000),
     ...(payload ? { body: JSON.stringify(payload) } : {}),
@@ -180,8 +180,40 @@ workspaces:
   await start();
   await rebuild();
   await check("initial", "vector", [2, 0, 0]);
+  const partition = (await call("GET", "/api/admin/knowledge-org")).partitions
+    .find((p: { scope: string }) => p.scope === scope.visible_scopes[0]);
+  const setOverride = async (value: boolean | null) => {
+    const result = await call("PATCH", "/api/admin/partitions/" + partition.id, {
+      rag_overrides: value === null ? null : { embed_enabled: value },
+    });
+    assert.equal(result.index_synced, true);
+  };
+  const staleClient = createSqliteReadonlySavaletdClient({
+    sqlite_path: join(home, "data/swap.sqlite"),
+    embedding: { url: endpoint + "/embeddings", model: "alpha", dimensions: 2 },
+  });
+  const verifyNoQuery = async (client: SavaletdClient) => {
+    const before = trace.length;
+    const response = await client.searchIndex({ visible_scopes: scope.visible_scopes, query: "APPLE",
+      mode: "vector", vector_min_score: 0, top_k: 2, include_diagnostics: true });
+    assert.equal(response.diagnostics?.vector_available, false);
+    assert.equal(response.diagnostics?.effective_mode, "lexical");
+    assert.deepEqual(response.hits.map(hit => hit.title), ["APPLE ORCHARD"]);
+    assert.equal(trace.length, before);
+  };
+  await setOverride(false);
+  await check("lexical partition", "lexical", [2, 0, 0]);
+  await verifyNoQuery(ipc);
+  await verifyNoQuery(staleClient);
+  await stop();
+  await verifyNoQuery(staleClient);
+  await start();
+  await check("lexical restart", "lexical", [2, 0, 0]);
+  await setOverride(null);
+  await check("partition restored", "vector", [2, 0, 0]);
   await save("bravo", 2);
   await check("same width", "lexical", [0, 2, 0]);
+  await verifyNoQuery(staleClient);
   await save("alpha", 2);
   await check("reuse", "vector", [2, 0, 0]);
 

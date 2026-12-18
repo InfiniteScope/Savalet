@@ -368,6 +368,9 @@ function serializeWorkspaceYaml(workspace: WorkspaceConfig): string {
   if (typeof workspace.embed_enabled === "boolean") {
     lines.push(`    embed_enabled: ${workspace.embed_enabled ? "true" : "false"}`);
   }
+  if (typeof workspace.embed_default === "boolean") {
+    lines.push(`    embed_default: ${workspace.embed_default ? "true" : "false"}`);
+  }
   return lines.join("\n");
 }
 
@@ -1238,13 +1241,13 @@ export async function createSavaletServer(
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
       const { partitions } = knowledgeOrg.list();
       const params = ragSettings.buildIndexConfigureParams(config.workspaces, partitions);
-      await options.ipc.configureIndex(params);
-      return true;
+      const result = await options.ipc.configureIndex(params);
+      return result.ok && result.applied_workspaces === (params.workspace_overrides?.length ?? 0);
     } catch {
       return false;
     }
   }
-  void syncIndexConfigure();
+  await syncIndexConfigure();
 
   const createRerankExecutor = () => {
     const target = modelRegistry.getActiveRerankTarget();
@@ -4323,6 +4326,10 @@ export async function createSavaletServer(
       }
       // 与分区已有目录共享完全相同的 visibility（partition.scope），
       // 从而让增量扫描、RAG 检索与统一 corpus_profile 自然聚合该分区下全部目录。
+      const override = targetPartition.rag_overrides?.embed_enabled;
+      const rootIds = new Set(targetPartition.roots.map(r => r.workspace_id));
+      const existingRoots = config.workspaces.filter(w => rootIds.has(w.id));
+      const inheritOff = existingRoots.length > 0 && existingRoots.every(w => w.embed_enabled === false);
       const workspace: WorkspaceConfig = {
         id: workspaceId,
         name: rootName,
@@ -4330,7 +4337,21 @@ export async function createSavaletServer(
         visibility: targetPartition.scope,
         default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
+        ...(typeof override === "boolean" ? { embed_enabled: override, embed_default: true } :
+          inheritOff ? { embed_enabled: false } : {}),
       };
+      // workspace.register starts the first scan before returning. A later sync would already
+      // have sent the first batch from a lexical-only partition to the configured provider.
+      if (workspace.embed_enabled === false) {
+        const configured = await options.ipc.configureIndex?.({
+          workspace_overrides: [{ workspace_id: workspace.id, embed_enabled: false }],
+        }).catch(() => null);
+        if (!configured?.ok || configured.applied_workspaces !== 1) {
+          return sendFailure(res, 503, "INDEX_POLICY_UNCONFIRMED", {
+            detail: "数据服务未确认仅词法设置，已取消添加目录。请检查服务后重试。",
+          });
+        }
+      }
       const scan = await registerImport(res, workspace);
       if (!scan) return;
       config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
@@ -4552,24 +4573,30 @@ export async function createSavaletServer(
               : {}),
             ...(ragOverridesInput !== undefined ? { rag_overrides: ragOverridesInput } : {}),
           });
+          let indexSynced: boolean | undefined;
           if (hasRagOverridesField) {
             const nextEmbed = partition.rag_overrides?.embed_enabled;
-            let workspacesMutated = false;
             const rootIds = new Set(partition.roots.map((r) => r.workspace_id));
-            if (typeof nextEmbed === "boolean") {
-              for (const ws of config.workspaces) {
-                if (rootIds.has(ws.id) && ws.embed_enabled !== nextEmbed) {
-                  ws.embed_enabled = nextEmbed;
-                  workspacesMutated = true;
-                }
+            const nextWorkspaces = config.workspaces.map(ws => {
+              if (!rootIds.has(ws.id)) return ws;
+              if (typeof nextEmbed === "boolean") {
+                if (ws.embed_default !== undefined && ws.embed_enabled === nextEmbed) return ws;
+                return { ...ws, embed_enabled: nextEmbed, embed_default: ws.embed_default ?? ws.embed_enabled ?? true };
+              } else if (ws.embed_default !== undefined) {
+                const { embed_default, ...original } = ws;
+                return { ...original, embed_enabled: embed_default };
               }
-            }
-            if (workspacesMutated) {
-              persistLocalWorkspaces(localConfigPath, config.workspaces);
-            }
-            await syncIndexConfigure();
+              return ws;
+            });
+            const changed = nextWorkspaces.some((w, i) => w !== config.workspaces[i]);
+            const persisted = !changed || persistLocalWorkspaces(localConfigPath, nextWorkspaces);
+            if (changed && persisted) config.workspaces = nextWorkspaces;
+            indexSynced = await syncIndexConfigure();
+            if (!persisted) return sendFailure(res, 500, "INDEX_POLICY_NOT_PERSISTED", {
+              detail: "分区设置已更新，但未能写入启动配置。请检查本机配置文件的写入权限并重试。",
+            });
           }
-          sendJson(res, 200, { partition });
+          sendJson(res, 200, { partition, index_synced: indexSynced });
         } catch (error) {
           sendKnowledgeOrgError(res, error);
         }

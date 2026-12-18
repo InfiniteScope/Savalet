@@ -371,6 +371,10 @@ Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[]
 
 `chunk_vectors` 按 `space_id` 与 `dim` 同时匹配。本地哈希使用 `hashing-v1`，桥接模型按协议、规范化服务地址和模型名计算 128 位摘要，不包含密钥字段。检索先检查作用域内是否有匹配向量，取回查询向量后再次核对。旧行保留空标记，使用词法检索。状态统计仅计已索引文件的已存向量，依次统计匹配、其他模型或维度、未标记。主人专用的 `GET /api/admin/models/embedding/status` 返回保存时间、模式、应用状态和工作区计数。无法确认运行配置时 `applied` 为 `null`，旧服务缺少统计时返回 503 `EMBEDDING_STATUS_UNAVAILABLE`。
 
+工作区的 `embed_enabled: false` 同时禁止新向量生成和使用已有向量。分区覆盖生效时，本机配置以 `embed_default` 记录原目录设置，`embed_enabled` 用于启动时的首次扫描。SQLite 只读适配器按 `vector_exclusions` 排除停用工作区，并在存在 `vector_binding` 记录时核对模型与维度。兼容性计数描述存量，停用分区不会删除已存向量。
+
+更改 `PATCH /api/admin/partitions/:id` 的 `rag_overrides` 后，以 `index.configure` 确认的工作区数计算 `index_synced`。返回 `false` 时提醒主人重试。启动配置写入失败返回 500 `INDEX_POLICY_NOT_PERSISTED`。向停用向量的分区添加目录时，必须在 `workspace.register` 触发首次扫描前确认该目录已停用向量，否则返回 503 `INDEX_POLICY_UNCONFIRMED` 并取消挂载。
+
 向量桥与只读客户端共用查询预处理。设置页探测和向量桥都验证每个分量可表示为有限 `f32`、维度为 1–8192 且同批一致。运行时采用已配置的维度，服务返回不同维度时回退词法。测试票据对应的维度被改动时保存返回 409 `EMBEDDING_TEST_STALE`。
 
 只有向量桥负责兼容拒绝批量格式的上游，先用单条确认，再限制为 4 路并发。鉴权、配额、网络故障及无效响应不触发逐条重试。Rust 收到桥失败后保留词法索引。
