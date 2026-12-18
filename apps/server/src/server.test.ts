@@ -2376,6 +2376,51 @@ test("local workspace inspect previews directory files without registering or in
   assert.equal(registered, 0);
 });
 
+test("closing the server drains an in-progress directory profile before releasing its data directory", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "savalet-profile-close-"));
+  const notesRoot = join(root, "notes");
+  const library = join(root, "library");
+  mkdirSync(notesRoot);
+  mkdirSync(library);
+  const ipc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
+  const catalogSummary = ipc.catalogSummary!;
+  let started = false;
+  let finished = false;
+  let release!: () => void;
+  const snapshot = new Promise<void>(resolve => { release = resolve; });
+  ipc.catalogSummary = async params => {
+    if (params.include_snapshot) {
+      started = true;
+      await snapshot;
+      finished = true;
+    }
+    return catalogSummary(params);
+  };
+  const { base, server } = await startServer(t, {
+    ipc, notesRoot, configPath: join(root, "savalet.local.yaml"),
+    knowledge_org_path: join(root, "knowledge-org.json"),
+  });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  try {
+    const res = await postJson(base, "/api/admin/partitions", { name: "资料", path: library },
+      { Authorization: `Bearer ${OWNER_TOKEN}` });
+    assert.equal(res.status, 200);
+    for (let i = 0; i < 100 && !started; i++) await delay(10);
+    assert.equal(started, true);
+    const closing = server.close();
+    assert.equal(server.close(), closing);
+    let closed = false;
+    void closing.then(() => { closed = true; });
+    await delay(20);
+    assert.equal(closed, false);
+    release();
+    await closing;
+    assert.equal(finished, true);
+  } finally {
+    release();
+  }
+});
+
 test("knowledge partitions and groups support multi-root mounting, partition-scoped catalog/chat, and display-only grouping", async (t) => {
   const { writeFileSync } = await import("node:fs");
   const tempBase = mkdtempSync(join(tmpdir(), "savalet-knowledge-org-"));
@@ -2393,9 +2438,6 @@ test("knowledge partitions and groups support multi-root mounting, partition-sco
   writeFileSync(join(stagingDir, "draft2.md"), "# Draft 2\n", "utf8");
   writeFileSync(join(npmSafeDir, "README.md"), "# npm-safe\n", "utf8");
   writeFileSync(join(dailyDir, "README.md"), "# DailyLikeTrees\n", "utf8");
-  t.after(() => {
-    rmSync(tempBase, { recursive: true, force: true });
-  });
 
   const dynamicFiles: FileRecord[] = [];
   const registeredVisibilities = new Map<string, string>();
@@ -2445,6 +2487,8 @@ test("knowledge partitions and groups support multi-root mounting, partition-sco
   });
   const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
 
+  // Test hooks run in registration order. Close the server before deleting the parent of notesRoot.
+  t.after(() => rmSync(tempBase, { recursive: true, force: true }));
   // 1. 创建分组“开源项目”
   const grpRes = await postJson(base, "/api/admin/groups", { name: "开源项目" }, headers);
   assert.equal(grpRes.status, 200);
@@ -2586,15 +2630,13 @@ test("server mode forbids knowledge group and partition mutations", async (t) =>
   const targetDir = join(tempBase, "target");
   mkdirSync(notesRoot, { recursive: true });
   mkdirSync(targetDir, { recursive: true });
-  t.after(() => {
-    rmSync(tempBase, { recursive: true, force: true });
-  });
   const config = makeConfig(notesRoot, { deployment: { mode: "server" } });
   const { base } = await startServer(t, {
     notesRoot,
     config,
     knowledge_org_path: join(tempBase, "knowledge-org.json"),
   });
+  t.after(() => rmSync(tempBase, { recursive: true, force: true }));
   const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
 
   const getRes = await fetch(`${base}/api/admin/knowledge`, { headers });
@@ -2620,9 +2662,6 @@ test("structured logger persists redacted JSONL logs and exposes owner-only /api
   const notesRoot = join(tempBase, "notes");
   const logDir = join(tempBase, "logs");
   mkdirSync(notesRoot, { recursive: true });
-  t.after(() => {
-    rmSync(tempBase, { recursive: true, force: true });
-  });
 
   const savaletLogger = createSavaletLogger({
     log_dir: logDir,
@@ -2639,6 +2678,7 @@ test("structured logger persists redacted JSONL logs and exposes owner-only /api
     savalet_logger: savaletLogger,
     knowledge_org_path: join(tempBase, "knowledge-org.json"),
   });
+  t.after(() => rmSync(tempBase, { recursive: true, force: true }));
   const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
 
   // 公开访客禁止读取日志

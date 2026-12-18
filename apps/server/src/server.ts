@@ -1341,6 +1341,31 @@ export async function createSavaletServer(
   }> | null = null;
   let lastAutoProfileSyncAt = 0;
   let serverClosed = false;
+  const profileJobs = new Set<Promise<unknown>>();
+
+  function trackProfileJob(job: Promise<unknown>): void {
+    profileJobs.add(job);
+    const finish = () => { profileJobs.delete(job); };
+    void job.then(finish, finish);
+  }
+
+  function scheduleCorpusProfile(ctx: RequestContext, id: string, scope: string): boolean {
+    if (serverClosed || !services.corpus_profile) return false;
+    trackProfileJob(services.corpus_profile.getOrCompile(ctx, id, scope));
+    return true;
+  }
+
+  async function drainProfileJobs(): Promise<void> {
+    if (!profileJobs.size) return;
+    // Give local cache writes time to finish without holding shutdown open on a remote model.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, 1500); });
+    try {
+      await Promise.race([Promise.allSettled(profileJobs), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   const isReadableProfileTextLike = (relPath: string, mime: string): boolean => {
     if (
@@ -1599,6 +1624,7 @@ export async function createSavaletServer(
     })();
 
     profileSyncInFlight = work;
+    trackProfileJob(work);
     try {
       return await work;
     } finally {
@@ -3794,13 +3820,7 @@ export async function createSavaletServer(
         workspace_id: workspace.id,
         persisted,
       });
-      const profileCompiling = Boolean(services.corpus_profile);
-      if (services.corpus_profile) {
-        // 用户确认挂载后异步启动目录画像编译，让目录结构与风格观察立即可用。
-        void services.corpus_profile
-          .getOrCompile(ctx, workspace.id, workspace.visibility)
-          .catch(() => undefined);
-      }
+      const profileCompiling = scheduleCorpusProfile(ctx, workspace.id, workspace.visibility);
       sendJson(res, 200, {
         workspace: {
           id: workspace.id,
@@ -4257,12 +4277,7 @@ export async function createSavaletServer(
         { workspace_id: workspace.id, partition_id: partition.id },
         decisionOf(true, "ALLOWED"),
       );
-      const profileCompiling = Boolean(services.corpus_profile);
-      if (services.corpus_profile) {
-        void services.corpus_profile
-          .getOrCompile(ctx, partition.id, partition.scope)
-          .catch(() => undefined);
-      }
+      const profileCompiling = scheduleCorpusProfile(ctx, partition.id, partition.scope);
       sendJson(res, 200, {
         partition,
         scan,
@@ -4372,12 +4387,7 @@ export async function createSavaletServer(
         { workspace_id: workspace.id, partition_id: partitionId },
         decisionOf(true, "ALLOWED"),
       );
-      const profileCompiling = Boolean(services.corpus_profile);
-      if (services.corpus_profile) {
-        void services.corpus_profile
-          .getOrCompile(ctx, updatedPartition.id, updatedPartition.scope)
-          .catch(() => undefined);
-      }
+      const profileCompiling = scheduleCorpusProfile(ctx, updatedPartition.id, updatedPartition.scope);
       knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
       scheduleAutoProfileSync(1500);
       sendJson(res, 200, {
@@ -4454,11 +4464,7 @@ export async function createSavaletServer(
         { workspace_id: workspaceId, partition_id: partitionId },
         decisionOf(true, "ALLOWED"),
       );
-      if (services.corpus_profile) {
-        void services.corpus_profile
-          .getOrCompile(ctx, updatedPartition.id, updatedPartition.scope)
-          .catch(() => undefined);
-      }
+      scheduleCorpusProfile(ctx, updatedPartition.id, updatedPartition.scope);
       knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
       sendJson(res, 200, {
         partition: updatedPartition,
@@ -4510,12 +4516,7 @@ export async function createSavaletServer(
           });
           results.push({ workspace_id: root.workspace_id, ...result });
         }
-        const profileCompiling = Boolean(services.corpus_profile);
-        if (services.corpus_profile) {
-          void services.corpus_profile
-            .getOrCompile(ctx, targetPartition.id, targetPartition.scope)
-            .catch(() => undefined);
-        }
+        const profileCompiling = scheduleCorpusProfile(ctx, targetPartition.id, targetPartition.scope);
         knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
         scheduleAutoProfileSync(1500);
         sendJson(res, 200, {
@@ -7579,6 +7580,7 @@ export async function createSavaletServer(
   server.requestTimeout = 180_000;
   server.headersTimeout = 20_000;
 
+  let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
     server,
     config,
@@ -7605,7 +7607,8 @@ export async function createSavaletServer(
       discovery?.start();
       return address;
     },
-    async close(): Promise<void> {
+    close(): Promise<void> {
+      if (closing) return closing;
       serverClosed = true;
       discovery?.close();
       if (profileSyncTimer) {
@@ -7620,14 +7623,17 @@ export async function createSavaletServer(
           // ignore
         }
       }
-      await new Promise<void>((resolve, reject) => {
+      closing = new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) reject(error);
           else resolve();
         });
         server.closeAllConnections?.();
+      }).then(async () => {
+        serverUrl = null;
+        await drainProfileJobs();
       });
-      serverUrl = null;
+      return closing;
     },
   };
   return instance;
