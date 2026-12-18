@@ -120,6 +120,84 @@ function makeIpc() {
   return createMockSavaletdClient({ files: FILES, evidences: EVIDENCES, changes: CHANGES });
 }
 
+test("simultaneous authorized readers share one compilation for the current snapshot", { timeout: 5000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-corpus-parallel-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ipc = makeIpc();
+  const summary = ipc.catalogSummary!, list = ipc.listCatalog, slice = ipc.sliceDocument;
+  const gate = Promise.withResolvers<void>();
+  const callers = 8;
+  let snapshots = 0, catalogs = 0, slices = 0;
+  ipc.catalogSummary = async params => {
+    if (++snapshots === callers) gate.resolve();
+    await gate.promise;
+    return summary(params);
+  };
+  ipc.listCatalog = params => { catalogs++; return list(params); };
+  ipc.sliceDocument = params => { slices++; return slice(params); };
+  const llm = new MockLlmGateway({ handler: () => ({ text: JSON.stringify({ summary: "协作笔记" }) }) });
+  const service = createCorpusProfileService({ ipc, llm, data_dir: dir });
+  const profiles = await Promise.all(Array.from({ length: callers }, (_, i) =>
+    service.getOrCompile({ ...guestCtx(), request_id: "request_" + i }, "ws_blog", "blog-public")));
+  for (const profile of profiles) assert.equal(profile?.summary, "协作笔记");
+  assert.deepEqual({ calls: llm.callCount, catalogs, slices }, { calls: 1, catalogs: 1, slices: 2 });
+  assert.equal(snapshots, callers + 1, "check each read plus one final snapshot");
+});
+
+test("in-flight profiles do not authorize readers, block exports or overwrite newer snapshots", { timeout: 5000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-corpus-flight-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const files = FILES.map(file => ({ ...file }));
+  const ipc = createMockSavaletdClient({ files, changes: [], evidences: EVIDENCES });
+  const started = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  let first = true;
+  const llm = new MockLlmGateway({ handler: async () => {
+    if (first) {
+      first = false;
+      started.resolve();
+      await proceed.promise;
+      return { text: JSON.stringify({ summary: "旧内容" }) };
+    }
+    return { text: JSON.stringify({ summary: "新内容" }) };
+  } });
+  const service = createCorpusProfileService({ ipc, llm, data_dir: dir });
+  const stale = service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+  await started.promise;
+  try {
+    const denied = guestCtx();
+    denied.viewer.visible_scopes = ["owner-private"];
+    assert.equal(await service.getOrCompile(denied, "ws_blog", "blog-public"), null);
+    assert.equal(await service.readCurrent(guestCtx(), "ws_blog", "blog-public", ["ws_blog"]), null);
+    files[0]!.content_hash = "changed-during-generation";
+    const updated = await service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+    assert.equal(updated?.summary, "新内容");
+  } finally {
+    proceed.resolve();
+  }
+  assert.equal((await stale)?.state, "stale");
+  const current = await service.readCurrent(guestCtx(), "ws_blog", "blog-public", ["ws_blog"]);
+  assert.equal(current?.summary, "新内容");
+  assert.equal(llm.callCount, 2);
+});
+
+test("a failed generation releases its snapshot so the next reader can retry", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-corpus-retry-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let online = false;
+  const llm = new MockLlmGateway({ handler: () => {
+    if (!online) throw new Error("unavailable");
+    return { text: JSON.stringify({ summary: "恢复后的内容" }) };
+  } });
+  const service = createCorpusProfileService({ ipc: makeIpc(), llm, data_dir: dir });
+  const resolve = () => service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+  assert.equal((await resolve())?.state, "stale");
+  online = true;
+  assert.equal((await resolve())?.summary, "恢复后的内容");
+  assert.equal((await resolve())?.state, "fresh");
+  assert.equal(llm.callCount, 2);
+});
+
 test("corpus profile uses fingerprint cache and makes zero extra model calls", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-"));
   try {

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -163,19 +163,14 @@ async function readCache(path: string): Promise<CorpusProfile | null> {
 async function writeCache(path: string, profile: CorpusProfile): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const payload: CacheFile = { schema_version: CACHE_SCHEMA_VERSION, profile };
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  const temporary = `${path}.${randomUUID()}.tmp`;
   try {
+    await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     await rename(temporary, path);
   } catch (error) {
-    // Windows 上目标已存在时 rename 可能失败；清理后重试一次，仍失败则删掉临时文件。
-    await rm(path, { force: true }).catch(() => undefined);
-    try {
-      await rename(temporary, path);
-    } catch {
-      await rm(temporary, { force: true }).catch(() => undefined);
-      throw error;
-    }
+    // Only remove this writer's temporary file. A concurrent writer can own the current cache.
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -525,6 +520,7 @@ function renderList(title: string, lines: readonly string[]): string[] {
 function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
   const dataDir = deps.data_dir ?? DEFAULT_CORPUS_PROFILE_DATA_DIR;
   const memory = new Map<string, CorpusProfile>();
+  const inFlight = new Map<string, Promise<CorpusProfile | null>>();
 
   async function resolveProfile(
     ctx: RequestContext,
@@ -549,12 +545,13 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
     const readOnly = exportRoots !== undefined;
     const multiRoot = isMultiRootPartitionId(workspaceId);
     if (exportRoots && (!exportRoots.length || (!multiRoot && !exportRoots.includes(workspaceId)))) return null;
-    const cached = memory.get(key) ?? await readCache(cachePath(dataDir, workspaceId, scope));
+    let cached = memory.get(key) ?? await readCache(cachePath(dataDir, workspaceId, scope));
     // 导出和预览只允许消费当前的已编译版本，不能触发重新生成。
-    const usable = cached?.state === "fresh" && cached.workspace_id === workspaceId &&
-      cached.scope === scope && cached.visibility === scope &&
-      (readOnly || !deps.llm || !cached.generator_model.startsWith("deterministic"));
-    if (readOnly && !usable) return null;
+    const usable = (entry: CorpusProfile | null): entry is CorpusProfile =>
+      entry?.state === "fresh" && entry.workspace_id === workspaceId &&
+      entry.scope === scope && entry.visibility === scope &&
+      (readOnly || !deps.llm || !entry.generator_model.startsWith("deterministic"));
+    if (readOnly && !usable(cached)) return null;
 
     const query = {
       visible_scopes: [scope],
@@ -571,58 +568,75 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
       (!multiRoot && row.workspace_id !== workspaceId) ||
       (exportRoots && !exportRoots.includes(row.workspace_id)))) return null;
     const current = summary?.source_snapshot;
-    if (usable && cached.source_snapshot === current) {
+    cached = memory.get(key) ?? cached;
+    if (usable(cached) && cached.source_snapshot === current) {
       memory.set(key, cached);
       return cached;
     }
     if (readOnly) return null;
 
-    const knownTotal = summary?.workspaces.reduce((sum, row) => sum + row.file_count, 0);
-    let sample: Awaited<ReturnType<typeof sampleCatalog>>;
+    // Readers must pass their own visibility and catalog checks before joining a job.
+    // An unknown snapshot is never proof that two requests see the same content.
+    if (!current) return compile();
+    const flight = JSON.stringify([workspaceId, scope, current]);
+    const existing = inFlight.get(flight);
+    if (existing) return existing;
+    const work = compile();
+    inFlight.set(flight, work);
     try {
-      sample = await sampleCatalog(deps.ipc, workspaceId, scope, knownTotal);
-    } catch {
-      return null;
-    }
-    const { files, total } = sample;
-    const sampled = files.length < total;
-    const snapshot = sampled && current ? current : computeCorpusSnapshot(files);
-    if (usable && cached.source_snapshot === snapshot) {
-      memory.set(key, cached);
-      return cached;
-    }
-    const base = deterministicProfile(workspaceId, scope, snapshot, files, total);
-    if ((sampled && !current) || (current && snapshot !== current) || files.length !== Math.min(total, MAX_CATALOG_SAMPLE)) {
-      return { ...base, state: "stale" };
-    }
-    let profile = base;
-    if (deps.llm && files.length > 0) {
-      const samples = representativeFiles(files);
-      const evidences = await sampleEvidence(deps.ipc, [scope], samples);
-      if (evidences.length > 0) {
-        try {
-          profile = await compileWithModel(deps.llm, base, files, evidences);
-        } catch {
-          // 模型不可用时保留确定性画像，并标记 stale，下一次请求允许重试。
-          profile = { ...base, state: "stale", generator_model: "deterministic-fallback-v1" };
-        }
-      }
+      return await work;
+    } finally {
+      inFlight.delete(flight);
     }
 
-    // A scan or edit may have finished while the model was running or pages were loading.
-    if (profile.state === "fresh" && current && (sampled || profile !== base)) {
-      const latest = await deps.ipc.catalogSummary?.(query).catch(() => undefined);
-      if (latest?.source_snapshot !== current) return { ...profile, state: "stale" };
-    }
-    if (profile.state === "fresh") {
-      memory.set(key, profile);
+    async function compile(): Promise<CorpusProfile | null> {
+      const knownTotal = summary?.workspaces.reduce((sum, row) => sum + row.file_count, 0);
+      let sample: Awaited<ReturnType<typeof sampleCatalog>>;
       try {
-        await writeCache(cachePath(dataDir, workspaceId, scope), profile);
+        sample = await sampleCatalog(deps.ipc, workspaceId, scope, knownTotal);
       } catch {
-        // 缓存写入失败不影响本次画像使用。
+        return null;
       }
+      const { files, total } = sample;
+      const sampled = files.length < total;
+      const snapshot = sampled && current ? current : computeCorpusSnapshot(files);
+      if (usable(cached) && cached.source_snapshot === snapshot) {
+        memory.set(key, cached);
+        return cached;
+      }
+      const base = deterministicProfile(workspaceId, scope, snapshot, files, total);
+      if ((sampled && !current) || (current && snapshot !== current) || files.length !== Math.min(total, MAX_CATALOG_SAMPLE)) {
+        return { ...base, state: "stale" };
+      }
+      let profile = base;
+      if (deps.llm && files.length > 0) {
+        const samples = representativeFiles(files);
+        const evidences = await sampleEvidence(deps.ipc, [scope], samples);
+        if (evidences.length > 0) {
+          try {
+            profile = await compileWithModel(deps.llm, base, files, evidences);
+          } catch {
+            // 模型不可用时保留确定性画像，并标记 stale，下一次请求允许重试。
+            profile = { ...base, state: "stale", generator_model: "deterministic-fallback-v1" };
+          }
+        }
+      }
+
+      // A scan or edit may have finished while the model was running or pages were loading.
+      if (profile.state === "fresh" && current && (sampled || profile !== base)) {
+        const latest = await deps.ipc.catalogSummary?.(query).catch(() => undefined);
+        if (latest?.source_snapshot !== current) return { ...profile, state: "stale" };
+      }
+      if (profile.state === "fresh") {
+        memory.set(key, profile);
+        try {
+          await writeCache(cachePath(dataDir, workspaceId, scope), profile);
+        } catch {
+          // 缓存写入失败不影响本次画像使用。
+        }
+      }
+      return profile;
     }
-    return profile;
   }
 
   function renderLibraryMarkdown(
