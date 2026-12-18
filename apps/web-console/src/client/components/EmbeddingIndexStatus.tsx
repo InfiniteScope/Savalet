@@ -99,7 +99,9 @@ export function EmbeddingStatusCard({ saved, partitions, onOpenPartition }: Prop
                     匹配 {group.compatible.toLocaleString()}
                     {group.different ? ` · 其他模型或维度 ${group.different.toLocaleString()}` : ""}
                     {group.unmarked ? ` · 未标记 ${group.unmarked.toLocaleString()}` : ""}
-                    {group.partition?.effective_embed_enabled === false ? " · 已关闭向量索引" : ""}
+                    {group.partition?.effective_embed_enabled === false ? " · 已关闭向量索引" :
+                      group.partition?.rag_overrides?.embed_enabled === undefined &&
+                      group.partition?.roots.some(root => root.embed_enabled === false) ? " · 部分目录仅词法" : ""}
                   </div>
                 </div>
                 {group.partition && onOpenPartition && (

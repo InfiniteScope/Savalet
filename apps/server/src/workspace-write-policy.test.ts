@@ -443,6 +443,14 @@ test("lexical-only partitions protect the initial scan and restore each root's o
   assert.equal(persisted().find(ws => ws.id === added.id)?.embed_enabled, true);
   assert.equal(setting().embed_enabled, false);
   assert.equal(setting().embed_default, undefined);
+  const mixed = (await request("GET", "/api/admin/knowledge-org")).body.partitions.find(p => p.id === partition.id);
+  assert.equal(mixed.effective_embed_enabled, true);
+  const recall = (workspace_id?: string) => request("POST", "/api/admin/rag/recall-test", {
+    partition_id: partition.id, workspace_id, query: "检索", overrides: { search_mode: "hybrid" },
+  });
+  assert.equal((await recall()).body.effective_params.search_mode, "hybrid");
+  assert.equal((await recall(added.id)).body.effective_params.search_mode, "hybrid");
+  assert.equal((await recall(MOUNTED_ID)).body.effective_params.search_mode, "lexical");
 });
 
 test("each import cancels a partially registered mount when the scan fails", async (t) => {

@@ -445,9 +445,11 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
       const withPartition = partitionOverrides
         ? normalizeRetrievalSettings(partitionOverrides, state.retrieval)
         : { ...state.retrieval };
-      return requestOverrides
+      const effective = requestOverrides
         ? normalizeRetrievalSettings(requestOverrides, withPartition)
         : withPartition;
+      if (partitionOverrides?.embed_enabled === false) effective.search_mode = "lexical";
+      return effective;
     },
 
     resolveChunking(partitionOverrides?: PartitionRagOverrides): ChunkingConfig {

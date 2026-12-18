@@ -1234,6 +1234,20 @@ export async function createSavaletServer(
       ...(options.rag_settings_path ? { file_path: options.rag_settings_path } : {}),
     });
 
+  // Only call a partition lexical-only when every targeted directory has opted out.
+  function retrievalOverrides(
+    partition: ReturnType<typeof knowledgeOrg.findPartition>,
+    workspaceId?: string,
+  ) {
+    const overrides = partition?.rag_overrides;
+    if (overrides?.embed_enabled !== undefined) return overrides;
+    const roots = workspaceId ? [workspaceId] : partition?.roots.map(r => r.workspace_id) ?? [];
+    if (!roots.length) return overrides;
+    const ids = new Set(roots);
+    const enabled = config.workspaces.some(ws => ids.has(ws.id) && ws.embed_enabled !== false);
+    return enabled ? overrides : { ...overrides, embed_enabled: false };
+  }
+
   let savingEmbedding = false;
   async function syncIndexConfigure(): Promise<boolean> {
     if (typeof options.ipc.configureIndex !== "function") return false;
@@ -2240,7 +2254,7 @@ export async function createSavaletServer(
         if (ctx.viewer.visible_scopes.includes("global")) narrowed.push("global");
         ctx.viewer.visible_scopes = narrowed;
         activePartitionScope = matchedPartition.scope;
-        activePartitionOverrides = matchedPartition.rag_overrides;
+        activePartitionOverrides = retrievalOverrides(matchedPartition);
         selectedPartition = matchedPartition;
         if (matchedPartition.roots.length === 1 && matchedPartition.roots[0]) {
           ctx.location.workspace_id = matchedPartition.roots[0].workspace_id;
@@ -2250,6 +2264,7 @@ export async function createSavaletServer(
         }
       } else if (ctx.location.workspace_id) {
         selectedPartition = knowledgeOrg.findPartitionByWorkspace(ctx.location.workspace_id);
+        activePartitionOverrides = retrievalOverrides(selectedPartition, ctx.location.workspace_id);
         allowedAutoWriteWorkspaces = new Set([ctx.location.workspace_id]);
       } else if (typeof body.value.workspace_id === "string" && body.value.workspace_id.trim() &&
                  (interactionMode === "work" || permissionMode === "auto_write" || namedFileTask(message))) {
@@ -2269,7 +2284,7 @@ export async function createSavaletServer(
       }
     } else {
       const publicPartition = knowledgeOrg.findPartitionByScope(PUBLIC_GUEST_SCOPE);
-      activePartitionOverrides = publicPartition?.rag_overrides;
+      activePartitionOverrides = retrievalOverrides(publicPartition);
     }
     const effectiveRagConfig = ragSettings.resolveRetrieval(activePartitionOverrides);
     const activeRerankExecutor = effectiveRagConfig.rerank_enabled
@@ -4025,6 +4040,7 @@ export async function createSavaletServer(
             ...(typeof wsCfg?.embed_enabled === "boolean"
               ? { embed_enabled: wsCfg.embed_enabled }
               : {}),
+            ...(typeof wsCfg?.embed_default === "boolean" ? { embed_default: wsCfg.embed_default } : {}),
             file_count: stat.file_count,
             indexed_count: stat.indexed_count,
           };
@@ -4032,7 +4048,7 @@ export async function createSavaletServer(
         const effectiveEmbedEnabled =
           typeof partition.rag_overrides?.embed_enabled === "boolean"
             ? partition.rag_overrides.embed_enabled
-            : roots.every((r) => r.embed_enabled !== false);
+            : roots.some((r) => r.embed_enabled !== false);
         return {
           ...partition,
           effective_embed_enabled: effectiveEmbedEnabled,
@@ -7204,12 +7220,13 @@ export async function createSavaletServer(
           return;
         }
         visibleScopes = [pt.scope];
-        targetPartitionOverrides = pt.rag_overrides;
+        targetPartitionOverrides = retrievalOverrides(pt, workspaceId ?? undefined);
         scopeLabel = `分区 · ${pt.name}`;
-        if (workspaceId && pt.roots.some((r) => r.workspace_id === workspaceId)) {
-          targetWorkspaceId = workspaceId;
+        if (workspaceId) {
           const root = pt.roots.find((r) => r.workspace_id === workspaceId);
-          scopeLabel = `${pt.name} / ${root?.name ?? workspaceId}`;
+          if (!root) return sendFailure(res, 404, "WORKSPACE_NOT_FOUND", { detail: "该目录不属于所选分区" });
+          targetWorkspaceId = workspaceId;
+          scopeLabel = `${pt.name} / ${root.name}`;
         }
       } else if (workspaceId) {
         const ws = config.workspaces.find((w) => w.id === workspaceId);
@@ -7220,7 +7237,7 @@ export async function createSavaletServer(
         visibleScopes = [ws.visibility];
         targetWorkspaceId = ws.id;
         const pt = knowledgeOrg.findPartitionByWorkspace(ws.id);
-        targetPartitionOverrides = pt?.rag_overrides;
+        targetPartitionOverrides = retrievalOverrides(pt, ws.id);
         scopeLabel = `目录 · ${ws.name}`;
       } else {
         const { partitions } = knowledgeOrg.list();
@@ -7230,8 +7247,7 @@ export async function createSavaletServer(
             .map((pt) => pt.scope),
         );
         if (excludedScopes.size > 0) {
-          const filtered = visibleScopes.filter((s) => !excludedScopes.has(s));
-          if (filtered.length > 0) visibleScopes = filtered;
+          visibleScopes = visibleScopes.filter((s) => !excludedScopes.has(s));
         }
       }
 

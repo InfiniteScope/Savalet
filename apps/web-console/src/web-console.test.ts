@@ -10,6 +10,7 @@ import {
   listWebConsoleAssets,
 } from "./index.ts";
 import { FALLBACK_ASSETS, loadWebConsoleAssets } from "./assets.ts";
+import { retainAdvancedOverrides, vectorPolicy, vectorRootCount } from "./client/lib/partition-retrieval.ts";
 import {
   cancelApproval,
   confirmNote,
@@ -80,6 +81,17 @@ function read(path: string): string {
 function clientSource(name: string): string {
   return read(join(CLIENT_DIR, name));
 }
+
+test("partition settings preview restored directory policies without dropping API-only overrides", () => {
+  const roots = [{ embed_enabled: false, embed_default: true }, { embed_enabled: false, embed_default: false }];
+  assert.equal(vectorRootCount(roots, vectorPolicy()), 1);
+  assert.equal(vectorRootCount(roots, vectorPolicy(false)), 0);
+  assert.equal(vectorRootCount(roots, vectorPolicy(true)), 2);
+  assert.equal(vectorRootCount([{}, { embed_enabled: false }], "default"), 1);
+  const hidden = { vector_min_score: 0, max_chunks_per_doc: 2, rerank_enabled: false, chunk_separator: "\n" };
+  assert.deepEqual(retainAdvancedOverrides({ ...hidden, embed_enabled: false, top_k: 2 }), hidden);
+  assert.deepEqual(retainAdvancedOverrides(), {});
+});
 
 test("model form errors show the admin API detail and preserve the error code", async t => {
   const detail = "服务地址或协议已更改，请填写新服务的 API Key";

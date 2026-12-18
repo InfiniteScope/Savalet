@@ -424,6 +424,7 @@ export interface PartitionRootInfo {
   allow_owner_write: boolean;
   is_default_notes?: boolean;
   embed_enabled?: boolean;
+  embed_default?: boolean;
   added_at: string;
   file_count: number;
   indexed_count: number;

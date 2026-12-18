@@ -337,16 +337,26 @@ test("RAG settings, Rerank mandatory test gate, partition overrides, and Recall 
         body: JSON.stringify({
           query: "混合检索",
           partition_id: archivePt.id,
+          overrides: { search_mode: "vector" },
         }),
       });
       assert.equal(archRecallRes.status, 200);
       const archRecallJson = (await archRecallRes.json()) as {
         hits: Array<{ evidence_id: string }>;
-        effective_params: { top_k: number };
+        effective_params: { top_k: number; search_mode: string };
       };
       assert.equal(archRecallJson.hits.length, 1);
       assert.equal(archRecallJson.hits[0]?.evidence_id, "ev_arch_1");
       assert.equal(archRecallJson.effective_params.top_k, 4);
+      assert.equal(archRecallJson.effective_params.search_mode, "lexical");
+      assert.equal(recordedSearches.at(-1)?.mode, "lexical");
+      const searchCount = recordedSearches.length;
+      const wrongRoot = await fetch(`${base}/api/admin/rag/recall-test`, {
+        method: "POST", headers: authHeaders,
+        body: JSON.stringify({ query: "混合检索", partition_id: archivePt.id, workspace_id: "ws_notes" }),
+      });
+      assert.equal(wrongRoot.status, 404);
+      assert.equal(recordedSearches.length, searchCount);
 
       // 7) 2 条候选下 Rerank 上游 503 时平滑降级并保留原始顺序
       const degradedRecallRes = await fetch(`${base}/api/admin/rag/recall-test`, {

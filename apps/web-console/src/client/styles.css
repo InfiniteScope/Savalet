@@ -11832,11 +11832,7 @@ select.v2-modal-jump:not([multiple]):not([size]) { display: none; }
 
 .korg-rag-note {
   margin: 0;
-  padding: 6px 8px;
-  border-radius: 8px;
-  background: var(--accent-amber-soft);
-  border: 1px solid var(--accent-amber-border);
-  color: var(--accent-amber);
+  color: var(--ink-secondary);
   font-size: 12.5px;
   line-height: 1.45;
 }

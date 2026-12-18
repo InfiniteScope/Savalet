@@ -23,6 +23,7 @@ import { CatalogPanel } from "./CatalogPanel.tsx";
 import { ChatFolderIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FolderIcon, MoreIcon, PlusIcon, RefreshIcon } from "./icons.tsx";
 import { t } from "../lib/i18n.ts";
 import type { UiLanguage } from "../lib/theme.ts";
+import { retainAdvancedOverrides, vectorPolicy, vectorRootCount } from "../lib/partition-retrieval.ts";
 
 export interface KnowledgeOrgPanelProps {
   language?: UiLanguage;
@@ -81,9 +82,7 @@ function PartitionRagOverrideBox({
   const [includeDefault, setIncludeDefault] = useState<boolean>(
     ov?.include_in_default_search !== false,
   );
-  const [embedMode, setEmbedMode] = useState<"default" | "on" | "off">(
-    typeof ov?.embed_enabled === "boolean" ? ov.embed_enabled ? "on" : "off" : "default",
-  );
+  const [embedMode, setEmbedMode] = useState(vectorPolicy(ov?.embed_enabled));
   const [searchMode, setSearchMode] = useState<"" | SearchMode>(ov?.search_mode ?? "");
   const [topK, setTopK] = useState<string>(ov?.top_k !== undefined ? String(ov.top_k) : "");
   const [adjacent, setAdjacent] = useState<string>(
@@ -105,7 +104,7 @@ function PartitionRagOverrideBox({
   useEffect(() => {
     const nextOv = partition.rag_overrides;
     setIncludeDefault(nextOv?.include_in_default_search !== false);
-    setEmbedMode(typeof nextOv?.embed_enabled === "boolean" ? nextOv.embed_enabled ? "on" : "off" : "default");
+    setEmbedMode(vectorPolicy(nextOv?.embed_enabled));
     setSearchMode(nextOv?.search_mode ?? "");
     setTopK(nextOv?.top_k !== undefined ? String(nextOv.top_k) : "");
     setAdjacent(nextOv?.adjacent_chunks !== undefined ? String(nextOv.adjacent_chunks) : "");
@@ -124,9 +123,12 @@ function PartitionRagOverrideBox({
   const overrideCount = ov ? Object.keys(ov).length : 0;
   const gRet = ragSettings?.retrieval;
   const gChunk = ragSettings?.chunking;
+  const vectorRoots = vectorRootCount(partition.roots, embedMode);
+  const lexicalOnly = vectorRoots === 0;
+  const hybrid = !lexicalOnly && (searchMode || gRet?.search_mode || "hybrid") === "hybrid";
 
   const buildPayload = (): PartitionRagOverrides | null => {
-    const out: PartitionRagOverrides = {};
+    const out = retainAdvancedOverrides(ov);
     if (!includeDefault) out.include_in_default_search = false;
     if (embedMode === "on") out.embed_enabled = true;
     else if (embedMode === "off") out.embed_enabled = false;
@@ -189,7 +191,7 @@ function PartitionRagOverrideBox({
 
           <div className="korg-rag-field">
             <span className="korg-small-label">向量索引策略</span>
-            <div className="korg-seg-3">
+            <div className="korg-seg-3" role="group" aria-label="向量索引策略">
               {(
                 [
                   ["default", "按目录"],
@@ -202,6 +204,7 @@ function PartitionRagOverrideBox({
                   type="button"
                   disabled={disabled}
                   className={embedMode === val ? "korg-seg-btn active" : "korg-seg-btn"}
+                  aria-pressed={embedMode === val}
                   onClick={() => setEmbedMode(val)}
                 >
                   {label}
@@ -243,11 +246,11 @@ function PartitionRagOverrideBox({
               <span className="korg-small-label">检索模式</span>
               <select
                 className="select-input korg-rag-input"
-                value={searchMode}
-                disabled={disabled}
+                value={lexicalOnly ? "lexical" : searchMode}
+                disabled={disabled || lexicalOnly}
                 onChange={(e) => setSearchMode(e.target.value as "" | SearchMode)}
               >
-                <option value="">继承全局</option>
+                <option value="">全局 · {gRet?.search_mode === "vector" ? "纯向量" : gRet?.search_mode === "lexical" ? "纯词法" : "混合"}</option>
                 <option value="hybrid">混合</option>
                 <option value="lexical">纯词法</option>
                 <option value="vector">纯向量</option>
@@ -262,9 +265,9 @@ function PartitionRagOverrideBox({
                 min={0.1}
                 max={5}
                 step={0.1}
-                value={vectorWeight}
-                disabled={disabled}
-                placeholder={`全局 ${(gRet?.rrf_vector_weight ?? 1).toFixed(1)}`}
+                value={hybrid ? vectorWeight : ""}
+                disabled={disabled || !hybrid}
+                placeholder={hybrid ? `全局 ${(gRet?.rrf_vector_weight ?? 1).toFixed(1)}` : "仅混合检索"}
                 onChange={(e) => setVectorWeight(e.target.value)}
               />
             </label>
@@ -314,10 +317,12 @@ function PartitionRagOverrideBox({
             </select>
           </label>
 
-          <p className="korg-rag-note">
-            {embedMode === "off" ? "保存后只用关键词检索，暂停使用已存向量。" :
-              embedMode === "default" ? "沿用各目录的向量设置。" : "保存后可复用当前模型的向量。"}
-            更改分块规则后，已有资料需手动重建索引。
+          <p className="korg-rag-note" aria-live="polite">
+            {lexicalOnly ? "只用关键词检索，保留已有向量。" :
+              vectorRoots < partition.roots.length ? `${vectorRoots}/${partition.roots.length} 个目录启用向量，其余只用关键词。` :
+              "向量检索需要先配置向量模型。"}
+            {chunkSize.trim() || chunkOverlap.trim() || smartChunk || ov?.smart_chunk !== undefined ||
+              ov?.chunk_size_chars || ov?.chunk_overlap_chars ? "更改分块后，重建索引可更新已有资料。" : ""}
           </p>
 
           <div className="korg-rag-actions">
@@ -682,7 +687,7 @@ export function KnowledgeOrgPanel({
                 `rag-ov-${selectedPartition.id}`,
                 () => onUpdatePartition(selectedPartition.id, { rag_overrides: nextOverrides }),
                 nextOverrides
-                  ? "已保存该分区的检索与分块覆盖设置。"
+                  ? "已保存分区设置。"
                   : "已恢复目录与全局设置。",
               )
             }

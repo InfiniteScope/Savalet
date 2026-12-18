@@ -375,6 +375,8 @@ Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[]
 
 更改 `PATCH /api/admin/partitions/:id` 的 `rag_overrides` 后，以 `index.configure` 确认的工作区数计算 `index_synced`。返回 `false` 时提醒主人重试。启动配置写入失败返回 500 `INDEX_POLICY_NOT_PERSISTED`。向停用向量的分区添加目录时，必须在 `workspace.register` 触发首次扫描前确认该目录已停用向量，否则返回 503 `INDEX_POLICY_UNCONFIRMED` 并取消挂载。
 
+`GET /api/admin/knowledge-org` 的分区字段 `effective_embed_enabled` 表示分区策略允许至少一个目录使用向量，不代表全局模型已配置。返回的目录中，`embed_default` 仅用于预览恢复按目录后的策略。仅词法目录的召回测试将 `effective_params.search_mode` 固定为 `lexical`。同时指定分区和目录时，目录不属于该分区则返回 404 `WORKSPACE_NOT_FOUND`。
+
 向量桥与只读客户端共用查询预处理。设置页探测和向量桥都验证每个分量可表示为有限 `f32`、维度为 1–8192 且同批一致。运行时采用已配置的维度，服务返回不同维度时回退词法。测试票据对应的维度被改动时保存返回 409 `EMBEDDING_TEST_STALE`。
 
 只有向量桥负责兼容拒绝批量格式的上游，先用单条确认，再限制为 4 路并发。鉴权、配额、网络故障及无效响应不触发逐条重试。Rust 收到桥失败后保留词法索引。
