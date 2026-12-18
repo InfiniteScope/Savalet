@@ -17,6 +17,8 @@ pnpm start
 
 ## 选择入口
 
+只需要查笔记、读偏好或给外部 Agent 接入 MCP 时，可以[单独运行 Rust 核心](docs/core.md)，按需唤起工作台。默认启动方式保持不变。
+
 本地主人可在[发现](docs/discovery.md)订阅研究方向、阅读论文和技术博客，按需用模型总结文章，确认后将笔记存入指定知识库。
 
 - **查询知识库**　使用 Web 或桌面工作台。需要脚本、CLI 或 MCP 接入时，查看[外部 Agent 使用指南](skills/savalet-context/SKILL.md)。

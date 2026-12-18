@@ -383,6 +383,22 @@ Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[]
 
 只有向量桥负责兼容拒绝批量格式的上游，先用单条确认，再限制为 4 路并发。鉴权、配额、网络故障及无效响应不触发逐条重试。Rust 收到桥失败后保留词法索引。
 
+<a id="core-v1"></a>
+### 10.1 独立核心的本机接口
+
+仅 `savaletd --core` 增加下列 POST 接口，均绑定本机回环，拒绝带 Origin 的请求，响应不缓存。凭据通过 `Authorization: Bearer` 传递。部署见[独立核心](../core.md)，类型见 [Rust](../../crates/savalet-protocol/src/lib.rs) 和 [TS](../../packages/contracts/src/core.ts)。
+
+| 路径 | 凭据 | 请求与结果 |
+|---|---|---|
+| `/mcp` | `SAVALET_CORE_TOKEN` | 无会话 JSON-RPC。工具按授权裁剪，最多有 `savalet_brief`、`savalet_search_evidence`、`savalet_get_user_profile`。拒绝客户端指定可见范围。 |
+| `/api/context/brief` | 同上 | §14 的简报字段。轻量模式默认不附画像，显式请求时需 `user_profile`，最多 500 字且不超过预算的 30%，仅返回完整条目。 |
+| `/core/v1/runtime` | `SAVALET_IPC_TOKEN` | `action=attach` 核对 `config_path`、`data_dir`、`sqlite_path` 和 `supervised`。仅 `--workbench` 提供 `status`、`wake`，返回 `running`，运行中还返回 `pid` 和 `url`。 |
+| `/core/v1/personal` | 同上 | `op=list` 返回会话摘要。`read` 返回 `{ revision, value }`，缺失时二者为 null。`save` 携带原版本、正文及可选会话摘要，新建传 null。仅 `delete_session` 可用版本号删除会话。键只接受 `profile` 或 `session:<id>`。 |
+
+两枚凭据必须独立。外部范围来自 `SAVALET_CORE_SCOPES`，默认 `blog-public`。私有 IPC 不接受外部令牌。配置不匹配返回 `CORE_STORAGE_MISMATCH` 或 `WORKBENCH_MODE_CONFLICT`。写冲突返回 `STORE_CONFLICT`，重新读取后再决定如何保存。外部 MCP 无个人数据写入、唤醒或 Shell 能力。
+
+会话和画像 JSON 为权威数据，写入以 BLAKE3 校验旧版本并原子替换。SQLite 文件 `core-session-summaries.sqlite` 只缓存摘要。损坏的会话跳过且保留原件。工作台空闲退出不关闭独立 Core。
+
 ## 11. TypeScript 内部模块调用边界
 
 | 模块 | 输入 → 输出 | 禁止事项 |

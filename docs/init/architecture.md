@@ -153,4 +153,8 @@ savalet-index（增量分块、FTS5 + 轻量向量更新，逐文件事务提交
 
 ## 部署与外部接入
 
+默认工作台按需读会话正文，按文件状态复用列表摘要，最多缓存 12 份正文或 8 MiB 原文件。画像学习按需取最近 30 个未归档会话。Node 启动器启用编译缓存，目录预览异步读取。
+
+[独立核心](../core.md)是可选的本机进程模型。Rust 提供检索、场景偏好选择、只读 MCP 与简报，按需维护会话摘要和个人数据版本。TS 工作台通过[私有 IPC](interface-contracts.md#core-v1)读写会话与画像，仍负责分组和设置编辑、对话压缩、学习与审批。Core 启动时读取本地索引配置及分区覆盖，外部查询不能直接访问私人存储。工作台既可由 Core 唤醒，也可由桌面端启动后连接同一 Core。
+
 本地直连与服务器会话使用[接口 §13](interface-contracts.md)的鉴权规则。部署参数见[运行指南](../usage-and-deploy.md)。CLI、MCP stdio、Streamable HTTP 与 Context API 的调用方式见[接入指南](../../skills/savalet-context/SKILL.md)和[接口 §14](interface-contracts.md#agent-interop)。

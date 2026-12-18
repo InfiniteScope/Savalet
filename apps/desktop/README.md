@@ -2,6 +2,8 @@
 
 Tauri 2 lightweight desktop shell for Savalet (`D027`, `D030`).
 
+To keep retrieval available after closing the window, [connect the desktop to an independent Rust core](../../docs/core.md). The desktop still owns the Node sidecar and terminal bridge.
+
 ## Architecture
 
 1. **Authenticated Loopback Desktop Bridge (`src-tauri/src/bridge.rs`)**: binds exclusively to `127.0.0.1:0` with a per-launch random 32-byte Bearer token (never persisted to disk). Provides:

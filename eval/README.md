@@ -2,6 +2,8 @@
 
 本目录用于独立评测与对照验证。标准基线与个性化评测各自运行，真实模型调用仅在显式启用时执行。
 
+独立核心用 `cargo build --release -p savaletd` 后执行 `pnpm eval:core`。加 `--large` 生成 1,000 个额外的合成历史会话。覆盖无 Node 查询、权限、版本冲突、并发唤醒、空闲与父进程退出。见 [Windows 数据](runners/reports/core-2026-12-18.md)。
+
 <a id="检索与-work-实测"></a>
 ## 检索、对话与 Work 实测
 
