@@ -291,12 +291,32 @@ async fn window_action(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn update_action(
+    State(state): State<BridgeState>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+) -> WindowResponse {
+    let win = authorized_window(&state, &headers)?;
+    #[cfg(windows)]
+    {
+        let busy = action == "install" && state.pty.list().iter().any(|s| s.alive);
+        crate::updates::handle(win, &action, busy).map(Json)
+            .map_err(|message| (StatusCode::CONFLICT, Json(json!({ "error": "UPDATE_CONFLICT", "message": message }))))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (action, win);
+        Ok(Json(json!({ "phase": "disabled", "version": env!("CARGO_PKG_VERSION") })))
+    }
+}
+
 pub fn build_bridge_router(state: BridgeState) -> Router {
     Router::new()
         .route("/desktop/health", get(desktop_health))
         .route("/desktop/pick-folder", post(pick_folder))
         .route("/desktop/window/state", get(window_state))
         .route("/desktop/window/{action}", post(window_action))
+        .route("/desktop/update/{action}", post(update_action))
         .route_layer(Extension(WindowActions::default()))
         .route("/desktop/pty/sessions", get(list_pty).post(spawn_pty))
         .route("/desktop/pty/sessions/{id}/output", get(read_pty_output))
@@ -393,6 +413,7 @@ mod tests {
             ("POST", "/desktop/window/toggle-maximize"),
             ("POST", "/desktop/window/close"),
             ("POST", "/desktop/window/attention"),
+            ("POST", "/desktop/update/install"),
         ] {
             for (token, expected) in [
                 ("Bearer wrong-token", StatusCode::UNAUTHORIZED),

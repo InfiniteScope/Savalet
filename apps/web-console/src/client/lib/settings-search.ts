@@ -31,7 +31,7 @@ const interop = [
   ["manual", "手动配置", "Manual setup", "cli skill mcp stdio http 配置 示例 命令"],
 ] as const;
 
-export function settingsDestinations(query: string, language: UiLanguage, canManage: boolean) {
+export function settingsDestinations(query: string, language: UiLanguage, canManage: boolean, desktop = false) {
   const terms = query.toLowerCase().trim().split(/\s+/);
   if (!terms[0]) return [];
   const matches = (text: string) => terms.every(term => text.toLowerCase().includes(term));
@@ -46,5 +46,7 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
   const connections = canManage ? interop.flatMap(([id, zh, en, aliases]) =>
     matches([zh, en, aliases].join(" ")) ? [{ tab: "interop" as const, id, label: language === "en" ? en : zh }] : []
   ) : [];
-  return [...rows, ...tabs, ...connections];
+  const updates = desktop && canManage && matches("版本更新 自动检查 自动下载 desktop updates version download")
+    ? [{ tab: "about" as const, id: "updates", label: language === "en" ? "Desktop updates" : "版本更新" }] : [];
+  return [...rows, ...tabs, ...connections, ...updates];
 }

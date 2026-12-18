@@ -10,6 +10,8 @@ pub mod bridge;
 mod external;
 pub mod pty;
 pub mod sidecar;
+#[cfg(windows)]
+mod updates;
 
 use crate::bridge::{RunningDesktopBridge, start_desktop_bridge};
 use crate::sidecar::{resolve_repo_root, SidecarSupervisor};
@@ -54,6 +56,9 @@ impl DesktopRuntimeState {
 
 fn resolve_writable_webview_dir(app: &tauri::App) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if cfg!(feature = "packaged") {
+        return app.path().app_local_data_dir().ok().map(|dir| dir.join("webview2"));
+    }
     if let Ok(repo_root) = resolve_repo_root() {
         candidates.push(repo_root.join(".savalet").join("webview2"));
     }
@@ -125,7 +130,8 @@ async fn launch_workbench(window: &WebviewWindow, state: &DesktopRuntimeState) -
         if state.closing.load(Ordering::Acquire) {
             return Ok(());
         }
-        let supervisor = SidecarSupervisor::start(&bridge.url, &bridge.token)
+        let home = window.path().app_local_data_dir().map_err(|err| err.to_string())?;
+        let supervisor = SidecarSupervisor::start(&bridge.url, &bridge.token, &home)
             .map_err(|err| format!("启动本地 Savalet 引擎失败: {err}"))?;
         resources.bridge = Some(bridge);
         resources.sidecar = Some(supervisor.clone());
@@ -234,8 +240,13 @@ pub fn run() {
     let setup_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default().manage(Arc::clone(&runtime_state));
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .setup(move |app| {
+            #[cfg(windows)]
+            app.manage(updates::Updates::new(app)?);
             // 显式选择确认可写的 WebView2 数据目录（优先 <repo>/.savalet/webview2），
             // 避免部分 Windows 环境下 AppData\Local ACL 限制触发 os error 5。
             if let Some(win_cfg) = app.config().app.windows.first().cloned() {

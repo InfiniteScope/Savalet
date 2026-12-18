@@ -11,6 +11,7 @@
 | 安装、端口、配置、公开部署 | [运行指南](usage-and-deploy.md) | [启动器](../scripts/start-local.mjs) · [配置解析](../apps/server/src/config.ts) |
 | 轻量常驻、终端查询、工作台唤醒 | [独立核心](core.md) · [接口](init/interface-contracts.md#core-v1) | [Rust Core](../crates/savaletd/src/core.rs) · [Windows 实测](../eval/runners/reports/core-2026-12-18.md) |
 | 桌面壳、终端、验证器 | [桌面端](../apps/desktop/README.md) · D027、D030 | [宿主桥](../apps/desktop/src-tauri/src/bridge.rs) · [服务端](../apps/server/src/server.ts) |
+| Windows 安装包与更新 | [安装、签名与发布](windows-release.md) | [打包脚本](../scripts/windows/package.ps1) · [更新校验](../apps/desktop/src-tauri/src/updates.rs) |
 | 页面、交互、CSP | [工作台](../apps/web-console/src/client/) | [前端](../apps/web-console/src/client/) · [构建检查](../apps/web-console/src/web-console.test.ts) |
 | 模块归属、检索、路由、画像 | [架构与请求管线](init/architecture.md) · [术语](init/project-overview.md) | [Rust 数据面](../crates/) · [TS 控制面](../packages/) |
 | 召回、对话与工具开销 | [复现命令](../eval/README.md#检索与-work-实测) | [检索实测](../eval/runners/reports/retrieval-2026-12-17.md) · [日常对话与跨端偏好](../eval/runners/reports/conversation-2026-12-18.md) · [Work 文件工具](../eval/runners/reports/work-2026-12-17.md) |

@@ -4,6 +4,8 @@ Savalet 为个人工作区、公开博客和外部 Agent 提供可追溯的知�
 
 ## 本地试用
 
+Windows x64 安装版自带 Node.js 和检索服务。安装、终端标签与应用内更新见 [Windows 桌面指南](docs/windows-release.md)。以下步骤适用于从源码运行。
+
 在仓库根目录使用 Node.js 24、pnpm 和支持 Rust 2024 的工具链。先按[运行指南](docs/usage-and-deploy.md)选择工作区和模型配置。
 
 ```sh

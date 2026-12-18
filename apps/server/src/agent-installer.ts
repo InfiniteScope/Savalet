@@ -190,9 +190,14 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
   ];
 }
 
+function agentEntry(repoRoot: string, app: "cli" | "mcp-server"): string {
+  const base = join(repoRoot, "apps", app, "src", "main");
+  return existsSync(base + ".mjs") ? base + ".mjs" : base + ".ts";
+}
+
 function mcpStdioSpec(repoRoot: string): Command {
   // Spawn node directly. Windows stdio hosts may not launch .cmd via a shell.
-  return { command: process.execPath, args: [join(repoRoot, "apps", "mcp-server", "src", "main.ts")] };
+  return { command: process.execPath, args: [agentEntry(repoRoot, "mcp-server")] };
 }
 
 function cliCommandHint(repoRoot: string, platform: NodeJS.Platform): string {
@@ -200,7 +205,7 @@ function cliCommandHint(repoRoot: string, platform: NodeJS.Platform): string {
     return "& '" + join(repoRoot, "bin", "savalet.cmd").replaceAll("'", "''") + "'";
   }
   const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
-  return quote(process.execPath) + " " + quote(join(repoRoot, "apps", "cli", "src", "main.ts"));
+  return quote(process.execPath) + " " + quote(agentEntry(repoRoot, "cli"));
 }
 
 export function renderInstalledSkillMarkdown(

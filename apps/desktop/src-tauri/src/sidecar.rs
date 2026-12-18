@@ -51,6 +51,7 @@ pub struct SidecarSupervisor {
     instance_id: Option<String>,
     reused_port: Option<u16>,
     startup: Arc<Mutex<StartupOutput>>,
+    _home_lock: Option<Arc<std::fs::File>>,
 }
 
 /// 仅诊断当前进程的完整性级别，不改变宿主或子进程权限。
@@ -89,17 +90,31 @@ fn low_integrity() -> bool {
     }
 }
 
+fn prepare_home(home: &Path) -> std::io::Result<()> {
+    let config = home.join("config");
+    std::fs::create_dir_all(&config)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(config.join("savalet.local.yaml"))
+    {
+        Ok(mut file) => file.write_all(include_bytes!("../desktop-default.yaml")),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 impl SidecarSupervisor {
     pub fn start(
         bridge_url: &str,
         bridge_token: &str,
+        home: &Path,
     ) -> Result<Self, String> {
         let port = std::env::var("SAVALET_SERVER_PORT")
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(DEFAULT_SERVER_PORT);
         // 若外部显式指定了复用已有服务（开发调试），直接跳过拉起。
-        if std::env::var("SAVALET_DESKTOP_REUSE_SERVER").as_deref() == Ok("1")
+        let packaged = cfg!(feature = "packaged");
+        if !packaged && std::env::var("SAVALET_DESKTOP_REUSE_SERVER").as_deref() == Ok("1")
             && probe_health_once(port, None)
         {
             return Ok(Self {
@@ -107,10 +122,22 @@ impl SidecarSupervisor {
                 instance_id: None,
                 reused_port: Some(port),
                 startup: Arc::default(),
+                _home_lock: None,
             });
         }
 
-        let repo_root = resolve_repo_root()?;
+        let mut home_lock = None;
+        let repo_root = if packaged {
+            prepare_home(home).map_err(|e| format!("无法初始化本地数据目录 {}：{e}", home.display()))?;
+            let lock = std::fs::File::options().write(true).create(true).truncate(false)
+                .open(home.join("desktop.lock")).map_err(|e| format!("无法锁定数据目录：{e}"))?;
+            lock.try_lock().map_err(|_| "此用户的 Savalet 已在运行，请切换到已打开的窗口")?;
+            home_lock = Some(Arc::new(lock));
+            std::env::current_exe().map_err(|e| e.to_string())?
+                .parent().ok_or("无法定位安装目录")?.join("runtime")
+        } else {
+            resolve_repo_root()?
+        };
         let launcher = repo_root.join("scripts").join("start-local.mjs");
         if !launcher.is_file() {
             return Err(format!(
@@ -120,16 +147,32 @@ impl SidecarSupervisor {
         }
 
         let instance_id = uuid::Uuid::new_v4().to_string();
-        let mut cmd = Command::new("node");
+        let mut cmd = if packaged {
+            let mut cmd = Command::new(repo_root.join("node.exe"));
+            for (key, _) in std::env::vars_os() {
+                let name = key.to_string_lossy().to_ascii_uppercase();
+                if name.starts_with("SAVALET_") || name.starts_with("TAURI_SIGNING_")
+                    || matches!(name.as_str(), "NODE_OPTIONS" | "NODE_PATH") {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.env("SAVALET_PACKAGED_ROOT", &repo_root)
+                .env("SAVALET_HOME", home)
+                .env("SAVALET_CONFIG", home.join("config/savalet.local.yaml"));
+            cmd
+        } else {
+            Command::new("node")
+        };
         cmd.arg(&launcher)
-            .current_dir(&repo_root)
+            .current_dir(if packaged { home } else { &repo_root })
             .env("SAVALET_SERVER_HOST", "127.0.0.1")
             .env("SAVALET_DESKTOP_HOST", "1")
             .env("SAVALET_DESKTOP_INSTANCE_ID", &instance_id)
             .env("SAVALET_DESKTOP_BRIDGE_URL", bridge_url)
             .env("SAVALET_DESKTOP_BRIDGE_TOKEN", bridge_token)
             .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
+            // The installer can exit while the restarted process is still writing startup logs.
+            .stdout(if packaged { Stdio::null() } else { Stdio::inherit() })
             .stderr(Stdio::piped());
 
         #[cfg(windows)]
@@ -164,6 +207,7 @@ impl SidecarSupervisor {
             instance_id: Some(instance_id),
             reused_port: None,
             startup,
+            _home_lock: home_lock,
         })
     }
 
@@ -314,6 +358,21 @@ fn is_desktop_health(response: &str, instance_id: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_does_not_replace_an_existing_config() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        prepare_home(&home).unwrap();
+        let config = home.join("config/savalet.local.yaml");
+        let initial = std::fs::read_to_string(&config).unwrap();
+        assert!(initial.contains("workspaces: []"));
+        std::fs::write(&config, "# user settings").unwrap();
+        prepare_home(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "# user settings");
+        std::fs::remove_file(config).unwrap();
+        std::fs::remove_dir(home.join("config")).unwrap();
+        std::fs::remove_dir(home).unwrap();
+    }
 
     #[test]
     fn locates_savalet_repo_root_from_src_tauri() {

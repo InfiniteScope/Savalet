@@ -256,6 +256,17 @@ test("desktop-only endpoints and toggles are unavailable in local web and server
   }
 });
 
+test("desktop updates require a same-origin POST and never forward download URLs or installer arguments", async (t) => {
+  const { base, calls, request } = await start(t, { localAuto: true });
+  const path = "/api/admin/desktop/update/";
+  assert.equal((await request("POST", path + "install", {}, true, { Origin: "https://example.test" })).status, 403);
+  assert.equal((await request("POST", path + "install", {}, true)).status, 403);
+  assert.equal((await request("GET", path + "install", undefined, false, { Origin: base })).status, 405);
+  assert.equal((await request("POST", path + "other", {}, false, { Origin: base })).status, 404);
+  assert.equal((await request("POST", path + "download", { url: "https://example.test" }, false, { Origin: base })).status, 200);
+  assert.deepEqual(calls, [["POST", "/desktop/update/download", undefined]]);
+});
+
 test("desktop window routes use the bridge without plugins and reject cross-origin requests", async (t) => {
   const { base, calls, request } = await start(t, { localAuto: true });
   const health = (await request("GET", "/health")).body;

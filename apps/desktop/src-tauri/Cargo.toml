@@ -9,6 +9,9 @@ license = "MIT OR Apache-2.0"
 # while desktop builds & tests run cleanly via `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`.
 [workspace]
 
+[features]
+packaged = ["tauri/custom-protocol"]
+
 [lib]
 name = "savalet_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -30,6 +33,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy"] }
 webview2-com = "0.39"
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 

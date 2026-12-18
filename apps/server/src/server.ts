@@ -3745,6 +3745,25 @@ export async function createSavaletServer(
       const profile = await services.profile_user?.listEntries(ownerContext({}, ""), { status: "active" });
       return sendJson(res, 200, discovery.view(interestWeights(profile ?? [])));
     }
+    if (path.startsWith("/api/admin/desktop/update/")) {
+      if (!requireDesktopAdmin(req, res) || !desktopBridge) return;
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!isSameOriginDesktopRequest(req) || req.headers.origin === undefined) {
+        return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      }
+      const action = /^\/api\/admin\/desktop\/update\/(status|auto|check|download|install|mode-manual|mode-check|mode-download)$/.exec(path)?.[1];
+      if (!action) return sendFailure(res, 404, "NOT_FOUND");
+      if (action === "install" && (inFlightRoutes > 1 || approvalRegistry.hasPending() ||
+          profileSyncInFlight || profileJobs.size || discovery?.isBusy())) {
+        return sendFailure(res, 409, "UPDATE_BUSY", { message: "请等待当前任务结束后再安装" });
+      }
+      try {
+        const response = await desktopBridge.request("POST", `/desktop/update/${action}`);
+        return sendJson(res, response.status, response.body ?? {});
+      } catch {
+        return sendFailure(res, 502, "DESKTOP_BRIDGE_UNAVAILABLE");
+      }
+    }
     if (path.startsWith("/api/admin/desktop/window/")) {
       return handleDesktopWindow(req, res, path);
     }
@@ -7122,7 +7141,7 @@ export async function createSavaletServer(
         return;
       }
       const installerOpts = {
-        repo_root: cwd,
+        repo_root: env.SAVALET_PACKAGED_ROOT ?? cwd,
         ...(options.agent_home_dir ? { home_dir: options.agent_home_dir } : {}),
         now: clock,
       };

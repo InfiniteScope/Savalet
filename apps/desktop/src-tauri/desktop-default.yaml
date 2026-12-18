@@ -1,0 +1,21 @@
+deployment:
+  mode: local
+server:
+  host: 127.0.0.1
+  port: 8787
+ipc:
+  transport: loopback_http
+  endpoint: http://127.0.0.1:0
+storage:
+  data_dir: ./.savalet/data
+  sqlite_path: ./.savalet/data/savalet.sqlite
+local_admin:
+  enabled: true
+watcher:
+  enabled: true
+embedding:
+  provider: hashing
+  dimensions: 256
+document_parser:
+  provider: builtin
+workspaces: []

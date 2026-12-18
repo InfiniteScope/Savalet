@@ -193,7 +193,7 @@ export const I18N_MESSAGES = {
 
     // 设置：关于
     "settings.about.heading": "关于 Savalet",
-    "settings.about.subtitle": "Local Context Plane for Multi-Agent Workflows",
+    "settings.about.subtitle": "版本、更新与运行状态",
     "settings.about.version": "版本",
     "settings.about.runtime": "运行环境",
     "settings.about.desktopHost": "Tauri 2 桌面端",
@@ -407,7 +407,7 @@ export const I18N_MESSAGES = {
 
     // Settings: About
     "settings.about.heading": "About Savalet",
-    "settings.about.subtitle": "Local Context Plane for Multi-Agent Workflows",
+    "settings.about.subtitle": "Version, updates and service status",
     "settings.about.version": "Version",
     "settings.about.runtime": "Runtime",
     "settings.about.desktopHost": "Tauri 2 Desktop",

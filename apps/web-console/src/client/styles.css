@@ -14378,3 +14378,8 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
     grid-template-columns: 1fr;
   }
 }
+.v2-update-panel { padding: 0 16px; border-radius: 16px; background: var(--bg-panel); }
+.v2-update-panel progress { width: 100%; max-width: 240px; height: 6px; accent-color: var(--accent-teal); }
+.v2-update-panel details { font-size: 13px; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.v2-update-panel details p { white-space: pre-wrap; max-height: 160px; overflow: auto; }
+.v2-update-panel summary { cursor: pointer; padding: 8px 0; }

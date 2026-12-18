@@ -8,6 +8,7 @@
 
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { DesktopUpdates, type UpdateController } from "./DesktopUpdates.tsx";
 import { settingsDestinations } from "../lib/settings-search.ts";
 import { resetHarnessSettings, saveHarnessSettings } from "../lib/api.ts";
 import type { ActiveModelContextLimit } from "../lib/context-limits.ts";
@@ -75,6 +76,7 @@ export type SettingsTab =
   | "about";
 
 export interface SettingsModalProps {
+  updates: UpdateController;
   open: boolean;
   activeTab: SettingsTab;
   onTabChange: (tab: SettingsTab) => void;
@@ -362,6 +364,7 @@ export function SettingsModal({
   compactPresets,
   modelContextLimit,
   desktopTerminalAvailable = false,
+  updates,
   onCompactThresholdChange,
   health,
   modelRegistry,
@@ -392,7 +395,8 @@ export function SettingsModal({
   const searchRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const destinations = useMemo(
-    () => settingsDestinations(searchQuery, language, canManage), [searchQuery, language, canManage],
+    () => settingsDestinations(searchQuery, language, canManage, health?.desktop_host === true),
+    [searchQuery, language, canManage, health?.desktop_host],
   );
   const [savingSafety, setSavingSafety] = useState(false);
 
@@ -1278,11 +1282,12 @@ export function SettingsModal({
                   <div className="v2-about-head">
                     <h4>Savalet · 知侍</h4>
                     <p>
-                      本地优先的个人知识库 Agent Harness —— 让多端编码与研究助手在严格安全边界内共享同一套实时索引、证据引证与分域个人画像。
+                      {language === "en" ? "Your local library, conversations and preferences." : "在本机管理知识库、对话和偏好，按需分享给外部 Agent。"}
                     </p>
                   </div>
                 </section>
 
+                {health?.desktop_host && <DesktopUpdates updates={updates} en={language === "en"} />}
                 <div className="v2-about-grid">
                   <div className="v2-about-metric">
                     <span className="v2-about-metric-label">数据面守护进程</span>

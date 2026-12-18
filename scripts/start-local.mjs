@@ -37,6 +37,7 @@ const {
 } = await import("../apps/server/src/index.ts");
 
 const cwd = process.cwd();
+const packaged = process.env.SAVALET_PACKAGED_ROOT;
 const supervised = process.env.SAVALET_CORE_ATTACHED === "1";
 const reused = process.env.SAVALET_CORE_ENDPOINT?.trim();
 const attached = supervised || Boolean(reused);
@@ -88,6 +89,7 @@ async function listenLocal(listen, { host, port, defaultPort, local, label }) {
 
 function resolveSavaletdBinary(savaletLogger) {
   const exe = process.platform === "win32" ? "savaletd.exe" : "savaletd";
+  if (packaged) return { command: join(packaged, exe), prefixArgs: [] };
   const preferred = process.env.SAVALET_DAEMON_PROFILE;
   const explicitProfile = preferred === "release" || preferred === "debug" ? preferred : null;
   const profiles = explicitProfile ? [explicitProfile] : ["release", "debug"];
@@ -140,6 +142,7 @@ function startSavaletd(config, configPath, savaletLogger, embedding, initialInde
     const bin = resolveSavaletdBinary(savaletLogger);
     const ipcPort = new URL(config.ipc.endpoint).port || "8788";
     const args = [...bin.prefixArgs];
+    if (packaged) args.push("--policy", join(packaged, "config", "policy.default.yaml"));
     if (configPath) args.push("--config", configPath);
     args.push("--port", ipcPort);
     if (initialIndex) args.push("--index-stdin");
@@ -387,7 +390,7 @@ async function startLocal() {
     const endpoint = new URL(config.embedding.bridge_endpoint);
     await listenLocal(bridge.listen, {
       host: endpoint.hostname.replace(/^\[|\]$/g, ""),
-      port: Number(endpoint.port || 8789),
+      port: packaged ? 0 : Number(endpoint.port || 8789),
       defaultPort: 8789,
       local,
       label: "解析桥",
@@ -439,7 +442,7 @@ async function startLocal() {
   appServer = started.server;
   const address = await listenLocal(appServer.listen, {
     host: attached ? "127.0.0.1" : appServer.config.server.host,
-    port: attached ? 0 : appServer.config.server.port,
+    port: attached || packaged ? 0 : appServer.config.server.port,
     defaultPort: 8787,
     local,
     label: "工作台",

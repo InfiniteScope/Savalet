@@ -14,6 +14,8 @@ To keep retrieval available after closing the window, [connect the desktop to an
 
 ## Commands
 
+See [Windows installation and updates](../../docs/windows-release.md) for the self-contained installer, release signing and update channel. The development commands below use the source checkout.
+
 ```powershell
 # Build frontend assets first
 pnpm build:web

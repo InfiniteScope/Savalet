@@ -1783,6 +1783,10 @@ test("settings search locates individual controls, routes models and respects gu
   assert.equal(settingsDestinations("RECALL test", "en", true)[0]?.id, "recall");
   assert.equal(settingsDestinations("导出 画像", "zh", true)[0]?.id, "pack");
   assert.equal(settingsDestinations("MCP HTTP", "en", true)[0]?.id, "manual");
+  assert.equal(settingsDestinations("自动下载", "zh", true, true)[0]?.tab, "about");
+  assert.equal(settingsDestinations("updates", "en", true, true)[0]?.id, "updates");
+  assert.deepEqual(settingsDestinations("版本更新", "zh", true, false), []);
+  assert.deepEqual(settingsDestinations("版本更新", "zh", false, true), []);
   assert.deepEqual(settingsDestinations("context pack", "en", false), []);
   assert.equal(settingsDestinations("Dark", "en", false)[0]?.id, "theme");
   for (const term of ["画像", "联网", "只读", "rerank", "embedding", "notify", "LLM"]) {

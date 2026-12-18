@@ -141,6 +141,7 @@ import { TurnMinimapRail } from "./components/TurnMinimapRail.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { useSidebarCounts } from "./lib/use-sidebar-counts.ts";
+import { useDesktopUpdates } from "./components/DesktopUpdates.tsx";
 import { deferredPanel } from "./components/DeferredPanel.tsx";
 import { discoverySummary } from "./lib/api.ts";
 import type { SettingsTab } from "./components/SettingsModal.tsx";
@@ -2885,6 +2886,7 @@ export function App() {
     void sendMessage();
   };
 
+  const updates = useDesktopUpdates(health?.desktop_host === true && authReady && isOwner);
   const openSettingsAt = useCallback((tab: SettingsTab) => {
     setSettingsModelSubTab("llm");
     setRecallPartitionId(null);
@@ -3319,6 +3321,11 @@ export function App() {
             </button>
           ) : null}
 
+          {ownerView && (updates.state?.phase === "available" || updates.state?.phase === "ready") && (
+            <button type="button" className="v2-ghost-pill active" onClick={() => openSettingsAt("about")}>
+              {language === "en" ? "Update" : "更新"} {updates.state.next}
+            </button>
+          )}
           {!ownerView ? (
             <button
               type="button"
@@ -4415,6 +4422,7 @@ export function App() {
 
       {/* ==================== MODALS ==================== */}
       {settingsOpen && <SettingsModal
+        updates={updates}
         open={settingsOpen}
         activeTab={settingsTab}
         onTabChange={setSettingsTab}

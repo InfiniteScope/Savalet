@@ -459,6 +459,22 @@ export async function killDesktopPtySession(sessionId: string): Promise<void> {
 }
 
 /** 桌面端自定义无边框窗口控制（仅 Tauri 桌面端回环宿主可用）。 */
+export type UpdateMode = "manual" | "check" | "download";
+export type UpdateAction = "status" | "auto" | "check" | "download" | "install" | `mode-${UpdateMode}`;
+export interface UpdateState {
+  version: string;
+  phase: "idle" | "disabled" | "checking" | "current" | "available" | "downloading" | "ready" | "installing" | "check_failed" | "download_failed";
+  mode: UpdateMode;
+  next?: string | null;
+  notes?: string | null;
+  received: number;
+  total: number | null;
+}
+
+export async function desktopUpdate(action: UpdateAction): Promise<UpdateState> {
+  return requestJson<UpdateState>("/api/admin/desktop/update/" + action, { method: "POST" });
+}
+
 export async function fetchDesktopWindowState(): Promise<{ maximized: boolean }> {
   return requestJson<{ maximized: boolean }>("/api/admin/desktop/window/state");
 }
