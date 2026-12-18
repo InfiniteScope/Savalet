@@ -14,7 +14,12 @@ import { isIP } from "node:net";
 import { join, resolve } from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline";
-import {
+import { enableCompileCache } from "node:module";
+
+// Let V8 reuse compiled modules across desktop launches and extension wakes.
+// Node honours NODE_DISABLE_COMPILE_CACHE and reports an unwritable cache without throwing.
+if (!process.env.NODE_COMPILE_CACHE) enableCompileCache();
+const {
   createEmbeddingBridgeServer,
   createKnowledgeOrgStore,
   createModelRegistryStore,
@@ -29,7 +34,7 @@ import {
   parserFingerprint,
   readOwnerToken,
   redactText,
-} from "../apps/server/src/index.ts";
+} = await import("../apps/server/src/index.ts");
 
 const cwd = process.cwd();
 

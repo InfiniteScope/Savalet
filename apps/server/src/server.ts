@@ -12,6 +12,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, platform, tmpdir } from "node:os";
@@ -749,7 +750,7 @@ function estimateEmbedTokensForFile(ext: string, sizeBytes: number): number {
  * 确认前只读预览目录结构与大文件风险：不写入数据库、不触发索引或画像编译。
  * 有界扫描最多 2000 个可读文件，统计总体积、大文档清单与预计 Embedding Token 消耗。
  */
-function inspectWorkspaceDirectory(dirPath: string): {
+async function inspectWorkspaceDirectory(dirPath: string): Promise<{
   estimated_files: number;
   count_capped: boolean;
   total_bytes: number;
@@ -759,7 +760,7 @@ function inspectWorkspaceDirectory(dirPath: string): {
   large_file_threshold_mb: number;
   requires_large_file_confirm: boolean;
   top_entries: string[];
-} {
+}> {
   const MAX_FILES = 2000;
   const MAX_DEPTH = 6;
   let estimatedFiles = 0;
@@ -776,7 +777,7 @@ function inspectWorkspaceDirectory(dirPath: string): {
     const current = queue.shift()!;
     let entries;
     try {
-      entries = readdirSync(current.dir, { withFileTypes: true });
+      entries = await readdir(current.dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -801,7 +802,9 @@ function inspectWorkspaceDirectory(dirPath: string): {
         const absFile = join(current.dir, entry.name);
         let sizeBytes = 0;
         try {
-          sizeBytes = statSync(absFile).size;
+          const info = await lstat(absFile);
+          if (!info.isFile()) continue;
+          sizeBytes = info.size;
         } catch {
           sizeBytes = 0;
         }
@@ -851,12 +854,12 @@ function inspectWorkspaceDirectory(dirPath: string): {
 
 type ImportEmbeddingPolicy = "skip_large" | "lexical_only" | "embed_all";
 
-function resolveImportEmbeddingDepth(
+async function resolveImportEmbeddingDepth(
   body: Record<string, unknown>,
   dirPath: string,
-):
+): Promise<
   | { ok: true; depth: WorkspaceConfig["default_depth"]; policy: ImportEmbeddingPolicy }
-  | { ok: false; status: number; code: string; detail: Record<string, unknown> } {
+  | { ok: false; status: number; code: string; detail: Record<string, unknown> }> {
   const rawPolicy = typeof body.embedding_policy === "string" ? body.embedding_policy.trim() : "";
   const policy: ImportEmbeddingPolicy =
     rawPolicy === "lexical_only" || rawPolicy === "embed_all" || rawPolicy === "skip_large"
@@ -868,7 +871,7 @@ function resolveImportEmbeddingDepth(
   }
   if (policy === "embed_all") {
     const confirmed = body.confirm_large_file_embedding === true;
-    const preview = inspectWorkspaceDirectory(dirPath);
+    const preview = await inspectWorkspaceDirectory(dirPath);
     if (preview.requires_large_file_confirm && !confirmed) {
       return {
         ok: false,
@@ -1403,16 +1406,14 @@ export async function createSavaletServer(
   function recentProfileConversations(): ConversationProfileSource[] {
     const conversations: ConversationProfileSource[] = [];
     try {
-      const recentSummaries = sessionStore.listSessions().slice(0, 30);
-      for (const item of recentSummaries) {
-        const loaded = sessionStore.getSession(item.session_id);
-        if (!loaded || loaded.session.messages.length === 0) continue;
+      for (const session of sessionStore.recentSessions(30)) {
+        if (session.messages.length === 0) continue;
         conversations.push({
-          session_id: loaded.session.session_id,
-          title: loaded.session.messages.some(msg => msg.exclude_from_profile) ? "" : loaded.session.title,
-          partition_id: loaded.session.partition_id,
-          updated_at: loaded.session.updated_at,
-          turns: loaded.session.messages.slice(-24).filter(msg => !msg.exclude_from_profile).map((msg) => ({
+          session_id: session.session_id,
+          title: session.messages.some(msg => msg.exclude_from_profile) ? "" : session.title,
+          partition_id: session.partition_id,
+          updated_at: session.updated_at,
+          turns: session.messages.slice(-24).filter(msg => !msg.exclude_from_profile).map((msg) => ({
             role: msg.role,
             text: msg.text.slice(0, 1200),
             created_at: msg.created_at,
@@ -3804,7 +3805,7 @@ export async function createSavaletServer(
         return sendFailure(res, 409, "WORKSPACE_EXISTS");
       }
       const allowOwnerWrite = body.value.allow_owner_write === true;
-      const depthPlan = resolveImportEmbeddingDepth(body.value, resolved.path);
+      const depthPlan = await resolveImportEmbeddingDepth(body.value, resolved.path);
       if (!depthPlan.ok) {
         sendFailure(res, depthPlan.status, depthPlan.code, depthPlan.detail);
         return;
@@ -3869,7 +3870,7 @@ export async function createSavaletServer(
       const resolved = resolveWorkspaceDirectory(body.value.path, cwd);
       if (!resolved.ok) return sendFailure(res, resolved.error === "PATH_FORBIDDEN" ? 403 : 400, resolved.error);
       const alreadyRegistered = !!mountedAt(resolved.path);
-      const preview = inspectWorkspaceDirectory(resolved.path);
+      const preview = await inspectWorkspaceDirectory(resolved.path);
       const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
       const binding = embeddingRuntime(activeEmbed);
       const embeddingMode = binding.mode === "bridge" ? (binding.local ? "local_bridge" : "remote")
@@ -4253,7 +4254,7 @@ export async function createSavaletServer(
         return;
       }
       const allowOwnerWrite = body.value.allow_owner_write === true;
-      const depthPlan = resolveImportEmbeddingDepth(body.value, resolved.path);
+      const depthPlan = await resolveImportEmbeddingDepth(body.value, resolved.path);
       if (!depthPlan.ok) {
         sendFailure(res, depthPlan.status, depthPlan.code, depthPlan.detail);
         return;
@@ -4350,7 +4351,7 @@ export async function createSavaletServer(
         suffixIndex += 1;
       }
       const allowOwnerWrite = body.value.allow_owner_write === true;
-      const depthPlan = resolveImportEmbeddingDepth(body.value, resolved.path);
+      const depthPlan = await resolveImportEmbeddingDepth(body.value, resolved.path);
       if (!depthPlan.ok) {
         sendFailure(res, depthPlan.status, depthPlan.code, depthPlan.detail);
         return;
@@ -7647,6 +7648,7 @@ export async function createSavaletServer(
         server.closeAllConnections?.();
       }).then(async () => {
         serverUrl = null;
+        sessionStore.flushIndex();
         await drainProfileJobs();
       });
       return closing;

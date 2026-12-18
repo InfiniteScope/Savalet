@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -90,6 +90,52 @@ test("session store persists to disk, reloads intact, and masks raw evidence int
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("session summaries survive eviction, archive, threshold changes and cold starts", t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-session-index-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let tick = 0;
+  const open = () => createSessionStore({
+    sessions_dir: dir, compaction: normalizeAppConfig({}).context_compaction,
+    now: () => new Date(1730000000000 + tick++),
+  });
+  const store = open();
+  for (let n = 0; n < 36; n++) {
+    store.recordExchange("s" + n, {
+      user_message: "archive " + n, user_created_at: new Date(1730000000000).toISOString(),
+      answer: sampleAnswer("reply " + n),
+    });
+  }
+  store.updateSession("s35", { archived: true });
+  store.updateSession("s1", { auto_compact_tokens: 16000 });
+  store.updateSettings({ auto_compact_tokens: 48000 });
+  assert.deepEqual(store.recentSessions(2).map(s => s.session_id), ["s1", "s34"]);
+  assert.equal(store.getSession("s0")?.session.messages[1]?.text, "reply 0");
+  const list = store.listSessions();
+  assert.equal(list.length, 35);
+  assert.equal(list[0]?.threshold_tokens, 16000);
+  assert.equal(list[1]?.threshold_tokens, 48000);
+  list[1]!.preview = "modified";
+  assert.equal(store.listSessions()[1]?.preview, "reply 34");
+  store.flushIndex();
+  const warm = open();
+  assert.deepEqual(warm.listSessions(), store.listSessions());
+  assert.equal(warm.listSessions({ only_archived: true })[0]?.session_id, "s35");
+  assert.equal(warm.deleteSession("s0"), true);
+  assert.equal(warm.getSession("s0"), null);
+  const path = join(dir, "s2.json");
+  const file = JSON.parse(readFileSync(path, "utf8"));
+  file.title = "modified outside the process";
+  writeFileSync(path, JSON.stringify(file));
+  writeFileSync(join(dir, "s3.json"), "{");
+  const fresh = open();
+  assert.equal(fresh.listSessions().find(s => s.session_id === "s2")?.title, file.title);
+  assert.equal(fresh.getSession("s3"), null);
+  assert.equal(fresh.getSession("s0"), null);
+  writeFileSync(join(dir, "session-summaries-v1.cache"), "invalid");
+  assert.deepEqual(open().listSessions(), fresh.listSessions());
+  assert.throws(() => fresh.ensureSession("SETTINGS"), /ID/);
 });
 
 test("session settings reload a remembered partition and accept legacy settings files", (t) => {

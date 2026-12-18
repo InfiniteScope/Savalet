@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { nextCreates, type FileReceipt } from "./file-follow-up.ts";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -167,6 +168,9 @@ export class SessionStoreError extends Error {
 }
 
 export interface SessionStore {
+  /** Only the newest non-archived conversations, without projecting each context. */
+  recentSessions(limit: number): PersistedSession[];
+  flushIndex(): void;
   getSettings(): SessionSettings;
   updateSettings(patch: Partial<SessionSettings>): SessionSettings;
   listSessions(options?: { include_archived?: boolean; only_archived?: boolean }): SessionSummaryItem[];
@@ -233,7 +237,7 @@ export function clampAutoCompactTokens(value: unknown, fallback = DEFAULT_AUTO_C
 function assertValidSessionId(raw: string): string {
   // ctx.session_id 在主人路径下带有 `owner:` 前缀；统一剥离以保证跨接口与 Windows 文件名一致且安全。
   const normalized = raw.trim().replace(/^owner:/i, "");
-  if (!SESSION_ID_RE.test(normalized)) {
+  if (!SESSION_ID_RE.test(normalized) || /^(settings|index)$/i.test(normalized)) {
     throw new SessionStoreError(400, "INVALID_SESSION_ID", "会话 ID 格式不合法");
   }
   return normalized;
@@ -370,7 +374,7 @@ function atomicWriteJson(filePath: string, data: unknown): void {
   const dir = filePath.slice(0, Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\")));
   if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-  writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
   renameSync(tmpPath, filePath);
 }
 
@@ -381,7 +385,14 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
   const compactionConfig = options.compaction;
   const logger = options.logger;
 
-  const memorySessions = new Map<string, PersistedSession>();
+  // The index is disposable. Only the session file is authoritative.
+  type RecordInfo = { summary: SessionSummaryItem; threshold: number | null; stamp: string };
+  const records = new Map<string, RecordInfo>();
+  const bodies = new Map<string, { value: PersistedSession; bytes: number }>();
+  const indexPath = join(sessionsDir, "session-summaries-v1.cache");
+  let order: RecordInfo[] | undefined;
+  let dirtyIndex = false;
+  let bodyBytes = 0;
   let settings: SessionSettings = {
     auto_compact_tokens: clampAutoCompactTokens(
       compactionConfig.auto_compact_tokens,
@@ -417,50 +428,130 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         // 忽略损坏的设置文件，回退默认值。
       }
     }
+    const cached = new Map<string, RecordInfo>();
     try {
-      for (const entry of readdirSync(sessionsDir)) {
-        if (!entry.endsWith(".json") || entry === "settings.json" || entry === "index.json") {
-          continue;
-        }
-        try {
-          const parsed = JSON.parse(
-            readFileSync(join(sessionsDir, entry), "utf8"),
-          ) as PersistedSession;
-          if (
-            parsed &&
-            parsed.schema_version === "savalet.session.v1" &&
-            typeof parsed.session_id === "string" &&
-            SESSION_ID_RE.test(parsed.session_id) &&
-            Array.isArray(parsed.messages)
-          ) {
-            memorySessions.set(parsed.session_id, {
-              ...parsed,
-              archived: parsed.archived === true,
-              checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
-              partition_id: typeof parsed.partition_id === "string" ? parsed.partition_id : null,
-              auto_compact_tokens:
-                typeof parsed.auto_compact_tokens === "number"
-                  ? clampAutoCompactTokens(parsed.auto_compact_tokens)
-                  : null,
-            });
+      if (lstatSync(indexPath).isFile()) {
+        const rows: RecordInfo[] = JSON.parse(readFileSync(indexPath, "utf8"));
+        for (const row of rows) {
+          if (row?.summary && typeof row.summary.updated_at === "string" &&
+              typeof row.summary.title === "string" && typeof row.summary.preview === "string" &&
+              typeof row.summary.active_tokens === "number" && typeof row.stamp === "string") {
+            cached.set(row.summary.session_id, row);
           }
-        } catch {
-          // 单文件损坏不影响其他会话加载。
         }
       }
-    } catch {
-      // ignore
+    } catch { /* Missing or incomplete cache. Rebuild from individual sessions. */ }
+    for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json") || /^(settings|index)\.json$/i.test(entry.name)) continue;
+      try {
+        const id = assertValidSessionId(entry.name.slice(0, -5));
+        if (entry.name !== id + ".json") continue;
+        const stamp = fileStamp(id);
+        const hit = cached.get(id);
+        if (hit && stamp === hit.stamp) {
+          records.set(id, hit);
+        } else {
+          const session = readBody(id);
+          records.set(id, describe(session, stamp));
+          dirtyIndex = true;
+        }
+      } catch { /* A broken document must not hide the rest of the library. */ }
     }
+    if (cached.size !== records.size) dirtyIndex = true;
+    flushIndex();
+  }
+
+  function fileStamp(id: string): string {
+    const st = lstatSync(sessionFilePath(id), { bigint: true });
+    if (!st.isFile()) throw new Error("Invalid session file");
+    return [st.size, st.mtimeNs, st.ctimeNs, st.ino].join(":");
+  }
+
+  function readBody(id: string): PersistedSession {
+    const parsed: PersistedSession = JSON.parse(readFileSync(sessionFilePath(id), "utf8"));
+    if (parsed?.schema_version !== "savalet.session.v1" || parsed.session_id !== id ||
+        !Array.isArray(parsed.messages) || typeof parsed.updated_at !== "string") {
+      throw new SessionStoreError(500, "INVALID_SESSION", "会话数据无效，已保留原文件");
+    }
+    return {
+      ...parsed,
+      archived: parsed.archived === true,
+      checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
+      partition_id: typeof parsed.partition_id === "string" ? parsed.partition_id : null,
+      auto_compact_tokens: typeof parsed.auto_compact_tokens === "number"
+        ? clampAutoCompactTokens(parsed.auto_compact_tokens) : null,
+    };
+  }
+
+  function describe(session: PersistedSession, stamp: string): RecordInfo {
+    return { summary: toSummary(session), threshold: session.auto_compact_tokens, stamp };
+  }
+
+  function flushIndex(): void {
+    if (!persist || !dirtyIndex) return;
+    try {
+      atomicWriteJson(indexPath, [...records.values()]);
+      dirtyIndex = false;
+    } catch { /* A read-only cache never prevents access to valid session data. */ }
+  }
+
+  function forgetBody(id: string): void {
+    bodyBytes -= bodies.get(id)?.bytes ?? 0;
+    bodies.delete(id);
+  }
+
+  function retain(session: PersistedSession, record: RecordInfo): void {
+    forgetBody(session.session_id);
+    const bytes = persist ? Number(record.stamp.split(":", 1)[0]) : 0;
+    if (bytes > 8 * 1024 * 1024) return;
+    bodies.set(session.session_id, { value: session, bytes });
+    bodyBytes += bytes;
+    while (persist && (bodies.size > 12 || bodyBytes > 8 * 1024 * 1024)) {
+      forgetBody(bodies.keys().next().value!);
+    }
+  }
+
+  function loadSession(id: string, retainBody = true): PersistedSession | undefined {
+    let record = records.get(id);
+    if (!record) return undefined;
+    const hot = bodies.get(id);
+    if (hot) {
+      if (retainBody) retain(hot.value, record);
+      return hot.value;
+    }
+    const stamp = fileStamp(id);
+    const session = readBody(id);
+    if (stamp !== record.stamp) {
+      record = describe(session, stamp);
+      records.set(id, record);
+      order = undefined;
+      dirtyIndex = true;
+    }
+    if (retainBody) retain(session, record);
+    return session;
+  }
+
+  function ordered(): RecordInfo[] {
+    return order ??= [...records.values()].sort((a, b) => b.summary.updated_at.localeCompare(a.summary.updated_at));
   }
 
   loadInitialDiskState();
 
   function saveSession(session: PersistedSession): void {
-    memorySessions.set(session.session_id, session);
-    if (!persist) return;
-    atomicWriteJson(sessionFilePath(session.session_id), session);
+    const id = session.session_id;
+    if (persist) {
+      if (!records.has(id) && existsSync(sessionFilePath(id))) {
+        throw new SessionStoreError(409, "SESSION_CONFLICT", "本地已有同名会话，请检查原文件");
+      }
+      try { atomicWriteJson(sessionFilePath(id), session); }
+      catch (error) { forgetBody(id); throw error; }
+    }
+    const record = describe(session, persist ? fileStamp(id) : "");
+    records.set(id, record);
+    order = undefined;
+    dirtyIndex = true;
+    retain(session, record);
   }
-
   function saveSettings(next: SessionSettings): void {
     if (!persist) return;
     atomicWriteJson(settingsPath(), next);
@@ -552,7 +643,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     defaults: { partition_id?: string | null } = {},
   ): PersistedSession {
     const validId = assertValidSessionId(sessionId);
-    const existing = memorySessions.get(validId);
+    const existing = loadSession(validId);
     if (existing) return existing;
     const nowIso = clock().toISOString();
     const created: PersistedSession = {
@@ -601,23 +692,32 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       return { ...settings };
     },
 
-    listSessions(options?: { include_archived?: boolean; only_archived?: boolean }): SessionSummaryItem[] {
-      const includeArchived = options?.include_archived === true;
-      const onlyArchived = options?.only_archived === true;
-      return [...memorySessions.values()]
-        .filter((s) => {
-          const isArch = s.archived === true;
-          if (onlyArchived) return isArch;
-          if (includeArchived) return true;
-          return !isArch;
-        })
-        .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-        .map(toSummary);
+    flushIndex,
+
+    recentSessions(limit) {
+      const items: PersistedSession[] = [];
+      for (const { summary } of ordered()) {
+        if (items.length >= limit) break;
+        if (summary.archived) continue;
+        try {
+          const body = loadSession(summary.session_id, false);
+          if (body && !body.archived) items.push(body);
+        } catch { /* Skip unreadable sessions during background learning. */ }
+      }
+      return items;
     },
 
+    listSessions(options) {
+      const out: SessionSummaryItem[] = [];
+      for (const { summary, threshold } of ordered()) {
+        if (options?.only_archived ? !summary.archived : summary.archived && !options?.include_archived) continue;
+        out.push({ ...summary, threshold_tokens: threshold ?? settings.auto_compact_tokens });
+      }
+      return out;
+    },
     getSession(sessionId: string): { session: PersistedSession; stats: SessionContextStats } | null {
       const validId = assertValidSessionId(sessionId);
-      const found = memorySessions.get(validId);
+      const found = loadSession(validId);
       if (!found) return null;
       const { stats } = computeProjection(found);
       return { session: found, stats };
@@ -655,7 +755,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
 
     updateSession(sessionId, patch) {
       const validId = assertValidSessionId(sessionId);
-      const existing = memorySessions.get(validId);
+      const existing = loadSession(validId);
       if (!existing) {
         throw new SessionStoreError(404, "SESSION_NOT_FOUND", `找不到会话：${validId}`);
       }
@@ -695,14 +795,19 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
 
     deleteSession(sessionId: string): boolean {
       const validId = assertValidSessionId(sessionId);
-      const existed = memorySessions.delete(validId);
+      if (!records.has(validId)) return false;
       if (persist) {
         const path = sessionFilePath(validId);
         if (existsSync(path)) {
           unlinkSync(path);
         }
       }
-      return existed;
+      forgetBody(validId);
+      records.delete(validId);
+      order = undefined;
+      dirtyIndex = true;
+      flushIndex();
+      return true;
     },
 
     projectContext(sessionId: string, pendingUserMessage = ""): SessionProjection {
@@ -765,7 +870,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     },
 
     settleApproval(sessionId, messageId, callId, tool, status, summary, text, file) {
-      const session = memorySessions.get(assertValidSessionId(sessionId));
+      const session = loadSession(assertValidSessionId(sessionId));
       if (!session) return;
       const index = session.messages.findIndex(m => m.id === messageId && m.role === "assistant");
       const message = session.messages[index];
@@ -799,7 +904,8 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
 
     async compactSession(sessionId, compactOptions): Promise<CompactSessionResult> {
       const validId = assertValidSessionId(sessionId);
-      const session = memorySessions.get(validId);
+      const session = loadSession(validId);
+      const version = records.get(validId);
       if (!session) {
         throw new SessionStoreError(404, "SESSION_NOT_FOUND", `找不到会话：${validId}`);
       }
@@ -928,7 +1034,8 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
 
       const nowIso = clock().toISOString();
       // 异步压缩恢复前检查会话是否已被删除或替换，避免把已删除会话“复活”写回内存与磁盘。
-      if (memorySessions.get(validId) !== session) {
+      if (records.get(validId) !== version) {
+        if (records.has(validId)) throw new SessionStoreError(409, "SESSION_CONFLICT", "会话在压缩期间已更新，请重试");
         throw new SessionStoreError(404, "SESSION_NOT_FOUND", `会话在压缩期间已被删除：${validId}`);
       }
       const tentativeCheckpoint: CompactionCheckpoint = {
@@ -970,7 +1077,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
 
     exportMarkdown(sessionId: string): { filename: string; markdown: string } {
       const validId = assertValidSessionId(sessionId);
-      const session = memorySessions.get(validId);
+      const session = loadSession(validId);
       if (!session) {
         throw new SessionStoreError(404, "SESSION_NOT_FOUND", `找不到会话：${validId}`);
       }
