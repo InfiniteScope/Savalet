@@ -431,6 +431,41 @@ test("adjacent SQLite reads use sequence order, refill duplicate windows and rec
   }
 });
 
+test("offline vector plans return identical scoped results when the match lies beyond the size probe", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-vector-plan-"));
+  const path = createFixtureDb(dir);
+  const url = "http://127.0.0.1:11434/v1/embeddings";
+  const db = new DatabaseSync(path);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  db.exec("ALTER TABLE chunk_vectors ADD COLUMN space_id TEXT NOT NULL DEFAULT ''");
+  db.prepare("UPDATE chunk_vectors SET space_id=?").run(embeddingSpaceId("openai", url, "test"));
+  const client = createSqliteReadonlySavaletdClient({
+    sqlite_path: path, embedding: { url, model: "test", dimensions: 4 },
+    fetch_impl: async () => Response.json({ data: [{ embedding: [1, 0, 0, 0] }] }),
+  });
+  const search = async (workspace_id?: string) => {
+    const res = await client.searchIndex({
+      visible_scopes: ["blog-public"], workspace_id, mode: "vector", vector_min_score: 0,
+      query: "unrelated", top_k: 3, include_diagnostics: true,
+    });
+    assert.equal(res.diagnostics?.effective_mode, "vector");
+    return res.hits.map(h => [h.doc_id, h.evidence_id, h.score]);
+  };
+  const small = await search();
+  assert.ok(small.length > 0 && small.every(([doc]) => doc === "doc_tarjan"));
+  assert.deepEqual(await search("ws_blog"), small);
+  db.exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 300)
+    INSERT INTO files(rowid, file_id, doc_id, workspace_id, rel_path, mime, size_bytes,
+                      content_hash, processing_depth, visibility, index_state)
+    SELECT -n, 'f'||n, 'd'||n, 'ws_blog', 'a'||n||'.md', 'text/markdown', 10,
+           'hash', 'deep-index', 'blog-public', 'indexed' FROM seq;`);
+  assert.deepEqual(await search(), small);
+  assert.deepEqual(await search("ws_blog"), small);
+});
+
 test("offline searches check the model, dimension and scope before sending any text and again after fetch", async t => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-vector-scope-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

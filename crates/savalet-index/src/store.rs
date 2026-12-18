@@ -826,21 +826,40 @@ impl SqliteIndex {
             return Ok(Vec::new());
         }
 
-        let mut from = format!(
-            " FROM chunks c
-              JOIN files f ON f.file_id = c.file_id
-              JOIN chunk_vectors v ON v.chunk_id = c.id
-              WHERE f.index_state = 'indexed'
-                AND f.workspace_id NOT IN (SELECT workspace_id FROM vector_exclusions)
-                AND f.visibility IN ({}) AND v.dim = ?",
-            placeholders(visible_scopes.len())
-        );
         let mut values: Vec<Value> = visible_scopes.iter().cloned().map(Value::Text).collect();
-        values.push(Value::Integer(embedder.dimensions() as i64));
-        if let Some(workspace_id) = workspace_id {
-            from.push_str(" AND f.workspace_id = ?");
-            values.push(Value::Text(workspace_id.into()));
+        let mut scope = format!("f.visibility IN ({})", placeholders(visible_scopes.len()));
+        if let Some(id) = workspace_id {
+            if self.is_workspace_embed_disabled(id) {
+                return Err(unavailable());
+            }
+            // Prefer the workspace index when directories share a visibility.
+            scope = format!("likely({scope}) AND f.workspace_id = ?");
+            values.push(Value::Text(id.into()));
         }
+        // Driving the join from a small scope avoids visiting unrelated vectors
+        // twice. On large scopes keep the sequential model scan. The bounded
+        // probe only chooses the plan, never limits the number of candidates.
+        let reader = self.catalog.vector_read_conn()?;
+        let probe = format!(
+            "SELECT EXISTS(SELECT 1 FROM files f WHERE {scope}
+               AND f.index_state = 'indexed' LIMIT 1 OFFSET 256)"
+        );
+        let files_first = !reader.query_row(&probe, params_from_iter(values.iter()), |row| {
+            row.get::<_, bool>(0)
+        })?;
+        let sources = if files_first {
+            "files f CROSS JOIN chunks c ON c.file_id = f.file_id
+                     CROSS JOIN chunk_vectors v ON v.chunk_id = c.id"
+        } else {
+            "chunks c JOIN files f ON f.file_id = c.file_id
+                      JOIN chunk_vectors v ON v.chunk_id = c.id"
+        };
+        let mut from = format!(
+            " FROM {sources} WHERE f.index_state = 'indexed'
+                AND f.workspace_id NOT IN (SELECT workspace_id FROM vector_exclusions)
+                AND {scope} AND v.dim = ?"
+        );
+        values.push(Value::Integer(embedder.dimensions() as i64));
         let known = embedder.space_id();
         if let Some(id) = known {
             from.push_str(" AND v.space_id = ?");
@@ -850,11 +869,22 @@ impl SqliteIndex {
         }
         // Do not send a query to the provider if it cannot find a compatible
         // vector in this scope. Never hold a SQLite connection across HTTP.
-        let exists = self.catalog.vector_read_conn()?.query_row(
+        if files_first && let Some(space) = known {
+            // An empty or newly changed model can be ruled out by its covering index.
+            if !reader.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunk_vectors WHERE space_id = ? AND dim = ?)",
+                params![space, embedder.dimensions() as i64],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(unavailable());
+            }
+        }
+        let exists = reader.query_row(
             &format!("SELECT EXISTS(SELECT 1{from})"),
             params_from_iter(values.iter()),
             |row| row.get::<_, bool>(0),
         )?;
+        drop(reader);
         if !exists {
             return Err(unavailable());
         }
@@ -2664,6 +2694,52 @@ mod tests {
         assert_eq!(output[EMBED_BATCH_SIZE - 1], Some(vec![1.]));
         assert_eq!(output[EMBED_BATCH_SIZE], None);
         assert_eq!(output[EMBED_BATCH_SIZE + 1], Some(vec![2.]));
+    }
+
+    #[test]
+    fn changing_the_scope_size_does_not_limit_vector_candidates_or_expand_visibility() {
+        let fixture = Fixture::new(
+            Some(Arc::new(HashingEmbedding::new(64).unwrap())),
+            DEFAULT_MAX_SLICE_LINES,
+        );
+        let public = ["blog-public".to_string()];
+        let search = |workspace| {
+            fixture
+                .index
+                .search_vector(&public, workspace, "Tarjan", 3, Some(0.0))
+                .unwrap()
+                .into_iter()
+                .map(|(c, score)| (c.doc_id, score))
+                .collect::<Vec<_>>()
+        };
+        let small = search(None);
+        assert!(!small.is_empty());
+        assert!(
+            small
+                .iter()
+                .all(|(id, _)| id == &fixture.public_file.doc_id)
+        );
+        assert_eq!(search(Some("ws_public")), small);
+        fixture
+            .catalog
+            .conn()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 300)
+                 INSERT INTO files(rowid, file_id, doc_id, workspace_id, rel_path, mime, size_bytes,
+                                   content_hash, processing_depth, visibility, index_state)
+                 SELECT -n, 'f'||n, 'd'||n, 'ws_public', 'a'||n||'.md', 'text/markdown', 10,
+                        'hash', 'deep-index', 'blog-public', 'indexed' FROM seq;",
+            )
+            .unwrap();
+        assert_eq!(search(None), small);
+        assert_eq!(search(Some("ws_public")), small);
+        assert!(
+            fixture
+                .index
+                .search_vector(&public, Some("ws_private"), "Tarjan", 3, Some(0.0))
+                .is_err()
+        );
     }
 
     #[test]

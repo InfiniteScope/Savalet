@@ -834,12 +834,11 @@ export function createSqliteReadonlySavaletdClient(
   ) {
     if (!scopes.length || !tableExists(db, "chunks") || !tableExists(db, "files") ||
         !db.prepare("SELECT 1 FROM pragma_table_info('chunk_vectors') WHERE name='space_id'").get()) return null;
-    let sql = `FROM chunk_vectors v
-               JOIN chunks c ON c.id = v.chunk_id
-               JOIN files f ON f.file_id = c.file_id
-               WHERE v.space_id = ? AND f.index_state = 'indexed'
-                 AND f.visibility IN (${placeholders(scopes.length)})`;
-    const args: Array<string | number> = [spaceId, ...scopes];
+    const visible = `f.visibility IN (${placeholders(scopes.length)})`;
+    const scope = workspaceId ? `likely(${visible}) AND f.workspace_id = ?` : visible;
+    const labels = workspaceId ? [...scopes, workspaceId] : scopes;
+    let where = `WHERE v.space_id = ? AND f.index_state = 'indexed' AND ${scope}`;
+    const args: Array<string | number> = [spaceId, ...labels];
     if (tableExists(db, "vector_binding")) {
       const active = db.prepare("SELECT space_id, dim FROM vector_binding WHERE id=1").get();
       if (active && (active.space_id !== spaceId || (dimensions !== undefined && dimensions !== active.dim))) {
@@ -848,17 +847,25 @@ export function createSqliteReadonlySavaletdClient(
       if (active && dimensions === undefined) dimensions = Number(active.dim);
     }
     if (tableExists(db, "vector_exclusions")) {
-      sql += " AND f.workspace_id NOT IN (SELECT workspace_id FROM vector_exclusions)";
-    }
-    if (workspaceId) {
-      sql += " AND f.workspace_id = ?";
-      args.push(workspaceId);
+      if (workspaceId && db.prepare("SELECT 1 FROM vector_exclusions WHERE workspace_id = ?").get(workspaceId)) return null;
+      where += " AND f.workspace_id NOT IN (SELECT workspace_id FROM vector_exclusions)";
     }
     if (dimensions !== undefined) {
-      sql += " AND v.dim = ?";
+      where += " AND v.dim = ?";
       args.push(dimensions);
     }
-    return { sql, args };
+    // Mirror the Rust bounded probe. Large scopes benefit from a sequential
+    // model scan, while tiny ones should only read their own vectors.
+    const filesFirst = !db.prepare(
+      `SELECT 1 FROM files f WHERE ${scope} AND f.index_state='indexed' LIMIT 1 OFFSET 256`,
+    ).get(...labels);
+    if (filesFirst && dimensions !== undefined && !db.prepare(
+      "SELECT 1 FROM chunk_vectors WHERE space_id=? AND dim=? LIMIT 1",
+    ).get(spaceId, dimensions)) return null;
+    const sources = filesFirst
+      ? "files f CROSS JOIN chunks c ON c.file_id = f.file_id CROSS JOIN chunk_vectors v ON v.chunk_id = c.id"
+      : "chunk_vectors v JOIN chunks c ON c.id = v.chunk_id JOIN files f ON f.file_id = c.file_id";
+    return { sql: `FROM ${sources} ${where}`, where, args };
   }
 
   function runVector(
@@ -909,7 +916,9 @@ export function createSqliteReadonlySavaletdClient(
     const rows = db.prepare(`SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                       c.rel_path, c.workspace_id, c.content_hash, f.visibility,
                       c.file_id, COALESCE(c.heading, '') AS heading
-                      ${sql} AND c.id IN (${placeholders(winners.length)})`)
+                      FROM chunks c CROSS JOIN files f ON f.file_id = c.file_id
+                      CROSS JOIN chunk_vectors v ON v.chunk_id = c.id
+                      ${filter.where} AND c.id IN (${placeholders(winners.length)})`)
       .all(...args, ...winners.map(w => w.id));
     const byId = new Map(rows.map(row => [Number(row.id), asChunkRow(row)]));
     return winners.map(({ id, score }) => ({ chunk: byId.get(id)!, score }));
