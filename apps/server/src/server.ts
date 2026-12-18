@@ -7592,7 +7592,9 @@ export async function createSavaletServer(
     sendFailure(res, 404, "NOT_FOUND");
   }
 
+  let inFlightRoutes = 0;
   const server = createServer((req, res) => {
+    inFlightRoutes++;
     route(req, res).catch((error) => {
       emitLog(
         "error",
@@ -7605,14 +7607,15 @@ export async function createSavaletServer(
       } else if (!res.writableEnded) {
         res.end();
       }
-    });
+    }).finally(() => { inFlightRoutes--; });
   });
   server.requestTimeout = 180_000;
   server.headersTimeout = 20_000;
 
   let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
-    canSleep: () => !approvalRegistry.hasPending() && !profileSyncInFlight,
+    canSleep: () => inFlightRoutes === 0 && !approvalRegistry.hasPending() &&
+      !profileSyncInFlight && profileJobs.size === 0 && !discovery?.isBusy(),
     server,
     config,
     runtime,

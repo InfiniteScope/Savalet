@@ -472,7 +472,7 @@ async function startLocal() {
           : "未配置 Token（仅公开访客只读）"
     }`,
   );
-  console.log("按 Ctrl+C 停止全部服务。");
+  console.log(attached ? "退出工作台后常驻核心将继续运行。" : "按 Ctrl+C 停止全部服务。");
 }
 
 try {

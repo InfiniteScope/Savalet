@@ -20,4 +20,4 @@ regex = "1"
 getrandom = "0.3"
 blake3.workspace = true
 rusqlite.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "sync"] }

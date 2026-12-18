@@ -13,13 +13,15 @@ import { createCoreClient } from "@savalet/contracts";
 const root = resolve(import.meta.dirname, "../..");
 const binary = join(root, "target/release", process.platform === "win32" ? "savaletd.exe" : "savaletd");
 const dir = mkdtempSync(join(root, "target", "core-test-"));
+const large = process.argv.includes("--large");
 const admin = randomUUID(), client = randomUUID(), owner = randomUUID();
 function cli(args: string[], input = "", success = true) {
   // CLI has neither Node nor a package manager on PATH.
   const result = spawnSync(binary, args, { cwd: dir, windowsHide: true, encoding: "utf8", input,
     timeout: 10_000, env: { SystemRoot: process.env.SystemRoot, PATH: "", TEMP: dir, TMP: dir, TMPDIR: dir,
       SAVALET_CORE_TOKEN: client, SAVALET_IPC_TOKEN: admin } });
-  assert.equal(result.status === 0, success, result.stderr || result.error?.message);
+  if (result.error) throw result.error;
+  assert.equal(result.status === 0, success, result.stderr);
   return result.stdout;
 }
 const put = (name: string, value: unknown) => writeFileSync(join(dir, name),
@@ -49,6 +51,7 @@ async function scenario(personal: boolean) {
     const base = /http:\/\/127\.0\.0\.1:\d+/.exec(log)?.[0];
     assert.ok(base, log.slice(-450));
     const target = ["--config", "settings.yaml", "--port", new URL(base).port];
+    cli(["--core", "--config", "settings.yaml", "--port", "0"], "", false);
     assert.match(cli([...target, "--brief", "copperplane"]), personal ? /private/ : /public/);
     const send = async (path: string, payload: unknown, secret: string = client, expected = 200, origin?: string) => {
       const r = await fetch(base + path, { method: "POST", redirect: "error", body: JSON.stringify(payload),
@@ -69,6 +72,12 @@ async function scenario(personal: boolean) {
     await send("/core/v1/personal", { op: "read", key: "session:SETTINGS" }, admin, 400);
     await send("/core/v1/personal", { op: "delete_session", key: "profile", revision: "fake" }, admin, 400);
     await send("/ipc/v1", {}, client, 401);
+    await send("/ipc/v1", {}, admin, 401, "https://irrelevant.invalid");
+    const link = { action: "attach", supervised: personal, config_path: join(dir, "settings.yaml"),
+      data_dir: join(dir, "data"), sqlite_path: join(dir, "data/bench.sqlite") };
+    await send("/core/v1/runtime", { ...link, supervised: !personal }, admin, 409);
+    await send("/core/v1/runtime", { ...link, data_dir: join(dir, "notes") }, admin, 409);
+    assert.equal((await send("/core/v1/runtime", link, admin)).attached, true);
     assert.equal((await rpc("initialize", { protocolVersion: "2025-06-18" })).result.protocolVersion, "2025-06-18");
     const tools = (await rpc("tools/list")).result.tools.map((t: { name: string }) => t.name);
     assert.equal(tools.includes("savalet_get_user_profile"), personal);
@@ -77,6 +86,8 @@ async function scenario(personal: boolean) {
     const query = { query: "copperplane", mode: "lexical", include_profile: personal };
     const brief = await send("/api/context/brief", query);
     assert.equal(brief.evidences.length, 1);
+    assert.ok(brief.rendered_markdown.includes(brief.evidences[0].evidence_id));
+    assert.equal((await send("/api/context/brief", { query: "copperplane" })).user_profile_markdown, undefined);
     assert.equal(brief.evidences[0].visibility, personal ? "ws:notes" : "blog-public");
     assert.doesNotMatch(JSON.stringify(brief), /sk-1234567890123456|DRAFT|ANOTHER|FOREIGN/);
     assert.equal((await call("savalet_search_evidence", { query: "copperplane", mode: "hybrid" })).isError, false);
@@ -108,12 +119,22 @@ async function scenario(personal: boolean) {
     assert.equal((await vault.list()).items.some(row => row.id === "legacy"), true);
     const started = performance.now();
     const workers = await Promise.all(Array.from({ length: 6 }, () => control("wake")));
+    const wakeMs = Math.round(performance.now() - started);
     assert.equal(new Set(workers.map(w => w.pid)).size, 1);
     const { url, pid } = workers[0];
     assert.equal(JSON.parse(cli([...target, "--wake"])).pid, pid);
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
     const health = await (await fetch(url + "/health")).json();
     assert.equal(health.ipc.ok, true);
+    for (const [path, body] of [["models/embedding", { protocol: "openai" }],
+      ["rag-settings", { document_parser: { provider: "builtin" } }]] as const) {
+      const denied = await fetch(url + "/api/admin/" + path, {
+        method: "PUT", headers: { authorization: "Bearer " + owner, origin: url, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.equal(denied.status, 409);
+      assert.match(await denied.text(), /CORE_REQUIRES_BRIDGE/);
+    }
     const api = async (host: string, method = "GET") => {
       const r = await fetch(host + "/api/admin/sessions", { method, headers: {
         authorization: "Bearer " + owner, origin: host, "content-type": "application/json" },
@@ -123,6 +144,16 @@ async function scenario(personal: boolean) {
     };
     const prior = (await api(url)).sessions.find((s: {session_id: string}) => s.session_id === "legacy");
     assert.equal(prior?.preview, "旧版正文");
+    if (large) {
+      const times = [];
+      for (let i = 0; i < 7; i++) {
+        const t = performance.now();
+        const result = await api(url);
+        assert.equal(result.sessions.length, 1001);
+        times.push(performance.now() - t);
+      }
+      console.log("1001 conversations, median list ms", times.sort((a,b) => a-b)[3]!.toFixed(2));
+    }
     const profileWrite = await fetch(url + "/api/admin/profile", {
       method: "POST", headers: { authorization: "Bearer " + owner, origin: url, "content-type": "application/json" },
       body: JSON.stringify({ scope: "global", category: "communication", key: "format", value: "先讲实现代价", pinned: true }),
@@ -142,7 +173,7 @@ async function scenario(personal: boolean) {
     await assert.rejects(vault.save("session:legacy", old.revision, old.value), /STORE_CONFLICT/);
     await mutate("DELETE");
     assert.equal((await vault.read("session:legacy")).value, null);
-    console.log("wake: 6 requests, one runtime, IPC ok", Math.round(performance.now() - started), "ms");
+    console.log("wake: 6 requests, one runtime, IPC ok", wakeMs, "ms");
     const hold = request(url + "/api/admin/sessions", { method: "POST",
       headers: { authorization: "Bearer " + owner, origin: url, "content-type": "application/json" } });
     const response = once(hold, "response");
@@ -163,11 +194,24 @@ async function scenario(personal: boolean) {
     await idle();
     assert.equal((await send("/api/context/brief", query)).evidences.length, 1);
     assert.match(JSON.stringify(await send("/api/context/brief", query)), /先讲实现代价/);
+    const again = performance.now();
     const next = await control("wake");
+    console.log("repeat wake ms", Math.round(performance.now() - again));
     assert.notEqual(next.pid, pid);
     assert.ok((await api(next.url)).sessions.some((s: {title:string}) => s.title === "跨进程验证"));
     await idle();
     console.log("personal: preferences revoked, idle/restart, session retention and cold retrieval ok");
+    const last = await control("wake");
+    const done = once(child, "exit");
+    child.kill();
+    await done;
+    const live = () => {
+      try { process.kill(last.pid, 0); return true; }
+      catch (err) { if ((err as NodeJS.ErrnoException).code === "ESRCH") return false; throw err; }
+    };
+    for (let i = 0; i < 25 && live(); i++) await delay(100);
+    assert.ok(!live(), "worker must exit on parent pipe EOF before idle timeout");
+    console.log("parent exit: released supervised workbench");
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, "exit");
@@ -183,6 +227,9 @@ try {
   cli(["--status", "--wake"], "", false);
   const fresh = "本地 笔记/config/savalet.local.yaml";
   put("本地 笔记/notes/one.md", "freshpaper standalone");
+  const local = cli(["--core", "--tui", "--config", fresh, "--port", "0"], "freshpaper\n:quit\n");
+  assert.match(local, /未找到匹配资料/); // Public scope by default. No notes grant.
+  assert.doesNotMatch(local, /freshpaper standalone/);
   const standalone = spawn(binary, ["--config", fresh, "--core", "--port", "0"], {
     cwd: dir, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
     env: { SystemRoot: process.env.SystemRoot, PATH: "", TEMP: dir, TMP: dir, TMPDIR: dir,
@@ -206,6 +253,17 @@ try {
   }
   for (const name of ["data", "scripts", "blog", "notes"]) mkdirSync(join(dir, name));
   mkdirSync(join(dir, "data/sessions"));
+  if (large) {
+    const messages = Array.from({ length: 40 }, (_, i) => ({
+      id: String(i), role: i % 2 === 0 ? "user" : "assistant", created_at: "2026-01-01",
+      text: "知识库检索测试资料".repeat(36),
+    }));
+    for (let i = 0; i < 1000; i++) {
+      put("data/sessions/chat_" + i + ".json", { schema_version: "savalet.session.v1", session_id: "chat_" + i,
+        created_at: "2026-01-01", updated_at: "2026-01-01", title: "合成对话 " + i, messages });
+    }
+  }
+  put("data/sessions/incomplete.json", "{");
   put("data/sessions/legacy.json", {
     schema_version: "savalet.session.v1", session_id: "legacy", title: "旧会话", partition_id: null,
     created_at: "2026-01-01", updated_at: "2026-01-01", messages: [{ id: "test", text: "旧版正文", role: "user", created_at: "2026-01-01" }],
@@ -241,6 +299,12 @@ workspaces:
     default_depth: deep-index
     allow_owner_write: false
 `);
+  put("data/rag-settings.json", { document_parser: { provider: "builtin" } });
+  cli(["--core", "--config", "settings.yaml", "--port", "0"], "", false);
+  put("data/rag-settings.json", {});
+  const one = cli(["--core", "--tui", "--config", "settings.yaml", "--port", "0"], "copperplane\n:quit\n");
+  assert.match(one, /copperplane public/);
+  assert.doesNotMatch(one, /copperplane private/);
   await scenario(false);
   await scenario(true);
 } finally {

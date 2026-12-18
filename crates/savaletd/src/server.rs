@@ -33,7 +33,9 @@ pub async fn serve(
     listener: TcpListener,
     ipc_token: Option<String>,
     core: Option<Arc<crate::core::Core>>,
+    interactive: bool,
 ) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
     let app = Router::new()
         // `/ipc/v1` 是文档中的规范入口；根路径兼容
         // `packages/contracts` 中按 baseUrl 直接 POST 的客户端。
@@ -59,8 +61,25 @@ pub async fn serve(
         })
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES));
 
+    let (exit, done) = tokio::sync::oneshot::channel();
+    if interactive {
+        // A detached reader lets Ctrl+C shut down the HTTP server even while stdin is blocked.
+        std::thread::Builder::new()
+            .name("savalet-terminal".into())
+            .spawn(move || {
+                if let Err(err) = crate::client::run(addr, crate::client::Action::Tui) {
+                    eprintln!("终端已关闭，{err}");
+                }
+                let _ = exit.send(());
+            })?;
+    }
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = done, if interactive => {},
+            }
+        })
         .await
 }
 
@@ -74,7 +93,9 @@ async fn ipc_handler(
         let provided = headers
             .get(AUTHORIZATION)
             .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
-        if !provided.is_some_and(|provided| constant_time_eq(provided, token.as_bytes())) {
+        if (state.core.is_some() && headers.contains_key("origin"))
+            || !provided.is_some_and(|provided| constant_time_eq(provided, token.as_bytes()))
+        {
             let request_id = request.as_ref().map(|Json(request)| request.request_id.as_str());
             return (
                 StatusCode::UNAUTHORIZED,
@@ -131,10 +152,6 @@ async fn health_handler(
             format!("健康检查线程失败: {err}"),
         )),
     }
-}
-
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn authorized(headers: &HeaderMap, token: &str) -> bool {

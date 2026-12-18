@@ -240,7 +240,7 @@ export function clampAutoCompactTokens(value: unknown, fallback = DEFAULT_AUTO_C
 export function assertValidSessionId(raw: string): string {
   // ctx.session_id 在主人路径下带有 `owner:` 前缀；统一剥离以保证跨接口与 Windows 文件名一致且安全。
   const normalized = raw.trim().replace(/^owner:/i, "");
-  if (!SESSION_ID_RE.test(normalized) || /^(settings|index)$/i.test(normalized)) {
+  if (!SESSION_ID_RE.test(normalized) || /^(settings|index|con|prn|aux|nul|com\d|lpt\d)$/i.test(normalized)) {
     throw new SessionStoreError(400, "INVALID_SESSION_ID", "会话 ID 格式不合法");
   }
   return normalized;

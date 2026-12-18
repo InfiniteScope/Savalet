@@ -276,6 +276,10 @@ export class Discovery {
     return true;
   }
 
+  isBusy() {
+    return !!this.pending || this.summarizing;
+  }
+
   refresh() {
     if (this.pending) return this.pending;
     const last = Date.parse(this.state.checked_at ?? "");

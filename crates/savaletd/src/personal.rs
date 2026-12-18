@@ -340,3 +340,40 @@ impl Personal {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_reserved_filenames_and_traversal() {
+        for id in [
+            "", "settings", "INDEX", "NUL", "Com1", "../notes", "x:y", "a.json", "文a",
+        ] {
+            assert!(!valid_id(id));
+        }
+        assert!(valid_id("chat-03_07"));
+    }
+
+    #[test]
+    fn cold_summary_counts_only_live_turns_and_redacts_preview() {
+        let value = json!({
+            "messages":[{"role":"user","text":"archived"},{"role":"assistant","text":"abcd中文","evidence_refs":["ref1"]}],
+            "checkpoints":[{"covered_until_index":0,"summary":"test"}],
+            "auto_compact_tokens":0
+        });
+        let data = summary(&value).unwrap();
+        assert_eq!(data["message_count"], 2);
+        assert_eq!(data["turn_count"], 1);
+        assert_eq!(data["active_tokens"], 2400 + 41 + 3 + 6 + 1 + 8);
+        assert_eq!(data["custom_threshold"], 0);
+        assert_eq!(data["preview"], "abcd中文");
+        let secret = json!({"messages":[{"role":"user","text":"key sk-1234567890123456"}]});
+        assert!(
+            !summary(&secret).unwrap()["preview"]
+                .as_str()
+                .unwrap()
+                .contains("1234567890123456")
+        );
+    }
+}

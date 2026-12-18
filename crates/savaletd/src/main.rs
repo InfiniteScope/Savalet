@@ -166,7 +166,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         });
     }
 
-    let result = server::serve(daemon, listener, ipc_token, core).await;
+    let result = server::serve(daemon, listener, ipc_token, core, args.interactive).await;
     if let Some(watcher) = watcher {
         watcher.stop();
     }
@@ -357,6 +357,7 @@ fn build_document_parser(
 #[derive(Debug, Default)]
 struct Args {
     action: Option<client::Action>,
+    interactive: bool,
     core: bool,
     workbench: bool,
     config: Option<PathBuf>,
@@ -424,6 +425,10 @@ where
         }
     }
 
+    if parsed.core && matches!(parsed.action, Some(client::Action::Tui)) {
+        parsed.interactive = true;
+        parsed.action = None;
+    }
     if parsed.action.is_some()
         && (parsed.core
             || parsed.workbench
@@ -449,7 +454,7 @@ fn print_help() {
            --init-core <目录>  创建独立配置及只读笔记目录（目录须不存在）\n\
            --brief <问题>    查询资料和来源\n\
            --prefs <问题>    查询已授权的相关偏好\n\
-           --tui             进入交互式终端\n\
+           --tui             连接交互式终端，与 --core 同用可在当前终端托管核心\n\
            --status          查询工作台状态\n\
            --wake            唤起工作台并输出访问地址\n\
          \n\

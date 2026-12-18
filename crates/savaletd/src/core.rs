@@ -90,25 +90,21 @@ pub fn configure(cfg: &mut RuntimeConfig) -> Result<(), String> {
         } else {
             None
         };
-        for root in part["roots"].as_array().into_iter().flatten() {
-            let Some(ws) = root["workspace_id"].as_str() else {
-                continue;
-            };
-            if !cfg
-                .workspaces
-                .iter()
-                .any(|w| w.root.workspace_id == ws && part["scope"] == w.root.visibility)
-            {
-                continue;
-            }
+        // As in syncWithWorkspaces, a newly added root inherits its visibility
+        // partition even before knowledge-org.json has been rewritten by the UI.
+        for workspace in cfg
+            .workspaces
+            .iter()
+            .filter(|w| part["scope"] == w.root.visibility)
+        {
+            let ws = workspace.root.workspace_id.as_str();
             let overrides = &mut cfg.initial_index.workspace_overrides;
             let disabled = overrides
                 .iter()
                 .any(|o| o.workspace_id == ws && o.embed_enabled == Some(false));
-            let enabled = params
-                .get("embed_enabled")
-                .and_then(Value::as_bool)
-                .or(disabled.then_some(false));
+            let enabled = (disabled
+                || params.get("embed_enabled").and_then(Value::as_bool) == Some(false))
+            .then_some(false);
             overrides.retain(|o| o.workspace_id != ws);
             overrides.push(WorkspaceIndexOverride {
                 workspace_id: ws.into(),
@@ -121,6 +117,7 @@ pub fn configure(cfg: &mut RuntimeConfig) -> Result<(), String> {
 }
 
 pub struct Core {
+    _owner: std::fs::File,
     config: PathBuf,
     data_dir: PathBuf,
     sqlite_path: PathBuf,
@@ -154,7 +151,11 @@ impl Core {
         }
         let key = internal
             .as_deref()
-            .filter(|s| valid_token(s) && *s != token)
+            .filter(|s| {
+                valid_token(s)
+                    && *s != token
+                    && std::env::var("SAVALET_OWNER_TOKEN").as_deref() != Ok(*s)
+            })
             .ok_or("SAVALET_IPC_TOKEN 需为独立的内部凭据，不能与外部密钥相同")?;
         let mut scopes = vec![];
         let mut profile = None;
@@ -173,12 +174,29 @@ impl Core {
                 return Err("核心可见范围不存在，请检查 SAVALET_CORE_SCOPES".into());
             }
         }
+        std::fs::create_dir_all(&cfg.data_dir).map_err(|_| "无法创建核心数据目录")?;
+        // OS ownership survives idle releases but ends with the process, including a crash.
+        let lock = cfg.data_dir.join("core.lock");
+        if std::fs::symlink_metadata(&lock).is_ok_and(|info| !info.is_file()) {
+            return Err("核心锁路径无效".into());
+        }
+        let owner = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)
+            .map_err(|_| "无法打开核心锁文件")?;
+        owner
+            .try_lock()
+            .map_err(|_| "无法独占数据目录，请检查是否已有常驻核心运行")?;
         let extension = if workbench {
             Some(Extension::new(config, addr, key)?)
         } else {
             None
         };
         Ok(Self {
+            _owner: owner,
             config: config.canonicalize().map_err(|_| "核心配置路径不可用")?,
             data_dir: cfg.data_dir.clone(),
             sqlite_path: cfg.db_path.clone(),
@@ -228,7 +246,8 @@ impl Core {
         if !self.scopes.is_empty() {
             let mut props = json!({"query":query,"workspace_id":ws,"mode":mode,"max_evidence":{"type":"integer","minimum":1,"maximum":10},"max_chars":{"type":"integer","minimum":400,"maximum":24000}});
             if self.profile.is_some() {
-                props["include_profile"] = json!({"type":"boolean"})
+                props["include_profile"] = json!({"type":"boolean"});
+                props["domain"] = json!({"type":"string","maxLength":48});
             }
             tool(
                 "savalet_brief",
@@ -262,7 +281,7 @@ impl Core {
             if raw.len() != 1 {
                 return Err("INVALID_ARGUMENTS".into());
             }
-            let text = self.preferences(q)?;
+            let (text, _) = self.preferences(q, None, 500)?;
             return Ok(json!(if text.is_empty() {
                 "没有相关偏好，按本轮要求回答。".to_string()
             } else {
@@ -277,7 +296,10 @@ impl Core {
             return Err("SCOPE_FORBIDDEN".into());
         }
         if search
-            && (p.max_chars.is_some() || p.max_evidence.is_some() || p.include_profile.is_some())
+            && (p.max_chars.is_some()
+                || p.max_evidence.is_some()
+                || p.include_profile.is_some()
+                || p.domain.is_some())
             || !search && p.top_k.is_some()
         {
             return Err("INVALID_ARGUMENTS".into());
@@ -285,9 +307,9 @@ impl Core {
         let n = if search {
             p.top_k.unwrap_or(6)
         } else {
-            p.max_evidence.unwrap_or(4)
+            p.max_evidence.unwrap_or(5)
         };
-        let max = p.max_chars.unwrap_or(3600);
+        let max = p.max_chars.unwrap_or(6000);
         if n == 0 || n > if search { 20 } else { 10 } || !(400..=24000).contains(&max) {
             return Err("INVALID_ARGUMENTS".into());
         }
@@ -325,15 +347,14 @@ impl Core {
             serde_json::from_value(result.result.ok_or("SEARCH_FAILED")?)
                 .map_err(|_| "SEARCH_FAILED")?;
         let mut rendered = String::new();
-        let mut truncated = false;
         let mut out = Vec::new();
-        let profile = if p.include_profile == Some(true) {
-            self.preferences(q)?
+        let (profile, mut truncated) = if p.include_profile == Some(true) {
+            self.preferences(q, p.domain.as_deref(), (max * 3 / 10).min(500))?
         } else {
-            String::new()
+            (String::new(), false)
         };
         if !profile.is_empty() {
-            rendered.push_str(&clip(&profile, max / 3));
+            rendered.push_str(&profile);
             rendered.push('\n')
         }
         for ev in result.hits {
@@ -348,7 +369,7 @@ impl Core {
             let path = ev.locator.path.as_deref().map(clean);
             let header = format!(
                 "\n[{}] {} · {} L{}\n",
-                out.len() + 1,
+                ev.evidence_id,
                 title,
                 path.as_deref().unwrap_or(""),
                 ev.locator.start_line.unwrap_or(1)
@@ -382,15 +403,20 @@ impl Core {
         let mut result = json!({"schema_version":"savalet.context_brief.v1","query":clean(q),"scopes_used":self.scopes,
             "evidences":out,"truncated":truncated,"estimated_tokens":rendered.chars().count().div_ceil(2),"rendered_markdown":rendered.trim()});
         if !profile.is_empty() {
-            result["user_profile_markdown"] = json!(clip(&profile, max / 3))
+            result["user_profile_markdown"] = json!(profile)
         }
         Ok(result)
     }
 
-    fn preferences(&self, query: &str) -> Result<String, String> {
+    fn preferences(
+        &self,
+        query: &str,
+        domain: Option<&str>,
+        budget: usize,
+    ) -> Result<(String, bool), String> {
         let file = self.profile.as_ref().ok_or("SCOPE_FORBIDDEN")?;
         let store = read_json(file)?;
-        Ok(select_preferences(&store, query))
+        select_preferences(&store, query, domain, budget)
     }
 }
 
@@ -398,6 +424,7 @@ impl Core {
 #[serde(deny_unknown_fields)]
 struct Query {
     query: String,
+    domain: Option<String>,
     workspace_id: Option<String>,
     mode: Option<SearchMode>,
     top_k: Option<u32>,
@@ -428,14 +455,21 @@ pub(crate) fn clean(text: &str) -> String {
         .into_owned()
 }
 
-fn select_preferences(store: &Value, query: &str) -> String {
+// A conservative subset of profile-user/task-profile for the standalone binary.
+// Domain selection narrows an existing user_profile grant. No workspace preference is exported.
+fn select_preferences(
+    store: &Value,
+    query: &str,
+    requested: Option<&str>,
+    budget: usize,
+) -> Result<(String, bool), String> {
     let q = query.to_lowercase();
     let mentions = |keys: &[&str]| keys.iter().any(|k| q.contains(k));
     if (mentions(&[
         "不要",
         "不用",
         "忽略",
-        "别用",
+        "别",
         "禁用",
         "without",
         "ignore",
@@ -443,56 +477,231 @@ fn select_preferences(store: &Value, query: &str) -> String {
     ]) && mentions(&["偏好", "画像", "preference", "profile"]))
         || store["user_id"] != "owner"
     {
-        return String::new();
+        return Ok((String::new(), false));
     }
-    let coding = mentions(&[
-        "代码",
-        "调试",
-        "实现",
-        "开发",
-        "rust",
-        "python",
-        "typescript",
-        "code",
-        "debug",
-    ]);
+    let domains: &[(&str, &[&str])] = &[
+        (
+            "design_ui",
+            &[
+                "界面",
+                "设计稿",
+                "交互设计",
+                "前端",
+                "样式",
+                "配色",
+                "排版",
+                "css",
+                "figma",
+            ],
+        ),
+        (
+            "math_modeling",
+            &[
+                "数学建模",
+                "统计分析",
+                "回归分析",
+                "优化算法",
+                "科研论文",
+                "matlab",
+                "latex",
+            ],
+        ),
+        (
+            "ai_agent",
+            &[
+                "智能体",
+                "提示词",
+                "知识库",
+                "用户画像",
+                "强化学习",
+                "大模型",
+                "agent",
+                "rag检索",
+                "mcp",
+            ],
+        ),
+        (
+            "writing",
+            &["写作", "博客", "撰写", "润色", "翻译", "读书笔记"],
+        ),
+        (
+            "open_source",
+            &[
+                "代码",
+                "编程",
+                "调试",
+                "开发",
+                "重构",
+                "开源",
+                "脚本",
+                "rust",
+                "python",
+                "typescript",
+                "code",
+                "debug",
+            ],
+        ),
+        (
+            "casual_chat",
+            &["闲聊", "聊聊天", "聊聊近况", "早安", "晚安"],
+        ),
+    ];
+    let domain = if let Some(raw) = requested {
+        let slug = raw.strip_prefix("domain:").unwrap_or(raw);
+        if slug != "global" && !domains.iter().any(|(name, _)| *name == slug) {
+            return Err("INVALID_ARGUMENTS".into());
+        }
+        slug
+    } else {
+        domains
+            .iter()
+            .find(|(_, terms)| mentions(terms))
+            .map_or("global", |(name, _)| *name)
+    };
+    let coding = domain == "open_source"
+        || mentions(&[
+            "代码",
+            "实现",
+            "重构",
+            "python",
+            "typescript",
+            "rust",
+            "debug",
+        ]);
     let mut ranked = vec![];
+    let domain_scope = format!("domain:{domain}");
     for entry in store["entries"].as_array().into_iter().flatten() {
+        let local = domain != "global" && entry["scope"] == domain_scope;
+        let pinned = entry["pinned"] == true;
         if entry["user_id"] != "owner"
             || entry["visibility"] != "owner-private"
             || entry["status"] != "active"
-            || entry["scope"] != "global"
+            || (!local && entry["scope"] != "global")
+            || (!pinned && entry["origin"] != "explicit")
         {
             continue;
         }
         let Some(value) = entry["value"].as_str() else {
             continue;
         };
-        let pinned = entry["pinned"] == true;
-        if !pinned && entry["origin"] != "explicit" {
+        let key = entry["key"].as_str().unwrap_or_default();
+        if key.starts_with("decision_")
+            || key.starts_with("routine_")
+            || key.starts_with("lesson_")
+            || (key == "chat_tone" && domain != "casual_chat")
+        {
             continue;
         }
         let rank = match entry["category"].as_str() {
             Some("constraint") => 4,
             Some("communication") => 3,
-            Some("coding_style") if coding => 2,
-            Some("workflow") if pinned => 1,
+            Some("coding_style") if coding || local => 2,
+            Some("workflow") if local || pinned => 1,
             _ => continue,
         };
-        ranked.push((!pinned, 4 - rank, clean(value)));
-    }
-    ranked.sort_by_key(|r| (r.0, r.1));
-    let mut seen = HashSet::new();
-    let mut text = String::new();
-    for (_, _, value) in ranked {
-        let v = value.trim();
-        if v.is_empty() || !seen.insert(v.to_string()) {
+        let lower = value.to_lowercase();
+        if (mentions(&[
+            "只给结论",
+            "只要代码",
+            "不要举例",
+            "不用举例",
+            "no example",
+            "without example",
+        ]) && ["例子", "举例", "类比", "example"]
+            .iter()
+            .any(|s| lower.contains(s)))
+            || (mentions(&["英文回答", "用英语", "in english"]) && lower.contains("中文"))
+            || (mentions(&["中文回答", "用中文", "in chinese"]) && lower.contains("英文"))
+        {
             continue;
         }
-        let row = format!("- {v}\n");
-        if text.chars().count() + row.chars().count() <= 500 {
+        if rank == 2 {
+            let languages = [
+                "python",
+                "typescript",
+                "javascript",
+                "rust",
+                "golang",
+                "java",
+                "swift",
+                "kotlin",
+            ];
+            if languages.iter().any(|lang| lower.contains(lang))
+                && languages.iter().any(|lang| {
+                    (q.contains(&format!("用{lang}"))
+                        || q.contains(&format!("用 {lang}"))
+                        || q.contains(&format!("in {lang}")))
+                        && !lower.contains(lang)
+                })
+            {
+                continue;
+            }
+        }
+        let text = clean(value);
+        if text.contains("<redacted-") {
+            continue;
+        }
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        ranked.push((!pinned, 4 - rank, !local, key, text));
+    }
+    ranked.sort_by_key(|r| (r.0, r.1, r.2));
+    let mut keys = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut text = String::new();
+    let mut truncated = false;
+    for (_, rank, _, key, value) in ranked {
+        if value.is_empty()
+            || (!key.is_empty() && !keys.insert((rank, key)))
+            || !seen.insert(value.clone())
+        {
+            continue;
+        }
+        let row = format!("- {value}\n");
+        if text.chars().count() + row.chars().count() <= budget {
             text.push_str(&row)
+        } else {
+            truncated = true;
         }
     }
-    text.trim().into()
+    Ok((text.trim().into(), truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_before_clipping_and_preserve_public_urls() {
+        assert_eq!(
+            clean("https://example.org/paper"),
+            "https://example.org/paper"
+        );
+        for text in [
+            r"C:\Users\person\private.txt",
+            "/home/alice/password",
+            "Bearer abcdefghi",
+            "sk-1234567890123456",
+            "-----BEGIN PRIVATE KEY-----\nkey",
+        ] {
+            assert!(clean(text).contains("<redacted-"), "{text}");
+        }
+    }
+
+    #[test]
+    fn task_scope_budget_and_explicit_overrides() {
+        let item = |scope: &str, text: &str| {
+            json!({"user_id":"owner","visibility":"owner-private",
+            "origin":"explicit","scope":scope,"status":"active","category":"communication","key":"layout","value":text})
+        };
+        let store = json!({"user_id":"owner","entries":[item("global","先举例"),item("domain:design_ui","先给排版方案"),
+            item("ws:notes","另一个项目"),item("domain:writing","先列提纲")]});
+        let pick =
+            |q: &str, d: Option<&str>, n: usize| select_preferences(&store, q, d, n).unwrap();
+        assert_eq!(pick("调整界面", None, 500).0, "- 先给排版方案");
+        assert_eq!(pick("调整界面", Some("writing"), 500).0, "- 先列提纲");
+        assert_eq!(pick("调整界面", None, 4), (String::new(), true));
+        assert!(pick("不要举例", None, 500).0.is_empty());
+        assert!(pick("不要使用画像", None, 500).0.is_empty());
+        assert!(select_preferences(&store, "test", Some("ws:notes"), 500).is_err());
+    }
 }
