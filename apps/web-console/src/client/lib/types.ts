@@ -573,7 +573,7 @@ export type ChatModelOverride = string;
 export type ChatInteractionMode = "chat" | "work";
 export type ChatPermissionMode = "controlled_write" | "auto_write" | "read_only";
 
-export type PtyPreset = "shell" | "claude" | "codex" | "opencode" | "kimi" | "dsh";
+export type PtyPreset = "shell" | "claude" | "codex" | "opencode" | "agy" | "kimi" | "dsh";
 
 export interface PtySessionInfo {
   session_id: string;

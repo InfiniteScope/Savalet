@@ -386,6 +386,13 @@ export async function confirmDesktopVerification(
 }
 
 /** 桌面端多标签终端坞（harness-dock）：列出活跃 PTY 会话。 */
+export type TerminalDirectory = { root: string; cwd: string; name: string; folders: string[] };
+export function browseTerminalDirectory(input: { workspace_id?: string; root?: string; pick?: true; parts: string[] }) {
+  return requestJson<TerminalDirectory | { cancelled: true }>("/api/admin/desktop/pty/directories", {
+    method: "POST", body: JSON.stringify(input),
+  });
+}
+
 export async function fetchDesktopPtySessions(): Promise<PtySessionInfo[]> {
   const payload = await requestJson<{ sessions?: PtySessionInfo[] }>("/api/admin/desktop/pty/sessions");
   return Array.isArray(payload.sessions) ? payload.sessions : [];

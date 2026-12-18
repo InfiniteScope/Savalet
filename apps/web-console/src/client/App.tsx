@@ -625,6 +625,11 @@ export function App() {
   const [knowledgeLoading, setKnowledgeLoading] = useState(false);
   const [canManageLocal, setCanManageLocal] = useState(false);
   const [terminalDockOpen, setTerminalDockOpen] = useState(false);
+  function toggleTerminal() {
+    setCenterView("chat");
+    setTerminalDockOpen(prev => centerView !== "chat" || !prev);
+  }
+  useEffect(() => { if (centerView !== "chat") setTerminalDockOpen(false); }, [centerView]);
   const [windowMaximized, setWindowMaximized] = useState(false);
   const [attachingWorkspace, setAttachingWorkspace] = useState(false);
   const [activePartitionId, setActivePartitionId] = useState("");
@@ -905,6 +910,7 @@ export function App() {
   const openSavedSession = useCallback(
     async (targetSessionId: string): Promise<void> => {
       if (!isOwner) return;
+      setTerminalDockOpen(false);
       abortRef.current?.abort();
       try {
         const detail = await fetchSessionDetail(targetSessionId);
@@ -1227,6 +1233,7 @@ export function App() {
       setStrictGrounding(harnessSettings.safety.default_strict_grounding);
     }
     setCenterView("chat");
+    setTerminalDockOpen(false);
     showToast("新对话");
   }, [defaultPartitionId, harnessSettings, knowledgePartitions, showToast]);
 
@@ -1407,7 +1414,8 @@ export function App() {
           loginOpen,
           approvalOpen: approval !== null,
         }) ||
-        (event.target instanceof Element && event.target.closest(".v2-term-dock"))
+        (event.target instanceof Element && event.target.closest(".v2-term-dock") &&
+          !matchesKeyCombo(event, resolvedShortcuts.toggle_terminal))
       ) {
         return;
       }
@@ -1487,8 +1495,7 @@ export function App() {
       }
       if (desktopTerminalAvailable && matchesKeyCombo(event, resolvedShortcuts.toggle_terminal)) {
         event.preventDefault();
-        setCenterView("chat");
-        setTerminalDockOpen((prev) => !prev);
+        toggleTerminal();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -2977,6 +2984,7 @@ export function App() {
       }
       setActivePartitionId(targetPartitionId ?? "");
       setCenterView("chat");
+      setTerminalDockOpen(false);
       setInput(prompt);
       showToast("已带入主题提问，可补充细节后按 Enter 发送。");
     },
@@ -3361,7 +3369,7 @@ export function App() {
                   ? t(language, "topbar.terminalCloseTip")
                   : t(language, "topbar.terminalOpenTip")
               }
-              onClick={() => setTerminalDockOpen((prev) => !prev)}
+              onClick={toggleTerminal}
             >
               <TerminalDocIcon width={16} height={16}/> {t(language, "topbar.terminalDock")}
             </button>
@@ -3620,7 +3628,7 @@ export function App() {
                   </div>
                   <div className="v2-session-list">
                     {group.items.map((item) => {
-                      const active = centerView === "chat" && item.session_id === sessionId;
+                      const active = centerView === "chat" && !terminalDockOpen && item.session_id === sessionId;
                       const isEditing = editingSessionId === item.session_id;
                       const displayTime =
                         sessionGroupMode === "created" ? item.created_at : item.updated_at;
@@ -3765,6 +3773,31 @@ export function App() {
         <main className="v2-stage-panel" inert={compact && (showLeftSidebar || rightOpen)}>
           {centerView === "chat" ? (
             <section className="v2-center-view">
+              {ownerView &&
+              health?.desktop_host === true &&
+              health?.plugins?.some((p) => p.id === "harness-dock" && p.enabled) ? (() => {
+                const isPrivateWorkspaceId = (wsId: string): boolean => {
+                  if (!wsId || wsId === "blog-public") return false;
+                  const meta = workspaces.find((w) => w.id === wsId);
+                  return !!meta && !meta.visibility.startsWith("blog-public");
+                };
+                const partitionPrivateRoot = activePartition?.roots.find((r) =>
+                  isPrivateWorkspaceId(r.workspace_id),
+                );
+                const choices = workspaces.filter((w) => isPrivateWorkspaceId(w.id));
+                return (
+                  <TerminalDock
+                    open={terminalDockOpen}
+                    onOpen={() => setTerminalDockOpen(true)}
+                    onClose={() => setTerminalDockOpen(false)}
+                    workspaces={choices}
+                    activeWorkspaceId={partitionPrivateRoot?.workspace_id ?? (!activePartition ? choices[0]?.id : undefined)}
+                    theme={resolvedTheme}
+                    language={language}
+                  />
+                );
+              })() : null}
+              <div className="v2-chat-page" inert={terminalDockOpen && desktopTerminalAvailable}>
               <div className="v2-stage-header">
                 <div className="v2-stage-header-left">
                   <button
@@ -4148,29 +4181,7 @@ export function App() {
                   onManualCompact={() => void handleCompactNow()}
                 />
               </div>
-              {ownerView &&
-              health?.desktop_host === true &&
-              health?.plugins?.some((p) => p.id === "harness-dock" && p.enabled) ? (() => {
-                const isPrivateWorkspaceId = (wsId: string): boolean => {
-                  if (!wsId || wsId === "blog-public") return false;
-                  const meta = workspaces.find((w) => w.id === wsId);
-                  return !!meta && !meta.visibility.startsWith("blog-public");
-                };
-                const partitionPrivateRoot = activePartition?.roots.find((r) =>
-                  isPrivateWorkspaceId(r.workspace_id),
-                );
-                const choices = workspaces.filter((w) => isPrivateWorkspaceId(w.id));
-                return (
-                  <TerminalDock
-                    open={terminalDockOpen}
-                    onClose={() => setTerminalDockOpen(false)}
-                    workspaces={choices}
-                    activeWorkspaceId={partitionPrivateRoot?.workspace_id ?? (!activePartition ? choices[0]?.id : undefined)}
-                    theme={resolvedTheme}
-                    language={language}
-                  />
-                );
-              })() : null}
+              </div>
             </section>
           ) : null}
 
@@ -4381,6 +4392,7 @@ export function App() {
         enabled={
           guideLinesEnabled &&
           centerView === "chat" &&
+          !terminalDockOpen &&
           rightOpen &&
           (rightTab === "evidence" || !ownerView)
         }
@@ -4447,6 +4459,7 @@ export function App() {
           setDrawer(null);
           setCenterView("chat");
           setInteractionMode("work");
+          setTerminalDockOpen(false);
           handleComposerInputChange(text);
           window.requestAnimationFrame(() => composerInputRef.current?.focus());
           showToast(language === "en" ? "Draft ready. Check the workspace and permissions before sending." : "已填入示例，发送前请核对工作区和权限。");

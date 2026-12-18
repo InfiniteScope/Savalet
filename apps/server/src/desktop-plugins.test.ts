@@ -154,6 +154,31 @@ test("desktop verifier proposal survives auto_write and runs only on local owner
   assert.equal((await request("POST", CONFIRM, args)).body.error, "PLUGIN_DISABLED");
 });
 
+test("terminal directory navigation is desktop-only and scoped to private or picked roots", async t => {
+  const route = "/api/admin/desktop/pty/directories";
+  const { request, toggle, root, cwd, setFolderState } = await start(t);
+  const privateRoot = { workspace_id: args.workspace_id };
+  mkdirSync(join(root, "项目 A"));
+  mkdirSync(join(root, ".ssh"));
+  assert.equal((await request("POST", route, privateRoot)).status, 403);
+  await toggle("harness-dock");
+  const result = await request("POST", route, privateRoot);
+  assert.deepEqual(result.body.folders, ["项目 A"]);
+  assert.equal((await request("POST", route, { root: cwd })).status, 403);
+  assert.equal((await request("POST", route, { pick: true })).body.root, root);
+  assert.equal((await request("POST", route, { root, parts: ["项目 A"] })).body.cwd, join(root, "项目 A"));
+  assert.equal((await request("POST", route, { workspace_id: "blog-public" })).status, 403);
+  assert.equal((await request("POST", route, privateRoot, false)).status, 403);
+  for (const part of [".ssh", "..", "a/b", "x\\y", "C:"]) {
+    assert.equal((await request("POST", route, { ...privateRoot, parts: [part] })).status, 400);
+  }
+  assert.equal((await request("POST", TERMINAL, { cwd: root, preset: "agy" })).status, 201);
+  setFolderState("cancel");
+  assert.equal((await request("POST", route, { pick: true })).body.cancelled, true);
+  const browser = await start(t, { browser: true });
+  assert.equal((await browser.request("POST", route, privateRoot)).status, 403);
+});
+
 test("PTY routes forward validated arguments and are revoked on disable", async (t) => {
   const { cwd, root, calls, request, toggle } = await start(t);
   assert.equal((await request("GET", TERMINAL)).body.error, "PLUGIN_DISABLED");

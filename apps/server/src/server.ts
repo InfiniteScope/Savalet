@@ -2840,6 +2840,67 @@ export async function createSavaletServer(
     }
   }
 
+  // A native selection grants navigation to this folder for the lifetime of this desktop only.
+  const terminalRoots = new Set<string>();
+  function terminalDirectory(directory: unknown) {
+    const target = resolveWorkspaceDirectory(directory, cwd, "quick-attach", false);
+    if (!target.ok) return target;
+    const targetReal = realPathOrSelf(target.path);
+    const overlapsPublic = config.workspaces.some((workspace) => {
+      if (!isPublicWorkspace(workspace.visibility) && workspace.id !== "blog-public") return false;
+      const pubRoot = workspaceRoot(workspace, cwd);
+      const pubReal = realPathOrSelf(pubRoot);
+      return (
+        pathsOverlap(target.path, pubRoot) ||
+        pathsOverlap(target.path, pubReal) ||
+        pathsOverlap(targetReal, pubRoot) ||
+        pathsOverlap(targetReal, pubReal)
+      );
+    });
+    return overlapsPublic ? { ok: false, error: "SCOPE_FORBIDDEN" } as const : target;
+  }
+
+  async function browseTerminal(req: IncomingMessage, res: ServerResponse) {
+    if (!requireDesktopAdmin(req, res, HARNESS_DOCK_PLUGIN_ID) || !desktopBridge) return;
+    if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+    const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+    if (!body.ok || !body.value) return sendFailure(res, 400, "INVALID_BODY");
+    const { workspace_id, root, pick, parts = [] } = body.value;
+    if ([workspace_id, root, pick].filter(v => v !== undefined).length !== 1 ||
+        !Array.isArray(parts) || parts.length > 80 || parts.some(p => typeof p !== "string" ||
+        !p || p.startsWith(".") || p !== p.trim() || /[\\/:\x00-\x1f]/.test(p))) {
+      return sendFailure(res, 400, "INVALID_ARGUMENTS");
+    }
+    let base: string | undefined;
+    if (pick === true) {
+      const selection = await desktopBridge.pickFolder().catch(() => null);
+      if (!selection || selection.unavailable) return sendFailure(res, 502, "DESKTOP_BRIDGE_UNAVAILABLE");
+      if (!selection.path || selection.cancelled) return sendJson(res, 200, { cancelled: true });
+      base = selection.path;
+    } else if (typeof workspace_id === "string") {
+      base = resolveVerifierWorkspace(config, cwd, workspace_id)?.root;
+    } else if (typeof root === "string" && terminalRoots.has(root)) base = root;
+    if (!base) return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+    const parent = terminalDirectory(base);
+    if (!parent.ok) return sendFailure(res, 403, parent.error);
+    const target = terminalDirectory(join(parent.path, ...parts));
+    if (!target.ok || workspacePathKey(target.path) !== workspacePathKey(join(parent.path, ...parts))) {
+      return sendFailure(res, 403, "PATH_FORBIDDEN");
+    }
+    try {
+      const entries = await readdir(target.path, { withFileTypes: true });
+      if (!runtime.plugin_host.isEnabled(HARNESS_DOCK_PLUGIN_ID)) return sendFailure(res, 403, "PLUGIN_DISABLED");
+      if (pick === true) {
+        terminalRoots.add(parent.path);
+        if (terminalRoots.size > 24) terminalRoots.delete(terminalRoots.values().next().value!);
+      }
+      const folders = entries.filter(e => e.isDirectory() && !e.isSymbolicLink() && !e.name.startsWith(".")
+        && !isPreviewSensitiveFile(e.name) && e.name.toLowerCase() !== "node_modules")
+        .map(e => e.name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      sendJson(res, 200, { root: parent.path, cwd: target.path, name: basename(parent.path), folders });
+    } catch { sendFailure(res, 403, "PATH_FORBIDDEN"); }
+  }
+
   async function handleDesktopPty(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (!requireDesktopAdmin(req, res, HARNESS_DOCK_PLUGIN_ID) || !desktopBridge) return;
     const route = /^\/api\/admin\/desktop\/pty\/sessions(?:\/([A-Za-z0-9_-]{1,128})(?:\/(output|input|resize))?)?$/
@@ -2869,21 +2930,8 @@ export async function createSavaletServer(
           if (!workspace) return sendFailure(res, 403, "SCOPE_FORBIDDEN");
           directory = workspace.root;
         }
-        const target = resolveWorkspaceDirectory(directory, cwd, "quick-attach", false);
-        if (!target.ok) return sendFailure(res, target.error === "PATH_FORBIDDEN" ? 403 : 400, target.error);
-        const targetReal = realPathOrSelf(target.path);
-        const overlapsPublic = config.workspaces.some((workspace) => {
-          if (!isPublicWorkspace(workspace.visibility) && workspace.id !== "blog-public") return false;
-          const pubRoot = workspaceRoot(workspace, cwd);
-          const pubReal = realPathOrSelf(pubRoot);
-          return (
-            pathsOverlap(target.path, pubRoot) ||
-            pathsOverlap(target.path, pubReal) ||
-            pathsOverlap(targetReal, pubRoot) ||
-            pathsOverlap(targetReal, pubReal)
-          );
-        });
-        if (overlapsPublic) return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+        const target = terminalDirectory(directory);
+        if (!target.ok) return sendFailure(res, target.error === "INVALID_ARGUMENTS" ? 400 : 403, target.error);
         const { title, cols, rows } = body.value;
         payload = {
           cwd: target.path,
@@ -3701,6 +3749,7 @@ export async function createSavaletServer(
       return handleDesktopWindow(req, res, path);
     }
 
+    if (path === "/api/admin/desktop/pty/directories") return browseTerminal(req, res);
     if (path === "/api/admin/desktop/pty/sessions" || path.startsWith("/api/admin/desktop/pty/sessions/")) {
       return handleDesktopPty(req, res, url);
     }

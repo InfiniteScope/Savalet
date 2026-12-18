@@ -17,7 +17,7 @@ export interface DesktopBridgeClient {
 }
 
 export const HARNESS_DOCK_PLUGIN_ID = "harness-dock";
-const PTY_PRESETS = new Set(["shell", "claude", "codex", "opencode", "kimi", "dsh"]);
+const PTY_PRESETS = new Set(["shell", "claude", "codex", "opencode", "agy", "kimi", "dsh"]);
 
 export function createDesktopBridgeClient(env: NodeJS.ProcessEnv): DesktopBridgeClient | null {
   const url = env.SAVALET_DESKTOP_BRIDGE_URL ?? "";

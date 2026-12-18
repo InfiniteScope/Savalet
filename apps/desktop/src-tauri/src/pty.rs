@@ -517,6 +517,7 @@ fn resolve_preset(preset: &str) -> Result<(String, Vec<String>, String, &'static
         "claude" => Ok(wrap_cli_preset("claude", "Claude Code")),
         "codex" => Ok(wrap_cli_preset("codex", "Codex")),
         "opencode" => Ok(wrap_cli_preset("opencode", "OpenCode")),
+        "agy" => Ok(wrap_cli_preset("agy", "Antigravity")),
         "kimi" => Ok(wrap_cli_preset("kimi", "Kimi Code")),
         "dsh" => Ok(wrap_cli_preset("dsh", "DeepSeek Harness")),
         _ => Err(format!("不支持的终端预设: {preset}")),
