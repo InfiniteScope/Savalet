@@ -1,4 +1,4 @@
-import { behaviorSuggestions, excludedFeedback } from "./behavior.ts";
+import { behaviorSuggestions, excludedFeedback, observeStyle } from "./behavior.ts";
 import type { ConversationProfileSource } from "./index.ts";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -305,13 +305,13 @@ function upsertTombstoneList(
   return filtered.slice(-MAX_TOMBSTONES);
 }
 
-async function loadStoreFromDisk(storagePath: string): Promise<{
+async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise<{
   entries: UserProfileEntry[];
   tombstones: RejectedProfileTombstone[];
 }> {
   try {
-    const raw = await readFile(storagePath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
+    if (source === null) return { entries: [], tombstones: [] };
+    const parsed: unknown = source ?? JSON.parse(await readFile(storagePath, "utf8"));
     if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
       throw new UserProfileError("STORAGE_ERROR", "用户画像存储格式无效");
     }
@@ -474,12 +474,14 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   let entries: UserProfileEntry[] | null = null;
   let tombstones: RejectedProfileTombstone[] = [];
   let loadedStamp: ReturnType<typeof readDiskStamp> | null = null;
+  let revision: string | null = null;
   let loadPromise: Promise<UserProfileEntry[]> | null = null;
 
 
   async function ensureLoaded(): Promise<UserProfileEntry[]> {
-    const currentStamp = readDiskStamp(storagePath);
+    const currentStamp = deps.core ? null : readDiskStamp(storagePath);
     const isFresh =
+      currentStamp !== null &&
       entries !== null &&
       loadedStamp !== null &&
       loadedStamp.exists === currentStamp.exists &&
@@ -489,7 +491,11 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     if (isFresh) return entries!;
 
     if (!loadPromise) {
-      loadPromise = loadStoreFromDisk(storagePath)
+      const source = deps.core ? deps.core.read<StoreFile>("profile").then(doc => {
+        revision = doc.revision;
+        return loadStoreFromDisk(storagePath, doc.value);
+      }) : loadStoreFromDisk(storagePath);
+      loadPromise = source
         .then((loaded) => {
           entries = loaded.entries;
           tombstones = loaded.tombstones;
@@ -538,6 +544,18 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   }
 
   async function persist(): Promise<void> {
+    if (deps.core) {
+      const payload: StoreFile = {
+        schema_version: STORE_SCHEMA_VERSION, user_id: entries?.[0]?.user_id ?? "owner",
+        entries: entries ?? [], rejected_fingerprints: tombstones,
+      };
+      try {
+        revision = (await deps.core.save("profile", revision, payload)).revision;
+      } catch {
+        throw new UserProfileError("STORAGE_ERROR", "画像保存失败或已发生变更，请刷新后重试");
+      }
+      return;
+    }
     await writeStoreToDisk(storagePath, entries ?? [], tombstones);
     loadedStamp = readDiskStamp(storagePath);
   }
@@ -1447,7 +1465,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   async function extractImplicitDrafts(
     ctx: RequestContext,
     conversationSnippet: string,
-    recentHistory?: () => readonly ConversationProfileSource[],
+    recentHistory?: () => readonly ConversationProfileSource[] | Promise<readonly ConversationProfileSource[]>,
   ): Promise<UserProfileEntry[]> {
     assertProfilePolicy(ctx, "profile.user.write");
     const conversation =
@@ -1471,9 +1489,11 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     const projectOnly = projectStatement(conversation);
     if (projectOnly && (!ctx.location?.workspace_id || /^(?:blog-public|ws[:_]blog_public)$/.test(ctx.location.workspace_id))) return [];
     const declared = parsePersonalStatement(conversation);
-    const behavior = !declared && !projectOnly ? behaviorSuggestions([], {
-      text: conversation, answer: isFollowUp ? recentTurns.at(-1)?.content ?? "" : "", id: ctx.session_id,
-    }, ctx.location?.workspace_id ? undefined : recentHistory) : undefined;
+    const current = { text: conversation, answer: isFollowUp ? recentTurns.at(-1)?.content ?? "" : "", id: ctx.session_id };
+    const cue = !declared && !projectOnly ? observeStyle(current.text, current.answer) : undefined;
+    const history = cue && cue.kind !== "habit" && !ctx.location?.workspace_id && recentHistory
+      ? await recentHistory() : [];
+    const behavior = cue ? behaviorSuggestions(history, current) : undefined;
     if (behavior?.handled && !behavior.drafts.length) return [];
     const personal = declared ?? behavior?.drafts[0];
     let candidates: CandidateDraft[] = personal ? [personal] : [];

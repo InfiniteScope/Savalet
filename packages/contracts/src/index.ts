@@ -27,3 +27,7 @@ export {
   type SqliteEmbeddingEndpoint,
   type SqliteReadonlyClientOptions,
 } from "./sqlite-client.ts";
+export {
+  createCoreClient, type CoreClient, type CoreRuntimeState, type RuntimeRequest, type CoreAttachment,
+  type PersonalRequest, type PersonalKey, type CoreDocument,
+} from "./core.ts";

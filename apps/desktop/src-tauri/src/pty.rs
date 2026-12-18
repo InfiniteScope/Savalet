@@ -262,6 +262,8 @@ impl PtyManager {
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_TOKEN");
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_URL");
         cmd.env_remove("SAVALET_IPC_TOKEN");
+        cmd.env_remove("SAVALET_CORE_TOKEN");
+        cmd.env_remove("SAVALET_CORE_ENDPOINT");
 
         let mut reader = pair
             .master

@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import type { RequestContext, SavaletdClient, ToolCall, ToolResult } from "@savalet/contracts";
-import { createHttpSavaletdClient } from "@savalet/contracts";
+import { createCoreClient, createHttpSavaletdClient, type CoreClient } from "@savalet/contracts";
 import { AuditTrail, effectiveVisibleScopes } from "@savalet/policy-core";
 import {
   createAnnotationStore,
@@ -120,10 +120,14 @@ export async function createDefaultAppServices(
         factory as (deps: {
           llm?: LlmGateway;
           storage_path?: string;
+          core?: CoreClient;
         }) => UserProfileService
       )({
         ...(llm ? { llm } : {}),
         storage_path: storagePath,
+        ...(env.SAVALET_CORE_ATTACHED === "1"
+          ? { core: createCoreClient(config.ipc.endpoint, env.SAVALET_IPC_TOKEN ?? "") }
+          : {}),
       });
     }
   } catch {

@@ -1,3 +1,5 @@
+import { createCoreClient } from "@savalet/contracts";
+import { createCoreSessions, type WorkbenchSessions } from "./core-sessions.ts";
 import { listenHttp } from "@savalet/contracts/listen";
 import { spawn } from "node:child_process";
 import { Discovery, interestWeights } from "./discovery.ts";
@@ -959,6 +961,7 @@ export interface SavaletServerOptions {
 }
 
 export interface SavaletServer {
+  canSleep(): boolean;
   server: Server;
   config: SavaletAppConfig;
   runtime: PluginRuntime;
@@ -1290,12 +1293,15 @@ export async function createSavaletServer(
       persist: false,
       now: clock,
     });
-  const sessionStore = createSessionStore({
+  const sessionOptions = {
     ...(options.sessions_dir ? { sessions_dir: options.sessions_dir, persist: true } : { persist: false }),
     compaction: config.context_compaction,
     now: clock,
     logger: savaletLogger,
-  });
+  };
+  const sessionStore: WorkbenchSessions = env.SAVALET_CORE_ATTACHED === "1"
+    ? await createCoreSessions(sessionOptions, createCoreClient(config.ipc.endpoint, env.SAVALET_IPC_TOKEN ?? ""))
+    : createSessionStore(sessionOptions);
   function clearMissingDefaultPartition(): void {
     const { default_partition_id } = sessionStore.getSettings();
     if (default_partition_id && !knowledgeOrg.findPartition(default_partition_id)) {
@@ -1403,10 +1409,10 @@ export async function createSavaletServer(
       relPath,
     );
 
-  function recentProfileConversations(): ConversationProfileSource[] {
+  async function recentProfileConversations(): Promise<ConversationProfileSource[]> {
     const conversations: ConversationProfileSource[] = [];
     try {
-      for (const session of sessionStore.recentSessions(30)) {
+      for (const session of await sessionStore.recentSessions(30)) {
         if (session.messages.length === 0) continue;
         conversations.push({
           session_id: session.session_id,
@@ -1577,7 +1583,7 @@ export async function createSavaletServer(
         }
       }
 
-      const conversations = recentProfileConversations();
+      const conversations = await recentProfileConversations();
 
       const hasSources = sources.length > 0 || conversations.length > 0;
       if (!hasSources || (trigger === "auto" && !isAutoProfileSyncEnabled())) {
@@ -2306,10 +2312,10 @@ export async function createSavaletServer(
     let autoCompactedCheckpoint: CompactionCheckpoint | undefined;
     if (owner) {
       try {
-        sessionStore.ensureSession(ctx.session_id, {
+        await sessionStore.ensureSession(ctx.session_id, {
           ...(requestedPartitionId ? { partition_id: requestedPartitionId } : {}),
         });
-        let projection = sessionStore.projectContext(ctx.session_id, message);
+        let projection = await sessionStore.projectContext(ctx.session_id, message);
         if (projection.stats.needs_compaction) {
           const compacted = await sessionStore.compactSession(ctx.session_id, {
             mode: "auto",
@@ -2323,7 +2329,7 @@ export async function createSavaletServer(
                 stats: compacted.stats,
               });
             }
-            projection = sessionStore.projectContext(ctx.session_id, message);
+            projection = await sessionStore.projectContext(ctx.session_id, message);
           }
         }
         ctx.session_window = { ...projection.session_window };
@@ -2380,7 +2386,7 @@ export async function createSavaletServer(
     const turnAbort = new AbortController();
     let followUp: FileFollowUp | undefined;
     if (owner && ctx.session_window) {
-      const { messages } = sessionStore.ensureSession(ctx.session_id);
+      const { messages } = await sessionStore.ensureSession(ctx.session_id);
       if (messages.at(-1)?.file_receipt) {
         const active = config.workspaces.find(item => item.id === ctx.location?.workspace_id);
         const root = active && approvalRoot(active.id);
@@ -2708,7 +2714,7 @@ export async function createSavaletServer(
           resolvedAttachments.length > 0
             ? `[已附加文件：${resolvedAttachments.map((a) => a.file_name).join("、")}]\n${message}`
             : message;
-        const recorded = sessionStore.recordExchange(ctx.session_id, {
+        const recorded = await sessionStore.recordExchange(ctx.session_id, {
           user_message: recordedMessage,
           exclude_from_profile: !learnFromExchange,
           user_created_at: ctx.received_at,
@@ -3495,7 +3501,7 @@ export async function createSavaletServer(
       (!docId && start !== undefined)
     ) return sendFailure(res, 400, "INVALID_ARGUMENTS");
 
-    const feedbackSession = sessionStore.getSession(sessionId)?.session;
+    const feedbackSession = (await sessionStore.getSession(sessionId))?.session;
     const messages = feedbackSession?.messages ?? [];
     const turnIndex = messages.findIndex((message) => message.id === messageId && message.role === "assistant");
     const recordedReply = messages[turnIndex];
@@ -3704,7 +3710,7 @@ export async function createSavaletServer(
       if (!requireLocalMachineAdmin(req, res)) return;
       const body = await readJsonBody(req, 1024);
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
-      const reply = approvalRegistry.cancel(ownerContext({}, "").viewer.user_id, body.value.approval_id);
+      const reply = await approvalRegistry.cancel(ownerContext({}, "").viewer.user_id, body.value.approval_id);
       return sendJson(res, reply.status, reply.body);
     }
 
@@ -3715,7 +3721,7 @@ export async function createSavaletServer(
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       if (!runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID)) return sendFailure(res, 403, "PLUGIN_DISABLED");
       const ctx = ownerContext({}, "");
-      const { entry: boundApproval, reply } = approvalRegistry.begin(ctx.viewer.user_id, VERIFIER_RUN_TOOL, body.value);
+      const { entry: boundApproval, reply } = await approvalRegistry.begin(ctx.viewer.user_id, VERIFIER_RUN_TOOL, body.value);
       if (reply) return sendJson(res, reply.status, reply.body);
       const { approval_id: _id, ...params } = body.value;
       const result = await executeApprovedVerification(ctx, options.ipc, {
@@ -3743,7 +3749,7 @@ export async function createSavaletServer(
         responseStatus === 200
           ? (result as unknown as Record<string, unknown>)
           : ({ error: result.reason_code, ...result } as unknown as Record<string, unknown>);
-      const finished = approvalRegistry.finish(boundApproval, responseStatus, responseBody);
+      const finished = await approvalRegistry.finish(boundApproval, responseStatus, responseBody);
       return sendJson(res, finished.status, finished.body);
     }
 
@@ -5619,10 +5625,10 @@ export async function createSavaletServer(
         patchArgs = { workspace_id: workspaceId, scope, rel_path, target_text, replacement_text, reason };
       }
       const tool = isPatch ? RESEARCH_PATCH_TOOL : LOCAL_NOTES_TOOL_NAME;
-      const { entry: boundApproval, reply } = approvalRegistry.begin(ctx.viewer.user_id, tool, body.value);
+      const { entry: boundApproval, reply } = await approvalRegistry.begin(ctx.viewer.user_id, tool, body.value);
       if (reply) return sendJson(res, reply.status, reply.body);
-      const finishConfirm = (status: number, payload: Record<string, unknown>): void => {
-        const finished = approvalRegistry.finish(boundApproval, status, payload);
+      const finishConfirm = async (status: number, payload: Record<string, unknown>): Promise<void> => {
+        const finished = await approvalRegistry.finish(boundApproval, status, payload);
         sendJson(res, finished.status, finished.body);
       };
       if (patchArgs) {
@@ -5644,11 +5650,11 @@ export async function createSavaletServer(
           ...(patchErrDetail ? { error_detail: patchErrDetail } : {}),
         });
         if (patch.status === "success") {
-          finishConfirm(200, patch as unknown as Record<string, unknown>);
+          await finishConfirm(200, patch as unknown as Record<string, unknown>);
           return;
         }
         const conflict = ["TARGET_NOT_FOUND", "TARGET_AMBIGUOUS", "TARGET_CHANGED"].includes(patch.reason_code);
-        finishConfirm(patch.status === "denied" ? 403 : conflict ? 409 : 500, {
+        await finishConfirm(patch.status === "denied" ? 403 : conflict ? 409 : 500, {
           error: patch.reason_code,
           ...(patch as unknown as Record<string, unknown>),
         });
@@ -5691,7 +5697,7 @@ export async function createSavaletServer(
       );
 
       if (result.status === "success") {
-        finishConfirm(200, {
+        await finishConfirm(200, {
           status: result.status,
           rel_path: result.rel_path,
           bytes_written: result.bytes_written,
@@ -5709,7 +5715,7 @@ export async function createSavaletServer(
         ...(errorDetail ? { error_detail: errorDetail } : {}),
       });
       if (result.reason_code === "TARGET_EXISTS") {
-        finishConfirm(409, {
+        await finishConfirm(409, {
           error: "TARGET_EXISTS",
           reason_code: result.reason_code,
           request_id: ctx.request_id,
@@ -5718,7 +5724,7 @@ export async function createSavaletServer(
         return;
       }
       if (result.status === "denied") {
-        finishConfirm(403, {
+        await finishConfirm(403, {
           error: result.reason_code,
           reason_code: result.reason_code,
           request_id: ctx.request_id,
@@ -5726,7 +5732,7 @@ export async function createSavaletServer(
         });
         return;
       }
-      finishConfirm(500, {
+      await finishConfirm(500, {
         error: result.reason_code,
         reason_code: result.reason_code,
         request_id: ctx.request_id,
@@ -5760,7 +5766,7 @@ export async function createSavaletServer(
         }
         try {
           const payload = body.value ?? {};
-          const created = sessionStore.createSession({
+          const created = await sessionStore.createSession({
             ...(typeof payload.session_id === "string" && payload.session_id.trim().length > 0
               ? { session_id: payload.session_id.trim() }
               : {}),
@@ -5869,7 +5875,7 @@ export async function createSavaletServer(
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       const sessionId = decodeURIComponent(sessionExportMatch[1] ?? "");
       try {
-        const exported = sessionStore.exportMarkdown(sessionId);
+        const exported = await sessionStore.exportMarkdown(sessionId);
         sendJson(res, 200, exported);
       } catch (err) {
         if (err instanceof SessionStoreError) {
@@ -5886,7 +5892,7 @@ export async function createSavaletServer(
       const sessionId = decodeURIComponent(sessionItemMatch[1] ?? "");
       if (req.method === "GET") {
         try {
-          const found = sessionStore.getSession(sessionId);
+          const found = await sessionStore.getSession(sessionId);
           if (!found) {
             sendFailure(res, 404, "SESSION_NOT_FOUND");
             return;
@@ -5917,7 +5923,7 @@ export async function createSavaletServer(
           return sendFailure(res, 404, "PARTITION_NOT_FOUND");
         }
         try {
-          const updated = sessionStore.updateSession(sessionId, {
+          const updated = await sessionStore.updateSession(sessionId, {
             ...(typeof body.value.title === "string" ? { title: body.value.title } : {}),
             ...(partitionId === null || typeof partitionId === "string"
               ? { partition_id: partitionId }
@@ -5943,7 +5949,7 @@ export async function createSavaletServer(
       }
       if (req.method === "DELETE") {
         try {
-          const deleted = sessionStore.deleteSession(sessionId);
+          const deleted = await sessionStore.deleteSession(sessionId);
           if (!deleted) {
             sendFailure(res, 404, "SESSION_NOT_FOUND");
             return;
@@ -6385,6 +6391,9 @@ export async function createSavaletServer(
         return;
       }
       if (savingEmbedding) return sendFailure(res, 409, "EMBEDDING_SAVE_BUSY", { detail: "正在保存向量模型，请稍后再试" });
+      if (env.SAVALET_CORE_ATTACHED === "1" && !["disabled", "local_hash"].includes(String(body.value.protocol))) {
+        return sendFailure(res, 409, "CORE_REQUIRES_BRIDGE", { detail: "远端向量请使用完整模式启动 Savalet" });
+      }
       savingEmbedding = true;
       try {
         const previous = embeddingRuntime(modelRegistry.getActiveEmbeddingTarget());
@@ -7154,6 +7163,10 @@ export async function createSavaletServer(
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
       }
+      if (env.SAVALET_CORE_ATTACHED === "1" && isRecord(body.value.document_parser) &&
+          body.value.document_parser.provider !== undefined && body.value.document_parser.provider !== "disabled") {
+        return sendFailure(res, 409, "CORE_REQUIRES_BRIDGE", { detail: "富文档解析请使用完整模式启动 Savalet" });
+      }
       const settings = ragSettings.update({
         ...(isRecord(body.value.retrieval)
           ? { retrieval: body.value.retrieval as Record<string, unknown> }
@@ -7599,6 +7612,7 @@ export async function createSavaletServer(
 
   let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
+    canSleep: () => !approvalRegistry.hasPending() && !profileSyncInFlight,
     server,
     config,
     runtime,

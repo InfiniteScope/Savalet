@@ -272,6 +272,39 @@ impl<T> IpcResponse<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthParams {}
 
+/// Private core API. Never accepted by the MCP or context endpoints.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersonalRequest {
+    List,
+    Read {
+        key: String,
+    },
+    Save {
+        key: String,
+        revision: Option<String>,
+        value: serde_json::Value,
+        summary: Option<serde_json::Value>,
+    },
+    DeleteSession {
+        key: String,
+        revision: String,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuntimeRequest {
+    Status,
+    Wake,
+    Attach {
+        config_path: String,
+        data_dir: String,
+        sqlite_path: String,
+        supervised: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResult {
     pub version: String,

@@ -37,6 +37,35 @@ const {
 } = await import("../apps/server/src/index.ts");
 
 const cwd = process.cwd();
+const supervised = process.env.SAVALET_CORE_ATTACHED === "1";
+const reused = process.env.SAVALET_CORE_ENDPOINT?.trim();
+const attached = supervised || Boolean(reused);
+const attachedEndpoint = reused || process.env.SAVALET_IPC_ENDPOINT;
+
+// The core owns stdin. Keep an active stream alive and stop on parent exit.
+function manageExtension(server, port) {
+  const seconds = Number(process.env.SAVALET_CORE_IDLE_SECONDS || 300);
+  const idleMs = Number.isFinite(seconds) ? Math.min(86400, Math.max(2, seconds)) * 1000 : 300000;
+  let timer;
+  let active = 0;
+  const reset = () => {
+    clearTimeout(timer);
+    if (!active) timer = setTimeout(() => {
+      if (!appServer.canSleep()) reset();
+      else void shutdown();
+    }, idleMs);
+  };
+  server.prependListener("request", (_req, res) => {
+    active++;
+    clearTimeout(timer);
+    res.once("close", () => { active--; reset(); });
+  });
+  const parent = createInterface({ input: process.stdin });
+  parent.on("line", line => { if (line === "wake") reset(); });
+  parent.once("close", () => void shutdown());
+  reset();
+  console.log(`SAVALET_EXTENSION_READY ${port}`);
+}
 
 function isLoopbackHost(host) {
   return host === "localhost" || host === "::1" || host === "[::1]" ||
@@ -265,13 +294,46 @@ process.once("SIGTERM", () => void shutdown());
 
 async function startLocal() {
   loadDotEnvFiles(cwd, process.env);
+  // A desktop sidecar can share an existing Rust core. Only a launcher started
+  // by the core itself follows the idle timer and parent pipe.
+  if (attached) {
+    if (!process.env.SAVALET_IPC_TOKEN) throw new Error("连接核心需要独立的 SAVALET_IPC_TOKEN");
+    process.env.SAVALET_CORE_ATTACHED = "1";
+    process.env.SAVALET_IPC_ENDPOINT = attachedEndpoint;
+    for (const key of ["SAVALET_SESSIONS_DIR", "SAVALET_PROFILE_USER_PATH", "SAVALET_MODELS_PATH",
+      "SAVALET_KNOWLEDGE_ORG_PATH", "SAVALET_RAG_SETTINGS_PATH"]) {
+      if (process.env[key]?.trim()) throw new Error(`核心模式统一使用 storage.data_dir，请移除 ${key}`);
+    }
+  } else {
+    delete process.env.SAVALET_CORE_ATTACHED;
+  }
+  delete process.env.SAVALET_CORE_TOKEN;
   process.env.SAVALET_IPC_TOKEN ||= randomBytes(32).toString("base64url");
 
   const loaded = loadAppConfig({ cwd, env: process.env });
   const config = loaded.config;
   const configPath = loaded.source_path ?? findConfigPath({ cwd, env: process.env });
   const local = config.deployment.mode === "local";
+  if (attached && (!local || !attachedEndpoint || attachedEndpoint !== config.ipc.endpoint ||
+      !isLoopbackHost(new URL(attachedEndpoint).hostname))) {
+    throw new Error("工作台扩展只能连接本机核心");
+  }
   const dataDir = resolve(cwd, config.storage.data_dir);
+  if (attached) {
+    startupStage = "连接本机常驻核心";
+    const { createCoreClient } = await import("../packages/contracts/src/core.ts");
+    const core = createCoreClient(attachedEndpoint, process.env.SAVALET_IPC_TOKEN);
+    if (!configPath) throw new Error("缺少常驻核心的配置路径");
+    try {
+      const reply = await core.attach({ config_path: resolve(cwd, configPath), data_dir: dataDir,
+        sqlite_path: resolve(cwd, config.storage.sqlite_path), supervised });
+      if (reply.attached !== true) throw new Error("无效的核心响应");
+    } catch (error) {
+      if (error.message === "WORKBENCH_MODE_CONFLICT") throw new Error("桌面端复用核心时，请移除 --workbench 参数");
+      if (error.message === "CORE_STORAGE_MISMATCH") throw new Error("工作台与常驻核心的配置或数据目录不一致");
+      throw error;
+    }
+  }
   const logDir = process.env.SAVALET_LOG_DIR?.trim();
   savaletLogger = createSavaletLogger({
     log_dir: logDir ? resolve(cwd, logDir) : join(dataDir, "logs"),
@@ -313,7 +375,7 @@ async function startLocal() {
     config.embedding.provider === "loopback_http" ||
     config.embedding.provider === "bridge";
   const needsParseBridge = activeParser.provider !== "disabled";
-  if (needsEmbedBridge || needsParseBridge) {
+  if (!attached && (needsEmbedBridge || needsParseBridge)) {
     bridge = createEmbeddingBridgeServer({
       config,
       env: process.env,
@@ -348,13 +410,14 @@ async function startLocal() {
       process.env.SAVALET_DOCUMENT_PARSER_FINGERPRINT = parserFingerprint(activeParser);
       console.log(`      富文档解析：${process.env.SAVALET_PARSE_BRIDGE_ENDPOINT}（模式 ${activeParser.provider}，上限 ${activeParser.max_file_mb} MiB）`);
     }
-  } else {
+  } else if (!attached) {
     console.log(`[1/3] Embedding 模式：${activeEmbed.protocol}，富文档解析已关闭（无需启动回环桥）`);
   }
 
   startupStage = "启动 Rust 数据面";
-  const initialIndex = startupIndexSettings(config, dataDir, ragSettings);
-  const ipc = new URL(await startSavaletd(config, configPath, savaletLogger, embedding, initialIndex));
+  const ipc = new URL(attached ? new URL("/ipc/v1", attachedEndpoint) : await startSavaletd(
+    config, configPath, savaletLogger, embedding, startupIndexSettings(config, dataDir, ragSettings),
+  ));
   if (ipc.protocol !== "http:" || !isLoopbackHost(ipc.hostname) || !ipc.port ||
       ipc.username || ipc.password || ipc.pathname !== "/ipc/v1" || ipc.search || ipc.hash) {
     throw new Error("savaletd 返回了无效的回环 IPC 地址");
@@ -375,8 +438,8 @@ async function startLocal() {
   });
   appServer = started.server;
   const address = await listenLocal(appServer.listen, {
-    host: appServer.config.server.host,
-    port: appServer.config.server.port,
+    host: attached ? "127.0.0.1" : appServer.config.server.host,
+    port: attached ? 0 : appServer.config.server.port,
     defaultPort: 8787,
     local,
     label: "工作台",
@@ -385,6 +448,7 @@ async function startLocal() {
     // 桌面壳随后仍通过 /health 校验本次启动的实例 ID。
     console.error(`SAVALET_READY_PORT ${address.port}`);
   }
+  if (supervised) manageExtension(appServer.server, address.port);
 
   const routingSummary = modelRegistry.getRoutingSummary();
   const ownerConfigured = Boolean(readOwnerToken(config, process.env));

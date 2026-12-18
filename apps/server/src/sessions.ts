@@ -148,6 +148,9 @@ export interface CompactSessionResult {
 }
 
 export interface SessionStoreOptions {
+  /** The Rust core owns session documents when attached. Settings remain local UI state. */
+  settings_only?: boolean;
+  initial_session?: PersistedSession;
   sessions_dir?: string;
   persist?: boolean;
   compaction: ContextCompactionConfig;
@@ -234,7 +237,7 @@ export function clampAutoCompactTokens(value: unknown, fallback = DEFAULT_AUTO_C
   return Math.min(MAX_AUTO_COMPACT_TOKENS, Math.max(MIN_AUTO_COMPACT_TOKENS, num));
 }
 
-function assertValidSessionId(raw: string): string {
+export function assertValidSessionId(raw: string): string {
   // ctx.session_id 在主人路径下带有 `owner:` 前缀；统一剥离以保证跨接口与 Windows 文件名一致且安全。
   const normalized = raw.trim().replace(/^owner:/i, "");
   if (!SESSION_ID_RE.test(normalized) || /^(settings|index)$/i.test(normalized)) {
@@ -428,6 +431,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         // 忽略损坏的设置文件，回退默认值。
       }
     }
+    if (options.settings_only) return;
     const cached = new Map<string, RecordInfo>();
     try {
       if (lstatSync(indexPath).isFile()) {
@@ -536,6 +540,11 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
   }
 
   loadInitialDiskState();
+  if (!persist && options.initial_session) {
+    const data = options.initial_session;
+    saveSession({ ...data, checkpoints: Array.isArray(data.checkpoints) ? data.checkpoints : [],
+      auto_compact_tokens: data.auto_compact_tokens ?? null, partition_id: data.partition_id ?? null });
+  }
 
   function saveSession(session: PersistedSession): void {
     const id = session.session_id;

@@ -193,7 +193,7 @@ export interface UserProfileService {
   extractImplicitDrafts(
     ctx: RequestContext,
     conversationSnippet: string,
-    recentHistory?: () => readonly ConversationProfileSource[],
+    recentHistory?: () => readonly ConversationProfileSource[] | Promise<readonly ConversationProfileSource[]>,
   ): Promise<UserProfileEntry[]>;
 
   /** 基于已索引私有知识库目录、文件清单、正文摘录与历史对话归纳用户画像草稿。 */
@@ -205,6 +205,7 @@ export interface UserProfileService {
 }
 
 export interface UserProfileServiceDeps {
+  core?: Pick<import("@savalet/contracts").CoreClient, "read" | "save">;
   llm?: LlmGateway;
   /** 专用本地存储文件路径（默认放在 .savalet/data/user-profile.json 或独立 SQLite，绝不混入公开库）。 */
   storage_path?: string;

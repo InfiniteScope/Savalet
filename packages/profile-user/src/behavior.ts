@@ -58,7 +58,6 @@ export function observeStyle(text: string, answer: string): Signal | undefined {
 export function behaviorSuggestions(
   sessions: readonly ConversationProfileSource[],
   current?: { text: string; answer: string; id: string },
-  history?: () => readonly ConversationProfileSource[],
 ): { handled: boolean; drafts: ProgrammaticCandidate[] } {
   const cue = current && observeStyle(current.text, current.answer);
   if (current && !cue) return { handled: false, drafts: [] };
@@ -72,7 +71,7 @@ export function behaviorSuggestions(
     buckets.set(signal.style, bucket);
   }
   if (current && cue) add(cue, current.text, current.id, false);
-  for (const session of history && cue?.kind !== "habit" ? history() : sessions) {
+  for (const session of sessions) {
     let answer = "";
     for (const turn of session.turns) {
       const text = turn.text.trim();

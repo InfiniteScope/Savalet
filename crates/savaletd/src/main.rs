@@ -3,8 +3,12 @@
 //! 装配 `savalet-security` / `savalet-catalog` / `savalet-index` / `savalet-watcher`，
 //! 并通过本地回环 HTTP 暴露 `interface-contracts.md` 第 10 节定义的 IPC v1 方法。
 
+mod client;
 mod config;
+mod core;
 mod daemon;
+mod extension;
+mod personal;
 mod server;
 
 use crate::config::RuntimeConfig;
@@ -60,6 +64,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    if let Some(client::Action::Init(path)) = &args.action {
+        return client::init(std::path::Path::new(path));
+    }
     let config_path = args
         .config
         .clone()
@@ -67,6 +74,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .ok_or("找不到配置文件；请用 --config 指定，或创建 config/savalet.local.yaml")?;
 
     let mut runtime = config::load(&config_path, args.port)?;
+    if let Some(cmd) = args.action {
+        return client::run(runtime.bind_addr, cmd);
+    }
+    if args.workbench && !args.core {
+        return Err("--workbench 仅与 --core 同用".into());
+    }
+    if args.core {
+        core::configure(&mut runtime)?;
+    }
     if args.index_stdin {
         read_initial_index(&mut runtime.initial_index, std::io::stdin().lock())?;
     }
@@ -86,7 +102,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let policy = config::load_policy(args.policy.as_deref())?;
     let embedder = build_embedder(&runtime)?;
     let parser = build_document_parser(&runtime)?;
-    let ipc_token = match std::env::var("SAVALET_IPC_TOKEN") {
+    let mut ipc_token = match std::env::var("SAVALET_IPC_TOKEN") {
         Ok(token) => Some(token),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => return Err("SAVALET_IPC_TOKEN 必须是 UTF-8".into()),
@@ -108,6 +124,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         result => result?,
     };
     let bound = listener.local_addr()?;
+    let core = if args.core {
+        Some(Arc::new(core::Core::new(
+            &runtime,
+            &mut ipc_token,
+            bound,
+            &config_path,
+            args.workbench,
+        )?))
+    } else {
+        None
+    };
 
     let vectors_enabled = embedder.is_some() || runtime.managed_embedding.is_some();
     let daemon = Arc::new(Daemon::new_with_parser(
@@ -139,7 +166,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         });
     }
 
-    let result = server::serve(daemon, listener, ipc_token).await;
+    let result = server::serve(daemon, listener, ipc_token, core).await;
     if let Some(watcher) = watcher {
         watcher.stop();
     }
@@ -329,6 +356,9 @@ fn build_document_parser(
 
 #[derive(Debug, Default)]
 struct Args {
+    action: Option<client::Action>,
+    core: bool,
+    workbench: bool,
     config: Option<PathBuf>,
     policy: Option<PathBuf>,
     port: Option<u16>,
@@ -347,6 +377,27 @@ where
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--init-core" | "--brief" | "--prefs" | "--status" | "--wake" | "--tui" => {
+                use client::Action;
+                if parsed.action.is_some() {
+                    return Err("请一次只指定一个命令".into());
+                }
+                let mut value = || {
+                    iter.next()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| format!("{arg} 缺少参数"))
+                };
+                parsed.action = Some(match arg.as_str() {
+                    "--init-core" => Action::Init(value()?),
+                    "--brief" => Action::Brief(value()?),
+                    "--prefs" => Action::Preferences(value()?),
+                    "--status" => Action::Status,
+                    "--wake" => Action::Wake,
+                    _ => Action::Tui,
+                });
+            }
+            "--core" => parsed.core = true,
+            "--workbench" => parsed.workbench = true,
             "--config" => {
                 parsed.config = Some(PathBuf::from(
                     iter.next().ok_or("--config 缺少路径参数")?,
@@ -373,6 +424,18 @@ where
         }
     }
 
+    if parsed.action.is_some()
+        && (parsed.core
+            || parsed.workbench
+            || parsed.index_stdin
+            || parsed.no_watch
+            || parsed.policy.is_some())
+    {
+        return Err("客户端命令和服务端选项不能混用".into());
+    }
+    if parsed.core && parsed.index_stdin {
+        return Err("--core 从本地存储加载索引配置，不接受 --index-stdin".into());
+    }
     Ok(parsed)
 }
 
@@ -381,6 +444,14 @@ fn print_help() {
         "savaletd {} — Savalet 本地数据面守护进程\n\
          \n\
          用法: savaletd [选项]\n\
+           --core            只读 MCP 与 Context API（需要 SAVALET_CORE_TOKEN）\n\
+           --workbench       允许本机管理端按需唤起工作台（仅 --core）\n\
+           --init-core <目录>  创建独立配置及只读笔记目录（目录须不存在）\n\
+           --brief <问题>    查询资料和来源\n\
+           --prefs <问题>    查询已授权的相关偏好\n\
+           --tui             进入交互式终端\n\
+           --status          查询工作台状态\n\
+           --wake            唤起工作台并输出访问地址\n\
          \n\
          选项:\n\
            --config <路径>   主配置文件（默认 config/savalet.local.yaml，其次示例配置）\n\

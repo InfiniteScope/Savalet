@@ -3,7 +3,7 @@ import { LOCAL_NOTES_TOOL_NAME } from "@savalet/plugin-local-notes";
 import { RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
 import { VERIFIER_RUN_TOOL } from "@savalet/plugin-desktop-verifier";
 import type { PendingApproval } from "./runtime.ts";
-import type { SessionStore } from "./sessions.ts";
+import type { WorkbenchSessions } from "./core-sessions.ts";
 import { fileBinding, type FileReceipt } from "./file-follow-up.ts";
 
 type Payload = Record<string, unknown>;
@@ -88,7 +88,7 @@ function describe(entry: Approval, status: "success" | "failed" | "cancelled", b
 /** Only the approved arguments' digest and short labels are kept with the session binding. */
 export function createApprovalRegistry(options: {
   now: () => number;
-  sessions: SessionStore;
+  sessions: WorkbenchSessions;
   workspaceRoot: (id: string) => string | undefined;
   onHistoryError: () => void;
 }) {
@@ -120,17 +120,17 @@ export function createApprovalRegistry(options: {
     });
   }
 
-  function lookup(id: unknown, owner: string): Approval | undefined {
+  async function lookup(id: unknown, owner: string): Promise<Approval | undefined> {
     const entry = typeof id === "string" ? entries.get(id.trim()) : undefined;
     if (!entry || entry.owner !== owner || options.now() - entry.created > TTL_MS) return;
-    if (entry.message && !options.sessions.getSession(entry.session)?.session.messages.some(m => m.id === entry.message)) return;
+    if (entry.message && !(await options.sessions.getSession(entry.session))?.session.messages.some(m => m.id === entry.message)) return;
     return entry;
   }
 
-  function begin(owner: string, tool: string, args: Payload): { entry?: Approval; reply?: Reply } {
+  async function begin(owner: string, tool: string, args: Payload): Promise<{ entry?: Approval; reply?: Reply }> {
     // Direct owner actions, including Discovery, do not use chat proposals.
     if (args.approval_id === undefined) return {};
-    const entry = lookup(args.approval_id, owner);
+    const entry = await lookup(args.approval_id, owner);
     if (!entry || tool !== entry.tool) return { reply: failure(410, "APPROVAL_EXPIRED") };
     if (entry.fingerprint !== fingerprint(tool, args) || entry.root !== options.workspaceRoot(entry.workspace)) {
       return { reply: failure(409, "APPROVAL_MISMATCH") };
@@ -141,7 +141,7 @@ export function createApprovalRegistry(options: {
     return { entry };
   }
 
-  function finish(entry: Approval | undefined, status: number, body: Payload): Reply {
+  async function finish(entry: Approval | undefined, status: number, body: Payload): Promise<Reply> {
     if (!entry) return { status, body };
     if (entry.reply) return entry.reply;
     const result = body.status === "cancelled" ? "cancelled"
@@ -158,7 +158,7 @@ export function createApprovalRegistry(options: {
           workspace_id: entry.workspace, rel_path: entry.target.replaceAll("\\", "/"),
           action: entry.fileAction, status: result,
         } : undefined;
-        const settled = options.sessions.settleApproval(entry.session, entry.message, entry.call, entry.tool, result, summary, text, file);
+        const settled = await options.sessions.settleApproval(entry.session, entry.message, entry.call, entry.tool, result, summary, text, file);
         if (settled) Object.assign(receipt, settled);
       } catch {
         options.onHistoryError();
@@ -171,14 +171,24 @@ export function createApprovalRegistry(options: {
     return entry.reply;
   }
 
-  function cancel(owner: string, id: unknown): Reply {
-    const entry = lookup(id, owner);
+  async function cancel(owner: string, id: unknown): Promise<Reply> {
+    const entry = await lookup(id, owner);
     if (!entry) return failure(410, "APPROVAL_EXPIRED");
     if (entry.running) return failure(409, "APPROVAL_IN_PROGRESS");
-    if (!entry.reply) finish(entry, 409, { error: "APPROVAL_CANCELLED", status: "cancelled" });
+    if (!entry.reply) {
+      entry.running = true;
+      await finish(entry, 409, { error: "APPROVAL_CANCELLED", status: "cancelled" });
+    }
     // A retry after a lost confirm response must report what actually happened.
     return { status: 200, body: { approval_receipt: entry.reply!.body.approval_receipt } };
   }
 
-  return { register, begin, finish, cancel };
+  function hasPending() {
+    const cutoff = options.now() - TTL_MS;
+    for (const entry of entries.values()) {
+      if (entry.running || (!entry.reply && entry.created >= cutoff)) return true;
+    }
+    return false;
+  }
+  return { register, begin, finish, cancel, hasPending };
 }

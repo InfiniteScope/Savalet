@@ -36,6 +36,7 @@ pub enum ConfigError {
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
     pub bind_addr: SocketAddr,
+    pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub workspaces: Vec<WorkspaceSettings>,
     pub embedding_provider: String,
@@ -104,6 +105,8 @@ impl Default for IpcConfig {
 
 #[derive(Debug, Deserialize)]
 struct StorageConfig {
+    #[serde(default)]
+    data_dir: Option<String>,
     #[serde(default = "default_sqlite_path")]
     sqlite_path: String,
 }
@@ -112,6 +115,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             sqlite_path: default_sqlite_path(),
+            data_dir: None,
         }
     }
 }
@@ -348,6 +352,13 @@ fn parse(text: &str, port_override: Option<u16>) -> Result<RuntimeConfig, Config
 
     Ok(RuntimeConfig {
         bind_addr,
+        data_dir: resolve_path(Path::new(
+            config
+                .storage
+                .data_dir
+                .as_deref()
+                .unwrap_or("./.savalet/data"),
+        )),
         db_path: resolve_path(Path::new(&config.storage.sqlite_path)),
         workspaces,
         embedding_provider: config.embedding.provider,
