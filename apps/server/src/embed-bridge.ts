@@ -6,6 +6,7 @@ import type { DocumentParserConfig, SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
 import { parseDocumentBuffer, parserFingerprint } from "./doc-parser.ts";
 import type { SavaletLogger } from "./logger.ts";
+import { isLoopbackUrl } from "./rerank.ts";
 import { configuredEmbeddingTarget, resolveGeminiEmbedUrl, type ActiveEmbeddingTarget } from "./model-registry.ts";
 
 /**
@@ -276,9 +277,7 @@ export function createEmbeddingBridgeServer(
         return;
       }
       const apiKey = active.api_key;
-      const isLocalLoopbackUpstream = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(
-        active.base_url,
-      );
+      const isLocalLoopbackUpstream = isLoopbackUrl(active.base_url);
       if (!apiKey && !isLocalLoopbackUpstream) {
         sendJson(res, 503, { error: "EMBED_API_KEY_MISSING" });
         return;
@@ -309,6 +308,7 @@ export function createEmbeddingBridgeServer(
               };
               const upstream = await fetchImpl(url, {
                 method: "POST",
+                redirect: "error",
                 headers,
                 body: JSON.stringify(payload),
                 signal: controller.signal,
@@ -331,6 +331,7 @@ export function createEmbeddingBridgeServer(
             const batchUrl = resolveGeminiEmbedUrl(active.base_url, cleanModel, true);
             const upstream = await fetchImpl(batchUrl, {
               method: "POST",
+              redirect: "error",
               headers,
               body: JSON.stringify({
                 requests: items.map((text) => ({
@@ -377,6 +378,7 @@ export function createEmbeddingBridgeServer(
             };
             const res = await fetchImpl(upstreamUrl, {
               method: "POST",
+              redirect: "error",
               headers,
               body: JSON.stringify(payload),
               signal: controller.signal,

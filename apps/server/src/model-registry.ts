@@ -367,6 +367,9 @@ function normalizeHttpUrl(raw: unknown, label: string): string {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new ModelRegistryError(400, "INVALID_URL", `${label} 只允许 http/https 协议`);
   }
+  if (parsed.username || parsed.password) {
+    throw new ModelRegistryError(400, "INVALID_URL", `${label} 地址中不能包含账号和密码`);
+  }
   return trimmed;
 }
 
@@ -472,6 +475,7 @@ export async function runEmbeddingProbe(
 
       const res = await fetchImpl(url, {
         method: "POST",
+        redirect: "error",
         headers,
         body: JSON.stringify(body),
         signal: controller.signal,
@@ -530,6 +534,7 @@ export async function runEmbeddingProbe(
       }
       const response = await fetchImpl(url, {
         method: "POST",
+        redirect: "error",
         headers,
         body: JSON.stringify(payload),
         signal: controller.signal,
@@ -885,6 +890,24 @@ export function createModelRegistryStore(
       );
     }
     return existing.api_key;
+  }
+
+  function retrievalApiKey(
+    explicit: string | undefined,
+    existing: StoredEmbeddingConfig | StoredRerankConfig,
+    baseUrl: string,
+    protocol?: EmbeddingProtocol,
+  ): string {
+    if (typeof explicit === "string" && explicit.trim()) return explicit.trim();
+    if (!existing.api_key) return "";
+    if (urlOriginOf(existing.base_url) === urlOriginOf(baseUrl) &&
+        (!("protocol" in existing) || protocol === existing.protocol)) return existing.api_key;
+    // A local service may be keyless. Never pass a previous service's key to it.
+    if (isLoopbackUrl(baseUrl)) return "";
+    throw new ModelRegistryError(
+      400, "API_KEY_REQUIRED_ON_ORIGIN_CHANGE",
+      "服务地址或协议已更改，请填写新服务的 API Key",
+    );
   }
 
   function toPublicProvider(p: StoredProvider): PublicModelProvider {
@@ -1267,7 +1290,7 @@ export function createModelRegistryStore(
           if (apiKey.length > 0) headers.Authorization = `Bearer ${apiKey}`;
         }
 
-        const res = await fetchImpl(endpoint, { method: "GET", headers, signal: controller.signal });
+        const res = await fetchImpl(endpoint, { method: "GET", headers, signal: controller.signal, redirect: "error" });
         if (!res.ok) {
           return {
             models: [],
@@ -1358,13 +1381,7 @@ export function createModelRegistryStore(
       if (!modelId) {
         throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
       }
-      const isLoopbackBase = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl);
-      const apiKey =
-        typeof input.api_key === "string" && input.api_key.trim().length > 0
-          ? input.api_key.trim()
-          : isLoopbackBase
-            ? ""
-            : state.embedding.api_key;
+      const apiKey = retrievalApiKey(input.api_key, state.embedding, baseUrl, protocol);
       const requestedDim =
         typeof input.dimensions === "number" && Number.isFinite(input.dimensions) && input.dimensions > 0
           ? Math.floor(input.dimensions)
@@ -1418,16 +1435,7 @@ export function createModelRegistryStore(
       if (!modelId) {
         throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
       }
-      const isLoopbackBase = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl);
-      const apiKey =
-        protocol === "local_hash"
-          ? ""
-          : typeof input.api_key === "string" && input.api_key.trim().length > 0
-            ? input.api_key.trim()
-            : isLoopbackBase
-              ? ""
-              : state.embedding.api_key;
-
+      const apiKey = protocol === "local_hash" ? "" : retrievalApiKey(input.api_key, state.embedding, baseUrl, protocol);
       const fp = fingerprintOf([protocol, baseUrl, apiKey, modelId]);
       const ticket = consumeTicket(input.test_token, "embedding", fp);
       let dimensions: number;
@@ -1490,12 +1498,7 @@ export function createModelRegistryStore(
         throw new ModelRegistryError(400, "INVALID_MODEL_ID", "重排模型 ID 不能为空");
       }
       const existing = currentRerank();
-      const apiKey =
-        typeof input.api_key === "string" && input.api_key.trim().length > 0
-          ? input.api_key.trim()
-          : isLoopbackUrl(baseUrl)
-            ? ""
-            : existing.api_key;
+      const apiKey = retrievalApiKey(input.api_key, existing, baseUrl);
       const probe = await probeRerankEndpoint(
         {
           base_url: baseUrl,
@@ -1553,13 +1556,7 @@ export function createModelRegistryStore(
       if (!modelId) {
         throw new ModelRegistryError(400, "INVALID_MODEL_ID", "重排模型 ID 不能为空");
       }
-      const apiKey =
-        typeof input.api_key === "string" && input.api_key.trim().length > 0
-          ? input.api_key.trim()
-          : isLoopbackUrl(baseUrl)
-            ? ""
-            : existing.api_key;
-
+      const apiKey = retrievalApiKey(input.api_key, existing, baseUrl);
       // 硬门禁：必须持有当前参数对应的 test_token 或实时连通通过才允许保存。
       const fp = fingerprintOf(["rerank", baseUrl, apiKey, modelId]);
       const ticket = consumeTicket(input.test_token, "rerank", fp);

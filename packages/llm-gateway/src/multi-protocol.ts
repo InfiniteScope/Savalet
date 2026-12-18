@@ -235,6 +235,7 @@ export class AnthropicGateway implements LlmGateway {
         response = await Promise.race([
           this.fetchImpl(this.endpoint, {
             method: "POST",
+            redirect: "error",
             headers,
             body: JSON.stringify(requestBody),
             signal: guard.controller.signal,
@@ -690,6 +691,7 @@ export class GeminiGateway implements LlmGateway {
         response = await Promise.race([
           this.fetchImpl(endpoint, {
             method: "POST",
+            redirect: "error",
             headers,
             body: JSON.stringify(requestBody),
             signal: guard.controller.signal,

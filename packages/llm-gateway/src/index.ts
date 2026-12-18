@@ -1075,6 +1075,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         response = await Promise.race([
           this.fetchImpl(this.endpoint, {
             method: "POST",
+            redirect: "error",
             headers,
             body: JSON.stringify(requestBody),
             signal: guard.controller.signal,

@@ -7,7 +7,7 @@
  * - 严格零内联样式，完全兼容严格 CSP。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   clearRerankModel,
@@ -211,6 +211,16 @@ const PROTOCOL_LABEL: Record<LlmProtocol, string> = {
   gemini: "Gemini",
 };
 
+function sameService(previous: string, next: string): boolean {
+  try {
+    const url = new URL(next);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password &&
+      url.origin === new URL(previous).origin;
+  } catch {
+    return false;
+  }
+}
+
 function formatApiError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
     return err.detail || `${fallback}（HTTP ${err.status} · ${err.code}）`;
@@ -289,9 +299,13 @@ export function ModelConfigPanel({
   const [rerankTestResult, setRerankTestResult] = useState<RerankTestResult | null>(null);
   const [savingRerank, setSavingRerank] = useState(false);
   const [rerankFormError, setRerankFormError] = useState<string | null>(null);
+  // A connection test can finish after its model, service or key has changed.
+  const revisions = useRef({ llm: 0, embed: 0, rerank: 0, discovery: 0 });
 
   useEffect(() => {
     if (!registry) return;
+    invalidateEmbedTest();
+    setEmbedApiKey("");
     setEmbedProtocol(registry.embedding.protocol);
     setEmbedProviderName(registry.embedding.provider_name);
     setEmbedBaseUrl(registry.embedding.base_url);
@@ -301,6 +315,8 @@ export function ModelConfigPanel({
 
   useEffect(() => {
     if (!registry?.rerank) return;
+    invalidateRerankTest();
+    setRerankApiKey("");
     if (registry.rerank.provider_name) setRerankProviderName(registry.rerank.provider_name);
     if (registry.rerank.base_url) setRerankBaseUrl(registry.rerank.base_url);
     if (registry.rerank.model_id) setRerankModelId(registry.rerank.model_id);
@@ -312,17 +328,29 @@ export function ModelConfigPanel({
   );
 
   // 修改任一核心连接字段时立即清除上次测试票据，强制重新测试后才能保存
-  const invalidateLlmTest = () => {
+  const invalidateLlmTest = (serviceChanged = false) => {
+    revisions.current.llm++;
+    setTestingLlm(false);
+    if (serviceChanged) {
+      revisions.current.discovery++;
+      setDiscovering(false);
+      setDiscoveredModels([]);
+      setDiscoverNote(null);
+    }
     setLlmTestResult(null);
     setLlmFormError(null);
   };
 
   const invalidateEmbedTest = () => {
+    revisions.current.embed++;
+    setTestingEmbed(false);
     setEmbedTestResult(null);
     setEmbedFormError(null);
   };
 
   const invalidateRerankTest = () => {
+    revisions.current.rerank++;
+    setTestingRerank(false);
     setRerankTestResult(null);
     setRerankFormError(null);
   };
@@ -339,9 +367,7 @@ export function ModelConfigPanel({
     setCapReasoning(true);
     setCapVision(false);
     setCapTools(true);
-    setDiscoveredModels([]);
-    setDiscoverNote(null);
-    invalidateLlmTest();
+    invalidateLlmTest(true);
   };
 
   const openAddLlmForm = () => {
@@ -361,25 +387,23 @@ export function ModelConfigPanel({
     setCapReasoning(model.capabilities.reasoning);
     setCapVision(model.capabilities.vision);
     setCapTools(model.capabilities.tools);
-    setDiscoveredModels([]);
-    setDiscoverNote(null);
-    invalidateLlmTest();
+    invalidateLlmTest(true);
     setShowLlmForm(true);
   };
 
   const applyLlmPreset = (preset: LlmPreset) => {
+    if (protocol !== preset.protocol || !sameService(baseUrl, preset.base_url)) setApiKey("");
     setEditingProviderId(undefined);
     setProviderName(preset.provider_name);
     setProtocol(preset.protocol);
     setBaseUrl(preset.base_url);
     setModelId(preset.sample_model);
     setDisplayName(preset.sample_model);
-    setDiscoveredModels([]);
-    setDiscoverNote(null);
-    invalidateLlmTest();
+    invalidateLlmTest(true);
   };
 
   const handleDiscoverModels = async () => {
+    const revision = ++revisions.current.discovery;
     setDiscovering(true);
     setDiscoverNote(null);
     setDiscoveredModels([]);
@@ -390,6 +414,7 @@ export function ModelConfigPanel({
         base_url: baseUrl.trim(),
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
       });
+      if (revision !== revisions.current.discovery) return;
       setDiscoveredModels(res.models.slice(0, 24));
       if (res.warning) {
         setDiscoverNote(res.warning);
@@ -399,13 +424,14 @@ export function ModelConfigPanel({
         setDiscoverNote(`已拉取 ${res.models.length} 个模型，点击下方标签可直接填入。`);
       }
     } catch (err) {
-      setDiscoverNote(formatApiError(err, "拉取模型列表失败"));
+      if (revision === revisions.current.discovery) setDiscoverNote(formatApiError(err, "拉取模型列表失败"));
     } finally {
-      setDiscovering(false);
+      if (revision === revisions.current.discovery) setDiscovering(false);
     }
   };
 
   const handleTestLlm = async () => {
+    const revision = ++revisions.current.llm;
     setTestingLlm(true);
     setLlmFormError(null);
     setLlmTestResult(null);
@@ -417,11 +443,12 @@ export function ModelConfigPanel({
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
         model_id: modelId.trim(),
       });
+      if (revision !== revisions.current.llm) return;
       setLlmTestResult(res);
     } catch (err) {
-      setLlmFormError(formatApiError(err, "模型连接测试异常"));
+      if (revision === revisions.current.llm) setLlmFormError(formatApiError(err, "模型连接测试异常"));
     } finally {
-      setTestingLlm(false);
+      if (revision === revisions.current.llm) setTestingLlm(false);
     }
   };
 
@@ -454,8 +481,8 @@ export function ModelConfigPanel({
       setShowLlmForm(false);
       resetLlmForm();
     } catch (err) {
-      setLlmFormError(formatApiError(err, "保存模型失败"));
       invalidateLlmTest();
+      setLlmFormError(formatApiError(err, "保存模型失败"));
     } finally {
       setSavingLlm(false);
     }
@@ -489,6 +516,7 @@ export function ModelConfigPanel({
   };
 
   const applyEmbedPreset = (preset: EmbedPreset) => {
+    if (embedProtocol !== preset.protocol || !sameService(embedBaseUrl, preset.base_url)) setEmbedApiKey("");
     setEmbedProtocol(preset.protocol);
     setEmbedProviderName(preset.provider_name);
     setEmbedBaseUrl(preset.base_url);
@@ -498,6 +526,7 @@ export function ModelConfigPanel({
   };
 
   const handleTestEmbedding = async () => {
+    const revision = ++revisions.current.embed;
     setTestingEmbed(true);
     setEmbedFormError(null);
     setEmbedTestResult(null);
@@ -512,14 +541,15 @@ export function ModelConfigPanel({
         ...(embedProtocol !== "local_hash" ? { model_id: embedModelId.trim() } : { model_id: "local_hash" }),
         ...(Number.isFinite(parsedDim) && parsedDim > 0 ? { dimensions: parsedDim } : {}),
       });
+      if (revision !== revisions.current.embed) return;
       setEmbedTestResult(res);
       if (res.ok && res.dimensions > 0) {
         setEmbedDimensions(String(res.dimensions));
       }
     } catch (err) {
-      setEmbedFormError(formatApiError(err, "Embedding 测试异常"));
+      if (revision === revisions.current.embed) setEmbedFormError(formatApiError(err, "Embedding 测试异常"));
     } finally {
-      setTestingEmbed(false);
+      if (revision === revisions.current.embed) setTestingEmbed(false);
     }
   };
 
@@ -548,14 +578,15 @@ export function ModelConfigPanel({
       setEmbedTestResult(null);
       onNotify?.(`已验证并应用 Embedding 模型「${res.embedding.model_id}」(${res.embedding.dimensions} 维)`);
     } catch (err) {
-      setEmbedFormError(formatApiError(err, "保存 Embedding 失败"));
       invalidateEmbedTest();
+      setEmbedFormError(formatApiError(err, "保存 Embedding 失败"));
     } finally {
       setSavingEmbed(false);
     }
   };
 
   const applyRerankPreset = (preset: RerankPreset) => {
+    if (!sameService(rerankBaseUrl, preset.base_url)) setRerankApiKey("");
     setRerankProviderName(preset.provider_name);
     setRerankBaseUrl(preset.base_url);
     setRerankModelId(preset.model_id);
@@ -563,6 +594,7 @@ export function ModelConfigPanel({
   };
 
   const handleTestRerank = async () => {
+    const revision = ++revisions.current.rerank;
     setTestingRerank(true);
     setRerankFormError(null);
     setRerankTestResult(null);
@@ -572,11 +604,12 @@ export function ModelConfigPanel({
         ...(rerankApiKey.trim() ? { api_key: rerankApiKey.trim() } : {}),
         model_id: rerankModelId.trim(),
       });
+      if (revision !== revisions.current.rerank) return;
       setRerankTestResult(res);
     } catch (err) {
-      setRerankFormError(formatApiError(err, "重排接口测试异常"));
+      if (revision === revisions.current.rerank) setRerankFormError(formatApiError(err, "重排接口测试异常"));
     } finally {
-      setTestingRerank(false);
+      if (revision === revisions.current.rerank) setTestingRerank(false);
     }
   };
 
@@ -601,8 +634,8 @@ export function ModelConfigPanel({
       setRerankTestResult(null);
       onNotify?.(`已验证并启用重排模型「${res.rerank.model_id}」`);
     } catch (err) {
-      setRerankFormError(formatApiError(err, "保存重排模型失败"));
       invalidateRerankTest();
+      setRerankFormError(formatApiError(err, "保存重排模型失败"));
     } finally {
       setSavingRerank(false);
     }
@@ -638,6 +671,7 @@ export function ModelConfigPanel({
     }
   };
 
+  const editingProvider = registry?.providers.find(provider => provider.id === editingProviderId);
   const dimChanged =
     embedTestResult?.ok &&
     registry?.embedding.dimensions &&
@@ -843,8 +877,10 @@ export function ModelConfigPanel({
                       type="button"
                       className={protocol === p ? "v2-seg-pill active" : "v2-seg-pill"}
                       onClick={() => {
+                        if (protocol === p) return;
+                        setApiKey("");
                         setProtocol(p);
-                        invalidateLlmTest();
+                        invalidateLlmTest(true);
                       }}
                     >
                       {PROTOCOL_LABEL[p]}
@@ -872,8 +908,9 @@ export function ModelConfigPanel({
                     className="v2-mc-input"
                     value={baseUrl}
                     onChange={(event) => {
+                      if (!sameService(baseUrl, event.target.value)) setApiKey("");
                       setBaseUrl(event.target.value);
-                      invalidateLlmTest();
+                      invalidateLlmTest(true);
                     }}
                     placeholder="https://api.deepseek.com"
                   />
@@ -891,11 +928,11 @@ export function ModelConfigPanel({
                   autoComplete="off"
                   onChange={(event) => {
                     setApiKey(event.target.value);
-                    invalidateLlmTest();
+                    invalidateLlmTest(true);
                   }}
                   placeholder={
-                    editingProviderId
-                      ? "留空则沿用本机已保存的密钥；填写新密钥将覆盖"
+                    editingProvider?.has_api_key && editingProvider.protocol === protocol && sameService(editingProvider.base_url, baseUrl)
+                      ? "留空沿用当前服务的密钥"
                       : "输入 API Key（本地 Ollama 可留空）"
                   }
                 />
@@ -1168,6 +1205,8 @@ export function ModelConfigPanel({
                     type="button"
                     className={embedProtocol === p ? "v2-seg-pill active" : "v2-seg-pill"}
                     onClick={() => {
+                      if (p === embedProtocol) return;
+                      setEmbedApiKey("");
                       setEmbedProtocol(p);
                       if (p === "local_hash") {
                         setEmbedModelId("local_hash");
@@ -1203,6 +1242,7 @@ export function ModelConfigPanel({
                       className="v2-mc-input"
                       value={embedBaseUrl}
                       onChange={(event) => {
+                        if (!sameService(embedBaseUrl, event.target.value)) setEmbedApiKey("");
                         setEmbedBaseUrl(event.target.value);
                         invalidateEmbedTest();
                       }}
@@ -1212,7 +1252,7 @@ export function ModelConfigPanel({
                 </div>
 
                 <label className="v2-mc-field">
-                  <span className="v2-mc-label">API Key（仅保存在本机，留空沿用当前密钥）</span>
+                  <span className="v2-mc-label">API Key（仅保存在本机）</span>
                   <input
                     type="password"
                     className="v2-mc-input"
@@ -1223,8 +1263,9 @@ export function ModelConfigPanel({
                       invalidateEmbedTest();
                     }}
                     placeholder={
-                      registry?.embedding.has_api_key
-                        ? `当前已存 ${registry.embedding.api_key_masked}；留空保持不变`
+                      registry?.embedding.has_api_key && embedProtocol === registry.embedding.protocol &&
+                        sameService(registry.embedding.base_url, embedBaseUrl)
+                        ? `留空沿用 ${registry.embedding.api_key_masked}`
                         : "输入 Embedding API Key（本地 Ollama 可留空）"
                     }
                   />
@@ -1417,6 +1458,7 @@ export function ModelConfigPanel({
                   className="v2-mc-input"
                   value={rerankBaseUrl}
                   onChange={(e) => {
+                    if (!sameService(rerankBaseUrl, e.target.value)) setRerankApiKey("");
                     setRerankBaseUrl(e.target.value);
                     invalidateRerankTest();
                   }}
@@ -1452,8 +1494,8 @@ export function ModelConfigPanel({
                     invalidateRerankTest();
                   }}
                   placeholder={
-                    registry?.rerank?.has_api_key
-                      ? `已存 ${registry.rerank.api_key_masked}；留空保持不变`
+                    registry?.rerank?.has_api_key && sameService(registry.rerank.base_url, rerankBaseUrl)
+                      ? `留空沿用 ${registry.rerank.api_key_masked}`
                       : "输入重排服务 API Key"
                   }
                 />

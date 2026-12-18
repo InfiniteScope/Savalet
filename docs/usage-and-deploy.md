@@ -8,6 +8,8 @@
 2. 参照 [.env.example](../.env.example) 将所用服务的密钥放在 `.env.local`。模型和向量服务分别使用 `SAVALET_LLM_API_KEY`、`SAVALET_EMBED_API_KEY` 等变量，名称与所选配置一致。不要把密钥写进前端或提交私人配置。
 3. [启动器](../scripts/start-local.mjs)读取环境和[应用配置](../apps/server/src/config.ts)。`local` 模式未配置主人令牌时会生成临时令牌。本机直连可通过 `/api/auth/local-bootstrap` 建立主人会话。转发请求不享受本机自动登录，身份和写入权限由服务端核验，见[接口 §13](init/interface-contracts.md)。
 
+模型、向量和重排接口请填写最终服务地址。切换协议、主机或端口时，设置页会清空尚未提交的密钥。新服务需要鉴权时重新填写，原服务保存的密钥不会转交给新地址。模型请求遇到 HTTP 重定向会停止。
+
 ## 启动与排障
 
 | 服务 | 默认回环地址 | 覆盖项 |

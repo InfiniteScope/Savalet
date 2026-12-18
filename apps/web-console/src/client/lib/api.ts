@@ -155,6 +155,7 @@ async function errorInfo(response: Response): Promise<{ code: string; detail: st
     const payload = (await response.json()) as {
       error?: unknown;
       message?: unknown;
+      detail?: unknown;
       request_id?: unknown;
       error_detail?: unknown;
       approval_receipt?: ApprovalReceipt;
@@ -166,6 +167,8 @@ async function errorInfo(response: Response): Promise<{ code: string; detail: st
     const parts: string[] = [];
     if (typeof payload.message === "string" && payload.message.trim().length > 0) {
       parts.push(payload.message.trim());
+    } else if (typeof payload.detail === "string" && payload.detail.trim()) {
+      parts.push(payload.detail.trim().slice(0, 600));
     }
     const ed = asRecord(payload.error_detail);
     if (ed) {

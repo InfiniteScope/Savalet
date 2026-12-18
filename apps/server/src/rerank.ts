@@ -71,9 +71,14 @@ export function resolveRerankEndpoint(baseUrl: string): string {
 }
 
 export function isLoopbackUrl(rawUrl: string): boolean {
-  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(rawUrl.trim());
+  try {
+    const { protocol, hostname, username, password } = new URL(rawUrl);
+    return (protocol === "http:" || protocol === "https:") && !username && !password &&
+      (hostname === "localhost" || hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(hostname));
+  } catch {
+    return false;
+  }
 }
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -201,6 +206,7 @@ export async function probeRerankEndpoint(
 
     const res = await fetchImpl(endpoint, {
       method: "POST",
+      redirect: "error",
       headers,
       body: JSON.stringify({
         model: modelId,
@@ -328,6 +334,7 @@ export async function rerankEvidences(
     const safeQuery = query.trim().slice(0, MAX_RERANK_QUERY_CHARS);
     const res = await fetchImpl(endpoint, {
       method: "POST",
+      redirect: "error",
       headers,
       body: JSON.stringify({
         model: target.model_id,

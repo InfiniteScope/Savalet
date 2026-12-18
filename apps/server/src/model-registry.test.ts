@@ -142,6 +142,64 @@ function createFakeMultiUpstreamFetch(seenUrls: string[]): typeof fetch {
   };
 }
 
+test("retrieval credentials stay with their confirmed service and protocol", async () => {
+  const base_url = "https://models.example/v1";
+  const old = { model_id: "example", base_url, api_key: "fixture-key" };
+  const embedding = { ...old, protocol: "openai" as const };
+  const seen: (string | null)[] = [];
+  const registry = createModelRegistryStore({
+    config: normalizeAppConfig({}, {}), env: {},
+    fetch_impl: async (url, init) => {
+      assert.equal(init?.redirect, "error");
+      seen.push(new Headers(init?.headers).get("authorization"));
+      return String(url).endsWith("rerank")
+        ? Response.json({ results: [{ index: 0, score: 1 }, { index: 1, score: 0 }] })
+        : Response.json({ data: [{ embedding: [0, 1] }] });
+    },
+  });
+  await registry.saveEmbedding(embedding);
+  await registry.saveRerank(old);
+  seen.length = 0;
+  const rejected = { code: "API_KEY_REQUIRED_ON_ORIGIN_CHANGE" };
+  for (const base_url of ["https://other.example/v1", "https://models.example:9000/v1",
+    "http://models.example", "https://localhost.example", "http://127.0.0.1.example"]) {
+    const next = { model_id: "new", base_url };
+    const remote = { protocol: "openai" as const, ...next };
+    await assert.rejects(registry.testEmbedding(remote), rejected);
+    await assert.rejects(registry.saveEmbedding(remote), rejected);
+    await assert.rejects(registry.testRerank(next), rejected);
+    await assert.rejects(registry.saveRerank(next), rejected);
+  }
+  await assert.rejects(registry.testEmbedding({ protocol: "gemini", model_id: "g", base_url }), rejected);
+  await assert.rejects(registry.testRerank({ model_id: "r", base_url: "https://user:pass@models.example" }),
+    { code: "INVALID_URL" });
+  assert.deepEqual(seen, []);
+  await registry.testEmbedding({ protocol: "openai", model_id: "b", base_url: base_url + "/embeddings" });
+  await registry.testRerank({ model_id: "b", base_url });
+  await registry.testEmbedding({ protocol: "openai", model_id: "c", base_url: "http://127.0.0.1:1234" });
+  await registry.testRerank({ model_id: "c", base_url: "http://[::1]:1234" });
+  await registry.testRerank({ model_id: "d", base_url: "https://other.example", api_key: "replacement" });
+  assert.deepEqual(seen, ["Bearer fixture-key", "Bearer fixture-key", null, null, "Bearer replacement"]);
+});
+
+test("model discovery and chat probes never follow a service redirect", async () => {
+  const fake = createFakeMultiUpstreamFetch([]);
+  const redirects: (RequestRedirect | undefined)[] = [];
+  const registry = createModelRegistryStore({
+    config: normalizeAppConfig({}, {}), env: {},
+    fetch_impl: async (url, init) => {
+      redirects.push(init?.redirect);
+      return fake(url, init);
+    },
+  });
+  for (const protocol of ["openai", "anthropic", "gemini"] as const) {
+    const target = { protocol, model_id: "demo", base_url: "https://models.example", api_key: "test" };
+    await registry.testLlm(target);
+  }
+  await registry.discoverModels({ protocol: "openai", base_url: "https://models.example", api_key: "test" });
+  assert.deepEqual(redirects, Array(4).fill("error"));
+});
+
 test("disabled and hashing providers use no external URL, credentials or upstream requests", async (t) => {
   for (const provider of ["hashing", "disabled"]) {
     const env = { SAVALET_EMBED_API_KEY: "unused-key" };

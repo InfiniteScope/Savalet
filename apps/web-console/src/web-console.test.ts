@@ -21,6 +21,7 @@ import {
   patchAdminPlugin,
   previewLocalAgentInstallApi,
   applyLocalAgentInstallApi,
+  testEmbeddingModel,
 } from "./client/lib/api.ts";
 import { buildAgentStarter, STARTER_AGENTS } from "./client/lib/mission-control.ts";
 import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
@@ -79,6 +80,15 @@ function read(path: string): string {
 function clientSource(name: string): string {
   return read(join(CLIENT_DIR, name));
 }
+
+test("model form errors show the admin API detail and preserve the error code", async t => {
+  const detail = "服务地址或协议已更改，请填写新服务的 API Key";
+  const code = "API_KEY_REQUIRED_ON_ORIGIN_CHANGE";
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: code, detail }, { status: 400 }));
+  await assert.rejects(testEmbeddingModel({
+    protocol: "openai", base_url: "https://example.test", model_id: "fixture",
+  }), { status: 400, code, detail });
+});
 
 test("official plugin and mission requests use the authenticated same-origin API", async (t) => {
   const requests: Array<{ url: string; init: RequestInit | undefined }> = [];
