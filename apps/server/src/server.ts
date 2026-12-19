@@ -86,7 +86,7 @@ import {
 import {
   executeApprovedNoteWrite,
   LOCAL_NOTES_PLUGIN_ID,
-  LOCAL_NOTES_TOOL_NAME,
+  LOCAL_NOTES_TOOL_NAME, LOCAL_PATCH_TOOL,
   parseLocalNoteWriteMode,
 } from "@savalet/plugin-local-notes";
 import {
@@ -1789,8 +1789,8 @@ export async function createSavaletServer(
     if (opts?.signal?.aborted) {
       return result("cancelled", { auto_approved: false, reason_code: "ABORTED" });
     }
-    const isPatch = call.tool_name === RESEARCH_PATCH_TOOL;
-    const pluginId = isPatch ? RESEARCH_AGENT_PLUGIN_ID : LOCAL_NOTES_PLUGIN_ID;
+    const isPatch = call.tool_name === RESEARCH_PATCH_TOOL || call.tool_name === LOCAL_PATCH_TOOL;
+    const pluginId = call.tool_name === RESEARCH_PATCH_TOOL ? RESEARCH_AGENT_PLUGIN_ID : LOCAL_NOTES_PLUGIN_ID;
     const pluginEnabled = () => runtime.plugin_host.isEnabled(pluginId);
     if (ctx.viewer.role !== "owner" || deployment.mode !== "local" || !pluginEnabled()) {
       return denied("ACTION_FORBIDDEN");
@@ -1871,6 +1871,8 @@ export async function createSavaletServer(
       return result(writeResult.status, {
         auto_approved: false,
         reason_code: writeResult.reason_code,
+        ...(writeResult.reason_code === "INVALID_ARGUMENTS" && /\.(docx|xlsx|pptx)$/i.test(rel_path)
+          ? { hint:"检查 Office 结构、列名、公式、长度和数值类型，修正后再创建。" } : {}),
         ...(errorDetail ? { error_detail: errorDetail } : {}),
       });
     }
@@ -1882,6 +1884,8 @@ export async function createSavaletServer(
       scope,
       rel_path: writeResult.rel_path,
       bytes_written: writeResult.bytes_written,
+      ...(!isPatch && mode==="create" && /\.(docx|xlsx|pptx)$/i.test(writeResult.rel_path)
+        ? { package_verified:true } : {}),
       ...(backupPath ? { backup_path: backupPath } : {}),
       mode: isPatch ? "patch" : mode,
     };
@@ -2561,7 +2565,8 @@ export async function createSavaletServer(
           `${defaultTarget}当前可写工作区（workspace_id 和 scope）：${writableTargets.join("、") || "无"}。` +
             "支持笔记、纯文本源码和数据文件（例如 .md、.txt、.py、.ts、.js、.rs、.json、.yaml、.csv）。" +
             (localNotesEnabled ? "使用 local_notes.write 创建或追加文件。" : "") +
-            (researchEnabled ? "使用 research.patch_note 精确修订并保留 .savalet-bak 备份。" : "") +
+            (researchEnabled || localNotesEnabled ? "已有内容用 " +
+              (researchEnabled ? RESEARCH_PATCH_TOOL : LOCAL_PATCH_TOOL) + " 精确修订并保留 .savalet-bak 备份。" : "") +
             writeGuidance + forbidden,
         ];
         if (selectedPartition) {
@@ -5694,7 +5699,8 @@ export async function createSavaletServer(
     if (path === "/api/admin/notes/confirm") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       const localNotesEnabled = runtime.plugin_host.isEnabled("local-notes");
-      const patchEnabled = () => deployment.mode === "local" && runtime.plugin_host.isEnabled(RESEARCH_AGENT_PLUGIN_ID);
+      let patchPlugin = RESEARCH_AGENT_PLUGIN_ID;
+      const patchEnabled = () => deployment.mode === "local" && runtime.plugin_host.isEnabled(patchPlugin);
       if (!localNotesEnabled && !patchEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
 
       const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
@@ -5703,6 +5709,7 @@ export async function createSavaletServer(
         return;
       }
       const isPatch = body.value.mode === "patch" || typeof body.value.target_text === "string";
+      if (isPatch && approvalRegistry.isLocalPatch(body.value.approval_id)) patchPlugin = LOCAL_NOTES_PLUGIN_ID;
       if (isPatch ? !patchEnabled() : !runtime.plugin_host.isEnabled("local-notes")) {
         return sendFailure(res, 403, "ACTION_FORBIDDEN");
       }
@@ -5731,7 +5738,7 @@ export async function createSavaletServer(
         }
         patchArgs = { workspace_id: workspaceId, scope, rel_path, target_text, replacement_text, reason };
       }
-      const tool = isPatch ? RESEARCH_PATCH_TOOL : LOCAL_NOTES_TOOL_NAME;
+      const tool = isPatch ? (patchPlugin === LOCAL_NOTES_PLUGIN_ID ? LOCAL_PATCH_TOOL : RESEARCH_PATCH_TOOL) : LOCAL_NOTES_TOOL_NAME;
       const { entry: boundApproval, reply } = await approvalRegistry.begin(ctx.viewer.user_id, tool, body.value);
       if (reply) return sendJson(res, reply.status, reply.body);
       const finishConfirm = async (status: number, payload: Record<string, unknown>): Promise<void> => {

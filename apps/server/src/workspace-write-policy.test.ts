@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import {
   createMockSavaletdClient, type RequestContext, type SecurityCheckPathParams, type ToolCall, type ToolResult, type WorkspaceRegisterParams,
 } from "@savalet/contracts";
-import { MockLlmGateway } from "@savalet/llm-gateway";
+import { LlmGatewayError, MockLlmGateway } from "@savalet/llm-gateway";
 import { ToolRuntime } from "@savalet/tool-runtime";
 import { createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletServerOptions } from "./index.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
@@ -2213,4 +2213,191 @@ test("workspace.search_files finds filenames and content safely while skipping i
   });
   assert.equal(removed.status, "denied");
   assert.equal(removed.content.reason_code, "SCOPE_FORBIDDEN");
+});
+
+test("local exact edits require live plugin, target binding and approval without research tools", async (t) => {
+  const llm = new MockLlmGateway({ handler: ({ options }) => {
+    if (!options.tools?.some(t=>t.name==="local_notes.patch")) return { text:"不可修改" };
+    return { text:"",tool_calls:[{call_id:"patch_local",tool_name:"local_notes.patch",arguments:PATCH_NOTE}] };
+  } });
+  const { request,mountedPath,patch } = await start(t, {llm,research:false});
+  await patch(MOUNTED_ID,{allow_owner_write:true});
+  const path=join(mountedPath,PATCH_NOTE.rel_path);
+  writeFileSync(path,"original");
+  const {body:{partitions}}=await request("GET","/api/admin/knowledge-org");
+  const partition_id=partitions.find((p:{scope:string})=>p.scope==="ws:mounted").id;
+  const propose=async (permission_mode="controlled_write")=>(await request("POST","/api/chat",{
+    interaction_mode:"work",partition_id,permission_mode,message:"修改 research.md，把「original」替换为「revised」。",
+  })).body.approvals;
+  assert.deepEqual(await propose("read_only"),[]);
+  const [approval]=await propose();
+  assert.equal(approval.tool_name,"local_notes.patch");
+  assert.equal(approval.arguments.mode,"patch");
+  assert.equal(readFileSync(path,"utf8"),"original");
+  const body={...approval.arguments,approval_id:approval.approval_id};
+  assert.equal((await request("POST",CONFIRM,{...body,replacement_text:"unapproved"})).status,409);
+  assert.equal((await request("POST",CONFIRM,body)).status,200);
+  assert.equal(readFileSync(path,"utf8"),"revised");
+  writeFileSync(path,"original");
+  const [next]=await propose();
+  const toggle=await request("PATCH","/api/admin/plugins/local-notes",{enabled:false});
+  assert.equal(toggle.status,200);
+  assert.equal((await request("POST",CONFIRM,{...next.arguments,approval_id:next.approval_id})).status,403);
+  assert.equal(readFileSync(path,"utf8"),"original");
+});
+
+test("workspace aggregate checks both inputs through IPC and respects scope and the active root", async t=>{
+  const dir=realpathSync.native(mkdtempSync(join(tmpdir(),"table-")));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  writeFileSync(join(dir,"a.csv"),"id,amount\n1,12\n");
+  writeFileSync(join(dir,"b.csv"),"id,value\n1,4\n");
+  const config=normalizeAppConfig({workspaces:[{id:"ws_notes",name:"Example",path:dir,visibility:"ws:notes"}]});
+  const ipc=createMockSavaletdClient();
+  const checked:string[]=[];
+  const runtime=new ToolRuntime();
+  for(const tool of createWorkspaceTools(config,{...ipc,async checkPath(p){
+    checked.push(p.rel_path);
+    return p.rel_path==="secret.csv" ? {allowed:false,reason_code:"PATH_FORBIDDEN" as const} : ipc.checkPath(p);
+  }})) runtime.register(tool);
+  const ctx:RequestContext={request_id:"t",session_id:"s",message:"汇总",received_at:new Date().toISOString(),
+    viewer:{role:"owner",user_id:"owner",visible_scopes:["ws:notes"]},location:{kind:"local",workspace_id:"ws_notes"}};
+  const run=(join_path:string,context=ctx)=>runtime.invoke(context,{call_id:"agg",tool_name:"workspace.aggregate",
+    arguments:{workspace_id:"ws_notes",rel_path:"a.csv",sum:"amount",key:"id",join_path,join_sum:"value"}});
+  for (const rel_dir of [".", "./", "", "../", "/"]) {
+    const listed = await runtime.invoke(ctx, { call_id: "dir", tool_name: "workspace.list_files",
+      arguments: { workspace_id: "ws_notes", rel_dir } });
+    assert.equal(listed.status, ["../", "/"].includes(rel_dir) ? "denied" : "success", rel_dir);
+  }
+  const response=await run("b.csv");
+  assert.equal(response.status,"success");
+  assert.deepEqual(response.content.groups,[{count:1,sum:12,joined_sum:4,difference:8}]);
+  assert.deepEqual(checked,["a.csv","b.csv"]);
+  assert.equal((await run("secret.csv")).status,"denied");
+  assert.equal((await run("../b.csv")).status,"denied");
+  assert.equal((await run("b.csv",{...ctx,viewer:{...ctx.viewer,role:"guest"}})).status,"denied");
+  assert.equal((await run("b.csv",{...ctx,location:{kind:"local",workspace_id:"another"}})).status,"denied");
+  assert.equal((await run("b.csv",{...ctx,viewer:{...ctx.viewer,visible_scopes:[]}})).status,"denied");
+});
+
+async function workFixture(t: TestContext, llm: MockLlmGateway) {
+  const { request, mountedPath, patch } = await start(t, { llm, research: false });
+  await patch(MOUNTED_ID, { allow_owner_write: true });
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
+  const partition_id = partitions.find((p: { scope: string }) => p.scope === "ws:mounted").id;
+  const run = async (message: string) => (await request("POST", "/api/chat", {
+    interaction_mode: "work", partition_id, permission_mode: "auto_write", message,
+  })).body.answer;
+  return { run, mountedPath };
+}
+
+test("project work keeps earlier sources across scans and scopes patches to the requested language", async t => {
+  const sources = Array.from({ length: 11 }, (_, i) => "part" + i + ".ts");
+  const read = (rel_path: string): ToolCall => ({
+    call_id: "read_" + rel_path, tool_name: "workspace.read_file", arguments: { workspace_id: MOUNTED_ID, rel_path },
+  });
+  let step = 0;
+  const offered: string[][] = [];
+  const prompts: string[] = [];
+  const llm = new MockLlmGateway({ handler: ({ envelope, options }) => {
+    offered.push(options.tools?.map(t => t.name) ?? []);
+    prompts.push(envelope.dynamic_suffix.join("\n"));
+    switch (step++) {
+      case 0: return { tool_calls: sources.slice(0, 6).map(read) };
+      case 1: return { tool_calls: sources.slice(6).map(read) };
+      case 2: return { tool_calls: [{ ...read(sources[0]!), call_id: "repeat" }] };
+      case 3: return { tool_calls: ["part0.ts", "part10.ts", "spec.md"].map((rel_path, i) => ({
+        call_id: "patch_" + i, tool_name: "local_notes.patch",
+        arguments: { ...PATCH_NOTE, rel_path, target_text: "original", replacement_text: "updated" },
+      })) };
+      default: return { text: "检查完毕" };
+    }
+  } });
+  const { run, mountedPath } = await workFixture(t, llm);
+  for (const f of [...sources, "spec.md"]) writeFileSync(join(mountedPath, f), "// " + f + " original");
+  const answer = await run("请在 TypeScript 项目里实现新功能，直接改代码并补回归测试，不要改文档。");
+  assert.ok(offered[0]?.includes("local_notes.patch"));
+  assert.ok(offered.every(names => !names.includes("local_notes.write")));
+  assert.ok(!offered[1]?.includes("workspace.list_files"));
+  assert.ok(offered[2]?.includes("workspace.list_files"));
+  assert.deepEqual(offered[3], ["local_notes.patch"]);
+  assert.match(prompts[3]!, /part0\.ts original/);
+  assert.ok(answer.warnings.includes("READ_ONLY_TURN"));
+  assert.equal(answer.trace.filter((s: ToolCall) => s.tool_name === "workspace.read_file").length, 13);
+  for (const f of ["part0.ts", "part10.ts"]) assert.equal(readFileSync(join(mountedPath, f), "utf8"), "// " + f + " updated");
+  assert.equal(readFileSync(join(mountedPath, "spec.md"), "utf8"), "// spec.md original");
+});
+
+test("Work retries one text-only aggregate delivery and verifies the resulting file", async t => {
+  let step = 0;
+  const offered: string[][] = [];
+  const llm = new MockLlmGateway({ handler: ({ options }) => {
+    offered.push(options.tools?.map(t => t.name) ?? []);
+    switch (step++) {
+      case 0: return { tool_calls: [{ call_id: "total", tool_name: "workspace.aggregate",
+        arguments: { workspace_id: MOUNTED_ID, rel_path: "input.csv", sum: "qty" } }] };
+      case 1: return { text: '{"sum":5}' };
+      case 2: return { tool_calls: [{ call_id: "save", tool_name: "local_notes.write",
+        arguments: { workspace_id: MOUNTED_ID, rel_path: "result.json", mode: "create", content: '{"sum":5}' } }] };
+      default: return { text: "汇总完成" };
+    }
+  } });
+  const { run, mountedPath } = await workFixture(t, llm);
+  writeFileSync(join(mountedPath, "input.csv"), "qty\n2\n3\n");
+  const answer = await run("请汇总 input.csv 的 qty，写入 result.json。");
+  assert.deepEqual(offered[0], ["workspace.aggregate"]);
+  assert.deepEqual(offered[2], ["local_notes.write"]);
+  assert.deepEqual(JSON.parse(readFileSync(join(mountedPath, "result.json"), "utf8")), { sum: 5 });
+  assert.ok(answer.trace.some((s: ToolCall) => s.call_id?.startsWith("verify_write_")));
+});
+
+test("Work never executes function-call markup or reports an unverified Office delivery", async t => {
+  let calls = 0;
+  const llm = new MockLlmGateway({ handler: () => {
+    calls++;
+    return { text: '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="local_notes.write">report.docx</｜｜DSML｜｜ invoke>' };
+  } });
+  const { run, mountedPath } = await workFixture(t, llm);
+  const answer = await run("请将 brief.md 整理为供部门传阅的原生 Word 文件 report.docx，写到工作区。");
+  assert.equal(calls, 2);
+  assert.match(answer.text, /未返回有效的工具调用/);
+  assert.doesNotMatch(answer.text, /DSML/);
+  assert.ok(answer.warnings.includes("NO_WRITE_RECEIPT"));
+  assert.equal(existsSync(join(mountedPath, "report.docx")), false);
+});
+
+test("Word delivery recovers only through a validated tool call and binary receipt", async t => {
+  let calls = 0;
+  const llm = new MockLlmGateway({ handler: () => {
+    switch (calls++) {
+      case 0: return { text: '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="local_notes.write">wrong.docx' };
+      case 1: return { tool_calls: [{ call_id: "correct", tool_name: "local_notes.write", arguments: {
+        workspace_id: MOUNTED_ID, mode: "create", rel_path: "report.docx",
+        content: JSON.stringify({ title: "报告", sections: [{ heading: "进度", body: "发版延期" }] }),
+      } }] };
+      default: return { text: "已写入 report.docx" };
+    }
+  } });
+  const { run, mountedPath } = await workFixture(t, llm);
+  const answer = await run("请将以下情况整理为 Word 文件 report.docx，发版延期。");
+  assert.equal(calls, 3);
+  assert.equal(existsSync(join(mountedPath, "wrong.docx")), false);
+  assert.equal(readFileSync(join(mountedPath, "report.docx")).subarray(0, 2).toString(), "PK");
+  assert.equal(answer.trace.filter((s: ToolCall) => s.tool_name === "local_notes.write").length, 1);
+  assert.ok(!answer.trace.some((s: ToolCall) => s.tool_name === "workspace.read_file"));
+  assert.doesNotMatch(answer.text, /DSML/);
+  assert.ok(!answer.warnings.includes("NO_WRITE_RECEIPT"));
+});
+
+test("interrupted edit preserves a real receipt and identifies an upstream payment failure", async t => {
+  let calls = 0;
+  const llm = new MockLlmGateway({ handler: () => {
+    if (calls++ === 0) return { tool_calls: [{ call_id: "edit", tool_name: "local_notes.patch",
+      arguments: { ...PATCH_NOTE, rel_path: "part.ts" } }] };
+    throw new LlmGatewayError("UPSTREAM_ERROR", "Insufficient Balance", { status: 402 });
+  } });
+  const { run, mountedPath } = await workFixture(t, llm);
+  writeFileSync(join(mountedPath, "part.ts"), "original");
+  const answer = await run("请修复这个项目的代码并补上测试。");
+  assert.match(answer.text, /part\.ts[\s\S]*HTTP 402[\s\S]*余额[\s\S]*任务未完成/);
+  assert.equal(readFileSync(join(mountedPath, "part.ts"), "utf8"), "revised");
 });

@@ -2,6 +2,10 @@ import type { ToolCall, ToolResult } from "@savalet/contracts";
 import { redactText, redactToolResult } from "@savalet/policy-core";
 import { MAX_AGENT_OBSERVATION_CHARS, isRecord, safeLabel } from "../shared.ts";
 
+export function isPatchTool(name: string): boolean {
+  return name === "research.patch_note" || name === "local_notes.patch";
+}
+
 function shortHit(hit: unknown, chars: number): unknown {
   if (!isRecord(hit)) return hit;
   const { evidence_id, doc_id, title, locator, text, text_truncated } = hit;
@@ -39,14 +43,16 @@ function compactObservationContent(toolName: string, rawContent: Record<string, 
 export function formatToolObservation(call: ToolCall, rawResult: ToolResult): string {
   const result = redactToolResult(rawResult);
   const detail = result.content.error_detail;
-  const osDenied = (call.tool_name === "local_notes.write" || call.tool_name === "research.patch_note") &&
+  const osDenied = (call.tool_name === "local_notes.write" || isPatchTool(call.tool_name)) &&
     result.status === "failed" && detail && typeof detail === "object" &&
     "code" in detail && (detail.code === "EPERM" || detail.code === "EACCES");
   const targetExistsHint =
     call.tool_name === "local_notes.write" &&
     result.status === "failed" &&
     result.content.reason_code === "TARGET_EXISTS"
-      ? "目标文件已存在（mode=create 不会覆盖已有文件）。若要精确修改已有内容，请先读取原文再调用 research.patch_note；若要在末尾追加，请传 mode='append'。"
+      ? /\.(?:xlsx|docx|pptx)$/i.test(String(call.arguments.rel_path))
+        ? "Office 文件只能新建。目标已存在，请告知用户并确认新的文件名。"
+        : "目标文件已存在（mode=create 不会覆盖已有文件）。若要精确修改已有内容，请先读取原文再调用精确修订工具；若要在末尾追加，请传 mode='append'。"
       : undefined;
   const meta = {
     tool_name: safeLabel(call.tool_name),
@@ -109,7 +115,7 @@ export function describeToolCall(call: { tool_name: string; arguments: Record<st
 }
 
 export function confirmedWrite(name: string, result: ToolResult): string | undefined {
-  if (result.status !== "success" || (name !== "local_notes.write" && name !== "research.patch_note")) return;
+  if (result.status !== "success" || (name !== "local_notes.write" && !isPatchTool(name))) return;
   const { rel_path, bytes_written } = result.content;
   if (typeof rel_path !== "string" || !rel_path || rel_path.length > 256 ||
       typeof bytes_written !== "number" || !Number.isSafeInteger(bytes_written) || bytes_written < 0 ||

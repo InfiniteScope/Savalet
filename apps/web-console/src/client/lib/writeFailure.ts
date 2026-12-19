@@ -2,7 +2,7 @@ import type { TraceStep } from "./types.ts";
 
 // 兼容已保存的会话。预览可能截断或含有敏感文本，只展示已知阶段和系统错误码。
 export function writeFailureLabel(warning: string, trace: TraceStep[] = []): string {
-  if (warning !== "TOOL_FAILED:local_notes.write" && warning !== "TOOL_FAILED:research.patch_note") {
+  if (warning !== "TOOL_FAILED:local_notes.write" && warning !== "TOOL_FAILED:local_notes.patch" && warning !== "TOOL_FAILED:research.patch_note") {
     return warning;
   }
   const step = [...trace].reverse().find((s) => s.status === "failed" && warning === "TOOL_FAILED:" + s.tool_name);

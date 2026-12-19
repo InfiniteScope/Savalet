@@ -12,6 +12,7 @@ import type {
 } from "../lib/types.ts";
 import { KeyIcon } from "./icons.tsx";
 import { languageOf, SyntaxCode } from "./SyntaxCode.tsx";
+import { officePreview } from "../lib/office-preview.ts";
 import { parsePatchPreview } from "../lib/patch-preview.ts";
 
 export interface LoginDialogProps {
@@ -175,7 +176,7 @@ export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel
   const relPath = textOf(args.rel_path, "");
   const isVerifier = approval.tool_name === "verifier.run_script" ||
     approval.approval_kind === "verifier_run" || args.approval_kind === "verifier_run";
-  const isPatch = !isVerifier && (approval.tool_name === "research.patch_note" || args.mode === "patch");
+  const isPatch = !isVerifier && (approval.tool_name === "research.patch_note" || approval.tool_name === "local_notes.patch" || args.mode === "patch");
   const content = textOf(args.content, "");
   const diff = textOf(args.diff_preview, "");
   const command = textOf(approval.command_preview ?? args.command_preview, "");
@@ -197,8 +198,9 @@ export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel
   const action = isVerifier ? (en ? "Run" : "确认运行验证") : (en ? "Write file" : "确认写入");
   const preview = isVerifier ? script || command : content;
   const root = workspace?.root_path ?? workspace?.path;
+  const office = !isVerifier && !isPatch && officePreview(relPath, content);
   const previewLabel = isVerifier ? (en ? "Script preview" : "验证脚本预览")
-    : isPatch ? (en ? "Changes" : "笔记修订差异") : (en ? "File preview" : "写入预览");
+    : isPatch ? (en ? "Changes" : "文件修订差异") : (en ? "File preview" : "写入预览");
 
   return (
     <dialog ref={dialog} className="v2-approval" aria-labelledby="approval-title" aria-describedby="approval-description"
@@ -223,6 +225,33 @@ export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel
         </dl>
         {isPatch ? (
           <PatchPreview key={id} diff={diff} en={en} label={previewLabel}/>
+        ) : office ? (
+          <section className="v2-office-preview" aria-label={previewLabel} key={id}>
+            {office.kind === "sheet" ? <>
+              <strong>{en ? "Excel workbook" : "Excel 工作簿"} · {office.rows.length} {en ? "rows" : "行数据"}
+                {office.totals && (en ? " + totals" : " + 合计行")}</strong>
+              <div className="v2-office-table" tabIndex={0}>
+                <table>
+                  <thead><tr>{office.columns.map((column, i) => <th scope="col" key={i}>{column}</th>)}</tr></thead>
+                  <tbody>{office.rows.slice(0, 8).map((row, i) => <tr key={i}>
+                    {row.map((cell, j) => <td key={j}>{cell}</td>)}
+                  </tr>)}</tbody>
+                </table>
+              </div>
+              {office.rows.length > 8 && <p>{en ? "First 8 rows shown. All rows are in the source below." : "预览前 8 行，展开下方源数据可核对全部内容。"}</p>}
+              {office.formulas.map((formula, i) => <p key={i}>{formula}</p>)}
+            </> : <>
+              <strong>{office.title}</strong>
+              {office.sections.map((section, i) => <section key={i}>
+                <h3>{office.kind === "slides" && (i + 1) + " / "}{section.heading}</h3>
+                {section.lines.map((line, j) => <p key={j}>{line}</p>)}
+              </section>)}
+            </>}
+            <details>
+              <summary>{en ? "Full source data" : "完整源数据"}</summary>
+              <pre className="approval-preview" tabIndex={0}>{content}</pre>
+            </details>
+          </section>
         ) : (
           <pre className="approval-preview" tabIndex={0} aria-label={previewLabel}>
             <SyntaxCode lang={relPath ? languageOf(relPath) : runner} code={preview || (en ? "(empty)" : "（空内容）")} />

@@ -1,6 +1,6 @@
 import type { ToolCall, ToolResult } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
-import { confirmedWrite } from "./tool-observation.ts";
+import { confirmedWrite, isPatchTool } from "./tool-observation.ts";
 
 const normalize = (value: string) => value.replace(/\r\n?/g, "\n").replace(/\n$/, "");
 
@@ -8,6 +8,7 @@ const normalize = (value: string) => value.replace(/\r\n?/g, "\n").replace(/\n$/
 export function readBackRequest(call: ToolCall, result: ToolResult, index: number): ToolCall | undefined {
   const path = confirmedWrite(call.tool_name, result);
   const workspace = result.content.workspace_id;
+  if (result.content.package_verified === true) return;
   if (!path || result.content.auto_approved !== true || typeof workspace !== "string" ||
       call.arguments.workspace_id !== workspace || call.arguments.rel_path !== path) return;
   return {
@@ -33,7 +34,7 @@ function fullRead(write: ToolCall, read: ToolResult | undefined): string | undef
 export function checkReadBack(write: ToolCall, read: ToolResult | undefined, prior?: string): Check {
   const actual = fullRead(write, read);
   if (actual === undefined) return "unverified";
-  const patch = write.tool_name === "research.patch_note";
+  const patch = isPatchTool(write.tool_name);
   const expected = patch ? write.arguments.replacement_text : write.arguments.content;
   if (typeof expected !== "string" || redactText(expected, { preserve_line_breaks: true }) !== expected) {
     return "unverified";
@@ -65,6 +66,11 @@ export class WorkProgress {
   get verified(): boolean {
     return this.files.size > 0 && [...this.files.values()].every(state => state === "matched");
   }
+  // Keep small files across interleaved directory queries. File contents stay in
+  // the turn, never in persisted history or an authorization decision.
+  private readonly ranges = new Map<string, string>();
+  private readonly sources = new Set<string>();
+  get sourceCount(): number { return this.sources.size; }
   reads = 0;
   failures = 0;
   attempted = false;
@@ -74,17 +80,34 @@ export class WorkProgress {
   note(call: ToolCall, result: ToolResult) {
     if (call.tool_name === "workspace.read_file" && result.status === "success") {
       this.reads++;
+      const { rel_path, start_line, end_line, total_lines } = result.content;
       const content = fullRead(call, result);
+      if (typeof rel_path === "string" && rel_path === call.arguments.rel_path &&
+          result.content.workspace_id === call.arguments.workspace_id) {
+        const path = redactText(rel_path).replace(/[\r\n]/g, "").slice(0, 180);
+        if (content !== undefined && /\.(?:[jt]sx?|[cm]js|py|rs|go|java|cpp|[ch])$/i.test(path)) this.sources.add(path);
+        this.ranges.set(fileKey(call), content !== undefined ? path : path + " [" + start_line + "–" + end_line + "/" + total_lines + "]");
+      }
       if (content !== undefined && content.length <= 64_000) {
         const key = fileKey(call);
         this.recent.delete(key);
-        if (this.recent.size >= 4) this.recent.delete(this.recent.keys().next().value!);
+        if (this.recent.size >= 24) this.recent.delete(this.recent.keys().next().value!);
         this.recent.set(key, content);
       }
     }
     if (confirmedWrite(call.tool_name, result)) this.recent.delete(fileKey(call));
     if (result.status === "failed" || result.status === "denied") this.failures++;
-    if (call.tool_name === "research.patch_note" || call.tool_name === "local_notes.write") this.attempted = true;
+    if (isPatchTool(call.tool_name) || call.tool_name === "local_notes.write") this.attempted = true;
+  }
+  milestones(): string {
+    if (!this.ranges.size) return "定位需求与调用方。先读用户点名的规则文件，再按需检查实现与测试。";
+    const files = [...this.ranges.values()].slice(-24);
+    const pending = files.filter(path => !this.files.has(path));
+    const stages = !this.attempted
+      ? "定位后分批实现。已有足够信息就先提交一组相关的精确修改，每组最多 4 个文件。"
+      : this.verified ? "核对剩余调用方和测试，仍有缺口就继续修改。" : "检查最近的修改回执，处理失败或未核实的部分。";
+    return stages + " 已读、尚未修改的候选文件（仅供定位，按需求取舍） " + JSON.stringify(pending) +
+      "。先改业务实现，再补必要的测试。避免重复列目录或重读已有全文。";
   }
   summary(remaining: number): string {
     const labels = { matched:"内容已复读匹配", mismatch:"复读不符", unverified:"内容待核验" };

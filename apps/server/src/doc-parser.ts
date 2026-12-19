@@ -129,7 +129,7 @@ export function htmlToMarkdown(html: string): string {
   return normalizeWhitespace(decodeXmlEntities(out));
 }
 
-async function loadSafeZip(
+export async function loadSafeZip(
   bytes: Buffer,
   maxUncompressedBytes: number = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
 ): Promise<JSZip> {
@@ -150,7 +150,7 @@ async function loadSafeZip(
   return zip;
 }
 
-async function readZipEntryText(
+export async function readZipEntryText(
   entry: JSZip.JSZipObject,
   budget: { remaining: number },
   maxUncompressedBytes: number,

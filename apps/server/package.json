@@ -28,6 +28,7 @@
     "@savalet/tool-runtime": "workspace:*",
     "@savalet/web-tools": "workspace:*",
     "@xmldom/xmldom": "0.8.15",
+    "csv-parse": "7.0.3",
     "jszip": "^3.10.2",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^6.5.438"

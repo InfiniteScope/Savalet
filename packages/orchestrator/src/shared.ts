@@ -593,6 +593,8 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   "user_profile.remember": "记录用户偏好",
   "research.outline_read": "读取文档大纲与切片",
   "research.propose_annotation": "提出知识批注草稿",
+  "workspace.aggregate": "统计表格",
+  "local_notes.patch": "精确修改文件",
   "research.patch_note": "准备笔记修订 Diff",
   "blog.search": "检索公开博客",
   "web.search": "联网检索",

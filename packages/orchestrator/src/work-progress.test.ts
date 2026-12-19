@@ -47,3 +47,11 @@ test("review, explicit repair, and explanation have distinct delivery expectatio
   assert.equal(planWork("怎么修复 util.ts 的边界错误？").change, false);
   assert.equal(planWork("修复建议，不要修改文件").change, false);
 });
+
+test("an explicit new Office deliverable gets writing steps, questions and existing artifacts do not", () => {
+  assert.equal(planWork("请将 brief.md 整理为 Word 文档。").steps, 12);
+  assert.equal(planWork("帮我做一份 Excel 工作簿。").change, true);
+  assert.equal(planWork("请解释如何生成 report.docx").change, false);
+  assert.equal(planWork("请读取昨天生成的文件 report.docx").change, false);
+  assert.equal(planWork("只读，不要生成 report.docx").change, false);
+});

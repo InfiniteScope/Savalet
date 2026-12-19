@@ -100,6 +100,7 @@ export {
   createModelOverrideGateway,
   createOrchestratorDeps,
   createPluginRuntime,
+  confirmCliPatch,
   type AppServices,
   type ChatModelOverride,
   type ChatPermissionMode,

@@ -4,7 +4,7 @@ import { planWork } from "../work-plan.ts";
 import { webAvailable } from "../web-intent.ts";
 import { namedFileTask, patchRestriction } from "@savalet/router";
 import { asksToStopIfMissing, fileTaskGuidance, firstFileTool, initialReads, patchSource, readableTextPath, reviewSource } from "./file-task.ts";
-import { confirmedWrite, describeToolCall, describeToolResult, formatToolObservation } from "./tool-observation.ts";
+import { isPatchTool, confirmedWrite, describeToolCall, describeToolResult, formatToolObservation } from "./tool-observation.ts";
 import {
   USER_PROFILE_CATEGORIES,
   type Evidence,
@@ -90,7 +90,7 @@ function collectToolEvidence(
 const REPEATABLE_READS = new Set([
   "catalog.query", "knowledge.search", "knowledge.outline", "knowledge.slice",
   "workspace.list_files", "workspace.read_file", "workspace.search_files",
-  "changes.recent", "research.outline_read", "web.search", "web.fetch",
+  "workspace.aggregate", "changes.recent", "research.outline_read", "web.search", "web.fetch",
 ]);
 
 function readKey(call: ToolCall): string | undefined {
@@ -346,12 +346,21 @@ export async function handleAgentLoop(
   const restriction = patchRestriction(ctx.message);
   const reviewOnly = (plan.review && !plan.change) || restriction === "read_only";
   const suppressedEdit = (name: string) =>
-    (reviewOnly && name === "research.patch_note") || ((reviewOnly || !!restriction) && name === "local_notes.write");
-  const toolSpecs = runtime.listTools().filter(tool => !suppressedEdit(tool.name)).map((tool) => ({
+    (reviewOnly && isPatchTool(name)) || ((reviewOnly || !!restriction) && name === "local_notes.write");
+  const descriptors = runtime.listTools();
+  const tabular = /(?:\.(?:csv|tsv|xlsx|json)\b|表格|分组统计|对账|工作表)/i.test(ctx.message) &&
+    /汇总|核对|对账|聚合|分组|合计|求和|统计|关联|总额|aggregate|group by|join|sum\b/i.test(ctx.message);
+  const legacyPatch = descriptors.some(tool => tool.name === "research.patch_note");
+  const toolSpecs = descriptors.filter(tool => !suppressedEdit(tool.name) &&
+    (tabular || tool.name !== "workspace.aggregate") &&
+    !(legacyPatch && tool.name === "local_notes.patch")).map((tool) => ({
     name: tool.name,
     description: tool.description,
     parameters: { ...tool.parameters },
   }));
+  const office = plan.change && toolSpecs.some(t => t.name === "local_notes.write") &&
+    /\.(?:xlsx|docx|pptx)\b|\b(?:Word|Excel|PowerPoint)\b|工作簿|演示文稿/i.test(ctx.message);
+  const projectEdit = plan.change && plan.engineering && !reviewOnly;
   const observations: { text: string; key?: string; file?: string; verified?: boolean }[] = [];
   const observe = (call: ToolCall, result: ToolResult, verified = false) => {
     const key = readKey(call);
@@ -362,18 +371,31 @@ export async function handleAgentLoop(
       ...(key && result.status === "success" ? { key } : {}),
       ...(file ? { file, verified } : {}),
     });
-    while (observations.length > MAX_AGENT_OBSERVATIONS) observations.shift();
+    // Directory scans used to evict the actual source and its deduplication key.
+    // Protect complete, authorized reads on engineering turns within a character budget.
+    if (projectEdit) {
+      let size = 0, other = 0;
+      for (let i = observations.length - 1; i >= 0; i--) {
+        const entry = observations[i]!;
+        if ((!entry.file && ++other > 5) || i < observations.length - 26 || size + entry.text.length > 36_000) {
+          observations.splice(i, 1);
+        } else size += entry.text.length;
+      }
+    } else while (observations.length > MAX_AGENT_OBSERVATIONS) observations.shift();
   };
   const written = new Set<string>();
   let finishAfterRepeat = false;
   const hasTool = (name: string) => toolSpecs.some((tool) => tool.name === name);
   const canPlan = budget.max_steps >= 3 && !explicitInstruction && ctx.viewer.role === "owner";
-  const firstName = canPlan ? firstFileTool(ctx) : undefined;
+  const aggregateFirst = tabular && hasTool("workspace.aggregate") &&
+    /\.(?:csv|tsv|xlsx|json)\b/i.test(ctx.message) && !plan.engineering && !ctx.strict_grounding &&
+    /对账|汇总|分组|合计|求和|统计|关联|总额|aggregate|group by|join|sum\b/i.test(ctx.message);
+  const firstName = canPlan ? (aggregateFirst ? "workspace.aggregate" : firstFileTool(ctx)) : undefined;
   const readTool = toolSpecs.find((tool) => tool.name === "workspace.read_file");
   const editTools = plan.change || namedFileTask(ctx.message) === "edit"
-    ? toolSpecs.filter(({ name }) => name === "research.patch_note" || name === "local_notes.write")
+    ? toolSpecs.filter(({ name }) => isPatchTool(name) || name === "local_notes.write")
     : [];
-  const patchTool = editTools.find(tool => tool.name === "research.patch_note");
+  const patchTool = editTools.find(tool => isPatchTool(tool.name));
   const source = canPlan && readTool && patchTool ? patchSource(ctx) : undefined;
   let focusedTool = readTool && toolSpecs.find((tool) => tool.name === firstName);
   const firstReads = focusedTool === readTool && readTool ? initialReads(ctx) : undefined;
@@ -390,8 +412,14 @@ export async function handleAgentLoop(
   let retriedEdit = false;
   let readCompleted = false;
   let requestedDelivery = false;
+  let triedImplementation = false;
+  // A provider may leak its function-call markup in plain text. Never parse it
+  // into an action. Request a genuine, policy-checked tool call at most once.
+  const toolMarkup = (text: string) => /^\s*<(?:[｜|]+DSML[｜|]+\s+(?:calls|invoke)|tool_call\b)/i.test(text);
   let readBackIndex = 0;
+  let aggregateDelivered = false;
   let discoveryAfterWrite = 0;
+  let idleAfterWrite = 0;
   const discoveryTools = new Set(["catalog.query", "workspace.list_files", "workspace.search_files", "knowledge.search"]);
   const committed = new Set<string>();
   // `budget.timeout_ms` 是单步无响应（空闲）超时，而非把所有多步思考压在同一个 60s 倒计时里；
@@ -454,9 +482,14 @@ export async function handleAgentLoop(
       (observations.length > 0 && step === budget.max_steps - 1);
     // After a verified delivery, avoid repeatedly scanning the same repository.
     // Keep exact reads, further edits and approved verification available.
-    const finishing = plan.change && progress.verified && discoveryAfterWrite >= 2;
+    const finishing = plan.change && (progress.verified && discoveryAfterWrite >= 2 ||
+      projectEdit && written.size > 0 && idleAfterWrite >= 2);
+    const implementing = projectEdit && progress.sourceCount >= 4 && !progress.attempted &&
+      !triedImplementation && !retryEdit && !focusedTool;
+    if (implementing) triedImplementation = true;
     const offered = retryEdit ? editTools : focusedTool ? [focusedTool]
-      : finishing ? toolSpecs.filter(tool => !discoveryTools.has(tool.name)) : toolSpecs;
+      : finishing && idleAfterWrite >= 3 ? toolSpecs.filter(t => editTools.includes(t) || t.name === "verifier.run_script")
+      : finishing || implementing ? toolSpecs.filter(tool => !discoveryTools.has(tool.name)) : toolSpecs;
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, {
@@ -466,9 +499,17 @@ export async function handleAgentLoop(
         ...ownerProfile.core_prefix,
         "你正在受控工具循环中工作。只用本轮提供的工具。按实际结果回答，区分已完成、待确认和失败的部分。denied 或 pending_approval 时不得声称成功，说明具体限制或还需确认什么。默认不复述工具日志和内部状态码。",
         ...(hasTool("local_notes.write") ? ["新文件用 local_notes.write 的 create，追加才用 append。不要重复写入或用 notes.md 代替目标交付物。"] : []),
+        ...(office ? [
+          "交付原生 Office 文件时用 local_notes.write，mode=create，rel_path 为目标文件，content 必须是 JSON 字符串。不要写脚本或二进制。只能新建，不能覆盖。",
+          "xlsx 结构 {headers:[列名],rows:[[原始数值或文本]],formulas:[{label:新列名,op:difference或ratio或sum,left:原列名,right:原列名}],totals:true}。数值用数字，差额为左减右，ratio 为左除右自动设为百分比。headers 与 rows 只含原始列，列数严格相同。公式和合计可选，只在 formulas 和 totals 声明，由系统计算。最多 24 个原始列，2000 行。",
+          "pptx 结构 {title:总标题,slides:[{title:页标题,bullets:[短句]}]}，每页 1 到 6 条，每条不超过 105 字。docx 结构 {title:标题,sections:[{heading:小标题,body:正文字符串}]}。",
+        ] : []),
+        ...(hasTool("workspace.aggregate") ? [
+          "统计与对账优先用 workspace.aggregate 对全表计算。先用 inspect=true 查列名，关联时同时传入两份文件和筛选条件。依据 groups 写入用户指定格式，不逐页手算。",
+        ] : []),
         ...(plan.review ? ["先读相关实现和测试，逐条说明位置、触发条件与影响。单纯审查不做修改。"] : []),
         ...(plan.change ? [
-          "先定位需要修改的文件。已有文件先 workspace.read_file，再用 research.patch_note 唯一匹配最小片段；不可用时如实说明。只改要求的目标，按反馈纠错。",
+          "先定位需要修改的文件。已有文件先 workspace.read_file，再用精确替换工具唯一匹配最小片段；不可用时如实说明。只改要求的目标，按反馈纠错。",
           "修改后核对实际结果。验证脚本仅可通过可用的 verifier.run_script 提出申请，未运行时明确说明。无写入回执不得宣称已修改。",
         ] : []),
         ...(hasTool("knowledge.outline") && hasTool("knowledge.slice")
@@ -484,11 +525,18 @@ export async function handleAgentLoop(
         ...pluginNotes,
         ...((plan.change || plan.review || written.size)
           ? [progress.summary(Math.max(0, budget.max_steps - step - 1))] : []),
+        ...(aggregateDelivered && !answerOnly ? [
+          "全表汇总已经计算完成。结果里包含实际使用的过滤和关联条件。若与请求一致，直接按指定格式交付，避免重复查询和逐行验算。",
+        ] : []),
+        ...(projectEdit && !answerOnly ? [progress.milestones()] : []),
+        ...(finishing ? ["你已完成一批修改，请对照原需求检查遗漏。若无需补改，现在直接交付，明确未运行的验证。"] : []),
         ...(plan.change && progress.verified && !answerOnly ? [
           "系统已从磁盘回读并核对回执中的文件。若已完成用户指定的修改，立即交付，不重复查目录或寻找不可用的测试工具。仍有明确目标时继续处理，未运行的测试须如实说明。",
         ] : []),
+        ...(office && progress.verified && !answerOnly
+          ? ["已校验的 Office 文件无需再用文本读取工具打开。"] : []),
         ...(requestedDelivery && !progress.attempted && !answerOnly
-          ? ["上一轮没有提交文件操作。若目标清晰且工具允许，请现在提交；信息不够或只需回答时说明原因。"] : []),
+          ? ["上一轮没有提交文件操作。若目标清晰且工具允许，请通过工具调用接口提交，勿手写调用标签。信息不够或只需回答时说明原因。"] : []),
         ...(retryEdit && !answerOnly
           ? ["刚才请求的原文已经读过，见已有工具观察。只改用户点名的内容，局部替换前务必匹配原文。只用可用的工具，缺少必要信息就说明。"]
           : []),
@@ -524,7 +572,7 @@ export async function handleAgentLoop(
       warnings,
       {
         ...(!answerOnly ? { tools: offered, deferTextForToolCall: true } : {}),
-        ...(plan.change && !written.size ? { acceptText: (text: string) => !claimsDelivery(text) } : {}),
+        ...(plan.change && !written.size ? { acceptText: (text: string) => !claimsDelivery(text) && !toolMarkup(text) } : {}),
       },
       (detail) => {
         lastLlmError = detail;
@@ -541,13 +589,17 @@ export async function handleAgentLoop(
     const responseText = typeof response.text === "string" ? response.text.trim() : "";
     const toolCalls = Array.isArray(response.tool_calls) ? response.tool_calls : [];
     if (toolCalls.length === 0) {
+      const malformed = toolMarkup(responseText);
       if (!answerOnly && !requestedDelivery && plan.change && !progress.attempted && editTools.length &&
-          progress.reads && step + 2 < budget.max_steps && !progress.failures &&
-          claimsDelivery(responseText)) {
+          step + 2 < budget.max_steps && (malformed || !progress.failures) &&
+          (malformed || (progress.reads && claimsDelivery(responseText)) ||
+           (aggregateDelivered && /\.(?:json|csv|tsv|xlsx|md)\b/i.test(ctx.message)) || office)) {
         requestedDelivery = true;
+        if (aggregateDelivered || office) focusedTool = editTools.find(t => t.name === "local_notes.write");
         return [];
       }
-      finalText = responseText;
+      if (malformed) warnings.push("TOOL_ARGS_INVALID:unstructured");
+      finalText = malformed ? "模型未返回有效的工具调用，本步没有执行。" : responseText;
       completed = true;
       return;
     }
@@ -561,6 +613,7 @@ export async function handleAgentLoop(
     if (!toolCalls) break;
     if (toolCalls.length === 0) continue;
     let stopAfterTools = false;
+    const writesBefore = readBackIndex;
     const focus = focusedTool;
     focusedTool = undefined;
     let onlyRepeatedReads = true;
@@ -605,13 +658,13 @@ export async function handleAgentLoop(
         continue;
       }
       if (suppressedEdit(call.tool_name) ||
-          (call.tool_name === "research.patch_note" && typeof restriction === "function" &&
+          (isPatchTool(call.tool_name) && typeof restriction === "function" &&
            (typeof call.arguments.rel_path !== "string" || !restriction(call.arguments.rel_path)))) {
         warnings.push("READ_ONLY_TURN");
         observations.push({ text: "本轮不允许此项修改，未执行写入。请遵守用户指定的修改范围。" });
         continue;
       }
-      const signature = (call.tool_name === "local_notes.write" || call.tool_name === "research.patch_note")
+      const signature = (call.tool_name === "local_notes.write" || isPatchTool(call.tool_name))
         ? createHash("sha256").update(JSON.stringify([call.tool_name, call.arguments.workspace_id, call.arguments.rel_path,
           call.arguments.mode ?? "create", call.arguments.content, call.arguments.target_text, call.arguments.replacement_text])).digest("hex")
         : undefined;
@@ -627,7 +680,7 @@ export async function handleAgentLoop(
         // different file remains useful across a batch of independent writes.
         const target = signature && JSON.stringify([call.arguments.workspace_id, call.arguments.rel_path]);
         for (const entry of observations) {
-          if (!target || !entry.verified || entry.file === target) delete entry.key;
+          if (!target || entry.file === target || (!entry.verified && !(projectEdit && entry.file))) delete entry.key;
         }
       }
       const result = await traceStep<ToolResult | undefined>(
@@ -664,6 +717,8 @@ export async function handleAgentLoop(
           readCompleted = true;
         }
       }
+      if (call.tool_name === "workspace.aggregate" && result.status === "success" &&
+          result.content.complete === true && !result.truncated) aggregateDelivered = true;
       const receipt = confirmedWrite(call.tool_name, result);
       const prior = receipt ? progress.before(call) : undefined;
       progress.note(call, result);
@@ -691,7 +746,8 @@ export async function handleAgentLoop(
                 read.content.rel_path === request.arguments.rel_path) observe(request, read, true);
           }
         }
-        const check = checkReadBack(call, read, prior);
+        const check = result.content.package_verified === true && call.tool_name === "local_notes.write"
+          ? "matched" : checkReadBack(call, read, prior);
         progress.files.set(receipt, check);
         if (check === "mismatch") warnings.push("WRITE_READBACK_MISMATCH");
       }
@@ -731,6 +787,7 @@ export async function handleAgentLoop(
     }
 
     if (stopAfterTools) break;
+    if (projectEdit && written.size > 0) idleAfterWrite = readBackIndex > writesBefore ? 0 : idleAfterWrite + 1;
     if (!progress.verified || toolCalls.some(call => !discoveryTools.has(call.tool_name))) {
       discoveryAfterWrite = 0;
     } else {
@@ -738,8 +795,8 @@ export async function handleAgentLoop(
     }
     // One bounded recovery for an explicit edit. Suppress the repeated read itself
     // without taking away the tools needed to propose the requested change.
-    retryEdit = onlyRepeatedReads && !retriedEdit && editTools.length > 0 && !written.size &&
-      toolCalls.some((call) => call.tool_name === "workspace.read_file");
+    retryEdit = onlyRepeatedReads && !retriedEdit && editTools.length > 0 && (!written.size || projectEdit) &&
+      (aggregateDelivered || projectEdit && progress.sourceCount > 0 || toolCalls.some((call) => call.tool_name === "workspace.read_file"));
     if (retryEdit) retriedEdit = true;
     finishAfterRepeat = onlyRepeatedReads && !retryEdit;
     if ([...deniedCounts.values()].some((count) => count >= 2)) {
@@ -820,7 +877,10 @@ export async function handleAgentLoop(
       evidences.length > 0
         ? `\n\n中断前已收集到的证据：\n${evidenceSummary(evidences)}`
         : "";
-    text = `本次多步工具执行因上游模型调用失败而中断（${codeLabel}${detailText}）。${collectedSection}`;
+    const action = lastLlmError.status === 402
+      ? "模型服务拒绝了计费请求，请检查账户余额或更换模型。" : "";
+    const partial = written.size ? "已写入的文件仍保留，任务未完成。继续前请先核对现有修改。" : "";
+    text = `本次多步工具执行因上游模型调用失败而中断（${codeLabel}${detailText}）。${action}${partial}${collectedSection}`;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   } else if (repeatedFailure || repeatedDenial) {
     const collectedSection = evidences.length > 0
@@ -847,7 +907,7 @@ export async function handleAgentLoop(
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   }
 
-  if (written.size && (!completed || !finalText || (ctx.strict_grounding && !evidences.length))) {
+  if (written.size && (!completed || !finalText || warnings.includes("TOOL_ARGS_INVALID:unstructured") || (ctx.strict_grounding && !evidences.length))) {
     text = `已写入 ${[...written].map((path) => "`" + path + "`").join("、")}。\n\n${text}`;
   }
   if (completed && plan.change && !written.size && !pendingApproval && !deps.signal?.aborted) {

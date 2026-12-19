@@ -212,13 +212,14 @@ mod tests {
         };
         for workspace in [&private_ws, &ws_scoped] {
             let scopes = [workspace.visibility.clone()];
-            for path in ["notes/new.md", "main.py", "client.TS", "lib.rs", "config.json"] {
+            for path in ["notes/new.md", "main.py", "client.TS", "lib.rs", "config.json",
+                "table.xlsx", "brief.DOCX", "slides.pptx"] {
                 let allowed = check_path(&policy, workspace, &scopes, path, PathOperation::WriteNote);
                 assert!(allowed.allowed, "{path}: {allowed:?}");
             }
             for path in [
                 "tool.exe", "tool.dll", "lib.so", "installer.msi", "archive.zip", "image.png",
-                "report.pdf", ".env", ".env.local.ts", ".envrc.sh", "secrets.json",
+                "report.pdf", "data.xlsm", "note.docm", "deck.pptm", ".env", ".env.local.ts", ".envrc.sh", "secrets.json",
                 "CREDENTIALS.JSON", ".git/config", "node_modules/pkg/main.ts", "CON.ts",
             ] {
                 let denied = check_path(&policy, workspace, &scopes, path, PathOperation::WriteNote);

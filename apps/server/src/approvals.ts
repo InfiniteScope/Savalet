@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { LOCAL_NOTES_TOOL_NAME } from "@savalet/plugin-local-notes";
+import { LOCAL_NOTES_TOOL_NAME, LOCAL_PATCH_TOOL } from "@savalet/plugin-local-notes";
 import { RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
 import { VERIFIER_RUN_TOOL } from "@savalet/plugin-desktop-verifier";
 import type { PendingApproval } from "./runtime.ts";
@@ -28,13 +28,17 @@ type Approval = {
 
 const TTL_MS = 15 * 60_000;
 const MAX_ENTRIES = 500;
-const APPROVABLE = new Set<string>([LOCAL_NOTES_TOOL_NAME, RESEARCH_PATCH_TOOL, VERIFIER_RUN_TOOL]);
+const APPROVABLE = new Set<string>([LOCAL_NOTES_TOOL_NAME, LOCAL_PATCH_TOOL, RESEARCH_PATCH_TOOL, VERIFIER_RUN_TOOL]);
+
+function isPatch(tool: string) {
+  return tool === RESEARCH_PATCH_TOOL || tool === LOCAL_PATCH_TOOL;
+}
 
 function fingerprint(tool: string, args: Payload): string {
   const normalized = Object.keys(args).sort().filter(key => {
     if (key === "approval_id" || key === "diff_preview" || key === "expected_sha256") return false;
     // HTTP adds a dispatch hint to a proposal already identified by the patch tool.
-    if (tool === RESEARCH_PATCH_TOOL && key === "mode" && args[key] === "patch") return false;
+    if (isPatch(tool) && key === "mode" && args[key] === "patch") return false;
     return args[key] !== undefined;
   }).map(key => [key, args[key]]);
   return createHash("sha256").update(JSON.stringify([tool, normalized])).digest("hex");
@@ -107,11 +111,11 @@ export function createApprovalRegistry(options: {
       entries.set(id, {
         owner, session, message, tool, call: item.call_id, created: options.now(),
         fingerprint: fingerprint(tool, args), workspace, root: options.workspaceRoot(workspace),
-        action: tool === VERIFIER_RUN_TOOL ? "验证" : tool === RESEARCH_PATCH_TOOL ? "修订"
+        action: tool === VERIFIER_RUN_TOOL ? "验证" : isPatch(tool) ? "修订"
           : args.mode === "append" ? "追加" : "新建",
         target: label(args.rel_path || args.runner),
         ...(tool !== VERIFIER_RUN_TOOL && typeof args.rel_path === "string" && args.rel_path === label(args.rel_path)
-          ? { fileAction: tool === RESEARCH_PATCH_TOOL ? "patch" : args.mode === "append" ? "append" : "create" }
+          ? { fileAction: isPatch(tool) ? "patch" : args.mode === "append" ? "append" : "create" }
           : {}),
         ...(typeof expected === "string" && expected ? { expected_sha256: expected } : {}),
       });
@@ -148,7 +152,7 @@ export function createApprovalRegistry(options: {
       : status === 200 && body.status === "success" ? "success" : "failed";
     const text = describe(entry, result, body);
     const summary = result === "cancelled" ? "已取消" : result === "failed" ? "未完成" :
-      entry.tool === VERIFIER_RUN_TOOL ? "验证通过" : entry.tool === RESEARCH_PATCH_TOOL ? "已修订并备份" : "已" + entry.action;
+      entry.tool === VERIFIER_RUN_TOOL ? "验证通过" : isPatch(entry.tool) ? "已修订并备份" : "已" + entry.action;
     // Never turn a successful filesystem operation into a retry on a history write error.
     const receipt = { status: result, text, message_id: entry.message };
     if (entry.message) {
@@ -190,5 +194,8 @@ export function createApprovalRegistry(options: {
     }
     return false;
   }
-  return { register, begin, finish, cancel, hasPending };
+  function isLocalPatch(id: unknown): boolean {
+    return typeof id === "string" && entries.get(id.trim())?.tool === LOCAL_PATCH_TOOL;
+  }
+  return { register, begin, finish, cancel, hasPending, isLocalPatch };
 }

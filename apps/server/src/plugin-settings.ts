@@ -28,11 +28,11 @@ export const OFFICIAL_PLUGINS: readonly OfficialPlugin[] = [
   {
     id: "local-notes",
     title: "本地文件写入",
-    description: "将对话整理成笔记，或在可写目录中新建、追加文本和代码。",
+    description: "新建或精确修订文本和代码，生成 Word、Excel 和 PowerPoint 文件。",
     availability: "local_only",
     category: "writing",
     defaultEnabled: true,
-    security_boundary: "仅在可写目录内操作，默认逐次确认。本机主人可选择自动写入。不能删除文件。",
+    security_boundary: "仅在可写目录内操作，默认逐次确认。本机主人可选择自动写入。修订自动备份，Office 文件仅可新建。不能删除文件。",
   },
   {
     id: "research-agent",

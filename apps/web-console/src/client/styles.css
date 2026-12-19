@@ -1254,6 +1254,26 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 .v2-approval footer { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; padding: 16px 24px 24px; }
 .v2-approval footer p { margin: 0; flex: 1 1 180px; align-self: center; }
 .v2-approval footer button { min-height: 36px; padding-inline: 16px; }
+.v2-office-preview {
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface-soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.v2-office-preview h3 { margin: 16px 0 0; font-size: 14px; }
+.v2-office-preview p { color: var(--ink-primary); line-height: 1.6; white-space: pre-wrap; }
+.v2-office-preview details { margin-top: 16px; color: var(--ink-muted); }
+.v2-office-preview summary { cursor: pointer; }
+.v2-office-table { overflow: auto; margin-top: 8px; }
+.v2-office-table table { border-collapse: collapse; min-width: 100%; }
+.v2-office-table :is(th, td) {
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  white-space: pre;
+}
 .v2-approval .approval-preview { max-height: min(44dvh, 400px); white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 560px) {
   .v2-approval-content { padding: 16px 16px 0; }

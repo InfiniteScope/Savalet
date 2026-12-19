@@ -2667,7 +2667,7 @@ export function App() {
         confirmation = blocks.join("\n\n");
       } else {
         const result = await confirmNote(
-          approval.tool_name === "research.patch_note"
+          approval.tool_name === "research.patch_note" || approval.tool_name === "local_notes.patch"
             ? { ...args, ...boundApprovalId, mode: "patch" }
             : { ...args, ...boundApprovalId },
         );

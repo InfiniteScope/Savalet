@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -735,4 +735,26 @@ test("savalet brief, slice, export-pack and integrate cli-skill work offline wit
   );
   assert.equal(listAnnCode, 0);
   assert.match(listAnnIo.outLines.join("\n"), /离线批注踩坑/);
+});
+
+test("ask previews and confirms an exact local patch with the research plugin disabled",async t=>{
+  const notesRoot=mkdtempSync(join(tmpdir(),"savalet-cli-"));
+  t.after(()=>rmSync(notesRoot,{recursive:true,force:true}));
+  const file=join(notesRoot,"task.ts");
+  writeFileSync(file,"const n = 1;\n");
+  for (const accept of [false,true]) {
+    const runtime=await makeRuntime({
+      notesRoot,io:makeIo(accept),ipc:createMockSavaletdClient(),
+      handler:async(ctx,deps)=>{
+        const result=await deps.tools.invoke(ctx,{call_id:"edit",tool_name:"local_notes.patch",arguments:{
+          workspace_id:"ws_notes",rel_path:"task.ts",target_text:"n = 1",replacement_text:"n = 2",
+        }});
+        assert.equal(result.status,"pending_approval");
+        return {...answer("需要确认"),warnings:["APPROVAL_REQUIRED"]};
+      },
+    });
+    assert.equal(await runCli(["ask","修改 task.ts"],runtime),0);
+    assert.match(runtime.outLines.join("\n"),/n = 2/);
+    assert.equal(readFileSync(file,"utf8"), accept?"const n = 2;\n":"const n = 1;\n");
+  }
 });

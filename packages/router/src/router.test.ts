@@ -318,3 +318,30 @@ test("specific exclusions allow only an explicit patch target, ambiguous refusal
     "Edit main.ts. Do not edit docs.md. Read only.", "修改源码，别动其他文件", "请修改 src/task.py，只给修改建议",
   ]) assert.equal(patchRestriction(message), "read_only", message);
 });
+
+test("source edit exclusions only narrow an explicit task and global refusals still win", async () => {
+  const { patchRestriction, namedFileTask } = await import("./file-intent.ts");
+  const onlySource = patchRestriction("请在 TypeScript 项目里实现新功能，再直接改代码并补回归测试，不要改文档。");
+  assert.equal(typeof onlySource, "function");
+  if (typeof onlySource === "function") {
+    for (const file of ["src/job.ts", "tests/core.ts","src/panel.tsx"]) assert.ok(onlySource(file));
+    for (const file of ["docs/job.ts", "README.md", "spec.md", "src/tool.py", "../src/job.ts"]) assert.ok(!onlySource(file));
+  }
+  for (const msg of ["不要改文档", "请在 TypeScript 项目里改代码，不要改文档，只读。",
+    "怎么改代码，不要改文档", "请改代码，不要改文档", "请在 TypeScript 项目直接改代码，不要改我的配置"]) {
+    assert.equal(patchRestriction(msg), "read_only", msg);
+  }
+  assert.equal(namedFileTask("请核对 orders.csv，请直接交付 summary.json"), "edit");
+  assert.equal(namedFileTask("请创建计划表.xlsx"), "edit");
+});
+
+test("preserving documents limits eligible edits to the explicit project source type", async () => {
+  const { patchRestriction } = await import("./file-intent.ts");
+  const limit = patchRestriction("在这个 TypeScript 项目里实现功能，直接改代码并补测试，文档保持原样。");
+  assert.equal(typeof limit, "function");
+  if (typeof limit !== "function") return;
+  assert.equal(limit("src/engine.ts"), true);
+  assert.equal(limit("docs/example.ts"), false);
+  assert.equal(limit("spec.md"), false);
+  assert.equal(patchRestriction("文档保持不变，不要改代码"), "read_only");
+});

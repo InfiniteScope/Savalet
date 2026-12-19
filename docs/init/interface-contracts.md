@@ -267,6 +267,12 @@ policy_version: savalet-policy-v1
 approval_prompt: "确认将总结追加到 notes/tarjan-review.md 吗？"  # 仅 APPROVAL_REQUIRED 时存在
 ```
 
+### Work 文件工具
+
+- `local_notes.patch` 由本地文件写入插件提供，沿用 `research.patch_note` 的 `workspace_id`、`scope`、`rel_path`、`target_text` 和 `replacement_text`。两者共用预览、原文哈希校验及备份逻辑。确认编号与发起工具绑定，不能用另一个插件接替已停用的插件完成批准。
+- `local_notes.write` 的 `mode=create` 允许新建 `.xlsx`、`.docx`、`.pptx`。`content` 是 JSON 字符串，使用[结构校验器](../../plugins/local-notes/src/office-spec.ts)中的工作表、分节或幻灯片字段。禁止任意公式、宏、二进制输入和覆盖。自动写入成功后的 `package_verified: true` 表示压缩包结构、CRC 和文件字节回读一致。走现有 `write_note` 路径检查。
+- `workspace.aggregate` 仅供主人使用，按 `index.read` 授权。必填 `workspace_id`、`rel_path`。主表和可选 `join_path` 分别通过 IPC 的 `read` 检查。`inspect: true` 只查看列和行数。`group_by`、`sum`、`filter` 与 `equals` 控制分组、求和与等值过滤。关联用主表唯一 `key` 和 `join_key`，先按 `join_filter` 与 `join_equals` 过滤，再汇总每个键的 `join_sum`。完整结果带 `complete: true`、实际参数和 `groups`。支持最多 20 个分组，数值最多 6 位小数。单表最多 512 KiB、3 万行、128 列和 15 万个数据单元格，超限或歧义返回错误，禁止将截断片段当作全表。
+
 ### `ToolResult`
 
 ```yaml
@@ -555,7 +561,7 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 
 主人在 Chat 中点名修改文件时也可进入工具循环，权限与 Work 一致。明确要求「只读」或「不要写入」时，本轮收紧为只读，不改变设置。显式指定的分区不可用时返回 404 `PARTITION_NOT_FOUND`，不自动扩大范围。直接按文件名读取要求当前目录可用、允许工具且未启用严格证据模式。
 
-本机主人在对话中收到 `local_notes.write`、`research.patch_note` 或 `verifier.run_script` 的人工确认提案时，使用返回的 `approval_id`。服务端内存最多保留 500 条，15 分钟有效，重启失效。编号不替代身份和每次执行前的路径、插件与权限检查。
+本机主人在对话中收到 `local_notes.write`、`local_notes.patch`、`research.patch_note` 或 `verifier.run_script` 的人工确认提案时，使用返回的 `approval_id`。服务端内存最多保留 500 条，15 分钟有效，重启失效。编号不替代身份和每次执行前的路径、插件与权限检查。
 
 | 请求 | 行为 |
 |---|---|

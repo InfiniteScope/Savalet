@@ -32,9 +32,11 @@ export function firstFileTool(ctx: RequestContext): string | undefined {
 }
 
 export function fileTaskGuidance(tool: string, readCompleted: boolean): string {
-  if (tool === "research.patch_note") {
-    return "已读取用户点名的文件。核对原文后，只用 research.patch_note 提出指定位置的精确替换。原文不符时说明差异。";
+  if (tool === "research.patch_note" || tool === "local_notes.patch") {
+    return "已读取用户点名的文件。核对原文后，只用精确修订工具提出指定位置的精确替换。原文不符时说明差异。";
   }
+  if (tool === "local_notes.write") return "按目标文件格式提交一次结构化的创建请求，勿把工具参数当作普通文本返回。";
+  if (tool === "workspace.aggregate") return "先传入主表和可选的 join_path 查看字段，再按用户要求对完整数据计算。";
   if (tool === "catalog.query") return "先按名称片段定位文件。找到唯一目标后直接读正文。";
   return readCompleted
     ? "已读到目标文件。信息足够就直接回答，缺具体行时再续读。"

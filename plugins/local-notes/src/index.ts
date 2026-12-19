@@ -29,10 +29,11 @@ import {
  *   1. 当前身份是本地主人（guest 一律拒绝）；
  *   2. 调用方显式提供与主人身份一致的确认人；
  *   3. 先经 `ipc.checkPath(..., op: "write_note")` 硬校验；
- *   4. 再拒绝 `blog-public`、非文本后缀、软链接与工作区逃逸。
+ *   4. 再拒绝 `blog-public`、非白名单后缀、软链接与工作区逃逸。
  */
 
 export const LOCAL_NOTES_PLUGIN_ID = "local-notes";
+export const LOCAL_PATCH_TOOL = "local_notes.patch";
 export const LOCAL_NOTES_TOOL_NAME = "local_notes.write";
 export const LOCAL_NOTES_CONTROLLED_ACTION = "note.write";
 
@@ -50,6 +51,7 @@ export const localNotesManifest: PluginManifest = {
 };
 
 const DEFAULT_FORBIDDEN_WORKSPACES = ["ws_blog_public"];
+const OFFICE_FORMATS = new Set([".xlsx", ".docx", ".pptx"]);
 const DEFAULT_MAX_CONTENT_BYTES = 256 * 1024;
 const MAX_EXISTING_NOTE_BYTES = 8 * 1024 * 1024;
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -113,6 +115,8 @@ export interface LocalNoteWriteResult {
 }
 
 export interface LocalNotesPluginOptions {
+  /** Reuse the server's exact-edit implementation without requiring the research plugin. */
+  patch_tool?: PluginToolDefinition;
   approval_prompt?: (relPath: string) => string;
   resolve_workspace_scope?: (workspaceId: string) => string | undefined;
 }
@@ -276,7 +280,7 @@ function appendExistingText(
 /**
  * 仅由人类显式确认后调用的受控写入函数。
  *
- * 未通过 `ipc.checkPath(..., "write_note")`、`blog-public` 工作区、非文本后缀、
+ * 未通过 `ipc.checkPath(..., "write_note")`、`blog-public` 工作区、非白名单后缀、
  * 软链接或任何工作区逃逸都会在落盘前被拒绝。
  */
 export async function executeApprovedNoteWrite(
@@ -291,10 +295,11 @@ export async function executeApprovedNoteWrite(
   const workspaceId = typeof params?.workspace_id === "string" ? params.workspace_id : "";
   const scope = typeof params?.scope === "string" ? params.scope : "";
   const content = typeof params?.content === "string" ? params.content : "";
+  const office = OFFICE_FORMATS.has(extname(rawRelPath).toLowerCase());
   const allowedExtensions =
     Array.isArray(deps?.allowed_extensions) && deps.allowed_extensions.length > 0
       ? deps.allowed_extensions.map((extension) => extension.toLowerCase())
-      : DEFAULT_ALLOWED_EXTENSIONS;
+      : [...DEFAULT_ALLOWED_EXTENSIONS, ...OFFICE_FORMATS];
   const forbiddenWorkspaces = new Set(
     Array.isArray(deps?.forbidden_workspace_ids) && deps.forbidden_workspace_ids.length > 0
       ? deps.forbidden_workspace_ids
@@ -362,12 +367,14 @@ export async function executeApprovedNoteWrite(
   }
   const relPath = pathCheck.normalized;
   baseDraft.rel_path = relPath;
-  if (!isSafeExtension(relPath, allowedExtensions)) {
+  if (office ? mode !== "create" || !allowedExtensions.includes(extname(relPath).toLowerCase())
+      : !isSafeExtension(relPath, allowedExtensions)) {
     baseDraft.reason_code = "PATH_FORBIDDEN";
     return result("denied", "PATH_FORBIDDEN", relPath, 0, baseDraft, deps);
   }
 
   // 只对尚未打开文件的创建操作重试。重新经过 Rust 和本地路径校验，最终仅审计一次。
+  let binary: Buffer | undefined;
   const retryDelays = [60, 180];
   const attempt = async (index: number): Promise<LocalNoteWriteResult> => {
     if (deps.still_enabled && !deps.still_enabled()) {
@@ -416,11 +423,23 @@ export async function executeApprovedNoteWrite(
     }
     const finalRelPath = resolvedCheck.normalized;
     baseDraft.rel_path = finalRelPath;
-    if (!isSafeExtension(finalRelPath, allowedExtensions)) {
+    if (office ? finalRelPath !== relPath : !isSafeExtension(finalRelPath, allowedExtensions)) {
       baseDraft.reason_code = "PATH_FORBIDDEN";
       return result("denied", "PATH_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
     }
 
+    if (office && !binary) {
+      try {
+        const { renderOffice } = await import("./office.ts");
+        binary = await renderOffice(extname(finalRelPath).toLowerCase(), content);
+        baseDraft.bytes = binary.length;
+      } catch {
+        return result("failed", "INVALID_ARGUMENTS", finalRelPath, 0, baseDraft, deps);
+      }
+      if (deps.still_enabled && !deps.still_enabled()) {
+        return result("denied", "ACTION_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
+      }
+    }
     // 6. 文件系统纵深防御：工作区根必须真实存在，目标不得借助软链接逃逸。
     const fail = (status: "denied" | "failed", reason: LocalNoteWriteReason, detail?: FilesystemErrorDetail) =>
       result(status, reason, finalRelPath, 0, baseDraft, deps, detail);
@@ -460,10 +479,20 @@ export async function executeApprovedNoteWrite(
         }
       } else {
         setStage("create_open");
-        const fd = openSync(target, "wx", 0o600);
+        const fd = openSync(target, binary ? "wx+" : "wx", 0o600);
         setStage("write_or_close");
         try {
-          writeFileSync(fd, content, "utf8");
+          if (binary) {
+            writeFileSync(fd, binary);
+            const actual = Buffer.alloc(binary.length);
+            let offset = 0;
+            while (offset < actual.length) {
+              const n = readSync(fd, actual, offset, actual.length - offset, offset);
+              if (!n) throw new Error("Short office read");
+              offset += n;
+            }
+            if (fstatSync(fd).size !== binary.length || !actual.equals(binary)) throw new Error("Office readback mismatch");
+          } else writeFileSync(fd, content, "utf8");
         } catch (error) {
           try { closeSync(fd); } catch { /* Preserve the write error. */ }
           throw error;
@@ -490,7 +519,7 @@ export async function executeApprovedNoteWrite(
       "success",
       "ALLOWED",
       finalRelPath,
-      Buffer.byteLength(content, "utf8"),
+      baseDraft.bytes,
       baseDraft,
       deps,
     );
@@ -539,13 +568,23 @@ export function createLocalNotesPlugin(
     args: Record<string, unknown>,
   ): Promise<ToolResult> {
     const path = checkRelativePathSafety(String(args.rel_path ?? ""));
-    if (!path.normalized || !isSafeExtension(path.normalized, DEFAULT_ALLOWED_EXTENSIONS)) {
+    const office = path.normalized && OFFICE_FORMATS.has(extname(path.normalized).toLowerCase());
+    if (!path.allowed || !path.normalized || (office ? parseLocalNoteWriteMode(args.mode) !== "create" :
+        !isSafeExtension(path.normalized, DEFAULT_ALLOWED_EXTENSIONS))) {
       return {
         call_id: "",
         status: "denied",
         content: { reason_code: "PATH_FORBIDDEN" },
         evidence_ids: [],
         truncated: false,
+      };
+    }
+    if (office) {
+      const { validateOffice } = await import("./office-spec.ts");
+      const hint = validateOffice(extname(path.normalized).toLowerCase(), args.content);
+      if (hint) return {
+        call_id: "", status: "failed", content: { reason_code: "INVALID_ARGUMENTS", hint },
+        evidence_ids: [], truncated: false,
       };
     }
     const relPath = path.normalized.slice(0, 200);
@@ -566,14 +605,14 @@ export function createLocalNotesPlugin(
     name: LOCAL_NOTES_TOOL_NAME,
     action: "note.write",
     description:
-      "在本地授权可写工作区新建（mode=create）或末尾追加（mode=append）笔记、纯文本源码或数据文件。mode=create 不会覆盖已有文件；若需精确修改已有文件内容，请改用 research.patch_note。受控写入模式下需主人确认后才会落盘。",
+      "在本地授权可写工作区新建（mode=create）或末尾追加（mode=append）笔记、纯文本源码或数据文件。新建 xlsx/docx/pptx 时 content 为规定结构的 JSON 字符串，由系统生成原生文件。mode=create 不会覆盖已有文件；修改现有内容用精确替换工具，禁止用追加同名函数代替修改。受控写入模式下需主人确认后才会落盘。",
     parameters: {
       type: "object",
       properties: {
         workspace_id: { type: "string", maxLength: 128, description: "目标可写工作区 ID（来自当前工作区上下文）" },
         scope: { type: "string", maxLength: 128, description: "工作区作用域（若工作区已绑定可省略，系统会自动解析）" },
         rel_path: { type: "string", minLength: 1, maxLength: 512, description: "工作区内相对文件路径（如 notes/summary.md 或 src/demo.py）" },
-        content: { type: "string", minLength: 1, maxLength: 65536, description: "要写入的完整 UTF-8 文本内容" },
+        content: { type: "string", minLength: 1, maxLength: 65536, description: "完整 UTF-8 文本或 Office 结构的 JSON 字符串" },
         mode: { type: "string", enum: ["create", "append"], description: "create=新建文件（已存在会报 TARGET_EXISTS）；append=末尾追加（默认 create）" },
       },
       required: resolveWorkspaceScope
@@ -608,14 +647,15 @@ export function createLocalNotesPlugin(
         ...(relPath !== undefined ? { rel_path: relPath } : {}),
       };
     },
-    ...(resolveWorkspaceScope ? { prepareApproval: requestApproval } : {}),
+    prepareApproval: requestApproval,
     execute: requestApproval,
   };
 
+  const tools = options.patch_tool ? [tool, { ...options.patch_tool, name: LOCAL_PATCH_TOOL }] : [tool];
   return {
-    manifest: localNotesManifest,
+    manifest: { ...localNotesManifest, provides: { ...localNotesManifest.provides, tools: tools.map(t => t.name) } },
     createContributions() {
-      return { tools: [tool], hooks: [] };
+      return { tools, hooks: [] };
     },
   };
 }

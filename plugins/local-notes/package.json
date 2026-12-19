@@ -9,7 +9,10 @@
   "dependencies": {
     "@savalet/contracts": "workspace:*",
     "@savalet/plugin-host": "workspace:*",
-    "@savalet/tool-runtime": "workspace:*"
+    "@savalet/tool-runtime": "workspace:*",
+    "docx": "9.5.1",
+    "jszip": "3.10.2",
+    "pptxgenjs": "4.0.1"
   },
   "scripts": {
     "test": "node --test \"src/**/*.test.ts\""

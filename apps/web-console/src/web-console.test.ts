@@ -1924,3 +1924,18 @@ test("right sidebar inline import card wraps checkboxes cleanly and folds verbos
   assert.match(css, /\.import-form \.checkbox-row[\s\S]*?white-space:\s*normal/);
   assert.match(css, /@container right-rail/);
 });
+
+test("approval previews show editable Office content and keep untrusted strings literal", async () => {
+  const { officePreview } = await import("./client/lib/office-preview.ts");
+  assert.deepEqual(officePreview("book.xlsx", JSON.stringify({
+    headers: ["plan", "paid"], rows: [[5, 4]], totals: true,
+    formulas: [{ op: "ratio", left: "paid", right: "plan", label: "达成率" }],
+  })), { kind: "sheet", columns: ["plan", "paid"], rows: [["5", "4"]], totals: true, formulas: ["达成率 = paid ÷ plan"] });
+  const slides = officePreview("deck.PPTX", JSON.stringify({ title: "Status", slides: [{ title: "One", bullets: ["<b>title</b>"] }] }));
+  assert.deepEqual(slides, { kind: "slides", title: "Status", sections: [{ heading: "One", lines: ["<b>title</b>"] }] });
+  assert.equal(officePreview("bad.docx", "{"), undefined);
+  assert.equal(officePreview("bad.xlsx", '{"headers":[],"rows":["x"]}'), undefined);
+  assert.equal(officePreview("note.md", "{}"), undefined);
+  const { writeFailureLabel } = await import("./client/lib/writeFailure.ts");
+  assert.match(writeFailureLabel("TOOL_FAILED:local_notes.patch"), /写入失败/);
+});

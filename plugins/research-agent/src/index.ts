@@ -181,7 +181,7 @@ function annotationTool(
   };
 }
 
-function patchTool(
+export function createPatchTool(
   ipc: SavaletdClient, deployment: DeploymentMode | undefined, resolveWorkspace: ResearchAgentServices["resolve_workspace"],
 ): PluginToolDefinition {
   const parameters = schema({
@@ -235,7 +235,7 @@ export function createResearchAgentPlugin(options: { deployment_mode?: Deploymen
         tools: [
           outlineTool(ipc),
           annotationTool(ipc, annotations_store),
-          patchTool(ipc, options.deployment_mode, resolve_workspace),
+          createPatchTool(ipc, options.deployment_mode, resolve_workspace),
         ],
         hooks: [{
           ...hook,

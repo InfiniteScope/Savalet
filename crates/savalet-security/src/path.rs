@@ -149,11 +149,13 @@ fn is_windows_reserved_name(part: &str) -> bool {
     RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name))
 }
 
-fn is_safe_writable_text_extension(path: &Path) -> bool {
+fn is_safe_writable_extension(path: &Path) -> bool {
     const EXTENSIONS: &[&str] = &[
         "md", "markdown", "txt", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "go",
         "c", "h", "cpp", "hpp", "java", "json", "yaml", "yml", "toml", "csv", "tsv", "sql",
         "html", "css", "scss", "xml", "svg", "tex", "ini", "cfg", "sh", "ps1", "bat",
+        // Create only. The local writer builds these packages from checked data, never raw bytes.
+        "xlsx", "docx", "pptx",
     ];
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -200,10 +202,10 @@ pub fn resolve_path(
 
     let (normalized, rel) = normalize_relative_path(rel_path, policy)?;
     if op == PathOperation::WriteNote {
-        // 禁止对公开作用域写笔记；仅允许主人私有（owner-private）或工作区作用域（ws:*），且仅限文本扩展名。
+        // 仅允许主人私有或工作区作用域，限制为文本和受控的 Office 格式。
         let writable_scope =
             workspace.visibility == "owner-private" || workspace.visibility.starts_with("ws:");
-        if !writable_scope || !is_safe_writable_text_extension(&normalized) {
+        if !writable_scope || !is_safe_writable_extension(&normalized) {
             return Err(deny(PolicyReasonCode::PathForbidden));
         }
     }

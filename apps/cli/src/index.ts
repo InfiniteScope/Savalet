@@ -29,7 +29,7 @@ import {
 } from "@savalet/contracts";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
 import { handleRequest } from "@savalet/orchestrator";
-import { executeApprovedNoteWrite, type LocalNoteWriteResult } from "@savalet/plugin-local-notes";
+import { executeApprovedNoteWrite } from "@savalet/plugin-local-notes";
 import {
   ApprovalCapturingRuntime,
   ConfigError,
@@ -45,6 +45,7 @@ import {
   createLlmGateway,
   createOrchestratorDeps,
   createPluginRuntime,
+  confirmCliPatch,
   createSavaletServer,
   createUserProfileService,
   discoverLoopbackEmbeddingEndpoint,
@@ -325,7 +326,7 @@ export async function createDefaultCliRuntime(
   const config = loaded.config;
   const ipc = createIpcClient(config);
   const llm = createLlmGateway(config, env);
-  const pluginRuntime = await createPluginRuntime(config, ipc, {});
+  const pluginRuntime = await createPluginRuntime(config, ipc, { cwd });
   const services = await createDefaultAppServices(config, ipc, llm, cwd, env);
   const deps = createOrchestratorDeps(config, ipc, pluginRuntime, services, llm);
   const token = readOwnerToken(config, env);
@@ -529,7 +530,8 @@ async function writeApprovedNotes(
 ): Promise<boolean> {
   let allSucceeded = true;
   for (const approval of approvals) {
-    if (approval.tool_name !== "local_notes.write") {
+    const patch = approval.tool_name === "local_notes.patch" || approval.tool_name === "research.patch_note";
+    if (!patch && approval.tool_name !== "local_notes.write") {
       runtime.io.err(`未知的待确认工具：${approval.tool_name}`);
       allSucceeded = false;
       continue;
@@ -537,7 +539,12 @@ async function writeApprovedNotes(
     const args = approval.arguments;
     const workspaceId = typeof args.workspace_id === "string" ? args.workspace_id : "";
     const relPath = typeof args.rel_path === "string" ? args.rel_path : "";
-    const content = typeof args.content === "string" ? args.content : "";
+    const content = patch ? String(args.diff_preview ?? "") : typeof args.content === "string" ? args.content : "";
+    if (patch && (!content || !approval.expected_sha256)) {
+      runtime.io.err("未获得完整的修订预览或原文件版本。");
+      allSucceeded = false;
+      continue;
+    }
     const workspace = runtime.config.workspaces.find((item) => item.id === workspaceId);
     const scope = noteScopeForWorkspace(runtime.config, workspaceId);
     if (!workspace || !scope) {
@@ -546,31 +553,33 @@ async function writeApprovedNotes(
       continue;
     }
     runtime.io.out(`\n待确认写入：${workspaceId}/${relPath}（${Buffer.byteLength(content, "utf8")} 字节）`);
-    const preview = content.length > 800 ? `${content.slice(0, 800)}\n…[已截断]` : content;
-    runtime.io.out(preview);
-    const confirmed = await runtime.io.confirm("确认写入这条笔记吗？");
+    const preview = !patch && content.length > 800 ? `${content.slice(0, 800)}\n…[已截断]` : content;
+    runtime.io.out(preview.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""));
+    const confirmed = await runtime.io.confirm(patch ? "确认修订并备份原文件吗？" : "确认写入这个文件吗？");
     if (!confirmed) {
       runtime.io.out("已取消写入，未落盘。");
       continue;
     }
-    const result: LocalNoteWriteResult = await runtime.note_writer(
-      ctx,
-      runtime.ipc,
-      {
-        workspace_id: workspaceId,
-        scope,
-        rel_path: relPath,
-        content,
-        mode: args.mode === "append" ? "append" : "create",
-        confirmed_by: ctx.viewer.user_id,
-        confirmed_at: new Date().toISOString(),
-      },
-      {
-        workspace_root: workspaceRoot(workspace, runtime.cwd),
-        workspace_visibility: workspace.visibility,
-        now: () => new Date(),
-      },
-    );
+    const result = patch
+      ? await confirmCliPatch(ctx, runtime.ipc, runtime.config, runtime.plugin_runtime, runtime.cwd, approval)
+      : await runtime.note_writer(
+          ctx,
+          runtime.ipc,
+          {
+            workspace_id: workspaceId,
+            scope,
+            rel_path: relPath,
+            content,
+            mode: args.mode === "append" ? "append" : "create",
+            confirmed_by: ctx.viewer.user_id,
+            confirmed_at: new Date().toISOString(),
+          },
+          {
+            workspace_root: workspaceRoot(workspace, runtime.cwd),
+            workspace_visibility: workspace.visibility,
+            now: () => new Date(),
+          },
+        );
     if (result.status === "success") {
       runtime.io.out(
         `已写入 ${result.rel_path}（${result.bytes_written} 字节，审计 ${result.audit.audit_id}）。`,
@@ -598,7 +607,7 @@ async function commandAsk(runtime: CliRuntime, parsed: ParsedCliCommand): Promis
     question,
     runtime.config,
   );
-  const capturing = new ApprovalCapturingRuntime(runtime.plugin_runtime.tools);
+  const capturing = new ApprovalCapturingRuntime(runtime.plugin_runtime.tools, id => noteScopeForWorkspace(runtime.config, id));
   const deps: OrchestratorDeps = { ...runtime.deps, tools: capturing };
 
   let answer: Answer;

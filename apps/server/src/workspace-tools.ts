@@ -38,11 +38,17 @@ function fileNotFound(workspace_id: string, rel_path: string): ToolResult {
 
 function safeRelativePath(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  const { normalized } = checkRelativePathSafety(value);
+  const { allowed, normalized } = checkRelativePathSafety(value);
+  if (!allowed) return undefined;
   if (normalized?.split("/").some((part) => IGNORED_DIRECTORIES.has(part.toLowerCase()))) {
     return undefined;
   }
   return normalized;
+}
+
+// A root query has no target file. Only accept these exact directory shorthands.
+function directoryArgument(value: unknown): unknown {
+  return value === "." || value === "./" || value === "" ? undefined : value;
 }
 
 /** Resolve an existing path, rejecting symlinks along the entire path and canonical root. */
@@ -93,7 +99,7 @@ function listDirectory(root: string, relDir: string, limit: number) {
   return { entries, truncated };
 }
 
-function readDirectText(root: string, relPath: string): string {
+function readDirectBytes(root: string, relPath: string): Buffer {
   const target = resolveDirectPath(root, relPath);
   const before = lstatSync(target);
   if (!before.isFile()) throw new Error("NOT_A_FILE");
@@ -116,15 +122,17 @@ function readDirectText(root: string, relPath: string): string {
     if (size !== info.size || resolveDirectPath(root, relPath) !== target) {
       throw new Error("PATH_FORBIDDEN");
     }
-    const bytes = buffer.subarray(0, size);
-    const text = bytes.toString("utf8");
-    if (bytes.includes(0) || !Buffer.from(text, "utf8").equals(bytes)) {
-      throw new Error("BINARY_FILE");
-    }
-    return text;
+    return buffer.subarray(0, size);
   } finally {
     closeSync(fd);
   }
+}
+
+function readDirectText(root: string, relPath: string): string {
+  const bytes = readDirectBytes(root, relPath);
+  const text = bytes.toString("utf8");
+  if (bytes.includes(0) || !Buffer.from(text, "utf8").equals(bytes)) throw new Error("BINARY_FILE");
+  return text;
 }
 
 const MAX_SEARCH_SCANNED_FILES = 250;
@@ -228,6 +236,55 @@ export function createWorkspaceTools(
   const workspaceId = { type: "string", description: "要访问的工作区 ID" };
 
   return [{
+    name: "workspace.aggregate",
+    action: "index.read",
+    description: "在同一工作区对完整 CSV/TSV/JSON 对象数组/单页 XLSX 做精确统计，无需分页读取。inspect=true 获取列名和行数。filter 列等于 equals 时计入 count，按 group_by 分组，对 sum 列求和。可按主表唯一 key 左关联 join_path，多条匹配记录先按键加总 join_sum，不重复计主表。返回 group、count、sum、joined_sum、difference（主表和减关联和）。",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["workspace_id","rel_path"],
+      properties: {
+        workspace_id: workspaceId, rel_path: {type:"string",description:"主表相对路径"},
+        inspect: {type:"boolean",description:"仅查看列名和行数，不计算"},
+        group_by:{type:"string"}, sum:{type:"string",description:"主表求和列名"},
+        filter:{type:"string",description:"主表过滤列名"}, equals:{type:"string"},
+        key:{type:"string",description:"主表唯一关联列名"},
+        join_path:{type:"string",description:"关联表相对路径"}, join_key:{type:"string",description:"关联列，默认与主表同名"},
+        join_filter:{type:"string"}, join_equals:{type:"string"}, join_sum:{type:"string",description:"关联表求和列名"},
+      },
+    },
+    resolveTarget: args => resolveTarget(args.workspace_id,args.rel_path),
+    async execute(ctx,args) {
+      const current = workspace(args.workspace_id);
+      const allowed = () => current && workspace(current.id) === current && ctx.viewer.role === "owner" &&
+        (!ctx.location?.workspace_id || ctx.location.workspace_id === current.id) &&
+        effectiveVisibleScopes(ctx).includes(current.visibility);
+      if (!current || !allowed()) return deny("SCOPE_FORBIDDEN");
+      const paths = args.join_path === undefined ? [args.rel_path] : [args.rel_path,args.join_path];
+      const files: Buffer[] = [];
+      for (const path of paths) {
+        const rel = safeRelativePath(path);
+        if (!rel || !/\.(?:csv|tsv|xlsx|json)$/i.test(rel)) return deny("PATH_FORBIDDEN");
+        const checked = await ipc.checkPath({ workspace_id:current.id,visible_scopes:effectiveVisibleScopes(ctx),
+          rel_path:rel,op:"read" }).catch(() => undefined);
+        if (!allowed()) return deny("SCOPE_FORBIDDEN");
+        if (!checked?.allowed || (checked.resolved_rel_path !== undefined && checked.resolved_rel_path !== rel)) {
+          return deny(checked?.reason_code ?? "PATH_FORBIDDEN");
+        }
+        try { files.push(readDirectBytes(workspaceRoot(current,cwd),rel)); }
+        catch (e) {
+          if (e instanceof Error && e.message === "FILE_TOO_LARGE") return result("failed",{reason_code:"FILE_TOO_LARGE",hint:"单表超过 512 KiB。"});
+          return deny("PATH_FORBIDDEN");
+        }
+      }
+      const { summarizeTable, TableError } = await import("./table-aggregate.ts");
+      try {
+        const data = await summarizeTable(args,files[0]!,files[1]);
+        if (!allowed()) return deny("SCOPE_FORBIDDEN");
+        return result("success",data);
+      } catch (e) {
+        return result("failed",{reason_code:"INVALID_ARGUMENTS",hint:e instanceof TableError ? e.message : "表格格式错误或超过解析上限。"});
+      }
+    },
+  }, {
     name: "workspace.list_files",
     action: "catalog.read",
     description: "浏览可见工作区中的直接子目录和文件。支持未建立索引的工作目录。",
@@ -241,12 +298,13 @@ export function createWorkspaceTools(
       required: ["workspace_id"],
       additionalProperties: false,
     },
-    resolveTarget: (args) => resolveTarget(args.workspace_id, args.rel_dir),
+    resolveTarget: (args) => resolveTarget(args.workspace_id, directoryArgument(args.rel_dir)),
     async execute(ctx: RequestContext, args) {
       const scopes = effectiveVisibleScopes(ctx);
       const current = workspace(args.workspace_id);
       if (!current || !scopes.includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
-      const relDir = args.rel_dir === undefined ? "" : safeRelativePath(args.rel_dir);
+      const dir = directoryArgument(args.rel_dir);
+      const relDir = dir === undefined ? "" : safeRelativePath(dir);
       if (relDir === undefined) return deny("PATH_FORBIDDEN");
       const maxEntries = args.max_entries ?? 50;
       if (typeof maxEntries !== "number" || !Number.isSafeInteger(maxEntries)) {
@@ -403,12 +461,13 @@ export function createWorkspaceTools(
       required: ["workspace_id"],
       additionalProperties: false,
     },
-    resolveTarget: (args) => resolveTarget(args.workspace_id, args.rel_dir),
+    resolveTarget: (args) => resolveTarget(args.workspace_id, directoryArgument(args.rel_dir)),
     async execute(ctx: RequestContext, args, limits) {
       const scopes = effectiveVisibleScopes(ctx);
       const current = workspace(args.workspace_id);
       if (!current || !scopes.includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
-      const relDir = args.rel_dir === undefined ? "" : safeRelativePath(args.rel_dir);
+      const dir = directoryArgument(args.rel_dir);
+      const relDir = dir === undefined ? "" : safeRelativePath(dir);
       if (relDir === undefined) return deny("PATH_FORBIDDEN");
       const query = typeof args.query === "string" ? args.query.trim() : "";
       const pathPattern = typeof args.path_pattern === "string" ? args.path_pattern.trim().replace(/\\/g, "/") : "";

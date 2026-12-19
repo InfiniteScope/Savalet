@@ -687,3 +687,63 @@ test("audit sink failure never changes the write result", async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Office files are rendered only on approved create, including formula-safe literals and readback", async t=>{
+  const root=realpathSync.native(makeTempRoot());
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const {ipc,calls}=makeIpc();
+  const write=(rel_path:string,spec:unknown,mode:"create"|"append"="create",ctx=ownerCtx())=>
+    executeApprovedNoteWrite(ctx,ipc,baseParams({rel_path,content:JSON.stringify(spec),mode}),{workspace_root:root});
+  const {default:Zip}=await import("jszip");
+  const sheet={headers:["team","plan","actual"],rows:[["=HYPERLINK(1)",30,24],["<test>",40,47]],
+    formulas:[{label:"差额",op:"difference",left:"actual",right:"plan"},{label:"完成率",op:"ratio",left:"actual",right:"plan"}],totals:true};
+  for (const [file,spec,part] of [
+    ["book.xlsx",sheet,"xl/worksheets/sheet1.xml"],
+    ["brief.docx",{title:"进展",sections:[{heading:"事项",body:"按期完成"}]},"word/document.xml"],
+    ["deck.pptx",{title:"项目",slides:[{title:"进展",bullets:["按期完成"]}]},"ppt/slides/slide1.xml"],
+  ] as const) {
+    const created=await write(file,spec);
+    assert.equal(created.status,"success",file);
+    const bytes=readFileSync(join(root,file));
+    assert.equal(created.bytes_written,bytes.length);
+    assert.equal(created.audit.bytes,bytes.length);
+    assert.equal(calls.at(-1)?.op,"write_note");
+    const zip=await Zip.loadAsync(bytes,{checkCRC32:true});
+    const xml=await zip.file(part)!.async("string");
+    if (file.endsWith("xlsx")) {
+      assert.match(xml,/>=HYPERLINK\(1\)<\/t>/);
+      assert.doesNotMatch(xml,/<f>[^<]*HYPERLINK/);
+      assert.match(xml,/<f>C2-B2<\/f><v>-6<\/v>/);
+      assert.match(xml,/<f>IF\(B4=0,0,C4\/B4\)<\/f>/);
+      assert.match(xml,/&lt;test&gt;/);
+    } else assert.ok(xml.includes("按期完成"));
+    assert.equal((await write(file,spec,"append")).status,"denied");
+    assert.equal((await write(file,spec)).reason_code,"TARGET_EXISTS");
+    assert.deepEqual(readFileSync(join(root,file)),bytes);
+  }
+  for (const path of ["macro.xlsm","test.docm","evil.pptm","../escape.xlsx","a.pptx.exe"]) {
+    assert.equal((await write(path,sheet)).status,"denied");
+  }
+  assert.equal((await write("bad.xlsx",{...sheet,formulas:[{op:"custom",left:"plan",right:"actual",label:"x"}]})).status,"failed");
+  assert.equal((await write("bad.docx","raw")).status,"failed");
+  assert.equal((await write("guest.xlsx",sheet,"create",guestCtx())).status,"denied");
+  assert.equal(fs.existsSync(join(root,"bad.xlsx")),false);
+});
+
+test("malformed Office proposals receive a repair hint without requesting approval or accessing files", async () => {
+  const { ipc, calls } = makeIpc();
+  const runtime = new ToolRuntime();
+  const host = new PluginHost({ tool_runtime: runtime, ipc });
+  host.register(createLocalNotesPlugin());
+  await host.enable("local-notes");
+  const propose = (content: string) => runtime.invoke(ownerCtx(), {
+    call_id: "draft", tool_name: LOCAL_NOTES_TOOL_NAME,
+    arguments: { workspace_id: "ws_notes", scope: "ws:notes", rel_path: "sales.xlsx", mode: "create", content },
+  });
+  const invalid = await propose(JSON.stringify({ headers: ["team", "net"], rows: [["a"]] }));
+  assert.equal(invalid.status, "failed");
+  assert.match(String(invalid.content.hint), /等宽/);
+  const valid = await propose(JSON.stringify({ headers: ["team", "net"], rows: [["a", 125]] }));
+  assert.equal(valid.status, "pending_approval");
+  assert.equal(calls.length, 0);
+});

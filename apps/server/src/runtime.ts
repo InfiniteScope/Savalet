@@ -19,8 +19,8 @@ import {
 import { PluginHost } from "@savalet/plugin-host";
 import { createBlogPublicPlugin } from "@savalet/plugin-blog-public";
 import { createDesktopVerifierPlugin, DESKTOP_VERIFIER_PLUGIN_ID, VERIFIER_RUN_TOOL } from "@savalet/plugin-desktop-verifier";
-import { createLocalNotesPlugin, LOCAL_NOTES_TOOL_NAME } from "@savalet/plugin-local-notes";
-import { createResearchAgentPlugin, RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
+import { createLocalNotesPlugin, LOCAL_NOTES_TOOL_NAME, LOCAL_PATCH_TOOL } from "@savalet/plugin-local-notes";
+import { createResearchAgentPlugin, createPatchTool, executeApprovedNotePatch, RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
 import { createOpenAiCompatibleGateway, type LlmGateway } from "@savalet/llm-gateway";
 import type { CorpusProfileService } from "@savalet/profile-corpus";
 import type { UserProfileService } from "@savalet/profile-user";
@@ -177,6 +177,36 @@ export function isWorkspaceOwnerWritable(workspace: WorkspaceConfig): boolean {
   return workspace.allow_owner_write && !isPublicWorkspace(workspace.visibility);
 }
 
+function writableTarget(config: SavaletAppConfig, cwd: string | undefined, id: string) {
+  const workspace = config.workspaces.find(item => item.id === id);
+  const scope = noteScopeForWorkspace(config, id);
+  if (!workspace || !scope || !isWorkspaceOwnerWritable(workspace)) return undefined;
+  return { root: workspaceRoot(workspace, cwd), scope, visibility: workspace.visibility };
+}
+
+function isFilePatch(name: string): boolean {
+  return name === RESEARCH_PATCH_TOOL || name === LOCAL_PATCH_TOOL;
+}
+
+// The CLI holds its own proposal object. Bind confirmation to the same plugin and file revision.
+export function confirmCliPatch(ctx: RequestContext, ipc: SavaletdClient, config: SavaletAppConfig,
+  runtime: PluginRuntime, cwd: string, proposal: PendingApproval) {
+  const { workspace_id, scope, rel_path, target_text, replacement_text } = proposal.arguments;
+  const tool = proposal.tool_name;
+  if (!isFilePatch(tool) || !proposal.expected_sha256 ||
+      typeof workspace_id !== "string" || typeof scope !== "string" || typeof rel_path !== "string" ||
+      typeof target_text !== "string" || typeof replacement_text !== "string") throw new Error("INVALID_ARGUMENTS");
+  return executeApprovedNotePatch(ctx, ipc, {
+    workspace_id, scope, rel_path, target_text, replacement_text,
+    expected_sha256: proposal.expected_sha256,
+    confirmed_by: ctx.viewer.user_id,
+  }, {
+    deployment_mode: config.deployment.mode,
+    still_enabled: () => runtime.tools.has(tool),
+    resolve_workspace: id => writableTarget(config, cwd, id),
+  });
+}
+
 export function resolveVerifierWorkspace(config: SavaletAppConfig, cwd: string | undefined, workspaceId: string) {
   const workspace = config.workspaces.find(({ id }) => id === workspaceId);
   if (!workspace || isPublicWorkspace(workspace.visibility)) return undefined;
@@ -214,6 +244,9 @@ export async function createPluginRuntime(
     );
   }
   pluginHost.register(createLocalNotesPlugin({
+    ...(config.deployment.mode === "local" ? {
+      patch_tool: createPatchTool(ipc, config.deployment.mode, id => writableTarget(config, options.cwd, id)),
+    } : {}),
     resolve_workspace_scope(workspaceId) {
       const workspace = config.workspaces.find((item) => item.id === workspaceId);
       return workspace && isWorkspaceOwnerWritable(workspace)
@@ -395,7 +428,7 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
       const args = structuredClone(call.arguments ?? {});
       if (
         (call.tool_name === LOCAL_NOTES_TOOL_NAME ||
-          call.tool_name === RESEARCH_PATCH_TOOL ||
+          isFilePatch(call.tool_name) ||
           call.tool_name === VERIFIER_RUN_TOOL) &&
         (args.scope === undefined || args.scope === "")
       ) {
@@ -409,7 +442,7 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
       const exists = this.pending.some(
         (entry) => {
           const existingArgs = { ...entry.arguments };
-          if (entry.tool_name === RESEARCH_PATCH_TOOL) {
+          if (isFilePatch(entry.tool_name)) {
             delete existingArgs.mode;
             delete existingArgs.diff_preview;
           }
@@ -436,7 +469,7 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
             : {}),
           arguments: {
             ...args,
-            ...(call.tool_name === RESEARCH_PATCH_TOOL && typeof result.content.diff_preview === "string"
+            ...(isFilePatch(call.tool_name) && typeof result.content.diff_preview === "string"
               ? { mode: "patch", diff_preview: result.content.diff_preview }
               : {}),
           },
@@ -482,7 +515,7 @@ export class AutoWriteToolRuntime extends ToolRuntime {
   override async invoke(ctx: RequestContext, call: ToolCall): Promise<ToolResult> {
     const result = await this.delegate.invoke(ctx, call);
     if (result.status === "pending_approval" &&
-        (call.tool_name === LOCAL_NOTES_TOOL_NAME || call.tool_name === RESEARCH_PATCH_TOOL)) {
+        (call.tool_name === LOCAL_NOTES_TOOL_NAME || isFilePatch(call.tool_name))) {
       return this.approveNote(ctx, call);
     }
     return result;
