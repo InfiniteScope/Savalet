@@ -371,7 +371,7 @@ export function ComposerBar({
                   </button>
                 </>
               ) : (
-                <span className="v2-guest-readonly-hint">公开访客严格只读 · 仅检索公开文章</span>
+                <span className="v2-guest-readonly-hint">仅检索公开资料</span>
               )}
             </div>
 

@@ -458,21 +458,22 @@ async function startLocal() {
   console.log(`[3/3] Web 控制台与 API 网关已启动：${appServer.url}`);
   console.log(`      配置文件：${started.source_path ?? "(默认)"}`);
   console.log(`      日志文件：${started.log_file ?? "(内存模式)"}`);
-  console.log(`      运行模式：${config.deployment.mode}（本机回环自动鉴权）`);
+  console.log(`      运行模式：${config.deployment.mode === "local" ? "个人工作台" : "服务器"}`);
+  if (appServer.runtime.plugin_host.isEnabled("blog-public")) console.log("      公开问答：已启用");
   console.log(
     `      LLM：${
       routingSummary.configured
         ? `${routingSummary.fast_model} / ${routingSummary.main_model}${routingSummary.smart_routing_enabled ? "（智能路由）" : "（单模型）"}`
-        : "未配置（可在设置 → 模型配置中添加并测试）"
+      : "未配置（可在设置 → 模型与 RAG 中添加并测试）"
     }`,
   );
   console.log(
-    `      主人工作台：${
+    `      管理访问：${
       generatedOwnerToken
         ? "已自动生成本机临时会话密钥（仅内存，不写入磁盘）"
         : ownerConfigured
-          ? "已启用 SAVALET_OWNER_TOKEN（本机直连鉴权）"
-          : "未配置 Token（仅公开访客只读）"
+          ? "已配置访问令牌"
+          : "未配置访问令牌"
     }`,
   );
   console.log(attached ? "退出工作台后常驻核心将继续运行。" : "按 Ctrl+C 停止全部服务。");

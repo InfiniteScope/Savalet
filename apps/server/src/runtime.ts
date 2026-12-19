@@ -208,7 +208,7 @@ export async function createPluginRuntime(
     reserved_tool_names: [...reserved],
     ...(options.now ? { now: options.now } : {}),
   });
-  if (supportsPublicArticles(config.deployment.mode, config.workspaces)) {
+  if (!options.desktop_host && supportsPublicArticles(config.deployment.mode, config.workspaces)) {
     pluginHost.register(
       createBlogPublicPlugin({ public_site_base_url: config.server.public_site_base_url }),
     );
@@ -258,6 +258,9 @@ export async function applyOfficialPluginSettings(
   store?: PluginSettingsStore,
   desktopHost = false,
 ): Promise<void> {
+  for (const { id } of OFFICIAL_PLUGINS) {
+    if (store?.get(id)?.installed === false && host.has(id)) await host.uninstall(id);
+  }
   const registered = new Set(host.list().map((plugin) => plugin.id));
   const useCatalogDefaults = Object.keys(config.plugins).length === 0;
   await host.applyConfig(Object.fromEntries(

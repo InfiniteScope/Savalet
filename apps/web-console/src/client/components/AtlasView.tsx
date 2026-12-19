@@ -50,6 +50,7 @@ import {
 } from "./icons.tsx";
 
 export interface AtlasViewProps {
+  publicAccess?: boolean;
   audience: AtlasAudience;
   onBackToChat?: () => void;
   onAskAboutTopic?: (prompt: string, partitionId?: string | null) => void;
@@ -163,6 +164,7 @@ function AtlasSwitchRow({
 }
 
 export function AtlasView({
+  publicAccess = false,
   audience,
   onBackToChat,
   onAskAboutTopic,
@@ -629,7 +631,7 @@ export function AtlasView({
           strategy,
           partition_id: partitionId || null,
           mode,
-          sync_public: true,
+          sync_public: publicAccess,
         });
         setGraph(next);
         onSummaryLoaded?.({
@@ -882,7 +884,7 @@ export function AtlasView({
                       className={menuTab === "manage" ? "atlas-menu-tab active" : "atlas-menu-tab"}
                       onClick={() => setMenuTab("manage")}
                     >
-                      <span>维护与分享</span>
+                      <span>{publicAccess ? "维护与分享" : "图谱维护"}</span>
                       {statusIndicatorTone !== "ready" ? (
                         <span className={`atlas-trigger-dot ${statusIndicatorTone}`} aria-hidden="true" />
                       ) : null}
@@ -1017,7 +1019,7 @@ export function AtlasView({
                       {/* 分组四：维护与分享（仅主人可见） */}
                       <section className="atlas-menu-section">
                         <div className="atlas-menu-sec-head">
-                          <span>维护与分享</span>
+                          <span>{publicAccess ? "维护与分享" : "图谱维护"}</span>
                         </div>
 
                         <div
@@ -1078,7 +1080,7 @@ export function AtlasView({
                             </button>
                           )}
 
-                          {hasPublicPartition ? (
+                          {publicAccess && hasPublicPartition ? (
                             <button
                               type="button"
                               className="atlas-menu-btn"

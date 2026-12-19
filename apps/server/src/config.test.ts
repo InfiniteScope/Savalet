@@ -160,10 +160,9 @@ test("repo example config parses with the expected safe defaults", () => {
   assert.equal(config.server.port, 8787);
   assert.equal(config.server.guest_rate_limit.requests_per_minute, 20);
   assert.equal(config.ipc.endpoint, "http://127.0.0.1:8788");
-  assert.equal(config.workspaces.length, 1);
-  assert.equal(config.workspaces[0]?.id, "ws_blog_public");
-  assert.equal(config.workspaces[0]?.allow_owner_write, false);
-  assert.equal(config.plugins["blog-public"]?.enabled, true);
+  assert.deepEqual(config.workspaces, []);
+  assert.equal(config.plugins["blog-public"], undefined);
+  assert.equal(config.embedding.provider, "hashing");
   assert.equal(config.plugins["local-notes"]?.enabled, true);
   assert.equal(config.llm.fast_model, "deepseek-flash");
   assert.equal(config.llm.main_model, "deepseek-v4-pro");

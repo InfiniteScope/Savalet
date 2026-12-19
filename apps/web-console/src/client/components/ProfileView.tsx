@@ -849,12 +849,12 @@ export function ProfileView({
             className="v2-scope-pill prof-privacy-pill"
             title={
               activeEntries.length > 0
-                ? `仅本地主人可见 · 偏好 ${preferenceCount} 条 · 线索 ${observationCount} 条`
-                : "仅本地主人可见，公开访客完全隔离"
+                ? `个人偏好 ${preferenceCount} 条 · 线索 ${observationCount} 条`
+                : "仅自己可见"
             }
           >
             <ShieldIcon width={12} height={12} />
-            <span>仅主人可见</span>
+            <span>仅自己可见</span>
           </span>
         </div>
 

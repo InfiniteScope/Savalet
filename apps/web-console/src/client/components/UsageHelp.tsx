@@ -521,18 +521,17 @@ const FAQ_ITEMS: ReadonlyArray<HelpFaqItem> = [
       "模型 密钥 api key llm embedding 向量 rerank 重排 召回 测试 日志 排查 recall test logs diagnostics",
   },
   {
-    id: "faq-guest-isolation",
+    id: "faq-profile-location",
     question: {
-      zh: "公开访客能看到私人工作区、画像或此帮助页吗？",
-      en: "Can public guests see private workspaces, profile data, or this help page?",
+      zh: "更换版本后，原来的对话和偏好在哪里？",
+      en: "Where are my chats and preferences after switching versions?",
     },
     answer: {
-      zh: "不能。权限由服务端强制核验，访客仅只读公开文章，与私人工作区、用户画像及主人设置完全隔离。",
-      en: "No. Access is enforced server-side; guests are strictly read-only on public articles and isolated from private workspaces, profile data, and owner settings.",
+      zh: "安装版和开发版默认使用不同的数据目录。打开原来的版本，在「存储与数据」核对路径。切换版本不会自动迁移或合并历史记录。",
+      en: "Installed and development builds use separate folders by default. Open the original build and check Storage & Data. Switching builds does not merge or move your history.",
     },
-    jump: { tab: "security", zh: "查看安全与权限", en: "Open Security" },
-    keywords:
-      "访客 公开 隔离 权限 私人 画像 鉴权 guest public isolation privacy auth owner",
+    jump: { tab: "storage", zh: "查看数据位置", en: "Open Storage" },
+    keywords: "目录 数据 安装 开发 历史 对话 画像 data folder profile history",
   },
 ];
 

@@ -971,6 +971,47 @@ test("chat rejects malformed JSON, wrong content type and oversized bodies", asy
   assert.equal(emptyMessage.status, 400);
 });
 
+test("uninstalling public Q&A closes guest access across restarts, reinstall is private until enabled", async t => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-plugin-removed-"));
+  const plugin_settings_path = join(notesRoot, "data", "plugin-settings.json");
+  const { base, server } = await startServer(t, { notesRoot, plugin_settings_path });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}`, "Content-Type": "application/json" };
+  const patch = (url: string, data: unknown) => fetch(url + "/api/admin/plugins/blog-public", {
+    method: "PATCH", headers, body: JSON.stringify(data),
+  });
+  assert.equal((await patch(base, { installed: false, enabled: true })).status, 400);
+  assert.equal((await patch(base, { settings: { obsolete: true } })).status, 200);
+  const removed = await patch(base, { installed: false });
+  assert.equal(removed.status, 200);
+  const plugin = (await removed.json()).plugin;
+  assert.equal(plugin.installed, false);
+  assert.equal(plugin.reinstallable, true);
+  assert.deepEqual(plugin.settings, {});
+  assert.equal(server.runtime.plugin_host.has("blog-public"), false);
+  assert.equal(server.runtime.tools.has("blog.search"), false);
+  assert.equal((await patch(base, { enabled: true })).status, 409);
+  const other = await startServer(t, { plugin_settings_path });
+  assert.equal(other.server.runtime.plugin_host.has("blog-public"), false);
+  for (const url of [base, other.base]) {
+    for (const path of ["/api/chat", "/api/chat/stream"]) {
+      assert.equal((await postJson(url, path, { message: "articles" })).status, 403);
+    }
+    assert.equal((await fetch(url + "/atlas")).status, 404);
+    assert.equal((await fetch(url + "/api/admin/plugins", { headers })).status, 200);
+    assert.ok([401, 403].includes((await postJson(url, "/api/context/brief", { query: "docs" })).status));
+    assert.ok([401, 403].includes((await postJson(url, "/mcp", {
+      jsonrpc: "2.0", id: 1, method: "tools/list",
+    })).status));
+  }
+  const restored = (await (await patch(other.base, { installed: true })).json()).plugin;
+  assert.equal(restored.installed, true);
+  assert.equal(restored.enabled, false);
+  assert.equal((await postJson(other.base, "/api/chat", { message: "articles" })).status, 403);
+  assert.equal((await patch(other.base, { enabled: true })).status, 200);
+  assert.equal(other.server.runtime.tools.has("blog.search"), true);
+  assert.equal((await postJson(other.base, "/api/chat", { message: "articles" })).status, 200);
+});
+
 test("owner plugin controls revoke live tools and hooks and restore persisted settings at startup", async (t) => {
   const notesRoot = mkdtempSync(join(tmpdir(), "savalet-plugin-http-"));
   const pluginSettingsPath = join(notesRoot, "data", "plugin-settings.json");
@@ -990,7 +1031,7 @@ test("owner plugin controls revoke live tools and hooks and restore persisted se
   assert.equal(initial.deployment_mode, "local");
   const [blog, notes, research, dock] = initial.plugins;
   assert.equal(blog.enabled, true);
-  assert.equal(blog.title, "公开文章检索");
+  assert.equal(blog.title, "公开问答");
   assert.match(blog.security_boundary, /只读/);
   assert.match(notes.security_boundary, /默认逐次确认.*自动写入/);
   assert.match(dock.security_boundary, /知侍不能向终端发送命令/);
@@ -2967,7 +3008,8 @@ test("server exposes layered document outline, cross-agent annotations with drif
   const detectBody = (await detectRes.json()) as {
     agents: Array<{ id: string; detected: boolean }>;
   };
-  assert.equal(detectBody.agents.find((a) => a.id === "claude-code")?.detected, true);
+  // A leftover configuration is available for manual repair but cannot prove the CLI is installed.
+  assert.equal(detectBody.agents.find((a) => a.id === "claude-code")?.detected, false);
 
   const previewRes = await postJson(
     base,

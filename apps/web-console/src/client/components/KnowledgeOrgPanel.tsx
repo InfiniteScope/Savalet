@@ -402,9 +402,7 @@ export function KnowledgeOrgPanel({
   if (!canManage) {
     return (
       <p className="drawer-empty">
-        需要主人身份才能管理本机知识库分区与分组。
-        <br />
-        公开访客仅可只读浏览 <code className="md-inline-code">blog-public</code> 范围内容。
+        登录后可管理知识库分区与分组。
       </p>
     );
   }

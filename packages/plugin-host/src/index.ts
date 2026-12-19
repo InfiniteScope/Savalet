@@ -290,6 +290,9 @@ export class PluginHost {
   private readonly clock: () => Date;
   private readonly onEvent?: (event: Readonly<PluginHostEvent>) => void;
   private readonly records = new Map<string, PluginRecord>();
+  // Keep only the shipped definition for offline reinstall. Removed plugins
+  // have no runtime record, hooks, routes, tools or enabled state.
+  private readonly removed = new Map<string, SavaletPlugin>();
   private readonly hookOrder = new Map<string, number>();
   private readonly history: PluginHostEvent[] = [];
   private pending: Promise<void> = Promise.resolve();
@@ -342,7 +345,32 @@ export class PluginHost {
       error: null,
     });
     this.recordEvent(id, "registered", "插件已注册，等待配置启用");
+    this.removed.delete(id);
     return this;
+  }
+
+  canReinstall(id: string): boolean {
+    return this.removed.has(id);
+  }
+
+  async uninstall(id: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const record = this.records.get(id);
+      if (!record) return false;
+      if (record.enabled) this.disableInternal(id);
+      this.records.delete(id);
+      this.removed.set(id, record.plugin);
+      return true;
+    });
+  }
+
+  async reinstall(id: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const definition = this.removed.get(id);
+      if (!definition) return false;
+      this.register(definition);
+      return true;
+    });
   }
 
   has(pluginId: string): boolean {

@@ -45,6 +45,8 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
     storage: { data_dir: join(cwd, "data"), sqlite_path: join(cwd, "data", "savalet.sqlite") },
     local_admin: { enabled: true, allow_loopback_without_token: false },
     plugins: {
+      // This suite also exercises anonymous, read-only requests to the public site.
+      "blog-public": { enabled: true },
       "local-notes": { enabled: options.localNotes ?? true },
       "research-agent": { enabled: options.research ?? true },
     },

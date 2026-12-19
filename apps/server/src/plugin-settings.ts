@@ -18,8 +18,8 @@ interface OfficialPlugin {
 export const OFFICIAL_PLUGINS: readonly OfficialPlugin[] = [
   {
     id: "blog-public",
-    title: "公开文章检索",
-    description: "检索已挂载的公开文章，为访客回答提供原文出处。",
+    title: "公开问答",
+    description: "为网站提供基于公开资料的问答与图谱。停用后关闭匿名访问。",
     availability: "all",
     category: "knowledge",
     defaultEnabled: true,
@@ -63,7 +63,7 @@ export const OFFICIAL_PLUGINS: readonly OfficialPlugin[] = [
   },
 ];
 
-type PluginSettingsPatch = { enabled?: boolean; settings?: Record<string, unknown> };
+type PluginSettingsPatch = { installed?: boolean; enabled?: boolean; settings?: Record<string, unknown> };
 type PluginSettingsEntry = PluginSettingsPatch & { updated_at: string };
 
 export interface PluginSettingsStore {
@@ -79,6 +79,7 @@ export interface AdminPluginView extends Omit<PluginStatus, "version"> {
   category: OfficialPlugin["category"];
   security_boundary: string;
   installed: boolean;
+  reinstallable: boolean;
   planned: boolean;
   toggleable: boolean;
   settings: Record<string, unknown>;
@@ -115,6 +116,7 @@ export function createPluginSettingsStore(options: {
           const entry = contents[id];
           if (!isRecord(entry) || typeof entry.updated_at !== "string") continue;
           entries[id] = {
+            ...(typeof entry.installed === "boolean" ? { installed: entry.installed } : {}),
             ...(typeof entry.enabled === "boolean" ? { enabled: entry.enabled } : {}),
             ...(isRecord(entry.settings) ? { settings: entry.settings } : {}),
             updated_at: entry.updated_at,
@@ -160,13 +162,14 @@ export function listAdminPlugins(
   desktopHost = false,
 ): AdminPluginView[] {
   const live = new Map(host.list().map((plugin) => [plugin.id, plugin]));
-  return OFFICIAL_PLUGINS.filter(p => p.id !== "blog-public" || live.has(p.id)).map((plugin) => {
+  return OFFICIAL_PLUGINS.filter(p => p.id !== "blog-public" || live.has(p.id) || host.canReinstall(p.id)).map((plugin) => {
     const { id, title, description, availability, category, security_boundary } = plugin;
     const eligible = canEnablePlugin(plugin, mode, desktopHost);
     const status = availability === "desktop_only" && !eligible ? undefined : live.get(id);
     return {
       id, title, description, availability, category, security_boundary,
       installed: status !== undefined,
+      reinstallable: eligible && host.canReinstall(id),
       planned: plugin.planned ?? false,
       toggleable: status !== undefined && eligible,
       enabled: status?.enabled ?? false,

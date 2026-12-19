@@ -28,6 +28,7 @@ import { CheckIcon, RefreshIcon } from "./icons.tsx";
 import { PageNav } from "./PageNav.tsx";
 
 export interface AnnotationsViewProps {
+  publicAccess?: boolean;
   onBackToChat: () => void;
   onStatsLoaded?: (stats: AnnotationStats) => void;
   onNotify?: (message: string) => void;
@@ -113,6 +114,7 @@ function AnnotationSource({ annotation, busy, verify }: {
 }
 
 export function AnnotationsView({
+  publicAccess = false,
   onBackToChat,
   onStatsLoaded,
   onNotify,
@@ -359,7 +361,7 @@ export function AnnotationsView({
                       ) : ann.drift_status === "orphaned" ? (
                         <span className="v2-ann-drift-badge orphaned">未找到原文</span>
                       ) : null}
-                      {ann.visibility === "blog-public" ? (
+                      {publicAccess && ann.visibility === "blog-public" ? (
                         <span className="v2-pill-tag confirmed">访客可见</span>
                       ) : null}
                     </div>
@@ -489,7 +491,7 @@ export function AnnotationsView({
                       </button>
                     ) : null}
 
-                    {ann.status === "active" && ann.scope === "blog-public" ? (
+                    {publicAccess && ann.status === "active" && ann.scope === "blog-public" ? (
                       <button
                         type="button"
                         className="v2-btn-pill"

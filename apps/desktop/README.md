@@ -23,16 +23,14 @@ The host sends `{text, cursor, replay, dropped, alive, exit_code}` on output or 
 See [Windows installation and updates](../../docs/windows-release.md) for the self-contained installer, release signing and update channel. The development commands below use the source checkout.
 
 ```powershell
-# Build frontend assets first
-pnpm build:web
-
 # Run desktop Rust tests (PTY, loopback bridge auth, sidecar root locator)
 pnpm --filter @savalet/app-desktop test:rust
 
-# Launch Savalet Desktop in dev mode
+# Build the web console and start the desktop using the checkout's data folder
 pnpm --filter @savalet/app-desktop dev
 
 # Build release binary
+pnpm build:web
 pnpm --filter @savalet/app-desktop build
 ```
 

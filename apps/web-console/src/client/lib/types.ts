@@ -833,6 +833,7 @@ export interface EmbeddingIndexStatus {
 }
 
 export interface DiscoverModelsResult {
+  others?: string[];
   models: string[];
   warning?: string;
 }
@@ -858,6 +859,7 @@ export interface AdminPluginView {
   availability: "all" | "local_only" | "desktop_only";
   security_boundary: string;
   installed: boolean;
+  reinstallable?: boolean;
   planned: boolean;
   toggleable: boolean;
   enabled: boolean;
@@ -1300,6 +1302,7 @@ export interface AnnotationsListResponse {
 // ---------- 一键本机 Agent 无损接入向导（D025） ----------
 
 export type LocalAgentId =
+  | "gemini-cli" | "qwen-code" | "cursor"
   | "antigravity"
   | "claude-code"
   | "opencode"
@@ -1308,10 +1311,13 @@ export type LocalAgentId =
   | "deepseek-harness"
   | "dsh-headless";
 
-export type AgentInstallComponentState = "installed" | "outdated" | "missing" | "invalid_config";
+export type AgentInstallComponentState = "installed" | "outdated" | "missing" | "manual" | "invalid_config";
 export type PlannedFileAction = "create" | "merge" | "update" | "unchanged" | "error";
 
 export interface DetectedLocalAgent {
+  executable?: string;
+  config_only?: boolean;
+  issue?: string;
   id: LocalAgentId;
   name: string;
   description: string;

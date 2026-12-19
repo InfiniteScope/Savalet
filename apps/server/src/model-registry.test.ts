@@ -170,6 +170,8 @@ test("retrieval credentials stay with their confirmed service and protocol", asy
     await assert.rejects(registry.saveEmbedding(remote), rejected);
     await assert.rejects(registry.testRerank(next), rejected);
     await assert.rejects(registry.saveRerank(next), rejected);
+    await assert.rejects(registry.discoverModels({ kind: "rerank", protocol: "openai", base_url }), rejected);
+    await assert.rejects(registry.discoverModels({ kind: "embedding", protocol: "openai", base_url }), rejected);
   }
   await assert.rejects(registry.testEmbedding({ protocol: "gemini", model_id: "g", base_url }), rejected);
   await assert.rejects(registry.testRerank({ model_id: "r", base_url: "https://user:pass@models.example" }),
@@ -181,6 +183,23 @@ test("retrieval credentials stay with their confirmed service and protocol", asy
   await registry.testRerank({ model_id: "c", base_url: "http://[::1]:1234" });
   await registry.testRerank({ model_id: "d", base_url: "https://other.example", api_key: "replacement" });
   assert.deepEqual(seen, ["Bearer fixture-key", "Bearer fixture-key", null, null, "Bearer replacement"]);
+});
+
+test("switching services in the model picker leaves other saved models on their original endpoint", async () => {
+  const registry = createModelRegistryStore({
+    config: normalizeAppConfig({}, {}), env: {}, fetch_impl: createFakeMultiUpstreamFetch([]),
+  });
+  const shared = { provider_name: "Original", protocol: "openai" as const, base_url: "https://first.example/v1",
+    model_id: "first", api_key: "test-key-a" };
+  const one = await registry.saveLlmModel(shared);
+  const two = await registry.saveLlmModel({ ...shared, model_id: "second" });
+  assert.equal(one.provider_id, two.provider_id);
+  const changed = await registry.saveLlmModel({ ...shared, provider_name: "Another", id: two.id,
+    api_key: "test-key-b", base_url: "https://second.example/v1" });
+  assert.notEqual(changed.provider_id, one.provider_id);
+  assert.equal(registry.getVerifiedLlmModels().find(m => m.id === one.id)?.base_url, shared.base_url);
+  await assert.rejects(registry.discoverModels({ provider_id: one.provider_id,
+    protocol: "openai", base_url: changed.base_url }), { code: "API_KEY_REQUIRED_ON_ORIGIN_CHANGE" });
 });
 
 test("model discovery and chat probes never follow a service redirect", async () => {

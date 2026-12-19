@@ -1,8 +1,9 @@
+import { scanCommands } from "./agent-discovery.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { AgentConfigError, fingerprint, readAgentFile, writeAgentFile } from "./agent-files.ts";
+import { ManualAgentConfig, AgentConfigError, fingerprint, readAgentFile, writeAgentFile } from "./agent-files.ts";
 import {
   editDsh, editOpenCode, jsonEdit, parseAgentJson,
   type Command, type Edit, type PreferenceChange, type PreferenceClient,
@@ -25,11 +26,12 @@ export type LocalAgentId =
   | "claude-code"
   | "opencode"
   | "codex"
+  | "gemini-cli" | "qwen-code" | "cursor"
   | "kimi-code"
   | "deepseek-harness"
   | "dsh-headless";
 
-export type AgentInstallComponentState = "installed" | "outdated" | "missing" | "invalid_config";
+export type AgentInstallComponentState = "installed" | "outdated" | "missing" | "manual" | "invalid_config";
 export type PlannedFileAction = "create" | "merge" | "update" | "unchanged" | "error";
 
 export interface LocalAgentDescriptor {
@@ -40,7 +42,7 @@ export interface LocalAgentDescriptor {
   mcp_format: "json_mcpServers" | "json_opencode" | "toml_codex" | "dsh_patch";
   preference_client?: PreferenceClient;
   skill_path: string;
-  detect_paths: string[];
+  commands: string[];
 }
 
 export interface DetectedLocalAgent {
@@ -48,6 +50,9 @@ export interface DetectedLocalAgent {
   name: string;
   description: string;
   detected: boolean;
+  executable?: string;
+  config_only: boolean;
+  issue?: string;
   mcp_path: string;
   skill_path: string;
   mcp_status: AgentInstallComponentState;
@@ -114,6 +119,7 @@ export interface LocalAgentInstallerOptions {
   repo_root: string;
   /** 可选注入用户家目录（单测必须注入临时目录，绝不触碰真实宿主家目录）。 */
   home_dir?: string;
+  search_dirs?: string[];
   /** 可选注入运行平台（默认 `process.platform`）。 */
   platform?: NodeJS.Platform;
   now?: () => Date;
@@ -125,6 +131,7 @@ export const SUPPORTED_LOCAL_AGENT_IDS: readonly LocalAgentId[] = [
   "opencode",
   "codex",
   "kimi-code",
+  "gemini-cli", "qwen-code", "cursor",
   "deepseek-harness",
   "dsh-headless",
 ];
@@ -138,7 +145,7 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
       mcp_path: join(homeDir, ".gemini", "config", "mcp_config.json"),
       mcp_format: "json_mcpServers",
       skill_path: join(homeDir, ".gemini", "config", "skills", "savalet-context", "SKILL.md"),
-      detect_paths: [join(homeDir, ".gemini")],
+      commands: ["agy", "antigravity"],
     },
     {
       id: "claude-code",
@@ -147,7 +154,7 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
       mcp_path: join(homeDir, ".claude.json"),
       mcp_format: "json_mcpServers",
       skill_path: join(homeDir, ".claude", "skills", "savalet-context", "SKILL.md"),
-      detect_paths: [join(homeDir, ".claude"), join(homeDir, ".claude.json")],
+      commands: ["claude"],
     },
     {
       id: "opencode",
@@ -157,7 +164,7 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
       mcp_format: "json_opencode",
       preference_client: "opencode",
       skill_path: join(homeDir, ".config", "opencode", "skills", "savalet-context", "SKILL.md"),
-      detect_paths: [join(homeDir, ".config", "opencode")],
+      commands: ["opencode"],
     },
     {
       id: "codex",
@@ -166,7 +173,7 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
       mcp_path: join(homeDir, ".codex", "config.toml"),
       mcp_format: "toml_codex",
       skill_path: join(homeDir, ".codex", "skills", "savalet-context", "SKILL.md"),
-      detect_paths: [join(homeDir, ".codex")],
+      commands: ["codex"],
     },
     {
       id: "kimi-code",
@@ -175,16 +182,25 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
       mcp_path: join(homeDir, ".kimi", "mcp.json"),
       mcp_format: "json_mcpServers",
       skill_path: join(homeDir, ".kimi", "skills", "savalet-context", "SKILL.md"),
-      detect_paths: [join(homeDir, ".kimi")],
+      commands: ["kimi"],
     },
+    ...([
+      ["gemini-cli", "Gemini CLI", ".gemini", "settings.json", ["gemini"]],
+      ["qwen-code", "Qwen Code", ".qwen", "settings.json", ["qwen"]],
+      ["cursor", "Cursor", ".cursor", "mcp.json", ["cursor", "cursor-agent"]],
+    ] as const).map(([id, name, dir, filename, commands]): LocalAgentDescriptor => ({
+      id, name, description: name + " · MCP 与技能",
+      mcp_path: join(homeDir, dir, filename), mcp_format: "json_mcpServers",
+      skill_path: join(homeDir, dir, "skills/savalet-context/SKILL.md"), commands: [...commands],
+    })),
     ...(["desktop", "headless"] as const).map((profile): LocalAgentDescriptor => {
       const path = join(homeDir, ".dsh", "profiles", profile, "cordis.patch.yml");
       return {
         id: profile === "desktop" ? "deepseek-harness" : "dsh-headless",
-        name: profile === "desktop" ? "DSH 桌面版" : "DSH Headless",
+      name: profile === "desktop" ? "DSH · 桌面配置" : "DSH · Headless 配置",
         description: `DeepSeek Harness · ${profile}`,
         mcp_path: path, mcp_format: "dsh_patch", preference_client: `dsh-${profile}`,
-        skill_path: path, detect_paths: [path],
+        skill_path: path, commands: ["dsh"],
       };
     }),
   ];
@@ -279,7 +295,7 @@ function mergeCodexToml(existing: string, block: string): { content: string; cha
   if (sections.length !== 1 || first.line !== "[mcp_servers.savalet]" ||
       !/^command = "[^\n]*"$/.test(old[1] ?? "") || !/^args = \[.*\]$/.test(old[2] ?? "") ||
       (rest && !rest.trim().startsWith("["))) {
-    throw new AgentConfigError("Codex 中已有自定义 Savalet 配置，请手动合并。");
+    throw new ManualAgentConfig("Codex 中已有自定义 Savalet 配置，请手动合并。");
   }
   lines.splice(first.index, old.length, block);
   const content = lines.join("\n");
@@ -308,7 +324,7 @@ function mergeMcpConfig(desc: LocalAgentDescriptor, raw: string, spec: Command):
   const previous = servers.savalet;
   if (present && changed && (!previous || typeof previous !== "object" ||
       !("command" in previous) || Object.keys(previous).some(key => key !== "command" && key !== "args"))) {
-    throw new AgentConfigError("已有自定义 savalet 服务，请手动合并。");
+    throw new ManualAgentConfig("已有自定义 savalet 服务，请手动合并。");
   }
   config.mcpServers = { ...servers, savalet: spec };
   return jsonEdit(raw, config, { mcpServers: { savalet: spec } }, changed, present);
@@ -330,12 +346,12 @@ function state(raw: string | null, edit: (text: string) => Edit): AgentInstallCo
     const next = edit(raw);
     if (!next.present) return "missing";
     return raw === next.content ? "installed" : "outdated";
-  } catch { return "invalid_config"; }
+  } catch (err) { return err instanceof ManualAgentConfig ? "manual" : "invalid_config"; }
 }
 
 function readConfig(home: string, desc: LocalAgentDescriptor) {
   if (desc.id === "opencode" && existsSync(desc.mcp_path + "c")) {
-    throw new AgentConfigError("检测到 opencode.jsonc，请使用手动配置，避免多份配置冲突。");
+    throw new ManualAgentConfig("检测到 opencode.jsonc，请使用手动配置，避免多份配置冲突。");
   }
   return readAgentFile(home, desc.mcp_path);
 }
@@ -346,12 +362,22 @@ function backupTimestamp(date: Date): string {
 }
 
 export function detectLocalAgents(options: LocalAgentInstallerOptions): DetectedLocalAgent[] {
+  return scanLocalClients(options).agents;
+}
+
+export function scanLocalClients(options: LocalAgentInstallerOptions, lookup?: string) {
   const home = resolve(options.home_dir ?? homedir());
   const repo = resolve(options.repo_root);
   const spec = mcpStdioSpec(repo);
   const skill = renderInstalledSkillMarkdown(repo, options.platform ?? process.platform);
-  return buildDescriptors(home).map(desc => {
-    const detected = desc.detect_paths.some(p => existsSync(p));
+  const descriptors = buildDescriptors(home);
+  const commands = descriptors.flatMap(desc => desc.commands);
+  const found = scanCommands(options, commands, lookup);
+  const agents: DetectedLocalAgent[] = descriptors.map(desc => {
+    const executable = desc.commands.map(cmd => found.get(cmd)).find(Boolean);
+    const configured = existsSync(desc.mcp_path) || existsSync(desc.skill_path);
+    const detected = Boolean(executable && (desc.mcp_format !== "dsh_patch" || configured));
+    let issue: string | undefined;
     let skillStatus: AgentInstallComponentState = "invalid_config";
     let mcpStatus: AgentInstallComponentState = "invalid_config";
     let preferences: AgentInstallComponentState = "invalid_config";
@@ -362,7 +388,11 @@ export function detectLocalAgents(options: LocalAgentInstallerOptions): Detected
       if (desc.mcp_format === "dsh_patch") {
         skillStatus = state(raw, existing => editDsh(existing, { skillDir: join(repo, "skills") }));
       }
-    } catch { /* Report an unreadable or linked file without exposing its contents. */ }
+      if (mcpStatus === "manual") issue = "保留现有 MCP 设置，需要变更时请手动合并。";
+    } catch (error) {
+      if (error instanceof ManualAgentConfig) { mcpStatus = "manual"; preferences = "manual"; }
+      issue = error instanceof AgentConfigError ? error.message : "无法读取配置，请检查文件权限。";
+    }
     if (desc.mcp_format !== "dsh_patch") {
       try {
         const raw = readAgentFile(home, desc.skill_path);
@@ -370,11 +400,17 @@ export function detectLocalAgents(options: LocalAgentInstallerOptions): Detected
       } catch { /* Keep invalid_config. */ }
     }
     return {
-      id: desc.id, name: desc.name, description: desc.description, detected, recommended_selected: detected,
+      id: desc.id, name: desc.name, description: desc.description, detected,
+      config_only: !detected && configured, recommended_selected: detected && !issue,
+      ...(detected && executable ? { executable } : {}), ...(issue ? { issue } : {}),
       mcp_path: desc.mcp_path, skill_path: desc.skill_path, mcp_status: mcpStatus, skill_status: skillStatus,
       ...(desc.preference_client ? { preferences_status: preferences } : {}),
     };
   });
+  const claimed = new Set(descriptors.filter((_, i) => agents[i]?.detected).flatMap(d => d.commands));
+  const candidates = [...found].filter(([name]) => !claimed.has(name))
+    .map(([name, executable]) => ({ name, executable }));
+  return { agents, candidates, stdio: spec };
 }
 
 type Plan = PlannedFileChange & { original_hash?: string | null; content?: string };

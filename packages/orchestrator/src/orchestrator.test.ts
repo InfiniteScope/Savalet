@@ -1571,11 +1571,13 @@ test("system rules share a stable safety base and branch by viewer role", () => 
 
   const guestText = guest.join("\n");
   assert.match(guestText, /只使用公开资料/);
+  assert.match(guestText, /公开访客严格只读/);
   assert.match(guestText, /\[ev_xxx\]/);
   assert.doesNotMatch(guestText, /用相关偏好调整/);
 
   const ownerText = owner.join("\n");
   assert.match(ownerText, /用相关偏好调整/);
+  assert.doesNotMatch(ownerText, /公开访客|本机回环/);
   for (const rules of [guestText, ownerText]) {
     assert.match(rules, /知侍.*搭档/);
     assert.match(rules, /自称「我」/);

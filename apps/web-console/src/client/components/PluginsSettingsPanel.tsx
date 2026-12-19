@@ -33,6 +33,7 @@ export function PluginsSettingsPanel({
   const [attempt, setAttempt] = useState(0);
   const [expanded, setExpanded] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
+  const [removing, setRemoving] = useState("");
   const [copied, setCopied] = useState("");
   const cancelStop = useRef<HTMLButtonElement>(null);
   const dockSwitch = useRef<HTMLButtonElement>(null);
@@ -59,16 +60,19 @@ export function PluginsSettingsPanel({
 
   function cancel() {
     setConfirmStop(false);
+    setRemoving("");
     window.requestAnimationFrame(() => dockSwitch.current?.focus({ preventScroll: true }));
   }
 
-  async function toggle(plugin: AdminPluginView) {
-    if (pending || !plugin.toggleable) return;
+  async function toggle(plugin: AdminPluginView, installed?: boolean) {
+    if (pending || !(installed === true ? plugin.reinstallable : plugin.toggleable)) return;
+    setRemoving("");
     setPending(plugin.id);
     setError("");
     setConfirmStop(false);
     try {
-      const result = await patchAdminPlugin(plugin.id, { enabled: !plugin.enabled });
+      const result = await patchAdminPlugin(plugin.id, installed === undefined ? { enabled: !plugin.enabled } : { installed });
+      if (installed !== undefined) setExpanded(installed ? plugin.id : "");
       setData((current) => current && { ...current, plugins: result.plugins });
       await onPluginsChanged?.();
     } catch {
@@ -100,20 +104,22 @@ export function PluginsSettingsPanel({
 
   return (
     <div className="v2-plug-panel" onKeyDown={event => {
-      if (event.key !== "Escape" || event.nativeEvent.isComposing || !confirmStop) return;
+      if (event.key !== "Escape" || event.nativeEvent.isComposing || (!confirmStop && !removing)) return;
       event.preventDefault();
       event.stopPropagation();
       cancel();
     }}>
-      {[false, true].map(desktop => {
-        const items = data.plugins.filter(p => (p.availability === "desktop_only") === desktop);
+      {(["knowledge", "desktop", "restore"] as const).map(group => {
+        const desktop = group === "desktop";
+        const items = data.plugins.filter(p => group === "restore" ? p.reinstallable :
+          !p.reinstallable && (p.availability === "desktop_only") === desktop);
         if (!items.length) return null;
         const available = items.filter(p => p.toggleable);
         const count = available.filter(p => p.enabled).length;
         return (
-          <section key={String(desktop)} className="v2-plug-group">
+          <section key={group} className="v2-plug-group">
             <div className="v2-plug-group-head">
-              <h3>{desktop ? en ? "Desktop tools" : "桌面工具" : en ? "Knowledge and writing" : "知识与写作"}</h3>
+              <h3>{group === "restore" ? en ? "Available to reinstall" : "可重新安装" : desktop ? en ? "Desktop tools" : "桌面工具" : en ? "Knowledge and writing" : "知识与写作"}</h3>
               {available.length > 0 && <span aria-live="polite">
                 {en ? `${count} of ${available.length} enabled` : `已启用 ${count} / ${available.length}`}
               </span>}
@@ -126,13 +132,13 @@ export function PluginsSettingsPanel({
                 const isDock = id === "harness-dock";
                 const open = expanded === id;
                 const ready = enabled && !unavailable && !plugin.error && !pending;
-                const status = pending === id ? en ? "Saving…" : "保存中" : unavailable;
+                const status = pending === id ? en ? "Saving…" : "保存中" : plugin.reinstallable ? "" : unavailable;
                 return (
                   <article key={id} className="v2-plug-row" aria-busy={pending === id} ref={open ? openRow : null}>
                     <div className="v2-plug-head">
                       <button type="button" className="v2-plug-toggle" aria-expanded={open}
                         aria-controls={`guide-${id}`} aria-label={title} aria-describedby={`description-${id}`}
-                        onClick={() => { setConfirmStop(false); setExpanded(open ? "" : id); }}>
+                        onClick={() => { setConfirmStop(false); setRemoving(""); setExpanded(open ? "" : id); }}>
                         <span className="v2-plug-icon"><Icon width={20} height={20}/></span>
                         <span className="v2-plug-label">
                           <strong>{title}<ChevronDownIcon width={14} height={14}/></strong>
@@ -140,11 +146,14 @@ export function PluginsSettingsPanel({
                         </span>
                       </button>
                       {status && <span className="v2-plug-state" role="status">{status}</span>}
+                      {plugin.reinstallable && <button type="button" className="v2-ghost-pill" disabled={!!pending} onClick={() => void toggle(plugin, true)}>
+                        {en ? "Reinstall" : "重新安装"}
+                      </button>}
                       {!unavailable && (
                         <button type="button" role="switch" aria-checked={enabled} aria-label={title}
                           ref={isDock ? dockSwitch : null}
                           className={enabled ? "v2-switch on" : "v2-switch"}
-                          disabled={!plugin.toggleable || !!pending || confirmStop}
+                          disabled={!plugin.toggleable || !!pending || confirmStop || !!removing}
                           onClick={() => {
                             if (isDock && enabled) { setExpanded(id); setConfirmStop(true); }
                             else void toggle(plugin);
@@ -158,7 +167,16 @@ export function PluginsSettingsPanel({
                         (en ? "Could not save this change. Check the current state and retry." : "未能保存改动，请核对开关状态后重试。")}</p>
                     )}
                     <div className="v2-plug-body" id={`guide-${id}`} hidden={!open}>
-                      {isDock && confirmStop ? (
+                      {removing === id ? (
+                        <div className="v2-plug-confirm" role="alert">
+                          <strong>{en ? "Uninstall and clear plugin settings? Your files are kept." : "卸载并清除插件设置？已保存的文件和对话会保留。"}
+                            {isDock && enabled && (en ? " All terminals will close." : "所有终端会话和运行中的任务将结束。")}</strong>
+                          <div className="v2-plug-actions">
+                            <button type="button" className="v2-ghost-pill" onClick={() => setRemoving("")}>{en ? "Cancel" : "取消"}</button>
+                            <button type="button" className="v2-ghost-pill v2-plug-stop" onClick={() => void toggle(plugin, false)}>{en ? "Confirm uninstall" : "确认卸载"}</button>
+                          </div>
+                        </div>
+                      ) : isDock && confirmStop ? (
                         <div className="v2-plug-confirm" role="group" aria-labelledby="plug-stop-warning">
                           <strong id="plug-stop-warning">{en
                             ? "Turning off the terminal ends all sessions and interrupts running tasks."
@@ -197,6 +215,8 @@ export function PluginsSettingsPanel({
                           )}
                           <div className="v2-plug-meta">
                             <code>{id}{plugin.version ? " · v" + plugin.version : ""}</code>
+                            {plugin.toggleable && <button type="button" className="v2-ghost-pill" disabled={!!pending}
+                              onClick={() => setRemoving(id)}>{en ? "Uninstall" : "卸载"}</button>}
                             {enabled && (plugin.tools.length > 0 || plugin.hooks.length > 0) && (
                               <details>
                                 <summary>{en ? "Active tools and hooks" : "工具与钩子"}</summary>

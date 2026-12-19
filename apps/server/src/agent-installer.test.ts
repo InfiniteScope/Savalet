@@ -8,8 +8,44 @@ import {
   AgentPreviewChanged,
   applyLocalAgentInstall,
   detectLocalAgents,
+  scanLocalClients,
   previewLocalAgentInstall,
 } from "./agent-installer.ts";
+
+test("scan distinguishes config leftovers, broken shims and programs without an adapter", t => {
+  const root = mkdtempSync(join(tmpdir(), "savalet-scan-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(root, ".claude.json"), "{}");
+  writeFileSync(join(bin, "claude.cmd"), String.raw`@"%~dp0\node.exe" "%~dp0\node_modules\cli\index.js"`);
+  writeFileSync(join(bin, "future-agent.exe"), "future");
+  writeFileSync(join(bin, "newtool.exe"), "custom");
+  writeFileSync(join(bin, "ssh-agent.exe"), "unrelated");
+  const options = { home_dir: root, repo_root: root, platform: "win32" as const, search_dirs: [bin, bin] };
+  const scan = scanLocalClients(options);
+  assert.deepEqual(scan.candidates.map(p => p.name), ["future-agent"]);
+  const stale = scan.agents.find(a => a.id === "claude-code")!;
+  assert.equal(stale.config_only, true);
+  assert.equal(stale.detected, false);
+  assert.equal(stale.recommended_selected, false);
+  mkdirSync(join(bin, "node_modules/cli"), { recursive: true });
+  const target = join(bin, "node_modules/cli/index.js");
+  writeFileSync(target, "throw new Error('scanner must not execute this')");
+  const found = scanLocalClients(options, "newtool");
+  assert.equal(found.agents.find(a => a.id === "claude-code")?.detected, true);
+  assert.ok(found.candidates.some(c => c.name === "newtool"));
+  const npm = join(root, "npm");
+  const pkg = join(npm, "node_modules", "newagenttool");
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "newagenttool", description: "AI coding assistant", bin: "main.js" }));
+  writeFileSync(join(pkg, "main.js"), "throw 1");
+  writeFileSync(join(npm, "newagenttool.cmd"), String.raw`"%~dp0\node_modules\newagenttool\main.js"`);
+  writeFileSync(join(npm, "lost-agent.cmd"), String.raw`"%~dp0..\Lost App.exe" %*`);
+  assert.deepEqual(scanLocalClients({ ...options, search_dirs: [npm] }).candidates.map(c => c.name), ["newagenttool"]);
+  rmSync(target);
+  assert.equal(scanLocalClients(options).agents.find(a => a.id === "claude-code")?.detected, false);
+});
 
 test("local agent installer detects installed agents, previews diffs, creates backups, and merges JSON/TOML without clobbering existing entries", (t) => {
   const root = mkdtempSync(join(tmpdir(), "savalet-agent-inst-"));
@@ -56,6 +92,10 @@ test("local agent installer detects installed agents, previews diffs, creates ba
     now: () => new Date("2026-12-04T12:00:00Z"),
   };
 
+  // A config folder alone must not make an uninstalled program look available.
+  const bin = join(homeDir, ".local", "bin");
+  mkdirSync(bin, { recursive: true });
+  for (const name of ["claude.exe", "codex.exe"]) writeFileSync(join(bin, name), "executable");
   // 1) 自动探测
   const detected = detectLocalAgents(opts);
   const claude = detected.find((a) => a.id === "claude-code");
@@ -239,6 +279,10 @@ test("DSH patches keep desktop and headless separate and preserve unrelated entr
   const path = join(dir, "cordis.patch.yml");
   const existing = "- id: other\r\n  disabled: true\r\n  # private-value\r\n";
   writeFileSync(path, existing);
+  assert.equal(detectLocalAgents(opts).find(a => a.id === "dsh-headless")?.config_only, true);
+  const bin = join(home, ".local", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, process.platform === "win32" ? "dsh.cmd" : "dsh"), "test", { mode: 0o755 });
   const agents = detectLocalAgents(opts);
   assert.equal(agents.find(a => a.id === "deepseek-harness")?.detected, false);
   assert.equal(agents.find(a => a.id === "dsh-headless")?.detected, true);

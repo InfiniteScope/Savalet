@@ -15,7 +15,7 @@ const USAGE = `Savalet HTTP + SSE 网关
   SAVALET_IPC_ENDPOINT     savaletd Local IPC 地址
   SAVALET_OWNER_TOKEN      本地主人管理接口 Token（必需才能开启管理接口）
   SAVALET_LLM_API_KEY      OpenAI-compatible 模型 Key
-  SAVALET_EMBED_API_KEY    Embedding 模型 Key（用于本机回环 Embedding 桥）`;
+  SAVALET_EMBED_API_KEY    向量模型服务的 API Key`;
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   loadDotEnvFiles();

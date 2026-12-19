@@ -8,6 +8,7 @@ export const fingerprint = (content: string | null) => content === null ? null :
   createHash("sha256").update(content).digest("hex");
 
 export class AgentConfigError extends Error {}
+export class ManualAgentConfig extends AgentConfigError {}
 
 export function readAgentFile(home: string, target: string): string | null {
   // Only paths from the fixed client descriptors are allowed. A linked config

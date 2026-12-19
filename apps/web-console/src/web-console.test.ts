@@ -423,8 +423,11 @@ test("token storage is session-only while localStorage is limited to theme prefe
 
 test("workbench keeps guest/owner views, auth flows and evidence interactions", () => {
   const app = clientSource("App.tsx");
-  assert.match(app, /公开访客/);
-  assert.match(app, /主人工作台/);
+  assert.match(app, /publicAccess = !health\?\.desktop_host/);
+  assert.match(app, /预览公开问答/);
+  assert.doesNotMatch(app, /公开访客|本机回环/);
+  assert.match(app, /needsLogin = !ownerView && !publicAccess/);
+  assert.match(app, /登录后即可打开个人空间/);
   assert.match(app, /isComposing/);
   assert.match(app, /Shift\+Enter/);
   assert.match(app, /AbortController/);

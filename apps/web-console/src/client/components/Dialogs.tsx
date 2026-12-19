@@ -71,10 +71,10 @@ export function LoginDialog({ open, mode, canLogin, onClose, onSubmit }: LoginDi
         </h2>
         <p className="modal-text">
           {mode === "server"
-            ? "服务器版：公开访客免登录只读；主人提交一次 Token 后，服务端签发 HttpOnly 会话 Cookie，刷新页面自动保持登录。"
-            : mode === "local"
-              ? "本地版：通常由本机启动器自动完成回环鉴权。若自动鉴权未生效，请确认通过 127.0.0.1 直连打开，或在此提交一次主人 Token。"
-              : "兼容模式：服务端尚未提供 /api/auth/* 接口，Token 仅保存在当前标签页的 sessionStorage，并随请求附带 Bearer 头。"}
+              ? "使用访问令牌登录，验证成功后此浏览器会保持登录。"
+              : mode === "local"
+                ? "自动登录未完成，请从 Savalet 重新打开窗口，或使用访问令牌登录。"
+                : "当前版本仅在此标签页内保留访问令牌。关闭标签页后需要重新输入。"}
         </p>
         {canLogin ? (
           <form onSubmit={submit}>

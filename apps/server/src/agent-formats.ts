@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { AgentConfigError } from "./agent-files.ts";
+import { ManualAgentConfig, AgentConfigError } from "./agent-files.ts";
 
 export type Command = { command: string; args: string[] };
 export type PreferenceClient = "opencode" | "dsh-headless" | "dsh-desktop";
@@ -56,11 +56,11 @@ export function editOpenCode(
       (!object(previous) || previous.type !== "local" || !Array.isArray(previous.command) ||
        previous.disabled === true || previous.enabled === false ||
        Object.keys(previous).some(key => !["command", "type", "enabled", "disabled"].includes(key)))) {
-    throw new AgentConfigError("OpenCode 中已有自定义 savalet 服务，请手动合并。");
+    throw new ManualAgentConfig("OpenCode 中已有自定义 savalet 服务，请手动合并。");
   }
   if (preference && present && !current &&
       !(alternate && isDeepStrictEqual(previous, entry(alternate)))) {
-    throw new AgentConfigError("OpenCode 中已有不同的 prefs 配置，已保留。");
+    throw new ManualAgentConfig("OpenCode 中已有不同的 prefs 配置，已保留。");
   }
   if (preference === "remove") {
     delete servers.prefs;

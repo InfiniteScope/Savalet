@@ -1,3 +1,4 @@
+import { fetchModelDirectory } from "./model-directory.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -276,6 +277,7 @@ export interface SaveRerankInput {
 }
 
 export interface DiscoverModelsInput {
+  kind?: "llm" | "embedding" | "rerank";
   provider_id?: string;
   protocol: LlmProtocol;
   base_url: string;
@@ -283,6 +285,7 @@ export interface DiscoverModelsInput {
 }
 
 export interface DiscoverModelsOutput {
+  others?: string[];
   models: string[];
   warning?: string;
 }
@@ -343,7 +346,7 @@ interface VerifiedTicket {
 
 const TICKET_TTL_MS = 10 * 60_000;
 const EMBED_TEST_TIMEOUT_MS = 15_000;
-const DISCOVER_TIMEOUT_MS = 8_000;
+
 
 export function maskSecretKey(secret: string): string {
   const trimmed = secret.trim();
@@ -981,12 +984,16 @@ export function createModelRegistryStore(
           : modelId;
 
       const existingModel = input.id ? state.llm_models.find((m) => m.id === input.id) : undefined;
+      // Selecting a different service in a single model's editor must not
+      // rewrite the endpoint and credentials of its former siblings.
+      const previousProvider = findProvider(existingModel?.provider_id);
       const existingProvider =
-        findProvider(input.provider_id ?? existingModel?.provider_id) ??
+        findProvider(input.provider_id) ??
+        (previousProvider?.protocol === protocol && previousProvider.base_url === baseUrl ? previousProvider : undefined) ??
         state.providers.find(
           (p) =>
             p.protocol === protocol &&
-            p.base_url.toLowerCase() === baseUrl.toLowerCase() &&
+            p.base_url === baseUrl &&
             p.name.toLowerCase() === providerName.toLowerCase(),
         );
       const apiKey = resolveApiKey(input.api_key, existingProvider?.id, protocol, baseUrl);
@@ -1055,6 +1062,10 @@ export function createModelRegistryStore(
         let saved: StoredLlmModel;
         if (existingModel) {
           existingModel.provider_id = provider.id;
+          if (previousProvider && previousProvider.id !== provider.id &&
+              !state.llm_models.some(m => m.provider_id === previousProvider.id)) {
+            state.providers = state.providers.filter(p => p.id !== previousProvider.id);
+          }
           existingModel.model_id = modelId;
           existingModel.display_name = displayName;
           existingModel.capabilities = capabilities;
@@ -1166,66 +1177,17 @@ export function createModelRegistryStore(
     },
 
     async discoverModels(input: DiscoverModelsInput): Promise<DiscoverModelsOutput> {
+      const kind = input.kind ?? "llm";
       const protocol = normalizeProtocol(input.protocol);
-      const baseUrl = normalizeHttpUrl(input.base_url, "LLM 接口");
-      const apiKey = resolveApiKey(input.api_key, input.provider_id, protocol, baseUrl);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), DISCOVER_TIMEOUT_MS);
-
-      try {
-        let endpoint: string;
-        const headers: Record<string, string> = { Accept: "application/json" };
-        if (protocol === "gemini") {
-          endpoint = /\/v1(beta|alpha)?$/i.test(baseUrl)
-            ? `${baseUrl}/models`
-            : `${baseUrl}/v1beta/models`;
-          if (apiKey.length > 0) headers["x-goog-api-key"] = apiKey;
-        } else if (protocol === "anthropic") {
-          endpoint = baseUrl.endsWith("/v1") ? `${baseUrl}/models` : `${baseUrl}/v1/models`;
-          headers["anthropic-version"] = "2023-06-01";
-          if (apiKey.length > 0) headers["x-api-key"] = apiKey;
-        } else {
-          const clean = baseUrl.replace(/\/chat\/completions$/i, "");
-          endpoint = `${clean}/models`;
-          if (apiKey.length > 0) headers.Authorization = `Bearer ${apiKey}`;
-        }
-
-        const res = await fetchImpl(endpoint, { method: "GET", headers, signal: controller.signal, redirect: "error" });
-        if (!res.ok) {
-          return {
-            models: [],
-            warning: `该提供商暂不支持自动拉取模型列表（HTTP ${res.status}），可直接手动填写模型 ID`,
-          };
-        }
-        const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-        if (!json) return { models: [], warning: "未解析到模型列表，请手动填写模型 ID" };
-
-        const ids: string[] = [];
-        if (Array.isArray(json.data)) {
-          for (const item of json.data) {
-            if (typeof item === "object" && item !== null && typeof (item as Record<string, unknown>).id === "string") {
-              ids.push(String((item as Record<string, unknown>).id));
-            }
-          }
-        } else if (Array.isArray(json.models)) {
-          for (const item of json.models) {
-            if (typeof item === "object" && item !== null && typeof (item as Record<string, unknown>).name === "string") {
-              ids.push(String((item as Record<string, unknown>).name).replace(/^models\//, ""));
-            }
-          }
-        }
-        const uniqueSorted = [...new Set(ids.filter((x) => x.trim().length > 0))].sort();
-        return { models: uniqueSorted };
-      } catch (error) {
-        return {
-          models: [],
-          warning: sanitizeProtocolError(
-            error instanceof Error ? error.message : "自动拉取模型列表失败，请手动输入模型 ID",
-          ),
-        };
-      } finally {
-        clearTimeout(timer);
+      if (!["llm", "embedding", "rerank"].includes(kind) ||
+          (kind === "embedding" && protocol === "anthropic") || (kind === "rerank" && protocol !== "openai")) {
+        throw new ModelRegistryError(400, "INVALID_DIRECTORY", "不支持此类模型目录");
       }
+      const base_url = normalizeHttpUrl(input.base_url, "模型目录");
+      const api_key = kind === "llm" ? resolveApiKey(input.api_key, input.provider_id, protocol, base_url)
+        : kind === "embedding" ? retrievalApiKey(input.api_key, activeEmbedding(), base_url, protocol as EmbeddingProtocol)
+        : retrievalApiKey(input.api_key, currentRerank(), base_url);
+      return fetchModelDirectory(fetchImpl, { kind, protocol, base_url, api_key });
     },
 
     updateRouting(input: UpdateRoutingInput): LlmRoutingConfig {

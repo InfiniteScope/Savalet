@@ -8,11 +8,12 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { findService, ModelDirectory, ServicePicker } from "./ModelDirectory.tsx";
 import {
   ApiError,
   clearRerankModel,
   deleteLlmModel,
-  discoverProviderModels,
+
   saveEmbeddingModel,
   saveLlmModel,
   saveRerankModel,
@@ -53,168 +54,11 @@ export interface ModelConfigPanelProps {
   onNotify?: (message: string) => void;
 }
 
-interface LlmPreset {
-  label: string;
-  provider_name: string;
-  protocol: LlmProtocol;
-  base_url: string;
-  sample_model: string;
-}
-
-const LLM_PRESETS: LlmPreset[] = [
-  {
-    label: "DeepSeek",
-    provider_name: "DeepSeek",
-    protocol: "openai",
-    base_url: "https://api.deepseek.com",
-    sample_model: "deepseek-v4-pro",
-  },
-  {
-    label: "Anthropic",
-    provider_name: "Anthropic",
-    protocol: "anthropic",
-    base_url: "https://api.anthropic.com",
-    sample_model: "claude-sonnet-4-5",
-  },
-  {
-    label: "Gemini",
-    provider_name: "Google Gemini",
-    protocol: "gemini",
-    base_url: "https://generativelanguage.googleapis.com",
-    sample_model: "gemini-2.5-pro",
-  },
-  {
-    label: "OpenAI",
-    provider_name: "OpenAI",
-    protocol: "openai",
-    base_url: "https://api.openai.com/v1",
-    sample_model: "gpt-4.1",
-  },
-  {
-    label: "Moonshot Kimi",
-    provider_name: "Moonshot Kimi",
-    protocol: "openai",
-    base_url: "https://api.moonshot.cn/v1",
-    sample_model: "kimi-k2.5",
-  },
-  {
-    label: "智谱 GLM",
-    provider_name: "智谱 GLM",
-    protocol: "openai",
-    base_url: "https://open.bigmodel.cn/api/paas/v4",
-    sample_model: "glm-4.5",
-  },
-  {
-    label: "Ollama 本地",
-    provider_name: "Ollama 本地",
-    protocol: "openai",
-    base_url: "http://127.0.0.1:11434/v1",
-    sample_model: "qwen3:8b",
-  },
-];
-
-interface EmbedPreset {
-  label: string;
-  provider_name: string;
-  protocol: EmbeddingProtocol;
-  base_url: string;
-  model_id: string;
-  dimensions: string;
-}
-
-const EMBED_PRESETS: EmbedPreset[] = [
-  {
-    label: "Ollama 本地",
-    provider_name: "Ollama 本地",
-    protocol: "openai",
-    base_url: "http://127.0.0.1:11434/v1",
-    model_id: "qwen3-embedding:0.6b",
-    dimensions: "1024",
-  },
-  {
-    label: "智谱 GLM",
-    provider_name: "智谱 GLM",
-    protocol: "openai",
-    base_url: "https://open.bigmodel.cn/api/paas/v4/embeddings",
-    model_id: "embedding-3",
-    dimensions: "1024",
-  },
-  {
-    label: "OpenAI",
-    provider_name: "OpenAI",
-    protocol: "openai",
-    base_url: "https://api.openai.com/v1",
-    model_id: "text-embedding-3-small",
-    dimensions: "1536",
-  },
-  {
-    label: "Google Gemini",
-    provider_name: "Google Gemini",
-    protocol: "gemini",
-    base_url: "https://generativelanguage.googleapis.com",
-    model_id: "gemini-embedding-001",
-    dimensions: "768",
-  },
-  {
-    label: "SiliconFlow",
-    provider_name: "SiliconFlow",
-    protocol: "openai",
-    base_url: "https://api.siliconflow.cn/v1",
-    model_id: "BAAI/bge-m3",
-    dimensions: "",
-  },
-  {
-    label: "本地哈希",
-    provider_name: "本地哈希",
-    protocol: "local_hash",
-    base_url: "",
-    model_id: "local_hash",
-    dimensions: "256",
-  },
-  {
-    label: "仅关键词", provider_name: "仅关键词检索", protocol: "disabled",
-    base_url: "", model_id: "disabled", dimensions: "",
-  },
-];
-
-interface RerankPreset {
-  label: string;
-  provider_name: string;
-  base_url: string;
-  model_id: string;
-}
-
-const RERANK_PRESETS: RerankPreset[] = [
-  {
-    label: "SiliconFlow",
-    provider_name: "SiliconFlow",
-    base_url: "https://api.siliconflow.cn/v1",
-    model_id: "BAAI/bge-reranker-v2-m3",
-  },
-  {
-    label: "Jina AI",
-    provider_name: "Jina AI",
-    base_url: "https://api.jina.ai/v1",
-    model_id: "jina-reranker-v2-base-multilingual",
-  },
-  {
-    label: "Cohere",
-    provider_name: "Cohere",
-    base_url: "https://api.cohere.com/v2",
-    model_id: "rerank-v3.5",
-  },
-  {
-    label: "本机 HTTP 服务",
-    provider_name: "本机 Rerank 服务",
-    base_url: "http://127.0.0.1:9997/v1",
-    model_id: "bge-reranker-v2-m3",
-  },
-];
 
 const PROTOCOL_LABEL: Record<LlmProtocol, string> = {
   openai: "OpenAI 兼容",
   anthropic: "Anthropic",
-  gemini: "Gemini",
+  gemini: "Google Gemini",
 };
 
 function sameService(previous: string, next: string): boolean {
@@ -261,9 +105,7 @@ export function ModelConfigPanel({
   const [capVision, setCapVision] = useState(false);
   const [capTools, setCapTools] = useState(true);
 
-  const [discovering, setDiscovering] = useState(false);
-  const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
-  const [discoverNote, setDiscoverNote] = useState<string | null>(null);
+
 
   const [testingLlm, setTestingLlm] = useState(false);
   const [llmTestResult, setLlmTestResult] = useState<LlmTestResult | null>(null);
@@ -282,9 +124,9 @@ export function ModelConfigPanel({
     registry?.embedding.base_url ?? "https://open.bigmodel.cn/api/paas/v4/embeddings",
   );
   const [embedApiKey, setEmbedApiKey] = useState("");
-  const [embedModelId, setEmbedModelId] = useState(registry?.embedding.model_id ?? "embedding-3");
+  const [embedModelId, setEmbedModelId] = useState(registry?.embedding.model_id ?? "");
   const [embedDimensions, setEmbedDimensions] = useState(
-    registry?.embedding.dimensions ? String(registry.embedding.dimensions) : "1024",
+    registry?.embedding.dimensions ? String(registry.embedding.dimensions) : "",
   );
   const [testingEmbed, setTestingEmbed] = useState(false);
   const [embedTestResult, setEmbedTestResult] = useState<EmbeddingTestResult | null>(null);
@@ -300,14 +142,14 @@ export function ModelConfigPanel({
   );
   const [rerankApiKey, setRerankApiKey] = useState("");
   const [rerankModelId, setRerankModelId] = useState(
-    registry?.rerank?.model_id || "BAAI/bge-reranker-v2-m3",
+    registry?.rerank?.model_id || "",
   );
   const [testingRerank, setTestingRerank] = useState(false);
   const [rerankTestResult, setRerankTestResult] = useState<RerankTestResult | null>(null);
   const [savingRerank, setSavingRerank] = useState(false);
   const [rerankFormError, setRerankFormError] = useState<string | null>(null);
   // A connection test can finish after its model, service or key has changed.
-  const revisions = useRef({ llm: 0, embed: 0, rerank: 0, discovery: 0 });
+  const revisions = useRef({ llm: 0, embed: 0, rerank: 0 });
 
   useEffect(() => {
     if (!registry) return;
@@ -335,15 +177,9 @@ export function ModelConfigPanel({
   );
 
   // 修改任一核心连接字段时立即清除上次测试票据，强制重新测试后才能保存
-  const invalidateLlmTest = (serviceChanged = false) => {
+  const invalidateLlmTest = () => {
     revisions.current.llm++;
     setTestingLlm(false);
-    if (serviceChanged) {
-      revisions.current.discovery++;
-      setDiscovering(false);
-      setDiscoveredModels([]);
-      setDiscoverNote(null);
-    }
     setLlmTestResult(null);
     setLlmFormError(null);
   };
@@ -364,7 +200,7 @@ export function ModelConfigPanel({
 
   const resetLlmForm = () => {
     setEditingModelId(null);
-    setEditingProviderId(undefined);
+    setEditingProviderId(registry?.providers.find(p => p.protocol === "openai" && p.base_url === "https://api.deepseek.com")?.id);
     setProviderName("DeepSeek");
     setProtocol("openai");
     setBaseUrl("https://api.deepseek.com");
@@ -374,7 +210,7 @@ export function ModelConfigPanel({
     setCapReasoning(true);
     setCapVision(false);
     setCapTools(true);
-    invalidateLlmTest(true);
+    invalidateLlmTest();
   };
 
   const openAddLlmForm = () => {
@@ -394,48 +230,10 @@ export function ModelConfigPanel({
     setCapReasoning(model.capabilities.reasoning);
     setCapVision(model.capabilities.vision);
     setCapTools(model.capabilities.tools);
-    invalidateLlmTest(true);
+    invalidateLlmTest();
     setShowLlmForm(true);
   };
 
-  const applyLlmPreset = (preset: LlmPreset) => {
-    if (protocol !== preset.protocol || !sameService(baseUrl, preset.base_url)) setApiKey("");
-    setEditingProviderId(undefined);
-    setProviderName(preset.provider_name);
-    setProtocol(preset.protocol);
-    setBaseUrl(preset.base_url);
-    setModelId(preset.sample_model);
-    setDisplayName(preset.sample_model);
-    invalidateLlmTest(true);
-  };
-
-  const handleDiscoverModels = async () => {
-    const revision = ++revisions.current.discovery;
-    setDiscovering(true);
-    setDiscoverNote(null);
-    setDiscoveredModels([]);
-    try {
-      const res = await discoverProviderModels({
-        ...(editingProviderId ? { provider_id: editingProviderId } : {}),
-        protocol,
-        base_url: baseUrl.trim(),
-        ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-      });
-      if (revision !== revisions.current.discovery) return;
-      setDiscoveredModels(res.models.slice(0, 24));
-      if (res.warning) {
-        setDiscoverNote(res.warning);
-      } else if (res.models.length === 0) {
-        setDiscoverNote("接口未返回模型列表，可直接手动填写模型 ID。");
-      } else {
-        setDiscoverNote(`已拉取 ${res.models.length} 个模型，点击下方标签可直接填入。`);
-      }
-    } catch (err) {
-      if (revision === revisions.current.discovery) setDiscoverNote(formatApiError(err, "拉取模型列表失败"));
-    } finally {
-      if (revision === revisions.current.discovery) setDiscovering(false);
-    }
-  };
 
   const handleTestLlm = async () => {
     const revision = ++revisions.current.llm;
@@ -522,15 +320,6 @@ export function ModelConfigPanel({
     }
   };
 
-  const applyEmbedPreset = (preset: EmbedPreset) => {
-    if (embedProtocol !== preset.protocol || !sameService(embedBaseUrl, preset.base_url)) setEmbedApiKey("");
-    setEmbedProtocol(preset.protocol);
-    setEmbedProviderName(preset.provider_name);
-    setEmbedBaseUrl(preset.base_url);
-    setEmbedModelId(preset.model_id);
-    setEmbedDimensions(preset.dimensions);
-    invalidateEmbedTest();
-  };
 
   const localIndex = embedProtocol === "local_hash" || embedProtocol === "disabled";
   const requestedDimension = embedDimensions.trim() ? Number(embedDimensions) : undefined;
@@ -589,13 +378,6 @@ export function ModelConfigPanel({
     }
   };
 
-  const applyRerankPreset = (preset: RerankPreset) => {
-    if (!sameService(rerankBaseUrl, preset.base_url)) setRerankApiKey("");
-    setRerankProviderName(preset.provider_name);
-    setRerankBaseUrl(preset.base_url);
-    setRerankModelId(preset.model_id);
-    invalidateRerankTest();
-  };
 
   const handleTestRerank = async () => {
     const revision = ++revisions.current.rerank;
@@ -808,7 +590,7 @@ export function ModelConfigPanel({
             <div className="v2-mc-form-card">
               <div className="v2-mc-form-head">
                 <span className="v2-mc-card-title">
-                  {editingModelId ? "编辑模型配置" : "添加自定义模型"}
+                  {editingModelId ? "编辑模型配置" : "添加模型"}
                 </span>
                 <button
                   type="button"
@@ -822,23 +604,42 @@ export function ModelConfigPanel({
                 </button>
               </div>
 
-              <div className="v2-mc-presets">
-                {LLM_PRESETS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    className={
-                      providerName === preset.provider_name && protocol === preset.protocol
-                        ? "v2-mc-preset active"
-                        : "v2-mc-preset"
-                    }
-                    onClick={() => applyLlmPreset(preset)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
+              <div className="v2-mc-grid-2">
+                <ServicePicker kind="llm" protocol={protocol} baseUrl={baseUrl} onSelect={p => {
+                  if (p.protocol === "disabled" || p.protocol === "local_hash") return;
+                  setApiKey("");
+                  const stored = registry?.providers.find(v => v.protocol === p.protocol && v.base_url === p.base_url);
+                  setEditingProviderId(stored?.id);
+                  setProviderName(stored?.name || p.provider_name);
+                  setProtocol(p.protocol);
+                  setBaseUrl(p.base_url);
+                  setModelId("");
+                  setDisplayName("");
+                  invalidateLlmTest();
+                }}/>
+              <label className="v2-mc-field">
+                <span className="v2-mc-label">
+                  API Key
+                </span>
+                <input
+                  type="password"
+                  className="v2-mc-input"
+                  value={apiKey}
+                  autoComplete="off"
+                  onChange={(event) => {
+                    setApiKey(event.target.value);
+                    invalidateLlmTest();
+                  }}
+                  placeholder={
+                    editingProvider?.has_api_key && editingProvider.protocol === protocol && sameService(editingProvider.base_url, baseUrl)
+                      ? "留空沿用当前服务的密钥"
+                      : "输入 API Key（本地 Ollama 可留空）"
+                  }
+                />
+              </label>
               </div>
-
+              <details className="v2-provider-options" open={!findService("llm", baseUrl, protocol) || undefined}>
+                <summary>连接设置 · {PROTOCOL_LABEL[protocol]}</summary>
               <div className="v2-mc-proto-row">
                 <span className="v2-mc-label">接口协议格式</span>
                 <div className="v2-seg-pills">
@@ -850,8 +651,8 @@ export function ModelConfigPanel({
                       onClick={() => {
                         if (protocol === p) return;
                         setApiKey("");
-                        setProtocol(p);
-                        invalidateLlmTest(true);
+                        setEditingProviderId(undefined); setModelId(""); setProtocol(p);
+                        invalidateLlmTest();
                       }}
                     >
                       {PROTOCOL_LABEL[p]}
@@ -879,63 +680,23 @@ export function ModelConfigPanel({
                     className="v2-mc-input"
                     value={baseUrl}
                     onChange={(event) => {
-                      if (!sameService(baseUrl, event.target.value)) setApiKey("");
+                      setEditingProviderId(undefined); setApiKey("");
                       setBaseUrl(event.target.value);
-                      invalidateLlmTest(true);
+                      invalidateLlmTest();
                     }}
                     placeholder="https://api.deepseek.com"
                   />
                 </label>
               </div>
-
-              <label className="v2-mc-field">
-                <span className="v2-mc-label">
-                  API Key（保存在本机，输入后隐藏）
-                </span>
-                <input
-                  type="password"
-                  className="v2-mc-input"
-                  value={apiKey}
-                  autoComplete="off"
-                  onChange={(event) => {
-                    setApiKey(event.target.value);
-                    invalidateLlmTest(true);
-                  }}
-                  placeholder={
-                    editingProvider?.has_api_key && editingProvider.protocol === protocol && sameService(editingProvider.base_url, baseUrl)
-                      ? "留空沿用当前服务的密钥"
-                      : "输入 API Key（本地 Ollama 可留空）"
-                  }
-                />
-              </label>
-
-              <div className="v2-mc-grid-2">
-                <label className="v2-mc-field">
-                  <span className="v2-mc-label">模型 ID（请求参数 model）</span>
-                  <div className="v2-mc-input-group">
-                    <input
-                      type="text"
-                      className="v2-mc-input"
-                      value={modelId}
-                      onChange={(event) => {
-                        const next = event.target.value;
-                        setModelId(next);
-                        if (!displayName || displayName === modelId) setDisplayName(next);
-                        invalidateLlmTest();
-                      }}
-                      placeholder="如 deepseek-v4-pro / claude-sonnet-4-5"
-                    />
-                    <button
-                      type="button"
-                      className="v2-btn-quiet"
-                      disabled={discovering || !baseUrl.trim()}
-                      onClick={() => void handleDiscoverModels()}
-                    >
-                      {discovering ? "拉取中…" : "拉取列表"}
-                    </button>
-                  </div>
-                </label>
-
+              </details>
+              <ModelDirectory kind="llm" baseUrl={baseUrl} protocol={protocol} apiKey={apiKey} providerId={editingProviderId}
+                hasKey={Boolean(editingProvider?.has_api_key && editingProvider.protocol === protocol && sameService(editingProvider.base_url, baseUrl))}
+                value={modelId} onChange={id => {
+                  if (displayName === modelId) setDisplayName("");
+                  setModelId(id); invalidateLlmTest();
+                }}/>
+              <details className="v2-provider-options">
+                <summary>显示名称与模型能力</summary>
                 <label className="v2-mc-field">
                   <span className="v2-mc-label">展示名称</span>
                   <input
@@ -943,31 +704,9 @@ export function ModelConfigPanel({
                     className="v2-mc-input"
                     value={displayName}
                     onChange={(event) => setDisplayName(event.target.value)}
-                    placeholder="如 DeepSeek V4 Pro"
+                    placeholder="默认使用模型 ID"
                   />
                 </label>
-              </div>
-
-              {discoverNote ? <div className="v2-mc-hint">{discoverNote}</div> : null}
-              {discoveredModels.length > 0 ? (
-                <div className="v2-mc-chip-pool">
-                  {discoveredModels.map((id) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className={modelId === id ? "v2-mc-chip active" : "v2-mc-chip"}
-                      onClick={() => {
-                        setModelId(id);
-                        setDisplayName(id);
-                        invalidateLlmTest();
-                      }}
-                    >
-                      {id}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-
               <div className="v2-mc-caps-row">
                 <span className="v2-mc-label">模型能力标签</span>
                 <label className="v2-mc-check">
@@ -995,6 +734,7 @@ export function ModelConfigPanel({
                   <span>工具调用</span>
                 </label>
               </div>
+              </details>
 
               {llmTestResult ? (
                 <div
@@ -1049,7 +789,7 @@ export function ModelConfigPanel({
           <div className="v2-mc-list">
             {verifiedModels.length === 0 ? (
               <div className="v2-mc-empty-box">
-                尚未配置已验证的大语言模型。点击上方「新增模型」，填写任意 OpenAI / Anthropic / Gemini 兼容配置并测试通过即可使用。
+                点击「新增模型」，选择服务商并粘贴密钥。选好模型后，测试连接并保存。
               </div>
             ) : (
               verifiedModels.map((model) => {
@@ -1115,29 +855,51 @@ export function ModelConfigPanel({
           {registry && <EmbeddingStatusCard key={registry.embedding.updated_at}
             saved={registry.embedding} partitions={partitions} onOpenPartition={onOpenPartition} />}
           <fieldset className="v2-mc-form-card mc-embed-form" disabled={savingEmbed} aria-label="选择检索方式">
-            <div className="v2-mc-presets">
-              {EMBED_PRESETS.filter(p => p.protocol === "openai" || p.protocol === "gemini").map(preset => (
-                <button key={preset.label} type="button"
-                  className={embedProtocol === preset.protocol && embedBaseUrl === preset.base_url &&
-                    embedModelId === preset.model_id ? "v2-mc-preset active" : "v2-mc-preset"}
-                  onClick={() => applyEmbedPreset(preset)}>{preset.label}</button>
-              ))}
-            </div>
-            <div className="v2-mc-proto-row">
-              <span className="v2-mc-label">检索方式</span>
-              <div className="v2-seg-pills">
-                {([["openai", "OpenAI 兼容"], ["gemini", "Gemini"], ["local_hash", "本地哈希"], ["disabled", "仅关键词"]] as const)
-                  .map(([p, label]) => (
-                    <button key={p} type="button" aria-pressed={embedProtocol === p}
-                      className={embedProtocol === p ? "v2-seg-pill active" : "v2-seg-pill"}
-                      onClick={() => {
-                        if (p !== embedProtocol) applyEmbedPreset(EMBED_PRESETS.find(item => item.protocol === p)!);
-                      }}>{label}</button>
-                  ))}
-              </div>
+            <div className="v2-mc-grid-2">
+              <ServicePicker kind="embedding" protocol={embedProtocol} baseUrl={embedBaseUrl} onSelect={p => {
+                if (p.protocol === "anthropic") return;
+                setEmbedApiKey(""); setEmbedProviderName(p.provider_name);
+                setEmbedProtocol(p.protocol); setEmbedBaseUrl(p.base_url);
+                setEmbedModelId(p.protocol === "local_hash" || p.protocol === "disabled" ? p.protocol : "");
+                setEmbedDimensions(p.protocol === "local_hash" ? "256" : "");
+                invalidateEmbedTest();
+              }}/>
+              {!localIndex && (
+                <label className="v2-mc-field">
+                  <span className="v2-mc-label">API Key</span>
+                  <input
+                    type="password"
+                    className="v2-mc-input"
+                    value={embedApiKey}
+                    autoComplete="off"
+                    onChange={(event) => {
+                      setEmbedApiKey(event.target.value);
+                      invalidateEmbedTest();
+                    }}
+                    placeholder={
+                      registry?.embedding.has_api_key && embedProtocol === registry.embedding.protocol &&
+                        sameService(registry.embedding.base_url, embedBaseUrl)
+                        ? `留空沿用 ${registry.embedding.api_key_masked}`
+                        : "输入 Embedding API Key（本地 Ollama 可留空）"
+                    }
+                  />
+                </label>
+              )}
             </div>
             {!localIndex ? (
               <>
+                <details className="v2-provider-options" open={!findService("embedding", embedBaseUrl, embedProtocol) || undefined}>
+                  <summary>连接设置与向量维度</summary>
+                  <label className="v2-mc-field">
+                    <span className="v2-mc-label">接口格式</span>
+                    <select className="v2-mc-select" value={embedProtocol} onChange={e => {
+                      setEmbedApiKey(""); setEmbedModelId(""); setEmbedDimensions("");
+                      setEmbedProtocol(e.target.value === "gemini" ? "gemini" : "openai"); invalidateEmbedTest();
+                    }}>
+                      <option value="openai">OpenAI 兼容</option>
+                      <option value="gemini">Google Gemini</option>
+                    </select>
+                  </label>
                 <div className="v2-mc-grid-2">
                   <label className="v2-mc-field">
                     <span className="v2-mc-label">提供商名称</span>
@@ -1157,7 +919,7 @@ export function ModelConfigPanel({
                       className="v2-mc-input"
                       value={embedBaseUrl}
                       onChange={(event) => {
-                        if (!sameService(embedBaseUrl, event.target.value)) setEmbedApiKey("");
+                        setEmbedApiKey("");
                         setEmbedBaseUrl(event.target.value);
                         invalidateEmbedTest();
                       }}
@@ -1165,42 +927,6 @@ export function ModelConfigPanel({
                     />
                   </label>
                 </div>
-
-                <label className="v2-mc-field">
-                  <span className="v2-mc-label">API Key（仅保存在本机）</span>
-                  <input
-                    type="password"
-                    className="v2-mc-input"
-                    value={embedApiKey}
-                    autoComplete="off"
-                    onChange={(event) => {
-                      setEmbedApiKey(event.target.value);
-                      invalidateEmbedTest();
-                    }}
-                    placeholder={
-                      registry?.embedding.has_api_key && embedProtocol === registry.embedding.protocol &&
-                        sameService(registry.embedding.base_url, embedBaseUrl)
-                        ? `留空沿用 ${registry.embedding.api_key_masked}`
-                        : "输入 Embedding API Key（本地 Ollama 可留空）"
-                    }
-                  />
-                </label>
-
-                <div className="v2-mc-grid-2">
-                  <label className="v2-mc-field">
-                    <span className="v2-mc-label">Embedding 模型 ID</span>
-                    <input
-                      type="text"
-                      className="v2-mc-input"
-                      value={embedModelId}
-                      onChange={(event) => {
-                        setEmbedModelId(event.target.value);
-                        invalidateEmbedTest();
-                      }}
-                      placeholder="如 embedding-3 / text-embedding-3-small"
-                    />
-                  </label>
-
                   <label className="v2-mc-field">
                     <span className="v2-mc-label">向量维度（留空由测试自动探测）</span>
                     <input
@@ -1215,7 +941,13 @@ export function ModelConfigPanel({
                       placeholder="自动探测"
                     />
                   </label>
-                </div>
+                </details>
+                <ModelDirectory kind="embedding" baseUrl={embedBaseUrl} protocol={embedProtocol === "gemini" ? "gemini" : "openai"}
+                  apiKey={embedApiKey} hasKey={Boolean(registry?.embedding.has_api_key &&
+                    registry.embedding.protocol === embedProtocol && sameService(registry.embedding.base_url, embedBaseUrl))}
+                  value={embedModelId} onChange={id => {
+                    setEmbedModelId(id); setEmbedDimensions(""); invalidateEmbedTest();
+                  }}/>
               </>
             ) : (
               <div className="v2-mc-hint">
@@ -1333,21 +1065,32 @@ export function ModelConfigPanel({
           </div>
 
           <div className="v2-mc-form-card">
-            <div className="v2-mc-presets">
-              {RERANK_PRESETS.map((preset) => (
-                <button
-                  key={preset.label}
-                  type="button"
-                  className={
-                    rerankProviderName === preset.provider_name ? "v2-mc-preset active" : "v2-mc-preset"
+            <div className="v2-mc-grid-2">
+              <ServicePicker kind="rerank" baseUrl={rerankBaseUrl} protocol="openai" onSelect={p => {
+                setRerankApiKey(""); setRerankProviderName(p.provider_name);
+                setRerankBaseUrl(p.base_url); setRerankModelId(""); invalidateRerankTest();
+              }}/>
+              <label className="v2-mc-field">
+                <span className="v2-mc-label">API Key</span>
+                <input
+                  type="password"
+                  className="v2-mc-input"
+                  autoComplete="off"
+                  value={rerankApiKey}
+                  onChange={(e) => {
+                    setRerankApiKey(e.target.value);
+                    invalidateRerankTest();
+                  }}
+                  placeholder={
+                    registry?.rerank?.has_api_key && sameService(registry.rerank.base_url, rerankBaseUrl)
+                      ? `留空沿用 ${registry.rerank.api_key_masked}`
+                      : "输入重排服务 API Key"
                   }
-                  onClick={() => applyRerankPreset(preset)}
-                >
-                  {preset.label}
-                </button>
-              ))}
+                />
+              </label>
             </div>
-
+            <details className="v2-provider-options" open={!findService("rerank", rerankBaseUrl, "openai") || undefined}>
+              <summary>重排服务设置</summary>
             <div className="v2-mc-grid-2">
               <label className="v2-mc-field">
                 <span className="v2-mc-label">提供商名称</span>
@@ -1367,7 +1110,7 @@ export function ModelConfigPanel({
                   className="v2-mc-input"
                   value={rerankBaseUrl}
                   onChange={(e) => {
-                    if (!sameService(rerankBaseUrl, e.target.value)) setRerankApiKey("");
+                    setRerankApiKey("");
                     setRerankBaseUrl(e.target.value);
                     invalidateRerankTest();
                   }}
@@ -1375,41 +1118,10 @@ export function ModelConfigPanel({
                 />
               </label>
             </div>
-
-            <div className="v2-mc-grid-2">
-              <label className="v2-mc-field">
-                <span className="v2-mc-label">重排模型 ID</span>
-                <input
-                  type="text"
-                  className="v2-mc-input"
-                  value={rerankModelId}
-                  onChange={(e) => {
-                    setRerankModelId(e.target.value);
-                    invalidateRerankTest();
-                  }}
-                  placeholder="如 BAAI/bge-reranker-v2-m3"
-                />
-              </label>
-
-              <label className="v2-mc-field">
-                <span className="v2-mc-label">API Key（仅存本机，本机回环可留空）</span>
-                <input
-                  type="password"
-                  className="v2-mc-input"
-                  autoComplete="off"
-                  value={rerankApiKey}
-                  onChange={(e) => {
-                    setRerankApiKey(e.target.value);
-                    invalidateRerankTest();
-                  }}
-                  placeholder={
-                    registry?.rerank?.has_api_key && sameService(registry.rerank.base_url, rerankBaseUrl)
-                      ? `留空沿用 ${registry.rerank.api_key_masked}`
-                      : "输入重排服务 API Key"
-                  }
-                />
-              </label>
-            </div>
+            </details>
+            <ModelDirectory kind="rerank" baseUrl={rerankBaseUrl} protocol="openai" apiKey={rerankApiKey}
+              hasKey={Boolean(registry?.rerank?.has_api_key && sameService(registry.rerank.base_url, rerankBaseUrl))}
+              value={rerankModelId} onChange={id => { setRerankModelId(id); invalidateRerankTest(); }}/>
 
             {rerankTestResult ? (
               <div

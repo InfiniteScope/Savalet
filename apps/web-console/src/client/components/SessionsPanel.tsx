@@ -94,9 +94,7 @@ export function SessionsPanel({
   if (!canManage) {
     return (
       <p className="drawer-empty">
-        需要主人身份才能查看与保存历史对话。
-        <br />
-        公开访客对话仅在当前页面有效，不写入本机持久化存储。
+        登录后可查看与保存历史对话。
       </p>
     );
   }

@@ -298,7 +298,7 @@ export function InstructionsSettingsPanel({
       <div className="v2-harness-banner">
         <strong>主人独占隔离 · 不可覆写安全红线</strong>
         <span>
-          此处规则仅对已鉴权的主人会话生效，追加于内核安全底线之后；公开访客视图永远完全隔离，不会读取你的个人指令。
+          这些指令用于你的对话，不能更改工具的权限。
         </span>
       </div>
 
@@ -889,6 +889,7 @@ export function OrchestrationSettingsPanel({
 // ============================================================================
 
 type ClientKey =
+  | "generic"
   | "antigravity"
   | "claude-code"
   | "opencode"
@@ -917,6 +918,12 @@ const INTEROP_CLIENTS: ReadonlyArray<{
   configPath: string;
   skillPath: string;
 }> = [
+  {
+    id: "generic",
+    label: "其他客户端",
+    configPath: "客户端的 MCP 设置",
+    skillPath: "<客户端技能目录>/savalet-context/SKILL.md",
+  },
   {
     id: "antigravity",
     label: "Antigravity",
@@ -1077,7 +1084,8 @@ const AGENT_STATUS_LABEL: Record<AgentInstallComponentState, string> = {
   installed: "已配置",
   outdated: "可更新",
   missing: "未配置",
-  invalid_config: "配置异常",
+  invalid_config: "需检查",
+  manual: "手动配置",
 };
 
 const ACTION_LABEL: Record<string, string> = {
@@ -1098,12 +1106,16 @@ export function InteropSettingsPanel({
   onNotify,
 }: InteropSettingsPanelProps) {
   const [mode, setMode] = useState<InteropModeKey>("cli-skill");
-  const [client, setClient] = useState<ClientKey>("opencode");
+  const [client, setClient] = useState<ClientKey>("generic");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // 一键扫描并无损接入本机 Agent 向导状态（仅本地版）
   const [detectedAgents, setDetectedAgents] = useState<DetectedLocalAgent[]>([]);
   const [detectionError, setDetectionError] = useState(false);
+  const [lookup, setLookup] = useState("");
+  const [lastLookup, setLastLookup] = useState("");
+  const [clients, setClients] = useState<Awaited<ReturnType<typeof detectLocalAgentsApi>>>();
+  const scanRevision = useRef(0);
   const [detectingAgents, setDetectingAgents] = useState<boolean>(false);
   const [selectedAgents, setSelectedAgents] = useState<LocalAgentId[]>([]);
   const [feature, setFeature] = useState<"tools" | "read" | "remove">("tools");
@@ -1115,6 +1127,8 @@ export function InteropSettingsPanel({
   const [wizardApplying, setWizardApplying] = useState<boolean>(false);
   const [wizardApplied, setWizardApplied] = useState<AgentInstallApplyResponse | null>(null);
   const showTools = feature === "tools";
+  const availableAgents = detectedAgents.filter(a => (a.detected || (feature === "remove" &&
+    (a.preferences_status === "installed" || a.preferences_status === "outdated"))) && (showTools || a.preferences_status));
   const install: AgentInstallRequest = {
     agents: selectedAgents,
     install_skill: showTools && installSkill,
@@ -1127,21 +1141,29 @@ export function InteropSettingsPanel({
   const changedFiles = wizardPreview ? wizardPreview.summary.total_files -
     wizardPreview.summary.unchanged_count - wizardPreview.summary.error_count : 0;
 
-  const scanLocalAgents = useCallback(async () => {
+  const scanLocalAgents = useCallback(async (command = "") => {
     if (authMode !== "local") return;
+    const revision = ++scanRevision.current;
     setDetectingAgents(true);
     setWizardError("");
     setDetectionError(false);
     setWizardPreview(null);
     setWizardApplied(null);
     try {
-      const res = await detectLocalAgentsApi();
+      const res = await detectLocalAgentsApi(command);
+      if (revision !== scanRevision.current) return;
+      setClients(res);
+      setLastLookup(command);
       setDetectedAgents(res.agents);
-      setSelectedAgents(prev => prev.filter(id => res.agents.some(a => a.id === id)));
+      setSelectedAgents(prev => prev.filter(id => res.agents.some(a => a.id === id && a.detected)));
     } catch {
+      if (revision !== scanRevision.current) return;
       setDetectionError(true);
+      setDetectedAgents([]);
+      setSelectedAgents([]);
+      setClients(undefined);
     } finally {
-      setDetectingAgents(false);
+      if (revision === scanRevision.current) setDetectingAgents(false);
     }
   }, [authMode]);
 
@@ -1197,8 +1219,10 @@ export function InteropSettingsPanel({
   const activeClient = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
   const snippet = useMemo(
     () =>
-      buildClientSnippet(client, mode, mcpEndpoint),
-    [client, mode, mcpEndpoint],
+      client === "generic" && mode === "stdio" && clients?.stdio
+        ? JSON.stringify({ mcpServers: { savalet: clients.stdio } }, null, 2)
+        : buildClientSnippet(client, mode, mcpEndpoint),
+    [client, mode, mcpEndpoint, clients?.stdio],
   );
 
   async function handleCopy(id: string, value: string, label: string) {
@@ -1269,10 +1293,13 @@ export function InteropSettingsPanel({
                 ? "添加只读 prefs 服务，让客户端按任务获取生效偏好。可能发送给远程模型。已安装的其他工具不受影响。"
                 : "只移除 Savalet 添加的 prefs 接入项。保留本地画像、知识库和其他工具。"}
           </div>
+          {!availableAgents.length && !detectingAgents && !detectionError && <p className="v2-setting-desc">
+            {showTools ? "未找到可自动接入的客户端。可按启动命令查找，或复制下方配置。" : "未找到支持独立偏好服务的客户端。"}
+          </p>}
           <div className="v2-wizard-agent-grid">
-            {detectedAgents.filter(agent => showTools || agent.preferences_status).map((agent) => {
+            {availableAgents.map((agent) => {
               const checked = selectedAgents.includes(agent.id);
-              const needInit = !agent.detected && (!showTools || agent.id === "dsh-headless" || agent.id === "deepseek-harness");
+              const needInit = !showTools && (agent.preferences_status === "invalid_config" || agent.preferences_status === "manual");
               return (
                 <button
                   key={agent.id}
@@ -1284,6 +1311,7 @@ export function InteropSettingsPanel({
                         ? "v2-wizard-agent-card detected"
                         : "v2-wizard-agent-card"
                   }
+                  title={agent.executable ?? agent.description}
                   disabled={wizardBusy || detectingAgents || needInit}
                   aria-pressed={checked}
                   onClick={() => toggleAgentSelection(agent.id)}
@@ -1296,7 +1324,7 @@ export function InteropSettingsPanel({
                       <strong>{agent.name}</strong>
                     </span>
                     <span className={agent.detected ? "v2-pill-tag confirmed" : "v2-pill-tag"}>
-                      {agent.detected ? "已检测到" : needInit ? "请先启动客户端" : "未检测到"}
+                      {agent.detected ? "已找到程序" : "仅剩配置"}
                     </span>
                   </span>
                   {showTools ? <span className="v2-wizard-agent-pills">
@@ -1321,11 +1349,35 @@ export function InteropSettingsPanel({
                   </span> : <span className="v2-setting-desc">
                     prefs · {agent.preferences_status === "outdated" ? "可切换为只读" : AGENT_STATUS_LABEL[agent.preferences_status ?? "missing"]}
                   </span>}
+                  {agent.issue && <span className="v2-setting-desc">{agent.issue}</span>}
                 </button>
               );
             })}
           </div>
 
+          {showTools && <div className="v2-agent-discovery">
+            <div className="v2-st-section-head">
+              <strong>其他客户端</strong>
+              {clients?.stdio && <button type="button" className="v2-btn-pill"
+                onClick={() => void handleCopy("client-stdio", JSON.stringify({ mcpServers: { savalet: clients.stdio } }, null, 2), "本机 MCP 配置")}>
+                <CopyIcon width={14} height={14}/>{copiedId === "client-stdio" ? "已复制" : "复制本机 MCP 配置"}
+              </button>}
+            </div>
+            <span className="v2-setting-desc">用启动命令确认程序是否在 PATH 中。其他客户端可手动接入，扫描不会执行命令。</span>
+            <form className="v2-agent-search" onSubmit={event => { event.preventDefault(); void scanLocalAgents(lookup.trim()); }}>
+              <input className="text-input" aria-label="查找客户端命令" placeholder="输入命令名，如 aider" maxLength={64}
+                value={lookup} onChange={e => setLookup(e.target.value)} />
+              <button type="submit" className="v2-btn-pill" disabled={wizardBusy || detectingAgents || !/^[a-z0-9][a-z0-9._+-]{0,63}$/i.test(lookup.trim())}>查找</button>
+            </form>
+            {clients && lastLookup && <span role="status" className="v2-setting-desc">{lastLookup} · {
+              [...clients.agents, ...clients.candidates].some(c => c.executable?.split(/[\\/]/).pop()?.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase() === lastLookup.toLowerCase())
+                ? "已找到程序" : "未在搜索路径中找到"}</span>}
+            {clients?.candidates.map(c => <div key={c.name} className="v2-agent-found"><strong>{c.name}</strong><code title={c.executable}>{c.executable}</code></div>)}
+            {detectedAgents.some(a => a.config_only) && <details>
+              <summary>未找到程序的旧配置</summary>
+              <span className="v2-setting-desc">{detectedAgents.filter(a => a.config_only).map(a => a.name).join("、")}。仅保留配置记录，不计入可用客户端。</span>
+            </details>}
+          </div>}
           <div className="v2-wizard-controls">
             {showTools ? <div className="v2-wizard-checks">
               <label className="v2-wizard-opt">
@@ -2020,6 +2072,40 @@ export function StorageSettingsPanel({
 
   return (
     <div className="v2-settings-pane">
+      {/* 数据位置 */}
+      {overview ? (
+        <section className="v2-st-section">
+          <div className="v2-st-section-head">
+            <h4>当前数据位置</h4>
+          </div>
+          <p className="v2-setting-desc">对话、偏好与索引保存在当前数据目录。安装版和源码开发版默认使用不同目录，切换版本不会自动迁移数据。</p>
+          <div className="v2-st-list-card">
+            {(
+              [
+                { key: "data_dir", label: "对话与设置", path: overview.data_dir },
+                { key: "sqlite_path", label: "SQLite 索引与向量库", path: overview.sqlite_path },
+                ...(overview.config_path
+                  ? [{ key: "config_path", label: "本地运行配置文件", path: overview.config_path }]
+                  : []),
+              ] as const
+            ).map((loc) => (
+              <div key={loc.key} className="v2-st-loc-row">
+                <div className="v2-st-loc-info">
+                  <div className="v2-st-row-title">{loc.label}</div>
+                  <div className="v2-st-loc-path">{loc.path}</div>
+                </div>
+                <button
+                  type="button"
+                  className="v2-btn-pill compact"
+                  onClick={() => void handleCopyLocation(loc.key, loc.path)}
+                >
+                  {copiedPath === loc.key ? "已复制" : "复制路径"}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
       {/* 默认笔记目录（双层写策略·第 1 层：不打扰用户现有代码与论文目录） */}
       {defaultNotes ? (
         <section className="v2-st-card v2-notes-dir-card">
@@ -2319,39 +2405,7 @@ export function StorageSettingsPanel({
         )}
       </section>
 
-      {/* 数据位置 */}
-      {overview ? (
-        <section className="v2-st-section">
-          <div className="v2-st-section-head">
-            <h4>本机数据位置</h4>
-          </div>
-          <div className="v2-st-list-card">
-            {(
-              [
-                { key: "data_dir", label: "Savalet 运行数据目录", path: overview.data_dir },
-                { key: "sqlite_path", label: "SQLite 索引与向量库", path: overview.sqlite_path },
-                ...(overview.config_path
-                  ? [{ key: "config_path", label: "本地运行配置文件", path: overview.config_path }]
-                  : []),
-              ] as const
-            ).map((loc) => (
-              <div key={loc.key} className="v2-st-loc-row">
-                <div className="v2-st-loc-info">
-                  <div className="v2-st-row-title">{loc.label}</div>
-                  <div className="v2-st-loc-path">{loc.path}</div>
-                </div>
-                <button
-                  type="button"
-                  className="v2-btn-pill compact"
-                  onClick={() => void handleCopyLocation(loc.key, loc.path)}
-                >
-                  {copiedPath === loc.key ? "已复制" : "复制路径"}
-                </button>
-              </div>
-            ))}
-          </div>
-        </section>
-      ) : null}
+
 
       {/* 安全维护操作 */}
       <section className="v2-st-section">

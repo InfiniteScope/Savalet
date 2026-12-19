@@ -338,7 +338,7 @@ function describeError(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     if (error.detail) return error.detail;
     if (error.code === "AUTH_REQUIRED") return "需要主人权限才能执行此操作，请先完成鉴权。";
-    if (error.code === "RATE_LIMITED") return "请求过于频繁或已达访客预算上限，请稍后再试。";
+    if (error.code === "RATE_LIMITED") return "请求过于频繁或已达用量上限，请稍后再试。";
     if (error.code === "SCOPE_FORBIDDEN") return "请求超出了当前允许访问的作用域。";
     if (error.code === "PATH_FORBIDDEN") return "该路径不在允许的受控工作区边界内（禁止家目录与磁盘根）。";
     if (error.code === "INVALID_MODEL_OVERRIDE") return "指定的模型不在当前允许的白名单内。";
@@ -2067,7 +2067,7 @@ export function App() {
           setView("owner");
           setRightTab("knowledge");
           setLoginOpen(false);
-          showToast("已通过兼容模式验证为主人工作台。");
+          showToast("登录成功");
         } catch (error) {
           clearLegacyToken();
           throw new Error(describeError(error, "Token 校验失败"));
@@ -2081,7 +2081,7 @@ export function App() {
         setView("owner");
         setRightTab("knowledge");
         setLoginOpen(false);
-        showToast("已登录为主人工作台。");
+        showToast("登录成功");
       } catch (error) {
         throw new Error(describeError(error, "主人登录失败"));
       }
@@ -3160,7 +3160,7 @@ export function App() {
               ? activePartition.name
               : ownerView
                 ? "全部知识库"
-                : "公开博客";
+                : "公开问答";
   const crumbSecondary =
     centerView === "chat"
       ? activeSessionSummary?.title ||
@@ -3169,11 +3169,13 @@ export function App() {
           : (language === "en" ? "New Chat" : "新会话"))
       : "";
 
-  const fastModelName = health?.llm?.fast_model ?? "deepseek-flash";
-  const mainModelName = health?.llm?.main_model ?? "deepseek-v4-pro";
+  const fastModelName = health?.llm?.fast_model || (language === "en" ? "Fast" : "简单任务");
+  const mainModelName = health?.llm?.main_model || (language === "en" ? "Main" : "复杂任务");
   const loginDialogMode: "server" | "legacy" | "local" =
     authMode === "legacy" ? "legacy" : authMode === "local" ? "local" : "server";
 
+  const publicAccess = !health?.desktop_host && health?.plugins?.some(p => p.id === "blog-public" && p.enabled) === true;
+  const needsLogin = !ownerView && !publicAccess;
   const authPrimaryLabel = !authReady
     ? (language === "en" ? "Authenticating…" : "正在鉴权…")
     : ownerView
@@ -3184,10 +3186,10 @@ export function App() {
   const authSubLabel = ownerView
     ? authMode === "local"
       ? t(language, "nav.localAutoAuth")
-      : (language === "en" ? "Signed in · Switch to guest preview" : "已认证 · 点击切换访客预览")
+      : publicAccess ? (language === "en" ? "Preview public site" : "预览公开问答") : (language === "en" ? "Signed in" : "已登录")
     : (language === "en" ? "Read-only · Public posts only" : "严格只读 · 仅公开文章");
 
-  if (publicAtlasRoute) {
+  if (publicAtlasRoute && publicAccess) {
     return (
       <div className="v2-shell atlas-public-shell">
         <header className="v2-topbar">
@@ -3217,7 +3219,7 @@ export function App() {
                   setCenterView("atlas");
                 }}
               >
-                返回主人工作台
+                返回工作台
               </button>
             ) : null}
             <button
@@ -3294,7 +3296,7 @@ export function App() {
 
           <div className="v2-topbar-sep" />
 
-          <div className="v2-breadcrumb">
+          {!needsLogin && <div className="v2-breadcrumb">
             <span className="v2-breadcrumb-part">
               {crumbPrimary === "全部知识库" ? t(language, "nav.allKb") : crumbPrimary}
             </span>
@@ -3304,7 +3306,7 @@ export function App() {
                 <span className="v2-breadcrumb-title">{crumbSecondary}</span>
               </>
             ) : null}
-          </div>
+          </div>}
         </div>
 
         <div className="v2-topbar-drag-fill" aria-hidden="true" />
@@ -3456,7 +3458,18 @@ export function App() {
       </header>
 
       {/* ==================== 3-COLUMN BREATHING WORKBENCH ==================== */}
-      <div className={workbenchClass} ref={workbenchRef}>
+      {needsLogin ? (
+        <main className="v2-login-required">
+          <SavaletMark width={40} height={40} />
+          <p role="status">{!authReady || !healthChecked
+            ? (language === "en" ? "Connecting…" : "正在连接…")
+            : !health ? (language === "en" ? "Service unavailable" : "暂时无法连接服务")
+            : (language === "en" ? "Sign in to open your workspace." : "登录后即可打开个人空间。")}</p>
+          {authReady && healthChecked && (canLogin && health
+            ? <button type="button" className="v2-btn-pill" onClick={() => setLoginOpen(true)}>{t(language, "topbar.ownerLogin")}</button>
+            : <button type="button" className="v2-btn-pill" onClick={() => window.location.reload()}>{language === "en" ? "Retry" : "重试"}</button>)}
+        </main>
+      ) : <div className={workbenchClass} ref={workbenchRef}>
         {/* LEFT SIDEBAR: Owner full workbench (auto-hidden for Public Guest) */}
         <aside className="v2-left-rail" aria-label="对话与工作台导航" inert={!showLeftSidebar}
           onClick={event => {
@@ -3728,12 +3741,13 @@ export function App() {
             <button
               type="button"
               className="v2-identity-btn"
-              title="点击切换「公开访客」只读视角预览"
+              title={publicAccess ? "预览公开问答" : t(language, "nav.settings")}
               onClick={() => {
+                if (!publicAccess) { openSettingsAt("storage"); return; }
                 setView("guest");
                 setCenterView("chat");
                 setRightTab("evidence");
-                showToast("已切换至公开访客只读视图预览");
+                showToast("正在预览公开问答");
               }}
             >
               <span className="v2-identity-meta">
@@ -4012,7 +4026,7 @@ export function App() {
                                       <div className="v2-msg-foot-meta">
                                         <span className="v2-muted-caption">
                                           {usageText(message.usage) ||
-                                            (serverRole === "owner" ? "主人工作台" : "公开访客")}
+                                            (serverRole === "owner" ? "个人对话" : "只读对话")}
                                         </span>
                                         {ownerView && message.escalatedToWork ? (
                                           <span
@@ -4214,6 +4228,7 @@ export function App() {
 
           {centerView === "atlas" && ownerView ? (
             <AtlasView
+              publicAccess={publicAccess}
               audience="owner"
               onBackToChat={() => setCenterView("chat")}
               onAskAboutTopic={handleAskFromAtlas}
@@ -4224,6 +4239,7 @@ export function App() {
 
           {centerView === "annotations" && ownerView ? (
             <AnnotationsView
+              publicAccess={publicAccess}
               onBackToChat={() => setCenterView("chat")}
               onStatsLoaded={setAnnotationStats}
               onNotify={showToast}
@@ -4393,7 +4409,7 @@ export function App() {
         </aside>
         {compact && (showLeftSidebar || rightOpen) && <button type="button" className="v2-drawer-backdrop"
           aria-label={language === "en" ? "Close sidebar" : "收起侧栏"} onClick={() => setDrawer(null)}/>}
-      </div>
+      </div>}
 
       {/* ==================== HAND-DRAWN CITATION GUIDE OVERLAY ==================== */}
       <CitationGuideOverlay

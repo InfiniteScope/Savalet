@@ -228,6 +228,7 @@ import {
   AgentPreviewChanged,
   applyLocalAgentInstall,
   detectLocalAgents,
+  scanLocalClients,
   previewLocalAgentInstall,
   SUPPORTED_LOCAL_AGENT_IDS,
   type AgentInstallRequest,
@@ -2106,6 +2107,7 @@ export async function createSavaletServer(
     const owner = auth.authenticated;
     const ip = clientIp(req);
     if (!owner) {
+      if (!publicAccessEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
       const limit = rateLimiter.check(ip, now());
       if (!limit.allowed) {
         sendFailure(
@@ -5011,7 +5013,7 @@ export async function createSavaletServer(
         if (deployment.mode !== "local") return sendFailure(res, 403, "LOCAL_ONLY");
         if (!requireDesktopAdmin(req, res)) return;
       }
-      if (official.planned || !host.list().some((plugin) => plugin.id === id)) {
+      if (official.planned || (!host.has(id) && !host.canReinstall(id))) {
         return sendFailure(res, 400, "PLUGIN_NOT_AVAILABLE");
       }
 
@@ -5019,35 +5021,44 @@ export async function createSavaletServer(
       if (!body.ok || !body.value) {
         return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       }
-      const { enabled, settings } = body.value;
-      if ((enabled === undefined && settings === undefined) ||
+      const { enabled, settings, installed } = body.value;
+      if ((enabled === undefined && settings === undefined && installed === undefined) ||
+          (installed !== undefined && (typeof installed !== "boolean" || settings !== undefined || enabled !== undefined)) ||
           (enabled !== undefined && typeof enabled !== "boolean") ||
           (settings !== undefined && (settings === null || typeof settings !== "object" || Array.isArray(settings)))) {
         return sendFailure(res, 400, "INVALID_ARGUMENTS");
       }
-      if (enabled === true && official.availability === "local_only" && deployment.mode === "server") {
+      if ((enabled === true || installed !== undefined) && official.availability === "local_only" && deployment.mode === "server") {
         return sendFailure(res, 403, "LOCAL_ONLY");
       }
 
       // Keep plugin availability stable through an automatic note write.
       await serializeWorkspaceMutation(async () => {
+        if (installed === true ? !host.canReinstall(id) : !host.has(id)) {
+          return sendFailure(res, 409, "PLUGIN_NOT_AVAILABLE");
+        }
         const wasEnabled = host.isEnabled(id);
+        if (installed === true) await host.reinstall(id);
+        if (installed === false) await host.uninstall(id);
         if (enabled === true && !(await host.enable(id))) {
           return sendFailure(res, 500, "PLUGIN_ENABLE_FAILED");
         }
         if (enabled === false) await host.disable(id);
         try {
           pluginSettings.update(id, {
+            ...(typeof installed === "boolean" ? { installed, enabled: false, settings: {} } : {}),
             ...(typeof enabled === "boolean" ? { enabled } : {}),
             ...(settings !== undefined ? { settings: settings as Record<string, unknown> } : {}),
           });
         } catch {
+          if (installed === true) await host.uninstall(id);
+          if (installed === false) await host.reinstall(id);
           if (wasEnabled && !host.isEnabled(id)) await host.enable(id);
           if (!wasEnabled && host.isEnabled(id)) await host.disable(id);
           emitLog("error", "plugin_settings_write_failed", "插件设置保存失败", { plugin_id: id });
           return sendFailure(res, 500, "PLUGIN_SETTINGS_WRITE_FAILED");
         }
-        if (id === HARNESS_DOCK_PLUGIN_ID && enabled === false && desktopBridge) {
+        if (id === HARNESS_DOCK_PLUGIN_ID && (enabled === false || installed === false) && desktopBridge) {
           closeTerminalStreams?.();
           terminalRoots.clear();
           // 停用终端坞时自动清理残留 PTY 会话，避免孤立子进程持续运行。
@@ -6228,7 +6239,7 @@ export async function createSavaletServer(
       return;
     }
 
-    if (path === "/api/admin/models/llm/discover") {
+    if (path === "/api/admin/models/discover" || path === "/api/admin/models/llm/discover") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
       if (!body.ok || !body.value) {
@@ -6237,6 +6248,7 @@ export async function createSavaletServer(
       }
       try {
         const result = await modelRegistry.discoverModels({
+          kind: (body.value.kind ?? "llm") as "llm" | "embedding" | "rerank",
           ...(typeof body.value.provider_id === "string" ? { provider_id: body.value.provider_id } : {}),
           protocol: body.value.protocol as "openai" | "anthropic" | "gemini",
           base_url: String(body.value.base_url ?? ""),
@@ -7151,8 +7163,9 @@ export async function createSavaletServer(
       };
       if (path === "/api/admin/agents/detect") {
         if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
-        const agents = detectLocalAgents(installerOpts);
-        sendJson(res, 200, { agents });
+        const command = url.searchParams.get("command")?.trim();
+        if (command && !/^[a-z0-9][a-z0-9._+-]{0,63}$/i.test(command)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        sendJson(res, 200, scanLocalClients(installerOpts, command));
         return;
       }
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
@@ -7412,6 +7425,10 @@ export async function createSavaletServer(
     sendFailure(res, 404, "NOT_FOUND");
   }
 
+  function publicAccessEnabled(): boolean {
+    return !isDesktopHost && runtime.plugin_host.isEnabled("blog-public");
+  }
+
   function currentMcpBaseScopes(): string[] {
     return config.mcp.allowed_scopes.length > 0
       ? [...config.mcp.allowed_scopes]
@@ -7437,6 +7454,7 @@ export async function createSavaletServer(
         allowed_scopes: currentMcpBaseScopes(),
       };
     }
+    if (!publicAccessEnabled()) return null;
     return {
       role: "guest",
       user_id: `guest_${hashClientKey(clientIp(req))}`,
@@ -7561,6 +7579,9 @@ export async function createSavaletServer(
       await handleChat(req, res, true);
       return;
     }
+
+    if ((path === "/api/atlas" || path === "/api/atlas/document" || path === "/atlas" || path === "/atlas/") &&
+        !publicAccessEnabled()) return sendFailure(res, 404, "NOT_FOUND");
 
     if (path === "/api/atlas") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");

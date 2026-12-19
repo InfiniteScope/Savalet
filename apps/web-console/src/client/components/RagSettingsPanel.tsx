@@ -539,7 +539,7 @@ export function RagSettingsPanel({
           <div>
             <div className="v2-mc-card-title">富文档解析器</div>
             <div className="v2-mc-card-desc">
-              控制 PDF / DOCX / PPTX / XLSX / EPUB 的文本提取引擎与安全上限，保存后由本机回环解析桥即时生效。
+              控制 PDF / DOCX / PPTX / XLSX / EPUB 的文本提取引擎与安全上限，保存后即时生效。
             </div>
           </div>
         </div>

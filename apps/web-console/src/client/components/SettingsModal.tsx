@@ -1120,13 +1120,13 @@ export function SettingsModal({
                         {t(language, "topbar.ownerLogin")}
                       </button>
                     ) : null}
-                    {authSession?.can_logout ? (
+                    {authSession?.can_logout && authSession.auth_method !== "local_auto" ? (
                       <button type="button" className="v2-btn-pill" onClick={onLogout}>
                         {t(language, "settings.security.logout")}
                       </button>
                     ) : null}
                     {authMode === "local" ? (
-                      <span className="v2-pill-tag confirmed">Local Loopback</span>
+                      <span className="v2-pill-tag confirmed">{language === "en" ? "This device" : "当前设备"}</span>
                     ) : null}
                   </div>
                 </div>
@@ -1228,8 +1228,8 @@ export function SettingsModal({
                     <span className="v2-setting-label">{t(language, "settings.security.redlinesTitle")}</span>
                     <span className="v2-setting-desc">
                       {language === "en"
-                        ? "No home-root mount, no file deletion, no raw shell; public guests stay strictly read-only."
-                        : "禁止家目录托管、删除文件与任意 Shell；公开访客严格只读。"}
+                        ? "Agents cannot access an entire home folder, delete files or run arbitrary commands."
+                        : "不能挂载整个用户目录。智能体不能删除文件或执行任意命令。"}
                     </span>
                   </div>
                   <span className="v2-pill-tag confirmed">{language === "en" ? "Locked" : "内核锁定"}</span>
@@ -1302,9 +1302,9 @@ export function SettingsModal({
                     </strong>
                   </div>
                   <div className="v2-about-metric">
-                    <span className="v2-about-metric-label">部署与鉴权模式</span>
+                    <span className="v2-about-metric-label">使用环境</span>
                     <strong className="v2-about-metric-val">
-                      {authMode === "local" ? "本机回环 (Local)" : "服务端 (Server)"}
+                      {authMode === "local" ? "个人版" : "服务器版"}
                     </strong>
                   </div>
                   <div className="v2-about-metric">
@@ -1319,10 +1319,10 @@ export function SettingsModal({
                   <div className="v2-st-detail-row">
                     <div className="v2-st-detail-main">
                       <div className="v2-st-detail-title">
-                        <strong>双面架构（Rust 数据面 + TypeScript 控制面）</strong>
+                        <strong>数据位置</strong>
                       </div>
                       <div className="v2-st-detail-desc">
-                        savaletd 守护进程负责安全路径边界校验、增量索引、SQLite FTS5 + 稠密向量混合检索与文件监听；控制面负责权限核验、模型编排、MCP 双传输与 WebUI。
+                        {authMode === "local" ? "安装版和开发版分别保存对话、知识库和模型设置。当前路径见「存储与数据」。" : "资料由当前服务器管理，访问权限由管理员设置。"}
                       </div>
                     </div>
                   </div>

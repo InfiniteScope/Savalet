@@ -8,7 +8,7 @@ const guides: Record<string, {
   example?: Record<UiLanguage, string>;
 }> = {
   "blog-public": {
-    title: "Public article search",
+    title: "Public Q&A",
     description: "Find sources for visitor answers in the public articles you have connected.",
     boundary: "Read-only. It cannot publish posts or expose private notes.",
     example: {
@@ -57,6 +57,7 @@ export function pluginGuide(plugin: AdminPluginView, mode: DeploymentMode, langu
   const serverReview = plugin.id === "research-agent" && mode === "server";
   let unavailable = "";
   if (plugin.planned) unavailable = en ? "Coming soon" : "尚未开放";
+  else if (plugin.reinstallable) unavailable = en ? "Not installed" : "未安装";
   else if (plugin.availability === "desktop_only" && !plugin.toggleable) unavailable = en ? "Desktop only" : "仅桌面版";
   else if (plugin.availability === "local_only" && mode === "server") unavailable = en ? "Local only" : "仅本机";
   else if (!plugin.installed) unavailable = en ? "Not installed" : "未安装";

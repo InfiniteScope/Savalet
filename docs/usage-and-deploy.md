@@ -8,7 +8,9 @@
 2. 参照 [.env.example](../.env.example) 将所用服务的密钥放在 `.env.local`。模型和向量服务分别使用 `SAVALET_LLM_API_KEY`、`SAVALET_EMBED_API_KEY` 等变量，名称与所选配置一致。不要把密钥写进前端或提交私人配置。
 3. [启动器](../scripts/start-local.mjs)读取环境和[应用配置](../apps/server/src/config.ts)。`local` 模式未配置主人令牌时会生成临时令牌。本机直连可通过 `/api/auth/local-bootstrap` 建立主人会话。转发请求不享受本机自动登录，身份和写入权限由服务端核验，见[接口 §13](init/interface-contracts.md)。
 
-模型、向量和重排接口请填写最终服务地址。切换协议、主机或端口时，设置页会清空尚未提交的密钥。新服务需要鉴权时重新填写，原服务保存的密钥不会转交给新地址。模型请求遇到 HTTP 重定向会停止。
+在「设置 → 模型与 RAG」选择服务商并粘贴密钥，读取目录后可按名称筛选模型。向量和重排使用各自的配置。目录按服务商声明的用途或模型名分类，找不到时可查看完整目录。自建服务可展开连接设置填写最终地址，手动刷新目录或输入模型 ID。通过连接测试后再保存。切换协议、主机或端口时，设置页会清空尚未提交的密钥。原服务保存的密钥不会转交给新地址。模型请求遇到 HTTP 重定向会停止。
+
+在「设置 → 跨端接入」重新扫描时，Savalet 检查可执行文件和启动脚本，单独列出仅有配置的记录。未列出的 CLI 可用命令名查找。没有自动配置适配器时，复制本机 MCP 配置，按目标客户端的格式手动合并。
 
 ## 启动与排障
 
@@ -106,6 +108,23 @@ pnpm connect:preferences --apply --feedback opencode dsh-headless dsh-desktop
 ## 公开博客部署示例
 
 以下示例面向只提供公开问答的实例。部署参数仍有[待决定项 O006](init/decisions.md)。
+
+从个人版模板部署时，请在独立的服务器配置中替换 `workspaces` 和 `plugins`，下例假设公开资料位于 `./articles`。已在设置中卸载插件的实例需要先在管理界面装回并启用。停用或卸载会同时关闭匿名问答、图谱、MCP 和上下文简报的访客入口。
+
+```yaml
+deployment:
+  mode: server
+workspaces:
+  - id: ws_public
+    name: 公开资料
+    path: ./articles
+    visibility: blog-public
+    default_depth: deep-index
+    allow_owner_write: false
+plugins:
+  blog-public:
+    enabled: true
+```
 
 - 使用独立系统用户和受限环境文件，设置 `SAVALET_DEPLOYMENT_MODE=server`。只挂载公开目录，设置 `visibility: blog-public`、`allow_owner_write: false` 和 `SAVALET_LOCAL_ADMIN=false`。该配置关闭管理功能，SSH 转发不会恢复已关闭的功能。
 - 应用监听回环，由反向代理终止 HTTPS。禁止代理访问管理接口，数据面和解析桥不对外暴露。对 `POST /api/chat/stream` 关闭缓冲和缓存，保留 SSE 流式输出。

@@ -1267,7 +1267,7 @@ export function fetchAdminPlugins(signal?: AbortSignal): Promise<AdminPluginsPay
 
 export function patchAdminPlugin(
   pluginId: string,
-  patch: { enabled?: boolean; settings?: Record<string, unknown> },
+  patch: { installed?: boolean; enabled?: boolean; settings?: Record<string, unknown> },
 ): Promise<{ plugin: AdminPluginView; plugins: AdminPluginView[] }> {
   return requestJson(`/api/admin/plugins/${encodeURIComponent(pluginId)}`, {
     method: "PATCH",
@@ -1551,6 +1551,7 @@ export async function testLlmModel(payload: TestLlmPayload): Promise<LlmTestResu
 }
 
 export interface DiscoverModelsPayload {
+  kind?: "llm" | "embedding" | "rerank";
   provider_id?: string;
   protocol: LlmProtocol;
   base_url: string;
@@ -1559,8 +1560,10 @@ export interface DiscoverModelsPayload {
 
 export async function discoverProviderModels(
   payload: DiscoverModelsPayload,
+  signal?: AbortSignal,
 ): Promise<DiscoverModelsResult> {
-  return requestJson<DiscoverModelsResult>("/api/admin/models/llm/discover", {
+  return requestJson<DiscoverModelsResult>("/api/admin/models/discover", {
+    ...(signal ? { signal } : {}),
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -2107,8 +2110,12 @@ export async function deleteAnnotation(
 
 // ---------- 一键本机 Agent 无损接入向导（D025 · 仅本地版） ----------
 
-export async function detectLocalAgentsApi(): Promise<{ agents: DetectedLocalAgent[] }> {
-  return requestJson<{ agents: DetectedLocalAgent[] }>("/api/admin/agents/detect");
+export async function detectLocalAgentsApi(command = ""): Promise<{
+  agents: DetectedLocalAgent[];
+  candidates: { name: string; executable: string }[];
+  stdio: { command: string; args: string[] };
+}> {
+  return requestJson("/api/admin/agents/detect" + (command ? "?command=" + encodeURIComponent(command) : ""));
 }
 
 export async function previewLocalAgentInstallApi(input: AgentInstallRequest): Promise<AgentInstallPreview> {

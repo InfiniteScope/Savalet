@@ -4,10 +4,6 @@
 server:
   host: 127.0.0.1
   port: 8787
-  # 公开访客接口限流默认值（对应 decisions.md O006）
-  guest_rate_limit:
-    requests_per_minute: 20
-    daily_token_budget: 200000
 
 ipc:
   # Rust 常驻守护进程 savaletd 与 TypeScript 控制面的本地通信方式
@@ -19,38 +15,30 @@ storage:
   data_dir: ./.savalet/data
   sqlite_path: ./.savalet/data/savalet.sqlite
 
-# 受控工作区白名单（D002：仅管理明确登记的目录，绝不托管整个家目录）
-workspaces:
-  - id: ws_blog_public
-    name: InfBlog 公开博客
-    path: ./eval/datasets/infblog-snapshot
-    visibility: blog-public
-    default_depth: deep-index
-    allow_owner_write: false
+# 默认不挂载目录。首次启动后在知识库中添加需要检索的文件夹。
+# 也可以将下方空列表替换为工作区配置。请勿选择整盘或用户主目录。
+workspaces: []
+# workspaces:
+#   - id: ws_local_notes
+#     name: 本地笔记库
+#     path: D:/Notes
+#     visibility: ws:ws_local_notes
+#     default_depth: deep-index
+#     allow_owner_write: false
 
-  # 本地电脑受控工作区示例（默认禁用，按本机实际路径开启）
-  # - id: ws_local_notes
-  #   name: 本地笔记库
-  #   path: D:/Notes
-  #   visibility: owner-private
-  #   default_depth: deep-index
-  #   allow_owner_write: true
-
-# OpenAI-compatible 双档模型调度（D009；默认示例采用 DeepSeek 当前现役 API 模型 ID）
+# 一般在「设置 → 模型与 RAG」选择服务商并加载模型目录。
+# 下面仅供使用环境变量的旧版双模型接口。未配置密钥时不会启用。
 llm:
   base_url: https://api.deepseek.com
   api_key_env: SAVALET_LLM_API_KEY
-  fast_model: deepseek-flash       # DeepSeek-V4.1-Flash-1017（轻量高速，支持动态思考）
-  main_model: deepseek-v4-pro      # DeepSeek-V4-Pro-0813（深度推理与多文档综合）
+  fast_model: deepseek-flash
+  main_model: deepseek-v4-pro
   prompt_cache_stable_prefix: true
 
-# Embedding 配置（支持本地 Ollama / ONNX 或远程 API 切换）
+# 默认在本机计算。需要语义检索时可在设置中切换到向量模型。
 embedding:
-  provider: remote_openai_compat   # remote_openai_compat | ollama | disabled
-  model: text-embedding-3-small
-  base_url: https://api.openai.com/v1
-  api_key_env: SAVALET_EMBED_API_KEY
-  dimensions: 1536
+  provider: hashing
+  dimensions: 256
 
 # 富文档多格式解析配置（D020：默认全本机 builtin，支持 PDF/DOCX/PPTX/XLSX/EPUB/IPYNB/HTML）
 document_parser:
@@ -83,9 +71,7 @@ web_tools:
   # TAVILY_API_KEY / EXA_API_KEY / BRAVE_API_KEY / BOCHA_API_KEY
   # searxng_url: https://your-searxng.example.com
 
-# 仓库内置插件启用开关（D010：变更后重启生效）
+# 启用项可以在「设置 → 官方插件」管理。网站问答部署见 docs/usage-and-deploy.md。
 plugins:
-  blog-public:
-    enabled: true
   local-notes:
     enabled: true

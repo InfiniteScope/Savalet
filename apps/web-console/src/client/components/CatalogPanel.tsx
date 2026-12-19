@@ -449,9 +449,7 @@ export function CatalogPanel({
   if (!canManage) {
     return (
       <p className="drawer-empty">
-        需要主人身份才能浏览 RAG 知识库。
-        <br />
-        公开访客只能看到回答中经过审核的证据摘要。
+        登录后可浏览知识库。
       </p>
     );
   }
