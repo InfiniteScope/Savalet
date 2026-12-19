@@ -1908,6 +1908,9 @@ test("customizable shortcuts normalize, validate, detect conflicts, and format c
   assert.deepEqual(formatKeyComboParts("Mod+Shift+G", false), ["Ctrl", "Shift", "G"]);
   assert.deepEqual(formatKeyComboParts("Mod+Shift+G", true), ["⌘", "⇧", "G"]);
   assert.equal(formatKeyComboCompact("Mod+N", false), "Ctrl+N");
+  assert.equal(formatKeyComboCompact("Mod+Enter", true), "⌘Enter");
+  assert.equal(formatKeyComboCompact("Mod+,", true), "⌘,");
+  assert.equal(formatKeyComboCompact("Shift+Enter", true), "⇧Enter");
   assert.equal(formatKeyComboCompact("Mod+N", true), "⌘N");
 });
 

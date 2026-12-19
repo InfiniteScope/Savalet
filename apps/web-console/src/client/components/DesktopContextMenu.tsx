@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { maxOfflineCharacters } from "@savalet/contracts/discovery";
 import { ApiError, offlineTranslate } from "../lib/api.ts";
+import { formatKeyComboCompact } from "../lib/shortcuts.ts";
 import { canPasteTerminalText, terminalMenus } from "../lib/terminalMenu.ts";
 import { TranslationPack, useTranslationPack } from "./TranslationPack.tsx";
 import { CloseIcon, CopyIcon } from "./icons.tsx";
@@ -148,13 +149,13 @@ export function DesktopContextMenu(props: Props) {
     } else if (editable) replace(field, start, end, value);
   };
   const items: { label: string; run: () => void | Promise<void>; shortcut?: string; keepOpen?: boolean }[] = [];
-  if (text) items.push({ label: t("复制", "Copy"), run: () => copy(text), shortcut: "Ctrl+C" });
-  if (text && editable) items.push({ label: t("剪切", "Cut"), shortcut: "Ctrl+X", run: async () => {
+  if (text) items.push({ label: t("复制", "Copy"), run: () => copy(text), shortcut: formatKeyComboCompact("Mod+C") });
+  if (text && editable) items.push({ label: t("剪切", "Cut"), shortcut: formatKeyComboCompact("Mod+X"), run: async () => {
     await copy(text);
     if (field.value.slice(start, end) === text) replace(field, start, end, "");
   } });
-  if (editable || term && !term.options.disableStdin) items.push({ label: t("粘贴", "Paste"), run: paste, shortcut: term ? undefined : "Ctrl+V" });
-  if (term || field) items.push({ label: t("全选", "Select all"), shortcut: term ? undefined : "Ctrl+A", run: () => {
+  if (editable || term && !term.options.disableStdin) items.push({ label: t("粘贴", "Paste"), run: paste, shortcut: term ? undefined : formatKeyComboCompact("Mod+V") });
+  if (term || field) items.push({ label: t("全选", "Select all"), shortcut: term ? undefined : formatKeyComboCompact("Mod+A"), run: () => {
     if (term) { term.focus(); term.selectAll(); }
     else { field?.focus(); field?.select(); }
   } });

@@ -3692,7 +3692,7 @@ export function App() {
             <button
               type="button"
               className="v2-icon-btn v2-footer-settings-btn"
-              title={`${t(language, "nav.settings")} (Ctrl+,)`}
+              title={`${t(language, "nav.settings")} (${formatKeyComboCompact(resolvedShortcuts.open_settings)})`}
               onClick={() => openSettingsAt("general")}
             >
               <SettingsIcon width={15} height={15} />
@@ -4079,8 +4079,9 @@ export function App() {
                   canManage={ownerView}
                   canAutoWrite={writeScope !== null}
                   sendShortcut={uiPrefs.send_key === "ctrl_enter"
-                    ? (language === "en" ? "Ctrl+Enter · Enter for newline" : "Ctrl+Enter 发送，Enter 换行")
-                    : (language === "en" ? "Enter · Shift+Enter for newline" : "Enter 发送，Shift+Enter 换行")}
+                    ? formatKeyComboCompact("Mod+Enter") + (language === "en" ? " · Enter for newline" : " 发送，Enter 换行")
+                    : (language === "en" ? "Enter · " : "Enter 发送，") + formatKeyComboCompact("Shift+Enter") +
+                      (language === "en" ? " for newline" : " 换行")}
                   placeholder={!ownerView ? (language === "en" ? "Ask about the public articles" : "向公开文章提问")
                     : strictGrounding ? (language === "en" ? "Ask your library" : "在知识库中提问")
                     : t(language, interactionMode === "work" ? "composer.placeholderWork" : "composer.placeholderChat")}

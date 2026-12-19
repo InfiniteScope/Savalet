@@ -2592,16 +2592,14 @@ export function ShortcutsSettingsPanel({
     {
       id: "send",
       label: en ? "Send message" : "发送当前问题",
-      desc: en
-        ? "Switch between Enter and Ctrl/⌘ + Enter in General settings"
-        : "可在「常规」中切换 Enter 或 Ctrl/⌘ + Enter 发送",
-      keys: sendKeyMode === "ctrl_enter" ? ["Ctrl / ⌘", "Enter"] : ["Enter"],
+      desc: en ? "Change the send shortcut in General" : "在「常规」中更改发送快捷键",
+      keys: sendKeyMode === "ctrl_enter" ? formatKeyComboParts("Mod+Enter") : ["Enter"],
     },
     {
       id: "newline",
       label: en ? "Insert newline" : "输入框内换行",
       desc: en ? "Add multi-line text in the composer" : "在输入框中插入换行",
-      keys: sendKeyMode === "ctrl_enter" ? ["Enter"] : ["Shift", "Enter"],
+      keys: sendKeyMode === "ctrl_enter" ? ["Enter"] : formatKeyComboParts("Shift+Enter"),
     },
     {
       id: "dismiss",

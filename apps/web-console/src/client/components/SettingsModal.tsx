@@ -851,7 +851,7 @@ export function SettingsModal({
                         className={uiPrefs.send_key === "ctrl_enter" ? "v2-seg-pill active" : "v2-seg-pill"}
                         onClick={() => onUiPrefsChange({ send_key: "ctrl_enter" })}
                       >
-                        {/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"} + Enter
+                        {formatKeyComboCompact("Mod+Enter")}
                       </button>
                     </div>
                   </div>
