@@ -1,0 +1,273 @@
+import type { UiLanguage } from "./theme.ts";
+
+export type GuideScene = "models" | "library" | "citations" | "profile" | "interop" | "discovery" | "plugins" | "desktop";
+export type GuideTarget = "models" | "library" | "chat" | "profile" | "interop" | "discovery" | "plugins" |
+  "general" | "desktop" | "storage" | "security" | "shortcuts" | "orchestration" | "help" | "recall" | "logs" | "atlas" | "annotations";
+export interface GuideEnvironment {
+  language: UiLanguage;
+  local: boolean;
+  desktop: boolean;
+}
+
+export interface HelpTopic {
+  id: string;
+  title: string;
+  label: string;
+  summary: string;
+  action: string;
+  destination: GuideTarget;
+  steps: readonly string[];
+  tags: string;
+}
+
+export interface GuideTopic extends HelpTopic {
+  id: GuideScene;
+}
+
+// Shared by two lazy views. Only show tasks the current host can complete.
+export function guideTopics({ language, local, desktop }: GuideEnvironment): GuideTopic[] {
+  const t = (zh: string, en: string) => language === "en" ? en : zh;
+  const chapters: GuideTopic[] = [
+    {
+      id: "models", label: t("开始对话", "First chat"),
+      title: t("你好，我是知侍", "Welcome to Savalet"),
+      summary: t("把常用资料留在电脑上，随时问我，也能让你常用的 Agent 来查。想先聊聊，接入一个对话模型就好。",
+        "Keep your files on your computer. Ask me about them or connect the agents you use. To chat, start with a language model."),
+      action: t("配置模型", "Set up a model"), destination: "models",
+      steps: [
+        t("打开「模型与 RAG」，添加模型，选择服务商。使用云端模型时粘贴服务商的 API Key。",
+          "Open Models & RAG, add a model and choose your provider. For a hosted model, paste the provider’s API key."),
+        t("从模型目录选择可用模型，测试连接后保存并启用。目录没有列出时，填入服务商给出的模型 ID。",
+          "Pick an available model, test it, then save and enable it. If it is missing, enter its exact model ID."),
+        t("回到对话，先发一句简短的问题。向量和重排模型可以稍后配置。使用云端模型时，对话和选中的资料片段可能会发给服务商。",
+          "Return to chat and send a short question. Embeddings and reranking are optional. A remote model may receive your messages and selected excerpts."),
+      ],
+      tags: "API key LLM 聊天 密钥 模型连接 添加 Ollama provider",
+    },
+    {
+      id: "library", label: t("添加资料", "Add files"),
+      title: t("先选一个常用文件夹", "Start with one folder"),
+      summary: t("在右侧知识库添加一个资料目录。索引完成后，选「用于对话」，就能把提问范围限定在这里。",
+        "Add a folder to the library on the right. Once indexed, use it in chat to focus on just those files."),
+      action: t("打开知识库", "Open library"), destination: "library",
+      steps: [
+        t("在「知识库」选「添加目录」或「粘贴路径」。从一个项目或笔记文件夹开始，不能挂载整盘或用户主目录。",
+          "Choose Add folder or paste a path in Library. Start with a project or notes folder. Drive roots and home directories are excluded."),
+        t("需要长期检索就选择加入知识库。仅作工作目录适合临时任务，不会加入日常检索范围。",
+          "Include it in the library for regular search. A work-only folder is for temporary tasks and stays out of general search."),
+        t("打开目录查看索引进度。在对话框下方切换范围，选「全部知识库」即可恢复。分组只影响排列。",
+          "Open the folder to check indexing. Change the scope under the composer or return to All libraries. Groups only organize the list."),
+      ], tags: "工作区 文件 分区 导入 挂载 索引 路径 scope workspace directory import",
+    },
+    {
+      id: "citations", label: t("核对原文", "Sources"),
+      title: t("这句话出自哪里？", "Where did that come from?"),
+      summary: t("试着问「上次评审定了什么？请标出出处。」点击回答里的引用角标，右侧会显示对应段落。",
+        "Try “What did we decide at the review? Cite the source.” Follow a citation to the passage on the right."),
+      action: t("回到对话", "Go to chat"), destination: "chat",
+      steps: [
+        t("选好资料范围，在 Chat 中问一个具体问题。需要严格依据原文时，打开「仅知识库」。",
+          "Pick a scope and ask a specific question in Chat. Turn on library-only answers when the reply needs evidence."),
+        t("点击正文中的引用角标，右侧「证据」会定位原文。再点同一角标取消，悬停不会改变阅读位置。",
+          "Click a citation to locate the original passage in Evidence. Click it again to clear the selection. Hovering will not move your reading position."),
+        t("在文档预览里看上下文。想同时对照多条引用，用顶栏的证据辅助线。",
+          "Read the surrounding text in the document preview. The toolbar can draw links to multiple sources."),
+      ], tags: "证据 引用 辅助线 角标 来源 原文 仅知识库 citations grounding source",
+    },
+    {
+      id: "profile", label: t("个人偏好", "Profile"),
+      title: t("哪些习惯值得记住？", "What should I remember?"),
+      summary: t("比如「看论文时先讲实验限制」。在用户画像里核对建议，决定哪条保留、用在哪类问题上。",
+        "For example, “Start paper reviews with the limitations.” Review suggestions and decide when each one applies."),
+      action: t("查看用户画像", "Review preferences"), destination: "profile",
+      steps: [
+        t("进入「用户画像」，查看生效偏好，或用「添加偏好」写下一个具体习惯。只在某类任务需要时，选对应领域。",
+          "Review active preferences or add a specific one. Choose a domain if it only applies to certain tasks."),
+        t("打开「待审建议」查看依据，确认、修改或拒绝。外部 Agent 提交的建议需要你审核。",
+          "Check the evidence behind suggestions. Edit, approve or dismiss them. Suggestions from external agents require your review."),
+        t("过时的规则可以编辑或删除。接入其他 Agent 前，先预览会交给它的简报。",
+          "Edit or delete outdated rules. Preview the brief before sharing it with another agent."),
+      ], tags: "记忆 学习 画像 习惯 偏好 纠正 草稿 profile memory review",
+    },
+    {
+      id: "interop", label: t("跨端接入", "Agents"),
+      title: t("让常用的 Agent 也能查", "Bring context to other agents"),
+      summary: local ? t("在「跨端接入」选择客户端，决定共享偏好还是同时接入知识库。先看配置变更，再决定是否接入。",
+        "Pick a client and choose preferences only or library access too. Preview the changes before connecting.")
+        : t("在「跨端接入」中选取本次任务需要的偏好和资料，预览后复制给另一个 Agent。",
+          "Prepare a brief with the preferences and references needed for the task. Preview it before sharing."),
+      action: t("打开跨端接入", "Connect an agent"), destination: "interop",
+      steps: local ? [
+        t("进入「跨端接入 → 本机接入」。重新扫描，选中你信任的客户端。找不到时，可查看「手动配置」。",
+          "Open Connections and rescan local clients. Select a trusted client. Use manual setup if it is missing."),
+        t("选择「只读偏好」或「知识库与工具」，核对技能和 MCP 配置。可先预览，再点「一键接入」。冲突项会跳过。",
+          "Choose read-only preferences or library and tools. Check the skill and MCP changes, then connect. Conflicts are skipped."),
+        t("重启客户端并新建对话，问「按我的习惯总结上次评审」。检查工具调用是否有 Savalet。远程模型可能收到查询结果。",
+          "Restart the client and ask in a new chat, “Summarize the last review in my usual style.” Check for a Savalet tool call. Remote models may receive the results."),
+      ] : [
+        t("选择「导出简报」，限定范围和任务。", "Open Export brief and choose the scope and task."),
+        t("预览内容，去掉无需分享的资料。", "Review the contents and exclude unnecessary material."),
+        t("复制或下载简报，交给受信任的客户端。资料变化时重新导出。", "Copy or download it for a trusted client. Export again after changes."),
+      ], tags: "Agent MCP CLI skill OpenCode Codex Claude Code DSH 简报 扫描 跨端 一键接入 外部",
+    },
+  ];
+
+  if (local) chapters.push({
+    id: "discovery", label: t("发现", "Discover"),
+    title: t("从一个兴趣开始追踪", "Follow a topic you care about"),
+    summary: t("在「发现」订阅主题，浏览论文和技术博客。想留住一篇文章，可以编辑摘要，连同来源一起存进知识库。",
+      "Follow topics to find papers and posts. Edit a summary and keep it in your library with a link to the source."),
+    action: t("浏览发现", "Open Discover"), destination: "discovery",
+    steps: [
+      t("打开「发现」，管理主题和来源，删去不感兴趣的条目。刷新后，搜索作者或关键词。",
+        "Choose topics and sources in Discover. Remove unwanted topics, refresh, then search by author or keyword."),
+      t("选中一篇文章。按 O 打开原文，S 收藏，T 翻译。首次离线翻译需要本机有可用语言包。",
+        "Select an article. Press O for the original, S to save or T to translate. Offline translation needs a local language pack."),
+      t("入库时检查标题、正文和来源，选择可写且参与索引的私人工作区及文件名，再确认保存。博客的模型总结会调用当前模型。",
+        "Review the title, text and source. Pick a private, writable, indexed workspace and filename, then confirm. Summarizing a blog uses your model."),
+    ], tags: "arXiv hacker news HN RSS 博客 订阅 论文 收藏 离线翻译 语言包 摘要 入库 feed papers translation",
+  });
+  chapters.push({
+    id: "plugins", label: t("官方插件", "Plugins"),
+    title: t("用到什么，再打开什么", "Choose the tools you need"),
+    summary: desktop
+      ? t("想让知侍写笔记、打开终端或留在桌面上？在官方插件里查看权限，按需开启或卸载。",
+          "Take notes, open a terminal or keep a small window on your desktop. Check the permissions before enabling a plugin.")
+      : t("在「官方插件」查看每项工具能访问什么。需要写入时，先启用对应插件，再选择允许写入的目录。",
+          "Review what each plugin can access. To write a note, enable the right plugin and choose a writable folder."),
+    action: t("管理插件", "Manage plugins"), destination: "plugins",
+    steps: [
+      t("展开插件看权限和示例。写笔记需要「本地笔记」，启用它不会自动授予文件夹写入权限。",
+        "Expand a plugin to see permissions and examples. Enabling Local Notes alone does not give it write access."),
+      t("从示例填入 Work，确认任务和工作区后再发送。停用已运行的插件前，先保存进行中的工作。",
+        "Insert an example into Work and review the task and workspace before sending. Save any active work before disabling a plugin."),
+      t("不常用的插件可以停用或卸载。需要时在同一页面装回，再选择是否启用。",
+        "Disable or uninstall unused plugins. Reinstall them on the same page, then choose whether to enable them."),
+    ], tags: "工具 卸载 装回 恢复 插件 Pi work tool plugin reinstall",
+  });
+  if (desktop) chapters.push({
+    id: "desktop", label: t("桌面与后台", "Desktop"),
+    title: t("随手问一句，或放进一份资料", "Ask a question or drop in a file"),
+    summary: t("在官方插件开启「桌面悬浮窗」，点胶囊就能快速提问。拖入文件会先生成可编辑的笔记预览，确认后才入库。",
+      "Enable the floating window in Plugins. Click the capsule to ask a question. Drop in a file to preview and edit a note before saving."),
+    action: t("查看桌面设置", "Desktop settings"), destination: "desktop",
+    steps: [
+      t("首次关窗可选择收起或退出。在「常规 → 桌面与后台」修改偏好。支持托盘的系统可以从菜单打开工作台或彻底退出。",
+        "Choose what closing the window does in General. If your desktop has a tray, use its menu to reopen the app or quit."),
+      t("在官方插件启用桌面悬浮窗，点胶囊或使用设置里显示的快捷键。快问不会写文件。按 Esc 收起，想继续可回到主窗口。",
+        "Enable the companion in Plugins. Click it or use the shortcut in General. Quick chat is read-only. Press Esc to collapse it, or continue in the main window."),
+      t("拖入不超过 16 MiB 的文件，逐份检查提取出的文字和保存位置，再确认入库。原件不变。想保留原版式，直接添加资料目录。",
+        "Drop files up to 16 MiB each. Review extracted text and the destination before saving. Originals stay unchanged. Add the folder to keep the original format."),
+    ], tags: "托盘 后台 胶囊 快捷键 快问 悬浮球 浮窗 速记 随手记 拖入 文件 退出 tray shortcut companion drag drop",
+  });
+  return chapters;
+}
+
+export function helpTopics(env: GuideEnvironment): HelpTopic[] {
+  const t = (zh: string, en: string) => env.language === "en" ? en : zh;
+  const topics: HelpTopic[] = [
+    ...guideTopics(env).map(topic => topic.id === "models" ? {
+      ...topic, title: t("怎样接入第一个对话模型？", "How do I connect a language model?"),
+    } : topic),
+    {
+      id: "atlas", label: t("图谱", "Graph"), title: t("哪些资料在谈同一件事？", "Which documents are related?"),
+      summary: t("从文档关系返回原文", "Explore links back to sources"),
+      destination: "atlas", action: t("打开图谱", "Open graph"), tags: "关系 连接 图谱 节点 graph atlas",
+      steps: [
+        t("打开「图谱」，先选一个有资料的范围。点文档节点，查看它的内容和相邻资料。",
+          "Open Graph and select a scope with indexed material. Pick a document to inspect its contents and neighbors."),
+        t("发现相关内容后，打开原文核对。图上的关系提示哪些资料值得一起读，不代表观点相同。",
+          "Open the source to compare the actual passages. A link suggests related reading, not agreement."),
+      ],
+    },
+    {
+      id: "annotations", label: t("知识批注", "Annotations"), title: t("怎样给一段资料留批注？", "How do I annotate a passage?"),
+      summary: t("原文旁的补充与勘误", "Add context to a source"),
+      destination: "annotations", action: t("管理批注", "Manage annotations"), tags: "批注 勘误 原文 过期 笔记 annotation stale",
+      steps: [
+        t("在文档预览中定位要说明的片段，添加你的补充或勘误。批注独立保存，保留原文。",
+          "Locate the passage in the document preview. Save a note or correction separately from the original."),
+        t("在「知识批注」核对草稿和依据。原文有变动时，先确认批注仍适用。",
+          "Review drafts and sources in Annotations. Check that a note still applies after its document changes."),
+      ],
+    },
+    {
+      id: "work", label: "Work", title: t("怎样让知侍完成多步任务？", "How do I run a multi-step task?"),
+      summary: t("工作区、计划与写入确认", "Workspace, plan and approval"),
+      destination: "chat", action: t("打开对话", "Go to chat"), tags: "Chat Work 工作模式 写入 文件 权限 计划 断点 编辑 approval",
+      steps: [
+        t("在输入框切到 Work，选择一个项目目录。写清要交付的内容、哪些文件能改、怎样算完成。",
+          "Switch to Work and select a project folder. Describe the result, which files may change and how to check it."),
+        t("只查看资料就用「严格只读」。允许修改时确认插件和目录均可写，逐条核对操作、路径和差异后再批准。",
+          "Use read-only access for review. To edit, check plugin and folder permissions and review each proposed path and change."),
+        t("若任务中断，回到原对话核对已完成的步骤，再从未完成的部分继续。验证器不会自行批准命令。",
+          "After an interruption, review completed steps in the original chat before continuing. Verification commands still need approval."),
+      ],
+    },
+    {
+      id: "recall", label: t("召回测试", "Recall test"), title: t("资料已经添加，为什么搜不到？", "Why is a file missing from results?"),
+      summary: t("检索范围、索引与关键词", "Scope, indexing and keywords"),
+      destination: "recall", action: t("测试召回", "Test retrieval"), tags: "搜不到资料 找不到资料 没有结果 查找 检索 搜索 索引 命中 向量 模型 词法 embedding search RAG",
+      steps: [
+        t("看对话下方的范围是否选对，再到知识库打开目录，确认已参与索引、文件解析成功。",
+          "Check the chat scope and folder settings. Make sure indexing is enabled and parsing succeeded."),
+        t("在召回测试中输入文档里独特的一小段原文，核对命中的文件和片段。",
+          "Run a recall test using a distinctive phrase from the file and check the returned excerpts."),
+        t("更换向量模型或维度后，按设置提示重建索引。只有关键词检索时，尽量用文件中的原词。",
+          "After changing embedding models or dimensions, follow the rebuild prompt. Use original terms for keyword-only search."),
+      ],
+    },
+    {
+      id: "archive", label: t("历史对话", "History"), title: t("怎么找回归档的对话？", "Where are archived chats?"),
+      summary: t("查找、归档与恢复", "Find, archive and restore"),
+      destination: "storage", action: t("打开存储与数据", "Open storage"), tags: "归档 历史 会话 删除 聊天记录 archive restore",
+      steps: [
+        t("先在左侧搜索对话标题。清空搜索词后可查看完整历史。", "Search by chat title in the left sidebar. Clear the query to see all recent chats."),
+        t("归档后对话从侧栏移走。在「存储与数据」找到归档记录并恢复。删除和归档是两种操作，删除后无法从归档取回。",
+          "Restore archived conversations in Storage & data. Deleted conversations are not in the archive."),
+      ],
+    },
+    {
+      id: "context", label: t("上下文压缩", "Context"), title: t("压缩会删掉之前的对话吗？", "Does compaction delete messages?"),
+      summary: t("长对话与模型上下文", "Long chats and context limits"),
+      destination: "orchestration", action: t("查看编排与预算", "View orchestration"), tags: "上下文 压缩 token 预算 摘要 compact budget",
+      steps: [
+        t("压缩会把较早的内容整理成摘要，减少下一轮发给模型的内容。保存在历史里的原对话会保留。",
+          "Compaction summarizes older turns for the next model request. The saved messages remain in chat history."),
+        t("长任务中，把不能丢失的限制写明。继续时可以引用关键原文或附上对应文件。",
+          "Restate essential constraints for a long task. Refer to the source passage or attach the relevant file when resuming."),
+      ],
+    },
+  ];
+
+  if (env.local) topics.push({
+    id: "backup", label: t("迁移与备份", "Migration"), title: t("换了版本，原来的数据在哪里？", "Where is my data after switching builds?"),
+    summary: t("开发版、安装版和旧数据目录", "Development, installed and older data folders"),
+    destination: "storage", action: t("查看数据目录", "Find my data"), tags: "迁移 备份 恢复 找不到 旧版 丢失 位置 开发版 backup migration restore",
+    steps: [
+      t("开发版与安装版分别保存数据。在「存储与数据」核对当前路径，先为当前数据创建备份。",
+        "Development and installed builds use separate folders. Check the active location in Storage & data and create a backup first."),
+      t("在「迁移旧数据」选择检测到的旧目录，或在「恢复备份」选已保存的副本。只勾选需要的内容，先核对预览。",
+        "Select an older data folder under migration, or choose a saved backup under restore. Pick the sections you need and review the preview."),
+      t("完成后检查历史和偏好。知识库原文件需要单独保留，如果移动过目录，请重新添加。",
+        "Check history and preferences after the transfer. Keep source documents separately and reconnect folders if their paths have changed."),
+    ],
+  });
+  if (env.desktop) topics.push({
+    id: "terminal", label: t("终端", "Terminal"), title: t("怎样在指定目录启动 CLI？", "How do I start a CLI in a folder?"),
+    summary: t("桌面版终端与目录切换", "Desktop terminal tabs and folders"),
+    destination: "plugins", action: t("查看官方插件", "Open plugins"), tags: "终端 文件夹 路径 命令行 terminal CLI cwd shell",
+    steps: [
+      t("在「官方插件」开启终端，回到工作台点击「终端」。从目录选择器中定位项目，再开一个新标签。",
+        "Enable Terminal in Plugins, then open it from the workbench. Pick a project folder before creating a new tab."),
+      t("在终端输入本机已安装的命令。切换到对话时任务可以继续，关闭终端或退出应用会中断任务。",
+        "Enter an installed command. The session continues when you switch to chat. Closing the terminal or quitting the app interrupts it."),
+    ],
+  });
+  return topics;
+}
+
+export function matchesTopic(topic: HelpTopic, query: string): boolean {
+  const text = [topic.label, topic.title, topic.summary, topic.action, topic.tags, ...topic.steps].join(" ").toLowerCase();
+  return query.trim().toLowerCase().split(/\s+/).every(word => text.includes(word));
+}

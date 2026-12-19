@@ -40,6 +40,7 @@ import { DesktopPreferences, type DesktopController } from "./DesktopShell.tsx";
 import { PluginsSettingsPanel } from "./PluginsSettingsPanel.tsx";
 import { LogsPanel } from "./LogsPanel.tsx";
 import { ModelConfigPanel, type ModelConfigSubTab } from "./ModelConfigPanel.tsx";
+import type { GuideTarget } from "../lib/handbook.ts";
 import type { UsageHelpProps } from "./UsageHelp.tsx";
 import {
   CheckIcon,
@@ -110,6 +111,7 @@ export interface SettingsModalProps {
   onPluginsChanged?: () => Promise<void> | void;
   onPluginExample?: ((text: string) => void) | undefined;
   onOpenTerminal?: (() => void) | undefined;
+  initialFocus?: "closeMode" | null;
   initialModelSubTab?: ModelConfigSubTab;
   initialRecallPartitionId?: string | null;
   onNotify?: (message: string) => void;
@@ -119,6 +121,7 @@ export interface SettingsModalProps {
   onOpenLogin: () => void;
   onLogout: () => void;
   onReplayGuide: () => void;
+  onHelpAction: (target: GuideTarget) => void;
 }
 
 interface SettingsNavItem {
@@ -381,6 +384,7 @@ export function SettingsModal({
   onPluginsChanged,
   onPluginExample,
   onOpenTerminal,
+  initialFocus,
   initialModelSubTab = "llm",
   initialRecallPartitionId = null,
   onNotify,
@@ -390,6 +394,7 @@ export function SettingsModal({
   onOpenLogin,
   onLogout,
   onReplayGuide,
+  onHelpAction,
 }: SettingsModalProps) {
   const [modelSubTab, setModelSubTab] = useState<ModelConfigSubTab>(initialModelSubTab);
   const [interopView, setInteropView] = useState<InteropView>(authMode === "local" ? "local" : "pack");
@@ -427,6 +432,14 @@ export function SettingsModal({
       bodyRef.current?.querySelector(".v2-mc-subtab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   }, [activeTab, modelSubTab, open]);
+
+  const shellReady = !!shell.state;
+  useEffect(() => {
+    if (!open || !initialFocus || activeTab !== "general" || !shellReady) return;
+    const row = bodyRef.current?.querySelector('[data-setting="' + initialFocus + '"]');
+    row?.closest("section")?.scrollIntoView({ block: "nearest" });
+    row?.querySelector<HTMLElement>("button[aria-pressed=true]")?.focus({ preventScroll: true });
+  }, [activeTab, initialFocus, open, shellReady]);
 
   const effectiveHarness = harnessSettings ?? FALLBACK_HARNESS_SETTINGS;
 
@@ -1271,7 +1284,9 @@ export function SettingsModal({
                   language={language}
                   canManage={canManage}
                   guideLinesShortcut={resolvedShortcuts.toggle_guide_lines}
-                  onNavigateTab={(tab) => navigate(tab)}
+                  local={authMode === "local"}
+                  desktop={health?.desktop_host === true}
+                  onNavigateTab={onHelpAction}
                   onReplayGuide={onReplayGuide}
                 />
               </Suspense>

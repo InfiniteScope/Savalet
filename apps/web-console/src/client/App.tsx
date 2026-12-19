@@ -146,6 +146,8 @@ import { CloseChoice, useDesktopShell } from "./components/DesktopShell.tsx";
 import { useDesktopUpdates } from "./components/DesktopUpdates.tsx";
 import { deferredPanel } from "./components/DeferredPanel.tsx";
 import { discoverySummary } from "./lib/api.ts";
+import type { GuideTarget } from "./lib/handbook.ts";
+import type { GettingStartedProps as GettingStartedHostProps } from "./components/GettingStarted.tsx";
 import type { SettingsTab } from "./components/SettingsModal.tsx";
 import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
 import {
@@ -395,12 +397,6 @@ function isPublicAtlasPath(): boolean {
   }
 }
 
-interface GettingStartedHostProps {
-  language: UiLanguage;
-  onDismiss: () => void;
-  onOpenModels: () => void;
-}
-
 function GettingStartedLoadFallback({ language, onDismiss }: GettingStartedHostProps) {
   const en = language === "en";
   useEffect(() => {
@@ -503,6 +499,7 @@ export function App() {
   const [rightTab, setRightTab] = useState<RightTab>("evidence");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [settingsFocus, setSettingsFocus] = useState<"closeMode" | null>(null);
   const [settingsModelSubTab, setSettingsModelSubTab] = useState<ModelConfigSubTab>("llm");
   const [recallPartitionId, setRecallPartitionId] = useState<string | null>(null);
   const [partitionDetail, setPartitionDetail] = useState<string | null>(null);
@@ -2897,7 +2894,8 @@ export function App() {
   };
 
   const updates = useDesktopUpdates(health?.desktop_host === true && authReady && isOwner);
-  const openSettingsAt = useCallback((tab: SettingsTab) => {
+  const openSettingsAt = useCallback((tab: SettingsTab, focus: "closeMode" | null = null) => {
+    setSettingsFocus(focus);
     setSettingsModelSubTab("llm");
     setRecallPartitionId(null);
     setSettingsTab(tab);
@@ -2909,7 +2907,8 @@ export function App() {
     language === "en", resolvedTheme === "dark", (target, id) => {
       if (target === "main" || !ownerView || guideOpen) return;
       if (target === "models" || target === "settings" || target === "plugins") {
-        openSettingsAt(target === "settings" ? "general" : target);
+        if (target === "settings") openSettingsAt("general", "closeMode");
+        else openSettingsAt(target);
         return;
       }
       if (target === "session") void loadSessions();
@@ -3021,15 +3020,50 @@ export function App() {
     }
   }, [openSettingsAt, persistGettingStartedSeen]);
 
-  const handleOpenModelsFromGuide = useCallback(() => {
-    const activeSource = guideSourceRef.current;
-    if (!activeSource) return;
-    guideSourceRef.current = null;
-    guideAutoDecidedRef.current = true;
-    setGuideSource(null);
-    persistGettingStartedSeen();
-    openSettingsAt("models");
-  }, [openSettingsAt, persistGettingStartedSeen]);
+  // Both the first-run tour and Help can take the user to the real control.
+  // Keep the current conversation and draft intact while navigating.
+  const handleGuideTarget = useCallback((target: GuideTarget) => {
+    if (!ownerView) return;
+    if (guideSourceRef.current) {
+      guideSourceRef.current = null;
+      guideAutoDecidedRef.current = true;
+      setGuideSource(null);
+      persistGettingStartedSeen();
+    }
+    setDrawer(null);
+    switch (target) {
+      case "profile":
+      case "annotations":
+      case "atlas":
+      case "discovery":
+        if (target === "discovery" && !canManageLocal) return;
+        setSettingsOpen(false);
+        setCenterView(target);
+        if (target === "atlas") setRightOpen(false);
+        return;
+      case "library":
+      case "chat":
+        setSettingsOpen(false);
+        setCenterView("chat");
+        setTerminalDockOpen(false);
+        if (target === "library") {
+          setRightTab("knowledge");
+          setRightOpen(true);
+        } else {
+          window.requestAnimationFrame(() => composerInputRef.current?.focus());
+        }
+        return;
+      case "desktop":
+        openSettingsAt("general", "closeMode");
+        return;
+      case "recall":
+        openSettingsAt("models");
+        setSettingsModelSubTab("recall");
+        return;
+      default:
+        openSettingsAt(target);
+    }
+  }, [ownerView, canManageLocal, openSettingsAt, persistGettingStartedSeen, setRightOpen]);
 
   const handleAskFromAtlas = useCallback(
     (prompt: string, targetPartitionId?: string | null) => {
@@ -4524,8 +4558,9 @@ export function App() {
         updates={updates}
         open={settingsOpen}
         activeTab={settingsTab}
-        onTabChange={setSettingsTab}
-        onClose={() => setSettingsOpen(false)}
+        initialFocus={settingsFocus}
+        onTabChange={(tab) => { setSettingsFocus(null); setSettingsTab(tab); }}
+        onClose={() => { setSettingsFocus(null); setSettingsOpen(false); }}
         themeMode={themeMode}
         onThemeModeChange={handleThemeModeChange}
         fontScale={fontScale}
@@ -4602,6 +4637,7 @@ export function App() {
         }}
         onLogout={() => void handleLogout()}
         onReplayGuide={handleReplayGuide}
+        onHelpAction={handleGuideTarget}
       />}
 
       {guideOpen ? (
@@ -4609,7 +4645,9 @@ export function App() {
           <LazyGettingStarted
             language={language}
             onDismiss={handleDismissGuide}
-            onOpenModels={handleOpenModelsFromGuide}
+            local={canManageLocal}
+            desktop={health?.desktop_host === true}
+            onNavigate={handleGuideTarget}
           />
         </Suspense>
       ) : null}

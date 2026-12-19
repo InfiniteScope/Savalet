@@ -250,7 +250,7 @@ test("App lazily loads GettingStarted on demand with fallback, wires onReplayGui
   assert.match(appSource, /onReplayGuide=\{handleReplayGuide\}/);
   assert.match(
     appSource,
-    /\{guideOpen\s*\?\s*\(\s*<Suspense\s+fallback=\{null\}>\s*<LazyGettingStarted\s+language=\{language\}\s+onDismiss=\{handleDismissGuide\}\s+onOpenModels=\{handleOpenModelsFromGuide\}\s*\/>\s*<\/Suspense>\s*\)\s*:\s*null\}/,
+    /\{guideOpen\s*\?\s*\(\s*<Suspense\s+fallback=\{null\}>\s*<LazyGettingStarted\s+language=\{language\}\s+onDismiss=\{handleDismissGuide\}\s+local=\{canManageLocal\}\s+desktop=\{health\?\.desktop_host === true\}\s+onNavigate=\{handleGuideTarget\}\s*\/>\s*<\/Suspense>\s*\)\s*:\s*null\}/,
   );
   assert.match(appSource, /openSettingsAt\("help"\)/);
   assert.match(appSource, /openSettingsAt\("models"\)/);
