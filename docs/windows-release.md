@@ -19,7 +19,9 @@ pnpm install --frozen-lockfile
 pnpm package:windows -Notes "本次版本的更新说明"
 ```
 
-[打包脚本](../scripts/windows/package.ps1)从 [Tauri 配置](../apps/desktop/src-tauri/tauri.conf.json)读取三段式版本号，构建前端与 Rust 服务，再按[文件清单](../scripts/windows/stage.mjs)组装运行时。初次构建需要联网获取打包工具与 Node 授权文本。成品位于 `%LOCALAPPDATA%\InfiniteScope\SavaletReleases\<版本>\`。请从该目录运行，避免安装程序继承低完整性工作区的写入限制。开发命令生成的单个桌面程序仍依赖工作区。
+[打包脚本](../scripts/windows/package.ps1)从 [Tauri 配置](../apps/desktop/src-tauri/tauri.conf.json)读取三段式版本号，构建前端与 Rust 服务，再按[文件清单](../scripts/windows/stage.mjs)组装运行时。初次构建需要联网获取打包工具与 Node 授权文本。开发命令生成的单个桌面程序仍依赖工作区。
+
+成品直接写入仓库根目录下的 `release\`，该目录由 Git 忽略。安装包、签名和 ZIP 按版本命名，`latest.json` 和 `SHA256SUMS` 对应最近一次构建。若工作区带有低完整性标签，直接运行安装包可能无法写入安装目录。请将同名 ZIP 解压到用户的“下载”目录，再运行其中的安装包。ZIP 仅供本地使用，应用内更新仍使用已签名的 EXE。
 
 更新公钥在 [updater.pub](../apps/desktop/src-tauri/updater.pub)。匹配私钥由 Windows DPAPI 加密存放在原签名账户的 `%LOCALAPPDATA%\InfiniteScope\SavaletSigning\updater.dpapi`。请在公开首版前为签名密钥制定可恢复的离线备份，在另一台机器验证恢复流程。仅复制 DPAPI 文件不能保证换机可用。不要将私钥、加密副本或本地配置放入 Git 或发布附件。
 

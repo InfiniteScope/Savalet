@@ -18,8 +18,7 @@ $public = Join-Path $desktop "src-tauri/updater.pub"
 $secret = Join-Path $env:LOCALAPPDATA "InfiniteScope/SavaletSigning/updater.dpapi"
 $work = Join-Path $root ("target/windows-stage/" + [Guid]::NewGuid().ToString("N"))
 $runtime = Join-Path $work "runtime"
-# A checkout marked Low Integrity would also label any installer copied there.
-$release = Join-Path $env:LOCALAPPDATA "InfiniteScope/SavaletReleases/$version"
+$release = Join-Path $root "release"
 if (!(Test-Path -LiteralPath $cli)) {
     npm.cmd ci --prefix $PSScriptRoot --ignore-scripts --no-audit --no-fund
     if ($LASTEXITCODE) { throw "Cannot install Windows build tools" }
@@ -101,4 +100,8 @@ if ((Get-FileHash -LiteralPath "$release/$asset").Hash -ne (Get-FileHash -Litera
 [IO.File]::WriteAllText("$release/latest.json", ($manifest | ConvertTo-Json -Depth 6), $utf8)
 $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText("$release/SHA256SUMS", "$sha  $asset" + [Environment]::NewLine, $utf8)
+# Extract this local copy outside the checkout if it inherits a low integrity label.
+# The updater still uses the original signed executable.
+$zip = Join-Path $release ([IO.Path]::ChangeExtension($asset, ".zip"))
+Compress-Archive -LiteralPath "$release/$asset" -DestinationPath $zip -CompressionLevel NoCompression -Force
 Write-Host "Release files ready in $release"
