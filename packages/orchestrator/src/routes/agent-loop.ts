@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { checkReadBack, readBackRequest, WorkProgress } from "./work-progress.ts";
-import { planWork } from "../work-plan.ts";
+import { planWork, singleDeliveryTarget } from "../work-plan.ts";
 import { webAvailable } from "../web-intent.ts";
 import { namedFileTask, patchRestriction } from "@savalet/router";
 import { asksToStopIfMissing, fileTaskGuidance, firstFileTool, initialReads, patchSource, readableTextPath, reviewSource } from "./file-task.ts";
@@ -351,7 +351,15 @@ export async function handleAgentLoop(
   const tabular = /(?:\.(?:csv|tsv|xlsx|json)\b|表格|分组统计|对账|工作表)/i.test(ctx.message) &&
     /汇总|核对|对账|聚合|分组|合计|求和|统计|关联|总额|aggregate|group by|join|sum\b/i.test(ctx.message);
   const legacyPatch = descriptors.some(tool => tool.name === "research.patch_note");
+  const projectEdit = plan.change && plan.engineering && !reviewOnly;
+  // A local deliverable doesn't need to carry the schema of every plugin into
+  // every round. Mixed research/personalization tasks keep the full menu.
+  const localDelivery = deps.workCheckpoint && !ctx.strict_grounding && ctx.location?.workspace_id &&
+    !explicitInstruction && !/知识库|批注|画像|偏好|记住|联网|上网|论文|检索|文献|网页|网址|https?:|\b(?:web|research|profile|knowledge|online|url)\b/i.test(ctx.message);
+  const localTools = new Set(["workspace.list_files", "workspace.search_files", "workspace.read_file",
+    "workspace.aggregate", "local_notes.write", "verifier.run_script"]);
   const toolSpecs = descriptors.filter(tool => !suppressedEdit(tool.name) &&
+    (!localDelivery || localTools.has(tool.name) || isPatchTool(tool.name)) &&
     (tabular || tool.name !== "workspace.aggregate") &&
     !(legacyPatch && tool.name === "local_notes.patch")).map((tool) => ({
     name: tool.name,
@@ -360,14 +368,17 @@ export async function handleAgentLoop(
   }));
   const office = plan.change && toolSpecs.some(t => t.name === "local_notes.write") &&
     /\.(?:xlsx|docx|pptx)\b|\b(?:Word|Excel|PowerPoint)\b|工作簿|演示文稿/i.test(ctx.message);
-  const projectEdit = plan.change && plan.engineering && !reviewOnly;
+  const singleTarget = localDelivery && !projectEdit && !plan.requiresRun
+    ? singleDeliveryTarget(ctx.message, office, tabular) : undefined;
+  let inspectedTables = false;
+  let retriedAggregate = false;
   const observations: { text: string; key?: string; file?: string; verified?: boolean }[] = [];
   const observe = (call: ToolCall, result: ToolResult, verified = false) => {
     const key = readKey(call);
     const file = call.tool_name === "workspace.read_file" && result.status === "success"
       ? JSON.stringify([result.content.workspace_id, result.content.rel_path]) : undefined;
     observations.push({
-      text: (verified ? "写入后由系统重新读取，以下为磁盘当前内容。\n" : "") + formatToolObservation(call, result),
+      text: (verified ? "写入后由系统重新读取，以下为磁盘当前内容。\n" : "") + formatToolObservation(call, result, !!localDelivery),
       ...(key && result.status === "success" ? { key } : {}),
       ...(file ? { file, verified } : {}),
     });
@@ -383,7 +394,9 @@ export async function handleAgentLoop(
       }
     } else while (observations.length > MAX_AGENT_OBSERVATIONS) observations.shift();
   };
-  const written = new Set<string>();
+  const written = new Set<string>(deps.workCheckpoint?.done);
+  for (const path of written) progress.files.set(path, "matched");
+  const failedWrites = new Set<string>();
   let finishAfterRepeat = false;
   const hasTool = (name: string) => toolSpecs.some((tool) => tool.name === name);
   const canPlan = budget.max_steps >= 3 && !explicitInstruction && ctx.viewer.role === "owner";
@@ -478,11 +491,22 @@ export async function handleAgentLoop(
     // Reserve the last round for an answer, including on providers that
     // ignore a textual "no more tools" instruction.
     const completeList = (reviewRead || readBack.length > 0 || plannedReads.length > 1) && verifiedFiles === plannedReads.length;
-    const answerOnly = finishAfterRepeat || completeList ||
+    const delivered = singleTarget && progress.files.get(singleTarget) === "matched" && !failedWrites.size;
+    if (delivered && step > 0 &&
+        !/解释|说明|告诉|回答|分析|总结|列出|汇报一下|简述|\b(?:explain|describe|report back|summarize)\b/i.test(ctx.message)) {
+      completed = true;
+      finalText = "已保存 " + singleTarget + (office ? "，文件结构已校验。" : "，文件内容已回读。");
+      return;
+    }
+    const testsEdited = plan.addTests && written.size >= 2 &&
+      [...written].some(path => /(?:^|[\\/_.-])(?:tests?|spec)(?:[\\/_.-]|$)/i.test(path));
+    const answerOnly = finishAfterRepeat || completeList || !!delivered ||
+      (localDelivery && projectEdit && progress.verified && !failedWrites.size && idleAfterWrite >= (testsEdited ? 1 : 3) &&
+        !hasTool("verifier.run_script")) ||
       (observations.length > 0 && step === budget.max_steps - 1);
     // After a verified delivery, avoid repeatedly scanning the same repository.
     // Keep exact reads, further edits and approved verification available.
-    const finishing = plan.change && (progress.verified && discoveryAfterWrite >= 2 ||
+    const finishing = plan.change && (progress.verified && (discoveryAfterWrite >= 2 || (localDelivery && testsEdited)) ||
       projectEdit && written.size > 0 && idleAfterWrite >= 2);
     const implementing = projectEdit && progress.sourceCount >= 4 && !progress.attempted &&
       !triedImplementation && !retryEdit && !focusedTool;
@@ -520,15 +544,23 @@ export async function handleAgentLoop(
       ...(history.length > 0 ? { history } : {}),
       dynamic_suffix: [
         ...ownerProfile.domain_suffix,
+        ...(deps.workCheckpoint && (deps.workCheckpoint.done.length || deps.workCheckpoint.seen.length)
+          ? ["从本机断点继续原任务。已核对的文件见下方回执，避免重复写入，按需重新读取。此前读过的路径仅供参考 " +
+             JSON.stringify(deps.workCheckpoint.seen.slice(-24))] : []),
         ...attachmentsSuffix,
         ...(workspaceSkeleton ? [workspaceSkeleton] : []),
         ...pluginNotes,
         ...((plan.change || plan.review || written.size)
           ? [progress.summary(Math.max(0, budget.max_steps - step - 1))] : []),
+        ...(singleTarget ? ["仅交付 " + singleTarget + "，一次写入成功即可，无需副本。"] : []),
+        ...(inspectedTables && !aggregateDelivered && !answerOnly ? [
+          "列名已返回。下一步用 workspace.aggregate 计算，省略 inspect，group_by、sum、filter、equals 均为字符串。需要关联时指定 key、join_path、join_key、join_sum、join_filter 和 join_equals。",
+        ] : []),
         ...(aggregateDelivered && !answerOnly ? [
           "全表汇总已经计算完成。结果里包含实际使用的过滤和关联条件。若与请求一致，直接按指定格式交付，避免重复查询和逐行验算。",
         ] : []),
-        ...(projectEdit && !answerOnly ? [progress.milestones()] : []),
+        ...(projectEdit && !answerOnly ? [progress.milestones(),
+          "独立的读取请合并到同一轮。按需求检查调用方，不必逐个修改所有文件。已有完整回执且无剩余改动时直接交付。"] : []),
         ...(finishing ? ["你已完成一批修改，请对照原需求检查遗漏。若无需补改，现在直接交付，明确未运行的验证。"] : []),
         ...(plan.change && progress.verified && !answerOnly ? [
           "系统已从磁盘回读并核对回执中的文件。若已完成用户指定的修改，立即交付，不重复查目录或寻找不可用的测试工具。仍有明确目标时继续处理，未运行的测试须如实说明。",
@@ -579,6 +611,7 @@ export async function handleAgentLoop(
       },
     );
     if (!response) {
+      if (deps.workCheckpoint) warnings.push("WORK_INTERRUPTED");
       stoppedEarly = true;
       return;
     }
@@ -614,6 +647,7 @@ export async function handleAgentLoop(
     if (toolCalls.length === 0) continue;
     let stopAfterTools = false;
     const writesBefore = readBackIndex;
+    const sourcesBefore = progress.sourceCount;
     const focus = focusedTool;
     focusedTool = undefined;
     let onlyRepeatedReads = true;
@@ -655,6 +689,13 @@ export async function handleAgentLoop(
         continue;
       }
       if (plan.change && progress.verified && discoveryAfterWrite >= 2 && discoveryTools.has(call.tool_name)) {
+        continue;
+      }
+      if (singleTarget && (call.tool_name === "local_notes.write" || isPatchTool(call.tool_name)) &&
+          (call.arguments.rel_path !== singleTarget || written.has(singleTarget))) {
+        warnings.push("OFF_TARGET_WRITE_SKIPPED");
+        observations.push({ text: "未执行额外写入。本轮只需交付 " + singleTarget });
+        onlyRepeatedReads = false;
         continue;
       }
       if (suppressedEdit(call.tool_name) ||
@@ -717,12 +758,25 @@ export async function handleAgentLoop(
           readCompleted = true;
         }
       }
-      if (call.tool_name === "workspace.aggregate" && result.status === "success" &&
-          result.content.complete === true && !result.truncated) aggregateDelivered = true;
+      if (call.tool_name === "workspace.aggregate" && result.status === "success" && !result.truncated) {
+        if (result.content.complete === true) aggregateDelivered = true;
+        else if (call.arguments.inspect === true) inspectedTables = true;
+      }
       const receipt = confirmedWrite(call.tool_name, result);
       const prior = receipt ? progress.before(call) : undefined;
       progress.note(call, result);
-      observe(call, result);
+      if (deps.workCheckpoint) {
+        if (call.tool_name === "workspace.read_file" && result.status === "success" &&
+            typeof result.content.rel_path === "string" && result.content.rel_path === call.arguments.rel_path) {
+          deps.workCheckpoint.onRead(result.content.rel_path);
+        }
+        if (signature) {
+          const id = JSON.stringify([call.arguments.workspace_id, call.arguments.rel_path]);
+          if (receipt) failedWrites.delete(id);
+          else if (result.status !== "pending_approval") failedWrites.add(id);
+        }
+      }
+      if (!receipt || !localDelivery) observe(call, result);
       if (receipt) {
         const target = JSON.stringify([result.content.workspace_id, receipt]);
         // Do not feed stale pre-patch contents back as if they were current.
@@ -742,13 +796,20 @@ export async function handleAgentLoop(
           }, () => runtime.invoke(ctx, request));
           if (read) {
             progress.note(request, read);
-            if (read.status === "success" && read.content.workspace_id === request.arguments.workspace_id &&
-                read.content.rel_path === request.arguments.rel_path) observe(request, read, true);
           }
         }
-        const check = result.content.package_verified === true && call.tool_name === "local_notes.write"
+        let check = result.content.package_verified === true && call.tool_name === "local_notes.write"
           ? "matched" : checkReadBack(call, read, prior);
+        if (check === "unverified" && deps.workCheckpoint?.verified(result.content.workspace_id, receipt)) {
+          check = "matched";
+        }
         progress.files.set(receipt, check);
+        // Exact, fully matched receipts already appear in the progress list.
+        // A later explicit read must still be able to retrieve the new source.
+        if ((!localDelivery || check !== "matched") && request && read?.status === "success" &&
+            read.content.workspace_id === request.arguments.workspace_id && read.content.rel_path === request.arguments.rel_path) {
+          observe(request, read, true);
+        }
         if (check === "mismatch") warnings.push("WRITE_READBACK_MISMATCH");
       }
       const missing = call.tool_name === "workspace.read_file" && result.status === "failed" &&
@@ -787,7 +848,9 @@ export async function handleAgentLoop(
     }
 
     if (stopAfterTools) break;
-    if (projectEdit && written.size > 0) idleAfterWrite = readBackIndex > writesBefore ? 0 : idleAfterWrite + 1;
+    if (projectEdit && written.size > 0) {
+      idleAfterWrite = readBackIndex > writesBefore || progress.sourceCount > sourcesBefore ? 0 : idleAfterWrite + 1;
+    }
     if (!progress.verified || toolCalls.some(call => !discoveryTools.has(call.tool_name))) {
       discoveryAfterWrite = 0;
     } else {
@@ -795,6 +858,12 @@ export async function handleAgentLoop(
     }
     // One bounded recovery for an explicit edit. Suppress the repeated read itself
     // without taking away the tools needed to propose the requested change.
+    if (onlyRepeatedReads && inspectedTables && !aggregateDelivered && !retriedAggregate &&
+        toolCalls.some(call => call.tool_name === "workspace.aggregate")) {
+      focusedTool = toolSpecs.find(tool => tool.name === "workspace.aggregate");
+      retriedAggregate = true;
+      onlyRepeatedReads = false;
+    }
     retryEdit = onlyRepeatedReads && !retriedEdit && editTools.length > 0 && (!written.size || projectEdit) &&
       (aggregateDelivered || projectEdit && progress.sourceCount > 0 || toolCalls.some((call) => call.tool_name === "workspace.read_file"));
     if (retryEdit) retriedEdit = true;
@@ -833,6 +902,7 @@ export async function handleAgentLoop(
     }
   }
 
+  if (failedWrites.size && !pendingApproval) warnings.push("WORK_WRITE_FAILED");
   if (!completed && !pendingApproval && !stoppedEarly && !finishAfterRepeat) {
     warnings.push("BUDGET_EXHAUSTED");
   }

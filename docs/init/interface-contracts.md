@@ -574,3 +574,16 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 主人在同一目录依次创建多个明确命名的文件时，确认成功的回执可附 `next_file?: { workspace_id, rel_path }`。会话消息可附 `file_receipt`，其中 `remaining?` 只保存尚未创建的候选相对路径，供恢复提示。二者均不授权。仅上轮同一主人、同一根目录的成功回执可触发“继续创建”，下一份仍需新的操作编号和确认。取消、失败、切换工作区或进入只读模式会阻止续写。要求核对内容时，按当前可见范围重新读取文件。
 
 回执更新当前会话中原来的助手消息及对应步骤。后续对话可读到实际结果。回执不把提案内容、命令输出或编号追加到模型历史。此状态只涉及 TypeScript 对话、HTTP 和 WebUI，Rust IPC 无新增字段。
+
+### 本机 Work 断点
+
+直连主人使用本机 Work 时，`POST /api/chat` 和 `/api/chat/stream` 的完成事件可附带 `work_task`。字段见 [WorkTask](../../apps/web-console/src/client/lib/api.ts)。只通过本机 HTTP 公开任务元数据，模型工具、访客和 MCP 均不能恢复或回滚。Rust 沿用逐文件的 `checkPath` 校验。
+
+| 操作 | 契约 |
+|---|---|
+| 查看 | `GET /api/admin/work-tasks?session_id=…` 返回当前主人该会话最近 20 项可见任务。会话编号可带服务端的 `owner:` 前缀 |
+| 续做 | 使用原始聊天请求并附加 `work_task_id`。重新核对主人、会话、目标、附件、严格检索设置、工作区和权限。恢复已回滚的修改必须再次传入有效的 `auto_write` |
+| 回滚 | `POST /api/admin/work-tasks/rollback` 传入 `{session_id,id}`，返回 `{task}`。需要同源主人或 Bearer。全量预检后逆序操作，每个目标在替换前再次核对 |
+| 拒绝 | 会话和版本不匹配、任务运行中、路径冲突等返回 409 `WORK_TASK_CONFLICT`，无续做权限返回 403 `WORK_TASK_FORBIDDEN`。任务运行中删除会话返回 409 `WORK_TASK_BUSY` |
+
+`verification` 区分 `none`、`bytes`、`passed` 和 `failed`。文件每次变化使此前验证失效。提案绑定任务尝试编号，续做后旧提案不能触发新的写入。审批中断后需重新申请。状态与文件快照放在本机数据目录的 `.savalet/work` 下，按主人、会话和任务隔离，原始快照不进入对话、不作为授权依据。多文件操作按文件提交，无法保证整个目录同时切换。

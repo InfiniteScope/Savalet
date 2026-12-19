@@ -405,6 +405,11 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           "。切换对话、工作区或可写目录后，自动写入会重置。执行验证始终需要确认。",
         ],
         [
+          "展开输入框上方的",
+          { term: "任务" },
+          "，查看文件和验证结果。中断后可以续做，已回滚的改动需选择自动写入才能恢复。回滚前会核对文件，遇到外部修改会停止。",
+        ],
+        [
           "新对话默认值在",
           { term: "常规" },
           "设置，步数与超时在",
@@ -430,6 +435,11 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           ". This resets when you change chats, workspaces or writable folders. Verification always requires approval.",
         ],
         [
+          "Open ",
+          { term: "Task" },
+          " above the composer to check files and verification, resume or roll back. Restoring rolled-back edits requires automatic writing. Conflicting file changes stop recovery.",
+        ],
+        [
           "Set new-chat defaults in ",
           { term: "General" },
           " and step budgets in ",
@@ -444,7 +454,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
       { tab: "security", zh: "安全与权限", en: "Security" },
     ],
     keywords:
-      "工作模式 chat work 写入 权限 受控写入 确认 自动写入 只读 步数 编排 红线 mode write permission confirm auto read only orchestration safety",
+      "工作模式 chat work 任务 断点 续做 恢复 回滚 验证 resume rollback 写入 权限 受控写入 确认 自动写入 只读 步数 编排 红线 mode write permission confirm auto read only orchestration safety",
   },
   ];
 }

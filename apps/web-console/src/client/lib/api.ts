@@ -1326,7 +1326,40 @@ export async function deleteAttachment(attachmentId: string): Promise<void> {
   );
 }
 
+export interface WorkTask {
+  id: string;
+  session_id: string;
+  goal: string;
+  partition_id: string | null;
+  workspace_id?: string;
+  strict_grounding: boolean;
+  attachment_ids: string[];
+  stage: "running" | "approval" | "paused" | "verifying" | "completed" | "rolling_back" | "rolled_back" | "conflict";
+  plan: ("inspect" | "implement" | "write" | "tests" | "execute" | "verify" | "deliver")[];
+  inspected: string[];
+  files: string[];
+  read_count: number;
+  verification: "none" | "bytes" | "passed" | "failed";
+  needs_verification: boolean;
+  conflict?: string;
+  reason?: string;
+  requires_auto: boolean;
+  can_resume: boolean;
+  can_rollback: boolean;
+}
+
+export function listWorkTasks(session: string) {
+  return requestJson<{ tasks: WorkTask[] }>("/api/admin/work-tasks?session_id=" + encodeURIComponent(session));
+}
+
+export function rollbackWorkTask({ session_id, id }: WorkTask) {
+  return requestJson<{ task: WorkTask }>("/api/admin/work-tasks/rollback", {
+    method: "POST", body: JSON.stringify({ session_id, id }),
+  });
+}
+
 export interface ChatRequestBody {
+  work_task_id?: string;
   message: string;
   session_id: string;
   page_url: string;

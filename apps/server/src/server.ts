@@ -70,6 +70,7 @@ import {
 import {
   declinesFileChanges,
   handleRequest,
+  planWork,
   namedFileTask,
   invalidateSessionProfileCache,
   type OrchestratorDeps,
@@ -189,6 +190,7 @@ import {
   type CompactionCheckpoint,
   type SessionContextStats,
 } from "./sessions.ts";
+import { createWorkJournal, type WorkRun } from "./work-journal.ts";
 import { createApprovalRegistry } from "./approvals.ts";
 import { FileFollowUpRuntime, fileBinding, fileFollowUp, isFileContinuation, type FileFollowUp } from "./file-follow-up.ts";
 import {
@@ -1761,7 +1763,22 @@ export async function createSavaletServer(
     const workspace = config.workspaces.find(item => item.id === id);
     return workspace ? realPathOrSelf(workspaceRoot(workspace, options.cwd)) : undefined;
   }
+  const work = createWorkJournal({
+    data: resolvedDataDir,
+    ipc: options.ipc,
+    enabled: id => runtime.plugin_host.isEnabled(id),
+    workspace(id) {
+      const ws = config.workspaces.find(item => item.id === id);
+      const scope = noteScopeForWorkspace(config, id);
+      if (ws && scope && isWorkspaceOwnerWritable(ws)) return { root: workspaceRoot(ws, cwd), scope };
+    },
+    audit(ctx, f, ok) {
+      activeAudit.record(ctx, "note.write", { scope: f.scope, rel_path: f.path },
+        decisionOf(ok, ok ? "ALLOWED" : "PATH_FORBIDDEN"));
+    },
+  });
   const approvalRegistry = createApprovalRegistry({
+    onCancel: work.cancel,
     now, sessions: sessionStore, workspaceRoot: approvalRoot,
     onHistoryError: () => emitLog("warn", "approval_history_failed", "操作已有结果，本次回执未能保存到对话。"),
   });
@@ -1780,7 +1797,7 @@ export async function createSavaletServer(
   async function autoApproveNote(
     ctx: RequestContext,
     call: ToolCall,
-    opts?: { signal?: AbortSignal; allowedWorkspaceIds?: ReadonlySet<string> },
+    opts?: { signal?: AbortSignal; allowedWorkspaceIds?: ReadonlySet<string>; task?: WorkRun },
   ): Promise<ToolResult> {
     const result = (status: ToolResult["status"], content: ToolResult["content"]): ToolResult => ({
       call_id: call.call_id, status, content, evidence_ids: [], truncated: false,
@@ -1822,6 +1839,7 @@ export async function createSavaletServer(
     };
     const parsedMode = parseLocalNoteWriteMode(args.mode);
     const mode = parsedMode ?? "create";
+    const before_write = opts?.task && work.barrier(opts.task, ctx, workspaceId, pluginId);
     let writeResult;
     if (isPatch) {
       const { target_text, replacement_text, reason } = args;
@@ -1834,7 +1852,8 @@ export async function createSavaletServer(
       }, {
         deployment_mode: deployment.mode,
         resolve_workspace: (id) => id === workspaceId ? { root, scope, visibility: workspace.visibility } : undefined,
-        still_enabled: pluginEnabled,
+        still_enabled: () => pluginEnabled() && !opts?.signal?.aborted,
+        before_write,
         now: clock,
       });
       auditWrite(writeResult.audit);
@@ -1851,9 +1870,11 @@ export async function createSavaletServer(
         workspace_visibility: workspace.visibility,
         forbidden_workspace_ids: config.workspaces.filter(({ visibility }) => isPublicWorkspace(visibility)).map(({ id }) => id),
         audit: auditWrite,
+        before_write,
         now: clock,
       });
     }
+    if (opts?.task) work.settle(opts.task, ctx, writeResult.status === "success");
     if (writeResult.status !== "success") {
       const errorDetail = extractWriteErrorDetail(writeResult);
       if (writeResult.status === "failed") {
@@ -2333,16 +2354,6 @@ export async function createSavaletServer(
       imageGateway = createSingleTargetGateway(target);
     }
 
-    // SSE 必须在校验通过后立即建流，避免模型耗时期间浏览器只能干等。
-    if (stream) {
-      startSse(res);
-      writeSseEvent(res, "start", {
-        request_id: ctx.request_id,
-        session_id: ctx.session_id,
-        role: ctx.viewer.role,
-      });
-    }
-
     // 主人多轮会话投影与检查点自动压缩（访客绝不读写主人持久化会话）。
     let autoCompactedCheckpoint: CompactionCheckpoint | undefined;
     if (owner) {
@@ -2415,7 +2426,8 @@ export async function createSavaletServer(
 
     const turnAbort = new AbortController();
     let followUp: FileFollowUp | undefined;
-    if (owner && ctx.session_window) {
+    const resumeId = body.value.work_task_id;
+    if (resumeId === undefined && owner && ctx.session_window) {
       const { messages } = await sessionStore.ensureSession(ctx.session_id);
       if (messages.at(-1)?.file_receipt) {
         const active = config.workspaces.find(item => item.id === ctx.location?.workspace_id);
@@ -2436,13 +2448,30 @@ export async function createSavaletServer(
     }
     let emittedDelta = false;
     let capturedRouteReason: string | undefined;
+    let task: WorkRun | undefined;
+    const intent = planWork(message);
+    const trackWork = owner && deployment.mode === "local" && isDirectLoopback(req) && !hasProxyHeaders(req) &&
+      !isIsolatedTestDataDir && permissionMode !== "read_only" && interactionMode === "work";
+    if (resumeId !== undefined && (!trackWork || typeof resumeId !== "string" || !resumeId)) {
+      return sendFailure(res, 403, "WORK_TASK_FORBIDDEN");
+    }
+    // Intent hints can miss a request. A write still needs a journal before
+    // the first mutation, even when we didn't pre-plan the turn as an edit.
+    const startWork = () => work.begin(ctx, {
+      engineering: intent.engineering, required: intent.requiresRun, addTests: intent.addTests,
+      partition: selectedPartition?.id ?? null, attachments: resolvedAttachments.map(item => item.attachment_id),
+      allowed: allowedAutoWriteWorkspaces,
+    }, permissionMode === "auto_write", resumeId);
     const turnTools = permissionMode === "auto_write"
       ? new AutoWriteToolRuntime(runtime.tools, (toolCtx, call) =>
-          serializeWorkspaceMutation(() =>
-            autoApproveNote(toolCtx, call, {
+          serializeWorkspaceMutation(async () => {
+            if (trackWork && !task) task = await startWork();
+            return autoApproveNote(toolCtx, call, {
+              task,
               signal: turnAbort.signal,
               ...(allowedAutoWriteWorkspaces ? { allowedWorkspaceIds: allowedAutoWriteWorkspaces } : {}),
-            })))
+            });
+          }))
       : runtime.tools;
     const capturing = new ApprovalCapturingRuntime(turnTools, (workspaceId) => noteScopeForWorkspace(config, workspaceId));
     const permittedTools =
@@ -2560,6 +2589,11 @@ export async function createSavaletServer(
         const writeGuidance = permissionMode === "auto_write"
           ? "本轮已启用 auto_write（自动写入·免确认），符合条件的写入会自动执行并记录审计日志。"
           : "受控写入模式下，每次写入均需人工明确确认。";
+        if (task && loopCtx.location?.workspace_id && writableIds.has(loopCtx.location.workspace_id)) {
+          const id = loopCtx.location.workspace_id;
+          return [...notes, "本轮可写 workspace_id=" + id + "，scope=" + noteScopeForWorkspace(config, id) +
+            "。直接读已知路径，未知文件用 workspace.search_files。只用提供的工具。" + writeGuidance + forbidden];
+        }
         const guidance = [
           readGuidance,
           `${defaultTarget}当前可写工作区（workspace_id 和 scope）：${writableTargets.join("、") || "无"}。` +
@@ -2687,7 +2721,31 @@ export async function createSavaletServer(
         turnAbort.abort();
       }
     };
+    if (trackWork && (intent.change || resumeId)) {
+      try {
+        task = await serializeWorkspaceMutation(startWork);
+        const run = task;
+        deps.workCheckpoint = {
+          done: run.files.map(f => f.path), seen: [...run.seen], onRead: path => work.note(run, path),
+          verified: (workspace, path) => run.files.some(f =>
+            f.workspace === workspace && f.path === path && f.pending === undefined),
+        };
+      } catch {
+        return sendFailure(res, 409, "WORK_TASK_CONFLICT");
+      }
+    }
+    // SSE 必须在校验通过后立即建流，避免模型耗时期间浏览器只能干等。
+    if (stream) {
+      startSse(res);
+      writeSseEvent(res, "start", {
+        request_id: ctx.request_id,
+        session_id: ctx.session_id,
+        role: ctx.viewer.role,
+      });
+    }
+
     res.once("close", onResponseClosed);
+    if (res.destroyed) turnAbort.abort();
     if (stream) {
       sseKeepaliveTimer = setInterval(() => {
         if (res.writableEnded || res.destroyed) {
@@ -2702,6 +2760,7 @@ export async function createSavaletServer(
       answer = await handler(ctx, deps);
     } catch (error) {
       stopSseKeepalive();
+      if (task) await serializeWorkspaceMutation(() => work.finish(task!, ctx, permissionMode === "auto_write", "INTERNAL_ERROR"));
       const reasonCode =
         error instanceof LlmGatewayError ? error.code : "INTERNAL_ERROR";
       logEvent(options.logger, {
@@ -2724,6 +2783,38 @@ export async function createSavaletServer(
     }
 
     const rawApprovals = capturing.takePendingApprovals();
+    if (trackWork && !task && rawApprovals.some(item =>
+        [LOCAL_NOTES_TOOL_NAME, RESEARCH_PATCH_TOOL, LOCAL_PATCH_TOOL].includes(item.tool_name))) {
+      task = await serializeWorkspaceMutation(startWork);
+    }
+    if (task) {
+      const failure = turnAbort.signal.aborted ? "ABORTED" : answer.warnings.find(code =>
+        /^(?:LLM_ERROR|WORK_INTERRUPTED|BUDGET_EXHAUSTED|WRITE_READBACK_MISMATCH|TOOL_FAILED_REPEATED|TOOL_DENIED_REPEATED|EMPTY_MODEL_RESPONSE|ABORTED|NO_WRITE_RECEIPT|TOOL_ARGS_INVALID:unstructured|WORK_WRITE_FAILED|LLM_GATEWAY_NOT_CONFIGURED)/.test(code));
+      const state = await serializeWorkspaceMutation(() =>
+        work.finish(task!, ctx, permissionMode === "auto_write", failure, rawApprovals.length > 0));
+      if (state.stage !== "approval") rawApprovals.length = 0;
+      if (state.stage === "rolled_back" || state.stage === "conflict") {
+        const cause = failure?.startsWith("LLM_ERROR") && answer.text.includes("HTTP 402") ? "模型计费请求失败（HTTP 402），请检查余额或切换模型。" :
+          failure === "BUDGET_EXHAUSTED" ? "本轮已达到执行上限。" :
+          failure?.startsWith("LLM_ERROR") ? "模型调用中断。" :
+          failure === "WORK_WRITE_FAILED" ? "部分文件未能写入。" :
+          failure === "WRITE_READBACK_MISMATCH" ? "文件回读与预期不符。" : "任务中断。";
+        const detail = state.stage === "rolled_back"
+          ? "已回滚本次任务的 " + state.files.length + " 个文件。进度已保留，可从断点继续。"
+          : "文件或权限有变化，已停止操作。请先核对工作区" + (state.conflict ? "中的 " + state.conflict : "") + "。";
+        answer = { ...answer, text: cause + detail, warnings: [...answer.warnings, "WORK_" + state.stage.toUpperCase()] };
+      } else if (state.files.length && state.verification !== "passed" && !rawApprovals.length) {
+        const unsupported = /(?:测试|用例|构建|编译|脚本).{0,12}(?:均通过|已通过|全部通过|全部成功|运行成功|执行成功|全绿)|\b(?:tests?|build|checks?) (?:all )?(?:pass(?:ed)?|succeeded|successful)\b/i.test(answer.text);
+        if (state.reason === "TESTS_PENDING" || unsupported) {
+          const summary = unsupported ? "已写入 " + state.files.join("、") + "。" : answer.text;
+          answer = {
+            ...answer,
+            text: summary + "\n\n文件已回读，尚无通过测试的执行回执。",
+            warnings: [...answer.warnings, "TESTS_PENDING"],
+          };
+        }
+      }
+    }
 
     if (!owner) {
       addGuestTokens(answer.usage.input_tokens + answer.usage.output_tokens);
@@ -2775,9 +2866,11 @@ export async function createSavaletServer(
     }
 
     const approvals = owner
-      ? approvalRegistry.register(ctx.viewer.user_id, ctx.session_id, sessionContext?.assistant_message_id, rawApprovals)
+      ? approvalRegistry.register(ctx.viewer.user_id, ctx.session_id, sessionContext?.assistant_message_id, rawApprovals,
+          task ? { id: task.id, attempt: task.attempt } : undefined)
       : [];
     const modeFields = {
+      ...(task ? { work_task: work.view(task) } : {}),
       interaction_mode: answer.interaction_mode ?? interactionMode,
       ...(answer.escalated_to_work
         ? { escalated_to_work: true, escalation_reason: answer.escalation_reason }
@@ -3728,7 +3821,7 @@ export async function createSavaletServer(
       (method === "DELETE" && /^\/api\/admin\/partitions\/[^/]+\/roots\/[^/]+$/.test(path)) ||
       (method === "POST" && (
         ["/api/admin/workspaces", QUICK_ATTACH_PATH, "/api/admin/workspaces/remove", "/api/admin/partitions",
-          "/api/admin/notes/confirm"].includes(path) || /^\/api\/admin\/partitions\/[^/]+\/roots$/.test(path)
+          "/api/admin/notes/confirm", "/api/admin/work-tasks/rollback"].includes(path) || /^\/api\/admin\/partitions\/[^/]+\/roots$/.test(path)
       ))
     );
     if (!workspaceMutation) return handleAdminRequest(req, res, url, path);
@@ -3806,6 +3899,30 @@ export async function createSavaletServer(
       return handleDesktopPty(req, res, url);
     }
 
+    if (path === "/api/admin/work-tasks" || path === "/api/admin/work-tasks/rollback") {
+      if (!requireLocalMachineAdmin(req, res)) return;
+      if (hasProxyHeaders(req) || isIsolatedTestDataDir) return sendFailure(res, 403, "LOCAL_ONLY");
+      if (path === "/api/admin/work-tasks") {
+        if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+        const session = url.searchParams.get("session_id");
+        if (!session || session.length > 256) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        return sendJson(res, 200, { tasks: work.list(ownerContext({ session_id: session }, "")) });
+      }
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (authenticateOwner(req).method !== "bearer_token" && !isSameOriginDesktopRequest(req)) {
+        return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      }
+      const body = await readJsonBody(req, 1024);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      const { session_id, id } = body.value;
+      if (typeof session_id !== "string" || typeof id !== "string") return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      try {
+        return sendJson(res, 200, { task: await work.rollback(ownerContext({ session_id }, ""), id) });
+      } catch {
+        return sendFailure(res, 409, "WORK_TASK_CONFLICT");
+      }
+    }
+
     if (path === "/api/admin/approvals/cancel") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       if (!requireLocalMachineAdmin(req, res)) return;
@@ -3824,6 +3941,16 @@ export async function createSavaletServer(
       const ctx = ownerContext({}, "");
       const { entry: boundApproval, reply } = await approvalRegistry.begin(ctx.viewer.user_id, VERIFIER_RUN_TOOL, body.value);
       if (reply) return sendJson(res, reply.status, reply.body);
+      const taskContext = { ...ctx, session_id: boundApproval?.session ?? ctx.session_id };
+      let proposed: WorkRun | undefined;
+      if (boundApproval?.work) {
+        try {
+          proposed = await work.confirm(taskContext, boundApproval.work);
+        } catch {
+          const stale = await approvalRegistry.finish(boundApproval, 409, { error: "APPROVAL_MISMATCH" });
+          return sendJson(res, stale.status, stale.body);
+        }
+      }
       const { approval_id: _id, ...params } = body.value;
       const result = await executeApprovedVerification(ctx, options.ipc, {
         ...(params as unknown as VerifierRunParams),
@@ -3850,6 +3977,8 @@ export async function createSavaletServer(
         responseStatus === 200
           ? (result as unknown as Record<string, unknown>)
           : ({ error: result.reason_code, ...result } as unknown as Record<string, unknown>);
+      if (proposed) await work.confirmed(proposed, taskContext,
+        result.status === "success" && result.exit_code === 0 && !result.timed_out, true);
       const finished = await approvalRegistry.finish(boundApproval, responseStatus, responseBody);
       return sendJson(res, finished.status, finished.body);
     }
@@ -5741,7 +5870,18 @@ export async function createSavaletServer(
       const tool = isPatch ? (patchPlugin === LOCAL_NOTES_PLUGIN_ID ? LOCAL_PATCH_TOOL : RESEARCH_PATCH_TOOL) : LOCAL_NOTES_TOOL_NAME;
       const { entry: boundApproval, reply } = await approvalRegistry.begin(ctx.viewer.user_id, tool, body.value);
       if (reply) return sendJson(res, reply.status, reply.body);
+      const taskContext = { ...ctx, session_id: boundApproval?.session ?? ctx.session_id };
+      let proposed: WorkRun | undefined;
+      if (boundApproval?.work) {
+        try {
+          proposed = await work.confirm(taskContext, boundApproval.work);
+        } catch {
+          const stale = await approvalRegistry.finish(boundApproval, 409, { error: "APPROVAL_MISMATCH" });
+          return sendJson(res, stale.status, stale.body);
+        }
+      }
       const finishConfirm = async (status: number, payload: Record<string, unknown>): Promise<void> => {
+        if (proposed) await work.confirmed(proposed, taskContext, status === 200);
         const finished = await approvalRegistry.finish(boundApproval, status, payload);
         sendJson(res, finished.status, finished.body);
       };
@@ -5754,6 +5894,7 @@ export async function createSavaletServer(
           deployment_mode: deployment.mode,
           resolve_workspace: researchServices.resolve_workspace,
           still_enabled: patchEnabled,
+          before_write: proposed && work.barrier(proposed, taskContext, workspaceId, patchPlugin),
           now: clock,
         });
         activeAudit.record(ctx, "note.write", { scope, rel_path: patch.rel_path },
@@ -5790,6 +5931,7 @@ export async function createSavaletServer(
         {
           workspace_root: workspaceRoot(workspace, options.cwd),
           still_enabled: () => runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID),
+          before_write: proposed && work.barrier(proposed, taskContext, workspaceId, LOCAL_NOTES_PLUGIN_ID),
           workspace_visibility: workspace.visibility,
           forbidden_workspace_ids: config.workspaces
             .filter(
@@ -6063,11 +6205,14 @@ export async function createSavaletServer(
       }
       if (req.method === "DELETE") {
         try {
+          const owner = ownerContext({ session_id: sessionId }, "");
+          if (!isIsolatedTestDataDir && work.busy(owner)) return sendFailure(res, 409, "WORK_TASK_BUSY");
           const deleted = await sessionStore.deleteSession(sessionId);
           if (!deleted) {
             sendFailure(res, 404, "SESSION_NOT_FOUND");
             return;
           }
+          if (!isIsolatedTestDataDir) work.forget(owner);
           sendJson(res, 200, { deleted: true, session_id: sessionId });
         } catch (err) {
           if (err instanceof SessionStoreError) {

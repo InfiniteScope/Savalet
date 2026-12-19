@@ -40,8 +40,17 @@ function compactObservationContent(toolName: string, rawContent: Record<string, 
   return content;
 }
 
-export function formatToolObservation(call: ToolCall, rawResult: ToolResult): string {
+export function formatToolObservation(call: ToolCall, rawResult: ToolResult, compact = false): string {
   const result = redactToolResult(rawResult);
+  if (compact && result.status === "success" && !result.truncated && !result.content.truncated &&
+      !result.evidence_ids.length && !result.next_cursor) {
+    const { workspace_id, rel_path, start_line, end_line, total_lines, content } = result.content;
+    if (call.tool_name === "workspace.read_file" && start_line === 1 && (result.content.start_column ?? 1) === 1 &&
+        end_line === total_lines && typeof content === "string") {
+      const full = "工作区、路径、全文 " + JSON.stringify([workspace_id, rel_path, content]);
+      if (full.length <= MAX_AGENT_OBSERVATION_CHARS) return full;
+    }
+  }
   const detail = result.content.error_detail;
   const osDenied = (call.tool_name === "local_notes.write" || isPatchTool(call.tool_name)) &&
     result.status === "failed" && detail && typeof detail === "object" &&

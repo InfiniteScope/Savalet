@@ -1,4 +1,5 @@
 import { planWork } from "./work-plan.ts";
+export { planWork };
 import { declinesLocalLookup, declinesWeb, publicSearchTopics, requestsLocalLookup, webOnlyClause, webAvailable, webCapabilityReply } from "./web-intent.ts";
 import type {
   Answer,

@@ -156,6 +156,8 @@ import {
   shouldPersistGettingStartedSeen,
   type GettingStartedOpenSource,
 } from "./lib/getting-started-host.ts";
+import { WorkTaskBar } from "./components/WorkTaskBar.tsx";
+import type { WorkTask } from "./lib/api.ts";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import { TerminalDock } from "./components/TerminalDock.tsx";
 import { chatWarnings } from "./lib/chatWarnings.ts";
@@ -336,6 +338,8 @@ function newMessageId(prefix: string): string {
 
 function describeError(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
+    if (error.code === "WORK_TASK_CONFLICT") return "进度或工作区已变更，请重新核对任务和文件。";
+    if (error.code === "WORK_TASK_FORBIDDEN") return "当前权限无法继续此任务。";
     if (error.detail) return error.detail;
     if (error.code === "AUTH_REQUIRED") return "需要主人权限才能执行此操作，请先完成鉴权。";
     if (error.code === "RATE_LIMITED") return "请求过于频繁或已达用量上限，请稍后再试。";
@@ -1697,8 +1701,8 @@ export function App() {
   );
 
   const sendMessage = useCallback(
-    async (raw?: string): Promise<void> => {
-      const text = (raw ?? input).trim();
+    async (raw?: string, task?: WorkTask): Promise<void> => {
+      const text = (task?.goal ?? raw ?? input).trim();
       if (text.length === 0 || busy) return;
 
       // 记录已发送消息，供输入框上下键快速回溯（去重相邻重复项，上限 50 条）
@@ -1710,7 +1714,7 @@ export function App() {
       promptHistoryIdxRef.current = -1;
       promptHistoryDraftRef.current = "";
 
-      const attachedSnapshot = ownerView ? [...attachments] : [];
+      const attachedSnapshot = ownerView && !task ? [...attachments] : [];
       const nowIso = new Date().toISOString();
       const userMessage: ChatMessage = {
         id: newMessageId("u"),
@@ -1740,8 +1744,10 @@ export function App() {
           warnings: [],
         },
       ]);
-      setInput("");
-      setAttachments([]);
+      if (!task) {
+        setInput("");
+        setAttachments([]);
+      }
       setBusy(true);
       setSelectedEvidenceId(null);
 
@@ -1754,6 +1760,7 @@ export function App() {
         ...(ownerView ? { partition_id: activePartitionId.length > 0 ? activePartitionId : null } : {}),
         ...(ownerView && modelOverride !== "auto" ? { model_override: modelOverride } : {}),
         ...(ownerView ? { interaction_mode: interactionMode } : {}),
+        ...(task ? { interaction_mode: "work" as const, work_task_id: task.id, attachment_ids: task.attachment_ids } : {}),
         ...(ownerView ? { permission_mode: permissionMode } : {}),
         ...(ownerView ? { strict_grounding: strictGrounding } : {}),
         ...(attachedSnapshot.length > 0
@@ -1971,6 +1978,7 @@ export function App() {
           });
         }
       } finally {
+        if (controller.signal.aborted && ownerView) void loadSessions();
         if (abortRef.current === controller) abortRef.current = null;
         setBusy(false);
       }
@@ -4136,6 +4144,20 @@ export function App() {
                     </button>
                   </div>
                 ) : null}
+
+                {ownerView && canManageLocal && (
+                  <WorkTaskBar
+                    key={sessionId}
+                    session={sessionId}
+                    partition={activePartitionId || null}
+                    busy={busy || approvalBusy}
+                    streamingWork={busy && interactionMode === "work"}
+                    permission={permissionMode}
+                    strict={strictGrounding}
+                    english={language === "en"}
+                    resume={task => void sendMessage(undefined, task)}
+                  />
+                )}
 
                 {/* Floating Rounded v2.3 Composer Dock */}
                 <ComposerBar

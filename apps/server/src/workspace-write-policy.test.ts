@@ -130,7 +130,7 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
   }
 
   return {
-    cwd, mountedPath, localYaml, config, server, ipc, live, changes, request, root,
+    cwd, mountedPath, localYaml, config, server, ipc, live, changes, request, root, port,
     patch: (id: string, value: unknown, owner = true) => request("PATCH", `${WORKSPACES}/${id}`, value, owner),
     persisted: () => normalizeAppConfig(parseConfigYaml(readFileSync(localYaml, "utf8"))).workspaces,
   };
@@ -2287,7 +2287,7 @@ async function workFixture(t: TestContext, llm: MockLlmGateway) {
   const run = async (message: string) => (await request("POST", "/api/chat", {
     interaction_mode: "work", partition_id, permission_mode: "auto_write", message,
   })).body.answer;
-  return { run, mountedPath };
+  return { run, mountedPath, request, partition_id };
 }
 
 test("project work keeps earlier sources across scans and scopes patches to the requested language", async t => {
@@ -2379,7 +2379,8 @@ test("Word delivery recovers only through a validated tool call and binary recei
   } });
   const { run, mountedPath } = await workFixture(t, llm);
   const answer = await run("请将以下情况整理为 Word 文件 report.docx，发版延期。");
-  assert.equal(calls, 3);
+  assert.equal(calls, 2); // No paid wrap-up after a verified, file-only delivery.
+  assert.match(answer.text, /report\.docx.*校验/);
   assert.equal(existsSync(join(mountedPath, "wrong.docx")), false);
   assert.equal(readFileSync(join(mountedPath, "report.docx")).subarray(0, 2).toString(), "PK");
   assert.equal(answer.trace.filter((s: ToolCall) => s.tool_name === "local_notes.write").length, 1);
@@ -2388,16 +2389,192 @@ test("Word delivery recovers only through a validated tool call and binary recei
   assert.ok(!answer.warnings.includes("NO_WRITE_RECEIPT"));
 });
 
-test("interrupted edit preserves a real receipt and identifies an upstream payment failure", async t => {
+const projectGoal = "请修复这个项目的代码并补上测试。";
+const editFile = (rel_path: string): ToolCall => ({
+  call_id: "edit_" + rel_path, tool_name: "local_notes.patch", arguments: { ...PATCH_NOTE, rel_path },
+});
+
+test("HTTP 402 rolls back four edits, a creation and an append. Resume reuses the verified progress", async t => {
   let calls = 0;
-  const llm = new MockLlmGateway({ handler: () => {
-    if (calls++ === 0) return { tool_calls: [{ call_id: "edit", tool_name: "local_notes.patch",
-      arguments: { ...PATCH_NOTE, rel_path: "part.ts" } }] };
-    throw new LlmGatewayError("UPSTREAM_ERROR", "Insufficient Balance", { status: 402 });
+  let during = "";
+  const files = ["model.ts","queue.ts","api.ts","view.ts"];
+  const llm = new MockLlmGateway({ handler: ({ envelope, options }) => {
+    switch (calls++) {
+      case 0:
+        assert.ok(!options.tools?.some(t => t.name === "knowledge.outline"));
+        return { tool_calls: files.map(editFile) };
+      case 1:
+        return { tool_calls: ["create","append"].map((mode,i) => ({
+          call_id: mode, tool_name: "local_notes.write",
+          arguments: { workspace_id: MOUNTED_ID, mode, content:"// change", rel_path: i ? "history.ts" : "created.ts" },
+        })) };
+      case 2: throw new LlmGatewayError("UPSTREAM_ERROR", "Insufficient Balance", { status: 402 });
+      case 3:
+        during = envelope.dynamic_suffix.join("\n");
+        return { tool_calls: [editFile("tests.ts")] };
+      default: return { text: "改动已保存，未运行测试。" };
+    }
   } });
-  const { run, mountedPath } = await workFixture(t, llm);
-  writeFileSync(join(mountedPath, "part.ts"), "original");
-  const answer = await run("请修复这个项目的代码并补上测试。");
-  assert.match(answer.text, /part\.ts[\s\S]*HTTP 402[\s\S]*余额[\s\S]*任务未完成/);
-  assert.equal(readFileSync(join(mountedPath, "part.ts"), "utf8"), "revised");
+  const { request, mountedPath, partition_id } = await workFixture(t, llm);
+  const path = (name: string) => join(mountedPath, name);
+  const read = (name: string) => readFileSync(path(name),"utf8");
+  for (const file of [...files, "tests.ts", "history.ts"]) writeFileSync(path(file), "original\r\n");
+  const body = { permission_mode:"auto_write", interaction_mode:"work", message: projectGoal, partition_id,
+    session_id:"recovery_example" };
+  const { body: { work_task: task, answer } } = await request("POST","/api/chat",body);
+  assert.match(answer.text,/HTTP 402[\s\S]*余额[\s\S]*已回滚/);
+  assert.equal(task.stage,"rolled_back");
+  assert.equal(task.files.length,6);
+  assert.equal(existsSync(path("created.ts")),false);
+  for (const file of [...files, "history.ts"]) assert.equal(read(file),"original\r\n");
+  const next = { ...body, work_task_id:task.id };
+  assert.equal((await request("POST","/api/chat",{ ...next, session_id:"another" })).status,409);
+  assert.equal((await request("POST","/api/chat",{ ...next, message:projectGoal + "修改日志" })).status,409);
+  assert.equal((await request("POST","/api/chat",{ ...next, permission_mode:"read_only" })).status,403);
+  assert.equal((await request("POST","/api/chat",{ ...next, permission_mode:"controlled_write" })).status,409);
+  assert.equal(calls,3);
+  const result = await request("POST","/api/chat",next);
+  assert.equal(result.status,200);
+  assert.match(during,/断点继续/);
+  assert.match(during,/queue\.ts/);
+  assert.equal(result.body.work_task.stage,"completed");
+  assert.equal(result.body.work_task.verification,"bytes");
+  for (const file of [...files, "tests.ts"]) assert.equal(read(file),"revised\r\n");
+  assert.match(read("history.ts"),/^original\r\n\/\/ change/);
+  assert.match(read("created.ts"),/^\/\/ change/);
+  assert.equal((await request("POST","/api/chat",next)).status,409);
+  const list = "/api/admin/work-tasks?session_id=" + body.session_id;
+  assert.equal((await request("GET",list)).body.tasks[0].files.length,7);
+  assert.equal((await request("GET",list,undefined,false)).status,403);
+  const undo = { session_id:body.session_id, id:task.id };
+  writeFileSync(path(files[0]!),"edited by user");
+  const rollback = "/api/admin/work-tasks/rollback";
+  assert.equal((await request("POST",rollback,undo)).status,409);
+  assert.equal(read("model.ts"),"edited by user");
+  assert.equal(read("tests.ts"),"revised\r\n");
+  assert.equal((await request("GET",list)).body.tasks[0].conflict,"model.ts");
+  writeFileSync(path("model.ts"),"revised\r\n");
+  assert.equal((await request("POST",rollback,undo)).body.task.stage,"rolled_back");
+  assert.equal(read("tests.ts"),"original\r\n");
+  assert.equal(existsSync(path("created.ts")),false);
+});
+
+test("resuming controlled work invalidates older approvals and explicit test requests stay pending", async t => {
+  let calls = 0;
+  const llm = new MockLlmGateway({ handler: () => calls++ < 2
+    ? { tool_calls: [editFile("app.ts")] } : { text: "测试已通过" } });
+  const { request, mountedPath, partition_id } = await workFixture(t,llm);
+  const path = join(mountedPath,"app.ts");
+  writeFileSync(path,"original");
+  const body = { permission_mode:"controlled_write", interaction_mode:"work", message:projectGoal+"然后运行测试。",
+    partition_id, session_id:"guarded" };
+  const { body:first } = await request("POST","/api/chat",body);
+  const next = { ...body, work_task_id:first.work_task.id };
+  const { body:second } = await request("POST","/api/chat",next);
+  assert.equal(second.work_task.stage,"approval");
+  for (const [proposal,expected] of [[first,409],[second,200]] as const) {
+    const [a] = proposal.approvals;
+    assert.equal((await request("POST",CONFIRM,{ ...a.arguments,approval_id:a.approval_id })).status,expected);
+    assert.equal(readFileSync(path,"utf8"),expected === 200 ? "revised" : "original");
+  }
+  const { body:last } = await request("POST","/api/chat",next);
+  assert.equal(last.work_task.stage,"paused");
+  assert.equal(last.work_task.reason,"TESTS_PENDING");
+  assert.match(last.answer.text,/尚无通过测试/);
+  assert.doesNotMatch(last.answer.text,/测试已通过/);
+});
+
+test("a repeated inspection still offers computation and restricts delivery to the named JSON", async t => {
+  let step = 0;
+  const offered: string[][] = [];
+  const llm = new MockLlmGateway({ handler: ({options}) => {
+    offered.push(options.tools?.map(t => t.name) ?? []);
+    const n = step++;
+    const args = { workspace_id:MOUNTED_ID, rel_path:"sales.csv" };
+    if (n < 3) return { tool_calls: [{ call_id: "agg"+n, tool_name:"workspace.aggregate",
+      arguments:{ ...args, ...(n < 2 ? {inspect:true} : {sum:"qty"}) } }] };
+    if (n === 3) return { tool_calls: ["unrelated.json","report.json","copy.json"].map((rel_path,i) => ({
+      call_id:"write"+i,tool_name:"local_notes.write",arguments:{ ...args,rel_path,mode:"create",content:'{"sum":5}' },
+    })) };
+    return { text:"已交付" };
+  } });
+  const { run, mountedPath } = await workFixture(t,llm);
+  writeFileSync(join(mountedPath,"sales.csv"),"qty\n2\n3\n");
+  const result = await run("请汇总 sales.csv 的销量，写入 report.json。");
+  assert.deepEqual(offered[2],["workspace.aggregate"]);
+  assert.equal(offered.length,4);
+  assert.ok(result.warnings.includes("OFF_TARGET_WRITE_SKIPPED"));
+  assert.deepEqual(readdirSync(mountedPath).sort(),["report.json","sales.csv"]);
+});
+
+test("Office delivery skips unsolicited copies and closes the tool menu after package validation", async t => {
+  let step = 0;
+  const llm = new MockLlmGateway({ handler: ({options}) => {
+    if (step++ > 0) {
+      assert.ok(!options.tools?.length);
+      return {text:"已保存。"};
+    }
+    return { tool_calls:["周会汇报.pptx","deck.pptx"].map((rel_path,i) => ({
+      call_id:"write"+i,tool_name:"local_notes.write",arguments:{
+        workspace_id:MOUNTED_ID,rel_path,mode:"create",
+        content:JSON.stringify({ title:"周会",slides:[{title:"进展",bullets:["第一季度"]}] }),
+      },
+    })) };
+  } });
+  const { run, mountedPath } = await workFixture(t,llm);
+  const result = await run("制作周会汇报 deck.pptx，内容为第一季度进展。");
+  assert.deepEqual(readdirSync(mountedPath),["deck.pptx"]);
+  assert.equal(step,1);
+  assert.ok(!result.warnings.includes("WORK_ROLLED_BACK"));
+});
+
+test("disconnecting a real SSE client rolls back both files and leaves an accessible checkpoint", async t => {
+  let written!: () => void;
+  const ready = new Promise<void>(resolve => { written = resolve; });
+  const { request, port, mountedPath, patch } = await start(t, {
+    handler: async (ctx,deps) => {
+      for (const name of ["a.ts","b.ts"]) {
+        const result = await deps.tools!.invoke(ctx,editFile(name));
+        assert.equal(result.status,"success");
+      }
+      written();
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve,3000);
+        deps.signal!.addEventListener("abort",()=>{ clearTimeout(timer); resolve(); },{ once:true });
+      });
+      return {
+        text:"interrupted", route:"AGENT_LOOP", evidence_ids:[], content_version:"test", warnings:[],
+        usage:{ model_calls:0, model_tier:"none", input_tokens:0, output_tokens:0, cached_tokens:0, latency_ms:0 },
+      };
+    },
+  });
+  await patch(MOUNTED_ID,{allow_owner_write:true});
+  for (const name of ["a.ts","b.ts"]) writeFileSync(join(mountedPath,name),"original");
+  const controller = new AbortController();
+  const session_id = "sse_checkpoint";
+  const response = await fetch("http://127.0.0.1:"+port+"/api/chat/stream",{
+    method:"POST", signal:controller.signal,
+    headers:{Authorization:"Bearer "+OWNER_TOKEN,"Content-Type":"application/json"},
+    body:JSON.stringify({session_id,interaction_mode:"work",permission_mode:"auto_write",
+      workspace_id:MOUNTED_ID,message:projectGoal}),
+  });
+  assert.equal(response.status,200);
+  await Promise.race([ready,new Promise((_,reject) => setTimeout(() => reject(Error("No writes")),2500).unref())]);
+  const read = (path:string)=>readFileSync(join(mountedPath,path),"utf8");
+  assert.equal(read("b.ts"),"revised");
+  controller.abort();
+  const list = "/api/admin/work-tasks?session_id="+session_id;
+  for(let n=0;n<80;n++) {
+    const { tasks:[task] } = (await request("GET",list)).body;
+    if(task.stage === "rolled_back") {
+      assert.equal(task.reason,"ABORTED");
+      assert.equal(task.can_resume,true);
+      break;
+    }
+    await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  assert.equal(read("a.ts"),"original");
+  assert.equal(read("b.ts"),"original");
+  assert.equal((await request("DELETE","/api/admin/sessions/owner:"+session_id)).status,200);
+  assert.deepEqual((await request("GET",list)).body.tasks,[]);
 });

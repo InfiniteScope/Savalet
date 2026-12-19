@@ -3,12 +3,15 @@ import { LOCAL_NOTES_TOOL_NAME, LOCAL_PATCH_TOOL } from "@savalet/plugin-local-n
 import { RESEARCH_PATCH_TOOL } from "@savalet/plugin-research-agent";
 import { VERIFIER_RUN_TOOL } from "@savalet/plugin-desktop-verifier";
 import type { PendingApproval } from "./runtime.ts";
+import type { WorkTicket } from "./work-journal.ts";
 import type { WorkbenchSessions } from "./core-sessions.ts";
 import { fileBinding, type FileReceipt } from "./file-follow-up.ts";
 
 type Payload = Record<string, unknown>;
 type Reply = { status: number; body: Payload };
+
 type Approval = {
+  work?: WorkTicket;
   tool: string;
   call: string;
   owner: string;
@@ -93,12 +96,13 @@ function describe(entry: Approval, status: "success" | "failed" | "cancelled", b
 export function createApprovalRegistry(options: {
   now: () => number;
   sessions: WorkbenchSessions;
+  onCancel?(owner: string, session: string, work: WorkTicket): void;
   workspaceRoot: (id: string) => string | undefined;
   onHistoryError: () => void;
 }) {
   const entries = new Map<string, Approval>();
 
-  function register(owner: string, session: string, message: string | undefined, items: PendingApproval[]) {
+  function register(owner: string, session: string, message: string | undefined, items: PendingApproval[], work?: WorkTicket) {
     const cutoff = options.now() - TTL_MS;
     for (const [id, entry] of entries) if (entry.created < cutoff) entries.delete(id);
     return items.map(item => {
@@ -109,7 +113,7 @@ export function createApprovalRegistry(options: {
       const id = "apr_" + randomUUID().replace(/-/g, "").slice(0, 20);
       const expected = item.expected_sha256 || args.expected_sha256;
       entries.set(id, {
-        owner, session, message, tool, call: item.call_id, created: options.now(),
+        owner, session, message, tool, work, call: item.call_id, created: options.now(),
         fingerprint: fingerprint(tool, args), workspace, root: options.workspaceRoot(workspace),
         action: tool === VERIFIER_RUN_TOOL ? "验证" : isPatch(tool) ? "修订"
           : args.mode === "append" ? "追加" : "新建",
@@ -180,6 +184,7 @@ export function createApprovalRegistry(options: {
     if (!entry) return failure(410, "APPROVAL_EXPIRED");
     if (entry.running) return failure(409, "APPROVAL_IN_PROGRESS");
     if (!entry.reply) {
+      if (entry.work) options.onCancel?.(owner, entry.session, entry.work);
       entry.running = true;
       await finish(entry, 409, { error: "APPROVAL_CANCELLED", status: "cancelled" });
     }

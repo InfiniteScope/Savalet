@@ -93,6 +93,8 @@ export interface LocalNoteAuditEntry {
 }
 
 export interface LocalNotesWriteDeps {
+  /** Only the trusted host supplies the checkpoint barrier. */
+  before_write?: (relPath: string, original: Buffer | null, updated: Buffer) => void;
   still_enabled?: () => boolean;
   /** 由服务端配置解析得到的受控工作区根目录，绝不接受客户端传入。 */
   workspace_root: string;
@@ -226,6 +228,7 @@ type NoteWriteStage = "workspace_realpath" | "path_components" | "parent_lstat" 
 
 function appendExistingText(
   root: string, target: string, existing: Stats, content: string, setStage: (stage: NoteWriteStage) => void,
+  checkpoint?: (before: Buffer, after: Buffer) => void,
 ): boolean {
   if (existing.size > MAX_EXISTING_NOTE_BYTES || existing.nlink > 1) return false;
   setStage("append_open");
@@ -238,6 +241,7 @@ function appendExistingText(
     const info = fstatSync(fd);
     if (!info.isFile() || info.dev !== existing.dev || info.ino !== existing.ino ||
         info.nlink > 1 || info.size > MAX_EXISTING_NOTE_BYTES) return false;
+    const original = checkpoint ? Buffer.alloc(info.size) : undefined;
     const buffer = Buffer.alloc(64 * 1024);
     const decoder = new TextDecoder("utf-8", { fatal: true });
     // Read the original bytes through the same descriptor used to append.
@@ -245,6 +249,7 @@ function appendExistingText(
       const count = readSync(fd, buffer, 0, Math.min(buffer.length, info.size - offset), offset);
       if (count === 0) return false;
       const bytes = buffer.subarray(0, count);
+      if (original) bytes.copy(original, offset);
       if (bytes.includes(0)) return false;
       try {
         decoder.decode(bytes, { stream: offset + count < info.size });
@@ -261,6 +266,7 @@ function appendExistingText(
     if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino ||
         current.nlink > 1 || current.size !== info.size) return false;
     setStage("write_or_close");
+    if (original) checkpoint?.(original, Buffer.concat([original, Buffer.from(content)]));
     writeStarted = true;
     writeFileSync(fd, content, "utf8");
     return true;
@@ -474,11 +480,13 @@ export async function executeApprovedNoteWrite(
       if (existing && mode === "create") return fail("failed", "TARGET_EXISTS");
 
       if (existing) {
-        if (!appendExistingText(rootReal, target, existing, content, setStage)) {
+        if (!appendExistingText(rootReal, target, existing, content, setStage, deps.before_write
+          ? (before, after) => deps.before_write!(finalRelPath, before, after) : undefined)) {
           return fail("denied", "PATH_FORBIDDEN");
         }
       } else {
         setStage("create_open");
+        deps.before_write?.(finalRelPath, null, binary ?? Buffer.from(content));
         const fd = openSync(target, binary ? "wx+" : "wx", 0o600);
         setStage("write_or_close");
         try {

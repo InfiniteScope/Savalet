@@ -46,6 +46,8 @@ type PatchDeps = {
 };
 
 interface ApprovedPatchDeps extends PatchDeps {
+  /** Synchronous write-ahead barrier, after authorization and before atomic replacement. */
+  before_write?: (relPath: string, original: Buffer, updated: Buffer) => void;
   now?: () => Date;
   still_enabled?: () => boolean;
 }
@@ -346,6 +348,7 @@ export async function executeApprovedNotePatch(
           current.info.ino !== note.info.ino || !current.bytes.equals(note.bytes)) {
         throw new PatchError("TARGET_CHANGED");
       }
+      deps.before_write?.(relPath, note.bytes, Buffer.from(updated));
       setStage("rename");
       renameSync(temp, note.target);
     } catch (error) {

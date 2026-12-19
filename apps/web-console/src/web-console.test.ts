@@ -1663,6 +1663,12 @@ test("composer bar wires owner-only Chat/Work mode switcher and escalation metad
 
   const app = clientSource("App.tsx");
   assert.match(app, /interaction_mode:\s*interactionMode/);
+  assert.match(app, /work_task_id: task.id/);
+  assert.match(app, /attachment_ids: task.attachment_ids/);
+  const tasks = clientSource("components/WorkTaskBar.tsx");
+  assert.match(tasks, /confirm === task.id/);
+  assert.match(tasks, /task.requires_auto && permission !== "auto_write"/);
+  assert.match(tasks, /task.partition_id !== partition/);
   assert.match(app, /mode\.switch_to_work/);
   assert.match(app, /Chat → Work/);
 });

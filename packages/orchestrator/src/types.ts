@@ -185,6 +185,12 @@ export interface OrchestratorDeps {
   images?: import("@savalet/llm-gateway").GatewayRequestOptions["images"];
   tools?: ToolRuntime;
   /** Workspace and capability guidance for owner prompts and the agent loop. */
+  workCheckpoint?: {
+    done: string[];
+    seen: string[];
+    onRead(path: string): void;
+    verified(workspace: unknown, path: string): boolean;
+  };
   agentLoopNotes?: (ctx: RequestContext) => Promise<readonly string[]>;
   /** Matched by the host against a settled receipt and this turn's selected workspace. */
   fileFollowUp?: { kind: "continue" | "read_back"; workspace_id: string; paths: readonly string[] };

@@ -14468,3 +14468,72 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
 .v2-update-panel details { font-size: 13px; color: var(--ink-secondary); overflow-wrap: anywhere; }
 .v2-update-panel details p { white-space: pre-wrap; max-height: 160px; overflow: auto; }
 .v2-update-panel summary { cursor: pointer; padding: 8px 0; }
+
+.work-tasks {
+  flex: none;
+  padding-inline: var(--reading-gap);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.work-tasks details {
+  margin-inline: auto;
+  max-width: 784px;
+}
+
+.work-tasks summary {
+  cursor: pointer;
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+}
+
+.work-tasks summary strong { color: var(--ink-primary); }
+.work-tasks summary span { margin-left: 16px; color: var(--ink-muted); }
+
+.work-task-detail {
+  max-height: min(240px, 28vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: grid;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 16px;
+  background: var(--bg-panel);
+  overflow-wrap: anywhere;
+}
+
+.work-task-detail p { margin: 0; }
+.work-task-files { font-family: var(--font-mono, monospace); }
+.work-task-list { display: flex; gap: 8px; overflow-x: auto; }
+.work-task-detail button {
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--bg-stage);
+  color: var(--ink-primary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.work-task-list button { flex: none; max-width: 75%; text-overflow: ellipsis; overflow: hidden; }
+.work-task-detail button:hover { background: var(--bg-active); }
+.work-task-detail button:disabled { opacity: .55; cursor: default; }
+.work-task-actions, .work-task-detail ol {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.work-task-detail li { color: var(--ink-muted); }
+.work-task-detail li[aria-current], .work-task-list [aria-pressed="true"] {
+  color: var(--accent-teal);
+  font-weight: 600;
+}
+
+.work-task-actions { justify-content: end; }
+.work-task-actions:empty { display: none; }
+.work-task-actions button:first-child { color: var(--accent-teal); font-weight: 600; }

@@ -382,3 +382,44 @@ test("environment bridge accepts only the fixed loopback origin and carries its 
     ["GET", "/desktop/pty/sessions", "Bearer desktop-bridge-secret"],
   ]);
 });
+
+test("a Work checkpoint records the confirmed verifier exit and offers rollback after failure", async t => {
+  const { request, root, toggle } = await start(t, {
+    handler: async (ctx, deps) => {
+      const created = await deps.tools!.invoke(ctx, {
+        call_id: "write", tool_name: "local_notes.write",
+        arguments: { workspace_id: args.workspace_id, rel_path: "data.txt", mode:"create", content:"staged" },
+      });
+      assert.equal(created.status,"success");
+      const proposed = await deps.tools!.invoke(ctx, { call_id: "check", tool_name: VERIFIER_RUN_TOOL, arguments: args });
+      assert.equal(proposed.status,"pending_approval");
+      return {
+        text: "等待验证", route:"AGENT_LOOP", evidence_ids:[], content_version:"test", warnings:["APPROVAL_REQUIRED"],
+        usage: { model_calls:0, model_tier:"none", input_tokens:0, output_tokens:0, cached_tokens:0, latency_ms:0 },
+      };
+    },
+  });
+  await toggle("desktop-verifier");
+  assert.equal((await request("PATCH","/api/admin/workspaces/ws_project",{allow_owner_write:true})).status,200);
+  for (const code of [1,0]) {
+    writeFileSync(join(root,args.rel_path),"process.exitCode = " + code + ";\n");
+    const session_id = "check_task_" + code;
+    const result = await request("POST","/api/chat",{
+      session_id, workspace_id:args.workspace_id, interaction_mode:"work", permission_mode:"auto_write",
+      message:"请在工作区创建 data.txt，然后运行测试。",
+    });
+    assert.equal(result.status,200);
+    const { work_task: task, approvals: [approval] } = result.body;
+    assert.equal(task.stage,"approval");
+    assert.equal(task.verification,"bytes");
+    const confirmed = await request("POST",CONFIRM,{ ...approval.arguments, approval_id:approval.approval_id });
+    assert.equal(confirmed.body.exit_code,code);
+    const { tasks: [after] } = (await request("GET","/api/admin/work-tasks?session_id="+session_id)).body;
+    assert.equal(after.verification,code ? "failed" : "passed");
+    assert.equal(after.stage,code ? "paused" : "completed");
+    assert.equal(existsSync(join(root,"data.txt")),true);
+    const undo = await request("POST","/api/admin/work-tasks/rollback",{ session_id, id:task.id });
+    assert.equal(undo.body.task.stage,"rolled_back");
+    assert.equal(existsSync(join(root,"data.txt")),false);
+  }
+});
