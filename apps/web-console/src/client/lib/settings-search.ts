@@ -48,5 +48,10 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
   ) : [];
   const updates = desktop && canManage && matches("版本更新 自动检查 自动下载 desktop updates version download")
     ? [{ tab: "about" as const, id: "updates", label: language === "en" ? "Desktop updates" : "版本更新" }] : [];
-  return [...rows, ...tabs, ...connections, ...updates];
+  const shell = desktop && canManage ? [
+    ["closeMode", "关闭主窗口时", "When closing the window", "关闭窗口 后台 托盘 退出 关闭方式 tray background quit close"],
+    ["companion", "桌面悬浮窗", "Floating window", "悬浮球 胶囊 快速对话 随手记 桌面 全局快捷键 浮窗 companion quick chat shortcut"],
+  ].flatMap(([id, zh, en, aliases]) => matches([zh, en, aliases].join(" "))
+    ? [{ tab: "general" as const, id, label: language === "en" ? en : zh }] : []) : [];
+  return [...rows, ...tabs, ...connections, ...shell, ...updates];
 }

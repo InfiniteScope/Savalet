@@ -1,0 +1,36 @@
+/** Owner-local UI commands. The desktop bridge supplies plugin state itself. */
+export type DesktopCloseMode = "ask" | "tray" | "exit";
+export type CompanionHotkey = "space" | "j" | "off";
+export type DesktopTarget = "main" | "new_chat" | "search" | "discovery" | "settings" | "models" | "plugins" | "session";
+
+export interface DesktopShellState {
+  close_mode: DesktopCloseMode;
+  tray_available: boolean;
+  hotkey: CompanionHotkey;
+  hotkey_active: boolean;
+  companion_enabled: boolean;
+  companion_visible: boolean;
+  expanded: boolean;
+  english: boolean;
+  dark: boolean;
+  mac: boolean;
+  asking: boolean;
+}
+
+export type DesktopShellRequest =
+  | { action: "connect"; dark: boolean; english: boolean }
+  | { action: "status" | "reveal" | "hide" | "reset" | "expand" | "collapse" | "drag" }
+  | { action: "preferences"; close_mode?: DesktopCloseMode; hotkey?: CompanionHotkey }
+  | { action: "decide"; decision: DesktopCloseMode; remember: boolean }
+  | { action: "show"; target: DesktopTarget; session_id?: string };
+
+export type DesktopShellEvent =
+  | { action: "closing" }
+  | { action: "changed"; state: DesktopShellState }
+  | { action: "open"; target: DesktopTarget; session_id?: string };
+
+export interface DesktopCapture {
+  file_name: string;
+  text: string;
+  warnings: string[];
+}

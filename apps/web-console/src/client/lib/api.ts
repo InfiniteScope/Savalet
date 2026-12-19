@@ -1,3 +1,4 @@
+import type { DesktopCapture, DesktopShellRequest, DesktopShellState } from "@savalet/contracts/desktop-shell";
 /**
  * 统一后端请求层。
  *
@@ -582,7 +583,7 @@ export async function fetchDefaultNotesWorkspace(): Promise<DefaultNotesWorkspac
 
 /** 更新或恢复默认笔记产出目录（仅本地主人模式）。 */
 export async function updateDefaultNotesWorkspace(
-  input: { path?: string; reset?: boolean },
+  input: { path?: string; reset?: boolean; create_only?: boolean },
 ): Promise<DefaultNotesWorkspaceInfo & { persisted: boolean }> {
   const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces/default-notes", {
     method: "PUT",
@@ -1128,6 +1129,7 @@ export async function exportProfile(
 }
 
 export interface NoteConfirmInput {
+  source?: "companion";
   approval_id?: string;
   workspace_id?: unknown;
   rel_path?: unknown;
@@ -1182,6 +1184,7 @@ export async function confirmNote(input: NoteConfirmInput): Promise<NoteConfirmR
           ...(typeof input.scope === "string" && input.scope.length > 0 ? { scope: input.scope } : {}),
           content: typeof input.content === "string" ? input.content : "",
           ...(input.mode !== undefined ? { mode: input.mode } : {}),
+          ...(input.source === "companion" ? { source: input.source } : {}),
         }),
   });
 }
@@ -1333,6 +1336,23 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return btoa(binary);
+}
+
+export async function previewDesktopFile(file: File, signal?: AbortSignal): Promise<DesktopCapture> {
+  if (file.size > 16 * 1024 * 1024) throw new ApiError(413, "ATTACHMENT_TOO_LARGE");
+  return requestJson<DesktopCapture>("/api/admin/desktop/capture", {
+    method: "POST",
+    signal,
+    body: JSON.stringify({
+      file_name: file.name, mime: file.type, content_base64: arrayBufferToBase64(await file.arrayBuffer()),
+    }),
+  });
+}
+
+export function desktopShell(command: DesktopShellRequest): Promise<DesktopShellState> {
+  return requestJson<DesktopShellState>("/api/admin/desktop/shell", {
+    method: "POST", body: JSON.stringify(command),
+  });
 }
 
 export async function uploadAttachment(file: File): Promise<UploadedAttachment> {

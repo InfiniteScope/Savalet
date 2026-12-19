@@ -756,9 +756,12 @@ test("built assets satisfy strict CSP and contain no injection sinks", { skip: !
   assert.doesNotMatch(html, /\son\w+\s*=/i);
   assert.doesNotMatch(html, /https?:\/\//i);
 
-  const appJs = read(join(DIST_DIR, "app.js"));
+  // The tiny bootstrap, workbench, companion and shared API now load independently.
+  const application = walk(DIST_DIR).filter(path =>
+    path.endsWith(".js") && !/[\\/](?:vendor|syntax)-[^/\\]+\.js$/.test(path));
+  const appJs = application.map(read).join("\n");
   for (const sink of ["dangerouslySetInnerHTML", "innerHTML", "document.write", "eval(", "new Function"]) {
-    assert.ok(!appJs.includes(sink), `构建入口 app.js 含禁用片段：${sink}`);
+    assert.ok(!appJs.includes(sink), `业务脚本含禁用片段：${sink}`);
   }
   assert.ok(appJs.includes("/api/auth/session"));
   assert.ok(appJs.includes("/api/auth/local-bootstrap"));
@@ -782,8 +785,7 @@ test("built assets satisfy strict CSP and contain no injection sinks", { skip: !
     }
   }
 
-  // React 生产运行时（chunks/vendor-*.js）内部会引用自身属性名，属于第三方实现；
-  // 业务入口 app.js 已在上方确认不含任何注入/求值调用。
+  // React 和语法高亮运行时内部使用 HTML 属性名。所有产物仍检查动态脚本与外部引用。
   const vendorDir = join(DIST_DIR, "chunks");
   if (existsSync(vendorDir)) {
     const vendor = walk(vendorDir).find((file) => file.endsWith(".js"));
@@ -793,7 +795,15 @@ test("built assets satisfy strict CSP and contain no injection sinks", { skip: !
 
 test("secondary views load separately and are included in the server asset allowlist", { skip: !HAS_BUILD }, () => {
   const html = read(join(DIST_DIR, "index.html"));
-  const appJs = read(join(DIST_DIR, "app.js"));
+  const entry = read(join(DIST_DIR, "app.js"));
+  const workbench = entry.match(/chunks\/App-[\w-]+\.js/)?.[0];
+  const floating = entry.match(/chunks\/Companion-[\w-]+\.js/)?.[0];
+  assert.ok(workbench && floating && entry.includes("__SAVALET_COMPANION__"));
+  const appJs = getWebConsoleAsset("/" + workbench)?.body;
+  const companion = getWebConsoleAsset("/" + floating)?.body;
+  assert.ok(appJs && companion);
+  assert.ok(!html.includes(floating) && !html.includes(workbench));
+  assert.doesNotMatch(companion, /chunks\/(?:App|TerminalView|SettingsModal)-/);
   for (const name of ["SettingsModal", "ProfileView", "TelemetryView", "DiscoveryView", "AtlasView", "AnnotationsView"]) {
     const chunk = appJs.match(new RegExp("chunks/" + name + "-[A-Za-z0-9_-]+\\.js"))?.[0];
     assert.ok(chunk, name + " should have a separate module");

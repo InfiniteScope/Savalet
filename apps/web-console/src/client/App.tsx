@@ -142,6 +142,7 @@ import { TurnMinimapRail } from "./components/TurnMinimapRail.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { useSidebarCounts } from "./lib/use-sidebar-counts.ts";
+import { CloseChoice, useDesktopShell } from "./components/DesktopShell.tsx";
 import { useDesktopUpdates } from "./components/DesktopUpdates.tsx";
 import { deferredPanel } from "./components/DeferredPanel.tsx";
 import { discoverySummary } from "./lib/api.ts";
@@ -2903,6 +2904,49 @@ export function App() {
     setSettingsOpen(true);
   }, []);
 
+  const shell = useDesktopShell(
+    inDesktopWindow() && health?.desktop_host === true && authReady && isOwner,
+    language === "en", resolvedTheme === "dark", (target, id) => {
+      if (target === "main" || !ownerView || guideOpen) return;
+      if (target === "models" || target === "settings" || target === "plugins") {
+        openSettingsAt(target === "settings" ? "general" : target);
+        return;
+      }
+      if (target === "session") void loadSessions();
+      if ((target === "new_chat" || target === "session") && (busy || approval || attachments.length || input.trim())) {
+        showToast(language === "en" ? "Finish your current message first. Saved chats are in the sidebar."
+          : "当前对话还有内容待处理，已保留现场。已保存的对话可在侧栏查看。", "info");
+        return;
+      }
+      setSettingsOpen(false);
+      if (target === "discovery") {
+        setDrawer(null);
+        setCenterView("discovery");
+      } else if (target === "search") {
+        setLeftOpen(true);
+        window.requestAnimationFrame(() => {
+          sessionSearchInputRef.current?.focus();
+          sessionSearchInputRef.current?.select();
+        });
+      } else {
+        setDrawer(null);
+        if (target === "new_chat") resetConversation();
+        if (target === "session" && id) void openSavedSession(id);
+        window.requestAnimationFrame(() => composerInputRef.current?.focus());
+      }
+    },
+  );
+
+  useEffect(() => {
+    if (!shell.active || !shell.state?.companion_enabled || typeof BroadcastChannel === "undefined") return;
+    const channel = new BroadcastChannel("savalet:companion");
+    channel.onmessage = ({ data }) => {
+      if (data === "sessions") void loadSessions();
+      if (data === "knowledge") void loadKnowledgeOrg();
+    };
+    return () => channel.close();
+  }, [shell.active, shell.state?.companion_enabled, loadSessions, loadKnowledgeOrg]);
+
   const openRecallTest = useCallback((partitionId: string | null) => {
     setRecallPartitionId(partitionId);
     setSettingsModelSubTab("recall");
@@ -4474,7 +4518,9 @@ export function App() {
       ) : null}
 
       {/* ==================== MODALS ==================== */}
+      {shell.asking && <CloseChoice shell={shell} />}
       {settingsOpen && <SettingsModal
+        shell={shell}
         updates={updates}
         open={settingsOpen}
         activeTab={settingsTab}

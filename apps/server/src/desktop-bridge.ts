@@ -1,4 +1,5 @@
 import { request as httpRequest, type IncomingMessage, type Server } from "node:http";
+import type { DesktopCloseMode, DesktopShellRequest, DesktopTarget } from "@savalet/contracts/desktop-shell";
 import type { Duplex } from "node:stream";
 
 export interface DesktopFolderPickResult {
@@ -18,6 +19,7 @@ export interface DesktopBridgeClient {
   ): Promise<{ status: number; body?: unknown }>;
 }
 
+export const COMPANION_PLUGIN_ID = "desktop-companion";
 export const HARNESS_DOCK_PLUGIN_ID = "harness-dock";
 const PTY_PRESETS = new Set(["shell", "claude", "codex", "opencode", "agy", "kimi", "dsh"]);
 
@@ -146,4 +148,46 @@ export function isSameOriginDesktopRequest(req: IncomingMessage): boolean {
 
 export function isPtyPreset(value: unknown): value is string {
   return typeof value === "string" && PTY_PRESETS.has(value);
+}
+
+const closeMode = (x: unknown): x is DesktopCloseMode => x === "ask" || x === "tray" || x === "exit";
+const targets: readonly DesktopTarget[] = ["main", "new_chat", "search", "discovery", "settings", "models", "plugins", "session"];
+
+// Never forward renderer-supplied activation flags, arbitrary key combinations or URLs.
+export function parseDesktopShellRequest(body: Record<string, unknown>): DesktopShellRequest | undefined {
+  const only = (...keys: string[]) => Object.keys(body).every((k) => k === "action" || keys.includes(k));
+  const { action, dark, english, close_mode, hotkey, decision, remember, target, session_id } = body;
+  switch (action) {
+    case "connect":
+      if (only("dark", "english") && typeof dark === "boolean" && typeof english === "boolean") {
+        return { action, dark, english };
+      }
+      break;
+    case "decide":
+      if (only("decision", "remember") && closeMode(decision) && typeof remember === "boolean") {
+        return { action, decision, remember };
+      }
+      break;
+    case "preferences":
+      if (only("close_mode", "hotkey") && (close_mode !== undefined || hotkey !== undefined) &&
+          (close_mode === undefined || closeMode(close_mode)) &&
+          (hotkey === undefined || hotkey === "space" || hotkey === "j" || hotkey === "off")) {
+        return { action, ...(close_mode && { close_mode }), ...(hotkey && { hotkey }) };
+      }
+      break;
+    case "show": {
+      const known = targets.find((t) => t === target);
+      if (known && only("target", "session_id")) {
+        if (known === "session") {
+          if (typeof session_id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(session_id)) {
+            return { action, target: known, session_id };
+          }
+        } else if (session_id === undefined) return { action, target: known };
+      }
+      break;
+    }
+    case "status": case "reveal": case "hide": case "reset": case "expand": case "collapse": case "drag":
+      if (only()) return { action };
+  }
+  return undefined;
 }

@@ -27,7 +27,7 @@ import type { UserProfileService } from "@savalet/profile-user";
 import type { WebToolsService } from "@savalet/web-tools";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
 import { isPublicWorkspace, noteScopeForWorkspace, supportsPublicArticles, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
-import { HARNESS_DOCK_PLUGIN_ID } from "./desktop-bridge.ts";
+import { COMPANION_PLUGIN_ID, HARNESS_DOCK_PLUGIN_ID } from "./desktop-bridge.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
 
@@ -262,13 +262,15 @@ export async function createPluginRuntime(
       resolve_workspace: (id) => resolveVerifierWorkspace(config, options.cwd, id),
       still_enabled: () => pluginHost.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID),
     }));
-    pluginHost.register({
-      manifest: {
-        id: HARNESS_DOCK_PLUGIN_ID, version: "0.1.0", provides: { routes: [], tools: [] },
-        requires: { services: [] }, hooks: [],
-      },
-      createContributions: () => ({}),
-    });
+    for (const id of [HARNESS_DOCK_PLUGIN_ID, COMPANION_PLUGIN_ID]) {
+      pluginHost.register({
+        manifest: {
+          id, version: "0.1.0", provides: { routes: [], tools: [] },
+          requires: { services: [] }, hooks: [],
+        },
+        createContributions: () => ({}),
+      });
+    }
   }
   await applyOfficialPluginSettings(pluginHost, config, options.plugin_settings, options.desktop_host);
 

@@ -1,0 +1,105 @@
+/* The companion shares only the theme and text primitives with the workbench. */
+html.is-companion, .is-companion body, .is-companion #root {
+  min-width: 0; min-height: 0; width: 100%; height: 100%; overflow: hidden;
+  background: transparent; padding: 0; margin: 0; color: var(--ink-primary);
+}
+.sv-mini {
+  display: grid; width: 100%; height: 100%; padding: 4px; place-items: stretch;
+  font-size: 13px; line-height: 1.55; user-select: none; position: relative;
+}
+.sv-mini [hidden] { display: none !important; }
+.sv-mini button { cursor: pointer; }
+.sv-mini button:disabled { opacity: .55; cursor: default; }
+.sv-mini button:focus-visible { outline: 2px solid var(--accent-teal); outline-offset: -2px; }
+.sv-mini .sv-pill {
+  position: relative; display: flex; align-items: center; justify-content: center; gap: 4px;
+  border-radius: 100px; height: 100%; width: 100%; cursor: grab; touch-action: none;
+  color: var(--ink-muted); background: var(--bg-stage);
+  border: 1px solid var(--line-strong); box-shadow: 0 1px 4px rgb(0 0 0 / 12%);
+  opacity: .84; transition: opacity 150ms, transform 170ms;
+}
+.sv-mini .sv-pill:active { cursor: grabbing; }
+.sv-mini .sv-pill:is(:hover,:focus-visible), .sv-mini.is-dropping .sv-pill {
+  opacity: 1; transform: translateY(-1px); color: var(--accent-teal);
+}
+.sv-mini .sv-pill > svg { pointer-events: none; }
+.sv-mini.is-dropping .sv-pill { color: var(--accent-cta-ink); background: var(--accent-cta-bg); }
+.sv-mini-card {
+  position: absolute; inset: 4px;
+  display: flex; flex-direction: column; gap: 12px; padding: 12px; min-height: 0; min-width: 0;
+  overflow: hidden; background: var(--bg-stage); border: 1px solid var(--line-strong);
+  border-radius: 20px; box-shadow: 0 1px 4px rgb(0 0 0 / 15%);
+  animation: sv-unfold 170ms cubic-bezier(.2,.8,.2,1);
+}
+@keyframes sv-unfold { from { opacity: .45; transform: scale(.985); } }
+.sv-mini-row, .sv-mini-tabs, .sv-mini button {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+}
+.sv-mini-row { justify-content: space-between; min-width: 0; }
+.sv-mini-card button, .sv-mini select { min-height: 30px; border-radius: 9px; white-space: nowrap; font-weight: 530; }
+.sv-mini-tool { width: 30px; color: var(--ink-secondary); flex: none; }
+.sv-mini-soft, .sv-mini-tabs { background: var(--bg-panel); color: var(--ink-secondary); }
+.sv-mini-tabs { padding: 3px; border-radius: 11px; margin-right: auto; gap: 0; }
+.sv-mini-tabs button { min-height: 26px; padding: 0 12px; border-radius: 8px; }
+.sv-mini-tabs [aria-pressed="true"] { color: var(--ink-primary); background: var(--bg-surface); box-shadow: 0 1px 2px rgb(0 0 0 / 6%); }
+.sv-mini-card button { transition: background-color .15s, color .15s; }
+.sv-mini-card button:not(:disabled):hover { background-color: var(--bg-active); }
+.sv-mini-card button.sv-mini-primary { background: var(--accent-cta-bg); color: var(--accent-cta-ink); }
+.sv-mini-card button.sv-mini-primary:not(:disabled):hover { background: var(--accent-cta-hover); }
+.sv-mini-card button.sv-mini-primary:disabled { background: var(--bg-active); color: var(--ink-secondary); }
+.sv-mini-soft, .sv-mini-primary { padding: 4px 10px; }
+.sv-quick, .sv-note {
+  display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; min-width: 0;
+}
+.sv-mini-empty, .sv-mini-drop {
+  display: flex; flex: 1; min-height: 0; align-items: center; justify-content: center; flex-direction: column;
+  gap: 8px; padding: 8px; text-align: center; color: var(--ink-muted);
+}
+.sv-mini-empty strong { color: var(--ink-primary); font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.sv-mini-empty .sv-mini-row { margin-top: 8px; gap: 8px; }
+.sv-mini-emblem { margin-bottom: 8px; }
+.sv-mini-drop {
+  position: absolute; inset: 8px; z-index: 2; background: var(--bg-stage); pointer-events: none;
+  border-radius: 16px; border: 1px dashed var(--accent-teal); color: var(--accent-teal); font-weight: 540;
+}
+.sv-mini-log { flex: 1; overflow: auto; overscroll-behavior: contain; overflow-anchor: none; user-select: text; }
+.sv-mini-turn { overflow-wrap: anywhere; margin: 8px 4px 16px; font-size: 14px; }
+.sv-mini-turn .md-body { font-size: inherit; line-height: 1.65; }
+.sv-mini-turn .md-body :is(h1,h2,h3,h4) { font-size: 15px; }
+.sv-mini-question {
+  background: var(--bg-panel); border-radius: 14px 14px 4px 14px; white-space: pre-wrap;
+  margin: 0 0 12px auto; width: fit-content; max-width: 90%; padding: 8px 12px;
+}
+.sv-mini-stream { line-height: 1.65; white-space: pre-wrap; }
+.sv-mini-follow button { padding: 0 8px; color: var(--ink-muted); font-size: 12px; min-height: 24px; }
+.sv-mini-composer, .sv-note-paper {
+  padding: 12px; background: var(--bg-panel); border-radius: 14px; border: 1px solid transparent;
+}
+.sv-mini-composer:focus-within, .sv-note-paper:focus-within { border-color: var(--line-strong); }
+.sv-mini-composer { padding-bottom: 8px; }
+.sv-mini-composer .sv-mini-row { color: var(--ink-muted); font-size: 12px; margin-top: 4px; }
+.sv-mini-composer button { width: auto; min-width: 32px; padding: 0 8px; }
+.sv-mini textarea, .sv-mini input[type="text"] {
+  display: block; font: inherit; color: inherit; background: transparent; border: 0; padding: 0; width: 100%;
+  box-shadow: none; resize: none; outline: none; font-size: 14px; line-height: 1.6; user-select: text;
+}
+.sv-note-target { padding-left: 4px; font-size: 12px; color: var(--ink-secondary); }
+.sv-note-target select, .sv-note-target span { flex: 1; min-width: 0; }
+.sv-note-target select { color: var(--ink-primary); padding: 4px 8px; }
+.sv-note-paper { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: 8px; }
+.sv-mini .sv-note-paper input { font-size: 15px; font-weight: 620; }
+.sv-mini .sv-note-paper textarea { min-height: 0; flex: 1; }
+.sv-note-tail { flex-wrap: wrap; }
+.sv-note-info { flex: 1; min-width: 0; color: var(--ink-muted); font-size: 12px; padding-left: 4px; }
+.sv-note-info span { display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.sv-mini-feedback, .sv-mini-error { font-size: 12px; overflow-wrap: anywhere; }
+.sv-mini-feedback {
+  display: flex; align-items: center; padding: 4px 8px; color: var(--accent-teal); background: var(--accent-teal-soft);
+  border-radius: 8px; min-height: 30px; gap: 6px;
+}
+.sv-mini-feedback span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.sv-mini-error { color: var(--accent-red); }
+.sv-mini-error button { display: inline-flex; text-decoration: underline; }
+@media (prefers-reduced-motion: reduce) {
+  .sv-mini .sv-pill, .sv-mini-card, .sv-mini-card button { transition: none; animation: none; }
+}

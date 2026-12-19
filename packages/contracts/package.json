@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./types": "./src/types.ts",
+    "./desktop-shell": "./src/desktop-shell.ts",
     "./discovery": "./src/discovery.ts",
     "./embedding": "./src/embedding.ts",
     "./listen": "./src/listen.ts",

@@ -44,6 +44,15 @@ export const OFFICIAL_PLUGINS: readonly OfficialPlugin[] = [
     security_boundary: "批注先存为草稿。仅可修订本机可写文件，默认确认差异，自动写入时也保留备份。",
   },
   {
+    id: "desktop-companion",
+    title: "桌面悬浮窗",
+    description: "在其他应用旁快速提问、随手记，或拖入文件整理到知识库。",
+    availability: "desktop_only",
+    category: "interop",
+    defaultEnabled: false,
+    security_boundary: "拖入的文件只在本机解析，确认后才新建笔记。不会读取剪贴板或改动原件。",
+  },
+  {
     id: "harness-dock",
     title: "系统终端",
     description: "在同一栏切换对话与终端，选择目录后启动命令行或 CLI Agent。",

@@ -5,7 +5,7 @@ import type { UiLanguage } from "../lib/theme.ts";
 import type { AdminPluginView, AdminPluginsPayload } from "../lib/types.ts";
 import {
   ArrowOutIcon, BookIcon, CheckIcon, ChevronDownIcon, CopyIcon, EditIcon, OutlineTreeIcon,
-  PuzzlePluginIcon, ShieldIcon, TerminalDocIcon, WrenchIcon,
+  WindowRestoreIcon, PuzzlePluginIcon, ShieldIcon, TerminalDocIcon, WrenchIcon,
 } from "./icons.tsx";
 
 export interface PluginsSettingsPanelProps {
@@ -19,6 +19,7 @@ const icons: Record<string, typeof BookIcon> = {
   "blog-public": BookIcon,
   "local-notes": EditIcon,
   "research-agent": OutlineTreeIcon,
+  "desktop-companion": WindowRestoreIcon,
   "harness-dock": TerminalDocIcon,
   "desktop-verifier": WrenchIcon,
 };
@@ -36,7 +37,7 @@ export function PluginsSettingsPanel({
   const [removing, setRemoving] = useState("");
   const [copied, setCopied] = useState("");
   const cancelStop = useRef<HTMLButtonElement>(null);
-  const dockSwitch = useRef<HTMLButtonElement>(null);
+  const stopSwitch = useRef<HTMLButtonElement | null>(null);
   const openRow = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -61,7 +62,7 @@ export function PluginsSettingsPanel({
   function cancel() {
     setConfirmStop(false);
     setRemoving("");
-    window.requestAnimationFrame(() => dockSwitch.current?.focus({ preventScroll: true }));
+    window.requestAnimationFrame(() => stopSwitch.current?.focus({ preventScroll: true }));
   }
 
   async function toggle(plugin: AdminPluginView, installed?: boolean) {
@@ -130,6 +131,7 @@ export function PluginsSettingsPanel({
                 const { unavailable, title, description, boundary, example } = pluginGuide(plugin, data.deployment_mode, language);
                 const Icon = icons[id] ?? PuzzlePluginIcon;
                 const isDock = id === "harness-dock";
+                const isCompanion = id === "desktop-companion";
                 const open = expanded === id;
                 const ready = enabled && !unavailable && !plugin.error && !pending;
                 const status = pending === id ? en ? "Saving…" : "保存中" : plugin.reinstallable ? "" : unavailable;
@@ -151,11 +153,13 @@ export function PluginsSettingsPanel({
                       </button>}
                       {!unavailable && (
                         <button type="button" role="switch" aria-checked={enabled} aria-label={title}
-                          ref={isDock ? dockSwitch : null}
                           className={enabled ? "v2-switch on" : "v2-switch"}
                           disabled={!plugin.toggleable || !!pending || confirmStop || !!removing}
-                          onClick={() => {
-                            if (isDock && enabled) { setExpanded(id); setConfirmStop(true); }
+                          onClick={event => {
+                            if ((isDock || isCompanion) && enabled) {
+                              stopSwitch.current = event.currentTarget;
+                              setExpanded(id); setConfirmStop(true);
+                            }
                             else void toggle(plugin);
                           }}>
                           <span className="v2-switch-thumb" />
@@ -170,21 +174,24 @@ export function PluginsSettingsPanel({
                       {removing === id ? (
                         <div className="v2-plug-confirm" role="alert">
                           <strong>{en ? "Uninstall and clear plugin settings? Your files are kept." : "卸载并清除插件设置？已保存的文件和对话会保留。"}
+                            {isCompanion && enabled && (en ? " Unsaved drafts in the floating window will be lost." : "悬浮窗中未保存的草稿会丢失。")}
                             {isDock && enabled && (en ? " All terminals will close." : "所有终端会话和运行中的任务将结束。")}</strong>
                           <div className="v2-plug-actions">
                             <button type="button" className="v2-ghost-pill" onClick={() => setRemoving("")}>{en ? "Cancel" : "取消"}</button>
                             <button type="button" className="v2-ghost-pill v2-plug-stop" onClick={() => void toggle(plugin, false)}>{en ? "Confirm uninstall" : "确认卸载"}</button>
                           </div>
                         </div>
-                      ) : isDock && confirmStop ? (
+                      ) : open && confirmStop ? (
                         <div className="v2-plug-confirm" role="group" aria-labelledby="plug-stop-warning">
-                          <strong id="plug-stop-warning">{en
+                          <strong id="plug-stop-warning">{isCompanion ? (en
+                            ? "Close the floating window? Unsaved drafts will be lost. You can hide it in General instead."
+                            : "停用将关闭悬浮窗，未保存的草稿会丢失。也可以在常规设置中暂时隐藏。") : en
                             ? "Turning off the terminal ends all sessions and interrupts running tasks."
                             : "停用会关闭全部终端会话，中断正在运行的任务。"}</strong>
                           <div className="v2-plug-actions">
                             <button type="button" className="v2-ghost-pill" ref={cancelStop} onClick={cancel}>{en ? "Cancel" : "取消"}</button>
                             <button type="button" className="v2-ghost-pill v2-plug-stop" onClick={() => void toggle(plugin)}>
-                              {en ? "End sessions and turn off" : "结束会话并停用"}
+                              {isCompanion ? en ? "Turn off" : "确认停用" : en ? "End sessions and turn off" : "结束会话并停用"}
                             </button>
                           </div>
                         </div>

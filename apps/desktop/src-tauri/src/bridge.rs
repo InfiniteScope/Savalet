@@ -293,6 +293,22 @@ async fn window_action(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn shell_action(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    Json(request): Json<crate::shell::Request>,
+) -> WindowResponse {
+    use tauri::Manager;
+    let app = authorized_window(&state, &headers)?.app_handle().clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.clone().run_on_main_thread(move || {
+        let _ = tx.send(app.state::<crate::shell::Shell>().dispatch(&app, request));
+    }).map_err(window_error)?;
+    rx.await.unwrap_or(Err("WINDOW_UNAVAILABLE")).map(Json).map_err(|error| {
+        (StatusCode::CONFLICT, Json(json!({"error": error})))
+    })
+}
+
 async fn update_action(
     State(state): State<BridgeState>,
     Path(action): Path<String>,
@@ -316,6 +332,7 @@ pub fn build_bridge_router(state: BridgeState) -> Router {
     Router::new()
         .route("/desktop/health", get(desktop_health))
         .route("/desktop/pick-folder", post(pick_folder))
+        .route("/desktop/shell", post(shell_action))
         .route("/desktop/window/state", get(window_state))
         .route("/desktop/window/{action}", post(window_action))
         .route("/desktop/update/{action}", post(update_action))
@@ -417,6 +434,7 @@ mod tests {
             ("POST", "/desktop/window/close"),
             ("POST", "/desktop/window/attention"),
             ("POST", "/desktop/update/install"),
+            ("POST", "/desktop/shell"),
         ] {
             for (token, expected) in [
                 ("Bearer wrong-token", StatusCode::UNAUTHORIZED),
@@ -429,7 +447,10 @@ mod tests {
                             .method(method)
                             .uri(path)
                             .header("authorization", token)
-                            .body(Body::empty())
+                            .header("content-type", "application/json")
+                            .body(if path == "/desktop/shell" {
+                                Body::from(r#"{"action":"status"}"#)
+                            } else { Body::empty() })
                             .unwrap(),
                     )
                     .await

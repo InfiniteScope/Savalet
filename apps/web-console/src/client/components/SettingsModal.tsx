@@ -36,6 +36,7 @@ import {
   ShortcutsSettingsPanel,
   StorageSettingsPanel,
 } from "./HarnessSettingsPanels.tsx";
+import { DesktopPreferences, type DesktopController } from "./DesktopShell.tsx";
 import { PluginsSettingsPanel } from "./PluginsSettingsPanel.tsx";
 import { LogsPanel } from "./LogsPanel.tsx";
 import { ModelConfigPanel, type ModelConfigSubTab } from "./ModelConfigPanel.tsx";
@@ -76,6 +77,7 @@ export type SettingsTab =
   | "about";
 
 export interface SettingsModalProps {
+  shell: DesktopController;
   updates: UpdateController;
   open: boolean;
   activeTab: SettingsTab;
@@ -346,6 +348,7 @@ const FALLBACK_HARNESS_SETTINGS: HarnessSettingsSnapshot = {
 };
 
 export function SettingsModal({
+  shell,
   open,
   activeTab,
   onTabChange,
@@ -819,6 +822,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
+                <DesktopPreferences shell={shell} openPlugins={() => onTabChange("plugins")} />
                 <section className="v2-st-section">
                   <div className="v2-st-section-head">
                     <h4>{t(language, "settings.general.secDefaults")}</h4>

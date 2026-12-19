@@ -8,6 +8,7 @@
 
 pub mod bridge;
 mod external;
+mod shell;
 pub mod pty;
 pub mod sidecar;
 #[cfg(windows)]
@@ -145,6 +146,7 @@ async fn launch_workbench(window: &WebviewWindow, state: &DesktopRuntimeState) -
     }
     let target = Url::parse(&format!("http://127.0.0.1:{port}/"))
         .map_err(|err| format!("本地工作台地址无效: {err}"))?;
+    *window.state::<shell::Shell>().origin.lock().unwrap() = Some(target.clone());
     open_workbench(window, target).await
 }
 
@@ -238,9 +240,17 @@ pub fn run() {
         resources: Mutex::new(DesktopResources::default()),
     });
     let setup_state = Arc::clone(&runtime_state);
-    let close_state = Arc::clone(&runtime_state);
 
-    let builder = tauri::Builder::default().manage(Arc::clone(&runtime_state));
+    let mut context = tauri::generate_context!();
+    if !cfg!(feature = "packaged") {
+        // A development instance must never wake up the installed copy, or vice versa.
+        context.config_mut().identifier.push_str(".dev");
+    }
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            shell::activate(app, shell::Target::Main, None);
+        }))
+        .manage(Arc::clone(&runtime_state));
     // Only the installer build injects the signed update channel configuration.
     #[cfg(all(windows, feature = "packaged"))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -252,7 +262,9 @@ pub fn run() {
             // 避免部分 Windows 环境下 AppData\Local ACL 限制触发 os error 5。
             if let Some(win_cfg) = app.config().app.windows.first().cloned() {
                 let mut builder = WebviewWindowBuilder::from_config(app.handle(), &win_cfg)?;
-                if let Some(data_dir) = resolve_writable_webview_dir(app) {
+                let data = resolve_writable_webview_dir(app);
+                shell::install(app, data.clone())?;
+                if let Some(data_dir) = data {
                     builder = builder.data_directory(data_dir);
                 }
                 let navigation = Arc::clone(&setup_state);
@@ -271,6 +283,17 @@ pub fn run() {
                         tauri::webview::NewWindowResponse::Deny
                     })
                     .on_navigation(move |url| {
+                        let is_splash = matches!(
+                            (url.scheme(), url.host_str()),
+                            ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
+                        ) && matches!(url.path(), "" | "/" | "/index.html");
+                        if !is_splash {
+                            let shell = handle.state::<shell::Shell>();
+                            let origin = shell.origin.lock().unwrap();
+                            // Only navigate the privileged window to our current local workbench.
+                            return origin.as_ref().is_some_and(|base| url.origin() == base.origin()
+                                && url.path() == "/" && url.query().is_none());
+                        }
                         let action = match url.query() {
                             Some("splash=retry") => "retry",
                             Some("splash=close") => "close",
@@ -321,29 +344,28 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(move |window, event| {
-            if window.label() != "main" {
-                return;
-            }
-            match event {
-                WindowEvent::CloseRequested { api, .. } => {
+            let app = window.app_handle();
+            match (window.label(), event) {
+                ("main", WindowEvent::CloseRequested { api, .. }) => {
                     api.prevent_close();
-                    if !close_state.closing.swap(true, Ordering::AcqRel) {
-                        let state = Arc::clone(&close_state);
-                        let window = window.clone();
-                        tauri::async_runtime::spawn(async move {
-                            // Give the loopback proxy time to deliver the close response.
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            let _ = tokio::task::spawn_blocking(move || state.shutdown_all()).await;
-                            let _ = window.destroy();
-                        });
-                    }
+                    shell::close_main(app);
                 }
-                WindowEvent::Destroyed => close_state.shutdown_all(),
+                ("companion", WindowEvent::CloseRequested { api, .. }) => {
+                    api.prevent_close();
+                    let _ = app.state::<shell::Shell>().dispatch(app, shell::Request::Hide);
+                }
+                ("companion", WindowEvent::Moved(_)) => shell::moved(app),
                 _ => {}
             }
         })
-        .run(tauri::generate_context!())
-        .expect("启动 Savalet 桌面端失败");
+        .build(context)
+        .expect("启动 Savalet 桌面端失败")
+        .run(|app, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => shell::activate(app, shell::Target::Main, None),
+            tauri::RunEvent::Exit => app.state::<Arc<DesktopRuntimeState>>().shutdown_all(),
+            _ => {}
+        });
 
     runtime_state.shutdown_all();
 }

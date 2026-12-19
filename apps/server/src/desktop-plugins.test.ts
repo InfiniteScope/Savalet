@@ -28,6 +28,7 @@ const args = { workspace_id: "ws_project", scope: "ws:project", runner: "node", 
 
 async function start(t: TestContext, options: {
   browser?: boolean;
+  failCompanion?: boolean;
   serverMode?: boolean;
   localAuto?: boolean;
   handler?: SavaletServerOptions["handler"];
@@ -60,6 +61,9 @@ async function start(t: TestContext, options: {
     },
     async request(method, path, payload) {
       calls.push([method, path, payload]);
+      if (options.failCompanion && path === "/desktop/shell" && payload?.action === "plugin" && payload.enabled) {
+        return { status: 409, body: { error: "WINDOW_UNAVAILABLE" } };
+      }
       if (method === "DELETE") return { status: 204 };
       if (method === "POST" && path === "/desktop/pty/sessions") return { status: 201, body: { id: "pty_1" } };
       const windowRoute = WINDOW_ROUTES.find(([verb, action]) => verb === method && path === "/desktop/window/" + action);
@@ -422,4 +426,90 @@ test("a Work checkpoint records the confirmed verifier exit and offers rollback 
     assert.equal(undo.body.task.stage,"rolled_back");
     assert.equal(existsSync(join(root,"data.txt")),false);
   }
+});
+
+const SHELL = "/api/admin/desktop/shell";
+const CAPTURE = "/api/admin/desktop/capture";
+const COMPANION = "desktop-companion";
+
+test("only the host can activate the companion, and only local owner actions reach the shell", async (t) => {
+  const { base, calls, request, toggle } = await start(t);
+  const origin = { Origin: base };
+  const post = (payload: unknown) => request("POST", SHELL, payload, true, origin);
+  const connect = { action: "connect", english: false, dark: true };
+  assert.equal((await request("POST", SHELL, connect, false, origin)).status, 403);
+  for (const headers of [{}, { Origin: "https://example.org" }, { ...origin, "X-Forwarded-For": "127.0.0.1" }]) {
+    assert.equal((await request("POST", SHELL, connect, true, headers)).status, 403);
+  }
+  for (const payload of [
+    { action: "plugin", enabled: true }, { ...connect, enabled: true },
+    { action: "preferences", hotkey: "Ctrl+Q" }, { action: "decide", decision: "exit" },
+    { action: "show", target: "session", session_id: "../bad" },
+    { action: "expand", url: "file:///etc/passwd" }, { action: "show", target: "new_chat", session_id: "extra" },
+  ]) assert.equal((await post(payload)).status, 400);
+  assert.equal((await post({ action: "reveal" })).status, 403);
+  assert.equal((await post({ action: "preferences", hotkey: "off" })).status, 403);
+  assert.deepEqual(calls, []);
+  assert.equal((await post(connect)).status, 200);
+  assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", { ...connect, enabled: false }]);
+  assert.equal((await post({ action: "preferences", close_mode: "tray" })).status, 200);
+  assert.equal((await post({ action: "decide", decision: "ask", remember: false })).status, 200);
+  assert.equal((await toggle(COMPANION)).status, 200);
+  assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", { action: "plugin", enabled: true }]);
+  assert.equal((await post({ action: "show", target: "session", session_id: "session-1" })).status, 200);
+  assert.equal((await request("PATCH", PLUGINS + "/" + COMPANION, { installed: false })).status, 200);
+  assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", { action: "plugin", enabled: false }]);
+  assert.equal((await post({ action: "expand" })).status, 403);
+  assert.equal((await request("PATCH", PLUGINS + "/" + COMPANION, { installed: true })).status, 200);
+  assert.equal((await post({ action: "expand" })).status, 403);
+  const browser = await start(t, { browser: true });
+  assert.equal((await browser.request("POST", SHELL, connect, true, { Origin: browser.base })).status, 403);
+});
+
+test("drop previews are ephemeral and never truncate, append, overwrite, or accept paths", async (t) => {
+  const { base, root, request, toggle } = await start(t);
+  const preview = (name: string, text = "笔记正文") => request("POST", CAPTURE, {
+    file_name: name, content_base64: Buffer.from(text).toString("base64"),
+  }, true, { Origin: base });
+  assert.equal((await preview("note.md")).status, 403);
+  await toggle(COMPANION);
+  await toggle("local-notes");
+  assert.equal((await preview("../note.md")).status, 415);
+  assert.equal((await preview(".env.txt")).status, 403);
+  assert.equal((await preview("note.png")).status, 415);
+  assert.equal((await preview("note.txt", "阅".repeat(90000))).status, 413);
+  const result = await preview("note.txt");
+  assert.equal(result.status, 200);
+  assert.equal(result.body.text, "笔记正文");
+  assert.equal(existsSync(join(root, "note.md")), false);
+  assert.deepEqual((await request("GET", "/api/admin/attachments")).body.attachments, []);
+  const save = (rel_path: string, mode = "create") => request("POST", "/api/admin/notes/confirm", {
+    workspace_id: args.workspace_id, mode, rel_path, content: "note", source: "companion",
+  }, true, { Origin: base });
+  assert.equal((await save("../note.md")).status, 400);
+  assert.equal((await save("note.md", "append")).status, 400);
+  assert.equal((await save("note.js")).status, 400);
+  await toggle("local-notes", false);
+  assert.equal((await preview("note.txt")).body.error, "NOTES_DISABLED");
+  await toggle(COMPANION, false);
+  assert.equal((await save("note.md")).status, 403);
+});
+
+test("a failed native creation leaves the companion off and releases partial state", async t => {
+  const { request, base, calls, toggle } = await start(t, { failCompanion: true });
+  assert.equal((await toggle(COMPANION)).body.error, "COMPANION_UNAVAILABLE");
+  assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", { action: "plugin", enabled: false }]);
+  assert.equal((await request("POST", SHELL, { action: "expand" }, true, { origin: base })).status, 403);
+});
+
+test("companion setup can create missing notes, never redirect an existing library", async t => {
+  const { request, base, toggle } = await start(t);
+  const create = () => request("PUT", "/api/admin/workspaces/default-notes", {
+    reset: true, create_only: true,
+  }, true, { origin: base });
+  assert.equal((await create()).status, 403);
+  await toggle(COMPANION);
+  const a = await create();
+  assert.equal(a.status, 200);
+  assert.equal((await create()).body.error, "WORKSPACE_EXISTS");
 });

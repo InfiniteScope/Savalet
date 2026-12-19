@@ -34,6 +34,11 @@ const guides: Record<string, {
       en: "Pick a long document in this collection. Outline its claims by section, flag gaps in evidence and cite the relevant passages.",
     },
   },
+  "desktop-companion": {
+    title: "Floating window",
+    description: "Ask a quick question, jot down a note or drop a document without switching apps.",
+    boundary: "Files are parsed locally. Only confirmed notes are saved. The original and your clipboard are left alone.",
+  },
   "harness-dock": {
     title: "System terminal",
     description: "Open a terminal in a workspace and switch between CLI agent sessions.",

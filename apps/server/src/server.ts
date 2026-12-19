@@ -163,7 +163,8 @@ import {
   type PluginRuntime,
 } from "./runtime.ts";
 import {
-  attachTerminalStreams, createDesktopBridgeClient, HARNESS_DOCK_PLUGIN_ID, isPtyPreset, isSameOriginDesktopRequest,
+  attachTerminalStreams, createDesktopBridgeClient, COMPANION_PLUGIN_ID, HARNESS_DOCK_PLUGIN_ID,
+  isPtyPreset, isSameOriginDesktopRequest, parseDesktopShellRequest,
   type DesktopBridgeClient,
 } from "./desktop-bridge.ts";
 import {
@@ -2951,6 +2952,41 @@ export async function createSavaletServer(
     return true;
   }
 
+  function requireDesktopShell(req: IncomingMessage, res: ServerResponse, plugin?: string): boolean {
+    if (!requireDesktopAdmin(req, res, plugin)) return false;
+    if (!req.headers.origin || !isSameOriginDesktopRequest(req)) {
+      sendFailure(res, 403, "ACTION_FORBIDDEN");
+      return false;
+    }
+    return true;
+  }
+
+  async function handleDesktopShell(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!requireDesktopShell(req, res) || !desktopBridge) return;
+    if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+    const body = await readJsonBody(req, 1024);
+    if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+    const command = parseDesktopShellRequest(body.value);
+    if (!command) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+    const dispatch = async () => {
+      const enabled = runtime.plugin_host.isEnabled(COMPANION_PLUGIN_ID);
+      if (!enabled && command.action !== "connect" && command.action !== "status" &&
+          command.action !== "decide" && !(command.action === "preferences" && !command.hotkey)) {
+        return sendFailure(res, 403, "PLUGIN_DISABLED");
+      }
+      try {
+        const response = await desktopBridge.request("POST", "/desktop/shell",
+          command.action === "connect" ? { ...command, enabled } : command);
+        sendJson(res, response.status, response.body ?? {});
+      } catch {
+        sendFailure(res, 502, "DESKTOP_BRIDGE_UNAVAILABLE");
+      }
+    };
+    // The main window may reconnect while the user uninstalls the companion.
+    if (command.action === "connect") await serializeWorkspaceMutation(dispatch);
+    else await dispatch();
+  }
+
   async function handleDesktopWindow(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
     if (!requireDesktopAdmin(req, res) || !desktopBridge) return;
     if ((req.headers.origin || req.headers.referer || req.headers["sec-fetch-site"]) &&
@@ -3415,6 +3451,14 @@ export async function createSavaletServer(
       return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
     }
     const reset = body.value.reset === true;
+    if (body.value.create_only === true) {
+      if (!requireDesktopShell(req, res, COMPANION_PLUGIN_ID)) return;
+      if (!runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID)) return sendFailure(res, 403, "NOTES_DISABLED");
+      if (!reset || body.value.path !== undefined) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      if (config.workspaces.some(({ id }) => id === DEFAULT_NOTES_WORKSPACE_ID)) {
+        return sendFailure(res, 409, "WORKSPACE_EXISTS");
+      }
+    }
     const target = resolveWorkspaceDirectory(reset ? DEFAULT_NOTES_PATH : body.value.path, cwd, "notes-output");
     if (!target.ok) return sendFailure(res, target.error === "PATH_FORBIDDEN" ? 403 : 400, target.error);
 
@@ -3938,6 +3982,7 @@ export async function createSavaletServer(
       const profile = await services.profile_user?.listEntries(ownerContext({}, ""), { status: "active" });
       return sendJson(res, 200, discovery.view(interestWeights(profile ?? [])));
     }
+    if (path === "/api/admin/desktop/shell") return handleDesktopShell(req, res);
     if (path.startsWith("/api/admin/desktop/update/")) {
       if (!requireDesktopAdmin(req, res) || !desktopBridge) return;
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
@@ -5269,7 +5314,16 @@ export async function createSavaletServer(
           return sendFailure(res, 500, "PLUGIN_ENABLE_FAILED");
         }
         if (enabled === false) await host.disable(id);
+        const syncCompanion = id === COMPANION_PLUGIN_ID && wasEnabled !== host.isEnabled(id);
+        let nativeReady = !syncCompanion;
         try {
+          if (syncCompanion) {
+            const result = await desktopBridge?.request("POST", "/desktop/shell", {
+              action: "plugin", enabled: host.isEnabled(id),
+            });
+            if (result?.status !== 200) throw new Error("COMPANION_UNAVAILABLE");
+            nativeReady = true;
+          }
           pluginSettings.update(id, {
             ...(typeof installed === "boolean" ? { installed, enabled: false, settings: {} } : {}),
             ...(typeof enabled === "boolean" ? { enabled } : {}),
@@ -5280,6 +5334,12 @@ export async function createSavaletServer(
           if (installed === false) await host.reinstall(id);
           if (wasEnabled && !host.isEnabled(id)) await host.enable(id);
           if (!wasEnabled && host.isEnabled(id)) await host.disable(id);
+          if (syncCompanion && desktopBridge) {
+            await desktopBridge.request("POST", "/desktop/shell", {
+              action: "plugin", enabled: wasEnabled,
+            }).catch(() => {});
+            if (!nativeReady) return sendFailure(res, 502, "COMPANION_UNAVAILABLE");
+          }
           emitLog("error", "plugin_settings_write_failed", "插件设置保存失败", { plugin_id: id });
           return sendFailure(res, 500, "PLUGIN_SETTINGS_WRITE_FAILED");
         }
@@ -5904,7 +5964,15 @@ export async function createSavaletServer(
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
       }
+      const capture = body.value.source === "companion";
       const isPatch = body.value.mode === "patch" || typeof body.value.target_text === "string";
+      if (capture) {
+        if (!requireDesktopShell(req, res, COMPANION_PLUGIN_ID)) return;
+        if (isPatch || body.value.mode !== "create" || body.value.approval_id !== undefined ||
+            typeof body.value.rel_path !== "string" || !/^[^\\/\x00-\x1f<>:"|?*]{1,120}\.md$/iu.test(body.value.rel_path)) {
+          return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        }
+      }
       if (isPatch && approvalRegistry.isLocalPatch(body.value.approval_id)) patchPlugin = LOCAL_NOTES_PLUGIN_ID;
       if (isPatch ? !patchEnabled() : !runtime.plugin_host.isEnabled("local-notes")) {
         return sendFailure(res, 403, "ACTION_FORBIDDEN");
@@ -5997,7 +6065,8 @@ export async function createSavaletServer(
         },
         {
           workspace_root: workspaceRoot(workspace, options.cwd),
-          still_enabled: () => runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID),
+          still_enabled: () => runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID) &&
+            (!capture || runtime.plugin_host.isEnabled(COMPANION_PLUGIN_ID)),
           before_write: proposed && work.barrier(proposed, taskContext, workspaceId, LOCAL_NOTES_PLUGIN_ID),
           workspace_visibility: workspace.visibility,
           forbidden_workspace_ids: config.workspaces
@@ -6374,7 +6443,13 @@ export async function createSavaletServer(
     }
 
     // G2: 受控临时附件上传与管理（复用 D020 富文档解析器，仅主人可用）
-    if (path === "/api/admin/attachments") {
+    if (path === "/api/admin/attachments" || path === "/api/admin/desktop/capture") {
+      const capture = path === "/api/admin/desktop/capture";
+      if (capture) {
+        if (!requireDesktopShell(req, res, COMPANION_PLUGIN_ID)) return;
+        if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+        if (!runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID)) return sendFailure(res, 403, "NOTES_DISABLED");
+      }
       if (req.method === "GET") {
         sendJson(res, 200, { attachments: attachmentStore.list() });
         return;
@@ -6404,13 +6479,33 @@ export async function createSavaletServer(
         sendFailure(res, 400, "INVALID_BASE64");
         return;
       }
-      const uploaded = await attachmentStore.upload({
+      if (capture && (/[\\/\u0000-\u001f]/.test(fileName) ||
+          !/\.(?:md|markdown|txt|pdf|docx|pptx|xlsx|epub|ipynb|html?|csv|tsv|log|rst|org|tex)$/i.test(fileName))) {
+        return sendFailure(res, 415, "CAPTURE_UNSUPPORTED");
+      }
+      // A drop has no model context. Even when a cloud PDF parser is configured,
+      // use an isolated, local parser and release the extracted copy after preview.
+      const store = capture ? createAttachmentStore({
+        parser_config: { ...config.document_parser, provider: "builtin" },
+        max_text_chars: 256 * 1024, max_items: 1, now,
+      }) : attachmentStore;
+      const uploaded = await store.upload({
         file_name: fileName,
         ...(mime ? { mime } : {}),
         bytes,
       });
       if (!uploaded.ok) {
         sendFailure(res, uploaded.status, uploaded.code, { detail: uploaded.detail });
+        return;
+      }
+      if (capture) {
+        const [preview] = store.getMany([uploaded.attachment.attachment_id]);
+        store.clear();
+        if (!preview?.text || preview.image) return sendFailure(res, 415, "CAPTURE_UNSUPPORTED");
+        if (preview.warnings.includes("ATTACHMENT_TRUNCATED") || Buffer.byteLength(preview.text) > 256 * 1024) {
+          return sendFailure(res, 413, "CAPTURE_TEXT_TOO_LARGE");
+        }
+        sendJson(res, 200, { file_name: preview.file_name, text: preview.text, warnings: preview.warnings });
         return;
       }
       emitLog("info", "attachment_uploaded", `已解析临时附件 ${uploaded.attachment.file_name}`, {
