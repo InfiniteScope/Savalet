@@ -19,11 +19,14 @@ import {
   fetchAdminPlugins,
   fetchContextPackPreview,
   fetchMissionControl,
+  offlineTranslate,
+  translationPack,
   patchAdminPlugin,
   previewLocalAgentInstallApi,
   applyLocalAgentInstallApi,
   testEmbeddingModel,
 } from "./client/lib/api.ts";
+import { canPasteTerminalText } from "./client/lib/terminalMenu.ts";
 import { buildAgentStarter, STARTER_AGENTS } from "./client/lib/mission-control.ts";
 import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
 import { createAtlasPhysicsState, stepAtlasPhysics } from "./client/lib/atlas-physics.ts";
@@ -100,6 +103,30 @@ test("model form errors show the admin API detail and preserve the error code", 
   await assert.rejects(testEmbeddingModel({
     protocol: "openai", base_url: "https://example.test", model_id: "fixture",
   }), { status: 400, code, detail });
+});
+
+test("offline selection requests are explicit and cannot fall through to article or model routes", async t => {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    requests.push({ url, init });
+    return init?.body && JSON.parse(String(init.body)).action === "translate"
+      ? Response.json({ error: "PACK_REQUIRED" }, { status: 409 }) : Response.json({ state: "absent" });
+  });
+  await translationPack();
+  await assert.rejects(offlineTranslate(["Example"], new AbortController().signal), { code: "PACK_REQUIRED" });
+  await translationPack("install");
+  await translationPack("cancel");
+  await translationPack("remove");
+  assert.ok(requests.every(r => r.url === "/api/admin/translation" && r.init?.credentials === "same-origin"));
+  assert.deepEqual(requests.map(r => r.init?.body ? JSON.parse(String(r.init.body)) : "status"),
+    ["status", { action: "translate", texts: ["Example"] }, { action: "install" }, { action: "cancel" }, { action: "remove" }]);
+});
+
+test("desktop context paste accepts a plain line but never submits a terminal command", () => {
+  assert.equal(canPasteTerminalText("cd 我的项目"), true);
+  for (const value of ["", "x\n", "x\r", "x\ty", "\x1b[200~", "\x9bA", "a\u2028b"]) {
+    assert.equal(canPasteTerminalText(value), false);
+  }
 });
 
 test("official plugin and mission requests use the authenticated same-origin API", async (t) => {

@@ -2,6 +2,7 @@ import { createCoreClient } from "@savalet/contracts";
 import { createCoreSessions, type WorkbenchSessions } from "./core-sessions.ts";
 import { listenHttp } from "@savalet/contracts/listen";
 import { spawn } from "node:child_process";
+import { OfflineTranslation, isTranslationInput } from "./offline-translation.ts";
 import { Discovery, interestWeights } from "./discovery.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
@@ -1211,6 +1212,8 @@ export async function createSavaletServer(
     data_dir: resolvedDataDir, storage_path: options.chat_feedback_path, now: clock,
   });
   const isIsolatedTestDataDir = isNodeTest && !isInsideDirectory(resolvedDataDir, sysTmp);
+  const offline = deployment.mode === "local" && !isIsolatedTestDataDir
+    ? new OfflineTranslation(resolvedDataDir, config.web_tools) : undefined;
   let discovery: Discovery | undefined;
   if (deployment.mode === "local") {
     try {
@@ -3831,6 +3834,43 @@ export async function createSavaletServer(
   async function handleAdminRequest(
     req: IncomingMessage, res: ServerResponse, url: URL, path: string,
   ): Promise<void> {
+    if (path === "/api/admin/translation") {
+      if (!offline || hasForwardedHeaders(req) || !isDirectLoopback(req)) return sendFailure(res, 403, "LOCAL_ONLY");
+      if (req.method === "GET") return sendJson(res, 200, offline.status());
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      if (!isSameOriginStateChange(req)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      const body = await readJsonBody(req, 16_384);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      const { action, texts } = body.value;
+      if (action === "translate") {
+        if (!isTranslationInput(texts)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        if (!rateLimiter.check("offline:translate", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
+        const abort = new AbortController();
+        const cancel = () => abort.abort();
+        res.once("close", cancel);
+        try {
+          return sendJson(res, 200, { texts: await offline.translate(texts, abort.signal) });
+        } catch (error) {
+          if (abort.signal.aborted) return;
+          if (error instanceof Error && ["TRANSLATION_BUSY", "PACK_REQUIRED", "PACK_INVALID"].includes(error.message)) {
+            return sendFailure(res, 409, error.message);
+          }
+          return sendFailure(res, 503, "OFFLINE_ENGINE_FAILED");
+        } finally { res.off("close", cancel); }
+      }
+      if (action === "install") {
+        const ctx = ownerContext({}, "");
+        const decision = evaluatePolicy(ctx, "web.fetch", {});
+        activeAudit.record(ctx, "web.fetch", {}, decision);
+        if (!decision.allowed || !config.web_tools.enabled) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        if (!rateLimiter.check("offline:install", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
+        offline.install();
+      } else if (action === "cancel") await offline.cancel();
+      else if (action === "remove") {
+        if (!offline.remove()) return sendFailure(res, 409, "TRANSLATION_BUSY");
+      } else return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      return sendJson(res, 200, offline.status());
+    }
     if (path === "/api/admin/discovery") {
       if (deployment.mode !== "local" || hasForwardedHeaders(req) || !isDirectLoopback(req)) {
         return sendFailure(res, 403, "LOCAL_ONLY");
@@ -3900,7 +3940,7 @@ export async function createSavaletServer(
       const action = /^\/api\/admin\/desktop\/update\/(status|auto|check|download|install|mode-manual|mode-check|mode-download)$/.exec(path)?.[1];
       if (!action) return sendFailure(res, 404, "NOT_FOUND");
       if (action === "install" && (inFlightRoutes > 1 || approvalRegistry.hasPending() ||
-          profileSyncInFlight || profileJobs.size || discovery?.isBusy())) {
+          profileSyncInFlight || profileJobs.size || discovery?.isBusy() || offline?.isBusy())) {
         return sendFailure(res, 409, "UPDATE_BUSY", { message: "请等待当前任务结束后再安装" });
       }
       try {
@@ -7934,7 +7974,7 @@ export async function createSavaletServer(
   let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
     canSleep: () => inFlightRoutes === 0 && !approvalRegistry.hasPending() &&
-      !profileSyncInFlight && profileJobs.size === 0 && !discovery?.isBusy(),
+      !profileSyncInFlight && profileJobs.size === 0 && !discovery?.isBusy() && !offline?.isBusy(),
     server,
     config,
     runtime,
@@ -7965,6 +8005,7 @@ export async function createSavaletServer(
       serverClosed = true;
       closeTerminalStreams?.();
       discovery?.close();
+      const closedTranslation = offline?.close();
       if (profileSyncTimer) {
         clearTimeout(profileSyncTimer);
         profileSyncTimer = null;
@@ -7986,6 +8027,7 @@ export async function createSavaletServer(
       }).then(async () => {
         serverUrl = null;
         sessionStore.flushIndex();
+        await closedTranslation;
         await drainProfileJobs();
       });
       return closing;

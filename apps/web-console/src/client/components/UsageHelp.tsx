@@ -330,6 +330,11 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           "选择论文、博客或 Hacker News。可选每日更新。主题留空可浏览全部，最多添加 12 项。",
         ],
         [
+          "打开",
+          { term: "离线翻译" },
+          "，按需下载约 41 MB 的英译简中语言包。安装后可断网使用。桌面版也能选中英文，右键翻译或引用到对话。",
+        ],
+        [
           "按 / 在本机搜索，用 J、K 上下选文。论文缺少摘要时先点「获取摘要」，再按 T 翻译。可用",
           { term: "稍后阅读" },
           "和",
@@ -341,7 +346,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           { term: "存为笔记" },
           "或",
           { term: "AI 总结" },
-          "编辑后入库。模型翻译发送标题和摘要，总结发送文章正文。Hacker News 支持保存链接。",
+          "编辑后入库。主动选用已配置模型翻译时会发送标题和摘要，总结发送文章正文。Hacker News 支持保存链接。",
         ],
       ],
       en: [
@@ -351,6 +356,11 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           ", click ",
           { term: "Interests & sources" },
           " to choose sources and optional daily updates. Add up to 12 topics or leave them blank to browse everything.",
+        ],
+        [
+          "Open ",
+          { term: "Offline translation" },
+          " to download the optional English to Simplified Chinese pack (41 MB). On desktop, right-click selected text to translate or quote it in chat.",
         ],
         [
           "Search locally with / and navigate with J and K. Use Load abstract for title-only papers, then T to translate. Organize entries using ",
@@ -364,7 +374,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           { term: "Save note" },
           " or ",
           { term: "AI summary" },
-          " to edit before indexing. Model translation sends titles and excerpts. Summaries send article text. Hacker News saves links.",
+          " to edit before indexing. Choosing your configured model sends titles and excerpts. Summaries send article text. Hacker News saves links.",
         ],
       ],
     },
@@ -373,7 +383,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
       { tab: "models", zh: "模型与 RAG", en: "Models & RAG" },
     ],
     keywords:
-      "发现 知识简报 论文 arxiv 技术博客 翻译 Hacker News translation 订阅 兴趣 存为笔记 ai总结 联网 discover digest paper blog subscribe save note summary web",
+      "发现 知识简报 论文 arxiv 技术博客 翻译 语言包 右键 Hacker News offline translation context menu 订阅 兴趣 存为笔记 ai总结 联网 discover digest paper blog subscribe save note summary web",
   },
   {
     id: "work-write-permissions",

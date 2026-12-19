@@ -7,6 +7,7 @@
  * - 统一错误结构与 SSE 解析，避免各组件自行拼接请求。
  */
 
+import type { TranslationPackAction, TranslationPackStatus } from "@savalet/contracts/discovery";
 import type { DiscoveryAction, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
 import { readLegacyToken } from "./storage.ts";
 import type {
@@ -142,6 +143,17 @@ export function loadPaperAbstract(id: string): Promise<{ summary: string }> {
   return requestJson("/api/admin/discovery", {
     method: "POST", body: JSON.stringify({ action: "abstract", id }),
   });
+}
+
+export function translationPack(action?: TranslationPackAction): Promise<TranslationPackStatus> {
+  return requestJson("/api/admin/translation", action ? { method: "POST", body: JSON.stringify({ action }) } : {});
+}
+
+export async function offlineTranslate(texts: string[], signal: AbortSignal): Promise<string[]> {
+  const result = await requestJson<{ texts: string[] }>("/api/admin/translation", {
+    method: "POST", body: JSON.stringify({ action: "translate", texts }), signal,
+  });
+  return result.texts;
 }
 
 export function translateEntry(id: string, signal: AbortSignal): Promise<DiscoveryTranslation> {

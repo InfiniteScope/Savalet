@@ -88,6 +88,7 @@ export interface WebToolsService {
 
 export {
   createWebToolsService,
+  downloadEnglishChinesePack,
   fetchArxivFeed,
   fetchArxivAbstract,
   BLOG_FEEDS,
@@ -105,3 +106,5 @@ export type {
   WebToolsErrorCode,
   WebToolsOptions,
 } from "./service.ts";
+
+export { englishChinesePack } from "./translation-pack.ts";

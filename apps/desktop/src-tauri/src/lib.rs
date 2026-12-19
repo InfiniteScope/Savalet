@@ -259,6 +259,11 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let page_load = Arc::clone(&setup_state);
                 builder
+                    // UI hint only. Suppress the browser menu even while the shell is loading.
+                    .initialization_script(
+                        r#"Object.defineProperty(window, "__SAVALET_WEBVIEW__", { value: true });
+                           window.addEventListener("contextmenu", e => e.preventDefault(), true);"#,
+                    )
                     .on_new_window(|url, _| {
                         if external::public_web_link(&url) {
                             tauri::async_runtime::spawn_blocking(move || external::open(&url));

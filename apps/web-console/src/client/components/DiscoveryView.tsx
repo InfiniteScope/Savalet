@@ -3,6 +3,7 @@ import type { DiscoveryAction, DiscoveryPaper, DiscoveryState, DiscoveryTranslat
 import type { WorkspaceInfo } from "../lib/types.ts";
 import { discoveryRequest, markEntry } from "../lib/api.ts";
 import { deviceTranslationStatus, initialFilters, readingList, type ReadingFilters, type ReadingTab } from "../lib/discover.ts";
+import { TranslationPack, useTranslationPack } from "./TranslationPack.tsx";
 import { DiscoveryCard } from "./DiscoveryCard.tsx";
 import { DiscoveryNote } from "./DiscoveryNote.tsx";
 import { DiscoverySettings } from "./DiscoverySettings.tsx";
@@ -23,6 +24,8 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
   const [limit, setLimit] = useState(pageSize);
   const [selected, setSelected] = useState("");
   const [help, setHelp] = useState(false);
+  const pack = useTranslationPack();
+  const [showPack, setShowPack] = useState(false);
   const [device, setDevice] = useState("unavailable");
   const [translations, setTranslations] = useState(new Map<string, DiscoveryTranslation>());
   const search = useRef<HTMLInputElement>(null);
@@ -153,11 +156,19 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
         {state?.daily && <span className="v2-scope-pill">{t("每日更新", "Daily")}</span>}
       </div>
       <div className="v2-stage-header-actions">
+        <button className="v2-ghost-pill" aria-expanded={showPack} onClick={() => {
+          setShowPack(!showPack);
+          if (!showPack) {
+            void pack.refresh();
+            root.current?.querySelector(".v2-page-scroll")?.scrollTo(0, 0);
+          }
+        }}>{t("离线翻译", "Offline translation")}{pack.pack?.state === "downloading" && " · " + Math.floor(100 * pack.pack.received / pack.pack.total) + "%"}</button>
         <button className="v2-ghost-pill" onClick={onBack}>{t("返回对话", "Back to chat")}</button>
       </div>
     </header>
     <div className="v2-page-scroll">
       <div className="v2-page-inner discover">
+        {showPack && <TranslationPack en={en} controller={pack}/>}
         <div className="discover-bar">
           <h2>{edit ? t("兴趣与来源", "Interests & sources") : t("知识简报", "Reading digest")}</h2>
           {state && !edit && <>
@@ -226,7 +237,7 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
           </div>}
           {rows.slice(0, limit).map(p => {
             const translation = translations.get(p.id) ?? p.translation;
-            return <DiscoveryCard key={p.id} item={p} translation={translation} en={en} busy={busy} device={device}
+            return <DiscoveryCard key={p.id} item={p} translation={translation} en={en} busy={busy} device={device} pack={pack}
               offline={state.issue === "disabled"} selected={selected === p.id} onSelect={() => setSelected(p.id)}
               onAbstract={summary => {
                 setTranslations(prev => {
@@ -239,7 +250,7 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
                 setState(prev => prev && { ...prev, papers: update(prev.papers), other: update(prev.other) });
               }}
               onTranslated={(result, local) => {
-                if (local) setDevice("available");
+                if (local && pack.pack?.state !== "ready") setDevice("available");
                 setTranslations(prev => new Map(prev).set(p.id, result));
               }}
               onMark={mark => void run({ action: "mark", id: p.id, mark })}

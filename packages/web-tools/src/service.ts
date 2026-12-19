@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { englishChinesePack } from "./translation-pack.ts";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import type { Evidence, RequestContext } from "@savalet/contracts";
@@ -1501,7 +1502,46 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
     return { evidences: out.evidences, warnings: out.warnings };
   }
 
-  return { fetchUrl, searchWeb, searchRelated, fetchDocument };
+  // A language pack is a fixed-size binary download, separate from the page reader.
+  // Keep it out of the model's WebToolsService and never accept a caller-provided URL.
+  async function* downloadPack(signal: AbortSignal) {
+    assertEnabled();
+    const base = "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/";
+    for (const part of englishChinesePack) {
+      signal.throwIfAborted();
+      const bucket = part.name === "engine" ? "translations-wasm/" : "translations-models-v2/";
+      const { url } = await validateTarget(base + bucket + part.file);
+      const response = await fetchImpl(url.href, {
+        signal, redirect: "error", credentials: "omit", headers: { "Accept-Encoding": "identity" },
+      });
+      if (response.status !== 200 || !response.body || response.redirected ||
+          (response.headers.has("content-length") && Number(response.headers.get("content-length")) !== part.size)) {
+        await response.body?.cancel();
+        throw new WebToolsError("HTTP_ERROR", "语言包下载失败");
+      }
+      let length = 0;
+      const digest = createHash("sha256");
+      const reader = response.body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          length += value.length;
+          if (length > part.size) throw new WebToolsError("FETCH_FAILED", "语言包大小异常");
+          digest.update(value);
+          yield value;
+        }
+      } finally { await reader.cancel().catch(() => {}); }
+      if (length !== part.size || digest.digest("hex") !== part.sha256) {
+        throw new WebToolsError("FETCH_FAILED", "语言包校验失败");
+      }
+    }
+  }
+  return { fetchUrl, searchWeb, searchRelated, fetchDocument, downloadPack };
+}
+
+export function downloadEnglishChinesePack(config: WebToolsConfig, signal: AbortSignal, options: WebToolsOptions = {}) {
+  return createService(config, options).downloadPack(signal);
 }
 
 /** 固定公开学科，不将个人兴趣、画像或知识库内容发给第三方。 */

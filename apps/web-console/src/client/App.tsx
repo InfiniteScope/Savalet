@@ -134,6 +134,7 @@ import type {
   WorkspaceInfo,
   WorkspaceInspectPayload,
 } from "./lib/types.ts";
+import { DesktopContextMenu, inDesktopWindow } from "./components/DesktopContextMenu.tsx";
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
 import { CitationGuideOverlay } from "./components/CitationGuideOverlay.tsx";
@@ -3280,6 +3281,19 @@ export function App() {
 
   return (
     <div className={health?.desktop_host ? "v2-shell v2-desktop-shell" : "v2-shell"}>
+      {inDesktopWindow() && ownerView && <DesktopContextMenu en={language === "en"}
+        onQuote={text => {
+          setCenterView("chat");
+          setTerminalDockOpen(false);
+          setInput(prev => (prev ? prev + "\n\n" : "") + text.replace(/^/gm, "> ") + "\n\n");
+          window.requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
+        }}
+        onSettings={() => openSettingsAt("general")}
+        onSearch={() => {
+          setLeftOpen(true);
+          window.requestAnimationFrame(() => { sessionSearchInputRef.current?.focus(); sessionSearchInputRef.current?.select(); });
+        }}
+        onError={message => showToast(message, "error")}/>}
       {/* ==================== INTEGRATED ANTIGRAVITY-STYLE TOP BAR ==================== */}
       <header className={health?.desktop_host ? "v2-topbar v2-topbar-desktop" : "v2-topbar"}>
         <div className="v2-topbar-left">

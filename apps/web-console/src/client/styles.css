@@ -14578,3 +14578,29 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
 .work-task-actions { justify-content: end; }
 .work-task-actions:empty { display: none; }
 .work-task-actions button:first-child { color: var(--accent-teal); font-weight: 600; }
+
+.translation-pack { background: var(--bg-panel); border-radius: 14px; padding: 16px; margin-bottom: 16px; font-size: 14px; color: var(--ink-primary); }
+.translation-pack small { color: var(--accent-teal); font-variant-numeric: tabular-nums; }
+.translation-pack p, .discover .translation-pack p { margin: 8px 0; font-size: 13px; line-height: 1.6; color: var(--ink-secondary); }
+.discover-translation .translation-pack { padding: 0 0 12px; margin-bottom: 12px; border-bottom: 1px solid var(--line-subtle); }
+.discover article .translation-pack .discover-bar { margin-top: 0; }
+
+.desktop-context {
+  position: fixed; inset: var(--menu-y, 8px) auto auto var(--menu-x, 8px); z-index: 9999; margin: 0;
+  width: max-content; min-width: 188px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
+  overflow: auto; overscroll-behavior: contain; padding: 6px;
+  color: var(--ink-primary); background: var(--bg-surface); border-radius: 14px; font-size: 13px;
+  border: 1px solid var(--line-strong); box-shadow: var(--shadow-popover);
+}
+.desktop-context [role="menuitem"] {
+  display: flex; align-items: center; justify-content: space-between; gap: 24px; white-space: nowrap;
+  width: 100%; cursor: pointer; border: 0; padding: 8px 12px; border-radius: 8px; color: inherit;
+  background: transparent; font: inherit;
+}
+.desktop-context [role="menuitem"]:is(:hover, :focus-visible) { background: var(--bg-active); outline: none; }
+.desktop-context kbd { font: inherit; font-size: 12px; color: var(--ink-muted); }
+.desktop-context[role="dialog"] { width: 360px; padding: 12px 16px 16px; user-select: text; }
+.desktop-context header { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; }
+.desktop-context header strong { color: var(--accent-teal); margin-right: auto; }
+.desktop-context .translation-pack { margin: 0; background: transparent; padding: 0; }
+.desktop-context > p { margin: 0; font-size: 14px; white-space: pre-line; overflow-wrap: anywhere; line-height: 1.7; }

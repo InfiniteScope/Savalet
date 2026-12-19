@@ -1,3 +1,4 @@
 * text=auto eol=lf
 *.ps1 text eol=crlf
 *.png binary
+apps/server/src/vendor/bergamot-translator.cjs linguist-vendored

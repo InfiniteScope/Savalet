@@ -35,3 +35,13 @@ export function translationTitle(title: string, source?: string) {
   const prefix = source === "hackernews" ? title.match(/^(?:Show|Ask|Launch|Tell) HN:\s+(?=\S)/i)?.[0] ?? "" : "";
   return { prefix, subject: title.slice(prefix.length) };
 }
+
+// Local console HTTP only. Neither the text nor the language pack crosses the core IPC boundary.
+export type TranslationPackStatus = {
+  state: "absent" | "downloading" | "ready" | "failed" | "invalid";
+  received: number;
+  total: number;
+  can_download: boolean;
+};
+export type TranslationPackAction = "install" | "cancel" | "remove";
+export const maxOfflineCharacters = 3200;

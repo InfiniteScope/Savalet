@@ -5,6 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { openDesktopPtyStream } from "../lib/api.ts";
+import { terminalMenus } from "../lib/terminalMenu.ts";
 import { connectTerminal } from "../lib/terminalStream.ts";
 import type { Theme } from "../lib/theme.ts";
 
@@ -62,7 +63,9 @@ export default function TerminalView({ id, conptyBuild, visible, paused, alive, 
     fit.current = new FitAddon();
     term.loadAddon(fit.current);
     term.loadAddon(new UnicodeGraphemesAddon());
-    term.open(host.current);
+    const element = host.current;
+    term.open(element);
+    terminalMenus.set(element, term);
     try {
       const renderer = new WebglAddon();
       renderer.onContextLoss(() => renderer.dispose());
@@ -111,6 +114,7 @@ export default function TerminalView({ id, conptyBuild, visible, paused, alive, 
     return () => {
       disposed = true;
       connection.dispose();
+      terminalMenus.delete(element);
       term.dispose();
       terminal.current = null;
       fit.current = null;

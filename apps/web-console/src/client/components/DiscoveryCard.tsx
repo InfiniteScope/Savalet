@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import type { DiscoveryEntry, DiscoveryMark, DiscoveryTranslation } from "@savalet/contracts";
-import { ApiError, loadPaperAbstract, translateEntry } from "../lib/api.ts";
+import { translationTitle } from "@savalet/contracts/discovery";
+import { TranslationPack, type useTranslationPack } from "./TranslationPack.tsx";
+import { ApiError, loadPaperAbstract, offlineTranslate, translateEntry } from "../lib/api.ts";
 import { deviceTranslate } from "../lib/discover.ts";
 import { articleUrl } from "./DiscoveryNote.tsx";
 import { ArrowOutIcon, BookmarkNoteIcon, CloseIcon, SparklesDocIcon } from "./icons.tsx";
 
-export function DiscoveryCard({ item, en, busy, offline, selected, device, translation,
+export function DiscoveryCard({ item, en, busy, offline, selected, device, translation, pack,
   onSelect, onTranslated, onAbstract, onMark, onNote }: {
   item: DiscoveryEntry; en: boolean; busy: boolean; offline: boolean; selected: boolean; device: string;
+  pack: ReturnType<typeof useTranslationPack>;
   translation?: DiscoveryTranslation; onSelect: () => void; onTranslated: (result: DiscoveryTranslation, local: boolean) => void;
   onAbstract: (summary: string) => void; onMark: (mark: DiscoveryMark) => void; onNote: () => void;
 }) {
@@ -37,15 +40,23 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
       setAbstract("idle");
     } catch { setAbstract("failed"); }
   }
+  const installed = pack.pack?.state === "ready";
+  const localReady = installed || device === "available";
+  async function localTranslation(signal: AbortSignal) {
+    if (!installed) return deviceTranslate(item, signal, setDownload);
+    const { prefix, subject } = translationTitle(item.title, item.blog?.source);
+    const [title, summary = ""] = await offlineTranslate(item.summary ? [subject, item.summary] : [subject], signal);
+    return { title: prefix + title, summary };
+  }
   async function translate(local: boolean) {
     if (job.current) return;
     const controller = new AbortController();
     job.current = controller;
     setError("");
     setPending(true);
-    if (local && device === "downloadable") setDownload(0);
+    if (local && !installed && device === "downloadable") setDownload(0);
     try {
-      const translated = local ? await deviceTranslate(item, controller.signal, setDownload) : await translateEntry(item.id, controller.signal);
+      const translated = local ? await localTranslation(controller.signal) : await translateEntry(item.id, controller.signal);
       if (!controller.signal.aborted) {
         onTranslated(translated, local);
         setChoice(false);
@@ -54,10 +65,11 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
     } catch (err) {
       if (controller.signal.aborted) return;
       const code = err instanceof ApiError && err.code;
-      setError(local && device === "downloadable" ? t("语言包下载或初始化失败，可重试。没有调用模型。", "Language pack setup failed. Retry when connected. No model request was sent.")
-        : local ? t("本机翻译失败，未调用模型。", "Device translation failed. No model request was sent.")
+      if (code === "PACK_INVALID" || code === "PACK_REQUIRED") void pack.refresh();
+      setError(code === "TRANSLATION_BUSY" || code === "RATE_LIMITED" ? t("有翻译正在处理，请稍后再试。", "Busy. Try again shortly.")
+        : local && !installed && device === "downloadable" ? t("语言包下载或初始化失败，可重试。没有调用模型。", "Language pack setup failed. Retry when connected. No model request was sent.")
+        : local ? t("本机翻译失败，未调用云端服务。", "Device translation failed. No model request was sent.")
         : code === "LLM_GATEWAY_NOT_CONFIGURED" ? t("请先在设置中配置模型。", "Configure a model in Settings first.")
-        : code === "TRANSLATION_BUSY" || code === "RATE_LIMITED" ? t("有翻译正在处理，请稍后再试。", "Busy. Try again shortly.")
         : t("翻译失败，请检查模型设置或稍后重试。", "Check your model settings or retry."));
       setChoice(true);
     } finally {
@@ -92,11 +104,11 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
         aria-expanded={choice} title={t("切换原文与中文翻译 · T", "Translate to Chinese or show original · T")}
         onClick={() => {
           if (translation) setOriginal(!original);
-          else if (device === "available" && !choice) void translate(true);
+          else if (localReady && !choice) void translate(true);
           else setChoice(!choice);
         }}>
         {pending ? t("翻译中…", "Translating…") : translation ? (original ? t("看译文", "Chinese") : t("看原文", "Original"))
-          : device === "available" ? t("本机翻译", "Translate locally") : t("译为中文", "Translate to Chinese")}
+          : localReady ? t("本机翻译", "Translate locally") : t("译为中文", "Translate to Chinese")}
       </button>}
       {!hidden && <button disabled={busy || (!!summarize && offline)} className="v2-ghost-pill note-action"
         title={summarize ? t("将公开正文发给已配置的模型，生成可编辑的笔记", "Send the public article to your configured model") : undefined}
@@ -110,6 +122,7 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
     </div>
     {abstract === "failed" && !item.summary && <p role="alert">{t("暂时无法读取摘要，可点标题查看原文。", "Abstract unavailable. Open the title to read the original.")}</p>}
     {choice && <div className="discover-translation">
+      {!installed && download === null && <TranslationPack en={en} controller={pack}/>}
       {download !== null ? <p role="status">{download < 100
         ? t("正在下载本机翻译组件 ", "Downloading translation files ") + download + "%"
         : t("正在本机翻译…", "Translating on device…")}</p>
@@ -117,9 +130,11 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
         : t("来源仅提供标题。用已配置的快速模型翻译标题可能产生费用。", "Only a title is available. Model translation may incur charges.")}</p>}
       {error && <p role="alert">{error}</p>}
       <div className="discover-bar">
-        {device === "downloadable" && <button disabled={pending} className="v2-btn-pill" onClick={() => void translate(true)}>
-          {t("下载语言包并在本机翻译", "Download device language pack")}</button>}
-        <button disabled={pending} className="v2-btn-pill" onClick={() => void translate(false)}>{t("用模型翻译本篇", "Translate with model")}</button>
+        {localReady && <button disabled={pending} className="v2-btn-pill primary" onClick={() => void translate(true)}>
+          {t("本机翻译", "Translate locally")}</button>}
+        {!installed && device === "downloadable" && <button disabled={pending} className="v2-btn-pill" onClick={() => void translate(true)}>
+          {t("使用浏览器语言包", "Download browser pack")}</button>}
+        <button disabled={pending} className="v2-btn-pill" onClick={() => void translate(false)}>{t("使用已配置模型", "Use configured model")}</button>
         <button className="v2-ghost-pill" aria-label={t("取消", "Cancel")} onClick={() => { job.current?.abort(); setChoice(false); }}>
           <CloseIcon width={15} height={15}/></button>
       </div>
