@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allowedNoteTitle, captureTargets, noteTitle } from "./client/lib/companion.ts";
+import { allowedNoteTitle, captureTargets, noteTitle, replyNote, suggestedNoteTitle } from "./client/lib/companion.ts";
 import { settingsDestinations } from "./client/lib/settings-search.ts";
 
 test("desktop actions only appear in the owner's desktop settings search", () => {
@@ -32,5 +32,18 @@ test("capture titles keep document names and reject paths, devices and oversize 
     assert.equal(allowedNoteTitle(name), false, name);
   }
   assert.ok(allowedNoteTitle(noteTitle("春".repeat(150) + ".pdf")));
+  assert.ok(allowedNoteTitle(noteTitle("𠀀".repeat(95) + ".md")));
   assert.ok(allowedNoteTitle("3 月 5 日 · 会议纪要"));
+});
+
+test("a reply becomes a local Markdown draft without changing content or treating a question as a path", () => {
+  const reply = "**2026**\n\n- Example\n    fn()";
+  assert.deepEqual(replyNote("进度 v2.3 / 计划？\n附加要求", reply), {
+    kind: "reply", name: "进度 v2.3 - 计划", content: reply,
+  });
+  assert.equal(suggestedNoteTitle("  \n## 会议记录 \r\n原始内容"), "会议记录");
+  assert.equal(suggestedNoteTitle(" CON\nnot a name"), "");
+  assert.equal(suggestedNoteTitle(" \n  "), "");
+  assert.ok(allowedNoteTitle(suggestedNoteTitle("../x/z///\nsecond line")));
+  assert.equal(suggestedNoteTitle("字".repeat(50)), "字".repeat(42));
 });

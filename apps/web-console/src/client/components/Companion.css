@@ -23,6 +23,11 @@ html.is-companion, .is-companion body, .is-companion #root {
   opacity: 1; transform: translateY(-1px); color: var(--accent-teal);
 }
 .sv-mini .sv-pill > svg { pointer-events: none; }
+.sv-mini-ready {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--accent-teal); pointer-events: none;
+}
+.sv-pill .sv-mini-ready { position: absolute; right: 5px; top: 3px; box-shadow: 0 0 0 2px var(--bg-stage); }
 .sv-mini.is-dropping .sv-pill { color: var(--accent-cta-ink); background: var(--accent-cta-bg); }
 .sv-mini-card {
   position: absolute; inset: 4px;
@@ -71,7 +76,8 @@ html.is-companion, .is-companion body, .is-companion #root {
   margin: 0 0 12px auto; width: fit-content; max-width: 90%; padding: 8px 12px;
 }
 .sv-mini-stream { line-height: 1.65; white-space: pre-wrap; }
-.sv-mini-follow button { padding: 0 8px; color: var(--ink-muted); font-size: 12px; min-height: 24px; }
+.sv-mini-follow { gap: 2px; flex-wrap: wrap; }
+.sv-mini-follow button { padding: 0 4px; color: var(--ink-muted); font-size: 12px; min-height: 24px; }
 .sv-mini-composer, .sv-note-paper {
   padding: 12px; background: var(--bg-panel); border-radius: 14px; border: 1px solid transparent;
 }
@@ -92,11 +98,14 @@ html.is-companion, .is-companion body, .is-companion #root {
 .sv-note-tail { flex-wrap: wrap; }
 .sv-note-info { flex: 1; min-width: 0; color: var(--ink-muted); font-size: 12px; padding-left: 4px; }
 .sv-note-info span { display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.sv-mini-queue { padding-inline: 4px; font-size: 12px; color: var(--ink-secondary); }
+.sv-note-tail .sv-mini-discard { color: var(--accent-red); padding-inline: 8px; }
 .sv-mini-feedback, .sv-mini-error { font-size: 12px; overflow-wrap: anywhere; }
 .sv-mini-feedback {
   display: flex; align-items: center; padding: 4px 8px; color: var(--accent-teal); background: var(--accent-teal-soft);
   border-radius: 8px; min-height: 30px; gap: 6px;
 }
+.sv-mini-feedback button { flex: none; }
 .sv-mini-feedback span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .sv-mini-error { color: var(--accent-red); }
 .sv-mini-error button { display: inline-flex; text-decoration: underline; }

@@ -156,9 +156,11 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
         "Choose what closing the window does in General. If your desktop has a tray, use its menu to reopen the app or quit."),
       t("在官方插件启用桌面悬浮窗，点胶囊或使用设置里显示的快捷键。快问不会写文件。按 Esc 收起，想继续可回到主窗口。",
         "Enable the companion in Plugins. Click it or use the shortcut in General. Quick chat is read-only. Press Esc to collapse it, or continue in the main window."),
-      t("拖入不超过 16 MiB 的文件，逐份检查提取出的文字和保存位置，再确认入库。原件不变。想保留原版式，直接添加资料目录。",
-        "Drop files up to 16 MiB each. Review extracted text and the destination before saving. Originals stay unchanged. Add the folder to keep the original format."),
-    ], tags: "托盘 后台 胶囊 快捷键 快问 悬浮球 浮窗 速记 随手记 拖入 文件 退出 tray shortcut companion drag drop",
+      t("在小窗中，Ctrl 或 ⌘ 加 1 / 2 切换快问与随手记，加 O 选文件，加 Enter 确认笔记。选择「转为笔记」可以先编辑快问的回答。",
+        "In the panel, use Ctrl or ⌘ with 1 / 2 to switch tabs, O to pick files, or Enter to save a note. Choose To notes to edit the latest reply before saving."),
+      t("拖入或粘贴不超过 16 MiB 的文件，逐份检查正文和保存位置，再确认入库。原件不变。想保留原版式，直接添加资料目录。",
+        "Drop or paste files up to 16 MiB each. Review extracted text and the destination before saving. Originals stay unchanged. Add the folder to keep the original format."),
+    ], tags: "托盘 后台 胶囊 快捷键 快问 悬浮球 浮窗 速记 随手记 转为笔记 拖入 粘贴 文件 退出 tray shortcut companion drag drop paste",
   });
   return chapters;
 }

@@ -213,12 +213,6 @@ fn hide_window(window: &WebviewWindow) -> tauri::Result<()> {
 // reclaim caches. Restore normal memory priority before returning to work.
 #[cfg(windows)]
 pub fn sync_visibility(app: &AppHandle) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        ICoreWebView2_19,
-    };
-    use windows_core::Interface;
-
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -227,15 +221,26 @@ pub fn sync_visibility(app: &AppHandle) {
     if shell.background.swap(hidden, Relaxed) == hidden {
         return;
     }
+    tune_webview(&window, !hidden, hidden);
+}
+
+#[cfg(windows)]
+fn tune_webview(window: &WebviewWindow, visible: bool, low_memory: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
     // The callback always executes on the thread that owns the controller.
     let _ = window.with_webview(move |platform| unsafe {
         let controller = platform.controller();
-        let _ = controller.SetIsVisible(!hidden);
+        let _ = controller.SetIsVisible(visible);
         if let Ok(view) = controller
             .CoreWebView2()
             .and_then(|v| v.cast::<ICoreWebView2_19>())
         {
-            let level = if hidden {
+            let level = if low_memory {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
             } else {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL

@@ -42,7 +42,7 @@ console.log("Staged native canvas and both executables.");
 // This probe lives only in the disposable copy. The production app is unchanged.
 // Only a successful document load, React render, health check and authenticated
 // round trip to the native host can leave the expected preferences on disk.
-async function probe(directory) {
+async function probe(directory, checkX11) {
   const path = "/api/admin/desktop/";
   const waitFor = async (test) => {
     for (let i = 0; i < 150; i++) {
@@ -72,6 +72,24 @@ async function probe(directory) {
     button.click();
     await waitFor(() => document.querySelector(".sv-mini-card:not([hidden]) textarea"));
     await mark("panel");
+    // Simulate an OS-provided File, then exercise the same local extraction and
+    // create-only flow as the two user clicks. This profile has no libraries.
+    const name = "Lighthouse 灯塔";
+    const content = "A note from the desktop companion.";
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([content], name + ".txt", { type: "text/plain" }));
+    document.querySelector(".sv-mini").dispatchEvent(new DragEvent("drop", {
+      dataTransfer: transfer, bubbles: true, cancelable: true,
+    }));
+    await waitFor(() => document.querySelector(".sv-note-paper textarea")?.value.trim() === content);
+    const create = await waitFor(() => document.querySelector(".sv-note .sv-mini-feedback button"));
+    create.click();
+    const save = await waitFor(() => document.querySelector(".sv-note .sv-mini-primary:enabled"));
+    if (document.querySelector(".sv-note-paper input")?.value !== name) throw Error("Lost note title");
+    save.click();
+    await waitFor(() => document.querySelector(".sv-note .sv-mini-feedback[role=status] span")?.textContent.includes(name));
+    if (document.querySelector(".sv-note .sv-mini-feedback[role=status] button")) throw Error("Scan failed");
+    await mark("capture");
     // The main view checks this value as proof of a rendered second WebView.
     await shell("preferences", { hotkey: "off" });
     return;
@@ -110,6 +128,12 @@ async function probe(directory) {
   const revealed = await shell("reveal");
   if (revealed.expanded || !revealed.companion_visible) throw Error("Cannot show capsule");
   await mark("revealed");
+  if (checkX11) {
+    if (!(await shell("preferences", { hotkey: "j" })).hotkey_active) throw Error("No shortcut");
+    await mark("shortcut-ready");
+    await waitFor(async () => (await shell("status")).expanded);
+    await mark("shortcut");
+  }
   await plugin("desktop-companion", false);
   const end = await shell("status");
   if (end.companion_enabled || end.companion_visible || end.hotkey_active) throw Error("Lost companion cleanup");
@@ -130,7 +154,10 @@ async function probe(directory) {
 }
 const directory = join(root, "Project 空格");
 mkdirSync(directory);
-appendFileSync(join(runtime, "dist/app.js"), "\n;(" + probe.toString() + ")(" + JSON.stringify(directory) + ");\n");
+// Only send a synthetic system key on the private Xvfb display created by the workflow.
+const checkX11 = !mac && process.env.SAVALET_SMOKE_X11 === "1" && process.env.GITHUB_ACTIONS === "true";
+appendFileSync(join(runtime, "dist/app.js"),
+  "\n;(" + probe.toString() + ")(" + JSON.stringify(directory) + ", " + checkX11 + ");\n");
 // Print only paths from the fixed probe allowlist, never headers or user data.
 const trace = join(root, "probe.log");
 appendFileSync(join(runtime, "scripts/start-local.mjs"), `
@@ -139,8 +166,9 @@ import { appendFileSync as smokeLog } from "node:fs";
 smokeChannel("http.server.response.finish").subscribe(({ request, response }) => {
   if (["/app.js", "/health", "/api/admin/desktop/shell", "/api/admin/desktop/window/close",
     "/api/admin/plugins/harness-dock", "/api/admin/plugins/desktop-companion", "/api/admin/desktop/pty/sessions",
-    "/health?smoke=workbench", "/health?smoke=terminal", "/health?smoke=panel",
+    "/health?smoke=workbench", "/health?smoke=terminal", "/health?smoke=panel", "/health?smoke=capture",
     "/health?smoke=expanded", "/health?smoke=hidden", "/health?smoke=revealed",
+    "/health?smoke=shortcut-ready", "/health?smoke=shortcut",
     "/health?smoke=disabled", "/health?smoke=cancel", "/health?smoke=no-tray"].includes(request.url)) {
     smokeLog(${JSON.stringify(trace)}, request.url + " " + response.statusCode + "\\n");
   }
@@ -149,6 +177,11 @@ smokeChannel("http.server.response.finish").subscribe(({ request, response }) =>
 const running = () => execFileSync("ps", ["-ax", "-o", "command="], { encoding: "utf8" })
   .split("\n").filter(line => line.includes(runtime + "/"));
 const child = spawn(command, [], { cwd: root, stdio: "inherit", env });
+const keyCheck = checkX11 && setInterval(() => {
+  if (!existsSync(trace) || !readFileSync(trace, "utf8").includes("smoke=shortcut-ready 200")) return;
+  clearInterval(keyCheck);
+  execFileSync("xdotool", ["key", "--delay", "80", "ctrl+alt+j"]);
+}, 250);
 const timeout = setTimeout(() => {
   console.error("Timed out.", { profile: existsSync(join(data, "config/savalet.local.yaml")),
     bridge: existsSync(settings), running: running().length });
@@ -158,18 +191,21 @@ const timeout = setTimeout(() => {
 const code = await new Promise((ok, reject) => {
   child.once("error", reject);
   child.once("exit", ok);
-}).finally(() => clearTimeout(timeout));
+}).finally(() => { clearTimeout(timeout); if (keyCheck) clearInterval(keyCheck); });
 assert.equal(code, 0);
 const preferences = JSON.parse(readFileSync(settings, "utf8"));
 assert.equal(preferences.close_mode, "exit");
 assert.equal(preferences.hotkey, "off");
 const stages = readFileSync(trace, "utf8").split("\n").filter(line => line.startsWith("/health?smoke="));
-for (const item of ["workbench", "terminal", "panel", "expanded", "hidden", "revealed", "disabled"]) {
+for (const item of ["workbench", "terminal", "panel", "capture", "expanded", "hidden", "revealed", "disabled"]) {
   assert.ok(stages.includes("/health?smoke=" + item + " 200"), item);
 }
 assert.ok(stages.some(line => /smoke=(cancel|no-tray) 200$/.test(line)));
+if (checkX11) assert.ok(stages.includes("/health?smoke=shortcut 200"));
 console.log("Verified", stages.join(", "));
 assert.ok(existsSync(join(data, ".savalet/data/savalet.sqlite")));
+assert.equal(readFileSync(join(data, ".savalet/workspaces/local-notes/Lighthouse 灯塔.md"), "utf8").trim(),
+  "A note from the desktop companion.");
 for (let i = 0; i < 40 && running().length; i++) await delay(100);
 assert.equal(running().length, 0, "orphaned desktop process");
 console.log("Native WebView, IPC, preferences, SQLite and clean exit passed.");

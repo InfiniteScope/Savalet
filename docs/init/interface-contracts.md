@@ -593,3 +593,11 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 ### 公开问答预览
 
 `POST /api/public/chat/stream` 与 `/api/chat/stream` 共用请求正文、SSE 和错误格式。前者强制只使用访客的 `blog-public` 范围，即便携带主人凭据也不读取私人附件、画像、历史和工作区，不允许 Work 或写操作。服务端再次检查公开问答插件、流量和预算。桌面版和未开放公开问答的部署返回 403。工作台仍走常规端点，由服务端独立鉴权。预览和私人会话使用不同的会话标识。
+
+### 桌面托盘和悬浮窗
+
+[桌面窗口消息](../../packages/contracts/src/desktop-shell.ts) 只经过桌面桥，不进入检索 IPC 或模型工具。以下端点要求同源且有 Origin、本机直连主人、桌面宿主在线。桌面桥凭据由服务端持有。
+
+- `POST /api/admin/desktop/shell` 接收明确的操作与枚举。主窗口用 `connect` 同步主题与语言，服务端联查插件状态。关闭策略为 `ask / tray / exit`，快捷键为 `off / space / j`。未启用插件仅支持连接、查询、关闭决定和关闭偏好。插件开关动作保留给服务端。宿主向受信窗口发送 `savalet:shell` 事件，`closing` 询问、`changed` 同步状态、`open` 定位工作台、`quick` 令浮窗回到快问。
+- `POST /api/admin/desktop/capture` 需要悬浮窗和本地文件写入插件。传 `file_name`、`content_base64` 和可选 `mime`。返回 `file_name`、`text`、`warnings`。仅在本机预览，单文件 16 MiB，提取正文 256 KiB。不存为附件、不接收本机绝对路径作为读取指令。不可识别格式返回 415 `CAPTURE_UNSUPPORTED`，正文超限返回 413 `CAPTURE_TEXT_TOO_LARGE`。
+- 用户核对正文和位置后，`POST /api/admin/notes/confirm` 的 `source: "companion"` 只允许 `mode: "create"`。指定 `workspace_id`、无路径分隔符的 Markdown 文件名 `rel_path` 和 `content`。沿用工作区授权与写入校验，同名冲突不替换。写入成功后单独触发索引，索引失败只重试索引。

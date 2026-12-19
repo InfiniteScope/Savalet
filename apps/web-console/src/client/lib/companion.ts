@@ -1,9 +1,27 @@
 import type { WorkspaceInfo } from "./types.ts";
 
+export type CaptureItem = File | { kind: "reply"; name: string; content: string };
+export const CAPTURE_LIMIT = 12;
+
+export function suggestedNoteTitle(text: string) {
+  const line = text.trimStart().split(/\r?\n/, 1)[0].replace(/^#{1,6}\s+/, "").trim();
+  if (!line) return "";
+  const excerpt = Array.from(line).slice(0, 42).join("").replace(/[?？!！。.,，…\s]+$/u, "");
+  const title = noteTitle(excerpt + ".md");
+  return allowedNoteTitle(title) ? title : "";
+}
+
+export function replyNote(question: string, answer: string): CaptureItem {
+  return { kind: "reply", name: suggestedNoteTitle(question), content: answer };
+}
+
 export function noteTitle(name: string): string {
   const title = name.replace(/\.[^.]+$/, "").replace(/[\u0000-\u001f<>:"/\\|?*]/g, "-")
     .replace(/^[\s.]+|[\s.]+$/g, "");
-  return Array.from(title).slice(0, 80).join("").trim() || "Note";
+  const clipped = Array.from(title).slice(0, 80);
+  const encoder = new TextEncoder();
+  while (clipped.join("").length > 100 || encoder.encode(clipped.join("")).length > 240) clipped.pop();
+  return clipped.join("").replace(/[\s.]+$/g, "") || "Note";
 }
 
 export function allowedNoteTitle(name: string): boolean {

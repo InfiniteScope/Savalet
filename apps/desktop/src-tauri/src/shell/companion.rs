@@ -98,6 +98,7 @@ fn hide_panel(window: &WebviewWindow) -> tauri::Result<()> {
         unsafe {
             ShowWindow(window.hwnd()?.0, SW_HIDE);
         }
+        super::tune_webview(window, false, true);
         Ok(())
     }
     #[cfg(not(windows))]
@@ -112,6 +113,8 @@ fn show_panel(window: &WebviewWindow, expanded: bool) -> tauri::Result<()> {
     window.set_focusable(expanded)?;
     if expanded {
         super::show_window(window)?;
+        #[cfg(windows)]
+        super::tune_webview(window, true, false);
         return window.set_focus();
     }
     #[cfg(windows)]
@@ -123,6 +126,8 @@ fn show_panel(window: &WebviewWindow, expanded: bool) -> tauri::Result<()> {
         unsafe {
             ShowWindow(window.hwnd()?.0, SW_SHOWNOACTIVATE);
         }
+        // A collapsed pill needs only its hit target, icon and drop handler.
+        super::tune_webview(window, true, true);
     }
     #[cfg(not(windows))]
     super::show_window(window)?;

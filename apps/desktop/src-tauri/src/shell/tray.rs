@@ -100,6 +100,11 @@ impl Tray {
                         };
                         if state.dispatch(app, request).is_err() {
                             activate(app, Target::Plugins, None);
+                        } else if event.id().as_ref() == "quick" {
+                            // Restore the question tab without erasing a note in progress.
+                            if let Some(panel) = app.get_webview_window("companion") {
+                                let _ = super::notify(&panel, serde_json::json!({"action":"quick"}));
+                            }
                         }
                     }
                     _ => {}

@@ -1,7 +1,8 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DesktopShellEvent, DesktopShellRequest, DesktopShellState, DesktopTarget } from "@savalet/contracts/desktop-shell";
 import { ApiError, bootstrapAuth, desktopShell, fetchHealth, streamChat } from "../lib/api.ts";
-import { signalWorkbench } from "../lib/companion.ts";
+import type { CaptureItem } from "../lib/companion.ts";
+import { CAPTURE_LIMIT, replyNote, signalWorkbench } from "../lib/companion.ts";
 import { applyTheme } from "../lib/theme.ts";
 import {
   ArrowDownIcon, ArrowOutIcon, ArrowUpIcon, BookIcon, ChevronDownIcon, FolderIcon, PlusIcon,
@@ -15,7 +16,17 @@ type Open = (target: DesktopTarget, id?: string) => void;
 interface Turn { question: string; answer: string; error?: string }
 const sessionKey = () => "quick_" + crypto.randomUUID();
 
-function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; open: Open; pick: () => void }) {
+interface ChatProps {
+  active: boolean;
+  en: boolean;
+  open: Open;
+  pick: () => void;
+  queueFull: boolean;
+  review: (item: CaptureItem) => void;
+  setUnread: (unread: boolean) => void;
+}
+
+function QuickChat({ active, en, open, pick, queueFull, review, setUnread }: ChatProps) {
   const [messages, setMessages] = useState<Turn[]>([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -25,6 +36,11 @@ function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; o
   const input = useRef<HTMLTextAreaElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const stream = useRef<AbortController | null>(null);
+  const viewing = useRef(active);
+  useLayoutEffect(() => {
+    viewing.current = active;
+    if (active) setUnread(false);
+  }, [active, setUnread]);
   useEffect(() => () => stream.current?.abort(), []);
   useEffect(() => {
     if (!active) return;
@@ -53,6 +69,7 @@ function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; o
     setBusy(true);
     setFollow(true);
     setMessages(old => [...old.slice(-15), { question, answer: "" }]);
+    let frame = 0;
     let answer = "";
     let error = "";
     const render = () => {
@@ -64,7 +81,13 @@ function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; o
         message: question, session_id: id, page_url: location.origin + "/",
         interaction_mode: "chat", permission_mode: "read_only",
       }, {
-        onDelta: part => { answer += part; render(); },
+        onDelta: part => {
+          answer += part;
+          if (!frame && viewing.current) frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (viewing.current) render();
+          });
+        },
         onDone: done => { answer = done.answer?.text ?? answer; },
         onError: reason => { error = reason; },
         onApproval: () => { error = "APPROVAL_REQUIRED"; },
@@ -73,11 +96,13 @@ function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; o
     } catch (err) {
       error = err instanceof ApiError ? err.code : "INTERRUPTED";
     } finally {
+      cancelAnimationFrame(frame);
       if (controller.signal.aborted) error = "STOPPED";
       if (!answer && !error) error = "INTERRUPTED";
       stream.current = null;
       render();
       setBusy(false);
+      if (answer && !error && !viewing.current) setUnread(true);
       signalWorkbench("sessions");
     }
   }
@@ -89,6 +114,7 @@ function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; o
     return (en ? "Could not reply · " : "回复失败 · ") + code;
   }
   const title = en ? "Ask Savalet" : "快速提问";
+  const latest = messages.at(-1);
   const openSession = () => session.current && open("session", session.current);
   return (
     <div className="sv-quick" hidden={!active}>
@@ -116,7 +142,7 @@ function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; o
               <div className="sv-mini-question">{item.question}</div>
               {busy && i === messages.length - 1
                 ? <div className="sv-mini-stream">{item.answer || (en ? "Thinking…" : "正在思考…")}</div>
-                : item.answer && <Suspense fallback={item.answer}><Markdown source={item.answer} onCitation={openSession}/></Suspense>}
+                : item.answer && active && <Suspense fallback={item.answer}><Markdown source={item.answer} onCitation={openSession}/></Suspense>}
               {item.error && <p className="sv-mini-error">{errorLabel(item.error)}{" "}
                 <button type="button" disabled={busy || !!text} onClick={() => { setText(item.question); input.current?.focus(); }}>
                   {en ? "Edit" : "重新编辑"}</button></p>}
@@ -127,6 +153,10 @@ function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; o
       {messages.length > 0 && <div className="sv-mini-row sv-mini-follow">
         <button type="button" onClick={openSession} disabled={busy}>{en ? "Continue in Savalet" : "在主窗口继续"}
           <ArrowOutIcon width={13} height={13}/></button>
+        {!busy && latest?.answer && !latest.error && <button type="button" disabled={queueFull}
+          title={queueFull ? en ? "Review queued notes first" : "待处理内容已满，请先整理随手记" : en ? "Review before saving" : "先预览，确认后入库"}
+          onClick={() => review(replyNote(latest.question, latest.answer))}>
+          <BookIcon width={13} height={13}/>{en ? "To notes" : "转为笔记"}</button>}
         {!follow && <button type="button" onClick={() => setFollow(true)} aria-label={en ? "Latest" : "滚到最新"}>
           <ArrowDownIcon width={15} height={15}/></button>}
         <button type="button" disabled={busy} onClick={() => {
@@ -156,7 +186,8 @@ function QuickChat({ active, en, open, pick }: { active: boolean; en: boolean; o
 export function Companion() {
   const [shell, setShell] = useState<DesktopShellState | null>(null);
   const [note, setNote] = useState(false);
-  const [files, setFiles] = useState<File[]>([]);
+  const [files, setFiles] = useState<CaptureItem[]>([]);
+  const [unread, setUnread] = useState(false);
   const [drop, setDrop] = useState(false);
   const [offline, setOffline] = useState(false);
   const [overflow, setOverflow] = useState(false);
@@ -178,11 +209,21 @@ export function Companion() {
     const listener = (event: Event) => {
       const detail = (event as CustomEvent<DesktopShellEvent>).detail;
       if (detail?.action === "changed") update(detail.state);
+      if (detail?.action === "quick") setNote(false);
     };
     const retry = () => void bootstrapAuth().then(() => send({ action: "status" })).catch(() => setOffline(true));
     const timer = window.setTimeout(retry, 0);
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) send({ action: "collapse" });
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        send({ action: "collapse" });
+        return;
+      }
+      if (!picker.current || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key === "1" || e.key === "2") setNote(e.key === "2");
+      else if (e.key.toLowerCase() === "o") picker.current.click();
+      else return;
+      e.preventDefault();
     };
     const reset = () => { entered.current = 0; setDrop(false); };
     window.addEventListener("savalet:shell", listener);
@@ -197,15 +238,17 @@ export function Companion() {
   }, [send, update]);
 
   const open: Open = (target, id) => send({ action: "show", target, ...(id && { session_id: id }) });
-  const addFiles = (items: FileList | null) => {
-    if (!items?.length) return;
-    const added = Array.from(items);
-    setOverflow(files.length + added.length > 12);
-    setFiles(old => [...old, ...added].slice(0, 12));
+  const enqueue = (added: CaptureItem[]) => {
+    if (!added.length) return;
+    setOverflow(files.length + added.length > CAPTURE_LIMIT);
+    setFiles(old => [...old, ...added].slice(0, CAPTURE_LIMIT));
     setNote(true);
     if (!expanded) send({ action: "expand" });
   };
+  const addFiles = (items: FileList | null) => { if (items) enqueue(Array.from(items)); };
   const pick = () => picker.current?.click();
+  const mod = shell?.mac ? "⌘ " : "Ctrl + ";
+  const readyText = en ? "Reply ready" : "快问已回复";
   const toggleLabel = en ? "Open Savalet · Drag to move" : "打开悬浮窗 · 按住拖动";
   const shortcut = shell?.hotkey_active ? (shell.mac ? "⌘ ⌥ " : "Ctrl + Alt + ") +
     (shell.hotkey === "space" ? en ? "Space" : "空格" : "J") : "";
@@ -213,6 +256,11 @@ export function Companion() {
   const main = en ? "Show Savalet" : "打开主窗口";
   return (
     <main className={"sv-mini" + (drop ? " is-dropping" : "")}
+      onPaste={e => {
+        if (!e.clipboardData.files.length) return;
+        e.preventDefault();
+        addFiles(e.clipboardData.files);
+      }}
       onDragEnter={e => {
         e.preventDefault();
         if (e.dataTransfer.types.includes("Files")) { entered.current++; setDrop(true); }
@@ -225,8 +273,8 @@ export function Companion() {
         setDrop(false);
         addFiles(e.dataTransfer.files);
       }}>
-      {!expanded && <button className="sv-pill" type="button" aria-label={toggleLabel}
-        title={[toggleLabel, shortcut].filter(Boolean).join(" · ")}
+      {!expanded && <button className="sv-pill" type="button" aria-label={unread ? readyText + " · " + toggleLabel : toggleLabel}
+        title={[unread && readyText, toggleLabel, shortcut].filter(Boolean).join(" · ")}
         onPointerDown={event => {
           if (event.button !== 0) return;
           pointer.current = { x: event.screenX, y: event.screenY, moved: false };
@@ -246,6 +294,7 @@ export function Companion() {
           }
           pointer.current = null;
         }}>
+        {unread && !drop && <span className="sv-mini-ready" aria-hidden="true"/>}
         {drop ? <PlusIcon width={22} height={22}/> : <SavaletMark width={23} height={23}/>}
         <svg width="9" height="16" viewBox="0 0 9 16" fill="currentColor" aria-hidden="true">
           {[3, 8, 13].map(y => <circle key={y} cx="4.5" cy={y} r={1.2}/>)}
@@ -260,8 +309,11 @@ export function Companion() {
             <SavaletMark width={22} height={22}/>
           </button>
           <div className="sv-mini-tabs" role="group" aria-label={en ? "Quick actions" : "快捷操作"}>
-            <button type="button" aria-pressed={!note} onClick={() => setNote(false)}>{en ? "Chat" : "快问"}</button>
-            <button type="button" aria-pressed={note} onClick={() => setNote(true)}>{en ? "Notes" : "随手记"}
+            <button type="button" aria-pressed={!note} title={mod + "1"} aria-keyshortcuts="Control+1 Meta+1"
+              onClick={() => setNote(false)}>{en ? "Chat" : "快问"}
+              {unread && <span className="sv-mini-ready" role="status" aria-label={readyText}/>}
+            </button>
+            <button type="button" aria-pressed={note} aria-keyshortcuts="Control+2 Meta+2" title={mod + "2"} onClick={() => setNote(true)}>{en ? "Notes" : "随手记"}
               {!!files.length && <span> · {files.length}</span>}
             </button>
           </div>
@@ -274,9 +326,10 @@ export function Companion() {
           {en ? "Connection interrupted · Retry" : "桌面服务连接中断 · 重试"}</button>}
         {overflow && <button type="button" className="sv-mini-error" onClick={() => setOverflow(false)}>
           {en ? "Only the first 12 documents were queued." : "仅加入前 12 份，请稍后补充其余文件。"}</button>}
-        <QuickChat en={en} active={expanded && !note} open={open} pick={pick}/>
+        <QuickChat en={en} active={expanded && !note} open={open} pick={pick} setUnread={setUnread}
+          queueFull={files.length >= CAPTURE_LIMIT} review={item => enqueue([item])}/>
         <CompanionNotes en={en} active={expanded && note} files={files} next={() => setFiles(old => old.slice(1))}
-          pick={pick} plugins={() => open("plugins")}/>
+          pick={pick} mod={mod} plugins={() => open("plugins")}/>
         {drop && <div className="sv-mini-drop"><FolderIcon width={28} height={28}/>{en ? "Drop to preview" : "松开预览正文"}</div>}
       </section>
     </main>

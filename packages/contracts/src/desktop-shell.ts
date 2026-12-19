@@ -25,7 +25,7 @@ export type DesktopShellRequest =
   | { action: "show"; target: DesktopTarget; session_id?: string };
 
 export type DesktopShellEvent =
-  | { action: "closing" }
+  | { action: "closing" | "quick" }
   | { action: "changed"; state: DesktopShellState }
   | { action: "open"; target: DesktopTarget; session_id?: string };
 
