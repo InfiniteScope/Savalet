@@ -7,7 +7,8 @@ $env:PSModulePath = "$PSHOME\Modules;" + $env:PSModulePath
 $root = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 Set-Location -LiteralPath $root
 $utf8 = [Text.UTF8Encoding]::new($false)
-$cli = Join-Path $PSScriptRoot "node_modules/@tauri-apps/cli/tauri.js"
+$tools = Join-Path $root "scripts/desktop"
+$cli = Join-Path $tools "node_modules/@tauri-apps/cli/tauri.js"
 $desktop = Join-Path $root "apps/desktop"
 $config = Get-Content -LiteralPath "$desktop/src-tauri/tauri.conf.json" -Encoding UTF8 -Raw | ConvertFrom-Json
 $version = $config.version
@@ -20,7 +21,7 @@ $work = Join-Path $root ("target/windows-stage/" + [Guid]::NewGuid().ToString("N
 $runtime = Join-Path $work "runtime"
 $release = Join-Path $root "release"
 if (!(Test-Path -LiteralPath $cli)) {
-    npm.cmd ci --prefix $PSScriptRoot --ignore-scripts --no-audit --no-fund
+    npm.cmd ci --prefix $tools --ignore-scripts --no-audit --no-fund
     if ($LASTEXITCODE) { throw "Cannot install Windows build tools" }
 }
 # Key generation is explicit. Never replace an existing trust root on another machine.
@@ -44,7 +45,7 @@ pnpm.cmd build:web
 if ($LASTEXITCODE) { throw "Web build failed" }
 cargo build --locked --release -p savaletd --target-dir target/windows-engine
 if ($LASTEXITCODE) { throw "Core build failed" }
-node "$PSScriptRoot/stage.mjs" $runtime $config.identifier
+node "$tools/stage.mjs" $runtime $config.identifier
 if ($LASTEXITCODE) { throw "Runtime staging failed" }
 $resources = @{}
 $resources[$runtime.Replace('\', '/') + '/'] = "runtime/"

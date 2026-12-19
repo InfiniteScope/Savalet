@@ -1,5 +1,5 @@
 {
-  "name": "savalet-windows-build",
+  "name": "savalet-desktop-build",
   "private": true,
   "type": "module",
   "dependencies": {

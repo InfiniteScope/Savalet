@@ -37,7 +37,7 @@ pnpm install --frozen-lockfile
 pnpm package:windows -Notes "本次版本的更新说明"
 ```
 
-[打包脚本](../scripts/windows/package.ps1)从 [Tauri 配置](../apps/desktop/src-tauri/tauri.conf.json)读取三段式版本号，构建前端与 Rust 服务，再按[文件清单](../scripts/windows/stage.mjs)组装运行时。初次构建需要联网获取打包工具与 Node 授权文本。开发命令生成的单个桌面程序仍依赖工作区。
+[打包脚本](../scripts/windows/package.ps1)从 [Tauri 配置](../apps/desktop/src-tauri/tauri.conf.json)读取三段式版本号，构建前端与 Rust 服务，再按[文件清单](../scripts/desktop/stage.mjs)组装运行时。初次构建需要联网获取打包工具与 Node 授权文本。开发命令生成的单个桌面程序仍依赖工作区。
 
 成品直接写入仓库根目录下的 `release\`，该目录由 Git 忽略。安装包、签名和 ZIP 按版本命名，`latest.json` 和 `SHA256SUMS` 对应最近一次构建。若工作区带有低完整性标签，直接运行安装包可能无法写入安装目录。请将同名 ZIP 解压到用户的“下载”目录，再运行其中的安装包。ZIP 仅供本地使用，应用内更新仍使用已签名的 EXE。
 

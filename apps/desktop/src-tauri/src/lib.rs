@@ -132,7 +132,13 @@ async fn launch_workbench(window: &WebviewWindow, state: &DesktopRuntimeState) -
             return Ok(());
         }
         let home = window.path().app_local_data_dir().map_err(|err| err.to_string())?;
-        let supervisor = SidecarSupervisor::start(&bridge.url, &bridge.token, &home)
+        let runtime = if cfg!(feature = "packaged") {
+            let resources = window.path().resource_dir().map_err(|err| err.to_string())?;
+            Some(resources.join("runtime"))
+        } else {
+            None
+        };
+        let supervisor = SidecarSupervisor::start(&bridge.url, &bridge.token, &home, runtime)
             .map_err(|err| format!("启动本地 Savalet 引擎失败: {err}"))?;
         resources.bridge = Some(bridge);
         resources.sidecar = Some(supervisor.clone());

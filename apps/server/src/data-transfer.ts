@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
+import { desktopDataParent } from "@savalet/contracts/desktop-paths";
 import { isPublicWorkspace, type WorkspaceConfig } from "./config.ts";
 import { pathsOverlap, resolveWorkspaceDirectory, workspacePathKey } from "./local-directory.ts";
 import {
@@ -18,7 +19,7 @@ type Context = {
 };
 const filename = "savalet-backup.json";
 const bundleLimit = 300 * 1024 * 1024;
-const locationDir = () => process.env.LOCALAPPDATA || join(homedir(), ".local", "share");
+const locationDir = () => desktopDataParent();
 const transferDir = (ctx: Context) => join(ctx.dataDir, "transfers");
 const registryFile = (root: string) => join(root, "Savalet", "data-locations.json");
 const stamp = () => new Date().toISOString().replace(/[-:.]/g, "") + "-" + randomUUID().slice(0, 8);
@@ -119,7 +120,10 @@ function discover(ctx: Context) {
   const locations: Location[] = [];
   const root = ctx.locationsDir ?? locationDir();
   const dir = prepareDir(ctx, false);
-  const candidates = [...remembered(root), join(root, "io.infinitescope.savalet", ".savalet", "data"),
+  const legacyRoot = join(homedir(), ".local", "share");
+  const previous = !ctx.locationsDir && process.platform !== "win32" && !sameDir(root, legacyRoot)
+    ? remembered(legacyRoot) : [];
+  const candidates = [...remembered(root), ...previous, join(root, "io.infinitescope.savalet", ".savalet", "data"),
     join(homedir(), ".savalet", "data"), join(ctx.cwd, ".savalet", "data")];
   const seen = new Set([workspacePathKey(ctx.dataDir)]);
   for (const path of [...candidates, ctx.dataDir]) {

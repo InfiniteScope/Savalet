@@ -107,13 +107,14 @@ impl SidecarSupervisor {
         bridge_url: &str,
         bridge_token: &str,
         home: &Path,
+        runtime: Option<PathBuf>,
     ) -> Result<Self, String> {
         let port = std::env::var("SAVALET_SERVER_PORT")
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(DEFAULT_SERVER_PORT);
         // 若外部显式指定了复用已有服务（开发调试），直接跳过拉起。
-        let packaged = cfg!(feature = "packaged");
+        let packaged = runtime.is_some();
         if !packaged && std::env::var("SAVALET_DESKTOP_REUSE_SERVER").as_deref() == Ok("1")
             && probe_health_once(port, None)
         {
@@ -127,14 +128,13 @@ impl SidecarSupervisor {
         }
 
         let mut home_lock = None;
-        let repo_root = if packaged {
+        let repo_root = if let Some(runtime) = runtime {
             prepare_home(home).map_err(|e| format!("无法初始化本地数据目录 {}：{e}", home.display()))?;
             let lock = std::fs::File::options().write(true).create(true).truncate(false)
                 .open(home.join("desktop.lock")).map_err(|e| format!("无法锁定数据目录：{e}"))?;
             lock.try_lock().map_err(|_| "此用户的 Savalet 已在运行，请切换到已打开的窗口")?;
             home_lock = Some(Arc::new(lock));
-            std::env::current_exe().map_err(|e| e.to_string())?
-                .parent().ok_or("无法定位安装目录")?.join("runtime")
+            runtime
         } else {
             resolve_repo_root()?
         };
@@ -148,7 +148,7 @@ impl SidecarSupervisor {
 
         let instance_id = uuid::Uuid::new_v4().to_string();
         let mut cmd = if packaged {
-            let mut cmd = Command::new(repo_root.join("node.exe"));
+            let mut cmd = Command::new(repo_root.join(if cfg!(windows) { "node.exe" } else { "node" }));
             for (key, _) in std::env::vars_os() {
                 let name = key.to_string_lossy().to_ascii_uppercase();
                 if name.starts_with("SAVALET_") || name.starts_with("TAURI_SIGNING_")
@@ -170,11 +170,19 @@ impl SidecarSupervisor {
             .env("SAVALET_DESKTOP_INSTANCE_ID", &instance_id)
             .env("SAVALET_DESKTOP_BRIDGE_URL", bridge_url)
             .env("SAVALET_DESKTOP_BRIDGE_TOKEN", bridge_token)
-            .stdin(Stdio::null())
+            // EOF asks the launcher to release the daemon, including if the UI crashes.
+            .env("SAVALET_DESKTOP_PARENT_PIPE", "1")
+            .stdin(Stdio::piped())
             // The installer can exit while the restarted process is still writing startup logs.
             .stdout(if packaged { Stdio::null() } else { Stdio::inherit() })
             .stderr(Stdio::piped());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // A private group gives a hung launcher and its children a bounded shutdown.
+            cmd.process_group(0);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -257,8 +265,26 @@ impl SidecarSupervisor {
     pub fn shutdown(&self) {
         let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut child) = child {
+            drop(child.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => break,
+                }
+            }
             #[cfg(windows)]
             kill_windows_process_tree(child.id());
+            #[cfg(unix)]
+            if let Ok(pid) = i32::try_from(child.id()) {
+                // SAFETY: this unreaped child is the leader of the group created at spawn.
+                if pid > 1 && matches!(child.try_wait(), Ok(None)) {
+                    unsafe { libc::kill(-pid, libc::SIGKILL); }
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

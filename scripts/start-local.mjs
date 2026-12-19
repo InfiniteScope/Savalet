@@ -39,6 +39,8 @@ const {
 const cwd = process.cwd();
 const packaged = process.env.SAVALET_PACKAGED_ROOT;
 const supervised = process.env.SAVALET_CORE_ATTACHED === "1";
+const desktopParent = !supervised && process.env.SAVALET_DESKTOP_HOST === "1"
+  && process.env.SAVALET_DESKTOP_PARENT_PIPE === "1";
 const reused = process.env.SAVALET_CORE_ENDPOINT?.trim();
 const attached = supervised || Boolean(reused);
 const attachedEndpoint = reused || process.env.SAVALET_IPC_ENDPOINT;
@@ -168,7 +170,7 @@ function startSavaletd(config, configPath, savaletLogger, embedding, initialInde
       cwd,
       env: daemonEnv,
       windowsHide: true,
-      detached: process.platform !== "win32",
+      detached: process.platform !== "win32" && !desktopParent,
       stdio: [initialIndex ? "pipe" : "ignore", "pipe", "pipe"],
     });
     daemonChild = child;
@@ -269,7 +271,8 @@ async function stopDaemon() {
   } else {
     const signalGroup = (signal) => {
       try {
-        process.kill(-child.pid, signal);
+        // The desktop owns the process group. Never signal the host or the user’s terminal.
+        process.kill(desktopParent ? child.pid : -child.pid, signal);
       } catch (err) {
         if (err.code !== "ESRCH") throw err;
       }
@@ -294,6 +297,16 @@ function shutdown(exitCode = 0) {
 
 process.once("SIGINT", () => void shutdown());
 process.once("SIGTERM", () => void shutdown());
+
+if (desktopParent) {
+  // An open pipe costs no timers. EOF also covers a crashed host.
+  process.stdin.once("end", () => void shutdown());
+  process.stdin.once("error", () => void shutdown(1));
+  process.stdin.resume();
+  // The host's startup log reader may already be gone on abnormal exit.
+  process.stderr.on("error", () => void shutdown(1));
+  process.stdout.on("error", () => void shutdown(1));
+}
 
 async function startLocal() {
   loadDotEnvFiles(cwd, process.env);
