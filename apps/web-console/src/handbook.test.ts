@@ -35,6 +35,7 @@ test("help accepts common questions, mixed case, abbreviations and multiword que
     ["搜不到资料", "recall"], ["旧版  备份", "backup"], [" MCP opencode ", "interop"],
     ["只读偏好", "interop"], ["断点", "work"], ["翻译", "discovery"], ["托盘", "desktop"],
     ["归档", "archive"], ["怎样接入第一个对话模型", "models"],
+    ["未发送 草稿", "navigation"], ["更多工具", "navigation"], ["F2", "archive"],
   ]) assert.ok(library.some(row => row.id === id && matchesTopic(row, q)), q);
   assert.equal(library.some(row => matchesTopic(row, "abcxyz")), false);
   assert.equal(library.every(row => matchesTopic(row, "  ")), true);

@@ -57,7 +57,7 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
           "Include it in the library for regular search. A work-only folder is for temporary tasks and stays out of general search."),
         t("打开目录查看索引进度。在对话框下方切换范围，选「全部知识库」即可恢复。分组只影响排列。",
           "Open the folder to check indexing. Change the scope under the composer or return to All libraries. Groups only organize the list."),
-      ], tags: "工作区 文件 分区 导入 挂载 索引 路径 scope workspace directory import",
+      ], tags: "工作区 文件 分区 导入 挂载 索引 路径 目录与权限 分组 搜索 scope workspace directory import",
     },
     {
       id: "citations", label: t("核对原文", "Sources"),
@@ -70,8 +70,8 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
           "Pick a scope and ask a specific question in Chat. Turn on library-only answers when the reply needs evidence."),
         t("点击正文中的引用角标，右侧「证据」会定位原文。再点同一角标取消，悬停不会改变阅读位置。",
           "Click a citation to locate the original passage in Evidence. Click it again to clear the selection. Hovering will not move your reading position."),
-        t("在文档预览里看上下文。想同时对照多条引用，用顶栏的证据辅助线。",
-          "Read the surrounding text in the document preview. The toolbar can draw links to multiple sources."),
+        t("在文档预览里看上下文。对照多条引用时，打开顶栏的证据辅助线。小窗口可在「更多工具」中找到。",
+          "Read the surrounding text in the document preview. Turn on citation guides in the toolbar or under More tools."),
       ], tags: "证据 引用 辅助线 角标 来源 原文 仅知识库 citations grounding source",
     },
     {
@@ -218,11 +218,26 @@ export function helpTopics(env: GuideEnvironment): HelpTopic[] {
       ],
     },
     {
+      id: "navigation", label: t("工作台", "Workspace"), title: t("小窗口怎样切换对话和资料？", "How do I use a narrow window?"),
+      summary: t("打开侧栏、调整宽度与保留草稿", "Sidebars, resizing and drafts"),
+      destination: "shortcuts", action: t("查看快捷键", "View shortcuts"),
+      tags: "草稿 未发送 快捷键 键盘 侧边栏 收起 展开 搜索 侧栏 更多工具 toolbar drawer shortcuts keyboard draft unsent",
+      steps: [
+        t("顶栏两侧的面板按钮分别打开对话列表和资料栏。窄窗口中，按 Esc 收起侧栏。顶栏放不下的操作都在「更多工具」里。",
+          "Use the left and right panel buttons for chats and sources. In a narrow window, press Esc to close the sidebar and look in More tools for extra commands."),
+        t("大窗口可以拖动侧栏边缘，或选中分隔线后用方向键调整宽度。双击或按回车恢复默认宽度。",
+          "In wide windows, drag a divider or focus it and press an arrow key. Double-click or press Enter to reset the width."),
+        t("切换对话时，未发送的内容会留在当前窗口。点标有「草稿」的对话继续编辑。刷新、退出或登出会清空草稿，重要内容请另存。",
+          "Unsent messages stay in this window. Open a chat marked Draft to continue. Save important text before reloading, signing out or quitting."),
+      ],
+    },
+    {
       id: "archive", label: t("历史对话", "History"), title: t("怎么找回归档的对话？", "Where are archived chats?"),
       summary: t("查找、归档与恢复", "Find, archive and restore"),
       destination: "archive", action: t("查看归档对话", "View archived chats"), tags: "归档 历史 会话 删除 聊天记录 archive restore",
       steps: [
-        t("先在左侧搜索对话标题。清空搜索词后可查看完整历史。", "Search by chat title in the left sidebar. Clear the query to see all recent chats."),
+        t("左侧可以按标题、消息摘要和知识库搜索。用方向键选择，回车打开，F2 改名。清空搜索词可查看完整列表。",
+          "Search by title, excerpt or library. Use the arrow keys to select a chat, Enter to open it and F2 to rename. Clear the search to see the list."),
         t("归档后对话从侧栏移走。在「存储与数据」找到归档记录并恢复。删除和归档是两种操作，删除后无法从归档取回。",
           "Restore archived conversations in Storage & data. Deleted conversations are not in the archive."),
       ],

@@ -15,8 +15,8 @@
         "title": "Savalet · 本地知识与工作台",
         "width": 1440,
         "height": 900,
-        "minWidth": 1024,
-        "minHeight": 680,
+        "minWidth": 760,
+        "minHeight": 520,
         "decorations": false,
         "resizable": true,
         "center": true

@@ -1375,6 +1375,12 @@ test("sidebar session list supports 3 grouping modes (updated, created, last-tur
     },
   ];
 
+  const tied = ["two", "one"].map(id => ({ ...sessions[0]!, session_id: id }));
+  for (const mode of SESSION_GROUP_MODE_ORDER) {
+    const ids = (rows: typeof tied) => groupSessions(rows, { mode, partitions, nowMs })[0]?.items.map(i => i.session_id);
+    assert.deepEqual(ids(tied), ids([...tied].reverse()), mode);
+  }
+
   // 1) 按最近对话时间：旧话题今日续聊排最前
   const byUpdated = groupSessions(sessions, { mode: "updated", partitions, nowMs });
   assert.deepEqual(
@@ -1628,8 +1634,12 @@ test("draggable sidebars stay ephemeral and accurate turn minimap builds preview
 
   // 4) App / TurnMinimapRail / styles 接线与重启复位约束
   const app = clientSource("App.tsx");
-  assert.match(app, /v2-resize-sash-left/);
-  assert.match(app, /v2-resize-sash-right/);
+  assert.match(app, /<SidebarSash side="left"/);
+  assert.match(app, /<SidebarSash side="right"/);
+  const sash = clientSource("components/SidebarSash.tsx");
+  assert.match(sash, /setPointerCapture/);
+  assert.match(sash, /clampSidebarWidth/);
+  assert.doesNotMatch(sash, /(?:localStorage|sessionStorage)\.setItem/);
   assert.match(app, /<TurnMinimapRail/);
   assert.doesNotMatch(
     app,

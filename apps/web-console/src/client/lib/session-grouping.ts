@@ -124,10 +124,13 @@ export function groupSessions<T extends SessionSummaryItem>(
     matchSession(item, (item.partition_id && partNames.get(item.partition_id)) || "全部知识库 All knowledge", terms),
   );
 
+  // Bulk imports may share a timestamp. A rename must not move a different
+  // chat underneath the pointer when the server returns a new row order.
+  const timeField = options.mode === "created" ? "created_at" : "updated_at";
+  const sorted = filtered.sort((a, b) =>
+    parseTimestamp(b[timeField]) - parseTimestamp(a[timeField]) || a.session_id.localeCompare(b.session_id),
+  );
   if (options.mode === "scope") {
-    const sorted = [...filtered].sort(
-      (a, b) => parseTimestamp(b.updated_at) - parseTimestamp(a.updated_at),
-    );
     const groups = new Map<string, SessionGroupBucket<T> & { latestTs: number }>();
     for (const item of sorted) {
       const scopeName = (item.partition_id && partNames.get(item.partition_id)) || "全部知识库";
@@ -148,11 +151,6 @@ export function groupSessions<T extends SessionSummaryItem>(
       .map(({ key, label, items }) => ({ key, label, items }));
   }
 
-  const timeField: "updated_at" | "created_at" =
-    options.mode === "created" ? "created_at" : "updated_at";
-  const sorted = [...filtered].sort(
-    (a, b) => parseTimestamp(b[timeField]) - parseTimestamp(a[timeField]),
-  );
   const buckets = new Map<string, SessionGroupBucket<T> & { rank: number }>();
   for (const item of sorted) {
     const bucket = resolveTimeBucket(item[timeField], nowMs);

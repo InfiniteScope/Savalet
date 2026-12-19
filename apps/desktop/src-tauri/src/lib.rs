@@ -239,6 +239,18 @@ async fn open_workbench(window: &WebviewWindow, target: Url) -> Result<(), Strin
     result
 }
 
+// Configuration is in logical pixels. Respect taskbars and display scaling before
+// Tauri centers the window, including when the usual minimum no longer fits.
+fn fit_axis(desired: &mut f64, minimum: &mut Option<f64>, pixels: u32, scale: f64) {
+    if pixels == 0 || !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let available = (f64::from(pixels) / scale).floor().max(1.0);
+    let min = minimum.unwrap_or(1.0).min(available);
+    *desired = desired.min(available - 32.0).max(min);
+    *minimum = minimum.map(|_| min);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let runtime_state = Arc::new(DesktopRuntimeState {
@@ -269,7 +281,13 @@ pub fn run() {
             app.manage(updates::Updates::new(app)?);
             // 显式选择确认可写的 WebView2 数据目录（优先 <repo>/.savalet/webview2），
             // 避免部分 Windows 环境下 AppData\Local ACL 限制触发 os error 5。
-            if let Some(win_cfg) = app.config().app.windows.first().cloned() {
+            if let Some(mut win_cfg) = app.config().app.windows.first().cloned() {
+                if let Ok(Some(monitor)) = app.primary_monitor() {
+                    let area = monitor.work_area().size;
+                    let scale = monitor.scale_factor();
+                    fit_axis(&mut win_cfg.width, &mut win_cfg.min_width, area.width, scale);
+                    fit_axis(&mut win_cfg.height, &mut win_cfg.min_height, area.height, scale);
+                }
                 let mut builder = WebviewWindowBuilder::from_config(app.handle(), &win_cfg)?;
                 let data = resolve_writable_webview_dir(app);
                 shell::install(app, data.clone())?;
@@ -377,4 +395,25 @@ pub fn run() {
         });
 
     runtime_state.shutdown_all();
+}
+
+#[cfg(test)]
+mod workbench_size_tests {
+    use super::fit_axis;
+
+    #[test]
+    fn fits_laptop_work_area_without_enlarging_on_big_screens() {
+        for (pixels, scale, expected, min) in [
+            (720, 1.25, 544.0, 520.0),
+            (810, 1.5, 520.0, 520.0),
+            (1000, 2.0, 500.0, 500.0),
+            (2160, 1.5, 900.0, 520.0),
+            (0, 1.0, 900.0, 520.0),
+        ] {
+            let mut height = 900.0;
+            let mut minimum = Some(520.0);
+            fit_axis(&mut height, &mut minimum, pixels, scale);
+            assert_eq!((height, minimum), (expected, Some(min)));
+        }
+    }
 }
