@@ -26,7 +26,7 @@ import type { CorpusProfileService } from "@savalet/profile-corpus";
 import type { UserProfileService } from "@savalet/profile-user";
 import type { WebToolsService } from "@savalet/web-tools";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
-import { isPublicWorkspace, noteScopeForWorkspace, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
+import { isPublicWorkspace, noteScopeForWorkspace, supportsPublicArticles, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
 import { HARNESS_DOCK_PLUGIN_ID } from "./desktop-bridge.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
@@ -208,9 +208,11 @@ export async function createPluginRuntime(
     reserved_tool_names: [...reserved],
     ...(options.now ? { now: options.now } : {}),
   });
-  pluginHost.register(
-    createBlogPublicPlugin({ public_site_base_url: config.server.public_site_base_url }),
-  );
+  if (supportsPublicArticles(config.deployment.mode, config.workspaces)) {
+    pluginHost.register(
+      createBlogPublicPlugin({ public_site_base_url: config.server.public_site_base_url }),
+    );
+  }
   pluginHost.register(createLocalNotesPlugin({
     resolve_workspace_scope(workspaceId) {
       const workspace = config.workspaces.find((item) => item.id === workspaceId);

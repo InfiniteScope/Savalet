@@ -18,6 +18,7 @@ export interface HealthPayload {
   status?: string;
   deployment_mode?: DeploymentMode;
   desktop_host?: boolean;
+  conpty_build?: number;
   ipc?: {
     ok?: boolean;
     version?: string;

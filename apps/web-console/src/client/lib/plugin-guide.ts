@@ -8,11 +8,11 @@ const guides: Record<string, {
   example?: Record<UiLanguage, string>;
 }> = {
   "blog-public": {
-    title: "Public blog search",
-    description: "Find articles in connected public blogs and check the source.",
+    title: "Public article search",
+    description: "Find sources for visitor answers in the public articles you have connected.",
     boundary: "Read-only. It cannot publish posts or expose private notes.",
     example: {
-      zh: "找两篇主题相近的公开博客文章，各用一句话概括，并附上原文依据。",
+      zh: "从公开资料里找两篇主题相近的文章，各用一句话概括，并附上原文链接。",
       en: "Find two public posts on a similar topic. Summarize each in one sentence and cite the source.",
     },
   },

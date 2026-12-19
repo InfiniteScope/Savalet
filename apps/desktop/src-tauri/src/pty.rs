@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const MAX_SESSIONS: usize = 8;
@@ -98,13 +99,14 @@ impl OutputBuffer {
     }
 
     fn page(&self, session_id: &str, cursor: u64) -> PtyOutputPage {
-        let chunks = self.chunks.iter().filter(|chunk| chunk.seq > cursor).cloned().collect();
+        let start = cursor.saturating_add(1).saturating_sub(self.first_seq) as usize;
+        let chunks = self.chunks.iter().skip(start).cloned().collect();
         PtyOutputPage {
             session_id: session_id.to_string(),
             chunks,
             next_cursor: self.next_seq.saturating_sub(1).max(cursor),
             first_seq: self.first_seq,
-            dropped: self.first_seq > 1 && cursor < self.first_seq,
+            dropped: cursor.saturating_add(1) < self.first_seq,
             alive: self.alive,
             exit_code: self.exit_code,
         }
@@ -155,6 +157,7 @@ struct PtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     output: Arc<Mutex<OutputBuffer>>,
+    changed: watch::Sender<()>,
 }
 
 struct PtyPool {
@@ -238,8 +241,8 @@ impl PtyManager {
             .trim()
             .to_lowercase();
         let (program, args, display_cmd, default_title) = resolve_preset(&preset)?;
-        let cols = req.cols.unwrap_or(100).clamp(40, 240);
-        let rows = req.rows.unwrap_or(24).clamp(10, 80);
+        let cols = req.cols.unwrap_or(100).clamp(20, 512);
+        let rows = req.rows.unwrap_or(24).clamp(5, 200);
 
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -257,6 +260,8 @@ impl PtyManager {
         }
         cmd.cwd(&cwd_path);
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "Savalet");
         // 不向交互终端透传桌面桥接内部密钥，避免子进程误用内部通道。
         cmd.env_remove("SAVALET_DESKTOP_HOST");
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_TOKEN");
@@ -276,6 +281,8 @@ impl PtyManager {
         ));
 
         let output = Arc::new(Mutex::new(OutputBuffer::new()));
+        let (changed, _) = watch::channel(());
+        let notify = changed.clone();
         let output_reader = Arc::clone(&output);
         let writer_responder = Arc::clone(&writer);
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,12 +307,22 @@ impl PtyManager {
                             let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
                             guard.push(decoder.finish());
                             guard.alive = false;
+                            drop(guard);
+                            notify.send_replace(());
                             break;
                         }
                         Ok(n) => {
                             let text = decoder.push(&raw[..n]);
-                            // Windows ConPTY / PSReadLine 启动后会发送 ANSI DSR (`ESC[6n`) 询问光标位置，
-                            // 必须自动回复 `ESC[1;1R` 才会继续输出提示符并接受命令输入。
+                            // Once a terminal is attached it knows the real cursor position.
+                            // Only answer ConPTY startup probes while there is no renderer.
+                            if notify.receiver_count() > 0 {
+                                probe_tail.clear();
+                                if !text.is_empty() {
+                                    output_reader.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+                                    notify.send_replace(());
+                                }
+                                continue;
+                            }
                             let mut pending = format!("{probe_tail}{text}");
                             let mut auto_reply = Vec::new();
                             while let Some(pos) = pending.find("\u{1b}[6n") {
@@ -337,6 +354,8 @@ impl PtyManager {
                             if !cleaned.is_empty() {
                                 let mut guard = output_reader.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.push(cleaned);
+                                drop(guard);
+                                notify.send_replace(());
                             }
                         }
                     }
@@ -377,9 +396,24 @@ impl PtyManager {
                 writer,
                 child,
                 output,
+                changed,
             },
         );
         Ok(info)
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        session_id: &str,
+        cursor: u64,
+    ) -> Option<(watch::Receiver<()>, PtyOutputPage)> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard.sessions.get_mut(session_id)?;
+        refresh_child_status(session);
+        // Take the snapshot and subscribe under the same lock, before any
+        // live cursor/device query can be mistaken for replayed history.
+        let buf = session.output.lock().unwrap_or_else(|e| e.into_inner());
+        Some((session.changed.subscribe(), buf.page(session_id, cursor)))
     }
 
     pub fn read_output(&self, session_id: &str, cursor: u64) -> Result<PtyOutputPage, String> {
@@ -421,8 +455,8 @@ impl PtyManager {
         session
             .master
             .resize(PtySize {
-                rows: rows.clamp(10, 80),
-                cols: cols.clamp(40, 240),
+                rows: rows.clamp(5, 200),
+                cols: cols.clamp(20, 512),
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -580,6 +614,7 @@ mod tests {
         let page = buffer.page("session", 0);
         assert!(page.dropped);
         assert_eq!(page.first_seq, 2);
+        assert!(!buffer.page("session", 1).dropped);
         assert_eq!(page.first_seq, page.chunks[0].seq);
         assert!(!buffer.page("session", page.next_cursor).dropped);
     }

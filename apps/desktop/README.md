@@ -8,9 +8,15 @@ To keep retrieval available after closing the window, [connect the desktop to an
 
 1. **Authenticated Loopback Desktop Bridge (`src-tauri/src/bridge.rs`)**: binds exclusively to `127.0.0.1:0` with a per-launch random 32-byte Bearer token (never persisted to disk). Provides:
    - Native OS folder picker (`rfd`);
-   - Multi-tab local terminal sessions (`portable-pty` via `src-tauri/src/pty.rs`) with bounded 256 KiB ring buffers. The WebUI loads xterm.js on demand for direct keyboard input, ANSI rendering and resize. Hiding the panel preserves sessions. Closing a live tab requires confirmation.
+   - Multi-tab local terminal sessions (`portable-pty` via `src-tauri/src/pty.rs`) with bounded 256 KiB ring buffers. The WebUI loads xterm.js on demand with Unicode grapheme support and WebGL rendering where available. The chat tab stays pinned. Closing a live terminal requires confirmation.
 2. **Managed Local Sidecar Supervisor (`src-tauri/src/sidecar.rs`)**. Starts `node scripts/start-local.mjs` and passes desktop bridge credentials in the child process environment. On Windows, if the system denies a default loopback port, the launcher uses an OS-assigned loopback port. The shell checks `/health` on the reported workbench port, displays startup errors in the splash window, and stops its child process tree on close.
 3. **Security Isolation**: browser-only local sessions and VPS/server deployments never receive desktop bridge credentials, so `harness-dock` and `desktop-verifier` remain physically disabled (`403 DESKTOP_ONLY`) outside the desktop shell.
+
+## Terminal transport
+
+An owner on the local desktop can upgrade `/api/admin/desktop/pty/sessions/{id}/stream?cursor=N` to a same-origin WebSocket. Node validates the origin, session path, owner and plugin state, then opens a separate authenticated connection to the native bridge. Disabling the plugin closes the streams and ends the sessions.
+
+The host sends `{text, cursor, replay, dropped, alive, exit_code}` on output or exit. The client acknowledges each live frame after parsing with `{type: "ack", cursor}`. Input (up to 8192 UTF-8 bytes per message) and resize commands can still pass while an acknowledgement is pending. A reconnect resumes from the last queued output cursor. Keystrokes are never resent. The browser suppresses terminal replies while replaying history.
 
 ## Commands
 

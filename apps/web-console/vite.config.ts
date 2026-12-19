@@ -3,7 +3,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 import { readFileSync } from "node:fs";
 
-const terminalLicense = ["xterm", "addon-fit"].map((name) =>
+const terminalLicense = ["xterm", "addon-fit", "addon-webgl", "addon-unicode-graphemes"].map((name) =>
   readFileSync(new URL(`./node_modules/@xterm/${name}/LICENSE`, import.meta.url), "utf8")
 ).join("\n");
 
@@ -28,8 +28,13 @@ export default defineConfig({
       // 不修改全局 document，也不放宽 style-src。升级依赖时核对适配点。
       const sites = /(?:this\._document|\w+\.mainDocument)\.createElement\("style"\)/g;
       if (code.match(sites)?.length !== 3) this.error("请核对新版 xterm 的 CSP 样式表适配");
-      return 'import { terminalSheet } from "/src/client/lib/terminalSheet.ts";\n' +
-        code.replace(sites, "terminalSheet()");
+      // DOM 回退路径用 setAttribute 拼接真彩色，严格 CSP 会丢掉整行前景/背景色。
+      const inlineColor = 't.setAttribute("style",`${t.getAttribute("style")||""}${e};`)';
+      if (!code.includes(inlineColor) || code.match(/this\._addStyle\(/g)?.length !== 3) {
+        this.error("请核对新版 xterm 的 DOM 真彩色适配");
+      }
+      return 'import { terminalSheet, terminalCellColor } from "/src/client/lib/terminalSheet.ts";\n' +
+        code.replace(sites, "terminalSheet()").replace(inlineColor, "terminalCellColor(t,e)");
     },
   }, {
     name: "xterm-license",

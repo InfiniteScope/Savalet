@@ -17,7 +17,7 @@ import {
 import { lstat, readdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { homedir, platform, tmpdir } from "node:os";
+import { homedir, platform, release, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -159,7 +159,7 @@ import {
   type PluginRuntime,
 } from "./runtime.ts";
 import {
-  createDesktopBridgeClient, HARNESS_DOCK_PLUGIN_ID, isPtyPreset, isSameOriginDesktopRequest,
+  attachTerminalStreams, createDesktopBridgeClient, HARNESS_DOCK_PLUGIN_ID, isPtyPreset, isSameOriginDesktopRequest,
   type DesktopBridgeClient,
 } from "./desktop-bridge.ts";
 import {
@@ -2073,6 +2073,8 @@ export async function createSavaletServer(
       time: clock().toISOString(),
       deployment_mode: deployment.mode,
       desktop_host: isDesktopHost,
+      ...(isDesktopHost && platform() === "win32" && runtime.plugin_host.isEnabled(HARNESS_DOCK_PLUGIN_ID)
+        ? { conpty_build: Number(release().split(".")[2]) } : {}),
       ...(includeDesktopInstanceId && desktopInstanceId ? { desktop_instance_id: desktopInstanceId } : {}),
       ipc: ipcStatus,
       llm: {
@@ -2937,8 +2939,8 @@ export async function createSavaletServer(
           cwd: target.path,
           preset,
           ...(typeof title === "string" && title.trim().length > 0 ? { title: title.trim().slice(0, 48) } : {}),
-          ...(typeof cols === "number" && Number.isInteger(cols) && cols >= 40 && cols <= 240 ? { cols } : {}),
-          ...(typeof rows === "number" && Number.isInteger(rows) && rows >= 10 && rows <= 80 ? { rows } : {}),
+          ...(typeof cols === "number" && Number.isInteger(cols) && cols >= 20 && cols <= 512 ? { cols } : {}),
+          ...(typeof rows === "number" && Number.isInteger(rows) && rows >= 5 && rows <= 200 ? { rows } : {}),
         };
       } else if (operation === "input") {
         const { data } = body.value;
@@ -5046,6 +5048,8 @@ export async function createSavaletServer(
           return sendFailure(res, 500, "PLUGIN_SETTINGS_WRITE_FAILED");
         }
         if (id === HARNESS_DOCK_PLUGIN_ID && enabled === false && desktopBridge) {
+          closeTerminalStreams?.();
+          terminalRoots.clear();
           // 停用终端坞时自动清理残留 PTY 会话，避免孤立子进程持续运行。
           try {
             const listed = await desktopBridge.request("GET", "/desktop/pty/sessions");
@@ -7679,6 +7683,11 @@ export async function createSavaletServer(
   });
   server.requestTimeout = 180_000;
   server.headersTimeout = 20_000;
+  const closeTerminalStreams = isDesktopHost && desktopBridge
+    ? attachTerminalStreams(server, desktopBridge, req => !serverClosed && isDirectLoopback(req) &&
+        !hasProxyHeaders(req) && config.local_admin.enabled && authenticateOwner(req).authenticated &&
+        runtime.plugin_host.isEnabled(HARNESS_DOCK_PLUGIN_ID))
+    : undefined;
 
   let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
@@ -7712,6 +7721,7 @@ export async function createSavaletServer(
     close(): Promise<void> {
       if (closing) return closing;
       serverClosed = true;
+      closeTerminalStreams?.();
       discovery?.close();
       if (profileSyncTimer) {
         clearTimeout(profileSyncTimer);

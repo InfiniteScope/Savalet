@@ -1,4 +1,4 @@
-/** 多 CLI Agent 终端坞。切换标签仅暂停读取，明确关闭标签才结束系统进程。 */
+/** 多 CLI Agent 终端坞。对话与终端共享标签栏，后台会话继续维护各自的屏幕。 */
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { browseTerminalDirectory, fetchDesktopPtySessions, killDesktopPtySession, spawnDesktopPtySession,
   type TerminalDirectory } from "../lib/api.ts";
@@ -13,6 +13,11 @@ type Location = TerminalDirectory & { source: Source; parts: string[] };
 
 interface TerminalDockProps {
   open: boolean;
+  chatTitle: string;
+  conptyBuild?: number;
+  scope: string;
+  onClearScope?: () => void;
+  onExport?: () => void;
   onOpen: () => void;
   onClose: () => void;
   workspaces: WorkspaceInfo[];
@@ -21,18 +26,19 @@ interface TerminalDockProps {
   language: UiLanguage;
 }
 
-function Glyph({ name }: { name: "folder" | "chat" | "term" | "plus" | "close" | "up" | "right" | "search" }) {
+function Glyph({ name }: { name: "folder" | "chat" | "term" | "plus" | "close" | "up" | "right" | "search" | "export" }) {
   const d = { folder: "M2 6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z",
     chat: "M21 14a4 4 0 0 1-4 4H9l-6 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z", term: "m4 6 6 6-6 6m9 0h7",
     plus: "M5 12h14M12 5v14", close: "m6 6 12 12M18 6 6 18", up: "M12 20V4m-7 7 7-7 7 7",
-    right: "m9 6 6 6-6 6", search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6" };
+    export: "M12 3v12m-5-5 5 5 5-5M5 20h14", right: "m9 6 6 6-6 6", search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6" };
   return <svg viewBox="0 0 24 24" aria-hidden="true"><path d={d[name]} /></svg>;
 }
 
-export function TerminalDock({ open, onOpen, onClose, workspaces, activeWorkspaceId, theme, language }: TerminalDockProps) {
+export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, scope, onClearScope, onExport, workspaces, activeWorkspaceId, theme, language }: TerminalDockProps) {
   const en = language === "en";
   const [sessions, setSessions] = useState<PtySessionInfo[]>([]);
   const [selected, select] = useState("");
+  const [draft, setDraft] = useState(false);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -83,13 +89,20 @@ export function TerminalDock({ open, onOpen, onClose, workspaces, activeWorkspac
   }
   useEffect(() => {
     if (!creating) return;
+    setDraft(true);
     filter.current?.focus();
     if (!place && base) void browse({ workspace_id: base });
   }, [creating, base]);
   useEffect(() => {
     if (!open) setClosing("");
-    tabs.current?.querySelector(".current")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [open, active?.session_id, adding]);
+    const strip = tabs.current;
+    if (!open || !strip) return;
+    const reveal = () => strip.querySelector(".current")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, [open, active?.session_id, adding, creating, sessions.length]);
   useEffect(() => {
     if (creating) document.getElementById("term-folder-" + index)?.scrollIntoView({ block: "nearest" });
   }, [index, query, place, creating]);
@@ -107,6 +120,11 @@ export function TerminalDock({ open, onOpen, onClose, workspaces, activeWorkspac
     select(id);
     onOpen();
   }
+  function closeDraft() {
+    setDraft(false);
+    setAdding(false);
+    if (creating) onClose();
+  }
   async function spawn(preset: PtyPreset) {
     if (disabled || !place) return;
     setBusy(true);
@@ -115,6 +133,7 @@ export function TerminalDock({ open, onOpen, onClose, workspaces, activeWorkspac
       const session = await spawnDesktopPtySession({ cwd: place.cwd, preset, cols: 96, rows: 28 });
       setSessions(prev => [...prev.filter(s => s.session_id !== session.session_id), session]);
       setRecent(prev => [place, ...prev.filter(p => p.cwd !== place.cwd)].slice(0, 5));
+      setDraft(false);
       show(session.session_id);
     } catch (err) { setError(String(err)); }
     finally { setBusy(false); }
@@ -131,27 +150,40 @@ export function TerminalDock({ open, onOpen, onClose, workspaces, activeWorkspac
     finally { setBusy(false); }
   }
 
-  return <section hidden={!open && !sessions.length} className={"v2-term-dock" + (open ? " is-open" : "")}
+  const chatLabel = chatTitle + " · " + scope;
+  return <section className={"v2-term-dock" + (open ? " is-open" : "")}
       aria-label={en ? "Workspace tabs" : "工作区标签页"}>
     <header className="v2-term-head">
-      <div className="v2-term-tabs" ref={tabs} role="tablist" aria-label={en ? "Tabs" : "标签页"}>
-        <div className={!open ? "current" : ""}>
-          <button role="tab" aria-selected={!open} onClick={onClose}><Glyph name="chat"/>{en ? "Chat" : "对话"}</button>
+      <div className="v2-term-tabs" role="tablist" aria-label={en ? "Tabs" : "标签页"}>
+        <div className={"term-chat-tab" + (!open ? " current" : "")}>
+          <button role="tab" title={chatLabel} aria-label={chatLabel} aria-selected={!open} onClick={onClose}>
+            <Glyph name="chat"/><span>{chatTitle}</span><span className="term-tab-scope">{scope}</span>
+          </button>
+          {!open && onClearScope && <button title={en ? "Search all collections" : "恢复全部知识库"} onClick={onClearScope}><Glyph name="close"/></button>}
         </div>
-        {sessions.map(s => <div className={open && active === s ? "current" : ""} key={s.session_id}>
-          <button role="tab" aria-selected={open && active === s} title={s.cwd} onClick={() => show(s.session_id)}>
-            <i className={"v2-term-dot" + (s.alive ? " live" : "")}/>
-            <span>{s.title} · {s.cwd.split(/[\\/]/).pop()}</span>
-          </button>
-          <button disabled={busy} aria-label={(en ? "Close " : "关闭 ") + s.title}
-            onClick={() => { if (s.alive) { show(s.session_id); setClosing(s.session_id); } else void terminate(s.session_id); }}>
-            <Glyph name="close"/>
-          </button>
-        </div>)}
-        {open && !active && <div className="current"><button role="tab" aria-selected="true" onClick={() => filter.current?.focus()}>
-          <Glyph name="term"/>{newShell}</button></div>}
+        <div className="term-sessions" ref={tabs} onWheel={event => {
+          if (event.deltaX === 0 && !event.ctrlKey) event.currentTarget.scrollLeft += event.deltaY;
+        }}>
+          {sessions.map(s => <div className={open && active === s ? "current" : ""} key={s.session_id}>
+            <button role="tab" aria-selected={open && active === s} title={s.cwd} onClick={() => show(s.session_id)}>
+              <i className={"v2-term-dot" + (s.alive ? " live" : "")}/>
+              <span>{s.title} · {s.cwd.split(/[\\/]/).pop()}</span>
+            </button>
+            <button disabled={busy} aria-label={(en ? "Close " : "关闭 ") + s.title + " · " + s.cwd.split(/[\\/]/).pop()}
+              onClick={() => { if (s.alive) { show(s.session_id); setClosing(s.session_id); } else void terminate(s.session_id); }}>
+              <Glyph name="close"/>
+            </button>
+          </div>)}
+          {(draft || creating) && <div className={creating ? "current" : ""}>
+            <button role="tab" aria-selected={creating} onClick={() => { show(""); filter.current?.focus(); }}>
+              <Glyph name="term"/>{newShell}</button>
+            <button title={en ? "Close launcher" : "关闭目录选择"} onClick={closeDraft}><Glyph name="close"/></button>
+          </div>}
+        </div>
       </div>
       <button aria-label={newShell} title={newShell} disabled={busy} onClick={() => { show(""); filter.current?.focus(); }}><Glyph name="plus"/></button>
+      {!open && onExport && <button className="term-export" title={en ? "Export Markdown" : "导出 Markdown"} onClick={onExport}>
+        <Glyph name="export"/><span>{en ? "Export" : "导出"}</span></button>}
     </header>
     {open && stop && <div className="v2-term-notice" role="alert">
       {en ? "End session and running processes?" : "结束会话及运行中的进程？"} {stop.title}
@@ -216,7 +248,7 @@ export function TerminalDock({ open, onOpen, onClose, workspaces, activeWorkspac
       </div>
     </div>}
     <Suspense fallback={null}>
-      {sessions.map(s => <TerminalView key={s.session_id} id={s.session_id}
+      {sessions.map(s => <TerminalView key={s.session_id} id={s.session_id} conptyBuild={conptyBuild}
         visible={open && active === s} paused={closing === s.session_id} alive={s.alive} theme={theme} en={en}
         onExit={code => setSessions(prev => prev.map(p => p.session_id === s.session_id ?
           { ...p, alive: false, exit_code: code } : p))} />)}

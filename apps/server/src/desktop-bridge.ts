@@ -1,4 +1,5 @@
-import type { IncomingMessage } from "node:http";
+import { request as httpRequest, type IncomingMessage, type Server } from "node:http";
+import type { Duplex } from "node:stream";
 
 export interface DesktopFolderPickResult {
   cancelled: boolean;
@@ -9,6 +10,7 @@ export interface DesktopFolderPickResult {
 
 export interface DesktopBridgeClient {
   pickFolder(): Promise<DesktopFolderPickResult>;
+  openPtyStream?(id: string, cursor: number, key: string, client: Duplex, authorized: () => boolean): void;
   request(
     method: "GET" | "POST" | "DELETE",
     path: string,
@@ -47,6 +49,42 @@ export function createDesktopBridgeClient(env: NodeJS.ProcessEnv): DesktopBridge
 
   return {
     request: (method, path, body) => request(method, path, body),
+    openPtyStream(id, cursor, key, client, authorized) {
+      if (!/^pty_[a-f0-9]{32}$/.test(id) || !Number.isSafeInteger(cursor) || cursor < 0) {
+        client.destroy();
+        return;
+      }
+      // Rebuild the handshake. Neither cookies nor caller-supplied proxy headers
+      // reach the native host, and the bridge credential stays out of the WebView.
+      const upstream = httpRequest(url + "/desktop/pty/sessions/" + id + "/stream?cursor=" + cursor, {
+        agent: false,
+        headers: { Authorization: "Bearer " + token, Connection: "Upgrade", Upgrade: "websocket",
+          "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": key },
+      });
+      const timeout = setTimeout(() => client.destroy(), 5000);
+      client.once("close", () => { clearTimeout(timeout); upstream.destroy(); });
+      upstream.on("error", () => client.destroy());
+      upstream.on("response", response => { response.destroy(); client.destroy(); });
+      upstream.on("upgrade", (response, native, head) => {
+        clearTimeout(timeout);
+        const accept = response.headers["sec-websocket-accept"];
+        if (client.destroyed || !authorized() || response.statusCode !== 101 || typeof accept !== "string") {
+          native.destroy();
+          client.destroy();
+          return;
+        }
+        native.setNoDelay(true);
+        client.once("close", () => native.destroy());
+        native.on("error", () => client.destroy());
+        native.once("close", () => client.end());
+        client.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+          "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+        if (head.length) client.write(head);
+        native.pipe(client);
+        client.pipe(native);
+      });
+      upstream.end();
+    },
     async pickFolder() {
       const { status, body } = await request("POST", "/desktop/pick-folder", undefined, 120_000);
       if (status !== 200 || !body || typeof body !== "object" || !("cancelled" in body) ||
@@ -54,6 +92,39 @@ export function createDesktopBridgeClient(env: NodeJS.ProcessEnv): DesktopBridge
       return body as DesktopFolderPickResult;
     },
   };
+}
+
+/** Only the desktop owner may upgrade a single, already-authorized PTY. */
+export function attachTerminalStreams(server: Server, bridge: DesktopBridgeClient, allowed: (req: IncomingMessage) => boolean) {
+  const live = new Map<Duplex, () => boolean>();
+  function closeAll() {
+    for (const client of live.keys()) client.destroy();
+    live.clear();
+  }
+  server.on("upgrade", (req, client, head) => {
+    client.on("error", () => client.destroy());
+    const match = /^\/api\/admin\/desktop\/pty\/sessions\/(pty_[a-f0-9]{32})\/stream\?cursor=(\d{1,16})$/.exec(req.url ?? "");
+    const key = req.headers["sec-websocket-key"];
+    if (!bridge.openPtyStream || !match || live.size >= 16 || head.length || req.method !== "GET" ||
+        req.headers.upgrade?.toLowerCase() !== "websocket" || req.headers["sec-websocket-version"] !== "13" ||
+        typeof key !== "string" || !/^[A-Za-z0-9+/]{22}==$/.test(key) ||
+        !req.headers.origin || !isSameOriginDesktopRequest(req) ||
+        new URL(req.headers.origin).port !== String(req.socket.localPort) || !allowed(req)) {
+      client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    req.socket.setNoDelay(true);
+    const authorized = () => allowed(req);
+    live.set(client, authorized);
+    client.once("close", () => live.delete(client));
+    bridge.openPtyStream(match[1]!, Number(match[2]), key, client, authorized);
+  });
+  const recheck = setInterval(() => {
+    for (const [client, authorized] of live) if (!authorized()) client.destroy();
+  }, 2000);
+  recheck.unref();
+  server.once("close", () => clearInterval(recheck));
+  return closeAll;
 }
 
 export function isSameOriginDesktopRequest(req: IncomingMessage): boolean {

@@ -18,12 +18,12 @@ interface OfficialPlugin {
 export const OFFICIAL_PLUGINS: readonly OfficialPlugin[] = [
   {
     id: "blog-public",
-    title: "公开博客检索",
-    description: "从已接入的公开博客里查找文章，回到原文核对。",
+    title: "公开文章检索",
+    description: "检索已挂载的公开文章，为访客回答提供原文出处。",
     availability: "all",
     category: "knowledge",
     defaultEnabled: true,
-    security_boundary: "只读已公开的博客，不会发布文章或公开私人笔记。",
+    security_boundary: "只读已公开的资料，不能发布文章或公开私人笔记。",
   },
   {
     id: "local-notes",
@@ -46,11 +46,11 @@ export const OFFICIAL_PLUGINS: readonly OfficialPlugin[] = [
   {
     id: "harness-dock",
     title: "系统终端",
-    description: "在工作区打开终端，切换命令行和多个 CLI Agent 会话。",
+    description: "在同一栏切换对话与终端，选择目录后启动命令行或 CLI Agent。",
     availability: "desktop_only",
     category: "interop",
     defaultEnabled: false,
-    security_boundary: "终端由你操作，知侍不能向终端发送命令。收起保留会话，停用会结束所有会话。",
+    security_boundary: "知侍不能向终端发送命令。切回对话时保留会话，停用插件会结束所有终端会话。",
   },
   {
     id: "desktop-verifier",
@@ -160,7 +160,7 @@ export function listAdminPlugins(
   desktopHost = false,
 ): AdminPluginView[] {
   const live = new Map(host.list().map((plugin) => [plugin.id, plugin]));
-  return OFFICIAL_PLUGINS.map((plugin) => {
+  return OFFICIAL_PLUGINS.filter(p => p.id !== "blog-public" || live.has(p.id)).map((plugin) => {
     const { id, title, description, availability, category, security_boundary } = plugin;
     const eligible = canEnablePlugin(plugin, mode, desktopHost);
     const status = availability === "desktop_only" && !eligible ? undefined : live.get(id);

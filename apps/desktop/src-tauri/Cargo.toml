@@ -1,6 +1,6 @@
 [package]
 name = "savalet-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "Savalet Tauri 2 lightweight desktop shell with managed local sidecars and portable-pty terminal bridge"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -20,7 +20,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 dunce = "1"
 portable-pty = "0.9"

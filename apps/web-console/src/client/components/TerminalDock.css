@@ -13,11 +13,12 @@
   .v2-chat-page .v2-composer-dock { padding-inline: 16px; }
 }
 
-.v2-term-dock { display:flex; flex-direction:column; min-height:0; color:var(--ink-secondary); font-size:13px; }
+.v2-center-view[hidden] { display:none; }
+.v2-term-dock { display:flex; flex:none; flex-direction:column; min-height:0; color:var(--ink-secondary); font-size:13px; }
 .v2-term-dock.is-open, .v2-term-view, .v2-term-host { flex:1; min-height:0; }
 .v2-term-dock[hidden], .v2-term-view[hidden] { display:none; }
 .v2-term-dock svg { width:16px; height:16px; stroke:currentColor; stroke-width:1.5; fill:none; stroke-linecap:round; stroke-linejoin:round; flex:none; }
-.v2-term-dock button, .v2-term-head, .v2-term-tabs, .v2-term-tabs > div, .v2-term-dock footer,
+.v2-term-dock button, .v2-term-head, .v2-term-tabs, .v2-term-tabs > div, .term-sessions > div, .v2-term-dock footer,
 .v2-term-notice, .term-location, .term-actions > div, .term-column label {
   display:flex; align-items:center; gap:8px;
 }
@@ -29,16 +30,29 @@
 .v2-term-dock button:hover:enabled { color:var(--ink-primary); background:var(--bg-hover); }
 .v2-term-dock button span, .term-actions > span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .v2-term-head { flex:none; padding:8px 16px; border-bottom:1px solid var(--line-subtle); }
-.v2-term-tabs { min-width:0; overflow:auto; scrollbar-width:thin; }
-.v2-term-tabs > div { flex:none; gap:0; border-radius:10px; color:var(--ink-muted); }
-.v2-term-tabs > div.current { color:var(--accent-teal); background:var(--accent-teal-soft); font-weight:600; }
-.v2-term-tabs button span { max-width:168px; }
-.v2-term-tabs button + button { padding:4px; margin-right:4px; }
+.v2-term-tabs { min-width:0; }
+.term-sessions { min-width:0; overflow-x:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+.term-sessions:empty { display:none; }
+.term-chat-tab, .term-sessions > div { gap:0; border-radius:10px; color:var(--ink-muted); }
+.term-sessions > div { min-width:min(136px, 100%); }
+.v2-term-tabs .current { color:var(--accent-teal); background:var(--accent-teal-soft); font-weight:600; }
+.term-sessions button span { max-width:168px; }
+.term-chat-tab { flex:none; max-width:min(340px, 46cqi); }
+.term-chat-tab:has(+ .term-sessions:empty) { max-width:min(480px, 64cqi); }
+.term-tab-scope { max-width:min(112px, 18cqi); font-weight:400; font-size:12px; }
+.term-tab-scope::before { content:"·"; margin-right:8px; }
+.v2-term-head > button { flex:none; }
+.term-export { margin-left:auto; }
+@container stage (max-width: 540px) {
+  .term-export span { display:none; }
+  .v2-term-head { padding-inline:8px; }
+}
+.v2-term-tabs button + button { flex:none; padding:4px; margin-right:4px; }
 .v2-term-tabs button + button svg { width:14px; height:14px; }
 .v2-term-dot { border-radius:50%; background:var(--ink-faint); width:6px; height:6px; }
 .v2-term-dot.live { background:var(--accent-teal); }
 .v2-term-view { display:flex; flex-direction:column; }
-.v2-term-host { margin:16px 8px 8px 16px; overflow:auto; }
+.v2-term-host { margin:16px 8px 8px 16px; overflow:hidden; font-kerning:none; font-variant-ligatures:none; }
 .v2-term-host .xterm { height:100%; }
 .v2-term-host .xterm .xterm-viewport { background:var(--bg-stage); }
 .v2-term-dock footer { justify-content:space-between; color:var(--ink-muted); font-size:12px; padding:4px 16px; border-top:1px solid var(--line-subtle); }

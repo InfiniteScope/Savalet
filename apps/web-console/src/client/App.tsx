@@ -3778,11 +3778,8 @@ export function App() {
 
         {/* CENTER MAIN STAGE: Large-R Inset Panel + Directional Gradient Border */}
         <main className="v2-stage-panel" inert={compact && (showLeftSidebar || rightOpen)}>
-          {centerView === "chat" ? (
-            <section className="v2-center-view">
-              {ownerView &&
-              health?.desktop_host === true &&
-              health?.plugins?.some((p) => p.id === "harness-dock" && p.enabled) ? (() => {
+          <section className="v2-center-view" hidden={centerView !== "chat"}>
+              {desktopTerminalAvailable ? (() => {
                 const isPrivateWorkspaceId = (wsId: string): boolean => {
                   if (!wsId || wsId === "blog-public") return false;
                   const meta = workspaces.find((w) => w.id === wsId);
@@ -3794,7 +3791,12 @@ export function App() {
                 const choices = workspaces.filter((w) => isPrivateWorkspaceId(w.id));
                 return (
                   <TerminalDock
-                    open={terminalDockOpen}
+                    open={centerView === "chat" && terminalDockOpen}
+                    chatTitle={crumbSecondary}
+                    conptyBuild={health?.conpty_build}
+                    scope={activePartition?.name || t(language, "nav.allKb")}
+                    onClearScope={activePartition ? () => void handleSelectConversationPartition("", { rememberDefault: true }) : undefined}
+                    onExport={messages.length ? () => void handleExportSessionMarkdown(sessionId) : undefined}
                     onOpen={() => setTerminalDockOpen(true)}
                     onClose={() => setTerminalDockOpen(false)}
                     workspaces={choices}
@@ -3804,8 +3806,8 @@ export function App() {
                   />
                 );
               })() : null}
-              <div className="v2-chat-page" inert={terminalDockOpen && desktopTerminalAvailable}>
-              <div className="v2-stage-header">
+              {centerView === "chat" && <div className="v2-chat-page" inert={terminalDockOpen && desktopTerminalAvailable}>
+              {!desktopTerminalAvailable && <div className="v2-stage-header">
                 <div className="v2-stage-header-left">
                   <button
                     type="button"
@@ -3842,7 +3844,7 @@ export function App() {
                     </button>
                   ) : null}
                 </div>
-              </div>
+              </div>}
 
               <div className="v2-chat-viewport" ref={chatViewportRef}>
                 {/* Accurate Turn-Based Minimap Dot Rail + Hover Preview Card */}
@@ -4188,9 +4190,8 @@ export function App() {
                   onManualCompact={() => void handleCompactNow()}
                 />
               </div>
-              </div>
-            </section>
-          ) : null}
+              </div>}
+          </section>
 
           {centerView === "discovery" && ownerView && canManageLocal ? (
             <DiscoveryView en={language === "en"} onSaved={message => { showToast(message); void loadKnowledgeOrg(); }}

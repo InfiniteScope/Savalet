@@ -16,6 +16,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
+mod pty_stream;
+
 #[derive(Clone)]
 pub struct BridgeState {
     pub token: Arc<String>,
@@ -320,6 +322,7 @@ pub fn build_bridge_router(state: BridgeState) -> Router {
         .route_layer(Extension(WindowActions::default()))
         .route("/desktop/pty/sessions", get(list_pty).post(spawn_pty))
         .route("/desktop/pty/sessions/{id}/output", get(read_pty_output))
+        .route("/desktop/pty/sessions/{id}/stream", get(pty_stream::open))
         .route("/desktop/pty/sessions/{id}/input", post(write_pty_input))
         .route("/desktop/pty/sessions/{id}/resize", post(resize_pty))
         .route("/desktop/pty/sessions/{id}", delete(kill_pty))

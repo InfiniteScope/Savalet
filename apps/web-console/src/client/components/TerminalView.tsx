@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { fetchDesktopPtyOutput, resizeDesktopPtySession, sendDesktopPtyInput } from "../lib/api.ts";
-import { terminalInputChunks } from "../lib/terminalInput.ts";
+import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
+import { WebglAddon } from "@xterm/addon-webgl";
+import { openDesktopPtyStream } from "../lib/api.ts";
+import { connectTerminal } from "../lib/terminalStream.ts";
 import type { Theme } from "../lib/theme.ts";
 
 const colors = {
@@ -23,6 +25,7 @@ const colors = {
 
 interface Props {
   id: string;
+  conptyBuild?: number;
   visible: boolean;
   paused: boolean;
   alive: boolean;
@@ -31,14 +34,14 @@ interface Props {
   onExit: (code?: number | null) => void;
 }
 
-export default function TerminalView({ id, visible, paused, alive, en, theme, onExit }: Props) {
+export default function TerminalView({ id, conptyBuild, visible, paused, alive, en, theme, onExit }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
-  const cursor = useRef(0);
+  const stream = useRef<ReturnType<typeof connectTerminal> | null>(null);
   const exit = useRef(onExit);
   const [error, setError] = useState("");
-  const [readError, setReadError] = useState("");
+  const [disconnected, setDisconnected] = useState(false);
   const [dropped, setDropped] = useState(false);
   const [started, setStarted] = useState(visible);
   useEffect(() => { exit.current = onExit; }, [onExit]);
@@ -46,20 +49,28 @@ export default function TerminalView({ id, visible, paused, alive, en, theme, on
 
   useEffect(() => {
     if (!started || !host.current) return;
-    let disposed = false;
     const term = new Terminal({
       fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace',
-      fontSize: 13, lineHeight: 1.18, cursorBlink: true, cursorStyle: "bar",
-      scrollback: 6000, theme: colors[theme], allowProposedApi: false,
+      fontSize: 14, lineHeight: 1, letterSpacing: 0, customGlyphs: true,
+      minimumContrastRatio: 4.5, rescaleOverlappingGlyphs: true,
+      windowsPty: conptyBuild ? { backend: "conpty", buildNumber: conptyBuild } : undefined,
+      cursorBlink: true, cursorStyle: "bar", drawBoldTextInBrightColors: false,
+      scrollback: 6000, theme: colors[theme], allowProposedApi: true, disableStdin: true,
       linkHandler: { activate() {} },
     });
     terminal.current = term;
     fit.current = new FitAddon();
     term.loadAddon(fit.current);
+    term.loadAddon(new UnicodeGraphemesAddon());
     term.open(host.current);
-    // ConPTY 的位置和设备查询已由宿主回复，回放历史时也不能再向 shell 注入应答。
-    term.parser.registerCsiHandler({ final: "c" }, () => true);
-    term.parser.registerCsiHandler({ final: "n" }, params => params[0] === 6);
+    try {
+      const renderer = new WebglAddon();
+      renderer.onContextLoss(() => renderer.dispose());
+      term.loadAddon(renderer);
+    } catch {
+      // WebView2 can have GPU acceleration disabled. Keep the DOM renderer.
+    }
+
     term.parser.registerOscHandler(52, () => true);
     term.attachCustomKeyEventHandler(event => {
       if (event.ctrlKey && event.key.toLowerCase() === "c" && term.hasSelection()) {
@@ -72,105 +83,79 @@ export default function TerminalView({ id, visible, paused, alive, en, theme, on
       return true;
     });
 
-    // 同一会话只允许一个输入请求在途。发送失败后丢弃排队内容，避免残缺命令继续执行。
-    let pending = "";
-    let sending = false;
-    term.onData(async data => {
-      pending += data;
-      if (sending) return;
-      sending = true;
-      try {
-        while (pending && !disposed) {
-          const batch = pending;
-          pending = "";
-          for (const chunk of terminalInputChunks(batch)) {
-            if (disposed) return;
-            await sendDesktopPtyInput(id, chunk);
-          }
-        }
-      } catch (err) {
-        pending = "";
-        if (!disposed) setError(String(err));
-      } finally {
-        sending = false;
-      }
+    let disposed = false;
+    let replay = false;
+    const connection = connectTerminal(cursor => openDesktopPtyStream(id, cursor), {
+      ready(connected) {
+        term.options.disableStdin = !connected;
+        setDisconnected(!connected);
+      },
+      write(frame, parsed) {
+        if (frame.dropped) setDropped(true);
+        // Historical DA, DSR and colour queries must not inject replies into
+        // the shell. Live queries are answered by xterm at its actual cursor.
+        replay = frame.replay;
+        term.write(frame.text, () => {
+          if (disposed) return;
+          replay = false;
+          parsed();
+        });
+      },
+      exit(code) {
+        term.options.disableStdin = true;
+        exit.current(code);
+      },
     });
+    stream.current = connection;
+    term.onData(data => { if (!replay) connection.input(data); });
     return () => {
       disposed = true;
+      connection.dispose();
       term.dispose();
       terminal.current = null;
-      cursor.current = 0;
+      fit.current = null;
+      stream.current = null;
     };
   }, [started, id]);
 
   useEffect(() => {
     const term = terminal.current;
-    if (!term || !visible || !host.current) return;
-    if (paused) {
-      term.options.disableStdin = true;
-      return;
-    }
+    const element = host.current;
+    if (!term || !visible || !element) return;
     term.options.theme = colors[theme];
-    term.options.disableStdin = !alive;
-    let timer = 0;
+    let frame = 0;
     function resize() {
+      if (!term || !element?.clientWidth || !element.clientHeight) return;
       const size = fit.current?.proposeDimensions();
-      if (!size || !term || !host.current?.clientWidth) return;
-      const cols = Math.min(240, Math.max(40, size.cols));
-      const rows = Math.min(80, Math.max(10, size.rows));
-      term.resize(cols, rows);
-      clearTimeout(timer);
-      if (alive) timer = window.setTimeout(() => {
-        resizeDesktopPtySession(id, cols, rows).catch(err => setError(String(err)));
-      }, 80);
+      if (!size) return;
+      const cols = Math.min(512, Math.max(20, size.cols));
+      const rows = Math.min(200, Math.max(5, size.rows));
+      if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
+      if (alive) stream.current?.resize(cols, rows);
     }
     resize();
-    term.focus();
-    const observer = new ResizeObserver(resize);
-    observer.observe(host.current);
-    return () => { observer.disconnect(); clearTimeout(timer); };
+    term.refresh(0, term.rows - 1);
+    if (paused) term.blur();
+    else if (alive) term.focus();
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(resize);
+    });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      term.blur();
+    };
   }, [id, visible, started, theme, alive, paused]);
-
-  useEffect(() => {
-    const term = terminal.current;
-    if (!visible || !term || paused) return;
-    let cancelled = false;
-    let timer = 0;
-    let idle = 0;
-    async function read() {
-      if (cancelled || !term) return;
-      try {
-        const page = await fetchDesktopPtyOutput(id, cursor.current);
-        if (cancelled) return;
-        setReadError("");
-        if (page.dropped) setDropped(true);
-        const text = page.chunks.map(c => c.data).join("");
-        cursor.current = page.next_cursor;
-        if (text) term.write(text);
-        if (!page.alive) {
-          term.options.disableStdin = true;
-          exit.current(page.exit_code);
-          return;
-        }
-        idle = text ? 0 : idle + 1;
-        timer = window.setTimeout(read, document.hidden ? 800 : idle < 6 ? 40 : 150);
-      } catch (err) {
-        if (cancelled) return;
-        setReadError(String(err));
-        timer = window.setTimeout(read, 1500);
-      }
-    }
-    void read();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [id, visible, started, paused]);
 
   return (
     <div className="v2-term-view" hidden={!visible}>
-      {(error || readError || dropped) && <div className="v2-term-notice" role="status">
-        {error || readError || (en ? "Older output expired" : "早期输出超出缓冲区，已显示可用部分")}
-        <button onClick={() => { setError(""); setReadError(""); setDropped(false); }}>×</button>
+      {(error || disconnected || dropped) && <div className="v2-term-notice" role="status">
+        {error || (disconnected && (en ? "Terminal disconnected. Reconnecting…" : "终端连接中断，正在重连…")) || (en ? "Older output expired" : "早期输出超出缓冲区，已显示可用部分")}
+        <button onClick={() => { setError(""); setDropped(false); }}>×</button>
       </div>}
-      <div className="v2-term-host" ref={host} />
+      <div className="v2-term-host" inert={paused} ref={host} />
     </div>
   );
 }

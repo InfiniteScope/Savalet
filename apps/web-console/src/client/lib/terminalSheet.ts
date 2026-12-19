@@ -12,3 +12,9 @@ export function terminalSheet(): Comment {
   };
   return marker;
 }
+
+/** xterm 6 only calls this for computed cell colours. Never evaluate a style attribute from PTY data. */
+export function terminalCellColor(cell: HTMLElement, declaration: string) {
+  if (declaration.startsWith("color:")) cell.style.color = declaration.slice(6);
+  else if (declaration.startsWith("background-color:")) cell.style.backgroundColor = declaration.slice(17);
+}

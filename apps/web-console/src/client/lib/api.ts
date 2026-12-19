@@ -415,6 +415,19 @@ export async function spawnDesktopPtySession(input: {
 }
 
 /** 桌面端多标签终端坞：按游标增量读取 PTY 输出。 */
+export interface DesktopPtyFrame {
+  text: string;
+  cursor: number;
+  replay: boolean;
+  dropped: boolean;
+  alive: boolean;
+  exit_code?: number | null;
+}
+
+export function openDesktopPtyStream(sessionId: string, cursor: number): WebSocket {
+  return new WebSocket(`/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}/stream?cursor=${cursor}`);
+}
+
 export async function fetchDesktopPtyOutput(
   sessionId: string,
   cursor: number,

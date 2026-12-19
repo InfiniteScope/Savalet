@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { listenHttp } from "@savalet/contracts/listen";
 import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
@@ -47,6 +47,10 @@ async function start(t: TestContext, options: {
   const calls: unknown[] = [];
   let folderState: "ok" | "cancel" | "unavailable" | "error" = "ok";
   const desktop_bridge: DesktopBridgeClient = {
+    openPtyStream(id, cursor, _key, client, authorized) {
+      calls.push(["stream", id, cursor, authorized()]);
+      client.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+    },
     async pickFolder() {
       calls.push("pickFolder");
       if (folderState === "error") throw new Error("native dialog failed");
@@ -177,6 +181,48 @@ test("terminal directory navigation is desktop-only and scoped to private or pic
   assert.equal((await request("POST", route, { pick: true })).body.cancelled, true);
   const browser = await start(t, { browser: true });
   assert.equal((await browser.request("POST", route, privateRoot)).status, 403);
+});
+
+test("personal desktops without a public collection neither advertise nor activate article search", async t => {
+  const { request, toggle } = await start(t);
+  for (const path of [PLUGINS, "/health"]) {
+    const { plugins } = (await request("GET", path)).body;
+    assert.ok(plugins.some((p: { id: string }) => p.id === "local-notes"));
+    assert.equal(plugins.some((p: { id: string }) => p.id === "blog-public"), false);
+  }
+  assert.equal((await toggle("blog-public")).body.error, "PLUGIN_NOT_AVAILABLE");
+});
+
+test("server deployments keep the public article reader", async t => {
+  const { request } = await start(t, { serverMode: true });
+  const { plugins } = (await request("GET", PLUGINS)).body;
+  assert.ok(plugins.some((p: { id: string }) => p.id === "blog-public"));
+});
+
+test("terminal stream upgrades require the same origin, a direct owner and an enabled plugin", async t => {
+  const { base, calls, toggle } = await start(t);
+  const id = "pty_" + "1".repeat(32);
+  const upgrade = (headers = {}, cursor = "42", owner = true) => new Promise<number | undefined>((resolve, reject) => {
+    const req = httpRequest(base + TERMINAL + "/" + id + "/stream?cursor=" + cursor, {
+      headers: {
+        Origin: base, Connection: "Upgrade", Upgrade: "websocket",
+        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        ...(owner ? { Authorization: "Bearer " + TOKEN } : {}), ...headers,
+      },
+    }, res => { res.resume(); resolve(res.statusCode); });
+    req.once("error", reject);
+    req.end();
+  });
+  assert.equal(await upgrade(), 403);
+  await toggle("harness-dock");
+  assert.equal(await upgrade({ Origin: "https://example.org" }), 403);
+  assert.equal(await upgrade({ "X-Forwarded-For": "127.0.0.1" }), 403);
+  assert.equal(await upgrade({}, "-1"), 403);
+  assert.equal(await upgrade({}, "0", false), 403);
+  assert.equal(await upgrade(), 204);
+  assert.deepEqual(calls, [["stream", id, 42, true]]);
+  await toggle("harness-dock", false);
+  assert.equal(await upgrade(), 403);
 });
 
 test("PTY routes forward validated arguments and are revoked on disable", async (t) => {

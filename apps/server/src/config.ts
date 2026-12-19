@@ -591,6 +591,10 @@ function normalizeWorkspaces(value: unknown): WorkspaceConfig[] {
   return workspaces;
 }
 
+export function supportsPublicArticles(mode: DeploymentMode, workspaces: readonly WorkspaceConfig[]): boolean {
+  return mode === "server" || workspaces.some(w => isPublicWorkspace(w.visibility));
+}
+
 function normalizePlugins(value: unknown): Record<string, PluginSwitch> {
   const raw = recordOf(value);
   const result: Record<string, PluginSwitch> = {};
@@ -665,6 +669,9 @@ export function normalizeAppConfig(
   const deploymentMode = normalizeDeploymentMode(
     env.SAVALET_DEPLOYMENT_MODE ?? deploymentRaw.mode,
   );
+  if (!supportsPublicArticles(deploymentMode, workspaces)) {
+    delete pluginSwitches["blog-public"];
+  }
   const tokenEnv = stringOf(adminRaw.owner_token_env, "SAVALET_OWNER_TOKEN");
   const hasToken = typeof env[tokenEnv] === "string" && (env[tokenEnv] ?? "").length > 0;
   // 本地桌面/回环模式（deployment.mode === "local"）默认开启受回环保护的管理接口，

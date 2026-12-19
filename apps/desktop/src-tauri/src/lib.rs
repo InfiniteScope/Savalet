@@ -241,7 +241,8 @@ pub fn run() {
     let close_state = Arc::clone(&runtime_state);
 
     let builder = tauri::Builder::default().manage(Arc::clone(&runtime_state));
-    #[cfg(windows)]
+    // Only the installer build injects the signed update channel configuration.
+    #[cfg(all(windows, feature = "packaged"))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     builder
         .setup(move |app| {
