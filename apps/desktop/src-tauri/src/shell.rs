@@ -123,6 +123,8 @@ pub struct Shell {
     pub(super) origin: Mutex<Option<tauri::Url>>,
     menu: OnceLock<tray::Tray>,
     ready: AtomicBool,
+    #[cfg(windows)]
+    background: AtomicBool,
     asking: AtomicBool,
     english: AtomicBool,
     dark: AtomicBool,
@@ -155,6 +157,8 @@ pub fn install(app: &tauri::App, data_dir: Option<PathBuf>) -> tauri::Result<()>
         origin: Mutex::new(None),
         menu: OnceLock::new(),
         ready: AtomicBool::new(false),
+        #[cfg(windows)]
+        background: AtomicBool::new(false),
         asking: AtomicBool::new(false),
         english: AtomicBool::new(false),
         dark: AtomicBool::new(false),
@@ -179,6 +183,68 @@ fn notify(window: &WebviewWindow, data: Value) -> tauri::Result<()> {
     ))
 }
 
+// On Linux tao queues visibility changes for a later event-loop iteration,
+// but focus and the bridge snapshot consult GTK immediately. These calls
+// already run on the UI thread. Make the change before either can observe it.
+fn show_window(window: &WebviewWindow) -> tauri::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::WidgetExt;
+        window.gtk_window()?.show_all();
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    window.show()
+}
+
+fn hide_window(window: &WebviewWindow) -> tauri::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::WidgetExt;
+        window.gtk_window()?.hide();
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    window.hide()
+}
+
+// Hiding the parent HWND alone leaves document.hidden false in WebView2.
+// Keep scripts and streams alive, while letting WebView2 stop drawing and
+// reclaim caches. Restore normal memory priority before returning to work.
+#[cfg(windows)]
+pub fn sync_visibility(app: &AppHandle) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let shell = app.state::<Shell>();
+    let hidden = window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true);
+    if shell.background.swap(hidden, Relaxed) == hidden {
+        return;
+    }
+    // The callback always executes on the thread that owns the controller.
+    let _ = window.with_webview(move |platform| unsafe {
+        let controller = platform.controller();
+        let _ = controller.SetIsVisible(!hidden);
+        if let Ok(view) = controller
+            .CoreWebView2()
+            .and_then(|v| v.cast::<ICoreWebView2_19>())
+        {
+            let level = if hidden {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            let _ = view.SetMemoryUsageTargetLevel(level);
+        }
+    });
+}
+
 pub fn activate(app: &AppHandle, target: Target, session_id: Option<String>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -186,7 +252,9 @@ pub fn activate(app: &AppHandle, target: Target, session_id: Option<String>) {
     if window.is_minimized().unwrap_or(false) {
         let _ = window.unminimize();
     }
-    let _ = window.show();
+    let _ = show_window(&window);
+    #[cfg(windows)]
+    sync_visibility(app);
     let _ = window.set_focus();
     if !matches!(target, Target::Main) {
         let _ = notify(
@@ -225,9 +293,11 @@ pub fn close_main(app: &AppHandle) {
     ) {
         CloseMode::Exit => quit(app),
         CloseMode::Tray => {
-            if window.hide().is_err() {
+            if hide_window(&window).is_err() {
                 let _ = window.minimize();
             }
+            #[cfg(windows)]
+            sync_visibility(app);
         }
         CloseMode::Ask => {
             shell.asking.store(true, Relaxed);
@@ -338,7 +408,9 @@ impl Shell {
                     CloseMode::Exit => quit(app),
                     CloseMode::Tray => {
                         let main = app.get_webview_window("main").ok_or("WINDOW_UNAVAILABLE")?;
-                        main.hide().map_err(|_| "WINDOW_UNAVAILABLE")?;
+                        hide_window(&main).map_err(|_| "WINDOW_UNAVAILABLE")?;
+                        #[cfg(windows)]
+                        sync_visibility(app);
                     }
                 }
                 self.asking.store(false, Relaxed);

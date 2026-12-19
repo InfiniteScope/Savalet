@@ -90,7 +90,7 @@ fn key_name(key: Hotkey) -> Option<&'static str> {
 }
 
 fn hide_panel(window: &WebviewWindow) -> tauri::Result<()> {
-    window.hide()?;
+    super::hide_window(window)?;
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
@@ -111,7 +111,7 @@ fn show_panel(window: &WebviewWindow, expanded: bool) -> tauri::Result<()> {
     }
     window.set_focusable(expanded)?;
     if expanded {
-        window.show()?;
+        super::show_window(window)?;
         return window.set_focus();
     }
     #[cfg(windows)]
@@ -125,7 +125,7 @@ fn show_panel(window: &WebviewWindow, expanded: bool) -> tauri::Result<()> {
         }
     }
     #[cfg(not(windows))]
-    window.show()?;
+    super::show_window(window)?;
     Ok(())
 }
 

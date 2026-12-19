@@ -104,9 +104,12 @@ async function probe(directory) {
     const state = await shell("status");
     return state.companion_visible && state.expanded && state.hotkey === "off" && !state.hotkey_active;
   });
+  await mark("expanded");
   if ((await shell("hide")).companion_visible) throw Error("Cannot hide panel");
+  await mark("hidden");
   const revealed = await shell("reveal");
   if (revealed.expanded || !revealed.companion_visible) throw Error("Cannot show capsule");
+  await mark("revealed");
   await plugin("desktop-companion", false);
   const end = await shell("status");
   if (end.companion_enabled || end.companion_visible || end.hotkey_active) throw Error("Lost companion cleanup");
@@ -137,6 +140,7 @@ smokeChannel("http.server.response.finish").subscribe(({ request, response }) =>
   if (["/app.js", "/health", "/api/admin/desktop/shell", "/api/admin/desktop/window/close",
     "/api/admin/plugins/harness-dock", "/api/admin/plugins/desktop-companion", "/api/admin/desktop/pty/sessions",
     "/health?smoke=workbench", "/health?smoke=terminal", "/health?smoke=panel",
+    "/health?smoke=expanded", "/health?smoke=hidden", "/health?smoke=revealed",
     "/health?smoke=disabled", "/health?smoke=cancel", "/health?smoke=no-tray"].includes(request.url)) {
     smokeLog(${JSON.stringify(trace)}, request.url + " " + response.statusCode + "\\n");
   }
@@ -160,7 +164,7 @@ const preferences = JSON.parse(readFileSync(settings, "utf8"));
 assert.equal(preferences.close_mode, "exit");
 assert.equal(preferences.hotkey, "off");
 const stages = readFileSync(trace, "utf8").split("\n").filter(line => line.startsWith("/health?smoke="));
-for (const item of ["workbench", "terminal", "panel", "disabled"]) {
+for (const item of ["workbench", "terminal", "panel", "expanded", "hidden", "revealed", "disabled"]) {
   assert.ok(stages.includes("/health?smoke=" + item + " 200"), item);
 }
 assert.ok(stages.some(line => /smoke=(cancel|no-tray) 200$/.test(line)));

@@ -373,6 +373,10 @@ pub fn run() {
         .on_window_event(move |window, event| {
             let app = window.app_handle();
             match (window.label(), event) {
+                #[cfg(windows)]
+                ("main", WindowEvent::Resized(_) | WindowEvent::Focused(_)) => {
+                    shell::sync_visibility(app);
+                }
                 ("main", WindowEvent::CloseRequested { api, .. }) => {
                     api.prevent_close();
                     shell::close_main(app);
