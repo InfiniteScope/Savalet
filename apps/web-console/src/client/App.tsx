@@ -3221,15 +3221,11 @@ export function App() {
     ? (language === "en" ? "Choose a folder" : "重新选择范围") : t(language, "nav.allKb"));
   const crumbPrimary =
     centerView === "discovery" ? (language === "en" ? "Discover" : "发现") :
-    centerView === "telemetry"
-      ? "调用监测"
-      : centerView === "atlas"
-        ? "图谱"
-        : centerView === "annotations"
-          ? "知识批注"
-          : centerView === "profile"
-            ? "用户画像"
-            : ownerView ? scopeLabel : "公开问答";
+    centerView === "telemetry" ? t(language, "nav.telemetry") :
+    centerView === "atlas" ? t(language, "nav.atlas") :
+    centerView === "annotations" ? t(language, "nav.annotations") :
+    centerView === "profile" ? t(language, "nav.profile") :
+    ownerView ? scopeLabel : (language === "en" ? "Public Q&A" : "公开问答");
   const crumbSecondary =
     centerView === "chat"
       ? activeSessionSummary?.title ||
@@ -3380,13 +3376,11 @@ export function App() {
           <div className="v2-topbar-sep" />
 
           {!needsLogin && <div className="v2-breadcrumb">
-            <span className="v2-breadcrumb-part">
-              {crumbPrimary === "全部知识库" ? t(language, "nav.allKb") : crumbPrimary}
-            </span>
+            <span className="v2-breadcrumb-part" title={crumbPrimary}>{crumbPrimary}</span>
             {crumbSecondary ? (
               <>
                 <span className="v2-breadcrumb-sep">/</span>
-                <span className="v2-breadcrumb-title">{crumbSecondary}</span>
+                <span className="v2-breadcrumb-title" title={crumbSecondary}>{crumbSecondary}</span>
               </>
             ) : null}
           </div>}

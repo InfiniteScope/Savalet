@@ -26,5 +26,6 @@
 ### 本轮验证范围
 
 - Windows 开发机通过 WebUI 构建、全仓类型检查和 853 项测试（含 WebUI 84 项）。创建文件符号链接需要额外权限，跳过的 1 项在下述四台运行器上均通过。Rust 工作区 101 项和桌面宿主 19 项通过。Edge 模拟 macOS 键盘，检查浅色及深色下的设置、发送与右键菜单提示会随平台和自定义快捷键变化。
+- 顶栏会用实际可用空间排布目录名和对话标题，避免「全部知识库」在宽屏被截短。Edge、Firefox 和 WebKit 用中英文短标题和超长组合检查 320–1440 px 的 15 档宽度，浅色和深色下按钮都能点击。WebKit 的 Playwright 截图会在空白对照页也插入 `body {}` 并触发内联样式警告，关闭截图后整套交互无 JS 或 CSP 报错。页面安全策略保持不变。
 - [四台原生运行器全部通过](https://github.com/InfiniteScope/Savalet/actions/runs/50529954854)（`6d6059e`）。macOS 15 与 Ubuntu 24.04 各覆盖 x64 和 ARM64。每台通过 19 项 Rust 宿主和 41 项桌面相关 Node 测试，跳过 1 项 Windows 进程测试。系统 WebView 启动后实测终端、浮窗、文件预览确认写入、设置持久化、进程退出及独立 CLI、MCP。Linux 还在 Xvfb 下通过 X11 快捷键唤起、无托盘回退。
 - Windows 用 WebView2 调试接口投递真实磁盘文件，其余平台在 WebView 中构造测试文件和拖放事件。快问使用本机模拟回复。文件管理器手动拖放、不同 Linux 桌面与 Wayland、签名和实际安装仍列入[发布前检查](desktop-platforms.md#维护与验证)。

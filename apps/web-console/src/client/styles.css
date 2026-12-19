@@ -13422,6 +13422,8 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   app-region: no-drag;
 }
 
+/* Base scope truncation on the available title bar, including for short chat titles. */
+.v2-topbar-left, .v2-breadcrumb { flex-grow: 1; }
 .v2-topbar-right { flex: none; }
 .sv-top-tools { display: contents; }
 .v2-topbar .sv-more-tools { display: none; }
@@ -13433,7 +13435,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 .v2-breadcrumb-part:not(:last-child) { flex: none; max-width: 45%; }
 
 .v2-topbar-drag-fill {
-  flex: 1;
+  flex: none;
   min-width: 24px;
   height: 100%;
   -webkit-app-region: drag;
