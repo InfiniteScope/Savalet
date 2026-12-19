@@ -131,9 +131,12 @@ async fn launch_workbench(window: &WebviewWindow, state: &DesktopRuntimeState) -
         if state.closing.load(Ordering::Acquire) {
             return Ok(());
         }
-        let home = window.path().app_local_data_dir().map_err(|err| err.to_string())?;
+        let home = window.path().app_local_data_dir()
+            .map_err(|err| format!("无法获取用户数据目录：{err}"))?;
         let runtime = if cfg!(feature = "packaged") {
-            let resources = window.path().resource_dir().map_err(|err| err.to_string())?;
+            let app = window.app_handle();
+            let resources = tauri::utils::platform::resource_dir(app.package_info(), &app.env())
+                .map_err(|err| format!("无法定位安装资源，请从应用安装目录启动：{err}"))?;
             Some(resources.join("runtime"))
         } else {
             None

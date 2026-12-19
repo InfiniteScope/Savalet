@@ -14,6 +14,7 @@
   "scripts": {
     "start": "node scripts/start-local.mjs",
     "build:web": "pnpm --filter @savalet/app-web-console build",
+    "package:unix": "node scripts/desktop/package-unix.mjs",
     "package:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package.ps1",
     "test": "pnpm -r test",
     "test:rust": "cargo test --workspace",

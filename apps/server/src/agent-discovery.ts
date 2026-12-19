@@ -56,11 +56,15 @@ function runnable(path: string, windows: boolean): boolean {
 // Scan only immediate PATH entries and known per-user executable directories.
 export function scanCommands(options: CommandScanOptions, known: readonly string[], lookup?: string) {
   const home = options.home_dir ?? homedir();
-  const win = (options.platform ?? process.platform) === "win32";
+  const platform = options.platform ?? process.platform;
+  const win = platform === "win32";
   const dirs = options.search_dirs ?? [
     ...(options.home_dir ? [] : (process.env.PATH ?? "").split(delimiter)),
     join(home, ".local", "bin"), join(home, ".kimi-code", "bin"),
     join(home, ".opencode", "bin"), join(home, ".cargo", "bin"),
+    ...(!win ? [".bun/bin", ".volta/bin", ".local/share/pnpm", "bin"].map(p => join(home, p)) : []),
+    ...(platform === "darwin" ? [join(home, "Library/pnpm"),
+      ...(options.home_dir ? [] : ["/opt/homebrew/bin", "/usr/local/bin"])] : []),
     ...(win ? ["AppData/Local/Programs/cursor", "AppData/Local/Programs/Antigravity",
       "AppData/Local/agy/bin", "AppData/Roaming/npm", "AppData/Local/Microsoft/WinGet/Links"]
       .map(p => join(home, p)) : []),

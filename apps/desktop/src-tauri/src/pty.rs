@@ -264,6 +264,11 @@ impl PtyManager {
         cmd.env("TERM_PROGRAM", "Savalet");
         // 不向交互终端透传桌面桥接内部密钥，避免子进程误用内部通道。
         cmd.env_remove("SAVALET_DESKTOP_HOST");
+        cmd.env_remove("SAVALET_DESKTOP_PARENT_PIPE");
+        #[cfg(unix)]
+        if let Some(path) = terminal_path() {
+            cmd.env("PATH", path);
+        }
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_TOKEN");
         cmd.env_remove("SAVALET_DESKTOP_BRIDGE_URL");
         cmd.env_remove("SAVALET_IPC_TOKEN");
@@ -532,6 +537,40 @@ fn validate_pty_cwd(raw: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+#[cfg(unix)]
+fn terminal_path() -> Option<std::ffi::OsString> {
+    // Finder and desktop launchers do not read interactive shell startup files.
+    // Keep the user's current order and append actual per-user tool directories.
+    let mut paths: Vec<_> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    let mut add = |path: PathBuf| {
+        if path.is_dir() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    for path in ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+        add(path.into());
+    }
+    if let Some(home) = std::env::home_dir() {
+        for path in [".local/bin", ".kimi-code/bin", ".opencode/bin", ".cargo/bin",
+            ".bun/bin", ".volta/bin", ".local/share/pnpm", "Library/pnpm", "bin"] {
+            add(home.join(path));
+        }
+    }
+    std::env::join_paths(paths).ok()
+}
+
+#[cfg(unix)]
+fn interactive_shell() -> String {
+    std::env::var("SHELL").ok().filter(|s| {
+        let path = Path::new(s);
+        path.is_absolute() && path.is_file()
+    }).unwrap_or_else(|| {
+        if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }.to_owned()
+    })
+}
+
 fn resolve_preset(preset: &str) -> Result<(String, Vec<String>, String, &'static str), String> {
     #[cfg(windows)]
     let default_shell = (
@@ -542,8 +581,14 @@ fn resolve_preset(preset: &str) -> Result<(String, Vec<String>, String, &'static
     );
     #[cfg(not(windows))]
     let default_shell = {
-        let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        (sh.clone(), vec![], sh, "Shell")
+        let sh = interactive_shell();
+        let label = match Path::new(&sh).file_name().and_then(|s| s.to_str()) {
+            Some("zsh") => "zsh",
+            Some("bash") => "bash",
+            Some("fish") => "fish",
+            _ => "Shell",
+        };
+        (sh.clone(), vec![], sh, label)
     };
 
     match preset {
@@ -574,13 +619,14 @@ fn wrap_cli_preset(binary: &str, label: &'static str) -> (String, Vec<String>, S
     }
     #[cfg(not(windows))]
     {
-        let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        // Only our fixed preset names enter this POSIX command. An arbitrary login
+        // shell (including fish) is passed as an argument, never parsed as code.
         let init_cmd = format!(
-            "if command -v {binary} >/dev/null 2>&1; then exec {binary}; else echo '[Savalet] 未找到 {binary}，已停留在交互终端。'; exec {sh}; fi"
+            "if command -v {binary} >/dev/null 2>&1; then exec {binary}; fi; echo '[Savalet] 未找到 {binary}，已停留在交互终端。'; exec \"$1\""
         );
         (
-            sh,
-            vec!["-c".to_string(), init_cmd],
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), init_cmd, "savalet".into(), interactive_shell()],
             binary.to_string(),
             label,
         )
@@ -626,6 +672,17 @@ mod tests {
         assert!(validate_pty_cwd("C:\\").is_err());
         #[cfg(not(windows))]
         assert!(validate_pty_cwd("/").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_presets_only_use_known_commands_and_pass_the_shell_as_an_argument() {
+        let (sh, args, name, _) = resolve_preset("opencode").unwrap();
+        assert_eq!(sh, "/bin/sh");
+        assert_eq!(name, "opencode");
+        assert_eq!(args.last().unwrap(), &interactive_shell());
+        assert!(args[1].contains("exec \"$1\""));
+        assert!(resolve_preset("other; break").is_err());
     }
 
     #[test]

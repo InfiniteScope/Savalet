@@ -50,7 +50,7 @@ jobs:
           npm install -g pnpm@11.18.0 --no-audit --no-fund
           pnpm install --frozen-lockfile
           npm ci --prefix scripts/desktop --no-audit --no-fund --ignore-scripts
-          node --test packages/contracts/src/desktop-paths.test.ts
+          node --test packages/contracts/src/desktop-paths.test.ts scripts/desktop/platform.test.mjs
           pnpm build:web
       - name: Build and test the host without bundling
         run: |
