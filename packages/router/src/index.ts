@@ -3,6 +3,7 @@ import type { LlmGateway } from "@savalet/llm-gateway";
 import { declinesFileChanges, isFileEditQuestion, namedFileTask } from "./file-intent.ts";
 
 export { declinesFileChanges, namedFileTask };
+export { patchRestriction } from "./file-intent.ts";
 
 /**
  * 确定性规则优先路由器。
@@ -58,6 +59,8 @@ export function profileQueryKind(message: unknown): "memory" | "interest" | "bas
   return PROFILE_QUERY.test(text) ? "export" : null;
 }
 
+export const currentTimeQuestion = /^\s*(?:请问|告诉我|请告诉我)?\s*(?:当前|现在|今天)(?:的|是)?(?:时间|日期|几点(?:钟)?|几号|星期几|周几)(?:是(?:多少|几点|几号|什么)|了|呢|啊|呀)?[\s。？！?!]*$/;
+
 const RULES: readonly RouteRule[] = [
 
   // ---------- DIRECT_QUERY：时间、数量、文章/标签列表、目录清单 ----------
@@ -99,14 +102,8 @@ const RULES: readonly RouteRule[] = [
   },
   {
     route: "DIRECT_QUERY",
-    reason: "命中绝对时间提问规则，走零模型直出路径",
-    pattern:
-      /(今天|昨天|前天|本周|这周|上周|这个月|本月|今年)[^。！？\n]{0,8}(几号|哪天|日期|什么时候|星期几)/,
-  },
-  {
-    route: "DIRECT_QUERY",
-    reason: "命中当前时间提问规则，走零模型直出路径",
-    pattern: /(当前|现在)[^。！？\n]{0,6}(时间|日期|几点)/,
+    reason: "只询问本机当前时间或日期",
+    pattern: currentTimeQuestion,
   },
 
   // ---------- WEB_SEARCH：类似博客、站外推荐与外部资料 ----------

@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
+import { checkReadBack, readBackRequest, WorkProgress } from "./work-progress.ts";
+import { planWork } from "../work-plan.ts";
 import { webAvailable } from "../web-intent.ts";
-import { namedFileTask } from "@savalet/router";
-import { asksToStopIfMissing, fileTaskGuidance, firstFileTool, initialReads, patchSource, readableTextPath } from "./file-task.ts";
+import { namedFileTask, patchRestriction } from "@savalet/router";
+import { asksToStopIfMissing, fileTaskGuidance, firstFileTool, initialReads, patchSource, readableTextPath, reviewSource } from "./file-task.ts";
 import { confirmedWrite, describeToolCall, describeToolResult, formatToolObservation } from "./tool-observation.ts";
 import {
   USER_PROFILE_CATEGORIES,
@@ -283,6 +286,8 @@ export async function handleAgentLoop(
     : undefined;
   const deniedCounts = new Map<string, number>();
   const budget = decision.budget;
+  const plan = planWork(ctx.message);
+  const progress = new WorkProgress();
   const maxTotalToolCalls = Math.max(budget.max_steps * 4, 16);
   const rememberValue = explicitRememberValue(ctx.message);
   const explicitInstruction = !!rememberValue;
@@ -338,19 +343,34 @@ export async function handleAgentLoop(
   const runtime = buildAgentToolRuntime(ctx, deps, () => {
     explicitSaved = true;
   });
-  const toolSpecs = runtime.listTools().map((tool) => ({
+  const restriction = patchRestriction(ctx.message);
+  const reviewOnly = (plan.review && !plan.change) || restriction === "read_only";
+  const suppressedEdit = (name: string) =>
+    (reviewOnly && name === "research.patch_note") || ((reviewOnly || !!restriction) && name === "local_notes.write");
+  const toolSpecs = runtime.listTools().filter(tool => !suppressedEdit(tool.name)).map((tool) => ({
     name: tool.name,
     description: tool.description,
     parameters: { ...tool.parameters },
   }));
-  const observations: { text: string; key?: string }[] = [];
+  const observations: { text: string; key?: string; file?: string; verified?: boolean }[] = [];
+  const observe = (call: ToolCall, result: ToolResult, verified = false) => {
+    const key = readKey(call);
+    const file = call.tool_name === "workspace.read_file" && result.status === "success"
+      ? JSON.stringify([result.content.workspace_id, result.content.rel_path]) : undefined;
+    observations.push({
+      text: (verified ? "写入后由系统重新读取，以下为磁盘当前内容。\n" : "") + formatToolObservation(call, result),
+      ...(key && result.status === "success" ? { key } : {}),
+      ...(file ? { file, verified } : {}),
+    });
+    while (observations.length > MAX_AGENT_OBSERVATIONS) observations.shift();
+  };
   const written = new Set<string>();
   let finishAfterRepeat = false;
   const hasTool = (name: string) => toolSpecs.some((tool) => tool.name === name);
   const canPlan = budget.max_steps >= 3 && !explicitInstruction && ctx.viewer.role === "owner";
   const firstName = canPlan ? firstFileTool(ctx) : undefined;
   const readTool = toolSpecs.find((tool) => tool.name === "workspace.read_file");
-  const editTools = namedFileTask(ctx.message) === "edit"
+  const editTools = plan.change || namedFileTask(ctx.message) === "edit"
     ? toolSpecs.filter(({ name }) => name === "research.patch_note" || name === "local_notes.write")
     : [];
   const patchTool = editTools.find(tool => tool.name === "research.patch_note");
@@ -364,10 +384,16 @@ export async function handleAgentLoop(
       call_id: "read_back_" + i, tool_name: readTool.name, arguments: { workspace_id: followUp.workspace_id, rel_path },
     })) : [];
   let verifiedFiles = 0;
-  const plannedReads = source ? [source] : firstReads ?? readBack;
+  const reviewRead = canPlan && readTool && plan.review && !plan.change ? reviewSource(ctx) : undefined;
+  const plannedReads = source ? [source] : reviewRead ? [reviewRead] : firstReads ?? readBack;
   let retryEdit = false;
   let retriedEdit = false;
   let readCompleted = false;
+  let requestedDelivery = false;
+  let readBackIndex = 0;
+  let discoveryAfterWrite = 0;
+  const discoveryTools = new Set(["catalog.query", "workspace.list_files", "workspace.search_files", "knowledge.search"]);
+  const committed = new Set<string>();
   // `budget.timeout_ms` 是单步无响应（空闲）超时，而非把所有多步思考压在同一个 60s 倒计时里；
   // 同时设置整轮绝对安全上限，避免异常死循环无限占用资源。
   const stepTimeoutMs = Math.max(1, Math.floor(budget.timeout_ms));
@@ -375,7 +401,7 @@ export async function handleAgentLoop(
     stepTimeoutMs >= 1000
       ? Math.max(stepTimeoutMs * Math.max(budget.max_steps, 4), 10 * 60_000)
       : stepTimeoutMs * Math.max(budget.max_steps, 1);
-  const turnDeadline = start + turnHardCapMs;
+  const turnDeadline = start + Math.min(turnHardCapMs, 30 * 60_000);
   let toolCallCount = 0;
   let previousFailure: string | undefined;
   let finalText = "";
@@ -403,10 +429,19 @@ export async function handleAgentLoop(
     return true;
   };
   const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
+  const claimsDelivery = (text: string) =>
+    /已(?:经)?(?:成功)?(?:修改|完成|更新|写入|修复|创建|保存|落盘|改好|修好)|\b(?:I(?:'ve| have)? (?:fixed|updated|implemented|created|changed)|(?:file|patch) (?:was |has been )?(?:saved|updated|applied|created))\b/i.test(text);
   const nextCalls = async (step: number, current: number): Promise<readonly ToolCall[] | undefined> => {
     // A literal read consumes a normal loop step and goes through the same tool budget,
     // authorization, trace and observation path as a model-requested read.
     if (step === 0 && plannedReads.length) return plannedReads;
+    // Stop before the next paid call, while still verifying any write already returned.
+    const usage = meter.total(0);
+    if (usage.input_tokens + usage.output_tokens >= 512_000) {
+      warnings.push("BUDGET_EXHAUSTED", "TURN_TOKEN_LIMIT_REACHED");
+      stoppedEarly = true;
+      return;
+    }
     const remainingTurnMs = Math.max(1, turnDeadline - current);
     const stepBudget = {
       ...budget,
@@ -414,10 +449,14 @@ export async function handleAgentLoop(
     };
     // Reserve the last round for an answer, including on providers that
     // ignore a textual "no more tools" instruction.
-    const completeList = (readBack.length > 0 || plannedReads.length > 1) && verifiedFiles === plannedReads.length;
+    const completeList = (reviewRead || readBack.length > 0 || plannedReads.length > 1) && verifiedFiles === plannedReads.length;
     const answerOnly = finishAfterRepeat || completeList ||
       (observations.length > 0 && step === budget.max_steps - 1);
-    const offered = retryEdit ? editTools : focusedTool ? [focusedTool] : toolSpecs;
+    // After a verified delivery, avoid repeatedly scanning the same repository.
+    // Keep exact reads, further edits and approved verification available.
+    const finishing = plan.change && progress.verified && discoveryAfterWrite >= 2;
+    const offered = retryEdit ? editTools : focusedTool ? [focusedTool]
+      : finishing ? toolSpecs.filter(tool => !discoveryTools.has(tool.name)) : toolSpecs;
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, {
@@ -426,7 +465,12 @@ export async function handleAgentLoop(
         }),
         ...ownerProfile.core_prefix,
         "你正在受控工具循环中工作。只用本轮提供的工具。按实际结果回答，区分已完成、待确认和失败的部分。denied 或 pending_approval 时不得声称成功，说明具体限制或还需确认什么。默认不复述工具日志和内部状态码。",
-        ...(hasTool("local_notes.write") ? ["写入代码或文档时直接生成文件内容。多文件分次调用 local_notes.write，写入成功的文件不要重复提交。"] : []),
+        ...(hasTool("local_notes.write") ? ["新文件用 local_notes.write 的 create，追加才用 append。不要重复写入或用 notes.md 代替目标交付物。"] : []),
+        ...(plan.review ? ["先读相关实现和测试，逐条说明位置、触发条件与影响。单纯审查不做修改。"] : []),
+        ...(plan.change ? [
+          "先定位需要修改的文件。已有文件先 workspace.read_file，再用 research.patch_note 唯一匹配最小片段；不可用时如实说明。只改要求的目标，按反馈纠错。",
+          "修改后核对实际结果。验证脚本仅可通过可用的 verifier.run_script 提出申请，未运行时明确说明。无写入回执不得宣称已修改。",
+        ] : []),
         ...(hasTool("knowledge.outline") && hasTool("knowledge.slice")
           ? ["阅读长文档时先用 knowledge.outline 定位章节，再用 knowledge.slice 读取相关行。目录仅供导航，翻页使用 next_cursor。"] : []),
         MARKDOWN_ANSWER_INSTRUCTION,
@@ -438,6 +482,13 @@ export async function handleAgentLoop(
         ...attachmentsSuffix,
         ...(workspaceSkeleton ? [workspaceSkeleton] : []),
         ...pluginNotes,
+        ...((plan.change || plan.review || written.size)
+          ? [progress.summary(Math.max(0, budget.max_steps - step - 1))] : []),
+        ...(plan.change && progress.verified && !answerOnly ? [
+          "系统已从磁盘回读并核对回执中的文件。若已完成用户指定的修改，立即交付，不重复查目录或寻找不可用的测试工具。仍有明确目标时继续处理，未运行的测试须如实说明。",
+        ] : []),
+        ...(requestedDelivery && !progress.attempted && !answerOnly
+          ? ["上一轮没有提交文件操作。若目标清晰且工具允许，请现在提交；信息不够或只需回答时说明原因。"] : []),
         ...(retryEdit && !answerOnly
           ? ["刚才请求的原文已经读过，见已有工具观察。只改用户点名的内容，局部替换前务必匹配原文。只用可用的工具，缺少必要信息就说明。"]
           : []),
@@ -450,8 +501,9 @@ export async function handleAgentLoop(
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
         observations.length > 0
-          ? `已有工具观察：\n${observations.map(({ text }) => text).join("\n\n")}`
+          ? `已有工具观察：\n${observations.filter(item => !item.verified).map(({ text }) => text).join("\n\n")}`
           : "尚未调用工具。",
+        ...observations.filter(item => item.verified).map(({ text }) => text),
         ...(answerOnly
           ? [finishAfterRepeat
             ? "上一步只请求了已完成的相同读取。根据已有结果直接回答，缺少关键信息时说明还缺什么。"
@@ -470,7 +522,10 @@ export async function handleAgentLoop(
       stepBudget,
       meter,
       warnings,
-      answerOnly ? {} : { tools: offered, deferTextForToolCall: true },
+      {
+        ...(!answerOnly ? { tools: offered, deferTextForToolCall: true } : {}),
+        ...(plan.change && !written.size ? { acceptText: (text: string) => !claimsDelivery(text) } : {}),
+      },
       (detail) => {
         lastLlmError = detail;
       },
@@ -486,6 +541,12 @@ export async function handleAgentLoop(
     const responseText = typeof response.text === "string" ? response.text.trim() : "";
     const toolCalls = Array.isArray(response.tool_calls) ? response.tool_calls : [];
     if (toolCalls.length === 0) {
+      if (!answerOnly && !requestedDelivery && plan.change && !progress.attempted && editTools.length &&
+          progress.reads && step + 2 < budget.max_steps && !progress.failures &&
+          claimsDelivery(responseText)) {
+        requestedDelivery = true;
+        return [];
+      }
       finalText = responseText;
       completed = true;
       return;
@@ -498,6 +559,7 @@ export async function handleAgentLoop(
     if (!canContinue(current)) break;
     const toolCalls = await nextCalls(step, current);
     if (!toolCalls) break;
+    if (toolCalls.length === 0) continue;
     let stopAfterTools = false;
     const focus = focusedTool;
     focusedTool = undefined;
@@ -539,11 +601,34 @@ export async function handleAgentLoop(
         }
         continue;
       }
+      if (plan.change && progress.verified && discoveryAfterWrite >= 2 && discoveryTools.has(call.tool_name)) {
+        continue;
+      }
+      if (suppressedEdit(call.tool_name) ||
+          (call.tool_name === "research.patch_note" && typeof restriction === "function" &&
+           (typeof call.arguments.rel_path !== "string" || !restriction(call.arguments.rel_path)))) {
+        warnings.push("READ_ONLY_TURN");
+        observations.push({ text: "本轮不允许此项修改，未执行写入。请遵守用户指定的修改范围。" });
+        continue;
+      }
+      const signature = (call.tool_name === "local_notes.write" || call.tool_name === "research.patch_note")
+        ? createHash("sha256").update(JSON.stringify([call.tool_name, call.arguments.workspace_id, call.arguments.rel_path,
+          call.arguments.mode ?? "create", call.arguments.content, call.arguments.target_text, call.arguments.replacement_text])).digest("hex")
+        : undefined;
+      if (signature && committed.has(signature)) {
+        warnings.push("DUPLICATE_WRITE_SKIPPED");
+        continue;
+      }
       const key = readKey(call);
       if (key && observations.some((entry) => entry.key === key)) continue;
       onlyRepeatedReads = false;
       if (!key) {
-        for (const entry of observations) delete entry.key;
+        // A patch invalidates catalog/search snapshots. A verified read of a
+        // different file remains useful across a batch of independent writes.
+        const target = signature && JSON.stringify([call.arguments.workspace_id, call.arguments.rel_path]);
+        for (const entry of observations) {
+          if (!target || !entry.verified || entry.file === target) delete entry.key;
+        }
       }
       const result = await traceStep<ToolResult | undefined>(
         deps,
@@ -580,13 +665,35 @@ export async function handleAgentLoop(
         }
       }
       const receipt = confirmedWrite(call.tool_name, result);
-      if (receipt) written.add(receipt);
-      observations.push({
-        text: formatToolObservation(call, result),
-        ...(key && result.status === "success" ? { key } : {}),
-      });
-      while (observations.length > MAX_AGENT_OBSERVATIONS) {
-        observations.shift();
+      const prior = receipt ? progress.before(call) : undefined;
+      progress.note(call, result);
+      observe(call, result);
+      if (receipt) {
+        const target = JSON.stringify([result.content.workspace_id, receipt]);
+        // Do not feed stale pre-patch contents back as if they were current.
+        for (let i = observations.length - 1; i >= 0; i--) {
+          if (observations[i]?.file === target) observations.splice(i, 1);
+        }
+        written.add(receipt);
+        if (signature) committed.add(signature);
+        const request = readBackRequest(call, result, ++readBackIndex);
+        let read: ToolResult | undefined;
+        if (request && readTool && toolCallCount < maxTotalToolCalls && canContinue()) {
+          toolCallCount++;
+          read = await traceStep<ToolResult | undefined>(deps, {
+            tool_name: request.tool_name, call_id: request.call_id, summary: "复核 " + receipt,
+            status: value => value?.status ?? "failed",
+            result_summary: value => describeToolResult(request.tool_name, value),
+          }, () => runtime.invoke(ctx, request));
+          if (read) {
+            progress.note(request, read);
+            if (read.status === "success" && read.content.workspace_id === request.arguments.workspace_id &&
+                read.content.rel_path === request.arguments.rel_path) observe(request, read, true);
+          }
+        }
+        const check = checkReadBack(call, read, prior);
+        progress.files.set(receipt, check);
+        if (check === "mismatch") warnings.push("WRITE_READBACK_MISMATCH");
       }
       const missing = call.tool_name === "workspace.read_file" && result.status === "failed" &&
         result.content.reason_code === "PATH_NOT_FOUND";
@@ -624,6 +731,11 @@ export async function handleAgentLoop(
     }
 
     if (stopAfterTools) break;
+    if (!progress.verified || toolCalls.some(call => !discoveryTools.has(call.tool_name))) {
+      discoveryAfterWrite = 0;
+    } else {
+      discoveryAfterWrite++;
+    }
     // One bounded recovery for an explicit edit. Suppress the repeated read itself
     // without taking away the tools needed to propose the requested change.
     retryEdit = onlyRepeatedReads && !retriedEdit && editTools.length > 0 && !written.size &&
@@ -737,6 +849,13 @@ export async function handleAgentLoop(
 
   if (written.size && (!completed || !finalText || (ctx.strict_grounding && !evidences.length))) {
     text = `已写入 ${[...written].map((path) => "`" + path + "`").join("、")}。\n\n${text}`;
+  }
+  if (completed && plan.change && !written.size && !pendingApproval && !deps.signal?.aborted) {
+    warnings.push("NO_WRITE_RECEIPT");
+    if (claimsDelivery(text)) text = "本轮没有收到文件写入回执，无法确认修改已保存。";
+  }
+  if ([...progress.files.values()].includes("mismatch")) {
+    text = "写入后复读内容与预期不符，请核对文件。\n\n" + text;
   }
   if (showDenialNotice) {
     text = `注意：部分工具调用被安全策略拒绝，相关操作未执行。\n\n${text}`;

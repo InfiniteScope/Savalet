@@ -26,7 +26,7 @@ export interface LlmTargetConfig {
   baseUrl: string;
   apiKey?: string;
   model: string;
-  capabilities?: { reasoning?: boolean };
+  capabilities?: { reasoning?: boolean; vision?: boolean };
   timeout_ms?: number;
   temperature?: number;
   extra_headers?: Record<string, string>;
@@ -182,7 +182,15 @@ export class AnthropicGateway implements LlmGateway {
     const requestBody: Record<string, unknown> = {
       model: this.target.model,
       max_tokens: budget.max_output_tokens,
-      messages: turns,
+      messages: !options.images?.length ? turns : [
+        ...turns.slice(0, -1),
+        { role: "user", content: [
+          { type: "text", text: turns.at(-1)!.content },
+          ...options.images.map(image => ({ type: "image", source: {
+            type: "base64", media_type: image.mime, data: image.data,
+          } })),
+        ] },
+      ],
       stream: streaming,
     };
     if (system.length > 0) {
@@ -342,7 +350,7 @@ export class AnthropicGateway implements LlmGateway {
 
     const text = texts.join("");
     const reasoning = thinkings.join("");
-    if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
+    if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0 && data.stop_reason !== "max_tokens") {
       throw new LlmGatewayError("INVALID_RESPONSE", "Anthropic 响应既没有正文也没有工具调用", { status });
     }
 
@@ -359,7 +367,7 @@ export class AnthropicGateway implements LlmGateway {
     const cachedTokens = nonNegInt(usageRaw.cache_read_input_tokens, 0);
 
     return this.buildCheckedResponse(
-      { text, reasoning, toolCalls, inputTokens, outputTokens, cachedTokens },
+      { text, reasoning, toolCalls, inputTokens, outputTokens, cachedTokens, truncated: data.stop_reason === "max_tokens" },
       budget,
       status,
       startedAt,
@@ -523,7 +531,7 @@ export class AnthropicGateway implements LlmGateway {
         };
       });
 
-    if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
+    if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0 && stopReason !== "max_tokens") {
       throw new LlmGatewayError("INVALID_RESPONSE", "Anthropic 流式响应无有效内容", {
         status: response.status,
       });
@@ -536,7 +544,7 @@ export class AnthropicGateway implements LlmGateway {
         : estimateTokens(reasoning + text + (toolCalls.length > 0 ? JSON.stringify(toolCalls) : ""));
 
     return this.buildCheckedResponse(
-      { text, reasoning, toolCalls, inputTokens: finalInput, outputTokens: finalOutput, cachedTokens },
+      { text, reasoning, toolCalls, inputTokens: finalInput, outputTokens: finalOutput, cachedTokens, truncated: stopReason === "max_tokens" },
       budget,
       response.status,
       startedAt,
@@ -545,6 +553,7 @@ export class AnthropicGateway implements LlmGateway {
 
   private buildCheckedResponse(
     parts: {
+      truncated: boolean;
       text: string;
       reasoning: string;
       toolCalls: LlmToolCall[];
@@ -580,6 +589,7 @@ export class AnthropicGateway implements LlmGateway {
     };
     return {
       text: parts.text,
+      ...(parts.truncated ? { output_truncated: true } : {}),
       usage,
       ...(parts.toolCalls.length > 0 ? { tool_calls: parts.toolCalls } : {}),
       ...(parts.reasoning.length > 0 ? { reasoning: parts.reasoning } : {}),
@@ -632,9 +642,10 @@ export class GeminiGateway implements LlmGateway {
     const endpoint = resolveGeminiGenerateUrl(this.target.baseUrl, this.target.model, streaming);
 
     const requestBody: Record<string, unknown> = {
-      contents: turns.map((turn) => ({
+      contents: turns.map((turn, index) => ({
         role: turn.role === "assistant" ? "model" : "user",
-        parts: [{ text: turn.content }],
+        parts: [{ text: turn.content }, ...(index === turns.length - 1
+          ? (options.images ?? []).map(image => ({ inlineData: { mimeType: image.mime, data: image.data } })) : [])],
       })),
       generationConfig: {
         maxOutputTokens: budget.max_output_tokens,
@@ -871,7 +882,7 @@ export class GeminiGateway implements LlmGateway {
   ): GatewayResponse {
     const { text, reasoning, toolCalls, inputTokens, outputTokens, cachedTokens } = assembly;
 
-    if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
+    if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0 && !assembly.truncated) {
       throw new LlmGatewayError("INVALID_RESPONSE", "Gemini 响应既没有正文也没有工具调用", { status });
     }
 
@@ -912,12 +923,14 @@ export class GeminiGateway implements LlmGateway {
         latency_ms: Math.max(0, Date.now() - startedAt),
       },
       ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      ...(assembly.truncated ? { output_truncated: true } : {}),
       ...(reasoning.length > 0 ? { reasoning } : {}),
     };
   }
 }
 
 interface GeminiAssembly {
+  truncated?: boolean;
   text: string;
   reasoning: string;
   toolCalls: LlmToolCall[];
@@ -936,6 +949,7 @@ function appendGeminiChunk(
   toolCodec: ToolNameCodec,
   outputBudget?: StreamOutputBudget,
 ) {
+  if (Array.isArray(chunk.candidates) && chunk.candidates[0]?.finishReason === "MAX_TOKENS") assembly.truncated = true;
   const extracted = extractGeminiParts(chunk, toolCodec, assembly.toolCalls.length);
   for (const call of extracted.toolCalls) {
     if (outputBudget) outputBudget.addArguments(JSON.stringify(call.arguments));

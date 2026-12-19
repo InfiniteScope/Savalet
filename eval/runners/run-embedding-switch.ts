@@ -4,6 +4,7 @@
  * node eval/runners/run-embedding-switch.ts
  */
 import assert from "node:assert/strict";
+import { evaluationBinary } from "./evaluation-index.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -145,7 +146,7 @@ try {
   await new Promise<void>(done => reservation.close(() => done()));
   for (const folder of ["config", "target/release", "notes", "data"]) mkdirSync(join(home, folder), { recursive: true });
   copyFileSync(join(root, "config/policy.default.yaml"), join(home, "config/policy.default.yaml"));
-  copyFileSync(join(root, "target/release", exe), join(home, "target/release", exe));
+  copyFileSync(evaluationBinary(), join(home, "target/release", exe));
   const launcher = pathToFileURL(join(root, "scripts/start-local.mjs")).href;
   writeFileSync(join(home, "boot.mjs"),
     `process.once("message", () => process.emit("SIGTERM")); await import(${JSON.stringify(launcher)});`);

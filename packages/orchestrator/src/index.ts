@@ -1,3 +1,4 @@
+import { planWork } from "./work-plan.ts";
 import { declinesLocalLookup, declinesWeb, publicSearchTopics, requestsLocalLookup, webOnlyClause, webAvailable, webCapabilityReply } from "./web-intent.ts";
 import type {
   Answer,
@@ -224,6 +225,11 @@ export async function handleRequest(
                deps.tools?.has("workspace.read_file")) {
       decision = { route: "AGENT_LOOP", planner: "rule", reason: "按指定文件名读取当前工作区原文",
         needs_web: false, budget: budgetForRoute("AGENT_LOOP") };
+    } else if (ctx.viewer.role === "owner" && ctx.location?.workspace_id && !ctx.strict_grounding &&
+               !ctx.session_window?.attachments_context && planWork(ctx.message).investigate &&
+               (interactionMode === "work" || canAutoEscalateToWork(ctx, deps)) && deps.tools?.has("workspace.read_file")) {
+      decision = { route: "AGENT_LOOP", planner: "rule", reason: "在当前工作区核对实现与测试",
+        needs_web: false, budget: budgetForRoute("AGENT_LOOP") };
     } else if (declinesWeb(ctx.message) && !(interactionMode === "work" && (requestsLocalLookup(ctx.message) || fileTask)) &&
                fileTask !== "edit") {
       if (!ctx.strict_grounding && hasReplyContext(ctx) && !isStrictLocalFileQuery(ctx.message) &&
@@ -247,7 +253,7 @@ export async function handleRequest(
             reason: "Work 模式启用受控工具循环",
             planner: "rule",
             needs_web: false,
-            budget: { ...budgetForRoute("AGENT_LOOP"), max_steps: 6 },
+            budget: budgetForRoute("AGENT_LOOP"),
           };
     } else if (ruleRoute.route === "LOCAL_RAG" && isCasualShare(ctx) && !fileTask && !requestsLocalLookup(ctx.message)) {
       dialogue = "small_talk";
@@ -268,7 +274,7 @@ export async function handleRequest(
   }
 
   // 应用主人级编排预算覆盖（仅放宽或收紧安全上限内的步数/输出/超时，绝不突破零模型直出规则）。
-  decision = applyHarnessBudget(decision, ownerHarness);
+  decision = applyHarnessBudget(decision, ownerHarness, ctx);
 
   traceDeps.onTrace?.({
     type: "route",

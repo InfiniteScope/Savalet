@@ -103,17 +103,56 @@ fn index_changed_files(
 struct WorkspaceEntry {
     root: WorkspaceRoot,
     allow_owner_write: bool,
+    scan: Arc<Mutex<ScanState>>,
+}
+
+// One queue per registration. Catalog scans already persist all pending work.
+// Coalesce incremental requests without retaining another copy of a large catalog.
+#[derive(Default, Debug)]
+enum ScanState {
+    #[default]
+    Idle,
+    Running,
+    Refresh,
+    Full(Vec<FileRecord>),
+    Retired,
+}
+
+impl ScanState {
+    fn enqueue(&mut self, mode: ScanMode, files: Vec<FileRecord>, removed: &[String]) {
+        if mode == ScanMode::Full {
+            // A full rebuild may be switching embedding spaces. Even files completed
+            // by the old provider after this request must run with the new settings.
+            *self = Self::Full(files);
+        } else if let Self::Full(previous) = self {
+            // Incremental scans return all still pending rows. Keep work already
+            // finished by the old worker but prefer the latest revision on conflicts.
+            let removed: HashSet<_> = removed.iter().collect();
+            let by_id: BTreeMap<_, _> = previous
+                .drain(..)
+                .filter(|file| !removed.contains(&file.file_id))
+                .chain(files)
+                .map(|file| (file.file_id.clone(), file))
+                .collect();
+            previous.extend(by_id.into_values());
+        } else {
+            *self = Self::Refresh;
+        }
+    }
 }
 
 struct BgScanGuard {
-    active: Arc<Mutex<HashSet<String>>>,
-    workspace_id: String,
+    queue: Arc<Mutex<ScanState>>,
+    armed: bool,
 }
 
 impl Drop for BgScanGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active.lock() {
-            guard.remove(&self.workspace_id);
+        if self.armed {
+            let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(*state, ScanState::Retired) {
+                *state = ScanState::Idle;
+            }
         }
     }
 }
@@ -158,7 +197,6 @@ pub struct Daemon {
     policy: Arc<SecurityPolicy>,
     workspaces: RwLock<BTreeMap<String, WorkspaceEntry>>,
     watcher: OnceLock<Arc<WatcherHandle>>,
-    active_bg_scans: Arc<Mutex<HashSet<String>>>,
     deferred_startup_workspaces: Vec<String>,
     managed_bridge: Option<String>,
 }
@@ -215,6 +253,7 @@ impl Daemon {
                         WorkspaceEntry {
                             root,
                             allow_owner_write: settings.allow_owner_write,
+                            scan: Arc::default(),
                         },
                     );
                 }
@@ -276,7 +315,6 @@ impl Daemon {
             policy,
             workspaces: RwLock::new(workspaces),
             watcher: OnceLock::new(),
-            active_bg_scans: Arc::new(Mutex::new(HashSet::new())),
             deferred_startup_workspaces,
             managed_bridge: config
                 .managed_embedding
@@ -345,20 +383,21 @@ impl Daemon {
         workspace_id: &str,
         mode: ScanMode,
     ) -> Result<WorkspaceScanResult, DaemonError> {
-        let (entry, outcome) = {
-            // Keep registration stable until the catalog scan finishes so that a scan
-            // cannot recreate a workspace that was just removed.
-            let workspaces = self.workspaces.read().ok();
-            let entry = workspaces
-                .as_ref()
-                .and_then(|map| map.get(workspace_id))
-                .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.to_string()))?;
-            let outcome = self.catalog.scan_workspace_detailed(&entry.root, mode)?;
-            for file_id in &outcome.removed_file_ids {
-                self.index.remove_file(file_id)?;
-            }
-            (entry.clone(), outcome)
-        };
+        let workspaces = self.workspaces.read().unwrap_or_else(|e| e.into_inner());
+        let entry = workspaces
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.to_string()))?;
+        let mut state = entry.scan.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = self.catalog.scan_workspace_detailed(&entry.root, mode)?;
+        for file_id in &outcome.removed_file_ids {
+            self.index.remove_file(file_id)?;
+        }
+        drop(workspaces);
+        if !matches!(*state, ScanState::Idle) {
+            state.enqueue(mode, outcome.changed_files, &outcome.removed_file_ids);
+            return Ok(outcome.result);
+        }
 
         let has_rich_docs = outcome
             .changed_files
@@ -385,23 +424,9 @@ impl Daemon {
                 index_changed_files(&self.catalog, &self.index, &entry.root, sync_batch, false)?;
             }
 
-            let already_running = self
-                .active_bg_scans
-                .lock()
-                .map(|mut set| !set.insert(entry.root.workspace_id.clone()))
-                .unwrap_or(false);
-            if already_running {
-                eprintln!(
-                    "savaletd: 工作区 {} 后台索引正在进行中（待处理 {} 个文件），跳过重复派发",
-                    entry.root.workspace_id,
-                    async_rest.len()
-                );
-                return Ok(outcome.result);
-            }
-
             let bg_catalog = Arc::clone(&self.catalog);
             let bg_index = Arc::clone(&self.index);
-            let bg_active = Arc::clone(&self.active_bg_scans);
+            let queue = Arc::clone(&entry.scan);
             let bg_root = entry.root.clone();
             let mut bg_files = async_rest.to_vec();
             // 优先索引体积较小的笔记/文档，避免单个超大 PDF 或表格阻塞其余数百个文件。
@@ -416,28 +441,56 @@ impl Daemon {
                 bg_count
             );
             let thread_name = format!("savalet-idx-{}", bg_root.workspace_id);
-            let ws_id_for_guard = bg_root.workspace_id.clone();
-            let spawn_result = std::thread::Builder::new().name(thread_name).spawn(move || {
-                let _guard = BgScanGuard {
-                    active: bg_active,
-                    workspace_id: ws_id_for_guard,
-                };
-                match index_changed_files(&bg_catalog, &bg_index, &bg_root, &bg_files, true) {
-                    Ok((ok, skipped, failed)) => eprintln!(
-                        "savaletd: 工作区 {} 后台索引完成：成功 {}，跳过 {}，失败 {}",
-                        bg_root.workspace_id, ok, skipped, failed
-                    ),
-                    Err(err) => eprintln!(
-                        "savaletd: 工作区 {} 后台索引异常中止：{}",
-                        bg_root.workspace_id, err
-                    ),
-                }
-            });
-            if spawn_result.is_err() {
-                if let Ok(mut set) = self.active_bg_scans.lock() {
-                    set.remove(&entry.root.workspace_id);
-                }
-            }
+            std::thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || {
+                    let mut guard = BgScanGuard {
+                        queue: Arc::clone(&queue),
+                        armed: true,
+                    };
+                    loop {
+                        match index_changed_files(&bg_catalog, &bg_index, &bg_root, &bg_files, true)
+                        {
+                            Ok((ok, skipped, failed)) => eprintln!(
+                                "savaletd: 工作区 {} 后台索引完成：成功 {}，跳过 {}，失败 {}",
+                                bg_root.workspace_id, ok, skipped, failed
+                            ),
+                            Err(err) => eprintln!(
+                                "savaletd: 工作区 {} 后台索引异常中止：{}",
+                                bg_root.workspace_id, err
+                            ),
+                        }
+                        // Test for queued work and release ownership under the same lock.
+                        let mut next = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        match &mut *next {
+                            ScanState::Refresh => {
+                                bg_files =
+                                    match bg_catalog.list_pending_files(&bg_root.workspace_id) {
+                                        Ok(files) => files,
+                                        Err(err) => {
+                                            eprintln!("savaletd: 读取待处理索引失败：{err}");
+                                            *next = ScanState::Idle;
+                                            guard.armed = false;
+                                            return;
+                                        }
+                                    };
+                            }
+                            ScanState::Full(files) => bg_files = std::mem::take(files),
+                            _ => {
+                                if !matches!(*next, ScanState::Retired) {
+                                    *next = ScanState::Idle;
+                                }
+                                guard.armed = false;
+                                return;
+                            }
+                        }
+                        *next = ScanState::Running;
+                        drop(next);
+                        bg_files.sort_by_key(|file| file.size_bytes);
+                    }
+                })
+                .map_err(IndexError::Io)?;
+            *state = ScanState::Running;
         }
 
         Ok(outcome.result)
@@ -656,11 +709,15 @@ impl Daemon {
                     eprintln!("savaletd: 文件监听警告 {workspace_id}: {err}");
                 }
             }
+            if let Some(old) = map.get(&workspace_id) {
+                *old.scan.lock().unwrap_or_else(|e| e.into_inner()) = ScanState::Retired;
+            }
             map.insert(
                 workspace_id.clone(),
                 WorkspaceEntry {
                     root,
                     allow_owner_write: params.allow_owner_write,
+                    scan: Arc::default(),
                 },
             );
         }
@@ -683,7 +740,9 @@ impl Daemon {
         let file_ids = {
             let mut map = self.workspaces.write().unwrap();
             let file_ids = self.catalog.purge_workspace(&workspace_id)?;
-            map.remove(&workspace_id);
+            if let Some(old) = map.remove(&workspace_id) {
+                *old.scan.lock().unwrap_or_else(|e| e.into_inner()) = ScanState::Retired;
+            }
             if let Some(watcher) = self.watcher.get() {
                 if let Err(err) = watcher.unregister(&workspace_id) {
                     eprintln!("savaletd: 停止文件监听失败 {workspace_id}: {err}");
@@ -824,5 +883,96 @@ impl DaemonError {
             DaemonError::Index(_) => Some(PolicyReasonCode::PolicyError),
             DaemonError::Serialization(_) => Some(PolicyReasonCode::PolicyError),
         }
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+    use savalet_index::ParsedContent;
+    use std::{
+        fs,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    struct HeldParser(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+
+    impl DocumentParser for HeldParser {
+        fn fingerprint(&self) -> &str {
+            "test:overlap"
+        }
+        fn parse(&self, _: &str, _: &str, _: &[u8]) -> Result<ParsedContent, IndexError> {
+            self.0.send(()).unwrap();
+            self.1
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(ParsedContent {
+                text: "held text".into(),
+                parser_used: "test".into(),
+                warnings: vec![],
+            })
+        }
+    }
+
+    #[test]
+    fn overlapping_full_and_incremental_scans_drain_without_a_manual_rescan() {
+        let temp =
+            std::env::temp_dir().join(format!("savalet-overlap-{}", getrandom::u64().unwrap()));
+        let docs = temp.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("ready.md"), "ready").unwrap();
+        fs::write(docs.join("hold.pdf"), vec![b'x'; 256]).unwrap();
+        let path = temp.join("config.yaml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+ipc:
+  endpoint: http://127.0.0.1:0
+storage:
+  sqlite_path: '{}/store.db'
+workspaces:
+  - id: demo
+    path: '{}'
+    visibility: 'ws:demo'
+    default_depth: deep-index
+"#,
+                temp.display(),
+                docs.display()
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&path, None).unwrap();
+        let (paused, wait) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let daemon = Daemon::new_with_parser(
+            &config,
+            Arc::new(SecurityPolicy::default()),
+            None,
+            Some(Arc::new(HeldParser(paused, Mutex::new(held)))),
+        )
+        .unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        let pending = || daemon.catalog.list_pending_files("demo").unwrap();
+        assert_eq!(pending().len(), 1);
+        daemon.scan_workspace("demo", ScanMode::Full).unwrap();
+        assert_eq!(pending().len(), 2);
+        fs::write(docs.join("late.md"), "late").unwrap();
+        daemon
+            .scan_workspace("demo", ScanMode::Incremental)
+            .unwrap();
+        release.send(()).unwrap();
+        let started = Instant::now();
+        let queue = daemon.workspaces.read().unwrap()["demo"].scan.clone();
+        while !matches!(*queue.lock().unwrap(), ScanState::Idle) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pending().is_empty());
+        drop(daemon);
+        fs::remove_dir_all(temp).unwrap();
     }
 }

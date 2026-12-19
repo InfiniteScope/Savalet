@@ -1,3 +1,4 @@
+import { exactReference, orderEvidence, containsReference } from "@savalet/contracts";
 import type { Evidence } from "@savalet/contracts";
 import { sanitizeProtocolError } from "@savalet/llm-gateway";
 
@@ -270,7 +271,8 @@ export async function rerankEvidences(
   const { target, query, hits, top_k } = options;
   const fetchImpl = options.fetch_impl ?? globalThis.fetch;
   const safeTopK = Math.max(1, Math.min(50, Math.floor(top_k)));
-  const original = [...hits];
+  const original = orderEvidence(query, hits);
+  const reference = exactReference(query);
 
   if (!target || !target.base_url.trim() || !target.model_id.trim()) {
     return {
@@ -301,7 +303,7 @@ export async function rerankEvidences(
     };
   }
 
-  if (original.length <= 1) {
+  if (original.length <= 1 || (reference && original.some(hit => containsReference(hit, reference)))) {
     return {
       hits: original.slice(0, safeTopK),
       reranked: false,
@@ -383,7 +385,6 @@ export async function rerankEvidences(
 
     const rerankedHits: Evidence[] = [...parsed.scores.entries()]
       .sort((a, b) => b[1] - a[1] || a[0] - b[0])
-      .slice(0, safeTopK)
       .map(([idx, relevanceScore]) => {
         const hit = original[idx]!;
         const prevBreakdown = hit.score_breakdown;
@@ -407,7 +408,7 @@ export async function rerankEvidences(
       });
 
     return {
-      hits: rerankedHits,
+      hits: orderEvidence(query, [...rerankedHits, ...original.filter((_,i) => !parsed.scores.has(i))]).slice(0, safeTopK),
       reranked: true,
       status: {
         configured: true,

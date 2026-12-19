@@ -303,7 +303,7 @@ export function ComposerBar({
                     type="button"
                     className="v2-composer-btn"
                     disabled={uploadingAttachment || streaming}
-                    title="上传本机文件作为本轮参考资料（PDF/DOCX/PPTX/XLSX/MD/代码等）"
+                    title="上传图片或文档（PNG、JPEG、WebP 图片需视觉模型，每张最多 5 MiB）"
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <PlusIcon width={15} height={15} />

@@ -2133,12 +2133,12 @@ export async function createSavaletServer(
       }
     }
 
-    const body = await readJsonBody(req, CHAT_BODY_LIMIT);
+    const body = await readJsonBody(req, owner ? 384 * 1024 : CHAT_BODY_LIMIT);
     if (!body.ok || !body.value) {
       sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       return;
     }
-    const message = readMessage(body.value.message);
+    const message = readMessage(body.value.message, owner ? 64_000 : 4000);
     if (!message) {
       sendFailure(res, 400, "INVALID_MESSAGE");
       return;
@@ -2304,6 +2304,31 @@ export async function createSavaletServer(
       ? createRerankExecutor()
       : undefined;
 
+    let imageGateway: LlmGateway | undefined;
+    let resolvedAttachments: StoredAttachmentWithText[] = [];
+    if (owner && Array.isArray(body.value.attachment_ids) && body.value.attachment_ids.length > 0) {
+      const ids = body.value.attachment_ids.filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0,
+      );
+      resolvedAttachments = attachmentStore.getMany(ids);
+      if (resolvedAttachments.length !== new Set(ids).size || ids.length !== body.value.attachment_ids.length) {
+        sendFailure(res, 400, "ATTACHMENT_UNAVAILABLE", { detail: "附件已过期或超过 5 个，请重新上传。" });
+        return;
+      }
+    }
+    const images = resolvedAttachments.flatMap(item => item.image ? [item.image] : []);
+    if (images.length && !options.llm && modelRegistry.getRoutingSummary().configured) {
+      // Freeze the user's selection for the turn. Do not silently switch providers
+      // or send an image to a secondary classifier/summary/profile model.
+      const target = pinnedModelId ? modelRegistry.resolvePinnedLlmTarget(pinnedModelId)
+        : modelRegistry.resolveLlmTarget(interactionMode === "work" ? "main" : "fast", modelOverride);
+      if (!target?.capabilities?.vision) {
+        sendFailure(res, 400, "VISION_MODEL_REQUIRED", { detail: "请先选择支持图片的模型，或移除图片。" });
+        return;
+      }
+      imageGateway = createSingleTargetGateway(target);
+    }
+
     // SSE 必须在校验通过后立即建流，避免模型耗时期间浏览器只能干等。
     if (stream) {
       startSse(res);
@@ -2350,12 +2375,7 @@ export async function createSavaletServer(
     }
 
     // G2: 解析本轮主人主动上传的临时附件（访客忽略；放进独立 attachments_context 由编排器放入 user/dynamic 数据段，严禁混入 system 角色）
-    let resolvedAttachments: StoredAttachmentWithText[] = [];
-    if (owner && Array.isArray(body.value.attachment_ids) && body.value.attachment_ids.length > 0) {
-      const ids = body.value.attachment_ids.filter(
-        (id): id is string => typeof id === "string" && id.trim().length > 0,
-      );
-      resolvedAttachments = attachmentStore.getMany(ids);
+    if (resolvedAttachments.length) {
       const attBlock = formatAttachmentsForPrompt(resolvedAttachments);
       if (attBlock.length > 0) {
         ctx.session_window = {
@@ -2457,6 +2477,7 @@ export async function createSavaletServer(
         allowWorkEscalation = false;
       }
     }
+    if (imageGateway) effectiveLlm = imageGateway;
     const learnFromExchange = owner && permissionMode !== "read_only" &&
       (!requestedPartitionId || !!selectedPartition) && activeHarness.safety.auto_extract_profile_drafts &&
       resolvedAttachments.length === 0;
@@ -2521,7 +2542,7 @@ export async function createSavaletServer(
         }
         const loopScopes = new Set(loopCtx.viewer.visible_scopes);
         const writableWorkspaces = config.workspaces.filter((ws) => {
-          if (!isWorkspaceOwnerWritable(ws)) return false;
+          if (!isWorkspaceOwnerWritable(ws) || (loopCtx.location?.workspace_id && ws.id !== loopCtx.location.workspace_id)) return false;
           const writeScope = noteScopeForWorkspace(config, ws.id);
           return writeScope !== null && loopScopes.has(writeScope);
         });
@@ -2530,7 +2551,7 @@ export async function createSavaletServer(
           ({ id }) => `${id} (scope: ${noteScopeForWorkspace(config, id)})`,
         );
         const defaultTarget = writableWorkspaces.some(({ id }) => id === DEFAULT_NOTES_WORKSPACE_ID)
-          ? `默认可写笔记产出工作区为 ${DEFAULT_NOTES_WORKSPACE_ID}。`
+          ? `仅未指定位置的个人笔记可默认写在 ${DEFAULT_NOTES_WORKSPACE_ID}。项目交付必须使用选中的工作区，禁止改写成笔记。`
           : "";
         const writeGuidance = permissionMode === "auto_write"
           ? "本轮已启用 auto_write（自动写入·免确认），符合条件的写入会自动执行并记录审计日志。"
@@ -2561,6 +2582,7 @@ export async function createSavaletServer(
         return [...notes, ...guidance];
       },
       ...(effectiveLlm ? { llm: effectiveLlm } : {}),
+      ...(images.length ? { images } : {}),
       allowWorkEscalation,
       userProfile: effectiveUserProfile,
       ...(owner && activePartitionScope?.startsWith("ws:") ? { selectedProfileScope: activePartitionScope } : {}),

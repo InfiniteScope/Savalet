@@ -1,5 +1,6 @@
 /** Loopback-only core contract & real extension lifecycle. No personal configuration. */
 import assert from "node:assert/strict";
+import { evaluationBinary } from "./evaluation-index.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { request } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -11,7 +12,7 @@ import { pathToFileURL } from "node:url";
 import { createCoreClient } from "@savalet/contracts";
 
 const root = resolve(import.meta.dirname, "../..");
-const binary = join(root, "target/release", process.platform === "win32" ? "savaletd.exe" : "savaletd");
+const binary = evaluationBinary();
 const dir = mkdtempSync(join(root, "target", "core-test-"));
 const large = process.argv.includes("--large");
 const admin = randomUUID(), client = randomUUID(), owner = randomUUID();

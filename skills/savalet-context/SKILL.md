@@ -50,7 +50,7 @@ savalet export-pack --partition Harness-Paper --out ./savalet-context-pack
 
 ### 通道 B：MCP 工具（stdio 自动拉起 + 离线直读 SQLite 兜底 / Streamable HTTP）
 
-解释概念、给方案、写代码或长文时，如有 `prefs` 的 `savalet_get_user_profile`，先以 `query` 传入任务主题和本轮要求。仅用相关偏好，不复述画像。跳过简单计算、问候和用户明确要求不用画像的场合。无需发送密钥、路径或原文。工具出错时直接完成任务。已通过 `savalet_brief` 取得偏好时无需重复读取。
+涉及上次决定、已有资料或项目约定时，先用 `savalet_brief` 查询必要关键词，核对生效版本与出处。只查事实或用户不希望读取画像时设置 `include_profile=false`。用户拒绝本地检索或工具时跳过。其他解释概念、给方案、写代码或长文的任务，如有 `savalet_get_user_profile`，先以 `query` 传入任务主题和本轮要求。仅用相关偏好，不复述画像。跳过简单计算、问候和用户明确要求不用画像的场合。无需发送密钥、路径或原文。工具出错时直接完成任务。已通过 `savalet_brief` 取得偏好时无需重复读取。
 
 需要检索知识库时，按任务使用以下工具。
 1. `savalet_brief`：单跳获取证据片段（带 `doc_id`）、关联知识批注（带漂移标记）与分域用户画像；

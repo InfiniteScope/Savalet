@@ -77,6 +77,18 @@ export function patchSource(ctx: RequestContext): ToolCall | undefined {
   return { call_id: "read_before_edit", tool_name: "workspace.read_file", arguments: { workspace_id, rel_path: entry.path } };
 }
 
+// Only a self-contained review of one literal path qualifies for a single read.
+// A general repo review still needs navigation, cross-references and multiple calls.
+export function reviewSource(ctx: RequestContext): ToolCall | undefined {
+  const workspace_id = singleWorkspace(ctx);
+  const head = /^(?:请你?|帮我|麻烦|直接|\s)*(?:审查|评审|审阅|(?:review|audit)\s+)\s*(?:(?:当前)?(?:仓库|工作区|项目)[里的中]*\s*)?/i;
+  const text = ctx.message.trim();
+  if (!workspace_id || !head.test(text) || /不要读|别读|禁止|涉及|依赖|调用方|测试|其他文件|跨文件|修复|修改为|修改成|https?:|(?:do not|don't) read|dependenc|callers|tests/i.test(text)) return;
+  const file = takePath(text.replace(head, ""));
+  if (!file || TEXT_FILE.test(file.tail)) return;
+  return { call_id: "review_source", tool_name: "workspace.read_file", arguments: { workspace_id, rel_path: file.path } };
+}
+
 export function initialReads(ctx: RequestContext): ToolCall[] | undefined {
   const text = ctx.message.trim();
   const workspace = ctx.location?.workspace_id;

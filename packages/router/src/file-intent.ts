@@ -6,11 +6,59 @@ const EDIT = /^(?:(?:修改|改下|改一下|编辑|更新|修订|修正|替换|
 const REPLACEMENT = /(?:替换|换|改|修改|修订|更新|调整|设置|重写|保存)(?:一下)?(?:为|成|到)|(?:末尾|最后|开头|里面?|中|后面?|前面?)\s*(?:加上?|补上|添加|追加|插入|写入)|\b(?:replace|change|append|add)\b/i;
 
 // Restrict only this turn. A positive phrase never grants rights.
-export function declinesFileChanges(message: string): boolean {
-  return /(?:不要|不用|不许|禁止|无需|先不|别|不需要|不允许|不必)\s*(?:直接|实际|真的|帮我|再|去|给我|执行|进行|做任何|做)?\s*(?:改|修改|变更|替换|编辑|覆盖|写(?:入|回|文件|到|盘|任何|[\s。！,，]|$)|落盘|新建|创建|追加|保存|动(?:原|这个|任何|我的|文件|代码|工作区|\s))/m.test(message) ||
+function hasRefusal(message: string): boolean {
+  return /(?:不要|不用|不许|禁止|无需|先不|别|不需要|不允许|不必)\s*(?:直接|实际|真的|帮我|再|去|给我|执行|进行|做任何|做)?\s*(?:改|修改|变更|替换|编辑|覆盖|写(?:入|回|文件|到|盘|任何|[\s。！,，]|$)|落盘|新建|创建|追加|保存|动(?:原|其他|其它|这个|任何|我的|文件|代码|工作区|\s))/m.test(message) ||
     /(?:不要|别|不许|禁止|先不)(?:把|将|对|在)[^。！？\n，,]{1,80}(?:改成|修改|换成|覆盖|写入|保存|追加)/.test(message) ||
     /(?:只读|仅查看|只看)(?:模式|操作|检查|分析|文件|一下)?(?:[，,。！!?？；;\s]|$)|(?:只|仅)(?:给|提供|展示|输出)(?:我|出)?(?:修改)?(?:建议|方案|思路|补丁|diff)/i.test(message) ||
     /\b(?:don['’]t|do not|never|without)\s+(?:actually\s+)?(?:edit|writ|chang|modif|sav|patch|creat|updat)|\bread[- ]only\b|\bno (?:edits?|changes?|writes?)\b/i.test(message);
+}
+
+// A mixed instruction can narrow an already authorized patch to explicitly
+// named source types or paths. Unresolved or global refusals stay read-only.
+const SOURCE_TYPES = new Map([
+  ["typescript", ["ts", "tsx"]], ["javascript", ["js", "jsx", "mjs", "cjs"]],
+  ["python", ["py"]], ["rust", ["rs"]], ["java", ["java"]], ["go", ["go"]],
+]);
+
+export function patchRestriction(message: string): ((path: string) => boolean) | "read_only" | undefined {
+  if (!hasRefusal(message)) return;
+  if (message.length > 4000) return "read_only";
+  const parts = message.split(/[，,。！？；;!\n]|\.(?=\s|$)/).map(p => p.trim()).filter(Boolean);
+  const names = new Set<string>();
+  const extensions = new Set<string>();
+  const excluded = new Set<string>();
+  let docsProtected = false;
+  for (const part of parts) {
+    const phrase = part.replace(/[\x60“”"]/g, "").toLowerCase().replace(/\\/g, "/");
+    if (hasRefusal(phrase)) {
+      const obj = phrase.match(/^(?:(?:do not|don't|never)\s+(?:edit|modify|change|update|patch)\s+(?:the\s+)?|(?:不要|别|禁止)(?:修改|编辑|改动|更新)\s*)(.+)$/)?.[1];
+      if (!obj) return "read_only";
+      if (/^(?:requirements?|documentation|readme|specification|需求文档|说明文档|文档)$/.test(obj)) {
+        docsProtected = true;
+      } else if (/^[\p{L}\p{N}_./-]+\.[a-z0-9]+$/u.test(obj)) {
+        excluded.add(obj.split("/").pop()!);
+      } else return "read_only";
+      continue;
+    }
+    const target = phrase.replace(/^(?:please\s+|请|帮我)/, "").match(/^(?:(?:edit|modify|change|fix|update|patch)\s+|(?:修改|修复|更新|编辑)\s*)(.+)$/)?.[1];
+    if (!target) continue;
+    const type = target.match(/^(?:(?:the )?(?:existing )?([a-z]+) (?:source )?files?(?: in place)?|(?:现有的?)?\s*([a-z]+)\s*(?:源码|源文件|文件))$/);
+    if (type) {
+      for (const ext of SOURCE_TYPES.get(type[1] ?? type[2]!) ?? []) extensions.add(ext);
+    } else if (/^[\p{L}\p{N}_./-]+\.[a-z0-9]+$/u.test(target)) names.add(target);
+  }
+  if ((!docsProtected && !excluded.size) || (!extensions.size && !names.size)) return "read_only";
+  return (path) => {
+    const normalized = path.toLowerCase().replace(/\\/g, "/");
+    const file = normalized.split("/").pop()!;
+    if (!file || excluded.has(file) || /(?:^|\/)\.\.?(?:\/|$)/.test(normalized)) return false;
+    if (docsProtected && /(?:^|\/)(?:docs?|readme|requirements?|specification)(?:[./_-]|$)|\.(?:mdx?|txt|rst|pdf|docx?)$/i.test(normalized)) return false;
+    return names.has(normalized) || (file.includes(".") && extensions.has(file.split(".").pop()!));
+  };
+}
+
+export function declinesFileChanges(message: string): boolean {
+  return patchRestriction(message) === "read_only";
 }
 
 export function isFileEditQuestion(message: string): boolean {

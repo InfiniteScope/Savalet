@@ -10,6 +10,8 @@ import {
 import {
   USER_PROFILE_CATEGORIES,
   createResilientSavaletdClient,
+  orderEvidence,
+  searchWithReference,
   formatOutlineMarkdown,
   resolveDocumentOutline,
   type AnnotationKind,
@@ -247,15 +249,15 @@ function createExecutor(
     if (!decision.allowed) return toolError(decision.reason_code);
 
     try {
-      const result = await options.ipc.searchIndex({
+      const result = await searchWithReference(options.ipc, {
         visible_scopes: allowedScopes,
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         query,
         mode,
         top_k: topK,
       });
-      const hits = (Array.isArray(result.hits) ? result.hits : [])
-        .filter((hit) => isUsableEvidence(hit, allowedScopes))
+      const hits = orderEvidence(query, (Array.isArray(result.hits) ? result.hits : [])
+        .filter((hit) => isUsableEvidence(hit, allowedScopes)))
         .map((hit) => sanitizeEvidence(hit));
       return textResult({ hits, count: hits.length, visible_scopes: allowedScopes });
     } catch {

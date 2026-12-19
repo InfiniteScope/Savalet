@@ -1,3 +1,4 @@
+import { planWork } from "./work-plan.ts";
 import type {
   Answer,
   Evidence,
@@ -423,7 +424,7 @@ export async function tryGenerate(
   };
 
   try {
-    const response = await Promise.race([
+    let response = await Promise.race([
       llm.generate(envelope, budget, wrappedOptions),
       watchdogPromise,
     ]);
@@ -432,6 +433,28 @@ export async function tryGenerate(
       return null;
     }
     meter.record(response.usage);
+    // Never replay a tool request, partial answer or cancellation. One bounded retry
+    // shares the caller's watchdog and explicit output limit, including in SSE mode.
+    if (!response.text.trim() && !response.tool_calls?.length &&
+        (response.output_truncated || (response.reasoning?.trim() && response.usage.output_tokens >= budget.max_output_tokens))) {
+      warnings.push("REASONING_LIMIT_RETRY");
+      touchWatchdog();
+      response = await Promise.race([
+        llm.generate({
+          ...envelope,
+          dynamic_suffix: [...envelope.dynamic_suffix, "上一轮在思考阶段达到输出上限。请精简推理，优先给出结论或必要的工具调用，给正文留足空间。"],
+        }, budget, { ...wrappedOptions, reasoning_effort: "low" }),
+        watchdogPromise,
+      ]);
+      meter.record(response.usage);
+      if (options.signal?.aborted) { warnings.push("ABORTED"); return null; }
+    }
+    if (response.output_truncated) {
+      warnings.push("OUTPUT_TRUNCATED");
+      if (!response.text.trim() && !response.tool_calls?.length) {
+        throw new LlmGatewayError("OUTPUT_BUDGET_EXCEEDED", "模型在生成正文前用完了输出额度。请降低推理强度或提高单次输出上限。");
+      }
+    }
     return response;
   } catch (error) {
     const code = error instanceof LlmGatewayError ? error.code : errorCode(error);
@@ -524,15 +547,20 @@ export function sanitizeReasoning(reasoning: string | undefined, maxChars = 8000
 export function applyHarnessBudget(
   decision: RouteDecision,
   harness: OrchestratorDeps["harnessConfig"],
+  ctx?: RequestContext,
 ): RouteDecision {
-  if (!harness || decision.budget.model_tier === "none") return decision;
-  const { max_agent_steps, max_output_tokens, step_timeout_sec } = harness;
+  if (decision.budget.model_tier === "none") return decision;
+  const { max_agent_steps, max_output_tokens, step_timeout_sec } = harness ?? {};
   const budget = { ...decision.budget };
-  if (decision.route === "AGENT_LOOP" && max_agent_steps !== undefined && Number.isFinite(max_agent_steps)) {
-    budget.max_steps = Math.max(2, Math.min(12, Math.round(max_agent_steps)));
+  if (decision.route === "AGENT_LOOP") {
+    if (max_agent_steps !== undefined && Number.isFinite(max_agent_steps) && max_agent_steps > 0) {
+      budget.max_steps = Math.max(2, Math.min(32, Math.round(max_agent_steps)));
+    } else if (ctx?.viewer.role === "owner") {
+      budget.max_steps = planWork(ctx.message).steps;
+    }
   }
   if (max_output_tokens !== undefined && Number.isFinite(max_output_tokens) && max_output_tokens >= 1024) {
-    budget.max_output_tokens = Math.min(16384, Math.round(max_output_tokens));
+    budget.max_output_tokens = Math.min(65536, Math.round(max_output_tokens));
   }
   if (step_timeout_sec !== undefined && Number.isFinite(step_timeout_sec) && step_timeout_sec >= 15) {
     budget.timeout_ms = Math.min(180_000, Math.round(step_timeout_sec) * 1000);
@@ -648,7 +676,11 @@ export async function generateWithTrace(
   budget: RouteDecision["budget"],
   meter: UsageMeter,
   warnings: string[],
-  { deferTextForToolCall = false, ...options }: GatewayRequestOptions & { deferTextForToolCall?: boolean } = {},
+  { deferTextForToolCall = false, acceptText, ...options }: GatewayRequestOptions & {
+    deferTextForToolCall?: boolean;
+    /** Validate a pending file operation before exposing a completion claim over SSE. */
+    acceptText?: (text: string) => boolean;
+  } = {},
   onError?: (detail: LlmFailureDetail) => void,
 ): Promise<GatewayResponse | null> {
   const harnessRules = buildHarnessInstructionRules(deps.harnessConfig);
@@ -659,7 +691,7 @@ export async function generateWithTrace(
           stable_prefix: [...envelope.stable_prefix, ...harnessRules],
         }
       : envelope;
-  const effectiveOptions = { ...options, signal: deps.signal && options.signal
+  const effectiveOptions = { ...(deps.images ? { images: deps.images } : {}), ...options, signal: deps.signal && options.signal
     ? AbortSignal.any([deps.signal, options.signal])
     : deps.signal ?? options.signal };
   const { temperature, reasoning_effort } = deps.harnessConfig ?? {};
@@ -728,10 +760,10 @@ export async function generateWithTrace(
         } else {
           // 正文开始时思考阶段即结束，前端可以立即收起思考面板。
           finishThinking();
-          if (deferTextForToolCall && !flushedDeferred) {
+          if (acceptText || (deferTextForToolCall && !flushedDeferred)) {
             deferredText.push(chunk.delta);
             deferredChars += chunk.delta.length;
-            if (deferredChars > DEFER_TEXT_THRESHOLD) {
+            if (!acceptText && deferredChars > DEFER_TEXT_THRESHOLD) {
               flushedDeferred = true;
               for (const pending of deferredText) onTrace({ type: "text_delta", text: pending });
               deferredText.length = 0;
@@ -751,7 +783,7 @@ export async function generateWithTrace(
   }
   finishThinking();
   if (
-    response && !flushedDeferred && deferredText.length > 0 &&
+    response && !flushedDeferred && deferredText.length > 0 && (!acceptText || acceptText(response.text)) &&
     !response.tool_calls?.some((call) => options.tools?.some((tool) => tool.name === call.tool_name))
   ) {
     for (const chunk of deferredText) onTrace({ type: "text_delta", text: chunk });

@@ -218,10 +218,17 @@ function readNote(
 }
 
 function applyPatch(text: string, args: NotePatchArgs): string {
-  const at = text.indexOf(args.target_text);
+  // read_file presents LF. Match in the file's own convention without
+  // rewriting untouched bytes or making mixed-EOL matches ambiguous.
+  const crlf = text.includes("\r\n") && !/(?:^|[^\r])\n|\r(?!\n)/.test(text);
+  const native = (part: string) => crlf ? part.replace(/\r?\n/g, "\r\n") : part;
+  const target = native(args.target_text);
+  const replacement = native(args.replacement_text);
+  if (target === replacement) throw new PatchError("INVALID_ARGUMENTS", "denied");
+  const at = text.indexOf(target);
   if (at < 0) throw new PatchError("TARGET_NOT_FOUND");
-  if (text.indexOf(args.target_text, at + 1) >= 0) throw new PatchError("TARGET_AMBIGUOUS");
-  const updated = text.slice(0, at) + args.replacement_text + text.slice(at + args.target_text.length);
+  if (text.indexOf(target, at + 1) >= 0) throw new PatchError("TARGET_AMBIGUOUS");
+  const updated = text.slice(0, at) + replacement + text.slice(at + target.length);
   if (Buffer.byteLength(updated) > MAX_NOTE_BYTES) throw new PatchError("CONTENT_TOO_LARGE", "denied");
   return updated;
 }

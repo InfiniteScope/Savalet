@@ -1,3 +1,4 @@
+import { currentTimeQuestion } from "@savalet/router";
 import type { Evidence, RequestContext } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import { reviewEvidenceSummaries } from "../review.ts";
@@ -58,6 +59,12 @@ export async function handleDirectQuery(
 ): Promise<RouteOutcome> {
   const scopes = effectiveVisibleScopes(ctx);
   const workspaceId = ctx.location?.workspace_id;
+  if (currentTimeQuestion.test(ctx.message)) {
+    const instant = new Date(ctx.received_at);
+    const when = Number.isFinite(instant.getTime()) ? instant : new Date(deps.now?.() ?? Date.now());
+    return { text: when.toLocaleString("zh-CN", { dateStyle:"full", timeStyle:"medium" }),
+      evidence_ids: [], content_version:"none", warnings: [] };
+  }
   const intent = detectDirectIntent(ctx.message);
   const warnings: string[] = [];
 

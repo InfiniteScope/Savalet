@@ -82,6 +82,8 @@ export interface GatewayStreamDelta {
 }
 
 export interface GatewayRequestOptions {
+  /** Owner-supplied bytes for the final user turn only. Never put in text history. */
+  images?: readonly { mime: "image/png" | "image/jpeg" | "image/webp"; data: string }[];
   tools?: GatewayToolSpec[];
   tool_choice?: "auto" | "none";
   temperature?: number;
@@ -211,6 +213,7 @@ export function createActivityTimeoutController(
 }
 
 export interface GatewayResponse {
+  output_truncated?: boolean;
   text: string;
   usage: AnswerUsage;
   /** 仅在模型请求调用工具时存在。 */
@@ -349,7 +352,7 @@ export function estimateEnvelopeTokens(
     }
   }
   const messageOverhead = (stable.length + history.length + dynamic.length) * 4 + 8;
-  return textTokens + toolTokens + messageOverhead;
+  return textTokens + toolTokens + messageOverhead + (options.images?.length ?? 0) * 1600;
 }
 
 export interface BudgetCheckResult {
@@ -1003,7 +1006,14 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       throw new LlmGatewayError("CONFIG_ERROR", `未配置 ${budget.model_tier} 档模型`);
     }
 
-    const messages = assembleOpenAiMessages(envelope);
+    const turns = assembleOpenAiMessages(envelope);
+    const messages = !options.images?.length ? turns : [
+      ...turns.slice(0, -1),
+      { role: "user", content: [
+        { type: "text", text: turns.at(-1)!.content },
+        ...options.images.map(image => ({ type: "image_url", image_url: { url: "data:" + image.mime + ";base64," + image.data } })),
+      ] },
+    ];
     const streaming = typeof options.onDelta === "function";
     const requestBody: Record<string, unknown> = {
       model,
@@ -1135,7 +1145,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         const finishReason =
           typeof firstChoice.finish_reason === "string" ? firstChoice.finish_reason : undefined;
         const toolCalls = parseToolCalls(message.tool_calls, Date.now(), toolCodec, finishReason);
-        if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0) {
+        if (text.length === 0 && reasoning.length === 0 && toolCalls.length === 0 && finishReason !== "length") {
           throw new LlmGatewayError("INVALID_RESPONSE", "模型响应既没有正文也没有工具调用", {
             status: response.status,
           });
@@ -1184,6 +1194,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
             cached_tokens: usage.cachedTokens,
             latency_ms: latencyMs,
           },
+          ...(finishReason === "length" ? { output_truncated: true } : {}),
           ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
           ...(reasoning.length > 0 ? { reasoning } : {}),
         };
@@ -1242,7 +1253,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       if (
         assembly.text.length === 0 &&
         assembly.reasoning.length === 0 &&
-        streamToolCalls.length === 0
+        streamToolCalls.length === 0 && assembly.finishReason !== "length"
       ) {
         throw new LlmGatewayError(
           "INVALID_RESPONSE",
@@ -1280,6 +1291,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
 
       return {
         text: assembly.text,
+        ...(assembly.finishReason === "length" ? { output_truncated: true } : {}),
         usage: {
           model_calls: 1,
           model_tier: budget.model_tier,

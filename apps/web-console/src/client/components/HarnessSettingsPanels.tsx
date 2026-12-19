@@ -456,6 +456,8 @@ const MAX_OUTPUT_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
   { value: 4096, label: "4096" },
   { value: 8192, label: "8192" },
   { value: 16384, label: "16384" },
+  { value: 32768, label: "32768" },
+  { value: 65536, label: "65536" },
 ];
 
 const TIMEOUT_OPTIONS = [30, 60, 90, 120, 180] as const;
@@ -681,33 +683,34 @@ export function OrchestrationSettingsPanel({
 
       <section className="v2-st-section">
         <div className="v2-st-section-head">
-          <h4>Agent 取证循环与推理预算</h4>
+          <h4>任务执行与推理预算</h4>
           <span className="v2-muted-hint">设置单次任务的执行步数、温度与推理强度。</span>
         </div>
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">Agent 最大取证步数</span>
+            <span className="v2-setting-label">Agent 执行步数</span>
             <span className="v2-setting-desc">
-              复杂多跳研究（AGENT_LOOP）允许连续检索、读原文与跨文档综合的步数上限（2–12）
+              最左侧为自动，按任务分配 5–20 步。也可指定 2–32 步上限，完成后提前结束。
             </span>
           </div>
           <div className="v2-slider-ctrl">
             <input
               type="range"
-              min={2}
-              max={12}
+              min={1}
+              max={32}
               step={1}
-              value={draft.max_agent_steps}
+              value={draft.max_agent_steps || 1}
               onChange={(e) =>
                 setDraft((prev) => ({
                   ...prev,
-                  max_agent_steps: Number(e.target.value),
+                  max_agent_steps: Number(e.target.value) === 1 ? 0 : Number(e.target.value),
                 }))
               }
-              aria-label="Agent 最大取证步数"
+              aria-label="Agent 执行步数"
+              aria-valuetext={draft.max_agent_steps ? draft.max_agent_steps + " 步" : "自动"}
             />
-            <span className="v2-slider-val">{draft.max_agent_steps} 步</span>
+            <span className="v2-slider-val">{draft.max_agent_steps ? draft.max_agent_steps + " 步" : "自动"}</span>
           </div>
         </div>
 
@@ -769,30 +772,32 @@ export function OrchestrationSettingsPanel({
           <div className="v2-setting-info">
             <span className="v2-setting-label">单次输出 Token 上限</span>
             <span className="v2-setting-desc">
-              限制单轮回答的最大生成长度；选「跟随路由默认」按任务类型自动分配
+              默认按任务分配，实际长度还受模型限制。
             </span>
           </div>
-          <div className="v2-seg-pills">
-            {MAX_OUTPUT_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                className={
-                  draft.max_output_tokens === opt.value ? "v2-seg-pill active" : "v2-seg-pill"
-                }
-                onClick={() => setDraft((prev) => ({ ...prev, max_output_tokens: opt.value }))}
-              >
-                {opt.label}
-              </button>
+          <select
+            className="select-input"
+            aria-label="单次输出 Token 上限"
+            value={draft.max_output_tokens}
+            onChange={(e) => {
+              const value = Number(e.currentTarget.value);
+              setDraft((prev) => ({ ...prev, max_output_tokens: value }));
+            }}
+          >
+            {!MAX_OUTPUT_OPTIONS.some(opt => opt.value === draft.max_output_tokens) && (
+              <option value={draft.max_output_tokens}>{draft.max_output_tokens}</option>
+            )}
+            {MAX_OUTPUT_OPTIONS.map(opt => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
             ))}
-          </div>
+          </select>
         </div>
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">单轮任务超时上限</span>
+            <span className="v2-setting-label">单步等待上限</span>
             <span className="v2-setting-desc">
-              Agent 多步循环的总超时上限（秒）
+              每步等待模型响应的时间，持续输出时会续期。
             </span>
           </div>
           <div className="v2-seg-pills">

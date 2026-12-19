@@ -9,6 +9,12 @@ import { createHttpSavaletdClient, type SavaletdClient } from "@savalet/contract
 
 const root = resolve(import.meta.dirname, "../..");
 
+// Windows may have target/release/savaletd.exe open in the running desktop app.
+export function evaluationBinary(explicit?: string): string {
+  const override = explicit ?? process.env.SAVALET_EVAL_BIN;
+  return override ? resolve(override) : join(root, "target", "release", process.platform === "win32" ? "savaletd.exe" : "savaletd");
+}
+
 interface EvaluationOptions {
   executable?: string;
   dir: string;
@@ -22,7 +28,7 @@ export async function withEvaluationIndex(
   options: EvaluationOptions, evaluate: (client: SavaletdClient, indexMs: number) => Promise<void>,
 ) {
   const { dir, configPath, scope, expected } = options;
-  const bin = options.executable ?? join(root, "target", "release", process.platform === "win32" ? "savaletd.exe" : "savaletd");
+  const bin = evaluationBinary(options.executable);
   let daemon: ReturnType<typeof spawn> | undefined;
   try {
     const token = randomUUID();

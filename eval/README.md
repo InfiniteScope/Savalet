@@ -7,6 +7,9 @@
 <a id="检索与-work-实测"></a>
 ## 检索、对话与 Work 实测
 
+- [Agent 交付与外部接入对照](runners/reports/agent-work-2026-12-19.md)记录文件实测、严格取证、OpenCode 和 DSH 的成对测试，以及耗时和 Token 开销。用 `pnpm eval:delivery` 验证本机交付，用 `pnpm eval:external` 运行 Windows 外部对照。两者都会调用真实模型，使用合成资料，详见报告的复现步骤。
+- 默认加载 `target/release/savaletd.exe`（Windows）。若运行中的桌面程序占用该文件，可在 PowerShell 用 `cargo build --release -p savaletd --target-dir target/eval-build`，再设置 `$env:SAVALET_EVAL_BIN=(Resolve-Path target/eval-build/release/savaletd.exe).Path`。本次的交付、外部对照、核心、向量切换和取证评测均支持该变量。
+
 - [Windows 工作台实测](runners/reports/workbench-2026-12-18.md)记录桌面端口回退与原窗口重试、首屏加载、分区列表、文件搜索、目录画像和插件交互。
 - [日常对话和外部客户端实测](runners/reports/conversation-2026-12-18.md)包含 13 道日常追问与 OpenCode、DSH 的偏好读取对照。`node eval/runners/run-chat.ts --live` 使用真实模型和合成上文，按配置计费。
 - 构建 `cargo build --offline --release -p savaletd` 后，运行 [`node eval/runners/run-embedding-switch.ts`](runners/run-embedding-switch.ts) 检查切换、重启、并发与旧库升级。使用隔离的临时目录、两个合成文档和回环测试服务。

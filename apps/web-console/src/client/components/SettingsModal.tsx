@@ -328,7 +328,7 @@ const FALLBACK_HARNESS_SETTINGS: HarnessSettingsSnapshot = {
     custom_prompt: "",
   },
   orchestration: {
-    max_agent_steps: 4,
+    max_agent_steps: 0,
     max_output_tokens: 0,
     temperature: 0.2,
     reasoning_effort: "auto",

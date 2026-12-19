@@ -3246,3 +3246,183 @@ test("a supplied observation supports reasoning without claiming access to the m
   }
   assert.equal(llm.callCount, 1);
 });
+
+test("strict refusal drops background citations without hiding partial positive answers", () => {
+  const review = (text:string) => reviewAnswer({text,route:"LOCAL_RAG",claimed_evidence_ids:["ev_pub"],
+    collected_evidence:[PUBLIC_EVIDENCE],visible_scopes:["blog-public"]});
+  for (const text of ["我没有找到相关资料。[ev_pub]","资料没有记录相关电话 [ev_pub]。","The requested value was not provided."]) {
+    assert.deepEqual(review(text).evidence_ids,[]);
+    assert.doesNotMatch(review(text).text,/ev_pub/);
+  }
+  assert.deepEqual(review("没有提供电话，但给出了算法名称 Tarjan [ev_pub]。").evidence_ids,["ev_pub"]);
+});
+
+test("exact hybrid probes use a scoped lexical match without reranking and fall back on misses", async () => {
+  for (const found of [true,false]) {
+    const modes:string[] = [];
+    let reranks = 0;
+    const ipc = makeDataset();
+    ipc.searchIndex = async input => {
+      modes.push(input.mode);
+      return {hits:!found && input.mode === "lexical" ? [] : [
+        {...PUBLIC_EVIDENCE,locator:{workspace_id:"ws_notes"},visibility:"ws:notes",title:"SA-1024",text:"SA-1024"},
+        {...PUBLIC_EVIDENCE,doc_id:"other",evidence_id:"ev_b"},
+      ], total:2, truncated:false};
+    };
+    await handleRequest({...ownerCtx("SA-1024"),strict_grounding:true},{
+      ipc,llm:new MockLlmGateway({replies:[{text:"参考 [ev_pub]"}]}),
+      harnessConfig:{enable_model_router_fallback:false},
+      rerank:async ({hits})=>{reranks++;return {hits:[...hits],reranked:true,status:{status:"applied",model:"test"}};},
+    });
+    assert.deepEqual(modes,found?["lexical"]:["lexical","hybrid"]);
+    assert.equal(reranks,0);
+  }
+});
+
+test("empty length stops get exactly one metered low-effort recovery, tool calls never replay", async()=>{
+  const {tryGenerate} = await import("./shared.ts");
+  const {UsageMeter} = await import("@savalet/llm-gateway");
+  const {budgetForRoute} = await import("@savalet/router");
+  for(const hasTools of [false,true]){
+    const requests:unknown[] = [], meter = new UsageMeter(), warnings:string[]=[];
+    const response = await tryGenerate({async generate(_input,budget,options){
+      requests.push(options?.reasoning_effort);
+      return {text:requests.length > 1 ? "完成" : "",reasoning:"思考",output_truncated:requests.length===1,
+        tool_calls:hasTools?[{call_id:"a",tool_name:"workspace.read_file",arguments:{}}]:[],
+        usage:{model_calls:1,model_tier:budget.model_tier,input_tokens:20,output_tokens:50,cached_tokens:0,latency_ms:2}};
+    }},{stable_prefix:[],dynamic_suffix:["题目"]},budgetForRoute("LOCAL_RAG"),meter,warnings,{reasoning_effort:"high"});
+    assert.deepEqual(requests,hasTools?["high"]:["high","low"]);
+    assert.equal(meter.total(0).output_tokens,hasTools?50:100);
+    if(!hasTools) assert.equal(response?.text,"完成");
+  }
+});
+
+test("adaptive budgets distinguish explicit limits and work types",async()=>{
+  const {applyHarnessBudget} = await import("./shared.ts");
+  const {budgetForRoute} = await import("@savalet/router");
+  const decision={route:"AGENT_LOOP",budget:budgetForRoute("AGENT_LOOP"),planner:"rule",reason:"fixture",needs_web:false} as const;
+  const simple=ownerCtx("读取 readme.md");
+  const coding=ownerCtx("修复当前项目中的边界错误并补充测试");
+  assert.equal(applyHarnessBudget(decision,{max_agent_steps:0},simple).budget.max_steps,5);
+  assert.equal(applyHarnessBudget(decision,{max_agent_steps:0},coding).budget.max_steps,20);
+  const limited=applyHarnessBudget(decision,{max_agent_steps:4,max_output_tokens:32768},coding);
+  assert.equal(limited.budget.max_steps,4);
+  assert.equal(limited.budget.max_output_tokens,32768);
+});
+
+test("a mixed file request cannot write a protected path, create a new file or repeat a confirmed patch", async () => {
+  const seen: string[] = [];
+  class PatchRuntime extends ToolRuntime {
+    override async invoke(_ctx: RequestContext, call: Parameters<ToolRuntime["invoke"]>[1]): Promise<ToolResult> {
+      seen.push(call.call_id);
+      return { call_id: call.call_id, status: "success", truncated: false, evidence_ids: [],
+        content: { rel_path: call.arguments.rel_path, bytes_written: 8, auto_approved: true } };
+    }
+  }
+  const patch = { tool_name: "research.patch_note", arguments: { rel_path: "config.py", target_text: "9", replacement_text: "8" }};
+  const llm = new MockLlmGateway({ replies: [{tool_calls: [
+    {...patch, call_id: "protected", arguments: { ...patch.arguments, rel_path: "manual.md" }},
+    {...patch, call_id: "create", tool_name: "local_notes.write"},
+    {...patch, call_id: "permitted"}, {...patch, call_id: "duplicate"},
+  ]}, {text:"已更新 config.py。"}] });
+  const answer = await handleRequest({ ...ownerCtx("修改 config.py，不要修改 manual.md"), interaction_mode: "work" },
+    { ipc: makeDataset(), llm, tools: new PatchRuntime() });
+  assert.deepEqual(seen, ["permitted"]);
+  assert.ok(answer.warnings.includes("DUPLICATE_WRITE_SKIPPED"));
+});
+
+test("ungrounded write success never leaks through streaming or final answer", async () => {
+  const text = "已经修复完成。" + "详细说明。".repeat(100);
+  const events: ExecutionTraceEvent[] = [];
+  const answer = await handleRequest({ ...ownerCtx("请修复当前项目中的 bug"), interaction_mode: "work" },
+    { ipc: makeDataset(), llm: { async generate(_envelope, budget, options) {
+      options?.onDelta?.({ kind: "text", delta: text });
+      return { text, usage: { model_tier: budget.model_tier, model_calls: 1, input_tokens: 100, output_tokens: 100, cached_tokens: 0, latency_ms: 1 } };
+    } }, onTrace: event => events.push(event) });
+  assert.ok(answer.warnings.includes("NO_WRITE_RECEIPT"));
+  assert.doesNotMatch(answer.text, /已经修复/);
+  assert.ok(!events.some(ev => ev.type === "text_delta" && ev.text.includes("已经修复")));
+});
+
+test("successful verified writes replace stale source observations without a redundant read", async () => {
+  const paths = { workspace_id: "ws_notes", rel_path: "lib.ts" };
+  const seen: string[] = [];
+  const read = { tool_name: "workspace.read_file", arguments: paths };
+  class VerifyRuntime extends ToolRuntime {
+    override async invoke(_ctx: RequestContext, call: Parameters<ToolRuntime["invoke"]>[1]): Promise<ToolResult> {
+      seen.push(call.call_id);
+      const write = call.tool_name === "research.patch_note";
+      return { call_id: call.call_id, status: "success", truncated: false, evidence_ids: [],
+        content: write ? { ...paths, auto_approved: true, bytes_written: 5 } : {
+          ...paths, start_line: 1, end_line: 1, total_lines: 1, content: seen.length === 1 ? "STALE" : "FRESH",
+        } };
+    }
+  }
+  const tools = new VerifyRuntime();
+  for (const name of ["workspace.read_file", "research.patch_note"]) {
+    tools.register({ name, action:"note.write", description:name,
+      resolveTarget: () => ({ scope:"ws:notes" }), execute: async () => { throw new Error("unexpected"); } });
+  }
+  const llm = new MockLlmGateway({ replies: [
+    { tool_calls: [{ ...read, call_id: "before" }] },
+    { tool_calls: [{ call_id: "edit", tool_name: "research.patch_note",
+      arguments: { ...paths, target_text: "STALE", replacement_text: "FRESH" } }] },
+    { tool_calls: [{ ...read, call_id: "redundant" }] },
+    { text: "已更新。" },
+  ] });
+  const result = await handleRequest({ ...ownerCtx("修复工作区里的逻辑错误"), interaction_mode: "work" },
+    { ipc: makeDataset(), llm, tools });
+  assert.deepEqual(seen, ["before", "edit", "verify_write_1"]);
+  assert.ok(!result.warnings.includes("WRITE_READBACK_MISMATCH"));
+  const after = llm.calls[2]!.envelope.dynamic_suffix.join("\n");
+  assert.match(after, /FRESH/);
+  assert.doesNotMatch(after, /STALE/);
+});
+
+test("repeated empty length stops end after one retry with both calls billed", async () => {
+  const { tryGenerate } = await import("./shared.ts");
+  const { UsageMeter } = await import("@savalet/llm-gateway");
+  const { budgetForRoute } = await import("@savalet/router");
+  const meter = new UsageMeter();
+  const warnings: string[] = [];
+  const result = await tryGenerate({ async generate(_input, budget) {
+    return { text: "", output_truncated: true, usage: {
+      model_calls: 1, model_tier: budget.model_tier, input_tokens: 100, output_tokens: 8192, cached_tokens: 0, latency_ms: 5,
+    } };
+  } }, { stable_prefix: [], dynamic_suffix: ["question"] }, budgetForRoute("AGENT_LOOP"), meter, warnings);
+  assert.equal(result, null);
+  assert.equal(meter.calls, 2);
+  assert.ok(warnings.includes("OUTPUT_TRUNCATED"));
+});
+
+test("a verified delivery limits repeated directory probes but allows follow-up edits", async () => {
+  const paths = { workspace_id: "ws_notes", rel_path: "result.md" };
+  const seen: string[] = [];
+  class CheckRuntime extends ToolRuntime {
+    override async invoke(_ctx: RequestContext, call: Parameters<ToolRuntime["invoke"]>[1]): Promise<ToolResult> {
+      seen.push(call.call_id);
+      const content = call.tool_name === "local_notes.write"
+        ? { ...paths, auto_approved: true, bytes_written: 2 }
+        : call.tool_name === "workspace.read_file"
+        ? { ...paths, content: "ok", start_line: 1, end_line: 1, total_lines: 1 }
+        : { files: [], total: 0 };
+      return { call_id: call.call_id, status: "success", truncated: false, evidence_ids: [], content };
+    }
+  }
+  const tools = new CheckRuntime();
+  for (const name of ["workspace.read_file", "local_notes.write", "catalog.query"]) {
+    tools.register({ name, action: "note.write", description: name,
+      resolveTarget: () => ({ scope: "ws:notes" }), execute: async () => { throw new Error("unexpected"); } });
+  }
+  const llm = new MockLlmGateway({ replies: [
+    { tool_calls: [{ call_id: "write", tool_name: "local_notes.write", arguments: { ...paths, content: "ok" } }] },
+    ...[1, 2, 3].map(i => ({ tool_calls: [{ call_id: "probe-" + i, tool_name: "catalog.query", arguments: { offset: i } }] })),
+    { text: "已完成。" },
+  ] });
+  await handleRequest({ ...ownerCtx("请创建 result.md 文件"), interaction_mode: "work" },
+    { ipc: makeDataset(), llm, tools });
+  assert.deepEqual(seen, ["write", "verify_write_1", "probe-1", "probe-2"]);
+  const names = llm.calls[3]?.options?.tools?.map(tool => tool.name) ?? [];
+  assert.ok(names.includes("local_notes.write"));
+  assert.ok(!names.includes("catalog.query"));
+});

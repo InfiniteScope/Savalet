@@ -87,10 +87,10 @@ export function normalizeSessionId(value: unknown, prefix: "guest" | "owner"): s
   return `${prefix}:${randomUUID()}`;
 }
 
-export function readMessage(value: unknown): string | null {
+export function readMessage(value: unknown, maxChars = 4000): string | null {
   if (typeof value !== "string") return null;
   const message = value.trim();
-  if (message.length === 0 || message.length > 4000) return null;
+  if (message.length === 0 || message.length > maxChars) return null;
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(message)) return null;
   return message;
 }

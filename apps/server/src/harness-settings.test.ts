@@ -23,7 +23,7 @@ test("Harness settings store clamps values, strips control chars, persists, and 
     const store = createHarnessSettingsStore({ file_path: filePath });
     const initial = store.getSnapshot();
     assert.equal(initial.instructions.tone, "partner");
-    assert.equal(initial.orchestration.max_agent_steps, 4);
+    assert.equal(initial.orchestration.max_agent_steps, 0);
     assert.equal(initial.orchestration.temperature, 0.2);
     assert.equal(initial.safety.allow_web_search, true);
 
@@ -56,7 +56,7 @@ test("Harness settings store clamps values, strips control chars, persists, and 
     assert.equal(updated.instructions.citation_density, "strict");
     assert.equal(updated.instructions.custom_prompt.length, 4000);
     assert.ok(!updated.instructions.custom_prompt.includes("\u0007"));
-    assert.equal(updated.orchestration.max_agent_steps, 12);
+    assert.equal(updated.orchestration.max_agent_steps, 32);
     assert.equal(updated.orchestration.max_output_tokens, 1024);
     assert.equal(updated.orchestration.temperature, 1.2);
     assert.equal(updated.orchestration.reasoning_effort, "high");
@@ -83,7 +83,7 @@ test("Harness settings store clamps values, strips control chars, persists, and 
     const reset = store.reset();
     assert.equal(reset.instructions.tone, "partner");
     assert.equal(reset.instructions.custom_prompt, "");
-    assert.equal(reset.orchestration.max_agent_steps, 4);
+    assert.equal(reset.orchestration.max_agent_steps, 0);
     assert.equal(reset.safety.allow_web_search, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -440,7 +440,7 @@ test("Harness settings, storage analytics, safe maintenance, and session archivi
         orchestration: { max_agent_steps: number };
       };
       assert.equal(initJson.instructions.tone, "partner");
-      assert.equal(initJson.orchestration.max_agent_steps, 4);
+      assert.equal(initJson.orchestration.max_agent_steps, 0);
 
       const putRes = await fetch(`${baseUrl}/api/admin/harness-settings`, {
         method: "PUT",

@@ -31,9 +31,9 @@ export interface HarnessInstructionsSettings {
 }
 
 export interface HarnessOrchestrationSettings {
-  /** AGENT_LOOP 最大取证步数（2–12，默认 4）。 */
+  /** AGENT_LOOP 最大取证步数（0 自动，2–32 固定）。 */
   max_agent_steps: number;
-  /** 单次回复最大输出 Token（0 = 跟随路由默认，否则 1024–16384）。 */
+  /** 单次回复最大输出 Token（0 = 跟随路由默认，否则 1024–65536）。 */
   max_output_tokens: number;
   /** 采样温度（0.0–1.2，默认 0.2）。 */
   temperature: number;
@@ -120,7 +120,7 @@ export const DEFAULT_HARNESS_INSTRUCTIONS: HarnessInstructionsSettings = {
 };
 
 export const DEFAULT_HARNESS_ORCHESTRATION: HarnessOrchestrationSettings = {
-  max_agent_steps: 4,
+  max_agent_steps: 0,
   max_output_tokens: 0,
   temperature: 0.2,
   reasoning_effort: "auto",
@@ -217,9 +217,9 @@ export function normalizeHarnessOrchestration(
   const rawMaxOut =
     raw.max_output_tokens === 0 || raw.max_output_tokens === "0"
       ? 0
-      : clampInt(raw.max_output_tokens, 1024, 16384, base.max_output_tokens);
+      : clampInt(raw.max_output_tokens, 1024, 65536, base.max_output_tokens);
   return {
-    max_agent_steps: clampInt(raw.max_agent_steps, 2, 12, base.max_agent_steps),
+    max_agent_steps: raw.max_agent_steps === 0 ? 0 : clampInt(raw.max_agent_steps, 2, 32, base.max_agent_steps),
     max_output_tokens: raw.max_output_tokens === undefined ? base.max_output_tokens : rawMaxOut,
     temperature: clampFloat(raw.temperature, 0.0, 1.2, base.temperature, 2),
     reasoning_effort:

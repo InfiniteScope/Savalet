@@ -70,6 +70,9 @@ function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
       }
     }
     if (requested.length && !requested.some(language => defaults.includes(language))) return true;
+    // An external client may condense “只用 Python” to “Python 函数”.
+    const named = query.match(languages);
+    if (entry.key === "preferred_language" && named?.length === 1 && !defaults.includes(named[0]!)) return true;
   }
   return /(?:不加|不要|不用|无需|不写|不要写)(?:单元)?测试|\bno tests\b/i.test(query) &&
     /测试|assert|\btests?\b/i.test(entry.value);
@@ -83,7 +86,9 @@ export function selectTaskPreferences(entries: readonly UserProfileEntry[], opti
   if (/(?:不用|不要|别|禁用|忽略)(?:读取|参考|使用|调用)?(?:我的|用户|个人|历史)?(?:偏好|画像)|without (?:my )?(?:profile|preferences)/i.test(query)) return [];
   const terms = new Set(tokenizeNormalizedText(query).filter(t => t.length > 1 && !GENERIC.has(t)));
   const coding = options.domain === "domain:open_source" ||
-    /代码|编程|脚本|实现|修复|调试|开发|编译|重构|\b(?:code|implement|debug|refactor|python|rust|typescript)\b/i.test(query);
+    /代码|编程|脚本|实现|修复|调试|开发|编译|重构|函数|算法示例|单元测试|返回(?:值|空|索引|下标)|\b(?:code|coding|function|snippet|implement(?:ation)?|programming|unit test|debug|refactor|python|rust|typescript)\b/i.test(query) ||
+    (/查找|排序|遍历|递归|搜索树|链表|数组|队列|哈希表|正则|算法|\b(?:binary search|sort|recursion)\b/i.test(query) &&
+      /例子|范例|示例|示范|样例|返回|空值|边界条件|\b(?:example|sample|return|none|null)\b/i.test(query));
   const ranked: Array<{ entry: UserProfileEntry; rank: number; score: number }> = [];
   for (const entry of entries) {
     if (entry.user_id !== options.user_id || entry.status !== "active" || entry.visibility !== "owner-private" ||
@@ -98,7 +103,9 @@ export function selectTaskPreferences(entries: readonly UserProfileEntry[], opti
         (entry.key.startsWith("decision_") && !entry.scope.startsWith("ws:")))) continue;
     const routine = entry.category === "workflow" && entry.key.startsWith("routine_");
     if (routine && !routineApplies(entry.value, query, entry.label)) continue;
-    const topic = entry.category === "workflow" ? exampleTopic(entry.value) : null;
+    const topic = entry.category === "workflow" ? exampleTopic(entry.value)
+      : entry.category === "communication" ? entry.value.match(/^(?:讲解?|解释|讨论)([^，。]{2,30}?)时[，, ]*(?:我)?(?:习惯|喜欢|偏好)?用.+(?:举例|例子|类比)/u)?.[1]
+      : undefined;
     if (topic && !matchesTerm(query, topic)) continue;
     let rank = 0;
     if (entry.pinned) rank = 10;

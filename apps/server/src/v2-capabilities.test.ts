@@ -646,3 +646,42 @@ test("embed-bridge trips quota circuit breaker on HTTP 402 and resets automatica
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
   }
 });
+
+test("owner chat accepts long text and transient image bytes without leaking into prompts or later turns", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "vision-test-"));
+  const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const seen: unknown[] = [];
+  const server = await createSavaletServer({
+    cwd, config:makeConfig(), ipc:createFakeIpc(), env:{ SAVALET_OWNER_TOKEN:"test-owner-secret" },
+    llm:{async generate(envelope,budget,options) {
+      assert.ok(!JSON.stringify(envelope).includes(image));
+      if (options?.images) {
+        assert.ok(envelope.dynamic_suffix.join(" ").includes("末尾校验词"));
+        assert.equal(options.images[0]?.data,image);
+      }
+      seen.push(options?.images);
+      return {text:"已收到",usage:{model_calls:1,model_tier:budget.model_tier,input_tokens:100,output_tokens:5,cached_tokens:0,latency_ms:3}};
+    }},
+  });
+  t.after(async()=>{await server.close();rmSync(cwd,{recursive:true,force:true});});
+  await server.listen(0,"127.0.0.1");
+  const post = (path:string, payload:unknown) => fetch(server.url + path,{
+    method:"POST", headers:{"content-type":"application/json", authorization:"Bearer test-owner-secret"},
+    body:JSON.stringify(payload),
+  });
+  const upload = (data:string)=>post("/api/admin/attachments",{file_name:"demo.png",mime:"image/png",content_base64:data});
+  assert.equal((await upload("bm90YW5pbWFnZQ==")).status,422);
+  const res = await upload(image);
+  assert.equal(res.status,201);
+  const {attachment} = await res.json();
+  assert.equal(attachment.parser_used,"image");
+  assert.ok(!JSON.stringify(attachment).includes(image));
+  const chat = await post("/api/chat", {message:"请描述附件。" + "长文本".repeat(2100) + "末尾校验词",attachment_ids:[attachment.attachment_id]});
+  assert.equal(chat.status,200);
+  const {session_id} = await chat.json();
+  assert.equal(seen.filter(Boolean).length,1);
+  assert.equal((await post("/api/chat",{session_id,message:"接着说"})).status,200);
+  assert.equal(seen.filter(Boolean).length,1);
+  assert.equal((await post("/api/chat",{message:"文".repeat(64001)})).status,400);
+  assert.equal((await post("/api/chat/stream",{message:"请读附件",attachment_ids:["missing"]})).status,400);
+});

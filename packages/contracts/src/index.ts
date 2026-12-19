@@ -1,4 +1,5 @@
 export * from "./types.ts";
+export { exactReference, containsReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
 export { catalogSnapshot } from "./catalog-snapshot.ts";
 export {
   applyCachedOutlineSummaries,

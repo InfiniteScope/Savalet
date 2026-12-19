@@ -358,7 +358,7 @@ export function RagSettingsPanel({
               <span className="v2-setting-label">启用重排模型（Rerank）</span>
               <span className="v2-setting-desc">
                 {rerankReady
-                  ? `当前已验证：${rerank?.provider_name || "Rerank"} · ${rerank?.model_id}（精排初召回候选）`
+                  ? `当前已验证：${rerank?.provider_name || "Rerank"} · ${rerank?.model_id}（精确编号、文件名命中时跳过重排）`
                   : "尚未配置重排模型，可在「模型配置 → 重排模型」中接入 SiliconFlow / Jina / 本地接口。"}
               </span>
             </div>

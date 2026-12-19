@@ -379,3 +379,28 @@ test("RAG settings, Rerank mandatory test gate, partition overrides, and Recall 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("literal hits stay local, active versions outrank old matches and omitted candidates survive", async () => {
+  const { rerankEvidences } = await import("./rerank.ts");
+  const target = { provider_name: "fixture", model_id: "test", enabled: true, api_key: "", base_url: "http://127.0.0.1:8888/v1" };
+  const base = { source_type: "note" as const, visibility: "ws:notes", source_id: "docs",
+    locator: { workspace_id: "ws_notes" }, content_version: "1" };
+  const hits = [
+    { ...base, doc_id: "old", evidence_id: "old", title: "P-1", text: "# 出行规范旧案\n已废止" },
+    { ...base, doc_id: "new", evidence_id: "new", title: "P-2", text: "# 出行规范修订\n现行版本" },
+    { ...base, doc_id: "else", evidence_id: "else", title: "P-3", text: "补充资料" },
+  ];
+  let calls = 0;
+  const fetch_impl: typeof fetch = async () => {
+    calls++;
+    return Response.json({ results: [{ index: 1, relevance_score: 0.99 }] });
+  };
+  const exact = await rerankEvidences({ query: "P-2", top_k: 1, hits, target, fetch_impl });
+  assert.equal(calls, 0);
+  assert.equal(exact.hits[0]?.doc_id, "new");
+  assert.equal(exact.status.status, "not_needed");
+  const natural = await rerankEvidences({ query: "本次出行规范", top_k: 3, hits, target, fetch_impl });
+  assert.equal(calls, 1);
+  assert.equal(natural.status.status, "applied");
+  assert.deepEqual(natural.hits.map(item => item.doc_id), ["new", "old", "else"]);
+});

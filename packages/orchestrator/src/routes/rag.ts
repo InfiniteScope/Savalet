@@ -1,3 +1,4 @@
+import { searchWithReference, containsReference, exactReference, orderEvidence } from "@savalet/contracts";
 import { webAvailable } from "../web-intent.ts";
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
@@ -115,7 +116,7 @@ async function maybeEscalateToWork(
     planner: "model",
     needs_web: false,
     budget: budgetForRoute("AGENT_LOOP"),
-  }, deps.harnessConfig);
+  }, deps.harnessConfig, ctx);
   deps.onTrace?.({
     type: "route",
     route: "AGENT_LOOP",
@@ -418,6 +419,8 @@ export async function handleLocalRag(
   const ragCfg = deps.ragConfig;
   const effectiveTopK = Math.max(1, Math.min(30, Math.floor(ragCfg?.top_k ?? 6)));
   const effectiveMode = ragCfg?.search_mode ?? "hybrid";
+  const baseSearchQuery = buildSearchQuery(ctx.message);
+  const reference = exactReference(baseSearchQuery);
   const effectiveAdjacent = Math.max(0, Math.min(3, Math.floor(ragCfg?.adjacent_chunks ?? 0)));
   const effectiveVectorWeight = ragCfg?.rrf_vector_weight;
   const effectiveVectorMin = ragCfg?.vector_min_score;
@@ -432,7 +435,6 @@ export async function handleLocalRag(
     ? await loadOwnerProfileContext(ctx, deps, warnings)
     : EMPTY_OWNER_PROFILE_CONTEXT;
 
-  const baseSearchQuery = buildSearchQuery(ctx.message);
   const searchQuery = isOwner
     ? expandOwnerQueryWithAliases(baseSearchQuery, ownerProfile.active_aliases)
     : baseSearchQuery;
@@ -456,8 +458,8 @@ export async function handleLocalRag(
             })
             .join("\n"),
       },
-      () =>
-        deps.ipc.searchIndex({
+      async () => {
+        const params = {
           visible_scopes: scopes,
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
           query: searchQuery,
@@ -473,7 +475,9 @@ export async function handleLocalRag(
           ...(typeof effectivePerDocCap === "number" && effectivePerDocCap > 0
             ? { max_chunks_per_doc: effectivePerDocCap }
             : {}),
-        }),
+        };
+        return searchWithReference(deps.ipc, params, reference, effectiveTopK);
+      },
     );
     hits = (Array.isArray(result.hits) ? result.hits : []).filter(
       (evidence): evidence is Evidence =>
@@ -485,7 +489,9 @@ export async function handleLocalRag(
     warnings.push(`SEARCH_FAILED:${safeLabel(errorCode(error))}`);
   }
 
-  if (wantsRerank && deps.rerank && hits.length > 1) {
+  hits = orderEvidence(reference ?? ctx.message, hits);
+  const literalHit = reference && hits.some(hit => containsReference(hit, reference));
+  if (!literalHit && wantsRerank && deps.rerank && hits.length > 1) {
     try {
       const rerankRes = await traceStep(
         deps,
@@ -508,12 +514,17 @@ export async function handleLocalRag(
             enabled: true,
           }),
       );
-      hits = rerankRes.hits.filter(
-        (evidence): evidence is Evidence =>
-          isEvidenceLike(evidence) &&
-          evidence.source_type !== "web" &&
-          scopes.includes(evidence.visibility),
-      );
+      // A reranker may only reorder existing, visible evidence. Keep the original
+      // text and locators and restore omitted candidates when a provider returns a subset.
+      const byId = new Map(hits.map(hit => [hit.evidence_id, hit]));
+      const ranked: Evidence[] = [];
+      for (const scored of rerankRes.hits) {
+        const original = byId.get(scored.evidence_id);
+        if (!original || original.doc_id !== scored.doc_id || original.visibility !== scored.visibility) continue;
+        ranked.push({ ...original, score: scored.score, score_breakdown: scored.score_breakdown });
+        byId.delete(original.evidence_id);
+      }
+      hits = orderEvidence(ctx.message, [...ranked, ...byId.values()]).slice(0, effectiveTopK);
       if (rerankRes.status.status === "degraded") {
         warnings.push("RERANK_DEGRADED");
       }
@@ -626,6 +637,21 @@ export async function handleLocalRag(
       warnings: uniqueStrings([...warnings, "NO_EVIDENCE_FOUND"]),
     };
   }
+  // Only reject a single missing, structured field. Leave partial answers,
+  // redactions, unusual number formats and attachments to the grounded reader.
+  if (strictGrounding && !attachmentsSuffix.length && !/[和及与、]|还有|同时|以及|谁|几点|\band\b/i.test(ctx.message)) {
+    const field = [
+      { name: "电话号码", wanted: /(?:电话(?:号码)?|手机号(?:码)?|phone number)/i,
+        format: /\d(?:[\s().+*-]*\d){2,}|[零一二三四五六七八九〇幺]{3,}|\*{3,}/ },
+      { name: "电子邮箱", wanted: /(?:邮箱|邮件地址|e-?mail address)/i,
+        format: /@|＠|\bat\b|\*{3,}/i },
+    ].find(f => f.wanted.test(ctx.message));
+    if (field && !evidences.some(ev => field.format.test(
+      [ev.context_before, ev.text, ev.context_after].join(" ")))) {
+      return { text: "检索到的资料里没有可核对的" + field.name + "。", evidence_ids: [], content_version: "none",
+        calibration, warnings: uniqueStrings([...warnings, "NO_EVIDENCE_FOUND"]) };
+    }
+  }
   if (!deps.llm) {
     return {
       ...extractiveOutcome(evidences, [...warnings, "LLM_GATEWAY_NOT_CONFIGURED"], "none", {
@@ -635,8 +661,8 @@ export async function handleLocalRag(
     };
   }
 
-  const capabilityNotes = await loadCapabilityNotes(ctx, deps);
-  const canEscalate = canAutoEscalateToWork(ctx, deps);
+  const canEscalate = !literalHit && canAutoEscalateToWork(ctx, deps);
+  const capabilityNotes = canEscalate ? await loadCapabilityNotes(ctx, deps) : [];
   const [temporalEvidences, { block: annotationBlock, hasCorrection }] = await Promise.all([
     enrichEvidenceTimestamps(ctx, deps, evidences),
     renderEvidenceAnnotations(ctx, deps, evidences),
@@ -662,6 +688,7 @@ export async function handleLocalRag(
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,
+      "核对文档生效状态、适用范围与原文。明确废止版本不得用来证明现行规则。若资料只涉及背景且不含所问事实，直接说明缺失，不附背景引用。不同事实分别引用对应片段。",
       ...(calibrationCue ? [calibrationCue] : []),
       ...(annotationBlock ? [annotationBlock] : []),
       ...(temporalCue ? [temporalCue] : []),

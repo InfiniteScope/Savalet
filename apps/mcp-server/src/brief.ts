@@ -1,3 +1,4 @@
+import { orderEvidence, searchWithReference } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
 import { roleForScopes } from "./access.ts";
 import {
@@ -379,19 +380,19 @@ export async function buildContextBrief(
 
   let hits: Evidence[] = [];
   try {
-    const result = await options.ipc.searchIndex({
+    const result = await searchWithReference(options.ipc, {
       visible_scopes: scopes,
       ...(workspaceId ? { workspace_id: workspaceId } : {}),
       query,
       mode,
       top_k: maxEvidence,
     });
-    hits = dedupe(
+    hits = orderEvidence(query, dedupe(
       (Array.isArray(result.hits) ? result.hits : []).filter((hit) =>
         isUsableEvidence(hit, scopes),
       ),
       maxEvidence,
-    );
+    ));
   } catch {
     throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用");
   }

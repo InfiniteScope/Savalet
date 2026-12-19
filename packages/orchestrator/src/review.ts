@@ -54,6 +54,15 @@ export function extractEvidenceIds(text: string): string[] {
   return matches ? uniqueStrings(matches) : [];
 }
 
+export function isEvidenceAbstention(raw: string): boolean {
+  const text = raw.replace(/\[?\bev_[A-Za-z0-9_-]+\b\]?/g, "").trim();
+  if (text.length > 320 || /但|不过|然而|另(?:外|一)|根据.+(?:为|是)[:：]?\s*[A-Z0-9]|\b(?:but|however)\b/i.test(text)) return false;
+  const missing = /(?:没有|未能|未|没)(?:在.{0,32}中)?(?:明确|找到|查到|检索到|发现|给出|提供|提到|记录|列出|包含|注明|写明|说明|提及|相关依据|依据|证据|足够|(?:联系)?电话|手机|邮箱|号码|地址|写|查出|公开)|(?:无法|不能)(?:确认|确定|核实|查证|回答)|资料不足|无相关(?:资料|依据)|\b(?:not (?:found|provided|specified|mentioned)|(?:could not|cannot|unable to|couldn't) (?:find|confirm|determine)|no (?:evidence|information|record))\b/i;
+  const parts = text.split(/[。！？；\n]|[.!?]\s+/).map(s => s.trim()).filter(Boolean);
+  return parts.some(s => missing.test(s)) && parts.every(s =>
+    missing.test(s) || /^(?:请|可以补充|建议提供|如有|如果|仅限知识库|please\b)/i.test(s));
+}
+
 /**
  * 交付前强制终审：
  *
@@ -115,6 +124,13 @@ export function reviewAnswer(input: ReviewAnswerInput): ReviewAnswerResult {
     }
     warnings.push(`HALLUCINATED_EVIDENCE_CITATION:${safeLabel(evidenceId)}`);
     text = replaceEvidenceId(text, evidenceId);
+  }
+
+  if ((route === "LOCAL_RAG" || route === "AGENT_LOOP") && approved.length && isEvidenceAbstention(text)) {
+    // A refusal is not supported by the nearest background paragraphs. Keep
+    // scope/hallucination checks above, but remove both inline and fallback IDs.
+    text = text.replace(/\[?\bev_[A-Za-z0-9_-]+\b\]?/g, "").replace(/[（(【]\s*[）)】]/g, "").trim();
+    approved.length = 0;
   }
 
   return {

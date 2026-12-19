@@ -261,7 +261,7 @@ export function renderInstalledSkillMarkdown(
     "",
     examples,
     "",
-    "如已挂载 Savalet MCP 工具，可按 `savalet_brief` → `savalet_get_outline` → `savalet_slice_evidence` → `savalet_propose_annotation` 顺序协作。",
+    "如已挂载 MCP，涉及先前决定或资料时先用 `savalet_brief`，按需使用 `savalet_get_outline` 和 `savalet_slice_evidence` 核对原文。其他解释、写作、编程任务先用 `savalet_get_user_profile` 查询任务偏好。本轮要求优先，用户拒绝时跳过，勿传密钥或原文。",
     "",
   ].join("\n");
 }

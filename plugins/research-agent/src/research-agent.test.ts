@@ -325,3 +325,22 @@ test("source patches preserve backups and reject binaries and secret files", asy
     assert.equal(readFileSync(join(root, rel_path), "utf8"), original);
   }
 });
+
+test("LF model patches round-trip CRLF source without broadening the unique match", async t => {
+  const root = tempDir(t);
+  const ipc = createMockSavaletdClient();
+  const deps = { deployment_mode: "local" as const,
+    resolve_workspace: () => ({ root, scope: "ws:notes", visibility:"owner-private" }) };
+  const args = { ...noteArgs, rel_path: "demo.py", target_text: "def f():\n    return 1",
+    replacement_text: "def f():\n    return 2", confirmed_by: "owner" };
+  const source = "# header\r\ndef f():\r\n    return 1\r\n";
+  const dest = join(root, args.rel_path);
+  writeFileSync(dest,source + source);
+  assert.equal((await executeApprovedNotePatch(owner,ipc,args,deps)).reason_code,"TARGET_AMBIGUOUS");
+  assert.equal(readFileSync(dest,"utf8"),source+source);
+  writeFileSync(dest,source);
+  const result = await executeApprovedNotePatch(owner,ipc,args,deps);
+  assert.equal(result.status,"success");
+  assert.equal(readFileSync(dest,"utf8"),source.replace("return 1","return 2"));
+  assert.equal(readFileSync(join(root,result.backup_path!),"utf8"),source);
+});

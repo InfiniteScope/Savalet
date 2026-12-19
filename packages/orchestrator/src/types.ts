@@ -182,6 +182,7 @@ export interface OrchestratorDeps {
   ipc: SavaletdClient;
   signal?: AbortSignal;
   llm?: LlmGateway;
+  images?: import("@savalet/llm-gateway").GatewayRequestOptions["images"];
   tools?: ToolRuntime;
   /** Workspace and capability guidance for owner prompts and the agent loop. */
   agentLoopNotes?: (ctx: RequestContext) => Promise<readonly string[]>;

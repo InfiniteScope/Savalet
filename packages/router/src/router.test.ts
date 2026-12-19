@@ -298,3 +298,23 @@ test("one fallback classifies an indirect continuation without copying private c
     assert.equal(result.decision.route, "LOCAL_RAG");
   }
 });
+
+test("specific exclusions allow only an explicit patch target, ambiguous refusals remain read-only", async () => {
+  const { patchRestriction } = await import("./file-intent.ts");
+  const limit = patchRestriction("Edit the existing TypeScript files in place. Do not edit the requirements.");
+  assert.equal(typeof limit, "function");
+  if (typeof limit === "function") {
+    assert.ok(limit("src/limit.ts"));
+    for (const file of ["../limit.ts", "docs/limit.ts", "rules.md", "README.ts", "limit.py"]) assert.ok(!limit(file));
+  }
+  const single = patchRestriction("请修改 src/task.py，不要改动 test.py");
+  assert.equal(typeof single, "function");
+  if (typeof single === "function") {
+    assert.ok(single("src/task.py"));
+    for (const file of ["other/task.py", "test.py", "src/task.py.exe"]) assert.ok(!single(file));
+  }
+  for (const message of [
+    "修改 src/task.py，不要修改文件", "不要修改 README.md", "Edit main.ts. Do not modify the project.",
+    "Edit main.ts. Do not edit docs.md. Read only.", "修改源码，别动其他文件", "请修改 src/task.py，只给修改建议",
+  ]) assert.equal(patchRestriction(message), "read_only", message);
+});

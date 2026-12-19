@@ -27,6 +27,7 @@ export interface StoredAttachment {
 
 export interface StoredAttachmentWithText extends StoredAttachment {
   text: string;
+  image?: { mime: "image/png" | "image/jpeg" | "image/webp"; data: string };
 }
 
 export interface AttachmentStore {
@@ -55,6 +56,8 @@ export interface AttachmentStoreOptions {
 }
 
 const DEFAULT_MAX_ITEMS = 32;
+// Base64 strings remain in memory until expiry. Bound the total as well as each upload.
+const MAX_IMAGE_CHARS = 36 * 1024 * 1024;
 const DEFAULT_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB raw binary upload cap
 const DEFAULT_MAX_TEXT_CHARS = 24_000;
@@ -96,6 +99,16 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
         entries.delete(id);
       }
     }
+    let imageChars = 0;
+    for (const item of entries.values()) imageChars += item.image?.data.length ?? 0;
+    if (imageChars > MAX_IMAGE_CHARS) {
+      for (const [id, item] of entries) {
+        if (!item.image) continue;
+        entries.delete(id);
+        imageChars -= item.image.data.length;
+        if (imageChars <= MAX_IMAGE_CHARS) break;
+      }
+    }
     while (entries.size > maxItems) {
       const oldestKey = entries.keys().next().value;
       if (!oldestKey) break;
@@ -104,7 +117,7 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
   }
 
   function stripText(item: StoredAttachmentWithText): StoredAttachment {
-    const { text: _text, ...meta } = item;
+    const { text: _text, image: _image, ...meta } = item;
     return meta;
   }
 
@@ -136,6 +149,34 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
           code: "ATTACHMENT_TOO_LARGE",
           detail: `临时附件超过单文件体积上限（最大 ${mb} MiB）。`,
         };
+      }
+
+      // Inspect bytes before the permissive legacy text decoders. MIME and
+      // extension alone cannot turn arbitrary files into model input.
+      const b = input.bytes;
+      const mime = b.length >= 24 && b.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) &&
+        b.toString("ascii", 12, 16) === "IHDR" ? "image/png"
+        : b.length >= 12 && b[0] === 255 && b[1] === 216 && b[2] === 255 ? "image/jpeg"
+        : b.length >= 20 && b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP" ? "image/webp"
+        : undefined;
+      if (mime) {
+        if (b.length > 5 * 1024 * 1024) {
+          return { ok: false, status: 413, code: "ATTACHMENT_TOO_LARGE", detail: "每张图片最多 5 MiB。" };
+        }
+        const created = now();
+        const item: StoredAttachmentWithText = {
+          attachment_id: "att_" + randomUUID().replace(/-/g, "").slice(0, 12),
+          file_name: fileName, mime, size_bytes: b.length, parser_used: "image",
+          text: "", char_count: 0, preview: "图片 · 发送时需要视觉模型", warnings: [],
+          created_at: new Date(created).toISOString(), expires_at: new Date(created + ttlMs).toISOString(),
+          image: { mime, data: b.toString("base64") },
+        };
+        entries.set(item.attachment_id, item);
+        pruneExpired();
+        return { ok: true, attachment: stripText(item) };
+      }
+      if (/^image\//i.test(input.mime ?? "") || /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|heic|svg)$/i.test(fileName)) {
+        return { ok: false, status: 422, code: "ATTACHMENT_UNREADABLE", detail: "图片格式不受支持或文件已损坏，请上传 PNG、JPEG 或 WebP。" };
       }
 
       const parsed = await parseDocumentBuffer(input.bytes, {
@@ -234,6 +275,7 @@ export function formatAttachmentsForPrompt(
 ): string {
   if (attachments.length === 0) return "";
   const blocks = attachments.map((att, idx) => {
+    if (att.image) return "图片 #" + (idx + 1) + "：" + att.file_name + "（请结合本轮图片内容回答）";
     const excerpt =
       att.text.length > 8000 ? `${att.text.slice(0, 8000)}\n…[附件单轮摘要截断]` : att.text;
     return [

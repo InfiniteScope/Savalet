@@ -21,6 +21,8 @@
     "typecheck": "pnpm -r --if-present typecheck",
     "connect:preferences": "node scripts/connect-preferences.ts",
     "eval:baseline": "pnpm --filter @savalet/eval baseline",
+    "eval:external": "node --env-file-if-exists=.env.local eval/runners/external-live.mjs",
+    "eval:delivery": "node eval/runners/run-work.ts --live --delivery",
     "eval:core": "node eval/runners/run-core.ts",
     "eval:transfer": "node eval/runners/run-transfer.ts",
     "eval:personalization": "node eval/runners/run-personalization.ts"

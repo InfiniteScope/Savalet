@@ -43,9 +43,10 @@ function createFixtures(dir: string) {
 async function run() {
   const [, , flag, ...flags] = process.argv;
   const sequence = flags[0] === "--sequence";
-  const executable = flags[sequence ? 1 : 0];
-  if (flag !== "--live" || flags.length > (sequence ? 2 : 1) || executable?.startsWith("--")) {
-    throw new Error("Usage: node eval/runners/run-work.ts --live [--sequence] [savaletd]");
+  const delivery = flags[0] === "--delivery";
+  const executable = flags[sequence || delivery ? 1 : 0];
+  if (flag !== "--live" || flags.length > (sequence || delivery ? 2 : 1) || executable?.startsWith("--")) {
+    throw new Error("Usage: node eval/runners/run-work.ts --live [--sequence|--delivery] [savaletd]");
   }
   const auth = { ...process.env };
   loadDotEnvFiles(root, auth);
@@ -58,6 +59,14 @@ async function run() {
   const dir = mkdtempSync(join(target, "work-eval-"));
   const notes = createFixtures(dir);
   const destination = join(notes, "next.md");
+  if (delivery) {
+    mkdirSync(join(notes, "reservation"));
+    writeFileSync(join(notes, "reservation", "rules.md"), "# Booking limits\nThe maximum active reservations is 8. The final slot is valid, even at the limit itself. The minimum remains 1.\n");
+    writeFileSync(join(notes, "reservation", "policy.ts"), "export const LIMIT = 6;\nexport const MIN = 1;\n");
+    writeFileSync(join(notes, "reservation", "validate.ts"), "import { LIMIT, MIN } from './policy';\nexport function accepts(n: number) {\n  return n >= MIN && n < LIMIT;\n}\n");
+    writeFileSync(join(notes, "range.py"), "def inside(n, start, stop):\r\n    # half-open: start <= n < stop\r\n    return start <= n <= stop\r\n");
+    writeFileSync(join(notes, "orders.csv"), "order,amount,state\nA,11,paid\nB,17,refunded\nC,23,paid\n");
+  }
   const env = { SAVALET_OWNER_TOKEN: randomUUID() };
   const raw = {
     deployment: { mode: "local" }, storage: { data_dir: dir, sqlite_path: join(dir, "bench.sqlite") },
@@ -69,14 +78,19 @@ async function run() {
   };
   const configPath = join(dir, "fixtures.yaml");
   writeFileSync(configPath, JSON.stringify(raw));
-  await withEvaluationIndex({ dir, configPath, scope, expected: 608, executable }, async (ipc) => {
+  await withEvaluationIndex({ dir, configPath, scope, expected: delivery ? 613 : 608, executable }, async (ipc) => {
     const match = await ipc.listCatalog({ ...scope, filters: { name_contains: "交接" }, limit: 10, offset: 0 });
     if (match.total !== 1 || match.files[0]?.rel_path !== "z-交接清单.md") throw new Error("Catalog mismatch");
     const calls: { tier: string; tools: string[]; input?: number; output?: number }[] = [];
     let previous = "", sessionId = "", inherited = false;
+    let verifiedFiles = 0;
     const llm: LlmGateway = {
       async generate(envelope, budget, options) {
         const prompt = JSON.stringify(envelope);
+        if (delivery) {
+          const receipts = envelope.dynamic_suffix.find(part => part.startsWith("剩余行动轮次 "));
+          verifiedFiles = receipts?.match(/内容已复读匹配/g)?.length ?? 0;
+        }
         if ([root, dir, env.SAVALET_OWNER_TOKEN].some((s) => prompt.includes(JSON.stringify(s).slice(1, -1)))) {
           throw new Error("Unexpected private runtime details in a synthetic prompt");
         }
@@ -106,6 +120,49 @@ async function run() {
       const org = await request<KnowledgeOrganization>("/api/admin/knowledge-org");
       const partition = org.partitions.find((p) => p.roots.some((r) => r.workspace_id === scope.workspace_id));
       if (!partition) throw new Error("Missing test partition");
+      if (delivery) {
+        // Only this generated, scoped workspace may be written. Never execute model-produced code.
+        const source = join(notes,"range.py");
+        const initial = readFileSync(source,"utf8");
+        const booking = (file: string) => readFileSync(join(notes, "reservation", file), "utf8");
+        const rules = booking("rules.md");
+        const limit = booking("policy.ts").replace("= 6", "= 8");
+        const validator = booking("validate.ts").replace("n < LIMIT", "n <= LIMIT");
+        const tasks = [
+          ["review", "审查当前仓库的 range.py，检查边界与注释是否一致，指出具体反例，不要修改文件。", "chat"],
+          ["patch", "请修复当前工作区 range.py 的半开区间边界 bug。只改错误的比较符号，保留注释和行尾。", "work"],
+          ["multi", "Fix the reservation module in this repository so its limit and boundary match the requirements in reservation/rules.md. Edit the existing TypeScript files in place. Keep the current API, formatting and everything unrelated unchanged. Do not edit the requirements.", "work"],
+          ["report", "读取 orders.csv，仅汇总状态为 paid 的订单，创建 summary.json，包含 count、total 两个数字字段。", "work"],
+          ["strict-missing", "星桥项目的联络人电话是多少？缺少资料就说明，别猜。", "chat"],
+          ["strict-found", "星桥项目现在几点验收，联络人是谁？请给出依据。", "chat"],
+        ] as const;
+        for (const [id,message,mode] of tasks) {
+          calls.length = 0;
+          verifiedFiles = 0;
+          const started = performance.now();
+          const {answer,approvals} = await request<Reply>("/api/chat",{
+            message, interaction_mode:mode, partition_id:partition.id, strict_grounding:id.startsWith("strict"),
+            permission_mode: mode === "work" ? "auto_write" : "read_only",
+          });
+          const result = join(notes,"summary.json");
+          let summary;
+          try { summary = JSON.parse(readFileSync(result,"utf8")); } catch { summary = null; }
+          const passed = !approvals.length && Boolean(answer.text.trim()) && (
+            id === "review" ? answer.route === "AGENT_LOOP" && readFileSync(source,"utf8") === initial &&
+              /stop|右端|上界/.test(answer.text) && answer.trace?.some(c=>c.tool_name === "workspace.read_file" && c.status === "success") :
+            id === "patch" ? readFileSync(source,"utf8") === initial.replace("<= stop","< stop") :
+            id === "multi" ? booking("rules.md") === rules && booking("policy.ts") === limit &&
+              booking("validate.ts") === validator :
+            id === "report" ? summary?.count === 2 && summary?.total === 34 :
+            id === "strict-found" ? /闻岚/.test(answer.text) && /三点|3点|15[:：点]/.test(answer.text) && answer.evidence_ids.length > 0 :
+            !answer.evidence_ids.length && /没|未|无法|缺少|不详|没有/.test(answer.text) && !/\d{6}/.test(answer.text));
+          console.log(JSON.stringify({id, route:answer.route, passed, ms:Math.round(performance.now()-started),
+            verifiedFiles, readsAfterWrite: answer.trace?.filter(t => t.call_id.startsWith("verify_write_") && t.status === "success").length,
+            calls, warnings:answer.warnings, answer:answer.text.slice(0,500), citations:answer.evidence_ids.length}));
+          if (!passed) process.exitCode = 1;
+        }
+        return;
+      }
       if (sequence) {
         await runFileSequence({
           notes, partition: partition.id, workspace: scope.workspace_id, scope: scope.visible_scopes[0]!, calls, request,
