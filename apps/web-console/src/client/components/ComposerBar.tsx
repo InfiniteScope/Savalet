@@ -44,6 +44,7 @@ export interface ComposerBarProps {
   fastModelName: string;
   mainModelName: string;
   modelRegistry: ModelRegistrySnapshot | null;
+  needsModel: boolean;
   modelOverride: ChatModelOverride;
   onModelOverrideChange: (mode: ChatModelOverride) => void;
   onToggleSmartRouting: (enabled: boolean) => void;
@@ -98,6 +99,7 @@ export function ComposerBar({
   fastModelName,
   mainModelName,
   modelRegistry,
+  needsModel,
   modelOverride,
   onModelOverrideChange,
   onToggleSmartRouting,
@@ -175,6 +177,7 @@ export function ComposerBar({
     modelOverride === "auto" && (routing ? routing.smart_routing_enabled : true);
 
   const resolvedModelLabel = (() => {
+    if (needsModel) return language === "en" ? "Connect model" : "接入模型";
     if (smartRoutingActive) return language === "en" ? "Smart Route" : "智能路由";
     if (modelOverride === "fast") {
       const m = verifiedModels.find((item) => item.id === routing?.fast_model_id);
@@ -324,11 +327,11 @@ export function ComposerBar({
                       type="button"
                       className={openMenu === "model" ? "v2-pop-trigger open" : "v2-pop-trigger"}
                       aria-haspopup="dialog"
-                      aria-expanded={openMenu === "model"}
-                      onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
+                      aria-expanded={needsModel ? undefined : openMenu === "model"}
+                      onClick={() => needsModel ? onOpenModelSettings() : setOpenMenu(openMenu === "model" ? null : "model")}
                     >
                       <span>{resolvedModelLabel}</span>
-                      <ChevronDownIcon width={13} height={13} />
+                      {!needsModel && <ChevronDownIcon width={13} height={13} />}
                     </button>
                     {openMenu === "model" ? (
                       <ModelPickerPopover

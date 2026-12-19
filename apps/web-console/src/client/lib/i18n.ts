@@ -82,13 +82,12 @@ export const I18N_MESSAGES = {
     "korg.writable": "可写",
     "korg.defaultNotes": "默认笔记",
     "korg.public": "公开",
-    "korg.lexicalOnly": "词法",
-    "korg.manualOnly": "手动",
+    "korg.lexicalOnly": "关键词检索",
+    "korg.manualOnly": "仅指定时",
     "korg.enter": "进入",
     "korg.useInChat": "用于对话",
     "korg.clearScope": "取消限定",
     "korg.ungrouped": "未分组",
-    "korg.dirsAndIndexed": "{roots} 目录 · {indexed}/{total}",
 
     // 设置中心：分组与菜单
     "settings.title": "设置",
@@ -286,13 +285,12 @@ export const I18N_MESSAGES = {
     "korg.writable": "Writable",
     "korg.defaultNotes": "Notes",
     "korg.public": "Public",
-    "korg.lexicalOnly": "Lexical",
-    "korg.manualOnly": "Manual",
+    "korg.lexicalOnly": "Keywords only",
+    "korg.manualOnly": "On selection",
     "korg.enter": "Open",
     "korg.useInChat": "Use",
     "korg.clearScope": "Clear",
     "korg.ungrouped": "Ungrouped",
-    "korg.dirsAndIndexed": "{roots} dir · {indexed}/{total}",
 
     // Settings nav
     "settings.title": "Settings",

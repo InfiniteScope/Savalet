@@ -6,7 +6,7 @@ import {
   groupSessions, readSessionGroupMode, SESSION_GROUP_MODE_META, SESSION_GROUP_MODE_ORDER,
   sessionQueryTerms, writeSessionGroupMode, type SessionGroupMode,
 } from "../lib/session-grouping.ts";
-import { ActionMenu, ConfirmRemoval } from "./ActionMenu.tsx";
+import { ActionMenu, ConfirmAction } from "./ActionMenu.tsx";
 import {
   ArchiveIcon, ChevronDownIcon, CreatedCalendarIcon, DownloadIcon, EditIcon, MoreIcon,
   RecentClockIcon, ScopeFolderIcon, TrashIcon,
@@ -178,7 +178,7 @@ export const SessionHistory = memo(function SessionHistory({
           <button type="button" onClick={() => { clear(); inputRef.current?.focus(); }}>
             {en ? "Clear search" : "清空搜索"}
           </button>
-        </> : en ? "Your chats will appear here." : "发送第一条消息后，对话会保存在这里。"}
+        </> : en ? "Your chats will appear here." : "对话会保存在这里。"}
       </div>}
       {groups.map(group => {
         const folded = !search && collapsed.has(group.key);
@@ -243,7 +243,7 @@ export const SessionHistory = memo(function SessionHistory({
         return { label: modeLabel(value), icon: <Icon width={16} height={16}/>,
           checked: value === mode, select: () => chooseMode(value) };
       })}/>}
-    {removing && <ConfirmRemoval
+    {removing && <ConfirmAction
       title={removing.unsent ? en ? "Discard draft?" : "丢弃这份草稿？" : en ? "Delete this conversation?" : "删除这段对话？"}
       explanation={removing.unsent ? removing.title : en
         ? "“" + removing.title + "” and any unsent text will be permanently deleted."

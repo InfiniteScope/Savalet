@@ -106,7 +106,8 @@ export function ActionMenu({ anchor, label, items, onClose }: ActionMenuProps) {
   );
 }
 
-export function ConfirmRemoval({ title, explanation, cancel, confirm, onCancel, onConfirm }: {
+export function ConfirmAction({ title, explanation, cancel, confirm, destructive = true, onCancel, onConfirm }: {
+  destructive?: boolean;
   title: string;
   explanation: string;
   cancel: string;
@@ -135,7 +136,7 @@ export function ConfirmRemoval({ title, explanation, cancel, confirm, onCancel, 
       <p id={id + "-details"}>{explanation}</p>
       <footer>
         <button type="button" className="v2-btn-pill" onClick={onCancel}>{cancel}</button>
-        <button type="button" className="v2-btn-pill sv-remove" onClick={onConfirm}>{confirm}</button>
+        <button type="button" className={destructive ? "v2-btn-pill sv-remove" : "v2-btn-pill sv-accept"} onClick={onConfirm}>{confirm}</button>
       </footer>
     </dialog>,
     document.body,

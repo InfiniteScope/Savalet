@@ -174,6 +174,7 @@ import {
   type DirectoryImportMode,
 } from "./components/Dialogs.tsx";
 import { historyWithDrafts, type Draft } from "./lib/session-drafts.ts";
+import { ChatWelcome } from "./components/ChatWelcome.tsx";
 import { SessionHistory, searchHistoryKey } from "./components/SessionHistory.tsx";
 import {
   LEFT_SIDEBAR_MAX,
@@ -184,7 +185,6 @@ import {
 } from "./lib/chat-turns.ts";
 import {
   ActivityIcon,
-  ArrowOutIcon,
   CloseIcon,
   DownloadIcon,
   TerminalDocIcon,
@@ -198,7 +198,6 @@ import {
   MoonIcon,
   PanelIcon,
   PlusIcon,
-  RecentClockIcon,
   SavaletMark,
   ScopeFolderIcon,
   SearchIcon,
@@ -353,18 +352,6 @@ function usageText(usage?: AnswerUsage | null): string {
   }
   return parts.join(" · ");
 }
-
-const OWNER_PROMPTS = [
-  [RecentClockIcon, "总结最近新增或改动的笔记", "Summarize recently added or edited notes"],
-  [AtlasIcon, "对比几篇论文的核心观点，并列出证据", "Compare the main claims of several papers and cite the evidence"],
-  [SearchIcon, "查找笔记里关于架构约束的记录", "Find architecture constraints in my notes"],
-] as const;
-
-const GUEST_PROMPTS = [
-  [RecentClockIcon, "最近更新了哪些公开文章？", "Which public posts were updated recently?"],
-  [AtlasIcon, "概括博客的写作脉络与关注方向", "Summarize the main themes of this blog"],
-  [SearchIcon, "有哪些工程实践文章值得先读？", "Which engineering posts should I read first?"],
-] as const;
 
 function isPublicAtlasPath(): boolean {
   try {
@@ -644,6 +631,7 @@ export function App() {
     defaultGroupId: string | null;
   } | null>(null);
   const [workspaceConfirmBusy, setWorkspaceConfirmBusy] = useState(false);
+  const [openingFolder, setOpeningFolder] = useState(false);
   const [workspaceConfirmError, setWorkspaceConfirmError] = useState("");
 
   const isOwner =
@@ -1380,6 +1368,13 @@ export function App() {
     },
     [knowledgePartitions, ownerView, savedSessions, sessionId, showToast],
   );
+
+  const selectLibrary = useCallback((id: string) => {
+    setDrawer(null);
+    void handleSelectConversationPartition(id, { rememberDefault: true });
+    setCenterView("chat");
+    setTerminalDockOpen(false);
+  }, [handleSelectConversationPartition]);
 
   const handleQuickAttachLocalPath = useCallback(
     async (rawPath: string, createIfMissing: boolean, { indexIntoKb, allowWrite }: NewFolderOptions): Promise<boolean> => {
@@ -2327,7 +2322,10 @@ export function App() {
       defaultGroupId?: string | null;
     }): Promise<void> => {
       try {
+        const epoch = ownerLoadEpochRef.current;
         const inspection = await inspectWorkspace(req.root_path);
+        if (epoch !== ownerLoadEpochRef.current || !currentComposer.current.ownerView) return;
+        setPartitionDetail(req.defaultPartitionId ?? null);
         setWorkspaceConfirmError("");
         setPendingImport({
           inspection,
@@ -2350,6 +2348,28 @@ export function App() {
     },
     [],
   );
+
+  const startFolderImport = async () => {
+    if (!canManageLocal || !ownerView || openingFolder) return;
+    setPartitionDetail(null);
+    setRightTab("knowledge");
+    setRightOpen(true);
+    if (pendingImport) return;
+    setOpeningFolder(true);
+    try {
+      const picked = await handlePickFolder();
+      if (!currentComposer.current.ownerView || picked.cancelled) return;
+      if (picked.path) {
+        await handleRequestImportDirectory({ root_path: picked.path, name: picked.name, defaultMode: "new_partition" });
+      } else {
+        showToast(picked.message || (language === "en" ? "Use Paste path in the library." : "请在知识库中粘贴目录路径。"));
+      }
+    } catch (error) {
+      showToast(describeError(error, "请选择可读取的资料目录"), "error");
+    } finally {
+      setOpeningFolder(false);
+    }
+  };
 
   const handleConfirmImportDirectory = useCallback(
     async (confirmInput: DirectoryImportConfirmInput): Promise<void> => {
@@ -2931,14 +2951,14 @@ export function App() {
     return map;
   }, [activeCheckpoints]);
 
-  // 正常时顶栏完全静默，仅实际故障时才亮出醒目告警胶囊
+  const needsModel = health?.llm?.configured === false && !modelRegistry?.llm_models.some(model => model.verified);
   const systemFaultText = useMemo(() => {
-    if (!healthChecked) return "";
-    if (!health) return "后端服务连接中断 · 查看诊断";
-    if (health.ipc?.ok === false) return "数据面连接异常 · 查看诊断";
-    if (health.llm?.configured === false) return "未配置模型密钥 · 查看设置";
+    if (!ownerView || !healthChecked) return "";
+    const en = language === "en";
+    if (!health) return en ? "Service disconnected" : "服务连接中断";
+    if (health.ipc?.ok === false) return en ? "Library offline" : "知识库连接中断";
     return "";
-  }, [health, healthChecked]);
+  }, [ownerView, language, health, healthChecked]);
 
   const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.nativeEvent.isComposing) return;
@@ -3520,7 +3540,8 @@ export function App() {
             <button
               type="button"
               className="v2-fault-pill visible"
-              onClick={() => openSettingsAt(health?.llm?.configured === false ? "models" : "logs")}
+              title={systemFaultText + (language === "en" ? " · View diagnostics" : " · 查看诊断")}
+              onClick={() => openSettingsAt("logs")}
             >
               <span className="v2-fault-dot" />
               <span>{systemFaultText}</span>
@@ -3973,33 +3994,34 @@ export function App() {
                 >
                   <div className="v2-chat-thread" ref={chatThreadRef}>
                     {messages.length === 0 ? (
-                      <div className="v2-welcome">
-                        <h2 className="v2-welcome-title">
-                          {ownerView ? t(language, "stage.emptyTitle")
-                            : language === "en" ? "Explore the public library" : "想了解哪些公开文章？"}
-                        </h2>
-                        <p className="v2-welcome-sub">
-                          {ownerView ? t(language, "stage.emptyHint")
-                            : language === "en" ? "Search public articles and follow citations to the original text."
-                            : "在公开文章中查找答案，点击引用可核对原文。"}
-                        </p>
-                        <div className="v2-prompt-grid">
-                          {(ownerView ? OWNER_PROMPTS : GUEST_PROMPTS).map(([Icon, zh, en]) => {
-                            const prompt = language === "en" ? en : zh;
-                            return <button key={zh} type="button" className="v2-prompt-chip"
-                              disabled={busy} onClick={() => void sendMessage(prompt)}>
-                              <Icon width={17} height={17}/><span>{prompt}</span>
-                              <ArrowOutIcon width={16} height={16}/>
-                            </button>;
-                          })}
-                        </div>
-                        {ownerView && canManageLocal && <button type="button" className="v2-digest-link"
-                          onClick={() => setCenterView("discovery")}>
-                          <BookmarkNoteIcon width={16} height={16}/>
-                          {language === "en" ? "Discover papers and engineering blogs" : "发现论文与技术博客"}
-                          {discoveryCount > 0 && <span className="v2-nav-pill notice">{discoveryCount}</span>}
-                        </button>}
-                      </div>
+                      <ChatWelcome en={language === "en"} publicOnly={!ownerView} canManageLocal={canManageLocal}
+                        configured={!needsModel} partitions={knowledgePartitions} activeId={activePartitionId}
+                        hasAttachment={attachments.length > 0} onlyLibrary={strictGrounding} work={interactionMode === "work"}
+                        pending={openingFolder || workspaceConfirmBusy}
+                        onAction={id => {
+                          if (id === "model") openSettingsAt("models");
+                          if (id === "agents") openSettingsAt("interop");
+                          if (id === "discover") setCenterView("discovery");
+                          if (id === "atlas") setCenterView("atlas");
+                          if (id === "folder") void startFolderImport();
+                          if (id === "select") {
+                            setPartitionDetail(null);
+                            setRightTab("knowledge");
+                            setRightOpen(true);
+                          }
+                        }}
+                        onPrompt={prompt => {
+                          const text = input.trim() ? input + "\n" + prompt : prompt;
+                          handleComposerInputChange(text);
+                          window.requestAnimationFrame(() => {
+                            const el = composerInputRef.current;
+                            if (!el) return;
+                            el.focus({ preventScroll: true });
+                            const placeholder = /「 」|\[ \]/.exec(prompt);
+                            const start = placeholder ? text.length - prompt.length + placeholder.index + 1 : text.length;
+                            el.setSelectionRange(start, start + (placeholder ? 1 : 0));
+                          });
+                        }}/>
                     ) : (
                       messages.map((message, index) => {
                         const checkpoint = checkpointByIndex.get(index);
@@ -4267,14 +4289,12 @@ export function App() {
                   fastModelName={fastModelName}
                   mainModelName={mainModelName}
                   modelRegistry={modelRegistry}
+                  needsModel={needsModel}
                   modelOverride={modelOverride}
                   onModelOverrideChange={handleSelectModel}
                   onToggleSmartRouting={(enabled) => void handleToggleSmartRouting(enabled)}
                   onToggleModelFavorite={(modelId, fav) => void handleToggleModelFavorite(modelId, fav)}
-                  onOpenModelSettings={() => {
-                    setSettingsTab("models");
-                    setSettingsOpen(true);
-                  }}
+                  onOpenModelSettings={() => openSettingsAt("models")}
                   interactionMode={interactionMode}
                   onInteractionModeChange={setInteractionMode}
                   permissionMode={permissionMode}
@@ -4484,11 +4504,7 @@ export function App() {
                     fetchHealth().then(setHealth).catch(() => {}),
                   ]);
                 }}
-                onSelectChatPartition={(pid) => {
-                  setDrawer(null);
-                  void handleSelectConversationPartition(pid, { rememberDefault: true });
-                  setCenterView("chat");
-                }}
+                onSelectChatPartition={selectLibrary}
                 onCreateGroup={handleCreateGroup}
                 onRenameGroup={handleRenameGroup}
                 onDeleteGroup={handleDeleteGroup}

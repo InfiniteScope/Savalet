@@ -524,11 +524,13 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(app, /KnowledgeOrgPanel/);
   assert.match(app, /知识库/);
 
-  const korg = clientSource("components/KnowledgeOrgPanel.tsx");
+  const korg = clientSource("components/KnowledgeOrgPanel.tsx") + clientSource("components/LibraryDetails.tsx");
   assert.match(korg, /CatalogPanel/);
   assert.match(korg, /向此分区添加目录/);
   assert.match(korg, /新建分组/);
-  assert.match(korg, /未分组分区/);
+  assert.match(korg, /korg\.ungrouped/);
+  assert.match(korg, /libraryList\(groups, partitions, query\)/);
+  assert.match(korg, /ConfirmAction/);
 
   const logsPanel = clientSource("components/LogsPanel.tsx");
   assert.match(logsPanel, /fetchAdminLogs/);
@@ -1278,7 +1280,7 @@ test("RAG settings, Rerank subtab, Recall Test workbench, and partition override
   assert.match(recallPanel, /相邻后文/);
   assert.match(recallPanel, /本次临时试调/);
 
-  const korg = clientSource("components/KnowledgeOrgPanel.tsx");
+  const korg = clientSource("components/KnowledgeOrgPanel.tsx") + clientSource("components/LibraryDetails.tsx");
   assert.match(korg, /PartitionRagOverrideBox/);
   assert.match(korg, /全量重建索引/);
   assert.match(korg, /召回测试/);
@@ -1295,7 +1297,7 @@ test("sidebar session list supports 3 grouping modes (updated, created, last-tur
   assert.match(history, /ScopeFolderIcon/);
   assert.match(history, /SESSION_GROUP_MODE_ORDER.map/);
   assert.match(history, /chooseMode\(value\)/);
-  assert.match(history, /ConfirmRemoval/);
+  assert.match(history, /ConfirmAction/);
 
   const icons = clientSource("components/icons.tsx");
   assert.match(icons, /export function RecentClockIcon/);
@@ -1821,10 +1823,10 @@ test("workbench keeps continuous corners, neutral controls and accessible trend 
   assert.match(view, /tel-denied-stripes/);
   assert.match(view, /tel-crosshair/);
   assert.match(view, /role="slider"[\s\S]*?aria-valuetext=[\s\S]*?ArrowLeft[\s\S]*?ArrowRight/);
-  const groups = clientSource("components/KnowledgeOrgPanel.tsx");
+  const groups = clientSource("components/KnowledgeOrgPanel.tsx") + clientSource("components/LibraryDetails.tsx");
   assert.match(groups, /className="korg-use"[\s\S]*?aria-pressed=\{isCurrentChat\}/);
   assert.match(groups, /id="detail-group-select"/);
-  assert.match(groups, /aria-expanded=\{manageGroup === group.id\}/);
+  assert.match(groups, /aria-expanded=\{groupMenu\?\.group\.id === group.id\}/);
 });
 
 test("settings search locates individual controls, routes models and respects guest visibility", () => {
