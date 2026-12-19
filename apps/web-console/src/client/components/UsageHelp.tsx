@@ -1,27 +1,38 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { t } from "../lib/i18n.ts";
 import { helpTopics, matchesTopic, type GuideEnvironment, type GuideTarget } from "../lib/handbook.ts";
 import { formatKeyComboParts } from "../lib/shortcuts.ts";
 import { ArrowOutIcon, BookIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SearchIcon } from "./icons.tsx";
 import "./UsageHelp.css";
 
+export interface HelpPosition { query: string; topic?: string }
+
 export interface UsageHelpProps extends GuideEnvironment {
   canManage: boolean;
   guideLinesShortcut: string;
-  onNavigateTab: (tab: GuideTarget) => void;
+  initial?: HelpPosition;
+  onNavigateTab: (tab: GuideTarget, position?: HelpPosition) => void;
   onReplayGuide: () => void;
 }
 
 export function UsageHelp({
-  language, local, desktop, canManage, guideLinesShortcut, onNavigateTab, onReplayGuide,
+  language, local, desktop, canManage, guideLinesShortcut, onNavigateTab, onReplayGuide, initial,
 }: UsageHelpProps) {
   const en = language === "en";
-  const [query, setQuery] = useState("");
-  const [active, setActive] = useState<string | null>("models");
+  const [query, setQuery] = useState(initial?.query ?? "");
   const prefix = useId();
   const search = useRef<HTMLInputElement>(null);
   const library = useMemo(() => helpTopics({ language, local, desktop }), [language, local, desktop]);
   const visible = library.filter(topic => matchesTopic(topic, query));
+  const [active, setActive] = useState<string | null>(initial?.topic ?? visible[0]?.id ?? null);
+  useEffect(() => {
+    if (!initial) return;
+    if (initial.topic) {
+      const handle = document.getElementById(prefix + "-title-" + initial.topic);
+      handle?.focus({ preventScroll: true });
+      handle?.closest("section")?.scrollIntoView({ block: "nearest" });
+    } else search.current?.focus({ preventScroll: true });
+  }, [initial, prefix]);
   const keys = formatKeyComboParts(guideLinesShortcut);
   if (!canManage) return null;
 
@@ -44,7 +55,7 @@ export function UsageHelp({
       <BookIcon width={22} height={22}/>
       <div>
         <h3>{en ? "First time here?" : "从哪里开始？"}</h3>
-        <p>{en ? "Choose a chapter or follow the guided tour." : "选择一个想做的任务，或用图解熟悉工作台。"}</p>
+        <p>{en ? "Search for a task below or replay the tour." : "在下方搜索问题，或按图解熟悉工作台。"}</p>
       </div>
       <button type="button" className="v2-btn-pill" onClick={onReplayGuide}>
         <RefreshIcon width={14} height={14}/>{t(language, "settings.help.replayGuide")}
@@ -101,16 +112,16 @@ export function UsageHelp({
               </span>}
             </li>)}</ol>
             <div className="sv-help-links">
-              <button type="button" onClick={() => onNavigateTab(topic.destination)}>
+              <button type="button" onClick={() => onNavigateTab(topic.destination, { query, topic: topic.id })}>
                 {topic.action}<ArrowOutIcon width={14} height={14}/>
               </button>
-              {["citations", "work"].includes(topic.id) && <button type="button" onClick={() => onNavigateTab("shortcuts")}>
+              {["citations", "work"].includes(topic.id) && <button type="button" onClick={() => onNavigateTab("shortcuts", { query, topic: topic.id })}>
                 {t(language, "settings.tab.shortcuts")}<ArrowOutIcon width={14} height={14}/>
               </button>}
-              {topic.id === "desktop" && <button type="button" onClick={() => onNavigateTab("plugins")}>
+              {topic.id === "desktop" && <button type="button" onClick={() => onNavigateTab("plugins", { query, topic: topic.id })}>
                 {t(language, "settings.tab.plugins")}<ArrowOutIcon width={14} height={14}/>
               </button>}
-              {topic.id === "profile" && <button type="button" onClick={() => onNavigateTab("security")}>
+              {topic.id === "profile" && <button type="button" onClick={() => onNavigateTab("security", { query, topic: topic.id })}>
                 {t(language, "settings.tab.security")}<ArrowOutIcon width={14} height={14}/>
               </button>}
             </div>

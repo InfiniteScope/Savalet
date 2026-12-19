@@ -92,7 +92,8 @@ export function ModelConfigPanel({
   onNotify,
 }: ModelConfigPanelProps) {
   // ---------- LLM 表单状态 ----------
-  const [showLlmForm, setShowLlmForm] = useState(false);
+  const [formOpen, setShowLlmForm] = useState<boolean | null>(null);
+  const llmForm = useRef<HTMLDivElement>(null);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [editingProviderId, setEditingProviderId] = useState<string | undefined>(undefined);
   const [providerName, setProviderName] = useState("DeepSeek");
@@ -175,6 +176,12 @@ export function ModelConfigPanel({
     () => (registry?.llm_models ?? []).filter((m) => m.verified),
     [registry],
   );
+
+  // A new library needs one working model before routing can be useful.
+  const showLlmForm = formOpen ?? (registry != null && verifiedModels.length === 0);
+  useEffect(() => {
+    if (formOpen) llmForm.current?.scrollIntoView({ block: "nearest" });
+  }, [formOpen, editingModelId]);
 
   // 修改任一核心连接字段时立即清除上次测试票据，强制重新测试后才能保存
   const invalidateLlmTest = () => {
@@ -502,11 +509,10 @@ export function ModelConfigPanel({
       </div>
       {subTab === "llm" ? (
         <div className="v2-mc-pane">
-          {/* 智能双档路由配置卡 */}
-          <div className="v2-mc-card">
+          {verifiedModels.length > 0 && <div className="v2-mc-card">
             <div className="v2-mc-card-head">
               <div>
-                <div className="v2-mc-card-title">智能双档路由</div>
+                <div className="v2-mc-card-title">按任务选择模型</div>
                 <div className="v2-mc-card-desc">
                   {registry?.routing.smart_routing_enabled
                     ? "按问题复杂度自动选择模型。手动选定模型后，当前对话优先使用该模型。"
@@ -517,9 +523,9 @@ export function ModelConfigPanel({
                 type="button"
                 role="switch"
                 aria-checked={Boolean(registry?.routing.smart_routing_enabled)}
-                aria-label="开启智能双档路由"
+                aria-label="开启按任务选择模型"
                 className={registry?.routing.smart_routing_enabled ? "v2-switch on" : "v2-switch"}
-                disabled={routingBusy || verifiedModels.length === 0}
+                disabled={routingBusy}
                 onClick={() =>
                   void handleUpdateRouting({
                     smart_routing_enabled: !registry?.routing.smart_routing_enabled,
@@ -536,20 +542,14 @@ export function ModelConfigPanel({
                 <select
                   className="v2-mc-select"
                   value={registry?.routing.fast_model_id ?? ""}
-                  disabled={routingBusy || verifiedModels.length === 0}
+                  disabled={routingBusy}
                   onChange={(event) =>
                     void handleUpdateRouting({ fast_model_id: event.target.value || null })
                   }
                 >
-                  {verifiedModels.length === 0 ? (
-                    <option value="">请先添加并测试模型</option>
-                  ) : (
-                    verifiedModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.provider_name} · {m.display_name}
-                      </option>
-                    ))
-                  )}
+                  {verifiedModels.map(m => (
+                    <option key={m.id} value={m.id}>{m.provider_name} · {m.display_name}</option>
+                  ))}
                 </select>
               </label>
 
@@ -558,39 +558,34 @@ export function ModelConfigPanel({
                 <select
                   className="v2-mc-select"
                   value={registry?.routing.main_model_id ?? ""}
-                  disabled={routingBusy || verifiedModels.length === 0}
+                  disabled={routingBusy}
                   onChange={(event) =>
                     void handleUpdateRouting({ main_model_id: event.target.value || null })
                   }
                 >
-                  {verifiedModels.length === 0 ? (
-                    <option value="">请先添加并测试模型</option>
-                  ) : (
-                    verifiedModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.provider_name} · {m.display_name}
-                      </option>
-                    ))
-                  )}
+                  {verifiedModels.map(m => (
+                    <option key={m.id} value={m.id}>{m.provider_name} · {m.display_name}</option>
+                  ))}
                 </select>
               </label>
             </div>
-          </div>
+          </div>}
 
-          {/* 已验证 LLM 列表 */}
-          <div className="v2-mc-section-bar">
-            <span className="v2-mc-section-title">已验证可用模型（{verifiedModels.length}）</span>
+          {!showLlmForm && <div className="v2-mc-section-bar">
+            <span className="v2-mc-section-title">
+              {verifiedModels.length ? "已验证的模型（" + verifiedModels.length + "）" : "接入对话模型"}
+            </span>
             <button type="button" className="v2-mc-primary-sm" onClick={openAddLlmForm}>
               <PlusIcon width={14} height={14} />
               <span>新增模型</span>
             </button>
-          </div>
+          </div>}
 
           {showLlmForm ? (
-            <div className="v2-mc-form-card">
+            <div className="v2-mc-form-card" ref={llmForm}>
               <div className="v2-mc-form-head">
                 <span className="v2-mc-card-title">
-                  {editingModelId ? "编辑模型配置" : "添加模型"}
+                  {editingModelId ? "编辑模型配置" : verifiedModels.length ? "添加模型" : "接入第一个对话模型"}
                 </span>
                 <button
                   type="button"
@@ -604,6 +599,9 @@ export function ModelConfigPanel({
                 </button>
               </div>
 
+              {!verifiedModels.length && <p className="v2-mc-card-desc">
+                先选服务商。使用云端模型时填入 API Key，使用本地模型时先启动服务。选好模型后测试连接并保存。
+              </p>}
               <div className="v2-mc-grid-2">
                 <ServicePicker kind="llm" protocol={protocol} baseUrl={baseUrl} onSelect={p => {
                   if (p.protocol === "disabled" || p.protocol === "local_hash") return;
@@ -788,8 +786,8 @@ export function ModelConfigPanel({
 
           <div className="v2-mc-list">
             {verifiedModels.length === 0 ? (
-              <div className="v2-mc-empty-box">
-                点击「新增模型」，选择服务商并粘贴密钥。选好模型后，测试连接并保存。
+              !showLlmForm && <div className="v2-mc-empty-box">
+                添加并验证一个对话模型后，就可以在对话中提问。向量和重排模型可以稍后设置。
               </div>
             ) : (
               verifiedModels.map((model) => {

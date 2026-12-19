@@ -303,7 +303,7 @@ export function InstructionsSettingsPanel({
         </span>
       </div>
 
-      <section className="v2-st-section">
+      <section className="v2-st-section" data-setting="persona" tabIndex={-1}>
         <div className="v2-st-section-head">
           <h4>对话性格与回答风格</h4>
           <span className="v2-muted-hint">影响所有对话路由的默认表达节奏</span>
@@ -373,7 +373,7 @@ export function InstructionsSettingsPanel({
         </div>
       </div>
 
-      <section className="v2-st-section">
+      <section className="v2-st-section" data-setting="prompt" tabIndex={-1}>
         <div className="v2-st-section-head">
           <h4>全局自定义指令（类似 CLAUDE.md / AGENTS.md）</h4>
           <span className="v2-muted-mono">{draft.custom_prompt.length} / 4000</span>
@@ -567,7 +567,7 @@ export function OrchestrationSettingsPanel({
 
   return (
     <div className="v2-settings-pane">
-      <section className="v2-st-section">
+      <section className="v2-st-section" data-setting="compaction" tabIndex={-1}>
         <div className="v2-st-section-head">
           <h4>{en ? "Context window & checkpoint compaction" : "上下文窗口与检查点压缩"}</h4>
           <span className="v2-muted-hint">
@@ -681,7 +681,7 @@ export function OrchestrationSettingsPanel({
         </div>
       </section>
 
-      <section className="v2-st-section">
+      <section className="v2-st-section" data-setting="budget" tabIndex={-1}>
         <div className="v2-st-section-head">
           <h4>任务执行与推理预算</h4>
           <span className="v2-muted-hint">设置单次任务的执行步数、温度与推理强度。</span>
@@ -2089,11 +2089,11 @@ export function StorageSettingsPanel({
   }
 
   return (
-    <div className="v2-settings-pane">
+    <div className="v2-settings-pane" data-loading={loading}>
       {local && <DataTransferPanel onCopy={copyPlainText} />}
       {/* 数据位置 */}
       {overview ? (
-        <section className="v2-st-section">
+        <section className="v2-st-section" data-setting="locations" tabIndex={-1}>
           <div className="v2-st-section-head">
             <h4>当前数据位置</h4>
           </div>
@@ -2127,7 +2127,7 @@ export function StorageSettingsPanel({
       ) : null}
       {/* 默认笔记目录（双层写策略·第 1 层：不打扰用户现有代码与论文目录） */}
       {defaultNotes ? (
-        <section className="v2-st-card v2-notes-dir-card">
+        <section className="v2-st-card v2-notes-dir-card" data-setting="notes" tabIndex={-1}>
           <div className="v2-st-card-top">
             <div>
               <div className="v2-st-title">默认笔记目录</div>
@@ -2351,7 +2351,7 @@ export function StorageSettingsPanel({
       </section>
 
       {/* 已归档的对话 */}
-      <section className="v2-st-section">
+      <section className="v2-st-section" data-setting="archive" tabIndex={-1}>
         <div className="v2-st-section-head">
           <h4>
             已归档的对话{archivedSessions.length > 0 ? `（${archivedSessions.length}）` : ""}

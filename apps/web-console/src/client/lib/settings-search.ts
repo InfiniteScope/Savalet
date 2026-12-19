@@ -19,7 +19,7 @@ const fields = [
 ] as const;
 
 const models = [
-  ["llm", "大语言模型", "Language models", "llm api key 路由 提供商"],
+  ["llm", "大语言模型", "Language models", "llm api key apikey 密钥 模型目录 添加模型 模型连接 接口 服务商 路由 提供商 Ollama DeepSeek Claude Gemini Anthropic OpenAI"],
   ["embedding", "向量模型", "Embedding", "embedding 嵌入 索引 重建 关键词 本地哈希 维度"],
   ["rerank", "重排模型", "Rerank", "rerank 排序"],
   ["rag", "RAG 参数", "RAG settings", "rag 分块 检索 top-k"],
@@ -27,14 +27,39 @@ const models = [
 ] as const;
 
 const interop = [
+  ["local", "本机接入", "Local agents", "MCP CLI 本机接入 本机 Agent 一键接入 自动接入 扫描 检测 重扫 重新扫描 OpenCode Codex DSH Claude Code Kimi Code preferences scan connect"],
   ["pack", "导出简报", "Export brief", "静态 上下文 镜像 画像 场景 偏好 分区 context pack markdown"],
   ["manual", "手动配置", "Manual setup", "cli skill mcp stdio http 配置 示例 命令"],
 ] as const;
 
-export function settingsDestinations(query: string, language: UiLanguage, canManage: boolean, desktop = false) {
-  const terms = query.toLowerCase().trim().split(/\s+/);
-  if (!terms[0]) return [];
-  const matches = (text: string) => terms.every(term => text.toLowerCase().includes(term));
+const panels = [
+  ["instructions", "persona", "对话风格", "Reply style", "性格 回答风格 语气 语言 persona style tone"],
+  ["instructions", "prompt", "全局自定义指令", "Custom instructions", "提示词 system prompt AGENTS.md Claude.md"],
+  ["orchestration", "compaction", "上下文压缩", "Context compaction", "上下文窗口 自动压缩 阈值 Token 长对话 checkpoint context length"],
+  ["orchestration", "budget", "任务执行与推理预算", "Task limits", "步骤 工具步数 超时 推理强度 温度 token timeout temperature budget steps"],
+  ["storage", "archive", "已归档的对话", "Archived chats", "历史对话 聊天记录 归档 找回 恢复 会话 还原 导出 history restore archive"],
+  ["storage", "locations", "当前数据位置", "Data locations", "数据目录 路径 数据在哪 本地存储 空间 用量 location directory path disk"],
+  ["storage", "notes", "默认笔记目录", "Notes folder", "本地笔记 目录 笔记库 文件夹 写入 保存位置 notes folder"],
+  ["storage", "transfer", "数据迁移与备份", "Migration and backup", "搬家 备份 恢复 导入 还原 换机 旧版数据 旧数据 恢复备份 开发版 丢失 数据找不到 迁移 备份恢复 backup migration import restore"],
+  ["plugins", "local-notes", "本地文件写入", "Local file writing", "local-notes 笔记插件 写入插件 本地写入 Office Word Excel PPT"],
+  ["plugins", "research-agent", "文档研读", "Document review", "长文 研究助手 research"],
+  ["plugins", "harness-dock", "系统终端", "System terminal", "PowerShell Shell CLI 桌面终端 终端"],
+  ["plugins", "desktop-verifier", "脚本验证", "Script verification", "测试 验证器 运行检查 verifier"],
+  ["plugins", "desktop-companion", "桌面悬浮窗插件", "Floating window plugin", "悬浮球 桌面胶囊 浮窗 companion"],
+] as const;
+
+// Match every search term, including mixed Chinese / English and common API spellings.
+export function settingsMatch(query: string, ...values: string[]): boolean {
+  const text = values.join(" ").toLowerCase();
+  return query.trim().toLowerCase().split(/\s+/).every(term => {
+    if (/^[a-z]{2}$/.test(term)) return text.split(/[^a-z]+/).includes(term);
+    return text.includes(term);
+  });
+}
+
+export function settingsDestinations(query: string, language: UiLanguage, canManage: boolean, desktop = false, local = desktop) {
+  if (!query.trim()) return [];
+  const matches = (text: string) => settingsMatch(query, text);
   const rows = fields.flatMap(([tab, id, aliases]) => {
     if (!canManage && tab !== "appearance") return [];
     const label = t(language, `settings.${tab}.${id}` as I18nKey);
@@ -44,7 +69,7 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
     matches([zh, en, aliases].join(" ")) ? [{ tab: "models" as const, id, label: language === "en" ? en : zh }] : []
   ) : [];
   const connections = canManage ? interop.flatMap(([id, zh, en, aliases]) =>
-    matches([zh, en, aliases].join(" ")) ? [{ tab: "interop" as const, id, label: language === "en" ? en : zh }] : []
+    (id !== "local" || local) && matches([zh, en, aliases].join(" ")) ? [{ tab: "interop" as const, id, label: language === "en" ? en : zh }] : []
   ) : [];
   const updates = desktop && canManage && matches("版本更新 自动检查 自动下载 desktop updates version download")
     ? [{ tab: "about" as const, id: "updates", label: language === "en" ? "Desktop updates" : "版本更新" }] : [];
@@ -53,5 +78,10 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
     ["companion", "桌面悬浮窗", "Floating window", "悬浮球 胶囊 快速对话 随手记 桌面 全局快捷键 浮窗 companion quick chat shortcut"],
   ].flatMap(([id, zh, en, aliases]) => matches([zh, en, aliases].join(" "))
     ? [{ tab: "general" as const, id, label: language === "en" ? en : zh }] : []) : [];
-  return [...rows, ...tabs, ...connections, ...shell, ...updates];
+  const sections = canManage ? panels.flatMap(([tab, id, zh, en, aliases]) => {
+    if (id === "transfer" && !local) return [];
+    if (tab === "plugins" && !desktop && (id === "harness-dock" || id.startsWith("desktop-"))) return [];
+    return matches([zh, en, aliases].join(" ")) ? [{ tab, id, label: language === "en" ? en : zh }] : [];
+  }) : [];
+  return [...rows, ...tabs, ...connections, ...shell, ...updates, ...sections];
 }

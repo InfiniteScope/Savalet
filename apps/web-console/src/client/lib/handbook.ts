@@ -2,7 +2,7 @@ import type { UiLanguage } from "./theme.ts";
 
 export type GuideScene = "models" | "library" | "citations" | "profile" | "interop" | "discovery" | "plugins" | "desktop";
 export type GuideTarget = "models" | "library" | "chat" | "profile" | "interop" | "discovery" | "plugins" |
-  "general" | "desktop" | "storage" | "security" | "shortcuts" | "orchestration" | "help" | "recall" | "logs" | "atlas" | "annotations";
+  "general" | "desktop" | "archive" | "storage" | "security" | "shortcuts" | "orchestration" | "help" | "recall" | "logs" | "atlas" | "annotations";
 export interface GuideEnvironment {
   language: UiLanguage;
   local: boolean;
@@ -35,8 +35,8 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
         "Keep your files on your computer. Ask me about them or connect the agents you use. To chat, start with a language model."),
       action: t("配置模型", "Set up a model"), destination: "models",
       steps: [
-        t("打开「模型与 RAG」，添加模型，选择服务商。使用云端模型时粘贴服务商的 API Key。",
-          "Open Models & RAG, add a model and choose your provider. For a hosted model, paste the provider’s API key."),
+        t("打开「模型与 RAG」，选择服务商。使用云端模型时粘贴 API Key，使用本地模型时先启动服务。",
+          "Open Models & RAG and pick a provider. Paste the API key for a hosted model or start your local service."),
         t("从模型目录选择可用模型，测试连接后保存并启用。目录没有列出时，填入服务商给出的模型 ID。",
           "Pick an available model, test it, then save and enable it. If it is missing, enter its exact model ID."),
         t("回到对话，先发一句简短的问题。向量和重排模型可以稍后配置。使用云端模型时，对话和选中的资料片段可能会发给服务商。",
@@ -220,7 +220,7 @@ export function helpTopics(env: GuideEnvironment): HelpTopic[] {
     {
       id: "archive", label: t("历史对话", "History"), title: t("怎么找回归档的对话？", "Where are archived chats?"),
       summary: t("查找、归档与恢复", "Find, archive and restore"),
-      destination: "storage", action: t("打开存储与数据", "Open storage"), tags: "归档 历史 会话 删除 聊天记录 archive restore",
+      destination: "archive", action: t("查看归档对话", "View archived chats"), tags: "归档 历史 会话 删除 聊天记录 archive restore",
       steps: [
         t("先在左侧搜索对话标题。清空搜索词后可查看完整历史。", "Search by chat title in the left sidebar. Clear the query to see all recent chats."),
         t("归档后对话从侧栏移走。在「存储与数据」找到归档记录并恢复。删除和归档是两种操作，删除后无法从归档取回。",

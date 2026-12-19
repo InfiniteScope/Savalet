@@ -92,12 +92,12 @@ export const I18N_MESSAGES = {
 
     // 设置中心：分组与菜单
     "settings.title": "设置",
-    "settings.searchPlaceholder": "搜索设置…",
+    "settings.searchPlaceholder": "搜索设置",
     "settings.noMatches": "无匹配项",
-    "settings.group.personal": "个人与交互",
-    "settings.group.agent": "智能体与编排",
-    "settings.group.interop": "互联与安全",
-    "settings.group.ops": "存储与运维",
+    "settings.group.personal": "个人偏好",
+    "settings.group.agent": "模型与工具",
+    "settings.group.interop": "连接与权限",
+    "settings.group.ops": "数据与帮助",
     "settings.tab.general": "常规",
     "settings.tab.appearance": "外观与语言",
     "settings.tab.shortcuts": "快捷键",
@@ -114,7 +114,7 @@ export const I18N_MESSAGES = {
 
     // 设置：常规
     "settings.general.heading": "常规",
-    "settings.general.subtitle": "管理消息发送、回复显示和新对话的默认行为。",
+    "settings.general.subtitle": "设置发送方式、提醒和新对话的默认选项。",
     "settings.general.secInteraction": "对话与交互",
     "settings.general.sendKey": "发送快捷键",
     "settings.general.sendKeyHint": "按 Shift + Enter 换行",
@@ -122,7 +122,7 @@ export const I18N_MESSAGES = {
     "settings.general.autoTrace": "展开执行轨迹",
     "settings.general.autoTraceHint": "回复结束后保持思考过程与工具详情展开",
     "settings.general.defaultGuides": "证据辅助线",
-    "settings.general.defaultGuidesHint": "启动时自动显示引用连线（Ctrl+Shift+G）",
+    "settings.general.defaultGuidesHint": "启动时显示引用与原文的连线",
     "settings.general.notify": "后台完成提醒",
     "settings.general.notifyHint": "窗口在后台时，长回复完成后通知我",
     "settings.general.notifyGranted": "已授权",
@@ -138,7 +138,7 @@ export const I18N_MESSAGES = {
 
     // 设置：外观与语言
     "settings.appearance.heading": "外观与语言",
-    "settings.appearance.subtitle": "主题配色、字号密度、界面语言与动效。",
+    "settings.appearance.subtitle": "调整主题、字号、语言和动效。",
     "settings.appearance.theme": "界面外观",
     "settings.appearance.themeHint": "跟随系统或手动固定浅色 / 深色",
     "settings.appearance.themeSystem": "跟随系统",
@@ -177,19 +177,9 @@ export const I18N_MESSAGES = {
 
     // 设置：使用帮助
     "settings.help.heading": "使用帮助",
-    "settings.help.subtitle": "离线操作参考、常见问题与设置直达。",
-    "settings.help.heroTitle": "入门指引",
-    "settings.help.heroDesc": "四步完成上手，可随时重看完整引导。",
+    "settings.help.subtitle": "按问题查找操作步骤，也可以重新查看入门指引。",
     "settings.help.replayGuide": "重新查看入门指引",
     "settings.help.loading": "正在加载使用帮助…",
-    "settings.help.searchPlaceholder": "搜索任务、功能或问题（如 目录、引用、Work）…",
-    "settings.help.searchClear": "清除搜索",
-    "settings.help.quickJumps": "常用设置",
-    "settings.help.secTasks": "常见任务",
-    "settings.help.secFaq": "常见问题",
-    "settings.help.matchCount": "找到 {n} 项",
-    "settings.help.empty": "没有找到匹配的帮助内容，换个关键词试试。",
-    "settings.help.resetSearch": "清除筛选",
 
     // 设置：关于
     "settings.about.heading": "关于 Savalet",
@@ -213,9 +203,9 @@ export const I18N_MESSAGES = {
     "settings.interop.heading": "跨端接入",
     "settings.interop.subtitle": "连接外部 Agent，或为下一次对话准备一份简报。",
     "settings.storage.heading": "存储与数据",
-    "settings.storage.subtitle": "本地占用、默认笔记目录与归档维护。",
+    "settings.storage.subtitle": "查看数据位置、默认笔记目录和已归档的对话。",
     "settings.logs.heading": "诊断日志",
-    "settings.logs.subtitle": "服务端、savaletd 与检索运行日志。",
+    "settings.logs.subtitle": "查看服务和检索记录，定位最近的错误。",
     "settings.models.heading": "模型与 RAG",
     "settings.models.subtitle": "大语言模型、向量、重排与检索参数。",
     "settings.shortcuts.heading": "快捷键",
@@ -306,12 +296,12 @@ export const I18N_MESSAGES = {
 
     // Settings nav
     "settings.title": "Settings",
-    "settings.searchPlaceholder": "Search settings…",
+    "settings.searchPlaceholder": "Find a setting",
     "settings.noMatches": "No matching settings",
-    "settings.group.personal": "General & UI",
-    "settings.group.agent": "Agent & Models",
-    "settings.group.interop": "Interop & Security",
-    "settings.group.ops": "Storage & Ops",
+    "settings.group.personal": "Preferences",
+    "settings.group.agent": "Models & tools",
+    "settings.group.interop": "Access",
+    "settings.group.ops": "Data & help",
     "settings.tab.general": "General",
     "settings.tab.appearance": "Appearance",
     "settings.tab.shortcuts": "Shortcuts",
@@ -323,7 +313,7 @@ export const I18N_MESSAGES = {
     "settings.tab.security": "Security",
     "settings.tab.storage": "Storage",
     "settings.tab.logs": "Logs",
-    "settings.tab.help": "Usage Help",
+    "settings.tab.help": "Help",
     "settings.tab.about": "About",
 
     // Settings: General
@@ -336,7 +326,7 @@ export const I18N_MESSAGES = {
     "settings.general.autoTrace": "Keep trace expanded",
     "settings.general.autoTraceHint": "Leave reasoning and tool steps open after completion",
     "settings.general.defaultGuides": "Enable citation guides on launch",
-    "settings.general.defaultGuidesHint": "Draw links between citations and evidence (Ctrl+Shift+G)",
+    "settings.general.defaultGuidesHint": "Show links between citations and sources on startup",
     "settings.general.notify": "Completion alert",
     "settings.general.notifyHint": "Notify when a long response finishes in the background",
     "settings.general.notifyGranted": "Allowed",
@@ -390,20 +380,10 @@ export const I18N_MESSAGES = {
     "settings.security.logout": "Sign Out",
 
     // Settings: Usage Help
-    "settings.help.heading": "Usage Help",
-    "settings.help.subtitle": "Offline workflows, FAQ, and direct links to settings.",
-    "settings.help.heroTitle": "Onboarding Guide",
-    "settings.help.heroDesc": "Four steps to get started — replay the full walkthrough anytime.",
+    "settings.help.heading": "Help",
+    "settings.help.subtitle": "Find a task here or revisit the tour.",
     "settings.help.replayGuide": "Replay onboarding guide",
     "settings.help.loading": "Loading usage help…",
-    "settings.help.searchPlaceholder": "Search workflows or FAQ (e.g. folder, citation, Work)…",
-    "settings.help.searchClear": "Clear search",
-    "settings.help.quickJumps": "Quick settings",
-    "settings.help.secTasks": "Common workflows",
-    "settings.help.secFaq": "FAQ",
-    "settings.help.matchCount": "{n} matches",
-    "settings.help.empty": "No matching help entries. Try a different keyword.",
-    "settings.help.resetSearch": "Clear filter",
 
     // Settings: About
     "settings.about.heading": "About Savalet",

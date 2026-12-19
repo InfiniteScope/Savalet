@@ -128,7 +128,7 @@ export function DataTransferPanel({ onCopy }: { onCopy: (text: string) => Promis
   }
 
   return (
-    <section className="v2-st-section v2-transfer" aria-busy={busy}>
+    <section className="v2-st-section v2-transfer" data-setting="transfer" tabIndex={-1} aria-busy={busy}>
       <div className="v2-st-section-head">
         <h4>数据迁移与备份</h4>
         <button type="button" className="v2-btn-pill compact" disabled={busy} onClick={() => void run(async () => {

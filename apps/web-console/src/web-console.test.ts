@@ -1462,10 +1462,10 @@ test("fixed-size categorized settings workbench wires icons, search, Harness per
   );
   const settingsText = `${settings}\n${i18n}`;
   for (const label of [
-    "个人与交互",
-    "智能体与编排",
-    "互联与安全",
-    "存储与运维",
+    "个人偏好",
+    "模型与工具",
+    "连接与权限",
+    "数据与帮助",
     "搜索设置",
     "常规",
     "外观",

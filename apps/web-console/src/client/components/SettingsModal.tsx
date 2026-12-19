@@ -9,11 +9,12 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { DesktopUpdates, type UpdateController } from "./DesktopUpdates.tsx";
-import { settingsDestinations } from "../lib/settings-search.ts";
+import { revealSetting } from "../lib/settings-focus.ts";
+import { settingsDestinations, settingsMatch } from "../lib/settings-search.ts";
 import { resetHarnessSettings, saveHarnessSettings } from "../lib/api.ts";
 import type { ActiveModelContextLimit } from "../lib/context-limits.ts";
 import { t, type I18nKey } from "../lib/i18n.ts";
-import { resolveShortcutMap } from "../lib/shortcuts.ts";
+import { formatKeyComboCompact, resolveShortcutMap } from "../lib/shortcuts.ts";
 import type { FontScale, ThemeMode, UiLanguage } from "../lib/theme.ts";
 import type { UiPreferences } from "../lib/ui-prefs.ts";
 import type {
@@ -41,9 +42,11 @@ import { PluginsSettingsPanel } from "./PluginsSettingsPanel.tsx";
 import { LogsPanel } from "./LogsPanel.tsx";
 import { ModelConfigPanel, type ModelConfigSubTab } from "./ModelConfigPanel.tsx";
 import type { GuideTarget } from "../lib/handbook.ts";
-import type { UsageHelpProps } from "./UsageHelp.tsx";
+import type { HelpPosition, UsageHelpProps } from "./UsageHelp.tsx";
 import {
   CheckIcon,
+  ChevronLeftIcon,
+  LeftPanelIcon,
   CloseIcon,
   CpuIcon,
   DatabaseIcon,
@@ -111,7 +114,7 @@ export interface SettingsModalProps {
   onPluginsChanged?: () => Promise<void> | void;
   onPluginExample?: ((text: string) => void) | undefined;
   onOpenTerminal?: (() => void) | undefined;
-  initialFocus?: "closeMode" | null;
+  initialFocus?: "closeMode" | "archive" | null;
   initialModelSubTab?: ModelConfigSubTab;
   initialRecallPartitionId?: string | null;
   onNotify?: (message: string) => void;
@@ -399,12 +402,18 @@ export function SettingsModal({
   const [modelSubTab, setModelSubTab] = useState<ModelConfigSubTab>(initialModelSubTab);
   const [interopView, setInteropView] = useState<InteropView>(authMode === "local" ? "local" : "pack");
   const [searchQuery, setSearchQuery] = useState("");
+  const [showCategories, setShowCategories] = useState(false);
+  const [focusHit, setFocusHit] = useState<{ tab: SettingsTab; id: string } | null>(null);
+  const [helpPosition, setHelpPosition] = useState<HelpPosition>();
+  const [helpKey, setHelpKey] = useState(0);
+  const [returnToHelp, setReturnToHelp] = useState(false);
+  const en = language === "en";
   const dialogRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const destinations = useMemo(
-    () => settingsDestinations(searchQuery, language, canManage, health?.desktop_host === true),
-    [searchQuery, language, canManage, health?.desktop_host],
+    () => settingsDestinations(searchQuery, language, canManage, shell.active, authMode === "local"),
+    [searchQuery, language, canManage, shell.active, authMode],
   );
   const [savingSafety, setSavingSafety] = useState(false);
 
@@ -433,13 +442,23 @@ export function SettingsModal({
     }
   }, [activeTab, modelSubTab, open]);
 
-  const shellReady = !!shell.state;
   useEffect(() => {
-    if (!open || !initialFocus || activeTab !== "general" || !shellReady) return;
-    const row = bodyRef.current?.querySelector('[data-setting="' + initialFocus + '"]');
-    row?.closest("section")?.scrollIntoView({ block: "nearest" });
-    row?.querySelector<HTMLElement>("button[aria-pressed=true]")?.focus({ preventScroll: true });
-  }, [activeTab, initialFocus, open, shellReady]);
+    if (!open || !bodyRef.current || showCategories) return;
+    const id = initialFocus ?? (focusHit?.tab === activeTab ? focusHit.id : null);
+    if (id) return revealSetting(bodyRef.current, id);
+  }, [activeTab, initialFocus, focusHit, open, showCategories]);
+
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 900px)");
+    function resize() {
+      if (!narrow.matches) setShowCategories(false);
+      else if (searchRef.current === document.activeElement || !!searchRef.current?.value) {
+        setShowCategories(true);
+      }
+    }
+    narrow.addEventListener("change", resize);
+    return () => narrow.removeEventListener("change", resize);
+  }, []);
 
   const effectiveHarness = harnessSettings ?? FALLBACK_HARNESS_SETTINGS;
 
@@ -463,11 +482,8 @@ export function SettingsModal({
       const items = group.items.filter((item) => {
         if (item.ownerOnly && !canManage) return false;
         if (!q) return true;
-        return (
-          t(language, item.labelKey).toLowerCase().includes(q) ||
-          t(language, item.headingKey).toLowerCase().includes(q) ||
-          t(language, item.subtitleKey).toLowerCase().includes(q) ||
-          item.keywords.toLowerCase().includes(q)
+        return settingsMatch(q,
+          t(language, item.labelKey), t(language, item.headingKey), t(language, item.subtitleKey), item.keywords,
         );
       });
       return { ...group, items };
@@ -572,24 +588,64 @@ export function SettingsModal({
 
   const resolvedTab = activeMeta.id;
 
-  function navigate(tab: SettingsTab, hit?: (typeof destinations)[number]) {
+  function clearSearch() {
     setSearchQuery("");
-    if (hit?.tab === "models") setModelSubTab(hit.id);
-    if (hit?.tab === "interop") setInteropView(hit.id);
-    onTabChange(tab);
+    searchRef.current?.focus();
+  }
+
+  function showSearch() {
+    if (window.matchMedia("(max-width: 900px)").matches) setShowCategories(true);
     requestAnimationFrame(() => {
-      const row = hit && hit.tab !== "models"
-        ? bodyRef.current?.querySelector('[data-setting="' + hit.id + '"]')
-        : null;
-      const target = row?.querySelector<HTMLElement>("button[aria-pressed=true], [role=switch]") ??
-        (hit?.tab === "models" ? bodyRef.current?.querySelector<HTMLElement>(".v2-mc-subtab.active") : null) ??
-        dialogRef.current?.querySelector<HTMLElement>(".v2-modal-tab.active");
-      const focusTarget = target?.getClientRects().length ? target : dialogRef.current?.querySelector<HTMLElement>(".v2-modal-jump");
-      focusTarget?.focus({ preventScroll: true });
-      (row ?? focusTarget)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      searchRef.current?.focus();
+      searchRef.current?.select();
     });
   }
 
+  function hideCategories() {
+    setShowCategories(false);
+    setSearchQuery("");
+    requestAnimationFrame(() => dialogRef.current?.querySelector<HTMLElement>(".v2-modal-jump")?.focus());
+  }
+
+  function navigate(tab: SettingsTab, hit?: (typeof destinations)[number]) {
+    setShowCategories(false);
+    setSearchQuery("");
+    setHelpPosition(undefined);
+    setReturnToHelp(false);
+    if (hit?.tab === "models") setModelSubTab(hit.id);
+    if (hit?.tab === "interop") setInteropView(hit.id);
+    setFocusHit(hit ? { tab, id: tab === "models" ? "modelTab" : hit.id } : null);
+    onTabChange(tab);
+    requestAnimationFrame(() => {
+      if (hit && bodyRef.current?.contains(document.activeElement)) return;
+      const selected = dialogRef.current?.querySelector<HTMLElement>(".v2-modal-tab.active");
+      const target = selected?.getClientRects().length
+        ? selected : dialogRef.current?.querySelector<HTMLElement>(".v2-modal-jump");
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+  }
+
+  function openHelp(position?: HelpPosition) {
+    setSearchQuery("");
+    setShowCategories(false);
+    setFocusHit(null);
+    setReturnToHelp(false);
+    setHelpPosition(position);
+    setHelpKey(key => key + 1);
+    onTabChange("help");
+  }
+
+  function followHelp(target: GuideTarget, position?: HelpPosition) {
+    setSearchQuery("");
+    setHelpPosition(position);
+    setReturnToHelp(!!position);
+    setFocusHit(null);
+    if (target === "recall" || target === "models") setModelSubTab(target === "recall" ? "recall" : "llm");
+    if (target === "interop") setInteropView(authMode === "local" ? "local" : "pack");
+    dialogRef.current?.focus({ preventScroll: true });
+    onHelpAction(target);
+  }
 
   return (
     <div
@@ -607,14 +663,13 @@ export function SettingsModal({
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          if (searchQuery) {
-            setSearchQuery("");
-            searchRef.current?.focus();
-          } else onClose();
+          if (searchQuery) clearSearch();
+          else if (showCategories) hideCategories();
+          else onClose();
         } else if ((event.ctrlKey || event.metaKey) && ["f", "k"].includes(event.key.toLowerCase())) {
           event.preventDefault();
-          searchRef.current?.focus();
-          searchRef.current?.select();
+          event.stopPropagation();
+          showSearch();
         } else if (event.key === "Tab") {
           const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>(
             'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex="0"]',
@@ -635,10 +690,18 @@ export function SettingsModal({
       }}
     >
       {/* 固定宽高工作台窗口，切换任何标签均不改变外部尺寸 */}
-      <div className="v2-modal-card">
-        <aside className="v2-modal-nav" aria-label={t(language, "settings.title")}>
+      <div className="v2-modal-card" data-browsing={showCategories}>
+        <aside className="v2-modal-nav" id="settings-categories" aria-label={t(language, "settings.title")}>
           <div className="v2-modal-nav-top">
-            <div className="v2-modal-nav-title">{t(language, "settings.title")}</div>
+            <div className="v2-modal-nav-title">
+              <button className="v2-icon-btn v2-modal-nav-back" type="button" onClick={hideCategories}
+                aria-label={en ? "Back to the current section" : "返回当前栏目"}>
+                <ChevronLeftIcon width={18} height={18}/>
+              </button>
+              {t(language, "settings.title")}
+              <button className="v2-icon-btn v2-modal-nav-close" type="button" onClick={onClose}
+                aria-label={t(language, "window.close")}><CloseIcon width={16} height={16}/></button>
+            </div>
             <div className="v2-modal-search">
               <SearchIcon width={14} height={14} className="v2-modal-search-icon" />
               <input
@@ -646,31 +709,42 @@ export function SettingsModal({
                 type="search"
                 className="v2-modal-search-input"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                autoComplete="off"
+                aria-controls="settings-results"
+                onChange={e => {
+                  setSearchQuery(e.target.value);
+                  dialogRef.current?.querySelector(".v2-modal-nav-scroll")?.scrollTo(0, 0);
+                }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing) return;
                   if (e.key === "Enter" && searchQuery.trim()) {
+                    e.preventDefault();
                     const hit = destinations[0];
                     const tab = hit?.tab ?? filteredGroups[0]?.items[0]?.id;
                     if (tab) navigate(tab, hit);
-                  } else if (e.key === "ArrowDown") {
+                    else if (canManage) openHelp({ query: searchQuery.trim() });
+                  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                     e.preventDefault();
-                    const first = dialogRef.current?.querySelector<HTMLElement>(".v2-modal-nav-scroll button");
-                    if (first?.getClientRects().length) first.focus();
-                    else dialogRef.current?.querySelector<HTMLElement>(".v2-modal-jump")?.focus();
+                    const buttons = dialogRef.current?.querySelectorAll<HTMLElement>(".v2-modal-nav-scroll button");
+                    if (buttons?.length) buttons[e.key === "ArrowUp" ? buttons.length - 1 : 0]?.focus();
                   }
                 }}
                 placeholder={t(language, "settings.searchPlaceholder")}
                 aria-label={t(language, "settings.searchPlaceholder")}
               />
+              {searchQuery ? <button className="v2-icon-btn v2-search-clear" type="button"
+                aria-label={en ? "Clear settings search" : "清空设置搜索"} onClick={clearSearch}>
+                <CloseIcon width={14} height={14}/>
+              </button> : <kbd aria-hidden="true">{formatKeyComboCompact("Mod+F")}</kbd>}
             </div>
           </div>
 
-          <div className="v2-modal-nav-scroll" data-searching={!!searchQuery.trim()} onKeyDown={event => {
-            if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+          <div id="settings-results" className="v2-modal-nav-scroll" data-searching={!!searchQuery.trim()} onKeyDown={event => {
+            if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
             event.preventDefault();
             const items = [...event.currentTarget.querySelectorAll("button")];
-            const next = items.indexOf(event.target as HTMLButtonElement) +
+            const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
+              items.indexOf(event.target as HTMLButtonElement) +
               (["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1);
             (items[next] ?? searchRef.current)?.focus();
           }}>
@@ -687,7 +761,7 @@ export function SettingsModal({
               </div>
             )}
             {!filteredGroups.length && !destinations.length ? (
-              <div className="v2-modal-nav-empty">{t(language, "settings.noMatches")}</div>
+              <div className="v2-modal-nav-empty" role="status">{t(language, "settings.noMatches")}</div>
             ) : (
               filteredGroups.map((group) => (
                 <div key={group.id} className="v2-modal-cat">
@@ -710,20 +784,27 @@ export function SettingsModal({
                 </div>
               ))
             )}
+            {searchQuery.trim() && canManage && (
+              <button className="v2-modal-tab v2-search-handbook" type="button"
+                onClick={() => openHelp({ query: searchQuery.trim() })}>
+                <HelpCircleIcon width={16} height={16}/>
+                {en ? "Look in Help" : "在使用帮助中查找"}
+              </button>
+            )}
           </div>
         </aside>
 
         <div className="v2-modal-content">
           <div className="v2-modal-header">
-            <select className="v2-modal-jump" aria-label={language === "en" ? "Settings category" : "设置栏目"}
-              value={resolvedTab} onChange={event => {
-                const item = ALL_NAV_ITEMS.find(entry => entry.id === event.target.value);
-                if (item && (canManage || !item.ownerOnly)) navigate(item.id);
-              }}>
-              {ALL_NAV_ITEMS.filter(item => canManage || !item.ownerOnly).map(item => (
-                <option key={item.id} value={item.id}>{t(language, item.labelKey)}</option>
-              ))}
-            </select>
+            <button className="v2-icon-btn v2-modal-jump" type="button"
+              aria-label={en ? "Settings categories" : "设置栏目"} aria-controls="settings-categories"
+              aria-expanded={showCategories} onClick={showSearch}>
+              <LeftPanelIcon width={18} height={18}/>
+            </button>
+            {returnToHelp && canManage && resolvedTab !== "help" && <button className="v2-return-help"
+              type="button" onClick={() => openHelp(helpPosition)}>
+              <ChevronLeftIcon width={16} height={16}/>{en ? "Help" : "帮助"}
+            </button>}
             <div className="v2-modal-header-text">
               <h3 id="settings-modal-heading">{t(language, activeMeta.headingKey)}</h3>
               <p className="v2-modal-subtitle">{t(language, activeMeta.subtitleKey)}</p>
@@ -739,7 +820,7 @@ export function SettingsModal({
             </button>
           </div>
 
-          <div className="v2-modal-body" ref={bodyRef}>
+          <div key={resolvedTab} className="v2-modal-body" ref={bodyRef}>
             {/* ---------- 1. 常规 ---------- */}
             {resolvedTab === "general" && canManage ? (
               <div className="v2-settings-pane st-general">
@@ -796,7 +877,7 @@ export function SettingsModal({
                   <div className="v2-setting-row" data-setting="defaultGuides">
                     <div className="v2-setting-info">
                       <span className="v2-setting-label">{t(language, "settings.general.defaultGuides")}</span>
-                      <span className="v2-setting-desc">{t(language, "settings.general.defaultGuidesHint")}</span>
+                      <span className="v2-setting-desc">{t(language, "settings.general.defaultGuidesHint")} · {formatKeyComboCompact(resolvedShortcuts.toggle_guide_lines)}</span>
                     </div>
                     <button
                       type="button"
@@ -835,7 +916,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <DesktopPreferences shell={shell} openPlugins={() => onTabChange("plugins")} />
+                <DesktopPreferences shell={shell} openPlugins={() => navigate("plugins")} />
                 <section className="v2-st-section">
                   <div className="v2-st-section-head">
                     <h4>{t(language, "settings.general.secDefaults")}</h4>
@@ -1281,12 +1362,14 @@ export function SettingsModal({
                 }
               >
                 <LazyUsageHelp
+                  key={helpKey}
+                  initial={helpPosition}
                   language={language}
                   canManage={canManage}
                   guideLinesShortcut={resolvedShortcuts.toggle_guide_lines}
                   local={authMode === "local"}
                   desktop={health?.desktop_host === true}
-                  onNavigateTab={onHelpAction}
+                  onNavigateTab={followHelp}
                   onReplayGuide={onReplayGuide}
                 />
               </Suspense>

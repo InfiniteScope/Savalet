@@ -499,7 +499,7 @@ export function App() {
   const [rightTab, setRightTab] = useState<RightTab>("evidence");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
-  const [settingsFocus, setSettingsFocus] = useState<"closeMode" | null>(null);
+  const [settingsFocus, setSettingsFocus] = useState<"closeMode" | "archive" | null>(null);
   const [settingsModelSubTab, setSettingsModelSubTab] = useState<ModelConfigSubTab>("llm");
   const [recallPartitionId, setRecallPartitionId] = useState<string | null>(null);
   const [partitionDetail, setPartitionDetail] = useState<string | null>(null);
@@ -2894,7 +2894,7 @@ export function App() {
   };
 
   const updates = useDesktopUpdates(health?.desktop_host === true && authReady && isOwner);
-  const openSettingsAt = useCallback((tab: SettingsTab, focus: "closeMode" | null = null) => {
+  const openSettingsAt = useCallback((tab: SettingsTab, focus: "closeMode" | "archive" | null = null) => {
     setSettingsFocus(focus);
     setSettingsModelSubTab("llm");
     setRecallPartitionId(null);
@@ -3052,6 +3052,9 @@ export function App() {
         } else {
           window.requestAnimationFrame(() => composerInputRef.current?.focus());
         }
+        return;
+      case "archive":
+        openSettingsAt("storage", "archive");
         return;
       case "desktop":
         openSettingsAt("general", "closeMode");

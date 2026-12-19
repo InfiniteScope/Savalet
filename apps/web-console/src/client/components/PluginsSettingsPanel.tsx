@@ -136,7 +136,7 @@ export function PluginsSettingsPanel({
                 const ready = enabled && !unavailable && !plugin.error && !pending;
                 const status = pending === id ? en ? "Saving…" : "保存中" : plugin.reinstallable ? "" : unavailable;
                 return (
-                  <article key={id} className="v2-plug-row" aria-busy={pending === id} ref={open ? openRow : null}>
+                  <article key={id} className="v2-plug-row" data-setting={id} aria-busy={pending === id} ref={open ? openRow : null}>
                     <div className="v2-plug-head">
                       <button type="button" className="v2-plug-toggle" aria-expanded={open}
                         aria-controls={`guide-${id}`} aria-label={title} aria-describedby={`description-${id}`}
