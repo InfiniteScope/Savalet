@@ -88,7 +88,7 @@ export interface WebToolsService {
 
 export {
   createWebToolsService,
-  downloadEnglishChinesePack,
+  downloadEnglishChinesePart,
   fetchArxivFeed,
   fetchArxivAbstract,
   BLOG_FEEDS,

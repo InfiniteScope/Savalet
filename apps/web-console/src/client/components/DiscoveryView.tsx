@@ -158,11 +158,12 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
       <div className="v2-stage-header-actions">
         <button className="v2-ghost-pill" aria-expanded={showPack} onClick={() => {
           setShowPack(!showPack);
-          if (!showPack) {
-            void pack.refresh();
-            root.current?.querySelector(".v2-page-scroll")?.scrollTo(0, 0);
-          }
-        }}>{t("离线翻译", "Offline translation")}{pack.pack?.state === "downloading" && " · " + Math.floor(100 * pack.pack.received / pack.pack.total) + "%"}</button>
+          if (!showPack) root.current?.querySelector(".v2-page-scroll")?.scrollTo(0, 0);
+        }}>{t("离线翻译", "Offline translation")}
+          {pack.pack?.state === "downloading" && " · " + Math.floor(100 * pack.pack.received / pack.pack.total) + "%"}
+          {pack.pack?.state === "paused" && t(" · 已暂停", " · Paused")}
+          {pack.pack?.state === "failed" && t(" · 重试", " · Retry")}
+        </button>
         <button className="v2-ghost-pill" onClick={onBack}>{t("返回对话", "Back to chat")}</button>
       </div>
     </header>

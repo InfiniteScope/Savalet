@@ -332,7 +332,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
         [
           "打开",
           { term: "离线翻译" },
-          "，按需下载约 41 MB 的英译简中语言包。安装后可断网使用。桌面版也能选中英文，右键翻译或引用到对话。",
+          "，优先导入 Firefox 的英译简中语言包，只下载缺少的部分（完整包约 41 MB）。中断后可继续，安装后可离线使用。桌面版也能选中英文，右键翻译或引用到对话。",
         ],
         [
           "按 / 在本机搜索，用 J、K 上下选文。论文缺少摘要时先点「获取摘要」，再按 T 翻译。可用",
@@ -360,7 +360,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
         [
           "Open ",
           { term: "Offline translation" },
-          " to download the optional English to Simplified Chinese pack (41 MB). On desktop, right-click selected text to translate or quote it in chat.",
+          " to reuse compatible Firefox files and download any missing parts of the English to Simplified Chinese pack (41 MB total). Downloads can resume. On desktop, right-click selected text to translate or quote it in chat.",
         ],
         [
           "Search locally with / and navigate with J and K. Use Load abstract for title-only papers, then T to translate. Organize entries using ",

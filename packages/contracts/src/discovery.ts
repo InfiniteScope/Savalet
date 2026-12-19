@@ -38,10 +38,13 @@ export function translationTitle(title: string, source?: string) {
 
 // Local console HTTP only. Neither the text nor the language pack crosses the core IPC boundary.
 export type TranslationPackStatus = {
-  state: "absent" | "downloading" | "ready" | "failed" | "invalid";
+  state: "absent" | "downloading" | "ready" | "failed" | "invalid" | "paused";
+  reusable: number;
+  phase?: "checking" | "importing" | "downloading" | "retrying" | "verifying";
+  failure?: "network" | "integrity" | "storage" | "offline";
   received: number;
   total: number;
   can_download: boolean;
 };
-export type TranslationPackAction = "install" | "cancel" | "remove";
+export type TranslationPackAction = "check" | "import" | "install" | "cancel" | "remove";
 export const maxOfflineCharacters = 3200;

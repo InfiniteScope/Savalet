@@ -3858,13 +3858,20 @@ export async function createSavaletServer(
           return sendFailure(res, 503, "OFFLINE_ENGINE_FAILED");
         } finally { res.off("close", cancel); }
       }
-      if (action === "install") {
-        const ctx = ownerContext({}, "");
-        const decision = evaluatePolicy(ctx, "web.fetch", {});
-        activeAudit.record(ctx, "web.fetch", {}, decision);
-        if (!decision.allowed || !config.web_tools.enabled) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      if (action === "check" || action === "import" || action === "install") {
+        await offline.check();
+        const status = offline.status();
+        if (action === "check" || status.state === "ready" || status.state === "downloading") return sendJson(res, 200, status);
+        // A local import stays offline even if Firefox evicts files after the preview.
+        const needsDownload = action === "install" && status.received + status.reusable < status.total;
+        if (needsDownload) {
+          const ctx = ownerContext({}, "");
+          const decision = evaluatePolicy(ctx, "web.fetch", {});
+          activeAudit.record(ctx, "web.fetch", {}, decision);
+          if (!decision.allowed || !config.web_tools.enabled) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        }
         if (!rateLimiter.check("offline:install", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
-        offline.install();
+        offline.install(needsDownload);
       } else if (action === "cancel") await offline.cancel();
       else if (action === "remove") {
         if (!offline.remove()) return sendFailure(res, 409, "TRANSLATION_BUSY");

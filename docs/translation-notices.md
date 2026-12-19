@@ -7,7 +7,11 @@ with a CommonJS export appended. It is shipped as source in the runtime's
 `scripts/vendor` directory. The SHA-256 of the original file is
 `faff1ef6285b0d26f01787776fd49299dfb756ecb9688aa990c250e66797b47d`.
 
-The optional pack is downloaded directly from Mozilla. It contains the original
+When you open the offline translation panel, Savalet checks the default Firefox
+profile locations for compatible [Remote Settings attachments](https://github.com/mozilla-firefox/firefox/blob/main/services/settings/Attachments.sys.mjs).
+It verifies each file's size and SHA-256 before copying it. Firefox files stay
+untouched. Installation downloads missing bytes directly from Mozilla and can
+resume after a restart. The optional pack contains the original
 [Bergamot WASM v3](https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-wasm/records)
 and [en to zh-Hans v3 base-memory files](https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models-v2/records).
 The pinned binary sizes and hashes are in `packages/web-tools/src/translation-pack.ts`.

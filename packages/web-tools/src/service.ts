@@ -1504,44 +1504,65 @@ function createService(config: WebToolsConfig, options: WebToolsOptions = {}) {
 
   // A language pack is a fixed-size binary download, separate from the page reader.
   // Keep it out of the model's WebToolsService and never accept a caller-provided URL.
-  async function* downloadPack(signal: AbortSignal) {
+  async function* downloadPart(name: string, offset: number, cancel: AbortSignal) {
     assertEnabled();
+    cancel.throwIfAborted();
+    const part = englishChinesePack.find(p => p.name === name);
+    if (!part || !Number.isSafeInteger(offset) || offset < 0 || offset >= part.size) {
+      throw new WebToolsError("CONFIG_ERROR", "语言包分段无效");
+    }
     const base = "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/";
-    for (const part of englishChinesePack) {
-      signal.throwIfAborted();
-      const bucket = part.name === "engine" ? "translations-wasm/" : "translations-models-v2/";
-      const { url } = await validateTarget(base + bucket + part.file);
-      const response = await fetchImpl(url.href, {
-        signal, redirect: "error", credentials: "omit", headers: { "Accept-Encoding": "identity" },
-      });
-      if (response.status !== 200 || !response.body || response.redirected ||
-          (response.headers.has("content-length") && Number(response.headers.get("content-length")) !== part.size)) {
+    const bucket = part.name === "engine" ? "translations-wasm/" : "translations-models-v2/";
+    const { url } = await validateTarget(base + bucket + part.file);
+    // A slow transfer can take minutes. Only time out when traffic actually stalls.
+    const stalled = new AbortController();
+    const timeout = setTimeout(() => stalled.abort(), 60_000).unref();
+    const signal = AbortSignal.any([cancel, stalled.signal]);
+    const request = (range: boolean) => fetchImpl(url.href, {
+      signal, redirect: "error", credentials: "omit",
+      headers: { "Accept-Encoding": "identity", ...(range ? { Range: "bytes=" + offset + "-" } : {}) },
+    });
+    try {
+      let response = await request(offset > 0);
+      if (offset && response.status === 416) {
         await response.body?.cancel();
-        throw new WebToolsError("HTTP_ERROR", "语言包下载失败");
+        response = await request(false);
       }
-      let length = 0;
-      const digest = createHash("sha256");
+      const partial = response.status === 206 && offset > 0 &&
+        response.headers.get("content-range") === "bytes " + offset + "-" + (part.size - 1) + "/" + part.size;
+      const expected = part.size - (partial ? offset : 0);
+      if ((!partial && response.status !== 200) || response.redirected || !response.body ||
+          (response.headers.has("content-length") && Number(response.headers.get("content-length")) !== expected)) {
+        await response.body?.cancel();
+        throw new WebToolsError("HTTP_ERROR", "语言包下载失败", response.status);
+      }
+      // A mirror ignoring Range must never append a second copy of the prefix.
+      let position = partial ? offset : 0;
       const reader = response.body.getReader();
       try {
         for (;;) {
+          timeout.refresh();
           const { done, value } = await reader.read();
           if (done) break;
-          length += value.length;
-          if (length > part.size) throw new WebToolsError("FETCH_FAILED", "语言包大小异常");
-          digest.update(value);
-          yield value;
+          signal.throwIfAborted();
+          if (position + value.length > part.size) throw new WebToolsError("FETCH_FAILED", "语言包大小异常");
+          const skip = Math.max(0, offset - position);
+          position += value.length;
+          if (skip < value.length) yield value.subarray(skip);
         }
       } finally { await reader.cancel().catch(() => {}); }
-      if (length !== part.size || digest.digest("hex") !== part.sha256) {
-        throw new WebToolsError("FETCH_FAILED", "语言包校验失败");
-      }
-    }
+      if (position !== part.size) throw new WebToolsError("FETCH_FAILED", "语言包分段不完整");
+    } finally { clearTimeout(timeout); }
   }
-  return { fetchUrl, searchWeb, searchRelated, fetchDocument, downloadPack };
+  return { fetchUrl, searchWeb, searchRelated, fetchDocument, downloadPart };
 }
 
-export function downloadEnglishChinesePack(config: WebToolsConfig, signal: AbortSignal, options: WebToolsOptions = {}) {
-  return createService(config, options).downloadPack(signal);
+/** Range reads are unverified until the installer verifies the complete frame on disk. */
+export function downloadEnglishChinesePart(
+  config: WebToolsConfig, name: typeof englishChinesePack[number]["name"], offset: number, signal: AbortSignal,
+  options: WebToolsOptions = {},
+) {
+  return createService(config, options).downloadPart(name, offset, signal);
 }
 
 /** 固定公开学科，不将个人兴趣、画像或知识库内容发给第三方。 */
