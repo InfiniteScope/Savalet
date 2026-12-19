@@ -313,7 +313,21 @@ async function startLocal() {
   delete process.env.SAVALET_CORE_TOKEN;
   process.env.SAVALET_IPC_TOKEN ||= randomBytes(32).toString("base64url");
 
-  const loaded = loadAppConfig({ cwd, env: process.env });
+  let loaded = loadAppConfig({ cwd, env: process.env });
+  if (!attached && loaded.config.deployment.mode === "local") {
+    const { activateTransfer } = await import("../apps/server/src/data-transfer.ts");
+    const { persistLocalWorkspacesDetailed } = await import("../apps/server/src/server.ts");
+    const dataDir = resolve(cwd, loaded.config.storage.data_dir);
+    const source = loaded.source_path;
+    const target = source && !source.endsWith(".example.yaml") ? source : join(cwd, "config", "savalet.local.yaml");
+    startupStage = "恢复本机数据";
+    let workspacesChanged = false;
+    activateTransfer({ cwd, dataDir, workspaces: loaded.config.workspaces }, roots => {
+      if (persistLocalWorkspacesDetailed(target, roots) !== "persisted") throw new Error("无法保存知识库目录。");
+      workspacesChanged = true;
+    });
+    if (workspacesChanged) loaded = loadAppConfig({ cwd, env: process.env });
+  }
   const config = loaded.config;
   const configPath = loaded.source_path ?? findConfigPath({ cwd, env: process.env });
   const local = config.deployment.mode === "local";
@@ -448,6 +462,10 @@ async function startLocal() {
     label: "工作台",
   });
   if (process.env.SAVALET_DESKTOP_HOST === "1") {
+    if (local && !attached) {
+      const { rememberDataLocation } = await import("../apps/server/src/data-transfer.ts");
+      rememberDataLocation(dataDir);
+    }
     // 桌面壳随后仍通过 /health 校验本次启动的实例 ID。
     console.error(`SAVALET_READY_PORT ${address.port}`);
   }

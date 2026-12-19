@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
+import { isAbsolute, relative } from "node:path";
 import { ManualAgentConfig, AgentConfigError } from "./agent-files.ts";
 
 export type Command = { command: string; args: string[] };
 export type PreferenceClient = "opencode" | "dsh-headless" | "dsh-desktop";
 export type PreferenceChange = "read" | "feedback" | "remove";
-export type Edit = { content: string; preview: string; present: boolean };
+export type Edit = { content: string; preview: string; present: boolean; notice?: string };
 
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -123,9 +124,32 @@ export function editDsh(
       }
     }
   }
-  if (options.skillDir) {
+  // Never replace an unmanaged DSH skills list. Its paths can point at a
+  // development checkout even when the currently running app is packaged.
+  const skillDir = options.skillDir;
+  let notice: string | undefined;
+  const mounts = Array.from(content.matchAll(/^    customSkillDirs:[ \t]*\r?\n((?:      - [^\n]+(?:\n|$))+)/gm));
+  const external = skillDir && !content.includes("# Savalet skill ") &&
+    content.match(/^- id:[ \t]*['"]?skill-filesystem['"]?[ \t]*\r?$/gm)?.length === 1 && mounts.length === 1;
+  if (external) {
+    const paths = mounts[0]![1]!.trimEnd().split(/\r?\n/).map(line => {
+      const item = line.slice(8).trim();
+      try {
+        const dir = item.startsWith('"') ? JSON.parse(item) : item.replace(/^'([^']+)'$/, "$1");
+        return typeof dir === "string" && isAbsolute(dir) ? dir : null;
+      } catch { return null; }
+    });
+    if (paths.some(dir => dir && relative(skillDir, dir) === "")) {
+      present = true;
+      preview.push("已有相同的技能目录，保留原配置。");
+    } else if (options.mcp && paths.every(Boolean)) {
+      notice = "已保留自定义技能目录，仅处理 MCP。";
+    } else {
+      throw new ManualAgentConfig("已有自定义技能目录，请手动合并技能。");
+    }
+  } else if (skillDir) {
     patch("skill", [
-      "- id: skill-filesystem", "  config:", "    customSkillDirs:", "      - " + JSON.stringify(options.skillDir),
+      "- id: skill-filesystem", "  config:", "    customSkillDirs:", "      - " + JSON.stringify(skillDir),
     ], /customSkillDirs\s*:|\bid:\s*['"]?skill-filesystem\b/);
   }
   if (options.mcp) {
@@ -135,5 +159,5 @@ export function editDsh(
       : /\bmcp-savalet(?![-\w])|serverName:\s*['"]?savalet\b/,
     options.alternate ? dshMcpLines(options.alternate, true) : undefined);
   }
-  return { content: bom + content, preview: preview.join(eol), present };
+  return { content: bom + content, preview: preview.join(eol), present, ...(notice ? { notice } : {}) };
 }

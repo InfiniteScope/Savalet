@@ -78,6 +78,7 @@ export interface PlannedFileChange {
   will_backup: boolean;
   before_preview: string;
   after_preview: string;
+  notice?: string;
   error?: string;
 }
 
@@ -101,6 +102,7 @@ export interface AppliedFileChange {
   target_path: string;
   action: PlannedFileAction;
   backup_path?: string;
+  notice?: string;
   error?: string;
 }
 
@@ -427,7 +429,7 @@ function planFile(
       raw === edit.content ? "unchanged" : edit.present ? "update" : "merge";
     return {
       ...base, action, will_backup: raw !== null && action !== "unchanged",
-      before_preview: "", after_preview: edit.preview,
+      before_preview: "", after_preview: edit.preview, ...(edit.notice ? { notice: edit.notice } : {}),
       original_hash: fingerprint(raw), content: edit.content,
     };
   } catch (error) {
@@ -525,7 +527,7 @@ function applyPlans(
   const summary = { succeeded: 0, unchanged: 0, failed: 0, backups_created: 0 };
   const applied: AppliedFileChange[] = plans.map(plan => {
     const { agent_id, agent_name, component, target_path, action } = plan;
-    const base = { agent_id, agent_name, component, target_path };
+    const base = { agent_id, agent_name, component, target_path, ...(plan.notice ? { notice: plan.notice } : {}) };
     if (action === "unchanged") {
       summary.unchanged++;
       return { ...base, action };

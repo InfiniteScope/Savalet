@@ -1339,6 +1339,7 @@ export interface PlannedFileChange {
   will_backup: boolean;
   before_preview: string;
   after_preview: string;
+  notice?: string;
   error?: string;
 }
 
@@ -1369,6 +1370,7 @@ export interface AppliedFileChange {
   target_path: string;
   action: PlannedFileAction;
   backup_path?: string;
+  notice?: string;
   error?: string;
 }
 

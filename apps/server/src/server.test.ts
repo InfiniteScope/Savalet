@@ -177,6 +177,23 @@ async function postJson(
   });
 }
 
+test("storage transfer requires a local owner and rejects proxy and remote origins", async t => {
+  const home = mkdtempSync(join(tmpdir(), "savalet-transfer-access-"));
+  const { base } = await startServer(t, {
+    notesRoot: home, agent_home_dir: home, config: makeConfig(home, { storage: { data_dir: home } }),
+  });
+  const route = "/api/admin/storage/transfer";
+  const req = { action: "list" };
+  const headers = { Authorization: "Bearer " + OWNER_TOKEN };
+  const ok = await postJson(base, route, req, headers);
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.json() as { directory: string }).directory, join(home, "transfers"));
+  assert.equal((await postJson(base, route, req, { ...headers, "X-Forwarded-Host": "proxy" })).status, 403);
+  assert.ok([401, 403].includes((await postJson(base, route, req, { Origin: "https://example.org" })).status));
+  const remote = await startServer(t, { config: makeConfig(home, { deployment: { mode: "server" } }) });
+  assert.equal((await postJson(remote.base, route, req, headers)).status, 403);
+});
+
 test("health reports service, IPC and plugin state without secrets", async (t) => {
   const { base } = await startServer(t);
   const response = await fetch(`${base}/health`);

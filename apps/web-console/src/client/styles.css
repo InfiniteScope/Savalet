@@ -7894,6 +7894,47 @@ select.v2-modal-jump:not([multiple]):not([size]) { display: none; }
 }
 
 .v2-mc-form-card .v2-mc-select { min-height: 40px; }
+.v2-st-section.v2-transfer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.v2-transfer .v2-st-section-head,
+.v2-transfer p { margin: 0; }
+.v2-transfer .v2-seg-pills { justify-self: start; max-width: 100%; flex-wrap: wrap; }
+.v2-transfer .select-input { width: 100%; max-width: 100%; min-width: 0; text-overflow: ellipsis; }
+.v2-transfer .v2-btn-pill { white-space: nowrap; justify-self: start; }
+.v2-transfer-line, .v2-transfer-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.v2-transfer-line > :first-child { min-width: 0; flex: 1; }
+.v2-transfer-line code { overflow-wrap: anywhere; color: var(--ink-muted); user-select: text; font-size: 12px; }
+.v2-transfer-items {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+  padding: 8px 0;
+}
+.v2-transfer-items label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.v2-transfer-items label:has(input:disabled) { color: var(--ink-muted); cursor: default; opacity: .65; }
+.v2-transfer-items input { accent-color: var(--accent-teal); margin: 0; width: 15px; height: 15px; }
+.v2-transfer-box, .v2-transfer-result {
+  background: var(--bg-hover);
+  padding: 16px;
+  border-radius: 14px;
+  overflow-wrap: anywhere;
+}
+.v2-transfer-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.v2-transfer summary { color: var(--ink-muted); cursor: pointer; }
+.v2-transfer-box details > div { font-size: 12px; margin-top: 4px; user-select: text; }
+.v2-transfer .v2-setting-desc strong { color: var(--ink-primary); }
+
 .v2-agent-discovery,
 .v2-provider-options[open],
 .v2-model-directory {

@@ -20,6 +20,8 @@ import type { AddressInfo } from "node:net";
 import { homedir, platform, release, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { transferRequest } from "./data-transfer.ts";
+import { TransferError } from "./transfer-snapshot.ts";
 import {
   isPreviewSensitiveFile, pathsOverlap, realPathOrSelf, resolveNotesDirectory,
   resolveWorkspaceDirectory, workspacePathKey,
@@ -392,7 +394,7 @@ type PersistWorkspacesOutcome = "persisted" | "skipped" | "failed";
  * 原子回写 `workspaces` 段（写临时文件 + rename 替换），保留本地配置文件其余内容；绝不触碰 example 文件。
  * 区分「跳过 example 文件」与「真实落盘 I/O 失败」，以便权限撤销在写盘失败时可靠回滚。
  */
-function persistLocalWorkspacesDetailed(
+export function persistLocalWorkspacesDetailed(
   filePath: string,
   workspaces: readonly WorkspaceConfig[],
 ): PersistWorkspacesOutcome {
@@ -6691,6 +6693,31 @@ export async function createSavaletServer(
     if (path === "/api/admin/storage") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       sendJson(res, 200, buildStorageSnapshot());
+      return;
+    }
+
+    if (path === "/api/admin/storage/transfer") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      if (hasProxyHeaders(req) || (authenticateOwner(req).method !== "bearer_token" && !isSameOriginStateChange(req))) {
+        return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      }
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) return sendFailure(res, 400, "INVALID_BODY");
+      const input = body.value;
+      await serializeWorkspaceMutation(async () => {
+        try {
+          const result = transferRequest({
+            cwd, dataDir: resolvedDataDir, workspaces: config.workspaces, attached: env.SAVALET_CORE_ATTACHED === "1",
+            ...(options.agent_home_dir ? { locationsDir: options.agent_home_dir } : {}),
+          }, input);
+          sendJson(res, 200, result);
+        } catch (error) {
+          sendFailure(res, 400, "TRANSFER_FAILED", {
+            detail: error instanceof TransferError ? error.message : "无法处理该数据，请检查版本、路径、文件权限和剩余空间。",
+          });
+        }
+      });
       return;
     }
 

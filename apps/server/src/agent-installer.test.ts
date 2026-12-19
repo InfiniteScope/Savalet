@@ -304,12 +304,51 @@ test("DSH patches keep desktop and headless separate and preserve unrelated entr
   assert.equal(applyLocalAgentInstall(opts, request).summary.unchanged, 1);
   assert.equal(applyLocalAgentInstall(opts, { ...request, preferences: "remove" }).summary.succeeded, 1);
   assert.equal(readFileSync(path, "utf8"), current);
+  const prior = "- id: skill-filesystem\n  config:\n    customSkillDirs:\n      - " +
+    JSON.stringify(join(opts.repo_root, "skills")) + "\n";
+  writeFileSync(path, prior);
+  assert.equal(applyLocalAgentInstall(opts, request).summary.succeeded, 1);
+  const combined = readFileSync(path, "utf8");
+  assert.ok(combined.startsWith(prior));
+  assert.equal(combined.match(/customSkillDirs:/g)?.length, 1);
+  assert.match(combined, /serverName: savalet/);
+  assert.equal(applyLocalAgentInstall(opts, request).summary.unchanged, 1);
+  const packaged = { ...opts, repo_root: join(home, "packaged") };
+  writeFileSync(path, prior);
+  const extra = previewLocalAgentInstall(packaged, request);
+  assert.match(extra.plans[0]?.notice ?? "", /仅处理 MCP/);
+  const connected = applyLocalAgentInstall(packaged, { ...request, preview_hash: extra.preview_hash });
+  assert.equal(connected.summary.succeeded, 1);
+  assert.equal(connected.applied[0]?.notice, extra.plans[0]?.notice);
+  assert.ok(readFileSync(path, "utf8").startsWith(prior));
+  assert.equal(applyLocalAgentInstall(packaged, request).summary.unchanged, 1);
+  assert.equal(applyLocalAgentInstall(packaged, { ...request, install_mcp: false }).summary.failed, 1);
   for (const custom of [existing + "- id: skill-filesystem\n", existing + "- insert:\n    - id: mcp-savalet\n",
     current.replace("serverName: savalet", "serverName: custom")]) {
     writeFileSync(path, custom);
     assert.equal(applyLocalAgentInstall(opts, request).summary.failed, 1);
     assert.equal(readFileSync(path, "utf8"), custom);
   }
+});
+
+test("one click applies safe plans even when a different client has a conflicting configuration", t => {
+  const home = mkdtempSync(join(tmpdir(), "savalet-mixed-agent-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const opts = { home_dir: home, repo_root: join(home, "repo") };
+  const path = join(home, ".config", "opencode");
+  mkdirSync(path, { recursive: true });
+  const conflict = join(path, "opencode.jsonc");
+  writeFileSync(conflict, "// keep this\n{}");
+  writeFileSync(join(home, ".claude.json"), '{"keep":true}');
+  const req = { agents: ["opencode" as const, "claude-code" as const], install_skill: true, install_mcp: true };
+  const checked = previewLocalAgentInstall(opts, req);
+  assert.equal(checked.summary.error_count, 1);
+  const result = applyLocalAgentInstall(opts, { ...req, preview_hash: checked.preview_hash });
+  assert.deepEqual(result.summary, { succeeded: 3, failed: 1, unchanged: 0, backups_created: 1 });
+  assert.equal(readFileSync(conflict, "utf8"), "// keep this\n{}");
+  assert.equal(existsSync(join(path, "opencode.json")), false);
+  assert.ok(JSON.parse(readFileSync(join(home, ".claude.json"), "utf8")).keep);
+  assert.throws(() => applyLocalAgentInstall(opts, { ...req, preview_hash: checked.preview_hash }), AgentPreviewChanged);
 });
 
 test("installer skips linked files and redirected directories without including their contents", t => {

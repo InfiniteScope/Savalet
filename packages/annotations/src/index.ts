@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type {
   AnnotationDriftStatus,
@@ -214,6 +215,59 @@ function rowToAnnotation(row: Record<string, unknown>): DocumentAnnotation {
     verified_at:
       typeof row.verified_at === "string" && row.verified_at.length > 0 ? row.verified_at : null,
   };
+}
+
+// Export logical rows in a single SQLite read snapshot, including committed
+// WAL entries. Never copy a source database, its triggers, or its WAL over a live store.
+const transferColumns = [
+  "annotation_id", "doc_id", "workspace_id", "rel_path", "scope", "visibility",
+  "anchor_start_line", "anchor_end_line", "anchor_heading", "source_content_hash",
+  "kind", "title", "body", "tags_json", "status", "origin", "source_agent",
+  "created_at", "updated_at", "verified_at",
+];
+
+export function exportAnnotationRows(path: string): string {
+  // Opening a closed WAL database in ordinary read-only mode can create
+  // -shm/-wal files beside it. Only immutable readers of a clean DB avoid this.
+  // For a live WAL use SQLite's normal snapshot to include committed pages.
+  const hasWal = () => (statSync(path + "-wal", { throwIfNoEntry: false })?.size ?? 0) > 0;
+  const live = hasWal();
+  if (live && !existsSync(path + "-shm")) throw new Error("请先正常打开并退出旧版，再迁移批注。");
+  const before = statSync(path, { bigint: true }).mtimeNs;
+  const db = new DatabaseSync(live ? path : pathToFileURL(path).href + "?immutable=1", { readOnly: true });
+  try {
+    db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='annotations'").get()) {
+      throw new Error("无法识别知识批注数据库");
+    }
+    const rows = db.prepare("SELECT " + transferColumns.join(",") + " FROM annotations ORDER BY annotation_id LIMIT 50001").all();
+    if (rows.length > 50000) throw new Error("批注数量超出单次备份上限");
+    if (!live && (hasWal() || statSync(path, { bigint: true }).mtimeNs !== before)) throw new Error("批注已变化，请重试。");
+    return JSON.stringify(rows);
+  } finally { db.close(); }
+}
+
+export function restoreAnnotationRows(path: string, serialized: string): void {
+  const rows: unknown = JSON.parse(serialized);
+  if (!Array.isArray(rows) || rows.length > 50000) throw new Error("批注备份格式无效");
+  createAnnotationStore({ db_path: path }).close();
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE; DELETE FROM annotations");
+    const statement = db.prepare("INSERT INTO annotations (" + transferColumns.join(",") + ") VALUES (" +
+      transferColumns.map(() => "?").join(",") + ")");
+    for (const item of rows) {
+      if (!item || typeof item.annotation_id !== "string" || !Array.isArray(JSON.parse(item.tags_json))) {
+        throw new Error("批注备份格式无效");
+      }
+      statement.run(...transferColumns.map(key => {
+        const value: unknown = item[key];
+        if (typeof value === "string" || typeof value === "number" || value === null) return value;
+        throw new Error("批注字段无效");
+      }));
+    }
+    db.exec("COMMIT");
+  } finally { db.close(); }
 }
 
 export function createAnnotationStore(options: AnnotationStoreOptions): AnnotationStore {

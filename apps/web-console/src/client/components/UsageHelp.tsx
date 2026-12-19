@@ -457,8 +457,8 @@ const FAQ_ITEMS: ReadonlyArray<HelpFaqItem> = [
       en: "How do I connect Claude Code, Codex, or other external agents?",
     },
     answer: {
-      zh: "打开「跨端接入」，支持免后台的 CLI + Skill、按需拉起的 MCP stdio、常驻 MCP HTTP，以及免 LLM 的静态 Context Pack 导出。",
-      en: "Open Agent Interop for serverless CLI + Skill, on-demand MCP stdio, persistent MCP HTTP, or static Context Pack exports.",
+      zh: "打开「跨端接入 → 本机接入」，勾选客户端后点击「一键接入」，也可以先预览。已有配置会先备份，冲突项会跳过。完成后重启对应客户端。",
+      en: "In Agent Interop, select local clients and connect, or preview the changes first. Existing files are backed up and conflicts are skipped. Restart the client to finish.",
     },
     jump: { tab: "interop", zh: "前往跨端接入", en: "Open Agent Interop" },
     keywords:
@@ -527,11 +527,11 @@ const FAQ_ITEMS: ReadonlyArray<HelpFaqItem> = [
       en: "Where are my chats and preferences after switching versions?",
     },
     answer: {
-      zh: "安装版和开发版默认使用不同的数据目录。打开原来的版本，在「存储与数据」核对路径。切换版本不会自动迁移或合并历史记录。",
-      en: "Installed and development builds use separate folders by default. Open the original build and check Storage & Data. Switching builds does not merge or move your history.",
+      zh: "安装版和开发版分别存储数据。在「存储与数据 → 迁移旧数据」选择旧目录，勾选内容并预览，确认后重启。也可以在这里创建或恢复备份。",
+      en: "Installed and development builds use separate folders. In Storage & Data, choose the old folder, select what to migrate, preview and confirm, then restart. You can also create or restore a backup here.",
     },
     jump: { tab: "storage", zh: "查看数据位置", en: "Open Storage" },
-    keywords: "目录 数据 安装 开发 历史 对话 画像 data folder profile history",
+    keywords: "目录 数据 安装 开发 历史 对话 画像 迁移 备份 恢复 data folder profile history backup restore migrate",
   },
 ];
 

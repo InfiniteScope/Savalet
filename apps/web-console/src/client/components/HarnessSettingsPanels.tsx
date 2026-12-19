@@ -5,6 +5,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DataTransferPanel } from "./DataTransferPanel.tsx";
 import {
   ApiError,
   applyLocalAgentInstallApi,
@@ -901,7 +902,7 @@ type InteropModeKey = "cli-skill" | "stdio" | "http";
 export type InteropView = "local" | "manual" | "pack";
 
 const INTEROP_VIEWS = [
-  { id: "local", title: "本机接入", desc: "选择客户端，预览配置变更" },
+  { id: "local", title: "本机接入", desc: "选择客户端，一键接入或预览变更" },
   { id: "pack", title: "导出简报", desc: "自选偏好与资料，复制或下载" },
   { id: "manual", title: "手动配置", desc: "查看命令与 MCP 配置示例" },
 ] as const;
@@ -1197,17 +1198,21 @@ export function InteropSettingsPanel({
   }
 
   async function handleApplyWizard() {
-    if (!canPreview || !wizardPreview || !changedFiles || wizardPreview.summary.error_count) return;
+    if (!canPreview || (wizardPreview && !changedFiles) || (feature === "remove" && !wizardPreview)) return;
     setWizardError("");
     setWizardApplying(true);
+    setWizardApplied(null);
     try {
-      const res = await applyLocalAgentInstallApi({
-        ...install, preview_hash: wizardPreview.preview_hash,
-      });
+      const checked = wizardPreview ?? await previewLocalAgentInstallApi(install);
+      if (!checked.plans.some(p => p.action !== "error" && p.action !== "unchanged")) {
+        setWizardPreview(checked);
+        return;
+      }
+      const res = await applyLocalAgentInstallApi({ ...install, preview_hash: checked.preview_hash });
       setWizardApplied(res);
       setDetectedAgents(res.agents);
       setWizardPreview(null);
-      onNotify?.(`已更新 ${res.summary.succeeded} 个配置文件${res.summary.failed ? "，部分文件未写入" : ""}`);
+      onNotify?.(`已更新 ${res.summary.succeeded} 个配置文件${res.summary.failed ? "，未写入 " + res.summary.failed + " 个" : "，请重启对应客户端"}`);
     } catch (err) {
       setWizardPreview(null);
       setWizardError(err instanceof ApiError && err.detail || "未能写入配置，请重新预览。");
@@ -1215,6 +1220,14 @@ export function InteropSettingsPanel({
       setWizardApplying(false);
     }
   }
+
+  const connectButton = (
+    <button type="button" className="v2-btn-pill primary" disabled={!canPreview || (!!wizardPreview && !changedFiles)}
+      onClick={() => void handleApplyWizard()}>
+      {wizardApplying ? "正在更新…" : feature === "remove" ? "断开所选服务" :
+        wizardPreview?.summary.error_count && changedFiles ? `一键接入 · 跳过 ${wizardPreview.summary.error_count} 项` : "一键接入"}
+    </button>
+  );
 
   const activeClient = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
   const snippet = useMemo(
@@ -1413,23 +1426,24 @@ export function InteropSettingsPanel({
             <div className="v2-btn-row">
               <button
                 type="button"
-                className={wizardPreview ? "v2-btn-pill" : "v2-btn-pill primary"}
+                className="v2-btn-pill"
                 disabled={!canPreview}
                 onClick={() => void handlePreviewWizard()}
               >
                 {wizardPreviewing ? "生成预览…" : "预览变更"}
               </button>
-            </div>
-          </div>
-
-          {wizardError && <div role="alert" className="answer-error">{wizardError}</div>}
-          {wizardPreview ? (
-            <div className="v2-wizard-preview">
-              <div className="v2-wizard-preview-head" role="status">
-                <strong>{wizardPreview.summary.error_count
-                  ? "有配置需要核对，请处理后重新预览或取消选择对应客户端。"
-                  : changedFiles ? `将变更 ${changedFiles} 个文件，写入前会备份已有文件。` : "配置已符合选择，无需写入。"}</strong>
+                {(feature !== "remove" || wizardPreview) && connectButton}
               </div>
+            </div>
+            <p className="v2-setting-desc">自动检查并备份将修改的文件。冲突项保留原样，其他配置可单独生效。</p>
+            {wizardError && <div role="alert" className="answer-error">{wizardError}</div>}
+            {wizardPreview ? (
+              <div className="v2-wizard-preview">
+                <div className="v2-wizard-preview-head" role="status">
+                  <strong>{changedFiles ? `将更新 ${changedFiles} 个文件` : "没有需要写入的文件"}
+                    {wizardPreview.summary.error_count ? `，${wizardPreview.summary.error_count} 项需手动核对` : ""}
+                  </strong>
+                </div>
               <div className="v2-wizard-plan-list">
                 {wizardPreview.plans.map((plan) => (
                   <div
@@ -1448,6 +1462,7 @@ export function InteropSettingsPanel({
                       </span>
                     </div>
                     <code className="v2-wizard-path">{plan.target_path}</code>
+                    {plan.notice && <p className="v2-setting-desc">{plan.notice}</p>}
                     {plan.error ? <p className="answer-error">{plan.error}</p> : null}
                     {plan.action !== "unchanged" && plan.action !== "error" ? (
                       <pre className="v2-wizard-diff">{plan.after_preview}</pre>
@@ -1455,12 +1470,7 @@ export function InteropSettingsPanel({
                   </div>
                 ))}
               </div>
-              {changedFiles > 0 && !wizardPreview.summary.error_count && (
-                <button type="button" className="v2-btn-pill primary" disabled={!canPreview}
-                  onClick={() => void handleApplyWizard()}>
-                  {wizardApplying ? "正在更新…" : feature === "remove" ? "确认断开偏好服务" : "确认写入配置"}
-                </button>
-              )}
+                {changedFiles > 0 && connectButton}
             </div>
           ) : null}
 
@@ -1468,17 +1478,18 @@ export function InteropSettingsPanel({
             <div className="v2-wizard-result" role="status">
               <strong>
                 已更新 {wizardApplied.summary.succeeded} 个文件，已备份 {wizardApplied.summary.backups_created} 份
-                {wizardApplied.summary.failed > 0 ? `，失败 ${wizardApplied.summary.failed} 项` : "。请重启客户端检查连接。"}
+                {wizardApplied.summary.failed > 0 ? `，未写入 ${wizardApplied.summary.failed} 项` : "。请重启客户端检查连接。"}
               </strong>
               <ul className="v2-wizard-result-list">
                 {wizardApplied.applied.map((item) => (
                   <li key={`${item.agent_id}:${item.component}`}>
                     <span>
-                      {item.agent_name} ({item.component}): {ACTION_LABEL[item.action] ?? item.action}
+                      {item.agent_name} · {{ skill: "技能", patch: "DSH 补丁", mcp: "MCP", prefs: "偏好服务" }[item.component]} · {ACTION_LABEL[item.action] ?? item.action}
                     </span>
                     {item.backup_path ? (
                       <span className="v2-muted-hint"> · 已备份至 {item.backup_path}</span>
                     ) : null}
+                    {item.notice && <span className="v2-muted-hint"> · {item.notice}</span>}
                     {item.error ? <span className="answer-error"> · {item.error}</span> : null}
                   </li>
                 ))}
@@ -1895,12 +1906,14 @@ function buildSvgSegments(categories: StorageCategoryStat[], totalBytes: number)
 }
 
 export interface StorageSettingsPanelProps {
+  local?: boolean;
   onNotify?: (message: string) => void;
   onSessionsChanged?: () => Promise<void> | void;
   onWorkspacesChanged?: () => Promise<void> | void;
 }
 
 export function StorageSettingsPanel({
+  local,
   onNotify,
   onSessionsChanged,
   onWorkspacesChanged,
@@ -2072,6 +2085,7 @@ export function StorageSettingsPanel({
 
   return (
     <div className="v2-settings-pane">
+      {local && <DataTransferPanel onCopy={copyPlainText} />}
       {/* 数据位置 */}
       {overview ? (
         <section className="v2-st-section">

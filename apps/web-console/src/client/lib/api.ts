@@ -1836,6 +1836,48 @@ export async function fetchStorageOverview(): Promise<StorageOverviewSnapshot> {
   return requestJson<StorageOverviewSnapshot>("/api/admin/storage");
 }
 
+export type TransferSection = "sessions" | "profile" | "knowledge" | "annotations" | "models" | "settings" | "discovery";
+export interface TransferLocation {
+  path: string;
+  kind: "previous" | "manual" | "safety";
+  created?: string;
+  sections: TransferSection[];
+}
+export interface TransferList {
+  locations: TransferLocation[];
+  available: TransferSection[];
+  directory: string;
+  pending: boolean;
+  result: { ok: boolean; message: string; time: string; safety?: string } | null;
+}
+export interface TransferPreview {
+  mode: "migrate" | "restore";
+  counts: Record<"sessions" | "messages" | "profiles" | "partitions" | "models" | "annotations" | "articles", number>;
+  duplicates: number;
+  directories: { path: string; state: "skip" | "readonly" | "existing"; reason?: string }[];
+  token: string;
+}
+type TransferInput =
+  | { action: "list" | "cancel" }
+  | { action: "backup"; sections: TransferSection[] }
+  | { action: "inspect"; path: string }
+  | { action: "preview"; path: string; sections: TransferSection[] }
+  | { action: "schedule"; path: string; sections: TransferSection[]; token: string };
+type TransferResponses = {
+  list: TransferList;
+  inspect: TransferLocation;
+  preview: TransferPreview;
+  backup: { path: string; counts: TransferPreview["counts"] };
+  schedule: { pending: boolean };
+  cancel: { pending: boolean };
+};
+
+export function storageTransfer<T extends TransferInput>(input: T) {
+  return requestJson<TransferResponses[T["action"]]>("/api/admin/storage/transfer", {
+    method: "POST", body: JSON.stringify(input),
+  });
+}
+
 export async function runStorageMaintenance(
   action: StorageMaintenanceAction,
 ): Promise<StorageMaintenanceResult> {

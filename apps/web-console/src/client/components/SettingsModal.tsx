@@ -247,7 +247,7 @@ const NAV_GROUPS: SettingsNavGroup[] = [
         headingKey: "settings.storage.heading",
         subtitleKey: "settings.storage.subtitle",
         ownerOnly: true,
-        keywords: "storage 存储 磁盘 占用 数据 归档 archived 清理 日志 附件 sqlite 默认笔记 笔记目录 工作区",
+        keywords: "storage 存储 磁盘 占用 数据 迁移 备份 还原 恢复 导入 backup restore 归档 archived 清理 日志 附件 sqlite 默认笔记 笔记目录 工作区",
         icon: (s) => <DatabaseIcon width={s} height={s} />,
       },
       {
@@ -1240,6 +1240,7 @@ export function SettingsModal({
             {/* ---------- 9. 存储与数据 ---------- */}
             {resolvedTab === "storage" && canManage ? (
               <StorageSettingsPanel
+                local={authMode === "local"}
                 {...(onNotify ? { onNotify } : {})}
                 {...(onSessionsChanged ? { onSessionsChanged } : {})}
                 {...(onPartitionUpdated ? { onWorkspacesChanged: onPartitionUpdated } : {})}
