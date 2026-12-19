@@ -29,3 +29,9 @@ export function matchesDiscoveryTopic(lowercaseText: string, topic: string) {
   return topicTerms(topic).some(key =>
     /^[a-z0-9]{1,4}$/.test(key) ? new RegExp("\\b" + key + "s?\\b").test(lowercaseText) : lowercaseText.includes(key));
 }
+
+/** Preserve community labels such as "Show HN" outside the translated sentence. */
+export function translationTitle(title: string, source?: string) {
+  const prefix = source === "hackernews" ? title.match(/^(?:Show|Ask|Launch|Tell) HN:\s+(?=\S)/i)?.[0] ?? "" : "";
+  return { prefix, subject: title.slice(prefix.length) };
+}

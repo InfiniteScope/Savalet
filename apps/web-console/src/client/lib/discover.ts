@@ -1,4 +1,4 @@
-import { topicTerms } from "@savalet/contracts/discovery";
+import { topicTerms, translationTitle } from "@savalet/contracts/discovery";
 import type { DiscoveryEntry, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
 
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
@@ -74,9 +74,10 @@ export async function deviceTranslate(item: DiscoveryEntry, signal: AbortSignal,
   } });
   if (!translator) throw new Error("TRANSLATOR_UNAVAILABLE");
   try {
-    const title = await translator.translate(item.title, { signal });
+    const { prefix, subject } = translationTitle(item.title, item.blog?.source);
+    const title = await translator.translate(subject, { signal });
     const summary = item.summary ? await translator.translate(item.summary, { signal }) : "";
     if (!title.trim() || (item.summary && !summary.trim())) throw new Error("EMPTY_TRANSLATION");
-    return { title, summary };
+    return { title: prefix + title.trim(), summary };
   } finally { translator.destroy(); }
 }

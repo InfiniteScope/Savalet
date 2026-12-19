@@ -228,6 +228,16 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
             const translation = translations.get(p.id) ?? p.translation;
             return <DiscoveryCard key={p.id} item={p} translation={translation} en={en} busy={busy} device={device}
               offline={state.issue === "disabled"} selected={selected === p.id} onSelect={() => setSelected(p.id)}
+              onAbstract={summary => {
+                setTranslations(prev => {
+                  const next = new Map(prev);
+                  next.delete(p.id);
+                  return next;
+                });
+                const update = (list: DiscoveryState["papers"]) => list.map(entry =>
+                  entry.id === p.id && entry.title === p.title ? { ...entry, summary, translation: undefined } : entry);
+                setState(prev => prev && { ...prev, papers: update(prev.papers), other: update(prev.other) });
+              }}
               onTranslated={(result, local) => {
                 if (local) setDevice("available");
                 setTranslations(prev => new Map(prev).set(p.id, result));

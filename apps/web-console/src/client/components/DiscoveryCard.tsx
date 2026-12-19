@@ -1,20 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import type { DiscoveryEntry, DiscoveryMark, DiscoveryTranslation } from "@savalet/contracts";
-import { ApiError, translateEntry } from "../lib/api.ts";
+import { ApiError, loadPaperAbstract, translateEntry } from "../lib/api.ts";
 import { deviceTranslate } from "../lib/discover.ts";
 import { articleUrl } from "./DiscoveryNote.tsx";
 import { ArrowOutIcon, BookmarkNoteIcon, CloseIcon, SparklesDocIcon } from "./icons.tsx";
 
 export function DiscoveryCard({ item, en, busy, offline, selected, device, translation,
-  onSelect, onTranslated, onMark, onNote }: {
+  onSelect, onTranslated, onAbstract, onMark, onNote }: {
   item: DiscoveryEntry; en: boolean; busy: boolean; offline: boolean; selected: boolean; device: string;
   translation?: DiscoveryTranslation; onSelect: () => void; onTranslated: (result: DiscoveryTranslation, local: boolean) => void;
-  onMark: (mark: DiscoveryMark) => void; onNote: () => void;
+  onAbstract: (summary: string) => void; onMark: (mark: DiscoveryMark) => void; onNote: () => void;
 }) {
   const t = (zh: string, english: string) => en ? english : zh;
   const [original, setOriginal] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [choice, setChoice] = useState(false);
+  const [abstract, setAbstract] = useState<"idle" | "loading" | "failed">("idle");
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [download, setDownload] = useState<number | null>(null);
@@ -26,6 +27,16 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
   const hidden = item.mark === "hidden";
   const display = (!original && translation) || item;
   const translatable = /[a-z]{2}/i.test(item.title + item.summary);
+  async function getAbstract() {
+    setAbstract("loading");
+    setChoice(false);
+    try {
+      const { summary } = await loadPaperAbstract(item.id);
+      onAbstract(summary);
+      setOriginal(false);
+      setAbstract("idle");
+    } catch { setAbstract("failed"); }
+  }
   async function translate(local: boolean) {
     if (job.current) return;
     const controller = new AbortController();
@@ -67,13 +78,17 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
         {t("查看讨论", "Discussion")} <ArrowOutIcon width={13} height={13}/></a>}
     </div>
     <h3><a href={articleUrl(item)} target="_blank" rel="noopener noreferrer">{display.title} <ArrowOutIcon width={16} height={16}/></a></h3>
-    {display !== item && <div className="discover-original" lang="en">{item.title}</div>}
+    {display.title !== item.title && <div className="discover-original" lang="en">{item.title}</div>}
     {display.summary && <p className={!expanded && display.summary.length > 130 ? "excerpt" : ""}>{display.summary}</p>}
     <div className="discover-bar">
       {item.matches.length > 0 && <small>{item.matches.join(" · ")}</small>}
+      {!item.blog && !item.summary && <button className="v2-ghost-pill" disabled={offline || pending || busy || abstract === "loading"}
+        title={t("从 arXiv 读取本篇摘要并保存在本机", "Load this abstract from arXiv and cache it locally")}
+        onClick={() => void getAbstract()}>{abstract === "loading" ? t("正在获取…", "Loading…")
+          : abstract === "failed" ? t("重试获取摘要", "Retry abstract") : t("获取摘要", "Load abstract")}</button>}
       {display.summary.length > 130 && <button className="v2-ghost-pill" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
         {expanded ? t("收起", "Less") : t("展开摘要", "Read more")}</button>}
-      {translatable && <button className="v2-ghost-pill" data-action="translate" disabled={pending || busy}
+      {translatable && <button className="v2-ghost-pill" data-action="translate" disabled={pending || busy || abstract === "loading"}
         aria-expanded={choice} title={t("切换原文与中文翻译 · T", "Translate to Chinese or show original · T")}
         onClick={() => {
           if (translation) setOriginal(!original);
@@ -93,6 +108,7 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
       {!saved && <button className="v2-ghost-pill" disabled={busy} onClick={() => onMark(hidden ? "none" : "hidden")}>
         {hidden ? t("恢复", "Restore") : t("隐藏", "Hide")}</button>}
     </div>
+    {abstract === "failed" && !item.summary && <p role="alert">{t("暂时无法读取摘要，可点标题查看原文。", "Abstract unavailable. Open the title to read the original.")}</p>}
     {choice && <div className="discover-translation">
       {download !== null ? <p role="status">{download < 100
         ? t("正在下载本机翻译组件 ", "Downloading translation files ") + download + "%"

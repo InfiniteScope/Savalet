@@ -534,6 +534,7 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `GET /api/admin/discovery` | 返回订阅状态、可选来源 `source_options` 和兴趣建议。匹配与已标记条目在 `papers`，其余已订阅条目在 `other`。有译文时附 `translation`，Hacker News 条目带 `blog.discussion_url`。`unavailable_sources` 记录未能更新的博客源 |
 | `GET /api/admin/discovery?view=summary` | 返回 `{ daily, count }`，供侧栏显示，不触发网络同步 |
 | `POST /api/admin/discovery` | `settings` 保存 `topics`、`daily`、`sources` 和 `show_suggestions`。来源只接受已知 ID。省略 `sources` 时兼容旧 `blogs` 开关。`refresh` 按来源限频。`mark` 提交条目 `id` 与 `mark`（saved、hidden、none）。成功返回更新后状态，标记时可用 `?view=mark` 仅返回 `{id,mark}` |
+| `POST /api/admin/discovery` 摘要 | `{action:"abstract",id}` 只为已收录的 arXiv 编号补取摘要。通过联网策略后核对页面编号并缓存，返回 `{summary}`，不下载 PDF，不调用模型 |
 | `POST /api/admin/discovery` 翻译 | `{action:"translate",id}` 只翻译本机缓存中可见的标题和摘要。返回 `{title,summary}`，原文无摘要则译文摘要为空。相同内容复用已保存译文，条目不存在或已更新返回 404，并发翻译返回 409 |
 | `POST /api/admin/discovery` 总结 | `{action:"summarize",id,en?:boolean}` 仅按缓存中的博客 ID 获取同站正文，拒绝 Hacker News 外链。成功返回 `{body:string,partial:boolean}`，不改订阅或写文件 |
 

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import type { DiscoveryEntry, DiscoveryState } from "@savalet/contracts";
-import { initialFilters, inputTopics, readingList } from "./discover.ts";
+import { deviceTranslate, initialFilters, inputTopics, readingList } from "./discover.ts";
 
 const entry: DiscoveryEntry = {
   id: "2612.01000", authors: ["Ada Lovelace"], published: "2026-11-01", title: "SQL for beginners",
@@ -33,4 +33,26 @@ test("local reading filters separate interests, search across the cache and neve
   assert.deepEqual(search({ tab: "all", query: 'lovelace "query planner"', topic: "SQL", source: "arxiv" }), [entry.id, "bookmark"]);
   assert.deepEqual(search({ tab: "hidden", query: "beginners" }), ["ignored"]);
   assert.deepEqual(search({ tab: "all", source: "blogs" }), ["post"]);
+});
+
+test("device translation preserves Hacker News labels and releases the device translator", async () => {
+  const calls: string[] = [];
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "Translator");
+  Object.defineProperty(globalThis, "Translator", { configurable: true, value: {
+    async create() {
+      return {
+        async translate(text: string) { calls.push(text); return "机器学习新闻"; },
+        destroy() { calls.push("destroy"); },
+      };
+    },
+  } });
+  try {
+    const item = { ...state.other[0]!, title: "Show HN: ML News" };
+    const result = await deviceTranslate(item, new AbortController().signal, () => {});
+    assert.deepEqual(result, { title: "Show HN: 机器学习新闻", summary: "" });
+    assert.deepEqual(calls, ["ML News", "destroy"]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "Translator", previous);
+    else Reflect.deleteProperty(globalThis, "Translator");
+  }
 });

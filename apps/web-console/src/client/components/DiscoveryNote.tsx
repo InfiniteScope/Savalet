@@ -13,7 +13,7 @@ function draft(item: DiscoveryPaper, body?: string) {
   const quote = (s: string) => s.replace(/\s+/g, " ").replace(/[\\`*_{}[\]()<>#!|]/g, c => "\\" + c);
   return ["# " + quote(item.title), [item.blog?.name ?? "arXiv", ...item.authors, item.published]
     .filter(Boolean).map(quote).join(" · "), articleUrl(item), item.blog?.discussion_url,
-    item.translation && "> " + quote(item.translation.title), body ?? (item.summary && "> " + quote(item.summary))]
+    item.translation && item.translation.title !== item.title && "> " + quote(item.translation.title), body ?? (item.summary && "> " + quote(item.summary))]
     .filter(Boolean).join("\n\n") + "\n";
 }
 

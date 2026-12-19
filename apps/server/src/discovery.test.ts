@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import { createUserProfileService, parseInterestStatement } from "@savalet/profile-user";
-import { fetchArxivFeed, fetchBlogDocument } from "@savalet/web-tools";
+import { fetchArxivAbstract, fetchArxivFeed, fetchBlogDocument } from "@savalet/web-tools";
 import { Discovery, searchRecentPosts, parseBlogFeed, parseArxiv, parseRecent, interestWeights, suggestedTopics } from "./discovery.ts";
 import { createSavaletServer, normalizeAppConfig } from "./index.ts";
 
@@ -296,7 +296,7 @@ test("public news fallback filters by topic and date and tolerates partial feed 
   assert.deepEqual(await searchRecentPosts(config, topics, load, Date.parse("2026-05-01")), []);
 });
 
-const hnFeed = '<rss><channel><item><title>SQL and storage</title><link>https://example.org/engineering/storage</link>' +
+const hnFeed = '<rss><channel><item><title>Show HN: SQL and storage</title><link>https://example.org/engineering/storage</link>' +
   '<comments>https://news.ycombinator.com/item?id=4321</comments><description>Comments</description></item></channel></rss>';
 
 test("HN offers only external stories with a separate discussion, never a server-side article fetch", async () => {
@@ -330,6 +330,9 @@ test("HN offers only external stories with a separate discussion, never a server
   const llm = new MockLlmGateway();
   assert.equal(await d.summarize(post!.id, llm, false), null);
   assert.equal(llm.callCount, 0);
+  const translate = new MockLlmGateway({ handler: () => ({ text: JSON.stringify({ title: "SQL 和存储" }) }) });
+  assert.deepEqual(await d.translate(post!.id, translate), { title: "Show HN: SQL 和存储", summary: "" });
+  assert.equal(JSON.parse(translate.calls[0]!.envelope.dynamic_suffix[0]!).title, "SQL and storage");
   assert.ok(d.update({ ...selections, topics: ["Rust"] }));
   assert.deepEqual(d.view().papers, []);
   assert.equal(d.view().other[0]?.id, post!.id);
@@ -423,4 +426,37 @@ test("enabling a source during a refresh only schedules the additional feed, wit
   await d.refresh();
   assert.deepEqual(calls, ["arxiv", "hackernews"]);
   assert.ok(d.view().other.find(p => p.blog?.source === "hackernews"));
+});
+
+test("a missing arXiv abstract is fetched by trusted cached id only, bound to the same paper and kept locally", async () => {
+  const titles = feed.replaceAll("<summary>Machine learning</summary>", "");
+  const d = new Discovery(config, undefined, async () => titles);
+  d.update(settings);
+  await d.refresh();
+  const id = "2612.12341";
+  let reads = 0;
+  const load = (cfg: typeof config, paper: string) => fetchArxivAbstract(cfg, paper, {
+    dns_lookup: async () => ["8.8.8.8"],
+    fetch_impl: async url => {
+      assert.equal(String(url), "https://arxiv.org/abs/" + paper);
+      reads++;
+      return new Response('<meta name="citation_arxiv_id" content="2612.12341" />' +
+        '<meta name="citation_abstract" content="New learning &amp; reasoning"/>', { headers: { "Content-Type": "text/html" } });
+    },
+  });
+  assert.equal(await d.abstract("2612.11111", load), null);
+  assert.equal(await d.abstract("https://example.org/", load), null);
+  await assert.rejects(fetchArxivAbstract(config, "../private"), { code: "INVALID_URL" });
+  assert.equal(reads, 0);
+  const gateway = new MockLlmGateway({ handler: () => ({ text: JSON.stringify({ title: "标题" }) }) });
+  await d.translate(id, gateway);
+  const first = d.abstract(id, load);
+  await assert.rejects(d.abstract(id, load), /ABSTRACT_BUSY/);
+  assert.equal(await first, "New learning & reasoning");
+  assert.equal(d.view().papers.find(p => p.id === id)?.translation, undefined);
+  assert.equal(await d.abstract(id, load), "New learning & reasoning");
+  assert.equal(reads, 1);
+  await assert.rejects(d.abstract("2612.12342", load), /ABSTRACT_UNAVAILABLE/);
+  assert.equal(d.isBusy(), false);
+  assert.equal(d.view().papers.find(p => p.id === "2612.12342")?.summary, "");
 });

@@ -138,6 +138,12 @@ export function discoverySummary(): Promise<{ daily: boolean; count: number }> {
   return requestJson("/api/admin/discovery?view=summary");
 }
 
+export function loadPaperAbstract(id: string): Promise<{ summary: string }> {
+  return requestJson("/api/admin/discovery", {
+    method: "POST", body: JSON.stringify({ action: "abstract", id }),
+  });
+}
+
 export function translateEntry(id: string, signal: AbortSignal): Promise<DiscoveryTranslation> {
   return requestJson("/api/admin/discovery", {
     method: "POST", body: JSON.stringify({ action: "translate", id }), signal,

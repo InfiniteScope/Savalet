@@ -3843,7 +3843,7 @@ export async function createSavaletServer(
         if (!isSameOriginStateChange(req)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
         const body = await readJsonBody(req, 8192);
         if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
-        if (body.value.action === "translate" || body.value.action === "summarize") {
+        if (body.value.action === "translate" || body.value.action === "summarize" || body.value.action === "abstract") {
           const translating = body.value.action === "translate";
           if (typeof body.value.id !== "string") return sendFailure(res, 400, "INVALID_ARGUMENTS");
           if (!translating) {
@@ -3851,6 +3851,17 @@ export async function createSavaletServer(
             const decision = evaluatePolicy(ctx, "web.fetch", {});
             activeAudit.record(ctx, "web.fetch", {}, decision);
             if (!decision.allowed || !config.web_tools.enabled) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+          }
+          if (body.value.action === "abstract") {
+            if (!rateLimiter.check("discovery:abstract", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
+            try {
+              const summary = await discovery.abstract(body.value.id);
+              if (!summary) return sendFailure(res, 404, "ARTICLE_NOT_FOUND");
+              return sendJson(res, 200, { summary });
+            } catch (error) {
+              if (error instanceof Error && error.message === "ABSTRACT_BUSY") return sendFailure(res, 409, "ABSTRACT_BUSY");
+              return sendFailure(res, 502, "ABSTRACT_UNAVAILABLE");
+            }
           }
           const gateway = options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : llm);
           if (!gateway) return sendFailure(res, 503, "LLM_GATEWAY_NOT_CONFIGURED");

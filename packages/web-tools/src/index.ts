@@ -89,6 +89,7 @@ export interface WebToolsService {
 export {
   createWebToolsService,
   fetchArxivFeed,
+  fetchArxivAbstract,
   BLOG_FEEDS,
   fetchBlogDocument,
   type BlogSource,

@@ -1515,6 +1515,18 @@ export async function fetchArxivFeed(config: WebToolsConfig, page: "atom" | "ai"
   return doc.text;
 }
 
+/** Only fetch a numeric arXiv entry and verify its citation metadata before returning text. */
+export async function fetchArxivAbstract(config: WebToolsConfig, id: string, options: WebToolsOptions = {}) {
+  if (!/^\d{4}\.\d{4,5}$/.test(id)) throw new WebToolsError("INVALID_URL", "无效的 arXiv 编号");
+  const service = createService({ ...config, block_private_networks: true,
+    max_response_bytes: Math.min(config.max_response_bytes, 256 * 1024) }, options);
+  const doc = await service.fetchDocument("https://arxiv.org/abs/" + id, true);
+  const citation = doc.text.match(/<meta\s+name="citation_arxiv_id"\s+content="([^"]+)"/i)?.[1];
+  const abstract = doc.text.match(/<meta\s+name="citation_abstract"\s+content="([^"]+)"/i)?.[1];
+  if (citation !== id || !abstract?.trim()) throw new Error("ABSTRACT_UNAVAILABLE");
+  return decodeEntities(abstract).replace(/\s+/g, " ").trim().slice(0, 1800);
+}
+
 export const BLOG_FEEDS = {
   hackernews: { name: "Hacker News", feed: "https://news.ycombinator.com/rss", prefix: "/" },
   simon: { name: "Simon Willison", feed: "https://simonwillison.net/atom/everything/", prefix: "/" },

@@ -330,7 +330,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           "选择论文、博客或 Hacker News。可选每日更新。主题留空可浏览全部，最多添加 12 项。",
         ],
         [
-          "按 / 在本机搜索，用 J、K 上下选文，T 查看翻译。可用",
+          "按 / 在本机搜索，用 J、K 上下选文。论文缺少摘要时先点「获取摘要」，再按 T 翻译。可用",
           { term: "稍后阅读" },
           "和",
           { term: "隐藏" },
@@ -353,7 +353,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           " to choose sources and optional daily updates. Add up to 12 topics or leave them blank to browse everything.",
         ],
         [
-          "Search locally with /, navigate with J and K, or translate with T. Organize entries using ",
+          "Search locally with / and navigate with J and K. Use Load abstract for title-only papers, then T to translate. Organize entries using ",
           { term: "Save" },
           " or ",
           { term: "Hide" },
