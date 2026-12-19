@@ -173,14 +173,8 @@ import {
   type DirectoryImportConfirmInput,
   type DirectoryImportMode,
 } from "./components/Dialogs.tsx";
-import {
-  SESSION_GROUP_MODE_META,
-  groupSessions,
-  nextSessionGroupMode,
-  readSessionGroupMode,
-  writeSessionGroupMode,
-  type SessionGroupMode,
-} from "./lib/session-grouping.ts";
+import { historyWithDrafts, type Draft } from "./lib/session-drafts.ts";
+import { SessionHistory, searchHistoryKey } from "./components/SessionHistory.tsx";
 import {
   LEFT_SIDEBAR_MAX,
   LEFT_SIDEBAR_MIN,
@@ -194,13 +188,11 @@ import {
   CloseIcon,
   DownloadIcon,
   TerminalDocIcon,
-  ArchiveIcon,
+  HelpCircleIcon,
   ArrowDownIcon,
   ChevronRightIcon,
   AtlasIcon,
   BookmarkNoteIcon,
-  CreatedCalendarIcon,
-  EditIcon,
   GuideArrowIcon,
   LeftPanelIcon,
   MoonIcon,
@@ -212,7 +204,6 @@ import {
   SearchIcon,
   SettingsIcon,
   SunIcon,
-  TrashIcon,
   UserIcon,
   WindowCloseIcon,
   WindowMaximizeIcon,
@@ -285,19 +276,6 @@ function formatCompactTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return "0";
   if (tokens >= 1000) return `${(tokens / 1000).toFixed(tokens >= 10_000 ? 0 : 1)}k`;
   return String(Math.round(tokens));
-}
-
-function formatRelativeTime(iso: string): string {
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return "";
-  const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60_000));
-  if (diffMin < 2) return "刚刚";
-  if (diffMin < 60) return `${diffMin}m`;
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}h`;
-  const diffDay = Math.floor(diffHour / 24);
-  if (diffDay < 30) return `${diffDay}d`;
-  return `${Math.floor(diffDay / 30)}mo`;
 }
 
 function mergeTrace(
@@ -567,12 +545,14 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [sessionId, setSessionId] = useState(() => readRememberedSessionId() || newSessionId());
   const [savedSessions, setSavedSessions] = useState<SessionSummaryItem[]>([]);
+  const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => new Map());
+  const historyChats = useMemo(() => historyWithDrafts(savedSessions, drafts, language === "en"),
+    [savedSessions, drafts, language]);
+  const sessionRequest = useRef(0);
+  const pendingRemoval = useRef(new Set<string>());
+  const previewReturn = useRef<string | null>(null);
   const [sessionQuery, setSessionQuery] = useState("");
-  const [sessionGroupMode, setSessionGroupMode] = useState<SessionGroupMode>(() =>
-    readSessionGroupMode(),
-  );
-  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
-  const [editingTitle, setEditingTitle] = useState("");
+  const clearSessionQuery = useCallback(() => setSessionQuery(""), []);
   const [activeSessionStats, setActiveSessionStats] = useState<SessionContextStats | null>(null);
   const [activeCheckpoints, setActiveCheckpoints] = useState<CompactionCheckpoint[]>([]);
   const [expandedCheckpointId, setExpandedCheckpointId] = useState<string | null>(null);
@@ -845,9 +825,7 @@ export function App() {
           ),
         );
       }
-      setActivePartitionId((current) =>
-        current && !org.partitions.some((partition) => partition.id === current) ? "" : current,
-      );
+      // A disconnected scope stays explicit until the user chooses a replacement.
     } catch (error) {
       if (authMode === "legacy") {
         setLegacyOwner(false);
@@ -911,36 +889,101 @@ export function App() {
     }
   }, [isOwner]);
 
+  // The user may keep typing while a history request is in flight. Read the
+  // latest draft only once the destination is available and still requested.
+  const composerState = {
+    ownerView, sessionId, input, attachments, interactionMode, strictGrounding, activePartitionId,
+    drafts, savedSessions, knowledgePartitions, defaultWrite, readOnly: permissionMode === "read_only",
+    blocked: busy || !!approval || uploadingAttachment || compacting,
+    hasMessages: messages.length > 0, en: language === "en",
+    defaultStrict: harnessSettings?.safety.default_strict_grounding ?? false,
+  };
+  const currentComposer = useRef(composerState);
+  currentComposer.current = composerState;
+
+  const canLeaveChat = useCallback(() => {
+    const current = currentComposer.current;
+    if (!current.blocked && !abortRef.current) return true;
+    showToast(current.en ? "Finish or stop the current task before switching chats." : "当前对话还有任务，完成或停止后再切换。");
+    return false;
+  }, [showToast]);
+
+  const changeDraft = useCallback((nextId: string, discardId?: string) => {
+    const current = currentComposer.current;
+    const { drafts, sessionId: id, ownerView, input, attachments } = current;
+    const incoming = drafts.get(nextId);
+    if (ownerView && nextId === id && !incoming) return;
+    const outgoing: Draft | null = ownerView && id !== discardId && (input.trim() || attachments.length) ? {
+      input, attachments, partitionId: current.activePartitionId, mode: current.interactionMode,
+      strict: current.strictGrounding, readOnly: current.readOnly, changedAt: new Date().toISOString(),
+      unsent: !current.savedSessions.some(row => row.session_id === id),
+    } : null;
+    if (incoming || outgoing || discardId) setDrafts(prev => {
+      const next = new Map(prev);
+      next.delete(nextId);
+      if (discardId) next.delete(discardId);
+      if (outgoing) next.set(id, outgoing);
+      return next;
+    });
+    setInput(incoming?.input ?? "");
+    setAttachments(incoming?.attachments ?? []);
+    setInteractionMode(incoming?.mode ?? "chat");
+    setStrictGrounding(incoming?.strict ?? current.defaultStrict);
+    setWriteChoice(incoming?.readOnly ? "read_only" : current.defaultWrite);
+  }, []);
+
   const openSavedSession = useCallback(
     async (targetSessionId: string): Promise<void> => {
-      if (!isOwner) return;
-      setTerminalDockOpen(false);
-      abortRef.current?.abort();
+      const current = currentComposer.current;
+      if (!isOwner || !current.ownerView || pendingRemoval.current.has(targetSessionId)) return;
+      if (targetSessionId === current.sessionId && current.hasMessages) {
+        sessionRequest.current++;
+        setTerminalDockOpen(false);
+        setCenterView("chat");
+        return;
+      }
+      if (!canLeaveChat()) return;
+      sessionsBootstrappedRef.current = true;
+      const seq = ++sessionRequest.current;
+      const unsent = current.drafts.get(targetSessionId)?.unsent &&
+        !current.savedSessions.some(row => row.session_id === targetSessionId);
       try {
-        const detail = await fetchSessionDetail(targetSessionId);
+        const detail = unsent ? null : await fetchSessionDetail(targetSessionId);
+        if (seq !== sessionRequest.current || !currentComposer.current.ownerView || !canLeaveChat()) return;
+        if (pendingRemoval.current.has(targetSessionId)) return;
+        const draft = currentComposer.current.drafts.get(targetSessionId);
+        const id = detail?.session.session_id ?? targetSessionId;
+        const scope = draft?.partitionId ?? detail?.session.partition_id ?? "";
+        const missing = draft && scope && !currentComposer.current.knowledgePartitions.some(row => row.id === scope);
+        changeDraft(id);
+        setTerminalDockOpen(false);
         followLatestRef.current = true;
-        setSessionId(detail.session.session_id);
-        rememberSessionId(detail.session.session_id);
-        setMessages(detail.session.messages.map(persistedToChatMessage));
-        setActiveSessionStats(detail.stats);
-        setActiveCheckpoints(detail.session.checkpoints ?? []);
+        setSessionId(id);
+        if (detail) rememberSessionId(id);
+        setMessages(detail?.session.messages.map(persistedToChatMessage) ?? []);
+        setActiveSessionStats(detail?.stats ?? null);
+        setActiveCheckpoints(detail?.session.checkpoints ?? []);
         setExpandedCheckpointId(null);
-        setActivePartitionId(detail.session.partition_id ?? "");
+        setActivePartitionId(scope);
+        if (missing) {
+          setWriteChoice("read_only");
+          showToast(current.en ? "Draft restored. Choose a new folder before sending." : "草稿已恢复，原目录不可用。发送前请重新选择范围。");
+        }
         setApproval(null);
         setApprovalStatus("");
         setSelectedEvidenceId(null);
         setCenterView("chat");
-        if (detail.settings) {
+        if (detail?.settings) {
           setAutoCompactTokens(detail.settings.auto_compact_tokens);
           if (detail.settings.default_partition_id !== undefined) {
             setDefaultPartitionId(detail.settings.default_partition_id ?? null);
           }
         }
       } catch (error) {
-        showToast(describeError(error, "加载历史对话失败"), "error");
+        if (seq === sessionRequest.current) showToast(describeError(error, "加载历史对话失败"), "error");
       }
     },
-    [isOwner, showToast],
+    [isOwner, showToast, canLeaveChat, changeDraft],
   );
 
   const loadModelRegistry = useCallback(async () => {
@@ -1053,9 +1096,17 @@ export function App() {
     void loadModelRegistry();
     void loadRagSettings();
     void loadHarnessSettings();
+    const epoch = ownerLoadEpochRef.current;
     void loadSessions().then((list) => {
-      if (sessionsBootstrappedRef.current || list.length === 0) return;
+      if (epoch !== ownerLoadEpochRef.current || !currentComposer.current.ownerView || sessionsBootstrappedRef.current) return;
       sessionsBootstrappedRef.current = true;
+      const previous = previewReturn.current;
+      previewReturn.current = null;
+      if (previous && (currentComposer.current.drafts.has(previous) || list.some(row => row.session_id === previous))) {
+        void openSavedSession(previous);
+        return;
+      }
+      if (previous || list.length === 0) return;
       const remembered = readRememberedSessionId();
       const target =
         (remembered && list.find((item) => item.session_id === remembered)?.session_id) ||
@@ -1082,6 +1133,10 @@ export function App() {
     setHarnessSettings(null);
     setHarnessLoaded(false);
     setSessionsLoaded(false);
+    sessionRequest.current++;
+    setDrafts(new Map());
+    sessionsBootstrappedRef.current = false;
+    previewReturn.current = null;
     setSavedSessions([]);
     setProfileEntries([]);
     setProfilePromptBudget(null);
@@ -1213,17 +1268,30 @@ export function App() {
   }, [isOwner]);
 
   // ---------- 会话管理 ----------
-  const resetConversation = useCallback(() => {
-    abortRef.current?.abort();
+  const resetConversation = useCallback((options?: { logout?: boolean; switchView?: boolean; discardId?: string }) => {
+    if (!options?.logout && !canLeaveChat()) return;
+    sessionRequest.current++;
     const freshId = newSessionId();
+    if (options?.switchView || options?.logout) sentPromptHistoryRef.current = [];
+    if (options?.logout) {
+      abortRef.current?.abort();
+      previewReturn.current = null;
+      setInput("");
+      setDrafts(new Map());
+    } else {
+      sessionsBootstrappedRef.current = !options?.switchView;
+      changeDraft(freshId, options?.discardId);
+    }
+    clearSessionQuery();
     setMessages([]);
     setSessionId(freshId);
-    rememberSessionId(freshId);
+    if (currentComposer.current.ownerView && !options?.switchView && !options?.logout) rememberSessionId(freshId);
     const rememberedPartition =
       defaultPartitionId && knowledgePartitions.some((p) => p.id === defaultPartitionId)
         ? defaultPartitionId
         : "";
-    setActivePartitionId(rememberedPartition);
+    setActivePartitionId(options?.switchView || options?.logout ? "" : rememberedPartition);
+    setInteractionMode("chat");
     setActiveSessionStats(null);
     setActiveCheckpoints([]);
     setExpandedCheckpointId(null);
@@ -1238,8 +1306,24 @@ export function App() {
     }
     setCenterView("chat");
     setTerminalDockOpen(false);
-    showToast("新对话");
-  }, [defaultPartitionId, harnessSettings, knowledgePartitions, showToast]);
+    if (!options?.logout && !options?.switchView && !options?.discardId) {
+      window.requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
+      if (currentComposer.current.ownerView && (currentComposer.current.input.trim() || currentComposer.current.attachments.length)) {
+        showToast(currentComposer.current.en ? "Draft kept in this window" : "草稿已暂存，关闭应用前可在侧栏找回");
+      }
+    }
+  }, [defaultPartitionId, harnessSettings, knowledgePartitions, canLeaveChat, changeDraft, clearSessionQuery, showToast]);
+
+  const switchAudience = useCallback((next: "guest" | "owner") => {
+    const current = currentComposer.current;
+    if (current.ownerView === (next === "owner")) return true;
+    if (!canLeaveChat()) return false;
+    if (current.ownerView) previewReturn.current = current.sessionId;
+    resetConversation({ switchView: true });
+    setView(next);
+    setRightTab(next === "owner" ? "knowledge" : "evidence");
+    return true;
+  }, [canLeaveChat, resetConversation]);
 
   const handleSelectConversationPartition = useCallback(
     async (
@@ -1526,7 +1610,6 @@ export function App() {
   const handleRenameSession = useCallback(
     async (targetId: string, title: string): Promise<void> => {
       const trimmed = title.trim();
-      setEditingSessionId(null);
       if (!trimmed) return;
       try {
         await updatePersistedSession(targetId, { title: trimmed });
@@ -1539,45 +1622,66 @@ export function App() {
     [loadSessions, showToast],
   );
 
-  const handleArchiveSession = useCallback(
-    async (targetId: string): Promise<void> => {
+  const removeSession = useCallback(
+    async (targetId: string, action: "delete" | "archive" | "discard") => {
+      const current = currentComposer.current;
+      if (!current.ownerView || pendingRemoval.current.has(targetId)) return;
+      const active = current.sessionId === targetId;
+      if (active && !canLeaveChat()) return;
+      const forget = () => setDrafts(prev => {
+        if (!prev.has(targetId)) return prev;
+        const next = new Map(prev);
+        next.delete(targetId);
+        return next;
+      });
+      const { en } = current;
+      if (action === "discard") {
+        if (!active && current.drafts.get(targetId)?.unsent) {
+          forget();
+          showToast(en ? "Draft discarded" : "草稿已丢弃");
+        }
+        return;
+      }
+      const archive = action === "archive";
+      if (archive && (current.drafts.has(targetId) || (active && (current.input.trim() || current.attachments.length)))) {
+        showToast(en ? "Send or clear the draft before archiving." : "这段对话有草稿，发送或清空后再归档。");
+        return;
+      }
+      const epoch = ownerLoadEpochRef.current;
+      pendingRemoval.current.add(targetId);
+      sessionRequest.current++;
       try {
-        await updatePersistedSession(targetId, { archived: true });
-        const list = await loadSessions();
-        if (targetId === sessionId) {
-          if (list.length > 0 && list[0]) {
-            await openSavedSession(list[0].session_id);
-          } else {
-            resetConversation();
+        if (archive) await updatePersistedSession(targetId, { archived: true });
+        else await deletePersistedSession(targetId);
+        if (epoch !== ownerLoadEpochRef.current) return;
+        forget();
+        if (targetId === sessionIdRef.current) {
+          // Keep any text the user typed while the server was saving the change.
+          const latest = currentComposer.current;
+          const edited = current.input !== latest.input || current.attachments !== latest.attachments;
+          resetConversation({ discardId: targetId });
+          if (edited) {
+            setInput(latest.input);
+            setAttachments(latest.attachments);
+            setActivePartitionId(latest.activePartitionId);
+            setStrictGrounding(latest.strictGrounding);
+            if (latest.readOnly) setWriteChoice("read_only");
           }
         }
-        showToast("已归档对话，可在「设置 → 存储与数据」中随时恢复");
+        setSavedSessions(old => old.filter(chat => chat.session_id !== targetId));
+        void loadSessions();
+        showToast(archive ? (en ? "Archived. Restore in Storage & data." : "已归档，可在「存储与数据」中恢复")
+          : en ? "Conversation deleted" : "对话已删除");
       } catch (error) {
-        showToast(describeError(error, "归档对话失败"), "error");
+        showToast(describeError(error, archive ? "归档对话失败" : "删除对话失败"), "error");
+      } finally {
+        pendingRemoval.current.delete(targetId);
       }
-    },
-    [loadSessions, openSavedSession, resetConversation, sessionId, showToast],
+    }, [canLeaveChat, loadSessions, resetConversation, showToast],
   );
-
-  const handleDeleteSession = useCallback(
-    async (targetId: string): Promise<void> => {
-      try {
-        await deletePersistedSession(targetId);
-        const list = await loadSessions();
-        if (targetId === sessionId) {
-          if (list.length > 0 && list[0]) {
-            await openSavedSession(list[0].session_id);
-          } else {
-            resetConversation();
-          }
-        }
-        showToast("已删除该条历史对话");
-      } catch (error) {
-        showToast(describeError(error, "删除对话失败"), "error");
-      }
-    },
-    [loadSessions, openSavedSession, resetConversation, sessionId, showToast],
-  );
+  const handleArchiveSession = useCallback((id: string) => removeSession(id, "archive"), [removeSession]);
+  const handleDeleteSession = useCallback((id: string, unsent: boolean) =>
+    removeSession(id, unsent ? "discard" : "delete"), [removeSession]);
 
   const handleChangeCompactThreshold = useCallback(
     async (nextTokens: number): Promise<void> => {
@@ -1658,10 +1762,12 @@ export function App() {
   // ---------- G2 临时附件上传与移除 ----------
   const handleUploadFile = useCallback(
     async (file: File): Promise<void> => {
-      if (!isOwner) return;
+      if (!ownerView || pendingRemoval.current.has(sessionIdRef.current)) return;
+      const origin = sessionIdRef.current;
       setUploadingAttachment(true);
       try {
         const uploaded = await uploadAttachment(file);
+        if (sessionIdRef.current !== origin || !currentComposer.current.ownerView) return;
         setAttachments((prev) => [...prev.slice(-4), uploaded]);
         showToast(`已解析附件：${uploaded.file_name}（${uploaded.char_count} 字符）`);
       } catch (error) {
@@ -1670,7 +1776,7 @@ export function App() {
         setUploadingAttachment(false);
       }
     },
-    [isOwner, showToast],
+    [ownerView, showToast],
   );
 
   const handleRemoveAttachment = useCallback(async (attachmentId: string): Promise<void> => {
@@ -1702,7 +1808,25 @@ export function App() {
   const sendMessage = useCallback(
     async (raw?: string, task?: WorkTask): Promise<void> => {
       const text = (task?.goal ?? raw ?? input).trim();
-      if (text.length === 0 || busy) return;
+      if (text.length === 0 || busy || abortRef.current || pendingRemoval.current.has(sessionId)) return;
+      const current = currentComposer.current;
+      if (current.blocked) return;
+      if (ownerView && activePartitionId && !current.knowledgePartitions.some(row => row.id === activePartitionId)) {
+        showToast(current.en ? "Choose an available folder or All knowledge before sending."
+          : "原目录不可用。请重新选择范围，或明确选择「全部知识库」。");
+        return;
+      }
+      if (!task && raw && (input.trim() || attachments.length)) {
+        showToast(current.en ? "Send or clear your draft first." : "有未发送的内容，请先发送或清空草稿。");
+        composerInputRef.current?.focus();
+        return;
+      }
+      if (!task && attachments.some(file => Date.parse(file.expires_at) <= Date.now())) {
+        showToast(current.en ? "Remove expired attachments and add them again." : "有附件已过期，请移除后重新添加。");
+        return;
+      }
+      sessionRequest.current++;
+      sessionsBootstrappedRef.current = true;
 
       // 记录已发送消息，供输入框上下键快速回溯（去重相邻重复项，上限 50 条）
       const ring = sentPromptHistoryRef.current;
@@ -1893,7 +2017,7 @@ export function App() {
               }
               if (done.session_context) {
                 setActiveSessionStats(done.session_context.stats);
-                rememberSessionId(done.session_context.session_id);
+                if (ownerView) rememberSessionId(done.session_context.session_id);
                 if (done.session_context.compacted_checkpoint) {
                   const chk = done.session_context.compacted_checkpoint;
                   setActiveCheckpoints((prev) =>
@@ -1944,6 +2068,7 @@ export function App() {
             },
           },
           controller.signal,
+          ownerView ? "owner" : "public",
         );
         if (outcome.aborted) {
           patchMessage(assistantId, (message) => ({
@@ -2121,7 +2246,7 @@ export function App() {
     setSettingsOpen(false);
     guideSourceRef.current = null;
     setGuideSource(null);
-    resetConversation();
+    resetConversation({ logout: true });
     showToast("已退出主人会话。");
   }, [authMode, resetConversation, showToast]);
 
@@ -2314,7 +2439,6 @@ export function App() {
   const handleDeletePartition = useCallback(
     async (partitionId: string): Promise<void> => {
       await deleteKnowledgePartition(partitionId);
-      setActivePartitionId((cur) => (cur === partitionId ? "" : cur));
       setDefaultPartitionId((cur) => (cur === partitionId ? null : cur));
       await loadKnowledgeOrg();
       setCatalogRefreshToken((token) => token + 1);
@@ -2799,31 +2923,6 @@ export function App() {
     [savedSessions, sessionId],
   );
 
-  const groupedSessions = useMemo(
-    () =>
-      groupSessions(savedSessions, {
-        mode: sessionGroupMode,
-        query: sessionQuery,
-        partitions: knowledgePartitions,
-      }),
-    [savedSessions, sessionGroupMode, sessionQuery, knowledgePartitions],
-  );
-
-  const handleCycleSessionGroupMode = useCallback(() => {
-    setSessionGroupMode((prev) => {
-      const next = nextSessionGroupMode(prev);
-      writeSessionGroupMode(next);
-      showToast(`对话分组：${SESSION_GROUP_MODE_META[next].label}`);
-      return next;
-    });
-  }, [showToast]);
-
-  const renderSessionGroupIcon = useCallback((mode: SessionGroupMode, size: number) => {
-    if (mode === "created") return <CreatedCalendarIcon width={size} height={size} />;
-    if (mode === "scope") return <ScopeFolderIcon width={size} height={size} />;
-    return <RecentClockIcon width={size} height={size} />;
-  }, []);
-
   const checkpointByIndex = useMemo(() => {
     const map = new Map<number, CompactionCheckpoint>();
     for (const chk of activeCheckpoints) {
@@ -2901,6 +3000,8 @@ export function App() {
     setSettingsTab(tab);
     setSettingsOpen(true);
   }, []);
+
+  const showSessionArchive = useCallback(() => openSettingsAt("storage", "archive"), [openSettingsAt]);
 
   const shell = useDesktopShell(
     inDesktopWindow() && health?.desktop_host === true && authReady && isOwner,
@@ -3070,17 +3171,19 @@ export function App() {
 
   const handleAskFromAtlas = useCallback(
     (prompt: string, targetPartitionId?: string | null) => {
+      if (!canLeaveChat()) return;
+      const current = currentComposer.current;
       if (publicAtlasRoute) {
+        if (!switchAudience("guest")) return;
         navigatePublicAtlas(false);
-        setView("guest");
-      }
+      } else if (current.input.trim() || current.attachments.length) resetConversation();
       setActivePartitionId(targetPartitionId ?? "");
       setCenterView("chat");
       setTerminalDockOpen(false);
       setInput(prompt);
       showToast("已带入主题提问，可补充细节后按 Enter 发送。");
     },
-    [publicAtlasRoute, navigatePublicAtlas, showToast],
+    [publicAtlasRoute, navigatePublicAtlas, showToast, canLeaveChat, switchAudience, resetConversation],
   );
 
   const showLeftSidebar = ownerView && leftOpen;
@@ -3236,6 +3339,8 @@ export function App() {
     .filter(Boolean)
     .join(" ");
 
+  const scopeLabel = activePartition?.name ?? (activePartitionId
+    ? (language === "en" ? "Choose a folder" : "重新选择范围") : t(language, "nav.allKb"));
   const crumbPrimary =
     centerView === "discovery" ? (language === "en" ? "Discover" : "发现") :
     centerView === "telemetry"
@@ -3246,11 +3351,7 @@ export function App() {
           ? "知识批注"
           : centerView === "profile"
             ? "用户画像"
-            : activePartition
-              ? activePartition.name
-              : ownerView
-                ? "全部知识库"
-                : "公开问答";
+            : ownerView ? scopeLabel : "公开问答";
   const crumbSecondary =
     centerView === "chat"
       ? activeSessionSummary?.title ||
@@ -3304,8 +3405,8 @@ export function App() {
                 type="button"
                 className="v2-ghost-pill"
                 onClick={() => {
+                  if (!switchAudience("owner")) return;
                   navigatePublicAtlas(false);
-                  setView("owner");
                   setCenterView("atlas");
                 }}
               >
@@ -3316,8 +3417,8 @@ export function App() {
               type="button"
               className="v2-ghost-pill"
               onClick={() => {
+                if (!switchAudience("guest")) return;
                 navigatePublicAtlas(false);
-                setView("guest");
                 setCenterView("chat");
               }}
             >
@@ -3446,8 +3547,7 @@ export function App() {
               type="button"
               className="v2-ghost-pill"
               onClick={() => {
-                setView("owner");
-                setLeftOpen(true);
+                if (switchAudience("owner")) setLeftOpen(true);
               }}
             >
               {t(language, "topbar.backOwner")}
@@ -3582,7 +3682,7 @@ export function App() {
             <button
               type="button"
               className="v2-new-chat-btn"
-              onClick={resetConversation}
+              onClick={() => resetConversation()}
               title={`${t(language, "nav.newChat")} (${formatKeyComboCompact(resolvedShortcuts.new_chat)})`}
             >
               <span className="v2-new-chat-left">
@@ -3598,11 +3698,18 @@ export function App() {
                 type="search"
                 className="v2-search-input"
                 value={sessionQuery}
-                onChange={(event) => setSessionQuery(event.target.value)}
+                onChange={event => setSessionQuery(event.target.value)}
+                onKeyDown={event => searchHistoryKey(event, clearSessionQuery)}
                 placeholder={t(language, "nav.searchPlaceholder")}
                 aria-label={t(language, "nav.searchAria")}
               />
-              {!sessionQuery && (
+              {sessionQuery ? (
+                <button type="button" className="v2-icon-btn sv-history-clear"
+                  aria-label={language === "en" ? "Clear search" : "清空对话搜索"}
+                  onClick={() => { clearSessionQuery(); sessionSearchInputRef.current?.focus(); }}>
+                  <CloseIcon width={14} height={14}/>
+                </button>
+              ) : (
                 <kbd className="v2-kbd-hint">
                   {formatKeyComboCompact(resolvedShortcuts.search_sessions)}
                 </kbd>
@@ -3610,7 +3717,7 @@ export function App() {
             </div>
           </div>
 
-          <nav className="v2-left-nav">
+          <nav className="v2-left-nav" hidden={!!sessionQuery.trim()} aria-label={language === "en" ? "Workspace" : "工作台"}>
             {ownerView && canManageLocal && (
               <button type="button" className={centerView === "discovery" ? "v2-nav-row active" : "v2-nav-row"}
                 onClick={() => setCenterView("discovery")}>
@@ -3633,7 +3740,7 @@ export function App() {
                 <ActivityIcon width={15} height={15} />
                 <span>{t(language, "nav.telemetry")}</span>
               </span>
-              {telemetryCount7d !== null ? (
+              {telemetryCount7d !== null && telemetryCount7d > 0 ? (
                 <span className="v2-nav-pill">{telemetryCount7d}</span>
               ) : null}
             </button>
@@ -3705,151 +3812,31 @@ export function App() {
 
           </nav>
 
-          <div className="v2-session-scroll">
-            {(() => {
-              const currentModeMeta = SESSION_GROUP_MODE_META[sessionGroupMode];
-              const nextModeMeta = SESSION_GROUP_MODE_META[nextSessionGroupMode(sessionGroupMode)];
-              const sortToggleBtn = (
-                <button
-                  type="button"
-                  className="v2-session-sort-btn"
-                  onClick={handleCycleSessionGroupMode}
-                  title={`当前：${currentModeMeta.label}（点击切换为${nextModeMeta.label}）`}
-                  aria-label={`切换对话分组方式，当前${currentModeMeta.label}，点击切换为${nextModeMeta.label}`}
-                >
-                  {renderSessionGroupIcon(sessionGroupMode, 14)}
-                </button>
-              );
+          {ownerView && <SessionHistory
+            visible={showLeftSidebar}
+            sessions={historyChats}
+            partitions={knowledgePartitions}
+            inputRef={sessionSearchInputRef}
+            activeId={centerView === "chat" && !terminalDockOpen ? sessionId : null}
+            query={sessionQuery}
+            clear={clearSessionQuery}
+            en={language === "en"}
+            onOpen={openSavedSession}
+            onRename={handleRenameSession}
+            onArchive={handleArchiveSession}
+            onDelete={handleDeleteSession}
+            onExport={handleExportSessionMarkdown}
+            onShowArchive={showSessionArchive}
+          />}
 
-              if (groupedSessions.length === 0) {
-                return (
-                  <>
-                    <div className="v2-session-group-label">
-                      <span className="v2-session-group-title">
-                        {renderSessionGroupIcon(sessionGroupMode, 13)}
-                        <span>{currentModeMeta.shortLabel}</span>
-                      </span>
-                      {sortToggleBtn}
-                    </div>
-                    <p className="v2-empty-sessions">
-                      {sessionQuery.trim()
-                        ? "没有匹配的历史对话"
-                        : "暂无历史对话"}
-                    </p>
-                  </>
-                );
-              }
-
-              return groupedSessions.map((group, groupIndex) => (
-                <div key={group.key} className="v2-session-group">
-                  <div className="v2-session-group-label">
-                    <span className="v2-session-group-title">
-                      {renderSessionGroupIcon(sessionGroupMode, 13)}
-                      <span>{group.label}</span>
-                    </span>
-                    {groupIndex === 0 ? sortToggleBtn : null}
-                  </div>
-                  <div className="v2-session-list">
-                    {group.items.map((item) => {
-                      const active = centerView === "chat" && !terminalDockOpen && item.session_id === sessionId;
-                      const isEditing = editingSessionId === item.session_id;
-                      const displayTime =
-                        sessionGroupMode === "created" ? item.created_at : item.updated_at;
-                      return (
-                        <div
-                          key={item.session_id}
-                          className={active ? "v2-session-row active" : "v2-session-row"}
-                        >
-                          {isEditing ? (
-                            <input
-                              type="text"
-                              className="v2-session-rename-input"
-                              value={editingTitle}
-                              autoFocus
-                              onChange={(event) => setEditingTitle(event.target.value)}
-                              onBlur={() => void handleRenameSession(item.session_id, editingTitle)}
-                              onKeyDown={(event) => {
-                                if (event.key === "Enter") {
-                                  void handleRenameSession(item.session_id, editingTitle);
-                                } else if (event.key === "Escape") {
-                                  setEditingSessionId(null);
-                                }
-                              }}
-                            />
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className="v2-session-item-btn"
-                                onClick={() => void openSavedSession(item.session_id)}
-                                title={item.title}
-                              >
-                                <span className="v2-session-title">{item.title}</span>
-                                <span className="v2-session-time">
-                                  {formatRelativeTime(displayTime)}
-                                </span>
-                              </button>
-                              <div className="v2-session-hover-actions">
-                                <button
-                                  type="button"
-                                  className="v2-mini-icon-btn"
-                                  title="重命名对话"
-                                  aria-label="重命名对话"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    setEditingSessionId(item.session_id);
-                                    setEditingTitle(item.title);
-                                  }}
-                                >
-                                  <EditIcon width={13} height={13} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="v2-mini-icon-btn"
-                                  title="归档对话（可在设置 → 存储与数据中恢复）"
-                                  aria-label="归档对话"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    void handleArchiveSession(item.session_id);
-                                  }}
-                                >
-                                  <ArchiveIcon width={13} height={13} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="v2-mini-icon-btn danger"
-                                  title="删除对话"
-                                  aria-label="删除对话"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    void handleDeleteSession(item.session_id);
-                                  }}
-                                >
-                                  <TrashIcon width={13} height={13} />
-                                </button>
-                              </div>
-                            </>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ));
-            })()}
-          </div>
-
-          {/* Left Footer: Avatar-free Auth Label + SOLE Settings Entry */}
           <div className="v2-left-footer">
             <button
               type="button"
               className="v2-identity-btn"
-              title={publicAccess ? "预览公开问答" : t(language, "nav.settings")}
+              title={publicAccess ? "预览公开问答" : t(language, "settings.tab.storage")}
               onClick={() => {
                 if (!publicAccess) { openSettingsAt("storage"); return; }
-                setView("guest");
-                setCenterView("chat");
-                setRightTab("evidence");
+                if (!switchAudience("guest")) return;
                 showToast("正在预览公开问答");
               }}
             >
@@ -3859,6 +3846,11 @@ export function App() {
               </span>
             </button>
 
+            <button type="button" className="v2-icon-btn sv-footer-help"
+              title={t(language, "settings.tab.help")} aria-label={t(language, "settings.tab.help")}
+              onClick={() => openSettingsAt("help")}>
+              <HelpCircleIcon width={16} height={16}/>
+            </button>
             <button
               type="button"
               className="v2-icon-btn v2-footer-settings-btn"
@@ -3911,7 +3903,7 @@ export function App() {
                     open={centerView === "chat" && terminalDockOpen}
                     chatTitle={crumbSecondary}
                     conptyBuild={health?.conpty_build}
-                    scope={activePartition?.name || t(language, "nav.allKb")}
+                    scope={scopeLabel}
                     onClearScope={activePartition ? () => void handleSelectConversationPartition("", { rememberDefault: true }) : undefined}
                     onExport={messages.length ? () => void handleExportSessionMarkdown(sessionId) : undefined}
                     onOpen={() => setTerminalDockOpen(true)}
@@ -3930,12 +3922,12 @@ export function App() {
                     type="button"
                     className="v2-scope-pill clickable"
                     title={
-                      activePartition
+                      activePartitionId
                         ? "点击恢复为检索全部知识库分区"
                         : "在右侧「知识库」中选择单个分区可收窄检索范围"
                     }
                     onClick={() => {
-                      if (activePartition) {
+                      if (activePartitionId) {
                         void handleSelectConversationPartition("", { rememberDefault: true });
                       } else if (ownerView) {
                         setRightTab("knowledge");
@@ -3944,9 +3936,9 @@ export function App() {
                     }}
                   >
                     <ScopeFolderIcon width={16} height={16}/>
-                    <span>{ownerView ? activePartition?.name || t(language, "nav.allKb")
+                    <span>{ownerView ? scopeLabel
                       : (language === "en" ? "Public articles" : "公开文章")}</span>
-                    {ownerView && activePartition && <CloseIcon width={14} height={14}/>}
+                    {ownerView && activePartitionId && <CloseIcon width={14} height={14}/>}
                   </button>
                 </div>
                 <div className="v2-stage-header-actions">

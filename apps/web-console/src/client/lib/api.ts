@@ -1559,8 +1559,9 @@ export async function streamChat(
   body: ChatRequestBody,
   handlers: ChatStreamHandlers,
   signal: AbortSignal,
+  audience: "owner" | "public" = "owner",
 ): Promise<StreamOutcome> {
-  const response = await rawRequest("/api/chat/stream", {
+  const response = await rawRequest(audience === "public" ? "/api/public/chat/stream" : "/api/chat/stream", {
     method: "POST",
     body: JSON.stringify(body),
     signal,

@@ -350,6 +350,37 @@ test("guest rate limiter returns 429 after configured requests", async (t) => {
   assert.equal(body.error, "RATE_LIMITED");
 });
 
+test("public chat preview narrows even an authenticated owner to the guest library", async (t) => {
+  const contexts: RequestContext[] = [];
+  const { base } = await startServer(t, {
+    handler: async (ctx) => {
+      contexts.push(ctx);
+      return answer(ctx.viewer.role === "owner" ? "私人资料" : "公开文章");
+    },
+  });
+  const headers = { Authorization: "Bearer " + OWNER_TOKEN };
+  const body = { message: "看哪些资料？", session_id: "preview", workspace_id: "ws_notes" };
+  const privateChat = await postJson(base, "/api/chat", body, headers);
+  assert.equal(privateChat.status, 200);
+  assert.equal(contexts[0]?.viewer.role, "owner");
+  for (const credentials of [headers, {}]) {
+    const response = await postJson(base, "/api/public/chat/stream", {
+      ...body, role: "owner", interaction_mode: "work", permission_mode: "auto_write",
+      visible_scopes: ["ws:notes"], partition_id: "ws_notes",
+    }, credentials);
+    assert.equal(response.status, 200);
+    const stream = await response.text();
+    assert.match(stream, /公开文章/);
+    assert.doesNotMatch(stream, /私人资料/);
+    const ctx = contexts.at(-1)!;
+    assert.equal(ctx.viewer.role, "guest");
+    assert.deepEqual(ctx.viewer.visible_scopes, ["blog-public"]);
+    assert.equal(ctx.location.workspace_id, undefined);
+    assert.equal(ctx.session_id, "guest:preview");
+    assert.ok(!JSON.stringify(ctx.session_window).includes("私人资料"));
+  }
+});
+
 test("SSE stream emits start, delta and done events", async (t) => {
   const { base } = await startServer(t, {
     handler: async () => answer("第一段。第二段。", "LOCAL_RAG"),
@@ -1046,7 +1077,15 @@ test("owner plugin controls revoke live tools and hooks and restore persisted se
   assert.equal(initialResponse.status, 200);
   const initial = await initialResponse.json();
   assert.equal(initial.deployment_mode, "local");
-  const [blog, notes, research, dock] = initial.plugins;
+  const plugin = (id: string) => initial.plugins.find((item: { id: string }) => item.id === id);
+  const blog = plugin("blog-public");
+  const notes = plugin("local-notes");
+  const research = plugin("research-agent");
+  const dock = plugin("harness-dock");
+  const companion = plugin("desktop-companion");
+  assert.equal(companion.enabled, false);
+  assert.equal(companion.toggleable, false);
+  assert.match(companion.security_boundary, /不会读取剪贴板/);
   assert.equal(blog.enabled, true);
   assert.equal(blog.title, "公开问答");
   assert.match(blog.security_boundary, /只读/);
@@ -1080,6 +1119,7 @@ test("owner plugin controls revoke live tools and hooks and restore persisted se
   const health = await (await fetch(base + "/api/health")).json();
   assert.equal(health.plugins.find((plugin: { id: string }) => plugin.id === "blog-public").enabled, false);
 
+  assert.equal((await postJson(base, "/api/public/chat/stream", { message: "预览" }, headers)).status, 403);
   const restarted = await startServer(t, { plugin_settings_path: pluginSettingsPath });
   const recovered = await (await fetch(restarted.base + route, { headers })).json();
   assert.equal(restarted.server.runtime.tools.has("blog.search"), false);
@@ -3102,7 +3142,9 @@ test("profile reads return during synthesis and automatic triggers respect the s
   const release = Promise.withResolvers<void>();
   t.after(() => release.resolve());
   let calls = 0;
-  const profile = createUserProfileService({});
+  const tmpDir = mkdtempSync(join(tmpdir(), "savalet-profile-read-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const profile = createUserProfileService({ storage_path: join(tmpDir, "profile.json") });
   profile.synthesizeFromKnowledge = async () => {
     calls += 1;
     started.resolve();

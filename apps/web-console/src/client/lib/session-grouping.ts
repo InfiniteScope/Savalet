@@ -43,10 +43,10 @@ export const SESSION_GROUP_MODE_META: Record<SessionGroupMode, SessionGroupModeM
   },
 };
 
-export interface SessionGroupBucket {
+export interface SessionGroupBucket<T extends SessionSummaryItem = SessionSummaryItem> {
   key: string;
   label: string;
-  items: SessionSummaryItem[];
+  items: T[];
 }
 
 const STORAGE_KEY = "savalet.session_group_mode";
@@ -69,10 +69,14 @@ export function writeSessionGroupMode(mode: SessionGroupMode): void {
   }
 }
 
-export function nextSessionGroupMode(current: SessionGroupMode): SessionGroupMode {
-  const idx = SESSION_GROUP_MODE_ORDER.indexOf(current);
-  const nextIdx = idx < 0 ? 0 : (idx + 1) % SESSION_GROUP_MODE_ORDER.length;
-  return SESSION_GROUP_MODE_ORDER[nextIdx] ?? "updated";
+export function sessionQueryTerms(query = ""): string[] {
+  return [...new Set(query.toLowerCase().trim().split(/\s+/).filter(Boolean))];
+}
+
+export function matchSession(item: SessionSummaryItem, scope: string, terms: readonly string[]): boolean {
+  if (!terms.length) return true;
+  const fields = [item.title, item.preview, scope].map(value => value.toLowerCase());
+  return terms.every(term => fields.some(value => value.includes(term)));
 }
 
 function parseTimestamp(iso: string): number {
@@ -103,34 +107,28 @@ export function resolveTimeBucket(
   return { key: "earlier", label: "更早", rank: 4 };
 }
 
-export function groupSessions(
-  sessions: readonly SessionSummaryItem[],
+export function groupSessions<T extends SessionSummaryItem>(
+  sessions: readonly T[],
   options: {
     mode: SessionGroupMode;
     query?: string;
     partitions: readonly KnowledgePartitionInfo[];
     nowMs?: number;
   },
-): SessionGroupBucket[] {
-  const q = (options.query ?? "").trim().toLowerCase();
+): SessionGroupBucket<T>[] {
+  const terms = sessionQueryTerms(options.query);
   const nowMs = options.nowMs ?? Date.now();
   const partNames = new Map(options.partitions.map((p) => [p.id, p.name]));
 
-  const filtered = sessions.filter((item) => {
-    if (!q) return true;
-    const scopeName = (item.partition_id && partNames.get(item.partition_id)) || "全部知识库";
-    return (
-      item.title.toLowerCase().includes(q) ||
-      item.preview.toLowerCase().includes(q) ||
-      scopeName.toLowerCase().includes(q)
-    );
-  });
+  const filtered = sessions.filter(item =>
+    matchSession(item, (item.partition_id && partNames.get(item.partition_id)) || "全部知识库 All knowledge", terms),
+  );
 
   if (options.mode === "scope") {
     const sorted = [...filtered].sort(
       (a, b) => parseTimestamp(b.updated_at) - parseTimestamp(a.updated_at),
     );
-    const groups = new Map<string, SessionGroupBucket & { latestTs: number }>();
+    const groups = new Map<string, SessionGroupBucket<T> & { latestTs: number }>();
     for (const item of sorted) {
       const scopeName = (item.partition_id && partNames.get(item.partition_id)) || "全部知识库";
       const key = item.partition_id && partNames.has(item.partition_id)
@@ -155,7 +153,7 @@ export function groupSessions(
   const sorted = [...filtered].sort(
     (a, b) => parseTimestamp(b[timeField]) - parseTimestamp(a[timeField]),
   );
-  const buckets = new Map<string, SessionGroupBucket & { rank: number }>();
+  const buckets = new Map<string, SessionGroupBucket<T> & { rank: number }>();
   for (const item of sorted) {
     const bucket = resolveTimeBucket(item[timeField], nowMs);
     const existing = buckets.get(bucket.key);

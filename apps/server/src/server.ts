@@ -2133,9 +2133,11 @@ export async function createSavaletServer(
     req: IncomingMessage,
     res: ServerResponse,
     stream: boolean,
+    publicOnly = false,
   ): Promise<void> {
     const auth = authenticateOwner(req);
-    const owner = auth.authenticated;
+    // Public previews may narrow an authenticated request, never grant a role.
+    const owner = auth.authenticated && !publicOnly;
     const ip = clientIp(req);
     if (!owner) {
       if (!publicAccessEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
@@ -7937,9 +7939,9 @@ export async function createSavaletServer(
       return;
     }
 
-    if (path === "/api/chat/stream") {
+    if (path === "/api/chat/stream" || path === "/api/public/chat/stream") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
-      await handleChat(req, res, true);
+      await handleChat(req, res, true, path === "/api/public/chat/stream");
       return;
     }
 

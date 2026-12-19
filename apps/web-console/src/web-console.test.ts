@@ -34,7 +34,7 @@ import { computeCitationGuides } from "./client/lib/citation-guides.ts";
 import { settingsDestinations } from "./client/lib/settings-search.ts";
 import { highlight } from "./client/lib/syntax.ts";
 import { normalizeMarkdownSource, parseInline, parseMarkdown } from "./client/lib/markdown.ts";
-import { groupSessions, nextSessionGroupMode } from "./client/lib/session-grouping.ts";
+import { groupSessions, SESSION_GROUP_MODE_ORDER } from "./client/lib/session-grouping.ts";
 import {
   buildChatTurns,
   clampSidebarWidth,
@@ -1288,20 +1288,21 @@ test("RAG settings, Rerank subtab, Recall Test workbench, and partition override
 
 test("sidebar session list supports 3 grouping modes (updated, created, last-turn scope) with distinct icons", () => {
   const app = clientSource("App.tsx");
-  assert.match(app, /v2-session-sort-btn/);
-  assert.match(app, /RecentClockIcon/);
-  assert.match(app, /CreatedCalendarIcon/);
-  assert.match(app, /ScopeFolderIcon/);
-  assert.match(app, /handleCycleSessionGroupMode/);
+  const history = clientSource("components/SessionHistory.tsx");
+  assert.match(history, /v2-session-sort-btn/);
+  assert.match(history, /RecentClockIcon/);
+  assert.match(history, /CreatedCalendarIcon/);
+  assert.match(history, /ScopeFolderIcon/);
+  assert.match(history, /SESSION_GROUP_MODE_ORDER.map/);
+  assert.match(history, /chooseMode\(value\)/);
+  assert.match(history, /ConfirmRemoval/);
 
   const icons = clientSource("components/icons.tsx");
   assert.match(icons, /export function RecentClockIcon/);
   assert.match(icons, /export function CreatedCalendarIcon/);
   assert.match(icons, /export function ScopeFolderIcon/);
 
-  assert.equal(nextSessionGroupMode("updated"), "created");
-  assert.equal(nextSessionGroupMode("created"), "scope");
-  assert.equal(nextSessionGroupMode("scope"), "updated");
+  assert.deepEqual(SESSION_GROUP_MODE_ORDER, ["updated", "created", "scope"]);
 
   const nowMs = Date.parse("2026-12-03T16:00:00+08:00");
   const partitions = [
@@ -1404,6 +1405,11 @@ test("sidebar session list supports 3 grouping modes (updated, created, last-tur
     byScope.map((g) => g.label),
     ["个人笔记", "全部知识库", "InfBlog 公开博客"],
   );
+
+  const withPreview = [{ ...sessions[0]!, title: "Quarterly update", preview: "检索成本", partition_id: "pt_notes" }];
+  const query = (query: string) => groupSessions(withPreview, { mode: "scope", partitions, nowMs, query });
+  assert.equal(query("   个人  UPDATE  成本 ").length, 1);
+  assert.equal(query("update 成本 不存在").length, 0);
 
   // 4) 新建对话按用户记忆的默认工作区初始化（未设置时回退到全部知识库），档案文件夹图标无圆形，并启用仿 Apple 连续曲率圆角
   const resetStart = app.indexOf("const resetConversation");

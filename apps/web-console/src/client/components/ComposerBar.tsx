@@ -202,7 +202,8 @@ export function ComposerBar({
         ? t(language, "composer.writeAuto")
         : t(language, "composer.writeAsk");
   const activePartition = partitions.find((item) => item.id === activePartitionId) ?? null;
-  const workspaceLabel = activePartition ? activePartition.name : t(language, "nav.allKb");
+  const workspaceLabel = activePartition?.name ?? (activePartitionId
+    ? (language === "en" ? "Choose a folder" : "重新选择范围") : t(language, "nav.allKb"));
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -222,7 +223,8 @@ export function ComposerBar({
             <div className="v2-attach-strip">
               {attachments.map((att) => (
                 <span key={att.attachment_id} className="v2-attach-pill" title={`${att.parser_used} · ${att.char_count} 字符`}>
-                  <span className="v2-attach-name">{att.file_name}</span>
+                  <span className="v2-attach-name">{att.file_name}{Date.parse(att.expires_at) <= Date.now()
+                    ? (language === "en" ? " · Expired" : " · 已过期") : ""}</span>
                   <button
                     type="button"
                     className="v2-attach-remove"
