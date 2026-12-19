@@ -2379,8 +2379,8 @@ test("Word delivery recovers only through a validated tool call and binary recei
   } });
   const { run, mountedPath } = await workFixture(t, llm);
   const answer = await run("请将以下情况整理为 Word 文件 report.docx，发版延期。");
-  assert.equal(calls, 2); // No paid wrap-up after a verified, file-only delivery.
-  assert.match(answer.text, /report\.docx.*校验/);
+  assert.equal(calls, 3);
+  assert.match(answer.text, /已写入 report\.docx/);
   assert.equal(existsSync(join(mountedPath, "wrong.docx")), false);
   assert.equal(readFileSync(join(mountedPath, "report.docx")).subarray(0, 2).toString(), "PK");
   assert.equal(answer.trace.filter((s: ToolCall) => s.tool_name === "local_notes.write").length, 1);
@@ -2502,16 +2502,16 @@ test("a repeated inspection still offers computation and restricts delivery to t
   writeFileSync(join(mountedPath,"sales.csv"),"qty\n2\n3\n");
   const result = await run("请汇总 sales.csv 的销量，写入 report.json。");
   assert.deepEqual(offered[2],["workspace.aggregate"]);
-  assert.equal(offered.length,4);
+  assert.equal(offered.length,5);
   assert.ok(result.warnings.includes("OFF_TARGET_WRITE_SKIPPED"));
   assert.deepEqual(readdirSync(mountedPath).sort(),["report.json","sales.csv"]);
 });
 
-test("Office delivery skips unsolicited copies and closes the tool menu after package validation", async t => {
+test("Office delivery skips unsolicited copies and keeps tools available after package validation", async t => {
   let step = 0;
   const llm = new MockLlmGateway({ handler: ({options}) => {
     if (step++ > 0) {
-      assert.ok(!options.tools?.length);
+      assert.ok(options.tools?.length);
       return {text:"已保存。"};
     }
     return { tool_calls:["周会汇报.pptx","deck.pptx"].map((rel_path,i) => ({
@@ -2524,7 +2524,7 @@ test("Office delivery skips unsolicited copies and closes the tool menu after pa
   const { run, mountedPath } = await workFixture(t,llm);
   const result = await run("制作周会汇报 deck.pptx，内容为第一季度进展。");
   assert.deepEqual(readdirSync(mountedPath),["deck.pptx"]);
-  assert.equal(step,1);
+  assert.equal(step,2);
   assert.ok(!result.warnings.includes("WORK_ROLLED_BACK"));
 });
 

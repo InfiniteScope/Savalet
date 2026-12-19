@@ -3395,7 +3395,7 @@ test("repeated empty length stops end after one retry with both calls billed", a
   assert.ok(warnings.includes("OUTPUT_TRUNCATED"));
 });
 
-test("a verified delivery limits repeated directory probes but allows follow-up edits", async () => {
+test("a verified delivery keeps distinct catalog pages and follow-up edits available", async () => {
   const paths = { workspace_id: "ws_notes", rel_path: "result.md" };
   const seen: string[] = [];
   class CheckRuntime extends ToolRuntime {
@@ -3421,8 +3421,8 @@ test("a verified delivery limits repeated directory probes but allows follow-up 
   ] });
   await handleRequest({ ...ownerCtx("请创建 result.md 文件"), interaction_mode: "work" },
     { ipc: makeDataset(), llm, tools });
-  assert.deepEqual(seen, ["write", "verify_write_1", "probe-1", "probe-2"]);
+  assert.deepEqual(seen, ["write", "verify_write_1", "probe-1", "probe-2", "probe-3"]);
   const names = llm.calls[3]?.options?.tools?.map(tool => tool.name) ?? [];
   assert.ok(names.includes("local_notes.write"));
-  assert.ok(!names.includes("catalog.query"));
+  assert.ok(names.includes("catalog.query"));
 });

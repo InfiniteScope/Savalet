@@ -431,8 +431,6 @@ export async function handleAgentLoop(
   const toolMarkup = (text: string) => /^\s*<(?:[｜|]+DSML[｜|]+\s+(?:calls|invoke)|tool_call\b)/i.test(text);
   let readBackIndex = 0;
   let aggregateDelivered = false;
-  let discoveryAfterWrite = 0;
-  let idleAfterWrite = 0;
   const discoveryTools = new Set(["catalog.query", "workspace.list_files", "workspace.search_files", "knowledge.search"]);
   const committed = new Set<string>();
   // `budget.timeout_ms` 是单步无响应（空闲）超时，而非把所有多步思考压在同一个 60s 倒计时里；
@@ -476,13 +474,6 @@ export async function handleAgentLoop(
     // A literal read consumes a normal loop step and goes through the same tool budget,
     // authorization, trace and observation path as a model-requested read.
     if (step === 0 && plannedReads.length) return plannedReads;
-    // Stop before the next paid call, while still verifying any write already returned.
-    const usage = meter.total(0);
-    if (usage.input_tokens + usage.output_tokens >= 512_000) {
-      warnings.push("BUDGET_EXHAUSTED", "TURN_TOKEN_LIMIT_REACHED");
-      stoppedEarly = true;
-      return;
-    }
     const remainingTurnMs = Math.max(1, turnDeadline - current);
     const stepBudget = {
       ...budget,
@@ -491,29 +482,13 @@ export async function handleAgentLoop(
     // Reserve the last round for an answer, including on providers that
     // ignore a textual "no more tools" instruction.
     const completeList = (reviewRead || readBack.length > 0 || plannedReads.length > 1) && verifiedFiles === plannedReads.length;
-    const delivered = singleTarget && progress.files.get(singleTarget) === "matched" && !failedWrites.size;
-    if (delivered && step > 0 &&
-        !/解释|说明|告诉|回答|分析|总结|列出|汇报一下|简述|\b(?:explain|describe|report back|summarize)\b/i.test(ctx.message)) {
-      completed = true;
-      finalText = "已保存 " + singleTarget + (office ? "，文件结构已校验。" : "，文件内容已回读。");
-      return;
-    }
-    const testsEdited = plan.addTests && written.size >= 2 &&
-      [...written].some(path => /(?:^|[\\/_.-])(?:tests?|spec)(?:[\\/_.-]|$)/i.test(path));
-    const answerOnly = finishAfterRepeat || completeList || !!delivered ||
-      (localDelivery && projectEdit && progress.verified && !failedWrites.size && idleAfterWrite >= (testsEdited ? 1 : 3) &&
-        !hasTool("verifier.run_script")) ||
+    const answerOnly = finishAfterRepeat || completeList ||
       (observations.length > 0 && step === budget.max_steps - 1);
-    // After a verified delivery, avoid repeatedly scanning the same repository.
-    // Keep exact reads, further edits and approved verification available.
-    const finishing = plan.change && (progress.verified && (discoveryAfterWrite >= 2 || (localDelivery && testsEdited)) ||
-      projectEdit && written.size > 0 && idleAfterWrite >= 2);
     const implementing = projectEdit && progress.sourceCount >= 4 && !progress.attempted &&
       !triedImplementation && !retryEdit && !focusedTool;
     if (implementing) triedImplementation = true;
     const offered = retryEdit ? editTools : focusedTool ? [focusedTool]
-      : finishing && idleAfterWrite >= 3 ? toolSpecs.filter(t => editTools.includes(t) || t.name === "verifier.run_script")
-      : finishing || implementing ? toolSpecs.filter(tool => !discoveryTools.has(tool.name)) : toolSpecs;
+      : implementing ? toolSpecs.filter(tool => !discoveryTools.has(tool.name)) : toolSpecs;
     const envelope: PromptEnvelope = {
       stable_prefix: [
         ...buildSystemRules(ctx.viewer.role, {
@@ -561,9 +536,8 @@ export async function handleAgentLoop(
         ] : []),
         ...(projectEdit && !answerOnly ? [progress.milestones(),
           "独立的读取请合并到同一轮。按需求检查调用方，不必逐个修改所有文件。已有完整回执且无剩余改动时直接交付。"] : []),
-        ...(finishing ? ["你已完成一批修改，请对照原需求检查遗漏。若无需补改，现在直接交付，明确未运行的验证。"] : []),
         ...(plan.change && progress.verified && !answerOnly ? [
-          "系统已从磁盘回读并核对回执中的文件。若已完成用户指定的修改，立即交付，不重复查目录或寻找不可用的测试工具。仍有明确目标时继续处理，未运行的测试须如实说明。",
+          "系统已从磁盘回读并核对回执中的文件。对照原始要求检查剩余改动、调用方和验证。需要时继续使用工具，完成后再交付，未运行的测试须如实说明。",
         ] : []),
         ...(office && progress.verified && !answerOnly
           ? ["已校验的 Office 文件无需再用文本读取工具打开。"] : []),
@@ -646,8 +620,6 @@ export async function handleAgentLoop(
     if (!toolCalls) break;
     if (toolCalls.length === 0) continue;
     let stopAfterTools = false;
-    const writesBefore = readBackIndex;
-    const sourcesBefore = progress.sourceCount;
     const focus = focusedTool;
     focusedTool = undefined;
     let onlyRepeatedReads = true;
@@ -686,9 +658,6 @@ export async function handleAgentLoop(
         while (observations.length > MAX_AGENT_OBSERVATIONS) {
           observations.shift();
         }
-        continue;
-      }
-      if (plan.change && progress.verified && discoveryAfterWrite >= 2 && discoveryTools.has(call.tool_name)) {
         continue;
       }
       if (singleTarget && (call.tool_name === "local_notes.write" || isPatchTool(call.tool_name)) &&
@@ -848,14 +817,6 @@ export async function handleAgentLoop(
     }
 
     if (stopAfterTools) break;
-    if (projectEdit && written.size > 0) {
-      idleAfterWrite = readBackIndex > writesBefore || progress.sourceCount > sourcesBefore ? 0 : idleAfterWrite + 1;
-    }
-    if (!progress.verified || toolCalls.some(call => !discoveryTools.has(call.tool_name))) {
-      discoveryAfterWrite = 0;
-    } else {
-      discoveryAfterWrite++;
-    }
     // One bounded recovery for an explicit edit. Suppress the repeated read itself
     // without taking away the tools needed to propose the requested change.
     if (onlyRepeatedReads && inspectedTables && !aggregateDelivered && !retriedAggregate &&
