@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="theme-color" content="#f6f6f0">
+  <title>Savalet 知侍 — 本地优先的个人知识管家</title>
+  <meta name="description" content="Savalet 知侍在本机整理资料和偏好。给不同的 Agent 一份按需生成的简报，从论文与技术博客里发现新文章，在对话中核对笔记原文。">
+  <link rel="canonical" href="https://savalet.infinitescope.site/">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Savalet 知侍 — 本地优先的个人知识管家">
+  <meta property="og:description" content="让不同的 Agent 熟悉你的习惯，发现值得读的资料，回到原文核对答案。">
+  <meta property="og:url" content="https://savalet.infinitescope.site/">
+  <meta property="og:image" content="https://savalet.infinitescope.site/media/archive.webp">
+  <link rel="icon" href="./media/savalet-mark-light.svg" type="image/svg+xml">
+  <link rel="icon" href="./media/savalet-mark-dark.svg" type="image/svg+xml" media="(prefers-color-scheme: dark)">
+  <link rel="preload" href="./media/archive.webp" as="image" fetchpriority="high">
+  <link rel="stylesheet" href="./site.css">
+  <script src="./site.js" defer></script>
+</head>
+<body>
+  <svg aria-hidden="true" class="symbols" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h18m-8-8 8 8-8 8"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M3 12h18M12 3v18"/></symbol>
+    <symbol id="cube" viewBox="0 0 24 24">
+      <path d="M12 1.5 22 7v10l-10 5.5L2 17V7zM2 7l10 5.5L22 7m-10 5.5v10"/>
+      <path stroke-dasharray="2 2" d="M12 1.5v10L2 17m10-5.5L22 17"/>
+    </symbol>
+    <symbol id="document" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8m-8 4h6"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m3 12 6 6L21 6"/></symbol>
+    <symbol id="share" viewBox="0 0 24 24"><path d="M14 6H4v12h10m-4-6h11m-4-4 4 4-4 4"/></symbol>
+    <symbol id="translate-icon" viewBox="0 0 24 24"><path d="M2 5h13M8.5 2v3M12 5c0 6-4 10-10 12m3-9c1 4 3 6 6 7m1 7 5-13h1l5 13m-9-4h7"/></symbol>
+  </svg>
+  <a class="skip" href="#main">跳到正文</a>
+
+  <header class="masthead">
+    <div class="bar">
+      <a class="brand" href="#intro" aria-label="Savalet 知侍首页">
+        <img src="./media/savalet-mark-light.svg" alt="" width="40" height="40">
+        <img src="./media/wordmark.svg" alt="Savalet" width="96" height="22">
+        <span>知侍</span>
+      </a>
+      <nav id="nav" aria-label="站内导航">
+        <a href="#intro">产品概览</a>
+        <a href="#scenes">场景体验</a>
+        <a href="#faq">常见问题</a>
+      </nav>
+      <a class="beta-link" href="#beta">公测信息<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
+      <button class="menu requires-js" type="button" aria-controls="nav" aria-expanded="false" aria-label="导航菜单"><span></span></button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="intro" class="hero" aria-labelledby="hero-title">
+      <img class="ridge" src="./media/ridge.webp" width="2172" height="724" alt="">
+      <div class="hero-inner wrap">
+        <div class="hero-copy">
+          <div class="eyebrow"><i class="slashes"></i>本地优先<span class="divider"></span>个人知识管家</div>
+          <h1 id="hero-title">
+            <img class="wordmark" src="./media/wordmark.svg" alt="Savalet" width="556" height="124">
+            <span>越用越懂你的<em>知侍</em></span>
+          </h1>
+          <p>让不同的 Agent 共享你授权的偏好和笔记。按兴趣发现好资料，点开引用就能核对原文。</p>
+          <div class="hero-actions">
+            <a class="action" href="#scenes">体验使用场景<svg aria-hidden="true" class="icon"><use href="#arrow"/></svg></a>
+            <button id="view-toggle" class="view-toggle requires-js" type="button" aria-pressed="false" aria-controls="instrument">
+              <svg class="icon" aria-hidden="true"><use href="#cube"/></svg>线稿模式<span aria-hidden="true"></span>
+            </button>
+          </div>
+        </div>
+
+        <figure class="instrument" id="instrument" aria-label="知侍概念图">
+          <div class="drawing-grid"></div>
+          <div class="machine">
+            <img class="render" src="./media/archive.webp" width="1254" height="1254" fetchpriority="high"
+                 alt="知侍的概念装置分解图。翡翠玻璃盖、山脊索引卡与带橙色书签的精密读头悬浮在一起。">
+            <img class="ink" id="ink" src="./media/drawing.webp" width="1254" height="1254" alt="" fetchpriority="low" hidden>
+            <svg class="imprint" viewBox="0 0 1254 1254" aria-hidden="true">
+              <g transform="matrix(.476 -.075 .308 .21 351 155)">
+                <image class="light-mark" href="./media/savalet-mark-dark.svg" width="512" height="512"/>
+                <image class="dark-mark" href="./media/savalet-mark-light.svg" width="512" height="512"/>
+              </g>
+            </svg>
+            <div class="scan"></div>
+            <div class="lens"></div>
+          </div>
+          <a class="index-point point-one" href="#sharing" aria-label="体验偏好共享">
+            <svg viewBox="0 0 100 50" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50 42 1H100"/></svg>
+            <span class="dot"></span><span class="label"><b>01</b> 偏好共享</span>
+          </a>
+          <a class="index-point point-two" href="#discovery" aria-label="体验资料发现">
+            <svg viewBox="0 0 100 50" preserveAspectRatio="none" aria-hidden="true"><path d="M0 0 32 49H100"/></svg>
+            <span class="dot"></span><span class="label"><b>02</b> 资料发现</span>
+          </a>
+          <a class="index-point point-three" href="#citations" aria-label="体验原文溯源">
+            <svg viewBox="0 0 100 50" preserveAspectRatio="none" aria-hidden="true"><path d="M100 0 59 49H0"/></svg>
+            <span class="dot"></span><span class="label"><b>03</b> 原文溯源</span>
+          </a>
+          <figcaption class="mono">FIG. 01 <span></span> 知侍概念图</figcaption>
+        </figure>
+        <div class="edition mono" aria-hidden="true"><i></i>SAVALET &nbsp;/&nbsp; PERSONAL KNOWLEDGE VALET</div>
+      </div>
+      <div class="rail" aria-hidden="true"><i></i><span class="mono">SAV — 01</span><i></i></div>
+    </section>
+
+    <section id="scenes" class="scenes section-pad" aria-labelledby="scenes-title">
+      <div class="wrap">
+        <div class="section-label mono"><i class="slashes"></i>01<span></span>IN PRACTICE</div>
+        <div class="scene-grid">
+          <div class="scene-intro">
+            <h2 id="scenes-title">场景体验</h2>
+            <p>试着和知侍一起写本《山野手册》。</p>
+            <div class="choices" aria-label="选择体验场景">
+              <a href="#sharing" id="choose-sharing"><span class="mono">01</span>偏好共享<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a href="#discovery" id="choose-discovery"><span class="mono">02</span>资料发现<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a href="#citations" id="choose-citations"><span class="mono">03</span>原文溯源<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+            </div>
+          </div>
+          <div class="examples">
+            <article class="scene" id="sharing">
+              <h3>换个 Agent，沿用写作偏好</h3>
+              <p>通过 MCP 或 CLI 接入知侍的 Agent 能按任务获取简报。<span>试着确认一条偏好，看看简报里多了什么。</span></p>
+              <div class="sample">
+                <div class="sample-header">
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">知侍 · 偏好建议</span>
+                  <span class="mono">示例 01 / 03</span>
+                </div>
+                <div class="suggestion">
+                  <q>写指南，先说风险，再讲风景。</q>
+                  <button class="small-button requires-js" type="button" id="accept" aria-controls="brief">
+                    <svg class="icon" aria-hidden="true"><use href="#check"/></svg><span>确认偏好</span>
+                  </button>
+                </div>
+                <div class="handoff"><svg class="icon" aria-hidden="true"><use href="#share"/></svg>另一位 Agent 收到的简报</div>
+                <dl class="brief" id="brief" aria-live="polite">
+                  <div><dt>项目笔记</dt><dd>北坡雨天易滑，山脊可看云海。</dd></div>
+                  <div><dt>写作偏好</dt><dd id="preference">这条建议还在等你确认，暂不加入简报。</dd></div>
+                </dl>
+              </div>
+            </article>
+
+            <article class="scene" id="discovery">
+              <h3>按兴趣挑出值得读的资料</h3>
+              <p>订阅 arXiv、Hacker News 或技术博客，在本机按兴趣筛选文章。<span>装好语言包，就能离线翻译英文标题和摘要。</span></p>
+              <div class="sample">
+                <div class="sample-header">
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">发现 · 兴趣与来源</span>
+                  <span class="mono">示例 02 / 03</span>
+                </div>
+                <div class="topics requires-js" role="group" aria-label="兴趣主题">
+                  <button type="button" aria-pressed="true" aria-controls="maps">离线地图</button>
+                  <button type="button" aria-pressed="false" aria-controls="images">图片压缩</button>
+                </div>
+                <div class="reading" id="reading" aria-live="polite">
+                  <div id="maps">
+                    <div lang="en"><h4>Building Offline Maps for Hikers</h4>
+                      <p>How can a trail guide stay useful without a signal? Start by caching map tiles along the route.</p>
+                    </div>
+                    <div lang="zh-CN" hidden><h4>为徒步者制作离线地图</h4>
+                      <p>没有信号时，怎样让步道指南依然好用？可以先把沿途的地图切片缓存下来。</p>
+                    </div>
+                  </div>
+                  <div id="images" hidden>
+                    <div lang="en"><h4>Image Compression for Field Guides</h4>
+                      <p>Rock textures and thin contour lines are easy to lose. Compare crops before compressing your entire photo library.</p>
+                    </div>
+                    <div lang="zh-CN" hidden><h4>野外手册的图片压缩技巧</h4>
+                      <p>岩石纹理和纤细的等高线很容易丢失。先截取局部做对比，再压缩整套照片。</p>
+                    </div>
+                  </div>
+                </div>
+                <div class="read-actions">
+                  <span>技术博客 · 示例文章</span>
+                  <button class="small-button requires-js" id="translate" type="button" aria-controls="reading">
+                    <svg class="icon" aria-hidden="true"><use href="#translate-icon"/></svg><span>查看译文</span>
+                  </button>
+                </div>
+              </div>
+            </article>
+
+            <article class="scene" id="citations">
+              <h3>顺着回答，找到笔记里那一行</h3>
+              <p>知识库里的哪句话支持这个回答？<span>点开引用，按文件名和行号核对原文与上下文。</span></p>
+              <div class="sample">
+                <div class="sample-header">
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">对话 · 山野手册</span>
+                  <span class="mono">示例 03 / 03</span>
+                </div>
+                <div class="exchange">
+                  <h4>雨天为什么建议绕开北坡？还有别的路吗？</h4>
+                  <p>北坡的木栈桥遇雨容易打滑<button type="button" class="cite" aria-pressed="true" aria-controls="line-8" aria-label="查看引用 1">[1]</button>，可以走南侧的碎石路绕行<button type="button" class="cite" aria-pressed="false" aria-controls="line-10" aria-label="查看引用 2">[2]</button>。</p>
+                </div>
+                <div class="excerpt">
+                  <div><svg class="icon" aria-hidden="true"><use href="#document"/></svg>云岬步道.md <span class="mono">L8 – L10</span></div>
+                  <p id="line-8" class="marked"><b>08</b>北坡木栈桥没有遮挡，雨天易滑。</p>
+                  <p><b>09</b>穿过栈桥后可沿山脊看云海。</p>
+                  <p id="line-10"><b>10</b>若遇降雨，从南侧碎石路绕行。</p>
+                </div>
+                <span class="sr" id="citation-status" role="status"></span>
+              </div>
+            </article>
+            <p class="sample-note">演示使用虚构资料，不会读取或保存你的数据。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="faq section-pad" aria-labelledby="faq-title">
+      <div class="wrap">
+        <div class="section-label mono"><i class="slashes"></i>02<span></span>QUESTIONS</div>
+        <div class="faq-grid">
+          <div>
+            <h2 id="faq-title">常见问题</h2>
+            <div class="bookplate mono">SAVOIR <i>+</i> VALET</div>
+          </div>
+          <div class="answers">
+            <details>
+              <summary>开始使用前，需要整理好所有笔记吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>从一个常用的资料目录开始就好。知侍会给选定的工作区建立索引，你可以保留原来的文件夹结构，按目录查看变化，按文档和行号查证。想在工作台里对话时，再配置模型。</p>
+            </details>
+            <details>
+              <summary>哪些数据留在本机？哪些操作会联网？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>笔记索引、偏好和会话保存在本机。使用本地索引查资料、读偏好不需要云端模型。刷新订阅、下载语言包和在线检查更新会联网。使用远程模型对话、翻译或总结时，相关内容会发送给你配置的服务。外部 Agent 收到简报后，也会按它自己的设置处理内容。</p>
+            </details>
+            <details>
+              <summary>可以只让外部 Agent 读取偏好吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>可以。只接入偏好时，Agent 按任务读取全局和场景偏好。需要项目资料时，再单独授权对应的工作区。外部 Agent 提出的新偏好先存为草稿，由你决定是否采纳。</p>
+            </details>
+            <details>
+              <summary>知侍会把随口一说当成长期偏好吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>说一次“举个例子”只影响这次回答。开启自动提炼后，反复提出的要求可能成为待审建议。你可以查看依据、编辑、确认或忽略。已经确认的偏好也能临时让位给这次的明确要求。</p>
+            </details>
+            <details>
+              <summary>Savalet 这个名字是怎么来的？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>它由 Savoir（知识）和 Valet（贴身管家）组成。中文名「知侍」与「知识」同音。</p>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="beta" class="beta" aria-labelledby="beta-title">
+      <div class="wrap">
+        <div class="section-label mono"><i class="slashes"></i>03<span></span>PUBLIC BETA</div>
+        <div class="release">
+          <div>
+            <h2 id="beta-title">公测准备中</h2>
+            <p>Savalet 0.2.0 Beta 尚未发布。<br>公测开放后，这里会提供发布说明与 Windows x64 安装入口。</p>
+            <!-- Release page slot. Add the reviewed public URL here only after publication. -->
+          </div>
+          <div class="version mono" aria-hidden="true">0.2.0<span>β</span></div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="#intro" aria-label="Savalet 知侍首页">
+        <img src="./media/savalet-mark-dark.svg" alt="" width="40" height="40">
+        <img src="./media/wordmark.svg" alt="Savalet" width="96" height="22">
+        <span>知侍</span>
+      </a>
+      <small class="mono">© InfiniteScope</small>
+      <a href="#intro" class="back">回到顶部<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+    </div>
+  </footer>
+</body>
+</html>

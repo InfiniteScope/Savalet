@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" fill="none">
+  <defs>
+    <pattern id="grid" patternUnits="userSpaceOnUse" width="32" height="32">
+      <path d="M16 14.5v3m-1.5-1.5h3" stroke="#3b5b55" stroke-opacity=".48" stroke-width=".85"/>
+    </pattern>
+    <pattern id="scale" patternUnits="userSpaceOnUse" width="8" height="16">
+      <path d="M0 0v4" stroke="#25453d" stroke-width="1.3"/>
+    </pattern>
+    <g id="register" stroke="#1b3733" stroke-width="1.2">
+      <path d="M-7 0H7M0 -7V7"/>
+    </g>
+  </defs>
+  <rect x="8" y="15" width="976" height="935" fill="url(#grid)"/>
+  <g stroke="#42685f" stroke-width=".75">
+    <g opacity=".56">
+      <path d="M90 124H976M90 829H976M144 43V961M846 43V961" stroke-dasharray="2 5"/>
+      <path d="M-6 652 967 500M419 981 419 4M986 184 0 338" stroke-dasharray="12 4 1 4"/>
+      <ellipse cx="489" cy="470" rx="445" ry="230" transform="rotate(-21 489 470)"/>
+      <ellipse cx="489" cy="470" rx="455" ry="240" transform="rotate(-21 489 470)" stroke-dasharray="2 9"/>
+      <circle cx="495" cy="476" r="378" stroke-dasharray="87 24 3 6 390 12"/>
+      <circle cx="495" cy="476" r="389" stroke-dasharray="1 9"/>
+      <path d="M164 866 891 139M97 689 598 188M531 57 938 464M47 397 562 912" opacity=".65"/>
+      <path d="M88 110V70h40m-40 779v40h40M941 110V70h-40m40 779v40h-40" stroke-width="1.1"/>
+    </g>
+    <rect width="289" height="16" fill="url(#scale)" x="0" y="0" transform="translate(255 891)" stroke="none"/>
+    <path d="M238 891h327M246 885v17m308-17v17"/>
+  </g>
+  <use href="#register" x="144" y="124"/>
+  <use href="#register" x="144" y="829"/>
+  <use href="#register" x="846" y="124"/>
+  <use href="#register" x="846" y="829"/>
+  <use href="#register" x="419" y="124"/>
+  <use href="#register" x="846" y="522"/>
+  <circle cx="834" cy="644" r="4" fill="#fc5b20"/>
+  <circle cx="150" cy="320" r="4" fill="#fc5b20"/>
+</svg>

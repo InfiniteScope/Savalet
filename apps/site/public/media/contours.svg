@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 890" fill="none" stroke="#a1c4b8">
+  <defs>
+    <path id="hill" vector-effect="non-scaling-stroke" stroke-width=".7" d="M-329-201Q-238-250-163-303C-132-345-117-402-28-394S118-472 141-391 115-268 220-237 265-147 230-112 235-34 293-43 420-30 393 14 381 117 233 138 178 273 32 332 26 459-31 496-200 445-279 415-406 379-383 320-265 253-328 210-363 136-372 37-453-147-329-201Z"/>
+    <g id="bank">
+      <use href="#hill"/>
+      <use href="#hill" transform="translate(2 -1) scale(.97) rotate(.6)"/>
+      <use href="#hill" transform="translate(4 -2) scale(.94) rotate(1.2)"/>
+      <use href="#hill" transform="translate(6 -3) scale(.91) rotate(1.8)"/>
+      <use href="#hill" transform="translate(8 -4) scale(.88) rotate(2.4)"/>
+    </g>
+    <g id="slope">
+      <use href="#bank"/>
+      <use href="#bank" transform="translate(10 -5) scale(.85) rotate(3)"/>
+      <use href="#bank" transform="translate(20 -10) scale(.7225) rotate(6)"/>
+      <use href="#bank" transform="translate(30 -15) scale(.614) rotate(9)"/>
+      <use href="#bank" transform="translate(40 -20) scale(.522) rotate(12)"/>
+      <use href="#bank" transform="translate(50 -25) scale(.444) rotate(15)"/>
+    </g>
+  </defs>
+  <use href="#slope" transform="translate(-292 818) rotate(-52) scale(2.02)"/>
+  <use href="#slope" transform="translate(593 -255) rotate(-27) scale(1.16)"/>
+</svg>
