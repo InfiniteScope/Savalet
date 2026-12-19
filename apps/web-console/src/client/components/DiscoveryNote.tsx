@@ -12,7 +12,8 @@ export function articleUrl(item: DiscoveryPaper) {
 function draft(item: DiscoveryPaper, body?: string) {
   const quote = (s: string) => s.replace(/\s+/g, " ").replace(/[\\`*_{}[\]()<>#!|]/g, c => "\\" + c);
   return ["# " + quote(item.title), [item.blog?.name ?? "arXiv", ...item.authors, item.published]
-    .filter(Boolean).map(quote).join(" · "), articleUrl(item), body ?? (item.summary && "> " + quote(item.summary))]
+    .filter(Boolean).map(quote).join(" · "), articleUrl(item), item.blog?.discussion_url,
+    item.translation && "> " + quote(item.translation.title), body ?? (item.summary && "> " + quote(item.summary))]
     .filter(Boolean).join("\n\n") + "\n";
 }
 
@@ -24,7 +25,8 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
   const dialog = useRef<HTMLDialogElement>(null);
   const [workspace, setWorkspace] = useState((workspaces.find(w => w.is_default_notes) ?? workspaces[0])?.id ?? "");
   const [path, setPath] = useState((item.blog ? "articles/" : "arxiv/") + item.id + ".md");
-  const [content, setContent] = useState<string | null>(item.blog ? null : draft(item));
+  const summary = item.blog && item.blog.source !== "hackernews";
+  const [content, setContent] = useState<string | null>(summary ? null : draft(item));
   const [preview, setPreview] = useState(false);
   const [partial, setPartial] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -41,7 +43,7 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
     return () => node.close();
   }, []);
   useEffect(() => {
-    if (!item.blog) return;
+    if (!summary) return;
     const controller = new AbortController();
     setError("");
     void summarizeArticle(item.id, en, controller.signal).then(result => {
@@ -58,7 +60,7 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
         : t("无法生成总结，请检查原文访问和模型配置。", "Check article access and model settings.") + " " + code);
     });
     return () => controller.abort();
-  }, [item, en, attempt]);
+  }, [item, en, attempt, summary]);
 
   async function save() {
     if (busy || !target || !valid || !content?.trim()) return;
@@ -87,13 +89,13 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
   return <dialog className="discovery-note" ref={dialog} aria-labelledby="note-title"
     onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
     <div className="discover-bar">
-      <h2 id="note-title">{item.blog ? t("AI 总结", "AI summary") : t("论文笔记", "Paper note")}</h2>
+      <h2 id="note-title">{summary ? t("AI 总结", "AI summary") : item.blog ? t("链接笔记", "Link note") : t("论文笔记", "Paper note")}</h2>
       <button className="v2-ghost-pill" disabled={busy} aria-label={t("关闭", "Close")} onClick={onClose}><CloseIcon width={16} height={16}/></button>
     </div>
     <a href={articleUrl(item)} target="_blank" rel="noopener noreferrer">{item.title} <ArrowOutIcon width={16} height={16}/></a>
     {content === null && !error && item.blog && <p role="status">{t("正在用已配置的模型总结公开正文…", "Summarizing the public article with your configured model…")}</p>}
     {content !== null && <div className="note-fields">
-      {item.blog && <small>{partial ? t("部分内容已截断，请结合原文核对。", "Summary covers only part of the article.")
+      {summary && <small>{partial ? t("部分内容已截断，请结合原文核对。", "Summary covers only part of the article.")
         : t("由模型生成，请核对原文。可直接编辑下方 Markdown。", "Verify against the original. Markdown is editable.")}</small>}
       <div className="discover-options">
         <button aria-pressed={!preview} onClick={() => setPreview(false)}>{t("编辑", "Edit")}</button>

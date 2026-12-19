@@ -1,180 +1,245 @@
-import { useEffect, useState } from "react";
-import type { DiscoveryAction, DiscoveryMark, DiscoveryPaper, DiscoveryState } from "@savalet/contracts";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { DiscoveryAction, DiscoveryPaper, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
 import type { WorkspaceInfo } from "../lib/types.ts";
-import { discoveryRequest } from "../lib/api.ts";
-import { DiscoveryNote, articleUrl } from "./DiscoveryNote.tsx";
-import { ArrowOutIcon, SparklesDocIcon, BookmarkNoteIcon, RefreshIcon, SettingsIcon } from "./icons.tsx";
+import { discoveryRequest, markEntry } from "../lib/api.ts";
+import { deviceTranslationStatus, initialFilters, readingList, type ReadingFilters, type ReadingTab } from "../lib/discover.ts";
+import { DiscoveryCard } from "./DiscoveryCard.tsx";
+import { DiscoveryNote } from "./DiscoveryNote.tsx";
+import { DiscoverySettings } from "./DiscoverySettings.tsx";
+import { CloseIcon, KeyboardIcon, RefreshIcon, SearchIcon, SettingsIcon } from "./icons.tsx";
 
-const presets = ["强化学习", "Agent 工程", "检索增强生成", "大模型", "推理", "上下文工程"];
-const english = ["Reinforcement learning", "Agent engineering", "RAG", "LLMs", "Reasoning", "Context engineering"];
+const pageSize = 12;
 
-export function DiscoveryView({ en, onBack, workspaces, onSaved }: { en: boolean; onSaved: (message: string) => void; onBack: () => void; workspaces: WorkspaceInfo[] }) {
+export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
+  en: boolean; onSaved: (message: string) => void; onBack: () => void; workspaces: WorkspaceInfo[];
+}) {
+  const t = (zh: string, english: string) => en ? english : zh;
   const [state, setState] = useState<DiscoveryState>();
-  const [topics, setTopics] = useState<string[]>([]);
-  const [custom, setCustom] = useState("");
-  const [daily, setDaily] = useState(false);
   const [edit, setEdit] = useState(false);
-  const [tab, setTab] = useState<DiscoveryMark>("none");
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
-  const [limit, setLimit] = useState(8);
   const [paper, setPaper] = useState<DiscoveryPaper | null>(null);
-  const [blogs, setBlogs] = useState(true);
-  const [source, setSource] = useState("all");
-  const t = (zh: string, english: string) => en ? english : zh;
-  const label = (t: string) => en ? english[presets.indexOf(t)] ?? t : t;
-  const reset = (s: DiscoveryState) => { setTopics(s.topics); setDaily(s.daily); setBlogs(s.blogs || !s.topics.length); setCustom(""); };
+  const [filters, setFilters] = useState(initialFilters);
+  const [limit, setLimit] = useState(pageSize);
+  const [selected, setSelected] = useState("");
+  const [help, setHelp] = useState(false);
+  const [device, setDevice] = useState("unavailable");
+  const [translations, setTranslations] = useState(new Map<string, DiscoveryTranslation>());
+  const search = useRef<HTMLInputElement>(null);
+  const root = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     let alive = true;
+    void deviceTranslationStatus().then(status => { if (alive) setDevice(status); });
     discoveryRequest().then(s => {
       if (!alive) return;
       setState(s);
-      reset(s);
-      setEdit(!s.topics.length);
+      setEdit(!s.configured);
     }).catch(() => { if (alive) setFailed(true); }).finally(() => { if (alive) setBusy(false); });
     return () => { alive = false; };
   }, []);
 
-  async function run(action: DiscoveryAction) {
+  const filter = (changes: Partial<ReadingFilters>) => {
+    setFilters(prev => ({ ...prev, ...changes }));
+    setLimit(pageSize);
+    setSelected("");
+  };
+  async function run(action?: DiscoveryAction) {
     setBusy(true);
     setFailed(false);
     try {
+      if (action?.action === "mark" && state) {
+        const { id, mark } = await markEntry(action);
+        const update = (entries: DiscoveryState["papers"]) => entries.flatMap(p => {
+          if (p.id !== id) return [p];
+          if (mark === "none" && !state.sources.includes(p.blog?.source ?? "arxiv")) return [];
+          return [{ ...p, mark }];
+        });
+        setState({ ...state, papers: update(state.papers), other: update(state.other) });
+        // Continue reading at the same position when the current card leaves the list.
+        const index = rows.findIndex(row => row.id === id);
+        if (index >= 0 && filters.tab !== "all" && rows.length > 1) {
+          const nextIndex = index + 1 < rows.length ? index + 1 : index - 1;
+          const next = rows[nextIndex]!;
+          setSelected(next.id);
+          requestAnimationFrame(() => {
+            root.current?.querySelectorAll("article")[Math.min(index, nextIndex)]?.focus({ preventScroll: true });
+          });
+        }
+        return;
+      }
       let next = await discoveryRequest(action);
-      if (action.action === "settings") {
-        reset(next);
+      if (action?.action === "settings") {
         setState(next);
         setEdit(false);
-        setSource("all");
-        setTab("none");
-        setLimit(8);
-        if (next.topics.length && next.issue !== "disabled") next = await discoveryRequest({ action: "refresh" });
+        filter(initialFilters);
+        if (next.sources.length && next.issue !== "disabled") next = await discoveryRequest({ action: "refresh" });
       }
+      const previous = new Map(state && [...state.papers, ...state.other].map(p => [p.id, p]));
+      setTranslations(prev => {
+        const keep = new Map<string, DiscoveryTranslation>();
+        for (const p of [...next.papers, ...next.other]) {
+          const translated = prev.get(p.id);
+          if (!translated) continue;
+          const old = previous.get(p.id);
+          if (old?.title === p.title && old.summary === p.summary) keep.set(p.id, translated);
+        }
+        return keep;
+      });
       setState(next);
-    } catch {
-      setFailed(true);
-    } finally {
-      setBusy(false);
-    }
+    } catch { setFailed(true); }
+    finally { setBusy(false); }
   }
 
-  const feedback = (id: string, mark: DiscoveryMark) => void run({ action: "mark", id, mark });
-  const lists = { none: en ? "For you" : "为你精选", saved: en ? "Saved" : "稍后阅读", hidden: en ? "Hidden" : "已隐藏" };
-  const list = state?.papers.filter(p => p.mark === tab) ?? [];
-  const rows = list.filter(p => source === "all" || (p.blog ? "blogs" : "papers") === source);
-  const count = list.filter(p => !!p.blog).length;
-  const options = [...new Set([...(state?.suggestions ?? []), ...presets, ...(state?.topics ?? []), ...topics])];
-  const customTopic = custom.trim();
-  const selection = [...new Set([...topics, ...(customTopic ? [customTopic] : [])])];
-  const problem = {
-    disabled: en ? "Web access is disabled." : "联网功能已关闭，仍可浏览本地收藏。",
-    empty: en ? "No updates from arXiv." : "arXiv 暂无更新，保留上次的推荐。",
-    unavailable: en ? "Could not update arXiv. Previous results retained." : "未能获取 arXiv 数据，保留上次的推荐。请稍后重试。",
-    limited: en ? "arXiv rate limit reached. Try later." : "arXiv 暂时限流，已有内容已保留，请稍后再试。",
+  const results = useMemo(() => state && readingList(state, filters, translations), [state, filters, translations]);
+  const rows = results?.items ?? [];
+  const current = rows.findIndex(p => p.id === selected);
+  const focusRow = (index: number) => {
+    const row = rows[index];
+    if (!row) return;
+    setSelected(row.id);
+    if (index >= limit) setLimit(index + pageSize);
+    requestAnimationFrame(() => {
+      const node = root.current?.querySelectorAll("article")[index];
+      node?.focus({ preventScroll: true });
+      node?.scrollIntoView({ block: "nearest" });
+    });
   };
+  useEffect(() => {
+    if (!state || edit || paper) return;
+    const shortcut = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || !root.current?.getClientRects().length || e.ctrlKey || e.metaKey || e.altKey ||
+        (e.shiftKey && e.key !== "?") || document.querySelector('dialog[open], [aria-modal="true"], [role="listbox"]')) return;
+      const target = e.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, [role=textbox], .v2-term-dock"))) return;
+      if (target !== document.body && target instanceof Element && !root.current?.contains(target) && !target.closest(".v2-nav-row.active")) return;
+      const key = e.key.toLowerCase();
+      if (e.repeat && key !== "j" && key !== "k") return;
+      if (key === "/") search.current?.select();
+      else if (key === "?") setHelp(!help);
+      else if (key === "escape" && root.current?.querySelector(".discover-translation")) {
+        root.current.querySelector<HTMLButtonElement>(".discover-translation .v2-ghost-pill")?.click();
+      }
+      else if (key === "escape" && help) setHelp(false);
+      else if (key === "escape") filter(initialFilters);
+      else if (key === "j" || key === "k") focusRow(current < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, current + (key === "j" ? 1 : -1))));
+      else if (key === "o" || key === "s" || key === "t" || (key === "enter" && target instanceof HTMLElement && target.matches("article"))) {
+        const card = root.current?.querySelectorAll("article")[Math.max(current, 0)];
+        if (!card) return;
+        const selector = key === "s" ? '[data-action="save"]' : key === "t" ? '[data-action="translate"]' : "h3 a";
+        card.querySelector<HTMLElement>(selector)?.click();
+      } else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  });
 
-  return <div className="v2-subview">
+  const lists = { recommended: t("为你精选", "For you"), all: t("全部", "All"), saved: t("稍后阅读", "Saved"), hidden: t("已隐藏", "Hidden") };
+  const problem = {
+    disabled: t("联网已关闭，仍可查看本机收录的内容。", "Web access is off. Cached items are available."),
+    empty: t("arXiv 暂无更新。", "No updates from arXiv."),
+    unavailable: t("暂时无法更新 arXiv，保留上次内容。", "Could not update arXiv. Previous results retained."),
+    limited: t("arXiv 暂时限流，请稍后重试。", "arXiv rate limit reached. Try later."),
+  };
+  const query = (value: string) => filter({ query: value, ...(value.trim() && filters.tab === "recommended" ? { tab: "all" } : {}) });
+  const keys = [["/", t("搜索", "Search")], ["J / K", t("下一篇 / 上一篇", "Next / previous")],
+    ["O", t("打开原文", "Open")], ["T", t("翻译", "Translate")], ["S", t("切换收藏", "Save / unsave")],
+    ["Esc", t("清除筛选", "Clear filters")], ["?", t("快捷键", "Shortcuts")]];
+  return <div className="v2-subview" ref={root}>
     <header className="v2-stage-header">
       <div className="v2-stage-header-left">
-        <span className="v2-stage-title">{en ? "Discover" : "发现"}</span>
+        <span className="v2-stage-title">{t("发现", "Discover")}</span>
         {state?.daily && <span className="v2-scope-pill">{t("每日更新", "Daily")}</span>}
       </div>
       <div className="v2-stage-header-actions">
-        <button className="v2-ghost-pill" onClick={onBack}>{en ? "Back to chat" : "返回对话"}</button>
+        <button className="v2-ghost-pill" onClick={onBack}>{t("返回对话", "Back to chat")}</button>
       </div>
     </header>
     <div className="v2-page-scroll">
       <div className="v2-page-inner discover">
         <div className="discover-bar">
-          <h2>{t("知识简报", "Reading digest")}</h2>
+          <h2>{edit ? t("兴趣与来源", "Interests & sources") : t("知识简报", "Reading digest")}</h2>
           {state && !edit && <>
-            <button className="v2-btn-pill" disabled={busy} onClick={() => { reset(state); setEdit(true); }}>
-              <SettingsIcon width={15} height={15}/>{t("兴趣与来源", "Interests & sources")}
-            </button>
-            <button className="v2-btn-pill primary" disabled={busy || !topics.length || state.issue === "disabled"}
+            <button className="v2-ghost-pill" aria-expanded={help} title={t("快捷键 · ?", "Shortcuts · ?")}
+              aria-label={t("快捷键", "Shortcuts")} onClick={() => setHelp(!help)}><KeyboardIcon width={17} height={17}/></button>
+            <button className="v2-btn-pill" disabled={busy} onClick={() => setEdit(true)}>
+              <SettingsIcon width={15} height={15}/>{t("兴趣与来源", "Interests & sources")}</button>
+            <button className="v2-btn-pill primary" disabled={busy || !state.sources.length || state.issue === "disabled"}
               onClick={() => void run({ action: "refresh" })}><RefreshIcon width={15} height={15}/>{t("刷新", "Refresh")}</button>
           </>}
         </div>
-        {failed && <p role="alert">{en ? "Could not save or load the digest." : "简报读取或保存失败，请检查本机服务和存储权限。"}</p>}
-        {edit && state && <form className="discover-form" onSubmit={e => {
-          e.preventDefault();
-          void run({ action: "settings", topics: selection, blogs, daily: daily && !!selection.length });
-        }}>
-          <strong>{en ? "What would you like to read?" : "最近想读哪些方向的内容？"}</strong>
-          <div className="discover-options">{options.map(term => <button key={term} type="button" disabled={busy}
-            aria-pressed={topics.includes(term)} onClick={() => setTopics(topics.includes(term)
-              ? topics.filter(t => t !== term) : [...topics, term])}>
-            {label(term)}{state.suggestions.includes(term) && <small>{en ? " · Profile" : " · 画像建议"}</small>}
-          </button>)}</div>
-          <input maxLength={64} disabled={busy} value={custom} onChange={e => setCustom(e.target.value)}
-            aria-label={en ? "Custom keyword" : "自定义关键词"} placeholder={en ? "Add an English keyword, e.g. robotics" : "自定义英文关键词，如 world models"}/>
-          <label><input type="checkbox" disabled={busy} checked={blogs} onChange={e => setBlogs(e.target.checked)}/>
-            {t("同时订阅技术博客", "Include engineering blogs")} · Hugging Face / GitHub / Cloudflare</label>
-          <label><input type="checkbox" disabled={busy || state.issue === "disabled"} checked={daily && !!selection.length}
-            onChange={e => setDaily(e.target.checked)}/>{en ? "Refresh daily while the service runs" : "服务运行期间，每天自动更新"}</label>
-          <p>{en ? "Up to 12 topics. Matching stays local. Fetch public feeds only. AI summaries send article text to the configured model." :
-            "最多 12 个方向。在本机匹配兴趣，不上传画像。点击 AI 总结时才读取博客正文并发送给已配置的模型。"}</p>
-          <div className="discover-options">
-            <button disabled={busy || selection.length > 12 || (!state.topics.length && !selection.length)}
-              className="v2-btn-pill primary">{!selection.length ? (en ? "Unsubscribe" : "取消订阅") :
-                (en ? "Save and refresh" : "保存并刷新")}</button>
-            {state.topics.length > 0 && <button type="button" className="v2-btn-pill" disabled={busy}
-              onClick={() => { reset(state); setEdit(false); }}>{en ? "Cancel" : "取消"}</button>}
+        {failed && <p role="alert">{t("简报读取或保存失败。", "Could not save or load the digest.")}
+          {!state && <button className="v2-btn-pill" onClick={() => void run()}>{t("重试", "Retry")}</button>}</p>}
+        {busy && <p role="status">{t("正在更新简报…", "Updating…")}</p>}
+        {state?.issue && !busy && <p className="discover-notice" role="status">{problem[state.issue]}</p>}
+        {edit && state && <DiscoverySettings state={state} busy={busy} en={en} onCancel={() => setEdit(false)} onSave={run}/>}
+        {!edit && state && results && <>
+          <p className="discover-meta">{[state.sources.length + t(" 个来源", " sources"), state.topics.length + t(" 个主题", " topics"),
+            state.checked_at && t("更新于 ", "Updated ") + new Date(state.checked_at).toLocaleString(en ? "en" : "zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })]
+            .filter(Boolean).join(" · ")}</p>
+          {help && <div className="discover-keys">{keys.map(([key, label]) => <span key={key}><kbd>{key}</kbd>{label}</span>)}</div>}
+          {!busy && state.issue !== "disabled" && !!state.unavailable_sources?.length &&
+            <p role="status">{t("暂时无法更新", "Unavailable")} · {state.unavailable_sources.join(" / ")}</p>}
+          <div className="discover-bar discover-tools">
+            <label className="discover-search">
+              <SearchIcon width={16} height={16}/>
+              <input ref={search} type="text" aria-label={t("搜索简报", "Search digest")} maxLength={128} value={filters.query}
+                placeholder={t("搜索标题、作者、摘要或域名", "Search titles, authors, excerpts or domains")}
+                onChange={e => query(e.target.value)}
+                onKeyDown={e => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Escape") { e.preventDefault(); filter(initialFilters); search.current?.blur(); }
+                  if (e.key === "ArrowDown" || e.key === "Enter") { e.preventDefault(); focusRow(0); }
+                }}/>
+              {filters.query ? <button aria-label={t("清除搜索", "Clear search")} onClick={() => { query(""); search.current?.focus(); }}>
+                <CloseIcon width={14} height={14}/></button> : <kbd>/</kbd>}
+            </label>
+            <select className="select-input" aria-label={t("筛选来源", "Filter source")} value={filters.source}
+              onChange={e => filter({ source: e.target.value })}>
+              <option value="">{t("全部来源", "All sources")}</option>
+              <option value="arxiv">{t("论文", "Papers")} · arXiv</option>
+              <option value="blogs">{t("博客与社区", "Blogs & community")}</option>
+              {state.source_options.filter(s => s.id !== "arxiv" && (state.sources.includes(s.id) ||
+                state.papers.some(p => p.blog?.source === s.id))).map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+            {!!state.topics.length && <select className="select-input" aria-label={t("筛选主题", "Filter topic")} value={filters.topic}
+              onChange={e => filter({ topic: e.target.value })}>
+              <option value="">{t("全部主题", "All topics")}</option>
+              {state.topics.map(s => <option key={s} value={s}>{s}</option>)}
+            </select>}
           </div>
-        </form>}
-        {state && !edit && <p className="discover-meta">{state.topics.map(label).join(" · ")}
-          {state.daily ? (en ? " · Daily" : " · 每日更新") : (en ? " · Manual" : " · 手动更新")}
-          {state.checked_at && " · " + (en ? "Checked " : "上次检查 ") + new Date(state.checked_at).toLocaleString(en ? "en" : "zh-CN")}
-        </p>}
-        {state && !edit && !state.blogs && !!state.topics.length && <button className="discover-enable" disabled={busy}
-          onClick={() => void run({ action: "settings", topics: state.topics, daily: state.daily, blogs: true })}>
-          {t("＋ 订阅技术博客", "+ Add engineering blogs")} · Hugging Face / GitHub / Cloudflare</button>}
-        {!busy && state?.issue !== "disabled" && !!state?.unavailable_sources?.length &&
-          <p role="status">{t("暂时无法更新", "Unavailable")} · {state.unavailable_sources.join(" / ")}</p>}
-        {busy ? <p role="status">{en ? "Updating…" : "正在更新简报…"}</p> :
-          state?.issue && <p className="discover-notice" role="status">{problem[state.issue]}</p>}
-        {state && (state.topics.length > 0 || state.papers.length > 0) && <>
           <div className="discover-tabs">
-            {(Object.keys(lists) as DiscoveryMark[]).map(key => <button key={key} aria-pressed={tab === key}
-              onClick={() => { setTab(key); setSource("all"); setLimit(8); }}>{lists[key]} {state.papers.filter(p => p.mark === key).length}</button>)}
+            {(Object.keys(lists) as ReadingTab[]).map(key => <button key={key} aria-pressed={filters.tab === key}
+              onClick={() => filter({ tab: key })}>{lists[key]} <span>{results.counts[key]}</span></button>)}
+            <button className="discover-sort" aria-pressed={filters.newest} onClick={() => filter({ newest: !filters.newest })}>
+              {t("最新优先", "Newest first")}</button>
           </div>
-          {(state.blogs || count > 0) && <div className="discover-options discover-sources">
-            {[["all", t("全部", "All"), list.length], ["papers", t("论文", "Papers"), list.length - count],
-              ["blogs", t("技术博客", "Blogs"), count]].map(([id, name, total]) =>
-              <button key={id} aria-pressed={source === id} onClick={() => { setSource(String(id)); setLimit(8); }}>
-                {name} <span>{total}</span>
-              </button>)}
+          {!busy && !rows.length && <div className="discover-empty">
+            {filters.query || filters.topic || filters.source ? <>
+              <p>{t("当前筛选下没有结果。", "No results with these filters.")}</p>
+              <button className="v2-btn-pill" onClick={() => filter({ ...initialFilters, tab: filters.tab })}>{t("清除筛选", "Clear filters")}</button>
+            </> : filters.tab === "recommended" && results.counts.all ? <>
+              <p>{t("暂时没有匹配的推荐。", "No matching recommendations yet.")}</p>
+              <button className="v2-btn-pill" onClick={() => filter({ tab: "all" })}>{t("浏览全部", "Browse all")}</button>
+            </> : <p>{filters.tab === "recommended" ? t("选择阅读来源，刷新后在这里浏览。", "Choose your sources, then refresh.") : t("这里还没有内容。", "Nothing here yet.")}</p>}
           </div>}
-          {!busy && !rows.length && <p>{tab === "none" ? (en ? "No matches yet. Try another topic." : "暂无匹配内容，可以调整兴趣或稍后再看。") :
-            (en ? "Nothing here yet." : "这里还没有内容。")}</p>}
-          {rows.slice(0, limit).map(p => <article key={p.id}>
-            <div className="discover-meta">
-              <strong data-source={p.blog?.source ?? "arxiv"}>{p.blog?.name ?? "arXiv"}</strong>
-              {[!p.blog && p.id, p.published, p.authors.join(", ")].filter(Boolean).join(" · ")}
-            </div>
-            <h3><a href={articleUrl(p)} target="_blank" rel="noopener noreferrer">{p.title} <ArrowOutIcon width={16} height={16}/></a></h3>
-            {p.summary && <p>{p.summary}</p>}
-            <div className="discover-bar">
-              <small>{p.matches.map(label).join(" / ")}
-                {p.matches.some(topic => state.suggestions.includes(topic)) && t(" · 符合关注", " · Matches interests")}
-              </small>
-              {tab !== "hidden" && <button disabled={busy || (!!p.blog && state.issue === "disabled")} className="v2-btn-pill note-action"
-                title={p.blog ? t("将公开正文发送给已配置的模型，生成可编辑的笔记", "Send the article to the configured model for an editable summary") : undefined}
-                onClick={() => setPaper(p)}>
-                {p.blog ? <SparklesDocIcon width={15} height={15}/> : <BookmarkNoteIcon width={15} height={15}/>}
-                {p.blog ? t("AI 总结", "AI summary") : t("存为笔记", "Save note")}</button>}
-              {tab !== "hidden" && <button className="v2-btn-pill" disabled={busy}
-                onClick={() => feedback(p.id, tab === "saved" ? "none" : "saved")}>
-                {tab === "saved" ? (en ? "Remove" : "取消收藏") : lists.saved}</button>}
-              {tab !== "saved" && <button className="v2-btn-pill" disabled={busy}
-                onClick={() => feedback(p.id, tab === "hidden" ? "none" : "hidden")}>
-                {tab === "hidden" ? (en ? "Restore" : "恢复") : (en ? "Not interested" : "不感兴趣")}</button>}
-            </div>
-          </article>)}
-          {rows.length > limit && <button className="v2-btn-pill" onClick={() => setLimit(limit + 8)}>{en ? "Show more" : "查看更多"}</button>}
+          {rows.slice(0, limit).map(p => {
+            const translation = translations.get(p.id) ?? p.translation;
+            return <DiscoveryCard key={p.id} item={p} translation={translation} en={en} busy={busy} device={device}
+              offline={state.issue === "disabled"} selected={selected === p.id} onSelect={() => setSelected(p.id)}
+              onTranslated={(result, local) => {
+                if (local) setDevice("available");
+                setTranslations(prev => new Map(prev).set(p.id, result));
+              }}
+              onMark={mark => void run({ action: "mark", id: p.id, mark })}
+              onNote={() => setPaper({ ...p, translation })}/>;
+          })}
+          {rows.length > limit && <button className="v2-btn-pill" onClick={() => setLimit(limit + pageSize)}>{t("查看更多", "Show more")}</button>}
         </>}
       </div>
     </div>
     {paper && <DiscoveryNote item={paper} en={en} workspaces={workspaces} onClose={() => setPaper(null)}
-      onIndexed={path => { onSaved(t("已入库 · ", "Indexed · ") + path); setPaper(null); }} />}
+      onIndexed={path => { onSaved(t("已入库 · ", "Indexed · ") + path); setPaper(null); }}/>}
   </div>;
 }

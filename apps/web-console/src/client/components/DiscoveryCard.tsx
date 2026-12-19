@@ -1,0 +1,112 @@
+import { useEffect, useRef, useState } from "react";
+import type { DiscoveryEntry, DiscoveryMark, DiscoveryTranslation } from "@savalet/contracts";
+import { ApiError, translateEntry } from "../lib/api.ts";
+import { deviceTranslate } from "../lib/discover.ts";
+import { articleUrl } from "./DiscoveryNote.tsx";
+import { ArrowOutIcon, BookmarkNoteIcon, CloseIcon, SparklesDocIcon } from "./icons.tsx";
+
+export function DiscoveryCard({ item, en, busy, offline, selected, device, translation,
+  onSelect, onTranslated, onMark, onNote }: {
+  item: DiscoveryEntry; en: boolean; busy: boolean; offline: boolean; selected: boolean; device: string;
+  translation?: DiscoveryTranslation; onSelect: () => void; onTranslated: (result: DiscoveryTranslation, local: boolean) => void;
+  onMark: (mark: DiscoveryMark) => void; onNote: () => void;
+}) {
+  const t = (zh: string, english: string) => en ? english : zh;
+  const [original, setOriginal] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [choice, setChoice] = useState(false);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const [download, setDownload] = useState<number | null>(null);
+  const job = useRef<AbortController | null>(null);
+  useEffect(() => () => job.current?.abort(), []);
+  const hn = item.blog?.source === "hackernews";
+  const summarize = item.blog && !hn;
+  const saved = item.mark === "saved";
+  const hidden = item.mark === "hidden";
+  const display = (!original && translation) || item;
+  const translatable = /[a-z]{2}/i.test(item.title + item.summary);
+  async function translate(local: boolean) {
+    if (job.current) return;
+    const controller = new AbortController();
+    job.current = controller;
+    setError("");
+    setPending(true);
+    if (local && device === "downloadable") setDownload(0);
+    try {
+      const translated = local ? await deviceTranslate(item, controller.signal, setDownload) : await translateEntry(item.id, controller.signal);
+      if (!controller.signal.aborted) {
+        onTranslated(translated, local);
+        setChoice(false);
+        setOriginal(false);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const code = err instanceof ApiError && err.code;
+      setError(local && device === "downloadable" ? t("语言包下载或初始化失败，可重试。没有调用模型。", "Language pack setup failed. Retry when connected. No model request was sent.")
+        : local ? t("本机翻译失败，未调用模型。", "Device translation failed. No model request was sent.")
+        : code === "LLM_GATEWAY_NOT_CONFIGURED" ? t("请先在设置中配置模型。", "Configure a model in Settings first.")
+        : code === "TRANSLATION_BUSY" || code === "RATE_LIMITED" ? t("有翻译正在处理，请稍后再试。", "Busy. Try again shortly.")
+        : t("翻译失败，请检查模型设置或稍后重试。", "Check your model settings or retry."));
+      setChoice(true);
+    } finally {
+      job.current = null;
+      setDownload(null);
+      setPending(false);
+    }
+  }
+
+  return <article tabIndex={-1} className={selected ? "selected" : ""} onFocus={onSelect} onPointerDown={onSelect}>
+    <div className="discover-meta">
+      <strong>{item.blog?.name ?? "arXiv"}</strong>
+      {hn && item.blog && <span>{new URL(item.blog.url).hostname.replace(/^www\./, "")}</span>}
+      {!item.blog && <span>{item.id}</span>}
+      {item.published && <time dateTime={item.published}>{item.published}</time>}
+      {!!item.authors.length && <span>{item.authors.join(", ")}</span>}
+      {item.blog?.discussion_url && <a href={item.blog.discussion_url} target="_blank" rel="noopener noreferrer">
+        {t("查看讨论", "Discussion")} <ArrowOutIcon width={13} height={13}/></a>}
+    </div>
+    <h3><a href={articleUrl(item)} target="_blank" rel="noopener noreferrer">{display.title} <ArrowOutIcon width={16} height={16}/></a></h3>
+    {display !== item && <div className="discover-original" lang="en">{item.title}</div>}
+    {display.summary && <p className={!expanded && display.summary.length > 130 ? "excerpt" : ""}>{display.summary}</p>}
+    <div className="discover-bar">
+      {item.matches.length > 0 && <small>{item.matches.join(" · ")}</small>}
+      {display.summary.length > 130 && <button className="v2-ghost-pill" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? t("收起", "Less") : t("展开摘要", "Read more")}</button>}
+      {translatable && <button className="v2-ghost-pill" data-action="translate" disabled={pending || busy}
+        aria-expanded={choice} title={t("切换原文与中文翻译 · T", "Translate to Chinese or show original · T")}
+        onClick={() => {
+          if (translation) setOriginal(!original);
+          else if (device === "available" && !choice) void translate(true);
+          else setChoice(!choice);
+        }}>
+        {pending ? t("翻译中…", "Translating…") : translation ? (original ? t("看译文", "Chinese") : t("看原文", "Original"))
+          : device === "available" ? t("本机翻译", "Translate locally") : t("译为中文", "Translate to Chinese")}
+      </button>}
+      {!hidden && <button disabled={busy || (!!summarize && offline)} className="v2-ghost-pill note-action"
+        title={summarize ? t("将公开正文发给已配置的模型，生成可编辑的笔记", "Send the public article to your configured model") : undefined}
+        onClick={onNote}>
+        {summarize ? <SparklesDocIcon width={15} height={15}/> : <BookmarkNoteIcon width={15} height={15}/>}
+        {summarize ? t("AI 总结", "AI summary") : t("存为笔记", "Save note")}</button>}
+      {!hidden && <button className="v2-ghost-pill" data-action="save" disabled={busy} aria-pressed={saved}
+        onClick={() => onMark(saved ? "none" : "saved")}>{saved ? t("取消收藏", "Unsave") : t("稍后阅读", "Save")}</button>}
+      {!saved && <button className="v2-ghost-pill" disabled={busy} onClick={() => onMark(hidden ? "none" : "hidden")}>
+        {hidden ? t("恢复", "Restore") : t("隐藏", "Hide")}</button>}
+    </div>
+    {choice && <div className="discover-translation">
+      {download !== null ? <p role="status">{download < 100
+        ? t("正在下载本机翻译组件 ", "Downloading translation files ") + download + "%"
+        : t("正在本机翻译…", "Translating on device…")}</p>
+      : <p>{item.summary ? t("选择模型翻译会将本篇标题和摘要发给快速模型，可能产生费用。", "Model translation sends the title and excerpt to your fast model. Charges may apply.")
+        : t("来源仅提供标题。用已配置的快速模型翻译标题可能产生费用。", "Only a title is available. Model translation may incur charges.")}</p>}
+      {error && <p role="alert">{error}</p>}
+      <div className="discover-bar">
+        {device === "downloadable" && <button disabled={pending} className="v2-btn-pill" onClick={() => void translate(true)}>
+          {t("下载语言包并在本机翻译", "Download device language pack")}</button>}
+        <button disabled={pending} className="v2-btn-pill" onClick={() => void translate(false)}>{t("用模型翻译本篇", "Translate with model")}</button>
+        <button className="v2-ghost-pill" aria-label={t("取消", "Cancel")} onClick={() => { job.current?.abort(); setChoice(false); }}>
+          <CloseIcon width={15} height={15}/></button>
+      </div>
+    </div>}
+  </article>;
+}

@@ -2,7 +2,7 @@
 
 共享字段、枚举、错误码及权限语义见本文。示例只展示相关字段，完整类型核对 [Rust 协议](../../crates/savalet-protocol/src/lib.rs)和 [TypeScript 契约](../../packages/contracts/src/types.ts)。新增或变更同步两端、调用方与测试，不在局部模块另造同义字段。
 
-**速查**　§1–3 请求与路由 · §4–7 编目、证据与画像 · §8–9 工具与插件 · [§10 IPC](#ipc-v1) · §11–12 模块与回答 · §13 鉴权 · [§14 MCP 与简报](#agent-interop) · §15 论文发现
+**速查**　§1–3 请求与路由 · §4–7 编目、证据与画像 · §8–9 工具与插件 · [§10 IPC](#ipc-v1) · §11–12 模块与回答 · §13 鉴权 · [§14 MCP 与简报](#agent-interop) · §15 本机知识发现
 
 ---
 
@@ -531,10 +531,11 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 
 | 请求 | 输入与返回 |
 |---|---|
-| `GET /api/admin/discovery` | 返回兴趣、更新状态、候选方向和匹配列表。兼容原有 `papers` 字段，博客条目带 `blog`（source、name、url），`unavailable_sources` 记录未能更新的博客源 |
+| `GET /api/admin/discovery` | 返回订阅状态、可选来源 `source_options` 和兴趣建议。匹配与已标记条目在 `papers`，其余已订阅条目在 `other`。有译文时附 `translation`，Hacker News 条目带 `blog.discussion_url`。`unavailable_sources` 记录未能更新的博客源 |
 | `GET /api/admin/discovery?view=summary` | 返回 `{ daily, count }`，供侧栏显示，不触发网络同步 |
-| `POST /api/admin/discovery` | `settings` 保存 `topics`、`daily` 和可选 `blogs`，`refresh` 按限频刷新，`mark` 提交条目 `id` 与 `mark`（saved、hidden、none）。成功返回更新后状态 |
-| `POST /api/admin/discovery` 总结 | `{action:"summarize",id,en?:boolean}` 仅按缓存中的博客 ID 获取正文。成功返回 `{body:string,partial:boolean}`，不改订阅或写文件 |
+| `POST /api/admin/discovery` | `settings` 保存 `topics`、`daily`、`sources` 和 `show_suggestions`。来源只接受已知 ID。省略 `sources` 时兼容旧 `blogs` 开关。`refresh` 按来源限频。`mark` 提交条目 `id` 与 `mark`（saved、hidden、none）。成功返回更新后状态，标记时可用 `?view=mark` 仅返回 `{id,mark}` |
+| `POST /api/admin/discovery` 翻译 | `{action:"translate",id}` 只翻译本机缓存中可见的标题和摘要。返回 `{title,summary}`，原文无摘要则译文摘要为空。相同内容复用已保存译文，条目不存在或已更新返回 404，并发翻译返回 409 |
+| `POST /api/admin/discovery` 总结 | `{action:"summarize",id,en?:boolean}` 仅按缓存中的博客 ID 获取同站正文，拒绝 Hacker News 外链。成功返回 `{body:string,partial:boolean}`，不改订阅或写文件 |
 
 发现入口无任意 URL 或写工作区接口。将题录或文章总结存为笔记复用本地主人的受控创建和审批流程。
 

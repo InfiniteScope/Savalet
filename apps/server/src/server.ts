@@ -3843,30 +3843,39 @@ export async function createSavaletServer(
         if (!isSameOriginStateChange(req)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
         const body = await readJsonBody(req, 8192);
         if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
-        if (body.value.action === "summarize") {
+        if (body.value.action === "translate" || body.value.action === "summarize") {
+          const translating = body.value.action === "translate";
           if (typeof body.value.id !== "string") return sendFailure(res, 400, "INVALID_ARGUMENTS");
-          const ctx = ownerContext({}, "");
-          const decision = evaluatePolicy(ctx, "web.fetch", {});
-          activeAudit.record(ctx, "web.fetch", {}, decision);
-          if (!decision.allowed || !config.web_tools.enabled) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+          if (!translating) {
+            const ctx = ownerContext({}, "");
+            const decision = evaluatePolicy(ctx, "web.fetch", {});
+            activeAudit.record(ctx, "web.fetch", {}, decision);
+            if (!decision.allowed || !config.web_tools.enabled) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+          }
           const gateway = options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : llm);
           if (!gateway) return sendFailure(res, 503, "LLM_GATEWAY_NOT_CONFIGURED");
-          if (!rateLimiter.check("discovery:summary", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
+          if (!rateLimiter.check(translating ? "discovery:translate" : "discovery:summary", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
           const abort = new AbortController();
           const cancel = () => abort.abort();
           res.once("close", cancel);
           try {
-            const result = await discovery.summarize(body.value.id, gateway, body.value.en === true, abort.signal);
+            const result = translating
+              ? await discovery.translate(body.value.id, gateway, abort.signal)
+              : await discovery.summarize(body.value.id, gateway, body.value.en === true, abort.signal);
             if (!result) return sendFailure(res, 404, "ARTICLE_NOT_FOUND");
             return sendJson(res, 200, result);
           } catch (error) {
             if (abort.signal.aborted) return;
-            if (error instanceof Error && error.message === "SUMMARY_BUSY") return sendFailure(res, 409, "SUMMARY_BUSY");
-            return sendFailure(res, 502, "ARTICLE_SUMMARY_FAILED");
+            const busy = translating ? "TRANSLATION_BUSY" : "SUMMARY_BUSY";
+            if (error instanceof Error && error.message === busy) return sendFailure(res, 409, busy);
+            return sendFailure(res, 502, translating ? "TRANSLATION_FAILED" : "ARTICLE_SUMMARY_FAILED");
           } finally { res.off("close", cancel); }
         }
         if (body.value.action === "refresh") await discovery.refresh();
         else if (!discovery.update(body.value)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        if (body.value.action === "mark" && url.searchParams.get("view") === "mark") {
+          return sendJson(res, 200, { id: body.value.id, mark: body.value.mark });
+        }
       } else if (req.method !== "GET") return sendMethodNotAllowed(res, "GET, POST");
       const profile = await services.profile_user?.listEntries(ownerContext({}, ""), { status: "active" });
       return sendJson(res, 200, discovery.view(interestWeights(profile ?? [])));

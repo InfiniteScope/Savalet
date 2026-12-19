@@ -7,7 +7,7 @@
  * - 统一错误结构与 SSE 解析，避免各组件自行拼接请求。
  */
 
-import type { DiscoveryAction, DiscoveryState } from "@savalet/contracts";
+import type { DiscoveryAction, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
 import { readLegacyToken } from "./storage.ts";
 import type {
   AgentInstallApplyResponse,
@@ -128,8 +128,20 @@ export function discoveryRequest(action?: DiscoveryAction): Promise<DiscoverySta
     ? { method: "POST", body: JSON.stringify(action) } : {});
 }
 
+export function markEntry(action: Extract<DiscoveryAction, { action: "mark" }>) {
+  return requestJson<Pick<typeof action, "id" | "mark">>("/api/admin/discovery?view=mark", {
+    method: "POST", body: JSON.stringify(action),
+  });
+}
+
 export function discoverySummary(): Promise<{ daily: boolean; count: number }> {
   return requestJson("/api/admin/discovery?view=summary");
+}
+
+export function translateEntry(id: string, signal: AbortSignal): Promise<DiscoveryTranslation> {
+  return requestJson("/api/admin/discovery", {
+    method: "POST", body: JSON.stringify({ action: "translate", id }), signal,
+  });
 }
 
 export function summarizeArticle(id: string, en: boolean, signal: AbortSignal): Promise<{ body: string; partial: boolean }> {

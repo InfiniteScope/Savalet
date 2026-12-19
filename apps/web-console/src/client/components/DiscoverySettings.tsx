@@ -1,0 +1,100 @@
+import { useRef, useState } from "react";
+import type { DiscoveryAction, DiscoverySource, DiscoveryState } from "@savalet/contracts";
+import { inputTopics } from "../lib/discover.ts";
+import { CheckIcon, CloseIcon, PlusIcon } from "./icons.tsx";
+
+export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
+  state: DiscoveryState; busy: boolean; en: boolean; onCancel: () => void; onSave: (action: DiscoveryAction) => void;
+}) {
+  const t = (zh: string, english: string) => en ? english : zh;
+  const [topics, setTopics] = useState(state.topics);
+  const [custom, setCustom] = useState("");
+  const [show, setShow] = useState(state.show_suggestions);
+  const [daily, setDaily] = useState(state.daily && state.issue !== "disabled");
+  const [sources, setSources] = useState<DiscoverySource[]>(state.configured ? state.sources : ["arxiv", "hackernews"]);
+  const field = useRef<HTMLInputElement>(null);
+  const next = inputTopics(topics, custom);
+  const error = next.length > 12 ? t("最多关注 12 个主题。", "Choose up to 12 topics.")
+    : next.some(topic => topic.length > 64 || !topic.split("|").some(v => v.trim()))
+      ? t("每个主题需含关键词，最长 64 个字符。", "Enter a keyword of up to 64 characters for each topic.") : "";
+  const add = () => {
+    if (error) return;
+    setTopics(next);
+    setCustom("");
+    field.current?.focus();
+  };
+  const remove = (name: string) => setTopics(topics.filter(s => s !== name));
+  const suggested = state.suggestions.filter(name => !next.includes(name));
+  return <form className="discover-form" onSubmit={event => {
+    event.preventDefault();
+    if (!busy && !error) onSave({ action: "settings", sources, topics: next, daily: daily && !!sources.length, show_suggestions: show });
+  }} onKeyDown={e => {
+    if (!e.nativeEvent.isComposing && e.key === "Escape" && !busy) {
+      e.preventDefault();
+      if (custom) setCustom(""); else onCancel();
+    }
+  }}>
+    <fieldset disabled={busy}>
+      <div className="discover-bar">
+        <strong>{t("阅读来源", "Sources")} <small>{sources.length} / {state.source_options.length}</small></strong>
+        <button type="button" className="v2-ghost-pill" onClick={() => setSources(state.source_options.map(s => s.id))}>{t("全选", "All")}</button>
+        <button type="button" className="v2-ghost-pill" onClick={() => setSources([])}>{t("清空", "Clear")}</button>
+      </div>
+      <div className="discover-grid">
+        {state.source_options.map(({ id, name }) => <button type="button" key={id} aria-pressed={sources.includes(id)}
+          onClick={() => setSources(sources.includes(id) ? sources.filter(s => s !== id) : [...sources, id])}>
+          {sources.includes(id) ? <CheckIcon width={15} height={15}/> : <PlusIcon width={15} height={15}/>}
+          {name}
+        </button>)}
+      </div>
+      <p>{!sources.length ? t("保存后暂停更新，保留收藏与隐藏记录。", "Updates will pause. Saved and hidden items are kept.")
+        : t("Hacker News 收录首页外链，可直接阅读原文或打开讨论。", "Hacker News lists front-page links and discussions.")}</p>
+    </fieldset>
+    <fieldset disabled={busy}>
+      <div className="discover-bar">
+        <strong>{t("关注主题", "Topics")} <small>{next.length} / 12</small></strong>
+        {!!topics.length && <button type="button" className="v2-ghost-pill" onClick={() => { setTopics([]); setCustom(""); }}>
+          {t("清空主题", "Clear topics")}</button>}
+      </div>
+      {!!topics.length && <div className="discover-options">{topics.map(name => <span className="discover-topic" key={name}>
+        <button type="button" disabled={!!custom} title={t("编辑", "Edit")} onClick={() => {
+          remove(name); setCustom(name); field.current?.focus();
+        }}>{name}</button>
+        <button type="button" aria-label={t("移除 ", "Remove ") + name} onClick={() => remove(name)}><CloseIcon width={14} height={14}/></button>
+      </span>)}</div>}
+      <div className="discover-bar discover-add">
+        <input ref={field} value={custom} onChange={e => setCustom(e.target.value)}
+          onPaste={e => {
+            const raw = e.clipboardData.getData("text");
+            if (!/[\r\n]/.test(raw)) return;
+            e.preventDefault();
+            const input = e.currentTarget;
+            setCustom(custom.slice(0, input.selectionStart ?? 0) + raw.replace(/[\r\n]+/g, ",") + custom.slice(input.selectionEnd ?? 0));
+          }}
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Enter") { e.preventDefault(); add(); }
+          }}
+          aria-label={t("添加主题", "Add topics")} placeholder={t("输入主题，回车添加。用逗号分隔多个主题", "Press Enter to add. Separate topics with commas")}/>
+        <button type="button" className="v2-btn-pill" disabled={!!error || !custom.trim()} onClick={add}>
+          <PlusIcon width={15} height={15}/>{t("添加", "Add")}</button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      <p>{t("留空可读全部。用 | 将中英文关键词合为一个主题，如 数据库 | database | SQLite。",
+        "Leave blank to see everything. Combine aliases with |, e.g. databases | SQL | SQLite.")}</p>
+      <label><input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)}/>
+        {t("参考已确认的兴趣推荐主题", "Suggest topics from confirmed interests")}</label>
+      {show && !!suggested.length && <div className="discover-options">{suggested.map(name =>
+        <button type="button" className="v2-btn-pill" key={name} disabled={next.length >= 12}
+          onClick={() => setTopics(inputTopics(topics, name))}><PlusIcon width={14} height={14}/>{name}</button>)}</div>}
+    </fieldset>
+    <label><input type="checkbox" checked={daily && !!sources.length} disabled={busy || !sources.length || state.issue === "disabled"}
+      onChange={e => setDaily(e.target.checked)}/>{t("每天自动更新一次", "Refresh once a day")}</label>
+    <p>{t("主题和搜索词仅在本机匹配。使用模型翻译或总结时才发送所选内容。", "Topics and searches stay local. Only model translation and summaries send selected content to your model.")}</p>
+    <div className="discover-bar">
+      <button disabled={busy || !!error} className="v2-btn-pill primary">
+        {sources.length && state.issue !== "disabled" ? t("保存并刷新", "Save and refresh") : t("保存", "Save")}</button>
+      <button type="button" className="v2-btn-pill" disabled={busy} onClick={onCancel}>{t("取消", "Cancel")}</button>
+    </div>
+  </form>;
+}

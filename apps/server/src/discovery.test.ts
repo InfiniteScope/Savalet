@@ -295,3 +295,132 @@ test("public news fallback filters by topic and date and tolerates partial feed 
   assert.match(result[0]!.snippet, /2026-03-12/);
   assert.deepEqual(await searchRecentPosts(config, topics, load, Date.parse("2026-05-01")), []);
 });
+
+const hnFeed = '<rss><channel><item><title>SQL and storage</title><link>https://example.org/engineering/storage</link>' +
+  '<comments>https://news.ycombinator.com/item?id=4321</comments><description>Comments</description></item></channel></rss>';
+
+test("HN offers only external stories with a separate discussion, never a server-side article fetch", async () => {
+  const [post] = parseBlogFeed("hackernews", hnFeed);
+  assert.equal(post?.blog?.discussion_url, "https://news.ycombinator.com/item?id=4321");
+  assert.equal(post?.summary, "");
+  for (const domain of ["localhost", "192.168.1.12", "anything.local", "example.org:3333", "me@example.org", "news.ycombinator.com"]) {
+    assert.throws(() => parseBlogFeed("hackernews", hnFeed.replace("example.org", domain)));
+  }
+  assert.throws(() => parseBlogFeed("hackernews", hnFeed.replace("news.ycombinator.com", "other.example.org")));
+  await assert.rejects(fetchBlogDocument(config, "hackernews", "https://news.ycombinator.com/rss"), { code: "INVALID_URL" });
+  const calls: string[] = [];
+  const d = new Discovery(config, undefined, async () => { calls.push("paper"); return feed; }, async (cfg, source, article) => {
+    calls.push(source);
+    assert.equal(article, undefined);
+    return fetchBlogDocument(cfg, source, undefined, {
+      dns_lookup: async () => ["8.8.8.8"],
+      fetch_impl: async url => {
+        assert.equal(String(url), "https://news.ycombinator.com/rss");
+        return new Response(hnFeed, { headers: { "Content-Type": "application/rss+xml" } });
+      },
+    });
+  });
+  const selections = { ...settings, topics: [], sources: ["hackernews"] };
+  assert.equal(d.update({ ...selections, sources: ["file:///bad"] }), false);
+  assert.equal(d.update({ ...selections, sources: ["__proto__"] }), false);
+  assert.equal(d.update({ ...selections, topics: [" | "] }), false);
+  assert.ok(d.update(selections));
+  await d.refresh();
+  assert.equal(d.view().papers.length, 1);
+  const llm = new MockLlmGateway();
+  assert.equal(await d.summarize(post!.id, llm, false), null);
+  assert.equal(llm.callCount, 0);
+  assert.ok(d.update({ ...selections, topics: ["Rust"] }));
+  assert.deepEqual(d.view().papers, []);
+  assert.equal(d.view().other[0]?.id, post!.id);
+  assert.ok(d.update({ action: "mark", id: post!.id, mark: "saved" }));
+  assert.ok(d.update({ ...selections, sources: [] }));
+  await d.refresh();
+  assert.equal(d.view().papers[0]?.mark, "saved");
+  assert.deepEqual(calls, ["hackernews"]);
+});
+
+test("Atom feeds support alternate links and embedded excerpts and reject same-name hosts", () => {
+  const atom = '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Databases</title>' +
+    '<link rel="self" href="https://go.dev/blog/feed.atom"/><link rel="alternate" href="https://go.dev/blog/db"/>' +
+    '<published>2026-08-12T11:40:00Z</published><author><name>Jane Doe</name></author>' +
+    '<content type="html">&lt;p&gt;Postgres and SQLite&lt;/p&gt;</content></entry></feed>';
+  const [post] = parseBlogFeed("go", atom);
+  assert.equal(post?.published, "2026-08-12");
+  assert.equal(post?.blog?.url, "https://go.dev/blog/db");
+  assert.deepEqual(post?.authors, ["Jane Doe"]);
+  assert.equal(post?.summary, "Postgres and SQLite");
+  assert.throws(() => parseBlogFeed("go", atom.replaceAll("go.dev", "go.dev.example.org")));
+});
+
+test("legacy blogs subscribe only to existing sources, saved aliases and cleared topics survive restart", async t => {
+  const root = mkdtempSync(join(tmpdir(), "digest-sources-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "discovery.json");
+  writeFileSync(file, JSON.stringify({ ...settings, items: parseArxiv(feed), marks: {}, blogs: true }));
+  const d = new Discovery(config, file);
+  assert.deepEqual(d.view().sources, ["arxiv", "huggingface", "cloudflare", "github"]);
+  assert.ok(d.update({ ...settings, topics: ["智能体 | Agents", "智能体 | agents"], sources: ["arxiv"], show_suggestions: false }));
+  assert.deepEqual(d.view().topics, ["智能体 | agents"]);
+  assert.equal(d.view().papers.length, 2);
+  assert.deepEqual(d.view(new Map([["强化学习", 1]])).suggestions, []);
+  assert.ok(d.update({ ...settings, topics: [], sources: ["arxiv"], show_suggestions: false }));
+  const restored = new Discovery(config, file);
+  assert.equal(restored.view().papers.length, 3);
+  assert.equal(restored.view().show_suggestions, false);
+  assert.deepEqual(restored.view().topics, []);
+});
+
+test("translation sends only a stored title and excerpt, reuses results and invalidates changed content", async t => {
+  const root = mkdtempSync(join(tmpdir(), "digest-translation-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "discovery.json");
+  const d = new Discovery(config, file, async () => feed);
+  d.update({ ...settings, topics: ["PRIVATE_INTEREST"] });
+  await d.refresh();
+  const id = "2612.12341";
+  const result = { title: "智能体强化学习", summary: "机器学习" };
+  const gateway = new MockLlmGateway({ handler: () => ({ text: JSON.stringify(result) }) });
+  assert.equal(await d.translate("https://private.example.org", gateway), null);
+  assert.equal(gateway.callCount, 0);
+  const task = d.translate(id, gateway);
+  assert.equal(d.isBusy(), true);
+  await assert.rejects(d.translate(id, gateway), /TRANSLATION_BUSY/);
+  assert.ok(d.update({ action: "mark", id, mark: "saved" }));
+  assert.deepEqual(await task, result);
+  assert.equal(d.isBusy(), false);
+  const { envelope, options } = gateway.calls[0]!;
+  assert.equal(options.tools, undefined);
+  assert.deepEqual(JSON.parse(envelope.dynamic_suffix[0]!), { title: "Reinforcement Learning for Agents", summary: "Machine learning" });
+  const stored = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...stored, checked_at: null }));
+  const restored = new Discovery(config, file, async () => feed.replace("for Agents", "for Robots"));
+  assert.equal(restored.view().papers[0]?.mark, "saved");
+  assert.deepEqual(await restored.translate(id, gateway), result);
+  assert.equal(gateway.callCount, 1);
+  await restored.refresh();
+  assert.equal(restored.view().papers[0]?.translation, undefined);
+  const bad = new MockLlmGateway({ handler: () => ({ text: "unexpected content" }) });
+  await assert.rejects(restored.translate(id, bad));
+  assert.equal(restored.isBusy(), false);
+  assert.equal(restored.view().papers[0]?.translation, undefined);
+});
+
+test("enabling a source during a refresh only schedules the additional feed, without refetching the others", async () => {
+  const calls: string[] = [];
+  const d = new Discovery(config, undefined, async () => { calls.push("arxiv"); return feed; }, (cfg, source) =>
+    fetchBlogDocument(cfg, source, undefined, {
+      dns_lookup: async () => ["8.8.8.8"],
+      fetch_impl: async () => {
+        calls.push(source);
+        return new Response(hnFeed, { headers: { "Content-Type": "application/rss+xml" } });
+      },
+    }));
+  d.update(settings);
+  const pending = d.refresh();
+  assert.ok(d.update({ ...settings, sources: ["arxiv", "hackernews"] }));
+  await pending;
+  await d.refresh();
+  assert.deepEqual(calls, ["arxiv", "hackernews"]);
+  assert.ok(d.view().other.find(p => p.blog?.source === "hackernews"));
+});

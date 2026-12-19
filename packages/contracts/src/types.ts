@@ -688,8 +688,15 @@ export interface ContextBriefRequest {
 }
 
 /** 仅本地主人可见的发现页。反馈不授予写入工作区或画像的权限。 */
+export type DiscoverySource = "arxiv" | "hackernews" | "github" | "cloudflare" | "huggingface"
+  | "simon" | "jvns" | "rust" | "go" | "mozilla";
+export interface DiscoveryTranslation {
+  title: string;
+  summary: string;
+}
 export interface DiscoveryPaper {
-  blog?: { source: "github" | "cloudflare" | "huggingface"; name: string; url: string };
+  blog?: { source: Exclude<DiscoverySource, "arxiv">; name: string; url: string; discussion_url?: string };
+  translation?: DiscoveryTranslation;
   id: string;
   title: string;
   summary: string;
@@ -698,10 +705,16 @@ export interface DiscoveryPaper {
 }
 export type DiscoveryMark = "saved" | "hidden" | "none";
 export type DiscoveryAction =
-  | { action: "settings"; topics: string[]; daily: boolean; blogs?: boolean }
+  | { action: "settings"; topics: string[]; daily: boolean; blogs?: boolean; sources?: DiscoverySource[]; show_suggestions?: boolean }
   | { action: "refresh" }
   | { action: "mark"; id: string; mark: DiscoveryMark };
+export type DiscoveryEntry = DiscoveryPaper & { matches: string[]; mark: DiscoveryMark };
 export interface DiscoveryState {
+  sources: DiscoverySource[];
+  source_options: { id: DiscoverySource; name: string }[];
+  show_suggestions: boolean;
+  configured: boolean;
+  other: DiscoveryEntry[];
   blogs?: boolean;
   unavailable_sources?: string[];
   topics: string[];
@@ -709,7 +722,7 @@ export interface DiscoveryState {
   checked_at: string | null;
   issue: "limited" | "unavailable" | "empty" | "disabled" | null;
   suggestions: string[];
-  papers: (DiscoveryPaper & { matches: string[]; mark: DiscoveryMark })[];
+  papers: DiscoveryEntry[];
 }
 
 export interface ContextBriefResponse {

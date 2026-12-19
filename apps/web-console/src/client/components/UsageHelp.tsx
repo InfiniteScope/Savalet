@@ -327,13 +327,13 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           { term: "发现" },
           "点",
           { term: "兴趣与来源" },
-          "选最多 12 个主题或自定义英文词，可选技术博客与每日更新。",
+          "选择论文、博客或 Hacker News。可选每日更新。主题留空可浏览全部，最多添加 12 项。",
         ],
         [
-          "主题匹配留在本地，不上传画像；用",
+          "按 / 在本机搜索，用 J、K 上下选文，T 查看翻译。可用",
           { term: "稍后阅读" },
           "和",
-          { term: "不感兴趣" },
+          { term: "隐藏" },
           "整理列表。",
         ],
         [
@@ -341,7 +341,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           { term: "存为笔记" },
           "或",
           { term: "AI 总结" },
-          "编辑后入库；刷新与正文总结需开启站外联网检索。",
+          "编辑后入库。模型翻译发送标题和摘要，总结发送文章正文。Hacker News 支持保存链接。",
         ],
       ],
       en: [
@@ -350,13 +350,13 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           { term: "Discover" },
           ", click ",
           { term: "Interests & sources" },
-          " for up to 12 topics or English keywords, plus blogs and daily refresh.",
+          " to choose sources and optional daily updates. Add up to 12 topics or leave them blank to browse everything.",
         ],
         [
-          "Matching stays local without uploading your profile; sort entries with ",
-          { term: "Saved" },
+          "Search locally with /, navigate with J and K, or translate with T. Organize entries using ",
+          { term: "Save" },
           " or ",
-          { term: "Not interested" },
+          { term: "Hide" },
           ".",
         ],
         [
@@ -364,7 +364,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
           { term: "Save note" },
           " or ",
           { term: "AI summary" },
-          " to edit before indexing; refreshing and summaries require web search enabled.",
+          " to edit before indexing. Model translation sends titles and excerpts. Summaries send article text. Hacker News saves links.",
         ],
       ],
     },
@@ -373,7 +373,7 @@ function buildWorkflows(guideLinesKeyParts: readonly string[]): ReadonlyArray<He
       { tab: "models", zh: "模型与 RAG", en: "Models & RAG" },
     ],
     keywords:
-      "发现 知识简报 论文 arxiv 技术博客 订阅 兴趣 存为笔记 ai总结 联网 discover digest paper blog subscribe save note summary web",
+      "发现 知识简报 论文 arxiv 技术博客 翻译 Hacker News translation 订阅 兴趣 存为笔记 ai总结 联网 discover digest paper blog subscribe save note summary web",
   },
   {
     id: "work-write-permissions",

@@ -1516,6 +1516,12 @@ export async function fetchArxivFeed(config: WebToolsConfig, page: "atom" | "ai"
 }
 
 export const BLOG_FEEDS = {
+  hackernews: { name: "Hacker News", feed: "https://news.ycombinator.com/rss", prefix: "/" },
+  simon: { name: "Simon Willison", feed: "https://simonwillison.net/atom/everything/", prefix: "/" },
+  jvns: { name: "Julia Evans", feed: "https://jvns.ca/atom.xml", prefix: "/blog/" },
+  rust: { name: "Rust Blog", feed: "https://blog.rust-lang.org/feed.xml", prefix: "/" },
+  go: { name: "Go Blog", feed: "https://go.dev/blog/feed.atom", prefix: "/blog/" },
+  mozilla: { name: "Mozilla Hacks", feed: "https://hacks.mozilla.org/feed/", prefix: "/" },
   huggingface: { name: "Hugging Face", feed: "https://huggingface.co/blog/feed.xml", prefix: "/blog/" },
   cloudflare: { name: "Cloudflare", feed: "https://blog.cloudflare.com/rss/", prefix: "/" },
   github: { name: "GitHub", feed: "https://blog.github.com/feed/", prefix: "/" },
@@ -1525,10 +1531,13 @@ export type BlogSource = keyof typeof BLOG_FEEDS;
 
 /** 仅允许固定订阅源或同站文章。沿用 DNS、响应大小、超时检查并拒绝跳转。 */
 export async function fetchBlogDocument(config: WebToolsConfig, source: BlogSource, article?: string, options: WebToolsOptions = {}) {
+  if (!Object.hasOwn(BLOG_FEEDS, source) || (source === "hackernews" && article !== undefined)) {
+    throw new WebToolsError("INVALID_URL", "该来源只支持订阅");
+  }
   const site = BLOG_FEEDS[source];
   const url = new URL(article ?? site.feed);
   if (url.origin !== new URL(site.feed).origin || url.username || url.password ||
-      !url.pathname.startsWith(site.prefix) || url.search || url.hash) throw new WebToolsError("INVALID_URL", "不是受支持的博客地址");
+      (article !== undefined && !url.pathname.startsWith(site.prefix)) || url.search || url.hash) throw new WebToolsError("INVALID_URL", "不是受支持的博客地址");
   const service = createService({ ...config, block_private_networks: true,
     max_response_bytes: Math.min(config.max_response_bytes, 2_097_152) }, options);
   return service.fetchDocument(url.href, true);
