@@ -25,7 +25,7 @@ import { transferRequest } from "./data-transfer.ts";
 import { TransferError } from "./transfer-snapshot.ts";
 import {
   isPreviewSensitiveFile, pathsOverlap, realPathOrSelf, resolveNotesDirectory,
-  resolveWorkspaceDirectory, workspacePathKey,
+  insideTestDirectory, resolveWorkspaceDirectory, workspacePathKey,
 } from "./local-directory.ts";
 import {
   IpcClientError,
@@ -655,16 +655,6 @@ async function pickFolderNatively(
   return { cancelled: true };
 }
 
-function isInsideDirectory(targetPath: string, parentDir: string): boolean {
-  const normTarget = resolve(targetPath).toLowerCase();
-  const normParent = resolve(parentDir).toLowerCase().replace(/[\\/]+$/, "");
-  return (
-    normTarget === normParent ||
-    normTarget.startsWith(`${normParent}\\`) ||
-    normTarget.startsWith(`${normParent}/`)
-  );
-}
-
 function localConfigPathFor(
   sourcePath: string | null | undefined,
   cwd: string,
@@ -679,9 +669,9 @@ function localConfigPathFor(
   const resolvedCwd = resolve(cwd);
   const sysTmp = resolve(tmpdir());
   // 安全护栏：在自动化测试上下文中，严禁在未显式指定 config_path/临时 cwd 时静默覆写仓库根目录的真实 config/savalet.local.yaml。
-  if (process.env.NODE_TEST_CONTEXT && !isInsideDirectory(resolvedCwd, sysTmp)) {
+  if (process.env.NODE_TEST_CONTEXT && !insideTestDirectory(resolvedCwd, sysTmp)) {
     const resolvedData = dataDir ? resolve(resolvedCwd, dataDir) : "";
-    if (resolvedData && isInsideDirectory(resolvedData, sysTmp)) {
+    if (resolvedData && insideTestDirectory(resolvedData, sysTmp)) {
       return join(resolvedData, "savalet.local.yaml");
     }
     return join(sysTmp, `savalet-test-isolated-${process.pid}.local.yaml`);
@@ -1212,7 +1202,7 @@ export async function createSavaletServer(
   const feedbackStore = createChatFeedbackStore({
     data_dir: resolvedDataDir, storage_path: options.chat_feedback_path, now: clock,
   });
-  const isIsolatedTestDataDir = isNodeTest && !isInsideDirectory(resolvedDataDir, sysTmp);
+  const isIsolatedTestDataDir = isNodeTest && !insideTestDirectory(resolvedDataDir, sysTmp);
   const offline = deployment.mode === "local" && !isIsolatedTestDataDir
     ? new OfflineTranslation(resolvedDataDir, config.web_tools) : undefined;
   let discovery: Discovery | undefined;

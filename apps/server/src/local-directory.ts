@@ -1,7 +1,7 @@
 // Shared by user-selected workspace folders, local note output and static context export.
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
-import { dirname, parse as parsePath, resolve, sep } from "node:path";
+import { dirname, isAbsolute, parse as parsePath, relative, resolve, sep } from "node:path";
 
 type WorkspaceDirectoryResult =
   | { ok: true; path: string }
@@ -23,6 +23,26 @@ export function realPathOrSelf(path: string): string {
     return realpathSync.native(path);
   } catch {
     return path;
+  }
+}
+
+// Only for NODE_TEST_CONTEXT storage isolation. On macOS the system temporary
+// path and its physical path may start with /var and /private/var respectively.
+// New test storage often does not exist yet. Resolve its closest existing
+// ancestor, and reject a broken link rather than assuming it stays inside.
+export function insideTestDirectory(target: string, temporaryRoot: string): boolean {
+  try {
+    const base = realpathSync.native(resolve(temporaryRoot));
+    let ancestor = resolve(target);
+    while (!lstatSync(ancestor, { throwIfNoEntry: false })) {
+      const parent = dirname(ancestor);
+      if (ancestor === parent) return false;
+      ancestor = parent;
+    }
+    const path = relative(base, realpathSync.native(ancestor));
+    return !isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep);
+  } catch {
+    return false;
   }
 }
 

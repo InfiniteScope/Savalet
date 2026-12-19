@@ -53,7 +53,7 @@ jobs:
           pnpm install --frozen-lockfile
           npm ci --prefix scripts/desktop --no-audit --no-fund --ignore-scripts
           node --test packages/contracts/src/desktop-paths.test.ts scripts/desktop/platform.test.mjs \
-            apps/server/src/desktop-plugins.test.ts apps/server/src/plugin-settings.test.ts \
+            apps/server/src/desktop-plugins.test.ts apps/server/src/plugin-settings.test.ts apps/server/src/local-directory.test.ts \
             plugins/desktop-verifier/src/desktop-verifier.test.ts apps/web-console/src/companion.test.ts
           pnpm build:web
       - name: Build and test the host without bundling
