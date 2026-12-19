@@ -82,6 +82,7 @@ import type { FontScale, Theme, ThemeMode, UiLanguage } from "./lib/theme.ts";
 import { t } from "./lib/i18n.ts";
 import {
   applyUiPreferencesToDom,
+  isSendKey,
   readUiPreferences,
   writeUiPreferences,
   type UiPreferences,
@@ -2966,7 +2967,7 @@ export function App() {
   }, [ownerView, language, health, healthChecked]);
 
   const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.nativeEvent.isComposing) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (
       (event.key === "ArrowUp" || event.key === "ArrowDown") &&
       !event.ctrlKey &&
@@ -3002,12 +3003,7 @@ export function App() {
       }
       return;
     }
-    if (event.key !== "Enter") return;
-    if (uiPrefs.send_key === "ctrl_enter") {
-      if (!(event.ctrlKey || event.metaKey)) return;
-    } else if (event.shiftKey) {
-      return;
-    }
+    if (!isSendKey(event.nativeEvent, uiPrefs.send_key)) return;
     event.preventDefault();
     void sendMessage();
   };

@@ -195,7 +195,8 @@ const code = await new Promise((ok, reject) => {
 assert.equal(code, 0);
 const preferences = JSON.parse(readFileSync(settings, "utf8"));
 assert.equal(preferences.close_mode, "exit");
-assert.equal(preferences.hotkey, "off");
+// Disabling releases the OS registration but keeps the user's last choice.
+assert.equal(preferences.hotkey, checkX11 ? "j" : "off");
 const stages = readFileSync(trace, "utf8").split("\n").filter(line => line.startsWith("/health?smoke="));
 for (const item of ["workbench", "terminal", "panel", "capture", "expanded", "hidden", "revealed", "disabled"]) {
   assert.ok(stages.includes("/health?smoke=" + item + " 200"), item);

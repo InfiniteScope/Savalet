@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { allowedNoteTitle, captureTargets, noteTitle, replyNote, suggestedNoteTitle } from "./client/lib/companion.ts";
+import { isSendKey } from "./client/lib/ui-prefs.ts";
 import { settingsDestinations } from "./client/lib/settings-search.ts";
 
 test("desktop actions only appear in the owner's desktop settings search", () => {
@@ -46,4 +47,18 @@ test("a reply becomes a local Markdown draft without changing content or treatin
   assert.equal(suggestedNoteTitle(" \n  "), "");
   assert.ok(allowedNoteTitle(suggestedNoteTitle("../x/z///\nsecond line")));
   assert.equal(suggestedNoteTitle("字".repeat(50)), "字".repeat(42));
+});
+
+test("sending in either composer honors the selected shortcut and IME composition", () => {
+  const enter = { key: "Enter", keyCode: 13, isComposing: false, ctrlKey: false, metaKey: false, shiftKey: false };
+  assert.ok(isSendKey(enter, "enter"));
+  assert.ok(!isSendKey({ ...enter, shiftKey: true }, "enter"));
+  assert.ok(!isSendKey(enter, "ctrl_enter"));
+  assert.ok(isSendKey({ ...enter, metaKey: true }, "ctrl_enter"));
+  assert.ok(isSendKey({ ...enter, ctrlKey: true }, "ctrl_enter"));
+  for (const mode of ["enter", "ctrl_enter"] as const) {
+    assert.ok(!isSendKey({ ...enter, ctrlKey: true, isComposing: true }, mode));
+    assert.ok(!isSendKey({ ...enter, metaKey: true, keyCode: 229 }, mode));
+    assert.ok(!isSendKey({ ...enter, ctrlKey: true, key: "o" }, mode));
+  }
 });

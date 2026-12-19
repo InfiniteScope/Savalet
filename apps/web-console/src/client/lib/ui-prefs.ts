@@ -21,7 +21,7 @@ export interface UiPreferences {
   motion_pref: MotionPref;
 }
 
-const UI_PREFS_STORAGE_KEY = "savalet.ui_prefs.v1";
+export const UI_PREFS_STORAGE_KEY = "savalet.ui_prefs.v1";
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   send_key: "enter",
@@ -52,6 +52,15 @@ export function normalizeUiPreferences(raw: unknown): UiPreferences {
         : "normal",
     motion_pref: raw.motion_pref === "reduced" ? "reduced" : "system",
   };
+}
+
+/** One send rule for both composers. Key 229 covers IME commit in WebKit. */
+export function isSendKey(
+  event: Pick<KeyboardEvent, "key" | "keyCode" | "isComposing" | "ctrlKey" | "metaKey" | "shiftKey">,
+  mode: SendKeyMode,
+): boolean {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return false;
+  return mode === "ctrl_enter" ? event.ctrlKey || event.metaKey : !event.shiftKey;
 }
 
 export function readUiPreferences(): UiPreferences {

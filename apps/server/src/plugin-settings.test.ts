@@ -21,8 +21,8 @@ test("official plugin settings are isolated in tests unless given an explicit fi
   const original = createPluginSettingsStore({ data_dir: root, storage_path: defaultPath });
   assert.equal(original.get("local-notes")?.enabled, false);
   assert.deepEqual(OFFICIAL_PLUGINS.map(({ id, defaultEnabled }) => [id, defaultEnabled]), [
-    ["blog-public", true], ["local-notes", true], ["research-agent", false], ["harness-dock", false],
-    ["desktop-verifier", false],
+    ["blog-public", true], ["local-notes", true], ["research-agent", false],
+    ["desktop-companion", false], ["harness-dock", false], ["desktop-verifier", false],
   ]);
 });
 

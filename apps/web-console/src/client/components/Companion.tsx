@@ -4,6 +4,8 @@ import { ApiError, bootstrapAuth, desktopShell, fetchHealth, streamChat } from "
 import type { CaptureItem } from "../lib/companion.ts";
 import { CAPTURE_LIMIT, replyNote, signalWorkbench } from "../lib/companion.ts";
 import { applyTheme } from "../lib/theme.ts";
+import type { SendKeyMode } from "../lib/ui-prefs.ts";
+import { applyUiPreferencesToDom, isSendKey, readUiPreferences, UI_PREFS_STORAGE_KEY } from "../lib/ui-prefs.ts";
 import {
   ArrowDownIcon, ArrowOutIcon, ArrowUpIcon, BookIcon, ChevronDownIcon, FolderIcon, PlusIcon,
   SavaletMark, SearchIcon, StopIcon, WindowMinimizeIcon,
@@ -21,12 +23,14 @@ interface ChatProps {
   en: boolean;
   open: Open;
   pick: () => void;
+  sendKey: SendKeyMode;
+  mod: string;
   queueFull: boolean;
   review: (item: CaptureItem) => void;
   setUnread: (unread: boolean) => void;
 }
 
-function QuickChat({ active, en, open, pick, queueFull, review, setUnread }: ChatProps) {
+function QuickChat({ active, en, open, pick, queueFull, review, setUnread, sendKey, mod }: ChatProps) {
   const [messages, setMessages] = useState<Turn[]>([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -114,6 +118,7 @@ function QuickChat({ active, en, open, pick, queueFull, review, setUnread }: Cha
     return (en ? "Could not reply · " : "回复失败 · ") + code;
   }
   const title = en ? "Ask Savalet" : "快速提问";
+  const keyLabel = sendKey === "ctrl_enter" ? mod + "Enter" : "Enter";
   const latest = messages.at(-1);
   const openSession = () => session.current && open("session", session.current);
   return (
@@ -164,9 +169,10 @@ function QuickChat({ active, en, open, pick, queueFull, review, setUnread }: Cha
         }}><PlusIcon width={13} height={13}/>{en ? "New" : "新对话"}</button>
       </div>}
       <div className="sv-mini-composer">
-        <textarea ref={input} value={text} placeholder={title} aria-label={title} rows={2} maxLength={8000}
+        <textarea ref={input} value={text} placeholder={sendKey === "ctrl_enter"
+          ? title + " · " + keyLabel + (en ? " to send" : " 发送") : title} aria-label={title} rows={2} maxLength={8000}
           onChange={e => setText(e.target.value)} onKeyDown={e => {
-            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (!isSendKey(e.nativeEvent, sendKey)) return;
             e.preventDefault();
             void send();
           }}/>
@@ -175,7 +181,7 @@ function QuickChat({ active, en, open, pick, queueFull, review, setUnread }: Cha
           {setup ? <button type="button" className="sv-mini-soft" onClick={() => open("models")}>{en ? "Set up" : "配置模型"}</button>
             : busy ? <button type="button" className="sv-mini-primary" aria-label={en ? "Stop" : "停止回答"} onClick={() => stream.current?.abort()}>
               <StopIcon width={15} height={15}/></button>
-            : <button type="button" className="sv-mini-primary" aria-label={en ? "Send" : "发送"} disabled={!text.trim()} onClick={() => void send()}>
+            : <button type="button" className="sv-mini-primary" aria-label={en ? "Send" : "发送"} title={keyLabel} aria-keyshortcuts={sendKey === "ctrl_enter" ? "Control+Enter Meta+Enter" : "Enter"} disabled={!text.trim()} onClick={() => void send()}>
               <ArrowUpIcon width={16} height={16}/></button>}
         </div>
       </div>
@@ -186,6 +192,15 @@ function QuickChat({ active, en, open, pick, queueFull, review, setUnread }: Cha
 export function Companion() {
   const [shell, setShell] = useState<DesktopShellState | null>(null);
   const [note, setNote] = useState(false);
+  const [ui, setUi] = useState(readUiPreferences);
+  useLayoutEffect(() => applyUiPreferencesToDom(ui), [ui]);
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key === UI_PREFS_STORAGE_KEY || event.key === null) setUi(readUiPreferences());
+    };
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, []);
   const [files, setFiles] = useState<CaptureItem[]>([]);
   const [unread, setUnread] = useState(false);
   const [drop, setDrop] = useState(false);
@@ -326,7 +341,7 @@ export function Companion() {
           {en ? "Connection interrupted · Retry" : "桌面服务连接中断 · 重试"}</button>}
         {overflow && <button type="button" className="sv-mini-error" onClick={() => setOverflow(false)}>
           {en ? "Only the first 12 documents were queued." : "仅加入前 12 份，请稍后补充其余文件。"}</button>}
-        <QuickChat en={en} active={expanded && !note} open={open} pick={pick} setUnread={setUnread}
+        <QuickChat en={en} sendKey={ui.send_key} mod={mod} active={expanded && !note} open={open} pick={pick} setUnread={setUnread}
           queueFull={files.length >= CAPTURE_LIMIT} review={item => enqueue([item])}/>
         <CompanionNotes en={en} active={expanded && note} files={files} next={() => setFiles(old => old.slice(1))}
           pick={pick} mod={mod} plugins={() => open("plugins")}/>
