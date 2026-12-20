@@ -240,7 +240,17 @@ export function formatEvidenceForPrompt(evidence: TemporalEvidence, query = ""):
       : "";
 
   const label = `${marker}${title}${headingSuffix}${locationParts.length > 0 ? ` | ${locationParts.join(" ")}` : ""}`;
-  return `[${evidence.evidence_id}] ${redactText(label)}\n${window.text}`;
+  let body = window.text;
+  // Only number an untouched, contiguous passage. Context windows, elisions or
+  // normalized parser output may not correspond line-for-line to the locator.
+  if (/行号|\bline numbers?\b/i.test(query) && typeof startLine === "number" &&
+      typeof endLine === "number" && body === evidence.text) {
+    const lines = body.split(/\r?\n/);
+    if (lines.length === endLine - startLine + 1 && lines.length <= 100) {
+      body = lines.map((line, i) => "L" + (startLine + i) + " " + line).join("\n");
+    }
+  }
+  return "[" + evidence.evidence_id + "] " + redactText(label) + "\n" + body;
 }
 
 export function formatEvidenceList(

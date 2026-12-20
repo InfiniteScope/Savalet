@@ -59,6 +59,13 @@ export function profileQueryKind(message: unknown): "memory" | "interest" | "bas
   return PROFILE_QUERY.test(text) ? "export" : null;
 }
 
+const FILE_TYPES = "pdf|docx?|pptx?|xlsx?|md|markdown|txt|csv|json|html?|epub|jpe?g|png|webp|zip";
+export const catalogExtension = new RegExp("\\b(" + FILE_TYPES + ")\\b", "i");
+const fileCountPattern = new RegExp(
+  "(?:多少|(?:有|共|新增了?|修改了?|添加了?|删除了?)几)(?:篇|个|份)?\\s*(?:文章|文件|笔记|记录|(?:" + FILE_TYPES + ")\\b)" +
+  "|(?:文章|文件|笔记|记录)的?(?:数量|总数|数)|统计[^。！？\\n]{0,6}(?:文章|文件|标签|记录)", "i",
+);
+
 export const currentTimeQuestion = /^\s*(?:请问|告诉我|请告诉我)?\s*(?:当前|现在|今天)(?:的|是)?(?:时间|日期|几点(?:钟)?|几号|星期几|周几)(?:是(?:多少|几点|几号|什么)|了|呢|啊|呀)?[\s。？！?!]*$/;
 
 const RULES: readonly RouteRule[] = [
@@ -77,8 +84,7 @@ const RULES: readonly RouteRule[] = [
   {
     route: "DIRECT_QUERY",
     reason: "命中数量/统计类确定性规则，走零模型直出路径",
-    pattern:
-      /((多少|几)(篇|个)?(文章|文件|笔记|记录))|((文章|文件|笔记|记录)(的)?(数量|总数|数))|(统计)[^。！？\n]{0,6}(文章|文件|标签|记录)/,
+    pattern: fileCountPattern,
   },
   {
     route: "DIRECT_QUERY",

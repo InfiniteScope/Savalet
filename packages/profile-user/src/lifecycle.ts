@@ -18,14 +18,15 @@ export const MAX_SESSION_IDS_TRACKED = 12;
 const MAX_KEY_CHARS = 80;
 
 export interface ExclusiveDimensionSpec {
-  group: "conciseness" | "formula_style" | "language" | "tone";
-  poles: readonly [string, string];
+  group: "conciseness" | "formula_style" | "language" | "tone" | "order";
+  poles: readonly string[];
 }
 
 export const EXCLUSIVE_DIMENSIONS: readonly ExclusiveDimensionSpec[] = [
   { group: "conciseness", poles: ["concise", "deep_evidence"] },
   { group: "formula_style", poles: ["intuition_before_formula", "rigorous_math"] },
-  { group: "language", poles: ["lang_zh", "lang_en"] },
+  { group: "language", poles: ["lang_zh", "lang_en", "lang_dual", "avoid_en", "avoid_zh"] },
+  { group: "order", poles: ["conclusion_first", "avoid_conclusion_first"] },
   { group: "tone", poles: ["casual_tone", "formal_tone"] },
 ];
 
@@ -283,6 +284,11 @@ export function detectExclusiveDimension(input: {
   }
   const text = `${input.key ?? ""} ${input.value}`;
   if (input.category === "communication") {
+    if (/中英(?:文)?双语|中英对照/.test(text)) return { group: "language", pole: "lang_dual" };
+    if (/(?:不要|别|避免|不用)(?:再)?(?:使?用)?英文/.test(text)) return { group: "language", pole: "avoid_en" };
+    if (/(?:不要|别|避免|不用)(?:再)?(?:使?用)?中文/.test(text)) return { group: "language", pole: "avoid_zh" };
+    if (/(?:不要|别|避免|不用)(?:再)?先(?:说|给出?|讲)结论/.test(text)) return { group: "order", pole: "avoid_conclusion_first" };
+    if (/先(?:说|给出?|讲)结论|结论先行/.test(text)) return { group: "order", pole: "conclusion_first" };
     if (/(用英文|英文回复|英文输出|english|lang_en)/i.test(text) && !/(中文为主|默认中文|简体中文)/.test(text)) {
       return { group: "language", pole: "lang_en" };
     }

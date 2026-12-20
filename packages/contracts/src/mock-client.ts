@@ -87,6 +87,7 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
           (!filters?.processing_depth || f.processing_depth === filters.processing_depth) &&
           (!filters?.index_state || f.index_state === filters.index_state) &&
           f.index_state !== "deleted" &&
+          (!filters?.extension || fold(f.rel_path).endsWith("." + fold(filters.extension.replace(/^\.+/, "")))) &&
           (!prefix || fold(f.rel_path).startsWith(prefix)) &&
           (!needle || fold(f.rel_path).includes(needle)),
       );
@@ -95,14 +96,19 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
     },
 
     async recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult> {
-      const scoped = changes
-        .filter(
-          (c) =>
-            params.visible_scopes.includes(c.visibility) &&
-            (!params.workspace_id || c.workspace_id === params.workspace_id),
-        )
-        .slice(0, params.limit);
-      return { changes: scoped, pending_count: 0 };
+      const time = (c: ChangeRecord) => Date.parse(c.source_time ?? c.detected_at);
+      const scoped = changes.filter((c) =>
+        params.visible_scopes.includes(c.visibility) &&
+        (!params.workspace_id || c.workspace_id === params.workspace_id) &&
+        (!params.since || time(c) >= Date.parse(params.since)) &&
+        (!params.until || time(c) < Date.parse(params.until)) &&
+        (!params.change_type || c.change_type === params.change_type) &&
+        (!params.extension || c.rel_path.toLowerCase().endsWith("." + params.extension.replace(/^\.+/, "").toLowerCase()))
+      ).sort((a, b) => time(b) - time(a));
+      return {
+        changes: scoped.slice(0, params.limit), pending_count: 0,
+        ...(params.include_total ? { total: scoped.length, file_count: new Set(scoped.map(c => c.file_id)).size } : {}),
+      };
     },
 
     async searchIndex(params: IndexSearchParams): Promise<IndexSearchResult> {

@@ -2,7 +2,7 @@ import { isProfileObservation, profileDisplayText } from "@savalet/contracts/pro
 import type { UserProfileEntry } from "@savalet/contracts";
 import { getDomainShortLabel, isDomainScope } from "./domains.ts";
 import { isLesson, matchesLesson } from "./lessons.ts";
-import { routineApplies } from "./experiences.ts";
+import { routineApplies, routineTrigger } from "./experiences.ts";
 import { exampleTopic, isCurrentInterest } from "./interests.ts";
 import { computeEntrySalience, extractAliasPair, tokenizeNormalizedText } from "./lifecycle.ts";
 
@@ -38,7 +38,7 @@ function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
     const text = preferenceText(entry);
     if (/(?:不要|不用|无需|别|不必|不|不需要|省略)(?:再)?(?:举例|举.{0,5}例子|用例子|给例子|例子|打比方|类比)|只要(?:代码|结论)|只(?:给|输出)(?:代码|结论)|\b(?:no|without) (?:examples?|analogies)\b/i.test(query) &&
         (/举例|例子|类比/.test(text) || exampleTopic(text))) return true;
-    if (entry.key.startsWith("routine_")) {
+    if (entry.key.startsWith("routine_") || (entry.category === "workflow" && routineTrigger(text) && !exampleTopic(entry.value))) {
       if (/只(?:要|给|输出|写)(?:正文|结果|结论|代码)|\b(?:code|answer) only\b/.test(query)) return true;
       const action = text.replace(/^.{2,40}?时，/, "");
       for (const match of query.matchAll(/(?:不需要|不要|不用|不必|无需|别|省略|跳过)(?:再)?(?:给出?|写|列出?|提供)?([^，。？！、,\s]{2,32})/gu)) {
@@ -51,28 +51,41 @@ function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
     if (entry.key === "behavior_brief" && /详细|深入|展开|长文|全面|逐步|一步一步/.test(query)) return true;
     if (entry.key === "behavior_natural" && /正式|文书|书面|公文|严肃/.test(query)) return true;
     if (entry.category !== "communication") return false;
-    if (/(?:用|以|只要)英[文语]|\b(?:in english|english only)\b/i.test(query) && /中文/.test(text)) return true;
-    if (/(?:用|以|只要)中文/.test(query) && /英文/.test(text)) return true;
+    const noConclusion = /(?:不要|别|不用|无需|避免)(?:再)?先(?:给出?|说|讲)结论/;
+    const conclusion = /先(?:给出?|说|讲)结论|结论先行/;
+    if (conclusion.test(query) && conclusion.test(text) && noConclusion.test(query) !== noConclusion.test(text)) return true;
+    const negative = /(?:不要|别|避免|不用|不再)(?:再)?(?:使?用)?(中文|英[文语])/;
+    const veto = query.match(negative)?.[1];
+    if (veto && !negative.test(text) && (veto === "中文" ? /中文/.test(text) : /英文|英语/.test(text))) return true;
+    const positive = query.replace(negative, "");
+    if (/(?:用|以|只要)英[文语]|\b(?:in english|english only)\b/i.test(positive) &&
+        (/中文/.test(text) && !negative.test(text) || /不要用英文/.test(text))) return true;
+    if (/(?:用|以|只要)中文/.test(positive) &&
+        (/英文/.test(text) && !negative.test(text) || /不要用中文/.test(text))) return true;
+    if (/中英(?:文)?双语/.test(query) && /用中文|用英文/.test(text)) return true;
     if (/类比|陌生概念|解释方法时/.test(text) &&
         !/讲[讲解下]|说说|解释|解读|介绍|什么|怎么|如何|理解|原理|场景|入门|区别|举例|概念|科普|explain|how to|what is/i.test(query)) return true;
   }
   if (entry.category !== "coding_style") return false;
-  const languages = /\b(?:rust|python|typescript|javascript|golang|java|kotlin|swift|ruby|csharp|php)\b/g;
-  const defaults = entry.value.toLowerCase().match(languages);
+  const languages = /(?<![a-z0-9_])(?:c\+\+|c#|cpp|csharp|go(?:lang)?|rust|python|typescript|javascript|java|kotlin|swift|ruby|php|scala|lua|dart|c)(?![a-z0-9_+#])/g;
+  const canonical = (name: string) => ({ cpp: "c++", csharp: "c#", golang: "go" } as Record<string,string>)[name] ?? name;
+  const defaults = entry.value.toLowerCase().match(languages)?.map(canonical);
   if (defaults) {
     const requested: string[] = [];
     for (const match of query.matchAll(languages)) {
       const verb = query.slice(0, match.index).trimEnd();
+      const after = query.slice(match.index + match[0].length).trimStart();
+      const language = canonical(match[0]);
       if (/(?:(?:不(?:要|再)?|别|禁止|避免)(?:使?用|写)|\b(?:no|avoid|without))$/.test(verb)) {
-        if (defaults.includes(match[0])) return true;
-      } else if (/(?:用|改成|写成|改为|只要|\bin|\buse)$/.test(verb)) {
-        requested.push(match[0]);
+        if (defaults.includes(language)) return true;
+      } else if (/(?:用|改成|写成|改为|只要|写(?:一[段份个])?|提供|生成|\bin|\buse)$/.test(verb) ||
+          /^(?:版|代码|脚本|函数|程序|实现|示例|语言|\b(?:function|snippet|implementation|code)\b)/.test(after)) {
+        requested.push(language);
       }
     }
     if (requested.length && !requested.some(language => defaults.includes(language))) return true;
-    // An external client may condense “只用 Python” to “Python 函数”.
     const named = query.match(languages);
-    if (entry.key === "preferred_language" && named?.length === 1 && !defaults.includes(named[0]!)) return true;
+    if (/^preferred_languages?$/.test(entry.key) && named?.length === 1 && !defaults.includes(canonical(named[0]!))) return true;
   }
   return /(?:不加|不要|不用|无需|不写|不要写)(?:单元)?测试|\bno tests\b/i.test(query) &&
     /测试|assert|\btests?\b/i.test(entry.value);
@@ -101,7 +114,8 @@ export function selectTaskPreferences(entries: readonly UserProfileEntry[], opti
     if (lesson && (!matchesLesson(entry, query) ||
         (entry.scope.startsWith("ws:") && options.workspaceScope !== entry.scope) ||
         (entry.key.startsWith("decision_") && !entry.scope.startsWith("ws:")))) continue;
-    const routine = entry.category === "workflow" && entry.key.startsWith("routine_");
+    const routine = (entry.category === "workflow" && (entry.key.startsWith("routine_") || (!!routineTrigger(entry.value) && !exampleTopic(entry.value)))) ||
+      (entry.category === "communication" && /(?:分享|演讲|汇报|讲座|交流会|讨论会)$/.test(routineTrigger(entry.value) ?? ""));
     if (routine && !routineApplies(entry.value, query, entry.label)) continue;
     const topic = entry.category === "workflow" ? exampleTopic(entry.value)
       : entry.category === "communication" ? entry.value.match(/^(?:讲解?|解释|讨论)([^，。]{2,30}?)时[，, ]*(?:我)?(?:习惯|喜欢|偏好)?用.+(?:举例|例子|类比)/u)?.[1]

@@ -32,6 +32,10 @@ pub const DEFAULT_MAX_EMBED_CHUNKS_PER_FILE: usize = 48;
 pub const LOCAL_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
 /// 用户明确二次确认全量向量化（`code-aware`）时的单文件安全上限，避免异常超大文件无限扣费。
 pub const HARD_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
+// A refresh may keep serving an unchanged snapshot until its atomic replacement.
+const CURRENT_CHUNK: &str = "(f.index_state = 'indexed' OR
+    (f.index_state = 'pending' AND f.indexed_at IS NOT NULL AND f.content_hash = c.content_hash
+     AND f.workspace_id = c.workspace_id AND f.rel_path = c.rel_path))";
 /// 稠密语义向量（维度 >= 384，如 qwen3-embedding:0.6b 1024d）的最低余弦阈值，抑制库外无关问句假阳性。
 const DENSE_VECTOR_MIN_COSINE: f32 = 0.38;
 
@@ -387,6 +391,30 @@ impl SqliteIndex {
         }
         *settings = guard;
         Ok(applied)
+    }
+
+    /// Older manual splitting dropped entire lines containing an inline separator.
+    /// Queue existing indexes once. The ordinary incremental scan checks the source
+    /// again, and keeps unchanged chunks available until the replacement is ready.
+    pub fn schedule_chunk_repair(&self, workspace_id: &str) -> Result<(), IndexError> {
+        let cfg = self.effective_chunking(workspace_id);
+        if cfg.smart_chunk || cfg.chunk_separator.trim().is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.catalog.conn()?;
+        let tx = conn.transaction()?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO chunk_migrations(workspace_id, version) VALUES (?1, 1)",
+            [workspace_id],
+        )? > 0 {
+            tx.execute(
+                "UPDATE files SET index_state = 'pending' WHERE workspace_id = ?1
+                 AND index_state = 'indexed' AND processing_depth <> 'catalog-only'",
+                [workspace_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn effective_chunking(&self, workspace_id: &str) -> ChunkingConfig {
@@ -771,6 +799,7 @@ impl SqliteIndex {
         workspace_id: Option<&str>,
         fts_query: &str,
         limit: u32,
+        doc_cap: u32,
     ) -> Result<Vec<ChunkRow>, IndexError> {
         let mut sql = format!(
             "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
@@ -780,7 +809,7 @@ impl SqliteIndex {
              JOIN chunks c ON c.id = chunk_fts.rowid
              JOIN files f ON f.file_id = c.file_id
              WHERE chunk_fts MATCH ?1
-               AND f.index_state = 'indexed'
+               AND {CURRENT_CHUNK}
                AND f.visibility IN ({})",
             placeholders(visible_scopes.len())
         );
@@ -796,16 +825,24 @@ impl SqliteIndex {
             sql.push_str(" AND f.workspace_id = ?");
             values.push(Value::Text(workspace_id.to_string()));
         }
-        sql.push_str(" ORDER BY bm25(chunk_fts) ASC, c.id ASC LIMIT ?");
-        values.push(Value::Integer(i64::from(limit)));
-
         let conn = self.catalog.read_conn()?;
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values.iter()), row_to_chunk)?;
-
-        let mut hits = Vec::new();
-        for row in rows {
-            hits.push(row?);
+        let snapshot = conn.unchecked_transaction()?;
+        let page = |sql: &str, mut values: Vec<Value>| -> Result<Vec<ChunkRow>, IndexError> {
+            values.push(Value::Integer(i64::from(limit)));
+            let mut stmt = snapshot.prepare(&format!("{sql} ORDER BY bm25(chunk_fts), c.id LIMIT ?"))?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), row_to_chunk)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        };
+        let mut hits = page(&sql, values.clone())?;
+        // When a long document consumes the whole window, growing LIMIT by a
+        // constant still misses short amendments. Refill once from other documents.
+        if doc_cap > 0 && hits.len() == limit as usize {
+            let seen: HashSet<_> = hits.iter().map(|h| &h.doc_id).collect();
+            if seen.len() * (doc_cap as usize) < limit as usize {
+                sql.push_str(&format!(" AND c.doc_id NOT IN ({})", placeholders(seen.len())));
+                values.extend(seen.into_iter().cloned().map(Value::Text));
+                hits.extend(page(&sql, values)?);
+            }
         }
         Ok(hits)
     }
@@ -855,7 +892,7 @@ impl SqliteIndex {
                       JOIN chunk_vectors v ON v.chunk_id = c.id"
         };
         let mut from = format!(
-            " FROM {sources} WHERE f.index_state = 'indexed'
+            " FROM {sources} WHERE {CURRENT_CHUNK}
                 AND f.workspace_id NOT IN (SELECT workspace_id FROM vector_exclusions)
                 AND {scope} AND v.dim = ?"
         );
@@ -995,13 +1032,13 @@ impl SqliteIndex {
     ) -> Result<Vec<ChunkRow>, IndexError> {
         let fetch_limit = (limit.saturating_mul(3)).clamp(24, 60);
         let mut raw_hits = if let Some(strong_expr) = &relaxed.strong_fts_expr {
-            self.search_lexical(visible_scopes, workspace_id, strong_expr, fetch_limit)?
+            self.search_lexical(visible_scopes, workspace_id, strong_expr, fetch_limit, 0)?
         } else {
             Vec::new()
         };
         if raw_hits.len() < limit as usize && relaxed.strong_fts_expr.as_deref() != Some(relaxed.fts_expr.as_str()) {
             let seen: HashSet<i64> = raw_hits.iter().map(|c| c.chunk_id).collect();
-            let extra = self.search_lexical(visible_scopes, workspace_id, &relaxed.fts_expr, fetch_limit)?;
+            let extra = self.search_lexical(visible_scopes, workspace_id, &relaxed.fts_expr, fetch_limit, 0)?;
             for row in extra {
                 if !seen.contains(&row.chunk_id) {
                     raw_hits.push(row);
@@ -1290,7 +1327,7 @@ impl SqliteIndex {
                FROM requested r JOIN chunks c ON c.id = r.chunk_id JOIN files f ON f.file_id = c.file_id
                WHERE c.file_id = r.file_id AND c.content_hash = r.content_hash AND c.workspace_id = r.workspace_id
                  AND f.workspace_id = r.workspace_id AND f.content_hash = r.content_hash
-                 AND f.visibility = r.visibility AND f.index_state = 'indexed'
+                 AND f.visibility = r.visibility AND {CURRENT_CHUNK}
              )
              SELECT a.id, n.id, n.start_line, n.text
              FROM anchors a CROSS JOIN chunks n
@@ -1573,13 +1610,15 @@ impl SearchEngine for SqliteIndex {
         }
 
         let top_k = top_k.min(50);
-        let candidate_limit = (top_k * 3).max(12);
+        // Reserve room for other documents before applying the per-document cap.
+        let diversify = options.max_chunks_per_doc > 0 && options.max_chunks_per_doc < top_k;
+        let candidate_limit = (top_k * 3).max(if diversify { 32 } else { 12 });
 
         let run_lexical = |limit: u32| -> Result<Vec<ChunkRow>, IndexError> {
             // 第一阶段：严格短语 AND 词法检索（最高精度）。
             let mut lexical = match build_fts_query(query) {
                 Some(fts_query) => {
-                    self.search_lexical(visible_scopes, workspace_id, &fts_query, limit)?
+                    self.search_lexical(visible_scopes, workspace_id, &fts_query, limit, options.max_chunks_per_doc.min(top_k))?
                 }
                 None => Vec::new(),
             };
@@ -1822,7 +1861,12 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
     // 使用内存临时区，避免在存量大型索引库上建索引或排序时受宿主机 %TEMP% 权限/杀软文件锁干扰导致 SQLITE_CANTOPEN。
     conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS chunks (
+        "CREATE TABLE IF NOT EXISTS chunk_migrations (
+            workspace_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            PRIMARY KEY(workspace_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS chunks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             file_id TEXT NOT NULL,
             doc_id TEXT NOT NULL,
@@ -2124,6 +2168,55 @@ mod tests {
                 article_path,
             }
         }
+    }
+
+    #[test]
+    fn refresh_reuses_only_unchanged_chunks_and_repairs_old_separators_once() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let ws = &fixture.public_ws;
+        let id = &ws.workspace_id;
+        let catalog = &fixture.catalog;
+        fixture.index.schedule_chunk_repair(id).unwrap();
+        assert!(catalog.list_pending_files(id).unwrap().is_empty());
+        let index = fixture.index.with_chunking_config(ChunkingConfig {
+            smart_chunk: false, chunk_separator: "---".into(), ..Default::default()
+        });
+        let hits = || index.search(&[ws.visibility.clone()], Some(id), "Tarjan", SearchMode::Lexical, 5).unwrap();
+        index.schedule_chunk_repair(id).unwrap();
+        let pending = catalog.list_pending_files(id).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(!hits().is_empty());
+        index.index_file(ws, &pending[0]).unwrap();
+        index.schedule_chunk_repair(id).unwrap();
+        assert!(catalog.list_pending_files(id).unwrap().is_empty());
+
+        catalog.scan_workspace_detailed(ws, ScanMode::Full).unwrap();
+        assert!(!hits().is_empty());
+        std::fs::write(&fixture.article_path, "# Replaced\nnew document").unwrap();
+        catalog.scan_workspace_detailed(ws, ScanMode::Full).unwrap();
+        assert!(hits().is_empty());
+    }
+
+    #[test]
+    fn one_long_document_cannot_hide_a_short_amendment() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let ws = &fixture.public_ws;
+        let index = fixture.index.with_chunking_config(ChunkingConfig {
+            smart_chunk: false, chunk_separator: "---".into(), chunk_overlap_chars: 0,
+            ..Default::default()
+        });
+        let clauses = (0..80).map(|n| format!("settlement {n}")).collect::<Vec<_>>();
+        write(&ws.root_path.join("archive.md"), &clauses.join("\n---\n"));
+        write(&ws.root_path.join("revision.md"), &format!("settlement {}", "changed ".repeat(40)));
+        let pending = fixture.catalog.scan_workspace_detailed(ws, ScanMode::Incremental).unwrap();
+        for file in &pending.changed_files {
+            index.index_file(ws, file).unwrap();
+        }
+        let scopes = [ws.visibility.clone()];
+        let all = index.search_detailed(&scopes, Some(&ws.workspace_id), "settlement",
+            SearchMode::Lexical, 4, &SearchOptions { max_chunks_per_doc: 1, ..Default::default() }).unwrap();
+        assert_eq!(all.hits.len(), 2);
+        assert!(all.hits.iter().any(|h| h.locator.path.as_deref() == Some("revision.md")));
     }
 
     #[test]
@@ -2986,7 +3079,7 @@ mod tests {
         scan_and_index(&fixture.catalog, &fixture.index, &fixture.public_ws);
         let mut chunks = fixture
             .index
-            .search_lexical(&["blog-public".to_string()], None, "orbit", 10)
+            .search_lexical(&["blog-public".to_string()], None, "orbit", 10, 0)
             .unwrap();
         chunks.sort_by_key(|chunk| (chunk.rel_path.clone(), chunk.start_line));
         assert_eq!(chunks.len(), 3);

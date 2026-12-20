@@ -2,8 +2,8 @@
 use crate::{config::RuntimeConfig, daemon::Daemon, extension::Extension};
 use regex::Regex;
 use savalet_protocol::{
-    ChunkingConfig, EmbeddingRuntime, IPC_PROTOCOL_VERSION, IndexSearchParams, IndexSearchResult,
-    IpcRequest, SearchMode, WorkspaceIndexOverride,
+    ChunkingConfig, EmbeddingRuntime, Evidence, IPC_PROTOCOL_VERSION, IndexSearchParams,
+    IndexSearchResult, IpcRequest, SearchMode, WorkspaceIndexOverride,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -330,7 +330,7 @@ impl Core {
             workspace_id: p.workspace_id.clone(),
             query: q.into(),
             mode: p.mode.unwrap_or(SearchMode::Hybrid),
-            top_k: n,
+            top_k: (n * 2).max(6),
             adjacent_chunks: Some(0),
             rrf_vector_weight: None,
             vector_min_score: None,
@@ -346,6 +346,13 @@ impl Core {
         let result: IndexSearchResult =
             serde_json::from_value(result.result.ok_or("SEARCH_FAILED")?)
                 .map_err(|_| "SEARCH_FAILED")?;
+        let mut hits = result.hits;
+        hits.retain(|ev| {
+            ev.locator.workspace_id.as_deref().is_some_and(|ws| {
+                permitted(ws, &ev.visibility) && p.workspace_id.as_deref().is_none_or(|w| w == ws)
+            })
+        });
+        prefer_current(q, &mut hits);
         let mut rendered = String::new();
         let mut out = Vec::new();
         let (profile, mut truncated) = if p.include_profile == Some(true) {
@@ -357,14 +364,8 @@ impl Core {
             rendered.push_str(&profile);
             rendered.push('\n')
         }
-        for ev in result.hits {
-            let Some(ws) = ev.locator.workspace_id.as_deref() else {
-                continue;
-            };
-            if !permitted(ws, &ev.visibility) || p.workspace_id.as_deref().is_some_and(|w| w != ws)
-            {
-                continue;
-            }
+        for ev in hits.into_iter().take(n as usize) {
+            let ws = ev.locator.workspace_id.as_deref();
             let title = clip(&clean(&ev.title), 180);
             let path = ev.locator.path.as_deref().map(clean);
             let header = format!(
@@ -453,6 +454,79 @@ pub(crate) fn clean(text: &str) -> String {
             "<redacted-path>",
         )
         .into_owned()
+}
+
+// Like contracts/evidence-order, compare explicit version markers only inside
+// an authorized document family. Keep historical queries in retrieval order.
+fn prefer_current(query: &str, hits: &mut [Evidence]) {
+    static HISTORY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            "(?i)历史|之前版本|旧版|原版|废止|对比|historical|original version|previous|compare",
+        )
+        .unwrap()
+    });
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)现行版本|当前生效|现行有效|current version|status\s*[:：]\s*active")
+            .unwrap()
+    });
+    static OLD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)已废止|已作废|已被.{1,20}替代|\bsuperseded\b|\bobsolete\b").unwrap()
+    });
+    static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:旧案|旧版|修订版?|现行版?|原版)?[ ()（）_-]*(?:v?\d+(?:\.\d+)*)?(?:\.[a-z]+)?$").unwrap()
+    });
+    if hits.len() < 2 || HISTORY.is_match(query) {
+        return;
+    }
+    let header = |ev: &Evidence| format!("{}\n{}", ev.title, clip(&ev.text, 160));
+    let family = |ev: &Evidence| {
+        let title = ev
+            .text
+            .lines()
+            .next()
+            .and_then(|s| s.strip_prefix("# "))
+            .unwrap_or(&ev.title);
+        SUFFIX.replace(title.trim(), "").trim().to_lowercase()
+    };
+    for i in 0..hits.len() {
+        let h = header(&hits[i]);
+        if !OLD.is_match(&h) || STATUS.is_match(&h) {
+            continue;
+        }
+        let key = family(&hits[i]);
+        if key.chars().count() < 2 {
+            continue;
+        }
+        if let Some(j) = (i + 1..hits.len()).find(|&j| {
+            hits[j].visibility == hits[i].visibility
+                && hits[j].locator.workspace_id == hits[i].locator.workspace_id
+                && STATUS.is_match(&header(&hits[j]))
+                && family(&hits[j]) == key
+        }) {
+            hits.swap(i, j);
+        }
+    }
+}
+
+fn conflicts_with_language(query: &str, value: &str) -> bool {
+    // Use ASCII boundaries so Chinese prose next to a language name is supported.
+    static LANGUAGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[^a-z0-9_])(c\+\+|cpp|c#|csharp|golang|go|rust|python|typescript|javascript|java|kotlin|swift|ruby|php|scala|lua|dart|c)(?:$|[^a-z0-9_+#])").unwrap()
+    });
+    let parse = |s: &str| {
+        LANGUAGE
+            .captures_iter(s)
+            .map(|m| match &m[1] {
+                "cpp" => "c++".to_string(),
+                "csharp" => "c#".to_string(),
+                "golang" => "go".to_string(),
+                lang => lang.to_string(),
+            })
+            .collect::<HashSet<_>>()
+    };
+    let requested = parse(query);
+    let defaults = parse(value);
+    !requested.is_empty() && !defaults.is_empty() && requested.is_disjoint(&defaults)
 }
 
 // A conservative subset of profile-user/task-profile for the standalone binary.
@@ -592,11 +666,28 @@ fn select_preferences(
         {
             continue;
         }
+        let presentation = ["技术分享", "技术汇报", "做演讲", "做报告", "技术交流会"]
+            .iter()
+            .any(|s| value.starts_with(s) || value.starts_with(&format!("做{s}")));
+        if presentation
+            && !mentions(&[
+                "分享",
+                "汇报",
+                "演讲",
+                "讲座",
+                "交流会",
+                "开场白",
+                "幻灯片",
+                "演示文稿",
+            ])
+        {
+            continue;
+        }
         let rank = match entry["category"].as_str() {
             Some("constraint") => 4,
             Some("communication") => 3,
             Some("coding_style") if coding || local => 2,
-            Some("workflow") if local || pinned => 1,
+            Some("workflow") if local || pinned || presentation => 1,
             _ => continue,
         };
         let lower = value.to_lowercase();
@@ -615,27 +706,8 @@ fn select_preferences(
         {
             continue;
         }
-        if rank == 2 {
-            let languages = [
-                "python",
-                "typescript",
-                "javascript",
-                "rust",
-                "golang",
-                "java",
-                "swift",
-                "kotlin",
-            ];
-            if languages.iter().any(|lang| lower.contains(lang))
-                && languages.iter().any(|lang| {
-                    (q.contains(&format!("用{lang}"))
-                        || q.contains(&format!("用 {lang}"))
-                        || q.contains(&format!("in {lang}")))
-                        && !lower.contains(lang)
-                })
-            {
-                continue;
-            }
+        if rank == 2 && conflicts_with_language(&q, &lower) {
+            continue;
         }
         let text = clean(value);
         if text.contains("<redacted-") {
@@ -685,6 +757,52 @@ mod tests {
         ] {
             assert!(clean(text).contains("<redacted-"), "{text}");
         }
+    }
+
+    #[test]
+    fn current_sibling_precedes_obsolete_source_only_for_current_queries() {
+        let hit = |workspace: &str, title: &str, status: &str| -> Evidence {
+            serde_json::from_value(json!({
+                "evidence_id": title, "doc_id": title, "source_type":"note", "source_id":title,
+                "title":title, "locator":{"workspace_id":workspace}, "visibility":"ws:notes",
+                "text":format!("# {title}\n{status}"),"content_version":"v1"
+            }))
+            .unwrap()
+        };
+        let mut hits = vec![
+            hit("a", "票务规则旧版", "已废止"),
+            hit("b", "票务规则修订", "现行版本"),
+            hit("a", "票务规则修订", "现行版本"),
+        ];
+        prefer_current("旧版票价", &mut hits);
+        assert_eq!(hits[0].title, "票务规则旧版");
+        prefer_current("票价是多少？请标明原文行号", &mut hits);
+        assert_eq!(hits[0].title, "票务规则修订");
+        assert_eq!(hits[0].locator.workspace_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn coding_and_presentation_preferences_respect_the_current_task() {
+        let item = |category: &str, value: &str| {
+            json!({
+                "user_id":"owner", "visibility":"owner-private", "origin":"explicit", "scope":"global",
+                "status":"active", "category":category, "value":value
+            })
+        };
+        let store = json!({"user_id":"owner","entries":[item("coding_style", "默认用 Python"),
+            item("workflow", "做技术分享时，先演示再解释")]});
+        let pick = |q: &str| select_preferences(&store, q, None, 500).unwrap().0;
+        assert!(pick("写代码实现求和").contains("Python"));
+        for q in [
+            "写一个 Rust 函数",
+            "请用 C++ 实现",
+            "用 Go 实现",
+            "解释光合作用",
+        ] {
+            assert!(pick(q).is_empty(), "{q}");
+        }
+        assert!(pick("为明天的演讲写开场白").contains("先演示"));
+        assert!(!conflicts_with_language("用 go 实现", "golang"));
     }
 
     #[test]

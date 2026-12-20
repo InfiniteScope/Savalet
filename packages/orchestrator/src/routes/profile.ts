@@ -290,10 +290,7 @@ export async function handleCorpusProfile(
   }
 
   const reasoning = sanitizeReasoning(response.reasoning);
-  const parsed = parseModelAnswer(
-    response.text,
-    evidences.map((evidence) => evidence.evidence_id),
-  );
+  const parsed = parseModelAnswer(response.text);
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");
     return {

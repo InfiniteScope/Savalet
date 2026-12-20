@@ -40,9 +40,13 @@ export function parseRoutine(text: string): ProgrammaticCandidate | null {
   };
 }
 
+export function routineTrigger(value: string): string | undefined {
+  return value.trim().match(/^(?:以后|今后|每次|平时|我习惯在)?([^，,。！？\n]{2,40}?)(?:的时候|时)[，, ]+/u)?.[1];
+}
+
 /** Match the situation, not words in the preferred answer or a personal reason. */
 export function routineApplies(value: string, query: string, label?: string): boolean {
-  const trigger = (value.match(/^(.{2,40}?)时，/)?.[1] ?? label)?.trim().toLowerCase();
+  const trigger = (routineTrigger(value) ?? label)?.trim().toLowerCase();
   if (!trigger) return false;
   // A shared object doesn't imply a shared task (write vs review code).
   const canonical = canonicalTrigger(trigger);
@@ -51,6 +55,10 @@ export function routineApplies(value: string, query: string, label?: string): bo
     return practice !== null && practice === practiceFor(query);
   }
   const topic = trigger.replace(/^(?:帮我|给我|讨论|解释|阅读|写作|设计|修改|整理|处理|分析|编写|做|写|读|看)/, "").trim();
+  if (/^(?:准备|进行|参加)?(?:技术|学术|组内|内部)?(?:分享|报告|演讲|汇报|交流会|分享会|讨论会|讲座|演示)$/.test(topic)) {
+    return /(?:技术|学术|组内|内部)(?:分享|演讲|报告|交流)|分享会|演讲稿|发言稿|演示文稿|讲稿|答辩|组会|路演|汇报|开场白|演讲|\b(?:presentation|slides?|keynote|talk)\b/i.test(query)
+      && !/婚礼|生日|晚会|婚庆|祝酒/.test(query);
+  }
   if (query.includes(trigger) || (topic.length >= 2 && query.includes(topic))) return true;
   if (/^(?:代码审查|代码评审|审查代码|review 代码)$/.test(topic)) return /代码审查|代码评审|(?:审查|评审)(?:这段)?代码|代码走查|review\b/.test(query);
   return topic === "代码" && /写(?:一个|个|一段)?(?:函数|脚本|程序)|实现(?:一个)?函数/.test(query);

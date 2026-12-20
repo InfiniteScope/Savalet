@@ -28,7 +28,7 @@ export function orderEvidence(query: string, hits: readonly Evidence[]): Evidenc
   const result = [...hits];
   const literal = exactReference(query);
   if (literal) return result.sort((a,b) => Number(containsReference(b,literal)) - Number(containsReference(a,literal)));
-  if (/历史|之前版本|旧版|原版|废止|原文|对比|historical|original|previous|compare/iu.test(query)) return result;
+  if (/历史|之前版本|旧版|原版|废止|对比|historical|original version|previous|compare/iu.test(query)) return result;
   const states = hits.map(version);
   if (!states.includes(1) || !states.includes(-1)) return result;
   const family = (hit: Evidence) => {

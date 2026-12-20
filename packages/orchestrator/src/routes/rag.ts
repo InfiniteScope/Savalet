@@ -14,8 +14,10 @@ import {
 } from "../profile-context.ts";
 import { assessEvidenceCalibration, buildCalibrationGuidance } from "../calibration.ts";
 import { renderEvidenceAnnotations } from "../evidence-annotations.ts";
+import { distinctEvidenceWindows, evidenceWindow } from "../evidence-window.ts";
 import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import { buildTemporalVersionCue, enrichEvidenceTimestamps } from "../temporal-context.ts";
+import { asksForContactValue, baseFieldLabel, inspectSmallScope, labelledFact, localFactQuestion, promptCitations } from "../local-facts.ts";
 import { reviewAnswer, parseModelAnswer } from "../review.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
@@ -330,6 +332,8 @@ async function generateConversationalAnswer(
 export function buildSearchQuery(message: string): string {
   const original = typeof message === "string" ? message.trim() : "";
   let cleaned = original
+    .replace(/(?:[？?。；;]\s*)(?:请|只|附|标明|给出|说明).*(?:行号|出处|来源|原文|回答|标点|格式|摘录).*$/u, "")
+    .replace(/(?:是(?:谁|多少|几号|哪天|多久)|在哪(?:里|儿)?|有多少)(?=[？?。！!\s]*$)/u, "")
     .replace(/^(?:请问|请|麻烦你?|帮我|给我|替我|我想|想|能不能|可以帮我|可以|你能|你帮我|你给我)+/g, " ")
     .replace(/(?:给我|帮我|替我|麻烦你|请问|告诉我|介绍一下|介绍下|讲解一下|讲讲|说说|聊聊|看看|查一下|查一查|查查|搜一下|搜一搜|搜搜|上网|联网|网上|全网|互联网)/g, " ")
     .replace(/(这篇文章|该文章|这个文件|该文件|这个函数|这个模块|这段代码|这个类|这篇|这个)/g, " ")
@@ -420,6 +424,7 @@ export async function handleLocalRag(
   const effectiveTopK = Math.max(1, Math.min(30, Math.floor(ragCfg?.top_k ?? 6)));
   const effectiveMode = ragCfg?.search_mode ?? "hybrid";
   const baseSearchQuery = buildSearchQuery(ctx.message);
+  const factQuestion = localFactQuestion(ctx);
   const reference = exactReference(baseSearchQuery);
   const effectiveAdjacent = Math.max(0, Math.min(3, Math.floor(ragCfg?.adjacent_chunks ?? 0)));
   const effectiveVectorWeight = ragCfg?.rrf_vector_weight;
@@ -476,14 +481,20 @@ export async function handleLocalRag(
             ? { max_chunks_per_doc: effectivePerDocCap }
             : {}),
         };
-        return searchWithReference(deps.ipc, params, reference, effectiveTopK);
+        const result = await searchWithReference(deps.ipc, params, reference, effectiveTopK);
+        if (!factQuestion || result.hits?.length || reference || effectiveMode === "vector") return result;
+        const key = baseFieldLabel(baseSearchQuery);
+        if (!key) return result;
+        const retry = await deps.ipc.searchIndex({ ...params, mode: "lexical", query: key });
+        return { ...retry, hits: retry.hits.filter(hit => isEvidenceLike(hit) && labelledFact(baseSearchQuery, [hit])) };
       },
     );
     hits = (Array.isArray(result.hits) ? result.hits : []).filter(
       (evidence): evidence is Evidence =>
         isEvidenceLike(evidence) &&
         evidence.source_type !== "web" &&
-        scopes.includes(evidence.visibility),
+        scopes.includes(evidence.visibility) &&
+        (!workspaceId || evidence.locator.workspace_id === workspaceId),
     );
   } catch (error) {
     warnings.push(`SEARCH_FAILED:${safeLabel(errorCode(error))}`);
@@ -590,7 +601,8 @@ export async function handleLocalRag(
       );
       const read = slice.evidence;
       if (isEvidenceLike(read) && read.source_type !== "web" &&
-          read.doc_id === primary.doc_id && scopes.includes(read.visibility) &&
+          read.doc_id === primary.doc_id && read.visibility === primary.visibility &&
+          (!workspaceId || read.locator.workspace_id === workspaceId) && scopes.includes(read.visibility) &&
           !ordered.some(hit => repeatsHit(read, hit))) {
         collected.set(read.evidence_id, read);
       }
@@ -600,7 +612,7 @@ export async function handleLocalRag(
   }
 
   const promptEvidenceCap = Math.min(30, Math.max(MAX_PROMPT_EVIDENCE, effectiveTopK));
-  const evidences = [...collected.values()].slice(0, promptEvidenceCap);
+  let evidences = distinctEvidenceWindows([...collected.values()].slice(0, promptEvidenceCap));
   // The slice is a follow-up read and has no retrieval score of its own.
   const calibration = assessEvidenceCalibration(baseSearchQuery, ordered.slice(0, promptEvidenceCap));
   const { checkpointPrefix, history, attachmentsSuffix } = buildSessionHistoryEnvelopeParts(ctx);
@@ -639,7 +651,7 @@ export async function handleLocalRag(
   }
   // Only reject a single missing, structured field. Leave partial answers,
   // redactions, unusual number formats and attachments to the grounded reader.
-  if (strictGrounding && !attachmentsSuffix.length && !/[和及与、]|还有|同时|以及|谁|几点|\band\b/i.test(ctx.message)) {
+  if (strictGrounding && !attachmentsSuffix.length && asksForContactValue(ctx.message)) {
     const field = [
       { name: "电话号码", wanted: /(?:电话(?:号码)?|手机号(?:码)?|phone number)/i,
         format: /\d(?:[\s().+*-]*\d){2,}|[零一二三四五六七八九〇幺]{3,}|\*{3,}/ },
@@ -661,17 +673,33 @@ export async function handleLocalRag(
     };
   }
 
-  const canEscalate = !literalHit && canAutoEscalateToWork(ctx, deps);
-  const capabilityNotes = canEscalate ? await loadCapabilityNotes(ctx, deps) : [];
+  const hasField = factQuestion && labelledFact(baseSearchQuery, evidences);
+  // A high relevance score cannot prove a question is fully answered. Keep the
+  // Work handoff for missing evidence even on apparently simple questions.
+  const considerWork = !literalHit && canAutoEscalateToWork(ctx, deps);
+  const readSmallFile = (docId: string) => traceStep(deps, {
+    tool_name: "ipc.sliceDocument",
+    label: "核对短文档全文",
+    summary: docId,
+    result_summary: value => value.truncated || value.next_cursor ? "只读到部分内容" : "已读取可用切片",
+  }, () => deps.ipc.sliceDocument({ doc_id: docId, visible_scopes: scopes, start_line: 1, end_line: 180 }));
+  const snapshot = considerWork && factQuestion && workspaceId
+    ? await inspectSmallScope(deps.ipc, workspaceId, scopes, evidences,
+        hasField || calibration.level === "strong" ? undefined : readSmallFile)
+    : undefined;
+  if (snapshot) evidences = snapshot.hits;
+  const canEscalate = considerWork && !snapshot?.complete;
+  const capabilityNotes = canEscalate && !factQuestion ? await loadCapabilityNotes(ctx, deps) : [];
   const [temporalEvidences, { block: annotationBlock, hasCorrection }] = await Promise.all([
     enrichEvidenceTimestamps(ctx, deps, evidences),
     renderEvidenceAnnotations(ctx, deps, evidences),
   ]);
   const temporalCue = buildTemporalVersionCue(temporalEvidences, hasCorrection);
-  const calibrationCue = buildCalibrationGuidance(calibration, strictGrounding);
+  const calibrationCue = hasField ? "" : buildCalibrationGuidance(calibration, strictGrounding);
+  const citations = promptCitations(temporalEvidences);
   const evidenceBlock = strictGrounding
-    ? `证据列表：\n${formatEvidenceList(temporalEvidences, ctx.message, promptEvidenceCap)}`
-    : `以下是知识库自动召回的候选参考片段（可能包含无关噪声；仅采纳真正有助于回答当前问题的片段并用 [ev_xxx] 标注，无关或牵强的片段请直接静默忽略）：\n${formatEvidenceList(temporalEvidences, ctx.message, promptEvidenceCap)}`;
+    ? `证据列表：\n${formatEvidenceList(citations.records, ctx.message, promptEvidenceCap)}`
+    : `以下是知识库自动召回的候选参考片段（可能包含无关噪声；仅采纳真正有助于回答当前问题的片段并用 [ev_xxx] 标注，无关或牵强的片段请直接静默忽略）：\n${formatEvidenceList(citations.records, ctx.message, promptEvidenceCap)}`;
   const envelope: PromptEnvelope = {
     stable_prefix: [
       ...buildSystemRules(ctx.viewer.role, { strict_grounding: strictGrounding }),
@@ -684,11 +712,21 @@ export async function handleLocalRag(
       ...ownerProfile.domain_suffix,
       ...attachmentsSuffix,
       ...capabilityNotes,
-      ...conceptGuidance(ctx, deps),
+      ...(hasField ? ["用户问的是当前资料里同名字段的值。先给出记录值和出处，保留原单位与限定。不推断聊天者身份。"] : conceptGuidance(ctx, deps)),
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,
-      "核对文档生效状态、适用范围与原文。明确废止版本不得用来证明现行规则。若资料只涉及背景且不含所问事实，直接说明缺失，不附背景引用。不同事实分别引用对应片段。",
+      ...(hasField && strictGrounding && citations.records.length === 1
+        ? ["若该字段有值，原样复制唯一可用的出处标记 [" + citations.records[0]!.evidence_id + "]。"]
+        : []),
+      "先读现有片段。能回答就直接回答，只标注支持相应事实的编号。资料只有背景时，说明缺失，不附背景引用。明确废止版本不能证明现行规则。",
+      ...(factQuestion ? ["如果所问事实查不到，只指出缺失的那一项，不列旁证或无关信息，不引用。若原文明确写了否定结论，则照常回答并引用。"] : []),
+      ...(/(?:标明|给出|附上?|注明|标注).{0,5}行号/.test(ctx.message) ? ["按片段的起始行号和实际换行，给出包含答案的确切行号。"] : []),
+      ...(snapshot?.complete ? ["当前范围已读完。缺少该字段时用一句话说明，不重复检索。"] : []),
+      ...(snapshot && !snapshot.complete
+        ? ["目录中仅有这一份文件，已查过可用切片，无法确认收录了完整原文。缺少依据时说明当前资料未提及，不重复列目录。"]
+        : []),
+      ...(canEscalate ? ["只在必须补读缺少的原文或有其他操作时切换 Work。不要为重复核对同一事实去查目录。"] : []),
       ...(calibrationCue ? [calibrationCue] : []),
       ...(annotationBlock ? [annotationBlock] : []),
       ...(temporalCue ? [temporalCue] : []),
@@ -717,11 +755,7 @@ export async function handleLocalRag(
   }
 
   const reasoning = sanitizeReasoning(response.reasoning);
-  const parsed = parseModelAnswer(
-    response.text,
-    evidences.map((evidence) => evidence.evidence_id),
-    { allowFallback: strictGrounding },
-  );
+  const parsed = parseModelAnswer(citations.restore(response.text));
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");
     return {
@@ -734,19 +768,42 @@ export async function handleLocalRag(
     };
   }
 
+  // Format-only answers may intentionally omit markers. Attribute only a unique
+  // verbatim excerpt, never a rank, a paraphrase or a generic yes/no.
+  if (!parsed.evidence_ids.length && factQuestion) {
+    const quote = parsed.text.trim().replace(/^[“「『"']|[”」』"'。.!！]+$/gu, "").trim();
+    if (quote.length >= 3 && !/^(?:不知道|不确定|没有|未找到|无法|不清楚)/.test(quote)) {
+      const matches = evidences.filter(hit => hit.text.includes(quote));
+      if (matches.length === 1) parsed.evidence_ids.push(matches[0]!.evidence_id);
+    }
+  }
+  // The answer may cite an adjacent line. Review and display precisely the
+  // redacted window and range supplied to the model, not just the anchor title.
+  const displayed = evidences.map(hit => {
+    if (!hit.context_before && !hit.context_after) return hit;
+    const window = evidenceWindow(hit, ctx.message);
+    return { ...hit, text: window.text, locator: {
+      ...hit.locator,
+      ...(window.hasBefore && hit.context_start_line ? { start_line: hit.context_start_line } : {}),
+      ...(window.hasAfter && hit.context_end_line ? { end_line: hit.context_end_line } : {}),
+    } };
+  });
   const review = reviewAnswer({
     text: parsed.text,
     route: "LOCAL_RAG",
     claimed_evidence_ids: parsed.evidence_ids,
-    collected_evidence: evidences,
+    collected_evidence: displayed,
+    single_fact: factQuestion,
     visible_scopes: scopes,
   });
   return {
-    text: review.text,
+    text: factQuestion && /(?:只(?:要|答|回答|输出)(?:地点|名称|名字|数值|答案|结果|原文)|不加任何|不要标点|不要.*引用)/.test(ctx.message)
+      ? review.text.replace(/\[ev_[A-Za-z0-9_-]+\]/g, "").trim()
+      : review.text,
     calibration,
     evidence_ids: review.evidence_ids,
     ...(review.evidence_ids.length > 0
-      ? { evidences: buildEvidenceSummaries(evidences, review.evidence_ids, scopes, "LOCAL_RAG") }
+      ? { evidences: buildEvidenceSummaries(displayed, review.evidence_ids, scopes, "LOCAL_RAG") }
       : {}),
     ...(reasoning.length > 0 ? { reasoning } : {}),
     content_version: versionFor(review.evidence_ids, evidences, "none"),

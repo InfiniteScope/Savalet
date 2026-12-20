@@ -687,3 +687,56 @@ test("createResilientSavaletdClient falls back on network failure but never bypa
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("offline metadata counts include older changes and deduplicate files before LIMIT", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-history-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(dir);
+  const db = new DatabaseSync(sqlite_path);
+  try {
+    for (let n = 1; n <= 25; n++) {
+      db.prepare("INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "new_" + n, "ws_notes", "f_priv", "notes/harness.PDF", "modified", null, "hash",
+        "2027-01-01T00:00:00Z", "2027-01-02T00:00:00Z", "ws:notes");
+    }
+  } finally { db.close(); }
+  const ipc = createSqliteReadonlySavaletdClient({ sqlite_path });
+  const params = { visible_scopes: ["ws:notes"], limit: 20, include_total: true, extension: ".PDF" };
+  assert.deepEqual(await ipc.recentChanges({ ...params, visible_scopes: [] }),
+    { changes: [], pending_count: 0, total: 0, file_count: 0 });
+  const old = await ipc.recentChanges({ ...params, since: "2026-12-01T00:00:00Z", until: "2027-01-01T00:00:00Z" });
+  assert.equal(old.changes[0]?.change_id, "chg_1");
+  assert.equal(old.total, 1);
+  const recent = await ipc.recentChanges({ ...params, change_type: "modified" });
+  assert.equal(recent.changes.length, 20);
+  assert.equal(recent.total, 25);
+  assert.equal(recent.file_count, 1);
+  assert.equal((await ipc.recentChanges({ ...params, visible_scopes: ["blog-public"] })).total, 0);
+  const catalog = { visible_scopes: ["ws:notes", "blog-public"], limit: 1, offset: 0 };
+  assert.equal((await ipc.listCatalog({ ...catalog, filters: { extension: "PDF" } })).total, 1);
+  assert.equal((await ipc.listCatalog({ ...catalog, filters: { extension: "%" } })).total, 0);
+});
+
+test("offline search keeps a valid pending snapshot and refills a crowded lexical window", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-crowding-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = createFixtureDb(dir);
+  const ipc = createSqliteReadonlySavaletdClient({ sqlite_path: path });
+  const db = new DatabaseSync(path);
+  try {
+    const lookup = (scopes: string[]) => ipc.searchIndex({
+      visible_scopes: scopes, query: "Tarjan", top_k: 2, mode: "lexical", max_chunks_per_doc: 1,
+    });
+    db.exec("UPDATE files SET index_state = 'pending'");
+    assert.equal((await lookup(["blog-public"])).hits.length, 1);
+    db.prepare("UPDATE chunk_fts SET text = ? WHERE rowid = 3").run("Tarjan " + "appendix ".repeat(90));
+    for (let i = 1; i <= 65; i++) {
+      const row = db.prepare("INSERT INTO chunks (file_id, doc_id, workspace_id, rel_path, start_line, end_line, title, text, content_hash, heading, chunk_index) SELECT file_id, doc_id, workspace_id, rel_path, 6, 6, title, 'Tarjan', content_hash, heading, ? FROM chunks WHERE id = 1").run(i + 1);
+      db.prepare("INSERT INTO chunk_fts(rowid, text) VALUES (?, 'Tarjan')").run(Number(row.lastInsertRowid));
+    }
+    assert.deepEqual((await lookup(["blog-public", "ws:notes"])).hits.map(h => h.doc_id), ["doc_tarjan", "doc_secret"]);
+    assert.equal((await lookup(["blog-public"])).hits.length, 1);
+    db.exec("UPDATE files SET content_hash = 'changed' WHERE file_id = 'f_pub'");
+    assert.equal((await lookup(["blog-public"])).hits.length, 0);
+  } finally { db.close(); }
+});

@@ -1631,3 +1631,69 @@ test("corrections, explicit choices and reuse of a filled comparison table count
   assert.deepEqual(keys([...pair("原理", "举个例子"), ...pair("未展示案例", "这个例子让我一下就懂了")]), []);
   assert.deepEqual(keys([...pair("精简版和长版", "就用精简版"), ...pair("精简版如下", "选了精简版")]), ["behavior_brief"]);
 });
+
+test("latest language correction wins once, regardless of import order or duplicate model keys", async () => {
+  const llm = new MockLlmGateway({ replies: [{ text: JSON.stringify({ entries: [{
+    key: "language_switch", category: "communication", value: "以后改用英文回答。",
+    confidence: 0.87, excerpt: "以后改用英文回答。",
+  }] }) }] });
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    const conversations = ["以后用中文回答。", "以后改用英文回答。", "以后用中文回答。"].map((text, i) => ({
+      title: "", session_id: "language_" + i, updated_at: "2026-01-0" + (i + 1) + "T12:00:00Z",
+      turns: [{ role: "user" as const, text }],
+    }));
+    for (const order of [[2, 0, 1], [0, 1, 2]]) {
+      await service.synthesizeFromKnowledge!(ctx, [], { mode: "hybrid", conversations: order.map(i => conversations[i]!) });
+      const prefs = (await service.listEntries(ctx)).filter(e => /中文|英文/.test(e.value));
+      assert.equal(prefs.length, 1);
+      assert.equal(prefs[0]!.status, "draft");
+      assert.match(prefs[0]!.value, /用中文/);
+      assert.equal(prefs[0]!.observation_count, 1);
+      assert.ok(prefs[0]!.confidence < 0.96);
+    }
+    assert.ok(llm.callCount > 0);
+  }, { llm });
+});
+
+test("conditional preferences match the event, not words from the preferred answer", async () => {
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    const prefs: UserProfileEntry[] = [];
+    for (const [key, category, value] of [
+      ["custom", "workflow", "做技术分享时，先展示实验现象，再解释背后的原理。"],
+      ["preferred_languages", "coding_style", "代码示例使用 TypeScript。"],
+    ] as const) {
+      prefs.push(await service.upsertEntry(ctx, {
+        user_id: "local_owner", origin: "explicit", scope: "global", category,
+        key, value, source_session_id: "web", excerpt: value,
+      }));
+    }
+    const brief = (query: string) => selectTaskPreferences(prefs, {
+      user_id: "local_owner", scopes: ["global"], query, domain: null,
+    }).map(e => e.key);
+    assert.ok(brief("下个月我要讲并发控制，帮我写一段开场白").includes("custom"));
+    assert.ok(!brief("解释一下光合作用背后的原理").includes("custom"));
+    for (const q of ["用 Go 写一个函数", "这次只用 C++ 实现", "Python 函数", "不要用 TypeScript 写代码"]) {
+      assert.ok(!brief(q).includes("preferred_languages"), q);
+    }
+  });
+});
+
+test("negative or bilingual instructions remain literal even if a model adds details", async () => {
+  for (const [text, inferred, expected] of [
+    ["以后不要先给结论。", "不要先给出结论，先分析再给结论。", "不要先给结论。"],
+    ["以后不要用英文回答。", "始终用中文回答。", "不要用英文回答。"],
+    ["以后请用中英文双语回答。", "用英文回答。", "用中英文双语回答。"],
+  ] as const) {
+    const llm = new MockLlmGateway({ replies: [{ text: JSON.stringify({ entries: [{
+      category: "communication", key: "model_style", value: inferred, excerpt: text, confidence: 0.93,
+    }] }) }] });
+    await withService(async service => {
+      const ctx = ownerCtx("");
+      await service.extractImplicitDrafts(ctx, text);
+      assert.deepEqual((await service.listEntries(ctx)).map(e => e.value), [expected]);
+      assert.equal(llm.callCount, 1);
+    }, { llm });
+  }
+});

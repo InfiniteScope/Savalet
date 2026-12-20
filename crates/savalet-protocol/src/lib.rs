@@ -390,6 +390,8 @@ pub struct CatalogFilters {
     pub path_prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_contains: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +454,11 @@ pub struct ChangesRecentParams {
     pub visible_scopes: Vec<String>,
     pub workspace_id: Option<String>,
     pub since: Option<String>,
+    pub until: Option<String>,
+    pub change_type: Option<ChangeType>,
+    pub extension: Option<String>,
+    #[serde(default)]
+    pub include_total: bool,
     pub limit: u32,
 }
 
@@ -459,6 +466,10 @@ pub struct ChangesRecentParams {
 pub struct ChangesRecentResult {
     pub changes: Vec<ChangeRecord>,
     pub pending_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u64>,
 }
 
 /// 分块策略配置（同时支持全局默认与工作区级覆盖）。

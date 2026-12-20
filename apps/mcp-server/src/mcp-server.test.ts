@@ -342,6 +342,7 @@ test("savalet_brief merges active profile for owner and stays inside server scop
   assert.equal(brief.schema_version, CONTEXT_BRIEF_SCHEMA_VERSION);
   assert.deepEqual(brief.scopes_used, ["blog-public", "ws:notes", "global"]);
   assert.ok(brief.rendered_markdown.includes("[ev_note]"));
+  assert.match(brief.rendered_markdown, /doc_id=doc_note\b/);
   assert.ok(brief.rendered_markdown.includes("notes/diary.md:L1-L3"));
   assert.ok(!brief.rendered_markdown.includes("owner-private"));
   assert.ok(!JSON.stringify(brief).includes("D:/secret"));
@@ -525,6 +526,18 @@ test("MCP distinguishes missing sources from forbidden ones without forwarding h
     assert.equal(toolPayload(result).error, code);
     assert.doesNotMatch(JSON.stringify(result), /private/);
   }
+});
+
+test("a slice from another visible file cannot satisfy the requested document ID", async () => {
+  const ipc = makeIpc();
+  const original = ipc.sliceDocument;
+  ipc.sliceDocument = params => original({ ...params, doc_id: "doc_public" });
+  const { server } = makeServer({ ipc });
+  const response = await rpc(server, "tools/call", {
+    name: "savalet_slice_evidence", arguments: { doc_id: "doc_note", start_line: 10, end_line: 20 },
+  });
+  assert.equal(toolPayload(response).error, "SCOPE_FORBIDDEN");
+  assert.doesNotMatch(JSON.stringify(response), /doc_public/);
 });
 
 test("slice evidence sanitizes locators and refuses out-of-scope or oversized reads", async () => {
@@ -1731,4 +1744,50 @@ test("feedback is attributed, reviewed, transferable by task and reversible only
   for (const q of ["这次我更关心回归分析是什么、什么时候用、怎么用。", "回归分析是什么、什么时候用、怎么用？"]) {
     assert.equal((await post(oc, q)).status, "skipped");
   }
+});
+
+test("MCP applies version and workspace checks before taking the requested page", async () => {
+  const old = { ...PUBLIC_EVIDENCE, title: "财务规范旧版", text: "# 财务规范旧版\n已废止。上限为 30 元。" };
+  const current = { ...old, doc_id: "current", evidence_id: "ev_new", title: "财务规范修订",
+    text: "# 财务规范修订\n现行版本。上限为 60 元。" };
+  const ipc = makeIpc();
+  ipc.searchIndex = async params => ({ hits: [
+    { ...current, evidence_id: "ev_else", locator: { ...old.locator, workspace_id: "elsewhere" } },
+    old, current,
+  ].slice(0, params.top_k) });
+  const { server } = makeServer({ ipc, allowed_scopes: ["blog-public"] });
+  const args = { workspace_id: old.locator.workspace_id, query: "上限是多少？标明原文行号" };
+  const search = async (query: string) => toolPayload(await rpc(server, "tools/call", {
+    name: "savalet_search_evidence", arguments: { ...args, query, top_k: 1 },
+  }));
+  assert.deepEqual((await search(args.query)).hits.map((h: Evidence) => h.evidence_id), ["ev_new"]);
+  assert.equal((await search("旧版上限是多少？")).hits[0].evidence_id, old.evidence_id);
+  const brief = await buildContextBrief({ ipc, allowed_scopes: ["blog-public"] }, { ...args, max_evidence: 1 });
+  assert.equal(brief.evidences[0]?.evidence_id, "ev_new");
+});
+
+test("MCP separates requested output fields and file identifiers from document content", async () => {
+  const ipc = makeIpc();
+  const queries: string[] = [];
+  ipc.searchIndex = async params => {
+    queries.push(params.query);
+    return { hits: [PUBLIC_EVIDENCE, NOTE_EVIDENCE, {
+      ...PUBLIC_EVIDENCE, evidence_id: "ev_opening",
+      locator: { ...PUBLIC_EVIDENCE.locator, start_line: 1, end_line: 9 },
+      text: "示例文档的编号是 doc_example。",
+    }] };
+  };
+  const query = "图算法介绍 首段 原文 文件名";
+  const brief = await buildContextBrief({ ipc, allowed_scopes: ["ws:notes", "blog-public"] }, { query });
+  const mapping = brief.rendered_markdown.split("## 关键证据片段")[0];
+  assert.match(mapping, /doc_id=doc_note · notes\/diary\.md/);
+  assert.doesNotMatch(mapping, /doc_example/);
+  assert.equal(brief.query, query);
+  assert.equal(brief.evidences[0]?.evidence_id, "ev_opening");
+  const { server } = makeServer({ ipc });
+  const result = await rpc(server, "tools/call", {
+    name: "savalet_search_evidence", arguments: { query, top_k: 1 },
+  });
+  assert.equal(toolPayload(result).hits[0].evidence_id, "ev_opening");
+  assert.deepEqual(queries, ["图算法介绍 首段", "图算法介绍 首段"]);
 });

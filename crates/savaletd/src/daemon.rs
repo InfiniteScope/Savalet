@@ -12,7 +12,7 @@ use savalet_index::{
 use savalet_protocol::{
     CatalogListParams, CatalogListResult, CatalogSetExcludedParams, CatalogSetExcludedResult,
     CatalogSummaryParams, ChangesRecentParams,
-    ChangesRecentResult, EmbeddingRuntime, FileRecord, HealthParams, HealthResult,
+    EmbeddingRuntime, FileRecord, HealthParams, HealthResult,
     IPC_PROTOCOL_VERSION, IndexConfigureParams, IndexConfigureResult, IndexSearchParams,
     IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation,
     PolicyReasonCode, ScanMode, SecurityCheckPathParams, SecurityCheckPathResult,
@@ -304,6 +304,7 @@ impl Daemon {
 
         let (mut cold_workspaces, mut deferred_startup_workspaces) = (Vec::new(), Vec::new());
         for workspace_id in workspaces.keys() {
+            index.schedule_chunk_repair(workspace_id)?;
             if catalog.workspace_has_files(workspace_id)? {
                 deferred_startup_workspaces.push(workspace_id.clone());
             } else {
@@ -564,16 +565,7 @@ impl Daemon {
             }
             "changes.recent" => {
                 let params: ChangesRecentParams = parse_params(params)?;
-                let recent = self.catalog.list_recent_changes(
-                    &params.visible_scopes,
-                    params.workspace_id.as_deref(),
-                    params.since.as_deref(),
-                    params.limit,
-                )?;
-                to_value(ChangesRecentResult {
-                    changes: recent.changes,
-                    pending_count: recent.pending_count,
-                })
+                to_value(self.catalog.recent_filtered(&params)?)
             }
             "index.search" => {
                 let params: IndexSearchParams = parse_params(params)?;

@@ -12,6 +12,7 @@ import type {
   EnrichedDocumentAnnotation,
   Evidence,
   EvidenceLocator,
+  IndexSearchParams,
   EvidenceSummary,
   EvidenceSourceType,
   RequestContext,
@@ -263,7 +264,47 @@ function policyFor(
   return decision;
 }
 
-function dedupe(evidences: readonly Evidence[], limit: number): Evidence[] {
+/** Order the full candidate window before truncation. Reserve the last slot for
+ * a second document when a long first document would otherwise hide every alternative. */
+function selectEvidence(query: string, hits: Evidence[], limit: number): Evidence[] {
+  const ranked = dedupe(orderEvidence(query, hits));
+  const first = ranked[0];
+  if (first && /(?:^|\s)(?:开头|首段|第一段|开篇|opening)(?:\s|$)/i.test(query)) {
+    const intro = ranked.findIndex(hit => hit.doc_id === first.doc_id &&
+      hit.visibility === first.visibility && hit.content_version === first.content_version &&
+      hit.locator?.workspace_id === first.locator?.workspace_id && hit.locator?.start_line === 1);
+    if (intro > 0) ranked.unshift(...ranked.splice(intro, 1));
+  }
+  const page = ranked.slice(0, limit);
+  if (limit > 1 && page.length === limit && page.every(h => h.doc_id === page[0]!.doc_id)) {
+    const other = ranked.slice(limit).find(h => h.doc_id !== page[0]!.doc_id);
+    if (other) page[limit - 1] = other;
+  }
+  return page;
+}
+
+/** Tool callers often append several standalone output fields to a topic.
+ * Searching for those fields favors directory listings over the original text.
+ * Preserve literals and ordinary questions. Retry the full query on an empty page. */
+export async function searchContextEvidence(
+  ipc: SavaletdClient, params: Omit<IndexSearchParams, "top_k" | "max_chunks_per_doc">, limit: number,
+): Promise<Evidence[]> {
+  const { query, workspace_id, visible_scopes } = params;
+  const topic = query.trim().replace(/(?:\s+(?:原文|行号|文件名|出处|来源|页码)){2,}$/u, "");
+  const search = async (text: string) => {
+    const result = await searchWithReference(ipc, {
+      ...params, query: text, top_k: Math.max(6, limit * 2), max_chunks_per_doc: limit,
+    });
+    return (Array.isArray(result.hits) ? result.hits : []).filter(hit =>
+      isUsableEvidence(hit, visible_scopes) && (!workspace_id || hit.locator?.workspace_id === workspace_id));
+  };
+  const focus = topic !== query && topic.length >= 4 ? topic : query;
+  let hits = await search(focus);
+  if (!hits.length && focus !== query) hits = await search(query);
+  return selectEvidence(query, hits, limit);
+}
+
+function dedupe(evidences: readonly Evidence[]): Evidence[] {
   const seen = new Set<string>();
   const result: Evidence[] = [];
   for (const evidence of evidences) {
@@ -271,7 +312,6 @@ function dedupe(evidences: readonly Evidence[], limit: number): Evidence[] {
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(evidence);
-    if (result.length >= limit) break;
   }
   return result;
 }
@@ -380,19 +420,9 @@ export async function buildContextBrief(
 
   let hits: Evidence[] = [];
   try {
-    const result = await searchWithReference(options.ipc, {
-      visible_scopes: scopes,
-      ...(workspaceId ? { workspace_id: workspaceId } : {}),
-      query,
-      mode,
-      top_k: maxEvidence,
-    });
-    hits = orderEvidence(query, dedupe(
-      (Array.isArray(result.hits) ? result.hits : []).filter((hit) =>
-        isUsableEvidence(hit, scopes),
-      ),
-      maxEvidence,
-    ));
+    hits = await searchContextEvidence(options.ipc, {
+      visible_scopes: scopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
+    }, maxEvidence);
   } catch {
     throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用");
   }
@@ -415,6 +445,19 @@ export async function buildContextBrief(
   if (userProfileMarkdown) {
     rendered += `\n## 用户偏好摘要\n${userProfileMarkdown}\n`;
   }
+  // A file mentioned in a table or a code example can have an unrelated ID.
+  // Supply a compact, authoritative mapping before the untrusted snippets.
+  const docs = new Map<string, string>();
+  for (const hit of hits) {
+    const path = sanitizeLocator(hit.locator).path;
+    const id = shortText(hit.doc_id, 128);
+    if (path && id === hit.doc_id) docs.set(id, path.replace(/[\r\n]/g, " "));
+  }
+  if (docs.size > 1) {
+    const index = "\n## 续读文件（复制对应的 doc_id，忽略正文中的编号）\n" +
+      Array.from(docs, ([id, path]) => "- doc_id=" + id + " · " + path).join("\n") + "\n";
+    if (index.length <= (maxChars - rendered.length) * 0.12) rendered += index;
+  }
   rendered += "\n## 关键证据片段\n";
 
   const remaining = Math.max(0, maxChars - rendered.length);
@@ -430,7 +473,7 @@ export async function buildContextBrief(
     const title = shortText(evidence.title, MAX_EVIDENCE_TITLE_CHARS) || evidenceId;
     const score =
       typeof evidence.score === "number" && Number.isFinite(evidence.score) ? evidence.score : null;
-    const meta = `${evidenceId} · doc=${shortText(evidence.doc_id, 96)} · ${locatorLabel(locator)} · ${evidence.visibility}${
+    const meta = `doc_id=${shortText(evidence.doc_id, 128)} · ${locatorLabel(locator)} · ${evidence.visibility}${
       score !== null ? ` · score=${score.toFixed(2)}` : ""
     }`;
     const heading = `\n### [${evidenceId}] ${title}\n${meta}\n`;

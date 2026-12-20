@@ -9,7 +9,7 @@ use crate::{
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use savalet_protocol::{
-    CatalogCount, CatalogFilters, CatalogSetExcludedParams, CatalogSummary, CatalogSummaryParams, ChangeRecord, ChangeType,
+    ChangesRecentParams, ChangesRecentResult, CatalogCount, CatalogFilters, CatalogSetExcludedParams, CatalogSummary, CatalogSummaryParams, ChangeRecord, ChangeType,
     FileRecord, IndexState, ProcessingDepth, ScanMode, WorkspaceScanResult,
 };
 use savalet_security::{
@@ -504,7 +504,10 @@ impl SqliteCatalog {
                         } else {
                             IndexState::Skipped
                         };
-                        let keep_indexed_at = unchanged_state == IndexState::Indexed;
+                        // A full refresh can serve the previous snapshot until the atomic chunk swap.
+                        // Changed, removed and previously failed files have no such snapshot.
+                        let keep_indexed_at = indexable
+                            && matches!(prior_record.index_state, IndexState::Indexed | IndexState::Pending);
 
                         writes.push(FileWrite {
                             record: FileRecord {
@@ -982,6 +985,7 @@ impl CatalogStore for SqliteCatalog {
                 where_clause.push_str(" AND index_state = ?");
                 values.push(Value::Text(index_state_to_str(state).to_string()));
             }
+            add_extension_filter(&mut where_clause, &mut values, filters.extension.as_deref());
             if let Some(prefix) = filters.path_prefix.as_deref() {
                 let normalized = prefix.replace('\\', "/");
                 if !normalized.is_empty() {
@@ -1030,8 +1034,39 @@ impl CatalogStore for SqliteCatalog {
         since: Option<&str>,
         limit: u32,
     ) -> Result<RecentChanges, CatalogError> {
+        let result = self.recent_filtered(&ChangesRecentParams {
+            visible_scopes: visible_scopes.to_vec(),
+            workspace_id: workspace_id.map(str::to_owned),
+            since: since.map(str::to_owned),
+            until: None,
+            change_type: None,
+            extension: None,
+            include_total: false,
+            limit,
+        })?;
+        Ok(RecentChanges { changes: result.changes, pending_count: result.pending_count })
+    }
+}
+
+fn add_extension_filter(sql: &mut String, values: &mut Vec<Value>, extension: Option<&str>) {
+    if let Some(ext) = extension.filter(|s| !s.is_empty()) {
+        sql.push_str(" AND lower(substr(rel_path, -length(?))) = lower(?)");
+        let suffix = format!(".{}", ext.trim_start_matches('.'));
+        values.push(Value::Text(suffix.clone()));
+        values.push(Value::Text(suffix));
+    }
+}
+
+impl SqliteCatalog {
+    pub fn recent_filtered(&self, params: &ChangesRecentParams) -> Result<ChangesRecentResult, CatalogError> {
+        let visible_scopes = &params.visible_scopes;
+        let workspace_id = params.workspace_id.as_deref();
+        let since = params.since.as_deref();
+        let limit = params.limit;
         if visible_scopes.is_empty() {
-            return Ok(RecentChanges {
+            return Ok(ChangesRecentResult {
+                total: params.include_total.then_some(0),
+                file_count: params.include_total.then_some(0),
                 changes: Vec::new(),
                 pending_count: 0,
             });
@@ -1057,6 +1092,26 @@ impl CatalogStore for SqliteCatalog {
             values.push(Value::Text(since));
         }
 
+        if let Some(until) = params.until.as_deref().filter(|s| !s.is_empty()) {
+            where_clause.push_str(" AND COALESCE(source_time, detected_at) < ?");
+            values.push(Value::Text(normalize_datetime(until).unwrap_or_else(|| until.to_string())));
+        }
+        if let Some(kind) = params.change_type {
+            where_clause.push_str(" AND change_type = ?");
+            values.push(Value::Text(change_type_to_str(kind).to_owned()));
+        }
+        add_extension_filter(&mut where_clause, &mut values, params.extension.as_deref());
+        let conn = self.read_conn()?;
+        let snapshot = conn.unchecked_transaction()?;
+        let (total, file_count) = if params.include_total {
+            snapshot.query_row(
+                &format!("SELECT COUNT(*), COUNT(DISTINCT file_id) FROM changes WHERE {where_clause}"),
+                params_from_iter(values.iter()),
+                |row| Ok((Some(row.get::<_, i64>(0)? as u64), Some(row.get::<_, i64>(1)? as u64))),
+            )?
+        } else {
+            (None, None)
+        };
         let sql = format!(
             "SELECT {CHANGE_COLUMNS} FROM changes WHERE {where_clause} \
              ORDER BY COALESCE(source_time, detected_at) DESC, detected_at DESC, rowid DESC \
@@ -1064,17 +1119,14 @@ impl CatalogStore for SqliteCatalog {
         );
         values.push(Value::Integer(i64::from(limit.min(MAX_QUERY_LIMIT))));
 
-        let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values.iter()), row_to_change)?;
-
-        let mut changes = Vec::new();
-        for row in rows {
-            changes.push(row?);
-        }
-
-        Ok(RecentChanges {
+        let changes = snapshot.prepare(&sql)?
+            .query_map(params_from_iter(values.iter()), row_to_change)?
+            .collect::<Result<Vec<_>, _>>()?;
+        snapshot.commit()?;
+        Ok(ChangesRecentResult {
             changes,
+            total,
+            file_count,
             pending_count,
         })
     }
@@ -1809,6 +1861,26 @@ mod tests {
         assert_eq!(recent.changes.len(), 2);
         assert_eq!(recent.changes[0].rel_path, "content/new.md");
         assert_eq!(recent.changes[1].rel_path, "content/old.md");
+
+        let mut params = ChangesRecentParams {
+            visible_scopes: vec![ws.visibility.clone()],
+            workspace_id: Some(ws.workspace_id.clone()),
+            since: Some("2020-01-01T00:00:00Z".into()),
+            until: Some("2026-01-01T00:00:00Z".into()),
+            change_type: Some(ChangeType::Added),
+            extension: Some(".MD".into()),
+            include_total: true,
+            limit: 1,
+        };
+        let page = catalog.recent_filtered(&params).unwrap();
+        assert_eq!(page.changes[0].rel_path, "content/old.md");
+        assert_eq!((page.total, page.file_count), (Some(1), Some(1)));
+        params.until = None;
+        let page = catalog.recent_filtered(&params).unwrap();
+        assert_eq!(page.changes.len(), 1);
+        assert_eq!((page.total, page.file_count), (Some(2), Some(2)));
+        params.visible_scopes = vec!["owner-private".into()];
+        assert_eq!(catalog.recent_filtered(&params).unwrap().total, Some(0));
     }
 
     #[test]
@@ -1867,7 +1939,8 @@ mod tests {
     }
 
     #[test]
-    fn since_filter_uses_content_time() {        let temp = TempDir::new("since");
+    fn since_filter_uses_content_time() {
+        let temp = TempDir::new("since");
         let root = temp.path().join("workspace");
         let ws = workspace(&root, "blog-public");
         let catalog = open_catalog();
@@ -1976,6 +2049,7 @@ mod tests {
             index_state: Some(IndexState::Pending),
             path_prefix: Some("content/blog/".to_string()),
             name_contains: Some("BLOG\\A.".to_string()),
+            extension: Some("md".to_string()),
         };
         let (files, total) = catalog
             .list_files_filtered(&["blog-public".to_string()], None, Some(&filters), 10, 0)

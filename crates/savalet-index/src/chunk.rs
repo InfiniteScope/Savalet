@@ -369,6 +369,17 @@ fn collect_delimited_blocks(lines: &[&str], sep: &str) -> Vec<LineBlock> {
             }
             if !blank_split {
                 next_hard_break = true;
+                // 只丢弃独占一行的分隔符。行内分隔保留整行和原始行号，与智能分段一致。
+                if line.trim() != sep.trim() && !line.trim().is_empty() {
+                    blocks.push(LineBlock {
+                        start_idx: idx,
+                        end_idx: idx + 1,
+                        heading: None,
+                        heading_level: None,
+                        is_code: false,
+                        hard_break: true,
+                    });
+                }
             }
         } else if cur_start.is_none() {
             cur_start = Some(idx);
@@ -682,7 +693,7 @@ fn is_cn_stop_char(ch: char) -> bool {
         '的' | '了' | '吗' | '呢' | '啊' | '吧' | '呀' | '哦' | '嘛' | '里' | '把' | '被'
             | '给' | '让' | '很' | '都' | '也' | '挺' | '咱' | '您' | '谁' | '哪' | '啥'
             | '咋' | '么' | '哈' | '该' | '和' | '与' | '或' | '跟' | '及' | '在' | '找'
-            | '有' | '多' | '是' | '用'
+            | '有' | '多' | '是'
     )
 }
 
@@ -1223,6 +1234,19 @@ mod tests {
             assert!(pair[1].start_line > pair[0].start_line, "窗口必须单调前进");
         }
         assert!(saw_overlap, "启用重叠时相邻分块应有行级重叠");
+    }
+
+    #[test]
+    fn inline_delimiters_preserve_facts_and_exact_line_numbers() {
+        let cfg = ChunkingConfig {
+            smart_chunk: false, chunk_separator: "---".into(), chunk_overlap_chars: 0,
+            ..Default::default()
+        };
+        let chunks = chunk_text_with_config("标题\n北站---截止 9 月\n---\n南站---截止 10 月\n尾注", &cfg);
+        for (line, text) in [(2, "北站---截止 9 月"), (4, "南站---截止 10 月")] {
+            let hit = chunks.iter().find(|chunk| chunk.text == text).unwrap();
+            assert_eq!((hit.start_line, hit.end_line), (line, line));
+        }
     }
 
     #[test]

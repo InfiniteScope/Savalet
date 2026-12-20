@@ -7,7 +7,7 @@ import {
   getDomainLabel,
   isExplicitGlobalDirective,
 } from "./domains.ts";
-import { computeCompoundedConfidence, normalizeProfileKey } from "./lifecycle.ts";
+import { computeCompoundedConfidence, EXCLUSIVE_DIMENSIONS, normalizeProfileKey } from "./lifecycle.ts";
 import { parseLesson, projectStatement } from "./lessons.ts";
 import { parseExplanationCorrection, parseRoutine } from "./experiences.ts";
 import { parseExamplePreference, parseInterestStatement } from "./interests.ts";
@@ -36,7 +36,7 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     key: "response_structure",
     statement: "先给结论，再说理由或步骤",
     patterns: [
-      /(先给结论|先结论|先说结论|结论先行|先给结果|先给方案|直奔主题|先总结再展开|直接说重点|先讲重点)/,
+      /(先给出?结论|先结论|先说结论|结论先行|先给结果|先给方案|直奔主题|先总结再展开|直接说重点|先讲重点)/,
     ],
     highSignal: true,
   },
@@ -131,11 +131,27 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     highSignal: true,
   },
   {
+    dimension: "lang_dual", category: "communication", key: "language_preference",
+    statement: "用中英文双语回答", patterns: [/中英(?:文)?双(?:语|版)|中英对照|双语(?:回答|输出)/], highSignal: true,
+  },
+  {
+    dimension: "avoid_en", category: "communication", key: "language_preference",
+    statement: "不要用英文回答", patterns: [/(?:不要|别|避免|不再|不用)(?:再)?(?:使?用)?英[文语]/], highSignal: true,
+  },
+  {
+    dimension: "avoid_zh", category: "communication", key: "language_preference",
+    statement: "不要用中文回答", patterns: [/(?:不要|别|避免|不再|不用)(?:再)?(?:使?用)?中文/], highSignal: true,
+  },
+  {
+    dimension: "avoid_conclusion_first", category: "communication", key: "response_structure",
+    statement: "不要先给结论", patterns: [/(?:不要|别|避免|不再|不用)(?:再)?先(?:给出?|说|讲)结论/], highSignal: true,
+  },
+  {
     dimension: "lang_zh",
     category: "communication",
     key: "language_preference",
     statement: "用中文回答",
-    patterns: [/(用中文(?:回答|回复|解释|写)|中文为主|中英文双(?:语|版)|默认中文)/],
+    patterns: [/(用中文(?:回答|回复|解释|写)|中文为主|默认中文)/],
     highSignal: true,
   },
   {
@@ -236,9 +252,16 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
   },
 ];
 
+function exclusiveGroup(dimension: string | undefined) {
+  return dimension && EXCLUSIVE_DIMENSIONS.find(spec => spec.poles.includes(dimension))?.group;
+}
+
 function matchesPreferenceRule(rule: PreferenceRule, sentence: string): boolean {
   if (!rule.patterns.some(re => re.test(sentence))) return false;
   // 对带具体行为的否定句不做正向归纳。
+  if (rule.dimension === "conclusion_first" && /(?:别|不要|不用|避免|不再)(?:再)?先(?:给出?|讲|说)?结论/.test(sentence)) return false;
+  if (rule.dimension === "lang_en" && /(?:别|不要|不用|避免|不再)(?:再)?(?:使?用)?英[文语]/.test(sentence)) return false;
+  if (rule.dimension === "lang_zh" && /(?:别|不要|不用|避免|不再)(?:再)?(?:使?用)?中文/.test(sentence)) return false;
   if (rule.dimension === "continuous_corners" && /(?:不要|不喜欢|不用|别|避免).*连续曲率/.test(sentence)) return false;
   if (rule.dimension === "secondary_actions" && /(?:不要|不用|别|避免).*更多/.test(sentence)) return false;
   if (rule.dimension === "structured_format" && /(?:不要|不用|别|避免).*表格/.test(sentence)) return false;
@@ -557,6 +580,11 @@ export function extractCanonicalDialogueDrafts(
       matchedRule = true;
       const scope = resolvePreferenceScope(rule, sentence, contextText);
       const groupId = `${scope}::${rule.key}`;
+      const previous = grouped.get(groupId);
+      const group = exclusiveGroup(rule.dimension);
+      if (group && previous?.dimension !== rule.dimension && group === exclusiveGroup(previous?.dimension)) {
+        grouped.delete(groupId);
+      }
       const existing = grouped.get(groupId) ?? {
         scope,
         category: rule.category,
@@ -646,6 +674,11 @@ export function analyzeConversationHistoryProgrammatically(
   const topicScores = new Map<string, { label: string; domainScope: string; userHits: number }>();
 
   // 按 (scope, dimension) 聚合跨会话的偏好与追问调整，同时累计跨会话观察次数与 session_ids
+  // Rebuild by observation time, not by session-list order (often newest first).
+  // An explicit switch starts a fresh run; older opposing votes never raise its confidence.
+  const exclusiveHits = new Map<string, Array<{
+    time: number; rule: PreferenceRule; sentence: string; sessionId: string; correction: boolean; scope: string;
+  }>>();
   const scopedRuleHits = new Map<
     string,
     {
@@ -764,6 +797,15 @@ export function analyzeConversationHistoryProgrammatically(
             if (!matchesPreferenceRule(rule, sentence)) continue;
             matchedAny = true;
             const scope = resolvePreferenceScope(rule, sentence, rollingTopicContext);
+            const group = exclusiveGroup(rule.dimension);
+            if (group) {
+              const id = scope + "::" + group;
+              const events = exclusiveHits.get(id) ?? [];
+              events.push({ time: Date.parse(turn.created_at ?? session.updated_at ?? "") || 0,
+                rule, sentence, sessionId: session.session_id, correction: isFollowUpCorrection, scope });
+              exclusiveHits.set(id, events);
+              continue;
+            }
             const hitKey = `${scope}::${rule.dimension}`;
             const cur = scopedRuleHits.get(hitKey) ?? {
               scope,
@@ -866,6 +908,18 @@ export function analyzeConversationHistoryProgrammatically(
   }
 
   // ---- 2) 按 (scope, 规范 key) 聚合偏好与纠偏，与单轮 extractCanonicalDialogueDrafts 保持 1:1 键名统一 ----
+  for (const [key, events] of exclusiveHits) {
+    events.sort((a, b) => a.time - b.time);
+    const last = events.at(-1)!;
+    const start = events.findLastIndex(e => e.rule.dimension !== last.rule.dimension) + 1;
+    const run = events.slice(start);
+    scopedRuleHits.set(key, {
+      scope: last.scope, rule: last.rule, excerpt: last.sentence,
+      hits: run.length, correctionHits: run.filter(e => e.correction).length,
+      sessionIds: new Set(run.map(e => e.sessionId).filter(Boolean)),
+    });
+  }
+
   const byScopeAndKey = new Map<
     string,
     {

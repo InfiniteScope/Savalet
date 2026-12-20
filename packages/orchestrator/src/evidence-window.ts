@@ -68,6 +68,30 @@ function redactedParts(evidence: Evidence): [string, string, string] {
   ];
 }
 
+/** A neighbor that has its own citation should only be shown under that ID.
+ * Redact the joined window before removing anything at a chunk boundary. */
+export function distinctEvidenceWindows(hits: Evidence[]): Evidence[] {
+  if (hits.length < 2) return hits;
+  return hits.map(hit => {
+    if ((!hit.context_before && !hit.context_after) || !hit.content_version) return hit;
+    const [before, core, after] = redactedParts(hit);
+    const siblings = hits.filter(other => other !== hit && other.doc_id === hit.doc_id &&
+      other.content_version === hit.content_version && other.visibility === hit.visibility &&
+      other.locator.workspace_id === hit.locator.workspace_id && other.locator.path === hit.locator.path);
+    const omitBefore = before && hit.context_start_line && siblings.some(other =>
+      other.locator.start_line === hit.context_start_line && other.text.trim() === before);
+    const omitAfter = after && hit.context_end_line && siblings.some(other =>
+      other.locator.end_line === hit.context_end_line && other.text.trim() === after);
+    if (!omitBefore && !omitAfter) return hit;
+    return {
+      ...hit, text: core,
+      context_before: omitBefore ? undefined : before, context_after: omitAfter ? undefined : after,
+      context_start_line: omitBefore ? (hit.locator.start_line ?? undefined) : hit.context_start_line,
+      context_end_line: omitAfter ? (hit.locator.end_line ?? undefined) : hit.context_end_line,
+    };
+  });
+}
+
 /** 命中段先占预算，剩余空间再给最靠近它的前后文。 */
 export function evidenceWindow(evidence: Evidence, query: string) {
   const [before, core, after] = redactedParts(evidence);

@@ -20,6 +20,7 @@ import {
   handleCorpusProfile,
   handleUserProfileDirectQuery,
 } from "./routes/profile.ts";
+import { localFactQuestion } from "./local-facts.ts";
 import { canAutoEscalateToWork, handleLocalRag, isConversationalFollowUp, isStrictLocalFileQuery } from "./routes/rag.ts";
 import { handleWebSearch } from "./routes/web.ts";
 import {
@@ -262,6 +263,8 @@ export async function handleRequest(
     } else if (ruleRoute.route === "LOCAL_RAG" && isTimeBoxedPlan(ctx) && !requestsLocalLookup(ctx.message)) {
       dialogue = "planning";
       decision = { ...ruleRoute, planner: "rule", reason: "根据本轮给定的目标和时长规划" };
+    } else if (ruleRoute.route === "LOCAL_RAG" && localFactQuestion(ctx)) {
+      decision = ruleRoute;
     } else if (ownerHarness?.enable_model_router_fallback === false || isConversationalFollowUp(ctx)) {
       decision = ruleRoute;
     } else {

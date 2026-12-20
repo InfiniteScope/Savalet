@@ -891,11 +891,7 @@ export async function handleAgentLoop(
     warnings.push("NO_EVIDENCE_FOUND");
     text = "当前已开启「仅限知识库内回答」，在可见范围内未检索到相关证据，未生成无依据内容。";
   } else if (completed && finalText.length > 0) {
-    const parsed = parseModelAnswer(
-      finalText,
-      evidences.map((evidence) => evidence.evidence_id),
-      { allowFallback: ctx.strict_grounding === true },
-    );
+    const parsed = parseModelAnswer(finalText);
     text = parsed.text;
     claimedEvidenceIds = parsed.evidence_ids;
   } else if (lastLlmError) {

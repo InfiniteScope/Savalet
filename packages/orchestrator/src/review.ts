@@ -9,6 +9,7 @@ export interface ReviewAnswerInput {
   claimed_evidence_ids: string[];
   collected_evidence: Evidence[];
   visible_scopes: string[];
+  single_fact?: boolean;
 }
 
 export interface ReviewAnswerResult {
@@ -46,7 +47,7 @@ export function reviewEvidenceSummaries(input: {
 
 function replaceEvidenceId(text: string, evidenceId: string): string {
   const escaped = evidenceId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return text.replace(new RegExp(`\\b${escaped}\\b`, "g"), "[unverified-evidence]");
+  return text.replace(new RegExp("\\[" + escaped + "\\]|\\b" + escaped + "\\b", "g"), "[unverified-evidence]");
 }
 
 export function extractEvidenceIds(text: string): string[] {
@@ -54,10 +55,18 @@ export function extractEvidenceIds(text: string): string[] {
   return matches ? uniqueStrings(matches) : [];
 }
 
-export function isEvidenceAbstention(raw: string): boolean {
+export function isEvidenceAbstention(raw: string, sources: readonly string[] = [], singleFact = false): boolean {
   const text = raw.replace(/\[?\bev_[A-Za-z0-9_-]+\b\]?/g, "").trim();
   if (text.length > 320 || /但|不过|然而|另(?:外|一)|根据.+(?:为|是)[:：]?\s*[A-Z0-9]|\b(?:but|however)\b/i.test(text)) return false;
   const missing = /(?:没有|未能|未|没)(?:在.{0,32}中)?(?:明确|找到|查到|检索到|发现|给出|提供|提到|记录|列出|包含|注明|写明|说明|提及|相关依据|依据|证据|足够|(?:联系)?电话|手机|邮箱|号码|地址|写|查出|公开)|(?:无法|不能)(?:确认|确定|核实|查证|回答)|资料不足|无相关(?:资料|依据)|\b(?:not (?:found|provided|specified|mentioned)|(?:could not|cannot|unable to|couldn't) (?:find|confirm|determine)|no (?:evidence|information|record))\b/i;
+  // A negative statement quoted from the source is itself evidence. A claim
+  // that a field was missing from the retrieved material needs no background citation.
+  const negative = text.match(/(?:未|没有)(?:提供|安排|开设|包含|设立|开放)[\p{L}\d]{1,24}/u)?.[0];
+  if (negative && sources.some(source => source.includes(negative))) return false;
+  // A single missing field is sometimes followed by a list of nearby, unrelated facts.
+  // Keep the citations on partial answers to multi-part questions.
+  if (singleFact && /^(?:现有|当前|这些|检索到的)?(?:通知|材料|文档|资料|片段|记录|笔记)(?:中|里|内)?(?:没有|未找到|没查到|没提到|未提到|未提及)/.test(text) &&
+      /[，。：；]\s*(?:现有|当前)?(?:通知|材料|文档|资料|片段|记录|笔记)?(?:中|里|内)?(?:只|仅)(?:写了|列了|提到|说了|查到)/.test(text)) return true;
   const parts = text.split(/[。！？；\n]|[.!?]\s+/).map(s => s.trim()).filter(Boolean);
   return parts.some(s => missing.test(s)) && parts.every(s =>
     missing.test(s) || /^(?:请|可以补充|建议提供|如有|如果|仅限知识库|please\b)/i.test(s));
@@ -126,7 +135,8 @@ export function reviewAnswer(input: ReviewAnswerInput): ReviewAnswerResult {
     text = replaceEvidenceId(text, evidenceId);
   }
 
-  if ((route === "LOCAL_RAG" || route === "AGENT_LOOP") && approved.length && isEvidenceAbstention(text)) {
+  if ((route === "LOCAL_RAG" || route === "AGENT_LOOP") && approved.length &&
+      isEvidenceAbstention(text, approved.flatMap(id => (collectedById.get(id) ?? []).map(ev => ev.text)), input.single_fact)) {
     // A refusal is not supported by the nearest background paragraphs. Keep
     // scope/hallucination checks above, but remove both inline and fallback IDs.
     text = text.replace(/\[?\bev_[A-Za-z0-9_-]+\b\]?/g, "").replace(/[（(【]\s*[）)】]/g, "").trim();
@@ -228,7 +238,7 @@ function recoverTruncatedAnswer(text: string): string | null {
 }
 
 export interface ParseModelAnswerOptions {
-  /** 当模型正文中未写任何 [ev_xxx] 时，是否回填前 3 条候选证据；非严格模式下设为 false，避免把模型主动忽略的无关噪声塞回证据栏。 */
+  /** 仅用于显式传入已查证来源的调用方。检索候选不等于引用。 */
   allowFallback?: boolean;
 }
 
@@ -238,7 +248,7 @@ export function parseModelAnswer(
   fallbackEvidenceIds: readonly string[] = [],
   options: ParseModelAnswerOptions = {},
 ): ParsedModelAnswer {
-  const allowFallback = options.allowFallback !== false;
+  const allowFallback = options.allowFallback === true;
   const fallbackIds = allowFallback ? fallbackEvidenceIds.slice(0, 3) : [];
   const trimmed = typeof raw === "string" ? raw.trim() : "";
   if (trimmed.length === 0) return { text: "", evidence_ids: [] };

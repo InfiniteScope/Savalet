@@ -750,11 +750,7 @@ export async function handleWebSearch(
   }
 
   const reasoning = sanitizeReasoning(finalRawReasoning);
-  const parsed = parseModelAnswer(
-    finalRawText,
-    allEvidences.map((evidence) => evidence.evidence_id),
-    { allowFallback: strictGrounding },
-  );
+  const parsed = parseModelAnswer(finalRawText);
   if (parsed.text.trim().length === 0) {
     warnings.push("EMPTY_MODEL_RESPONSE");
     const combined = [...webEvidences, ...localEvidences];

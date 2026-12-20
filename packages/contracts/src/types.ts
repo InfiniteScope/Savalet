@@ -452,6 +452,7 @@ export interface CatalogFilters {
   path_prefix?: string;
   /** Literal substring of the relative path, before counting or pagination. */
   name_contains?: string;
+  extension?: string;
 }
 
 export interface CatalogSetExcludedParams {
@@ -503,12 +504,18 @@ export interface ChangesRecentParams {
   visible_scopes: string[];
   workspace_id?: string;
   since?: string;
+  until?: string;
+  change_type?: ChangeType;
+  extension?: string;
+  include_total?: boolean;
   limit: number;
 }
 
 export interface ChangesRecentResult {
   changes: ChangeRecord[];
   pending_count: number;
+  total?: number;
+  file_count?: number;
 }
 
 export interface ChunkingConfig {

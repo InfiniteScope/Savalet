@@ -128,6 +128,32 @@ interface CandidateDraft {
   session_ids?: string[];
 }
 
+function hasExplicitAxis(c: CandidateDraft): boolean {
+  const axis = detectExclusiveDimension(c)?.group;
+  return axis === "language" || axis === "order";
+}
+
+function sameExcerpt(a: string, b: string): boolean {
+  const normalize = (text: string) => text.replace(/[\p{P}\s]/gu, "");
+  const left = normalize(a);
+  const right = normalize(b);
+  return !!left && !!right && (left.includes(right) || right.includes(left));
+}
+
+function overlapsAxis(extra: CandidateDraft, rules: CandidateDraft[]): boolean {
+  const axis = detectExclusiveDimension(extra)?.group;
+  return rules.some(rule => {
+    const sameScope = (extra.scope ?? "global") === (rule.scope ?? "global");
+    if (sameScope && rule.key === extra.key) return true;
+    const group = detectExclusiveDimension(rule)?.group;
+    if (!group) return false;
+    if (group === axis && sameScope) return true;
+    // The same source excerpt can be classified under a different domain/key.
+    return hasExplicitAxis(rule) && sameExcerpt(rule.excerpt, extra.excerpt) &&
+      (group === "language" ? /中文|英文|双语|语言|language|english|chinese/i : /结论|顺序|先说|先给/).test(extra.value);
+  });
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -725,6 +751,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       if (existing && sourceSessionId === "conversation_synthesis" && isPractice &&
           (existing.value !== value || existing.evidence.source_session_id !== sourceSessionId)) return { ...existing };
       const candDim = detectExclusiveDimension({ category, key, value, meta });
+      const isBatchResync = sourceSessionId === "knowledge_synthesis" || sourceSessionId === "conversation_synthesis";
 
       // (c) 已存在 active 条目：检查是否互斥演进，否则仅强化观察计数与置信度，绝不覆盖 explicit 内容或降级状态
       if (existing && existing.status === "active") {
@@ -752,10 +779,10 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
             ...mergeSessionIds(existingEvolve?.session_ids, sourceSessionId),
           ]).slice(-12);
           const nextObs = Math.max(
-            (existingEvolve?.observation_count ?? 0) + 1,
+            (existingEvolve?.observation_count ?? 0) + (isBatchResync ? 0 : 1),
             input.observation_count ?? 1,
           );
-          const nextConf = computeCompoundedConfidence(
+          const nextConf = isBatchResync && input.confidence !== undefined ? input.confidence : computeCompoundedConfidence(
             input.confidence ?? 0.72,
             nextObs,
             Math.max(1, incomingSessions.length),
@@ -831,12 +858,13 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         }
 
         const nextObs = Math.max(
-          prevObs + (newSession ? 1 : 0),
-          input.observation_count ?? prevObs + 1,
+          prevObs + (newSession && !isBatchResync ? 1 : 0),
+          input.observation_count ?? (isBatchResync ? prevObs : prevObs + 1),
         );
         const nextConfidence =
           existing.origin === "explicit"
             ? 1
+            : isBatchResync && input.confidence !== undefined ? Math.max(existing.confidence, input.confidence)
             : computeCompoundedConfidence(
                 Math.max(existing.confidence, input.confidence ?? 0.65),
                 nextObs,
@@ -870,14 +898,16 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         }
       }
 
+      const previousDim = existing && detectExclusiveDimension(existing);
+      const switched = existing?.status === "draft" && candDim && previousDim &&
+        candDim.group === previousDim.group && candDim.pole !== previousDim.pole;
       const mergedSessions = uniqueStrings([
-        ...(existing?.session_ids ?? []),
+        ...(switched ? [] : existing?.session_ids ?? []),
         ...(Array.isArray(input.session_ids) ? input.session_ids : []),
         ...mergeSessionIds(undefined, sourceSessionId),
       ]).slice(-12);
-      const isBatchResync =
-        sourceSessionId === "knowledge_synthesis" || sourceSessionId === "conversation_synthesis";
-      const prevObs = existing?.observation_count ?? 0;
+
+      const prevObs = switched ? 0 : existing?.observation_count ?? 0;
       if (existing && isBatchResync && key.startsWith("behavior_") && existing.value === value &&
           (input.observation_count ?? 1) <= prevObs && mergedSessions.every(id => existing.session_ids?.includes(id))) {
         return { ...existing };
@@ -887,14 +917,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           existing.evidence.excerpt === excerpt && existing.value === value && existing.category === category) {
         return { ...existing };
       }
-      const nextObs = existing
+      const nextObs = existing && !switched
         ? isBatchResync
           ? Math.max(prevObs, input.observation_count ?? 1)
           : Math.max(prevObs + 1, input.observation_count ?? prevObs + 1)
         : Math.max(1, input.observation_count ?? 1);
-      const baseConf = clamp(input.confidence ?? existing?.confidence ?? 0.65, 0, 1);
+      const baseConf = clamp(input.confidence ?? (switched ? undefined : existing?.confidence) ?? 0.65, 0, 1);
+      // Batch candidates already include their cross-session observation boost.
       const compoundedConfidence =
-        nextObs > 1 || mergedSessions.length > 1
+        !isBatchResync && (nextObs > 1 || mergedSessions.length > 1)
           ? computeCompoundedConfidence(baseConf, nextObs, Math.max(1, mergedSessions.length))
           : baseConf;
 
@@ -1532,8 +1563,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         candidates = [];
       }
     }
-    if (!llmAttemptedAndSucceeded && !personal) {
-      candidates = extractCanonicalDialogueDrafts(conversation, contextText, isFollowUp);
+    if (!personal) {
+      const rules = extractCanonicalDialogueDrafts(conversation, contextText, isFollowUp);
+      if (!llmAttemptedAndSucceeded) candidates = rules;
+      else {
+        // Keep literal negations and bilingual requests even when the model extrapolates
+        // an opposite preference, or rewords the same choice under a different key.
+        const explicit = rules.filter(c => hasExplicitAxis(c) && c.meta?.dimension !== "conclusion_first");
+        if (explicit.length) candidates = [...explicit, ...candidates.filter(c => !overlapsAxis(c, explicit))];
+      }
     }
 
     const created: UserProfileEntry[] = [];
@@ -1702,7 +1740,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     ];
     if (options?.mode === "hybrid" && deps.llm) {
       const llmExtra = await runLlmSynthesis(new Set(candidates.map(c => c.key)));
-      candidates.push(...llmExtra.slice(0, 3));
+      for (const extra of llmExtra.slice(0, 3)) {
+        if (!overlapsAxis(extra, candidates)) candidates.push(extra);
+      }
     }
 
     const created: UserProfileEntry[] = [];

@@ -16,6 +16,7 @@ import { createAnnotationStore } from "@savalet/annotations";
 import { SlidingWindowRateLimiter } from "@savalet/policy-core";
 import { ToolRuntime } from "@savalet/tool-runtime";
 import { buildTemporalVersionCue, buildWorkspaceSkeletonSnippet, enrichEvidenceTimestamps } from "./temporal-context.ts";
+import { inspectSmallScope, localFactQuestion } from "./local-facts.ts";
 import { formatEvidenceForPrompt } from "./shared.ts";
 import {
   buildSearchQuery,
@@ -1091,7 +1092,7 @@ test("model answer parser accepts JSON fences and plain citations", () => {
   assert.deepEqual(plain.evidence_ids, ["ev_2"]);
 
   const fallback = parseModelAnswer("没有行内引用", ["ev_1", "ev_2"]);
-  assert.deepEqual(fallback.evidence_ids, ["ev_1", "ev_2"]);
+  assert.deepEqual(fallback.evidence_ids, []);
   assert.equal(buildSearchQuery("总结 Tarjan 算法"), "Tarjan 算法");
 });
 
@@ -1112,7 +1113,7 @@ test("parseModelAnswer recovers truncated JSON instead of leaking raw braces", (
 
   const markdown = parseModelAnswer("## 标题\n\n自然 Markdown 正文", ["ev_1"]);
   assert.equal(markdown.text, "## 标题\n\n自然 Markdown 正文");
-  assert.deepEqual(markdown.evidence_ids, ["ev_1"]);
+  assert.deepEqual(markdown.evidence_ids, []);
 });
 
 test("LOCAL_RAG uses Markdown instruction and emits reasoning plus tool trace", async () => {
@@ -2275,7 +2276,7 @@ test("non-strict LOCAL_RAG keeps evidence_ids empty when model deliberately igno
   const promptSuffix = naturalLlm.calls.at(-1)?.envelope.dynamic_suffix.join("\n") ?? "";
   assert.match(promptSuffix, /候选参考片段/);
 
-  // 严格模式：仍保留兜底证据标注与严格取证规则
+  // 严格模式也不能将未引用的背景材料标成答案来源
   const strictLlm = new MockLlmGateway({
     replies: [{ text: "当前材料仅记录了供应商订货量数据。" }],
   });
@@ -2283,7 +2284,7 @@ test("non-strict LOCAL_RAG keeps evidence_ids empty when model deliberately igno
     { ...ownerCtx("Material Design 总共分为几代？"), strict_grounding: true },
     { ipc, llm: strictLlm },
   );
-  assert.deepEqual(strictAns.evidence_ids, ["ev_noise_excel"]);
+  assert.deepEqual(strictAns.evidence_ids, []);
 });
 
 test("conversational follow-up skips noisy index search in non-strict mode while strict mode and explicit lookups still search", async () => {
@@ -3425,4 +3426,150 @@ test("a verified delivery keeps distinct catalog pages and follow-up edits avail
   const names = llm.calls[3]?.options?.tools?.map(tool => tool.name) ?? [];
   assert.ok(names.includes("local_notes.write"));
   assert.ok(names.includes("catalog.query"));
+});
+
+test("a factual lookup does not bound multi-step tasks, attachments or explicit Work", () => {
+  const simple = ownerCtx("门票价格是多少？请标明原文行号");
+  assert.equal(localFactQuestion(simple), true);
+  assert.equal(localFactQuestion({ ...simple,
+    session_window: { recent_turns: 0, attachments_context: "额外资料" } }), false);
+  assert.equal(buildSearchQuery(simple.message), "门票价格");
+  assert.equal(localFactQuestion({ ...simple, interaction_mode: "work" }), false);
+  for (const message of ["门票价格是多少？再生成表格", "分别核对两版合同，哪一条变了？",
+    "门票价格是多少？儿童票呢？", "请分析为什么会涨价"]) {
+    assert.equal(localFactQuestion(ownerCtx(message)), false, message);
+  }
+});
+
+test("a short slice with a missing separator never proves full coverage", async () => {
+  const ipc = makeDataset();
+  const hit = { ...PRIVATE_EVIDENCE, text: "opening" };
+  const inspect = (size: number, version = hit.content_version) =>
+    inspectSmallScope(ipc, "ws_notes", [hit.visibility], [hit], async () => ({
+      truncated: false, evidence: { ...hit, evidence_id: "ev_full", text: hit.text.padEnd(size, "."), content_version: version },
+    }));
+  assert.equal((await inspectSmallScope(ipc, "ws_notes", [hit.visibility], [hit])), undefined);
+  assert.equal((await inspectSmallScope(ipc, "ws_notes", [hit.visibility],
+    [{ ...hit, text: "a".repeat(300) }]))?.complete, true);
+  assert.equal((await inspect(300))?.complete, true);
+  assert.equal((await inspect(297))?.complete, false);
+  assert.equal(await inspect(300, "changed"), undefined);
+});
+
+test("a strong match for a short question still allows a full Work handoff", async () => {
+  const hit = { ...PRIVATE_EVIDENCE, visibility: "ws:notes", title: "会议日期", text: "会议日期：见主办方补充公告", score: 1 };
+  const llm = new MockLlmGateway({ replies: [
+    { tool_calls: [{ call_id: "switch", tool_name: "switch_to_work", arguments: { reason: "需要补读公告" } }] },
+    { text: "要查补充公告。[ev_priv]" },
+  ] });
+  const answer = await handleRequest(ownerCtx("会议日期是什么？"), {
+    ipc: { ...makeDataset(), searchIndex: async () => ({ hits: [hit] }) }, llm,
+    harnessConfig: { max_agent_steps: 16 },
+  });
+  assert.ok(llm.calls[0]!.options?.tools?.some(tool => tool.name === "switch_to_work"));
+  assert.equal(answer.escalated_to_work, true);
+  assert.equal(answer.route, "AGENT_LOOP");
+  assert.ok(llm.calls[1]!.options?.tools?.some(tool => tool.name === "catalog.query"));
+});
+
+test("strict mode distinguishes required form fields from requests for their values", async () => {
+  for (const field of ["手机号", "邮箱"]) {
+    const hit = { ...PRIVATE_EVIDENCE, visibility: "ws:notes", evidence_id: "ev_478_d3db3197",
+      text: "提交表格必须填写" + field + "。", score: 1 };
+    const ipc = { ...makeDataset(), searchIndex: async () => ({ hits: [hit] }) };
+    const llm = new MockLlmGateway({ replies: [{ text: "必须填写 [ev_ref1]。" }] });
+    const required = await handleRequest({ ...ownerCtx("提交表格必须填写" + field + "吗？"), strict_grounding: true }, { ipc, llm });
+    assert.equal(required.usage.model_calls, 1);
+    assert.deepEqual(required.evidence_ids, [hit.evidence_id]);
+    assert.match(required.text, /ev_478_d3db3197/);
+    const missing = await handleRequest({ ...ownerCtx("负责人的" + field + "是什么？"), strict_grounding: true }, { ipc, llm });
+    assert.equal(missing.usage.model_calls, 0);
+    assert.deepEqual(missing.evidence_ids, []);
+  }
+});
+
+test("a missing or invented citation cannot be resolved by rank even for a single field", async () => {
+  const hit = { ...PRIVATE_EVIDENCE, visibility: "ws:notes", evidence_id: "ev_145_e778cbaf",
+    text: "品牌：群山。", score: 1 };
+  const ipc = { ...makeDataset(), searchIndex: async () => ({ hits: [hit] }) };
+  const llm = new MockLlmGateway({ replies: [{ text: "品牌是群山 [ev_001]。" }] });
+  const answer = await handleRequest({ ...ownerCtx("品牌是什么？"), strict_grounding: true }, { ipc, llm });
+  assert.match(llm.calls[0]!.envelope.dynamic_suffix.join(" "), /唯一可用的出处标记 \[ev_ref1\]/);
+  assert.deepEqual(answer.evidence_ids, []);
+  assert.equal(answer.text, "品牌是群山 [unverified-evidence]。");
+  assert.ok(answer.warnings.some(warning => warning.includes("HALLUCINATED_EVIDENCE")));
+});
+
+test("retry a name field only on a miss and only return evidence with a matching label", async () => {
+  const queries: string[] = [];
+  const hit = { ...PRIVATE_EVIDENCE, visibility: "ws:notes", text: "品牌：群山。", score: 1 };
+  const ipc = { ...makeDataset(), searchIndex: async ({ query }: { query: string }) => {
+    queries.push(query);
+    return { hits: query === "品牌" ? [hit, { ...hit, evidence_id: "ev_else", text: "这里讨论品牌。" }] : [] };
+  } };
+  const llm = new MockLlmGateway({ replies: [{ text: "群山 [ev_priv]" }] });
+  const answer = await handleRequest({ ...ownerCtx("笔记里的品牌名称是什么？"), strict_grounding: true }, { ipc, llm });
+  assert.deepEqual(queries, ["笔记里的品牌名称", "品牌"]);
+  assert.deepEqual(answer.evidence_ids, ["ev_priv"]);
+  assert.doesNotMatch(llm.calls[0]!.envelope.dynamic_suffix.join(" "), /这里讨论品牌/);
+});
+
+test("unique literal answers, ambiguous answers and unsupported refusals have different citation behavior", async () => {
+  const hit = { ...PRIVATE_EVIDENCE, visibility: "ws:notes", text: "剧团演出场地为月光厅。演出未提供餐饮。", score: 1 };
+  for (const [raw, duplicate, expected] of [
+    ["月光厅", false, ["ev_priv"]], ["月光厅", true, []], ["音乐厅", false, []],
+    ["演出未提供餐饮。 [ev_priv]", false, ["ev_priv"]],
+    ["资料未提供联系方式。 [ev_priv]", false, []],
+    ["现有片段里没有本场的信息：只提到了别的剧团 [ev_priv]。", false, []],
+    ["通知里没有活动地址。现有通知只写了人数 [ev_priv]。", false, []],
+    ["现有资料里没提到演出时间，只说了剧团名字 [ev_priv]。", false, []],
+  ] as const) {
+    const ipc = { ...makeDataset(), searchIndex: async () => ({ hits: duplicate ?
+      [hit, { ...hit, evidence_id: "ev_other", doc_id: "other", text: "月光厅正在装修。" }] : [hit] }) };
+    const llm = new MockLlmGateway({ replies: [{ text: raw }] });
+    const answer = await handleRequest({ ...ownerCtx("演出场地在哪？只回答名称。"), strict_grounding: true }, { ipc, llm });
+    assert.deepEqual(answer.evidence_ids, expected, raw);
+    assert.doesNotMatch(answer.text, /ev_/);
+  }
+});
+
+test("count and date filters run before pagination and preserve workspace restrictions", async () => {
+  const changes: ChangeRecord[] = Array.from({ length: 22 }, (_, index) => ({
+    workspace_id: index === 21 ? "other" : "ws_notes", file_id: "file-" + index,
+    change_id: "c-" + index, change_type: "added", visibility: "ws:notes",
+    rel_path: index < 20 ? index + ".md" : "appendix.PDF",
+    source_time: index < 20 ? "2026-07-10T00:00:00Z" : "2026-06-01T00:00:00Z",
+    detected_at: "2026-07-12T00:00:00Z",
+  }));
+  const ipc = createMockSavaletdClient({ changes });
+  for (const [message, expected] of [
+    ["2026年6月更新了哪些文件？", /appendix\.PDF/],
+    ["2026年6月新增了几份 PDF 文件？", /新增了 1 个 PDF 文件/],
+    ["2026年7月新增了多少个文件？", /新增了 20 个文件/],
+    ["2026年13月新增了多少个文件？", /请检查日期/],
+  ] as const) {
+    const answer = await handleRequest(ownerCtx(message), { ipc });
+    assert.equal(answer.route, "DIRECT_QUERY");
+    assert.equal(answer.usage.model_calls, 0);
+    assert.match(answer.text, expected);
+  }
+});
+
+test("when a neighbor is separately retrieved the prompt cites it once, otherwise its lines stay visible", async () => {
+  const heading = { ...PRIVATE_EVIDENCE, visibility: "ws:notes", text: "会议安排",
+    locator: { ...PRIVATE_EVIDENCE.locator, start_line: 1, end_line: 1 },
+    context_after: "集合时间：九点", context_start_line: 1, context_end_line: 2 };
+  const line = { ...heading, text: heading.context_after, evidence_id: "ev_time",
+    locator: { ...heading.locator, start_line: 2, end_line: 2 }, context_after: undefined,
+    context_before: heading.text };
+  for (const separate of [true, false]) {
+    const ipc = { ...makeDataset(), searchIndex: async () => ({ hits: separate ? [heading, line] : [heading] }) };
+    const llm = new MockLlmGateway({ replies: [{ text: separate ? "九点 [ev_time]" : "九点 [ev_priv]" }] });
+    const answer = await handleRequest({ ...ownerCtx("会议几点集合？"), strict_grounding: true }, { ipc, llm });
+    const source = answer.evidences?.[0];
+    assert.match(source?.excerpt ?? "", /集合时间：九点/);
+    assert.equal(source?.locator.end_line, 2);
+    assert.equal(source?.locator.start_line, separate ? 2 : 1);
+    assert.equal(llm.calls[0]!.envelope.dynamic_suffix.join(" ").split("集合时间：九点").length, 2);
+  }
 });

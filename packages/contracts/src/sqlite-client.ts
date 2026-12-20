@@ -93,6 +93,10 @@ export interface ResilientSavaletdClientOptions {
   now?: () => number;
 }
 
+// A refresh may keep serving an unchanged snapshot until its atomic replacement.
+const CURRENT_CHUNK = `(f.index_state = 'indexed' OR
+    (f.index_state = 'pending' AND f.indexed_at IS NOT NULL AND f.content_hash = c.content_hash
+     AND f.workspace_id = c.workspace_id AND f.rel_path = c.rel_path))`;
 const RRF_K = 60.0;
 const DENSE_VECTOR_MIN_COSINE = 0.28;
 const DEFAULT_MAX_SLICE_LINES = 200;
@@ -113,7 +117,7 @@ const EN_STOP_WORDS = new Set([
 ]);
 
 const CN_STOP_CHARS = new Set(
-  "的了吗呢啊吧呀哦嘛里把被给让很都也挺咱您谁哪啥咋么哈该和与或跟及在找有多是用",
+  "的了吗呢啊吧呀哦嘛里把被给让很都也挺咱您谁哪啥咋么哈该和与或跟及在找有多是",
 );
 
 const VALID_DEPTHS = new Set<ProcessingDepth>([
@@ -575,7 +579,7 @@ function loadAdjacentContext(
        FROM requested r JOIN chunks c ON c.id = r.chunk_id JOIN files f ON f.file_id = c.file_id
        WHERE c.file_id = r.file_id AND c.content_hash = r.content_hash AND c.workspace_id = r.workspace_id
          AND f.workspace_id = r.workspace_id AND f.content_hash = r.content_hash
-         AND f.visibility = r.visibility AND f.index_state = 'indexed'
+         AND f.visibility = r.visibility AND ${CURRENT_CHUNK}
      )
      SELECT a.id AS anchor_id, n.id, n.start_line, n.text
      FROM anchors a CROSS JOIN chunks n
@@ -745,6 +749,7 @@ export function createSqliteReadonlySavaletdClient(
     workspaceId: string | undefined,
     ftsQuery: string,
     limit: number,
+    docCap = 0,
   ): ChunkRow[] {
     if (scopes.length === 0 || limit <= 0) return [];
     let sql = `SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
@@ -754,19 +759,27 @@ export function createSqliteReadonlySavaletdClient(
                JOIN chunks c ON c.id = chunk_fts.rowid
                JOIN files f ON f.file_id = c.file_id
                WHERE chunk_fts MATCH ?
-                 AND f.index_state = 'indexed'
+                 AND ${CURRENT_CHUNK}
                  AND f.visibility IN (${placeholders(scopes.length)})`;
     const params: Array<string | number> = [ftsQuery, ...scopes];
     if (workspaceId) {
       sql += " AND f.workspace_id = ?";
       params.push(workspaceId);
     }
-    sql += " ORDER BY bm25(chunk_fts) ASC, c.id ASC LIMIT ?";
-    params.push(limit);
-
-    try {
-      const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const page = (where: string, args: Array<string | number>) => {
+      const rows = db.prepare(where + " ORDER BY bm25(chunk_fts), c.id LIMIT ?")
+        .all(...args, limit) as Array<Record<string, unknown>>;
       return rows.map(asChunkRow);
+    };
+    try {
+      const hits = page(sql, params);
+      if (docCap > 0 && hits.length === limit) {
+        const seen = new Set(hits.map(h => h.doc_id));
+        if (seen.size * docCap < limit) {
+          hits.push(...page(sql + " AND c.doc_id NOT IN (" + placeholders(seen.size) + ")", [...params, ...seen]));
+        }
+      }
+      return hits;
     } catch {
       return [];
     }
@@ -837,7 +850,7 @@ export function createSqliteReadonlySavaletdClient(
     const visible = `f.visibility IN (${placeholders(scopes.length)})`;
     const scope = workspaceId ? `likely(${visible}) AND f.workspace_id = ?` : visible;
     const labels = workspaceId ? [...scopes, workspaceId] : scopes;
-    let where = `WHERE v.space_id = ? AND f.index_state = 'indexed' AND ${scope}`;
+    let where = `WHERE v.space_id = ? AND ${CURRENT_CHUNK} AND ${scope}`;
     const args: Array<string | number> = [spaceId, ...labels];
     if (tableExists(db, "vector_binding")) {
       const active = db.prepare("SELECT space_id, dim FROM vector_binding WHERE id=1").get();
@@ -994,6 +1007,11 @@ export function createSqliteReadonlySavaletdClient(
           clauses.push("workspace_id = ?");
           values.push(params.workspace_id);
         }
+        if (params.filters?.extension) {
+          clauses.push("lower(substr(rel_path, -length(?))) = lower(?)");
+          const suffix = "." + params.filters.extension.replace(/^\.+/, "");
+          values.push(suffix, suffix);
+        }
         if (params.filters?.processing_depth) {
           clauses.push("processing_depth = ?");
           values.push(params.filters.processing_depth);
@@ -1045,21 +1063,40 @@ export function createSqliteReadonlySavaletdClient(
 
     async recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult> {
       const scopes = normalizeScopes(params.visible_scopes);
-      if (scopes.length === 0) return { changes: [], pending_count: 0 };
+      const empty: ChangesRecentResult = {
+        changes: [], pending_count: 0,
+        ...(params.include_total ? { total: 0, file_count: 0 } : {}),
+      };
+      if (scopes.length === 0) return empty;
       const limit = Math.min(200, Math.max(1, Math.floor(params.limit || 20)));
 
       return withDb((db) => {
-        if (!tableExists(db, "changes")) return { changes: [], pending_count: 0 };
+        if (!tableExists(db, "changes")) return empty;
         const clauses: string[] = [`visibility IN (${placeholders(scopes.length)})`];
         const values: Array<string | number> = [...scopes];
         if (params.workspace_id) {
           clauses.push("workspace_id = ?");
           values.push(params.workspace_id);
         }
-        if (params.since) {
-          clauses.push("COALESCE(source_time, detected_at) >= ?");
-          values.push(params.since);
+        for (const [boundary, op] of [[params.since, ">="], [params.until, "<"]] as const) {
+          if (!boundary) continue;
+          const stamp = Date.parse(boundary);
+          clauses.push("COALESCE(source_time, detected_at) " + op + " ?");
+          values.push(Number.isFinite(stamp) ? new Date(stamp).toISOString().replace(".000Z", "Z") : boundary);
         }
+        if (params.change_type) {
+          clauses.push("change_type = ?");
+          values.push(params.change_type);
+        }
+        if (params.extension) {
+          clauses.push("lower(substr(rel_path, -length(?))) = lower(?)");
+          const suffix = "." + params.extension.replace(/^\.+/, "");
+          values.push(suffix, suffix);
+        }
+        if (params.include_total) db.exec("BEGIN");
+        const counts = params.include_total ? db.prepare(
+          "SELECT COUNT(*) AS total, COUNT(DISTINCT file_id) AS file_count FROM changes WHERE " + clauses.join(" AND ")
+        ).get(...values) as { total: number; file_count: number } : undefined;
         const rows = db
           .prepare(
             `SELECT change_id, workspace_id, file_id, rel_path, change_type,
@@ -1088,6 +1125,7 @@ export function createSqliteReadonlySavaletdClient(
 
         const scopeSet = new Set(scopes);
         return {
+          ...counts,
           changes: rows.map(asChangeRecord).filter((c) => scopeSet.has(c.visibility)),
           pending_count: Math.max(0, Number(pendingRow?.cnt ?? 0)),
         };
@@ -1145,12 +1183,13 @@ export function createSqliteReadonlySavaletdClient(
         if (!tableExists(db, "chunks") || !tableExists(db, "chunk_fts") || !tableExists(db, "files")) {
           return { hits: [] };
         }
-        const candidateLimit = Math.max(12, topK * 3);
+        const cap = params.max_chunks_per_doc ?? 0;
+        const candidateLimit = Math.max(cap > 0 && cap < topK ? 32 : 12, topK * 3);
 
         const execLexical = (): ChunkRow[] => {
           const strictExpr = buildSqliteFtsQuery(query);
           let lexical = strictExpr
-            ? runLexical(db, scopes, params.workspace_id, strictExpr, candidateLimit)
+            ? runLexical(db, scopes, params.workspace_id, strictExpr, candidateLimit, Math.min(cap, topK))
             : [];
           if (lexical.length < topK) {
             const relaxed = buildSqliteRelaxedFtsQuery(query);
@@ -1349,7 +1388,8 @@ export function createSqliteReadonlySavaletdClient(
           });
         }
         const file = asFileRecord(fileRow);
-        if (file.index_state === "deleted" || !scopes.includes(file.visibility)) {
+        if ((file.index_state !== "indexed" && !(file.index_state === "pending" && file.indexed_at)) ||
+            !scopes.includes(file.visibility)) {
           throw new IpcClientError("SCOPE_FORBIDDEN", `文档不存在或无权访问：${params.doc_id}`, {
             reason_code: "SCOPE_FORBIDDEN",
           });
@@ -1373,10 +1413,10 @@ export function createSqliteReadonlySavaletdClient(
             .prepare(
               `SELECT start_line, end_line, title, text
                FROM chunks
-               WHERE file_id = ?
+               WHERE file_id = ? AND content_hash = ? AND workspace_id = ? AND rel_path = ?
                ORDER BY chunk_index ASC, id ASC`,
             )
-            .all(file.file_id) as Array<Record<string, unknown>>;
+            .all(file.file_id, file.content_hash, file.workspace_id, file.rel_path) as Array<Record<string, unknown>>;
 
           if (chunkRows.length === 0) {
             throw new IpcClientError(
@@ -1467,7 +1507,8 @@ export function createSqliteReadonlySavaletdClient(
           });
         }
         const file = asFileRecord(fileRow);
-        if (file.index_state === "deleted" || !scopes.includes(file.visibility)) {
+        if ((file.index_state !== "indexed" && !(file.index_state === "pending" && file.indexed_at)) ||
+            !scopes.includes(file.visibility)) {
           throw new IpcClientError("SCOPE_FORBIDDEN", `文档不存在或无权访问：${params.doc_id}`, {
             reason_code: "SCOPE_FORBIDDEN",
           });
@@ -1490,10 +1531,10 @@ export function createSqliteReadonlySavaletdClient(
             .prepare(
               `SELECT start_line, end_line, title, text
                FROM chunks
-               WHERE file_id = ?
+               WHERE file_id = ? AND content_hash = ? AND workspace_id = ? AND rel_path = ?
                ORDER BY chunk_index ASC, id ASC`,
             )
-            .all(file.file_id) as Array<Record<string, unknown>>;
+            .all(file.file_id, file.content_hash, file.workspace_id, file.rel_path) as Array<Record<string, unknown>>;
 
           if (chunkRows.length === 0) {
             throw new IpcClientError(

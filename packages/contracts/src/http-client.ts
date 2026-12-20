@@ -436,8 +436,12 @@ export function createHttpSavaletdClient(
     async recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult> {
       const result = await request<ChangesRecentResult>("changes.recent", params);
       const changes = Array.isArray(result.changes) ? result.changes : [];
+      const scoped = filterByVisibleScopes(changes, normalizeVisibleScopes(params.visible_scopes))
+        .filter(c => !params.workspace_id || c.workspace_id === params.workspace_id);
       return {
-        changes: filterByVisibleScopes(changes, normalizeVisibleScopes(params.visible_scopes)),
+        changes: scoped,
+        ...(scoped.length === changes.length && typeof result.total === "number" && typeof result.file_count === "number"
+          ? { total: result.total, file_count: result.file_count } : {}),
         pending_count: typeof result.pending_count === "number" ? result.pending_count : 0,
       };
     },

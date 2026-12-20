@@ -1,5 +1,5 @@
-import { currentTimeQuestion } from "@savalet/router";
-import type { Evidence, RequestContext } from "@savalet/contracts";
+import { catalogExtension, currentTimeQuestion } from "@savalet/router";
+import type { ChangeType, Evidence, RequestContext } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import { reviewEvidenceSummaries } from "../review.ts";
 import { changeTime, errorCode, isEvidenceLike, safeLabel, traceStep } from "../shared.ts";
@@ -8,9 +8,9 @@ import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
 type DirectIntent = "recent" | "count" | "tags" | "catalog";
 
 function detectDirectIntent(message: string): DirectIntent {
-  if (/(多少|几篇|数量|总数|统计)/.test(message)) return "count";
+  if (/(多少|几[篇个份]|数量|总数|统计)/.test(message)) return "count";
   if (/(标签|分类|栏目)/.test(message)) return "tags";
-  if (/(最近|近期|最新|更新|变更|变化|新增|修改|删除)/.test(message)) return "recent";
+  if (/(最近|近期|最新|更新|变更|变化|新增|修改|删除|移除|改名|重命名|添加|新建)/.test(message)) return "recent";
   return "catalog";
 }
 
@@ -68,7 +68,17 @@ export async function handleDirectQuery(
   const intent = detectDirectIntent(ctx.message);
   const warnings: string[] = [];
 
-  if (intent === "recent") {
+  const monthFilter = parseMonthFilter(ctx.message);
+  if (!monthFilter && /20\d{2}\s*(?:年\s*\d{1,2}\s*月|-\d{1,2})/.test(ctx.message)) {
+    return { text: "请检查日期，月份应在 1 到 12 之间。", evidence_ids: [], content_version: "direct-query-v1", warnings };
+  }
+  const extension = ctx.message.match(catalogExtension)?.[1]?.toLowerCase();
+  const kind: ChangeType | undefined = /新增|新建|添加/.test(ctx.message) ? "added"
+    : /删除|移除/.test(ctx.message) ? "deleted"
+    : /重命名|改名/.test(ctx.message) ? "renamed"
+    : /修改/.test(ctx.message) ? "modified" : undefined;
+  const countChanges = intent === "count" && (monthFilter || kind || /更新|变更/.test(ctx.message));
+  if (intent === "recent" || countChanges) {
     const result = await traceStep(
       deps,
       {
@@ -87,20 +97,40 @@ export async function handleDirectQuery(
         deps.ipc.recentChanges({
           visible_scopes: scopes,
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          ...(monthFilter ? {
+            since: monthFilter.key + "-01T00:00:00Z",
+            until: new Date(Date.UTC(monthFilter.year, monthFilter.month, 1)).toISOString().replace(".000Z", "Z"),
+          } : {}),
+          ...(kind ? { change_type: kind } : {}),
+          ...(extension ? { extension } : {}),
+          include_total: true,
           limit: 20,
         }),
     );
     const rawChanges = Array.isArray(result.changes) ? result.changes : [];
-    const monthFilter = parseMonthFilter(ctx.message);
     const scopedChanges = rawChanges.filter(
       (change) =>
         scopes.includes(change.visibility) &&
         (!workspaceId || change.workspace_id === workspaceId) &&
+        (!extension || change.rel_path.toLowerCase().endsWith("." + extension)) &&
+        (!kind || change.change_type === kind) &&
         (!monthFilter ||
           isoMonthKey(change.source_time ?? change.detected_at) === monthFilter.key),
     );
     const changes = scopedChanges.sort((a, b) => changeTime(b) - changeTime(a)).slice(0, 20);
 
+    const complete = scopedChanges.length === rawChanges.length && result.total !== undefined;
+    const total = complete ? result.total! : changes.length;
+    if (countChanges) {
+      const fileCount = complete ? result.file_count : undefined;
+      const action = kind === "added" ? "新增" : kind === "deleted" ? "删除" : kind === "renamed" ? "重命名" : kind === "modified" ? "修改" : "变更";
+      return {
+        text: fileCount === undefined ? "当前服务未返回完整变更统计，无法确认文件总数。"
+          : (monthFilter?.label ?? "当前可见范围内") + action + "了 " + fileCount + " 个" +
+            (extension ? " " + extension.toUpperCase() + " " : "") + "文件。",
+        evidence_ids: [], content_version: "direct-query-v1", warnings,
+      };
+    }
     const usesDetectedAt = changes.some(
       (change) => typeof change.source_time !== "string" || change.source_time.length === 0,
     );
@@ -120,9 +150,9 @@ export async function handleDirectQuery(
               ? `${monthFilter.label}没有可显示的变更记录。`
               : "当前可见范围内暂无最近变更记录。",
           ];
-    const title = monthFilter
-      ? `${monthFilter.label}变更（按来源时间排序，共 ${changes.length} 条）：`
-      : `最近变更（按来源时间排序，共 ${changes.length} 条）：`;
+    const countLabel = complete ? "共 " + total + " 条" : "本页 " + changes.length + " 条";
+    const title = (monthFilter?.label ?? "最近") + "变更（按来源时间排序，" + countLabel +
+      (total > changes.length ? "，显示前 " + changes.length + " 条" : "") + "）：";
     const pending =
       typeof result.pending_count === "number" && result.pending_count > 0
         ? [`另有 ${result.pending_count} 项变更待处理。`]
@@ -153,6 +183,7 @@ export async function handleDirectQuery(
       deps.ipc.listCatalog({
         visible_scopes: scopes,
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        ...(extension ? { filters: { extension } } : {}),
         limit: 50,
         offset: 0,
       }),
@@ -162,6 +193,7 @@ export async function handleDirectQuery(
     .filter(
       (file) =>
         scopes.includes(file.visibility) &&
+        (!extension || file.rel_path.toLowerCase().endsWith("." + extension)) &&
         (!workspaceId || file.workspace_id === workspaceId),
     )
     .sort((a, b) => {
@@ -181,7 +213,7 @@ export async function handleDirectQuery(
       .join("\n");
     return {
       text: redactText(
-        `当前可见范围内共有 ${total} 个文件。${preview.length > 0 ? `\n前 ${Math.min(files.length, 5)} 个：\n${preview}` : ""}`,
+        `当前可见范围内共有 ${total} 个${extension ? " " + extension.toUpperCase() + " " : ""}文件。${preview.length > 0 ? `\n前 ${Math.min(files.length, 5)} 个：\n${preview}` : ""}`,
       ),
       evidence_ids: [],
       content_version: "direct-query-v1",

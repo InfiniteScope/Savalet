@@ -10,8 +10,6 @@ import {
 import {
   USER_PROFILE_CATEGORIES,
   createResilientSavaletdClient,
-  orderEvidence,
-  searchWithReference,
   formatOutlineMarkdown,
   resolveDocumentOutline,
   type AnnotationKind,
@@ -28,6 +26,7 @@ import { AuditTrail, evaluatePolicy, redactText } from "@savalet/policy-core";
 import { createUserProfileService, durableStatement, extractCanonicalDialogueDrafts, parsePersonalStatement, projectStatement, type UserProfileService } from "@savalet/profile-user";
 import {
   buildContextBrief,
+  searchContextEvidence,
   loadProfileMarkdown,
   ContextBriefError,
 } from "./brief.ts";
@@ -249,17 +248,11 @@ function createExecutor(
     if (!decision.allowed) return toolError(decision.reason_code);
 
     try {
-      const result = await searchWithReference(options.ipc, {
-        visible_scopes: allowedScopes,
-        ...(workspaceId ? { workspace_id: workspaceId } : {}),
-        query,
-        mode,
-        top_k: topK,
-      });
-      const hits = orderEvidence(query, (Array.isArray(result.hits) ? result.hits : [])
-        .filter((hit) => isUsableEvidence(hit, allowedScopes)))
-        .map((hit) => sanitizeEvidence(hit));
-      return textResult({ hits, count: hits.length, visible_scopes: allowedScopes });
+      const hits = await searchContextEvidence(options.ipc, {
+        visible_scopes: allowedScopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
+      }, topK);
+      const sanitized = hits.map(hit => sanitizeEvidence(hit));
+      return textResult({ hits: sanitized, count: hits.length, visible_scopes: allowedScopes });
     } catch {
       return toolError("TOOL_EXECUTION_FAILED");
     }
@@ -296,7 +289,7 @@ function createExecutor(
         start_line: startLine,
         end_line: endLine,
       });
-      if (!isUsableEvidence(result?.evidence, allowedScopes)) {
+      if (!isUsableEvidence(result?.evidence, allowedScopes) || result.evidence.doc_id !== docId) {
         return toolError("SCOPE_FORBIDDEN");
       }
       let docAnnotations: EnrichedDocumentAnnotation[] = [];
