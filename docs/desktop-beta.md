@@ -1,6 +1,6 @@
-# 0.2 桌面体验与公测准备
+# 0.2 桌面体验与公测记录
 
-0.2.0 Beta 的五个安装包已生成，未发布。安装包版本号为 `0.2.0`，GitHub 标签预留 `v0.2.0`，发布时勾选 **Pre-release**。
+2026-12-20 已在主仓库发布 [Savalet 0.2.0 Beta](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.0)。标签 `v0.2.0` 指向 `1e43b43`，安装包版本号为 `0.2.0`。这是预发布版，请从[官网下载区](https://savalet.infinitescope.site/#beta)按系统和处理器手动下载。Windows 正式版自动更新通道保持不变。
 
 ## 目标与验收
 
@@ -28,7 +28,8 @@
 - Windows x64 的 EXE 来自 `5f650ae`。验证了内置公钥对应的更新签名、版本与下载地址，核对了 ZIP 里的同名文件。解包后，在隔离目录启动 Rust 服务、Node 工作台、CLI 和 MCP。Edge 通过隔离工作台生成演示截图。前端构建、全仓类型检查通过。Node 测试通过 857 项，因 Windows 符号链接权限跳过 1 项。Rust 工作区通过 102 项，桌面宿主通过 19 项。
 - [macOS 15 和 Ubuntu 24.04 原生验收](https://github.com/InfiniteScope/Savalet/actions/runs/50606625490)使用 `e7b5ab8`，与 Windows 构建之间只调整了 Unix 打包和验收脚本。两种系统各覆盖 x64、ARM64。挂载 DMG 或解开 DEB，校验 macOS 临时签名，在提取副本中运行 WebView、终端、悬浮窗入库、设置保存、退出清理和独立 CLI、MCP。Ubuntu 在 Xvfb 下另测键盘唤起。
 - 成品在本机 `release/`，`SHA256SUMS` 汇总五个安装包、Windows 的更新签名和 `latest.json`。四个 Unix 包各有独立的 `.sha256`。安装包内随附 [Apache-2.0](../LICENSE) 和[第三方声明](../THIRD_PARTY_NOTICES.md)。发布前须区分应用更新签名与系统信任。Windows 未签 Authenticode，macOS 尚无 Developer ID 和公证。干净账户安装、旧版升级、卸载重装与公网更新仍待验收。
-- 官网 `a51c8e6` 已部署。Chrome、Edge、Firefox 和 WebKit 通过本地交互检查。已核对线上 HTTPS、首页、静态资源、索引和博客分流。使用实际文件名模拟 GitHub 预发布，五个下载链接均指向主仓库的对应附件。线上只按公开附件显示下载。
+- 官网 `a51c8e6` 已部署。Chrome、Edge、Firefox 和 WebKit 通过本地交互检查。已核对线上 HTTPS、首页、静态资源、索引和博客分流。
+- 发布后刷新了[官网索引](https://savalet.infinitescope.site/releases.json)。使用未登录的浏览器从官网下载 Windows x64、macOS 双架构与 Ubuntu 双架构的安装包，五份文件的大小及 SHA-256 均与本地成品一致。另核对移动端布局下的五个链接。匿名下载的更新清单、签名和五份校验文件也与本地逐字节一致。
 
 ### 开发版验证记录
 
