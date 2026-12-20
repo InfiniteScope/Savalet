@@ -1,11 +1,12 @@
 // Run on an isolated CI machine. Exercise the actual system WebView and the
-// native resource layout using debug binaries, without producing an installer.
+// native resource layout using debug binaries or a disposable copy from an installer.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { distribution } from "./package-unix.mjs";
 import { desktopDataParent } from "../../packages/contracts/src/desktop-paths.ts";
 
 if (process.platform !== "linux" && process.platform !== "darwin") throw Error("Expected macOS or Linux");
@@ -29,12 +30,30 @@ for (const key of Object.keys(env)) {
 const data = join(desktopDataParent(process.platform, env, home), identifier);
 const settings = join(data, "desktop.json");
 mkdirSync(home, { recursive: true });
-mkdirSync(binary, { recursive: true });
-copyFileSync(join(desktop, "target/debug/savalet-desktop"), command);
-chmodSync(command, 0o755);
-execFileSync(process.execPath, [
-  "scripts/desktop/stage.mjs", runtime, identifier, resolve("target/debug/savaletd"),
-], { stdio: "inherit" });
+if (process.env.SAVALET_SMOKE_PACKAGE === "true") {
+  const { filename } = distribution(process.platform, process.arch);
+  const installer = resolve("release", filename);
+  if (mac) {
+    const mount = join(root, "mounted");
+    execFileSync("hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, installer]);
+    try {
+      cpSync(join(mount, "Savalet.app"), join(root, "Savalet.app"), { recursive: true, verbatimSymlinks: true });
+    } finally {
+      execFileSync("hdiutil", ["detach", mount]);
+    }
+    execFileSync("codesign", ["--verify", "--deep", "--strict", join(root, "Savalet.app")]);
+  } else {
+    execFileSync("dpkg-deb", ["--extract", installer, root]);
+  }
+  console.log("Testing the application extracted from " + filename);
+} else {
+  mkdirSync(binary, { recursive: true });
+  copyFileSync(join(desktop, "target/debug/savalet-desktop"), command);
+  chmodSync(command, 0o755);
+  execFileSync(process.execPath, [
+    "scripts/desktop/stage.mjs", runtime, identifier, resolve("target/debug/savaletd"),
+  ], { stdio: "inherit" });
+}
 execFileSync(bundledNode, ["-e", "require('@napi-rs/canvas').createCanvas(2,2).toBuffer('image/png')"],
   { cwd: runtime, env });
 console.log("Staged native canvas and both executables.");

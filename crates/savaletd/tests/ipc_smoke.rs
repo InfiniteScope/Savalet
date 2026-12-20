@@ -446,7 +446,7 @@ watcher:
     let health = ok_result(&health);
     assert_eq!(health["workspaces_ready"], 2);
     assert_eq!(health["index_queue_depth"], 0);
-    assert!(health["version"].as_str().unwrap().contains("0.1.0"));
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
 
     // 2. workspace.scan（启动时已扫描，增量应为 0 变更）
     let scan = call(

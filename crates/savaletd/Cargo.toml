@@ -1,6 +1,7 @@
 [package]
 name = "savaletd"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 repository.workspace = true
 description = "Savalet Rust 常驻守护进程入口：装配各底层 crate 并暴露 Local IPC v1 服务"

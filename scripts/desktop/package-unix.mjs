@@ -42,13 +42,14 @@ export function bundleOptions(mac, runtime, icons) {
 
 function signHelpers(runtime) {
   const identity = process.env.APPLE_SIGNING_IDENTITY;
-  if (!identity || identity === "-") {
+  if (!identity) {
     console.warn("Local build only. Use a Developer ID and notarization for public distribution.");
     return;
   }
   for (const file of readdirSync(runtime, { recursive: true })) {
     if (!["node", "savaletd"].includes(file) && !file.endsWith(".node")) continue;
-    execFileSync("/usr/bin/codesign", ["--force", "--sign", identity, "--timestamp", "--options", "runtime",
+    execFileSync("/usr/bin/codesign", ["--force", "--sign", identity,
+      identity === "-" ? "--timestamp=none" : "--timestamp", "--options", "runtime",
       ...(file === "node" ? ["--entitlements", join(tools, "node-entitlements.plist")] : []),
       join(runtime, file)], { stdio: "inherit" });
   }
@@ -85,11 +86,19 @@ async function build() {
     if (matches.length !== 1) throw Error("Expected a single " + format + " for " + config.version);
     const artifact = join(bundle, format, matches[0]);
     let installed = join(bundle, "macos/Savalet.app/Contents/Resources/runtime");
+    if (mac) {
+      run("hdiutil", ["verify", artifact]);
+      run("codesign", ["--verify", "--deep", "--strict", join(bundle, "macos/Savalet.app")]);
+    }
     if (!mac) {
       run("dpkg-deb", ["--extract", artifact, join(scratch, "unpacked")]);
       installed = join(scratch, "unpacked/usr/lib", config.productName, "runtime");
     }
     for (const exe of ["node", "savaletd", "bin/savalet"]) accessSync(join(installed, exe), constants.X_OK);
+    for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "licenses/Rust.txt",
+      "licenses/Node.txt", "licenses/Bergamot.md", "licenses/fonts-liberation_1.07.4.orig.tar.gz"]) {
+      accessSync(join(installed, file), constants.R_OK);
+    }
     run(join(installed, "node"), ["-e", "require('@napi-rs/canvas').createCanvas(1,1)"], installed);
     const hash = createHash("sha256");
     for await (const part of createReadStream(artifact)) hash.update(part);

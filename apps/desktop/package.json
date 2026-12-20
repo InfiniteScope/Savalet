@@ -1,7 +1,8 @@
 {
   "name": "@savalet/app-desktop",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Savalet Tauri 2 lightweight desktop shell with managed local sidecars, native OS dialogs, and portable-pty terminal bridge",
   "type": "module",
   "scripts": {

@@ -1,6 +1,6 @@
 # 桌面平台与安装准备
 
-目前可以从源码在 Windows、macOS 和 Linux 上试用。公测安装包待整体验收后再构建。功能入口和实测记录见[桌面验收](desktop-beta.md)，Windows 分发、签名和更新见 [Windows 桌面指南](windows-release.md)。
+目前可以从源码在 Windows、macOS 和 Linux 上试用。0.2.0 Beta 的安装包以[主仓库实际发布的附件](https://github.com/InfiniteScope/Savalet/releases)为准。功能入口和实测记录见[桌面验收](desktop-beta.md)，Windows 分发、签名和更新见 [Windows 桌面指南](windows-release.md)。
 
 ## 在本机体验
 
@@ -40,17 +40,17 @@ pnpm --filter @savalet/app-desktop dev
 
 ## 维护与验证
 
-[原生检查](../.github/workflows/desktop-check.yml) 手动运行。它用锁定依赖和干净临时目录，在目标系统以调试程序演练安装后的资源布局和启动方式，不生成安装包。Linux 使用 Xvfb 和独立 D-Bus 会话。测试入口为 [smoke-unix.mjs](../scripts/desktop/smoke-unix.mjs)。
+[原生检查](../.github/workflows/desktop-check.yml) 手动运行。默认用调试程序演练安装后的资源布局。勾选 `package` 后，在所选原生运行器上构建安装包，挂载 DMG 或解开 DEB，验证临时副本的运行时和系统 WebView，再将安装包和校验文件作为 Actions 产物保存一天。没有创建标签、发布 Release 或写入仓库的步骤。Linux 使用 Xvfb 和独立 D-Bus 会话。测试入口为 [smoke-unix.mjs](../scripts/desktop/smoke-unix.mjs)。
 
 1. 检查 CLI、MCP、Node、原生 canvas、Rust 数据服务与 SQLite 建库。启动主窗和独立浮窗，验证快捷键控制、终端启动/缩放/回收、窗口显隐和退出。
 2. 发布前另在实际桌面检查首次启动、托盘图标、快捷键冲突、休眠唤醒、多显示器缩放、中文输入法和从文件管理器拖放。Linux 覆盖有托盘的 X11 与 Wayland。
 3. 安装验收需在无开发工具的新账户上完成。验证签名或校验和、安装、启动、打开旧数据备份副本、升级、卸载后数据保留和重装。不要用正在使用的知识库做覆盖测试。
 
-### 整体验收后的分发步骤
+### 构建与分发
 
-在对应系统和 CPU 架构上执行 `pnpm package:unix`。使用官方 Node.js 24 和 Rust native target。脚本随包带上本机 Node 和原生模块，依赖系统 WebView。构建工具使用单独的 npm 锁文件，首次构建自动安装。文件及 SHA-256 放在仓库的 `release/`，不会覆盖同名产物。命令不上传、不改版本、不发布更新。
+在对应系统和 CPU 架构上执行 `pnpm package:unix`。使用官方 Node.js 24 和 Rust native target。脚本随包带上本机 Node 和原生模块，依赖系统 WebView。构建工具使用单独的 npm 锁文件，首次构建自动安装。首次组装会按版本获取 Node 许可、按固定 SHA-256 获取随附字体源码，缓存在 `target/`。文件及 SHA-256 放在仓库的 `release/`，不会覆盖同名产物。命令不上传、不改版本、不发布更新。
 
-- **macOS** 计划分架构生成 DMG，用户打开后拖入「应用程序」。最低版本按 [Node 24 构建要求](https://github.com/nodejs/node/blob/v24.15.0/BUILDING.md) 设为 13.5。发布前在受控构建机配置 Developer ID 及[签名和公证](https://v2.tauri.app/distribute/sign/macos/)，用 Gatekeeper 检查最终产物。资源在 `Savalet.app/Contents/Resources/runtime/`。
+- **macOS** 分架构生成 DMG，用户打开后拖入「应用程序」。最低版本按 [Node 24 构建要求](https://github.com/nodejs/node/blob/v24.15.0/BUILDING.md) 设为 13.5。发布前在受控构建机配置 Developer ID 及[签名和公证](https://v2.tauri.app/distribute/sign/macos/)，用 Gatekeeper 检查最终产物。CI 的本地签名（ad hoc）只适合验收，不能代替 Developer ID 与公证。资源在 `Savalet.app/Contents/Resources/runtime/`。
 - **Linux** 首批面向 Ubuntu 24.04 的 deb。用系统软件安装器或 `sudo apt install ./实际下载的文件名.deb` 解析系统依赖。资源在 `/usr/lib/Savalet/runtime/`。[Debian 打包说明](https://v2.tauri.app/distribute/debian/) 中的构建机版本会影响可运行系统范围。暂不承诺其他发行版。
 - 两端首批按手动安装替换升级验收。在[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 使用与打包版本相符的 `v<版本>` 标签，上传实际验收通过的 `Savalet-<版本>-macOS-<arch>.dmg`、`Savalet-<版本>-Linux-<arch>.deb` 和各自的 `.sha256` 文件。架构为 `arm64` 或 `x64`。[官网下载区](../apps/site/README.md#release-index)按附件逐项开放。Windows 的签名清单只用于 Windows 安装版。
 

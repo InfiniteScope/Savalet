@@ -1,6 +1,7 @@
 [package]
 name = "savalet-watcher"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 repository.workspace = true
 description = "OS 文件监听、去抖、脏子树标记与定期对账调度"

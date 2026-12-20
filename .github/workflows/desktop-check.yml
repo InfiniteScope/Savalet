@@ -2,6 +2,10 @@ name: Desktop compatibility
 on:
   workflow_dispatch:
     inputs:
+      package:
+        description: Build native test installers and keep them as CI artifacts for one day
+        type: boolean
+        default: false
       runners:
         description: JSON list of native macOS and Linux runners
         required: true
@@ -57,15 +61,32 @@ jobs:
             plugins/desktop-verifier/src/desktop-verifier.test.ts apps/web-console/src/companion.test.ts
           pnpm build:web
       - name: Build and test the host without bundling
+        if: ${{ !inputs.package }}
         run: |
           rustc --version
           cargo build --locked -p savaletd
           cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features packaged
           cargo build --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features packaged
+      - name: Assemble the installer and verify the packaged runtime
+        if: inputs.package
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then export APPLE_SIGNING_IDENTITY=-; fi
+          pnpm package:unix
       - name: Launch in an isolated profile and exit from the native WebView
+        env:
+          SAVALET_SMOKE_PACKAGE: ${{ inputs.package }}
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             dbus-run-session -- xvfb-run -a env SAVALET_SMOKE_X11=1 node scripts/desktop/smoke-unix.mjs
           else
             node scripts/desktop/smoke-unix.mjs
           fi
+      - name: Save the verified installer without creating a GitHub release
+        if: inputs.package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Savalet-${{ matrix.os }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

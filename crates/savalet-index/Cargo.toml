@@ -1,6 +1,7 @@
 [package]
 name = "savalet-index"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 repository.workspace = true
 description = "分块索引、FTS5/词法与向量混合检索、RRF 重排与精确行号切片读取"

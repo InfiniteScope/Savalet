@@ -1,4 +1,5 @@
 // Stage an allowlist into a new directory. Never copy the repository or a user's data.
+import { fontSource, rustLicenses } from "./licenses.mjs";
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -46,6 +47,9 @@ if (!existsSync(nodeLicense)) {
   writeFileSync(nodeLicense, data);
 }
 copy(nodeLicense, "licenses/Node.txt");
+for (const name of ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]) copy(name);
+rustLicenses(join(destination, "licenses"));
+fontSource(join(destination, "licenses"));
 
 const require = createRequire(import.meta.url);
 const pdf = realpathSync("apps/server/node_modules/pdfjs-dist");
@@ -58,7 +62,7 @@ for (const file of ["package.json", "LICENSE", "cmaps", "standard_fonts", "iccs"
   copy(join(pdf, file), join("node_modules/pdfjs-dist", file));
 }
 for (const dir of [canvas, native]) {
-  for (const file of readdirSync(dir).filter(name => /(\.node|\.js|package\.json|LICENSE)$/.test(name))) {
+  for (const file of readdirSync(dir).filter(name => /(\.node|\.js|package\.json|LICENSE|sbom\.cdx\.json)$/.test(name))) {
     copy(join(dir, file), join("node_modules/@napi-rs", dir.split(/[\\/]/).at(-1), file));
   }
 }
