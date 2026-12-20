@@ -13,12 +13,13 @@
 | 0.2 桌面体验与公测 | [发布与验收记录](desktop-beta.md) · [桌面平台指南](desktop-platforms.md) · [官网与下载](../apps/site/README.md) | 托盘、浮窗、引导、主题页、macOS、Linux 与移动端计划 |
 | 桌面壳、终端、验证器 | [桌面端](../apps/desktop/README.md) · D027、D030 | [宿主桥](../apps/desktop/src-tauri/src/bridge.rs) · [服务端](../apps/server/src/server.ts) |
 | Windows 安装包与更新 | [安装、签名与发布](windows-release.md) | [打包脚本](../scripts/windows/package.ps1) · [更新校验](../apps/desktop/src-tauri/src/updates.rs) |
-| 页面、交互、CSP | [工作台](../apps/web-console/src/client/) | [前端](../apps/web-console/src/client/) · [构建检查](../apps/web-console/src/web-console.test.ts) |
+| 页面、交互、CSP | [WebUI 约定](../CONTRIBUTING.md#webui) | [前端](../apps/web-console/src/client/) · [构建检查](../apps/web-console/src/web-console.test.ts) |
 | 模块归属、检索、路由、画像 | [架构与请求管线](init/architecture.md) · [术语](init/project-overview.md) | [Rust 数据面](../crates/) · [TS 控制面](../packages/) |
 | 召回、对话与工具开销 | [复现命令](../eval/README.md#检索与-work-实测) | [检索实测](../eval/runners/reports/retrieval-2026-12-17.md) · [日常对话与跨端偏好](../eval/runners/reports/conversation-2026-12-18.md) · [Work 文件工具](../eval/runners/reports/work-2026-12-17.md) · [断点恢复与用量对照](../eval/runners/reports/work-recovery-2026-12-19.md) |
 | IPC、路径与索引 | [接口 §10](init/interface-contracts.md#ipc-v1) | [Rust 分派](../crates/savaletd/src/daemon.rs) · [TS 客户端](../packages/contracts/src/http-client.ts) |
 | 鉴权、插件、文件写入 | [接口 §8–9、§13](init/interface-contracts.md) · D012、D016、D028–D030 | [策略](../packages/policy-core/) · [路径](../crates/savalet-security/) · [写入测试](../apps/server/src/workspace-write-policy.test.ts) |
 | CLI、MCP、上下文简报 | [使用示例](../skills/savalet-context/SKILL.md) · [接口 §14](init/interface-contracts.md#agent-interop) | [CLI](../apps/cli/) · [MCP 工具](../apps/mcp-server/src/index.ts) |
-| 查项目进度或历史原因 | [首版资料与图示](init/README.md) | 对照当前工作树和相关提交 |
+| 测试、跨模块协作 | [贡献与验证](../CONTRIBUTING.md) · [评测](../eval/README.md) | [根脚本](../package.json) · [Rust 工作区](../Cargo.toml) |
+| 查项目进度或历史原因 | [发布与验收记录](desktop-beta.md) · [首版资料与图示](init/README.md) | 对照当前工作树和相关提交 |
 
 **判断依据**　已接受且仍适用的决定优先于设计说明，后续明确修订覆盖原条款。协议以[接口约定](init/interface-contracts.md)和两端类型共同核对。实际行为查实现与测试，发现偏差时明确指出并同步受影响的规范。
