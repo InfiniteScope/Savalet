@@ -111,66 +111,66 @@
         <div class="section-label mono"><i class="slashes"></i>01<span></span>IN PRACTICE</div>
         <div class="scene-grid">
           <div class="scene-intro">
-            <h2 id="scenes-title">场景体验</h2>
-            <p>下个月的技术交流会，你有十分钟。<br>手册都给了，Agent 怎么还答错退款期限？</p>
-            <div class="choices" aria-label="选择体验场景">
-              <a href="#sharing" id="choose-sharing"><span class="mono">01</span>偏好共享<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
-              <a href="#discovery" id="choose-discovery"><span class="mono">02</span>资料发现<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
-              <a href="#citations" id="choose-citations"><span class="mono">03</span>原文溯源<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
-              <a href="#recap" id="choose-recap"><span class="mono">04</span>试讲复盘<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+            <h2 id="scenes-title">一次技术分享</h2>
+            <p>下个月，我要在一场大模型技术交流会上讲十五分钟。最近我一直在研究 Agent 的记忆，正好借这个机会，聊聊自己的发现。</p>
+            <div class="choices" aria-label="准备分享的四个阶段">
+              <a href="#sharing" id="choose-sharing"><span class="mono">01</span>敲定题目<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a href="#discovery" id="choose-discovery"><span class="mono">02</span>查找资料<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a href="#citations" id="choose-citations"><span class="mono">03</span>准备讲稿<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a href="#recap" id="choose-recap"><span class="mono">04</span>试讲之后<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
             </div>
           </div>
           <div class="examples">
             <article class="scene" id="sharing">
-              <h3>你总把失败案例挪到第一页</h3>
-              <p>几次改稿时，你都让知侍把失败案例放在架构图前面。它从对话中整理出一条建议。<span>确认后，已接入的 Codex 可以按需读取。用 WorkBuddy 或 Mavis 时，直接粘贴导出的简报。</span></p>
+              <h3><span>Agent 的记忆越多，</span><span>就越懂我们吗？</span></h3>
+              <p>我打开 Codex，和它一起定下了这个题目。<span>通过知侍，它找到了我以前收藏的论文和写过的研究笔记，也能参考我前几次改稿时留下的偏好。</span></p>
               <div class="sample">
                 <div class="sample-header">
                   <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">知侍 · 偏好建议</span>
                   <span class="mono">示例 01 / 04</span>
                 </div>
                 <div class="suggestion">
-                  <q>技术分享先讲一个失败案例，再解释原理。</q>
+                  <q>做技术分享时，我喜欢从实际问题讲起，多讲实验和自己的理解。</q>
                   <button class="small-button requires-js" type="button" id="accept" aria-pressed="false" aria-controls="brief">
                     <svg class="icon" aria-hidden="true"><use href="#check"/></svg><span>确认偏好</span>
                   </button>
                 </div>
-                <div class="handoff"><svg class="icon" aria-hidden="true"><use href="#share"/></svg>给主力 Agent 的简报</div>
+                <div class="handoff"><svg class="icon" aria-hidden="true"><use href="#share"/></svg>和 Codex 一起写开场白</div>
                 <dl class="brief" id="brief" aria-live="polite">
-                  <div><dt>本次任务</dt><dd>准备十分钟分享，解释 Agent 为何引用了过期的退款条款。</dd></div>
-                  <div><dt>讲述习惯</dt><dd id="preference">这条建议还在等你确认，暂不加入简报。</dd></div>
+                  <div><dt>我</dt><dd>只有十五分钟，第一句话怎么说？</dd></div>
+                  <div><dt>Codex</dt><dd id="preference">大家有没有想过，Agent 是怎么记住我们的？</dd></div>
                 </dl>
               </div>
             </article>
 
             <article class="scene" id="discovery">
-              <h3>从一个疑问，找到两条线索</h3>
-              <p>模型漏看了关键段落，还是压根就读错了版本？<span>在「发现」里切换主题、查看译文，把有用的资料存进这次分享的笔记。</span></p>
+              <h3>研究人员是怎么验证的？</h3>
+              <p>我在知侍的「发现」里浏览了近半年的研究进展，又顺着参考文献找到了几篇早期的论文。<span>遇到英文资料，我先用本地翻译读摘要，再把值得细看的论文和技术博客存进这次分享的知识库。</span></p>
               <div class="sample">
                 <div class="sample-header">
-                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">发现 · 兴趣与来源</span>
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">发现 · 长期记忆</span>
                   <span class="mono">示例 02 / 04</span>
                 </div>
-                <div class="topics requires-js" role="group" aria-label="兴趣主题">
-                  <button type="button" aria-pressed="true" aria-controls="context">长上下文</button>
-                  <button type="button" aria-pressed="false" aria-controls="engineering">Agent 工程</button>
+                <div class="topics requires-js" role="group" aria-label="资料类型">
+                  <button type="button" aria-pressed="true" aria-controls="context">研究论文</button>
+                  <button type="button" aria-pressed="false" aria-controls="engineering">技术博客</button>
                 </div>
                 <div class="reading" id="reading" aria-live="polite">
-                  <div id="context" data-note="长上下文与信息位置">
-                    <div lang="en"><h4>Lost in the Middle</h4>
-                      <p>In multi-document QA, moving the relevant passage into the middle can make it harder for a model to use.</p>
+                  <div id="context" data-note="长期记忆">
+                    <div lang="en"><h4>LongMemEval: Benchmarking Chat Assistants on Long-Term Interactive Memory</h4>
+                      <p>In one experiment, GPT-4o was more accurate when shown only the relevant conversations than when it read the entire chat history.</p>
                     </div>
-                    <div lang="zh-CN" hidden><h4>关键信息藏在长文本中间时</h4>
-                      <p>在多文档问答实验中，把关键段落挪到上下文中间，有些模型就更难用好这段信息。</p>
+                    <div lang="zh-CN" hidden><h4>LongMemEval 与长期记忆</h4>
+                      <p>研究人员做了一组对照实验。只给 GPT-4o 看相关的几段对话，它的准确率比读完整段聊天记录时更高。</p>
                     </div>
-                    <a href="https://arxiv.org/abs/2307.03172" target="_blank" rel="noopener noreferrer">arXiv · Liu 等人，阅读论文</a>
+                    <a href="https://arxiv.org/abs/2410.10813" target="_blank" rel="noopener noreferrer">arXiv · Wu 等人，阅读论文</a>
                   </div>
-                  <div id="engineering" data-note="按需检索与上下文工程" hidden>
+                  <div id="engineering" data-note="让 Agent 记笔记" hidden>
                     <div lang="en"><h4>Effective context engineering for AI agents</h4>
-                      <p>An agent can start with a file reference, then retrieve the passages it needs while it works.</p>
+                      <p>An agent can keep notes on its progress and consult them later, even after the original conversation is out of view.</p>
                     </div>
-                    <div lang="zh-CN" hidden><h4>怎样为 Agent 准备上下文</h4>
-                      <p>可以先让 Agent 知道资料在哪里，等问题明确后，再去读需要的段落。试试把这一招用在两版手册上。</p>
+                    <div lang="zh-CN" hidden><h4>怎样帮 Agent 记住工作进度</h4>
+                      <p>Agent 可以边做边记下进度。即使之后看不到原来的对话，它也能翻开笔记，接着上次的工作往下做。</p>
                     </div>
                     <a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents" target="_blank" rel="noopener noreferrer">Anthropic Engineering · 阅读原文</a>
                   </div>
@@ -181,55 +181,74 @@
                   </button>
                   <button class="small-button" id="save-reading" type="button" aria-controls="saved-note" aria-pressed="false">存入示例库</button>
                 </div>
-                <p id="saved-note" class="result-line requires-js" role="status">目标目录 · 技术交流会</p>
+                <p id="saved-note" class="result-line requires-js" role="status">保存到「技术分享」</p>
               </div>
             </article>
 
             <article class="scene" id="citations">
-              <h3>最后三题，为什么还错？</h3>
-              <p>请 Codex 对照入库笔记和实验记录起草提纲。<span>点脚注核对记录。你会把哪一句写上幻灯片？</span></p>
+              <h3>写完发言稿，接着做幻灯片</h3>
+              <p>我和 Codex 逐段改稿。每写到一个实验结果，我就点开知侍里的引用，对照原文核实数字。<span>定稿后，我换到平时用的办公 Agent。它也接入了知侍，能读到我授权的讲稿和笔记，还知道我喜欢大图、少字，每页只讲一个观点。</span></p>
               <div class="sample">
                 <div class="sample-header">
-                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">对话 · 技术交流会</span>
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">技术分享 · 同一份资料</span>
                   <span class="mono">示例 03 / 04</span>
                 </div>
-                <div class="exchange">
-                  <h4>同样的 20 道题，按需检索有帮助吗？</h4>
-                  <p>这次多答对了 5 题<button type="button" class="cite" aria-pressed="true" aria-controls="line-4" aria-label="查看引用 1">[1]</button>。剩下 3 题都引用了旧版条款<button type="button" class="cite" aria-pressed="false" aria-controls="line-5" aria-label="查看引用 2">[2]</button>。下次可以单独测版本筛选。</p>
+                <div class="topics requires-js" role="group" aria-label="查看分享材料" id="formats">
+                  <button type="button" aria-pressed="true" aria-controls="speech">发言稿</button>
+                  <button type="button" aria-pressed="false" aria-controls="slide">幻灯片</button>
                 </div>
-                <div class="excerpt">
-                  <div><svg class="icon" aria-hidden="true"><use href="#document"/></svg><span id="source-file">问答实验.md</span> <span class="mono">L3 – L5</span></div>
-                  <p><b>03</b>## 同一模型，20 道退款问题</p>
-                  <p id="line-4" class="marked"><b>04</b>整本手册答对 12 题，按问题检索答对 17 题。</p>
-                  <p id="line-5"><b>05</b>剩下 3 题都引用了旧版手册的 7 天条款。</p>
+                <div id="speech">
+                  <div class="exchange">
+                    <h4>我原以为，聊得越多，Agent 就越了解我。</h4>
+                    <p>读到 LongMemEval 这篇论文，我有点意外。只看相关对话时，GPT-4o 的准确率是 <span class="datum">87.0%<button type="button" class="cite" aria-pressed="true" aria-controls="line-4" aria-label="查看引用 1">[1]</button></span>。让它把聊天记录从头读到尾，准确率却降到了 <span class="datum">60.6%<button type="button" class="cite" aria-pressed="false" aria-controls="line-5" aria-label="查看引用 2">[2]</button></span>。</p>
+                  </div>
+                  <div class="excerpt">
+                    <div><svg class="icon" aria-hidden="true"><use href="#document"/></svg><span id="source-file">长期记忆.md</span> <span class="mono">L3 – L5</span></div>
+                    <p><b>03</b>## LongMemEval 阅读笔记</p>
+                    <p id="line-4" class="marked"><b>04</b>只给 GPT-4o 看包含所需信息的对话，准确率为 87.0%。</p>
+                    <p id="line-5"><b>05</b>让它读完整的聊天记录，准确率为 60.6%。</p>
+                  </div>
+                  <span class="sr" id="citation-status" role="status"></span>
                 </div>
-                <span class="sr" id="citation-status" role="status"></span>
+                <figure id="slide" class="talk-slide">
+                  <h4>只看相关对话，准确率反而更高</h4>
+                  <div class="bar-row"><span>相关对话</span><meter min="0" max="100" value="87" aria-label="只看相关对话的准确率"></meter><strong>87.0%</strong></div>
+                  <div class="bar-row"><span>完整记录</span><meter min="0" max="100" value="60.6" aria-label="阅读完整记录的准确率"></meter><strong>60.6%</strong></div>
+                  <figcaption>GPT-4o · Oracle 与 LongMemEval S · <span>未使用 Chain-of-Note</span></figcaption>
+                </figure>
+                <p class="sample-note">数据来自 <a href="https://arxiv.org/html/2410.10813v2#S3.F3" target="_blank" rel="noopener noreferrer">LongMemEval 论文图 3(b)</a>。</p>
               </div>
             </article>
+
             <article class="scene" id="recap">
-              <h3>这次的十分钟，下次的习惯</h3>
-              <p>试讲时，同事追问「那检索总比长上下文好吗？」<span>你补上了答错的三题。以后也想这样讲，就把反例留在偏好里。</span></p>
+              <h3>试讲后，我把那张图挪到了前面</h3>
+              <p>听完试讲，同事说：“看到这张图，我才明白你开头为什么这么问。”<span>我把图挪到开场后面，先讲实验结果，再解释原理。再讲一遍，大家很快就跟上了。</span></p>
               <div class="sample">
                 <div class="sample-header">
-                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">技术交流会 · 试讲稿</span>
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">试讲后的提纲</span>
                   <span class="mono">示例 04 / 04</span>
                 </div>
                 <ol class="outline">
-                  <li id="opening">开场 · 比较整本手册与按需检索。</li>
+                  <li id="opening">开场 · 大家有没有想过，Agent 是怎么记住我们的？</li>
+                  <li>实验 · 展示那张图，比较两种读法的准确率。</li>
+                  <li>讨论 · 聊天记录越攒越多，怎么让 Agent 找到眼下最有用的几段？</li>
                   <li id="research" hidden></li>
-                  <li>实验 · 20 题中，整本手册答对 12 题，按需检索答对 17 题。</li>
-                  <li>演示 · 隐藏过期手册，重跑那 3 道题。</li>
                 </ol>
                 <div class="suggestion">
-                  <q>以后讲技术结论时，给每条结论配一个反例。</q>
+                  <q>做技术分享时，先展示实验现象，再解释背后的原理。</q>
                   <button class="small-button requires-js" type="button" id="remember" aria-pressed="false" aria-controls="next-brief">记住这个习惯</button>
                 </div>
-                <div class="handoff">下次分享的偏好简报</div>
-                <p class="result-line" id="next-brief" aria-live="polite">新建议待确认。</p>
-                <p class="sample-note">十分钟的时限只用于这次分享。</p>
+                <div class="handoff">知侍会记住这次调整吗？</div>
+                <p class="result-line" id="next-brief" aria-live="polite">我跟知侍聊了这次试讲。它把新的讲解顺序记成了一条偏好，等我确认。</p>
               </div>
             </article>
-            <p class="sample-note">交互仅在本页生效，刷新后重置。文章可查原文，偏好、对话和实验数据均为演示。</p>
+            <div class="story-footer">
+              <p class="sample-note">互动示例，操作仅在本页生效。</p>
+              <a class="story-next requires-js" href="#discovery">去查资料<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a class="story-next requires-js" href="#citations" hidden>看讲稿和幻灯片<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a class="story-next requires-js" href="#recap" hidden>看看试讲效果<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a class="story-next requires-js" href="#start" hidden>跟着教程试一试<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+            </div>
           </div>
         </div>
       </div>
@@ -259,7 +278,7 @@
               <ol>
                 <li>到<a href="#beta">下载区</a>选择系统和处理器。Windows 运行 EXE，macOS 打开 DMG 后将应用拖入「应用程序」，Ubuntu 用软件安装器打开 DEB。标为待发布的版本暂时没有公开安装包。</li>
                 <li>打开「设置 → 模型与 RAG」，添加对话模型。使用云端服务时选择提供商、粘贴 API Key。使用本地模型时先启动本地服务，再选对应接口。</li>
-                <li>从目录选择可用模型，必要时点「刷新目录」。列表里没有时填入服务商提供的模型 ID。测试连接，保存并启用。回到 Chat，问一句「我要用十分钟讲一次失败的实验，怎么开场？」</li>
+                <li>从目录选择可用模型，必要时点「刷新目录」。列表里没有时填入服务商提供的模型 ID。测试连接，保存并启用。回到 Chat，问一句「我要做一次十五分钟的技术分享，谈谈 Agent 的记忆。可以从什么问题讲起？」</li>
               </ol>
               <p class="tip">只想让外部 Agent 查笔记？可以跳过对话模型，先添加资料，再看第 5 节。向量和重排模型也可以稍后再配。</p>
               <figure>
@@ -268,44 +287,46 @@
               </figure>
             </article>
             <article id="library">
-              <h3>把一份实验笔记放进知识库</h3>
+              <h3>把一份阅读笔记放进知识库</h3>
               <ol>
-                <li>新建「技术交流会」文件夹，把下面的示例保存为 <code>问答实验.md</code>。也可以直接选已有的笔记目录。</li>
+                <li>新建「技术分享」文件夹，把下面的示例保存为 <code>长期记忆.md</code>。也可以直接选已有的笔记目录。</li>
                 <li>在工作台右侧「知识库」点「添加目录」，选中这个文件夹，选择加入知识库。只查阅时保留只读权限。请勿选择整个磁盘或用户主目录。</li>
                 <li>打开目录，等文件显示已索引。临时项目可设为「仅作工作目录」，它不会出现在日常检索里。</li>
               </ol>
               <div class="note-example">
-                <div><b>问答实验.md</b><button type="button" class="requires-js" id="copy-note" aria-live="polite">复制示例</button></div>
-                <pre id="sample-text"># 问答实验（演示数据）
+                <div><b>长期记忆.md</b><button type="button" class="requires-js" id="copy-note" aria-live="polite">复制示例</button></div>
+                <pre id="sample-text"># Agent 的记忆越多，就越懂我们吗？
 
-## 同一模型，20 道退款问题
-整本手册答对 12 题，按问题检索答对 17 题。
-剩下 3 题都引用了旧版手册的 7 天条款。
+## LongMemEval 阅读笔记
+只给 GPT-4o 看包含所需信息的对话，准确率为 87.0%。
+让它读完整的聊天记录，准确率为 60.6%。
 
-## 复盘
-这家示例商店的新版手册把退款期限改为 14 天。
-下一轮只保留生效版本，重测那 3 题。尚无结果。</pre>
+摘自 LongMemEval 图 3(b)。对比 Oracle 和 LongMemEval S，均未使用 Chain-of-Note。
+https://arxiv.org/abs/2410.10813
+
+## 我的想法
+这组实验让我想到，除了存下聊天记录，还得想办法找出眼下最有用的几段。</pre>
               </div>
             </article>
             <article id="ask">
-              <h3>多答对了几题？从哪儿看出来的？</h3>
+              <h3>核对幻灯片上的两个数字</h3>
               <ol>
-                <li>选中「技术交流会」旁的「用于对话」。检查输入框下的范围，打开「仅知识库」，这样资料不足时更容易发现。</li>
-                <li>问「同样的 20 道题，按需检索有帮助吗？请给出处。」点击回答里的引用角标，右侧切到「证据」，对照文件名和行号。</li>
-                <li>核对第 4、5 行。答对的题数从 12 增至 17，剩下 3 题都引用了旧版。追问「筛掉旧版以后呢？」笔记只写了重测计划，不能据此断定会答对。</li>
+                <li>选中「技术分享」旁的「用于对话」。检查输入框下的范围，打开「仅知识库」，这样资料不足时更容易发现。</li>
+                <li>问「LongMemEval 的实验里，GPT-4o 读完整聊天记录和只看相关对话时，准确率各是多少？请给出出处。」点回答里的引用，在右侧「证据」查看文件名和行号。</li>
+                <li>检查第 4、5 行。87.0% 对应只看相关对话，60.6% 对应读完整记录。正式引用前，再对照<a href="https://arxiv.org/html/2410.10813v2#S3.F3" target="_blank" rel="noopener noreferrer">论文图 3(b)</a>核实实验条件。</li>
               </ol>
-              <p class="tip">查不到时，在「设置 → 模型与 RAG → 召回测试」搜「退款」，先确认原文能被检索到。切回「全部知识库」即可扩大范围。</p>
+              <p class="tip">查不到时，在「设置 → 模型与 RAG → 召回测试」搜「LongMemEval」，先确认原文能被检索到。切回「全部知识库」即可扩大范围。</p>
               <figure>
-                <a href="./media/workbench.webp" target="_blank" rel="noopener"><img src="./media/workbench.webp" width="1800" height="1125" loading="lazy" alt="工作台右侧可核对问答实验与版本记录"></a>
-                <figcaption>演示工作区另有版本记录。把引用与实验笔记对照，区分实测结果和猜想。</figcaption>
+                <a href="./media/workbench.webp" target="_blank" rel="noopener"><img src="./media/workbench.webp" width="1800" height="1125" loading="lazy" alt="在工作台右侧对照阅读笔记，核对发言稿中的实验数据"></a>
+                <figcaption>示例工作区 · 点开发言稿里的引用，查看对应的阅读笔记。</figcaption>
               </figure>
             </article>
             <article id="memory">
               <h3>把常说的话留给下一次</h3>
               <ol>
-                <li>打开左侧「用户画像 → 添加偏好」。比如写「技术分享先讲一个失败案例，再解释原理」，选择适用场景。只在工作中用的习惯可以限定到工作区。</li>
+                <li>打开左侧「用户画像 → 添加偏好」。比如写「做技术分享时，先展示实验现象，再解释背后的原理」，选择适用场景。只在工作中用的习惯可以限定到工作区。</li>
                 <li>在「待审建议」里看依据，合适就确认，不准确就编辑或忽略。外部 Agent 提出的偏好也要先经过审核。</li>
-                <li>新建对话，试着问「帮我准备十分钟的 Agent 技术分享」。这次想换格式，直接在问题里说明。长期习惯变了，可以编辑或删除已生效的条目。</li>
+                <li>新建对话，试着问「帮我排一下这次技术分享的幻灯片顺序」。这次想换格式，直接在问题里说明。长期习惯变了，可以编辑或删除已生效的条目。</li>
               </ol>
               <figure>
                 <a href="./media/profile-dark.webp" target="_blank" rel="noopener"><img src="./media/profile-dark.webp" width="1800" height="1125" loading="lazy" alt="深色外观下的用户画像区分了生效偏好和待审建议"></a>
@@ -317,7 +338,7 @@
               <ol>
                 <li>进入「设置 → 跨端接入 → 本机接入」，重新扫描，选择信任的客户端，例如 OpenCode 或 Codex CLI。首次可以先选「只读偏好」，需要查笔记时再选「知识库与工具」。</li>
                 <li>预览技能和 MCP 配置的变化，核对目标文件后点「一键接入」。若有冲突，查看跳过的项目，在「手动配置」中按提示合并。</li>
-                <li>重启客户端并新建会话。问「下个月要讲一次 Agent 问答实验，帮我起草开场」，检查有没有调用 Savalet。已接入知识库时可以再问那三道错题用了哪版手册。</li>
+                <li>重启客户端并新建会话。问「下个月我要讲 Agent 的长期记忆，帮我写一段开场白」，检查有没有调用 Savalet。已接入知识库时，可以让它根据《长期记忆》里的两组数据准备一页幻灯片。</li>
               </ol>
               <p class="tip">在 WorkBuddy、Mavis 等客户端也可以粘贴「导出简报」的内容。选好场景和知识范围，点「查看简报正文」，核对之后复制或下载 Markdown。简报是当时的快照。</p>
               <figure>
@@ -328,17 +349,17 @@
             <article id="read">
               <h3>从发现一篇文章到存成笔记</h3>
               <ol>
-                <li>打开「发现」，添加自己关心的主题，例如「长上下文」或「Agent 工程」，选择技术博客、Hacker News 或 arXiv 等来源。删除不感兴趣的主题，刷新后按标题、作者或关键词找资料。</li>
+                <li>打开「发现」，添加自己关心的主题，例如「Agent 记忆」或「上下文工程」，选择技术博客、Hacker News 或 arXiv 等来源。删除不感兴趣的主题，刷新后按标题、作者或关键词找资料。</li>
                 <li>选中条目后，按 <kbd>O</kbd> 看原文，<kbd>S</kbd> 收藏，<kbd>T</kbd> 翻译。首次使用离线翻译时，按提示准备语言包，之后可以在本机读英文标题和摘要的译文。</li>
-                <li>启用「本地笔记」插件，给「技术交流会」目录写入权限并启用索引。为论文点「存为笔记」，或为支持的博客点「AI 总结」。检查正文、来源和位置，再点「确认保存并入库」。</li>
+                <li>启用「本地笔记」插件，给「技术分享」目录写入权限并启用索引。为论文点「存为笔记」，或为支持的博客点「AI 总结」。检查正文、来源和位置，再点「确认保存并入库」。</li>
               </ol>
               <p class="tip">收藏只是给条目做标记。想在知识库里问到它，需要把内容保存成笔记并完成索引。用云端模型归纳时，相关正文会发给服务商。</p>
             </article>
             <article id="tools">
-              <h3>把试讲稿和新习惯分开存</h3>
+              <h3>用 Work 保存发言稿</h3>
               <ol>
-                <li>在「设置 → 官方插件」启用「本地笔记」，单独给目标文件夹写入权限。在 Work 选好范围并保留「写入前确认」，试试「把失败案例、20 题的对照和验证计划写进试讲稿.md」。核对路径和变更再批准。</li>
-                <li>试讲后在「用户画像」确认或手动添加「以后每条技术结论配一个反例」。十分钟的时限只写进本次提问。外部 Agent 的修改不会自动成为长期偏好。</li>
+                <li>在「设置 → 官方插件」启用「本地笔记」，单独给目标文件夹写入权限。在 Work 选好范围并保留「写入前确认」，试试「结合长期记忆.md 里的实验结果，把开场白和讲解写进发言稿.md」。核对路径和变更再批准。</li>
+                <li>试讲后，如果以后也想先展示实验、再讲原理，可以在「用户画像」确认这条建议或手动添加。十五分钟的时限只写在这次的任务里。</li>
                 <li>启用「桌面悬浮窗」后，点胶囊快问，选择「转为笔记」再编辑。拖入文件时检查提取的正文与保存位置。隐藏后右键托盘图标，选「显示悬浮窗」。</li>
                 <li>想在项目里运行本机 CLI，可启用终端插件，从「终端」选文件夹，再开标签。终端由你直接操作。结束会话后可以停用或卸载插件，之后还能装回。</li>
               </ol>
@@ -377,7 +398,7 @@
               <p>从一个常用的资料目录开始就好。知侍会给选定的工作区建立索引，你可以保留原来的文件夹结构，按目录查看变化，按文档和行号查证。想在工作台里对话时，再配置模型。</p>
             </details>
             <details>
-              <summary>平时不做分享，也能怎么用？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <summary>平时还能用知侍做什么？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
               <p>把洗衣机说明书放进「家用电器」，问「怎么单独脱水？请标出原文」。把课程通知和作业要求放进同一目录，问「这周哪几项要交，分别要交什么格式？请引用通知」。出门前也可以把车票和酒店确认邮件整理成文字，按时间列成行程。</p>
             </details>
             <details>
@@ -406,7 +427,7 @@
             </details>
             <details>
               <summary>接入后，为什么另一个 Agent 没用我的偏好？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
-              <p>先确认偏好已经生效、场景匹配，再检查客户端是否重启、对应工具是否加载。工具是否调用由客户端决定。「只读偏好」也无法读取实验笔记。排查时可以直接让它查询一次 Savalet，或导出简报核对内容。</p>
+              <p>先确认偏好已经生效、场景匹配，再检查客户端是否重启、对应工具是否加载。工具是否调用由客户端决定。选择「只读偏好」时，客户端无法读取知识库里的笔记。排查时可以直接让它查询一次 Savalet，或导出简报核对内容。</p>
             </details>
             <details>
               <summary>怎么下载和更新？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
@@ -464,7 +485,7 @@
           <a id="releases" href="https://github.com/InfiniteScope/Savalet/releases" hidden>所有版本与校验文件<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
           <a href="#start">安装教程<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
         </div>
-        <noscript>启用 JavaScript 可查看各平台发行状态。仓库公开后也可以直接前往 <a href="https://github.com/InfiniteScope/Savalet/releases">GitHub Releases</a> 查找安装包。</noscript>
+        <noscript>启用 JavaScript 可查看各平台发行状态。也可以直接前往 <a href="https://github.com/InfiniteScope/Savalet/releases">GitHub Releases</a> 查找安装包。</noscript>
       </div>
     </section>
   </main>

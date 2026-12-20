@@ -10,6 +10,6 @@
 
 ## 桌面实机截图
 
-[首次模型配置](public/media/model-setup.webp)取自 Windows 调试版的 Tauri WebView2。[工作台](public/media/workbench.webp)、[用户画像](public/media/profile-dark.webp)和[简报导出](public/media/agent.webp)来自 Windows 0.2.0 安装包内的服务与界面，在 Edge 中以 1800 × 1125 拍摄。使用独立的演示工作区，实验记录、对话和偏好均为示例，简报由工作台生成。示例回答及题数不用于评测产品效果。
+[首次模型配置](public/media/model-setup.webp)取自 Windows 调试版的 Tauri WebView2。[工作台](public/media/workbench.webp)、[用户画像](public/media/profile-dark.webp)和[简报导出](public/media/agent.webp)来自 Windows 0.2.0 安装包内的服务与界面，在 Edge 中以 1800 × 1125 拍摄。使用独立工作区，阅读笔记、对话和偏好按技术分享场景编写，简报由工作台生成。截图中的数字出自 [LongMemEval 图 3(b)](https://arxiv.org/html/2410.10813v2#S3.F3)，仅用于演示如何核对论文引用。
 
 更新时使用独立数据目录及 WebView 配置，核对界面无私人路径、真实笔记、密钥和机器标识。用浏览器调试接口直接捕获 WebP，避免上传工作台所在整张屏幕或调试日志。

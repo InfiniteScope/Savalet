@@ -198,19 +198,22 @@ function initExamples() {
   const remember = $('#remember');
   const save = $('#save-reading');
   const notes = new Set();
+  const awaitingReview = $('#next-brief').textContent;
+  const nextLinks = document.querySelectorAll('.story-next');
+  initTabs($('#scenes'), $('.choices'), index => {
+    nextLinks.forEach((link, step) => { link.hidden = step !== index; });
+  });
+
   function updateTalk() {
-    const habits = [];
-    const prior = accept.getAttribute('aria-pressed') === 'true';
     const keep = remember.getAttribute('aria-pressed') === 'true';
-    if (prior) habits.push(preference.textContent);
-    if (keep) habits.push($('#recap q').textContent);
-    $('#opening').textContent = prior
-      ? '开场 · 新版写着 14 天，为什么 Agent 坚持说 7 天？'
-      : '开场 · 比较整本手册与按需检索。';
+    $('#opening').textContent = '开场 · ' + preference.textContent;
     $('#research').hidden = !notes.size;
-    $('#research').textContent = notes.size ? '资料 · ' + [...notes].join('、') + '。' : '';
-    $('#next-brief').textContent = habits.join('') + (keep ? '' : '新建议待确认。');
+    $('#research').textContent = notes.size ? '参考笔记 · ' + [...notes].join('、') : '';
+    $('#next-brief').textContent = keep
+      ? '我确认了这条建议。下次准备分享时，换个接入知侍的 Agent，也能按我的习惯先讲实验，再讲原理。'
+      : awaitingReview;
   }
+  updateTalk();
   remember.addEventListener('click', () => {
     const keep = remember.getAttribute('aria-pressed') !== 'true';
     remember.setAttribute('aria-pressed', String(keep));
@@ -220,7 +223,9 @@ function initExamples() {
   });
   accept.addEventListener('click', () => {
     const accepted = preference.classList.toggle('accepted');
-    preference.textContent = accepted ? $('.suggestion q').textContent : pending;
+    preference.textContent = accepted
+      ? '如果把这一年的聊天记录都给 Agent，它会比只看几段关键对话更懂我吗？'
+      : pending;
     accept.classList.toggle('revert', accepted);
     accept.querySelector('span').textContent = accepted ? '撤销确认' : '确认偏好';
     accept.querySelector('use').setAttribute('href', accepted ? '#arrow' : '#check');
@@ -229,7 +234,7 @@ function initExamples() {
     revealResult(preference);
   });
 
-  const topics = [...document.querySelectorAll('.topics button')];
+  const topics = [...document.querySelectorAll('#discovery .topics button')];
   const translate = $('#translate');
   let translated = false;
   function showNote() {
@@ -237,7 +242,7 @@ function initExamples() {
     const saved = notes.has(note);
     save.setAttribute('aria-pressed', String(saved));
     save.textContent = saved ? '移出示例库' : '存入示例库';
-    $('#saved-note').textContent = (saved ? '已入库' : '保存位置') + ' · 技术交流会 / ' + note + '.md';
+    $('#saved-note').textContent = (saved ? '已入库' : '保存位置') + ' · 技术分享 / ' + note + '.md';
   }
   save.addEventListener('click', () => {
     const { note } = $('#reading > div:not([hidden])').dataset;
@@ -265,8 +270,21 @@ function initExamples() {
   }));
   translate.addEventListener('click', () => {
     translated = !translated;
-    showReading($('.topics [aria-pressed="true"]'));
+    showReading($('#discovery .topics [aria-pressed="true"]'));
   });
+
+  const formats = document.querySelectorAll('#formats button');
+  function showFormat(selected) {
+    formats.forEach(button => {
+      button.setAttribute('aria-pressed', String(button === selected));
+      document.getElementById(button.getAttribute('aria-controls')).hidden = button !== selected;
+    });
+  }
+  showFormat(formats[0]);
+  formats.forEach(button => button.addEventListener('click', () => {
+    showFormat(button);
+    revealResult(document.getElementById(button.getAttribute('aria-controls')));
+  }));
 
   const citations = document.querySelectorAll('.cite');
   citations.forEach(button => button.addEventListener('click', () => {
@@ -298,13 +316,14 @@ async function initDownloads() {
     catalog = await response.json();
     if (typeof catalog.public !== 'boolean' || !Array.isArray(catalog.releases)) throw Error();
   } catch {
-    status.textContent = '暂时无法读取版本。请稍后刷新，或在仓库公开后查看 GitHub Releases。';
+    $('#releases').hidden = false;
+    status.textContent = '暂时无法读取版本。请稍后刷新，或查看 GitHub Releases。';
     document.querySelectorAll('[data-build] span').forEach(label => label.textContent = '状态未知');
     return;
   }
   if (!catalog.public) {
-    version.hidden = false;
-    status.textContent = '0.2.0 Beta 尚未发布。当前 GitHub 仓库仅限受邀成员访问。';
+    $('#releases').hidden = false;
+    status.textContent = '暂时没有可用的下载列表，请到 GitHub Releases 查看。';
     return;
   }
   $('#releases').hidden = false;
@@ -340,7 +359,6 @@ async function initDownloads() {
 
 initNavigation();
 initDrawing();
-initTabs($('#scenes'), $('.choices'));
 initGuide();
 initDownloads();
 initExamples();

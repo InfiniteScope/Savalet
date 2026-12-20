@@ -100,7 +100,7 @@ def check_document(page):
           const href = a.getAttribute('href');
           return href.startsWith('#') ? ids.includes(a.hash.slice(1)) :
             ['./media/workbench.webp', './media/agent.webp', './media/profile-dark.webp', './media/model-setup.webp',
-              'https://arxiv.org/abs/2307.03172', 'https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents',
+              'https://arxiv.org/abs/2410.10813', 'https://arxiv.org/html/2410.10813v2#S3.F3', 'https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents',
               'https://infinitescope.site/', 'mailto:Kzxia001@gmail.com',
               'https://github.com/InfiniteScope', 'https://github.com/InfiniteScope/Savalet',
               'https://github.com/InfiniteScope/Savalet/releases',
@@ -133,19 +133,20 @@ def check_desktop(page, url, snapshot):
     page.locator(".action").click()
     expect(page.locator('#choose-sharing')).to_have_attribute("aria-selected", "true")
     page.locator("#accept").click()
-    expect(page.locator('#preference')).to_have_text(page.locator('#sharing q').inner_text())
-    expect(page.locator("#opening")).to_contain_text("14 天")
+    expect(page.locator('#preference')).to_contain_text("关键对话")
+    snapshot(page, "sharing")
+    expect(page.locator("#opening")).to_contain_text("关键对话")
     page.locator("#accept").click()
-    expect(page.locator('#preference')).to_contain_text("暂不加入")
-    expect(page.locator("#opening")).not_to_contain_text("14 天")
+    expect(page.locator('#preference')).to_contain_text("怎么记住我们的")
+    expect(page.locator("#opening")).not_to_contain_text("关键对话")
     page.locator("#accept").click()
     page.locator("#choose-sharing").press("ArrowDown")
     expect(page.locator('#choose-discovery')).to_be_focused()
     expect(page.locator("#context")).to_be_visible()
     page.locator("#translate").click()
-    expect(page.locator("#context h4:visible")).to_contain_text("长文本中间")
-    page.locator(".topics button").last.click()
-    expect(page.locator("#engineering h4:visible")).to_contain_text("怎样为 Agent")
+    expect(page.locator("#context h4:visible")).to_contain_text("长期记忆")
+    page.locator("#discovery .topics button").last.click()
+    expect(page.locator("#engineering h4:visible")).to_contain_text("记住工作进度")
     page.locator("#translate").click()
     expect(page.locator("#engineering h4:visible")).to_contain_text("Effective context")
     page.locator("#save-reading").click()
@@ -153,23 +154,39 @@ def check_desktop(page, url, snapshot):
     page.locator("#save-reading").click()
     expect(page.locator("#research")).to_have_attribute("hidden", "")
     page.locator("#save-reading").click()
-    page.locator(".topics button").first.click()
+    page.locator("#discovery .topics button").first.click()
     expect(page.locator("#save-reading")).to_have_attribute("aria-pressed", "false")
+    page.locator("#save-reading").click()
+    expect(page.locator("#saved-note")).to_contain_text(page.locator("#source-file").text_content())
     page.locator("#choose-discovery").press("End")
-    expect(page.locator("#research")).to_contain_text("按需检索与上下文工程")
+    expect(page.locator("#research")).to_contain_text("让 Agent 记笔记")
+    expect(page.locator("#research")).to_contain_text("长期记忆")
     page.locator("#remember").click()
-    expect(page.locator("#next-brief")).to_contain_text("反例")
-    expect(page.locator("#next-brief")).not_to_contain_text("十分钟")
-    expect(page.locator(".outline")).to_contain_text("答对 17 题")
+    expect(page.locator("#next-brief")).to_contain_text("先讲实验")
+    expect(page.locator("#next-brief")).not_to_contain_text("十五分钟")
+    expect(page.locator(".outline")).to_contain_text("准确率")
     page.locator("#remember").click()
-    expect(page.locator("#next-brief")).not_to_contain_text("反例")
+    expect(page.locator("#next-brief")).not_to_contain_text("先讲实验")
     page.locator("#choose-recap").press("ArrowUp")
+    expect(page.locator("#speech")).to_be_visible()
+    expect(page.locator("#slide")).to_be_hidden()
     page.locator(".cite").last.click()
     expect(page.locator(".marked")).to_have_id("line-5")
     page.mouse.move(0, 0)
     snapshot(page, "citations")
     page.locator(".cite").last.click()
     expect(page.locator(".marked")).to_have_count(0)
+    page.locator("#formats button").last.click()
+    expect(page.locator("#speech")).to_be_hidden()
+    expect(page.locator("#slide")).to_be_visible()
+    for line, bar in zip(("#line-4", "#line-5"), page.locator("#slide meter").all(), strict=True):
+        value = f"{float(bar.get_attribute('value')):.1f}%"
+        expect(page.locator(line)).to_contain_text(value)
+        expect(page.locator("#speech")).to_contain_text(value)
+        expect(bar.locator("..").locator("strong")).to_have_text(value)
+    snapshot(page, "slide")
+    page.locator("#formats button").first.click()
+    expect(page.locator("#speech")).to_be_visible()
     page.locator("#choose-citations").press("Home")
     expect(page.locator('#choose-sharing')).to_be_focused()
     page.locator("nav a[href='#guide']").click()
@@ -179,7 +196,12 @@ def check_desktop(page, url, snapshot):
     # Exercise selection fallback without writing to the user's clipboard.
     page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: undefined})")
     page.locator('#copy-note').click()
-    assert '按问题检索答对 17 题' in page.evaluate('getSelection().toString()')
+    note = page.evaluate("getSelection().toString()")
+    # Firefox on Windows preserves CRLF when serializing the text selection.
+    assert note.replace("\r\n", "\n") == page.locator("#sample-text").text_content()
+    for number in (4, 5):
+        excerpt = page.locator(f"#line-{number}").evaluate("p => p.lastChild.textContent")
+        assert note.splitlines()[number - 1] == excerpt
     for chapter in page.locator(".chapters a").all():
         chapter.click()
         expect(page.locator('.manual article:visible')).to_have_id(chapter.get_attribute('href')[1:])
@@ -228,6 +250,15 @@ def check_mobile(page, url, snapshot):
     page.locator("#nav a[href='#scenes']").tap()
     expect(page.locator("#nav")).to_be_hidden()
     expect(page.locator("#scenes-title")).to_be_in_viewport()
+    for panel in ("discovery", "citations", "recap", "start"):
+        page.locator(".story-next:visible").tap()
+        expect(page.locator("#" + panel)).to_be_visible()
+        if panel == "citations":
+            page.locator("#formats button").last.tap()
+            expect(page.locator("#slide")).to_be_visible()
+            check_layout(page)
+            page.locator("#formats button").first.tap()
+    page.goto(url + "/#sharing")
     page.locator("#choose-sharing").press("ArrowRight")
     expect(page.locator("#choose-discovery")).to_be_focused()
     page.locator("#choose-citations").tap()
@@ -241,6 +272,10 @@ def check_mobile(page, url, snapshot):
         for tab in page.locator(".choices a").all():
             tab.tap()
             check_layout(page)
+            if tab.get_attribute("href") == "#citations":
+                page.locator("#formats button").last.tap()
+                check_layout(page)
+                page.locator("#formats button").first.tap()
     page.set_viewport_size({"width": 320, "height": 640})
     page.locator(".action").tap()
     page.locator("#choose-sharing").tap()
@@ -298,9 +333,9 @@ def check_catalog(browser, url):
     check_layout(page)
     data["public"] = False
     page.reload()
-    expect(page.locator("#release-status")).to_contain_text("受邀成员")
+    expect(page.locator("#release-status")).to_contain_text("GitHub Releases")
     expect(page.locator("[data-build][href]")).to_have_count(0)
-    expect(page.locator("#releases")).to_be_hidden()
+    expect(page.locator("#releases")).to_be_visible()
     assert not problems, problems
     page.close()
 
@@ -331,6 +366,8 @@ def run(browser, url, screenshots):
     basic.goto(url)
     expect(basic.locator(".manual article:visible")).to_have_count(8)
     expect(basic.locator(".scene:visible")).to_have_count(4)
+    expect(basic.locator("#speech")).to_be_visible()
+    expect(basic.locator("#slide")).to_be_visible()
     expect(basic.locator("button:visible")).to_have_count(0)
     basic.locator("summary").first.click()
     expect(basic.locator("details p").first).to_be_visible()

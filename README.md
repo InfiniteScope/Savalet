@@ -21,20 +21,27 @@
   <a href="docs/README.md">开发文档</a>
 </p>
 
-## 下个月的技术交流会，你有十分钟
+## 下个月，我要做一次技术分享
 
-**「手册都给了，Agent 怎么还答错退款期限？」**
+下个月有一场关于大模型的技术交流会，我受邀做一次十五分钟的分享。最近我一直在研究 Agent 的记忆，正好借这个机会，聊聊自己的发现。
 
-这次你想分享自己做 Agent 问答的心得。新版手册明明写着 14 天，Agent 却一口咬定是 7 天。问题出在上下文太长，还是它读错了版本？
+**《Agent 的记忆越多，就越懂我们吗？》**
 
-1. **沿用你的讲法。** 知侍从以往几次改稿中提炼出「技术分享先讲失败案例，再讲原理」。确认后，接入的 Codex 可以按需读取这条偏好。用 WorkBuddy 或 Mavis 时，也能直接带上导出的 Markdown 简报。
-2. **找到能解释现象的资料。** 在「发现」追踪长上下文和 Agent 工程，读 [Lost in the Middle](https://arxiv.org/abs/2307.03172) 和 [Anthropic 的上下文工程文章](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)。把有用的内容存成带出处的笔记，确认入库。
-3. **讲清自己的发现。** 请 Codex 根据入库笔记和自己的实验记录写提纲。同一个模型做 20 道题，读整本手册答对 12 题，按需检索答对 17 题。点开引用，剩下三题都用了旧版条款。你决定现场演示如何筛选版本。
-4. **留给下次。** 试讲后，你希望以后每条结论都带一个反例。确认这条新偏好，十分钟的时限则只留在这次任务里。
+我和 Codex 一起定下了这个题目。接入知侍后，它能翻阅我以前存的论文和研究笔记，也知道我习惯从实际问题讲起，多讲实验和自己的理解。
 
-[![Windows 工作台中核对 Agent 问答实验的结果和失败案例](apps/site/public/media/workbench.webp)](https://savalet.infinitescope.site/#ask)
+我在「发现」里查资料，用本地翻译读英文摘要，把值得细看的论文和技术博客存进知识库。[LongMemEval 的一组实验](https://arxiv.org/html/2410.10813v2#S3.F3)让我有点意外。只看相关的几段对话，模型的准确率竟然比读完整段聊天记录更高。
 
-*Windows 实机截图，使用隔离的演示对话与资料。场景中的数字仅供练习，并非产品评测。[试试完整准备过程](https://savalet.infinitescope.site/#scenes)*
+我和 Codex 写好发言稿，点开引用核对数字，再换到常用的办公 Agent 做幻灯片。它也接入了知侍，能读到我授权的定稿和笔记，还知道我偏爱大图、少字，每页只讲一个观点。
+
+试讲时，同事说：“看到这张图，我才明白你开头为什么这么问。”我索性把图挪到了前面。讲完之后，我在知侍里确认了一条新偏好。
+
+> 做技术分享时，先展示实验现象，再解释背后的原理。
+
+下次准备分享时，换个 Agent 也能沿用这个习惯。
+
+[![Windows 工作台中对照阅读笔记，核实发言稿里的实验数据](apps/site/public/media/workbench.webp)](https://savalet.infinitescope.site/#ask)
+
+*Windows 实机界面，使用独立的示例对话和资料。[到官网体验这次分享的准备过程](https://savalet.infinitescope.site/#scenes)*
 
 ## 一份资料，多种用法
 
@@ -62,7 +69,7 @@
 | [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64、ARM64 | 用系统软件安装器打开 DEB |
 
 1. 在「设置 → 模型与 RAG」选择本地或云端对话模型，测试并启用。向量与重排模型可稍后配置。
-2. 在右侧「知识库」添加一个文件夹，等索引完成。手边没材料可以[复制实验笔记](https://savalet.infinitescope.site/#library)。
+2. 在右侧「知识库」添加一个文件夹，等索引完成。手边没材料可以[复制阅读笔记](https://savalet.infinitescope.site/#library)。
 3. 选择「用于对话」，问一个能从文件中核实的问题。点引用查看原文，或[把资料接给常用的 Agent](skills/savalet-context/SKILL.md)。
 
 ## 从源码运行
