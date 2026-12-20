@@ -1,5 +1,6 @@
 param(
     [switch]$InitSigning,
+    [switch]$Beta,
     [string]$Notes = "Savalet for Windows x64"
 )
 $ErrorActionPreference = "Stop"
@@ -14,6 +15,12 @@ $config = Get-Content -LiteralPath "$desktop/src-tauri/tauri.conf.json" -Encodin
 $version = $config.version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Windows releases require a stable numeric version" }
 $channel = "https://github.com/InfiniteScope/Savalet/releases"
+$feeds = @("$channel/latest/download/latest.json")
+# GitHub excludes prereleases from /latest. Preview builds use a separate
+# signed manifest and retain the stable endpoint as a network fallback.
+if ($Beta) {
+    $feeds = @("https://raw.githubusercontent.com/InfiniteScope/Savalet/main/updates/windows-beta.json") + $feeds
+}
 $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "Savalet/build/desktop"
 $public = Join-Path $desktop "src-tauri/updater.pub"
 $secret = Join-Path $env:LOCALAPPDATA "InfiniteScope/SavaletSigning/updater.dpapi"
@@ -63,7 +70,7 @@ $override = @{
     plugins = @{
         updater = @{
             pubkey = $pubkey
-            endpoints = @("$channel/latest/download/latest.json")
+            endpoints = $feeds
             requireSignedVersion = $true
             windows = @{ installMode = "passive" }
         }
