@@ -47,6 +47,8 @@ pnpm package:windows -Notes "本次版本的更新说明"
 
 ## 发布检查
 
+**验证安装版启动**　用独立的 Windows 测试账户，分别测试默认安装目录和含中文、空格的非系统盘目录。双击安装目录里的 `Savalet.exe`，等工作台显示后修改一项偏好，再从托盘退出。确认本次启动的 Node 和 `savaletd` 进程都已退出，重新打开应用后偏好仍然生效。开发版和直接运行启动脚本都会跳过安装版的资源目录解析。
+
 1. 先在隔离环境安装旧版，测试有新版本、签名异常、版本不符、安装后重启、数据保留及手动模式。检查包内第三方授权、校验值、Windows 签名和干净系统的首次启动。
 2. 经授权后，向[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 发布。标签必须是 `v<三段式数字版本>`。Windows 上传同批次的 `Savalet_<版本>_x64-setup.exe`、对应 `.exe.sig`、`latest.json` 和 `SHA256SUMS`。保持文件名不变，检查清单中的版本、说明和下载地址。其他平台的附件见[桌面平台指南](desktop-platforms.md)。
 3. 测试版在 GitHub 勾选 **Pre-release**。仓库公开后，[官网](../apps/site/README.md#release-index)可按平台列出公开预发布附件。[GitHub 最新正式版](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)排除草稿及预发布版，Windows 更新器只读取该入口。正式发布需使用高于测试包的新版本并重新签名。不要把缺少 Windows 清单的发行版设为最新正式版。

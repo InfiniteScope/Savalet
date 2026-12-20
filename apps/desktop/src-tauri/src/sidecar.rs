@@ -30,6 +30,9 @@ impl StartupOutput {
             self.port = port.parse().ok().filter(|port| *port != 0);
         } else if let Some(reason) = line.strip_prefix("Savalet 启动失败：") {
             self.failure = Some(reason.chars().take(800).collect());
+        } else if line.starts_with("Error: ") || line.starts_with("Error [ERR_") {
+            // Node can fail before the launcher runs. Its stack and version follow the cause.
+            self.failure.get_or_insert_with(|| line.chars().take(800).collect());
         } else if !line.trim().is_empty() && !line.trim_start().starts_with("at ") {
             if self.recent.len() == 5 {
                 self.recent.pop_front();
@@ -102,6 +105,38 @@ fn prepare_home(home: &Path) -> std::io::Result<()> {
     }
 }
 
+fn launcher_command(repo_root: &Path, home: &Path, packaged: bool) -> Result<Command, String> {
+    // Tauri gives Windows resources a \\?\ prefix. Node 24 can fail in
+    // realpathSync before loading the entry point. Only simplify lossless paths.
+    let repo_root = dunce::simplified(repo_root);
+    let home = dunce::simplified(home);
+    let launcher = repo_root.join("scripts").join("start-local.mjs");
+    if !launcher.is_file() {
+        return Err(format!(
+            "未找到本地启动脚本：{}（请确认在 Savalet 仓库或打包目录中运行）",
+            launcher.display()
+        ));
+    }
+    let mut cmd = if packaged {
+        let mut cmd = Command::new(repo_root.join(if cfg!(windows) { "node.exe" } else { "node" }));
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if name.starts_with("SAVALET_") || name.starts_with("TAURI_SIGNING_")
+                || matches!(name.as_str(), "NODE_OPTIONS" | "NODE_PATH") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env("SAVALET_PACKAGED_ROOT", repo_root)
+            .env("SAVALET_HOME", home)
+            .env("SAVALET_CONFIG", home.join("config").join("savalet.local.yaml"));
+        cmd
+    } else {
+        Command::new("node")
+    };
+    cmd.arg(launcher).current_dir(if packaged { home } else { repo_root });
+    Ok(cmd)
+}
+
 impl SidecarSupervisor {
     pub fn start(
         bridge_url: &str,
@@ -138,34 +173,9 @@ impl SidecarSupervisor {
         } else {
             resolve_repo_root()?
         };
-        let launcher = repo_root.join("scripts").join("start-local.mjs");
-        if !launcher.is_file() {
-            return Err(format!(
-                "未找到本地启动脚本：{}（请确认在 Savalet 仓库或打包目录中运行）",
-                launcher.display()
-            ));
-        }
-
+        let mut cmd = launcher_command(&repo_root, home, packaged)?;
         let instance_id = uuid::Uuid::new_v4().to_string();
-        let mut cmd = if packaged {
-            let mut cmd = Command::new(repo_root.join(if cfg!(windows) { "node.exe" } else { "node" }));
-            for (key, _) in std::env::vars_os() {
-                let name = key.to_string_lossy().to_ascii_uppercase();
-                if name.starts_with("SAVALET_") || name.starts_with("TAURI_SIGNING_")
-                    || matches!(name.as_str(), "NODE_OPTIONS" | "NODE_PATH") {
-                    cmd.env_remove(key);
-                }
-            }
-            cmd.env("SAVALET_PACKAGED_ROOT", &repo_root)
-                .env("SAVALET_HOME", home)
-                .env("SAVALET_CONFIG", home.join("config/savalet.local.yaml"));
-            cmd
-        } else {
-            Command::new("node")
-        };
-        cmd.arg(&launcher)
-            .current_dir(if packaged { home } else { &repo_root })
-            .env("SAVALET_SERVER_HOST", "127.0.0.1")
+        cmd.env("SAVALET_SERVER_HOST", "127.0.0.1")
             .env("SAVALET_DESKTOP_HOST", "1")
             .env("SAVALET_DESKTOP_INSTANCE_ID", &instance_id)
             .env("SAVALET_DESKTOP_BRIDGE_URL", bridge_url)
@@ -407,6 +417,34 @@ mod tests {
         assert!(is_savalet_root(&root));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn node_receives_regular_drive_paths_for_canonical_windows_resources() {
+        let root = walk_up_for_root(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        // Match Tauri's resource_dir, including the extended-length prefix.
+        let canonical = std::fs::canonicalize(root).unwrap();
+        let expected = dunce::simplified(&canonical);
+        let home = Path::new(r"\\?\C:\Users\Sample User\本地资料");
+        let packaged = launcher_command(&canonical, home, true).unwrap();
+        let launcher = expected.join(r"scripts\start-local.mjs");
+        assert_eq!(packaged.get_program(), expected.join("node.exe"));
+        assert_eq!(packaged.get_args().collect::<Vec<_>>(), [launcher.as_os_str()]);
+        let cwd = Path::new(r"C:\Users\Sample User\本地资料");
+        assert_eq!(packaged.get_current_dir(), Some(cwd));
+        for (key, path) in [
+            ("SAVALET_PACKAGED_ROOT", expected.to_path_buf()),
+            ("SAVALET_HOME", cwd.to_path_buf()),
+            ("SAVALET_CONFIG", cwd.join(r"config\savalet.local.yaml")),
+        ] {
+            let value = packaged.get_envs().find(|(name, _)| *name == key).unwrap().1;
+            assert_eq!(value, Some(path.as_os_str()), "{key}");
+        }
+        let dev = launcher_command(&canonical, home, false).unwrap();
+        assert_eq!(dev.get_program(), "node");
+        assert_eq!(dev.get_current_dir(), Some(expected));
+        assert_eq!(dev.get_args().collect::<Vec<_>>(), [launcher.as_os_str()]);
+    }
+
     #[test]
     fn owned_sidecar_requires_the_current_desktop_instance() {
         let response = |body: &str| format!("HTTP/1.1 200 OK\r\n\r\n{body}");
@@ -439,5 +477,21 @@ mod tests {
             output.detail(),
             "启动工作台 HTTP 服务失败：listen EADDRINUSE 127.0.0.1:18787"
         );
+    }
+
+    #[test]
+    fn node_loader_error_survives_stack_and_trailing_metadata() {
+        let mut output = StartupOutput::default();
+        let cause = "Error: EISDIR: illegal operation on a directory, lstat 'D:'";
+        for line in [
+            "node:fs:2734", cause, "    at Object.realpathSync (node:fs:2734:25)",
+            "  errno: -4068,", "  code: 'EISDIR',", "  syscall: 'lstat',",
+            "  path: 'D:'", "}", "Node.js v24.15.0",
+        ] {
+            output.record(line);
+        }
+        assert_eq!(output.detail(), cause);
+        output.record("Savalet 启动失败：配置文件无法读取");
+        assert_eq!(output.detail(), "配置文件无法读取");
     }
 }
