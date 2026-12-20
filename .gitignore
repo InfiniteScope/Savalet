@@ -1,35 +1,109 @@
-# 构建产物与依赖目录
-/target/
-/release/
-**/target/
-apps/desktop/src-tauri/gen/
+# 依赖、构建与发布产物
 node_modules/
-**/node_modules/
+.pnpm-store/
 dist/
-**/dist/
+target/
+/release/
+/apps/desktop/src-tauri/gen/
 *.tsbuildinfo
+__pycache__/
+*.py[cod]
+.venv/
+coverage/
+.playwright/
+playwright-report/
+test-results/
 
-# 本地运行时状态与数据库（绝不提交真实用户数据或密钥）
+# 本机服务、索引、配置和导出的用户数据
 .savalet/
+.savalet-*/
 *.sqlite
-*.sqlite-wal
-*.sqlite-shm
+*.sqlite3
 *.db
+*.sqlite-*
+*.sqlite3-*
+*.db-journal
+*.db-wal
+*.db-shm
 .env
 .env.*
 !.env.example
-config/savalet.local.yaml
-config/savalet.local.yml
-config/*.local.yaml
-config/*.local.yml
+.envrc
+*.local.yaml
+*.local.yml
+*.local.json
+*.local.jsonc
+*.savalet-bak*
+savalet-backup.json
+savalet-brief-*.md
+savalet-profile-*.md
+savalet-profile-*.json
+/savalet.local.*
+/PROFILE.md
+/MAP.md
+/MANIFEST.json
+/digests/
+/data/
+/backups/
+/exports/
+/logs/
 
-# 日志与临时文件
+# 本机授权和签名材料。更新公钥 updater.pub 必须随源码分发
+*.dpapi
+*.key.bak*
+*.pem.bak*
+*.dpapi.bak*
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+*.p8
+*.minisign.key
+/.ssh/
+/.tauri/
+
+# 开发工具的本地指令、会话、附件与接入配置
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.codex/
+.codex-attachments/
+.claude/
+.cursor/
+.opencode/
+.gemini/
+.kimi/
+.dsh/
+.mcp.json
+/.claude.json
+/opencode.json
+/opencode.jsonc
+
+# 工作记录、草案、私有语料和自动生成的评测结果
+/docs/handover/
+/docs/design/
+/docs/init/multi-agent-development.md
+/docs/*_benchmark_report_*.md
+/docs/private/
+/eval/datasets/private/
+/eval/runners/reports/baseline-latest.*
+/eval/runners/reports/*.json
+/eval/runners/reports/*.jsonl
+/eval/runners/reports/*.csv
+/eval/runners/reports/local/
+
+# 临时文件与编辑器
 *.log
+*.log.*
 npm-debug.log*
 pnpm-debug.log*
+*.tmp
+*.swp
 .DS_Store
 Thumbs.db
-
-# IDE 临时配置
 .vscode/
 .idea/

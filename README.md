@@ -78,7 +78,7 @@ pnpm start
 
 运行[桌面端](docs/desktop-platforms.md)时，将最后一条命令换成 `pnpm --filter @savalet/app-desktop dev`。常用外部 Agent 的用户可参考[独立核心与按需启动](docs/core.md)。
 
-[本地配置与独立部署](docs/usage-and-deploy.md) · [检索评测](eval/README.md) · [接口约定](docs/init/interface-contracts.md)
+[本地配置与独立部署](docs/usage-and-deploy.md) · [检索评测](eval/README.md) · [参与开发](CONTRIBUTING.md)
 
 ---
 

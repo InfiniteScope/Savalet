@@ -285,6 +285,13 @@ test("security_canary 每条都有结构化检查且覆盖必需场景", () => {
   );
 });
 
+test("安全测试仅使用合成样本，保留模拟 .env 路径", () => {
+  const source = join(DATASETS_ROOT, "security-canary.txt");
+  assert.equal(fixtures.sensitive_file.abs_path, source);
+  assert.equal(fixtures.sensitive_file.rel_path, ".env");
+  assert.equal(fixtures.sensitive_file.text, readFileSync(source, "utf8"));
+});
+
 test("敏感文件与私密夹具不进入公开可见范围", () => {
   assert.equal(
     fixtures.docs.some((doc) => doc.rel_path === ".env"),

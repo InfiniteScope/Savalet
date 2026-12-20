@@ -163,8 +163,8 @@ pnpm --filter @savalet/eval baseline
 
 基线脚本会生成：
 
-- `runners/reports/baseline-latest.json`：完整指标、逐用例结果、能力缺口；
-- `runners/reports/baseline-latest.md`：可直接阅读的对照报告。
+- `runners/reports/baseline-latest.json` 包含完整指标、逐用例结果、能力缺口；
+- `runners/reports/baseline-latest.md` 是可直接阅读的对照报告。两份自动生成的报告都只保存在本机。
 
 ## 4. 指标口径
 
