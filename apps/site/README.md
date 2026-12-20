@@ -48,7 +48,7 @@ python -m http.server --bind 127.0.0.1 --directory apps/site/public 49437
 - 本地预览默认使用[空索引](public/releases.json)，保留 GitHub Releases 入口。正式站由 Nginx 单独从 `/var/lib/savalet-index/releases.json` 提供该文件。浏览器不直连 GitHub API。
 - [定时器](deploy/savalet-index.timer) 每 30 分钟运行一次[单次服务](deploy/savalet-index.service)，使用系统 Python 标准库，不需要 GitHub 令牌。仅请求最近 50 个 Release，404 视为尚未公开，限流或网络失败时保留上次结果。使用临时文件原子替换。脚本不访问应用数据。
 - 只接受主仓库 `vX.Y.Z` 标签下已上传、非空且地址匹配的附件。网页按发布时间为每个系统和架构挑选最近一个匹配的安装包，标明具体版本和预发布状态。文件名遵循 [Windows](../../docs/windows-release.md) 和 [macOS / Ubuntu](../../docs/desktop-platforms.md) 打包脚本。签名、校验文件及源代码压缩包不能代替安装包。缺少附件的入口保持待发布。
-- 预发布版手动下载，Windows 自动更新另读主仓库最新正式版的 `latest.json`。发布后可以立即执行 `systemctl start savalet-index.service`，检查[公开索引](https://savalet.infinitescope.site/releases.json)与下载区。使用无登录的浏览器验证各个实际附件和校验文件。
+- 网站下载索引独立于应用内更新。Windows 从 0.2.1 Beta 起使用[测试版清单](../../updates/windows-beta.json)，正式版读取 GitHub 最新正式版的 `latest.json`。发布后可以立即执行 `systemctl start savalet-index.service`，检查[公开索引](https://savalet.infinitescope.site/releases.json)与下载区。使用无登录的浏览器验证各个实际附件和校验文件。
 - 新服务器部署时，预先确认有 `www-data` 用户。将索引脚本安装到 `/usr/local/lib/savalet-site/release_index.py`，把两个同名 systemd 单元放在 `/etc/systemd/system/`。执行 `systemctl daemon-reload`、`systemctl start savalet-index.service`，核对索引文件后执行 `systemctl enable --now savalet-index.timer`。再验证并重载 Nginx。静态托管没有定时器时，可以在发布流程中运行 `python apps/site/deploy/release_index.py <静态目录>/releases.json`，把生成的文件随站点一起部署。
 
 ## 内容与素材

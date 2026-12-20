@@ -1,6 +1,6 @@
 # 桌面平台与安装准备
 
-目前可以从源码在 Windows、macOS 和 Linux 上试用。0.2.0 Beta 的安装包以[主仓库实际发布的附件](https://github.com/InfiniteScope/Savalet/releases)为准。功能入口和实测记录见[桌面验收](desktop-beta.md)，Windows 分发、签名和更新见 [Windows 桌面指南](windows-release.md)。
+Windows、macOS 和 Linux 可从[主仓库发布页](https://github.com/InfiniteScope/Savalet/releases)下载安装包，也可以从源码试用。功能入口和实测记录见[桌面验收](desktop-beta.md)，Windows 分发、签名和更新见 [Windows 桌面指南](windows-release.md)。
 
 ## 在本机体验
 

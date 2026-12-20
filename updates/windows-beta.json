@@ -1,0 +1,11 @@
+{
+    "version":  "0.2.1",
+    "notes":  "Savalet 0.2.1 Beta · 修复部分 Windows 安装后启动失败、文档读取与跨年检索偏差、DSH 配置误报。新增本机图片文字识别，改善外部 Agent 查询资料和采用偏好的效果。升级前请备份数据。",
+    "pub_date":  "2026-12-20T16:16:15Z",
+    "platforms":  {
+                      "windows-x86_64":  {
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhck9Ibk5MQWg1eERUeVZ4cXZRaXFyeUxIT1ZCcFFwVVJyT2FIMWhjc3ZWUjFzZzk3YTlxazhjRXRDNDE0eHkvOW0yVzlFK0JLYWJTaTd2TXB5UjJBdVFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzgzMzc1CWZpbGU6U2F2YWxldF8wLjIuMV94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjEKakltY2NpTDR0TDNVL3M3QVNOVWJFQ0Fadko3UkFmZXZxVXJta2Z4V29GZmRjM0tHWlkyTENabkk4Y3FTb2d3VHB4S04zSWQzZUtnNStpOENoRjBJQmc9PQo=",
+                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.1/Savalet_0.2.1_x64-setup.exe"
+                                         }
+                  }
+}

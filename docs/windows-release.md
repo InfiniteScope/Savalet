@@ -16,6 +16,8 @@
 
 在「设置 → 关于」选择更新方式。默认在启动时和运行期间每 24 小时检查一次 GitHub 发布清单。手动模式仅在点击检查时联网。自动下载模式会在发现更新后下载并验签。三种方式都需要用户确认安装。安装前先保存工作，结束终端会话并等待当前任务完成。当前会话退出后，如仍未安装，下次启动需重新下载。
 
+0.2.0 Beta 只检查 GitHub 最新正式版，收不到预发布版。请先备份，再从[发布页](https://github.com/InfiniteScope/Savalet/releases)手动安装一次 0.2.1 Beta 或更高版本。自 0.2.1 起，Windows 测试包优先读取[测试版更新清单](../updates/windows-beta.json)。访问该清单失败时可回退到正式版入口。正式包仍只读取正式版入口。
+
 ## 迁移、备份与恢复
 
 在目标版本打开「设置 → 存储与数据」。启动过的个人桌面版在 `%LOCALAPPDATA%\Savalet\data-locations.json` 记录最近使用的目录路径，最多 12 个。扫描会检查这些路径、默认位置和相邻的 `.savalet/backup-日期-时间` 旧副本，不遍历磁盘。旧版本未登记的路径可手动选择项目根目录或数据目录。
@@ -37,6 +39,8 @@ pnpm install --frozen-lockfile
 pnpm package:windows -Notes "本次版本的更新说明"
 ```
 
+测试版改用 `pnpm package:windows -Beta -Notes "本次测试版的更新说明"`。打包参数决定客户端使用的通道，GitHub 的预发布标记不会改变已经安装的程序。
+
 [打包脚本](../scripts/windows/package.ps1)从 [Tauri 配置](../apps/desktop/src-tauri/tauri.conf.json)读取三段式版本号，构建前端与 Rust 服务，再按[文件清单](../scripts/desktop/stage.mjs)组装运行时。初次构建需要联网获取打包工具、Node 授权文本和固定校验值的 Liberation 字体源码。安装目录的 `runtime/` 含 Apache-2.0 正文、NOTICE 与第三方说明，`runtime/licenses/` 含本机依赖表、许可文本与相关源码。开发命令生成的单个桌面程序仍依赖工作区。
 
 成品直接写入仓库根目录下的 `release\`，该目录由 Git 忽略。安装包、签名和 ZIP 按版本命名，`latest.json` 和 `SHA256SUMS` 对应最近一次构建。若工作区带有低完整性标签，直接运行安装包可能无法写入安装目录。请将同名 ZIP 解压到用户的“下载”目录，再运行其中的安装包。ZIP 仅供本地使用，应用内更新仍使用已签名的 EXE。
@@ -51,8 +55,8 @@ pnpm package:windows -Notes "本次版本的更新说明"
 
 1. 先在隔离环境安装旧版，测试有新版本、签名异常、版本不符、安装后重启、数据保留及手动模式。检查包内第三方授权、校验值、Windows 签名和干净系统的首次启动。
 2. 经授权后，向[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 发布。标签必须是 `v<三段式数字版本>`。Windows 上传同批次的 `Savalet_<版本>_x64-setup.exe`、对应 `.exe.sig`、`latest.json` 和 `SHA256SUMS`。保持文件名不变，检查清单中的版本、说明和下载地址。其他平台的附件见[桌面平台指南](desktop-platforms.md)。
-3. 测试版在 GitHub 勾选 **Pre-release**。仓库公开后，[官网](../apps/site/README.md#release-index)可按平台列出公开预发布附件。[GitHub 最新正式版](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)排除草稿及预发布版，Windows 更新器只读取该入口。正式发布需使用高于测试包的新版本并重新签名。不要把缺少 Windows 清单的发行版设为最新正式版。
-4. 检查正式版的 [latest.json](https://github.com/InfiniteScope/Savalet/releases/latest/download/latest.json) 和安装包能否匿名访问。使用上一版检查、下载、确认重启，并核对配置与索引。仓库私有或尚无正式版时，匿名检查可能提示暂时无法获取版本。
+3. 测试版在 GitHub 勾选 **Pre-release**。[官网](../apps/site/README.md#release-index)可按平台列出公开预发布附件。[GitHub 最新正式版](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)排除草稿和预发布版。正式发布需使用高于测试包的版本并重新签名。不要把缺少 Windows 清单的发行版设为最新正式版。
+4. 先确认发布页附件可匿名访问，核对上传的文件摘要和本地签名。再将同批次的 `release/latest.json` 原样复制到 `updates/windows-beta.json` 并提交到主分支。正式版高于当前测试版时也要同步该文件，读取成功时更新器不会继续比较备用入口。检查[测试版清单](https://raw.githubusercontent.com/InfiniteScope/Savalet/main/updates/windows-beta.json)和适用的[正式版清单](https://github.com/InfiniteScope/Savalet/releases/latest/download/latest.json)。使用上一版检查、下载、确认重启，并核对配置与索引。
 5. 如需修正已发布内容，递增版本并重新签名。客户端限制下载地址，验证签名和版本，拒绝降级。不要重复使用已发布版本号。
 
 **内测迁移**　早期 Windows 内测包内置了旧的独立发行地址和下载白名单，切换代码不会改写已安装的客户端。请先备份，再手动安装首个使用主仓库通道的新包一次，此后再用应用内更新。不要将旧包的清单挪到新渠道复用。
