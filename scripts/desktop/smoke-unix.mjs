@@ -94,8 +94,15 @@ async function probe(directory, checkX11) {
     const save = await waitFor(() => document.querySelector(".sv-note .sv-mini-primary:enabled"));
     if (document.querySelector(".sv-note-paper input")?.value !== name) throw Error("Lost note title");
     save.click();
-    await waitFor(() => document.querySelector(".sv-note .sv-mini-feedback[role=status] span")?.textContent.includes(name));
-    if (document.querySelector(".sv-note .sv-mini-feedback[role=status] button")) throw Error("Scan failed");
+    const receipt = await waitFor(() => {
+      const el = document.querySelector(".sv-note .sv-mini-feedback[role=status]");
+      return el?.querySelector("span")?.textContent.includes(name) && el;
+    });
+    // Both success and retry receipts provide a copy-path button.
+    if (!/^(Indexed|已入库) · /.test(receipt.textContent)) throw Error("Scan failed");
+    if (!receipt.title.endsWith(name + ".md") || !receipt.querySelector("button.sv-mini-tool[aria-label]")) {
+      throw Error("Missing saved note path");
+    }
     await mark("capture");
     // The main view checks this value as proof of a rendered second WebView.
     await shell("preferences", { hotkey: "off" });
@@ -192,7 +199,11 @@ const keyCheck = checkX11 && setInterval(() => {
 const timeout = setTimeout(() => {
   console.error("Timed out.", { profile: existsSync(join(data, "config/savalet.local.yaml")),
     bridge: existsSync(settings), running: running().length });
-  if (existsSync(trace)) console.error(readFileSync(trace, "utf8").slice(-750));
+  if (existsSync(trace)) {
+    const calls = readFileSync(trace, "utf8").trim().split("\n");
+    console.error("Last successful checkpoints", calls.filter(line => line.startsWith("/health?smoke=")));
+    console.error("Last requests", calls.slice(-6));
+  }
   child.kill("SIGTERM");
 }, 90000);
 const code = await new Promise((ok, reject) => {
