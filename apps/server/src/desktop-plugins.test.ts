@@ -476,7 +476,8 @@ test("drop previews are ephemeral and never truncate, append, overwrite, or acce
   await toggle("local-notes");
   assert.equal((await preview("../note.md")).status, 415);
   assert.equal((await preview(".env.txt")).status, 403);
-  assert.equal((await preview("note.png")).status, 415);
+  assert.equal((await preview("note.png")).status, 422); // supported type, missing image header
+  assert.equal((await preview("note.zip")).status, 415);
   assert.equal((await preview("note.txt", "阅".repeat(90000))).status, 413);
   const result = await preview("note.txt");
   assert.equal(result.status, 200);

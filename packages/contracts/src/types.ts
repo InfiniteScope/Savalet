@@ -597,6 +597,7 @@ export interface IndexConfigureResult {
 
 export interface IndexSliceParams {
   visible_scopes: string[];
+  workspace_id?: string;
   doc_id: string;
   start_line: number;
   end_line: number;
@@ -604,6 +605,7 @@ export interface IndexSliceParams {
 
 export interface IndexSliceResult {
   evidence: Evidence;
+  total_lines?: number;
   truncated: boolean;
   next_cursor?: string;
 }
@@ -969,6 +971,8 @@ export interface DocumentOutline {
   content_hash: string;
   total_lines: number;
   total_chars: number;
+  /** Set if the bounded outline covers only a prefix of a longer document. */
+  next_line?: number;
   source_kind: OutlineSourceKind;
   l0_summary: string;
   summary_source: OutlineSummarySource;
@@ -978,6 +982,7 @@ export interface DocumentOutline {
 
 export interface IndexOutlineParams {
   visible_scopes: string[];
+  workspace_id?: string;
   doc_id: string;
   max_depth?: number;
   max_nodes?: number;

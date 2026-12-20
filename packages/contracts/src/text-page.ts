@@ -1,3 +1,4 @@
+// Shared by Work, research tools and MCP. Slice only after redaction.
 const JSON_TEXT_BUDGET = 4200;
 
 /**

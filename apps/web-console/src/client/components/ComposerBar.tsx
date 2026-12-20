@@ -308,7 +308,9 @@ export function ComposerBar({
                     type="button"
                     className="v2-composer-btn"
                     disabled={uploadingAttachment || streaming}
-                    title="上传图片或文档（PNG、JPEG、WebP 图片需视觉模型，每张最多 5 MiB）"
+                    title={language === "en"
+                      ? "Attach a document or image (5 MiB per image). Text models use local OCR for PNG/JPEG. WebP requires vision."
+                      : "上传文档或图片（每张最多 5 MiB）。文字模型会尝试在本机识别 PNG、JPEG 中的文字，WebP 需要视觉模型。"}
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <PlusIcon width={15} height={15} />

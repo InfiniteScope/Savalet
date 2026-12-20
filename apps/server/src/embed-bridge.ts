@@ -168,6 +168,7 @@ export function createEmbeddingBridgeServer(
           fileName,
           mime,
           config: activeParser.config,
+          allowLocalOcr: body.allow_local_ocr === true,
           env: activeParser.env,
           fetchImpl,
         });

@@ -7,7 +7,9 @@ import test from "node:test";
 import {
   applyCachedOutlineSummaries,
   buildDocumentOutline,
+  createMockSavaletdClient,
   createSqliteReadonlySavaletdClient,
+  resolveDocumentOutline,
   formatOutlineMarkdown,
 } from "./index.ts";
 
@@ -273,4 +275,31 @@ test("createSqliteReadonlySavaletdClient.getOutline enforces visible_scopes and 
   assert.equal(res.outline.l0_summary, "论文阐述了背景与核心算法推导方法。");
   assert.equal(res.outline.nodes.length, 2);
   assert.equal(res.outline.nodes[1]?.summary, "详细介绍核心优化公式与求解步骤。");
+});
+
+test("outline fallback checks scope and version on every slice and reports the unread suffix", async () => {
+  const client = createMockSavaletdClient({ files: [] });
+  delete client.getOutline;
+  const params = { workspace_id: "stage", visible_scopes: ["ws:stage"], doc_id: "d_schedule" };
+  let mode = "stable";
+  client.sliceDocument = async ({ doc_id, start_line, end_line, workspace_id }) => {
+    assert.equal(workspace_id, params.workspace_id);
+    const second = start_line === 201;
+    return {
+      evidence: {
+        doc_id, title: "Schedule", source_id: "f_schedule", evidence_id: "ev_schedule",
+        content_version: second && mode === "changed" ? "v2" : "v1",
+        visibility: "ws:stage", source_type: "note",
+        locator: { workspace_id: second && mode === "other" ? "other" : workspace_id, path: "schedule.txt", start_line, end_line },
+        text: Array(200).fill("sound check").join("\n"),
+      },
+      truncated: true, next_cursor: "line:" + (end_line! + 1),
+    };
+  };
+  const result = await resolveDocumentOutline(client, params);
+  assert.equal(result.outline.next_line, 2401);
+  mode = "changed";
+  await assert.rejects(resolveDocumentOutline(client, params), { code: "INDEX_STALE" });
+  mode = "other";
+  await assert.rejects(resolveDocumentOutline(client, params), { code: "SCOPE_FORBIDDEN" });
 });

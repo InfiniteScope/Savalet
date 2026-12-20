@@ -39,6 +39,33 @@ const CURRENT_CHUNK: &str = "(f.index_state = 'indexed' OR
 /// 稠密语义向量（维度 >= 384，如 qwen3-embedding:0.6b 1024d）的最低余弦阈值，抑制库外无关问句假阳性。
 const DENSE_VECTOR_MIN_COSINE: f32 = 0.38;
 
+// Indexing and evidence slicing must use the same bounded, verified source.
+fn read_verified_file(
+    path: &std::path::Path,
+    file: &FileRecord,
+    max_bytes: u64,
+) -> Result<Vec<u8>, IndexError> {
+    use std::io::Read;
+    if file.size_bytes > max_bytes {
+        return Err(IndexError::Unsupported(format!("文件大小 {} 字节超过索引上限", file.size_bytes)));
+    }
+    let source = std::fs::File::open(path)?;
+    if source.metadata()?.len() != file.size_bytes {
+        return Err(IndexError::StaleContent(file.doc_id.clone()));
+    }
+    let mut bytes = Vec::with_capacity(file.size_bytes as usize);
+    source.take(file.size_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if !path_is_still_canonical(path) {
+        return Err(IndexError::PathForbidden(savalet_protocol::PolicyReasonCode::PathForbidden));
+    }
+    if bytes.len() as u64 != file.size_bytes
+        || format!("blake3:{}", blake3::hash(&bytes).to_hex()) != file.content_hash
+    {
+        return Err(IndexError::StaleContent(file.doc_id.clone()));
+    }
+    Ok(bytes)
+}
+
 fn max_embed_file_bytes(local_embedding: bool) -> u64 {
     let default_limit = if local_embedding {
         LOCAL_MAX_EMBED_FILE_BYTES
@@ -398,12 +425,24 @@ impl SqliteIndex {
     /// again, and keeps unchanged chunks available until the replacement is ready.
     pub fn schedule_chunk_repair(&self, workspace_id: &str) -> Result<(), IndexError> {
         let cfg = self.effective_chunking(workspace_id);
-        if cfg.smart_chunk || cfg.chunk_separator.trim().is_empty() {
-            return Ok(());
-        }
         let mut conn = self.catalog.conn()?;
         let tx = conn.transaction()?;
-        if tx.execute(
+        // Revisit old PDF snapshots exactly once, including mixed scan/text
+        // documents. Never start a cloud parser job on upgrade.
+        if self.parser.as_ref().is_some_and(|p| p.fingerprint().starts_with("builtin:"))
+            && tx.execute(
+                "INSERT OR IGNORE INTO chunk_migrations(workspace_id, version) VALUES (?1, 2)",
+                [workspace_id],
+            )? > 0
+        {
+            tx.execute(
+                "UPDATE files SET index_state = 'pending' WHERE workspace_id = ?1
+                 AND index_state IN ('skipped', 'indexed') AND processing_depth <> 'catalog-only'
+                 AND visibility <> 'blog-public' AND mime = 'application/pdf' AND size_bytes <= ?2",
+                params![workspace_id, i64::try_from(self.catalog.max_bytes_for_mime("application/pdf")).unwrap_or(i64::MAX)],
+            )?;
+        }
+        if !cfg.smart_chunk && !cfg.chunk_separator.trim().is_empty() && tx.execute(
             "INSERT OR IGNORE INTO chunk_migrations(workspace_id, version) VALUES (?1, 1)",
             [workspace_id],
         )? > 0 {
@@ -550,33 +589,22 @@ impl SqliteIndex {
         )
         .map_err(|outcome| IndexError::PathForbidden(outcome.reason_code))?;
 
-        let bytes = std::fs::read(&resolved.abs_path)?;
-        if !path_is_still_canonical(&resolved.abs_path) {
-            return Err(IndexError::PathForbidden(
-                savalet_protocol::PolicyReasonCode::PathForbidden,
-            ));
-        }
-
-        let max_bytes = self.catalog.max_bytes_for_mime(&file.mime);
-        if bytes.len() as u64 > max_bytes {
-            return Err(IndexError::Unsupported(format!(
-                "文件大小 {} 字节超过索引上限",
-                bytes.len()
-            )));
-        }
-
-        let actual_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
-        if actual_hash != file.content_hash {
-            // 扫描后文件又被修改：拒绝用旧内容版本建立索引，等待下一轮扫描。
-            return Err(IndexError::StaleContent(file.doc_id.clone()));
-        }
-
+        let bytes = read_verified_file(
+            &resolved.abs_path, file, self.catalog.max_bytes_for_mime(&file.mime),
+        )?;
         let mut parsed_to_store: Option<(String, String)> = None;
         let text: String = if is_rich_document_mime(&file.mime) {
             if let Some(parser) = &self.parser {
-                let fp = parser.fingerprint();
+                let allow_local_ocr = file.visibility != "blog-public";
+                // A previously cached private OCR layer must never be reused
+                // to expand public visibility after a scope change.
+                let fp = if file.mime == "application/pdf" && allow_local_ocr {
+                    format!("{}:local-ocr-v1", parser.fingerprint())
+                } else {
+                    parser.fingerprint().to_owned()
+                };
                 if let Some(cached) =
-                    self.load_cached_parsed_text(&file.file_id, &file.content_hash, Some(fp))?
+                    self.load_cached_parsed_text(&file.file_id, &file.content_hash, Some(&fp))?
                 {
                     cached
                 } else {
@@ -585,8 +613,8 @@ impl SqliteIndex {
                         .rsplit(['/', '\\'])
                         .next()
                         .unwrap_or(&file.rel_path);
-                    let parsed = parser.parse(file_name, &file.mime, &bytes)?;
-                    parsed_to_store = Some((parsed.parser_used, fp.to_string()));
+                    let parsed = parser.parse(file_name, &file.mime, &bytes, allow_local_ocr)?;
+                    parsed_to_store = Some((parsed.parser_used, fp));
                     parsed.text
                 }
             } else if file.mime == "text/html" && !bytes.contains(&0) {
@@ -698,12 +726,12 @@ impl SqliteIndex {
             // A newer scan may supersede this file while embedding is in flight.
             let updated = tx.execute(
                 "UPDATE files SET index_state = 'indexed', indexed_at = ?2, error_message = NULL
-                 WHERE file_id = ?1 AND content_hash = ?3 AND rel_path = ?4
+                 WHERE file_id = ?1 AND content_hash = ?3 AND rel_path = ?4 AND visibility = ?5
                    AND index_state <> 'deleted' AND EXISTS (
                      SELECT 1 FROM workspaces w
                      WHERE w.workspace_id = files.workspace_id AND w.default_depth <> 'catalog-only'
                    )",
-                params![file.file_id, now_iso(), file.content_hash, file.rel_path],
+                params![file.file_id, now_iso(), file.content_hash, file.rel_path, file.visibility],
             )?;
             if updated == 0 {
                 return Ok(());
@@ -1730,6 +1758,12 @@ impl SearchEngine for SqliteIndex {
             return Err(IndexError::DocumentUnavailable(doc_id.to_string()));
         }
 
+        if file.index_state != IndexState::Indexed
+            && !(file.index_state == IndexState::Pending && file.indexed_at.is_some())
+        {
+            return Err(IndexError::Unsupported("当前版本尚无可读正文".to_owned()));
+        }
+
         let Some(workspace) = self.catalog.find_workspace(&file.workspace_id)? else {
             return Err(IndexError::DocumentUnavailable(doc_id.to_string()));
         };
@@ -1749,17 +1783,9 @@ impl SearchEngine for SqliteIndex {
             Err(outcome) => return Err(IndexError::PathForbidden(outcome.reason_code)),
         };
 
-        let bytes = std::fs::read(&resolved.abs_path)?;
-        if !path_is_still_canonical(&resolved.abs_path) {
-            return Err(IndexError::PathForbidden(
-                savalet_protocol::PolicyReasonCode::PathForbidden,
-            ));
-        }
-        let actual_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
-        if actual_hash != file.content_hash {
-            return Err(IndexError::StaleContent(doc_id.to_string()));
-        }
-
+        let bytes = read_verified_file(
+            &resolved.abs_path, &file, self.catalog.max_bytes_for_mime(&file.mime),
+        )?;
         let text: String = if is_rich_document_mime(&file.mime) {
             if let Some(cached) =
                 self.load_cached_parsed_text(&file.file_id, &file.content_hash, None)?
@@ -1802,6 +1828,7 @@ impl SearchEngine for SqliteIndex {
         let title = extract_title(&text, file_stem(&file.rel_path));
 
         Ok(IndexSliceResult {
+            total_lines: Some(total_lines),
             evidence: Evidence {
                 evidence_id: slice_evidence_id(doc_id, start_line, actual_end, &file.content_hash),
                 doc_id: doc_id.to_string(),
@@ -2552,6 +2579,7 @@ mod tests {
             _file_name: &str,
             mime: &str,
             _bytes: &[u8],
+            _allow_local_ocr: bool,
         ) -> Result<crate::ParsedContent, IndexError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(mime, "application/pdf");
@@ -2617,6 +2645,31 @@ mod tests {
         let sliced = index.slice(&scopes, &pdf_file.doc_id, 1, 5).unwrap();
         assert!(sliced.evidence.text.contains("## Page 1"));
         assert!(sliced.evidence.text.contains("Graph Edit Distance"));
+        assert_eq!(sliced.total_lines, Some(6));
+
+        // A parser capability change refreshes the old index once. Reads of
+        // the unchanged file continue to work during the replacement.
+        index.schedule_chunk_repair(&ws.workspace_id).unwrap();
+        let pending = catalog.list_pending_files(&ws.workspace_id).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(index.slice(&scopes, &pdf_file.doc_id, 1, 5).is_ok());
+        index.index_file(&ws, &pending[0]).unwrap();
+        index.schedule_chunk_repair(&ws.workspace_id).unwrap();
+        assert!(catalog.list_pending_files(&ws.workspace_id).unwrap().is_empty());
+
+        // A private PDF snapshot must disappear before any public scan.
+        let public = WorkspaceRoot { visibility: "blog-public".into(), ..ws.clone() };
+        let guests = ["blog-public".to_owned()];
+        catalog.register_workspace(&public, ProcessingDepth::DeepIndex).unwrap();
+        assert!(index.slice(&guests, &pdf_file.doc_id, 1, 5).is_err());
+        assert!(index.search(&guests, None, "VLDB", SearchMode::Lexical, 5).unwrap().is_empty());
+        // Completing an old job cannot reinstate the private snapshot.
+        index.index_file(&ws, pdf_file).unwrap();
+        assert!(index.slice(&guests, &pdf_file.doc_id, 1, 5).is_err());
+        let refresh = catalog.scan_workspace_detailed(&public, ScanMode::Incremental).unwrap();
+        assert_eq!(refresh.changed_files.len(), 1);
+        index.index_file(&public, &refresh.changed_files[0]).unwrap();
+        assert_eq!(parser.calls.load(Ordering::SeqCst), 2);
 
         // 清理后解析缓存也必须同步删除。
         index.remove_file(&pdf_file.file_id).unwrap();

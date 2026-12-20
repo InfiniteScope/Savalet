@@ -1,3 +1,4 @@
+import { IpcClientError } from "./http-client.ts";
 import { createHash } from "node:crypto";
 import type {
   DocumentOutline,
@@ -678,6 +679,7 @@ export function formatOutlineMarkdown(
   const lines: string[] = [
     `# 文档大纲 · ${outline.title}`,
     `- doc_id: \`${outline.doc_id}\` | 路径: \`${outline.rel_path}\` | 类型: \`${outline.source_kind}\` | ${outline.total_lines} 行 / ${outline.total_chars} 字符 | 模式: ${sourceLabel}`,
+    ...(outline.next_line ? ["- 此大纲仅覆盖开头部分。请从第 " + outline.next_line + " 行继续读取正文。"] : []),
     `- L0 概览: ${outline.l0_summary}`,
     "",
     "## L1 章节树（按需用 `slice` 精读对应行号区间）",
@@ -715,7 +717,12 @@ export async function resolveDocumentOutline(
   params: IndexOutlineParams,
 ): Promise<IndexOutlineResult> {
   if (typeof client.getOutline === "function") {
-    return await client.getOutline(params);
+    const result = await client.getOutline(params);
+    if (result.outline.doc_id !== params.doc_id || !params.visible_scopes.includes(result.outline.visibility) ||
+        (params.workspace_id && result.outline.workspace_id !== params.workspace_id)) {
+      throw new IpcClientError("SCOPE_FORBIDDEN", "文档不在可见范围");
+    }
+    return result;
   }
 
   const scopes = Array.isArray(params.visible_scopes) ? params.visible_scopes : [];
@@ -734,11 +741,13 @@ export async function resolveDocumentOutline(
     for (let page = 0; page < 10; page += 1) {
       const listed = await client.listCatalog({
         visible_scopes: scopes,
+        ...(params.workspace_id ? { workspace_id: params.workspace_id } : {}),
         limit,
         offset,
       });
       const files = Array.isArray(listed.files) ? listed.files : [];
-      const found = files.find((item) => item.doc_id === params.doc_id);
+      const found = files.find((item) => item.doc_id === params.doc_id && scopes.includes(item.visibility) &&
+        (!params.workspace_id || item.workspace_id === params.workspace_id));
       if (found) {
         matchedFile = found;
         break;
@@ -751,6 +760,7 @@ export async function resolveDocumentOutline(
   }
 
   const collectedLines: string[] = [];
+  let nextLine: number | undefined;
   let startLine = 1;
   let lastEvidence: {
     title: string;
@@ -766,11 +776,22 @@ export async function resolveDocumentOutline(
   for (let i = 0; i < MAX_FALLBACK_SLICES; i += 1) {
     const res = await client.sliceDocument({
       visible_scopes: scopes,
+      ...(params.workspace_id ? { workspace_id: params.workspace_id } : {}),
       doc_id: params.doc_id,
       start_line: startLine,
       end_line: startLine + SLICE_STEP - 1,
     });
     const ev = res.evidence;
+    if (ev.doc_id !== params.doc_id || !scopes.includes(ev.visibility) ||
+        (params.workspace_id && ev.locator.workspace_id !== params.workspace_id)) {
+      throw new IpcClientError("SCOPE_FORBIDDEN", "文档不在可见范围");
+    }
+    const prior = lastEvidence ?? matchedFile;
+    if (prior && ((("content_hash" in prior ? prior.content_hash : prior.content_version) !== ev.content_version) ||
+        (ev.locator.workspace_id && prior.workspace_id !== ev.locator.workspace_id) ||
+        (ev.locator.path && prior.rel_path !== ev.locator.path) || prior.visibility !== ev.visibility)) {
+      throw new IpcClientError("INDEX_STALE", "文档已变更，无法拼接多版本正文");
+    }
     lastEvidence = {
       title: ev.title,
       visibility: ev.visibility,
@@ -782,10 +803,11 @@ export async function resolveDocumentOutline(
       collectedLines.push(ev.text);
     }
     const cursorMatch = typeof res.next_cursor === "string" ? /^line:(\d+)$/.exec(res.next_cursor) : null;
+    nextLine = undefined;
     if (!cursorMatch) break;
     const nextStart = Number.parseInt(cursorMatch[1]!, 10);
     if (!Number.isFinite(nextStart) || nextStart <= startLine) break;
-    startLine = nextStart;
+    nextLine = startLine = nextStart;
   }
 
   const fullText = collectedLines.join("\n");
@@ -803,5 +825,6 @@ export async function resolveDocumentOutline(
     ...(params.max_nodes !== undefined ? { max_nodes: params.max_nodes } : {}),
   });
 
+  if (nextLine) outline.next_line = nextLine;
   return { outline };
 }

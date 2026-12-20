@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
+import { extractLocalText } from "./local-extract.mjs";
 
 /**
  * 隔离线程 PDF 解析器（借鉴 dsh-knowledge worker 隔离实践）。
@@ -238,6 +239,7 @@ function reconstructPageText(spans, pageWidth) {
 }
 
 async function main() {
+  const deadline = Date.now() + Math.max(5000, workerData.timeoutMs || 120000) * 0.8;
   const require = createRequire(import.meta.url);
   const pdfjsPkgDir = dirname(require.resolve("pdfjs-dist/package.json"));
   const cMapUrl = `${pathToFileURL(join(pdfjsPkgDir, "cmaps")).href}/`;
@@ -263,12 +265,14 @@ async function main() {
     useSystemFonts: false,
     isEvalSupported: false,
     disableFontFace: true,
+    maxImageSize: 48_000_000,
     verbosity: pdfjsLib.VerbosityLevel?.ERRORS ?? 0,
   });
 
   const pdf = await loadingTask.promise;
   const pages = [];
   let nonWsChars = 0;
+  let ocr = 0, unread = 0;
 
   try {
     for (let pageNo = 1; pageNo <= pdf.numPages; pageNo += 1) {
@@ -289,11 +293,44 @@ async function main() {
           spans.push({ str, x, y, w, h });
         }
         const pageText = reconstructPageText(spans, viewport.width || 612);
-        const trimmed = pageText.trim();
+        let trimmed = pageText.trim();
+        let label = "";
+        // A scanned page may have a real page number, header or footer.
+        // Keep short born-digital pages intact. Don't OCR normal text pages.
+        if (workerData.allowLocalOcr && trimmed.replace(/\s/g, "").length < 20) {
+          const { fnArray } = await page.getOperatorList().catch(() => ({ fnArray: [] }));
+          const ops = pdfjsLib.OPS;
+          if (fnArray.some(op => op === ops.paintImageXObject || op === ops.paintInlineImageXObject)) {
+            let recognized;
+            if (Date.now() < deadline) {
+              try {
+                const scale = Math.min(3, 2400 / Math.max(viewport.width, viewport.height));
+                const view = page.getViewport({ scale });
+                const surface = pdf.canvasFactory.create(Math.ceil(view.width), Math.ceil(view.height));
+                try {
+                  await page.render({ canvas: surface.canvas, canvasContext: surface.context, viewport: view }).promise;
+                  recognized = await extractLocalText(surface.canvas.toBuffer("image/png"), "ocr", deadline - Date.now());
+                } finally {
+                  pdf.canvasFactory.destroy(surface);
+                }
+              } catch { /* Keep the text layer and make missing coverage visible. */ }
+            }
+            if (recognized) {
+              // Keep a distinct native caption even if OCR misses or distorts it.
+              const hasNative = recognized.replace(/\s/g, "").includes(trimmed.replace(/\s/g, ""));
+              trimmed = hasNative ? recognized : trimmed + "\n" + recognized;
+              label = " · OCR（请核对原页）";
+              ocr++;
+            } else {
+              label = " · 图片未识别";
+              unread++;
+            }
+          }
+        }
         if (trimmed.length > 0) {
           nonWsChars += trimmed.replace(/\s+/g, "").length;
-          pages.push(`## Page ${pageNo}\n${trimmed}`);
         }
+        if (trimmed || label) pages.push(`## Page ${pageNo}${label}\n${trimmed}`);
       } finally {
         page.cleanup();
       }
@@ -312,6 +349,7 @@ async function main() {
     text: pages.join("\n\n"),
     pageCount: pdf.numPages,
     nonWsChars,
+    ocr, unread,
   });
 }
 

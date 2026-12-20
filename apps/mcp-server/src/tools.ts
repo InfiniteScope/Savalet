@@ -11,6 +11,7 @@ import {
   USER_PROFILE_CATEGORIES,
   createResilientSavaletdClient,
   formatOutlineMarkdown,
+  textPage,
   resolveDocumentOutline,
   type AnnotationKind,
   type ContextBriefRequest,
@@ -62,8 +63,8 @@ function isAbsoluteLikePath(value: string): boolean {
 
 function safeText(value: unknown, maxChars = MAX_EVIDENCE_CHARS): string {
   if (typeof value !== "string") return "";
-  const limited = value.length > maxChars ? `${value.slice(0, maxChars)}\n…[truncated]` : value;
-  return redactText(limited);
+  const clean = redactText(value);
+  return clean.length > maxChars ? clean.slice(0, maxChars) + "\n…[truncated]" : clean;
 }
 
 function safeLocator(locator: EvidenceLocator | undefined): Record<string, unknown> {
@@ -116,6 +117,8 @@ function documentError(error: unknown): McpToolCallResult {
   if (code === "SCOPE_FORBIDDEN" || /SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
   if (code === "PATH_FORBIDDEN" || /PATH_FORBIDDEN/i.test(message)) return toolError("PATH_FORBIDDEN");
   if (code === "PATH_NOT_FOUND") return toolError("PATH_NOT_FOUND");
+  if (code === "UNSUPPORTED_CONTENT" || code === "DOCUMENT_UNAVAILABLE" ||
+      code === "INDEX_STALE" || code === "INVALID_RANGE") return toolError(code);
   return toolError("TOOL_EXECUTION_FAILED");
 }
 
@@ -270,7 +273,8 @@ function createExecutor(
     if (typeof docId !== "string") return toolError("INVALID_ARGUMENTS");
     const startValue = integerArg(args, "start_line", 1, 1_000_000);
     const endValue = integerArg(args, "end_line", 1, 1_000_000);
-    if (startValue === null || endValue === null) return toolError("INVALID_ARGUMENTS");
+    const column = integerArg(args, "start_column", 1, Number.MAX_SAFE_INTEGER);
+    if (startValue === null || endValue === null || column === null) return toolError("INVALID_ARGUMENTS");
     const startLine = startValue ?? 1;
     const endLine = endValue ?? startLine + 79;
     if (endLine < startLine) return toolError("INVALID_ARGUMENTS");
@@ -313,10 +317,23 @@ function createExecutor(
           docAnnotations = [];
         }
       }
+      const evidence = result.evidence;
+      const first = evidence.locator?.start_line ?? startLine;
+      const lines = redactText(evidence.text, { preserve_line_breaks: true }).split(/\r\n|\r|\n/);
+      const page = textPage(lines, first, column ?? 1, MAX_EVIDENCE_CHARS);
+      if (!page) return toolError("INVALID_ARGUMENTS");
+      const next = page.next ?? result.next_cursor;
       return textResult({
-        evidence: sanitizeEvidence(result.evidence),
-        truncated: result.truncated === true,
-        ...(typeof result.next_cursor === "string" ? { next_cursor: result.next_cursor } : {}),
+        evidence: sanitizeEvidence({
+          ...evidence,
+          ...(column && column > 1 ? { evidence_id: evidence.evidence_id + "_c" + column } : {}),
+          locator: { ...evidence.locator, start_line: first, end_line: page.end },
+          text: page.text,
+        }),
+        truncated: result.truncated === true || !!page.next,
+        ...(column && column > 1 ? { start_column: column } : {}),
+        ...(result.total_lines ? { total_lines: result.total_lines } : {}),
+        ...(next ? { next_cursor: next } : {}),
         ...(docAnnotations.length > 0 ? { annotations: docAnnotations } : {}),
       });
     } catch (error) {
@@ -349,7 +366,7 @@ function createExecutor(
       const outline = options.outline_resolver
         ? await options.outline_resolver(outlineParams)
         : (await resolveDocumentOutline(options.ipc, outlineParams)).outline;
-      if (!allowedScopes.includes(outline.visibility)) {
+      if (outline.doc_id !== docId || !allowedScopes.includes(outline.visibility)) {
         return toolError("SCOPE_FORBIDDEN");
       }
 

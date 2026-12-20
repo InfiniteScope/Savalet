@@ -202,6 +202,7 @@ import {
 import {
   createAttachmentStore,
   formatAttachmentsForPrompt,
+  textOnlyAttachments,
   type StoredAttachmentWithText,
 } from "./attachments.ts";
 import {
@@ -2337,15 +2338,20 @@ export async function createSavaletServer(
         return;
       }
     }
-    const images = resolvedAttachments.flatMap(item => item.image ? [item.image] : []);
+    let images = resolvedAttachments.flatMap(item => item.image ? [item.image] : []);
     if (images.length && !options.llm && modelRegistry.getRoutingSummary().configured) {
       // Freeze the user's selection for the turn. Do not silently switch providers
       // or send an image to a secondary classifier/summary/profile model.
       const target = pinnedModelId ? modelRegistry.resolvePinnedLlmTarget(pinnedModelId)
         : modelRegistry.resolveLlmTarget(interactionMode === "work" ? "main" : "fast", modelOverride);
       if (!target?.capabilities?.vision) {
-        sendFailure(res, 400, "VISION_MODEL_REQUIRED", { detail: "请先选择支持图片的模型，或移除图片。" });
-        return;
+        const projected = target && await textOnlyAttachments(resolvedAttachments, config.document_parser);
+        if (!target || !projected) {
+          sendFailure(res, 400, "VISION_MODEL_REQUIRED", { detail: "未能在本机提取图片文字。请改用支持图片的模型或移除图片。" });
+          return;
+        }
+        resolvedAttachments = projected;
+        images = [];
       }
       imageGateway = createSingleTargetGateway(target);
     }
@@ -2557,7 +2563,7 @@ export async function createSavaletServer(
           (!selectedPartition || selectedPartition.roots.some((root) => root.workspace_id === ws.id)));
         const readGuidance = [
           readable.length ? `可读 workspace_id：${readable.map((ws) => ws.id).slice(0, 16).join("、")}。` : "",
-          "目录只展示样本，浏览用 workspace.list_files。定位同一文件每次只选一种方法。已知具体文件名或相对路径就直接 workspace.read_file，读结尾用 tail_lines。只知名称片段时先用 catalog.query 的 name_contains。路径找不到、尚未收录或需查仅编目（catalog-only）目录的正文时再用 workspace.search_files。",
+          "目录只展示样本，浏览用 workspace.list_files。已知路径用 workspace.read_file，读结尾用 tail_lines。查名称用 catalog.query 的 name_contains。仅编目（catalog-only）目录可按路径读，workspace.search_files 的正文搜索只覆盖小型纯文本。",
         ].join("");
         const forbidden = "禁止删除文件、写入只读或公开工作区、写入 .env、密钥或二进制文件，以及执行任意 Shell 命令或代码。";
         const localNotesEnabled = runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID);
@@ -2588,7 +2594,7 @@ export async function createSavaletServer(
         if (task && loopCtx.location?.workspace_id && writableIds.has(loopCtx.location.workspace_id)) {
           const id = loopCtx.location.workspace_id;
           return [...notes, "本轮可写 workspace_id=" + id + "，scope=" + noteScopeForWorkspace(config, id) +
-            "。直接读已知路径，未知文件用 workspace.search_files。只用提供的工具。" + writeGuidance + forbidden];
+            "。已知路径用 workspace.read_file，找文件名用 workspace.search_files 的 path_pattern。只用提供的工具。" + writeGuidance + forbidden];
         }
         const guidance = [
           readGuidance,
@@ -6522,14 +6528,14 @@ export async function createSavaletServer(
         return;
       }
       if (capture && (/[\\/\u0000-\u001f]/.test(fileName) ||
-          !/\.(?:md|markdown|txt|pdf|docx|pptx|xlsx|epub|ipynb|html?|csv|tsv|log|rst|org|tex)$/i.test(fileName))) {
+          !/\.(?:md|markdown|txt|pdf|docx?|pptx?|xlsx|epub|ipynb|html?|csv|tsv|log|rst|org|tex|png|jpe?g)$/i.test(fileName))) {
         return sendFailure(res, 415, "CAPTURE_UNSUPPORTED");
       }
       // A drop has no model context. Even when a cloud PDF parser is configured,
       // use an isolated, local parser and release the extracted copy after preview.
       const store = capture ? createAttachmentStore({
         parser_config: { ...config.document_parser, provider: "builtin" },
-        max_text_chars: 256 * 1024, max_items: 1, now,
+        local_text_only: true, max_text_chars: 256 * 1024, max_items: 1, now,
       }) : attachmentStore;
       const uploaded = await store.upload({
         file_name: fileName,

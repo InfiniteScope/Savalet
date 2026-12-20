@@ -1,9 +1,9 @@
-import { resolveDocumentOutline } from "@savalet/contracts";
+import { resolveDocumentOutline, textPage } from "@savalet/contracts";
 import type {
   AnnotationKind, AnnotationProposalInput, DeploymentMode, DocumentAnnotation, DocumentOutline,
   PluginManifest, RequestContext, SavaletdClient, ToolResult,
 } from "@savalet/contracts";
-import { effectiveVisibleScopes, type PluginToolDefinition, type SavaletPlugin } from "@savalet/plugin-host";
+import { effectiveVisibleScopes, redactText, type PluginToolDefinition, type SavaletPlugin } from "@savalet/plugin-host";
 import { prepareNotePatch, type NotePatchArgs, type NotePatchWorkspace } from "./note-patch.ts";
 
 export { executeApprovedNotePatch } from "./note-patch.ts";
@@ -72,10 +72,12 @@ async function visibleOutline(
 ): Promise<DocumentOutline | null> {
   const scopes = effectiveVisibleScopes(ctx);
   try {
-    const { outline } = await resolveDocumentOutline(ipc, { visible_scopes: scopes, doc_id: docId, max_nodes: 80 });
+    const { outline } = await resolveDocumentOutline(ipc, { visible_scopes: scopes, doc_id: docId, max_nodes: 80,
+      ...(ctx.location?.workspace_id ? { workspace_id: ctx.location.workspace_id } : {}) });
     return outline.doc_id === docId && scopes.includes(outline.visibility) ? outline : null;
   } catch (error) {
-    if (error instanceof Error && /\b(SCOPE_FORBIDDEN|ACTION_FORBIDDEN)\b/.test(error.message)) return null;
+    if (error instanceof Error && /\b(SCOPE_FORBIDDEN|ACTION_FORBIDDEN)\b/.test(
+      "code" in error ? String(error.code) : error.message)) return null;
     throw error;
   }
 }
@@ -99,10 +101,11 @@ function outlineTool(ipc: SavaletdClient): PluginToolDefinition {
       const outline = {
         doc_id: source.doc_id, title: source.title.slice(0, 160), total_lines: source.total_lines,
         l0_summary: source.l0_summary.slice(0, 400),
+        ...(source.next_line ? { next_line: source.next_line } : {}),
         nodes: source.nodes.slice(0, 12).map(({ node_id, level, title, start_line, end_line }) =>
           ({ node_id, level, title: title.slice(0, 120), start_line, end_line })),
       };
-      const truncated = source.nodes.length > outline.nodes.length;
+      const truncated = !!source.next_line || source.nodes.length > outline.nodes.length;
       const query = typeof args.section_query === "string" ? args.section_query.trim().toLowerCase() : "";
       if (args.node_id === undefined && args.section_query === undefined) {
         return toolResult("success", { outline }, [], truncated);
@@ -115,23 +118,33 @@ function outlineTool(ipc: SavaletdClient): PluginToolDefinition {
       const endLine = Math.min(node.end_line, node.start_line + 59);
       const sliced = await ipc.sliceDocument({
         visible_scopes: scopes, doc_id: source.doc_id, start_line: node.start_line, end_line: endLine,
+        ...(ctx.location?.workspace_id ? { workspace_id: ctx.location.workspace_id } : {}),
       });
       const { evidence_id, doc_id, source_type, source_id, title, locator, text, content_version, visibility } =
         sliced.evidence;
-      if (doc_id !== source.doc_id || visibility !== source.visibility || !scopes.includes(visibility)) {
+      if (doc_id !== source.doc_id || visibility !== source.visibility || !scopes.includes(visibility) ||
+          (locator.workspace_id && locator.workspace_id !== source.workspace_id) ||
+          (ctx.location?.workspace_id && locator.workspace_id !== ctx.location.workspace_id)) {
         return toolResult("denied", { reason_code: "SCOPE_FORBIDDEN" });
+      }
+      if (content_version !== source.content_hash || (locator.path && locator.path !== source.rel_path)) {
+        return toolResult("failed", { reason_code: "INDEX_STALE" });
       }
       const matched_node = {
         node_id: node.node_id, title: node.title.slice(0, 160),
         start_line: node.start_line, end_line: node.end_line,
       };
+      const page = textPage(redactText(text, { preserve_line_breaks: true }).split(/\r\n|\r|\n/),
+        locator.start_line ?? node.start_line, 1, 1200);
+      if (!page) return toolResult("failed", { reason_code: "INVALID_RANGE" });
       const evidence = {
-        evidence_id, doc_id, source_type, source_id, title: title.slice(0, 160), locator,
-        text: text.slice(0, 1200), content_version, visibility,
+        evidence_id, doc_id, source_type, source_id, title: title.slice(0, 160),
+        locator: page.next ? { ...locator, end_line: page.end } : locator,
+        text: page.text, content_version, visibility,
       };
       return toolResult("success", { matched_node, evidence, outline }, [evidence_id],
-        truncated || sliced.truncated || text.length > evidence.text.length || endLine < node.end_line,
-        sliced.next_cursor ?? (endLine < node.end_line ? "line:" + (endLine + 1) : undefined));
+        truncated || sliced.truncated || !!page.next || endLine < node.end_line,
+        page.next ?? sliced.next_cursor ?? (endLine < node.end_line ? "line:" + (endLine + 1) : undefined));
     },
   };
 }

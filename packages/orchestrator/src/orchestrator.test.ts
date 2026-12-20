@@ -582,6 +582,31 @@ test("repeated successful reads trigger one answer-only turn without repeating t
   assert.doesNotMatch(prompt, /private\/diary/);
 });
 
+test("after a partial read, repeated discovery leaves a route to the other source", async () => {
+  const ipc = makeDataset();
+  const lookup = { tool_name: "catalog.query", arguments: { name_contains: "diary" } };
+  const source = (doc_id: string) => ({ tool_name: "knowledge.slice", arguments: { doc_id } });
+  const llm = new MockLlmGateway({ handler: ({ call_index, options, envelope }) => {
+    if (call_index === 2) {
+      assert.match(envelope.dynamic_suffix.join("\n"), /只见目录.*diary.*d_priv/);
+      assert.ok(options.tools?.some(tool => tool.name === "knowledge.slice"));
+    }
+    const calls = [[source("d_pub"), lookup], [lookup], [source("d_priv")]][call_index];
+    if (calls) return { tool_calls: calls.map((c, i) => ({ ...c, call_id: "step_" + call_index + "_" + i })) };
+    assert.doesNotMatch(envelope.dynamic_suffix.join("\n"), /只见目录/);
+    return { text: "分别找到了两份原文 [ev_pub] [ev_priv]" };
+  } });
+  const ctx = ownerCtx("请对比项目说明和工作记录");
+  ctx.viewer.visible_scopes = ["blog-public", "owner-private"];
+  const result = await handleRequest({
+    ...ctx, location: { kind: "local" }, interaction_mode: "work",
+  }, { ipc, llm });
+  assert.equal(llm.callCount, 4, result.text);
+  assert.equal(result.trace?.filter(s => s.tool_name === "catalog.query").length, 1);
+  assert.equal(result.trace?.filter(s => s.tool_name === "knowledge.slice").length, 2);
+  assert.deepEqual(new Set(result.evidence_ids), new Set(["ev_priv", "ev_pub"]));
+});
+
 test("Work allows a new page and re-reads after a write, with a receipt if the model then fails", async () => {
   const seen: string[] = [];
   class TestRuntime extends ToolRuntime {

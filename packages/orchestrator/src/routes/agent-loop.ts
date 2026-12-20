@@ -1,3 +1,4 @@
+import { ReadCoverage } from "./read-coverage.ts";
 import { createHash } from "node:crypto";
 import { checkReadBack, readBackRequest, WorkProgress } from "./work-progress.ts";
 import { planWork, singleDeliveryTarget } from "../work-plan.ts";
@@ -85,8 +86,15 @@ function collectToolEvidence(
   }
 }
 
-// Only collapse identical, successful reads inside one turn. No result is
-// cached or replayed across changes, requests or permission checks.
+// Only collapse identical, successful reads and known format limits in one turn.
+// Pending indexes, transient errors, denials and stale versions can change.
+function formatLimit(call: ToolCall, result: ToolResult) {
+  return result.status === "failed" && result.content.index_state !== "pending" &&
+    ["workspace.read_file", "knowledge.slice", "knowledge.outline"].includes(call.tool_name) &&
+    (result.content.reason_code === "UNSUPPORTED_CONTENT" || result.content.reason_code === "FILE_TOO_LARGE");
+}
+
+// No result is cached or replayed across changes, requests or permission checks.
 const REPEATABLE_READS = new Set([
   "catalog.query", "knowledge.search", "knowledge.outline", "knowledge.slice",
   "workspace.list_files", "workspace.read_file", "workspace.search_files",
@@ -104,8 +112,8 @@ function singleReadableMatch(result: ToolResult): boolean {
   const { total, files } = result.content;
   if (result.truncated || total !== 1 || !Array.isArray(files) || files.length !== 1) return false;
   const file = files[0];
-  return isRecord(file) && typeof file.rel_path === "string" && readableTextPath(file.rel_path) &&
-    typeof file.size_bytes === "number" && file.size_bytes <= 512 * 1024;
+  return isRecord(file) && typeof file.rel_path === "string" && (file.text_available === true ||
+    (readableTextPath(file.rel_path) && typeof file.size_bytes === "number" && file.size_bytes <= 512 * 1024));
 }
 
 function failedToolKey(call: ToolCall, result: ToolResult): string {
@@ -288,7 +296,9 @@ export async function handleAgentLoop(
   const budget = decision.budget;
   const plan = planWork(ctx.message);
   const progress = new WorkProgress();
-  const maxTotalToolCalls = Math.max(budget.max_steps * 4, 16);
+  const coverage = new ReadCoverage();
+  let steps = budget.max_steps;
+  let maxTotalToolCalls = Math.max(steps * 4, 16);
   const rememberValue = explicitRememberValue(ctx.message);
   const explicitInstruction = !!rememberValue;
 
@@ -354,10 +364,13 @@ export async function handleAgentLoop(
   const projectEdit = plan.change && plan.engineering && !reviewOnly;
   // A local deliverable doesn't need to carry the schema of every plugin into
   // every round. Mixed research/personalization tasks keep the full menu.
-  const localDelivery = deps.workCheckpoint && !ctx.strict_grounding && ctx.location?.workspace_id &&
+  const localDelivery = plan.change && deps.workCheckpoint && !ctx.strict_grounding && ctx.location?.workspace_id &&
     !explicitInstruction && !/知识库|批注|画像|偏好|记住|联网|上网|论文|检索|文献|网页|网址|https?:|\b(?:web|research|profile|knowledge|online|url)\b/i.test(ctx.message);
   const localTools = new Set(["workspace.list_files", "workspace.search_files", "workspace.read_file",
     "workspace.aggregate", "local_notes.write", "verifier.run_script"]);
+  if (!projectEdit) {
+    for (const name of ["catalog.query", "knowledge.search", "knowledge.slice", "knowledge.outline"]) localTools.add(name);
+  }
   const toolSpecs = descriptors.filter(tool => !suppressedEdit(tool.name) &&
     (!localDelivery || localTools.has(tool.name) || isPatchTool(tool.name)) &&
     (tabular || tool.name !== "workspace.aggregate") &&
@@ -372,14 +385,15 @@ export async function handleAgentLoop(
     ? singleDeliveryTarget(ctx.message, office, tabular) : undefined;
   let inspectedTables = false;
   let retriedAggregate = false;
-  const observations: { text: string; key?: string; file?: string; verified?: boolean }[] = [];
+  const observations: { text: string; passage?: boolean; key?: string; file?: string; verified?: boolean }[] = [];
   const observe = (call: ToolCall, result: ToolResult, verified = false) => {
     const key = readKey(call);
     const file = call.tool_name === "workspace.read_file" && result.status === "success"
       ? JSON.stringify([result.content.workspace_id, result.content.rel_path]) : undefined;
     observations.push({
       text: (verified ? "写入后由系统重新读取，以下为磁盘当前内容。\n" : "") + formatToolObservation(call, result, !!localDelivery),
-      ...(key && result.status === "success" ? { key } : {}),
+      ...(key && (result.status === "success" || formatLimit(call, result)) ? { key } : {}),
+      ...(result.evidence_ids.length ? { passage: true } : {}),
       ...(file ? { file, verified } : {}),
     });
     // Directory scans used to evict the actual source and its deduplication key.
@@ -392,12 +406,18 @@ export async function handleAgentLoop(
           observations.splice(i, 1);
         } else size += entry.text.length;
       }
-    } else while (observations.length > MAX_AGENT_OBSERVATIONS) observations.shift();
+    } else while (observations.length > MAX_AGENT_OBSERVATIONS) {
+      // Directory traversal must not evict the first subject's source passages.
+      const replace = observations.findIndex((row, index) => index < observations.length - 3 &&
+        row.key && !row.passage && !row.file);
+      observations.splice(Math.max(0, replace), 1);
+    }
   };
   const written = new Set<string>(deps.workCheckpoint?.done);
   for (const path of written) progress.files.set(path, "matched");
   const failedWrites = new Set<string>();
   let finishAfterRepeat = false;
+  let redirectedToSource = false;
   const hasTool = (name: string) => toolSpecs.some((tool) => tool.name === name);
   const canPlan = budget.max_steps >= 3 && !explicitInstruction && ctx.viewer.role === "owner";
   const aggregateFirst = tabular && hasTool("workspace.aggregate") &&
@@ -474,16 +494,25 @@ export async function handleAgentLoop(
     // A literal read consumes a normal loop step and goes through the same tool budget,
     // authorization, trace and observation path as a model-requested read.
     if (step === 0 && plannedReads.length) return plannedReads;
+    const pending = coverage.pending(collected);
+    // If discovery consumed the default short plan, keep tools available
+    // to actually read. Never override a user-specified iteration ceiling.
+    if (pending.length && !plan.change && hasTool("knowledge.slice") && step === steps - 1 && !finishAfterRepeat && ctx.viewer.role === "owner" &&
+        !deps.harnessConfig?.max_agent_steps && steps === plan.steps && steps < 10) {
+      steps = 10;
+      maxTotalToolCalls = Math.max(maxTotalToolCalls, steps * 4);
+    }
     const remainingTurnMs = Math.max(1, turnDeadline - current);
     const stepBudget = {
       ...budget,
+      max_steps: steps,
       timeout_ms: Math.min(stepTimeoutMs, remainingTurnMs),
     };
     // Reserve the last round for an answer, including on providers that
     // ignore a textual "no more tools" instruction.
     const completeList = (reviewRead || readBack.length > 0 || plannedReads.length > 1) && verifiedFiles === plannedReads.length;
     const answerOnly = finishAfterRepeat || completeList ||
-      (observations.length > 0 && step === budget.max_steps - 1);
+      (observations.length > 0 && step === steps - 1);
     const implementing = projectEdit && progress.sourceCount >= 4 && !progress.attempted &&
       !triedImplementation && !retryEdit && !focusedTool;
     if (implementing) triedImplementation = true;
@@ -512,7 +541,7 @@ export async function handleAgentLoop(
           "修改后核对实际结果。验证脚本仅可通过可用的 verifier.run_script 提出申请，未运行时明确说明。无写入回执不得宣称已修改。",
         ] : []),
         ...(hasTool("knowledge.outline") && hasTool("knowledge.slice")
-          ? ["阅读长文档时先用 knowledge.outline 定位章节，再用 knowledge.slice 读取相关行。目录仅供导航，翻页使用 next_cursor。"] : []),
+          ? ["内容问题先用 knowledge.search，多个对象分别取证，可同轮并行。需要定位章节时用 knowledge.outline，按 doc_id 和行号用 knowledge.slice 续读，翻页使用 next_cursor。目录和大纲不能证明正文。单次未命中或某文件解析失败不能推断整个格式不可读。涉及 OCR 的数字、公式请提示核对原件。"] : []),
         MARKDOWN_ANSWER_INSTRUCTION,
         ...checkpointPrefix,
       ],
@@ -526,7 +555,7 @@ export async function handleAgentLoop(
         ...(workspaceSkeleton ? [workspaceSkeleton] : []),
         ...pluginNotes,
         ...((plan.change || plan.review || written.size)
-          ? [progress.summary(Math.max(0, budget.max_steps - step - 1))] : []),
+          ? [progress.summary(Math.max(0, steps - step - 1))] : []),
         ...(singleTarget ? ["仅交付 " + singleTarget + "，一次写入成功即可，无需副本。"] : []),
         ...(inspectedTables && !aggregateDelivered && !answerOnly ? [
           "列名已返回。下一步用 workspace.aggregate 计算，省略 inspect，group_by、sum、filter、equals 均为字符串。需要关联时指定 key、join_path、join_key、join_sum、join_filter 和 join_equals。",
@@ -558,9 +587,13 @@ export async function handleAgentLoop(
           ? `已有工具观察：\n${observations.filter(item => !item.verified).map(({ text }) => text).join("\n\n")}`
           : "尚未调用工具。",
         ...observations.filter(item => item.verified).map(({ text }) => text),
+        ...(pending.length && !plan.change && hasTool("knowledge.slice") ? [
+          "以下检索已找到可读文件，但目前只见目录（筛选词、示例 doc_id）：" + pending.join("；") +
+          (answerOnly ? "未核实的部分明确说明。" : "如需回答其中内容，请直接读相关原文。只问清单或无关时略过。"),
+        ] : []),
         ...(answerOnly
           ? [finishAfterRepeat
-            ? "上一步只请求了已完成的相同读取。根据已有结果直接回答，缺少关键信息时说明还缺什么。"
+            ? "上一步只请求了已经尝试过的相同读取。根据已有结果直接回答，缺少关键信息时说明还缺什么。"
             : "请根据已有结果直接给出最终回答，说明未完成的部分，不再调用工具。"]
           : []),
         ...(annotationBlock ? [annotationBlock] : []),
@@ -598,7 +631,7 @@ export async function handleAgentLoop(
     if (toolCalls.length === 0) {
       const malformed = toolMarkup(responseText);
       if (!answerOnly && !requestedDelivery && plan.change && !progress.attempted && editTools.length &&
-          step + 2 < budget.max_steps && (malformed || !progress.failures) &&
+          step + 2 < steps && (malformed || !progress.failures) &&
           (malformed || (progress.reads && claimsDelivery(responseText)) ||
            (aggregateDelivered && /\.(?:json|csv|tsv|xlsx|md)\b/i.test(ctx.message)) || office)) {
         requestedDelivery = true;
@@ -613,7 +646,7 @@ export async function handleAgentLoop(
     if (!answerOnly) return toolCalls;
   };
 
-  for (let step = 0; step < budget.max_steps; step += 1) {
+  for (let step = 0; step < steps; step += 1) {
     const current = nowMs(deps);
     if (!canContinue(current)) break;
     const toolCalls = await nextCalls(step, current);
@@ -683,7 +716,7 @@ export async function handleAgentLoop(
         continue;
       }
       const key = readKey(call);
-      if (key && observations.some((entry) => entry.key === key)) continue;
+      if (key && observations.some((entry) => entry.key === key)) { toolCallCount--; continue; }
       onlyRepeatedReads = false;
       if (!key) {
         // A patch invalidates catalog/search snapshots. A verified read of a
@@ -709,12 +742,13 @@ export async function handleAgentLoop(
         stopAfterTools = true;
         break;
       }
+      coverage.note(call, result);
       collectToolEvidence(result, scopes, collected, ctx.strict_grounding !== true && webAvailable(ctx, deps));
       if (toolCalls === plannedReads && result.status === "success" && !result.truncated &&
           result.content.start_line === 1 && result.content.end_line === result.content.total_lines &&
           JSON.stringify(result.content).length < MAX_AGENT_OBSERVATION_CHARS - 256) {
         verifiedFiles += 1;
-        if (call === source) focusedTool = patchTool;
+        if (call === source && result.content.source === undefined) focusedTool = patchTool;
       }
       // Any miss, ambiguity, partial result or second read reopens all tools.
       if (focus && toolCalls.length === 1 && call.tool_name === focus.name && result.status === "success") {
@@ -809,7 +843,7 @@ export async function handleAgentLoop(
       if (result.status === "denied") {
         warnings.push(`TOOL_DENIED:${safeLabel(call.tool_name)}`);
         deniedCounts.set(call.tool_name, (deniedCounts.get(call.tool_name) ?? 0) + 1);
-      } else if (result.status === "failed" && !missing) {
+      } else if (result.status === "failed" && !missing && !formatLimit(call, result)) {
         warnings.push(`TOOL_FAILED:${safeLabel(call.tool_name)}`);
       } else if (result.status === "cancelled") {
         warnings.push(`TOOL_CANCELLED:${safeLabel(call.tool_name)}`);
@@ -829,13 +863,18 @@ export async function handleAgentLoop(
       (aggregateDelivered || projectEdit && progress.sourceCount > 0 || toolCalls.some((call) => call.tool_name === "workspace.read_file"));
     if (retryEdit) retriedEdit = true;
     finishAfterRepeat = onlyRepeatedReads && !retryEdit;
+    if (finishAfterRepeat && !plan.change && !redirectedToSource && hasTool("knowledge.slice") &&
+        collected.size && coverage.pending(collected).length) {
+      redirectedToSource = true;
+      finishAfterRepeat = false;
+    }
     if ([...deniedCounts.values()].some((count) => count >= 2)) {
       warnings.push("TOOL_DENIED_REPEATED");
       repeatedDenial = true;
       stoppedEarly = true;
       break;
     }
-    if (collected.size !== evidenceCount && step + 1 < budget.max_steps) {
+    if (collected.size !== evidenceCount && step + 1 < steps) {
       const { block, hasCorrection } = await renderEvidenceAnnotations(
         ctx, deps, [...collected.values()].slice(0, MAX_PROMPT_EVIDENCE),
       );

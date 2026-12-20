@@ -183,12 +183,13 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
   Object.freeze({
     name: "savalet_slice_evidence",
     description:
-      "按检索结果或简报标题栏的 doc_id 和行号范围只读原文，保留行号，不返回绝对路径。请勿使用正文示例中的编号。",
+      "按检索结果或简报标题栏的 doc_id 和行号范围只读原文，保留行号，不返回绝对路径。续读按 next_cursor 传 start_line 和可选的 start_column。请勿使用正文示例中的编号。",
     inputSchema: {
       type: "object",
       properties: {
         doc_id: { type: "string", minLength: 1, maxLength: 128 },
         start_line: { type: "integer", minimum: 1 },
+        start_column: { type: "integer", minimum: 1 },
         end_line: { type: "integer", minimum: 1 },
       },
       required: ["doc_id"],

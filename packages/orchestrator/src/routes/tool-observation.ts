@@ -11,7 +11,9 @@ function shortHit(hit: unknown, chars: number): unknown {
   const { evidence_id, doc_id, title, locator, text, text_truncated } = hit;
   return {
     evidence_id, doc_id, title: typeof title === "string" ? title.slice(0, 100) : undefined,
-    ...(isRecord(locator) ? { start_line: locator.start_line, end_line: locator.end_line } : {}),
+    ...(isRecord(locator) ? {
+      workspace_id: locator.workspace_id, path: locator.path, start_line: locator.start_line, end_line: locator.end_line,
+    } : {}),
     ...(typeof text === "string" ? {
       text: text.slice(0, chars), text_truncated: !!text_truncated || text.length > chars,
     } : {}),
@@ -25,10 +27,18 @@ function compactObservationContent(toolName: string, rawContent: Record<string, 
     content.entries = content.entries.map((entry) => isRecord(entry) && typeof entry.name === "string"
       ? entry.name + (entry.kind === "dir" ? "/" : "") : entry);
   }
+  if (toolName === "catalog.query" && Array.isArray(content.files)) {
+    content.files = content.files.map(file => {
+      if (!isRecord(file)) return file;
+      const { doc_id, workspace_id, rel_path, index_state, text_available, size_bytes, source_updated_at } = file;
+      return { doc_id, workspace_id, rel_path, index_state, text_available, size_bytes, source_updated_at };
+    });
+  }
   // 去除与主字段重复的冗余副本，避免观测窗口被同一份文本占用双倍长度而提前截断。
   if (Array.isArray(content.hits) && Array.isArray(content.evidences)) {
     delete content.evidences;
-  } else if (typeof content.text === "string" && Array.isArray(content.evidences)) {
+  } else if ((typeof content.text === "string" || (toolName === "workspace.read_file" &&
+      typeof content.content === "string")) && Array.isArray(content.evidences)) {
     delete content.evidences;
   }
   if (toolName === "knowledge.outline" && Array.isArray(content.nodes) && typeof content.markdown === "string") {
@@ -43,7 +53,7 @@ function compactObservationContent(toolName: string, rawContent: Record<string, 
 export function formatToolObservation(call: ToolCall, rawResult: ToolResult, compact = false): string {
   const result = redactToolResult(rawResult);
   if (compact && result.status === "success" && !result.truncated && !result.content.truncated &&
-      !result.evidence_ids.length && !result.next_cursor) {
+      !result.evidence_ids.length && !result.next_cursor && result.content.source === undefined) {
     const { workspace_id, rel_path, start_line, end_line, total_lines, content } = result.content;
     if (call.tool_name === "workspace.read_file" && start_line === 1 && (result.content.start_column ?? 1) === 1 &&
         end_line === total_lines && typeof content === "string") {
@@ -81,8 +91,7 @@ export function formatToolObservation(call: ToolCall, rawResult: ToolResult, com
   if (full.length <= limit) return label + full;
   // Trim whole rows, not the serialized JSON. Never advance past an unseen file.
   if (call.tool_name === "catalog.query" && Array.isArray(content.files)) {
-    const files = content.files.filter(isRecord).map(({ doc_id, workspace_id, rel_path, index_state, size_bytes, source_updated_at }) =>
-      ({ doc_id, workspace_id, rel_path, index_state, size_bytes, source_updated_at }));
+    const files = content.files.filter(isRecord);
     const count = files.length;
     const offset = typeof call.arguments.offset === "number" ? call.arguments.offset : 0;
     while (files.length) {
@@ -136,6 +145,15 @@ export function confirmedWrite(name: string, result: ToolResult): string | undef
 export function describeToolResult(name: string, result?: ToolResult): string {
   if (!result) return "调用已停止";
   if (name === "workspace.read_file" && result.content.reason_code === "PATH_NOT_FOUND") return "指定路径未找到文件";
+  if (result.status === "failed") {
+    const reason = result.content.reason_code;
+    if (reason === "INDEX_STALE") return "文件已更改，请刷新索引";
+    if (reason === "UNSUPPORTED_CONTENT") return result.content.index_state === "pending" ? "正在索引" : "暂无可读正文";
+    if (reason === "FILE_TOO_LARGE") return "文件超过直接读取上限";
+    if (reason === "DOCUMENT_UNAVAILABLE") return "当前文档不可用";
+    if (reason === "INVALID_RANGE") return "行号超出正文范围";
+    if (reason === "NOT_A_FILE") return "此路径是目录";
+  }
   if (result.status !== "success") {
     return { pending_approval: "等待确认", denied: "权限不足，未执行", cancelled: "已取消", failed: "执行失败" }[result.status];
   }
@@ -148,14 +166,20 @@ export function describeToolResult(name: string, result?: ToolResult): string {
   const written = confirmedWrite(name, result);
   if (written) return `已写入 ${written}`;
   if (name === "workspace.read_file" && typeof start_line === "number" && typeof end_line === "number") {
-    if (!total_lines) return "文件为空";
+    if (total_lines === 0) return "文件为空";
+    if (typeof total_lines !== "number") return "第 " + start_line + "–" + end_line + " 行";
     if (end_line < start_line) return "已到文件末尾";
     return `第 ${start_line}–${end_line} 行，共 ${total_lines} 行`;
   }
   if (Array.isArray(entries)) return `${entries.length} 项${result.truncated ? "，仅显示部分" : ""}`;
   if (name === "workspace.search_files") {
     const found = Array.isArray(matches) ? `${matches.length} 处匹配` : `${Array.isArray(files) ? files.length : 0} 个文件`;
-    return result.truncated ? `${found}，仅搜索部分内容` : found;
+    if (result.truncated) return found + "，仅搜索部分内容";
+    const { scanned_files, skipped_files } = result.content;
+    if (typeof skipped_files === "number" && skipped_files > 0) {
+      return found + "，已查 " + scanned_files + " 个文本，跳过 " + skipped_files + " 个文件";
+    }
+    return found;
   }
   if (Array.isArray(nodes)) return `${nodes.length} 个章节`;
   if (Array.isArray(changes)) return `${changes.length} 条变更`;

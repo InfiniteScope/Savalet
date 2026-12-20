@@ -167,7 +167,8 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
 
     async sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult> {
       const found = evidences.find(
-        (ev) => ev.doc_id === params.doc_id && params.visible_scopes.includes(ev.visibility),
+        (ev) => ev.doc_id === params.doc_id && params.visible_scopes.includes(ev.visibility) &&
+            (!params.workspace_id || ev.locator.workspace_id === params.workspace_id),
       );
       if (!found) {
         throw new Error(`SCOPE_FORBIDDEN or not found: ${params.doc_id}`);
@@ -180,10 +181,12 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
 
     async getOutline(params: IndexOutlineParams): Promise<IndexOutlineResult> {
       const file = files.find(
-        (item) => item.doc_id === params.doc_id && params.visible_scopes.includes(item.visibility),
+        (item) => item.doc_id === params.doc_id && params.visible_scopes.includes(item.visibility) &&
+            (!params.workspace_id || item.workspace_id === params.workspace_id),
       );
       const matchedEvs = evidences.filter(
-        (ev) => ev.doc_id === params.doc_id && params.visible_scopes.includes(ev.visibility),
+        (ev) => ev.doc_id === params.doc_id && params.visible_scopes.includes(ev.visibility) &&
+            (!params.workspace_id || ev.locator.workspace_id === params.workspace_id),
       );
       if (!file && matchedEvs.length === 0) {
         throw new Error(`SCOPE_FORBIDDEN or not found: ${params.doc_id}`);

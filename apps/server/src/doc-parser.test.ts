@@ -261,3 +261,23 @@ test("xlsx parser samples massive spreadsheets to avoid indexing stalls while ke
   assert.ok(!result.text.includes("500 | 50000"));
   assert.ok(result.warnings.some((w) => w.includes("共约 500 行")));
 });
+
+test("preserves short native PDF text, protects public scope and rejects disguised containers", async () => {
+  const opts = { fileName: "dispatch.pdf", config: DEFAULT_PARSER_CONFIG };
+  const tiny = buildMinimalPdf("Gate 12");
+  const result = await parseDocumentBuffer(tiny, opts);
+  assert.match(result.text, /Gate 12/);
+  assert.equal(result.parser_used, "pdfjs-worker");
+  const publicDoc = await parseDocumentBuffer(tiny, { ...opts, allowLocalOcr: false });
+  assert.equal(publicDoc.text, "");
+  assert.ok(publicDoc.skipped_reason);
+  const publicImage = await parseDocumentBuffer(Buffer.from("89504e470d0a1a0a", "hex"), {
+    ...opts, fileName: "notice.png", allowLocalOcr: false,
+  });
+  assert.equal(publicImage.parser_used, "metadata-guard");
+  for (const ext of ["png", "jpeg", "doc", "ppt"]) {
+    const bad = await parseDocumentBuffer(Buffer.from("ordinary bytes"), { ...opts, fileName: "draft." + ext });
+    assert.equal(bad.text, "");
+    assert.match(bad.skipped_reason ?? "", /文件头/);
+  }
+});

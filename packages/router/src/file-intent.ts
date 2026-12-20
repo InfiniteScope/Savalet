@@ -1,3 +1,5 @@
+import { PARSED_DOCUMENT_NAME } from "@savalet/contracts";
+
 // A filename is a routing hint, never evidence that the file exists or permission to write it.
 const FILE = /[\p{L}\p{N}_-]\.(?:md|markdown|mdx|txt|csv|tsv|log|jsonl?|ya?ml|toml|xml|ini|cfg|[jt]sx?|[cm]js|py|go|rs|java|[ch](?:pp)?|sql|html|s?css|svg|tex|ps1|sh|bat|xlsx|pptx|docx)(?![a-z0-9_-])/iu;
 const OPENING = /^(?:请你?|麻烦你?|帮我|给我|先|再|直接|在(?:当前)?工作区[里中]?|please\b|\s)+/i;
@@ -77,13 +79,16 @@ export function isFileEditQuestion(message: string): boolean {
 
 export function namedFileTask(message: string): "edit" | "read" | undefined {
   const head = message.trim().slice(0, 1200);
-  if (!FILE.test(head) || /https?:\/\//i.test(head)) return;
+  if ((!FILE.test(head) && !PARSED_DOCUMENT_NAME.test(head)) || /https?:\/\//i.test(head)) return;
   const noEdit = declinesFileChanges(message) || isFileEditQuestion(head);
   // Keep sentence punctuation inside quoted replacement strings, e.g. 把计划.md 的「周五。」改成「周三。」
   let read = false;
   for (const clause of head.split(/[，,；;\n]/)) {
     const text = clause.trim().replace(OPENING, "");
-    if (!FILE.test(text)) continue;
+    if (!FILE.test(text)) {
+      if (READ.test(text) && PARSED_DOCUMENT_NAME.test(text)) read = true;
+      continue;
+    }
     if (!noEdit && EDIT.test(text)) return "edit";
     if (READ.test(text)) read = true;
     if (noEdit || !REPLACEMENT.test(text)) continue;

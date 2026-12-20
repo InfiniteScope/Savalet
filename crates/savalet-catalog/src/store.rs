@@ -229,6 +229,20 @@ impl SqliteCatalog {
             ],
         )?;
 
+        // Revoke the old snapshot in the same transaction that changes its
+        // audience. A private OCR layer must not become a public search hit
+        // before the next scan. Force reclassification even with identical bytes.
+        tx.execute(
+            "UPDATE files SET index_state = 'skipped', indexed_at = NULL,
+                 processing_depth = 'catalog-only', error_message = NULL, mtime_ns = -1
+             WHERE workspace_id = ?1 AND index_state <> 'deleted' AND (
+               (?3 = 'catalog-only' AND processing_depth <> 'catalog-only') OR
+               ((visibility = 'blog-public') <> (?2 = 'blog-public')
+                 AND mime IN ('application/pdf', 'image/png', 'image/jpeg',
+                              'application/msword', 'application/vnd.ms-powerpoint'))
+             )",
+            params![workspace.workspace_id, workspace.visibility, depth_to_str(default_depth)],
+        )?;
         // 工作区可见性变更后，已有文件必须跟着变，否则范围过滤会使用旧标签。
         tx.execute(
             "UPDATE files SET visibility = ?1 WHERE workspace_id = ?2",
@@ -444,7 +458,11 @@ impl SqliteCatalog {
             let mtime = mtime_nanos(file.modified);
             let mime = classify_mime(&file.rel_path);
             let max_bytes = self.max_bytes_for_mime(mime);
-            let indexable = !catalog_only && is_indexable_mime(mime) && file.size_bytes <= max_bytes;
+            // An upgrade must not silently publish text inside previously opaque media.
+            let metadata_only = catalog_only || (visibility == "blog-public" && matches!(
+                mime, "image/png" | "image/jpeg" | "application/msword" | "application/vnd.ms-powerpoint"
+            ));
+            let indexable = !metadata_only && is_indexable_mime(mime) && file.size_bytes <= max_bytes;
 
             // 增量快速路径：大小与 mtime 都没变就不读文件内容。
             // 若旧版本曾因未知 MIME（如 application/octet-stream）或旧体积上限跳过，
@@ -461,7 +479,7 @@ impl SqliteCatalog {
                             .is_some_and(|msg| msg.contains("超过索引上限")));
                 let quick_unchanged = mode == ScanMode::Incremental
                     && prior_file.record.index_state != IndexState::Deleted
-                    && (!catalog_only || prior_file.record.index_state == IndexState::Skipped)
+                    && (!metadata_only || prior_file.record.index_state == IndexState::Skipped)
                     && !upgraded_from_skip
                     && prior_file.record.size_bytes == file.size_bytes
                     && prior_file.mtime_ns == mtime;
@@ -476,7 +494,7 @@ impl SqliteCatalog {
             };
 
             let source_time = source_time_for_file(&file.abs_path, mime, file.modified);
-            let (state, error_message) = if catalog_only {
+            let (state, error_message) = if metadata_only {
                 (IndexState::Skipped, None)
             } else {
                 desired_index_state(indexable, mime, file.size_bytes, max_bytes)
@@ -635,6 +653,15 @@ impl SqliteCatalog {
             let mut conn = self.conn()?;
             let tx = conn.transaction()?;
 
+            // Discard a scan started before the access policy changed.
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspaces
+                 WHERE workspace_id = ?1 AND visibility = ?2 AND default_depth = ?3)",
+                params![workspace.workspace_id, visibility, depth_to_str(depth)],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(CatalogError::InvalidData("扫描期间工作区配置已变更".into()));
+            }
             for write in &writes {
                 upsert_file(&tx, write)?;
             }
@@ -660,15 +687,14 @@ impl SqliteCatalog {
         }
 
         let mut removed_file_ids = deleted_ids;
-        if catalog_only {
-            // Also remove existing content indexes when a workspace switches to catalog-only.
-            removed_file_ids.extend(prior.values().filter_map(|file| {
-                (!matches!(file.record.index_state, IndexState::Deleted | IndexState::Skipped)
-                    && (current_paths.contains(&file.record.rel_path)
-                        || consumed_paths.contains(&file.record.rel_path)))
-                    .then(|| file.record.file_id.clone())
-            }));
-        }
+        // A revoked document can retain its catalog entry, but has no body.
+        removed_file_ids.extend(prior.values().filter_map(|file| {
+            ((file.mtime_ns == -1 || (catalog_only
+                && !matches!(file.record.index_state, IndexState::Deleted | IndexState::Skipped)))
+                && (current_paths.contains(&file.record.rel_path)
+                    || consumed_paths.contains(&file.record.rel_path)))
+                .then(|| file.record.file_id.clone())
+        }));
 
         Ok(ScanOutcome {
             result: WorkspaceScanResult {
@@ -727,7 +753,7 @@ impl SqliteCatalog {
         conn.execute(
             "UPDATE files SET index_state = ?2, indexed_at = ?3, error_message = ?4 \
              WHERE file_id = ?1 AND content_hash = ?5 AND rel_path = ?6
-               AND index_state = 'pending'",
+               AND visibility = ?7 AND index_state = 'pending'",
             params![
                 file.file_id,
                 index_state_to_str(state),
@@ -735,6 +761,7 @@ impl SqliteCatalog {
                 error_message,
                 file.content_hash,
                 file.rel_path,
+                file.visibility,
             ],
         )?;
         Ok(())
@@ -1936,6 +1963,32 @@ mod tests {
             .unwrap();
         assert_eq!(recent.changes.len(), 1);
         assert_eq!(recent.changes[0].workspace_id, "ws_keep");
+    }
+
+    #[test]
+    fn opaque_files_are_not_promoted_to_public_text_or_indexed_in_catalog_only_roots() {
+        for (scope, depth) in [
+            ("blog-public", ProcessingDepth::DeepIndex),
+            ("owner-private", ProcessingDepth::CatalogOnly),
+        ] {
+            let temp = TempDir::new("opaque");
+            let root = temp.path().join("workspace");
+            let ws = workspace(&root, scope);
+            let catalog = open_catalog();
+            catalog.register_workspace(&ws, depth).unwrap();
+            for name in ["notice.doc", "contract.ppt", "screen.png", "archive.jpeg"] {
+                write(&root.join(name), "opaque bytes");
+            }
+            let batch = catalog.scan_workspace_detailed(&ws, ScanMode::Full).unwrap();
+            assert!(batch.changed_files.is_empty());
+            let (files, total) = catalog
+                .list_files_filtered(&[scope.to_string()], None, None, 10, 0)
+                .unwrap();
+            assert_eq!(total, 4);
+            assert!(files.iter().all(|f| f.index_state == IndexState::Skipped));
+            catalog.scan_workspace_detailed(&ws, ScanMode::Incremental).unwrap();
+            assert!(catalog.list_pending_files(&ws.workspace_id).unwrap().is_empty());
+        }
     }
 
     #[test]

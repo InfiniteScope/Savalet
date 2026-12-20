@@ -460,7 +460,9 @@ export function createHttpSavaletdClient(
       if (!isRecord(result) || !isRecord(result.evidence)) {
         throw new IpcClientError("IPC_PROTOCOL_ERROR", "index.slice 响应缺少 evidence");
       }
-      if (!normalizeVisibleScopes(params.visible_scopes).includes(String(result.evidence.visibility))) {
+      if (!normalizeVisibleScopes(params.visible_scopes).includes(String(result.evidence.visibility)) ||
+          result.evidence.doc_id !== params.doc_id ||
+          (params.workspace_id && result.evidence.locator?.workspace_id !== params.workspace_id)) {
         throw new IpcClientError(
           "SCOPE_FORBIDDEN",
           `证据不属于当前可见范围：${params.doc_id}`,

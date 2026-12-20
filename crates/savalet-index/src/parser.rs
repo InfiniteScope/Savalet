@@ -38,6 +38,7 @@ pub trait DocumentParser: Send + Sync {
         file_name: &str,
         mime: &str,
         bytes: &[u8],
+        allow_local_ocr: bool,
     ) -> Result<ParsedContent, IndexError>;
 }
 
@@ -86,9 +87,11 @@ impl DocumentParser for LoopbackHttpDocumentParser {
         file_name: &str,
         mime: &str,
         bytes: &[u8],
+        allow_local_ocr: bool,
     ) -> Result<ParsedContent, IndexError> {
         let payload = serde_json::json!({
             "file_name": file_name,
+            "allow_local_ocr": allow_local_ocr,
             "mime": mime,
             "content_base64": encode_base64(bytes),
         })
@@ -417,13 +420,13 @@ mod tests {
         assert_eq!(parser.fingerprint(), "builtin:test");
 
         let parsed = parser
-            .parse("paper.pdf", "application/pdf", b"%PDF-1.7")
+            .parse("paper.pdf", "application/pdf", b"%PDF-1.7", false)
             .unwrap();
         assert_eq!(parsed.parser_used, "pdfjs-worker");
         assert!(parsed.text.contains("Graph Edit Distance"));
 
         let err = parser
-            .parse("scan.pdf", "application/pdf", b"%PDF-1.7")
+            .parse("scan.pdf", "application/pdf", b"%PDF-1.7", false)
             .unwrap_err();
         match err {
             IndexError::Unsupported(reason) => assert!(reason.contains("扫描版")),

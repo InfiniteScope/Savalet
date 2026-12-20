@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import JSZip from "jszip";
 import mammoth from "mammoth";
+import { extractLocalText } from "./local-extract.mjs";
 import {
   readMinerUApiKey,
   type DocumentParserConfig,
@@ -12,6 +13,7 @@ import {
  * 支持：
  * - `.pdf`：默认零外部依赖 `pdfjs-dist` 隔离 worker（双栏学术论文阅读顺序重构 + CJK cmaps + 页标），
  *   同时支持主人显式配置 `mineru-local` / `mineru-cloud` 高精度外挂并在失败时自动回退 builtin；
+ * - PNG、JPEG 与扫描 PDF 页可用本机 OCR，旧版 DOC、PPT 在独立进程内提取可定位的正文；
  * - `.docx`：`mammoth` 文本提取（前置 Zip Bomb 校验）；
  * - `.pptx`：`jszip` 按数字序提取幻灯片与演讲者备注（`## Slide N`）；
  * - `.xlsx`：`jszip` 共享字符串表 + 工作表按数字序提取（`## Sheet: <name>`）；
@@ -31,6 +33,7 @@ export interface DocumentParseResult {
 export interface ParseDocumentOptions {
   fileName: string;
   mime?: string;
+  allowLocalOcr?: boolean;
   config: DocumentParserConfig;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
@@ -586,10 +589,11 @@ function parseIpynb(bytes: Buffer): DocumentParseResult {
 function parsePdfWithWorker(
   bytes: Buffer,
   timeoutMs: number,
-): Promise<{ text: string; pageCount: number; nonWsChars: number }> {
+  allowLocalOcr: boolean,
+): Promise<{ text: string; pageCount: number; nonWsChars: number; ocr: number; unread: number }> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(PDF_WORKER_URL, {
-      workerData: { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) },
+      workerData: { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), timeoutMs, allowLocalOcr },
     });
 
     let settled = false;
@@ -616,6 +620,7 @@ function parsePdfWithWorker(
             text: rec.text,
             pageCount: typeof rec.pageCount === "number" ? rec.pageCount : 0,
             nonWsChars: typeof rec.nonWsChars === "number" ? rec.nonWsChars : 0,
+            ocr: Number(rec.ocr ?? 0), unread: Number(rec.unread ?? 0),
           });
         } else {
           reject(new Error(typeof rec?.error === "string" ? rec.error : "PDF worker 解析失败"));
@@ -753,6 +758,7 @@ async function parsePdf(
   config: DocumentParserConfig,
   env: Record<string, string | undefined>,
   fetchImpl: typeof fetch,
+  allowLocalOcr: boolean,
 ): Promise<DocumentParseResult> {
   const warnings: string[] = [];
 
@@ -782,19 +788,22 @@ async function parsePdf(
     }
   }
 
-  const workerResult = await parsePdfWithWorker(bytes, config.timeout_ms);
+  const workerResult = await parsePdfWithWorker(bytes, config.timeout_ms, allowLocalOcr);
+  if (workerResult.unread) warnings.push(`${workerResult.unread} 页的图片未识别，仅保留可用文字层`);
   const text = normalizeWhitespace(workerResult.text);
-  if (workerResult.nonWsChars < PDF_MIN_NON_WS_CHARS || text.length === 0) {
+  if (!workerResult.nonWsChars || !text || (!allowLocalOcr && workerResult.nonWsChars < PDF_MIN_NON_WS_CHARS)) {
     return {
       text: "",
       parser_used: "pdfjs-worker",
       warnings,
-      skipped_reason: "疑似扫描版 PDF（无可选中文字层），可配置 MinerU 解析",
+      skipped_reason: allowLocalOcr
+        ? "PDF 无可读文字，扫描页未能通过本机 OCR 识别。请检查系统识别语言或配置 MinerU。"
+        : "PDF 缺少可用文字层，此范围未启用本机 OCR。",
     };
   }
   return {
     text,
-    parser_used: "pdfjs-worker",
+    parser_used: workerResult.ocr ? "pdfjs-worker+ocr" : "pdfjs-worker",
     warnings,
   };
 }
@@ -831,6 +840,26 @@ export async function parseDocumentBuffer(
   const ext = fileExtension(fileName);
   const mime = (options.mime ?? "").toLowerCase();
 
+  const image = /^(?:png|jpe?g)$/.test(ext) || /^image\/(?:png|jpeg)$/.test(mime);
+  const legacy = ext === "doc" || ext === "ppt";
+  if (image || legacy) {
+    if (image && options.allowLocalOcr === false) {
+      return { text: "", parser_used: "metadata-guard", warnings: [], skipped_reason: "此范围未启用本机 OCR" };
+    }
+    const kind = image ? "ocr" : ext === "doc" ? "doc" : "ppt";
+    const magic = bytes.subarray(0, 8).toString("hex");
+    const valid = image ? magic === "89504e470d0a1a0a" || magic.startsWith("ffd8ff") : magic === "d0cf11e0a1b11ae1";
+    const raw = valid ? await extractLocalText(bytes, kind, config.timeout_ms) : null;
+    const text = normalizeWhitespace(raw ?? "");
+    const parser_used = "local-" + kind;
+    if (!text.replace(/^## Slide \d+$/gm, "").trim()) {
+      return { text: "", parser_used, warnings: [], skipped_reason: !valid ? "文件头与格式不符"
+        : image ? (raw === null ? "本机 OCR 不可用或无法解码，请检查系统识别语言" : "本机 OCR 未识别到文字")
+        : "旧版 Office 未提取到正文，可能已加密、损坏或版本不受支持" };
+    }
+    return clampParsedResult({ text: image
+      ? "## " + baseName.replace(/[\r\n]/g, " ") + " · OCR（请核对原图）\n" + text : text, parser_used, warnings: [] });
+  }
   if (ext === "pdf" || mime === "application/pdf") {
     const head = bytes.subarray(0, Math.min(bytes.byteLength, 1024));
     if (!head.includes(Buffer.from("%PDF-"))) {
@@ -841,7 +870,7 @@ export async function parseDocumentBuffer(
         skipped_reason: "文件头不是有效的 PDF 结构，已跳过",
       };
     }
-    return clampParsedResult(await parsePdf(bytes, fileName, config, env, fetchImpl));
+    return clampParsedResult(await parsePdf(bytes, fileName, config, env, fetchImpl, options.allowLocalOcr !== false));
   }
   if (
     ext === "docx" ||

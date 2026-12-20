@@ -1,4 +1,4 @@
-import type { RequestContext, ToolCall } from "@savalet/contracts";
+import { PARSED_DOCUMENT_NAME, type RequestContext, type ToolCall } from "@savalet/contracts";
 import { declinesFileChanges, namedFileTask } from "@savalet/router";
 import { checkRelativePathSafety } from "@savalet/policy-core";
 
@@ -26,7 +26,7 @@ export function firstFileTool(ctx: RequestContext): string | undefined {
   if (/(?:文件名|文档名|路径)(?:中|里)?(?:包?含|带有)|\b(?:file\s*name|path)\s+(?:contains?|containing)\b/i.test(text)) {
     return "catalog.query";
   }
-  if (task === "read" && TEXT_FILE.test(text) && !/\*|全文检索|搜索|目录下|查找|\b(?:search|find|grep)\b/i.test(text)) {
+  if (task === "read" && (TEXT_FILE.test(text) || PARSED_DOCUMENT_NAME.test(text)) && !/\*|全文检索|搜索|目录下|查找|\b(?:search|find|grep)\b/i.test(text)) {
     return "workspace.read_file";
   }
 }
@@ -50,10 +50,12 @@ const PATH = /^(?:[\p{L}\p{N}_-][\p{L}\p{N}_.-]*[\\/])*[\p{L}\p{N}_-][\p{L}\p{N}
 const SEPARATOR = /^(?:和|与|以及|、|and\s+)\s*/i;
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "「": "」", "《": "》", "“": "”", "\x60": "\x60" };
 
-function takePath(input: string) {
+function takePath(input: string, includeDocuments = false) {
   const quote = QUOTES[input.charAt(0)];
   const rest = quote ? input.slice(1) : input;
-  const match = TEXT_FILE.exec(rest);
+  const plain = TEXT_FILE.exec(rest);
+  const parsed = includeDocuments ? PARSED_DOCUMENT_NAME.exec(rest) : null;
+  const match = parsed && (!plain || parsed.index < plain.index) ? parsed : plain;
   if (!match) return;
   const end = match.index + match[0].length;
   const path = rest.slice(0, end).replaceAll("\\", "/");
@@ -98,7 +100,7 @@ export function initialReads(ctx: RequestContext): ToolCall[] | undefined {
   let tail = text.replace(COMMAND, "");
   const paths: string[] = [];
   while (true) {
-    const entry = takePath(tail);
+    const entry = takePath(tail, true);
     if (!entry || paths.length >= 3 || paths.includes(entry.path)) return;
     paths.push(entry.path);
     tail = entry.tail;

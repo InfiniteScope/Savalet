@@ -1388,13 +1388,16 @@ export function createSqliteReadonlySavaletdClient(
           });
         }
         const file = asFileRecord(fileRow);
-        if ((file.index_state !== "indexed" && !(file.index_state === "pending" && file.indexed_at)) ||
-            !scopes.includes(file.visibility)) {
+        if (file.index_state === "deleted" || !scopes.includes(file.visibility) ||
+            (params.workspace_id && file.workspace_id !== params.workspace_id)) {
           throw new IpcClientError("SCOPE_FORBIDDEN", `文档不存在或无权访问：${params.doc_id}`, {
             reason_code: "SCOPE_FORBIDDEN",
           });
         }
 
+        if (file.index_state !== "indexed" && !(file.index_state === "pending" && file.indexed_at)) {
+          throw new IpcClientError("UNSUPPORTED_CONTENT", "当前版本尚无可读正文");
+        }
         // 严格只从 SQLite 内部已解析缓存或已入库分块重构原文，绝不擅自读取宿主机磁盘路径。
         let lines: string[] = [];
         let title = file.rel_path.split(/[\\/]/).pop() ?? file.rel_path;
@@ -1457,6 +1460,7 @@ export function createSqliteReadonlySavaletdClient(
         const sliceText = lines.slice(startLine - 1, actualEnd).join("\n");
 
         return {
+          total_lines: totalLines,
           evidence: {
             evidence_id: evidenceIdForSlice(file.doc_id, startLine, actualEnd, file.content_hash),
             doc_id: file.doc_id,
@@ -1507,13 +1511,16 @@ export function createSqliteReadonlySavaletdClient(
           });
         }
         const file = asFileRecord(fileRow);
-        if ((file.index_state !== "indexed" && !(file.index_state === "pending" && file.indexed_at)) ||
-            !scopes.includes(file.visibility)) {
+        if (file.index_state === "deleted" || !scopes.includes(file.visibility) ||
+            (params.workspace_id && file.workspace_id !== params.workspace_id)) {
           throw new IpcClientError("SCOPE_FORBIDDEN", `文档不存在或无权访问：${params.doc_id}`, {
             reason_code: "SCOPE_FORBIDDEN",
           });
         }
 
+        if (file.index_state !== "indexed" && !(file.index_state === "pending" && file.indexed_at)) {
+          throw new IpcClientError("UNSUPPORTED_CONTENT", "当前版本尚无可读正文");
+        }
         let fullText = "";
         let title = file.rel_path.split(/[\\/]/).pop() ?? file.rel_path;
 

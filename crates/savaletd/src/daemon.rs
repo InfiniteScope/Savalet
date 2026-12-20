@@ -609,6 +609,12 @@ impl Daemon {
             }
             "index.slice" => {
                 let params: IndexSliceParams = parse_params(params)?;
+                if let Some(id) = params.workspace_id.as_deref() {
+                    let file = self.catalog.get_file_by_doc_id(&params.doc_id)?;
+                    if !file.is_some_and(|f| f.workspace_id == id && params.visible_scopes.contains(&f.visibility)) {
+                        return Err(IndexError::DocumentUnavailable(params.doc_id).into());
+                    }
+                }
                 let result = self.index.slice(
                     &params.visible_scopes,
                     &params.doc_id,
@@ -925,7 +931,7 @@ mod overlap_tests {
         fn fingerprint(&self) -> &str {
             "test:overlap"
         }
-        fn parse(&self, _: &str, _: &str, _: &[u8]) -> Result<ParsedContent, IndexError> {
+        fn parse(&self, _: &str, _: &str, _: &[u8], _: bool) -> Result<ParsedContent, IndexError> {
             self.0.send(()).unwrap();
             self.1
                 .lock()

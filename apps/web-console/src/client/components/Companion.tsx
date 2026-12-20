@@ -326,7 +326,7 @@ export function Companion() {
         </svg>
       </button>}
       <input hidden ref={picker} type="file" multiple
-        accept=".md,.markdown,.txt,.pdf,.docx,.pptx,.xlsx,.epub,.ipynb,.htm,.html,.csv,.tsv,.log,.rst,.org,.tex"
+        accept=".md,.markdown,.txt,.png,.jpg,.jpeg,.pdf,.doc,.docx,.ppt,.pptx,.xlsx,.epub,.ipynb,.htm,.html,.csv,.tsv,.log,.rst,.org,.tex"
         onChange={e => { addFiles(e.target.files); e.target.value = ""; }}/>
       <section className="sv-mini-card" hidden={!expanded}>
         <header className="sv-mini-row">

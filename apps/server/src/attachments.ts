@@ -47,6 +47,8 @@ export interface AttachmentStore {
 
 export interface AttachmentStoreOptions {
   parser_config: DocumentParserConfig;
+  /** Drop previews and explicitly text-only model inputs must not include original pixels. */
+  local_text_only?: boolean;
   env?: Record<string, string | undefined>;
   max_items?: number;
   ttl_ms?: number;
@@ -159,7 +161,7 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
         : b.length >= 12 && b[0] === 255 && b[1] === 216 && b[2] === 255 ? "image/jpeg"
         : b.length >= 20 && b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP" ? "image/webp"
         : undefined;
-      if (mime) {
+      if (mime && !options.local_text_only) {
         if (b.length > 5 * 1024 * 1024) {
           return { ok: false, status: 413, code: "ATTACHMENT_TOO_LARGE", detail: "每张图片最多 5 MiB。" };
         }
@@ -167,7 +169,7 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
         const item: StoredAttachmentWithText = {
           attachment_id: "att_" + randomUUID().replace(/-/g, "").slice(0, 12),
           file_name: fileName, mime, size_bytes: b.length, parser_used: "image",
-          text: "", char_count: 0, preview: "图片 · 发送时需要视觉模型", warnings: [],
+          text: "", char_count: 0, preview: mime === "image/webp" ? "WebP · 需要视觉模型" : "图片 · 文字模型将尝试本机 OCR", warnings: [],
           created_at: new Date(created).toISOString(), expires_at: new Date(created + ttlMs).toISOString(),
           image: { mime, data: b.toString("base64") },
         };
@@ -175,13 +177,14 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
         pruneExpired();
         return { ok: true, attachment: stripText(item) };
       }
-      if (/^image\//i.test(input.mime ?? "") || /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|heic|svg)$/i.test(fileName)) {
+      if (mime === "image/webp" || (!mime && (/^image\//i.test(input.mime ?? "") ||
+          /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|heic|svg)$/i.test(fileName)))) {
         return { ok: false, status: 422, code: "ATTACHMENT_UNREADABLE", detail: "图片格式不受支持或文件已损坏，请上传 PNG、JPEG 或 WebP。" };
       }
 
       const parsed = await parseDocumentBuffer(input.bytes, {
         fileName,
-        ...(typeof input.mime === "string" && input.mime.length > 0 ? { mime: input.mime } : {}),
+        ...(mime || input.mime ? { mime: mime ?? input.mime } : {}),
         config: options.parser_config,
         ...(options.env ? { env: options.env } : {}),
       });
@@ -269,6 +272,26 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
   };
 }
 
+/** One-turn projection. Keep originals in the transient store for a later vision request. */
+export async function textOnlyAttachments(
+  items: readonly StoredAttachmentWithText[], parser_config: DocumentParserConfig,
+): Promise<StoredAttachmentWithText[] | undefined> {
+  const result: StoredAttachmentWithText[] = [];
+  for (const item of items) {
+    if (!item.image) { result.push(item); continue; }
+    if (parser_config.provider === "disabled" || item.image.mime === "image/webp") return;
+    const parsed = await parseDocumentBuffer(Buffer.from(item.image.data, "base64"), {
+      fileName: item.file_name, mime: item.image.mime, config: { ...parser_config, provider: "builtin" },
+    });
+    const clean = redactText(parsed.text).trim();
+    if (parsed.skipped_reason || !clean) return;
+    const { image: _image, ...metadata } = item;
+    result.push({ ...metadata, parser_used: parsed.parser_used, text: clean.slice(0, DEFAULT_MAX_TEXT_CHARS),
+      char_count: clean.length, warnings: parsed.warnings });
+  }
+  return result;
+}
+
 /** 将本轮已解析的临时附件格式化为显式标注「不可信资料」的参考上下文块。 */
 export function formatAttachmentsForPrompt(
   attachments: readonly StoredAttachmentWithText[],
@@ -280,6 +303,7 @@ export function formatAttachmentsForPrompt(
       att.text.length > 8000 ? `${att.text.slice(0, 8000)}\n…[附件单轮摘要截断]` : att.text;
     return [
       `--- 临时附件 #${idx + 1}：${att.file_name}（解析器：${att.parser_used}，${att.char_count} 字符）---`,
+      ...(att.parser_used === "local-ocr" ? ["仅识别到图片文字，未提供原图。图形、数字与公式需要核对原图。"] : []),
       excerpt,
     ].join("\n");
   });

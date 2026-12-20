@@ -1,11 +1,11 @@
-import { textPage } from "./text-page.ts";
-export { textPage, tailPage } from "./text-page.ts";
+import { documentFailure, hasDocumentText, readDocumentPage } from "./document-read.ts";
+export { documentFailure, hasDocumentText, readDocumentPage } from "./document-read.ts";
+export { textPage, tailPage } from "@savalet/contracts";
 import {
   formatOutlineMarkdown,
   resolveDocumentOutline,
   type Evidence,
   type FileRecord,
-  type IndexSliceResult,
   type RequestContext,
   type SavaletdClient,
   type ToolCall,
@@ -514,7 +514,7 @@ export interface CoreToolOptions {
 interface CompactEvidenceResult {
   evidence: Evidence;
   text_truncated: boolean;
-  kept_lines: number;
+  resume_line: number;
 }
 
 function isUsableEvidence(value: unknown): value is Evidence {
@@ -540,7 +540,9 @@ function compactEvidence(evidence: Evidence, maxChars: number): CompactEvidenceR
       text: textTruncated ? `${kept}${TRUNCATION_MARKER}` : kept,
     },
     text_truncated: textTruncated,
-    kept_lines: kept.split("\n").length,
+    // A hit can start in the middle of a line. Re-read the line that
+    // contained the cut rather than skipping the rest of that line.
+    resume_line: (evidence.locator?.start_line ?? 1) + kept.split("\n").length - 1,
   };
 }
 
@@ -555,6 +557,7 @@ function compactFile(file: FileRecord): Record<string, unknown> {
     processing_depth: file.processing_depth,
     visibility: file.visibility,
     index_state: file.index_state,
+    text_available: hasDocumentText(file),
     source_updated_at: file.source_updated_at,
     indexed_at: file.indexed_at,
   };
@@ -608,12 +611,13 @@ export function createCoreToolAdapters(
       name: "catalog.query",
       action: "catalog.read",
       description:
-        "按路径前缀或名称片段查已编目的文件（只读，含仅编目的目录）。已知路径可直接读取。读已索引文档时可用 doc_id 调用 knowledge.outline / knowledge.slice。",
+        "按名称或路径查目录。找正文可设 index_state=indexed，排除仅编目项。可读项用 doc_id 调 knowledge.slice，不必先取大纲。",
       parameters: {
         type: "object",
         properties: {
           workspace_id: { type: "string", maxLength: 128, description: "可选：限定只查看某个工作区 ID" },
           path_prefix: { type: "string", maxLength: 200, description: "可选：按相对路径前缀过滤（如 docs/ 或 src/）" },
+          index_state: { type: "string", enum: ["indexed", "pending", "skipped", "failed"], description: "可选，在分页前筛选索引状态" },
           name_contains: { type: "string", maxLength: 120, description: "按文件名或路径子串过滤（不含通配符，忽略英文字母大小写）" },
           limit: { type: "integer", minimum: 1, maximum: 100, description: "返回条数，默认 20，最大 100" },
           offset: { type: "integer", minimum: 0, maximum: 1_000_000, description: "默认 0。翻页时使用 next_cursor 中 offset: 后的数字，保持筛选条件不变" },
@@ -626,6 +630,7 @@ export function createCoreToolAdapters(
           pattern: workspacePattern,
         }),
         ...validateStringArgument(args, "path_prefix", { max_length: 200 }),
+        ...validateEnumArgument(args, "index_state", ["indexed", "pending", "skipped", "failed"]),
         ...validateStringArgument(args, "name_contains", { max_length: 120 }),
         ...validateIntegerArgument(args, "limit", { min: 1, max: 100 }),
         ...validateIntegerArgument(args, "offset", { min: 0, max: 1_000_000 }),
@@ -636,6 +641,10 @@ export function createCoreToolAdapters(
         const limit = Math.min(integerOrDefault(args.limit, defaultCatalogPageSize), limits?.max_items ?? 100);
         const offset = integerOrDefault(args.offset, 0);
         const workspaceId = stringOrDefault(args.workspace_id, ctx.location?.workspace_id ?? "");
+        if (ctx.location?.workspace_id && workspaceId !== ctx.location.workspace_id) {
+          return documentFailure({ code: "SCOPE_FORBIDDEN" });
+        }
+        const state = args.index_state as Exclude<FileRecord["index_state"], "deleted"> | undefined;
         const pathPrefix = typeof args.path_prefix === "string"
           ? args.path_prefix.trim().replace(/\\/g, "/").replace(/^\/+/, "") : "";
         const nameContains = typeof args.name_contains === "string"
@@ -643,14 +652,16 @@ export function createCoreToolAdapters(
         const result = await ipc.listCatalog({
           visible_scopes: scopes,
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
-          ...(pathPrefix || nameContains ? { filters: {
+          ...(pathPrefix || nameContains || state ? { filters: {
+            ...(state ? { index_state: state } : {}),
             ...(pathPrefix ? { path_prefix: pathPrefix } : {}),
             ...(nameContains ? { name_contains: nameContains } : {}),
           } } : {}),
           limit, offset,
         });
         const rawFiles = Array.isArray(result.files) ? result.files : [];
-        const files = rawFiles.filter((file) => scopes.includes(file.visibility));
+        const files = rawFiles.filter((file) => scopes.includes(file.visibility) && file.index_state !== "deleted" &&
+          (!workspaceId || file.workspace_id === workspaceId) && (!state || file.index_state === state));
         // Older daemons ignore unknown filter fields. Never present unrelated rows as matches.
         if (nameContains && files.some((file) =>
           !file.rel_path.replace(/\\/g, "/").toLowerCase().includes(nameContains.toLowerCase()))) {
@@ -713,6 +724,9 @@ export function createCoreToolAdapters(
         const scopes = effectiveVisibleScopes(ctx);
         const limit = integerOrDefault(args.limit, defaultChangesPageSize);
         const workspaceId = stringOrDefault(args.workspace_id, ctx.location?.workspace_id ?? "");
+        if (ctx.location?.workspace_id && workspaceId !== ctx.location.workspace_id) {
+          return documentFailure({ code: "SCOPE_FORBIDDEN" });
+        }
         const since = typeof args.since === "string" && args.since.length > 0 ? args.since : undefined;
         const result = await ipc.recentChanges({
           visible_scopes: scopes,
@@ -721,7 +735,8 @@ export function createCoreToolAdapters(
           limit,
         });
         const rawChanges = Array.isArray(result.changes) ? result.changes : [];
-        const changes = rawChanges.filter((change) => scopes.includes(change.visibility));
+        const changes = rawChanges.filter((change) => scopes.includes(change.visibility) &&
+          (!workspaceId || change.workspace_id === workspaceId));
         return {
           call_id: "",
           status: "success",
@@ -777,10 +792,13 @@ export function createCoreToolAdapters(
         return issues;
       },
       resolveTarget: () => ({}),
-      async execute(ctx, args): Promise<ToolResult> {
+      async execute(ctx, args, limits): Promise<ToolResult> {
         const scopes = effectiveVisibleScopes(ctx);
         const query = stringOrDefault(args.query, "");
         const workspaceId = stringOrDefault(args.workspace_id, ctx.location?.workspace_id ?? "");
+        if (ctx.location?.workspace_id && workspaceId !== ctx.location.workspace_id) {
+          return documentFailure({ code: "SCOPE_FORBIDDEN" });
+        }
         const mode =
           args.mode === "lexical" || args.mode === "vector" || args.mode === "hybrid"
             ? args.mode
@@ -797,13 +815,13 @@ export function createCoreToolAdapters(
         const usable = rawHits
           .filter(isUsableEvidence)
           .filter((evidence) => evidence.source_type !== "web")
-          .filter((evidence) => scopes.includes(evidence.visibility));
-        const compacted = usable.map((evidence) => compactEvidence(evidence, maxEvidenceChars));
+          .filter((evidence) => scopes.includes(evidence.visibility) && (!workspaceId || evidence.locator?.workspace_id === workspaceId));
+        const chars = Math.min(maxEvidenceChars, limits?.max_content_chars ?? Infinity);
+        const compacted = usable.map((evidence) => compactEvidence(evidence, chars));
         let nextCursor: string | undefined;
         const firstTruncated = compacted.find((item) => item.text_truncated);
         if (firstTruncated) {
-          const startLine = firstTruncated.evidence.locator?.start_line ?? 1;
-          nextCursor = `doc:${firstTruncated.evidence.doc_id}:line:${startLine + firstTruncated.kept_lines}`;
+          nextCursor = `doc:${firstTruncated.evidence.doc_id}:line:${firstTruncated.resume_line}`;
         }
         return {
           call_id: "",
@@ -812,6 +830,7 @@ export function createCoreToolAdapters(
             hits: compacted.map((item) => ({
               ...item.evidence,
               text_truncated: item.text_truncated,
+              ...(item.text_truncated ? { resume_line: item.resume_line } : {}),
             })),
             evidences: compacted.map((item) => item.evidence),
           },
@@ -876,112 +895,12 @@ export function createCoreToolAdapters(
         );
         const endLine = Math.min(requestedEnd, startLine + maxSliceLines - 1);
 
-        let result: IndexSliceResult;
-        try {
-          result = await ipc.sliceDocument({
-            visible_scopes: scopes,
-            doc_id: docId,
-            start_line: startLine,
-            end_line: endLine,
-          });
-        } catch (error) {
-          const message = errorMessage(error);
-          const code =
-            error && typeof error === "object" && "code" in error
-              ? (error as { code?: unknown }).code
-              : undefined;
-          if (
-            /SCOPE_FORBIDDEN/i.test(message) ||
-            code === "SCOPE_FORBIDDEN"
-          ) {
-            return {
-              call_id: "",
-              status: "denied",
-              content: { reason_code: "SCOPE_FORBIDDEN" },
-              evidence_ids: [],
-              truncated: false,
-            };
-          }
-          if (code === "PATH_NOT_FOUND") {
-            return {
-              call_id: "", status: "failed", content: { reason_code: code, hint: "原文件已不在此前路径，请刷新目录。" },
-              evidence_ids: [], truncated: false,
-            };
-          }
-          if (
-            /PATH_FORBIDDEN/i.test(message) ||
-            code === "PATH_FORBIDDEN"
-          ) {
-            return {
-              call_id: "",
-              status: "denied",
-              content: { reason_code: "PATH_FORBIDDEN" },
-              evidence_ids: [],
-              truncated: false,
-            };
-          }
-          throw error;
-        }
-
-        if (!isUsableEvidence(result?.evidence)) {
-          return {
-            call_id: "",
-            status: "failed",
-            content: { reason_code: "INVALID_EVIDENCE" },
-            evidence_ids: [],
-            truncated: false,
-          };
-        }
-        if (result.evidence.source_type === "web") {
-          return {
-            call_id: "",
-            status: "denied",
-            content: { reason_code: "ACTION_FORBIDDEN" },
-            evidence_ids: [],
-            truncated: false,
-          };
-        }
-        if (!scopes.includes(result.evidence.visibility)) {
-          return {
-            call_id: "",
-            status: "denied",
-            content: { reason_code: "SCOPE_FORBIDDEN" },
-            evidence_ids: [],
-            truncated: false,
-          };
-        }
-
-        const locatorStart = result.evidence.locator?.start_line ?? startLine;
-        const column = integerOrDefault(args.start_column, 1);
-        const lines = redactText(result.evidence.text, { preserve_line_breaks: true }).split(/\r\n|\n|\r/);
-        const page = textPage(lines, locatorStart, column, Math.min(maxEvidenceChars, limits?.max_content_chars ?? Infinity));
-        if (!page) return {
-          call_id: "", status: "failed", content: { reason_code: "INVALID_ARGUMENTS" },
-          truncated: false, evidence_ids: [],
-        };
-        // The IPC cursor may be far beyond the actual text budget of this turn.
-        const truncated = result.truncated || !!page.next;
-        const nextCursor = page.next ?? result.next_cursor ?? (truncated ? `line:${page.end + 1}` : undefined);
-        const evidence = {
-          ...result.evidence, text: page.text,
-          locator: { ...result.evidence.locator, start_line: locatorStart, end_line: page.end },
-        };
-
-        return {
-          call_id: "",
-          status: "success",
-          content: {
-            title: evidence.title,
-            line_range: `L${locatorStart}-L${page.end}`,
-            ...(column > 1 ? { start_column: column } : {}),
-            text: evidence.text,
-            locator: evidence.locator,
-            evidences: [evidence],
-          },
-          evidence_ids: [evidence.evidence_id],
-          truncated,
-          ...(nextCursor ? { next_cursor: nextCursor } : {}),
-        };
+        return readDocumentPage(ipc, {
+          scopes, docId, start: startLine, end: endLine,
+          ...(ctx.location?.workspace_id ? { workspaceId: ctx.location.workspace_id } : {}),
+          column: integerOrDefault(args.start_column, 1),
+          chars: Math.min(maxEvidenceChars, limits?.max_content_chars ?? Infinity),
+        });
       },
     },
 
@@ -1021,8 +940,10 @@ export function createCoreToolAdapters(
             visible_scopes: scopes,
             doc_id: docId,
             max_depth: maxDepth,
+            ...(ctx.location?.workspace_id ? { workspace_id: ctx.location.workspace_id } : {}),
           });
-          if (!scopes.includes(outline.visibility)) {
+          if (outline.doc_id !== docId || !scopes.includes(outline.visibility) ||
+              (ctx.location?.workspace_id && outline.workspace_id !== ctx.location.workspace_id)) {
             return {
               call_id: "",
               status: "denied",
@@ -1052,24 +973,11 @@ export function createCoreToolAdapters(
               markdown: formatOutlineMarkdown(outline, { max_depth: maxDepth }),
             },
             evidence_ids: [],
-            truncated: outline.nodes.length > 60,
+            truncated: outline.nodes.length > 60 || !!outline.next_line,
+            ...(outline.next_line ? { next_cursor: "line:" + outline.next_line } : {}),
           };
         } catch (error) {
-          const message = errorMessage(error);
-          const code =
-            error && typeof error === "object" && "code" in error
-              ? (error as { code?: unknown }).code
-              : undefined;
-          if (/SCOPE_FORBIDDEN/i.test(message) || code === "SCOPE_FORBIDDEN") {
-            return {
-              call_id: "",
-              status: "denied",
-              content: { reason_code: "SCOPE_FORBIDDEN" },
-              evidence_ids: [],
-              truncated: false,
-            };
-          }
-          throw error;
+          return documentFailure(error);
         }
       },
     },

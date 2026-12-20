@@ -66,7 +66,7 @@ export function captureError(code: string, en: boolean) {
     case "ATTACHMENT_EMPTY_TEXT":
       return en ? "No text could be extracted. Check for a scanned or protected document." : "未提取到正文，请检查是否为扫描件或加密文档。";
     case "CAPTURE_UNSUPPORTED":
-      return en ? "Use a text document, PDF, Office file or EPUB." : "请拖入文本、PDF、Office 文档或电子书。";
+      return en ? "Use a text document, PDF, Office file, EPUB, PNG or JPEG." : "请拖入文本、PDF、Office 文档、电子书或 PNG、JPEG 图片。";
     case "EMPTY_ATTACHMENT":
       return en ? "This file is empty." : "文件是空的。";
     case "ATTACHMENT_FORBIDDEN": return en ? "Sensitive file type blocked." : "可能包含密钥，已停止解析。";

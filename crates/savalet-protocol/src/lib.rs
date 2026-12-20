@@ -636,6 +636,7 @@ pub struct IndexConfigureResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexSliceParams {
     pub visible_scopes: Vec<String>,
+    pub workspace_id: Option<String>,
     pub doc_id: String,
     pub start_line: u32,
     pub end_line: u32,
@@ -644,6 +645,8 @@ pub struct IndexSliceParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexSliceResult {
     pub evidence: Evidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<u32>,
     pub truncated: bool,
     pub next_cursor: Option<String>,
 }

@@ -269,6 +269,10 @@ approval_prompt: "确认将总结追加到 notes/tarjan-review.md 吗？"  # 仅
 
 ### Work 文件工具
 
+- `catalog.query` 可在分页前按 `index_state` 筛选。返回的 `text_available` 表示本次目录快照中有可尝试读取的正文。目录命中只能证明有相应文件。`workspace.search_files` 不带搜索词时匹配路径，查内容时只扫描小型 UTF-8 文件，报告 `scanned_files` 和 `skipped_files`。富文档正文检索走 `knowledge.search`。
+- `workspace.read_file` 先检查身份、目标工作区和真实路径。富文档与超出 512 KiB 的文本按精确路径匹配目录，再经 `index.slice` 读取。`source: "index"` 的结果含文档编号、实际行号和证据，不能用作编辑时的原始字节。仅编目私有工作区允许按明确路径临时解析已登记文件，解析器关闭时不执行。该读取标记为 `source: "local_parser"`，不建索引，不调用云端解析，不产生索引证据，不能视为原始文件用于编辑。
+- `index.slice` 的可选 `workspace_id` 用于进一步收窄授权范围。`total_lines` 统计解析正文的行数。大纲分批取回时必须核对文档、可见范围、工作区、路径及内容版本，部分大纲通过 `next_line` 标出首个未读行。`UNSUPPORTED_CONTENT`、`INDEX_STALE`、`INVALID_RANGE` 表示缺少可读正文、版本变化、行号越界。拒绝访问单独返回 `denied`。
+
 - `local_notes.patch` 由本地文件写入插件提供，沿用 `research.patch_note` 的 `workspace_id`、`scope`、`rel_path`、`target_text` 和 `replacement_text`。两者共用预览、原文哈希校验及备份逻辑。确认编号与发起工具绑定，不能用另一个插件接替已停用的插件完成批准。
 - `local_notes.write` 的 `mode=create` 允许新建 `.xlsx`、`.docx`、`.pptx`。`content` 是 JSON 字符串，使用[结构校验器](../../plugins/local-notes/src/office-spec.ts)中的工作表、分节或幻灯片字段。禁止任意公式、宏、二进制输入和覆盖。自动写入成功后的 `package_verified: true` 表示压缩包结构、CRC 和文件字节回读一致。走现有 `write_note` 路径检查。
 - `workspace.aggregate` 仅供主人使用，按 `index.read` 授权。必填 `workspace_id`、`rel_path`。主表和可选 `join_path` 分别通过 IPC 的 `read` 检查。`inspect: true` 只查看列和行数。`group_by`、`sum`、`filter` 与 `equals` 控制分组、求和与等值过滤。关联用主表唯一 `key` 和 `join_key`，先按 `join_filter` 与 `join_equals` 过滤，再汇总每个键的 `join_sum`。完整结果带 `complete: true`、实际参数和 `groups`。支持最多 20 个分组，数值最多 6 位小数。单表最多 512 KiB、3 万行、128 列和 15 万个数据单元格，超限或歧义返回错误，禁止将截断片段当作全表。
@@ -286,7 +290,7 @@ truncated: true
 next_cursor: line:69
 ```
 
-工具的 `next_cursor` 以实际返回的内容为准。`catalog.query` 的 `offset:N` 对应下一次的 `offset`。`knowledge.slice` 与 `workspace.read_file` 的 `line:N` 对应 `start_line`，超长单行用 `line:N:column:M`，同时传 `start_column`。行、列从 1 开始，列按脱敏后的 UTF-16 单元计。列偏移只在工具层处理，IPC `index.slice` 仍按行读取。
+工具的 `next_cursor` 以实际返回的内容为准。`catalog.query` 的 `offset:N` 对应下一次的 `offset`。`knowledge.slice` 与 `workspace.read_file` 的 `line:N` 对应 `start_line`，超长单行用 `line:N:column:M`，同时传 `start_column`。行、列从 1 开始，列按脱敏后的 UTF-16 单元计。MCP 的 `savalet_slice_evidence` 使用同一续读规则，研究插件返回的章节游标可交给 `knowledge.slice`。列偏移只在工具层处理，IPC `index.slice` 仍按行读取。
 
 `workspace.read_file` 还可用 `tail_lines`（1–200）从末尾取行，与 `start_line`、`end_line`、`start_column` 互斥。超出文本预算时保留结尾，并返回实际起始行和可选列号。
 
@@ -361,7 +365,7 @@ hooks:
 | `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
 | `index.configure` | `{ chunking?: ChunkingConfig, workspace_overrides?: WorkspaceIndexOverride[], embedding?: EmbeddingRuntime }` | `{ ok: true, applied_workspaces, embedding?: EmbeddingRuntime }` |
 | `index.embedding_status` | `{ visible_scopes, workspace_id? }` | `{ runtime?: EmbeddingRuntime, workspaces: [{ workspace_id, visibility, compatible, different, unmarked }] }` |
-| `index.slice` | `{ visible_scopes, doc_id, start_line, end_line }` | `{ evidence: Evidence, truncated, next_cursor? }` |
+| `index.slice` | `{ visible_scopes, workspace_id?, doc_id, start_line, end_line }` | `{ evidence: Evidence, total_lines?, truncated, next_cursor? }` |
 | `security.check_path` | `{ visible_scopes, workspace_id, rel_path, op: "read" \| "write_note" }` | `{ allowed, resolved_rel_path?, reason_code }`。可见工作区内的合法读取目标缺失时返回 `allowed: false` 与 `PATH_NOT_FOUND`。越界、敏感路径仍拒绝，不能据此探测是否存在。仅 `allowed: true` 可继续读取 |
 
 ---

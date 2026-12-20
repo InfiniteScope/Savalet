@@ -1584,11 +1584,17 @@ test("direct workspace tools read unindexed text and enforce owner, scope and pa
   for (const rel_path of [
     ".env", ".envrc", "credentials.json", "secrets.yaml", "../mounted/other.txt",
     "%2e%2e/mounted/other.txt", "/src/main.py", "src/main.py\0", "outside/other.txt",
-    "inside/main.py", "binary.dat", "large.txt", "blocked.txt", "redirect.txt",
+    "inside/main.py", "blocked.txt", "redirect.txt",
   ]) {
     const denied = await call("read_file", { rel_path });
     assert.equal(denied.status, "denied", rel_path);
     assert.equal(denied.content.reason_code, "PATH_FORBIDDEN", rel_path);
+  }
+  for (const [rel_path, code] of [["binary.dat", "UNSUPPORTED_CONTENT"], ["large.txt", "FILE_TOO_LARGE"]]) {
+    const unsupported = await call("read_file", { rel_path });
+    assert.equal(unsupported.status, "failed", rel_path);
+    assert.equal(unsupported.content.reason_code, code);
+    assert.equal(unsupported.content.content, undefined);
   }
   for (const rel_dir of [".git", "node_modules", "dist", "outside", "inside", "..", "/src"]) {
     assert.equal((await call("list_files", { rel_dir })).content.reason_code, "PATH_FORBIDDEN", rel_dir);

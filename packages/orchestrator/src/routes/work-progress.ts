@@ -24,7 +24,7 @@ function fileKey(call: ToolCall): string {
 
 function fullRead(write: ToolCall, read: ToolResult | undefined): string | undefined {
   const value = read?.content;
-  if (!read || read.status !== "success" || read.truncated || !value || value.truncated ||
+  if (!read || read.status !== "success" || read.truncated || !value || value.truncated || value.source !== undefined ||
       value.workspace_id !== write.arguments.workspace_id || value.rel_path !== write.arguments.rel_path ||
       typeof value.content !== "string" || value.start_line !== 1 || (value.start_column ?? 1) !== 1 ||
       value.end_line !== value.total_lines) return;

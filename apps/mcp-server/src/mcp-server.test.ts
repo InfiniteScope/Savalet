@@ -540,6 +540,23 @@ test("a slice from another visible file cannot satisfy the requested document ID
   assert.doesNotMatch(JSON.stringify(response), /doc_public/);
 });
 
+test("MCP continuation reads a long line without skipping the suffix or breaking Unicode", async () => {
+  const text = "a".repeat(3999) + "𠮷" + "end";
+  const { server } = makeServer({ ipc: makeIpc([{ ...PUBLIC_EVIDENCE, text,
+    locator: { ...PUBLIC_EVIDENCE.locator, start_line: 3, end_line: 3 } }]) });
+  const page = async (start_column: number) => toolPayload(await rpc(server, "tools/call", {
+    name: "savalet_slice_evidence",
+    arguments: { doc_id: "doc_public", start_line: 3, end_line: 3, start_column },
+  }));
+  const first = await page(1);
+  assert.equal(first.truncated, true);
+  assert.equal(first.next_cursor, "line:3:column:4000");
+  const last = await page(4000);
+  assert.equal(first.evidence.text + last.evidence.text, text);
+  assert.notEqual(first.evidence.evidence_id, last.evidence.evidence_id);
+  assert.equal((await page(4001)).error, "INVALID_ARGUMENTS");
+});
+
 test("slice evidence sanitizes locators and refuses out-of-scope or oversized reads", async () => {
   const { server } = makeServer();
   const ok = await rpc(server, "tools/call", {

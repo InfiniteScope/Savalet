@@ -53,6 +53,10 @@ pub fn classify_mime(rel_path: &str) -> &'static str {
         "tex" | "bib" => "text/x-tex",
         "m" => "text/x-matlab",
         "vue" | "svelte" => "text/plain",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "doc" => "application/msword",
+        "ppt" => "application/vnd.ms-powerpoint",
         "pdf" => "application/pdf",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -68,6 +72,10 @@ pub fn is_rich_document_mime(mime: &str) -> bool {
     matches!(
         mime,
         "application/pdf"
+            | "application/msword"
+            | "application/vnd.ms-powerpoint"
+            | "image/png"
+            | "image/jpeg"
             | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -77,7 +85,7 @@ pub fn is_rich_document_mime(mime: &str) -> bool {
     )
 }
 
-/// 可进入正文索引的 MIME 类型：涵盖纯文本/代码与受支持富文档；图片与音视频仅保留元数据编目。
+/// 可进入正文索引的 MIME 类型：涵盖纯文本/代码与受支持富文档，未支持的媒体仅保留元数据。
 pub fn is_indexable_mime(mime: &str) -> bool {
     mime.starts_with("text/")
         || is_rich_document_mime(mime)
@@ -223,7 +231,9 @@ mod tests {
         );
         assert_eq!(classify_mime("books/guide.epub"), "application/epub+zip");
         assert_eq!(classify_mime("nb/exp.ipynb"), "application/x-ipynb+json");
-        assert_eq!(classify_mime("assets/photo.png"), "application/octet-stream");
+        for name in ["a.PNG", "a.jpg", "a.jpeg", "a.doc", "a.ppt"] {
+            assert!(is_rich_document_mime(classify_mime(name)));
+        }
         assert!(is_indexable_mime("text/markdown"));
         assert!(is_indexable_mime("application/pdf"));
         assert!(is_rich_document_mime("application/pdf"));

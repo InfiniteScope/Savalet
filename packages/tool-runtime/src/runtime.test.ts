@@ -613,3 +613,31 @@ test("createWebToolAdapters validates arguments and preserves external-untrusted
   assert.equal(fetchRes.status, "success");
   assert.equal(fetchRes.next_cursor, "offset:2000");
 });
+
+test("a clipped hit resumes on the incomplete line, not the following one", async () => {
+  const ipc = createMockSavaletdClient({ files: [] });
+  ipc.searchIndex = async () => ({ hits: [{ ...PUBLIC_EVIDENCE, text: "abc\n" + "x".repeat(300) }] });
+  const runtime = new ToolRuntime();
+  for (const tool of createCoreToolAdapters(ipc, { evidence_text_chars: 60 })) runtime.register(tool);
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "search", tool_name: "knowledge.search", arguments: { query: "abc" },
+  });
+  assert.equal(result.next_cursor, "doc:d_pub:line:43");
+});
+
+test("document failures do not expose parser logs or imply a permission problem", async () => {
+  for (const code of ["UNSUPPORTED_CONTENT", "INDEX_STALE", "INVALID_RANGE", "SCOPE_FORBIDDEN"]) {
+    const ipc = createMockSavaletdClient({ files: [] });
+    const fail = async () => { throw new IpcClientError(code, "internal stack trace"); };
+    ipc.sliceDocument = fail;
+    ipc.getOutline = fail;
+    const runtime = new ToolRuntime();
+    for (const tool of createCoreToolAdapters(ipc)) runtime.register(tool);
+    for (const tool_name of ["knowledge.slice", "knowledge.outline"]) {
+      const result = await runtime.invoke(ownerCtx(), { call_id: "read", tool_name, arguments: { doc_id: "d_page" } });
+      assert.equal(result.status, code === "SCOPE_FORBIDDEN" ? "denied" : "failed");
+      assert.equal(result.content.reason_code, code);
+      assert.doesNotMatch(JSON.stringify(result.content), /internal stack/);
+    }
+  }
+});

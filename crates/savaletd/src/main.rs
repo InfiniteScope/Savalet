@@ -8,6 +8,7 @@ mod config;
 mod core;
 mod daemon;
 mod extension;
+mod extract;
 mod personal;
 mod server;
 
@@ -25,6 +26,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--extract-stdin")) {
+        extract::run();
+        return;
+    }
     if let Err(err) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .max_blocking_threads(8)

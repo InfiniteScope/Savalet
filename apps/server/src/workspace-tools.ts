@@ -3,9 +3,9 @@ import {
 } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { setImmediate as yieldToServer } from "node:timers/promises";
-import type { RequestContext, SavaletdClient, ToolResult } from "@savalet/contracts";
+import { PARSED_DOCUMENT_PATH, type RequestContext, type SavaletdClient, type ToolResult } from "@savalet/contracts";
 import { checkRelativePathSafety, effectiveVisibleScopes, redactText } from "@savalet/policy-core";
-import { tailPage, textPage, type RegisteredTool } from "@savalet/tool-runtime";
+import { documentFailure, hasDocumentText, readDocumentPage, tailPage, textPage, type RegisteredTool } from "@savalet/tool-runtime";
 import { workspaceRoot, type SavaletAppConfig } from "./config.ts";
 
 const IGNORED_DIRECTORIES = new Set([".git", ".savalet", "node_modules", "target", "dist", "__pycache__", ".venv"]);
@@ -99,16 +99,17 @@ function listDirectory(root: string, relDir: string, limit: number) {
   return { entries, truncated };
 }
 
-function readDirectBytes(root: string, relPath: string): Buffer {
+function readDirectBytes(root: string, relPath: string, maxBytes = MAX_FILE_BYTES): Buffer {
   const target = resolveDirectPath(root, relPath);
   const before = lstatSync(target);
   if (!before.isFile()) throw new Error("NOT_A_FILE");
-  if (before.size > MAX_FILE_BYTES) throw new Error("FILE_TOO_LARGE");
+  if (before.nlink !== 1) throw new Error("PATH_FORBIDDEN");
+  if (before.size > maxBytes) throw new Error("FILE_TOO_LARGE");
 
   const fd = openSync(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const info = fstatSync(fd);
-    if (!info.isFile() || info.size > MAX_FILE_BYTES || info.ino !== before.ino || info.dev !== before.dev ||
+    if (!info.isFile() || info.size > maxBytes || info.ino !== before.ino || info.dev !== before.dev ||
         resolveDirectPath(root, relPath) !== target) {
       throw new Error("PATH_FORBIDDEN");
     }
@@ -210,7 +211,7 @@ async function collectSearchableFiles(
           else truncated = true;
           continue;
         }
-        if (!entry.isFile() || !info.isFile() || info.size > MAX_FILE_BYTES) continue;
+        if (!entry.isFile() || !info.isFile()) continue;
         found.push(entryRel);
         if (found.length >= maxFiles) {
           truncated = true;
@@ -302,7 +303,8 @@ export function createWorkspaceTools(
     async execute(ctx: RequestContext, args) {
       const scopes = effectiveVisibleScopes(ctx);
       const current = workspace(args.workspace_id);
-      if (!current || !scopes.includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
+      if (!current || ctx.viewer.role !== "owner" || !scopes.includes(current.visibility) ||
+          (ctx.location?.workspace_id && ctx.location.workspace_id !== current.id)) return deny("SCOPE_FORBIDDEN");
       const dir = directoryArgument(args.rel_dir);
       const relDir = dir === undefined ? "" : safeRelativePath(dir);
       if (relDir === undefined) return deny("PATH_FORBIDDEN");
@@ -351,7 +353,7 @@ export function createWorkspaceTools(
     name: "workspace.read_file",
     action: "index.read",
     description:
-      "读取工作区 UTF-8 文本，包括未索引的文件。要看结尾可直接传 tail_lines。顺序读时按 next_cursor 设置 start_line 和可选的 start_column。",
+      "按精确路径读正文。支持文本、已索引 PDF、Office、电子书、图片 OCR 等。末尾传 tail_lines，续读按 next_cursor 设 start_line 和可选的 start_column。",
     parameters: {
       type: "object",
       properties: {
@@ -369,7 +371,8 @@ export function createWorkspaceTools(
     async execute(ctx: RequestContext, args, limits) {
       const scopes = effectiveVisibleScopes(ctx);
       const current = workspace(args.workspace_id);
-      if (!current || !scopes.includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
+      if (!current || ctx.viewer.role !== "owner" || !scopes.includes(current.visibility) ||
+          (ctx.location?.workspace_id && ctx.location.workspace_id !== current.id)) return deny("SCOPE_FORBIDDEN");
       const relPath = safeRelativePath(args.rel_path);
       if (!relPath) return deny("PATH_FORBIDDEN");
       const start = args.start_line ?? 1;
@@ -392,22 +395,70 @@ export function createWorkspaceTools(
       if (checked.resolved_rel_path !== undefined && checked.resolved_rel_path !== relPath) {
         return deny("PATH_FORBIDDEN");
       }
+      const stillAllowed = () => workspace(current.id) === current && effectiveVisibleScopes(ctx).includes(current.visibility);
       try {
-        const text = readDirectText(workspaceRoot(current, cwd), relPath);
+        const root = workspaceRoot(current, cwd);
+        const rich = PARSED_DOCUMENT_PATH.test(relPath);
+        let text: string;
+        if (rich || lstatSync(resolveDirectPath(root, relPath)).size > MAX_FILE_BYTES) {
+          const list = await ipc.listCatalog({
+            workspace_id: current.id, visible_scopes: scopes, filters: { path_prefix: relPath }, offset: 0, limit: 20,
+          });
+          if (!stillAllowed()) return deny("SCOPE_FORBIDDEN");
+          const file = list.files.find(f => f.rel_path === relPath && f.workspace_id === current.id &&
+            f.visibility === current.visibility && f.index_state !== "deleted");
+          if (!file) return result("failed", {
+            reason_code: rich ? "DOCUMENT_UNAVAILABLE" : "FILE_TOO_LARGE",
+            hint: rich ? "未找到此路径的正文记录，检查路径或刷新目录。" : "文本超过 512 KiB 且没有可读索引。",
+          });
+          if (hasDocumentText(file)) {
+            const page = await readDocumentPage(ipc, {
+              scopes, workspaceId: current.id, docId: file.doc_id, start,
+              end: Math.min(start + MAX_LINES - 1, typeof end === "number" ? end : Infinity),
+              column, chars: limits?.max_content_chars ?? 4000, file,
+              ...(typeof tail === "number" ? { tail } : {}),
+            });
+            return stillAllowed() ? page : deny("SCOPE_FORBIDDEN");
+          }
+          // A catalog-only private work folder allows an explicit, ephemeral
+          // local read. No indexing, cloud parser, or bypass of excluded files.
+          if (!rich || current.default_depth !== "catalog-only" || current.visibility === "blog-public" ||
+              config.document_parser.provider === "disabled") {
+            return result("failed", {
+              reason_code: rich ? "UNSUPPORTED_CONTENT" : "FILE_TOO_LARGE", index_state: file.index_state,
+              hint: file.index_state === "pending" ? "正文仍在索引中，请稍后再读。" :
+                file.index_state === "failed" ? "该文件索引失败，可检查解析状态或选其他文件。" :
+                rich ? "此文件未提取到正文，请查同目录其他已索引资料。" : "文本超过 512 KiB 且没有可读索引。",
+            });
+          }
+          const { parseDocumentBuffer } = await import("./doc-parser.ts");
+          if (!stillAllowed()) return deny("SCOPE_FORBIDDEN");
+          const bytes = readDirectBytes(root, relPath, Math.min(64, config.document_parser.max_file_mb) * 1024 * 1024);
+          const parsed = await parseDocumentBuffer(bytes, {
+            fileName: relPath, config: { ...config.document_parser, provider: "builtin" },
+          });
+          if (!stillAllowed()) return deny("SCOPE_FORBIDDEN");
+          if (parsed.skipped_reason || !parsed.text) return documentFailure({ code: "UNSUPPORTED_CONTENT" });
+          text = parsed.text;
+        } else {
+          text = readDirectText(root, relPath);
+        }
         const lines = redactText(text, { preserve_line_breaks: true }).split(/\r\n|\n|\r/);
         if (lines.at(-1) === "") lines.pop();
+        const source = rich ? { source: "local_parser" } : {};
         const chars = limits?.max_content_chars ?? 4000;
         if (typeof tail === "number") {
           const page = tailPage(lines, tail, chars);
           if (!page) return result("failed", { reason_code: "INVALID_ARGUMENTS" });
           return result("success", {
             workspace_id: current.id, rel_path: relPath,
-            start_line: page.start, end_line: lines.length, total_lines: lines.length,
+            ...source, start_line: page.start, end_line: lines.length, total_lines: lines.length,
             ...(page.column > 1 ? { start_column: page.column } : {}),
             content: page.text, truncated: page.clipped,
           }, page.clipped);
         }
-        const startLine = Math.min(start, lines.length + 1);
+        if (start > Math.max(1, lines.length)) return documentFailure({ code: "INVALID_RANGE" });
+        const startLine = start;
         const endLine = Math.min(lines.length, startLine + MAX_LINES - 1, typeof end === "number" ? end : Infinity);
         const page = textPage(lines.slice(startLine - 1, endLine), startLine, column, chars);
         if (!page) return result("failed", { reason_code: "INVALID_ARGUMENTS" });
@@ -419,6 +470,7 @@ export function createWorkspaceTools(
           content: {
             workspace_id: current.id,
             rel_path: relPath,
+            ...source,
             start_line: startLine,
             ...(column > 1 ? { start_column: column } : {}),
             end_line: page.end,
@@ -435,19 +487,21 @@ export function createWorkspaceTools(
         const errCode = (error as NodeJS.ErrnoException)?.code;
         if (errCode === "ENOENT") return fileNotFound(current.id, relPath);
         if (code === "FILE_TOO_LARGE") {
-          return deny("PATH_FORBIDDEN", "文件超过 512KB 读取上限，请改用知识库切片工具或缩小范围。");
+          return result("failed", { reason_code: "FILE_TOO_LARGE", hint: "文件超过直接读取上限，可改用已索引的正文。" });
         }
         if (code === "BINARY_FILE") {
-          return deny("PATH_FORBIDDEN", "目标文件为二进制或非 UTF-8 编码，无法作为纯文本读取。");
+          return result("failed", { reason_code: "UNSUPPORTED_CONTENT", hint: "此文件为二进制或非 UTF-8 编码，无法直接读取。" });
         }
-        return deny("PATH_FORBIDDEN");
+        if (code === "NOT_A_FILE") return result("failed", { reason_code: "NOT_A_FILE", hint: "路径指向目录，请列出文件。" });
+        if (code === "PATH_FORBIDDEN" || errCode === "EPERM" || errCode === "EACCES") return deny("PATH_FORBIDDEN");
+        return documentFailure(error);
       }
     },
   }, {
     name: "workspace.search_files",
     action: "index.read",
     description:
-      "在可见工作区中按文件名模式（path_pattern）或正文子串（query）快速搜索文件与匹配行（支持未建立索引的工作目录，自动跳过 .git/node_modules/target 等目录与软链接）。",
+      "path_pattern 可查任意大小的文件名。query 只查 512 KiB 内 UTF-8 纯文本行。文档、图片和大文件的正文用 knowledge.search 或 workspace.read_file。",
     parameters: {
       type: "object",
       properties: {
@@ -465,7 +519,8 @@ export function createWorkspaceTools(
     async execute(ctx: RequestContext, args, limits) {
       const scopes = effectiveVisibleScopes(ctx);
       const current = workspace(args.workspace_id);
-      if (!current || !scopes.includes(current.visibility)) return deny("SCOPE_FORBIDDEN");
+      if (!current || ctx.viewer.role !== "owner" || !scopes.includes(current.visibility) ||
+          (ctx.location?.workspace_id && ctx.location.workspace_id !== current.id)) return deny("SCOPE_FORBIDDEN");
       const dir = directoryArgument(args.rel_dir);
       const relDir = dir === undefined ? "" : safeRelativePath(dir);
       if (relDir === undefined) return deny("PATH_FORBIDDEN");
@@ -500,6 +555,7 @@ export function createWorkspaceTools(
       const matches: Array<{ rel_path: string; line: number; text: string }> = [];
       const allowedNames: string[] = [];
       let scanned = 0;
+      let skipped = 0;
       let truncated = scanTruncated;
       for (const relPath of files) {
         if (matches.length >= maxMatches) {
@@ -516,10 +572,12 @@ export function createWorkspaceTools(
           allowedNames.push(relPath);
           continue;
         }
+        if (PARSED_DOCUMENT_PATH.test(relPath)) { skipped++; continue; }
         let text: string;
         try {
           text = readDirectText(root, relPath);
         } catch {
+          skipped++;
           continue;
         }
         scanned++;
@@ -556,6 +614,7 @@ export function createWorkspaceTools(
           query,
           matches,
           scanned_files: scanned,
+          ...(skipped ? { skipped_files: skipped, hint: "仅查了小型纯文本。查其他文件请用 knowledge.search 或按路径读取。" } : {}),
           truncated,
         },
         truncated,
