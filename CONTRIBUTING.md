@@ -14,6 +14,20 @@ Rust 负责存储、索引、路径检查，TypeScript 负责请求编排。通�
 
 由服务端识别访问者并检查授权范围。所有工具调用经过策略和审计，写入限于已授权目标。测试既要覆盖允许的操作，也要验证越权读取、路径逃逸、插件停用和未确认写入都会被拒绝。外部 Agent 提交的偏好先进入草稿。
 
+<a id="plugins"></a>
+## 贡献插件
+
+当前原生插件随应用一起构建，与服务端运行在同一进程。新增插件通过 Pull Request 评审后进入内置目录。安装版没有第三方插件市场，也不会扫描任意目录执行代码。
+
+例如，要让用户从一篇文献中提取引用信息，可以先做一个只读工具。建议在 PR 中附一篇虚构文献，说明预期返回的字段、原文位置以及作者缺失时的行为。可按以下步骤实现。
+
+1. 参考 [research-agent](plugins/research-agent/) 在 `plugins/<id>/` 建立工作区包。按 [SavaletPlugin](packages/plugin-host/src/index.ts) 定义 `manifest`，声明唯一 ID、版本、路由、工具和所需服务。在 `createContributions()` 返回工具及可选的钩子，启停和撤销由宿主管理。当前工作台在 `context.assemble` 派发上下文提示。
+2. 给工具定义参数、长度限制和结果格式。在当前请求的可见范围内解析文档 ID，经授权的 IPC 接口读取正文。通过 [tool-runtime](packages/tool-runtime/) 和 [policy-core](packages/policy-core/) 走权限与审计，拒绝读取范围外的资料。不要直接读取数据库、启动 Shell 或把原文发给外部服务。
+3. 在 [服务端依赖](apps/server/package.json) 中引用工作区包，在 [runtime.ts](apps/server/src/runtime.ts) 按运行环境注册，在 [plugin-settings.ts](apps/server/src/plugin-settings.ts) 声明使用范围、默认开关和权限说明。新增依赖后运行 `pnpm install` 并核对锁文件。需要面向用户的操作提示时参考 [工作台指南](#webui)。
+4. 在插件包和[服务端集成测试](apps/server/src/server.test.ts)中覆盖正常调用、无权访问、错误参数、停用和卸载后工具不可调用、重装后按设置启用。涉及写入时，另测拒绝确认后未修改文件。提交时附测试命令和结果。
+
+仅需让外部 Agent 查询 Savalet 时，先看 [MCP 服务](apps/mcp-server/) 和 [Savalet 技能](skills/savalet-context/SKILL.md)。其他宿主的脚本、工具权限和事件钩子需逐项适配。
+
 <a id="webui"></a>
 ## 工作台界面
 

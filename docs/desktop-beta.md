@@ -1,5 +1,16 @@
 # 0.2 桌面体验与公测记录
 
+## 0.2.1 Beta
+
+[Savalet 0.2.1 Beta](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.1) 的标签指向 `b24e71d`。本版修复 Windows 安装路径、文档读取、跨年份检索和 DSH 配置识别问题，补充本机 OCR。**Windows 0.2.0 Beta 需要先手动升级一次**，后续检查方式见[桌面更新指南](windows-release.md)。macOS 和 Linux 仍需手动安装。
+
+- [原生构建](https://github.com/InfiniteScope/Savalet/actions/runs/50648874041)完成 macOS 与 Ubuntu 各两种架构的打包和隔离启动。Windows 安装包通过更新验签，在包含空格和中文的目录解包后，内置 CLI 帮助和 MCP 初始化均正常。
+- 公开 Release 的 12 个附件已核对 SHA-256。通过 Edge 检查官网五个系统与架构入口，匿名读取各安装包开头 4 KiB 并比对，另核对完整清单、签名和校验文件。
+- 用浏览器模拟时钟和更新接口，验证工作台启用时自动发送检查请求、24 小时后再次检查、停用时停止。另用与安装包相同的 Tauri 更新组件和配置读取线上清单。当前版本无需下载，模拟旧版本号能发现 0.2.1，完整下载的 42,971,321 字节通过验签并与构建包一致。此模拟使用新通道，旧安装包仍只检查正式版。未执行覆盖安装及重启。
+- TypeScript 类型检查通过，Node 测试 896 项通过，1 项因 Windows 文件符号链接权限跳过。Rust 工作区 110 项和桌面宿主 21 项通过，离线评测基线 9 项通过。
+
+## 0.2.0 Beta
+
 2026-12-20 已在主仓库发布 [Savalet 0.2.0 Beta](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.0)。标签 `v0.2.0` 指向 `1e43b43`，安装包版本号为 `0.2.0`。这是预发布版，请从[官网下载区](https://savalet.infinitescope.site/#beta)按系统和处理器手动下载。Windows 正式版自动更新通道保持不变。
 
 > 公开仓库已清理历史记录，文中的提交号指向清理后对应的源码。GitHub 自动生成的源码压缩包已随标签更新。已发布的安装包、签名和校验文件均保持原样。
