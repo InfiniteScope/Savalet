@@ -1,6 +1,7 @@
 """Exercise the public site in an isolated browser. No Savalet services required."""
 
 import argparse
+from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,11 +13,38 @@ from playwright.sync_api import expect, sync_playwright
 SITE = Path(__file__).resolve().parents[1]
 PUBLIC = SITE / "public"
 PREVIEWS = SITE.parents[1] / "target" / "savalet-site-qa"
+PRODUCTION = "https://savalet.infinitescope.site"
 
 
 class StaticHandler(SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+
+@contextmanager
+def site_origin(production):
+    if production:
+        yield PRODUCTION
+        return
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticHandler, directory=PUBLIC)) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+
+
+def check_virtual_host(request):
+    path = "/site.css?check=redirect"
+    redirect = request.get(PRODUCTION.replace("https:", "http:") + path, max_redirects=0)
+    assert redirect.status in (301, 308) and redirect.headers.get("location") == PRODUCTION + path, (
+        redirect.status, redirect.headers.get("location")
+    )
+    # A default virtual host can return 200 with the blog's HTML under the correct URL.
+    home = request.get(PRODUCTION + "/", max_redirects=0)
+    assert home.status == 200 and home.body() == (PUBLIC / "index.html").read_bytes(), (
+        f"Unexpected home page at {PRODUCTION} (HTTP {home.status}). Check the virtual host and release."
+    )
 
 
 def monitor(page, origin, problems):
@@ -186,8 +214,12 @@ def run(browser, url, screenshots):
     mobile = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2,
                               locale="zh-CN", reduced_motion="reduce", is_mobile=browser.browser_type.name != "firefox", has_touch=True)
     basic = browser.new_page(java_script_enabled=False, reduced_motion="reduce")
+    if url == PRODUCTION:
+        check_virtual_host(desktop.request)
     for page in (desktop, mobile, basic):
         page.set_default_timeout(5000)
+        if url == PRODUCTION:
+            page.set_default_navigation_timeout(30000)
         monitor(page, url, problems)
     check_desktop(desktop, url, snapshot)
     check_mobile(mobile, url, snapshot)
@@ -203,19 +235,15 @@ if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--channel", default="chrome", choices=["chrome", "msedge", "chromium", "webkit", "firefox"])
     args.add_argument("--screenshots", action="store_true")
+    args.add_argument("--production", action="store_true", help=f"Check {PRODUCTION} instead of localhost")
     options = args.parse_args()
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticHandler, directory=PUBLIC)) as server:
-        Thread(target=server.serve_forever, daemon=True).start()
+    with site_origin(options.production) as origin, sync_playwright() as playwright:
+        if options.channel in ("webkit", "firefox"):
+            browser = getattr(playwright, options.channel).launch()
+        else:
+            browser = playwright.chromium.launch(channel=options.channel)
         try:
-            with sync_playwright() as playwright:
-                if options.channel in ("webkit", "firefox"):
-                    browser = getattr(playwright, options.channel).launch()
-                else:
-                    browser = playwright.chromium.launch(channel=options.channel)
-                try:
-                    run(browser, f"http://127.0.0.1:{server.server_port}", options.screenshots)
-                    print(f"PASS {options.channel} {browser.version} | desktop, touch, motion, no JS, resources")
-                finally:
-                    browser.close()
+            run(browser, origin, options.screenshots)
+            print(f"PASS {origin} {options.channel} {browser.version} | desktop, touch, motion, no JS, resources")
         finally:
-            server.shutdown()
+            browser.close()
