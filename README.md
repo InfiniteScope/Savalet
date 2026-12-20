@@ -1,4 +1,15 @@
 <p align="center">
+  <strong>简体中文</strong> ·
+  <a href="docs/readme/en.md">English</a> ·
+  <a href="docs/readme/zh-Hant.md">繁體中文</a> ·
+  <a href="docs/readme/ja.md">日本語</a> ·
+  <a href="docs/readme/ko.md">한국어</a> ·
+  <a href="docs/readme/es.md">Español</a> ·
+  <a href="docs/readme/fr.md">Français</a> ·
+  <a href="docs/readme/pt-BR.md">Português (Brasil)</a>
+</p>
+
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/savalet-mark-dark.svg">
     <img src="assets/brand/savalet-mark-light.svg" alt="" width="76">
@@ -45,11 +56,11 @@
 
 ## 一份资料，多种用法
 
-- **只运行需要的部分。** 只查笔记和偏好时，单个 Rust 进程就能提供检索和简报。需要对话时再唤起工作台，空闲后自动释放。
+- **只运行需要的部分。** 只查笔记和偏好时，单个 Rust 进程就能提供检索和简报。启用按需启动后，需要对话时再唤起工作台，空闲后自动释放。
 - **沿用现有文件夹。** 给指定目录建立索引，按工作区限定检索范围。支持 Markdown、PDF、Office 文档等格式。移出知识库时保留磁盘原件。
 - **让偏好有依据。** 从日常对话和反复纠正中整理建议，按场景审核、修改或删除。外部 Agent 提出的偏好先进入草稿。
 - **让 Agent 按需取用。** 在「设置 → 跨端接入」连接 OpenCode、Codex CLI 等客户端。可以只共享偏好，也可以允许查询知识库。偶尔协作时，预览并导出一份 Markdown 简报就够了。
-- **给知识库添新资料。** 在[发现](docs/discovery.md)追踪 arXiv、Hacker News 和技术博客，用本地语言包读英文标题与摘要，将选中的文章整理成带来源的笔记。
+- **给知识库添新资料。** 在[发现](docs/discovery.md)追踪 arXiv、Hacker News 和技术博客。用本地语言包把英文标题与摘要译成简体中文，再把选中的文章整理成带来源的笔记。
 - **按需打开工具。** 在 Chat 里问，在 Work 里核对写入变更。桌面悬浮窗、终端等官方插件可以单独安装、停用或卸载。
 
 | [审核画像与偏好](https://savalet.infinitescope.site/#memory) | [预览交给 Agent 的简报](https://savalet.infinitescope.site/#agents) |
@@ -60,7 +71,7 @@
 
 ## 安装与上手
 
-[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 统一分发安装包。选择对应系统查看已发布的架构和版本，标记为「待发布」的可以先从源码运行。
+从 [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases) 下载适合你电脑的安装包。界面支持简体中文和英文，可在「设置 → 外观与语言」中切换。
 
 | 平台 | 架构 | 安装方式 |
 | --- | --- | --- |
@@ -69,8 +80,8 @@
 | [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64、ARM64 | 用系统软件安装器打开 DEB |
 
 1. 在「设置 → 模型与 RAG」选择本地或云端对话模型，测试并启用。向量与重排模型可稍后配置。
-2. 在右侧「知识库」添加一个文件夹，等索引完成。手边没材料可以[复制阅读笔记](https://savalet.infinitescope.site/#library)。
-3. 选择「用于对话」，问一个能从文件中核实的问题。点引用查看原文，或[把资料接给常用的 Agent](skills/savalet-context/SKILL.md)。
+2. 在右侧「知识库」选择「添加目录」，等索引完成。手边没材料可以[复制示例阅读笔记](https://savalet.infinitescope.site/#library)，保存成 Markdown 文件后添加所在目录。
+3. 在目录旁选「用于对话」。如果用了示例笔记，可以问「在 LongMemEval 实验里，GPT-4o 读完整聊天记录和只看相关对话时，哪种情况下答得更准？请给出出处。」点引用核对原文，或[把资料接给常用的 Agent](skills/savalet-context/SKILL.md)。
 
 ## 从源码运行
 
