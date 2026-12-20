@@ -409,6 +409,42 @@ test("createSqliteReadonlySavaletdClient enforces visible_scopes and supports CJ
   }
 });
 
+test("parent search joins complementary children only inside a current, visible section", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-parent-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = createFixtureDb(dir);
+  const client = createSqliteReadonlySavaletdClient({ sqlite_path: path });
+  const db = new DatabaseSync(path);
+  try {
+    for (const [i, term] of ["crimson", "orbit", "cedar"].entries()) {
+      db.prepare("UPDATE chunks SET heading = 'Notes', text = ? WHERE id = ?").run(term, i + 1);
+      db.prepare("UPDATE chunk_fts SET text = ? WHERE rowid = ?").run(term, i + 1);
+    }
+    const lookup = async (enabled: boolean, max = 0) => (await client.searchIndex({
+      visible_scopes: ["blog-public"], query: "crimson orbit cedar", top_k: 4, mode: "lexical",
+      parent_child_enabled: enabled, max_chunks_per_doc: max,
+    })).hits.map(h => h.text).sort();
+    assert.deepEqual(await lookup(false), []);
+    assert.deepEqual(await lookup(true), ["crimson", "orbit"]);
+    assert.equal((await lookup(true, 1)).length, 1);
+    db.exec("UPDATE chunks SET heading = 'Other' WHERE id = 2");
+    assert.deepEqual(await lookup(true), []);
+    db.exec("UPDATE chunks SET heading = 'Notes', content_hash = 'old' WHERE id = 2");
+    assert.deepEqual(await lookup(true), []);
+    db.exec("UPDATE chunks SET content_hash = 'blake3:pub11111111' WHERE id = 2");
+    for (const [i, text] of ["物流运输", "库存管理"].entries()) {
+      db.prepare("UPDATE chunks SET text = ? WHERE id = ?").run(text, i + 1);
+      db.prepare("UPDATE chunk_fts SET text = ? WHERE rowid = ?").run(tokenizeForFts(text), i + 1);
+    }
+    const cjk = await client.searchIndex({
+      visible_scopes: ["blog-public"], query: "物流运输库存管理结算", top_k: 4, mode: "lexical", parent_child_enabled: true,
+    });
+    assert.equal(cjk.hits.length, 2);
+  } finally {
+    db.close();
+  }
+});
+
 test("adjacent SQLite reads use sequence order, refill duplicate windows and recheck versions", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-adjacent-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

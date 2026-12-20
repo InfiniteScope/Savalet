@@ -425,6 +425,8 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       return true;
     }
     const server = createMcpServer({
+      retrieval: options.retrieval,
+      get profile_embedding() { return options.profile_embedding; },
       ipc: options.ipc,
       preferences_only: options.preferences_only === true,
       allowed_scopes: scopes,
@@ -587,6 +589,8 @@ export function createContextBriefHttpHandler(
     try {
       const brief = await buildContextBrief(
         {
+          retrieval: options.retrieval,
+          get profile_embedding() { return options.profile_embedding; },
           ipc: options.ipc,
           allowed_scopes: scopes,
           role: auth.role,

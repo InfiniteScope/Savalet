@@ -534,7 +534,16 @@ export interface SearchDiagnostics {
   elapsed_ms: number;
 }
 
+/** Trusted local defaults shared by Chat, Work, MCP and CLI. Not tool arguments. */
+export interface RetrievalPreferences {
+  parent_child_enabled?: boolean;
+  preference_embedding_enabled?: boolean;
+  adjacent_chunks?: number;
+}
+
 export interface IndexSearchParams {
+  /** Rank sections and their constituent passages alongside global hits. Off by default. */
+  parent_child_enabled?: boolean;
   visible_scopes: string[];
   workspace_id?: string;
   query: string;

@@ -30,6 +30,8 @@ export interface RagSettingsPanelProps {
 const DEFAULT_RETRIEVAL: RagRetrievalSettings = {
   top_k: 6,
   adjacent_chunks: 1,
+  parent_child_enabled: false,
+  preference_embedding_enabled: true,
   search_mode: "hybrid",
   rrf_vector_weight: 1.0,
   vector_min_score: 0.38,
@@ -224,6 +226,31 @@ export function RagSettingsPanel({
               ))}
             </div>
           </div>
+
+          {([
+            ["preference_embedding_enabled", "用语义匹配偏好", "使用已配置的本机向量模型，按问题的意思挑选相关偏好。关闭或模型不可用时按规则匹配。"],
+            ["parent_child_enabled", "父子块检索", "先看同一章节或段落组里有哪些线索，再选出具体原文。适合长文档和跨文件对比，无需重新建索引。"],
+          ] as const).map(([key, label, description]) => {
+            const enabled = retrieval[key] ?? (key === "preference_embedding_enabled");
+            return (
+              <div className="v2-rag-row" key={key}>
+                <div className="v2-rag-row-info">
+                  <span className="v2-setting-label">{label}</span>
+                  <span className="v2-setting-desc">{description}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enabled}
+                  aria-label={label}
+                  className={enabled ? "v2-switch on" : "v2-switch"}
+                  onClick={() => setRetrieval((prev) => ({ ...prev, [key]: !enabled }))}
+                >
+                  <span className="v2-switch-thumb" />
+                </button>
+              </div>
+            );
+          })}
 
           <div className="v2-rag-slider-row">
             <div className="v2-rag-slider-head">

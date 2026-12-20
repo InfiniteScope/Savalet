@@ -1,5 +1,6 @@
 import { isProfileObservation, profileDisplayText } from "@savalet/contracts/profile-observation";
-import type { UserProfileEntry } from "@savalet/contracts";
+import type { SqliteEmbeddingEndpoint, UserProfileEntry } from "@savalet/contracts";
+import { matchConditions, similarity, type SemanticMatch } from "./semantic.ts";
 import { getDomainShortLabel, isDomainScope, QUANTITATIVE_TOPIC } from "./domains.ts";
 import { isLesson, matchesLesson } from "./lessons.ts";
 import { routineApplies, routineTrigger } from "./experiences.ts";
@@ -78,8 +79,14 @@ function generalAnalogy(entry: UserProfileEntry): boolean {
 function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
   if (entry.category === "communication" || entry.category === "workflow") {
     const text = preferenceText(entry);
+    if ((/不主动举例/.test(text) && EXAMPLE.test(query)) ||
+        (/不主动打比方/.test(text) && ANALOGY.test(query)) ||
+        (/默认不用表格/.test(text) && /表格|用表/.test(query))) return true;
+    if (entry.key === "behavior_steps" && (!/步骤|操作|配置|安装|使用|流程|上手|实操|教我|怎么做|怎么办|如何做|\bhow to\b/i.test(query) ||
+        /不.{0,4}步骤|只要|只给|一句话/.test(query))) return true;
     if (NO_EXAMPLE.test(query) && (EXAMPLE.test(text) || ANALOGY.test(text) || exampleTopic(text))) return true;
     if (NO_ANALOGY.test(query) && ANALOGY.test(text)) return true;
+    if (exampleTopic(entry.value) && !explains(query)) return true;
     if (entry.key.startsWith("routine_") || (entry.category === "workflow" && routineTrigger(text) && !exampleTopic(entry.value))) {
       if (/只(?:要|给|输出|写)(?:正文|结果|结论|代码)|\b(?:code|answer) only\b/.test(query)) return true;
       const action = text.replace(/^.{2,40}?时，/, "");
@@ -131,13 +138,64 @@ function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
     /测试|assert|\btests?\b/i.test(entry.value);
 }
 
-/** 聊天与外部简报共用。仅对已经授权的条目排序，返回值不含任何未确认内容。 */
-export function selectTaskPreferences(entries: readonly UserProfileEntry[], options: TaskProfileOptions): UserProfileEntry[] {
+function eligible(entries: readonly UserProfileEntry[], options: TaskProfileOptions): UserProfileEntry[] {
   const now = options.now ?? Date.now();
   const scopes = new Set(options.scopes);
   const query = options.query.toLowerCase().slice(0, 1200);
   if (NO_PROFILE.test(options.query)) return [];
   const supplements = options.allowTaskContext ? taskSupplementScopes(query, options.domain) : [];
+  return entries.filter(entry => {
+    if (entry.user_id !== options.user_id || entry.status !== "active" || entry.visibility !== "owner-private" ||
+        !scopes.has(entry.scope) || !isCurrentInterest(entry, now) ||
+        isProfileObservation(entry) || conflictsWithRequest(entry, query)) return false;
+    if (isDomainScope(entry.scope) && options.domain !== entry.scope &&
+        !(supplements.includes(entry.scope) && generalAnalogy(entry))) return false;
+    return !options.small_talk || !!entry.pinned || entry.category === "communication" || entry.category === "constraint";
+  });
+}
+
+function teachingTopic(entry: UserProfileEntry): string | null | undefined {
+  if (entry.category === "workflow") return exampleTopic(entry.value);
+  if (entry.category === "communication") {
+    return entry.value.match(/^(?:讲解?|解释|讨论)([^，。]{2,30}?)时[，, ]*(?:我)?(?:习惯|喜欢|偏好)?用.+(?:举例|例子|类比)/u)?.[1];
+  }
+}
+
+/** Shared by chat and external clients. Semantic matches may recover paraphrases,
+ * never an unauthorized scope, an explicit veto or an unrelated project decision. */
+export async function selectTaskContext(
+  entries: readonly UserProfileEntry[], options: TaskProfileOptions,
+  endpoint?: SqliteEmbeddingEndpoint | null, fetchImpl?: typeof fetch,
+) {
+  const candidates = eligible(entries, options);
+  let matches: ReadonlyMap<UserProfileEntry, SemanticMatch> | undefined;
+  // Short, generic communication guidance fits the profile budget and has
+  // no topic to disambiguate. Avoid waking a local model just to reorder it.
+  const fixed = () => candidates.every(e => {
+    if (e.pinned || e.category === "constraint" || e.category === "terminology") return true;
+    const topic = teachingTopic(e);
+    return e.category === "communication" && (!topic || GENERIC_CONCEPT.test(topic));
+  }) && candidates.reduce((size, e) => size + preferenceText(e).length + 24, 0) <= 400;
+  if (endpoint && !options.small_talk && !fixed()) {
+    const soft = candidates.filter(e => !e.pinned && !isLesson(e.key) &&
+      e.category !== "constraint" && e.category !== "terminology" && e.key !== "communication_style");
+    try {
+      matches = await matchConditions(soft, options.query, endpoint, fetchImpl);
+    } catch {
+      // Unconfigured, busy or malformed local models must not suppress rule-based results.
+    }
+  }
+  const selected = rankEntries(candidates, options, matches);
+  return { entries: selected, exampleHint: exampleContextHint(entries, options, selected) };
+}
+
+export function selectTaskPreferences(entries: readonly UserProfileEntry[], options: TaskProfileOptions): UserProfileEntry[] {
+  return rankEntries(eligible(entries, options), options);
+}
+
+function rankEntries(entries: readonly UserProfileEntry[], options: TaskProfileOptions, matches?: ReadonlyMap<UserProfileEntry, SemanticMatch>): UserProfileEntry[] {
+  const now = options.now ?? Date.now();
+  const query = options.query.toLowerCase().slice(0, 1200);
   const terms = new Set(tokenizeNormalizedText(query).filter(t => t.length > 1 && !GENERIC.has(t)));
   const coding = options.domain === "domain:open_source" ||
     /代码|编程|脚本|实现|修复|调试|开发|编译|重构|函数|算法示例|单元测试|返回(?:值|空|索引|下标)|\b(?:code|coding|function|snippet|implement(?:ation)?|programming|unit test|debug|refactor|python|rust|typescript)\b/i.test(query) ||
@@ -145,12 +203,9 @@ export function selectTaskPreferences(entries: readonly UserProfileEntry[], opti
       /例子|范例|示例|示范|样例|返回|空值|边界条件|\b(?:example|sample|return|none|null)\b/i.test(query));
   const ranked: Array<{ entry: UserProfileEntry; rank: number; score: number }> = [];
   for (const entry of entries) {
-    if (entry.user_id !== options.user_id || entry.status !== "active" || entry.visibility !== "owner-private" ||
-        !scopes.has(entry.scope) || !isCurrentInterest(entry, now) ||
-        isProfileObservation(entry) || conflictsWithRequest(entry, query)) continue;
     const inDomain = isDomainScope(entry.scope);
-    if (inDomain && options.domain !== entry.scope && !(supplements.includes(entry.scope) && generalAnalogy(entry))) continue;
-    if (options.small_talk && !entry.pinned && entry.category !== "communication" && entry.category !== "constraint") continue;
+    const match = matches?.get(entry);
+    const relevant = match && match.similarity >= 0.58 && match.margin >= 0.09;
     const lesson = isLesson(entry.key);
     if (lesson && (!matchesLesson(entry, query) ||
         (entry.scope.startsWith("ws:") && options.workspaceScope !== entry.scope) ||
@@ -158,10 +213,17 @@ export function selectTaskPreferences(entries: readonly UserProfileEntry[], opti
     const routine = (entry.category === "workflow" && (entry.key.startsWith("routine_") || (!!routineTrigger(entry.value) && !exampleTopic(entry.value)))) ||
       (entry.category === "communication" && /(?:分享|演讲|汇报|讲座|交流会|讨论会)$/.test(routineTrigger(entry.value) ?? ""));
     if (routine && !routineApplies(entry.value, query, entry.label)) continue;
-    const topic = entry.category === "workflow" ? exampleTopic(entry.value)
-      : entry.category === "communication" ? entry.value.match(/^(?:讲解?|解释|讨论)([^，。]{2,30}?)时[，, ]*(?:我)?(?:习惯|喜欢|偏好)?用.+(?:举例|例子|类比)/u)?.[1]
-      : undefined;
-    if (topic && !(GENERIC_CONCEPT.test(topic) ? explains(query) : matchesTerm(query, topic))) continue;
+    const topic = teachingTopic(entry);
+    if (topic) {
+      if (!explains(query)) continue;
+      // An explicit teaching context can be paraphrased. For less similar
+      // matches require a clear lead over both neutral anchors and other cues.
+      if (!GENERIC_CONCEPT.test(topic) && !matchesTerm(query, topic) && !relevant) {
+        if (!match || match.similarity < 0.50 || match.margin < 0.20 ||
+            [...matches!.values()].some(m => m.vector !== match.vector &&
+              m.similarity > match.similarity - 0.10)) continue;
+      }
+    }
     let rank = 0;
     if (entry.pinned) rank = 10;
     else if (entry.category === "constraint") rank = 9;
@@ -177,8 +239,8 @@ export function selectTaskPreferences(entries: readonly UserProfileEntry[], opti
       // 单个通用汉语双字片段（例如“模型”）不足以把整条兴趣带入本轮。
       const matched = overlap.length >= 2 || overlap.some(t => matchesTerm(query, t) &&
         (/^[a-z0-9]/.test(t) || entry.value.trim() === t || entry.value.includes(t + "感兴趣") || query === t));
-      if (!matched && !(entry.category === "workflow" && inDomain)) continue;
-      rank = matched ? 7 : 4;
+      if (!matched && !relevant && !(entry.category === "workflow" && inDomain)) continue;
+      rank = matched ? 7 : relevant ? 6 : 4;
     } else if (entry.category === "coding_style") {
       if (!coding && !inDomain) continue;
       rank = 6;
@@ -186,7 +248,8 @@ export function selectTaskPreferences(entries: readonly UserProfileEntry[], opti
       if (entry.key === "chat_tone" && !options.small_talk && options.domain !== "domain:casual_chat") continue;
       rank = inDomain ? 6 : 5;
     } else if (entry.category === "domain_context") rank = 4;
-    ranked.push({ entry, rank, score: computeEntrySalience(entry, now) });
+    ranked.push({ entry, rank, score: computeEntrySalience(entry, now) +
+      (match ? Math.max(-0.15, Math.min(0.3, match.margin)) : 0) });
   }
   ranked.sort((a, b) => b.rank - a.rank ||
     Number(b.entry.origin === "explicit") - Number(a.entry.origin === "explicit") ||
@@ -194,7 +257,36 @@ export function selectTaskPreferences(entries: readonly UserProfileEntry[], opti
     b.score - a.score || b.entry.updated_at.localeCompare(a.entry.updated_at));
   const chosen = new Map<string, UserProfileEntry>();
   const seen = new Set<string>();
-  for (const { entry } of ranked) {
+  // Diversify only optional candidates of the same priority. Two instructions
+  // sharing a trigger (e.g. examples and analogies) can both be useful.
+  const picked: typeof ranked = [];
+  if (matches?.size) {
+    const remaining = ranked.slice(0, 32);
+    const categories = new Set<string>();
+    while (remaining.length) {
+      const first = remaining[0]!;
+      let best = 0;
+      let bestScore = -Infinity;
+      for (const [i, row] of remaining.entries()) {
+        if (row.rank !== first.rank || row.entry.origin !== first.entry.origin || row.rank >= 8 ||
+            (row.entry.scope === options.domain) !== (first.entry.scope === options.domain)) break;
+        const vector = matches.get(row.entry)?.vector;
+        let redundancy = 0;
+        if (vector) for (const prev of picked) {
+          if (prev.entry.category !== row.entry.category) continue;
+          const other = matches.get(prev.entry)?.vector;
+          if (other) redundancy = Math.max(redundancy, similarity(vector, other));
+        }
+        const value = row.score - 0.22 * redundancy + (categories.has(row.entry.category) ? 0 : 0.12);
+        if (value > bestScore) { bestScore = value; best = i; }
+      }
+      const next = remaining.splice(best, 1)[0]!;
+      picked.push(next);
+      categories.add(next.entry.category);
+    }
+    picked.push(...ranked.slice(32));
+  }
+  for (const { entry } of picked.length ? picked : ranked) {
     const key = `${entry.category}/${entry.key}`;
     const text = preferenceText(entry).toLowerCase().replace(/[。.!！]+$/, "");
     if (entry.key === "behavior_examples" && ranked.some(other => other.entry !== entry && EXAMPLE.test(preferenceText(other.entry)))) continue;
@@ -217,7 +309,7 @@ export function exampleContextHint(
   // The user's chosen analogy or prior explicit background always takes precedence.
   if (/(?:(?<!应)用|拿|结合|以|换成|从)[^，。；：,;:]{1,22}(?:类比|举例|比喻|例子|为例|打比方|角度)|(?:别|不要|不用|不考虑|忽略).{0,10}(?:背景|资料|兴趣|历史)|零基础|没基础|新手|小白|儿童|小学生?|初中生|初学|\b(?:beginner|using|without prior)\b/i.test(query)) return;
   if (selected.some(e => e.category === "domain_context" || e.category === "interest" || exampleTopic(e.value) ||
-      /(?:不要|别|避免|不用).{0,8}(?:类比|比喻|例子|举例)|(?:用|拿|结合|以).{1,16}(?:为例|来举例|来类比)/.test(e.value))) return;
+      /(?:不要|别|避免|不用|不主动).{0,8}(?:类比|比喻|例子|举例|打比方)|(?:用|拿|结合|以).{1,16}(?:为例|来举例|来类比)/.test(e.value))) return;
   if (!selected.some(e => e.category === "communication" && ANALOGY.test(e.value)) &&
       !ANALOGY.test(query)) return;
   const trusted = entries.filter(e => e.user_id === user_id && e.status === "active" && e.visibility === "owner-private" &&
@@ -229,8 +321,11 @@ export function exampleContextHint(
   const topic = corroboratedTopic(knowledge.value, discussion.value, domain, query);
   if (!topic) return;
   const examples = topic.examples ? "（如" + topic.examples + "）" : "";
-  return "本次类比选材建议：用" + topic.label + "里的另一个场景" + examples +
-    "解释这个概念。先说两者怎样对应，再用一句话说清局限。算例和类比各有用途，定量结论要用原式核对。对应牵强时换例子，不推断用户水平。";
+  const worked = QUANTITATIVE_TOPIC.test(query) && selected.some(e => EXAMPLE.test(preferenceText(e)))
+    ? "另给一个简短算例，代入原式核对结果。" : "";
+  return "这次讲解优先从" + topic.label + "中选一个场景" + examples +
+    "做类比。点明两者的对应关系和类比的局限。" + worked +
+    "若关联牵强就放弃这个类比，不推断用户水平。";
 }
 
 /** 外部 Agent 只需可直接使用的偏好，不带来源会话、用户原话摘录或完整导出模板。 */

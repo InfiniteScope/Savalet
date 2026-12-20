@@ -337,6 +337,14 @@ hooks:
 
 启用配置与清单分离保存；关闭插件时 `plugin-host` 同步撤销工具注册与 Hook，插件永远无权修改或关闭 `policy-core` 与 `savalet-security`。
 
+### 本机技能和 MCP 客户端
+
+[扩展管理](../extensions.md)仅供本机直连主人使用，经过策略和审计。下列接口属于 TypeScript 服务层，不改动 Rust IPC。
+
+- `GET /api/admin/extensions` 返回 `entries` 摘要。向同一路径发送 POST，`action` 为 `preview_skill` 时传 `markdown` 和可选的 `references` 文本映射，`discover` 时传 `name` 和 `url`。响应增加 `preview`，有效期五分钟。
+- `grant` 只使用服务端预览的 `id`，要求 `confirm: true`。MCP 还须传非空 `tools` 名称白名单。`show`、`toggle` 和 `remove` 传已保存的 `id`，切换开关另传布尔值 `enabled`。管理动作走 `extension.manage`，请求服务清单走 `mcp.discover`。
+- Work 按本轮权限添加同名策略工具 `skill.read` 和 `mcp.read`。停用时中止连接并撤销该条目。外部内容带 `untrusted: true`，不能作为本地知识库原文或权限依据。工具变化返回 `MCP_REAPPROVAL_REQUIRED`，连接失败返回 `MCP_UNAVAILABLE`，授权撤销返回 `EXTENSION_REVOKED`。
+
 ---
 
 <a id="ipc-v1"></a>
@@ -362,7 +370,7 @@ hooks:
 | `catalog.set_excluded` | `{ visible_scopes, workspace_id, file_id, doc_id, rel_path, excluded }` | `{ excluded, in_catalog }`。由本机主人在界面操作。核对注册的私人工作区、作用域、文件与文档 ID 及相对路径，失配返回 `DOCUMENT_UNAVAILABLE`。移出时撤下索引，保留原件并跨重启跳过该路径。恢复时按原策略增量扫描，`in_catalog` 表示已编目，索引可能仍在进行。解绑目录会清除该目录的排除记录。 |
 | `catalog.summary` | `{ visible_scopes, workspace_id?, include_snapshot?: boolean }` | `{ workspaces: { workspace_id, visibility, file_count, indexed_count }[], source_snapshot? }`。仅统计可见且未删除的记录，按工作区与作用域分组。显式请求指纹时，同一事务内按 `doc_id` 升序将全范围 `doc_id:content_hash` 以 LF 连接（末尾无换行），返回 `sha256:` 加小写十六进制摘要。空作用域返回空数组且无指纹。 |
 | `changes.recent` | `{ visible_scopes, workspace_id?, since?, until?, change_type?, extension?, include_total?, limit }` | `{ changes: ChangeRecord[], pending_count, total?, file_count? }`。按来源时间（缺失用发现时间）筛选 UTC 左闭右开区间，类型和扩展名在截页前过滤。仅在请求统计时返回全部匹配事件数与去重文件数。待索引数仍按可见范围统计。 |
-| `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
+| `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, parent_child_enabled?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
 | `index.configure` | `{ chunking?: ChunkingConfig, workspace_overrides?: WorkspaceIndexOverride[], embedding?: EmbeddingRuntime }` | `{ ok: true, applied_workspaces, embedding?: EmbeddingRuntime }` |
 | `index.embedding_status` | `{ visible_scopes, workspace_id? }` | `{ runtime?: EmbeddingRuntime, workspaces: [{ workspace_id, visibility, compatible, different, unmarked }] }` |
 | `index.slice` | `{ visible_scopes, workspace_id?, doc_id, start_line, end_line }` | `{ evidence: Evidence, total_lines?, truncated, next_cursor? }` |
@@ -373,6 +381,12 @@ hooks:
 ### 命中段与相邻上下文
 
 `index.search` 的 `top_k` 是上限。`adjacent_chunks` 为 1–3 时，在同一文件和版本内按分块顺序向两端取邻居，复核工作区、可见性、索引状态和版本。若同一文件的两个命中展开后行号范围与正文均相同，仅保留排名较高的证据 ID，并从已有候选中递补。部分重叠仍可同时返回，单文档上限对最终保留结果生效。未开启扩展时不合并。Rust 与离线只读适配器使用相同规则。
+
+`parent_child_enabled` 是可选布尔值，默认 `false`。开启后在查询时按工作区、可见范围、文件、版本和章节路径聚合候选。无章节时，按每 8 个连续分块分组。精确词法命中不足时，先汇总同组正文覆盖的不同检索词，再选有实际贡献的子块。保留全局细粒度召回，融合后适度降低同一文档和章节连续占位的权重。纯向量模式只使用候选分散排序，不额外调用向量服务。每条命中仍以实际子块的证据 ID 和原文位置为准，不持久化父块或创建第二套索引。
+
+全局设置 `rag-settings.json` 的 `retrieval` 保存上述开关和 `preference_embedding_enabled`（默认 `true`）。后者仅用于已获准读取的画像偏好，不能作为 `index.search` 的参数或授予新权限。未配置本机向量服务时仍可按规则匹配。外部 Agent 的检索与内置问答共用证据窗口规则，先对相邻内容和命中正文整体脱敏，再按各自预算保留正文和就近上下文。历史文档提纲只在目录和分段读取分别授权时才可直接从多份原文取带行号的章节摘录。
+
+外部 Agent 汇总历史资料时，带单位的字数限制在分句前识别，空格、换行与标点均可分隔输出要求。明确指定年份、逐字引用、多个主题或缩写含义不唯一时，保留原查询。单一主题须由同一权限范围内的目录支持，后续分句中的疑似第二主题也要重新授权检查。每份原文最多读两页，每页不超过 200 行，保留文档 ID、原始行号和片段来源。短片段未用完的显示空间可以分给较长的标题列表，不扩大请求的总字符预算。
 
 ### 本机向量桥
 
@@ -566,7 +580,8 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `POST /api/admin/context-pack/export` | 仅本机直连主人。JSON 提交相同选项（开关用布尔值）和 `target_dir`。设置页同时提交 `preview_hash`，内容变化返回 409 `CONTEXT_PACK_CHANGED`，旧调用方可省略。分区不可用返回 404，同名冲突或改过的旧包返回 409 `CONTEXT_PACK_CONFLICT`。两端均不触发模型生成 |
 | `POST /api/admin/storage/transfer` | 本地直连主人，同源请求或主人令牌。按 `action` 调用 `list`、`inspect`、`backup`、`preview`、`schedule`、`cancel`。来源用绝对 `path`，类别用 `sections` 数组。预览仅返回统计、目录计划及 `token`，提交需携带同一来源、类别和 token。下一次独立启动应用，结果由 `list` 读取。失败返回 400 `TRANSFER_FAILED`。见[数据迁移](../windows-release.md#迁移备份与恢复) |
 | `GET /api/admin/agents/detect` | 本地模式直连主人。返回固定客户端路径与本机配置状态，不检测运行时连接。DSH 的 `deepseek-harness` 指桌面版，`dsh-headless` 指命令行版 |
-| `POST /api/admin/agents/preview`、`/apply` | 同上。选择 `agents`、`install_skill`、`install_mcp`，或用 `preferences: "read" / "remove"` 单独管理 OpenCode 或 DSH 的偏好服务。预览只返回计划写入的 Savalet 片段，设置页提交 `preview_hash` 校验确认前的变更，失配返回 409 `AGENT_CONFIG_CHANGED`。一键接入自动执行预览与提交。逐文件备份和写入，冲突项跳过。计划和结果可用 `notice` 说明保留的自定义技能目录等部分接入情况 |
+| `POST /api/admin/agents/preview`、`/apply` | 同上。按[固定客户端](../agent-connections.md)选择 `agents`、`install_skill`、`install_mcp`，`disconnect: true` 仅撤下选中的工具和技能。或用 `preferences: "read" / "remove"` 独立管理 `prefs`，与 `disconnect` 互斥。预览只展示 Savalet 片段，`action: "remove"` 和 `summary.remove_count` 表示撤回项。提交必传 `preview_hash`，计划变化返回 409 `AGENT_CONFIG_CHANGED`。逐文件备份，冲突跳过，`notice` 说明保留的配置 |
+| `POST /api/admin/agents/skill` | 同上。请求体 `{}`。返回禁止缓存的 `application/zip`，仅包含生成的 `savalet-context/SKILL.md` 和其中的本机命令示例 |
 | `GET /api/admin/annotations` | 可按 `status`、`doc_id`、`kind`、`drift` 过滤。先过滤，再按 `offset`（从 0 开始）、`limit`（1–300，默认 300）分页。返回当前页 `annotations`、匹配数 `total`、`offset`、`limit`，以及不随筛选和翻页变化的可见范围统计 `stats` |
 | `POST /api/admin/annotations/:id/reverify` | WebUI 携带 `If-Match`，值为已查看切片的 `content_version`（带双引号）。原文版本已改变返回 412，无法确认当前版本返回 404。兼容旧客户端省略请求头 |
 

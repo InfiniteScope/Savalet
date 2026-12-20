@@ -33,9 +33,9 @@ pub const LOCAL_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
 /// 用户明确二次确认全量向量化（`code-aware`）时的单文件安全上限，避免异常超大文件无限扣费。
 pub const HARD_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
 // A refresh may keep serving an unchanged snapshot until its atomic replacement.
-const CURRENT_CHUNK: &str = "(f.index_state = 'indexed' OR
-    (f.index_state = 'pending' AND f.indexed_at IS NOT NULL AND f.content_hash = c.content_hash
-     AND f.workspace_id = c.workspace_id AND f.rel_path = c.rel_path))";
+const CURRENT_CHUNK: &str = "f.content_hash = c.content_hash AND f.workspace_id = c.workspace_id
+    AND f.rel_path = c.rel_path AND f.doc_id = c.doc_id
+    AND (f.index_state = 'indexed' OR (f.index_state = 'pending' AND f.indexed_at IS NOT NULL))";
 /// 稠密语义向量（维度 >= 384，如 qwen3-embedding:0.6b 1024d）的最低余弦阈值，抑制库外无关问句假阳性。
 const DENSE_VECTOR_MIN_COSINE: f32 = 0.38;
 
@@ -129,6 +129,8 @@ fn is_fatal_embed_error(err: &IndexError) -> bool {
 pub struct SearchOptions {
     /// 每个命中结果前后各自拼接的相邻分块数（0–3，0 = 关闭）。
     pub adjacent_chunks: u8,
+    /// Aggregate matching passages by section and select relevant children.
+    pub parent_child_enabled: bool,
     /// RRF 混合融合中向量通道相对词法通道的权重（0.1–5.0，1.0 = 均衡）。
     pub rrf_vector_weight: f32,
     /// 向量通道最低余弦相似度阈值（`None` 时稠密向量默认 `0.38`，稀疏哈希默认 `0.0`）。
@@ -143,6 +145,7 @@ impl Default for SearchOptions {
     fn default() -> Self {
         Self {
             adjacent_chunks: 0,
+            parent_child_enabled: false,
             rrf_vector_weight: 1.0,
             vector_min_score: None,
             max_chunks_per_doc: 0,
@@ -155,6 +158,7 @@ impl Default for SearchOptions {
 #[derive(Debug, Clone)]
 struct ChunkRow {
     chunk_id: i64,
+    chunk_index: i64,
     file_id: String,
     doc_id: String,
     start_line: u32,
@@ -166,6 +170,67 @@ struct ChunkRow {
     workspace_id: String,
     content_hash: String,
     visibility: String,
+}
+
+// Parents are virtual. Never mix terms across files, scopes or revisions,
+// even when the index changes between two reads of the candidate window.
+#[derive(Hash, Eq, PartialEq)]
+struct Parent<'a> {
+    file: &'a str,
+    workspace: &'a str,
+    scope: &'a str,
+    version: &'a str,
+    heading: &'a str,
+    group: i64,
+}
+
+impl ChunkRow {
+    fn parent(&self) -> Parent<'_> {
+        let heading = self.heading.trim();
+        Parent {
+            file: &self.file_id,
+            workspace: &self.workspace_id,
+            scope: &self.visibility,
+            version: &self.content_hash,
+            heading,
+            group: if heading.is_empty() { self.chunk_index / 8 } else { 0 },
+        }
+    }
+}
+
+// Pool the distinct high-confidence FTS terms within each parent. A sibling
+// only benefits if it contributes a term itself. Filename matches, repeated
+// headings and duplicate overlap cannot create extra coverage.
+fn parent_support(rows: &[ChunkRow], terms: &[String], bigrams: bool) -> HashMap<i64, usize> {
+    let max_terms = if bigrams { 14 } else { 8 };
+    let mut coverage = HashMap::new();
+    let masks = rows.iter().map(|chunk| {
+        let text = chunk.text.to_lowercase();
+        let mut mask = 0u16;
+        for (i, term) in terms.iter().take(max_terms).enumerate() {
+            if text.contains(term) {
+                mask |= 1 << i;
+            }
+        }
+        *coverage.entry(chunk.parent()).or_insert(0u16) |= mask;
+        mask
+    }).collect::<Vec<_>>();
+    let mut result = HashMap::new();
+    for (row, mask) in rows.iter().zip(masks) {
+        let together = coverage[&row.parent()];
+        let distinct = together.count_ones() as usize;
+        // Unsegmented CJK yields overlapping bigrams. Demand two per child
+        // and 60% of the whole query, so a common word alone cannot qualify.
+        let supported = if bigrams {
+            mask.count_ones() >= 2 && distinct * 5 >= terms.len() * 3
+        } else {
+            mask != 0 && distinct * 2 >= terms.len().min(max_terms)
+        };
+        if supported && together != mask {
+            result.insert(row.chunk_id, distinct);
+        }
+    }
+    result
 }
 
 /// Pin for an indexing pass. Model, cost limits and output identity must
@@ -832,7 +897,7 @@ impl SqliteIndex {
         let mut sql = format!(
             "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                     c.rel_path, c.workspace_id, c.content_hash, f.visibility,
-                    c.file_id, c.heading
+                    c.file_id, c.heading, c.chunk_index
              FROM chunk_fts
              JOIN chunks c ON c.id = chunk_fts.rowid
              JOIN files f ON f.file_id = c.file_id
@@ -1038,7 +1103,7 @@ impl SqliteIndex {
         }
         let mut chunks = snapshot.prepare(
             "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
-                    c.rel_path, c.workspace_id, c.content_hash, f.visibility, c.file_id, c.heading
+                    c.rel_path, c.workspace_id, c.content_hash, f.visibility, c.file_id, c.heading, c.chunk_index
              FROM chunks c JOIN files f ON f.file_id = c.file_id
              WHERE c.id = ?1",
         )?;
@@ -1057,6 +1122,7 @@ impl SqliteIndex {
         relaxed: &RelaxedFtsQuery,
         limit: u32,
         exclude_ids: &HashSet<i64>,
+        hierarchical: bool,
     ) -> Result<Vec<ChunkRow>, IndexError> {
         let fetch_limit = (limit.saturating_mul(3)).clamp(24, 60);
         let mut raw_hits = if let Some(strong_expr) = &relaxed.strong_fts_expr {
@@ -1080,7 +1146,7 @@ impl SqliteIndex {
         let total_terms = relaxed.match_terms.len();
         let ascii = relaxed.match_terms.iter().all(|term| term.is_ascii());
         // 单、双词的英文查询只需一次命中，包含单复数变体。SQL 已按 BM25 排序。
-        if ascii && (1..=2).contains(&total_terms) {
+        if !hierarchical && ascii && (1..=2).contains(&total_terms) {
             return Ok(raw_hits
                 .into_iter()
                 .filter(|hit| !exclude_ids.contains(&hit.chunk_id))
@@ -1096,7 +1162,14 @@ impl SqliteIndex {
             ((total_terms * 35 + 99) / 100).max(3)
         };
 
-        let mut scored: Vec<(usize, usize, usize, ChunkRow)> = Vec::new();
+        let parents = if hierarchical && total_strong >= 2 {
+            parent_support(&raw_hits, &relaxed.strong_terms, false)
+        } else if hierarchical && total_strong == 0 && total_terms >= 5 {
+            parent_support(&raw_hits, &relaxed.match_terms, true)
+        } else {
+            HashMap::new()
+        };
+        let mut scored: Vec<(usize, usize, usize, usize, ChunkRow)> = Vec::new();
         for (bm25_rank, chunk) in raw_hits.into_iter().enumerate() {
             if exclude_ids.contains(&chunk.chunk_id) {
                 continue;
@@ -1127,22 +1200,24 @@ impl SqliteIndex {
                 distinct_hits >= min_matches
             };
 
-            if passes_coverage {
-                scored.push((strong_hits, distinct_hits, bm25_rank, chunk));
+            let parent = parents.get(&chunk.chunk_id).copied().unwrap_or_default();
+            if passes_coverage || parent >= 2 {
+                scored.push((strong_hits.max(parent), strong_hits, distinct_hits, bm25_rank, chunk));
             }
         }
 
         // 长英文查询仍需通过覆盖度门槛，再保留 BM25 的稀有术语权重。
         // 中文及混合文本优先考虑完整词项，避免重叠二元组主导排序。
-        if !ascii {
+        if !ascii || hierarchical {
             scored.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| b.1.cmp(&a.1))
-                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
             });
         }
         scored.truncate(limit as usize);
-        Ok(scored.into_iter().map(|(_, _, _, chunk)| chunk).collect())
+        Ok(scored.into_iter().map(|(_, _, _, _, chunk)| chunk).collect())
     }
 
     /// 向量检索失败时只吞掉“Embedding 服务不可用”这一种可降级错误；
@@ -1226,6 +1301,25 @@ impl SqliteIndex {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.chunk.chunk_id.cmp(&b.0.chunk.chunk_id))
         });
+
+        if options.parent_child_enabled {
+            // Keep the strongest fine-grained match. Apply bounded diminishing
+            // returns rather than a hard one-hit cap to the rest of the page.
+            let mut documents = HashMap::new();
+            let mut sections = HashMap::new();
+            let adjusted = results.iter().map(|(entry, score, _)| {
+                let doc = documents.entry(&entry.chunk.doc_id).or_insert(0usize);
+                let section = sections.entry(entry.chunk.parent()).or_insert(0usize);
+                let penalty = 1.0 + 0.08 * (*doc).min(3) as f32 + 0.05 * (*section).min(3) as f32;
+                *doc += 1;
+                *section += 1;
+                *score / penalty
+            }).collect::<Vec<_>>();
+            for (item, score) in results.iter_mut().zip(adjusted) {
+                item.1 = score;
+            }
+            results.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
 
         // 先保留排名靠前的命中。扩展后完全相同的窗口不重复占名额，
         // 继续从本次召回的候选里递补，绝不因同文档或部分重叠丢掉其他段落。
@@ -1639,14 +1733,16 @@ impl SearchEngine for SqliteIndex {
 
         let top_k = top_k.min(50);
         // Reserve room for other documents before applying the per-document cap.
-        let diversify = options.max_chunks_per_doc > 0 && options.max_chunks_per_doc < top_k;
+        let diversify = options.parent_child_enabled ||
+            (options.max_chunks_per_doc > 0 && options.max_chunks_per_doc < top_k);
         let candidate_limit = (top_k * 3).max(if diversify { 32 } else { 12 });
 
         let run_lexical = |limit: u32| -> Result<Vec<ChunkRow>, IndexError> {
             // 第一阶段：严格短语 AND 词法检索（最高精度）。
             let mut lexical = match build_fts_query(query) {
                 Some(fts_query) => {
-                    self.search_lexical(visible_scopes, workspace_id, &fts_query, limit, options.max_chunks_per_doc.min(top_k))?
+                    let cap = if options.parent_child_enabled { 1 } else { options.max_chunks_per_doc.min(top_k) };
+                    self.search_lexical(visible_scopes, workspace_id, &fts_query, limit, cap)?
                 }
                 None => Vec::new(),
             };
@@ -1662,6 +1758,7 @@ impl SearchEngine for SqliteIndex {
                         &relaxed,
                         needed,
                         &exclude,
+                        options.parent_child_enabled,
                     )?;
                     lexical.extend(extra);
                 }
@@ -2017,6 +2114,7 @@ fn row_to_chunk(row: &Row<'_>) -> Result<ChunkRow, rusqlite::Error> {
         visibility: row.get(9)?,
         file_id: row.get(10)?,
         heading: row.get::<_, String>(11).unwrap_or_default(),
+        chunk_index: row.get(12)?,
     })
 }
 
@@ -2222,6 +2320,41 @@ mod tests {
         std::fs::write(&fixture.article_path, "# Replaced\nnew document").unwrap();
         catalog.scan_workspace_detailed(ws, ScanMode::Full).unwrap();
         assert!(hits().is_empty());
+    }
+
+    #[test]
+    fn parent_terms_recover_separated_children_without_crossing_sections() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let ws = &fixture.public_ws;
+        let index = fixture.index.with_chunking_config(ChunkingConfig {
+            smart_chunk: false, chunk_separator: "---".into(), chunk_overlap_chars: 0,
+            ..Default::default()
+        });
+        write(&ws.root_path.join("options.md"), "prototype\n---\ncrimson\n---\ninterlude\n---\norbit\n---\ncedar");
+        write(&ws.root_path.join("unrelated.md"), "crimson");
+        write(&ws.root_path.join("shipping.md"), "Report\n---\n物流运输\n---\n库存管理\n---\n结算");
+        let pending = fixture.catalog.scan_workspace_detailed(ws, ScanMode::Incremental).unwrap();
+        for file in &pending.changed_files {
+            index.index_file(ws, file).unwrap();
+        }
+        let search = |on| index.search_detailed(
+            &[ws.visibility.clone()], Some(&ws.workspace_id), "crimson orbit cedar",
+            SearchMode::Lexical, 5, &SearchOptions { parent_child_enabled: on, ..Default::default() }
+        ).unwrap().hits;
+        assert!(search(false).is_empty());
+        let page = search(true);
+        assert_eq!(page.len(), 3);
+        assert!(page.iter().all(|ev| ev.locator.path.as_deref() == Some("options.md")));
+        let cjk = index.search_detailed(
+            &[ws.visibility.clone()], Some(&ws.workspace_id), "物流运输库存管理结算",
+            SearchMode::Lexical, 5, &SearchOptions { parent_child_enabled: true, ..Default::default() }
+        ).unwrap().hits;
+        assert_eq!(cjk.len(), 2);
+        assert!(cjk.iter().all(|ev| ev.text.trim() != "结算"));
+        fixture.catalog.conn().unwrap().execute(
+            "UPDATE chunks SET heading = CAST(id AS TEXT) WHERE rel_path = 'options.md'", []
+        ).unwrap();
+        assert!(search(true).is_empty());
     }
 
     #[test]
@@ -3274,6 +3407,7 @@ mod tests {
                 5,
                 &SearchOptions {
                     adjacent_chunks: 1,
+                    parent_child_enabled: false,
                     rrf_vector_weight: 1.5,
                     vector_min_score: None,
                     max_chunks_per_doc: 1,

@@ -22,12 +22,12 @@ const models = [
   ["llm", "大语言模型", "Language models", "llm api key apikey 密钥 模型目录 添加模型 模型连接 接口 服务商 路由 提供商 Ollama DeepSeek Claude Gemini Anthropic OpenAI"],
   ["embedding", "向量模型", "Embedding", "embedding 嵌入 索引 重建 关键词 本地哈希 维度"],
   ["rerank", "重排模型", "Rerank", "rerank 排序"],
-  ["rag", "RAG 参数", "RAG settings", "rag 分块 检索 top-k"],
+  ["rag", "RAG 参数", "RAG settings", "rag 分块 检索 top-k 父子块 语义匹配偏好 偏好向量 embedding parent child"],
   ["recall", "召回测试", "Recall test", "recall test"],
 ] as const;
 
 const interop = [
-  ["local", "本机接入", "Local agents", "MCP CLI 本机接入 本机 Agent 一键接入 自动接入 扫描 检测 重扫 重新扫描 OpenCode Codex DSH Claude Code Kimi Code preferences scan connect"],
+  ["local", "本机接入", "Local agents", "MCP CLI 本机接入 本机 Agent 一键接入 自动接入 扫描 检测 重扫 重新扫描 复制接入提示词 OpenCode Codex DSH Claude Code Kimi Code WorkBuddy Qoder ZCode CodeBuddy Marvis 马维斯 Copilot Kiro preferences scan connect"],
   ["pack", "导出简报", "Export brief", "静态 上下文 镜像 画像 场景 偏好 分区 context pack markdown"],
   ["manual", "手动配置", "Manual setup", "cli skill mcp stdio http 配置 示例 命令"],
 ] as const;
@@ -41,6 +41,7 @@ const panels = [
   ["storage", "locations", "当前数据位置", "Data locations", "数据目录 路径 数据在哪 本地存储 空间 用量 location directory path disk"],
   ["storage", "notes", "默认笔记目录", "Notes folder", "本地笔记 目录 笔记库 文件夹 写入 保存位置 notes folder"],
   ["storage", "transfer", "数据迁移与备份", "Migration and backup", "搬家 备份 恢复 导入 还原 换机 旧版数据 旧数据 恢复备份 开发版 丢失 数据找不到 迁移 备份恢复 backup migration import restore"],
+  ["plugins", "extensions", "技能与 MCP", "Skills and MCP", "技能 导入技能 连接 MCP 服务 Agent Skills SKILL.md MCP Client"],
   ["plugins", "local-notes", "本地文件写入", "Local file writing", "local-notes 笔记插件 写入插件 本地写入 Office Word Excel PPT"],
   ["plugins", "research-agent", "文档研读", "Document review", "长文 研究助手 research"],
   ["plugins", "harness-dock", "系统终端", "System terminal", "PowerShell Shell CLI 桌面终端 终端"],
@@ -80,6 +81,7 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
     ? [{ tab: "general" as const, id, label: language === "en" ? en : zh }] : []) : [];
   const sections = canManage ? panels.flatMap(([tab, id, zh, en, aliases]) => {
     if (id === "transfer" && !local) return [];
+    if (tab === "plugins" && !local && id === "extensions") return [];
     if (tab === "plugins" && !desktop && (id === "harness-dock" || id.startsWith("desktop-"))) return [];
     return matches([zh, en, aliases].join(" ")) ? [{ tab, id, label: language === "en" ? en : zh }] : [];
   }) : [];

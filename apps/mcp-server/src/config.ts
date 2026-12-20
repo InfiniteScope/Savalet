@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
-import { discoverLoopbackEmbeddingEndpoint } from "@savalet/contracts/embedding";
+import { discoverLoopbackEmbeddingEndpoint, readRetrievalPreferences } from "@savalet/contracts/embedding";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { SqliteEmbeddingEndpoint } from "@savalet/contracts";
+import type { RetrievalPreferences, SqliteEmbeddingEndpoint } from "@savalet/contracts";
 
 import { SCOPE_PATTERN } from "./tool-catalog.ts";
 
 export interface McpEnvOptions {
+  retrieval?: RetrievalPreferences;
   ipc_endpoint: string;
   sqlite_path: string;
   embedding: SqliteEmbeddingEndpoint | null;
@@ -177,6 +178,7 @@ export function loadMcpEnvOptions(
       ? resolve(env.SAVALET_SQLITE_PATH.trim())
       : discovered.sqlite_path,
     get embedding() { return discoverLoopbackEmbeddingEndpoint(discovered.data_dir); },
+    get retrieval() { return readRetrievalPreferences(discovered.data_dir); },
     allowed_scopes: scopes.length > 0 ? scopes : ["blog-public"],
     user_id: env.SAVALET_MCP_USER_ID ?? "owner",
     profile_storage_path:

@@ -32,7 +32,7 @@ export function readAgentFile(home: string, target: string): string | null {
 }
 
 export function writeAgentFile(
-  home: string, file: string, before: string | null, content: string, stamp: string,
+  home: string, file: string, before: string | null, content: string | null, stamp: string,
 ): string | undefined {
   function checkVersion() {
     if (fingerprint(readAgentFile(home, file)) !== before) {
@@ -40,6 +40,15 @@ export function writeAgentFile(
     }
   }
   checkVersion();
+  if (content === null) {
+    if (before === null || !file.endsWith(sep + "savalet-context" + sep + "SKILL.md")) {
+      throw new AgentConfigError("无法备份此技能文件。");
+    }
+    const archive = file + ".savalet-bak." + stamp + "." + randomUUID();
+    checkVersion();
+    renameSync(file, archive);
+    return archive;
+  }
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   checkVersion();
   const temp = file + ".savalet-tmp." + randomUUID();

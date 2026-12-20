@@ -122,6 +122,8 @@ export interface WebToolsService {
 export interface RagRetrievalRuntimeConfig {
   top_k: number;
   adjacent_chunks: number;
+  parent_child_enabled?: boolean;
+  preference_embedding_enabled?: boolean;
   search_mode: SearchMode;
   rrf_vector_weight: number;
   vector_min_score: number;
@@ -208,6 +210,8 @@ export interface OrchestratorDeps {
   webTools?: WebToolsService;
   /** 仅允许主人注入已确认的 user_profile；访客路径永远不会读取。 */
   userProfile?: UserProfileService;
+  /** Saved local endpoint only. A remote knowledge model never receives profile text. */
+  profile_embedding?: import("@savalet/contracts").SqliteEmbeddingEndpoint | null;
   /** 由服务端已选择的分区提供，仅在用户画像流程中收窄范围。 */
   selectedProfileScope?: string;
   /** 可选：跨 Agent 知识批注只读查询器（按角色与作用域过滤，附漂移状态）。 */

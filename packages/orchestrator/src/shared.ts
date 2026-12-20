@@ -589,6 +589,8 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   "webTools": "联网检索",
   "userProfile": "读取局部画像",
   "knowledge.search": "检索知识库",
+  "skill.read": "读取技能说明",
+  "mcp.read": "查询已授权的 MCP 服务",
   "knowledge.outline": "读取文档章节大纲",
   "knowledge.slice": "精读原文切片",
   "document.slice": "精读原文切片",

@@ -288,6 +288,8 @@ export async function handleWebSearch(
             query: searchQuery,
             mode: "hybrid",
             top_k: 3,
+            ...(deps.ragConfig?.parent_child_enabled ? { parent_child_enabled: true } : {}),
+            ...(deps.ragConfig?.adjacent_chunks ? { adjacent_chunks: deps.ragConfig.adjacent_chunks } : {}),
           }),
       );
       for (const evidence of Array.isArray(local.hits) ? local.hits : []) {

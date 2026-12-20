@@ -258,7 +258,7 @@ export {
 export { durableStatement, parseRoutine } from "./experiences.ts";
 export { isCurrentInterest, parseInterestStatement } from "./interests.ts";
 export {
-  declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, taskSupplementScopes, type TaskProfileOptions,
+  declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, selectTaskContext, taskSupplementScopes, type TaskProfileOptions,
 } from "./task-profile.ts";
 export {
   buildTombstoneFromEntry,

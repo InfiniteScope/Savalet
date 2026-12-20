@@ -71,6 +71,12 @@ Na próxima vez, posso seguir essa orientação mesmo que prepare a apresentaç�
 
 ## Instalação e primeiros passos
 
+Se o seu agente puder instalar programas neste dispositivo, copie esta mensagem para a conversa.
+
+```text
+Instale o Savalet a partir de https://github.com/InfiniteScope/Savalet ou use a instalação existente. Mantenha minhas configurações, conecte o Savalet ao cliente que você está usando e verifique a conexão. Peça minha autorização antes de acessar arquivos privados ou credenciais.
+```
+
 Baixe o instalador para seu computador no [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases). O aplicativo tem interface em inglês e chinês simplificado. Para seguir as instruções em inglês, selecione **设置 → 外观与语言 → English**. O site e a maioria dos guias estão em chinês.
 
 | Plataforma | Arquitetura | Instalação |

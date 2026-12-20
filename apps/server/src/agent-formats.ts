@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, relative } from "node:path";
+import { applyEdits, modify, parse, visit, type ParseError } from "jsonc-parser";
+import { parse as parseToml } from "smol-toml";
+import { jsonAgentEntry, type LocalAgentId } from "@savalet/contracts/agent-clients";
 import { ManualAgentConfig, AgentConfigError } from "./agent-files.ts";
 
 export type Command = { command: string; args: string[] };
@@ -11,67 +14,144 @@ function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-export function parseAgentJson(raw: string): Record<string, unknown> {
-  if (!raw.trim()) return {};
-  let parsed: unknown;
-  try { parsed = JSON.parse(raw.replace(/^\uFEFF/, "")); }
-  catch { throw new AgentConfigError("现有配置不是合法 JSON，已保留原件。"); }
-  if (!object(parsed)) throw new AgentConfigError("原配置不是 JSON 对象，已保留原件。");
-  return parsed;
+function jsonDocument(raw: string, jsonc: boolean) {
+  const errors: ParseError[] = [];
+  const options = { allowTrailingComma: jsonc, disallowComments: !jsonc };
+  const data: unknown = parse(raw, errors, options);
+  if (errors.length || !object(data)) throw new AgentConfigError("现有配置不是合法 JSON 对象，已保留原件。");
+  // Duplicate keys are ambiguous: the parser and a client may choose different entries.
+  const keys: Set<string>[] = [];
+  const comments: string[] = [];
+  visit(raw, {
+    onObjectBegin: () => { keys.push(new Set()); },
+    onObjectEnd: () => { keys.pop(); },
+    onObjectProperty(key) {
+      const scope = keys.at(-1)!;
+      if (scope.has(key) || key === "__proto__") throw new ManualAgentConfig("配置键有歧义，请手动合并。");
+      scope.add(key);
+    },
+    onComment: (start, length) => { comments.push(raw.slice(start, start + length)); },
+  }, options);
+  return { data, comments };
 }
 
-export function jsonEdit(
-  raw: string, config: Record<string, unknown>, preview: unknown, changed: boolean, present: boolean,
+function objectField(data: Record<string, unknown>, key: string) {
+  const value = data[key];
+  if (value === undefined) return {};
+  if (!object(value)) throw new AgentConfigError(key + " 应为对象，已保留原配置。");
+  return value;
+}
+
+export function hasZcodeServers(raw: string | null) {
+  if (!raw?.trim()) return false;
+  const { data } = jsonDocument(raw.replace(/^\uFEFF/, ""), false);
+  return Object.keys(objectField(objectField(data, "mcp"), "servers")).length > 0;
+}
+
+export function editJsonMcp(
+  id: LocalAgentId, raw: string, spec: Command,
+  options: { preference?: PreferenceChange; alternate?: Command; disconnect?: boolean; jsonc?: boolean } = {},
 ): Edit {
-  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const name = options.preference ? "prefs" : "savalet";
+  const remove = options.disconnect || options.preference === "remove";
   const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
-  return {
-    present, preview: JSON.stringify(preview, null, 2),
-    content: changed ? bom + JSON.stringify(config, null, 2).replace(/\n/g, eol) + eol : raw,
-  };
-}
-
-export function editOpenCode(
-  raw: string, spec: Command, preference?: PreferenceChange, alternate?: Command,
-): Edit {
-  const config = parseAgentJson(raw);
-  if (config.mcp !== undefined && !object(config.mcp)) throw new AgentConfigError("OpenCode 的 mcp 配置格式不符，已保留。");
-  const mcp = config.mcp ?? {};
-  // Keep V1 installations usable. New configs and existing V2 trees use mcp.servers.
-  const v2 = Object.hasOwn(mcp, "servers") || !Object.keys(mcp).length ||
-    Object.keys(mcp).every(key => ["timeout", "disabled", "codemode", "protocol", "pool"].includes(key));
-  const name = preference ? "prefs" : "savalet";
-  if (v2 && (Object.hasOwn(mcp, name) || (mcp.servers !== undefined && !object(mcp.servers)))) {
-    throw new AgentConfigError("OpenCode 的 MCP 配置存在冲突，请手动核对。");
+  const source = raw.trim() ? raw.slice(bom.length) : "{}\n";
+  const jsonc = !!options.jsonc;
+  const { data, comments } = jsonDocument(source, jsonc);
+  let path: string[] = ["mcpServers"];
+  let entry = (cmd: Command) => jsonAgentEntry(id, cmd);
+  if (id === "zcode") path = ["mcp", "servers"];
+  if (id === "opencode") {
+    const mcp = objectField(data, "mcp");
+    // Keep V1 configurations usable. New installs use the V2 server map.
+    const v2 = Object.hasOwn(mcp, "servers") ||
+      Object.keys(mcp).every(key => ["timeout", "disabled", "codemode", "protocol", "pool"].includes(key));
+    if (v2 && Object.hasOwn(mcp, name)) throw new ManualAgentConfig("OpenCode 有两种 MCP 配置，请手动核对。");
+    path = v2 ? ["mcp", "servers"] : ["mcp"];
+    entry = cmd => ({
+      type: "local", command: [cmd.command, ...cmd.args],
+      ...(v2 ? (options.preference ? { codemode: false } : {}) : { enabled: true }),
+    });
   }
-  const servers = v2 ? (object(mcp.servers) ? mcp.servers : {}) : mcp;
-  const entry = (cmd: Command) => ({
-    type: "local", command: [cmd.command, ...cmd.args],
-    ...(v2 ? (preference ? { codemode: false } : {}) : { enabled: true }),
-  });
+  let servers = data;
+  for (const key of path) servers = objectField(servers, key);
   const present = Object.hasOwn(servers, name);
   const desired = entry(spec);
-  const previous = servers[name];
-  const current = isDeepStrictEqual(previous, desired);
-  if (!preference && present && !current &&
-      (!object(previous) || previous.type !== "local" || !Array.isArray(previous.command) ||
-       previous.disabled === true || previous.enabled === false ||
-       Object.keys(previous).some(key => !["command", "type", "enabled", "disabled"].includes(key)))) {
-    throw new ManualAgentConfig("OpenCode 中已有自定义 savalet 服务，请手动合并。");
+  const current = isDeepStrictEqual(servers[name], desired);
+  if (present && !current && !(options.alternate && isDeepStrictEqual(servers[name], entry(options.alternate)))) {
+    throw new ManualAgentConfig("同名 " + name + " 服务配置不同，已保留，请手动合并。");
   }
-  if (preference && present && !current &&
-      !(alternate && isDeepStrictEqual(previous, entry(alternate)))) {
-    throw new ManualAgentConfig("OpenCode 中已有不同的 prefs 配置，已保留。");
+  const location = [...path, name];
+  const preview = JSON.stringify(remove ? { remove: location.join(".") } :
+    location.reduceRight<object>((value, key) => ({ [key]: value }), desired), null, 2);
+  if (remove ? !present : current) return { content: raw, preview, present };
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const next = applyEdits(source, modify(source, location, remove ? undefined : desired, {
+    formattingOptions: { tabSize: 2, insertSpaces: true, eol },
+  }));
+  // Splice only the requested property. Preserve comments, large numeric literals
+  // and unrelated options including any credentials. Never show them in previews.
+  const checked = jsonDocument(next, jsonc);
+  let expected = data;
+  for (const key of path) {
+    const child = objectField(expected, key);
+    expected[key] = child;
+    expected = child;
   }
-  if (preference === "remove") {
-    delete servers.prefs;
-    return jsonEdit(raw, config, { remove: v2 ? "mcp.servers.prefs" : "mcp.prefs" }, present, present);
+  if (remove) delete expected[name];
+  else expected[name] = desired;
+  if (!isDeepStrictEqual(data, checked.data) || !isDeepStrictEqual(comments, checked.comments)) {
+    throw new ManualAgentConfig("无法无损合并配置，请手动处理。");
   }
-  servers[name] = desired;
-  if (v2) mcp.servers = servers;
-  config.mcp = mcp;
-  const preview = { [name]: desired };
-  return jsonEdit(raw, config, { mcp: v2 ? { servers: preview } : preview }, !current, present);
+  return { content: bom + next, preview, present };
+}
+
+export function editCodexToml(raw: string, spec: Command, preferences: boolean, remove: boolean): Edit {
+  const name = preferences ? "prefs" : "savalet";
+  const section = "[mcp_servers." + name + "]";
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const block = [section, "command = " + JSON.stringify(spec.command),
+    "args = " + JSON.stringify(spec.args)].join(eol);
+  const parseTable = (source: string) => {
+    try { return parseToml(source.replace(/^\uFEFF/, "")); }
+    catch { throw new AgentConfigError("Codex 配置无法解析为 TOML，已保留原件。"); }
+  };
+  // Compare parsed tables on both sides, including on Node 22 where the
+  // deep equality helper cannot ignore the table's null prototype.
+  const before: Record<string, unknown> = parseTable(raw);
+  const servers = before.mcp_servers === undefined
+    ? Object.create(null) as Record<string, unknown> : objectField(before, "mcp_servers");
+  const desired = objectField(parseTable(block), "mcp_servers")[name];
+  const present = Object.hasOwn(servers, name);
+  if (present && !isDeepStrictEqual(servers[name], desired)) {
+    throw new ManualAgentConfig("Codex 中已有自定义 " + name + " 服务，请手动合并。");
+  }
+  const preview = remove ? "移除 " + section : block;
+  if (present !== remove) return { content: raw, preview, present };
+  let content: string;
+  if (remove) {
+    // Remove only an exact generated section, never user comments or other tables.
+    const index = raw.indexOf(block);
+    const rest = raw.slice(index + block.length);
+    if (index < 0 || (index > 0 && raw[index - 1] !== "\n") || (rest && !rest.startsWith(eol))) {
+      throw new ManualAgentConfig("Codex 配置已被编辑，请手动移除该服务。");
+    }
+    content = raw.slice(0, index) + rest.slice(eol.length);
+    delete servers[name];
+  } else {
+    const separator = !raw || raw.endsWith(eol + eol) ? "" : raw.endsWith(eol) ? eol : eol + eol;
+    content = raw + separator + block + eol;
+    servers[name] = desired;
+    before.mcp_servers = servers;
+  }
+  const after = parseTable(content);
+  if (remove && Object.keys(servers).length === 0 && !Object.hasOwn(after, "mcp_servers")) {
+    delete before.mcp_servers;
+  }
+  if (!isDeepStrictEqual(after, before)) {
+    throw new ManualAgentConfig("无法单独修改 Codex 服务，请手动处理。");
+  }
+  return { content, preview, present };
 }
 
 function dshMcpLines(cmd: Command, prefs: boolean): string[] {
@@ -105,14 +185,14 @@ function matchesDshEntry(raw: string, expected: string[]): boolean {
 }
 
 export function editDsh(
-  raw: string, options: { skillDir?: string; mcp?: Command; preference?: PreferenceChange; alternate?: Command },
+  raw: string, options: { skillDir?: string; mcp?: Command; preference?: PreferenceChange; alternate?: Command; disconnect?: boolean },
 ): Edit {
   const eol = raw.includes("\r\n") ? "\r\n" : "\n";
   const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
   let content = raw.slice(bom.length);
   const preview: string[] = [];
   let present = false;
-  const remove = options.preference === "remove";
+  const remove = options.disconnect || options.preference === "remove";
   // Append bounded, separately owned list entries. Never parse or run !!js.
   function patch(label: string, body: string[], collision: RegExp, alternate?: string[]) {
     const start = "# Savalet " + label + " begin";
@@ -152,7 +232,7 @@ export function editDsh(
     present ||= existing;
     if (remove) {
       if (existing) content = rest + (visible ? "" : "[]" + eol);
-      preview.push("仅移除 Savalet 管理的 prefs 服务");
+      preview.push("仅移除 Savalet 管理的 " + label + " 配置");
     } else {
       preview.push(intended);
       if (existing) {

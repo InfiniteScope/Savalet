@@ -1,4 +1,4 @@
-import { accessSync, constants, readFileSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 
@@ -52,6 +52,51 @@ function runnable(path: string, windows: boolean): boolean {
   } catch { return false; }
 }
 
+// Desktop installs often don't export a command to PATH. Check actual binaries
+// in the usual app layouts. Never launch a program, read the registry, or walk
+// the home directory. Injected test roots must stay isolated.
+const desktopPrograms = [
+  "Codex", "WorkBuddy", "CodeBuddy", "Qoder", "ZCode", "Marvis", "Mavis",
+  "Kiro", "OpenCode", "Cursor", "Antigravity",
+];
+
+function desktopBinaries(home: string, platform: NodeJS.Platform, isolated: boolean, found: Map<string, string>) {
+  for (const app of desktopPrograms) {
+    const command = app === "CodeBuddy" ? "codebuddy-ide" : app.toLowerCase();
+    if (found.has(command)) continue;
+    const targets: string[] = [];
+    if (platform === "win32") {
+      const roots = [join(home, "AppData/Local/Programs"), join(home, "AppData/Local")];
+      if (!isolated && process.env.ProgramFiles) roots.push(process.env.ProgramFiles);
+      for (const root of roots) {
+        targets.push(join(root, app, app + ".exe"), join(root, "Tencent", app, app + ".exe"));
+      }
+      if (command === "codex") {
+        const bin = join(home, "AppData/Local/OpenAI/Codex/bin");
+        try {
+          if (!lstatSync(bin).isSymbolicLink()) {
+            for (const version of readdirSync(bin, { withFileTypes: true }).slice(0, 64)) {
+              if (version.isDirectory() && /^[a-z0-9.-]+$/i.test(version.name)) {
+                targets.push(join(bin, version.name, "codex.exe"));
+              }
+            }
+          }
+        } catch { /* Not installed in the desktop bundle layout. */ }
+      }
+    } else if (platform === "darwin") {
+      for (const root of [join(home, "Applications"), ...(!isolated ? ["/Applications"] : [])]) {
+        const path = join(root, app + ".app/Contents/MacOS");
+        targets.push(join(path, app), join(path, "Electron"));
+      }
+    } else if (platform === "linux" && !isolated) {
+      const binary = app.toLowerCase();
+      targets.push(join("/opt", app, binary), join("/opt", binary, binary));
+    }
+    const executable = targets.find(path => runnable(path, platform === "win32"));
+    if (executable) found.set(command, executable);
+  }
+}
+
 // Profiles and config folders are not proof that a program is still installed.
 // Scan only immediate PATH entries and known per-user executable directories.
 export function scanCommands(options: CommandScanOptions, known: readonly string[], lookup?: string) {
@@ -69,7 +114,7 @@ export function scanCommands(options: CommandScanOptions, known: readonly string
       "AppData/Local/agy/bin", "AppData/Roaming/npm", "AppData/Local/Microsoft/WinGet/Links"]
       .map(p => join(home, p)) : []),
   ];
-  const names = new Set(known);
+  const names = new Set([...known, "marvis", "mavis"]);
   if (lookup && commandName.test(lookup)) names.add(lookup.toLowerCase());
   const found = new Map<string, string>();
   const visited = new Set<string>();
@@ -96,5 +141,6 @@ export function scanCommands(options: CommandScanOptions, known: readonly string
       if (runnable(full, win)) found.set(name, full);
     }
   }
+  if (!options.search_dirs) desktopBinaries(home, platform, !!options.home_dir, found);
   return found;
 }

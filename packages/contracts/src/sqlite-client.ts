@@ -94,9 +94,9 @@ export interface ResilientSavaletdClientOptions {
 }
 
 // A refresh may keep serving an unchanged snapshot until its atomic replacement.
-const CURRENT_CHUNK = `(f.index_state = 'indexed' OR
-    (f.index_state = 'pending' AND f.indexed_at IS NOT NULL AND f.content_hash = c.content_hash
-     AND f.workspace_id = c.workspace_id AND f.rel_path = c.rel_path))`;
+const CURRENT_CHUNK = `f.content_hash = c.content_hash AND f.workspace_id = c.workspace_id
+    AND f.rel_path = c.rel_path AND f.doc_id = c.doc_id
+    AND (f.index_state = 'indexed' OR (f.index_state = 'pending' AND f.indexed_at IS NOT NULL))`;
 const RRF_K = 60.0;
 const DENSE_VECTOR_MIN_COSINE = 0.28;
 const DEFAULT_MAX_SLICE_LINES = 200;
@@ -481,6 +481,7 @@ async function fetchQueryEmbedding(
 
 interface ChunkRow {
   chunk_id: number;
+  chunk_index: number;
   doc_id: string;
   start_line: number;
   end_line: number;
@@ -504,6 +505,7 @@ interface AdjacentContext {
 function asChunkRow(row: Record<string, unknown>): ChunkRow {
   return {
     chunk_id: Number(row.id ?? 0),
+    chunk_index: Number(row.chunk_index ?? 0),
     doc_id: String(row.doc_id ?? ""),
     start_line: Math.max(1, Number(row.start_line ?? 1)),
     end_line: Math.max(1, Number(row.end_line ?? 1)),
@@ -516,6 +518,35 @@ function asChunkRow(row: Record<string, unknown>): ChunkRow {
     file_id: String(row.file_id ?? ""),
     heading: String(row.heading ?? ""),
   };
+}
+
+// Keep the offline path aligned with savalet-index::store. No duplicated
+// parent text or additional embedding request. Coverage is a set, not a sum.
+function parentKey(chunk: ChunkRow): string {
+  return JSON.stringify([chunk.workspace_id, chunk.visibility, chunk.file_id, chunk.content_hash,
+    chunk.heading.trim() || Math.floor(chunk.chunk_index / 8)]);
+}
+
+function parentSupport(chunks: ChunkRow[], terms: string[], bigrams: boolean): Map<number, number> {
+  const selected = terms.slice(0, bigrams ? 14 : 8);
+  const parents = new Map<string, Set<string>>();
+  const masks = chunks.map(chunk => {
+    const text = chunk.text.toLowerCase();
+    const key = parentKey(chunk);
+    const matches = selected.filter(t => text.includes(t));
+    const pool = parents.get(key) ?? new Set<string>();
+    for (const term of matches) pool.add(term);
+    parents.set(key, pool);
+    return { id: chunk.chunk_id, count: matches.length, pool };
+  });
+  const result = new Map<number, number>();
+  for (const { id, count, pool } of masks) {
+    const supported = bigrams
+      ? count >= 2 && pool.size * 5 >= terms.length * 3
+      : count > 0 && pool.size * 2 >= selected.length;
+    if (supported && pool.size > count) result.set(id, pool.size);
+  }
+  return result;
 }
 
 function trimBeforeLines(
@@ -754,7 +785,7 @@ export function createSqliteReadonlySavaletdClient(
     if (scopes.length === 0 || limit <= 0) return [];
     let sql = `SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                       c.rel_path, c.workspace_id, c.content_hash, f.visibility,
-                      c.file_id, COALESCE(c.heading, '') AS heading
+                      c.file_id, COALESCE(c.heading, '') AS heading, c.chunk_index
                FROM chunk_fts
                JOIN chunks c ON c.id = chunk_fts.rowid
                JOIN files f ON f.file_id = c.file_id
@@ -792,6 +823,7 @@ export function createSqliteReadonlySavaletdClient(
     relaxed: RelaxedSqliteFtsQuery,
     limit: number,
     excludeIds: ReadonlySet<number>,
+    hierarchical: boolean,
   ): ChunkRow[] {
     const fetchLimit = Math.min(60, Math.max(24, limit * 3));
     const rawHits: ChunkRow[] = relaxed.strong_fts_expr
@@ -810,7 +842,12 @@ export function createSqliteReadonlySavaletdClient(
     const minMatches =
       totalTerms <= 2 ? 1 : totalTerms <= 6 ? 2 : Math.max(3, Math.ceil(totalTerms * 0.35));
 
-    const scored: Array<{ strong: number; distinct: number; rank: number; chunk: ChunkRow }> = [];
+    const parents = hierarchical && totalStrong >= 2
+      ? parentSupport(rawHits, relaxed.strong_terms, false)
+      : hierarchical && !totalStrong && totalTerms >= 5
+        ? parentSupport(rawHits, relaxed.match_terms, true)
+        : new Map<number, number>();
+    const scored: Array<{ support: number; strong: number; distinct: number; rank: number; chunk: ChunkRow }> = [];
     rawHits.forEach((chunk, rank) => {
       if (excludeIds.has(chunk.chunk_id)) return;
       const haystack = `${chunk.title}\n${chunk.rel_path}\n${chunk.text}`.toLowerCase();
@@ -826,13 +863,14 @@ export function createSqliteReadonlySavaletdClient(
         (totalStrong >= 2 && strongHits >= 2) ||
         (totalStrong === 1 && strongHits >= 1 && totalTerms <= 4) ||
         distinctHits >= minMatches;
-      if (passes) {
-        scored.push({ strong: strongHits, distinct: distinctHits, rank, chunk });
+      const parent = parents.get(chunk.chunk_id) ?? 0;
+      if (passes || parent >= 2) {
+        scored.push({ support: Math.max(parent, strongHits), strong: strongHits, distinct: distinctHits, rank, chunk });
       }
     });
 
     scored.sort(
-      (a, b) => b.strong - a.strong || b.distinct - a.distinct || a.rank - b.rank,
+      (a, b) => b.support - a.support || b.strong - a.strong || b.distinct - a.distinct || a.rank - b.rank,
     );
     return scored.slice(0, limit).map((item) => item.chunk);
   }
@@ -928,7 +966,7 @@ export function createSqliteReadonlySavaletdClient(
     if (!winners.length) return available ? [] : null;
     const rows = db.prepare(`SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                       c.rel_path, c.workspace_id, c.content_hash, f.visibility,
-                      c.file_id, COALESCE(c.heading, '') AS heading
+                      c.file_id, COALESCE(c.heading, '') AS heading, c.chunk_index
                       FROM chunks c CROSS JOIN files f ON f.file_id = c.file_id
                       CROSS JOIN chunk_vectors v ON v.chunk_id = c.id
                       ${filter.where} AND c.id IN (${placeholders(winners.length)})`)
@@ -1184,12 +1222,13 @@ export function createSqliteReadonlySavaletdClient(
           return { hits: [] };
         }
         const cap = params.max_chunks_per_doc ?? 0;
-        const candidateLimit = Math.max(cap > 0 && cap < topK ? 32 : 12, topK * 3);
+        const hierarchical = params.parent_child_enabled === true;
+        const candidateLimit = Math.max(hierarchical || (cap > 0 && cap < topK) ? 32 : 12, topK * 3);
 
         const execLexical = (): ChunkRow[] => {
           const strictExpr = buildSqliteFtsQuery(query);
           let lexical = strictExpr
-            ? runLexical(db, scopes, params.workspace_id, strictExpr, candidateLimit, Math.min(cap, topK))
+            ? runLexical(db, scopes, params.workspace_id, strictExpr, candidateLimit, hierarchical ? 1 : Math.min(cap, topK))
             : [];
           if (lexical.length < topK) {
             const relaxed = buildSqliteRelaxedFtsQuery(query);
@@ -1203,6 +1242,7 @@ export function createSqliteReadonlySavaletdClient(
                 relaxed,
                 needed,
                 exclude,
+                hierarchical,
               );
               lexical = [...lexical, ...extra];
             }
@@ -1266,6 +1306,20 @@ export function createSqliteReadonlySavaletdClient(
             (a, b) => b.score - a.score || a.entry.chunk.chunk_id - b.entry.chunk.chunk_id,
           );
 
+        if (hierarchical) {
+          const documents = new Map<string, number>();
+          const sections = new Map<string, number>();
+          for (const item of ranked) {
+            const chunk = item.entry.chunk;
+            const key = parentKey(chunk);
+            const doc = documents.get(chunk.doc_id) ?? 0;
+            const section = sections.get(key) ?? 0;
+            item.score /= 1 + 0.08 * Math.min(3, doc) + 0.05 * Math.min(3, section);
+            documents.set(chunk.doc_id, doc + 1);
+            sections.set(key, section + 1);
+          }
+          ranked.sort((a, b) => b.score - a.score);
+        }
         const perDocCap =
           typeof params.max_chunks_per_doc === "number" && params.max_chunks_per_doc > 0
             ? Math.floor(params.max_chunks_per_doc)

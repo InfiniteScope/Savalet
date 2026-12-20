@@ -215,7 +215,7 @@ const NAV_GROUPS: SettingsNavGroup[] = [
         headingKey: "settings.plugins.heading",
         subtitleKey: "settings.plugins.subtitle",
         ownerOnly: true,
-        keywords: "插件 笔记 文件写入 文档研读 研究 批注 终端 验证 脚本 plugin tools hooks research desktop terminal verifier CLI Pi",
+        keywords: "插件 笔记 文件写入 文档研读 研究 批注 终端 验证 脚本 导入 技能 MCP 客户端 SKILL.md skills plugin tools hooks research desktop terminal verifier CLI Pi",
         icon: (s) => <PuzzlePluginIcon width={s} height={s} />,
       },
     ],

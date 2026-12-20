@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { readRetrievalPreferences } from "@savalet/contracts/embedding";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
@@ -45,6 +46,7 @@ import {
   createLlmGateway,
   createOrchestratorDeps,
   createPluginRuntime,
+  createRagSettingsStore,
   confirmCliPatch,
   createSavaletServer,
   createUserProfileService,
@@ -326,9 +328,16 @@ export async function createDefaultCliRuntime(
   const config = loaded.config;
   const ipc = createIpcClient(config);
   const llm = createLlmGateway(config, env);
-  const pluginRuntime = await createPluginRuntime(config, ipc, { cwd });
+  const dataDir = resolve(cwd, config.storage.data_dir);
+  const ragConfig = createRagSettingsStore({ config, env, file_path: join(dataDir, "rag-settings.json") }).resolveRetrieval();
+  const pluginRuntime = await createPluginRuntime(config, ipc, {
+    cwd, retrieval: () => ragConfig,
+  });
   const services = await createDefaultAppServices(config, ipc, llm, cwd, env);
-  const deps = createOrchestratorDeps(config, ipc, pluginRuntime, services, llm);
+  const deps = {
+    ...createOrchestratorDeps(config, ipc, pluginRuntime, services, llm), ragConfig,
+    profile_embedding: ragConfig.preference_embedding_enabled ? discoverLoopbackEmbeddingEndpoint(dataDir) : null,
+  };
   const token = readOwnerToken(config, env);
   const adminBase = options.server_url ?? env.SAVALET_SERVER_URL ?? defaultServerUrl(config);
   const admin = token
@@ -912,6 +921,8 @@ async function commandBrief(
   try {
     const response = await buildContextBrief(
       {
+        retrieval: readRetrievalPreferences(ctx.data_dir),
+        get profile_embedding() { return discoverLoopbackEmbeddingEndpoint(ctx.data_dir); },
         ipc: ctx.ipc,
         allowed_scopes: allowedScopes,
         profile_user: ctx.profile_user,

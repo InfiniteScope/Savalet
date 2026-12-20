@@ -571,6 +571,7 @@ impl Daemon {
                 let params: IndexSearchParams = parse_params(params)?;
                 let options = SearchOptions {
                     adjacent_chunks: params.adjacent_chunks.unwrap_or(0).min(3),
+                    parent_child_enabled: params.parent_child_enabled.unwrap_or(false),
                     rrf_vector_weight: params.rrf_vector_weight.unwrap_or(1.0),
                     vector_min_score: params.vector_min_score,
                     max_chunks_per_doc: params.max_chunks_per_doc.unwrap_or(0),

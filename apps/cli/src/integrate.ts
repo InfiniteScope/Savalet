@@ -7,6 +7,8 @@
  * - 输出可直接粘贴到对应 Harness 的配置文件。
  */
 
+import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet/contracts/agent-clients";
+
 export const INTEGRATE_TARGETS = [
   "opencode",
   "claude-code",
@@ -15,7 +17,8 @@ export const INTEGRATE_TARGETS = [
   "codex",
   "antigravity",
   "hermes",
-  "zcode",
+  ...JSON_AGENT_CLIENTS.map(([id]) => id),
+  "marvis",
 ] as const;
 
 export type IntegrateTarget = (typeof INTEGRATE_TARGETS)[number];
@@ -37,7 +40,8 @@ const TARGET_LABELS: Record<IntegrateTarget, string> = {
   codex: "Codex",
   antigravity: "Antigravity",
   hermes: "Hermes",
-  zcode: "ZCode",
+  ...Object.fromEntries(JSON_AGENT_CLIENTS.map(([id, label]) => [id, label])) as Record<JsonAgentId, string>,
+  marvis: "Marvis",
 };
 
 export interface IntegrateOptions {
@@ -243,22 +247,7 @@ function hermesConfig(transport: IntegrateTransport, endpoint: string): string {
   ].join("\n");
 }
 
-function zcodeConfig(transport: IntegrateTransport, endpoint: string): string {
-  if (transport === "http") {
-    return pretty({
-      mcpServers: {
-        savalet: { url: endpoint, headers: remoteHeaders() },
-      },
-    });
-  }
-  return pretty({
-    mcpServers: {
-      savalet: { command: INTEGRATE_STDIO_COMMAND, args: [] },
-    },
-  });
-}
-
-function kimiCodeConfig(transport: IntegrateTransport, endpoint: string): string {
+function standardJsonConfig(transport: IntegrateTransport, endpoint: string): string {
   if (transport === "http") {
     return pretty({
       mcpServers: {
@@ -305,10 +294,12 @@ const TARGET_SKILL_DIRS: Record<IntegrateTarget, string> = {
   "claude-code": ".claude/skills/savalet-context/SKILL.md",
   "kimi-code": "~/.kimi-code/skills/savalet-context/SKILL.md",
   "deepseek-harness": "<Savalet仓库>/skills（通过 cordis.patch.yml customSkillDirs 挂载）",
-  codex: "~/.codex/skills/savalet-context/SKILL.md",
+  codex: "~/.agents/skills/savalet-context/SKILL.md",
   antigravity: ".agents/skills/savalet-context/SKILL.md（或 ~/.gemini/config/skills/savalet-context/SKILL.md）",
   hermes: "~/.hermes/skills/savalet-context/SKILL.md",
-  zcode: ".zcode/skills/savalet-context/SKILL.md",
+  ...Object.fromEntries(JSON_AGENT_CLIENTS.map(([id, , dir]) =>
+    [id, "~/" + dir + "/skills/savalet-context/SKILL.md"])) as Record<JsonAgentId, string>,
+  marvis: "Marvis 的自定义技能导入入口",
 };
 
 /** 生成单个 Harness 的接入片段；纯函数，不读取任何本地密钥。 */
@@ -365,7 +356,7 @@ export function buildIntegration(
         transport,
         config_path: "~/.kimi-code/mcp.json",
         config_format: "json",
-        config: kimiCodeConfig(transport, endpoint),
+        config: standardJsonConfig(transport, endpoint),
         notes: [
           ...notes,
           "项目级 .kimi-code/mcp.json 需先在目录内运行 kimi 信任工作区（或写入全局 ~/.kimi-code/mcp.json）。",
@@ -414,16 +405,23 @@ export function buildIntegration(
         config: hermesConfig(transport, endpoint),
         notes,
       };
-    case "zcode":
+    case "marvis":
       return {
-        target,
-        label: TARGET_LABELS[target],
-        transport,
-        config_path: ".zcode/mcp.json",
-        config_format: "json",
-        config: zcodeConfig(transport, endpoint),
-        notes,
+        target, label: TARGET_LABELS[target], transport,
+        config_path: "Marvis 的自定义 MCP 设置",
+        config_format: "json", config: standardJsonConfig(transport, endpoint),
+        notes: [...notes, "在 Marvis 内导入。可从 Savalet 跨端接入页复制含本机路径的配置。"],
       };
+    default: {
+      const [, label, dir, file] = JSON_AGENT_CLIENTS.find(([id]) => id === target)!;
+      const spec = transport === "http"
+        ? { url: endpoint, headers: remoteHeaders() }
+        : { command: INTEGRATE_STDIO_COMMAND, args: [] };
+      return {
+        target, label, transport, config_path: "~/" + dir + "/" + file,
+        config_format: "json", config: pretty(jsonAgentSnippet(target, spec)), notes,
+      };
+    }
   }
 }
 

@@ -218,3 +218,7 @@ pnpm --filter @savalet/eval baseline
 - 新增评测用例时，必须同时提供可机判的 `expected` 字段，并在 `run-benchmark-data.test.ts` 中能通过锚点/路径校验。
 - 更新 InfBlog 快照时，保留 `doc_id` 与 `rel_path` 稳定；若必须改名，同步更新 `benchmark-v1.json` 的所有引用。
 - 不得把真实密钥、真实个人隐私或服务器凭证写入本目录。
+
+### 本机偏好匹配对照
+
+启动本机 Ollama 并准备好 `qwen3-embedding:0.6b` 后运行 `node eval/runners/run-preference-recall.ts`，也可以在命令末尾指定其他已安装的模型名。脚本只向本机 11434 端口发送合成问题和示例偏好，分别记录规则匹配和开启向量辅助后的命中、误选、成功请求数和中位耗时。6 个改写题检查语义召回，另 10 题覆盖相近主题、明确拒绝个性化和非讲解任务。小样本只用于发现退化，不能代表实际用户命中率。

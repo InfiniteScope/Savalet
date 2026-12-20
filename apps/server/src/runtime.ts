@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import type { RequestContext, SavaletdClient, ToolCall, ToolResult } from "@savalet/contracts";
+import type { RequestContext, RetrievalPreferences, SavaletdClient, ToolCall, ToolResult } from "@savalet/contracts";
 import { createCoreClient, createHttpSavaletdClient, type CoreClient } from "@savalet/contracts";
 import { AuditTrail, effectiveVisibleScopes } from "@savalet/policy-core";
 import {
@@ -39,6 +39,7 @@ import { createWorkspaceTools } from "./workspace-tools.ts";
  */
 
 export interface PluginRuntimeOptions {
+  retrieval?: () => RetrievalPreferences;
   cwd?: string;
   desktop_host?: boolean;
   plugin_settings?: PluginSettingsStore;
@@ -224,7 +225,13 @@ export async function createPluginRuntime(
     max_content_chars: 2400,
     max_items: 20,
   });
-  const coreTools = [...createCoreToolAdapters(ipc, { evidence_text_chars: 1600 }), ...createWorkspaceTools(config, ipc, options.cwd)];
+  const coreTools = [
+    ...createCoreToolAdapters(ipc, {
+      evidence_text_chars: 1600,
+      ...(options.retrieval ? { retrieval: options.retrieval } : {}),
+    }),
+    ...createWorkspaceTools(config, ipc, options.cwd),
+  ];
   const reserved = new Set<string>();
   for (const tool of coreTools) {
     tools.register(tool);

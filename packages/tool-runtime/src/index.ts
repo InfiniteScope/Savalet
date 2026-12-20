@@ -7,13 +7,17 @@ import {
   type Evidence,
   type FileRecord,
   type RequestContext,
+  type RetrievalPreferences,
   type SavaletdClient,
   type ToolCall,
   type ToolResult,
 } from "@savalet/contracts";
 import {
+  distinctEvidenceWindows,
   effectiveVisibleScopes,
   evaluatePolicy,
+  evidenceWindow,
+  redactedEvidenceParts,
   redactText,
   redactToolResult,
   type AuditTrail,
@@ -503,6 +507,7 @@ export class ToolRuntime {
 // ---------- 内置核心只读工具适配器 ----------
 
 export interface CoreToolOptions {
+  retrieval?: () => RetrievalPreferences;
   /** 单条证据正文返回给模型前的最大字符数。 */
   evidence_text_chars?: number;
   catalog_page_size?: number;
@@ -528,16 +533,20 @@ function isUsableEvidence(value: unknown): value is Evidence {
   );
 }
 
-function compactEvidence(evidence: Evidence, maxChars: number): CompactEvidenceResult {
-  const rawText = typeof evidence.text === "string" ? evidence.text : "";
+function compactEvidence(evidence: Evidence, maxChars: number, query: string): CompactEvidenceResult {
+  // Do not emit raw neighbours alongside their redacted, budgeted rendering.
+  const { context_before, context_after, context_start_line, context_end_line, ...core } = evidence;
+  const hasContext = context_before || context_after;
+  const rawText = hasContext ? redactedEvidenceParts(evidence)[1] : (evidence.text ?? "");
   const kept = rawText.length > maxChars ? rawText.slice(0, maxChars) : rawText;
   const textTruncated = rawText.length > maxChars;
   return {
     evidence: {
-      ...evidence,
+      ...core,
       title: typeof evidence.title === "string" ? evidence.title : "",
       locator: isRecord(evidence.locator) ? evidence.locator : {},
-      text: textTruncated ? `${kept}${TRUNCATION_MARKER}` : kept,
+      text: textTruncated ? `${kept}${TRUNCATION_MARKER}` :
+        hasContext ? evidenceWindow(evidence, query, maxChars).text : kept,
     },
     text_truncated: textTruncated,
     // A hit can start in the middle of a line. Re-read the line that
@@ -804,8 +813,11 @@ export function createCoreToolAdapters(
             ? args.mode
             : "hybrid";
         const topK = integerOrDefault(args.top_k, 5);
+        const retrieval = options.retrieval?.();
         const result = await ipc.searchIndex({
           visible_scopes: scopes,
+          ...(retrieval?.parent_child_enabled ? { parent_child_enabled: true } : {}),
+          ...(retrieval?.adjacent_chunks ? { adjacent_chunks: retrieval.adjacent_chunks } : {}),
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
           query,
           mode,
@@ -817,7 +829,7 @@ export function createCoreToolAdapters(
           .filter((evidence) => evidence.source_type !== "web")
           .filter((evidence) => scopes.includes(evidence.visibility) && (!workspaceId || evidence.locator?.workspace_id === workspaceId));
         const chars = Math.min(maxEvidenceChars, limits?.max_content_chars ?? Infinity);
-        const compacted = usable.map((evidence) => compactEvidence(evidence, chars));
+        const compacted = distinctEvidenceWindows(usable).map((evidence) => compactEvidence(evidence, chars, query));
         let nextCursor: string | undefined;
         const firstTruncated = compacted.find((item) => item.text_truncated);
         if (firstTruncated) {

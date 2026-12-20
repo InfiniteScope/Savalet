@@ -71,6 +71,12 @@
 
 ## 安裝與入門
 
+如果你的 Agent 可以操作這台電腦，請複製以下內容給它。
+
+```text
+請從 https://github.com/InfiniteScope/Savalet 安裝 Savalet，若已安裝就沿用。保留現有設定，將 Savalet 接到你目前的用戶端並確認連線。存取私人資料或金鑰前，請先徵得我的同意。
+```
+
 從 [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases) 下載適合你電腦的安裝檔。介面支援簡體中文和英文，可以在「设置 → 外观与语言」切換。下方步驟沿用簡體中文介面的按鈕名稱。
 
 | 平台 | 處理器架構 | 安裝方式 |

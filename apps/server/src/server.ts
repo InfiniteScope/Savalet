@@ -101,6 +101,7 @@ import {
   type NotePatchArgs,
   type ResearchAgentServices,
 } from "@savalet/plugin-research-agent";
+import { discoverLoopbackEmbeddingEndpoint } from "@savalet/contracts/embedding";
 import {
   createContextBriefHttpHandler,
   createMcpHttpHandler,
@@ -172,6 +173,9 @@ import {
   findOfficialPlugin,
   listAdminPlugins,
 } from "./plugin-settings.ts";
+import { ExtensionStore } from "./extensions/store.ts";
+import { ExtensionError } from "./extensions/mcp.ts";
+import { withExtensions } from "./extensions/tools.ts";
 import { KnowledgeOrgError, createKnowledgeOrgStore } from "./knowledge-org.ts";
 import { createChatFeedbackStore, isChatFeedbackReason, type ChatFeedbackItem } from "./feedback-store.ts";
 import {
@@ -236,6 +240,7 @@ import {
   applyLocalAgentInstall,
   detectLocalAgents,
   scanLocalClients,
+  portableAgentSkill,
   previewLocalAgentInstall,
   SUPPORTED_LOCAL_AGENT_IDS,
   type AgentInstallRequest,
@@ -691,6 +696,14 @@ const DEFAULT_NOTES_REQUIRED_MESSAGE =
 function hasProxyHeaders(req: IncomingMessage): boolean {
   return Object.keys(req.headers).some((header) =>
     header === "forwarded" || header === "x-real-ip" || header.startsWith("x-forwarded-"));
+}
+
+// A bearer token authenticates the owner, not the device. Local extension
+// management and dispatch also require a direct request to the loopback host.
+function isLocalExtensionRequest(req: IncomingMessage): boolean {
+  return isDirectLoopback(req) && !hasProxyHeaders(req) && isSameOriginStateChange(req) &&
+    /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host ?? "") &&
+    !["via", "cf-connecting-ip", "true-client-ip", "x-original-host"].some(name => Object.hasOwn(req.headers, name));
 }
 
 
@@ -1173,6 +1186,7 @@ export async function createSavaletServer(
     options.runtime ??
     (await createPluginRuntime(config, options.ipc, {
       cwd,
+      retrieval: () => ragSettings.resolveRetrieval(),
       desktop_host: isDesktopHost,
       ...(options.audit ? { audit: options.audit } : {}),
       now: clock,
@@ -1204,6 +1218,7 @@ export async function createSavaletServer(
     data_dir: resolvedDataDir, storage_path: options.chat_feedback_path, now: clock,
   });
   const isIsolatedTestDataDir = isNodeTest && !insideTestDirectory(resolvedDataDir, sysTmp);
+  const extensions = deployment.mode === "local" && !isIsolatedTestDataDir ? new ExtensionStore(resolvedDataDir) : undefined;
   const offline = deployment.mode === "local" && !isIsolatedTestDataDir
     ? new OfflineTranslation(resolvedDataDir, config.web_tools) : undefined;
   let discovery: Discovery | undefined;
@@ -2478,7 +2493,11 @@ export async function createSavaletServer(
     const capturing = new ApprovalCapturingRuntime(turnTools, (workspaceId) => noteScopeForWorkspace(config, workspaceId));
     const permittedTools =
       permissionMode === "read_only" ? new ReadOnlyToolRuntime(capturing) : capturing;
-    const effectiveTools = followUp ? new FileFollowUpRuntime(permittedTools, followUp) : permittedTools;
+    const effectiveTools = followUp ? new FileFollowUpRuntime(permittedTools, followUp)
+      : extensions && owner && interactionMode === "work" && permissionMode !== "auto_write" &&
+        isLocalExtensionRequest(req)
+        ? withExtensions(permittedTools, extensions, ctx, activeAudit, message, turnAbort.signal)
+        : permittedTools;
     const activeBaseLlm =
       options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : baseDeps.llm);
     let effectiveLlm: LlmGateway | undefined = activeBaseLlm;
@@ -2658,6 +2677,8 @@ export async function createSavaletServer(
           }
         : {}),
       ragConfig: effectiveRagConfig,
+      profile_embedding: effectiveRagConfig.preference_embedding_enabled === false
+        ? null : discoverLoopbackEmbeddingEndpoint(resolvedDataDir),
       ...(activeRerankExecutor ? { rerank: activeRerankExecutor } : {}),
       tools: effectiveTools,
       signal: turnAbort.signal,
@@ -3876,6 +3897,36 @@ export async function createSavaletServer(
   async function handleAdminRequest(
     req: IncomingMessage, res: ServerResponse, url: URL, path: string,
   ): Promise<void> {
+    if (path === "/api/admin/extensions") {
+      if (!extensions || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
+      if (req.method !== "GET" && req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      let input: Record<string, unknown> = {};
+      if (req.method === "POST") {
+        const body = await readJsonBody(req, 360 * 1024);
+        if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        input = body.value;
+      }
+      const ctx = ownerContext({}, "");
+      const action = input.action === "discover" ? "mcp.discover" : "extension.manage";
+      const target = { owner_only: true, ...(typeof input.action === "string" ? { action: input.action } : {}),
+        ...(typeof input.id === "string" && /^[\da-f-]{36}$/.test(input.id) ? { entry_id: input.id } : {}) };
+      const decision = evaluatePolicy(ctx, action, target);
+      activeAudit.record(ctx, action, target, decision);
+      if (!decision.allowed) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      if (action === "mcp.discover" && !rateLimiter.check("extension:discover", now()).allowed) {
+        return sendFailure(res, 429, "RATE_LIMITED");
+      }
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      res.once("close", stop);
+      try {
+        return sendJson(res, 200, await extensions.manage(input, controller.signal));
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ExtensionError) return sendFailure(res, 400, error.message);
+        return sendFailure(res, 500, "EXTENSION_STORE_FAILED");
+      } finally { res.off("close", stop); }
+    }
     if (path === "/api/admin/translation") {
       if (!offline || hasForwardedHeaders(req) || !isDirectLoopback(req)) return sendFailure(res, 403, "LOCAL_ONLY");
       if (req.method === "GET") return sendJson(res, 200, offline.status());
@@ -7558,6 +7609,7 @@ export async function createSavaletServer(
     // ---------- 一键扫描并无损接入本机 Agent 向导（D025 · 仅本地版可用） ----------
     if (
       path === "/api/admin/agents/detect" ||
+      path === "/api/admin/agents/skill" ||
       path === "/api/admin/agents/preview" ||
       path === "/api/admin/agents/apply"
     ) {
@@ -7588,15 +7640,27 @@ export async function createSavaletServer(
         sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         return;
       }
+      if (path === "/api/admin/agents/skill") {
+        const archive = await portableAgentSkill(installerOpts);
+        res.writeHead(200, securityHeaders({
+          "Cache-Control": "no-store",
+          "Content-Type": "application/zip",
+          "Content-Disposition": 'attachment; filename="savalet-context.zip"',
+          "Content-Length": String(archive.length),
+        }));
+        res.end(archive);
+        return;
+      }
       const rawAgents = Array.isArray(body.value.agents) ? body.value.agents : [];
       const agents = rawAgents.filter(
         (id): id is LocalAgentId =>
           typeof id === "string" && (SUPPORTED_LOCAL_AGENT_IDS as readonly string[]).includes(id),
       );
-      const { preferences, install_skill, install_mcp, preview_hash } = body.value;
+      const { preferences, install_skill, install_mcp, disconnect, preview_hash } = body.value;
       if (agents.length === 0 || agents.length !== rawAgents.length ||
           (preferences !== undefined && preferences !== "read" && preferences !== "remove") ||
-          (preferences && agents.some(id => !["opencode", "deepseek-harness", "dsh-headless"].includes(id))) ||
+          (disconnect !== undefined && (typeof disconnect !== "boolean" || preferences !== undefined)) ||
+          (path === "/api/admin/agents/apply" && !preview_hash) ||
           (install_skill !== undefined && typeof install_skill !== "boolean") ||
           (install_mcp !== undefined && typeof install_mcp !== "boolean") ||
           (preview_hash !== undefined && (typeof preview_hash !== "string" || !/^[0-9a-f]{64}$/.test(preview_hash)))) {
@@ -7611,6 +7675,7 @@ export async function createSavaletServer(
       }
       const request: AgentInstallRequest = {
         agents, install_skill: installSkill, install_mcp: installMcp,
+        ...(disconnect ? { disconnect: true } : {}),
         ...(preferences ? { preferences } : {}),
         ...(preview_hash ? { preview_hash } : {}),
       };
@@ -7629,6 +7694,7 @@ export async function createSavaletServer(
         agents,
         install_skill: installSkill,
         install_mcp: installMcp,
+        disconnect,
         preferences,
         ...result.summary,
       });
@@ -7780,6 +7846,7 @@ export async function createSavaletServer(
           mode: effectiveParams.search_mode,
           top_k: fetchTopK,
           adjacent_chunks: effectiveParams.adjacent_chunks,
+          parent_child_enabled: effectiveParams.parent_child_enabled,
           rrf_vector_weight: effectiveParams.rrf_vector_weight,
           vector_min_score: effectiveParams.vector_min_score,
           max_chunks_per_doc: effectiveParams.max_chunks_per_doc,
@@ -7874,6 +7941,8 @@ export async function createSavaletServer(
   }
 
   const mcpHttpHandler = createMcpHttpHandler({
+    get profile_embedding() { return discoverLoopbackEmbeddingEndpoint(resolvedDataDir); },
+    get retrieval() { return ragSettings.resolveRetrieval(); },
     ipc: options.ipc,
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),
     annotations: annotationStore,
@@ -7895,6 +7964,8 @@ export async function createSavaletServer(
   });
 
   const contextBriefHttpHandler = createContextBriefHttpHandler({
+    get profile_embedding() { return discoverLoopbackEmbeddingEndpoint(resolvedDataDir); },
+    get retrieval() { return ragSettings.resolveRetrieval(); },
     ipc: options.ipc,
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),
     annotations: annotationStore,

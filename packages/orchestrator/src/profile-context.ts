@@ -13,7 +13,9 @@ import {
   extractDomainContextCandidates,
   extractTerminologyCandidates,
   formatPromptProfileSnapshot,
-  selectTaskPreferences,
+  declinesTaskProfile,
+  selectTaskContext,
+  taskSupplementScopes,
   isDomainScope,
   normalizeProfileScopeInput,
   parsePersonalStatement,
@@ -386,7 +388,7 @@ export async function loadOwnerProfileContext(
   warnings: string[],
   casual = false,
 ): Promise<LoadedOwnerProfileContext> {
-  if (ctx?.viewer?.role !== "owner" || !deps.userProfile) {
+  if (ctx?.viewer?.role !== "owner" || !deps.userProfile || declinesTaskProfile(ctx.message)) {
     return EMPTY_OWNER_PROFILE_CONTEXT;
   }
   ctx = profileContext(ctx, deps);
@@ -398,18 +400,23 @@ export async function loadOwnerProfileContext(
     activeDomain && !baseFilter.includes(activeDomain)
       ? [...baseFilter, activeDomain]
       : baseFilter;
+  if (!smallTalk) {
+    for (const scope of taskSupplementScopes(ctx.message, activeDomain)) {
+      if (!scopeFilter.includes(scope) && evaluatePolicy(ctx, "profile.user.read", { scope }).allowed) scopeFilter.push(scope);
+    }
+  }
 
   try {
-    const visibleEntries = await traceStep(
+    const { entries: visibleEntries, exampleHint } = await traceStep(
       deps,
       {
         tool_name: "userProfile",
         label: "读取局部画像",
         summary: `作用域：${scopeFilter.join(" + ")}`,
         result_summary: (value) =>
-          `本轮选用 ${value.length} 条偏好`,
+          `本轮选用 ${value.entries.length} 条偏好`,
         preview: (value) =>
-          value
+          value.entries
             .slice(0, 3)
             .map((entry) => `[${entry.category}] ${entry.label ?? entry.key}`)
             .join("\n"),
@@ -420,10 +427,11 @@ export async function loadOwnerProfileContext(
           include_drafts: false,
           omit_markdown: true,
         });
-        return selectTaskPreferences(exported.entries, {
+        return selectTaskContext(exported.entries, {
           user_id: ctx.viewer.user_id, query: ctx.message, scopes: scopeFilter,
           domain: activeDomain, small_talk: smallTalk, workspaceScope: resolveWorkspaceScope(ctx), now: deps.now?.(),
-        });
+          allowTaskContext: !smallTalk,
+        }, deps.ragConfig?.preference_embedding_enabled === false ? null : deps.profile_embedding);
       },
     );
     if (visibleEntries.length === 0) {
@@ -457,7 +465,7 @@ export async function loadOwnerProfileContext(
     const snapshot = { ...cached.snapshot, active_aliases: cached.snapshot.active_aliases.map(pair => ({ ...pair })) };
     return {
       core_prefix: cached.core_block ? [cached.core_block] : [],
-      domain_suffix: cached.domain_block ? [cached.domain_block] : [],
+      domain_suffix: [...(cached.domain_block ? [cached.domain_block] : []), ...(exampleHint ? [redactText(exampleHint)] : [])],
       active_aliases: snapshot.active_aliases,
       active_domain: activeDomain,
       snapshot,

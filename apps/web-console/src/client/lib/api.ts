@@ -1303,6 +1303,23 @@ export async function updateSessionSettings(
   );
 }
 
+interface ExtensionBase { id: string; enabled: boolean; name: string }
+export type LocalExtension = ExtensionBase & (
+  | { kind: "skill"; description: string; references: string[]; body?: string; files?: Record<string, string> }
+  | { kind: "mcp"; url: string; readers: Array<{ name: string; description: string; field: string | null }> }
+);
+export type ExtensionAction =
+  | { action: "preview_skill"; markdown: string; references: Record<string, string> }
+  | { action: "discover"; name: string; url: string }
+  | { action: "grant"; id: string; confirm: true; tools: string[] }
+  | { action: "show" | "remove"; id: string }
+  | { action: "toggle"; id: string; enabled: boolean };
+
+export function localExtensions(action?: ExtensionAction, signal?: AbortSignal):
+    Promise<{ entries: LocalExtension[]; preview?: LocalExtension }> {
+  return requestJson("/api/admin/extensions", action ? { method: "POST", body: JSON.stringify(action), signal } : { signal });
+}
+
 export function fetchAdminPlugins(signal?: AbortSignal): Promise<AdminPluginsPayload> {
   return requestJson("/api/admin/plugins", { signal });
 }
@@ -2251,6 +2268,14 @@ export async function detectLocalAgentsApi(command = ""): Promise<{
   stdio: { command: string; args: string[] };
 }> {
   return requestJson("/api/admin/agents/detect" + (command ? "?command=" + encodeURIComponent(command) : ""));
+}
+
+export async function exportLocalAgentSkill(): Promise<Blob> {
+  const response = await rawRequest("/api/admin/agents/skill", { method: "POST", body: "{}" });
+  if (!response.ok || response.headers.get("content-type") !== "application/zip") {
+    throw new Error("无法生成本机技能包");
+  }
+  return response.blob();
 }
 
 export async function previewLocalAgentInstallApi(input: AgentInstallRequest): Promise<AgentInstallPreview> {

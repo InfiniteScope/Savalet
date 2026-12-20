@@ -40,8 +40,10 @@ export const PLUGIN_HOOK_EVENTS = [
 export type PluginHookEvent = (typeof PLUGIN_HOOK_EVENTS)[number];
 
 const ALLOWED_HOOK_EVENTS: ReadonlySet<string> = new Set(PLUGIN_HOOK_EVENTS);
-const FORBIDDEN_TOOL_ACTIONS: ReadonlySet<string> = new Set(["file.delete", "shell.exec"]);
-const FORBIDDEN_TOOL_PREFIXES: readonly string[] = ["policy.", "audit.", "security.", "core."];
+const FORBIDDEN_TOOL_ACTIONS: ReadonlySet<string> = new Set([
+  "file.delete", "shell.exec", "mcp.read", "mcp.discover", "skill.read", "extension.manage",
+]);
+const FORBIDDEN_TOOL_PREFIXES: readonly string[] = ["policy.", "audit.", "security.", "core.", "mcp.", "skill."];
 
 /** 核心始终提供的服务名。插件只能读取，不可能关闭。 */
 const CORE_SERVICE_NAMES: ReadonlySet<string> = new Set(["policy_core", "audit_log"]);

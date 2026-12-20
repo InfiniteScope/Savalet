@@ -471,6 +471,7 @@ export async function handleLocalRag(
           mode: effectiveMode,
           top_k: fetchTopK,
           ...(effectiveAdjacent > 0 ? { adjacent_chunks: effectiveAdjacent } : {}),
+          ...(ragCfg?.parent_child_enabled ? { parent_child_enabled: true } : {}),
           ...(typeof effectiveVectorWeight === "number"
             ? { rrf_vector_weight: effectiveVectorWeight }
             : {}),

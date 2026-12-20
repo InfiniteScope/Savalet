@@ -1,6 +1,7 @@
-import { behaviorSuggestions, excludedFeedback, observeStyle } from "./behavior.ts";
+import { behaviorChange, behaviorSuggestions, excludedFeedback, observeStyle } from "./behavior.ts";
 import type { ConversationProfileSource } from "./index.ts";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { statSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -748,7 +749,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       if (existing && (external || isLesson(key)) &&
           (existing.origin === "explicit" || existing.pinned || existing.status === "draft")) return { ...existing };
       const isPractice = key.startsWith("behavior_") || isLesson(key) || key.startsWith("routine_") || key === "explanation_focus" || key === "domain_communication_style";
-      if (existing && sourceSessionId === "conversation_synthesis" && isPractice &&
+      const reversal = existing && existing.origin === "inferred" && !existing.pinned &&
+        existing.evidence.source_session_id === "conversation_synthesis" && behaviorChange(key, existing.value, value);
+      if (existing && sourceSessionId === "conversation_synthesis" && isPractice && !reversal &&
           (existing.value !== value || existing.evidence.source_session_id !== sourceSessionId)) return { ...existing };
       const candDim = detectExclusiveDimension({ category, key, value, meta });
       const isBatchResync = sourceSessionId === "knowledge_synthesis" || sourceSessionId === "conversation_synthesis";
@@ -899,8 +902,8 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       }
 
       const previousDim = existing && detectExclusiveDimension(existing);
-      const switched = existing?.status === "draft" && candDim && previousDim &&
-        candDim.group === previousDim.group && candDim.pole !== previousDim.pole;
+      const switched = existing?.status === "draft" && (reversal || (candDim && previousDim &&
+        candDim.group === previousDim.group && candDim.pole !== previousDim.pole));
       const mergedSessions = uniqueStrings([
         ...(switched ? [] : existing?.session_ids ?? []),
         ...(Array.isArray(input.session_ids) ? input.session_ids : []),
@@ -908,10 +911,6 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       ]).slice(-12);
 
       const prevObs = switched ? 0 : existing?.observation_count ?? 0;
-      if (existing && isBatchResync && key.startsWith("behavior_") && existing.value === value &&
-          (input.observation_count ?? 1) <= prevObs && mergedSessions.every(id => existing.session_ids?.includes(id))) {
-        return { ...existing };
-      }
       if (existing && !isBatchResync && isCurrentInterest(existing, Date.parse(timestamp)) &&
           existing.evidence.source_session_id === sourceSessionId &&
           existing.evidence.excerpt === excerpt && existing.value === value && existing.category === category) {
@@ -948,6 +947,10 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           updated_at: timestamp,
           visibility: "owner-private",
         };
+        // Re-reading the same evidence must not make a stale draft look recent.
+        if (isBatchResync && isDeepStrictEqual(updated, { ...existing, last_seen_at: timestamp, updated_at: timestamp })) {
+          return { ...existing };
+        }
         entries = (entries ?? []).map((entry) =>
           entry.entry_id === existing.entry_id ? updated : entry,
         );
@@ -1751,6 +1754,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       privateSources.length > 0
         ? `基于私有知识库（${privateSources.map((s) => s.workspace_name).join("、")}）程序化归纳`
         : `基于 ${conversations.length} 段历史对话程序化归纳`;
+    const previous = new Map((entries ?? []).filter(e => e.user_id === ctx.viewer.user_id).map(e => [e.entry_id, e]));
 
     for (const candidate of candidates.slice(0, MAX_DRAFTS_PER_SYNTHESIS)) {
       const targetScope = normalizeScope(candidate.scope ?? "global") ?? "global";
@@ -1773,7 +1777,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           ...(candidate.observation_count ? { observation_count: candidate.observation_count } : {}),
           ...(candidate.session_ids ? { session_ids: candidate.session_ids } : {}),
         });
-        if (entry.status === "draft") created.push(entry);
+        if (entry.status === "draft" && !isDeepStrictEqual(previous.get(entry.entry_id), entry)) created.push(entry);
       } catch (error) {
         if (
           error instanceof UserProfileError &&

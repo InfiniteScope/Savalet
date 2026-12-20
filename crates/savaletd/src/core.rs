@@ -332,6 +332,8 @@ impl Core {
             mode: p.mode.unwrap_or(SearchMode::Hybrid),
             top_k: (n * 2).max(6),
             adjacent_chunks: Some(0),
+            parent_child_enabled: read_json(&self.data_dir.join("rag-settings.json"))?
+                ["retrieval"]["parent_child_enabled"].as_bool(),
             rrf_vector_weight: None,
             vector_min_score: None,
             max_chunks_per_doc: Some(1),

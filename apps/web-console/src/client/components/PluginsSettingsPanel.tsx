@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchAdminPlugins, patchAdminPlugin } from "../lib/api.ts";
 import { pluginGuide } from "../lib/plugin-guide.ts";
+import { LocalExtensions } from "./LocalExtensions.tsx";
 import type { UiLanguage } from "../lib/theme.ts";
 import type { AdminPluginView, AdminPluginsPayload } from "../lib/types.ts";
 import {
@@ -110,6 +111,7 @@ export function PluginsSettingsPanel({
       event.stopPropagation();
       cancel();
     }}>
+      {data.deployment_mode === "local" && <LocalExtensions en={en} />}
       {(["knowledge", "desktop", "restore"] as const).map(group => {
         const desktop = group === "desktop";
         const items = data.plugins.filter(p => group === "restore" ? p.reinstallable :

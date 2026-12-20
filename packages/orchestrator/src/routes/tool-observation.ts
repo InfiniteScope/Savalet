@@ -144,6 +144,16 @@ export function confirmedWrite(name: string, result: ToolResult): string | undef
 
 export function describeToolResult(name: string, result?: ToolResult): string {
   if (!result) return "调用已停止";
+  if (name === "skill.read" || name === "mcp.read") {
+    const reason = result.content.reason_code;
+    if (reason === "EXTENSION_REVOKED") return "扩展已停用或授权已撤销";
+    if (reason === "MCP_REAPPROVAL_REQUIRED") return "工具定义已更改，请重新授权";
+    if (reason === "MCP_UNAVAILABLE") return "本机 MCP 服务不可用或未返回文本";
+    if (reason === "INVALID_ARGUMENTS") return name === "skill.read"
+      ? "请核对技能名称、参考资料和阅读位置" : "请核对已授权的工具和本轮查询词";
+    if (result.status === "success") return name === "skill.read"
+      ? "已读取技能资料" : Array.isArray(result.content.tools) ? "已查看授权工具" : "已查询本机服务";
+  }
   if (name === "workspace.read_file" && result.content.reason_code === "PATH_NOT_FOUND") return "指定路径未找到文件";
   if (result.status === "failed") {
     const reason = result.content.reason_code;

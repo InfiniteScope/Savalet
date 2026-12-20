@@ -1,28 +1,7 @@
 import type { Evidence, EvidenceCalibration } from "@savalet/contracts";
 
-const STOP_WORDS = new Set(
-  "the a an of in on for to with and or is are do does did how what why when where which can could would should about me please find tell explain show".split(" "),
-);
-
-export function topicTokens(text: string): Set<string> {
-  const terms = text.normalize("NFKC").toLowerCase()
-    .replace(/(关于|请问|帮我|什么是|是什么|有哪些|怎么|如何|为什么|一下|的|了)/g, " ")
-    .replace(/\p{Script=Han}+/gu, " $& ")
-    .match(/[\p{L}\p{N}]+/gu) ?? [];
-  const tokens = new Set<string>();
-  for (const term of terms) {
-    if (/^\p{Script=Han}/u.test(term)) {
-      let previous = "";
-      for (const char of term) {
-        if (previous) tokens.add(previous + char);
-        previous = char;
-      }
-    } else if (term.length > 1 && !STOP_WORDS.has(term) && !/^\d+$/.test(term)) {
-      tokens.add(term);
-    }
-  }
-  return tokens;
-}
+import { topicTokens } from "@savalet/policy-core";
+export { topicTokens };
 
 function finiteScore(score: number | null | undefined): number | undefined {
   return typeof score === "number" && Number.isFinite(score) ? score : undefined;

@@ -3107,6 +3107,21 @@ test("server exposes layered document outline, cross-agent annotations with drif
   };
   // A leftover configuration is available for manual repair but cannot prove the CLI is installed.
   assert.equal(detectBody.agents.find((a) => a.id === "claude-code")?.detected, false);
+  const skill = await postJson(base, "/api/admin/agents/skill", {}, headers);
+  assert.equal(skill.status, 200);
+  assert.equal(skill.headers.get("Content-Type"), "application/zip");
+  assert.equal(skill.headers.get("Cache-Control"), "no-store");
+  assert.equal(Buffer.from(await skill.arrayBuffer()).subarray(0, 2).toString(), "PK");
+  const proxiedSkill = await postJson(base, "/api/admin/agents/skill", {}, { ...headers, "X-Forwarded-Host": "example" });
+  assert.equal(proxiedSkill.status, 403);
+  const unpreviewed = await postJson(base, "/api/admin/agents/apply", { agents: ["workbuddy"] }, headers);
+  assert.equal(unpreviewed.status, 400);
+  const conflicting = await postJson(base, "/api/admin/agents/preview", {
+    agents: ["codex"], disconnect: true, preferences: "read",
+  }, headers);
+  assert.equal(conflicting.status, 400);
+  const unlisted = await postJson(base, "/api/admin/agents/preview", { agents: ["marvis"] }, headers);
+  assert.equal(unlisted.status, 400);
 
   const previewRes = await postJson(
     base,

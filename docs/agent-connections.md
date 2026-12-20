@@ -1,0 +1,49 @@
+# 把 Savalet 接入常用的 Agent
+
+## 选择共享范围
+
+打开「设置 → 跨端接入 → 本机接入」。还没安装 Savalet 时，可以把 [README 的一句话](../README.md)交给常用的 Agent。设置页的「复制接入提示词」提供同一句话。
+
+- **只读偏好**会添加独立的 `prefs` 服务。它按当前问题选择生效的偏好，不能检索知识库。如果此前已连接完整工具，另选「断开工具与技能」才能撤下完整接入。
+- **知识库与工具**默认同时安装技能并配置本机 MCP。技能告诉 Agent 何时参考过去的资料和偏好，MCP 提供实际工具。只希望使用其中一项时可取消另一个勾选。
+- 只对信任的客户端开启。使用远程模型时，客户端可能把查询结果发给模型服务。偶尔分享时可以改用「导出简报」，先看内容再决定是否发送。
+
+## 接入与验证
+
+1. 在「本机接入」点击「重新扫描」。Savalet 只检查程序文件、启动脚本和受支持的配置目录，不启动这些程序。仅有旧配置的条目不会标成已找到程序。
+2. 选中客户端后点「一键接入」。如果已安装却未识别，展开「找不到客户端？」手动选中，再点「预览变更」，核对文件位置后确认。便携安装、非默认用户目录和分身配置建议使用「手动配置」。
+3. 重启客户端并开一个新会话。先在工具列表查看 `savalet` 或 `prefs` 是否连接。页面的「已配置」仅代表配置文件匹配。第三方客户端可能需要信任工作区、确认工具调用或自行启用技能。
+4. 用一个能核实答案的问题测试。例如在知识库中有过往预算表时，问「照去年的支出分类帮我列一份今年的预算草稿」，看工具记录中是否调用 `savalet_brief` 并核对给出的文件。仅分享偏好时，可以问一个需要解释的概念，查找 `savalet_get_user_profile`。工具名可能带客户端前缀。是否主动调用由客户端和模型决定。
+
+## 客户端和默认位置
+
+`~` 指当前用户主目录。下表是向导支持的用户级配置位置，工作区配置可能优先。链接指向对应的产品文档。
+
+| 客户端 | MCP 配置 | 注意事项 |
+| --- | --- | --- |
+| [Codex 桌面端及 CLI](https://developers.openai.com/codex/mcp/) | `~/.codex/config.toml` | [新技能](https://developers.openai.com/codex/skills/)写到 `~/.agents/skills`，其他兼容客户端也可能读取。有旧版 `~/.codex/skills/savalet-context/SKILL.md` 时沿用原位置 |
+| [WorkBuddy](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/MCP-Guide) | `~/.workbuddy/mcp.json` | 和 CodeBuddy 分开选择 |
+| [CodeBuddy CLI](https://www.codebuddy.cn/docs/cli/mcp) | `~/.codebuddy/.mcp.json` | 沿用已有配置，依次查找左侧路径、`~/.codebuddy/mcp.json`、`~/.codebuddy.json` |
+| [CodeBuddy IDE](https://www.codebuddy.cn/docs/ide/User-guide/MCP) | `~/.codebuddy/mcp.json` | 与 CLI 共用技能目录。两端使用同一个文件时只写入并备份一次 |
+| [Qoder IDE](https://docs.qoder.com/qoder/extension-publishing) 和 [CLI](https://docs.qoder.com/cli/mcp-reference) | `~/.qoder/settings.json` | 按用户级 `mcpServers` 配置接入 |
+| [ZCode](https://zcode.z.ai/cn/docs/mcp-services) | `~/.zcode/cli/config.json` | 使用 `mcp.servers`。若新建会遮蔽 `~/.agents/mcp.json`，向导暂停这项更改 |
+| [OpenCode](https://opencode.ai/docs/mcp-servers/) | `~/.config/opencode/opencode.json` 或 `opencode.jsonc` | 沿用已有 V1 或 V2 结构。两份文件同时存在时请手动核对 |
+| DeepSeek Harness | `~/.dsh/profiles/{desktop,headless}/cordis.patch.yml` | 桌面和 Headless 分开选择。先启动对应客户端创建配置，原有自定义技能目录会保留 |
+| Claude Code | `~/.claude.json` | 本机用户级设置，区别于项目级 `.mcp.json` |
+| [Kimi Code](https://moonshotai.github.io/kimi-code/en/customization/mcp) | `~/.kimi-code/mcp.json` | 仅有旧版 `~/.kimi/mcp.json` 时沿用旧目录 |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) | `~/.copilot/mcp-config.json` | 只在所选 MCP 服务内列出工具 |
+| [Kiro](https://kiro.dev/docs/mcp/configuration/) | `~/.kiro/settings/mcp.json` | 按用户级设置接入 |
+| [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/) | `~/.gemini/settings.json`、`~/.qwen/settings.json` | 分开配置 |
+| Cursor、Antigravity | `~/.cursor/mcp.json`、`~/.gemini/config/mcp_config.json` | 路径与预览不一致时请手动配置 |
+
+### Marvis 和其他客户端
+
+[腾讯 Marvis（马维斯）](https://marvis.qq.com/) 可通过自定义技能或 MCP 入口接入。Savalet 不推测它的私有配置位置，也不会把名字相近的 Mavis 识别成同一款程序。选择「知识库与工具」，在「Marvis 与其他客户端」中下载技能包，在目标客户端导入。如果客户端需要文件夹，解压后选择含 `SKILL.md` 的 `savalet-context` 目录。也可复制本机 MCP 配置，将 `command` 和 `args` 填入客户端对应字段。两种方式都包含本机绝对路径，请勿公开分享。远端容器无法直接执行这些本机命令。
+
+支持命令行时可用 `savalet integrate <客户端> --format json` 查看配置示例，如 `savalet integrate zcode --format json`。命令仅输出片段，若 `savalet-mcp` 不在 PATH，优先使用设置页的本机路径。网络连接方式见[复用运行中的 Savalet](usage-and-deploy.md#复用运行中的-savalet)。
+
+## 撤回与恢复
+
+「断开工具与技能」和「断开偏好」独立操作。选中需要撤回的客户端和组件，先预览，再确认。向导只移除匹配的服务配置，技能文件会改名为备份，知识库和偏好保持原样。遇到同名自定义配置、被手动编辑过的技能、符号链接或无法无损合并的文件，请根据提示手动处理。存在冲突时，其他文件仍可单独写入。
+
+修改现有文件前，向导会在同一目录备份并在结果中列出位置。备份可能含原配置里的凭据，请妥善保管。需要恢复时先退出目标客户端，对比备份和当前内容，保留之后的其他变更。计划移动 Savalet 安装目录时，建议先断开，移动后再接入。

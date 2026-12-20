@@ -3,7 +3,21 @@ import { readFileSync } from "node:fs";
 import { isIPv4 } from "node:net";
 import { join } from "node:path";
 import type { SqliteEmbeddingEndpoint } from "./sqlite-client.ts";
-import type { EmbeddingPurpose } from "./types.ts";
+import type { EmbeddingPurpose, RetrievalPreferences } from "./types.ts";
+
+/** Offline readers only expose the allowlisted flags, never parser credentials. */
+export function readRetrievalPreferences(dataDir: string): RetrievalPreferences {
+  try {
+    const raw = JSON.parse(readFileSync(join(dataDir, "rag-settings.json"), "utf8"))?.retrieval;
+    return {
+      parent_child_enabled: raw?.parent_child_enabled === true,
+      preference_embedding_enabled: raw?.preference_embedding_enabled !== false,
+      adjacent_chunks: Number.isInteger(raw?.adjacent_chunks) ? Math.max(0, Math.min(3, raw.adjacent_chunks)) : 1,
+    };
+  } catch {
+    return { parent_child_enabled: false, preference_embedding_enabled: true, adjacent_chunks: 1 };
+  }
+}
 
 export const MAX_EMBEDDING_DIMENSIONS = 8192;
 

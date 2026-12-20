@@ -23,10 +23,11 @@ import {
   type RequestContext,
   type UserProfileCategory,
 } from "@savalet/contracts";
-import { AuditTrail, evaluatePolicy, redactText } from "@savalet/policy-core";
+import { AuditTrail, distinctEvidenceWindows, evaluatePolicy, evidenceWindow, redactText } from "@savalet/policy-core";
 import { createUserProfileService, durableStatement, extractCanonicalDialogueDrafts, parsePersonalStatement, projectStatement, type UserProfileService } from "@savalet/profile-user";
 import {
   buildContextBrief,
+  evidenceRetrievalParams,
   searchContextEvidence,
   loadProfileMarkdown,
   ContextBriefError,
@@ -252,9 +253,13 @@ function createExecutor(
 
     try {
       const hits = await searchContextEvidence(options.ipc, {
+        ...evidenceRetrievalParams(options.retrieval),
         visible_scopes: allowedScopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
-      }, topK, () => policy(ctx, "catalog.read").allowed);
-      const sanitized = hits.map(hit => sanitizeEvidence(hit));
+      }, topK, () => policy(ctx, "catalog.read").allowed,
+      scope => policy(ctx, "knowledge.slice", { scope }).allowed);
+      const sanitized = distinctEvidenceWindows(hits).map(hit => sanitizeEvidence(
+        hit.context_before || hit.context_after ? { ...hit, text: evidenceWindow(hit, query, MAX_EVIDENCE_CHARS).text } : hit,
+      ));
       return textResult({ hits: sanitized, count: hits.length, visible_scopes: allowedScopes });
     } catch {
       return toolError("TOOL_EXECUTION_FAILED");
@@ -492,6 +497,8 @@ function createExecutor(
     try {
       const response = await buildContextBrief(
         {
+          retrieval: options.retrieval,
+          get profile_embedding() { return options.profile_embedding; },
           ipc: options.ipc,
           allowed_scopes: allowedScopes,
           role,
@@ -804,6 +811,8 @@ export function openStdioTools(config: McpEnvOptions, catalog: McpToolCatalog, p
   let profile: UserProfileService | null | undefined;
   let store: AnnotationStore | null | undefined;
   const execute = createExecutor({
+    get retrieval() { return config.retrieval; },
+    get profile_embedding() { return config.embedding; },
     ipc, allowed_scopes: catalog.allowedScopes, user_id: config.user_id,
     preferences_only: preferencesOnly, sqlite_path: config.sqlite_path,
     get profile_user() {

@@ -712,6 +712,8 @@ export interface RerankTestResult {
 export interface RagRetrievalSettings {
   top_k: number;
   adjacent_chunks: number;
+  parent_child_enabled?: boolean;
+  preference_embedding_enabled?: boolean;
   search_mode: SearchMode;
   rrf_vector_weight: number;
   vector_min_score: number;
@@ -1302,18 +1304,10 @@ export interface AnnotationsListResponse {
 
 // ---------- 一键本机 Agent 无损接入向导（D025） ----------
 
-export type LocalAgentId =
-  | "gemini-cli" | "qwen-code" | "cursor"
-  | "antigravity"
-  | "claude-code"
-  | "opencode"
-  | "codex"
-  | "kimi-code"
-  | "deepseek-harness"
-  | "dsh-headless";
+export type LocalAgentId = import("@savalet/contracts/agent-clients").LocalAgentId;
 
 export type AgentInstallComponentState = "installed" | "outdated" | "missing" | "manual" | "invalid_config";
-export type PlannedFileAction = "create" | "merge" | "update" | "unchanged" | "error";
+export type PlannedFileAction = "create" | "merge" | "update" | "remove" | "unchanged" | "error";
 
 export interface DetectedLocalAgent {
   executable?: string;
@@ -1349,6 +1343,7 @@ export interface AgentInstallRequest {
   install_skill: boolean;
   install_mcp: boolean;
   preferences?: "read" | "remove";
+  disconnect?: boolean;
 }
 
 export interface AgentInstallPreview {
@@ -1359,6 +1354,7 @@ export interface AgentInstallPreview {
     create_count: number;
     merge_count: number;
     update_count: number;
+    remove_count: number;
     unchanged_count: number;
     error_count: number;
   };

@@ -614,6 +614,36 @@ test("createWebToolAdapters validates arguments and preserves external-untrusted
   assert.equal(fetchRes.next_cursor, "offset:2000");
 });
 
+test("knowledge.search refreshes settings and redacts the joined window before clipping", async () => {
+  const ipc = createMockSavaletdClient({ files: [] });
+  let enabled = true;
+  const flags: boolean[] = [];
+  ipc.searchIndex = async p => {
+    flags.push(p.parent_child_enabled ?? false);
+    assert.equal(p.adjacent_chunks, 1);
+    assert.equal("preference_embedding_enabled" in p, false);
+    return { hits: [{
+      ...PUBLIC_EVIDENCE, text: "between-segments\nTarjan", context_before: "Header\npassword=",
+      context_after: "appendix " + "x".repeat(400), context_start_line: 40, context_end_line: 75,
+    }] };
+  };
+  const runtime = new ToolRuntime();
+  for (const tool of createCoreToolAdapters(ipc, {
+    evidence_text_chars: 128,
+    retrieval: () => ({ parent_child_enabled: enabled, preference_embedding_enabled: true, adjacent_chunks: 1 }),
+  })) runtime.register(tool);
+  for (enabled of [true, false]) {
+    const result = await runtime.invoke(guestCtx(), {
+      call_id: "search", tool_name: "knowledge.search", arguments: { query: "Tarjan" },
+    });
+    assert.equal(result.status, "success");
+    const body = JSON.stringify(result.content);
+    assert.match(body, /相邻前文.*Tarjan.*相邻后文/u);
+    assert.doesNotMatch(body, /context_(?:before|after)|between-segments|x{129}/);
+  }
+  assert.deepEqual(flags, [true, false]);
+});
+
 test("a clipped hit resumes on the incomplete line, not the following one", async () => {
   const ipc = createMockSavaletdClient({ files: [] });
   ipc.searchIndex = async () => ({ hits: [{ ...PUBLIC_EVIDENCE, text: "abc\n" + "x".repeat(300) }] });

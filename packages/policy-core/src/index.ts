@@ -1,3 +1,5 @@
+import { createEvidenceWindows } from "./evidence-window.ts";
+export { MAX_PROMPT_EVIDENCE_CHARS, topicTokens } from "./evidence-window.ts";
 import type {
   PolicyDecision,
   PolicyReasonCode,
@@ -21,12 +23,20 @@ export type PolicyAction =
   | "annotation.write"
   | "note.write"
   | "verifier.run"
+  | "skill.read"
+  | "mcp.read"
+  | "mcp.discover"
+  | "extension.manage"
   | "file.delete"
   | "shell.exec"
   | "web.fetch";
 
 export interface PolicyTarget {
   scope?: string;
+  /** Server-owned opaque identifier for per-entry auditing. Never authorizes access. */
+  entry_id?: string;
+  /** Outbound arguments from an external extension with no user-supplied source. */
+  untrusted_outbound?: boolean;
   rel_path?: string;
   /** Set by the registered tool for reads reserved for the owner. */
   owner_only?: boolean;
@@ -47,6 +57,10 @@ const KNOWN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   "annotation.write",
   "note.write",
   "verifier.run",
+  "skill.read",
+  "mcp.read",
+  "mcp.discover",
+  "extension.manage",
   "file.delete",
   "shell.exec",
   "web.fetch",
@@ -345,6 +359,14 @@ export function evaluatePolicy(
     if (action === "verifier.run" && role !== "owner") {
       return deny("ACTION_FORBIDDEN");
     }
+    // Local owner HTTP routes create these targets after checking deployment,
+    // origin and the request's mode. The model cannot opt itself in.
+    if (action === "skill.read" || action === "mcp.read" || action === "mcp.discover" || action === "extension.manage") {
+      if (role !== "owner" || !target.owner_only ||
+          (ctx.strict_grounding && (action === "skill.read" || action === "mcp.read"))) {
+        return deny("ACTION_FORBIDDEN");
+      }
+    }
 
     const effectiveScopes = effectiveVisibleScopes(ctx);
     if (effectiveScopes.length === 0) {
@@ -356,7 +378,7 @@ export function evaluatePolicy(
     }
 
     // 1. 首版绝对禁止删除文件与任意 Shell 执行，不受角色、插件或模型影响。
-    if (action === "file.delete" || action === "shell.exec") {
+    if (action === "file.delete" || action === "shell.exec" || (action === "web.fetch" && target.untrusted_outbound)) {
       return deny("ACTION_FORBIDDEN");
     }
 
@@ -758,3 +780,5 @@ export class AuditTrail {
 }
 
 
+
+export const { distinctEvidenceWindows, evidenceWindow, redactedParts: redactedEvidenceParts } = createEvidenceWindows(redactText);

@@ -552,6 +552,8 @@ pub struct IndexSearchParams {
     #[serde(default)]
     pub adjacent_chunks: Option<u8>,
     #[serde(default)]
+    pub parent_child_enabled: Option<bool>,
+    #[serde(default)]
     pub rrf_vector_weight: Option<f32>,
     #[serde(default)]
     pub vector_min_score: Option<f32>,

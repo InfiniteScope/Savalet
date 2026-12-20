@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMockSavaletdClient, type IndexConfigureParams, type IndexSearchParams } from "@savalet/contracts";
+import { readRetrievalPreferences } from "@savalet/contracts/embedding";
 import { normalizeAppConfig } from "./config.ts";
 import { createSavaletServer } from "./server.ts";
 
@@ -175,11 +176,13 @@ test("RAG settings, Rerank mandatory test gate, partition overrides, and Recall 
       const initialRes = await fetch(`${base}/api/admin/rag-settings`, { headers: authHeaders });
       assert.equal(initialRes.status, 200);
       const initialJson = (await initialRes.json()) as {
-        retrieval: { top_k: number; adjacent_chunks: number };
+        retrieval: { top_k: number; adjacent_chunks: number; parent_child_enabled: boolean; preference_embedding_enabled: boolean };
         chunking: { chunk_size_chars: number; smart_chunk: boolean };
       };
       assert.equal(initialJson.retrieval.top_k, 6);
       assert.equal(initialJson.retrieval.adjacent_chunks, 1);
+      assert.equal(initialJson.retrieval.parent_child_enabled, false);
+      assert.equal(initialJson.retrieval.preference_embedding_enabled, true);
       assert.equal(initialJson.chunking.chunk_size_chars, 1200);
 
       const updateRes = await fetch(`${base}/api/admin/rag-settings`, {
@@ -189,6 +192,8 @@ test("RAG settings, Rerank mandatory test gate, partition overrides, and Recall 
           retrieval: {
             top_k: 12,
             adjacent_chunks: 2,
+            parent_child_enabled: true,
+            preference_embedding_enabled: false,
             rrf_vector_weight: 2.2,
             vector_min_score: 0.45,
             max_chunks_per_doc: 2,
@@ -219,6 +224,9 @@ test("RAG settings, Rerank mandatory test gate, partition overrides, and Recall 
       assert.equal(updatedJson.index_synced, true);
       assert.equal(updatedJson.settings.retrieval.top_k, 12);
       assert.equal(updatedJson.settings.retrieval.adjacent_chunks, 2);
+      assert.deepEqual(readRetrievalPreferences(dir), {
+        parent_child_enabled: true, preference_embedding_enabled: false, adjacent_chunks: 2,
+      });
       assert.equal(updatedJson.settings.chunking.chunk_size_chars, 1400);
       assert.equal(updatedJson.settings.document_parser.provider, "mineru-local");
       assert.ok(recordedConfigure.length >= 2);
@@ -328,6 +336,7 @@ test("RAG settings, Rerank mandatory test gate, partition overrides, and Recall 
       assert.ok(recallJson.hits[1]?.context_before?.includes("前导段落"));
       assert.ok(recordedSearches.at(-1)?.include_diagnostics === true);
       assert.equal(recordedSearches.at(-1)?.adjacent_chunks, 1);
+      assert.equal(recordedSearches.at(-1)?.parent_child_enabled, true);
 
       // 6) 显式选中归档分区时仍可召回该分区，且 Rerank 上游 503 时平滑降级
       rerankShouldFail = true;

@@ -339,6 +339,7 @@ test("one click applies safe plans even when a different client has a conflictin
   mkdirSync(path, { recursive: true });
   const conflict = join(path, "opencode.jsonc");
   writeFileSync(conflict, "// keep this\n{}");
+  writeFileSync(join(path, "opencode.json"), "{}");
   writeFileSync(join(home, ".claude.json"), '{"keep":true}');
   const req = { agents: ["opencode" as const, "claude-code" as const], install_skill: true, install_mcp: true };
   const checked = previewLocalAgentInstall(opts, req);
@@ -346,7 +347,7 @@ test("one click applies safe plans even when a different client has a conflictin
   const result = applyLocalAgentInstall(opts, { ...req, preview_hash: checked.preview_hash });
   assert.deepEqual(result.summary, { succeeded: 3, failed: 1, unchanged: 0, backups_created: 1 });
   assert.equal(readFileSync(conflict, "utf8"), "// keep this\n{}");
-  assert.equal(existsSync(join(path, "opencode.json")), false);
+  assert.equal(readFileSync(join(path, "opencode.json"), "utf8"), "{}");
   assert.ok(JSON.parse(readFileSync(join(home, ".claude.json"), "utf8")).keep);
   assert.throws(() => applyLocalAgentInstall(opts, { ...req, preview_hash: checked.preview_hash }), AgentPreviewChanged);
 });

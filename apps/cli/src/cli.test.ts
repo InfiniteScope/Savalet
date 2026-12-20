@@ -237,6 +237,19 @@ test("CLI integrate emits valid MCP snippets for every supported harness", async
     if (snippet.config_format === "json") {
       assert.doesNotThrow(() => JSON.parse(snippet.config));
     }
+    if (target === "zcode") {
+      const zcode = JSON.parse(snippet.config);
+      assert.equal(zcode.mcp.servers.savalet.command, "savalet-mcp");
+      assert.equal(zcode.mcpServers, undefined);
+    }
+    if (target === "copilot-cli") {
+      const service = JSON.parse(snippet.config).mcpServers.savalet;
+      assert.equal(service.type, "local");
+      assert.deepEqual(service.tools, ["*"]);
+    }
+    if (["workbuddy", "qoder", "marvis", "codebuddy", "codebuddy-ide", "kiro"].includes(target)) {
+      assert.equal(JSON.parse(snippet.config).mcpServers.savalet.command, "savalet-mcp");
+    }
     if (target === "opencode") {
       const mcp = JSON.parse(snippet.config).mcp;
       assert.deepEqual(mcp.servers.savalet.command, ["savalet-mcp"]);
@@ -314,6 +327,22 @@ test("CLI integrate HTTP mode uses the /mcp endpoint and token placeholder only"
     } else {
       assert.match(snippet.config, /transport: streamable-http/);
       assert.match(snippet.config, /process.env.SAVALET_OWNER_TOKEN/);
+    }
+  }
+
+  for (const target of ["gemini-cli", "qwen-code", "qoder", "codebuddy", "codebuddy-ide"]) {
+    runtime.outLines.length = 0;
+    const code = await runCli(["integrate", target, "--transport", "http",
+      "--url", "https://example.com", "--format", "json"], runtime);
+    assert.equal(code, 0);
+    const { config } = JSON.parse(runtime.outLines.join("\n")).snippets[0];
+    const spec = JSON.parse(config).mcpServers.savalet;
+    if (target === "gemini-cli" || target === "qwen-code") {
+      assert.equal(spec.httpUrl, "https://example.com/mcp");
+      assert.equal(spec.url, undefined);
+    } else {
+      assert.equal(spec.type, target === "codebuddy-ide" ? "streamableHttp" : "http");
+      assert.equal(spec.url, "https://example.com/mcp");
     }
   }
 

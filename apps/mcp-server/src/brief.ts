@@ -1,6 +1,6 @@
 import { orderEvidence, searchWithReference } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
-import { findDocumentSeries } from "./document-series.ts";
+import { findDocumentSeries, wantsSeriesOutline } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
 import {
   formatAnnotationsMarkdown,
@@ -17,17 +17,21 @@ import type {
   EvidenceSummary,
   EvidenceSourceType,
   RequestContext,
+  RetrievalPreferences,
+  SqliteEmbeddingEndpoint,
   SavaletdClient,
   SearchMode,
   ViewerRole,
 } from "@savalet/contracts";
 import {
+  distinctEvidenceWindows,
   effectiveVisibleScopes,
+  evidenceWindow,
   evaluatePolicy,
   redactText,
   type AuditTrail,
 } from "@savalet/policy-core";
-import { classifyScenarioDomain, declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, taskSupplementScopes, type UserProfileService } from "@savalet/profile-user";
+import { classifyScenarioDomain, declinesTaskProfile, formatTaskBrief, selectTaskContext, taskSupplementScopes, type UserProfileService } from "@savalet/profile-user";
 
 /**
  * 单次高密度上下文打包（D019）。
@@ -70,6 +74,8 @@ export class ContextBriefError extends Error {
 }
 
 export interface ContextBriefOptions {
+  retrieval?: RetrievalPreferences | undefined;
+  profile_embedding?: SqliteEmbeddingEndpoint | null | undefined;
   ipc: SavaletdClient;
   /** 服务端配置的允许作用域；调用方不能扩大。 */
   allowed_scopes: readonly string[];
@@ -257,7 +263,7 @@ function buildContext(options: ContextBriefOptions, now: number): {
 function policyFor(
   options: ContextBriefOptions,
   ctx: RequestContext,
-  action: "knowledge.search" | "catalog.read" | "profile.user.read",
+  action: "knowledge.search" | "knowledge.slice" | "catalog.read" | "profile.user.read",
   target: { scope?: string } = {},
 ): { allowed: boolean; reason_code: string } {
   const decision = evaluatePolicy(ctx, action, target);
@@ -284,12 +290,20 @@ function selectEvidence(query: string, hits: Evidence[], limit: number): Evidenc
   return page;
 }
 
+export function evidenceRetrievalParams(retrieval?: RetrievalPreferences) {
+  return {
+    ...(retrieval?.parent_child_enabled ? { parent_child_enabled: true } : {}),
+    ...(retrieval?.adjacent_chunks ? { adjacent_chunks: retrieval.adjacent_chunks } : {}),
+  };
+}
+
 /** Tool callers often append several standalone output fields to a topic.
  * Searching for those fields favors directory listings over the original text.
  * Preserve literals and ordinary questions. Retry the full query on an empty page. */
 export async function searchContextEvidence(
   ipc: SavaletdClient, params: Omit<IndexSearchParams, "top_k" | "max_chunks_per_doc">, limit: number,
   allowCatalog: () => boolean = () => false,
+  allowSlice?: (scope: string) => boolean,
 ): Promise<Evidence[]> {
   const { query, workspace_id, visible_scopes } = params;
   const topic = query.trim().replace(/(?:\s+(?:原文|行号|文件名|出处|来源|页码)){2,}$/u, "");
@@ -302,15 +316,18 @@ export async function searchContextEvidence(
     return (Array.isArray(result.hits) ? result.hits : []).filter(usable);
   };
   const focus = topic !== query && topic.length >= 4 ? topic : query;
-  let hits = await search(focus);
-  if (!hits.length && focus !== query) hits = await search(query);
+  const ordinary = async () => {
+    const hits = await search(focus);
+    return !hits.length && focus !== query ? search(query) : hits;
+  };
+  const hits = allowSlice && wantsSeriesOutline(query) ? undefined : await ordinary();
   try {
-    const series = await findDocumentSeries(ipc, params, limit, hits, allowCatalog, usable);
+    const series = await findDocumentSeries(ipc, params, limit, hits ?? [], allowCatalog, usable, allowSlice);
     if (series) return series;
   } catch {
     // Optional expansion must not make an ordinary result unavailable.
   }
-  return selectEvidence(query, hits, limit);
+  return selectEvidence(query, hits ?? await ordinary(), limit);
 }
 
 function dedupe(evidences: readonly Evidence[]): Evidence[] {
@@ -386,8 +403,9 @@ export async function loadProfileMarkdown(
       workspaceScope: workspaceId ? workspace : undefined,
       small_talk: domain === "domain:casual_chat", allowTaskContext,
     };
-    const entries = selectTaskPreferences(exported.entries, task);
-    const result = formatTaskBrief(entries, budget, exampleContextHint(exported.entries, task, entries));
+    const { entries, exampleHint } = await selectTaskContext(exported.entries, task,
+      options.retrieval?.preference_embedding_enabled === false ? null : options.profile_embedding);
+    const result = formatTaskBrief(entries, budget, exampleHint);
     return { ...result, text: redactText(result.text) };
   } catch {
     // 画像不可用时退化：仍然返回证据，不让整次打包失败。
@@ -442,8 +460,10 @@ export async function buildContextBrief(
   let hits: Evidence[] = [];
   try {
     hits = await searchContextEvidence(options.ipc, {
+      ...evidenceRetrievalParams(options.retrieval),
       visible_scopes: scopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
-    }, maxEvidence, () => policyFor(options, ctx, "catalog.read").allowed);
+    }, maxEvidence, () => policyFor(options, ctx, "catalog.read").allowed,
+    scope => policyFor(options, ctx, "knowledge.slice", { scope }).allowed);
   } catch {
     throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用");
   }
@@ -492,13 +512,7 @@ export async function buildContextBrief(
   rendered += "\n## 关键证据片段\n";
 
   const remaining = Math.max(0, maxChars - rendered.length);
-  const perEvidence =
-    hits.length > 0
-      ? Math.max(120, Math.min(MAX_EVIDENCE_EXCERPT_CHARS, Math.floor(remaining / hits.length)))
-      : 0;
-
-  const summaries: EvidenceSummary[] = [];
-  for (const evidence of hits) {
+  const sections = distinctEvidenceWindows(hits).map(evidence => {
     const locator = sanitizeLocator(evidence.locator);
     const evidenceId = shortText(evidence.evidence_id, 128);
     const title = shortText(evidence.title, MAX_EVIDENCE_TITLE_CHARS) || evidenceId;
@@ -508,8 +522,30 @@ export async function buildContextBrief(
       score !== null ? ` · score=${score.toFixed(2)}` : ""
     }`;
     const heading = `\n### [${evidenceId}] ${title}\n${meta}\n`;
-    const bodyBudget = Math.max(0, perEvidence - heading.length);
-    const body = clip(redactText(evidence.text).replace(/\r\n/g, "\n").trim(), bodyBudget);
+    const plain = evidence.context_before || evidence.context_after
+      ? undefined : redactText(evidence.text).replace(/\r\n/g, "\n").trim();
+    return { evidence, locator, evidenceId, title, score, heading, plain };
+  });
+  const budgets = sections.map(s => Math.max(0, Math.min(MAX_EVIDENCE_EXCERPT_CHARS,
+    Math.floor(remaining / sections.length)) - s.heading.length - 1));
+  if (wantsSeriesOutline(query)) {
+    // A continuation may contain just one label. Redistribute unused space
+    // among the other outlines before cutting through a heading or figure.
+    let available = Math.max(0, remaining - sections.reduce((sum, s) => sum + s.heading.length + 1, 0));
+    const demands = sections.map((s, index) => ({
+      index, length: Math.min(MAX_EVIDENCE_EXCERPT_CHARS, s.plain?.length ?? MAX_EVIDENCE_EXCERPT_CHARS),
+    })).sort((a, b) => a.length - b.length);
+    for (const [i, demand] of demands.entries()) {
+      const allocation = Math.min(demand.length, Math.floor(available / (demands.length - i)));
+      budgets[demand.index] = allocation;
+      available -= allocation;
+    }
+  }
+  const summaries: EvidenceSummary[] = [];
+  for (const [index, section] of sections.entries()) {
+    const { evidence, locator, evidenceId, title, score, heading, plain } = section;
+    const bodyBudget = budgets[index]!;
+    const body = plain === undefined ? evidenceWindow(evidence, query, bodyBudget) : clip(plain, bodyBudget);
     if (body.truncated) truncated = true;
     rendered += `${heading}${body.text}\n`;
 

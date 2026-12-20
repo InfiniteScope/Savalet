@@ -71,6 +71,12 @@ Next time, whichever agent I work with can start there.
 
 ## Install and try it
 
+If your agent can install software on this device, copy this request into its chat.
+
+```text
+Install Savalet from https://github.com/InfiniteScope/Savalet or use the existing installation. Keep my settings, connect Savalet to the client you're running in and verify the connection. Ask me before accessing private files or credentials.
+```
+
 Download the installer for your computer from [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases). The app supports English and Simplified Chinese. If it opens in Chinese, choose **设置 → 外观与语言 → English**. The website and most linked guides are in Chinese.
 
 | Platform | Architecture | Installation |

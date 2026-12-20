@@ -21,6 +21,8 @@ import { maskSecretKey } from "./model-registry.ts";
  */
 
 export interface RagRetrievalSettings {
+  parent_child_enabled: boolean;
+  preference_embedding_enabled: boolean;
   top_k: number;
   adjacent_chunks: number;
   search_mode: SearchMode;
@@ -83,6 +85,8 @@ interface PersistedRagSettingsFile {
 export const DEFAULT_RAG_RETRIEVAL: Readonly<RagRetrievalSettings> = Object.freeze({
   top_k: 6,
   adjacent_chunks: 1,
+  parent_child_enabled: false,
+  preference_embedding_enabled: true,
   search_mode: "hybrid",
   rrf_vector_weight: 1.0,
   vector_min_score: 0.38,
@@ -158,6 +162,8 @@ export function normalizeRetrievalSettings(
   return {
     top_k: clampInt(rec.top_k, base.top_k, 1, 30),
     adjacent_chunks: clampInt(rec.adjacent_chunks, base.adjacent_chunks, 0, 3),
+    parent_child_enabled: typeof rec.parent_child_enabled === "boolean" ? rec.parent_child_enabled : base.parent_child_enabled,
+    preference_embedding_enabled: typeof rec.preference_embedding_enabled === "boolean" ? rec.preference_embedding_enabled : base.preference_embedding_enabled,
     search_mode: normalizeSearchMode(rec.search_mode, base.search_mode),
     rrf_vector_weight: clampFloat(rec.rrf_vector_weight, base.rrf_vector_weight, 0.1, 5.0, 2),
     vector_min_score: clampFloat(rec.vector_min_score, base.vector_min_score, 0.0, 0.9, 2),

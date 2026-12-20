@@ -104,8 +104,8 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
           "Prepare a brief with the preferences and references needed for the task. Preview it before sharing."),
       action: t("打开跨端接入", "Connect an agent"), destination: "interop",
       steps: local ? [
-        t("进入「跨端接入 → 本机接入」。重新扫描，选中你信任的客户端。找不到时，可查看「手动配置」。",
-          "Open Connections and rescan local clients. Select a trusted client. Use manual setup if it is missing."),
+        t("打开「跨端接入 → 本机接入」，选择信任的客户端。未检测到时可展开其他客户端，或复制接入提示词交给 Agent。Marvis 支持导入技能或手动配置 MCP。",
+          "Open Connections and pick a trusted client. Expand the list if it is missing, or copy the setup prompt to your agent. For Marvis, import the skill or configure MCP manually."),
         t("选择「只读偏好」或「知识库与工具」，核对技能和 MCP 配置。可先预览，再点「一键接入」。冲突项会跳过。",
           "Choose read-only preferences or library and tools. Check the skill and MCP changes, then connect. Conflicts are skipped."),
         t("重启客户端并新建对话，问「按我的习惯总结上次评审」。检查工具调用是否有 Savalet。远程模型可能收到查询结果。",
@@ -114,7 +114,7 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
         t("选择「导出简报」，限定范围和任务。", "Open Export brief and choose the scope and task."),
         t("预览内容，去掉无需分享的资料。", "Review the contents and exclude unnecessary material."),
         t("复制或下载简报，交给受信任的客户端。资料变化时重新导出。", "Copy or download it for a trusted client. Export again after changes."),
-      ], tags: "Agent MCP CLI skill OpenCode Codex Claude Code DSH 简报 扫描 跨端 一键接入 外部",
+      ], tags: "Agent MCP CLI skill OpenCode Codex Claude Code DSH WorkBuddy CodeBuddy Qoder ZCode Marvis Kiro Copilot 简报 扫描 跨端 一键接入 外部",
     },
   ];
 

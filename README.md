@@ -71,11 +71,19 @@
 
 ## 安装与上手
 
+已经在用 Codex、OpenCode 或其他能操作本机的 Agent？复制下面这段话发给它即可。
+
+```text
+请从 https://github.com/InfiniteScope/Savalet 安装或复用本机 Savalet，保留已有配置，接入你当前的客户端并验证连接。涉及私人资料或密钥时先征求我的同意。
+```
+
+安装时请使用本仓库发布的对应平台安装包并核对 `SHA256SUMS`。接入前检查已有配置并备份，只合并 Savalet 的条目。重启客户端后可先核对 MCP 工具列表，无需读取私人笔记。需要手动导入技能的客户端可在「设置 → 跨端接入」查看说明。
+
 从 [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases) 下载适合你电脑的安装包。界面支持简体中文和英文，可在「设置 → 外观与语言」中切换。
 
 | 平台 | 架构 | 安装方式 |
 | --- | --- | --- |
-| [Windows](https://savalet.infinitescope.site/#windows) | x64 | 运行 EXE，支持[正式版应用内更新](docs/windows-release.md) |
+| [Windows](https://savalet.infinitescope.site/#windows) | x64 | 运行 EXE，支持[应用内更新](docs/windows-release.md) |
 | [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon、Intel | 打开 DMG，拖入「应用程序」。[公测签名说明](docs/desktop-platforms.md#构建与分发) |
 | [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64、ARM64 | 用系统软件安装器打开 DEB |
 
