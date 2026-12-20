@@ -24,7 +24,7 @@ import {
   type UserProfileCategory,
 } from "@savalet/contracts";
 import { AuditTrail, distinctEvidenceWindows, evaluatePolicy, evidenceWindow, redactText } from "@savalet/policy-core";
-import { createUserProfileService, durableStatement, extractCanonicalDialogueDrafts, parsePersonalStatement, projectStatement, type UserProfileService } from "@savalet/profile-user";
+import { createUserProfileService, externalPreference, projectStatement, type UserProfileService } from "@savalet/profile-user";
 import {
   buildContextBrief,
   evidenceRetrievalParams,
@@ -530,15 +530,11 @@ function createExecutor(
   async function collectFeedback(args: Record<string, unknown>): Promise<McpToolCallResult> {
     if (!feedback || !options.profile_user) return toolError("ACTION_FORBIDDEN");
     const statement = stringArg(args, "statement", { required: true, min: 4, max: 240 })?.trim();
-    if (!statement || projectStatement(statement) || Object.keys(args).length !== 1 || redactText(statement) !== statement ||
-        /[\x00-\x1f]|https?:|[a-z]:[\\/]|[/\\]{2}|密码|密钥|口令|手机号|身份证|api[_ -]?key|bearer |[\w.-]+@[\w.-]+\.|(?:本|这个|当前)(?:项目|仓库|工作区)|仅限|不要记录|不要保存|别记|忘掉/i.test(statement)) {
+    if (!statement || statement.length < 4 || projectStatement(statement) || Object.keys(args).length !== 1) {
       return toolError("INVALID_ARGUMENTS");
     }
-    const self = parsePersonalStatement(statement);
-    const candidates = self ? [self] : durableStatement(statement) ? extractCanonicalDialogueDrafts(statement) : [];
-    // 句意不明确时不做选择，也不接受调用方指定的 key、作用域或状态。
-    if (candidates.length !== 1) return textResult({ status: "skipped" });
-    const candidate = candidates[0]!;
+    const candidate = externalPreference(statement);
+    if (!candidate) return textResult({ status: "skipped" });
     const scope = candidate.scope;
     if (scope !== "global" && !/^domain:[a-z0-9_-]{2,40}$/.test(scope)) return toolError("SCOPE_FORBIDDEN");
     const ctx = contextFor(MCP_DRAFT_TOOL_NAME);

@@ -539,7 +539,7 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 - 自动场景下，允许读取全局偏好的主人可以取到旧版归入闲聊场景、由本人明确指定的通用概念类比习惯。闲聊语气和限定某项目的指令不会随之带出。只有对话与知识库的生效观察相互印证，且讲解任务允许类比时，才可附带一个选材建议。建议不代表用户专业水平，不会写回画像。指定例子、要求简答或拒绝画像时优先按本轮要求处理。
 - 仅偏好模式没有资料检索权限。客户端是否主动查询、是否正确采用建议，需分别核对工具记录和最终回答。DSH 的受管配置允许命令参数数组换行，额外字段、不同命令或标记冲突仍会停止写入。
 
-本地主人可选用 stdio 参数 `--feedback-client=opencode`、`--feedback-client=dsh-headless` 或 `--feedback-client=dsh-desktop`。此模式只提供上述按任务查询和精简版草稿工具，和 `--preferences-only` 互斥。精简版 `savalet_propose_profile_draft` 仅接收 `{ statement: string }`（4–240 字符的单句用户原话）。服务端推断作用域及键，记录 `agent:<client>` 来源，拒绝额外字段和敏感输入。成功返回 `{ status: "pending_review" | "skipped" }`，不返回条目或原因。须经主人审核才可供后续任务读取。客户端来源用于展示，不参与授权。普通模式不得自报保留来源。
+本地主人可显式选用 stdio 参数 `--feedback-client=<client>`，[固定客户端标识](../../packages/contracts/src/agent-clients.ts)沿用向导 ID，DSH 桌面版使用 `dsh-desktop`。此模式只提供上述按任务查询和精简版草稿工具，和 `--preferences-only` 互斥。精简版 `savalet_propose_profile_draft` 仅接收 `{ statement: string }`（4–240 字符的单句用户原话）。服务端推断作用域及键，记录 `agent:<client>` 来源，拒绝额外字段和敏感输入。成功返回 `{ status: "pending_review" | "skipped" }`，不返回条目或原因。须经主人审核才可供后续任务读取。客户端来源用于展示，不参与授权。普通模式不得自报保留来源。
 
 ### 3. MCP 双传输与接入约定
 
@@ -579,8 +579,10 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `GET /api/admin/context-pack/preview` | 默认合并生效偏好与全部可见分区的地图。`profile_only=1` 排除知识库与工作区偏好，和 `partition_id` 互斥。可设 `domain` 仅带全局和指定场景，`include_drafts=1` 附带待审项。返回本次选择、`combined_markdown`、文件清单、统计及 `preview_hash`。文件示例按目录轮选，授权范围与全量指纹一致才复用摘要 |
 | `POST /api/admin/context-pack/export` | 仅本机直连主人。JSON 提交相同选项（开关用布尔值）和 `target_dir`。设置页同时提交 `preview_hash`，内容变化返回 409 `CONTEXT_PACK_CHANGED`，旧调用方可省略。分区不可用返回 404，同名冲突或改过的旧包返回 409 `CONTEXT_PACK_CONFLICT`。两端均不触发模型生成 |
 | `POST /api/admin/storage/transfer` | 本地直连主人，同源请求或主人令牌。按 `action` 调用 `list`、`inspect`、`backup`、`preview`、`schedule`、`cancel`。来源用绝对 `path`，类别用 `sections` 数组。预览仅返回统计、目录计划及 `token`，提交需携带同一来源、类别和 token。下一次独立启动应用，结果由 `list` 读取。失败返回 400 `TRANSFER_FAILED`。见[数据迁移](../windows-release.md#迁移备份与恢复) |
-| `GET /api/admin/agents/detect` | 本地模式直连主人。返回固定客户端路径与本机配置状态，不检测运行时连接。DSH 的 `deepseek-harness` 指桌面版，`dsh-headless` 指命令行版 |
-| `POST /api/admin/agents/preview`、`/apply` | 同上。按[固定客户端](../agent-connections.md)选择 `agents`、`install_skill`、`install_mcp`，`disconnect: true` 仅撤下选中的工具和技能。或用 `preferences: "read" / "remove"` 独立管理 `prefs`，与 `disconnect` 互斥。预览只展示 Savalet 片段，`action: "remove"` 和 `summary.remove_count` 表示撤回项。提交必传 `preview_hash`，计划变化返回 409 `AGENT_CONFIG_CHANGED`。逐文件备份，冲突跳过，`notice` 说明保留的配置 |
+| `GET /api/admin/agent-learning` | 仅本地版直连主人。返回 `available`、`running` 及固定的 `clients[]`。每项含 `client`、`enabled`，可选 `since`、`checked`（毫秒时间戳）、`created`（本轮新增待审数）、`error`（`missing` 或 `unavailable`）。不返回对话、路径或原始标识 |
+| `POST /api/admin/agent-learning` | 同上，受自动归纳总开关限制。接受 `{action:"configure", client:"codex"/"opencode"/"dsh"/"claude", enabled:boolean, recent:boolean}` 或 `{action:"scan"}`。仅在新授权时允许 recent=true 回看近七天，不接受其他字段。按客户端独立授权，关闭及安全重置会取消读取。只生成待审草稿，与 MCP 授权独立。详见[读取范围](../agent-connections.md#从本机对话学习偏好) |
+| `GET /api/admin/agents/detect` | 本地模式直连主人。返回固定客户端路径与本机配置状态，不检测运行时连接。已配置独立偏好服务时返回 `preferences_mode: "read" / "feedback"`。DSH 的 `deepseek-harness` 指桌面版，`dsh-headless` 指命令行版 |
+| `POST /api/admin/agents/preview`、`/apply` | 同上。按[固定客户端](../agent-connections.md)选择 `agents`、`install_skill`、`install_mcp`，`disconnect: true` 仅撤下选中的工具和技能。或用 `preferences: "read" / "feedback" / "remove"` 独立管理 `prefs`，与 `disconnect` 互斥。仅显式选择 `feedback` 才允许 `prefs` 反馈，不授权读取历史。预览只展示 Savalet 片段，`action: "remove"` 和 `summary.remove_count` 表示撤回项。提交必传 `preview_hash`，计划变化返回 409 `AGENT_CONFIG_CHANGED`。逐文件备份，冲突跳过，`notice` 说明保留的配置 |
 | `POST /api/admin/agents/skill` | 同上。请求体 `{}`。返回禁止缓存的 `application/zip`，仅包含生成的 `savalet-context/SKILL.md` 和其中的本机命令示例 |
 | `GET /api/admin/annotations` | 可按 `status`、`doc_id`、`kind`、`drift` 过滤。先过滤，再按 `offset`（从 0 开始）、`limit`（1–300，默认 300）分页。返回当前页 `annotations`、匹配数 `total`、`offset`、`limit`，以及不随筛选和翻页变化的可见范围统计 `stats` |
 | `POST /api/admin/annotations/:id/reverify` | WebUI 携带 `If-Match`，值为已查看切片的 `content_version`（带双引号）。原文版本已改变返回 412，无法确认当前版本返回 404。兼容旧客户端省略请求头 |

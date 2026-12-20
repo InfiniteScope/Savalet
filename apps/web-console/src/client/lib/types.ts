@@ -1322,6 +1322,7 @@ export interface DetectedLocalAgent {
   mcp_status: AgentInstallComponentState;
   skill_status: AgentInstallComponentState;
   preferences_status?: AgentInstallComponentState;
+  preferences_mode?: Exclude<import("@savalet/contracts/agent-clients").PreferenceChange, "remove">;
   recommended_selected: boolean;
 }
 
@@ -1342,7 +1343,7 @@ export interface AgentInstallRequest {
   agents: LocalAgentId[];
   install_skill: boolean;
   install_mcp: boolean;
-  preferences?: "read" | "remove";
+  preferences?: import("@savalet/contracts/agent-clients").PreferenceChange;
   disconnect?: boolean;
 }
 

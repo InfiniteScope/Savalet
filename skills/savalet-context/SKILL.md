@@ -2,6 +2,7 @@
 name: savalet-context
 description: >-
   参考以往样本创作、核对过去的决定、用个人笔记回答或按用户偏好解释概念时，即使用户未点名也适用。
+  已开启 prefs 偏好建议时，用户说出长期习惯、反复纠正你或明确希望沿用某种做法，也请在本轮处理。
   通过 Savalet（知侍）获取个人本地知识库证据、分层文档大纲（L0 概览 → L1 章节树 → L2 行号切片）、
   关联知识批注与分域生效用户画像。支持零后台服务的 `savalet brief/outline/slice/annotate` CLI
   （免启动守护进程、最低 Token 开销）与 MCP 工具（stdio 内置离线直读 SQLite 兜底）；
@@ -13,6 +14,12 @@ description: >-
 Savalet 是用户的本地个人知识库与跨端上下文大脑。你可以通过 **免起服务的本地 CLI** 或 **MCP 工具**
 按需读取知识证据、长文档章节树、关联知识批注与分域用户画像。
 **不要假设自己能跳过权限边界读取任意磁盘、修改原文件、执行删除或跳过安全策略。**
+
+### 在用户给出反馈的这一轮
+
+只有看到已授权的 `prefs` 单句工具 `savalet_propose_profile_draft` 时，才主动提交建议。用户说“我平时喜欢先看重点”、反复纠正讲解方式，或明确希望以后沿用有效做法时，本轮摘录一句完整原话作为 `statement`，保留条件。即使同时提问，也不用等用户说“记住”。当前回答先落实这条要求，建议须经本人审核后才能跨对话使用。
+
+不把客套的“好”、一次性要求、引文或助手建议当成习惯。拒绝使用工具、拒绝记录、涉及隐私或项目私有内容时跳过。不要传整段对话、改写原话、重复提交或换工具绕过拒绝。只读接入不提交。仅有完整工具时，按用户的明确授权提交带来源的草稿。
 
 ## 两种零门槛接入通道（按环境自动择优）
 
@@ -63,7 +70,7 @@ savalet export-pack --partition Harness-Paper --out ./savalet-context-pack
 1. **知识检索**：先用 1 次 `savalet brief`（CLI）或 `savalet_brief`（MCP）拿到按预算裁剪的证据、批注与画像。
 2. **先树后片（读长论文/大源码必用）**：拿到长文档 `doc_id` 后，先调用 `savalet outline` / `savalet_get_outline` 看清全篇章节树，再按行号精准 `slice`，不靠盲猜多次检索浪费 Token。
 3. **跨端批注复利**：遇到值得长期复用的论文勘误、踩坑总结、架构洞见时，用 `savalet annotate` / `savalet_propose_annotation` 沉淀到独立批注层（默认进待审草稿；若本机主人已显式开启信任免审则自动生效，且绝不改原文件）。
-4. 用户明确表达今后要沿用的做法、纠正或个人兴趣时，可调用一次 `savalet_propose_profile_draft`。若 `prefs` 工具只接受 `statement`，仅摘录一句本人原话，保留条件。跳过临时要求、引文、敏感或项目私有内容和用户要求不记的内容。提案待主人审核，不能声称已生效。
+4. **偏好建议**：按上面的授权范围处理反馈。待审建议不会立即生效。
 
 ## 工具速查
 
@@ -74,7 +81,7 @@ savalet export-pack --partition Harness-Paper --out ./savalet-context-pack
 | 精确行号切片 | `savalet slice <doc_id> --start N --end M` | `savalet_slice_evidence` | 单次最多 200–400 行；不暴露宿主机绝对路径 |
 | 提交知识批注 | `savalet annotate <doc_id> --title ... --body ...` | `savalet_propose_annotation` | 独立 SQLite 存储，绝不修改原文件；默认 `draft`（主人可选开启本机信任免审） |
 | 分域用户画像 | `savalet export-pack --domain <d>` | `savalet_get_user_profile` | 支持细分场景 `domain`；默认仅 `active`；公开访客永远为空 |
-| 提交偏好草稿 | — | `savalet_propose_profile_draft` | 服务端强制 `draft` 待审核，必须附 `source_session_id` 与 `excerpt` |
+| 提交偏好草稿 | — | `savalet_propose_profile_draft` | `prefs` 只传 `statement`。完整工具按参数说明附上来源与摘录。均须本人审核 |
 
 ## 场景分域参数（`domain`）
 

@@ -17,8 +17,23 @@ export const JSON_AGENT_CLIENTS = [
 ] as const;
 
 export type JsonAgentId = (typeof JSON_AGENT_CLIENTS)[number][0];
-export type LocalAgentId = JsonAgentId | "codex" | "claude-code" | "opencode" | "kimi-code" |
-  "antigravity" | "deepseek-harness" | "dsh-headless";
+export const LOCAL_AGENT_IDS = [
+  "antigravity", "claude-code", "opencode", "codex", "kimi-code",
+  ...JSON_AGENT_CLIENTS.map(client => client[0]), "deepseek-harness", "dsh-headless",
+] as const;
+export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
+export type PreferenceChange = "read" | "feedback" | "remove";
+
+// Keep the existing CLI names and the source labels of previous suggestions.
+// This is an allow-list of labels only. It does not grant profile access.
+export function preferenceClient(id: LocalAgentId) {
+  return id === "deepseek-harness" ? "dsh-desktop" : id;
+}
+export type PreferenceClient = ReturnType<typeof preferenceClient>;
+export const PREFERENCE_CLIENTS = LOCAL_AGENT_IDS.map(preferenceClient);
+export function isPreferenceClient(id: unknown): id is PreferenceClient {
+  return PREFERENCE_CLIENTS.some(client => client === id);
+}
 
 export function jsonAgentEntry(id: LocalAgentId, spec: object) {
   if (id === "copilot-cli") return { type: "url" in spec ? "http" : "local", ...spec, tools: ["*"] };

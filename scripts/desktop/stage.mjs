@@ -34,6 +34,7 @@ if (!windows) {
 copy("apps/web-console/dist", "dist");
 copy("apps/server/src/pdf-worker.mjs", "scripts/pdf-worker.mjs");
 copy("apps/server/src/local-extract.mjs", "scripts/local-extract.mjs");
+copy("apps/server/src/agent-learning-worker.mjs", "scripts/agent-learning-worker.mjs");
 copy("apps/server/src/translation-worker.mjs", "scripts/translation-worker.mjs");
 copy("apps/server/src/translation-terms.mjs", "scripts/translation-terms.mjs");
 copy("apps/server/src/vendor/bergamot-translator.cjs", "scripts/vendor/bergamot-translator.cjs");
@@ -76,6 +77,9 @@ const result = await build({
   },
   outdir: destination, outExtension: { ".js": ".mjs" }, platform: "node", target: "node24",
   format: "esm", bundle: true, minify: true, legalComments: "eof", metafile: true, write: false,
+  // The UMD wrapper passes require as a parameter. Its relative impl/*
+  // imports would otherwise be looked up next to the staged launcher.
+  alias: { "jsonc-parser": realpathSync("apps/server/node_modules/jsonc-parser/lib/esm/main.js") },
   inject: ["scripts/desktop/runtime-home.mjs"],
   define: { SAVALET_DESKTOP_IDENTIFIER: JSON.stringify(identity) },
   banner: { js: "import {createRequire as __create} from 'node:module';const require=__create(import.meta.url);" },

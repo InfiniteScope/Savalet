@@ -34,7 +34,7 @@
 1. 在左侧「设置 → 模型与 RAG」优先配置对话模型并测试连通后保存，向量模型为可选项，不作为阅读资料的前置条件。
 2. 在右侧「知识库」点击「添加目录」或「粘贴路径」挂载本机资料目录并等待索引。
 3. 在对话区提问，点击回答中的引用标记，即可在右侧「证据」核对原文与行号。
-4. 在左侧「用户画像」手动补充术语和回答偏好，或在「待审建议」审核后续草稿。
+4. 打开「用户画像」，写一句你经常要交代的话，比如“改稿时请保留我的例子和语气”。可以先选一个示例再改，按 Ctrl + Enter（macOS 用 ⌘ + Enter）保存并生效。自动整理的建议在「待审建议」里，确认后生效。
 
 已有用户或跳过引导后，随时可在「设置 → 使用帮助」中点击重看按钮重新打开教程。
 
@@ -110,7 +110,7 @@ pnpm connect:preferences --apply opencode dsh-headless dsh-desktop
 pnpm connect:preferences --remove opencode dsh-headless dsh-desktop
 ```
 
-[接入命令](../scripts/connect-preferences.ts)针对默认目录中的已有配置，分别为 `~/.config/opencode/opencode.json` 与 `~/.dsh/profiles/{headless,desktop}/cordis.patch.yml`。修改前在原目录备份，不替换已有的 `savalet` 服务。若已有不同的 `prefs` 项会停止合并。重新启动客户端让新配置生效。移除时只清理本命令管理的条目。仓库或 Node 路径要变更时先移除再重新安装。
+[接入命令](../scripts/connect-preferences.ts)和桌面向导共用[客户端列表](agent-connections.md)，也可选 `codex`、`claude-code`、`workbuddy` 等。不传参数可查看支持的名称。DSH 需事先启动对应的客户端以生成补丁文件。修改前在原目录备份，不替换已有的 `savalet` 服务。若已有自定义同名 `prefs` 项会停止合并。重新启动客户端让新配置生效。移除时只清理本命令管理的条目。仓库或 Node 路径要变更时先移除再重新安装。
 
 服务通过本机 Node 启动 `apps/mcp-server/src/main.ts --preferences-only`，无需打开 Savalet 窗口。模型通过工具描述和 MCP 指引判断是否先取偏好，每轮最多建议一次。用“什么是线性规划？”测试，可在工具轨迹查找 `prefs_savalet_get_user_profile` 或 `mcp__prefs__savalet_get_user_profile`。具体调用取决于模型和客户端权限，问候、简单计算等适合直接作答。此模式只接受任务摘要，不接受工作区、草稿、知识检索或写入请求。其他已安装工具仍按各自配置工作。
 
@@ -125,13 +125,19 @@ savalet integrate deepseek-harness --transport http --url http://127.0.0.1:8787
 
 命令只生成配置片段。把示例端口换成实际监听端口。已设置主人令牌时，在客户端环境中提供 `SAVALET_OWNER_TOKEN`，不要把值写进仓库。可信单机未配置令牌时，可去掉生成片段中的授权头，直连本地回环地址。管理服务开启后，其他本机进程也可能拥有同样的权限。共用机器建议显式配置令牌。
 
+### 无需提醒 Agent 也能整理本机对话
+
+在「设置 → 跨端接入 → 本机接入」展开「从本机 Agent 对话学习偏好」。按需开启 Codex、OpenCode、DSH 或 Claude Code。默认只看开启后的近期对话，可另选近 7 天。此功能在本机整理，不使用模型。查看[记录范围、使用示例和撤销方式](agent-connections.md#从本机对话学习偏好)。
+
 ### 允许客户端提交待审建议
 
-在上述命令中加 `--feedback`。下列两条分别用于预览和启用。要切回只读，重新执行不带 `--feedback` 的 `--apply`，然后重启客户端。切换模式不会清空已提交的建议。
+打开「设置 → 跨端接入 → 本机接入 → 偏好建议」，选中可信客户端，预览变更后确认。重启客户端并新开对话。客户端可在你表达平时的习惯、纠正讲解方式或说明今后如何处理时提交一句原话。它不需要读取本机历史，也不保证每轮都会调用。要停止此通道，可将对应客户端切回「只读偏好」并重启。已提交的建议会保留。另行启用的本机对话学习、完整 MCP 工具需各自关闭。
+
+命令行也可加 `--feedback`。下列两条分别用于预览和启用。切回只读时重新执行不带 `--feedback` 的 `--apply`。
 
 ```powershell
-pnpm connect:preferences --feedback opencode dsh-headless dsh-desktop
-pnpm connect:preferences --apply --feedback opencode dsh-headless dsh-desktop
+pnpm connect:preferences --feedback opencode dsh-headless dsh-desktop codex
+pnpm connect:preferences --apply --feedback opencode dsh-headless dsh-desktop codex
 ```
 
 例如在 OpenCode 说“以后做代码审查时，先指出用户会碰到的问题，因为我在手机上看。”打开 Savalet 的「用户画像 → 待审建议」，核对来源、原话和拟采用的做法。采纳后，在 DSH 新对话做代码审查时即可读取该做法。这里的原因保留在本地依据中，不进入任务简报。来源标签表示提交渠道，无法证明模型逐字转述了用户的话。可编辑后采纳或永久忽略。更改已有做法需再次审核，手动保护或置顶的记录请在 Savalet 中直接编辑。

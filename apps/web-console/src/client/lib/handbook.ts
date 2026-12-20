@@ -83,17 +83,19 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
     {
       id: "profile", label: t("个人偏好", "Profile"),
       title: t("哪些习惯值得记住？", "What should I remember?"),
-      summary: t("比如「看论文时先讲实验限制」。在用户画像里核对建议，决定哪条保留、用在哪类问题上。",
-        "For example, “Start paper reviews with the limitations.” Review suggestions and decide when each one applies."),
+      summary: t("把你常要重复交代的事写成一句话。比如「讲新概念时，先用我熟悉的电路打个比方，再推公式」。",
+        "Write down something you often repeat. For example, “When teaching a new concept, use a circuit analogy before the math.”"),
       action: t("查看用户画像", "Review preferences"), destination: "profile",
       steps: [
-        t("进入「用户画像」，查看生效偏好，或用「添加偏好」写下一个具体习惯。只在某类任务需要时，选对应领域。",
-          "Review active preferences or add a specific one. Choose a domain if it only applies to certain tasks."),
+        t("在「用户画像」点「添加偏好」，直接写，或选个示例改成自己的话。说清什么时候用、希望怎么做、要避开什么。",
+          "In Profile, choose Add preference. Write your own or edit an example. Say when it applies, what helps and what to avoid."),
+        t("核对分类和生效场景，再点「保存并生效」。只在写作时用的习惯，可以选「写作与笔记」。手写偏好会优先保留。",
+          "Check the category and scope, then choose Save and apply. Use Writing & notes for writing habits. Manual preferences take priority."),
         t("打开「待审建议」查看依据，确认、修改或拒绝。外部 Agent 提交的建议需要你审核。",
           "Check the evidence behind suggestions. Edit, approve or dismiss them. Suggestions from external agents require your review."),
         t("过时的规则可以编辑或删除。接入其他 Agent 前，先预览会交给它的简报。",
           "Edit or delete outdated rules. Preview the brief before sharing it with another agent."),
-      ], tags: "记忆 学习 画像 习惯 偏好 纠正 草稿 profile memory review",
+      ], tags: "记忆 学习 画像 习惯 偏好 手写 添加偏好 生效场景 纠正 草稿 profile memory review add preference scope",
     },
     {
       id: "interop", label: t("跨端接入", "Agents"),
@@ -106,8 +108,10 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
       steps: local ? [
         t("打开「跨端接入 → 本机接入」，选择信任的客户端。未检测到时可展开其他客户端，或复制接入提示词交给 Agent。Marvis 支持导入技能或手动配置 MCP。",
           "Open Connections and pick a trusted client. Expand the list if it is missing, or copy the setup prompt to your agent. For Marvis, import the skill or configure MCP manually."),
-        t("选择「只读偏好」或「知识库与工具」，核对技能和 MCP 配置。可先预览，再点「一键接入」。冲突项会跳过。",
-          "Choose read-only preferences or library and tools. Check the skill and MCP changes, then connect. Conflicts are skipped."),
+        t("选择「只读偏好」或「知识库与工具」。想让 Agent 提交待审建议，选「偏好建议」。先预览配置，再确认接入。",
+          "Choose read-only preferences, library access, or preference feedback for review. Preview the changes and confirm."),
+        t("也可以展开「从本机 Agent 对话学习偏好」，按客户端开启。默认只整理开启后的发言，可另选近 7 天。到「用户画像 → 待审建议」审核。",
+          "Optionally enable local conversation learning per client. It starts with new messages unless you include up to seven days of history. Review suggestions in Profile."),
         t("重启客户端并新建对话，问「按我的习惯总结上次评审」。检查工具调用是否有 Savalet。远程模型可能收到查询结果。",
           "Restart the client and ask in a new chat, “Summarize the last review in my usual style.” Check for a Savalet tool call. Remote models may receive the results."),
       ] : [

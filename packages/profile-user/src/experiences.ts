@@ -6,6 +6,8 @@ import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 // Keep a user's explanation as private evidence. The action, not the explanation,
 // is shared with a client. Avoid losing qualifications that follow a reason.
 const ROUTINE = /^(?:以后|今后|下次起|每次|平时|我希望以后|我习惯在)(?:请)?([^，,。！？!?\n]{2,40}?)(?:的时候|时)[，, ]+(.{2,180})$/u;
+// A subject followed by a comma can introduce a condition without a literal “时”.
+const ANSWER = /^(?:以后|今后|下次起|每次|平时|我希望以后|默认)(?:请你?|你)?((?:回答|解答|回复)[\p{L}\p{N} +#/-]{1,30}?(?:问题|提问|咨询|疑问))(?:的时候|时)?[，, ]+(.{2,180})$/u;
 const CUE = /^(?:以后|今后|平时|每次|我希望以后|下次起|我习惯在|我(?:更|比较)?(?:喜欢|偏好|习惯)|请记住|默认)/;
 
 export function durableStatement(text: string): boolean {
@@ -25,13 +27,24 @@ function canonicalTrigger(text: string): string {
 export function parseRoutine(text: string): ProgrammaticCandidate | null {
   const statement = text.trim();
   if (!durableStatement(statement)) return null;
-  const match = ROUTINE.exec(statement);
+  const response = ANSWER.exec(statement);
+  const answer = response && /^(?:请|尽量|都|默认|别|不要|不用)*(?:先|首先|开头|第一步|直接|结论先行)/.test(response[2]!) ? response : null;
+  const match = answer ?? ROUTINE.exec(statement);
   if (!match) return null;
   const trigger = match[1]!.trim();
   if (!trigger || /(?:这个|本|当前)(?:项目|工作区|仓库)|仅限/.test(trigger)) return null;
   const full = match[2]!.replace(/[。！!]+$/, "").trim();
-  const action = full.split(/(?:[，,。]\s*)?(?:因为|原因是|这样我|方便我)/)[0]!.trim();
+  const action = full.split(/(?:[，,。]\s*)?(?:因为|原因是|这样我|方便我)|[，,。]\s*我(?:会|就|也能)?更容易/)[0]!.trim();
   if (/[。！!]/.test(action) || action.length < 2 || (full !== action && /例外|除非|但|除了|如果/.test(full.slice(action.length)))) return null;
+  if (answer) {
+    // Keep the established communication key for scoped answer structures.
+    // A general response_structure rule would otherwise lose the subject.
+    return {
+      scope: classifyScenarioDomain(trigger), category: "communication", key: "answer_structure",
+      label: trigger, value: trigger + "时，" + action + "。",
+      excerpt: statement, confidence: 0.8, source_session_id: "dialogue_extraction",
+    };
+  }
   return {
     scope: classifyScenarioDomain(canonicalTrigger(trigger)), category: "workflow",
     key: "routine_" + createHash("sha256").update(canonicalTrigger(trigger).normalize("NFKC").toLowerCase().replace(/\s+/g, "")).digest("hex").slice(0, 12),
@@ -50,6 +63,14 @@ export function routineApplies(value: string, query: string, label?: string): bo
   if (!trigger) return false;
   // A shared object doesn't imply a shared task (write vs review code).
   const canonical = canonicalTrigger(trigger);
+  const answerTopic = trigger.match(/^(?:回答|解答|回复)(.+?)(?:相关的?|类的?|的)?(?:问题|提问|咨询|疑问)$/u)?.[1];
+  if (answerTopic) {
+    if (practiceFor(query) || /(?:写|生成|起草|制作|整理成)(?:一份?|一篇|一个)?(?:文章|文案|报告|演讲稿|稿子|邮件|简历|海报)/.test(query)) return false;
+    if (/^(?:所有|各种|任何|我的)$/.test(answerTopic) || query.includes(answerTopic)) return true;
+    if (/^(?:技术|工程|计算机)$/.test(answerTopic)) return ["domain:open_source", "domain:math_modeling", "domain:ai_agent", "domain:design_ui"]
+      .includes(classifyScenarioDomain(query));
+    return false;
+  }
   if (/^(?:写代码|写博客|读论文|做代码审查)$/.test(canonical)) {
     const practice = practiceFor(canonical);
     return practice !== null && practice === practiceFor(query);

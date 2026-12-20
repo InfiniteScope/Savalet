@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { isPreferenceClient, preferenceClient } from "@savalet/contracts/agent-clients";
 import JSZip from "jszip";
 import { parse as parseJsonc } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
@@ -133,6 +134,55 @@ test("retain legacy locations and refuse ambiguous or owner-edited files, includ
   assert.equal(read(".codebuddy/skills/savalet-context/SKILL.md"), "otherSecret");
   assert.ok(read(".workbuddy/mcp.json").includes("otherSecret"));
   assert.ok(read(".codex/config.toml").includes("otherSecret"));
+});
+
+test("opt-in feedback can switch back to read-only, or disconnect, for every managed client", t => {
+  const { options, apply, read, write } = fixture(t);
+  write(".codebuddy/.mcp.json", "{}");
+  write(".codebuddy/mcp.json", "{}");
+  write(".dsh/profiles/headless/cordis.patch.yml", "[]\n");
+  write(".dsh/profiles/desktop/cordis.patch.yml", "[]\n");
+  const original = '[model_providers.example]\r\nname = "otherSecret"\r\n';
+  write(".codex/config.toml", original);
+  const agents = [...SUPPORTED_LOCAL_AGENT_IDS];
+  const prefs = { agents, install_skill: false, install_mcp: true, preferences: "read" as const };
+  const feedback = { ...prefs, preferences: "feedback" as const };
+  const scan = () => scanLocalClients(options).agents;
+  assert.ok(agents.every(agent => isPreferenceClient(preferenceClient(agent))));
+  assert.equal(apply(prefs).summary.succeeded, agents.length);
+  const before = previewLocalAgentInstall(options, prefs);
+  assert.throws(() => applyLocalAgentInstall(options, { ...feedback, preview_hash: before.preview_hash }), AgentPreviewChanged);
+  assert.ok(scan().every(agent => agent.preferences_mode === "read"));
+  const preview = previewLocalAgentInstall(options, feedback);
+  for (const plan of preview.plans) {
+    assert.equal(plan.action, "update");
+    assert.equal(plan.will_backup, true);
+    assert.ok(plan.after_preview.includes("--feedback-client=" + preferenceClient(plan.agent_id)));
+  }
+  assert.equal(apply(feedback).summary.succeeded, agents.length);
+  assert.equal(apply(feedback).summary.unchanged, agents.length);
+  assert.ok(scan().every(a => a.preferences_mode === "feedback" && a.mcp_status === "missing" && a.skill_status === "missing"));
+  assert.equal(apply(prefs).summary.succeeded, agents.length);
+  assert.ok(scan().every(agent => agent.preferences_mode === "read"));
+  assert.equal(apply(feedback).summary.succeeded, agents.length);
+  assert.equal(apply({ ...prefs, preferences: "remove" }).summary.succeeded, agents.length);
+  assert.ok(scan().every(agent => agent.preferences_status === "missing" && !agent.preferences_mode));
+  assert.ok(read(".codex/config.toml").startsWith(original));
+});
+
+test("shared preferences keep a single source label and edits to managed prefs are protected", t => {
+  const { options, apply, write, read } = fixture(t);
+  write(".codebuddy/mcp.json", "{}");
+  const prefs: AgentInstallRequest = {
+    agents: ["codebuddy", "codebuddy-ide", "codex"], install_skill: false, install_mcp: true, preferences: "feedback",
+  };
+  assert.equal(apply(prefs).summary.succeeded, 2);
+  assert.ok(scanLocalClients(options).agents.filter(a => prefs.agents.includes(a.id)).every(a => a.preferences_mode === "feedback"));
+  const edited = read(".codex/config.toml").replace("args =", "# custom\nargs =");
+  write(".codex/config.toml", edited);
+  assert.equal(applyLocalAgentInstall(options, { ...prefs, preferences: "read" }).summary.failed, 1);
+  assert.equal(read(".codex/config.toml"), edited);
+  assert.ok(read(".codebuddy/mcp.json").includes("--preferences-only"));
 });
 
 test("guard shared ZCode services and update only unchanged generated skills", (t) => {

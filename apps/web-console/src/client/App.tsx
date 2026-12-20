@@ -2487,9 +2487,9 @@ export function App() {
     async (manual: ManualProfileInput): Promise<void> => {
       await addProfileEntry(manual);
       await loadProfile();
-      showToast("偏好已新增并刷新画像列表。");
+      showToast(language === "en" ? "Preference saved." : "偏好已保存并生效。");
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleReview = useCallback(
@@ -4170,6 +4170,7 @@ export function App() {
 
           {centerView === "profile" && ownerView ? (
             <ProfileView
+              en={language === "en"}
               entries={profileEntries}
               promptBudget={profilePromptBudget}
               workspaces={workspaces}

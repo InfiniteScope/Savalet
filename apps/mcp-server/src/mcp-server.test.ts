@@ -937,6 +937,16 @@ test("production stdio entry discovers tools without touching storage and lazy-l
   await service.reviewDraft(ctx, entries[0]!.entry_id, "active");
   const [after] = send(["--preferences-only"], [query]);
   assert.match(JSON.stringify(after), /手动验证/);
+  const [discover, pending] = send(["--feedback-client=codex"], [
+    { method: "tools/list" }, { method: "tools/call", params: { name: MCP_DRAFT_TOOL_NAME,
+      arguments: { statement: "我平时喜欢先看重点。" } } },
+  ]);
+  assert.deepEqual(discover.tools.map((tool: { name: string }) => tool.name), ["savalet_get_user_profile", MCP_DRAFT_TOOL_NAME]);
+  assert.ok(discover.tools.every((tool: { description: string }) => tool.description.includes("反复纠正")));
+  assert.match(JSON.stringify(pending), /pending_review/);
+  const newItem = (await service.listEntries(ctx)).find(entry => entry.status === "draft")!;
+  assert.equal(newItem.evidence.source_session_id, "agent:codex");
+  assert.equal(newItem.key, "behavior_brief");
   assert.ok(!existsSync(dataDir));
 });
 
@@ -1706,6 +1716,11 @@ test("feedback is attributed, reviewed, transferable by task and reversible only
     assert.ok((await post(makeServer({ ...opts, ...override }).server, statement)).error);
   }
   assert.ok((await post(oc, statement, { status: "active" })).error);
+  assert.ok((await post(oc, statement, { previous_statement: statement })).error);
+  for (const s of ["我平时喜欢先看重点，但不用记。", "同事说我平时喜欢先看重点。", "我平时喜欢先看重点，不要同步。",
+    "我平时喜欢先看重点。还有几句话。", "这回我想先看重点。", "我平时喜欢先看重点，别保存。", "这个例子很好。"]) {
+    assert.notEqual((await post(oc, s)).status, "pending_review");
+  }
   for (const s of ["这次请先给结论", "以后写博客时，写上我的密码。", "以后在这个项目做代码审查时，给我截图。", "我不再关注强化学习。"]) {
     assert.notEqual((await post(oc, s)).status, "pending_review");
   }

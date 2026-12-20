@@ -10,6 +10,8 @@ export function useSidebarCounts(
   const [telemetryCount7d, setTelemetryCount7d] = useState<number | null>(null);
   const [annotationStats, setAnnotationStats] = useState<BadgeStats | null>(null);
   const [draftProfileCount, setDraftProfileCount] = useState(0);
+  const countRef = useRef(0);
+  countRef.current = entries.filter(entry => entry.status === "draft").length;
   const controller = useRef<AbortController | null>(null);
   const timer = useRef<number | null>(null);
   const showingProfile = useRef(profileOpen);
@@ -48,7 +50,7 @@ export function useSidebarCounts(
         // Keep the last known badges. Opening a panel still loads its own details.
       }
     }
-    if (afterChat) timer.current = window.setTimeout(() => void read(0), 1500);
+    if (afterChat) timer.current = window.setTimeout(() => void read(0), 350);
     else void read(0);
   }, [cancel, owner, refreshProfile]);
 
@@ -72,7 +74,25 @@ export function useSidebarCounts(
   }, [owner, cancel, refreshSidebar, refreshProfile]);
 
   useEffect(() => {
-    if (owner && profileOpen) void refreshProfile();
+    if (!owner || !profileOpen) return;
+    void refreshProfile();
+    // An MCP client can add a draft while this page is already open. Check
+    // only the count and avoid a full reload when it has not changed.
+    const request = new AbortController();
+    let reading = false;
+    const timerId = window.setInterval(async () => {
+      if (document.hidden || reading) return;
+      reading = true;
+      try {
+        const result = await fetchProfileDraftCounts(request.signal);
+        if (!request.signal.aborted && result.pending_profile_drafts !== countRef.current) await refreshProfile();
+      } catch { /* a later check or window focus will retry */ }
+      finally { reading = false; }
+    }, 8000);
+    return () => {
+      request.abort();
+      window.clearInterval(timerId);
+    };
   }, [owner, profileOpen, refreshProfile]);
 
   useEffect(() => {

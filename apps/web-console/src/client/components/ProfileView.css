@@ -1,0 +1,133 @@
+.prof-inner {
+  container-type: inline-size;
+}
+
+.prof-first-tip {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.prof-first-tip > svg,
+.prof-first-tip .ghost-btn {
+  color: var(--accent-teal);
+}
+
+.prof-quick-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-inline-size: 0;
+}
+
+.prof-quick .prof-presets {
+  min-height: 26px;
+  gap: 6px;
+}
+
+.prof-quick .prof-preset-chip {
+  min-height: 26px;
+  height: auto;
+  padding-block: 3px;
+  border-style: solid;
+  border-color: var(--line-subtle);
+}
+
+.prof-quick .prof-preset-chip:hover {
+  border-color: var(--accent-teal-border);
+}
+
+.prof-quick-clear {
+  margin-inline-start: auto;
+}
+
+.prof-quick .prof-composer-meta {
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.prof-quick .prof-composer-meta label,
+.prof-duplicate {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.prof-quick .prof-compact-select {
+  min-width: 0;
+  max-width: min(240px, 100%);
+  text-overflow: ellipsis;
+}
+
+.prof-quick-options summary {
+  width: fit-content;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.prof-quick-options .prof-composer-meta {
+  margin-top: 8px;
+}
+
+.prof-quick-options .prof-optional-label {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.prof-duplicate {
+  flex-wrap: wrap;
+  white-space: normal;
+  color: var(--accent-teal);
+}
+
+.prof-inner [id^="profile-entry-"]:focus {
+  outline: 2px solid var(--accent-teal);
+  outline-offset: 2px;
+}
+
+@container (max-width: 560px) {
+  .prof-quick .prof-composer-meta {
+    flex: 1 1 100%;
+  }
+
+  .prof-quick .prof-composer-meta label {
+    flex: 1 1 180px;
+    justify-content: space-between;
+  }
+
+  .prof-quick .prof-compact-select {
+    flex: 1;
+  }
+
+  .prof-quick .prof-composer-foot .primary-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .prof-quick .prof-alias-inputs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .prof-quick .prof-alias-arrow {
+    display: none;
+  }
+
+  .prof-bar-right,
+  .prof-bar-left {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+}

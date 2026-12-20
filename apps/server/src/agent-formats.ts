@@ -2,12 +2,10 @@ import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, relative } from "node:path";
 import { applyEdits, modify, parse, visit, type ParseError } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
-import { jsonAgentEntry, type LocalAgentId } from "@savalet/contracts/agent-clients";
+import { jsonAgentEntry, type LocalAgentId, type PreferenceChange } from "@savalet/contracts/agent-clients";
 import { ManualAgentConfig, AgentConfigError } from "./agent-files.ts";
 
 export type Command = { command: string; args: string[] };
-export type PreferenceClient = "opencode" | "dsh-headless" | "dsh-desktop";
-export type PreferenceChange = "read" | "feedback" | "remove";
 export type Edit = { content: string; preview: string; present: boolean; notice?: string };
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -106,12 +104,13 @@ export function editJsonMcp(
   return { content: bom + next, preview, present };
 }
 
-export function editCodexToml(raw: string, spec: Command, preferences: boolean, remove: boolean): Edit {
+export function editCodexToml(raw: string, spec: Command, preferences: boolean, remove: boolean, alternate?: Command): Edit {
   const name = preferences ? "prefs" : "savalet";
   const section = "[mcp_servers." + name + "]";
   const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-  const block = [section, "command = " + JSON.stringify(spec.command),
-    "args = " + JSON.stringify(spec.args)].join(eol);
+  const render = (cmd: Command) => [section, "command = " + JSON.stringify(cmd.command),
+    "args = " + JSON.stringify(cmd.args)].join(eol);
+  const block = render(spec);
   const parseTable = (source: string) => {
     try { return parseToml(source.replace(/^\uFEFF/, "")); }
     catch { throw new AgentConfigError("Codex 配置无法解析为 TOML，已保留原件。"); }
@@ -123,21 +122,28 @@ export function editCodexToml(raw: string, spec: Command, preferences: boolean, 
     ? Object.create(null) as Record<string, unknown> : objectField(before, "mcp_servers");
   const desired = objectField(parseTable(block), "mcp_servers")[name];
   const present = Object.hasOwn(servers, name);
-  if (present && !isDeepStrictEqual(servers[name], desired)) {
-    throw new ManualAgentConfig("Codex 中已有自定义 " + name + " 服务，请手动合并。");
+  const switching = present && !isDeepStrictEqual(servers[name], desired);
+  let managed = block;
+  if (switching) {
+    if (!preferences || !alternate ||
+        !isDeepStrictEqual(servers[name], objectField(parseTable(render(alternate)), "mcp_servers")[name])) {
+      throw new ManualAgentConfig("Codex 中已有自定义 " + name + " 服务，请手动合并。");
+    }
+    managed = render(alternate);
   }
   const preview = remove ? "移除 " + section : block;
-  if (present !== remove) return { content: raw, preview, present };
+  if (present !== remove && !switching) return { content: raw, preview, present };
   let content: string;
-  if (remove) {
-    // Remove only an exact generated section, never user comments or other tables.
-    const index = raw.indexOf(block);
-    const rest = raw.slice(index + block.length);
+  if (remove || switching) {
+    // Change only an exact generated section, never user comments or other tables.
+    const index = raw.indexOf(managed);
+    const rest = raw.slice(index + managed.length);
     if (index < 0 || (index > 0 && raw[index - 1] !== "\n") || (rest && !rest.startsWith(eol))) {
       throw new ManualAgentConfig("Codex 配置已被编辑，请手动移除该服务。");
     }
-    content = raw.slice(0, index) + rest.slice(eol.length);
-    delete servers[name];
+    content = raw.slice(0, index) + (remove ? rest.slice(eol.length) : block + rest);
+    if (remove) delete servers[name];
+    else servers[name] = desired;
   } else {
     const separator = !raw || raw.endsWith(eol + eol) ? "" : raw.endsWith(eol) ? eol : eol + eol;
     content = raw + separator + block + eol;

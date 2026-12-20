@@ -1,5 +1,6 @@
 // 工具说明和权限选择共用一份定义。发现及列举工具不依赖数据库、IPC 或画像服务。
 import { USER_PROFILE_CATEGORIES } from "@savalet/contracts/types";
+import { isPreferenceClient, type PreferenceClient } from "@savalet/contracts/agent-clients";
 import type { DocumentOutline, IndexOutlineParams, ViewerRole } from "@savalet/contracts";
 import type { UserProfileService } from "@savalet/profile-user";
 import type { ContextBriefOptions } from "./brief.ts";
@@ -41,10 +42,10 @@ export interface McpToolDefinition {
 }
 
 export interface McpServerOptions extends ContextBriefOptions {
-  /** 专供客户端按需获取简短偏好。不开放知识库、完整导出或写入口。 */
+  /** 专供客户端按需获取简短偏好。不开放知识库、完整导出，默认只读。 */
   preferences_only?: boolean;
   /** 由本机启动参数指明来源，不能由工具参数设置。 */
-  feedback_client?: "opencode" | "dsh-headless" | "dsh-desktop";
+  feedback_client?: PreferenceClient;
   /** 可选的局部用户画像服务；未提供时画像工具返回明确错误，不影响其余只读能力。 */
   profile_user?: UserProfileService;
   /** 可选自定义分层大纲解析器（例如接入服务端的快模型摘要缓存）。 */
@@ -73,7 +74,8 @@ function normalizeAllowedScopes(scopes: readonly string[]): string[] {
 
 const BRIEF_GUIDE = "用户要求参考以往的样本、旧记录、自己的笔记或项目约定来创作、分析、核对时，即使未点名知识库，也先调用 savalet_brief。保留原话中的主题简称和时间范围。默认先取简报，若需多份样本，先查不同年份的代表文件，仅对缺失细节续读切片。跨期结论核对不同日期的原文，区分样本事实与新创作。已有足够证据就作答，勿逐篇重复读大纲或画像。只查事实或拒绝画像时设 include_profile=false。拒绝工具或本地检索时跳过。";
 const PREFERENCE_GUIDE = "解释概念、比较、给建议、写作或编码前，先调用一次 savalet_get_user_profile。query 保留任务动作、主题和本轮限制，包括不需要例子或指定的类比领域，勿自行补充限制。回答要落实适用的讲解顺序和举例方式，用类比时点明对应关系与局限。可选背景不能当作身份或专长。当前要求优先，勿复述画像。已从简报取得偏好、问候、纯计算、格式转换或用户拒绝使用工具或画像时跳过。";
-const FEEDBACK_GUIDE = "用户本人明确说明今后做法、近期/长期兴趣、亲自验证过的通用解决办法，或纠正你的讲解习惯（“别…，我更在意…”）时，回答前调用一次 savalet_propose_profile_draft。即使同时提问、没有说“记住”也适用。statement 仅逐字摘录用户的一句话，保留适用条件和原因。不要提交引文、助手建议、临时要求、项目私有内容、敏感信息或用户要求不记的内容。未确认前不能称已记住。";
+const FEEDBACK_CUE = "用户说出平时的习惯、反复纠正你的回答方式或明确说今后沿用某个做法时，本轮就用 prefs 的 savalet_propose_profile_draft 提交待审，无需等用户说“记住”。";
+const FEEDBACK_GUIDE = FEEDBACK_CUE + "近期或长期兴趣、本人验证有效的通用办法也适用。只传一句完整的本人原话，保留条件。遇到提问与偏好并存时，查询和提建议各一次。单纯赞同、临时要求、引文、助手建议、敏感或项目私有内容、拒绝工具或记录时跳过。不要补写、重试或声称已生效。";
 const TASK_QUERY = { type: "string", minLength: 1, maxLength: 500, description: "简短任务主题与本轮要求，不含密钥、私密原文或路径。" };
 
 const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
@@ -205,7 +207,7 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
   Object.freeze({
     name: MCP_DRAFT_TOOL_NAME,
     description:
-      "提交一条用户偏好草稿（服务端强制 draft 待人工审核，不写磁盘笔记、不直接生效）。",
+      "经用户授权提交一条偏好草稿，附真实来源与本人原话，待审核后生效。若已开启 prefs 偏好建议，优先用其单句入口，勿重复提交或绕过拒绝。",
     inputSchema: {
       type: "object",
       properties: {
@@ -272,7 +274,8 @@ export function createToolCatalog(options: Pick<McpServerOptions,
   const role = roleForScopes(options.role, configured);
   // HTTP 宿主已收窄过一次，直接调用本模块时也必须向 IPC 传相同的可见范围。
   const allowedScopes = role === "guest" ? configured.filter(scope => scope === "blog-public") : configured;
-  const feedback = options.preferences_only && role === "owner" ? options.feedback_client : undefined;
+  const feedback = options.preferences_only && role === "owner" && isPreferenceClient(options.feedback_client)
+    ? options.feedback_client : undefined;
   const instructions = role === "guest"
     ? "仅查询公开资料。先用 savalet_brief 查找相关证据，必要时再读取原文。"
     : options.preferences_only ? PREFERENCE_GUIDE + (feedback ? FEEDBACK_GUIDE : "")
@@ -288,9 +291,7 @@ export function createToolCatalog(options: Pick<McpServerOptions,
       if (role === "guest") return [];
       const tools: McpToolDefinition[] = [{
         name: "savalet_get_user_profile",
-        description: PREFERENCE_GUIDE + (feedback
-          ? " 若用户在提问的同时明确纠正你的回答方式（例如「别…，我更关心…」），请同时用 savalet_propose_profile_draft 提交原话待审。临时要求除外。"
-          : ""),
+        description: PREFERENCE_GUIDE + (feedback ? FEEDBACK_CUE : ""),
         inputSchema: {
           type: "object", properties: { query: { ...TASK_QUERY } }, required: ["query"], additionalProperties: false,
         },
@@ -301,7 +302,8 @@ export function createToolCatalog(options: Pick<McpServerOptions,
         description: FEEDBACK_GUIDE,
         inputSchema: {
           type: "object", required: ["statement"], additionalProperties: false,
-          properties: { statement: { type: "string", minLength: 4, maxLength: 240 } },
+          properties: { statement: { type: "string", minLength: 4, maxLength: 240,
+            description: "逐字摘录用户原话，含适用条件。不要粘贴整段聊天记录、助手回答或私密信息。" } },
         },
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false },
       });

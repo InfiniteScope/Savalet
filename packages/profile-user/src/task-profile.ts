@@ -211,6 +211,7 @@ function rankEntries(entries: readonly UserProfileEntry[], options: TaskProfileO
         (entry.scope.startsWith("ws:") && options.workspaceScope !== entry.scope) ||
         (entry.key.startsWith("decision_") && !entry.scope.startsWith("ws:")))) continue;
     const routine = (entry.category === "workflow" && (entry.key.startsWith("routine_") || (!!routineTrigger(entry.value) && !exampleTopic(entry.value)))) ||
+      (entry.key === "answer_structure" && !!routineTrigger(entry.value)) ||
       (entry.category === "communication" && /(?:分享|演讲|汇报|讲座|交流会|讨论会)$/.test(routineTrigger(entry.value) ?? ""));
     if (routine && !routineApplies(entry.value, query, entry.label)) continue;
     const topic = teachingTopic(entry);

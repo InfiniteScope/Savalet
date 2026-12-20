@@ -814,6 +814,14 @@ test("admin profile synthesize scans catalogRes.files and owner sessions program
   );
   assert.equal(chatRes.status, 200);
 
+  // 明确指令随请求进入待审，后续批量归纳不能再生成同样的建议。
+  const immediate = await fetch(base + "/api/admin/profile?status=draft", { headers });
+  assert.equal(immediate.status, 200);
+  const { entries: early } = await immediate.json() as { entries: UserProfileEntry[] };
+  const instructions = early.filter(e => ["engineering_constraints", "visual_design_taste"].includes(e.key));
+  assert.equal(instructions.length, 2);
+  assert.ok(instructions.every(e => e.scope === "ws:notes" && e.status === "draft"));
+
   // 公开访客不得触发归纳
   const guestSynth = await fetch(`${base}/api/admin/profile/synthesize`, { method: "POST" });
   assert.equal(guestSynth.status, 403);
@@ -839,25 +847,23 @@ test("admin profile synthesize scans catalogRes.files and owner sessions program
   assert.ok(synthBody.created.length >= 4, `应归纳出目录与对话草稿，实际 ${synthBody.created.length}`);
   assert.ok(synthBody.created.some((e) => e.key === "primary_domains"));
   assert.ok(synthBody.created.some((e) => e.key === "tech_stack"));
-  assert.ok(
-    synthBody.created.some(
-      (e) =>
-        e.key === "engineering_constraints" ||
-        e.key === "visual_design_taste" ||
-        e.key === "hard_constraints",
-    ),
-  );
+  for (const instruction of instructions) {
+    const matches = synthBody.entries.filter(e => e.key === instruction.key);
+    assert.deepEqual(matches.map(e => e.entry_id), [instruction.entry_id]);
+    assert.ok(!synthBody.created.some(e => e.key === instruction.key));
+  }
 
-  // 批量确认所有新生成的草稿
+  // 即时和后台两条通道产生的草稿都要经本人审核。
+  const pending = synthBody.entries.filter(e => e.status === "draft");
   const batchRes = await postJson(
     base,
     "/api/admin/profile/review-batch",
-    { action: "confirm", entry_ids: synthBody.created.map((e) => e.entry_id) },
+    { action: "confirm", entry_ids: pending.map((e) => e.entry_id) },
     headers,
   );
   assert.equal(batchRes.status, 200);
   const batchBody = (await batchRes.json()) as { updated: UserProfileEntry[]; entries: UserProfileEntry[] };
-  assert.equal(batchBody.updated.length, synthBody.created.length);
+  assert.equal(batchBody.updated.length, pending.length);
   assert.ok(batchBody.updated.every((e) => e.status === "active"));
 
   // 导出验证自然语言 Agent 简报
@@ -2302,6 +2308,23 @@ test("admin catalog and document endpoints filter paths and support keyword pagi
   assert.equal(missingDoc.status, 404);
 });
 
+test("two manual profile forms with the same title return one creation and a readable conflict", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-manual-profile-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const profile = createUserProfileService({ storage_path: join(dir, "profile.json") });
+  const { base } = await startServer(t, { profile });
+  const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
+  const responses = await Promise.all(["a", "b"].map(suffix => postJson(base, "/api/admin/profile", {
+    key: "explicit_" + suffix.repeat(16), scope: "global", category: "constraint",
+    label: "Editing notes", value: "Private input " + suffix, status: "active",
+  }, headers)));
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 409]);
+  const body = await responses.find(r => r.status === 409)!.json();
+  assert.equal(body.error, "INVALID_STATE");
+  assert.match(body.message, /已有/);
+  assert.doesNotMatch(JSON.stringify(body), /Private input/);
+});
+
 test("admin profile POST creates active or draft entries inside owner scopes", async (t) => {
   const profile = makeProfileService();
   const captured: Array<Record<string, unknown>> = [];
@@ -3143,6 +3166,21 @@ test("server exposes layered document outline, cross-agent annotations with drif
     agents: ["opencode"], preferences: "arbitrary",
   }, headers);
   assert.equal(invalid.status, 400);
+  const prefs = { agents: ["codex"], preferences: "feedback" };
+  const feedbackPreview = await postJson(base, "/api/admin/agents/preview", prefs, headers);
+  assert.equal(feedbackPreview.status, 200);
+  const { preview_hash } = await feedbackPreview.json() as { preview_hash: string };
+  const denied = await postJson(base, "/api/admin/agents/apply", { ...prefs, preview_hash },
+    { ...headers, "X-Forwarded-Host": "example" });
+  assert.equal(denied.status, 403);
+  const changedPrefs = await postJson(base, "/api/admin/agents/apply", { ...prefs, preferences: "read", preview_hash }, headers);
+  assert.equal(changedPrefs.status, 409);
+  assert.equal(existsSync(join(fakeHome, ".codex/config.toml")), false);
+  const withFeedback = await postJson(base, "/api/admin/agents/apply", { ...prefs, preview_hash }, headers);
+  assert.equal(withFeedback.status, 200);
+  const configured = await withFeedback.json() as { agents: Array<{ id: string; preferences_mode?: string }> };
+  assert.equal(configured.agents.find(a => a.id === "codex")?.preferences_mode, "feedback");
+  assert.match(readFileSync(join(fakeHome, ".codex/config.toml"), "utf8"), /--feedback-client=codex/);
   const proxiedDetect = await fetch(`${base}/api/admin/agents/detect`, { headers: { ...headers, "X-Forwarded-Host": "example" } });
   assert.equal(proxiedDetect.status, 403);
 

@@ -60,3 +60,29 @@ export function isTopicSpecificGlobal(entry: ProfileText & { scope: string; cate
   return entry.scope === "global" && !entry.pinned &&
     (entry.category === "interest" || (entry.category === "workflow" && entry.key.startsWith("example_for_")));
 }
+
+interface ManualPreferenceText {
+  scope?: string;
+  category: string;
+  value: string;
+  label?: string;
+  meta?: { alias_from?: string };
+}
+
+function comparable(text?: string) {
+  return text?.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase() ?? "";
+}
+
+/** Exact matches only. The caller supplies entries for one authorized owner, including drafts and ignored items. */
+export function matchingPreference<T extends ManualPreferenceText>(entries: readonly T[], input: ManualPreferenceText) {
+  const alias = comparable(input.meta?.alias_from);
+  const label = comparable(input.label);
+  const value = comparable(input.value).replace(/[。.]$/u, "");
+  return entries.find(entry => {
+    if (entry.scope !== input.scope) return false;
+    if (value && comparable(entry.value).replace(/[。.]$/u, "") === value) return true;
+    if (entry.category !== input.category) return false;
+    if (alias && comparable(entry.meta?.alias_from) === alias) return true;
+    return !!label && comparable(entry.label) === label;
+  });
+}

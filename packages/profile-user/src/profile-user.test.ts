@@ -7,6 +7,7 @@ import type { RequestContext, UserProfileEntry } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import {
   analyzeConversationHistoryProgrammatically,
+  behaviorSuggestions,
   extractCanonicalDialogueDrafts,
   formatTaskBrief,
   selectTaskPreferences,
@@ -92,6 +93,57 @@ test("guest is denied for every user profile operation without leaking entries",
       () => service.extractImplicitDrafts(guestCtx(), "以后回答尽量简洁。"),
       isProfileError("ACTION_FORBIDDEN"),
     );
+  });
+});
+
+test("concurrent manual additions deduplicate under the shared lock without changing explicit upserts", async () => {
+  await withService(async (first, storage_path) => {
+    const second = createUserProfileService({ storage_path });
+    const ctx = ownerCtx();
+    await Promise.all([first.listEntries(ctx), second.listEntries(ctx)]);
+    const input = {
+      user_id: "local_owner", scope: "global", category: "workflow",
+      value: "Keep  the original examples.", origin: "explicit", source_session_id: "manual_webui",
+    } as const;
+    const results = await Promise.allSettled([
+      first.upsertEntry(ctx, { ...input, key: "explicit_aaaaaaaaaaaaaaaa" }),
+      second.upsertEntry(ctx, { ...input, key: "explicit_bbbbbbbbbbbbbbbb", value: "keep the original examples" }),
+    ]);
+    assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+    const conflict = results.find(result => result.status === "rejected");
+    assert.ok(conflict && isProfileError("INVALID_STATE")(conflict.reason));
+    const rows = await second.listEntries(ctx);
+    assert.equal(rows.length, 1);
+    const existing = rows[0]!;
+    const edit = await first.upsertEntry(ctx, { ...input, key: existing.key, value: "Updated rule" });
+    assert.equal(edit.entry_id, existing.entry_id);
+    const named = await second.upsertEntry(ctx, { ...input, key: "custom_rule", value: edit.value });
+    assert.notEqual(named.entry_id, existing.entry_id);
+    const scoped = await second.upsertEntry(ctx, {
+      ...input, key: "explicit_cccccccccccccccc", scope: "domain:writing", value: edit.value,
+    });
+    assert.equal(scoped.status, "active");
+  });
+});
+
+test("manual additions cannot bypass review or revive ignored suggestions with fresh keys", async () => {
+  await withService(async service => {
+    const ctx = ownerCtx();
+    const suggestion = await service.upsertEntry(ctx, {
+      user_id: "local_owner", scope: "global", category: "terminology", key: "term_sv",
+      value: "SV means Savalet", meta: { alias_from: "SV", alias_to: "Savalet" },
+      origin: "inferred", source_session_id: "agent:codex", excerpt: "SV means Savalet",
+    });
+    const submit = () => service.upsertEntry(ctx, {
+      user_id: "local_owner", scope: "global", category: "terminology", key: "explicit_0000000000000001",
+      value: "sv means another term", meta: { alias_from: "sv", alias_to: "another term" },
+      origin: "explicit", source_session_id: "manual_webui",
+    });
+    await assert.rejects(submit, isProfileError("INVALID_STATE"));
+    await service.reviewDraft(ctx, suggestion.entry_id, "rejected");
+    await assert.rejects(submit, isProfileError("INVALID_STATE"));
+    const rows = await service.listEntries(ctx);
+    assert.deepEqual(rows.map(row => [row.entry_id, row.status]), [[suggestion.entry_id, "rejected"]]);
   });
 });
 
@@ -289,7 +341,7 @@ test("implicit extraction forces draft and keeps source session; heuristic fallb
     async (service) => {
       const drafts = await service.extractImplicitDrafts(
         ownerCtx(),
-        "以后回答技术问题，先给结论再展开推导。代码示例优先用 Rust。",
+        "如果有多种方案，以后回答技术问题，先给结论再展开推导。代码示例优先用 Rust。",
       );
       assert.equal(drafts.length, 2);
       assert.ok(drafts.every((entry) => entry.status === "draft"));
@@ -333,7 +385,7 @@ test("implicit extraction uses a reasoning-model friendly output budget", async 
   });
   await withService(
     async (service) => {
-      await service.extractImplicitDrafts(ownerCtx(), "以后回答先给结论再展开。");
+      await service.extractImplicitDrafts(ownerCtx(), "如果篇幅有限，以后回答先给结论再展开。");
       assert.equal(llm.callCount, 1);
       assert.equal(llm.calls[0]?.budget.max_output_tokens, 2500);
       assert.equal(llm.calls[0]?.budget.timeout_ms, 45000);
@@ -1691,9 +1743,199 @@ test("negative or bilingual instructions remain literal even if a model adds det
     }] }) }] });
     await withService(async service => {
       const ctx = ownerCtx("");
-      await service.extractImplicitDrafts(ctx, text);
+      await service.extractImplicitDrafts(ctx, text + "我希望你保留特殊的标注习惯。");
       assert.deepEqual((await service.listEntries(ctx)).map(e => e.value), [expected]);
       assert.equal(llm.callCount, 1);
     }, { llm });
   }
+});
+
+test("clear directives are available immediately with one lock and one storage round trip per batch", async () => {
+  await withService(async (_, storage_path) => {
+    let reads = 0, writes = 0, value: unknown = null;
+    const revision = () => writes ? String(writes) : null;
+    const llm = new MockLlmGateway();
+    const service = createUserProfileService({ storage_path, llm, core: {
+      async read<T>() { reads++; return { revision: revision(), value: value as T | null }; },
+      async save(_, expected, store) {
+        assert.equal(expected, revision());
+        value = structuredClone(store);
+        writes++;
+        return { revision: String(writes) };
+      },
+    } });
+    const ctx = ownerCtx("");
+    const text = "以后请用中文回答。以后回答先给结论。代码示例优先用 Rust。";
+    const tasks: Promise<unknown>[] = [];
+    const options = { defer: (task: Promise<unknown>) => tasks.push(task) };
+    const now = await service.extractImplicitDrafts(ctx, text, undefined, options);
+    assert.deepEqual(now.map(c => c.key), ["language_preference", "response_structure", "preferred_languages"]);
+    assert.ok(now.every(c => c.status === "draft" && c.origin === "inferred"));
+    assert.deepEqual([llm.callCount, tasks.length, reads, writes], [0, 0, 1, 1]);
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, text, undefined, options), []);
+    assert.deepEqual([reads, writes], [2, 1]);
+    const more = await service.synthesizeFromKnowledge!(ctx, [], { conversations: [{
+      title: "", session_id: "other", turns: [{ role: "user", text: "我习惯先看例子。" },
+        { role: "user", text: "以后写博客时，先给两个标题。" }],
+    }] });
+    assert.ok(more.length >= 2);
+    assert.deepEqual([llm.callCount, reads, writes], [0, 3, 2]);
+  });
+});
+
+test("a slow ambiguous follow-up is coalesced, never sent prior dialogue and cannot write after opt-out", async () => {
+  const release = Promise.withResolvers<void>();
+  const text = "我希望你给不同方案留一点余地。";
+  const llm = new MockLlmGateway({ handler: async () => {
+    await release.promise;
+    return { text: JSON.stringify({ entries: [{ key: "advice", value: "给方案留余地。", excerpt: text }] }) };
+  } });
+  await withService(async service => {
+    const ctx: RequestContext = { ...ownerCtx(""), session_window: {
+      recent_turns: 1, recent_messages: [{ role: "assistant", content: "私有原文" }],
+    } };
+    const tasks: Promise<unknown>[] = [];
+    let allowed = true;
+    const options = { canLearn: () => allowed, defer: (task: Promise<unknown>) => tasks.push(task) };
+    for (let i = 0; i < 2; ++i) {
+      assert.deepEqual(await service.extractImplicitDrafts(ctx, text, undefined, options), []);
+    }
+    assert.deepEqual([llm.callCount, tasks.length], [1, 1]);
+    assert.doesNotMatch(llm.calls[0]!.envelope.dynamic_suffix.join(" "), /私有原文/);
+    allowed = false;
+    release.resolve();
+    await Promise.all(tasks);
+    assert.deepEqual(await service.listEntries(ctx), []);
+    allowed = true;
+    await service.extractImplicitDrafts(ctx, text, undefined, options);
+    await Promise.all(tasks);
+    const entries = await service.listEntries(ctx);
+    assert.deepEqual(entries.map(e => [e.key, e.status]), [["advice", "draft"]]);
+  }, { llm });
+});
+
+test("one explicit reuse with a matching prior answer is enough, one-off words and unsupported praise are not", async () => {
+  const table = "|方案|价格|\n|---|---|\n|甲|80|";
+  const feedback = "这个对比表我直接拿去用了，以后就按这种格式来。";
+  const ctx: RequestContext = { ...ownerCtx(""), session_window: {
+    recent_turns: 1, recent_messages: [{ role: "assistant", content: table }],
+  } };
+  const llm = new MockLlmGateway();
+  await withService(async service => {
+    assert.deepEqual(await service.extractImplicitDrafts(ownerCtx(""), feedback), []);
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, feedback, () => []), []);
+    for (const text of ["好", "这个对比表我用了", "我没有采用这个对比表，以后就这样。",
+      "以后讲概念请举个例子，但别把这条记进画像", "以后用中文回答，" + "略".repeat(4010) + "不要保存。"]) {
+      assert.deepEqual(await service.extractImplicitDrafts(ctx, text), [], text.slice(0, 36));
+    }
+    assert.equal(llm.callCount, 0);
+    const [draft] = await service.extractImplicitDrafts(ctx, feedback, () => [{
+      session_id: ctx.session_id, title: "", turns: [{ role: "assistant", text: table }],
+    }]);
+    assert.equal(draft?.key, "behavior_compare");
+    assert.equal(draft?.status, "draft");
+    assert.equal(draft?.observation_count, 1);
+    assert.doesNotMatch(draft!.value + draft!.evidence.excerpt, /价格|80/);
+    assert.equal(llm.callCount, 0);
+  }, { llm });
+});
+
+test("workspace feedback requires corroboration within the authorized partition and never leaks on replay", async () => {
+  const user = (text: string) => ({ role: "user" as const, text });
+  const prior = { title: "", session_id: "previous", partition_id: "other",
+    turns: [user("给我一个例子"), user("我喜欢把 SecretService 叫做 SSH。"), user("以后用英文回答。")] };
+  assert.deepEqual(analyzeConversationHistoryProgrammatically([prior]), []);
+  await withService(async service => {
+    const ctx = ownerCtx();
+    const options = { partition_id: "selected" };
+    const text = "举个实际例子说明";
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, text, () => [prior], options), []);
+    const [draft] = await service.extractImplicitDrafts(ctx, text, () => [
+      { ...prior, partition_id: options.partition_id },
+    ], options);
+    assert.equal(draft?.scope, "ws:savalet");
+    assert.equal(draft?.key, "behavior_examples");
+    assert.equal(draft?.observation_count, 2);
+    assert.doesNotMatch(draft!.evidence.excerpt, /SecretService|SSH/);
+  });
+});
+
+test("daily self-reports, independent format requests and verified reuse yield one suggestion per style", () => {
+  const pair = (answer: string, feedback: string) => [
+    { role: "assistant" as const, text: answer }, { role: "user" as const, text: feedback },
+  ];
+  const suggestions = (turns: ReturnType<typeof pair>) =>
+    behaviorSuggestions([{ session_id: "a", title: "", turns }]).drafts;
+  const correction = pair("说明", "能不能分步骤写一下？");
+  const success = pair("1) 安装\n2) 设置", "按你的步骤装好了");
+  assert.deepEqual(suggestions([...correction, ...correction]), []);
+  assert.deepEqual(suggestions([...correction, ...pair("普通文字", "按你的步骤装好了")]), []);
+  assert.deepEqual(suggestions([...correction, ...pair("1) 安装\n2) 设置", "按步骤没有成功")]), []);
+  const learned = suggestions([...correction, ...success, ...success,
+    ...pair("", "我比较方案时更习惯看对比表。"), ...pair("", "我喜欢靠类比来理解概念。")]);
+  assert.deepEqual(learned.map(c => [c.key, c.observation_count]),
+    [["behavior_steps", 2], ["behavior_compare", 1], ["behavior_analogy", 1]]);
+});
+
+test("current deliverables and temporary language choices never become long-term style settings", async () => {
+  const messages = ["我喜欢这份简洁的菜单。", "我平时更喜欢写很简短的标题。", "请用英文回答下面这道题。",
+    "今天请用英文回答。", "我希望你帮我简洁地总结这个教程。", "我喜欢用表格绘制流程图。"];
+  const llm = new MockLlmGateway();
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    for (const text of messages) assert.deepEqual(await service.extractImplicitDrafts(ctx, text), [], text);
+    const conversations = [{ title: "", session_id: "s", turns: messages.map(text => ({ role: "user" as const, text })) }];
+    assert.deepEqual(await service.synthesizeFromKnowledge!(ctx, [], { mode: "hybrid", conversations }), []);
+    assert.equal(llm.callCount, 0);
+    const [habit] = await service.extractImplicitDrafts(ctx, "我更喜欢简短的回答。");
+    assert.equal(habit?.key, "behavior_brief");
+  }, { llm });
+});
+
+test("automatic draft batches leave manual and pinned entries unchanged even after a contrary statement", async () => {
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    const explicit = await service.upsertEntry(ctx, {
+      user_id: ctx.viewer.user_id, scope: "global", category: "communication",
+      key: "language_preference", value: "用中文回答。", source_session_id: "manual_webui",
+      excerpt: "用中文回答。", origin: "explicit",
+    });
+    const [draft] = await service.extractImplicitDrafts(ctx, "以后回答先给结论。");
+    const pinned = await service.updateEntry!(ctx, draft!.entry_id, { pinned: true });
+    const message = "以后用英文回答。以后不要先给结论。";
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, message), []);
+    assert.deepEqual(await service.synthesizeFromKnowledge!(ctx, [], { conversations: [
+      { title: "", session_id: "other", turns: [{ role: "user", text: message }] },
+    ] }), []);
+    const entries = await service.listEntries(ctx);
+    assert.equal(entries.length, 2);
+    assert.deepEqual(entries.find(e => e.entry_id === explicit.entry_id), explicit);
+    assert.deepEqual(entries.find(e => e.entry_id === pinned.entry_id), pinned);
+  });
+});
+
+test("an answer format stays tied to its subject and preserves the requested sequence without the private reason", async () => {
+  const llm = new MockLlmGateway();
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    const text = "今后解答数据库相关问题，先举个具体例子，再解释查询计划，因为我需要跟同学讨论。";
+    const [draft] = await service.extractImplicitDrafts(ctx, text);
+    assert.equal(draft?.key, "answer_structure");
+    assert.equal(draft?.value, "解答数据库相关问题时，先举个具体例子，再解释查询计划。");
+    assert.equal(draft.evidence.excerpt, text);
+    assert.equal(llm.callCount, 0);
+    const active = await service.reviewDraft(ctx, draft.entry_id, "active");
+    const select = (query: string) => selectTaskPreferences([active], {
+      scopes: ["global", active.scope], query, domain: active.scope, user_id: ctx.viewer.user_id,
+    });
+    assert.equal(select("数据库的慢查询怎么分析？").length, 1);
+    assert.deepEqual(select("怎么理解高阶函数？"), []);
+    assert.deepEqual(select("关于数据库帮我写篇博客"), []);
+    const replay = analyzeConversationHistoryProgrammatically([
+      { session_id: "a", title: "", turns: [{ role: "user", text }] },
+      { session_id: "b", title: "", turns: [{ role: "user", text: "以后回答财务问题，先举个例子，再列出账目。" }] },
+    ]);
+    assert.equal(replay.filter(c => c.key === "answer_structure").length, 2);
+    assert.ok(!replay.some(c => c.key === "behavior_examples"));
+  }, { llm });
 });

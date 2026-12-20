@@ -3,14 +3,16 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import JSZip from "jszip";
-import { JSON_AGENT_CLIENTS, type LocalAgentId } from "@savalet/contracts/agent-clients";
-export type { LocalAgentId } from "@savalet/contracts/agent-clients";
+import {
+  JSON_AGENT_CLIENTS, LOCAL_AGENT_IDS, preferenceClient,
+  type LocalAgentId, type PreferenceChange, type PreferenceClient,
+} from "@savalet/contracts/agent-clients";
+export type { LocalAgentId, PreferenceClient } from "@savalet/contracts/agent-clients";
 import { ManualAgentConfig, AgentConfigError, fingerprint, readAgentFile, writeAgentFile } from "./agent-files.ts";
 import {
   editDsh, editCodexToml, editJsonMcp, hasZcodeServers,
-  type Command, type Edit, type PreferenceChange, type PreferenceClient,
+  type Command, type Edit,
 } from "./agent-formats.ts";
-export type { PreferenceClient } from "./agent-formats.ts";
 
 /**
  * 一键本机 Agent 无损接入向导后端引擎（D025）。
@@ -32,7 +34,6 @@ export interface LocalAgentDescriptor {
   description: string;
   mcp_path: string;
   mcp_format: "json_mcpServers" | "json_opencode" | "toml_codex" | "dsh_patch";
-  preference_client?: PreferenceClient;
   skill_path: string;
   commands: string[];
 }
@@ -50,6 +51,7 @@ export interface DetectedLocalAgent {
   mcp_status: AgentInstallComponentState;
   skill_status: AgentInstallComponentState;
   preferences_status?: AgentInstallComponentState;
+  preferences_mode?: Exclude<PreferenceChange, "remove">;
   recommended_selected: boolean;
 }
 
@@ -57,7 +59,7 @@ export interface AgentInstallRequest {
   agents: LocalAgentId[];
   install_skill: boolean;
   install_mcp: boolean;
-  preferences?: "read" | "remove";
+  preferences?: PreferenceChange;
   disconnect?: boolean;
   preview_hash?: string;
 }
@@ -121,16 +123,7 @@ export interface LocalAgentInstallerOptions {
   now?: () => Date;
 }
 
-export const SUPPORTED_LOCAL_AGENT_IDS: readonly LocalAgentId[] = [
-  "antigravity",
-  "claude-code",
-  "opencode",
-  "codex",
-  "kimi-code",
-  ...JSON_AGENT_CLIENTS.map(client => client[0]),
-  "deepseek-harness",
-  "dsh-headless",
-];
+export const SUPPORTED_LOCAL_AGENT_IDS: readonly LocalAgentId[] = LOCAL_AGENT_IDS;
 
 function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
   // Never shadow an existing config or migrate someone else's files.
@@ -167,7 +160,6 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
       description: "OpenCode 全局配置（~/.config/opencode/opencode.json）与 Skill",
       mcp_path: existsSync(openCode + "c") ? openCode + "c" : openCode,
       mcp_format: "json_opencode",
-      preference_client: "opencode",
       skill_path: join(homeDir, ".config", "opencode", "skills", "savalet-context", "SKILL.md"),
       commands: ["opencode"],
     },
@@ -204,7 +196,7 @@ function buildDescriptors(homeDir: string): LocalAgentDescriptor[] {
         id: profile === "desktop" ? "deepseek-harness" : "dsh-headless",
         name: profile === "desktop" ? "DSH · 桌面配置" : "DSH · Headless 配置",
         description: `DeepSeek Harness · ${profile}`,
-        mcp_path: path, mcp_format: "dsh_patch", preference_client: `dsh-${profile}`,
+        mcp_path: path, mcp_format: "dsh_patch",
         skill_path: path, commands: ["dsh"],
       };
     }),
@@ -265,6 +257,7 @@ export function renderInstalledSkillMarkdown(
     examples,
     "",
     "如已挂载 MCP，参考以往样本、先前决定或资料时，即使用户未点名也先用 `savalet_brief`，按需使用 `savalet_get_outline` 和 `savalet_slice_evidence` 核对原文。其他解释、写作、编程任务先用 `savalet_get_user_profile` 查询任务偏好。本轮要求优先，用户拒绝时跳过，勿传密钥或原文。",
+    "仅当已授权 prefs 单句建议工具，遇到本人平时的习惯、反复纠正或明确希望今后沿用的做法，本轮用 `savalet_propose_profile_draft` 提交一句本人原话待审。跳过引文、临时要求、隐私和用户拒绝记录的内容。",
     "",
   ].join("\n");
 }
@@ -281,14 +274,15 @@ export async function portableAgentSkill(options: LocalAgentInstallerOptions) {
 function editMcp(desc: LocalAgentDescriptor, raw: string, spec: Command,
   preference?: PreferenceChange, disconnect = false): Edit {
   const readOnly = { command: spec.command, args: [...spec.args, "--preferences-only"] };
-  const feedback = desc.preference_client
-    ? { command: spec.command, args: [...spec.args, "--feedback-client=" + desc.preference_client] }
-    : undefined;
-  if (preference === "feedback" && !feedback) throw new AgentConfigError("此客户端不支持反馈。");
-  const desired = preference === "feedback" ? feedback! : preference ? readOnly : spec;
+  // Both CodeBuddy clients may load the same mcp.json. Use the same label
+  // for that file so either client can switch it back to read-only.
+  const client = desc.id === "codebuddy" && desc.mcp_path.endsWith(join(".codebuddy", "mcp.json"))
+    ? "codebuddy-ide" : preferenceClient(desc.id);
+  const feedback = { command: spec.command, args: [...spec.args, "--feedback-client=" + client] };
+  const desired = preference === "feedback" ? feedback : preference ? readOnly : spec;
   const alternate = preference === "feedback" ? readOnly : preference ? feedback : undefined;
   const options = { ...(preference ? { preference } : {}), ...(alternate ? { alternate } : {}), disconnect };
-  if (desc.mcp_format === "toml_codex") return editCodexToml(raw, desired, !!preference, disconnect || preference === "remove");
+  if (desc.mcp_format === "toml_codex") return editCodexToml(raw, desired, !!preference, disconnect || preference === "remove", alternate);
   if (desc.mcp_format === "dsh_patch") return editDsh(raw, { ...options, mcp: desired });
   return editJsonMcp(desc.id, raw, desired, { ...options, jsonc: desc.mcp_path.endsWith(".jsonc") });
 }
@@ -385,7 +379,11 @@ export function scanLocalClients(options: LocalAgentInstallerOptions, lookup?: s
       config_only: !detected && configured, recommended_selected: detected && !issue,
       ...(detected && executable ? { executable } : {}), ...(issue ? { issue } : {}),
       mcp_path: desc.mcp_path, skill_path: desc.skill_path, mcp_status: mcpStatus, skill_status: skillStatus,
-      preferences_status: preferences,
+      // Every adapter accepts exactly two generated prefs entries. A valid
+      // difference from read-only therefore identifies the feedback mode.
+      preferences_status: preferences === "outdated" ? "installed" : preferences,
+      ...(preferences === "installed" ? { preferences_mode: "read" as const }
+        : preferences === "outdated" ? { preferences_mode: "feedback" as const } : {}),
     };
   });
   const claimed = new Set(descriptors.filter((_, i) => agents[i]?.detected).flatMap(d => d.commands));
@@ -537,7 +535,7 @@ function applyPlans(
   return { applied, summary };
 }
 
-/** Local CLI and desktop share the same preference adapter. Only the CLI can opt into feedback. */
+/** Local CLI and desktop share the preference adapter. Feedback requires explicit opt-in. */
 export function configurePreferenceClients(
   options: LocalAgentInstallerOptions,
   clients: PreferenceClient[],
@@ -546,7 +544,7 @@ export function configurePreferenceClients(
 ): AppliedFileChange[] {
   const descriptors = buildDescriptors(resolve(options.home_dir ?? homedir()));
   const agents = [...new Set(clients)].map(client => {
-    const desc = descriptors.find(item => item.preference_client === client);
+    const desc = descriptors.find(item => preferenceClient(item.id) === client);
     if (!desc) throw new Error("未知客户端");
     return desc.id;
   });
@@ -554,7 +552,7 @@ export function configurePreferenceClients(
     mode === "remove" ? "remove" : feedback ? "feedback" : "read");
   for (const plan of plans) {
     if (plan.error) throw new AgentConfigError(plan.error);
-    plan.agent_name = descriptors.find(item => item.id === plan.agent_id)!.preference_client!;
+    plan.agent_name = preferenceClient(plan.agent_id);
   }
   if (mode === "preview") return plans.map(({ agent_id, agent_name, component, target_path, action }) =>
     ({ agent_id, agent_name, component, target_path, action }));

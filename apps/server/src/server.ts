@@ -18,6 +18,8 @@ import {
 import { lstat, readdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { createAgentLearning } from "./agent-learning.ts";
+import { profileQueue } from "./profile-scheduler.ts";
 import { homedir, platform, release, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -79,6 +81,7 @@ import {
 import {
   type ConversationProfileSource,
   formatPromptProfileSnapshot,
+  excludedFeedback,
   isTemporaryPreference,
   parsePersonalStatement,
   projectStatement,
@@ -1368,7 +1371,8 @@ export async function createSavaletServer(
     options.folder_picker ?? (() => pickFolderNatively(env, savaletLogger));
 
   const DOMAIN_SCOPE_RE = /^domain:[a-z0-9_-]{2,40}$/;
-  let profileSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let learningEpoch = 0;
+  let pendingExtractions = 0;
   let profileSyncInFlight: Promise<{
     created: UserProfileEntry[];
     entries: UserProfileEntry[];
@@ -1434,7 +1438,8 @@ export async function createSavaletServer(
           title: session.messages.some(msg => msg.exclude_from_profile) ? "" : session.title,
           partition_id: session.partition_id,
           updated_at: session.updated_at,
-          turns: session.messages.slice(-24).filter(msg => !msg.exclude_from_profile).map((msg) => ({
+          turns: session.messages.slice(-24).filter(msg => !msg.exclude_from_profile &&
+            !(msg.role === "user" && msg.text.length > 1200 && excludedFeedback(msg.text))).map((msg) => ({
             role: msg.role,
             text: msg.text.slice(0, 1200),
             created_at: msg.created_at,
@@ -1476,10 +1481,11 @@ export async function createSavaletServer(
         mode: synthMode,
       };
     }
-    if (trigger === "auto" && profileSyncInFlight) {
+    if (!conversationsOnly && trigger === "auto" && profileSyncInFlight) {
       return profileSyncInFlight;
     }
 
+    const epoch = learningEpoch;
     const work = (async () => {
       const privateWorkspaces = conversationsOnly ? [] : config.workspaces.filter(
         (ws) =>
@@ -1601,7 +1607,7 @@ export async function createSavaletServer(
       const conversations = await recentProfileConversations();
 
       const hasSources = sources.length > 0 || conversations.length > 0;
-      if (!hasSources || (trigger === "auto" && !isAutoProfileSyncEnabled())) {
+      if (!hasSources || (trigger === "auto" && (epoch !== learningEpoch || !isAutoProfileSyncEnabled()))) {
         if (!hasSources) lastAutoProfileSyncAt = Date.now();
         return {
           created: [],
@@ -1631,6 +1637,7 @@ export async function createSavaletServer(
       const created = await service.synthesizeFromKnowledge!(ctx, sources, {
         conversations,
         mode: synthMode,
+        canLearn: () => trigger !== "auto" || (epoch === learningEpoch && isAutoProfileSyncEnabled()),
       });
       lastAutoProfileSyncAt = Date.now();
       const entries = await service.listEntries(ctx);
@@ -1659,7 +1666,7 @@ export async function createSavaletServer(
       };
     })();
 
-    profileSyncInFlight = work;
+    if (!conversationsOnly) profileSyncInFlight = work;
     trackProfileJob(work);
     try {
       return await work;
@@ -1672,23 +1679,19 @@ export async function createSavaletServer(
     return !serverClosed && harnessSettings.getSnapshot().safety.auto_extract_profile_drafts;
   }
 
-  let pendingKnowledgeSync = false;
-  function scheduleAutoProfileSync(delayMs = 1200, conversationsOnly = false): void {
-    if (!isAutoProfileSyncEnabled() || typeof services.profile_user?.synthesizeFromKnowledge !== "function") return;
-    pendingKnowledgeSync ||= !conversationsOnly;
-    if (profileSyncTimer) clearTimeout(profileSyncTimer);
-    profileSyncTimer = setTimeout(() => {
-      profileSyncTimer = null;
-      if (!isAutoProfileSyncEnabled()) return;
-      if (profileSyncInFlight) {
-        scheduleAutoProfileSync(1200, true);
-        return;
-      }
-      const onlyChat = !pendingKnowledgeSync;
-      pendingKnowledgeSync = false;
-      void runProfileSynthesis("programmatic", "auto", onlyChat).catch(() => undefined);
-    }, delayMs);
-    profileSyncTimer.unref?.();
+  const canSync = () => isAutoProfileSyncEnabled() && typeof services.profile_user?.synthesizeFromKnowledge === "function";
+  const chatQueue = profileQueue(canSync, () => runProfileSynthesis("programmatic", "auto", true));
+  const catalogQueue = profileQueue(canSync, async () => {
+    if (profileSyncInFlight) await profileSyncInFlight.catch(() => undefined);
+    if (canSync()) await runProfileSynthesis("programmatic", "auto");
+  });
+  function scheduleAutoProfileSync(delayMs = 1200): void {
+    catalogQueue.schedule(delayMs);
+  }
+  function stopProfileLearning(): void {
+    learningEpoch++;
+    chatQueue.cancel();
+    catalogQueue.cancel();
   }
 
   function emitLog(
@@ -1734,6 +1737,14 @@ export async function createSavaletServer(
     ...(await createDefaultAppServices(config, options.ipc, serviceLlm, cwd, env)),
     ...(options.services ?? {}),
   };
+  const agentLearning = deployment.mode === "local" && config.local_admin.enabled && !isIsolatedTestDataDir &&
+    (!isNodeTest || options.agent_home_dir) && services.profile_user
+    ? createAgentLearning({
+        dataDir: resolvedDataDir, home: options.agent_home_dir ?? homedir(), now,
+        enabled: isAutoProfileSyncEnabled, context: () => ownerContext({}, ""),
+        service: services.profile_user, audit: activeAudit, track: trackProfileJob,
+      })
+    : undefined;
   registerWebToolsOnRuntime(runtime.tools, services.web_tools);
   const defaultAtlasDir = join(resolvedDataDir, "knowledge-atlas");
   const atlasDir =
@@ -2532,6 +2543,7 @@ export async function createSavaletServer(
       }
     }
     if (imageGateway) effectiveLlm = imageGateway;
+    const exchangeEpoch = learningEpoch;
     const learnFromExchange = owner && permissionMode !== "read_only" &&
       (!requestedPartitionId || !!selectedPartition) && activeHarness.safety.auto_extract_profile_drafts &&
       resolvedAttachments.length === 0;
@@ -2549,7 +2561,15 @@ export async function createSavaletServer(
           ? {
               ...baseDeps.userProfile,
               extractImplicitDrafts: (context: RequestContext, text: string) =>
-                services.profile_user!.extractImplicitDrafts(context, text, recentProfileConversations),
+                services.profile_user!.extractImplicitDrafts(context, text, recentProfileConversations, {
+                  defer: work => {
+                    pendingExtractions++;
+                    const done = () => { pendingExtractions--; };
+                    trackProfileJob(work.then(done, done));
+                  },
+                  canLearn: () => learnFromExchange && exchangeEpoch === learningEpoch && isAutoProfileSyncEnabled(),
+                  partition_id: selectedPartition?.id ?? null,
+                }),
             }
           : baseDeps.userProfile;
     const capturedProfileHints: Array<{
@@ -2876,8 +2896,8 @@ export async function createSavaletServer(
           stats: recorded.stats,
           ...(autoCompactedCheckpoint ? { compacted_checkpoint: autoCompactedCheckpoint } : {}),
         };
-        // 主人每轮对话结束后异步去抖触发纯程序化（0 模型调用）画像整理，即时捕获追问风格调整与细分场景。
-        if (learnFromExchange) scheduleAutoProfileSync(1200, true);
+        // 独立批次从第一条消息计时，不等待扫描或后续对话。
+        if (learnFromExchange && exchangeEpoch === learningEpoch) chatQueue.schedule(180);
       } catch (err) {
         emitLog(
           "warn",
@@ -3897,6 +3917,29 @@ export async function createSavaletServer(
   async function handleAdminRequest(
     req: IncomingMessage, res: ServerResponse, url: URL, path: string,
   ): Promise<void> {
+    if (path === "/api/admin/agent-learning") {
+      if (!agentLearning || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
+      if (req.method === "GET") return sendJson(res, 200, agentLearning.status());
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      const body = await readJsonBody(req, 1024);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      const { action, client, enabled, recent } = body.value;
+      if (!(action === "scan" && Object.keys(body.value).length === 1) &&
+          !(action === "configure" && Object.keys(body.value).length === 4)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      const ctx = ownerContext({}, "");
+      const target = { scope: "global", action: "local_learning_" + action };
+      const decision = evaluatePolicy(ctx, "profile.user.write", target);
+      activeAudit.record(ctx, "profile.user.write", target, decision);
+      if (!decision.allowed) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      if (action === "scan") {
+        if (!isAutoProfileSyncEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        if (!rateLimiter.check("agent-learning:scan", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
+        await agentLearning.scan(true);
+      } else if (!agentLearning.configure(client, enabled, recent)) {
+        return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      }
+      return sendJson(res, 200, agentLearning.status());
+    }
     if (path === "/api/admin/extensions") {
       if (!extensions || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
       if (req.method !== "GET" && req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
@@ -5616,7 +5659,10 @@ export async function createSavaletServer(
           });
           invalidateSessionProfileCache(OWNER_USER_ID);
           sendJson(res, 200, { entry });
-        } catch {
+        } catch (error) {
+          if (error instanceof UserProfileError && error.code === "INVALID_STATE") {
+            return sendFailure(res, 409, error.code, { message: error.message });
+          }
           sendFailure(res, 400, "PROFILE_WRITE_FAILED");
         }
         return;
@@ -6038,6 +6084,7 @@ export async function createSavaletServer(
       const ctx = ownerContext({}, "");
       activeAudit.record(ctx, "profile.user.write", { entry_id: entryId, action: "delete" }, decisionOf(true, "ALLOWED"));
       try {
+        learningEpoch++;
         const deleted = await service.deleteEntry(ctx, entryId, deleteOpts);
         if (!deleted) {
           sendFailure(res, 404, "ENTRY_NOT_FOUND");
@@ -6447,6 +6494,7 @@ export async function createSavaletServer(
             sendFailure(res, 404, "SESSION_NOT_FOUND");
             return;
           }
+          learningEpoch++;
           if (!isIsolatedTestDataDir) work.forget(owner);
           sendJson(res, 200, { deleted: true, session_id: sessionId });
         } catch (err) {
@@ -6466,14 +6514,16 @@ export async function createSavaletServer(
       const ctx = ownerContext({}, "");
       const visibleScopes = ctx.viewer.visible_scopes;
       const countsOnly = path.endsWith("/counts");
-      const syncPending = !!profileSyncTimer || !!profileSyncInFlight;
+      const learningBusy = () => pendingExtractions > 0 || chatQueue.pending || catalogQueue.pending ||
+        !!profileSyncInFlight || !!agentLearning?.pending;
+      const syncPending = learningBusy();
       if (services.profile_user) activeAudit.record(ctx, "profile.user.read", { status: "draft" }, decisionOf(true, "ALLOWED"));
       const draftRequest = services.profile_user?.listEntries(ctx, { status: "draft" }) ?? Promise.resolve([]);
       if (countsOnly && url.searchParams.get("profile_only") === "1") {
         const drafts = await draftRequest;
         return sendJson(res, 200, {
           pending_profile_drafts: drafts.length,
-          profile_sync_pending: syncPending || !!profileSyncTimer || !!profileSyncInFlight,
+          profile_sync_pending: syncPending || learningBusy(),
         });
       }
       const annotations = annotationStore.reviewQueue(visibleScopes, !countsOnly);
@@ -6498,7 +6548,7 @@ export async function createSavaletServer(
         ...counts,
         active_annotations: annotations.active_count,
         calls_7d: telemetryStore.count("7d"),
-        profile_sync_pending: syncPending || !!profileSyncTimer || !!profileSyncInFlight,
+        profile_sync_pending: syncPending || learningBusy(),
       });
       const preview = (value: string, limit: number) =>
         redactText(value).replace(/\s+/g, " ").trim().slice(0, limit);
@@ -7052,7 +7102,9 @@ export async function createSavaletServer(
           section = requested;
         }
       }
+      if (section === "safety" || section === "all") agentLearning?.revokeAll();
       const settings = harnessSettings.reset(section);
+      if (!isAutoProfileSyncEnabled()) stopProfileLearning();
       if (section === "all" || section === "orchestration") {
         sessionStore.updateSettings({ min_tail_turns: settings.orchestration.compaction_tail_turns });
       }
@@ -7080,7 +7132,9 @@ export async function createSavaletServer(
         });
         return;
       }
+      if (parsedPatch.patch.safety?.auto_extract_profile_drafts === false) agentLearning?.revokeAll();
       const settings = harnessSettings.update(parsedPatch.patch);
+      if (!isAutoProfileSyncEnabled()) stopProfileLearning();
       if (parsedPatch.patch.orchestration) {
         sessionStore.updateSettings({
           min_tail_turns: settings.orchestration.compaction_tail_turns,
@@ -7658,7 +7712,7 @@ export async function createSavaletServer(
       );
       const { preferences, install_skill, install_mcp, disconnect, preview_hash } = body.value;
       if (agents.length === 0 || agents.length !== rawAgents.length ||
-          (preferences !== undefined && preferences !== "read" && preferences !== "remove") ||
+          (preferences !== undefined && preferences !== "read" && preferences !== "feedback" && preferences !== "remove") ||
           (disconnect !== undefined && (typeof disconnect !== "boolean" || preferences !== undefined)) ||
           (path === "/api/admin/agents/apply" && !preview_hash) ||
           (install_skill !== undefined && typeof install_skill !== "boolean") ||
@@ -8194,7 +8248,7 @@ export async function createSavaletServer(
 
   let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
-    canSleep: () => inFlightRoutes === 0 && !approvalRegistry.hasPending() &&
+    canSleep: () => inFlightRoutes === 0 && !approvalRegistry.hasPending() && !agentLearning?.active &&
       !profileSyncInFlight && profileJobs.size === 0 && !discovery?.isBusy() && !offline?.isBusy(),
     server,
     config,
@@ -8218,6 +8272,7 @@ export async function createSavaletServer(
         })),
       });
       scheduleAutoProfileSync();
+      agentLearning?.start();
       discovery?.start();
       return address;
     },
@@ -8227,10 +8282,8 @@ export async function createSavaletServer(
       closeTerminalStreams?.();
       discovery?.close();
       const closedTranslation = offline?.close();
-      if (profileSyncTimer) {
-        clearTimeout(profileSyncTimer);
-        profileSyncTimer = null;
-      }
+      stopProfileLearning();
+      agentLearning?.close();
       knowledgeAtlas.dispose();
       if (ownedAnnotationStore) {
         try {

@@ -1,4 +1,4 @@
-import { behaviorSuggestions, excludedFeedback, observeStyle } from "./behavior.ts";
+import { behaviorSuggestions, excludedFeedback, observeStyle, repeatsPriorChoice } from "./behavior.ts";
 import type { UserProfileCategory } from "@savalet/contracts";
 import type { ConversationProfileSource } from "./index.ts";
 import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
@@ -541,7 +541,7 @@ export function extractCanonicalDialogueDrafts(
   contextText = "",
   isFollowUp = false,
 ): ProgrammaticCandidate[] {
-  if (isTemporaryPreference(conversation)) return [];
+  if (isTemporaryPreference(conversation) || excludedFeedback(conversation) || repeatsPriorChoice(conversation)) return [];
   const personal = parsePersonalStatement(conversation);
   if (personal) return [personal];
   const terminologyDrafts = extractTerminologyCandidates(conversation, "dialogue_extraction");
@@ -708,7 +708,10 @@ export function analyzeConversationHistoryProgrammatically(
     { statements: string[]; excerpts: string[]; sessionIds: Set<string> }
   >();
 
-  for (const session of validSessions) {
+  // Only the live path has a trusted partition → workspace map. An offline
+  // replay may corroborate an anonymous style count, never export project text.
+  const unscoped = validSessions.filter(session => !session.partition_id);
+  for (const session of unscoped) {
     let prevWasAssistant = false;
     let lastAnswer = "";
     let rollingTopicContext = session.title ?? "";
@@ -738,8 +741,8 @@ export function analyzeConversationHistoryProgrammatically(
         const personal = parsePersonalStatement(text);
         if (personal) {
           // 不把项目内的选择回填到全局。已审核的做法也不能被旧会话重新改写。
-          if (!session.partition_id && (personal.key.startsWith("routine_") || personal.key.startsWith("episode_") ||
-              personal.key === "explanation_focus" || personal.key === "domain_communication_style")) {
+          if (personal.key.startsWith("routine_") || personal.key.startsWith("episode_") || personal.key === "answer_structure" ||
+              personal.key === "explanation_focus" || personal.key === "domain_communication_style") {
             const scopeKey = personal.scope + "::" + personal.key;
             const old = routines.get(scopeKey);
             const time = Date.parse(turn.created_at ?? session.updated_at ?? "") || 0;
@@ -784,7 +787,7 @@ export function analyzeConversationHistoryProgrammatically(
           }
         }
 
-        if (observeStyle(text, prevWasAssistant ? lastAnswer : "")) {
+        if (observeStyle(text, prevWasAssistant ? lastAnswer : "") || repeatsPriorChoice(text)) {
           prevWasAssistant = false;
           continue;
         }
@@ -901,8 +904,8 @@ export function analyzeConversationHistoryProgrammatically(
       category: "interest",
       key: "dialogue_focus",
       value: `最近聊过${topNames}。`,
-      confidence: Math.min(0.88, 0.68 + Math.min(0.2, validSessions.length / 15)),
-      excerpt: `综合分析 ${validSessions.length} 段历史会话中用户提到的话题`,
+      confidence: Math.min(0.88, 0.68 + Math.min(0.2, unscoped.length / 15)),
+      excerpt: `综合分析 ${unscoped.length} 段历史会话中用户提到的话题`,
       source_session_id: "conversation_synthesis",
     });
   }

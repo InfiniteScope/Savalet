@@ -1,0 +1,277 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
+import { DatabaseSync } from "node:sqlite";
+import { createMockSavaletdClient } from "@savalet/contracts";
+import { createSavaletServer, normalizeAppConfig } from "./index.ts";
+import { localSuggestions } from "./agent-learning.ts";
+import { profileQueue } from "./profile-scheduler.ts";
+
+const path = "/api/admin/agent-learning";
+const token = "local-test-learning-only";
+const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
+
+async function fixture(t: TestContext) {
+  const home = mkdtempSync(join(tmpdir(), "savalet-learning-"));
+  const data = join(home, "data");
+  const env = { SAVALET_OWNER_TOKEN: token, SAVALET_HOME: home };
+  const config = normalizeAppConfig({
+    server: { host: "127.0.0.1", port: 0 }, ipc: { endpoint: "http://127.0.0.1:8788" },
+    workspaces: [], storage: { data_dir: data, sqlite_path: join(home, "db.sqlite") },
+    local_admin: { enabled: true, allow_loopback_without_token: false },
+  }, env);
+  const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home });
+  t.after(async () => {
+    await server.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  await server.listen(0, "127.0.0.1");
+  const base = server.url!;
+  const post = (body: object) => fetch(base + path, { method: "POST", headers, body: JSON.stringify(body) });
+  const state = async () => {
+    const res = await fetch(base + path, { headers });
+    assert.equal(res.status, 200);
+    return res.json() as Promise<any>;
+  };
+  const idle = async () => {
+    for (let n = 0; n < 180; n++) {
+      const status = await state();
+      if (!status.running) return status;
+      await wait(40);
+    }
+    assert.fail("worker still busy");
+  };
+  const set = async (client: string, enabled: boolean, recent = false) => {
+    const response = await post({ action: "configure", client, enabled, recent });
+    assert.equal(response.status, 200);
+    return idle();
+  };
+  const entries = async () => {
+    const response = await fetch(base + "/api/admin/profile?status=draft", { headers });
+    assert.equal(response.status, 200);
+    return ((await response.json()) as any).entries;
+  };
+  return { home, data, base, post, set, entries, state, idle, canSleep: server.canSleep };
+}
+
+function jsonl(path: string, items: object[]) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, items.map(item => JSON.stringify(item)).join("\n") + "\n");
+}
+
+function codexFile(home: string) {
+  const d = new Date();
+  return join(home, ".codex", "sessions", String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, "0"),
+    String(d.getDate()).padStart(2, "0"), "rollout-isolated.jsonl");
+}
+const header = { type: "session_meta", payload: { source: "cli" } };
+const event = (message: string, time = Date.now()) => ({
+  timestamp: new Date(time).toISOString(), type: "event_msg", payload: { type: "user_message", message },
+});
+
+test("history access requires local owner consent, follows future messages, stops and forgets permissions", async t => {
+  const f = await fixture(t);
+  const log = codexFile(f.home);
+  jsonl(log, [header, event("以后叫我旧称呼", Date.now() - 60000)]);
+  assert.equal((await fetch(f.base + path)).status, 403);
+  assert.equal((await fetch(f.base + path, { headers: { ...headers, "X-Forwarded-Host": "remote" } })).status, 403);
+  assert.equal((await f.post({ action: "configure", client: "../other", enabled: true, recent: true })).status, 400);
+  assert.equal((await f.post({ action: "configure", client: "codex", enabled: true, path: f.home })).status, 400);
+  assert.ok((await f.state()).clients.every(c => !c.enabled));
+  await f.set("codex", true);
+  assert.equal((await f.entries()).length, 0);
+  appendFileSync(log, JSON.stringify(event("以后叫我小橘")) + "\n");
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  const [draft] = await f.entries();
+  assert.equal(draft?.value, "称呼我为小橘");
+  assert.equal(draft.status, "draft");
+  assert.equal(draft.evidence.source_session_id, "agent:codex");
+  assert.doesNotMatch(JSON.stringify(draft), /rollout|旧称呼/);
+  const stateText = readFileSync(join(f.data, "agent-learning.json"), "utf8");
+  assert.doesNotMatch(stateText, /小橘|旧称呼|rollout|session/);
+  const reject = await fetch(f.base + "/api/admin/profile/reject", {
+    method: "POST", headers, body: JSON.stringify({ entry_id: draft.entry_id }),
+  });
+  assert.equal(reject.status, 200);
+  appendFileSync(log, JSON.stringify(event("以后叫我小橘")) + "\n");
+  await f.post({ action: "scan" });
+  assert.equal((await f.entries()).length, 0);
+  await f.set("codex", false);
+  appendFileSync(log, JSON.stringify(event("以后聊天像朋友一样就好")) + "\n");
+  await f.post({ action: "scan" });
+  assert.equal((await f.entries()).length, 0);
+  await wait(10);
+  await f.set("codex", true);
+  assert.equal((await f.entries()).length, 0);
+  const turnOff = await fetch(f.base + "/api/admin/harness-settings", {
+    method: "PUT", headers, body: JSON.stringify({ safety: { auto_extract_profile_drafts: false } }),
+  });
+  assert.equal(turnOff.status, 200);
+  assert.equal((await f.state()).available, false);
+  assert.deepEqual(JSON.parse(readFileSync(join(f.data, "agent-learning.json"), "utf8")), {});
+  assert.equal((await f.post({ action: "scan" })).status, 403);
+});
+
+test("local learning reads four client formats without importing system, tool, fork or assistant statements", async t => {
+  const f = await fixture(t);
+  const time = Date.now() - 30000;
+  const timestamp = new Date(time).toISOString();
+  const other = "以后叫我不该出现";
+  const codex = codexFile(f.home);
+  jsonl(codex, [header, event("以后叫我初夏", time), event(other, time - 8 * 86400000),
+    { timestamp, type: "response_item", payload: { role: "user", message: other } },
+    { timestamp, type: "event_msg", payload: { type: "agent_message", message: other } }]);
+  jsonl(join(dirname(codex), "rollout-fork.jsonl"), [{ type: "session_meta", payload: { source: { subagent: {} } } }, event(other)]);
+  const dsh = join(f.home, ".dsh", "sessions", "project", "thread", "session.v4.jsonl.zstd");
+  mkdirSync(dirname(dsh), { recursive: true });
+  const user = (text: string, kind = "user") => ({ type: "user/message", time, data: {
+    role: "user", source: { kind }, content: [{ type: "text", text }] } });
+  const frames = [{ type: "session", delegationDepth: 0, isSeeded: false }, user("以后聊天自然一点就好"),
+    user(other, "tool"), { type: "tool/result", time, data: { message: other } }];
+  writeFileSync(dsh, Buffer.concat(frames.map(row => zstdCompressSync(JSON.stringify(row) + "\n"))));
+  const claude = join(f.home, ".claude", "projects", "project", "x.jsonl");
+  jsonl(claude, [
+    { timestamp, type: "user", message: { role: "user", content: "我一般得先看个具体例子才能理解" } },
+    { timestamp, type: "user", message: { role: "user", content: other }, isSidechain: true },
+    { timestamp, type: "user", message: { role: "user", content: [{ type: "tool_result", text: other }] } },
+  ]);
+  const dbFile = join(f.home, ".local", "share", "opencode", "opencode.db");
+  mkdirSync(dirname(dbFile), { recursive: true });
+  const db = new DatabaseSync(dbFile);
+  db.exec("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT); INSERT INTO session VALUES ('root',NULL),('child','root');" +
+    "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);" +
+    "CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, data TEXT); CREATE INDEX part_message_id_id_idx ON part(message_id,id)");
+  for (const [id, session, role, text, synthetic] of [
+    ["1", "root", "user", "以后讲概念别再打比方了", false],
+    ["2", "child", "user", other, false], ["3", "root", "assistant", other, false], ["4", "root", "user", other, true],
+    ["5", "root", "assistant", "第一步 选目录\n第二步 点添加", false],
+    ["6", "root", "user", "照着步骤跑通了，以后就这样。", false],
+  ] as const) {
+    db.prepare("INSERT INTO message VALUES(?,?,?,?)").run(id, session, time, JSON.stringify({ role }));
+    db.prepare("INSERT INTO part VALUES(?,?,?)").run(id, id, JSON.stringify({ type: "text", text, synthetic }));
+  }
+  db.close();
+  for (const client of ["codex", "dsh", "claude", "opencode"]) {
+    const result = await f.set(client, true, true);
+    assert.equal(result.clients.find(c => c.client === client)?.created, client === "opencode" ? 2 : 1, JSON.stringify(result));
+  }
+  const first = await f.entries();
+  assert.equal(first.length, 5);
+  assert.ok(first.every(e => e.status === "draft"));
+  assert.deepEqual(first.map(e => e.key).sort(), ["behavior_analogy", "behavior_examples", "behavior_steps", "chat_tone", "preferred_address"]);
+  assert.doesNotMatch(JSON.stringify(first), /不该出现|thread|project|rollout/);
+  await f.post({ action: "scan" });
+  assert.deepEqual(await f.entries(), first);
+  assert.ok(existsSync(dsh));
+});
+
+test("duplicate and one-off cues, third parties, raw secrets, and assistant-only preferences stay out", () => {
+  const user = (text: string) => ({ text, role: "user" as const });
+  const assistant = (text: string) => ({ text, role: "assistant" as const });
+  const session = (id: string, ...turns: Array<ReturnType<typeof user> | ReturnType<typeof assistant>>) =>
+    ({ session_id: id, title: "", turns });
+  assert.deepEqual(localSuggestions([session("q", user("我平时喜欢先看重点吗？"))]), []);
+  const one = session("a", assistant("可以比作车道"), user("这个类比很好理解"));
+  const two = session("b", assistant("就像水流"), user("这个比方我一下就懂了"));
+  assert.equal(localSuggestions([one, one]).length, 0);
+  assert.deepEqual(localSuggestions([one, two]).map(x => x.key), ["behavior_analogy"]);
+  assert.equal(localSuggestions([session("c",
+    assistant("以后叫我小明"), user("同事说以后叫我小明"), user("以后叫我小明，别记住"),
+    user("这次请叫我小明"), user("以后请优先用这个 API key 123456789"),
+    user("以后称呼我为某某@example.org"), user("以后叫我阿白\n这次仅限本次"),
+    user("以后叫我阿白，路径在 C:\\private"), user("用户说我喜欢先举例"),
+  )]).length, 0);
+});
+
+test("a refusal vetoes the adjacent user turn and the current thread, without silencing unrelated threads", () => {
+  const session = (...messages: string[]) => ({ session_id: "a", title: "",
+    turns: messages.map(text => ({ role: "user" as const, text })) });
+  assert.equal(localSuggestions([session("以后叫我小白。", "刚刚那条不要记住。")]).length, 0);
+  assert.equal(localSuggestions([session("这次聊天里不要学习我的偏好。", "以后叫我小白。")]).length, 0);
+  const result = localSuggestions([session("以后叫我小白。", "请勿记录这段聊天。"), { ...session("以后叫我初夏。"), session_id: "b" }]);
+  assert.deepEqual(result.map(item => item.value), ["称呼我为初夏"]);
+});
+
+test("Codex completed items keep user feedback across large tool appends but reject child and replayed input", async t => {
+  const f = await fixture(t);
+  const log = codexFile(f.home);
+  const root = { type: "session_meta", payload: { id: "root", session_id: "root", thread_source: "user", source: "vscode", history_base: {} } };
+  jsonl(log, [root]);
+  await f.set("codex", true, true);
+  const completed = (type: string, text: string, thread = "root", phase = "final_answer") => ({
+    type: "event_msg", payload: { type: "item_completed", thread_id: thread, completed_at_ms: Date.now(),
+      item: { type, phase, content: [{ type: type === "UserMessage" ? "text" : "Text", text }] } },
+  });
+  jsonl(join(dirname(log), "rollout-guardian.jsonl"), [
+    { type: "session_meta", payload: { source: "cli", thread_source: "guardian_review" } }, event("以后叫我子任务"),
+  ]);
+  appendFileSync(log, [
+    completed("AgentMessage", "比如每天读几页"),
+    completed("UserMessage", "这个例子我一下就懂了，以后就这样讲。"),
+    completed("UserMessage", "以后叫我申明", "other"),
+    completed("AgentMessage", "以后叫我模型"),
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "text", text: "以后叫我工具" }] } },
+    { type: "event_msg", payload: { type: "tool_result", output: "x".repeat(6 * 1024 * 1024) } },
+    completed("UserMessage", "以后聊天自然一点就好"),
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  const entries = await f.entries();
+  assert.deepEqual(entries.map(e => e.key).sort(), ["behavior_examples", "chat_tone"]);
+  assert.doesNotMatch(JSON.stringify(entries), /比如每天读几页|子任务|申明/);
+  assert.equal(((await (await f.post({ action: "scan" })).json()) as any).clients[0].created, 0);
+});
+
+test("a second instance can revoke access and prevent a queued scan", async t => {
+  const f = await fixture(t);
+  const file = codexFile(f.home);
+  jsonl(file, [header]);
+  await f.set("codex", true);
+  assert.equal(f.canSleep(), false);
+  writeFileSync(join(f.data, "agent-learning.json"), "{}");
+  appendFileSync(file, JSON.stringify(event("以后叫我小七")) + "\n");
+  await f.post({ action: "scan" });
+  assert.equal((await f.entries()).length, 0);
+  assert.ok((await f.state()).clients.every(c => !c.enabled));
+  assert.equal(f.canSleep(), true);
+});
+
+test("a linked transcript is never used for learning", async t => {
+  const f = await fixture(t);
+  const log = codexFile(f.home);
+  jsonl(log, [header, event("以后叫我海星")]);
+  linkSync(log, join(f.home, "elsewhere.jsonl"));
+  const result = await f.set("codex", true, true);
+  assert.equal(result.clients.find(c => c.client === "codex").error, "unavailable");
+  assert.equal((await f.entries()).length, 0);
+});
+
+test("chat coalesces from the first event and does not queue behind catalog work", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let finish!: () => void;
+  let enabled = true;
+  const events: string[] = [];
+  const catalog = profileQueue(() => enabled, () => new Promise<void>(resolve => { finish = resolve; }));
+  const chat = profileQueue(() => enabled, async () => { events.push("chat"); });
+  catalog.schedule(0);
+  chat.schedule(180);
+  t.mock.timers.tick(100);
+  chat.schedule(180);
+  t.mock.timers.tick(80);
+  assert.equal(catalog.pending, true);
+  assert.deepEqual(events, ["chat"]);
+  chat.schedule(180);
+  chat.schedule(180);
+  await Promise.resolve();
+  t.mock.timers.tick(180);
+  assert.equal(events.length, 2);
+  await Promise.resolve();
+  chat.schedule(180);
+  enabled = false;
+  t.mock.timers.tick(180);
+  assert.equal(events.length, 2);
+  finish();
+});

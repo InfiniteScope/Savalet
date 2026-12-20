@@ -6,6 +6,7 @@
 
 import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet/contracts/agent-clients";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AgentLearning } from "./AgentLearning.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
 import {
   ApiError,
@@ -1136,7 +1137,7 @@ export function InteropSettingsPanel({
   const scanRevision = useRef(0);
   const [detectingAgents, setDetectingAgents] = useState<boolean>(false);
   const [selectedAgents, setSelectedAgents] = useState<LocalAgentId[]>([]);
-  const [feature, setFeature] = useState<"tools" | "read" | "remove" | "disconnect">("tools");
+  const [feature, setFeature] = useState<"tools" | "disconnect" | NonNullable<AgentInstallRequest["preferences"]>>("tools");
   const [skillBusy, setSkillBusy] = useState(false);
   const [showMore, setShowMore] = useState(false);
   const [wizardError, setWizardError] = useState("");
@@ -1160,10 +1161,11 @@ export function InteropSettingsPanel({
     agents: selectedAgents,
     install_skill: showTools && installSkill,
     install_mcp: !showTools || installMcp,
-    ...(feature === "read" || feature === "remove" ? { preferences: feature } : {}),
+    ...(!showTools ? { preferences: feature } : {}),
     ...(feature === "disconnect" ? { disconnect: true } : {}),
   };
   const wizardBusy = wizardApplying || wizardPreviewing;
+  const needsPreview = removing || manuallySelected || feature === "feedback";
   const canPreview = !wizardBusy && !detectingAgents && !detectionError &&
     selectedAgents.length > 0 && (install.install_skill || install.install_mcp);
   const changedFiles = wizardPreview ? wizardPreview.summary.total_files -
@@ -1225,7 +1227,7 @@ export function InteropSettingsPanel({
   }
 
   async function handleApplyWizard() {
-    if (!canPreview || (wizardPreview && !changedFiles) || ((removing || manuallySelected) && !wizardPreview)) return;
+    if (!canPreview || (wizardPreview && !changedFiles) || (needsPreview && !wizardPreview)) return;
     setWizardError("");
     setWizardApplying(true);
     setWizardApplied(null);
@@ -1252,7 +1254,7 @@ export function InteropSettingsPanel({
   const connectButton = (
     <button type="button" className="v2-btn-pill primary" disabled={!canPreview || (!!wizardPreview && !changedFiles)}
       onClick={() => void handleApplyWizard()}>
-      {wizardApplying ? "正在更新…" : removing ? "断开所选服务" :
+      {wizardApplying ? "正在更新…" : removing ? "断开所选服务" : feature === "feedback" ? "确认开启偏好建议" :
         wizardPreview?.summary.error_count && changedFiles ? `一键接入 · 跳过 ${wizardPreview.summary.error_count} 项` : "一键接入"}
     </button>
   );
@@ -1316,11 +1318,12 @@ export function InteropSettingsPanel({
       {view === "pack" ? (
         <ContextPackPanel partitions={partitions} {...(onNotify ? { onNotify } : {})} />
       ) : null}
+      {view === "local" && authMode === "local" && <AgentLearning en={document.documentElement.lang === "en"} />}
       {view === "local" && authMode === "local" ? (
         <section className="v2-st-section v2-wizard-card">
           <div className="v2-st-section-head">
             <div className="v2-interop-tabs" role="group" aria-label="接入内容">
-              {([["tools", "知识库与工具"], ["read", "只读偏好"], ["disconnect", "断开工具与技能"], ["remove", "断开偏好"]] as const).map(([key, label]) => (
+              {([["tools", "知识库与工具"], ["read", "只读偏好"], ["feedback", "偏好建议"], ["disconnect", "断开工具与技能"], ["remove", "断开偏好"]] as const).map(([key, label]) => (
                 <button type="button" disabled={wizardBusy} aria-pressed={feature === key} key={key}
                   className={feature === key ? "v2-interop-tab active" : "v2-interop-tab"}
                   onClick={() => {
@@ -1348,9 +1351,10 @@ export function InteropSettingsPanel({
           {detectionError && <div role="alert" className="answer-error">无法读取本机客户端，请重新扫描或使用手动配置。</div>}
           <div className="v2-setting-desc">
             {feature === "disconnect" ? "仅断开由当前 Savalet 配置的工具和技能。原文件会备份，独立的偏好服务不受影响。"
-              : showTools ? "允许可信客户端查询本机资料与偏好。客户端使用远程模型时，结果可能发送给模型服务。"
+              : showTools ? "允许可信客户端查询本机资料和偏好、提交批注与偏好草稿。客户端使用远程模型时，结果可能发送给模型服务。"
+              : feature === "feedback" ? "允许所选客户端读取生效偏好，遇到你的长期习惯或纠正时，主动摘录一句原话供你审核。无需开放知识库或读取历史对话。客户端使用远程模型时，偏好可能发送给模型服务。"
               : feature === "read"
-                ? "添加只读 prefs 服务，让客户端按任务获取生效偏好。可能发送给远程模型。已安装的其他工具不受影响。"
+                ? "只分享与任务相关的生效偏好，可能发送给远程模型。已有的 prefs 服务会切回只读，已提交的建议会保留。"
                 : "只移除 Savalet 添加的 prefs 接入项。保留本地画像、知识库和其他工具。"}
           </div>
           {!availableAgents.length && !detectingAgents && !detectionError && <p className="v2-setting-desc">
@@ -1413,7 +1417,8 @@ export function InteropSettingsPanel({
                       MCP · {AGENT_STATUS_LABEL[agent.mcp_status]}
                     </span>
                   </span> : <span className="v2-setting-desc">
-                    prefs · {agent.preferences_status === "outdated" ? "可切换为只读" : AGENT_STATUS_LABEL[agent.preferences_status ?? "missing"]}
+                    偏好服务 · {agent.preferences_mode === "feedback" ? "已开启偏好建议" :
+                      agent.preferences_mode === "read" ? "只读" : AGENT_STATUS_LABEL[agent.preferences_status ?? "missing"]}
                   </span>}
                   {agent.issue && <span className="v2-setting-desc">{agent.issue}</span>}
                 </button>
@@ -1429,8 +1434,8 @@ export function InteropSettingsPanel({
           </p>}
           {selectedAgents.some(id => id === "codebuddy" || id === "codebuddy-ide") &&
             <p className="v2-setting-desc">CodeBuddy IDE 与 CLI 共用技能目录。部分版本也共用 MCP 文件，建议预览确认路径。</p>}
-          {feature === "read" && selectedAgents.some(id => detectedAgents.some(a => a.id === id && a.mcp_status === "installed")) &&
-            <p className="v2-setting-desc">所选客户端已有知识库工具。若只想共享偏好，请另行断开工具与技能。</p>}
+          {!showTools && selectedAgents.some(id => detectedAgents.some(a => a.id === id && a.mcp_status === "installed")) &&
+            <p className="v2-setting-desc">已有的知识库工具仍可查询资料与提交草稿。仅需偏好服务时，请另行断开工具与技能。</p>}
           <div className="v2-wizard-controls">
             {showTools ? <div className="v2-wizard-checks">
               <label className="v2-wizard-opt">
@@ -1472,10 +1477,10 @@ export function InteropSettingsPanel({
               >
                 {wizardPreviewing ? "生成预览…" : "预览变更"}
               </button>
-                {((!removing && !manuallySelected) || (wizardPreview && changedFiles > 0)) && connectButton}
+                {(!needsPreview || (wizardPreview && changedFiles > 0)) && connectButton}
               </div>
             </div>
-            <p className="v2-setting-desc">自动检查并备份将修改的文件。冲突项保留原样，其他配置可单独生效。</p>
+            <p className="v2-setting-desc">{feature === "feedback" && !wizardPreview && !wizardApplied && "请先预览，再确认开启。"}自动检查并备份将修改的文件。冲突项保留原样，其他配置可单独生效。</p>
             {wizardError && <div role="alert" className="answer-error">{wizardError}</div>}
             {wizardPreview ? (
               <div className="v2-wizard-preview">
@@ -1520,6 +1525,9 @@ export function InteropSettingsPanel({
                 已更新 {wizardApplied.summary.succeeded} 个文件，已备份 {wizardApplied.summary.backups_created} 份
                 {wizardApplied.summary.failed > 0 ? `，未写入 ${wizardApplied.summary.failed} 项` : "。请重启客户端检查连接。"}
               </strong>
+              {feature === "feedback" && wizardApplied.summary.succeeded > 0 && <p className="v2-setting-desc">
+                在「用户画像 → 待审建议」核对原话并采纳。想停止接收建议，可将对应客户端切回「只读偏好」。
+              </p>}
               <ul className="v2-wizard-result-list">
                 {wizardApplied.applied.map((item) => (
                   <li key={`${item.agent_id}:${item.component}`}>

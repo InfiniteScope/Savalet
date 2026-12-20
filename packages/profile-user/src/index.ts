@@ -120,7 +120,18 @@ export interface ConversationProfileSource {
   turns: ConversationProfileTurn[];
 }
 
+export interface ProfileExtractionOptions {
+  /** 仅将需要模型判断的发言转交宿主跟踪。明确反馈在返回前即可审核。 */
+  defer?: (work: Promise<unknown>) => void;
+  /** 宿主检查开关、清空和会话权限是否仍然有效。 */
+  canLearn?: () => boolean;
+  /** 由服务端确认的分区，用于限制跨轮学习的历史来源。 */
+  partition_id?: string | null;
+}
+
 export interface ProfileSynthesisOptions {
+  /** 自动归纳在写入之前重新确认本轮仍获授权。 */
+  canLearn?: () => boolean;
   /** 历史会话列表（含用户提问与 Savalet 回复），用于程序化归纳对话偏好、高频主题与协作方式。 */
   conversations?: readonly ConversationProfileSource[];
   /**
@@ -194,6 +205,12 @@ export interface UserProfileService {
     ctx: RequestContext,
     conversationSnippet: string,
     recentHistory?: () => readonly ConversationProfileSource[] | Promise<readonly ConversationProfileSource[]>,
+    options?: ProfileExtractionOptions,
+  ): Promise<UserProfileEntry[]>;
+
+  /** 本机已授权的外部记录。写锁内再检查授权，固定为待审建议。 */
+  proposeFromLocalHistory?(
+    ctx: RequestContext, inputs: UpsertProfileInput[], canLearn: () => boolean,
   ): Promise<UserProfileEntry[]>;
 
   /** 基于已索引私有知识库目录、文件清单、正文摘录与历史对话归纳用户画像草稿。 */
@@ -256,6 +273,8 @@ export {
   parsePersonalStatement,
 } from "./conversation-analyzer.ts";
 export { durableStatement, parseRoutine } from "./experiences.ts";
+export { behaviorSuggestions, excludedFeedback, observeStyle } from "./behavior.ts";
+export { externalOptOut, externalPreference, safeExternalStatement } from "./external-feedback.ts";
 export { isCurrentInterest, parseInterestStatement } from "./interests.ts";
 export {
   declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, selectTaskContext, taskSupplementScopes, type TaskProfileOptions,

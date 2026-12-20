@@ -2262,6 +2262,28 @@ export async function deleteAnnotation(
 
 // ---------- 一键本机 Agent 无损接入向导（D025 · 仅本地版） ----------
 
+export type LearningClient = "codex" | "opencode" | "dsh" | "claude";
+export type LearningAction =
+  | { action: "configure"; client: LearningClient; enabled: boolean; recent: boolean }
+  | { action: "scan" };
+export interface AgentLearningStatus {
+  available: boolean;
+  running: boolean;
+  clients: Array<{
+    client: LearningClient;
+    enabled: boolean;
+    since?: number;
+    checked?: number;
+    created?: number;
+    error?: "missing" | "unavailable";
+  }>;
+}
+
+export function agentLearningApi(action?: LearningAction) {
+  return requestJson<AgentLearningStatus>("/api/admin/agent-learning",
+    action ? { method: "POST", body: JSON.stringify(action) } : {});
+}
+
 export async function detectLocalAgentsApi(command = ""): Promise<{
   agents: DetectedLocalAgent[];
   candidates: { name: string; executable: string }[];
