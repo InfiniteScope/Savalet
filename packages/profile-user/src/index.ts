@@ -257,7 +257,9 @@ export {
 } from "./conversation-analyzer.ts";
 export { durableStatement, parseRoutine } from "./experiences.ts";
 export { isCurrentInterest, parseInterestStatement } from "./interests.ts";
-export { formatTaskBrief, selectTaskPreferences } from "./task-profile.ts";
+export {
+  declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, taskSupplementScopes, type TaskProfileOptions,
+} from "./task-profile.ts";
 export {
   buildTombstoneFromEntry,
   computeCompoundedConfidence,

@@ -30,6 +30,8 @@ export interface ProfileDomainSpec {
 // from the noun-only pattern so an explicit action carries extra weight.
 export const BLOG_WRITING = /(?:撰写|起草|写)(?:一?篇[^，。！？\n]{0,32})?(?:技术)?博客(?!系统|程序|插件|接口|代码|页面|网站)|(?:博客|博文)(?:提纲|大纲|初稿)/;
 
+export const QUANTITATIVE_TOPIC = /公式|定理|定律|方程|不等式|推导|概率分布|分布函数|统计分析|相关性分析|\b(?:formula|equation|theorem)\b/i;
+
 export const PROFILE_DOMAIN_SPECS: readonly ProfileDomainSpec[] = [
   {
     scope: "global",
@@ -59,7 +61,8 @@ export const PROFILE_DOMAIN_SPECS: readonly ProfileDomainSpec[] = [
     short_label: "数学建模与科研",
     description: "数学建模竞赛、优化求解（CP-SAT/规划）、统计分析、论文研读与公式推导",
     patterns: [
-      /(数学建模|数模|五一杯|国赛|美赛|华数杯|统计建模|优化方法|优化模型|求解器|约束规划|线性规划|整数规划|动态规划|层次分析|主成分|熵权|回归|聚类|时间序列|数据清洗|异常值|缺失值|显著性|灵敏度|论文|文献|顶会|公式|推导|算法|图论|社区搜索)/i,
+      QUANTITATIVE_TOPIC,
+      /(数学建模|数模|五一杯|国赛|美赛|华数杯|统计建模|优化方法|优化模型|求解器|约束规划|线性规划|整数规划|动态规划|层次分析|主成分|熵权|回归|聚类|时间序列|数据清洗|异常值|缺失值|显著性|灵敏度|论文|文献|顶会|算法|图论|社区搜索)/i,
       /\b(cp-?sat|or-?tools|milp|mip|ilp|lp|ahp|pca|topsis|arima|spss|matlab|latex|bibtex|numpy|pandas|scipy|sklearn|scikit-?learn|mcm|icm|vldb|kdd|icde|arxiv|tarjan|dijkstra|simplex|solver)\b/i,
     ],
   },

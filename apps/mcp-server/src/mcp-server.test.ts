@@ -1659,6 +1659,8 @@ test("preference-only transport enforces query-only calls and never returns full
     { ...PROFILE_ENTRY, entry_id: "draft", scope: "global", key: "draft", status: "draft", value: "未确认" },
     { ...PROFILE_ENTRY, entry_id: "stats", scope: "global", key: "primary_domains", origin: "inferred",
       evidence: { source_session_id: "knowledge_synthesis", excerpt: "私有文件" } },
+    { ...PROFILE_ENTRY, entry_id: "tone", scope: "domain:casual_chat", key: "chat_tone", value: "聊天时用方言。" },
+    { ...PROFILE_ENTRY, entry_id: "other", scope: "domain:casual_chat", key: "other", value: "讲财务时用地铁类比。" },
   ], markdown: "完整画像" });
   const { server } = makeServer({ preferences_only: true, profile_user: profile.service });
   assert.deepEqual(server.listTools().map(t => t.name), ["savalet_get_user_profile"]);
@@ -1671,7 +1673,11 @@ test("preference-only transport enforces query-only calls and never returns full
   const reply = await call(server, "savalet_get_user_profile", { query: "什么是整数规划" });
   assert.equal(reply.structuredContent, undefined);
   assert.equal(reply.content[0]?.text, "# 用户画像\n- 用中文回答");
-  assert.deepEqual(profile.exports[0]?.scope_filter, ["global", "domain:math_modeling"]);
+  assert.deepEqual(profile.exports[0]?.scope_filter, ["global", "domain:math_modeling", "domain:casual_chat"]);
+  await call(server, "savalet_get_user_profile", { query: "什么是整数规划？不要类比。" });
+  assert.deepEqual(profile.exports[1]?.scope_filter, ["global", "domain:math_modeling"]);
+  await call(server, "savalet_get_user_profile", { query: "解释整数规划，禁止查任何画像" });
+  assert.equal(profile.exports.length, 2);
   for (const option of [{ role: "guest" as const }, { allowed_scopes: ["blog-public"] }]) {
     const instance = makeServer({ ...option, preferences_only: true });
     assert.ok((await call(instance.server, "savalet_get_user_profile", { query: "什么是整数规划" })).isError);

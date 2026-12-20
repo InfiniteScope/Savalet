@@ -84,6 +84,26 @@ function dshMcpLines(cmd: Command, prefs: boolean): string[] {
   ];
 }
 
+// DSH may pretty-print the JSON argv array inside an otherwise unchanged
+// managed entry. Keep YAML keys, indentation, command and argument order strict.
+// Never evaluate YAML or accept extra fields, comments, tags or nested entries.
+function matchesDshEntry(raw: string, expected: string[]): boolean {
+  const lines = raw.split(/\r?\n/).map(line => line.replace(/ +$/, "")).filter(Boolean);
+  const args = "        args:";
+  const last = expected.length - 1;
+  if (!expected[last]!.startsWith(args)) return isDeepStrictEqual(lines, expected);
+  if (!isDeepStrictEqual(lines.slice(0, last), expected.slice(0, last))) return false;
+  const field = lines[last];
+  if (!field || !(field === args || field.startsWith(args + " "))) return false;
+  const continuation = lines.slice(last + 1);
+  if (!continuation.every(line => /^ {9,}\S/.test(line))) return false;
+  try {
+    const argv: unknown = JSON.parse([field.slice(args.length), ...continuation].join("\n"));
+    return Array.isArray(argv) && argv.every(value => typeof value === "string") &&
+      JSON.stringify(argv) === expected[last]!.slice(args.length + 1);
+  } catch { return false; }
+}
+
 export function editDsh(
   raw: string, options: { skillDir?: string; mcp?: Command; preference?: PreferenceChange; alternate?: Command },
 ): Edit {
@@ -100,12 +120,30 @@ export function editDsh(
     const block = (lines: string[]) => [start, ...lines, end, ""].join(eol);
     const intended = block(body);
     const existing = content.includes(start) || content.includes(end);
-    const previous = !content.includes(intended) && alternate ? block(alternate) : intended;
-    if (existing && (!content.includes(previous) || content.split(start).length !== 2 ||
-        content.split(end).length !== 2 || (content.indexOf(previous) > 0 && content[content.indexOf(previous) - 1] !== "\n"))) {
-      throw new AgentConfigError("DSH 的 Savalet 接入项已改动，已保留。");
+    let rest = content;
+    let previous = "";
+    let current = false;
+    if (existing) {
+      const from = content.indexOf(start);
+      const to = content.indexOf(end);
+      const after = to + end.length;
+      const newline = content.slice(after).match(/^(?:\r?\n|$)/)?.[0];
+      const invalid = () => new AgentConfigError("DSH 的 Savalet 接入项已改动，已保留。");
+      if (from < 0 || to <= from || content.lastIndexOf(start) !== from || content.lastIndexOf(end) !== to ||
+          (from > 0 && content[from - 1] !== "\n") || content[to - 1] !== "\n" || newline === undefined ||
+          !/^\r?\n/.test(content.slice(from + start.length))) throw invalid();
+      const owned = content.slice(from + start.length, to);
+      current = matchesDshEntry(owned, body);
+      if (!current && !(alternate && matchesDshEntry(owned, alternate))) throw invalid();
+      const next = after + newline.length;
+      const suffix = content.slice(next);
+      // A comment does not close a YAML mapping. Reject fields attached just
+      // beyond the end marker, including when the managed entry is removed.
+      const following = suffix.split(/\r?\n/).find(line => !/^\s*(?:#|$)/.test(line));
+      if (following !== undefined && !/^- /.test(following)) throw invalid();
+      previous = content.slice(from, next);
+      rest = content.slice(0, from) + suffix;
     }
-    const rest = existing ? content.replace(previous, "") : content;
     const visible = rest.replace(/^\s*#.*$/gm, "").trim();
     if ((visible && visible !== "[]" && !visible.startsWith("- ")) || /^(?:---|\.\.\.)/m.test(rest) ||
         collision.test(visible)) {
@@ -117,8 +155,9 @@ export function editDsh(
       preview.push("仅移除 Savalet 管理的 prefs 服务");
     } else {
       preview.push(intended);
-      if (existing) content = content.replace(previous, () => intended);
-      else {
+      if (existing) {
+        if (!current) content = content.replace(previous, () => intended);
+      } else {
         const base = visible === "[]" ? content.replace(/^[ \t]*\[\][ \t]*(?=\r?$|#)\r?\n?/m, "") : content;
         content = base + (base && !base.endsWith("\n") ? eol : "") + intended;
       }
@@ -157,7 +196,7 @@ export function editDsh(
     patch(prefs ? "preferences" : "MCP", dshMcpLines(options.mcp, prefs), prefs
       ? /mcp-savalet-preferences\b|serverName:\s*['"]?prefs\b/
       : /\bmcp-savalet(?![-\w])|serverName:\s*['"]?savalet\b/,
-    options.alternate ? dshMcpLines(options.alternate, true) : undefined);
+    prefs && options.alternate ? dshMcpLines(options.alternate, true) : undefined);
   }
   return { content: bom + content, preview: preview.join(eol), present, ...(notice ? { notice } : {}) };
 }

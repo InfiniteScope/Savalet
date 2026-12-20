@@ -1,6 +1,7 @@
 ---
 name: savalet-context
 description: >-
+  参考以往样本创作、核对过去的决定、用个人笔记回答或按用户偏好解释概念时，即使用户未点名也适用。
   通过 Savalet（知侍）获取个人本地知识库证据、分层文档大纲（L0 概览 → L1 章节树 → L2 行号切片）、
   关联知识批注与分域生效用户画像。支持零后台服务的 `savalet brief/outline/slice/annotate` CLI
   （免启动守护进程、最低 Token 开销）与 MCP 工具（stdio 内置离线直读 SQLite 兜底）；
@@ -17,13 +18,12 @@ Savalet 是用户的本地个人知识库与跨端上下文大脑。你可以通
 
 ### 通道 A：零服务 CLI（免启动 `pnpm start` · 最低 Token 开销 · 首选）
 
-如果当前环境可以执行终端命令且没有挂载 MCP（或希望省去 MCP 工具定义的常驻 Token 开销），
-直接运行以下命令即可。当 `savaletd` 未运行时会自动以**只读模式直连本地 `savalet.sqlite`**，
+用户已允许本机知识库接入，且当前环境可以执行终端命令时，可运行以下命令。仅授权偏好时不要查库。\n找不到 `savalet` 命令时，请使用文末“本机命令示例”中的完整路径。当 `savaletd` 未运行时会自动以**只读模式直连本地 `savalet.sqlite`**，
 毫秒级返回结果，无需开后台服务或付费服务器：
 
 ```bash
 # 1) 单跳检索知识库 + 关联批注 + 分域用户画像（推荐首选）
-savalet brief "你的检索关键词" --domain ai_agent --top-k 5 --max-chars 6000
+savalet brief "你的检索关键词" --top-k 5 --max-chars 6000
 
 # 指定知识库分区检索（按分区名、ID 或作用域匹配）
 savalet brief "Claude Code 架构设计" --partition Harness-Paper --top-k 5
@@ -46,11 +46,11 @@ savalet export-pack --partition Harness-Paper --out ./savalet-context-pack
 ```
 
 > Windows 若未将 `bin/` 加入全局 `PATH`，可直接调用仓库内启动器：
-> `<你的 Savalet 仓库路径>\bin\savalet.cmd brief "你的检索关键词" --domain open_source`
+> `<你的 Savalet 仓库路径>\bin\savalet.cmd brief "你的检索关键词"`
 
 ### 通道 B：MCP 工具（stdio 自动拉起 + 离线直读 SQLite 兜底 / Streamable HTTP）
 
-涉及上次决定、已有资料或项目约定时，先用 `savalet_brief` 查询必要关键词，核对生效版本与出处。只查事实或用户不希望读取画像时设置 `include_profile=false`。用户拒绝本地检索或工具时跳过。其他解释概念、给方案、写代码或长文的任务，如有 `savalet_get_user_profile`，先以 `query` 传入任务主题和本轮要求。仅用相关偏好，不复述画像。跳过简单计算、问候和用户明确要求不用画像的场合。无需发送密钥、路径或原文。工具出错时直接完成任务。已通过 `savalet_brief` 取得偏好时无需重复读取。
+涉及上次决定、已有资料、项目约定，或要依照往年样本创作时，即使用户没有点名知识库，也先用 `savalet_brief` 查询必要关键词，核对生效版本与出处。只查事实或用户不希望读取画像时设置 `include_profile=false`。用户拒绝本地检索或工具时跳过。其他解释概念、给方案、写代码或长文的任务，如有 `savalet_get_user_profile`，先以 `query` 传入任务主题和本轮要求。仅用相关偏好，不复述画像。跳过简单计算、问候和用户明确要求不用画像的场合。无需发送密钥、路径或原文。需要样本时，从不同时间的原文确认共性，区分引用与新创作。仅当用户已经允许知识库接入且 MCP 暂不可用时，才尝试已配置的本机 CLI。只有偏好接入不代表可以查库。缺少可靠来源时要说明，不能声称参考了原文。讲概念时照顾用户的讲解习惯，选择有对应关系的类比并指出边界。已通过 `savalet_brief` 取得偏好时无需重复读取。
 
 需要检索知识库时，按任务使用以下工具。
 1. `savalet_brief`：单跳获取证据片段（带 `doc_id`）、关联知识批注（带漂移标记）与分域用户画像；

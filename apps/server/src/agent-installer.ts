@@ -234,7 +234,7 @@ export function renderInstalledSkillMarkdown(
   const cliCmd = cliCommandHint(repoRoot, platform);
   const examples = [
     platform === "win32" ? "```powershell" : "```bash",
-    `${cliCmd} brief "你的查询词" --domain open_source`,
+    `${cliCmd} brief "你的查询词"`,
     `${cliCmd} outline "doc_id"`,
     `${cliCmd} slice "doc_id" --start 1 --end 80`,
     `${cliCmd} annotate "doc_id" --title "要点" --body "结论" --kind insight`,
@@ -252,16 +252,16 @@ export function renderInstalledSkillMarkdown(
   return [
     "---",
     "name: savalet-context",
-    "description: 查询用户本地 Savalet 知识库（论文、笔记、代码）、获取长文档 L0/L1 章节大纲、按行切片精读，并提交受控知识批注与分域用户画像。",
+    "description: 参考过去的样本、笔记或约定时主动查询 Savalet，按需核对原文。解释、写作和编程时按任务查询相关偏好。",
     "---",
     "",
     "# Savalet 本地知识大脑协作技能",
     "",
-    "优先使用以下零守护进程命令（支持常驻 IPC 与离线只读 SQLite 自动切换）：",
+    "用户已允许本机知识库接入且 MCP 不可用时，可直接运行以下命令。仅授权偏好时不要查库。",
     "",
     examples,
     "",
-    "如已挂载 MCP，涉及先前决定或资料时先用 `savalet_brief`，按需使用 `savalet_get_outline` 和 `savalet_slice_evidence` 核对原文。其他解释、写作、编程任务先用 `savalet_get_user_profile` 查询任务偏好。本轮要求优先，用户拒绝时跳过，勿传密钥或原文。",
+    "如已挂载 MCP，参考以往样本、先前决定或资料时，即使用户未点名也先用 `savalet_brief`，按需使用 `savalet_get_outline` 和 `savalet_slice_evidence` 核对原文。其他解释、写作、编程任务先用 `savalet_get_user_profile` 查询任务偏好。本轮要求优先，用户拒绝时跳过，勿传密钥或原文。",
     "",
   ].join("\n");
 }

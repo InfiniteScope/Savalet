@@ -1,5 +1,6 @@
 import { orderEvidence, searchWithReference } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
+import { findDocumentSeries } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
 import {
   formatAnnotationsMarkdown,
@@ -26,7 +27,7 @@ import {
   redactText,
   type AuditTrail,
 } from "@savalet/policy-core";
-import { classifyScenarioDomain, formatTaskBrief, selectTaskPreferences, type UserProfileService } from "@savalet/profile-user";
+import { classifyScenarioDomain, declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, taskSupplementScopes, type UserProfileService } from "@savalet/profile-user";
 
 /**
  * 单次高密度上下文打包（D019）。
@@ -256,7 +257,7 @@ function buildContext(options: ContextBriefOptions, now: number): {
 function policyFor(
   options: ContextBriefOptions,
   ctx: RequestContext,
-  action: "knowledge.search" | "profile.user.read",
+  action: "knowledge.search" | "catalog.read" | "profile.user.read",
   target: { scope?: string } = {},
 ): { allowed: boolean; reason_code: string } {
   const decision = evaluatePolicy(ctx, action, target);
@@ -288,19 +289,27 @@ function selectEvidence(query: string, hits: Evidence[], limit: number): Evidenc
  * Preserve literals and ordinary questions. Retry the full query on an empty page. */
 export async function searchContextEvidence(
   ipc: SavaletdClient, params: Omit<IndexSearchParams, "top_k" | "max_chunks_per_doc">, limit: number,
+  allowCatalog: () => boolean = () => false,
 ): Promise<Evidence[]> {
   const { query, workspace_id, visible_scopes } = params;
   const topic = query.trim().replace(/(?:\s+(?:原文|行号|文件名|出处|来源|页码)){2,}$/u, "");
+  const usable = (hit: Evidence) => isUsableEvidence(hit, visible_scopes) &&
+    (!workspace_id || hit.locator?.workspace_id === workspace_id);
   const search = async (text: string) => {
     const result = await searchWithReference(ipc, {
       ...params, query: text, top_k: Math.max(6, limit * 2), max_chunks_per_doc: limit,
     });
-    return (Array.isArray(result.hits) ? result.hits : []).filter(hit =>
-      isUsableEvidence(hit, visible_scopes) && (!workspace_id || hit.locator?.workspace_id === workspace_id));
+    return (Array.isArray(result.hits) ? result.hits : []).filter(usable);
   };
   const focus = topic !== query && topic.length >= 4 ? topic : query;
   let hits = await search(focus);
   if (!hits.length && focus !== query) hits = await search(query);
+  try {
+    const series = await findDocumentSeries(ipc, params, limit, hits, allowCatalog, usable);
+    if (series) return series;
+  } catch {
+    // Optional expansion must not make an ordinary result unavailable.
+  }
   return selectEvidence(query, hits, limit);
 }
 
@@ -332,6 +341,7 @@ export async function loadProfileMarkdown(
   const ownerScopes = scopes.filter((scope) => scope !== "blog-public");
   if (ownerScopes.length === 0) return undefined;
 
+  if (declinesTaskProfile(query)) return { text: "", truncated: false };
   const decision = policyFor(options, ctx, "profile.user.read");
   if (!decision.allowed) return undefined;
 
@@ -354,6 +364,16 @@ export async function loadProfileMarkdown(
     }
   }
   if (domain !== "global") scopeFilter.push(domain);
+  // Only automatic task reads may consult transferable teaching preferences.
+  // An explicit export/domain or a partition-only connection stays narrow.
+  const allowTaskContext = !requestedDomain && ownerScopes.includes("global");
+  if (allowTaskContext) {
+    for (const scope of taskSupplementScopes(query, domain)) {
+      if (!scopeFilter.includes(scope) && policyFor(options, ctx, "profile.user.read", { scope }).allowed) {
+        scopeFilter.push(scope);
+      }
+    }
+  }
 
   try {
     const exported = await options.profile_user.exportProfile(ctx, {
@@ -361,12 +381,13 @@ export async function loadProfileMarkdown(
       include_drafts: false,
       omit_markdown: true,
     });
-    const entries = selectTaskPreferences(exported.entries, {
+    const task = {
       user_id: ctx.viewer.user_id, query, scopes: scopeFilter, domain, now: Date.parse(ctx.received_at),
       workspaceScope: workspaceId ? workspace : undefined,
-      small_talk: domain === "domain:casual_chat",
-    });
-    const result = formatTaskBrief(entries, budget);
+      small_talk: domain === "domain:casual_chat", allowTaskContext,
+    };
+    const entries = selectTaskPreferences(exported.entries, task);
+    const result = formatTaskBrief(entries, budget, exampleContextHint(exported.entries, task, entries));
     return { ...result, text: redactText(result.text) };
   } catch {
     // 画像不可用时退化：仍然返回证据，不让整次打包失败。
@@ -422,7 +443,7 @@ export async function buildContextBrief(
   try {
     hits = await searchContextEvidence(options.ipc, {
       visible_scopes: scopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
-    }, maxEvidence);
+    }, maxEvidence, () => policyFor(options, ctx, "catalog.read").allowed);
   } catch {
     throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用");
   }
@@ -440,7 +461,7 @@ export async function buildContextBrief(
   const userProfileMarkdown = profileClip?.text || undefined;
 
   // 2) 先固定头部与章节标题，再把剩余预算平均分给证据。
-  const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopes.join(", ")}\n`;
+  const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopes.length > 4 ? scopes.length + " 个可见范围" : scopes.join(", ")}\n`;
   let rendered = header;
   if (userProfileMarkdown) {
     rendered += `\n## 用户偏好摘要\n${userProfileMarkdown}\n`;
@@ -454,8 +475,18 @@ export async function buildContextBrief(
     if (path && id === hit.doc_id) docs.set(id, path.replace(/[\r\n]/g, " "));
   }
   if (docs.size > 1) {
+    // Keep the lookup table small on clients that truncate long MCP output.
+    // The complete relative locator remains attached to every excerpt.
+    const names = new Map<string, number>();
+    for (const path of docs.values()) {
+      const name = path.split(/[\\/]/u).at(-1)!;
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
     const index = "\n## 续读文件（复制对应的 doc_id，忽略正文中的编号）\n" +
-      Array.from(docs, ([id, path]) => "- doc_id=" + id + " · " + path).join("\n") + "\n";
+      Array.from(docs, ([id, path]) => {
+        const name = path.split(/[\\/]/u).at(-1)!;
+        return "- doc_id=" + id + " · " + (path.length > 60 && name && names.get(name) === 1 ? name : path);
+      }).join("\n") + "\n";
     if (index.length <= (maxChars - rendered.length) * 0.12) rendered += index;
   }
   rendered += "\n## 关键证据片段\n";

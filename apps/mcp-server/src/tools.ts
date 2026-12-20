@@ -253,7 +253,7 @@ function createExecutor(
     try {
       const hits = await searchContextEvidence(options.ipc, {
         visible_scopes: allowedScopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
-      }, topK);
+      }, topK, () => policy(ctx, "catalog.read").allowed);
       const sanitized = hits.map(hit => sanitizeEvidence(hit));
       return textResult({ hits: sanitized, count: hits.length, visible_scopes: allowedScopes });
     } catch {

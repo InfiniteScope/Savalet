@@ -1,6 +1,6 @@
 import type { UserProfileCategory, UserProfileEntryMeta } from "@savalet/contracts";
 import type { KnowledgeProfileSource } from "./index.ts";
-import { classifyScenarioDomain, getDomainLabel } from "./domains.ts";
+import { classifyScenarioDomain, getDomainLabel, QUANTITATIVE_TOPIC } from "./domains.ts";
 
 /** 程序化分析生成的候选画像条目（带智能划分的场景作用域）。 */
 export interface ProgrammaticCandidate {
@@ -22,13 +22,19 @@ interface DomainDef {
   label: string;
   targetScope: string;
   patterns: readonly RegExp[];
+  /** Related explanatory tasks. These never count as evidence of a user's interests. */
+  exampleTasks?: RegExp;
+  /** Illustrations for the agent, not claims about the user. */
+  examples?: string;
 }
 
 const DOMAIN_DEFS: readonly DomainDef[] = [
   {
     id: "math-modeling",
+    examples: "用观测数据拟合曲线、在约束下做资源分配",
     label: "数学建模与统计分析",
     targetScope: "domain:math_modeling",
+    exampleTasks: QUANTITATIVE_TOPIC,
     patterns: [
       /(数学建模|数模|五一杯|国赛|美赛|华数杯|亚太杯|统计建模|层次分析|主成分|熵权|灰色预测|时间序列|蒙特卡洛|规划模型|优化模型|数据清洗|显著性检验|方差分析|相关性分析|灵敏度分析|综合评价|拟合|预测模型|求解器|约束规划)/i,
       /\b(cp-?sat|or-?tools|mcm|icm|ahp|pca|topsis|arima|spss|stata|matlab|simplex|regression|clustering|kmeans|k-means|optimization|modeling|modelling|statistics)\b/i,
@@ -36,6 +42,7 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   },
   {
     id: "algorithm-cs",
+    examples: "安排任务调度、规划路径",
     label: "算法与计算机基础",
     targetScope: "domain:math_modeling",
     patterns: [
@@ -45,6 +52,7 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   },
   {
     id: "ai-agent",
+    examples: "召回文档、筛选候选答案",
     label: "人工智能与 Agent 工程",
     targetScope: "domain:ai_agent",
     patterns: [
@@ -54,6 +62,7 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   },
   {
     id: "academic-research",
+    examples: "设计对照实验、筛选文献",
     label: "论文研读与学术研究",
     targetScope: "domain:math_modeling",
     patterns: [
@@ -63,6 +72,7 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   },
   {
     id: "systems-backend",
+    examples: "分配连接池、调度请求队列",
     label: "系统架构与后端工程",
     targetScope: "domain:open_source",
     patterns: [
@@ -72,6 +82,7 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
   },
   {
     id: "frontend-design",
+    examples: "设计界面层级、安排交互反馈",
     label: "前端交互与视觉设计",
     targetScope: "domain:design_ui",
     patterns: [
@@ -89,6 +100,30 @@ const DOMAIN_DEFS: readonly DomainDef[] = [
     ],
   },
 ];
+
+/**
+ * A matching topic can suggest an analogy, never a skill level. Match only
+ * published taxonomy labels and return a constant, not text from either source.
+ */
+export function corroboratedTopic(
+  knowledge: string, discussion: string, domain: string, query: string,
+): Pick<DomainDef, "label" | "examples"> | undefined {
+  // Read only the topic slots of current and legacy synthesis templates.
+  if (!/^(?:资料中有|长期深耕的核心方向|核心关注[：:])/.test(knowledge)) return;
+  const labels = knowledge.split(/跨「|（覆盖|[；;。]/)[0]!;
+  const topicList = discussion.match(/^(?:最近聊过|在近期.{1,100}持续聚焦于)\s*((?:「[^」]+」、?){1,4})/u)?.[1];
+  if (!topicList) return;
+  const topics = topicList.match(/「[^」]+」/g) ?? [];
+  const common = DOMAIN_DEFS.filter(d => d.targetScope === domain && labels.includes(d.label) &&
+    topics.some(topic => d.patterns.some(pattern => pattern.test(topic))));
+  // A formula can also be syntax in a spreadsheet or a chemical equation.
+  // In those settings require direct topical support, not a quantitative word.
+  const notation = /电子表格|表格公式|化学(?:反应|方程|式)|配平|\b(?:excel|sheets|chemical|spreadsheet)\b/i.test(query);
+  // A shared broad scope ("research" in particular) isn't enough to tie a
+  // paper, book or career question to a specific example from another field.
+  return common.find(d => d.patterns.some(pattern => pattern.test(query))) ??
+    (notation ? undefined : common.find(d => d.exampleTasks?.test(query)));
+}
 
 interface LanguageDef {
   id: string;
