@@ -76,8 +76,7 @@ function initDrawing() {
   toggle.addEventListener('click', () => setView(!figure.classList.contains('blueprint')));
 }
 
-function initScenes() {
-  const list = $('.choices');
+function initTabs(section, list, onSelect) {
   const tabs = [...list.querySelectorAll('a')];
   const panels = tabs.map(tab => $(tab.hash));
   const stacked = matchMedia('(max-width: 900px)');
@@ -94,6 +93,7 @@ function initScenes() {
       tab.tabIndex = index === active ? 0 : -1;
       panels[index].hidden = index !== active;
     });
+    onSelect?.(active, tabs.length);
     if (updateURL && location.hash !== tabs[active].hash) {
       history.replaceState(null, '', tabs[active].hash);
     }
@@ -125,29 +125,64 @@ function initScenes() {
     });
   });
 
-  function showLinkedScene(behavior = 'auto') {
+  function showLinkedTab(behavior = 'auto') {
     const index = tabs.findIndex(tab => tab.hash === location.hash);
     if (index < 0) return;
     select(index);
-    tabs[index].focus({ preventScroll: true });
-    $('#scenes').scrollIntoView({ behavior });
+    if (behavior !== 'instant') tabs[index].focus({ preventScroll: true });
+    section.scrollIntoView({ behavior });
   }
 
-  document.querySelectorAll('.index-point').forEach(link => {
+  document.querySelectorAll('a[href^="#"]').forEach(link => {
+    if (list.contains(link) || !tabs.some(tab => tab.hash === link.hash)) return;
     link.addEventListener('click', event => {
       if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       if (location.hash !== link.hash) history.pushState(null, '', link.hash);
-      showLinkedScene();
+      showLinkedTab();
     });
   });
-  window.addEventListener('hashchange', () => showLinkedScene());
+  window.addEventListener('hashchange', () => showLinkedTab());
   const initial = tabs.findIndex(tab => tab.hash === location.hash);
   select(Math.max(initial, 0));
   // Native fragment navigation targets just the article. Keep the chooser visible above it.
   if (initial >= 0) {
-    window.addEventListener('pageshow', () => requestAnimationFrame(() => showLinkedScene('instant')), { once: true });
+    window.addEventListener('pageshow', () => requestAnimationFrame(() => showLinkedTab('instant')), { once: true });
   }
+  return delta => {
+    const next = tabs[tabs.findIndex(tab => tab.tabIndex === 0) + delta];
+    if (!next) return;
+    next.click();
+    next.focus({ preventScroll: true });
+    section.scrollIntoView();
+  };
+}
+
+function initGuide() {
+  const prev = $('#prev-step');
+  const next = $('#next-step');
+  const move = initTabs($('#guide'), $('.chapters'), (index, count) => {
+    prev.disabled = index === 0;
+    next.disabled = index === count - 1;
+    $('#step-no').textContent = (index + 1) + ' / ' + count;
+  });
+  prev.addEventListener('click', () => move(-1));
+  next.addEventListener('click', () => move(1));
+  const copy = $('#copy-note');
+  copy.addEventListener('click', async () => {
+    const note = $('#sample-text');
+    try {
+      await navigator.clipboard.writeText(note.textContent);
+      copy.textContent = '已复制';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(note);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      copy.textContent = '已选中，请手动复制';
+    }
+  });
 }
 
 function initExamples() {
@@ -201,7 +236,7 @@ function initExamples() {
       line.classList.toggle('marked', active);
       if (active) {
         const number = Number(line.querySelector('b').textContent);
-        $('#citation-status').textContent = '已定位到云岬步道.md 第 ' + number + ' 行，' + line.lastChild.textContent;
+        $('#citation-status').textContent = '已定位到' + $('#source-file').textContent + ' 第 ' + number + ' 行，' + line.lastChild.textContent;
         revealResult(line);
       }
     });
@@ -209,8 +244,62 @@ function initExamples() {
   }));
 }
 
+// Use the same-origin, anonymous release index. Never follow a URL from it.
+async function initDownloads() {
+  const status = $('#release-status');
+  const repo = $('#repo');
+  const version = $('.version');
+  let catalog;
+  try {
+    const response = await fetch('./releases.json', { credentials: 'omit' });
+    if (!response.ok) throw Error();
+    catalog = await response.json();
+    if (typeof catalog.public !== 'boolean' || !Array.isArray(catalog.releases)) throw Error();
+  } catch {
+    status.textContent = '暂时无法读取版本。请稍后刷新，或在仓库公开后查看 GitHub Releases。';
+    document.querySelectorAll('[data-build] span').forEach(label => label.textContent = '状态未知');
+    return;
+  }
+  if (!catalog.public) {
+    version.hidden = false;
+    status.textContent = '0.2.0 Beta 尚未发布。当前 GitHub 仓库仅限受邀成员访问。';
+    return;
+  }
+  $('#releases').hidden = false;
+  for (const release of catalog.releases) {
+    const v = release?.version;
+    if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v) ||
+        typeof release.preview !== 'boolean' || !Array.isArray(release.files)) continue;
+    const files = {
+      'win-x64': `Savalet_${v}_x64-setup.exe`,
+      'mac-arm64': `Savalet-${v}-macOS-arm64.dmg`,
+      'mac-x64': `Savalet-${v}-macOS-x64.dmg`,
+      'linux-x64': `Savalet-${v}-Linux-x64.deb`,
+      'linux-arm64': `Savalet-${v}-Linux-arm64.deb`,
+    };
+    for (const link of document.querySelectorAll('[data-build]:not([href])')) {
+      const filename = files[link.dataset.build];
+      if (!release.files.includes(filename)) continue;
+      link.href = `${repo.href}/releases/download/v${v}/${filename}`;
+      link.title = filename;
+      link.setAttribute('aria-label', '下载 ' + filename + (release.preview ? ' 预发布版' : ''));
+      if (version.hidden) {
+        version.textContent = v;
+        if (release.preview) version.appendChild(document.createElement('span')).textContent = 'β';
+        version.hidden = false;
+      }
+      link.querySelector('span').textContent = (release.preview ? '预发布 ' : '') + v + ' ↓';
+    }
+  }
+  status.textContent = $('[data-build][href]')
+    ? '选择处理器下载。标有「预发布」的版本适合尝鲜，安装前请备份。'
+    : '仓库已公开，桌面安装包尚未发布。';
+}
+
 initNavigation();
 initDrawing();
-initScenes();
+initTabs($('#scenes'), $('.choices'));
+initGuide();
+initDownloads();
 initExamples();
 document.documentElement.classList.add('ready');

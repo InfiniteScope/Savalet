@@ -66,7 +66,7 @@ def check_layout(page):
     # Check actual rendered bounds, including labels outside the drawing's box.
     errors = page.evaluate("""() => {
       const controls = document.querySelectorAll(
-        'button, .brand, .beta-link, .action, .index-point .label, .choices a, summary, .wordmark'
+        'button, .brand, .beta-link, .action, .index-point .label, .choices a, .chapters a, .platforms a, summary, .wordmark'
       );
       const errors = [];
       if (document.documentElement.scrollWidth > innerWidth) errors.push('horizontal scroll');
@@ -96,13 +96,23 @@ def check_document(page):
     assert page.evaluate("""() => {
       const ids = [...document.querySelectorAll('[id]')].map(n => n.id);
       return new Set(ids).size === ids.length &&
-        [...document.links].every(a => a.getAttribute('href').startsWith('#') && ids.includes(a.hash.slice(1))) &&
-        [...document.images].every(i => i.complete && i.naturalWidth > 0 && i.hasAttribute('alt')) &&
+        [...document.links].every(a => {
+          const href = a.getAttribute('href');
+          return href.startsWith('#') ? ids.includes(a.hash.slice(1)) :
+            ['./media/workbench.webp', './media/agent.webp', './media/profile-dark.webp', './media/model-setup.webp',
+              'https://infinitescope.site/', 'mailto:Kzxia001@gmail.com',
+              'https://github.com/InfiniteScope', 'https://github.com/InfiniteScope/Savalet',
+              'https://github.com/InfiniteScope/Savalet/releases'].includes(href) ||
+            (a.hasAttribute('data-build') && href.startsWith('https://github.com/InfiniteScope/Savalet/releases/download/'));
+        }) &&
+        [...document.images].every(i => (i.loading === 'lazy' || (i.complete && i.naturalWidth > 0)) && i.hasAttribute('alt')) &&
         [...document.querySelectorAll('[aria-controls]')].every(n => ids.includes(n.getAttribute('aria-controls')));
     }"""), "Invalid image, section link, ID, or control"
     expect(page.locator("h1")).to_have_count(1)
-    expect(page.locator("#beta")).to_contain_text("0.2.0 Beta 尚未发布")
-    expect(page.locator("[download], #beta a, form")).to_have_count(0)
+    expect(page.locator("#repo")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet")
+    expect(page.locator("[data-build]")).to_have_count(5)
+    expect(page.locator("#release-status")).not_to_have_text("请按系统和处理器选择版本。")
+    expect(page.locator("form")).to_have_count(0)
 
 
 def check_desktop(page, url, snapshot):
@@ -126,22 +136,40 @@ def check_desktop(page, url, snapshot):
     expect(page.locator('#preference')).to_contain_text("暂不加入")
     page.locator("#choose-sharing").press("ArrowDown")
     expect(page.locator('#choose-discovery')).to_be_focused()
-    expect(page.locator("#maps")).to_be_visible()
+    expect(page.locator("#slides")).to_be_visible()
     page.locator("#translate").click()
-    expect(page.locator("#maps h4:visible")).to_contain_text("徒步者")
+    expect(page.locator("#slides h4:visible")).to_contain_text("最后一排")
     page.locator(".topics button").last.click()
     expect(page.locator("#images h4:visible")).to_contain_text("图片压缩")
     page.locator("#translate").click()
     expect(page.locator("#images h4:visible")).to_contain_text("Image Compression")
     page.locator("#choose-discovery").press("End")
     page.locator(".cite").last.click()
-    expect(page.locator(".marked")).to_have_id("line-10")
+    expect(page.locator(".marked")).to_have_id("line-5")
     page.mouse.move(0, 0)
     snapshot(page, "citations")
     page.locator(".cite").last.click()
     expect(page.locator(".marked")).to_have_count(0)
     page.locator("#choose-citations").press("Home")
     expect(page.locator('#choose-sharing')).to_be_focused()
+    page.locator("nav a[href='#guide']").click()
+    expect(page.locator('#prev-step')).to_be_disabled()
+    page.locator('#next-step').click()
+    expect(page.locator('.manual article:visible')).to_have_id('library')
+    # Exercise selection fallback without writing to the user's clipboard.
+    page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: undefined})")
+    page.locator('#copy-note').click()
+    assert '13:30' in page.evaluate('getSelection().toString()')
+    for chapter in page.locator(".chapters a").all():
+        chapter.click()
+        expect(page.locator('.manual article:visible')).to_have_id(chapter.get_attribute('href')[1:])
+        for shot in page.locator('.manual article:visible img').all():
+            shot.scroll_into_view_if_needed()
+            shot.evaluate('img => img.decode()')
+            assert shot.evaluate('img => img.naturalWidth === 1800 && img.naturalHeight === 1125')
+    expect(page.locator('#next-step')).to_be_disabled()
+    page.locator('#step-backup').press('Home')
+    expect(page.locator('#step-start')).to_be_focused()
     page.locator("nav a[href='#faq']").click()
     for item in page.locator("details").all():
         item.locator("summary").press("Enter")
@@ -182,7 +210,7 @@ def check_mobile(page, url, snapshot):
     expect(page.locator("#choose-discovery")).to_be_focused()
     page.locator("#choose-citations").tap()
     page.locator(".cite").last.tap()
-    expect(page.locator(".marked")).to_have_id("line-10")
+    expect(page.locator(".marked")).to_have_id("line-5")
     page.reload()
     expect(page.locator("#choose-citations")).to_be_in_viewport()
     expect(page.locator(".scene:visible")).to_have_id("citations")
@@ -199,7 +227,60 @@ def check_mobile(page, url, snapshot):
     page.locator("#choose-citations").tap()
     page.locator(".cite").first.tap()
     page.locator(".cite").last.tap()
-    expect(page.locator("#line-10")).to_be_in_viewport(ratio=1)
+    expect(page.locator("#line-5")).to_be_in_viewport(ratio=1)
+
+    page.goto(url + "/#agents")
+    expect(page.locator("#step-agents")).to_be_in_viewport()
+    expect(page.locator(".manual article:visible")).to_have_id("agents")
+    page.locator("#step-agents").press("ArrowRight")
+    expect(page.locator("#read")).to_be_visible()
+    for chapter in page.locator(".chapters a").all():
+        chapter.tap()
+        check_layout(page)
+
+
+def check_catalog(browser, url):
+    # No real package is fetched. Exercise the same UI with staged release records.
+    page = browser.new_page(viewport={"width": 390, "height": 800}, reduced_motion="reduce")
+    problems = []
+    monitor(page, url, problems)
+    data = {"public": True, "releases": []}
+    page.route("**/releases.json", lambda route: route.fulfill(json=data))
+    page.goto(url + "/#macos")
+    expect(page.locator("#macos")).to_be_in_viewport()
+    expect(page.locator("#releases")).to_be_visible()
+    expect(page.locator("[data-build][href]")).to_have_count(0)
+    data["releases"] = [
+        {"version": "../other", "preview": False, "files": ["Savalet_../other_x64-setup.exe"]},
+        {"version": "1.1.0", "preview": True, "files": [
+            "Savalet_1.1.0_x64-setup.exe", "Savalet-1.1.0-macOS-arm64.dmg",
+            "Savalet-1.1.0-Linux-arm64.deb", "https://example.org/not-an-installer",
+            "Savalet-1.1.0-macOS-x64.dmg.sig"]},
+        {"version": "1.0.0", "preview": False, "files": [
+            "Savalet_1.0.0_x64-setup.exe", "Savalet-1.0.0-macOS-x64.dmg",
+            "Savalet-1.0.0-Linux-x64.deb"]},
+    ]
+    page.reload()
+    expect(page.locator("[data-build][href]")).to_have_count(5)
+    prefix = "https://github.com/InfiniteScope/Savalet/releases/download/"
+    for key, path in {
+        "win-x64": "v1.1.0/Savalet_1.1.0_x64-setup.exe",
+        "mac-arm64": "v1.1.0/Savalet-1.1.0-macOS-arm64.dmg",
+        "mac-x64": "v1.0.0/Savalet-1.0.0-macOS-x64.dmg",
+        "linux-arm64": "v1.1.0/Savalet-1.1.0-Linux-arm64.deb",
+        "linux-x64": "v1.0.0/Savalet-1.0.0-Linux-x64.deb",
+    }.items():
+        link = page.locator(f"[data-build={key}]")
+        expect(link).to_have_attribute("href", prefix + path)
+        assert ("预发布" in link.inner_text()) == path.startswith("v1.1.0")
+    check_layout(page)
+    data["public"] = False
+    page.reload()
+    expect(page.locator("#release-status")).to_contain_text("受邀成员")
+    expect(page.locator("[data-build][href]")).to_have_count(0)
+    expect(page.locator("#releases")).to_be_hidden()
+    assert not problems, problems
+    page.close()
 
 
 def run(browser, url, screenshots):
@@ -223,7 +304,10 @@ def run(browser, url, screenshots):
         monitor(page, url, problems)
     check_desktop(desktop, url, snapshot)
     check_mobile(mobile, url, snapshot)
+    if url != PRODUCTION:
+        check_catalog(browser, url)
     basic.goto(url)
+    expect(basic.locator(".manual article:visible")).to_have_count(8)
     expect(basic.locator(".scene:visible")).to_have_count(3)
     expect(basic.locator("button:visible")).to_have_count(0)
     basic.locator("summary").first.click()

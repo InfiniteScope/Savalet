@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="24" viewBox="0 0 144 24" role="img" aria-label="Agents MCP · CLI">
+  <path fill="#21312e" d="M0 0h64v24H0z"/>
+  <path fill="#0f6258" d="M64 0h80v24H64z"/>
+  <path fill="#ff713b" d="M0 0h6L0 6z"/>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Arial,sans-serif" font-size="12">
+    <text x="32" y="16">Agents</text>
+    <text x="104" y="16" font-weight="bold">MCP · CLI</text>
+  </g>
+</svg>

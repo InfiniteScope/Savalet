@@ -48,6 +48,9 @@ pnpm package:windows -Notes "本次版本的更新说明"
 ## 发布检查
 
 1. 先在隔离环境安装旧版，测试有新版本、签名异常、版本不符、安装后重启、数据保留及手动模式。检查包内第三方授权、校验值、Windows 签名和干净系统的首次启动。
-2. 经授权后，向独立公开仓库 `InfiniteScope/Savalet-Releases` 发布正式 Release。标签必须是 `v<版本>`。只上传同一批次的安装包、对应 `.exe.sig`、`latest.json` 和 `SHA256SUMS`。保持文件名不变，检查清单中的版本、说明和下载地址。主仓库可继续私有。
-3. 确认匿名访问 `https://github.com/InfiniteScope/Savalet-Releases/releases/latest/download/latest.json` 和安装包均可用。使用上一版检查、下载、确认重启，并核对配置与索引。公开渠道就绪前，检查更新可能提示暂时无法获取版本。
-4. 如需修正已发布内容，递增版本并重新签名。客户端限制下载地址，验证签名和版本，拒绝降级。不要重复使用已发布版本号。
+2. 经授权后，向[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 发布。标签必须是 `v<三段式数字版本>`。Windows 上传同批次的 `Savalet_<版本>_x64-setup.exe`、对应 `.exe.sig`、`latest.json` 和 `SHA256SUMS`。保持文件名不变，检查清单中的版本、说明和下载地址。其他平台的附件见[桌面平台指南](desktop-platforms.md)。
+3. 测试版在 GitHub 勾选 **Pre-release**。仓库公开后，[官网](../apps/site/README.md#release-index)可按平台列出公开预发布附件。[GitHub 最新正式版](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)排除草稿及预发布版，Windows 更新器只读取该入口。正式发布需使用高于测试包的新版本并重新签名。不要把缺少 Windows 清单的发行版设为最新正式版。
+4. 检查正式版的 [latest.json](https://github.com/InfiniteScope/Savalet/releases/latest/download/latest.json) 和安装包能否匿名访问。使用上一版检查、下载、确认重启，并核对配置与索引。仓库私有或尚无正式版时，匿名检查可能提示暂时无法获取版本。
+5. 如需修正已发布内容，递增版本并重新签名。客户端限制下载地址，验证签名和版本，拒绝降级。不要重复使用已发布版本号。
+
+**内测迁移**　早期 Windows 内测包内置了旧的独立发行地址和下载白名单，切换代码不会改写已安装的客户端。请先备份，再手动安装首个使用主仓库通道的新包一次，此后再用应用内更新。不要将旧包的清单挪到新渠道复用。

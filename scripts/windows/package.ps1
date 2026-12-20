@@ -13,7 +13,7 @@ $desktop = Join-Path $root "apps/desktop"
 $config = Get-Content -LiteralPath "$desktop/src-tauri/tauri.conf.json" -Encoding UTF8 -Raw | ConvertFrom-Json
 $version = $config.version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Windows releases require a stable numeric version" }
-$channel = "https://github.com/InfiniteScope/Savalet-Releases/releases"
+$channel = "https://github.com/InfiniteScope/Savalet/releases"
 $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "Savalet/build/desktop"
 $public = Join-Path $desktop "src-tauri/updater.pub"
 $secret = Join-Path $env:LOCALAPPDATA "InfiniteScope/SavaletSigning/updater.dpapi"

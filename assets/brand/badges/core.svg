@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="106" height="24" viewBox="0 0 106 24" role="img" aria-label="Core Rust">
+  <path fill="#21312e" d="M0 0h52v24H0z"/>
+  <path fill="#0f6258" d="M52 0h54v24H52z"/>
+  <path fill="#ff713b" d="M0 0h6L0 6z"/>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Arial,sans-serif" font-size="12">
+    <text x="26" y="16">Core</text>
+    <text x="79" y="16" font-weight="bold">Rust</text>
+  </g>
+</svg>

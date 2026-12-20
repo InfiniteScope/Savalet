@@ -52,7 +52,7 @@ pnpm --filter @savalet/app-desktop dev
 
 - **macOS** 计划分架构生成 DMG，用户打开后拖入「应用程序」。最低版本按 [Node 24 构建要求](https://github.com/nodejs/node/blob/v24.15.0/BUILDING.md) 设为 13.5。发布前在受控构建机配置 Developer ID 及[签名和公证](https://v2.tauri.app/distribute/sign/macos/)，用 Gatekeeper 检查最终产物。资源在 `Savalet.app/Contents/Resources/runtime/`。
 - **Linux** 首批面向 Ubuntu 24.04 的 deb。用系统软件安装器或 `sudo apt install ./实际下载的文件名.deb` 解析系统依赖。资源在 `/usr/lib/Savalet/runtime/`。[Debian 打包说明](https://v2.tauri.app/distribute/debian/) 中的构建机版本会影响可运行系统范围。暂不承诺其他发行版。
-- 两端首批按手动安装替换升级验收。Windows 的更新源与签名通道保持独立。
+- 两端首批按手动安装替换升级验收。在[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 使用与打包版本相符的 `v<版本>` 标签，上传实际验收通过的 `Savalet-<版本>-macOS-<arch>.dmg`、`Savalet-<版本>-Linux-<arch>.deb` 和各自的 `.sha256` 文件。架构为 `arm64` 或 `x64`。[官网下载区](../apps/site/README.md#release-index)按附件逐项开放。Windows 的签名清单只用于 Windows 安装版。
 
 ## 移动端方向
 

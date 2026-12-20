@@ -9,7 +9,7 @@ use std::{
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-const RELEASES: &str = "https://github.com/InfiniteScope/Savalet-Releases/releases/";
+const RELEASES: &str = "https://github.com/InfiniteScope/Savalet/releases/";
 
 struct State {
     mode: String,
@@ -194,14 +194,20 @@ mod tests {
 
     #[test]
     fn pins_installer_to_the_announced_release() {
-        let valid = format!("{RELEASES}download/v1.2.3/Savalet_1.2.3_x64-setup.exe");
-        let url = tauri::Url::parse(&valid).unwrap();
+        let valid = "https://github.com/InfiniteScope/Savalet/releases/download/v1.2.3/Savalet_1.2.3_x64-setup.exe";
+        let packager = include_str!("../../../../scripts/windows/package.ps1");
+        assert!(packager.contains(&format!(
+            r#"$channel = "{}""#,
+            RELEASES.trim_end_matches('/')
+        )));
+        let url = tauri::Url::parse(valid).unwrap();
         assert!(allowed_asset(&url, "1.2.3"));
         assert!(!allowed_asset(&url, "1.2.4"));
         for bad in [
             valid.replace("https:", "http:"),
             valid.replace("github.com", "github.com.example.org"),
             valid.replace("InfiniteScope", "Other"),
+            valid.replace("/Savalet/", "/Other/"),
             format!("{valid}?file=other"),
         ] {
             assert!(!allowed_asset(&tauri::Url::parse(&bad).unwrap(), "1.2.3"));

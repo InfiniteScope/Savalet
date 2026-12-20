@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for new public Savalet installers
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target

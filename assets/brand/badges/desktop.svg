@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="134" height="24" viewBox="0 0 134 24" role="img" aria-label="Desktop Tauri 2">
+  <path fill="#21312e" d="M0 0h68v24H0z"/>
+  <path fill="#0f6258" d="M68 0h66v24H68z"/>
+  <path fill="#ff713b" d="M0 0h6L0 6z"/>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Arial,sans-serif" font-size="12">
+    <text x="34" y="16">Desktop</text>
+    <text x="101" y="16" font-weight="bold">Tauri 2</text>
+  </g>
+</svg>

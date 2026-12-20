@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="theme-color" content="#f6f6f0">
   <title>Savalet 知侍 — 本地优先的个人知识管家</title>
   <meta name="description" content="Savalet 知侍在本机整理资料和偏好。给不同的 Agent 一份按需生成的简报，从论文与技术博客里发现新文章，在对话中核对笔记原文。">
@@ -45,9 +45,10 @@
       <nav id="nav" aria-label="站内导航">
         <a href="#intro">产品概览</a>
         <a href="#scenes">场景体验</a>
+        <a href="#guide">使用教程</a>
         <a href="#faq">常见问题</a>
       </nav>
-      <a class="beta-link" href="#beta">公测信息<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
+      <a class="beta-link" href="#beta">下载桌面版<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
       <button class="menu requires-js" type="button" aria-controls="nav" aria-expanded="false" aria-label="导航菜单"><span></span></button>
     </div>
   </header>
@@ -62,7 +63,7 @@
             <img class="wordmark" src="./media/wordmark.svg" alt="Savalet" width="556" height="124">
             <span>越用越懂你的<em>知侍</em></span>
           </h1>
-          <p>让不同的 Agent 共享你授权的偏好和笔记。按兴趣发现好资料，点开引用就能核对原文。</p>
+          <p>查自己的笔记，点开引用核对原文。<br>换个 Agent，沿用你确认过的偏好。</p>
           <div class="hero-actions">
             <a class="action" href="#scenes">体验使用场景<svg aria-hidden="true" class="icon"><use href="#arrow"/></svg></a>
             <button id="view-toggle" class="view-toggle requires-js" type="button" aria-pressed="false" aria-controls="instrument">
@@ -111,7 +112,7 @@
         <div class="scene-grid">
           <div class="scene-intro">
             <h2 id="scenes-title">场景体验</h2>
-            <p>试着和知侍一起写本《山野手册》。</p>
+            <p>周五要去做一场分享。<br>从备稿到出门，试试知侍能帮什么忙。</p>
             <div class="choices" aria-label="选择体验场景">
               <a href="#sharing" id="choose-sharing"><span class="mono">01</span>偏好共享<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
               <a href="#discovery" id="choose-discovery"><span class="mono">02</span>资料发现<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
@@ -120,54 +121,54 @@
           </div>
           <div class="examples">
             <article class="scene" id="sharing">
-              <h3>换个 Agent，沿用写作偏好</h3>
-              <p>通过 MCP 或 CLI 接入知侍的 Agent 能按任务获取简报。<span>试着确认一条偏好，看看简报里多了什么。</span></p>
+              <h3>换个 Agent，清单还是你习惯的样子</h3>
+              <p>你常把要带的东西单独列出来。下次换到另一个 Agent 准备行程，还要重新交代吗？<span>点「确认偏好」，看看它按需读取的简报有什么变化。</span></p>
               <div class="sample">
                 <div class="sample-header">
                   <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">知侍 · 偏好建议</span>
                   <span class="mono">示例 01 / 03</span>
                 </div>
                 <div class="suggestion">
-                  <q>写指南，先说风险，再讲风景。</q>
+                  <q>按时间列行程，最后单独列出要随身带的东西。</q>
                   <button class="small-button requires-js" type="button" id="accept" aria-controls="brief">
                     <svg class="icon" aria-hidden="true"><use href="#check"/></svg><span>确认偏好</span>
                   </button>
                 </div>
-                <div class="handoff"><svg class="icon" aria-hidden="true"><use href="#share"/></svg>另一位 Agent 收到的简报</div>
+                <div class="handoff"><svg class="icon" aria-hidden="true"><use href="#share"/></svg>已接入的 Agent 可读取的简报</div>
                 <dl class="brief" id="brief" aria-live="polite">
-                  <div><dt>项目笔记</dt><dd>北坡雨天易滑，山脊可看云海。</dd></div>
-                  <div><dt>写作偏好</dt><dd id="preference">这条建议还在等你确认，暂不加入简报。</dd></div>
+                  <div><dt>会务通知</dt><dd>周五 13:30 签到，自带电脑和转接头。</dd></div>
+                  <div><dt>出行清单</dt><dd id="preference">这条建议还在等你确认，暂不加入简报。</dd></div>
                 </dl>
               </div>
             </article>
 
             <article class="scene" id="discovery">
-              <h3>按兴趣挑出值得读的资料</h3>
-              <p>订阅 arXiv、Hacker News 或技术博客，在本机按兴趣筛选文章。<span>装好语言包，就能离线翻译英文标题和摘要。</span></p>
+              <h3>做幻灯片时，找两篇实用的文章</h3>
+              <p>从 Hacker News、技术博客和 arXiv 筛选感兴趣的内容。<span>装好语言包，就能离线翻译英文标题和摘要。</span></p>
               <div class="sample">
                 <div class="sample-header">
                   <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">发现 · 兴趣与来源</span>
                   <span class="mono">示例 02 / 03</span>
                 </div>
                 <div class="topics requires-js" role="group" aria-label="兴趣主题">
-                  <button type="button" aria-pressed="true" aria-controls="maps">离线地图</button>
+                  <button type="button" aria-pressed="true" aria-controls="slides">演示排版</button>
                   <button type="button" aria-pressed="false" aria-controls="images">图片压缩</button>
                 </div>
                 <div class="reading" id="reading" aria-live="polite">
-                  <div id="maps">
-                    <div lang="en"><h4>Building Offline Maps for Hikers</h4>
-                      <p>How can a trail guide stay useful without a signal? Start by caching map tiles along the route.</p>
+                  <div id="slides">
+                    <div lang="en"><h4>Can the Back Row Read Your Slides?</h4>
+                      <p>Try a simple test. Shrink the slide to a quarter of your screen and read the smallest label on the chart.</p>
                     </div>
-                    <div lang="zh-CN" hidden><h4>为徒步者制作离线地图</h4>
-                      <p>没有信号时，怎样让步道指南依然好用？可以先把沿途的地图切片缓存下来。</p>
+                    <div lang="zh-CN" hidden><h4>坐在最后一排，能看清你的幻灯片吗？</h4>
+                      <p>试个简单的办法。把幻灯片缩到屏幕的四分之一，看看图表里最小的字还能不能读清。</p>
                     </div>
                   </div>
                   <div id="images" hidden>
-                    <div lang="en"><h4>Image Compression for Field Guides</h4>
-                      <p>Rock textures and thin contour lines are easy to lose. Compare crops before compressing your entire photo library.</p>
+                    <div lang="en"><h4>Image Compression for Slide Decks</h4>
+                      <p>A 90 MB deck is hard to share. Resize the photos first and check that the text in screenshots stays sharp.</p>
                     </div>
-                    <div lang="zh-CN" hidden><h4>野外手册的图片压缩技巧</h4>
-                      <p>岩石纹理和纤细的等高线很容易丢失。先截取局部做对比，再压缩整套照片。</p>
+                    <div lang="zh-CN" hidden><h4>幻灯片里的图片压缩技巧</h4>
+                      <p>90 MB 的幻灯片不方便发给同事。可以先缩小照片，再检查截图里的文字是否清楚。</p>
                     </div>
                   </div>
                 </div>
@@ -181,22 +182,22 @@
             </article>
 
             <article class="scene" id="citations">
-              <h3>顺着回答，找到笔记里那一行</h3>
-              <p>知识库里的哪句话支持这个回答？<span>点开引用，按文件名和行号核对原文与上下文。</span></p>
+              <h3>出门前，再确认一下会场</h3>
+              <p>群消息太多，记不清临时换了哪个场地。<span>点回答里的引用，核对存到工作笔记里的通知。</span></p>
               <div class="sample">
                 <div class="sample-header">
-                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">对话 · 山野手册</span>
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">对话 · 工作笔记</span>
                   <span class="mono">示例 03 / 03</span>
                 </div>
                 <div class="exchange">
-                  <h4>雨天为什么建议绕开北坡？还有别的路吗？</h4>
-                  <p>北坡的木栈桥遇雨容易打滑<button type="button" class="cite" aria-pressed="true" aria-controls="line-8" aria-label="查看引用 1">[1]</button>，可以走南侧的碎石路绕行<button type="button" class="cite" aria-pressed="false" aria-controls="line-10" aria-label="查看引用 2">[2]</button>。</p>
+                  <h4>周五的分享会改到哪里了？几点签到？</h4>
+                  <p>改到图书馆三楼报告厅，从东门进<button type="button" class="cite" aria-pressed="true" aria-controls="line-4" aria-label="查看引用 1">[1]</button>，13:30 签到，14:00 开始<button type="button" class="cite" aria-pressed="false" aria-controls="line-5" aria-label="查看引用 2">[2]</button>。</p>
                 </div>
                 <div class="excerpt">
-                  <div><svg class="icon" aria-hidden="true"><use href="#document"/></svg>云岬步道.md <span class="mono">L8 – L10</span></div>
-                  <p id="line-8" class="marked"><b>08</b>北坡木栈桥没有遮挡，雨天易滑。</p>
-                  <p><b>09</b>穿过栈桥后可沿山脊看云海。</p>
-                  <p id="line-10"><b>10</b>若遇降雨，从南侧碎石路绕行。</p>
+                  <div><svg class="icon" aria-hidden="true"><use href="#document"/></svg><span id="source-file">周五分享会.md</span> <span class="mono">L3 – L5</span></div>
+                  <p><b>03</b>## 地点和时间</p>
+                  <p id="line-4" class="marked"><b>04</b>周五下午的分享会改到图书馆三楼报告厅，东门进。</p>
+                  <p id="line-5"><b>05</b>13:30 开始签到，14:00 正式开始。</p>
                 </div>
                 <span class="sr" id="citation-status" role="status"></span>
               </div>
@@ -207,9 +208,136 @@
       </div>
     </section>
 
+    <section id="guide" class="guide section-pad" aria-labelledby="guide-title">
+      <div class="wrap">
+        <div class="section-label mono"><i class="slashes"></i>02<span></span>FIELD GUIDE</div>
+        <div class="guide-grid">
+          <div>
+            <h2 id="guide-title">使用教程</h2>
+            <p class="guide-note">先走完前三步，问一问自己的笔记。</p>
+            <div class="chapters" aria-label="选择教程章节">
+              <a id="step-start" href="#start"><span>01</span>安装与模型</a>
+              <a id="step-library" href="#library"><span>02</span>添加资料</a>
+              <a id="step-ask" href="#ask"><span>03</span>提问与核对</a>
+              <a id="step-memory" href="#memory"><span>04</span>管理偏好</a>
+              <a id="step-agents" href="#agents"><span>05</span>接入 Agent</a>
+              <a id="step-read" href="#read"><span>06</span>发现与翻译</a>
+              <a id="step-tools" href="#tools"><span>07</span>工作与插件</a>
+              <a id="step-backup" href="#backup"><span>08</span>备份与迁移</a>
+            </div>
+          </div>
+          <div class="manual">
+            <article id="start">
+              <h3>从一次对话开始</h3>
+              <ol>
+                <li>到<a href="#beta">下载区</a>选择系统和处理器。Windows 运行 EXE，macOS 打开 DMG 后将应用拖入「应用程序」，Ubuntu 用软件安装器打开 DEB。标为待发布的版本暂时没有公开安装包。</li>
+                <li>打开「设置 → 模型与 RAG」，添加对话模型。使用云端服务时选择提供商、粘贴 API Key。使用本地模型时先启动本地服务，再选对应接口。</li>
+                <li>从目录选择可用模型，必要时点「刷新目录」。列表里没有时填入服务商提供的模型 ID。测试连接，保存并启用。回到 Chat，问一句「你能帮我整理会议通知吗？」</li>
+              </ol>
+              <p class="tip">只想让外部 Agent 查笔记？可以跳过对话模型，先添加资料，再看第 5 节。向量和重排模型也可以稍后再配。</p>
+              <figure>
+                <a href="./media/model-setup.webp" target="_blank" rel="noopener"><img src="./media/model-setup.webp" width="1800" height="1125" loading="lazy" alt="在模型与 RAG 中选择服务商、读取目录并测试连接"></a>
+                <figcaption>Windows 实机截图 · 接入第一个对话模型，点击查看大图</figcaption>
+              </figure>
+            </article>
+            <article id="library">
+              <h3>先把一份通知放进知识库</h3>
+              <ol>
+                <li>新建「工作笔记」文件夹，把下面的示例保存为 <code>周五分享会.md</code>。也可以直接选已有的笔记目录。</li>
+                <li>在工作台右侧「知识库」点「添加目录」，选中这个文件夹，选择加入知识库。只查阅时保留只读权限。请勿选择整个磁盘或用户主目录。</li>
+                <li>打开目录，等文件显示已索引。临时项目可设为「仅作工作目录」，它不会出现在日常检索里。</li>
+              </ol>
+              <div class="note-example">
+                <div><b>周五分享会.md</b><button type="button" class="requires-js" id="copy-note" aria-live="polite">复制示例</button></div>
+                <pre id="sample-text"># 周五分享会
+
+## 地点和时间
+周五下午的分享会改到图书馆三楼报告厅，东门进。
+13:30 开始签到，14:00 正式开始。
+
+## 设备
+会场提供 HDMI 线和无线翻页笔。
+自带电脑和转接头，演示文稿另存一份 PDF 备用。</pre>
+              </div>
+            </article>
+            <article id="ask">
+              <h3>答案里提到的时间，原文怎么写？</h3>
+              <ol>
+                <li>选中「工作笔记」旁的「用于对话」。检查输入框下的范围，打开「仅知识库」，这样资料不足时更容易发现。</li>
+                <li>问「周五的分享会改到哪里了？几点签到？请给出处。」点击回答里的引用角标，右侧切到「证据」，对照文件名和行号。</li>
+                <li>核对第 4、5 行。地点是图书馆三楼报告厅，13:30 签到，14:00 开始。继续问「要自己带翻页笔吗？」看看能否定位到设备一节。</li>
+              </ol>
+              <p class="tip">查不到时，在「设置 → 模型与 RAG → 召回测试」搜「签到」，先确认原文能被检索到。切回「全部知识库」即可扩大范围。</p>
+              <figure>
+                <a href="./media/workbench.webp" target="_blank" rel="noopener"><img src="./media/workbench.webp" width="1800" height="1125" loading="lazy" alt="点选引用后，右侧展示周五分享会通知与会务邮件"></a>
+                <figcaption>演示对话还加入了一封会务邮件，第二轮能同时引用两份资料。</figcaption>
+              </figure>
+            </article>
+            <article id="memory">
+              <h3>把常说的话留给下一次</h3>
+              <ol>
+                <li>打开左侧「用户画像 → 添加偏好」。比如写「按时间列行程，最后单独列出要随身带的东西」，选择适用场景。只在工作中用的习惯可以限定到工作区。</li>
+                <li>在「待审建议」里看依据，合适就确认，不准确就编辑或忽略。外部 Agent 提出的偏好也要先经过审核。</li>
+                <li>新建对话，试着问「帮我准备周五的出门清单」。这次想换格式，直接在问题里说明。长期习惯变了，可以编辑或删除已生效的条目。</li>
+              </ol>
+              <figure>
+                <a href="./media/profile-dark.webp" target="_blank" rel="noopener"><img src="./media/profile-dark.webp" width="1800" height="1125" loading="lazy" alt="深色外观下的用户画像区分了生效偏好和待审建议"></a>
+                <figcaption>示例画像 · 会议纪要、出行清单和核对资料的习惯</figcaption>
+              </figure>
+            </article>
+            <article id="agents">
+              <h3>在常用的 Agent 里接着做</h3>
+              <ol>
+                <li>进入「设置 → 跨端接入 → 本机接入」，重新扫描，选择信任的客户端，例如 OpenCode 或 Codex CLI。首次可以先选「只读偏好」，需要查笔记时再选「知识库与工具」。</li>
+                <li>预览技能和 MCP 配置的变化，核对目标文件后点「一键接入」。若有冲突，查看跳过的项目，在「手动配置」中按提示合并。</li>
+                <li>重启客户端并新建会话。问「按我的习惯列一份出行清单」，检查有没有调用 Savalet。已接入知识库时可以再问具体的分享会地点和出处。</li>
+              </ol>
+              <p class="tip">临时协作可用「导出简报」。选好场景和知识范围，点「查看简报正文」，核对之后复制或下载 Markdown。简报是当时的快照。</p>
+              <figure>
+                <a href="./media/agent.webp" target="_blank" rel="noopener"><img src="./media/agent.webp" width="1800" height="1125" loading="lazy" alt="跨端接入中的简报预览，所选范围仅包含协作偏好"></a>
+                <figcaption>导出前可以先看到会交给另一个 Agent 的内容。</figcaption>
+              </figure>
+            </article>
+            <article id="read">
+              <h3>从发现一篇文章到存成笔记</h3>
+              <ol>
+                <li>打开「发现」，添加自己关心的主题，例如「演示排版」或「信息可视化」，选择技术博客、Hacker News 或 arXiv 等来源。删除不感兴趣的主题，刷新后按标题、作者或关键词找资料。</li>
+                <li>选中条目后，按 <kbd>O</kbd> 看原文，<kbd>S</kbd> 收藏，<kbd>T</kbd> 翻译。首次使用离线翻译时，按提示准备语言包，之后可以在本机读英文标题和摘要的译文。</li>
+                <li>想留下一篇博客时，可以让当前模型归纳。检查标题、内容与来源，指定一个可写且参与索引的私人工作区，核对文件名后确认入库。</li>
+              </ol>
+              <p class="tip">收藏只是给条目做标记。想在知识库里问到它，需要把内容保存成笔记并完成索引。用云端模型归纳时，相关正文会发给服务商。</p>
+            </article>
+            <article id="tools">
+              <h3>从问一句到保存一份清单</h3>
+              <ol>
+                <li>在「设置 → 官方插件」启用「本地笔记」，单独给目标文件夹写入权限。在 Work 选好范围并保留「写入前确认」，试试「把出门清单存为分享会准备.md」。核对路径和变更再批准。</li>
+                <li>启用「桌面悬浮窗」后，点胶囊快问，选择「转为笔记」再编辑。拖入文件时检查提取的正文与保存位置。隐藏后右键托盘图标，选「显示悬浮窗」。</li>
+                <li>想在项目里运行本机 CLI，可启用终端插件，从「终端」选文件夹，再开标签。终端由你直接操作。结束会话后可以停用或卸载插件，之后还能装回。</li>
+              </ol>
+              <p class="tip">首次关闭主窗口时可以选择退出或收进托盘。想改选择，去「设置 → 常规 → 桌面与后台」。没有系统托盘的桌面可用最小化。</p>
+            </article>
+            <article id="backup">
+              <h3>换电脑或从开发版迁移</h3>
+              <ol>
+                <li>先在旧版「设置 → 存储与数据」核对当前数据目录，创建备份。另行复制知识库的原始文件夹，保留旧版与备份，直到新版核对完成。</li>
+                <li>在新版先备份当前数据。同机可在「迁移旧数据」选择检测到的旧目录，换机可在「恢复备份」选择带过来的副本。只勾选需要的项目，核对预览再执行。</li>
+                <li>打开一段历史对话和一条偏好，抽查是否恢复。目录路径有变时重新添加，等索引完成，再问一道知道答案的问题。</li>
+              </ol>
+              <p class="tip">对话归档后，可以在「存储与数据」中找回。删除的对话无法从归档恢复。想保留原稿，记得把文件夹也纳入日常备份。</p>
+            </article>
+            <div class="pager requires-js">
+              <button id="prev-step" type="button">上一节</button>
+              <span class="mono" id="step-no" aria-live="polite"></span>
+              <button id="next-step" type="button">下一节</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section id="faq" class="faq section-pad" aria-labelledby="faq-title">
       <div class="wrap">
-        <div class="section-label mono"><i class="slashes"></i>02<span></span>QUESTIONS</div>
+        <div class="section-label mono"><i class="slashes"></i>03<span></span>QUESTIONS</div>
         <div class="faq-grid">
           <div>
             <h2 id="faq-title">常见问题</h2>
@@ -219,6 +347,14 @@
             <details>
               <summary>开始使用前，需要整理好所有笔记吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
               <p>从一个常用的资料目录开始就好。知侍会给选定的工作区建立索引，你可以保留原来的文件夹结构，按目录查看变化，按文档和行号查证。想在工作台里对话时，再配置模型。</p>
+            </details>
+            <details>
+              <summary>平时不做分享，也能怎么用？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>把洗衣机说明书放进「家用电器」，问「怎么单独脱水？请标出原文」。把课程通知和作业要求放进同一目录，问「这周哪几项要交，分别要交什么格式？请引用通知」。出门前也可以把车票和酒店确认邮件整理成文字，按时间列成行程。</p>
+            </details>
+            <details>
+              <summary>聊天要买 API Key 吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>可以连接已在本机运行的兼容模型。选云端服务时，按服务商要求提供密钥并承担相应费用。仅给外部 Agent 查索引、读偏好时，无需再给知侍配置对话模型。</p>
             </details>
             <details>
               <summary>哪些数据留在本机？哪些操作会联网？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
@@ -233,6 +369,30 @@
               <p>说一次“举个例子”只影响这次回答。开启自动提炼后，反复提出的要求可能成为待审建议。你可以查看依据、编辑、确认或忽略。已经确认的偏好也能临时让位给这次的明确要求。</p>
             </details>
             <details>
+              <summary>文件已添加，为什么回答里找不到？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>先看文件是否已索引，目录有没有设成「仅作工作目录」，再检查当前对话选了哪个知识库。用原文里有辨识度的词做召回测试。扫描版 PDF 如果没有文字层，可能需要先做文字识别。</p>
+            </details>
+            <details>
+              <summary>从知识库移除会删掉原文件吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>移出文件或移除目录会保留磁盘原件。右键文件卡片可以复制路径。误移出单个文件时，到文件列表按「已移出」筛选，点文件恢复。移除整个目录后，重新添加就能再索引。</p>
+            </details>
+            <details>
+              <summary>接入后，为什么另一个 Agent 没用我的偏好？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>先确认偏好已经生效、场景匹配，再检查客户端是否重启、对应工具是否加载。工具是否调用由客户端决定。「只读偏好」也无法读取会议通知。排查时可以直接让它查询一次 Savalet，或导出简报核对内容。</p>
+            </details>
+            <details>
+              <summary>怎么下载和更新？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>在下方选择系统与处理器。只有公开版本中实际附带的安装包才会显示下载链接。Windows 安装版可在「设置 → 关于」检查正式版更新。预发布版、macOS 和 Linux 请按发布说明手动安装。升级前建议备份。</p>
+            </details>
+            <details>
+              <summary>早期 Windows 内测版检查不到更新怎么办？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>早期内测版使用旧更新地址。请先在「设置 → 存储与数据」创建备份，等主仓库发布新版后手动下载安装一次。确认历史和偏好完整后，后续正式版就可以在应用内更新。</p>
+            </details>
+            <details>
+              <summary>遇到问题，反馈时带上什么？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>请附系统与处理器、Savalet 版本、复现步骤、预期和实际结果。可从「设置 → 诊断日志」摘取相关错误，先遮住密钥、用户名、文件路径和私人正文。<a href="mailto:Kzxia001@gmail.com">邮件联系作者</a>。</p>
+            </details>
+            <details>
               <summary>Savalet 这个名字是怎么来的？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
               <p>它由 Savoir（知识）和 Valet（贴身管家）组成。中文名「知侍」与「知识」同音。</p>
             </details>
@@ -243,15 +403,39 @@
 
     <section id="beta" class="beta" aria-labelledby="beta-title">
       <div class="wrap">
-        <div class="section-label mono"><i class="slashes"></i>03<span></span>PUBLIC BETA</div>
+        <div class="section-label mono"><i class="slashes"></i>04<span></span>DESKTOP</div>
         <div class="release">
           <div>
-            <h2 id="beta-title">公测准备中</h2>
-            <p>Savalet 0.2.0 Beta 尚未发布。<br>公测开放后，这里会提供发布说明与 Windows x64 安装入口。</p>
-            <!-- Release page slot. Add the reviewed public URL here only after publication. -->
+            <h2 id="beta-title">下载桌面版</h2>
+            <p id="release-status" role="status">请按系统和处理器选择版本。</p>
           </div>
-          <div class="version mono" aria-hidden="true">0.2.0<span>β</span></div>
+          <div class="version" aria-hidden="true" hidden>0.2.0<span>β</span></div>
         </div>
+        <div class="platforms">
+          <section id="windows" aria-label="Windows 下载">
+            <h3>Windows</h3>
+            <p>EXE · 安装向导</p>
+            <a data-build="win-x64">x64<span>待发布</span></a>
+          </section>
+          <section id="macos" aria-label="macOS 下载">
+            <h3>macOS</h3>
+            <p>DMG · 拖入「应用程序」</p>
+            <a data-build="mac-arm64">Apple Silicon<span>待发布</span></a>
+            <a data-build="mac-x64">Intel<span>待发布</span></a>
+          </section>
+          <section id="linux" aria-label="Linux 下载">
+            <h3>Linux</h3>
+            <p>DEB · Ubuntu 24.04</p>
+            <a data-build="linux-x64">x64<span>待发布</span></a>
+            <a data-build="linux-arm64">ARM64<span>待发布</span></a>
+          </section>
+        </div>
+        <div class="release-links">
+          <a id="repo" href="https://github.com/InfiniteScope/Savalet">GitHub 仓库<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
+          <a id="releases" href="https://github.com/InfiniteScope/Savalet/releases" hidden>所有版本与校验文件<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
+          <a href="#start">安装教程<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+        <noscript>启用 JavaScript 可查看各平台发行状态。仓库公开后也可以直接前往 <a href="https://github.com/InfiniteScope/Savalet/releases">GitHub Releases</a> 查找安装包。</noscript>
       </div>
     </section>
   </main>
@@ -262,7 +446,11 @@
         <img src="./media/wordmark.svg" alt="Savalet" width="96" height="22">
         <span>知侍</span>
       </a>
-      <small class="mono">© InfiniteScope</small>
+      <div class="author">
+        <small>作者 <a href="https://github.com/InfiniteScope">InfiniteScope</a></small>
+        <a href="mailto:Kzxia001@gmail.com">Kzxia001@gmail.com</a>
+        <a href="https://infinitescope.site/">个人博客</a>
+      </div>
       <a href="#intro" class="back">回到顶部<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
     </div>
   </footer>

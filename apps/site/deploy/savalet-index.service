@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh public Savalet installer names from GitHub
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=www-data
+StateDirectory=savalet-index
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/savalet-site/release_index.py /var/lib/savalet-index/releases.json
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+TimeoutStartSec=30
