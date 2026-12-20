@@ -2,11 +2,11 @@
 // native resource layout using debug binaries or a disposable copy from an installer.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { distribution } from "./package-unix.mjs";
+import { distribution, extractInstaller } from "./package-unix.mjs";
 import { desktopDataParent } from "../../packages/contracts/src/desktop-paths.ts";
 
 if (process.platform !== "linux" && process.platform !== "darwin") throw Error("Expected macOS or Linux");
@@ -32,19 +32,7 @@ const settings = join(data, "desktop.json");
 mkdirSync(home, { recursive: true });
 if (process.env.SAVALET_SMOKE_PACKAGE === "true") {
   const { filename } = distribution(process.platform, process.arch);
-  const installer = resolve("release", filename);
-  if (mac) {
-    const mount = join(root, "mounted");
-    execFileSync("hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, installer]);
-    try {
-      cpSync(join(mount, "Savalet.app"), join(root, "Savalet.app"), { recursive: true, verbatimSymlinks: true });
-    } finally {
-      execFileSync("hdiutil", ["detach", mount]);
-    }
-    execFileSync("codesign", ["--verify", "--deep", "--strict", join(root, "Savalet.app")]);
-  } else {
-    execFileSync("dpkg-deb", ["--extract", installer, root]);
-  }
+  assert.equal(extractInstaller(resolve("release", filename), root), runtime);
   console.log("Testing the application extracted from " + filename);
 } else {
   mkdirSync(binary, { recursive: true });

@@ -55,6 +55,27 @@ function signHelpers(runtime) {
   }
 }
 
+// The Tauri DMG bundler discards the intermediate .app. Verify what is on
+// the image, and always detach it before the caller removes its scratch path.
+export function extractInstaller(artifact, root) {
+  const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: "inherit" });
+  if (process.platform === "darwin") {
+    const mount = join(root, "mounted");
+    const app = join(root, "Savalet.app");
+    mkdirSync(mount, { recursive: true });
+    run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, artifact);
+    try {
+      run("ditto", join(mount, "Savalet.app"), app);
+    } finally {
+      run("hdiutil", "detach", mount);
+    }
+    run("codesign", "--verify", "--deep", "--strict", app);
+    return join(app, "Contents/Resources/runtime");
+  }
+  run("dpkg-deb", "--extract", artifact, root);
+  return join(root, "usr/lib", config.productName, "runtime");
+}
+
 async function build() {
   const { mac, format, filename } = distribution(process.platform, process.arch);
   const output = join(root, "release", filename);
@@ -85,15 +106,8 @@ async function build() {
       file.endsWith("." + format) && file.includes("_" + config.version + "_"));
     if (matches.length !== 1) throw Error("Expected a single " + format + " for " + config.version);
     const artifact = join(bundle, format, matches[0]);
-    let installed = join(bundle, "macos/Savalet.app/Contents/Resources/runtime");
-    if (mac) {
-      run("hdiutil", ["verify", artifact]);
-      run("codesign", ["--verify", "--deep", "--strict", join(bundle, "macos/Savalet.app")]);
-    }
-    if (!mac) {
-      run("dpkg-deb", ["--extract", artifact, join(scratch, "unpacked")]);
-      installed = join(scratch, "unpacked/usr/lib", config.productName, "runtime");
-    }
+    if (mac) run("hdiutil", ["verify", artifact]);
+    const installed = extractInstaller(artifact, join(scratch, "unpacked"));
     for (const exe of ["node", "savaletd", "bin/savalet"]) accessSync(join(installed, exe), constants.X_OK);
     for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "licenses/Rust.txt",
       "licenses/Node.txt", "licenses/Bergamot.md", "licenses/fonts-liberation_1.07.4.orig.tar.gz"]) {
