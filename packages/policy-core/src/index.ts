@@ -607,6 +607,8 @@ export function redactToolResult(
 
 /** 已鉴权的管理端事件可记入审计，但不能注册成工具动作或参与授权。 */
 export type AuditAction = PolicyAction
+  | "catalog.exclude"
+  | "catalog.restore"
   | "workspace.register"
   | "workspace.unregister"
   | "workspace.quick_attach"

@@ -57,6 +57,12 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
           "Include it in the library for regular search. A work-only folder is for temporary tasks and stays out of general search."),
         t("打开目录查看索引进度。在对话框下方切换范围，选「全部知识库」即可恢复。分组只影响排列。",
           "Open the folder to check indexing. Change the scope under the composer or return to All libraries. Groups only organize the list."),
+        ...(local ? [
+          t("悬停在文件或目录上查看路径。右键或按 Shift + F10 可复制路径、移出文件或移除目录。原件保留在磁盘上。",
+            "Hover over a file or folder to see its path. Right-click or press Shift + F10 to copy the path or remove it from the library. Originals stay on disk."),
+          t("移出的文件会在扫描时跳过。在文件列表的状态筛选中选择「已移出」，点击文件即可恢复。多目录知识库可在「目录与权限」中单独移除来源。",
+            "Scans skip removed files. Filter by Removed and click a file to restore it. Use Folders & access to disconnect just one folder."),
+        ] : []),
       ], tags: "工作区 文件 分区 导入 挂载 索引 路径 目录与权限 分组 搜索 scope workspace directory import",
     },
     {
@@ -158,6 +164,8 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
         "Enable the companion in Plugins. Click it or use the shortcut in General. Quick chat is read-only. Press Esc to collapse it, or continue in the main window."),
       t("在小窗中，Ctrl 或 ⌘ 加 1 / 2 切换快问与随手记，加 O 选文件，加 Enter 确认笔记。选择「转为笔记」可以先编辑快问的回答。",
         "In the panel, use Ctrl or ⌘ with 1 / 2 to switch tabs, O to pick files, or Enter to save a note. Choose To notes to edit the latest reply before saving."),
+      t("隐藏后，右键托盘图标，选择「显示悬浮窗」。也可在「设置 → 常规」中重新显示。随手记保存后，点击文件名旁的复制按钮可复制路径。",
+        "Right-click the tray icon and choose Show companion, or use Settings → General. After saving a note, use the copy button next to its name to copy the path."),
       t("拖入或粘贴不超过 16 MiB 的文件，逐份检查正文和保存位置，再确认入库。原件不变。想保留原版式，直接添加资料目录。",
         "Drop or paste files up to 16 MiB each. Review extracted text and the destination before saving. Originals stay unchanged. Add the folder to keep the original format."),
     ], tags: "托盘 后台 胶囊 快捷键 快问 悬浮球 浮窗 速记 随手记 转为笔记 拖入 粘贴 文件 退出 tray shortcut companion drag drop paste",

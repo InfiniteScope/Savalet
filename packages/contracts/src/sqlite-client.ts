@@ -998,7 +998,12 @@ export function createSqliteReadonlySavaletdClient(
           clauses.push("processing_depth = ?");
           values.push(params.filters.processing_depth);
         }
-        clauses.push("index_state != 'deleted'");
+        if (params.filters?.index_state === "deleted") {
+          if (!tableExists(db, "catalog_exclusions")) return { files: [], total: 0 };
+          clauses.push("file_id IN (SELECT file_id FROM catalog_exclusions)");
+        } else {
+          clauses.push("index_state != 'deleted'");
+        }
         if (params.filters?.index_state) {
           clauses.push("index_state = ?");
           values.push(params.filters.index_state);
@@ -1689,6 +1694,9 @@ export function createResilientSavaletdClient(
 
     ...(httpClient.registerWorkspace
       ? { registerWorkspace: (params) => httpClient.registerWorkspace!(params) }
+      : {}),
+    ...(httpClient.setCatalogExcluded
+      ? { setCatalogExcluded: (params) => httpClient.setCatalogExcluded!(params) }
       : {}),
     ...(httpClient.unregisterWorkspace
       ? { unregisterWorkspace: (params) => httpClient.unregisterWorkspace!(params) }

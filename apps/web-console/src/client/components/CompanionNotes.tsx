@@ -5,7 +5,9 @@ import {
 import type { CaptureItem } from "../lib/companion.ts";
 import { allowedNoteTitle, captureError, captureTargets, noteTitle, signalWorkbench, suggestedNoteTitle } from "../lib/companion.ts";
 import type { WorkspaceInfo } from "../lib/types.ts";
-import { CheckIcon, FolderIcon, PlusIcon, RefreshIcon } from "./icons.tsx";
+import { fileDisplayPath } from "../lib/library-list.ts";
+import { usePathActions } from "./PathActions.tsx";
+import { CheckIcon, CopyIcon, FolderIcon, PlusIcon, RefreshIcon } from "./icons.tsx";
 
 interface Draft {
   file?: CaptureItem;
@@ -16,6 +18,7 @@ interface Draft {
 }
 interface Receipt {
   workspace: string;
+  path: string;
   name: string;
   needsScan: boolean;
 }
@@ -42,6 +45,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
   const [canCreate, setCanCreate] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const paths = usePathActions(en);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [discarding, setDiscarding] = useState(false);
   const titleInput = useRef<HTMLInputElement>(null);
@@ -54,7 +58,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
     setReady("loading");
     setError("");
     try {
-      const [rows, status] = await Promise.all([fetchWorkspaces(), fetchAdminPlugins()]);
+      const [rows, status] = await Promise.all([fetchWorkspaces(true), fetchAdminPlugins()]);
       if (id !== seq.current) return;
       const writable = captureTargets(rows);
       setTargets(writable);
@@ -137,6 +141,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
   const fileName = draft?.file && !reply ? draft.file.name : "";
   const waiting = files.length - (draft?.file ? 1 : 0);
   const valid = allowedNoteTitle(title);
+  const destination = valid && target ? fileDisplayPath(target.root_path, title + ".md") : "";
   const tooLong = !!draft && new TextEncoder().encode(draft.text).length > 256 * 1024;
   const savable = !!draft?.text.trim() && !!target && valid && !tooLong && !busy && ready === "ok";
   async function save() {
@@ -145,11 +150,12 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
     setDiscarding(false);
     setError("");
     setReceipt(null);
-    const path = title + ".md";
+    let path = title + ".md";
     try {
-      await confirmNote({
+      const saved = await confirmNote({
         source: "companion", workspace_id: target.id, mode: "create", rel_path: path, content: draft.text,
       });
+      path = saved.rel_path ?? path;
     } catch (err) {
       setError(captureError(code(err), en));
       setBusy(false);
@@ -160,7 +166,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       return;
     }
     advance();
-    await index({ workspace: target.id, name: target.name + " / " + path, needsScan: true });
+    await index({ workspace: target.id, path: fileDisplayPath(target.root_path, path), name: target.name + " / " + path, needsScan: true });
   }
 
   const resolving = !!file && !draft;
@@ -179,9 +185,10 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
         void save();
       }
     }}>
+      {paths.menu}
       <div className="sv-mini-row sv-note-target">
         <FolderIcon width={15} height={15} />
-        {targets.length ? <select aria-label={en ? "Destination" : "保存位置"} value={targetId}
+        {targets.length ? <select {...(target?.root_path && paths.bind(target.root_path))} aria-label={en ? "Destination" : "保存位置"} value={targetId}
           onChange={e => { setTargetId(e.target.value); setError(""); }} disabled={busy}>
           {!target && <option value={targetId} disabled>{en ? "Choose a new destination" : "原目录不可用，重新选择"}</option>}
           {targets.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
@@ -194,8 +201,10 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       {draft && waiting > 0 && <div className="sv-mini-queue" role="status">
         {en ? waiting + " waiting · Finish this note first" : "另有 " + waiting + " 份待处理，先保存或跳过当前笔记"}
       </div>}
-      {receipt && <div className="sv-mini-feedback" role="status">
+      {receipt && <div className="sv-mini-feedback" role="status" tabIndex={0} {...paths.bind(receipt.path)}>
         <span>{receipt.needsScan ? en ? "Saved, indexing failed" : "已保存，索引未完成" : en ? "Indexed" : "已入库"} · {receipt.name}</span>
+        <button type="button" className="sv-mini-tool" title={en ? "Copy path" : "复制路径"}
+          aria-label={en ? "Copy path" : "复制路径"} onClick={() => void paths.copy(receipt.path)}><CopyIcon width={14} height={14}/></button>
         {receipt.needsScan && <button type="button" disabled={busy} onClick={() => void index(receipt)}>
           {en ? "Retry indexing" : "重试索引"}</button>}
       </div>}
@@ -245,7 +254,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
             {draft?.warning ? en ? "Check extracted text" : "正文可能不完整，请核对" : en ? "Original kept" : "原文件保留"}
             {fileName !== title + ".md" && " · " + fileName}
           </span>}
-          <span title={title + ".md"}>{title ? title + ".md" : en ? "New Markdown note" : "新建 Markdown 笔记"}</span>
+          <span {...(destination && paths.bind(destination))} tabIndex={destination ? 0 : undefined}>{title ? title + ".md" : en ? "New Markdown note" : "新建 Markdown 笔记"}</span>
         </div>
         {(file || draft) && <button type="button" className="sv-mini-soft" onClick={() => {
           if (draft?.edited && (draft.text || draft.title || draft.file)) setDiscarding(true);

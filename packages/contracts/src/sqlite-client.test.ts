@@ -270,6 +270,26 @@ function createFixtureDb(dir: string): string {
   return dbPath;
 }
 
+test("offline catalog exposes only explicit exclusions and remains read-only", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-exclusions-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(dir);
+  const client = createSqliteReadonlySavaletdClient({ sqlite_path });
+  const list = { visible_scopes: ["ws:notes"], limit: 20, offset: 0 };
+  const removed = { ...list, filters: { index_state: "deleted" as const } };
+  assert.equal(client.setCatalogExcluded, undefined);
+  assert.equal((await client.listCatalog(removed)).total, 0);
+  const db = new DatabaseSync(sqlite_path);
+  try {
+    db.exec(`UPDATE files SET index_state='deleted';
+      CREATE TABLE catalog_exclusions(file_id TEXT PRIMARY KEY);
+      INSERT INTO catalog_exclusions SELECT file_id FROM files WHERE visibility='ws:notes';`);
+  } finally { db.close(); }
+  assert.equal((await client.listCatalog(list)).total, 0);
+  assert.equal((await client.listCatalog(removed)).total, 1);
+  assert.equal((await client.listCatalog({ ...removed, visible_scopes: ["blog-public"] })).total, 0);
+});
+
 test("FTS query builders tokenize CJK and progressive relaxed queries safely", () => {
   assert.equal(buildSqliteFtsQuery("Tarjan 强连通分量"), '"tarjan" AND "强 连 通 分 量"');
   const relaxed = buildSqliteRelaxedFtsQuery("请问 Harness 上下文压缩 怎么做？");

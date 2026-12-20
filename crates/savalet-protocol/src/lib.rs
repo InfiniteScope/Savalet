@@ -393,6 +393,22 @@ pub struct CatalogFilters {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSetExcludedParams {
+    pub visible_scopes: Vec<String>,
+    pub workspace_id: String,
+    pub file_id: String,
+    pub doc_id: String,
+    pub rel_path: String,
+    pub excluded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSetExcludedResult {
+    pub excluded: bool,
+    pub in_catalog: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogListParams {
     pub visible_scopes: Vec<String>,
     pub workspace_id: Option<String>,

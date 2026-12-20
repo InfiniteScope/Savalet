@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import type { DesktopShellEvent, DesktopShellRequest, DesktopShellState, DesktopTarget } from "@savalet/contracts/desktop-shell";
 import { ApiError, bootstrapAuth, desktopShell, fetchHealth, streamChat } from "../lib/api.ts";
 import type { CaptureItem } from "../lib/companion.ts";
-import { CAPTURE_LIMIT, replyNote, signalWorkbench } from "../lib/companion.ts";
+import { CAPTURE_LIMIT, companionRestoreHint, replyNote, signalWorkbench } from "../lib/companion.ts";
 import { applyTheme } from "../lib/theme.ts";
 import type { SendKeyMode } from "../lib/ui-prefs.ts";
 import { applyUiPreferencesToDom, isSendKey, readUiPreferences, UI_PREFS_STORAGE_KEY } from "../lib/ui-prefs.ts";
@@ -10,6 +10,7 @@ import {
   ArrowDownIcon, ArrowOutIcon, ArrowUpIcon, BookIcon, ChevronDownIcon, FolderIcon, PlusIcon,
   SavaletMark, SearchIcon, StopIcon, WindowMinimizeIcon,
 } from "./icons.tsx";
+import { ConfirmAction } from "./ActionMenu.tsx";
 import { CompanionNotes } from "./CompanionNotes.tsx";
 import "./Companion.css";
 
@@ -206,6 +207,8 @@ export function Companion() {
   const [drop, setDrop] = useState(false);
   const [offline, setOffline] = useState(false);
   const [overflow, setOverflow] = useState(false);
+  const [showHideHint, setShowHideHint] = useState(false);
+  const hideExplained = useRef(false);
   const picker = useRef<HTMLInputElement>(null);
   const pointer = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const entered = useRef(0);
@@ -214,6 +217,7 @@ export function Companion() {
   const update = useCallback((s: DesktopShellState) => {
     applyTheme(s.dark ? "dark" : "light", false);
     document.documentElement.lang = s.english ? "en" : "zh-CN";
+    if (!s.expanded) setShowHideHint(false);
     setShell(s);
     setOffline(false);
   }, []);
@@ -267,6 +271,12 @@ export function Companion() {
   const toggleLabel = en ? "Open Savalet · Drag to move" : "打开悬浮窗 · 按住拖动";
   const shortcut = shell?.hotkey_active ? (shell.mac ? "⌘ ⌥ " : "Ctrl + Alt + ") +
     (shell.hotkey === "space" ? en ? "Space" : "空格" : "J") : "";
+  const restoreHint = companionRestoreHint(!!shell?.tray_available, !!shell?.mac, en);
+  const hide = () => {
+    hideExplained.current = true;
+    setShowHideHint(false);
+    send({ action: "hide" });
+  };
   const collapse = en ? "Collapse (Esc)" : "收起 (Esc)";
   const main = en ? "Show Savalet" : "打开主窗口";
   return (
@@ -332,11 +342,15 @@ export function Companion() {
               {!!files.length && <span> · {files.length}</span>}
             </button>
           </div>
-          <button type="button" className="sv-mini-tool" aria-label={en ? "Hide" : "隐藏悬浮窗"} title={en ? "Hide" : "隐藏悬浮窗"}
-            onClick={() => send({ action: "hide" })}><WindowMinimizeIcon width={15} height={15}/></button>
+          <button type="button" className="sv-mini-tool" aria-label={en ? "Hide" : "隐藏悬浮窗"} title={(en ? "Hide · " : "隐藏悬浮窗 · ") + restoreHint}
+            onClick={() => hideExplained.current ? hide() : setShowHideHint(true)}><WindowMinimizeIcon width={15} height={15}/></button>
           <button type="button" className="sv-mini-tool" aria-label={collapse} title={collapse}
             onClick={() => send({ action: "collapse" })}><ChevronDownIcon width={16} height={16}/></button>
         </header>
+        {showHideHint && expanded && <ConfirmAction title={en ? "Hide floating window?" : "隐藏悬浮窗？"}
+          explanation={restoreHint + (shortcut ? (en ? " Or press " : "也可按 ") + shortcut + (en ? "." : " 唤起。") : "")}
+          cancel={en ? "Cancel" : "取消"} confirm={en ? "Hide" : "知道了，隐藏"} destructive={false}
+          onCancel={() => setShowHideHint(false)} onConfirm={hide}/>}
         {offline && <button type="button" className="sv-mini-error" onClick={() => send({ action: "status" })}>
           {en ? "Connection interrupted · Retry" : "桌面服务连接中断 · 重试"}</button>}
         {overflow && <button type="button" className="sv-mini-error" onClick={() => setOverflow(false)}>

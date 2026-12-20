@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allowedNoteTitle, captureTargets, noteTitle, replyNote, suggestedNoteTitle } from "./client/lib/companion.ts";
+import { fileDisplayPath } from "./client/lib/library-list.ts";
+import { allowedNoteTitle, captureTargets, companionRestoreHint, noteTitle, replyNote, suggestedNoteTitle } from "./client/lib/companion.ts";
 import { isSendKey } from "./client/lib/ui-prefs.ts";
 import { settingsDestinations } from "./client/lib/settings-search.ts";
 
@@ -12,6 +13,23 @@ test("desktop actions only appear in the owner's desktop settings search", () =>
     assert.equal(visible(true, false), false);
     assert.equal(visible(false, true), false);
   }
+});
+
+test("the hide hint gives a restore route available on the current desktop", () => {
+  assert.match(companionRestoreHint(true, false, false), /右键.*托盘.*显示悬浮窗/);
+  assert.match(companionRestoreHint(true, true, false), /菜单栏/);
+  assert.match(companionRestoreHint(false, false, false), /设置.*常规.*显示/);
+  assert.doesNotMatch(companionRestoreHint(false, false, true), /tray/i);
+});
+
+test("catalog and capture paths retain native separators and fall back to relative names", () => {
+  const file = "笔记/一 条.md";
+  assert.equal(fileDisplayPath("D:\\项目\\", file), "D:\\项目\\笔记\\一 条.md");
+  assert.equal(fileDisplayPath("\\\\home\\共享", file), "\\\\home\\共享\\笔记\\一 条.md");
+  assert.equal(fileDisplayPath("C:\\", file), "C:\\笔记\\一 条.md");
+  assert.equal(fileDisplayPath("/home/me/", file), "/home/me/" + file);
+  assert.equal(fileDisplayPath("/", file), "/" + file);
+  assert.equal(fileDisplayPath(undefined, file), file);
 });
 
 test("capture destinations are writable personal libraries with full indexing", () => {

@@ -3,6 +3,7 @@ import { IPC_PROTOCOL_VERSION } from "./types.ts";
 import type {
   CatalogListParams,
   CatalogListResult,
+  CatalogSetExcludedResult,
   CatalogSummary,
   EmbeddingStatus,
   ChangesRecentParams,
@@ -411,6 +412,10 @@ export function createHttpSavaletdClient(
       const valid = params.include_snapshot && workspaces.length === result.workspaces.length
         && /^sha256:[0-9a-f]{64}$/.test(result.source_snapshot ?? "");
       return { workspaces, ...(valid ? { source_snapshot: result.source_snapshot } : {}) };
+    },
+
+    setCatalogExcluded(params) {
+      return request<CatalogSetExcludedResult>("catalog.set_excluded", params, scanTimeoutMs);
     },
 
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {

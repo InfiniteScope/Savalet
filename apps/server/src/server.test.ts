@@ -445,7 +445,47 @@ test("admin endpoints require local owner token", async (t) => {
   assert.equal(body.workspaces.length, 2);
   for (const workspace of body.workspaces) {
     assert.equal("path" in workspace, false);
+    assert.equal("root_path" in workspace, false);
   }
+});
+
+test("catalog exclusion is local owner only and resolves identity and scope on the server", async t => {
+  const root = mkdtempSync(join(tmpdir(), "savalet-path-actions-"));
+  const { base, ipc } = await startServer(t, { notesRoot: root });
+  const auth = { Authorization: "Bearer " + OWNER_TOKEN };
+  const proxy = { ...auth, "X-Forwarded-Host": "example.org" };
+  const paths = base + "/api/admin/workspaces?include_paths=1";
+  assert.equal((await fetch(paths)).status, 403);
+  assert.equal((await fetch(paths, { headers: proxy })).status, 403);
+  const rows = await (await fetch(paths, { headers: auth })).json() as { workspaces: { root_path?: string }[] };
+  assert.equal(rows.workspaces[0].root_path, undefined);
+  assert.equal(rows.workspaces[1].root_path, root);
+  const org = await (await fetch(base + "/api/admin/knowledge", { headers: auth })).json() as {
+    partitions: { roots: { workspace_id: string; resolved_path?: string }[] }[];
+  };
+  assert.equal(org.partitions.flatMap(p => p.roots).find(r => r.workspace_id === "ws_notes")?.resolved_path, root);
+  const path = "/api/admin/catalog/exclusion";
+  const file = { workspace_id: "ws_notes", file_id: "f123", doc_id: "d123", rel_path: "测试 1.md", excluded: true };
+  assert.equal((await postJson(base, path, file)).status, 403);
+  assert.equal((await postJson(base, path, file, proxy)).status, 403);
+  assert.equal((await postJson(base, path, { ...file, workspace_id: "ws_blog_public" }, auth)).status, 403);
+  assert.equal((await postJson(base, path, { ...file, excluded: 1 }, auth)).status, 400);
+  assert.equal((await postJson(base, path, file, auth)).status, 503);
+  const calls: unknown[] = [];
+  ipc.setCatalogExcluded = async params => {
+    calls.push(params);
+    return { excluded: params.excluded, in_catalog: !params.excluded };
+  };
+  for (const excluded of [true, false]) {
+    const response = await postJson(base, path, { ...file, excluded, visible_scopes: ["blog-public"] }, auth);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { excluded, in_catalog: !excluded });
+    assert.deepEqual(calls.at(-1), { ...file, excluded, visible_scopes: ["owner-private"] });
+  }
+  const remote = await startServer(t, { config: makeConfig(root, { deployment: { mode: "server" } }), ipc });
+  assert.equal((await postJson(remote.base, path, file, auth)).status, 403);
+  assert.equal((await fetch(remote.base + "/api/admin/catalog?index_state=deleted", { headers: auth })).status, 403);
+  assert.equal(calls.length, 2);
 });
 
 test("owner feedback routes corrections, inferred drafts and recall misses and rejects guests", async (t) => {

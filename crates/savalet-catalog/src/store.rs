@@ -9,7 +9,7 @@ use crate::{
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use savalet_protocol::{
-    CatalogCount, CatalogFilters, CatalogSummary, CatalogSummaryParams, ChangeRecord, ChangeType,
+    CatalogCount, CatalogFilters, CatalogSetExcludedParams, CatalogSummary, CatalogSummaryParams, ChangeRecord, ChangeType,
     FileRecord, IndexState, ProcessingDepth, ScanMode, WorkspaceScanResult,
 };
 use savalet_security::{
@@ -299,11 +299,64 @@ impl SqliteCatalog {
 
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM changes WHERE workspace_id = ?1", [workspace_id])?;
+        tx.execute(
+            "DELETE FROM catalog_exclusions WHERE file_id IN
+             (SELECT file_id FROM files WHERE workspace_id = ?1)",
+            [workspace_id],
+        )?;
         tx.execute("DELETE FROM files WHERE workspace_id = ?1", [workspace_id])?;
         tx.execute("DELETE FROM workspaces WHERE workspace_id = ?1", [workspace_id])?;
         tx.commit()?;
 
         Ok(file_ids)
+    }
+
+    /// A missing file and an explicitly excluded path both leave a tombstone,
+    /// but only the latter should stay out of the next scan.
+    pub fn set_file_excluded(
+        &self,
+        workspace: &WorkspaceRoot,
+        request: &CatalogSetExcludedParams,
+    ) -> Result<bool, CatalogError> {
+        if request.workspace_id != workspace.workspace_id
+            || !request.visible_scopes.contains(&workspace.visibility)
+        {
+            return Ok(false);
+        }
+        let _scan = self
+            .scan_lock
+            .lock()
+            .map_err(|_| CatalogError::InvalidData("扫描锁已损坏".to_string()))?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let matched = tx.execute(
+            "UPDATE files SET index_state = 'deleted', indexed_at = NULL, error_message = NULL
+             WHERE file_id = ?1 AND workspace_id = ?2 AND visibility = ?3
+               AND doc_id = ?4 AND rel_path = ?5
+               AND ((?6 AND index_state <> 'deleted')
+                    OR file_id IN (SELECT file_id FROM catalog_exclusions))",
+            params![
+                request.file_id,
+                workspace.workspace_id,
+                workspace.visibility,
+                request.doc_id,
+                request.rel_path,
+                request.excluded,
+            ],
+        )?;
+        if matched == 0 {
+            return Ok(false);
+        }
+        if request.excluded {
+            tx.execute(
+                "INSERT OR IGNORE INTO catalog_exclusions(file_id) VALUES (?1)",
+                [&request.file_id],
+            )?;
+        } else {
+            tx.execute("DELETE FROM catalog_exclusions WHERE file_id = ?1", [&request.file_id])?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// 执行扫描并返回需要重新索引的文件与需要删除的索引项。
@@ -324,7 +377,20 @@ impl SqliteCatalog {
             visibility: visibility.clone(),
         };
 
-        let walk = self.policy.walk_workspace_detailed(&scan_workspace)?;
+        let mut walk = self.policy.walk_workspace_detailed(&scan_workspace)?;
+        let excluded = {
+            let conn = self.read_conn()?;
+            let mut stmt = conn.prepare(
+                // Drive the lookup from the usually empty exclusion table.
+                "SELECT f.rel_path FROM catalog_exclusions e CROSS JOIN files f
+                 WHERE f.file_id = e.file_id AND f.workspace_id = ?1",
+            )?;
+            stmt.query_map([&workspace.workspace_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?
+        };
+        if !excluded.is_empty() {
+            walk.files.retain(|file| !excluded.contains(&file.rel_path));
+        }
         self.sync_workspace_files(workspace, mode, visibility, depth, walk)
     }
 
@@ -891,10 +957,12 @@ impl CatalogStore for SqliteCatalog {
             return Ok((Vec::new(), 0));
         }
 
-        let mut where_clause = format!(
-            "visibility IN ({}) AND index_state <> 'deleted'",
-            placeholders(visible_scopes.len())
-        );
+        let mut where_clause = format!("visibility IN ({})", placeholders(visible_scopes.len()));
+        if filters.and_then(|f| f.index_state) == Some(IndexState::Deleted) {
+            where_clause.push_str(" AND file_id IN (SELECT file_id FROM catalog_exclusions)");
+        } else {
+            where_clause.push_str(" AND index_state <> 'deleted'");
+        }
         let mut values: Vec<Value> = visible_scopes
             .iter()
             .map(|scope| Value::Text(scope.clone()))
@@ -1044,6 +1112,10 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
             ON files(visibility, index_state);
         CREATE INDEX IF NOT EXISTS idx_files_workspace
             ON files(workspace_id, rel_path);
+
+        CREATE TABLE IF NOT EXISTS catalog_exclusions (
+            file_id TEXT PRIMARY KEY
+        );
 
         CREATE TABLE IF NOT EXISTS changes (
             change_id TEXT PRIMARY KEY,
@@ -1367,6 +1439,59 @@ mod tests {
 
     fn open_catalog() -> SqliteCatalog {
         SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap()
+    }
+
+    #[test]
+    fn explicit_exclusions_survive_restart_and_are_cleared_on_unlink() {
+        let temp = TempDir::new("exclusions");
+        let ws = workspace(&temp.path().join("notes"), "owner-private");
+        let open = || {
+            let catalog = SqliteCatalog::open(
+                CatalogConfig {
+                    db_path: temp.path().join("catalog.sqlite"),
+                    max_indexable_bytes: DEFAULT_MAX_INDEXABLE_BYTES,
+                    max_rich_bytes: DEFAULT_MAX_RICH_BYTES,
+                },
+                Arc::new(SecurityPolicy::default()),
+            ).unwrap();
+            catalog.register_workspace(&ws, ProcessingDepth::DeepIndex).unwrap();
+            catalog
+        };
+        write(&ws.root_path.join("keep.md"), "keep");
+        write(&ws.root_path.join("gone.md"), "gone");
+        let catalog = open();
+        let scan = catalog.scan_workspace_detailed(&ws, ScanMode::Full).unwrap();
+        let keep = scan.changed_files.iter().find(|f| f.rel_path == "keep.md").unwrap();
+        let request = CatalogSetExcludedParams {
+            visible_scopes: vec![ws.visibility.clone()],
+            workspace_id: ws.workspace_id.clone(),
+            file_id: keep.file_id.clone(),
+            doc_id: keep.doc_id.clone(),
+            rel_path: keep.rel_path.clone(),
+            excluded: true,
+        };
+        assert!(catalog.set_file_excluded(&ws, &request).unwrap());
+        drop(catalog);
+
+        std::fs::remove_file(ws.root_path.join("gone.md")).unwrap();
+        write(&ws.root_path.join("keep.md"), "edited outside the app");
+        let catalog = open();
+        let scan = catalog.scan_workspace_detailed(&ws, ScanMode::Full).unwrap();
+        assert!(scan.changed_files.is_empty());
+        let filters = CatalogFilters {
+            index_state: Some(IndexState::Deleted),
+            ..Default::default()
+        };
+        let (rows, total) = catalog.list_files_filtered(
+            &request.visible_scopes, None, Some(&filters), 10, 0,
+        ).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].file_id, keep.file_id);
+        catalog.purge_workspace(&ws.workspace_id).unwrap();
+        assert_eq!(catalog.conn().unwrap().query_row(
+            "SELECT COUNT(*) FROM catalog_exclusions", [], |row| row.get::<_, i64>(0)
+        ).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(ws.root_path.join("keep.md")).unwrap(), "edited outside the app");
     }
 
     #[test]

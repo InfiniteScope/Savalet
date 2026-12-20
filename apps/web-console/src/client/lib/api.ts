@@ -287,8 +287,10 @@ export async function fetchHealth(): Promise<HealthPayload> {
   return requestJson<HealthPayload>("/health");
 }
 
-export async function fetchWorkspaces(): Promise<WorkspaceInfo[]> {
-  const payload = await requestJson<{ workspaces?: WorkspaceInfo[] }>("/api/admin/workspaces");
+export async function fetchWorkspaces(includePaths = false): Promise<WorkspaceInfo[]> {
+  const payload = await requestJson<{ workspaces?: WorkspaceInfo[] }>(
+    includePaths ? "/api/admin/workspaces?include_paths=1" : "/api/admin/workspaces",
+  );
   return Array.isArray(payload.workspaces) ? payload.workspaces : [];
 }
 
@@ -906,6 +908,13 @@ function normalizeCatalogFile(value: unknown): CatalogFile | null {
     indexed_at: textOf(record.indexed_at) || null,
     error_message: textOf(record.error_message) || null,
   };
+}
+
+export async function setCatalogExcluded(file: CatalogFile, excluded: boolean): Promise<{ excluded: boolean; in_catalog: boolean }> {
+  const { workspace_id, file_id, doc_id, rel_path } = file;
+  return requestJson("/api/admin/catalog/exclusion", {
+    method: "POST", body: JSON.stringify({ workspace_id, file_id, doc_id, rel_path, excluded }),
+  });
 }
 
 /** 读取已入 RAG 知识库的文件清单。 */

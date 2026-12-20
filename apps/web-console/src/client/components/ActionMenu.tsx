@@ -15,12 +15,14 @@ interface ActionMenuProps {
   anchor: HTMLElement;
   label: string;
   items: ActionItem[];
+  point?: { x: number; y: number };
+  description?: string;
   onClose: () => void;
 }
 
 // Keep the menu outside the scroll rail. It follows the trigger during layout
 // changes, then dismisses if the rail scrolls or the trigger leaves the view.
-export function ActionMenu({ anchor, label, items, onClose }: ActionMenuProps) {
+export function ActionMenu({ anchor, label, items, onClose, point, description }: ActionMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -35,17 +37,22 @@ export function ActionMenu({ anchor, label, items, onClose }: ActionMenuProps) {
       }
       const rect = anchor.getBoundingClientRect();
       const { offsetWidth: w, offsetHeight: h } = menu;
-      const left = Math.max(8, Math.min(rect.right - w, window.innerWidth - w - 8));
-      const top = rect.bottom + h + 12 <= window.innerHeight ? rect.bottom + 4 : rect.top - h - 4;
+      const left = Math.max(8, Math.min(point?.x ?? rect.right - w, window.innerWidth - w - 8));
+      const y = point?.y ?? rect.bottom + 4;
+      const top = y + h + 8 <= window.innerHeight ? y : (point?.y ?? rect.top - 4) - h;
       menu.style.setProperty("--menu-x", Math.round(left) + "px");
       menu.style.setProperty("--menu-y", Math.max(8, Math.round(top)) + "px");
     }
     function outside(event: Event) {
-      if (!(event.target instanceof Node) || menu?.contains(event.target) || anchor.contains(event.target)) return;
+      if (!(event.target instanceof Node) || menu?.contains(event.target) || (!description && anchor.contains(event.target))) return;
       dismiss();
     }
+    // Browsers can deliver a pending scroll after right-clicking a newly visible row.
+    const start = anchor.getBoundingClientRect();
     function onScroll(event: Event) {
-      if (event.target instanceof Element && event.target.contains(anchor)) dismiss();
+      if (!(event.target instanceof Element) || !event.target.contains(anchor)) return;
+      const now = anchor.getBoundingClientRect();
+      if (now.top !== start.top || now.left !== start.left) dismiss();
     }
     position();
     const observer = new ResizeObserver(position);
@@ -65,7 +72,7 @@ export function ActionMenu({ anchor, label, items, onClose }: ActionMenuProps) {
       document.removeEventListener("focusin", outside, true);
       document.removeEventListener("scroll", onScroll, true);
     };
-  }, [anchor]);
+  }, [anchor, point, description]);
   function back() {
     onClose();
     if (anchor.isConnected) anchor.focus({ preventScroll: true });
@@ -92,6 +99,7 @@ export function ActionMenu({ anchor, label, items, onClose }: ActionMenuProps) {
           (current + buttons.length + (event.key === "ArrowUp" ? -1 : 1)) % buttons.length;
         buttons[next]?.focus();
       }}>
+      {description && <div className="sv-menu-path" title={description} dir="auto">{description}</div>}
       {items.map(item => (
         <button type="button" key={item.label} role={item.checked == null ? "menuitem" : "menuitemradio"}
           aria-checked={item.checked} data-danger={item.danger} tabIndex={-1}

@@ -354,7 +354,8 @@ hooks:
 | `workspace.register` | `{ workspace_id, root_path, visibility, default_depth, allow_owner_write }` | `{ workspace_id, scanned_files, changes_count }` |
 | `workspace.unregister` | `{ workspace_id }` | `{ workspace_id, removed_files }` |
 | `workspace.list_dir` | `{ visible_scopes, workspace_id, rel_dir?, limit? }` | `{ workspace_id, rel_dir, entries[], truncated }` |
-| `catalog.list` | `{ visible_scopes, workspace_id?, filters?: { processing_depth?, index_state?, path_prefix?, name_contains? }, limit, offset }` | `{ files: FileRecord[], total }`，按相对路径前缀与子串做字面匹配，统一斜杠，忽略 ASCII 大小写。先按权限和条件过滤，再计数、分页。 |
+| `catalog.list` | `{ visible_scopes, workspace_id?, filters?: { processing_depth?, index_state?, path_prefix?, name_contains? }, limit, offset }` | `{ files: FileRecord[], total }`，按相对路径前缀与子串做字面匹配，统一斜杠，忽略 ASCII 大小写。先按权限和条件过滤，再计数、分页。默认隐藏已移出项，`index_state=deleted` 只列主动移出的文件，排除扫描时发现的普通缺失文件。 |
+| `catalog.set_excluded` | `{ visible_scopes, workspace_id, file_id, doc_id, rel_path, excluded }` | `{ excluded, in_catalog }`。由本机主人在界面操作。核对注册的私人工作区、作用域、文件与文档 ID 及相对路径，失配返回 `DOCUMENT_UNAVAILABLE`。移出时撤下索引，保留原件并跨重启跳过该路径。恢复时按原策略增量扫描，`in_catalog` 表示已编目，索引可能仍在进行。解绑目录会清除该目录的排除记录。 |
 | `catalog.summary` | `{ visible_scopes, workspace_id?, include_snapshot?: boolean }` | `{ workspaces: { workspace_id, visibility, file_count, indexed_count }[], source_snapshot? }`。仅统计可见且未删除的记录，按工作区与作用域分组。显式请求指纹时，同一事务内按 `doc_id` 升序将全范围 `doc_id:content_hash` 以 LF 连接（末尾无换行），返回 `sha256:` 加小写十六进制摘要。空作用域返回空数组且无指纹。 |
 | `changes.recent` | `{ visible_scopes, workspace_id?, since?, limit }` | `{ changes: ChangeRecord[], pending_count }` |
 | `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
@@ -547,8 +548,10 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | 请求 | 输入与返回 |
 |---|---|
 | `GET /api/admin/mission-control/counts` | 返回最近 7 天调用数 `calls_7d`，待审、生效和过时批注数，画像草稿数 `pending_profile_drafts` 与归纳状态 `profile_sync_pending`。加 `?profile_only=1` 仅返回后两项。不含正文、预览、分区清单或查询日志 |
-| `GET /api/admin/catalog` | 按分区、工作区和索引状态收窄范围。参数 `q` 为相对路径字面子串，交给 [catalog.list](#ipc-v1) 在分页前过滤。`total` 为匹配文件总数，含尚未索引的文件。WebUI 每页 50 条 |
-| `GET /api/admin/knowledge` | 用一次 [catalog.summary](#ipc-v1) 汇总每个已挂载目录和分区的 `file_count` 与 `indexed_count`。旧版服务按目录分别计数 |
+| `GET /api/admin/catalog` | 按分区、工作区和索引状态收窄范围。参数 `q` 为相对路径字面子串，交给 [catalog.list](#ipc-v1) 在分页前过滤。`total` 为匹配文件总数，含尚未索引的文件。WebUI 每页 50 条。`index_state=deleted` 仅限本机直连主人 |
+| `POST /api/admin/catalog/exclusion` | 本机直连主人，同源或主人令牌。提交 `workspace_id`、`file_id`、`doc_id`、`rel_path`、`excluded`。服务端按注册信息指定作用域，调用 `catalog.set_excluded` 并审计。失配返回 409 `DOCUMENT_UNAVAILABLE`，离线只读适配器不写入 |
+| `GET /api/admin/workspaces?include_paths=1` | 本机直连主人可为随手记获取可写私人目录的 `root_path`。默认列表不携带路径 |
+| `GET /api/admin/knowledge` | 用一次 [catalog.summary](#ipc-v1) 汇总每个已挂载目录和分区的 `file_count` 与 `indexed_count`。旧版服务按目录分别计数。本机直连主人会收到各来源的 `resolved_path`，仅用于显示和复制 |
 | `GET /api/admin/context-pack/preview` | 默认合并生效偏好与全部可见分区的地图。`profile_only=1` 排除知识库与工作区偏好，和 `partition_id` 互斥。可设 `domain` 仅带全局和指定场景，`include_drafts=1` 附带待审项。返回本次选择、`combined_markdown`、文件清单、统计及 `preview_hash`。文件示例按目录轮选，授权范围与全量指纹一致才复用摘要 |
 | `POST /api/admin/context-pack/export` | 仅本机直连主人。JSON 提交相同选项（开关用布尔值）和 `target_dir`。设置页同时提交 `preview_hash`，内容变化返回 409 `CONTEXT_PACK_CHANGED`，旧调用方可省略。分区不可用返回 404，同名冲突或改过的旧包返回 409 `CONTEXT_PACK_CONFLICT`。两端均不触发模型生成 |
 | `POST /api/admin/storage/transfer` | 本地直连主人，同源请求或主人令牌。按 `action` 调用 `list`、`inspect`、`backup`、`preview`、`schedule`、`cancel`。来源用绝对 `path`，类别用 `sections` 数组。预览仅返回统计、目录计划及 `token`，提交需携带同一来源、类别和 token。下一次独立启动应用，结果由 `list` 读取。失败返回 400 `TRANSFER_FAILED`。见[数据迁移](../windows-release.md#迁移备份与恢复) |

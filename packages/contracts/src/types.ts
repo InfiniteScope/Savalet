@@ -454,6 +454,20 @@ export interface CatalogFilters {
   name_contains?: string;
 }
 
+export interface CatalogSetExcludedParams {
+  visible_scopes: string[];
+  workspace_id: string;
+  file_id: string;
+  doc_id: string;
+  rel_path: string;
+  excluded: boolean;
+}
+
+export interface CatalogSetExcludedResult {
+  excluded: boolean;
+  in_catalog: boolean;
+}
+
 export interface CatalogListParams {
   visible_scopes: string[];
   workspace_id?: string;
@@ -652,6 +666,7 @@ export interface SavaletdClient {
   unregisterWorkspace?(params: WorkspaceUnregisterParams): Promise<WorkspaceUnregisterResult>;
   configureIndex?(params: IndexConfigureParams): Promise<IndexConfigureResult>;
   embeddingStatus?(params: EmbeddingStatusParams): Promise<EmbeddingStatus>;
+  setCatalogExcluded?(params: CatalogSetExcludedParams): Promise<CatalogSetExcludedResult>;
   listCatalog(params: CatalogListParams): Promise<CatalogListResult>;
   catalogSummary?(params: CatalogSummaryParams): Promise<CatalogSummary>;
   listDir?(params: WorkspaceListDirParams): Promise<WorkspaceListDirResult>;

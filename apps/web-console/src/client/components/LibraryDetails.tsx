@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import type { KnowledgeGroup, KnowledgePartitionInfo, PartitionRagOverrides } from "../lib/types.ts";
 import { indexLabel } from "../lib/library-list.ts";
+import { usePathActions } from "./PathActions.tsx";
 import { ActionMenu, ConfirmAction, type ActionItem } from "./ActionMenu.tsx";
 import {
   ChatFolderIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, EditIcon, FolderIcon, MoreIcon,
@@ -40,11 +41,29 @@ type Confirming =
   | { action: "rebuild" | "unlink" }
   | { action: "write" | "detach"; workspaceId: string; path: string };
 
+export function libraryPaths(item: KnowledgePartitionInfo) {
+  return item.roots.map(root => root.resolved_path || root.path).filter(Boolean).join("\n");
+}
+
+export function disconnectDetails(item: KnowledgePartitionInfo, en: boolean) {
+  const many = item.roots.length > 1;
+  return {
+    title: many ? (en ? "Disconnect library?" : "解绑这个知识库？") : (en ? "Remove folder?" : "移除目录？"),
+    explanation: many
+      ? en ? "Disconnect all " + item.roots.length + " folders in “" + item.name + "”. Originals stay on disk."
+        : "将解绑「" + item.name + "」下的全部 " + item.roots.length + " 个目录，保留磁盘原件。"
+      : en ? "Stop indexing " + libraryPaths(item) + ". Originals stay on disk."
+        : "将停止索引 " + libraryPaths(item) + "，保留磁盘原件。",
+    confirm: many ? (en ? "Disconnect" : "确认解绑") : (en ? "Remove folder" : "确认移除"),
+  };
+}
+
 export function LibraryDetails({
   item, en, active, busy, groups, canManageLocal, onSelectChatPartition, onOpenRecallTestForPartition,
   onUpdatePartition, onDeletePartition, onScanPartition, onScanWorkspace, onRemovePartitionRoot,
   onToggleRootWritePolicy, onOpenDefaultNotesSettings, onBack, run, addFolder, togglePath, manualForm,
 }: Props) {
+  const paths = usePathActions(en);
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const [rename, setRename] = useState<string | null>(null);
   const [prompt, setPrompt] = useState<Confirming | null>(null);
@@ -54,6 +73,8 @@ export function LibraryDetails({
   const hasDefault = roots.some(root => root.is_default_notes);
   const canUnlink = local && !hasDefault;
   const canWrite = roots.some(root => root.allow_owner_write);
+  const allPaths = libraryPaths(item);
+  const copyLabel = roots.length > 1 ? (en ? "Copy all paths" : "复制全部路径") : (en ? "Copy path" : "复制路径");
   const items: ActionItem[] = [];
   if (canManageLocal) items.push({
     label: en ? "Rename" : "重命名", icon: <EditIcon width={16} height={16}/>, select: () => setRename(item.name),
@@ -77,10 +98,7 @@ export function LibraryDetails({
   function confirmation() {
     if (!prompt) return null;
     if (prompt.action === "unlink" && canUnlink) return {
-      title: en ? "Disconnect library?" : "解绑这个知识库？",
-      explanation: en ? "“" + item.name + "” will no longer be searchable. Local files stay in place."
-        : "将从知识库中移除「" + item.name + "」及其 " + roots.length + " 个目录。保留磁盘上的原文件。",
-      confirm: en ? "Disconnect" : "确认解绑", destructive: true,
+      ...disconnectDetails(item, en), destructive: true,
       execute: async () => { await onDeletePartition(id); onBack(); },
     };
     if (prompt.action === "rebuild") return {
@@ -95,8 +113,8 @@ export function LibraryDetails({
     if (!root || !local || root.is_default_notes) return null;
     if (prompt.action === "detach" && roots.length > 1) return {
       title: en ? "Disconnect folder?" : "移除这个目录？",
-      explanation: en ? "This removes " + root.path + " from this library. Local files stay in place."
-        : "将从当前知识库移除 " + root.path + "。原文件保留在本机。",
+      explanation: en ? "This removes " + (root.resolved_path || root.path) + " from this library. Local files stay in place."
+        : "将从当前知识库移除 " + (root.resolved_path || root.path) + "。原文件保留在本机。",
       confirm: en ? "Disconnect" : "移除目录", destructive: true,
       execute: () => onRemovePartitionRoot(id, root.workspace_id),
     };
@@ -114,6 +132,7 @@ export function LibraryDetails({
   const back = en ? "Library" : "知识库";
   const groupName = groups.find(group => group.id === item.group_id)?.name;
   return <>
+    {paths.menu}
     <div className="korg-detail-bar">
       <button type="button" className="sv-folder-back" onClick={onBack}>
         <ChevronLeftIcon width={16} height={16}/>{back}
@@ -131,7 +150,7 @@ export function LibraryDetails({
       </button>
     </div>
     <div className="sv-folder-heading">
-      {rename === null ? <h3>{item.name}</h3> : <form className="korg-inline-form" onSubmit={event => {
+      {rename === null ? <h3 tabIndex={0} {...(allPaths && paths.bind(allPaths, () => items, copyLabel))}>{item.name}</h3> : <form className="korg-inline-form" onSubmit={event => {
         event.preventDefault();
         const name = rename.trim();
         if (name && !busy) void run("rename", async () => { await onUpdatePartition(id, { name }); setRename(null); });
@@ -187,18 +206,33 @@ export function LibraryDetails({
           const workspaceId = folder.workspace_id;
           const path = folder.path;
           const editable = local && !folder.is_default_notes;
-          return <section key={workspaceId} className="sv-folder-source">
+          const fullPath = folder.resolved_path || path;
+          const scan = () => void run("scan-one", () => onScanWorkspace(workspaceId),
+            en ? "Scan complete." : "已完成增量扫描。");
+          const folderItems = () => {
+            const choices: ActionItem[] = [];
+            if (busy) return choices;
+            choices.push({ label: en ? "Scan folder" : "扫描此目录", icon: <RefreshIcon width={15} height={15}/>, select: scan });
+            if (canManageLocal && folder.is_default_notes && onOpenDefaultNotesSettings) choices.push({
+              label: en ? "Change location" : "更改位置", icon: <FolderIcon width={15} height={15}/>, select: onOpenDefaultNotesSettings,
+            });
+            if (editable) choices.push({
+              label: en ? "Remove folder" : "移除目录", icon: <TrashIcon width={15} height={15}/>, danger: true,
+              select: () => setPrompt(roots.length > 1 ? { action: "detach", workspaceId, path } : { action: "unlink" }),
+            });
+            return choices;
+          };
+          return <section key={workspaceId} className="sv-folder-source" tabIndex={0} {...paths.bind(fullPath, folderItems)}>
             <div>
-              <strong title={folder.name}>{folder.name}</strong>
+              <strong>{folder.name}</strong>
               <small>{folder.is_default_notes ? (en ? "Default notes" : "默认笔记")
                 : folder.allow_owner_write ? (en ? "Writable" : "可写") : (en ? "Read only" : "只读")}</small>
             </div>
-            <p dir="auto">{path}</p>
+            <p dir="auto">{fullPath}</p>
             {roots.length > 1 && <small>{indexLabel(folder, en)}</small>}
             <div className="sv-folder-actions">
               {roots.length > 1 && <button type="button" disabled={busy}
-                onClick={() => void run("scan-one", () => onScanWorkspace(workspaceId),
-                  en ? "Scan complete." : "已完成增量扫描。")}>{en ? "Scan folder" : "扫描此目录"}</button>}
+                onClick={scan}>{en ? "Scan folder" : "扫描此目录"}</button>}
               {canManageLocal && folder.is_default_notes && onOpenDefaultNotesSettings &&
                 <button type="button" disabled={busy} onClick={onOpenDefaultNotesSettings}>{en ? "Change location" : "更改位置"}</button>}
               {editable && onToggleRootWritePolicy && <button type="button" disabled={busy}
@@ -216,7 +250,7 @@ export function LibraryDetails({
         <small className="sv-folder-scope">{en ? "Scope ID" : "范围标识"} · <code>{item.scope}</code></small>
       </div>}
     </div>
-    {anchor && <ActionMenu anchor={anchor} label={en ? "Library actions" : "管理知识库"} items={items} onClose={() => setAnchor(null)}/>}
+    {anchor && <ActionMenu anchor={anchor} label={en ? "Library actions" : "管理知识库"} items={allPaths ? [paths.copyAction(allPaths, copyLabel), ...items] : items} onClose={() => setAnchor(null)}/>}
     {action && <ConfirmAction title={action.title} explanation={action.explanation}
       destructive={action.destructive} cancel={en ? "Cancel" : "取消"} confirm={action.confirm}
       onCancel={() => setPrompt(null)} onConfirm={() => {

@@ -1,5 +1,13 @@
 import type { KnowledgeGroup, KnowledgePartitionInfo } from "./types.ts";
 
+// For display and clipboard only. Never send a joined path as a file identifier.
+export function fileDisplayPath(root: string | undefined, relative: string) {
+  if (!root) return relative;
+  const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(root);
+  const sep = windows ? "\\" : "/";
+  return root.replace(windows ? /[\\/]+$/ : /\/+$/, "") + sep + relative.replace(/\//g, sep);
+}
+
 const normalize = (text: string) => text.normalize("NFKC").replaceAll("\\", "/").toLowerCase();
 
 // Grouping is presentational. Never infer access, retrieval scope, or write permissions from it.

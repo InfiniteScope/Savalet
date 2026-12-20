@@ -10,7 +10,8 @@ use savalet_index::{
     LoopbackHttpEmbedding, SearchEngine, SearchOptions, SqliteIndex,
 };
 use savalet_protocol::{
-    CatalogListParams, CatalogListResult, CatalogSummaryParams, ChangesRecentParams,
+    CatalogListParams, CatalogListResult, CatalogSetExcludedParams, CatalogSetExcludedResult,
+    CatalogSummaryParams, ChangesRecentParams,
     ChangesRecentResult, EmbeddingRuntime, FileRecord, HealthParams, HealthResult,
     IPC_PROTOCOL_VERSION, IndexConfigureParams, IndexConfigureResult, IndexSearchParams,
     IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation,
@@ -549,6 +550,7 @@ impl Daemon {
                 let params: CatalogSummaryParams = parse_params(params)?;
                 to_value(self.catalog.summary(&params)?)
             }
+            "catalog.set_excluded" => to_value(self.set_catalog_excluded(parse_params(params)?)?),
             "catalog.list" => {
                 let params: CatalogListParams = parse_params(params)?;
                 let (files, total) = self.catalog.list_files_filtered(
@@ -727,6 +729,35 @@ impl Daemon {
             scanned_files: scanned.scanned_files,
             changes_count: scanned.changes_count,
         })
+    }
+
+    fn set_catalog_excluded(
+        &self,
+        params: CatalogSetExcludedParams,
+    ) -> Result<CatalogSetExcludedResult, DaemonError> {
+        {
+            let workspaces = self.workspaces.read().unwrap_or_else(|e| e.into_inner());
+            let entry = workspaces.get(&params.workspace_id)
+                .ok_or_else(|| DaemonError::UnknownWorkspace(params.workspace_id.clone()))?;
+            let _state = entry.scan.lock().unwrap_or_else(|e| e.into_inner());
+            if entry.root.visibility == "blog-public"
+                || entry.root.visibility.starts_with("blog-public:")
+                || !self.catalog.set_file_excluded(&entry.root, &params)?
+            {
+                return Err(IndexError::DocumentUnavailable(params.doc_id).into());
+            }
+            // The tombstone prevents stale background indexing from undoing this.
+            if params.excluded {
+                self.index.remove_file(&params.file_id)?;
+                return Ok(CatalogSetExcludedResult { excluded: true, in_catalog: false });
+            }
+        }
+        // Recheck the actual file under the normal security and indexing policy.
+        self.scan_workspace(&params.workspace_id, ScanMode::Incremental)?;
+        let in_catalog = self.catalog.get_file_by_id(&params.file_id)?.is_some_and(|file| {
+            file.index_state != IndexState::Deleted && file.rel_path == params.rel_path
+        });
+        Ok(CatalogSetExcludedResult { excluded: false, in_catalog })
     }
 
     fn unregister_workspace(

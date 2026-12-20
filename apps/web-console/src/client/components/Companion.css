@@ -8,6 +8,7 @@ html.is-companion, .is-companion body, .is-companion #root {
   font-size: 13px; line-height: 1.55; user-select: none; position: relative;
 }
 .sv-mini [hidden] { display: none !important; }
+.is-companion .sv-removal p { text-wrap: balance; }
 .sv-mini button { cursor: pointer; }
 .sv-mini button:disabled { opacity: .55; cursor: default; }
 .sv-mini button:focus-visible { outline: 2px solid var(--accent-teal); outline-offset: -2px; }

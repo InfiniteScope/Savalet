@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   CompanionHotkey, DesktopCloseMode, DesktopShellEvent, DesktopShellRequest, DesktopShellState, DesktopTarget,
 } from "@savalet/contracts/desktop-shell";
+import { companionRestoreHint } from "../lib/companion.ts";
 import { desktopShell } from "../lib/api.ts";
 import { CloseIcon, SavaletMark } from "./icons.tsx";
 import "./DesktopShell.css";
@@ -150,7 +151,9 @@ export function DesktopPreferences({ shell, openPlugins }: { shell: DesktopContr
         <div className="v2-setting-info">
           <span className="v2-setting-label">{en ? "Floating window" : "桌面悬浮窗"}</span>
           <span className="v2-setting-desc">{s.companion_enabled
-            ? (en ? "Drag to reposition. Hide it and use the shortcut for quick access." : "按住胶囊可拖动。隐藏后仍可用快捷键呼出。")
+            ? s.companion_visible
+              ? (en ? "Drag the capsule to move it. You can show it again here." : "按住胶囊可拖动，隐藏后可在这里重新显示。")
+              : companionRestoreHint(s.tray_available, s.mac, en)
             : (en ? "Ask a question or drop files into a note." : "随时提问、记笔记或拖入文件，默认关闭。")}</span>
         </div>
         {s.companion_enabled ? <div className="sv-floating-controls">

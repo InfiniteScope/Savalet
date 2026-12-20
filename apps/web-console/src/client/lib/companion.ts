@@ -3,6 +3,18 @@ import type { WorkspaceInfo } from "./types.ts";
 export type CaptureItem = File | { kind: "reply"; name: string; content: string };
 export const CAPTURE_LIMIT = 12;
 
+export function companionRestoreHint(tray: boolean, mac: boolean, en: boolean): string {
+  if (!tray) return en
+    ? "Open Settings → General → Floating window and choose Show."
+    : "在「设置 → 常规 → 桌面悬浮窗」中点击「显示」。";
+  if (mac) return en
+    ? "Open the Savalet menu bar icon and choose Show companion."
+    : "点击菜单栏的 Savalet 图标，选择「显示悬浮窗」。";
+  return en
+    ? "Right-click Savalet in the system tray and choose Show companion."
+    : "右键托盘中的 Savalet 图标，选择「显示悬浮窗」。";
+}
+
 export function suggestedNoteTitle(text: string) {
   const line = text.trimStart().split(/\r?\n/, 1)[0].replace(/^#{1,6}\s+/, "").trim();
   if (!line) return "";

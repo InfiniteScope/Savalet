@@ -419,6 +419,7 @@ export interface PartitionRagOverrides {
 }
 
 export interface PartitionRootInfo {
+  resolved_path?: string;
   workspace_id: string;
   name: string;
   path: string;

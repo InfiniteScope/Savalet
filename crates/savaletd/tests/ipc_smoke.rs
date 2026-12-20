@@ -669,6 +669,52 @@ watcher:
     );
     assert_eq!(ok_result(&private_write)["allowed"], true);
 
+    // An explicit exclusion survives both scan modes without changing the original.
+    let private_list = |filters: Value| {
+        let result = call(&endpoint, "catalog.list", json!({
+            "visible_scopes": ["owner-private"], "workspace_id": "ws_private",
+            "limit": 10, "offset": 0, "filters": filters,
+        }));
+        ok_result(&result).clone()
+    };
+    let file = &private_list(json!({}))["files"][0];
+    let mut change = json!({
+        "workspace_id": "ws_private", "visible_scopes": ["owner-private"],
+        "file_id": file["file_id"], "doc_id": private_doc_id,
+        "rel_path": "notes/secret.md", "excluded": true,
+    });
+    for (field, value) in [
+        ("workspace_id", json!("ws_public")), ("rel_path", json!("notes/old.md")),
+        ("visible_scopes", json!(["blog-public"])), ("doc_id", json!(public_doc_id)),
+        ("file_id", json!("stale")),
+    ] {
+        let mut invalid = change.clone();
+        invalid[field] = value;
+        assert_eq!(call(&endpoint, "catalog.set_excluded", invalid)["error"]["code"], "DOCUMENT_UNAVAILABLE");
+    }
+    let original = std::fs::read(private_root.join("notes/secret.md")).unwrap();
+    let result = call(&endpoint, "catalog.set_excluded", change.clone());
+    assert_eq!(ok_result(&result), &json!({"excluded": true, "in_catalog": false}));
+    for mode in ["incremental", "full"] {
+        ok_result(&call(&endpoint, "workspace.scan", json!({"workspace_id":"ws_private", "mode":mode})));
+        assert_eq!(private_list(json!({}))["total"], 0);
+        assert_eq!(private_list(json!({"index_state":"deleted"}))["files"][0]["doc_id"], private_doc_id);
+        assert_eq!(std::fs::read(private_root.join("notes/secret.md")).unwrap(), original);
+        let result = call(&endpoint, "index.search", json!({
+            "visible_scopes": ["owner-private"], "query": "秘密", "mode": "hybrid", "top_k": 5,
+        }));
+        assert_eq!(ok_result(&result)["hits"], json!([]));
+        let slice = call(&endpoint, "index.slice", json!({
+            "visible_scopes": ["owner-private"], "doc_id": private_doc_id, "start_line": 1, "end_line": 2,
+        }));
+        assert_eq!(slice["error"]["code"], "DOCUMENT_UNAVAILABLE");
+    }
+    change["excluded"] = json!(false);
+    let restored = call(&endpoint, "catalog.set_excluded", change);
+    assert_eq!(ok_result(&restored), &json!({"excluded": false, "in_catalog": true}));
+    assert_eq!(private_list(json!({"index_state":"deleted"}))["total"], 0);
+    assert_eq!(private_list(json!({}))["files"][0]["index_state"], "indexed");
+
     // 生命周期：修改 -> 重新扫描 -> 新关键词可检索；删除 -> 不再命中。
     write(
         &article,

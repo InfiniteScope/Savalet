@@ -3915,6 +3915,38 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   box-shadow: var(--shadow-popover);
   animation: sv-page-in .14s var(--ease);
 }
+.sv-menu-path {
+  max-width: min(320px, calc(100vw - 32px));
+  max-height: min(128px, 32dvh);
+  overflow: auto;
+  padding: 8px 12px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  color: var(--ink-muted);
+  border-bottom: 1px solid var(--line-subtle);
+}
+.sv-path-notice {
+  position: fixed;
+  z-index: 170;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 8px 16px;
+  border-radius: var(--r-item);
+  background: var(--ink-primary);
+  color: var(--bg-stage);
+  font-size: 13px;
+  box-shadow: var(--shadow-popover);
+}
+.sv-path-notice textarea {
+  display: block; width: min(360px, calc(100vw - 64px)); margin: 8px 0;
+  color: var(--ink-primary); background: var(--bg-stage); padding: 8px;
+}
 .sv-action-menu button {
   display: flex; align-items: center; gap: 8px; width: 100%;
   min-height: 36px; padding: 0 12px; font-size: 13px; text-align: left;

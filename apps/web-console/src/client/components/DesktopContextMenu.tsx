@@ -69,6 +69,10 @@ export function DesktopContextMenu(props: Props) {
       e.preventDefault();
       if (!(e.target instanceof Element) || popup.current?.contains(e.target)) return;
       setTranslating(false);
+      if (e.target.closest("[data-path-menu], .sv-action-menu")) {
+        setContext(null);
+        return;
+      }
       setContext(inspect(e, e.target));
     };
     window.addEventListener("contextmenu", open, true);

@@ -13,6 +13,7 @@ import {
   fetchDocumentOutline,
   fetchDocumentSlice,
   reverifyAnnotation,
+  setCatalogExcluded,
   summarizeDocumentOutline,
 } from "../lib/api.ts";
 import type {
@@ -24,12 +25,18 @@ import type {
   EnrichedDocumentAnnotation,
   WorkspaceInfo,
 } from "../lib/types.ts";
-import { BookmarkNoteIcon, CheckIcon, ChevronLeftIcon, OutlineTreeIcon, RefreshIcon } from "./icons.tsx";
+import { ConfirmAction, type ActionItem } from "./ActionMenu.tsx";
+import { fileDisplayPath } from "../lib/library-list.ts";
+import { usePathActions } from "./PathActions.tsx";
+import { BookmarkNoteIcon, CheckIcon, EyeIcon, TrashIcon, ChevronLeftIcon, OutlineTreeIcon, RefreshIcon } from "./icons.tsx";
 import { PageNav } from "./PageNav.tsx";
 
 export interface CatalogPanelProps {
   workspaces: WorkspaceInfo[];
   canManage: boolean;
+  canEditCatalog: boolean;
+  en: boolean;
+  onChanged: () => Promise<void>;
   /** 指定分区时自动限定只浏览该分区下所有目录已入库的文档。 */
   partitionId?: string;
   /** 嵌入分区详情页时隐藏外层标题，保持布局紧凑清晰。 */
@@ -69,7 +76,7 @@ const STATE_LABEL: Record<string, string> = {
   pending: "待索引",
   skipped: "已跳过",
   failed: "失败",
-  deleted: "已删除",
+  deleted: "已移出",
 };
 
 function stateClass(state: string): string {
@@ -143,11 +150,15 @@ function SliceLines({ slice }: { slice: DocumentSlice }) {
 
 export function CatalogPanel({
   workspaces,
-  canManage,
+  canManage, canEditCatalog, en, onChanged,
   partitionId,
   compact = false,
   refreshToken = 0,
 }: CatalogPanelProps) {
+  const paths = usePathActions(en);
+  const [change, setChange] = useState<CatalogFile | null>(null);
+  const [updating, setUpdating] = useState(false);
+  const [notice, setNotice] = useState("");
   const [workspaceFilter, setWorkspaceFilter] = useState("");
   const [pathQuery, setPathQuery] = useState("");
   const [stateFilter, setStateFilter] = useState("");
@@ -238,6 +249,12 @@ export function CatalogPanel({
     setFiles([]);
     setLoaded(false);
   }, [partitionId, workspaceFilter, stateFilter, pathQuery, page]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const [noteTitle, setNoteTitle] = useState("");
   const [noteBody, setNoteBody] = useState("");
@@ -438,6 +455,73 @@ export function CatalogPanel({
     }
   }, [preview]);
 
+  function pathOf(file: CatalogFile) {
+    const folder = workspaces.find(ws => ws.id === file.workspace_id);
+    return fileDisplayPath(folder?.root_path, file.rel_path);
+  }
+
+  function fileActions(file: CatalogFile) {
+    const path = pathOf(file);
+    const removed = file.index_state === "deleted";
+    const relative = en ? "Copy relative path" : "复制相对路径";
+    return paths.bind(path, () => {
+      const items: ActionItem[] = [];
+      if (path !== file.rel_path) items.push(paths.copyAction(file.rel_path, relative));
+      items.push(paths.copyAction(basename(file.rel_path), en ? "Copy file name" : "复制文件名"));
+      if (!preview && file.doc_id && !removed) items.push({
+        label: en ? "View document" : "查看原文", icon: <EyeIcon width={15} height={15}/>,
+        select: () => void openFile(file),
+      });
+      if (canEditCatalog && file.file_id && file.doc_id && !updating && !loading && !opening) items.push({
+        label: removed ? (en ? "Restore to library" : "恢复入库") : (en ? "Remove from library" : "从知识库移出"),
+        icon: removed ? <RefreshIcon width={15} height={15}/> : <TrashIcon width={15} height={15}/>,
+        danger: !removed, select: () => setChange(file),
+      });
+      return items;
+    }, path === file.rel_path ? relative : undefined);
+  }
+
+  async function applyChange(file: CatalogFile) {
+    if (updating || !canEditCatalog) return;
+    setChange(null);
+    setUpdating(true);
+    setNotice("");
+    setError("");
+    try {
+      const result = await setCatalogExcluded(file, file.index_state !== "deleted");
+      previewSeq.current++;
+      setPreview(null);
+      setRevision(n => n + 1);
+      setNotice(result.excluded
+        ? (en ? "Removed. Filter by Removed to restore it." : "已移出。可在状态筛选中选择「已移出」恢复。")
+        : result.in_catalog ? (en ? "Restored to library." : "已恢复入库。")
+        : (en ? "Exclusion lifted. Check whether the file still exists." : "已取消排除。未找到文件，请检查原路径。"));
+      await onChanged();
+    } catch (err) {
+      const text = err instanceof ApiError && err.code === "DOCUMENT_UNAVAILABLE"
+        ? (en ? "File changed. Refresh and try again." : "文件已变化，请刷新后再试。")
+        : errorText(err, en ? "Could not update library" : "更新知识库失败");
+      setError(text);
+      setPreview(prev => prev && { ...prev, error: text });
+    } finally {
+      setUpdating(false);
+    }
+  }
+
+  const restore = change?.index_state === "deleted";
+  const fileMenu = <>
+    {paths.menu}
+    {change && canEditCatalog && <ConfirmAction
+      title={restore ? (en ? "Restore to library?" : "恢复入库？") : (en ? "Remove from library?" : "从知识库移出？")}
+      explanation={pathOf(change) + (restore
+        ? (en ? " — Scan this folder and include the file again if present." : "。将重新扫描所在目录，原文件存在时会重新入库。")
+        : (en ? " — Keep the original on disk. Future scans will skip this path until restored."
+          : "。只移除这条路径的索引，保留磁盘原件。恢复前，扫描和重建都会跳过它。"))}
+      destructive={!restore} cancel={en ? "Cancel" : "取消"}
+      confirm={restore ? (en ? "Restore" : "确认恢复") : (en ? "Remove" : "确认移出")}
+      onCancel={() => setChange(null)} onConfirm={() => void applyChange(change)}/>}
+  </>;
+
   const pagination = loaded && (
     <PageNav label="文件分页" page={page} size={PAGE_SIZE} total={total} disabled={loading}
       onPage={next => {
@@ -457,6 +541,7 @@ export function CatalogPanel({
   if (preview) {
     return (
       <section className="catalog-preview">
+        {fileMenu}
         <div className="catalog-preview-head">
           <button type="button" ref={previewHead} className="ghost-btn" onClick={() => {
             previewSeq.current++;
@@ -475,7 +560,7 @@ export function CatalogPanel({
             重新读取
           </button>
         </div>
-        <h3 className="catalog-preview-title">{preview.file.rel_path || preview.file.doc_id}</h3>
+        <h3 className="catalog-preview-title" tabIndex={0} {...fileActions(preview.file)}>{preview.file.rel_path || preview.file.doc_id}</h3>
         <div className="evidence-footer">
           <span className="tag">{workspaceName(preview.file.workspace_id)}</span>
           <span className={stateClass(preview.file.index_state)}>
@@ -680,6 +765,7 @@ export function CatalogPanel({
 
   return (
     <section className="catalog-panel" ref={panel}>
+      {fileMenu}
       <div className="korg-sec-head">
         <div className="korg-sec-title-wrap">
           <h3 className={compact ? "korg-section-title" : "panel-title"}>
@@ -738,10 +824,13 @@ export function CatalogPanel({
             <option value="pending">待索引</option>
             <option value="skipped">已跳过</option>
             <option value="failed">失败</option>
+            {canEditCatalog && <option value="deleted">{en ? "Removed" : "已移出"}</option>}
           </select>
         </div>
       </div>
 
+      {notice && <p className="panel-hint" role="status">{notice}</p>}
+      {updating && <p className="muted-small" role="status">{en ? "Updating library…" : "正在更新知识库…"}</p>}
       {loading ? <p className="muted-small catalog-syncing">正在读取文件…</p> : null}
 
       {error ? <p className="answer-error">{error}</p> : null}
@@ -760,13 +849,16 @@ export function CatalogPanel({
           const pending = opening === file.doc_id && !!opening;
           return (
             <li key={file.file_id || file.doc_id || `${file.workspace_id}:${file.rel_path}`}>
-              <button type="button" className="catalog-item" onClick={() => void openFile(file)}
-                data-doc-id={file.doc_id}
-                disabled={pending || !file.doc_id} aria-busy={pending}
-                title={file.error_message ? `${file.rel_path}\n${file.error_message}` : file.rel_path}>
+              <button type="button" className="catalog-item" {...fileActions(file)}
+                onClick={() => {
+                  if (pending || !file.doc_id || updating) return;
+                  if (file.index_state === "deleted") setChange(file);
+                  else void openFile(file);
+                }}
+                data-doc-id={file.doc_id} aria-disabled={pending || !file.doc_id || updating} aria-busy={pending}>
                 <span className="catalog-item-name">{name}</span>
                 <span className={stateClass(file.index_state)}>
-                  {pending ? "打开中…" : STATE_LABEL[file.index_state] ?? file.index_state}
+                  {file.index_state === "deleted" ? (en ? "Restore" : "恢复入库") : pending ? "打开中…" : STATE_LABEL[file.index_state] ?? file.index_state}
                 </span>
                 {location && <span className="catalog-item-path">{location}</span>}
                 <span className="catalog-item-meta">

@@ -3860,7 +3860,7 @@ export async function createSavaletServer(
       (method === "DELETE" && /^\/api\/admin\/partitions\/[^/]+\/roots\/[^/]+$/.test(path)) ||
       (method === "POST" && (
         ["/api/admin/workspaces", QUICK_ATTACH_PATH, "/api/admin/workspaces/remove", "/api/admin/partitions",
-          "/api/admin/notes/confirm", "/api/admin/work-tasks/rollback"].includes(path) || /^\/api\/admin\/partitions\/[^/]+\/roots$/.test(path)
+          "/api/admin/notes/confirm", "/api/admin/catalog/exclusion", "/api/admin/work-tasks/rollback"].includes(path) || /^\/api\/admin\/partitions\/[^/]+\/roots$/.test(path)
       ))
     );
     if (!workspaceMutation) return handleAdminRequest(req, res, url, path);
@@ -4098,6 +4098,15 @@ export async function createSavaletServer(
 
     if (path === "/api/admin/workspaces") {
       if (req.method === "GET") {
+        if (url.searchParams.get("include_paths") === "1") {
+          if (!requireLocalMachineAdmin(req, res)) return;
+          if (hasProxyHeaders(req)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+          return sendJson(res, 200, {
+            workspaces: config.workspaces.map(ws => ({
+              ...workspaceSummary(ws), ...(isWorkspaceOwnerWritable(ws) ? { root_path: workspaceRoot(ws, cwd) } : {}),
+            })),
+          });
+        }
         sendJson(res, 200, { workspaces: workspaceListPayload() });
         return;
       }
@@ -4368,6 +4377,7 @@ export async function createSavaletServer(
       const { groups, partitions } = knowledgeOrg.list();
       const stats = await collectWorkspaceFileStats();
       const wsById = new Map(config.workspaces.map((ws) => [ws.id, ws]));
+      const local = deployment.mode === "local" && isDirectLoopback(reqObj) && !hasProxyHeaders(reqObj);
       const enrichedPartitions = partitions.map((partition) => {
         let totalFiles = 0;
         let totalIndexed = 0;
@@ -4378,6 +4388,7 @@ export async function createSavaletServer(
           totalIndexed += stat.indexed_count;
           return {
             ...root,
+            ...(local && wsCfg ? { resolved_path: workspaceRoot(wsCfg, cwd) } : {}),
             ...(typeof wsCfg?.embed_enabled === "boolean"
               ? { embed_enabled: wsCfg.embed_enabled }
               : {}),
@@ -4400,7 +4411,7 @@ export async function createSavaletServer(
       });
       return {
         deployment_mode: deployment.mode,
-        can_manage_local: deployment.mode === "local" && isDirectLoopback(reqObj),
+        can_manage_local: local,
         groups,
         partitions: enrichedPartitions,
       };
@@ -5012,6 +5023,42 @@ export async function createSavaletServer(
       return;
     }
 
+    if (path === "/api/admin/catalog/exclusion") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
+      if (!requireLocalMachineAdmin(req, res)) return;
+      if (hasProxyHeaders(req) ||
+          (authenticateOwner(req).method !== "bearer_token" && !isSameOriginDesktopRequest(req))) {
+        return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      }
+      const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
+      if (!body.ok || !body.value) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      const { workspace_id, file_id, doc_id, rel_path, excluded } = body.value;
+      if (typeof workspace_id !== "string" || typeof file_id !== "string" ||
+          typeof doc_id !== "string" || typeof rel_path !== "string" || typeof excluded !== "boolean" ||
+          !workspace_id || !file_id || !doc_id || !rel_path) {
+        return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      }
+      const ws = config.workspaces.find(w => w.id === workspace_id);
+      if (!ws || isPublicWorkspace(ws.visibility) || !ownerVisibleScopes(config).includes(ws.visibility)) {
+        return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+      }
+      if (!options.ipc.setCatalogExcluded) return sendFailure(res, 503, "CATALOG_UPDATE_UNAVAILABLE");
+      try {
+        const result = await options.ipc.setCatalogExcluded({
+          visible_scopes: [ws.visibility], workspace_id, file_id, doc_id, rel_path, excluded,
+        });
+        activeAudit.record(ownerContext({ workspace_id }, ""), excluded ? "catalog.exclude" : "catalog.restore",
+          { scope: ws.visibility, rel_path }, decisionOf(true, "ALLOWED"));
+        sendJson(res, 200, result);
+      } catch (error) {
+        if (error instanceof IpcClientError && error.code === "DOCUMENT_UNAVAILABLE") {
+          return sendFailure(res, 409, "DOCUMENT_UNAVAILABLE");
+        }
+        sendFailure(res, 502, "CATALOG_UPDATE_FAILED");
+      }
+      return;
+    }
+
     if (path === "/api/admin/catalog") {
       if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
       const workspaceId = (url.searchParams.get("workspace_id") ?? "").trim();
@@ -5038,6 +5085,9 @@ export async function createSavaletServer(
         scopedVisibleScopes = [partition.scope];
       }
       const indexState = url.searchParams.get("index_state");
+      if (indexState === "deleted" && (deployment.mode !== "local" || !isDirectLoopback(req) || hasProxyHeaders(req))) {
+        return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      }
       if (indexState !== null && !INDEX_STATES.has(indexState)) {
         sendFailure(res, 400, "INVALID_ARGUMENTS");
         return;
