@@ -37,6 +37,7 @@ python -m http.server --bind 127.0.0.1 --directory apps/site/public 49437
 1. 将 **`apps/site/public/` 里的内容**放到域名的站点根路径，保持 `media/` 目录结构。静态托管可直接将发布目录设为 `apps/site/public`，跳过依赖安装和构建。不要把仓库、测试、私人数据或部署脚本放进公开目录。
 2. 默认文档使用 `index.html`。按扩展名提供 HTML、CSS、JavaScript、SVG 和 WebP 的正确 MIME 类型，文本用 UTF-8。无需接口代理或前端路由重写。页面内置 CSP，资源限同源，脚本和样式使用独立文件。
 3. 入口 HTML、脚本、样式和图片均用稳定文件名，建议启用缓存再验证。上线时一起更新文件，检查 HTTPS、响应状态、实际站点上的控制台与图片加载。若部署地址变化，同步修改 canonical、`og:url` 和 `og:image`。
+4. 从 Windows 导出已提交的静态目录时，在仓库根目录使用 `git -c core.autocrlf=false archive --format=tar.gz -o target/savalet-site.tar.gz HEAD:apps/site/public`（先确保 `target/` 存在）。单独导出子树时 Git 可能读不到仓库根的行尾规则。核对归档内的文本与工作树字节相同。正式站的 `releases.json` 使用下面的独立索引，按匿名查询的实际结果验收。
 
 <a id="release-index"></a>
 
