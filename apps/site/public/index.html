@@ -112,97 +112,124 @@
         <div class="scene-grid">
           <div class="scene-intro">
             <h2 id="scenes-title">场景体验</h2>
-            <p>周五要去做一场分享。<br>从备稿到出门，试试知侍能帮什么忙。</p>
+            <p>下个月的技术交流会，你有十分钟。<br>手册都给了，Agent 怎么还答错退款期限？</p>
             <div class="choices" aria-label="选择体验场景">
               <a href="#sharing" id="choose-sharing"><span class="mono">01</span>偏好共享<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
               <a href="#discovery" id="choose-discovery"><span class="mono">02</span>资料发现<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
               <a href="#citations" id="choose-citations"><span class="mono">03</span>原文溯源<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+              <a href="#recap" id="choose-recap"><span class="mono">04</span>试讲复盘<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
             </div>
           </div>
           <div class="examples">
             <article class="scene" id="sharing">
-              <h3>换个 Agent，清单还是你习惯的样子</h3>
-              <p>你常把要带的东西单独列出来。下次换到另一个 Agent 准备行程，还要重新交代吗？<span>点「确认偏好」，看看它按需读取的简报有什么变化。</span></p>
+              <h3>你总把失败案例挪到第一页</h3>
+              <p>几次改稿时，你都让知侍把失败案例放在架构图前面。它从对话中整理出一条建议。<span>确认后，已接入的 Codex 可以按需读取。用 WorkBuddy 或 Mavis 时，直接粘贴导出的简报。</span></p>
               <div class="sample">
                 <div class="sample-header">
                   <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">知侍 · 偏好建议</span>
-                  <span class="mono">示例 01 / 03</span>
+                  <span class="mono">示例 01 / 04</span>
                 </div>
                 <div class="suggestion">
-                  <q>按时间列行程，最后单独列出要随身带的东西。</q>
-                  <button class="small-button requires-js" type="button" id="accept" aria-controls="brief">
+                  <q>技术分享先讲一个失败案例，再解释原理。</q>
+                  <button class="small-button requires-js" type="button" id="accept" aria-pressed="false" aria-controls="brief">
                     <svg class="icon" aria-hidden="true"><use href="#check"/></svg><span>确认偏好</span>
                   </button>
                 </div>
-                <div class="handoff"><svg class="icon" aria-hidden="true"><use href="#share"/></svg>已接入的 Agent 可读取的简报</div>
+                <div class="handoff"><svg class="icon" aria-hidden="true"><use href="#share"/></svg>给主力 Agent 的简报</div>
                 <dl class="brief" id="brief" aria-live="polite">
-                  <div><dt>会务通知</dt><dd>周五 13:30 签到，自带电脑和转接头。</dd></div>
-                  <div><dt>出行清单</dt><dd id="preference">这条建议还在等你确认，暂不加入简报。</dd></div>
+                  <div><dt>本次任务</dt><dd>准备十分钟分享，解释 Agent 为何引用了过期的退款条款。</dd></div>
+                  <div><dt>讲述习惯</dt><dd id="preference">这条建议还在等你确认，暂不加入简报。</dd></div>
                 </dl>
               </div>
             </article>
 
             <article class="scene" id="discovery">
-              <h3>做幻灯片时，找两篇实用的文章</h3>
-              <p>从 Hacker News、技术博客和 arXiv 筛选感兴趣的内容。<span>装好语言包，就能离线翻译英文标题和摘要。</span></p>
+              <h3>从一个疑问，找到两条线索</h3>
+              <p>模型漏看了关键段落，还是压根就读错了版本？<span>在「发现」里切换主题、查看译文，把有用的资料存进这次分享的笔记。</span></p>
               <div class="sample">
                 <div class="sample-header">
                   <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">发现 · 兴趣与来源</span>
-                  <span class="mono">示例 02 / 03</span>
+                  <span class="mono">示例 02 / 04</span>
                 </div>
                 <div class="topics requires-js" role="group" aria-label="兴趣主题">
-                  <button type="button" aria-pressed="true" aria-controls="slides">演示排版</button>
-                  <button type="button" aria-pressed="false" aria-controls="images">图片压缩</button>
+                  <button type="button" aria-pressed="true" aria-controls="context">长上下文</button>
+                  <button type="button" aria-pressed="false" aria-controls="engineering">Agent 工程</button>
                 </div>
                 <div class="reading" id="reading" aria-live="polite">
-                  <div id="slides">
-                    <div lang="en"><h4>Can the Back Row Read Your Slides?</h4>
-                      <p>Try a simple test. Shrink the slide to a quarter of your screen and read the smallest label on the chart.</p>
+                  <div id="context" data-note="长上下文与信息位置">
+                    <div lang="en"><h4>Lost in the Middle</h4>
+                      <p>In multi-document QA, moving the relevant passage into the middle can make it harder for a model to use.</p>
                     </div>
-                    <div lang="zh-CN" hidden><h4>坐在最后一排，能看清你的幻灯片吗？</h4>
-                      <p>试个简单的办法。把幻灯片缩到屏幕的四分之一，看看图表里最小的字还能不能读清。</p>
+                    <div lang="zh-CN" hidden><h4>关键信息藏在长文本中间时</h4>
+                      <p>在多文档问答实验中，把关键段落挪到上下文中间，有些模型就更难用好这段信息。</p>
                     </div>
+                    <a href="https://arxiv.org/abs/2307.03172" target="_blank" rel="noopener noreferrer">arXiv · Liu 等人，阅读论文</a>
                   </div>
-                  <div id="images" hidden>
-                    <div lang="en"><h4>Image Compression for Slide Decks</h4>
-                      <p>A 90 MB deck is hard to share. Resize the photos first and check that the text in screenshots stays sharp.</p>
+                  <div id="engineering" data-note="按需检索与上下文工程" hidden>
+                    <div lang="en"><h4>Effective context engineering for AI agents</h4>
+                      <p>An agent can start with a file reference, then retrieve the passages it needs while it works.</p>
                     </div>
-                    <div lang="zh-CN" hidden><h4>幻灯片里的图片压缩技巧</h4>
-                      <p>90 MB 的幻灯片不方便发给同事。可以先缩小照片，再检查截图里的文字是否清楚。</p>
+                    <div lang="zh-CN" hidden><h4>怎样为 Agent 准备上下文</h4>
+                      <p>可以先让 Agent 知道资料在哪里，等问题明确后，再去读需要的段落。试试把这一招用在两版手册上。</p>
                     </div>
+                    <a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents" target="_blank" rel="noopener noreferrer">Anthropic Engineering · 阅读原文</a>
                   </div>
                 </div>
-                <div class="read-actions">
-                  <span>技术博客 · 示例文章</span>
-                  <button class="small-button requires-js" id="translate" type="button" aria-controls="reading">
+                <div class="read-actions requires-js">
+                  <button class="small-button" id="translate" type="button" aria-controls="reading">
                     <svg class="icon" aria-hidden="true"><use href="#translate-icon"/></svg><span>查看译文</span>
                   </button>
+                  <button class="small-button" id="save-reading" type="button" aria-controls="saved-note" aria-pressed="false">存入示例库</button>
                 </div>
+                <p id="saved-note" class="result-line requires-js" role="status">目标目录 · 技术交流会</p>
               </div>
             </article>
 
             <article class="scene" id="citations">
-              <h3>出门前，再确认一下会场</h3>
-              <p>群消息太多，记不清临时换了哪个场地。<span>点回答里的引用，核对存到工作笔记里的通知。</span></p>
+              <h3>最后三题，为什么还错？</h3>
+              <p>请 Codex 对照入库笔记和实验记录起草提纲。<span>点脚注核对记录。你会把哪一句写上幻灯片？</span></p>
               <div class="sample">
                 <div class="sample-header">
-                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">对话 · 工作笔记</span>
-                  <span class="mono">示例 03 / 03</span>
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">对话 · 技术交流会</span>
+                  <span class="mono">示例 03 / 04</span>
                 </div>
                 <div class="exchange">
-                  <h4>周五的分享会改到哪里了？几点签到？</h4>
-                  <p>改到图书馆三楼报告厅，从东门进<button type="button" class="cite" aria-pressed="true" aria-controls="line-4" aria-label="查看引用 1">[1]</button>，13:30 签到，14:00 开始<button type="button" class="cite" aria-pressed="false" aria-controls="line-5" aria-label="查看引用 2">[2]</button>。</p>
+                  <h4>同样的 20 道题，按需检索有帮助吗？</h4>
+                  <p>这次多答对了 5 题<button type="button" class="cite" aria-pressed="true" aria-controls="line-4" aria-label="查看引用 1">[1]</button>。剩下 3 题都引用了旧版条款<button type="button" class="cite" aria-pressed="false" aria-controls="line-5" aria-label="查看引用 2">[2]</button>。下次可以单独测版本筛选。</p>
                 </div>
                 <div class="excerpt">
-                  <div><svg class="icon" aria-hidden="true"><use href="#document"/></svg><span id="source-file">周五分享会.md</span> <span class="mono">L3 – L5</span></div>
-                  <p><b>03</b>## 地点和时间</p>
-                  <p id="line-4" class="marked"><b>04</b>周五下午的分享会改到图书馆三楼报告厅，东门进。</p>
-                  <p id="line-5"><b>05</b>13:30 开始签到，14:00 正式开始。</p>
+                  <div><svg class="icon" aria-hidden="true"><use href="#document"/></svg><span id="source-file">问答实验.md</span> <span class="mono">L3 – L5</span></div>
+                  <p><b>03</b>## 同一模型，20 道退款问题</p>
+                  <p id="line-4" class="marked"><b>04</b>整本手册答对 12 题，按问题检索答对 17 题。</p>
+                  <p id="line-5"><b>05</b>剩下 3 题都引用了旧版手册的 7 天条款。</p>
                 </div>
                 <span class="sr" id="citation-status" role="status"></span>
               </div>
             </article>
-            <p class="sample-note">演示使用虚构资料，不会读取或保存你的数据。</p>
+            <article class="scene" id="recap">
+              <h3>这次的十分钟，下次的习惯</h3>
+              <p>试讲时，同事追问「那检索总比长上下文好吗？」<span>你补上了答错的三题。以后也想这样讲，就把反例留在偏好里。</span></p>
+              <div class="sample">
+                <div class="sample-header">
+                  <span><img src="./media/savalet-mark-light.svg" alt="" width="23" height="23">技术交流会 · 试讲稿</span>
+                  <span class="mono">示例 04 / 04</span>
+                </div>
+                <ol class="outline">
+                  <li id="opening">开场 · 比较整本手册与按需检索。</li>
+                  <li id="research" hidden></li>
+                  <li>实验 · 20 题中，整本手册答对 12 题，按需检索答对 17 题。</li>
+                  <li>演示 · 隐藏过期手册，重跑那 3 道题。</li>
+                </ol>
+                <div class="suggestion">
+                  <q>以后讲技术结论时，给每条结论配一个反例。</q>
+                  <button class="small-button requires-js" type="button" id="remember" aria-pressed="false" aria-controls="next-brief">记住这个习惯</button>
+                </div>
+                <div class="handoff">下次分享的偏好简报</div>
+                <p class="result-line" id="next-brief" aria-live="polite">新建议待确认。</p>
+                <p class="sample-note">十分钟的时限只用于这次分享。</p>
+              </div>
+            </article>
+            <p class="sample-note">交互仅在本页生效，刷新后重置。文章可查原文，偏好、对话和实验数据均为演示。</p>
           </div>
         </div>
       </div>
@@ -232,7 +259,7 @@
               <ol>
                 <li>到<a href="#beta">下载区</a>选择系统和处理器。Windows 运行 EXE，macOS 打开 DMG 后将应用拖入「应用程序」，Ubuntu 用软件安装器打开 DEB。标为待发布的版本暂时没有公开安装包。</li>
                 <li>打开「设置 → 模型与 RAG」，添加对话模型。使用云端服务时选择提供商、粘贴 API Key。使用本地模型时先启动本地服务，再选对应接口。</li>
-                <li>从目录选择可用模型，必要时点「刷新目录」。列表里没有时填入服务商提供的模型 ID。测试连接，保存并启用。回到 Chat，问一句「你能帮我整理会议通知吗？」</li>
+                <li>从目录选择可用模型，必要时点「刷新目录」。列表里没有时填入服务商提供的模型 ID。测试连接，保存并启用。回到 Chat，问一句「我要用十分钟讲一次失败的实验，怎么开场？」</li>
               </ol>
               <p class="tip">只想让外部 Agent 查笔记？可以跳过对话模型，先添加资料，再看第 5 节。向量和重排模型也可以稍后再配。</p>
               <figure>
@@ -241,48 +268,48 @@
               </figure>
             </article>
             <article id="library">
-              <h3>先把一份通知放进知识库</h3>
+              <h3>把一份实验笔记放进知识库</h3>
               <ol>
-                <li>新建「工作笔记」文件夹，把下面的示例保存为 <code>周五分享会.md</code>。也可以直接选已有的笔记目录。</li>
+                <li>新建「技术交流会」文件夹，把下面的示例保存为 <code>问答实验.md</code>。也可以直接选已有的笔记目录。</li>
                 <li>在工作台右侧「知识库」点「添加目录」，选中这个文件夹，选择加入知识库。只查阅时保留只读权限。请勿选择整个磁盘或用户主目录。</li>
                 <li>打开目录，等文件显示已索引。临时项目可设为「仅作工作目录」，它不会出现在日常检索里。</li>
               </ol>
               <div class="note-example">
-                <div><b>周五分享会.md</b><button type="button" class="requires-js" id="copy-note" aria-live="polite">复制示例</button></div>
-                <pre id="sample-text"># 周五分享会
+                <div><b>问答实验.md</b><button type="button" class="requires-js" id="copy-note" aria-live="polite">复制示例</button></div>
+                <pre id="sample-text"># 问答实验（演示数据）
 
-## 地点和时间
-周五下午的分享会改到图书馆三楼报告厅，东门进。
-13:30 开始签到，14:00 正式开始。
+## 同一模型，20 道退款问题
+整本手册答对 12 题，按问题检索答对 17 题。
+剩下 3 题都引用了旧版手册的 7 天条款。
 
-## 设备
-会场提供 HDMI 线和无线翻页笔。
-自带电脑和转接头，演示文稿另存一份 PDF 备用。</pre>
+## 复盘
+这家示例商店的新版手册把退款期限改为 14 天。
+下一轮只保留生效版本，重测那 3 题。尚无结果。</pre>
               </div>
             </article>
             <article id="ask">
-              <h3>答案里提到的时间，原文怎么写？</h3>
+              <h3>多答对了几题？从哪儿看出来的？</h3>
               <ol>
-                <li>选中「工作笔记」旁的「用于对话」。检查输入框下的范围，打开「仅知识库」，这样资料不足时更容易发现。</li>
-                <li>问「周五的分享会改到哪里了？几点签到？请给出处。」点击回答里的引用角标，右侧切到「证据」，对照文件名和行号。</li>
-                <li>核对第 4、5 行。地点是图书馆三楼报告厅，13:30 签到，14:00 开始。继续问「要自己带翻页笔吗？」看看能否定位到设备一节。</li>
+                <li>选中「技术交流会」旁的「用于对话」。检查输入框下的范围，打开「仅知识库」，这样资料不足时更容易发现。</li>
+                <li>问「同样的 20 道题，按需检索有帮助吗？请给出处。」点击回答里的引用角标，右侧切到「证据」，对照文件名和行号。</li>
+                <li>核对第 4、5 行。答对的题数从 12 增至 17，剩下 3 题都引用了旧版。追问「筛掉旧版以后呢？」笔记只写了重测计划，不能据此断定会答对。</li>
               </ol>
-              <p class="tip">查不到时，在「设置 → 模型与 RAG → 召回测试」搜「签到」，先确认原文能被检索到。切回「全部知识库」即可扩大范围。</p>
+              <p class="tip">查不到时，在「设置 → 模型与 RAG → 召回测试」搜「退款」，先确认原文能被检索到。切回「全部知识库」即可扩大范围。</p>
               <figure>
-                <a href="./media/workbench.webp" target="_blank" rel="noopener"><img src="./media/workbench.webp" width="1800" height="1125" loading="lazy" alt="点选引用后，右侧展示周五分享会通知与会务邮件"></a>
-                <figcaption>演示对话还加入了一封会务邮件，第二轮能同时引用两份资料。</figcaption>
+                <a href="./media/workbench.webp" target="_blank" rel="noopener"><img src="./media/workbench.webp" width="1800" height="1125" loading="lazy" alt="工作台右侧可核对问答实验与版本记录"></a>
+                <figcaption>演示工作区另有版本记录。把引用与实验笔记对照，区分实测结果和猜想。</figcaption>
               </figure>
             </article>
             <article id="memory">
               <h3>把常说的话留给下一次</h3>
               <ol>
-                <li>打开左侧「用户画像 → 添加偏好」。比如写「按时间列行程，最后单独列出要随身带的东西」，选择适用场景。只在工作中用的习惯可以限定到工作区。</li>
+                <li>打开左侧「用户画像 → 添加偏好」。比如写「技术分享先讲一个失败案例，再解释原理」，选择适用场景。只在工作中用的习惯可以限定到工作区。</li>
                 <li>在「待审建议」里看依据，合适就确认，不准确就编辑或忽略。外部 Agent 提出的偏好也要先经过审核。</li>
-                <li>新建对话，试着问「帮我准备周五的出门清单」。这次想换格式，直接在问题里说明。长期习惯变了，可以编辑或删除已生效的条目。</li>
+                <li>新建对话，试着问「帮我准备十分钟的 Agent 技术分享」。这次想换格式，直接在问题里说明。长期习惯变了，可以编辑或删除已生效的条目。</li>
               </ol>
               <figure>
                 <a href="./media/profile-dark.webp" target="_blank" rel="noopener"><img src="./media/profile-dark.webp" width="1800" height="1125" loading="lazy" alt="深色外观下的用户画像区分了生效偏好和待审建议"></a>
-                <figcaption>示例画像 · 会议纪要、出行清单和核对资料的习惯</figcaption>
+                <figcaption>示例画像 · 查看技术分享的偏好和待审建议</figcaption>
               </figure>
             </article>
             <article id="agents">
@@ -290,9 +317,9 @@
               <ol>
                 <li>进入「设置 → 跨端接入 → 本机接入」，重新扫描，选择信任的客户端，例如 OpenCode 或 Codex CLI。首次可以先选「只读偏好」，需要查笔记时再选「知识库与工具」。</li>
                 <li>预览技能和 MCP 配置的变化，核对目标文件后点「一键接入」。若有冲突，查看跳过的项目，在「手动配置」中按提示合并。</li>
-                <li>重启客户端并新建会话。问「按我的习惯列一份出行清单」，检查有没有调用 Savalet。已接入知识库时可以再问具体的分享会地点和出处。</li>
+                <li>重启客户端并新建会话。问「下个月要讲一次 Agent 问答实验，帮我起草开场」，检查有没有调用 Savalet。已接入知识库时可以再问那三道错题用了哪版手册。</li>
               </ol>
-              <p class="tip">临时协作可用「导出简报」。选好场景和知识范围，点「查看简报正文」，核对之后复制或下载 Markdown。简报是当时的快照。</p>
+              <p class="tip">在 WorkBuddy、Mavis 等客户端也可以粘贴「导出简报」的内容。选好场景和知识范围，点「查看简报正文」，核对之后复制或下载 Markdown。简报是当时的快照。</p>
               <figure>
                 <a href="./media/agent.webp" target="_blank" rel="noopener"><img src="./media/agent.webp" width="1800" height="1125" loading="lazy" alt="跨端接入中的简报预览，所选范围仅包含协作偏好"></a>
                 <figcaption>导出前可以先看到会交给另一个 Agent 的内容。</figcaption>
@@ -301,16 +328,17 @@
             <article id="read">
               <h3>从发现一篇文章到存成笔记</h3>
               <ol>
-                <li>打开「发现」，添加自己关心的主题，例如「演示排版」或「信息可视化」，选择技术博客、Hacker News 或 arXiv 等来源。删除不感兴趣的主题，刷新后按标题、作者或关键词找资料。</li>
+                <li>打开「发现」，添加自己关心的主题，例如「长上下文」或「Agent 工程」，选择技术博客、Hacker News 或 arXiv 等来源。删除不感兴趣的主题，刷新后按标题、作者或关键词找资料。</li>
                 <li>选中条目后，按 <kbd>O</kbd> 看原文，<kbd>S</kbd> 收藏，<kbd>T</kbd> 翻译。首次使用离线翻译时，按提示准备语言包，之后可以在本机读英文标题和摘要的译文。</li>
-                <li>想留下一篇博客时，可以让当前模型归纳。检查标题、内容与来源，指定一个可写且参与索引的私人工作区，核对文件名后确认入库。</li>
+                <li>启用「本地笔记」插件，给「技术交流会」目录写入权限并启用索引。为论文点「存为笔记」，或为支持的博客点「AI 总结」。检查正文、来源和位置，再点「确认保存并入库」。</li>
               </ol>
               <p class="tip">收藏只是给条目做标记。想在知识库里问到它，需要把内容保存成笔记并完成索引。用云端模型归纳时，相关正文会发给服务商。</p>
             </article>
             <article id="tools">
-              <h3>从问一句到保存一份清单</h3>
+              <h3>把试讲稿和新习惯分开存</h3>
               <ol>
-                <li>在「设置 → 官方插件」启用「本地笔记」，单独给目标文件夹写入权限。在 Work 选好范围并保留「写入前确认」，试试「把出门清单存为分享会准备.md」。核对路径和变更再批准。</li>
+                <li>在「设置 → 官方插件」启用「本地笔记」，单独给目标文件夹写入权限。在 Work 选好范围并保留「写入前确认」，试试「把失败案例、20 题的对照和验证计划写进试讲稿.md」。核对路径和变更再批准。</li>
+                <li>试讲后在「用户画像」确认或手动添加「以后每条技术结论配一个反例」。十分钟的时限只写进本次提问。外部 Agent 的修改不会自动成为长期偏好。</li>
                 <li>启用「桌面悬浮窗」后，点胶囊快问，选择「转为笔记」再编辑。拖入文件时检查提取的正文与保存位置。隐藏后右键托盘图标，选「显示悬浮窗」。</li>
                 <li>想在项目里运行本机 CLI，可启用终端插件，从「终端」选文件夹，再开标签。终端由你直接操作。结束会话后可以停用或卸载插件，之后还能装回。</li>
               </ol>
@@ -378,11 +406,12 @@
             </details>
             <details>
               <summary>接入后，为什么另一个 Agent 没用我的偏好？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
-              <p>先确认偏好已经生效、场景匹配，再检查客户端是否重启、对应工具是否加载。工具是否调用由客户端决定。「只读偏好」也无法读取会议通知。排查时可以直接让它查询一次 Savalet，或导出简报核对内容。</p>
+              <p>先确认偏好已经生效、场景匹配，再检查客户端是否重启、对应工具是否加载。工具是否调用由客户端决定。「只读偏好」也无法读取实验笔记。排查时可以直接让它查询一次 Savalet，或导出简报核对内容。</p>
             </details>
             <details>
               <summary>怎么下载和更新？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
               <p>在下方选择系统与处理器。只有公开版本中实际附带的安装包才会显示下载链接。Windows 安装版可在「设置 → 关于」检查正式版更新。预发布版、macOS 和 Linux 请按发布说明手动安装。升级前建议备份。</p>
+              <p>0.2.0 Beta 的 Windows 安装包有应用更新签名，未使用 Authenticode 签名。macOS 包使用临时签名，尚未通过 Apple 公证。系统可能显示警告或阻止打开，请先核对发布页的 SHA256SUMS。</p>
             </details>
             <details>
               <summary>早期 Windows 内测版检查不到更新怎么办？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
@@ -394,7 +423,7 @@
             </details>
             <details>
               <summary>Savalet 这个名字是怎么来的？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
-              <p>它由 Savoir（知识）和 Valet（贴身管家）组成。中文名「知侍」与「知识」同音。</p>
+              <p>它由 Savoir（知识）和 Valet（贴身管家）组成。中文名「知侍」谐音「知识」。</p>
             </details>
           </div>
         </div>
@@ -450,6 +479,7 @@
         <small>作者 <a href="https://github.com/InfiniteScope">InfiniteScope</a></small>
         <a href="mailto:Kzxia001@gmail.com">Kzxia001@gmail.com</a>
         <a href="https://infinitescope.site/">个人博客</a>
+        <a href="https://github.com/InfiniteScope/Savalet/blob/main/LICENSE">Apache-2.0</a>
       </div>
       <a href="#intro" class="back">回到顶部<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
     </div>

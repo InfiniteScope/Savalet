@@ -10,6 +10,6 @@
 
 ## 桌面实机截图
 
-[首次模型配置](public/media/model-setup.webp)、[工作台](public/media/workbench.webp)、[用户画像](public/media/profile-dark.webp)、[简报导出](public/media/agent.webp)均在 Windows 调试版的 Tauri WebView2 中拍摄，1800 × 1125，供首页教程使用，其中三张同时用于仓库 README。使用隔离目录中的虚构通知和会务邮件、预置示例对话及手动添加的偏好。原文由本机 Rust 服务索引并检索，简报为工作台实际生成。示例回答不用于评测模型效果。
+[首次模型配置](public/media/model-setup.webp)取自 Windows 调试版的 Tauri WebView2。[工作台](public/media/workbench.webp)、[用户画像](public/media/profile-dark.webp)和[简报导出](public/media/agent.webp)来自 Windows 0.2.0 安装包内的服务与界面，在 Edge 中以 1800 × 1125 拍摄。使用独立的演示工作区，实验记录、对话和偏好均为示例，简报由工作台生成。示例回答及题数不用于评测产品效果。
 
 更新时使用独立数据目录及 WebView 配置，核对界面无私人路径、真实笔记、密钥和机器标识。用浏览器调试接口直接捕获 WebP，避免上传工作台所在整张屏幕或调试日志。

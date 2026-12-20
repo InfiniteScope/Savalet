@@ -573,7 +573,15 @@ h3 {
 .reading { margin-block: 1em; min-height: 6.6em; }
 .reading h4 { font-size: 1.23em; }
 .reading p { margin-top: .4em; color: #384643; line-height: 1.8; }
-.read-actions span:first-child { font-size: .85em; color: var(--muted); }
+.reading a { display: inline-block; margin-top: 12px; color: var(--jade); text-decoration: underline; text-underline-offset: 4px; font-size: .9em; }
+.read-actions { flex-wrap: wrap; }
+.read-actions #translate { background: transparent; color: var(--jade); box-shadow: inset 0 0 0 1px; }
+.read-actions #translate:hover { color: var(--ink); }
+.small-button[aria-pressed="true"] { background: var(--ink); }
+.result-line { margin-top: 16px; line-height: 1.8; color: #384643; overflow-wrap: anywhere; }
+.sample .sample-note { color: #596661; margin-top: 8px; }
+.outline { padding: 16px 0; list-style: none; line-height: 1.8; border-bottom: 1px solid var(--rule); }
+.outline li + li { margin-top: 8px; }
 .exchange { margin-block: 20px; line-height: 1.95; }
 .exchange h4 { font-size: 1.04em; margin-bottom: .5em; }
 .cite {
@@ -772,8 +780,8 @@ footer .brand img:nth-child(2) { filter: brightness(0) invert(1); }
   .scene-intro p { margin-top: 15px; }
   .choices {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 12px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
     margin-block: 24px 28px;
     border-bottom: none;
   }
@@ -865,6 +873,7 @@ footer .brand img:nth-child(2) { filter: brightness(0) invert(1); }
   .author { order: 1; width: 100%; font-size: 13px; }
 }
 @media (max-width: 630px) {
+  .choices .mono { display: none; }
   .chapters { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 14px; }
   .chapters a { font-size: 14px; }
   .manual { font-size: 15px; }
@@ -904,9 +913,8 @@ footer .brand img:nth-child(2) { filter: brightness(0) invert(1); }
   .scene > p { margin-top: .6em; }
   .scene:not(#citations) > p span { display: inline; }
   .choices { margin-block: 18px; }
-  .choices { gap: 9px; }
+  .choices { gap: 6px; }
   .choices a { font-size: 15px; gap: .5em; }
-  .choices .mono { font-size: 11px; }
   .sample { margin-top: 22px; padding: 0 17px 20px; font-size: 14px; }
   .sample-header { padding-block: 14px; }
   .sample-header span { gap: 7px; }
@@ -932,7 +940,6 @@ footer .brand img:nth-child(2) { filter: brightness(0) invert(1); }
   .action { padding-inline: 14px; gap: .95em; font-size: 14px; }
   .hero-actions { gap: 12px; }
   .choices a { justify-content: center; font-size: 14px; }
-  .choices .mono { display: none; }
   .hero-copy p { font-size: 14px; }
 }
 @media (max-width: 345px) {

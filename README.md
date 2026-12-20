@@ -5,8 +5,10 @@
   </picture>
 </p>
 <h1 align="center">Savalet 知侍</h1>
-<p align="center"><strong>本地优先的个人知识管家，让不同的 Agent 用得上同一份笔记和偏好。</strong></p>
+<p align="center"><strong>Savoir（知识）与 Valet（贴身管家），合在一起就是 Savalet。</strong><br>
+「知侍」谐音「知识」。它在本机整理你的资料和偏好，让你换个 Agent 也能接着工作。</p>
 <p align="center">
+  <a href="LICENSE"><img alt="Apache-2.0 许可证" src="assets/brand/badges/license.svg"></a>
   <a href="docs/core.md"><img alt="核心 Rust" src="assets/brand/badges/core.svg"></a>
   <a href="apps/desktop/README.md"><img alt="桌面 Tauri 2" src="assets/brand/badges/desktop.svg"></a>
   <a href="skills/savalet-context/SKILL.md"><img alt="Agent 接入 MCP 和 CLI" src="assets/brand/badges/agents.svg"></a>
@@ -19,13 +21,20 @@
   <a href="docs/README.md">开发文档</a>
 </p>
 
-**“周五的分享会改到哪里了？我要上台演示，帮我列份清单。”**
+## 下个月的技术交流会，你有十分钟
 
-知侍可以从本机的通知里找到新会场，再从会务邮件里查到投影比例和试设备的时间。点开回答中的引用，就能核对文件名、行号和原文。你习惯把随身物品单独列出来？确认这条偏好后，接入的其他 Agent 也可以按需读取它。
+**「手册都给了，Agent 怎么还答错退款期限？」**
 
-[![Windows 桌面工作台，左侧为历史对话，右侧为回答所引用的通知与邮件](apps/site/public/media/workbench.webp)](https://savalet.infinitescope.site/#ask)
+这次你想分享自己做 Agent 问答的心得。新版手册明明写着 14 天，Agent 却一口咬定是 7 天。问题出在上下文太长，还是它读错了版本？
 
-*Windows 桌面实机截图，使用隔离的示例文件、演示对话和偏好。可以在[交互示例](https://savalet.infinitescope.site/#scenes)里试着核对通知。*
+1. **沿用你的讲法。** 知侍从以往几次改稿中提炼出「技术分享先讲失败案例，再讲原理」。确认后，接入的 Codex 可以按需读取这条偏好。用 WorkBuddy 或 Mavis 时，也能直接带上导出的 Markdown 简报。
+2. **找到能解释现象的资料。** 在「发现」追踪长上下文和 Agent 工程，读 [Lost in the Middle](https://arxiv.org/abs/2307.03172) 和 [Anthropic 的上下文工程文章](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)。把有用的内容存成带出处的笔记，确认入库。
+3. **讲清自己的发现。** 请 Codex 根据入库笔记和自己的实验记录写提纲。同一个模型做 20 道题，读整本手册答对 12 题，按需检索答对 17 题。点开引用，剩下三题都用了旧版条款。你决定现场演示如何筛选版本。
+4. **留给下次。** 试讲后，你希望以后每条结论都带一个反例。确认这条新偏好，十分钟的时限则只留在这次任务里。
+
+[![Windows 工作台中核对 Agent 问答实验的结果和失败案例](apps/site/public/media/workbench.webp)](https://savalet.infinitescope.site/#ask)
+
+*Windows 实机截图，使用隔离的演示对话与资料。场景中的数字仅供练习，并非产品评测。[试试完整准备过程](https://savalet.infinitescope.site/#scenes)*
 
 ## 一份资料，多种用法
 
@@ -49,11 +58,11 @@
 | 平台 | 架构 | 安装方式 |
 | --- | --- | --- |
 | [Windows](https://savalet.infinitescope.site/#windows) | x64 | 运行 EXE，支持[正式版应用内更新](docs/windows-release.md) |
-| [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon、Intel | 打开 DMG，拖入「应用程序」 |
+| [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon、Intel | 打开 DMG，拖入「应用程序」。[公测签名说明](docs/desktop-platforms.md#构建与分发) |
 | [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64、ARM64 | 用系统软件安装器打开 DEB |
 
 1. 在「设置 → 模型与 RAG」选择本地或云端对话模型，测试并启用。向量与重排模型可稍后配置。
-2. 在右侧「知识库」添加一个文件夹，等索引完成。手边没材料可以[复制示例通知](https://savalet.infinitescope.site/#library)。
+2. 在右侧「知识库」添加一个文件夹，等索引完成。手边没材料可以[复制实验笔记](https://savalet.infinitescope.site/#library)。
 3. 选择「用于对话」，问一个能从文件中核实的问题。点引用查看原文，或[把资料接给常用的 Agent](skills/savalet-context/SKILL.md)。
 
 ## 从源码运行
@@ -73,4 +82,4 @@ pnpm start
 
 ---
 
-Savalet 取自 *Savoir*（知识）和 *Valet*（贴身管家）。作者 [InfiniteScope](https://github.com/InfiniteScope) · [博客](https://infinitescope.site/) · [Kzxia001@gmail.com](mailto:Kzxia001@gmail.com)
+[Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · 作者 [InfiniteScope](https://github.com/InfiniteScope) · [博客](https://infinitescope.site/) · [Kzxia001@gmail.com](mailto:Kzxia001@gmail.com)

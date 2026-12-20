@@ -195,18 +195,59 @@ function initExamples() {
   const accept = $('#accept');
   const preference = $('#preference');
   const pending = preference.textContent;
+  const remember = $('#remember');
+  const save = $('#save-reading');
+  const notes = new Set();
+  function updateTalk() {
+    const habits = [];
+    const prior = accept.getAttribute('aria-pressed') === 'true';
+    const keep = remember.getAttribute('aria-pressed') === 'true';
+    if (prior) habits.push(preference.textContent);
+    if (keep) habits.push($('#recap q').textContent);
+    $('#opening').textContent = prior
+      ? '开场 · 新版写着 14 天，为什么 Agent 坚持说 7 天？'
+      : '开场 · 比较整本手册与按需检索。';
+    $('#research').hidden = !notes.size;
+    $('#research').textContent = notes.size ? '资料 · ' + [...notes].join('、') + '。' : '';
+    $('#next-brief').textContent = habits.join('') + (keep ? '' : '新建议待确认。');
+  }
+  remember.addEventListener('click', () => {
+    const keep = remember.getAttribute('aria-pressed') !== 'true';
+    remember.setAttribute('aria-pressed', String(keep));
+    remember.textContent = keep ? '撤销确认' : '记住这个习惯';
+    updateTalk();
+    revealResult($('#next-brief'));
+  });
   accept.addEventListener('click', () => {
     const accepted = preference.classList.toggle('accepted');
     preference.textContent = accepted ? $('.suggestion q').textContent : pending;
     accept.classList.toggle('revert', accepted);
     accept.querySelector('span').textContent = accepted ? '撤销确认' : '确认偏好';
     accept.querySelector('use').setAttribute('href', accepted ? '#arrow' : '#check');
+    accept.setAttribute('aria-pressed', String(accepted));
+    updateTalk();
     revealResult(preference);
   });
 
   const topics = [...document.querySelectorAll('.topics button')];
   const translate = $('#translate');
   let translated = false;
+  function showNote() {
+    const { note } = $('#reading > div:not([hidden])').dataset;
+    const saved = notes.has(note);
+    save.setAttribute('aria-pressed', String(saved));
+    save.textContent = saved ? '移出示例库' : '存入示例库';
+    $('#saved-note').textContent = (saved ? '已入库' : '保存位置') + ' · 技术交流会 / ' + note + '.md';
+  }
+  save.addEventListener('click', () => {
+    const { note } = $('#reading > div:not([hidden])').dataset;
+    if (notes.has(note)) notes.delete(note);
+    else notes.add(note);
+    showNote();
+    updateTalk();
+    revealResult($('#saved-note'));
+  });
+  showNote();
   function showReading(topic) {
     topics.forEach(button => {
       const entry = document.getElementById(button.getAttribute('aria-controls'));
@@ -215,6 +256,7 @@ function initExamples() {
       entry.querySelector('[lang="en"]').hidden = translated;
       entry.querySelector('[lang="zh-CN"]').hidden = !translated;
     });
+    showNote();
     translate.querySelector('span').textContent = translated ? '查看原文' : '查看译文';
   }
   topics.forEach(button => button.addEventListener('click', () => {

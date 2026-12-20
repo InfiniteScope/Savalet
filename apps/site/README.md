@@ -14,7 +14,7 @@ python -m http.server --bind 127.0.0.1 --directory apps/site/public 49437
 
 | 文件 | 维护内容 |
 | --- | --- |
-| [public/index.html](public/index.html) | 分享会示例、8 节教程、常见问题、下载区与联系方式 |
+| [public/index.html](public/index.html) | 技术交流会示例、8 节教程、常见问题、下载区与联系方式 |
 | [public/site.css](public/site.css) | 版式、图层对位、响应式布局、扫描切换、减少动态效果 |
 | [public/site.js](public/site.js) | 导航、键盘操作、场景与教程切换、按实际附件开放下载 |
 | [public/media/](public/media/) | 自包含的 WebP 和 SVG。替换装置图时请同时核对两种视图 |
@@ -55,7 +55,7 @@ python -m http.server --bind 127.0.0.1 --directory apps/site/public 49437
 
 - 本地个人知识管家定位与命名来自[仓库说明](../../README.md)。[核心服务](../../docs/core.md)和[外部 Agent 接入](../../skills/savalet-context/SKILL.md)说明了索引、简报和授权范围。
 - 偏好审核、兴趣匹配和离线翻译依据[发现与记忆](../../docs/discovery.md)。文档和行号引用依据[接口约定](../../docs/init/interface-contracts.md)。[公测准备](../../docs/desktop-beta.md)和[Windows 发布指南](../../docs/windows-release.md)用于核对状态及平台。
-- 周五分享会、会务通知、偏好、英中文章与行号均为本站编写的虚构演示。切换主题或译文只展示预写示例，确认偏好只更新当前示例简报。刷新后重置，不保存用户数据。
+- 技术交流会的偏好、问答记录、题数与行号均为演示。论文和技术文章链接到原文，英中文摘为本站概括。确认偏好和保存资料会改变试讲提纲，只有确认过的习惯进入下一次简报。所有交互刷新后重置。
 - 主视觉把知侍比作一台档案阅读装置。玻璃盖的 S 标记和导航图标来自[官方品牌母版](../../assets/brand/README.md)，两版矢量图独立复制到站内。站点字标、工程标线、等高线与纸纹单独绘制，装置、线稿和远山的来源见[图像记录](ARTWORK.md)。五张参考图只用于风格研究。
 
 ## 验收

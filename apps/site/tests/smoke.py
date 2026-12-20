@@ -100,9 +100,11 @@ def check_document(page):
           const href = a.getAttribute('href');
           return href.startsWith('#') ? ids.includes(a.hash.slice(1)) :
             ['./media/workbench.webp', './media/agent.webp', './media/profile-dark.webp', './media/model-setup.webp',
+              'https://arxiv.org/abs/2307.03172', 'https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents',
               'https://infinitescope.site/', 'mailto:Kzxia001@gmail.com',
               'https://github.com/InfiniteScope', 'https://github.com/InfiniteScope/Savalet',
-              'https://github.com/InfiniteScope/Savalet/releases'].includes(href) ||
+              'https://github.com/InfiniteScope/Savalet/releases',
+              'https://github.com/InfiniteScope/Savalet/blob/main/LICENSE'].includes(href) ||
             (a.hasAttribute('data-build') && href.startsWith('https://github.com/InfiniteScope/Savalet/releases/download/'));
         }) &&
         [...document.images].every(i => (i.loading === 'lazy' || (i.complete && i.naturalWidth > 0)) && i.hasAttribute('alt')) &&
@@ -131,19 +133,37 @@ def check_desktop(page, url, snapshot):
     page.locator(".action").click()
     expect(page.locator('#choose-sharing')).to_have_attribute("aria-selected", "true")
     page.locator("#accept").click()
-    expect(page.locator('#preference')).to_have_text(page.locator('q').inner_text())
+    expect(page.locator('#preference')).to_have_text(page.locator('#sharing q').inner_text())
+    expect(page.locator("#opening")).to_contain_text("14 天")
     page.locator("#accept").click()
     expect(page.locator('#preference')).to_contain_text("暂不加入")
+    expect(page.locator("#opening")).not_to_contain_text("14 天")
+    page.locator("#accept").click()
     page.locator("#choose-sharing").press("ArrowDown")
     expect(page.locator('#choose-discovery')).to_be_focused()
-    expect(page.locator("#slides")).to_be_visible()
+    expect(page.locator("#context")).to_be_visible()
     page.locator("#translate").click()
-    expect(page.locator("#slides h4:visible")).to_contain_text("最后一排")
+    expect(page.locator("#context h4:visible")).to_contain_text("长文本中间")
     page.locator(".topics button").last.click()
-    expect(page.locator("#images h4:visible")).to_contain_text("图片压缩")
+    expect(page.locator("#engineering h4:visible")).to_contain_text("怎样为 Agent")
     page.locator("#translate").click()
-    expect(page.locator("#images h4:visible")).to_contain_text("Image Compression")
+    expect(page.locator("#engineering h4:visible")).to_contain_text("Effective context")
+    page.locator("#save-reading").click()
+    expect(page.locator("#saved-note")).to_contain_text("已入库")
+    page.locator("#save-reading").click()
+    expect(page.locator("#research")).to_have_attribute("hidden", "")
+    page.locator("#save-reading").click()
+    page.locator(".topics button").first.click()
+    expect(page.locator("#save-reading")).to_have_attribute("aria-pressed", "false")
     page.locator("#choose-discovery").press("End")
+    expect(page.locator("#research")).to_contain_text("按需检索与上下文工程")
+    page.locator("#remember").click()
+    expect(page.locator("#next-brief")).to_contain_text("反例")
+    expect(page.locator("#next-brief")).not_to_contain_text("十分钟")
+    expect(page.locator(".outline")).to_contain_text("答对 17 题")
+    page.locator("#remember").click()
+    expect(page.locator("#next-brief")).not_to_contain_text("反例")
+    page.locator("#choose-recap").press("ArrowUp")
     page.locator(".cite").last.click()
     expect(page.locator(".marked")).to_have_id("line-5")
     page.mouse.move(0, 0)
@@ -159,7 +179,7 @@ def check_desktop(page, url, snapshot):
     # Exercise selection fallback without writing to the user's clipboard.
     page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: undefined})")
     page.locator('#copy-note').click()
-    assert '13:30' in page.evaluate('getSelection().toString()')
+    assert '按问题检索答对 17 题' in page.evaluate('getSelection().toString()')
     for chapter in page.locator(".chapters a").all():
         chapter.click()
         expect(page.locator('.manual article:visible')).to_have_id(chapter.get_attribute('href')[1:])
@@ -173,9 +193,11 @@ def check_desktop(page, url, snapshot):
     page.locator("nav a[href='#faq']").click()
     for item in page.locator("details").all():
         item.locator("summary").press("Enter")
-        expect(item.locator("p")).to_be_visible()
+        for paragraph in item.locator("p").all():
+            expect(paragraph).to_be_visible()
         item.locator("summary").press("Space")
-        expect(item.locator("p")).to_be_hidden()
+        for paragraph in item.locator("p").all():
+            expect(paragraph).to_be_hidden()
     page.locator(".beta-link").click()
     expect(page.locator("#beta-title")).to_be_in_viewport()
     page.locator(".back").click()
@@ -308,7 +330,7 @@ def run(browser, url, screenshots):
         check_catalog(browser, url)
     basic.goto(url)
     expect(basic.locator(".manual article:visible")).to_have_count(8)
-    expect(basic.locator(".scene:visible")).to_have_count(3)
+    expect(basic.locator(".scene:visible")).to_have_count(4)
     expect(basic.locator("button:visible")).to_have_count(0)
     basic.locator("summary").first.click()
     expect(basic.locator("details p").first).to_be_visible()
