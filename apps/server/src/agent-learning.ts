@@ -5,7 +5,7 @@ import { Worker } from "node:worker_threads";
 import type { RequestContext } from "@savalet/contracts";
 import { evaluatePolicy, type AuditTrail } from "@savalet/policy-core";
 import {
-  behaviorSuggestions, externalOptOut, externalPreference, observeStyle, safeExternalStatement,
+  behaviorSuggestions, externalOptOut, externalPreference, externalTurnStatement, observeStyle,
   type ConversationProfileSource, type ProgrammaticCandidate, type UpsertProfileInput, type UserProfileService,
 } from "@savalet/profile-user";
 import { readText, writeAtomic } from "./transfer-snapshot.ts";
@@ -34,7 +34,7 @@ export function localSuggestions(sessions: ConversationProfileSource[]) {
   const safe = sessions
     .filter(session => !session.turns.some(t => t.role === "user" && externalOptOut(t.text)))
     .map(session => ({ ...session, turns: session.turns.map(turn =>
-      turn.role === "assistant" || safeExternalStatement(turn.text.trim()) ? turn : { ...turn, text: "" }) }));
+      turn.role === "assistant" ? turn : { ...turn, text: externalTurnStatement(turn.text.trim()) }) }));
   const direct = new Set<string>();
   const ordered = safe.flatMap(s => s.turns).filter(t => t.role === "user" && t.text)
     .sort((a, b) => Date.parse(a.created_at!) - Date.parse(b.created_at!));

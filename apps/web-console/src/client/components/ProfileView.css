@@ -1,6 +1,40 @@
-.prof-inner {
-  container-type: inline-size;
+.prof-view {
+  container: profile / inline-size;
+  --prof-accent-line: color-mix(in srgb, var(--accent-teal) 28%, var(--line-subtle));
 }
+
+.prof-view .prof-stage-header { padding: 12px 18px; }
+.prof-stage-header .v2-stage-title { margin: 0; font-size: 16px; letter-spacing: -.01em; }
+.prof-stage-header .prof-privacy-pill { color: var(--ink-muted); border: none; background: transparent; padding: 0; }
+.prof-stage-header .prof-stage-actions .v2-ghost-pill { gap: 3px; }
+.prof-stage-header .prof-btn-sm { height: 30px; }
+.prof-view .v2-page-scroll { padding-top: 12px; scroll-padding-block-start: 144px; }
+.prof-inner { container-type: inline-size; }
+.prof-view .prof-menu { max-height: 65dvh; overflow: auto; }
+.prof-view .prof-btn-sm, .prof-view .prof-btn-xs { font-size: 12.5px; }
+.prof-view .prof-btn-xs { height: 28px; }
+.prof-view .v2-page-inner { padding-bottom: 24px; }
+.prof-inner #prof-panel:empty { display: none; }
+.prof-inner #prof-panel:focus:not(:focus-visible) { outline: none; }
+.prof-inner .prof-preview-head, .prof-inner .prof-edit-actions, .prof-inner .prof-ignored-row { flex-wrap: wrap; }
+.prof-inner .prof-ignored-actions { margin-left: auto; flex-wrap: wrap; }
+.prof-view .prof-card-tools { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+.prof-remove-confirm { display: flex; flex-wrap: wrap; gap: 4px; }
+.prof-view .prof-remove-confirm .prof-btn-xs { padding-inline: 7px; }
+.prof-inner .prof-ignored-text { overflow-wrap: anywhere; }
+.prof-inner .prof-quick {
+  gap: 12px;
+  padding: 16px 18px;
+  border-color: var(--prof-accent-line);
+}
+.prof-quick:focus-within { box-shadow: 0 0 0 3px var(--accent-teal-soft); }
+.prof-quick .prof-composer-title { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+.prof-composer-title svg { color: var(--accent-teal); flex: none; }
+.prof-quick .prof-textarea { min-height: 82px; padding: 12px 14px; font-size: 14px; background: var(--bg-panel); }
+.prof-quick .prof-textarea:focus { background: var(--bg-stage); }
+.prof-quick .prof-composer-foot { border-top: 1px solid var(--line-subtle); padding-top: 12px; }
+.prof-quick .prof-assurance { color: var(--ink-muted); font-size: 12px; }
+.prof-quick .prof-composer-foot .primary-btn { height: 32px; padding: 0 14px; }
 
 .prof-first-tip {
   display: grid;
@@ -93,7 +127,7 @@
   color: var(--accent-teal);
 }
 
-.prof-inner [id^="profile-entry-"]:focus {
+.prof-inner [id^="profile-entry-"]:focus-visible {
   outline: 2px solid var(--accent-teal);
   outline-offset: 2px;
 }
@@ -116,18 +150,83 @@
     width: 100%;
     justify-content: center;
   }
+}
 
-  .prof-quick .prof-alias-inputs {
-    grid-template-columns: minmax(0, 1fr);
+@container profile (max-width: 770px) {
+  .prof-stage-header .prof-privacy-pill span, .prof-stage-header .v2-ghost-pill span { display: none; }
+  .prof-stage-header .v2-ghost-pill { padding-inline: 6px; }
+  .prof-stage-header .prof-stage-actions { gap: 6px; }
+}
+
+@container profile (max-width: 640px) {
+  .prof-stage-header .prof-split-main span { display: none; }
+  .prof-view .prof-stage-header { padding-inline: 12px; }
+  .prof-stage-header .prof-split-main { padding-inline: 8px; }
+  .prof-view .v2-page-scroll { padding-inline: 16px; scroll-padding-block-start: 184px; }
+  .prof-stage-header .prof-menu { min-width: 0; width: min(246px, 73cqi); }
+  .prof-view .prof-btn-sm { font-size: 12px; }
+}
+
+@container profile (max-width: 460px) {
+  .prof-stage-header .prof-privacy-pill { display: none; }
+  .prof-stage-header .prof-stage-actions .v2-pop-wrap { position: static; }
+  .prof-stage-header .prof-stage-actions { position: relative; }
+  .prof-stage-header .prof-stage-actions .prof-menu { width: min(260px, 85cqi); }
+  .prof-view .v2-page-scroll { padding-inline: 12px; }
+  .prof-stage-header .prof-stage-actions .prof-add-cta { padding-inline: 7px; }
+  .prof-view .prof-card-tools .v2-icon-btn { min-width: 30px; height: 30px; }
+  .prof-stage-header .prof-stage-actions .prof-split-caret { padding-inline: 4px; }
+}
+
+@container profile (max-width: 374px) {
+  .prof-stage-header .prof-add-cta span { display: none; }
+  .prof-stage-header .prof-stage-actions { gap: 4px; }
+}
+
+@container (max-width: 548px) {
+  .prof-view-row { flex-wrap: wrap; gap: 4px; }
+  .prof-budget { display: none; }
+  .prof-tabs { justify-content: space-between; flex: 1; gap: 4px; }
+  .prof-tab { gap: 5px; font-size: 13px; }
+  .prof-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .prof-search-wrap { grid-column: 1 / -1; }
+  .prof-filters .select-input { font-size: 12px; }
+  .prof-view .prof-card, .prof-view .prof-quick { padding-inline: 12px; }
+  .prof-cat-head, .prof-draft-bar { padding-inline: 12px 4px; }
+  .prof-view .prof-entry-foot { align-items: flex-start; }
+  .prof-provenance { gap: 4px 7px; }
+  .prof-view .prof-draft-actions { gap: 4px; }
+  .prof-draft-actions .prof-btn-xs { font-size: 12px; padding-inline: 8px; }
+  .prof-inner .prof-alias-inputs { grid-template-columns: minmax(0, 1fr); }
+  .prof-alias-inputs .prof-alias-arrow { display: none; }
+}
+
+@container (max-width: 340px) {
+  .prof-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .prof-search-wrap { grid-column: auto; }
+  .prof-tab { font-size: 12px; gap: 3px; }
+  .prof-view .prof-tab-count { min-width: 15px; padding-inline: 3px; }
+}
+
+@container (min-width: 770px) {
+  .prof-term-grid:has(> .prof-card:nth-child(2)):not(:has(.prof-inline-editor)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .prof-term-grid:not(:has(.prof-inline-editor)) .prof-card:nth-child(2) { border-top: 0; }
+  .prof-term-grid:not(:has(.prof-inline-editor)) .prof-card:nth-child(even) { border-left: 1px solid var(--line-subtle); }
+  .prof-term-grid .prof-entry-foot { margin-top: auto; }
+}
 
-  .prof-quick .prof-alias-arrow {
-    display: none;
+@media (max-height: 620px) {
+  .prof-view .v2-page-scroll { scroll-padding-block-start: 12px; }
+  .prof-view .prof-bar { position: relative; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .prof-evidence-text, .prof-budget-note, .prof-quick, .prof-inline-editor {
+    animation: prof-enter .16s var(--ease);
   }
-
-  .prof-bar-right,
-  .prof-bar-left {
-    flex-wrap: wrap;
-    min-width: 0;
+  @keyframes prof-enter {
+    from { opacity: 0; transform: translateY(-3px); }
   }
 }

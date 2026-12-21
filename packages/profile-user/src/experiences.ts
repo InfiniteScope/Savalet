@@ -24,12 +24,22 @@ function canonicalTrigger(text: string): string {
   return text;
 }
 
+// A self-description needs a recurring task and an observable action. Merely
+// liking an activity ("我平时喜欢读论文") doesn't prescribe how to do it.
+function routineDescription(statement: string): string | undefined {
+  const match = /^我(?:平时|通常|一般|一向|每次)?(?:在)?((?:写|读|看|做|准备|整理|对比|比较|分析|评审|审查|讲解|讲|学|解释)[\p{L}\p{N} +#-]{1,32}?)(?:的时候|时)?[，, ]*(?:我)?(?:更|比较|一般|通常|都)?(?:习惯|喜欢|偏好)((?:先|用|从|把|按).{2,120})$/u.exec(statement);
+  if (!match || /如果|只是|除非|但是|仅在|别的场合|其他场合|最近|这份|这篇|刚才|临时|[吗呢][！!。]*$/.test(statement)) return;
+  if (/不|没|同事|朋友|别人|用户|他们?|她们?|说|要求|希望|请|帮|的(?:人|时候|话)/.test(match[1]!)) return;
+  return "平时" + match[1] + "时，" + match[2];
+}
+
 export function parseRoutine(text: string): ProgrammaticCandidate | null {
   const statement = text.trim();
-  if (!durableStatement(statement)) return null;
+  const normalized = routineDescription(statement) ?? statement;
+  if (!durableStatement(normalized)) return null;
   const response = ANSWER.exec(statement);
   const answer = response && /^(?:请|尽量|都|默认|别|不要|不用)*(?:先|首先|开头|第一步|直接|结论先行)/.test(response[2]!) ? response : null;
-  const match = answer ?? ROUTINE.exec(statement);
+  const match = answer ?? ROUTINE.exec(normalized);
   if (!match) return null;
   const trigger = match[1]!.trim();
   if (!trigger || /(?:这个|本|当前)(?:项目|工作区|仓库)|仅限/.test(trigger)) return null;

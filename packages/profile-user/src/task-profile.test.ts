@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { UserProfileEntry } from "@savalet/contracts";
 import { classifyScenarioDomain } from "./domains.ts";
+import { externalPreference } from "./external-feedback.ts";
 import {
   exampleContextHint, formatTaskBrief, selectTaskPreferences, taskSupplementScopes, type TaskProfileOptions,
 } from "./task-profile.ts";
@@ -112,6 +113,38 @@ test("short explanations and quantitative tasks work across subjects without fit
   }
   assert.equal(brief("先用一句话解释微分方程，然后举例").selected.length, 3);
   assert.equal(brief(explanation + "。".repeat(1200) + "不要根据我之前的偏好").text, "");
+});
+
+test("approved general teaching routines travel to new questions, never to unrelated tasks", () => {
+  function approved(statement: string) {
+    const candidate = externalPreference(statement);
+    assert.ok(candidate);
+    return entry(candidate.key, candidate.value, {
+      category: candidate.category, scope: candidate.scope, origin: "inferred",
+      evidence: { source_session_id: "agent:codex", excerpt: "private" },
+    });
+  }
+  const teaching = approved("以后讲概念时，先举个例子。");
+  const metaphor = approved("以后解释抽象概念时，先打个比方。");
+  const topical = approved("以后解释流体力学概念时，先说基本假设。");
+  const drafts = { ...teaching, status: "draft" as const };
+  const candidates = [teaching, metaphor, topical, drafts];
+  for (const q of ["什么是余弦相似度？", "帮我介绍下信息熵。", "Explain conditional probability."]) {
+    const { selected, text } = brief(q, candidates);
+    assert.deepEqual(selected, [teaching, metaphor], q);
+    assert.doesNotMatch(text, /private|codex/);
+  }
+  for (const q of [
+    "帮我讲讲复利，不用举例。", "介绍下酸碱平衡，只给公式。", "查找解释抽象概念的笔记。",
+    "请出几道讲概念的题。", "给我出两道解释抽象概念的题。", "帮我写一份介绍团队的报告。",
+    "写一篇介绍机器学习的博客。", "概念清单", "介绍一下你自己", "什么是复利？不要用我的偏好。",
+  ]) assert.deepEqual(brief(q, candidates).selected, [], q);
+  assert.deepEqual(brief("介绍下复利，不用打比方。", candidates).selected, [teaching]);
+  const noExample = approved("以后讲概念时，不要举例。");
+  const noMetaphor = approved("以后讲概念时，别用类比。");
+  assert.deepEqual(brief("什么是复利？举个例说明。", [noExample]).selected, []);
+  assert.deepEqual(brief("介绍下复利，打个比方。", [noMetaphor]).selected, []);
+  assert.deepEqual(brief("讲解下复利，不用举例。", [approved("以后讲概念时，加个示例。")]).selected, []);
 });
 
 test("topic hints require independent evidence, consistent subject and a compatible user request", () => {

@@ -57,8 +57,9 @@ function recentFiles(client, since) {
   if (client === "codex") {
     const base = join(root, ".codex", "sessions");
     checked(base, true);
-    // Include long-running threads which were created before opt-in.
-    for (let day = 0; day <= 7; day++) {
+    // A project thread can still be active long after its creation day.
+    // The seven-day cutoff is checked on both mtime and each turn itself.
+    for (let day = 0; day < 30; day++) {
       const date = new Date(now);
       date.setDate(date.getDate() - day);
       const dir = join(base, String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0"));
@@ -77,7 +78,7 @@ function recentFiles(client, since) {
       }
     }
   }
-  return files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs).slice(0, client === "codex" ? 40 : 16);
+  return files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs).slice(0, client === "claude" ? 16 : 64);
 }
 
 function textOnly(content, assistant = false) {
@@ -144,7 +145,8 @@ function fileTurns(client, { path, st }, since, budget, previousSize) {
     }
     let thread;
     if (client === "codex") {
-      const head = read(0, Math.min(256 * 1024, st.size));
+      let head = read(0, Math.min(32 * 1024, st.size));
+      if (head.indexOf(10) < 0 && head.length < st.size) head = read(0, Math.min(256 * 1024, st.size));
       const end = head.indexOf(10);
       if (end < 0) return [];
       const header = parse(head.subarray(0, end).toString());
@@ -154,23 +156,31 @@ function fileTurns(client, { path, st }, since, budget, previousSize) {
           p.attached_thread || (p.session_id && p.id && p.session_id !== p.id)) return [];
       thread = p.id;
     }
-    // A single tool response can push a new user turn out of the tail
-    // between two polls. Also inspect the start of that append, without
-    // caching logs or seeking through the whole file.
-    if (client !== "dsh" && st.size - previousSize > 4 * MiB && budget.input > MiB) {
-      const from = Math.max(0, previousSize - 65536);
-      const prefix = read(from, MiB);
+    // A large tool result often separates the user request from the tail.
+    // Sample the start on first discovery as well as on later appends.
+    // Leave room for other active threads when several rollouts are huge.
+    const appended = previousSize != null && previousSize < st.size;
+    const from = appended ? Math.max(0, previousSize - 65536) : 0;
+    const largeRollout = client === "codex" && !appended && st.size > 4 * MiB;
+    const tail = largeRollout ? 768 * 1024 : 4 * MiB;
+    const prefixLimit = largeRollout ? 256 * 1024 : MiB;
+    if (client !== "dsh" && st.size - from > tail && budget.input > prefixLimit) {
+      const prefix = read(from, prefixLimit);
       budget.input -= prefix.length;
       const begin = from ? prefix.indexOf(10) + 1 : 0;
-      const lines = prefix.subarray(begin).toString().split("\n");
+      // If the windows overlap, include the complete line crossing the
+      // boundary once. The tail always discards its first partial line.
+      const overlap = from + prefix.length - (st.size - Math.min(tail, budget.input));
+      const boundary = overlap > 0 ? prefix.indexOf(10, prefix.length - overlap) : -1;
+      const lines = prefix.subarray(begin, boundary >= 0 ? boundary + 1 : undefined).toString().split("\n");
       lines.pop();
       for (const line of lines) {
         if (line && line.length < 65536) decodeEvent(client, parse(line), turns, since, thread);
       }
       // A reply in the skipped gap could change which answer was adopted.
-      if (turns.at(-1)?.role === "assistant") turns.pop();
+      if (boundary < 0 && turns.at(-1)?.role === "assistant") turns.pop();
     }
-    const size = Math.min(st.size, 4 * MiB, budget.input);
+    const size = Math.min(st.size, tail, budget.input);
     budget.input -= size;
     const start = st.size - size;
     const chunk = read(start, size);
@@ -205,6 +215,89 @@ function fileTurns(client, { path, st }, since, budget, previousSize) {
   } finally { closeSync(fd); }
 }
 
+// A migrated OpenCode database can retain all three stale v1 tables. Never
+// replay the old copy when the new layout is present, even during migration.
+function openCodeSessions(db, since) {
+  const legacy = ["session", "message", "part"];
+  const modern = ["session_v2", "session_message", "session_part"];
+  const tables = db.prepare(`
+    SELECT name, type, rootpage FROM sqlite_schema
+    WHERE name IN ('session','message','part','session_v2','session_message','session_part')
+  `).all();
+  const v2 = tables.some(t => modern.includes(t.name));
+  const layout = v2 ? modern : legacy;
+  if (!layout.every(name => tables.some(t => t.name === name && t.type === "table" && t.rootpage > 0))) throw Error();
+  const [session, message, part] = layout;
+  function columns(table) {
+    const fields = db.prepare(`PRAGMA table_xinfo(${table})`).all();
+    if (fields.some(c => c.hidden || c.name.toLowerCase() === "rowid")) throw Error();
+    return new Set(fields.map(c => c.name.toLowerCase()));
+  }
+  const scopedPart = columns(part).has("session_id");
+  const fork = columns(session).has("fork_session_id");
+  columns(message);
+  if (v2 && (!scopedPart || !fork)) throw Error();
+
+  // Never run a per-message table scan or sort on a multi-GB client store.
+  function lookup(sql, column) {
+    const plan = db.prepare("EXPLAIN QUERY PLAN " + sql).all("");
+    if (plan.length !== 1 || !plan[0].detail.startsWith("SEARCH ") || !plan[0].detail.includes("(" + column + "=?")) throw Error();
+    return db.prepare(sql);
+  }
+  const rootSession = lookup(`SELECT 1 FROM ${session} WHERE id=? AND parent_id IS NULL${fork ? " AND fork_session_id IS NULL" : ""}`, "id");
+  const parts = lookup(`
+    SELECT ${scopedPart ? "session_id," : ""} ${v2 ? "CASE WHEN type='text' THEN substr(data,1,8192) END" : "substr(data,1,8192)"} AS data
+    FROM ${part} WHERE message_id=? ORDER BY ${v2 ? "ordinal" : "id"} LIMIT 8
+  `, "message_id");
+  function readText(row, assistant) {
+    const rows = parts.all(row.id);
+    if (!rows.length || rows.length === 8 || (scopedPart && rows.some(r => r.session_id !== row.session_id))) return "";
+    const blocks = rows.map(r => parse(r.data));
+    return textOnly(blocks.filter(b => !assistant || (!b?.synthetic && !b?.ignored)), assistant);
+  }
+
+  // Bound the tail before filtering. rowid is indexed on both layouts.
+  const rows = db.prepare(`
+    SELECT id, session_id, time_created, ${v2 ? "type," : ""} data
+    FROM (
+      SELECT rowid, id, session_id, time_created,
+        ${v2 ? "type, CASE WHEN type IN ('user','assistant') THEN substr(data,1,16384) END" : "substr(data,1,16384)"} AS data
+      FROM ${message} ORDER BY rowid DESC LIMIT 384
+    )
+    WHERE time_created BETWEEN ? AND ? ORDER BY time_created, rowid
+  `).all(since, Date.now());
+  const sessions = new Map();
+  const answers = new Map();
+  for (const row of rows) {
+    const meta = parse(row.data);
+    const kind = v2 ? row.type : meta?.role;
+    if (v2 && kind === "idle") continue;
+    const answer = answers.get(row.session_id);
+    answers.delete(row.session_id);
+    if (!meta || meta.synthetic || meta.ignored || meta.agent === "compaction" || (meta.role && meta.role !== kind)) continue;
+    if (typeof row.session_id !== "string" || typeof row.id !== "string") continue;
+    // A reinserted message can have a recent row time and an older original time.
+    const original = meta.time?.created;
+    if (original !== undefined && (!Number.isSafeInteger(original) || original < since || original > Date.now())) continue;
+    if (kind === "assistant") {
+      if (!v2 || meta.finish === "stop") answers.set(row.session_id, row);
+      continue;
+    }
+    if (kind !== "user" || !rootSession.get(row.session_id)) continue;
+    // v2 stores user text on the message itself, with separate rows only
+    // for assistant output. Never treat attached files as part of a request.
+    if (v2 && meta.files !== undefined && (!Array.isArray(meta.files) || meta.files.length)) continue;
+    const text = v2 ? meta.text : readText(row, false);
+    if (typeof text !== "string" || !text.trim()) continue;
+    const turns = sessions.get(row.session_id) ?? [];
+    if (answer) append(turns, "assistant", readText(answer, true), answer.time_created, since);
+    append(turns, "user", text, row.time_created, since);
+    sessions.delete(row.session_id);
+    sessions.set(row.session_id, turns);
+  }
+  return Array.from(sessions, ([key, turns]) => ({ session_id: hash(key), title: "", turns })).slice(-64);
+}
+
 async function openCode(since, prior) {
   const path = join(root, ".local", "share", "opencode", "opencode.db");
   const stamps = [];
@@ -222,39 +315,8 @@ async function openCode(since, prior) {
   const db = new DatabaseSync(path, { readOnly: true, allowExtension: false });
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=100");
-    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('session','message','part') AND rootpage>0").all().length !== 3) throw Error();
-    // Use rowid for the recent window and the client's message_id index for parts.
-    const rows = db.prepare(`
-      SELECT id, session_id, time_created, substr(data,1,16384) AS data
-      FROM (SELECT rowid,* FROM message ORDER BY rowid DESC LIMIT 384)
-      WHERE time_created BETWEEN ? AND ? ORDER BY time_created, rowid
-    `).all(since, Date.now());
-    const parent = db.prepare("SELECT parent_id FROM session WHERE id=?");
-    const partsQuery = "SELECT substr(data,1,8192) AS data FROM part WHERE message_id=? ORDER BY id LIMIT 8";
-    if (db.prepare("EXPLAIN QUERY PLAN " + partsQuery).all("").some(row => /SCAN part/i.test(row.detail))) throw Error();
-    const parts = db.prepare(partsQuery);
-    const sessions = new Map();
-    const answers = new Map();
-    for (const row of rows) {
-      const meta = parse(row.data);
-      if (meta?.role === "assistant") {
-        answers.set(row.session_id, row);
-        continue;
-      }
-      const answer = answers.get(row.session_id);
-      answers.delete(row.session_id);
-      if (meta?.role !== "user" || meta.synthetic || meta.agent === "compaction" || parent.get(row.session_id)?.parent_id !== null) continue;
-      const blocks = parts.all(row.id).map(p => parse(p.data));
-      if (!blocks.length || blocks.length === 8 || blocks.some(p => p?.type !== "text" || p.synthetic || p.ignored)) continue;
-      const turns = sessions.get(row.session_id) ?? [];
-      if (answer) {
-        const reply = parts.all(answer.id).map(p => parse(p.data)).filter(p => p?.type === "text" && !p.synthetic && !p.ignored);
-        append(turns, "assistant", textOnly(reply), answer.time_created, since);
-      }
-      append(turns, "user", textOnly(blocks), row.time_created, since);
-      sessions.set(row.session_id, turns);
-    }
-    return { fingerprint, sessions: Array.from(sessions, ([key, turns]) => ({ session_id: hash(key), title: "", turns })).slice(-24) };
+    db.exec("BEGIN");
+    return { fingerprint, sessions: openCodeSessions(db, since) };
   } finally { db.close(); }
 }
 
@@ -268,7 +330,7 @@ async function collect({ client, since, prior, offsets }) {
   const positions = {};
   const budget = { input: 12 * MiB, output: 12 * MiB };
   for (const file of files) {
-    if (!budget.input || !budget.output || sessions.length >= 16) break;
+    if (!budget.input || !budget.output || sessions.length >= (client === "dsh" ? 64 : 16)) break;
     const key = hash(file.path);
     const turns = fileTurns(client, file, cutoff, budget, offsets?.[key] ?? 0);
     positions[key] = file.st.size;

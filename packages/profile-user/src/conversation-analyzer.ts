@@ -741,7 +741,8 @@ export function analyzeConversationHistoryProgrammatically(
         const personal = parsePersonalStatement(text);
         if (personal) {
           // 不把项目内的选择回填到全局。已审核的做法也不能被旧会话重新改写。
-          if (personal.key.startsWith("routine_") || personal.key.startsWith("episode_") || personal.key === "answer_structure" ||
+          if (personal.key.startsWith("routine_") || personal.key.startsWith("episode_") ||
+              personal.key.startsWith("example_for_") || personal.key === "answer_structure" ||
               personal.key === "explanation_focus" || personal.key === "domain_communication_style") {
             const scopeKey = personal.scope + "::" + personal.key;
             const old = routines.get(scopeKey);

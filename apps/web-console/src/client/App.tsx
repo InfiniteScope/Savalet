@@ -845,11 +845,11 @@ export function App() {
     } catch (error) {
       if (!current()) return;
       if (authMode === "legacy") setLegacyOwner(false);
-      showToast(describeError(error, "读取用户画像失败"), "error");
+      showToast(describeError(error, language === "en" ? "Could not load your profile." : "读取用户画像失败"), "error");
     } finally {
       if (current()) setProfileLoading(false);
     }
-  }, [isOwner, authMode, showToast]);
+  }, [isOwner, authMode, language, showToast]);
 
   const {
     telemetryCount7d, setTelemetryCount7d, annotationStats, setAnnotationStats, draftProfileCount, refreshSidebar,
@@ -2498,14 +2498,16 @@ export function App() {
       try {
         await reviewProfile(entryId, action);
         await loadProfile();
-        showToast(action === "confirm" ? "偏好建议已采纳并生效。" : "已永久忽略，后续不再提示。");
+        showToast(language === "en"
+          ? (action === "confirm" ? "Preference accepted." : "Suggestion ignored.")
+          : (action === "confirm" ? "偏好建议已采纳并生效。" : "已永久忽略，后续不再提示。"));
       } catch (error) {
-        showToast(describeError(error, "画像审阅失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not review this suggestion." : "画像审阅失败"), "error");
       } finally {
         setReviewingId(null);
       }
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleUpdateProfileEntry = useCallback(
@@ -2514,23 +2516,22 @@ export function App() {
       try {
         await updateProfileEntry(entryId, patch);
         await loadProfile();
-        showToast(
-          patch.promote_to_explicit
-            ? "已转为手动设定，系统归纳将不再覆盖。"
-            : typeof patch.pinned === "boolean" && Object.keys(patch).length === 1
-              ? patch.pinned
-                ? "已置顶优先注入。"
-                : "已取消置顶。"
-              : "偏好已更新。",
-        );
+        const en = language === "en";
+        if (patch.promote_to_explicit) {
+          showToast(en ? "Saved as a manual preference." : "已转为手动偏好，自动归纳时保留原文。");
+        } else if (typeof patch.pinned === "boolean" && Object.keys(patch).length === 1) {
+          showToast(patch.pinned ? (en ? "Preference pinned." : "已置顶，优先使用。") : (en ? "Preference unpinned." : "已取消置顶。"));
+        } else {
+          showToast(en ? "Preference updated." : "偏好已更新。");
+        }
       } catch (error) {
-        showToast(describeError(error, "更新偏好失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not update this preference." : "更新偏好失败"), "error");
         throw error;
       } finally {
         setReviewingId(null);
       }
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleRestoreProfileEntry = useCallback(
@@ -2539,14 +2540,16 @@ export function App() {
       try {
         await restoreProfileEntry(entryId, targetStatus);
         await loadProfile();
-        showToast(targetStatus === "active" ? "已恢复为生效偏好。" : "已恢复至待审建议。");
+        showToast(language === "en"
+          ? (targetStatus === "active" ? "Preference restored." : "Restored for review.")
+          : (targetStatus === "active" ? "已恢复为生效偏好。" : "已恢复至待审建议。"));
       } catch (error) {
-        showToast(describeError(error, "恢复画像条目失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not restore this entry." : "恢复画像条目失败"), "error");
       } finally {
         setReviewingId(null);
       }
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleProfileHintAction = useCallback(
@@ -2577,14 +2580,14 @@ export function App() {
         await reviewProfile(hint.entry_id, action);
         clearHint();
         await loadProfile();
-        showToast(
-          action === "confirm" ? "已采纳该偏好并立即生效。" : "已永久忽略该建议，不再重复提示。",
-        );
+        showToast(language === "en"
+          ? (action === "confirm" ? "Preference accepted." : "Suggestion ignored.")
+          : (action === "confirm" ? "已采纳该偏好并立即生效。" : "已永久忽略该建议，不再重复提示。"));
       } catch (error) {
-        showToast(describeError(error, "处理偏好建议失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not review this suggestion." : "处理偏好建议失败"), "error");
       }
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleBatchReview = useCallback(
@@ -2595,18 +2598,17 @@ export function App() {
         const res = await reviewProfileBatch(entryIds, action);
         setProfileEntries(res.entries);
         await loadProfile();
-        showToast(
-          action === "confirm"
-            ? `已批量采纳 ${res.updated.length} 条偏好建议并生效。`
-            : `已批量永久忽略 ${res.updated.length} 条建议，后续不再提示。`,
-        );
+        const n = res.updated.length;
+        showToast(language === "en"
+          ? (action === "confirm" ? "Accepted suggestions · " + n : "Ignored suggestions · " + n)
+          : (action === "confirm" ? "已采纳 " + n + " 条建议。" : "已忽略 " + n + " 条建议，后续不再提示。"));
       } catch (error) {
-        showToast(describeError(error, "批量审阅失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not review the selected suggestions." : "批量审阅失败"), "error");
       } finally {
         setReviewingId(null);
       }
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleSynthesizeProfile = useCallback(
@@ -2619,23 +2621,21 @@ export function App() {
         const wsCount = res.scanned_workspaces ?? 0;
         const fileCount = res.scanned_files ?? 0;
         const sesCount = res.scanned_sessions ?? 0;
-        const modeLabel = mode === "hybrid" ? "程序化 + AI 润色" : "纯程序化（0 模型调用）";
-        if (res.created.length > 0) {
-          showToast(
-            `${modeLabel}扫描 ${wsCount} 个私有工作区（${fileCount} 份文档）与 ${sesCount} 段对话，归纳 ${res.created.length} 条偏好建议，请审阅确认。`,
-          );
-        } else {
-          showToast(
-            `已扫描 ${wsCount} 个私有工作区（${fileCount} 份文档）与 ${sesCount} 段对话，现有画像已覆盖最新发现。`,
-          );
-        }
+        const en = language === "en";
+        const count = res.created.length;
+        const scanned = en
+          ? `Scanned ${wsCount} workspaces, ${fileCount} documents and ${sesCount} conversations. `
+          : `已查看 ${wsCount} 个工作区的 ${fileCount} 份文档和 ${sesCount} 段对话。`;
+        showToast(scanned + (en
+          ? (count ? "New suggestions · " + count : "No new suggestions.")
+          : (count ? "有 " + count + " 条新建议待审阅。" : "没有新的偏好建议。")));
       } catch (error) {
-        showToast(describeError(error, "从知识库归纳画像失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not update your profile." : "从知识库归纳画像失败"), "error");
       } finally {
         setProfileSynthesizing(false);
       }
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleCopyAgentBrief = useCallback(
@@ -2646,21 +2646,22 @@ export function App() {
         const payload = await exportProfile(effectiveScope, false);
         const text = String(payload.markdown_snippet ?? "").trim();
         if (!text) {
-          showToast("这个场景还没有可分享的偏好。可以添加一条，或从线索中选定想沿用的做法。", "error");
+          showToast(language === "en" ? "No preferences to share for this scope."
+            : "这个场景还没有可分享的偏好。可以添加一条，或从线索中选定想沿用的做法。", "error");
           return false;
         }
         await navigator.clipboard.writeText(text);
         setExportPreview({ format: "markdown", text });
-        showToast("已复制协作偏好");
+        showToast(language === "en" ? "Profile brief copied." : "已复制协作偏好");
         return true;
       } catch (error) {
-        showToast(describeError(error, "复制 Agent 画像失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not copy the brief." : "复制 Agent 画像失败"), "error");
         return false;
       } finally {
         setExporting(false);
       }
     },
-    [exportScope, showToast],
+    [language, exportScope, showToast],
   );
 
   const handleCleanupLegacyProfileEntries = useCallback(
@@ -2672,14 +2673,14 @@ export function App() {
           await deleteProfileEntry(id);
         }
         await loadProfile();
-        showToast(`已清理 ${entryIds.length} 条早期误存记录。`);
+        showToast(language === "en" ? "Removed old entries · " + entryIds.length : `已清理 ${entryIds.length} 条早期误存记录。`);
       } catch (error) {
-        showToast(describeError(error, "清理旧记录失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not remove old entries." : "清理旧记录失败"), "error");
       } finally {
         setReviewingId(null);
       }
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleDeleteProfileEntry = useCallback(
@@ -2688,14 +2689,16 @@ export function App() {
       try {
         await deleteProfileEntry(entryId, options);
         await loadProfile();
-        showToast(options?.purgeTombstone ? "已彻底清除忽略记录。" : "已删除该画像条目。");
+        showToast(language === "en"
+          ? (options?.purgeTombstone ? "Ignored entry removed." : "Entry deleted.")
+          : (options?.purgeTombstone ? "已彻底清除忽略记录。" : "已删除该画像条目。"));
       } catch (error) {
-        showToast(describeError(error, "删除画像条目失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not delete this entry." : "删除画像条目失败"), "error");
       } finally {
         setReviewingId(null);
       }
     },
-    [loadProfile, showToast],
+    [language, loadProfile, showToast],
   );
 
   const handleExport = useCallback(
@@ -2708,7 +2711,8 @@ export function App() {
             ? String(payload.markdown_snippet ?? "")
             : JSON.stringify(payload, null, 2);
         if (!text.trim()) {
-          showToast("这个场景还没有可分享的偏好。可以添加一条，或从线索中选定想沿用的做法。", "error");
+          showToast(language === "en" ? "No preferences to share for this scope."
+            : "这个场景还没有可分享的偏好。可以添加一条，或从线索中选定想沿用的做法。", "error");
           return;
         }
         if (mode === "download") {
@@ -2727,17 +2731,17 @@ export function App() {
           anchor.click();
           anchor.remove();
           URL.revokeObjectURL(url);
-          showToast(`已导出画像文件（savalet-user-profile-${stamp}.${ext}）。`);
+          showToast(language === "en" ? "Exported " + anchor.download : "已导出画像文件（" + anchor.download + "）。");
         } else {
           setExportPreview({ format, text });
         }
       } catch (error) {
-        showToast(describeError(error, "导出画像失败"), "error");
+        showToast(describeError(error, language === "en" ? "Could not export your profile." : "导出画像失败"), "error");
       } finally {
         setExporting(false);
       }
     },
-    [exportScope, includeDrafts, showToast],
+    [language, exportScope, includeDrafts, showToast],
   );
 
   const settleApproval = useCallback((receipt: ApprovalReceipt, verification?: string) => {

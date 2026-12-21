@@ -781,7 +781,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       if (automatic && existing && (existing.pinned || existing.origin === "explicit")) return { ...existing };
       if (existing && (external || isLesson(key)) &&
           (existing.origin === "explicit" || existing.pinned || existing.status === "draft")) return { ...existing };
-      const isPractice = key.startsWith("behavior_") || isLesson(key) || key.startsWith("routine_") ||
+      const isPractice = key.startsWith("behavior_") || isLesson(key) || key.startsWith("routine_") || key.startsWith("example_for_") ||
         key === "answer_structure" || key === "explanation_focus" || key === "domain_communication_style";
       const reversal = existing && existing.origin === "inferred" && !existing.pinned &&
         existing.evidence.source_session_id === "conversation_synthesis" && behaviorChange(key, existing.value, value);

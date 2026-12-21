@@ -1,17 +1,11 @@
-/**
- * Savalet 用户画像工作台（Optical Emerald v2.5 · Swiss/Bauhaus 极简版）。
- *
- * 设计原则：
- * - 零重复横幅与说明墙，信息密度克制、按 7 类清晰分组；
- * - 「手动设定（优先·不覆盖）」与「系统演进归纳」在排序与视觉边界上明确区分；
- * - 「术语与简称」采用双栏词汇表卡片与快捷别称表单，无需填写技术键名；
- * - 「待审建议」不打扰，支持永久忽略与底部可折叠「已忽略记录」抽屉恢复；
- * - 严格遵守 CSP：全文件零内联样式、零直连 fetch。
- */
-
-import { isProfileObservation, isTopicSpecificGlobal, matchingPreference, profileDisplayText } from "@savalet/contracts/profile-observation";
+/** Owner-only preference management, suggestion review and contextual observations. */
+import { isProfileObservation, matchingPreference, profileDisplayText } from "@savalet/contracts/profile-observation";
+import {
+  interestDaysLeft, isLegacyQuestion, isManualEntry, matchesProfileFilter, preferenceSource,
+  profileTab, REVIEW_LIMIT, selectedEntries, selectedSuggestions, type ProfileTab,
+} from "../lib/profile-browser.ts";
 import { ApiError } from "../lib/api.ts";
-import { manualPreference, newManualKey, profileSourceLabel, type PreferenceForm } from "../lib/manual-profile.ts";
+import { manualPreference, newManualKey, type PreferenceForm } from "../lib/manual-profile.ts";
 import "./ProfileView.css";
 import { Markdown } from "./Markdown.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -24,7 +18,19 @@ import type {
   WorkspaceInfo,
 } from "../lib/types.ts";
 import {
+  BookIcon,
+  BookmarkNoteIcon,
+  ChatFolderIcon,
+  DatabaseIcon,
+  PlugIcon,
+  BulbIcon,
   CheckIcon,
+  ChevronLeftIcon,
+  HelpCircleIcon,
+  SlidersIcon,
+  TargetIcon,
+  TerminalDocIcon,
+  WorkflowIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CloseIcon,
@@ -129,6 +135,11 @@ const CATEGORIES: readonly CategorySpec[] = [
     placeholder: "如：禁止编造不存在的 API、文件路径或测试数据",
   },
 ];
+
+const CATEGORY_ICONS = {
+  terminology: BookIcon, domain_context: BulbIcon, communication: SlidersIcon,
+  coding_style: TerminalDocIcon, interest: TargetIcon, workflow: WorkflowIcon, constraint: ShieldIcon,
+} satisfies Record<UserProfileCategory, typeof BookIcon>;
 
 const CATEGORY_MAP = new Map<string, CategorySpec>(CATEGORIES.map((c) => [c.id, c]));
 
@@ -255,8 +266,9 @@ const LEGACY_KEY_TITLES: Record<string, string> = {
 
 function entryDisplayTitle(entry: ProfileEntry): string | null {
   if (isProfileObservation(entry)) return null;
-  if (entry.label && entry.label.trim().length > 0) return entry.label.trim();
-  const mapped = LEGACY_KEY_TITLES[entry.key];
+  const label = entry.label?.trim();
+  if (label && (isManualEntry(entry) || label !== entry.key || !label.includes("_"))) return label;
+  const mapped = Object.hasOwn(LEGACY_KEY_TITLES, entry.key) ? LEGACY_KEY_TITLES[entry.key] : null;
   if (mapped) return mapped;
   return null;
 }
@@ -274,51 +286,29 @@ function parseTerminologyPair(entry: ProfileEntry): { from: string; to: string }
   return null;
 }
 
-function isManualEntry(entry: ProfileEntry): boolean {
-  return (
-    entry.origin === "explicit" ||
-    entry.origin === "manual" ||
-    entry.evidence?.source_session_id === "manual_webui"
-  );
-}
-
-function isLegacyNoiseEntry(entry: ProfileEntry): boolean {
-  const isLegacyKey =
-    /^(inferred|communication|coding_style|interest|workflow|constraint)_[0-9a-f]{6,16}$/i.test(
-      entry.key,
-    );
-  if (!isLegacyKey) return false;
-  const val = entry.value.trim();
-  return /[？?]$/.test(val) || /(有哪些|有什么|是什么|怎么|如何|举例说明|请举例)/.test(val);
-}
-
 function formatCompactAge(iso: string | undefined, en: boolean): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
   const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60_000));
   if (diffMin < 5) return en ? "Just now" : "刚刚";
-  const suffix = en ? "ago" : "前";
-  if (diffMin < 60) return `${diffMin}m ${suffix}`;
+  if (diffMin < 60) return en ? diffMin + "m ago" : diffMin + " 分钟前";
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}h ${suffix}`;
+  if (diffHour < 24) return en ? diffHour + "h ago" : diffHour + " 小时前";
   const diffDay = Math.floor(diffHour / 24);
-  if (diffDay < 30) return `${diffDay}d ${suffix}`;
-  return `${Math.floor(diffDay / 30)}mo ${suffix}`;
+  if (diffDay < 30) return en ? diffDay + "d ago" : diffDay + " 天前";
+  return Math.floor(diffDay / 30) + (en ? "mo ago" : " 个月前");
 }
 
 function formatLearningSignal(entry: ProfileEntry, en: boolean): string {
   const parts: string[] = [];
-  if (entry.key.startsWith("interest_recent_") && !entry.pinned) {
-    const elapsed = Date.now() - Date.parse(entry.last_seen_at ?? entry.updated_at ?? "");
-    if (Number.isFinite(elapsed)) {
-      const left = Math.ceil(30 - elapsed / 86_400_000);
-      parts.push(en ? (left > 0 ? `Recent · ${Math.min(30, left)} days left` : "Recent · expired")
-        : (left > 0 ? "近期 · 剩 " + Math.min(30, left) + " 天" : "近期 · 已过期"));
-    }
+  const left = interestDaysLeft(entry);
+  if (left !== null) {
+    parts.push(en ? (left > 0 ? "Recent · " + left + " days left" : "Expired · pin to use")
+      : (left > 0 ? "近期 · 剩 " + left + " 天" : "已过期，置顶后可使用"));
   } else if (entry.key.startsWith("interest_long_")) parts.push(en ? "Ongoing" : "长期");
   if (typeof entry.observation_count === "number" && entry.observation_count > 1) {
-    parts.push(en ? `Seen ${entry.observation_count} times` : `命中 ${entry.observation_count} 次`);
+    parts.push(en ? `Seen ${entry.observation_count} times` : `出现 ${entry.observation_count} 次`);
   }
   const age = formatCompactAge(entry.last_seen_at, en);
   if (age) parts.push(age);
@@ -327,6 +317,88 @@ function formatLearningSignal(entry: ProfileEntry, en: boolean): string {
 
 function messageOf(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.length > 0 ? error.message : fallback;
+}
+
+function LegacyQuestions({ rows, en, disabled, onCleanup }: {
+  rows: readonly ProfileEntry[];
+  en: boolean;
+  disabled: boolean;
+  onCleanup: (ids: string[]) => void;
+}) {
+  const [selection, setSelection] = useState(new Map<string, ProfileEntry>());
+  const [confirming, setConfirming] = useState(false);
+  const ids = selectedEntries(rows, selection);
+  const reset = () => {
+    setConfirming(false);
+    setSelection(new Map());
+  };
+  return (
+    <details className="prof-legacy" onToggle={event => { if (!event.currentTarget.open) reset(); }}>
+      <summary>{en ? "Check possible questions saved as preferences" : "查看可能误存为偏好的旧提问"} · {rows.length}</summary>
+      <p>{en ? "Select only the entries you want to delete." : "只勾选要删除的记录。没有选中的偏好会保留。"}</p>
+      {rows.map(entry => (
+        <label key={entry.entry_id}>
+          <input type="checkbox" disabled={disabled || confirming} checked={ids.includes(entry.entry_id)}
+            onChange={event => {
+              const next = new Map(selection);
+              if (event.target.checked) next.set(entry.entry_id, entry);
+              else next.delete(entry.entry_id);
+              setSelection(next);
+            }} />
+          <span>{entry.value}</span>
+        </label>
+      ))}
+      <div className="prof-remove-confirm">
+        {confirming && <button type="button" className="ghost-btn prof-btn-xs" onClick={reset}>
+          {en ? "Cancel" : "取消"}
+        </button>}
+        <button type="button" className="danger-btn prof-btn-xs" disabled={disabled || !ids.length}
+          onClick={() => {
+            if (!confirming) { setConfirming(true); return; }
+            if (!disabled && ids.length) onCleanup(ids);
+            reset();
+          }}>
+          {confirming ? (en ? "Confirm deletion" : "确认删除") : (en ? "Remove selected" : "清理所选")} · {ids.length}
+        </button>
+      </div>
+    </details>
+  );
+}
+
+function RemovePreference({ en, ignored, busy, onConfirm }: {
+  en: boolean;
+  ignored?: boolean;
+  busy: boolean;
+  onConfirm: () => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const cancel = () => {
+    setConfirming(false);
+    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+  };
+  const label = ignored ? (en ? "Delete ignored item" : "彻底清除忽略记录")
+    : (en ? "Delete preference" : "删除偏好");
+  return confirming ? (
+    <div className="prof-remove-confirm" role="group" aria-label={label}
+      onKeyDown={event => {
+        if (event.key === "Escape") { event.stopPropagation(); cancel(); }
+      }}
+      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setConfirming(false); }}>
+      <button type="button" className="danger-btn prof-btn-xs" disabled={busy}
+        onClick={() => { setConfirming(false); onConfirm(); }}>
+        {ignored ? (en ? "Delete permanently" : "彻底删除") : (en ? "Confirm delete" : "确认删除")}
+      </button>
+      <button type="button" autoFocus className="ghost-btn prof-btn-xs" onClick={cancel}>
+        {en ? "Cancel" : "取消"}
+      </button>
+    </div>
+  ) : (
+    <button type="button" ref={trigger} className="v2-icon-btn danger" disabled={busy} title={label} aria-label={label}
+      onClick={() => setConfirming(true)}>
+      <TrashIcon width={14} height={14} />
+    </button>
+  );
 }
 
 export function ProfileView({
@@ -359,18 +431,53 @@ export function ProfileView({
   exporting,
 }: ProfileSectionProps) {
   const text = (zh: string, english: string) => en ? english : zh;
-  const [activeTab, setActiveTab] = useState<"active" | "draft">("active");
+  const [activeTab, setActiveTab] = useState<ProfileTab>("active");
   const selectedScope = exportScope || "all";
   const categoryLabel = (category: string) => {
     const spec = CATEGORY_MAP.get(category);
     return spec ? (en ? spec.en : spec.label) : category;
   };
-  const sourceLabel = (entry: ProfileEntry) => profileSourceLabel(entry, en);
-  const entrySource = (entry: ProfileEntry) => isManualEntry(entry)
-    ? text("手动", "Manual")
-    : sourceLabel(entry) || (isProfileObservation(entry) ? text("线索", "Context") : text("自动归纳", "Learned"));
   const [searchQuery, setSearchQuery] = useState("");
+  const [source, setSource] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [selection, setSelection] = useState(new Map<string, ProfileEntry>());
   const [ignoredOpen, setIgnoredOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(new Set<string>());
+  const [showBudget, setShowBudget] = useState(false);
+  const budgetRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const previousEntries = useRef(entries);
+
+  useEffect(() => {
+    const previous = previousEntries.current;
+    previousEntries.current = entries;
+    // Polls can return a new array without changing the data. Keep the preview only if still current.
+    if (exportPreview && previous !== entries && JSON.stringify(previous) !== JSON.stringify(entries)) {
+      onCloseExportPreview?.();
+      setBriefCopied(false);
+      setPreviewCopied(false);
+    }
+  }, [entries, exportPreview, onCloseExportPreview]);
+
+  useEffect(() => {
+    if (!showBudget) return;
+    const dismiss = (event: PointerEvent | KeyboardEvent) => {
+      if (event instanceof KeyboardEvent ? event.key === "Escape" : !budgetRef.current?.contains(event.target as Node)) {
+        setShowBudget(false);
+      }
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", dismiss);
+    };
+  }, [showBudget]);
+
+  useEffect(() => {
+    if (exportPreview) previewRef.current?.scrollIntoView({ block: "start" });
+  }, [exportPreview]);
 
   // 头部弹出菜单：归纳 / 导出
   const [openMenu, setOpenMenu] = useState<null | "sync" | "export">(null);
@@ -402,6 +509,15 @@ export function ProfileView({
   const [editAliasTo, setEditAliasTo] = useState("");
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState("");
+  const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null);
+  const applyChange = async (id: string, patch: ProfileEntryPatch) => {
+    setActionError(null);
+    try {
+      await onUpdateEntry?.(id, patch);
+    } catch (error) {
+      setActionError({ id, message: messageOf(error, text("偏好更新失败", "Could not update this preference.")) });
+    }
+  };
 
   useEffect(() => {
     if (!openMenu) return;
@@ -421,42 +537,23 @@ export function ProfileView({
     };
   }, [openMenu]);
 
-  // 统计与作用域选项（隐藏技术后缀）
-  const { activeEntries, draftEntries, rejectedEntries, legacyNoiseIds, scopeCounts } =
-    useMemo(() => {
-      const active: ProfileEntry[] = [];
-      const draft: ProfileEntry[] = [];
-      const rejected: ProfileEntry[] = [];
-      const noise: string[] = [];
-      const counts = new Map<string, number>();
-
-      for (const entry of entries) {
-        if (isLegacyNoiseEntry(entry)) noise.push(entry.entry_id);
-        if (entry.status === "active") {
-          active.push(entry);
-          counts.set(entry.scope, (counts.get(entry.scope) ?? 0) + 1);
-        } else if (entry.status === "draft") {
-          draft.push(entry);
-          counts.set(entry.scope, (counts.get(entry.scope) ?? 0) + 1);
-        } else {
-          rejected.push(entry);
-        }
-      }
-      return {
-        activeEntries: active,
-        draftEntries: draft,
-        rejectedEntries: rejected,
-        legacyNoiseIds: noise,
-        scopeCounts: counts,
-      };
-    }, [entries]);
-
-  const manualActiveCount = useMemo(
-    () => activeEntries.filter((e) => isManualEntry(e)).length,
-    [activeEntries],
-  );
-  const observationCount = activeEntries.filter(isProfileObservation).length;
-  const preferenceCount = activeEntries.length - observationCount;
+  const { byTab, sources } = useMemo(() => {
+    const byTab: Record<ProfileTab | "ignored", ProfileEntry[]> = { active: [], draft: [], context: [], ignored: [] };
+    const sources = new Map<string, string>();
+    for (const entry of entries) {
+      const tab = profileTab(entry);
+      byTab[tab].push(entry);
+      if (tab === "ignored") continue;
+      const from = preferenceSource(entry, en);
+      sources.set(from.key, from.label);
+    }
+    return { byTab, sources };
+  }, [entries, en]);
+  const { active: activeEntries, draft: draftEntries, context: observations, ignored: rejectedEntries } = byTab;
+  const manualActiveCount = activeEntries.filter(isManualEntry).length;
+  const preferenceCount = activeEntries.length;
+  const observationCount = observations.length;
+  const sourceFilter = sources.has(source) ? source : "";
 
   const scopeOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -484,82 +581,66 @@ export function ProfileView({
   }, [workspaces, entries, en]);
   const scopeLabel = (scope: string) => scopeOptions.find(option => option.value === scope)?.label ?? scope;
 
-  // 按场景 + 搜索过滤
-  const matchesFilter = (entry: ProfileEntry): boolean => {
-    if (selectedScope !== "all") {
-      if (selectedScope.startsWith("domain:") && isTopicSpecificGlobal(entry) && !isProfileObservation(entry)) return false;
-      if (selectedScope === "global") {
-        if (entry.scope !== "global") return false;
-      } else if (entry.scope !== selectedScope && entry.scope !== "global") {
-        return false;
-      }
+  const filtering = Boolean(searchQuery.trim() || selectedScope !== "all" || sourceFilter || categoryFilter);
+  const filtered = useMemo(() => {
+    const filters = { scope: selectedScope, source: sourceFilter, category: categoryFilter, search: searchQuery };
+    const rows = byTab[activeTab].filter(entry =>
+      matchesProfileFilter(entry, filters, { en, category: categoryLabel(entry.category), scope: scopeLabel(entry.scope) }));
+    if (activeTab === "draft") rows.sort((a, b) =>
+      (b.observation_count ?? 1) - (a.observation_count ?? 1) ||
+      (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
+    else rows.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) ||
+      Number(isManualEntry(b)) - Number(isManualEntry(a)) || (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
+    return rows;
+  }, [byTab, activeTab, selectedScope, sourceFilter, categoryFilter, searchQuery, scopeOptions, en]);
+
+  const groups = useMemo(() => {
+    if (activeTab !== "active") return [];
+    const grouped = new Map<string, ProfileEntry[]>();
+    for (const entry of filtered) {
+      const key = CATEGORY_MAP.has(entry.category) ? entry.category : "communication";
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key)!.push(entry);
     }
-    const q = searchQuery.trim().toLowerCase();
-    if (q.length > 0) {
-      const haystack = [
-        sourceLabel(entry),
-        profileDisplayText(entry),
-        entry.value,
-        entry.label ?? "",
-        entry.key,
-        entry.meta?.alias_from ?? "",
-        entry.meta?.alias_to ?? "",
-        categoryLabel(entry.category),
-        scopeLabel(entry.scope),
-      ]
-        .join(" ")
-        .toLowerCase();
-      if (!haystack.includes(q)) return false;
-    }
-    return true;
+    return CATEGORIES.flatMap(spec => {
+      const items = grouped.get(spec.id);
+      return items ? [{ spec, items }] : [];
+    });
+  }, [filtered, activeTab]);
+
+  const legacyQuestions = activeTab === "active"
+    ? filtered.filter(entry => isLegacyQuestion(entry) && !collapsed.has(entry.category) && editingId !== entry.entry_id) : [];
+  const selectedIds = useMemo(() => selectedSuggestions(filtered, selection), [filtered, selection]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectionFull = selectedIds.length >= REVIEW_LIMIT;
+  const batchReview = (action: "confirm" | "reject") => {
+    if (!onBatchReview || reviewingId !== null || !selectedIds.length || selectedIds.length > REVIEW_LIMIT) return;
+    onBatchReview(selectedIds, action);
+    setSelection(new Map());
   };
 
-  const filteredActive = useMemo(
-    () => activeEntries.filter(matchesFilter),
-    [activeEntries, selectedScope, searchQuery, scopeOptions],
-  );
-  const filteredDrafts = useMemo(
-    () =>
-      draftEntries
-        .filter(matchesFilter)
-        .sort((a, b) => (b.observation_count ?? 1) - (a.observation_count ?? 1)),
-    [draftEntries, selectedScope, searchQuery, scopeOptions],
-  );
-
-  // 按 7 大类优先级分组（组内：置顶优先 -> 手动设定优先 -> 最近更新）
-  const groupedActive = useMemo(() => {
-    const map = new Map<string, ProfileEntry[]>();
-    const observations: ProfileEntry[] = [];
-    for (const entry of filteredActive) {
-      if (isProfileObservation(entry)) {
-        observations.push(entry);
-        continue;
-      }
-      const cat = CATEGORY_MAP.has(entry.category) ? entry.category : "communication";
-      const list = map.get(cat) ?? [];
-      list.push(entry);
-      map.set(cat, list);
-    }
-    const sections: Array<{ spec: CategorySpec | null; items: ProfileEntry[] }> = [];
-    for (const spec of CATEGORIES) {
-      const items = map.get(spec.id);
-      if (!items || items.length === 0) continue;
-      items.sort((a, b) => {
-        const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
-        if (pinDiff !== 0) return pinDiff;
-        const manDiff = (isManualEntry(b) ? 1 : 0) - (isManualEntry(a) ? 1 : 0);
-        if (manDiff !== 0) return manDiff;
-        return (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
-      });
-      sections.push({ spec, items });
-    }
-    if (observations.length) sections.push({ spec: null, items: observations });
-    return sections;
-  }, [filteredActive]);
+  const resetBrowsingState = () => {
+    setSelection(new Map());
+    setCollapsed(new Set());
+    scrollRef.current?.scrollTo({ top: 0 });
+  };
+  const resetSearch = () => {
+    setSearchQuery("");
+    setCategoryFilter("");
+    setSource("");
+    resetBrowsingState();
+  };
+  const pickTab = (tab: ProfileTab) => {
+    setActiveTab(tab);
+    resetBrowsingState();
+    setShowBudget(false);
+    onCloseExportPreview?.();
+  };
 
   const handleScopeSelect = (nextScope: string): void => {
     onCloseExportPreview?.();
     setBriefCopied(false);
+    resetBrowsingState();
     onExportScopeChange(nextScope === "all" ? "" : nextScope);
   };
 
@@ -569,19 +650,21 @@ export function ProfileView({
     ? Boolean(form.aliasFrom || form.aliasTo)
     : Boolean(form.value || form.label);
   const showFirstTip = activeTab === "active" && composerMode === "auto" &&
-    manualActiveCount === 0 && !loading && !searchQuery && !exportPreview;
+    manualActiveCount === 0 && !loading && !filtering && !exportPreview;
   const composerOpen = (activeTab === "active" && composerMode === "open") ||
     (showFirstTip && activeEntries.length === 0);
   const focusComposer = () => {
     window.requestAnimationFrame(() => {
-      composerRef.current?.scrollIntoView({ block: "nearest" });
-      composerRef.current?.querySelector<HTMLElement>("textarea, .prof-alias-inputs input")?.focus();
+      const field = composerRef.current?.querySelector<HTMLElement>("textarea, .prof-alias-inputs input");
+      field?.scrollIntoView({ block: "center" });
+      field?.focus({ preventScroll: true });
     });
   };
   const openComposerForCategory = (category?: UserProfileCategory) => {
     onCloseExportPreview?.();
     setFormError("");
-    if (!hasText && category) setForm(current => ({ ...current, category }));
+    const preferred = category ?? CATEGORY_MAP.get(categoryFilter)?.id;
+    if (!hasText && preferred) setForm(current => ({ ...current, category: preferred }));
     setComposerMode("open");
     setActiveTab("active");
     focusComposer();
@@ -616,8 +699,9 @@ export function ProfileView({
   };
   const showEntry = (entry: ProfileEntry) => {
     if (entry.status === "rejected") setIgnoredOpen(true);
-    setActiveTab(entry.status === "draft" ? "draft" : "active");
-    setSearchQuery("");
+    const tab = profileTab(entry);
+    setActiveTab(tab === "ignored" ? "draft" : tab);
+    resetSearch();
     if (selectedScope !== "all" && selectedScope !== entry.scope) handleScopeSelect(entry.scope);
     setComposerMode("closed");
     window.requestAnimationFrame(() => {
@@ -635,7 +719,7 @@ export function ProfileView({
     setFormSubmitting(true);
     try {
       await onAddEntry({ ...payload, key: newManualKey() });
-      setSearchQuery("");
+      resetSearch();
       if (selectedScope !== "all" && formScope !== selectedScope) handleScopeSelect(formScope);
       else onCloseExportPreview?.();
       closeComposer();
@@ -658,6 +742,7 @@ export function ProfileView({
       CATEGORY_MAP.has(entry.category) ? entry.category : "communication"
     ) as UserProfileCategory;
     setEditingId(entry.entry_id);
+    setActionError(null);
     setEditCategory(cat);
     setEditScope(entry.scope || "global");
     setEditLabel(entry.label ?? "");
@@ -682,20 +767,20 @@ export function ProfileView({
       const from = editAliasFrom.trim();
       const to = editAliasTo.trim();
       if (!from || !to) {
-        setEditError("简称与全称不能为空。");
+        setEditError(text("简称与全称不能为空。", "Enter an alias and its meaning."));
         return;
       }
       patch = {
         scope: editScope,
         category: "terminology",
         label: `${from} → ${to}`,
-        value: `${from} 指 ${to}`,
+        value: en ? `${from} means ${to}` : `${from} 指 ${to}`,
         meta: { alias_from: from, alias_to: to },
       };
     } else {
       const val = editValue.trim();
       if (!val) {
-        setEditError("偏好描述不能为空。");
+        setEditError(text("偏好描述不能为空。", "Enter a preference."));
         return;
       }
       patch = {
@@ -715,7 +800,7 @@ export function ProfileView({
       }
       setEditingId(null);
     } catch (error) {
-      setEditError(messageOf(error, "更新失败"));
+      setEditError(messageOf(error, text("更新失败", "Could not save changes.")));
     } finally {
       setEditSaving(false);
     }
@@ -755,8 +840,11 @@ export function ProfileView({
     form.category === "communication" ? p.starter || p.category === "communication" : p.category === form.category
   ), [form.category, en]);
 
-  const showSearch = activeEntries.length + draftEntries.length >= 6 || searchQuery.length > 0;
+  const showSearch = activeEntries.length + draftEntries.length + observations.length > 0 || filtering;
   const isBusyEntry = (id: string) => reviewingId === id || reviewingId === "__batch__";
+  const tabLabels: [ProfileTab, string][] = [
+    ["active", text("已生效", "Active")], ["draft", text("待审建议", "Review")], ["context", text("资料线索", "Context")],
+  ];
 
   const renderInlineEditor = (entry: ProfileEntry, isDraft: boolean) => (
     <div className="prof-inline-editor">
@@ -792,6 +880,7 @@ export function ProfileView({
           <input
             type="text"
             className="text-input"
+            aria-label={text("简称或别称", "Alias")}
             value={editAliasFrom}
             placeholder={text("简称，如 DSH", "Alias, e.g. DSH")}
             maxLength={40}
@@ -803,6 +892,7 @@ export function ProfileView({
           <input
             type="text"
             className="text-input"
+            aria-label={text("全称或含义", "Meaning")}
             value={editAliasTo}
             placeholder={text("全称或含义，如 DeepSeekHarness", "Meaning, e.g. DeepSeekHarness")}
             maxLength={120}
@@ -814,6 +904,7 @@ export function ProfileView({
           <input
             type="text"
             className="text-input"
+            aria-label={text("简短标题（可选）", "Optional title")}
             value={editLabel}
             placeholder={text("简短标题（可选）", "Optional title")}
             maxLength={60}
@@ -823,6 +914,7 @@ export function ProfileView({
             className="text-input prof-textarea"
             rows={2}
             maxLength={600}
+            aria-label={text("偏好描述", "Preference")}
             value={editValue}
             onChange={(e) => setEditValue(e.target.value)}
           />
@@ -852,12 +944,148 @@ export function ProfileView({
     </div>
   );
 
+  const renderEntry = (entry: ProfileEntry) => {
+    const id = entry.entry_id;
+    const draft = entry.status === "draft";
+    const manual = isManualEntry(entry);
+    const from = preferenceSource(entry, en);
+    const SourceIcon = from.key.startsWith("agent:") ? PlugIcon :
+      from.key === "library" ? DatabaseIcon : from.key === "chat" ? ChatFolderIcon : BulbIcon;
+    const busy = isBusyEntry(id);
+    const expired = interestDaysLeft(entry) === 0;
+    const signal = manual && !expired ? "" : formatLearningSignal(entry, en);
+    const alias = entry.category === "terminology" ? parseTerminologyPair(entry) : null;
+    const title = !alias && entryDisplayTitle(entry);
+    const body = profileDisplayText(entry);
+    const previous = draft && entry.supersedes_entry_id
+      ? activeEntries.find(item => item.entry_id === entry.supersedes_entry_id) : undefined;
+    const excerpt = entry.evidence?.excerpt?.trim();
+    const showEvidence = excerpt && !(entry.evidence?.source_session_id === "manual_webui" && excerpt === entry.value.trim());
+    const expanded = expandedEvidenceIds.has(id);
+    const selected = selectedSet.has(id);
+    const category = categoryLabel(entry.category);
+    const showTitle = title && title !== body && title !== category;
+    const isSuggestion = draft || activeTab === "context";
+
+    return (
+      <article key={id} id={"profile-entry-" + id} tabIndex={-1}
+        className={"prof-card" + (draft ? " is-draft" : "") + (selected ? " is-selected" : "")}
+        aria-label={title || category}>
+        {editingId === id ? renderInlineEditor(entry, draft) : (
+          <>
+            {isSuggestion && (
+              <div className="prof-suggestion-head">
+                {draft && onBatchReview && (
+                  <input type="checkbox" checked={selected} disabled={busy || (!selected && selectionFull)}
+                    aria-label={text("选择建议", "Select suggestion") + " · " + body.slice(0, 48)}
+                    onChange={() => setSelection(prev => {
+                      const next = new Map(prev);
+                      if (selected) next.delete(id);
+                      else next.set(id, entry);
+                      return next;
+                    })} />
+                )}
+                <strong>{isProfileObservation(entry) && draft ? text("资料线索", "Context") : category}</strong>
+                {showTitle && <span className="prof-card-title">{title}</span>}
+                {entry.supersedes_entry_id && (
+                  <span className="prof-replacement" title={text("采纳后将替代较早的一条偏好", "Accepting replaces an earlier preference")}>
+                    {text("演化更新", "Replacement")}
+                  </span>
+                )}
+              </div>
+            )}
+            {previous && <p className="prof-evidence-text">{text("原做法", "Previous")} · {profileDisplayText(previous)}</p>}
+            <div className="prof-card-body">
+              {showTitle && !isSuggestion && <div className="prof-card-title">{title}</div>}
+              {alias ? (
+                <div className="prof-term-pair">
+                  <code>{alias.from}</code>
+                  <span className="prof-alias-arrow" aria-hidden="true">→</span>
+                  <span>{alias.to}</span>
+                </div>
+              ) : <p className="prof-card-value">{body}</p>}
+            </div>
+            <div className="prof-entry-foot">
+              <div className="prof-provenance">
+                {manual && (
+                  <span className="prof-manual" title={text("手动设定优先于自动归纳", "Manual preferences have priority")}>
+                    <EditIcon width={12} height={12} />{text("手动设定", "Manual")}
+                  </span>
+                )}
+                {from.key !== "manual" && (
+                  <span className="prof-origin"><SourceIcon width={13} height={13} />{from.label}</span>
+                )}
+                {entry.scope !== "global" && <span>{scopeLabel(entry.scope)}</span>}
+                {signal && <span className="prof-signal">{signal}</span>}
+                {showEvidence && (
+                  <button type="button" className="prof-evidence-toggle" aria-expanded={expanded}
+                    onClick={() => toggleEvidence(id)}>
+                    {text("依据", "Evidence")}
+                    <ChevronDownIcon width={12} height={12} />
+                  </button>
+                )}
+              </div>
+
+              {draft ? (
+                <div className="prof-draft-actions">
+                  <button type="button" className="ghost-btn prof-btn-xs prof-ignore" disabled={busy}
+                    title={text("永久忽略，后续不再提示", "Ignore permanently")}
+                    onClick={() => onReview(id, "reject")}>
+                    {text("永久忽略", "Ignore")}
+                  </button>
+                  {onUpdateEntry && (
+                    <button type="button" className="ghost-btn prof-btn-xs" disabled={busy} onClick={() => startEditing(entry)}>
+                      {text("编辑并采纳", "Edit and accept")}
+                    </button>
+                  )}
+                  <button type="button" className="primary-btn prof-btn-xs" disabled={busy} onClick={() => onReview(id, "confirm")}>
+                    <CheckIcon width={13} height={13} />{text("采纳", "Accept")}
+                  </button>
+                </div>
+              ) : (
+                <div className="prof-card-tools">
+                  {onUpdateEntry && (
+                    <>
+                      {!manual && !expired && (
+                        <button type="button" className="v2-icon-btn prof-promote-btn" disabled={busy}
+                          aria-label={text("转为手动保护", "Keep as manual")}
+                          title={text("转为手动偏好，自动归纳时保留原文", "Keep as a manual preference, protected from automatic updates")}
+                          onClick={() => void applyChange(id, { promote_to_explicit: true })}>
+                          <ShieldIcon width={14} height={14} />
+                        </button>
+                      )}
+                      <button type="button" className="v2-icon-btn" aria-pressed={!!entry.pinned} disabled={busy}
+                        title={entry.pinned ? text("取消置顶", "Unpin") : text("置顶，优先使用", "Pin for priority")}
+                        aria-label={entry.pinned ? text("取消置顶", "Unpin") : text("置顶，优先使用", "Pin for priority")}
+                        onClick={() => void applyChange(id, { pinned: !entry.pinned })}>
+                        <PinIcon width={14} height={14} filled={entry.pinned} />
+                      </button>
+                      <button type="button" className="v2-icon-btn" disabled={busy}
+                        title={text("编辑", "Edit")} aria-label={text("编辑偏好", "Edit preference")}
+                        onClick={() => startEditing(entry)}>
+                        <EditIcon width={14} height={14} />
+                      </button>
+                    </>
+                  )}
+                  {onDeleteEntry && (
+                    <RemovePreference key={entry.updated_at} en={en} busy={busy} onConfirm={() => onDeleteEntry(id)} />
+                  )}
+                </div>
+              )}
+            </div>
+            {actionError?.id === id && <p className="answer-error prof-inline-err" role="alert">{actionError.message}</p>}
+            {showEvidence && expanded && <blockquote className="prof-evidence-text">{excerpt}</blockquote>}
+          </>
+        )}
+      </article>
+    );
+  };
+
   return (
-    <div className="v2-subview">
-      {/* 顶部统一单行舞台头（消除嵌套双栏头，600px 窄中栏下零截断） */}
+    <div className="v2-subview prof-view">
       <div className="v2-stage-header prof-stage-header">
         <div className="v2-stage-header-left prof-stage-left">
-          <span className="v2-stage-title">{en ? "Profile" : "用户画像"}</span>
+          <h1 className="v2-stage-title">{en ? "Profile" : "用户画像"}</h1>
           <span
             className="v2-scope-pill prof-privacy-pill"
             title={
@@ -877,7 +1105,7 @@ export function ProfileView({
               <button
                 type="button"
                 className="primary-btn prof-btn-sm prof-add-cta"
-                ref={addButtonRef}
+                ref={addButtonRef} aria-label={text("添加偏好", "Add preference")} title={text("添加偏好", "Add preference")}
                 aria-expanded={composerOpen}
                 onClick={() => openComposerForCategory()}
               >
@@ -892,6 +1120,7 @@ export function ProfileView({
                       type="button"
                       className="ghost-btn prof-btn-sm prof-split-main"
                       disabled={synthesizing || loading}
+                      aria-label={text("更新画像", "Update profile")}
                       onClick={() => onSynthesizeFromKnowledge("programmatic")}
                       title={text("0 模型调用增量归纳目录与近期对话", "Learn locally from folders and recent conversations")}
                     >
@@ -959,15 +1188,16 @@ export function ProfileView({
                     type="button"
                     className="ghost-btn prof-btn-sm prof-split-main"
                     disabled={exporting || loading}
+                    aria-label={text("复制画像简报", "Copy profile brief")}
                     onClick={() => void handleQuickCopyBrief()}
-                    title={text("复制当前范围的画像简报", "Copy the profile brief for this scope")}
+                    title={text("按场景复制简报，搜索、来源和分类不影响复制内容", "Copy the brief for this scope, independent of search, source and category filters")}
                   >
                     {briefCopied ? (
                       <CheckIcon width={13} height={13} />
                     ) : (
                       <CopyIcon width={13} height={13} />
                     )}
-                    <span>{briefCopied ? text("已复制", "Copied") : text("导出 / 复制", "Export / Copy")}</span>
+                    <span>{briefCopied ? text("已复制", "Copied") : text("复制简报", "Copy brief")}</span>
                   </button>
                   <button
                     type="button"
@@ -983,6 +1213,9 @@ export function ProfileView({
                 </div>
                 {openMenu === "export" ? (
                   <div className="prof-menu prof-menu-wide" role="menu" aria-label={text("预览与导出画像", "Preview and export")}>
+                    <p className="prof-menu-scope">
+                      {text("仅按场景导出", "Export scope")} · {selectedScope === "all" ? text("全部场景", "All scopes") : scopeLabel(selectedScope)}
+                    </p>
                     {onCopyAgentBrief ? (
                       <button
                         type="button"
@@ -1061,141 +1294,114 @@ export function ProfileView({
           ) : null}
 
           {onBackToChat ? (
-            <button type="button" className="v2-ghost-pill" onClick={onBackToChat}>
-              {text("返回对话", "Back to chat")}
+            <button type="button" className="v2-ghost-pill" onClick={onBackToChat} aria-label={text("返回对话", "Back to chat")}
+              title={text("返回对话", "Back to chat")}>
+              <ChevronLeftIcon width={14} height={14} /><span>{text("返回对话", "Back to chat")}</span>
             </button>
           ) : null}
         </div>
       </div>
 
       {/* 主体滚动舞台 */}
-      <div className="v2-page-scroll">
+      <div className="v2-page-scroll" ref={scrollRef}>
         <div className="v2-page-inner prof-inner">
           {!canManage ? (
             <p className="muted-small">{text("需要主人身份才能查看或管理个人画像。", "Sign in as owner to view and manage preferences.")}</p>
           ) : (
             <>
-              {/* 单行精简控制条：双视图切换 + 注入预算 + 场景筛选 + 搜索 */}
               <div className="prof-bar">
-                <div className="prof-bar-left">
+                <div className="prof-view-row">
                   <div className="prof-tabs" role="tablist" aria-label={text("画像视图切换", "Profile views")}>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === "active"}
-                      className={activeTab === "active" ? "prof-tab active" : "prof-tab"}
-                      onClick={() => setActiveTab("active")}
-                    >
-                      <span>{en ? "My profile" : "我的画像"}</span>
-                      <span className="prof-tab-count">{activeEntries.length}</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === "draft"}
-                      className={
-                        activeTab === "draft"
-                          ? "prof-tab active"
-                          : draftEntries.length > 0
-                            ? "prof-tab has-pending"
-                            : "prof-tab"
-                      }
-                      onClick={() => setActiveTab("draft")}
-                    >
-                      {draftEntries.length > 0 ? <span className="prof-tab-dot" /> : null}
-                      <span>{en ? "Review" : "待审建议"}</span>
-                      <span className="prof-tab-count">{draftEntries.length}</span>
-                    </button>
+                    {tabLabels.map(([tab, label], index) => (
+                      <button key={tab} type="button" role="tab" id={"prof-tab-" + tab}
+                        aria-controls="prof-panel" aria-selected={activeTab === tab}
+                        className={"prof-tab" + (tab === "draft" && draftEntries.length ? " has-pending" : "")}
+                        tabIndex={activeTab === tab ? 0 : -1} onClick={() => pickTab(tab)}
+                        onKeyDown={e => {
+                          const n = tabLabels.length;
+                          const next = e.key === "ArrowRight" ? (index + 1) % n : e.key === "ArrowLeft" ? (index + n - 1) % n
+                            : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : -1;
+                          if (next < 0) return;
+                          e.preventDefault();
+                          pickTab(tabLabels[next][0]);
+                          document.getElementById("prof-tab-" + tabLabels[next][0])?.focus();
+                        }}>
+                        <span>{label}</span><span className="prof-tab-count">{byTab[tab].length}</span>
+                      </button>
+                    ))}
                   </div>
 
-                  {promptBudget && promptBudget.budget_chars > 0 ? (
-                    <span
-                      className="prof-budget-pill"
-                      title={text(`当前范围有 ${promptBudget.injected_count} 条偏好可用，实际发送内容按任务筛选`,
-                        `${promptBudget.injected_count} preferences available. Each task uses relevant preferences only.`)}
-                    >
-                      {text("预计", "Est.")} {promptBudget.used_chars} / {promptBudget.budget_chars} {text("字", "chars")}
-                    </span>
-                  ) : activeEntries.length > 0 ? (
-                    <span className="prof-budget-pill">
-                      {text("手动", "Manual")} {manualActiveCount} · {text("归纳", "Learned")} {preferenceCount - manualActiveCount} · {text("线索", "Context")} {observationCount}
-                    </span>
-                  ) : null}
-                </div>
-
-                <div className="prof-bar-right">
-                  <select
-                    className="select-input prof-scope-select"
-                    aria-label={en ? "Filter by scope" : "按场景筛选画像"}
-                    value={selectedScope}
-                    onChange={(e) => handleScopeSelect(e.target.value)}
-                  >
-                    <option value="all">{en ? "All scopes" : "全部场景"}</option>
-                    {scopeOptions.map((opt) => {
-                      const count = scopeCounts.get(opt.value) ?? 0;
-                      return (
-                        <option key={opt.value} value={opt.value}>
-                          {count > 0 ? `${opt.label} (${count})` : opt.label}
-                        </option>
-                      );
-                    })}
-                  </select>
-
-                  {showSearch ? (
-                    <div className="prof-search-wrap">
-                      <SearchIcon width={13} height={13} className="prof-search-icon" />
-                      <input
-                        type="search"
-                        className="text-input prof-search-input"
-                        placeholder={en ? "Search preferences…" : "搜索术语或偏好…"}
-                        aria-label={en ? "Search preferences" : "搜索偏好"}
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                      />
+                  {promptBudget && promptBudget.budget_chars > 0 && preferenceCount > 0 && activeTab === "active" && (
+                    <div className="prof-budget" ref={budgetRef}>
+                      <button type="button" aria-expanded={showBudget} aria-controls={showBudget ? "prof-budget-note" : undefined}
+                        aria-label={text("了解画像字数估算", "About the profile size estimate")}
+                        onClick={() => setShowBudget(cur => !cur)}>
+                        <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true">
+                          <circle cx="10" cy="10" r="8" />
+                          <circle cx="10" cy="10" r="8" pathLength="100" transform="rotate(-90 10 10)"
+                            strokeDasharray={Math.min(100, Math.max(0, 100 * promptBudget.used_chars / promptBudget.budget_chars)) + " 100"} />
+                        </svg>
+                        {text("预计", "Est.")} {promptBudget.used_chars} / {promptBudget.budget_chars} {text("字", "chars")}
+                        <HelpCircleIcon width={14} height={14} />
+                      </button>
+                      {showBudget && (
+                        <div className="prof-budget-note" id="prof-budget-note">
+                          <strong>{text("每次对话带上多少偏好？", "How much goes into a chat?")}</strong>
+                          <p>{en
+                            ? "This estimate uses " + promptBudget.injected_count + " preferences from your core profile. Each question uses relevant preferences only."
+                            : "这里按 " + promptBudget.injected_count + " 条常用偏好估算长度。实际对话会按问题挑选相关偏好。"}</p>
+                          <p>{text("你可以继续添加偏好，置顶的内容优先使用。", "Keep adding preferences. Pinned ones get priority.")}</p>
+                        </div>
+                      )}
                     </div>
-                  ) : null}
+                  )}
                 </div>
+
+                {showSearch && (
+                  <div className="prof-filters">
+                    <div className="prof-search-wrap">
+                      <SearchIcon width={15} height={15} className="prof-search-icon" />
+                      <input type="search" className="text-input prof-search-input"
+                        placeholder={text("搜索偏好、术语或来源", "Search preferences or sources")}
+                        aria-label={text("搜索偏好", "Search preferences")} value={searchQuery}
+                        onChange={e => { setSearchQuery(e.target.value); resetBrowsingState(); }} />
+                    </div>
+                    <select className="select-input" aria-label={text("按分类筛选画像", "Filter by category")}
+                      value={categoryFilter} onChange={e => { setCategoryFilter(e.target.value); resetBrowsingState(); }}>
+                      <option value="">{text("全部分类", "Category")}</option>
+                      {CATEGORIES.map(c => <option key={c.id} value={c.id}>{categoryLabel(c.id)}</option>)}
+                    </select>
+                    <select className="select-input" aria-label={text("按来源筛选画像", "Filter by source")}
+                      value={sourceFilter} onChange={e => { setSource(e.target.value); resetBrowsingState(); }}>
+                      <option value="">{text("全部来源", "Source")}</option>
+                      {[...sources].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                    </select>
+                    <select className="select-input prof-scope-select" aria-label={text("按场景筛选画像", "Filter by scope")}
+                      value={selectedScope} onChange={e => handleScopeSelect(e.target.value)}>
+                      <option value="all">{text("全部场景", "Scope")}</option>
+                      {scopeOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                    </select>
+                  </div>
+                )}
+                {filtering && (
+                  <div className="prof-filter-summary">
+                    <span role="status">{text("筛选结果", "Matches")} · {filtered.length}</span>
+                    <button type="button" className="prof-link" onClick={() => { resetSearch(); handleScopeSelect("all"); }}>
+                      <CloseIcon width={13} height={13} />{text("清除筛选", "Clear filters")}
+                    </button>
+                  </div>
+                )}
               </div>
 
-              {/* 轻量待审提示条（仅在生效视图且有待审时显示一行，零压迫感） */}
-              {activeTab === "active" && draftEntries.length > 0 && composerMode !== "open" ? (
-                <div className="prof-pending-strip">
-                  <span className="prof-pending-text">
-                    {en ? `Suggestions to review · ${draftEntries.length}` : <>有 <strong>{draftEntries.length}</strong> 条建议待确认</>}
-                  </span>
-                  <div className="prof-pending-actions">
-                    <button
-                      type="button"
-                      className="ghost-btn prof-btn-xs"
-                      onClick={() => setActiveTab("draft")}
-                    >
-                      {en ? "Review" : "去审阅"}
-                    </button>
-
-                  </div>
-                </div>
-              ) : null}
-
-              {/* 旧版杂项清理提示（仅检测到异常问句记录时展示） */}
-              {legacyNoiseIds.length > 0 && onCleanupLegacyEntries ? (
-                <div className="prof-pending-strip warn">
-                  <span className="prof-pending-text">
-                    检测到 {legacyNoiseIds.length} 条旧版误存的原始提问记录，建议清理
-                  </span>
-                  <button
-                    type="button"
-                    className="ghost-btn prof-btn-xs"
-                    disabled={reviewingId !== null}
-                    onClick={() => onCleanupLegacyEntries(legacyNoiseIds)}
-                  >
-                    清理（{legacyNoiseIds.length}）
-                  </button>
-                </div>
-              ) : null}
+              {legacyQuestions.length > 0 && onCleanupLegacyEntries && !composerOpen && (
+                <LegacyQuestions key={JSON.stringify(legacyQuestions.map(item => item.entry_id))}
+                  rows={legacyQuestions} en={en} disabled={reviewingId !== null || loading}
+                  onCleanup={onCleanupLegacyEntries} />
+              )}
 
               {/* 导出 / 预览浮层面板（跟随浅深色主题，置于顶部立即可见） */}
               {exportPreview ? (
-                <div className="prof-preview-sheet">
+                <div className="prof-preview-sheet" ref={previewRef}>
                   <div className="prof-preview-head">
                     <span className="prof-preview-title">
                       <EyeIcon width={14} height={14} />
@@ -1274,6 +1480,7 @@ export function ProfileView({
                   }}>
                   <div className="prof-composer-head">
                     <span className="prof-composer-title">
+                      <EditIcon width={16} height={16} />
                       {manualActiveCount === 0
                         ? (en ? "What do you often have to repeat?" : "有什么习惯，你总要反复交代？")
                         : (en ? "Write a preference" : "添加手动偏好")}
@@ -1386,510 +1593,124 @@ export function ProfileView({
                   ) : (
                     <p className="prof-assurance">
                       {en ? "Manual preferences take priority as soon as you save. Automatic updates won't overwrite them."
-                        : "手动设定立即生效且优先于系统归纳，刷新扫描不会覆盖。"}
+                        : "手动设定立即生效且优先于系统归纳，更新画像时不会被覆盖。"}
                     </p>
                   )}
                   {formError && !duplicate && <p className="answer-error prof-inline-err" role="alert">{formError}</p>}
                 </section>
               ) : null}
 
-              {/* 视图 A：我的画像（按 7 类清晰分组） */}
-              {activeTab === "active" ? (
-                groupedActive.length === 0 ? (
-                  activeEntries.length === 0 ? (
-                    !composerOpen && <div className="prof-empty">
-                      <p className="prof-empty-title">
-                        {loading ? (en ? "Loading preferences…" : "正在同步画像…") :
-                          (en ? "No preferences yet. Choose Add preference to write your first one." : "还没有生效偏好。点「添加偏好」写下第一条。")}
-                      </p>
-                      {!loading && onSynthesizeFromKnowledge && (
+              <div role="tabpanel" id="prof-panel" aria-labelledby={"prof-tab-" + activeTab} tabIndex={0}>
+                {filtered.length === 0 ? (
+                  !(activeTab === "active" && composerOpen && !filtering) && (
+                    <div className="prof-empty">
+                      {loading ? <p>{text("正在同步画像…", "Loading preferences…")}</p> : filtering ? (
+                        <p>{text("没有符合筛选条件的内容。", "No entries match these filters.")}</p>
+                      ) : activeTab === "draft" ? (
+                        <>
+                          <CheckIcon width={21} height={21} />
+                          <strong>{text("暂无待审建议", "Nothing to review")}</strong>
+                          <p>{text("新的偏好建议会出现在这里。采纳后，Savalet 才会在对话中使用。", "New suggestions will appear here. Accept one to use it in future chats.")}</p>
+                        </>
+                      ) : activeTab === "context" ? (
+                        <>
+                          <BookmarkNoteIcon width={21} height={21} />
+                          <strong>{text("还没有资料线索", "No context yet")}</strong>
+                          <p>{text("这里会列出从资料和对话中归纳的主题。你可以将有用的线索转为偏好。", "Topics from your library and chats appear here. You can turn useful ones into preferences.")}</p>
+                        </>
+                      ) : (
+                        <>
+                          <EditIcon width={21} height={21} />
+                          <strong>{text("写下第一条偏好", "Write your first preference")}</strong>
+                          <button type="button" className="ghost-btn prof-btn-sm" onClick={() => openComposerForCategory()}>
+                            <PlusIcon width={13} height={13} />{text("添加偏好", "Add preference")}
+                          </button>
+                        </>
+                      )}
+                      {!loading && !filtering && activeTab !== "active" && onSynthesizeFromKnowledge && (
                         <button type="button" className="ghost-btn prof-btn-sm" disabled={synthesizing}
                           onClick={() => onSynthesizeFromKnowledge("programmatic")}>
-                          {en ? "Find suggestions from my library" : "从知识库归纳建议"}
+                          <RefreshIcon width={13} height={13} />{text("从知识库和对话中归纳", "Learn from my library and chats")}
                         </button>
                       )}
                     </div>
-                  ) : (
-                    <div className="prof-empty-filtered">
-                      <span className="muted-small">{text("当前筛选条件下暂无生效条目。", "No preferences match this filter.")}</span>
-                      <button
-                        type="button"
-                        className="ghost-btn prof-btn-xs"
-                        onClick={() => {
-                          handleScopeSelect("all");
-                          setSearchQuery("");
-                        }}
-                      >
-                        {text("重置筛选", "Reset filters")}
-                      </button>
-                    </div>
                   )
-                ) : (
+                ) : activeTab === "active" ? (
                   <div className="prof-sections">
-                    {groupedActive.map(({ spec, items }) => {
-                      const isTermSection = spec?.id === "terminology";
+                    {groups.map(({ spec, items }) => {
+                      const Icon = CATEGORY_ICONS[spec.id];
+                      const open = !collapsed.has(spec.id);
                       return (
-                        <section key={spec?.id ?? "observations"} className="prof-cat-section">
+                        <section key={spec.id} className="prof-cat-section">
                           <div className="prof-cat-head">
-                            <div className="prof-cat-head-left">
-                              <h4 className="prof-cat-title">{spec ? categoryLabel(spec.id) : (en ? "Context from documents and chats" : "资料与对话线索")}</h4>
-                              <span className="prof-cat-count">{items.length}</span>
-                            </div>
-                            {spec ? (
-                              <button
-                                type="button"
-                                className="prof-cat-add"
-                                onClick={() => openComposerForCategory(spec.id)}
-                                title={en ? `Add to ${spec.en}` : `添加一条「${spec.label}」`}
-                              >
-                                <PlusIcon width={12} height={12} />
-                                <span>{en ? "Add" : "添加"}</span>
+                            <h3>
+                              <button type="button" className="prof-cat-toggle" aria-expanded={open}
+                                onClick={() => setCollapsed(previous => {
+                                  const next = new Set(previous);
+                                  if (open) next.add(spec.id);
+                                  else next.delete(spec.id);
+                                  return next;
+                                })}>
+                                <Icon width={16} height={16} />
+                                <span>{categoryLabel(spec.id)}</span>
+                                <span className="prof-cat-count">{items.length}</span>
+                                <ChevronDownIcon width={13} height={13} />
                               </button>
-                            ) : null}
+                            </h3>
+                            <button type="button" className="prof-cat-add" onClick={() => openComposerForCategory(spec.id)}
+                              aria-label={text("添加偏好", "Add preference") + " · " + categoryLabel(spec.id)}>
+                              <PlusIcon width={13} height={13} />{text("添加", "Add")}
+                            </button>
                           </div>
-                          {!spec ? (
-                            <p className="prof-observation-note">
-                              {text("这些线索不随任务发送。想让 Agent 沿用某条做法，可以编辑后转为手动偏好，或直接置顶。", "These notes stay out of task prompts. Edit and mark a note as manual or pin it to share it with an agent.")}
-                            </p>
-                          ) : null}
-
-                          {isTermSection ? (
-                            <div className="prof-term-grid">
-                              {items.map((entry) => {
-                                const manual = isManualEntry(entry);
-                                const pair = parseTerminologyPair(entry);
-                                const editing = editingId === entry.entry_id;
-                                const signal = formatLearningSignal(entry, en);
-                                return (
-                                  <article
-                                    key={entry.entry_id}
-                                    id={`profile-entry-${entry.entry_id}`} tabIndex={-1}
-                                    className={
-                                      manual || entry.pinned
-                                        ? "prof-term-card is-manual"
-                                        : "prof-term-card is-inferred"
-                                    }
-                                  >
-                                    {editing ? (
-                                      renderInlineEditor(entry, false)
-                                    ) : (
-                                      <>
-                                        <div className="prof-term-main">
-                                          {pair ? (
-                                            <div className="prof-term-pair">
-                                              <code className="prof-term-from">{pair.from}</code>
-                                              <span className="prof-alias-arrow" aria-hidden="true">
-                                                →
-                                              </span>
-                                              <span className="prof-term-to">{pair.to}</span>
-                                            </div>
-                                          ) : (
-                                            <span className="prof-term-to">{entry.value}</span>
-                                          )}
-
-                                          <div className="prof-card-tools">
-                                            {onUpdateEntry ? (
-                                              <button
-                                                type="button"
-                                                className={
-                                                  entry.pinned
-                                                    ? "v2-icon-btn prof-pin-active"
-                                                    : "v2-icon-btn"
-                                                }
-                                                title={entry.pinned ? text("取消置顶", "Unpin") : text("置顶优先注入", "Pin for priority")}
-                                                aria-label={
-                                                  entry.pinned ? text("取消置顶", "Unpin") : text("置顶优先注入", "Pin for priority")
-                                                }
-                                                disabled={isBusyEntry(entry.entry_id)}
-                                                onClick={() =>
-                                                  void onUpdateEntry(entry.entry_id, {
-                                                    pinned: !entry.pinned,
-                                                  })
-                                                }
-                                              >
-                                                <PinIcon width={13} height={13} filled={entry.pinned} />
-                                              </button>
-                                            ) : null}
-                                            {onUpdateEntry ? (
-                                              <button
-                                                type="button"
-                                                className="v2-icon-btn"
-                                                title={text("编辑术语", "Edit alias")}
-                                                aria-label={text("编辑术语", "Edit alias")}
-                                                disabled={isBusyEntry(entry.entry_id)}
-                                                onClick={() => startEditing(entry)}
-                                              >
-                                                <EditIcon width={13} height={13} />
-                                              </button>
-                                            ) : null}
-                                            {onDeleteEntry ? (
-                                              <button
-                                                type="button"
-                                                className="v2-icon-btn danger"
-                                                title={text("删除", "Delete")}
-                                                aria-label={text("删除术语", "Delete alias")}
-                                                disabled={isBusyEntry(entry.entry_id)}
-                                                onClick={() => onDeleteEntry(entry.entry_id)}
-                                              >
-                                                <TrashIcon width={13} height={13} />
-                                              </button>
-                                            ) : null}
-                                          </div>
-                                        </div>
-
-                                        <div className="prof-term-sub">
-                                          <span
-                                            className={
-                                              manual
-                                                ? "prof-chip-badge manual"
-                                                : "prof-chip-badge inferred"
-                                            }
-                                          >
-                                            {entrySource(entry)}
-                                          </span>
-                                          {entry.pinned ? (
-                                            <span className="prof-chip-badge manual">{text("置顶", "Pinned")}</span>
-                                          ) : null}
-                                          {entry.scope !== "global" ? (
-                                            <span className="prof-chip-badge scope">
-                                              {scopeLabel(entry.scope)}
-                                            </span>
-                                          ) : null}
-                                          {!manual && signal ? (
-                                            <span className="prof-signal">{signal}</span>
-                                          ) : null}
-                                        </div>
-                                      </>
-                                    )}
-                                  </article>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <div className="prof-item-list">
-                              {items.map((entry) => {
-                                const manual = isManualEntry(entry);
-                                const title = entryDisplayTitle(entry);
-                                const signal = formatLearningSignal(entry, en);
-                                const hasExcerpt = Boolean(entry.evidence?.excerpt?.trim());
-                                const excerptOpen = expandedEvidenceIds.has(entry.entry_id);
-                                const editing = editingId === entry.entry_id;
-
-                                return (
-                                  <article
-                                    key={entry.entry_id}
-                                    id={`profile-entry-${entry.entry_id}`} tabIndex={-1}
-                                    className={
-                                      manual || entry.pinned
-                                        ? "prof-card is-manual"
-                                        : "prof-card is-inferred"
-                                    }
-                                  >
-                                    {editing ? (
-                                      renderInlineEditor(entry, false)
-                                    ) : (
-                                      <>
-                                        <div className="prof-card-head">
-                                          <div className="prof-card-badges">
-                                            <span
-                                              className={
-                                                manual
-                                                  ? "prof-chip-badge manual"
-                                                  : "prof-chip-badge inferred"
-                                              }
-                                              title={
-                                                manual
-                                                  ? text("手动设定：最高优先级，系统归纳不会覆盖", "Manual preferences take priority over automatic updates")
-                                                  : text("根据对话或知识库归纳", "Learned from chats or your library")
-                                              }
-                                            >
-                                              {entrySource(entry)}
-                                            </span>
-                                            {entry.pinned ? (
-                                              <span className="prof-chip-badge manual">{text("置顶", "Pinned")}</span>
-                                            ) : null}
-                                            {entry.scope !== "global" ? (
-                                              <span className="prof-chip-badge scope">
-                                                {scopeLabel(entry.scope)}
-                                              </span>
-                                            ) : null}
-                                            {title ? (
-                                              <span className="prof-card-title">{title}</span>
-                                            ) : null}
-                                          </div>
-
-                                          <div className="prof-card-right">
-                                            {!manual && signal ? (
-                                              <span className="prof-signal">{signal}</span>
-                                            ) : null}
-
-                                            <div className="prof-card-tools">
-                                              {!manual && onUpdateEntry ? (
-                                                <button
-                                                  type="button"
-                                                  className="prof-promote-btn"
-                                                  title={text("转为手动设定（固定并不再被自动覆盖）", "Keep as a manual preference so automatic updates can't overwrite it")}
-                                                  disabled={isBusyEntry(entry.entry_id)}
-                                                  onClick={() =>
-                                                    void onUpdateEntry(entry.entry_id, {
-                                                      promote_to_explicit: true,
-                                                    })
-                                                  }
-                                                >
-                                                  {text("转为手动保护", "Keep as manual")}
-                                                </button>
-                                              ) : null}
-                                              {onUpdateEntry ? (
-                                                <button
-                                                  type="button"
-                                                  className={
-                                                    entry.pinned
-                                                      ? "v2-icon-btn prof-pin-active"
-                                                      : "v2-icon-btn"
-                                                  }
-                                                  title={entry.pinned ? text("取消置顶", "Unpin") : text("置顶优先注入", "Pin for priority")}
-                                                  aria-label={
-                                                    entry.pinned ? text("取消置顶", "Unpin") : text("置顶优先注入", "Pin for priority")
-                                                  }
-                                                  disabled={isBusyEntry(entry.entry_id)}
-                                                  onClick={() =>
-                                                    void onUpdateEntry(entry.entry_id, {
-                                                      pinned: !entry.pinned,
-                                                    })
-                                                  }
-                                                >
-                                                  <PinIcon
-                                                    width={13}
-                                                    height={13}
-                                                    filled={entry.pinned}
-                                                  />
-                                                </button>
-                                              ) : null}
-                                              {onUpdateEntry ? (
-                                                <button
-                                                  type="button"
-                                                  className="v2-icon-btn"
-                                                  title={text("编辑", "Edit")}
-                                                  aria-label={text("编辑偏好", "Edit preference")}
-                                                  disabled={isBusyEntry(entry.entry_id)}
-                                                  onClick={() => startEditing(entry)}
-                                                >
-                                                  <EditIcon width={13} height={13} />
-                                                </button>
-                                              ) : null}
-                                              {onDeleteEntry ? (
-                                                <button
-                                                  type="button"
-                                                  className="v2-icon-btn danger"
-                                                  title={text("删除", "Delete")}
-                                                  aria-label={text("删除偏好", "Delete preference")}
-                                                  disabled={isBusyEntry(entry.entry_id)}
-                                                  onClick={() => onDeleteEntry(entry.entry_id)}
-                                                >
-                                                  <TrashIcon width={13} height={13} />
-                                                </button>
-                                              ) : null}
-                                            </div>
-                                          </div>
-                                        </div>
-
-                                        <p className="prof-card-value">{profileDisplayText(entry)}</p>
-
-                                        {hasExcerpt ? (
-                                          <div className="prof-evidence-wrap">
-                                            <button
-                                              type="button"
-                                              className="prof-evidence-toggle"
-                                              aria-expanded={excerptOpen}
-                                              onClick={() => toggleEvidence(entry.entry_id)}
-                                            >
-                                              {excerptOpen ? (
-                                                <ChevronDownIcon width={12} height={12} />
-                                              ) : (
-                                                <ChevronRightIcon width={12} height={12} />
-                                              )}
-                                              <span>{text("依据", "Evidence")}</span>
-                                            </button>
-                                            {excerptOpen ? (
-                                              <p className="prof-evidence-text">
-                                                {entry.evidence?.excerpt}
-                                              </p>
-                                            ) : null}
-                                          </div>
-                                        ) : null}
-                                      </>
-                                    )}
-                                  </article>
-                                );
-                              })}
-                            </div>
-                          )}
+                          {open && <div className={spec.id === "terminology" ? "prof-term-grid" : "prof-item-list"}>
+                            {items.map(renderEntry)}
+                          </div>}
                         </section>
                       );
                     })}
                   </div>
-                )
-              ) : (
-                /* 视图 B：待审建议（干净无重复横幅） */
-                <div className="prof-draft-view">
-                  {filteredDrafts.length > 0 ? (
-                    <div className="prof-draft-bar">
-                      <span className="muted-small">
-                        {text("确认后才会用于后续对话。展开建议可核对来源和依据。", "Review suggestions before using them in future chats. Open Evidence to check the source and context.")}
-                      </span>
-                      {onBatchReview ? (
-                        <div className="prof-draft-batch">
-                          <button
-                            type="button"
-                            className="primary-btn prof-btn-xs"
-                            disabled={reviewingId !== null}
-                            onClick={() =>
-                              onBatchReview(
-                                filteredDrafts.map((d) => d.entry_id),
-                                "confirm",
-                              )
-                            }
-                          >
-                            {text(`全部采纳（${filteredDrafts.length}）`, `Accept all (${filteredDrafts.length})`)}
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost-btn prof-btn-xs"
-                            disabled={reviewingId !== null}
-                            onClick={() =>
-                              onBatchReview(
-                                filteredDrafts.map((d) => d.entry_id),
-                                "reject",
-                              )
-                            }
-                          >
-                            {text("全部忽略", "Ignore all")}
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  {filteredDrafts.length === 0 ? (
-                    <div className="prof-empty-filtered">
-                      <span className="muted-small">
-                        {text("暂无待审建议。系统在对话或目录扫描中发现新偏好时会收纳于此。", "Nothing to review. New suggestions from chats and folders appear here.")}
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="prof-item-list">
-                      {filteredDrafts.map((entry) => {
-                        const title = entryDisplayTitle(entry);
-                        const signal = formatLearningSignal(entry, en);
-                        const hasExcerpt = Boolean(entry.evidence?.excerpt?.trim());
-                        const excerptOpen = expandedEvidenceIds.has(entry.entry_id);
-                        const editing = editingId === entry.entry_id;
-                        const previous = entry.supersedes_entry_id
-                          ? activeEntries.find(item => item.entry_id === entry.supersedes_entry_id) : undefined;
-                        const highFreq = (entry.observation_count ?? 1) >= 3;
-
-                        return (
-                          <article key={entry.entry_id} id={`profile-entry-${entry.entry_id}`} tabIndex={-1} className="prof-card is-draft">
-                            {editing ? (
-                              renderInlineEditor(entry, true)
-                            ) : (
-                              <>
-                                <div className="prof-card-head">
-                                  <div className="prof-card-badges">
-                                    {sourceLabel(entry) && <span className="prof-chip-badge scope">{sourceLabel(entry)}</span>}
-                                    <span className="prof-chip-badge cat">
-                                      {isProfileObservation(entry) ? text("资料线索", "Context") : categoryLabel(entry.category)}
-                                    </span>
-                                    {entry.scope !== "global" ? (
-                                      <span className="prof-chip-badge scope">
-                                        {scopeLabel(entry.scope)}
-                                      </span>
-                                    ) : null}
-                                    {entry.supersedes_entry_id ? (
-                                      <span
-                                        className="prof-chip-badge evolve"
-                                        title={text("采纳后将自动替代较早的一条冲突偏好", "Accepting will replace the previous preference")}
-                                      >
-                                        {text("演化更新", "Replaces an earlier preference")}
-                                      </span>
-                                    ) : null}
-                                    {highFreq ? (
-                                      <span className="prof-chip-badge manual">{text("多次出现", "Recurring")}</span>
-                                    ) : null}
-                                    {title ? (
-                                      <span className="prof-card-title">{title}</span>
-                                    ) : null}
-                                  </div>
-                                  {signal ? <span className="prof-signal">{signal}</span> : null}
-                                </div>
-
-                                {previous && <p className="prof-evidence-text">{text("原做法", "Previous")} · {profileDisplayText(previous)}</p>}
-                                <p className="prof-card-value">{profileDisplayText(entry)}</p>
-
-                                {hasExcerpt ? (
-                                  <div className="prof-evidence-wrap">
-                                    <button
-                                      type="button"
-                                      className="prof-evidence-toggle"
-                                      aria-expanded={excerptOpen}
-                                      onClick={() => toggleEvidence(entry.entry_id)}
-                                    >
-                                      {excerptOpen ? (
-                                        <ChevronDownIcon width={12} height={12} />
-                                      ) : (
-                                        <ChevronRightIcon width={12} height={12} />
-                                      )}
-                                      <span>{text("依据", "Evidence")}</span>
-                                    </button>
-                                    {excerptOpen ? (
-                                      <p className="prof-evidence-text">
-                                        {entry.evidence?.excerpt}
-                                      </p>
-                                    ) : null}
-                                  </div>
-                                ) : null}
-
-                                <div className="prof-draft-actions">
-                                  <button
-                                    type="button"
-                                    className="primary-btn prof-btn-xs"
-                                    disabled={isBusyEntry(entry.entry_id)}
-                                    onClick={() => onReview(entry.entry_id, "confirm")}
-                                  >
-                                    {text("采纳", "Accept")}
-                                  </button>
-                                  {onUpdateEntry ? (
-                                    <button
-                                      type="button"
-                                      className="ghost-btn prof-btn-xs"
-                                      disabled={isBusyEntry(entry.entry_id)}
-                                      onClick={() => startEditing(entry)}
-                                    >
-                                      {text("编辑并采纳", "Edit and accept")}
-                                    </button>
-                                  ) : null}
-                                  <button
-                                    type="button"
-                                    className="ghost-btn prof-btn-xs"
-                                    title={text("永久忽略，后续扫描与对话不再重复询问", "Ignore this suggestion and stop suggesting it again")}
-                                    disabled={isBusyEntry(entry.entry_id)}
-                                    onClick={() => onReview(entry.entry_id, "reject")}
-                                  >
-                                    {text("永久忽略", "Ignore permanently")}
-                                  </button>
-                                </div>
-                              </>
-                            )}
-                          </article>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
+                ) : (
+                  <div className="prof-draft-view">
+                    {activeTab === "context" ? (
+                      <p className="prof-observation-note">
+                        {text("这些线索默认不发送给 Agent。想继续使用某条线索或已过期的兴趣，可以将它置顶。", "Context stays out of prompts by default. Pin a note or an expired interest to use it in future chats.")}
+                      </p>
+                    ) : (
+                      <div className="prof-draft-bar">
+                        {onBatchReview && filtered.length > 1 && (
+                          <label>
+                            <input type="checkbox"
+                              ref={node => { if (node) node.indeterminate = selectedIds.length > 0 && !selectionFull && selectedIds.length < filtered.length; }}
+                              checked={selectionFull || selectedIds.length === filtered.length} disabled={reviewingId !== null}
+                              onChange={e => setSelection(e.target.checked ? new Map(filtered.slice(0, REVIEW_LIMIT).map(item => [item.entry_id, item])) : new Map())} />
+                            {filtered.length <= REVIEW_LIMIT ? text("全选", "Select all")
+                              : selectionFull ? text("清空选择", "Clear selection")
+                              : text("选中前 " + REVIEW_LIMIT + " 条", "Select first " + REVIEW_LIMIT)}
+                          </label>
+                        )}
+                        {onBatchReview && selectedIds.length > 0 ? (
+                          <div className="prof-draft-actions">
+                            <button type="button" className="ghost-btn prof-btn-xs" disabled={reviewingId !== null || (!!editingId && selectedSet.has(editingId))}
+                              onClick={() => batchReview("reject")}>
+                              {text("忽略所选", "Ignore selected")}
+                            </button>
+                            <button type="button" className="primary-btn prof-btn-xs" disabled={reviewingId !== null || (!!editingId && selectedSet.has(editingId))}
+                              onClick={() => batchReview("confirm")}>
+                              {text("采纳所选", "Accept selected")} · {selectedIds.length}
+                            </button>
+                          </div>
+                        ) : (
+                          <span>{text("核对来源和依据，采纳后才会生效。", "Check the source and evidence before accepting a suggestion.")}</span>
+                        )}
+                      </div>
+                    )}
+                    <div className="prof-item-list">{filtered.map(renderEntry)}</div>
+                  </div>
+                )}
+              </div>
 
               {/* 底部静默可折叠「已忽略记录」抽屉 */}
-              {rejectedEntries.length > 0 ? (
+              {activeTab === "draft" && rejectedEntries.length > 0 ? (
                 <section className="prof-ignored-drawer">
                   <button
                     type="button"
@@ -1910,7 +1731,7 @@ export function ProfileView({
                       {rejectedEntries.map((entry) => (
                         <div key={entry.entry_id} id={`profile-entry-${entry.entry_id}`} tabIndex={-1} className="prof-ignored-row">
                           <div className="prof-ignored-main">
-                            <span className="prof-chip-badge inferred">
+                            <span className="prof-chip-badge">
                               {isProfileObservation(entry) ? text("资料线索", "Context") : categoryLabel(entry.category)}
                             </span>
                             {entry.scope !== "global" ? (
@@ -1919,7 +1740,7 @@ export function ProfileView({
                               </span>
                             ) : null}
                             <span className="prof-ignored-text">
-                              {entry.label ? `${entry.label} · ` : ""}
+                              {entryDisplayTitle(entry) ? `${entryDisplayTitle(entry)} · ` : ""}
                               {entry.value}
                             </span>
                           </div>
@@ -1934,20 +1755,10 @@ export function ProfileView({
                                 {text("恢复", "Restore")}
                               </button>
                             ) : null}
-                            {onDeleteEntry ? (
-                              <button
-                                type="button"
-                                className="v2-icon-btn danger"
-                                title={text("彻底清除（连同忽略记录一并移除）", "Delete this item and the ignore record")}
-                                aria-label={text("彻底清除忽略记录", "Delete ignored item")}
-                                disabled={isBusyEntry(entry.entry_id)}
-                                onClick={() =>
-                                  onDeleteEntry(entry.entry_id, { purgeTombstone: true })
-                                }
-                              >
-                                <TrashIcon width={13} height={13} />
-                              </button>
-                            ) : null}
+                            {onDeleteEntry && (
+                              <RemovePreference key={entry.updated_at} en={en} ignored busy={isBusyEntry(entry.entry_id)}
+                                onConfirm={() => onDeleteEntry(entry.entry_id, { purgeTombstone: true })} />
+                            )}
                           </div>
                         </div>
                       ))}

@@ -4,6 +4,10 @@ import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 
 /** 以条件中的主题匹配任务，不能用例子里的名词反向触发。 */
 export function exampleTopic(text: string): string | null {
+  // Keep the speaker's chosen kind of example and the subject it applies to.
+  // Only a self-contained learning statement qualifies, never a one-off ask.
+  const personal = /^我(?:(?:平时|一般|通常|一向)(?:更|比较)?(?:喜欢|习惯|偏好)?|(?:更|比较)?(?:喜欢|习惯|偏好))(?:用|拿|靠|通过|借助)(?:一个|些)?(?:日常生活|日常|生活|实际|现实|具体|身边|真实|工作|简单|常见)(?:当中|中|里)?的?小?(?:例子|实例|示例|案例)(?:来|去)?(?:理解|学习|弄懂|搞懂)([\p{L}\p{N} +#-]{2,32})[。！!]?$/u.exec(text.trim());
+  if (personal?.[1] && !/这次|除非|如果|但是|怎么|为什么|能否|是否|什么|别|不要|不用|[吗呢吧]$/.test(personal[1])) return personal[1].trim();
   const match = /^(?:以后|平时)?(?:讲解?|解释|学习|讨论)\s*([\p{L}\p{N}][\p{L}\p{N} +#/-]{1,39}?)(?:时|的时候)[，, ]*我(?:更)?(?:习惯|喜欢|偏好)用[\p{L}\p{N} +#/-]{2,64}(?:来理解|作例子|做例子|举例|打比方)[。！!]?$/u.exec(text.trim());
   return match?.[1] && !/不要|不再|这次|仅限|不用记/.test(text) ? match[1].trim() : null;
 }
@@ -11,9 +15,13 @@ export function exampleTopic(text: string): string | null {
 export function parseExamplePreference(text: string): ProgrammaticCandidate | null {
   const topic = exampleTopic(text);
   if (!topic) return null;
+  // Repeated descriptions of learning new concepts should share a review
+  // item. Keep named subjects such as "经济学概念" independent.
+  const topicKey = /^我/.test(text.trim()) && /^(?:新的?|陌生的?|抽象的?|复杂的?)?(?:概念|知识点)$/.test(topic)
+    ? "概念" : topic.toLowerCase();
   return {
     category: "workflow", scope: "global", label: "举例方式",
-    key: "example_for_" + createHash("sha256").update(topic.toLowerCase()).digest("hex").slice(0, 12),
+    key: "example_for_" + createHash("sha256").update(topicKey).digest("hex").slice(0, 12),
     value: text.trim(), excerpt: text.trim(), confidence: 0.8, source_session_id: "dialogue_extraction",
   };
 }

@@ -63,8 +63,7 @@ function jsonl(path: string, items: object[]) {
   writeFileSync(path, items.map(item => JSON.stringify(item)).join("\n") + "\n");
 }
 
-function codexFile(home: string) {
-  const d = new Date();
+function codexFile(home: string, d = new Date()) {
   return join(home, ".codex", "sessions", String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, "0"),
     String(d.getDate()).padStart(2, "0"), "rollout-isolated.jsonl");
 }
@@ -194,6 +193,36 @@ test("a refusal vetoes the adjacent user turn and the current thread, without si
   assert.equal(localSuggestions([session("这次聊天里不要学习我的偏好。", "以后叫我小白。")]).length, 0);
   const result = localSuggestions([session("以后叫我小白。", "请勿记录这段聊天。"), { ...session("以后叫我初夏。"), session_id: "b" }]);
   assert.deepEqual(result.map(item => item.value), ["称呼我为初夏"]);
+});
+
+test("a mixed turn retains only the learning choice, merges similar statements and respects a later veto", () => {
+  const session = (id: string, ...texts: string[]) => ({ session_id: id, title: "",
+    turns: texts.map(text => ({ role: "user" as const, text })) });
+  const first = session("week1", "我一般借助实际案例学习抽象概念。什么是通胀？");
+  const second = session("week2", "我更喜欢用具体例子来理解新知识点。请介绍下光的折射。");
+  const scoped = session("week3", "我读文章时比较习惯先看摘要。帮我总结这段。");
+  const proposals = localSuggestions([first, second, scoped]);
+  assert.equal(proposals.length, 2);
+  assert.ok(proposals.some(p => p.value === "读文章时，先看摘要。"));
+  assert.doesNotMatch(JSON.stringify(proposals), /通胀|折射|总结这段/);
+  assert.deepEqual(localSuggestions([session("stop", first.turns[0]!.text, "别把刚才的话记下来。")]), []);
+  assert.deepEqual(localSuggestions([session("once", "这次请先给一个例子。讲讲复利。")]), []);
+});
+
+test("a recently active Codex thread can predate this week and start with feedback before a large tool result", async t => {
+  const f = await fixture(t);
+  const log = codexFile(f.home, new Date(Date.now() - 12 * 86400000));
+  jsonl(log, [header, event("以后叫我旧称呼", Date.now() - 8 * 86400000),
+    event("我读书时喜欢先看目录。"),
+    { type: "event_msg", payload: { type: "tool_result", output: "x".repeat(5 * 1024 * 1024) } }]);
+  await f.set("codex", true, true);
+  const entries = await f.entries();
+  assert.deepEqual(entries.map(e => e.value), ["读书时，先看目录。"]);
+  assert.equal(entries[0].status, "draft");
+  appendFileSync(log, JSON.stringify(event("以后聊天自然一点就好")) + "\n");
+  await f.post({ action: "scan" });
+  await f.idle();
+  assert.equal((await f.entries()).length, 2);
 });
 
 test("Codex completed items keep user feedback across large tool appends but reject child and replayed input", async t => {

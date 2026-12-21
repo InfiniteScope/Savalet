@@ -39,14 +39,14 @@ export function preferenceText(entry: UserProfileEntry): string {
 }
 
 const NO_PROFILE = /(?:不要|别|禁用|禁止|严禁|忽略|无需|不必|不用|不需要|不)(?:再)?(?:读取|参考|根据|使用|调用|结合|考虑|看|查|拿|用)?(?:任何|我的?|用户|个人|历史|已有|之前的|过去的){0,3}(?:偏好|画像)|\b(?:without|ignore|do not use|don't use) (?:my )?(?:profile|preferences)\b/i;
-const NO_EXAMPLE = /(?:不要|不用|无需|别|不必|不|不需要|省略|禁止|严禁|避免|跳过)(?:再)?(?:举例|提供(?:例子|示例|实例)|举.{0,5}例子|例子|用.{0,10}例子|给(?:出)?(?:例子|示例|实例))|只(?:想)?(?:要|给|输出|写|看|列出?)(?:出)?(?:代码|结论|答案|结果|公式|定义)|一句话(?!.*(?:举例|例子|类比|比喻))|\b(?:no|without) examples?\b/i;
-const NO_ANALOGY = /(?:不要|不用|无需|别|不必|不|不需要|省略|禁止|严禁|避免|跳过)(?:再)?(?:用.{0,10}|做|作|使用)?(?:打比方|类比|比喻)|\b(?:no|without) (?:analogies|an analogy|metaphors?)\b/i;
+const NO_EXAMPLE = /(?:不要|不用|无需|别|不必|不|不需要|省略|禁止|严禁|避免|跳过)(?:再)?(?:举(?:一?个)?例|提供(?:例子|示例|实例)|举.{0,5}例子|例子|用.{0,10}例子|给(?:出)?(?:例子|示例|实例))|只(?:想)?(?:要|给|输出|写|看|列出?)(?:出)?(?:代码|结论|答案|结果|公式|定义)|一句话(?!.*(?:举例|例子|类比|比喻))|\b(?:no|without) examples?\b/i;
+const NO_ANALOGY = /(?:不要|不用|无需|别|不必|不|不需要|省略|禁止|严禁|避免|跳过)(?:再)?(?:用.{0,10}|做|作|使用)?(?:打(?:一?个)?比方|类比|比喻)|\b(?:no|without) (?:analogies|an analogy|metaphors?)\b/i;
 export function declinesTaskProfile(query: string): boolean {
   return NO_PROFILE.test(query);
 }
 
-const ANALOGY = /类比|比喻|打比方/;
-const EXAMPLE = /例子|举例|实例|数值示例/;
+const ANALOGY = /类比|比喻|打(?:一?个)?比方/;
+const EXAMPLE = /例子|举(?:一?个)?例|实例|示例/;
 const GENERIC_CONCEPT = /^(?:新的?|陌生的?|抽象的?|复杂的?|专业的?|不熟悉的?)?(?:概念|原理|知识点|术语|方法)$/;
 
 /** Limit automatic teaching cues to explanatory tasks, including short requests. */
@@ -55,6 +55,7 @@ function explains(query: string): boolean {
   const short = /说说|谈谈|聊聊|说一下|通俗点|通俗地说|没弄懂|没看懂/.test(query) && (QUANTITATIVE_TOPIC.test(query) || /概念|原理|机制|术语/.test(query));
   if (!short && !/讲[讲解下]|讲一讲|讲一下|解释|解读|介绍|什么是|是什么|是啥|怎么回事|是什么意思|怎么理解|如何理解|怎么用|如何使用|什么原理|(?:的原理|的定义|的概念|区别)[?？]?$|举例|入门|科普|类比|打比方|\b(?:explain|what is|walk me through|how does)\b/i.test(query)) return false;
   if (/我的|你的|你觉得|推荐|最新|怎么写|联网查|翻译|润色|改写|出(?:一|个|份|套)?(?:试)?卷|试题|试卷|考试题|自我介绍|介绍(?:一下|下)?(?:你自己|自己|你能|你会)|(?:查询|搜索|查找|找到|找出|列出|整理).{0,24}(?:文件|文章|文档|资料|笔记|记录)|\b(?:translate|rewrite|exam|quiz)\b/i.test(query)) return false;
+  if (/出题|出(?:一|两|三|几|\d+)?道.{0,24}题|(?:撰写|写|起草|生成|制作).{0,24}(?:报告|文章|文案|讲稿|邮件|演示文稿)/.test(query)) return false;
   return !practiceFor(query);
 }
 
@@ -79,8 +80,8 @@ function generalAnalogy(entry: UserProfileEntry): boolean {
 function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
   if (entry.category === "communication" || entry.category === "workflow") {
     const text = preferenceText(entry);
-    if ((/不主动举例/.test(text) && EXAMPLE.test(query)) ||
-        (/不主动打比方/.test(text) && ANALOGY.test(query)) ||
+    if (((/不主动举例/.test(text) || (EXAMPLE.test(text) && NO_EXAMPLE.test(text))) && EXAMPLE.test(query)) ||
+        ((/不主动打比方/.test(text) || NO_ANALOGY.test(text)) && ANALOGY.test(query)) ||
         (/默认不用表格/.test(text) && /表格|用表/.test(query))) return true;
     if (entry.key === "behavior_steps" && (!/步骤|操作|配置|安装|使用|流程|上手|实操|教我|怎么做|怎么办|如何做|\bhow to\b/i.test(query) ||
         /不.{0,4}步骤|只要|只给|一句话/.test(query))) return true;
@@ -155,7 +156,14 @@ function eligible(entries: readonly UserProfileEntry[], options: TaskProfileOpti
 }
 
 function teachingTopic(entry: UserProfileEntry): string | null | undefined {
-  if (entry.category === "workflow") return exampleTopic(entry.value);
+  if (entry.category === "workflow") {
+    const topic = exampleTopic(entry.value);
+    if (topic) return topic;
+    // An approved "讲概念时，…" routine describes a type of task. The
+    // actual question need not contain the literal trigger "讲概念".
+    const subject = routineTrigger(entry.value)?.match(/^(?:给我|向我|跟我)?(?:讲解?|解释|介绍|解读)(.+)$/u)?.[1];
+    if (subject && GENERIC_CONCEPT.test(subject)) return subject;
+  }
   if (entry.category === "communication") {
     return entry.value.match(/^(?:讲解?|解释|讨论)([^，。]{2,30}?)时[，, ]*(?:我)?(?:习惯|喜欢|偏好)?用.+(?:举例|例子|类比)/u)?.[1];
   }
@@ -213,8 +221,8 @@ function rankEntries(entries: readonly UserProfileEntry[], options: TaskProfileO
     const routine = (entry.category === "workflow" && (entry.key.startsWith("routine_") || (!!routineTrigger(entry.value) && !exampleTopic(entry.value)))) ||
       (entry.key === "answer_structure" && !!routineTrigger(entry.value)) ||
       (entry.category === "communication" && /(?:分享|演讲|汇报|讲座|交流会|讨论会)$/.test(routineTrigger(entry.value) ?? ""));
-    if (routine && !routineApplies(entry.value, query, entry.label)) continue;
     const topic = teachingTopic(entry);
+    if (routine && !topic && !routineApplies(entry.value, query, entry.label)) continue;
     if (topic) {
       if (!explains(query)) continue;
       // An explicit teaching context can be paraphrased. For less similar
