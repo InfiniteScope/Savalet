@@ -173,6 +173,7 @@ import {
   isPtyPreset, isSameOriginDesktopRequest, parseDesktopShellRequest,
   type DesktopBridgeClient,
 } from "./desktop-bridge.ts";
+import { fetchDesktopDownloads } from "./desktop-downloads.ts";
 import {
   createPluginSettingsStore,
   findOfficialPlugin,
@@ -928,6 +929,7 @@ export interface SavaletServerOptions {
   llm?: LlmGateway;
   runtime?: PluginRuntime;
   desktop_bridge?: DesktopBridgeClient;
+  desktop_downloads_fetch_impl?: typeof fetch;
   services?: AppServices;
   audit?: AuditTrail;
   /** 便于集成测试注入只做协议解析的 handler；默认使用完整 orchestrator。 */
@@ -4035,11 +4037,21 @@ export async function createSavaletServer(
       return sendJson(res, 200, discovery.view(profile && interestWeights(profile)));
     }
     if (path === "/api/admin/desktop/shell") return handleDesktopShell(req, res);
-    if (path.startsWith("/api/admin/desktop/update/")) {
+    if (path === "/api/admin/desktop/downloads" || path.startsWith("/api/admin/desktop/update/")) {
       if (!requireDesktopAdmin(req, res) || !desktopBridge) return;
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       if (!isSameOriginDesktopRequest(req) || req.headers.origin === undefined) {
         return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      }
+      if (path === "/api/admin/desktop/downloads") {
+        if (url.search || req.headers["transfer-encoding"] || Number(req.headers["content-length"] ?? 0) !== 0) {
+          return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        }
+        try {
+          return sendJson(res, 200, await fetchDesktopDownloads(options.desktop_downloads_fetch_impl));
+        } catch {
+          return sendFailure(res, 502, "DOWNLOADS_UNAVAILABLE");
+        }
       }
       const action = /^\/api\/admin\/desktop\/update\/(status|auto|check|download|install|mode-manual|mode-check|mode-download)$/.exec(path)?.[1];
       if (!action) return sendFailure(res, 404, "NOT_FOUND");

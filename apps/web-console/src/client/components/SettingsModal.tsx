@@ -1390,7 +1390,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                {health?.desktop_host && <DesktopUpdates updates={updates} en={language === "en"} />}
+                {canManage && health?.desktop_host && <DesktopUpdates updates={updates} en={language === "en"} />}
                 <div className="v2-about-grid">
                   <div className="v2-about-metric">
                     <span className="v2-about-metric-label">数据面守护进程</span>

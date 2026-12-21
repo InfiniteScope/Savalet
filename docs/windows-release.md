@@ -16,7 +16,26 @@
 
 在「设置 → 关于」选择更新方式。默认在启动时和运行期间每 24 小时检查一次 GitHub 发布清单。手动模式仅在点击检查时联网。自动下载模式会在发现更新后下载并验签。三种方式都需要用户确认安装。安装前先保存工作，结束终端会话并等待当前任务完成。当前会话退出后，如仍未安装，下次启动需重新下载。
 
-0.2.0 Beta 只检查 GitHub 最新正式版，收不到预发布版。请先备份，再从[发布页](https://github.com/InfiniteScope/Savalet/releases)手动安装一次 0.2.1 Beta 或更高版本。自 0.2.1 起，Windows 测试包优先读取[测试版更新清单](../updates/windows-beta.json)。访问该清单失败时可回退到正式版入口。正式包仍只读取正式版入口。
+### 手动下载或升级
+
+打开[官网 Windows 下载区](https://savalet.infinitescope.site/#windows)，点击「下载 Windows x64」。也可进入 [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases)，展开目标版本下的 **Assets**，选择以 `_x64-setup.exe` 结尾的安装包。旁边的 `.sig` 是签名文件，`latest.json` 是更新清单。
+
+1. 在「设置 → 存储与数据」创建备份，另行保留知识库原文件。保存工作，从托盘退出 Savalet。
+2. 若旧版提示下载或签名校验失败，请丢弃那次下载的文件，重新从上面的入口下载。以 0.2.2 为例，下载 [Windows x64 安装包](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.2/Savalet_0.2.2_x64-setup.exe)和同版本的 [SHA256SUMS](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.2/SHA256SUMS)。
+3. 在下载目录打开 PowerShell，运行 `Get-FileHash .\Savalet_0.2.2_x64-setup.exe -Algorithm SHA256`。核对同名文件的哈希，忽略大小写。如有不符，请停止安装。
+4. 校验一致后，运行 EXE 覆盖安装，保留原有数据。重新打开后核对版本、历史对话和偏好。
+
+0.2.0 Beta 只检查正式版。0.2.1 和 0.2.2 Beta 优先读取[测试版清单](../updates/windows-beta.json)，读取失败时只能回退到正式版入口。旧版把网络中断、下载失败和验签失败合并提示。刚发布时，如果还读到缓存的清单，可以稍后手动检查或直接使用官网下载区。
+
+### 更新器改动（尚未随安装包发布）
+
+在桌面端「设置 → 关于 → 手动下载」点击安装包文件名，可用默认浏览器直接下载。点击「复制下载链接」即可取得对应安装包的直链。旁边的 `SHA256SUMS` 与安装包属于同一版本。
+
+发现更新后，这里直接显示新版本的安装包。只知道本机版本时，会标明「当前版本」。点击「刷新下载链接」可独立查询官网发布目录，即使自动检查失败也能获取新链接。此操作不改变更新模式，不触发安装。官网和 GitHub 发布页作为备用入口保留。
+
+Windows 测试版检查时请求最新清单，主地址不可用或未发现更新时，从 GitHub Contents API 复查同一文件。两个测试版来源均不可用时，只有更高的正式版可以作为补充。正式版只查询正式通道。
+
+自动检查失败后，工作台每 15 分钟重试，最多 3 次，随后恢复每日检查。下载中断时在本次任务中最多重试 2 次。服务器提供强 ETag 时可以从中断处继续，文件标识或范围不符时从头下载。下载完成和安装前都要校验签名与版本。签名失败会丢弃文件并要求重新检查。手动模式不会自动联网检查。
 
 ## 迁移、备份与恢复
 
@@ -56,7 +75,14 @@ pnpm package:windows -Notes "本次版本的更新说明"
 1. 先在隔离环境安装旧版，测试有新版本、签名异常、版本不符、安装后重启、数据保留及手动模式。检查包内第三方授权、校验值、Windows 签名和干净系统的首次启动。
 2. 经授权后，向[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 发布。标签必须是 `v<三段式数字版本>`。Windows 上传同批次的 `Savalet_<版本>_x64-setup.exe`、对应 `.exe.sig`、`latest.json` 和 `SHA256SUMS`。保持文件名不变，检查清单中的版本、说明和下载地址。其他平台的附件见[桌面平台指南](desktop-platforms.md)。
 3. 测试版在 GitHub 勾选 **Pre-release**。[官网](../apps/site/README.md#release-index)可按平台列出公开预发布附件。[GitHub 最新正式版](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)排除草稿和预发布版。正式发布需使用高于测试包的版本并重新签名。不要把缺少 Windows 清单的发行版设为最新正式版。
-4. 先确认发布页附件可匿名访问，核对上传的文件摘要和本地签名。再将同批次的 `release/latest.json` 原样复制到 `updates/windows-beta.json` 并提交到主分支。正式版高于当前测试版时也要同步该文件，读取成功时更新器不会继续比较备用入口。检查[测试版清单](https://raw.githubusercontent.com/InfiniteScope/Savalet/main/updates/windows-beta.json)和适用的[正式版清单](https://github.com/InfiniteScope/Savalet/releases/latest/download/latest.json)。使用上一版检查、下载、确认重启，并核对配置与索引。
+4. 先确认发布页附件可匿名访问，核对上传的文件摘要和本地签名。随即将同批次的 `release/latest.json` 原样复制到 `updates/windows-beta.json` 并提交到主分支。正式版高于当前测试版时也要同步该文件。检查[测试版清单](https://raw.githubusercontent.com/InfiniteScope/Savalet/main/updates/windows-beta.json)和适用的[正式版清单](https://github.com/InfiniteScope/Savalet/releases/latest/download/latest.json)。使用上一版检查、下载、确认重启，并核对配置与索引。
 5. 如需修正已发布内容，递增版本并重新签名。客户端限制下载地址，验证签名和版本，拒绝降级。不要重复使用已发布版本号。
+
+下载与验签可以独立复测。下面的 Windows 测试使用当前源码和模拟的起始版本，访问线上清单并下载一次安装包到内存，还会检查截断文件和错误版本是否被拒绝。它不会启动安装程序。请在本地清单与主分支同步后执行。
+
+```powershell
+$env:SAVALET_TEST_FROM = "0.2.1"
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features packaged --lib verify_live_beta_without_installing -- --ignored --nocapture
+```
 
 **内测迁移**　早期 Windows 内测包内置了旧的独立发行地址和下载白名单，切换代码不会改写已安装的客户端。请先备份，再手动安装首个使用主仓库通道的新包一次，此后再用应用内更新。不要将旧包的清单挪到新渠道复用。

@@ -509,6 +509,10 @@ export type UpdateMode = "manual" | "check" | "download";
 export type UpdateAction = "status" | "auto" | "check" | "download" | "install" | `mode-${UpdateMode}`;
 export interface UpdateState {
   version: string;
+  platform?: string;
+  arch?: string;
+  channel?: "beta" | "stable";
+  issue?: "network" | "manifest" | "signature" | "install" | "download" | null;
   phase: "idle" | "disabled" | "checking" | "current" | "available" | "downloading" | "ready" | "installing" | "check_failed" | "download_failed";
   mode: UpdateMode;
   next?: string | null;
@@ -519,6 +523,14 @@ export interface UpdateState {
 
 export async function desktopUpdate(action: UpdateAction): Promise<UpdateState> {
   return requestJson<UpdateState>("/api/admin/desktop/update/" + action, { method: "POST" });
+}
+
+export type DesktopTarget = "win-x64" | "mac-x64" | "mac-arm64" | "linux-x64" | "linux-arm64";
+export type DesktopBuilds = Partial<Record<DesktopTarget, { version: string; preview: boolean }>>;
+
+export async function fetchDesktopDownloads(): Promise<DesktopBuilds> {
+  const { builds } = await requestJson<{ builds: DesktopBuilds }>("/api/admin/desktop/downloads", { method: "POST" });
+  return builds;
 }
 
 export async function fetchDesktopWindowState(): Promise<{ maximized: boolean }> {

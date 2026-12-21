@@ -14356,6 +14356,24 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
 .v2-update-panel details { font-size: 13px; color: var(--ink-secondary); overflow-wrap: anywhere; }
 .v2-update-panel details p { white-space: pre-wrap; max-height: 160px; overflow: auto; }
 .v2-update-panel summary { cursor: pointer; padding: 8px 0; }
+.v2-update-files { display: grid; width: 100%; min-width: 0; gap: 8px; }
+.v2-update-panel .v2-btn-row { flex-wrap: wrap; }
+.v2-update-download .v2-update-installer {
+  color: var(--accent-teal); max-width: 100%; height: auto; white-space: normal;
+  overflow-wrap: anywhere; text-decoration: none;
+}
+.v2-update-download .v2-update-links { gap: 6px 16px; }
+.v2-update-links :is(a, button) {
+  display: inline-flex; gap: 4px; align-items: center; min-height: 26px;
+  padding: 0; color: var(--ink-secondary); font-size: 12px; text-decoration: none;
+}
+.v2-update-links :is(a, button):hover { color: var(--accent-teal); text-decoration: underline; }
+.v2-update-download label { flex-basis: 100%; }
+.v2-update-download input {
+  display: block; width: 100%; padding: 6px 10px; margin-top: 4px;
+  border: 1px solid var(--line-strong); border-radius: 8px;
+  background: var(--bg-surface); color: var(--ink-primary);
+}
 
 .work-tasks {
   flex: none;

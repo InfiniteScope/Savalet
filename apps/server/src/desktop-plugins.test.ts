@@ -12,6 +12,7 @@ import { createSavaletServer, normalizeAppConfig, type SavaletServerOptions } fr
 
 const CONFIRM = "/api/admin/verifier/confirm";
 const TERMINAL = "/api/admin/desktop/pty/sessions";
+const DOWNLOADS = "/api/admin/desktop/downloads";
 const WINDOW = "/api/admin/desktop/window";
 const WINDOW_ROUTES = [
   ["GET", "state", { maximized: false }],
@@ -31,6 +32,7 @@ async function start(t: TestContext, options: {
   failCompanion?: boolean;
   serverMode?: boolean;
   localAuto?: boolean;
+  downloadsFetch?: typeof fetch;
   handler?: SavaletServerOptions["handler"];
 } = {}) {
   const cwd = mkdtempSync(join(realpathSync.native(tmpdir()), "savalet-desktop-plugins-"));
@@ -75,6 +77,7 @@ async function start(t: TestContext, options: {
   const server = await createSavaletServer({
     config, cwd, env, ipc, config_path: null, knowledge_org_path: join(cwd, "data", "knowledge-org.json"),
     ...(options.browser ? {} : { desktop_bridge }),
+    desktop_downloads_fetch_impl: options.downloadsFetch,
     ...(options.handler ? { handler: options.handler } : {}),
     folder_picker: async () => {
       calls.push("fallbackFolder");
@@ -286,7 +289,7 @@ test("desktop-only endpoints and toggles are unavailable in local web and server
       const health = (await request("GET", "/health")).body;
       assert.equal(health.desktop_host, false);
       assert.equal(health.desktop_instance_id, undefined);
-      for (const [method, path, body] of [["GET", TERMINAL], ["POST", CONFIRM, args]] as const) {
+      for (const [method, path, body] of [["GET", TERMINAL], ["POST", CONFIRM, args], ["POST", DOWNLOADS]] as const) {
         const denied = await request(method, path, body);
         assert.equal(denied.status, 403);
         assert.equal(denied.body.error, serverMode ? "ACTION_FORBIDDEN" : "DESKTOP_ONLY");
@@ -315,6 +318,95 @@ test("desktop updates require a same-origin POST and never forward download URLs
   assert.equal((await request("POST", path + "other", {}, false, { Origin: base })).status, 404);
   assert.equal((await request("POST", path + "download", { url: "https://example.test" }, false, { Origin: base })).status, 200);
   assert.deepEqual(calls, [["POST", "/desktop/update/download", undefined]]);
+});
+
+test("manual downloads are owner-only and fetch an anonymous fixed index only on explicit refresh", async (t) => {
+  const outbound: Parameters<typeof fetch>[] = [];
+  const { base, calls, request } = await start(t, {
+    downloadsFetch: async (url, init) => {
+      outbound.push([url, init]);
+      return Response.json({ public: true, releases: outbound.length === 1 ? [] : [
+        { version: "0.2.3", preview: true, files: ["Savalet-0.2.3-Linux-arm64.deb"] },
+      ] });
+    },
+  });
+  const origin = { Origin: base };
+  assert.equal((await request("POST", DOWNLOADS, undefined, false, origin)).status, 403);
+  assert.equal((await request("POST", DOWNLOADS)).status, 403);
+  assert.equal((await request("POST", DOWNLOADS, undefined, true, { Origin: "https://example.test" })).status, 403);
+  assert.equal((await request("POST", DOWNLOADS, undefined, true, { ...origin, "X-Forwarded-For": "127.0.0.1" })).status, 403);
+  assert.equal((await request("GET", DOWNLOADS, undefined, true, origin)).status, 405);
+  assert.equal((await request("POST", DOWNLOADS + "?version=2.0.0", undefined, true, origin)).status, 400);
+  assert.equal((await request("POST", DOWNLOADS, { url: "https://example.test" }, true, origin)).status, 400);
+  assert.equal((await request("POST", "/api/admin/desktop/update/auto", undefined, true, origin)).status, 200);
+  assert.deepEqual(outbound, []);
+  const result = await request("POST", DOWNLOADS, undefined, true, { ...origin, Cookie: "session=private" });
+  assert.deepEqual(result, { status: 200, body: { builds: {} } });
+  assert.deepEqual(calls, [["POST", "/desktop/update/auto", undefined]]);
+  assert.equal(outbound.length, 1);
+  const [url, init] = outbound[0]!;
+  assert.ok(init);
+  assert.equal(url, "https://savalet.infinitescope.site/releases.json");
+  assert.equal(init.method, "GET");
+  assert.equal(init.credentials, "omit");
+  assert.equal(init.redirect, "error");
+  assert.ok(init.signal instanceof AbortSignal);
+  assert.deepEqual(init.headers, { Accept: "application/json" });
+  assert.equal(init.body, undefined);
+  assert.deepEqual((await request("POST", DOWNLOADS, undefined, true, origin)).body,
+    { builds: { "linux-arm64": { version: "0.2.3", preview: true } } });
+  assert.equal(outbound.length, 2);
+});
+
+test("manual downloads select the first matching official installer per platform and return no URLs", async (t) => {
+  const { base, request } = await start(t, {
+    localAuto: true,
+    downloadsFetch: async () => Response.json({
+      public: true,
+      releases: [
+        null,
+        { version: "x/../0.2.4", preview: true, files: ["Savalet_x/../0.2.4_x64-setup.exe"] },
+        { version: "0.2.4", preview: "false", files: ["Savalet_0.2.4_x64-setup.exe"] },
+        { version: "0.2.3", preview: true, url: "https://example.test", files: [
+          "Savalet_0.2.3_x64-setup.exe", "Savalet-0.2.3-macOS-arm64.dmg", "Savalet-0.2.3-Linux-x64.deb.sig",
+          "https://example.test/Savalet-0.2.3-Linux-arm64.deb", "Savalet-0.2.2-macOS-x64.dmg",
+        ] },
+        { version: "0.2.2", preview: false, files: [
+          "Savalet_0.2.2_x64-setup.exe", "Savalet-0.2.2-macOS-x64.dmg", "Savalet-0.2.2-Linux-x64.deb",
+        ] },
+      ],
+    }),
+  });
+  assert.deepEqual(await request("POST", DOWNLOADS, undefined, false, { Origin: base }), {
+    status: 200, body: { builds: {
+      "win-x64": { version: "0.2.3", preview: true },
+      "mac-arm64": { version: "0.2.3", preview: true },
+      "mac-x64": { version: "0.2.2", preview: false },
+      "linux-x64": { version: "0.2.2", preview: false },
+    } },
+  });
+});
+
+test("manual downloads reject unavailable, non-public, malformed and oversized indexes without exposing details", async (t) => {
+  const upstream = [
+    () => Response.redirect("https://example.test/secret"),
+    () => new Response("private details", { status: 503 }),
+    () => Response.json({ public: false, releases: [] }),
+    () => Response.json({ public: true, releases: {} }),
+    () => new Response("invalid json"),
+    () => Response.json({ public: true, releases: [] }, { headers: { "Content-Length": "1000000" } }),
+    () => Response.json({ public: true, releases: [], padding: "x".repeat(128 * 1024) }),
+    () => { throw new Error("private timeout details"); },
+  ];
+  const { base, request } = await start(t, { downloadsFetch: async () => upstream.shift()!() });
+  const count = upstream.length;
+  for (let i = 0; i < count; i++) {
+    const res = await request("POST", DOWNLOADS, undefined, true, { Origin: base });
+    assert.equal(res.status, 502);
+    assert.equal(res.body.error, "DOWNLOADS_UNAVAILABLE");
+    assert.doesNotMatch(JSON.stringify(res.body), /private|secret/);
+  }
+  assert.equal(upstream.length, 0);
 });
 
 test("desktop window routes use the bridge without plugins and reject cross-origin requests", async (t) => {

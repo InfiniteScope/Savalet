@@ -324,7 +324,10 @@ async fn update_action(
     #[cfg(not(windows))]
     {
         let _ = (action, win);
-        Ok(Json(json!({ "phase": "disabled", "version": env!("CARGO_PKG_VERSION") })))
+        Ok(Json(json!({
+            "phase": "disabled", "version": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS, "arch": std::env::consts::ARCH,
+        })))
     }
 }
 

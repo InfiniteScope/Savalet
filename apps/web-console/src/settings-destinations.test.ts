@@ -12,6 +12,9 @@ test("common tasks resolve to the actual setting without requiring a tab name", 
     ["一键接入", "interop", "local"],
     ["系统终端", "plugins", "harness-dock"],
     ["脚本验证", "plugins", "desktop-verifier"],
+    ["手动下载", "about", "updates"],
+    ["GitHub Releases", "about", "updates"],
+    ["下载链接", "about", "updates"],
     ["温度", "orchestration", "budget"],
     ["上下文 压缩", "orchestration", "compaction"],
     ["system prompt", "instructions", "prompt"],
@@ -29,7 +32,7 @@ test("remote, local and desktop search only offer relevant actions", () => {
     assert.ok(!settingsDestinations(query, "en", true, false, false).some(hit => hit.id === id));
     assert.ok(settingsDestinations(query, "en", true, false, true).some(hit => hit.id === id));
   }
-  for (const query of ["floating window", "terminal", "tray", "verifier"]) {
+  for (const query of ["floating window", "terminal", "tray", "verifier", "manual download"]) {
     assert.ok(settingsDestinations(query, "en", true, true).length > 0);
     assert.deepEqual(settingsDestinations(query, "en", true, false, true), []);
   }

@@ -1,4 +1,8 @@
 //! Only the native host can select a feed, hold verified bytes and start an installer.
+mod transport;
+
+use semver::Version;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -7,14 +11,37 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Error as UpdateError, Update, UpdaterExt};
 
 const RELEASES: &str = "https://github.com/InfiniteScope/Savalet/releases/";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Issue {
+    Network,
+    Manifest,
+    Signature,
+    Download,
+    Install,
+}
+
+fn install_issue(error: &UpdateError) -> Issue {
+    match error {
+        UpdateError::Minisign(_)
+        | UpdateError::Base64(_)
+        | UpdateError::SignatureUtf8(_)
+        | UpdateError::SignedVersionMismatch { .. }
+        | UpdateError::MissingSignedVersion => Issue::Signature,
+        _ => Issue::Install,
+    }
+}
 
 struct State {
     mode: String,
     settings: PathBuf,
+    beta: bool,
     phase: &'static str,
+    issue: Option<Issue>,
     last_check: Option<Instant>,
     candidate: Option<Update>,
     received: usize,
@@ -23,6 +50,15 @@ struct State {
 }
 
 pub struct Updates(Arc<Mutex<State>>);
+
+fn beta_channel(config: &tauri::Config) -> bool {
+    config
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|plugin| plugin["endpoints"][0].as_str())
+        == Some(transport::BETA)
+}
 
 impl Updates {
     pub fn new(app: &tauri::App) -> tauri::Result<Self> {
@@ -34,6 +70,8 @@ impl Updates {
         Ok(Self(Arc::new(Mutex::new(State {
             mode,
             settings,
+            beta: beta_channel(app.config()),
+            issue: None,
             phase: if cfg!(feature = "packaged") {
                 "idle"
             } else {
@@ -52,7 +90,9 @@ impl State {
     fn snapshot(&self, app: &AppHandle) -> Value {
         json!({
             "version": app.package_info().version.to_string(),
+            "platform": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "mode": self.mode, "phase": self.phase,
+            "issue": self.issue, "channel": if self.beta { "beta" } else { "stable" },
             "next": self.candidate.as_ref().map(|u| &u.version),
             "notes": self.candidate.as_ref().and_then(|u| u.body.as_ref()).map(|s| s.chars().take(1600).collect::<String>()),
             "received": self.received, "total": self.total,
@@ -60,10 +100,24 @@ impl State {
     }
 
     fn due(&self) -> bool {
+        let interval = if self.phase == "check_failed" {
+            900
+        } else {
+            86400
+        };
         self.mode != "manual"
             && self
                 .last_check
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(86400))
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(interval))
+    }
+
+    fn failed(&mut self, phase: &'static str, issue: Issue) {
+        self.phase = phase;
+        self.issue = Some(issue);
+        self.verified = None;
+        if phase == "check_failed" {
+            self.candidate = None;
+        }
     }
 }
 
@@ -71,34 +125,52 @@ fn allowed_asset(url: &tauri::Url, version: &str) -> bool {
     url.as_str() == format!("{RELEASES}download/v{version}/Savalet_{version}_x64-setup.exe")
 }
 
-async fn check(app: AppHandle, shared: Arc<Mutex<State>>) {
+async fn check_for_update<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    beta: bool,
+    known: Option<Version>,
+) -> Result<Option<Update>, Issue> {
     let exiting = app.clone();
     let updater = app
         .updater_builder()
-        .timeout(Duration::from_secs(20))
         .on_before_exit(move || {
             exiting
                 .state::<Arc<super::DesktopRuntimeState>>()
                 .shutdown_all();
             exiting.cleanup_before_exit();
         })
-        .build();
-    let result = match updater {
-        Ok(updater) => updater.check().await,
-        Err(err) => Err(err),
+        .build()
+        .map_err(|_| Issue::Manifest)?;
+    let json = transport::manifest(beta, &app.package_info().version, known.as_ref()).await?;
+    // Native restore applies the installed version comparator and requires a
+    // version-bound signature even when using an alternative manifest source.
+    updater.restore_update(json).map_err(|_| Issue::Manifest)
+}
+
+async fn check(app: AppHandle, shared: Arc<Mutex<State>>) {
+    let (beta, known) = {
+        let state = shared.lock().unwrap();
+        (
+            state.beta,
+            state
+                .candidate
+                .as_ref()
+                .and_then(|u| Version::parse(&u.version).ok()),
+        )
     };
+    let result = check_for_update(&app, beta, known).await;
     let mut state = shared.lock().unwrap();
     match result {
         Ok(None) => state.phase = "current",
-        Ok(Some(mut update)) if allowed_asset(&update.download_url, &update.version) => {
-            update.timeout = Some(Duration::from_secs(900));
+        Ok(Some(update)) if allowed_asset(&update.download_url, &update.version) => {
             state.candidate = Some(update);
             state.phase = "available";
             if state.mode == "download" {
                 download(&mut state, shared.clone());
             }
         }
-        _ => state.phase = "check_failed",
+        Ok(Some(_)) => state.failed("check_failed", Issue::Manifest),
+        Err(issue) => state.failed("check_failed", issue),
     }
 }
 
@@ -109,25 +181,21 @@ fn download(state: &mut State, shared: Arc<Mutex<State>>) {
     state.received = 0;
     state.total = None;
     state.phase = "downloading";
+    state.issue = None;
     tauri::async_runtime::spawn(async move {
-        // The updater verifies the signature AND the version before returning.
-        let result = update
-            .download(
-                |size, total| {
-                    let mut state = shared.lock().unwrap();
-                    state.received += size;
-                    state.total = total;
-                },
-                || {},
-            )
-            .await;
+        let result = transport::download(&update, |received, total| {
+            let mut state = shared.lock().unwrap();
+            state.received = received;
+            state.total = total;
+        })
+        .await;
         let mut state = shared.lock().unwrap();
         match result {
             Ok(bytes) => {
                 state.verified = Some(bytes);
                 state.phase = "ready";
             }
-            Err(_) => state.phase = "download_failed",
+            Err(issue) => state.failed("download_failed", issue),
         }
     });
 }
@@ -162,11 +230,14 @@ pub fn handle(
             state.phase = "checking";
             state.received = 0;
             state.total = None;
-            state.candidate = None;
+            state.issue = None;
             state.last_check = Some(Instant::now());
             tauri::async_runtime::spawn(check(app.clone(), shared.clone()));
         }
-        "download" if matches!(state.phase, "available" | "download_failed") => {
+        "download"
+            if matches!(state.phase, "available" | "download_failed")
+                && state.issue != Some(Issue::Signature) =>
+        {
             download(&mut state, shared.clone());
         }
         "install" if state.phase == "ready" => {
@@ -178,8 +249,11 @@ pub fn handle(
             state.phase = "installing";
             let pending = shared.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                if update.install(bytes).is_err() {
-                    pending.lock().unwrap().phase = "download_failed";
+                if let Err(error) = update.install(bytes) {
+                    pending
+                        .lock()
+                        .unwrap()
+                        .failed("download_failed", install_issue(&error));
                 }
             });
         }
@@ -193,9 +267,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failure_clears_bytes_and_shortens_only_automatic_check_backoff() {
+        let mut state = State {
+            mode: "check".into(),
+            settings: PathBuf::new(),
+            beta: true,
+            phase: "current",
+            issue: None,
+            last_check: Some(Instant::now() - Duration::from_secs(901)),
+            candidate: None,
+            received: 0,
+            total: None,
+            verified: Some(vec![1, 2]),
+        };
+        assert!(!state.due());
+        state.failed("check_failed", Issue::Network);
+        assert!(state.verified.is_none());
+        assert!(state.due());
+        state.last_check = Some(Instant::now());
+        assert!(!state.due());
+        state.mode = "manual".into();
+        state.last_check = None;
+        assert!(!state.due());
+        assert_eq!(
+            install_issue(&UpdateError::MissingSignedVersion),
+            Issue::Signature
+        );
+        assert_eq!(install_issue(&UpdateError::TempDirNotFound), Issue::Install);
+    }
+
+    // Explicit opt-in, ~one Windows installer of traffic. No filesystem writes or installation.
+    #[tokio::test]
+    #[ignore = "checks the live GitHub channel and downloads the signed Windows installer"]
+    async fn verify_live_beta_without_installing() {
+        let feed: Value =
+            serde_json::from_str(include_str!("../../../../updates/windows-beta.json")).unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        let installed: Version = std::env::var("SAVALET_TEST_FROM")
+            .unwrap_or_else(|_| "0.0.0".into())
+            .parse()
+            .unwrap();
+        context.package_info_mut().version = installed.clone();
+        context.config_mut().plugins.0.insert(
+            "updater".into(),
+            json!({
+                "endpoints": [transport::BETA],
+                "pubkey": include_str!("../updater.pub").trim(),
+                "requireSignedVersion": true,
+            }),
+        );
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        assert!(beta_channel(app.config()));
+        let update = check_for_update(app.handle(), beta_channel(app.config()), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.raw_json, feed, "live feed differs from the checkout");
+        assert!(Version::parse(&update.version).unwrap() > installed);
+        let bytes = transport::download(&update, |_, _| {}).await.unwrap();
+        println!(
+            "{} -> {} verified ({} bytes)",
+            installed,
+            update.version,
+            bytes.len()
+        );
+        assert!(update.verify(&bytes[1..]).is_err());
+        let mut mismatch = update.clone();
+        mismatch.version = "0.0.0".into();
+        assert!(matches!(
+            mismatch.verify(&bytes),
+            Err(UpdateError::SignedVersionMismatch { .. })
+        ));
+        let current = Version::parse(&update.version).unwrap();
+        assert_eq!(
+            transport::manifest(true, &current, None).await.unwrap(),
+            feed
+        );
+    }
+
+    #[test]
     fn pins_installer_to_the_announced_release() {
         let valid = "https://github.com/InfiniteScope/Savalet/releases/download/v1.2.3/Savalet_1.2.3_x64-setup.exe";
         let packager = include_str!("../../../../scripts/windows/package.ps1");
+        assert!(packager.contains(transport::BETA));
         assert!(packager.contains(&format!(
             r#"$channel = "{}""#,
             RELEASES.trim_end_matches('/')

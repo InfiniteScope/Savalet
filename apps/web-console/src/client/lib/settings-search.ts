@@ -72,8 +72,8 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
   const connections = canManage ? interop.flatMap(([id, zh, en, aliases]) =>
     (id !== "local" || local) && matches([zh, en, aliases].join(" ")) ? [{ tab: "interop" as const, id, label: language === "en" ? en : zh }] : []
   ) : [];
-  const updates = desktop && canManage && matches("版本更新 自动检查 自动下载 desktop updates version download")
-    ? [{ tab: "about" as const, id: "updates", label: language === "en" ? "Desktop updates" : "版本更新" }] : [];
+  const updates = desktop && canManage && matches("版本更新 检查更新 自动检查 自动下载 手动下载 下载安装包 下载链接 官网 GitHub Releases 签名 desktop updates version manual download installer")
+    ? [{ tab: "about" as const, id: "updates", label: language === "en" ? "Updates and downloads" : "版本更新与手动下载" }] : [];
   const shell = desktop && canManage ? [
     ["closeMode", "关闭主窗口时", "When closing the window", "关闭窗口 后台 托盘 退出 关闭方式 tray background quit close"],
     ["companion", "桌面悬浮窗", "Floating window", "悬浮球 胶囊 快速对话 随手记 桌面 全局快捷键 浮窗 companion quick chat shortcut"],
