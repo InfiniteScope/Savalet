@@ -1,5 +1,16 @@
 # 0.2 桌面体验与公测记录
 
+## 0.2.2 Beta
+
+2026-12-21 已发布 [Savalet 0.2.2 Beta 与完整更新日志](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.2)。标签 `v0.2.2` 指向 `fa28c37`。本版加入[个人场景建议](discovery.md)、[按客户端授权的对话学习](agent-connections.md)、[可选的父子块检索](usage-and-deploy.md)和 [Work 技能与只读 MCP 工具](extensions.md)。外部对话读取默认关闭，归纳的偏好经本人确认后才生效。
+
+Windows 0.2.1 Beta 可在「设置 → 关于」检查更新。Windows 0.2.0 Beta、macOS 和 Ubuntu 用户请从[官网下载区](https://savalet.infinitescope.site/#beta)手动下载。升级前建议备份。Windows 安装包有应用内更新签名，未签署 Authenticode。macOS 包使用临时签名，未做 Apple 公证。
+
+- [四项原生构建](https://github.com/InfiniteScope/Savalet/actions/runs/50785167696)通过 macOS 和 Ubuntu 各两种架构的打包及隔离启动测试。Windows 安装包解到含中文和空格的目录后，在空白配置下验证了 Rust 服务、工作台、空画像、CLI、MCP、后台学习进程和退出清理。
+- 核对 GitHub 的 12 个附件与本地 SHA-256。Edge 实测官网五个下载入口均指向 0.2.2 预发布版。匿名下载比对安装包开头 4 KiB 及签名、更新清单和校验文件全文。
+- 核对线上 Windows Beta 清单和安装包清单的全部字段。用本版 Tauri 更新组件和打包配置模拟 0.2.1，发现、下载并验签 0.2.2，完整下载的 43,185,259 字节与本地 EXE 一致。模拟 0.2.2 时未重复下载。模拟时钟验证了启动检查、24 小时间隔与停用行为。未执行覆盖安装和重启。
+- TypeScript 类型检查通过。Node 测试 1,043 项通过，1 项因 Windows 文件符号链接权限跳过。Rust 工作区 119 项和桌面宿主 21 项通过。离线评测基线 9 项、个性化对照 7 项通过。
+
 ## 0.2.1 Beta
 
 [Savalet 0.2.1 Beta](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.1) 的标签指向 `b24e71d`。本版修复 Windows 安装路径、文档读取、跨年份检索和 DSH 配置识别问题，补充本机 OCR。**Windows 0.2.0 Beta 需要先手动升级一次**，后续检查方式见[桌面更新指南](windows-release.md)。macOS 和 Linux 仍需手动安装。
