@@ -4,7 +4,7 @@ import type { PolicyReasonCode } from "@savalet/contracts";
 import { MCP_TOOL_NAMES, type McpToolCatalog, type McpToolDefinition } from "./tool-catalog.ts";
 
 export const APP_MCP_SERVER_NAME = "@savalet/app-mcp-server";
-export const MCP_SERVER_VERSION = "0.2.1";
+export const MCP_SERVER_VERSION = "0.2.2";
 export const MCP_DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_CURRENT_PROTOCOL_VERSION = "2026-07-28";
 export const PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
