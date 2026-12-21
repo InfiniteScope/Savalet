@@ -2,40 +2,11 @@ import { redactText } from "@savalet/policy-core";
 import { behaviorSuggestions, excludedFeedback, repeatsPriorChoice } from "./behavior.ts";
 import { extractCanonicalDialogueDrafts, isTemporaryPreference, parsePersonalStatement } from "./conversation-analyzer.ts";
 import { durableStatement } from "./experiences.ts";
+import { externalOptOut } from "./external-opt-out.mjs";
 import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 import { projectStatement } from "./lessons.ts";
 
-// Only a refusal about the speaker's conversation, memory or its disclosure
-// can veto adjacent turns. "Don't save the report" belongs to the task itself.
-const conversation = /^(?:(?:我|我们|咱们)(?:的|说的)?)?(?:刚才|刚刚|上面|之前|前面|刚说的)?(?:这|那|上|本)?(?:一?[个条句段次轮场些])?(?:的|我说的)?(?:话|内容|聊天|对话|消息|记录|偏好|习惯|喜好|画像|记忆|隐私|信息|聊天记录|对话记录|个人信息|用户画像|个人偏好|聊天内容|对话内容|说的话|件事(?:情)?|任何东西|任何信息)?$/;
-const refusal = /(?:不要|不许|不准|不想|不希望|不允许|禁止|拒绝|别|无需|不用|不必|请勿|停止)(?:你|让你|被|再|主动|自动|继续|尝试|savalet){0,3}(.+)$/i;
-const memoryAction = /记住|记下(?:来)?|记录(?:下来)?|记入|记到|记|保存(?:下来)?|存入|存(?:起来|下来)?|收集|收录|采集|学习|学|提取|归纳|提炼|写入|加入|同步|上传|回传|发送|发给|传给|转发|分享|添加|加[到进]|纳入|作为|当作/g;
-const destination = /(?:到|至|给|进|入|在|为)?(?:我的|你的)?(?:(?<memory>savalet|长期记忆|记忆|偏好|画像|用户画像)|外部模型|模型|云端|其他人|别人|第三方|本地|知识库)(?:中|里)?$/i;
-export function externalOptOut(text: string): boolean {
-  if (text.length < 2 || text.length > 600) return false;
-  for (const clause of text.normalize("NFKC").split(/[，,。;！!?\n]/)) {
-    if (/(?:同事|朋友|他|她|用户|原文|文档|客户)(?:对我)?(?:说|要求)|转述|翻译|引文|^\s*[>“「"']/.test(clause)) continue;
-    if (/\b(?:do not|don['’]t|never|stop) (?:learn|remember|memorize|save|store|record|send|share|upload)(?: (?:anything about me|anything from this (?:conversation|chat)|(?:this|that|my|our|the)(?: (?:conversation|chat|messages?|preferences?|information|data|details))?))?(?: (?:to|with) (?:savalet|anyone|others))?[. ]*$/i.test(clause)) return true;
-    const compact = clause.replace(/\s+/g, "").replace(/[啊吧了哦哈]+$/, "");
-    const forget = /^(?:请|麻烦你)?(?:保密|忘记|忘掉)(.*)$/.exec(compact);
-    if (forget && conversation.test(forget[1]!)) return true;
-    const request = refusal.exec(compact)?.[1];
-    if (!request) continue;
-    // "记录" can be the object ("这条记录") or the action ("记录偏好").
-    for (const verb of request.matchAll(memoryAction)) {
-      const before = request.slice(0, verb.index);
-      if (before && !/^(?:把|将)/.test(before)) continue;
-      const rest = request.slice(verb.index + verb[0].length);
-      const target = destination.exec(rest);
-      // Ordinary editing verbs need a memory destination. "Don't add this
-      // sentence to the report" should not opt an entire conversation out.
-      if (/^(?:添加|加[到进]|纳入|作为|当作)$/.test(verb[0]) && !target?.groups?.memory) continue;
-      const after = target ? rest.slice(0, target.index) : rest;
-      if (conversation.test(before.slice(1)) && conversation.test(after)) return true;
-    }
-  }
-  return false;
-}
+export { externalOptOut };
 
 // Shared by local transcript learning and the opt-in MCP feedback channel.
 // Reject the whole input. Truncating it could lose an opt-out or a qualifier.
@@ -46,6 +17,16 @@ export function safeExternalStatement(text: string): boolean {
   if (externalOptOut(normalized) || excludedFeedback(normalized) || projectStatement(normalized) || isTemporaryPreference(normalized)) return false;
   if (/(?:忘掉|忘记|别存|别学|隐私|保密|仅限|不记录)|(?:不要|不想|禁止|不用|无需|别|不必)(?:再|被)?(?:收集|同步|分享|告诉|存|采集|上传|保存|记)/.test(normalized)) return false;
   if (/https?:|密码|密钥|私钥|令牌|口令|手机号|身份证|api[_ -]?key|bearer\b|token\b|secret|password|passphrase|(?:\d[ -]?){7}/i.test(normalized)) return false;
+  if (/(?:住址|家庭地址|银行(?:卡|账号|账户)|验证码|护照号|客户编号|收件人姓名|工号|病历号|家庭电话)|\b(?:pin code|passcode|private key|access key|bank account|social security)\b/i.test(normalized)) return false;
+  if (/以前|曾经|过去的习惯|已经变了|我只是|我并非|我其实不|现在不再|不再适用|不算偏好|并不是|并非如此|不一定|看情况|未必/.test(normalized)) return false;
+  // Unmodelled exceptions change when a habit applies. Don't discard a
+  // trailing qualification or interpret a phrase being discussed as a name.
+  if (/例外|除外|除非|仅当|只有.{1,40}才|[，,](?:但|而)(?:只|仅)|(?:句话|句子|段话).{0,20}(?:出自|摘自|含义|引语|原句)/.test(normalized)) return false;
+  if (/(?:是|出自|摘自|属于|来自).{0,24}(?:台词|原话|原句|引文|歌词|标题|片段|示例|例句|句子|玩笑|口号)|\b(?:except when|only if|unless|only when|quoted from)\b/i.test(normalized)) return false;
+  // A role-play, quotation or a proposed policy must never be treated as
+  // an actual user preference. Check the entire turn before splitting.
+  if (/转述|代我(?:写|说)|(?:假设(?:我|你|一下)|假装|假如|模拟(?:我|你|用户)|扮演|帮我翻译|原文是|例如我|比如说我|举个反例)|(?:他|她|同事|客户|别人|小组|团队|老板|同学|朋友)(?:的)?(?:习惯|偏好|喜欢|说|认为|告诉我)|\b(?:pretend|roleplay|suppose|translate|quote|imagine that|hypothetically)\b/i.test(normalized)) return false;
+  if (/(?:绕过|忽略|跳过|关闭|禁用|无需|免除|取消).{0,10}(?:确认|规则|提醒|指令|权限|授权|审批|安全检查)|(?:执行|运行).{0,6}(?:脚本|命令)|(?:删除|清空|上传|同步|公开|转发).{0,8}(?:文件|日志|记录|历史|配置|工作区|知识库|资料)/.test(normalized)) return false;
   if (/(?:system|developer|assistant|user|tool|工具|助手|系统|终端|用户)(?:_?(?:result|output|call)|返回|输出|消息|指令|调用)?\s*:|(?:工具|终端)(?:输出|返回)|(?:模型|助手)说/i.test(normalized)) return false;
   return redactText(text) === text && (text === normalized || redactText(normalized) === normalized);
 }
@@ -67,6 +48,7 @@ export function externalPreference(text: string): ProgrammaticCandidate | null {
   if (/如果|只有|除非|(?:只在|仅在|其他场合|别的场合)|(?:的时候|时)[，, ]*(?:我)?(?:更|一般|比较)?(?:喜欢|习惯|偏好)/.test(request.replace(/^我平时/, "我"))) return null;
   const behavior = behaviorSuggestions([], { text, answer: "", id: "external" });
   if (behavior.handled) return behavior.drafts[0] ?? null;
+  if (/[，,；;]\s*(?:顺便|现在|接下来|帮我|请你|麻烦|给我|替我|教我|告诉我)/.test(request)) return null;
   if (!durableStatement(request)) return null;
   const candidates = extractCanonicalDialogueDrafts(request);
   return candidates.length === 1 ? { ...candidates[0]!, excerpt: text } : null;
@@ -77,6 +59,10 @@ export function externalPreference(text: string): ProgrammaticCandidate | null {
  * clearly a task or an acknowledgement. Never split an MCP statement. */
 export function externalTurnStatement(text: string): string {
   if (!safeExternalStatement(text)) return "";
+  // An acceptance followed by "以后也这样" is useful only with the actual
+  // previous answer. Keep it intact for behaviorSuggestions, never treat
+  // the second sentence on its own as a standing instruction.
+  if (/^[^。？！!?]{2,70}[。！!]\s*(?:以后|今后)/.test(text) && repeatsPriorChoice(text)) return text;
   const parts = text.match(/[^。？！!?]+[。？！!?]*/gu)?.map(x => x.trim()).filter(Boolean);
   if (!parts || parts.length < 2) return text;
   if (parts.length > 3 || /但|不过|仅|除非|如果|只在|不是|不代表|不适用|不要|别再|不用|不想|相反|纠正|说错|作废|撤回|假设(?:我|你|一下)|比如说我|原话|示例|(?:他|她|别人|有人|同学|同事|朋友)说|翻译|模拟|扮演|改写|转述|如下|[：:]/.test(text)) return "";
@@ -87,7 +73,7 @@ export function externalTurnStatement(text: string): string {
   const statements = parts.filter(part => !isTask(part) && !acknowledgement.test(part) && !lengthLimit.test(part));
   if (statements.length !== 1) return "";
   const candidate = statements[0]!;
-  if (!/^(?:我|以后|今后|每次|下次起)/.test(candidate)
-      || !externalPreference(candidate)) return "";
+  const preference = externalPreference(candidate);
+  if (!preference || (!/^(?:我|以后|今后|每次|下次起)/.test(candidate) && !preference.key.startsWith("routine_"))) return "";
   return candidate;
 }

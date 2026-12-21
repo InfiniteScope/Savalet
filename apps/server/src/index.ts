@@ -340,6 +340,7 @@ import type { ModelRegistryStore } from "./model-registry.ts";
 import type { RagSettingsStore } from "./rag-settings.ts";
 
 export interface StartServerOptions extends LoadAppConfigOptions {
+  history_host?: (clients: readonly string[]) => void;
   services?: AppServices;
   savalet_logger?: SavaletLogger;
   model_registry?: ModelRegistryStore;
@@ -396,6 +397,7 @@ export async function createServerFromConfig(
     });
   const ipc = createIpcClient(loaded.config, env);
   const server = await createSavaletServer({
+    history_host: options.history_host,
     config: loaded.config,
     ipc,
     ...(options.env ? { env: options.env } : {}),

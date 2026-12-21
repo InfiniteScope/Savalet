@@ -39,6 +39,9 @@ const {
 const cwd = process.cwd();
 const packaged = process.env.SAVALET_PACKAGED_ROOT;
 const supervised = process.env.SAVALET_CORE_ATTACHED === "1";
+const historyNonce = supervised && process.env.SAVALET_HISTORY_HOST === "1" &&
+  /^[0-9a-f]{32}$/.test(process.env.SAVALET_HISTORY_NONCE ?? "") ? process.env.SAVALET_HISTORY_NONCE : undefined;
+delete process.env.SAVALET_HISTORY_NONCE;
 const desktopParent = !supervised && process.env.SAVALET_DESKTOP_HOST === "1"
   && process.env.SAVALET_DESKTOP_PARENT_PIPE === "1";
 const reused = process.env.SAVALET_CORE_ENDPOINT?.trim();
@@ -55,7 +58,10 @@ function manageExtension(server, port) {
     clearTimeout(timer);
     if (!active) timer = setTimeout(() => {
       if (!appServer.canSleep()) reset();
-      else void shutdown();
+      else {
+        if (historyNonce) console.log("SAVALET_HISTORY_SLEEP " + historyNonce);
+        void shutdown();
+      }
     }, idleMs);
   };
   server.prependListener("request", (_req, res) => {
@@ -64,7 +70,13 @@ function manageExtension(server, port) {
     res.once("close", () => { active--; reset(); });
   });
   const parent = createInterface({ input: process.stdin });
-  parent.on("line", line => { if (line === "wake") reset(); });
+  parent.on("line", line => {
+    if (line === "wake") reset();
+    if (historyNonce && /^history [a-z-]{1,40}$/.test(line)) {
+      reset();
+      appServer.historyChanged(line.slice(8));
+    }
+  });
   parent.once("close", () => void shutdown());
   reset();
   console.log(`SAVALET_EXTENSION_READY ${port}`);
@@ -459,6 +471,7 @@ async function startLocal() {
 
   startupStage = "启动工作台 HTTP 服务";
   const started = await createServerFromConfig({
+    history_host: historyNonce ? sources => console.log("SAVALET_HISTORY_WATCH " + historyNonce + " " + JSON.stringify(sources)) : undefined,
     cwd,
     env: process.env,
     savalet_logger: savaletLogger,

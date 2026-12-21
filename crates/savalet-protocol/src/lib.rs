@@ -292,6 +292,23 @@ pub enum PersonalRequest {
     },
 }
 
+/// Local-only history sources shared by the consent UI and the private
+/// workbench control pipe. A source ID never carries a path or a permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentHistorySource {
+    Codex,
+    Opencode,
+    Dsh,
+    Claude,
+    GeminiCli,
+    QwenCode,
+    KimiCode,
+    CopilotCli,
+    Cline,
+    RooCode,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeRequest {
@@ -684,6 +701,16 @@ mod tests {
         assert_eq!(serde_json::to_value(params).unwrap()["embedding"], runtime);
         raw["embedding"]["endpoint"] = "http://example.invalid".into();
         assert!(serde_json::from_value::<IndexConfigureParams>(raw).is_err());
+    }
+
+    #[test]
+    fn history_control_pipe_accepts_only_known_source_ids() {
+        let json = r#"["codex","opencode","dsh","claude","gemini-cli","qwen-code","kimi-code","copilot-cli","cline","roo-code"]"#;
+        let sources: Vec<AgentHistorySource> = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&sources).unwrap(), json);
+        for value in [r#""../logs""#, r#""other""#, r#"{"path":"/"}"#] {
+            assert!(serde_json::from_str::<AgentHistorySource>(value).is_err());
+        }
     }
 
     #[test]

@@ -2262,7 +2262,7 @@ export async function deleteAnnotation(
 
 // ---------- 一键本机 Agent 无损接入向导（D025 · 仅本地版） ----------
 
-export type LearningClient = "codex" | "opencode" | "dsh" | "claude";
+export type LearningClient = import("@savalet/contracts/agent-clients").LearningClient;
 export type LearningAction =
   | { action: "configure"; client: LearningClient; enabled: boolean; recent: boolean }
   | { action: "scan" };

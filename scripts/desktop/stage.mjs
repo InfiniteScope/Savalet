@@ -34,7 +34,6 @@ if (!windows) {
 copy("apps/web-console/dist", "dist");
 copy("apps/server/src/pdf-worker.mjs", "scripts/pdf-worker.mjs");
 copy("apps/server/src/local-extract.mjs", "scripts/local-extract.mjs");
-copy("apps/server/src/agent-learning-worker.mjs", "scripts/agent-learning-worker.mjs");
 copy("apps/server/src/translation-worker.mjs", "scripts/translation-worker.mjs");
 copy("apps/server/src/translation-terms.mjs", "scripts/translation-terms.mjs");
 copy("apps/server/src/vendor/bergamot-translator.cjs", "scripts/vendor/bergamot-translator.cjs");
@@ -72,6 +71,7 @@ for (const dir of [canvas, native]) {
 const result = await build({
   entryPoints: {
     "scripts/start-local": "scripts/start-local.mjs",
+    "scripts/agent-learning-worker": "apps/server/src/agent-learning-worker.mjs",
     "apps/mcp-server/src/main": "apps/mcp-server/src/main.ts",
     "apps/cli/src/main": "apps/cli/src/main.ts",
   },

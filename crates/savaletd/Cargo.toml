@@ -12,6 +12,7 @@ savalet-security.workspace = true
 savalet-catalog.workspace = true
 savalet-index.workspace = true
 savalet-watcher.workspace = true
+notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

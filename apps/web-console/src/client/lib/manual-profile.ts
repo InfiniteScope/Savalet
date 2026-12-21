@@ -1,4 +1,4 @@
-import { JSON_AGENT_CLIENTS } from "@savalet/contracts/agent-clients";
+import { HISTORY_SOURCES, JSON_AGENT_CLIENTS, PROMPT_HOOKS } from "@savalet/contracts/agent-clients";
 import type { ManualProfileInput, ProfileEntry, UserProfileCategory } from "./types.ts";
 
 export interface PreferenceForm {
@@ -37,6 +37,7 @@ export function newManualKey(): string {
 }
 
 const CLIENT_NAMES = new Map<string, string>([
+  ...Object.entries(HISTORY_SOURCES), ...Object.entries(PROMPT_HOOKS),
   ...JSON_AGENT_CLIENTS.map(([id, name]) => [id, name] as const),
   ["opencode", "OpenCode"], ["codex", "Codex"], ["claude-code", "Claude Code"],
   ["claude", "Claude Code"], ["dsh", "DSH"],

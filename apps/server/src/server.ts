@@ -964,6 +964,7 @@ export interface SavaletServerOptions {
   outline_cache_path?: string;
   /** 可选注入本机 Agent 一键接入向导的目标家目录（单测必须注入临时目录隔离）。 */
   agent_home_dir?: string;
+  history_host?: (clients: readonly string[]) => void;
   /** 便于测试注入模型探测/调用的 fetch 实现。 */
   model_fetch_impl?: typeof fetch;
   /** 便于测试注入文件夹选择器；默认调用系统原生对话框。 */
@@ -976,6 +977,7 @@ export interface SavaletServerOptions {
 
 export interface SavaletServer {
   canSleep(): boolean;
+  historyChanged(client: string): void;
   server: Server;
   config: SavaletAppConfig;
   runtime: PluginRuntime;
@@ -1740,6 +1742,7 @@ export async function createSavaletServer(
   const agentLearning = deployment.mode === "local" && config.local_admin.enabled && !isIsolatedTestDataDir &&
     (!isNodeTest || options.agent_home_dir) && services.profile_user
     ? createAgentLearning({
+        hostWatch: options.history_host,
         dataDir: resolvedDataDir, home: options.agent_home_dir ?? homedir(), now,
         enabled: isAutoProfileSyncEnabled, context: () => ownerContext({}, ""),
         service: services.profile_user, audit: activeAudit, track: trackProfileJob,
@@ -8248,7 +8251,8 @@ export async function createSavaletServer(
 
   let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
-    canSleep: () => inFlightRoutes === 0 && !approvalRegistry.hasPending() && !agentLearning?.active &&
+    historyChanged: id => agentLearning?.notify(id),
+    canSleep: () => inFlightRoutes === 0 && !approvalRegistry.hasPending() && !agentLearning?.blocksSleep &&
       !profileSyncInFlight && profileJobs.size === 0 && !discovery?.isBusy() && !offline?.isBusy(),
     server,
     config,
@@ -8272,6 +8276,7 @@ export async function createSavaletServer(
         })),
       });
       scheduleAutoProfileSync();
+      if (!agentLearning) options.history_host?.([]);
       agentLearning?.start();
       discovery?.start();
       return address;

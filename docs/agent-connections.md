@@ -14,7 +14,8 @@
 打开「设置 → 跨端接入 → 本机接入 → 从本机 Agent 对话学习偏好」。按客户端单独开启，默认全部关闭。即使 Agent 没有调用 MCP，Savalet 也可以在本机整理你说过的话。两个通道可以单独使用。
 
 - 默认从开启后算起。希望顺带整理旧对话，可先勾选「近 7 天」，再开启一个客户端。这个勾选只对下一次开启有效。
-- Savalet 运行时，活跃期间约每 3.5 秒检查一次，空闲一分钟后约每 15 秒检查一次。想马上看结果，点「立即整理」，再到「用户画像 → 待审建议」核对来源和内容。
+- 在「本机记录」开启后，Savalet 会在客户端写入对话记录时整理新内容。托管工作台可以休眠，有新记录再唤醒。记录目录尚未创建、文件写入延迟或通知丢失时，可能要等几分钟。点「立即整理」可主动检查，再到「用户画像 → 待审建议」核对来源和内容。
+- 例如你在两次写周报时分别提出“还是太长了，短一点”“再精简些吧”，Savalet 可以建议“写周报时，精简篇幅，只保留要点”。这种建议只用于同类任务。搜索上周周报、写一封提及周报的邮件，不会套用写周报的习惯。同一条记录重放不增加证据。
 - 例如你在 OpenCode 里看过分步说明，接着说“照着步骤跑通了，以后就这样”。Savalet 会核对上一条回复是否真的分了步骤。一句“好”不算采纳。临时要求、转述、敏感片段和工具输出会被过滤。若在同一批记录里明确说不要学习这段对话，会跳过该段。
 - 习惯和具体任务可以出现在同一条消息里。比如“我写周报时喜欢先说遇到的问题，再列下一步。帮我写一段本周进展。”本机整理会尝试只保留写周报的习惯。遇到例外条件、撤回或敏感信息时，会放弃拆分。
 - 本机整理不调用模型，不另存整段聊天。草稿包含归纳后的偏好、来源和简短说明，仍可能包含你的用词。关闭开关会停止读取，之前生成的条目可在画像页处理。关闭「安全与权限 → 自动归纳用户画像建议」或重置安全设置也会撤销这些读取授权。再次开启需重新选择客户端。
@@ -28,8 +29,26 @@
 | OpenCode | `.local/share/opencode/opencode.db`，只读兼容两代消息表。新旧并存时只用新版，跳过派生会话、附件和合成消息 |
 | DSH | `.dsh/sessions/项目/会话/session.v4.jsonl.zstd`，读取 v4 压缩记录 |
 | Claude Code | `.claude/projects/项目/*.jsonl`，跳过分支和工具结果 |
+| Gemini CLI、Kimi Code、Qwen Code、GitHub Copilot CLI | 使用各自的会话格式，核对来源和主会话。见[支持路径及版本限制](agent-history-formats.md) |
+| Cline CLI、Roo Code CLI | 对照同一会话的元数据检查真实输入。仅支持[所列的 CLI 布局](agent-history-formats.md)，编辑器扩展可能使用其他目录 |
 
 每轮按来源最多提出 12 条建议，每个会话最多保留最近 48 条消息参与分析。DSH 最多检查 64 个会话，Claude Code 最多 16 个。Codex 从最近更新的 64 个文件中最多取 16 个有记录的会话。OpenCode 在最近 384 条消息记录中最多取 64 个会话。首次遇到很大的 Codex 日志时只抽取开头和末尾，中间的发言可能遗漏。超长消息、附件、分身会话、自定义路径、链接目录或客户端新格式也可能遗漏。读取授权和去重摘要只存在本机，不随内置备份迁移。
+
+## 只接收新消息
+
+有些客户端能在提交消息时调用本机程序。在「新消息事件」中授权该客户端，点击「配置 → 复制片段」，按照下表把对应部分合并到客户端的个人配置中，保留已有的其他设置和事件处理程序。配置含本机绝对路径，请勿提交到项目。客户端如有信任确认，请核对命令指向本机的 Savalet 安装目录。
+
+| 客户端与配置参考 | 使用的事件 |
+| --- | --- |
+| [WorkBuddy](https://cloud.tencent.com/document/product/1831/137030)、[CodeBuddy CLI](https://www.codebuddy.cn/docs/cli/hooks)、[CodeBuddy IDE](https://www.codebuddy.cn/docs/ide/Features/Hooks)、[Qoder](https://docs.qoder.com/extensions/hooks) | `hooks.UserPromptSubmit`，合并命令列表。WorkBuddy 需支持该事件的版本。CodeBuddy CLI 和 IDE 共用 `~/.codebuddy/settings.json`，只添加一次，授权可能同时覆盖两端 |
+| [ZCode](https://zcode.z.ai/en/docs/hooks) | `hooks.events.UserPromptSubmit`，进程命令和参数分开填写 |
+| [Kiro CLI V3](https://kiro.dev/docs/cli/v3/hooks-migration/) | 将 `v1` 格式的 `UserPromptSubmit` 事件配置保存在 `~/.kiro/hooks/savalet.json`。若[版本发送空正文](https://github.com/kirodotdev/Kiro/issues/10308)，本次不学习 |
+| [Cursor](https://cursor.com/docs/hooks) | `beforeSubmitPrompt`，保留已有的版本号和其他事件 |
+| [Windsurf](https://docs.windsurf.com/de/windsurf/cascade/hooks) | `pre_user_prompt`，只取这次提交的用户文本 |
+
+重新加载客户端，试着说“我写周报时习惯先写风险，再说进度”。去「用户画像 → 待审建议」核对结果。这里的开关只表示授权，客户端是否实际发出事件取决于版本、设置和运行环境。Savalet 不改写提示词，无法从这条通道回看旧对话、核实前一条回答或累积跨轮纠正。包含附件、多行内容或缺少正文的事件会被跳过。
+
+关闭授权即可停止学习，若希望客户端也不再启动本机程序，请在客户端移除对应的 Savalet 事件命令。开发者可参考[如何贡献适配器](agent-history-adapters.md)。
 
 ## 换一个 Agent 验证偏好
 

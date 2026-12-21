@@ -1318,7 +1318,7 @@ export function InteropSettingsPanel({
       {view === "pack" ? (
         <ContextPackPanel partitions={partitions} {...(onNotify ? { onNotify } : {})} />
       ) : null}
-      {view === "local" && authMode === "local" && <AgentLearning en={document.documentElement.lang === "en"} />}
+      {view === "local" && authMode === "local" && <AgentLearning en={document.documentElement.lang === "en"} launch={clients?.stdio} />}
       {view === "local" && authMode === "local" ? (
         <section className="v2-st-section v2-wizard-card">
           <div className="v2-st-section-head">

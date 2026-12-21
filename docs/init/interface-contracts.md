@@ -580,12 +580,16 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `POST /api/admin/context-pack/export` | 仅本机直连主人。JSON 提交相同选项（开关用布尔值）和 `target_dir`。设置页同时提交 `preview_hash`，内容变化返回 409 `CONTEXT_PACK_CHANGED`，旧调用方可省略。分区不可用返回 404，同名冲突或改过的旧包返回 409 `CONTEXT_PACK_CONFLICT`。两端均不触发模型生成 |
 | `POST /api/admin/storage/transfer` | 本地直连主人，同源请求或主人令牌。按 `action` 调用 `list`、`inspect`、`backup`、`preview`、`schedule`、`cancel`。来源用绝对 `path`，类别用 `sections` 数组。预览仅返回统计、目录计划及 `token`，提交需携带同一来源、类别和 token。下一次独立启动应用，结果由 `list` 读取。失败返回 400 `TRANSFER_FAILED`。见[数据迁移](../windows-release.md#迁移备份与恢复) |
 | `GET /api/admin/agent-learning` | 仅本地版直连主人。返回 `available`、`running` 及固定的 `clients[]`。每项含 `client`、`enabled`，可选 `since`、`checked`（毫秒时间戳）、`created`（本轮新增待审数）、`error`（`missing` 或 `unavailable`）。不返回对话、路径或原始标识 |
-| `POST /api/admin/agent-learning` | 同上，受自动归纳总开关限制。接受 `{action:"configure", client:"codex"/"opencode"/"dsh"/"claude", enabled:boolean, recent:boolean}` 或 `{action:"scan"}`。仅在新授权时允许 recent=true 回看近七天，不接受其他字段。按客户端独立授权，关闭及安全重置会取消读取。只生成待审草稿，与 MCP 授权独立。详见[读取范围](../agent-connections.md#从本机对话学习偏好) |
+| `POST /api/admin/agent-learning` | 同上，受自动归纳总开关限制。接受 `{action:"configure", client:LearningClient, enabled:boolean, recent:boolean}` 或 `{action:"scan"}`。`LearningClient` 取自[共享来源表](../../packages/contracts/src/agent-clients.ts)。仅 `HISTORY_SOURCES` 新授权时允许 `recent=true` 回看近七天。`PROMPT_HOOKS` 始终传 `recent=false`，不参与 `scan`，状态仅表示授权。拒绝其他字段。按客户端独立授权，关闭及安全重置会取消读取。只生成待审草稿，与 MCP 授权独立。详见[读取范围](../agent-connections.md#从本机对话学习偏好) |
 | `GET /api/admin/agents/detect` | 本地模式直连主人。返回固定客户端路径与本机配置状态，不检测运行时连接。已配置独立偏好服务时返回 `preferences_mode: "read" / "feedback"`。DSH 的 `deepseek-harness` 指桌面版，`dsh-headless` 指命令行版 |
 | `POST /api/admin/agents/preview`、`/apply` | 同上。按[固定客户端](../agent-connections.md)选择 `agents`、`install_skill`、`install_mcp`，`disconnect: true` 仅撤下选中的工具和技能。或用 `preferences: "read" / "feedback" / "remove"` 独立管理 `prefs`，与 `disconnect` 互斥。仅显式选择 `feedback` 才允许 `prefs` 反馈，不授权读取历史。预览只展示 Savalet 片段，`action: "remove"` 和 `summary.remove_count` 表示撤回项。提交必传 `preview_hash`，计划变化返回 409 `AGENT_CONFIG_CHANGED`。逐文件备份，冲突跳过，`notice` 说明保留的配置 |
 | `POST /api/admin/agents/skill` | 同上。请求体 `{}`。返回禁止缓存的 `application/zip`，仅包含生成的 `savalet-context/SKILL.md` 和其中的本机命令示例 |
 | `GET /api/admin/annotations` | 可按 `status`、`doc_id`、`kind`、`drift` 过滤。先过滤，再按 `offset`（从 0 开始）、`limit`（1–300，默认 300）分页。返回当前页 `annotations`、匹配数 `total`、`offset`、`limit`，以及不随筛选和翻页变化的可见范围统计 `stats` |
 | `POST /api/admin/annotations/:id/reverify` | WebUI 携带 `If-Match`，值为已查看切片的 `content_version`（带双引号）。原文版本已改变返回 412，无法确认当前版本返回 404。兼容旧客户端省略请求头 |
+
+托管工作台通过父子进程私有管道协调本地对话监听。父进程为每代子进程传入 `SAVALET_HISTORY_HOST=1` 和一次性的 `SAVALET_HISTORY_NONCE`。子进程启动后清除该环境变量，用 `SAVALET_HISTORY_WATCH <nonce> <JSON数组>` 声明已授权的历史来源，用 `SAVALET_HISTORY_SLEEP <nonce>` 表示即将休眠。父进程只接受当前代和 [AgentHistorySource](../../crates/savalet-protocol/src/lib.rs) 的已知值，通过标准输入发送 `history <id>`。管道不传路径、消息或偏好，通知只触发重新鉴权。无此协议时，独立 Node 服务自行监听。
+
+本机命令入口 `--prompt-hook=<id>` 仅接受 `PROMPT_HOOKS` 中的单一来源，独占启动参数，标准输入最多 32 KiB。它与 MCP 会话、管理 API 和历史监听相互独立。每次核对设备授权及写入策略，只提交待审建议。输出保持为空，Cursor 返回 `{"continue":true}`。缺项、未知事件和过期授权直接跳过。
 
 聊天页根据归纳状态短暂复查画像草稿数，最多 3 次。只有打开画像页才为展示获取偏好正文，计数接口不触发新归纳。
 

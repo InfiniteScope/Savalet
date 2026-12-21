@@ -19,7 +19,7 @@
 | IPC、路径与索引 | [接口 §10](init/interface-contracts.md#ipc-v1) | [Rust 分派](../crates/savaletd/src/daemon.rs) · [TS 客户端](../packages/contracts/src/http-client.ts) |
 | 鉴权、插件、文件写入 | [接口 §8–9、§13](init/interface-contracts.md) · D012、D016、D028–D030 | [策略](../packages/policy-core/) · [路径](../crates/savalet-security/) · [写入测试](../apps/server/src/workspace-write-policy.test.ts) |
 | 导入技能、连接 MCP、原生插件 SDK | [使用与开发指南](extensions.md) | [服务端](../apps/server/src/extensions/) · [SDK 示例](../packages/plugin-host/examples/sources.ts) |
-| CLI、MCP、上下文简报 | [接入指南](agent-connections.md) · [使用示例](../skills/savalet-context/SKILL.md) · [接口 §14](init/interface-contracts.md#agent-interop) | [CLI](../apps/cli/) · [MCP 工具](../apps/mcp-server/src/index.ts) |
+| CLI、MCP、上下文简报 | [接入指南](agent-connections.md) · [历史格式](agent-history-formats.md) · [贡献适配器](agent-history-adapters.md) · [使用示例](../skills/savalet-context/SKILL.md) · [接口 §14](init/interface-contracts.md#agent-interop) | [CLI](../apps/cli/) · [MCP 工具](../apps/mcp-server/src/index.ts) |
 | 测试、跨模块协作 | [贡献与验证](../CONTRIBUTING.md) · [评测](../eval/README.md) | [根脚本](../package.json) · [Rust 工作区](../Cargo.toml) |
 | 查项目进度或历史原因 | [发布与验收记录](desktop-beta.md) · [首版资料与图示](init/README.md) | 对照当前工作树和相关提交 |
 

@@ -11899,6 +11899,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 .v2-interop-mode-desc { font-size: 12px; color: var(--ink-muted); }
 .v2-interop .v2-st-section { margin-bottom: 0; gap: 8px; }
 .v2-interop :is(.v2-st-section-head, .v2-code-card-head) { flex-wrap: wrap; }
+.v2-interop .v2-st-section-head > .v2-btn-row { flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .v2-interop .v2-muted-mono { white-space: normal; }
 
 .v2-ctxpack {

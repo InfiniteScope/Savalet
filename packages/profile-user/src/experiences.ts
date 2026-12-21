@@ -19,7 +19,9 @@ export function durableStatement(text: string): boolean {
 function canonicalTrigger(text: string): string {
   if (/^(?:做)?(?:代码审查|代码评审|代码走查|审查代码|评审代码|review 代码)$/i.test(text)) return "做代码审查";
   if (/^(?:撰写|写)(?:博客|博文)$/.test(text)) return "写博客";
-  if (/^(?:阅读|研读|读)论文$/.test(text)) return "读论文";
+  if (/^(?:阅读|研读|读|看)(?:论文|文献)$/.test(text)) return "读论文";
+  if (/^(?:整理|写|做|记录|记|撰写)(?:会议|开会)(?:记录|纪要)$/.test(text)) return "整理会议纪要";
+  if (/^(?:写|撰写|起草)(?:电子)?邮件$/.test(text)) return "写邮件";
   if (text === "编写代码") return "写代码";
   return text;
 }
@@ -27,10 +29,20 @@ function canonicalTrigger(text: string): string {
 // A self-description needs a recurring task and an observable action. Merely
 // liking an activity ("我平时喜欢读论文") doesn't prescribe how to do it.
 function routineDescription(statement: string): string | undefined {
-  const match = /^我(?:平时|通常|一般|一向|每次)?(?:在)?((?:写|读|看|做|准备|整理|对比|比较|分析|评审|审查|讲解|讲|学|解释)[\p{L}\p{N} +#-]{1,32}?)(?:的时候|时)?[，, ]*(?:我)?(?:更|比较|一般|通常|都)?(?:习惯|喜欢|偏好)((?:先|用|从|把|按).{2,120})$/u.exec(statement);
-  if (!match || /如果|只是|除非|但是|仅在|别的场合|其他场合|最近|这份|这篇|刚才|临时|[吗呢][！!。]*$/.test(statement)) return;
-  if (/不|没|同事|朋友|别人|用户|他们?|她们?|说|要求|希望|请|帮|的(?:人|时候|话)/.test(match[1]!)) return;
-  return "平时" + match[1] + "时，" + match[2];
+  if (statement.length > 240 || /如果|只是|除非|但是|不过|不一定|看情况|未必|只在|仅在|限于|只适用|别的场合|其他场合|最近|这份|这篇|刚才|临时|[吗呢][！!。]*$/.test(statement)) return;
+  // Both "我读书时习惯…" and "读书时，我一般会…" bind the action
+  // to the task. A first-person subject AND a recurrence cue are required.
+  const normalized = statement
+    .replace(/^我(?:平时|通常|一般)?习惯(?:在)?([^，,。！？]{2,32}?)(?:的时候|时)?[，, ]*(?=先[^，,。！？]{2,})/u, "我$1时习惯")
+    .replace(/^我(?:平时|通常|一般|一向|每次|往往|总是)(?:在)?([^，,。！？]{2,36}?)(?:的时候|时)[，, ]*(?:我)?(?:都会|会|都)?(?=先|用|从|把|按)/, "$1时，我通常");
+  const match = /^(我(?:平时|通常|一般|一向|每次)?(?:在)?)?([\p{L}\p{N} +#-]{2,36}?)(?:的时候|时)?[，, ]*(我)?(?:(?:更|比较|一般|通常|都)?(?:习惯|喜欢|偏好)|(?:一般|通常|总是|习惯性地|往往|都会|每次都)会?)((?:先|用|从|把|按).{2,120})$/u.exec(normalized);
+  if (!match || (!match[1] && !match[3])) return;
+  const task = match[2]!.trim();
+  const action = match[4]!;
+  if (!/^(?:写|读|看|做|查|准备|整理|梳理|总结|归纳|对比|比较|分析|评审|审查|讲|学|解释|讨论|研读|阅读|撰写|记录|复盘|起草|研究|设计|修改|制作|绘制|编写|调试|排查|规划|翻译|证明|推导|计算|求解).+/.test(task)) return;
+  if (/不|没|同事|朋友|别人|用户|他们?|她们?|说(?:过|的|我)|告诉我|要求|希望|请|帮|的(?:人|时候|话)/.test(task)) return;
+  if (/(?:帮我|替我|麻烦|请你|接下来|这回|本次|今天|明天|刚刚|现在|先别|暂时)/.test(action)) return;
+  return "平时" + task + "时，" + action;
 }
 
 export function parseRoutine(text: string): ProgrammaticCandidate | null {
@@ -67,6 +79,21 @@ export function routineTrigger(value: string): string | undefined {
   return value.trim().match(/^(?:以后|今后|每次|平时|我习惯在)?([^，,。！？\n]{2,40}?)(?:的时候|时)[，, ]+/u)?.[1];
 }
 
+const practices = { review: "做代码审查", coding: "写代码", blog: "写博客", paper: "读论文" };
+const documents = { 周报: "写周报", 月报: "写月报", 邮件: "写邮件", 会议纪要: "整理会议纪要", 会议记录: "整理会议纪要" };
+/** Use the same task boundary when observing a workflow and when applying it.
+ * "写一封介绍周报的邮件" has one deliverable. Just mentioning a noun is insufficient. */
+export function workflowTask(query: string): string | undefined {
+  if (/^(?:请问|我想知道)?(?:为什么|为何|怎么|怎样|如何|能否解释|是否需要|有没有必要)/.test(query.trim())) return;
+  const practice = practiceFor(query);
+  if (practice) return practices[practice];
+  for (const part of query.slice(0, 600).split(/[，。！?？；\n]/u).reverse()) {
+    if (/翻译|查找|找到|搜索|解释|什么是|提取|为什么|怎么写|如何写|(?:别|不用|不要|不需要).{0,6}(?:写|生成|起草|整理|做)/.test(part)) continue;
+    const name = /(?:写|起草|拟|生成|整理|汇总|做|出一份|给我一份).{0,32}(周报|月报|邮件|会议纪要|会议记录)/.exec(part)?.[1];
+    if (name) return documents[name as keyof typeof documents];
+  }
+}
+
 /** Match the situation, not words in the preferred answer or a personal reason. */
 export function routineApplies(value: string, query: string, label?: string): boolean {
   const trigger = (routineTrigger(value) ?? label)?.trim().toLowerCase();
@@ -81,10 +108,8 @@ export function routineApplies(value: string, query: string, label?: string): bo
       .includes(classifyScenarioDomain(query));
     return false;
   }
-  if (/^(?:写代码|写博客|读论文|做代码审查)$/.test(canonical)) {
-    const practice = practiceFor(canonical);
-    return practice !== null && practice === practiceFor(query);
-  }
+  if (Object.values(practices).includes(canonical) || Object.values(documents).includes(canonical))
+    return workflowTask(query) === canonical;
   const topic = trigger.replace(/^(?:帮我|给我|讨论|解释|阅读|写作|设计|修改|整理|处理|分析|编写|做|写|读|看)/, "").trim();
   if (/^(?:准备|进行|参加)?(?:技术|学术|组内|内部)?(?:分享|报告|演讲|汇报|交流会|分享会|讨论会|讲座|演示)$/.test(topic)) {
     return /(?:技术|学术|组内|内部)(?:分享|演讲|报告|交流)|分享会|演讲稿|发言稿|演示文稿|讲稿|答辩|组会|路演|汇报|开场白|演讲|\b(?:presentation|slides?|keynote|talk)\b/i.test(query)

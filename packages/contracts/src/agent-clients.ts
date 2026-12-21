@@ -53,3 +53,32 @@ export function jsonAgentSnippet(id: JsonAgentId, spec: object) {
     ? { mcp: { servers: { savalet: spec } } }
     : { mcpServers: { savalet: jsonAgentEntry(id, spec) } };
 }
+
+/** Local history consent is independent from MCP installation and tool access. */
+export const HISTORY_SOURCES = {
+  codex: "Codex", opencode: "OpenCode", dsh: "DSH", claude: "Claude Code",
+  "gemini-cli": "Gemini CLI", "kimi-code": "Kimi Code", "qwen-code": "Qwen Code", "copilot-cli": "GitHub Copilot CLI",
+  cline: "Cline CLI", "roo-code": "Roo Code CLI",
+} as const;
+export type HistorySource = keyof typeof HISTORY_SOURCES;
+export const historySources = Object.keys(HISTORY_SOURCES) as HistorySource[];
+export function isHistorySource(value: unknown): value is HistorySource {
+  return typeof value === "string" && Object.hasOwn(HISTORY_SOURCES, value);
+}
+
+// Prompt hooks do not grant filesystem access or start directory watchers.
+export const PROMPT_HOOKS = {
+  // Both CodeBuddy surfaces read ~/.codebuddy/settings.json. One hook cannot distinguish them.
+  workbuddy: "WorkBuddy", "codebuddy-shared": "CodeBuddy CLI / IDE",
+  qoder: "Qoder", zcode: "ZCode", cursor: "Cursor", windsurf: "Windsurf",
+  kiro: "Kiro CLI",
+} as const;
+export type PromptHook = keyof typeof PROMPT_HOOKS;
+export type LearningClient = HistorySource | PromptHook;
+export const learningClients: LearningClient[] = [...historySources, ...Object.keys(PROMPT_HOOKS) as PromptHook[]];
+export function isPromptHook(value: unknown): value is PromptHook {
+  return typeof value === "string" && Object.hasOwn(PROMPT_HOOKS, value);
+}
+export function isLearningClient(value: unknown): value is LearningClient {
+  return isHistorySource(value) || isPromptHook(value);
+}

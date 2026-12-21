@@ -83,21 +83,26 @@ function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
     if (((/不主动举例/.test(text) || (EXAMPLE.test(text) && NO_EXAMPLE.test(text))) && EXAMPLE.test(query)) ||
         ((/不主动打比方/.test(text) || NO_ANALOGY.test(text)) && ANALOGY.test(query)) ||
         (/默认不用表格/.test(text) && /表格|用表/.test(query))) return true;
-    if (entry.key === "behavior_steps" && (!/步骤|操作|配置|安装|使用|流程|上手|实操|教我|怎么做|怎么办|如何做|\bhow to\b/i.test(query) ||
-        /不.{0,4}步骤|只要|只给|一句话/.test(query))) return true;
+    if (entry.key === "behavior_steps" && (!/步骤|操作|配置|安装|使用|流程|上手|实操|教我|怎么做|怎么办|如何做|\b(?:how to|how (?:do|can) i|configure|install|set up|walk me through)\b/i.test(query) ||
+        /不.{0,4}步骤|只要|只给|一句话|\b(?:no steps|without steps|one sentence|answer only)\b/i.test(query))) return true;
     if (NO_EXAMPLE.test(query) && (EXAMPLE.test(text) || ANALOGY.test(text) || exampleTopic(text))) return true;
     if (NO_ANALOGY.test(query) && ANALOGY.test(text)) return true;
     if (exampleTopic(entry.value) && !explains(query)) return true;
     if (entry.key.startsWith("routine_") || (entry.category === "workflow" && routineTrigger(text) && !exampleTopic(entry.value))) {
       if (/只(?:要|给|输出|写)(?:正文|结果|结论|代码)|\b(?:code|answer) only\b/.test(query)) return true;
       const action = text.replace(/^.{2,40}?时，/, "");
-      for (const match of query.matchAll(/(?:不需要|不要|不用|不必|无需|别|省略|跳过)(?:再)?(?:给出?|写|列出?|提供)?([^，。？！、,\s]{2,32})/gu)) {
+      if (/精简篇幅|只保留要点/.test(action) && /详细|深入|充分展开|长文|全面/.test(query)) return true;
+      if (/自然的口吻|减少客套/.test(action) && /正式|公文|书面语|严肃/.test(query)) return true;
+      if (/先给结论/.test(action) && /最后.{0,5}结论|先(?:讲|说|看|分析|推导|解释)(?:原因|理由|思路|过程|依据)/.test(query)) return true;
+      for (const match of query.matchAll(/(?:不需要|不要|不用|不必|无需|别|省略|跳过)(?:再)?(?:给出?|写|列出?|提供|附上?|补充?|用)?([^，。？！、,\s]{2,32})/gu)) {
         if (action.includes(match[1]!.replace(/(?:就行|就好|了|吧)$/, ""))) return true;
       }
     }
-    if (entry.key === "behavior_examples" && (!explains(query) || /只要|只给|只用|直接写/.test(query))) return true;
+    if (entry.key === "behavior_examples" && (!explains(query) || /只要|只给|只用|直接写|\b(?:only|just) (?:the )?(?:answer|formula|definition)\b/i.test(query))) return true;
     if (entry.key === "behavior_compare" && (!/比较|对比|区别|选型|如何选|怎么选|权衡|优缺点|versus|compare/i.test(query) || /(?:不要|别|不用|禁止).{0,5}表/.test(query))) return true;
-    if (entry.key === "behavior_brief" && /详细|深入|展开|长文|全面|逐步|一步一步/.test(query)) return true;
+    if (entry.key === "behavior_brief" && /详细|深入|展开|长文|全面|逐步|一步一步|\b(?:in detail|detailed|in.depth|thoroughly|comprehensive)\b/i.test(query)) return true;
+    if (entry.key === "behavior_plain" && /只(?:要|给|用)|严格|严谨|正式|术语|学术|专业表述|不用通俗|不要白话|无需.{0,6}解释/.test(query)) return true;
+    if (entry.key === "behavior_takeaway" && /只(?:要|给|写|输出)|先(?:讲|说|看|分析|推导|解释)(?:原因|理由|思路|过程|依据)?|最后.{0,5}结论|别剧透|一步一步|逐步|讲故事|翻译|润色|改写|写(?:一|这|篇|封|份)|\b(?:answer only|walk me through|step by step)\b/i.test(query)) return true;
     if (entry.key === "behavior_natural" && /正式|文书|书面|公文|严肃/.test(query)) return true;
     if (entry.category !== "communication") return false;
     const noConclusion = /(?:不要|别|不用|无需|避免)(?:再)?先(?:给出?|说|讲)结论/;
@@ -299,6 +304,7 @@ function rankEntries(entries: readonly UserProfileEntry[], options: TaskProfileO
     const key = `${entry.category}/${entry.key}`;
     const text = preferenceText(entry).toLowerCase().replace(/[。.!！]+$/, "");
     if (entry.key === "behavior_examples" && ranked.some(other => other.entry !== entry && EXAMPLE.test(preferenceText(other.entry)))) continue;
+    if (entry.key === "behavior_takeaway" && ranked.some(other => other.entry !== entry && /先(?:给出?|说|讲)结论|结论先行/.test(preferenceText(other.entry)))) continue;
     if (chosen.has(key) || seen.has(text)) continue;
     chosen.set(key, entry);
     seen.add(text);

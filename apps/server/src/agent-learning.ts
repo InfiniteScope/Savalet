@@ -3,71 +3,42 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { RequestContext } from "@savalet/contracts";
+import { learningClients as clients, isHistorySource, isLearningClient as isClient, type LearningClient as Client } from "@savalet/contracts/agent-clients";
 import { evaluatePolicy, type AuditTrail } from "@savalet/policy-core";
 import {
-  behaviorSuggestions, externalOptOut, externalPreference, externalTurnStatement, observeStyle,
-  type ConversationProfileSource, type ProgrammaticCandidate, type UpsertProfileInput, type UserProfileService,
+  externalHistorySuggestions, type ConversationProfileSource, type UpsertProfileInput, type UserProfileService,
 } from "@savalet/profile-user";
+import { watchHistory } from "./agent-history-watch.ts";
 import { readText, writeAtomic } from "./transfer-snapshot.ts";
 
-const clients = ["codex", "opencode", "dsh", "claude"] as const;
-type Client = typeof clients[number];
-const isClient = (value: unknown): value is Client => clients.some(client => client === value);
+export const localSuggestions = externalHistorySuggestions;
+type Timer = ReturnType<typeof setTimeout>;
+type Changes = Map<Client, string[][] | undefined>;
 const week = 7 * 86400000;
 type Consent = { since: number; handled: string[] };
 type Check = { checked: number; created: number; error?: "missing" | "unavailable" };
 type Result = {
-  client: Client; sessions?: ConversationProfileSource[]; fingerprint?: string; positions?: Record<string, number>;
+  client: Client; sessions?: ConversationProfileSource[]; fingerprint?: string;
   error?: "missing" | "unavailable"; unchanged?: boolean;
 };
 type Options = {
   home: string; dataDir: string; now: () => number; enabled: () => boolean;
   context: () => RequestContext; audit: AuditTrail; service: UserProfileService;
+  hostWatch?: (clients: readonly string[]) => void;
   track: (job: Promise<unknown>) => void;
 };
-
-// Only personal statements and independently supported habits qualify.
-// No topic mining, copied answers, paths, transcript IDs or LLM fallbacks.
-export function localSuggestions(sessions: ConversationProfileSource[]) {
-  const byKey = new Map<string, ProgrammaticCandidate>();
-  // A refusal may come in the next turn or cover this entire thread.
-  const safe = sessions
-    .filter(session => !session.turns.some(t => t.role === "user" && externalOptOut(t.text)))
-    .map(session => ({ ...session, turns: session.turns.map(turn =>
-      turn.role === "assistant" ? turn : { ...turn, text: externalTurnStatement(turn.text.trim()) }) }));
-  const direct = new Set<string>();
-  const ordered = safe.flatMap(s => s.turns).filter(t => t.role === "user" && t.text)
-    .sort((a, b) => Date.parse(a.created_at!) - Date.parse(b.created_at!));
-  for (const turn of ordered) {
-    const text = turn.text.trim();
-    const item = externalPreference(text);
-    if (item && !item.key.startsWith("behavior_")) {
-      direct.add(text);
-      const key = item.scope + ":" + item.key;
-      byKey.delete(key);
-      byKey.set(key, item);
-    } else if (!item && observeStyle(text, "")?.kind === "habit") {
-      // Do not let a question or ambiguous self-description rejected by
-      // the single-statement parser re-enter as a durable style signal.
-      direct.add(text);
-    }
-  }
-  const values = new Set([...byKey.values()].map(item => item.value));
-  // Retain an empty boundary so an earlier reply cannot corroborate a later user turn.
-  const indirect = safe.map(s => ({ ...s, turns: s.turns.map(t =>
-    t.role === "user" && direct.has(t.text.trim()) ? { ...t, text: "" } : t) }));
-  const habits = behaviorSuggestions(indirect).drafts.filter(item => !values.has(item.value));
-  return [...habits, ...byKey.values()].filter(item => item.scope === "global" || /^domain:[a-z0-9_-]{2,40}$/.test(item.scope));
-}
 
 export function createAgentLearning(options: Options) {
   const file = join(options.dataDir, "agent-learning.json");
   const consent = new Map<Client, Consent>();
   const fingerprints = new Map<Client, string>();
-  const offsets = new Map<Client, Record<string, number>>();
+  const readers = () => [...consent.keys()].filter(isHistorySource);
+  const watches = new Map<Client, () => void>();
+  const dirty: Changes = new Map();
+  let batch: Timer | undefined;
+  let idle: Timer | undefined;
   const results = new Map<Client, Check>();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let lastActivity = 0;
   let worker: Worker | undefined;
   let running: Promise<void> | undefined;
   let version = 0;
@@ -91,12 +62,21 @@ export function createAgentLearning(options: Options) {
     mkdirSync(options.dataDir, { recursive: true });
     writeAtomic(file, JSON.stringify(Object.fromEntries(consent)));
   }
+  function releaseWorker() {
+    clearTimeout(idle);
+    if (worker) void worker.terminate();
+    worker = undefined;
+  }
   function cancel() {
     version++;
     clearTimeout(timer);
-    timer = undefined;
+    clearTimeout(batch);
+    batch = timer = undefined;
     rerun = false;
-    if (worker) void worker.terminate();
+    dirty.clear();
+    releaseWorker();
+    for (const stop of watches.values()) stop();
+    watches.clear();
   }
   // A second workbench may revoke authorization while this one is running.
   // Never continue with stale grants or overwrite a newer opt-out.
@@ -108,31 +88,72 @@ export function createAgentLearning(options: Options) {
     } catch { /* A missing or unreadable grant fails closed. */ }
     cancel();
     consent.clear();
+    options.hostWatch?.([]);
     fingerprints.clear();
-    offsets.clear();
     results.clear();
     return false;
   }
-  function checkSources() {
-    const sources = [...consent].map(([client, state]) =>
-      ({ client, since: state.since, prior: fingerprints.get(client), offsets: offsets.get(client) }));
+
+  // Coalesce from the first event to avoid starving a continuously growing log.
+  // Only locally produced file hints may reach the worker. Host signals carry an id.
+  function notify(id: string, path?: string[][]) {
+    if (!isHistorySource(id) || stopped || !options.enabled() || !consent.has(id)) return;
+    const prev = dirty.get(id);
+    if (!path || (dirty.has(id) && !prev) || (prev?.length ?? 0) >= 16) dirty.set(id, undefined);
+    else dirty.set(id, [...(prev ?? []), ...path]);
+    if (!batch) {
+      batch = setTimeout(() => {
+        batch = undefined;
+        if (!running) void scan(false, true);
+      }, options.hostWatch ? 20 : 220);
+      batch.unref();
+    }
+  }
+  function attach() {
+    if (options.hostWatch) return;
+    for (const id of readers()) {
+      if (watches.has(id)) continue;
+      const close = watchHistory(options.home, id, path => notify(id, path && [path]), rescan => {
+        watches.delete(id);
+        if (rescan) notify(id);
+      });
+      if (close) watches.set(id, close);
+    }
+  }
+  function checkSources(changes?: Changes) {
+    const sources = [...consent].filter(([client]) => isHistorySource(client) && (!changes || changes.has(client)))
+      .map(([client, state]) => ({ client, since: state.since, prior: fingerprints.get(client), paths: changes?.get(client) }));
     return new Promise<Map<Client, Result>>((resolve, reject) => {
       const messages = new Map<Client, Result>();
-      const reader = new Worker(new URL("./agent-learning-worker.mjs", import.meta.url), {
-        workerData: { home: options.home, sources }, resourceLimits: { maxOldGenerationSizeMb: 96 },
+      clearTimeout(idle);
+      const reuse = !!worker;
+      const reader = worker ??= new Worker(new URL("./agent-learning-worker.mjs", import.meta.url), {
+        workerData: { home: options.home, sources, reuse: true }, resourceLimits: { maxOldGenerationSizeMb: 96 },
       });
-      worker = reader;
       const timeout = setTimeout(() => { void reader.terminate(); }, 6000);
-      reader.on("message", (value: Result) => { if (isClient(value.client)) messages.set(value.client, value); });
-      reader.once("error", reject);
-      reader.once("exit", () => {
+      const fail = (err: Error) => { finish(false); reject(err); };
+      const exit = () => { finish(false); resolve(messages); };
+      const message = (value: Result & { done?: boolean }) => {
+        if (value.done) { finish(true); resolve(messages); }
+        else if (isClient(value.client)) messages.set(value.client, value);
+      };
+      function finish(keep: boolean) {
         clearTimeout(timeout);
-        if (worker === reader) worker = undefined;
-        resolve(messages);
-      });
+        reader.off("message", message).off("error", fail).off("exit", exit);
+        if (worker !== reader) return;
+        if (keep) {
+          idle = setTimeout(releaseWorker, 45000);
+          idle.unref();
+        } else worker = undefined;
+      }
+      reader.on("message", message).once("error", fail).once("exit", exit);
+      if (!reuse) {
+        reader.on("error", () => { if (worker === reader) worker = undefined; });
+        reader.once("exit", () => { if (worker === reader) worker = undefined; });
+      } else reader.postMessage(sources);
     });
   }
-  async function collect(manual: boolean) {
+  async function collect(manual: boolean, changes?: Changes) {
     const current = version;
     const valid = () => current === version && options.enabled() && !stopped;
     const now = options.now();
@@ -140,9 +161,11 @@ export function createAgentLearning(options: Options) {
     const access = evaluatePolicy(ctx, "profile.user.write", { scope: "global" });
     if (!valid() || !access.allowed || ctx.viewer.role !== "owner") return;
     if (!authorized()) return;
-    const records = await checkSources().catch(() => new Map<Client, Result>());
+    attach();
+    const records = await checkSources(changes).catch(() => new Map<Client, Result>());
     for (const [client, state] of consent) {
       if (!valid()) return;
+      if (!isHistorySource(client) || (changes && !changes.has(client))) continue;
       const data = records.get(client);
       const check: Check = { checked: now, created: 0 };
       if (data?.unchanged) {
@@ -154,7 +177,6 @@ export function createAgentLearning(options: Options) {
         continue;
       }
       try {
-        if (data.sessions.length) lastActivity = options.now();
         const candidates = localSuggestions(data.sessions);
         const known = new Set(state.handled);
         // Bound the window before deduplication. Even a huge backlog must
@@ -174,7 +196,7 @@ export function createAgentLearning(options: Options) {
               key: item.key, value: item.value, origin: "inferred", confidence: 0.6,
               ...(item.label ? { label: item.label } : {}), ...(item.meta ? { meta: item.meta } : {}),
               source_session_id: "agent:" + client,
-              excerpt: "本机对话 · " + (item.key.startsWith("behavior_") ? item.excerpt : "本人明确表达的偏好"),
+              excerpt: "本机对话 · " + item.excerpt,
             });
             known.add(id);
           }
@@ -185,43 +207,50 @@ export function createAgentLearning(options: Options) {
           save();
         }
         fingerprints.set(client, data.fingerprint);
-        if (data.positions) offsets.set(client, data.positions);
         results.set(client, check);
       } catch { results.set(client, { ...check, error: "unavailable" }); }
     }
   }
-  function scan(manual = false): Promise<void> {
-    if (stopped || !consent.size || !options.enabled()) return Promise.resolve();
-    if (running) return running;
-    clearTimeout(timer);
-    timer = undefined;
+  function scan(manual = false, targeted = false): Promise<void> {
+    if (stopped || !readers().length || !options.enabled()) return Promise.resolve();
+    if (running) return manual ? running.then(() => scan(true)) : running;
+    clearTimeout(batch);
+    batch = undefined;
+    const changes = targeted ? new Map(dirty) : undefined;
+    dirty.clear();
     const epoch = version;
-    running = collect(manual).catch(() => {
-      if (epoch === version) for (const client of consent.keys()) {
+    if (!targeted) clearTimeout(timer);
+    running = collect(manual, changes).catch(() => {
+      if (epoch === version) for (const client of changes?.keys() ?? readers()) {
         results.set(client, { checked: options.now(), created: 0, error: "unavailable" });
       }
     }).finally(() => {
       running = undefined;
-      if (rerun) { rerun = false; void scan(); }
-      else if (!stopped && options.enabled() && consent.size) {
-        const delay = options.now() - lastActivity < 60000 ? 3500 : 15000;
-        timer = setTimeout(() => { void scan(); }, delay);
+      if (stopped || !options.enabled() || !readers().length) return;
+      if (rerun) { rerun = false; void scan(); return; }
+      if (!targeted) {
+        // A slow reconciliation catches dropped events, missing roots and rotations.
+        const delay = !options.hostWatch && watches.size < readers().length ? 60000 : 300000;
+        timer = setTimeout(() => { timer = undefined; if (running) rerun = true; else void scan(); }, delay);
         timer.unref();
       }
+      if (dirty.size && !batch) void scan(false, true);
     });
     options.track(running);
     return running;
   }
   function start() {
-    if (stopped || !consent.size || !options.enabled() || timer) return;
-    lastActivity = options.now();
+    if (stopped) return;
+    options.hostWatch?.(options.enabled() ? readers() : []);
+    if (!readers().length || !options.enabled() || timer) return;
     if (running) rerun = true;
     else void scan();
   }
   return {
-    start, scan,
+    start, scan, notify: (id: string) => notify(id),
+    get blocksSleep() { return this.pending || !!batch || !!dirty.size || (!options.hostWatch && this.active); },
     get pending() { return !!running; },
-    get active() { return consent.size > 0 && options.enabled() && !stopped; },
+    get active() { return readers().length > 0 && options.enabled() && !stopped; },
     status() {
       return {
         available: options.enabled(), running: !!running,
@@ -233,7 +262,7 @@ export function createAgentLearning(options: Options) {
     },
     configure(client: unknown, enabled: unknown, recent: unknown) {
       if (!isClient(client) || typeof enabled !== "boolean" || typeof recent !== "boolean" ||
-          (enabled && !options.enabled()) || (!enabled && recent) || stopped) return false;
+          (enabled && !options.enabled()) || ((!enabled || !isHistorySource(client)) && recent) || stopped) return false;
       if (consent.size && !authorized()) return false;
       const old = consent.get(client);
       if (!!old === enabled) return !recent;
@@ -248,7 +277,6 @@ export function createAgentLearning(options: Options) {
         throw error;
       }
       fingerprints.delete(client);
-      offsets.delete(client);
       results.delete(client);
       start();
       return true;
@@ -257,7 +285,7 @@ export function createAgentLearning(options: Options) {
       cancel();
       consent.clear();
       fingerprints.clear();
-      offsets.clear();
+      options.hostWatch?.([]);
       results.clear();
       if (existsSync(file)) save();
     },

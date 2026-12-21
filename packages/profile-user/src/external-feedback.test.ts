@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { externalOptOut, externalPreference, externalTurnStatement, safeExternalStatement } from "./external-feedback.ts";
+import { externalOptOut as workerOptOut } from "./external-opt-out.mjs";
+
+test("the worker can veto a long message before dropping its body", () => {
+  assert.equal(workerOptOut, externalOptOut);
+  const long = "其他内容".repeat(800);
+  for (const refusal of ["请勿记录以下对话。", "不要保存这段聊天。", "这段内容请不要用于训练。",
+    "不要把我的偏好写入画像。", "Do not learn from this chat.", "Never store my data."]) {
+    assert.ok(workerOptOut(refusal + long), refusal);
+    assert.ok(workerOptOut(long + "\n" + refusal), refusal);
+    assert.ok(workerOptOut(long + "." + refusal + long), refusal);
+  }
+  assert.ok(!workerOptOut(long + "\n不要保存这份报告。"));
+  assert.ok(workerOptOut("不要记录以下内容：" + long));
+  assert.ok(!externalPreference(long + "\n我喜欢简洁的回答。"));
+});
 
 test("a refusal about personal memory is distinct from a task restriction", () => {
   for (const text of [
@@ -64,7 +79,7 @@ test("an explicit scoped correction wins over a weak signal and isolated accepta
 
 test("spoken routines retain their task and action without turning casual interests into instructions", () => {
   const habit = externalPreference("我整理笔记的时候更习惯把要点放前面，再附上原文。");
-  assert.ok(habit?.key.startsWith("routine_"));
+  assert.ok(habit && habit.key.startsWith("routine_"));
   assert.equal(habit.value, "整理笔记时，把要点放前面，再附上原文。");
   assert.equal(habit.key, externalPreference("以后整理笔记时，把要点放前面，再附上原文。")?.key);
   assert.equal(externalPreference("我平时做项目复盘喜欢从失败的实验开始。")?.label, "做项目复盘");

@@ -275,6 +275,7 @@ export {
 export { durableStatement, parseRoutine } from "./experiences.ts";
 export { behaviorSuggestions, excludedFeedback, observeStyle } from "./behavior.ts";
 export { externalOptOut, externalPreference, externalTurnStatement, safeExternalStatement } from "./external-feedback.ts";
+export { externalHistorySuggestions } from "./external-history.ts";
 export { isCurrentInterest, parseInterestStatement } from "./interests.ts";
 export {
   declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, selectTaskContext, taskSupplementScopes, type TaskProfileOptions,

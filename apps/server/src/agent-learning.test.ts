@@ -3,7 +3,11 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
+import { historySources } from "@savalet/contracts/agent-clients";
+import { historyLayout, historyLayouts, matchesHistoryPath } from "./agent-history-registry.mjs";
+import { dirname, join, relative, sep } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { createMockSavaletdClient } from "@savalet/contracts";
@@ -15,7 +19,7 @@ const path = "/api/admin/agent-learning";
 const token = "local-test-learning-only";
 const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, history_host?: (ids: readonly string[]) => void) {
   const home = mkdtempSync(join(tmpdir(), "savalet-learning-"));
   const data = join(home, "data");
   const env = { SAVALET_OWNER_TOKEN: token, SAVALET_HOME: home };
@@ -24,7 +28,7 @@ async function fixture(t: TestContext) {
     workspaces: [], storage: { data_dir: data, sqlite_path: join(home, "db.sqlite") },
     local_admin: { enabled: true, allow_loopback_without_token: false },
   }, env);
-  const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home });
+  const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home, history_host });
   t.after(async () => {
     await server.close();
     rmSync(home, { recursive: true, force: true });
@@ -55,7 +59,7 @@ async function fixture(t: TestContext) {
     assert.equal(response.status, 200);
     return ((await response.json()) as any).entries;
   };
-  return { home, data, base, post, set, entries, state, idle, canSleep: server.canSleep };
+  return { home, data, base, post, set, entries, state, idle, canSleep: server.canSleep, historyChanged: server.historyChanged };
 }
 
 function jsonl(path: string, items: object[]) {
@@ -303,4 +307,125 @@ test("chat coalesces from the first event and does not queue behind catalog work
   t.mock.timers.tick(180);
   assert.equal(events.length, 2);
   finish();
+});
+
+test("native log events collect new turns without a manual scan and stop at revocation", async t => {
+  const f = await fixture(t);
+  const log = codexFile(f.home);
+  jsonl(log, [header]);
+  await f.set("codex", true);
+  appendFileSync(log, JSON.stringify(event("以后叫我阿湛")) + "\n");
+  for (let n = 0; n < 100 && !(await f.entries()).length; n++) await wait(50);
+  assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为阿湛"]);
+  await f.set("codex", false);
+  appendFileSync(log, JSON.stringify(event("以后称呼我为小朔")) + "\n");
+  await wait(400);
+  assert.equal((await f.entries()).length, 1);
+  assert.equal(f.canSleep(), true);
+});
+
+test("only history readers reach the host, hooks never backfill or keep the process awake", async t => {
+  const grants: string[][] = [];
+  const f = await fixture(t, ids => grants.push([...ids]));
+  assert.equal((await f.post({ action: "configure", client: "workbuddy", enabled: true, recent: true })).status, 400);
+  await f.set("workbuddy", true);
+  assert.deepEqual(grants.at(-1), []);
+  f.historyChanged("workbuddy");
+  assert.equal(f.canSleep(), true);
+  const log = codexFile(f.home);
+  jsonl(log, [header]);
+  await f.set("codex", true);
+  assert.deepEqual(grants.at(-1), ["codex"]);
+  assert.equal(f.canSleep(), true);
+  appendFileSync(log, JSON.stringify(event("以后叫我小鹊")) + "\n");
+  f.historyChanged("claude");
+  assert.equal(f.canSleep(), true);
+  for (let n = 0; n < 20; n++) f.historyChanged("codex");
+  assert.equal(f.canSleep(), false);
+  for (let n = 0; n < 100 && !f.canSleep(); n++) await wait(50);
+  assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为小鹊"]);
+  await f.set("codex", false);
+  assert.deepEqual(grants.at(-1), []);
+  f.historyChanged("codex");
+  assert.equal(f.canSleep(), true);
+  await f.set("workbuddy", false);
+});
+
+test("reviewed history readers match the shared allowlist and exclude path traversal", () => {
+  assert.deepEqual(Object.keys(historyLayouts).sort(), [...historySources].sort());
+  for (const client of historySources) assert.ok(historyLayout(client));
+  for (const bad of ["__proto__", "constructor", "../codex", "workbuddy"]) assert.throws(() => historyLayout(bad));
+  for (const bad of ["..", "c:", "a/b", "a\\b"]) {
+    assert.equal(matchesHistoryPath(historyLayout("dsh"), ["safe", bad, "session.v4.jsonl.zstd"]), false);
+  }
+});
+
+test("warm reads bound append I/O and preserve split UTF-8, retries, rotations and other sessions", { timeout: 10000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), "sv-reader-"));
+  const log = codexFile(home);
+  const other = join(dirname(log), "rollout-other.jsonl");
+  jsonl(other, [header, event("另一个会话")]);
+  jsonl(log, [header, event("旧消息"), ...Array(1200).fill({ type: "response_item", text: "x".repeat(1024) })]);
+  const since = Date.now() - 60000;
+  const worker = new Worker(new URL("./agent-learning-worker.mjs", import.meta.url), {
+    workerData: { home, reuse: true, sources: [] },
+  });
+  t.after(async () => { await worker.terminate(); rmSync(home, { recursive: true, force: true }); });
+  await once(worker, "message");
+  let prior: string | undefined;
+  async function read(retry = false) {
+    const paths = [relative(join(home, ".codex", "sessions"), log).split(sep)];
+    worker.postMessage([{ client: "codex", since, prior, paths }]);
+    const [data] = await once(worker, "message");
+    const [done] = await once(worker, "message");
+    assert.ok(done.done);
+    assert.equal(data.error, undefined);
+    if (!retry) prior = data.fingerprint;
+    return { bytes: data.bytes, turns: data.sessions.flatMap(s => s.turns.map(t => t.text)).sort() };
+  }
+  const cold = await read();
+  assert.ok(cold.bytes > 1024 ** 2);
+  const split = Buffer.from(JSON.stringify(event("增量新消息")) + "\n");
+  const pos = split.indexOf("消息") + 1;
+  appendFileSync(log, split.subarray(0, pos));
+  assert.deepEqual((await read()).turns, []);
+  appendFileSync(log, split.subarray(pos));
+  const delta = await read(true);
+  assert.ok(delta.bytes < 40000);
+  assert.deepEqual(delta.turns, ["旧消息", "增量新消息", "另一个会话"].sort());
+  assert.deepEqual((await read()).turns, delta.turns);
+  jsonl(log, [header, event("轮转之后")]);
+  assert.deepEqual((await read()).turns, ["轮转之后", "另一个会话"].sort());
+});
+
+test("an explicit refusal survives long inputs, a full turn window and incremental writes", async t => {
+  const f = await fixture(t);
+  const file = codexFile(f.home);
+  jsonl(file, [header, event("内容".repeat(400) + "。不要记录这段对话。"),
+    ...Array(55).fill(event("临时讨论")), event("以后叫我小枫")]);
+  await f.set("codex", true, true);
+  appendFileSync(file, JSON.stringify(event("以后叫我阿林")) + "\n");
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  assert.deepEqual(await f.entries(), []);
+});
+
+test("DSH retries a partially appended compressed user event without learning a tool payload", async t => {
+  const f = await fixture(t);
+  const file = join(f.home, ".dsh", "sessions", "project", "thread", "session.v4.jsonl.zstd");
+  mkdirSync(dirname(file), { recursive: true });
+  const frame = (value: object) => zstdCompressSync(JSON.stringify(value) + "\n");
+  const message = (kind: string, text: string) => frame({ type: "user/message", time: Date.now(),
+    data: { role: "user", source: { kind }, content: [{ type: "text", text }] } });
+  writeFileSync(file, frame({ type: "session", delegationDepth: 0, isSeeded: false }));
+  await f.set("dsh", true);
+  const update = message("user", "以后叫我小鹿");
+  appendFileSync(file, Buffer.concat([message("tool", "以后叫我鹿角"), update.subarray(0, 13)]));
+  await f.post({ action: "scan" });
+  assert.deepEqual(await f.entries(), []);
+  appendFileSync(file, update.subarray(13, 22));
+  await f.post({ action: "scan" });
+  assert.deepEqual(await f.entries(), []);
+  appendFileSync(file, update.subarray(22));
+  await f.post({ action: "scan" });
+  assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为小鹿"]);
 });

@@ -749,6 +749,7 @@ dependencies = [
  "blake3",
  "cfb",
  "getrandom",
+ "notify",
  "regex",
  "rusqlite",
  "savalet-catalog",
