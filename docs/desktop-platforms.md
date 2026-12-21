@@ -48,11 +48,50 @@ pnpm --filter @savalet/app-desktop dev
 
 ### 构建与分发
 
-在对应系统和 CPU 架构上执行 `pnpm package:unix`。使用官方 Node.js 24 和 Rust native target。脚本随包带上本机 Node 和原生模块，依赖系统 WebView。构建工具使用单独的 npm 锁文件，首次构建自动安装。首次组装会按版本获取 Node 许可、按固定 SHA-256 获取随附字体源码，缓存在 `target/`。文件及 SHA-256 放在仓库的 `release/`，不会覆盖同名产物。命令不上传、不改版本、不发布更新。
+**macOS 0.2.3 Beta** 使用临时签名，未经 Apple 公证。浏览器下载后可能被系统拦截。请先核对[发布页](https://github.com/InfiniteScope/Savalet/releases)来源和同版本的 `SHA256SUMS`。校验和只能确认文件与发布版本一致。如果校验不符，或系统提示文件损坏、含有恶意软件或将损坏电脑，请勿运行。
 
-- **macOS** 分架构生成 DMG，用户打开后拖入「应用程序」。最低版本按 [Node 24 构建要求](https://github.com/nodejs/node/blob/v24.15.0/BUILDING.md) 设为 13.5。发布前在受控构建机配置 Developer ID 及[签名和公证](https://v2.tauri.app/distribute/sign/macos/)，用 Gatekeeper 检查最终产物。CI 的本地签名（ad hoc）只适合验收，不能代替 Developer ID 与公证。资源在 `Savalet.app/Contents/Resources/runtime/`。
-- **Linux** 首批面向 Ubuntu 24.04 的 deb。用系统软件安装器或 `sudo apt install ./实际下载的文件名.deb` 解析系统依赖。资源在 `/usr/lib/Savalet/runtime/`。[Debian 打包说明](https://v2.tauri.app/distribute/debian/) 中的构建机版本会影响可运行系统范围。暂不承诺其他发行版。
+1. 选择 Apple Silicon（arm64）或 Intel（x64）的 DMG。打开终端，输入 `shasum -a 256 `，注意末尾有一个空格。把下载的 DMG 拖进终端，按回车。将结果与清单中同名文件的 64 位校验值逐位核对。
+2. 退出旧版，备份数据，打开 DMG，将 Savalet 拖入「应用程序」。复制完成后推出磁盘映像，从「应用程序」双击 Savalet。
+3. 如果仅提示无法验证开发者或 Apple 无法检查是否有恶意软件，先关闭提示。确认信任该版本后，在一小时内到「系统设置 → 隐私与安全性」找到 Savalet，点击「仍要打开」，按系统提示确认。只对该应用操作。如无此选项，请参阅 [Apple 官方说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+
+在目标系统和 CPU 架构上准备官方 Node.js 24 和 Rust native target，在仓库根目录运行 `pnpm install --frozen-lockfile`。脚本随包带上本机 Node 和原生模块，依赖系统 WebView。构建工具使用单独的 npm 锁文件，首次构建自动安装。首次组装会按版本获取 Node 许可、按固定 SHA-256 获取随附字体源码，缓存在 `target/`。脚本不覆盖 `release/` 下的同名产物，不改版本、不创建 GitHub Release。
+
+- **macOS 本机开发和 CI** 执行 `pnpm package:mac:local`，无需开发者账户。直接打开 `target/desktop-build/release/bundle/macos/Savalet.app`。每次验证通过后会更新 `target/desktop-test/` 中同名的 `*-local.dmg` 和校验和。它们仅供测试，分享后仍可能被 Gatekeeper 拦截。该应用与已安装版本共用默认数据目录，测试时请使用独立账户或隔离配置。
+- **macOS 临时签名公测版** 显式执行 `pnpm package:mac:beta`，再运行 `SAVALET_SMOKE_PACKAGE=adhoc-beta node scripts/desktop/smoke-unix.mjs`。产物写入 `target/macos-beta/`，不覆盖同名文件。此模式忽略个人开发证书和分发凭据。只在预发布页提供，并注明未经公证、首次打开方式和完整校验清单。不要重命名本机测试包用于分发。
+- **macOS 公证版** 配置好分发证书和公证凭据后执行 `pnpm package:unix`。分架构生成 DMG，用户打开后拖入「应用程序」。最低版本按 [Node 24 构建要求](https://github.com/nodejs/node/blob/v24.15.0/BUILDING.md) 设为 13.5。资源在 `Savalet.app/Contents/Resources/runtime/`。
+- **Linux** 执行 `pnpm package:unix`。首批面向 Ubuntu 24.04 的 deb。用系统软件安装器或 `sudo apt install ./实际下载的文件名.deb` 解析系统依赖。资源在 `/usr/lib/Savalet/runtime/`。[Debian 打包说明](https://v2.tauri.app/distribute/debian/) 中的构建机版本会影响可运行系统范围。暂不承诺其他发行版。
 - 两端首批按手动安装替换升级验收。在[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 使用与打包版本相符的 `v<版本>` 标签，上传实际验收通过的 `Savalet-<版本>-macOS-<arch>.dmg`、`Savalet-<版本>-Linux-<arch>.deb` 和各自的 `.sha256` 文件。架构为 `arm64` 或 `x64`。[官网下载区](../apps/site/README.md#release-index)按附件逐项开放。Windows 的签名清单只用于 Windows 安装版。
+
+#### macOS 本机签名
+
+如果钥匙串中已有 Apple Development 证书，推荐先运行 `security find-identity -v -p codesigning`，把对应行的 40 位十六进制指纹设为 `APPLE_DEVELOPMENT_IDENTITY`。应用、Node、savaletd 和原生模块会使用同一证书，并保留强化运行时。
+
+```sh
+export APPLE_DEVELOPMENT_IDENTITY='替换为开发证书指纹'
+pnpm package:mac:local
+SAVALET_SMOKE_PACKAGE=true node scripts/desktop/smoke-unix.mjs
+```
+
+未设置此变量时使用临时签名（ad hoc）。临时签名没有团队标识，macOS 26.6 会阻止启用强化运行时的 Node 加载临时签名的画布模块。因此，仅在临时签名的本机和公测构建中对 Node 省略强化运行时选项。这些构建均不向 Apple 提交公证。
+
+#### macOS 公证版的配置
+
+构建机需要完整 Xcode、Apple Developer Program 团队的 [Developer ID Application 证书及对应私钥](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)，以及 [Apple 公证服务](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)的访问权限。将凭据保存在钥匙串，勿写入仓库、命令行参数或构建日志。
+
+```sh
+# 在构建机上一次性配置，按提示输入团队信息和 App 专用密码
+xcrun notarytool store-credentials savalet-notary
+security find-identity -v -p codesigning
+
+# 把下方证书示例替换成上一条命令列出的完整名称
+export APPLE_SIGNING_IDENTITY='Developer ID Application: Example (AB12345678)'
+export APPLE_NOTARY_PROFILE='savalet-notary'
+pnpm package:unix
+```
+
+脚本为 Node、savaletd、原生模块和应用依次签名，启用强化运行时，仅 Node 获得 JIT 权限。脚本会将应用压缩包和签名后的 DMG 分别提交给 Apple，等待通过并装订票据。挂载后对未修改的应用副本复核脚本所签的每个二进制、团队和票据，使用 Gatekeeper 检查 DMG 和应用，通过后才写入 `release/` 和最终 SHA-256。缺少凭据或验证失败时停止。首次公证可能耗时较长，可用 `xcrun notarytool history --keychain-profile savalet-notary` 查询。
+
+发布前仍要在干净的 Mac 上用浏览器下载，在访达中拖入「应用程序」并首次启动。CI 会在临时副本中加入测试代码，不能用它替代这一检查。
 
 ## 移动端方向
 

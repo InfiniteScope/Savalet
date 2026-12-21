@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { distribution, extractInstaller } from "./package-unix.mjs";
+import { signingOptions } from "./macos-signing.mjs";
 import { desktopDataParent } from "../../packages/contracts/src/desktop-paths.ts";
 
 if (process.platform !== "linux" && process.platform !== "darwin") throw Error("Expected macOS or Linux");
@@ -25,14 +26,16 @@ const runtime = join(resources, "runtime");
 const bundledNode = join(runtime, "node");
 const env = { ...process.env, HOME: home, XDG_DATA_HOME: join(home, "local data") };
 for (const key of Object.keys(env)) {
-  if (/^(SAVALET_|NODE_OPTIONS|NODE_PATH|GITHUB_|ACTIONS_|TAURI_SIGNING_)/i.test(key)) delete env[key];
+  if (/^(SAVALET_|NODE_OPTIONS|NODE_PATH|GITHUB_|ACTIONS_|TAURI_SIGNING_|APPLE_)/i.test(key)) delete env[key];
 }
 const data = join(desktopDataParent(process.platform, env, home), identifier);
 const settings = join(data, "desktop.json");
 mkdirSync(home, { recursive: true });
-if (process.env.SAVALET_SMOKE_PACKAGE === "true") {
-  const { filename } = distribution(process.platform, process.arch);
-  assert.equal(extractInstaller(resolve("release", filename), root), runtime);
+const smokePackage = process.env.SAVALET_SMOKE_PACKAGE;
+if (smokePackage === "true" || smokePackage === "adhoc-beta") {
+  const mode = smokePackage === "adhoc-beta" ? "adhoc-beta" : mac ? "local" : "release";
+  const { filename, directory } = distribution(process.platform, process.arch, mode);
+  assert.equal(extractInstaller(resolve(directory, filename), root, mac && signingOptions(mode)), runtime);
   console.log("Testing the application extracted from " + filename);
 } else {
   mkdirSync(binary, { recursive: true });

@@ -84,7 +84,7 @@
 | 平台 | 架构 | 安装方式 |
 | --- | --- | --- |
 | [Windows](https://savalet.infinitescope.site/#windows) | x64 | 运行 EXE，支持[应用内更新](docs/windows-release.md) |
-| [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon、Intel | 打开 DMG，拖入「应用程序」。[公测签名说明](docs/desktop-platforms.md#构建与分发) |
+| [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon、Intel | 打开 DMG，拖入「应用程序」。[首次启动与公测签名说明](docs/desktop-platforms.md#构建与分发) |
 | [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64、ARM64 | 用系统软件安装器打开 DEB |
 
 1. 在「设置 → 模型与 RAG」选择本地或云端对话模型，测试并启用。向量与重排模型可稍后配置。
