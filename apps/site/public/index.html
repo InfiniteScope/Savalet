@@ -276,7 +276,7 @@
             <article id="start">
               <h3>从一次对话开始</h3>
               <ol>
-                <li>到<a href="#beta">下载区</a>选择系统和处理器，点击对应的下载按钮。Windows 运行 EXE，macOS 打开 DMG 后将应用拖入「应用程序」，Ubuntu 用软件安装器打开 DEB。</li>
+                <li>到<a href="#beta">下载区</a>选择系统和处理器。Windows 运行 EXE，macOS 按<a href="#macos-first-launch">首次启动图解</a>安装 DMG，Ubuntu 用软件安装器打开 DEB。</li>
                 <li>打开「设置 → 模型与 RAG」，添加对话模型。使用云端服务时选择提供商、粘贴 API Key。使用本地模型时先启动本地服务，再选对应接口。</li>
                 <li>从目录选择可用模型，必要时点「刷新目录」。列表里没有时填入服务商提供的模型 ID。测试连接，保存并启用。回到 Chat，问一句「我要做一次十五分钟的技术分享，谈谈 Agent 的记忆。可以从什么问题讲起？」</li>
               </ol>
@@ -432,7 +432,11 @@ https://arxiv.org/abs/2410.10813
             <details>
               <summary>怎么下载和更新？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
               <p>到<a href="#beta">下载区</a>选择系统与处理器。Windows 从 0.2.1 Beta 起默认自动检查测试版更新，可在「设置 → 关于」手动检查或更改更新方式。安装前需要你确认。macOS 和 Linux 请按发布说明手动更新。</p>
-              <p>Windows 安装包有应用更新签名，未使用 Authenticode 签名。macOS 包使用临时签名，尚未通过 Apple 公证。系统可能显示警告或阻止打开，请先核对发布页的 SHA256SUMS。</p>
+              <p>Windows 安装包有应用更新签名，未使用 Authenticode 签名。安装前请对照发布页的 SHA256SUMS 核对文件完整性。校验值不一致时，请勿安装。</p>
+            </details>
+            <details>
+              <summary>Mac 提示无法验证开发者，怎么打开知侍？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>macOS 公测版使用临时签名，未经 Apple 公证。请按<a href="#macos-first-launch">首次启动图解</a>核对下载文件，再决定是否允许打开。如果提示应用已损坏或含有恶意软件，请勿打开。</p>
             </details>
             <details>
               <summary>Windows 提示签名异常，或明明有新版却检查不到？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
@@ -485,6 +489,7 @@ https://arxiv.org/abs/2410.10813
             <div class="installer"><a data-build="mac-arm64">Apple Silicon<span>macOS-arm64.dmg</span></a></div>
             <div class="installer"><a data-build="mac-x64">Intel<span>macOS-x64.dmg</span></a></div>
             <a class="lookup" href="https://github.com/InfiniteScope/Savalet/releases">在 GitHub 的 Assets 中下载 ↗</a>
+            <a class="mac-guide-link" href="#macos-first-launch">首次启动图解 · 临时签名版<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
           </section>
           <section id="linux" aria-label="Linux 下载">
             <h3>Linux</h3>
@@ -494,6 +499,77 @@ https://arxiv.org/abs/2410.10813
             <a class="lookup" href="https://github.com/InfiniteScope/Savalet/releases">在 GitHub 的 Assets 中下载 ↗</a>
           </section>
         </div>
+        <section class="mac-guide" id="macos-first-launch" aria-labelledby="mac-guide-title">
+          <h3 id="mac-guide-title">首次在 Mac 上打开知侍</h3>
+          <p>macOS 公测版使用临时签名，未经 Apple 公证。请先确认文件来自 Savalet 官方发布页，并核对校验值。</p>
+          <details class="update-guide">
+            <summary>如何核对 DMG 的 SHA-256？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+            <ol>
+              <li>在<a href="#macos">macOS 下载区</a>找到对应的版本和处理器，点「发布说明与校验」。也可前往 <a href="https://github.com/InfiniteScope/Savalet/releases">GitHub Releases</a> 找到该版本。展开 Assets，打开或下载 <code>SHA256SUMS</code>。</li>
+              <li>如果 DMG 在「下载」文件夹中，打开「终端」运行下面的命令。若改过文件名或位置，请输入 <code>shasum -a 256</code>，再加一个空格，把 DMG 拖进终端窗口，按回车。<code id="mac-hash">shasum -a 256 ~/Downloads/Savalet-*-macOS-*.dmg</code></li>
+              <li>在 <code>SHA256SUMS</code> 中找到同版本、同架构的 DMG 文件名。将这一行开头的 64 位校验值与终端结果逐位比对。校验通过只表示文件与发布版本一致。</li>
+            </ol>
+          </details>
+          <p class="mac-stop">如果校验值不一致，或系统提示应用已损坏、含有恶意软件或将损坏电脑，请勿打开。</p>
+          <ol class="mac-steps" role="list" aria-label="安装与首次启动操作示意">
+            <li>
+              <svg class="mac-scene" viewBox="0 0 300 178" role="img" aria-label="安装示意图。将左侧的 Savalet 图标向右拖到应用程序文件夹。">
+                <defs>
+                  <g id="mac-window">
+                    <rect width="256" height="130" x="22" y="24" rx="12" fill="#fff" stroke="#c6d2cd"/>
+                    <path d="M22 55H278" stroke="#d8e1dd"/>
+                    <circle cx="38" cy="40" r="4" fill="#f77062"/>
+                    <circle cx="51" cy="40" r="4" fill="#faca50"/>
+                    <circle cx="64" cy="40" r="4" fill="#64ca72"/>
+                  </g>
+                  <path id="mac-pointer" d="M0 0 1 19l5-4 4 8 4-2-4-8 7-1Z" stroke="white" stroke-width="1.5" stroke-linejoin="round" fill="#172521"/>
+                </defs>
+                <use href="#mac-window"/>
+                <text x="150" y="45" font-weight="600">Savalet</text>
+                <rect x="54" y="70" width="46" height="46" rx="11" fill="#f8f9f6" stroke="#d6ded9"/>
+                <image href="./media/savalet-mark-light.svg" x="57" y="73" width="40" height="40"/>
+                <path d="M195 110V78q0-6 6-6h15l7 6h22q6 0 6 6v26Z" fill="#269cda"/>
+                <rect x="195" y="81" width="56" height="33" rx="5" fill="#76cefa"/>
+                <path d="m215 106 10-18m6 18-10-18m-9 13h22" fill="none" stroke="#2376a5" stroke-width="3" stroke-linecap="round"/>
+                <path d="M114 93h62m-8-8 8 8-8 8" fill="none" stroke="#e44c18" stroke-width="2.5"/>
+                <use href="#mac-pointer" x="91" y="102"/>
+                <text x="77" y="138">Savalet</text>
+                <text x="223" y="138">应用程序</text>
+              </svg>
+              <h4><span class="mono">01</span>拖入「应用程序」</h4>
+              <p>核对无误后，双击下载的 DMG。把 Savalet 拖到「应用程序」文件夹，等待复制完成，再推出磁盘映像。</p>
+            </li>
+            <li>
+              <svg class="mac-scene" viewBox="0 0 300 178" role="img" aria-label="首次启动提示示意图。如果 macOS 无法验证 Savalet，先点完成。">
+                <rect x="41" y="16" width="218" height="146" rx="18" fill="#fff" stroke="#c6d2cd"/>
+                <path d="M145 33q5-9 10 0l17 29q4 7-5 7h-34q-9 0-5-7Z" fill="#ffc34b"/>
+                <path d="M150 41v12m0 7v1" stroke="#563a14" stroke-width="4" stroke-linecap="round"/>
+                <text x="150" y="93" font-weight="600">无法验证“Savalet”</text>
+                <rect x="63" y="110" width="174" height="30" rx="10" fill="#e9eeec" stroke="#e44c18" stroke-width="2"/>
+                <text x="150" y="130">完成</text>
+                <use href="#mac-pointer" x="198" y="125"/>
+              </svg>
+              <h4><span class="mono">02</span>尝试打开知侍</h4>
+              <p>在「应用程序」里双击 Savalet。能打开就完成了。若仅提示无法验证开发者，或 Apple 无法检查应用是否含有恶意软件，点「完成」关闭提示。</p>
+            </li>
+            <li>
+              <svg class="mac-scene" viewBox="0 0 300 178" role="img" aria-label="系统设置示意图。隐私与安全性内，找到 Savalet 旁的仍要打开。">
+                <use href="#mac-window"/>
+                <text x="150" y="45" font-weight="600">隐私与安全性</text>
+                <text x="62" y="79" font-weight="600">安全性</text>
+                <rect x="35" y="90" width="230" height="49" rx="10" fill="#eef2f0"/>
+                <image href="./media/savalet-mark-light.svg" x="42" y="100" width="29" height="29"/>
+                <text x="102" y="120">Savalet</text>
+                <rect x="164" y="100" width="91" height="29" rx="12" fill="#fff" stroke="#e44c18" stroke-width="2"/>
+                <text x="210" y="120">仍要打开</text>
+                <use href="#mac-pointer" x="230" y="122"/>
+              </svg>
+              <h4><span class="mono">03</span>仅允许打开 Savalet</h4>
+              <p>只有确定信任此版本才继续。尝试打开后的一小时内，进入「系统设置 → 隐私与安全性」。向下找到 Savalet，点「仍要打开」，按提示验证身份并确认打开。</p>
+            </li>
+          </ol>
+          <p class="mac-caption">以上为操作示意，不同系统版本的提示可能略有差异。<a href="https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac">查看 Apple 官方说明</a></p>
+        </section>
         <div class="release-links">
           <a id="repo" href="https://github.com/InfiniteScope/Savalet">GitHub 仓库<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
           <a href="https://github.com/InfiniteScope/Savalet/releases">所有版本与校验文件<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>

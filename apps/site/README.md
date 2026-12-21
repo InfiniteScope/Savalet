@@ -14,7 +14,7 @@ python -m http.server --bind 127.0.0.1 --directory apps/site/public 49437
 
 | 文件 | 维护内容 |
 | --- | --- |
-| [public/index.html](public/index.html) | 准备技术分享的四个步骤、8 节教程、常见问题、下载区与联系方式 |
+| [public/index.html](public/index.html) | 准备技术分享的四个步骤、8 节教程、常见问题、下载区、macOS 首次启动图解与联系方式 |
 | [public/site.css](public/site.css) | 版式、图层对位、响应式布局、扫描切换、减少动态效果 |
 | [public/site.js](public/site.js) | 导航、键盘操作、场景与教程切换、按实际附件开放下载 |
 | [public/media/](public/media/) | 自包含的 WebP 和 SVG。替换装置图时请同时核对两种视图 |
@@ -49,6 +49,7 @@ python -m http.server --bind 127.0.0.1 --directory apps/site/public 49437
 - [定时器](deploy/savalet-index.timer) 每 30 分钟运行一次[单次服务](deploy/savalet-index.service)，使用系统 Python 标准库，不需要 GitHub 令牌。仅请求最近 50 个 Release，404 视为尚未公开，限流或网络失败时保留上次结果。使用临时文件原子替换。脚本不访问应用数据。
 - 只接受主仓库 `vX.Y.Z` 标签下已上传、非空且地址匹配的附件。网页按发布时间为每个系统和架构挑选最近一个匹配的安装包，标明具体版本和预发布状态。文件名遵循 [Windows](../../docs/windows-release.md) 和 [macOS / Ubuntu](../../docs/desktop-platforms.md) 打包脚本。缺少附件、索引不可用或浏览器禁用脚本时，显示文件名后缀和 GitHub Releases 入口，引导用户展开目标版本的 Assets。
 - 下载按钮与「复制链接」使用同一个安装包地址。每个「发布说明与校验」链接都指向该安装包的具体版本。Windows 的「如何手动更新」提供与安装包匹配的 [PowerShell 校验命令](https://learn.microsoft.com/zh-cn/powershell/module/microsoft.powershell.utility/get-filehash?view=powershell-5.1)，须与同版本 `SHA256SUMS` 逐项核对。文件完整性检查不能替代应用内更新签名验证。
+- [macOS 首次启动图解](https://savalet.infinitescope.site/#macos-first-launch)可从使用教程、常见问题和 macOS 下载区进入。说明适用于临时签名、未经 Apple 公证的公测版。三幅操作示意图使用行内 SVG 和站内品牌标记，停用脚本后仍可阅读。分发方式变化时请同步更新签名说明和图解。签名与打包步骤见[桌面平台指南](../../docs/desktop-platforms.md)。
 - 网站下载索引独立于应用内更新。Windows 从 0.2.1 Beta 起使用[测试版清单](../../updates/windows-beta.json)，正式版读取 GitHub 最新正式版的 `latest.json`。发布后可以立即执行 `systemctl start savalet-index.service`，检查[公开索引](https://savalet.infinitescope.site/releases.json)与下载区。使用无登录的浏览器验证各个实际附件和校验文件。
 - 新服务器部署时，预先确认有 `www-data` 用户。将索引脚本安装到 `/usr/local/lib/savalet-site/release_index.py`，把两个同名 systemd 单元放在 `/etc/systemd/system/`。执行 `systemctl daemon-reload`、`systemctl start savalet-index.service`，核对索引文件后执行 `systemctl enable --now savalet-index.timer`。再验证并重载 Nginx。静态托管没有定时器时，可以在发布流程中运行 `python apps/site/deploy/release_index.py <静态目录>/releases.json`，把生成的文件随站点一起部署。
 
@@ -74,7 +75,7 @@ python apps/site/tests/smoke.py --channel msedge --production
 git diff --check -- apps/site
 ```
 
-`--screenshots` 将五张视口截图写到仓库忽略的 `target/savalet-site-qa/`，分别为 `desktop.png`、`mobile.png`、`sharing.png`、`citations.png` 和 `slide.png`。省略此参数不写截图。
+`--screenshots` 将六张视口截图写到仓库忽略的 `target/savalet-site-qa/`，分别为 `desktop.png`、`mobile.png`、`sharing.png`、`citations.png`、`slide.png` 和 `macos-first-launch.png`。省略此参数不写截图。
 
 本地浏览器测试覆盖 320 到 2560 CSS 像素、键盘和模拟触摸、减少动效、无脚本阅读、引用和偏好、教程图片与深链接。另用模拟数据验证私有、公开无包、部分架构、预发布和正式版混合、逐个安装包的发布页与复制地址、剪贴板拒绝访问和 Windows 手动更新说明，不会下载安装包或改动真实剪贴板。索引单测覆盖不完整附件、草稿、非主仓库地址和限流时保留旧数据。
 

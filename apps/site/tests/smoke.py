@@ -66,7 +66,7 @@ def check_layout(page):
     # Check actual rendered bounds, including labels outside the drawing's box.
     errors = page.evaluate("""() => {
       const controls = document.querySelectorAll(
-        'button, .brand, .beta-link, .action, .index-point .label, .choices a, .chapters a, .platforms a, #windows-hash, summary, .wordmark'
+        'button, .brand, .beta-link, .action, .index-point .label, .choices a, .chapters a, .platforms a, #windows-hash, .mac-steps li, #mac-hash, summary, .wordmark'
       );
       const errors = [];
       if (document.documentElement.scrollWidth > innerWidth) errors.push('horizontal scroll');
@@ -102,6 +102,7 @@ def check_document(page):
             ['./media/workbench.webp', './media/agent.webp', './media/profile-dark.webp', './media/model-setup.webp',
               'https://arxiv.org/abs/2410.10813', 'https://arxiv.org/html/2410.10813v2#S3.F3', 'https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents',
               'https://infinitescope.site/', 'mailto:Kzxia001@gmail.com',
+              'https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac',
               'https://github.com/InfiniteScope', 'https://github.com/InfiniteScope/Savalet',
               'https://github.com/InfiniteScope/Savalet/releases',
               'https://github.com/InfiniteScope/Savalet/blob/main/LICENSE'].includes(href) ||
@@ -116,6 +117,10 @@ def check_document(page):
     expect(page.locator("[data-build]")).to_have_count(5)
     expect(page.locator("#release-status")).not_to_have_text("按系统和处理器找到对应的文件名。")
     expect(page.locator("#releases")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/releases")
+    expect(page.locator("#start, .answers, #macos").locator("a[href='#macos-first-launch']")).to_have_count(3)
+    expect(page.locator("#macos-first-launch svg[role=img][aria-label]")).to_have_count(3)
+    expect(page.locator(".mac-stop")).to_contain_text("请勿打开")
+    expect(page.locator(".mac-steps")).to_contain_text("仍要打开")
     expect(page.locator("form")).to_have_count(0)
 
 
@@ -224,6 +229,11 @@ def check_desktop(page, url, snapshot):
             expect(paragraph).to_be_hidden()
     page.locator(".beta-link").click()
     expect(page.locator("#beta-title")).to_be_in_viewport()
+    page.locator("#macos .mac-guide-link").click()
+    expect(page.locator("#mac-guide-title")).to_be_in_viewport()
+    snapshot(page, "macos-first-launch")
+    page.locator(".mac-guide summary").press("Enter")
+    expect(page.locator("#mac-hash")).to_have_text("shasum -a 256 ~/Downloads/Savalet-*-macOS-*.dmg")
     page.locator(".back").click()
     expect(page.locator("h1")).to_be_in_viewport()
     for point, panel in enumerate(["sharing", "discovery", "citations"]):
@@ -296,6 +306,11 @@ def check_mobile(page, url, snapshot):
     for chapter in page.locator(".chapters a").all():
         chapter.tap()
         check_layout(page)
+    page.goto(url + "/#macos-first-launch")
+    expect(page.locator("#mac-guide-title")).to_be_in_viewport()
+    page.locator(".mac-guide summary").tap()
+    expect(page.locator("#mac-hash")).to_be_visible()
+    check_layout(page)
 
 
 def check_catalog(browser, url):
@@ -308,7 +323,9 @@ def check_catalog(browser, url):
     });""")
     data = {"public": True, "releases": []}
     page.route("**/releases.json", lambda route: route.fulfill(json=data))
-    page.goto(url + "/#macos")
+    # Finish lazy image requests from each local fixture before the next
+    # navigation. Interrupting those transfers produces spurious ERR_ABORTED.
+    page.goto(url + "/#macos", wait_until="networkidle")
     expect(page.locator("#macos")).to_be_in_viewport()
     expect(page.locator("#releases")).to_be_visible()
     expect(page.locator("[data-build][href]")).to_have_count(0)
@@ -323,7 +340,7 @@ def check_catalog(browser, url):
             "Savalet_1.0.0_x64-setup.exe", "Savalet-1.0.0-macOS-x64.dmg",
             "Savalet-1.0.0-Linux-x64.deb"]},
     ]
-    page.goto(url + "/?catalog=preview#windows")
+    page.goto(url + "/?catalog=preview#windows", wait_until="networkidle")
     expect(page.locator("[data-build][href]")).to_have_count(5)
     expect(page.locator(".lookup:visible")).to_have_count(0)
     check_document(page)
@@ -357,21 +374,21 @@ def check_catalog(browser, url):
         check_layout(page)
     # A release can be visible before every platform finishes uploading.
     data["releases"].pop()
-    page.reload()
+    page.reload(wait_until="networkidle")
     expect(page.locator("[data-build][href]")).to_have_count(3)
     expect(page.locator("#windows .lookup")).to_be_hidden()
     for system in ("macos", "linux"):
         expect(page.locator(f"#{system} .lookup")).to_be_visible()
         expect(page.locator(f"#{system} .installer-tools")).to_have_count(1)
     data["public"] = False
-    page.reload()
+    page.reload(wait_until="networkidle")
     expect(page.locator("#release-status")).to_contain_text("无法读取版本")
     expect(page.locator("[data-build][href]")).to_have_count(0)
     expect(page.locator("#releases")).to_be_visible()
     expect(page.locator(".installer-tools")).to_have_count(0)
     expect(page.locator("#windows-release")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/releases")
     page.route("**/releases.json", lambda route: route.fulfill(body="invalid JSON"))
-    page.reload()
+    page.reload(wait_until="networkidle")
     expect(page.locator("#release-status")).to_contain_text("无法读取版本")
     expect(page.locator("#windows .lookup")).to_be_visible()
     expect(page.locator("[data-build][href]")).to_have_count(0)
@@ -415,6 +432,10 @@ def run(browser, url, screenshots):
     basic.locator("#windows summary").click()
     expect(basic.locator("#windows-release")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/releases")
     expect(basic.locator("#windows-hash")).to_be_visible()
+    basic.locator("#macos .mac-guide-link").click()
+    expect(basic.locator("#mac-guide-title")).to_be_in_viewport()
+    basic.locator(".mac-guide summary").click()
+    expect(basic.locator("#mac-hash")).to_be_visible()
     basic.locator("summary").first.click()
     expect(basic.locator("details p").first).to_be_visible()
     assert not problems, problems
