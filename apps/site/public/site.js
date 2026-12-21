@@ -304,29 +304,72 @@ function initExamples() {
   }));
 }
 
+function enableInstaller(link, filename, tag, preview) {
+  const releases = $('#releases').href;
+  const notes = releases + '/tag/' + tag;
+  const platform = link.firstChild.textContent;
+  link.href = releases + '/download/' + tag + '/' + filename;
+  link.title = filename;
+  link.firstChild.textContent = '下载 ' + platform + ' ↓';
+  link.querySelector('span').textContent = (preview ? '预发布 ' : '') + tag.slice(1);
+  if (link.dataset.build === 'win-x64') {
+    $('#windows-release').href = notes;
+    $('#windows-hash').textContent = 'Get-FileHash .\\' + filename + ' -Algorithm SHA256';
+  }
+
+  const tools = document.createElement('div');
+  tools.className = 'installer-tools';
+  const release = document.createElement('a');
+  release.href = notes;
+  release.textContent = '发布说明与校验';
+  release.setAttribute('aria-label', tag + ' 发布说明与校验');
+  tools.append(release);
+  if (navigator.clipboard?.writeText) {
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.textContent = '复制链接';
+    copy.setAttribute('aria-label', '复制链接 ' + filename);
+    const result = document.createElement('span');
+    result.className = 'sr';
+    result.setAttribute('role', 'status');
+    let timer;
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(link.href);
+        copy.textContent = '已复制 ✓';
+        result.className = 'sr';
+        result.textContent = '已复制下载链接';
+      } catch {
+        copy.textContent = '复制链接';
+        result.className = '';
+        result.textContent = '请右键或长按下载按钮，选择复制链接。';
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        copy.textContent = '复制链接';
+        result.className = 'sr';
+        result.textContent = '';
+      }, 4000);
+    });
+    tools.append(copy, result);
+  }
+  link.after(tools);
+}
+
 // Use the same-origin, anonymous release index. Never follow a URL from it.
 async function initDownloads() {
   const status = $('#release-status');
-  const repo = $('#repo');
   const version = $('.version');
   let catalog;
   try {
     const response = await fetch('./releases.json', { credentials: 'omit' });
     if (!response.ok) throw Error();
     catalog = await response.json();
-    if (typeof catalog.public !== 'boolean' || !Array.isArray(catalog.releases)) throw Error();
+    if (catalog.public !== true || !Array.isArray(catalog.releases)) throw Error();
   } catch {
-    $('#releases').hidden = false;
-    status.textContent = '暂时无法读取版本。请稍后刷新，或查看 GitHub Releases。';
-    document.querySelectorAll('[data-build] span').forEach(label => label.textContent = '状态未知');
+    status.textContent = '暂时无法读取版本，请稍后刷新。';
     return;
   }
-  if (!catalog.public) {
-    $('#releases').hidden = false;
-    status.textContent = '暂时没有可用的下载列表，请到 GitHub Releases 查看。';
-    return;
-  }
-  $('#releases').hidden = false;
   for (const release of catalog.releases) {
     const v = release?.version;
     if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v) ||
@@ -341,20 +384,17 @@ async function initDownloads() {
     for (const link of document.querySelectorAll('[data-build]:not([href])')) {
       const filename = files[link.dataset.build];
       if (!release.files.includes(filename)) continue;
-      link.href = `${repo.href}/releases/download/v${v}/${filename}`;
-      link.title = filename;
-      link.setAttribute('aria-label', '下载 ' + filename + (release.preview ? ' 预发布版' : ''));
+      enableInstaller(link, filename, 'v' + v, release.preview);
       if (version.hidden) {
         version.textContent = v;
         if (release.preview) version.appendChild(document.createElement('span')).textContent = 'β';
         version.hidden = false;
       }
-      link.querySelector('span').textContent = (release.preview ? '预发布 ' : '') + v + ' ↓';
     }
   }
   status.textContent = $('[data-build][href]')
-    ? '选择处理器下载。标有「预发布」的版本适合尝鲜，安装前请备份。'
-    : '仓库已公开，桌面安装包尚未发布。';
+    ? '按系统和处理器点击下方下载按钮。升级前请先备份。'
+    : '暂未找到可直接下载的安装包。';
 }
 
 initNavigation();

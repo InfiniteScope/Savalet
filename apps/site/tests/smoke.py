@@ -66,7 +66,7 @@ def check_layout(page):
     # Check actual rendered bounds, including labels outside the drawing's box.
     errors = page.evaluate("""() => {
       const controls = document.querySelectorAll(
-        'button, .brand, .beta-link, .action, .index-point .label, .choices a, .chapters a, .platforms a, summary, .wordmark'
+        'button, .brand, .beta-link, .action, .index-point .label, .choices a, .chapters a, .platforms a, #windows-hash, summary, .wordmark'
       );
       const errors = [];
       if (document.documentElement.scrollWidth > innerWidth) errors.push('horizontal scroll');
@@ -93,7 +93,7 @@ def check_layout(page):
 
 
 def check_document(page):
-    assert page.evaluate("""() => {
+    assert page.evaluate(r"""() => {
       const ids = [...document.querySelectorAll('[id]')].map(n => n.id);
       return new Set(ids).size === ids.length &&
         [...document.links].every(a => {
@@ -105,7 +105,8 @@ def check_document(page):
               'https://github.com/InfiniteScope', 'https://github.com/InfiniteScope/Savalet',
               'https://github.com/InfiniteScope/Savalet/releases',
               'https://github.com/InfiniteScope/Savalet/blob/main/LICENSE'].includes(href) ||
-            (a.hasAttribute('data-build') && href.startsWith('https://github.com/InfiniteScope/Savalet/releases/download/'));
+            (a.hasAttribute('data-build') && href.startsWith('https://github.com/InfiniteScope/Savalet/releases/download/')) ||
+            (a.closest('.platforms') && /^https:\/\/github\.com\/InfiniteScope\/Savalet\/releases\/tag\/v[0-9]+\.[0-9]+\.[0-9]+$/.test(href));
         }) &&
         [...document.images].every(i => (i.loading === 'lazy' || (i.complete && i.naturalWidth > 0)) && i.hasAttribute('alt')) &&
         [...document.querySelectorAll('[aria-controls]')].every(n => ids.includes(n.getAttribute('aria-controls')));
@@ -113,7 +114,8 @@ def check_document(page):
     expect(page.locator("h1")).to_have_count(1)
     expect(page.locator("#repo")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet")
     expect(page.locator("[data-build]")).to_have_count(5)
-    expect(page.locator("#release-status")).not_to_have_text("请按系统和处理器选择版本。")
+    expect(page.locator("#release-status")).not_to_have_text("按系统和处理器找到对应的文件名。")
+    expect(page.locator("#releases")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/releases")
     expect(page.locator("form")).to_have_count(0)
 
 
@@ -301,12 +303,16 @@ def check_catalog(browser, url):
     page = browser.new_page(viewport={"width": 390, "height": 800}, reduced_motion="reduce")
     problems = []
     monitor(page, url, problems)
+    page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {
+      value: {writeText: async text => { window.copied = text; }}
+    });""")
     data = {"public": True, "releases": []}
     page.route("**/releases.json", lambda route: route.fulfill(json=data))
     page.goto(url + "/#macos")
     expect(page.locator("#macos")).to_be_in_viewport()
     expect(page.locator("#releases")).to_be_visible()
     expect(page.locator("[data-build][href]")).to_have_count(0)
+    expect(page.locator(".lookup:visible")).to_have_count(3)
     data["releases"] = [
         {"version": "../other", "preview": False, "files": ["Savalet_../other_x64-setup.exe"]},
         {"version": "1.1.0", "preview": True, "files": [
@@ -317,8 +323,15 @@ def check_catalog(browser, url):
             "Savalet_1.0.0_x64-setup.exe", "Savalet-1.0.0-macOS-x64.dmg",
             "Savalet-1.0.0-Linux-x64.deb"]},
     ]
-    page.reload()
+    page.goto(url + "/?catalog=preview#windows")
     expect(page.locator("[data-build][href]")).to_have_count(5)
+    expect(page.locator(".lookup:visible")).to_have_count(0)
+    check_document(page)
+    expect(page.locator("#windows [data-build]")).to_be_in_viewport(ratio=1)
+    expect(page.locator("#windows [data-build]")).to_contain_text("下载 Windows x64")
+    expect(page.locator("#windows-release")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/releases/tag/v1.1.0")
+    page.locator("#windows summary").click()
+    expect(page.locator("#windows-hash")).to_have_text(r"Get-FileHash .\Savalet_1.1.0_x64-setup.exe -Algorithm SHA256")
     prefix = "https://github.com/InfiniteScope/Savalet/releases/download/"
     for key, path in {
         "win-x64": "v1.1.0/Savalet_1.1.0_x64-setup.exe",
@@ -330,12 +343,38 @@ def check_catalog(browser, url):
         link = page.locator(f"[data-build={key}]")
         expect(link).to_have_attribute("href", prefix + path)
         assert ("预发布" in link.inner_text()) == path.startswith("v1.1.0")
-    check_layout(page)
+        tools = page.locator(f"[data-build={key}] + .installer-tools")
+        expect(tools.locator("a")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/releases/tag/" + path.split("/")[0])
+        tools.locator("button").click()
+        expect(tools.locator("button")).to_contain_text("已复制")
+        expect(tools.locator("[role=status]")).to_contain_text("已复制")
+        assert page.evaluate("window.copied") == prefix + path
+    page.evaluate("() => { navigator.clipboard.writeText = async () => { throw Error('denied'); }; }")
+    page.locator("#windows button").click()
+    expect(page.locator("#windows [role=status]")).to_contain_text("右键或长按")
+    for width in (320, 390, 781, 960, 1440):
+        page.set_viewport_size({"width": width, "height": 800})
+        check_layout(page)
+    # A release can be visible before every platform finishes uploading.
+    data["releases"].pop()
+    page.reload()
+    expect(page.locator("[data-build][href]")).to_have_count(3)
+    expect(page.locator("#windows .lookup")).to_be_hidden()
+    for system in ("macos", "linux"):
+        expect(page.locator(f"#{system} .lookup")).to_be_visible()
+        expect(page.locator(f"#{system} .installer-tools")).to_have_count(1)
     data["public"] = False
     page.reload()
-    expect(page.locator("#release-status")).to_contain_text("GitHub Releases")
+    expect(page.locator("#release-status")).to_contain_text("无法读取版本")
     expect(page.locator("[data-build][href]")).to_have_count(0)
     expect(page.locator("#releases")).to_be_visible()
+    expect(page.locator(".installer-tools")).to_have_count(0)
+    expect(page.locator("#windows-release")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/releases")
+    page.route("**/releases.json", lambda route: route.fulfill(body="invalid JSON"))
+    page.reload()
+    expect(page.locator("#release-status")).to_contain_text("无法读取版本")
+    expect(page.locator("#windows .lookup")).to_be_visible()
+    expect(page.locator("[data-build][href]")).to_have_count(0)
     assert not problems, problems
     page.close()
 
@@ -369,6 +408,13 @@ def run(browser, url, screenshots):
     expect(basic.locator("#speech")).to_be_visible()
     expect(basic.locator("#slide")).to_be_visible()
     expect(basic.locator("button:visible")).to_have_count(0)
+    expect(basic.locator("#releases")).to_be_visible()
+    expect(basic.locator(".release-source")).to_contain_text("Assets")
+    expect(basic.locator("#windows [data-build]")).to_contain_text("_x64-setup.exe")
+    expect(basic.locator("#windows .lookup")).to_be_visible()
+    basic.locator("#windows summary").click()
+    expect(basic.locator("#windows-release")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/releases")
+    expect(basic.locator("#windows-hash")).to_be_visible()
     basic.locator("summary").first.click()
     expect(basic.locator("details p").first).to_be_visible()
     assert not problems, problems

@@ -276,7 +276,7 @@
             <article id="start">
               <h3>从一次对话开始</h3>
               <ol>
-                <li>到<a href="#beta">下载区</a>选择系统和处理器。Windows 运行 EXE，macOS 打开 DMG 后将应用拖入「应用程序」，Ubuntu 用软件安装器打开 DEB。标为待发布的版本暂时没有公开安装包。</li>
+                <li>到<a href="#beta">下载区</a>选择系统和处理器，点击对应的下载按钮。Windows 运行 EXE，macOS 打开 DMG 后将应用拖入「应用程序」，Ubuntu 用软件安装器打开 DEB。</li>
                 <li>打开「设置 → 模型与 RAG」，添加对话模型。使用云端服务时选择提供商、粘贴 API Key。使用本地模型时先启动本地服务，再选对应接口。</li>
                 <li>从目录选择可用模型，必要时点「刷新目录」。列表里没有时填入服务商提供的模型 ID。测试连接，保存并启用。回到 Chat，问一句「我要做一次十五分钟的技术分享，谈谈 Agent 的记忆。可以从什么问题讲起？」</li>
               </ol>
@@ -431,12 +431,13 @@ https://arxiv.org/abs/2410.10813
             </details>
             <details>
               <summary>怎么下载和更新？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
-              <p>在下方选择系统与处理器。Windows 从 0.2.1 Beta 起默认自动检查测试版更新，可在「设置 → 关于」手动检查或更改更新方式。安装前需要你确认。macOS 和 Linux 请按发布说明手动更新。</p>
+              <p>到<a href="#beta">下载区</a>选择系统与处理器。Windows 从 0.2.1 Beta 起默认自动检查测试版更新，可在「设置 → 关于」手动检查或更改更新方式。安装前需要你确认。macOS 和 Linux 请按发布说明手动更新。</p>
               <p>Windows 安装包有应用更新签名，未使用 Authenticode 签名。macOS 包使用临时签名，尚未通过 Apple 公证。系统可能显示警告或阻止打开，请先核对发布页的 SHA256SUMS。</p>
             </details>
             <details>
-              <summary>早期 Windows 内测版检查不到更新怎么办？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
-              <p>0.2.0 Beta 只检查正式版，更早的内测版使用旧地址。请在「设置 → 存储与数据」创建备份，另行保留知识库原文件，再从下方手动下载并安装一次新版 Windows 客户端。升级后请核对历史对话和偏好。</p>
+              <summary>Windows 提示签名异常，或明明有新版却检查不到？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <p>0.2.1 和 0.2.2 Beta 在下载中断时也会提示「下载或签名校验失败」。请勿运行这次下载的文件。到 <a href="https://github.com/InfiniteScope/Savalet/releases">GitHub Releases</a> 核对版本。0.2.0 Beta 只检查正式版，更早的内测版使用旧地址。</p>
+              <p>有更新时，在「设置 → 存储与数据」创建备份，另行保留知识库原文件。到 <a href="#windows">Windows 下载区</a> 重新下载安装包，按「如何手动更新」核对文件后再安装。</p>
             </details>
             <details>
               <summary>遇到问题，反馈时带上什么？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
@@ -457,7 +458,8 @@ https://arxiv.org/abs/2410.10813
         <div class="release">
           <div>
             <h2 id="beta-title">下载桌面版</h2>
-            <p id="release-status" role="status">请按系统和处理器选择版本。</p>
+            <p id="release-status" role="status">按系统和处理器找到对应的文件名。</p>
+            <p class="release-source">手动下载请打开 <a id="releases" href="https://github.com/InfiniteScope/Savalet/releases">GitHub Releases<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>，展开对应版本的 <b>Assets</b>（附件）。</p>
           </div>
           <div class="version" aria-hidden="true" hidden></div>
         </div>
@@ -465,27 +467,38 @@ https://arxiv.org/abs/2410.10813
           <section id="windows" aria-label="Windows 下载">
             <h3>Windows</h3>
             <p>EXE · 安装向导</p>
-            <a data-build="win-x64">x64<span>待发布</span></a>
+            <div class="installer"><a data-build="win-x64">Windows x64<span>_x64-setup.exe</span></a></div>
+            <a class="lookup" href="https://github.com/InfiniteScope/Savalet/releases">在 GitHub 的 Assets 中下载 ↗</a>
+            <details class="update-guide">
+              <summary>如何手动更新 Windows？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
+              <ol>
+                <li>在「设置 → 存储与数据」创建备份。保存工作并从托盘退出知侍。</li>
+                <li>打开<a id="windows-release" href="https://github.com/InfiniteScope/Savalet/releases">对应版本的发布页</a>，展开 Assets，下载以 <code>_x64-setup.exe</code> 结尾的安装包和同版本的 <code>SHA256SUMS</code>。</li>
+                <li>在下载目录打开 PowerShell，运行下面的命令。若文件被重命名，请换成实际文件名。<code id="windows-hash">Get-FileHash .\\Savalet_*_x64-setup.exe -Algorithm SHA256</code></li>
+                <li>将 Hash 与 <code>SHA256SUMS</code> 中同名文件的值逐位比对，忽略大小写。如果不一致，请勿安装。核对无误后运行 EXE，安装完成后检查对话与偏好。</li>
+              </ol>
+            </details>
           </section>
           <section id="macos" aria-label="macOS 下载">
             <h3>macOS</h3>
             <p>DMG · 拖入「应用程序」</p>
-            <a data-build="mac-arm64">Apple Silicon<span>待发布</span></a>
-            <a data-build="mac-x64">Intel<span>待发布</span></a>
+            <div class="installer"><a data-build="mac-arm64">Apple Silicon<span>macOS-arm64.dmg</span></a></div>
+            <div class="installer"><a data-build="mac-x64">Intel<span>macOS-x64.dmg</span></a></div>
+            <a class="lookup" href="https://github.com/InfiniteScope/Savalet/releases">在 GitHub 的 Assets 中下载 ↗</a>
           </section>
           <section id="linux" aria-label="Linux 下载">
             <h3>Linux</h3>
             <p>DEB · Ubuntu 24.04</p>
-            <a data-build="linux-x64">x64<span>待发布</span></a>
-            <a data-build="linux-arm64">ARM64<span>待发布</span></a>
+            <div class="installer"><a data-build="linux-x64">x64<span>Linux-x64.deb</span></a></div>
+            <div class="installer"><a data-build="linux-arm64">ARM64<span>Linux-arm64.deb</span></a></div>
+            <a class="lookup" href="https://github.com/InfiniteScope/Savalet/releases">在 GitHub 的 Assets 中下载 ↗</a>
           </section>
         </div>
         <div class="release-links">
           <a id="repo" href="https://github.com/InfiniteScope/Savalet">GitHub 仓库<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
-          <a id="releases" href="https://github.com/InfiniteScope/Savalet/releases" hidden>所有版本与校验文件<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
+          <a href="https://github.com/InfiniteScope/Savalet/releases">所有版本与校验文件<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
           <a href="#start">安装教程<svg class="icon diagonal" aria-hidden="true"><use href="#arrow"/></svg></a>
         </div>
-        <noscript>启用 JavaScript 可查看各平台发行状态。也可以直接前往 <a href="https://github.com/InfiniteScope/Savalet/releases">GitHub Releases</a> 查找安装包。</noscript>
       </div>
     </section>
   </main>
