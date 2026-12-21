@@ -23,6 +23,10 @@ The host sends `{text, cursor, replay, dropped, alive, exit_code}` on output or 
 
 See [Windows installation and updates](../../docs/windows-release.md) for the self-contained installer, release signing and update channel. See [desktop platforms](../../docs/desktop-platforms.md) for macOS and Linux setup, verification and distribution status. The development commands below use the source checkout.
 
+The desktop `dev` command incrementally builds the local `savaletd` before starting Tauri. It runs the executable reported by Cargo in the separate `desktop-engine` build directory, even if the main workspace has an older binary with a newer timestamp. A desktop attached to an independent core continues using that core.
+
+In Settings → About, Windows development builds can check the beta channel, download an update and save the verified installer to a folder you choose. Only an installed build can run an update in place. macOS and Linux check the platform catalog and offer manual downloads. Update preferences are separate for development and installed builds.
+
 ```powershell
 # Run desktop Rust tests (PTY, loopback bridge auth, sidecar root locator)
 pnpm --filter @savalet/app-desktop test:rust

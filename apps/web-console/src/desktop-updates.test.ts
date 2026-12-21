@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { UpdateState } from "./client/lib/api.ts";
 import {
   bridgeRetryDelay, canRetryDownload, installerLink, manualDownload, nextAutoCheck,
-  RELEASES_URL, resumeAutoChecks, updateMessage,
+  RELEASES_URL, resolveUpdate, resumeAutoChecks, updateMessage,
 } from "./client/lib/desktop-updates.ts";
 
 const base: UpdateState = { phase: "current", version: "0.2.1", mode: "check", received: 0, total: null };
@@ -103,13 +103,57 @@ test("only a confirmed signature issue describes an invalid installer signature"
   }
 });
 
-test("a negative check refers to the actual channel and ignores stale failures", () => {
-  assert.match(updateMessage({ ...base, channel: "beta", issue: "signature" }, false), /含测试版/);
+test("only a completed check reports the latest version and ignores stale failures", () => {
+  assert.equal(updateMessage({ ...base, channel: "beta", issue: "signature" }, false), "已是最新版本");
   assert.match(updateMessage({ ...base, channel: "stable" }, true), /stable/);
   for (const en of [false, true]) {
-    assert.doesNotMatch(updateMessage(base, en), /已是最新|up to date|stable|正式版|beta|测试版/i);
+    assert.match(updateMessage(base, en), /已是最新|up to date/i);
+    for (const phase of ["idle", "disabled", "checking", "check_failed", "download_failed"] as const) {
+      assert.doesNotMatch(updateMessage({ ...base, phase }, en), /已是最新|up to date/i);
+    }
     assert.doesNotMatch(updateMessage({ ...base, issue: "signature" }, en), /签名|signature/i);
   }
+});
+
+test("a catalog-only shell checks its own architecture without authorizing native downloads", async () => {
+  const raw = { ...base, phase: "disabled" as const, platform: "macos", arch: "aarch64" };
+  const catalog = async () => ({
+    "mac-arm64": { version: "0.2.10", preview: true },
+    "win-x64": { version: base.version, preview: false },
+  });
+  const current = await resolveUpdate({ ...raw, version: "0.2.10" }, "auto", undefined, "Win32", catalog);
+  assert.equal(current.phase, "current");
+  const newer = await resolveUpdate(raw, "check", undefined, "Win32", catalog);
+  assert.equal(newer.phase, "available");
+  assert.equal(newer.next, "0.2.10");
+  assert.equal(newer.installable, false);
+  assert.equal(newer.can_download, false);
+  assert.equal(nextAutoCheck(newer, 0), 86_400_000);
+  assert.equal(installerLink(newer, "Win32")?.filename, "Savalet-0.2.10-macOS-arm64.dmg");
+  for (const read of [async () => ({}), async () => { throw new Error("offline"); },
+    async () => ({ "mac-arm64": { version: "0.2.1", preview: false } })]) {
+    const failed = await resolveUpdate(raw, "auto", newer, "Win32", read);
+    assert.equal(failed.phase, "check_failed");
+    assert.equal(installerLink(failed, "Win32")?.version, newer.next);
+  }
+});
+
+test("native hosts and manual catalog mode never make an extra automatic catalog request", async () => {
+  const unexpected = async () => assert.fail("unexpected catalog request");
+  const raw = { ...base, phase: "disabled" as const, mode: "manual" as const };
+  const initial = await resolveUpdate(raw, "auto", undefined, "Win32", unexpected);
+  assert.equal(initial.phase, "idle");
+  assert.equal(nextAutoCheck(initial, 0), null);
+  const changed = await resolveUpdate(raw, "mode-check", initial, "Win32", unexpected);
+  assert.ok(resumeAutoChecks(initial.mode, changed));
+  const native = { ...base, installable: false, can_download: true };
+  assert.equal(await resolveUpdate(native, "auto", changed, "Win32", unexpected), native);
+  for (const phase of ["ready", "saving", "saved"] as const) {
+    const result = { ...native, phase, next: "0.2.2" };
+    assert.match(updateMessage(result, false), /保存/);
+    assert.equal(installerLink(result, "Win32")?.version, result.next);
+  }
+  assert.match(updateMessage({ ...native, phase: "ready", issue: "save" }, false), /未能保存/);
 });
 
 test("manual updates use the release list including pre-releases and platform-specific installers", () => {

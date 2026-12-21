@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { desktopEnvironment } from "./dev-engine.mjs";
 
 const action = process.argv[2];
 if (action !== "dev" && action !== "build") throw new Error("Expected dev or build");
@@ -13,6 +14,7 @@ if (process.platform === "win32" && process.env.LOCALAPPDATA && !process.env.CAR
 }
 const result = spawnSync("cargo", [...args, ...process.argv.slice(3)], {
   cwd: new URL(".", import.meta.url),
+  env: desktopEnvironment(action),
   stdio: "inherit",
 });
 if (result.error) throw result.error;

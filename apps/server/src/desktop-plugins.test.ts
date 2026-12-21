@@ -317,10 +317,12 @@ test("desktop updates require a same-origin POST and never forward download URLs
   assert.equal((await request("GET", path + "install", undefined, false, { Origin: base })).status, 405);
   assert.equal((await request("POST", path + "other", {}, false, { Origin: base })).status, 404);
   assert.equal((await request("POST", path + "download", { url: "https://example.test" }, false, { Origin: base })).status, 200);
-  assert.deepEqual(calls, [["POST", "/desktop/update/download", undefined]]);
+  assert.equal((await request("POST", path + "save", {}, true, { Origin: "https://example.test" })).status, 403);
+  assert.equal((await request("POST", path + "save", { path: "untrusted" }, false, { Origin: base })).status, 200);
+  assert.deepEqual(calls, [["POST", "/desktop/update/download", undefined], ["POST", "/desktop/update/save", undefined]]);
 });
 
-test("manual downloads are owner-only and fetch an anonymous fixed index only on explicit refresh", async (t) => {
+test("desktop download catalog is owner-only and fetches an anonymous fixed index on request", async (t) => {
   const outbound: Parameters<typeof fetch>[] = [];
   const { base, calls, request } = await start(t, {
     downloadsFetch: async (url, init) => {

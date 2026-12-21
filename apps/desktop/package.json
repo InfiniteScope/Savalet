@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "pnpm --filter @savalet/app-web-console build && node desktop.mjs dev",
     "build": "node desktop.mjs build",
+    "test": "node --test dev-engine.test.mjs",
     "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
   }

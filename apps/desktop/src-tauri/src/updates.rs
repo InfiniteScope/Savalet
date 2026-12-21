@@ -5,8 +5,8 @@ use semver::Version;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    fs,
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -23,6 +23,7 @@ enum Issue {
     Signature,
     Download,
     Install,
+    Save,
 }
 
 fn install_issue(error: &UpdateError) -> Issue {
@@ -44,12 +45,24 @@ struct State {
     issue: Option<Issue>,
     last_check: Option<Instant>,
     candidate: Option<Update>,
+    saved_version: Option<String>,
     received: usize,
     total: Option<u64>,
     verified: Option<Vec<u8>>,
 }
 
 pub struct Updates(Arc<Mutex<State>>);
+
+pub fn configure_dev(config: &mut tauri::Config) {
+    config.plugins.0.insert(
+        "updater".into(),
+        json!({
+            "endpoints": [transport::BETA],
+            "pubkey": include_str!("../updater.pub").trim(),
+            "requireSignedVersion": true,
+        }),
+    );
+}
 
 fn beta_channel(config: &tauri::Config) -> bool {
     config
@@ -63,22 +76,16 @@ fn beta_channel(config: &tauri::Config) -> bool {
 impl Updates {
     pub fn new(app: &tauri::App) -> tauri::Result<Self> {
         let settings = app.path().app_local_data_dir()?.join("update-mode");
-        let mode = fs::read_to_string(&settings)
-            .ok()
-            .filter(|s| matches!(s.as_str(), "manual" | "check" | "download"))
-            .unwrap_or_else(|| "check".into());
+        let mode = crate::update_mode::read(&settings);
         Ok(Self(Arc::new(Mutex::new(State {
             mode,
             settings,
             beta: beta_channel(app.config()),
             issue: None,
-            phase: if cfg!(feature = "packaged") {
-                "idle"
-            } else {
-                "disabled"
-            },
+            phase: "idle",
             last_check: None,
             candidate: None,
+            saved_version: None,
             received: 0,
             total: None,
             verified: None,
@@ -92,6 +99,7 @@ impl State {
             "version": app.package_info().version.to_string(),
             "platform": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "mode": self.mode, "phase": self.phase,
+            "installable": cfg!(feature = "packaged"), "can_download": true,
             "issue": self.issue, "channel": if self.beta { "beta" } else { "stable" },
             "next": self.candidate.as_ref().map(|u| &u.version),
             "notes": self.candidate.as_ref().and_then(|u| u.body.as_ref()).map(|s| s.chars().take(1600).collect::<String>()),
@@ -161,11 +169,15 @@ async fn check(app: AppHandle, shared: Arc<Mutex<State>>) {
     let result = check_for_update(&app, beta, known).await;
     let mut state = shared.lock().unwrap();
     match result {
-        Ok(None) => state.phase = "current",
+        Ok(None) => {
+            state.candidate = None;
+            state.phase = "current";
+        }
         Ok(Some(update)) if allowed_asset(&update.download_url, &update.version) => {
+            let saved = state.saved_version.as_ref() == Some(&update.version);
             state.candidate = Some(update);
-            state.phase = "available";
-            if state.mode == "download" {
+            state.phase = if saved { "saved" } else { "available" };
+            if !saved && state.mode == "download" {
                 download(&mut state, shared.clone());
             }
         }
@@ -200,6 +212,16 @@ fn download(state: &mut State, shared: Arc<Mutex<State>>) {
     });
 }
 
+// Development builds may export a verified installer to a user-picked folder.
+// Neither the filename nor the destination is supplied by the WebView.
+fn save_verified(dir: &Path, version: &Version, bytes: &[u8]) -> std::io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    temp.persist_noclobber(dir.join(format!("Savalet_{version}_x64-setup.exe")))?;
+    Ok(())
+}
+
 pub fn handle(
     win: &WebviewWindow,
     action: &str,
@@ -208,23 +230,25 @@ pub fn handle(
     let app = win.app_handle();
     let shared = app.state::<Updates>().0.clone();
     let mut state = shared.lock().unwrap();
-    if state.phase == "disabled" || action == "status" {
+    if action == "status" {
         return Ok(state.snapshot(app));
     }
     match action {
         "mode-manual" | "mode-check" | "mode-download" => {
             let mode = &action[5..];
-            fs::write(&state.settings, mode).map_err(|_| "不能保存更新偏好")?;
+            crate::update_mode::write(&state.settings, mode)?;
             state.mode = mode.into();
             if mode == "download" && state.phase == "available" {
                 download(&mut state, shared.clone());
             }
         }
-        "auto" if !state.due() || !matches!(state.phase, "idle" | "current" | "check_failed") => {}
+        "auto"
+            if !state.due()
+                || !matches!(state.phase, "idle" | "current" | "saved" | "check_failed") => {}
         "auto" | "check"
             if matches!(
                 state.phase,
-                "idle" | "current" | "check_failed" | "available" | "download_failed"
+                "idle" | "current" | "check_failed" | "available" | "download_failed" | "saved"
             ) =>
         {
             state.phase = "checking";
@@ -240,7 +264,36 @@ pub fn handle(
         {
             download(&mut state, shared.clone());
         }
-        "install" if state.phase == "ready" => {
+        "save" if !cfg!(feature = "packaged") && state.phase == "ready" => {
+            let version = state
+                .candidate
+                .as_ref()
+                .and_then(|u| Version::parse(&u.version).ok())
+                .ok_or("请重新检查更新")?;
+            let bytes = state.verified.take().ok_or("请重新下载更新")?;
+            state.phase = "saving";
+            state.issue = None;
+            let pending = shared.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let result = rfd::FileDialog::new()
+                    .set_title("选择安装包保存目录")
+                    .pick_folder()
+                    .map(|dir| save_verified(&dir, &version, &bytes));
+                let mut state = pending.lock().unwrap();
+                match result {
+                    Some(Ok(())) => {
+                        state.phase = "saved";
+                        state.saved_version = Some(version.to_string());
+                    }
+                    other => {
+                        state.phase = "ready";
+                        state.verified = Some(bytes);
+                        state.issue = other.map(|_| Issue::Save);
+                    }
+                }
+            });
+        }
+        "install" if cfg!(feature = "packaged") && state.phase == "ready" => {
             if terminal_busy {
                 return Err("请先结束正在运行的终端会话");
             }
@@ -267,6 +320,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saves_the_verified_bytes_without_overwriting_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = Version::new(1, 2, 3);
+        save_verified(dir.path(), &version, b"original").unwrap();
+        assert!(save_verified(dir.path(), &version, b"replacement").is_err());
+        let file = dir.path().join("Savalet_1.2.3_x64-setup.exe");
+        assert_eq!(std::fs::read(file).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn failure_clears_bytes_and_shortens_only_automatic_check_backoff() {
         let mut state = State {
             mode: "check".into(),
@@ -276,6 +340,7 @@ mod tests {
             issue: None,
             last_check: Some(Instant::now() - Duration::from_secs(901)),
             candidate: None,
+            saved_version: None,
             received: 0,
             total: None,
             verified: Some(vec![1, 2]),
@@ -308,23 +373,21 @@ mod tests {
             .parse()
             .unwrap();
         context.package_info_mut().version = installed.clone();
-        context.config_mut().plugins.0.insert(
-            "updater".into(),
-            json!({
-                "endpoints": [transport::BETA],
-                "pubkey": include_str!("../updater.pub").trim(),
-                "requireSignedVersion": true,
-            }),
-        );
+        configure_dev(context.config_mut());
         let app = tauri::test::mock_builder()
             .plugin(tauri_plugin_updater::Builder::new().build())
             .build(context)
             .unwrap();
         assert!(beta_channel(app.config()));
-        let update = check_for_update(app.handle(), beta_channel(app.config()), None)
+        let result = check_for_update(app.handle(), beta_channel(app.config()), None)
             .await
-            .unwrap()
             .unwrap();
+        if feed["version"] == installed.to_string() {
+            assert!(result.is_none());
+            println!("{installed} is current");
+            return;
+        }
+        let update = result.unwrap();
         assert_eq!(update.raw_json, feed, "live feed differs from the checkout");
         assert!(Version::parse(&update.version).unwrap() > installed);
         let bytes = transport::download(&update, |_, _| {}).await.unwrap();

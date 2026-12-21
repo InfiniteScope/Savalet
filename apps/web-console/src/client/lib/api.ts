@@ -506,14 +506,16 @@ export async function killDesktopPtySession(sessionId: string): Promise<void> {
 
 /** 桌面端自定义无边框窗口控制（仅 Tauri 桌面端回环宿主可用）。 */
 export type UpdateMode = "manual" | "check" | "download";
-export type UpdateAction = "status" | "auto" | "check" | "download" | "install" | `mode-${UpdateMode}`;
+export type UpdateAction = "status" | "auto" | "check" | "download" | "save" | "install" | `mode-${UpdateMode}`;
 export interface UpdateState {
   version: string;
   platform?: string;
   arch?: string;
   channel?: "beta" | "stable";
-  issue?: "network" | "manifest" | "signature" | "install" | "download" | null;
-  phase: "idle" | "disabled" | "checking" | "current" | "available" | "downloading" | "ready" | "installing" | "check_failed" | "download_failed";
+  installable?: boolean;
+  can_download?: boolean;
+  issue?: "network" | "manifest" | "signature" | "install" | "download" | "save" | null;
+  phase: "idle" | "disabled" | "checking" | "current" | "available" | "downloading" | "ready" | "saving" | "saved" | "installing" | "check_failed" | "download_failed";
   mode: UpdateMode;
   next?: string | null;
   notes?: string | null;

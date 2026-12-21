@@ -11,6 +11,7 @@ mod external;
 mod shell;
 pub mod pty;
 pub mod sidecar;
+mod update_mode;
 #[cfg(windows)]
 mod updates;
 
@@ -266,14 +267,15 @@ pub fn run() {
     if !cfg!(feature = "packaged") {
         // A development instance must never wake up the installed copy, or vice versa.
         context.config_mut().identifier.push_str(".dev");
+        #[cfg(windows)]
+        updates::configure_dev(context.config_mut());
     }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             shell::activate(app, shell::Target::Main, None);
         }))
         .manage(Arc::clone(&runtime_state));
-    // Only the installer build injects the signed update channel configuration.
-    #[cfg(all(windows, feature = "packaged"))]
+    #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     builder
         .setup(move |app| {

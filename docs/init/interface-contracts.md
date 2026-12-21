@@ -636,6 +636,13 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 
 `POST /api/public/chat/stream` 与 `/api/chat/stream` 共用请求正文、SSE 和错误格式。前者强制只使用访客的 `blog-public` 范围，即便携带主人凭据也不读取私人附件、画像、历史和工作区，不允许 Work 或写操作。服务端再次检查公开问答插件、流量和预算。桌面版和未开放公开问答的部署返回 403。工作台仍走常规端点，由服务端独立鉴权。预览和私人会话使用不同的会话标识。
 
+### 桌面更新
+
+以下端点仅供桌面宿主中的本机主人同源调用，必须携带 Origin。服务端不接受自定义更新源、保存路径或安装参数。
+
+- `POST /api/admin/desktop/update/{action}` 将固定动作传给原生宿主。查询使用 `status`、`auto`、`check`，偏好使用 `mode-manual`、`mode-check`、`mode-download`。Windows 的 `can_download` 表示可发起 `download` 下载并验签。`ready` 时只有安装版（`installable`）可执行 `install`。Windows 开发版使用 `save` 打开原生目录选择器，状态从 `saving` 变为 `saved`。取消或失败时恢复 `ready`，写入失败附带 `issue: "save"`。
+- `POST /api/admin/desktop/downloads` 无参数，返回官网发布目录中的平台、版本及预发布标记。前端只按固定规则拼接主仓库的下载链接。没有原生更新器的宿主使用此目录判断是否有新版本。手动模式不自动查询目录。
+
 ### 桌面托盘和悬浮窗
 
 [桌面窗口消息](../../packages/contracts/src/desktop-shell.ts) 只经过桌面桥，不进入检索 IPC 或模型工具。以下端点要求同源且有 Origin、本机直连主人、桌面宿主在线。桌面桥凭据由服务端持有。

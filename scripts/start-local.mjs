@@ -44,6 +44,9 @@ const historyNonce = supervised && process.env.SAVALET_HISTORY_HOST === "1" &&
 delete process.env.SAVALET_HISTORY_NONCE;
 const desktopParent = !supervised && process.env.SAVALET_DESKTOP_HOST === "1"
   && process.env.SAVALET_DESKTOP_PARENT_PIPE === "1";
+// Only accept the dev host's build result, never a value from a project .env.
+const desktopDaemon = desktopParent && !packaged && process.env.SAVALET_DESKTOP_DEV_DAEMON;
+delete process.env.SAVALET_DESKTOP_DEV_DAEMON;
 const reused = process.env.SAVALET_CORE_ENDPOINT?.trim();
 const attached = supervised || Boolean(reused);
 const attachedEndpoint = reused || process.env.SAVALET_IPC_ENDPOINT;
@@ -104,6 +107,7 @@ async function listenLocal(listen, { host, port, defaultPort, local, label }) {
 function resolveSavaletdBinary(savaletLogger) {
   const exe = process.platform === "win32" ? "savaletd.exe" : "savaletd";
   if (packaged) return { command: join(packaged, exe), prefixArgs: [] };
+  if (desktopDaemon) return { command: desktopDaemon, prefixArgs: [] };
   const preferred = process.env.SAVALET_DAEMON_PROFILE;
   const explicitProfile = preferred === "release" || preferred === "debug" ? preferred : null;
   const profiles = explicitProfile ? [explicitProfile] : ["release", "debug"];

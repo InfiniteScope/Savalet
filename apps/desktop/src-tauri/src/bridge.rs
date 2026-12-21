@@ -323,9 +323,17 @@ async fn update_action(
     }
     #[cfg(not(windows))]
     {
-        let _ = (action, win);
+        use tauri::Manager;
+        let settings = win.app_handle().path().app_local_data_dir().map_err(window_error)?.join("update-mode");
+        match action.as_str() {
+            "mode-manual" | "mode-check" => crate::update_mode::write(&settings, &action[5..])
+                .map_err(|message| (StatusCode::CONFLICT, Json(json!({"error": "UPDATE_CONFLICT", "message": message}))))?,
+            "auto" | "status" | "check" => {}
+            _ => return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "INVALID_UPDATE_ACTION"})))),
+        }
         Ok(Json(json!({
             "phase": "disabled", "version": env!("CARGO_PKG_VERSION"),
+            "mode": crate::update_mode::read(&settings), "can_download": false, "installable": false,
             "platform": std::env::consts::OS, "arch": std::env::consts::ARCH,
         })))
     }

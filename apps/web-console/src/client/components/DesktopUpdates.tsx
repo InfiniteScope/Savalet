@@ -3,7 +3,7 @@ import { ApiError, desktopUpdate, fetchDesktopDownloads } from "../lib/api.ts";
 import type { DesktopBuilds, UpdateAction, UpdateMode, UpdateState } from "../lib/api.ts";
 import {
   bridgeRetryDelay, canRetryDownload, installerLink, manualDownload, nextAutoCheck,
-  RELEASES_URL, resumeAutoChecks, RETRY_INTERVAL, updateMessage,
+  RELEASES_URL, resolveUpdate, resumeAutoChecks, RETRY_INTERVAL, updateMessage,
 } from "../lib/desktop-updates.ts";
 import { ArrowOutIcon, CheckIcon, CopyIcon, DownloadIcon, RefreshIcon } from "./icons.tsx";
 
@@ -14,13 +14,17 @@ export function useDesktopUpdates(enabled: boolean) {
   const [retries, setRetries] = useState(0);
   const [bridgeAttempts, setBridgeAttempts] = useState(0);
   const running = useRef(false);
+  const snapshot = useRef<UpdateState | undefined>(undefined);
   const previousMode = useRef<UpdateMode | undefined>(undefined);
   const run = useCallback(async (action: UpdateAction) => {
     if (!enabled || running.current) return;
     running.current = true;
     if (action !== "status") setActionPending(action);
     try {
-      const result = await desktopUpdate(action);
+      const raw = await desktopUpdate(action);
+      const result = await resolveUpdate(raw, action, snapshot.current,
+        navigator.platform || navigator.userAgent, fetchDesktopDownloads);
+      snapshot.current = result;
       setState(result);
       setBridgeAttempts(0);
       if (action === "check" || result.mode === "manual" || !["checking", "check_failed"].includes(result.phase)) {
@@ -38,6 +42,7 @@ export function useDesktopUpdates(enabled: boolean) {
 
   useEffect(() => {
     if (!enabled) {
+      snapshot.current = undefined;
       setState(undefined);
       setRetries(0);
       setBridgeAttempts(0);
@@ -85,11 +90,11 @@ export function useDesktopUpdates(enabled: boolean) {
     };
   }, [enabled, run, state?.mode, state?.phase, retries]);
   useEffect(() => {
-    if (!enabled || !state || !["checking", "downloading", "installing"].includes(state.phase)) return;
+    if (!enabled || !state || !["checking", "downloading", "saving", "installing"].includes(state.phase)) return;
     const timer = window.setInterval(() => void run("status"), error ? 4000 : 700);
     return () => window.clearInterval(timer);
   }, [enabled, state?.phase, run, error]);
-  return { state, pending: !!actionPending, checking: actionPending === "check", error, run };
+  return { state, pending: !!actionPending, checking: actionPending === "check" || actionPending === "auto", error, run };
 }
 
 export type UpdateController = ReturnType<typeof useDesktopUpdates>;
@@ -183,14 +188,17 @@ export function DesktopUpdates({ updates, en }: { updates: UpdateController; en:
   const installer = installerLink(state, navigator.platform || navigator.userAgent, builds);
   const tr = (zh: string, english: string) => en ? english : zh;
   const phase = checking ? "checking" : state?.phase ?? "idle";
+  const canDownload = state?.can_download ?? (state?.installable !== false && phase !== "disabled");
+  const canInstall = state?.installable !== false && canDownload;
   const modes: [UpdateMode, string][] = [
-    ["manual", tr("手动", "Manual")], ["check", tr("自动检查", "Auto-check")], ["download", tr("自动下载", "Auto-download")],
+    ["manual", tr("手动", "Manual")], ["check", tr("自动检查", "Auto-check")],
   ];
-  const busy = pending || ["checking", "downloading", "installing"].includes(phase);
-  const download = phase === "available";
+  if (canDownload) modes.push(["download", tr("自动下载", "Auto-download")]);
+  const busy = pending || ["checking", "downloading", "saving", "installing"].includes(phase);
+  const download = canDownload && phase === "available";
   const retry = state && !checking && canRetryDownload(state);
-  const ready = phase === "ready";
-  const showCandidate = !error && (retry || ["available", "downloading", "ready", "installing"].includes(phase));
+  const ready = canDownload && phase === "ready";
+  const showCandidate = !error && (retry || ["available", "downloading", "ready", "saving", "saved", "installing"].includes(phase));
   const info = checking ? tr("正在检查更新…", "Checking for updates…")
     : error === "unavailable" ? tr("暂时无法连接桌面程序", "Desktop unavailable")
     : error || (state ? updateMessage(state, en, installer) : tr("正在读取更新状态…", "Loading update status…"));
@@ -201,17 +209,18 @@ export function DesktopUpdates({ updates, en }: { updates: UpdateController; en:
         <span className="v2-setting-desc" role="status">{info}</span>
         {phase === "downloading" && <progress max={state?.total ?? 1} value={state?.total ? state.received : undefined} />}
       </div>
-      {phase !== "disabled" && <div className="v2-btn-row">
+      <div className="v2-btn-row">
         {retry && <button type="button" className="v2-btn-pill compact" disabled={busy} onClick={() => void run("download")}>
           {tr("重新下载", "Retry download")}
         </button>}
         <button type="button" className="v2-btn-pill compact" disabled={busy}
-          onClick={() => ready ? setConfirm(true) : void run(download ? "download" : "check")}>
-          {ready ? tr("安装并重启", "Install and restart") : download ? tr("下载更新", "Download") : tr("检查更新", "Check for updates")}
+          onClick={() => ready && canInstall ? setConfirm(true) : void run(ready ? "save" : download ? "download" : "check")}>
+          {ready ? canInstall ? tr("安装并重启", "Install and restart") : tr("保存安装包", "Save installer")
+            : download ? tr("下载更新", "Download") : tr("检查更新", "Check for updates")}
         </button>
-      </div>}
+      </div>
     </div>
-    {ready && confirm && <div className="v2-setting-row">
+    {ready && canInstall && confirm && <div className="v2-setting-row">
       <span className="v2-setting-desc">{tr("安装会关闭 Savalet，请先保存工作并结束终端会话。", "Save your work and close terminal sessions first.")}</span>
       <div className="v2-btn-row">
         <button type="button" className="v2-btn-pill compact" onClick={() => setConfirm(false)}>{tr("稍后", "Later")}</button>
@@ -219,16 +228,20 @@ export function DesktopUpdates({ updates, en }: { updates: UpdateController; en:
       </div>
     </div>}
     {showCandidate && state?.notes && <details><summary>{tr("新版内容", "Release notes")}</summary><p>{state.notes}</p></details>}
-    <ManualDownloads en={en} state={state} installer={installer} setBuilds={setBuilds} />
-    {state && phase !== "disabled" && <div className="v2-setting-row">
+    {state && <div className="v2-setting-row">
       <div className="v2-setting-info">
         <span className="v2-setting-label">{tr("更新方式", "Update preference")}</span>
-        <span className="v2-setting-desc">{tr("自动模式会在启动时及每天访问 GitHub，安装前需确认。", "Automatic modes contact GitHub on launch and daily. Installation requires confirmation.")}</span>
+        <span className="v2-setting-desc">{state.mode === "manual"
+          ? tr("仅在点击检查更新时查询新版本。", "Check only when you select Check for updates.")
+          : !canDownload ? tr("启动时和每天检查官网，有新版本时可在下方下载。", "Check the website at launch and daily. Download updates below.")
+          : !canInstall ? tr("启动时和每天检查更新。开发版可保存已验签的安装包。", "Check at launch and daily. Development builds can save verified installers.")
+          : tr("启动时和每天检查更新，安装前需确认。", "Check at launch and daily. Installation requires confirmation.")}</span>
       </div>
       <div className="v2-seg-pills" role="group" aria-label={tr("更新方式", "Update preference")}>
         {modes.map(([mode, label]) => <button key={mode} type="button" disabled={pending} aria-pressed={state.mode === mode}
           className={state.mode === mode ? "v2-seg-pill active" : "v2-seg-pill"} onClick={() => void run(`mode-${mode}`)}>{label}</button>)}
       </div>
     </div>}
+    <ManualDownloads en={en} state={state} installer={installer} setBuilds={setBuilds} />
   </section>;
 }

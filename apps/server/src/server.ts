@@ -4053,7 +4053,7 @@ export async function createSavaletServer(
           return sendFailure(res, 502, "DOWNLOADS_UNAVAILABLE");
         }
       }
-      const action = /^\/api\/admin\/desktop\/update\/(status|auto|check|download|install|mode-manual|mode-check|mode-download)$/.exec(path)?.[1];
+      const action = /^\/api\/admin\/desktop\/update\/(status|auto|check|download|save|install|mode-manual|mode-check|mode-download)$/.exec(path)?.[1];
       if (!action) return sendFailure(res, 404, "NOT_FOUND");
       if (action === "install" && (inFlightRoutes > 1 || approvalRegistry.hasPending() ||
           profileSyncInFlight || profileJobs.size || discovery?.isBusy() || offline?.isBusy())) {
