@@ -11,7 +11,11 @@
 .agent-learning summary::marker { color: var(--ink-muted); }
 .agent-learning p { margin: 0 0 6px; font-size: 12px; line-height: 1.6; color: var(--ink-muted); }
 .agent-learning .agent-learning-alert { color: var(--accent-amber); }
-.agent-learning-history { display: flex; align-items: center; gap: 6px; margin: 12px 0; cursor: pointer; }
+.agent-learning-history { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 12px; margin: 12px 0; }
+.agent-learning-history label { display: flex; align-items: center; gap: 7px; cursor: pointer; font-weight: 550; }
+.agent-learning-history input { margin: 0; accent-color: var(--accent-teal); }
+.agent-learning-history span { color: var(--accent-teal); font-size: 12px; }
+.agent-learning-history p { flex-basis: 100%; margin: 0; }
 .agent-learning-clients { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(232px, 41%)), 1fr)); gap: 6px; }
 .agent-learning-client, .agent-learning-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .agent-learning-client { padding: 9px 12px; border-radius: 8px; background: var(--bg-panel); font-weight: 550; }

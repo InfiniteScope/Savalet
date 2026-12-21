@@ -26,9 +26,12 @@ export function AgentLearning({ en, launch }: { en: boolean; launch?: LocalLaunc
   const snippet = selected && hookSnippet(selected, launch);
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<AgentLearningStatus>();
-  const [pending, setPending] = useState(false);
+  const [operation, setOperation] = useState<LearningAction>();
+  const pending = !!operation;
   const [failed, setFailed] = useState(false);
-  const [recent, setRecent] = useState(false);
+  const [saveResult, setSaveResult] = useState<"saved" | "failed">();
+  const savingDefault = operation?.action === "set_recent_default";
+  const includeRecent = savingDefault ? operation.recent : status?.recent_default === true;
   const count = status?.clients.filter(item => item.enabled).length ?? 0;
   const sources = status?.clients.filter(item => isPromptHook(item.client) === hooks) ?? [];
   const historyEnabled = status?.clients.some(item => !isPromptHook(item.client) && item.enabled);
@@ -43,29 +46,31 @@ export function AgentLearning({ en, launch }: { en: boolean; launch?: LocalLaunc
     return () => { live = false; clearInterval(timer); };
   }, [pending, open, hooks, historyEnabled, status?.running]);
   async function apply(action: LearningAction) {
-    setPending(true);
+    setOperation(action);
     setFailed(false);
     try {
-      setStatus(await agentLearningApi(action));
+      const next = await agentLearningApi(action);
+      setStatus(next);
+      if (action.action === "set_recent_default") {
+        setSaveResult(next.recent_default === action.recent ? "saved" : "failed");
+      }
       if (action.action === "configure" && isPromptHook(action.client)) {
         if (action.enabled) reveal(action.client);
         else select(undefined);
       }
-      setRecent(false);
-    } catch { setFailed(true); }
-    finally { setPending(false); }
+    } catch {
+      if (action.action === "set_recent_default") setSaveResult("failed");
+      else setFailed(true);
+    } finally { setOperation(undefined); }
   }
-  return <details className="agent-learning" onToggle={e => {
-    setOpen(e.currentTarget.open);
-    if (!e.currentTarget.open) setRecent(false);
-  }}>
+  return <details className="agent-learning" onToggle={e => setOpen(e.currentTarget.open)}>
     <summary>
       {en ? "Learn from local conversations" : "从本机 Agent 对话学习偏好"}
       <span>{count ? (en ? count + " enabled" : "已开启 " + count + " 个") : (en ? "Optional" : "可选")}</span>
     </summary>
     <div className="agent-learning-modes" role="group" aria-label={en ? "Learning source" : "学习来源"}>
       {[false, true].map(isHook => <button type="button" key={String(isHook)} aria-pressed={isHook === hooks}
-        onClick={() => { showHooks(isHook); setRecent(false); select(undefined); setCopied(false); }}>
+        onClick={() => { showHooks(isHook); select(undefined); setCopied(false); }}>
         {isHook ? (en ? "New prompts" : "新消息事件") : (en ? "Local history" : "本机记录")}
         <span>{status?.clients.filter(item => isPromptHook(item.client) === isHook && item.enabled).length ?? 0}</span>
       </button>)}
@@ -77,10 +82,21 @@ export function AgentLearning({ en, launch }: { en: boolean; launch?: LocalLaunc
     <p>{en ? "Local analysis without model calls. Review drafts under Profile before they take effect."
       : "在本机分析，不调用模型。建议在「用户画像 → 待审建议」中确认后生效。"}</p>
     {status && !status.available && <p className="agent-learning-alert">{en ? "Enable automatic profile suggestions under Security first." : "请先在「安全与权限」中开启「自动归纳用户画像建议」。"}</p>}
-    {!hooks && status?.available && sources.some(s => !s.enabled) && <label className="agent-learning-history">
-      <input type="checkbox" checked={recent} disabled={pending} onChange={e => setRecent(e.target.checked)} />
-      {en ? "Include up to 7 days of recent history for the next source I enable" : "下次开启一个客户端时，也整理它近 7 天的对话（默认只看开启后）"}
-    </label>}
+    {!hooks && status?.available && <div className="agent-learning-history">
+      <label>
+        <input type="checkbox" checked={includeRecent} disabled={pending} aria-describedby="history-default-help"
+          onChange={e => void apply({ action: "set_recent_default", recent: e.currentTarget.checked })} />
+        {en ? "Include the last 7 days of history when I enable a client" : "开启客户端时，也整理它近 7 天的对话"}
+      </label>
+      <span role="status" className={!savingDefault && saveResult === "failed" ? "agent-learning-alert" : undefined}>
+        {savingDefault ? (en ? "Saving…" : "保存中…")
+          : saveResult === "failed" ? (en ? "Couldn’t save. Try again." : "保存失败，请重试")
+          : saveResult === "saved" ? (en ? "Saved" : "已保存") : (en ? "Autosaves" : "自动保存")}
+      </span>
+      <p id="history-default-help">{en
+        ? "Applies only to clients you enable from now on. Leave unchecked to start with new messages. Existing permissions stay unchanged."
+        : "只对之后手动开启的客户端生效。未勾选时只整理开启后的新消息，已开启的客户端不受影响。"}</p>
+    </div>}
     <div className="agent-learning-clients">
       {sources.map(item => <div className="agent-learning-client" key={item.client}>
         <div>{names[item.client]}
@@ -98,7 +114,8 @@ export function AgentLearning({ en, launch }: { en: boolean; launch?: LocalLaunc
         <button type="button" className={item.enabled ? "v2-switch on" : "v2-switch"} role="switch"
           aria-label={(en ? "Learn from " : "学习对话偏好 · ") + names[item.client]} aria-checked={item.enabled}
           disabled={pending || (!item.enabled && !status?.available)}
-          onClick={() => void apply({ action: "configure", client: item.client, enabled: !item.enabled, recent: !hooks && !item.enabled && recent })}>
+          onClick={() => void apply({ action: "configure", client: item.client, enabled: !item.enabled,
+            recent: !isPromptHook(item.client) && !item.enabled && status?.recent_default === true })}>
           <span className="v2-switch-thumb" />
         </button>
       </div>)}

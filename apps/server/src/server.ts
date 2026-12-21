@@ -3885,6 +3885,7 @@ export async function createSavaletServer(
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       const { action, client, enabled, recent } = body.value;
       if (!(action === "scan" && Object.keys(body.value).length === 1) &&
+          !(action === "set_recent_default" && Object.keys(body.value).length === 2) &&
           !(action === "configure" && Object.keys(body.value).length === 4)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
       const ctx = ownerContext({}, "");
       const target = { scope: "global", action: "local_learning_" + action };
@@ -3895,6 +3896,9 @@ export async function createSavaletServer(
         if (!isAutoProfileSyncEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
         if (!rateLimiter.check("agent-learning:scan", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
         await agentLearning.scan(true);
+      } else if (action === "set_recent_default") {
+        if (typeof recent !== "boolean") return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        if (!agentLearning.setRecentDefault(recent)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
       } else if (!agentLearning.configure(client, enabled, recent)) {
         return sendFailure(res, 400, "INVALID_ARGUMENTS");
       }

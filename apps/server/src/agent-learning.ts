@@ -30,6 +30,18 @@ type Options = {
 
 export function createAgentLearning(options: Options) {
   const file = join(options.dataDir, "agent-learning.json");
+  // This default never grants access. Keep it separate so changing it cannot
+  // rewrite another workbench's grants, scan cursors or prompt hook permissions.
+  const defaultsFile = join(options.dataDir, "agent-learning-defaults.json");
+  function recentDefault() {
+    if (!options.enabled() || !existsSync(defaultsFile)) return false;
+    try { return JSON.parse(readText(defaultsFile, 1024))?.recent === true; }
+    catch { return false; }
+  }
+  function saveDefault(recent: boolean) {
+    mkdirSync(options.dataDir, { recursive: true });
+    writeAtomic(defaultsFile, JSON.stringify({ recent }));
+  }
   const consent = new Map<Client, Consent>();
   const fingerprints = new Map<Client, string>();
   const readers = () => [...consent.keys()].filter(isHistorySource);
@@ -253,12 +265,17 @@ export function createAgentLearning(options: Options) {
     get active() { return readers().length > 0 && options.enabled() && !stopped; },
     status() {
       return {
-        available: options.enabled(), running: !!running,
+        available: options.enabled(), running: !!running, recent_default: recentDefault(),
         clients: clients.map(client => {
           const state = consent.get(client);
           return { client, enabled: !!state, ...(state ? { since: state.since, ...results.get(client) } : {}) };
         }),
       };
+    },
+    setRecentDefault(recent: boolean) {
+      if (stopped || !options.enabled()) return false;
+      saveDefault(recent);
+      return true;
     },
     configure(client: unknown, enabled: unknown, recent: unknown) {
       if (!isClient(client) || typeof enabled !== "boolean" || typeof recent !== "boolean" ||
@@ -288,6 +305,7 @@ export function createAgentLearning(options: Options) {
       options.hostWatch?.([]);
       results.clear();
       if (existsSync(file)) save();
+      if (existsSync(defaultsFile)) saveDefault(false);
     },
     close() { stopped = true; cancel(); },
   };

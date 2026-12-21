@@ -50,7 +50,7 @@ JSONL 逐行调用解码器，`context.header` 为首行，`context.dirNames` �
 
 ## 验收清单
 
-- 使用隔离主目录，核对未授权、授权后首次读取、可选七天回看、处理中撤销、总开关关闭和重启。消息事件不支持回看。
+- 使用隔离主目录，核对未授权、授权后首次读取、处理中撤销、总开关关闭和重启。七天回看的默认值应在重启后保留，变更默认值不应授权、触发扫描或改变已有读取范围。消息事件不支持回看。
 - 覆盖助手自述、引用、临时任务、敏感内容、拒绝学习、分支与撤销。用不同内容检查同一行为，并用同样措辞替换说话人或任务，检查误收。
 - 文件类增加[真实 Worker 用例](../apps/server/src/agent-history-formats.test.ts)，覆盖部分写入、轮转、超限、伴随文件延迟与链接拒绝。消息类增加[事件测试](../apps/mcp-server/src/prompt-hook.test.ts)和[配置测试](../apps/web-console/src/prompt-hooks.test.ts)。
 - 验证重复导入不重复提议，待审偏好不对外生效。确认后，同类任务应命中，其他任务或当次有相反要求时应避让。参见[跨任务回归](../packages/profile-user/src/external-history.test.ts)。

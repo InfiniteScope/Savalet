@@ -2285,10 +2285,12 @@ export async function deleteAnnotation(
 export type LearningClient = import("@savalet/contracts/agent-clients").LearningClient;
 export type LearningAction =
   | { action: "configure"; client: LearningClient; enabled: boolean; recent: boolean }
+  | { action: "set_recent_default"; recent: boolean }
   | { action: "scan" };
 export interface AgentLearningStatus {
   available: boolean;
   running: boolean;
+  recent_default: boolean;
   clients: Array<{
     client: LearningClient;
     enabled: boolean;
@@ -2299,9 +2301,18 @@ export interface AgentLearningStatus {
   }>;
 }
 
-export function agentLearningApi(action?: LearningAction) {
-  return requestJson<AgentLearningStatus>("/api/admin/agent-learning",
-    action ? { method: "POST", body: JSON.stringify(action) } : {});
+// Settings can be closed and reopened before the save returns. A fresh view
+// must read the committed value even when no client is enabled (no polling).
+let historyDefaultSave: Promise<AgentLearningStatus> | undefined;
+export async function agentLearningApi(action?: LearningAction) {
+  if (historyDefaultSave) await historyDefaultSave.catch(() => undefined);
+  const savingDefault = action?.action === "set_recent_default";
+  const response = requestJson<AgentLearningStatus>("/api/admin/agent-learning",
+    action ? { method: "POST", body: JSON.stringify(action), keepalive: savingDefault } : {});
+  if (!savingDefault) return response;
+  historyDefaultSave = response;
+  try { return await response; }
+  finally { historyDefaultSave = undefined; }
 }
 
 export async function detectLocalAgentsApi(command = ""): Promise<{

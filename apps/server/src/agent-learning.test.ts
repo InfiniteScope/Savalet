@@ -28,16 +28,20 @@ async function fixture(t: TestContext, history_host?: (ids: readonly string[]) =
     workspaces: [], storage: { data_dir: data, sqlite_path: join(home, "db.sqlite") },
     local_admin: { enabled: true, allow_loopback_without_token: false },
   }, env);
-  const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home, history_host });
+  const start = async () => {
+    const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home, history_host });
+    await server.listen(0, "127.0.0.1");
+    return server;
+  };
+  let server = await start();
+  const restart = async () => { await server.close(); server = await start(); };
   t.after(async () => {
     await server.close();
     rmSync(home, { recursive: true, force: true });
   });
-  await server.listen(0, "127.0.0.1");
-  const base = server.url!;
-  const post = (body: object) => fetch(base + path, { method: "POST", headers, body: JSON.stringify(body) });
+  const post = (body: object) => fetch(server.url! + path, { method: "POST", headers, body: JSON.stringify(body) });
   const state = async () => {
-    const res = await fetch(base + path, { headers });
+    const res = await fetch(server.url! + path, { headers });
     assert.equal(res.status, 200);
     return res.json() as Promise<any>;
   };
@@ -55,11 +59,12 @@ async function fixture(t: TestContext, history_host?: (ids: readonly string[]) =
     return idle();
   };
   const entries = async () => {
-    const response = await fetch(base + "/api/admin/profile?status=draft", { headers });
+    const response = await fetch(server.url! + "/api/admin/profile?status=draft", { headers });
     assert.equal(response.status, 200);
     return ((await response.json()) as any).entries;
   };
-  return { home, data, base, post, set, entries, state, idle, canSleep: server.canSleep, historyChanged: server.historyChanged };
+  return { home, data, get base() { return server.url!; }, post, set, entries, state, idle, restart,
+    get canSleep() { return server.canSleep; }, get historyChanged() { return server.historyChanged; } };
 }
 
 function jsonl(path: string, items: object[]) {
@@ -74,6 +79,57 @@ function codexFile(home: string, d = new Date()) {
 const header = { type: "session_meta", payload: { source: "cli" } };
 const event = (message: string, time = Date.now()) => ({
   timestamp: new Date(time).toISOString(), type: "event_msg", payload: { type: "user_message", message },
+});
+
+test("the seven-day default survives restarts and applies only at explicit history opt-in", async t => {
+  const f = await fixture(t);
+  const recent = { action: "set_recent_default", recent: true };
+  const previous = Date.now() - 60000;
+  jsonl(codexFile(f.home), [header, event("以后叫我初夏", previous)]);
+  assert.equal((await f.state()).recent_default, false);
+  assert.equal((await f.post(recent)).status, 200);
+  await f.restart();
+  const fresh = await f.state();
+  assert.equal(fresh.recent_default, true);
+  assert.ok(fresh.clients.every(c => !c.enabled));
+  assert.equal(f.canSleep(), true);
+  assert.equal((await f.entries()).length, 0);
+  const after = await f.set("codex", true, fresh.recent_default);
+  assert.equal(after.recent_default, true);
+  assert.ok(after.clients.find(c => c.client === "codex").since <= previous);
+  assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为初夏"]);
+  assert.equal((await f.post({ action: "configure", client: "cursor", enabled: true, recent: true })).status, 400);
+  await f.set("cursor", true);
+  const grants = join(f.data, "agent-learning.json");
+  const saved = readFileSync(grants, "utf8");
+  assert.equal((await f.post({ ...recent, recent: false })).status, 200);
+  await f.restart();
+  const off = await f.idle();
+  assert.equal(off.recent_default, false);
+  assert.equal(readFileSync(grants, "utf8"), saved);
+  const enabled = await f.set("claude", true, off.recent_default);
+  assert.ok(enabled.clients.find(c => c.client === "claude").since > previous);
+  const before = readFileSync(grants, "utf8");
+  assert.equal((await f.post(recent)).status, 200);
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  assert.equal((await f.state()).recent_default, true);
+  assert.equal(readFileSync(grants, "utf8"), before);
+});
+
+test("saving history defaults requires local owner access, a boolean and a safe file", async t => {
+  const f = await fixture(t);
+  const action = "set_recent_default";
+  const request = { method: "POST", body: JSON.stringify({ action, recent: true }) };
+  assert.equal((await fetch(f.base + path, request)).status, 403);
+  assert.equal((await fetch(f.base + path, { ...request, headers: { ...headers, "X-Forwarded-Host": "remote" } })).status, 403);
+  for (const body of [{ action }, { action, recent: "true" }, { action, recent: true, client: "codex" }]) {
+    assert.equal((await f.post(body)).status, 400);
+  }
+  const location = join(f.data, "agent-learning-defaults.json");
+  mkdirSync(location, { recursive: true });
+  assert.equal((await f.post({ action, recent: true })).status, 500);
+  assert.equal((await f.state()).recent_default, false);
+  assert.equal(existsSync(join(f.data, "agent-learning.json")), false);
 });
 
 test("history access requires local owner consent, follows future messages, stops and forgets permissions", async t => {
@@ -110,11 +166,15 @@ test("history access requires local owner consent, follows future messages, stop
   await wait(10);
   await f.set("codex", true);
   assert.equal((await f.entries()).length, 0);
+  const defaults = { action: "set_recent_default", recent: true };
+  assert.equal((await f.post(defaults)).status, 200);
   const turnOff = await fetch(f.base + "/api/admin/harness-settings", {
     method: "PUT", headers, body: JSON.stringify({ safety: { auto_extract_profile_drafts: false } }),
   });
   assert.equal(turnOff.status, 200);
   assert.equal((await f.state()).available, false);
+  assert.equal((await f.post(defaults)).status, 403);
+  assert.equal(JSON.parse(readFileSync(join(f.data, "agent-learning-defaults.json"), "utf8")).recent, false);
   assert.deepEqual(JSON.parse(readFileSync(join(f.data, "agent-learning.json"), "utf8")), {});
   assert.equal((await f.post({ action: "scan" })).status, 403);
 });
