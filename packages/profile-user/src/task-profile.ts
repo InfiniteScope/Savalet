@@ -3,7 +3,7 @@ import type { SqliteEmbeddingEndpoint, UserProfileEntry } from "@savalet/contrac
 import { matchConditions, similarity, type SemanticMatch } from "./semantic.ts";
 import { getDomainShortLabel, isDomainScope, QUANTITATIVE_TOPIC } from "./domains.ts";
 import { isLesson, matchesLesson } from "./lessons.ts";
-import { routineApplies, routineTrigger } from "./experiences.ts";
+import { routineApplies, routineTrigger, workflowTask } from "./experiences.ts";
 import { exampleTopic, isCurrentInterest } from "./interests.ts";
 import { computeEntrySalience, extractAliasPair, tokenizeNormalizedText } from "./lifecycle.ts";
 import { corroboratedTopic } from "./knowledge-analyzer.ts";
@@ -15,6 +15,8 @@ export interface TaskProfileOptions {
   scopes: readonly string[];
   query: string;
   domain: string | null;
+  /** Set only for an automatically matched owner scenario. */
+  matchedScenarioLabel?: string | undefined;
   workspaceScope?: string | null;
   small_talk?: boolean;
   /** Optional context applies only with automatically inferred, authorized scopes. */
@@ -174,6 +176,20 @@ function teachingTopic(entry: UserProfileEntry): string | null | undefined {
   }
 }
 
+// Only a habit describing the entire matched topic may rely on the scene
+// paraphrase. A subtask, deliverable or qualifying condition still needs the
+// original trigger, even if its vector is close to the broader scene.
+function coversScenario(entry: UserProfileEntry, query: string, options: TaskProfileOptions): boolean {
+  if (!options.matchedScenarioLabel || entry.scope !== options.domain || !isDomainScope(entry.scope) ||
+      entry.category !== "workflow" || options.small_talk) return false;
+  const trigger = routineTrigger(entry.value);
+  const norm = (s: string) => s.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+  if (!trigger || norm(trigger) !== norm(options.matchedScenarioLabel)) return false;
+  if (workflowTask(trigger) || workflowTask(query) ||
+      /如果|除非|仅限|只在|例外|特定|遇到|[，,]|^(?:写|读|整理|制作|审查|评审|编写|翻译|回答|解释|讲解|介绍|讨论)/u.test(trigger)) return false;
+  return !/不要|不用|无需|别用|排除|忽略|翻译|原样|逐字|查找|找出|搜索|摘录|\b(?:without|avoid|ignore|don't|not|translate|verbatim|search)\b/u.test(query);
+}
+
 /** Shared by chat and external clients. Semantic matches may recover paraphrases,
  * never an unauthorized scope, an explicit veto or an unrelated project decision. */
 export async function selectTaskContext(
@@ -227,7 +243,8 @@ function rankEntries(entries: readonly UserProfileEntry[], options: TaskProfileO
       (entry.key === "answer_structure" && !!routineTrigger(entry.value)) ||
       (entry.category === "communication" && /(?:分享|演讲|汇报|讲座|交流会|讨论会)$/.test(routineTrigger(entry.value) ?? ""));
     const topic = teachingTopic(entry);
-    if (routine && !topic && !routineApplies(entry.value, query, entry.label)) continue;
+    if (routine && !topic && !routineApplies(entry.value, query, entry.label) &&
+        !coversScenario(entry, query, options)) continue;
     if (topic) {
       if (!explains(query)) continue;
       // An explicit teaching context can be paraphrased. For less similar

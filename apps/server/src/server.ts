@@ -1562,7 +1562,7 @@ export async function createSavaletServer(
       const conversations = await recentProfileConversations();
 
       const hasSources = sources.length > 0 || conversations.length > 0;
-      if (!hasSources || (trigger === "auto" && (epoch !== learningEpoch || !isAutoProfileSyncEnabled()))) {
+      if ((!hasSources && conversationsOnly) || (trigger === "auto" && (epoch !== learningEpoch || !isAutoProfileSyncEnabled()))) {
         if (!hasSources) lastAutoProfileSyncAt = Date.now();
         return {
           created: [],
@@ -1591,6 +1591,7 @@ export async function createSavaletServer(
 
       const created = await service.synthesizeFromKnowledge!(ctx, sources, {
         conversations,
+        conversations_only: conversationsOnly,
         mode: synthMode,
         canLearn: () => trigger !== "auto" || (epoch === learningEpoch && isAutoProfileSyncEnabled()),
       });
@@ -1645,6 +1646,7 @@ export async function createSavaletServer(
   }
   function stopProfileLearning(): void {
     learningEpoch++;
+    services.profile_user?.clearScenarioCache?.();
     chatQueue.cancel();
     catalogQueue.cancel();
   }
@@ -5537,10 +5539,10 @@ export async function createSavaletServer(
         const body = await readJsonBody(req, 8192);
         if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         const { action, scope, label, keywords } = body.value;
-        if ((action !== "create" && action !== "update" && action !== "delete") ||
+        if ((action !== "create" && action !== "update" && action !== "delete" && action !== "accept" && action !== "dismiss") ||
           (action !== "create" && (typeof scope !== "string" || !DOMAIN_SCOPE_RE.test(scope))) ||
-          (action !== "delete" && (typeof label !== "string" || (keywords !== undefined &&
-            (!Array.isArray(keywords) || !keywords.every(k => typeof k === "string")))))) {
+          ((action === "create" || action === "update" || label !== undefined) && typeof label !== "string") ||
+          (keywords !== undefined && (!Array.isArray(keywords) || !keywords.every(k => typeof k === "string")))) {
           return sendFailure(res, 400, "INVALID_ARGUMENTS");
         }
         const scenarios = await service.manageScenario(ctx, body.value as unknown as import("@savalet/profile-user").ScenarioChange);

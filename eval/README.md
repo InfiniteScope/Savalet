@@ -24,6 +24,10 @@
 <a id="personalization"></a>
 ## 个性化对照
 
+在仓库根目录运行 `node eval/runners/run-scenarios.ts`，再运行 `node eval/runners/run-scenarios.ts --holdout` 检查另一组主题。需要本机 Ollama 的 `qwen3-embedding:0.6b`，不会自动下载。每组在独立临时画像中用合成对话和文件目录归纳 6 个场景，逐个采纳并写入不同的示例偏好，再对比关闭和开启本机向量的结果。每条都同时核对内置对话上下文与 MCP 简报。
+
+每组 30 题包括 6 次直接点名、12 次换说法、6 个相邻主题和 6 次明确排除。`bothCorrect` 表示两个入口都符合预期，`disagree` 表示两个入口选用的偏好不同。耗时为模型预热后组内中位数，内置对话先运行，随后生成的简报可复用进程内缓存。这里不调用回答模型或外部 Agent 客户端，分数只反映这组样例中哪些偏好进入了上下文。
+
 - `pnpm eval:transfer` 在隔离画像中放入四条已确认习惯，回放 24 条虚构请求。分别检查聊天与 MCP 是否遗漏、误用或同时引入多条习惯。见[筛选结果与 Neon 三组回答对照](runners/reports/transfer-2026-12-14.md)。该命令本身不调用模型。
 
 - `node --test eval/runners/routine-transfer.test.ts` 用[四组虚构习惯](runners/routine-transfer.test.ts)检查待审隔离、跨会话采用、一次性例外、无关任务及后续恢复。让四条习惯同时存在，分别核对聊天和 MCP 的实际入选条目，不调用模型。

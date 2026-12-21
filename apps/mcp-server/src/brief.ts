@@ -31,7 +31,7 @@ import {
   redactText,
   type AuditTrail,
 } from "@savalet/policy-core";
-import { classifyScenarioDomain, declinesTaskProfile, formatTaskBrief, selectTaskContext, taskSupplementScopes, type UserProfileService } from "@savalet/profile-user";
+import { classifyScenarioDomain, declinesTaskProfile, formatTaskBrief, forProfileTask, selectTaskContext, taskSupplementScopes, type UserProfileService } from "@savalet/profile-user";
 
 /**
  * 单次高密度上下文打包（D019）。
@@ -393,9 +393,11 @@ export async function loadProfileMarkdown(
   }
 
   try {
+    const embedding = forProfileTask(options.retrieval?.preference_embedding_enabled === false ||
+      domain === "domain:casual_chat" ? null : options.profile_embedding);
     const exported = await options.profile_user.exportProfile(ctx, {
       scope_filter: scopeFilter,
-      ...(allowTaskContext ? { scenario_query: { text: query, fallback: domain } } : {}),
+      ...(allowTaskContext ? { scenario_query: { text: query, fallback: domain, embedding } } : {}),
       include_drafts: false,
       omit_markdown: true,
     });
@@ -403,10 +405,10 @@ export async function loadProfileMarkdown(
     const task = {
       user_id: ctx.viewer.user_id, query, scopes: exported.scope_filter ?? scopeFilter, domain, now: Date.parse(ctx.received_at),
       workspaceScope: workspaceId ? workspace : undefined,
+      matchedScenarioLabel: exported.matched_scenario ? exported.scenario_labels?.[exported.matched_scenario] : undefined,
       small_talk: domain === "domain:casual_chat", allowTaskContext,
     };
-    const { entries, exampleHint } = await selectTaskContext(exported.entries, task,
-      options.retrieval?.preference_embedding_enabled === false ? null : options.profile_embedding);
+    const { entries, exampleHint } = await selectTaskContext(exported.entries, task, embedding);
     const result = formatTaskBrief(entries, budget, exampleHint, exported.scenario_labels);
     return { ...result, text: redactText(result.text) };
   } catch {

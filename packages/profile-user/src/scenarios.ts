@@ -1,7 +1,9 @@
-import type { ProfileScenario, ScenarioChange, UserProfileEntry } from "@savalet/contracts";
+import type { ProfileScenario, ScenarioChange, SqliteEmbeddingEndpoint, UserProfileEntry } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
 import { redactText } from "@savalet/policy-core";
 import { getDomainShortLabel, isDomainScope } from "./domains.ts";
+import { scoreProfileTargets } from "./semantic.ts";
+import { declinesTaskProfile } from "./task-profile.ts";
 
 export type { ProfileScenario, ScenarioChange } from "@savalet/contracts";
 
@@ -36,11 +38,13 @@ export function scenarioList(user: string, stored: readonly StoredScenario[], en
   return [...result.values()];
 }
 
-export function changeScenarios(user: string, stored: StoredScenario[], entries: UserProfileEntry[], change: ScenarioChange): StoredScenario[] | string {
+export function changeScenarios(user: string, stored: StoredScenario[], entries: UserProfileEntry[],
+  change: Exclude<ScenarioChange, { action: "accept" | "dismiss" }>, acceptedScope?: string): StoredScenario[] | string {
   const list = scenarioList(user, stored, entries);
   if (!change || !["create", "update", "delete"].includes(change.action)) return "未知的操作";
-  const scope = change.action === "create" ? "domain:s_" + randomUUID().replaceAll("-", "") : change.scope;
+  const scope = change.action === "create" ? acceptedScope ?? "domain:s_" + randomUUID().replaceAll("-", "") : change.scope;
   const existing = list.find(s => s.scope === scope);
+  if (change.action === "create" && existing) return "场景已存在，请刷新后再试";
   if (change.action !== "create" && !existing) return "场景不存在，请刷新后再试";
   const rest = stored.filter(s => s.user_id !== user || s.scope !== scope);
   if (change.action === "delete") {
@@ -61,36 +65,96 @@ export function changeScenarios(user: string, stored: StoredScenario[], entries:
   return [...rest, item];
 }
 
-function mentions(text: string, term: string): boolean {
-  if ([...term].length < 2) return false;
+const negation = /(?:不要|不需要|无需|不谈|不聊|不涉及|不使用|不用|不参考|不考虑|不讨论|别用|别提|别参考|排除|忽略|无关|不是|跳过|\b(?:not|without|ignore|exclude|avoid|don't use|do not use)\b)/u;
+const beforeExclusion = new RegExp(negation.source +
+  String.raw`(?:再|用|聊|谈|提|使用|讨论|参考|考虑|提到|套用|与|关于|我的|\s+(?:about|using|the|my|any|in|for)|[\s“「"])*$`, "u");
+
+function mention(text: string, term: string): -1 | 0 | 1 {
+  if ([...term].length < 2) return 0;
+  let hit = false;
   for (let i = text.indexOf(term); i >= 0; i = text.indexOf(term, i + 1)) {
-    const before = text.slice(Math.max(0, i - 16), i);
+    const before = text.slice(Math.max(0, i - 32), i);
     if (/[a-z0-9_]$/.test(before) && /^[a-z0-9_]/.test(term)) continue;
     if (/[a-z0-9_]$/.test(term) && /[a-z0-9_]/.test(text[i + term.length] ?? "")) continue;
-    if (/(?:不要|不谈|不聊|不涉及|不用|不考虑|别用|排除|忽略|无关|不是|\bnot|\bwithout)\s*$/u.test(before)) continue;
-    if (/^(?:无关|不相关)/u.test(text.slice(i + term.length))) continue;
-    return true;
+    if (beforeExclusion.test(before)) return -1;
+    if (/^\s*[”」"]?(?:无关|不相关|没关系)/u.test(text.slice(i + term.length))) return -1;
+    hit = true;
   }
-  return false;
+  return hit ? 1 : 0;
 }
 
-/** User-defined names and literal keywords take precedence. A tie is deliberately not broken by insertion order. */
-export function matchScenario(query: string, scenarios: readonly ProfileScenario[], fallback?: string | null): ProfileScenario | undefined {
-  const text = normalize(query);
+/** null means an explicit exclusion or an unresolved tie. Only undefined
+ * permits semantic retrieval or a legacy classifier as a fallback. */
+function literalScenario(text: string, scenarios: readonly ProfileScenario[]): ProfileScenario | null | undefined {
   let winner: ProfileScenario | undefined;
   let best = 0;
+  let veto = false;
   for (const scenario of scenarios) {
     if (!scenario.custom) continue;
     let score = 0;
     for (const name of [scenario.label, ...scenario.keywords]) {
       const term = normalize(name);
-      if (mentions(text, term)) score = Math.max(score, [...term].length);
+      const hit = mention(text, term);
+      if (hit < 0) {
+        veto = true;
+        score = 0;
+        break;
+      }
+      if (hit) score = Math.max(score, [...term].length);
     }
     if (score > best) {
       winner = scenario;
       best = score;
     } else if (score === best) winner = undefined;
   }
-  if (best) return winner;
-  return scenarios.find(s => !s.custom && s.scope === fallback);
+  return best || veto ? winner ?? null : undefined;
+}
+
+/** Deterministic for draft collection and owner review. */
+export function matchScenario(query: string, scenarios: readonly ProfileScenario[], fallback?: string | null): ProfileScenario | undefined {
+  const literal = literalScenario(normalize(query), scenarios);
+  if (literal !== undefined) return literal ?? undefined;
+  return scenarios.find(s => !s.custom && !s.suggestion && s.scope === fallback);
+}
+
+/** Callers supply only active owner scopes. No profile entries, excerpts or
+ * source documents are needed to recognize a paraphrase of a scenario. */
+export async function resolveScenario(
+  query: string, scenarios: readonly ProfileScenario[], fallback: string | null,
+  endpoint?: SqliteEmbeddingEndpoint | null, fetchImpl = fetch, userId = "",
+): Promise<ProfileScenario | undefined> {
+  const text = normalize(query);
+  if (!text || declinesTaskProfile(text) || /(?:别|不要|不必|不用|忽略|禁用)(?:再)?(?:使?用|套用|匹配|参考)?(?:任何|我的|个人|已有)?场景/.test(text)) return;
+  const available = scenarios.filter(s => !s.suggestion && isDomainScope(s.scope));
+  const direct = literalScenario(text, available);
+  if (direct !== undefined) return direct ?? undefined;
+  const legacy = available.find(s => !s.custom && s.scope === fallback);
+  const candidates = available.filter(s => s.custom);
+  if (!endpoint || !candidates.length || query.length > 1200 || text.length < 4 ||
+      redactText(query) !== query || negation.test(text) ||
+      /(?:翻译|原样|照抄|逐字|转换格式|(?:查找|找出|搜索|找一下).{0,30}(?:文[件档]|资料|合同|原文|记录)|\b(?:translate|verbatim|transcribe)\b)/u.test(text)) return legacy;
+
+  try {
+    const targets = candidates.map(s => [s.label, ...s.keywords].join("、"));
+    // The query convention for Qwen document retrieval asks for passages that
+    // answer a question. Here the targets are short titles of activities.
+    const instruct = /(?:^|\/)qwen3-embedding(?:$|[:-])/i.test(endpoint.model.trim());
+    const prompt = instruct
+      ? "Instruct: 将这条请求归类到一个具体的活动或领域。只选择用户直接提问的活动，不要匹配同类的其他活动。\nQuery: " + query.trim()
+      : query.trim();
+    const matches = await scoreProfileTargets(targets, prompt, userId, endpoint, fetchImpl);
+    const [first, second] = matches.map((match, i) => ({ ...match, scene: candidates[i]! }))
+      .sort((a, b) => b.similarity - a.similarity);
+    if (!first) return legacy;
+    // Instruction-guided classification also raises scores for adjacent
+    // activities. Demand a distinct lead over both neutral and competing cues.
+    const strong = instruct
+      ? first.similarity >= 0.6 && first.margin >= 0.15
+      : first.similarity >= 0.58 && first.margin >= 0.1;
+    if (!strong && (instruct || first.similarity < 0.5 || first.margin < 0.2)) return legacy;
+    if (second && first.similarity - second.similarity < (strong ? 0.08 : 0.1)) return;
+    return first.scene;
+  } catch {
+    return legacy;
+  }
 }

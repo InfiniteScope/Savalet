@@ -1,5 +1,7 @@
 import { behaviorChange, behaviorSuggestions, excludedFeedback, observeStyle, repeatsPriorChoice } from "./behavior.ts";
-import { changeScenarios, isStoredScenario, matchScenario, scenarioList, type ScenarioChange, type StoredScenario } from "./scenarios.ts";
+import { changeScenarios, isStoredScenario, matchScenario, resolveScenario, scenarioList, type ScenarioChange, type StoredScenario } from "./scenarios.ts";
+import { mineScenarios, summarizeScenarioDocuments, type MinedScenario, type ScenarioDocumentStats } from "./scenario-mining.ts";
+import { isScenarioLearning, moveSuggestedDrafts, refreshProposals, reviewableScenarios, settleProposals, type ScenarioLearning } from "./scenario-review.ts";
 import type { ConversationProfileSource, ScopedUserProfileExport } from "./index.ts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -19,7 +21,7 @@ import {
   type UserProfileOrigin,
   type UserProfileStatus,
 } from "@savalet/contracts";
-import { matchingPreference, profileDisplayText } from "@savalet/contracts/profile-observation";
+import { isProfileObservation, matchingPreference, profileDisplayText } from "@savalet/contracts/profile-observation";
 import { evaluatePolicy, redactText, type PolicyAction } from "@savalet/policy-core";
 import type { PromptEnvelope } from "@savalet/llm-gateway";
 import type {
@@ -117,6 +119,7 @@ interface StoreFile {
   entries: UserProfileEntry[];
   rejected_fingerprints: RejectedProfileTombstone[];
   scenarios: StoredScenario[];
+  scenario_learning: ScenarioLearning;
 }
 
 interface CandidateDraft {
@@ -340,9 +343,11 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
   entries: UserProfileEntry[];
   tombstones: RejectedProfileTombstone[];
   scenarios: StoredScenario[];
+  learning: ScenarioLearning;
 }> {
+  const empty = () => ({ entries: [], tombstones: [], scenarios: [], learning: { pending: [], dismissed: [] } });
   try {
-    if (source === null) return { entries: [], tombstones: [], scenarios: [] };
+    if (source === null) return empty();
     const parsed: unknown = source ?? JSON.parse(await readFile(storagePath, "utf8"));
     if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
       throw new UserProfileError("STORAGE_ERROR", "用户画像存储格式无效");
@@ -364,7 +369,9 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
     if (!Array.isArray(scenarios) || !scenarios.every(isStoredScenario)) {
       throw new UserProfileError("STORAGE_ERROR", "场景数据无效，已保留原文件");
     }
-    return { entries, tombstones, scenarios };
+    const learning = parsed.scenario_learning ?? empty().learning;
+    if (!isScenarioLearning(learning)) throw new UserProfileError("STORAGE_ERROR", "场景建议数据无效，已保留原文件");
+    return { entries, tombstones, scenarios, learning };
   } catch (error) {
     if (
       error &&
@@ -372,7 +379,7 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
       "code" in error &&
       (error as { code?: unknown }).code === "ENOENT"
     ) {
-      return { entries: [], tombstones: [], scenarios: [] };
+      return empty();
     }
     if (error instanceof UserProfileError) throw error;
     // 读取失败时保留原件。多个客户端可能同时读取，不能把暂时占用误判为损坏。
@@ -385,13 +392,14 @@ async function writeStoreToDisk(
   entries: readonly UserProfileEntry[],
   tombstones: readonly RejectedProfileTombstone[],
   scenarios: StoredScenario[],
+  learning: ScenarioLearning,
 ): Promise<void> {
   await mkdir(dirname(storagePath), { recursive: true });
   const payload: StoreFile = {
     schema_version: STORE_SCHEMA_VERSION,
     user_id: entries[0]?.user_id ?? "owner",
     entries: [...entries],
-    rejected_fingerprints: [...tombstones], scenarios,
+    rejected_fingerprints: [...tombstones], scenarios, scenario_learning: learning,
   };
   const temporary = `${storagePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
   await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, {
@@ -511,6 +519,10 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   let entries: UserProfileEntry[] | null = null;
   let tombstones: RejectedProfileTombstone[] = [];
   let scenarios: StoredScenario[] = [];
+  let learning: ScenarioLearning = { pending: [], dismissed: [] };
+  // The last authorized catalog summary is enough for the quick post-chat pass.
+  // Never retain file samples, excerpts or conversation text in this cache.
+  let catalog: { owner: string; scopes: string; stats: ScenarioDocumentStats } | undefined;
   let loadedStamp: ReturnType<typeof readDiskStamp> | null = null;
   let revision: string | null = null;
   let loadPromise: Promise<UserProfileEntry[]> | null = null;
@@ -538,6 +550,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           entries = loaded.entries;
           tombstones = loaded.tombstones;
           scenarios = loaded.scenarios;
+          learning = loaded.learning;
           loadedStamp = currentStamp;
           return loaded.entries;
         })
@@ -586,7 +599,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     if (deps.core) {
       const payload: StoreFile = {
         schema_version: STORE_SCHEMA_VERSION, user_id: entries?.[0]?.user_id ?? "owner",
-        entries: entries ?? [], rejected_fingerprints: tombstones, scenarios,
+        entries: entries ?? [], rejected_fingerprints: tombstones, scenarios, scenario_learning: learning,
       };
       try {
         revision = (await deps.core.save("profile", revision, payload)).revision;
@@ -595,7 +608,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       }
       return;
     }
-    await writeStoreToDisk(storagePath, entries ?? [], tombstones, scenarios);
+    await writeStoreToDisk(storagePath, entries ?? [], tombstones, scenarios, learning);
     loadedStamp = readDiskStamp(storagePath);
   }
 
@@ -657,6 +670,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     inputs: UpsertProfileInput[],
     changedOnly: boolean,
     canLearn?: () => boolean,
+    mined?: readonly MinedScenario[],
   ) => {
     const previous = await ensureLoaded();
     if (canLearn && !canLearn()) return [];
@@ -672,6 +686,11 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       // Don't attach an unrelated draft to it or promote the draft to global.
       if (!match && overridden.has(original.scope)) continue;
       const input = match ? { ...original, scope: match.scope } : original;
+      // The owner may already have reviewed the same habit before accepting
+      // its scenario. A rescan must respect that choice of scope.
+      if (match && entries?.some(e => e.user_id === ctx.viewer.user_id && e.scope !== match.scope &&
+          (e.scope === "global" || e.scope === original.scope) && e.key === input.key &&
+          e.value === normalizeValue(input.value))) continue;
       if (ctx.session_id === "mcp:local-history" && entries?.some(e =>
         e.user_id === ctx.viewer.user_id && e.scope === input.scope && e.value === input.value)) continue;
       // Older catalogs assigned these observations to a guessed domain. Moving
@@ -688,7 +707,12 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         if (!(error instanceof UserProfileError && error.code === "VALIDATION_ERROR")) throw error;
       }
     }
-    if (entries !== previous) await persist();
+    const beforeLearning = learning;
+    if (mined) {
+      const user = ctx.viewer.user_id;
+      learning = refreshProposals(user, learning, scenarioList(user, scenarios, entries ?? previous), mined);
+    }
+    if (entries !== previous || !isDeepStrictEqual(beforeLearning, learning)) await persist();
     return created;
   });
 
@@ -1485,16 +1509,37 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   async function listScenarios(ctx: RequestContext) {
     assertProfilePolicy(ctx, "profile.user.read");
     const current = await ensureLoaded();
-    return scenarioList(ctx.viewer.user_id, scenarios, current);
+    const user = ctx.viewer.user_id;
+    return reviewableScenarios(user, learning, scenarioList(user, scenarios, current), current).items;
   }
 
   const manageScenario = serialized(async (ctx, change: ScenarioChange) => {
     const current = await ensureLoaded();
-    const next = changeScenarios(ctx.viewer.user_id, scenarios, current, change);
-    if (typeof next === "string") throw new UserProfileError("VALIDATION_ERROR", next);
-    scenarios = next;
+    const user = ctx.viewer.user_id;
+    if (!change) throw new UserProfileError("VALIDATION_ERROR", "未知的操作");
+    if (change.action === "accept" || change.action === "dismiss") {
+      const original = learning.pending.find(p => p.user_id === user && p.scope === change.scope);
+      if (!original) throw new UserProfileError("VALIDATION_ERROR", "这条场景建议已更新，请刷新后再试");
+      if (change.action === "accept") {
+        assertProfilePolicy(ctx, "profile.user.write", original.scope);
+        const { moves } = reviewableScenarios(user, learning, scenarioList(user, scenarios, current), current);
+        const next = changeScenarios(user, scenarios, current, {
+          action: "create", label: change.label ?? original.label, keywords: change.keywords ?? original.keywords,
+        }, original.scope);
+        if (typeof next === "string") throw new UserProfileError("VALIDATION_ERROR", next);
+        entries = moveSuggestedDrafts(current, user, moves, original.scope, nowIso());
+        scenarios = next;
+      }
+    } else {
+      const next = changeScenarios(user, scenarios, current, change);
+      if (typeof next === "string") throw new UserProfileError("VALIDATION_ERROR", next);
+      scenarios = next;
+    }
+    const items = scenarioList(user, scenarios, entries ?? current);
+    const settled = change.action === "accept" || change.action === "dismiss" ? change.scope : undefined;
+    learning = settleProposals(user, learning, items, settled);
     await persist();
-    return scenarioList(ctx.viewer.user_id, scenarios, current);
+    return reviewableScenarios(user, learning, items, entries ?? current).items;
   });
 
   async function exportProfile(
@@ -1506,12 +1551,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     let requested = Array.isArray(options?.scope_filter) ? options.scope_filter : [];
     const user = ctx.viewer.user_id;
     const query = options?.scenario_query;
+    const captured = scenarios;
     let matched: string | null = null;
     if (query) {
-      const active = current.filter(e => e.user_id === user && e.status === "active" && isDomainScope(e.scope));
+      const active = current.filter(e => e.user_id === user && e.visibility === "owner-private" &&
+        e.status === "active" && isDomainScope(e.scope) && !isProfileObservation(e) && isCurrentInterest(e));
       const scopes = new Set(active.map(e => e.scope));
-      const available = scenarioList(user, scenarios.filter(s => scopes.has(s.scope)), active);
-      matched = matchScenario(query.text, available, query.fallback)?.scope ?? null;
+      const available = scenarioList(user, captured.filter(s => scopes.has(s.scope)), active);
+      const found = await resolveScenario(query.text, available, query.fallback, query.embedding, undefined, user);
+      matched = found?.scope ?? null;
       // A legacy supplemental scope (e.g. general teaching cues) can also have
       // been repurposed. Only bring it back when the new name/keywords match.
       const overridden = new Set(available.filter(s => s.custom).map(s => s.scope));
@@ -1547,7 +1595,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       (options?.all_domains === true || requested.length === 0);
     if (includeAllDomains) explicitlyRequestedGlobalOnly = false;
     const allowed = new Set(scopeFilter);
-    for (const entry of entries ?? []) {
+    // The local model may have yielded to a concurrent profile edit. Use a
+    // consistent snapshot for the selection, entries and their display names.
+    for (const entry of current) {
       if (entry.user_id !== ctx.viewer.user_id || !allowedStatuses.has(entry.status)) continue;
       if (!allowed.has(entry.scope) && !(includeAllDomains && isDomainScope(entry.scope))) continue;
       const bucket = byScope.get(entry.scope) ?? [];
@@ -1590,7 +1640,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     });
 
     const shown = new Set(sortedEntries.map(entry => entry.scope));
-    const labels = Object.fromEntries(scenarios.filter(s => s.user_id === user && shown.has(s.scope))
+    const labels = Object.fromEntries(captured.filter(s => s.user_id === user && shown.has(s.scope))
       .map(s => [s.scope, s.label]));
     const exported: ScopedUserProfileExport = {
       ...(query ? { matched_scenario: matched } : {}),
@@ -1761,7 +1811,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         isVisibleScope(ctx, src.visibility),
     );
     const conversations: readonly ConversationProfileSource[] = Array.isArray(options?.conversations) ? options.conversations : [];
-    if (privateSources.length === 0 && conversations.length === 0) return [];
+    if (privateSources.length === 0 && conversations.length === 0) {
+      // A complete empty snapshot invalidates proposals made before the last
+      // catalog or chat was removed. An omitted/partial snapshot cannot do so.
+      if (options?.conversations_only || !Array.isArray(options?.conversations)) return [];
+      catalog = undefined;
+      await ensureLoaded();
+      if (!learning.pending.some(p => p.user_id === ctx.viewer.user_id)) return [];
+      return saveDrafts(ctx, [], true, options.canLearn, []);
+    }
 
     const runLlmSynthesis = async (existingKeys: ReadonlySet<string>): Promise<CandidateDraft[]> => {
       if (!deps.llm) return [];
@@ -1873,7 +1931,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         ...(candidate.session_ids ? { session_ids: candidate.session_ids } : {}),
       });
     }
-    return inputs.length ? saveDrafts(ctx, inputs, true, options?.canLearn) : [];
+    if (options?.canLearn?.() === false) return [];
+    const owner = ctx.viewer.user_id;
+    const scopes = JSON.stringify([...ctx.viewer.visible_scopes].sort());
+    if (!options?.conversations_only) {
+      catalog = { owner, scopes, stats: summarizeScenarioDocuments(privateSources) };
+    }
+    const stats = catalog?.owner === owner && catalog.scopes === scopes ? catalog.stats : undefined;
+    const mined = mineScenarios(conversations, privateSources, stats);
+    return saveDrafts(ctx, inputs, true, options?.canLearn, mined);
   }
 
   return {
@@ -1898,6 +1964,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       return saveDrafts(ctx, inputs, true, canLearn);
     },
     synthesizeFromKnowledge,
+    clearScenarioCache() { catalog = undefined; },
   };
 }
 

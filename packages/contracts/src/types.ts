@@ -298,11 +298,15 @@ export interface ProfileScenario {
   label: string;
   keywords: string[];
   custom: boolean;
+  /** Owner review only. Never part of the task context or an export. */
+  suggestion?: { conversations: number; documents: number; drafts: number };
 }
 
 export type ScenarioChange =
   | { action: "create"; label: string; keywords?: string[] }
   | { action: "update"; scope: string; label: string; keywords?: string[] }
+  | { action: "accept"; scope: string; label?: string; keywords?: string[] }
+  | { action: "dismiss"; scope: string }
   | { action: "delete"; scope: string };
 
 export interface UserProfileExport {

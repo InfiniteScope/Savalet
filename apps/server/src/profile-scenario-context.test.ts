@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -103,4 +104,65 @@ test("custom scenarios reach the owner prompt and MCP brief with reviewed prefer
   await editor.manageScenario!(owner, { action: "update", scope, label: "窗台小花园", keywords: ["薄荷换盆", privateKeyword] });
   await verify(query);
   await verify("薄荷换盆应该注意什么？", "窗台小花园");
+});
+
+test("reviewed habits from recurring conversations can follow a paraphrase in both chat and MCP", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-learned-scenario-"));
+  const userProfile = createUserProfileService({ storage_path: join(dir, "profile.json") });
+  const owner: RequestContext = {
+    request_id: "routine", session_id: "chat-test", message: "兰花多久浇一次水？",
+    received_at: new Date().toISOString(), location: { kind: "local" },
+    viewer: { role: "owner", user_id: "routine-owner", visible_scopes: ["global"] },
+  };
+  const ipc = createMockSavaletdClient();
+  const sent: string[] = [];
+  const model = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const input: string[] = JSON.parse(body).input;
+    sent.push(...input);
+    res.end(JSON.stringify({ embeddings: input.map(x => /园艺|浇一次水/.test(x) ? [1, 0] : [0, 1]) }));
+  });
+  t.after(async () => {
+    model.close();
+    invalidateSessionProfileCache(owner.viewer.user_id, owner.session_id);
+    await rm(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => model.listen(0, "127.0.0.1", resolve));
+  const address = model.address();
+  assert.ok(address && typeof address !== "string");
+  const profile_embedding = { url: `http://127.0.0.1:${address.port}/api/embed`, model: "test", dimensions: 2 };
+  const mcp = { ipc, profile_user: userProfile, profile_embedding,
+    allowed_scopes: owner.viewer.visible_scopes, user_id: owner.viewer.user_id };
+  async function verify(enabled: boolean, hit: boolean) {
+    const retrieval = { preference_embedding_enabled: enabled };
+    const chat = await loadOwnerProfileContext(owner, { ipc, userProfile, profile_embedding,
+      ragConfig: { ...retrieval, top_k: 3, adjacent_chunks: 0, search_mode: "hybrid", rrf_vector_weight: 1,
+        vector_min_score: 0, max_chunks_per_doc: 2, rerank_enabled: false } }, []);
+    const brief = await buildContextBrief({ ...mcp, retrieval }, { query: owner.message });
+    for (const text of [chat.domain_suffix.join("\n"), brief.user_profile_markdown ?? ""]) {
+      assert.equal(text.includes("先列工具"), hit, text);
+    }
+  }
+  const conversations = ["我家庭园艺时习惯先列工具。", "介绍一下家庭园艺"].map((text, i) => ({
+    session_id: "garden-" + i, title: "", turns: [{ role: "user" as const, text }],
+  }));
+  await userProfile.synthesizeFromKnowledge!(owner, [], { conversations });
+  const [candidate] = await userProfile.listScenarios!(owner);
+  assert.deepEqual(candidate?.suggestion, { conversations: 2, documents: 0, drafts: 1 });
+  await verify(true, false);
+  await userProfile.manageScenario!(owner, { action: "accept", scope: candidate!.scope });
+  await verify(true, false);
+  const habit = (await userProfile.listEntries(owner)).find(e => e.scope === candidate!.scope)!;
+  await userProfile.reviewDraft(owner, habit.entry_id, "active");
+  await verify(false, false);
+  await buildContextBrief({ ...mcp, allowed_scopes: ["blog-public"] }, { query: owner.message });
+  await buildContextBrief(mcp, { query: owner.message, domain: "global" });
+  assert.equal(sent.length, 0);
+  await verify(true, true);
+  assert.ok(sent.includes("家庭园艺"));
+  assert.ok(!sent.some(s => s.includes("先列工具")));
+  const before = sent.length;
+  await verify(false, false);
+  assert.equal(sent.length, before);
 });

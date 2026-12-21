@@ -18,6 +18,21 @@ const cache = new Map<string, Float32Array>();
 const background = "一般对话、无特定要求的日常问答。";
 const unrelated = "查找文件、整理资料、照原文摘录或转换格式。";
 
+// Scope the query and the latency budget to a single lookup. Identical query
+// encodings are reused between stages. Instruction-aware models may need a
+// different prompt for each stage but never get a second timeout budget.
+// Only reusable, owner-specific descriptors go into the global vector cache.
+const tasks = new WeakMap<SqliteEmbeddingEndpoint, {
+  digest?: string; vector?: Float32Array; deadline?: number; failed?: boolean;
+}>();
+
+export function forProfileTask(endpoint?: SqliteEmbeddingEndpoint | null): SqliteEmbeddingEndpoint | null {
+  if (!endpoint || endpoint.api_key) return null;
+  const task = { ...endpoint };
+  tasks.set(task, {});
+  return task;
+}
+
 function condition(entry: UserProfileEntry): string {
   // Embed when the habit applies, avoiding unrelated words in the desired answer.
   const value = entry.value.trim();
@@ -44,7 +59,13 @@ async function encode(endpoint: SqliteEmbeddingEndpoint, input: string[], fetchI
       !(url.hostname === "localhost" || url.hostname === "[::1]" ||
         (isIPv4(url.hostname) && url.hostname.startsWith("127."))) ||
       !/\/(?:embeddings|api\/embed)\/?$/i.test(url.pathname)) throw new Error("local embedding required");
-  const timeout = Math.min(1500, Math.max(50, endpoint.timeout_ms || 1200));
+  let timeout = Math.min(1500, Math.max(50, endpoint.timeout_ms || 1200));
+  const task = tasks.get(endpoint);
+  if (task) {
+    task.deadline ??= Date.now() + timeout;
+    timeout = task.deadline - Date.now();
+    if (timeout < 1) throw new Error("embedding deadline reached");
+  }
   const response = await fetchImpl(url, {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(timeout),
     headers: { "Content-Type": "application/json" },
@@ -75,39 +96,65 @@ async function encode(endpoint: SqliteEmbeddingEndpoint, input: string[], fetchI
   return rows.map(unit);
 }
 
+/** Score approved descriptors against the query and the same neutral baselines
+ * for both the scenario and the preference retrieval stages. */
+export async function scoreProfileTargets(
+  labels: readonly string[], prompt: string, userId: string, endpoint: SqliteEmbeddingEndpoint, fetchImpl = fetch,
+): Promise<SemanticMatch[]> {
+  const task = tasks.get(endpoint);
+  if (!labels.length || !prompt.trim() || endpoint.api_key || task?.failed) return [];
+  const texts = [...new Set([background, unrelated, ...labels])];
+  const key = (text: string) => createHash("sha256").update(JSON.stringify([
+    userId, endpoint.url, endpoint.model, endpoint.dimensions, text,
+  ])).digest("hex");
+  const vectors = new Map<string, Float32Array>();
+  if (userId) for (const text of texts) {
+    const vector = cache.get(key(text));
+    if (vector) vectors.set(text, vector);
+  }
+  // Warm large catalogs incrementally. Never pick a winner from a partial set.
+  const missing = texts.filter(text => !vectors.has(text)).slice(0, MAX_ROWS + 2);
+  const digest = key(prompt);
+  let q = task?.digest === digest ? task.vector : undefined;
+  if (!q || missing.length) {
+    try {
+      const fresh = await encode(endpoint, q ? missing : [prompt, ...missing], fetchImpl);
+      q ??= fresh.shift();
+      if (!q) return [];
+      if (task) {
+        task.digest = digest;
+        task.vector = q;
+      }
+      missing.forEach((text, i) => vectors.set(text, fresh[i]!));
+    } catch (error) {
+      if (task) task.failed = true;
+      throw error;
+    }
+  }
+  if (userId) for (const [text, vector] of vectors) {
+    const k = key(text);
+    cache.delete(k);
+    cache.set(k, vector);
+    if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
+  }
+  if (vectors.size !== texts.length) return [];
+  const reference = Math.max(similarity(q, vectors.get(background)!), similarity(q, vectors.get(unrelated)!));
+  return labels.map(label => {
+    const vector = vectors.get(label)!;
+    const score = similarity(q, vector);
+    return { similarity: score, margin: score - reference, vector };
+  });
+}
+
 export async function matchConditions(
   candidates: readonly UserProfileEntry[], query: string, endpoint: SqliteEmbeddingEndpoint,
   fetchImpl = fetch,
 ): Promise<Map<UserProfileEntry, SemanticMatch>> {
   const selected = candidates.slice(0, MAX_ROWS);
   const result = new Map<UserProfileEntry, SemanticMatch>();
-  if (!selected.length || !query.trim() || endpoint.api_key) return result;
-  const labels = selected.map(condition);
-  const texts = [...new Set([background, unrelated, ...labels])];
-  // Only the model identity, user and condition digest survive the call, never a query.
-  const key = (text: string) => createHash("sha256").update(JSON.stringify([
-    selected[0]!.user_id, endpoint.url, endpoint.model, endpoint.dimensions, text,
-  ])).digest("hex");
-  const vectors = new Map<string, Float32Array>();
-  for (const text of texts) {
-    const vector = cache.get(key(text));
-    if (vector) vectors.set(text, vector);
-  }
-  const missing = texts.filter(text => !vectors.has(text));
-  const [q, ...fresh] = await encode(endpoint, [prepareEmbeddingInput(query.slice(0, 1200), "query", endpoint.model), ...missing], fetchImpl);
-  if (!q) return result;
-  missing.forEach((text, i) => vectors.set(text, fresh[i]!));
-  const reference = Math.max(similarity(q, vectors.get(background)!), similarity(q, vectors.get(unrelated)!));
-  for (const [i, entry] of selected.entries()) {
-    const vector = vectors.get(labels[i]!)!;
-    const score = similarity(q, vector);
-    result.set(entry, { similarity: score, margin: score - reference, vector });
-  }
-  for (const [text, vector] of vectors) {
-    const k = key(text);
-    cache.delete(k);
-    cache.set(k, vector);
-    if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
-  }
+  if (!selected.length || !query.trim()) return result;
+  const prompt = prepareEmbeddingInput(query.slice(0, 1200), "query", endpoint.model);
+  const matches = await scoreProfileTargets(selected.map(condition), prompt, selected[0]!.user_id, endpoint, fetchImpl);
+  matches.forEach((match, i) => result.set(selected[i]!, match));
   return result;
 }

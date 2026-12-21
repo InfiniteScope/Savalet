@@ -1,6 +1,7 @@
 import type {
   RejectedProfileTombstone,
   RequestContext,
+  SqliteEmbeddingEndpoint,
   UserProfileCategory,
   UserProfileEntry,
   UserProfileEntryMeta,
@@ -11,6 +12,7 @@ import type {
 import type { LlmGateway } from "@savalet/llm-gateway";
 
 export const PROFILE_USER_MODULE = "@savalet/profile-user";
+export { forProfileTask } from "./semantic.ts";
 import type { ProfileScenario, ScenarioChange } from "./scenarios.ts";
 export type { ProfileScenario, ScenarioChange } from "./scenarios.ts";
 
@@ -67,7 +69,7 @@ export interface UserProfileExportOptions {
   /** Explicit all-scenario export, independent of the selected workspace. */
   all_domains?: boolean;
   /** Internal task lookup only. Never set on an explicit scope request. */
-  scenario_query?: { text: string; fallback: string | null };
+  scenario_query?: { text: string; fallback: string | null; embedding?: SqliteEmbeddingEndpoint | null };
   scope_filter: string[];
   include_drafts?: boolean;
   /** 仅供进程内按任务渲染使用，省去完整 Markdown 构造。 */
@@ -141,6 +143,8 @@ export interface ProfileExtractionOptions {
 }
 
 export interface ProfileSynthesisOptions {
+  /** A quick chat pass has no document snapshot. Preserve existing catalog evidence. */
+  conversations_only?: boolean;
   /** 自动归纳在写入之前重新确认本轮仍获授权。 */
   canLearn?: () => boolean;
   /** 历史会话列表（含用户提问与 Savalet 回复），用于程序化归纳对话偏好、高频主题与协作方式。 */
@@ -154,6 +158,8 @@ export interface ProfileSynthesisOptions {
 }
 
 export interface UserProfileService {
+  /** Drop transient catalog counts when the host stops automatic learning. */
+  clearScenarioCache?(): void;
   listScenarios?(ctx: RequestContext): Promise<ProfileScenario[]>;
   manageScenario?(ctx: RequestContext, change: ScenarioChange): Promise<ProfileScenario[]>;
   /**

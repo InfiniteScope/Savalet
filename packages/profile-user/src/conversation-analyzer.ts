@@ -215,7 +215,7 @@ function* rulesFor(sentence: string): Generator<PreferenceRule> {
 
 // Repeated subjects are observations, never assumed interests. Count independent
 // user sessions, not repeated assistant phrases, evidence titles or tool output.
-function discussionSubjects(text: string): string[] {
+export function discussionSubjects(text: string): string[] {
   const topics = new Set<string>();
   if (text.length > 320 || /[<>{}\x60]|(?:密码|密钥|令牌|手机号|身份证|(?:他|她|客户|同事|朋友)说)/.test(text)) return [];
   const interest = parseInterestStatement(text);

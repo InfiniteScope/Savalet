@@ -6,7 +6,7 @@ import {
 } from "../lib/profile-browser.ts";
 import { ApiError } from "../lib/api.ts";
 import { manualPreference, newManualKey, type PreferenceForm } from "../lib/manual-profile.ts";
-import { ScenarioManager, useScenarios } from "./ProfileScenarios.tsx";
+import { ScenarioManager, ScenarioSuggestions, useScenarios } from "./ProfileScenarios.tsx";
 import "./ProfileView.css";
 import { Markdown } from "./Markdown.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -532,7 +532,7 @@ export function ProfileView({
   const scenes = useScenarios(entries);
   const [sceneTarget, setSceneTarget] = useState<"manage" | "add" | "edit" | null>(null);
   const scopeOptions = useMemo(() => {
-    const seen = new Set(["global"]);
+    const seen = new Set(["global", ...scenes.suggestions.map(item => item.scope)]);
     const options = [{ value: "global", label: en ? "All tasks" : "全局通用" }];
     for (const scene of scenes.items) {
       seen.add(scene.scope);
@@ -554,13 +554,18 @@ export function ProfileView({
       }
     }
     return options;
-  }, [workspaces, entries, en, scenes.items]);
+  }, [workspaces, entries, en, scenes.items, scenes.suggestions]);
   const scopeLabel = (scope: string) => scopeOptions.find(option => option.value === scope)?.label ?? (scope.startsWith("domain:") ? text("历史场景", "Previous scenario") : scope);
 
   const filtering = Boolean(searchQuery.trim() || selectedScope !== "all" || sourceFilter || categoryFilter);
+  const showScenarioSuggestions = scenes.suggestions.length > 0 && !filtering && !exportPreview &&
+    activeTab !== "context" && !editingId;
   const filtered = useMemo(() => {
     const filters = { scope: selectedScope, source: sourceFilter, category: categoryFilter, search: searchQuery };
+    // Global preferences apply everywhere once approved. Pending ones must not
+    // join a scenario's review list or its Select all action.
     const rows = byTab[activeTab].filter(entry =>
+      (activeTab !== "draft" || selectedScope === "all" || entry.scope === selectedScope) &&
       matchesProfileFilter(entry, filters, { en, category: categoryLabel(entry.category), scope: scopeLabel(entry.scope) }));
     if (activeTab === "draft") rows.sort((a, b) =>
       (b.observation_count ?? 1) - (a.observation_count ?? 1) ||
@@ -1456,7 +1461,25 @@ export function ProfileView({
                 </div>
               ) : null}
 
-              {showFirstTip && !composerOpen && (
+              {showScenarioSuggestions && (
+                <ScenarioSuggestions suggestions={scenes.suggestions} en={en}
+                  disabled={loading || synthesizing || reviewingId !== null || formSubmitting}
+                  onDecision={(next, accepted) => {
+                    scenes.replace(next);
+                    if (!accepted) return;
+                    onRefresh();
+                    if (hasText || editingId || scopePicked || formSubmitting) return;
+                    if (accepted.suggestion.drafts) {
+                      pickTab("draft");
+                      handleScopeSelect(accepted.scope);
+                    } else {
+                      openComposerForCategory();
+                      setScopePicked(true);
+                      changeForm({ scope: accepted.scope });
+                    }
+                  }} />
+              )}
+              {showFirstTip && !composerOpen && !showScenarioSuggestions && (
                 <div className="prof-first-tip">
                   <EditIcon width={14} height={14} />
                   <span>{text("有些习惯总要反复交代？写下来，下次优先用。", "Often repeating yourself? Write down a preference to give it priority.")}</span>

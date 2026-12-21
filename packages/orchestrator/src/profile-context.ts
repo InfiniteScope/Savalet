@@ -13,6 +13,7 @@ import {
   extractDomainContextCandidates,
   extractTerminologyCandidates,
   formatPromptProfileSnapshot,
+  forProfileTask,
   declinesTaskProfile,
   selectTaskContext,
   taskSupplementScopes,
@@ -423,9 +424,10 @@ export async function loadOwnerProfileContext(
             .join("\n"),
       },
       async () => {
+        const embedding = forProfileTask(smallTalk || deps.ragConfig?.preference_embedding_enabled === false ? null : deps.profile_embedding);
         const exported = await deps.userProfile!.exportProfile(ctx, {
           scope_filter: scopeFilter,
-          scenario_query: { text: ctx.message, fallback: activeDomain },
+          scenario_query: { text: ctx.message, fallback: activeDomain, embedding },
           include_drafts: false,
           omit_markdown: true,
         });
@@ -434,9 +436,10 @@ export async function loadOwnerProfileContext(
         scopeFilter = exported.scope_filter ?? scopeFilter;
         return selectTaskContext(exported.entries, {
           user_id: ctx.viewer.user_id, query: ctx.message, scopes: scopeFilter,
+          matchedScenarioLabel: exported.matched_scenario ? labels?.[exported.matched_scenario] : undefined,
           domain: activeDomain, small_talk: smallTalk, workspaceScope: resolveWorkspaceScope(ctx), now: deps.now?.(),
           allowTaskContext: !smallTalk,
-        }, deps.ragConfig?.preference_embedding_enabled === false ? null : deps.profile_embedding);
+        }, embedding);
       },
     );
     if (visibleEntries.length === 0) {

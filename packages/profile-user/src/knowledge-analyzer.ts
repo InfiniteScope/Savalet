@@ -67,7 +67,7 @@ const GENERIC_NAMES = new Set([
   "归档", "未分类", "下载", "桌面", "新建文件夹", "个人", "工作", "学习", "笔记", "记录",
 ]);
 
-function topicLabel(raw: string): string | undefined {
+export function topicLabel(raw: string): string | undefined {
   const label = raw.normalize("NFKC").trim().replace(/ +/g, " ");
   if (label.length > 32 || !/^[\p{L}\p{N}][\p{L}\p{M}\p{N} _-]+$/u.test(label) ||
       !/\p{L}.*\p{L}/u.test(label) || !safeSubject(label)) return;
@@ -78,14 +78,14 @@ function topicLabel(raw: string): string | undefined {
   return label;
 }
 
-function normalizePath(raw: string): string | undefined {
+export function normalizePath(raw: string): string | undefined {
   const path = raw.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/+/g, "/");
   if (!path || /^(?:\/|[a-z]:)|(?:^|\/)\.\.(?:\/|$)|\/$|[\x00-\x1f]/i.test(path)) return;
   return path;
 }
 
 /** A directory, structured title or explicit tag is a lead, not a personal interest. */
-function fileLabels(path: string, title?: string, excerpt?: string): string[] {
+export function fileLabels(path: string, title?: string, excerpt?: string): string[] {
   const segments = path.split("/");
   const name = segments.pop()!.replace(/\.[^.]+$/, "");
   const labels = new Map<string, string>();

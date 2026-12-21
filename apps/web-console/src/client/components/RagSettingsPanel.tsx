@@ -228,7 +228,7 @@ export function RagSettingsPanel({
           </div>
 
           {([
-            ["preference_embedding_enabled", "用语义匹配偏好", "使用已配置的本机向量模型，按问题的意思挑选相关偏好。关闭或模型不可用时按规则匹配。"],
+            ["preference_embedding_enabled", "用语义匹配偏好", "使用已配置的本机向量模型，按问题的意思匹配场景和偏好。关闭或模型不可用时，仍按名称、关键词和适用条件匹配。"],
             ["parent_child_enabled", "父子块检索", "先看同一章节或段落组里有哪些线索，再选出具体原文。适合长文档和跨文件对比，无需重新建索引。"],
           ] as const).map(([key, label, description]) => {
             const enabled = retrieval[key] ?? (key === "preference_embedding_enabled");

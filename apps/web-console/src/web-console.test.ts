@@ -22,6 +22,7 @@ import {
   offlineTranslate,
   translationPack,
   patchAdminPlugin,
+  profileScenarios,
   previewLocalAgentInstallApi,
   applyLocalAgentInstallApi,
   testEmbeddingModel,
@@ -1069,6 +1070,39 @@ test("composer bar exposes owner-only knowledge-only strict grounding switch", (
   assert.match(manager, /profileScenarios\(change\)/);
   assert.match(manager, /action: "delete"/);
   assert.match(manager, /action: "update"/);
+});
+
+test("profile scenario proposals stay out of scope pickers until the owner accepts them", async t => {
+  const scope = "domain:s_" + "1".repeat(32);
+  const suggested = { scope, label: "图书借阅", keywords: ["图书馆"], custom: false,
+    suggestion: { conversations: 2, documents: 3, drafts: 1 } };
+  const requests: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "/api/admin/profile/scenarios");
+    assert.equal(init.credentials, "same-origin");
+    if (!init.body) return Response.json({ scenarios: [suggested] });
+    assert.equal(init.method, "POST");
+    requests.push(JSON.parse(String(init.body)));
+    return Response.json({ scenarios: [] });
+  });
+  assert.deepEqual(await profileScenarios(), [suggested]);
+  await profileScenarios({ action: "accept", scope });
+  await profileScenarios({ action: "accept", scope, label: "借阅记录", keywords: ["续借"] });
+  await profileScenarios({ action: "dismiss", scope });
+  assert.deepEqual(requests, [
+    { action: "accept", scope },
+    { action: "accept", scope, label: "借阅记录", keywords: ["续借"] },
+    { action: "dismiss", scope },
+  ]);
+  const scenes = clientSource("components/ProfileScenarios.tsx");
+  assert.match(scenes, /data\.filter\(item => !item\.suggestion\)/);
+  assert.match(scenes, /action: "accept", scope: editing\.scope/);
+  assert.match(scenes, /decide\("dismiss"\)/);
+  assert.match(clientSource("components/HarnessSettingsPanels.tsx"), /scenes\.items/);
+  const view = clientSource("components/ProfileView.tsx");
+  assert.match(view, /ScenarioSuggestions suggestions=\{scenes\.suggestions\}/);
+  assert.match(view, /if \(!accepted\) return;\s*onRefresh\(\)/);
+  assert.match(view, /activeTab !== "draft" \|\| selectedScope === "all" \|\| entry\.scope === selectedScope/);
 });
 
 test("redesigned User Profile workbench exposes 7 categories, terminology builder, inline edit/restore APIs, and calm non-nagging UX", () => {

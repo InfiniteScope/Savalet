@@ -178,6 +178,39 @@ async function postJson(
   });
 }
 
+test("recent owner chats suggest scenarios automatically, with review and durable dismissal over HTTP", async t => {
+  const { base } = await startServer(t, { handler: async () => answer("关于露营和滑雪的建议。") });
+  const endpoint = "/api/admin/profile/scenarios";
+  const headers = { Authorization: "Bearer " + OWNER_TOKEN };
+  type Scene = import("@savalet/contracts").ProfileScenario;
+  const list = async (): Promise<Scene[]> => (await (await fetch(base + endpoint, { headers })).json()).scenarios;
+  for (const [n, message] of ["介绍一下家庭园艺", "讲讲家庭园艺", "介绍一下陶瓷修复", "讲讲陶瓷修复"].entries()) {
+    const res = await postJson(base, "/api/chat", { message, session_id: "topic_" + n }, headers);
+    assert.equal(res.status, 200);
+  }
+  let proposals: Scene[] = [];
+  for (let n = 0; n < 60; n++) {
+    proposals = (await list()).filter(p => p.suggestion);
+    if (proposals.length >= 2) break;
+    await delay(60);
+  }
+  assert.deepEqual(proposals.map(p => p.label).sort(), ["家庭园艺", "陶瓷修复"]);
+  assert.equal(proposals[0]!.suggestion!.conversations, 2);
+  const scope = proposals[0]!.scope;
+  const accept = { action: "accept", scope };
+  assert.equal((await postJson(base, endpoint, accept)).status, 403);
+  assert.equal((await postJson(base, endpoint, { ...accept, keywords: "bad" }, headers)).status, 400);
+  assert.equal((await postJson(base, endpoint, accept, headers)).status, 200);
+  assert.equal((await postJson(base, endpoint, accept, headers)).status, 400);
+  assert.equal((await postJson(base, endpoint, { action: "dismiss", scope: proposals[1]!.scope }, headers)).status, 200);
+  assert.equal((await postJson(base, "/api/admin/profile/synthesize", {}, headers)).status, 200);
+  const settled = await list();
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0]!.scope, scope);
+  assert.equal(settled[0]!.custom, true);
+  assert.equal(settled[0]!.suggestion, undefined);
+});
+
 test("profile scenarios are owner-managed and context packs expose labels only for included preferences", async t => {
   const { base } = await startServer(t);
   const endpoint = "/api/admin/profile/scenarios";

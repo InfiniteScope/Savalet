@@ -254,7 +254,7 @@ async function compileProfileMarkdown(
   const focus = domainFilter && domainFilter !== "global" ? "domain:" + domainFilter : undefined;
   const scenarios = await profileUser?.listScenarios?.(ctx);
   const brief = buildAgentProfileBrief({
-    scenario_labels: Object.fromEntries((scenarios ?? []).map(s => [s.scope, s.label])),
+    scenario_labels: Object.fromEntries((scenarios ?? []).filter(s => !s.suggestion).map(s => [s.scope, s.label])),
     user_id: ctx.viewer.user_id,
     exported_at: nowIso,
     scope_filter: focus ? ["global", focus] : ["global"],

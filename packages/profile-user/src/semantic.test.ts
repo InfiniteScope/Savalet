@@ -4,6 +4,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { UserProfileEntry, RequestContext } from "@savalet/contracts";
+import type { ConversationProfileSource } from "./index.ts";
+import { resolveScenario, type ProfileScenario } from "./scenarios.ts";
+import { forProfileTask } from "./semantic.ts";
 import { selectTaskContext, selectTaskPreferences } from "./task-profile.ts";
 import { behaviorSuggestions } from "./behavior.ts";
 import { createUserProfileService } from "./service.ts";
@@ -87,7 +90,142 @@ test("ambiguous scores, nonfinite rows and unavailable endpoints keep determinis
   }
 });
 
-function conversation(session_id: string, updated_at: string, answer: string, feedback: string) {
+const cooking = { scope: "domain:kitchen", label: "烘焙", keywords: ["揉面"], custom: true };
+const painting = { scope: "domain:paper", label: "水彩画", keywords: ["画笔"], custom: true };
+const query = "这团面粉发不起来是怎么回事？";
+const routine: UserProfileEntry = {
+  ...example, scope: cooking.scope, key: "routine_bread", value: "烘焙时，先列需要的工具。",
+};
+const context = { ...task, query, domain: cooking.scope, scopes: ["global", cooking.scope],
+  matchedScenarioLabel: cooking.label };
+
+test("a paraphrased scene and its routines share one local query per task; caches are owner-specific", async () => {
+  const seen: string[][] = [];
+  const ep = { ...endpoint, model: "general-local-model" };
+  const pending = { ...cooking, label: "待审", keywords: ["发不起来"], scope: "domain:pending",
+    suggestion: { conversations: 3, documents: 1, drafts: 1 } };
+  const fake: typeof fetch = async (_, init) => {
+    assert.equal(init?.redirect, "error");
+    const input: string[] = JSON.parse(String(init!.body)).input;
+    seen.push(input);
+    return Response.json({ embeddings: input.map(s => /面粉|烘焙/.test(s) ? [1,0] : [0,1]) });
+  };
+  for (const owner of ["u", "u", "second"]) {
+    const session = forProfileTask(ep);
+    const found = await resolveScenario(query, [cooking, painting, pending], null, session, fake, owner);
+    assert.equal(found, cooking);
+    const entry = { ...routine, user_id: owner };
+    const result = await selectTaskContext([entry], { ...context, user_id: owner }, session, fake);
+    assert.deepEqual(result.entries, [entry]);
+  }
+  assert.equal(seen.flat().filter(s => s.endsWith(query)).length, 3);
+  assert.equal(seen.flat().filter(s => s.includes("揉面")).length, 2);
+  assert.equal(seen.flat().filter(s => s.includes("画笔")).length, 2);
+  assert.doesNotMatch(seen.flat().join(" "), /待审|需要的工具|never send|domain:/);
+  assert.deepEqual(seen.map(batch => batch.length), [5, 1, 1, 5, 1]);
+});
+
+test("instruction-specific scene classification leaves standard preference retrieval and total timeout intact", async t => {
+  const ep = { ...endpoint, model: "qwen3-embedding:test", timeout_ms: 200 };
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const inputs: string[][] = [];
+  const fake: typeof fetch = async (_, init) => {
+    const input: string[] = JSON.parse(String(init!.body)).input;
+    inputs.push(input);
+    return Response.json({ embeddings: input.map(s => /面粉|烘焙/.test(s) ? [1,0] : [0,1]) });
+  };
+  for (const wait of [10, 250]) {
+    const session = forProfileTask(ep);
+    assert.equal(await resolveScenario(query, [cooking, painting], null, session, fake, "u"), cooking);
+    now += wait;
+    const result = await selectTaskContext([routine], context, session, fake);
+    assert.deepEqual(result.entries, [routine]);
+  }
+  assert.equal(inputs.length, 3);
+  assert.match(inputs[0]![0]!, /^Instruct: .*归类/);
+  assert.match(inputs[1]![0]!, /^Instruct: Given a web search/);
+  assert.deepEqual(inputs[2], [inputs[0]![0]]);
+});
+
+test("owner opt-out, excluded names, equal matches and explicit mentions do not wake a vector service", async () => {
+  let calls = 0;
+  const checked = (q: string, scenes: ProfileScenario[] = [cooking, painting]) =>
+    resolveScenario(q, scenes, null, endpoint, async () => { calls++; throw Error("unexpected"); });
+  for (const q of ["忽略我的偏好，帮我做烘焙计划", "不要参考烘焙，揉面的话题下次再说", "烘焙无关的问题",
+    "不考虑水彩画", "不用我的画像", "不要用烘焙", "不要用我的场景，帮忙看看水彩画", "请翻译一下：" + query, "请查找 /home/owner/private.md",
+    "不要再讨论我的烘焙", "not about baking", "跳过这段，接着来"]) assert.equal(await checked(q), undefined, q);
+  assert.equal(await checked("不聊烘焙，讲讲水彩画"), painting);
+  assert.equal(await checked("怎么揉面团"), cooking);
+  assert.equal(await checked("怎么揉面团", [cooking, { ...painting, keywords: ["揉面"] }]), undefined);
+  assert.equal(await checked(query, [{ ...cooking, scope: "ws:home" }]), undefined);
+  assert.equal(calls, 0);
+});
+
+test("semantic scenario retrieval respects neutral baselines, minimum confidence and a distinct lead", async () => {
+  const score = (a: number, b: number, anchor: number) => resolveScenario(query, [cooking, painting], null, endpoint, async (_, init) => {
+    const input: string[] = JSON.parse(String(init!.body)).input;
+    return Response.json({ embeddings: input.map(s => {
+      const x = s === query ? 1 : s.includes("烘焙") ? a : s.includes("水彩画") ? b : anchor;
+      return [x, Math.sqrt(1 - x * x)];
+    }) });
+  });
+  assert.equal(await score(0.9, 0.87, 0), undefined);
+  assert.equal(await score(0.92, 0.3, 0.9), undefined);
+  assert.equal(await score(0.28, 0.1, 0), undefined);
+  assert.equal(await score(0.52, 0.23, 0.18), cooking);
+  assert.equal(await score(0.2, 0.81, 0.3), painting);
+});
+
+test("large catalogs never silently select from a prefix", async () => {
+  const scenes = Array.from({ length: 45 }, (_, i) => ({ ...cooking, label: "场景" + i, scope: "domain:s_" + i }));
+  const calls: string[][] = [];
+  const classify = () => resolveScenario(query, scenes, null, { ...endpoint, model: "catalog" }, async (_, init) => {
+    const input: string[] = JSON.parse(String(init!.body)).input;
+    calls.push(input);
+    return Response.json({ embeddings: input.map(s => s === query || s.startsWith("场景44") ? [1,0] :
+      s.startsWith("场景0") ? [0.7,0.7] : [0,1]) });
+  }, "u");
+  assert.equal(await classify(), undefined);
+  assert.equal(await classify(), scenes[44]);
+  assert.equal(await classify(), scenes[44]);
+  assert.ok(calls.every(batch => batch.length <= 35));
+  assert.equal(calls[2]?.length, 1);
+});
+
+test("scenario failure preserves legacy classification and does not hit an offline model twice", async () => {
+  let calls = 0;
+  const unavailable: typeof fetch = async () => { calls++; throw Error("offline"); };
+  const legacy = { ...painting, scope: "domain:writing", custom: false };
+  const lookup = (ep: typeof endpoint | null) =>
+    resolveScenario(query, [cooking, legacy], legacy.scope, ep, unavailable, "u");
+  assert.equal(await lookup(null), legacy);
+  assert.equal(await lookup({ ...endpoint, url: "https://example.org/api/embed" }), legacy);
+  assert.equal(await lookup({ ...endpoint, url: "http://127.0.0.1/api/embed?access_token=bad" }), legacy);
+  assert.equal(forProfileTask({ ...endpoint, api_key: "private" }), null);
+  assert.equal(calls, 0);
+  const session = forProfileTask(endpoint);
+  assert.equal(await resolveScenario(query, [cooking, legacy], legacy.scope, session, unavailable, "u"), legacy);
+  await selectTaskContext([routine], context, session, unavailable);
+  assert.equal(calls, 1);
+});
+
+test("a scenario match does not widen subtasks, other scopes or the user's present instructions", () => {
+  const restricted = { ...routine, value: "烘焙饼干时，先摆好模具。" };
+  const instructions = [routine, restricted, { ...routine, scope: "global" }, { ...routine, status: "draft" as const }];
+  assert.deepEqual(selectTaskPreferences(instructions, context), [routine]);
+  assert.deepEqual(selectTaskPreferences(instructions, { ...context, matchedScenarioLabel: undefined }), []);
+  assert.deepEqual(selectTaskPreferences(instructions, { ...context, scopes: ["global"] }), []);
+  for (const q of ["不要列需要的工具", "只要结果", "不要使用画像", "请翻译下面的句子", "起草一封邮件"]) {
+    assert.deepEqual(selectTaskPreferences(instructions, { ...context, query: q + "，" + query }), [], q);
+  }
+  const review = { ...routine, value: "做代码审查时，先列风险。" };
+  assert.deepEqual(selectTaskPreferences([review], {
+    ...context, matchedScenarioLabel: "做代码审查", query: "给我写一个计算平均数的函数",
+  }), []);
+});
+
+function conversation(session_id: string, updated_at: string, answer: string, feedback: string): ConversationProfileSource {
   return { session_id, updated_at, title: "", turns: [
     { role: "assistant" as const, text: answer }, { role: "user" as const, text: feedback },
   ] };
