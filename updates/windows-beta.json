@@ -1,11 +1,11 @@
 {
-    "version":  "0.2.1",
-    "notes":  "Savalet 0.2.1 Beta · 修复部分 Windows 安装后启动失败、文档读取与跨年检索偏差、DSH 配置误报。新增本机图片文字识别，改善外部 Agent 查询资料和采用偏好的效果。升级前请备份数据。",
-    "pub_date":  "2026-12-20T16:16:15Z",
+    "version":  "0.2.2",
+    "notes":  "Savalet 0.2.2 Beta 会根据近期对话和私有资料建议个人场景，采纳后仍可逐条审核偏好。可按客户端开启外部 Agent 对话学习，默认关闭。内置对话与 MCP 可用本机向量模型匹配场景和偏好。新增可选的父子块检索、Work 技能导入和只读 MCP 工具接入。修复部分安装版的配置解析问题。升级前建议在设置的存储与数据中创建备份。",
+    "pub_date":  "2026-12-21T10:56:26Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhck9Ibk5MQWg1eERUeVZ4cXZRaXFyeUxIT1ZCcFFwVVJyT2FIMWhjc3ZWUjFzZzk3YTlxazhjRXRDNDE0eHkvOW0yVzlFK0JLYWJTaTd2TXB5UjJBdVFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzgzMzc1CWZpbGU6U2F2YWxldF8wLjIuMV94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjEKakltY2NpTDR0TDNVL3M3QVNOVWJFQ0Fadko3UkFmZXZxVXJta2Z4V29GZmRjM0tHWlkyTENabkk4Y3FTb2d3VHB4S04zSWQzZUtnNStpOENoRjBJQmc9PQo=",
-                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.1/Savalet_0.2.1_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhck5HN0FPSkl4QnZiK2FkMm9iRGR0TXF3TUIremtqZG83cDh2YUdibVBQWEE0OHB6U1lyYkpYZFlYOWR6RkxuU0wzRzdiM2ZpNEUxcElva0h3TUI2a0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODUwNTg2CWZpbGU6U2F2YWxldF8wLjIuMl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjIKV1YwRS8rdWFjRldEN1lNRlRDeHRjejY5UHg3dnRpNTRCS2ZHWjROTzJWNGtaeWxKZnF1TFdNYjVaOVBMWkRPWHlqd25DR1M1VEdHdlQ5WmI1eXdJQ2c9PQo=",
+                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.2/Savalet_0.2.2_x64-setup.exe"
                                          }
                   }
 }
