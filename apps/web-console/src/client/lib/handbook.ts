@@ -112,8 +112,8 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
           "Open Connections and pick a trusted client. Expand the list if it is missing, or copy the setup prompt to your agent. For Marvis, import the skill or configure MCP manually."),
         t("选择「只读偏好」或「知识库与工具」。想让 Agent 提交待审建议，选「偏好建议」。先预览配置，再确认接入。",
           "Choose read-only preferences, library access, or preference feedback for review. Preview the changes and confirm."),
-        t("展开「从本机 Agent 对话学习偏好」，逐个开启客户端。默认只整理新消息。「近 7 天」会自动保存，只影响之后开启的客户端。到「用户画像 → 待审建议」审核。",
-          "Enable local conversation learning per client. It starts with new messages. The 7-day option saves automatically and applies only to clients you enable later. Review suggestions in Profile."),
+        t("展开「从本机 Agent 对话学习偏好」，逐个开启客户端。默认只整理新消息。「近 7 天」会自动保存，只影响之后开启的客户端。已开启的可单独选「补读近 7 天」。若 Codex 只读到部分记录，可展开「检查长对话」。点「查看待审建议」核对结果。",
+          "Enable local learning per client. The 7-day default autosaves and applies to future grants. To add older messages for an existing client, choose Read the last 7 days. For partial Codex results, open Check longer conversations. Select Review suggestions to check drafts."),
         t("重启客户端并新建对话，问「按我的习惯总结上次评审」。检查工具调用是否有 Savalet。远程模型可能收到查询结果。",
           "Restart the client and ask in a new chat, “Summarize the last review in my usual style.” Check for a Savalet tool call. Remote models may receive the results."),
       ] : [

@@ -18,6 +18,8 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
   const [confirm, setConfirm] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -25,21 +27,30 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
       try {
         const { tasks } = await listWorkTasks(session);
         if (disposed) return;
+        setOffline(false);
         setTasks(tasks);
+        setConfirm(id => tasks.some(item => item.id === id && item.can_rollback) ? id : "");
         if (streamingWork || tasks.some(item => ["running", "verifying", "rolling_back"].includes(item.stage))) {
           timer = setTimeout(update, 2200);
         }
       } catch {
-        if (!disposed) setTasks([]);
+        if (!disposed) {
+          setOffline(true);
+          setConfirm("");
+        }
       }
     };
     if (!saving) void update();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [session, busy, streamingWork, saving]);
+  }, [session, busy, streamingWork, saving, retry]);
 
   const task = tasks.find(item => item.id === selected) ?? tasks[0];
   const tr = (zh: string, en: string) => english ? en : zh;
-  if (!task) return null;
+  const failure = offline && <div className="work-task-actions" role="alert">
+    {tr("任务进度未能刷新。", "Could not refresh tasks.")}
+    <button type="button" className="v2-ghost-pill" onClick={() => setRetry(n => n + 1)}>{tr("重试", "Retry")}</button>
+  </div>;
+  if (!task) return failure ? <div className="work-tasks">{failure}</div> : null;
   const status = {
     running: tr("进行中", "Running"), paused: tr("已暂停", "Paused"), completed: tr("已完成", "Done"),
     approval: tr("待确认", "Approval needed"), verifying: tr("核对中", "Verifying"),
@@ -69,12 +80,16 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
   const undo = async () => {
     setSaving(true);
     setError(false);
-    try { await rollbackWorkTask(task); }
+    try {
+      const result = await rollbackWorkTask(task);
+      setTasks(old => old.map(item => item.id === task.id ? result.task : item));
+    }
     catch { setError(true); }
     finally { setConfirm(""); setSaving(false); }
   };
   return (
     <div className="work-tasks">
+      {failure}
       <details onToggle={event => { if (!event.currentTarget.open) setConfirm(""); }}>
         <summary>
           <strong>{tr("任务", "Task")} · {status[task.stage]}</strong>
@@ -107,14 +122,14 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
           {confirm === task.id && <p>{tr("恢复到任务开始前的内容，新建文件将改名保留。", "Restore original contents and keep new files as backups.")}</p>}
           <div className="work-task-actions">
             {task.can_resume && !confirm && (
-              <button type="button" disabled={busy || saving || !!blocked} onClick={() => { setError(false); resume(task); }}>
+              <button type="button" disabled={offline || busy || saving || !!blocked} onClick={() => { setError(false); resume(task); }}>
                 {task.requires_auto ? tr("恢复并续做", "Restore and resume") : tr("断点续做", "Resume")}
               </button>
             )}
             {task.can_rollback && (confirm === task.id ? <>
-              <button type="button" disabled={busy || saving} onClick={() => void undo()}>{tr("确认回滚", "Confirm rollback")}</button>
+              <button type="button" disabled={offline || busy || saving} onClick={() => void undo()}>{tr("确认回滚", "Confirm rollback")}</button>
               <button type="button" disabled={saving} onClick={() => setConfirm("")}>{tr("取消", "Cancel")}</button>
-            </> : <button type="button" disabled={busy || saving} onClick={() => setConfirm(task.id)}>{tr("回滚", "Roll back")}</button>)}
+            </> : <button type="button" disabled={offline || busy || saving} onClick={() => setConfirm(task.id)}>{tr("回滚", "Roll back")}</button>)}
           </div>
         </div>
       </details>

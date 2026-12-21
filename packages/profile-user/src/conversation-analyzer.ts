@@ -451,6 +451,7 @@ export function extractCanonicalDialogueDrafts(
   conversation: string,
   contextText = "",
   isFollowUp = false,
+  options: { allowFreeform?: boolean } = {},
 ): ProgrammaticCandidate[] {
   if (isTemporaryPreference(conversation) || excludedFeedback(conversation) || repeatsPriorChoice(conversation)) return [];
   const personal = parsePersonalStatement(conversation);
@@ -515,6 +516,7 @@ export function extractCanonicalDialogueDrafts(
 
     // 兜底：若用户明确提出了未命中预设词条的回答调整或第一人称偏好，归纳为规范语义键并归入对应领域
     if (
+      options.allowFreeform !== false &&
       !matchedRule &&
       !alreadySpecialized &&
       (strongDirectiveRe.test(sentence) || (isFollowUp && isFollowUpStyleAdjustment(sentence)))

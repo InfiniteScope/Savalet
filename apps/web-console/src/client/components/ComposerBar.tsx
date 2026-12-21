@@ -46,6 +46,7 @@ export interface ComposerBarProps {
   modelRegistry: ModelRegistrySnapshot | null;
   needsModel: boolean;
   modelOverride: ChatModelOverride;
+  savingModel: boolean;
   onModelOverrideChange: (mode: ChatModelOverride) => void;
   onToggleSmartRouting: (enabled: boolean) => void;
   onToggleModelFavorite: (modelId: string, favorite: boolean) => void;
@@ -101,6 +102,7 @@ export function ComposerBar({
   modelRegistry,
   needsModel,
   modelOverride,
+  savingModel,
   onModelOverrideChange,
   onToggleSmartRouting,
   onToggleModelFavorite,
@@ -332,7 +334,7 @@ export function ComposerBar({
                       aria-expanded={needsModel ? undefined : openMenu === "model"}
                       onClick={() => needsModel ? onOpenModelSettings() : setOpenMenu(openMenu === "model" ? null : "model")}
                     >
-                      <span>{resolvedModelLabel}</span>
+                      <span aria-live="polite">{savingModel ? (en ? "Saving…" : "保存中…") : resolvedModelLabel}</span>
                       {!needsModel && <ChevronDownIcon width={13} height={13} />}
                     </button>
                     {openMenu === "model" ? (
@@ -341,6 +343,7 @@ export function ComposerBar({
                         models={modelRegistry?.llm_models ?? []}
                         routing={routing}
                         modelOverride={modelOverride}
+                        saving={savingModel}
                         onSelectModel={(modelId) => onModelOverrideChange(modelId)}
                         onToggleSmartRouting={(enabled) => onToggleSmartRouting(enabled)}
                         onToggleFavorite={(modelId, fav) => onToggleModelFavorite(modelId, fav)}
@@ -508,7 +511,7 @@ export function ComposerBar({
                   type="submit"
                   className="v2-send-btn"
                   title={sendShortcut}
-                  disabled={input.trim().length === 0 || uploadingAttachment}
+                  disabled={!input.trim() || uploadingAttachment || savingModel || attachingWorkspace || compacting}
                 >
                   <span>{t(language, "composer.send")}</span>
                   <ArrowUpIcon width={14} height={14} />

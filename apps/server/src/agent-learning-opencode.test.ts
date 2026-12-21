@@ -24,7 +24,10 @@ const modern = `
 `;
 const time = Date.now() - 5000;
 const excluded = "以后叫我不该出现";
-type Result = { sessions: ConversationProfileSource[]; fingerprint?: string; unchanged?: boolean; error?: string };
+type Result = {
+  sessions: ConversationProfileSource[]; fingerprint?: string; unchanged?: boolean; error?: string;
+  stats: { sessions: number; messages: number; limited: boolean; invalid?: true };
+};
 
 function fixture(t: TestContext, schema: string, insert: (db: DatabaseSync) => void) {
   const home = mkdtempSync(join(tmpdir(), "savalet-opencode-"));
@@ -32,7 +35,7 @@ function fixture(t: TestContext, schema: string, insert: (db: DatabaseSync) => v
   const path = join(home, ".local", "share", "opencode", "opencode.db");
   mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
-  try { db.exec(schema); insert(db); } finally { db.close(); }
+  try { db.exec("BEGIN;" + schema); insert(db); db.exec("COMMIT"); } finally { db.close(); }
   const initial = readFileSync(path);
   return async (prior?: string) => {
     const worker = new Worker(new URL("./agent-learning-worker.mjs", import.meta.url), {
@@ -83,12 +86,82 @@ test("OpenCode v2 uses only fresh root messages and the final reply, even alongs
   });
   const result = await read();
   assert.equal(result.sessions.length, 1);
+  assert.deepEqual(result.stats, { sessions: 1, messages: 2, limited: false });
   assert.match(result.sessions[0]!.session_id, /^[a-f0-9]{64}$/);
   assert.deepEqual(result.sessions[0]!.turns.map(t => [t.role, t.text]), [
     ["user", "以后叫我青山"], ["assistant", "第一步 打开\n第二步 选择"], ["user", "照着步骤跑通了，以后就这样。"],
   ]);
   assert.deepEqual(localSuggestions(result.sessions).map(c => c.key).sort(), ["behavior_steps", "preferred_address"]);
   assert.equal((await read(result.fingerprint)).unchanged, true);
+});
+
+test("OpenCode counts one-turn sessions even without feedback, but never treats failed legacy replies as evidence", async t => {
+  const read = fixture(t, modern, db => {
+    const session = db.prepare("INSERT INTO session_v2 VALUES (?,NULL,NULL)");
+    const message = db.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)");
+    for (let i = 0; i < 30; i++) {
+      const id = "single" + i;
+      session.run(id);
+      message.run(id, id, "user", 1, time, JSON.stringify({ text: "修复这里的报错", files: [] }));
+      message.run(id + "reply", id, "assistant", 2, time, JSON.stringify({ finish: "stop" }));
+      message.run(id + "idle", id, "idle", 3, time, "{}");
+    }
+  });
+  const result = await read();
+  assert.deepEqual(result.stats, { sessions: 30, messages: 30, limited: false, distinct_messages: 1 });
+  assert.deepEqual(localSuggestions(result.sessions), []);
+  assert.ok(result.sessions.every(s => s.turns.length === 1 && s.turns[0]!.role === "user"));
+  const old = fixture(t, legacy, db => {
+    db.prepare("INSERT INTO message VALUES(?,?,?,?)").run("a", "root", time, JSON.stringify({ role: "assistant", finish: "error" }));
+    db.prepare("INSERT INTO part VALUES(?,?,?,?)").run("p", "root", "a", JSON.stringify({ type: "text", text: excluded }));
+    legacyUser(db, "b", "以后就这样。");
+  });
+  assert.doesNotMatch(JSON.stringify(await old()), /不该出现/);
+});
+
+test("OpenCode excludes vetoed conversations and surfaces row and turn limits without leaking refused text", async t => {
+  const read = fixture(t, modern, db => {
+    db.exec("INSERT INTO session_v2 VALUES ('private',NULL,NULL)");
+    const message = db.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)");
+    message.run("initial", "private", "user", 1, time, JSON.stringify({ text: excluded }));
+    message.run("refusal", "private", "user", 2, time, JSON.stringify({ text: "不要记录这段对话。", files: [{ type: "file" }] }));
+    for (let i = 0; i < 382; i++) {
+      message.run(String(i), "root", "user", i, time, JSON.stringify({ text: "普通提问" + i }));
+    }
+  });
+  const result = await read();
+  assert.deepEqual(result.stats, { sessions: 1, messages: 48, limited: true });
+  assert.equal(result.sessions[0]!.turns.at(-1)!.text, "普通提问381");
+  assert.doesNotMatch(JSON.stringify(result), /不该出现|不要记录/);
+});
+
+test("legacy OpenCode honors typed opt-outs alongside attachments but never learns from mixed messages", async t => {
+  for (const mixed of ["不要记录这段对话。", "以后叫我小林。"]) {
+    const read = fixture(t, legacy, db => {
+      legacyUser(db, "before", "以后叫我青山。");
+      legacyUser(db, "mixed", mixed);
+      db.prepare("INSERT INTO part VALUES(?,?,?,?)").run("file", "root", "mixed", JSON.stringify({ type: "file", text: excluded }));
+    });
+    const result = await read();
+    assert.deepEqual(result.sessions.flatMap(s => s.turns.map(t => t.text)), mixed.startsWith("不要") ? [] : ["以后叫我青山。"]);
+  }
+});
+
+test("OpenCode discards a thread if an attachment pushes a possible refusal beyond the SQL read limit", async t => {
+  const read = fixture(t, modern, db => {
+    db.exec("INSERT INTO session_v2 VALUES ('other',NULL,NULL)");
+    const message = db.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)");
+    message.run("before", "root", "user", 1, time, JSON.stringify({ text: excluded }));
+    message.run("refusal", "root", "user", 2, time, JSON.stringify({
+      text: "不要学习这段对话。", files: [{ type: "file", url: "a".repeat(18000) }],
+    }));
+    message.run("after", "root", "user", 3, time, JSON.stringify({ text: excluded }));
+    message.run("ok", "other", "user", 1, time, JSON.stringify({ text: "普通提问" }));
+  });
+  const result = await read();
+  assert.deepEqual(result.stats, { sessions: 1, messages: 1, limited: true, invalid: true });
+  assert.deepEqual(result.sessions[0]!.turns.map(t => t.text), ["普通提问"]);
+  assert.doesNotMatch(JSON.stringify(result), /不该出现|不要学习/);
 });
 
 test("OpenCode ignores mismatched sessions in both layouts and tool or failed replies cannot corroborate adoption", async t => {

@@ -14,15 +14,19 @@ export function useDesktopShell(
   const [asking, setAsking] = useState(false);
   const [failed, setFailed] = useState(false);
   const handleOpen = useRef(onOpen);
+  // Host events can arrive before an earlier connect or preference response.
+  const revision = useRef(0);
   handleOpen.current = onOpen;
   const refresh = useCallback(async () => {
+    const request = ++revision.current;
     try {
       const next = await desktopShell({ action: "connect", english, dark });
+      if (request !== revision.current) return;
       setState(next);
       setAsking(next.asking);
       setFailed(false);
     } catch {
-      setFailed(true);
+      if (request === revision.current) setFailed(true);
     }
   }, [english, dark]);
 
@@ -30,8 +34,10 @@ export function useDesktopShell(
     if (!active) return;
     function receive(event: Event) {
       const data = (event as CustomEvent<DesktopShellEvent>).detail;
+      if (data?.action === "closing" || data?.action === "changed") revision.current++;
       if (data?.action === "closing") setAsking(true);
       if (data?.action === "changed") {
+        setFailed(false);
         setState(data.state);
         setAsking(data.state.asking);
       }
@@ -40,13 +46,17 @@ export function useDesktopShell(
     window.addEventListener("savalet:shell", receive);
     const timer = window.setTimeout(() => void refresh(), 0);
     return () => {
+      revision.current++;
       window.clearTimeout(timer);
       window.removeEventListener("savalet:shell", receive);
     };
   }, [active, refresh]);
 
   const send = async (command: DesktopShellRequest) => {
+    const request = ++revision.current;
     const next = await desktopShell(command);
+    if (request !== revision.current) return;
+    setFailed(false);
     setState(next);
     setAsking(next.asking);
   };
@@ -130,7 +140,7 @@ export function DesktopPreferences({ shell, openPlugins }: { shell: DesktopContr
     ["space", en ? "Space" : "空格"], ["j", "J"], ["off", en ? "Off" : "关闭"],
   ];
   return (
-    <section className="v2-st-section sv-desktop-prefs">
+    <section className="v2-st-section sv-desktop-prefs" data-settings-draft={pending ? "saving" : undefined}>
       <div className="v2-st-section-head"><h4>{en ? "Desktop" : "桌面与后台"}</h4></div>
       <div className="v2-setting-row" data-setting="closeMode">
         <div className="v2-setting-info">

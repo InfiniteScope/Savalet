@@ -1,6 +1,16 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { findService, providers, serviceSelection, singleModel } from "./model-services.ts";
+import { findService, providers, sameService, serviceSelection, singleModel } from "./model-services.ts";
+
+test("stored key hints only appear for a valid matching service origin", () => {
+  const saved = "https://service.example/v1";
+  assert.equal(sameService(saved, "https://SERVICE.example:443/v2"), true);
+  for (const next of ["", "file:///service", "https://name@service.example", "http://service.example",
+    "https://service.example:444", "https://other.example"]) {
+    assert.equal(sameService(saved, next), false);
+  }
+  assert.equal(sameService("", ""), false);
+});
 
 test("new forms have no selected provider, while custom endpoints and offline retrieval remain distinct", () => {
   for (const kind of ["llm", "embedding", "rerank"] as const) {

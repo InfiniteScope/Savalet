@@ -15,7 +15,10 @@ const id = "c013e6cb-a3c7-40ef-b024-5f2027cbf894";
 const user = "我写周报时喜欢先放关键数据。";
 const answer = "先列数据，再列进度。";
 const noise = "以后叫我误收";
-type ReadResult = { error?: string; sessions: ConversationProfileSource[]; fingerprint?: string; bytes?: number };
+type ReadResult = {
+  error?: string; sessions: ConversationProfileSource[]; fingerprint?: string; bytes?: number;
+  stats: { sessions: number; messages: number; limited: boolean; invalid?: true }; unchanged?: boolean;
+};
 
 // Exercise the real directory traversal, consent cutoff, reader and suggestion
 // pipeline. No transcripts or settings from the account running tests are used.
@@ -63,18 +66,179 @@ function fixture(t: TestContext, client: string) {
     t.after(async () => { await worker.terminate(); });
     await once(worker, "message"); // empty startup batch
     let prior: string | undefined;
-    return async function scan(path?: string[]) {
-      worker.postMessage([{ client, since: now - 60_000, prior, paths: path && [path] }]);
+    return async function scan(path?: string[], deep?: boolean) {
+      worker.postMessage([{ client, since: now - 60_000, prior, paths: path && [path], deep }]);
       const [result] = await once(worker, "message") as [ReadResult];
       await once(worker, "message"); // batch complete
       assert.equal(result.error, undefined);
       assert.ok(!JSON.stringify(result).includes(noise));
-      prior = result.fingerprint;
+      if (result.fingerprint) prior = result.fingerprint;
       return result;
     };
   }
-  return { put, read, accepts, reuse };
+  return { home, put, read, accepts, reuse };
 }
+
+const day = new Date(now);
+const dir = [day.getFullYear(), day.getMonth() + 1, day.getDate()].map(part => String(part).padStart(2, "0")).join("/");
+const rollout = ".codex/sessions/" + dir + "/rollout-test.jsonl";
+const codex = { type: "session_meta", payload: { id, source: "vscode", thread_source: "user" } };
+const completed = (text: string, ...blocks: object[]) => ({
+  type: "event_msg", timestamp: stamp, payload: { thread_id: id, completed_at_ms: now, type: "item_completed",
+    item: { type: "UserMessage", content: [{ type: "text", text }, ...blocks] } },
+});
+const media = (size: number) => ({ type: "response_item", payload: {
+  type: "message", role: "user", content: [{ type: "input_image", image_url: "a".repeat(size) }], text: noise,
+} });
+
+test("Codex keeps independent typed text with images and excludes replay, synthetic blocks, mentions and tools", async t => {
+  const { put, reuse } = fixture(t, "codex");
+  const scan = await reuse();
+  const image = { type: "local_image", path: noise, text: noise };
+  const old = { type: "event_msg", timestamp: stamp, payload: { type: "user_message", message: answer, local_images: [noise] } };
+  const bad = completed(noise);
+  const rows = [
+    codex, completed(user, image, { type: "image", url: noise }), old,
+    { ...bad, timestamp: past },
+    { ...bad, payload: { ...bad.payload, thread_id: "child" } },
+    { ...bad, payload: { ...bad.payload, completed_at_ms: now - 86_400_000 } },
+    { ...old, payload: { ...old.payload, text_elements: [{}], message: noise } },
+    { ...bad, payload: { ...bad.payload, item: { ...bad.payload.item, synthetic: true } } },
+    completed(noise, { type: "text", synthetic: true, text: noise }),
+    completed(noise, { type: "tool_result", text: noise }), completed(noise, { type: "skill" }), media(2048),
+  ];
+  put(rollout, rows);
+  for (const deep of [false, true]) {
+    const result = await scan(undefined, deep);
+    assert.deepEqual(result.stats, { sessions: 1, messages: 2, limited: false });
+    assert.deepEqual(result.sessions[0]!.turns.filter(t => t.text).map(t => t.text), [user, answer]);
+  }
+  put(rollout, [...rows, completed("不要记录这段对话。", image)]);
+  assert.deepEqual((await scan()).sessions, []);
+});
+
+test("Codex manual reconciliation handles split UTF-8 and truncation, rejects an oversized user event or a second header", async t => {
+  const { put, reuse } = fixture(t, "codex");
+  const scan = await reuse();
+  const offset = Buffer.from(JSON.stringify(completed(user))).indexOf(user);
+  // The first byte of the first Chinese character lands at the end of a chunk.
+  const padding = 1024 ** 2 - Buffer.byteLength(JSON.stringify(media(0))) - offset - 2;
+  const file = put(rollout, [codex, media(padding), completed(user)]);
+  const deep = await scan(undefined, true);
+  assert.deepEqual(deep.sessions[0]!.turns.map(t => t.text), [user]);
+  appendFileSync(file, JSON.stringify(completed("a".repeat(70000) + "。不要记录这段对话。")) + "\n");
+  const unsafe = await scan(undefined, true);
+  assert.deepEqual(unsafe.stats, { sessions: 0, messages: 0, limited: true });
+  put(rollout, [codex, completed(user), { ...codex, payload: { source: { subagent: {} } } }, completed(noise)]);
+  assert.deepEqual((await scan(undefined, true)).sessions, []);
+  put(rollout, [codex, ...Array.from({ length: 260 }, (_, i) => completed(user + i))]);
+  const fresh = await scan(undefined, true);
+  assert.deepEqual(fresh.stats, { sessions: 1, messages: 256, limited: true });
+  assert.equal(fresh.sessions[0]!.turns[0]!.text, user + "4");
+});
+
+test("Codex streams whole rows between images and respects a refusal in the middle", async t => {
+  const { put, reuse } = fixture(t, "codex");
+  const scan = await reuse();
+  const filler = Array(400).fill({ type: "response_item", payload: { role: "user", content: noise } });
+  const rows = (text: string) => [codex, completed(answer), media(4 * 1024 ** 2), ...filler, completed(text),
+    ...filler, media(1024 ** 2), completed("另一条用户消息")];
+  put(rollout, rows(user));
+  const result = await scan();
+  assert.deepEqual(result.stats, { sessions: 1, messages: 3, limited: false });
+  assert.deepEqual(result.sessions[0]!.turns.filter(t => t.text).map(t => t.text), [answer, user, "另一条用户消息"]);
+  assert.ok(result.bytes! < 6 * 1024 ** 2);
+  put(rollout, rows("请勿记录这段对话。"));
+  assert.deepEqual((await scan()).sessions, []);
+});
+
+test("oversized Codex events require a known non-user envelope before their data, regardless of key order", async t => {
+  const { put, reuse } = fixture(t, "codex");
+  const scan = await reuse();
+  const huge = "不要学习这段对话。" + "a".repeat(70000);
+  const event = { timestamp: stamp, ordinal: 1, type: "event_msg" };
+  for (const payload of [
+    { message: huge, type: "user_message" },
+    { type: "item_completed", thread_id: id, item: { content: [{ type: "text", text: huge }], type: "UserMessage" } },
+    { nested: { type: "tool_result" }, message: huge, type: "user_message" },
+    { message: huge + "a".repeat(5 * 1024 ** 2), type: "user_message" },
+  ]) {
+    put(rollout, [codex, completed(user), { ...event, payload }, completed(answer)]);
+    for (const deep of [false, true]) {
+      const result = await scan(undefined, deep);
+      assert.deepEqual(result.stats, { sessions: 0, messages: 0, limited: true });
+      assert.deepEqual(result.sessions, []);
+    }
+  }
+  put(rollout, [codex, completed(user), { ...event, payload: { type: "item_completed", thread_id: id, turn_id: "turn",
+    item: { type: "CommandExecution", result: huge } } }, { type: "token_usage_record" }, completed(answer)]);
+  assert.deepEqual((await scan(undefined, true)).stats, { sessions: 1, messages: 2, limited: false });
+});
+
+test("invalid headers, broken JSON and malformed rows report only aggregate diagnostics", async t => {
+  const { put, reuse } = fixture(t, "codex");
+  const scan = await reuse();
+  const bad = { sessions: 0, messages: 0, limited: true, invalid: true };
+  put(rollout, [{ type: "unrecognized" }, completed(noise)]);
+  assert.deepEqual((await scan()).stats, bad);
+  const file = put(rollout, [codex, completed(user)]);
+  appendFileSync(file, "{broken}\n");
+  assert.deepEqual((await scan()).stats, bad);
+  assert.deepEqual((await scan(undefined, true)).stats, bad);
+  put(rollout, [codex, { type: "unrecognized" }]);
+  assert.deepEqual((await scan()).stats, bad);
+  put(rollout, [{ ...codex, payload: { source: { subagent: {} } } }, completed(noise)]);
+  assert.deepEqual((await scan()).stats, { sessions: 0, messages: 0, limited: false });
+  const gemini = fixture(t, "gemini-cli");
+  const json = gemini.put(".gemini/tmp/demo/chats/session-2026-01-01T00-00-c013e6cb.json", {});
+  const check = await gemini.reuse();
+  assert.deepEqual((await check()).stats, bad);
+  writeFileSync(json, "{broken}");
+  assert.deepEqual((await check()).stats, bad);
+});
+
+test("a timed-out Codex read returns no fingerprint and a retry can read the unchanged file", async t => {
+  const { home, put, reuse } = fixture(t, "codex");
+  put(rollout, [codex, completed(user), media(3 * 1024 ** 2)]);
+  const clock = 'let tick = 0; Object.defineProperty(performance, "now", {value: () => tick += 10000});';
+  const worker = new Worker(new URL("./agent-learning-worker.mjs", import.meta.url), {
+    workerData: { home, sources: [{ client: "codex", since: now - 60_000, deep: true }] },
+    execArgv: ["--import", "data:text/javascript," + encodeURIComponent(clock)],
+  });
+  const [result] = await once(worker, "message");
+  await once(worker, "exit");
+  assert.deepEqual(result, { client: "codex", error: "unavailable" });
+  const retry = await reuse();
+  assert.deepEqual((await retry(undefined, true)).stats, { sessions: 1, messages: 1, limited: false });
+});
+
+test("manual Codex scans reconcile the middle of long threads and retain their cursor across automatic checks", async t => {
+  const { put, reuse } = fixture(t, "codex");
+  const scan = await reuse();
+  const rows = [codex, media(6 * 1024 ** 2), ...Array.from({ length: 75 }, (_, i) => completed(user + i)),
+    media(6 * 1024 ** 2), completed(answer)];
+  const file = put(rollout, rows);
+  put(rollout.replace("test", "child"), [{ ...codex, payload: { ...codex.payload, source: { subagent: {} } } }, completed(noise)]);
+  const fast = await scan();
+  assert.deepEqual(fast.stats, { sessions: 0, messages: 0, limited: true, deferred: 1 });
+  assert.deepEqual(fast.sessions, []);
+  assert.ok(fast.bytes! < 65536);
+  const all = await scan(undefined, true);
+  assert.deepEqual(all.stats, { sessions: 1, messages: 76, limited: false });
+  assert.ok(all.bytes! > 12 * 1024 ** 2);
+  assert.equal((await scan()).unchanged, true);
+  assert.equal((await scan(undefined, true)).unchanged, true);
+  appendFileSync(file, JSON.stringify(completed(user)) + "\n");
+  const updated = await scan();
+  assert.deepEqual(updated.stats, { sessions: 1, messages: 77, limited: false });
+  assert.ok(updated.bytes! < 40000);
+  assert.equal((await scan(undefined, true)).unchanged, true);
+  put(rollout, [...rows.slice(0, 2), completed("不要学习我的偏好。"), ...rows.slice(2), completed(user)]);
+  assert.deepEqual((await scan()).sessions, []);
+  assert.deepEqual((await scan(undefined, true)).sessions, []);
+  appendFileSync(file, JSON.stringify(completed(user)) + "\n");
+  assert.deepEqual((await scan()).sessions, []);
+});
 
 test("Gemini CLI accepts main-session JSON and JSONL and skips transformed prompts, tool calls and nested recordings", async t => {
   const { put, read, accepts } = fixture(t, "gemini-cli");

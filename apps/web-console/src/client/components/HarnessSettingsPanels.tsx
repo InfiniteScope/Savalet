@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useScenarios } from "./ProfileScenarios.tsx";
 import { AgentLearning } from "./AgentLearning.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
+import { ConfirmAction } from "./ActionMenu.tsx";
 import {
   ApiError,
   applyLocalAgentInstallApi,
@@ -51,14 +52,12 @@ import type {
   AgentInstallComponentState,
   AgentInstallPreview,
   AgentInstallRequest,
-  AuthMode,
   CitationDensity,
   ContextPackExportResult,
   ContextPackPreviewPayload,
   DefaultNotesWorkspaceInfo,
   DetectedLocalAgent,
   HarnessInstructionsSettings,
-  HarnessOrchestrationSettings,
   HarnessSettingsSnapshot,
   HarnessShortcutsPatch,
   HealthPayload,
@@ -234,22 +233,39 @@ function previewCompiledInstructionBlock(draft: HarnessInstructionsSettings): st
 
 export interface InstructionsSettingsPanelProps {
   settings: HarnessSettingsSnapshot;
+  language?: UiLanguage;
   onUpdated: (next: HarnessSettingsSnapshot) => void;
   onNotify?: (message: string) => void;
 }
 
+// A response to another settings change carries the whole snapshot. Follow
+// the confirmed values for untouched fields without discarding local edits.
+function usePanelDraft<T extends object>(section: T) {
+  const [edits, setEdits] = useState<Partial<T>>({});
+  function setDraft(update: (prev: T) => T) {
+    setEdits(prev => {
+      const next = update({ ...section, ...prev });
+      const changed: Partial<T> = {};
+      for (const key of Object.keys(section) as (keyof T)[]) {
+        if (next[key] !== section[key]) changed[key] = next[key];
+      }
+      return changed;
+    });
+  }
+  return { draft: { ...section, ...edits }, setDraft, clearDraft: () => setEdits({}) };
+}
+
 export function InstructionsSettingsPanel({
   settings,
+  language = "zh",
   onUpdated,
   onNotify,
 }: InstructionsSettingsPanelProps) {
-  const [draft, setDraft] = useState<HarnessInstructionsSettings>(settings.instructions);
+  const en = language === "en";
+  const { draft, setDraft, clearDraft } = usePanelDraft(settings.instructions);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
-
-  useEffect(() => {
-    setDraft(settings.instructions);
-  }, [settings.instructions]);
 
   const dirty =
     draft.tone !== settings.instructions.tone ||
@@ -264,29 +280,27 @@ export function InstructionsSettingsPanel({
     try {
       const res = await saveHarnessSettings({ instructions: draft });
       onUpdated(res.settings);
-      onNotify?.("已保存指令与性格设置，下一轮主人对话即时生效");
+      clearDraft();
+      onNotify?.(en ? "Instructions saved for your next chat turn." : "指令已保存，下一轮对话生效");
     } catch (err) {
-      onNotify?.(err instanceof Error ? `保存失败：${err.message}` : "保存指令设置失败");
+      onNotify?.(en ? "Could not save instructions. Try again." :
+        err instanceof Error ? `保存失败：${err.message}` : "保存指令设置失败");
     } finally {
       setSaving(false);
     }
   }
 
   async function handleReset() {
+    setConfirmReset(false);
     setSaving(true);
     try {
-      const res = await saveHarnessSettings({
-        instructions: {
-          tone: "partner",
-          output_language: "auto",
-          citation_density: "standard",
-          custom_prompt: "",
-        },
-      });
+      const res = await resetHarnessSettings("instructions");
       onUpdated(res.settings);
-      onNotify?.("已重置指令与性格为默认设置");
+      clearDraft();
+      onNotify?.(en ? "Default instructions restored." : "已重置指令与性格为默认设置");
     } catch (err) {
-      onNotify?.(err instanceof Error ? `重置失败：${err.message}` : "重置失败");
+      onNotify?.(en ? "Could not reset instructions. Try again." :
+        err instanceof Error ? `重置失败：${err.message}` : "重置失败");
     } finally {
       setSaving(false);
     }
@@ -302,7 +316,15 @@ export function InstructionsSettingsPanel({
   }
 
   return (
-    <div className="v2-settings-pane">
+    <div className="v2-settings-pane" inert={saving} data-settings-draft={saving ? "saving" : dirty ? "instructions" : undefined}>
+      {confirmReset && <ConfirmAction
+        title={en ? "Reset instructions?" : "恢复默认指令与性格？"}
+        explanation={en
+          ? "This clears your saved custom instructions and unsaved edits, and resets the tone, language and citation preferences."
+          : "将清除已保存的自定义指令和本页未保存的修改，语气、回答语言和引用密度也会恢复默认。"}
+        cancel={en ? "Cancel" : "取消"} confirm={en ? "Reset instructions" : "恢复默认"}
+        onCancel={() => setConfirmReset(false)} onConfirm={() => void handleReset()}
+      />}
       <div className="v2-harness-banner">
         <strong>主人独占隔离 · 不可覆写安全红线</strong>
         <span>
@@ -424,9 +446,9 @@ export function InstructionsSettingsPanel({
           type="button"
           className="v2-btn-pill"
           disabled={saving}
-          onClick={() => void handleReset()}
+          onClick={() => setConfirmReset(true)}
         >
-          恢复默认
+          {en ? "Reset defaults" : "恢复默认"}
         </button>
         <button
           type="button"
@@ -434,7 +456,7 @@ export function InstructionsSettingsPanel({
           disabled={saving || !dirty}
           onClick={() => void handleSave()}
         >
-          {saving ? "保存中…" : dirty ? "保存指令设置" : "已同步"}
+          {saving ? en ? "Saving…" : "保存中…" : dirty ? en ? "Save instructions" : "保存指令设置" : en ? "Saved" : "已同步"}
         </button>
       </div>
     </div>
@@ -452,7 +474,7 @@ export interface OrchestrationSettingsPanelProps {
   compactPresets: number[];
   modelContextLimit?: ActiveModelContextLimit;
   language?: UiLanguage;
-  onCompactThresholdChange: (tokens: number) => void;
+  onCompactThresholdChange: (tokens: number) => Promise<void>;
   health: HealthPayload | null;
   onNotify?: (message: string) => void;
 }
@@ -480,19 +502,14 @@ export function OrchestrationSettingsPanel({
   health,
   onNotify,
 }: OrchestrationSettingsPanelProps) {
-  const [draft, setDraft] = useState<HarnessOrchestrationSettings>(settings.orchestration);
+  const { draft, setDraft, clearDraft } = usePanelDraft(settings.orchestration);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [thresholdDraft, setThresholdDraft] = useState<number>(autoCompactTokens);
-  const [thresholdInput, setThresholdInput] = useState<string>(String(autoCompactTokens));
-
-  useEffect(() => {
-    setDraft(settings.orchestration);
-  }, [settings.orchestration]);
-
-  useEffect(() => {
-    setThresholdDraft(autoCompactTokens);
-    setThresholdInput(String(autoCompactTokens));
-  }, [autoCompactTokens]);
+  const [sliderValue, setThresholdDraft] = useState<number | null>(null);
+  const [typedValue, setThresholdInput] = useState<string | null>(null);
+  const [savingThreshold, setSavingThreshold] = useState(false);
+  const thresholdDraft = sliderValue ?? autoCompactTokens;
+  const thresholdInput = typedValue ?? String(thresholdDraft);
 
   const dirty =
     draft.max_agent_steps !== settings.orchestration.max_agent_steps ||
@@ -516,15 +533,25 @@ export function OrchestrationSettingsPanel({
   const sliderStep = sliderStepForMaxTokens(maxContextTokens);
 
   const commitThreshold = useCallback(
-    (raw: number) => {
+    async (raw: number) => {
+      if (savingThreshold) return;
       const clamped = Math.max(0, Math.min(maxContextTokens, Math.round(raw)));
+      setThresholdInput(null);
+      if (clamped === autoCompactTokens) {
+        setThresholdDraft(null);
+        return;
+      }
       setThresholdDraft(clamped);
-      setThresholdInput(String(clamped));
-      if (clamped !== autoCompactTokens) {
-        onCompactThresholdChange(clamped);
+      setSavingThreshold(true);
+      try {
+        await onCompactThresholdChange(clamped);
+      } finally {
+        // Use the confirmed server value after both rejection and normalization.
+        setThresholdDraft(null);
+        setSavingThreshold(false);
       }
     },
-    [autoCompactTokens, maxContextTokens, onCompactThresholdChange],
+    [autoCompactTokens, maxContextTokens, onCompactThresholdChange, savingThreshold],
   );
 
   const commitThresholdInput = useCallback(() => {
@@ -533,7 +560,7 @@ export function OrchestrationSettingsPanel({
       setThresholdInput(String(thresholdDraft));
       return;
     }
-    const parsed = Number.parseInt(trimmed.replace(/,/g, ""), 10);
+    const parsed = Number(trimmed);
     if (!Number.isFinite(parsed)) {
       setThresholdInput(String(thresholdDraft));
       return;
@@ -549,22 +576,27 @@ export function OrchestrationSettingsPanel({
     try {
       const res = await saveHarnessSettings({ orchestration: draft });
       onUpdated(res.settings);
-      onNotify?.("已保存 Agent 编排与预算参数");
+      clearDraft();
+      onNotify?.(en ? "Orchestration settings saved." : "已保存 Agent 编排与预算参数");
     } catch (err) {
-      onNotify?.(err instanceof Error ? `保存失败：${err.message}` : "保存编排参数失败");
+      onNotify?.(en ? "Could not save orchestration settings. Try again." :
+        err instanceof Error ? `保存失败：${err.message}` : "保存编排参数失败");
     } finally {
       setSaving(false);
     }
   }
 
   async function handleResetAll() {
+    setConfirmReset(false);
     setSaving(true);
     try {
       const res = await resetHarnessSettings("orchestration");
       onUpdated(res.settings);
-      onNotify?.("已恢复编排与预算参数为默认值");
+      clearDraft();
+      onNotify?.(en ? "Default orchestration settings restored." : "已恢复编排与预算参数为默认值");
     } catch (err) {
-      onNotify?.(err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认失败");
+      onNotify?.(en ? "Could not reset orchestration settings. Try again." :
+        err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认失败");
     } finally {
       setSaving(false);
     }
@@ -573,7 +605,15 @@ export function OrchestrationSettingsPanel({
   const en = language === "en";
 
   return (
-    <div className="v2-settings-pane">
+    <div className="v2-settings-pane" inert={saving} data-settings-draft={saving || savingThreshold ? "saving" : dirty ? "orchestration" : undefined}>
+      {confirmReset && <ConfirmAction
+        title={en ? "Reset orchestration and budget?" : "恢复默认编排与预算？"}
+        explanation={en
+          ? "This replaces saved parameters and discards unsaved edits. The auto-compaction threshold stays unchanged."
+          : "将覆盖已保存的编排与预算参数并放弃本页未保存的修改。自动压缩阈值保持不变。"}
+        cancel={en ? "Cancel" : "取消"} confirm={en ? "Reset defaults" : "恢复默认"}
+        onCancel={() => setConfirmReset(false)} onConfirm={() => void handleResetAll()}
+      />}
       <section className="v2-st-section" data-setting="compaction" tabIndex={-1}>
         <div className="v2-st-section-head">
           <h4>{en ? "Context window & checkpoint compaction" : "上下文窗口与检查点压缩"}</h4>
@@ -605,6 +645,7 @@ export function OrchestrationSettingsPanel({
                 <button
                   key={preset}
                   type="button"
+                  disabled={savingThreshold}
                   aria-pressed={thresholdDraft === preset}
                   className={thresholdDraft === preset ? "v2-seg-pill active" : "v2-seg-pill"}
                   onClick={() => commitThreshold(preset)}
@@ -620,6 +661,7 @@ export function OrchestrationSettingsPanel({
                 min={0}
                 max={maxContextTokens}
                 step={sliderStep}
+                disabled={savingThreshold}
                 value={Math.min(maxContextTokens, Math.max(0, thresholdDraft))}
                 aria-label={en ? "Context length slider" : "上下文长度连续滑块"}
                 onChange={(e) => {
@@ -637,7 +679,8 @@ export function OrchestrationSettingsPanel({
                   className="v2-ctx-num-input"
                   min={0}
                   max={maxContextTokens}
-                  step={1000}
+                  step={1}
+                  disabled={savingThreshold}
                   inputMode="numeric"
                   value={thresholdInput}
                   aria-label={en ? "Exact context tokens" : "自定义上下文 Token 数值"}
@@ -880,9 +923,9 @@ export function OrchestrationSettingsPanel({
           type="button"
           className="v2-btn-pill"
           disabled={saving}
-          onClick={() => void handleResetAll()}
+          onClick={() => setConfirmReset(true)}
         >
-          恢复默认
+          {en ? "Reset defaults" : "恢复默认"}
         </button>
         <button
           type="button"
@@ -890,7 +933,7 @@ export function OrchestrationSettingsPanel({
           disabled={saving || !dirty}
           onClick={() => void handleSave()}
         >
-          {saving ? "保存中…" : dirty ? "保存编排参数" : "已同步"}
+          {saving ? en ? "Saving…" : "保存中…" : dirty ? en ? "Save orchestration" : "保存编排参数" : en ? "Saved" : "已同步"}
         </button>
       </div>
     </div>
@@ -1080,11 +1123,12 @@ function buildClientSnippet(
 }
 export interface InteropSettingsPanelProps {
   view: InteropView;
+  onReviewSuggestions?: () => void;
   onViewChange: (view: InteropView) => void;
   partitions: KnowledgePartitionInfo[];
   mcpEndpoint: string;
   briefEndpoint: string;
-  authMode?: AuthMode;
+  local: boolean;
   onNotify?: (message: string) => void;
 }
 
@@ -1107,11 +1151,12 @@ const ACTION_LABEL: Record<string, string> = {
 
 export function InteropSettingsPanel({
   view,
+  onReviewSuggestions,
   onViewChange,
   partitions,
   mcpEndpoint,
   briefEndpoint,
-  authMode = "local",
+  local,
   onNotify,
 }: InteropSettingsPanelProps) {
   const [mode, setMode] = useState<InteropModeKey>("cli-skill");
@@ -1162,7 +1207,7 @@ export function InteropSettingsPanel({
     wizardPreview.summary.unchanged_count - wizardPreview.summary.error_count : 0;
 
   const scanLocalAgents = useCallback(async (command = "") => {
-    if (authMode !== "local") return;
+    if (!local) return;
     const revision = ++scanRevision.current;
     setDetectingAgents(true);
     setWizardError("");
@@ -1185,7 +1230,7 @@ export function InteropSettingsPanel({
     } finally {
       if (revision === scanRevision.current) setDetectingAgents(false);
     }
-  }, [authMode]);
+  }, [local]);
 
   useEffect(() => {
     if (view === "local" || view === "manual") void scanLocalAgents();
@@ -1280,7 +1325,7 @@ export function InteropSettingsPanel({
   return (
     <div className="v2-settings-pane v2-interop">
       <div className="v2-interop-mode-grid" role="group" aria-label="外部接入模式" data-setting={view}>
-        {INTEROP_VIEWS.map(item => item.id === "local" && authMode !== "local" ? null : (
+        {INTEROP_VIEWS.map(item => item.id === "local" && !local ? null : (
           <button
             key={item.id}
             type="button"
@@ -1294,7 +1339,7 @@ export function InteropSettingsPanel({
           </button>
         ))}
       </div>
-      {view !== "pack" && authMode === "local" && (
+      {view !== "pack" && local && (
         <div className="v2-agent-prompt">
           <details>
             <summary>让常用的 Agent 帮你接入</summary>
@@ -1306,10 +1351,11 @@ export function InteropSettingsPanel({
         </div>
       )}
       {view === "pack" ? (
-        <ContextPackPanel partitions={partitions} {...(onNotify ? { onNotify } : {})} />
+        <ContextPackPanel local={local} partitions={partitions} {...(onNotify ? { onNotify } : {})} />
       ) : null}
-      {view === "local" && authMode === "local" && <AgentLearning en={document.documentElement.lang === "en"} launch={clients?.stdio} />}
-      {view === "local" && authMode === "local" ? (
+      {view === "local" && local && <AgentLearning en={document.documentElement.lang === "en"} launch={clients?.stdio}
+        onReviewSuggestions={onReviewSuggestions} />}
+      {view === "local" && local ? (
         <section className="v2-st-section v2-wizard-card">
           <div className="v2-st-section-head">
             <div className="v2-interop-tabs" role="group" aria-label="接入内容">
@@ -1702,9 +1748,9 @@ export function InteropSettingsPanel({
   );
 }
 
-type PackSelectionProps = Pick<InteropSettingsPanelProps, "partitions" | "onNotify">;
+type PackSelectionProps = Pick<InteropSettingsPanelProps, "partitions" | "onNotify" | "local">;
 
-function ContextPackPanel({ partitions, onNotify }: PackSelectionProps) {
+function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
   const [knowledge, setKnowledge] = useState("profile");
   const [domain, setDomain] = useState("all");
   const scenes = useScenarios();
@@ -1892,6 +1938,7 @@ function ContextPackPanel({ partitions, onNotify }: PackSelectionProps) {
           </div>
         </>
       )}
+      {(preview?.can_export ?? local) && <>
       <div className="v2-ctxpack-head"><h4>导出到文件夹</h4></div>
       <div className="v2-setting-desc">仅本机直连可用。建议选择空目录，只更新上次导出后未被改动的文件。</div>
       {preview && (
@@ -1909,15 +1956,16 @@ function ContextPackPanel({ partitions, onNotify }: PackSelectionProps) {
       )}
       <div className="v2-ctxpack-dir-row">
         <input type="text" className="v2-ctxpack-dir-input" aria-label="简报导出目录" value={dir} disabled={!!busy}
-          onChange={e => changeDir(e.target.value)} placeholder="输入或选择目标目录" />
-        <button type="button" className="v2-btn-pill compact" disabled={!!busy} onClick={() => void pickDir()}>
+          onChange={e => changeDir(e.target.value)} placeholder={local ? "输入或选择目标目录" : "输入目标目录"} />
+        {local && <button type="button" className="v2-btn-pill compact" disabled={!!busy} onClick={() => void pickDir()}>
           选择目录
-        </button>
+        </button>}
         <button type="button" className="v2-btn-pill compact" disabled={!!busy || !preview || !dir.trim()}
           onClick={() => void exportDir()}>
           {busy === "export" ? "正在导出…" : "写入目录"}
         </button>
       </div>
+      </>}
       {error && <div role="alert" className="answer-error">{error}</div>}
       {exported && <div role="status" className="v2-muted-hint">
         已写入 {exported.written_files.length} 个文件 · {exported.target_dir} · {formatDateTime(exported.generated_at)}
@@ -1975,6 +2023,7 @@ function buildSvgSegments(categories: StorageCategoryStat[], totalBytes: number)
 
 export interface StorageSettingsPanelProps {
   local?: boolean;
+  language?: UiLanguage;
   onNotify?: (message: string) => void;
   onSessionsChanged?: () => Promise<void> | void;
   onWorkspacesChanged?: () => Promise<void> | void;
@@ -1982,17 +2031,23 @@ export interface StorageSettingsPanelProps {
 
 export function StorageSettingsPanel({
   local,
+  language = "zh",
   onNotify,
   onSessionsChanged,
   onWorkspacesChanged,
 }: StorageSettingsPanelProps) {
+  const en = language === "en";
   const [overview, setOverview] = useState<StorageOverviewSnapshot | null>(null);
   const [defaultNotes, setDefaultNotes] = useState<DefaultNotesWorkspaceInfo | null>(null);
   const [showManualNotesPath, setShowManualNotesPath] = useState(false);
-  const [manualNotesPath, setManualNotesPath] = useState("");
+  const [manualNotesEdit, setManualNotesEdit] = useState<string | null>(null);
+  const [confirmNotes, setConfirmNotes] = useState<"reset" | "pick" | null>(null);
+  const manualNotesPath = manualNotesEdit ?? defaultNotes?.resolved_path ?? "";
+  const notesDirty = manualNotesEdit !== null && manualNotesPath.trim() !== defaultNotes?.resolved_path;
   const [notesError, setNotesError] = useState("");
   const [archivedSessions, setArchivedSessions] = useState<SessionSummaryItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState<string[]>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
@@ -2001,22 +2056,20 @@ export function StorageSettingsPanel({
 
   const loadAll = useCallback(async () => {
     setLoading(true);
-    try {
-      const [storageData, archivedRes, notesInfo] = await Promise.all([
-        fetchStorageOverview(),
-        fetchSessions({ archived: true }),
-        fetchDefaultNotesWorkspace().catch(() => null),
-      ]);
-      setOverview(storageData);
-      setArchivedSessions(archivedRes.sessions);
-      if (notesInfo) {
-        setDefaultNotes(notesInfo);
-      }
-    } catch (err) {
-      onNotifyRef.current?.(err instanceof Error ? `读取存储信息失败：${err.message}` : "读取存储信息失败");
-    } finally {
-      setLoading(false);
-    }
+    const [storage, archive, notes] = await Promise.allSettled([
+      fetchStorageOverview(),
+      fetchSessions({ archived: true }),
+      fetchDefaultNotesWorkspace(),
+    ]);
+    setOverview(storage.status === "fulfilled" ? storage.value : null);
+    setArchivedSessions(archive.status === "fulfilled" ? archive.value.sessions : []);
+    setDefaultNotes(notes.status === "fulfilled" ? notes.value : null);
+    setUnavailable([
+      storage.status === "rejected" ? "存储详情" : "",
+      archive.status === "rejected" ? "归档对话" : "",
+      notes.status === "rejected" ? "默认笔记目录" : "",
+    ].filter(Boolean));
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -2113,7 +2166,7 @@ export function StorageSettingsPanel({
     try {
       const updated = await updateDefaultNotesWorkspace(input);
       setDefaultNotes(updated);
-      setManualNotesPath(updated.resolved_path);
+      setManualNotesEdit(null);
       setShowManualNotesPath(false);
       onNotifyRef.current?.(
         updated.persisted
@@ -2153,6 +2206,11 @@ export function StorageSettingsPanel({
 
   return (
     <div className="v2-settings-pane" data-loading={loading}>
+      {unavailable.length > 0 && <div className="v2-mc-banner err" role="alert">
+        未能读取{unavailable.join("、")}。
+        <button type="button" className="v2-btn-pill compact" disabled={loading || !!busyAction}
+          onClick={() => void loadAll()}>重新读取</button>
+      </div>}
       {local && <DataTransferPanel onCopy={copyPlainText} />}
       {/* 数据位置 */}
       {overview ? (
@@ -2190,7 +2248,9 @@ export function StorageSettingsPanel({
       ) : null}
       {/* 默认笔记目录（双层写策略·第 1 层：不打扰用户现有资料目录） */}
       {defaultNotes ? (
-        <section className="v2-st-card v2-notes-dir-card" data-setting="notes" tabIndex={-1}>
+        <section className="v2-st-card v2-notes-dir-card" data-setting="notes" tabIndex={-1}
+          data-settings-draft={busyAction === "notes-save" || busyAction === "notes-reset" ? "saving"
+            : notesDirty ? "notes" : undefined}>
           <div className="v2-st-card-top">
             <div>
               <div className="v2-st-title">默认笔记目录</div>
@@ -2216,14 +2276,32 @@ export function StorageSettingsPanel({
             </button>
           </div>
 
-          {defaultNotes.editable ? (
+          {local && defaultNotes.editable ? (
             <>
+              {confirmNotes && <ConfirmAction
+                title={confirmNotes === "reset"
+                  ? en ? "Restore the default notes folder?" : "恢复默认笔记目录？"
+                  : en ? "Choose a folder instead?" : "改用文件夹选择器？"}
+                explanation={confirmNotes === "reset"
+                  ? en ? "New notes will use the built-in folder. This discards any unsaved path. Existing files stay in place."
+                    : "新笔记将保存到内置目录，未保存的路径会被放弃。原有文件保留在原处。"
+                  : en ? "Choosing a folder saves it immediately and replaces the path you typed."
+                    : "选定的目录会立即保存并替换手动输入的路径。"}
+                cancel={en ? "Cancel" : "取消"}
+                confirm={confirmNotes === "reset" ? en ? "Restore default" : "恢复默认" : en ? "Choose folder" : "选择文件夹"}
+                onCancel={() => setConfirmNotes(null)}
+                onConfirm={() => {
+                  setConfirmNotes(null);
+                  if (confirmNotes === "reset") void saveDefaultNotes({ reset: true }, "已恢复为 Savalet 内置默认笔记目录");
+                  else void handlePickDefaultNotesFolder();
+                }}
+              />}
               <div className="v2-notes-actions">
                 <button
                   type="button"
                   className="v2-btn-pill primary compact"
                   disabled={busyAction !== null}
-                  onClick={() => void handlePickDefaultNotesFolder()}
+                  onClick={() => notesDirty ? setConfirmNotes("pick") : void handlePickDefaultNotesFolder()}
                 >
                   {busyAction === "notes-pick" ? "选择中…" : "选择文件夹"}
                 </button>
@@ -2232,24 +2310,18 @@ export function StorageSettingsPanel({
                   className="v2-btn-pill compact"
                   disabled={busyAction !== null}
                   onClick={() => {
-                    setShowManualNotesPath((open) => {
-                      const next = !open;
-                      if (next && defaultNotes) setManualNotesPath(defaultNotes.resolved_path);
-                      return next;
-                    });
+                    setShowManualNotesPath(open => !open);
                     setNotesError("");
                   }}
                 >
-                  {showManualNotesPath ? "收起输入框" : "手动输入路径"}
+                  {showManualNotesPath ? "收起输入框" : notesDirty ? "继续编辑路径" : "手动输入路径"}
                 </button>
                 {defaultNotes.is_custom ? (
                   <button
                     type="button"
                     className="v2-btn-pill compact"
                     disabled={busyAction !== null}
-                    onClick={() =>
-                      void saveDefaultNotes({ reset: true }, "已恢复为 Savalet 内置默认笔记目录")
-                    }
+                    onClick={() => setConfirmNotes("reset")}
                   >
                     {busyAction === "notes-reset" ? "恢复中…" : "恢复默认"}
                   </button>
@@ -2262,7 +2334,7 @@ export function StorageSettingsPanel({
                   onSubmit={(event) => {
                     event.preventDefault();
                     const trimmed = manualNotesPath.trim();
-                    if (!trimmed) return;
+                    if (!trimmed || !notesDirty || busyAction !== null) return;
                     void saveDefaultNotes({ path: trimmed }, `已将默认笔记目录设为「${trimmed}」`);
                   }}
                 >
@@ -2273,12 +2345,12 @@ export function StorageSettingsPanel({
                     disabled={busyAction !== null}
                     placeholder="例如：D:\Savalet（若文件夹不存在将自动创建）"
                     aria-label="默认笔记目录路径"
-                    onChange={(event) => setManualNotesPath(event.target.value)}
+                    onChange={(event) => setManualNotesEdit(event.target.value)}
                   />
                   <button
                     type="submit"
                     className="v2-btn-pill primary compact"
-                    disabled={busyAction !== null || !manualNotesPath.trim()}
+                    disabled={busyAction !== null || !manualNotesPath.trim() || !notesDirty}
                   >
                     {busyAction === "notes-save" ? "保存中…" : "保存路径"}
                   </button>
@@ -2381,7 +2453,7 @@ export function StorageSettingsPanel({
           <button
             type="button"
             className="v2-btn-pill compact"
-            disabled={loading}
+            disabled={loading || !!busyAction}
             onClick={() => void loadAll()}
           >
             <RefreshIcon width={13} height={13} />
@@ -2421,7 +2493,9 @@ export function StorageSettingsPanel({
           </h4>
           <span className="v2-muted-hint">归档会话会从侧栏隐藏，可随时恢复或导出 Markdown</span>
         </div>
-        {archivedSessions.length === 0 ? (
+        {loading || unavailable.includes("归档对话") ? (
+          <div className="v2-st-empty">{loading ? "读取中…" : "暂时无法读取归档对话。"}</div>
+        ) : archivedSessions.length === 0 ? (
           <div className="v2-st-empty">
             <ArchiveIcon width={16} height={16} />
             <span>暂无已归档对话。悬停左侧对话列表任意条目即可点击「归档」收纳历史记录。</span>
@@ -2543,6 +2617,7 @@ export function ShortcutsSettingsPanel({
   const en = language === "en";
   const resolved = useMemo(() => resolveShortcutMap(customShortcuts), [customShortcuts]);
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [feedback, setFeedback] = useState<{ actionId: ShortcutActionId; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -2581,7 +2656,7 @@ export function ShortcutsSettingsPanel({
     if (!targetDef) return;
 
     const onCaptureKey = (event: globalThis.KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.keyCode === 229 || document.querySelector("dialog[open]")) return;
       event.preventDefault();
       event.stopPropagation();
 
@@ -2673,7 +2748,18 @@ export function ShortcutsSettingsPanel({
   ];
 
   return (
-    <div className="v2-settings-pane">
+    <div className="v2-settings-pane" data-settings-draft={saving ? "saving" : undefined}>
+      {canManage && confirmReset && onResetAllShortcuts && <ConfirmAction
+        title={en ? "Reset all shortcuts?" : "恢复全部默认快捷键？"}
+        explanation={en ? "This removes all custom key bindings." : "将清除所有自定义快捷键。"}
+        cancel={en ? "Cancel" : "取消"} confirm={en ? "Reset all" : "全部恢复"}
+        onCancel={() => setConfirmReset(false)}
+        onConfirm={() => {
+          setConfirmReset(false);
+          setSaving(true);
+          void Promise.resolve(onResetAllShortcuts()).finally(() => setSaving(false));
+        }}
+      />}
       <section className="v2-st-section">
         <div className="v2-st-section-head v2-shortcut-head">
           <div>
@@ -2694,7 +2780,7 @@ export function ShortcutsSettingsPanel({
               onClick={() => {
                 setRecordingId(null);
                 setFeedback(null);
-                void onResetAllShortcuts();
+                setConfirmReset(true);
               }}
             >
               {en ? "Reset defaults" : "恢复全部默认"}

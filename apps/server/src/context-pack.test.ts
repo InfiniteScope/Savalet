@@ -435,10 +435,16 @@ test("server exposes owner-only /api/admin/context-pack/preview and /export endp
   const previewText = await previewRes.text();
   assert.equal(previewRes.status, 200, previewText);
   const preview = JSON.parse(previewText) as {
+    can_export: boolean;
     preview_hash: string;
     stats: { documents_count: number };
     combined_markdown: string;
   };
+  assert.equal(preview.can_export, true);
+  const remotePreview = await fetch(`${baseUrl}/api/admin/context-pack/preview`, {
+    headers: { ...authHeaders, "X-Forwarded-For": "127.0.0.1" },
+  });
+  assert.equal((await remotePreview.json()).can_export, false);
   assert.equal(preview.stats.documents_count, 1);
   assert.match(preview.combined_markdown, /guides\/mcp-offline\.md/);
   const packUrl = `${baseUrl}/api/admin/context-pack`;

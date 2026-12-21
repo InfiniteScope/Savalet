@@ -16,9 +16,15 @@ type Timer = ReturnType<typeof setTimeout>;
 type Changes = Map<Client, string[][] | undefined>;
 const week = 7 * 86400000;
 type Consent = { since: number; handled: string[] };
-type Check = { checked: number; created: number; error?: "missing" | "unavailable" };
+type ReadStats = { sessions: number; messages: number; limited: boolean; invalid?: true; deferred?: number; distinct_messages?: number };
+type Check = {
+  checked: number; created: number; error?: "missing" | "unavailable";
+  stats?: ReadStats; candidates?: number; unchanged?: boolean;
+  last_added?: { at: number; count: number };
+};
 type Result = {
   client: Client; sessions?: ConversationProfileSource[]; fingerprint?: string;
+  stats?: ReadStats;
   error?: "missing" | "unavailable"; unchanged?: boolean;
 };
 type Options = {
@@ -58,18 +64,23 @@ export function createAgentLearning(options: Options) {
   let rerun = false;
 
   // Device-local permission is deliberately excluded from backup and import.
-  if (options.enabled() && existsSync(file)) {
+  function loadGrants(): Map<Client, Consent> | undefined {
+    const grants = new Map<Client, Consent>();
+    if (!existsSync(file)) return grants;
     try {
       const state = JSON.parse(readText(file, 128 * 1024));
+      if (!state || typeof state !== "object" || Array.isArray(state)) return;
       for (const client of clients) {
         const item = state?.[client];
         if (Number.isSafeInteger(item?.since) && item.since > 0 && item.since <= options.now() &&
             Array.isArray(item.handled) && item.handled.every((s: unknown) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s))) {
-          consent.set(client, { since: item.since, handled: item.handled.slice(-128) });
+          grants.set(client, { since: item.since, handled: item.handled.slice(-128) });
         }
       }
-    } catch { consent.clear(); }
+      return grants;
+    } catch { return; }
   }
+  if (options.enabled()) for (const [client, grant] of loadGrants() ?? []) consent.set(client, grant);
   function save() {
     mkdirSync(options.dataDir, { recursive: true });
     writeAtomic(file, JSON.stringify(Object.fromEntries(consent)));
@@ -92,18 +103,29 @@ export function createAgentLearning(options: Options) {
   }
   // A second workbench may revoke authorization while this one is running.
   // Never continue with stale grants or overwrite a newer opt-out.
-  function authorized() {
-    if (!consent.size) return false;
-    try {
-      const disk = JSON.parse(readText(file, 128 * 1024));
-      if (clients.every(client => consent.get(client)?.since === disk[client]?.since)) return true;
-    } catch { /* A missing or unreadable grant fails closed. */ }
+  function refreshGrants() {
+    const disk = loadGrants();
+    const changed = clients.filter(client => consent.get(client)?.since !== disk?.get(client)?.since);
+    if (!changed.length) {
+      // Another process may have proposed drafts since the last read.
+      for (const [client, grant] of disk ?? []) consent.get(client)!.handled = grant.handled;
+      return disk ? "current" : "unavailable";
+    }
     cancel();
     consent.clear();
-    options.hostWatch?.([]);
-    fingerprints.clear();
-    results.clear();
-    return false;
+    for (const client of changed) {
+      fingerprints.delete(client);
+      results.delete(client);
+    }
+    if (disk) for (const [client, grant] of disk) consent.set(client, grant);
+    // A change discovered inside collect() must invalidate that job first.
+    // Resubscribe to untouched clients after the current stack unwinds.
+    if (readers().length) queueMicrotask(start);
+    else options.hostWatch?.([]);
+    return disk ? "changed" : "unavailable";
+  }
+  function authorized() {
+    return !stopped && options.enabled() && refreshGrants() === "current" && !!consent.size;
   }
 
   // Coalesce from the first event to avoid starving a continuously growing log.
@@ -132,9 +154,9 @@ export function createAgentLearning(options: Options) {
       if (close) watches.set(id, close);
     }
   }
-  function checkSources(changes?: Changes) {
+  function checkSources(changes?: Changes, deep = false) {
     const sources = [...consent].filter(([client]) => isHistorySource(client) && (!changes || changes.has(client)))
-      .map(([client, state]) => ({ client, since: state.since, prior: fingerprints.get(client), paths: changes?.get(client) }));
+      .map(([client, state]) => ({ client, since: state.since, prior: fingerprints.get(client), paths: changes?.get(client), deep: deep && client === "codex" }));
     return new Promise<Map<Client, Result>>((resolve, reject) => {
       const messages = new Map<Client, Result>();
       clearTimeout(idle);
@@ -142,7 +164,7 @@ export function createAgentLearning(options: Options) {
       const reader = worker ??= new Worker(new URL("./agent-learning-worker.mjs", import.meta.url), {
         workerData: { home: options.home, sources, reuse: true }, resourceLimits: { maxOldGenerationSizeMb: 96 },
       });
-      const timeout = setTimeout(() => { void reader.terminate(); }, 6000);
+      const timeout = setTimeout(() => { void reader.terminate(); }, deep ? 45000 : 6000);
       const fail = (err: Error) => { finish(false); reject(err); };
       const exit = () => { finish(false); resolve(messages); };
       const message = (value: Result & { done?: boolean }) => {
@@ -165,7 +187,7 @@ export function createAgentLearning(options: Options) {
       } else reader.postMessage(sources);
     });
   }
-  async function collect(manual: boolean, changes?: Changes) {
+  async function collect(manual: boolean, changes?: Changes, deep = false) {
     const current = version;
     const valid = () => current === version && options.enabled() && !stopped;
     const now = options.now();
@@ -174,22 +196,38 @@ export function createAgentLearning(options: Options) {
     if (!valid() || !access.allowed || ctx.viewer.role !== "owner") return;
     if (!authorized()) return;
     attach();
-    const records = await checkSources(changes).catch(() => new Map<Client, Result>());
+    const guard = deep ? setInterval(() => {
+      if (current === version) authorized();
+    }, 500) : undefined;
+    const records = await checkSources(changes, deep).catch(() => new Map<Client, Result>()).finally(() => clearInterval(guard));
+    if (!valid() || !authorized()) return;
     for (const [client, state] of consent) {
       if (!valid()) return;
       if (!isHistorySource(client) || (changes && !changes.has(client))) continue;
       const data = records.get(client);
-      const check: Check = { checked: now, created: 0 };
+      const previous = results.get(client);
+      const check: Check = { checked: now, created: 0, ...(previous?.last_added && { last_added: previous.last_added }) };
       if (data?.unchanged) {
-        if (manual || !results.has(client) || results.get(client)?.error) results.set(client, check);
+        if (data.fingerprint) fingerprints.set(client, data.fingerprint);
+        if (manual || !previous || previous.error) {
+          results.set(client, { ...previous, ...check, unchanged: true });
+        }
         continue;
       }
       if (!data?.sessions || !data.fingerprint) {
-        results.set(client, { ...check, error: data?.error ?? "unavailable" });
+        fingerprints.delete(client);
+        results.set(client, { ...check, ...(deep && previous?.stats && { stats: previous.stats }),
+          error: data?.error ?? "unavailable" });
         continue;
       }
       try {
         const candidates = localSuggestions(data.sessions);
+        check.stats = data.stats ?? {
+          sessions: data.sessions.filter(s => s.turns.some(t => t.role === "user" && t.text)).length,
+          messages: data.sessions.reduce((n, s) => n + s.turns.filter(t => t.role === "user" && t.text).length, 0),
+          limited: false,
+        };
+        check.candidates = candidates.length;
         const known = new Set(state.handled);
         // Bound the window before deduplication. Even a huge backlog must
         // settle after one pass, not cycle through old or blocked entries.
@@ -215,25 +253,35 @@ export function createAgentLearning(options: Options) {
           if (!options.service.proposeFromLocalHistory) throw Error();
           check.created = (await options.service.proposeFromLocalHistory(ctx, inputs, () => valid() && authorized())).length;
           if (!valid() || !authorized()) return;
-          state.handled = [...known].slice(-128);
+          if (check.created) check.last_added = { at: now, count: check.created };
+          state.handled = [...new Set([...state.handled, ...known])].slice(-128);
           save();
         }
         fingerprints.set(client, data.fingerprint);
         results.set(client, check);
-      } catch { results.set(client, { ...check, error: "unavailable" }); }
+      } catch {
+        if (!valid()) return;
+        fingerprints.delete(client);
+        results.set(client, { ...check, error: "unavailable" });
+      }
     }
   }
-  function scan(manual = false, targeted = false): Promise<void> {
+  function scan(manual = false, targeted = false, deep = false): Promise<void> {
     if (stopped || !readers().length || !options.enabled()) return Promise.resolve();
-    if (running) return manual ? running.then(() => scan(true)) : running;
+    if (running) {
+      const epoch = version;
+      return manual ? running.then(() => epoch === version ? scan(true, false, deep) : undefined) : running;
+    }
     clearTimeout(batch);
     batch = undefined;
-    const changes = targeted ? new Map(dirty) : undefined;
-    dirty.clear();
+    const changes: Changes | undefined = deep ? new Map([["codex", undefined]]) : targeted ? new Map(dirty) : undefined;
+    if (deep) dirty.delete("codex");
+    else dirty.clear();
     const epoch = version;
     if (!targeted) clearTimeout(timer);
-    running = collect(manual, changes).catch(() => {
+    running = collect(manual, changes, deep).catch(() => {
       if (epoch === version) for (const client of changes?.keys() ?? readers()) {
+        fingerprints.delete(client);
         results.set(client, { checked: options.now(), created: 0, error: "unavailable" });
       }
     }).finally(() => {
@@ -263,12 +311,21 @@ export function createAgentLearning(options: Options) {
     get blocksSleep() { return this.pending || !!batch || !!dirty.size || (!options.hostWatch && this.active); },
     get pending() { return !!running; },
     get active() { return readers().length > 0 && options.enabled() && !stopped; },
+    deepReadCodex() {
+      if (stopped || !options.enabled() || !consent.has("codex") || running || !authorized()) return false;
+      void scan(true, false, true);
+      return true;
+    },
     status() {
+      if (!stopped && options.enabled()) refreshGrants();
       return {
         available: options.enabled(), running: !!running, recent_default: recentDefault(),
         clients: clients.map(client => {
           const state = consent.get(client);
-          return { client, enabled: !!state, ...(state ? { since: state.since, ...results.get(client) } : {}) };
+          return { client, enabled: !!state, ...(state ? {
+            since: state.since, can_backfill: isHistorySource(client) && state.since > options.now() - week,
+            ...results.get(client),
+          } : {}) };
         }),
       };
     },
@@ -277,10 +334,26 @@ export function createAgentLearning(options: Options) {
       saveDefault(recent);
       return true;
     },
+    // Widen only this existing grant, never all sources or a prompt hook.
+    backfill(client: unknown) {
+      if (!isClient(client) || !isHistorySource(client) || stopped || !options.enabled() || !authorized()) return false;
+      const current = consent.get(client);
+      const since = options.now() - week;
+      if (!current || current.since <= since) return false;
+      cancel();
+      consent.set(client, { since, handled: current.handled });
+      try { save(); }
+      catch (error) { consent.set(client, current); start(); throw error; }
+      fingerprints.delete(client);
+      results.delete(client);
+      start();
+      return true;
+    },
     configure(client: unknown, enabled: unknown, recent: unknown) {
       if (!isClient(client) || typeof enabled !== "boolean" || typeof recent !== "boolean" ||
           (enabled && !options.enabled()) || ((!enabled || !isHistorySource(client)) && recent) || stopped) return false;
-      if (consent.size && !authorized()) return false;
+      const previous = consent.get(client)?.since;
+      if (refreshGrants() === "unavailable" || consent.get(client)?.since !== previous) return false;
       const old = consent.get(client);
       if (!!old === enabled) return !recent;
       cancel();

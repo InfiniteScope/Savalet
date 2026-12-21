@@ -28,6 +28,7 @@ import { CheckIcon, RefreshIcon } from "./icons.tsx";
 import { PageNav } from "./PageNav.tsx";
 
 export interface AnnotationsViewProps {
+  en?: boolean;
   publicAccess?: boolean;
   onBackToChat: () => void;
   onStatsLoaded?: (stats: AnnotationStats) => void;
@@ -35,8 +36,17 @@ export interface AnnotationsViewProps {
 }
 
 type FilterTab = "all" | "draft" | "active" | "stale";
+type Edit = Pick<EnrichedDocumentAnnotation, "title" | "body" | "kind">;
 
-const KIND_LABELS: Record<AnnotationKind, string> = {
+const ENGLISH_KINDS: Record<AnnotationKind, string> = {
+  insight: "Insight",
+  pitfall: "Pitfall",
+  summary: "Summary",
+  correction: "Correction",
+  todo: "To-do",
+};
+
+const CHINESE_KINDS: Record<AnnotationKind, string> = {
   insight: "洞见",
   pitfall: "踩坑",
   summary: "摘要",
@@ -56,10 +66,10 @@ function formatAnchor(ann: EnrichedDocumentAnnotation): string {
   return ann.anchor_heading ? `${base} § ${ann.anchor_heading}` : base;
 }
 
-function formatTime(iso: string): string {
+function formatTime(iso: string, en: boolean): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso.slice(0, 16);
-  return date.toLocaleString("zh-CN", {
+  return date.toLocaleString(en ? "en" : "zh-CN", {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -69,7 +79,8 @@ function formatTime(iso: string): string {
 
 const PAGE_SIZE = 24;
 
-function AnnotationSource({ annotation, busy, verify }: {
+function AnnotationSource({ annotation, busy, verify, en }: {
+  en: boolean;
   annotation: EnrichedDocumentAnnotation;
   busy: boolean;
   verify: (version: string) => void;
@@ -95,18 +106,18 @@ function AnnotationSource({ annotation, busy, verify }: {
   }, [doc_id, anchor_start_line, anchor_end_line, attempt]);
 
   return (
-    <section className="v2-ann-source" aria-label="原文片段">
+    <section className="v2-ann-source" aria-label={en ? "Source excerpt" : "原文片段"}>
       <div className="v2-ann-source-bar">
-        <span role="status">{unavailable ? "暂时读不到这段原文" : slice
-          ? `当前原文 · 第 ${slice.start_line}–${slice.end_line} 行` : "正在读取原文…"}</span>
+        <span role="status">{unavailable ? (en ? "Could not load this excerpt" : "暂时读不到这段原文") : slice
+          ? en ? `Source · Lines ${slice.start_line}–${slice.end_line}` : `当前原文 · 第 ${slice.start_line}–${slice.end_line} 行` : (en ? "Loading excerpt…" : "正在读取原文…")}</span>
         {(unavailable || slice) && <button type="button" className="v2-ghost-pill" disabled={busy}
-          onClick={() => setAttempt(value => value + 1)}><RefreshIcon/>重新读取</button>}
+          onClick={() => setAttempt(value => value + 1)}><RefreshIcon/>{en ? "Reload" : "重新读取"}</button>}
       </div>
       {slice && <pre tabIndex={0}>{slice.text}</pre>}
       {annotation.status === "active" && annotation.drift_status === "stale" && version && (
         <button type="button" className="v2-btn-pill primary" disabled={busy}
           onClick={() => verify(version)}>
-          <CheckIcon width={14} height={14}/>核实仍有效
+          <CheckIcon width={14} height={14}/>{en ? "Confirm still valid" : "核实仍有效"}
         </button>
       )}
     </section>
@@ -114,11 +125,14 @@ function AnnotationSource({ annotation, busy, verify }: {
 }
 
 export function AnnotationsView({
+  en = false,
   publicAccess = false,
   onBackToChat,
   onStatsLoaded,
   onNotify,
 }: AnnotationsViewProps) {
+  const kinds = en ? ENGLISH_KINDS : CHINESE_KINDS;
+  const kindOptions = Object.entries(kinds).map(([key, label]) => <option key={key} value={key}>{label}</option>);
   const [tab, setTab] = useState<FilterTab>("all");
   const [kindFilter, setKindFilter] = useState<AnnotationKind | "">("");
   const [items, setItems] = useState<EnrichedDocumentAnnotation[]>([]);
@@ -126,10 +140,9 @@ export function AnnotationsView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editTitle, setEditTitle] = useState("");
-  const [editBody, setEditBody] = useState("");
-  const [editKind, setEditKind] = useState<AnnotationKind>("insight");
+  // Keep drafts in this owner view only. Filtering or saving another row
+  // must never discard a draft or apply its fields to a different annotation.
+  const [edits, setEdits] = useState(() => new Map<string, Edit>());
 
   const [page, setPage] = useState(0);
   const [total, setTotal] = useState(0);
@@ -139,7 +152,7 @@ export function AnnotationsView({
   const scroll = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    setEditingId(null);
+    setTotal(0);
     setSourceId("");
     setDeleteId("");
     setItems([]);
@@ -168,35 +181,39 @@ export function AnnotationsView({
         }
         setItems(res.annotations);
       } catch (err) {
-        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "加载知识批注失败");
+        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : (en ? "Could not load annotations" : "加载知识批注失败"));
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
     };
     void load();
     return () => controller.abort();
-  }, [page, tab, kindFilter, revision, onStatsLoaded]);
+  }, [page, tab, kindFilter, revision, onStatsLoaded, en]);
 
   function reload() {
     setDeleteId("");
     setRevision(value => value + 1);
   }
 
-  async function runAction(id: string, fn: () => Promise<unknown>, toast: string) {
+  async function runAction(id: string, fn: () => Promise<{ annotation: EnrichedDocumentAnnotation } | { deleted: boolean }>, toast: string) {
     if (busyId) return;
     setBusyId(id);
     try {
-      await fn();
-      setEditingId(null);
+      const result = await fn();
+      // The follow-up list request may fail. Reflect the acknowledged change immediately.
+      setItems(rows => "annotation" in result
+        ? rows.map(row => row.annotation_id === id ? { ...row, ...result.annotation } : row)
+        : rows.filter(row => row.annotation_id !== id));
+      finishEdit(id);
       onNotify?.(toast);
       reload();
     } catch (err) {
       if (err instanceof ApiError && err.status === 412) {
         setSourceId("");
-        onNotify?.("原文已再次更新，请重新查看后核实。");
+        onNotify?.((en ? "The source changed again. Review the latest version first." : "原文已再次更新，请重新查看后核实。"));
         reload();
       } else {
-        onNotify?.(err instanceof Error ? err.message : "操作失败，请重试");
+        onNotify?.(err instanceof Error ? err.message : (en ? "Action failed. Try again." : "操作失败，请重试"));
       }
     } finally {
       setBusyId(null);
@@ -204,28 +221,34 @@ export function AnnotationsView({
   }
 
   const pagination = (
-    <PageNav label="批注分页" page={page} size={PAGE_SIZE} total={total}
+    <PageNav label={en ? "Annotation pages" : "批注分页"} page={page} size={PAGE_SIZE} total={total}
       disabled={loading || !!busyId} onPage={setPage}/>
   );
-  function startEdit(ann: EnrichedDocumentAnnotation) {
+  function setEdit(id: string, value: Edit) {
     setDeleteId("");
-    setEditingId(ann.annotation_id);
-    setEditTitle(ann.title);
-    setEditBody(ann.body);
-    setEditKind(ann.kind);
+    setEdits(previous => new Map(previous).set(id, value));
   }
 
-  async function saveEdit(ann: EnrichedDocumentAnnotation) {
-    if (!editTitle.trim() || !editBody.trim()) return;
+  function finishEdit(id: string) {
+    setEdits(previous => {
+      if (!previous.has(id)) return previous;
+      const next = new Map(previous);
+      next.delete(id);
+      return next;
+    });
+  }
+
+  async function saveEdit(id: string, edit: Edit) {
+    if (!edit.title.trim() || !edit.body.trim()) return;
     await runAction(
-      ann.annotation_id,
+      id,
       () =>
-        updateAnnotation(ann.annotation_id, {
-          title: editTitle.trim(),
-          body: editBody.trim(),
-          kind: editKind,
+        updateAnnotation(id, {
+          title: edit.title.trim(),
+          body: edit.body.trim(),
+          kind: edit.kind,
         }),
-      "已更新知识批注",
+      (en ? "Annotation updated" : "已更新知识批注"),
     );
   }
 
@@ -233,21 +256,21 @@ export function AnnotationsView({
     <div className="v2-subview">
       <div className="v2-stage-header">
         <div className="v2-stage-header-left">
-          <span className="v2-stage-title">知识批注</span>
-          <span className="v2-scope-pill">原文只读</span>
+          <span className="v2-stage-title">{en ? "Annotations" : "知识批注"}</span>
+          <span className="v2-scope-pill">{en ? "Read-only source" : "原文只读"}</span>
         </div>
         <div className="v2-stage-header-actions">
           <button
             type="button"
             className="v2-ghost-pill"
             onClick={reload}
-            disabled={loading}
+            disabled={loading || !!busyId}
           >
             <RefreshIcon width={13} height={13} />
-            <span>{loading ? "同步中…" : "刷新"}</span>
+            <span>{loading ? (en ? "Refreshing…" : "同步中…") : (en ? "Refresh" : "刷新")}</span>
           </button>
           <button type="button" className="v2-ghost-pill" onClick={onBackToChat}>
-            返回对话
+            {en ? "Back to chat" : "返回对话"}
           </button>
         </div>
       </div>
@@ -256,35 +279,35 @@ export function AnnotationsView({
         <div className="v2-page-inner v2-ann-wrap">
           <div className="v2-ann-summary-bar">
             <div className="v2-ann-metric">
-              <span className="v2-ann-metric-label">待审草稿</span>
+              <span className="v2-ann-metric-label">{en ? "Drafts" : "待审草稿"}</span>
               <strong className={stats && stats.draft > 0 ? "v2-ann-metric-val warn" : "v2-ann-metric-val"}>
                 {stats?.draft ?? 0}
               </strong>
             </div>
             <div className="v2-ann-metric">
-              <span className="v2-ann-metric-label">已生效批注</span>
+              <span className="v2-ann-metric-label">{en ? "Active" : "已生效批注"}</span>
               <strong className="v2-ann-metric-val">{stats?.active ?? 0}</strong>
             </div>
             <div className="v2-ann-metric">
-              <span className="v2-ann-metric-label">原文有更新</span>
+              <span className="v2-ann-metric-label">{en ? "Source updated" : "原文有更新"}</span>
               <strong className={stats && stats.stale > 0 ? "v2-ann-metric-val amber" : "v2-ann-metric-val"}>
                 {stats?.stale ?? 0}
               </strong>
             </div>
             <div className="v2-ann-metric">
-              <span className="v2-ann-metric-label">全部批注</span>
+              <span className="v2-ann-metric-label">{en ? "Total" : "全部批注"}</span>
               <strong className="v2-ann-metric-val">{stats?.total ?? 0}</strong>
             </div>
           </div>
 
           <div className="v2-ann-toolbar">
-            <div className="v2-seg-pills" role="tablist" aria-label="批注状态筛选">
+            <div className="v2-seg-pills" role="tablist" aria-label={en ? "Filter by status" : "批注状态筛选"}>
               {(
                 [
-                  ["all", "全部"],
-                  ["draft", `待审草稿 (${stats?.draft ?? 0})`],
-                  ["active", `已生效 (${stats?.active ?? 0})`],
-                  ["stale", `可能过时 (${stats?.stale ?? 0})`],
+                  ["all", (en ? "All" : "全部")],
+                  ["draft", `${en ? "Drafts" : "待审草稿"} (${stats?.draft ?? 0})`],
+                  ["active", `${en ? "Active" : "已生效"} (${stats?.active ?? 0})`],
+                  ["stale", `${en ? "Possibly outdated" : "可能过时"} (${stats?.stale ?? 0})`],
                 ] as Array<[FilterTab, string]>
               ).map(([id, label]) => (
                 <button
@@ -302,33 +325,32 @@ export function AnnotationsView({
 
             <select
               className="select-input v2-ann-kind-select"
-              aria-label="按批注类型筛选"
+              aria-label={en ? "Filter by type" : "按批注类型筛选"}
               value={kindFilter}
               onChange={(e) => { setKindFilter(e.target.value as AnnotationKind | ""); setPage(0); }}
             >
-              <option value="">全部类型</option>
-              <option value="pitfall">踩坑</option>
-              <option value="insight">洞见</option>
-              <option value="summary">摘要</option>
-              <option value="correction">勘误</option>
-              <option value="todo">待办</option>
+              <option value="">{en ? "All types" : "全部类型"}</option>
+              {kindOptions}
             </select>
           </div>
 
-          {error ? <p className="answer-error">{error}</p> : null}
+          {error ? <p className="answer-error" role="alert">{error} <button type="button" className="v2-ghost-pill"
+            disabled={loading || !!busyId} onClick={reload}>{en ? "Retry" : "重试"}</button></p> : null}
 
           {pagination}
           {!error && !loading && items.length === 0 ? (
             <div className="v2-ann-empty">
-              <h4>{stats?.total ? "没有符合条件的批注" : "还没有批注"}</h4>
-              <p>{stats?.total ? "试试其他类型或状态。" : "打开知识库中的文档即可添加批注。外部 Agent 提交的批注也会出现在这里。"}</p>
+              <h4>{stats?.total ? (en ? "No matching annotations" : "没有符合条件的批注") : (en ? "No annotations yet" : "还没有批注")}</h4>
+              <p>{stats?.total ? (en ? "Try a different type or status." : "试试其他类型或状态。") : (en ? "Open a document to add a note. Annotations from other agents also appear here." : "打开知识库中的文档即可添加批注。外部 Agent 提交的批注也会出现在这里。")}</p>
             </div>
           ) : null}
 
           <div className="v2-ann-list">
             {items.map((ann) => {
-              const isBusy = !!busyId || loading;
-              const isEditing = editingId === ann.annotation_id;
+              const id = ann.annotation_id;
+              const edit = edits.get(id);
+              const saving = busyId === id;
+              const isBusy = !!busyId || loading || !!edit;
               return (
                 <article
                   key={ann.annotation_id}
@@ -343,29 +365,29 @@ export function AnnotationsView({
                   <div className="v2-ann-card-head">
                     <div className="v2-ann-badges">
                       <span className={`v2-ann-kind kind-${ann.kind}`}>
-                        {KIND_LABELS[ann.kind] ?? ann.kind}
+                        {kinds[ann.kind] ?? ann.kind}
                       </span>
                       <span className="v2-ann-author">
-                        {ann.origin === "owner" ? "本人" : ann.source_agent === "unknown" ? "外部 Agent" : ann.source_agent}
-                        {ann.origin === "agent_auto" && " · 自动批准"}
+                        {ann.origin === "owner" ? (en ? "Me" : "本人") : ann.source_agent === "unknown" ? (en ? "External agent" : "外部 Agent") : ann.source_agent}
+                        {ann.origin === "agent_auto" && (en ? " · Auto-approved" : " · 自动批准")}
                       </span>
                       {ann.status === "draft" ? (
-                        <span className="v2-pill-tag pending">待审核</span>
+                        <span className="v2-pill-tag pending">{en ? "Pending" : "待审核"}</span>
                       ) : ann.status === "active" ? (
-                        <span className="v2-pill-tag confirmed">已生效</span>
+                        <span className="v2-pill-tag confirmed">{en ? "Active" : "已生效"}</span>
                       ) : (
-                        <span className="v2-pill-tag">{ann.status === "archived" ? "已归档" : "已拒绝"}</span>
+                        <span className="v2-pill-tag">{ann.status === "archived" ? (en ? "Archived" : "已归档") : (en ? "Rejected" : "已拒绝")}</span>
                       )}
                       {ann.drift_status === "stale" ? (
-                        <span className="v2-ann-drift-badge stale">原文已更新 · 可能过时</span>
+                        <span className="v2-ann-drift-badge stale">{en ? "Source updated · Check accuracy" : "原文已更新 · 可能过时"}</span>
                       ) : ann.drift_status === "orphaned" ? (
-                        <span className="v2-ann-drift-badge orphaned">未找到原文</span>
+                        <span className="v2-ann-drift-badge orphaned">{en ? "Source missing" : "未找到原文"}</span>
                       ) : null}
                       {publicAccess && ann.visibility === "blog-public" ? (
-                        <span className="v2-pill-tag confirmed">访客可见</span>
+                        <span className="v2-pill-tag confirmed">{en ? "Public" : "访客可见"}</span>
                       ) : null}
                     </div>
-                    <span className="v2-ann-time">{formatTime(ann.updated_at)}</span>
+                    <span className="v2-ann-time">{formatTime(ann.updated_at, en)}</span>
                   </div>
 
                   <div className="v2-ann-locator">
@@ -373,49 +395,52 @@ export function AnnotationsView({
                     <span className="v2-ann-scope">{ann.scope}</span>
                   </div>
 
-                  {isEditing ? (
+                  {edit ? (
                     <div className="v2-ann-edit-box">
                       <div className="v2-ann-edit-row">
                         <input
                           type="text"
                           className="text-input"
-                          value={editTitle}
-                          onChange={(e) => setEditTitle(e.target.value)}
-                          placeholder="批注标题"
+                          value={edit.title}
+                          disabled={saving}
+                          aria-label={en ? "Annotation title" : "批注标题"}
+                          onChange={(e) => setEdit(id, { ...edit, title: e.target.value })}
+                          placeholder={en ? "Annotation title" : "批注标题"}
                         />
                         <select
                           className="select-input"
-                          value={editKind}
-                          onChange={(e) => setEditKind(e.target.value as AnnotationKind)}
+                          value={edit.kind}
+                          disabled={saving}
+                          aria-label={en ? "Annotation type" : "批注类型"}
+                          onChange={(e) => setEdit(id, { ...edit, kind: e.target.value as AnnotationKind })}
                         >
-                          <option value="insight">洞见</option>
-                          <option value="pitfall">踩坑</option>
-                          <option value="summary">摘要</option>
-                          <option value="correction">勘误</option>
-                          <option value="todo">待办</option>
+                          {kindOptions}
                         </select>
                       </div>
                       <textarea
                         className="v2-ann-textarea"
                         rows={3}
-                        value={editBody}
-                        onChange={(e) => setEditBody(e.target.value)}
+                        value={edit.body}
+                        disabled={saving}
+                        aria-label={en ? "Annotation body" : "批注正文"}
+                        onChange={(e) => setEdit(id, { ...edit, body: e.target.value })}
                       />
                       <div className="v2-btn-row">
                         <button
                           type="button"
                           className="v2-btn-pill primary"
-                          disabled={isBusy}
-                          onClick={() => void saveEdit(ann)}
+                          disabled={loading || !!busyId || !edit.title.trim() || !edit.body.trim()}
+                          onClick={() => void saveEdit(id, edit)}
                         >
-                          保存修改
+                          {en ? "Save changes" : "保存修改"}
                         </button>
                         <button
                           type="button"
                           className="v2-btn-pill"
-                          onClick={() => setEditingId(null)}
+                          disabled={saving}
+                          onClick={() => finishEdit(id)}
                         >
-                          取消
+                          {en ? "Cancel" : "取消"}
                         </button>
                       </div>
                     </div>
@@ -437,14 +462,14 @@ export function AnnotationsView({
                   ) : null}
 
                   {sourceId === ann.annotation_id && (
-                    <AnnotationSource annotation={ann} busy={isBusy} key={ann.current_content_hash ?? ann.doc_id}
+                    <AnnotationSource en={en} annotation={ann} busy={isBusy} key={ann.current_content_hash ?? ann.doc_id}
                       verify={version => void runAction(ann.annotation_id,
-                        () => reverifyAnnotation(ann.annotation_id, version), "已按查看的原文版本核实批注")}/>
+                        () => reverifyAnnotation(ann.annotation_id, version), (en ? "Annotation verified against this version" : "已按查看的原文版本核实批注"))}/>
                   )}
                   <div className="v2-ann-actions">
                     <button type="button" className="v2-btn-pill" aria-expanded={sourceId === ann.annotation_id}
                       onClick={() => setSourceId(sourceId === ann.annotation_id ? "" : ann.annotation_id)}>
-                      {sourceId === ann.annotation_id ? "收起原文" : "查看原文"}
+                      {sourceId === ann.annotation_id ? (en ? "Hide source" : "收起原文") : (en ? "View source" : "查看原文")}
                     </button>
                     {ann.status === "draft" ? (
                       <>
@@ -456,12 +481,12 @@ export function AnnotationsView({
                             void runAction(
                               ann.annotation_id,
                               () => approveAnnotation(ann.annotation_id),
-                              "批注已生效",
+                              (en ? "Annotation approved" : "批注已生效"),
                             )
                           }
                         >
                           <CheckIcon width={13} height={13} />
-                          <span>批准生效</span>
+                          <span>{en ? "Approve" : "批准生效"}</span>
                         </button>
                         <button
                           type="button"
@@ -471,23 +496,23 @@ export function AnnotationsView({
                             void runAction(
                               ann.annotation_id,
                               () => rejectAnnotation(ann.annotation_id),
-                              "已拒绝该条批注草稿",
+                              (en ? "Draft rejected" : "已拒绝该条批注草稿"),
                             )
                           }
                         >
-                          拒绝
+                          {en ? "Reject" : "拒绝"}
                         </button>
                       </>
                     ) : null}
 
-                    {!isEditing ? (
+                    {!edit ? (
                       <button
                         type="button"
                         className="v2-btn-pill"
                         disabled={isBusy}
-                        onClick={() => startEdit(ann)}
+                        onClick={() => setEdit(id, { title: ann.title, body: ann.body, kind: ann.kind })}
                       >
-                        编辑
+                        {en ? "Edit" : "编辑"}
                       </button>
                     ) : null}
 
@@ -505,12 +530,12 @@ export function AnnotationsView({
                                   ann.visibility === "blog-public" ? "owner-private" : "blog-public",
                               }),
                             ann.visibility === "blog-public"
-                              ? "已改为仅主人可见"
-                              : "已设为公开文章注脚（访客只读可见）",
+                              ? (en ? "Only you can see this annotation" : "已改为仅主人可见")
+                              : (en ? "Published as a read-only footnote" : "已设为公开文章注脚（访客只读可见）"),
                           )
                         }
                       >
-                        {ann.visibility === "blog-public" ? "改为仅主人可见" : "对访客公开"}
+                        {ann.visibility === "blog-public" ? (en ? "Make private" : "改为仅主人可见") : (en ? "Make public" : "对访客公开")}
                       </button>
                     ) : null}
 
@@ -523,29 +548,29 @@ export function AnnotationsView({
                           void runAction(
                             ann.annotation_id,
                             () => archiveAnnotation(ann.annotation_id),
-                            "已归档该条批注",
+                            (en ? "Annotation archived" : "已归档该条批注"),
                           )
                         }
                       >
-                        归档
+                        {en ? "Archive" : "归档"}
                       </button>
                     ) : null}
 
                     {deleteId === ann.annotation_id ? (
-                      <div className="v2-ann-confirm" role="group" aria-label="确认删除这条批注"
+                      <div className="v2-ann-confirm" role="group" aria-label={en ? "Confirm annotation deletion" : "确认删除这条批注"}
                         onKeyDown={event => {
                           if (event.key === "Escape") { event.preventDefault(); setDeleteId(""); }
                         }}>
-                        <span>删除后无法恢复</span>
-                        <button type="button" className="v2-btn-pill" autoFocus onClick={() => setDeleteId("")}>取消</button>
+                        <span>{en ? "This cannot be undone" : "删除后无法恢复"}</span>
+                        <button type="button" className="v2-btn-pill" autoFocus onClick={() => setDeleteId("")}>{en ? "Cancel" : "取消"}</button>
                         <button type="button" className="v2-btn-pill danger" disabled={isBusy}
-                          onClick={() => void runAction(ann.annotation_id, () => deleteAnnotation(ann.annotation_id), "批注已删除")}>
-                          确认删除
+                          onClick={() => void runAction(ann.annotation_id, () => deleteAnnotation(ann.annotation_id), (en ? "Annotation deleted" : "批注已删除"))}>
+                          {en ? "Confirm deletion" : "确认删除"}
                         </button>
                       </div>
                     ) : (
                       <button type="button" className="v2-btn-pill" disabled={isBusy}
-                        onClick={() => setDeleteId(ann.annotation_id)}>删除</button>
+                        onClick={() => setDeleteId(ann.annotation_id)}>{en ? "Delete" : "删除"}</button>
                     )}
                   </div>
                 </article>

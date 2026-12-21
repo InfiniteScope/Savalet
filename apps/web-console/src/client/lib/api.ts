@@ -2285,6 +2285,8 @@ export async function deleteAnnotation(
 export type LearningClient = import("@savalet/contracts/agent-clients").LearningClient;
 export type LearningAction =
   | { action: "configure"; client: LearningClient; enabled: boolean; recent: boolean }
+  | { action: "backfill"; client: LearningClient }
+  | { action: "deep_read_codex" }
   | { action: "set_recent_default"; recent: boolean }
   | { action: "scan" };
 export interface AgentLearningStatus {
@@ -2295,6 +2297,11 @@ export interface AgentLearningStatus {
     client: LearningClient;
     enabled: boolean;
     since?: number;
+    can_backfill?: boolean;
+    stats?: { sessions: number; messages: number; limited: boolean; invalid?: true; deferred?: number; distinct_messages?: number };
+    candidates?: number;
+    unchanged?: boolean;
+    last_added?: { at: number; count: number };
     checked?: number;
     created?: number;
     error?: "missing" | "unavailable";

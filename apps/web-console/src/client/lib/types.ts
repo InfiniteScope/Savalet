@@ -1187,6 +1187,7 @@ export interface ContextPackSelection {
 }
 
 export interface ContextPackPreviewPayload {
+  can_export?: boolean;
   schema_version: "savalet.context_pack.v1";
   preview_hash: string;
   profile_only: boolean;

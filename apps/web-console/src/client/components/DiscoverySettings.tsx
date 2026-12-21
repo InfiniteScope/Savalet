@@ -9,17 +9,22 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
   const t = (zh: string, english: string) => en ? english : zh;
   const [topics, setTopics] = useState(state.topics);
   const [custom, setCustom] = useState("");
+  const [editing, setEditing] = useState("");
   const [show, setShow] = useState(state.show_suggestions);
-  const [daily, setDaily] = useState(state.daily && state.issue !== "disabled");
+  const [daily, setDaily] = useState(state.daily);
   const [sources, setSources] = useState<DiscoverySource[]>(state.sources);
   const field = useRef<HTMLInputElement>(null);
-  const next = inputTopics(topics, custom);
-  const error = next.length > 12 ? t("最多关注 12 个主题。", "Choose up to 12 topics.")
+  const replacements = inputTopics([], custom);
+  const next = editing ? inputTopics(topics.flatMap(topic => topic === editing ? replacements : [topic]), "") : inputTopics(topics, custom);
+  const error = (editing || custom.trim()) && !replacements.length ? t("请输入主题名称或取消编辑。", "Enter a topic or cancel editing.")
+    : editing && next.length < topics.length + replacements.length - 1 ? t("该主题已存在。", "This topic already exists.")
+    : next.length > 12 ? t("最多关注 12 个主题。", "Choose up to 12 topics.")
     : next.some(topic => topic.length > 64 || !topic.split("|").some(v => v.trim()))
       ? t("每个主题需含关键词，最长 64 个字符。", "Enter a keyword of up to 64 characters for each topic.") : "";
   const add = () => {
     if (error) return;
     setTopics(next);
+    setEditing("");
     setCustom("");
     field.current?.focus();
   };
@@ -31,7 +36,7 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
   }} onKeyDown={e => {
     if (!e.nativeEvent.isComposing && e.key === "Escape" && !busy) {
       e.preventDefault();
-      if (custom) setCustom(""); else onCancel();
+      if (custom || editing) { setEditing(""); setCustom(""); } else onCancel();
     }
   }}>
     <fieldset disabled={busy}>
@@ -56,14 +61,14 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
     <fieldset disabled={busy}>
       <div className="discover-bar">
         <strong>{t("关注主题", "Topics")} <small>{next.length} / 12</small></strong>
-        {!!topics.length && <button type="button" className="v2-ghost-pill" onClick={() => { setTopics([]); setCustom(""); }}>
+        {!!topics.length && <button type="button" className="v2-ghost-pill" onClick={() => { setTopics([]); setEditing(""); setCustom(""); }}>
           {t("清空主题", "Clear topics")}</button>}
       </div>
       {!!topics.length && <div className="discover-options">{topics.map(name => <span className="discover-topic" key={name}>
-        <button type="button" disabled={!!custom} title={t("编辑", "Edit")} onClick={() => {
-          remove(name); setCustom(name); field.current?.focus();
+        <button type="button" disabled={!!custom || !!editing} title={t("编辑", "Edit")} onClick={() => {
+          setEditing(name); setCustom(name); field.current?.focus();
         }}>{name}</button>
-        <button type="button" aria-label={t("移除 ", "Remove ") + name} onClick={() => remove(name)}><CloseIcon width={14} height={14}/></button>
+        <button type="button" disabled={!!editing} aria-label={t("移除 ", "Remove ") + name} onClick={() => remove(name)}><CloseIcon width={14} height={14}/></button>
       </span>)}</div>}
       <div className="discover-bar discover-add">
         <input ref={field} value={custom} onChange={e => setCustom(e.target.value)}
@@ -80,7 +85,9 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
           }}
           aria-label={t("添加主题", "Add topics")} placeholder={t("输入主题，回车添加。用逗号分隔多个主题", "Press Enter to add. Separate topics with commas")}/>
         <button type="button" className="v2-btn-pill" disabled={!!error || !custom.trim()} onClick={add}>
-          <PlusIcon width={15} height={15}/>{t("添加", "Add")}</button>
+          {editing ? t("替换", "Replace") : <><PlusIcon width={15} height={15}/>{t("添加", "Add")}</>}</button>
+        {editing && <button type="button" className="v2-ghost-pill" onClick={() => { setEditing(""); setCustom(""); }}>
+          {t("取消编辑", "Cancel edit")}</button>}
       </div>
       {error && <p role="alert">{error}</p>}
       <p>{t("留空可浏览所选来源的全部内容。用 | 合并同一主题的不同写法，例如 摄影 | photography。",

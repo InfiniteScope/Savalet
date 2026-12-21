@@ -23,6 +23,7 @@ export interface ModelPickerPopoverProps {
   models: PublicLlmModel[];
   routing: LlmRoutingConfig | null;
   modelOverride: ChatModelOverride;
+  saving: boolean;
   onSelectModel: (modelId: string) => void;
   onToggleSmartRouting: (enabled: boolean) => void;
   onToggleFavorite: (modelId: string, favorite: boolean) => void;
@@ -41,6 +42,7 @@ export function ModelPickerPopover({
   models,
   routing,
   modelOverride,
+  saving,
   onSelectModel,
   onToggleSmartRouting,
   onToggleFavorite,
@@ -215,7 +217,7 @@ export function ModelPickerPopover({
                 const saveLabel = model.favorite ? (en ? "Unsave" : "取消收藏") : (en ? "Save" : "收藏模型");
                 return (
                   <div key={model.id} className={pinned ? "v2-mp-row selected" : "v2-mp-row"}>
-                    <button type="button" aria-pressed={pinned} className="v2-mp-row-main"
+                    <button type="button" disabled={saving} aria-pressed={pinned} className="v2-mp-row-main"
                       title={[model.provider_name, model.model_id, model.last_latency_ms && model.last_latency_ms + " ms"].filter(Boolean).join(" · ")}
                       onClick={() => select(model.id)}>
                       <span className="v2-mp-name">
@@ -230,7 +232,7 @@ export function ModelPickerPopover({
                       </span>
                       <span className="v2-mp-check">{pinned && <CheckIcon width={16} height={16} />}</span>
                     </button>
-                    <button type="button" className={model.favorite ? "v2-mp-star active" : "v2-mp-star"}
+                    <button type="button" disabled={saving} className={model.favorite ? "v2-mp-star active" : "v2-mp-star"}
                       title={saveLabel} aria-label={saveLabel + " · " + model.display_name} aria-pressed={model.favorite}
                       onClick={() => onToggleFavorite(model.id, !model.favorite)}>
                       <StarIcon width={15} height={15} filled={model.favorite} />
@@ -248,7 +250,7 @@ export function ModelPickerPopover({
             <strong>{en ? "Smart routing" : "智能路由"}</strong>
             <span title={routes}>{routes}</span>
           </div>
-          <button type="button" role="switch" aria-checked={smartRoutingActive}
+          <button type="button" role="switch" disabled={saving} aria-checked={smartRoutingActive}
             aria-label={en ? "Smart routing" : "开启智能路由"}
             className={smartRoutingActive ? "v2-switch on" : "v2-switch"}
             onClick={() => onToggleSmartRouting(!smartRoutingActive)}>

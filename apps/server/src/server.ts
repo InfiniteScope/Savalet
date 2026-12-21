@@ -225,6 +225,7 @@ import {
 import {
   createRagSettingsStore,
   normalizePartitionRagOverrides,
+  validParserAddresses,
   type RagSettingsStore,
 } from "./rag-settings.ts";
 import {
@@ -3830,6 +3831,11 @@ export async function createSavaletServer(
     sendJson(res, 201, { item, message });
   }
 
+  function canExportContextPack(req: IncomingMessage) {
+    return isDirectLoopback(req) && !hasProxyHeaders(req) &&
+      (authenticateOwner(req).method !== "session_cookie" || isSameOriginStateChange(req));
+  }
+
   function compileOwnerPack(input: Record<string, unknown>) {
     const { profile_only, partition_id, domain, include_drafts } = input;
     if ((profile_only !== undefined && typeof profile_only !== "boolean") ||
@@ -3885,6 +3891,8 @@ export async function createSavaletServer(
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       const { action, client, enabled, recent } = body.value;
       if (!(action === "scan" && Object.keys(body.value).length === 1) &&
+          !(action === "deep_read_codex" && Object.keys(body.value).length === 1) &&
+          !(action === "backfill" && Object.keys(body.value).length === 2) &&
           !(action === "set_recent_default" && Object.keys(body.value).length === 2) &&
           !(action === "configure" && Object.keys(body.value).length === 4)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
       const ctx = ownerContext({}, "");
@@ -3892,10 +3900,16 @@ export async function createSavaletServer(
       const decision = evaluatePolicy(ctx, "profile.user.write", target);
       activeAudit.record(ctx, "profile.user.write", target, decision);
       if (!decision.allowed) return sendFailure(res, 403, "ACTION_FORBIDDEN");
-      if (action === "scan") {
+      if (action === "scan" || action === "deep_read_codex") {
         if (!isAutoProfileSyncEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
         if (!rateLimiter.check("agent-learning:scan", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
-        await agentLearning.scan(true);
+        if (action === "deep_read_codex") {
+          if (agentLearning.pending) return sendFailure(res, 409, "ACTION_BUSY");
+          if (!agentLearning.deepReadCodex()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        } else await agentLearning.scan(true);
+      } else if (action === "backfill") {
+        if (!isAutoProfileSyncEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        if (!agentLearning.backfill(client)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
       } else if (action === "set_recent_default") {
         if (typeof recent !== "boolean") return sendFailure(res, 400, "INVALID_ARGUMENTS");
         if (!agentLearning.setRecentDefault(recent)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
@@ -7281,6 +7295,7 @@ export async function createSavaletServer(
         });
         sendJson(res, 200, {
           schema_version: pack.schema_version,
+          can_export: canExportContextPack(req),
           preview_hash: pack.preview_hash,
           generated_at: pack.generated_at,
           domain_filter: pack.domain_filter,
@@ -7305,8 +7320,7 @@ export async function createSavaletServer(
 
     if (path === "/api/admin/context-pack/export") {
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
-      if (!isDirectLoopback(req) || hasProxyHeaders(req) ||
-          (authenticateOwner(req).method === "session_cookie" && !isSameOriginStateChange(req))) {
+      if (!canExportContextPack(req)) {
         return sendFailure(res, 403, "ACTION_FORBIDDEN", { message: "仅本机直连可写入导出目录。可改为下载简报。" });
       }
       const body = await readJsonBody(req, ADMIN_BODY_LIMIT);
@@ -7791,6 +7805,9 @@ export async function createSavaletServer(
       if (env.SAVALET_CORE_ATTACHED === "1" && isRecord(body.value.document_parser) &&
           body.value.document_parser.provider !== undefined && body.value.document_parser.provider !== "disabled") {
         return sendFailure(res, 409, "CORE_REQUIRES_BRIDGE", { detail: "富文档解析请使用完整模式启动 Savalet" });
+      }
+      if (isRecord(body.value.document_parser) && !validParserAddresses(body.value.document_parser)) {
+        return sendFailure(res, 400, "INVALID_ARGUMENTS", { detail: "请填写有效的 MinerU 服务地址，地址中不能包含用户凭据。" });
       }
       const settings = ragSettings.update({
         ...(isRecord(body.value.retrieval)

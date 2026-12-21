@@ -8,8 +8,11 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ConfirmAction } from "./ActionMenu.tsx";
 import { ModelDirectory, ServicePicker } from "./ModelDirectory.tsx";
-import { findService } from "../lib/model-services.ts";
+import type { UiLanguage } from "../lib/theme.ts";
+import { findService, sameService } from "../lib/model-services.ts";
+import { composerModel } from "../lib/composer-choices.ts";
 import {
   ApiError,
   clearRerankModel,
@@ -43,6 +46,8 @@ export type ModelConfigSubTab = "llm" | "embedding" | "rerank" | "rag" | "recall
 
 export interface ModelConfigPanelProps {
   registry: ModelRegistrySnapshot | null;
+  language: UiLanguage;
+  onDiscardChanges: (leave: () => void) => void;
   onRegistryUpdated: (snapshot: ModelRegistrySnapshot) => void;
   partitions?: KnowledgePartitionInfo[];
   ragSettings?: RagSettingsSnapshot | null;
@@ -62,16 +67,6 @@ const PROTOCOL_LABEL: Record<LlmProtocol, string> = {
   gemini: "Google Gemini",
 };
 
-function sameService(previous: string, next: string): boolean {
-  try {
-    const url = new URL(next);
-    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password &&
-      url.origin === new URL(previous).origin;
-  } catch {
-    return false;
-  }
-}
-
 function formatApiError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
     return err.detail || `${fallback}（HTTP ${err.status} · ${err.code}）`;
@@ -81,6 +76,8 @@ function formatApiError(err: unknown, fallback: string): string {
 
 export function ModelConfigPanel({
   registry,
+  language,
+  onDiscardChanges,
   onRegistryUpdated,
   partitions = [],
   ragSettings = null,
@@ -115,6 +112,8 @@ export function ModelConfigPanel({
   const [savingLlm, setSavingLlm] = useState(false);
   const [llmFormError, setLlmFormError] = useState<string | null>(null);
   const [routingBusy, setRoutingBusy] = useState(false);
+  const [registryError, setRegistryError] = useState("");
+  const [removing, setRemoving] = useState<PublicLlmModel | "rerank" | null>(null);
 
   // ---------- Embedding 表单状态 ----------
   const [embedProtocol, setEmbedProtocol] = useState<EmbeddingProtocol>(
@@ -297,12 +296,20 @@ export function ModelConfigPanel({
   };
 
   const handleDeleteLlm = async (model: PublicLlmModel) => {
+    setRegistryError("");
+    setRoutingBusy(true);
     try {
       const res = await deleteLlmModel(model.id);
       onRegistryUpdated(res.registry);
+      if (model.id === editingModelId) {
+        setShowLlmForm(false);
+        resetLlmForm();
+      }
       onNotify?.(`已移除模型「${model.display_name}」`);
     } catch (err) {
-      setLlmFormError(formatApiError(err, "删除模型失败"));
+      setRegistryError(formatApiError(err, "删除模型失败"));
+    } finally {
+      setRoutingBusy(false);
     }
   };
 
@@ -310,14 +317,16 @@ export function ModelConfigPanel({
     smart_routing_enabled?: boolean;
     fast_model_id?: string | null;
     main_model_id?: string | null;
+    default_model_id?: string;
   }) => {
+    setRegistryError("");
     setRoutingBusy(true);
     try {
       const res = await updateModelRouting(patch);
       onRegistryUpdated(res.registry);
       onNotify?.("智能路由配置已生效");
     } catch (err) {
-      setLlmFormError(formatApiError(err, "更新智能路由失败"));
+      setRegistryError(formatApiError(err, "更新智能路由失败"));
     } finally {
       setRoutingBusy(false);
     }
@@ -460,11 +469,30 @@ export function ModelConfigPanel({
     }
   };
 
+  const routes = registry?.routing.smart_routing_enabled
+    ? [["fast_model_id", "简单问答", registry.routing.fast_model_id], ["main_model_id", "复杂任务", registry.routing.main_model_id]] as const
+    : [["default_model_id", "默认模型", composerModel(registry?.routing)]] as const;
   const editingProvider = registry?.providers.find(provider => provider.id === editingProviderId);
   const embeddingChanged = embedTestResult?.ok && (embedTestResult.changes_index ??
     (registry && (registry.embedding.model_id !== embedTestResult.model_id ||
       registry.embedding.dimensions !== embedTestResult.dimensions)));
 
+  const editing = registry?.llm_models.find(model => model.id === editingModelId);
+  const llmDirty = showLlmForm && (
+    apiKey !== "" || providerName !== (editing?.provider_name ?? "") || protocol !== (editing?.protocol ?? "openai") ||
+    baseUrl !== (editing?.base_url ?? "") || modelId !== (editing?.model_id ?? "") ||
+    displayName !== (editing?.display_name ?? "") || capReasoning !== (editing?.capabilities.reasoning ?? true) ||
+    capVision !== (editing?.capabilities.vision ?? false) || capTools !== (editing?.capabilities.tools ?? true)
+  );
+  const embedding = registry?.embedding;
+  const embedDirty = embedding && (embedApiKey !== "" || embedProtocol !== embedding.protocol ||
+    embedProviderName !== embedding.provider_name || embedBaseUrl !== (embedding.base_url ?? "") ||
+    embedModelId !== embedding.model_id || embedDimensions !== String(embedding.dimensions || ""));
+  const rerank = registry?.rerank;
+  const rerankDirty = rerankApiKey !== "" || rerankProviderName !== (rerank?.provider_name ?? "") ||
+    rerankBaseUrl !== (rerank?.base_url ?? "") || rerankModelId !== (rerank?.model_id ?? "");
+  const busy = routingBusy || savingLlm || savingEmbed || savingRerank;
+  const en = language === "en";
   const canSaveLlm = Boolean(llmTestResult?.ok && llmTestResult.test_token) && !savingLlm && !testingLlm;
   const canSaveEmbed =
     validDimension && (localIndex || Boolean(embedTestResult?.ok && embedTestResult.test_token)) &&
@@ -473,7 +501,26 @@ export function ModelConfigPanel({
     Boolean(rerankTestResult?.ok && rerankTestResult.test_token) && !savingRerank && !testingRerank;
 
   return (
-    <div className="v2-mc-root">
+    <div className="v2-mc-root" inert={busy}
+      data-settings-draft={busy ? "saving" : llmDirty || embedDirty || rerankDirty ? "models" : undefined}>
+      {removing && <ConfirmAction
+        title={removing === "rerank"
+          ? en ? "Remove the reranker?" : "移除重排模型？"
+          : en ? `Remove “${removing.display_name}”?` : `移除「${removing.display_name}」？`}
+        explanation={removing === "rerank"
+          ? en ? "This removes the reranker settings and saved key. To keep the settings, pause reranking instead."
+            : "将删除重排配置和已保存的密钥。若要保留配置，可关闭重排开关。"
+          : en ? "This removes the model from routing. If no other model uses its provider, the saved provider key will also be removed."
+            : "此模型将退出路由。若没有其他模型使用该服务商，还会删除服务商配置和密钥。"}
+        cancel={en ? "Cancel" : "取消"}
+        confirm={en ? "Remove" : "移除"}
+        onCancel={() => setRemoving(null)}
+        onConfirm={() => {
+          setRemoving(null);
+          if (removing === "rerank") void handleClearRerank();
+          else void handleDeleteLlm(removing);
+        }}
+      />}
       <div className="v2-mc-subtabs" role="tablist" aria-label="模型配置与召回验证分类"
         onKeyDown={event => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -490,7 +537,7 @@ export function ModelConfigPanel({
           ["embedding", "向量模型", "向量", registry?.embedding.protocol === "disabled" ? "关闭" :
             registry?.embedding.dimensions ? `${registry.embedding.dimensions}d` : "未测"],
           ["rerank", "重排模型", "重排", registry?.rerank?.verified ? registry.rerank.enabled ? "已启" : "暂停" : "未配"],
-          ["rag", "RAG 参数", "检索", `K=${ragSettings?.retrieval.top_k ?? 6}`],
+          ["rag", "RAG 参数", "检索", `K=${ragSettings?.retrieval.top_k ?? "—"}`],
           ["recall", "召回测试", "测试", null],
         ] as const).map(([key, title, short, count]) => (
           <button key={key} type="button" role="tab" aria-label={title} title={title}
@@ -503,16 +550,17 @@ export function ModelConfigPanel({
           </button>
         ))}
       </div>
-      {subTab === "llm" ? (
+      {(subTab === "rag" || subTab === "recall") && !ragSettings ? null : subTab === "llm" ? (
         <div className="v2-mc-pane">
+          {registryError && <div className="v2-mc-banner err" role="alert">{registryError}</div>}
           {verifiedModels.length > 0 && <div className="v2-mc-card">
             <div className="v2-mc-card-head">
               <div>
                 <div className="v2-mc-card-title">按任务选择模型</div>
                 <div className="v2-mc-card-desc">
                   {registry?.routing.smart_routing_enabled
-                    ? "按问题复杂度自动选择模型。手动选定模型后，当前对话优先使用该模型。"
-                    : "开启后，根据问题复杂度自动选择以下模型。"}
+                    ? "按问题复杂度自动选择模型。手动选定模型后，将关闭自动选择。"
+                    : "所有任务都使用默认模型。开启后可按任务复杂度自动选择。"}
                 </div>
               </div>
               <button
@@ -533,37 +581,21 @@ export function ModelConfigPanel({
             </div>
 
             <div className="v2-mc-route-grid">
-              <label className="v2-mc-field">
-                <span className="v2-mc-label">简单问答</span>
-                <select
-                  className="v2-mc-select"
-                  value={registry?.routing.fast_model_id ?? ""}
-                  disabled={routingBusy}
-                  onChange={(event) =>
-                    void handleUpdateRouting({ fast_model_id: event.target.value || null })
-                  }
-                >
-                  {verifiedModels.map(m => (
-                    <option key={m.id} value={m.id}>{m.provider_name} · {m.display_name}</option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="v2-mc-field">
-                <span className="v2-mc-label">复杂任务</span>
-                <select
-                  className="v2-mc-select"
-                  value={registry?.routing.main_model_id ?? ""}
-                  disabled={routingBusy}
-                  onChange={(event) =>
-                    void handleUpdateRouting({ main_model_id: event.target.value || null })
-                  }
-                >
-                  {verifiedModels.map(m => (
-                    <option key={m.id} value={m.id}>{m.provider_name} · {m.display_name}</option>
-                  ))}
-                </select>
-              </label>
+              {routes.map(([field, title, value]) => (
+                <label key={field} className="v2-mc-field">
+                  <span className="v2-mc-label">{title}</span>
+                  <select
+                    className="v2-mc-select"
+                    value={value ?? ""}
+                    disabled={routingBusy}
+                    onChange={event => void handleUpdateRouting({ [field]: event.target.value })}
+                  >
+                    {verifiedModels.map(model => (
+                      <option key={model.id} value={model.id}>{model.provider_name} · {model.display_name}</option>
+                    ))}
+                  </select>
+                </label>
+              ))}
             </div>
           </div>}
 
@@ -587,8 +619,9 @@ export function ModelConfigPanel({
                   type="button"
                   className="v2-btn-quiet"
                   onClick={() => {
-                    setShowLlmForm(false);
-                    resetLlmForm();
+                    const close = () => { setShowLlmForm(false); resetLlmForm(); };
+                    if (llmDirty) onDiscardChanges(close);
+                    else close();
                   }}
                 >
                   收起
@@ -785,12 +818,12 @@ export function ModelConfigPanel({
           ) : null}
 
           <div className="v2-mc-list">
-            {verifiedModels.length === 0 ? (
+            {!registry?.llm_models.length ? (
               !showLlmForm && <div className="v2-mc-empty-box">
                 添加并验证一个对话模型后，就可以在对话中提问。向量和重排模型可以稍后设置。
               </div>
             ) : (
-              verifiedModels.map((model) => {
+              registry.llm_models.map((model) => {
                 const provider = registry?.providers.find((p) => p.id === model.provider_id);
                 const isFast = registry?.routing.fast_model_id === model.id;
                 const isMain = registry?.routing.main_model_id === model.id;
@@ -802,7 +835,9 @@ export function ModelConfigPanel({
                         <span className={`v2-mp-proto proto-${model.protocol}`}>
                           {PROTOCOL_LABEL[model.protocol]}
                         </span>
-                        {(isFast || isMain) && (
+                        {!model.verified && <span className="v2-mc-status warn">需重新测试</span>}
+                        {composerModel(registry.routing) === model.id && <span className="v2-mp-role-tag">默认</span>}
+                        {registry.routing.smart_routing_enabled && (isFast || isMain) && (
                           <span className="v2-mp-role-tag">{isFast && isMain ? "双档" : isFast ? "简单" : "复杂"}</span>
                         )}
                       </div>
@@ -829,7 +864,7 @@ export function ModelConfigPanel({
                       <button
                         type="button"
                         className="v2-btn-quiet"
-                        onClick={() => openEditLlmForm(model)}
+                        onClick={() => llmDirty ? onDiscardChanges(() => openEditLlmForm(model)) : openEditLlmForm(model)}
                       >
                         编辑 / 重测
                       </button>
@@ -838,7 +873,7 @@ export function ModelConfigPanel({
                         className="v2-icon-btn danger"
                         title="移除模型"
                         aria-label={`移除模型 ${model.display_name}`}
-                        onClick={() => void handleDeleteLlm(model)}
+                        onClick={() => setRemoving(model)}
                       >
                         <TrashIcon width={14} height={14} />
                       </button>
@@ -1024,7 +1059,11 @@ export function ModelConfigPanel({
                       aria-label="启用或暂停重排模型"
                       className={registry.rerank.enabled ? "v2-switch on" : "v2-switch"}
                       disabled={savingRerank}
-                      onClick={() => void handleToggleRerankEnabled(!registry.rerank?.enabled)}
+                      onClick={() => {
+                        const change = () => void handleToggleRerankEnabled(!registry.rerank?.enabled);
+                        if (rerankDirty) onDiscardChanges(change);
+                        else change();
+                      }}
                     >
                       <span className="v2-switch-thumb" />
                     </button>
@@ -1032,7 +1071,7 @@ export function ModelConfigPanel({
                       type="button"
                       className="v2-btn-quiet"
                       disabled={savingRerank}
-                      onClick={() => void handleClearRerank()}
+                      onClick={() => setRemoving("rerank")}
                     >
                       移除
                     </button>
@@ -1180,6 +1219,7 @@ export function ModelConfigPanel({
       ) : subTab === "rag" ? (
         <div className="v2-mc-pane">
           <RagSettingsPanel
+            language={language}
             settings={ragSettings}
             modelRegistry={registry}
             onSettingsUpdated={(next) => onRagSettingsUpdated?.(next)}

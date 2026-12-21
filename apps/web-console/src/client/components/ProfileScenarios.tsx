@@ -8,6 +8,7 @@ type SuggestedScenario = ProfileScenario & { suggestion: NonNullable<ProfileScen
 export function useScenarios(revision?: unknown) {
   const [data, setData] = useState<ProfileScenario[]>([]);
   const [failed, setFailed] = useState(false);
+  const [reload, setReload] = useState(0);
   const version = useRef(0);
   useEffect(() => {
     const id = ++version.current;
@@ -17,11 +18,11 @@ export function useScenarios(revision?: unknown) {
       setFailed(false);
     }, () => { if (id === version.current) setFailed(true); });
     return () => { version.current++; };
-  }, [revision]);
+  }, [revision, reload]);
   // Keep proposals out of every scope picker and export, including after a mutation.
   const items = useMemo(() => data.filter(item => !item.suggestion), [data]);
   const suggestions = useMemo(() => data.filter((item): item is SuggestedScenario => !!item.suggestion), [data]);
-  return { items, suggestions, failed, replace(data: ProfileScenario[]) {
+  return { items, suggestions, failed, retry() { setFailed(false); setReload(n => n + 1); }, replace(data: ProfileScenario[]) {
     version.current++;
     setFailed(false);
     setData(data);

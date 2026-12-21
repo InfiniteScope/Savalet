@@ -28,7 +28,7 @@ test("common tasks resolve to the actual setting without requiring a tab name", 
 });
 
 test("remote, local and desktop search only offer relevant actions", () => {
-  for (const [query, id] of [["MCP", "local"], ["restore", "transfer"]]) {
+  for (const [query, id] of [["MCP", "local"], ["restore", "transfer"], ["annotation", "autoAnnotate"], ["skills", "extensions"]]) {
     assert.ok(!settingsDestinations(query, "en", true, false, false).some(hit => hit.id === id));
     assert.ok(settingsDestinations(query, "en", true, false, true).some(hit => hit.id === id));
   }

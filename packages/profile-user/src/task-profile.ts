@@ -93,6 +93,7 @@ function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
     if (entry.key.startsWith("routine_") || (entry.category === "workflow" && routineTrigger(text) && !exampleTopic(entry.value))) {
       if (/只(?:要|给|输出|写)(?:正文|结果|结论|代码)|\b(?:code|answer) only\b/.test(query)) return true;
       const action = text.replace(/^.{2,40}?时，/, "");
+      if (entry.key.endsWith("_method") && /(?:不用|不要|别|不必|无需|跳过|省略|不需要|免去).{0,12}(?:测|运行|验证|验收|出处|来源|链接|保留|口吻|语气|对比|比较|页码)|\b(?:skip|don't|avoid|no|not|never|without|stop|shouldn't)\b.{0,32}\btests?\b/i.test(query)) return true;
       if (/精简篇幅|只保留要点/.test(action) && /详细|深入|充分展开|长文|全面/.test(query)) return true;
       if (/自然的口吻|减少客套/.test(action) && /正式|公文|书面语|严肃/.test(query)) return true;
       if (/先给结论/.test(action) && /最后.{0,5}结论|先(?:讲|说|看|分析|推导|解释)(?:原因|理由|思路|过程|依据)/.test(query)) return true;

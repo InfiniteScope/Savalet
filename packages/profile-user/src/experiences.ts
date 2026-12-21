@@ -82,7 +82,8 @@ export function parseRoutine(text: string): ProgrammaticCandidate | null {
 }
 
 export function routineTrigger(value: string): string | undefined {
-  return value.trim().match(/^(?:以后|今后|每次|平时|我习惯在)?([^，,。！？\n]{2,40}?)(?:的时候|时)[，, ]+/u)?.[1];
+  return value.trim().match(/^(?:以后|今后|每次|平时|我习惯在)?([^，,。！？\n]{2,40}?)(?:的时候|时)[，, ]+/u)?.[1]
+    ?? value.trim().match(/^(?:For |In |With |When(?:ever)? (?:I |we |you )?|While (?:I |we |you )?)([\w +#.-]{2,32}), I /i)?.[1];
 }
 
 const practices = { review: "做代码审查", coding: "写代码", blog: "写博客", paper: "读论文" };
@@ -102,10 +103,22 @@ export function workflowTask(query: string): string | undefined {
 
 /** Match the situation, not words in the preferred answer or a personal reason. */
 export function routineApplies(value: string, query: string, label?: string): boolean {
+  const pair = /^I prefer (.{2,39}) over (.{2,39})\.$/i.exec(value) ?? /^比起(.{2,28})，更喜欢(.{2,28})。$/.exec(value);
+  if (pair) return pair.slice(1).some(option => query.toLowerCase().includes(option.toLowerCase()));
   const trigger = (routineTrigger(value) ?? label)?.trim().toLowerCase();
   if (!trigger) return false;
+  if (/^[a-z][a-z0-9 +#.-]+$/i.test(trigger)) {
+    const words = (s: string) => s.toLowerCase().match(/[a-z0-9+#]+/g) ?? [];
+    const tokens = new Set(words(query));
+    const wordsToMatch = words(trigger).filter(word => !/^(?:a|the|an|my|for|of|and|in|to|on)$/.test(word));
+    return !!wordsToMatch.length && wordsToMatch.every(word => tokens.has(word));
+  }
   // A shared object doesn't imply a shared task (write vs review code).
   const canonical = canonicalTrigger(trigger);
+  if (canonical === "修改代码") return !/什么是|为什么|如何|解释|介绍|怎么|原理|仅分析|只分析/.test(query) &&
+    /(?:改|调整|修复|修好|重构|优化|完善|实现|修改|修正).{0,20}(?:程序|代码|接口|函数|组件|逻辑|故障|功能|模块|报错|崩溃|bug)|\b(?:refactor|patch|fix the bug)\b/i.test(query);
+  if (canonical === "查资料") return /查找?资料|搜集资料|检索文献|调研|查阅资料/.test(query);
+  if (canonical === "润色文字") return /润色|校对|改稿|修改(?:文章|稿子|文案)/.test(query);
   const answerTopic = trigger.match(/^(?:回答|解答|回复)(.+?)(?:相关的?|类的?|的)?(?:问题|提问|咨询|疑问)$/u)?.[1];
   if (answerTopic) {
     if (practiceFor(query) || /(?:写|生成|起草|制作|整理成)(?:一份?|一篇|一个)?(?:文章|文案|报告|演讲稿|稿子|邮件|简历|海报)/.test(query)) return false;

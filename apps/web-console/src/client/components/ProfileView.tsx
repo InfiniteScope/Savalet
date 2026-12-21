@@ -48,6 +48,8 @@ import {
 } from "./icons.tsx";
 
 export interface ProfileSectionProps {
+  reviewSuggestions?: boolean;
+  onSuggestionsOpened?: () => void;
   en?: boolean;
   entries: ProfileEntry[];
   promptBudget?: ProfilePromptBudget | null;
@@ -73,7 +75,7 @@ export interface ProfileSectionProps {
   onIncludeDraftsChange: (include: boolean) => void;
   onExport: (format: "json" | "markdown", mode?: "preview" | "download") => void;
   onCloseExportPreview?: () => void;
-  exportPreview: { format: "json" | "markdown"; text: string } | null;
+  exportPreview: { format: "json" | "markdown"; text: string; copyFailed?: boolean } | null;
   exporting: boolean;
 }
 
@@ -377,6 +379,7 @@ function RemovePreference({ en, ignored, busy, onConfirm }: {
 
 export function ProfileView({
   en = false,
+  reviewSuggestions, onSuggestionsOpened,
   entries,
   promptBudget,
   loading,
@@ -457,6 +460,11 @@ export function ProfileView({
   const [openMenu, setOpenMenu] = useState<null | "sync" | "export">(null);
   const [briefCopied, setBriefCopied] = useState(false);
   const [previewCopied, setPreviewCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  useEffect(() => {
+    setCopyFailed(!!exportPreview?.copyFailed);
+    setPreviewCopied(false);
+  }, [exportPreview]);
   const headerMenusRef = useRef<HTMLDivElement | null>(null);
 
   // 展开查看依据的条目集合
@@ -624,6 +632,14 @@ export function ProfileView({
     resetBrowsingState();
     onExportScopeChange(nextScope === "all" ? "" : nextScope);
   };
+
+  useEffect(() => {
+    if (!reviewSuggestions) return;
+    resetSearch();
+    pickTab("draft");
+    if (selectedScope !== "all") onExportScopeChange("");
+    onSuggestionsOpened?.();
+  }, [reviewSuggestions]);
 
   const defaultScope = selectedScope === "all" ? "global" : selectedScope;
   const formScope = form.scope || defaultScope;
@@ -810,9 +826,11 @@ export function ProfileView({
     if (!exportPreview) return;
     try {
       await navigator.clipboard.writeText(exportPreview.text);
+      setCopyFailed(false);
       setPreviewCopied(true);
       window.setTimeout(() => setPreviewCopied(false), 1600);
     } catch {
+      setCopyFailed(true);
       setPreviewCopied(false);
     }
   };
@@ -1389,7 +1407,8 @@ export function ProfileView({
                     </select>
                   </div>
                 )}
-                {scenes.failed && <span role="alert">{text("场景暂未加载，重新打开画像可重试。", "Reopen Profile to reload scenarios.")}</span>}
+                {scenes.failed && <span role="alert">{text("场景加载失败", "Could not load scenarios")}
+                  <button type="button" className="v2-ghost-pill" onClick={scenes.retry}>{text("重试", "Retry")}</button></span>}
                 {filtering && (
                   <div className="prof-filter-summary">
                     <span role="status">{text("筛选结果", "Matches")} · {filtered.length}</span>
@@ -1451,7 +1470,8 @@ export function ProfileView({
                       ) : null}
                     </div>
                   </div>
-                  {exportPreview.format === "markdown" ? (
+                  {copyFailed && <p role="alert">{text("无法访问剪贴板，请选中下方内容手动复制。", "Clipboard unavailable. Select and copy the text below.")}</p>}
+                  {exportPreview.format === "markdown" && !copyFailed ? (
                     <div className="prof-preview-brief">
                       <Markdown source={exportPreview.text} />
                     </div>

@@ -2,7 +2,23 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { historyWithDrafts, type Draft } from "./client/lib/session-drafts.ts";
 import { groupSessions } from "./client/lib/session-grouping.ts";
+import { chatEvidence } from "./client/lib/chat-turns.ts";
 import type { SessionSummaryItem } from "./client/lib/types.ts";
+
+test("the selected older citation survives the recent evidence limit and only belongs to the current chat", () => {
+  const recent = Array.from({ length: 60 }, (_, i) => ({ evidence_id: "ev_" + i, title: "Source " + i }));
+  const older = { evidence_id: "ev_old", title: "Previous source" };
+  const messages = [
+    { role: "user" as const, evidenceIds: ["ev_fake"], evidences: [] },
+    { role: "assistant" as const, evidenceIds: ["ev_legacy"], evidences: [older, { evidence_id: "ev_1", title: "Old" }] },
+    { role: "assistant" as const, evidenceIds: ["ev_old"], evidences: recent },
+  ];
+  assert.deepEqual(chatEvidence(messages, null), recent);
+  assert.deepEqual(chatEvidence(messages, "ev_old"), [...recent, older]);
+  assert.deepEqual(chatEvidence(messages, "ev_legacy").at(-1), { evidence_id: "ev_legacy" });
+  assert.deepEqual(chatEvidence(messages, "ev_fake"), recent);
+  assert.deepEqual(chatEvidence([], "ev_old"), []);
+});
 
 const draft: Draft = {
   input: "需要\n核对  来源", attachments: [], changedAt: "2026-12-01T12:01:00Z",

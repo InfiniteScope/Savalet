@@ -1,16 +1,67 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMockSavaletdClient, type IndexConfigureParams, type IndexSearchParams } from "@savalet/contracts";
 import { readRetrievalPreferences } from "@savalet/contracts/embedding";
-import { normalizeAppConfig } from "./config.ts";
+import { normalizeAppConfig, readMinerUApiKey } from "./config.ts";
+import { createRagSettingsStore } from "./rag-settings.ts";
 import { createSavaletServer } from "./server.ts";
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
+
+test("RAG update and reset only publish successfully persisted settings", t => {
+  const dir = makeTempDir("savalet-rag-write-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file_path = join(dir, "rag.json");
+  const store = createRagSettingsStore({ config: normalizeAppConfig({}, {}), file_path, env: {} });
+  const before = store.update({ retrieval: { top_k: 4 } });
+  renameSync(file_path, join(dir, "before.json"));
+  mkdirSync(file_path);
+  assert.throws(() => store.update({
+    retrieval: { top_k: 9 }, chunking: { chunk_size_chars: 800 },
+    document_parser: { provider: "mineru-cloud", mineru_api_key: "fixture-key" },
+  }));
+  assert.deepEqual(store.getPublicSnapshot(), before);
+  assert.throws(() => store.reset());
+  assert.deepEqual(store.getPublicSnapshot(), before);
+  assert.deepEqual(readdirSync(dir).sort(), ["before.json", "rag.json"]);
+});
+
+test("MinerU credentials stay with the saved or configured origin, including reload and reset", t => {
+  const dir = makeTempDir("savalet-rag-host-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { SAVALET_MINERU_API_KEY: "fixture-env", CUSTOM_KEY: "custom-env" };
+  const config = normalizeAppConfig({ document_parser: { mineru_api_key_env: "CUSTOM_KEY" } }, env);
+  const load = () => createRagSettingsStore({ config, file_path: join(dir, "rag.json"), env });
+  let store = load();
+  function key() {
+    const active = store.getEffectiveDocumentParserConfig();
+    return readMinerUApiKey(active.config, active.env);
+  }
+  assert.equal(key(), "custom-env");
+  store.update({ document_parser: { provider: "mineru-cloud", mineru_api_key: "fixture" } });
+  store.update({ document_parser: { mineru_api_host: "https://mineru.net/v2" } });
+  assert.equal(key(), "fixture");
+  store.update({ document_parser: { mineru_api_host: "https://other.example" } });
+  assert.equal(key(), null);
+  store = load();
+  assert.equal(store.getPublicSnapshot().document_parser.has_mineru_api_key, false);
+  assert.equal(key(), null);
+  store.update({ document_parser: { mineru_api_key: "replacement" } });
+  assert.equal(key(), "replacement");
+  store.reset();
+  assert.equal(key(), "custom-env");
+  const malformed = { mineru_api_host: "https://user@broken.example", mineru_api_key: "invalid-host-key" };
+  assert.throws(() => store.update({ document_parser: malformed }), TypeError);
+  assert.equal(key(), "custom-env");
+  writeFileSync(join(dir, "rag.json"), JSON.stringify({ document_parser: malformed }));
+  store = load();
+  assert.equal(key(), "custom-env");
+});
 
 test("RAG settings, Rerank mandatory test gate, partition overrides, and Recall Test API work end-to-end", async () => {
   const dir = makeTempDir("savalet-rag-settings-");
@@ -184,6 +235,14 @@ test("RAG settings, Rerank mandatory test gate, partition overrides, and Recall 
       assert.equal(initialJson.retrieval.parent_child_enabled, false);
       assert.equal(initialJson.retrieval.preference_embedding_enabled, true);
       assert.equal(initialJson.chunking.chunk_size_chars, 1200);
+
+      const invalid = await fetch(`${base}/api/admin/rag-settings`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ document_parser: { mineru_api_host: "broken", mineru_api_key: "private-fixture" } }),
+      });
+      assert.equal(invalid.status, 400);
+      assert.ok(!(await invalid.text()).includes("private-fixture"));
 
       const updateRes = await fetch(`${base}/api/admin/rag-settings`, {
         method: "PUT",

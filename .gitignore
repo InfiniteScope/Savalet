@@ -67,6 +67,8 @@ savalet-profile-*.json
 
 # 开发工具的本地指令、会话、附件与接入配置
 AGENTS.md
+# Only the application-wide, public interaction and acceptance rules.
+!/apps/AGENTS.md
 CLAUDE.md
 GEMINI.md
 .agents/

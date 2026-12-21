@@ -1,11 +1,17 @@
 import type {
-  ChatPermissionMode, DefaultPermissionMode, KnowledgeGroup, KnowledgePartitionInfo,
+  ChatPermissionMode, DefaultPermissionMode, KnowledgeGroup, KnowledgePartitionInfo, LlmRoutingConfig,
 } from "./types.ts";
 
 export type WriteChoice = DefaultPermissionMode | { autoWriteScope: string };
 export interface NewFolderOptions {
   allowWrite: boolean;
   indexIntoKb: boolean;
+}
+
+/** Mirror the server's fixed route, including older registries with no explicit default. */
+export function composerModel(routing?: LlmRoutingConfig): string {
+  if (!routing || routing.smart_routing_enabled) return "auto";
+  return routing.default_model_id ?? routing.main_model_id ?? routing.fast_model_id ?? "auto";
 }
 
 // This key only invalidates a UI preference. Server-side authorization still applies to each call.

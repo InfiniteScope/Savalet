@@ -8,7 +8,10 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
+import { ConfirmAction } from "./ActionMenu.tsx";
+import type { UiLanguage } from "../lib/theme.ts";
 import { ApiError, resetRagSettings, saveRagSettings } from "../lib/api.ts";
+import { sameService, serviceOrigin } from "../lib/model-services.ts";
 import type {
   DocumentParserProvider,
   ModelRegistrySnapshot,
@@ -20,6 +23,7 @@ import type {
 
 export interface RagSettingsPanelProps {
   settings: RagSettingsSnapshot | null;
+  language?: UiLanguage;
   modelRegistry: ModelRegistrySnapshot | null;
   onSettingsUpdated: (next: RagSettingsSnapshot) => void;
   onOpenRecallTest: () => void;
@@ -48,14 +52,37 @@ const DEFAULT_CHUNKING: RagChunkingSettings = {
   max_lines_per_chunk: 120,
 };
 
+function NumericSetting({ value, min, max, step = 1, label, onChange }: {
+  value: number; min: number; max: number; step?: number; label?: string; onChange: (next: number) => void;
+}) {
+  // Allow intermediate input like "1" while the user is typing "1200".
+  const [draft, setDraft] = useState<string | null>(null);
+  const normalize = (raw: number) => step === 1 ? Math.trunc(raw) : Math.round(raw * 10) / 10;
+  return <input type="number" className={label ? "v2-rag-num-input" : "v2-mc-input"} aria-label={label}
+    min={min} max={max} step={step} value={draft ?? value}
+    onChange={event => {
+      const { value, valueAsNumber } = event.currentTarget;
+      setDraft(value);
+      if (valueAsNumber >= min && valueAsNumber <= max) onChange(normalize(valueAsNumber));
+    }}
+    onBlur={event => {
+      const raw = event.currentTarget.valueAsNumber;
+      if (Number.isFinite(raw)) onChange(Math.max(min, Math.min(max, normalize(raw))));
+      setDraft(null);
+    }} />;
+}
+
 export function RagSettingsPanel({
   settings,
+  language = "zh",
   modelRegistry,
   onSettingsUpdated,
   onOpenRecallTest,
   onOpenRerankConfig,
   onNotify,
 }: RagSettingsPanelProps) {
+  const en = language === "en";
+  const [confirmReset, setConfirmReset] = useState(false);
   const [retrieval, setRetrieval] = useState<RagRetrievalSettings>(
     settings?.retrieval ?? DEFAULT_RETRIEVAL,
   );
@@ -100,33 +127,45 @@ export function RagSettingsPanel({
   const estZhTokens = Math.round(chunking.chunk_size_chars / 1.5);
   const estEnTokens = Math.round(chunking.chunk_size_chars / 4);
   const rerank = modelRegistry?.rerank;
-  const rerankReady = Boolean(rerank?.verified && rerank.model_id);
+  const rerankReady = Boolean(rerank?.verified && rerank.model_id && rerank.enabled);
+  const cloudHost = mineruApiHost.trim() || "https://mineru.net";
+  const sameHost = settings && sameService(settings.document_parser.mineru_api_host, cloudHost);
+  const parserChanged = settings && (parserProvider !== settings.document_parser.provider ||
+    parserTimeoutSec !== Math.round(settings.document_parser.timeout_ms / 1000) ||
+    parserMaxMb !== settings.document_parser.max_file_mb ||
+    (parserProvider === "mineru-local" && mineruLocalUrl !== settings.document_parser.mineru_local_url) ||
+    (parserProvider === "mineru-cloud" && (mineruApiHost !== settings.document_parser.mineru_api_host ||
+      mineruApiKey.trim().length > 0)));
 
   const dirty = useMemo(() => {
     if (!settings) return false;
     return (
       JSON.stringify(retrieval) !== JSON.stringify(settings.retrieval) ||
       JSON.stringify(chunking) !== JSON.stringify(settings.chunking) ||
-      parserProvider !== settings.document_parser.provider ||
-      parserTimeoutSec !== Math.round(settings.document_parser.timeout_ms / 1000) ||
-      parserMaxMb !== settings.document_parser.max_file_mb ||
-      mineruLocalUrl !== settings.document_parser.mineru_local_url ||
-      mineruApiHost !== settings.document_parser.mineru_api_host ||
-      mineruApiKey.trim().length > 0
+      parserChanged
     );
   }, [
     settings,
     retrieval,
     chunking,
-    parserProvider,
-    parserTimeoutSec,
-    parserMaxMb,
-    mineruLocalUrl,
-    mineruApiHost,
-    mineruApiKey,
+    parserChanged,
   ]);
 
   const handleSave = async () => {
+    if (parserChanged && parserProvider === "mineru-local" && !serviceOrigin(mineruLocalUrl.trim())) {
+      setError("请填写有效的 MinerU 本地服务地址。");
+      return;
+    }
+    if (parserChanged && parserProvider === "mineru-cloud") {
+      if (!serviceOrigin(cloudHost)) {
+        setError("请填写有效的 MinerU 云端服务地址。");
+        return;
+      }
+      if (!mineruApiKey.trim() && !(sameHost && settings?.document_parser.has_mineru_api_key)) {
+        setError("请为当前 MinerU 服务填写密钥。切换服务后不会沿用原密钥。");
+        return;
+      }
+    }
     setSaving(true);
     setError(null);
     try {
@@ -134,21 +173,23 @@ export function RagSettingsPanel({
       const res = await saveRagSettings({
         retrieval,
         chunking: { ...chunking, chunk_overlap_chars: clampedOverlap },
-        document_parser: {
+        ...(parserChanged ? { document_parser: {
           provider: parserProvider,
-          timeout_ms: Math.max(5, Math.min(600, parserTimeoutSec)) * 1000,
-          max_file_mb: Math.max(4, Math.min(256, parserMaxMb)),
-          mineru_local_url: mineruLocalUrl.trim(),
-          mineru_api_host: mineruApiHost.trim() || "https://mineru.net",
-          ...(mineruApiKey.trim().length > 0 ? { mineru_api_key: mineruApiKey.trim() } : {}),
-        },
+          timeout_ms: parserTimeoutSec * 1000,
+          max_file_mb: parserMaxMb,
+          ...(parserProvider === "mineru-local" ? { mineru_local_url: mineruLocalUrl.trim() } : {}),
+          ...(parserProvider === "mineru-cloud" ? {
+            mineru_api_host: cloudHost,
+            ...(mineruApiKey.trim() ? { mineru_api_key: mineruApiKey.trim() } : {}),
+          } : {}),
+        } } : {}),
       });
       onSettingsUpdated(res.settings);
       setMineruApiKey("");
       onNotify?.(
         res.index_synced
           ? "已保存检索与分块设置，并同步至本地数据面"
-          : "已保存检索与分块设置（检索参数立即生效）",
+          : "设置已保存，索引服务尚未确认同步。请检查连接后重试。",
       );
     } catch (err) {
       setError(
@@ -164,12 +205,15 @@ export function RagSettingsPanel({
   };
 
   const handleReset = async () => {
+    setConfirmReset(false);
     setResetting(true);
     setError(null);
     try {
       const res = await resetRagSettings();
       onSettingsUpdated(res.settings);
-      onNotify?.("已恢复默认检索与分块设置");
+      onNotify?.(res.index_synced
+        ? en ? "Default retrieval and parser settings restored." : "已恢复检索、分块和解析的默认设置"
+        : en ? "Defaults restored. The index service has yet to confirm the change." : "已恢复默认设置，索引服务尚未确认同步。");
     } catch (err) {
       setError(err instanceof Error ? err.message : "重置失败");
     } finally {
@@ -178,7 +222,16 @@ export function RagSettingsPanel({
   };
 
   return (
-    <div className="v2-rag-root">
+    <div className="v2-rag-root" inert={saving || resetting}
+      data-settings-draft={saving || resetting ? "saving" : dirty ? "rag" : undefined}>
+      {confirmReset && <ConfirmAction
+        title={en ? "Reset retrieval and parser settings?" : "恢复检索、分块和解析的默认设置？"}
+        explanation={en
+          ? "This replaces saved settings and discards unsaved edits. If the MinerU service address changes, the saved API key for the previous service will be cleared."
+          : "将覆盖本页已保存的设置并放弃未保存的修改。如果 MinerU 服务地址发生变化，已保存的旧服务密钥将被清除。"}
+        cancel={en ? "Cancel" : "取消"} confirm={en ? "Reset defaults" : "恢复默认"}
+        onCancel={() => setConfirmReset(false)} onConfirm={() => void handleReset()}
+      />}
       <div className="v2-rag-top-cta">
         <div>
           <div className="v2-mc-card-title">全局 RAG 参数（作用于日常问答、外部 Agent 与文档索引）</div>
@@ -260,18 +313,8 @@ export function RagSettingsPanel({
                   越大覆盖越广，但会占用更多提示词上下文（1–30，默认 6）。
                 </span>
               </div>
-              <input
-                type="number"
-                className="v2-rag-num-input"
-                min={1}
-                max={30}
-                value={retrieval.top_k}
-                aria-label="Top-K 数值"
-                onChange={(e) => {
-                  const n = Math.max(1, Math.min(30, Math.trunc(Number(e.target.value) || 6)));
-                  setRetrieval((prev) => ({ ...prev, top_k: n }));
-                }}
-              />
+              <NumericSetting min={1} max={30} label="Top-K 数值" value={retrieval.top_k}
+                onChange={value => setRetrieval(prev => ({ ...prev, top_k: value }))} />
             </div>
             <input
               type="range"
@@ -314,19 +357,8 @@ export function RagSettingsPanel({
                   1.0 = 词法与向量均衡；调大偏向语义理解，调小偏向精确代码/关键词匹配（0.1–5.0）。
                 </span>
               </div>
-              <input
-                type="number"
-                className="v2-rag-num-input"
-                min={0.1}
-                max={5}
-                step={0.1}
-                value={retrieval.rrf_vector_weight}
-                aria-label="向量融合权重"
-                onChange={(e) => {
-                  const n = Math.max(0.1, Math.min(5, Number(e.target.value) || 1));
-                  setRetrieval((prev) => ({ ...prev, rrf_vector_weight: Math.round(n * 10) / 10 }));
-                }}
-              />
+              <NumericSetting min={0.1} max={5} step={0.1} label="向量融合权重" value={retrieval.rrf_vector_weight}
+                onChange={value => setRetrieval(prev => ({ ...prev, rrf_vector_weight: value }))} />
             </div>
             <input
               type="range"
@@ -386,6 +418,7 @@ export function RagSettingsPanel({
               <span className="v2-setting-desc">
                 {rerankReady
                   ? `当前已验证：${rerank?.provider_name || "Rerank"} · ${rerank?.model_id}（精确编号、文件名命中时跳过重排）`
+                  : rerank?.verified ? "重排模型已暂停，请先在「重排模型」中启用。"
                   : "尚未配置重排模型，可在「模型配置 → 重排模型」中接入 SiliconFlow / Jina / 本地接口。"}
               </span>
             </div>
@@ -467,23 +500,8 @@ export function RagSettingsPanel({
         <div className="v2-mc-grid-2">
           <label className="v2-mc-field">
             <span className="v2-mc-label">分块大小（字符上限，200–6000）</span>
-            <input
-              type="number"
-              className="v2-mc-input"
-              min={200}
-              max={6000}
-              step={50}
-              value={chunking.chunk_size_chars}
-              onChange={(e) => {
-                const nextSize = Math.max(200, Math.min(6000, Math.trunc(Number(e.target.value) || 1200)));
-                const nextMaxOverlap = Math.min(Math.floor(nextSize / 2), 1200);
-                setChunking((prev) => ({
-                  ...prev,
-                  chunk_size_chars: nextSize,
-                  chunk_overlap_chars: Math.min(prev.chunk_overlap_chars, nextMaxOverlap),
-                }));
-              }}
-            />
+            <NumericSetting min={200} max={6000} value={chunking.chunk_size_chars}
+              onChange={size => setChunking(prev => ({ ...prev, chunk_size_chars: size }))} />
             <span className="v2-rag-micro-hint">
               约合 {estZhTokens} 中文 Token / {estEnTokens} 英文 Token
               {estZhTokens > 1000 ? "（本机 Ollama 1024 上下文建议 ≤ 1400 字符）" : ""}
@@ -492,21 +510,8 @@ export function RagSettingsPanel({
 
           <label className="v2-mc-field">
             <span className="v2-mc-label">重叠大小（字符数，0–{maxOverlap}）</span>
-            <input
-              type="number"
-              className="v2-mc-input"
-              min={0}
-              max={maxOverlap}
-              step={20}
-              value={chunking.chunk_overlap_chars}
-              onChange={(e) => {
-                const nextOverlap = Math.max(
-                  0,
-                  Math.min(maxOverlap, Math.trunc(Number(e.target.value) || 0)),
-                );
-                setChunking((prev) => ({ ...prev, chunk_overlap_chars: nextOverlap }));
-              }}
-            />
+            <NumericSetting min={0} max={maxOverlap} value={Math.min(maxOverlap, chunking.chunk_overlap_chars)}
+              onChange={value => setChunking(prev => ({ ...prev, chunk_overlap_chars: value }))} />
             <span className="v2-rag-micro-hint">按完整行边界自动对齐，避免跨块边界语义被割裂（0 = 无重叠）</span>
           </label>
         </div>
@@ -538,19 +543,8 @@ export function RagSettingsPanel({
 
             <label className="v2-mc-field">
               <span className="v2-mc-label">单块最大行数（10–500，默认 120）</span>
-              <input
-                type="number"
-                className="v2-mc-input"
-                min={10}
-                max={500}
-                value={chunking.max_lines_per_chunk}
-                onChange={(e) =>
-                  setChunking((prev) => ({
-                    ...prev,
-                    max_lines_per_chunk: Math.max(10, Math.min(500, Math.trunc(Number(e.target.value) || 120))),
-                  }))
-                }
-              />
+              <NumericSetting min={10} max={500} value={chunking.max_lines_per_chunk}
+                onChange={value => setChunking(prev => ({ ...prev, max_lines_per_chunk: value }))} />
             </label>
           </div>
         ) : null}
@@ -577,7 +571,10 @@ export function RagSettingsPanel({
             <select
               className="v2-mc-select"
               value={parserProvider}
-              onChange={(e) => setParserProvider(e.target.value as DocumentParserProvider)}
+              onChange={(e) => {
+                setMineruApiKey("");
+                setParserProvider(e.target.value as DocumentParserProvider);
+              }}
             >
               <option value="builtin">内置解析器（pdfjs-dist / mammoth / jszip）</option>
               <option value="mineru-local">MinerU 本地服务（失败自动回退内置）</option>
@@ -589,26 +586,14 @@ export function RagSettingsPanel({
           <div className="v2-mc-grid-2">
             <label className="v2-mc-field">
               <span className="v2-mc-label">解析超时（秒）</span>
-              <input
-                type="number"
-                className="v2-mc-input"
-                min={5}
-                max={600}
-                value={parserTimeoutSec}
-                onChange={(e) => setParserTimeoutSec(Math.max(5, Math.min(600, Math.trunc(Number(e.target.value) || 120))))}
-              />
+              <NumericSetting min={5} max={600} value={parserTimeoutSec}
+                onChange={setParserTimeoutSec} />
             </label>
 
             <label className="v2-mc-field">
               <span className="v2-mc-label">单文件上限（MB）</span>
-              <input
-                type="number"
-                className="v2-mc-input"
-                min={4}
-                max={256}
-                value={parserMaxMb}
-                onChange={(e) => setParserMaxMb(Math.max(4, Math.min(256, Math.trunc(Number(e.target.value) || 64))))}
-              />
+              <NumericSetting min={4} max={256} value={parserMaxMb}
+                onChange={setParserMaxMb} />
             </label>
           </div>
         </div>
@@ -634,12 +619,15 @@ export function RagSettingsPanel({
                 type="url"
                 className="v2-mc-input"
                 value={mineruApiHost}
-                onChange={(e) => setMineruApiHost(e.target.value)}
+                onChange={(e) => {
+                  setMineruApiKey("");
+                  setMineruApiHost(e.target.value);
+                }}
                 placeholder="https://mineru.net"
               />
             </label>
             <label className="v2-mc-field">
-              <span className="v2-mc-label">MinerU API Key（仅存本机，留空沿用当前）</span>
+              <span className="v2-mc-label">MinerU API Key（仅存本机，跨服务需重新填写）</span>
               <input
                 type="password"
                 className="v2-mc-input"
@@ -647,7 +635,7 @@ export function RagSettingsPanel({
                 value={mineruApiKey}
                 onChange={(e) => setMineruApiKey(e.target.value)}
                 placeholder={
-                  settings?.document_parser.has_mineru_api_key
+                  sameHost && settings?.document_parser.has_mineru_api_key
                     ? `已存 ${settings.document_parser.mineru_api_key_masked}；留空保持不变`
                     : "输入 MinerU Token"
                 }
@@ -668,17 +656,17 @@ export function RagSettingsPanel({
           type="button"
           className="v2-btn-quiet"
           disabled={saving || resetting}
-          onClick={() => void handleReset()}
+          onClick={() => setConfirmReset(true)}
         >
-          {resetting ? "重置中…" : "恢复默认设置"}
+          {resetting ? en ? "Resetting…" : "重置中…" : en ? "Reset defaults" : "恢复默认设置"}
         </button>
         <button
           type="button"
           className="v2-mc-primary"
-          disabled={saving || !dirty}
+          disabled={saving || resetting || !dirty}
           onClick={() => void handleSave()}
         >
-          {saving ? "保存并同步中…" : dirty ? "保存检索与分块设置" : "已保存最新设置"}
+          {saving ? en ? "Saving…" : "保存并同步中…" : dirty ? en ? "Save retrieval settings" : "保存检索与分块设置" : en ? "Saved" : "已保存最新设置"}
         </button>
       </div>
     </div>

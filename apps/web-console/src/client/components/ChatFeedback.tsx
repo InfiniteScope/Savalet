@@ -3,15 +3,16 @@ import { ApiError, submitChatFeedback } from "../lib/api.ts";
 import type { ChatFeedbackItem, ChatFeedbackReason, ChatMessage, EvidenceSummary } from "../lib/types.ts";
 
 const REASONS = [
-  ["wrong_understanding", "理解/引用有误"],
-  ["outdated_source", "资料已过时"],
-  ["missed_retrieval", "没搜到对的文档"],
-  ["style_or_term", "风格/术语不对"],
+  ["wrong_understanding", "理解/引用有误", "Misread or miscited"],
+  ["outdated_source", "资料已过时", "Outdated source"],
+  ["missed_retrieval", "没搜到对的文档", "Missed document"],
+  ["style_or_term", "风格/术语不对", "Style or terminology"],
 ] as const;
 
 export function ChatFeedback({
-  sessionId, query, message, onSaved,
+  en, sessionId, query, message, onSaved,
 }: {
+  en: boolean;
   sessionId: string;
   query: string;
   message: ChatMessage;
@@ -58,8 +59,8 @@ export function ChatFeedback({
       onSaved(result.item);
     } catch (error) {
       setError(error instanceof ApiError && error.code === "DOCUMENT_NOT_FOUND"
-        ? "目标文档已不可用，请重新选择或清除目标。"
-        : "指正提交失败，请重试。");
+        ? (en ? "Document unavailable. Change or clear the selection." : "目标文档已不可用，请重新选择或清除目标。")
+        : (en ? "Could not save feedback. Try again." : "指正提交失败，请重试。"));
     } finally {
       setSaving(false);
     }
@@ -76,12 +77,18 @@ export function ChatFeedback({
         onClick={() => setOpen((current) => !current)}
         disabled={saving}
       >
-        指正
+        {en ? "Feedback" : "指正"}
       </button>
       {open ? (
-        <form className="v2-fb-card" onSubmit={(event) => void submit(event)}>
-          <div className="v2-fb-reasons" role="group" aria-label="指正原因">
-            {REASONS.map(([value, label]) => (
+        <form className="v2-fb-card" onSubmit={(event) => void submit(event)}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229 || saving) return;
+            event.preventDefault();
+            (event.currentTarget.previousElementSibling as HTMLButtonElement)?.focus();
+            setOpen(false);
+          }}>
+          <div className="v2-fb-reasons" role="group" aria-label={en ? "Feedback reason" : "指正原因"}>
+            {REASONS.map(([value, label, english]) => (
               <button
                 key={value}
                 className="v2-fb-reason"
@@ -90,19 +97,19 @@ export function ChatFeedback({
                 disabled={saving}
                 onClick={() => setReason(value)}
               >
-                {label}
+                {en ? english : label}
               </button>
             ))}
           </div>
           {docs.size > 0 ? (
             <select
               className="v2-fb-field"
-              aria-label="目标文档（可选）"
+              aria-label={en ? "Document (optional)" : "目标文档（可选）"}
               value={docId}
               disabled={saving}
               onChange={(event) => setDocId(event.target.value)}
             >
-              <option value="">目标文档（可选）</option>
+              <option value="">{en ? "Document (optional)" : "目标文档（可选）"}</option>
               {[...docs.values()].map((doc) => (
                 <option value={doc.doc_id} key={doc.doc_id}>{doc.title || doc.locator?.path || doc.doc_id}</option>
               ))}
@@ -111,8 +118,8 @@ export function ChatFeedback({
           <div className="v2-fb-actions">
             <input
               className="v2-fb-field"
-              aria-label="指正内容"
-              placeholder="写一句具体的指正"
+              aria-label={en ? "Correction" : "指正内容"}
+              placeholder={en ? "What should change?" : "写一句具体的指正"}
               value={note}
               maxLength={1000}
               required
@@ -120,7 +127,7 @@ export function ChatFeedback({
               onChange={(event) => setNote(event.target.value)}
             />
             <button className="v2-fb-submit" type="submit" disabled={saving || !reason || !note.trim()}>
-              {saving ? "提交中…" : "提交指正"}
+              {saving ? (en ? "Sending…" : "提交中…") : (en ? "Send" : "提交指正")}
             </button>
             <button
               className="v2-fb-quiet"
@@ -128,7 +135,7 @@ export function ChatFeedback({
               disabled={saving}
               onClick={() => { setOpen(false); setError(""); }}
             >
-              取消
+              {en ? "Cancel" : "取消"}
             </button>
           </div>
           {error ? <p className="v2-fb-error" role="alert">{error}</p> : null}

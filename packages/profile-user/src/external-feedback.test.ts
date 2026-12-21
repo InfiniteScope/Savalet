@@ -29,6 +29,8 @@ test("a refusal about personal memory is distinct from a task restriction", () =
     "别把这些话存起来。", "我不希望你把这件事情作为长期记忆。", "不要记住任何东西。",
     "Don’t remember this conversation.", "Please do not send this to Savalet.",
     "Please don’t remember anything about me.", "Do not record anything from this chat.",
+    "这部分是私下交流，别记到我的资料里。", "不要留存这段聊天。", "别把我的偏好写入个人档案。",
+    "Please leave this conversation out of my profile.", "Keep it out of your memory.",
   ]) {
     assert.equal(externalOptOut(text), true, text);
     assert.equal(safeExternalStatement(text), false, text);

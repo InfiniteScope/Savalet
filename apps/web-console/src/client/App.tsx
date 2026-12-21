@@ -100,7 +100,7 @@ import {
   formatContextTokensShort,
   resolveActiveModelContextLimit,
 } from "./lib/context-limits.ts";
-import { autoWriteScope, resolveWriteChoice } from "./lib/composer-choices.ts";
+import { autoWriteScope, composerModel, resolveWriteChoice } from "./lib/composer-choices.ts";
 import type { NewFolderOptions, WriteChoice } from "./lib/composer-choices.ts";
 import type {
   AnswerUsage,
@@ -109,9 +109,7 @@ import type {
   AuthSessionState,
   ChatInteractionMode,
   ChatMessage,
-  ChatModelOverride,
   CompactionCheckpoint,
-  EvidenceSummary,
   HarnessSettingsSnapshot,
   HealthPayload,
   KnowledgeGroup,
@@ -149,7 +147,7 @@ import { deferredPanel } from "./components/DeferredPanel.tsx";
 import { discoverySummary } from "./lib/api.ts";
 import type { GuideTarget } from "./lib/handbook.ts";
 import type { GettingStartedProps as GettingStartedHostProps } from "./components/GettingStarted.tsx";
-import type { SettingsTab } from "./components/SettingsModal.tsx";
+import type { SettingsNavigation, SettingsTab } from "./components/SettingsModal.tsx";
 import type { ModelConfigSubTab } from "./components/ModelConfigPanel.tsx";
 import {
   evaluateGettingStartedAutoOpen,
@@ -175,6 +173,7 @@ import {
   type DirectoryImportMode,
 } from "./components/Dialogs.tsx";
 import { historyWithDrafts, type Draft } from "./lib/session-drafts.ts";
+import { chatEvidence } from "./lib/chat-turns.ts";
 import { ChatWelcome } from "./components/ChatWelcome.tsx";
 import { SessionHistory, searchHistoryKey } from "./components/SessionHistory.tsx";
 import { SidebarSash } from "./components/SidebarSash.tsx";
@@ -459,12 +458,14 @@ export function App() {
   }, []);
   const [rightTab, setRightTab] = useState<RightTab>("evidence");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsNavigation = useRef<SettingsNavigation>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [settingsFocus, setSettingsFocus] = useState<"closeMode" | "archive" | null>(null);
   const [settingsModelSubTab, setSettingsModelSubTab] = useState<ModelConfigSubTab>("llm");
   const [recallPartitionId, setRecallPartitionId] = useState<string | null>(null);
   const [partitionDetail, setPartitionDetail] = useState<string | null>(null);
   const [ragSettings, setRagSettings] = useState<RagSettingsSnapshot | null>(null);
+  const ragFetchSeq = useRef(0);
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => readUiPreferences());
   const [harnessSettings, setHarnessSettings] = useState<HarnessSettingsSnapshot | null>(null);
   const [harnessLoaded, setHarnessLoaded] = useState(false);
@@ -496,10 +497,23 @@ export function App() {
   const ownerLoadEpochRef = useRef(0);
   const harnessFetchSeqRef = useRef(0);
   const harnessMutationSeqRef = useRef(0);
+  const harnessSnapshotTime = useRef(0);
   const sessionsFetchSeqRef = useRef(0);
   const harnessDefaultsAppliedRef = useRef(false);
   const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  // A tray event can close Settings and open a previously inert drawer in
+  // the same update. Focus after React has committed and restored the old
+  // dialog focus. The request object also lets repeated shortcuts refocus.
+  const [focusRequest, requestFocus] = useState<{ field: "search" | "composer" } | null>(null);
+  useEffect(() => {
+    if (!focusRequest || document.querySelector("dialog[open],.v2-modal-backdrop")) return;
+    const search = focusRequest.field === "search";
+    const field = search ? sessionSearchInputRef.current : composerInputRef.current;
+    if (!field || field.closest("[inert]")) return;
+    field.focus({ preventScroll: true });
+    if (search) field.select();
+  }, [focusRequest]);
   const sentPromptHistoryRef = useRef<string[]>([]);
   const promptHistoryIdxRef = useRef<number>(-1);
   const promptHistoryDraftRef = useRef<string>("");
@@ -541,7 +555,9 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [sessionId, setSessionId] = useState(() => readRememberedSessionId() || newSessionId());
+  // Only adopt a remembered ID after its history and scope have actually loaded.
+  const [sessionId, setSessionId] = useState(newSessionId);
+  const [historyError, setHistoryError] = useState(false);
   const [savedSessions, setSavedSessions] = useState<SessionSummaryItem[]>([]);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => new Map());
   const historyChats = useMemo(() => historyWithDrafts(savedSessions, drafts, language === "en"),
@@ -580,7 +596,9 @@ export function App() {
     pending_docs: number;
   } | null>(null);
   const [modelRegistry, setModelRegistry] = useState<ModelRegistrySnapshot | null>(null);
-  const [modelOverride, setModelOverride] = useState<ChatModelOverride>("auto");
+  const modelOverride = composerModel(modelRegistry?.routing);
+  const modelRegistrySeqRef = useRef(0);
+  const [savingModel, setSavingModel] = useState(false);
   const [interactionMode, setInteractionMode] = useState<ChatInteractionMode>("chat");
   const [writeChoice, setWriteChoice] = useState<WriteChoice | null>(null);
   const [strictGrounding, setStrictGrounding] = useState(false);
@@ -598,6 +616,10 @@ export function App() {
   const [knowledgeGroups, setKnowledgeGroups] = useState<KnowledgeGroup[]>([]);
   const [knowledgePartitions, setKnowledgePartitions] = useState<KnowledgePartitionInfo[]>([]);
   const [knowledgeLoading, setKnowledgeLoading] = useState(false);
+  const [knowledgeError, setKnowledgeError] = useState("");
+  const knowledgeFetchSeq = useRef(0);
+  const [savingPartition, setSavingPartition] = useState(false);
+  const partitionRevision = useRef(0);
   const [canManageLocal, setCanManageLocal] = useState(false);
   const [terminalDockOpen, setTerminalDockOpen] = useState(false);
   function toggleTerminal() {
@@ -613,6 +635,7 @@ export function App() {
   const [profileEntries, setProfileEntries] = useState<ProfileEntry[]>([]);
   const [profilePromptBudget, setProfilePromptBudget] = useState<ProfilePromptBudget | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [reviewSuggestions, setReviewSuggestions] = useState(false);
   const [profileSynthesizing, setProfileSynthesizing] = useState(false);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [exportScope, setExportScope] = useState("");
@@ -620,11 +643,19 @@ export function App() {
   const [exportPreview, setExportPreview] = useState<{
     format: "json" | "markdown";
     text: string;
+    copyFailed?: boolean;
   } | null>(null);
   const [exporting, setExporting] = useState(false);
+  const exportRequest = useRef(0);
+  const closeExportPreview = useCallback(() => {
+    exportRequest.current++;
+    setExportPreview(null);
+    setExporting(false);
+  }, []);
 
   // ---------- 受控写入确认与目录确认弹窗 ----------
-  const [approval, setApproval] = useState<PendingApproval | null>(null);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const approval = approvals[0] ?? null;
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [approvalStatus, setApprovalStatus] = useState("");
   const [pendingImport, setPendingImport] = useState<{
@@ -673,7 +704,6 @@ export function App() {
   }, [ownerView, canManageLocal, centerView === "discovery"]);
   const canLogin =
     authMode === "legacy" || authMode === "offline" || Boolean(session?.can_login_with_token);
-  const canLogout = Boolean(session?.can_logout) || (authMode === "legacy" && legacyOwner);
 
   const showToast = useCallback((text: string, tone: "info" | "error" = "info") => {
     setNotice({ text, tone });
@@ -793,13 +823,18 @@ export function App() {
 
   // ---------- 数据加载 ----------
   const loadKnowledgeOrg = useCallback(async (): Promise<void> => {
-    if (!isOwner) return;
+    if (!isOwner || !currentComposer.current.ownerView) return;
+    const epoch = ownerLoadEpochRef.current;
+    const seq = ++knowledgeFetchSeq.current;
+    const current = () => epoch === ownerLoadEpochRef.current && seq === knowledgeFetchSeq.current;
     setKnowledgeLoading(true);
     try {
       const [org, wsList] = await Promise.all([
         fetchKnowledgeOrg(),
         fetchWorkspaces().catch(() => [] as WorkspaceInfo[]),
       ]);
+      if (!current()) return;
+      setKnowledgeError("");
       setKnowledgeGroups(org.groups);
       setKnowledgePartitions(org.partitions);
       setCanManageLocal(org.can_manage_local);
@@ -820,19 +855,20 @@ export function App() {
       }
       // A disconnected scope stays explicit until the user chooses a replacement.
     } catch (error) {
-      if (authMode === "legacy") {
+      if (!current()) return;
+      if (authMode === "legacy" && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
         setLegacyOwner(false);
         showToast(describeError(error, "Token 校验未通过"), "error");
       } else {
-        showToast(describeError(error, "读取知识库分区与分组失败"), "error");
+        setKnowledgeError(describeError(error, currentComposer.current.en ? "Could not load the library." : "读取知识库分区与分组失败"));
       }
     } finally {
-      setKnowledgeLoading(false);
+      if (current()) setKnowledgeLoading(false);
     }
   }, [isOwner, authMode, showToast]);
 
   const loadProfile = useCallback(async (): Promise<void> => {
-    if (!isOwner) return;
+    if (!isOwner || !currentComposer.current.ownerView) return;
     const epoch = ownerLoadEpochRef.current;
     const seq = ++profileFetchSeqRef.current;
     const current = () => epoch === ownerLoadEpochRef.current && seq === profileFetchSeqRef.current;
@@ -844,7 +880,9 @@ export function App() {
       setProfilePromptBudget(snapshot.prompt_budget ?? null);
     } catch (error) {
       if (!current()) return;
-      if (authMode === "legacy") setLegacyOwner(false);
+      if (authMode === "legacy" && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        setLegacyOwner(false);
+      }
       showToast(describeError(error, language === "en" ? "Could not load your profile." : "读取用户画像失败"), "error");
     } finally {
       if (current()) setProfileLoading(false);
@@ -856,24 +894,27 @@ export function App() {
   } = useSidebarCounts(ownerView, centerView === "profile", profileEntries, loadProfile);
 
   const loadSessions = useCallback(async (): Promise<SessionSummaryItem[]> => {
-    if (!isOwner) return [];
+    if (!isOwner || !currentComposer.current.ownerView) return [];
     const epoch = ownerLoadEpochRef.current;
     const fetchSeq = ++sessionsFetchSeqRef.current;
+    const revision = partitionRevision.current;
     try {
       const payload = await fetchSessions();
       if (epoch !== ownerLoadEpochRef.current || fetchSeq !== sessionsFetchSeqRef.current) {
         return payload.sessions;
       }
+      setHistoryError(false);
       setSavedSessions(payload.sessions);
       setAutoCompactTokens(payload.settings.auto_compact_tokens);
       const nextDefaultPartition = payload.settings.default_partition_id ?? null;
-      setDefaultPartitionId(nextDefaultPartition);
-      if (!sessionsBootstrappedRef.current && payload.sessions.length === 0 && nextDefaultPartition) {
+      if (revision === partitionRevision.current) setDefaultPartitionId(nextDefaultPartition);
+      if (revision === partitionRevision.current && !sessionsBootstrappedRef.current && payload.sessions.length === 0 && nextDefaultPartition) {
         setActivePartitionId((cur) => (cur ? cur : nextDefaultPartition));
       }
       if (payload.presets.length > 0) setThresholdPresets(payload.presets);
       return payload.sessions;
     } catch {
+      if (epoch === ownerLoadEpochRef.current && fetchSeq === sessionsFetchSeqRef.current) setHistoryError(true);
       return [];
     } finally {
       if (epoch === ownerLoadEpochRef.current && fetchSeq === sessionsFetchSeqRef.current) {
@@ -887,7 +928,7 @@ export function App() {
   const composerState = {
     ownerView, sessionId, input, attachments, interactionMode, strictGrounding, activePartitionId,
     drafts, savedSessions, knowledgePartitions, defaultWrite, readOnly: permissionMode === "read_only",
-    blocked: busy || !!approval || uploadingAttachment || compacting,
+    blocked: busy || !!approval || uploadingAttachment || compacting || savingPartition || attachingWorkspace,
     hasMessages: messages.length > 0, en: language === "en",
     defaultStrict: harnessSettings?.safety.default_strict_grounding ?? false,
   };
@@ -962,7 +1003,7 @@ export function App() {
           setWriteChoice("read_only");
           showToast(current.en ? "Draft restored. Choose a new folder before sending." : "草稿已恢复，原目录不可用。发送前请重新选择范围。");
         }
-        setApproval(null);
+        setApprovals([]);
         setApprovalStatus("");
         setSelectedEvidenceId(null);
         setCenterView("chat");
@@ -973,7 +1014,8 @@ export function App() {
           }
         }
       } catch (error) {
-        if (seq === sessionRequest.current) showToast(describeError(error, "加载历史对话失败"), "error");
+        if (seq === sessionRequest.current) showToast(current.en ? "Could not open this chat. Try again from the sidebar."
+          : describeError(error, "加载历史对话失败，请从侧栏重试。"), "error");
       }
     },
     [isOwner, showToast, canLeaveChat, changeDraft],
@@ -981,25 +1023,29 @@ export function App() {
 
   const loadModelRegistry = useCallback(async () => {
     if (!isOwner) return;
+    const seq = ++modelRegistrySeqRef.current;
     try {
       const snapshot = await fetchModelRegistry();
-      setModelRegistry(snapshot);
+      if (seq === modelRegistrySeqRef.current) setModelRegistry(snapshot);
     } catch {
-      // 模型注册表暂不可用时静默回退到 health 展示。
+      if (seq === modelRegistrySeqRef.current) {
+        showToast(currentComposer.current.en ? "Could not load models. Retry in model settings." : "未能读取模型，可在模型设置中重试。", "error");
+      }
     }
-  }, [isOwner]);
+  }, [isOwner, showToast]);
 
   const loadRagSettings = useCallback(async () => {
     if (!isOwner) return;
+    const seq = ++ragFetchSeq.current;
     try {
       const snapshot = await fetchRagSettings();
-      setRagSettings(snapshot);
+      if (seq === ragFetchSeq.current) setRagSettings(snapshot);
     } catch {
       // RAG 设置暂不可用时沿用安全默认值。
     }
   }, [isOwner]);
 
-  const loadHarnessSettings = useCallback(async () => {
+  const loadHarnessSettings = useCallback(async (reconcile = false) => {
     if (!isOwner) return;
     const epoch = ownerLoadEpochRef.current;
     const fetchSeq = ++harnessFetchSeqRef.current;
@@ -1012,6 +1058,7 @@ export function App() {
       if (mutationSeqAtStart !== harnessMutationSeqRef.current) {
         return;
       }
+      harnessSnapshotTime.current = Date.parse(snapshot.updated_at);
       if (snapshot.onboarding?.getting_started_seen === true) {
         guideSeenPersistedRef.current = true;
       }
@@ -1024,64 +1071,36 @@ export function App() {
         setStrictGrounding(snapshot.safety.default_strict_grounding);
       }
     } catch {
-      // Harness 个性化设置暂不可用时沿用默认。
+      if (reconcile && epoch === ownerLoadEpochRef.current && fetchSeq === harnessFetchSeqRef.current &&
+          mutationSeqAtStart === harnessMutationSeqRef.current) {
+        showToast(currentComposer.current.en ? "Could not verify the latest settings. Reload to check."
+          : "未能核对最新设置，请刷新后确认。", "error");
+      }
     } finally {
       if (epoch === ownerLoadEpochRef.current && fetchSeq === harnessFetchSeqRef.current) {
         setHarnessLoaded(true);
       }
     }
-  }, [isOwner]);
+  }, [isOwner, showToast]);
 
-  const handleSelectModel = useCallback(
-    (modelId: string) => {
-      setModelOverride(modelId);
-      if (modelRegistry?.routing.smart_routing_enabled) {
-        void updateModelRouting({
-          smart_routing_enabled: false,
-          default_model_id: modelId,
-        })
-          .then((res) => setModelRegistry(res.registry))
-          .catch(() => {});
+  const saveModelChoice = useCallback(async (change: () => Promise<{ registry: ModelRegistrySnapshot }>) => {
+    if (!ownerView || savingModel) return;
+    const seq = ++modelRegistrySeqRef.current;
+    setSavingModel(true);
+    try {
+      const { registry } = await change();
+      if (seq === modelRegistrySeqRef.current) {
+        setModelRegistry(registry);
+        showToast(language === "en" ? "Model settings saved" : "模型设置已保存");
       }
-    },
-    [modelRegistry],
-  );
-
-  const handleToggleSmartRouting = useCallback(
-    async (enabled: boolean) => {
-      try {
-        const res = await updateModelRouting({ smart_routing_enabled: enabled });
-        setModelRegistry(res.registry);
-        if (enabled) {
-          setModelOverride("auto");
-          showToast("已开启智能双档路由");
-        } else {
-          const fallback =
-            res.registry.routing.default_model_id ??
-            res.registry.routing.main_model_id ??
-            res.registry.llm_models.find((m) => m.verified)?.id ??
-            "auto";
-          setModelOverride(fallback);
-          showToast("已关闭智能路由，当前固定使用选定模型");
-        }
-      } catch (error) {
-        showToast(describeError(error, "切换智能路由失败"), "error");
+    } catch (error) {
+      if (seq === modelRegistrySeqRef.current) {
+        showToast(describeError(error, language === "en" ? "Could not save model settings. Try again." : "未能保存模型设置，请重试。"), "error");
       }
-    },
-    [showToast],
-  );
-
-  const handleToggleModelFavorite = useCallback(
-    async (modelId: string, favorite: boolean) => {
-      try {
-        const res = await patchLlmModel(modelId, { favorite });
-        setModelRegistry(res.registry);
-      } catch (error) {
-        showToast(describeError(error, "更新收藏状态失败"), "error");
-      }
-    },
-    [showToast],
-  );
+    } finally {
+      setSavingModel(false);
+    }
+  }, [ownerView, savingModel, language, showToast]);
 
   useEffect(() => {
     if (!ownerView) return;
@@ -1123,6 +1142,7 @@ export function App() {
     guideSeenPersistedRef.current = false;
     guidePersistInFlightRef.current = null;
     harnessDefaultsAppliedRef.current = false;
+    harnessSnapshotTime.current = 0;
     setHarnessSettings(null);
     setHarnessLoaded(false);
     setSessionsLoaded(false);
@@ -1131,9 +1151,29 @@ export function App() {
     sessionsBootstrappedRef.current = false;
     previewReturn.current = null;
     setSavedSessions([]);
+    setHistoryError(false);
+    setDefaultPartitionId(null);
+    setDiscoveryCount(0);
+    setAtlasSummary(null);
+    setPendingImport(null);
+    setWorkspaceConfirmError("");
+    setPartitionDetail(null);
+    setKnowledgeLoading(false);
+    setKnowledgeError("");
+    setCanManageLocal(false);
+    setKnowledgePartitions([]);
+    setKnowledgeGroups([]);
+    setWorkspaces([]);
+    modelRegistrySeqRef.current++;
+    setModelRegistry(null);
+    ragFetchSeq.current++;
+    setRagSettings(null);
     setProfileEntries([]);
     setProfilePromptBudget(null);
     setProfileLoading(false);
+    setExportScope("");
+    setIncludeDrafts(false);
+    closeExportPreview();
     setGuideSource((cur) => {
       if (cur === "auto") {
         guideSourceRef.current = null;
@@ -1141,7 +1181,7 @@ export function App() {
       }
       return cur;
     });
-  }, [isOwner]);
+  }, [isOwner, closeExportPreview]);
 
   useEffect(() => {
     if (!ownerView && guideSource === "auto") {
@@ -1211,14 +1251,18 @@ export function App() {
     };
   }, [health?.desktop_host, authReady, isOwner]);
 
+  const windowActionFailed = useCallback(() => {
+    showToast(language === "en" ? "Could not control the desktop window. Try again." : "窗口操作失败，请重试。", "error");
+  }, [language, showToast]);
+
   const handleToggleMaximizeWindow = useCallback(async () => {
     try {
       const res = await toggleMaximizeDesktopWindow();
       setWindowMaximized(Boolean(res.maximized));
     } catch {
-      /* ignore */
+      windowActionFailed();
     }
-  }, []);
+  }, [windowActionFailed]);
 
   // 后台存在待索引队列时自动每 5 秒刷新健康进度与知识库统计，归零或窗口隐藏时自动暂停。
   const indexQueueDepth = health?.ipc?.index_queue_depth ?? 0;
@@ -1269,6 +1313,8 @@ export function App() {
     if (options?.logout) {
       abortRef.current?.abort();
       previewReturn.current = null;
+      rememberSessionId("");
+      setDrawer(null);
       setInput("");
       setDrafts(new Map());
     } else {
@@ -1288,24 +1334,32 @@ export function App() {
     setActiveSessionStats(null);
     setActiveCheckpoints([]);
     setExpandedCheckpointId(null);
-    setApproval(null);
+    setApprovals([]);
     setApprovalStatus("");
     setSelectedEvidenceId(null);
     setServerRole(null);
     setAttachments([]);
-    setWriteChoice(harnessSettings?.safety.default_permission_mode ?? null);
-    if (harnessSettings) {
-      setStrictGrounding(harnessSettings.safety.default_strict_grounding);
-    }
+    setWriteChoice(options?.logout ? null : harnessSettings?.safety.default_permission_mode ?? null);
+    setStrictGrounding(!options?.logout && !!harnessSettings?.safety.default_strict_grounding);
     setCenterView("chat");
     setTerminalDockOpen(false);
     if (!options?.logout && !options?.switchView && !options?.discardId) {
-      window.requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
+      requestFocus({ field: "composer" });
       if (currentComposer.current.ownerView && (currentComposer.current.input.trim() || currentComposer.current.attachments.length)) {
         showToast(currentComposer.current.en ? "Draft kept in this window" : "草稿已暂存，关闭应用前可在侧栏找回");
       }
     }
   }, [defaultPartitionId, harnessSettings, knowledgePartitions, canLeaveChat, changeDraft, clearSessionQuery, showToast]);
+
+  // A rejected legacy token can end an owner session without going through the logout button.
+  useLayoutEffect(() => {
+    if (isOwner || view !== "owner") return;
+    clearLegacyToken();
+    setView("guest");
+    setRightTab("evidence");
+    setSettingsOpen(false);
+    resetConversation({ logout: true });
+  }, [isOwner, view, resetConversation]);
 
   const switchAudience = useCallback((next: "guest" | "owner") => {
     const current = currentComposer.current;
@@ -1323,55 +1377,58 @@ export function App() {
       nextPartitionId: string,
       options?: { rememberDefault?: boolean; partitionNameOverride?: string; silent?: boolean },
     ): Promise<boolean> => {
+      const current = currentComposer.current;
+      if (!ownerView || !current.ownerView || sessionId !== current.sessionId) return false;
+      if (busy || approval || savingPartition || pendingRemoval.current.has(sessionId)) {
+        showToast(current.en ? "Finish the current operation before changing workspaces." : "请等当前操作完成后再切换工作区。");
+        return false;
+      }
+      const epoch = ownerLoadEpochRef.current;
       const normalized = nextPartitionId.trim();
-      setActivePartitionId(normalized);
+      sessionsBootstrappedRef.current = true;
+      sessionRequest.current++;
+      setSavingPartition(true);
       const partitionName =
         options?.partitionNameOverride?.trim() ||
         (normalized.length > 0
           ? (knowledgePartitions.find((item) => item.id === normalized)?.name ?? normalized)
-          : "全部知识库");
-
-      const isPersistedSession = savedSessions.some((item) => item.session_id === sessionId);
-      let sessionSaved = true;
-      let defaultSaved = true;
-      if (ownerView && isPersistedSession) {
-        try {
+          : current.en ? "All knowledge" : "全部知识库");
+      let applied = false;
+      try {
+        if (current.savedSessions.some(item => item.session_id === sessionId)) {
           await updatePersistedSession(sessionId, { partition_id: normalized || null });
+          if (epoch !== ownerLoadEpochRef.current) return false;
           setSavedSessions((prev) =>
             prev.map((item) =>
               item.session_id === sessionId ? { ...item, partition_id: normalized || null } : item,
             ),
           );
-        } catch (error) {
-          sessionSaved = false;
-          showToast(describeError(error, "保存当前对话工作区失败"), "error");
         }
-      }
-
-      if (ownerView && options?.rememberDefault !== false) {
-        setDefaultPartitionId(normalized || null);
-        try {
+        setActivePartitionId(normalized);
+        applied = true;
+        if (options?.rememberDefault !== false) {
           const res = await updateSessionSettings({ default_partition_id: normalized || null });
+          if (epoch !== ownerLoadEpochRef.current) return false;
+          partitionRevision.current++;
           setDefaultPartitionId(res.settings.default_partition_id ?? null);
-          if (sessionSaved && !options?.silent) {
-            showToast(
-              normalized
-                ? `本对话已切换至「${partitionName}」（新对话将默认沿用）`
-                : "本对话已切换至「全部知识库」（新对话将默认沿用）",
-            );
-          }
-        } catch (error) {
-          defaultSaved = false;
-          if (sessionSaved) {
-            showToast(describeError(error, "保存默认工作区偏好失败"), "error");
-          }
         }
-      } else if (sessionSaved && !options?.silent) {
-        showToast(normalized ? `本对话已限定工作区「${partitionName}」` : "本对话已切换至「全部知识库」");
+        if (!options?.silent) {
+          showToast(current.en ? `Using ${partitionName}` + (options?.rememberDefault === false ? "" : " for this and new chats")
+            : `本对话已切换至「${partitionName}」` + (options?.rememberDefault === false ? "" : "（新对话将默认沿用）"));
+        }
+        return true;
+      } catch (error) {
+        if (epoch !== ownerLoadEpochRef.current) return false;
+        const message = applied
+          ? (current.en ? "Changed this chat only. Could not save the default." : "仅当前对话已切换，未能保存新对话默认工作区。")
+          : (current.en ? "Could not change workspace." : "未能切换当前对话工作区。");
+        showToast(message + " " + describeError(error, ""), "error");
+        return false;
+      } finally {
+        setSavingPartition(false);
       }
-      return sessionSaved && defaultSaved;
     },
-    [knowledgePartitions, ownerView, savedSessions, sessionId, showToast],
+    [knowledgePartitions, ownerView, sessionId, busy, approval, savingPartition, showToast],
   );
 
   const selectLibrary = useCallback((id: string) => {
@@ -1491,11 +1548,21 @@ export function App() {
     setInput(value);
   }, []);
 
+  const toggleGuideLines = useCallback(() => {
+    setGuideLinesEnabled(!guideLinesEnabled);
+    if (guideLinesEnabled) return;
+    setCenterView("chat");
+    setTerminalDockOpen(false);
+    setRightTab("evidence");
+    setRightOpen(true);
+  }, [guideLinesEnabled, setRightOpen]);
+
   // 全局高频快捷键（支持在 设置 -> 快捷键 中自由调整）
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (
-        event.defaultPrevented ||
+        event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        document.querySelector("dialog[open]") ||
         shouldBlockGlobalShortcuts({
           settingsOpen,
           guideOpen,
@@ -1510,28 +1577,24 @@ export function App() {
 
       if (matchesKeyCombo(event, resolvedShortcuts.new_chat)) {
         event.preventDefault();
-        resetConversation();
+        if (!event.repeat) resetConversation();
         return;
       }
       if (ownerView && matchesKeyCombo(event, resolvedShortcuts.search_sessions)) {
         event.preventDefault();
         setLeftOpen(true);
-        window.setTimeout(() => {
-          sessionSearchInputRef.current?.focus();
-          sessionSearchInputRef.current?.select();
-        }, 40);
+        requestFocus({ field: "search" });
         return;
       }
       if (matchesKeyCombo(event, resolvedShortcuts.focus_composer)) {
         event.preventDefault();
         setDrawer(null);
+        setTerminalDockOpen(false);
         setCenterView("chat");
-        window.setTimeout(() => {
-          composerInputRef.current?.focus();
-        }, 20);
+        requestFocus({ field: "composer" });
         return;
       }
-      if (matchesKeyCombo(event, resolvedShortcuts.toggle_left_sidebar)) {
+      if (ownerView && matchesKeyCombo(event, resolvedShortcuts.toggle_left_sidebar)) {
         event.preventDefault();
         setLeftOpen(!leftOpen);
         return;
@@ -1551,7 +1614,7 @@ export function App() {
         setSettingsOpen(true);
         return;
       }
-      if (ownerView && matchesKeyCombo(event, resolvedShortcuts.toggle_interaction_mode)) {
+      if (ownerView && !busy && matchesKeyCombo(event, resolvedShortcuts.toggle_interaction_mode)) {
         event.preventDefault();
         setInteractionMode((prev) => {
           const next = prev === "work" ? "chat" : "work";
@@ -1579,7 +1642,7 @@ export function App() {
       }
       if (matchesKeyCombo(event, resolvedShortcuts.toggle_guide_lines)) {
         event.preventDefault();
-        setGuideLinesEnabled((prev) => !prev);
+        toggleGuideLines();
         return;
       }
       if (desktopTerminalAvailable && matchesKeyCombo(event, resolvedShortcuts.toggle_terminal)) {
@@ -1591,6 +1654,8 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [
     approval,
+    busy,
+    toggleGuideLines,
     centerView,
     compact,
     desktopTerminalAvailable,
@@ -1686,23 +1751,19 @@ export function App() {
 
   const handleChangeCompactThreshold = useCallback(
     async (nextTokens: number): Promise<void> => {
+      const epoch = ownerLoadEpochRef.current;
       try {
         const res = await updateSessionSettings(nextTokens);
+        if (epoch !== ownerLoadEpochRef.current) return;
         setAutoCompactTokens(res.settings.auto_compact_tokens);
         if (res.presets.length > 0) setThresholdPresets(res.presets);
-        if (activeSessionStats) {
-          setActiveSessionStats({
-            ...activeSessionStats,
-            threshold_tokens: res.settings.auto_compact_tokens,
-            usage_ratio:
-              res.settings.auto_compact_tokens > 0
-                ? activeSessionStats.active_tokens / res.settings.auto_compact_tokens
-                : 0,
-            needs_compaction:
-              res.settings.auto_compact_tokens > 0 &&
-              activeSessionStats.active_tokens >= res.settings.auto_compact_tokens,
-          });
-        }
+        const tokens = res.settings.auto_compact_tokens;
+        setActiveSessionStats(current => current && ({
+          ...current,
+          threshold_tokens: tokens,
+          usage_ratio: tokens > 0 ? current.active_tokens / tokens : 0,
+          needs_compaction: tokens > 0 && current.active_tokens >= tokens,
+        }));
         showToast(
           res.settings.auto_compact_tokens === 0
             ? (language === "en" ? "Auto-compaction disabled (manual still available)" : "已关闭自动上下文压缩（保留手动压缩）")
@@ -1711,10 +1772,12 @@ export function App() {
                 : `自动压缩阈值已更新为 ${formatContextTokensShort(res.settings.auto_compact_tokens, "zh")}（${res.settings.auto_compact_tokens.toLocaleString()} tokens）`),
         );
       } catch (error) {
-        showToast(describeError(error, "更新压缩阈值失败"), "error");
+        if (epoch === ownerLoadEpochRef.current) {
+          showToast(describeError(error, language === "en" ? "Could not save the compaction threshold." : "更新压缩阈值失败"), "error");
+        }
       }
     },
-    [activeSessionStats, showToast],
+    [language, showToast],
   );
 
   const handleCompactNow = useCallback(async (): Promise<void> => {
@@ -1764,13 +1827,18 @@ export function App() {
   const handleUploadFile = useCallback(
     async (file: File): Promise<void> => {
       if (!ownerView || pendingRemoval.current.has(sessionIdRef.current)) return;
+      if (currentComposer.current.attachments.length >= 5) {
+        showToast(currentComposer.current.en ? "Up to 5 attachments. Remove one to add another." : "最多添加 5 个附件，请先移除一个再添加。", "error");
+        return;
+      }
       const origin = sessionIdRef.current;
       setUploadingAttachment(true);
       try {
         const uploaded = await uploadAttachment(file);
         if (sessionIdRef.current !== origin || !currentComposer.current.ownerView) return;
-        setAttachments((prev) => [...prev.slice(-4), uploaded]);
-        showToast(`已解析附件：${uploaded.file_name}（${uploaded.char_count} 字符）`);
+        setAttachments((prev) => [...prev, uploaded]);
+        showToast(currentComposer.current.en ? `Attached ${uploaded.file_name} · ${uploaded.char_count} characters`
+          : `已解析附件：${uploaded.file_name}（${uploaded.char_count} 字符）`);
       } catch (error) {
         showToast(describeError(error, "上传并解析附件失败"), "error");
       } finally {
@@ -1811,7 +1879,10 @@ export function App() {
       const text = (task?.goal ?? raw ?? input).trim();
       if (text.length === 0 || busy || abortRef.current || pendingRemoval.current.has(sessionId)) return;
       const current = currentComposer.current;
-      if (current.blocked) return;
+      if (current.blocked || savingModel) {
+        if (!busy) showToast(current.en ? "Wait for the current operation to finish." : "请等当前操作完成后再发送。");
+        return;
+      }
       if (ownerView && activePartitionId && !current.knowledgePartitions.some(row => row.id === activePartitionId)) {
         showToast(current.en ? "Choose an available folder or All knowledge before sending."
           : "原目录不可用。请重新选择范围，或明确选择「全部知识库」。");
@@ -1892,19 +1963,22 @@ export function App() {
           : {}),
       };
 
+      let started = false;
+      // A proposal is also included in the final event. Wait for the message ID before allowing confirmation.
+      const pendingApprovals: PendingApproval[] = [];
       try {
         const outcome = await streamChat(
           body,
           {
             onStart: (payload) => {
+              started = true;
               if (payload.role) setServerRole(payload.role);
             },
             onDelta: (delta) => {
               patchMessage(assistantId, (message) => ({ text: message.text + delta }));
             },
             onApproval: (pending) => {
-              setApproval(pending);
-              setApprovalStatus("");
+              pendingApprovals.push(pending);
             },
             onRoute: (payload) => {
               patchMessage(assistantId, {
@@ -1955,6 +2029,7 @@ export function App() {
               );
             },
             onDone: (done) => {
+              if (controller.signal.aborted || sessionIdRef.current !== sessionId) return;
               const answer = done.answer ?? {};
               patchMessage(assistantId, (message) => {
                 const reasoning =
@@ -2012,8 +2087,9 @@ export function App() {
                     : {}),
                 };
               });
-              if (Array.isArray(done.approvals) && done.approvals.length > 0) {
-                setApproval(done.approvals[0]);
+              const proposals = Array.isArray(done.approvals) ? done.approvals : pendingApprovals;
+              if (ownerView && proposals.length) {
+                setApprovals(proposals);
                 setApprovalStatus("");
               }
               if (done.session_context) {
@@ -2059,7 +2135,7 @@ export function App() {
             onError: (reasonCode) => {
               patchMessage(assistantId, (message) => ({
                 streaming: false,
-                error: `处理失败：${reasonCode}`,
+                error: (current.en ? "Request failed · " : "处理失败：") + reasonCode,
                 thinkingDurationMs:
                   message.thinkingDurationMs ??
                   (typeof message.thinkingStartedAt === "number"
@@ -2082,7 +2158,7 @@ export function App() {
         } else if (outcome.interrupted) {
           patchMessage(assistantId, (message) => ({
             streaming: false,
-            error: message.error || "流式连接在回复完成前中断，以上内容可能不完整，请重试。",
+            error: message.error || (current.en ? "Reply interrupted. The response may be incomplete." : "流式连接在回复完成前中断，以上内容可能不完整，请重试。"),
           }));
         } else {
           patchMessage(assistantId, (message) => (message.streaming ? { streaming: false } : {}));
@@ -2097,13 +2173,19 @@ export function App() {
                 : "（已停止本次生成）",
           }));
         } else {
+          // A rejected request did not consume its input. Never overwrite a new draft or replay a tool call.
+          const latest = currentComposer.current;
+          if (!started && !task && !raw && latest.sessionId === sessionId && !latest.input && !latest.attachments.length) {
+            setInput(input);
+            setAttachments(attachedSnapshot);
+          }
           patchMessage(assistantId, {
             streaming: false,
-            error: describeError(error, "网络错误：无法连接 Savalet 服务"),
+            error: describeError(error, current.en ? "Could not send the message." : "未能发送消息"),
           });
         }
       } finally {
-        if (controller.signal.aborted && ownerView) void loadSessions();
+        if (controller.signal.aborted && ownerView && currentComposer.current.ownerView) void loadSessions();
         if (abortRef.current === controller) abortRef.current = null;
         setBusy(false);
       }
@@ -2121,6 +2203,7 @@ export function App() {
       ownerView,
       patchMessage,
       permissionMode,
+      savingModel,
       sessionId,
       showToast,
       strictGrounding,
@@ -2237,19 +2320,15 @@ export function App() {
     setView("guest");
     setCenterView("chat");
     setRightTab("evidence");
-    setWorkspaces([]);
-    setKnowledgeGroups([]);
-    setKnowledgePartitions([]);
     setActivePartitionId("");
     setProfileEntries([]);
     setProfilePromptBudget(null);
-    setExportPreview(null);
     setSettingsOpen(false);
     guideSourceRef.current = null;
     setGuideSource(null);
     resetConversation({ logout: true });
-    showToast("已退出主人会话。");
-  }, [authMode, resetConversation, showToast]);
+    showToast(language === "en" ? "Signed out." : "已退出主人会话。");
+  }, [authMode, language, resetConversation, showToast]);
 
   // ---------- 知识库分区、分组与扫描 ----------
   const handleScanWorkspace = useCallback(
@@ -2379,6 +2458,14 @@ export function App() {
 
   const handleConfirmImportDirectory = useCallback(
     async (confirmInput: DirectoryImportConfirmInput): Promise<void> => {
+      if (!ownerView || workspaceConfirmBusy) return;
+      const origin = currentComposer.current;
+      const epoch = ownerLoadEpochRef.current;
+      const bindImported = (partition: string) => {
+        const latest = currentComposer.current;
+        if (latest.ownerView && origin.sessionId === latest.sessionId && origin.activePartitionId === latest.activePartitionId &&
+            !latest.blocked && !latest.input.trim() && !latest.attachments.length) setActivePartitionId(partition);
+      };
       setWorkspaceConfirmBusy(true);
       setWorkspaceConfirmError("");
       try {
@@ -2392,7 +2479,8 @@ export function App() {
           });
           await loadKnowledgeOrg();
           void fetchHealth().then(setHealth).catch(() => undefined);
-          setActivePartitionId(result.partition.id);
+          if (epoch !== ownerLoadEpochRef.current) return;
+          bindImported(result.partition.id);
           setCatalogRefreshToken((token) => token + 1);
           setPendingImport(null);
           showToast(
@@ -2409,7 +2497,8 @@ export function App() {
           });
           await loadKnowledgeOrg();
           void fetchHealth().then(setHealth).catch(() => undefined);
-          setActivePartitionId(result.partition.id);
+          if (epoch !== ownerLoadEpochRef.current) return;
+          bindImported(result.partition.id);
           setCatalogRefreshToken((token) => token + 1);
           setPendingImport(null);
           showToast(
@@ -2424,7 +2513,7 @@ export function App() {
         setWorkspaceConfirmBusy(false);
       }
     },
-    [loadKnowledgeOrg, showToast],
+    [loadKnowledgeOrg, showToast, ownerView, workspaceConfirmBusy],
   );
 
   const handleCreateGroup = useCallback(
@@ -2595,7 +2684,9 @@ export function App() {
       if (entryIds.length === 0) return;
       setReviewingId("__batch__");
       try {
+        const epoch = ownerLoadEpochRef.current;
         const res = await reviewProfileBatch(entryIds, action);
+        if (epoch !== ownerLoadEpochRef.current) return;
         setProfileEntries(res.entries);
         await loadProfile();
         const n = res.updated.length;
@@ -2615,7 +2706,9 @@ export function App() {
     async (mode: "programmatic" | "hybrid" = "programmatic"): Promise<void> => {
       setProfileSynthesizing(true);
       try {
+        const epoch = ownerLoadEpochRef.current;
         const res = await synthesizeProfileFromKnowledge(mode);
+        if (epoch !== ownerLoadEpochRef.current) return;
         setProfileEntries(res.entries);
         await loadProfile();
         const wsCount = res.scanned_workspaces ?? 0;
@@ -2640,25 +2733,35 @@ export function App() {
 
   const handleCopyAgentBrief = useCallback(
     async (overrideScope?: string): Promise<boolean> => {
+      const request = ++exportRequest.current;
+      const current = () => request === exportRequest.current && currentComposer.current.ownerView;
       setExporting(true);
+      setExportPreview(null);
       const effectiveScope = overrideScope !== undefined ? overrideScope : exportScope;
       try {
         const payload = await exportProfile(effectiveScope, false);
+        if (!current()) return false;
         const text = String(payload.markdown_snippet ?? "").trim();
         if (!text) {
           showToast(language === "en" ? "No preferences to share for this scope."
             : "这个场景还没有可分享的偏好。可以添加一条，或从线索中选定想沿用的做法。", "error");
           return false;
         }
-        await navigator.clipboard.writeText(text);
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          if (current()) setExportPreview({ format: "markdown", text, copyFailed: true });
+          return false;
+        }
+        if (!current()) return false;
         setExportPreview({ format: "markdown", text });
         showToast(language === "en" ? "Profile brief copied." : "已复制协作偏好");
         return true;
       } catch (error) {
-        showToast(describeError(error, language === "en" ? "Could not copy the brief." : "复制 Agent 画像失败"), "error");
+        if (current()) showToast(describeError(error, language === "en" ? "Could not load the brief." : "读取 Agent 画像失败"), "error");
         return false;
       } finally {
-        setExporting(false);
+        if (request === exportRequest.current) setExporting(false);
       }
     },
     [language, exportScope, showToast],
@@ -2703,9 +2806,11 @@ export function App() {
 
   const handleExport = useCallback(
     async (format: "json" | "markdown", mode: "preview" | "download" = "preview"): Promise<void> => {
+      const request = ++exportRequest.current;
       setExporting(true);
       try {
         const payload = await exportProfile(exportScope, format === "json" && includeDrafts);
+        if (request !== exportRequest.current || !currentComposer.current.ownerView) return;
         const text =
           format === "markdown"
             ? String(payload.markdown_snippet ?? "")
@@ -2736,9 +2841,9 @@ export function App() {
           setExportPreview({ format, text });
         }
       } catch (error) {
-        showToast(describeError(error, language === "en" ? "Could not export your profile." : "导出画像失败"), "error");
+        if (request === exportRequest.current) showToast(describeError(error, language === "en" ? "Could not export your profile." : "导出画像失败"), "error");
       } finally {
-        setExporting(false);
+        if (request === exportRequest.current) setExporting(false);
       }
     },
     [language, exportScope, includeDrafts, showToast],
@@ -2761,7 +2866,7 @@ export function App() {
         };
       });
     }
-    setApproval(null);
+    setApprovals(queue => queue.slice(1));
     setApprovalStatus("");
     window.requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
   }, [patchMessage]);
@@ -2841,7 +2946,7 @@ export function App() {
         settleApproval(receipt, isVerifier ? confirmation : undefined);
         return;
       }
-      setApproval(null);
+      setApprovals(queue => queue.slice(1));
       setApprovalStatus("");
       setMessages((previous) => [
         ...previous,
@@ -2855,7 +2960,7 @@ export function App() {
           warnings: [],
         },
       ]);
-      showToast(receipt?.summary ?? (isVerifier ? "验证已结束。" : "已写入。"));
+      showToast(receipt?.summary ?? (isVerifier ? (language === "en" ? "Verification finished." : "验证已结束。") : (language === "en" ? "File written." : "已写入。")));
     } catch (error) {
       if (error instanceof ApiError && error.receipt) {
         settleApproval(error.receipt);
@@ -2870,7 +2975,7 @@ export function App() {
   const handleCancelApproval = useCallback(async () => {
     if (!approval || approvalBusy) return;
     if (!approval.approval_id) {
-      setApproval(null);
+      setApprovals(queue => queue.slice(1));
       setApprovalStatus("");
       return;
     }
@@ -2878,7 +2983,7 @@ export function App() {
     try {
       settleApproval(await cancelApproval(approval.approval_id));
     } catch (error) {
-      setApproval(null);
+      setApprovals(queue => queue.slice(1));
       setApprovalStatus("");
       const expired = error instanceof ApiError && error.code === "APPROVAL_EXPIRED";
       showToast(expired
@@ -2890,26 +2995,7 @@ export function App() {
   }, [approval, approvalBusy, language, settleApproval, showToast]);
 
   // ---------- 派生数据 ----------
-  const activeEvidences = useMemo<EvidenceSummary[]>(() => {
-    const byId = new Map<string, EvidenceSummary>();
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index];
-      if (message.role !== "assistant") continue;
-      for (const evidence of message.evidences) {
-        if (!byId.has(evidence.evidence_id)) byId.set(evidence.evidence_id, evidence);
-      }
-      if (byId.size >= 60) break;
-    }
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index];
-      if (message.role !== "assistant") continue;
-      for (const id of message.evidenceIds) {
-        if (!byId.has(id)) byId.set(id, { evidence_id: id });
-      }
-      if (byId.size >= 60) break;
-    }
-    return [...byId.values()];
-  }, [messages]);
+  const activeEvidences = useMemo(() => chatEvidence(messages, selectedEvidenceId), [messages, selectedEvidenceId]);
 
   /** 仅点击 `[ev_xxx]` 才打开右侧证据栏并定位；重复点击当前已选中证据则取消选中。 */
   const handleCitationClick = useCallback(
@@ -2922,26 +3008,13 @@ export function App() {
       setRightOpen(true);
       setSelectedEvidenceId(evidenceId);
     },
-    [selectedEvidenceId],
+    [selectedEvidenceId, setRightOpen],
   );
 
   /** 右侧证据卡选中/取消选中切换。 */
   const handleEvidenceCardSelect = useCallback((evidenceId: string) => {
     setSelectedEvidenceId((prev) => (prev === evidenceId ? null : evidenceId));
   }, []);
-
-  /** 切换原文引用标签到右侧证据原文的手写风格虚线辅助线。 */
-  const toggleGuideLines = useCallback(() => {
-    setGuideLinesEnabled((prev) => {
-      const next = !prev;
-      if (next) {
-        if (centerView !== "chat") setCenterView("chat");
-        setRightOpen(true);
-        setRightTab("evidence");
-      }
-      return next;
-    });
-  }, [centerView]);
 
   const activePartition = useMemo(
     () => knowledgePartitions.find((p) => p.id === activePartitionId) ?? null,
@@ -3031,34 +3104,57 @@ export function App() {
   const shell = useDesktopShell(
     inDesktopWindow() && health?.desktop_host === true && authReady && isOwner,
     language === "en", resolvedTheme === "dark", (target, id) => {
-      if (target === "main" || !ownerView || guideOpen) return;
+      if (target === "main" || !ownerView) return;
+      const en = language === "en";
+      const settings = settingsNavigation.current;
+      // Native desktop commands arrive even when a modal has made the page inert.
+      // Never replace a pending confirmation or navigate behind another dialog.
+      if (guideOpen || loginOpen || approval || document.querySelector("dialog[open]") || (settingsOpen && !settings)) {
+        showToast(en ? "Finish the open dialog, then try again." : "请先处理当前弹窗，再重试。");
+        return;
+      }
       if (target === "models" || target === "settings" || target === "plugins") {
-        if (target === "settings") openSettingsAt("general", "closeMode");
+        if (settings) settings.open(target === "settings" ? "general" : target);
+        else if (target === "settings") openSettingsAt("general", "closeMode");
         else openSettingsAt(target);
         return;
       }
-      if (target === "session") void loadSessions();
-      if ((target === "new_chat" || target === "session") && (busy || approval || attachments.length || input.trim())) {
-        showToast(language === "en" ? "Finish your current message first. Saved chats are in the sidebar."
+      if (target === "discovery" && !canManageLocal) {
+        showToast(en ? "Discover is only available to the local owner." : "发现仅对本机主人开放。");
+        return;
+      }
+      if (target !== "search" && target !== "new_chat" && target !== "session" && target !== "discovery") return;
+      if (target === "session" && (typeof id !== "string" || !id.trim())) {
+        showToast(en ? "Could not find this chat. Try the sidebar." : "未找到这段对话，请从侧栏重试。", "error");
+        return;
+      }
+      if ((target === "new_chat" || target === "session") && !canLeaveChat()) return;
+      if ((target === "new_chat" || target === "session") && (attachments.length || input.trim())) {
+        showToast(en ? "Finish your current message first. Saved chats are in the sidebar."
           : "当前对话还有内容待处理，已保留现场。已保存的对话可在侧栏查看。", "info");
         return;
       }
-      setSettingsOpen(false);
-      if (target === "discovery") {
-        setDrawer(null);
-        setCenterView("discovery");
-      } else if (target === "search") {
-        setLeftOpen(true);
-        window.requestAnimationFrame(() => {
-          sessionSearchInputRef.current?.focus();
-          sessionSearchInputRef.current?.select();
-        });
-      } else {
-        setDrawer(null);
-        if (target === "new_chat") resetConversation();
-        if (target === "session" && id) void openSavedSession(id);
-        window.requestAnimationFrame(() => composerInputRef.current?.focus());
-      }
+      const proceed = () => {
+        if (!currentComposer.current.ownerView) return;
+        if (target === "discovery") {
+          sessionRequest.current++;
+          setDrawer(null);
+          setCenterView("discovery");
+        } else if (target === "search") {
+          setLeftOpen(true);
+          requestFocus({ field: "search" });
+        } else {
+          setDrawer(null);
+          if (target === "new_chat") resetConversation();
+          if (target === "session" && id) {
+            void loadSessions();
+            void openSavedSession(id);
+          }
+          requestFocus({ field: "composer" });
+        }
+      };
+      if (settings) settings.leave(proceed);
+      else proceed();
     },
   );
 
@@ -3079,15 +3175,26 @@ export function App() {
     setSettingsOpen(true);
   }, []);
 
+  const settingsOwnerEpoch = ownerLoadEpochRef.current;
   const handleHarnessSettingsUpdated = useCallback((next: HarnessSettingsSnapshot) => {
+    if (!currentComposer.current.ownerView || settingsOwnerEpoch !== ownerLoadEpochRef.current) return;
     harnessMutationSeqRef.current += 1;
+    // Different panels can finish out of order after a confirmed departure.
+    // For equal or older timestamps re-read the server rather than guessing
+    // which full snapshot won (including two writes in the same millisecond).
+    const updated = Date.parse(next.updated_at);
+    if (!(updated > harnessSnapshotTime.current)) {
+      void loadHarnessSettings(true);
+      return;
+    }
+    harnessSnapshotTime.current = updated;
     if (next.onboarding?.getting_started_seen === true) {
       guideSeenPersistedRef.current = true;
     }
     setHarnessSettings((prev) =>
       mergeFetchedHarnessSettings(prev, next, guideSeenPersistedRef.current),
     );
-  }, []);
+  }, [settingsOwnerEpoch, loadHarnessSettings]);
 
   const persistGettingStartedSeen = useCallback(() => {
     if (
@@ -3176,7 +3283,7 @@ export function App() {
           setRightTab("knowledge");
           setRightOpen(true);
         } else {
-          window.requestAnimationFrame(() => composerInputRef.current?.focus());
+          requestFocus({ field: "composer" });
         }
         return;
       case "archive":
@@ -3320,6 +3427,7 @@ export function App() {
 
         <div className="atlas-public-body">
           <AtlasView
+            en={language === "en"}
             audience="public"
             onAskAboutTopic={(prompt) => handleAskFromAtlas(prompt, null)}
             onNotify={showToast}
@@ -3346,12 +3454,12 @@ export function App() {
           setCenterView("chat");
           setTerminalDockOpen(false);
           setInput(prev => (prev ? prev + "\n\n" : "") + text.replace(/^/gm, "> ") + "\n\n");
-          window.requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
+          requestFocus({ field: "composer" });
         }}
         onSettings={() => openSettingsAt("general")}
         onSearch={() => {
           setLeftOpen(true);
-          window.requestAnimationFrame(() => { sessionSearchInputRef.current?.focus(); sessionSearchInputRef.current?.select(); });
+          requestFocus({ field: "search" });
         }}
         onError={message => showToast(message, "error")}/>}
       {/* ==================== INTEGRATED ANTIGRAVITY-STYLE TOP BAR ==================== */}
@@ -3460,7 +3568,7 @@ export function App() {
                 className="v2-win-btn"
                 title={t(language, "window.minimize")}
                 aria-label={t(language, "window.minimize")}
-                onClick={() => void minimizeDesktopWindow().catch(() => {})}
+                onClick={() => void minimizeDesktopWindow().catch(windowActionFailed)}
               >
                 <WindowMinimizeIcon width={11} height={11} />
               </button>
@@ -3482,7 +3590,7 @@ export function App() {
                 className="v2-win-btn close"
                 title={t(language, "window.close")}
                 aria-label={t(language, "window.close")}
-                onClick={() => void closeDesktopWindow().catch(() => {})}
+                onClick={() => void closeDesktopWindow().catch(windowActionFailed)}
               >
                 <WindowCloseIcon width={11} height={11} />
               </button>
@@ -3650,6 +3758,7 @@ export function App() {
 
           {ownerView && <SessionHistory
             visible={showLeftSidebar}
+            retry={historyError ? loadSessions : undefined}
             sessions={historyChats}
             partitions={knowledgePartitions}
             inputRef={sessionSearchInputRef}
@@ -3841,9 +3950,7 @@ export function App() {
                                     defaultExpanded={uiPrefs.auto_expand_trace}
                                   />
 
-                                  {message.error ? (
-                                    <div className="v2-inline-alert danger">{message.error}</div>
-                                  ) : message.text.length > 0 ? (
+                                  {message.text.length > 0 ? (
                                     <div className="v2-prose">
                                       <Markdown
                                         source={message.text}
@@ -3852,8 +3959,9 @@ export function App() {
                                       />
                                     </div>
                                   ) : message.streaming ? (
-                                    <p className="v2-streaming-hint">正在检索证据并组织回答…</p>
+                                    <p className="v2-streaming-hint">{language === "en" ? "Looking for evidence…" : "正在检索证据并组织回答…"}</p>
                                   ) : null}
+                                  {message.error && <div className="v2-inline-alert danger" role="alert">{message.error}</div>}
 
                                   {ownerView && message.nextFile && index === messages.length - 1 &&
                                    !busy && !approval && !input && !attachments.length && !strictGrounding &&
@@ -3939,7 +4047,8 @@ export function App() {
                                       <div className="v2-msg-foot-meta">
                                         <span className="v2-muted-caption">
                                           {usageText(message.usage) ||
-                                            (serverRole === "owner" ? "个人对话" : "只读对话")}
+                                            ((serverRole ? serverRole === "owner" : ownerView)
+                                              ? (language === "en" ? "Personal chat" : "个人对话") : (language === "en" ? "Read only" : "只读对话"))}
                                         </span>
                                         {ownerView && message.escalatedToWork ? (
                                           <span
@@ -3969,7 +4078,7 @@ export function App() {
                                         <button
                                           type="button"
                                           className="v2-source-btn"
-                                          title="打开右侧证据抽屉查看引用原文，也可点击正文角标直接定位"
+                                          title={language === "en" ? "View sources" : "打开右侧证据抽屉查看引用原文，也可点击正文角标直接定位"}
                                           onClick={() => {
                                             setRightTab("evidence");
                                             setRightOpen(true);
@@ -3979,13 +4088,14 @@ export function App() {
                                             if (firstId) setSelectedEvidenceId(firstId);
                                           }}
                                         >
-                                          引用{" "}
-                                          {message.evidences.length || message.evidenceIds.length}{" "}
-                                          处原文
+                                          {language === "en" ? "Sources · " : "引用 "}
+                                          {message.evidences.length || message.evidenceIds.length}
+                                          {language === "en" ? "" : " 处原文"}
                                         </button>
                                       ) : null}
                                       {ownerView && !message.error && message.text.trim() ? (
                                         <ChatFeedback
+                                          en={language === "en"}
                                           sessionId={sessionId}
                                           query={messages[index - 1]?.text.replace(/^\[已附加文件：[^\n]*\]\n/, "") ?? ""}
                                           message={message}
@@ -4055,7 +4165,7 @@ export function App() {
                     key={sessionId}
                     session={sessionId}
                     partition={activePartitionId || null}
-                    busy={busy || approvalBusy}
+                    busy={busy || approvalBusy || !!approval || savingPartition || uploadingAttachment || savingModel || compacting || attachingWorkspace}
                     streamingWork={busy && interactionMode === "work"}
                     permission={permissionMode}
                     strict={strictGrounding}
@@ -4088,9 +4198,10 @@ export function App() {
                   modelRegistry={modelRegistry}
                   needsModel={needsModel}
                   modelOverride={modelOverride}
-                  onModelOverrideChange={handleSelectModel}
-                  onToggleSmartRouting={(enabled) => void handleToggleSmartRouting(enabled)}
-                  onToggleModelFavorite={(modelId, fav) => void handleToggleModelFavorite(modelId, fav)}
+                  savingModel={savingModel}
+                  onModelOverrideChange={id => void saveModelChoice(() => updateModelRouting({ smart_routing_enabled: false, default_model_id: id }))}
+                  onToggleSmartRouting={enabled => void saveModelChoice(() => updateModelRouting({ smart_routing_enabled: enabled }))}
+                  onToggleModelFavorite={(id, favorite) => void saveModelChoice(() => patchLlmModel(id, { favorite }))}
                   onOpenModelSettings={() => openSettingsAt("models")}
                   interactionMode={interactionMode}
                   onInteractionModeChange={setInteractionMode}
@@ -4112,7 +4223,7 @@ export function App() {
                   defaultPartitionId={defaultPartitionId}
                   onSelectPartition={(pid) => void handleSelectConversationPartition(pid, { rememberDefault: true })}
                   canPickLocalWorkspace={canManageLocal}
-                  attachingWorkspace={attachingWorkspace}
+                  attachingWorkspace={attachingWorkspace || savingPartition}
                   onPickLocalWorkspace={handlePickLocalWorkspaceForChat}
                   onAttachWorkspacePath={(path, options) =>
                     handleQuickAttachLocalPath(path, true, options)
@@ -4142,6 +4253,7 @@ export function App() {
           ) : null}
           {centerView === "telemetry" && ownerView ? (
             <TelemetryView
+              en={language === "en"}
               canManage={ownerView}
               onBackToChat={() => setCenterView("chat")}
               onReview={(target) => {
@@ -4154,6 +4266,7 @@ export function App() {
 
           {centerView === "atlas" && ownerView ? (
             <AtlasView
+              en={language === "en"}
               publicAccess={publicAccess}
               audience="owner"
               onBackToChat={() => setCenterView("chat")}
@@ -4165,6 +4278,7 @@ export function App() {
 
           {centerView === "annotations" && ownerView ? (
             <AnnotationsView
+              en={language === "en"}
               publicAccess={publicAccess}
               onBackToChat={() => setCenterView("chat")}
               onStatsLoaded={setAnnotationStats}
@@ -4175,6 +4289,8 @@ export function App() {
           {centerView === "profile" && ownerView ? (
             <ProfileView
               en={language === "en"}
+              reviewSuggestions={reviewSuggestions}
+              onSuggestionsOpened={() => setReviewSuggestions(false)}
               entries={profileEntries}
               promptBudget={profilePromptBudget}
               workspaces={workspaces}
@@ -4200,7 +4316,7 @@ export function App() {
               onExportScopeChange={setExportScope}
               onIncludeDraftsChange={setIncludeDrafts}
               onExport={(format, mode) => void handleExport(format, mode)}
-              onCloseExportPreview={() => setExportPreview(null)}
+              onCloseExportPreview={closeExportPreview}
             />
           ) : null}
         </main>
@@ -4251,7 +4367,7 @@ export function App() {
 
           <div className="v2-right-body" ref={rightBodyRef} role="tabpanel" id="sv-right-panel"
             aria-labelledby={ownerView && rightTab === "knowledge" ? "sv-tab-knowledge" : "sv-tab-evidence"}>
-            {ownerView && rightTab === "knowledge" ? (
+            {ownerView && <div hidden={rightTab !== "knowledge"}>
               <KnowledgeOrgPanel
                 selectedPartitionId={partitionDetail}
                 onSelectDetail={setPartitionDetail}
@@ -4261,6 +4377,7 @@ export function App() {
                 ragSettings={ragSettings}
                 activePartitionId={activePartitionId}
                 loading={knowledgeLoading}
+                error={knowledgeError}
                 canManage={ownerView}
                 canManageLocal={canManageLocal}
                 indexQueueDepth={health?.ipc?.index_queue_depth ?? 0}
@@ -4308,12 +4425,14 @@ export function App() {
                 onPickFolder={handlePickFolder}
                 onRequestImportDirectory={handleRequestImportDirectory}
               />
-            ) : (
+            </div>}
+            {(!ownerView || rightTab === "evidence") && (
               <div className="v2-evidence-pane">
                 <p className="v2-ev-hint">
                   {language === "en" ? "Select a citation to view its source." : "点选正文引用，查看原文。"}
                 </p>
                 <EvidencePanel
+                  en={language === "en"}
                   evidences={activeEvidences}
                   selectedId={selectedEvidenceId}
                   onSelect={handleEvidenceCardSelect}
@@ -4355,6 +4474,7 @@ export function App() {
       {/* ==================== MODALS ==================== */}
       {shell.asking && <CloseChoice shell={shell} />}
       {settingsOpen && <SettingsModal
+        navigationRef={settingsNavigation}
         shell={shell}
         updates={updates}
         open={settingsOpen}
@@ -4362,6 +4482,12 @@ export function App() {
         initialFocus={settingsFocus}
         onTabChange={(tab) => { setSettingsFocus(null); setSettingsTab(tab); }}
         onClose={() => { setSettingsFocus(null); setSettingsOpen(false); }}
+        onReviewSuggestions={() => {
+          if (!currentComposer.current.ownerView) return;
+          setReviewSuggestions(true);
+          if (centerView === "profile") void loadProfile();
+          setCenterView("profile");
+        }}
         themeMode={themeMode}
         onThemeModeChange={handleThemeModeChange}
         fontScale={fontScale}
@@ -4376,15 +4502,25 @@ export function App() {
         compactPresets={thresholdPresets}
         modelContextLimit={activeModelContextLimit}
         desktopTerminalAvailable={desktopTerminalAvailable}
-        onCompactThresholdChange={(tokens) => void handleChangeCompactThreshold(tokens)}
+        onCompactThresholdChange={handleChangeCompactThreshold}
+        canManageLocal={canManageLocal}
+        onRetryHarness={loadHarnessSettings}
+        onRetryModels={loadModelRegistry}
+        onRetryRag={loadRagSettings}
         health={health}
         modelRegistry={modelRegistry}
         onModelRegistryUpdated={(snapshot) => {
+          if (!currentComposer.current.ownerView) return;
+          modelRegistrySeqRef.current++;
           setModelRegistry(snapshot);
           void fetchHealth().then(setHealth).catch(() => {});
         }}
         ragSettings={ragSettings}
-        onRagSettingsUpdated={setRagSettings}
+        onRagSettingsUpdated={snapshot => {
+          if (!currentComposer.current.ownerView) return;
+          ragFetchSeq.current++;
+          setRagSettings(snapshot);
+        }}
         partitions={knowledgePartitions}
         onPartitionUpdated={loadKnowledgeOrg}
         onOpenPartition={id => {
@@ -4404,7 +4540,7 @@ export function App() {
           setInteractionMode("work");
           setTerminalDockOpen(false);
           handleComposerInputChange(text);
-          window.requestAnimationFrame(() => composerInputRef.current?.focus());
+          requestFocus({ field: "composer" });
           showToast(language === "en" ? "Draft ready. Check the workspace and permissions before sending." : "已填入示例，发送前请核对工作区和权限。");
         } : undefined}
         onOpenTerminal={desktopTerminalAvailable ? () => {

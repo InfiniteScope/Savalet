@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { autoWriteScope, resolveWriteChoice, workspaceOptions } from "./client/lib/composer-choices.ts";
+import { autoWriteScope, composerModel, resolveWriteChoice, workspaceOptions } from "./client/lib/composer-choices.ts";
 import type { KnowledgePartitionInfo } from "./client/lib/types.ts";
+
+test("model selection follows the saved route on reload, later fixed-model changes and smart routing", () => {
+  const fixed = { smart_routing_enabled: false, main_model_id: "main-id", fast_model_id: "fast-id", default_model_id: "first" };
+  assert.equal(composerModel(), "auto");
+  assert.equal(composerModel(fixed), "first");
+  assert.equal(composerModel({ ...fixed, default_model_id: "second" }), "second");
+  assert.equal(composerModel({ ...fixed, smart_routing_enabled: true }), "auto");
+  assert.equal(composerModel({ ...fixed, default_model_id: null }), "main-id");
+  assert.equal(composerModel({ ...fixed, default_model_id: null, main_model_id: null }), "fast-id");
+});
 
 function partition(id: string, name: string, allow = true): KnowledgePartitionInfo {
   return {

@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { trendTickIndices } from "../lib/mission-control.ts";
 import { MissionControlPanel, type MissionReviewTarget } from "./MissionControlPanel.tsx";
 import { ApiError, fetchAgentTelemetry } from "../lib/api.ts";
 import type {
@@ -23,6 +24,7 @@ import {
 } from "./icons.tsx";
 
 export interface TelemetryViewProps {
+  en: boolean;
   canManage: boolean;
   onBackToChat: () => void;
   onReview: (target: MissionReviewTarget) => void;
@@ -38,13 +40,13 @@ const TOP_CLIENT_LIMIT = 5;
 const DONUT_RADIUS = 50;
 const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 
-const TOOL_LABELS: Record<string, string> = {
-  savalet_brief: "知识摘要",
-  savalet_get_user_profile: "用户画像",
-  savalet_search_evidence: "证据检索",
-  savalet_slice_evidence: "原文切片",
-  savalet_propose_profile_draft: "画像草稿",
-  auth: "鉴权拦截",
+const TOOL_LABELS: Record<string, [string, string]> = {
+  savalet_brief: ["知识摘要", "Brief"],
+  savalet_get_user_profile: ["用户画像", "Profile"],
+  savalet_search_evidence: ["证据检索", "Evidence search"],
+  savalet_slice_evidence: ["原文切片", "Source excerpt"],
+  savalet_propose_profile_draft: ["画像草稿", "Profile draft"],
+  auth: ["鉴权拦截", "Access check"],
 };
 
 function formatTokens(n: number): string {
@@ -63,15 +65,15 @@ function formatTime(iso: string): string {
   return `${m}/${day} ${hh}:${mm}`;
 }
 
-function toolDisplayName(toolName: string): string {
-  return TOOL_LABELS[toolName] ?? toolName;
+function toolDisplayName(toolName: string, en: boolean): string {
+  return TOOL_LABELS[toolName]?.[en ? 1 : 0] ?? toolName;
 }
 
-function statusMeta(status: string): { label: string; className: string } {
-  if (status === "allowed") return { label: "允许", className: "tel-status-pill allowed" };
-  if (status === "draft") return { label: "草稿", className: "tel-status-pill draft" };
-  if (status === "denied") return { label: "已阻断", className: "tel-status-pill denied" };
-  return { label: "失败", className: "tel-status-pill denied" };
+function statusMeta(status: string, en: boolean): { label: string; className: string } {
+  if (status === "allowed") return { label: en ? "Allowed" : "允许", className: "tel-status-pill allowed" };
+  if (status === "draft") return { label: en ? "Draft" : "草稿", className: "tel-status-pill draft" };
+  if (status === "denied") return { label: en ? "Blocked" : "已阻断", className: "tel-status-pill denied" };
+  return { label: en ? "Failed" : "失败", className: "tel-status-pill denied" };
 }
 
 function buildFallbackDailyTrend(
@@ -119,45 +121,46 @@ function buildFallbackDailyTrend(
 }
 
 interface TokenMethodPopoverProps {
+  en: boolean;
   align?: "left" | "right";
   onClose: () => void;
 }
 
-function TokenMethodPopover({ align = "left", onClose }: TokenMethodPopoverProps) {
+function TokenMethodPopover({ en, align = "left", onClose }: TokenMethodPopoverProps) {
   return (
     <div
       className={align === "right" ? "tel-help-popover align-right" : "tel-help-popover"}
       role="dialog"
-      aria-label="节省 Token 统计口径说明"
+      aria-label={en ? "How token savings are estimated" : "节省 Token 统计口径说明"}
     >
       <div className="tel-help-popover-head">
-        <span className="tel-help-popover-title">节省 Token 统计口径</span>
+        <span className="tel-help-popover-title">{en ? "Estimated token savings" : "节省 Token 统计口径"}</span>
         <button
           type="button"
           className="tel-help-close"
           onClick={onClose}
-          aria-label="关闭说明"
+          aria-label={en ? "Close explanation" : "关闭说明"}
         >
           <CloseIcon width={13} height={13} />
         </button>
       </div>
       <div className="tel-help-popover-body">
         <div className="tel-help-item">
-          <span className="tel-help-badge">计入范围</span>
-          <p>仅统计放行（允许）的外部检索调用；被阻断、失败或草稿写入记为 0。</p>
+          <span className="tel-help-badge">{en ? "Included calls" : "计入范围"}</span>
+          <p>{en ? "Only successful external retrievals count. Blocked and failed calls and draft writes count as zero." : "仅统计放行（允许）的外部检索调用；被阻断、失败或草稿写入记为 0。"}</p>
         </div>
         <div className="tel-help-item">
-          <span className="tel-help-badge">估算公式</span>
+          <span className="tel-help-badge">{en ? "Formula" : "估算公式"}</span>
           <p>
-            <code className="tel-formula">clamp(摘要 Token × 3, 400, 24k)</code>
+            <code className="tel-formula">{en ? "clamp(brief tokens × 3, 400, 24k)" : "clamp(摘要 Token × 3, 400, 24k)"}</code>
             <span className="tel-help-note">
-              按返回摘要字符数 ÷ 3 估算打包体积；对比外部 Agent 盲扫多份原文件约 4× 上下文开销，取净省 3×（单次下限 400、上限 24k）。
+              {en ? "We estimate one token per three characters in a brief. Reading the source files would use roughly four times as many tokens. We count the difference, from 400 to 24,000 tokens per call." : "按返回摘要字符数 ÷ 3 估算打包体积；对比外部 Agent 盲扫多份原文件约 4× 上下文开销，取净省 3×（单次下限 400、上限 24k）。"}
             </span>
           </p>
         </div>
         <div className="tel-help-item">
-          <span className="tel-help-badge">参考说明</span>
-          <p>估算摘要检索节省的输入量，实际用量以模型账单为准。</p>
+          <span className="tel-help-badge">{en ? "Accuracy" : "参考说明"}</span>
+          <p>{en ? "Check your model provider’s bill for actual usage." : "估算摘要检索节省的输入量，实际用量以模型账单为准。"}</p>
         </div>
       </div>
     </div>
@@ -165,11 +168,11 @@ function TokenMethodPopover({ align = "left", onClose }: TokenMethodPopoverProps
 }
 
 const TELEMETRY_TABS = [
-  { id: "mission", label: "协作概览" },
-  { id: "logs", label: "用量与日志" },
+  { id: "mission", label: "协作概览", english: "Overview" },
+  { id: "logs", label: "用量与日志", english: "Usage and logs" },
 ] as const;
 
-export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoaded }: TelemetryViewProps) {
+export function TelemetryView({ en, canManage, onBackToChat, onReview, onSummaryLoaded }: TelemetryViewProps) {
   const [tab, setTab] = useState<(typeof TELEMETRY_TABS)[number]["id"]>("mission");
   const [logsOpened, setLogsOpened] = useState(false);
 
@@ -182,8 +185,8 @@ export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoad
   return (
     <div className="v2-subview">
       <header className="v2-stage-header">
-        <div className="v2-seg-pills" role="tablist" aria-label="协作监测">
-          {TELEMETRY_TABS.map(({ id, label }) => (
+        <div className="v2-seg-pills" role="tablist" aria-label={en ? "Agent activity" : "协作监测"}>
+          {TELEMETRY_TABS.map(({ id, label, english }) => (
             <button
               key={id}
               type="button"
@@ -202,18 +205,18 @@ export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoad
                 selectTab(next);
                 document.getElementById(`telemetry-tab-${next}`)?.focus();
               }}
-            >{label}</button>
+            >{en ? english : label}</button>
           ))}
         </div>
-        <button type="button" className="v2-ghost-pill" onClick={onBackToChat}>返回对话</button>
+        <button type="button" className="v2-ghost-pill" onClick={onBackToChat}>{en ? "Back to chat" : "返回对话"}</button>
       </header>
       <div className="v2-subview v2-mc-hub-tabpanel" id="telemetry-panel-mission" role="tabpanel"
         aria-labelledby="telemetry-tab-mission" hidden={tab !== "mission"}>
-        <MissionControlPanel onReview={onReview} />
+        <MissionControlPanel en={en} onReview={onReview} />
       </div>
       <div className="v2-subview v2-mc-hub-tabpanel" id="telemetry-panel-logs" role="tabpanel"
         aria-labelledby="telemetry-tab-logs" hidden={tab !== "logs"}>
-        {logsOpened && <TelemetryLogs canManage={canManage}
+        {logsOpened && <TelemetryLogs en={en} canManage={canManage}
           onSummaryLoaded={onSummaryLoaded} />}
       </div>
     </div>
@@ -221,10 +224,14 @@ export function TelemetryView({ canManage, onBackToChat, onReview, onSummaryLoad
 }
 
 function TelemetryLogs({
+  en,
   canManage,
   onSummaryLoaded,
 }: Omit<TelemetryViewProps, "onReview" | "onBackToChat">) {
+  const text = (zh: string, english: string) => en ? english : zh;
+  const callUnit = (count: number) => text("次", count === 1 ? "call" : "calls");
   const [range, setRange] = useState<AgentTelemetryRange>("7d");
+  const readVersion = useRef(0);
   const [data, setData] = useState<AgentTelemetrySummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -246,29 +253,32 @@ function TelemetryLogs({
   const load = useCallback(
     async (targetRange: AgentTelemetryRange) => {
       if (!canManage) return;
+      const version = ++readVersion.current;
       setLoading(true);
       setError("");
       try {
         const res = await fetchAgentTelemetry(targetRange);
+        if (version !== readVersion.current) return;
         setData(res);
+        setClientFilter(current => res.by_client.some(c => c.client_name === current) ? current : "all");
         if (targetRange === "7d") onSummaryLoaded?.(res.total_calls);
       } catch (caught) {
-        const msg =
-          caught instanceof ApiError
-            ? `读取调用监测失败（HTTP ${caught.status} · ${caught.code}）`
-            : caught instanceof Error
-              ? `读取调用监测失败：${caught.message}`
-              : "读取调用监测失败";
-        setError(msg);
+        if (version !== readVersion.current) return;
+        const reason = caught instanceof ApiError ? `HTTP ${caught.status} · ${caught.code}` :
+          caught instanceof Error ? caught.message : "";
+        const title = en ? "Could not load usage logs" : "读取调用监测失败";
+        setError(reason ? `${title} (${reason})` : title);
       } finally {
-        setLoading(false);
+        if (version === readVersion.current) setLoading(false);
       }
     },
-    [canManage, onSummaryLoaded],
+    [canManage, onSummaryLoaded, en],
   );
 
   useEffect(() => {
+    setData(null);
     void load(range);
+    return () => { readVersion.current++; };
   }, [load, range]);
 
   useEffect(() => {
@@ -342,7 +352,7 @@ function TelemetryLogs({
       const restSaved = rest.reduce((acc, item) => acc + item.tokens_saved, 0);
       grouped.push({
         key: "__others__",
-        label: `其他 (${rest.length})`,
+        label: en ? `Other (${rest.length})` : `其他 (${rest.length})`,
         calls: restCalls,
         share_pct: Math.max(1, Math.round((restCalls / totalCalls) * 100)),
         tokens_saved: restSaved,
@@ -363,7 +373,7 @@ function TelemetryLogs({
         dashOffset: -offset,
       };
     });
-  }, [data, totalCalls]);
+  }, [data, totalCalls, en]);
 
   const activeDonutSlice = useMemo(() => {
     if (!hoveredClient) return null;
@@ -401,7 +411,7 @@ function TelemetryLogs({
       cursorX += width + gap;
       return {
         tool_name: item.tool_name,
-        label: toolDisplayName(item.tool_name),
+        label: toolDisplayName(item.tool_name, en),
         calls: item.calls,
         share_pct: Math.round(ratio * 100),
         colorIdx: idx % 6,
@@ -409,7 +419,7 @@ function TelemetryLogs({
         width: Math.min(width, Math.max(0, totalW - x)),
       };
     });
-  }, [data, totalCalls]);
+  }, [data, totalCalls, en]);
 
   const trendStats = useMemo(() => {
     const maxCalls = Math.max(1, ...dailyTrend.map((d) => d.calls));
@@ -500,21 +510,13 @@ function TelemetryLogs({
   const pointerX = centerX(activeIndex);
   const tooltipX = Math.max(0, Math.min(262, pointerX - 49));
 
-  const xTickIndices = useMemo(() => {
-    const n = dailyTrend.length;
-    if (n === 0) return new Set<number>();
-    if (n <= 7) return new Set(dailyTrend.map((_, i) => i));
-    const step = Math.max(1, Math.floor((n - 1) / 4));
-    const set = new Set<number>([0, n - 1]);
-    for (let i = step; i < n - 1; i += step) set.add(i);
-    return set;
-  }, [dailyTrend]);
+  const xTickIndices = useMemo(() => trendTickIndices(dailyTrend.length), [dailyTrend.length]);
 
   return (
     <div className="v2-subview">
       <div className="v2-stage-header">
         <div className="v2-stage-header-left">
-          <div className="v2-seg-pills tel-range-pills" role="tablist" aria-label="统计时间范围">
+          <div className="v2-seg-pills tel-range-pills" role="tablist" aria-label={en ? "Time range" : "统计时间范围"}>
             <button
               type="button"
               role="tab"
@@ -525,7 +527,7 @@ function TelemetryLogs({
                 setHoveredDayIndex(null);
               }}
             >
-              近 7 天
+              {en ? "Last 7 days" : "近 7 天"}
             </button>
             <button
               type="button"
@@ -537,7 +539,7 @@ function TelemetryLogs({
                 setHoveredDayIndex(null);
               }}
             >
-              近 30 天
+              {en ? "Last 30 days" : "近 30 天"}
             </button>
           </div>
         </div>
@@ -549,30 +551,32 @@ function TelemetryLogs({
             disabled={loading}
           >
             <RefreshIcon width={14} height={14} />
-            <span>{loading ? "刷新中…" : "刷新"}</span>
+            <span>{loading ? text("刷新中…", "Refreshing…") : text("刷新", "Refresh")}</span>
           </button>
         </div>
       </div>
 
       <div className="v2-page-scroll">
         <div className="v2-page-inner tel-page-inner">
-          {error ? <div className="v2-inline-alert danger">{error}</div> : null}
+          {error ? <div className="v2-inline-alert danger" role="alert">{error}</div> : null}
+          {!data && loading && <p role="status">{en ? "Loading usage logs…" : "正在读取调用记录…"}</p>}
+          {data && <>
 
           {/* 4 KPI 视觉概览卡 */}
           <div className="tel-kpi-grid">
             {/* KPI 1: 调用总量 + 迷你趋势柱 */}
             <div className="tel-kpi-card">
               <div className="tel-kpi-top">
-                <span className="tel-kpi-label">调用总量</span>
+                <span className="tel-kpi-label">{en ? "Total calls" : "调用总量"}</span>
                 {totalCalls > 0 ? (
-                  <span className="tel-chip good">放行 {passRatePct}%</span>
+                  <span className="tel-chip good">{en ? `${passRatePct}% allowed` : `放行 ${passRatePct}%`}</span>
                 ) : (
-                  <span className="tel-chip neutral">{range === "7d" ? "7 天" : "30 天"}</span>
+                  <span className="tel-chip neutral">{en ? range : range === "7d" ? "7 天" : "30 天"}</span>
                 )}
               </div>
               <div className="tel-kpi-main">
                 <span className="tel-kpi-value mono">{data ? totalCalls : "—"}</span>
-                <span className="tel-kpi-unit">次</span>
+                <span className="tel-kpi-unit">{callUnit(totalCalls)}</span>
               </div>
               <div className="tel-kpi-visual">
                 <svg
@@ -627,22 +631,22 @@ function TelemetryLogs({
             >
               <div className="tel-kpi-top">
                 <div className="tel-kpi-label-group" ref={kpiHelpRef}>
-                  <span className="tel-kpi-label">节省 Token</span>
+                  <span className="tel-kpi-label">{en ? "Tokens saved" : "节省 Token"}</span>
                   <button
                     type="button"
                     className={helpOpen === "kpi" ? "tel-help-btn active" : "tel-help-btn"}
                     onClick={() => setHelpOpen((prev) => (prev === "kpi" ? null : "kpi"))}
                     aria-expanded={helpOpen === "kpi"}
-                    aria-label="查看节省 Token 统计口径"
-                    title="点击查看节省 Token 统计口径"
+                    aria-label={en ? "How savings are estimated" : "查看节省 Token 统计口径"}
+                    title={en ? "How savings are estimated" : "点击查看节省 Token 统计口径"}
                   >
                     <HelpCircleIcon width={15} height={15} />
                   </button>
                   {helpOpen === "kpi" ? (
-                    <TokenMethodPopover align="left" onClose={() => setHelpOpen(null)} />
+                    <TokenMethodPopover en={en} align="left" onClose={() => setHelpOpen(null)} />
                   ) : null}
                 </div>
-                <span className="tel-chip teal">估算</span>
+                <span className="tel-chip teal">{en ? "Estimate" : "估算"}</span>
               </div>
               <div className="tel-kpi-main">
                 <span className="tel-kpi-value tel-kpi-teal mono">
@@ -651,10 +655,10 @@ function TelemetryLogs({
               </div>
               <div className="tel-kpi-foot">
                 <span className="tel-meta-pill mono">
-                  {allowedCount > 0 ? `均省 ${formatTokens(avgSavedPerAllowed)}/次` : "暂无有效节省"}
+                  {allowedCount > 0 ? text(`均省 ${formatTokens(avgSavedPerAllowed)}/次`, `${formatTokens(avgSavedPerAllowed)} per call`) : text("暂无有效节省", "No savings yet")}
                 </span>
                 {allowedCount > 0 ? (
-                  <span className="tel-meta-muted mono">{allowedCount} 次计入</span>
+                  <span className="tel-meta-muted mono">{en ? `${allowedCount} counted` : `${allowedCount} 次计入`}</span>
                 ) : null}
               </div>
             </div>
@@ -662,7 +666,7 @@ function TelemetryLogs({
             {/* KPI 3: 响应耗时 + P50/P95 分位 */}
             <div className="tel-kpi-card">
               <div className="tel-kpi-top">
-                <span className="tel-kpi-label">平均耗时</span>
+                <span className="tel-kpi-label">{en ? "Average latency" : "平均耗时"}</span>
               </div>
               <div className="tel-kpi-main">
                 <span className="tel-kpi-value mono">
@@ -683,12 +687,12 @@ function TelemetryLogs({
             {/* KPI 4: 安全态势 + 比例健康条 */}
             <div className="tel-kpi-card">
               <div className="tel-kpi-top">
-                <span className="tel-kpi-label">放行 / 阻断</span>
+                <span className="tel-kpi-label">{en ? "Allowed / blocked" : "放行 / 阻断"}</span>
                 {draftCount > 0 ? (
-                  <span className="tel-chip warn">草稿 {draftCount}</span>
+                  <span className="tel-chip warn">{en ? `Drafts ${draftCount}` : `草稿 ${draftCount}`}</span>
                 ) : (
                   <span className={deniedCount > 0 ? "tel-chip danger" : "tel-chip good"}>
-                    {deniedCount > 0 ? `拦截 ${deniedCount}` : "零拦截"}
+                    {deniedCount > 0 ? text(`拦截 ${deniedCount}`, `${deniedCount} blocked`) : text("零拦截", "None blocked")}
                   </span>
                 )}
               </div>
@@ -710,7 +714,7 @@ function TelemetryLogs({
                   className="tel-health-svg"
                   viewBox="0 0 100 6"
                   preserveAspectRatio="none"
-                  aria-label={`放行 ${allowedCount} 次，草稿 ${draftCount} 次，阻断 ${deniedCount} 次`}
+                  aria-label={text(`放行 ${allowedCount} 次，草稿 ${draftCount} 次，阻断 ${deniedCount} 次`, `${allowedCount} allowed, ${draftCount} drafts, ${deniedCount} blocked`)}
                 >
                   <rect x="0" y="0" width="100" height="6" rx="3" className="tel-bar-track" />
                   {healthSegments.map((seg) => (
@@ -734,9 +738,9 @@ function TelemetryLogs({
             {/* 左：客户端分布（环形图 + 满轨排行条） */}
             <div className="v2-section-card tel-viz-card">
               <div className="v2-section-card-head">
-                <span className="v2-section-card-title">客户端分布</span>
+                <span className="v2-section-card-title">{en ? "Clients" : "客户端分布"}</span>
                 <span className="tel-chip neutral mono">
-                  {data ? `${data.by_client.length} 个来源` : "0"}
+                  {data ? text(`${data.by_client.length} 个来源`, `Sources · ${data.by_client.length}`) : "0"}
                 </span>
               </div>
 
@@ -747,7 +751,7 @@ function TelemetryLogs({
                       className="tel-donut-svg"
                       viewBox="0 0 140 140"
                       role="img"
-                      aria-label="各客户端调用占比环形图"
+                      aria-label={en ? "Share of calls by client" : "各客户端调用占比环形图"}
                     >
                       <circle
                         cx="70"
@@ -778,8 +782,8 @@ function TelemetryLogs({
                       <span className="tel-donut-val mono">
                         {activeDonutSlice ? `${Math.round(activeDonutSlice.share_pct * 10) / 10}%` : totalCalls}
                       </span>
-                      <span className="tel-donut-sub" title={activeDonutSlice?.label ?? "总调用"}>
-                        {activeDonutSlice ? activeDonutSlice.label : "总调用"}
+                      <span className="tel-donut-sub" title={activeDonutSlice?.label ?? text("总调用", "Total calls")}>
+                        {activeDonutSlice ? activeDonutSlice.label : text("总调用", "Total calls")}
                       </span>
                     </div>
                   </div>
@@ -806,7 +810,7 @@ function TelemetryLogs({
                               <span className="tel-rank-pct">{Math.round(item.share_pct * 10) / 10}%</span>
                               {item.tokens_saved > 0 ? (
                                 <span className="tel-rank-saved">
-                                  省{formatTokens(item.tokens_saved)}
+                                  {en ? "Saved " : "省"}{formatTokens(item.tokens_saved)}
                                 </span>
                               ) : null}
                             </span>
@@ -845,15 +849,15 @@ function TelemetryLogs({
                         onClick={() => setShowAllClients((v) => !v)}
                       >
                         {showAllClients
-                          ? "收起次要来源"
-                          : `查看其余 ${data.by_client.length - TOP_CLIENT_LIMIT} 个来源`}
+                          ? text("收起次要来源", "Show fewer clients")
+                          : text(`查看其余 ${data.by_client.length - TOP_CLIENT_LIMIT} 个来源`, `Show more clients (${data.by_client.length - TOP_CLIENT_LIMIT})`)}
                       </button>
                     ) : null}
                   </div>
                 </div>
               ) : (
                 <p className="v2-empty-hint">
-                  暂无外部调用
+                  {en ? "No external calls yet" : "暂无外部调用"}
                 </p>
               )}
             </div>
@@ -861,8 +865,8 @@ function TelemetryLogs({
             {/* 右：每日调用趋势 + 工具占比 */}
             <div className="v2-section-card tel-viz-card">
               <div className="v2-section-card-head">
-                <span className="v2-section-card-title">调用趋势</span>
-                <div className="tel-mini-switch" role="tablist" aria-label="趋势指标切换">
+                <span className="v2-section-card-title">{en ? "Daily usage" : "调用趋势"}</span>
+                <div className="tel-mini-switch" role="tablist" aria-label={en ? "Trend metric" : "趋势指标切换"}>
                   <button
                     type="button"
                     role="tab"
@@ -870,7 +874,7 @@ function TelemetryLogs({
                     className={trendMetric === "calls" ? "tel-mini-tab active" : "tel-mini-tab"}
                     onClick={() => { setTrendMetric("calls"); setHoveredDayIndex(null); }}
                   >
-                    次数
+                    {en ? "Calls" : "次数"}
                   </button>
                   <button
                     type="button"
@@ -879,7 +883,7 @@ function TelemetryLogs({
                     className={trendMetric === "tokens" ? "tel-mini-tab active" : "tel-mini-tab"}
                     onClick={() => { setTrendMetric("tokens"); setHoveredDayIndex(null); }}
                   >
-                    节省 Token
+                    {en ? "Tokens saved" : "节省 Token"}
                   </button>
                 </div>
               </div>
@@ -888,18 +892,18 @@ function TelemetryLogs({
                 {activeDay ? (
                   <>
                     <span className="tel-readout-date">
-                      {hoveredDayIndex !== null ? activeDay.label : `峰值 ${activeDay.label}`}
+                      {hoveredDayIndex !== null ? activeDay.label : text(`峰值 ${activeDay.label}`, `Peak ${activeDay.label}`)}
                     </span>
                     <span className="tel-readout-val">
-                      {activeDay.calls} 次
-                      {activeDay.denied > 0 ? `（阻断 ${activeDay.denied}）` : ""}
+                      {activeDay.calls} {callUnit(activeDay.calls)}
+                      {activeDay.denied > 0 ? text(`（阻断 ${activeDay.denied}）`, ` (${activeDay.denied} blocked)`) : ""}
                     </span>
                     <span className="tel-readout-saved">
-                      节省 {formatTokens(activeDay.tokens_saved)} Token
+                      {en ? "Saved" : "节省"} {formatTokens(activeDay.tokens_saved)} {en ? "tokens" : "Token"}
                     </span>
                   </>
                 ) : (
-                  <span className="tel-meta-muted">暂无记录</span>
+                  <span className="tel-meta-muted">{en ? "No records" : "暂无记录"}</span>
                 )}
               </div>
 
@@ -908,11 +912,12 @@ function TelemetryLogs({
                 viewBox="0 0 360 118"
                 role="slider"
                 tabIndex={0}
-                aria-label={trendMetric === "calls" ? "每日调用次数" : "每日节省 Token"}
+                aria-label={trendMetric === "calls" ? text("每日调用次数", "Daily calls") : text("每日节省 Token", "Daily token savings")}
                 aria-valuemin={0}
                 aria-valuemax={Math.max(0, dailyTrend.length - 1)}
                 aria-valuenow={Math.min(activeIndex, Math.max(0, dailyTrend.length - 1))}
-                aria-valuetext={activeDay ? `${activeDay.label}，${activeDay.calls} 次，节省 ${activeDay.tokens_saved} Token` : "暂无记录"}
+                aria-valuetext={activeDay ? text(`${activeDay.label}，${activeDay.calls} 次，节省 ${activeDay.tokens_saved} Token`,
+                  `${activeDay.label}, ${activeDay.calls} ${callUnit(activeDay.calls)}, tokens saved ${activeDay.tokens_saved}`) : text("暂无记录", "No records")}
                 onBlur={() => setHoveredDayIndex(null)}
                 onFocus={() => setHoveredDayIndex(activeIndex)}
                 onKeyDown={event => {
@@ -942,7 +947,7 @@ function TelemetryLogs({
 
                 <text x={chartLeft} y={12} className="tel-axis-label" opacity={hoveredDayIndex !== null && tooltipX < 68 ? 0 : 1}>
                   {trendMetric === "calls"
-                    ? `${trendStats.maxCalls} 次`
+                    ? `${trendStats.maxCalls} ${callUnit(trendStats.maxCalls)}`
                     : formatTokens(trendStats.maxTokens)}
                 </text>
 
@@ -975,7 +980,7 @@ function TelemetryLogs({
                   <line x1={pointerX} x2={pointerX} y1={chartTop} y2={chartBottom} />
                   <rect x={tooltipX} y={0} width={98} height={18} rx={6}/>
                   <text x={tooltipX + 49} y={12} textAnchor="middle">
-                    {activeDay.label} · {trendMetric === "tokens" ? formatTokens(activeDay.tokens_saved) : activeDay.calls + " 次"}
+                    {activeDay.label} · {trendMetric === "tokens" ? formatTokens(activeDay.tokens_saved) : activeDay.calls + text(" 次", "")}
                   </text>
                 </g>}
               </svg>
@@ -983,9 +988,9 @@ function TelemetryLogs({
               {/* 工具调用结构（紧凑分段条 + 图例） */}
               <div className="tel-tools-section">
                 <div className="tel-sub-head">
-                  <span className="tel-sub-title">工具分布</span>
+                  <span className="tel-sub-title">{en ? "Tools" : "工具分布"}</span>
                   <span className="tel-meta-muted mono">
-                    {toolSegments.length} 类工具
+                    {toolSegments.length}{text(" 类工具", toolSegments.length === 1 ? " tool" : " tools")}
                   </span>
                 </div>
                 {toolSegments.length > 0 ? (
@@ -994,7 +999,7 @@ function TelemetryLogs({
                       className="tel-stack-svg"
                       viewBox="0 0 360 10"
                       preserveAspectRatio="none"
-                      aria-label="工具调用占比分段条"
+                      aria-label={en ? "Share of calls by tool" : "工具调用占比分段条"}
                     >
                       <rect x="0" y="0" width="360" height="10" rx="5" className="tel-bar-track" />
                       {toolSegments.map((seg) => (
@@ -1028,7 +1033,7 @@ function TelemetryLogs({
                     </div>
                   </>
                 ) : (
-                  <span className="tel-meta-muted">暂无工具记录</span>
+                  <span className="tel-meta-muted">{en ? "No tool calls yet" : "暂无工具记录"}</span>
                 )}
               </div>
             </div>
@@ -1039,15 +1044,15 @@ function TelemetryLogs({
             <div className="v2-section-card-head">
               <div className="tel-logs-title-row">
                 <span className="v2-section-card-title">
-                  {showAllLogs ? "全部调用日志" : "最近调用"}
+                  {showAllLogs ? text("全部调用日志", "All calls") : text("最近调用", "Recent calls")}
                 </span>
                 <span className="tel-chip neutral mono">
-                  {filteredLogs.length} 条
+                  {filteredLogs.length}{en ? "" : " 条"}
                 </span>
               </div>
 
               <div className="tel-logs-controls">
-                <div className="tel-mini-switch" role="tablist" aria-label="按状态筛选日志">
+                <div className="tel-mini-switch" role="tablist" aria-label={en ? "Filter calls by status" : "按状态筛选日志"}>
                   <button
                     type="button"
                     role="tab"
@@ -1055,7 +1060,7 @@ function TelemetryLogs({
                     className={statusFilter === "all" ? "tel-mini-tab active" : "tel-mini-tab"}
                     onClick={() => setStatusFilter("all")}
                   >
-                    全部
+                    {en ? "All" : "全部"}
                   </button>
                   <button
                     type="button"
@@ -1064,7 +1069,7 @@ function TelemetryLogs({
                     className={statusFilter === "allowed" ? "tel-mini-tab active" : "tel-mini-tab"}
                     onClick={() => setStatusFilter("allowed")}
                   >
-                    允许
+                    {en ? "Allowed" : "允许"}
                   </button>
                   <button
                     type="button"
@@ -1073,7 +1078,7 @@ function TelemetryLogs({
                     className={statusFilter === "denied" ? "tel-mini-tab active" : "tel-mini-tab"}
                     onClick={() => setStatusFilter("denied")}
                   >
-                    已阻断
+                    {en ? "Blocked" : "已阻断"}
                   </button>
                   {draftCount > 0 ? (
                     <button
@@ -1083,7 +1088,7 @@ function TelemetryLogs({
                       className={statusFilter === "draft" ? "tel-mini-tab active" : "tel-mini-tab"}
                       onClick={() => setStatusFilter("draft")}
                     >
-                      草稿
+                      {en ? "Drafts" : "草稿"}
                     </button>
                   ) : null}
                 </div>
@@ -1099,7 +1104,7 @@ function TelemetryLogs({
                       });
                     }}
                   >
-                    <span>{showAllLogs ? "收起日志" : "全部调用日志"}</span>
+                    <span>{showAllLogs ? text("收起日志", "Show less") : text("全部调用日志", "All calls")}</span>
                     <ChevronDownIcon
                       width={13}
                       height={13}
@@ -1111,13 +1116,13 @@ function TelemetryLogs({
             </div>
 
             {showAllLogs && data && data.by_client.length > 1 ? (
-              <div className="tel-client-filter-bar" role="group" aria-label="按客户端筛选">
+              <div className="tel-client-filter-bar" role="group" aria-label={en ? "Filter by client" : "按客户端筛选"}>
                 <button
                   type="button"
                   className={clientFilter === "all" ? "tel-filter-chip active" : "tel-filter-chip"}
                   onClick={() => setClientFilter("all")}
                 >
-                  全部客户端
+                  {en ? "All clients" : "全部客户端"}
                 </button>
                 {data.by_client.slice(0, 8).map((c) => (
                   <button
@@ -1145,7 +1150,7 @@ function TelemetryLogs({
                     }
                     ref={tableHelpPopoverRef}
                   >
-                    <TokenMethodPopover align="right" onClose={() => setHelpOpen(null)} />
+                    <TokenMethodPopover en={en} align="right" onClose={() => setHelpOpen(null)} />
                   </div>
                 ) : null}
                 <div
@@ -1156,14 +1161,14 @@ function TelemetryLogs({
                   <table className="tel-log-table">
                     <thead>
                       <tr>
-                        <th>时间</th>
-                        <th>客户端</th>
-                        <th>工具</th>
-                        <th>作用域</th>
-                        <th className="tel-num-col">耗时</th>
+                        <th>{en ? "Time" : "时间"}</th>
+                        <th>{en ? "Client" : "客户端"}</th>
+                        <th>{en ? "Tool" : "工具"}</th>
+                        <th>{en ? "Scope" : "作用域"}</th>
+                        <th className="tel-num-col">{en ? "Duration" : "耗时"}</th>
                         <th className="tel-num-col tel-saved-th">
                           <div className="tel-th-help-wrap">
-                            <span>节省</span>
+                            <span>{en ? "Saved" : "节省"}</span>
                             <button
                               ref={tableHelpBtnRef}
                               type="button"
@@ -1176,19 +1181,19 @@ function TelemetryLogs({
                                 setHelpOpen((prev) => (prev === "table" ? null : "table"))
                               }
                               aria-expanded={helpOpen === "table"}
-                              aria-label="查看单次节省 Token 统计口径"
-                              title="点击查看节省 Token 统计口径"
+                              aria-label={en ? "How per-call savings are estimated" : "查看单次节省 Token 统计口径"}
+                              title={en ? "How savings are estimated" : "点击查看节省 Token 统计口径"}
                             >
                               <HelpCircleIcon width={13} height={13} />
                             </button>
                           </div>
                         </th>
-                        <th className="tel-status-col">状态</th>
+                        <th className="tel-status-col">{en ? "Status" : "状态"}</th>
                       </tr>
                     </thead>
                     <tbody>
                       {displayedLogs.map((row) => {
-                        const badge = statusMeta(row.status);
+                        const badge = statusMeta(row.status, en);
                         const colorIdx = clientColorIndex.get(row.client_name) ?? 5;
                         return (
                           <tr key={row.id}>
@@ -1199,7 +1204,7 @@ function TelemetryLogs({
                             </td>
                             <td>
                               <span className="tel-tool-pill" title={row.tool_name}>
-                                {toolDisplayName(row.tool_name)}
+                                {toolDisplayName(row.tool_name, en)}
                               </span>
                             </td>
                             <td>
@@ -1234,7 +1239,7 @@ function TelemetryLogs({
                       className="tel-logs-fold-btn"
                       onClick={() => setShowAllLogs(true)}
                     >
-                      <span>展开全部调用日志（已折叠其余 {hiddenLogsCount} 条）</span>
+                      <span>{en ? `Show more calls (${hiddenLogsCount})` : `展开全部调用日志（已折叠其余 ${hiddenLogsCount} 条）`}</span>
                       <ChevronDownIcon width={14} height={14} />
                     </button>
                   </div>
@@ -1250,16 +1255,17 @@ function TelemetryLogs({
                         setClientFilter("all");
                       }}
                     >
-                      <span>收起至最近 {DEFAULT_VISIBLE_LOGS} 条</span>
+                      <span>{en ? `Show latest ${DEFAULT_VISIBLE_LOGS}` : `收起至最近 ${DEFAULT_VISIBLE_LOGS} 条`}</span>
                       <ChevronDownIcon width={14} height={14} className="tel-chevron open" />
                     </button>
                   </div>
                 ) : null}
               </>
             ) : (
-              <p className="v2-empty-hint">暂无匹配记录</p>
+              <p className="v2-empty-hint">{en ? "No matching calls" : "暂无匹配记录"}</p>
             )}
           </div>
+          </>}
         </div>
       </div>
     </div>

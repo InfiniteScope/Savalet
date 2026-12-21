@@ -11,6 +11,7 @@ import {
 
 export interface PluginsSettingsPanelProps {
   language: UiLanguage;
+  local: boolean;
   onPluginsChanged?: (() => Promise<void> | void) | undefined;
   onPluginExample?: ((text: string) => void) | undefined;
   onOpenTerminal?: (() => void) | undefined;
@@ -26,7 +27,7 @@ const icons: Record<string, typeof BookIcon> = {
 };
 
 export function PluginsSettingsPanel({
-  language, onPluginsChanged, onPluginExample, onOpenTerminal,
+  language, local, onPluginsChanged, onPluginExample, onOpenTerminal,
 }: PluginsSettingsPanelProps) {
   const en = language === "en";
   const [data, setData] = useState<AdminPluginsPayload | null>(null);
@@ -105,13 +106,13 @@ export function PluginsSettingsPanel({
   ) : <p className="v2-empty-hint" role="status">{en ? "Loading plugins…" : "正在读取插件…"}</p>;
 
   return (
-    <div className="v2-plug-panel" onKeyDown={event => {
+    <div className="v2-plug-panel" data-settings-draft={pending ? "saving" : undefined} onKeyDown={event => {
       if (event.key !== "Escape" || event.nativeEvent.isComposing || (!confirmStop && !removing)) return;
       event.preventDefault();
       event.stopPropagation();
       cancel();
     }}>
-      {data.deployment_mode === "local" && <LocalExtensions en={en} />}
+      {local && data.deployment_mode === "local" && <LocalExtensions en={en} />}
       {(["knowledge", "desktop", "restore"] as const).map(group => {
         const desktop = group === "desktop";
         const items = data.plugins.filter(p => group === "restore" ? p.reinstallable :

@@ -93,11 +93,12 @@ interface SessionHistoryProps {
   onExport: (id: string) => void;
   onDelete: (id: string, unsent: boolean) => void;
   onShowArchive: () => void;
+  retry: (() => void) | undefined;
 }
 
 export const SessionHistory = memo(function SessionHistory({
   sessions, partitions, activeId, visible, query, inputRef, en, clear, onOpen,
-  onRename, onArchive, onExport, onDelete, onShowArchive,
+  onRename, onArchive, onExport, onDelete, onShowArchive, retry,
 }: SessionHistoryProps) {
   const [mode, setMode] = useState<SessionGroupMode>(readSessionGroupMode);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
@@ -172,7 +173,11 @@ export const SessionHistory = memo(function SessionHistory({
     </div>
     <div className="v2-session-scroll" ref={scroll} onKeyDown={historyKeys}
       aria-label={en ? "Chat history" : "历史对话"} role="region">
-      {!count && <div className="v2-empty-sessions">
+      {retry && <div className="v2-empty-sessions" role="alert">
+        {en ? "Could not refresh chat history." : "未能刷新对话历史。"}
+        <button type="button" onClick={retry}>{en ? "Retry" : "重试"}</button>
+      </div>}
+      {!retry && !count && <div className="v2-empty-sessions">
         {search ? <>
           {en ? "No chats found. Try a title or a folder name." : "没有匹配的对话，试试标题或知识库名称。"}
           <button type="button" onClick={() => { clear(); inputRef.current?.focus(); }}>

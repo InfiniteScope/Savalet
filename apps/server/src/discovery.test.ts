@@ -191,6 +191,26 @@ test("daily starts only when opted in and respects network switch and throttling
   await assert.rejects(fetchArxivFeed(config, "atom", { dns_lookup: async () => ["127.0.0.1"] }), { code: "PRIVATE_NETWORK_BLOCKED" });
 });
 
+test("editing a topic offline preserves an existing daily opt-in without starting a fetch", async t => {
+  const root = mkdtempSync(join(tmpdir(), "digest-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "discovery.json");
+  const original = new Discovery(config, file);
+  assert.ok(original.update({ ...settings, daily: true }));
+  original.close();
+  let requests = 0;
+  const offline = new Discovery({ ...config, enabled: false }, file, async () => { requests++; return ""; });
+  assert.equal(offline.view().daily, true);
+  assert.ok(offline.update({ ...settings, topics: ["旅行"], daily: true }));
+  assert.equal(offline.summary().daily, false);
+  offline.close();
+  const restored = new Discovery(config, file);
+  assert.equal(restored.view().daily, true);
+  assert.deepEqual(restored.view().topics, ["旅行"]);
+  restored.close();
+  assert.equal(requests, 0);
+});
+
 test("daily digest checks once per local day, retains saved records on outage and never transmits interests", async t => {
   const root = mkdtempSync(join(tmpdir(), "digest-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

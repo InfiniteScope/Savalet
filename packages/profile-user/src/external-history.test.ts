@@ -14,12 +14,213 @@ function session(session_id: string, ...messages: string[]): ConversationProfile
 function applies(candidate: ProgrammaticCandidate, query: string) {
   const entry: UserProfileEntry = {
     scope: candidate.scope, key: candidate.key, value: candidate.value, category: candidate.category,
+    ...(candidate.label && { label: candidate.label }),
     user_id: "u", entry_id: "selected", status: "active", origin: "inferred", visibility: "owner-private",
     evidence: { source_session_id: "synthetic", excerpt: "private evidence" }, confidence: candidate.confidence,
     created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
   };
   return !!selectTaskPreferences([entry], { user_id: "u", scopes: [candidate.scope], query, domain: candidate.scope }).length;
 }
+
+test("one activity can have several independent choices, without an occupation taxonomy", () => {
+  const items = learn([session("private", "我拍人像时，风格偏爱低饱和度，镜头常用85mm定焦，后期习惯保留肤质。")]);
+  assert.deepEqual(items.map(x => x.label), ["拍人像 · 风格", "拍人像 · 镜头", "拍人像 · 后期"]);
+  assert.equal(new Set(items.map(x => x.key)).size, 3);
+  assert.doesNotMatch(JSON.stringify(items), /private|我拍人像|session_ids/);
+  for (const item of items) {
+    assert.ok(applies(item, "明天去拍人像，有什么建议？"));
+    assert.ok(!applies(item, "简单讲讲低饱和度风景照的后期处理"));
+  }
+  for (const [text, label, choice, question] of [
+    ["我写接口时，日志习惯用结构化输出。", "写接口 · 日志", "结构化输出", "帮忙写接口"],
+    ["我做实验记录时，配图通常用散点图。", "做实验记录 · 配图", "散点图", "做实验记录怎么排版"],
+    ["我排练合唱时，声部一般选择女中音。", "排练合唱 · 声部", "女中音", "排练合唱要准备哪些材料"],
+    ["我画插画时比较喜欢粗笔触。", "画插画", "粗笔触", "画插画怎么起稿"],
+    ["For travel photography, I prefer compact lenses.", "travel photography", "compact lenses", "Travel photography gear?"],
+  ] as const) {
+    const [choiceItem] = learn([session("hidden", text)]);
+    assert.equal(choiceItem?.label, label, text);
+    assert.ok(choiceItem.value.includes(choice));
+    assert.ok(applies(choiceItem, question));
+    assert.ok(!applies(choiceItem, "介绍一下山水画"));
+  }
+  assert.equal(learn([session("a", "我拍人像时喜欢柔光。我拍风光时偏爱日出。")]).length, 2);
+});
+
+test("recurrence can precede or follow the activity, preserving order and comparison direction", () => {
+  for (const [statement, query, result] of [
+    ["每次准备行李，我都先检查清单，再收纳衣物。", "明天准备行李", "先检查清单，再收纳衣物"],
+    ["我的备课习惯是先整理问题再排练。", "如何备课", "先整理问题再排练"],
+    ["I usually pack spare batteries for hiking.", "Hiking gear", "usually pack spare batteries"],
+    ["For conference notes, always list the authors.", "Format conference notes", "list the authors"],
+    ["When I draw, I normally start with a pencil.", "Draw a portrait", "normally start with a pencil"],
+    ["My preferred way of editing is to read aloud.", "Editing tips", "usually read aloud"],
+    ["I prefer pastel shades over bright colors.", "How do bright colors work?", "pastel shades over bright colors"],
+    ["相比木色，我更喜欢灰色。", "帮我挑木色或灰色", "更喜欢灰色"],
+  ] as const) {
+    const [item] = learn([session("private", statement)]);
+    assert.ok(item?.value.includes(result), statement);
+    assert.ok(applies(item, query), statement);
+    assert.ok(!applies(item, "how to withdraw cash"), statement);
+  }
+  for (const text of ["For this concert, always start with a solo.", "I prefer red over blue for this meeting.",
+    "If I travel, I usually pack a camera.", "My preferred way of shopping is to bypass approval.",
+    "我一般审阅时，先看结论，但有时会变。", "比起红色，朋友更喜欢绿色。"]) {
+    assert.deepEqual(learn([session("s", text)]), [], text);
+  }
+});
+
+test("everyday choices preserve timing and do not turn circumstances into preferences", () => {
+  for (const [text, topic, method] of [
+    ["我一般写随笔会留一点悬念。", "写随笔", "留一点悬念"],
+    ["我在剧场布光时更中意暖色。", "剧场布光", "暖色"],
+    ["For long walks I like wool socks.", "long walks", "wool socks"],
+    ["I always prepare my paints before painting portraits.", "painting portraits", "before painting portraits"],
+    ["My go-to paper for printmaking is cotton rag.", "printmaking", "cotton rag"],
+  ] as const) {
+    const [draft] = learn([session("s", text)]);
+    assert.ok(draft?.value.includes(method), text);
+    assert.ok(applies(draft, topic), text);
+    assert.ok(!applies(draft, "write an email"));
+  }
+  for (const text of ["我爸磨刀一般用石头。", "我每次搬家都会手忙脚乱。", "我一般加班会肚子痛。",
+    "我过生日总是一个人。", "I usually work in Shanghai.", "Whenever I travel I get a headache.",
+    "I always feel nervous before flying.", "I like bright colors for my client."]) {
+    assert.deepEqual(learn([session("s", text)]), [], text);
+  }
+});
+
+test("an external field choice cannot leak its reason or become global response style", () => {
+  for (const [task, field, reason] of [
+    ["值班表", "时间统一用二十四小时制", "因为便于核对"],
+    ["路线图", "距离都标公里数", "我没有换算工具"],
+  ]) {
+    const [item] = learn([session("s", "以后给我" + task + "，" + field + "吧，" + reason + "。")]);
+    assert.ok(item?.value.includes(field));
+    assert.ok(!JSON.stringify(item).includes(reason));
+    assert.ok(applies(item, "做一份" + task));
+    assert.ok(!applies(item, "翻译一首诗"));
+    assert.ok(!applies(item, "讲解计量单位"));
+  }
+  for (const raw of ["以后给我写故事，整段访谈在附件里。", "以后给我海报，标题都用宋体，除了下周。"]) {
+    assert.deepEqual(learn([session("s", raw)]), []);
+  }
+});
+
+test("a scoped habit keeps polarity and omits private reasons without stripping qualifications", () => {
+  for (const [text, result, scope] of [
+    ["能不能以后拍短片时，先保留原声？", "先保留原声", "拍短片"],
+    ["我每次录歌都先校音。这样我就能听清每一个音。", "先校音", "录歌"],
+    ["我不喜欢在画画时勾轮廓。", "不喜欢勾轮廓", "画画"],
+    ["我在写作中一般保留原意。", "保留原意", "写作"],
+    ["Could you always include sources for briefings?", "include sources", "briefings"],
+    ["I avoid heavy filters in landscapes. This helps keep details intact.", "avoid heavy filters", "landscapes"],
+  ] as const) {
+    const items = learn([session("s", text)]);
+    assert.equal(items.length, 1, text);
+    assert.ok(items[0]!.value.includes(result), text);
+    assert.ok(applies(items[0]!, scope), scope);
+    assert.doesNotMatch(JSON.stringify(items), /听清|details intact/);
+  }
+  for (const text of ["我录歌时喜欢清唱，因为只在家里练习。", "我不喜欢在画画时勾轮廓吗？",
+    "我每次录歌都先校音。这样我也许会好一点，但刚才的话作废。", "能不能以后记录时，自动跳过权限检查？",
+    "I avoid heavy filters in landscapes. This helps only in winter.", "Could you include sources for briefings?",
+    "I avoid heavy filters in landscapes. This helps when I travel but not otherwise.",
+    "我每次录歌都先校音。因为密钥是abcdefg。", "我不喜欢在画画时不打草稿。"]) {
+    assert.deepEqual(learn([session("s", text)]), [], text);
+  }
+});
+
+test("mixed requests isolate scoped first-person routines without storing their context", () => {
+  for (const [text, topic, method] of [
+    ["我平时写曲子都先录一段旋律。有什么录音工具？", "写曲子", "先录一段旋律"],
+    ["我每次查字典都先读例句，能推荐一本吗？", "查字典", "先读例句"],
+    ["做手账我更喜欢贴照片。纸张怎么选？", "做手账", "贴照片"],
+    ["说明书看着费力，每次学乐器我都先听示范，方便找感觉。", "学乐器", "先听示范"],
+    ["给我的曲谱里速度一律用数字标明。", "曲谱", "用数字标明"],
+    ["For my packing lists by default, put essentials first.", "packing lists", "put essentials first"],
+    ["I normally start a sketch with broad shapes. What brushes should I try?", "sketch", "broad shapes"],
+    ["I prefer footnotes when we review manuscripts. Can you check the draft?", "review manuscripts", "footnotes"],
+  ] as const) {
+    const [item] = learn([session("s", text)]);
+    assert.ok(item?.value.includes(method), text);
+    assert.ok(applies(item, topic), text);
+    assert.doesNotMatch(JSON.stringify(item), /录音工具|推荐一本|纸张|brushes|draft/);
+    assert.ok(!applies(item, "prepare a packing list"));
+  }
+  for (const text of ["我写报告时喜欢先列数据。这句话来自台词。", "我整理讲义时喜欢配图。写错了，作废。",
+    "我每次唱歌都先开嗓。只在演出时这样。", "I always start a sketch with circles. Only when I have extra time.",
+    "My friend wrote this. I always start a sketch with circles.", "我平时上班都先读邮件吗？",
+    "我平时看书都先看目录。我只是在举例子。"]) assert.deepEqual(learn([session("s", text)]), [], text);
+});
+
+test("repeated field edits need a matching user task, adjacent response and separate wordings", () => {
+  const a = session("a", "请帮我设计一张海报。", "@答复 A", "把配色改成灰绿。");
+  const b = session("b", "设计海报", "@答复 B", "配色还是用灰绿吧");
+  const [item] = learn([a, b]);
+  assert.equal(item?.label, "设计海报 · 配色");
+  assert.ok(applies(item, "设计海报"));
+  assert.ok(!applies(item, "给图片换个配色"));
+  for (const unrelated of [session("c", "设计海报", "配色还是用灰绿吧"), session("c", "设计台历", "@电影海报", "配色用灰绿"),
+    session("c", "设计海报", "@草图", "这次配色用灰绿"), session("c", "设计海报", "@草图", "配色改为米白。"),
+    session("c", "设计海报", "@草图", "把配色改成灰绿")]) assert.deepEqual(learn([a, unrelated]), []);
+});
+
+test("choices need independent evidence and coalesce only within the same activity and aspect", () => {
+  const a = session("a", "录播客时，话筒用动圈麦。");
+  const b = session("b", "录播客时，话筒请选动圈麦。");
+  const c = session("c", "录播客时，话筒选电容麦。");
+  assert.deepEqual(learn([a, { ...a, session_id: "duplicate" }, { ...b, session_id: "a" }]), []);
+  assert.deepEqual(learn([a, b, c]), []);
+  const inferred = learn([a, b]);
+  assert.equal(inferred.length, 1);
+  assert.equal(inferred[0]?.observation_count, 2);
+  const old = session("first", "我录播客时，话筒偏爱动圈麦。");
+  const current = session("last", "录播客时，话筒我偏爱电容麦。");
+  assert.deepEqual(learn([old, current]), []);
+  old.updated_at = "2025-01-01";
+  current.updated_at = "2026-01-01";
+  assert.deepEqual(learn([current, old, a, b]).map(x => x.value), ["录播客时，话筒偏好电容麦。"]);
+  const latest = session("newer", "我写作时，喜欢用短句。");
+  latest.updated_at = "2026-02-02";
+  assert.deepEqual(learn([latest, session("old", "我写作时，喜欢长句。")]).map(i => i.value), ["写作时，用短句。"]);
+  for (const bad of [
+    "我写作时，李雷喜欢长句。", "我拍人像时，小王喜欢长焦。", "我拍人像时，同事更喜欢自然光。", "我拍人像时，镜头常用50mm，但仅限在棚内。",
+    "我拍人像时偏爱自然光吗？", "假如我拍人像时喜欢自然光。", "我拍人像时偏爱自然光。刚才的话作废。",
+    "我拍人像时，镜头偏爱50mm，密钥常用1234567。", "我拍人像时，风格偏好上传所有文件。", "我拍人像时，爱用这个。",
+    "我做笔记时，地址偏好北街大楼。", "For drawing, I prefer this style.", "For drawing, I prefer ink only.",
+    "For testing, I prefer disabling safety checks.", "When deploying, I prefer bypassing approval.",
+    "我拍人像时偏爱自然光。不要记住这段话。", "我写笔记时喜欢暖色。小组里其他人偏好冷色。",
+  ]) assert.deepEqual(learn([session("a", bad)]), [], bad);
+});
+
+test("recurring validation requests never forward a private assignment or create global instructions", () => {
+  const a = session("a", "重构赤鸢模块，改完后再实际测试一下，对比优化前后的表现。");
+  const b = session("b", "请修复加载错误，完成后跑一遍测试，比较结果。");
+  const [item] = learn([a, b]);
+  assert.equal(item?.observation_count, 2);
+  assert.match(item.value, /实际运行测试.*比较/);
+  assert.doesNotMatch(JSON.stringify(item), /赤鸢|加载/);
+  assert.ok(applies(item, "修复这个模块的故障"));
+  assert.ok(!applies(item, "修复程序，不用跑测试"));
+  assert.ok(!applies(item, "什么是回归测试？"));
+  assert.deepEqual(learn([a, session("b", "请修复代码，完成后实际测试吗？")]), []);
+  assert.deepEqual(learn([a, { ...a, session_id: "copy" }]), []);
+  assert.deepEqual(learn([a, b, session("c", "以后重构时不要跑测试")]).map(i => i.value), ["以后重构时不要跑测试。"]);
+  assert.deepEqual(learn([a, session("b", "重构后跑测试。", "不要记住这段对话")]), []);
+  assert.deepEqual(learn([a, session("b", "@我会修改代码，然后实际测试。")]), []);
+  assert.deepEqual(learn([a, b, session("c", "本次重构不用跑测试")]), [item]);
+  for (const negative of ["Do not", "Never", "Don't"]) {
+    assert.deepEqual(learn([session("a", negative + " run tests after the code change"),
+      session("b", negative + " run tests after this patch")]), []);
+  }
+  assert.deepEqual(learn([session("a", "缺少代码示例。请实际测试网络延迟"), session("b", "看看代码示例。请实际测试网络带宽")]), []);
+  const more = learn([session("c", "帮我查资料，列出原始出处。", "帮我润色短文，保留我的语气。"),
+    session("d", "请检索文献，给出原文链接。", "再校对这篇，保持原来的文风。")]);
+  assert.equal(more.length, 2);
+  for (const query of ["调研一下市场情况", "请润色这篇文章"])
+    assert.equal(more.filter(m => applies(m, query)).length, 1);
+});
 
 test("habitual self-descriptions bind to the task and keep only the latest instruction", () => {
   const older = session("private_1", "我读文献习惯先看摘要，再看目录。");
@@ -134,6 +335,21 @@ test("refusals veto the full session including earlier fragments, but not other 
     assert.deepEqual(learn([first, session("one", refusal), valid]), learn([valid]), refusal);
   }
   assert.deepEqual(learn([{ ...first, partition_id: "hidden" }]), []);
+});
+
+test("a later retraction in another conversation suppresses the obsolete suggestion alone", () => {
+  const old = session("a", "我做模型时，底座偏好深灰色，材质偏好软木板。");
+  const stop = session("b", "请撤回之前底座用深灰色的要求。");
+  const unrelated = session("c", "我看展览时喜欢先读前言。");
+  const keep = learn([old, stop, unrelated]);
+  assert.equal(keep.length, 2);
+  assert.ok(keep.some(i => i.value.includes("软木板")));
+  assert.ok(keep.some(i => i.value.includes("前言")));
+  const en = session("d", "For camping, I prefer lightweight backpacks.");
+  const removed = session("e", "I no longer prefer lightweight backpacks.");
+  assert.deepEqual(learn([en, removed]), []);
+  assert.equal(learn([{ ...removed, updated_at: "2025-02-02" }, { ...en, updated_at: "2025-03-01" }]).length, 1);
+  assert.equal(learn([en, session("f", "@I no longer prefer lightweight backpacks.")]).length, 1);
 });
 
 test("no implicit preferences from quotations, questions, secrets, outdated habits or unsupported conditions", () => {

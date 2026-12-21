@@ -1,6 +1,6 @@
 import { fetchModelDirectory } from "./model-directory.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { EmbeddingRuntime } from "@savalet/contracts";
 import { isDeepStrictEqual } from "node:util";
@@ -707,18 +707,27 @@ export function createModelRegistryStore(
     }
   }
 
-  function persist(): void {
-    if (!filePath) return;
+  function persist(next: PersistedRegistryFile): void {
+    if (!filePath) {
+      state = next;
+      return;
+    }
     mkdirSync(dirname(filePath), { recursive: true });
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     // 调整收藏或路由时，环境变量中的密钥不应随注册表一起落盘。
     const persisted = {
-      ...state,
-      providers: state.providers.map((p) => p.source === "env_default" ? { ...p, api_key: "" } : p),
-      embedding: state.embedding.source === "env_default" ? { ...state.embedding, api_key: "" } : state.embedding,
+      ...next,
+      providers: next.providers.map((p) => p.source === "env_default" ? { ...p, api_key: "" } : p),
+      embedding: next.embedding.source === "env_default" ? { ...next.embedding, api_key: "" } : next.embedding,
     };
-    writeFileSync(tmpPath, `${JSON.stringify(persisted, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    renameSync(tmpPath, filePath);
+    try {
+      writeFileSync(tmpPath, `${JSON.stringify(persisted, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+      renameSync(tmpPath, filePath);
+    } catch (error) {
+      rmSync(tmpPath, { force: true });
+      throw error;
+    }
+    state = next;
   }
 
   function pruneTickets(): void {
@@ -901,7 +910,7 @@ export function createModelRegistryStore(
     };
   }
 
-  function ensureValidRoutingPointers(): void {
+  function ensureValidRoutingPointers(state: PersistedRegistryFile): void {
     const verifiedIds = new Set(state.llm_models.filter((m) => m.verified).map((m) => m.id));
     const first = state.llm_models.find((m) => m.verified)?.id ?? null;
     if (state.routing.fast_model_id && !verifiedIds.has(state.routing.fast_model_id)) {
@@ -951,7 +960,7 @@ export function createModelRegistryStore(
 
   return {
     getSnapshot(): ModelRegistryPublicSnapshot {
-      ensureValidRoutingPointers();
+      ensureValidRoutingPointers(state);
       return {
         providers: state.providers.map(toPublicProvider),
         llm_models: state.llm_models.map(toPublicModel),
@@ -1150,8 +1159,8 @@ export function createModelRegistryStore(
         if (!state.routing.fast_model_id) state.routing.fast_model_id = saved.id;
         if (!state.routing.main_model_id) state.routing.main_model_id = saved.id;
         if (!state.routing.default_model_id) state.routing.default_model_id = saved.id;
-        ensureValidRoutingPointers();
-        persist();
+        ensureValidRoutingPointers(state);
+        persist(state);
         return toPublicModel(saved);
       } catch (error) {
         state = backupState;
@@ -1160,10 +1169,11 @@ export function createModelRegistryStore(
     },
 
     patchLlmModel(id: string, patch: PatchLlmModelInput): PublicLlmModel {
-      const model = state.llm_models.find((m) => m.id === id);
-      if (!model) {
+      const original = state.llm_models.find((m) => m.id === id);
+      if (!original) {
         throw new ModelRegistryError(404, "MODEL_NOT_FOUND", "找不到指定的模型");
       }
+      const model = { ...original };
       if (typeof patch.display_name === "string" && patch.display_name.trim().length > 0) {
         model.display_name = patch.display_name.trim().slice(0, 80);
       }
@@ -1178,23 +1188,20 @@ export function createModelRegistryStore(
         };
       }
       model.updated_at = new Date(now()).toISOString();
-      persist();
+      persist({ ...state, llm_models: state.llm_models.map(m => m === original ? model : m) });
       return toPublicModel(model);
     },
 
     deleteLlmModel(id: string): boolean {
-      const idx = state.llm_models.findIndex((m) => m.id === id);
-      if (idx < 0) return false;
-      const [removed] = state.llm_models.splice(idx, 1);
+      const removed = state.llm_models.find(m => m.id === id);
+      if (!removed) return false;
+      const llm_models = state.llm_models.filter(m => m !== removed);
       // 清理没有任何模型引用的孤立提供商
-      if (removed) {
-        const stillUsed = state.llm_models.some((m) => m.provider_id === removed.provider_id);
-        if (!stillUsed) {
-          state.providers = state.providers.filter((p) => p.id !== removed.provider_id);
-        }
-      }
-      ensureValidRoutingPointers();
-      persist();
+      const providers = llm_models.some(m => m.provider_id === removed.provider_id)
+        ? state.providers : state.providers.filter(p => p.id !== removed.provider_id);
+      const next = { ...state, providers, llm_models, routing: { ...state.routing } };
+      ensureValidRoutingPointers(next);
+      persist(next);
       return true;
     },
 
@@ -1230,15 +1237,17 @@ export function createModelRegistryStore(
       const nextMain = checkVerified(input.main_model_id, "复杂/深度模型");
       const nextDefault = checkVerified(input.default_model_id, "默认模型");
 
+      const routing = { ...state.routing };
       if (typeof input.smart_routing_enabled === "boolean") {
-        state.routing.smart_routing_enabled = input.smart_routing_enabled;
+        routing.smart_routing_enabled = input.smart_routing_enabled;
       }
-      if (nextFast !== undefined) state.routing.fast_model_id = nextFast;
-      if (nextMain !== undefined) state.routing.main_model_id = nextMain;
-      if (nextDefault !== undefined) state.routing.default_model_id = nextDefault;
+      if (nextFast !== undefined) routing.fast_model_id = nextFast;
+      if (nextMain !== undefined) routing.main_model_id = nextMain;
+      if (nextDefault !== undefined) routing.default_model_id = nextDefault;
 
-      ensureValidRoutingPointers();
-      persist();
+      const next = { ...state, routing };
+      ensureValidRoutingPointers(next);
+      persist(next);
       return { ...state.routing };
     },
 
@@ -1299,8 +1308,7 @@ export function createModelRegistryStore(
       }
 
       const nowIso = new Date(now()).toISOString();
-      const previous = state.embedding;
-      state.embedding = {
+      const embedding: StoredEmbeddingConfig = {
         configured_provider: options.config.embedding.provider,
         protocol,
         provider_name:
@@ -1320,13 +1328,8 @@ export function createModelRegistryStore(
         source: "user",
         updated_at: nowIso,
       };
-      try {
-        persist();
-      } catch (error) {
-        state.embedding = previous;
-        throw error;
-      }
-      return toPublicEmbedding(state.embedding);
+      persist({ ...state, embedding });
+      return toPublicEmbedding(embedding);
     },
 
     async testRerank(input: RerankTestInput): Promise<RerankTestOutput> {
@@ -1382,10 +1385,9 @@ export function createModelRegistryStore(
             "重排模型尚未通过连通性测试，无法启用",
           );
         }
-        existing.enabled = input.enabled;
-        existing.updated_at = nowIso;
-        persist();
-        return toPublicRerank(existing);
+        const rerank = { ...existing, enabled: input.enabled, updated_at: nowIso };
+        persist({ ...state, rerank });
+        return toPublicRerank(rerank);
       }
 
       const baseUrl = normalizeHttpUrl(input.base_url ?? existing.base_url, "Rerank 重排接口");
@@ -1420,7 +1422,7 @@ export function createModelRegistryStore(
         latencyMs = probe.latency_ms;
       }
 
-      state.rerank = {
+      const rerank = {
         enabled: input.enabled ?? true,
         provider_name:
           typeof input.provider_name === "string" && input.provider_name.trim().length > 0
@@ -1435,12 +1437,12 @@ export function createModelRegistryStore(
         last_error: null,
         updated_at: nowIso,
       };
-      persist();
-      return toPublicRerank(state.rerank);
+      persist({ ...state, rerank });
+      return toPublicRerank(rerank);
     },
 
     clearRerank(): PublicRerankConfig {
-      state.rerank = {
+      const rerank = {
         enabled: false,
         provider_name: "",
         base_url: "",
@@ -1452,8 +1454,8 @@ export function createModelRegistryStore(
         last_error: null,
         updated_at: new Date(now()).toISOString(),
       };
-      persist();
-      return toPublicRerank(state.rerank);
+      persist({ ...state, rerank });
+      return toPublicRerank(rerank);
     },
 
     getActiveRerankTarget(): ActiveRerankTarget | null {
@@ -1479,7 +1481,7 @@ export function createModelRegistryStore(
     },
 
     resolveLlmTarget(tier: "fast" | "main", override?: string | null): LlmTargetConfig | null {
-      ensureValidRoutingPointers();
+      ensureValidRoutingPointers(state);
       if (override && override !== "auto") {
         if (override === "fast" || override === "main") {
           const targetId =
@@ -1516,7 +1518,7 @@ export function createModelRegistryStore(
     },
 
     getRoutingSummary() {
-      ensureValidRoutingPointers();
+      ensureValidRoutingPointers(state);
       const fast = state.llm_models.find((m) => m.verified && m.id === state.routing.fast_model_id);
       const main = state.llm_models.find((m) => m.verified && m.id === state.routing.main_model_id);
       const anyVerified = state.llm_models.find((m) => m.verified);

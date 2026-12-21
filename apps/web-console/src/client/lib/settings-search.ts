@@ -63,6 +63,7 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
   const matches = (text: string) => settingsMatch(query, text);
   const rows = fields.flatMap(([tab, id, aliases]) => {
     if (!canManage && tab !== "appearance") return [];
+    if (id === "autoAnnotate" && !local) return [];
     const label = t(language, `settings.${tab}.${id}` as I18nKey);
     return matches(label + " " + aliases) ? [{ tab, id, label }] : [];
   });

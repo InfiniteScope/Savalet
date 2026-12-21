@@ -54,6 +54,7 @@ export interface AtlasCanvasPalette {
 }
 
 export interface AtlasRenderConfig {
+  en: boolean;
   showHierarchyEdges: boolean;
   showTagEdges: boolean;
   highlightRecent: boolean;
@@ -555,7 +556,7 @@ export function createAtlasCanvasController(
     for (const orbit of layout.orbits) {
       const topPos = worldToScreen(0, -orbit.radius);
       if (topPos.sy < 12 || topPos.sy > height - 48) continue;
-      const text = `${orbit.code} · ${orbit.label}`;
+      const text = config.en ? orbit.code : `${orbit.code} · ${orbit.label}`;
       const tw = ctx.measureText(text).width;
       const box: LabelBox = {
         x1: topPos.sx - tw * 0.5 - 4,
@@ -747,8 +748,8 @@ export function createAtlasCanvasController(
         const pos = worldToScreen(hoveredBody.x, hoveredBody.y);
         const subtitle =
           n.kind === "document"
-            ? n.partition_name || n.rel_path || "点击阅读原文"
-            : `${n.doc_count} 篇文档`;
+            ? n.partition_name || n.rel_path || (config.en ? "Read document" : "点击阅读原文")
+            : config.en ? `Documents · ${n.doc_count}` : `${n.doc_count} 篇文档`;
         const text = `${n.label}  ·  ${subtitle}`;
         ctx.save();
         ctx.font = `500 12px ${palette.fontSans}`;

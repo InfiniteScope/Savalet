@@ -7,7 +7,34 @@
  * - 计算左右侧边栏拖拽时的安全像素边界，确保中间主对话舞台始终保留充足阅读宽度。
  */
 
-import type { ChatMessage } from "./types.ts";
+import type { ChatMessage, EvidenceSummary } from "./types.ts";
+
+/** Keep the recent cards bounded while allowing any citation in this chat to be selected. */
+export function chatEvidence(
+  messages: readonly Pick<ChatMessage, "role" | "evidenceIds" | "evidences">[],
+  selected: string | null,
+): EvidenceSummary[] {
+  const cards = new Map<string, EvidenceSummary>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role !== "assistant") continue;
+    for (const evidence of message.evidences) {
+      const id = evidence.evidence_id;
+      if (!cards.has(id) && (cards.size < 60 || id === selected)) cards.set(id, evidence);
+    }
+    if (cards.size >= 60 && (!selected || cards.has(selected))) break;
+  }
+  // Older servers may return IDs alone. Never invent a source from the answer text.
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (cards.size >= 60 && (!selected || cards.has(selected))) break;
+    const message = messages[i];
+    if (message.role !== "assistant") continue;
+    for (const id of message.evidenceIds) {
+      if (!cards.has(id) && (cards.size < 60 || id === selected)) cards.set(id, { evidence_id: id });
+    }
+  }
+  return [...cards.values()];
+}
 
 export interface ChatTurn {
   /** 1-based 轮次编号（与界面 `18 / 23` 展示一致）。 */

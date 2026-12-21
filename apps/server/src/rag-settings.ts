@@ -147,11 +147,16 @@ function normalizeOptionalHttpUrl(value: unknown, fallback: string): string {
   if (trimmed.length === 0) return "";
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return fallback;
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) return fallback;
     return trimmed.replace(/\/+$/, "");
   } catch {
     return fallback;
   }
+}
+
+export function validParserAddresses(parser: { mineru_api_host?: unknown; mineru_local_url?: unknown }): boolean {
+  return [parser.mineru_api_host, parser.mineru_local_url].every(value =>
+    value === undefined || (typeof value === "string" && (!value.trim() || !!normalizeOptionalHttpUrl(value, ""))));
 }
 
 export function normalizeRetrievalSettings(
@@ -295,12 +300,7 @@ function atomicWriteSecretJson(filePath: string, payload: unknown): void {
   const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
   try {
     writeFileSync(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
-    try {
-      renameSync(tempPath, filePath);
-    } catch {
-      writeFileSync(filePath, serialized, { encoding: "utf8", mode: 0o600 });
-      rmSync(tempPath, { force: true });
-    }
+    renameSync(tempPath, filePath);
   } catch (err) {
     rmSync(tempPath, { force: true });
     throw err;
@@ -335,6 +335,7 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
       if (isRecord(parsed)) {
         const dpRaw = isRecord(parsed.document_parser) ? parsed.document_parser : {};
         const dpBase = defaultDocParser();
+        const savedHost = normalizeOptionalHttpUrl(dpRaw.mineru_api_host, "");
         state = {
           version: 1,
           retrieval: normalizeRetrievalSettings(parsed.retrieval, state.retrieval),
@@ -347,11 +348,10 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
               dpRaw.mineru_local_url,
               dpBase.mineru_local_url,
             ),
-            mineru_api_host:
-              normalizeOptionalHttpUrl(dpRaw.mineru_api_host, dpBase.mineru_api_host) ||
-              "https://mineru.net",
+            mineru_api_host: savedHost || dpBase.mineru_api_host,
+            // A malformed host must never redirect its credential to the fallback service.
             mineru_api_key:
-              typeof dpRaw.mineru_api_key === "string" ? dpRaw.mineru_api_key.trim() : "",
+              savedHost && typeof dpRaw.mineru_api_key === "string" ? dpRaw.mineru_api_key.trim() : "",
           },
           updated_at:
             typeof parsed.updated_at === "string" ? parsed.updated_at : new Date(now()).toISOString(),
@@ -362,15 +362,21 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
     }
   }
 
-  function persist(): void {
-    if (!filePath) return;
-    atomicWriteSecretJson(filePath, state);
+  function persist(candidate: PersistedRagSettingsFile): PublicRagSettingsSnapshot {
+    if (filePath) atomicWriteSecretJson(filePath, candidate);
+    state = candidate;
+    return getPublicSnapshot();
+  }
+
+  function sameHost(a: string, b: string): boolean {
+    return new URL(a).origin === new URL(b).origin;
   }
 
   function effectiveMinerUKey(): string {
     if (state.document_parser.mineru_api_key.length > 0) {
       return state.document_parser.mineru_api_key;
     }
+    if (!sameHost(state.document_parser.mineru_api_host, options.config.document_parser.mineru_api_host)) return "";
     const envName = options.config.document_parser.mineru_api_key_env;
     return (env[envName] ?? env.SAVALET_MINERU_API_KEY ?? "").trim();
   }
@@ -397,15 +403,18 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
     getPublicSnapshot,
 
     update(input: UpdateRagSettingsInput): PublicRagSettingsSnapshot {
+      const next = { ...state, updated_at: new Date(now()).toISOString() };
       if (input.retrieval) {
-        state.retrieval = normalizeRetrievalSettings(input.retrieval, state.retrieval);
+        next.retrieval = normalizeRetrievalSettings(input.retrieval, state.retrieval);
       }
       if (input.chunking) {
-        state.chunking = normalizeChunkingSettings(input.chunking, state.chunking);
+        next.chunking = normalizeChunkingSettings(input.chunking, state.chunking);
       }
       if (input.document_parser) {
         const dp = input.document_parser;
-        state.document_parser = {
+        if (!validParserAddresses(dp)) throw new TypeError("无效的 MinerU 服务地址");
+        const host = normalizeOptionalHttpUrl(dp.mineru_api_host, state.document_parser.mineru_api_host) || "https://mineru.net";
+        next.document_parser = {
           provider: normalizeParserProvider(dp.provider, state.document_parser.provider),
           timeout_ms: clampInt(dp.timeout_ms, state.document_parser.timeout_ms, 5_000, 600_000),
           max_file_mb: clampInt(dp.max_file_mb, state.document_parser.max_file_mb, 4, 256),
@@ -413,35 +422,29 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
             dp.mineru_local_url !== undefined
               ? normalizeOptionalHttpUrl(dp.mineru_local_url, state.document_parser.mineru_local_url)
               : state.document_parser.mineru_local_url,
-          mineru_api_host:
-            dp.mineru_api_host !== undefined
-              ? normalizeOptionalHttpUrl(dp.mineru_api_host, state.document_parser.mineru_api_host) ||
-                "https://mineru.net"
-              : state.document_parser.mineru_api_host,
+          mineru_api_host: host,
           mineru_api_key:
             typeof dp.mineru_api_key === "string" && dp.mineru_api_key.trim().length > 0
               ? dp.mineru_api_key.trim()
-              : state.document_parser.mineru_api_key,
+              : sameHost(host, state.document_parser.mineru_api_host) ? state.document_parser.mineru_api_key : "",
         };
       }
-      state.updated_at = new Date(now()).toISOString();
-      persist();
-      return getPublicSnapshot();
+      return persist(next);
     },
 
     reset(): PublicRagSettingsSnapshot {
-      state = {
+      const parser = defaultDocParser();
+      return persist({
         version: 1,
         retrieval: { ...DEFAULT_RAG_RETRIEVAL },
         chunking: { ...DEFAULT_RAG_CHUNKING },
         document_parser: {
-          ...defaultDocParser(),
-          mineru_api_key: state.document_parser.mineru_api_key,
+          ...parser,
+          mineru_api_key: sameHost(parser.mineru_api_host, state.document_parser.mineru_api_host)
+            ? state.document_parser.mineru_api_key : "",
         },
         updated_at: new Date(now()).toISOString(),
-      };
-      persist();
-      return getPublicSnapshot();
+      });
     },
 
     resolveRetrieval(
@@ -479,14 +482,12 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
         mineru_api_host: state.document_parser.mineru_api_host,
       };
       const key = effectiveMinerUKey();
-      const mergedEnv: Record<string, string | undefined> =
-        key.length > 0
-          ? {
-              ...env,
-              [options.config.document_parser.mineru_api_key_env]: key,
-              SAVALET_MINERU_API_KEY: key,
-            }
-          : env;
+      // Override both lookup paths even when a different service has no key.
+      const mergedEnv = {
+        ...env,
+        [options.config.document_parser.mineru_api_key_env]: key,
+        SAVALET_MINERU_API_KEY: key,
+      };
       return { config: mergedConfig, env: mergedEnv };
     },
 

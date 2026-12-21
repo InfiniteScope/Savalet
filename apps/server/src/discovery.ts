@@ -312,7 +312,8 @@ export class Discovery {
       const sources: DiscoverySource[] = Array.isArray(input.sources) ? [...new Set<DiscoverySource>(input.sources)]
         : input.blogs === undefined ? this.sources
         : topics.length ? [...this.sources.filter(s => s === "arxiv"), ...(input.blogs ? legacyBlogs : [])] : [];
-      if (input.daily && (!sources.length || !this.config.enabled)) return false;
+      // Editing topics while offline must preserve an existing schedule.
+      if (input.daily && (!sources.length || (!this.config.enabled && !this.state.daily))) return false;
       const addedSource = sources.some(s => !this.sources.includes(s));
       const unavailable_sources = this.state.unavailable_sources?.filter(name =>
         sourceOptions.some(s => s.name === name && sources.includes(s.id)));

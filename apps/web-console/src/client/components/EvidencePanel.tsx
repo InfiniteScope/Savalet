@@ -4,29 +4,28 @@ import { useEffect, useRef, type MouseEvent } from "react";
 import type { EvidenceSummary } from "../lib/types.ts";
 
 export interface EvidencePanelProps {
+  en: boolean;
   evidences: EvidenceSummary[];
   selectedId: string | null;
   onSelect: (evidenceId: string) => void;
 }
 
-function locatorText(evidence: EvidenceSummary): string {
+function locatorText(evidence: EvidenceSummary, en: boolean): string {
   const locator = evidence.locator;
-  if (!locator) return "定位信息不可用";
+  const missing = en ? "Location unavailable" : "定位信息不可用";
+  if (!locator) return missing;
   if (locator.url) return locator.url;
   const parts: string[] = [];
   if (locator.path) parts.push(locator.path);
   if (typeof locator.start_line === "number" && locator.start_line > 0) {
-    parts.push(
-      typeof locator.end_line === "number" && locator.end_line > 0
-        ? `${locator.start_line}–${locator.end_line} 行`
-        : `${locator.start_line} 行`,
-    );
+    const lines = locator.end_line ? `${locator.start_line}–${locator.end_line}` : String(locator.start_line);
+    parts.push(en ? "L" + lines : lines + " 行");
   }
   if (locator.workspace_id) parts.push(locator.workspace_id);
-  return parts.length > 0 ? parts.join(" · ") : "定位信息不可用";
+  return parts.length > 0 ? parts.join(" · ") : missing;
 }
 
-function Locator({ evidence }: { evidence: EvidenceSummary }) {
+function Locator({ evidence, en }: { evidence: EvidenceSummary; en: boolean }) {
   const url = evidence.locator?.url;
   if (typeof url === "string" && /^https?:\/\//i.test(url)) {
     return (
@@ -35,10 +34,10 @@ function Locator({ evidence }: { evidence: EvidenceSummary }) {
       </a>
     );
   }
-  return <p className="evidence-locator">{locatorText(evidence)}</p>;
+  return <p className="evidence-locator">{locatorText(evidence, en)}</p>;
 }
 
-export function EvidencePanel({ evidences, selectedId, onSelect }: EvidencePanelProps) {
+export function EvidencePanel({ evidences, selectedId, onSelect, en }: EvidencePanelProps) {
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
 
   useEffect(() => {
@@ -50,9 +49,7 @@ export function EvidencePanel({ evidences, selectedId, onSelect }: EvidencePanel
   if (evidences.length === 0) {
     return (
       <p className="drawer-empty">
-        回答中的 <code className="md-inline-code">[ev_xxx]</code> 角标会在这里展开。
-        <br />
-        当前还没有可展示的引用证据。
+        {en ? "Citations will appear here when an answer includes sources." : "回答中的引用证据会显示在这里。"}
       </p>
     );
   }
@@ -78,30 +75,31 @@ export function EvidencePanel({ evidences, selectedId, onSelect }: EvidencePanel
             }}
             className={active ? "evidence-card evidence-card-active" : "evidence-card"}
             onClick={handleCardClick}
-            title={active ? "点击取消选中该证据" : "点击选中该证据"}
+            title={active ? (en ? "Deselect evidence" : "点击取消选中该证据") : (en ? "Select evidence" : "点击选中该证据")}
           >
             <div className="evidence-top">
               <h3 className="evidence-title">
-                {evidence.title ?? (legacyFallback ? "证据摘要（旧后端仅返回 ID）" : evidence.evidence_id)}
+                {evidence.title ?? (legacyFallback ? (en ? "Evidence ID only" : "证据摘要（旧后端仅返回 ID）") : evidence.evidence_id)}
               </h3>
             </div>
             <p className="evidence-locator">{evidence.evidence_id}</p>
-            {!legacyFallback ? <Locator evidence={evidence} /> : null}
+            {!legacyFallback ? <Locator evidence={evidence} en={en} /> : null}
             {evidence.excerpt ? <p className="evidence-excerpt">{evidence.excerpt}</p> : null}
             <div className="evidence-footer">
               {evidence.source_type ? <span className="tag">{evidence.source_type}</span> : null}
               {evidence.visibility ? <span className="tag tag-jade">{evidence.visibility}</span> : null}
               {typeof evidence.score === "number" ? (
-                <span className="tag tag-score" title="检索相关度">
+                <span className="tag tag-score" title={en ? "Relevance" : "检索相关度"}>
                   {evidence.score.toFixed(2)}
                 </span>
               ) : null}
               <button
                 type="button"
                 className={active ? "ghost-btn evidence-selected-btn" : "ghost-btn"}
+                aria-pressed={active}
                 onClick={() => onSelect(evidence.evidence_id)}
               >
-                {active ? "取消选中" : "定位"}
+                {active ? (en ? "Deselect" : "取消选中") : (en ? "Select" : "定位")}
               </button>
             </div>
           </div>

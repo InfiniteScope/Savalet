@@ -28,7 +28,7 @@ test("UsageHelp displays resolved toggle_guide_lines shortcut across default, cu
   // SettingsModal keeps UsageHelp lazy-loaded and passes resolved toggle_guide_lines
   const settingsModal = readClientFile("components/SettingsModal.tsx");
   assert.match(settingsModal, /lazy\(\(\)\s*=>[\s\S]*?import\("\.\/UsageHelp\.tsx"\)/);
-  assert.match(settingsModal, /resolveShortcutMap\(effectiveHarness\.shortcuts\)/);
+  assert.match(settingsModal, /resolveShortcutMap\(effectiveHarness\?\.shortcuts\)/);
   assert.match(settingsModal, /guideLinesShortcut=\{resolvedShortcuts\.toggle_guide_lines\}/);
 
   // UsageHelp accepts required guideLinesShortcut, formats via formatKeyComboParts, and drops hardcoded Mod+Shift+G

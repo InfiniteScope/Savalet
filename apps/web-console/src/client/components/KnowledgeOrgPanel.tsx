@@ -34,6 +34,7 @@ export interface KnowledgeOrgPanelProps extends LibraryActions {
   partitions: KnowledgePartitionInfo[];
   ragSettings?: RagSettingsSnapshot | null;
   loading: boolean;
+  error: string;
   canManage: boolean;
   activePartitionId: string;
   indexQueueDepth?: number;
@@ -108,7 +109,8 @@ function PartitionRagOverrideBox({
     setChunkOverlap(
       nextOv?.chunk_overlap_chars !== undefined ? String(nextOv.chunk_overlap_chars) : "",
     );
-  }, [partition.id, partition.updated_at]);
+  }, [partition.id, ov?.include_in_default_search, ov?.embed_enabled, ov?.search_mode, ov?.top_k,
+    ov?.adjacent_chunks, ov?.rrf_vector_weight, ov?.smart_chunk, ov?.chunk_size_chars, ov?.chunk_overlap_chars]);
 
   const overrideCount = ov ? Object.keys(ov).length : 0;
   const gRet = ragSettings?.retrieval;
@@ -396,6 +398,7 @@ export function KnowledgeOrgPanel({
   partitions,
   ragSettings = null,
   loading,
+  error,
   canManage,
   canManageLocal,
   activePartitionId,
@@ -428,6 +431,7 @@ export function KnowledgeOrgPanel({
   const [groupMenu, setGroupMenu] = useState<{ group: KnowledgeGroup; anchor: HTMLElement } | null>(null);
   const [removing, setRemoving] = useState<KnowledgeGroup | null>(null);
   const [query, setQuery] = useState("");
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const search = useRef<HTMLInputElement>(null);
   const en = language === "en";
   const { filter, sections, ungrouped, count } = useMemo(() => libraryList(groups, partitions, query), [groups, partitions, query]);
@@ -435,7 +439,12 @@ export function KnowledgeOrgPanel({
   const currentGroups = filter ? searchCollapsed : collapsedGroups;
   const changeGroups = filter ? setSearchCollapsed : setCollapsedGroups;
   const showSearch = groups.length + partitions.length > 3 || !!query;
-  const showEmpty = !importPreviewSlot && !partitions.length && !groups.length && !loading;
+  const showEmpty = !importPreviewSlot && !partitions.length && !groups.length && !loading && !error;
+  const loadError = error && <div className="answer-error" role="alert">
+    {error}
+    <button type="button" className="ghost-btn korg-mini-btn" disabled={loading || !!busyKey}
+      onClick={() => void onRefresh()}>{en ? "Retry" : "重试"}</button>
+  </div>;
   const noResults = filter && !count && !sections.length;
 
   const handleLibraryKeys = (event: KeyboardEvent<HTMLElement>) => {
@@ -489,7 +498,6 @@ export function KnowledgeOrgPanel({
     setShowNewGroup(false);
     setFeedback(null);
   }, [selectedPartitionId]);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; tone: "info" | "error" } | null>(null);
 
   useEffect(() => {
@@ -666,6 +674,7 @@ export function KnowledgeOrgPanel({
 
     return (
       <section className="korg-panel sv-library-detail" key={selectedPartition.id} ref={list}>
+        {loadError}
         {importPreviewSlot}
         <LibraryDetails item={selectedPartition} groups={groups} canManageLocal={canManageLocal}
           en={en} active={isCurrentChat} busy={busyKey !== null} onBack={() => setSelectedPartitionId(null)}
@@ -719,6 +728,7 @@ export function KnowledgeOrgPanel({
   );
   return (
     <section className="korg-panel sv-library" ref={list} onKeyDown={handleLibraryKeys}>
+      {loadError}
       {importPreviewSlot}
       <div className="sv-library-tools">
       <div className="korg-controls">
@@ -844,7 +854,7 @@ export function KnowledgeOrgPanel({
                   onSubmit={(event) => {
                     event.preventDefault();
                     const nextName = editingGroupName.trim();
-                    if (!nextName) return;
+                    if (busyKey || !nextName) return;
                     void runAction(
                       `rename-grp-${group.id}`,
                       async () => {
@@ -859,6 +869,7 @@ export function KnowledgeOrgPanel({
                     className="text-input"
                     type="text"
                     value={editingGroupName}
+                    disabled={!!busyKey}
                     onChange={(event) => setEditingGroupName(event.target.value)}
                     autoFocus onFocus={event => event.currentTarget.select()}
                     onKeyDown={event => {
@@ -868,7 +879,7 @@ export function KnowledgeOrgPanel({
                     }}
                     aria-label={en ? "Edit group name" : "编辑分组名称"}
                   />
-                  <button type="submit" className="primary-btn korg-mini-btn">
+                  <button type="submit" className="primary-btn korg-mini-btn" disabled={!!busyKey || !editingGroupName.trim()}>
                     {en ? "Save" : "保存"}
                   </button>
                   <button

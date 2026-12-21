@@ -6,8 +6,9 @@
  * - 严格零内联样式，完全兼容严格 CSP（`style-src 'self'`）。
  */
 
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { lazy, Suspense, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import type { ReactNode, Ref } from "react";
+import { ConfirmAction } from "./ActionMenu.tsx";
 import { DesktopUpdates, type UpdateController } from "./DesktopUpdates.tsx";
 import { revealSetting } from "../lib/settings-focus.ts";
 import { settingsDestinations, settingsMatch } from "../lib/settings-search.ts";
@@ -80,7 +81,15 @@ export type SettingsTab =
   | "help"
   | "about";
 
+export interface SettingsNavigation {
+  open: (tab: "general" | "models" | "plugins") => void;
+  leave: (then: () => void) => void;
+}
+
+type SettingTarget = ReturnType<typeof settingsDestinations>[number] | { tab: "general"; id: "closeMode" };
+
 export interface SettingsModalProps {
+  navigationRef?: Ref<SettingsNavigation>;
   shell: DesktopController;
   updates: UpdateController;
   open: boolean;
@@ -101,7 +110,11 @@ export interface SettingsModalProps {
   compactPresets: number[];
   modelContextLimit?: ActiveModelContextLimit;
   desktopTerminalAvailable?: boolean;
-  onCompactThresholdChange: (tokens: number) => void;
+  onCompactThresholdChange: (tokens: number) => Promise<void>;
+  canManageLocal: boolean;
+  onRetryHarness: () => Promise<void>;
+  onRetryModels: () => Promise<void>;
+  onRetryRag: () => Promise<void>;
   health: HealthPayload | null;
   modelRegistry: ModelRegistrySnapshot | null;
   onModelRegistryUpdated: (snapshot: ModelRegistrySnapshot) => void;
@@ -114,6 +127,7 @@ export interface SettingsModalProps {
   onPluginsChanged?: () => Promise<void> | void;
   onPluginExample?: ((text: string) => void) | undefined;
   onOpenTerminal?: (() => void) | undefined;
+  onReviewSuggestions?: () => void;
   initialFocus?: "closeMode" | "archive" | null;
   initialModelSubTab?: ModelConfigSubTab;
   initialRecallPartitionId?: string | null;
@@ -326,39 +340,13 @@ const LazyUsageHelp = lazy(() =>
     .catch(() => ({ default: UsageHelpLoadError })),
 );
 
-const FALLBACK_HARNESS_SETTINGS: HarnessSettingsSnapshot = {
-  schema_version: "savalet.harness_settings.v1",
-  updated_at: "",
-  instructions: {
-    tone: "partner",
-    output_language: "auto",
-    citation_density: "standard",
-    custom_prompt: "",
-  },
-  orchestration: {
-    max_agent_steps: 0,
-    max_output_tokens: 0,
-    temperature: 0.2,
-    reasoning_effort: "auto",
-    step_timeout_sec: 60,
-    compaction_tail_turns: 4,
-    enable_model_router_fallback: true,
-  },
-  safety: {
-    default_permission_mode: "controlled_write",
-    default_strict_grounding: false,
-    allow_web_search: true,
-    auto_extract_profile_drafts: true,
-    auto_approve_local_agent_annotations: false,
-  },
-};
-
 export function SettingsModal({
+  navigationRef,
   shell,
   open,
   activeTab,
   onTabChange,
-  onClose,
+  onClose: closeSettings,
   themeMode,
   onThemeModeChange,
   fontScale,
@@ -375,6 +363,10 @@ export function SettingsModal({
   desktopTerminalAvailable = false,
   updates,
   onCompactThresholdChange,
+  canManageLocal,
+  onRetryHarness,
+  onRetryModels,
+  onRetryRag,
   health,
   modelRegistry,
   onModelRegistryUpdated,
@@ -387,6 +379,7 @@ export function SettingsModal({
   onPluginsChanged,
   onPluginExample,
   onOpenTerminal,
+  onReviewSuggestions,
   initialFocus,
   initialModelSubTab = "llm",
   initialRecallPartitionId = null,
@@ -400,7 +393,8 @@ export function SettingsModal({
   onHelpAction,
 }: SettingsModalProps) {
   const [modelSubTab, setModelSubTab] = useState<ModelConfigSubTab>(initialModelSubTab);
-  const [interopView, setInteropView] = useState<InteropView>(authMode === "local" ? "local" : "pack");
+  const local = canManage && canManageLocal && authMode === "local";
+  const [interopView, setInteropView] = useState<InteropView>("local");
   const [searchQuery, setSearchQuery] = useState("");
   const [showCategories, setShowCategories] = useState(false);
   const [focusHit, setFocusHit] = useState<{ tab: SettingsTab; id: string } | null>(null);
@@ -412,10 +406,11 @@ export function SettingsModal({
   const searchRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const destinations = useMemo(
-    () => settingsDestinations(searchQuery, language, canManage, shell.active, authMode === "local"),
-    [searchQuery, language, canManage, shell.active, authMode],
+    () => settingsDestinations(searchQuery, language, canManage, shell.active, local),
+    [searchQuery, language, canManage, shell.active, local],
   );
   const [savingSafety, setSavingSafety] = useState(false);
+  const [discard, setDiscard] = useState<{ leave: () => void; saving?: boolean } | null>(null);
 
   useEffect(() => {
     setModelSubTab(initialModelSubTab);
@@ -460,11 +455,11 @@ export function SettingsModal({
     return () => narrow.removeEventListener("change", resize);
   }, []);
 
-  const effectiveHarness = harnessSettings ?? FALLBACK_HARNESS_SETTINGS;
+  const effectiveHarness = canManage ? harnessSettings : null;
 
   const resolvedShortcuts = useMemo(
-    () => resolveShortcutMap(effectiveHarness.shortcuts),
-    [effectiveHarness.shortcuts],
+    () => resolveShortcutMap(effectiveHarness?.shortcuts),
+    [effectiveHarness?.shortcuts],
   );
 
   // 若当前处于访客视角但 activeTab 指向仅主人可见栏目，安全回落至「外观」。
@@ -490,6 +485,17 @@ export function SettingsModal({
     }).filter((g) => g.items.length > 0);
   }, [canManage, language, searchQuery]);
 
+  // Desktop events must use the same draft checks, search reset and focus
+  // handling as clicks inside Settings. Reopening Models keeps its current form.
+  useImperativeHandle(navigationRef, () => ({
+    open(tab) {
+      navigate(tab, tab === "general" ? { tab, id: "closeMode" } : undefined);
+    },
+    leave(then) {
+      leavePanel(() => { closeSettings(); then(); });
+    },
+  }));
+
   if (!open) return null;
 
   const origin =
@@ -504,7 +510,8 @@ export function SettingsModal({
       onHarnessSettingsUpdated(res.settings);
       onNotify?.(language === "en" ? "Shortcut updated" : "快捷键已更新");
     } catch (err) {
-      onNotify?.(err instanceof Error ? `保存快捷键失败：${err.message}` : "保存快捷键失败");
+      onNotify?.(en ? "Could not save the shortcut. Try again."
+        : err instanceof Error ? `保存快捷键失败：${err.message}` : "保存快捷键失败，请重试。");
     }
   }
 
@@ -515,7 +522,8 @@ export function SettingsModal({
       onHarnessSettingsUpdated(res.settings);
       onNotify?.(language === "en" ? "Shortcuts reset to defaults" : "已恢复全部快捷键为默认");
     } catch (err) {
-      onNotify?.(err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认快捷键失败");
+      onNotify?.(en ? "Could not reset shortcuts. Try again."
+        : err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认快捷键失败，请重试。");
     }
   }
 
@@ -527,7 +535,8 @@ export function SettingsModal({
       onHarnessSettingsUpdated(res.settings);
       onNotify?.(toastText);
     } catch (err) {
-      onNotify?.(err instanceof Error ? `更新设置失败：${err.message}` : "更新安全设置失败");
+      onNotify?.(en ? "Could not save this setting. Try again."
+        : err instanceof Error ? `更新设置失败：${err.message}` : "更新安全设置失败，请重试。");
     } finally {
       setSavingSafety(false);
     }
@@ -587,6 +596,12 @@ export function SettingsModal({
   }
 
   const resolvedTab = activeMeta.id;
+  const needsHarness = ["general", "security", "shortcuts", "instructions", "orchestration"].includes(resolvedTab);
+  const retry = !canManage ? null
+    : needsHarness && !effectiveHarness ? onRetryHarness
+    : resolvedTab === "models" && !modelRegistry ? onRetryModels
+    : resolvedTab === "models" && !ragSettings && (modelSubTab === "rag" || modelSubTab === "recall") ? onRetryRag
+    : null;
 
   function clearSearch() {
     setSearchQuery("");
@@ -607,7 +622,29 @@ export function SettingsModal({
     requestAnimationFrame(() => dialogRef.current?.querySelector<HTMLElement>(".v2-modal-jump")?.focus());
   }
 
-  function navigate(tab: SettingsTab, hit?: (typeof destinations)[number]) {
+  // Model connection forms share state across subtabs. The retrieval form unmounts on every subtab change.
+  function leavePanel(leave: () => void, subTabOnly = false) {
+    if (savingSafety || bodyRef.current?.querySelector('[data-settings-draft="saving"]')) {
+      setDiscard(current => current ?? { leave, saving: true });
+      return;
+    }
+    const selector = subTabOnly ? '[data-settings-draft="rag"]' : "[data-settings-draft]";
+    if (bodyRef.current?.querySelector(selector)) setDiscard(current => current ?? { leave });
+    else leave();
+  }
+
+  function onClose() {
+    leavePanel(closeSettings);
+  }
+
+  function navigate(tab: SettingsTab, hit?: SettingTarget) {
+    const go = () => selectTab(tab, hit);
+    if (tab !== resolvedTab) leavePanel(go);
+    else if (hit?.tab === "models" && hit.id !== modelSubTab) leavePanel(go, true);
+    else go();
+  }
+
+  function selectTab(tab: SettingsTab, hit?: SettingTarget) {
     setShowCategories(false);
     setSearchQuery("");
     setHelpPosition(undefined);
@@ -627,13 +664,15 @@ export function SettingsModal({
   }
 
   function openHelp(position?: HelpPosition) {
-    setSearchQuery("");
-    setShowCategories(false);
-    setFocusHit(null);
-    setReturnToHelp(false);
-    setHelpPosition(position);
-    setHelpKey(key => key + 1);
-    onTabChange("help");
+    leavePanel(() => {
+      setSearchQuery("");
+      setShowCategories(false);
+      setFocusHit(null);
+      setReturnToHelp(false);
+      setHelpPosition(position);
+      setHelpKey(key => key + 1);
+      onTabChange("help");
+    });
   }
 
   function followHelp(target: GuideTarget, position?: HelpPosition) {
@@ -642,7 +681,7 @@ export function SettingsModal({
     setReturnToHelp(!!position);
     setFocusHit(null);
     if (target === "recall" || target === "models") setModelSubTab(target === "recall" ? "recall" : "llm");
-    if (target === "interop") setInteropView(authMode === "local" ? "local" : "pack");
+    if (target === "interop") setInteropView(local ? "local" : "pack");
     dialogRef.current?.focus({ preventScroll: true });
     onHelpAction(target);
   }
@@ -652,6 +691,15 @@ export function SettingsModal({
       ref={dialogRef}
       tabIndex={-1}
       className="v2-modal-backdrop"
+      onBlurCapture={event => {
+        // A disabled or inert submit control can leave focus on the page behind the modal.
+        if (event.relatedTarget) return;
+        queueMicrotask(() => {
+          if (document.activeElement === document.body && !document.querySelector("dialog[open]")) {
+            dialogRef.current?.focus({ preventScroll: true });
+          }
+        });
+      }}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing || event.defaultPrevented) return;
         // Chromium dispatches keys from the option while the picker is in the top layer.
@@ -673,7 +721,7 @@ export function SettingsModal({
         } else if (event.key === "Tab") {
           const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>(
             'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex="0"]',
-          )].filter(el => el.tabIndex >= 0 && el.getClientRects().length);
+          )].filter(el => el.tabIndex >= 0 && !el.closest("[inert]") && el.getClientRects().length);
           const first = nodes[0];
           const last = nodes.at(-1);
           if (event.target === (event.shiftKey ? first : last) || event.target === event.currentTarget) {
@@ -689,6 +737,19 @@ export function SettingsModal({
         if (event.target === event.currentTarget) onClose();
       }}
     >
+      {discard && <ConfirmAction
+        title={discard.saving ? en ? "Leave while saving?" : "保存时离开？"
+          : en ? "Discard unsaved changes?" : "放弃未保存的修改？"}
+        explanation={discard.saving
+          ? en ? "Leaving won't cancel the request. If it fails, you'll lose these edits."
+            : "离开不会取消已发送的保存请求。如果保存失败，未保存的修改会丢失。"
+          : en ? "Leaving will discard edits in this form. Saved settings will stay in effect."
+            : "离开后，当前表单未保存的内容会丢失。已保存的设置仍然生效。"}
+        cancel={discard.saving ? en ? "Wait" : "继续等待" : en ? "Keep editing" : "继续编辑"}
+        confirm={discard.saving ? en ? "Leave" : "离开" : en ? "Discard changes" : "放弃修改"}
+        onCancel={() => setDiscard(null)}
+        onConfirm={() => { setDiscard(null); discard.leave(); }}
+      />}
       {/* 固定宽高工作台窗口，切换任何标签均不改变外部尺寸 */}
       <div className="v2-modal-card" data-browsing={showCategories}>
         <aside className="v2-modal-nav" id="settings-categories" aria-label={t(language, "settings.title")}>
@@ -821,6 +882,12 @@ export function SettingsModal({
           </div>
 
           <div key={resolvedTab} className="v2-modal-body" ref={bodyRef}>
+            {retry && <div className="v2-st-empty" role="status">
+              {en ? "Saved settings are unavailable." : "暂未读取到已保存的设置。"}
+              <button type="button" className="v2-btn-pill compact" onClick={() => void retry()}>
+                {en ? "Retry" : "重新读取"}
+              </button>
+            </div>}
             {/* ---------- 1. 常规 ---------- */}
             {resolvedTab === "general" && canManage ? (
               <div className="v2-settings-pane st-general">
@@ -917,7 +984,7 @@ export function SettingsModal({
                 </section>
 
                 <DesktopPreferences shell={shell} openPlugins={() => navigate("plugins")} />
-                <section className="v2-st-section">
+                {effectiveHarness && <section className="v2-st-section">
                   <div className="v2-st-section-head">
                     <h4>{t(language, "settings.general.secDefaults")}</h4>
                   </div>
@@ -983,7 +1050,7 @@ export function SettingsModal({
                       <span className="v2-switch-thumb" />
                     </button>
                   </div>
-                </section>
+                </section>}
               </div>
             ) : null}
 
@@ -1127,38 +1194,41 @@ export function SettingsModal({
             ) : null}
 
             {/* ---------- 3. 键盘快捷键 ---------- */}
-            {resolvedTab === "shortcuts" ? (
+            {resolvedTab === "shortcuts" && !retry ? (
               <ShortcutsSettingsPanel
                 sendKeyMode={uiPrefs.send_key}
                 language={language}
                 canManage={canManage}
                 desktopTerminalAvailable={desktopTerminalAvailable}
-                {...(effectiveHarness.shortcuts ? { customShortcuts: effectiveHarness.shortcuts } : {})}
+                {...(effectiveHarness?.shortcuts ? { customShortcuts: effectiveHarness.shortcuts } : {})}
                 onSaveShortcuts={patchShortcuts}
                 onResetAllShortcuts={resetAllShortcuts}
               />
             ) : null}
 
             {/* ---------- 4. 模型与 RAG ---------- */}
-            {resolvedTab === "models" && canManage ? (
+            {resolvedTab === "models" && canManage && modelRegistry ? (
               <ModelConfigPanel
                 registry={modelRegistry}
                 onRegistryUpdated={onModelRegistryUpdated}
                 partitions={partitions}
                 ragSettings={ragSettings}
                 subTab={modelSubTab}
-                onSubTabChange={setModelSubTab}
+                onSubTabChange={next => { if (next !== modelSubTab) leavePanel(() => setModelSubTab(next), true); }}
+                onDiscardChanges={leave => setDiscard({ leave })}
+                language={language}
                 initialRecallPartitionId={initialRecallPartitionId}
                 {...(onRagSettingsUpdated ? { onRagSettingsUpdated } : {})}
                 {...(onPartitionUpdated ? { onPartitionUpdated } : {})}
-                onOpenPartition={onOpenPartition}
+                onOpenPartition={onOpenPartition && (id => leavePanel(() => onOpenPartition(id)))}
                 {...(onNotify ? { onNotify } : {})}
               />
             ) : null}
 
             {/* ---------- 5. 指令与性格 ---------- */}
-            {resolvedTab === "instructions" && canManage ? (
+            {resolvedTab === "instructions" && effectiveHarness ? (
               <InstructionsSettingsPanel
+                language={language}
                 settings={effectiveHarness}
                 onUpdated={onHarnessSettingsUpdated}
                 {...(onNotify ? { onNotify } : {})}
@@ -1166,7 +1236,7 @@ export function SettingsModal({
             ) : null}
 
             {/* ---------- 6. 编排与预算 ---------- */}
-            {resolvedTab === "orchestration" && canManage ? (
+            {resolvedTab === "orchestration" && effectiveHarness ? (
               <OrchestrationSettingsPanel
                 settings={effectiveHarness}
                 onUpdated={onHarnessSettingsUpdated}
@@ -1181,19 +1251,23 @@ export function SettingsModal({
             ) : null}
 
             {resolvedTab === "plugins" && canManage ? (
-              <PluginsSettingsPanel language={language} onPluginsChanged={onPluginsChanged}
+              <PluginsSettingsPanel language={language} local={local} onPluginsChanged={onPluginsChanged}
                 onPluginExample={onPluginExample} onOpenTerminal={onOpenTerminal} />
             ) : null}
 
             {/* ---------- 7. 跨端接入 ---------- */}
             {resolvedTab === "interop" && canManage ? (
               <InteropSettingsPanel
-                view={authMode !== "local" && interopView === "local" ? "pack" : interopView}
+                {...(onReviewSuggestions ? { onReviewSuggestions: () => leavePanel(() => {
+                  closeSettings();
+                  onReviewSuggestions();
+                }) } : {})}
+                view={!local && interopView === "local" ? "pack" : interopView}
                 onViewChange={setInteropView}
                 partitions={partitions}
                 mcpEndpoint={mcpEndpoint}
                 briefEndpoint={briefEndpoint}
-                authMode={authMode}
+                local={local}
                 {...(onNotify ? { onNotify } : {})}
               />
             ) : null}
@@ -1207,18 +1281,18 @@ export function SettingsModal({
                     <span className="v2-setting-desc">
                       {authMode === "local"
                         ? t(language, "settings.security.modeLocal")
-                        : authSession?.authenticated
+                        : authSession?.authenticated || (authMode === "legacy" && canManage)
                           ? t(language, "settings.security.modeServerOwner")
                           : t(language, "settings.security.modeServerGuest")}
                     </span>
                   </div>
                   <div className="v2-btn-row">
-                    {authSession?.can_login_with_token && !authSession.authenticated ? (
+                    {(authMode === "legacy" && !canManage) || (authSession?.can_login_with_token && !authSession.authenticated) ? (
                       <button type="button" className="v2-btn-pill primary" onClick={onOpenLogin}>
                         {t(language, "topbar.ownerLogin")}
                       </button>
                     ) : null}
-                    {authSession?.can_logout && authSession.auth_method !== "local_auto" ? (
+                    {(authMode === "legacy" && canManage) || (authSession?.can_logout && authSession.auth_method !== "local_auto") ? (
                       <button type="button" className="v2-btn-pill" onClick={onLogout}>
                         {t(language, "settings.security.logout")}
                       </button>
@@ -1229,7 +1303,7 @@ export function SettingsModal({
                   </div>
                 </div>
 
-                {canManage ? (
+                {effectiveHarness ? (
                   <>
                     <div className="v2-setting-row" data-setting="webSearch">
                       <div className="v2-setting-info">
@@ -1288,7 +1362,7 @@ export function SettingsModal({
                       </button>
                     </div>
 
-                    <div className="v2-setting-row" data-setting="autoAnnotate">
+                    {local && <div className="v2-setting-row" data-setting="autoAnnotate">
                       <div className="v2-setting-info">
                         <span className="v2-setting-label">{t(language, "settings.security.autoAnnotate")}</span>
                         <span className="v2-setting-desc">{t(language, "settings.security.autoAnnotateHint")}</span>
@@ -1317,7 +1391,7 @@ export function SettingsModal({
                       >
                         <span className="v2-switch-thumb" />
                       </button>
-                    </div>
+                    </div>}
                   </>
                 ) : null}
 
@@ -1338,7 +1412,8 @@ export function SettingsModal({
             {/* ---------- 9. 存储与数据 ---------- */}
             {resolvedTab === "storage" && canManage ? (
               <StorageSettingsPanel
-                local={authMode === "local"}
+                language={language}
+                local={local}
                 {...(onNotify ? { onNotify } : {})}
                 {...(onSessionsChanged ? { onSessionsChanged } : {})}
                 {...(onPartitionUpdated ? { onWorkspacesChanged: onPartitionUpdated } : {})}
@@ -1367,7 +1442,7 @@ export function SettingsModal({
                   language={language}
                   canManage={canManage}
                   guideLinesShortcut={resolvedShortcuts.toggle_guide_lines}
-                  local={authMode === "local"}
+                  local={local}
                   desktop={health?.desktop_host === true}
                   onNavigateTab={followHelp}
                   onReplayGuide={onReplayGuide}
@@ -1391,51 +1466,54 @@ export function SettingsModal({
                 </section>
 
                 {canManage && health?.desktop_host && <DesktopUpdates updates={updates} en={language === "en"} />}
-                <div className="v2-about-grid">
+                {canManage && <div className="v2-about-grid">
                   <div className="v2-about-metric">
-                    <span className="v2-about-metric-label">数据面守护进程</span>
+                    <span className="v2-about-metric-label">{en ? "Data service" : "数据面守护进程"}</span>
                     <strong className="v2-about-metric-val">
-                      {health?.ipc?.ok ? `savaletd v${health.ipc.version ?? "0.1"}` : "未连接"}
+                      {health?.ipc?.ok ? `savaletd v${health.ipc.version ?? "0.1"}` : en ? "Disconnected" : "未连接"}
                     </strong>
                   </div>
                   <div className="v2-about-metric">
-                    <span className="v2-about-metric-label">就绪工作区</span>
+                    <span className="v2-about-metric-label">{en ? "Workspaces ready" : "就绪工作区"}</span>
                     <strong className="v2-about-metric-val">
-                      {health?.ipc?.workspaces_ready ?? health?.workspaces_count ?? 0} 个目录
+                      {health?.ipc?.workspaces_ready ?? health?.workspaces_count ?? 0}{en ? "" : " 个目录"}
                     </strong>
                   </div>
                   <div className="v2-about-metric">
-                    <span className="v2-about-metric-label">使用环境</span>
+                    <span className="v2-about-metric-label">{en ? "Deployment" : "使用环境"}</span>
                     <strong className="v2-about-metric-val">
-                      {authMode === "local" ? "个人版" : "服务器版"}
+                      {authMode === "local" ? en ? "Personal" : "个人版" : en ? "Server" : "服务器版"}
                     </strong>
                   </div>
                   <div className="v2-about-metric">
-                    <span className="v2-about-metric-label">当前双档路由</span>
+                    <span className="v2-about-metric-label">{en ? "Fast / main model" : "快速与主力模型"}</span>
                     <strong className="v2-about-metric-val">
-                      {health?.llm?.fast_model ?? "fast"} / {health?.llm?.main_model ?? "main"}
+                      {health?.llm?.fast_model || "—"} / {health?.llm?.main_model || "—"}
                     </strong>
                   </div>
-                </div>
+                </div>}
 
                 <div className="v2-st-list-card">
                   <div className="v2-st-detail-row">
                     <div className="v2-st-detail-main">
                       <div className="v2-st-detail-title">
-                        <strong>数据位置</strong>
+                        <strong>{en ? "Data location" : "数据位置"}</strong>
                       </div>
                       <div className="v2-st-detail-desc">
-                        {authMode === "local" ? "安装版和开发版分别保存对话、知识库和模型设置。当前路径见「存储与数据」。" : "资料由当前服务器管理，访问权限由管理员设置。"}
+                        {authMode === "local" && canManage
+                          ? en ? "Installed and development builds store chats, libraries and models separately. Check Storage for the current paths." : "安装版和开发版分别保存对话、知识库和模型设置。当前路径见「存储与数据」。"
+                          : en ? "This server manages your data. The administrator controls access." : "资料由当前服务器管理，访问权限由管理员设置。"}
                       </div>
                     </div>
                   </div>
                   <div className="v2-st-detail-row">
                     <div className="v2-st-detail-main">
                       <div className="v2-st-detail-title">
-                        <strong>非破坏性与零越权承诺</strong>
+                        <strong>{en ? "Access limits" : "非破坏性与零越权承诺"}</strong>
                       </div>
                       <div className="v2-st-detail-desc">
-                        禁止挂载整个主目录、删除文件、执行任意 Shell 命令和加载不可信插件。外部 Agent 可读取授权内容并提交画像草稿。
+                        {en ? "Agents cannot access an entire home folder, delete files, run arbitrary shell commands or load untrusted plugins. External agents can read authorized content and submit profile drafts."
+                          : "禁止挂载整个主目录、删除文件、执行任意 Shell 命令和加载不可信插件。外部 Agent 可读取授权内容并提交画像草稿。"}
                       </div>
                     </div>
                   </div>

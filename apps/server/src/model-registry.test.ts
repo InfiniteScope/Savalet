@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -143,6 +143,34 @@ function createFakeMultiUpstreamFetch(seenUrls: string[]): typeof fetch {
     return new Response(JSON.stringify({ error: { message: "Not found" } }), { status: 404 });
   };
 }
+
+test("failed model writes preserve routing, credentials and every saved model", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-model-write-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file_path = join(dir, "models.json");
+  const registry = createModelRegistryStore({
+    config: normalizeAppConfig({}, {}), env: {}, file_path,
+    fetch_impl: async (url, init) => String(url).endsWith("rerank")
+      ? Response.json({ results: [{ index: 0, score: 1 }, { index: 1, score: 0 }] })
+      : createFakeMultiUpstreamFetch([])(url, init),
+  });
+  const target = { base_url: "https://fixture.example/v1", model_id: "demo", api_key: "fixture-key" };
+  const model = await registry.saveLlmModel({ ...target, protocol: "openai" });
+  await registry.saveRerank(target);
+  const before = registry.getSnapshot();
+  renameSync(file_path, join(dir, "before.json"));
+  mkdirSync(file_path);
+  assert.throws(() => registry.patchLlmModel(model.id, { display_name: "other" }));
+  assert.throws(() => registry.updateRouting({ smart_routing_enabled: false }));
+  assert.throws(() => registry.deleteLlmModel(model.id));
+  await assert.rejects(registry.saveEmbedding({ protocol: "disabled", model_id: "disabled" }));
+  await assert.rejects(registry.saveRerank({ enabled: false }));
+  await assert.rejects(registry.saveRerank({ ...target, model_id: "other", api_key: "replacement" }));
+  assert.throws(() => registry.clearRerank());
+  assert.deepEqual(registry.getSnapshot(), before);
+  assert.equal(registry.getActiveRerankTarget()?.api_key, target.api_key);
+  assert.deepEqual(readdirSync(dir).sort(), ["before.json", "models.json"]);
+});
 
 test("retrieval credentials stay with their confirmed service and protocol", async () => {
   const base_url = "https://models.example/v1";

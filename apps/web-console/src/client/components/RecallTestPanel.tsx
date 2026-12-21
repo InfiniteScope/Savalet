@@ -28,7 +28,7 @@ import type {
 import { SearchIcon } from "./icons.tsx";
 import { RecallMissNotebook } from "./RecallMissNotebook.tsx";
 
-const HISTORY_STORAGE_KEY = "savalet.recall_test_history.v1";
+// Queries can identify private material. Keep history in the open panel only.
 const MAX_HISTORY = 20;
 
 interface RecallHistoryItem {
@@ -53,35 +53,6 @@ const MODE_LABELS: Record<SearchMode, string> = {
   lexical: "纯词法",
   vector: "纯向量",
 };
-
-function readHistory(): RecallHistoryItem[] {
-  try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item): item is RecallHistoryItem =>
-          typeof item === "object" &&
-          item !== null &&
-          typeof (item as RecallHistoryItem).id === "number" &&
-          typeof (item as RecallHistoryItem).query === "string" &&
-          (item as RecallHistoryItem).query.trim().length > 0,
-      )
-      .slice(0, MAX_HISTORY);
-  } catch {
-    return [];
-  }
-}
-
-function writeHistory(items: RecallHistoryItem[]): void {
-  try {
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items.slice(0, MAX_HISTORY)));
-  } catch {
-    /* ignore */
-  }
-}
 
 function formatScoreValue(value: number | null | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "-";
@@ -230,7 +201,7 @@ export function RecallTestPanel({
 }: RecallTestPanelProps) {
   const [scopeKey, setScopeKey] = useState<string>(initialPartitionId ? `pt:${initialPartitionId}` : "all");
   const [query, setQuery] = useState("");
-  const [history, setHistory] = useState<RecallHistoryItem[]>(() => readHistory());
+  const [history, setHistory] = useState<RecallHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [showParams, setShowParams] = useState(false);
 
@@ -254,6 +225,8 @@ export function RecallTestPanel({
     return partitions.find((p) => p.id === id) ?? null;
   }, [scopeKey, partitions]);
 
+  const missingPartition = scopeKey.startsWith("pt:") && !selectedPartition;
+
   const effectiveBase = useMemo<RagRetrievalSettings>(() => {
     const ov = selectedPartition?.rag_overrides;
     if (!ov) return defaultRetrieval;
@@ -273,7 +246,11 @@ export function RecallTestPanel({
   const [running, setRunning] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<RecallTestResponse | null>(null);
+  const [lastRun, setLastRun] = useState<{
+    scope: string; query: string; params: RagRetrievalSettings; response: RecallTestResponse;
+  } | null>(null);
+  const result = !missingPartition && lastRun && lastRun.scope === scopeKey &&
+    lastRun.query === query.trim() && lastRun.params === testParams ? lastRun.response : null;
 
   useEffect(() => {
     if (initialPartitionId) {
@@ -284,7 +261,7 @@ export function RecallTestPanel({
   useEffect(() => {
     setTestParams(effectiveBase);
     setParamsDirty(false);
-  }, [effectiveBase]);
+  }, [effectiveBase, scopeKey]);
 
   const patchParam = <K extends keyof RagRetrievalSettings>(key: K, value: RagRetrievalSettings[K]) => {
     setTestParams((prev) => ({ ...prev, [key]: value }));
@@ -293,7 +270,8 @@ export function RecallTestPanel({
 
   const executeSearch = async (rawQuery: string) => {
     const trimmed = rawQuery.trim();
-    if (!trimmed || running) return;
+    if (!trimmed || running || missingPartition) return;
+    setLastRun(null);
     setRunning(true);
     setError(null);
     setShowHistory(false);
@@ -306,13 +284,12 @@ export function RecallTestPanel({
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         overrides: testParams,
       });
-      setResult(response);
+      setLastRun({ scope: scopeKey, query: trimmed, params: testParams, response });
       const nextHistory: RecallHistoryItem[] = [
         { id: Date.now(), query: trimmed, ts: Date.now() },
         ...history.filter((item) => item.query !== trimmed),
       ].slice(0, MAX_HISTORY);
       setHistory(nextHistory);
-      writeHistory(nextHistory);
     } catch (err) {
       const msg =
         err instanceof ApiError
@@ -332,6 +309,7 @@ export function RecallTestPanel({
   };
 
   const handleApplyParams = async () => {
+    if (missingPartition || applying) return;
     setApplying(true);
     setError(null);
     try {
@@ -355,7 +333,7 @@ export function RecallTestPanel({
         const res = await saveRagSettings({ retrieval: testParams });
         onRagSettingsUpdated?.(res.settings);
         setParamsDirty(false);
-        onNotify?.("已将本次检索参数保存为全局默认设置");
+        onNotify?.(res.index_synced ? "已将本次检索参数保存为全局默认设置" : "已保存为全局默认设置，索引服务尚未确认同步。");
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "应用参数失败");
@@ -365,14 +343,14 @@ export function RecallTestPanel({
   };
 
   const queryInputRef = useRef<HTMLInputElement>(null);
-  const rerankConfigured = Boolean(modelRegistry?.rerank?.verified && modelRegistry.rerank.model_id);
+  const rerankConfigured = Boolean(modelRegistry?.rerank?.verified && modelRegistry.rerank.enabled && modelRegistry.rerank.model_id);
   const topScore =
     result && result.hits.length > 0
       ? Math.max(...result.hits.map((h) => (typeof h.score === "number" ? h.score : 0)))
       : 0;
 
   return (
-    <div className="v2-rt-root">
+    <div className="v2-rt-root" inert={applying} data-settings-draft={applying ? "saving" : undefined}>
       <form className="v2-rt-bar" onSubmit={handleSubmit}>
         <select
           className="v2-mc-select v2-rt-scope-select"
@@ -380,6 +358,7 @@ export function RecallTestPanel({
           value={scopeKey}
           onChange={(event) => setScopeKey(event.target.value)}
         >
+          {missingPartition && <option disabled value={scopeKey}>分区不可用，请重新选择</option>}
           <option value="all">全部默认检索范围</option>
           {partitions.map((pt) => (
             <option key={pt.id} value={`pt:${pt.id}`}>
@@ -423,7 +402,6 @@ export function RecallTestPanel({
                   className="v2-rt-hist-clear"
                   onClick={() => {
                     setHistory([]);
-                    writeHistory([]);
                     setShowHistory(false);
                   }}
                 >
@@ -449,7 +427,6 @@ export function RecallTestPanel({
                     onClick={() => {
                       const next = history.filter((h) => h.id !== item.id);
                       setHistory(next);
-                      writeHistory(next);
                     }}
                   >
                     ×
@@ -463,7 +440,7 @@ export function RecallTestPanel({
         <button
           type="submit"
           className="v2-mc-primary"
-          disabled={running || query.trim().length === 0}
+          disabled={running || missingPartition || query.trim().length === 0}
         >
           {running ? "检索中…" : "执行测试"}
         </button>
@@ -500,7 +477,7 @@ export function RecallTestPanel({
           >
             {showParams ? "收起临时试调" : "本次临时试调"}
           </button>
-          {paramsDirty ? (
+          {paramsDirty && !missingPartition ? (
             <button
               type="button"
               className="v2-mc-primary-sm"
@@ -610,14 +587,14 @@ export function RecallTestPanel({
             <label className="v2-mc-check">
               <input
                 type="checkbox"
-                checked={testParams.rerank_enabled}
+                checked={rerankConfigured && testParams.rerank_enabled}
                 disabled={!rerankConfigured}
                 onChange={(e) => patchParam("rerank_enabled", e.target.checked)}
               />
               <span>
                 {rerankConfigured
                   ? `启用重排模型（${modelRegistry?.rerank?.model_id}）`
-                  : "重排模型未配置（可切到「重排模型」子标签配置）"}
+                  : modelRegistry?.rerank?.verified ? "重排模型已暂停" : "重排模型未配置（可切到「重排模型」子标签配置）"}
               </span>
             </label>
             <button

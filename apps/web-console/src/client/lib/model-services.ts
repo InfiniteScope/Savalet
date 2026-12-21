@@ -26,6 +26,20 @@ export const providers: Array<Provider & { kinds: Kind[] }> = [
   { provider_name: "仅关键词检索", protocol: "disabled", base_url: "", kinds: ["embedding"] },
 ];
 
+export function serviceOrigin(address: string): string | null {
+  try {
+    const url = new URL(address);
+    return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export function sameService(previous: string, next: string): boolean {
+  const origin = serviceOrigin(next);
+  return origin !== null && origin === serviceOrigin(previous);
+}
+
 export function findService(kind: Kind, baseUrl: string, protocol: Provider["protocol"]) {
   const url = baseUrl.trim().replace(/\/+$/, "").replace(/\/(?:embeddings|rerank|chat\/completions)$/i, "");
   return providers.find(p => p.kinds.includes(kind) && p.base_url === url && p.protocol === protocol);

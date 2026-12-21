@@ -19,6 +19,7 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
   const [edit, setEdit] = useState(false);
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [savedBeforeFailure, setSavedBeforeFailure] = useState(false);
   const [paper, setPaper] = useState<DiscoveryPaper | null>(null);
   const [filters, setFilters] = useState(initialFilters);
   const [limit, setLimit] = useState(pageSize);
@@ -50,6 +51,7 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
   async function run(action?: DiscoveryAction) {
     setBusy(true);
     setFailed(false);
+    setSavedBeforeFailure(false);
     try {
       if (action?.action === "mark" && state) {
         const { id, mark } = await markEntry(action);
@@ -72,11 +74,16 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
         return;
       }
       let next = await discoveryRequest(action);
+      if (!action) setEdit(!next.configured);
       if (action?.action === "settings") {
         setState(next);
         setEdit(false);
         filter(initialFilters);
-        if (next.sources.length && next.issue !== "disabled") next = await discoveryRequest({ action: "refresh" });
+        if (next.sources.length && next.issue !== "disabled") {
+          try { next = await discoveryRequest({ action: "refresh" }); }
+          catch { setSavedBeforeFailure(true); return; }
+        }
+        onSaved(t("兴趣与来源已保存", "Interests and sources saved"));
       }
       const previous = new Map(state && [...state.papers, ...state.other].map(p => [p.id, p]));
       setTranslations(prev => {
@@ -185,7 +192,8 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
               onClick={() => void run({ action: "refresh" })}><RefreshIcon width={15} height={15}/>{t("刷新", "Refresh")}</button>
           </>}
         </div>
-        {failed && <p role="alert">{t("简报读取或保存失败。", "Could not save or load the digest.")}
+        {savedBeforeFailure && <p role="alert">{t("设置已保存，简报刷新失败。可点击「刷新」重试。", "Settings saved. Could not refresh the digest. Select Refresh to retry.")}</p>}
+        {failed && <p role="alert">{edit ? t("未能保存，修改仍在。请重试。", "Could not save. Your edits are still here. Try again.") : t("简报读取或保存失败。", "Could not save or load the digest.")}
           {!state && <button className="v2-btn-pill" onClick={() => void run()}>{t("重试", "Retry")}</button>}</p>}
         {busy && <p role="status">{t("正在更新简报…", "Updating…")}</p>}
         {state?.issue && !busy && <p className="discover-notice" role="status">{problem[state.issue]}</p>}

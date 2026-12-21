@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
@@ -114,6 +114,58 @@ test("the seven-day default survives restarts and applies only at explicit histo
   assert.equal((await f.post({ action: "scan" })).status, 200);
   assert.equal((await f.state()).recent_default, true);
   assert.equal(readFileSync(grants, "utf8"), before);
+});
+
+test("read counts separate empty, filtered, proposed and unchanged output and a grant can be extended for one source", async t => {
+  const f = await fixture(t);
+  const file = codexFile(f.home);
+  const previous = Date.now() - 90000;
+  const action = { action: "backfill", client: "codex" };
+  const deep = { action: "deep_read_codex" };
+  assert.equal((await f.post(deep)).status, 403);
+  jsonl(file, [header, event("给我做一份清单", previous), event("以后叫我小满", previous + 1)]);
+  assert.equal((await f.post(action)).status, 400);
+  await f.set("claude", true);
+  const initial = await f.set("codex", true);
+  const client = (state: any, name = "codex") => state.clients.find(c => c.client === name);
+  assert.equal(client(initial).can_backfill, true);
+  assert.equal(client(initial).stats.messages, 0);
+  await wait(5);
+  appendFileSync(file, JSON.stringify(event("这次只用一句话就行")) + "\n");
+  await f.post({ action: "scan" });
+  const noPreference = client(await f.idle());
+  assert.equal(noPreference.stats.messages, 1);
+  assert.equal(noPreference.candidates, 0);
+  assert.equal((await f.post({ ...action, client: "cursor" })).status, 400);
+  assert.equal((await f.post({ ...action, since: 1 })).status, 400);
+  assert.equal((await f.post(action)).status, 200);
+  const extended = await f.idle();
+  assert.equal(extended.recent_default, false);
+  assert.equal(client(extended, "claude").since, client(initial, "claude").since);
+  assert.equal(client(extended).stats.messages, 3);
+  assert.equal(client(extended).stats.sessions, 1);
+  assert.equal(client(extended).candidates, 1);
+  assert.equal(client(extended).created, 1);
+  assert.equal(client(extended).can_backfill, false);
+  assert.equal((await f.post(action)).status, 400);
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  const afterScan = await f.idle();
+  const unchanged = client(afterScan);
+  assert.equal(unchanged.unchanged, true);
+  assert.equal(unchanged.stats.messages, 3);
+  assert.equal(unchanged.created, 0);
+  assert.equal(unchanged.last_added.count, 1);
+  assert.equal((await f.post({ ...deep, path: "unused" })).status, 400);
+  assert.equal((await f.post(deep)).status, 200);
+  const thorough = await f.idle();
+  assert.equal(client(thorough).since, unchanged.since);
+  assert.equal(client(thorough, "claude").checked, client(afterScan, "claude").checked);
+  assert.doesNotMatch(JSON.stringify(unchanged), /小满|清单|rollout/);
+  await f.restart();
+  const restarted = client(await f.idle());
+  assert.equal(restarted.since, client(extended).since);
+  assert.equal(restarted.created, 0);
+  assert.equal((await f.entries()).length, 1);
 });
 
 test("saving history defaults requires local owner access, a boolean and a safe file", async t => {
@@ -318,6 +370,28 @@ test("Codex completed items keep user feedback across large tool appends but rej
   assert.equal(((await (await f.post({ action: "scan" })).json()) as any).clients[0].created, 0);
 });
 
+test("recovery after losing the history directory rechecks the same file and clears the error", async t => {
+  const f = await fixture(t, () => {});
+  const root = join(f.home, ".codex");
+  const parked = join(f.home, "offline");
+  jsonl(codexFile(f.home), [header, event("帮我整理笔记", Date.now() - 3000)]);
+  const codex = (status: any) => status.clients.find(c => c.client === "codex");
+  assert.equal(codex(await f.set("codex", true, true)).stats.messages, 1);
+  renameSync(root, parked);
+  await f.post({ action: "scan" });
+  assert.ok(codex(await f.idle()).error);
+  renameSync(parked, root);
+  await f.post({ action: "scan" });
+  const state = codex(await f.idle());
+  assert.equal(state.error, undefined);
+  assert.equal(state.stats.messages, 1);
+  writeFileSync(join(f.data, "agent-learning.json"), "{}");
+  const revoked = codex(await f.state());
+  assert.equal(revoked.enabled, false);
+  assert.equal(revoked.stats, undefined);
+  assert.equal((await f.post({ action: "deep_read_codex" })).status, 403);
+});
+
 test("a second instance can revoke access and prevent a queued scan", async t => {
   const f = await fixture(t);
   const file = codexFile(f.home);
@@ -330,6 +404,25 @@ test("a second instance can revoke access and prevent a queued scan", async t =>
   assert.equal((await f.entries()).length, 0);
   assert.ok((await f.state()).clients.every(c => !c.enabled));
   assert.equal(f.canSleep(), true);
+});
+
+test("refreshing grants after a change in another window preserves unrelated clients and handled ids", async t => {
+  const f = await fixture(t);
+  const file = join(f.data, "agent-learning.json");
+  const grant = { since: Date.now() - 1000, handled: ["a".repeat(64)] };
+  mkdirSync(f.data, { recursive: true });
+  writeFileSync(file, JSON.stringify({ opencode: grant }));
+  await f.set("codex", true);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).opencode, grant);
+  writeFileSync(file, JSON.stringify({ opencode: grant }));
+  const state = await f.idle();
+  assert.deepEqual(state.clients.filter(c => c.enabled).map(c => c.client), ["opencode"]);
+  await f.set("codex", true);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).opencode, grant);
+  writeFileSync(file, "{");
+  assert.ok((await f.state()).clients.every(c => !c.enabled));
+  assert.equal((await f.post({ action: "configure", client: "codex", enabled: true, recent: false })).ok, false);
+  assert.equal(readFileSync(file, "utf8"), "{");
 });
 
 test("a linked transcript is never used for learning", async t => {

@@ -50,6 +50,7 @@ import {
 } from "./icons.tsx";
 
 export interface AtlasViewProps {
+  en: boolean;
   publicAccess?: boolean;
   audience: AtlasAudience;
   onBackToChat?: () => void;
@@ -96,25 +97,25 @@ function formatBytes(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatDateShort(iso?: string | null): string {
+function formatDateShort(en: boolean, iso?: string | null): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso.slice(0, 10);
-  return new Date(ts).toLocaleDateString("zh-CN", {
+  return new Date(ts).toLocaleDateString(en ? "en-US" : "zh-CN", {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
   });
 }
 
-function describeAtlasError(error: unknown, fallback: string): string {
+function describeAtlasError(en: boolean, error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     if (error.detail) return error.detail;
-    if (error.status === 401 || error.status === 403) return `${fallback}：需要主人鉴权。`;
-    if (error.status === 429) return "请求过于频繁，请稍后再试。";
-    return `${fallback}（HTTP ${error.status} · ${error.code}）`;
+    if (error.status === 401 || error.status === 403) return en ? `${fallback}. Owner access is required.` : `${fallback}，请以主人身份登录。`;
+    if (error.status === 429) return en ? "Too many requests. Try again later." : "请求过于频繁，请稍后再试。";
+    return `${fallback} (HTTP ${error.status} · ${error.code})`;
   }
-  if (error instanceof Error && error.message) return `${fallback}：${error.message}`;
+  if (error instanceof Error && error.message) return `${fallback} · ${error.message}`;
   return fallback;
 }
 
@@ -164,6 +165,7 @@ function AtlasSwitchRow({
 }
 
 export function AtlasView({
+  en,
   publicAccess = false,
   audience,
   onBackToChat,
@@ -171,12 +173,17 @@ export function AtlasView({
   onSummaryLoaded,
   onNotify,
 }: AtlasViewProps) {
+  const text = (zh: string, english: string) => en ? english : zh;
+  const kindLabel = en ? { center: "Center", domain: "Domain", topic: "Topic", document: "Document", tag: "Tag" } : KIND_LABEL;
   const isOwner = audience === "owner";
 
   // ---------- 视图模式与图谱数据 ----------
   const [mode, setMode] = useState<AtlasViewMode>("semantic");
   const [partitionId, setPartitionId] = useState<string>("");
   const [graph, setGraph] = useState<AtlasGraph | null>(null);
+  const [partitions, setPartitions] = useState<AtlasGraph["partitions"]>([]);
+  const readVersion = useRef(0);
+  const reading = useRef(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmFullOpen, setConfirmFullOpen] = useState(false);
@@ -241,6 +248,9 @@ export function AtlasView({
 
   const loadAtlas = useCallback(
     async (opts?: { silent?: boolean; autoSync?: boolean }): Promise<void> => {
+      if (opts?.silent && reading.current) return;
+      const id = ++readVersion.current;
+      reading.current = true;
       if (!opts?.silent) setLoading(true);
       setError("");
       try {
@@ -251,6 +261,8 @@ export function AtlasView({
               auto_sync: opts?.autoSync ?? true,
             })
           : await fetchPublicAtlas(mode === "structure" ? "structure" : "semantic");
+        if (id !== readVersion.current) return;
+        setPartitions(next.partitions);
         setGraph(next);
         onSummaryLoaded?.({
           domains: next.stats.domains,
@@ -258,12 +270,15 @@ export function AtlasView({
           pending_docs: next.sync.pending_docs,
         });
       } catch (caught) {
-        setError(describeAtlasError(caught, "读取知识图谱失败"));
+        if (id === readVersion.current) setError(describeAtlasError(en, caught, text("读取知识图谱失败", "Could not load the atlas")));
       } finally {
-        if (!opts?.silent) setLoading(false);
+        if (id === readVersion.current) {
+          reading.current = false;
+          if (!opts?.silent) setLoading(false);
+        }
       }
     },
-    [isOwner, mode, partitionId, onSummaryLoaded],
+    [en, isOwner, mode, partitionId, onSummaryLoaded],
   );
 
   useEffect(() => {
@@ -272,17 +287,19 @@ export function AtlasView({
     setReader(null);
     setRenaming(false);
     setConfirmFullOpen(false);
+    setGraph(null);
     void loadAtlas({ autoSync: true });
+    return () => { readVersion.current++; };
   }, [loadAtlas]);
 
   const isCompiling = Boolean(graph?.sync.compiling);
   useEffect(() => {
-    if (!isOwner || !isCompiling) return;
+    if (!isOwner || !isCompiling || refreshing || patchingNode) return;
     const timer = window.setInterval(() => {
       void loadAtlas({ silent: true, autoSync: false });
     }, 2400);
     return () => window.clearInterval(timer);
-  }, [isOwner, isCompiling, loadAtlas]);
+  }, [isOwner, isCompiling, loadAtlas, refreshing, patchingNode]);
 
   // ---------- 派生布局与聚焦集合 ----------
   const layout = useMemo(() => {
@@ -330,7 +347,8 @@ export function AtlasView({
   const openDocumentReader = useCallback(
     async (docNode: AtlasNode): Promise<void> => {
       if (!docNode.doc_id) return;
-      setReader({ node: docNode, slice: null, loading: true, loadingMore: false, error: "" });
+      const request = { node: docNode, slice: null, loading: true, loadingMore: false, error: "" };
+      setReader(request);
       try {
         const slice = isOwner
           ? await fetchDocumentSlice({
@@ -343,18 +361,15 @@ export function AtlasView({
               start_line: 1,
               end_line: DOC_PAGE_LINES,
             });
-        setReader({ node: docNode, slice, loading: false, loadingMore: false, error: "" });
+        setReader(cur => cur === request ? { ...cur, slice, loading: false } : cur);
       } catch (caught) {
-        setReader({
-          node: docNode,
-          slice: null,
-          loading: false,
-          loadingMore: false,
-          error: describeAtlasError(caught, "读取文档正文失败"),
-        });
+        setReader(cur => cur === request ? {
+          ...cur, loading: false,
+          error: describeAtlasError(en, caught, text("读取文档正文失败", "Could not open the document")),
+        } : cur);
       }
     },
-    [isOwner],
+    [en, isOwner],
   );
 
   const callbacksRef = useRef({ openDoc: openDocumentReader });
@@ -373,6 +388,7 @@ export function AtlasView({
     const controller = createAtlasCanvasController(
       canvas,
       {
+        en,
         showHierarchyEdges,
         showTagEdges,
         highlightRecent,
@@ -437,6 +453,7 @@ export function AtlasView({
 
   useEffect(() => {
     controllerRef.current?.setConfig({
+      en,
       showHierarchyEdges,
       showTagEdges,
       highlightRecent,
@@ -451,6 +468,7 @@ export function AtlasView({
       computeFocusForHover,
     });
   }, [
+    en,
     showHierarchyEdges,
     showTagEdges,
     highlightRecent,
@@ -598,7 +616,7 @@ export function AtlasView({
             end_line: start + DOC_PAGE_LINES - 1,
           });
       setReader((cur) => {
-        if (!cur || !cur.slice) return cur;
+        if (!cur || !cur.slice || cur.slice !== reader.slice) return cur;
         const sep = cur.slice.text.length > 0 && !cur.slice.text.endsWith("\n") ? "\n" : "";
         return {
           ...cur,
@@ -613,16 +631,18 @@ export function AtlasView({
       });
     } catch (caught) {
       setReader((cur) =>
-        cur
-          ? { ...cur, loadingMore: false, error: describeAtlasError(caught, "加载更多行失败") }
+        cur && cur.slice === reader.slice
+          ? { ...cur, loadingMore: false, error: describeAtlasError(en, caught, text("加载更多行失败", "Could not load more lines")) }
           : cur,
       );
     }
-  }, [reader, isOwner]);
+  }, [en, reader, isOwner]);
 
   const handleManualRefresh = useCallback(
     async (strategy: "incremental" | "full") => {
-      if (!isOwner || refreshing) return;
+      if (!isOwner || refreshing || patchingNode || loading) return;
+      const id = ++readVersion.current;
+      reading.current = false;
       setRefreshing(true);
       setConfirmFullOpen(false);
       setError("");
@@ -633,6 +653,8 @@ export function AtlasView({
           mode,
           sync_public: publicAccess,
         });
+        if (id !== readVersion.current) return;
+        setPartitions(next.partitions);
         setGraph(next);
         onSummaryLoaded?.({
           domains: next.stats.domains,
@@ -641,23 +663,26 @@ export function AtlasView({
         });
         onNotify?.(
           strategy === "full"
-            ? "已完成全库语义重新归纳（已保留人工重命名与钉选）。"
-            : "已完成图谱增量同步。",
+            ? text("已完成全库语义重新归纳（已保留人工重命名与钉选）。", "Rebuilt the atlas. Your labels and pins were preserved.")
+            : text("已完成图谱增量同步。", "Atlas updated."),
         );
       } catch (caught) {
-        const msg = describeAtlasError(caught, "更新知识图谱失败");
+        if (id !== readVersion.current) return;
+        const msg = describeAtlasError(en, caught, text("更新知识图谱失败", "Could not update the atlas"));
         setError(msg);
         onNotify?.(msg, "error");
       } finally {
         setRefreshing(false);
       }
     },
-    [isOwner, refreshing, partitionId, mode, onSummaryLoaded, onNotify],
+    [en, isOwner, refreshing, patchingNode, loading, partitionId, mode, onSummaryLoaded, onNotify, publicAccess],
   );
 
   const handleTogglePin = useCallback(
     async (node: AtlasNode) => {
-      if (!isOwner || patchingNode || node.kind === "center") return;
+      if (!isOwner || refreshing || patchingNode || node.kind === "center") return;
+      const id = ++readVersion.current;
+      reading.current = false;
       setPatchingNode(true);
       try {
         const res = await patchOwnerAtlasNode(node.id, {
@@ -665,28 +690,31 @@ export function AtlasView({
           partition_id: partitionId || null,
           mode,
         });
+        if (id !== readVersion.current) return;
         setGraph(res.atlas);
         onNotify?.(
           !node.pinned
             ? res.synced_to_public
-              ? "已钉选重要节点（已同步至公开图谱）。"
-              : "已钉选重要节点，全景视图将优先展示。"
-            : "已取消钉选。",
+              ? text("已钉选重要节点（已同步至公开图谱）。", "Pinned the node and updated the public atlas.")
+              : text("已钉选重要节点，全景视图将优先展示。", "Pinned the node in the overview.")
+            : text("已取消钉选。", "Unpinned the node."),
         );
       } catch (caught) {
-        onNotify?.(describeAtlasError(caught, "更新钉选状态失败"), "error");
+        onNotify?.(describeAtlasError(en, caught, text("更新钉选状态失败", "Could not change the pin")), "error");
       } finally {
         setPatchingNode(false);
       }
     },
-    [isOwner, patchingNode, partitionId, mode, onNotify],
+    [en, isOwner, refreshing, patchingNode, partitionId, mode, onNotify],
   );
 
   const handleSaveRename = useCallback(
     async (node: AtlasNode, nextLabel: string | null) => {
-      if (!isOwner || patchingNode || node.kind === "center") return;
+      if (!isOwner || refreshing || patchingNode || node.kind === "center") return;
       const trimmed = nextLabel === null ? null : nextLabel.trim();
       if (trimmed !== null && trimmed.length === 0) return;
+      const id = ++readVersion.current;
+      reading.current = false;
       setPatchingNode(true);
       try {
         const res = await patchOwnerAtlasNode(node.id, {
@@ -694,45 +722,46 @@ export function AtlasView({
           partition_id: partitionId || null,
           mode,
         });
+        if (id !== readVersion.current) return;
         setGraph(res.atlas);
         setRenaming(false);
         onNotify?.(
           trimmed === null
-            ? "已恢复自动归纳名称。"
+            ? text("已恢复自动归纳名称。", "Restored the original label.")
             : res.synced_to_public
-              ? "已重命名节点（已同步至公开图谱）。"
-              : "已重命名节点，后续重新归纳将自动保留。",
+              ? text("已重命名节点（已同步至公开图谱）。", "Renamed the node and updated the public atlas.")
+              : text("已重命名节点，后续重新归纳将自动保留。", "Renamed the node. Future updates will keep this label."),
         );
       } catch (caught) {
-        onNotify?.(describeAtlasError(caught, "重命名节点失败"), "error");
+        onNotify?.(describeAtlasError(en, caught, text("重命名节点失败", "Could not rename this node")), "error");
       } finally {
         setPatchingNode(false);
       }
     },
-    [isOwner, patchingNode, partitionId, mode, onNotify],
+    [en, isOwner, refreshing, patchingNode, partitionId, mode, onNotify],
   );
 
   const handleCopyPublicLink = useCallback(async () => {
     try {
       const shareUrl = `${window.location.origin}/atlas`;
       await navigator.clipboard.writeText(shareUrl);
-      onNotify?.(`已复制公开只读图谱链接：${shareUrl}`);
+      onNotify?.(text(`已复制公开只读图谱链接 ${shareUrl}`, `Copied the public link ${shareUrl}`));
     } catch {
-      onNotify?.("公开只读图谱路径为 /atlas，请直接分享给访客。");
+      onNotify?.(text("公开只读图谱路径为 /atlas，请直接分享给访客。", "Share the read-only atlas with visitors at /atlas."));
     }
-  }, [onNotify]);
+  }, [en, onNotify]);
 
   const syncLabel = !graph
-    ? "加载中…"
+    ? text("加载中…", "Loading…")
     : graph.sync.compiling
-      ? "正在后台增量整理…"
+      ? text("正在后台增量整理…", "Updating in the background…")
       : graph.sync.compiler === "structure"
-        ? "分区结构视图 · 0 Token"
+        ? text("分区结构视图 · 0 Token", "Structure · 0 tokens")
         : graph.sync.degraded
-          ? "确定性降级归纳"
+          ? text("确定性降级归纳", "Using local grouping")
           : graph.sync.pending_docs > 0
-            ? `已同步（${graph.sync.pending_docs} 篇待精归类）`
-            : "语义图谱已同步";
+            ? text(`已同步（${graph.sync.pending_docs} 篇待精归类）`, `Synced · ${graph.sync.pending_docs} pending`)
+            : text("语义图谱已同步", "Atlas up to date");
 
   const statusIndicatorTone =
     graph?.sync.compiling || refreshing
@@ -746,10 +775,10 @@ export function AtlasView({
       {/* ==================== ULTRA-CLEAN TOP HEADER BAR ==================== */}
       <div className="v2-stage-header atlas-header">
         <div className="v2-stage-header-left atlas-header-left">
-          <span className="v2-stage-title">{isOwner ? "知识图谱" : "公开知识图谱"}</span>
+          <span className="v2-stage-title">{isOwner ? text("知识图谱", "Atlas") : text("公开知识图谱", "Public atlas")}</span>
 
           {drillTrail.length > 1 ? (
-            <div className="atlas-breadcrumb" aria-label="下钻路径">
+            <div className="atlas-breadcrumb" aria-label={en ? "Atlas path" : "下钻路径"}>
               {drillTrail.map((item, idx) => (
                 <span key={item.id} className="atlas-crumb-item">
                   {idx > 0 ? <span className="atlas-crumb-sep">/</span> : null}
@@ -770,57 +799,61 @@ export function AtlasView({
             </div>
           ) : null}
 
-          {isOwner && graph && graph.partitions.length > 0 ? (
+          {isOwner && partitions.length > 0 ? (
             <select
               className="atlas-select"
-              aria-label="按知识库分区聚合"
+              aria-label={en ? "Filter by partition" : "按知识库分区聚合"}
               value={partitionId}
+              disabled={refreshing || patchingNode}
               onChange={(event) => setPartitionId(event.target.value)}
             >
-              <option value="">全部知识库（跨分区聚合）</option>
-              {graph.partitions.map((part) => (
+              <option value="">{en ? "All partitions" : "全部知识库（跨分区聚合）"}</option>
+              {partitions.map((part) => (
                 <option key={part.id} value={part.id}>
-                  {part.name}（{part.doc_count}）
+                  {part.name} ({part.doc_count})
                 </option>
               ))}
             </select>
           ) : null}
 
-          <div className="v2-seg-pills atlas-mode-pills" role="tablist" aria-label="图谱组织模式">
+          <div className="v2-seg-pills atlas-mode-pills" role="tablist" aria-label={en ? "Atlas view" : "图谱组织模式"}>
             <button
               type="button"
               role="tab"
               aria-selected={mode === "semantic"}
+              disabled={refreshing || patchingNode}
               className={mode === "semantic" ? "v2-seg-pill active" : "v2-seg-pill"}
               onClick={() => setMode("semantic")}
             >
-              语义主题
+              {en ? "Topics" : "语义主题"}
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={mode === "structure"}
+              disabled={refreshing || patchingNode}
               className={mode === "structure" ? "v2-seg-pill active" : "v2-seg-pill"}
               onClick={() => setMode("structure")}
             >
-              {isOwner ? "分区结构" : "目录结构"}
+              {isOwner ? text("分区结构", "Structure") : text("目录结构", "Folders")}
             </button>
             {isOwner ? (
               <button
                 type="button"
                 role="tab"
                 aria-selected={mode === "hybrid"}
+                disabled={refreshing || patchingNode}
                 className={mode === "hybrid" ? "v2-seg-pill active" : "v2-seg-pill"}
                 onClick={() => setMode("hybrid")}
               >
-                分区 + 语义
+                {en ? "Hybrid" : "分区 + 语义"}
               </button>
             ) : null}
           </div>
         </div>
 
         <div className="v2-stage-header-actions atlas-header-actions">
-          {!isOwner ? <span className="v2-scope-pill">严格只读 · 公开文章</span> : null}
+          {!isOwner ? <span className="v2-scope-pill">{en ? "Read only · Public posts" : "严格只读 · 公开文章"}</span> : null}
 
           {/* 二级菜单锚点：「图谱选项」收口全部图例、图层、动效与维护功能 */}
           <div className="atlas-menu-anchor" ref={menuAnchorRef}>
@@ -835,7 +868,7 @@ export function AtlasView({
               }}
             >
               <SlidersIcon width={14} height={14} />
-              <span>图谱选项</span>
+              <span>{en ? "Options" : "图谱选项"}</span>
               {statusIndicatorTone !== "ready" ? (
                 <span
                   className={`atlas-trigger-dot ${statusIndicatorTone}`}
@@ -849,14 +882,14 @@ export function AtlasView({
               <div
                 className="atlas-options-popover"
                 role="dialog"
-                aria-label="图谱选项与控制面板"
+                aria-label={en ? "Atlas options" : "图谱选项与控制面板"}
               >
                 <div className="atlas-menu-head">
-                  <span className="atlas-menu-title">图谱选项</span>
+                  <span className="atlas-menu-title">{en ? "Options" : "图谱选项"}</span>
                   <button
                     type="button"
                     className="v2-mini-icon-btn"
-                    aria-label="关闭图谱选项"
+                    aria-label={en ? "Close options" : "关闭图谱选项"}
                     onClick={() => {
                       setMenuOpen(false);
                       setConfirmFullOpen(false);
@@ -867,7 +900,7 @@ export function AtlasView({
                 </div>
 
                 {isOwner ? (
-                  <div className="atlas-menu-tabs" role="tablist" aria-label="图谱选项分类">
+                  <div className="atlas-menu-tabs" role="tablist" aria-label={en ? "Atlas settings" : "图谱选项分类"}>
                     <button
                       type="button"
                       role="tab"
@@ -875,7 +908,7 @@ export function AtlasView({
                       className={menuTab === "display" ? "atlas-menu-tab active" : "atlas-menu-tab"}
                       onClick={() => setMenuTab("display")}
                     >
-                      显示与动效
+                      {en ? "Display" : "显示与动效"}
                     </button>
                     <button
                       type="button"
@@ -884,7 +917,7 @@ export function AtlasView({
                       className={menuTab === "manage" ? "atlas-menu-tab active" : "atlas-menu-tab"}
                       onClick={() => setMenuTab("manage")}
                     >
-                      <span>{publicAccess ? "维护与分享" : "图谱维护"}</span>
+                      <span>{publicAccess ? text("维护与分享", "Manage and share") : text("图谱维护", "Manage")}</span>
                       {statusIndicatorTone !== "ready" ? (
                         <span className={`atlas-trigger-dot ${statusIndicatorTone}`} aria-hidden="true" />
                       ) : null}
@@ -898,37 +931,37 @@ export function AtlasView({
                       {/* 分组一：图层与聚焦 */}
                       <section className="atlas-menu-section">
                         <div className="atlas-menu-sec-head">
-                          <span>图层与聚焦</span>
+                          <span>{en ? "Layers and focus" : "图层与聚焦"}</span>
                         </div>
                         <div className="atlas-menu-group">
                           <AtlasSwitchRow
-                            label="层级连线"
-                            hint="领域 → 专题 → 文档路径"
+                            label={en ? "Hierarchy" : "层级连线"}
+                            hint={en ? "Domain → topic → document" : "领域 → 专题 → 文档路径"}
                             checked={showHierarchyEdges}
                             onToggle={() => setShowHierarchyEdges((v) => !v)}
                           />
                           <AtlasSwitchRow
-                            label="交叉标签线"
-                            hint="外环 #tag 跨主题关联"
+                            label={en ? "Tag links" : "交叉标签线"}
+                            hint={en ? "Connect topics by tag" : "外环 #tag 跨主题关联"}
                             checked={showTagEdges}
                             onToggle={() => setShowTagEdges((v) => !v)}
                           />
                           <AtlasSwitchRow
-                            label={`近期活跃高亮${graph ? `（${graph.stats.recently_active_docs}）` : ""}`}
-                            hint="标出近 30 天新增或更新"
+                            label={`${text("近期活跃高亮", "Highlight recent")}${graph ? ` (${graph.stats.recently_active_docs})` : ""}`}
+                            hint={en ? "New or updated in 30 days" : "标出近 30 天新增或更新"}
                             checked={highlightRecent}
                             onToggle={() => setHighlightRecent((v) => !v)}
                           />
                           <AtlasSwitchRow
-                            label="聚焦模式"
-                            hint="悬停或选中时淡化无关节点"
+                            label={en ? "Focus mode" : "聚焦模式"}
+                            hint={en ? "Dim unrelated nodes" : "悬停或选中时淡化无关节点"}
                             checked={focusMode}
                             onToggle={() => setFocusMode((v) => !v)}
                           />
                           {focusMode ? (
                             <div className="atlas-menu-hop-row">
-                              <span className="atlas-menu-hop-label">关联高亮深度</span>
-                              <div className="atlas-hop-switch compact" role="group" aria-label="聚焦深度">
+                              <span className="atlas-menu-hop-label">{en ? "Highlight depth" : "关联高亮深度"}</span>
+                              <div className="atlas-hop-switch compact" role="group" aria-label={en ? "Focus depth" : "聚焦深度"}>
                                 <button
                                   type="button"
                                   className={focusHops === 1 ? "atlas-hop-btn active" : "atlas-hop-btn"}
@@ -952,18 +985,18 @@ export function AtlasView({
                       {/* 分组二：动效与引力 */}
                       <section className="atlas-menu-section">
                         <div className="atlas-menu-sec-head">
-                          <span>动效与引力</span>
+                          <span>{en ? "Motion and attraction" : "动效与引力"}</span>
                         </div>
                         <div className="atlas-menu-group">
                           <AtlasSwitchRow
-                            label="平稳微动效"
-                            hint="关闭后静止 0% 后台渲染开销"
+                            label={en ? "Gentle motion" : "平稳微动效"}
+                            hint={en ? "Turn off idle animation" : "关闭后静止 0% 后台渲染开销"}
                             checked={motionEnabled}
                             onToggle={() => setMotionEnabled((v) => !v)}
                           />
                           <AtlasSwitchRow
-                            label="关联引力"
-                            hint="悬停与聚焦时相关节点柔和牵引"
+                            label={en ? "Attraction" : "关联引力"}
+                            hint={en ? "Draw related nodes closer on focus" : "悬停与聚焦时相关节点柔和牵引"}
                             checked={gravityEnabled}
                             onToggle={() => setGravityEnabled((v) => !v)}
                           />
@@ -976,41 +1009,41 @@ export function AtlasView({
                       {graph ? (
                         <section className="atlas-menu-section">
                           <div className="atlas-menu-sec-head">
-                            <span>图谱概览与图例</span>
+                            <span>{en ? "Atlas overview" : "图谱概览与图例"}</span>
                           </div>
                           <div className="atlas-stat-grid">
                             <div className="atlas-stat-cell">
                               <span className="atlas-legend-left">
                                 <span className="atlas-dot domain" />
-                                <span>一级领域</span>
+                                <span>{text("一级领域", "Domains")}</span>
                               </span>
                               <span className="atlas-legend-count">{graph.stats.domains}</span>
                             </div>
                             <div className="atlas-stat-cell">
                               <span className="atlas-legend-left">
                                 <span className="atlas-dot topic" />
-                                <span>核心专题</span>
+                                <span>{text("核心专题", "Topics")}</span>
                               </span>
                               <span className="atlas-legend-count">{graph.stats.topics}</span>
                             </div>
                             <div className="atlas-stat-cell">
                               <span className="atlas-legend-left">
                                 <span className="atlas-dot document" />
-                                <span>具体文档</span>
+                                <span>{text("具体文档", "Documents")}</span>
                               </span>
                               <span className="atlas-legend-count">{graph.stats.total_docs}</span>
                             </div>
                             <div className="atlas-stat-cell">
                               <span className="atlas-legend-left">
                                 <span className="atlas-dot tag" />
-                                <span>交叉标签</span>
+                                <span>{text("交叉标签", "Tags")}</span>
                               </span>
                               <span className="atlas-legend-count">{graph.stats.tags}</span>
                             </div>
                           </div>
                           {layout && layout.hiddenDocsTotal > 0 ? (
                             <p className="atlas-menu-note">
-                              全景已自动精选展示，其余 {layout.hiddenDocsTotal} 篇可点击专题或下钻查看完整列表。
+                              {text(`已精选显示部分文档。打开专题可查看其余 ${layout.hiddenDocsTotal} 篇。`, `Open a topic to see the remaining ${layout.hiddenDocsTotal} documents.`)}
                             </p>
                           ) : null}
                         </section>
@@ -1019,7 +1052,7 @@ export function AtlasView({
                       {/* 分组四：维护与分享（仅主人可见） */}
                       <section className="atlas-menu-section">
                         <div className="atlas-menu-sec-head">
-                          <span>{publicAccess ? "维护与分享" : "图谱维护"}</span>
+                          <span>{publicAccess ? text("维护与分享", "Manage and share") : text("图谱维护", "Manage")}</span>
                         </div>
 
                         <div
@@ -1048,7 +1081,7 @@ export function AtlasView({
                             disabled={refreshing || loading}
                           >
                             <RefreshIcon width={14} height={14} />
-                            <span>{refreshing ? "整理中…" : "增量更新"}</span>
+                            <span>{refreshing ? text("整理中…", "Updating…") : text("增量更新", "Update changes")}</span>
                           </button>
 
                           {confirmFullOpen ? (
@@ -1059,14 +1092,14 @@ export function AtlasView({
                                 onClick={() => void handleManualRefresh("full")}
                                 disabled={refreshing}
                               >
-                                确认重新归纳
+                                {en ? "Confirm rebuild" : "确认重新归纳"}
                               </button>
                               <button
                                 type="button"
                                 className="atlas-menu-btn"
                                 onClick={() => setConfirmFullOpen(false)}
                               >
-                                取消
+                                {en ? "Cancel" : "取消"}
                               </button>
                             </div>
                           ) : (
@@ -1076,7 +1109,7 @@ export function AtlasView({
                               onClick={() => setConfirmFullOpen(true)}
                               disabled={refreshing || loading}
                             >
-                              <span>重新归纳全库</span>
+                              <span>{en ? "Rebuild atlas" : "重新归纳全库"}</span>
                             </button>
                           )}
 
@@ -1087,7 +1120,7 @@ export function AtlasView({
                               onClick={() => void handleCopyPublicLink()}
                             >
                               <ShareIcon width={14} height={14} />
-                              <span>复制公开只读链接（/atlas）</span>
+                              <span>{en ? "Copy public link (/atlas)" : "复制公开只读链接（/atlas）"}</span>
                             </button>
                           ) : null}
                         </div>
@@ -1101,30 +1134,33 @@ export function AtlasView({
 
           {onBackToChat ? (
             <button type="button" className="v2-ghost-pill" onClick={onBackToChat}>
-              {isOwner ? "返回对话" : "前往公开对话"}
+              {isOwner ? text("返回对话", "Back to chat") : text("前往公开对话", "Open public chat")}
             </button>
           ) : null}
         </div>
       </div>
 
       {/* 仅真正发生请求错误时才在顶部显示单行错误条，常态与降级态保持画布零干扰 */}
-      {error ? <div className="atlas-inline-strip error">{error}</div> : null}
+      {error ? <div className="atlas-inline-strip error" role="alert">{error}
+        <button className="v2-ghost-pill" disabled={loading || refreshing || patchingNode}
+          onClick={() => void loadAtlas({ autoSync: false })}>{en ? "Retry" : "重新加载"}</button>
+      </div> : null}
 
       {/* ==================== HIGH-FPS HIDPI CANVAS STAGE ==================== */}
       <div className="atlas-canvas-wrap">
         {loading && !graph ? (
           <div className="atlas-empty-state">
             <div className="atlas-spinner" aria-hidden="true" />
-            <p className="atlas-empty-title">正在绘制径向知识地图…</p>
-            <p className="atlas-empty-sub">正在读取已索引目录结构与主题脉络</p>
+            <p className="atlas-empty-title">{en ? "Drawing the atlas…" : "正在绘制径向知识地图…"}</p>
+            <p className="atlas-empty-sub">{en ? "Loading indexed folders and topics" : "正在读取已索引目录结构与主题脉络"}</p>
           </div>
         ) : graph && graph.stats.total_docs === 0 ? (
           <div className="atlas-empty-state">
-            <p className="atlas-empty-title">当前视野下暂无已收录文档</p>
+            <p className="atlas-empty-title">{en ? "No indexed documents in this view" : "当前视野下暂无已收录文档"}</p>
             <p className="atlas-empty-sub">
               {isOwner
-                ? "请先在右侧「知识库」添加本地目录并完成索引扫描，图谱会自动构建并随变更增量更新。"
-                : "当前公开博客尚未发布可展示的公开文章。"}
+                ? text("请先在右侧「知识库」添加本地目录并完成索引扫描，图谱会自动构建并随变更增量更新。", "Add a local folder under Library and index it. The atlas updates when your documents change.")
+                : text("当前公开博客尚未发布可展示的公开文章。", "No public posts are available yet.")}
             </p>
           </div>
         ) : (
@@ -1132,7 +1168,7 @@ export function AtlasView({
             ref={canvasRef}
             className="atlas-canvas"
             role="img"
-            aria-label="径向层次知识地图画布"
+            aria-label={en ? "Radial knowledge map" : "径向层次知识地图画布"}
           />
         )}
 
@@ -1141,47 +1177,47 @@ export function AtlasView({
           <button
             type="button"
             className="atlas-micro-legend"
-            title="点击打开「图谱选项」查看详细统计、图层与动效控制"
+            title={en ? "Open atlas statistics and display settings" : "点击打开「图谱选项」查看详细统计、图层与动效控制"}
             onClick={() => setMenuOpen((prev) => !prev)}
           >
             <span className="atlas-micro-legend-item">
               <span className="atlas-dot domain" />
-              <span>领域 {graph.stats.domains}</span>
+              <span>{text("领域", "Domains")} {graph.stats.domains}</span>
             </span>
             <span className="atlas-micro-legend-sep" aria-hidden="true" />
             <span className="atlas-micro-legend-item">
               <span className="atlas-dot topic" />
-              <span>专题 {graph.stats.topics}</span>
+              <span>{text("专题", "Topics")} {graph.stats.topics}</span>
             </span>
             <span className="atlas-micro-legend-sep" aria-hidden="true" />
             <span className="atlas-micro-legend-item">
               <span className="atlas-dot document" />
-              <span>文档 {graph.stats.total_docs}</span>
+              <span>{text("文档", "Docs")} {graph.stats.total_docs}</span>
             </span>
             <span className="atlas-micro-legend-sep" aria-hidden="true" />
             <span className="atlas-micro-legend-item">
               <span className="atlas-dot tag" />
-              <span>标签 {graph.stats.tags}</span>
+              <span>{text("标签", "Tags")} {graph.stats.tags}</span>
             </span>
           </button>
         ) : null}
 
         {/* ==================== Selected node ==================== */}
         {selectedNode ? (
-          <aside className="atlas-focus-card" aria-label="聚焦节点详情">
+          <aside className="atlas-focus-card" aria-label={en ? "Node details" : "聚焦节点详情"}>
             <div className="atlas-focus-head">
               <div className="atlas-focus-eyebrow">
-                <span>当前节点 · {KIND_LABEL[selectedNode.kind]}</span>
-                {selectedNode.pinned ? <span className="atlas-badge pinned">已钉选</span> : null}
+                <span>{text("当前节点", "Selected")} · {kindLabel[selectedNode.kind]}</span>
+                {selectedNode.pinned ? <span className="atlas-badge pinned">{text("已钉选", "Pinned")}</span> : null}
                 {selectedNode.recently_active ? (
-                  <span className="atlas-badge recent">近期活跃</span>
+                  <span className="atlas-badge recent">{en ? "Recent" : "近期活跃"}</span>
                 ) : null}
               </div>
               <button
                 type="button"
                 className="v2-mini-icon-btn"
-                title="关闭聚焦详情"
-                aria-label="关闭聚焦详情"
+                title={en ? "Close node details" : "关闭聚焦详情"}
+                aria-label={en ? "Close node details" : "关闭聚焦详情"}
                 onClick={() => {
                   setSelectedId(null);
                   setReader(null);
@@ -1200,7 +1236,7 @@ export function AtlasView({
                     className="atlas-inline-link"
                     onClick={() => setReader(null)}
                   >
-                    <ChevronLeftIcon /> 返回节点列表
+                    <ChevronLeftIcon /> {en ? "Back to nodes" : "返回节点列表"}
                   </button>
                   {reader.node.partition_name ? (
                     <span className="atlas-badge">{reader.node.partition_name}</span>
@@ -1220,7 +1256,7 @@ export function AtlasView({
                       onClick={() => void handleTogglePin(reader.node)}
                     >
                       <PinIcon width={13} height={13} filled={reader.node.pinned} />
-                      <span>{reader.node.pinned ? "已钉选" : "钉选文档"}</span>
+                      <span>{reader.node.pinned ? text("已钉选", "Pinned") : text("钉选文档", "Pin document")}</span>
                     </button>
                     {onAskAboutTopic ? (
                       <button
@@ -1228,12 +1264,12 @@ export function AtlasView({
                         className="atlas-act-btn primary"
                         onClick={() =>
                           onAskAboutTopic(
-                            `请基于文档《${reader.node.label}》（${reader.node.rel_path ?? reader.node.doc_id ?? ""}）提炼核心要点与关键结论。`,
+                            en ? `Summarize the main points and conclusions of “${reader.node.label}” (${reader.node.rel_path ?? reader.node.doc_id ?? ""}).` : `请基于文档《${reader.node.label}》（${reader.node.rel_path ?? reader.node.doc_id ?? ""}）提炼核心要点与关键结论。`,
                             reader.node.partition_id ?? null,
                           )
                         }
                       >
-                        围绕此文档提问
+                        {en ? "Ask about this document" : "围绕此文档提问"}
                       </button>
                     ) : null}
                   </div>
@@ -1243,32 +1279,32 @@ export function AtlasView({
                       type="button"
                       className="atlas-act-btn primary"
                       onClick={() =>
-                        onAskAboutTopic(`请介绍一下公开文章《${reader.node.label}》的核心内容。`)
+                        onAskAboutTopic(en ? `Summarize the public post “${reader.node.label}”.` : `请介绍一下公开文章《${reader.node.label}》的核心内容。`)
                       }
                     >
-                      在公开对话提问
+                      {text("在公开对话提问", "Ask in public chat")}
                     </button>
                   </div>
                 ) : null}
 
                 {reader.loading ? (
-                  <p className="atlas-muted-hint">正在读取文档切片…</p>
+                  <p className="atlas-muted-hint">{en ? "Loading excerpt…" : "正在读取文档切片…"}</p>
                 ) : reader.error ? (
                   <p className="atlas-error-text">{reader.error}</p>
                 ) : reader.slice ? (
                   <>
                     <div className="atlas-slice-meta">
                       <span>
-                        行 {reader.slice.start_line}–{reader.slice.end_line}
+                        {text("行", "Lines")} {reader.slice.start_line}–{reader.slice.end_line}
                       </span>
                       {reader.node.source_updated_at ? (
-                        <span>更新于 {formatDateShort(reader.node.source_updated_at)}</span>
+                        <span>{text("更新于", "Updated")} {formatDateShort(en, reader.node.source_updated_at)}</span>
                       ) : null}
                       {reader.node.size_bytes ? (
                         <span>{formatBytes(reader.node.size_bytes)}</span>
                       ) : null}
                     </div>
-                    <div className="atlas-slice-box" role="region" aria-label="文档原文切片">
+                    <div className="atlas-slice-box" role="region" aria-label={en ? "Document excerpt" : "文档原文切片"}>
                       {reader.slice.text.split("\n").map((line, index) => (
                         <div className="slice-line" key={`atlas-ln-${reader.slice!.start_line}-${index}`}>
                           <span className="slice-line-no" aria-hidden="true">
@@ -1285,7 +1321,7 @@ export function AtlasView({
                         onClick={() => void loadMoreDocLines()}
                         disabled={reader.loadingMore}
                       >
-                        {reader.loadingMore ? "正在加载…" : "加载更多行"}
+                        {reader.loadingMore ? text("正在加载…", "Loading…") : text("加载更多行", "Load more lines")}
                       </button>
                     ) : null}
                   </>
@@ -1307,7 +1343,7 @@ export function AtlasView({
                       value={renameDraft}
                       maxLength={64}
                       autoFocus
-                      placeholder="输入新的主题名称…"
+                      placeholder={en ? "New topic name…" : "输入新的主题名称…"}
                       onChange={(event) => setRenameDraft(event.target.value)}
                     />
                     <div className="atlas-rename-actions">
@@ -1316,7 +1352,7 @@ export function AtlasView({
                         className="atlas-act-btn primary"
                         disabled={patchingNode || renameDraft.trim().length === 0}
                       >
-                        保存
+                        {en ? "Save" : "保存"}
                       </button>
                       {selectedNode.renamed ? (
                         <button
@@ -1325,7 +1361,7 @@ export function AtlasView({
                           disabled={patchingNode}
                           onClick={() => void handleSaveRename(selectedNode, null)}
                         >
-                          恢复原名
+                          {en ? "Restore original" : "恢复原名"}
                         </button>
                       ) : null}
                       <button
@@ -1333,7 +1369,7 @@ export function AtlasView({
                         className="atlas-act-btn"
                         onClick={() => setRenaming(false)}
                       >
-                        取消
+                        {en ? "Cancel" : "取消"}
                       </button>
                     </div>
                   </form>
@@ -1341,7 +1377,7 @@ export function AtlasView({
                   <>
                     <h3 className="atlas-focus-title">{selectedNode.label}</h3>
                     {selectedNode.renamed && selectedNode.original_label ? (
-                      <p className="atlas-original-name">自动归纳原名：{selectedNode.original_label}</p>
+                      <p className="atlas-original-name">{text("自动归纳原名", "Original label")} · {selectedNode.original_label}</p>
                     ) : null}
                   </>
                 )}
@@ -1360,7 +1396,7 @@ export function AtlasView({
                         onClick={() => void handleTogglePin(selectedNode)}
                       >
                         <PinIcon width={13} height={13} filled={selectedNode.pinned} />
-                        <span>{selectedNode.pinned ? "取消钉选" : "钉选"}</span>
+                        <span>{selectedNode.pinned ? text("取消钉选", "Unpin") : text("钉选", "Pin")}</span>
                       </button>
                       {selectedNode.kind === "domain" || selectedNode.kind === "topic" ? (
                         <button
@@ -1372,7 +1408,7 @@ export function AtlasView({
                           }}
                         >
                           <EditIcon width={13} height={13} />
-                          <span>重命名</span>
+                          <span>{en ? "Rename" : "重命名"}</span>
                         </button>
                       ) : null}
                     </>
@@ -1386,7 +1422,7 @@ export function AtlasView({
                       onClick={() => setDrillNodeId(selectedNode.id)}
                     >
                       <TargetIcon width={13} height={13} />
-                      <span>下钻为中心</span>
+                      <span>{en ? "Focus here" : "下钻为中心"}</span>
                     </button>
                   ) : null}
 
@@ -1396,19 +1432,19 @@ export function AtlasView({
                       className="atlas-act-btn primary"
                       onClick={() =>
                         onAskAboutTopic(
-                          `请梳理知识库中与「${selectedNode.label}」主题相关的核心内容、关键脉络与代表文档。`,
+                          en ? `Summarize key ideas and representative documents about “${selectedNode.label}” in the library.` : `请梳理知识库中与「${selectedNode.label}」主题相关的核心内容、关键脉络与代表文档。`,
                           partitionId || null,
                         )
                       }
                     >
-                      {isOwner ? "围绕此主题提问" : "在公开对话提问"}
+                      {isOwner ? text("围绕此主题提问", "Ask about this topic") : text("在公开对话提问", "Ask in public chat")}
                     </button>
                   ) : null}
                 </div>
 
                 {focusDetails.relatedTags.length > 0 ? (
                   <div className="atlas-focus-section">
-                    <div className="atlas-focus-sec-title">关联标签</div>
+                    <div className="atlas-focus-sec-title">{en ? "Related tags" : "关联标签"}</div>
                     <div className="atlas-tag-cloud">
                       {focusDetails.relatedTags.map((tag) => (
                         <button
@@ -1427,8 +1463,7 @@ export function AtlasView({
                 {focusDetails.childTopics.length > 0 ? (
                   <div className="atlas-focus-section">
                     <div className="atlas-focus-sec-title">
-                      包含{selectedNode.kind === "center" ? "一级领域" : "二级专题"}（
-                      {focusDetails.childTopics.length}）
+                      {selectedNode.kind === "center" ? text("一级领域", "Domains") : text("二级专题", "Topics")} ({focusDetails.childTopics.length})
                     </div>
                     <ul className="atlas-focus-list">
                       {focusDetails.childTopics.map((topic) => (
@@ -1444,7 +1479,7 @@ export function AtlasView({
                                 {topic.pinned && <PinIcon width={14} height={14}/>} {topic.label}
                               </span>
                             </span>
-                            <span className="atlas-list-row-count">{topic.doc_count} 篇</span>
+                            <span className="atlas-list-row-count">{topic.doc_count}{text(" 篇", topic.doc_count === 1 ? " doc" : " docs")}</span>
                           </button>
                         </li>
                       ))}
@@ -1454,7 +1489,7 @@ export function AtlasView({
 
                 <div className="atlas-focus-section">
                   <div className="atlas-focus-sec-title">
-                    覆盖文档（{focusDetails.docs.length}）· 点击阅读原文
+                    {text("覆盖文档", "Documents")} ({focusDetails.docs.length}) · {text("点击阅读原文", "Click to read")}
                   </div>
                   <ul className="atlas-focus-list">
                     {focusDetails.docs.slice(0, 80).map((doc) => (
@@ -1474,7 +1509,7 @@ export function AtlasView({
                             </span>
                           </span>
                           {doc.recently_active ? (
-                            <span className="atlas-dot recent" title="近期更新" />
+                            <span className="atlas-dot recent" title={en ? "Updated recently" : "近期更新"} />
                           ) : null}
                         </button>
                       </li>
@@ -1482,7 +1517,7 @@ export function AtlasView({
                   </ul>
                   {focusDetails.docs.length > 80 ? (
                     <p className="atlas-muted-hint">
-                      仅显示前 80 篇，可通过底部搜索框精确定位更多文档。
+                      {en ? "Showing the first 80 documents. Search below for others." : "仅显示前 80 篇，可通过底部搜索框精确定位更多文档。"}
                     </p>
                   ) : null}
                 </div>
@@ -1500,8 +1535,8 @@ export function AtlasView({
                 type="search"
                 className="atlas-search-input"
                 value={searchQuery}
-                placeholder="搜索主题、文档或 #标签…"
-                aria-label="搜索图谱节点"
+                placeholder={en ? "Search topics, docs, #tags…" : "搜索主题、文档或 #标签…"}
+                aria-label={en ? "Search the atlas" : "搜索图谱节点"}
                 onFocus={() => setSearchOpen(true)}
                 onChange={(event) => {
                   setSearchQuery(event.target.value);
@@ -1509,9 +1544,9 @@ export function AtlasView({
                 }}
               />
               {searchOpen && searchQuery.trim().length > 0 ? (
-                <div className="atlas-search-popover" role="listbox" aria-label="节点搜索结果">
+                <div className="atlas-search-popover" role="listbox" aria-label={en ? "Matching nodes" : "节点搜索结果"}>
                   {searchMatches.length === 0 ? (
-                    <div className="atlas-search-empty">未找到匹配节点</div>
+                    <div className="atlas-search-empty">{en ? "No matching nodes" : "未找到匹配节点"}</div>
                   ) : (
                     searchMatches.map((item) => (
                       <button
@@ -1525,7 +1560,7 @@ export function AtlasView({
                       >
                         <span className={`atlas-dot ${item.kind}`} />
                         <span className="atlas-search-item-name">{item.label}</span>
-                        <span className="atlas-search-item-kind">{KIND_LABEL[item.kind]}</span>
+                        <span className="atlas-search-item-kind">{kindLabel[item.kind]}</span>
                       </button>
                     ))
                   )}
@@ -1535,37 +1570,37 @@ export function AtlasView({
 
             <div className="atlas-dock-sep" />
 
-            <div className="atlas-filter-pills" role="group" aria-label="快捷筛选">
+            <div className="atlas-filter-pills" role="group" aria-label={en ? "Quick filters" : "快捷筛选"}>
               <button
                 type="button"
                 className={quickFilter === "all" ? "atlas-dock-pill active" : "atlas-dock-pill"}
                 onClick={() => setQuickFilter("all")}
               >
-                全部
+                {en ? "All" : "全部"}
               </button>
               <button
                 type="button"
                 className={quickFilter === "pinned" ? "atlas-dock-pill active" : "atlas-dock-pill"}
                 onClick={() => setQuickFilter("pinned")}
               >
-                仅钉选{graph.stats.pinned > 0 ? ` (${graph.stats.pinned})` : ""}
+                {text("仅钉选", "Pinned")}{graph.stats.pinned > 0 ? ` (${graph.stats.pinned})` : ""}
               </button>
               <button
                 type="button"
                 className={quickFilter === "recent" ? "atlas-dock-pill active" : "atlas-dock-pill"}
                 onClick={() => setQuickFilter("recent")}
               >
-                近期活跃
+                {text("近期活跃", "Recent")}
               </button>
             </div>
 
             <div className="atlas-dock-sep" />
 
-            <div className="atlas-zoom-bar" role="group" aria-label="缩放控制">
+            <div className="atlas-zoom-bar" role="group" aria-label={en ? "Zoom controls" : "缩放控制"}>
               <button
                 type="button"
                 className="atlas-zoom-btn"
-                title="缩小"
+                title={en ? "Zoom out" : "缩小"}
                 onClick={() => controllerRef.current?.zoomBy(0.82)}
               >
                 −
@@ -1573,7 +1608,7 @@ export function AtlasView({
               <button
                 type="button"
                 className="atlas-zoom-pct"
-                title="重置为 100%"
+                title={en ? "Reset to 100%" : "重置为 100%"}
                 onClick={() => controllerRef.current?.setZoomAbsolute(1)}
               >
                 {zoomPct}%
@@ -1581,7 +1616,7 @@ export function AtlasView({
               <button
                 type="button"
                 className="atlas-zoom-btn"
-                title="放大"
+                title={en ? "Zoom in" : "放大"}
                 onClick={() => controllerRef.current?.zoomBy(1.22)}
               >
                 +
@@ -1589,7 +1624,7 @@ export function AtlasView({
               <button
                 type="button"
                 className="atlas-zoom-fit"
-                title="自适应居中"
+                title={en ? "Fit to view" : "自适应居中"}
                 onClick={() => controllerRef.current?.fitToScreen(false)}
               >
                 FIT

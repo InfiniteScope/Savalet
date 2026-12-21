@@ -13,7 +13,7 @@
 | 0.2 桌面体验与公测 | [发布与验收记录](desktop-beta.md) · [桌面平台指南](desktop-platforms.md) · [官网与下载](../apps/site/README.md) | 托盘、浮窗、引导、主题页、macOS、Linux 与移动端计划 |
 | 桌面壳、终端、验证器 | [桌面端](../apps/desktop/README.md) · D027、D030 | [宿主桥](../apps/desktop/src-tauri/src/bridge.rs) · [服务端](../apps/server/src/server.ts) |
 | Windows 安装包与更新 | [安装、签名与发布](windows-release.md) | [打包脚本](../scripts/windows/package.ps1) · [更新校验](../apps/desktop/src-tauri/src/updates.rs) |
-| 页面、交互、CSP | [WebUI 约定](../CONTRIBUTING.md#webui) | [前端](../apps/web-console/src/client/) · [构建检查](../apps/web-console/src/web-console.test.ts) |
+| 页面、交互、CSP | [WebUI 约定](../CONTRIBUTING.md#webui) · [交互验收表](ui-acceptance.md) | [前端](../apps/web-console/src/client/) · [构建检查](../apps/web-console/src/web-console.test.ts) |
 | 模块归属、检索、路由、画像 | [架构与请求管线](init/architecture.md) · [术语](init/project-overview.md) | [Rust 数据面](../crates/) · [TS 控制面](../packages/) |
 | 召回、对话与工具开销 | [复现命令](../eval/README.md#检索与-work-实测) | [检索实测](../eval/runners/reports/retrieval-2026-12-17.md) · [日常对话与跨端偏好](../eval/runners/reports/conversation-2026-12-18.md) · [Work 文件工具](../eval/runners/reports/work-2026-12-17.md) · [断点恢复与用量对照](../eval/runners/reports/work-recovery-2026-12-19.md) |
 | IPC、路径与索引 | [接口 §10](init/interface-contracts.md#ipc-v1) | [Rust 分派](../crates/savaletd/src/daemon.rs) · [TS 客户端](../packages/contracts/src/http-client.ts) |

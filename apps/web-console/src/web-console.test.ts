@@ -28,7 +28,7 @@ import {
   testEmbeddingModel,
 } from "./client/lib/api.ts";
 import { canPasteTerminalText } from "./client/lib/terminalMenu.ts";
-import { buildAgentStarter, STARTER_AGENTS } from "./client/lib/mission-control.ts";
+import { buildAgentStarter, STARTER_AGENTS, trendTickIndices } from "./client/lib/mission-control.ts";
 import { computeFocusedSet, computeRadialAtlasLayout } from "./client/lib/atlas-layout.ts";
 import { createAtlasPhysicsState, stepAtlasPhysics } from "./client/lib/atlas-physics.ts";
 import { computeCitationGuides } from "./client/lib/citation-guides.ts";
@@ -283,6 +283,12 @@ test("patch approval displays the Diff and backup notice and submits the exact t
   });
 });
 
+test("usage ticks keep both endpoints without crowding the final two dates", () => {
+  assert.deepEqual([...trendTickIndices(0)], []);
+  assert.deepEqual([...trendTickIndices(7)], [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual([...trendTickIndices(30)], [0, 7, 15, 22, 29]);
+});
+
 test("CLI starter preview narrows brief by partition and carries the selected Agent into annotated drafts", () => {
   const cli = {
     brief_cmd: "bin/savalet.cmd brief",
@@ -300,6 +306,12 @@ test("CLI starter preview narrows brief by partition and carries the selected Ag
     const unscoped = buildAgentStarter(agent, undefined, cli);
     assert.ok(unscoped.includes(`--agent "${agent}"`));
     assert.ok(!unscoped.includes("--partition"));
+    const english = buildAgentStarter(agent, {
+      id: "pt_fixture", name: "Research", scope: "ws:papers", doc_count: 3,
+    }, cli, true);
+    assert.ok(english.includes('brief "<task keywords>" --partition "pt_fixture"'));
+    assert.ok(english.includes(`--agent "${agent}"`));
+    assert.doesNotMatch(english, /\p{Script=Han}/u);
   }
 });
 
@@ -1271,6 +1283,19 @@ test("hand-drawn citation guide overlay wires topbar button left of theme toggle
   assert.ok(unselectedOffscreenCurves.every((c) => c.offscreenTarget && !c.focused && !c.dimmed));
 });
 
+test("settings protect drafts on dismissal and require confirmation for model removal", () => {
+  const modal = clientSource("components/SettingsModal.tsx");
+  assert.match(modal, /leavePanel\(closeSettings\)/);
+  assert.match(modal, /event\.target === event\.currentTarget\) onClose\(\)/);
+  assert.match(modal, /<ConfirmAction/);
+  const models = clientSource("components/ModelConfigPanel.tsx");
+  assert.match(models, /<ConfirmAction/);
+  assert.doesNotMatch(models, /onClick=\{\(\) => void handle(?:DeleteLlm|ClearRerank)\(/);
+  for (const panel of ["HarnessSettingsPanels", "ModelConfigPanel", "RagSettingsPanel"]) {
+    assert.match(clientSource(`components/${panel}.tsx`), /data-settings-draft=/);
+  }
+});
+
 test("RAG settings, Rerank subtab, Recall Test workbench, and partition overrides are wired cleanly", () => {
   const api = clientSource("lib/api.ts");
   for (const endpoint of [
@@ -1313,6 +1338,10 @@ test("RAG settings, Rerank subtab, Recall Test workbench, and partition override
 
   const recallPanel = clientSource("components/RecallTestPanel.tsx");
   assert.match(recallPanel, /runRecallTest/);
+  assert.doesNotMatch(recallPanel, /localStorage|sessionStorage/);
+  assert.match(recallPanel, /lastRun\.scope === scopeKey/);
+  assert.match(recallPanel, /lastRun\.query === query\.trim\(\)/);
+  assert.match(recallPanel, /if \(missingPartition \|\| applying\) return/);
   assert.match(recallPanel, /应用为全局默认/);
   assert.match(recallPanel, /修改全局 RAG 参数/);
   assert.match(recallPanel, /相邻前文/);
@@ -1897,7 +1926,7 @@ test("settings search locates individual controls, routes models and respects gu
   }
   const modal = clientSource("components/SettingsModal.tsx");
   for (const term of ["代码", "语言", "写入", "动效", "发送", "轨迹", "通知", "辅助线", "批注", "联网", "画像", "知识库"]) {
-    const hit = settingsDestinations(term, "zh", true)[0];
+    const hit = settingsDestinations(term, "zh", true, false, true)[0];
     assert.ok(hit && modal.includes(`data-setting="${hit.id}"`), term);
   }
 });

@@ -214,7 +214,9 @@ export function Companion() {
   const entered = useRef(0);
   const en = shell?.english ?? false;
   const expanded = !!shell?.expanded;
+  const shellRevision = useRef(0);
   const update = useCallback((s: DesktopShellState) => {
+    shellRevision.current++;
     applyTheme(s.dark ? "dark" : "light", false);
     document.documentElement.lang = s.english ? "en" : "zh-CN";
     if (!s.expanded) setShowHideHint(false);
@@ -222,7 +224,10 @@ export function Companion() {
     setOffline(false);
   }, []);
   const send = useCallback((command: DesktopShellRequest) => {
-    void desktopShell(command).then(update).catch(() => setOffline(true));
+    const revision = ++shellRevision.current;
+    void desktopShell(command)
+      .then(state => { if (revision === shellRevision.current) update(state); })
+      .catch(() => { if (revision === shellRevision.current) setOffline(true); });
   }, []);
   useEffect(() => {
     const listener = (event: Event) => {
@@ -314,8 +319,9 @@ export function Companion() {
         }}
         onClick={event => {
           if (!event.detail || !pointer.current?.moved) {
-            if (offline && !shell) window.location.reload();
-            else send({ action: "expand" });
+            if (offline && !shell) {
+              void bootstrapAuth().then(() => send({ action: "expand" })).catch(() => setOffline(true));
+            } else send({ action: "expand" });
           }
           pointer.current = null;
         }}>

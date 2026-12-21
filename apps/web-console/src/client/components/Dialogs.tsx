@@ -40,6 +40,7 @@ export function LoginDialog({ open, mode, canLogin, onClose, onSubmit }: LoginDi
 
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
+    if (busy) return;
     const candidate = token.trim();
     if (candidate.length === 0) {
       setError("请输入主人 Token。");
@@ -59,7 +60,12 @@ export function LoginDialog({ open, mode, canLogin, onClose, onSubmit }: LoginDi
   };
 
   return (
-    <div className="savalet-sheet-layer" onClick={onClose}>
+    <div className="savalet-sheet-layer" onClick={() => { if (!busy) onClose(); }}
+      onKeyDown={event => {
+        if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        if (!busy) onClose();
+      }}>
       <div
         className="savalet-sheet-box"
         role="dialog"
@@ -85,6 +91,7 @@ export function LoginDialog({ open, mode, canLogin, onClose, onSubmit }: LoginDi
             <input
               id="owner-token"
               className="text-input"
+              disabled={busy}
               type="password"
               autoComplete="off"
               autoFocus
@@ -379,7 +386,6 @@ export function WorkspaceConfirmDialog({
     initialName,
     initialAllowWrite,
     inline,
-    writablePartitions.length,
   ]);
 
   if (!inspection) return null;
@@ -396,7 +402,7 @@ export function WorkspaceConfirmDialog({
   const submit = (event: FormEvent): void => {
     event.preventDefault();
     if (inspection.already_registered || busy || submitBlockedByAck) return;
-    if (mode === "append_root" && !targetPartitionId) return;
+    if (mode === "append_root" && !targetPartition) return;
     onConfirm({
       mode,
       root_path: inspection.path,
@@ -734,6 +740,7 @@ export function WorkspaceConfirmDialog({
                   disabled={busy || inspection.already_registered}
                   onChange={(event) => setTargetPartitionId(event.target.value)}
                 >
+                  {!targetPartition && <option value={targetPartitionId} disabled>请重新选择分区</option>}
                   {writablePartitions.map((partition) => (
                     <option key={partition.id} value={partition.id}>
                       {partition.name}（{partition.roots.length} 目录）
@@ -797,7 +804,7 @@ export function WorkspaceConfirmDialog({
               busy ||
               inspection.already_registered ||
               submitBlockedByAck ||
-              (mode === "append_root" && !targetPartitionId)
+              (mode === "append_root" && !targetPartition)
             }
           >
             {busy

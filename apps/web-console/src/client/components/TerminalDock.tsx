@@ -43,6 +43,8 @@ export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, sc
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [closing, setClosing] = useState("");
   const [place, setPlace] = useState<Location>();
   const [recent, setRecent] = useState<Location[]>([]);
@@ -50,10 +52,12 @@ export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, sc
   const [cursor, setCursor] = useState(0);
   const [reading, setReading] = useState(false);
   const generation = useRef(0);
+  const launcherVisible = useRef(false);
   const filter = useRef<HTMLInputElement>(null);
   const tabs = useRef<HTMLDivElement>(null);
   const active = adding ? undefined : sessions.find(s => s.session_id === selected) ?? sessions[0];
   const creating = open && !active && !loading;
+  launcherVisible.current = creating;
   const base = activeWorkspaceId ?? workspaces[0]?.id;
   const stop = sessions.find(s => s.session_id === closing);
   const newShell = en ? "New terminal" : "新建终端";
@@ -64,10 +68,14 @@ export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, sc
 
   useEffect(() => {
     let done = false;
-    fetchDesktopPtySessions().then(list => { if (!done) setSessions(list); })
-      .catch(e => { if (!done) setError(e.message); }).finally(() => { if (!done) setLoading(false); });
-    return () => { done = true; generation.current++; };
-  }, []);
+    fetchDesktopPtySessions().then(list => {
+      if (done) return;
+      setSessions(list);
+      setListError(false);
+    }).catch(() => { if (!done) setListError(true); })
+      .finally(() => { if (!done) setLoading(false); });
+    return () => { done = true; };
+  }, [retry]);
 
   async function browse(source: Source, parts: string[] = []) {
     if (busy) return;
@@ -117,10 +125,14 @@ export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, sc
     setClosing("");
     setError("");
     setAdding(!id);
-    select(id);
+    if (id) select(id);
     onOpen();
   }
   function closeDraft() {
+    generation.current++;
+    setReading(false);
+    setPlace(undefined);
+    setQuery("");
     setDraft(false);
     setAdding(false);
     if (creating) onClose();
@@ -134,7 +146,7 @@ export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, sc
       setSessions(prev => [...prev.filter(s => s.session_id !== session.session_id), session]);
       setRecent(prev => [place, ...prev.filter(p => p.cwd !== place.cwd)].slice(0, 5));
       setDraft(false);
-      show(session.session_id);
+      if (launcherVisible.current) show(session.session_id);
     } catch (err) { setError(String(err)); }
     finally { setBusy(false); }
   }
@@ -177,7 +189,7 @@ export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, sc
           {(draft || creating) && <div className={creating ? "current" : ""}>
             <button role="tab" aria-selected={creating} onClick={() => { show(""); filter.current?.focus(); }}>
               <Glyph name="term"/>{newShell}</button>
-            <button title={en ? "Close launcher" : "关闭目录选择"} onClick={closeDraft}><Glyph name="close"/></button>
+            <button disabled={busy} title={en ? "Close launcher" : "关闭目录选择"} onClick={closeDraft}><Glyph name="close"/></button>
           </div>}
         </div>
       </div>
@@ -185,6 +197,12 @@ export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, sc
       {!open && onExport && <button className="term-export" title={en ? "Export Markdown" : "导出 Markdown"} onClick={onExport}>
         <Glyph name="export"/><span>{en ? "Export" : "导出"}</span></button>}
     </header>
+    {open && listError && <div className="v2-term-notice" role="alert">
+      {en ? "Could not load terminal sessions." : "未能加载终端会话。"}
+      <button disabled={busy || loading} onClick={() => { setLoading(true); setRetry(n => n + 1); }}>
+        {en ? "Retry" : "重试"}
+      </button>
+    </div>}
     {open && stop && <div className="v2-term-notice" role="alert">
       {en ? "End session and running processes?" : "结束会话及运行中的进程？"} {stop.title}
       <button onClick={() => setClosing("")}>{en ? "Cancel" : "取消"}</button>
@@ -193,8 +211,14 @@ export function TerminalDock({ open, onOpen, onClose, chatTitle, conptyBuild, sc
     {open && error && <div role="alert" className="v2-term-notice">{error}
       <button aria-label={en ? "Dismiss" : "关闭提示"} onClick={() => setError("")}><Glyph name="close"/></button></div>}
     {creating && <div className="term-launch" onKeyDown={e => {
-      if (e.nativeEvent.isComposing) return;
-      if (e.key === "Escape") { if (query) setQuery(""); else if (sessions.length) show(sessions[0]!.session_id); else onClose(); }
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (query) setQuery("");
+        else if (sessions.length) show(sessions.find(s => s.session_id === selected)?.session_id ?? sessions[0]!.session_id);
+        else onClose();
+        return;
+      }
       if (e.target !== filter.current) return;
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault(); setCursor(Math.max(0, Math.min(folders.length - 1, index + (e.key === "ArrowDown" ? 1 : -1))));
