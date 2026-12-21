@@ -27,7 +27,7 @@ const CATEGORY_ORDER: readonly UserProfileCategory[] = [
 ];
 
 /** 仅在主人主动查看画像时渲染依据。来源与观察次数不进入自动注入的提示词或 MCP 简报。 */
-export function formatOwnerPortrait(entries: readonly UserProfileEntry[], kind: "memory" | "interest" | "basis"): string {
+export function formatOwnerPortrait(entries: readonly UserProfileEntry[], kind: "memory" | "interest" | "basis", labels?: Record<string, string>): string {
   const groups = new Map<string, UserProfileEntry[]>();
   const seen = new Set<string>();
   for (const entry of entries) {
@@ -52,7 +52,7 @@ export function formatOwnerPortrait(entries: readonly UserProfileEntry[], kind: 
     for (const [group, list] of groups) {
       const item = list[i];
       if (!item || sections.length >= 6) continue;
-      const scope = item.scope === "global" ? "" : `（${getDomainShortLabel(item.scope)}）`;
+      const scope = item.scope === "global" ? "" : `（${labels?.[item.scope] ?? getDomainShortLabel(item.scope)}）`;
       const title = item.label && item.label !== group && !isProfileObservation(item) ? `${group} · ${short(item.label, 40)}` : group;
       let line = `- **${title}**${scope} · ${short(preferenceText(item), 160)}`;
       if (kind === "basis") {
@@ -80,18 +80,18 @@ export function formatOwnerPortrait(entries: readonly UserProfileEntry[], kind: 
 /** 常见规范键名的中文自然语言标题映射。 */
 const KEY_LABELS: Readonly<Record<string, string>> = {
   default_domain_context: "默认专业语境",
-  primary_domains: "核心研究与关注方向",
+  primary_domains: "资料主题",
   knowledge_domains: "核心知识库领域",
   recent_focus: "近期活跃重心",
   dialogue_focus: "近期对话高频主题",
-  tech_stack: "主力编程语言与工具栈",
+  tech_stack: "代码中的语言与工具",
   modeling_tooling: "建模与科研工具栈",
   ui_engineering: "前端与可视化技术栈",
   preferred_languages: "偏好编程语言",
   preferred_language: "偏好编程语言",
   coding_conventions: "编码规范与工程风格",
   code_example_style: "代码示例风格",
-  knowledge_workflow: "知识沉淀与文档习惯",
+  knowledge_workflow: "资料格式",
   document_formats: "常用资料载体",
   collaboration_pattern: "与 AI 协作方式",
   note_heading_style: "笔记排版习惯",
@@ -167,7 +167,7 @@ export function buildAgentProfileMarkdown(exported: UserProfileExport): string {
 
 /** Count only the entries actually shown to the collaborator. */
 export function buildAgentProfileBrief(
-  exported: Pick<UserProfileExport, "scope_filter" | "exported_at" | "entries" | "user_id" | "include_drafts">,
+  exported: Pick<UserProfileExport, "scope_filter" | "exported_at" | "entries" | "user_id" | "include_drafts"> & { scenario_labels?: Record<string, string> },
 ): { markdown: string; entryCount: number } {
   const scopes = cleanScopeList(exported.scope_filter);
   const domains = scopes.filter(isDomainScope);
@@ -179,7 +179,7 @@ export function buildAgentProfileBrief(
     !isProfileObservation(entry) && isCurrentInterest(entry, now) &&
     (!focus || !isDomainScope(entry.scope) || entry.scope === focus) &&
     (!focus || !isTopicSpecificGlobal(entry)));
-  const title = focus ? "协作偏好 · " + getDomainShortLabel(focus) : "协作偏好";
+  const title = focus ? "协作偏好 · " + (exported.scenario_labels?.[focus] ?? getDomainShortLabel(focus)) : "协作偏好";
   const lines = ["## " + title];
   const seen = new Set<string>();
   const ordered = items.sort((a, b) =>
@@ -194,7 +194,7 @@ export function buildAgentProfileBrief(
     if (!text || seen.has(key)) continue;
     seen.add(key);
     const prefix = item.scope !== "global" && item.scope !== focus
-      ? "【" + getDomainShortLabel(item.scope) + "】" : "";
+      ? "【" + (exported.scenario_labels?.[item.scope] ?? getDomainShortLabel(item.scope)) + "】" : "";
     const pending = item.status === "draft" ? "待确认，暂不采用 · " : "";
     lines.push("- " + pending + prefix + value);
   }
@@ -299,7 +299,7 @@ export function formatPromptProfileSnapshot(
       match: (e) => e.category === "terminology",
     },
     {
-      title: "默认专业语境（遇到歧义术语优先按此语境理解，跳过入门科普）：",
+      title: "用户自述的背景与语境（仅在相关时参考，不据此假定熟练程度）：",
       match: (e) => e.category === "domain_context",
     },
     {
@@ -361,7 +361,7 @@ export function formatPromptProfileSnapshot(
 
   let domainBlock = "";
   if (activeDomain && domainPool.length > 0 && remainingBudget >= 80) {
-    const domainHeader = `[当前场景偏好（${getDomainLabel(activeDomain)}，优先叠加生效）]`;
+    const domainHeader = `[当前场景偏好（${opts.scenario_labels?.[activeDomain] ?? getDomainLabel(activeDomain)}，优先叠加生效）]`;
     const dLines: string[] = [domainHeader];
     let dChars = domainHeader.length;
     let domainAdded = 0;

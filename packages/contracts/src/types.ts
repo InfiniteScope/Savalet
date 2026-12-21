@@ -253,7 +253,7 @@ export interface UserProfileEntry {
   scope: string;
   category: UserProfileCategory;
   key: string;
-  /** 可选：人类可读展示标题（例如 `DSH → DeepSeekHarness` 或手动偏好的短名称）。 */
+  /** 可选：人类可读展示标题（例如 `周报 → 每周进度记录` 或手动偏好的短名称）。 */
   label?: string;
   value: string;
   status: UserProfileStatus;
@@ -291,6 +291,19 @@ export interface RejectedProfileTombstone {
   entry_id?: string;
   source_value?: string;
 }
+
+/** Admin HTTP only. The core persists the owner profile as one opaque document. */
+export interface ProfileScenario {
+  scope: string;
+  label: string;
+  keywords: string[];
+  custom: boolean;
+}
+
+export type ScenarioChange =
+  | { action: "create"; label: string; keywords?: string[] }
+  | { action: "update"; scope: string; label: string; keywords?: string[] }
+  | { action: "delete"; scope: string };
 
 export interface UserProfileExport {
   schema_version: "savalet.user_profile.v1";

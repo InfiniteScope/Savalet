@@ -1,5 +1,6 @@
 import { behaviorChange, behaviorSuggestions, excludedFeedback, observeStyle, repeatsPriorChoice } from "./behavior.ts";
-import type { ConversationProfileSource } from "./index.ts";
+import { changeScenarios, isStoredScenario, matchScenario, scenarioList, type ScenarioChange, type StoredScenario } from "./scenarios.ts";
+import type { ConversationProfileSource, ScopedUserProfileExport } from "./index.ts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -19,7 +20,7 @@ import {
   type UserProfileStatus,
 } from "@savalet/contracts";
 import { matchingPreference, profileDisplayText } from "@savalet/contracts/profile-observation";
-import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
+import { evaluatePolicy, redactText, type PolicyAction } from "@savalet/policy-core";
 import type { PromptEnvelope } from "@savalet/llm-gateway";
 import type {
   DeleteProfileEntryOptions,
@@ -35,6 +36,7 @@ import type {
 import { buildAgentProfileMarkdown } from "./formatter.ts";
 import {
   classifyScenarioDomain,
+  isExplicitGlobalDirective,
   isDomainScope,
   normalizeProfileScopeInput,
 } from "./domains.ts";
@@ -114,6 +116,7 @@ interface StoreFile {
   user_id: string;
   entries: UserProfileEntry[];
   rejected_fingerprints: RejectedProfileTombstone[];
+  scenarios: StoredScenario[];
 }
 
 interface CandidateDraft {
@@ -336,9 +339,10 @@ function upsertTombstoneList(
 async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise<{
   entries: UserProfileEntry[];
   tombstones: RejectedProfileTombstone[];
+  scenarios: StoredScenario[];
 }> {
   try {
-    if (source === null) return { entries: [], tombstones: [] };
+    if (source === null) return { entries: [], tombstones: [], scenarios: [] };
     const parsed: unknown = source ?? JSON.parse(await readFile(storagePath, "utf8"));
     if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
       throw new UserProfileError("STORAGE_ERROR", "用户画像存储格式无效");
@@ -356,7 +360,11 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
         );
       }
     }
-    return { entries, tombstones };
+    const scenarios = parsed.scenarios === undefined ? [] : parsed.scenarios;
+    if (!Array.isArray(scenarios) || !scenarios.every(isStoredScenario)) {
+      throw new UserProfileError("STORAGE_ERROR", "场景数据无效，已保留原文件");
+    }
+    return { entries, tombstones, scenarios };
   } catch (error) {
     if (
       error &&
@@ -364,7 +372,7 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
       "code" in error &&
       (error as { code?: unknown }).code === "ENOENT"
     ) {
-      return { entries: [], tombstones: [] };
+      return { entries: [], tombstones: [], scenarios: [] };
     }
     if (error instanceof UserProfileError) throw error;
     // 读取失败时保留原件。多个客户端可能同时读取，不能把暂时占用误判为损坏。
@@ -376,13 +384,14 @@ async function writeStoreToDisk(
   storagePath: string,
   entries: readonly UserProfileEntry[],
   tombstones: readonly RejectedProfileTombstone[],
+  scenarios: StoredScenario[],
 ): Promise<void> {
   await mkdir(dirname(storagePath), { recursive: true });
   const payload: StoreFile = {
     schema_version: STORE_SCHEMA_VERSION,
     user_id: entries[0]?.user_id ?? "owner",
     entries: [...entries],
-    rejected_fingerprints: [...tombstones],
+    rejected_fingerprints: [...tombstones], scenarios,
   };
   const temporary = `${storagePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
   await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, {
@@ -501,6 +510,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   const storagePath = resolve(deps.storage_path ?? DEFAULT_USER_PROFILE_STORAGE_PATH);
   let entries: UserProfileEntry[] | null = null;
   let tombstones: RejectedProfileTombstone[] = [];
+  let scenarios: StoredScenario[] = [];
   let loadedStamp: ReturnType<typeof readDiskStamp> | null = null;
   let revision: string | null = null;
   let loadPromise: Promise<UserProfileEntry[]> | null = null;
@@ -527,6 +537,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         .then((loaded) => {
           entries = loaded.entries;
           tombstones = loaded.tombstones;
+          scenarios = loaded.scenarios;
           loadedStamp = currentStamp;
           return loaded.entries;
         })
@@ -575,7 +586,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     if (deps.core) {
       const payload: StoreFile = {
         schema_version: STORE_SCHEMA_VERSION, user_id: entries?.[0]?.user_id ?? "owner",
-        entries: entries ?? [], rejected_fingerprints: tombstones,
+        entries: entries ?? [], rejected_fingerprints: tombstones, scenarios,
       };
       try {
         revision = (await deps.core.save("profile", revision, payload)).revision;
@@ -584,7 +595,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       }
       return;
     }
-    await writeStoreToDisk(storagePath, entries ?? [], tombstones);
+    await writeStoreToDisk(storagePath, entries ?? [], tombstones, scenarios);
     loadedStamp = readDiskStamp(storagePath);
   }
 
@@ -650,9 +661,25 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     const previous = await ensureLoaded();
     if (canLearn && !canLearn()) return [];
     const created: UserProfileEntry[] = [];
-    for (const input of inputs) {
+    const custom = scenarios.filter(s => s.user_id === ctx.viewer.user_id).map(s => ({ ...s, custom: true }));
+    const overridden = new Set(custom.map(s => s.scope));
+    for (const original of inputs) {
+      if (redactText(original.value) !== original.value || (original.excerpt && redactText(original.excerpt) !== original.excerpt)) continue;
+      const statement = original.source_session_id?.startsWith("agent:") ? original.value : original.excerpt || original.value;
+      const match = !original.scope?.startsWith("ws:") && !isExplicitGlobalDirective(statement.replace(/^我?平时/, "")) &&
+        original.source_session_id !== "knowledge_synthesis" && original.key !== "dialogue_focus" && matchScenario(statement, custom);
+      // A renamed legacy scope no longer means what the old classifier assumes.
+      // Don't attach an unrelated draft to it or promote the draft to global.
+      if (!match && overridden.has(original.scope)) continue;
+      const input = match ? { ...original, scope: match.scope } : original;
       if (ctx.session_id === "mcp:local-history" && entries?.some(e =>
         e.user_id === ctx.viewer.user_id && e.scope === input.scope && e.value === input.value)) continue;
+      // Older catalogs assigned these observations to a guessed domain. Moving
+      // new observations to global must not duplicate or revive reviewed items.
+      if (input.source_session_id === "knowledge_synthesis" && input.scope === "global" &&
+          (input.key === "tech_stack" || input.key === "recent_focus") &&
+          (previous.some(e => e.user_id === ctx.viewer.user_id && e.key === input.key && isDomainScope(e.scope)) ||
+           tombstones.some(t => t.key === input.key && isDomainScope(t.scope)))) continue;
       const before = entries;
       try {
         const entry = applyUpsert(ctx, input, true);
@@ -665,6 +692,14 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     return created;
   });
 
+  // A stale editor must not silently recreate an already removed scenario.
+  function ensureCurrentScenario(ctx: RequestContext, scope: string) {
+    if (/^domain:s_[a-f0-9]{32}$/.test(scope) &&
+        !scenarios.some(s => s.user_id === ctx.viewer.user_id && s.scope === scope)) {
+      throw new UserProfileError("VALIDATION_ERROR", "场景已移除，请重新选择");
+    }
+  }
+
   function applyUpsert(
     ctx: RequestContext,
     input: UpsertProfileInput,
@@ -676,6 +711,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     }
     assertProfilePolicy(ctx, "profile.user.write", scope);
     ensureScopeVisible(ctx, scope);
+    ensureCurrentScenario(ctx, scope);
 
     if (typeof input.user_id !== "string" || input.user_id !== ctx.viewer.user_id) {
       throw new UserProfileError("AUTH_REQUIRED", "不能写入其他用户的画像");
@@ -1123,6 +1159,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       }
       assertProfilePolicy(ctx, "profile.user.write", normalized);
       ensureScopeVisible(ctx, normalized);
+      if (normalized !== target.scope) ensureCurrentScenario(ctx, normalized);
       nextScope = normalized;
     }
 
@@ -1445,14 +1482,42 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     return tombstones.map((t) => ({ ...t, normalized_tokens: [...t.normalized_tokens] }));
   }
 
+  async function listScenarios(ctx: RequestContext) {
+    assertProfilePolicy(ctx, "profile.user.read");
+    const current = await ensureLoaded();
+    return scenarioList(ctx.viewer.user_id, scenarios, current);
+  }
+
+  const manageScenario = serialized(async (ctx, change: ScenarioChange) => {
+    const current = await ensureLoaded();
+    const next = changeScenarios(ctx.viewer.user_id, scenarios, current, change);
+    if (typeof next === "string") throw new UserProfileError("VALIDATION_ERROR", next);
+    scenarios = next;
+    await persist();
+    return scenarioList(ctx.viewer.user_id, scenarios, current);
+  });
+
   async function exportProfile(
     ctx: RequestContext,
     options: UserProfileExportOptions,
-  ): Promise<UserProfileExport> {
+  ): Promise<ScopedUserProfileExport> {
     assertProfilePolicy(ctx, "profile.user.read");
-    await ensureLoaded();
-
-    const requested = Array.isArray(options?.scope_filter) ? options.scope_filter : [];
+    const current = await ensureLoaded();
+    let requested = Array.isArray(options?.scope_filter) ? options.scope_filter : [];
+    const user = ctx.viewer.user_id;
+    const query = options?.scenario_query;
+    let matched: string | null = null;
+    if (query) {
+      const active = current.filter(e => e.user_id === user && e.status === "active" && isDomainScope(e.scope));
+      const scopes = new Set(active.map(e => e.scope));
+      const available = scenarioList(user, scenarios.filter(s => scopes.has(s.scope)), active);
+      matched = matchScenario(query.text, available, query.fallback)?.scope ?? null;
+      // A legacy supplemental scope (e.g. general teaching cues) can also have
+      // been repurposed. Only bring it back when the new name/keywords match.
+      const overridden = new Set(available.filter(s => s.custom).map(s => s.scope));
+      requested = requested.filter(scope => scope === "global" || (scope !== query.fallback && !overridden.has(scope)));
+      if (matched && !requested.includes(matched)) requested = [...requested, matched];
+    }
     const specificScopes: string[] = [];
     let explicitlyRequestedGlobalOnly = false;
     for (const item of requested) {
@@ -1478,7 +1543,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
 
     const requestedDomainScopes = specificScopes.filter((s) => isDomainScope(s));
     const byScope = new Map<string, UserProfileEntry[]>();
-    const includeAllDomains = !explicitlyRequestedGlobalOnly && requestedDomainScopes.length === 0;
+    const includeAllDomains = !query && requestedDomainScopes.length === 0 &&
+      (options?.all_domains === true || requested.length === 0);
+    if (includeAllDomains) explicitlyRequestedGlobalOnly = false;
     const allowed = new Set(scopeFilter);
     for (const entry of entries ?? []) {
       if (entry.user_id !== ctx.viewer.user_id || !allowedStatuses.has(entry.status)) continue;
@@ -1522,7 +1589,12 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       return computeEntrySalience(b) - computeEntrySalience(a);
     });
 
-    const exported: UserProfileExport = {
+    const shown = new Set(sortedEntries.map(entry => entry.scope));
+    const labels = Object.fromEntries(scenarios.filter(s => s.user_id === user && shown.has(s.scope))
+      .map(s => [s.scope, s.label]));
+    const exported: ScopedUserProfileExport = {
+      ...(query ? { matched_scenario: matched } : {}),
+      ...(Object.keys(labels).length ? { scenario_labels: labels } : {}),
       schema_version: "savalet.user_profile.v1",
       exported_at: nowIso(),
       user_id: ctx.viewer.user_id,
@@ -1545,7 +1617,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     if (options?.canLearn?.() === false || typeof conversationSnippet !== "string") return [];
     const conversation = conversationSnippet.trim();
     // Never discard a trailing qualification or opt-out by learning a truncated prefix.
-    if (!conversation || conversation.length > MAX_CONVERSATION_CHARS ||
+    if (!conversation || conversation.length > MAX_CONVERSATION_CHARS || redactText(conversation) !== conversation ||
         isTemporaryPreference(conversation) || excludedFeedback(conversation)) return [];
     const rawWorkspaceId = ctx.location?.workspace_id?.trim() ?? "";
     const privateWorkspace = rawWorkspaceId && !/^(?:blog-public|ws[:_]blog_public)$/.test(rawWorkspaceId);
@@ -1637,9 +1709,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         stable_prefix: [
           "你是 Savalet（知侍）的隐式偏好提炼器，只输出严格 JSON，不要输出任何额外解释。",
           "核心规则：",
-          "1. 只提炼用户明确表达的长期偏好、术语/简称映射（如 DSH -> DeepSeekHarness）、默认专业语境（如默认 CS/EE）、追问风格调整、沟通习惯、编码风格或硬约束。",
+          "1. 只提炼用户亲口表达的长期偏好、术语或简称、个人背景、纠正、做事习惯和明确限制，不预设职业、兴趣、语言或熟练程度。",
           "2. 严禁把用户的普通知识提问或一次性任务（例如“有哪些方法？”“帮我总结这个”）当作偏好保存；如果没有任何长期偏好，必须返回 {\"entries\":[]}。",
-          "3. 仅依据用户本人的表述，保留具体做法、适用条件和例外。例如「调界面时，把低频操作收进更多菜单」。不要补写审美、能力、动机或泛化到其他场景。指代不清时不记录。",
+          "3. 仅依据用户本人的表述，保留具体做法、适用条件和例外。不要补写审美、能力、动机或泛化到其他场景。指代不清时不记录。",
           '输出结构：{"entries":[{"category":"terminology|domain_context|communication|coding_style|interest|workflow|constraint","key":"语义化英文下划线键名","label":"可选短标题","value":"简洁概括的偏好陈述","confidence":0.7,"excerpt":"触发提炼的用户原话片段"}]}',
         ],
         dynamic_suffix: [
@@ -1695,7 +1767,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       if (!deps.llm) return [];
       // 文档统计由本机程序完成。只发送用户发言与避重键名。
       const utterances = conversations.filter(ses => !ses.partition_id).slice(0, 8).flatMap(ses => ses.turns
-        .filter(t => t.role === "user" && !isTemporaryPreference(t.text) && !excludedFeedback(t.text) &&
+        .filter(t => t.role === "user" && redactText(t.text) === t.text && !isTemporaryPreference(t.text) && !excludedFeedback(t.text) &&
           !projectStatement(t.text) && !parsePersonalStatement(t.text) && !repeatsPriorChoice(t.text) && !observeStyle(t.text, ""))
         .slice(-3)
         .map(t => t.text.replace(/\s+/g, " ").trim().slice(0, 320))
@@ -1723,7 +1795,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       const avoidNote =
         avoidParts.length > 0
           ? `4. 避重与避坑约束：${avoidParts.join(" | ")}。`
-          : "4. 聚焦长期稳定的术语简称、默认专业语境、研究方向、技术栈、表达偏好与硬约束。";
+          : "4. 聚焦用户明确希望保留的称呼、术语、背景、表达方式、做事顺序和边界。";
 
       const envelope: PromptEnvelope = {
         stable_prefix: [
@@ -1812,6 +1884,8 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     restoreEntry: serialized(restoreEntry),
     deleteEntry: serialized(deleteEntry),
     listEntries,
+    listScenarios,
+    manageScenario,
     listTombstones,
     exportProfile,
     extractImplicitDrafts,

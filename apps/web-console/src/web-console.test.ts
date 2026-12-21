@@ -199,7 +199,8 @@ test("a context pack cannot silently widen the selected profile, drafts or knowl
   await fetchContextPackPreview({ partition_id: "id&1", include_drafts: true });
   assert.equal(requests.at(-1)?.url, "/api/admin/context-pack/preview?include_drafts=1&partition_id=id%261");
   const panel = clientSource("components/HarnessSettingsPanels.tsx");
-  assert.match(panel, /CONTEXT_PACK_DOMAIN_OPTIONS\.map/);
+  assert.match(panel, /scenes\.items\.map/);
+  assert.doesNotMatch(panel, /CONTEXT_PACK_DOMAIN_OPTIONS|math_modeling|--domain ai_agent/);
   assert.match(panel, /snapshot\?\.request === request/);
   assert.doesNotMatch(panel, /return recommended.length.+antigravity/);
 });
@@ -1062,8 +1063,12 @@ test("composer bar exposes owner-only knowledge-only strict grounding switch", (
 
   const profileView = clientSource("components/ProfileView.tsx");
   assert.match(profileView, /本地归纳/);
-  assert.match(profileView, /数学建模与科研/);
-  assert.match(profileView, /开源与工程/);
+  assert.match(profileView, /useScenarios\(entries\)/);
+  assert.doesNotMatch(profileView, /SCENARIO_DOMAINS|数学建模与科研|开源与工程|domain:open_source|电子电路|preset\.scope/);
+  const manager = clientSource("components/ProfileScenarios.tsx");
+  assert.match(manager, /profileScenarios\(change\)/);
+  assert.match(manager, /action: "delete"/);
+  assert.match(manager, /action: "update"/);
 });
 
 test("redesigned User Profile workbench exposes 7 categories, terminology builder, inline edit/restore APIs, and calm non-nagging UX", () => {
@@ -1077,8 +1082,8 @@ test("redesigned User Profile workbench exposes 7 categories, terminology builde
     "工作流",
     "硬性边界",
     "简称 / 别称",
-    "DSH → DeepSeekHarness",
-    "默认计算机/电子信息语境",
+    "新建场景",
+    "管理场景",
     "手动设定立即生效且优先于系统归纳",
     "转为手动保护",
     "自动归纳",

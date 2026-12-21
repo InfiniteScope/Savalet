@@ -92,7 +92,7 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
           type: "string",
           maxLength: 64,
           description:
-            "可选场景领域（如 open_source / math_modeling / ai_agent / design_ui / writing / casual_chat / global），用于精准拉取该场景与全局偏好。",
+            "可选的已知场景 ID 或 global。通常省略，由当前问题匹配用户自己的场景。",
         },
         include_profile: { type: "boolean" },
         max_evidence: { type: "integer", minimum: 1, maximum: 10 },
@@ -141,7 +141,7 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
           type: "string",
           maxLength: 64,
           description:
-            "仅导出时可选。全局或场景名，例如 global、math_modeling。",
+            "仅导出时可选。使用 global 或已知的场景 ID。",
         },
         scope_filter: {
           type: "array",

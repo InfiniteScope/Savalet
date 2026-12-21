@@ -39,7 +39,13 @@ function routineDescription(statement: string): string | undefined {
   if (!match || (!match[1] && !match[3])) return;
   const task = match[2]!.trim();
   const action = match[4]!;
-  if (!/^(?:写|读|看|做|查|准备|整理|梳理|总结|归纳|对比|比较|分析|评审|审查|讲|学|解释|讨论|研读|阅读|撰写|记录|复盘|起草|研究|设计|修改|制作|绘制|编写|调试|排查|规划|翻译|证明|推导|计算|求解).+/.test(task)) return;
+  // A first-person timing clause can name any activity. Only a bare subject
+  // without a time marker needs an additional verb to distinguish it from a person.
+  if (/^(?:平时|平常|有时|多数时候|日常|偶尔|一般|通常|每次|刚才|有时候|大部分时候|本人|平日|一向|总是)$/.test(task)) return;
+  const hasTimeMarker = /^(?:的时候|时)/.test(normalized.slice(normalized.indexOf(task) + task.length));
+  if (!hasTimeMarker &&
+      !/^(?:写|读|看|做|查|准备|整理|梳理|总结|归纳|对比|比较|分析|评审|审查|讲|学|解释|讨论|研读|阅读|撰写|记录|复盘|起草|研究|设计|修改|制作|绘制|编写|调试|排查|规划|翻译|证明|推导|计算|求解).+/.test(task)) return;
+  if (/假设|比如|例如|举例|转述|据说|可能|偶尔|今天|明天|昨天|正在|一般人|客户|同学|家人|父母|老师|同伴|别人|这次|只是|认为|觉得/.test(task)) return;
   if (/不|没|同事|朋友|别人|用户|他们?|她们?|说(?:过|的|我)|告诉我|要求|希望|请|帮|的(?:人|时候|话)/.test(task)) return;
   if (/(?:帮我|替我|麻烦|请你|接下来|这回|本次|今天|明天|刚刚|现在|先别|暂时)/.test(action)) return;
   return "平时" + task + "时，" + action;

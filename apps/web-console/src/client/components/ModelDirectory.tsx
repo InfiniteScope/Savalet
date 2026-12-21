@@ -2,49 +2,22 @@ import { useEffect, useRef, useState } from "react";
 import { discoverProviderModels } from "../lib/api.ts";
 import type { DiscoverModelsResult, LlmProtocol, EmbeddingProtocol } from "../lib/types.ts";
 
-type Kind = "llm" | "embedding" | "rerank";
-interface Provider {
-  provider_name: string;
-  base_url: string;
-  protocol: LlmProtocol | "local_hash" | "disabled";
-}
-
-// Only service endpoints are shipped. A provider can expose multiple types of model.
-const providers: Array<Provider & { kinds: Kind[] }> = [
-  { provider_name: "DeepSeek", protocol: "openai", base_url: "https://api.deepseek.com", kinds: ["llm"] },
-  { provider_name: "OpenAI", protocol: "openai", base_url: "https://api.openai.com/v1", kinds: ["llm", "embedding"] },
-  { provider_name: "Google Gemini", protocol: "gemini", base_url: "https://generativelanguage.googleapis.com", kinds: ["llm", "embedding"] },
-  { provider_name: "Anthropic", protocol: "anthropic", base_url: "https://api.anthropic.com", kinds: ["llm"] },
-  { provider_name: "通义千问 · 百炼", protocol: "openai", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", kinds: ["llm", "embedding"] },
-  { provider_name: "Moonshot Kimi", protocol: "openai", base_url: "https://api.moonshot.cn/v1", kinds: ["llm"] },
-  { provider_name: "智谱 GLM", protocol: "openai", base_url: "https://open.bigmodel.cn/api/paas/v4", kinds: ["llm", "embedding"] },
-  { provider_name: "SiliconFlow", protocol: "openai", base_url: "https://api.siliconflow.cn/v1", kinds: ["llm", "embedding", "rerank"] },
-  { provider_name: "OpenRouter", protocol: "openai", base_url: "https://openrouter.ai/api/v1", kinds: ["llm"] },
-  { provider_name: "Jina AI", protocol: "openai", base_url: "https://api.jina.ai/v1", kinds: ["embedding", "rerank"] },
-  { provider_name: "Cohere", protocol: "openai", base_url: "https://api.cohere.com/v2", kinds: ["rerank"] },
-  { provider_name: "Ollama 本地", protocol: "openai", base_url: "http://127.0.0.1:11434/v1", kinds: ["llm", "embedding"] },
-  { provider_name: "本地重排服务", protocol: "openai", base_url: "http://127.0.0.1:9997/v1", kinds: ["rerank"] },
-  { provider_name: "本地哈希", protocol: "local_hash", base_url: "", kinds: ["embedding"] },
-  { provider_name: "仅关键词检索", protocol: "disabled", base_url: "", kinds: ["embedding"] },
-];
-
-export function findService(kind: Kind, baseUrl: string, protocol: Provider["protocol"]) {
-  const url = baseUrl.trim().replace(/\/+$/, "").replace(/\/(?:embeddings|rerank|chat\/completions)$/i, "");
-  return providers.find(p => p.kinds.includes(kind) && p.base_url === url && p.protocol === protocol);
-}
+import { findService, providers, serviceSelection, singleModel, type Kind, type Provider } from "../lib/model-services.ts";
 
 export function ServicePicker({ kind, baseUrl, protocol, onSelect }: {
-  kind: Kind; baseUrl: string; protocol: LlmProtocol | EmbeddingProtocol; onSelect: (p: Provider) => void;
+  kind: Kind; baseUrl: string | null; protocol: LlmProtocol | EmbeddingProtocol; onSelect: (p: Provider) => void;
 }) {
-  const current = findService(kind, baseUrl, protocol);
+  const current = serviceSelection(kind, baseUrl, protocol);
+  const services = providers.filter(p => p.kinds.includes(kind)).sort((a, b) => a.provider_name.localeCompare(b.provider_name, "zh-CN"));
   return <label className="v2-mc-field">
     <span className="v2-mc-label">{kind === "embedding" ? "检索方式或服务商" : "服务商"}</span>
-    <select className="v2-mc-select" value={current?.provider_name ?? ""}
-      onChange={event => onSelect(providers.find(p => p.provider_name === event.target.value) ??
+    <select className="v2-mc-select" value={current}
+      onChange={event => onSelect(services.find(p => p.provider_name === event.target.value) ??
         { provider_name: "", base_url: "", protocol: "openai" })}>
-      {providers.filter(p => p.kinds.includes(kind)).map(p =>
+      <option value="" disabled>{kind === "embedding" ? "请选择检索方式或服务商" : "请选择服务商"}</option>
+      {services.map(p =>
         <option key={p.provider_name} value={p.provider_name}>{p.provider_name}</option>)}
-      <option value="">自定义服务</option>
+      <option value="custom">自定义服务</option>
     </select>
   </label>;
 }
@@ -85,7 +58,8 @@ export function ModelDirectory({ kind, baseUrl, protocol, providerId, apiKey, ha
         if (request.signal.aborted) return;
         setResult(response);
         if (!response.models.length) setShowAll(true);
-        if (!current.current.value.trim() && response.models[0]) current.current.onChange(response.models[0]);
+        const only = singleModel(response);
+        if (!current.current.value.trim() && only) current.current.onChange(only);
       } catch {
         if (!request.signal.aborted) setResult({ models: [], warning: "读取目录失败，请检查服务地址和密钥，或手动填写模型 ID。" });
       } finally {
@@ -100,6 +74,7 @@ export function ModelDirectory({ kind, baseUrl, protocol, providerId, apiKey, ha
   return <div className="v2-model-directory">
     <div className="v2-mc-input-group">
       <input className="v2-mc-input" value={value} aria-label="模型 ID" placeholder="从目录选择，或输入模型 ID"
+        disabled={!baseUrl.trim()}
         autoComplete="off" onChange={event => onChange(event.target.value)} />
       <button type="button" className="v2-btn-quiet" disabled={loading || !baseUrl.trim()}
         onClick={() => setRefresh(n => n + 1)}>{loading ? "读取中…" : "刷新目录"}</button>

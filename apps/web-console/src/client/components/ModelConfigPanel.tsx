@@ -8,7 +8,8 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { findService, ModelDirectory, ServicePicker } from "./ModelDirectory.tsx";
+import { ModelDirectory, ServicePicker } from "./ModelDirectory.tsx";
+import { findService } from "../lib/model-services.ts";
 import {
   ApiError,
   clearRerankModel,
@@ -96,9 +97,10 @@ export function ModelConfigPanel({
   const llmForm = useRef<HTMLDivElement>(null);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [editingProviderId, setEditingProviderId] = useState<string | undefined>(undefined);
-  const [providerName, setProviderName] = useState("DeepSeek");
+  const [providerName, setProviderName] = useState("");
   const [protocol, setProtocol] = useState<LlmProtocol>("openai");
-  const [baseUrl, setBaseUrl] = useState("https://api.deepseek.com");
+  const [selectedUrl, setBaseUrl] = useState<string | null>(null);
+  const baseUrl = selectedUrl ?? "";
   const [apiKey, setApiKey] = useState("");
   const [modelId, setModelId] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -118,12 +120,9 @@ export function ModelConfigPanel({
   const [embedProtocol, setEmbedProtocol] = useState<EmbeddingProtocol>(
     registry?.embedding.protocol ?? "openai",
   );
-  const [embedProviderName, setEmbedProviderName] = useState(
-    registry?.embedding.provider_name ?? "智谱 GLM",
-  );
-  const [embedBaseUrl, setEmbedBaseUrl] = useState(
-    registry?.embedding.base_url ?? "https://open.bigmodel.cn/api/paas/v4/embeddings",
-  );
+  const [embedProviderName, setEmbedProviderName] = useState(registry?.embedding.provider_name ?? "");
+  const [selectedEmbedUrl, setEmbedBaseUrl] = useState<string | null>(registry?.embedding.base_url ?? null);
+  const embedBaseUrl = selectedEmbedUrl ?? "";
   const [embedApiKey, setEmbedApiKey] = useState("");
   const [embedModelId, setEmbedModelId] = useState(registry?.embedding.model_id ?? "");
   const [embedDimensions, setEmbedDimensions] = useState(
@@ -135,12 +134,9 @@ export function ModelConfigPanel({
   const [embedFormError, setEmbedFormError] = useState<string | null>(null);
 
   // ---------- Rerank 重排表单状态 ----------
-  const [rerankProviderName, setRerankProviderName] = useState(
-    registry?.rerank?.provider_name || "SiliconFlow",
-  );
-  const [rerankBaseUrl, setRerankBaseUrl] = useState(
-    registry?.rerank?.base_url || "https://api.siliconflow.cn/v1",
-  );
+  const [rerankProviderName, setRerankProviderName] = useState(registry?.rerank?.provider_name ?? "");
+  const [selectedRerankUrl, setRerankBaseUrl] = useState<string | null>(registry?.rerank?.base_url || null);
+  const rerankBaseUrl = selectedRerankUrl ?? "";
   const [rerankApiKey, setRerankApiKey] = useState("");
   const [rerankModelId, setRerankModelId] = useState(
     registry?.rerank?.model_id || "",
@@ -167,9 +163,9 @@ export function ModelConfigPanel({
     if (!registry?.rerank) return;
     invalidateRerankTest();
     setRerankApiKey("");
-    if (registry.rerank.provider_name) setRerankProviderName(registry.rerank.provider_name);
-    if (registry.rerank.base_url) setRerankBaseUrl(registry.rerank.base_url);
-    if (registry.rerank.model_id) setRerankModelId(registry.rerank.model_id);
+    setRerankProviderName(registry.rerank.provider_name);
+    setRerankBaseUrl(registry.rerank.base_url || null);
+    setRerankModelId(registry.rerank.model_id);
   }, [registry?.rerank?.updated_at]);
 
   const verifiedModels = useMemo(
@@ -207,10 +203,10 @@ export function ModelConfigPanel({
 
   const resetLlmForm = () => {
     setEditingModelId(null);
-    setEditingProviderId(registry?.providers.find(p => p.protocol === "openai" && p.base_url === "https://api.deepseek.com")?.id);
-    setProviderName("DeepSeek");
+    setEditingProviderId(undefined);
+    setProviderName("");
     setProtocol("openai");
-    setBaseUrl("https://api.deepseek.com");
+    setBaseUrl(null);
     setApiKey("");
     setModelId("");
     setDisplayName("");
@@ -573,7 +569,7 @@ export function ModelConfigPanel({
 
           {!showLlmForm && <div className="v2-mc-section-bar">
             <span className="v2-mc-section-title">
-              {verifiedModels.length ? "已验证的模型（" + verifiedModels.length + "）" : "接入对话模型"}
+              {verifiedModels.length ? "已接入的模型（" + verifiedModels.length + "）" : "接入对话模型"}
             </span>
             <button type="button" className="v2-mc-primary-sm" onClick={openAddLlmForm}>
               <PlusIcon width={14} height={14} />
@@ -603,7 +599,7 @@ export function ModelConfigPanel({
                 先选服务商。使用云端模型时填入 API Key，使用本地模型时先启动服务。选好模型后测试连接并保存。
               </p>}
               <div className="v2-mc-grid-2">
-                <ServicePicker kind="llm" protocol={protocol} baseUrl={baseUrl} onSelect={p => {
+                <ServicePicker kind="llm" protocol={protocol} baseUrl={selectedUrl} onSelect={p => {
                   if (p.protocol === "disabled" || p.protocol === "local_hash") return;
                   setApiKey("");
                   const stored = registry?.providers.find(v => v.protocol === p.protocol && v.base_url === p.base_url);
@@ -622,6 +618,7 @@ export function ModelConfigPanel({
                 <input
                   type="password"
                   className="v2-mc-input"
+                  disabled={!baseUrl.trim()}
                   value={apiKey}
                   autoComplete="off"
                   onChange={(event) => {
@@ -629,13 +626,15 @@ export function ModelConfigPanel({
                     invalidateLlmTest();
                   }}
                   placeholder={
+                    !baseUrl.trim() ? "请先选择服务商或填写服务地址" :
                     editingProvider?.has_api_key && editingProvider.protocol === protocol && sameService(editingProvider.base_url, baseUrl)
                       ? "留空沿用当前服务的密钥"
-                      : "输入 API Key（本地 Ollama 可留空）"
+                      : "输入 API Key（本地服务可留空）"
                   }
                 />
               </label>
               </div>
+              {selectedUrl !== null && <>
               <details className="v2-provider-options" open={!findService("llm", baseUrl, protocol) || undefined}>
                 <summary>连接设置 · {PROTOCOL_LABEL[protocol]}</summary>
               <div className="v2-mc-proto-row">
@@ -667,7 +666,7 @@ export function ModelConfigPanel({
                     className="v2-mc-input"
                     value={providerName}
                     onChange={(event) => setProviderName(event.target.value)}
-                    placeholder="如 DeepSeek / Anthropic / 自建中转"
+                    placeholder="用于区分不同服务"
                   />
                 </label>
 
@@ -682,7 +681,7 @@ export function ModelConfigPanel({
                       setBaseUrl(event.target.value);
                       invalidateLlmTest();
                     }}
-                    placeholder="https://api.deepseek.com"
+                    placeholder="填写服务商提供的接口地址"
                   />
                 </label>
               </div>
@@ -733,6 +732,7 @@ export function ModelConfigPanel({
                 </label>
               </div>
               </details>
+              </>}
 
               {llmTestResult ? (
                 <div
@@ -808,6 +808,7 @@ export function ModelConfigPanel({
                       </div>
                       <div className="v2-mc-model-meta">
                         <span>{model.provider_name}</span>
+                        {model.source === "env_default" && !model.last_tested_at && <span>来自配置</span>}
                         <span>·</span>
                         <code>{model.model_id}</code>
                         {provider?.api_key_masked ? (
@@ -854,7 +855,7 @@ export function ModelConfigPanel({
             saved={registry.embedding} partitions={partitions} onOpenPartition={onOpenPartition} />}
           <fieldset className="v2-mc-form-card mc-embed-form" disabled={savingEmbed} aria-label="选择检索方式">
             <div className="v2-mc-grid-2">
-              <ServicePicker kind="embedding" protocol={embedProtocol} baseUrl={embedBaseUrl} onSelect={p => {
+              <ServicePicker kind="embedding" protocol={embedProtocol} baseUrl={selectedEmbedUrl} onSelect={p => {
                 if (p.protocol === "anthropic") return;
                 setEmbedApiKey(""); setEmbedProviderName(p.provider_name);
                 setEmbedProtocol(p.protocol); setEmbedBaseUrl(p.base_url);
@@ -868,6 +869,7 @@ export function ModelConfigPanel({
                   <input
                     type="password"
                     className="v2-mc-input"
+                    disabled={!embedBaseUrl.trim()}
                     value={embedApiKey}
                     autoComplete="off"
                     onChange={(event) => {
@@ -875,16 +877,17 @@ export function ModelConfigPanel({
                       invalidateEmbedTest();
                     }}
                     placeholder={
+                      !embedBaseUrl.trim() ? "请先选择服务商或填写服务地址" :
                       registry?.embedding.has_api_key && embedProtocol === registry.embedding.protocol &&
                         sameService(registry.embedding.base_url, embedBaseUrl)
                         ? `留空沿用 ${registry.embedding.api_key_masked}`
-                        : "输入 Embedding API Key（本地 Ollama 可留空）"
+                        : "输入 API Key（本地服务可留空）"
                     }
                   />
                 </label>
               )}
             </div>
-            {!localIndex ? (
+            {selectedEmbedUrl === null ? null : !localIndex ? (
               <>
                 <details className="v2-provider-options" open={!findService("embedding", embedBaseUrl, embedProtocol) || undefined}>
                   <summary>连接设置与向量维度</summary>
@@ -906,7 +909,7 @@ export function ModelConfigPanel({
                       className="v2-mc-input"
                       value={embedProviderName}
                       onChange={(event) => setEmbedProviderName(event.target.value)}
-                      placeholder="如 智谱 GLM / OpenAI / Gemini / Ollama"
+                      placeholder="用于区分不同服务"
                     />
                   </label>
 
@@ -921,7 +924,7 @@ export function ModelConfigPanel({
                         setEmbedBaseUrl(event.target.value);
                         invalidateEmbedTest();
                       }}
-                      placeholder="https://open.bigmodel.cn/api/paas/v4/embeddings"
+                      placeholder="填写服务商提供的接口地址"
                     />
                   </label>
                 </div>
@@ -1008,7 +1011,7 @@ export function ModelConfigPanel({
               <div>
                 <div className="v2-mc-card-title">当前重排模型（Rerank）</div>
                 <div className="v2-mc-card-desc">
-                  对初召回的词法 + 向量候选做 Cross-Encoder 精排，显著提升复杂长文档检索精度；超时或报错时自动平滑回退原始排序。
+                  让模型按问题与资料的相关性重新排序。服务超时或出错时，保留原始顺序。
                 </div>
               </div>
               <div className="v2-btn-row">
@@ -1064,7 +1067,7 @@ export function ModelConfigPanel({
 
           <div className="v2-mc-form-card">
             <div className="v2-mc-grid-2">
-              <ServicePicker kind="rerank" baseUrl={rerankBaseUrl} protocol="openai" onSelect={p => {
+              <ServicePicker kind="rerank" baseUrl={selectedRerankUrl} protocol="openai" onSelect={p => {
                 setRerankApiKey(""); setRerankProviderName(p.provider_name);
                 setRerankBaseUrl(p.base_url); setRerankModelId(""); invalidateRerankTest();
               }}/>
@@ -1074,12 +1077,14 @@ export function ModelConfigPanel({
                   type="password"
                   className="v2-mc-input"
                   autoComplete="off"
+                  disabled={!rerankBaseUrl.trim()}
                   value={rerankApiKey}
                   onChange={(e) => {
                     setRerankApiKey(e.target.value);
                     invalidateRerankTest();
                   }}
                   placeholder={
+                    !rerankBaseUrl.trim() ? "请先选择服务商或填写服务地址" :
                     registry?.rerank?.has_api_key && sameService(registry.rerank.base_url, rerankBaseUrl)
                       ? `留空沿用 ${registry.rerank.api_key_masked}`
                       : "输入重排服务 API Key"
@@ -1087,6 +1092,7 @@ export function ModelConfigPanel({
                 />
               </label>
             </div>
+            {selectedRerankUrl !== null && <>
             <details className="v2-provider-options" open={!findService("rerank", rerankBaseUrl, "openai") || undefined}>
               <summary>重排服务设置</summary>
             <div className="v2-mc-grid-2">
@@ -1097,7 +1103,7 @@ export function ModelConfigPanel({
                   className="v2-mc-input"
                   value={rerankProviderName}
                   onChange={(e) => setRerankProviderName(e.target.value)}
-                  placeholder="如 SiliconFlow / Jina / 本机服务"
+                  placeholder="用于区分不同服务"
                 />
               </label>
 
@@ -1112,7 +1118,7 @@ export function ModelConfigPanel({
                     setRerankBaseUrl(e.target.value);
                     invalidateRerankTest();
                   }}
-                  placeholder="https://api.siliconflow.cn/v1"
+                  placeholder="填写服务商提供的接口地址"
                 />
               </label>
             </div>
@@ -1120,6 +1126,7 @@ export function ModelConfigPanel({
             <ModelDirectory kind="rerank" baseUrl={rerankBaseUrl} protocol="openai" apiKey={rerankApiKey}
               hasKey={Boolean(registry?.rerank?.has_api_key && sameService(registry.rerank.base_url, rerankBaseUrl))}
               value={rerankModelId} onChange={id => { setRerankModelId(id); invalidateRerankTest(); }}/>
+            </>}
 
             {rerankTestResult ? (
               <div

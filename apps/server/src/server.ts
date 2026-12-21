@@ -37,7 +37,7 @@ import {
   type AuthMethod,
   type AuthSessionState,
   type Evidence,
-
+  type FileRecord,
   type IndexState,
   type InteractionMode,
   type PolicyDecision,
@@ -80,6 +80,7 @@ import {
 } from "@savalet/orchestrator";
 import {
   type ConversationProfileSource,
+  type KnowledgeProfileSource,
   formatPromptProfileSnapshot,
   excludedFeedback,
   isTemporaryPreference,
@@ -88,6 +89,7 @@ import {
   normalizeProfileScopeInput,
   UserProfileError,
 } from "@savalet/profile-user";
+import { representativeFiles } from "@savalet/profile-corpus";
 import {
   executeApprovedNoteWrite,
   LOCAL_NOTES_PLUGIN_ID,
@@ -1411,25 +1413,6 @@ export async function createSavaletServer(
     }
   }
 
-  const isReadableProfileTextLike = (relPath: string, mime: string): boolean => {
-    if (
-      mime.startsWith("text/") ||
-      mime.includes("json") ||
-      mime.includes("markdown") ||
-      mime.includes("xml")
-    ) {
-      return true;
-    }
-    return /\.(md|mdx|txt|py|ts|tsx|js|jsx|rs|m|tex|bib|json|ya?ml|toml|sql|r|cpp|c|h|hpp|java|go|sh|ps1|css|html|ipynb)$/i.test(
-      relPath,
-    );
-  };
-
-  const isProfileManifestOrOverview = (relPath: string): boolean =>
-    /(^|\/)(readme\.md|package\.json|cargo\.toml|pyproject\.toml|requirements\.txt|tsconfig\.json|agents\.md)$/i.test(
-      relPath,
-    );
-
   async function recentProfileConversations(): Promise<ConversationProfileSource[]> {
     const conversations: ConversationProfileSource[] = [];
     try {
@@ -1495,93 +1478,63 @@ export async function createSavaletServer(
           ctx.viewer.visible_scopes.includes(ws.visibility),
       );
 
-      const sources: Array<{
-        workspace_id: string;
-        workspace_name: string;
-        visibility: string;
-        file_count: number;
-        sample_files: Array<{
-          rel_path: string;
-          mime: string;
-          size_bytes?: number;
-          source_updated_at?: string;
-        }>;
-        excerpts: Array<{ rel_path: string; text: string }>;
-      }> = [];
+      const sources: KnowledgeProfileSource[] = [];
 
       let totalScannedFiles = 0;
 
       for (const ws of privateWorkspaces.slice(0, 12)) {
         try {
-          const allFiles: Array<{
-            doc_id: string;
-            rel_path: string;
-            mime: string;
-            size_bytes: number;
-            source_updated_at: string | null;
-            index_state: string;
-          }> = [];
+          const scopes = workspaceScopeAliases(ws).filter(scope =>
+            !scope.startsWith("blog-public") && ctx.viewer.visible_scopes.includes(scope));
+          const usable: FileRecord[] = [];
           let reportedTotal = 0;
           const pageLimit = 200;
-          for (let offset = 0; offset < 1000; offset += pageLimit) {
+          const pages = 5;
+          for (let page = 0; page < pages; page++) {
+            // Cover the catalog, including the tail, within the same 1,000-row budget.
+            const offset = reportedTotal > pages * pageLimit
+              ? Math.round(page * (reportedTotal - pageLimit) / (pages - 1))
+              : page * pageLimit;
             const catalogRes = await options.ipc.listCatalog({
-              visible_scopes: ctx.viewer.visible_scopes,
+              visible_scopes: scopes,
               workspace_id: ws.id,
               limit: pageLimit,
               offset,
             });
             const pageFiles = Array.isArray(catalogRes.files) ? catalogRes.files : [];
             if (offset === 0) reportedTotal = catalogRes.total || pageFiles.length;
-            allFiles.push(...pageFiles);
-            if (pageFiles.length < pageLimit || allFiles.length >= reportedTotal) break;
+            // Catalog-only media are marked skipped without an error. They
+            // contribute file metadata but are never opened for excerpts.
+            usable.push(...pageFiles.filter(f => f.workspace_id === ws.id && scopes.includes(f.visibility) &&
+              (f.index_state === "indexed" || f.index_state === "pending" || (f.index_state === "skipped" && !f.error_message)) &&
+              !f.rel_path.split(/[\\/]/).some(isPreviewSensitiveFile)));
+            if (pageFiles.length < pageLimit || offset + pageFiles.length >= reportedTotal) break;
           }
 
-          const indexedItems = allFiles.filter((f) => f.index_state === "indexed");
-          const usable = indexedItems.length > 0 ? indexedItems : allFiles;
           if (usable.length === 0) continue;
           totalScannedFiles += usable.length;
 
-          const textCandidates = usable.filter((f) =>
-            isReadableProfileTextLike(f.rel_path, f.mime),
-          );
-          const pickedForExcerpt: typeof textCandidates = [];
-          const pickedIds = new Set<string>();
-          const seenDirs = new Set<string>();
-
-          for (const item of textCandidates) {
-            if (pickedForExcerpt.length >= 2) break;
-            if (isProfileManifestOrOverview(item.rel_path)) {
-              pickedForExcerpt.push(item);
-              pickedIds.add(item.doc_id);
-            }
-          }
-          const byRecency = [...textCandidates].sort((a, b) =>
-            (b.source_updated_at ?? "").localeCompare(a.source_updated_at ?? ""),
-          );
-          for (const item of byRecency) {
-            if (pickedForExcerpt.length >= 6) break;
-            if (pickedIds.has(item.doc_id)) continue;
-            const slash = item.rel_path.replace(/\\/g, "/").lastIndexOf("/");
-            const dir = slash > 0 ? item.rel_path.slice(0, slash) : ".";
-            if (seenDirs.has(dir) && pickedForExcerpt.length >= 3) continue;
-            seenDirs.add(dir);
-            pickedForExcerpt.push(item);
-            pickedIds.add(item.doc_id);
-          }
+          // Only the explicit tags in a note's front matter are used. File
+          // types and folder labels need no document reads.
+          const pickedForExcerpt = representativeFiles(usable.filter(f =>
+            f.index_state === "indexed" &&
+            (/markdown/i.test(f.mime) || /\.(?:md|mdx|markdown|txt|qmd|rmd|mdown|org|rst)$/i.test(f.rel_path))), 6);
 
           const excerpts: Array<{ rel_path: string; text: string }> = [];
           for (const sample of pickedForExcerpt) {
             try {
               const slice = await options.ipc.sliceDocument({
-                visible_scopes: ctx.viewer.visible_scopes,
+                visible_scopes: [sample.visibility],
+                workspace_id: ws.id,
                 doc_id: sample.doc_id,
                 start_line: 1,
                 end_line: 40,
               });
-              const sliceText =
-                typeof slice?.evidence?.text === "string" ? slice.evidence.text : "";
-              if (sliceText.trim().length > 0) {
-                excerpts.push({ rel_path: sample.rel_path, text: sliceText.slice(0, 700) });
+              const e = slice?.evidence;
+              if (e?.doc_id === sample.doc_id && e.visibility === sample.visibility &&
+                  e.locator?.workspace_id === ws.id && e.content_version === sample.content_hash &&
+                  e.source_type !== "web" && typeof e.text === "string" && e.text.trim()) {
+                excerpts.push({ rel_path: sample.rel_path, text: e.text.slice(0, 700) });
               }
             } catch {
               // 单文档切片失败不阻断其余目录归纳。
@@ -4074,8 +4027,10 @@ export async function createSavaletServer(
           return sendJson(res, 200, { id: body.value.id, mark: body.value.mark });
         }
       } else if (req.method !== "GET") return sendMethodNotAllowed(res, "GET, POST");
-      const profile = await services.profile_user?.listEntries(ownerContext({}, ""), { status: "active" });
-      return sendJson(res, 200, discovery.view(interestWeights(profile ?? [])));
+      const profile = discovery.shouldUseInterests()
+        ? await services.profile_user?.listEntries(ownerContext({}, ""), { scope: "global", status: "active" })
+        : undefined;
+      return sendJson(res, 200, discovery.view(profile && interestWeights(profile)));
     }
     if (path === "/api/admin/desktop/shell") return handleDesktopShell(req, res);
     if (path.startsWith("/api/admin/desktop/update/")) {
@@ -5567,6 +5522,38 @@ export async function createSavaletServer(
       return;
     }
 
+    if (path === "/api/admin/profile/scenarios") {
+      if (req.method !== "GET" && req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      const service = services.profile_user;
+      if (!service?.listScenarios || !service.manageScenario) return sendFailure(res, 503, "PROFILE_SERVICE_UNAVAILABLE");
+      const ctx = ownerContext({}, "");
+      const action = req.method === "GET" ? "profile.user.read" : "profile.user.write";
+      const target = { scope: "global", action: "profile_scenarios" };
+      const decision = evaluatePolicy(ctx, action, target);
+      activeAudit.record(ctx, action, target, decision);
+      if (!decision.allowed) return sendFailure(res, 403, decision.reason_code);
+      try {
+        if (req.method === "GET") return sendJson(res, 200, { scenarios: await service.listScenarios(ctx) });
+        const body = await readJsonBody(req, 8192);
+        if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        const { action, scope, label, keywords } = body.value;
+        if ((action !== "create" && action !== "update" && action !== "delete") ||
+          (action !== "create" && (typeof scope !== "string" || !DOMAIN_SCOPE_RE.test(scope))) ||
+          (action !== "delete" && (typeof label !== "string" || (keywords !== undefined &&
+            (!Array.isArray(keywords) || !keywords.every(k => typeof k === "string")))))) {
+          return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        }
+        const scenarios = await service.manageScenario(ctx, body.value as unknown as import("@savalet/profile-user").ScenarioChange);
+        invalidateSessionProfileCache(OWNER_USER_ID);
+        return sendJson(res, 200, { scenarios });
+      } catch (error) {
+        if (error instanceof UserProfileError && error.code === "VALIDATION_ERROR") {
+          return sendFailure(res, 400, error.code, { message: error.message });
+        }
+        return sendFailure(res, 500, "PROFILE_SCENARIO_FAILED");
+      }
+    }
+
     if (path === "/api/admin/profile") {
       const service = services.profile_user;
       if (!service) {
@@ -5905,6 +5892,7 @@ export async function createSavaletServer(
       try {
         const exported = await service.exportProfile(ctx, {
           scope_filter: scopeFilter,
+          all_domains: requested.length === 0,
           include_drafts: includeDrafts,
         });
         sendJson(res, 200, exported);

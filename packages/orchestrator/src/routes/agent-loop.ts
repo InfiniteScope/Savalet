@@ -14,9 +14,10 @@ import {
   type ToolCall,
   type ToolResult,
   type UserProfileCategory,
+  type UserProfileEntry,
 } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
-import { parsePersonalStatement } from "@savalet/profile-user";
+import { getDomainShortLabel, isDomainScope, parsePersonalStatement } from "@savalet/profile-user";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import {
   ToolRuntime,
@@ -60,6 +61,11 @@ import type { OrchestratorDeps, RouteOutcome } from "../types.ts";
 
 const USER_PROFILE_REMEMBER_TOOL = "user_profile.remember";
 const VALID_CATEGORIES: ReadonlySet<string> = new Set<string>(USER_PROFILE_CATEGORIES);
+
+function preferenceConfirmation(entry: UserProfileEntry): string {
+  const scope = entry.scope === "global" ? "全局" : isDomainScope(entry.scope) ? getDomainShortLabel(entry.scope) : "仅当前工作区";
+  return `已记住你的${entry.label || "偏好"}（${scope}）。${entry.value}`;
+}
 
 function collectToolEvidence(
   result: ToolResult,
@@ -319,9 +325,7 @@ export async function handleAgentLoop(
       const saved = await saveExplicitUserPreference(ctx, deps);
       if (saved.ok) {
         return {
-          text: directPreference
-            ? `已记住你的${saved.entry.label}（${saved.entry.scope === "global" ? "全局" : saved.entry.scope === "domain:casual_chat" ? "日常闲聊" : "仅当前工作区"}）。${saved.entry.value}`
-            : `已记录到局部用户画像（作用域 ${saved.entry.scope}，状态 ${saved.entry.status}）：[${saved.entry.category}] ${saved.entry.key} = ${saved.entry.value}`,
+          text: preferenceConfirmation(saved.entry),
           evidence_ids: [],
           content_version: `user-profile:${saved.entry.entry_id}`,
           warnings,
@@ -899,7 +903,7 @@ export async function handleAgentLoop(
     if (fallbackSaved.ok) {
       explicitSaved = true;
       if (!completed || finalText.length === 0) {
-        finalText = `已记录到局部用户画像（作用域 ${fallbackSaved.entry.scope}，状态 ${fallbackSaved.entry.status}）：[${fallbackSaved.entry.category}] ${fallbackSaved.entry.key} = ${fallbackSaved.entry.value}`;
+        finalText = preferenceConfirmation(fallbackSaved.entry);
         completed = true;
       }
     }

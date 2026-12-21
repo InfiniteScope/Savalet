@@ -198,6 +198,42 @@ test("a failed generation releases its snapshot so the next reader can retry", a
   assert.equal(llm.callCount, 2);
 });
 
+test("corpus observations need sampled text, not a filename or an invented citation", async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const files = [
+    { ...FILES[0]!, rel_path: "花圃/春季记录.md" },
+    { ...FILES[1]!, rel_path: "花圃/夏季记录.md", index_state: "pending" as const },
+  ];
+  const ipc = createMockSavaletdClient({ files, evidences: [
+    { ...EVIDENCES[0]!, title: "春季记录", text: "三月 播种\n四月 移栽" },
+  ] });
+  const originalSlice = ipc.sliceDocument;
+  ipc.sliceDocument = async params => {
+    if (params.doc_id === "d_b") throw new Error("no extract");
+    return originalSlice(params);
+  };
+  const llm = new MockLlmGateway({ handler: () => ({ text: JSON.stringify({
+    summary: "花圃的季节记录",
+    themes: [
+      { name: "四季花圃", evidence_doc_ids: ["d_a", "d_b"] },
+      { name: "开源", evidence_doc_ids: ["d_unknown"] },
+    ],
+    style_observations: [
+      { claim: "按月列出活动", evidence_doc_ids: ["d_a", "d_b"] },
+      { claim: "擅长编程", evidence_doc_ids: ["d_b"] },
+      { claim: "用户偏好写博客", evidence_doc_ids: [] },
+    ],
+  }) }) });
+  const service = createCorpusProfileService({ ipc, llm, data_dir: dataDir });
+  const profile = await service.getOrCompile(guestCtx(), "ws_blog", "blog-public");
+  assert.deepEqual(profile?.themes.map(t => t.name), ["四季花圃"]);
+  assert.deepEqual(profile?.style_observations, [{ claim: "按月列出活动", evidence_doc_ids: ["d_a"] }]);
+  const prompt = llm.calls[0]!.envelope.stable_prefix.join("\n");
+  assert.match(prompt, /不要推断收藏者/);
+  assert.doesNotMatch(prompt, /工程风格|至少提炼|正文\/代码/);
+});
+
 test("corpus profile uses fingerprint cache and makes zero extra model calls", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "savalet-corpus-"));
   try {

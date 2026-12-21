@@ -17,7 +17,9 @@ import { SlidingWindowRateLimiter } from "@savalet/policy-core";
 import { ToolRuntime } from "@savalet/tool-runtime";
 import { buildTemporalVersionCue, buildWorkspaceSkeletonSnippet, enrichEvidenceTimestamps } from "./temporal-context.ts";
 import { inspectSmallScope, localFactQuestion } from "./local-facts.ts";
-import { formatEvidenceForPrompt } from "./shared.ts";
+import { buildHarnessInstructionRules, formatEvidenceForPrompt } from "./shared.ts";
+import { conversationInstruction } from "./dialogue.ts";
+import { publicSearchTopics } from "./web-intent.ts";
 import {
   buildSearchQuery,
   buildSystemRules,
@@ -1539,6 +1541,8 @@ test("explicit remember instruction writes active explicit user_profile entry vi
     userProfile,
   });
   assert.equal(noLlmAnswer.route, "AGENT_LOOP");
+  assert.match(noLlmAnswer.text, /仅当前工作区/);
+  assert.doesNotMatch(noLlmAnswer.text, /response_conciseness|ws:notes|undefined/);
   assert.equal(upserted.length, 1);
   assert.equal(upserted[0]?.origin, "explicit");
   assert.equal(upserted[0]?.scope, "ws:notes");
@@ -2241,6 +2245,18 @@ test("low and medium reasoning effort apply distinct guidance and gateway option
   }
 });
 
+test("language selection and follow-ups do not impose a concise tone on everyone", () => {
+  for (const output_language of ["zh", "en"] as const) {
+    const instructions = [
+      ...buildSystemRules("owner"),
+      ...buildHarnessInstructionRules({ output_language, tone: "deep" }),
+      conversationInstruction("follow_up"),
+    ].join("\n");
+    assert.match(instructions, /深度剖析/);
+    assert.doesNotMatch(instructions, /默认两三句|默认简短|自然简洁|concise English/);
+  }
+});
+
 test("buildSystemRules toggles between natural conversation rules and strict grounding rules", () => {
   const naturalOwner = buildSystemRules("owner", { strict_grounding: false }).join("\n");
   const strictOwner = buildSystemRules("owner", { strict_grounding: true }).join("\n");
@@ -2791,6 +2807,17 @@ test("web capability comes from actual provider availability without a classifie
   }
   assert.equal(llm.calls.length, 0);
   assert.equal(searches, 0);
+});
+
+test("mentions of models and agents do not by themselves redirect to AI recommendations", () => {
+  for (const message of [
+    "我最近很喜欢拼装小模型。",
+    "推荐几个适合新手的小模型，拼装简单一点？",
+    "Travel agent 最近的新动态有哪些？",
+    "最近智能体工程有了新进展，我挺开心的。",
+  ]) {
+    assert.equal(publicSearchTopics({ ...ownerCtx(message), location: { kind: "local" } }), undefined, message);
+  }
 });
 
 test("public freshness search sends minimal terms, refuses stale fallback, respects local-only intent", async () => {

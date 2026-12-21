@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type { DiscoveryAction, DiscoverySource, DiscoveryState } from "@savalet/contracts";
-import { inputTopics } from "../lib/discover.ts";
+import { availableSuggestions, inputTopics } from "../lib/discover.ts";
 import { CheckIcon, CloseIcon, PlusIcon } from "./icons.tsx";
 
 export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
@@ -11,7 +11,7 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
   const [custom, setCustom] = useState("");
   const [show, setShow] = useState(state.show_suggestions);
   const [daily, setDaily] = useState(state.daily && state.issue !== "disabled");
-  const [sources, setSources] = useState<DiscoverySource[]>(state.configured ? state.sources : ["arxiv", "hackernews"]);
+  const [sources, setSources] = useState<DiscoverySource[]>(state.sources);
   const field = useRef<HTMLInputElement>(null);
   const next = inputTopics(topics, custom);
   const error = next.length > 12 ? t("最多关注 12 个主题。", "Choose up to 12 topics.")
@@ -24,7 +24,7 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
     field.current?.focus();
   };
   const remove = (name: string) => setTopics(topics.filter(s => s !== name));
-  const suggested = state.suggestions.filter(name => !next.includes(name));
+  const suggested = availableSuggestions(state.suggestions, next);
   return <form className="discover-form" onSubmit={event => {
     event.preventDefault();
     if (!busy && !error) onSave({ action: "settings", sources, topics: next, daily: daily && !!sources.length, show_suggestions: show });
@@ -47,8 +47,11 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
           {name}
         </button>)}
       </div>
-      <p>{!sources.length ? t("保存后暂停更新，保留收藏与隐藏记录。", "Updates will pause. Saved and hidden items are kept.")
-        : t("Hacker News 收录首页外链，可直接阅读原文或打开讨论。", "Hacker News lists front-page links and discussions.")}</p>
+      <p>{sources.length
+        ? t("只更新你选中的来源。取消订阅后仍可查看收藏。", "Only selected sources refresh. Saved items remain available when you unsubscribe.")
+        : state.sources.length
+          ? t("保存后暂停更新，保留收藏与隐藏记录。", "Updates will pause. Saved and hidden items are kept.")
+          : t("选择想读的来源。也可以先保存主题，稍后再订阅。", "Choose what to read, or save topics now and subscribe later.")}</p>
     </fieldset>
     <fieldset disabled={busy}>
       <div className="discover-bar">
@@ -80,10 +83,11 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
           <PlusIcon width={15} height={15}/>{t("添加", "Add")}</button>
       </div>
       {error && <p role="alert">{error}</p>}
-      <p>{t("留空可读全部。用 | 将中英文关键词合为一个主题，如 数据库 | database | SQLite。",
-        "Leave blank to see everything. Combine aliases with |, e.g. databases | SQL | SQLite.")}</p>
+      <p>{t("留空可浏览所选来源的全部内容。用 | 合并同一主题的不同写法，例如 摄影 | photography。",
+        "Leave blank to browse all selected sources. Group alternate names with |, such as photography | 摄影.")}</p>
       <label><input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)}/>
-        {t("参考已确认的兴趣推荐主题", "Suggest topics from confirmed interests")}</label>
+        {t("用已确认的兴趣建议主题、调整排序", "Suggest and rank topics using confirmed interests")}</label>
+      {show && !!suggested.length && <p>{t("点选后加入关注主题。保存后生效。", "Select a suggestion to add it to your topics, then save.")}</p>}
       {show && !!suggested.length && <div className="discover-options">{suggested.map(name =>
         <button type="button" className="v2-btn-pill" key={name} disabled={next.length >= 12}
           onClick={() => setTopics(inputTopics(topics, name))}><PlusIcon width={14} height={14}/>{name}</button>)}</div>}

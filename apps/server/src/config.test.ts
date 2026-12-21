@@ -94,6 +94,9 @@ test("environment overrides server and IPC without touching the file", () => {
 
 test("deployment mode defaults to local and can be overridden by config or env", () => {
   const defaults = normalizeAppConfig({}, {});
+  assert.equal(defaults.server.public_site_base_url, "");
+  const withBlog = normalizeAppConfig({ server: { public_site_base_url: "https://example.org/notes/" } }, {});
+  assert.equal(withBlog.server.public_site_base_url, "https://example.org/notes");
   assert.equal(defaults.deployment.mode, "local");
   assert.equal(defaults.deployment.session_ttl_hours, 168);
   assert.equal(defaults.deployment.cookie_secure, "auto");
@@ -164,8 +167,11 @@ test("repo example config parses with the expected safe defaults", () => {
   assert.equal(config.plugins["blog-public"], undefined);
   assert.equal(config.embedding.provider, "hashing");
   assert.equal(config.plugins["local-notes"]?.enabled, true);
-  assert.equal(config.llm.fast_model, "deepseek-flash");
-  assert.equal(config.llm.main_model, "deepseek-v4-pro");
+  assert.equal(config.llm.base_url, "");
+  assert.equal(config.llm.fast_model, "");
+  assert.equal(config.llm.main_model, "");
+  assert.equal(config.embedding.base_url, "");
+  assert.equal(config.embedding.model, "");
 });
 
 test("findConfigPath prefers local config and rejects missing explicit paths", () => {

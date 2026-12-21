@@ -6,6 +6,7 @@ import {
 } from "../lib/profile-browser.ts";
 import { ApiError } from "../lib/api.ts";
 import { manualPreference, newManualKey, type PreferenceForm } from "../lib/manual-profile.ts";
+import { ScenarioManager, useScenarios } from "./ProfileScenarios.tsx";
 import "./ProfileView.css";
 import { Markdown } from "./Markdown.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -89,50 +90,50 @@ const CATEGORIES: readonly CategorySpec[] = [
     id: "terminology",
     label: "术语与简称",
     en: "Terms & aliases",
-    placeholderEn: "DSH means DeepSeekHarness",
-    placeholder: "如：DSH 指 DeepSeekHarness",
+    placeholderEn: "HQ means head office",
+    placeholder: "如：周报指每周进度记录",
   },
   {
     id: "domain_context",
     label: "专业语境",
     en: "Background",
-    placeholderEn: "I know electronics. Use circuits as analogies for new concepts.",
-    placeholder: "如：提到技术术语时默认按计算机 / 电子信息语境理解，跳过基础科普",
+    placeholderEn: "I'm new to this field. Explain unfamiliar terms as they come up.",
+    placeholder: "如：我刚入门，遇到不常见的术语请顺手解释一下",
   },
   {
     id: "communication",
     label: "回答风格",
     en: "Answer style",
-    placeholderEn: "When explaining a concept, start with a familiar example, then introduce the formula.",
-    placeholder: "比如，讲新概念时先举个生活中的例子，再解释公式。",
+    placeholderEn: "Give me one example when introducing a new idea.",
+    placeholder: "比如，讲新概念时先举个生活中的例子。",
   },
   {
     id: "coding_style",
     label: "工程习惯",
     en: "Coding habits",
-    placeholderEn: "Use TypeScript for new examples and follow the project’s existing conventions.",
-    placeholder: "如：代码示例优先 TypeScript / Rust，保持小模块清晰边界",
+    placeholderEn: "Include a short runnable example.",
+    placeholder: "如：给出一段能直接运行的示例",
   },
   {
     id: "interest",
     label: "关注领域",
     en: "Interests",
-    placeholderEn: "I follow research on local knowledge bases and information retrieval.",
-    placeholder: "如：本地知识工程、AI Agent 编排与数学建模",
+    placeholderEn: "I enjoy reading about how cities change.",
+    placeholder: "如：我喜欢读关于城市变迁的故事",
   },
   {
     id: "workflow",
     label: "工作流",
     en: "Workflow",
-    placeholderEn: "Before editing code, describe what will change. Afterwards, tell me what you tested.",
-    placeholder: "如：修改代码前先列出影响面与验证步骤",
+    placeholderEn: "After a meeting, list decisions and follow-up tasks separately.",
+    placeholder: "如：整理会议记录时，把决定和待办事项分开写",
   },
   {
     id: "constraint",
     label: "硬性边界",
     en: "Boundaries",
     placeholderEn: "When editing my notes, keep direct quotes unchanged.",
-    placeholder: "如：禁止编造不存在的 API、文件路径或测试数据",
+    placeholder: "如：改稿时保留引文原貌",
   },
 ];
 
@@ -153,7 +154,6 @@ interface PresetTemplate {
   aliasFrom?: string;
   aliasTo?: string;
   value: string;
-  scope?: string;
   starter?: boolean;
 }
 
@@ -162,17 +162,17 @@ function preferenceExamples(en: boolean): PresetTemplate[] {
     {
       category: "communication", starter: true,
       chipLabel: en ? "Explaining concepts" : "怎么讲概念",
-      value: en ? "When explaining a new concept, start with an everyday example. Explain the formula after I get the idea."
-        : "讲新概念时，先用生活中的例子讲清直觉，再推公式。",
+      value: en ? "When explaining a new concept, start with an everyday example."
+        : "讲新概念时，先用生活中的例子讲清楚。",
     },
     {
       category: "domain_context", starter: true,
-      chipLabel: en ? "My background" : "我熟悉的领域",
-      value: en ? "I know electronics. When introducing a new topic, use circuits for analogies where they fit."
-        : "我熟悉电子电路。讲陌生领域的知识时，有合适的地方可以用电路打比方。",
+      chipLabel: en ? "My background" : "我的基础",
+      value: en ? "I'm new to the topic. Explain unfamiliar terms as they come up."
+        : "我是初学者，遇到不常见的术语请顺手解释一下。",
     },
     {
-      category: "constraint", starter: true, scope: "domain:writing",
+      category: "constraint", starter: true,
       chipLabel: en ? "Editing boundaries" : "改稿时要保留什么",
       value: en ? "When editing my drafts, keep my voice and examples. Don't add experiences I haven't described."
         : "帮我改稿时，保留我的语气和原来的例子，不要替我编个人经历。",
@@ -190,63 +190,37 @@ function preferenceExamples(en: boolean): PresetTemplate[] {
         : "比较几个方案时，先告诉我你推荐哪个，再用表格列出取舍。",
     },
     {
-      category: "terminology", chipLabel: "DSH → DeepSeekHarness",
-      aliasFrom: "DSH", aliasTo: "DeepSeekHarness", value: "",
+      category: "terminology", chipLabel: en ? "HQ → head office" : "周报 → 每周进度记录",
+      aliasFrom: en ? "HQ" : "周报", aliasTo: en ? "head office" : "每周进度记录", value: "",
     },
     {
-      category: "terminology", chipLabel: "SV → Savalet",
-      aliasFrom: "SV", aliasTo: "Savalet", value: "",
-    },
-    {
-      category: "domain_context",
-      chipLabel: en ? "Computing & electronics" : "默认计算机/电子信息语境",
-      value: en ? "Interpret technical terms in the context of computing and electronics unless I say otherwise."
-        : "没有特别说明时，默认按计算机与电子信息工程的语境理解术语。",
-    },
-    {
-      category: "coding_style", scope: "domain:open_source",
+      category: "coding_style",
       chipLabel: en ? "Code examples" : "代码示例",
-      value: en ? "Use TypeScript for standalone examples. When editing an existing project, follow its conventions."
-        : "单独举例时我喜欢看 TypeScript，修改现有项目时沿用项目的语言和风格。",
+      value: en ? "Include a runnable example that follows the project's conventions."
+        : "给代码示例时，沿用现有项目的写法，让我能直接运行。",
     },
     {
       category: "interest",
       chipLabel: en ? "Research interests" : "最近关注的方向",
-      value: en ? "I follow research on knowledge retrieval, especially how to evaluate the quality of citations."
-        : "我关注知识库检索，尤其想了解怎么评估引用是否真的支持结论。",
+      value: en ? "I enjoy reading about the history of cities and how neighborhoods change."
+        : "我最近在了解城市历史，尤其想读老街区的变迁故事。",
     },
   ];
 }
 
-interface DomainSpec {
-  scope: string;
-  label: string;
-  en: string;
-}
-
-const SCENARIO_DOMAINS: readonly DomainSpec[] = [
-  { scope: "global", label: "全局通用", en: "All tasks" },
-  { scope: "domain:open_source", label: "开源与工程", en: "Open source & engineering" },
-  { scope: "domain:math_modeling", label: "数学建模与科研", en: "Modeling & research" },
-  { scope: "domain:ai_agent", label: "AI 与 Agent", en: "AI & agents" },
-  { scope: "domain:design_ui", label: "界面与设计", en: "UI & design" },
-  { scope: "domain:writing", label: "写作与笔记", en: "Writing & notes" },
-  { scope: "domain:casual_chat", label: "日常闲聊", en: "Casual chat" },
-];
-
 const LEGACY_KEY_TITLES: Record<string, string> = {
-  primary_domains: "核心关注方向",
+  primary_domains: "资料主题",
   knowledge_domains: "知识库主题",
   recent_focus: "近期重心",
   dialogue_focus: "高频对话主题",
-  tech_stack: "主力技术栈",
+  tech_stack: "代码中的语言与工具",
   modeling_tooling: "建模与科研工具",
   ui_engineering: "前端与可视化栈",
   preferred_languages: "偏好语言",
   preferred_language: "偏好语言",
   coding_conventions: "编码规范",
   code_example_style: "代码示例风格",
-  knowledge_workflow: "知识沉淀习惯",
+  knowledge_workflow: "资料格式",
   document_formats: "常用资料载体",
   collaboration_pattern: "AI 协作方式",
   communication_style: "沟通风格",
@@ -555,31 +529,33 @@ export function ProfileView({
   const observationCount = observations.length;
   const sourceFilter = sources.has(source) ? source : "";
 
+  const scenes = useScenarios(entries);
+  const [sceneTarget, setSceneTarget] = useState<"manage" | "add" | "edit" | null>(null);
   const scopeOptions = useMemo(() => {
-    const seen = new Set<string>();
-    const options: Array<{ value: string; label: string }> = [];
-    for (const d of SCENARIO_DOMAINS) {
-      seen.add(d.scope);
-      options.push({ value: d.scope, label: en ? d.en : d.label });
+    const seen = new Set(["global"]);
+    const options = [{ value: "global", label: en ? "All tasks" : "全局通用" }];
+    for (const scene of scenes.items) {
+      seen.add(scene.scope);
+      options.push({ value: scene.scope, label: scene.label });
     }
     for (const ws of workspaces) {
       const vis = ws.visibility;
-      if (!vis || vis.startsWith("blog-public") || ws.id.startsWith("ws_blog") || seen.has(vis)) {
+      if (!vis?.startsWith("ws:") || seen.has(vis)) {
         continue;
       }
       seen.add(vis);
       options.push({ value: vis, label: `${en ? "Workspace" : "工作区"} · ${ws.name}` });
     }
     for (const entry of entries) {
-      if (!seen.has(entry.scope) && !entry.scope.startsWith("blog-public")) {
+      if (!seen.has(entry.scope) && entry.status !== "rejected" && entry.scope.startsWith("domain:")) {
         seen.add(entry.scope);
-        const label = entry.scope.replace(/^domain:/, "").replace(/^ws:/, en ? "Workspace · " : "工作区 · ");
+        const label = /^domain:s_[a-f0-9]{32}$/.test(entry.scope) ? (en ? "Custom scenario" : "自定义场景") : entry.scope.slice(7).replaceAll("_", " ");
         options.push({ value: entry.scope, label });
       }
     }
     return options;
-  }, [workspaces, entries, en]);
-  const scopeLabel = (scope: string) => scopeOptions.find(option => option.value === scope)?.label ?? scope;
+  }, [workspaces, entries, en, scenes.items]);
+  const scopeLabel = (scope: string) => scopeOptions.find(option => option.value === scope)?.label ?? (scope.startsWith("domain:") ? text("历史场景", "Previous scenario") : scope);
 
   const filtering = Boolean(searchQuery.trim() || selectedScope !== "all" || sourceFilter || categoryFilter);
   const filtered = useMemo(() => {
@@ -681,7 +657,7 @@ export function ProfileView({
     if (hasText && !exampleSelected) return;
     changeForm({
       category: preset.category,
-      scope: scopePicked ? formScope : (selectedScope === "all" && preset.scope) || defaultScope,
+      scope: formScope,
       ...(preset.category === "terminology"
         ? { aliasFrom: preset.aliasFrom ?? "", aliasTo: preset.aliasTo ?? "" }
         : { value: preset.value }),
@@ -865,13 +841,14 @@ export function ProfileView({
           className="select-input prof-compact-select"
           aria-label={en ? "Applies to" : "选择生效场景"}
           value={editScope}
-          onChange={(e) => setEditScope(e.target.value)}
+          onChange={(e) => e.target.value === "new" ? setSceneTarget("edit") : setEditScope(e.target.value)}
         >
           {scopeOptions.map((opt) => (
             <option key={opt.value} value={opt.value}>
               {opt.label}
             </option>
           ))}
+          <option value="new">{text("＋ 新建场景", "＋ New scenario")}</option>
         </select>
       </div>
 
@@ -882,7 +859,7 @@ export function ProfileView({
             className="text-input"
             aria-label={text("简称或别称", "Alias")}
             value={editAliasFrom}
-            placeholder={text("简称，如 DSH", "Alias, e.g. DSH")}
+            placeholder={text("简称，如周报", "Alias, e.g. HQ")}
             maxLength={40}
             onChange={(e) => setEditAliasFrom(e.target.value)}
           />
@@ -894,7 +871,7 @@ export function ProfileView({
             className="text-input"
             aria-label={text("全称或含义", "Meaning")}
             value={editAliasTo}
-            placeholder={text("全称或含义，如 DeepSeekHarness", "Meaning, e.g. DeepSeekHarness")}
+            placeholder={text("全称或含义，如每周进度记录", "Meaning, e.g. head office")}
             maxLength={120}
             onChange={(e) => setEditAliasTo(e.target.value)}
           />
@@ -1083,6 +1060,24 @@ export function ProfileView({
 
   return (
     <div className="v2-subview prof-view">
+      {sceneTarget && canManage && <ScenarioManager scenarios={scenes.items} en={en}
+        initial={sceneTarget === "manage" ? scenes.items.find(s => s.scope === selectedScope) : undefined}
+        onClose={() => setSceneTarget(null)}
+        onSave={(next, selected, removed) => {
+          scenes.replace(next);
+          onCloseExportPreview?.();
+          if (removed) {
+            if (removed === selectedScope) handleScopeSelect("all");
+            if (removed === formScope) changeForm({ scope: "" });
+            if (removed === editScope) setEditScope("global");
+          } else if (selected && (sceneTarget === "add" || (sceneTarget === "manage" &&
+              !hasText && !editingId && !scenes.items.some(s => s.scope === selected)))) {
+            if (sceneTarget === "manage") openComposerForCategory();
+            setScopePicked(true);
+            changeForm({ scope: selected });
+          } else if (selected && sceneTarget === "edit") setEditScope(selected);
+          setSceneTarget(null);
+        }} />}
       <div className="v2-stage-header prof-stage-header">
         <div className="v2-stage-header-left prof-stage-left">
           <h1 className="v2-stage-title">{en ? "Profile" : "用户画像"}</h1>
@@ -1113,6 +1108,12 @@ export function ProfileView({
                 <span>{en ? "Add preference" : "添加偏好"}</span>
               </button>
 
+              <button type="button" className="ghost-btn prof-btn-sm prof-scenes-open"
+                title={text("管理场景", "Manage scenarios")} aria-label={text("管理场景", "Manage scenarios")}
+                onClick={() => setSceneTarget("manage")}>
+                <SlidersIcon width={14} height={14} />
+                <span>{text("管理场景", "Scenarios")}</span>
+              </button>
               {onSynthesizeFromKnowledge ? (
                 <div className="v2-pop-wrap">
                   <div className="prof-split-group">
@@ -1383,6 +1384,7 @@ export function ProfileView({
                     </select>
                   </div>
                 )}
+                {scenes.failed && <span role="alert">{text("场景暂未加载，重新打开画像可重试。", "Reopen Profile to reload scenarios.")}</span>}
                 {filtering && (
                   <div className="prof-filter-summary">
                     <span role="status">{text("筛选结果", "Matches")} · {filtered.length}</span>
@@ -1495,12 +1497,12 @@ export function ProfileView({
                     {form.category === "terminology" ? (
                       <div className="prof-alias-inputs">
                         <input type="text" className="text-input" maxLength={40}
-                          placeholder={en ? "Alias, e.g. DSH" : "简称 / 别称（如 DSH）"}
+                          placeholder={en ? "Alias, e.g. HQ" : "简称 / 别称（如周报）"}
                           aria-label={en ? "Alias" : "简称或别称"} value={form.aliasFrom}
                           onChange={e => changeForm({ aliasFrom: e.target.value })} />
                         <span className="prof-alias-arrow" aria-hidden="true">→</span>
                         <input type="text" className="text-input" maxLength={120}
-                          placeholder={en ? "Meaning, e.g. DeepSeekHarness" : "全称 / 含义（如 DeepSeekHarness）"}
+                          placeholder={en ? "Meaning, e.g. head office" : "全称 / 含义（如每周进度记录）"}
                           aria-label={en ? "Meaning" : "全称或含义"} value={form.aliasTo}
                           onChange={e => changeForm({ aliasTo: e.target.value })} />
                       </div>
@@ -1549,10 +1551,12 @@ export function ProfileView({
                           <select className="select-input prof-compact-select"
                             aria-label={en ? "Applies to" : "生效场景"} value={formScope}
                             onChange={e => {
+                              if (e.target.value === "new") return setSceneTarget("add");
                               setScopePicked(true);
                               changeForm({ scope: e.target.value });
                             }}>
                             {scopeOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                            <option value="new">{text("＋ 新建场景", "＋ New scenario")}</option>
                           </select>
                         </label>
                       </div>

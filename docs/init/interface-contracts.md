@@ -199,12 +199,19 @@ visibility: blog-public
 
 ## 7. 局部用户画像 `UserProfileEntry` 与导出 `UserProfileExport`
 
+### 个人场景
+
+- 主人通过 `GET /api/admin/profile/scenarios` 读取自己的场景，返回 `{scenarios:[{scope,label,keywords,custom}]}`。列表包含手动建立的场景和仍有生效项或待审项的既有范围。工作区单独按权限列出。
+- `POST` 到同一路径时，`create` 接收 `label` 和可选的 `keywords` 数组，`update` 还要传原 `scope`，省略关键词则保留原值。`delete` 只接收场景标识。每次请求都要在正文带上 `action`。返回更新后的场景列表。服务端生成稳定的 `domain:s_<32位十六进制>`，改名不换 ID。删除前需移走生效项和待审项。
+- 场景设置与偏好共用一份带版本锁的本地文档。旧文档没有 `scenarios` 时默认为空。核心仅持久化整个文档，不增加 IPC 方法。导出只附带选中条目对应的 `scenario_labels`，不传匹配关键词。显式指定工作区时只包含全局与获准的工作区，不隐含其他场景。未指定范围的完整导出保留所有场景。
+- 自动匹配只考虑本人已生效的场景。先按名称和关键词做字面匹配，优先更长的匹配项，同长度跨场景冲突时不选。旧范围仍可按任务类型识别，用户自定义后以新设置为准。场景不授予文档访问权限。
+
 ### `UserProfileEntry`
 
 ```yaml
 entry_id: up_01H...
 user_id: local_owner
-scope: ws:savalet                # global | ws:<workspace_id>
+scope: ws:savalet                # global | domain:<id> | ws:<workspace_id>
 category: coding_style           # communication | coding_style | interest | workflow | constraint
 key: response_conciseness
 value: 技术讨论优先直接给出模块化目录结构与取舍对比
@@ -501,7 +508,7 @@ can_logout: true
 # ContextBriefRequest
 query: Tarjan 算法缩点实现与我的编码偏好
 workspace_id: ws_local_notes     # 可选，受服务端 allowed_scopes 约束
-domain: ai_agent                 # 可选，按领域筛选偏好
+domain: global                   # 可选，指定 global 或已知场景 ID。省略时按问题匹配
 include_profile: true            # 默认 true（仅返回 active 条目，且 guest 永远为空）
 max_evidence: 5                  # 上限 10，默认 5
 max_chars: 6000                  # 返回上下文总字符预算，上限 24000，默认 6000

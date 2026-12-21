@@ -258,10 +258,10 @@ export async function handleDirectQuery(
         for (const evidence of matched) {
           if (!uniqueDocs.has(evidence.doc_id)) uniqueDocs.set(evidence.doc_id, evidence);
         }
-        const articles = [...uniqueDocs.values()];
-        if (articles.length > 0) {
+        const documents = [...uniqueDocs.values()];
+        if (documents.length > 0) {
           warnings.push("TAG_FILTER_USES_LEXICAL_SEARCH");
-          const lines = articles.map((evidence) => {
+          const lines = documents.map((evidence) => {
             const relPath =
               typeof evidence.locator?.path === "string" && evidence.locator.path.length > 0
                 ? evidence.locator.path
@@ -274,13 +274,13 @@ export async function handleDirectQuery(
           });
           const summaries = reviewEvidenceSummaries({
             route: "DIRECT_QUERY",
-            claimed_evidence_ids: articles.map((evidence) => evidence.evidence_id),
-            collected_evidence: articles,
+            claimed_evidence_ids: documents.map((evidence) => evidence.evidence_id),
+            collected_evidence: documents,
             visible_scopes: scopes,
           });
           return {
             text: redactText(
-              `标签「${tag}」相关文章（按词法检索，共 ${articles.length} 篇）：\n${lines.join("\n")}`,
+              `与「${tag}」相关的资料（按关键词检索，共 ${documents.length} 份）：\n${lines.join("\n")}`,
             ),
             evidence_ids: [],
             ...(summaries.length > 0 ? { evidences: summaries } : {}),

@@ -11,7 +11,8 @@ import { Discovery, searchRecentPosts, parseBlogFeed, parseArxiv, parseRecent, i
 import { createSavaletServer, normalizeAppConfig } from "./index.ts";
 
 const config = { enabled: true, timeout_ms: 4000, max_response_bytes: 524288, block_private_networks: true };
-const settings = { action: "settings", topics: ["强化学习", "Agent 工程"], daily: false };
+const legacySettings = { action: "settings", topics: ["强化学习", "Agent 工程"], daily: false };
+const settings = { ...legacySettings, sources: ["arxiv"] };
 function entry(id: string, title: string) {
   return `<entry><id>http://arxiv.org/abs/${id}</id><title>${title}</title>
     <summary>Machine learning</summary><author><name>Example</name></author></entry>`;
@@ -34,6 +35,60 @@ test("interest suggestions exclude unreviewed, scoped and mined preferences", ()
   const p = { origin: "explicit", scope: "global", category: "interest", status: "active", value: "强化学习" };
   assert.deepEqual(suggestedTopics([p, { ...p, status: "draft", value: "推理" },
     { ...p, scope: "private", value: "大模型" }, { ...p, origin: "inferred", value: "Agent 工程" }]), ["强化学习"]);
+});
+
+test("personal topics keep their meaning across disciplines, without seeding related technologies", () => {
+  const personal = { origin: "explicit", scope: "global", category: "interest", status: "active" };
+  const topics = ["网络文学", "陶瓷修复、推理小说", "我喜欢水彩画。", "Botany", "ＢＯＴＡＮＹ", "Coffee roasting"];
+  assert.deepEqual(suggestedTopics(topics.map(value => ({ ...personal, value }))),
+    ["网络文学", "陶瓷修复", "推理小说", "水彩画", "Botany", "Coffee roasting"]);
+  const value = "我长期关注园艺、古典乐。";
+  const confirmed = { ...personal, ...parseInterestStatement(value), origin: "inferred", evidence: { excerpt: value } };
+  assert.deepEqual(suggestedTopics([confirmed]), ["园艺", "古典乐"]);
+  assert.deepEqual(suggestedTopics([{ ...confirmed, evidence: { excerpt: "其他话题" } }, { ...confirmed, key: "mined" }]), []);
+  const rejected = ["我不再关注园艺", "同事喜欢古典乐", "我关注哪些主题？", "客户说喜欢咖啡", "请你查一下风景摄影",
+    "我的手机号是15555555555", "我最近在关注密码和密钥", "I am not interested in music", "陶艺，暂时不要推荐音乐"];
+  assert.deepEqual(suggestedTopics(rejected.map(value => ({ ...personal, value }))), []);
+  for (const text of ["我最近关注朋友喜欢的陶艺", "我最近关注手机号码15555555555", "我对谁说过这句话？"]) {
+    assert.equal(parseInterestStatement(text), null, text);
+  }
+});
+
+test("topic-only settings never subscribe, preserve choices and do not silently re-enable suggestions", async () => {
+  let calls = 0;
+  const d = new Discovery(config, undefined, async () => { calls++; return feed; });
+  const topics = { action: "settings", topics: ["园艺"], daily: false };
+  const interests = new Map([["水彩画", 3]]);
+  assert.deepEqual(d.view(interests).sources, []);
+  assert.deepEqual(d.view(interests).topics, []);
+  assert.equal(d.update({ ...topics, daily: true }), false);
+  assert.ok(d.update({ ...topics, blogs: false }));
+  assert.deepEqual(d.view().sources, []);
+  assert.ok(d.update({ ...topics, show_suggestions: false }));
+  await d.refresh();
+  assert.equal(calls, 0);
+  assert.ok(d.update({ ...topics, sources: ["go"] }));
+  assert.ok(d.update({ ...topics, topics: [] }));
+  assert.deepEqual(d.view(interests).sources, ["go"]);
+  assert.deepEqual(d.view(interests).suggestions, []);
+  assert.ok(d.update({ ...topics, sources: [] }));
+  await d.refresh();
+  assert.equal(calls, 0);
+  d.close();
+});
+
+test("pausing a source mid-refresh prevents extra fallback requests and stale daily counts", async () => {
+  const pages: string[] = [];
+  const d = new Discovery(config, undefined, async (_cfg, page) => { pages.push(page); return "<feed/>"; });
+  assert.ok(d.update({ ...settings, daily: true }));
+  const load = d.refresh();
+  assert.ok(d.update({ ...settings, sources: [] }));
+  await load;
+  assert.deepEqual(pages, ["atom"]);
+  assert.deepEqual(d.summary(), { daily: false, count: 0 });
+  assert.equal(d.view().checked_at, null);
+  assert.equal(d.view().issue, null);
+  d.close();
 });
 
 test("owner chat → draft → review → local recap and Discovery, with no automatic subscription", async t => {
@@ -70,6 +125,15 @@ test("owner chat → draft → review → local recap and Discovery, with no aut
   assert.deepEqual(discovered.suggestions, ["强化学习", "Agent 工程"]);
   assert.deepEqual(discovered.topics, []);
   assert.equal(discovered.daily, false);
+  const reads = t.mock.method(profile, "listEntries");
+  const options = { action: "settings", topics: [], sources: [], daily: false };
+  assert.deepEqual((await api("admin/discovery", { ...options, show_suggestions: false })).suggestions, []);
+  assert.deepEqual((await api("admin/discovery")).suggestions, []);
+  assert.equal(reads.mock.callCount(), 0);
+  assert.deepEqual((await api("admin/discovery", { ...options, show_suggestions: true })).suggestions, discovered.suggestions);
+  assert.equal(reads.mock.callCount(), 1);
+  assert.deepEqual(reads.mock.calls[0]?.arguments[1], { scope: "global", status: "active" });
+  reads.mock.restore();
   assert.match((await chat("请记住：我对上下文工程感兴趣。")).answer.text, /已记住/);
   assert.equal(llm.callCount, 1);
   assert.equal(searches, 0);
@@ -101,7 +165,7 @@ test("manual by default, coalesces refresh, preserves feedback across restart", 
   let calls = 0;
   const d = new Discovery(config, file, async () => { calls++; return feed; });
   d.start();
-  assert.equal(d.update({ ...settings, daily: true, topics: [] }), false);
+  assert.equal(d.update({ ...settings, daily: true, sources: [], topics: [] }), false);
   assert.ok(d.update(settings));
   assert.equal(calls, 0);
   await Promise.all([d.refresh(), d.refresh()]);
@@ -230,7 +294,7 @@ test("subscription is opt-in, isolates source outages and summarizes a stored ar
   await discovery.refresh();
   assert.equal(feeds, 0);
   assert.equal(discovery.update({ ...settings, blogs: "true" }), false);
-  discovery.update({ ...settings, blogs: true });
+  discovery.update({ ...legacySettings, blogs: true });
   await discovery.refresh();
   assert.equal(feeds, 3);
   assert.deepEqual(discovery.view().unavailable_sources, ["Cloudflare", "GitHub"]);
@@ -254,7 +318,7 @@ test("subscription is opt-in, isolates source outages and summarizes a stored ar
   assert.equal(data.text.length, 16000);
   assert.deepEqual(Object.keys(data).sort(), ["text", "title"]);
   discovery.update({ action: "mark", id: article.id, mark: "saved" });
-  discovery.update({ ...settings, blogs: false });
+  discovery.update({ ...legacySettings, blogs: false });
   assert.equal(discovery.view().papers.find(p => p.blog)?.mark, "saved");
   discovery.close();
 });
@@ -298,6 +362,25 @@ test("public news fallback filters by topic and date and tolerates partial feed 
 
 const hnFeed = '<rss><channel><item><title>Show HN: SQL and storage</title><link>https://example.org/engineering/storage</link>' +
   '<comments>https://news.ycombinator.com/item?id=4321</comments><description>Comments</description></item></channel></rss>';
+
+test("ranking treats papers and stories alike and only weights interests in the chosen subscriptions", async () => {
+  const d = new Discovery(config, undefined, async () => "<feed>" +
+    entry("2612.12341", "Painting and botany") + entry("2612.12342", "Painting and music") + "</feed>",
+    async (cfg, source) => fetchBlogDocument(cfg, source, undefined, {
+      dns_lookup: async () => ["8.8.8.8"],
+      fetch_impl: async () => new Response(hnFeed.replace("SQL and storage", "Painting")
+        .replace("<comments>", "<pubDate>2026-01-01</pubDate><comments>"), { headers: { "Content-Type": "application/rss+xml" } }),
+    }));
+  assert.ok(d.update({ ...settings, sources: ["arxiv", "hackernews"], topics: ["Painting"] }));
+  await d.refresh();
+  const interests = new Map([["Botany", 3]]);
+  assert.deepEqual(d.view(interests).papers.map(p => p.title), ["Show HN: Painting", "Painting and music", "Painting and botany"]);
+  assert.ok(d.update({ ...settings, topics: ["植物学 | botany", "音乐 | music"] }));
+  assert.equal(d.view(interests).papers[0]?.title, "Painting and botany");
+  assert.ok(d.update({ ...settings, topics: ["植物学 | botany", "音乐 | music"], show_suggestions: false }));
+  assert.equal(d.view(interests).papers[0]?.title, "Painting and music");
+  d.close();
+});
 
 test("HN offers only external stories with a separate discussion, never a server-side article fetch", async () => {
   const [post] = parseBlogFeed("hackernews", hnFeed);
@@ -360,7 +443,7 @@ test("legacy blogs subscribe only to existing sources, saved aliases and cleared
   const root = mkdtempSync(join(tmpdir(), "digest-sources-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "discovery.json");
-  writeFileSync(file, JSON.stringify({ ...settings, items: parseArxiv(feed), marks: {}, blogs: true }));
+  writeFileSync(file, JSON.stringify({ ...legacySettings, items: parseArxiv(feed), marks: {}, blogs: true }));
   const d = new Discovery(config, file);
   assert.deepEqual(d.view().sources, ["arxiv", "huggingface", "cloudflare", "github"]);
   assert.ok(d.update({ ...settings, topics: ["智能体 | Agents", "智能体 | agents"], sources: ["arxiv"], show_suggestions: false }));

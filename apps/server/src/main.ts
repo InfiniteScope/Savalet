@@ -14,7 +14,11 @@ const USAGE = `Savalet HTTP + SSE 网关
   SAVALET_SERVER_PORT      监听端口（默认 8787）
   SAVALET_IPC_ENDPOINT     savaletd Local IPC 地址
   SAVALET_OWNER_TOKEN      本地主人管理接口 Token（必需才能开启管理接口）
+  SAVALET_LLM_BASE_URL     OpenAI-compatible 接口地址
+  SAVALET_LLM_MODEL        模型 ID（也可分设 SAVALET_LLM_FAST_MODEL 和 SAVALET_LLM_MAIN_MODEL）
   SAVALET_LLM_API_KEY      OpenAI-compatible 模型 Key
+  SAVALET_EMBED_BASE_URL   向量模型服务地址
+  SAVALET_EMBED_MODEL      向量模型 ID
   SAVALET_EMBED_API_KEY    向量模型服务的 API Key`;
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {

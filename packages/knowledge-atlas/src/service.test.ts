@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createMockSavaletdClient, type Evidence, type FileRecord } from "@savalet/contracts";
 import type { LlmGateway } from "@savalet/llm-gateway";
 import { createKnowledgeAtlasService, type AtlasPartitionContext } from "./index.ts";
+import { buildFeatureFromSlice } from "./extract.ts";
+import { buildDeterministicSemanticDomains } from "./taxonomy.ts";
 
 function makeFile(overrides: Partial<FileRecord> & { doc_id: string; rel_path: string }): FileRecord {
   const docId = overrides.doc_id;
@@ -80,6 +82,59 @@ function sampleFixture() {
 
   return { files, evidences, partitions };
 }
+
+test("automatic domains use the library's own evidence rather than guessed fields of expertise", () => {
+  const make = (doc_id: string, rel_path: string, text: string | null = null) =>
+    buildFeatureFromSlice(makeFile({ doc_id, rel_path }), "home", "家庭资料", text);
+  const domains = buildDeterministicSemanticDomains([
+    make("recipe", "菜谱/主题餐设计.md", "---\ncategory: 婚宴\n---\n安全指南"),
+    make("child", "育儿/儿童安全指南.pdf"),
+    make("flower", "花盆设计.md", "# 花盆设计\n#园艺"),
+    make("tree", "tree.md", "# tree\n#园艺"),
+    make("trip", "旅行计划-住宿.pdf"),
+    make("drive", "旅行计划-行车.pdf"),
+    make("bill", "水费单.pdf"),
+    make("code", "src/main.py", "---\ntags: [python]\n---\n# 数据处理"),
+  ]);
+  const byDocument = (id: string) => domains.find((d) => d.topics.some((t) => t.doc_ids.includes(id)))?.label;
+  assert.equal(byDocument("recipe"), "婚宴");
+  assert.equal(byDocument("child"), "育儿");
+  assert.equal(byDocument("flower"), "园艺");
+  assert.equal(byDocument("tree"), "园艺");
+  assert.equal(byDocument("trip"), "旅行计划");
+  assert.equal(byDocument("drive"), "旅行计划");
+  assert.equal(byDocument("bill"), "家庭资料");
+  assert.equal(byDocument("code"), "python");
+  assert.doesNotMatch(JSON.stringify(domains), /React|SSRF|论文与报告|核心源码|图论/);
+});
+
+test("an old deterministic cache cannot restore preset domains or erase manual labels", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-atlas-migrate-"));
+  try {
+    const files = [makeFile({ doc_id: "d_child", rel_path: "育儿/儿童安全指南.pdf" })];
+    const service = createKnowledgeAtlasService({
+      ipc: createMockSavaletdClient({ files }),
+      getPartitions: () => [{ id: "home", name: "家庭", scope: "ws:notes", workspace_ids: ["ws_notes"] }],
+      data_dir: dir,
+    });
+    const options = { visible_scopes: ["ws:notes"] };
+    const graph = await service.refreshOwnerAtlas({ ...options, strategy: "full", sync_public: false });
+    const domain = graph.nodes.find((n) => n.kind === "domain")!;
+    assert.equal(domain.label, "育儿");
+    await service.patchOwnerNode({ ...options, node_id: domain.id, patch: { custom_label: "亲子活动", pinned: true } });
+    const path = join(dir, "owner-all.semantic.json");
+    const cache = JSON.parse(await readFile(path, "utf8"));
+    delete cache.heuristic_revision;
+    Object.assign(cache.domains[0], { id: "domain:security", label: "安全边界与合规", summary: "SSRF" });
+    await writeFile(path, JSON.stringify(cache));
+    const restored = await service.getOwnerAtlas(options);
+    assert.equal(restored.stats.visible_docs, 1);
+    assert.ok(restored.nodes.some((n) => n.label === "亲子活动" && n.pinned));
+    assert.doesNotMatch(JSON.stringify(restored), /安全边界与合规|SSRF/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("deterministic fallback supports semantic, structure, hybrid and single-partition views", async () => {
   const dir = await mkdtemp(join(tmpdir(), "savalet-atlas-"));

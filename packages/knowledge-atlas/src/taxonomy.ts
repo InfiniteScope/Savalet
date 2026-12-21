@@ -35,6 +35,8 @@ export interface AtlasTaxonomyDomain {
 
 export interface AtlasSemanticSnapshot {
   schema_version: "savalet.atlas_semantic_cache.v1";
+  /** 旧缓存可能包含预设的领域与摘要，只重算它的启发式部分。 */
+  heuristic_revision?: number;
   scope_key: string;
   compiler: AtlasCompilerMode;
   degraded: boolean;
@@ -53,78 +55,32 @@ const GENERIC_DIRS = new Set([
   "articles", "pages", "public", "assets", "files", "data", "misc", "other", "root",
 ]);
 
-interface DomainRule {
-  slug: string;
-  label: string;
-  summary: string;
-  patterns: RegExp[];
+/** 仅对当前请求可见的资料计数，不依赖预设领域词典。每篇资料对同一词只投一票。 */
+function countSignals(features: readonly AtlasDocFeature[], signals: (f: AtlasDocFeature) => string[]) {
+  const counts = new Map<string, number>();
+  for (const doc of features) {
+    for (const signal of new Set(signals(doc))) counts.set(signal, (counts.get(signal) ?? 0) + 1);
+  }
+  return counts;
 }
 
-const DOMAIN_RULES: readonly DomainRule[] = [
-  {
-    slug: "ai-agent",
-    label: "人工智能与 Agent",
-    summary: "大模型、检索增强（RAG）、上下文工程与智能体架构相关内容",
-    patterns: [
-      /\b(llm|rag|agent|mcp|prompt|embedding|vector|transformer|gpt|claude|deepseek|gemini|openai|anthropic|harness|token|fine-?tun|eval)\b/i,
-      /(大模型|人工智能|智能体|向量|检索增强|提示词|评测|多智能体|知识库|画像)/,
-    ],
-  },
-  {
-    slug: "algorithm",
-    label: "算法与计算机基础",
-    summary: "数据结构、图论、动态规划、竞赛题解与基础理论笔记",
-    patterns: [
-      /\b(algorithm|algo|dp|graph|tree|tarjan|dijkstra|bfs|dfs|sort|leetcode|acm|icpc|complexity|math|matrix)\b/i,
-      /(算法|数据结构|动态规划|图论|线段树|最短路|数论|题解|复杂度|概率|线性代数)/,
-    ],
-  },
-  {
-    slug: "systems-arch",
-    label: "系统架构与后端工程",
-    summary: "系统设计、并发存储、Rust/TS 工程实践、网络协议与部署架构",
-    patterns: [
-      /\b(rust|tokio|sqlite|fts5|ipc|daemon|server|backend|api|http|grpc|docker|nginx|caddy|linux|kernel|network|cache|storage|db|database|arch|architecture|microservice|distributed|compiler)\b/i,
-      /(架构|后端|系统设计|并发|守护进程|数据库|存储|索引|部署|服务端|协议|性能|编译)/,
-    ],
-  },
-  {
-    slug: "security",
-    label: "安全边界与合规",
-    summary: "访问控制、沙箱隔离、SSRF/XSS/CSP 防护、鉴权与审计体系",
-    patterns: [
-      /\b(security|auth|oauth|jwt|cookie|hmac|csp|xss|ssrf|csrf|sandbox|policy|audit|rbac|acl|encrypt|crypto|tls|privacy)\b/i,
-      /(安全|权限|鉴权|审计|边界|隔离|脱敏|防逃逸|合规|加密|红线)/,
-    ],
-  },
-  {
-    slug: "frontend-design",
-    label: "前端交互与视觉设计",
-    summary: "界面设计语言、React/WebUI 组件、可视化交互与桌面端封装",
-    patterns: [
-      /\b(react|vite|tailwind|css|html|svg|canvas|webui|ui|ux|design|layout|theme|tauri|electron|browser|frontend|component|typography)\b/i,
-      /(前端|界面|交互|视觉|设计|组件|主题|桌面端|原型|排版|图谱|可视化)/,
-    ],
-  },
-  {
-    slug: "research-papers",
-    label: "论文研读与学术资料",
-    summary: "学术论文阅读、实验记录、调研综述与方法对比",
-    patterns: [
-      /\b(paper|arxiv|survey|study|experiment|benchmark|dataset|citation|thesis|conference|icml|neurips|acl|cvpr|sigmod|osdi)\b/i,
-      /(论文|调研|综述|实验|研究|学术|基准|文献|对比|方法论)/,
-    ],
-  },
-  {
-    slug: "writing-notes",
-    label: "写作随笔与工作流",
-    summary: "博客专栏、复盘思考、项目交接与个人效率方法",
-    patterns: [
-      /\b(blog|essay|journal|diary|review|handover|roadmap|plan|workflow|productivity|guide|tutorial|readme|changelog)\b/i,
-      /(博客|随笔|复盘|思考|写作|交接|规划|指南|教程|工作流|日志|总结)/,
-    ],
-  },
-];
+function titleKeywords(feature: AtlasDocFeature): string[] {
+  const title = feature.title.toLowerCase();
+  return feature.keywords.filter((word) => title.includes(word) && !GENERIC_DIRS.has(word));
+}
+
+function commonSignal(signals: readonly string[], counts: ReadonlyMap<string, number>): string | undefined {
+  let best: string | undefined;
+  let count = 1;
+  for (const signal of signals) {
+    const hits = counts.get(signal) ?? 0;
+    if (hits > count) {
+      best = signal;
+      count = hits;
+    }
+  }
+  return best;
+}
 
 export function slugifyId(prefix: string, raw: string): string {
   const ascii = raw
@@ -137,84 +93,36 @@ export function slugifyId(prefix: string, raw: string): string {
   return readable.length >= 2 ? `${prefix}:${readable}-${hash}` : `${prefix}:${hash}`;
 }
 
-function classifyDomainHeuristic(feature: AtlasDocFeature): { slug: string; label: string; summary: string } {
-  // 1. Frontmatter category 优先（若足够具体）
-  if (feature.categories.length > 0) {
-    const cat = feature.categories[0]!;
-    if (cat.length >= 2 && cat.length <= 28) {
-      return {
-        slug: `cat-${stableShortHash(cat.toLowerCase(), 8)}`,
-        label: cat,
-        summary: `按文档元数据分类归纳的「${cat}」主题脉络`,
-      };
-    }
-  }
-
-  // 2. 语义关键词规则打分
-  const haystack = `${feature.title} ${feature.rel_path} ${feature.tags.join(" ")} ${feature.summary}`;
-  let bestRule: DomainRule | null = null;
-  let bestHits = 0;
-  for (const rule of DOMAIN_RULES) {
-    let hits = 0;
-    for (const pat of rule.patterns) {
-      const m = haystack.match(new RegExp(pat.source, `${pat.flags.replace("g", "")}g`));
-      if (m) hits += m.length;
-    }
-    if (hits > bestHits) {
-      bestHits = hits;
-      bestRule = rule;
-    }
-  }
-  if (bestRule && bestHits > 0) {
-    return { slug: bestRule.slug, label: bestRule.label, summary: bestRule.summary };
-  }
-
-  // 3. 回退到有意义的目录名或分区名
-  const meaningfulDir = feature.dir_segments.find((seg) => !GENERIC_DIRS.has(seg.toLowerCase()));
-  if (meaningfulDir) {
-    return {
-      slug: `dir-${stableShortHash(meaningfulDir.toLowerCase(), 8)}`,
-      label: meaningfulDir.slice(0, 28),
-      summary: `围绕目录「${meaningfulDir}」整理的相关文档集合`,
-    };
-  }
-  const partLabel = feature.partition_name || "通用资料";
+function classifyDomainHeuristic(
+  feature: AtlasDocFeature,
+  tagCounts: ReadonlyMap<string, number>,
+  titleCounts: ReadonlyMap<string, number>,
+): { slug: string; label: string; summary: string } {
+  // 用户写明的分类、目录与标签优先。没有这些信号时只采用多篇标题共享的关键词。
+  const category = feature.categories[0];
+  const directory = feature.dir_segments.find((seg) => !GENERIC_DIRS.has(seg.toLowerCase()));
+  const tag = commonSignal(feature.tags, tagCounts) ?? feature.tags[0];
+  const keyword = commonSignal(titleKeywords(feature), titleCounts);
+  const label = category || directory || tag || keyword || feature.partition_name || "通用资料";
+  const source = category ? "cat" : directory ? "dir" : tag ? "tag" : keyword ? "title" : "part";
   return {
-    slug: `part-${stableShortHash(partLabel.toLowerCase(), 8)}`,
-    label: partLabel.slice(0, 28),
-    summary: `来自「${partLabel}」分区的核心文档`,
+    slug: `${source}-${stableShortHash(label.toLowerCase(), 8)}`,
+    label: label.slice(0, 28),
+    summary: `与「${label.slice(0, 60)}」相关的资料`,
   };
 }
 
 function classifyTopicHeuristic(feature: AtlasDocFeature, domainLabel: string): string {
-  // 优先使用第二个分类或高信号标签
-  if (feature.categories.length > 1 && feature.categories[1]) {
-    return feature.categories[1].slice(0, 28);
-  }
-  if (feature.tags.length > 0 && feature.tags[0]) {
-    return feature.tags[0].slice(0, 28);
-  }
-  // 其次使用非泛用子目录
-  const subDir = [...feature.dir_segments]
-    .reverse()
-    .find(
-      (seg) =>
-        !GENERIC_DIRS.has(seg.toLowerCase()) &&
-        seg.toLowerCase() !== domainLabel.toLowerCase(),
-    );
-  if (subDir) return subDir.slice(0, 28);
-
-  // 其次按文档形态/文件类型归类
-  const ext = feature.rel_path.split(".").pop()?.toLowerCase() ?? "";
-  if (ext === "pdf") return "PDF 论文与报告";
-  if (ext === "docx" || ext === "pptx" || ext === "xlsx") return "办公文档与表格";
-  if (ext === "ts" || ext === "tsx" || ext === "js" || ext === "rs" || ext === "py") {
-    return "核心源码与实现";
-  }
-  if (feature.keywords.length > 0 && feature.keywords[0]) {
-    return feature.keywords[0].slice(0, 24);
-  }
-  return "综合文档";
+  const distinct = (value: string) => value.slice(0, 28).toLowerCase() !== domainLabel.toLowerCase();
+  const category = feature.categories.find(distinct);
+  const tag = feature.tags.find(distinct);
+  const subDir = [...feature.dir_segments].reverse()
+    .find((seg) => !GENERIC_DIRS.has(seg.toLowerCase()) && distinct(seg));
+  const topic = category || tag || subDir;
+  if (topic) return topic.slice(0, 28);
+  // 文件类型只能说明格式，不能推断用途（例如 PDF 也可能是发票或家谱）。
+  const ext = /\.([a-z0-9]{1,8})$/i.exec(feature.rel_path)?.[1];
+  return feature.keywords.find(distinct)?.slice(0, 24) || (ext ? `${ext.toUpperCase()} 文件` : "综合文档");
 }
 
 function topTagsForDocs(docs: readonly AtlasDocFeature[], limit = 6): string[] {
@@ -247,8 +155,10 @@ export function buildDeterministicSemanticDomains(
     { slug: string; label: string; summary: string; docs: AtlasDocFeature[] }
   >();
 
+  const tagCounts = countSignals(features, (doc) => doc.tags);
+  const titleCounts = countSignals(features, titleKeywords);
   for (const feat of features) {
-    const bucket = classifyDomainHeuristic(feat);
+    const bucket = classifyDomainHeuristic(feat, tagCounts, titleCounts);
     const mergeKey = bucket.label.trim().toLowerCase();
     const entry = domainMap.get(mergeKey) ?? {
       slug: bucket.slug,

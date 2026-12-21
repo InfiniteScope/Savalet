@@ -395,8 +395,8 @@ export async function loadOwnerProfileContext(
   const smallTalk = casual || isSmallTalkMessage(ctx.message) || isOwnerPersonalStatement(ctx);
   const available = resolveUserProfileScopeFilter(ctx);
   const baseFilter = (smallTalk || available.length > 2) && !resolveWorkspaceScope(ctx) ? ["global"] : available;
-  const activeDomain = smallTalk ? "domain:casual_chat" : inferActiveScenarioDomain(ctx);
-  const scopeFilter =
+  let activeDomain: string | null = smallTalk ? "domain:casual_chat" : inferActiveScenarioDomain(ctx);
+  let scopeFilter =
     activeDomain && !baseFilter.includes(activeDomain)
       ? [...baseFilter, activeDomain]
       : baseFilter;
@@ -407,12 +407,13 @@ export async function loadOwnerProfileContext(
   }
 
   try {
+    let labels: Record<string, string> | undefined;
     const { entries: visibleEntries, exampleHint } = await traceStep(
       deps,
       {
         tool_name: "userProfile",
         label: "读取局部画像",
-        summary: `作用域：${scopeFilter.join(" + ")}`,
+        summary: "按当前问题和工作区匹配",
         result_summary: (value) =>
           `本轮选用 ${value.entries.length} 条偏好`,
         preview: (value) =>
@@ -424,9 +425,13 @@ export async function loadOwnerProfileContext(
       async () => {
         const exported = await deps.userProfile!.exportProfile(ctx, {
           scope_filter: scopeFilter,
+          scenario_query: { text: ctx.message, fallback: activeDomain },
           include_drafts: false,
           omit_markdown: true,
         });
+        labels = exported.scenario_labels;
+        if (exported.matched_scenario) activeDomain = exported.matched_scenario;
+        scopeFilter = exported.scope_filter ?? scopeFilter;
         return selectTaskContext(exported.entries, {
           user_id: ctx.viewer.user_id, query: ctx.message, scopes: scopeFilter,
           domain: activeDomain, small_talk: smallTalk, workspaceScope: resolveWorkspaceScope(ctx), now: deps.now?.(),
@@ -440,12 +445,13 @@ export async function loadOwnerProfileContext(
 
     // 每轮先重做权限、有效期和相关性筛选，再复用同一组选中条目的渲染结果。
     const cacheKey = sessionCacheKey(ctx.viewer.user_id, ctx.session_id || "default");
-    const versionKey = buildProfileVersionKey([...scopeFilter, smallTalk ? "chat" : "full"], visibleEntries);
+    const versionKey = buildProfileVersionKey([...scopeFilter, JSON.stringify(labels ?? {}), smallTalk ? "chat" : "full"], visibleEntries);
     let cached = sessionCoreCache.get(cacheKey);
     if (!cached || cached.version_key !== versionKey) {
       const snapshot = formatPromptProfileSnapshot(visibleEntries, {
         max_chars: smallTalk ? 640 : 1600,
         active_domain: activeDomain,
+        scenario_labels: labels,
         now: deps.now?.(),
       });
       const usageRule = "使用守则：仅作个人偏好参考，当前明确要求优先。严禁强行把无关项目或兴趣拿来做类比。";

@@ -76,7 +76,7 @@ export function GuideIllustration({ scene, en, local }: { scene: GuideScene; en:
         </div>;
       case "discovery":
         return <div className="gs-mock">
-          <div className="gs-mock-heading"><BookIcon/>{t("技术博客", "Blog")}<span><StarIcon/></span></div>
+          <div className="gs-mock-heading"><BookIcon/>{t("订阅文章", "Articles")}<span><StarIcon/></span></div>
           <strong>{t("如何评估本地检索", "Evaluating local search")}</strong>
           <div className="gs-keep"><BookmarkNoteIcon/>{t("阅读笔记", "Reading notes")}<span>→</span> Markdown</div>
         </div>;

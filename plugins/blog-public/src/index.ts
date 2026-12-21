@@ -14,7 +14,7 @@ import {
 } from "@savalet/plugin-host";
 
 /**
- * InfBlog 公开博客适配插件。
+ * 公开博客适配插件。
  *
  * 安全边界：
  * - 只返回 `content/blog/` 下的公开文章，`README.md` 等非文章文件不参与最近更新排行；
@@ -23,7 +23,7 @@ import {
  */
 
 export const BLOG_PUBLIC_PLUGIN_ID = "blog-public";
-export const BLOG_PUBLIC_DEFAULT_BASE_URL = "https://infinitescope.site";
+export const BLOG_PUBLIC_DEFAULT_BASE_URL = "";
 export const BLOG_ARTICLE_PREFIX = "content/blog/";
 export const BLOG_PUBLIC_TOOLS = ["blog.search", "blog.read", "blog.recent"] as const;
 
@@ -47,7 +47,7 @@ export const blogPublicManifest: PluginManifest = {
 };
 
 export interface BlogPublicPluginOptions {
-  /** 公开站点根地址，默认 `https://infinitescope.site`。 */
+  /** 公开站点根地址。未配置时生成从 /blog/ 开始的相对链接。 */
   public_site_base_url?: string;
   /** 文章相对路径前缀，默认 `content/blog/`。 */
   article_prefixes?: readonly string[];
@@ -66,8 +66,8 @@ interface NormalizedOptions {
   maxEvidenceChars: number;
 }
 
-function normalizeOptions(options: BlogPublicPluginOptions = {}): NormalizedOptions {
-  const rawBase = (options.public_site_base_url ?? BLOG_PUBLIC_DEFAULT_BASE_URL).trim();
+function normalizeBaseUrl(rawBase: string): string {
+  if (!rawBase) return "";
   let parsed: URL;
   try {
     parsed = new URL(rawBase);
@@ -77,7 +77,14 @@ function normalizeOptions(options: BlogPublicPluginOptions = {}): NormalizedOpti
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error("public_site_base_url 只允许 http/https");
   }
-  const baseUrl = rawBase.replace(/\/+$/, "");
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("public_site_base_url 不应含有凭据、查询参数或片段");
+  }
+  return parsed.href.replace(/\/+$/, "");
+}
+
+function normalizeOptions(options: BlogPublicPluginOptions = {}): NormalizedOptions {
+  const baseUrl = normalizeBaseUrl((options.public_site_base_url ?? BLOG_PUBLIC_DEFAULT_BASE_URL).trim());
   const rawPrefixes =
     Array.isArray(options.article_prefixes) && options.article_prefixes.length > 0
       ? options.article_prefixes

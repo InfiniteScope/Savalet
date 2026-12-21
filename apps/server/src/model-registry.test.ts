@@ -6,6 +6,7 @@ import test from "node:test";
 import type { SavaletdClient } from "@savalet/contracts";
 import {
   createEmbeddingBridgeServer,
+  createLlmGateway,
   createModelRegistryStore,
   createSavaletServer,
   embeddingRuntime,
@@ -218,6 +219,75 @@ test("model discovery and chat probes never follow a service redirect", async ()
   }
   await registry.discoverModels({ protocol: "openai", base_url: "https://models.example", api_key: "test" });
   assert.deepEqual(redirects, Array(4).fill("error"));
+});
+
+test("keys alone and partial settings do not pick a service, verify a model or create a gateway", () => {
+  const env = { SAVALET_LLM_API_KEY: "test-key", SAVALET_EMBED_API_KEY: "test-key" };
+  for (const llm of [{}, { base_url: "https://models.example/v1" }, { main_model: "custom" },
+    { base_url: "https://models.example/v1", main_model: "custom", api_key_env: "OTHER_KEY" }]) {
+    const config = normalizeAppConfig({ llm, embedding: { provider: "remote_openai_compat" } }, env);
+    const registry = createModelRegistryStore({ config, env });
+    assert.equal(createLlmGateway(config, env), undefined);
+    assert.equal(registry.getRoutingSummary().configured, false);
+    assert.equal(registry.resolveLlmTarget("main"), null);
+    assert.deepEqual(registry.getSnapshot().providers, []);
+    assert.deepEqual(registry.getVerifiedLlmModels(), []);
+    assert.equal(registry.getActiveEmbeddingTarget().protocol, "disabled");
+    assert.equal(registry.getActiveRerankTarget(), null);
+  }
+});
+
+test("one explicit model serves both tiers and existing two-model YAML stays usable", () => {
+  const env = { SAVALET_LLM_API_KEY: "test-key", SAVALET_LLM_BASE_URL: "https://models.example/v1",
+    SAVALET_LLM_MODEL: "reader" };
+  const config = normalizeAppConfig({}, env);
+  const registry = createModelRegistryStore({ config, env });
+  assert.ok(createLlmGateway(config, env));
+  assert.equal(registry.getVerifiedLlmModels().length, 1);
+  assert.equal(registry.resolveLlmTarget("main")?.model, "reader");
+  assert.equal(registry.resolveLlmTarget("fast")?.model, "reader");
+  assert.equal(registry.resolveLlmTarget("fast")?.baseUrl, env.SAVALET_LLM_BASE_URL);
+  const legacy = { llm: { base_url: "https://api.deepseek.com", fast_model: "deepseek-flash",
+    main_model: "deepseek-v4-pro", api_key_env: "PROVIDER_KEY" } };
+  const local = { PROVIDER_KEY: "provider-key" };
+  const old = createModelRegistryStore({ config: normalizeAppConfig(legacy, local), env: local });
+  assert.equal(old.resolveLlmTarget("main")?.apiKey, "provider-key");
+  assert.equal(old.resolveLlmTarget("main")?.model, "deepseek-v4-pro");
+  assert.equal(old.resolveLlmTarget("fast")?.model, "deepseek-flash");
+  const overrides = { ...local, SAVALET_LLM_FAST_MODEL: "model-a", SAVALET_LLM_MAIN_MODEL: "model.a" };
+  const replaced = createModelRegistryStore({ config: normalizeAppConfig(legacy, overrides), env: overrides });
+  assert.equal(replaced.resolveLlmTarget("fast")?.model, "model-a");
+  assert.equal(replaced.resolveLlmTarget("main")?.model, "model.a");
+});
+
+test("reloading uses current environment models and retains tested user settings", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-env-models-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file_path = join(dir, "models.json");
+  const create = (env: Record<string, string>) => createModelRegistryStore({
+    file_path, config: normalizeAppConfig({}, env), env, fetch_impl: createFakeMultiUpstreamFetch([]),
+  });
+  const env = { SAVALET_LLM_BASE_URL: "https://example.org/v1", SAVALET_LLM_MODEL: "reader",
+    SAVALET_LLM_API_KEY: "old-env-key", SAVALET_EMBED_PROVIDER: "remote_openai_compat",
+    SAVALET_EMBED_BASE_URL: "https://example.org/v1/embeddings", SAVALET_EMBED_MODEL: "vectors",
+    SAVALET_EMBED_API_KEY: "env-vector-key" };
+  const initial = create(env);
+  const model = initial.getVerifiedLlmModels()[0]!;
+  initial.patchLlmModel(model.id, { favorite: true });
+  const manual = await initial.saveLlmModel({ protocol: "openai", model_id: "manual",
+    base_url: "https://manual.example/v1", api_key: "manual-key" });
+  assert.doesNotMatch(readFileSync(file_path, "utf8"), /old-env-key|env-vector-key/);
+  const rotated = create({ ...env, SAVALET_LLM_API_KEY: "rotated" });
+  assert.equal(rotated.getVerifiedLlmModels().find(m => m.id === model.id)?.favorite, true);
+  assert.equal(rotated.resolvePinnedLlmTarget(model.id)?.apiKey, "rotated");
+  const stale = JSON.parse(readFileSync(file_path, "utf8"));
+  stale.providers.find((p: { source: string }) => p.source === "env_default").api_key = "stale";
+  writeFileSync(file_path, JSON.stringify(stale));
+  const cleared = create({ SAVALET_LLM_API_KEY: "incomplete" });
+  assert.equal(cleared.resolvePinnedLlmTarget(model.id), null);
+  assert.equal(cleared.resolveLlmTarget("fast")?.apiKey, "manual-key");
+  assert.equal(cleared.resolvePinnedLlmTarget(manual.id)?.model, "manual");
+  assert.equal(cleared.getSnapshot().providers.length, 1);
 });
 
 test("disabled and hashing providers use no external URL, credentials or upstream requests", async (t) => {

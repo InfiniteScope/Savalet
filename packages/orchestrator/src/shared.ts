@@ -47,9 +47,9 @@ export function buildHarnessInstructionRules(config?: HarnessRuntimeConfig): str
   }
 
   if (config.output_language === "zh") {
-    lines.push("输出语言偏好：除非用户明确要求外语，否则统一使用自然简洁的简体中文作答（保留专有英文术语与代码标识）。");
+    lines.push("输出语言偏好：除非用户明确要求外语，否则使用简体中文作答（保留专有英文术语与代码标识）。");
   } else if (config.output_language === "en") {
-    lines.push("Output language preference: Respond in clear, concise English unless the user explicitly asks for another language.");
+    lines.push("Output language preference: Respond in English unless the user explicitly asks for another language.");
   }
 
   if (config.citation_density === "strict") {

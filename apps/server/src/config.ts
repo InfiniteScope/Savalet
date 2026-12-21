@@ -165,9 +165,6 @@ export interface LoadedAppConfig {
   source_path: string | null;
 }
 
-const DEFAULT_PUBLIC_BASE_URL = "https://infinitescope.site";
-const DEFAULT_FAST_MODEL = "deepseek-flash";
-const DEFAULT_MAIN_MODEL = "deepseek-v4-pro";
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const ALLOWED_DEPTHS: readonly ProcessingDepth[] = [
   "catalog-only",
@@ -660,10 +657,12 @@ export function normalizeAppConfig(
   const host = stringOf(env.SAVALET_SERVER_HOST ?? serverRaw.host, "127.0.0.1");
   const endpoint = stringOf(env.SAVALET_IPC_ENDPOINT ?? ipcRaw.endpoint, "http://127.0.0.1:8788");
   requireHttpUrl(endpoint, "ipc.endpoint");
-  const publicBase = requireHttpUrl(
-    stringOf(env.SAVALET_PUBLIC_BASE_URL ?? serverRaw.public_site_base_url, DEFAULT_PUBLIC_BASE_URL),
-    "server.public_site_base_url",
-  );
+  const publicBase = stringOf(env.SAVALET_PUBLIC_BASE_URL ?? serverRaw.public_site_base_url, "");
+  const llmBase = stringOf(env.SAVALET_LLM_BASE_URL ?? llmRaw.base_url, "");
+  const singleModel = stringOf(env.SAVALET_LLM_MODEL, "");
+  const fast = stringOf(env.SAVALET_LLM_FAST_MODEL, singleModel || stringOf(llmRaw.fast_model, ""));
+  const main = stringOf(env.SAVALET_LLM_MAIN_MODEL, singleModel || stringOf(llmRaw.main_model, ""));
+  const embedBase = stringOf(env.SAVALET_EMBED_BASE_URL ?? embedRaw.base_url, "");
   const guestRaw = recordOf(serverRaw.guest_rate_limit);
 
   const deploymentMode = normalizeDeploymentMode(
@@ -705,7 +704,7 @@ export function normalizeAppConfig(
         requests_per_minute: integerOf(guestRaw.requests_per_minute, 20, 1, 10_000),
         daily_token_budget: integerOf(guestRaw.daily_token_budget, 200_000, 0, 2_000_000_000),
       },
-      public_site_base_url: publicBase,
+      public_site_base_url: publicBase ? requireHttpUrl(publicBase, "server.public_site_base_url") : "",
     },
     ipc: {
       transport:
@@ -720,25 +719,16 @@ export function normalizeAppConfig(
     },
     workspaces,
     llm: {
-      base_url: requireHttpUrl(
-        stringOf(env.SAVALET_LLM_BASE_URL ?? llmRaw.base_url, "https://api.openai.com/v1"),
-        "llm.base_url",
-      ),
+      base_url: llmBase ? requireHttpUrl(llmBase, "llm.base_url") : "",
       api_key_env: stringOf(llmRaw.api_key_env, "SAVALET_LLM_API_KEY"),
-      fast_model: stringOf(llmRaw.fast_model, DEFAULT_FAST_MODEL),
-      main_model: stringOf(llmRaw.main_model, DEFAULT_MAIN_MODEL),
+      fast_model: fast || main,
+      main_model: main || fast,
       prompt_cache_stable_prefix: booleanOf(llmRaw.prompt_cache_stable_prefix, true),
     },
     embedding: {
       provider: normalizeEmbeddingProvider(env.SAVALET_EMBED_PROVIDER ?? embedRaw.provider),
-      model: stringOf(env.SAVALET_EMBED_MODEL ?? embedRaw.model, "embedding-3"),
-      base_url: requireHttpUrl(
-        stringOf(
-          env.SAVALET_EMBED_BASE_URL ?? embedRaw.base_url,
-          "https://open.bigmodel.cn/api/paas/v4/embeddings",
-        ),
-        "embedding.base_url",
-      ),
+      model: stringOf(env.SAVALET_EMBED_MODEL ?? embedRaw.model, ""),
+      base_url: embedBase ? requireHttpUrl(embedBase, "embedding.base_url") : "",
       api_key_env: stringOf(embedRaw.api_key_env, "SAVALET_EMBED_API_KEY"),
       dimensions: integerOf(embedRaw.dimensions, 1024, 1, 8192),
       bridge_endpoint: requireLoopbackHttpUrl(
@@ -890,13 +880,24 @@ export function readOwnerToken(
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+/** 旧版环境配置与模型注册表共用同一启用条件，不根据密钥猜测服务商或模型。 */
+export function configuredLlm(
+  config: SavaletAppConfig,
+  env: Record<string, string | undefined>,
+) {
+  const { api_key_env, base_url, fast_model, main_model } = config.llm;
+  const apiKey = env[api_key_env]?.trim();
+  if (!apiKey || !base_url || !(fast_model || main_model)) return null;
+  return { baseUrl: base_url, apiKey, fastModel: fast_model || main_model, mainModel: main_model || fast_model };
+}
+
 /** Embedding API Key 只从环境变量读取，绝不写入配置文件或返回给客户端。 */
 export function readEmbedApiKey(
   config: SavaletAppConfig,
   env: Record<string, string | undefined> = process.env,
 ): string | null {
   const name = config.embedding.api_key_env;
-  const value = env[name] ?? env.SAVALET_EMBED_API_KEY;
+  const value = env[name];
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 

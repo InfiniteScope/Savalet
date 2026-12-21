@@ -285,7 +285,6 @@ export {
 } from "./storage-stats.ts";
 
 export {
-  CONTEXT_PACK_DOMAINS,
   CONTEXT_PACK_SCHEMA_VERSION,
   ContextPackError,
   compileContextPack,

@@ -1,4 +1,4 @@
-import { topicTerms, translationTitle } from "@savalet/contracts/discovery";
+import { topicKey, topicTerms, translationTitle } from "@savalet/contracts/discovery";
 import type { DiscoveryEntry, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
 
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
@@ -6,10 +6,15 @@ const normalize = (s: string) => s.normalize("NFKC").toLowerCase().trim().replac
 export function inputTopics(existing: string[], raw: string) {
   const terms = new Map<string, string>();
   for (const item of [...existing, ...raw.split(/[,，、;\n；]+/)]) {
-    const topic = item.trim().replace(/\s+/g, " ");
-    if (topic && !terms.has(normalize(topic))) terms.set(normalize(topic), topic);
+    const topic = item.trim().replace(/\s+/g, " ").replaceAll("｜", "|");
+    if (topic && !terms.has(topicKey(topic))) terms.set(topicKey(topic), topic);
   }
   return [...terms.values()];
+}
+
+export function availableSuggestions(suggestions: string[], topics: string[]) {
+  const selected = new Set(topics.flatMap(topic => topic.split("|").map(topicKey)));
+  return suggestions.filter(name => !selected.has(topicKey(name)));
 }
 
 export type ReadingTab = "recommended" | "all" | "saved" | "hidden";

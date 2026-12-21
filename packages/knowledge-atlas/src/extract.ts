@@ -173,7 +173,7 @@ export function extractKeywords(text: string, limit = 10): string[] {
 }
 
 function extractInlineHashTags(text: string): string[] {
-  const matches = text.match(/(?:^|\s)#([A-Za-z0-9\u4e00-\u9fa5_-]{2,24})\b/g) ?? [];
+  const matches = text.match(/(?:^|\s)#[\p{L}\p{N}_-]{2,24}(?![\p{L}\p{N}_-])/gu) ?? [];
   const out: string[] = [];
   for (const m of matches) {
     const norm = normalizeTag(m);

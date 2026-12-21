@@ -395,17 +395,19 @@ export async function loadProfileMarkdown(
   try {
     const exported = await options.profile_user.exportProfile(ctx, {
       scope_filter: scopeFilter,
+      ...(allowTaskContext ? { scenario_query: { text: query, fallback: domain } } : {}),
       include_drafts: false,
       omit_markdown: true,
     });
+    if (exported.matched_scenario) domain = exported.matched_scenario;
     const task = {
-      user_id: ctx.viewer.user_id, query, scopes: scopeFilter, domain, now: Date.parse(ctx.received_at),
+      user_id: ctx.viewer.user_id, query, scopes: exported.scope_filter ?? scopeFilter, domain, now: Date.parse(ctx.received_at),
       workspaceScope: workspaceId ? workspace : undefined,
       small_talk: domain === "domain:casual_chat", allowTaskContext,
     };
     const { entries, exampleHint } = await selectTaskContext(exported.entries, task,
       options.retrieval?.preference_embedding_enabled === false ? null : options.profile_embedding);
-    const result = formatTaskBrief(entries, budget, exampleHint);
+    const result = formatTaskBrief(entries, budget, exampleHint, exported.scenario_labels);
     return { ...result, text: redactText(result.text) };
   } catch {
     // 画像不可用时退化：仍然返回证据，不让整次打包失败。

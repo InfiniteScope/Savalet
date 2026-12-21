@@ -6,23 +6,24 @@ import type { DiscoveryMark, DiscoveryPaper, DiscoverySource, DiscoveryState, Us
 import { BLOG_FEEDS, fetchArxivAbstract, fetchArxivFeed, fetchBlogDocument, htmlToMarkdown, type BlogSource, type WebToolsConfig } from "@savalet/web-tools";
 import type { LlmGateway } from "@savalet/llm-gateway";
 import { redactText } from "@savalet/policy-core";
-import { isCurrentInterest, parseInterestStatement } from "@savalet/profile-user";
-import { discoveryAliases as aliases, matchesDiscoveryTopic as matches, translationTitle } from "@savalet/contracts/discovery";
+import { confirmedInterestTopics } from "@savalet/profile-user";
+import { discoveryTopicMatcher, topicKey, topicLabel, translationTitle } from "@savalet/contracts/discovery";
 
 // 只在本地对显式订阅做排序。只接受可从原话复现的已确认兴趣或手动条目。
 export function interestWeights(profile: UserProfileEntry[], now = Date.now()): Map<string, number> {
   const weights = new Map<string, number>();
+  const names = new Map<string, string>();
   for (const e of profile) {
-    if (e.status !== "active" || e.scope !== "global" || e.category !== "interest" || !isCurrentInterest(e, now)) continue;
-    const statement = parseInterestStatement(e.value);
-    if (e.origin !== "explicit" && (!statement || statement.key !== e.key || e.evidence?.excerpt !== e.value)) continue;
-    if (/(?:不再|不感兴趣|不关注|不喜欢|不要推荐|不想看|取消关注|没兴趣|not interested)/i.test(e.value)) continue;
-    const text = e.value.toLowerCase().replace(/agent\s*工程/g, "agent 工程");
+    const topics = confirmedInterestTopics(e, now);
+    if (!topics.length) continue;
     // Fade temporary interests towards the long-term baseline before expiry.
     const ageDays = Math.max(0, (now - Date.parse(e.last_seen_at ?? e.updated_at)) / 86_400_000);
     const score = e.pinned ? 3 : e.key?.startsWith("interest_recent_") ? 2 - Math.floor(ageDays) / 30 : 1;
-    for (const topic of aliases.keys()) {
-      if (matches(text, topic)) weights.set(topic, Math.max(score, weights.get(topic) ?? 0));
+    for (const topic of topics) {
+      const key = topicKey(topic);
+      const name = names.get(key) ?? topicLabel(topic);
+      names.set(key, name);
+      weights.set(name, Math.max(score, weights.get(name) ?? 0));
     }
   }
   return weights;
@@ -33,7 +34,7 @@ export function suggestedTopics(profile: UserProfileEntry[]) {
 }
 
 function orderedTopics(weights: Map<string, number>) {
-  return [...aliases.keys()].filter(t => weights.has(t)).sort((a, b) => weights.get(b)! - weights.get(a)!);
+  return [...weights.keys()].sort((a, b) => weights.get(b)! - weights.get(a)!).slice(0, 24);
 }
 
 export function parseArxiv(xml: string): DiscoveryPaper[] {
@@ -243,11 +244,23 @@ export class Discovery {
     this.state = next;
   }
 
+  shouldUseInterests() {
+    return this.state.show_suggestions !== false;
+  }
+
   view(interests = new Map<string, number>()): DiscoveryState {
-    const show_suggestions = this.state.show_suggestions !== false;
+    const show_suggestions = this.shouldUseInterests();
     const suggestions = show_suggestions ? orderedTopics(interests) : [];
     const sources = this.sources;
     const { items, marks, topics, daily, checked_at, issue } = this.state;
+    // Only boost a subscribed topic the reader chose. An unrelated interest
+    // mentioned elsewhere in a story must not change its rank.
+    const byName = new Map<string, number>();
+    if (show_suggestions) for (const [name, score] of interests) byName.set(topicKey(name), score);
+    const subscriptions = topics.map(name => ({
+      name, matches: discoveryTopicMatcher(name),
+      interest: Math.max(0, ...name.split("|").map(part => byName.get(topicKey(part)) ?? 0)),
+    }));
     // 收藏、隐藏只影响本机排序，不改写偏好和订阅。
     const terms = (title: string) => new Set(title.toLowerCase().match(/[a-z]{5,}/g) ?? []);
     const weights = new Map<string, number>();
@@ -258,33 +271,30 @@ export class Discovery {
       }
     }
     const ranked = items.map(paper => {
-      const title = paper.title.toLowerCase();
-      const text = title + " " + paper.summary.toLowerCase();
-      const hits = topics.filter(t => matches(text, t));
+      const title = paper.title.normalize("NFKC").toLowerCase();
+      const text = title + " " + paper.summary.normalize("NFKC").toLowerCase();
+      const hits = subscriptions.filter(t => t.matches(text));
       const affinity = [...terms(title)].reduce((score, w) => score + (weights.get(w) ?? 0), 0);
-      const interest = hits.length ? Math.max(0, ...suggestions.filter(t => matches(text, t)).map(t => interests.get(t)!)) : 0;
-      const score = interest + hits.length * 3 + hits.filter(t => matches(title, t)).length * 2 + Math.max(-2, Math.min(2, affinity));
-      return { ...paper, matches: hits, score, mark: marks[paper.id] ?? "none" as const };
+      const interest = Math.max(0, ...hits.map(t => t.interest));
+      const score = interest + hits.length * 3 + hits.filter(t => t.matches(title)).length * 2 + Math.max(-2, Math.min(2, affinity));
+      return { ...paper, matches: hits.map(t => t.name), score, mark: marks[paper.id] ?? "none" as const };
     }).filter(p => sources.includes(p.blog?.source ?? "arxiv") || p.mark !== "none")
       .sort((a, b) => b.score - a.score || b.published.localeCompare(a.published) || b.id.localeCompare(a.id));
     const recommended = ranked.filter(p => !topics.length || p.matches.length || p.mark !== "none");
     const other = ranked.filter(p => topics.length && !p.matches.length && p.mark === "none").map(({ score, ...p }) => p);
-    const articles = recommended.filter(p => p.blog);
-    const combined = recommended.filter(p => !p.blog);
-    const firstBlog = (articles[0]?.score ?? 0) > (combined[0]?.score ?? 0) ? 0 : 1;
-    articles.forEach((item, i) => combined.splice(i * 4 + firstBlog, 0, item));
     return { topics, daily, checked_at, suggestions, issue: this.config.enabled ? issue : "disabled",
       configured: !!this.state.sources || topics.length > 0, sources, source_options: sourceOptions, show_suggestions, other,
       blogs: sources.some(s => s !== "arxiv"), unavailable_sources: this.state.unavailable_sources ?? [],
-      papers: combined.map(({ score, ...paper }) => paper) };
+      papers: recommended.map(({ score, ...paper }) => paper) };
   }
 
   summary() {
     const { daily, checked_at, added, marks } = this.state;
     const today = checked_at && new Date(checked_at).toDateString() === new Date().toDateString();
+    const active = daily && this.config.enabled && this.sources.length > 0;
     return {
-      daily: daily && this.config.enabled,
-      count: daily && today && added ? added.filter(id => !marks[id]).length : 0,
+      daily: active,
+      count: active && today && added ? added.filter(id => !marks[id]).length : 0,
     };
   }
 
@@ -292,21 +302,22 @@ export class Discovery {
     if (input.action === "settings") {
       if (typeof input.daily !== "boolean" || !Array.isArray(input.topics) || input.topics.length > 12 ||
           input.topics.some(t => typeof t !== "string" || !t.trim() || t.length > 64 || /[\x00-\x1f]/.test(t))) return false;
-      const terms = input.topics.map(t => t.trim().replace(/\s+/g, " ")) as string[];
+      const terms = input.topics.map(t => t.trim().replace(/\s+/g, " ").replaceAll("｜", "|")) as string[];
       if (terms.some(t => !t.split("|").some(part => part.trim()))) return false;
-      const topics = [...new Map(terms.map(t => [t.toLowerCase(), t])).values()];
+      const topics = [...new Map(terms.map(t => [topicKey(t), t])).values()];
       if (input.blogs !== undefined && typeof input.blogs !== "boolean") return false;
       if (input.show_suggestions !== undefined && typeof input.show_suggestions !== "boolean") return false;
       if (input.sources !== undefined && (!Array.isArray(input.sources) || input.sources.length > sourceOptions.length ||
           !input.sources.every(validSource))) return false;
       const sources: DiscoverySource[] = Array.isArray(input.sources) ? [...new Set<DiscoverySource>(input.sources)]
-        : topics.length ? ["arxiv", ...((input.blogs ?? this.state.blogs) ? legacyBlogs : [])] : [];
+        : input.blogs === undefined ? this.sources
+        : topics.length ? [...this.sources.filter(s => s === "arxiv"), ...(input.blogs ? legacyBlogs : [])] : [];
       if (input.daily && (!sources.length || !this.config.enabled)) return false;
       const addedSource = sources.some(s => !this.sources.includes(s));
       const unavailable_sources = this.state.unavailable_sources?.filter(name =>
         sourceOptions.some(s => s.name === name && sources.includes(s.id)));
       this.commit({ ...this.state, topics, daily: input.daily, sources, added: [], unavailable_sources,
-        blogs: sources.some(s => s !== "arxiv"), show_suggestions: input.show_suggestions !== false,
+        blogs: sources.some(s => s !== "arxiv"), show_suggestions: input.show_suggestions ?? this.state.show_suggestions,
         issue: sources.includes("arxiv") ? this.state.issue : null,
         checked_at: addedSource || !sources.length ? null : this.state.checked_at });
       this.start();
@@ -344,7 +355,7 @@ export class Discovery {
       if (!due.length) return;
       await this.sync(due);
       for (const id of due) {
-        this.lastFetch.set(id, Date.now());
+        if (this.sources.includes(id)) this.lastFetch.set(id, Date.now());
         attempted.add(id);
       }
     }
@@ -369,6 +380,7 @@ export class Discovery {
         fresh = xml ? parseArxiv(xml) : [];
         if (!fresh.length) {
           for (const page of ["ai", "lg"] as const) {
+            if (this.closed || !this.sources.includes("arxiv")) break;
             fresh.push(...parseRecent(await this.load(this.config, page)));
           }
         }
@@ -380,7 +392,7 @@ export class Discovery {
     const results = await articles;
     const unavailable_sources = (this.state.unavailable_sources ?? []).filter(name =>
       !sources.some(source => BLOG_FEEDS[source].name === name));
-    if (this.closed) return;
+    if (this.closed || !selected.some(source => this.sources.includes(source))) return;
     if (!this.sources.includes("arxiv")) { fresh = []; issue = null; }
     results.forEach((result, index) => {
       if (!this.sources.includes(sources[index]!)) return;
@@ -393,8 +405,10 @@ export class Discovery {
     const { items, marks } = this.state;
     const pool = new Map(items.map(p => [p.id, p]));
     const added = new Set<string>();
+    const subscriptions = this.state.topics.map(discoveryTopicMatcher);
     for (const paper of fresh) {
-      if (!pool.has(paper.id) && (!this.state.topics.length || this.state.topics.some(t => matches((paper.title + " " + paper.summary).toLowerCase(), t)))) {
+      const text = (paper.title + " " + paper.summary).normalize("NFKC").toLowerCase();
+      if (!pool.has(paper.id) && (!subscriptions.length || subscriptions.some(matches => matches(text)))) {
         added.add(paper.id);
       }
       const previous = pool.get(paper.id);
@@ -479,7 +493,7 @@ export class Discovery {
 
   start() {
     clearInterval(this.timer);
-    if (this.closed || !this.config.enabled || !this.state.daily) return;
+    if (this.closed || !this.config.enabled || !this.state.daily || !this.sources.length) return;
     const tick = () => {
       const last = this.state.checked_at;
       if (!last || new Date(last).toDateString() !== new Date().toDateString()) {

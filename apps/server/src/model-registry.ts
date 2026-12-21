@@ -12,7 +12,7 @@ import {
   type LlmProtocol,
   type LlmTargetConfig,
 } from "@savalet/llm-gateway";
-import { readEmbedApiKey, type SavaletAppConfig } from "./config.ts";
+import { configuredLlm, readEmbedApiKey, type SavaletAppConfig } from "./config.ts";
 import { requestEmbeddings } from "./embedding-upstream.ts";
 import { isLoopbackUrl, probeRerankEndpoint, type ActiveRerankTarget } from "./rerank.ts";
 
@@ -483,7 +483,7 @@ export function configuredEmbeddingTarget(
   env: Record<string, string | undefined>,
 ): ActiveEmbeddingTarget {
   const { provider, model, base_url, dimensions } = config.embedding;
-  if (provider === "disabled") {
+  if (provider === "disabled" || (provider !== "hashing" && (!base_url || !model))) {
     return { protocol: "disabled", model_id: "disabled", dimensions: 0, base_url: "", api_key: "" };
   }
   if (provider === "hashing") {
@@ -497,27 +497,28 @@ function buildSeedState(
   env: Record<string, string | undefined>,
   nowIso: string,
 ): PersistedRegistryFile {
-  const llmKey = (env[config.llm.api_key_env] ?? env.SAVALET_LLM_API_KEY ?? "").trim();
+  const llm = configuredLlm(config, env);
   const providers: StoredProvider[] = [];
   const llmModels: StoredLlmModel[] = [];
   let fastId: string | null = null;
   let mainId: string | null = null;
 
-  if (llmKey.length > 0) {
+  if (llm) {
     const providerId = "prov_env_default";
     providers.push({
       id: providerId,
-      name: inferProviderNameFromUrl(config.llm.base_url, "openai"),
+      name: inferProviderNameFromUrl(llm.baseUrl, "openai"),
       protocol: "openai",
-      base_url: config.llm.base_url,
-      api_key: llmKey,
+      base_url: llm.baseUrl,
+      api_key: llm.apiKey,
       source: "env_default",
       created_at: nowIso,
       updated_at: nowIso,
     });
-    const uniqueModelIds = [...new Set([config.llm.fast_model, config.llm.main_model].filter(Boolean))];
+    const uniqueModelIds = [...new Set([llm.fastModel, llm.mainModel])];
     for (const modelId of uniqueModelIds) {
-      const id = `llm_env_${slugify(modelId)}`;
+      const baseId = `llm_env_${slugify(modelId)}`;
+      const id = llmModels.some((item) => item.id === baseId) ? `${baseId}_main` : baseId;
       llmModels.push({
         id,
         provider_id: providerId,
@@ -533,8 +534,8 @@ function buildSeedState(
         created_at: nowIso,
         updated_at: nowIso,
       });
-      if (modelId === config.llm.fast_model) fastId = id;
-      if (modelId === config.llm.main_model) mainId = id;
+      if (modelId === llm.fastModel) fastId = id;
+      if (modelId === llm.mainModel) mainId = id;
     }
   }
 
@@ -596,7 +597,7 @@ export function createModelRegistryStore(
 
   function activeEmbedding(): StoredEmbeddingConfig {
     const saved = state.embedding;
-    if ((defaultEmbedding.protocol === "disabled" || defaultEmbedding.protocol === "local_hash") &&
+    if ((options.config.embedding.provider === "disabled" || options.config.embedding.provider === "hashing") &&
         saved.protocol !== "local_hash" && saved.protocol !== "disabled" &&
         saved.configured_provider !== options.config.embedding.provider) return defaultEmbedding;
     return saved;
@@ -632,7 +633,7 @@ export function createModelRegistryStore(
       if (!raw || raw.version !== 1 || !Array.isArray(raw.providers) || !Array.isArray(raw.llm_models)) {
         return seed;
       }
-      const providers = raw.providers.filter(
+      const savedProviders = raw.providers.filter(
         (p): p is StoredProvider =>
           Boolean(p) &&
           typeof p.id === "string" &&
@@ -640,7 +641,7 @@ export function createModelRegistryStore(
           (p.protocol === "openai" || p.protocol === "anthropic" || p.protocol === "gemini") &&
           typeof p.base_url === "string",
       );
-      const llmModels = raw.llm_models.filter(
+      const savedModels = raw.llm_models.filter(
         (m): m is StoredLlmModel =>
           Boolean(m) &&
           typeof m.id === "string" &&
@@ -674,16 +675,31 @@ export function createModelRegistryStore(
             }
           : seed.rerank!;
 
-      // 若磁盘文件没有任何模型但环境里配置了默认 Key，补入 env 默认种子，避免开箱为空。
-      if (llmModels.length === 0 && seed.llm_models.length > 0) {
-        return {
-          version: 1,
-          providers: [...seed.providers, ...providers],
-          llm_models: seed.llm_models,
-          routing: seed.routing,
-          embedding,
-          rerank,
-        };
+      // 环境项以本次启动的配置为准，旧文件里可能残留仅凭密钥生成的模型。
+      // 在设置中测试并保存过的模型与供应商标记为 user，不用环境项覆盖它们。
+      const llmModels = savedModels.filter((m) => m.source !== "env_default");
+      const providers = savedProviders.filter((p) => p.source !== "env_default" ||
+        llmModels.some((m) => m.provider_id === p.id));
+      const envProvider = seed.providers[0];
+      const provider = providers.find((p) => p.id === envProvider?.id);
+      const hasEnvEntries = llmModels.length !== savedModels.length;
+      if (envProvider && (hasEnvEntries || !llmModels.length) &&
+          (!provider || (provider.protocol === envProvider.protocol &&
+            provider.base_url === envProvider.base_url && provider.api_key === envProvider.api_key))) {
+        if (!provider) providers.push(envProvider);
+        const envOnly = !llmModels.length;
+        for (const model of seed.llm_models) {
+          if (llmModels.some((m) => m.id === model.id)) continue;
+          const old = savedModels.find((m) => m.id === model.id && m.model_id === model.model_id);
+          const sameEndpoint = old && savedProviders.some((p) => p.id === old.provider_id &&
+            p.base_url === envProvider.base_url && p.protocol === envProvider.protocol);
+          llmModels.push(sameEndpoint ? { ...model, display_name: old.display_name,
+            capabilities: old.capabilities, favorite: old.favorite } : model);
+        }
+        if (envOnly && (!hasEnvEntries || seed.llm_models.some((m) =>
+          !savedModels.some((old) => old.id === m.id && old.model_id === m.model_id)))) {
+          Object.assign(routing, seed.routing);
+        }
       }
       return { version: 1, providers, llm_models: llmModels, routing, embedding, rerank };
     } catch {
@@ -695,7 +711,13 @@ export function createModelRegistryStore(
     if (!filePath) return;
     mkdirSync(dirname(filePath), { recursive: true });
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    // 调整收藏或路由时，环境变量中的密钥不应随注册表一起落盘。
+    const persisted = {
+      ...state,
+      providers: state.providers.map((p) => p.source === "env_default" ? { ...p, api_key: "" } : p),
+      embedding: state.embedding.source === "env_default" ? { ...state.embedding, api_key: "" } : state.embedding,
+    };
+    writeFileSync(tmpPath, `${JSON.stringify(persisted, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     renameSync(tmpPath, filePath);
   }
 

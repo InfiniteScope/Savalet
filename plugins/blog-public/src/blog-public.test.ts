@@ -148,10 +148,10 @@ function makeIpc() {
   });
 }
 
-async function makeRuntime() {
+async function makeRuntime(publicSite?: string) {
   const runtime = new ToolRuntime();
   const host = new PluginHost({ tool_runtime: runtime, ipc: makeIpc() });
-  host.register(createBlogPublicPlugin());
+  host.register(createBlogPublicPlugin({ public_site_base_url: publicSite }));
   assert.equal(await host.enable("blog-public"), true);
   return { runtime, host };
 }
@@ -187,7 +187,7 @@ test("article path detection excludes README, absolute paths and non-article fil
 test("public URL mapping never exposes local absolute paths", () => {
   assert.equal(
     toPublicBlogUrl("content/blog/tarjan.md"),
-    "https://infinitescope.site/blog/tarjan",
+    "/blog/tarjan",
   );
   assert.equal(
     toPublicBlogUrl("content\\blog\\2026\\hello world.md", "https://example.test/"),
@@ -196,6 +196,18 @@ test("public URL mapping never exposes local absolute paths", () => {
   assert.equal(toPublicBlogUrl("content/blog/README.md"), null);
   assert.equal(toPublicBlogUrl("D:/blog/content/blog/a.md"), null);
   assert.equal(articleTitleFromPath("content/blog/tarjan-review.md"), "tarjan review");
+});
+
+test("blog.search respects an explicit custom origin and deployment path", async () => {
+  const { runtime } = await makeRuntime("https://example.test/notes/");
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "call_custom_search",
+    tool_name: "blog.search",
+    arguments: { query: "Tarjan" },
+  });
+  assert.equal((result.content.hits as Evidence[])[0]?.locator.url, "https://example.test/notes/blog/tarjan");
+  assert.throws(() => createBlogPublicPlugin({ public_site_base_url: "file:///tmp" }));
+  assert.throws(() => createBlogPublicPlugin({ public_site_base_url: "https://user:pass@example.org" }));
 });
 
 test("blog.search returns only public articles with mapped URLs", async () => {
@@ -209,7 +221,7 @@ test("blog.search returns only public articles with mapped URLs", async () => {
   const hits = result.content.hits as Evidence[];
   assert.equal(hits.length, 1);
   assert.equal(hits[0]?.doc_id, "doc_article");
-  assert.equal(hits[0]?.locator.url, "https://infinitescope.site/blog/tarjan");
+  assert.equal(hits[0]?.locator.url, "/blog/tarjan");
   assert.equal(hits[0]?.locator.path, "content/blog/tarjan.md");
   const serialized = JSON.stringify(result);
   assert.ok(!serialized.includes("D:\\\\"));
@@ -244,8 +256,8 @@ test("blog.recent filters README and deleted entries, sorted by source_time", as
   assert.deepEqual(
     changes.map((change) => change.url),
     [
-      "https://infinitescope.site/blog/tarjan",
-      "https://infinitescope.site/blog/backtracking",
+      "/blog/tarjan",
+      "/blog/backtracking",
     ],
   );
   assert.equal(result.content.pending_count, 0);
@@ -276,7 +288,7 @@ test("blog.read denies README and private documents, allows real articles", asyn
     arguments: { doc_id: "doc_article", start_line: 10, end_line: 42 },
   });
   assert.equal(article.status, "success");
-  assert.equal(article.content.url, "https://infinitescope.site/blog/tarjan");
+  assert.equal(article.content.url, "/blog/tarjan");
   assert.deepEqual(article.evidence_ids, ["ev_article"]);
 });
 

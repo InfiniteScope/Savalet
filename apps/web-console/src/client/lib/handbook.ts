@@ -89,8 +89,8 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
       steps: [
         t("在「用户画像」点「添加偏好」，直接写，或选个示例改成自己的话。说清什么时候用、希望怎么做、要避开什么。",
           "In Profile, choose Add preference. Write your own or edit an example. Say when it applies, what helps and what to avoid."),
-        t("核对分类和生效场景，再点「保存并生效」。只在写作时用的习惯，可以选「写作与笔记」。手写偏好会优先保留。",
-          "Check the category and scope, then choose Save and apply. Use Writing & notes for writing habits. Manual preferences take priority."),
+        t("核对分类和生效场景，再点「保存并生效」。可以在「生效场景」里新建自己的场景，用「管理场景」调整名称和匹配关键词。",
+          "Check the category and scope, then choose Save and apply. Add a scenario under Applies to and edit its name or keywords under Scenarios."),
         t("打开「待审建议」查看依据，确认、修改或拒绝。外部 Agent 提交的建议需要你审核。",
           "Check the evidence behind suggestions. Edit, approve or dismiss them. Suggestions from external agents require your review."),
         t("过时的规则可以编辑或删除。接入其他 Agent 前，先预览会交给它的简报。",
@@ -125,12 +125,12 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
   if (local) chapters.push({
     id: "discovery", label: t("发现", "Discover"),
     title: t("从一个兴趣开始追踪", "Follow a topic you care about"),
-    summary: t("在「发现」订阅主题，浏览论文和技术博客。想留住一篇文章，可以编辑摘要，连同来源一起存进知识库。",
-      "Follow topics to find papers and posts. Edit a summary and keep it in your library with a link to the source."),
+    summary: t("在「发现」选择想读的来源。想留住一篇文章，可以编辑摘要，连同来源一起存进知识库。",
+      "Pick your own sources in Discover. Edit a summary and keep it in your library with a link to the source."),
     action: t("浏览发现", "Open Discover"), destination: "discovery",
     steps: [
-      t("打开「发现」，管理主题和来源，删去不感兴趣的条目。刷新后，搜索作者或关键词。",
-        "Choose topics and sources in Discover. Remove unwanted topics, refresh, then search by author or keyword."),
+      t("先启用想看的来源，再按需添加主题。主题可以留空。刷新后可以搜索作者或关键词。",
+        "Enable the sources you want to read. Topics are optional. Refresh and search by author or keyword."),
       t("选中一篇文章。按 O 打开原文，S 收藏，T 翻译。首次离线翻译需要本机有可用语言包。",
         "Select an article. Press O for the original, S to save or T to translate. Offline translation needs a local language pack."),
       t("入库时检查标题、正文和来源，选择可写且参与索引的私人工作区及文件名，再确认保存。博客的模型总结会调用当前模型。",

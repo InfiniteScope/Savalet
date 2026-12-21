@@ -142,7 +142,10 @@ test("reprocessing the same library does not refresh a pending suggestion even a
     viewer: { user_id: "u", role: "owner", visible_scopes: ["global", "user_profile", "ws:project"] },
   } as RequestContext;
   const sources = [{ workspace_id: "project", workspace_name: "前端设计笔记", visibility: "ws:project",
-    file_count: 12, sample_files: [{ rel_path: "ui/layout.css", mime: "text/css" }],
+    file_count: 12, sample_files: [
+      { rel_path: "ui/layout.css", mime: "text/css" },
+      { rel_path: "ui/notes.md", mime: "text/markdown" },
+    ],
     excerpts: [{ rel_path: "ui/layout.css", text: "React Tailwind layout design system" }],
   }];
   const first = open();

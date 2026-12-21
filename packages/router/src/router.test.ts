@@ -37,6 +37,17 @@ function makeCtx(message: string): RequestContext {
   };
 }
 
+test("link routing uses the current web origin and never hardcodes a preferred site", () => {
+  const ctx = makeCtx("读 https://notes.example.org/blog/recipe");
+  ctx.location = { kind: "web", page_url: "https://notes.example.org/posts/" };
+  assert.equal(decideRouteByRules(ctx).needs_web, false);
+  for (const link of ["https://infinitescope.site/blog/demo", "https://notes.example.org:8443/",
+    "https://notes.example.org.other.test/", "http://notes.example.org/"]) {
+    assert.equal(decideRouteByRules({ ...ctx, message: ctx.message + " 和 " + link }).needs_web, true);
+  }
+  assert.equal(decideRouteByRules({ ...ctx, message: "读 http://localhost:8080/ 和 http://127.0.0.1/" }).needs_web, false);
+});
+
 test("owner file commands accept natural word order and quoted sentences without generating a grant", () => {
   const owner = makeCtx("");
   owner.viewer = { role: "owner", user_id: "owner", visible_scopes: ["ws:notes"] };
@@ -75,6 +86,15 @@ test("routes similar-blog queries to WEB_SEARCH", () => {
   const decision = decideRouteByRules(makeCtx("有没有类似 InfBlog 的博客？"));
   assert.equal(decision.route, "WEB_SEARCH");
   assert.equal(decision.needs_web, true);
+});
+
+test("local collections and alternatives aren't automatically treated as requests for public websites", () => {
+  for (const message of ["在我的知识库里找类似的项目", "笔记里有没有其他参考？", "还有没有其他做法？"]) {
+    assert.equal(decideRouteByRules(makeCtx(message)).needs_web, false, message);
+  }
+  assert.equal(decideRouteByRules(makeCtx("我的笔记库主要收录了什么？")).route, "CORPUS_PROFILE");
+  assert.equal(decideRouteByRules(makeCtx("这批资料的主题有哪些？")).route, "CORPUS_PROFILE");
+  assert.equal(decideRouteByRules(makeCtx("和我的笔记类似的项目，请上网查查")).needs_web, true);
 });
 
 test("deterministic rule table covers all five explicit intent families", () => {

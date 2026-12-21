@@ -332,8 +332,9 @@ impl Core {
             mode: p.mode.unwrap_or(SearchMode::Hybrid),
             top_k: (n * 2).max(6),
             adjacent_chunks: Some(0),
-            parent_child_enabled: read_json(&self.data_dir.join("rag-settings.json"))?
-                ["retrieval"]["parent_child_enabled"].as_bool(),
+            parent_child_enabled: read_json(&self.data_dir.join("rag-settings.json"))?["retrieval"]
+                ["parent_child_enabled"]
+                .as_bool(),
             rrf_vector_weight: None,
             vector_min_score: None,
             max_chunks_per_doc: Some(1),
@@ -531,6 +532,108 @@ fn conflicts_with_language(query: &str, value: &str) -> bool {
     !requested.is_empty() && !defaults.is_empty() && requested.is_disjoint(&defaults)
 }
 
+// Mirror the literal user-defined triggers in profile-user/scenarios.ts, including
+// ASCII word boundaries for abbreviations embedded in otherwise non-Latin text.
+fn scenario_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c as u32 {
+            0xff01..=0xff5e => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            _ => c,
+        })
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn scenario_match(text: &str, term: &str) -> bool {
+    static NEGATED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:不要|不谈|不聊|不涉及|不用|不考虑|别用|排除|忽略|无关|不是|\bnot|\bwithout)\s*$",
+        )
+        .unwrap()
+    });
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    !term.is_empty()
+        && text.match_indices(term).any(|(offset, _)| {
+            let left = &text[..offset];
+            let right = &text[offset + term.len()..];
+            !(word(left.as_bytes().last()) && word(term.as_bytes().first())
+                || word(right.as_bytes().first()) && word(term.as_bytes().last())
+                || NEGATED.is_match(left)
+                || right.starts_with("无关")
+                || right.starts_with("不相关"))
+        })
+}
+
+fn profile_domain<'a>(
+    store: &'a Value,
+    q: &str,
+    requested: Option<&'a str>,
+    legacy: &'a [(&str, &[&str])],
+) -> Result<&'a str, String> {
+    static SLUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_-]{2,40}$").unwrap());
+    let active = store["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e["user_id"] == "owner" && e["visibility"] == "owner-private" && e["status"] == "active"
+        })
+        .filter_map(|e| e["scope"].as_str()?.strip_prefix("domain:"))
+        .filter(|slug| SLUG.is_match(slug))
+        .collect::<HashSet<_>>();
+    if let Some(raw) = requested {
+        let slug = raw.strip_prefix("domain:").unwrap_or(raw);
+        if slug != "global" && !SLUG.is_match(slug) {
+            return Err("INVALID_ARGUMENTS".into());
+        }
+        return Ok(slug);
+    }
+
+    let mut custom = HashSet::new();
+    let mut best = 0;
+    let mut winner = "global";
+    for item in store["scenarios"].as_array().into_iter().flatten() {
+        let Some(slug) = item["scope"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("domain:"))
+        else {
+            continue;
+        };
+        if item["user_id"] != "owner" || !active.contains(slug) {
+            continue;
+        }
+        custom.insert(slug);
+        let terms = std::iter::once(&item["label"])
+            .chain(item["keywords"].as_array().into_iter().flatten());
+        for value in terms.filter_map(Value::as_str) {
+            let term = scenario_text(value);
+            let score = term.chars().count();
+            if (2..=32).contains(&score) && score >= best && scenario_match(q, &term) {
+                if score > best {
+                    best = score;
+                    winner = slug;
+                } else if winner != slug {
+                    winner = "global";
+                }
+            }
+        }
+    }
+    if best > 0 {
+        return Ok(winner);
+    }
+    Ok(legacy
+        .iter()
+        .find(|(name, terms)| {
+            active.contains(name)
+                && !custom.contains(name)
+                && terms.iter().any(|k| scenario_match(q, k))
+        })
+        .map_or("global", |(name, _)| *name))
+}
+
 // A conservative subset of profile-user/task-profile for the standalone binary.
 // Domain selection narrows an existing user_profile grant. No workspace preference is exported.
 fn select_preferences(
@@ -539,7 +642,7 @@ fn select_preferences(
     requested: Option<&str>,
     budget: usize,
 ) -> Result<(String, bool), String> {
-    let q = query.to_lowercase();
+    let q = scenario_text(query);
     let mentions = |keys: &[&str]| keys.iter().any(|k| q.contains(k));
     if (mentions(&[
         "不要",
@@ -562,8 +665,7 @@ fn select_preferences(
                 "界面",
                 "设计稿",
                 "交互设计",
-                "前端",
-                "样式",
+                "界面样式",
                 "配色",
                 "排版",
                 "css",
@@ -587,8 +689,6 @@ fn select_preferences(
             &[
                 "智能体",
                 "提示词",
-                "知识库",
-                "用户画像",
                 "强化学习",
                 "大模型",
                 "agent",
@@ -606,7 +706,6 @@ fn select_preferences(
                 "代码",
                 "编程",
                 "调试",
-                "开发",
                 "重构",
                 "开源",
                 "脚本",
@@ -622,18 +721,7 @@ fn select_preferences(
             &["闲聊", "聊聊天", "聊聊近况", "早安", "晚安"],
         ),
     ];
-    let domain = if let Some(raw) = requested {
-        let slug = raw.strip_prefix("domain:").unwrap_or(raw);
-        if slug != "global" && !domains.iter().any(|(name, _)| *name == slug) {
-            return Err("INVALID_ARGUMENTS".into());
-        }
-        slug
-    } else {
-        domains
-            .iter()
-            .find(|(_, terms)| mentions(terms))
-            .map_or("global", |(name, _)| *name)
-    };
+    let domain = profile_domain(store, &q, requested, domains)?;
     let coding = domain == "open_source"
         || mentions(&[
             "代码",
@@ -805,6 +893,40 @@ mod tests {
         }
         assert!(pick("为明天的演讲写开场白").contains("先演示"));
         assert!(!conflicts_with_language("用 go 实现", "golang"));
+    }
+
+    #[test]
+    fn custom_scenarios_use_only_owner_approved_scopes() {
+        let entry = |scope: &str, status: &str| {
+            json!({
+                "user_id":"owner", "visibility":"owner-private", "origin":"explicit", "status":status,
+                "category":"communication", "scope":scope, "key":"style", "value":scope
+            })
+        };
+        let store = json!({"user_id":"owner","entries":[entry("domain:plants","active"), entry("domain:travel","active"), entry("domain:private","draft")],
+          "scenarios":[
+          {"scope":"domain:plants","user_id":"owner","label":"家庭园艺","keywords":["阳台种菜","herbs","春日"]},
+          {"scope":"domain:travel","user_id":"owner","label":"出门","keywords":["春日"]},
+          {"scope":"domain:private","user_id":"owner","label":"厨房","keywords":[]},
+          {"scope":"domain:plants","user_id":"another","label":"学校","keywords":[]}
+        ]});
+        let pick =
+            |q: &str, scope: Option<&str>| select_preferences(&store, q, scope, 500).unwrap().0;
+        for q in ["如何阳台种菜", "HERBS", "ｈｅｒｂｓ", "家庭园艺"] {
+            assert_eq!(pick(q, None), "- domain:plants");
+        }
+        for q in [
+            "学校",
+            "厨房",
+            "superherbs",
+            "春日",
+            "不要阳台种菜",
+            "与家庭园艺无关",
+        ] {
+            assert!(pick(q, None).is_empty());
+        }
+        assert_eq!(pick("家庭园艺", Some("travel")), "- domain:travel");
+        assert!(pick("家庭园艺", Some("global")).is_empty());
     }
 
     #[test]

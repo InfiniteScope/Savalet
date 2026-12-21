@@ -49,8 +49,24 @@ import {
 
 export const DEFAULT_ATLAS_DATA_DIR = join(".savalet", "data", "knowledge-atlas");
 const PUBLIC_SCOPE = "blog-public" as const;
+const HEURISTIC_REVISION = 2;
 const RECENT_ACTIVE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const AUTO_SYNC_DEBOUNCE_MS = 2500;
+
+async function readSemanticCache(
+  file: string,
+  features: readonly AtlasDocFeature[],
+): Promise<AtlasSemanticSnapshot | null> {
+  const snapshot = await readJsonFile<AtlasSemanticSnapshot>(file);
+  if (!snapshot || snapshot.heuristic_revision === HEURISTIC_REVISION) return snapshot;
+  // 旧版兜底分类写死了领域和摘要。保留模型已归纳的专题，人工重命名和钉选仍在物化时应用。
+  if (snapshot.compiler !== "llm_semantic") return null;
+  const semantic = snapshot.domains.map((domain) => ({
+    ...domain,
+    topics: domain.topics.filter((topic) => (topic.classification ?? "semantic") === "semantic"),
+  }));
+  return { ...snapshot, domains: syncDomainsHeuristically(semantic, features, new Set(), false) };
+}
 
 export interface AtlasPartitionContext {
   id: string;
@@ -384,13 +400,14 @@ export function createKnowledgeAtlasService(
     const scopeKey = `${params.audience}:${params.partitionId ?? "all"}`;
     const snapshotHash = computeFilesSnapshot(params.files);
     const nowIso = new Date(now()).toISOString();
-    const cached = await readJsonFile<AtlasSemanticSnapshot>(cacheFile);
+    const cached = await readSemanticCache(cacheFile, params.features);
     const docHashes: Record<string, string> = {};
     for (const f of params.files) docHashes[f.doc_id] = f.content_hash;
 
     if (params.features.length === 0) {
       const empty: AtlasSemanticSnapshot = {
         schema_version: "savalet.atlas_semantic_cache.v1",
+        heuristic_revision: HEURISTIC_REVISION,
         scope_key: scopeKey,
         compiler: "deterministic_semantic",
         degraded: false,
@@ -408,6 +425,7 @@ export function createKnowledgeAtlasService(
       const domains = buildDeterministicSemanticDomains(params.features);
       const degradedSnap: AtlasSemanticSnapshot = {
         schema_version: "savalet.atlas_semantic_cache.v1",
+        heuristic_revision: HEURISTIC_REVISION,
         scope_key: scopeKey,
         compiler: "deterministic_semantic",
         degraded: true,
@@ -457,6 +475,7 @@ export function createKnowledgeAtlasService(
       if (domains && domains.length > 0) {
         const fresh: AtlasSemanticSnapshot = {
           schema_version: "savalet.atlas_semantic_cache.v1",
+          heuristic_revision: HEURISTIC_REVISION,
           scope_key: scopeKey,
           compiler: "llm_semantic",
           degraded: false,
@@ -494,6 +513,7 @@ export function createKnowledgeAtlasService(
           : buildDeterministicSemanticDomains(params.features);
       const fallbackSnap: AtlasSemanticSnapshot = {
         schema_version: "savalet.atlas_semantic_cache.v1",
+        heuristic_revision: HEURISTIC_REVISION,
         scope_key: scopeKey,
         compiler:
           cached && cached.compiler === "llm_semantic" ? "llm_semantic" : "deterministic_semantic",
@@ -603,7 +623,7 @@ export function createKnowledgeAtlasService(
 
     // 语义视图 / 混合视图：优先读取持久化语义缓存并做零成本实时同步
     const cacheFile = semanticCachePath(params.audience, effectivePartitionId);
-    const cachedSemantic = await readJsonFile<AtlasSemanticSnapshot>(cacheFile);
+    const cachedSemantic = await readSemanticCache(cacheFile, features);
     const delta = computeDeltaDocIds(scopedFiles, cachedSemantic);
     const hasDrift =
       !cachedSemantic ||
@@ -619,7 +639,8 @@ export function createKnowledgeAtlasService(
     let pendingDocs = 0;
     let lastCompiledAt: string | null = cachedSemantic?.compiled_at ?? null;
 
-    if (cachedSemantic && cachedSemantic.domains.length > 0) {
+    if (cachedSemantic && cachedSemantic.domains.length > 0 &&
+        (cachedSemantic.compiler === "llm_semantic" || !hasDrift)) {
       const deltaSet = new Set(delta.addedOrChanged);
       semanticDomains =
         delta.addedOrChanged.length > 0 || delta.removed.length > 0

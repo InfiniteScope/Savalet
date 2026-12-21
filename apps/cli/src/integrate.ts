@@ -147,13 +147,13 @@ function cliSkillConfig(skillDir: string): string {
     `# 1) 将通用技能复制到 ${skillDir}`,
     `#    源文件：${INTEGRATE_SKILL_PATH}`,
     "",
-    "# 2) 无需启动任何后台服务，直接测试离线直读检索（支持按分区与场景分域过滤）：",
-    `${INTEGRATE_CLI_COMMAND} brief "你的查询关键词" --domain ai_agent --top-k 5`,
-    `${INTEGRATE_CLI_COMMAND} brief "论文核心架构" --partition Harness-Paper`,
+    "# 2) 先搜索你的资料。可选填分区名称，再用结果里的文档 ID 读取原文。",
+    `${INTEGRATE_CLI_COMMAND} brief "你的查询关键词" --top-k 5`,
+    `${INTEGRATE_CLI_COMMAND} brief "你的查询关键词" --partition "你的分区名称"`,
     `${INTEGRATE_CLI_COMMAND} slice doc_xxx --start 1 --end 80`,
     "",
-    "# Windows 若未将 bin/ 加入 PATH，可直接运行：",
-    `# <Savalet仓库>\\bin\\savalet.cmd brief "你的查询关键词" --domain open_source`,
+    "# Windows 如果尚未设置 PATH，可通过仓库中的 bin 目录运行。",
+    `# <Savalet仓库>\\bin\\savalet.cmd brief "你的查询关键词"`,
     "",
   ].join("\n");
 }

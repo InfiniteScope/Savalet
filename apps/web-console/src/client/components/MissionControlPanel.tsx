@@ -15,7 +15,7 @@ export function MissionControlPanel({
   const [attempt, setAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
-  const [agent, setAgent] = useState<(typeof STARTER_AGENTS)[number]>("Codex");
+  const [agent, setAgent] = useState<(typeof STARTER_AGENTS)[number] | "">("");
   const [partitionId, setPartitionId] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const previewRef = useRef<HTMLTextAreaElement>(null);
@@ -126,9 +126,10 @@ export function MissionControlPanel({
                   目标 Agent
                   <select value={agent} onChange={(event) => {
                     const chosen = STARTER_AGENTS.find((item) => item === event.target.value);
-                    if (chosen) setAgent(chosen);
+                    setAgent(chosen ?? "");
                     setCopyStatus("");
                   }}>
+                    <option value="">通用</option>
                     {STARTER_AGENTS.map((target) => <option key={target}>{target}</option>)}
                   </select>
                 </label>

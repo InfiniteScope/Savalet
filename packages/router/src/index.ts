@@ -17,6 +17,21 @@ interface RouteRule {
   reason: string;
   pattern: RegExp;
   fileWrite?: true;
+  matchesContext?: (ctx: RequestContext, message: string, pattern: RegExp) => boolean;
+}
+
+// 页面地址只用于判断链接是否指向当前站点，不能授予访问权限。
+function containsExternalLink(ctx: RequestContext, message: string, pattern: RegExp): boolean {
+  const page = ctx.location?.kind === "web" ? ctx.location.page_url : null;
+  const origin = page && URL.canParse(page) ? new URL(page).origin : null;
+  for (const [url] of message.matchAll(new RegExp(pattern.source, pattern.flags + "g"))) {
+    if (URL.canParse(url) && new URL(url).origin !== origin) return true;
+  }
+  return false;
+}
+
+function asksForPublicResources(_ctx: RequestContext, message: string): boolean {
+  return !referencesLocalMaterial(message) || /联网|上网|网上|站外|外部|互联网|\b(?:online|web|internet)\b/i.test(message);
 }
 
 /**
@@ -112,17 +127,19 @@ const RULES: readonly RouteRule[] = [
     pattern: currentTimeQuestion,
   },
 
-  // ---------- WEB_SEARCH：类似博客、站外推荐与外部资料 ----------
+  // ---------- WEB_SEARCH：公开资源推荐与联网查询 ----------
   {
     route: "WEB_SEARCH",
-    reason: "命中类似博客/网站推荐规则，需要站外检索",
-    pattern: /(类似|相似|差不多|同类)[^。！？\n]{0,8}(博客|网站|站点|项目|工具|产品)/,
+    reason: "查找同类公开资源",
+    pattern: /(类似|相似|差不多|同类)[^。！？\n]{0,12}(博客|网站|站点|项目|工具|产品|资源)/,
+    matchesContext: asksForPublicResources,
   },
   {
     route: "WEB_SEARCH",
     reason: "命中推荐或寻找站外同类资源规则",
     pattern:
-      /(有没有|有哪些|推荐|介绍|找)[^。！？\n]{0,10}(类似|相似|同类|站外|外部|网上|其他)[^。！？\n]{0,8}(博客|网站|资源|工具|项目)?/,
+      /(有没有|有哪些|推荐|介绍|找)[^。！？\n]{0,10}(站外|外部|网上|其他[^。！？\n]{0,8}(博客|网站|资源|工具|项目))/,
+    matchesContext: asksForPublicResources,
   },
   {
     route: "WEB_SEARCH",
@@ -145,11 +162,13 @@ const RULES: readonly RouteRule[] = [
     route: "WEB_SEARCH",
     reason: "命中英文站外同类资源检索规则",
     pattern: /(similar|alternative)[^.\n]{0,20}(blog|site|website|project)/i,
+    matchesContext: asksForPublicResources,
   },
   {
     route: "WEB_SEARCH",
     reason: "命中显式外网链接抓取/阅读规则",
-    pattern: /https?:\/\/(?!(?:localhost|127\.0\.0\.1|\[::1\]|infinitescope\.site)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/i,
+    pattern: /https?:\/\/(?!localhost\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?/i,
+    matchesContext: containsExternalLink,
   },
   {
     route: "WEB_SEARCH",
@@ -251,9 +270,9 @@ const RULES: readonly RouteRule[] = [
   },
   {
     route: "CORPUS_PROFILE",
-    reason: "命中博客/项目整体画像规则",
+    reason: "归纳资料集合的主题或结构",
     pattern:
-      /(博客|文章|项目|代码库|知识库|仓库|网站)[^。！？\n]{0,8}(整体|主要|主题|风格|结构|架构|概览|介绍|特点|定位)/,
+      /(博客|文章|项目|代码库|知识库|仓库|网站|资料库|笔记库|文档库|收藏夹|工作区|这(?:些|批)(?:资料|文件|文档|笔记))[^。！？\n]{0,8}(整体|主要|主题|风格|结构|架构|概览|介绍|特点|定位)/,
   },
   {
     route: "CORPUS_PROFILE",
@@ -272,8 +291,8 @@ const RULES: readonly RouteRule[] = [
   },
   {
     route: "CORPUS_PROFILE",
-    reason: "命中整个博客/项目的总结介绍规则",
-    pattern: /(总结|概括|介绍)[^。！？\n]{0,6}(这个|整个|你的)[^。！？\n]{0,4}(博客|项目|仓库|知识库|网站)/,
+    reason: "概括整个资料集合",
+    pattern: /(总结|概括|介绍)[^。！？\n]{0,6}(这个|整个|你的|我的)[^。！？\n]{0,4}(博客|项目|仓库|知识库|网站|资料库|笔记库|文档库|收藏夹|工作区)/,
   },
   {
     route: "CORPUS_PROFILE",
@@ -425,6 +444,7 @@ export function matchRouteByRules(ctx: RequestContext): RouteRuleMatch | null {
   }
   for (const rule of RULES) {
     if (rule.pattern.test(message)) {
+      if (rule.matchesContext && !rule.matchesContext(ctx, message, rule.pattern)) continue;
       if (rule.fileWrite && (declinesFileChanges(message) || isFileEditQuestion(message))) {
         return { route: "LOCAL_RAG", reason: "用户只需解释或查阅，跳过写入任务" };
       }
@@ -491,7 +511,7 @@ export const ROUTE_CLASSIFIER_BUDGET: ExecutionBudget = {
 
 const CLASSIFIER_STABLE_PREFIX = [
   "你是 Savalet（知侍）的路由分类器。只输出一个路由标签，不要解释，不要输出其他文字。",
-  "可用标签：LOCAL_RAG（具体事实、单篇内容、代码/函数/文件查询）；CORPUS_PROFILE（博客/项目整体主题、风格、结构）；WEB_SEARCH（站外推荐、外部资料、联网检索）；AGENT_LOOP（跨时间对比、多步深挖、受控写笔记）。",
+  "可用标签：LOCAL_RAG（具体事实、单篇内容、文件或代码查询）；CORPUS_PROFILE（整个资料集合的主题、风格或结构）；WEB_SEARCH（公开资源推荐、联网检索）；AGENT_LOOP（跨时间对比、多步深挖、受控写笔记）。",
   "无法判断时输出 LOCAL_RAG。",
 ];
 

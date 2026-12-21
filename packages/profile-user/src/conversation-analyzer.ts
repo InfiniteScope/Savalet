@@ -10,7 +10,7 @@ import {
 import { computeCompoundedConfidence, EXCLUSIVE_DIMENSIONS, normalizeProfileKey } from "./lifecycle.ts";
 import { parseLesson, projectStatement } from "./lessons.ts";
 import { parseExplanationCorrection, parseRoutine } from "./experiences.ts";
-import { parseExamplePreference, parseInterestStatement } from "./interests.ts";
+import { parseExamplePreference, parseInterestStatement, safeSubject } from "./interests.ts";
 
 interface PreferenceRule {
   dimension: string;
@@ -44,7 +44,7 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     dimension: "structured_format",
     category: "communication",
     key: "response_structure",
-    statement: "对比方案时用清单或表格",
+    statement: "", // Keep the requested format and its condition verbatim.
     patterns: [
       /(用表格|列个表|列表呈现|分点(?:说|列|说明|回答|讲)|条理清晰|清晰明了|分门别类|结构化(?:输出|整理|总结))/,
     ],
@@ -74,7 +74,7 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     dimension: "intuition_before_formula",
     category: "communication",
     key: "explanation_style",
-    statement: "先说思路，需要时再推公式",
+    statement: "",
     patterns: [
       /(别(?:上来就)?列公式|不要(?:上来就)?列公式|不用(?:写|列)公式|少写公式|先(?:说|讲)思路|先讲原理|思路为主|别堆公式)/,
     ],
@@ -84,7 +84,7 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     dimension: "rigorous_math",
     category: "communication",
     key: "explanation_style",
-    statement: "讲算法时写出完整的数学推导",
+    statement: "需要推导时写出完整过程",
     patterns: [
       /(严格(?:的)?数学推导|完整公式推导|多写(?:点)?公式|给出数学证明|按数学推导来|偏爱数学公式)/,
     ],
@@ -94,7 +94,7 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     dimension: "example_driven",
     category: "communication",
     key: "explanation_style",
-    statement: "讲抽象概念时，举一个具体例子",
+    statement: "",
     patterns: [
       /(?:顺便|最好|优先|直接|多)(?:举个?例子|给个?(?:例子|案例|示例|代码)|结合(?:案例|实例|例子)|附(?:上)?代码)|(?:举个?(?:具体|通俗)?例子(?:说明|讲)|给个?(?:具体|简单)?(?:示例|代码例子))/,
     ],
@@ -104,7 +104,7 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     dimension: "deep_evidence",
     category: "communication",
     key: "response_depth",
-    statement: "讲技术细节时，说清原理和依据",
+    statement: "说明细节时，说清原理和依据",
     patterns: [
       /(底层原理|详细推导|严谨|展开讲|讲细一点|深入(?:一点|讲)|结合(?:源码|代码|原文)|给出完整(?:代码|步骤)|带引用|可验证)/,
     ],
@@ -113,7 +113,7 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     dimension: "casual_tone",
     category: "communication",
     key: "chat_tone",
-    statement: "聊天时语气自然一点，像朋友一样说话",
+    statement: "",
     patterns: [
       /(轻松(?:一点|些)|自然(?:一点|些)|像朋友|别太正式|别太机械|机器腔|不用太客气|口语(?:化|一点)|闲聊时)/,
     ],
@@ -162,94 +162,6 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     patterns: [/(用英文(?:回答|回复|写)|英文输出|reply in english|answer in english)/i],
     highSignal: true,
   },
-  {
-    dimension: "prefer_ts",
-    category: "coding_style",
-    key: "preferred_languages",
-    statement: "代码优先用 TypeScript",
-    patterns: [/(?:优先|统一|默认|尽量|都)(?:使?用)\s*typescript|\btypescript\b.*(?:优先|为主|风格)/i],
-    highSignal: true,
-    fixedScope: "domain:open_source",
-  },
-  {
-    dimension: "prefer_rust",
-    category: "coding_style",
-    key: "preferred_languages",
-    statement: "代码优先用 Rust",
-    patterns: [/(?:优先|统一|默认|尽量|都)(?:使?用)\s*rust|\brust\b.*(?:优先|为主)/i],
-    highSignal: true,
-    fixedScope: "domain:open_source",
-  },
-  {
-    dimension: "prefer_python",
-    category: "coding_style",
-    key: "preferred_languages",
-    statement: "代码优先用 Python",
-    patterns: [/(?:优先|统一|默认|尽量|都)(?:使?用)?\s*python\s*(?:代码|示例|写|实现|为主|优先)?/i],
-    highSignal: true,
-  },
-  {
-    dimension: "functional_clean",
-    category: "coding_style",
-    key: "coding_conventions",
-    statement: "代码注重模块化拆分、清晰边界与函数式/可读性风格，并保持单元测试覆盖",
-    patterns: [/(函数式|模块化|解耦|代码(?:整洁|简洁|规范)|写单元测试|补充测试|不要顺手重构)/],
-    fixedScope: "domain:open_source",
-  },
-  {
-    dimension: "programmatic_low_llm",
-    category: "constraint",
-    key: "engineering_constraints",
-    statement: "能用程序化规则解决时，少调 LLM",
-    patterns: [/(减少\s*llm|少调(?:用)?\s*(?:模型|llm)|程序化(?:实现|代码)|确定性(?:算法|实现)|别(?:频繁)?调模型|节省(?:额度|token))/i],
-    highSignal: true,
-    fixedScope: "domain:open_source",
-  },
-  {
-    dimension: "performance_first",
-    category: "constraint",
-    key: "engineering_constraints",
-    statement: "优先保证操作流畅，避免卡顿和闪烁",
-    patterns: [/(性能优先|不要卡顿|避免卡顿|避免闪烁|别掉帧|基于高性能)/],
-    highSignal: true,
-    fixedScope: "domain:open_source",
-  },
-  {
-    dimension: "continuous_corners",
-    category: "workflow",
-    key: "surface_corners",
-    statement: "面板用连续曲率圆角",
-    patterns: [/(?:希望|喜欢|偏好|采用|使用|请用|改成|优先|以后).{0,32}连续曲率(?:的)?(?:圆角|R角)/i],
-    highSignal: true,
-    fixedScope: "domain:design_ui",
-  },
-  {
-    dimension: "secondary_actions",
-    category: "workflow",
-    key: "secondary_actions",
-    statement: "把低频操作收进「更多」菜单",
-    patterns: [/(?:低频|不常用|次要)(?:的)?(?:操作|按钮|功能).{0,12}(?:放|收|移|藏).{0,6}更多/],
-    highSignal: true,
-    fixedScope: "domain:design_ui",
-  },
-  {
-    dimension: "aesthetic_restraint",
-    category: "workflow",
-    key: "visual_design_taste",
-    statement: "界面尽量克制清爽，突出主要操作",
-    patterns: [/(不要.*(?:材质|花哨|廉价)|看着.*(?:廉价|混乱|杂乱)|缺乏美感|克制|极简|瑞士风格|清爽)/],
-    highSignal: true,
-    fixedScope: "domain:design_ui",
-  },
-  {
-    dimension: "safety_no_destructive",
-    category: "constraint",
-    key: "hard_constraints",
-    statement: "严格遵守最小权限与安全红线：禁止擅自删改、越权读写或跳过人工确认",
-    patterns: [/(不要删除|禁止删除|严禁删除|未经确认不要(?:修改|写入|删除)|只读访问|不能修改文件)/],
-    highSignal: true,
-    fixedScope: "global",
-  },
 ];
 
 function exclusiveGroup(dimension: string | undefined) {
@@ -258,68 +170,67 @@ function exclusiveGroup(dimension: string | undefined) {
 
 function matchesPreferenceRule(rule: PreferenceRule, sentence: string): boolean {
   if (!rule.patterns.some(re => re.test(sentence))) return false;
+  if (rule.dimension === "concise" && /(?:界面|布局|设计|排版|画面|菜单|代码|图标).{0,8}(?:简洁|精简|简明|简短|紧凑)|(?:简洁|精简|简明|简短|紧凑).{0,6}(?:界面|布局|设计|代码)/.test(sentence) &&
+      !/(?:回答|回复|表达|解释|描述|内容).{0,6}(?:简洁|精简|简明|简短)/.test(sentence)) return false;
   // 对带具体行为的否定句不做正向归纳。
   if (rule.dimension === "conclusion_first" && /(?:别|不要|不用|避免|不再)(?:再)?先(?:给出?|讲|说)?结论/.test(sentence)) return false;
   if (rule.dimension === "lang_en" && /(?:别|不要|不用|避免|不再)(?:再)?(?:使?用)?英[文语]/.test(sentence)) return false;
   if (rule.dimension === "lang_zh" && /(?:别|不要|不用|避免|不再)(?:再)?(?:使?用)?中文/.test(sentence)) return false;
-  if (rule.dimension === "continuous_corners" && /(?:不要|不喜欢|不用|别|避免).*连续曲率/.test(sentence)) return false;
-  if (rule.dimension === "secondary_actions" && /(?:不要|不用|别|避免).*更多/.test(sentence)) return false;
   if (rule.dimension === "structured_format" && /(?:不要|不用|别|避免).*表格/.test(sentence)) return false;
-  if (rule.dimension.startsWith("prefer_") && /(?:不要|不用|别|避免|不再).*用/.test(sentence)) return false;
   return true;
 }
 
-interface DialogueTopicDef {
-  id: string;
-  label: string;
-  domainScope: string;
-  patterns: readonly RegExp[];
+// Keep the user's wording for open-ended choices. A mention of a tool, visual
+// style or engineering technique is not a request to adopt a bundle of defaults.
+function* rulesFor(sentence: string): Generator<PreferenceRule> {
+  for (const rule of PREFERENCE_RULES) {
+    if (!matchesPreferenceRule(rule, sentence)) continue;
+    if (rule.statement) yield rule;
+    else {
+      const clause = sentence.split(/[，,]/u).filter(part => rule.patterns.some(re => re.test(part))).join("，");
+      if (clause && clause.length <= 120) yield { ...rule, statement: clause.trim() };
+    }
+  }
+  const choice = /(?:以后|今后|总是|默认|习惯|优先|尽量|希望|喜欢|偏好|统一|请用|我要|别再|不要|禁止|严禁|未经确认)/;
+  const programming = /(?:代码|编程|脚本|编译|开发语言|编写程序|单元测试|重构|写函数|函数式|\b(?:rust|typescript|javascript|python|golang|java|kotlin|scala|swift|ruby|php|lua|dart|julia|haskell|elixir|csharp|cpp)\b)/i;
+  for (const clause of sentence.split(/[，,]/u)) {
+    const statement = clause.trim();
+    if (!statement || statement.length > 160) continue;
+    const direct = choice.test(statement) || (/^(?:以后|今后|每次)/.test(sentence) && /请|保持|优先|采用|使用/.test(statement));
+    const rule = (key: string, category: UserProfileCategory, scope?: string): PreferenceRule =>
+      ({ dimension: key, category, key, statement, patterns: [], highSignal: true, fixedScope: scope });
+    if (/(?:禁止|严禁|不要|不能|未经确认不)(?:擅自|直接)?(?:删|修改文件|写入|覆盖)/.test(statement)) {
+      yield rule("hard_constraints", "constraint");
+    } else if (/(?:减少\s*llm|少调(?:用)?\s*(?:模型|llm)|别(?:频繁)?调模型|节省\s*token|性能优先|不要卡顿|避免卡顿|避免闪烁|别掉帧)/i.test(statement)) {
+      yield rule("engineering_constraints", "constraint", "domain:open_source");
+    } else if ((direct || /^(?:请)?(?:将|把).{1,24}(?:收进|移到|放到|挪到|放在|移至|改成)/.test(statement)) &&
+        /界面|菜单|按钮|配色|面板|圆角|布局|动效|控件|交互设计/.test(statement)) {
+      yield rule("visual_design_taste", "workflow", "domain:design_ui");
+    } else if (direct && programming.test(statement) && !/(?:不要|别|避免|不再|不喜欢).{0,6}用/.test(statement)) {
+      const language = /(?:示例|代码|编程|脚本)?(?:优先|默认|统一|尽量|习惯|都)?(?:使?用|选)\s*[a-z][a-z0-9+#.-]*|[a-z][a-z0-9+#.-]*\s*(?:优先|为主)/i.test(statement);
+      yield rule(language ? "preferred_languages" : "coding_conventions", "coding_style", "domain:open_source");
+    }
+  }
 }
 
-const DIALOGUE_TOPIC_DEFS: readonly DialogueTopicDef[] = [
-  {
-    id: "math-modeling",
-    label: "数学建模、优化求解与数据分析",
-    domainScope: "domain:math_modeling",
-    patterns: [/(数学建模|数模|数据清洗|回归|聚类|优化模型|优化方法|统计建模|五一杯|预测模型|特征工程|异常值|缺失值|cp-?sat|or-?tools|求解器|约束规划|线性规划)/i],
-  },
-  {
-    id: "algorithm",
-    label: "算法与数据结构",
-    domainScope: "domain:math_modeling",
-    patterns: [/(算法|数据结构|图论|动态规划|Tarjan|最短路|时间复杂度|社区搜索)/i],
-  },
-  {
-    id: "ai-knowledge",
-    label: "大模型、RAG 与个人知识库",
-    domainScope: "domain:ai_agent",
-    patterns: [/(大模型|智能体|Agent|RAG|MCP|知识库|知识图谱|用户画像|向量|提示词|上下文压缩)/i],
-  },
-  {
-    id: "frontend-ui",
-    label: "前端可视化与交互体验",
-    domainScope: "domain:design_ui",
-    patterns: [/(Canvas|WebUI|React|界面|交互|放缩|动效|视觉|排版|布局|图谱|二级菜单)/i],
-  },
-  {
-    id: "backend-arch",
-    label: "开源项目与服务端工程",
-    domainScope: "domain:open_source",
-    patterns: [/(开源|架构|接口|路由|守护进程|Rust|SQLite|部署|VPS|鉴权|权限边界|性能|代码库)/i],
-  },
-  {
-    id: "writing-blog",
-    label: "博客写作与知识复盘",
-    domainScope: "domain:writing",
-    patterns: [/(博客|写作风格|主题脉络|文章|总结|笔记|复盘|交接)/i],
-  },
-  {
-    id: "academic",
-    label: "论文研读与学术写作",
-    domainScope: "domain:math_modeling",
-    patterns: [/(论文|文献|综述|引用|实验|LaTeX|期刊|顶会)/i],
-  },
-];
+// Repeated subjects are observations, never assumed interests. Count independent
+// user sessions, not repeated assistant phrases, evidence titles or tool output.
+function discussionSubjects(text: string): string[] {
+  const topics = new Set<string>();
+  if (text.length > 320 || /[<>{}\x60]|(?:密码|密钥|令牌|手机号|身份证|(?:他|她|客户|同事|朋友)说)/.test(text)) return [];
+  const interest = parseInterestStatement(text);
+  const add = (s: string) => {
+    const label = s.trim().replace(/(?:方面|这个话题|相关知识)$/, "");
+    if (label.length <= 24 && safeSubject(label) && !/^(?:这|那|它|一个|一些|这些|我的|之前|刚才|关于|目前|最近|有关|更多|其他|其它|用户|问题|事情|方法|例子|内容|方案|资料|项目|工作|文章|文件|代码|数据|系统|功能|模型|原因|结果|答案|区别|原理|定义|介绍|东西|这个)/.test(label)) topics.add(label);
+  };
+  if (interest) {
+    const label = interest.value.match(/(?:关注|感兴趣的方向是)[：:]?\s*([^。]+)/u)?.[1];
+    if (label) add(label);
+  }
+  for (const match of text.matchAll(/(?:^|[，。！？\s])(?:请|可以|能不能|再|帮我|给我|想)?(?:了解|讨论|聊聊|讲讲|介绍|解释|学习|什么是|关于|如何学习|怎么学)(?:一下|下)?\s*([^，。？！、；,.?!]{2,24})(?=[，。？！、；,.?!]|$)/gu)) add(match[1]!);
+  for (const match of text.matchAll(/(?:^|[，。！？\s])([\p{L}\p{N}+#]{2,18}?)(?:是什么|有什么|有哪些|怎么|如何|的原理|的区别|中有哪些)/gu)) add(match[1]!);
+  return [...topics];
+}
 
 /** 判断句子是否为普通事实/知识提问而非长期偏好声明，避免把原始问题误存为画像。 */
 export function isInterrogativeQuestion(sentence: string): boolean {
@@ -370,7 +281,7 @@ function isValidAliasPair(fromRaw: string, toRaw: string): { from: string; to: s
 
 /**
  * 零模型提取个人术语与简称映射（Hermes 词汇表学习）：
- * 捕获如「我喜欢把 DeepSeekHarness 叫做 DSH」「以后 DSH 指 DeepSeekHarness」「SV = Savalet」等表达。
+ * 捕获用户主动说明的简称和别名。
  */
 export function extractTerminologyCandidates(
   text: string,
@@ -425,7 +336,7 @@ export function extractTerminologyCandidates(
 
 /**
  * 零模型提取默认专业语境先验：
- * 捕获如「我说的名词多数指向计算机或电子信息领域」「默认按计算机/EE语境理解术语」等声明。
+ * 捕获用户主动提供的背景和用词语境。
  */
 export function extractDomainContextCandidates(
   text: string,
@@ -473,13 +384,13 @@ export function hasPotentialPreferenceCue(message: string, isFollowUp = false): 
   if (parsePersonalStatement(text)) return true;
   if (isFollowUp && isFollowUpStyleAdjustment(text)) return true;
   if (
-    /(以后|今后|之后|平时|记住|偏好|习惯|喜欢|希望你|请优先|先给结论|先结论|先说思路|不要(?:用|输出|给|让|把|直接|列)|不用(?:列|写)|避免|严禁|尽量|减少\s*llm|程序化|高性能|用中文|用英文|统一使用|优先使用|简洁|精简|通俗|说人话|太学术|太长了|换种讲法|调整.*回答|简称|简称为|缩写为|叫做|叫作|指代|指的是|默认.*(?:语境|领域|背景)|(?:名词|术语|概念).*(?:指向|偏向|默认|属于)|我的(?:专业|技术)背景|->|→)/i.test(
+    /(以后|今后|之后|平时|记住|偏好|习惯|喜欢|希望你|请优先|先给结论|先结论|先说思路|不要(?:用|输出|给|让|把|直接|列)|不用(?:列|写)|避免|严禁|尽量|减少\s*llm|用中文|用英文|统一使用|优先使用|简洁|精简|通俗|说人话|太学术|太长了|换种讲法|调整.*回答|简称|简称为|缩写为|叫做|叫作|指代|指的是|默认.*(?:语境|领域|背景)|(?:名词|术语|概念).*(?:指向|偏向|默认|属于)|我的(?:专业|技术)背景|->|→)/i.test(
       text,
     )
   ) {
     return true;
   }
-  return PREFERENCE_RULES.some((rule) => rule.patterns.some((re) => re.test(text)));
+  return !rulesFor(text).next().done;
 }
 
 /** 一条完整且含义明确的自述可直接生成候选，省去额外的偏好模型调用。 */
@@ -552,7 +463,7 @@ export function extractCanonicalDialogueDrafts(
   }
 
   const strongDirectiveRe =
-    /(以后(?:都|请|尽量|优先|不要)?|今后(?:都|请|尽量|优先|不要)?|我(?:更|比较)?(?:希望|偏好|习惯|喜欢)|不要(?:用|输出|给|让|直接|列)|不用(?:列|写)|先给结论|先结论|先说思路|优先使用|统一使用|用中文回答|用英文回答|减少\s*llm|程序化|高性能|通俗|说人话|太学术|太长了|精简|换种讲法|调整.*回答)/i;
+    /(以后(?:都|请|尽量|优先|不要)?|今后(?:都|请|尽量|优先|不要)?|我(?:更|比较)?(?:希望|偏好|习惯|喜欢)|不要(?:用|输出|给|让|直接|列)|不用(?:列|写)|先给结论|先结论|先说思路|优先使用|统一使用|用中文回答|用英文回答|减少\s*llm|通俗|说人话|太学术|太长了|精简|换种讲法|调整.*回答)/i;
 
   const grouped = new Map<
     string,
@@ -574,8 +485,7 @@ export function extractCanonicalDialogueDrafts(
     const alreadySpecialized =
       extractTerminologyCandidates(sentence).length > 0 ||
       extractDomainContextCandidates(sentence).length > 0;
-    for (const rule of PREFERENCE_RULES) {
-      if (!matchesPreferenceRule(rule, sentence)) continue;
+    for (const rule of rulesFor(sentence)) {
       if (!rule.highSignal && !isAdjust && !strongDirectiveRe.test(sentence)) continue;
       matchedRule = true;
       const scope = resolvePreferenceScope(rule, sentence, contextText);
@@ -671,7 +581,7 @@ export function analyzeConversationHistoryProgrammatically(
   );
   if (validSessions.length === 0) return [];
 
-  const topicScores = new Map<string, { label: string; domainScope: string; userHits: number }>();
+  const topicScores = new Map<string, { label: string; sessions: Set<string> }>();
 
   // 按 (scope, dimension) 聚合跨会话的偏好与追问调整，同时累计跨会话观察次数与 session_ids
   // Rebuild by observation time, not by session-list order (often newest first).
@@ -725,16 +635,11 @@ export function analyzeConversationHistoryProgrammatically(
           prevWasAssistant = false;
           continue;
         }
-        for (const topic of DIALOGUE_TOPIC_DEFS) {
-          if (topic.patterns.some((re) => re.test(text))) {
-            const cur = topicScores.get(topic.id) ?? {
-              label: topic.label,
-              domainScope: topic.domainScope,
-              userHits: 0,
-            };
-            cur.userHits += 2;
-            topicScores.set(topic.id, cur);
-          }
+        if (session.session_id) for (const label of discussionSubjects(text)) {
+          const key = label.normalize("NFKC").toLowerCase();
+          const topic = topicScores.get(key) ?? { label, sessions: new Set<string>() };
+          topic.sessions.add(session.session_id);
+          topicScores.set(key, topic);
         }
 
         // 临时要求不形成长期风格；兴趣声明在实时提炼时已有准确的工作区与日期。
@@ -797,8 +702,7 @@ export function analyzeConversationHistoryProgrammatically(
         for (const sentence of sentences) {
           if (isInterrogativeQuestion(sentence)) continue;
           let matchedAny = false;
-          for (const rule of PREFERENCE_RULES) {
-            if (!matchesPreferenceRule(rule, sentence)) continue;
+          for (const rule of rulesFor(sentence)) {
             matchedAny = true;
             const scope = resolvePreferenceScope(rule, sentence, rollingTopicContext);
             const group = exclusiveGroup(rule.dimension);
@@ -810,7 +714,7 @@ export function analyzeConversationHistoryProgrammatically(
               exclusiveHits.set(id, events);
               continue;
             }
-            const hitKey = `${scope}::${rule.dimension}`;
+            const hitKey = `${scope}::${rule.dimension}::${rule.statement}`;
             const cur = scopedRuleHits.get(hitKey) ?? {
               scope,
               rule,
@@ -881,33 +785,19 @@ export function analyzeConversationHistoryProgrammatically(
     });
   }
 
-  // ---- 1) 近期对话高频探讨主题（自动归入主导场景或 global） ----
-  const rankedTopics = [...topicScores.values()]
-    .map((t) => ({
-      label: t.label,
-      domainScope: t.domainScope,
-      score: t.userHits,
-    }))
-    .filter((t) => t.score >= 2)
-    .sort((a, b) => b.score - a.score);
-
-  if (rankedTopics.length > 0) {
-    const topNames = rankedTopics
-      .slice(0, 3)
-      .map((t) => `「${t.label}」`)
-      .join("、");
-    const dominantTopicScope =
-      rankedTopics.length === 1 || rankedTopics[0]!.score >= (rankedTopics[1]?.score ?? 0) * 1.6
-        ? rankedTopics[0]!.domainScope
-        : "global";
+  const recurring = [...topicScores.values()].filter(t => t.sessions.size >= 2)
+    .sort((a, b) => b.sessions.size - a.sessions.size).slice(0, 3);
+  if (recurring.length) {
+    const sessions = [...new Set(recurring.flatMap(topic => [...topic.sessions]))];
     candidates.push({
-      scope: dominantTopicScope,
+      scope: "global",
       category: "interest",
       key: "dialogue_focus",
-      value: `最近聊过${topNames}。`,
-      confidence: Math.min(0.88, 0.68 + Math.min(0.2, unscoped.length / 15)),
-      excerpt: `综合分析 ${unscoped.length} 段历史会话中用户提到的话题`,
+      value: "最近聊过" + recurring.map(t => "「" + t.label + "」").join("、") + "。",
+      confidence: Math.min(0.88, 0.68 + sessions.length / 50),
+      excerpt: "来自 " + sessions.length + " 段不同对话中你反复提到的话题。",
       source_session_id: "conversation_synthesis",
+      observation_count: sessions.length, session_ids: sessions,
     });
   }
 

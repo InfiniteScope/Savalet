@@ -692,7 +692,7 @@ export function WorkspaceConfirmDialog({
                   type="text"
                   value={name}
                   disabled={busy || inspection.already_registered}
-                  placeholder="例如：InfBlog、计组笔记"
+                  placeholder="例如：读书笔记、项目资料"
                   onChange={(event) => setName(event.target.value)}
                 />
               </div>

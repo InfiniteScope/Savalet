@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type {
   Answer,
   Evidence,
+  FileRecord,
   RequestContext,
   SavaletdClient,
   SecurityCheckPathParams,
@@ -22,7 +23,7 @@ import { createAgentTelemetryStore } from "./telemetry.ts";
 import { createPluginSettingsStore } from "./plugin-settings.ts";
 import { createHarnessSettingsStore, type HarnessSettingsStore } from "./harness-settings.ts";
 import { buildOwnerContext } from "./context.ts";
-import { createUserProfileService, type UserProfileService } from "@savalet/profile-user";
+import { createUserProfileService, type KnowledgeProfileSource, type UserProfileService } from "@savalet/profile-user";
 import {
   createEmbeddingBridgeServer,
   createSavaletServer,
@@ -176,6 +177,37 @@ async function postJson(
     body: JSON.stringify(body),
   });
 }
+
+test("profile scenarios are owner-managed and context packs expose labels only for included preferences", async t => {
+  const { base } = await startServer(t);
+  const endpoint = "/api/admin/profile/scenarios";
+  const headers = { Authorization: "Bearer " + OWNER_TOKEN };
+  const create = { action: "create", label: "手工制作", keywords: ["皮具缝线"] };
+  assert.equal((await fetch(base + endpoint)).status, 403);
+  assert.equal((await postJson(base, endpoint, create)).status, 403);
+  assert.deepEqual(await (await fetch(base + endpoint, { headers })).json(), { scenarios: [] });
+  const added = await postJson(base, endpoint, create, headers);
+  assert.equal(added.status, 200);
+  const { scenarios: [item] } = await added.json();
+  assert.ok(item.scope.startsWith("domain:s_"));
+  assert.equal((await postJson(base, endpoint, { ...create, action: "update", scope: "ws:notes" }, headers)).status, 400);
+  assert.equal((await postJson(base, endpoint, { ...create, keywords: [123] }, headers)).status, 400);
+  assert.equal((await postJson(base, endpoint, create, headers)).status, 400);
+  const empty = await postJson(base, endpoint, { ...create, label: "个人旅行" }, headers);
+  const { scenarios: [, second] } = await empty.json();
+  const saved = await postJson(base, "/api/admin/profile", {
+    scope: item.scope, category: "communication", value: "在步骤前列出工具和材料", key: "supplies",
+  }, headers);
+  assert.ok(saved.ok);
+  assert.equal((await postJson(base, endpoint, { action: "delete", scope: item.scope }, headers)).status, 400);
+  assert.equal((await postJson(base, endpoint, { action: "delete", scope: second.scope }, headers)).status, 200);
+  const preview = await fetch(base + "/api/admin/context-pack/preview?profile_only=1&domain=" + item.scope, { headers });
+  assert.equal(preview.status, 200);
+  const body = await preview.json();
+  assert.match(body.combined_markdown, /手工制作/);
+  assert.match(body.combined_markdown, /工具和材料/);
+  assert.doesNotMatch(body.combined_markdown, /个人旅行|皮具缝线|domain:s_/);
+});
 
 test("storage transfer requires a local owner and rejects proxy and remote origins", async t => {
   const home = mkdtempSync(join(tmpdir(), "savalet-transfer-access-"));
@@ -729,6 +761,59 @@ test("admin profile list, confirm, reject and export stay inside owner scopes", 
   const forbidden = await fetch(`${base}/api/admin/profile/export?scope=ws:secret`, { headers });
   assert.equal(forbidden.status, 403);
   assert.equal(((await forbidden.json()) as Record<string, unknown>).error, "SCOPE_FORBIDDEN");
+});
+
+test("profile samples diverse private notes and verifies catalog, document, scope and version before using excerpts", async t => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-samples-"));
+  const profile = createUserProfileService({ storage_path: join(notesRoot, "profile.json") });
+  let captured: readonly KnowledgeProfileSource[] = [];
+  profile.synthesizeFromKnowledge = async (_ctx, sources) => {
+    captured = sources;
+    return [];
+  };
+  const file = (rel_path: string): FileRecord => ({
+    file_id: rel_path, doc_id: rel_path, rel_path, mime: rel_path.endsWith(".md") ? "text/markdown" : "application/json",
+    workspace_id: "ws_notes", visibility: "ws:notes", index_state: "indexed", size_bytes: 32,
+    content_hash: "latest", processing_depth: "deep-index", indexed_at: null, error_message: null,
+    source_updated_at: "2026-01-01T00:00:00Z",
+  });
+  const files = [
+    file("package.json"), file("tsconfig.json"), file("笔记/一.md"), file("笔记/二.md"), file("笔记/三.md"),
+    file("绘画/颜色.md"), file("校验/跨库.md"), file("范围/公开.md"), file("文档/错误.md"), file("版本/过期.md"),
+    { ...file("照片/春日.jpg"), index_state: "skipped" as const, mime: "image/jpeg", processing_depth: "catalog-only" as const },
+    { ...file("隐藏/错库.md"), workspace_id: "ws_other" }, { ...file("隐藏/博客.md"), visibility: "blog-public" },
+    { ...file("隐藏/已删除.md"), index_state: "deleted" as const },
+  ];
+  const ipc = createMockSavaletdClient();
+  const reads: Parameters<SavaletdClient["sliceDocument"]>[0][] = [];
+  const catalogs: Parameters<SavaletdClient["listCatalog"]>[0][] = [];
+  ipc.listCatalog = async params => {
+    catalogs.push(params);
+    return { files, total: files.length };
+  };
+  ipc.sliceDocument = async params => {
+    reads.push(params);
+    const path = params.doc_id;
+    return { evidence: {
+      evidence_id: "ev", source_type: "note", source_id: "notes", title: "记录",
+      doc_id: path.includes("错误") ? "different" : path,
+      locator: { workspace_id: path.includes("跨库") ? "ws_other" : "ws_notes", path },
+      visibility: path.includes("公开") ? "blog-public" : "ws:notes",
+      content_version: path.includes("过期") ? "old" : "latest",
+      text: "---\ntags: [风景]\n---",
+    } };
+  };
+  const { base } = await startServer(t, { notesRoot, ipc, profile });
+  const result = await postJson(base, "/api/admin/profile/synthesize", {}, { Authorization: "Bearer " + OWNER_TOKEN });
+  assert.equal(result.status, 200);
+  assert.ok(catalogs.some(c => c.workspace_id === "ws_notes" && c.visible_scopes.includes("ws:notes") &&
+    !c.visible_scopes.includes("blog-public")));
+  assert.equal(reads.length, 6);
+  assert.equal(new Set(reads.map(r => r.doc_id.split("/")[0])).size, 6);
+  assert.ok(reads.every(r => r.workspace_id === "ws_notes" && r.visible_scopes.join() === "ws:notes" && r.doc_id.endsWith(".md")));
+  assert.equal(captured[0]?.sample_files.length, 11);
+  assert.ok(captured[0]?.sample_files.some(f => f.mime === "image/jpeg"));
+  assert.deepEqual(captured[0]?.excerpts.map(e => e.rel_path.split("/")[0]).sort(), ["笔记", "绘画"]);
 });
 
 test("admin profile synthesize scans catalogRes.files and owner sessions programmatically and supports batch review", async (t) => {
@@ -3294,6 +3379,13 @@ test("Wave 2B: admin profile CRUD (keyless POST, PATCH, restore, purge DELETE, p
         indexed_at: new Date().toISOString(),
         error_message: null,
       },
+      // Knowledge suggestions require multiple distinct documents.
+      {
+        file_id: "f_note", doc_id: "doc_note", workspace_id: "ws_notes",
+        rel_path: "随记.txt", mime: "text/plain", size_bytes: 48, content_hash: "h_note",
+        processing_depth: "deep-index", visibility: "ws:notes", index_state: "indexed",
+        source_updated_at: null, indexed_at: new Date().toISOString(), error_message: null,
+      },
     ],
     evidences: [
       {
@@ -3329,7 +3421,7 @@ test("Wave 2B: admin profile CRUD (keyless POST, PATCH, restore, purge DELETE, p
   const { base } = await startServer(t, {
     ipc: spyIpc,
     llm,
-    services: { profile_user: realProfile },
+    profile: realProfile,
   });
   const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
 

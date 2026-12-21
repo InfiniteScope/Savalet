@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import type { DiscoveryEntry, DiscoveryState } from "@savalet/contracts";
-import { deviceTranslate, initialFilters, inputTopics, readingList } from "./discover.ts";
+import { availableSuggestions, deviceTranslate, initialFilters, inputTopics, readingList } from "./discover.ts";
 
 const entry: DiscoveryEntry = {
   id: "2612.01000", authors: ["Ada Lovelace"], published: "2026-11-01", title: "SQL for beginners",
@@ -19,6 +19,9 @@ test("custom topics accept pasted lists and preserve aliases without duplicating
   assert.deepEqual(inputTopics(["SQL"], "sql， Rust、数据库 | sqlite\n Query   Planner;Ｒｕｓｔ"),
     ["SQL", "Rust", "数据库 | sqlite", "Query Planner"]);
   assert.deepEqual(inputTopics([], ""), []);
+  const chosen = inputTopics([], "摄影 ｜ Photography、编织");
+  assert.deepEqual(chosen, ["摄影 | Photography", "编织"]);
+  assert.deepEqual(availableSuggestions(["ＰＨＯＴＯＧＲＡＰＨＹ", "摄影", "编织", "书法"], chosen), ["书法"]);
 });
 
 test("local reading filters separate interests, search across the cache and never surface hidden posts by default", () => {

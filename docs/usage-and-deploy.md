@@ -5,10 +5,14 @@
 在仓库根目录执行[本地试用命令](../README.md)。Node.js 24 可直接加载项目的 TypeScript 入口。需要桌面窗口时选用[桌面命令](../apps/desktop/README.md)，无需再开一份 `pnpm start`。
 
 1. 需要自定义目录时，将 [savalet.example.yaml](../config/savalet.example.yaml) 复制为 `config/savalet.local.yaml`。已有本机配置请保留。只登记指定目录，区分 `blog-public` 和私人作用域。也可通过 `SAVALET_CONFIG` 指定配置路径。
-2. 参照 [.env.example](../.env.example) 将所用服务的密钥放在 `.env.local`。模型和向量服务分别使用 `SAVALET_LLM_API_KEY`、`SAVALET_EMBED_API_KEY` 等变量，名称与所选配置一致。不要把密钥写进前端或提交私人配置。
+2. 桌面用户可直接在设置中接入模型。使用环境变量部署时，参照 [.env.example](../.env.example) 在 `.env.local` 中填写所需服务。不要把密钥写进前端或提交私人配置。
 3. [启动器](../scripts/start-local.mjs)读取环境和[应用配置](../apps/server/src/config.ts)。`local` 模式未配置主人令牌时会生成临时令牌。本机直连可通过 `/api/auth/local-bootstrap` 建立主人会话。转发请求不享受本机自动登录，身份和写入权限由服务端核验，见[接口 §13](init/interface-contracts.md)。
 
 在「设置 → 模型与 RAG」选择服务商并粘贴密钥，读取目录后可按名称筛选模型。向量和重排使用各自的配置。目录按服务商声明的用途或模型名分类，找不到时可查看完整目录。自建服务可展开连接设置填写最终地址，手动刷新目录或输入模型 ID。通过连接测试后再保存。切换协议、主机或端口时，设置页会清空尚未提交的密钥。原服务保存的密钥不会转交给新地址。模型请求遇到 HTTP 重定向会停止。
+
+通过环境变量接入 OpenAI 兼容接口时，填写 `SAVALET_LLM_BASE_URL`、`SAVALET_LLM_MODEL` 和 `SAVALET_LLM_API_KEY`。需要分开路由时，用 `SAVALET_LLM_FAST_MODEL`、`SAVALET_LLM_MAIN_MODEL` 分别指定两个模型。已有 YAML 的 `llm.base_url`、`fast_model`、`main_model` 仍可使用。只填写一个模型 ID 时，两种任务共用它。仅设置密钥不会自动选择服务商或模型。
+
+远程向量服务需将 `SAVALET_EMBED_PROVIDER` 设为 `remote_openai_compat`，填写 `SAVALET_EMBED_BASE_URL`、`SAVALET_EMBED_MODEL` 和 `SAVALET_EMBED_API_KEY`，并将 YAML 的 `embedding.dimensions` 设为模型实际维度。使用自定义 `api_key_env` 时只读取指定名称的变量。
 
 在「设置 → 跨端接入」重新扫描时，Savalet 检查可执行文件和启动脚本，单独列出仅有配置的记录。未列出的 CLI 可用命令名查找。没有自动配置适配器时，复制本机 MCP 配置，按目标客户端的格式手动合并。
 
@@ -35,6 +39,8 @@
 2. 在右侧「知识库」点击「添加目录」或「粘贴路径」挂载本机资料目录并等待索引。
 3. 在对话区提问，点击回答中的引用标记，即可在右侧「证据」核对原文与行号。
 4. 打开「用户画像」，写一句你经常要交代的话，比如“改稿时请保留我的例子和语气”。可以先选一个示例再改，按 Ctrl + Enter（macOS 用 ⌘ + Enter）保存并生效。自动整理的建议在「待审建议」里，确认后生效。
+
+有些偏好只在特定情况下适用。在「用户画像 → 管理场景」里新建一个场景，比如「家庭旅行」，填入「亲子游」等关键词，再添加偏好「每天最多安排两个景点，午后留出休息时间」。下次问「这周末亲子游怎么安排」时，Savalet 和主动查询画像的外部 Agent 就能用上这条偏好。提问需包含场景名或关键词，至少两个字符才能自动匹配。场景改名不影响原有偏好，删除前请先移动或移除相关偏好和待审建议。工作区范围仍由你能访问的资料决定。
 
 已有用户或跳过引导后，随时可在「设置 → 使用帮助」中点击重看按钮重新打开教程。
 
@@ -151,6 +157,8 @@ pnpm connect:preferences --apply --feedback opencode dsh-headless dsh-desktop co
 以下示例面向只提供公开问答的实例。部署参数仍有[待决定项 O006](init/decisions.md)。
 
 从个人版模板部署时，请在独立的服务器配置中替换 `workspaces` 和 `plugins`，下例假设公开资料位于 `./articles`。已在设置中卸载插件的实例需要先在管理界面装回并启用。停用或卸载会同时关闭匿名问答、图谱、MCP 和上下文简报的访客入口。
+
+博客插件将目录下的 `content/blog/示例.md` 映射到 `/blog/示例`。需要跨站跳转或在外部客户端展示可点击的绝对链接时，请设置 `server.public_site_base_url` 或 `SAVALET_PUBLIC_BASE_URL` 为自己的站点根地址，例如 `https://example.org`。
 
 ```yaml
 deployment:

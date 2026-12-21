@@ -466,6 +466,7 @@ function createExecutor(
         if (!requested.includes(scope)) requested.push(scope);
       }
     }
+    const allDomains = requested.length === 0 && allowedScopes.includes("global");
     if (requested.length === 0) requested = [...allowedScopes];
 
     const ctx = contextFor("savalet_get_user_profile");
@@ -477,6 +478,7 @@ function createExecutor(
     try {
       const exported = await service.exportProfile(ctx, {
         scope_filter: requested,
+        ...(allDomains ? { all_domains: true } : {}),
         include_drafts: booleanArg(args, "include_drafts"),
       });
       const conciseText =

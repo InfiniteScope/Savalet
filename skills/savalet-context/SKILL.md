@@ -25,7 +25,8 @@ Savalet 是用户的本地个人知识库与跨端上下文大脑。你可以通
 
 ### 通道 A：零服务 CLI（免启动 `pnpm start` · 最低 Token 开销 · 首选）
 
-用户已允许本机知识库接入，且当前环境可以执行终端命令时，可运行以下命令。仅授权偏好时不要查库。\n找不到 `savalet` 命令时，请使用文末“本机命令示例”中的完整路径。当 `savaletd` 未运行时会自动以**只读模式直连本地 `savalet.sqlite`**，
+用户已允许本机知识库接入，且当前环境可以执行终端命令时，可运行以下命令。仅授权偏好时不要查库。
+找不到 `savalet` 命令时，请使用文末“本机命令示例”中的完整路径。当 `savaletd` 未运行时会自动以**只读模式直连本地 `savalet.sqlite`**，
 毫秒级返回结果，无需开后台服务或付费服务器：
 
 ```bash
@@ -33,23 +34,23 @@ Savalet 是用户的本地个人知识库与跨端上下文大脑。你可以通
 savalet brief "你的检索关键词" --top-k 5 --max-chars 6000
 
 # 指定知识库分区检索（按分区名、ID 或作用域匹配）
-savalet brief "Claude Code 架构设计" --partition Harness-Paper --top-k 5
+savalet brief "上次会议的待办事项" --partition "<分区名>" --top-k 5
 
-# 2) 分层文档导航：先看长论文/长代码的 L0 概览与 L1 章节树（含精确行号范围）
+# 2) 分层文档导航：先看长文档的 L0 概览与 L1 章节树（含精确行号范围）
 savalet outline <doc_id> --max-depth 4
 
 # 3) 按需精准切片精读目标章节（L2 原文行号切片）
 savalet slice <doc_id> --start 120 --end 200
 
 # 4) 沉淀跨端知识批注（如踩坑记录、架构洞见、勘误；写入独立批注层，绝不改动原文件）
-savalet annotate <doc_id> --title "公式 (4) 实现细节" --body "实际代码分母多了 sqrt(d)" --kind pitfall --lines 120-145 --agent antigravity
+savalet annotate <doc_id> --title "<标题>" --body "<核对过的发现>" --kind pitfall --lines 120-145 --agent "<当前 Agent 名称>"
 
 # 查看现有知识批注与内容漂移状态（原文变更会自动标注「可能过时」）
 savalet annotations --status active --doc <doc_id>
 
 # 5) 用户要求导出时，先核对偏好和资料范围。省略范围将包含全部可见分区
-savalet export-pack --profile-only --domain writing
-savalet export-pack --partition Harness-Paper --out ./savalet-context-pack
+savalet export-pack --profile-only --domain global
+savalet export-pack --partition "<分区名>" --out ./savalet-context-pack
 ```
 
 > Windows 若未将 `bin/` 加入全局 `PATH`，可直接调用仓库内启动器：
@@ -83,15 +84,11 @@ savalet export-pack --partition Harness-Paper --out ./savalet-context-pack
 | 分域用户画像 | `savalet export-pack --domain <d>` | `savalet_get_user_profile` | 支持细分场景 `domain`；默认仅 `active`；公开访客永远为空 |
 | 提交偏好草稿 | — | `savalet_propose_profile_draft` | `prefs` 只传 `statement`。完整工具按参数说明附上来源与摘录。均须本人审核 |
 
-## 场景分域参数（`domain`）
+## 按场景取偏好
 
-- `open_source`：开源项目与软件工程
-- `math_modeling`：数学建模与科研分析
-- `ai_agent`：AI / Agent / RAG 研发
-- `design_ui`：前端交互与视觉设计
-- `writing`：文档写作与知识整理
-- `casual_chat`：日常闲聊与通识探索
-- `global`：仅读取全局通用偏好（不混入细分场景）
+通常传入本轮问题，省略 `domain`，由 Savalet 匹配本人设置的场景和关键词。不要根据职业、技术栈或资料目录猜测场景。
+
+用户明确要求限制范围时，`global` 只取全局偏好。指定场景时使用已知的场景 ID，保留全局和该场景的生效偏好。场景名称可以修改，显示名不等于 ID。
 
 ## 引用与安全边界
 

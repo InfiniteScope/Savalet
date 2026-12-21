@@ -26,7 +26,7 @@ import type { CorpusProfileService } from "@savalet/profile-corpus";
 import type { UserProfileService } from "@savalet/profile-user";
 import type { WebToolsService } from "@savalet/web-tools";
 import type { OrchestratorDeps } from "@savalet/orchestrator";
-import { isPublicWorkspace, noteScopeForWorkspace, supportsPublicArticles, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
+import { configuredLlm, isPublicWorkspace, noteScopeForWorkspace, supportsPublicArticles, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
 import { COMPANION_PLUGIN_ID, HARNESS_DOCK_PLUGIN_ID } from "./desktop-bridge.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
@@ -331,14 +331,8 @@ export function createLlmGateway(
   config: SavaletAppConfig,
   env: Record<string, string | undefined> = process.env,
 ): LlmGateway | undefined {
-  const apiKey = env[config.llm.api_key_env] ?? env.SAVALET_LLM_API_KEY;
-  if (typeof apiKey !== "string" || apiKey.length === 0) return undefined;
-  return createOpenAiCompatibleGateway({
-    baseUrl: config.llm.base_url,
-    apiKey,
-    fastModel: config.llm.fast_model,
-    mainModel: config.llm.main_model,
-  });
+  const target = configuredLlm(config, env);
+  return target ? createOpenAiCompatibleGateway(target) : undefined;
 }
 
 export function createAnnotationLookup(store: AnnotationStore, sqlitePath: string) {

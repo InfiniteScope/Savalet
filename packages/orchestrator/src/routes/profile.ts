@@ -1,6 +1,6 @@
 import type { CorpusProfile, Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, evaluatePolicy, redactText } from "@savalet/policy-core";
-import { allBuiltinDomainScopes, buildAgentProfileMarkdown, formatOwnerPortrait, isCurrentInterest, isLesson, matchesLesson, parseLesson } from "@savalet/profile-user";
+import { isDomainScope, buildAgentProfileMarkdown, formatOwnerPortrait, isCurrentInterest, isLesson, matchesLesson, parseLesson } from "@savalet/profile-user";
 import { profileQueryKind } from "@savalet/router";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import {
@@ -371,7 +371,7 @@ export async function handleUserProfileDirectQuery(
   const recap = kind === "experience" || kind === "memory" || kind === "interest" || kind === "basis";
   const workspace = resolveWorkspaceScope(ctx);
   const scopeFilter = recap
-    ? ["global", ...allBuiltinDomainScopes(), ...(workspace?.startsWith("ws:") ? [workspace] : [])]
+    ? ["global", ...(workspace?.startsWith("ws:") ? [workspace] : [])]
     : resolveUserProfileScopeFilter(ctx);
   try {
     const exported = await traceStep(
@@ -391,6 +391,7 @@ export async function handleUserProfileDirectQuery(
       () =>
         deps.userProfile!.exportProfile(ctx, {
           scope_filter: scopeFilter,
+          all_domains: true,
           include_drafts: false,
           ...(recap ? { omit_markdown: true } : {}),
         }),
@@ -418,12 +419,12 @@ export async function handleUserProfileDirectQuery(
     }
     if (recap) {
       const items = entries.filter(entry =>
-        scopeFilter.includes(entry.scope) && isCurrentInterest(entry, deps.now?.()) &&
+        (scopeFilter.includes(entry.scope) || isDomainScope(entry.scope)) && isCurrentInterest(entry, deps.now?.()) &&
         (kind !== "interest" || entry.category === "interest"));
       const subject = kind === "interest" ? "兴趣" : "偏好";
       return {
         text: items.length
-          ? redactText(formatOwnerPortrait(items, kind))
+          ? redactText(formatOwnerPortrait(items, kind, exported.scenario_labels))
           : `当前范围内还没有已确认的${subject}。你可以在用户画像中查看待确认的草稿。`,
         evidence_ids: [],
         content_version: `user_profile:${exported.exported_at}`,

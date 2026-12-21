@@ -82,13 +82,16 @@ export function publicSearchTopics(ctx: RequestContext): string[] | undefined {
     : reply;
   if (!subject || subject.length > 140 || declinesWeb(subject) ||
       /我的|本项目|仓库|知识库|笔记|文件|代码|私有|内部|[\\/@=]|https?:|token|密钥/i.test(subject)) return;
-  if (/小模型|小语言模型|轻量模型|小参数模型/i.test(subject) &&
-      /本地部署|推荐|选型|有哪些|选择|最近|最新/.test(subject)) {
+  // Only use a specialized source when the user asks for it. A personal
+  // observation about a model or an agent is not a request for tech news.
+  if (!/推荐|选型|怎么选|有哪些|有啥|有什么|是什么|值得关注|帮我找|查一下|搜一下|[?？]/.test(subject)) return;
+  if (/(?:小模型|小语言模型|轻量模型|小参数模型)/.test(subject) &&
+      /本地部署|语言模型|大模型|小参数模型|[0-9]\s*b\b|\bllm\b/i.test(subject)) {
     const size = subject.match(/(?:^|[^0-9.])([1-9](?:\.\d)?)\s*[bB](?![a-zA-Z0-9])/);
     if (!size && /\d\s*b\b/i.test(subject)) return;
     return ["small language models", ...(size ? [size[1] + "B"] : []), "local inference", "recent releases"];
   }
-  if (/(?:agent|智能体)(?:工程|开发|框架|领域)?/i.test(subject) &&
+  if (/(?:\bai\s*agents?\b|\bagent(?:工程|开发|框架|领域)|智能体)/i.test(subject) &&
       /(?:最近|最新|近期|本周|这周)/.test(subject) && /动态|进展|值得关注|新消息|新鲜事|有什么新闻/.test(subject))
     return ["AI agent engineering", "recent news"];
 }

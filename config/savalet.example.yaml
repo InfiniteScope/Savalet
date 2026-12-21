@@ -4,6 +4,8 @@
 server:
   host: 127.0.0.1
   port: 8787
+  # 仅在使用公开博客插件且需要绝对链接时填写。留空会生成 /blog/... 相对链接。
+  # public_site_base_url: https://example.org
 
 ipc:
   # Rust 常驻守护进程 savaletd 与 TypeScript 控制面的本地通信方式
@@ -27,12 +29,13 @@ workspaces: []
 #     allow_owner_write: false
 
 # 一般在「设置 → 模型与 RAG」选择服务商并加载模型目录。
-# 下面仅供使用环境变量的旧版双模型接口。未配置密钥时不会启用。
+# 如使用 OpenAI 兼容接口，可填写服务地址、实际模型 ID，并在环境变量中设置密钥。
+# 只填一个模型 ID 时，两种任务都使用它。默认不指定服务商。
 llm:
-  base_url: https://api.deepseek.com
+  # base_url: https://models.example.org/v1
   api_key_env: SAVALET_LLM_API_KEY
-  fast_model: deepseek-flash
-  main_model: deepseek-v4-pro
+  # fast_model: your-fast-model
+  # main_model: your-main-model
   prompt_cache_stable_prefix: true
 
 # 默认在本机计算。需要语义检索时可在设置中切换到向量模型。

@@ -60,6 +60,7 @@ export {
   computeCorpusSnapshot,
   corpusManualOverridePath,
   createCorpusProfileService,
+  representativeFiles,
   CorpusProfileError,
   DEFAULT_CORPUS_PROFILE_DATA_DIR,
 } from "./service.ts";

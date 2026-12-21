@@ -138,7 +138,10 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
     return () => window.removeEventListener("keydown", shortcut);
   });
 
-  const lists = { recommended: t("为你精选", "For you"), all: t("全部", "All"), saved: t("稍后阅读", "Saved"), hidden: t("已隐藏", "Hidden") };
+  const lists = { recommended: state?.topics.length ? t("关注主题", "Following") : t("订阅动态", "Feed"),
+    all: t("全部", "All"), saved: t("稍后阅读", "Saved"), hidden: t("已隐藏", "Hidden") };
+  const availableSources = state?.source_options.filter(source => state.sources.includes(source.id) ||
+    state.papers.some(item => (item.blog?.source ?? "arxiv") === source.id)) ?? [];
   const problem = {
     disabled: t("联网已关闭，仍可查看本机收录的内容。", "Web access is off. Cached items are available."),
     empty: t("arXiv 暂无更新。", "No updates from arXiv."),
@@ -153,7 +156,8 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
     <header className="v2-stage-header">
       <div className="v2-stage-header-left">
         <span className="v2-stage-title">{t("发现", "Discover")}</span>
-        {state?.daily && <span className="v2-scope-pill">{t("每日更新", "Daily")}</span>}
+        {state?.daily && state.sources.length > 0 && state.issue !== "disabled" &&
+          <span className="v2-scope-pill">{t("每日更新", "Daily")}</span>}
       </div>
       <div className="v2-stage-header-actions">
         <button className="v2-ghost-pill" aria-expanded={showPack} onClick={() => {
@@ -207,14 +211,13 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
               {filters.query ? <button aria-label={t("清除搜索", "Clear search")} onClick={() => { query(""); search.current?.focus(); }}>
                 <CloseIcon width={14} height={14}/></button> : <kbd>/</kbd>}
             </label>
-            <select className="select-input" aria-label={t("筛选来源", "Filter source")} value={filters.source}
+            {(availableSources.length > 1 || !!filters.source) && <select className="select-input" aria-label={t("筛选来源", "Filter source")} value={filters.source}
               onChange={e => filter({ source: e.target.value })}>
               <option value="">{t("全部来源", "All sources")}</option>
-              <option value="arxiv">{t("论文", "Papers")} · arXiv</option>
-              <option value="blogs">{t("博客与社区", "Blogs & community")}</option>
-              {state.source_options.filter(s => s.id !== "arxiv" && (state.sources.includes(s.id) ||
-                state.papers.some(p => p.blog?.source === s.id))).map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
+              {availableSources.some(s => s.id === "arxiv") && availableSources.length > 2 &&
+                <option value="blogs">{t("博客与社区", "Blogs & community")}</option>}
+              {availableSources.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>}
             {!!state.topics.length && <select className="select-input" aria-label={t("筛选主题", "Filter topic")} value={filters.topic}
               onChange={e => filter({ topic: e.target.value })}>
               <option value="">{t("全部主题", "All topics")}</option>
@@ -231,10 +234,16 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
             {filters.query || filters.topic || filters.source ? <>
               <p>{t("当前筛选下没有结果。", "No results with these filters.")}</p>
               <button className="v2-btn-pill" onClick={() => filter({ ...initialFilters, tab: filters.tab })}>{t("清除筛选", "Clear filters")}</button>
+            </> : filters.tab === "recommended" && !state.sources.length ? <>
+              <p>{t("还没有订阅来源。选择来源后，就能在这里浏览更新。", "Choose a source to start reading updates here.")}</p>
+              <button className="v2-btn-pill" onClick={() => setEdit(true)}>{t("选择来源", "Choose sources")}</button>
+              {!!results.counts.saved && <button className="v2-btn-pill" onClick={() => filter({ tab: "saved" })}>
+                {t("查看收藏", "View saved items")}</button>}
             </> : filters.tab === "recommended" && results.counts.all ? <>
-              <p>{t("暂时没有匹配的推荐。", "No matching recommendations yet.")}</p>
+              <p>{state.topics.length ? t("暂时没有匹配关注主题的新内容。", "No new items match your topics.")
+                : t("暂时没有新内容。", "No new items yet.")}</p>
               <button className="v2-btn-pill" onClick={() => filter({ tab: "all" })}>{t("浏览全部", "Browse all")}</button>
-            </> : <p>{filters.tab === "recommended" ? t("选择阅读来源，刷新后在这里浏览。", "Choose your sources, then refresh.") : t("这里还没有内容。", "Nothing here yet.")}</p>}
+            </> : <p>{t("这里还没有内容。", "Nothing here yet.")}</p>}
           </div>}
           {rows.slice(0, limit).map(p => {
             const translation = translations.get(p.id) ?? p.translation;

@@ -9,7 +9,7 @@ import type { DesktopCapture, DesktopShellRequest, DesktopShellState } from "@sa
  */
 
 import type { TranslationPackAction, TranslationPackStatus } from "@savalet/contracts/discovery";
-import type { DiscoveryAction, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
+import type { DiscoveryAction, DiscoveryState, DiscoveryTranslation, ProfileScenario, ScenarioChange } from "@savalet/contracts";
 import { readLegacyToken } from "./storage.ts";
 import type {
   AgentInstallApplyResponse,
@@ -999,6 +999,12 @@ export async function fetchDocumentSlice(query: DocumentQuery, signal?: AbortSig
 }
 
 export type AddProfileInput = ManualProfileInput;
+
+export async function profileScenarios(change?: ScenarioChange): Promise<ProfileScenario[]> {
+  const payload = await requestJson<{ scenarios: ProfileScenario[] }>("/api/admin/profile/scenarios", change
+    ? { method: "POST", body: JSON.stringify(change) } : {});
+  return payload.scenarios;
+}
 
 /** 主人手动新增一条显式偏好条目（`key` 可选，由服务端自动生成）。 */
 export async function addProfileEntry(input: AddProfileInput): Promise<ProfileEntry | null> {

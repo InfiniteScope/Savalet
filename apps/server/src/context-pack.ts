@@ -12,7 +12,7 @@ import type {
 } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
 import type { CorpusProfileService } from "@savalet/profile-corpus";
-import { buildAgentProfileBrief, isDomainScope, PROFILE_DOMAIN_SPECS, type UserProfileService } from "@savalet/profile-user";
+import { buildAgentProfileBrief, isDomainScope, type UserProfileService } from "@savalet/profile-user";
 
 /**
  * 方案三：静态上下文镜像（Static Context Pack）纯程序化编译器（0 LLM 调用）。
@@ -33,8 +33,6 @@ export {
   CONTEXT_PACK_SCHEMA_VERSION, ContextPackError, validateContextPackTargetDir, writeContextPackToDir,
   type ContextPackFile, type WriteContextPackResult,
 } from "./context-pack-writer.ts";
-export const CONTEXT_PACK_DOMAINS = PROFILE_DOMAIN_SPECS.filter(spec => spec.scope !== "global")
-  .map(({ slug, label }) => ({ key: slug, label }));
 
 export interface ContextPackScope {
   profile_only?: boolean;
@@ -254,7 +252,9 @@ async function compileProfileMarkdown(
     })
     : [];
   const focus = domainFilter && domainFilter !== "global" ? "domain:" + domainFilter : undefined;
+  const scenarios = await profileUser?.listScenarios?.(ctx);
   const brief = buildAgentProfileBrief({
+    scenario_labels: Object.fromEntries((scenarios ?? []).map(s => [s.scope, s.label])),
     user_id: ctx.viewer.user_id,
     exported_at: nowIso,
     scope_filter: focus ? ["global", focus] : ["global"],

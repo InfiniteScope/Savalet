@@ -11,7 +11,13 @@ import type {
 import type { LlmGateway } from "@savalet/llm-gateway";
 
 export const PROFILE_USER_MODULE = "@savalet/profile-user";
-export type ScopedUserProfileExport = UserProfileExport;
+import type { ProfileScenario, ScenarioChange } from "./scenarios.ts";
+export type { ProfileScenario, ScenarioChange } from "./scenarios.ts";
+
+export type ScopedUserProfileExport = UserProfileExport & {
+  scenario_labels?: Record<string, string>;
+  matched_scenario?: string | null;
+};
 export type ScopedUserProfileEntry = UserProfileEntry;
 
 export interface UpsertProfileInput {
@@ -20,7 +26,7 @@ export interface UpsertProfileInput {
   category: UserProfileCategory;
   /** 可选：未提供时由 `category` + `meta.alias_from` / `label` / `value` 自动生成稳定键名。 */
   key?: string;
-  /** 可选：人类可读展示标题（例如 `DSH → DeepSeekHarness`）。 */
+  /** 可选：人类可读展示标题（例如 `周报 → 每周进度记录`）。 */
   label?: string;
   value: string;
   origin: UserProfileOrigin;
@@ -58,6 +64,10 @@ export interface DeleteProfileEntryOptions {
 }
 
 export interface UserProfileExportOptions {
+  /** Explicit all-scenario export, independent of the selected workspace. */
+  all_domains?: boolean;
+  /** Internal task lookup only. Never set on an explicit scope request. */
+  scenario_query?: { text: string; fallback: string | null };
   scope_filter: string[];
   include_drafts?: boolean;
   /** 仅供进程内按任务渲染使用，省去完整 Markdown 构造。 */
@@ -70,6 +80,7 @@ export interface PromptProfileSnapshotOptions {
   max_chars?: number;
   /** 当前提问命中到的细分场景作用域（如 `domain:math_modeling`），用于生成动态场景增量块。 */
   active_domain?: string | null;
+  scenario_labels?: Record<string, string>;
 }
 
 export interface PromptProfileSnapshot {
@@ -143,6 +154,8 @@ export interface ProfileSynthesisOptions {
 }
 
 export interface UserProfileService {
+  listScenarios?(ctx: RequestContext): Promise<ProfileScenario[]>;
+  manageScenario?(ctx: RequestContext, change: ScenarioChange): Promise<ProfileScenario[]>;
   /**
    * 写入条目：explicit 直接记为 active 并清除对应墓碑；inferred 默认记为 draft（D005），
    * 命中已忽略墓碑或 rejected 条目时直接跳过，绝不反复复活。
@@ -198,7 +211,7 @@ export interface UserProfileService {
   exportProfile(
     ctx: RequestContext,
     options: UserProfileExportOptions,
-  ): Promise<UserProfileExport>;
+  ): Promise<ScopedUserProfileExport>;
 
   /** 在本地对话结束后提炼隐式偏好草稿（含术语/简称、默认专业语境与追问纠偏）。 */
   extractImplicitDrafts(
@@ -276,7 +289,7 @@ export { durableStatement, parseRoutine } from "./experiences.ts";
 export { behaviorSuggestions, excludedFeedback, observeStyle } from "./behavior.ts";
 export { externalOptOut, externalPreference, externalTurnStatement, safeExternalStatement } from "./external-feedback.ts";
 export { externalHistorySuggestions } from "./external-history.ts";
-export { isCurrentInterest, parseInterestStatement } from "./interests.ts";
+export { confirmedInterestTopics, isCurrentInterest, parseInterestStatement } from "./interests.ts";
 export {
   declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, selectTaskContext, taskSupplementScopes, type TaskProfileOptions,
 } from "./task-profile.ts";

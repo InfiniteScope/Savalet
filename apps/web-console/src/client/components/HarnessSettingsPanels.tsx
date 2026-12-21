@@ -6,6 +6,7 @@
 
 import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet/contracts/agent-clients";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useScenarios } from "./ProfileScenarios.tsx";
 import { AgentLearning } from "./AgentLearning.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
 import {
@@ -157,8 +158,8 @@ const TONE_OPTIONS: ReadonlyArray<{
 }> = [
   {
     value: "partner",
-    title: "技术搭档",
-    desc: "自然、直接、结构清晰，优先结论与关键依据（默认）",
+    title: "自然交流",
+    desc: "根据问题和你确认过的偏好调整详略与语气（默认）",
   },
   {
     value: "concise",
@@ -184,7 +185,7 @@ const PROMPT_SNIPPETS: ReadonlyArray<{ label: string; text: string }> = [
   },
   {
     label: "+ 中文解释配英文术语",
-    text: "核心技术名词首次出现时保留英文原词（如「上下文压缩 / Context Compaction」）。",
+    text: "专业名词首次出现时，在中文后附上英文原词。",
   },
   {
     label: "+ 先给结论再给步骤",
@@ -205,7 +206,7 @@ function previewCompiledInstructionBlock(draft: HarnessInstructionsSettings): st
   } else if (draft.tone === "academic") {
     lines.push("- 表达风格：学术严谨，术语准确，明确区分已证实事实与推断。");
   } else {
-    lines.push("- 表达风格：技术搭档（默认），自然清晰，结论先行。");
+    lines.push("- 表达风格：跟随当前问题和已确认的偏好（默认）。");
   }
 
   if (draft.output_language === "zh") {
@@ -402,7 +403,7 @@ export function InstructionsSettingsPanel({
           maxLength={4000}
           value={draft.custom_prompt}
           onChange={(e) => setDraft((prev) => ({ ...prev, custom_prompt: e.target.value }))}
-          placeholder="写下希望 Savalet 在每次回答时默认遵循的规则，例如输出格式、常用技术栈偏好、术语约定、避坑提示等…"
+          placeholder="写下希望 Savalet 在每次回答时默认遵循的规则，例如输出格式、称呼、常用术语、需要避开的内容等…"
           aria-label="全局自定义指令"
         />
 
@@ -981,17 +982,6 @@ const INTEROP_CLIENTS: ReadonlyArray<{
   },
 ];
 
-const CONTEXT_PACK_DOMAIN_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: "all", label: "全部场景" },
-  { value: "global", label: "仅全局" },
-  { value: "open_source", label: "开源项目" },
-  { value: "ai_agent", label: "AI / Agent" },
-  { value: "math_modeling", label: "数学建模" },
-  { value: "design_ui", label: "视觉设计" },
-  { value: "writing", label: "文档写作" },
-  { value: "casual_chat", label: "日常闲聊" },
-];
-
 type StdioLaunch = { command: string; args: string[] };
 
 function dshSettings(mode: InteropModeKey, mcpEndpoint: string, stdio: StdioLaunch) {
@@ -1039,12 +1029,12 @@ function buildClientSnippet(
       `#    复制 skills/savalet-context/SKILL.md -> ${meta.skillPath}`,
       "",
       "# 2) 无需启动任何后台服务，直接检索本地知识库与分域画像（自动离线直读 SQLite）：",
-      'savalet brief "你的检索关键词" --domain ai_agent --top-k 5',
-      'savalet brief "论文核心架构" --partition Harness-Paper',
+      'savalet brief "你的检索关键词" --top-k 5',
+      'savalet brief "上次会议的待办事项" --partition "<分区名>"',
       "savalet slice doc_xxx --start 1 --end 80",
       "",
       "# Windows 未将 bin/ 加入 PATH 时，可直接调用仓库内启动器：",
-      '# <Savalet仓库>\\bin\\savalet.cmd brief "你的检索关键词" --domain open_source',
+      '# <Savalet仓库>\\bin\\savalet.cmd brief "你的检索关键词"',
     ].join("\n");
   }
 
@@ -1717,6 +1707,7 @@ type PackSelectionProps = Pick<InteropSettingsPanelProps, "partitions" | "onNoti
 function ContextPackPanel({ partitions, onNotify }: PackSelectionProps) {
   const [knowledge, setKnowledge] = useState("profile");
   const [domain, setDomain] = useState("all");
+  const scenes = useScenarios();
   const [drafts, setDrafts] = useState(false);
   const [revision, setRevision] = useState(0);
   const [snapshot, setSnapshot] = useState<{
@@ -1819,9 +1810,9 @@ function ContextPackPanel({ partitions, onNotify }: PackSelectionProps) {
         <label>
           <span className="v2-setting-label">画像场景</span>
           <select aria-label="画像场景" className="select-input" value={domain} disabled={!!busy} onChange={e => setDomain(e.target.value)}>
-            {CONTEXT_PACK_DOMAIN_OPTIONS.map(opt => (
-              <option key={opt.value} value={opt.value}>{opt.label}</option>
-            ))}
+            <option value="all">全部场景</option>
+            <option value="global">仅全局</option>
+            {scenes.items.map(item => <option key={item.scope} value={item.scope.slice(7)}>{item.label}</option>)}
           </select>
         </label>
         <label>
@@ -1841,6 +1832,7 @@ function ContextPackPanel({ partitions, onNotify }: PackSelectionProps) {
         </label>
       </div>
       <div className="v2-setting-desc">
+        {scenes.failed && "场景未能加载，请重新打开设置重试。"}
         {domain !== "all" && domain !== "global" && "此场景同时保留全局偏好。"}
         {profileOnly
           ? "不含工作区偏好、目录和文件名。"
@@ -2196,14 +2188,14 @@ export function StorageSettingsPanel({
           </div>
         </section>
       ) : null}
-      {/* 默认笔记目录（双层写策略·第 1 层：不打扰用户现有代码与论文目录） */}
+      {/* 默认笔记目录（双层写策略·第 1 层：不打扰用户现有资料目录） */}
       {defaultNotes ? (
         <section className="v2-st-card v2-notes-dir-card" data-setting="notes" tabIndex={-1}>
           <div className="v2-st-card-top">
             <div>
               <div className="v2-st-title">默认笔记目录</div>
               <div className="v2-st-sub">
-                Savalet 帮你新建的笔记、综述和草稿会默认保存在这里，不改动你原有的代码与论文文件夹。
+                Savalet 帮你新建的笔记、综述和草稿会默认保存在这里，不改动你原有的资料文件夹。
               </div>
             </div>
             <span className={defaultNotes.is_custom ? "v2-pill-tag confirmed" : "v2-pill-tag"}>

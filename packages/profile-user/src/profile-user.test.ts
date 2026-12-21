@@ -4,9 +4,11 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RequestContext, UserProfileEntry } from "@savalet/contracts";
+import { matchScenario } from "./scenarios.ts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import {
   analyzeConversationHistoryProgrammatically,
+  classifyScenarioDomain,
   behaviorSuggestions,
   extractCanonicalDialogueDrafts,
   formatTaskBrief,
@@ -19,6 +21,110 @@ import {
   UserProfileError,
   type UserProfileService,
 } from "./index.ts";
+
+test("a fresh profile has no author scenarios, only owner-created and used scopes are listed", async () => {
+  await withService(async (profile, storage_path) => {
+    const ctx = ownerCtx("");
+    assert.deepEqual(await profile.listScenarios!(ctx), []);
+    assert.deepEqual(await profile.extractImplicitDrafts(ctx, "以后代码都放在 /home/example/private/notes.md 里。"), []);
+    const create = { action: "create", label: "户外写生", keywords: ["水彩画", "油画棒", "水彩画"] } as const;
+    await assert.rejects(profile.listScenarios!(guestCtx()), UserProfileError);
+    await assert.rejects(profile.manageScenario!(guestCtx(), { action: "create", label: "不允许" }), UserProfileError);
+    const [scene] = await profile.manageScenario!(ctx, { ...create, keywords: [...create.keywords] });
+    assert.deepEqual(scene!.keywords, ["水彩画", "油画棒"]);
+    const scope = scene!.scope;
+    await assert.rejects(profile.manageScenario!(ctx, { action: "create", label: " 户外写生 " }), /已经存在/);
+    for (const label of ["global", "全局通用", "标题\n另一条", "abc*"]) {
+      await assert.rejects(profile.manageScenario!(ctx, { action: "update", scope, label }), UserProfileError);
+    }
+    const other = { ...ctx, viewer: { ...ctx.viewer, user_id: "another" } };
+    assert.deepEqual(await profile.listScenarios!(other), []);
+    await assert.rejects(profile.manageScenario!(other, { action: "delete", scope }), UserProfileError);
+    const reopened = createUserProfileService({ storage_path });
+    assert.deepEqual(await reopened.listScenarios!(ctx), [scene]);
+    const [draft] = await reopened.extractImplicitDrafts(ctx, "以后水彩画的材料清单用表格。");
+    assert.equal(draft!.scope, scope);
+    assert.equal(draft!.status, "draft");
+    assert.match(draft!.value, /水彩画的材料清单用表格/);
+    assert.doesNotMatch(draft!.value, /对比方案/);
+    await assert.rejects(profile.manageScenario!(ctx, { action: "delete", scope }), /偏好/);
+    await profile.reviewDraft(ctx, draft!.entry_id, "active");
+    const restricted = await profile.exportProfile(ctx, { scope_filter: ["global", "ws:notes"] });
+    assert.equal(restricted.entries.length, 0);
+    const all = await profile.exportProfile(ctx, { scope_filter: ["global"], all_domains: true });
+    assert.match(all.markdown_snippet, /户外写生/);
+    assert.ok(!JSON.stringify(all).includes("油画棒"));
+    await assert.rejects(profile.manageScenario!(ctx, { action: "delete", scope }), /偏好/);
+    await profile.updateEntry!(ctx, draft!.entry_id, { scope: "ws:notes" });
+    assert.deepEqual(await profile.manageScenario!(ctx, { action: "delete", scope }), []);
+    await assert.rejects(reopened.updateEntry!(ctx, draft!.entry_id, { scope }), UserProfileError);
+    assert.equal((await reopened.listEntries(ctx))[0]?.scope, "ws:notes");
+  });
+});
+
+test("literal matching respects word boundaries, negation and equally strong competing signals", () => {
+  const art = { scope: "domain:brush", label: "绘画", keywords: ["Art", "色彩"], custom: true };
+  const garden = { scope: "domain:flowers", label: "花艺", keywords: ["色彩", "色彩搭配"], custom: true };
+  for (const scenes of [[art, garden], [garden, art]]) {
+    assert.equal(matchScenario("The cart is ready", scenes), undefined);
+    assert.equal(matchScenario("without art", scenes), undefined);
+    assert.equal(matchScenario("谈谈色彩", scenes), undefined);
+    assert.equal(matchScenario("ＡＲＴ lessons", scenes), art);
+    assert.equal(matchScenario("想了解色彩搭配", scenes), garden);
+    assert.equal(matchScenario("不谈绘画，只讲花艺", scenes), garden);
+  }
+});
+
+test("customizing a legacy scope retires its old inference and teaching shortcuts", async () => {
+  await withService(async service => {
+    const ctx = ownerCtx("");
+    const scope = "domain:casual_chat";
+    const entry = await service.upsertEntry(ctx, {
+      user_id: ctx.viewer.user_id, scope, key: "teaching", category: "communication",
+      origin: "explicit", value: "用类比解释陌生概念。", source_session_id: ctx.session_id, excerpt: "教学",
+    });
+    const lookup = (text: string, fallback: string | null = null) => service.exportProfile(ctx, {
+      scope_filter: ["global", scope], scenario_query: { text, fallback },
+    });
+    assert.equal((await lookup("解释一下光合作用")).entries.length, 1);
+    await service.manageScenario!(ctx, { action: "update", scope, label: "自然课", keywords: ["植物学"] });
+    assert.deepEqual((await lookup("解释一下光合作用")).entries, []);
+    assert.deepEqual((await lookup("早安", scope)).entries, []);
+    assert.deepEqual(await service.extractImplicitDrafts(ctx, "以后闲聊时像朋友一样就好。"), []);
+    assert.equal((await lookup("植物学的例子")).entries[0]?.entry_id, entry.entry_id);
+    assert.equal((await service.exportProfile(ctx, { scope_filter: [scope] })).entries[0]?.entry_id, entry.entry_id);
+  });
+});
+
+test("a topic observation needs independent user conversations, not a list of likely disciplines", () => {
+  const chat = (session_id: string, text: string) => ({ session_id, title: "", turns: [
+    { role: "user" as const, text },
+    { role: "assistant" as const, text: "介绍一下量子力学" },
+  ] });
+  const one = chat("a", "介绍一下陶瓷修复");
+  const unrelated = chat("b", "代码仓库里的用户画像模块怎么写？");
+  const focus = (sessions: ReturnType<typeof chat>[]) =>
+    analyzeConversationHistoryProgrammatically(sessions).find(d => d.key === "dialogue_focus");
+  assert.equal(focus([one, one, unrelated]), undefined);
+  const result = focus([one, chat("c", "讲讲陶瓷修复"), unrelated]);
+  assert.equal(result?.value, "最近聊过「陶瓷修复」。");
+  assert.equal(result?.observation_count, 2);
+  assert.equal(result?.scope, "global");
+  for (const text of ["这件衣服看起来太廉价了", "这个菜很清爽", "如何设计家庭旅行线路？", "测试下新相机的性能", "仓库里还有库存吗？"]) {
+    assert.equal(classifyScenarioDomain(text), "global", text);
+    assert.deepEqual(extractCanonicalDialogueDrafts(text), [], text);
+  }
+  for (const task of ["烘焙", "插花", "换盆", "骑行"]) {
+    const [item] = extractCanonicalDialogueDrafts("我" + task + "时习惯先检查需要的工具。");
+    assert.equal(item?.value, task + "时，先检查需要的工具。");
+  }
+  const [ideas] = extractCanonicalDialogueDrafts("以后帮我策划活动先讲思路。");
+  assert.match(ideas!.value, /思路/);
+  assert.doesNotMatch(ideas!.value, /公式|代码|推导/);
+  const [code] = extractCanonicalDialogueDrafts("以后代码示例优先用 Kotlin。");
+  assert.match(code!.value, /Kotlin/);
+  assert.doesNotMatch(code!.value, /Rust|Python|单元测试|函数式/);
+});
 
 function ownerCtx(workspaceId = "ws_savalet"): RequestContext {
   return {
@@ -103,7 +209,7 @@ test("concurrent manual additions deduplicate under the shared lock without chan
     await Promise.all([first.listEntries(ctx), second.listEntries(ctx)]);
     const input = {
       user_id: "local_owner", scope: "global", category: "workflow",
-      value: "Keep  the original examples.", origin: "explicit", source_session_id: "manual_webui",
+      value: "Keep  the original examples.", origin: "explicit", source_session_id: "manual_webui", excerpt: "Keep the original examples.",
     } as const;
     const results = await Promise.allSettled([
       first.upsertEntry(ctx, { ...input, key: "explicit_aaaaaaaaaaaaaaaa" }),
@@ -136,7 +242,7 @@ test("manual additions cannot bypass review or revive ignored suggestions with f
     });
     const submit = () => service.upsertEntry(ctx, {
       user_id: "local_owner", scope: "global", category: "terminology", key: "explicit_0000000000000001",
-      value: "sv means another term", meta: { alias_from: "sv", alias_to: "another term" },
+      value: "sv means another term", excerpt: "sv means another term", meta: { alias_from: "sv", alias_to: "another term" },
       origin: "explicit", source_session_id: "manual_webui",
     });
     await assert.rejects(submit, isProfileError("INVALID_STATE"));
@@ -761,11 +867,11 @@ test("programmatic synthesis analyzes knowledge base + conversation history with
       assert.ok(created.every((e) => e.status === "draft"));
 
       const keys = new Set(created.map((e) => e.key));
-      assert.ok(keys.has("primary_domains"), "应归纳核心研究与关注领域");
+      assert.ok(keys.has("primary_domains"), "应识别多份资料中的主题");
       assert.ok(keys.has("recent_focus"), "应识别近 30 天活跃重心");
       assert.ok(keys.has("tech_stack"), "应识别 Python/TypeScript/LaTeX 技术栈");
-      assert.ok(keys.has("knowledge_workflow"), "应归纳知识沉淀与文档习惯");
-      assert.ok(keys.has("dialogue_focus"), "应结合历史问答与回复引用归纳高频主题");
+      assert.ok(keys.has("knowledge_workflow"), "应统计资料格式");
+      assert.ok(!keys.has("dialogue_focus"), "每个话题只出现一次，不能归纳为反复讨论的主题");
       assert.ok(
         keys.has("response_structure") && keys.has("response_conciseness"),
         "应从对话反馈归纳表达风格",
@@ -797,8 +903,9 @@ test("programmatic synthesis analyzes knowledge base + conversation history with
       assert.equal(confirmed.length, created.length);
       assert.ok(confirmed.every((e) => e.status === "active"));
 
-      // 导出 Agent-ready 自然语言 Markdown 简报
+      // 导出所有场景的 Agent-ready 自然语言 Markdown 简报
       const exported = await service.exportProfile(ctx, {
+        all_domains: true,
         scope_filter: ["global", "ws:savalet"],
       });
       assert.match(exported.markdown_snippet, /^## 协作偏好/);

@@ -8,7 +8,7 @@ const shortcuts = {
   folder: [FolderIcon, "添加资料目录", "预览内容，再决定是否加入知识库", "Add a folder", "Review the contents before indexing"],
   model: [CpuIcon, "接入对话模型", "使用云端服务或本机模型", "Connect a model", "Choose a provider or use a local model"],
   agents: [PlugIcon, "连接外部 Agent", "让常用的工具按需查阅资料和偏好", "Connect an agent", "Use your library and preferences in other tools"],
-  discover: [BookmarkNoteIcon, "发现新资料", "关注感兴趣的论文和技术博客", "Discover", "Follow papers and engineering blogs"],
+  discover: [BookmarkNoteIcon, "发现新资料", "选择来源，追踪感兴趣的话题", "Discover", "Pick sources and follow your interests"],
   atlas: [AtlasIcon, "浏览知识图谱", "从主题出发找相关资料", "Browse the atlas", "Follow topics to the original files"],
   select: [SlidersIcon, "选择知识库", "查看可用的目录和索引进度", "Choose a library", "Check available folders and indexing"],
   ask: [SearchIcon, "对照不同资料的观点", "填入想比较的话题", "Compare sources", "Choose a topic to compare"],

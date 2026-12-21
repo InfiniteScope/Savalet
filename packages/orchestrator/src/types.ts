@@ -13,7 +13,6 @@ import type {
   UserProfileCategory,
   UserProfileEntry,
   UserProfileEntryMeta,
-  UserProfileExport,
   UserProfileOrigin,
   UserProfileStatus,
 } from "@savalet/contracts";
@@ -67,8 +66,8 @@ export interface UpsertUserProfileInput {
 export interface UserProfileService {
   exportProfile(
     ctx: RequestContext,
-    options: { scope_filter: string[]; include_drafts?: boolean; omit_markdown?: boolean },
-  ): Promise<UserProfileExport>;
+    options: import("@savalet/profile-user").UserProfileExportOptions,
+  ): Promise<import("@savalet/profile-user").ScopedUserProfileExport>;
   listEntries?(
     ctx: RequestContext,
     filter?: { scope?: string; status?: UserProfileStatus },

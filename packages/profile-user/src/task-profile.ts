@@ -344,12 +344,12 @@ export function exampleContextHint(
 }
 
 /** 外部 Agent 只需可直接使用的偏好，不带来源会话、用户原话摘录或完整导出模板。 */
-export function formatTaskBrief(entries: readonly UserProfileEntry[], budget: number, exampleHint?: string): { text: string; truncated: boolean } {
+export function formatTaskBrief(entries: readonly UserProfileEntry[], budget: number, exampleHint?: string, labels?: Record<string, string>): { text: string; truncated: boolean } {
   const header = "# 用户画像";
   let text = header;
   let truncated = false;
   for (const entry of entries) {
-    const scope = isDomainScope(entry.scope) && !generalAnalogy(entry) ? `[${getDomainShortLabel(entry.scope)}] ` : "";
+    const scope = isDomainScope(entry.scope) && !generalAnalogy(entry) ? `[${labels?.[entry.scope] ?? getDomainShortLabel(entry.scope)}] ` : "";
     const line = `\n- ${scope}${preferenceText(entry)}`;
     if (text.length + line.length <= budget) text += line;
     else truncated = true;

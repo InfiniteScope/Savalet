@@ -1,0 +1,106 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { buildContextBrief } from "@savalet/app-mcp-server";
+import { createMockSavaletdClient, type RequestContext } from "@savalet/contracts";
+import { invalidateSessionProfileCache, loadOwnerProfileContext } from "@savalet/orchestrator";
+import { createUserProfileService } from "@savalet/profile-user";
+
+test("custom scenarios reach the owner prompt and MCP brief with reviewed preferences and current labels only", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-scenario-context-"));
+  const storage_path = join(dir, "profile.json");
+  const editor = createUserProfileService({ storage_path });
+  const ipc = createMockSavaletdClient();
+  const owner: RequestContext = {
+    request_id: "scenario-req", session_id: "scenario-session", message: "设置",
+    received_at: new Date().toISOString(), location: { kind: "local" },
+    viewer: { role: "owner", user_id: "scenario-owner", visible_scopes: ["global", "ws:notes"] },
+  };
+  t.after(async () => {
+    invalidateSessionProfileCache(owner.viewer.user_id, owner.session_id);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Separate readers model an already running chat and an external client.
+  const userProfile = createUserProfileService({ storage_path });
+  const mcp = {
+    ipc, profile_user: createUserProfileService({ storage_path }),
+    allowed_scopes: owner.viewer.visible_scopes, user_id: owner.viewer.user_id,
+  };
+  const brief = (query: string, domain?: string) => buildContextBrief(mcp, { query, domain });
+  async function load(query: string) {
+    const warnings: string[] = [];
+    const result = await loadOwnerProfileContext({ ...owner, message: query }, { ipc, userProfile }, warnings);
+    assert.deepEqual(warnings, []);
+    return result;
+  }
+  const alias = "香草盆栽";
+  const query = "这周我的香草盆栽要怎么浇水？";
+  const privateKeyword = "私人露台小本本";
+  const prefs = "先列光照和土壤要求，再写养护步骤。";
+  const general = "按日期标出提醒。";
+  const pending = "只推荐红陶花盆。";
+  const keywords = [alias, privateKeyword];
+  const created = await editor.manageScenario!(owner, { action: "create", label: "阳台园艺", keywords });
+  const scope = created[0]!.scope;
+  assert.match(scope, /^domain:s_[0-9a-f]{32}$/);
+  const entry = {
+    user_id: owner.viewer.user_id, scope, category: "communication" as const,
+    source_session_id: "settings", excerpt: "不应出现在回答中的原始摘录",
+  };
+  await editor.upsertEntry(owner, { ...entry, scope: "global", origin: "explicit", key: "calendar", value: general });
+  const draft = await editor.upsertEntry(owner, { ...entry, origin: "inferred", key: "pot", value: pending });
+  assert.equal(draft.status, "draft");
+
+  async function verify(query: string, expected?: string) {
+    const context = await load(query);
+    const response = await brief(query);
+    const prompt = [...context.core_prefix, ...context.domain_suffix].join("\n");
+    const markdown = response.user_profile_markdown ?? "";
+    assert.equal(context.active_domain === scope, Boolean(expected));
+    for (const text of [prompt, markdown]) {
+      assert.ok(text.includes(general), text);
+      assert.equal(text.includes(prefs), Boolean(expected), text);
+      if (expected) assert.ok(text.includes(expected), text);
+      else assert.doesNotMatch(text, /阳台园艺|窗台小花园/);
+      assert.ok(!text.includes(scope), text);
+      assert.ok(!text.includes(alias), text);
+    }
+    for (const output of [context, response]) {
+      const raw = JSON.stringify(output);
+      for (const hidden of [privateKeyword, pending, entry.excerpt]) assert.ok(!raw.includes(hidden), hidden);
+    }
+    return { prompt, markdown };
+  }
+  await verify(query);
+  const live = await editor.upsertEntry(owner, { ...entry, origin: "explicit", key: "care", value: prefs });
+  assert.equal(live.status, "active");
+  await verify(query, "阳台园艺");
+  await verify("帮我规划下周的游泳安排。");
+  await verify("不涉及香草盆栽，帮我安排游泳。");
+  const global = await brief(query, "global");
+  assert.ok(global.user_profile_markdown?.includes(general));
+  assert.doesNotMatch(global.rendered_markdown, /阳台园艺|养护步骤|红陶花盆/);
+  const guest = await buildContextBrief({ ...mcp, allowed_scopes: ["blog-public"] }, { query });
+  assert.equal(guest.user_profile_markdown, undefined);
+  const another = await buildContextBrief({ ...mcp, user_id: "another-owner" }, { query });
+  assert.equal(another.user_profile_markdown, undefined);
+
+  // Keep the same chat session, scope and entries. Both readers must refresh
+  // the display name, including the orchestrator's cached prompt snapshot.
+  await editor.manageScenario!(owner, { action: "update", scope, label: "窗台小花园" });
+  const renamed = await verify(query, "窗台小花园");
+  assert.doesNotMatch(renamed.prompt + renamed.markdown, /阳台园艺/);
+  const explicit = await brief("快到周末了，给我一个清单。", scope);
+  assert.ok(explicit.user_profile_markdown?.includes(prefs));
+  assert.ok(explicit.user_profile_markdown?.includes("窗台小花园"));
+  assert.ok(!JSON.stringify(explicit).includes(privateKeyword));
+  await verify("阳台园艺有哪些常见问题？");
+  await verify("窗台小花园有哪些常见问题？", "窗台小花园");
+
+  await editor.manageScenario!(owner, { action: "update", scope, label: "窗台小花园", keywords: ["薄荷换盆", privateKeyword] });
+  await verify(query);
+  await verify("薄荷换盆应该注意什么？", "窗台小花园");
+});

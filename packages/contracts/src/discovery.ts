@@ -1,4 +1,5 @@
-// Local topic expansion shared by subscription matching and the search box.
+// Optional search aliases for exact topic names. Never use this dictionary
+// to infer, enumerate or preselect the reader's interests.
 export const discoveryAliases = new Map([
   ["机器人", ["robotics", "robots", "humanoid"]],
   ["操作系统", ["operating system", "linux kernel"]],
@@ -20,14 +21,33 @@ export const discoveryAliases = new Map([
   ["上下文工程", ["context engineering", "context compression", "long context"]],
 ]);
 
+export function topicKey(topic: string): string {
+  return topic.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ")
+    .replace(/(?<=\p{Script=Han}) | (?=\p{Script=Han})/gu, "");
+}
+
+const canonical = new Map([...discoveryAliases.keys()].map(name => [topicKey(name), name]));
+
+export function topicLabel(topic: string): string {
+  return canonical.get(topicKey(topic)) ?? topic;
+}
+
 export function topicTerms(topic: string): string[] {
-  return topic.split("|").map(part => part.trim()).filter(Boolean)
-    .flatMap(part => [part.toLowerCase(), ...discoveryAliases.get(part.replace(/agent\s*工程/i, "Agent 工程")) ?? []]);
+  const words = topic.normalize("NFKC").split("|").map(part => part.trim().toLowerCase()).filter(Boolean);
+  // Explicit alternatives define their own scope, even for familiar words.
+  if (words.length !== 1 || !words[0]) return words;
+  return [...words, ...discoveryAliases.get(topicLabel(words[0])) ?? []];
+}
+
+export function discoveryTopicMatcher(topic: string) {
+  const patterns = topicTerms(topic).map(key =>
+    /^[a-z0-9]{1,4}$/.test(key) ? new RegExp("\\b" + key + "s?\\b") : key);
+  return (lowercaseText: string) => patterns.some(key =>
+    typeof key === "string" ? lowercaseText.includes(key) : key.test(lowercaseText));
 }
 
 export function matchesDiscoveryTopic(lowercaseText: string, topic: string) {
-  return topicTerms(topic).some(key =>
-    /^[a-z0-9]{1,4}$/.test(key) ? new RegExp("\\b" + key + "s?\\b").test(lowercaseText) : lowercaseText.includes(key));
+  return discoveryTopicMatcher(topic)(lowercaseText);
 }
 
 /** Preserve community labels such as "Show HN" outside the translated sentence. */
