@@ -1,6 +1,7 @@
 // Reviewed at build time. An adapter describes a layout and returns events.
 // Never use directory names or code supplied in an API request.
 import { historyFormats } from "./agent-history-formats.mjs";
+import { projectTranscripts } from "./agent-project-transcripts.mjs";
 
 const legacy = new Set(["codex", "dsh", "claude", "opencode"]);
 const part = /^[^/\\]+$/;
@@ -10,6 +11,7 @@ export const historyLayouts = Object.freeze({
   claude: { root: [".claude", "projects"], dirs: [part], file: /\.jsonl$/ },
   opencode: { root: [".local", "share", "opencode"], dirs: [], file: /^opencode\.db(?:-wal|-journal)?$/ },
   ...historyFormats,
+  ...projectTranscripts,
 });
 
 export function historyLayout(client) {
@@ -24,9 +26,9 @@ export function historyLayout(client) {
 }
 
 export function matchesHistoryPath(spec, segments) {
-  return segments.length === spec.dirs.length + 1 &&
+  return (segments.length === spec.dirs.length + 1 || segments.length - 1 === spec.inlineDepth) &&
     segments.every((name, i) => name && name !== "." && name !== ".." && !/[/\\:\0]/.test(name) &&
-      (spec.dirs[i] ?? spec.file).test(name));
+      (i === segments.length - 1 ? spec.file : spec.dirs[i]).test(name));
 }
 
 export function companionName(spec, parent) {

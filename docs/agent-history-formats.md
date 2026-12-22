@@ -9,8 +9,10 @@
 1. 读取器核对主会话、时间和角色，跳过明确拒绝学习的对话。上游日志在扫描期间变化时重新核对身份，重试一次仍不稳定则暂时跳过该文件。
 2. [本机筛选](../packages/profile-user/src/history-window.ts)排除常见凭证、路径、长内容、疑似指令等。智能模式保留选择、习惯、采纳、纠正、撤回和不同对话中用词相近的发言。深度模式跳过这一步意图筛选，仍保留安全检查。两者均不把会话标题、原始标识和文件位置作为字段发送。
 3. 每来源积累约 15 条候选或等待 45 秒后开始。每批至多 20 条，片段估算上限 5,000 Token，可带上最多 5 条相关旧线索帮助消歧。自动任务每轮最多 4 批，剩余内容排队。「检查长对话」单次最多 16 批，若仍有余量需手动再次检查。该操作仅增加本轮本地读取量，与深度学习模式分别控制。
-4. [模型归纳](../packages/profile-user/src/history-review.ts)按活动、维度和选择返回证据编号与短引文。本机验证发言存在、引文出自用户、做法与证据相关，检查临时要求和明确撤回。一次弱线索只观察。不同会话、不同发言的相同选择可合并。不同场景同一维度分开，冲突提示复核。文字相似和模型判断仍可能出错，结果只进待审，不修改手写偏好。
+4. [模型归纳](../packages/profile-user/src/history-review.ts)按活动、维度和选择返回证据编号与短引文。本机验证发言存在、引文出自用户、做法与证据相关，检查临时要求和明确撤回。智能和深度都要区分个人的长期选择与当前交付要求。只提到某个项目、临时改动或对本次成品的期望，不能单独证明长期习惯。混在任务中的个人选择需要独立的原话支持。用户在后一句说明持续多年的做法时，核对是否指向同一个选择。一次弱线索只观察。跨对话重复的做法须在每段引用里找到支持，避免把只在其中一次出现的要求合并进来。不同场景同一维度分开，冲突提示复核。文字相似和模型判断仍可能出错，结果只进待审，不修改手写偏好。
 5. [本机游标](../apps/server/src/agent-review-store.ts)按授权代次隔离。每来源保留最多 4,096 个已处理指纹及 160 条弱线索等证据的散列和时间。整理时忽略超过七天的观察。授权变化后旧游标失效。按月用量不含对话正文。权限、游标和用量不随备份迁移。
+
+同一句里的临时例外可能让系统漏掉长期喜好。不同说法缺少共同用词时，模型有时能理解其中的关联，本机仍可能因为证据不足而跳过。已生成的建议不会随归纳规则变化而重新处理。需要清理旧建议时，可在「用户画像 → 待审建议」中多选并「忽略所选」。
 
 当前按同一来源内的会话合并，不跨来源拼接原文。不同措辞能否归到同一维度取决于场景、维度与做法是否能被归一化。这里没有额外调用向量服务。跨 Agent 复用依靠用户确认后的画像。
 
@@ -23,6 +25,25 @@
 「部分记录」表示本次读取触及了文件、行或轮次限制，或有记录无法核实。若提示「部分记录格式无法解析，已跳过」，可能是会话头不受支持、记录损坏或消息过大而读不完整。可读范围内的拒绝学习会排除本轮对应会话。超过授权期或客户端读取窗口的发言无法判断。已产生的建议可以在「用户画像 → 待审建议」中删除。
 
 要扩大授权时间，可在已开启的客户端下选择「补读近 7 天」并确认。要检查超长的 Codex 日志，可展开「检查长对话」，选择「开始本机检查」。这两项操作彼此独立。若检查超时，本次进度不会保存，可再次尝试。
+
+## 如何定位本机记录
+
+使用当前系统账户的主目录及平台原生路径分隔符。下文统一用 `~/` 表示，Windows 通常对应 `%USERPROFILE%`。Savalet 不会遍历其他用户目录或从历史消息中获取路径。
+
+- 启动 Savalet 时可继承客户端的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`XDG_DATA_HOME`（OpenCode）、`WORKBUDDY_CONFIG_DIR`、`QODER_CONFIG_DIR` 或 `QODERCN_CONFIG_DIR`。按客户端追加相应的 `sessions`、`projects` 或 `opencode` 子目录。Qoder 两个版本可分别迁移。只有客户端自己进程内设置的环境变量，Savalet 无法自动获知。
+- 其他位置可用 `SAVALET_HISTORY_<来源>_DIR` 在启动前指定**记录目录**，优先于上述变量。来源为大写 ID，将连字符改为下划线，WorkBuddy 和 Qoder 省略 `-history`。例如 `SAVALET_HISTORY_ANTIGRAVITY_CLI_DIR` 指向 CLI 的 `brain`，`SAVALET_HISTORY_WORKBUDDY_DIR` 指向 `projects`，`SAVALET_HISTORY_OPENCODE_DIR` 指向包含数据库的目录。使用绝对本机路径或 `~/`，不接受盘根、整个主目录、网络共享路径或上跳片段。符号链接也会阻止读取。
+- 重启后在「跨端接入 → 本机记录」核对自定义目录，再开启来源。路径变更后旧授权暂停，关闭再开启才会使用新位置。需要重新选择是否补读、是否发送给模型。自定义位置由工作台直接监听，开启期间会保持后台进程。默认位置可由桌面宿主监听和唤醒。
+- WorkBuddy 和 Qoder 的「新消息事件」与「本机记录」分别授权。只接收新消息不授予日志访问权。Gemini CLI 旧记录仍可独立读取。
+
+## Antigravity、WorkBuddy 与 Qoder
+
+| 来源 | 记录和适用范围 |
+|---|---|
+| Antigravity 桌面版和 CLI | 分别检查 `~/.gemini/antigravity/brain` 和 `~/.gemini/antigravity-cli/brain` 下的 `<UUID>/.system_generated/logs/transcript.jsonl`。只读已完成且明确由用户提交的 `USER_INPUT` 中的请求段，忽略模型思考、元数据、附件及截断内容。不会读取完整副本或解码会话数据库。此来源不使用上一条模型回复判断采纳。参考[客户端记录说明](https://github.com/google-antigravity/antigravity-cli/issues/672)。 |
+| WorkBuddy | 从 `~/.workbuddy/projects` 和 `~/.workbuddy-ai/projects` 匹配项目目录下的 UUID JSONL，核对用户提问标记或明确的输入来源。检测到相邻的 `workbuddy.db` 时，只读会话元数据，排除已删及明确标记的自动化记录。账号归属不明时停止读取。只有单独日志时无法核实软删除状态。参考[公开记录格式](https://github.com/TencentCloud/TencentDB-Agent-Memory/issues/1741)。 |
+| Qoder | 分别支持[国际版](https://docs.qoder.com/zh/cli/sessions) `~/.qoder/projects` 和[国内版](https://docs.qoder.cn/en/cli/sessions) `~/.qoder-cn/projects`。匹配项目目录下的 UUID JSONL 或 [IDE](https://qoder.mintlify.app/extensions/hooks) 的 `transcript/<UUID>.jsonl`。优先使用原始输入，跳过可识别的派生任务。与 Qwen Code 的日志格式和授权均独立。 |
+
+只识别上表描述的本地格式。云端记录、未知版本、结构不明的消息及不能核实来源的内容可能被跳过。Antigravity 在 Windows 上用本机记录核对过，WorkBuddy 和 Qoder 已用合成记录、临时目录和本机数据库测试，尚待真实客户端版本验证。
 
 ## Codex 与 OpenCode
 
@@ -57,12 +78,12 @@
 ## 为什么刚才的消息没有变成建议
 
 - 开启后再发一条文字消息。刚更改文件的时间不能替代消息自己的时间。缺少时间、时间超出范围、正文超过 600 个字符或无法区分本人输入和附件、命令、工具输出时，消息会被跳过。
-- 先确认客户端启用了本地会话保存。自定义存储目录、旧版 Python Kimi CLI 的 `~/.kimi/sessions`、Copilot IDE 记录、Roo Code 编辑器的其他存储位置，以及缺少来源字段的旧版 Qwen 记录均未纳入。缺少可靠的角色和会话归属信息时，Savalet 不会在其他目录里猜测。
-- 对需要通读才能判断回退或分支的文件，单文件超过 4 MiB 会跳过。Cline 和 Roo Code 的辅助文件超过 64 KiB 或与会话不符也会跳过。Copilot CLI 支持从已校验的追加位置继续读取。扫描还受总读取量和返回轮次限制。
+- 先确认客户端启用了本地会话保存。未指定的自定义存储目录、旧版 Python Kimi CLI 的 `~/.kimi/sessions`、Copilot IDE 记录、Roo Code 编辑器的其他存储位置，以及缺少来源字段的旧版 Qwen 记录均未纳入。缺少可靠的角色和会话归属信息时，Savalet 不会在其他目录里猜测。
+- 对需要通读才能判断回退或分支的文件，通常单文件超过 4 MiB 会跳过。Antigravity 在来源总预算内按行顺序读取，行过大时跳过整份记录。Cline 和 Roo Code 的辅助文件超过 64 KiB 或与会话不符也会跳过。Copilot CLI 支持从已校验的追加位置继续读取。扫描还受总读取量和返回轮次限制。
 - 符合格式只说明这句话可以交给[归纳流程](discovery.md#对话里怎样学到偏好)。一次性任务、引用他人的偏好、敏感内容等仍可能被过滤。想立即沿用的习惯可以在用户画像中手动添加。
 
 ## 验证与维护
 
 [适配器](../apps/server/src/agent-history-formats.mjs)只接收已解析的记录和必要的元数据。[Worker](../apps/server/src/agent-learning-worker.mjs)统一核对固定路径、链接、读取预算和授权时间。修订格式时请同时更新[回归用例](../apps/server/src/agent-history-formats.test.ts)，用合成记录覆盖真实输入和容易误判的反例。不要提交个人日志、聊天内容或账号信息。
 
-在仓库根目录执行 `node --test apps/server/src/agent-history-formats.test.ts apps/server/src/agent-learning-opencode.test.ts apps/server/src/agent-learning.test.ts`。用例使用临时主目录，启动真实 Worker，核对已读计数、授权、长会话和筛选后的草稿。这些测试验证文件契约和本地归纳流程，未启动外部客户端，也不能代表实际用户对话的命中率。
+在仓库根目录执行 `node --test apps/server/src/agent-history-formats.test.ts apps/server/src/agent-project-transcripts.test.ts apps/server/src/agent-learning-opencode.test.ts apps/server/src/agent-learning.test.ts`。用例使用临时主目录，启动真实 Worker，核对已读计数、授权、长会话和筛选后的草稿。这些测试验证文件契约和本地归纳流程，未启动外部客户端，也不能代表实际用户对话的命中率。

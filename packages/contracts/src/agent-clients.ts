@@ -57,6 +57,8 @@ export function jsonAgentSnippet(id: JsonAgentId, spec: object) {
 /** Local history consent is independent from MCP installation and tool access. */
 export const HISTORY_SOURCES = {
   codex: "Codex", opencode: "OpenCode", dsh: "DSH", claude: "Claude Code",
+  antigravity: "Antigravity", "antigravity-cli": "Antigravity CLI",
+  "workbuddy-history": "WorkBuddy", "qoder-history": "Qoder",
   "gemini-cli": "Gemini CLI", "kimi-code": "Kimi Code", "qwen-code": "Qwen Code", "copilot-cli": "GitHub Copilot CLI",
   cline: "Cline CLI", "roo-code": "Roo Code CLI",
 } as const;

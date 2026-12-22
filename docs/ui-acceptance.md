@@ -28,10 +28,13 @@ pnpm --filter @savalet/app-web-console build
 pnpm --filter @savalet/app-web-console typecheck
 pnpm --filter @savalet/app-web-console test
 python apps/web-console/tests/interaction-smoke.py
+python apps/web-console/tests/completion-stream.py
 python apps/web-console/tests/settings-language.py
 ```
 
 [设置语言测试](../apps/web-console/tests/settings-language.py)在隔离服务中切换中英文，检查浅色和深色主题下各设置栏目、模型子页、接入预览、帮助答案及窄窗口。英文检查覆盖控件名称、占位符、悬停提示和常见诊断消息。日志原始字段和实际导出的简报保留原文。向量索引状态使用模拟响应。
+
+[后台提醒测试](../apps/web-console/tests/completion-stream.py)使用隔离服务，在生成中切换提醒、切走窗口，验证保存失败回滚、重试、只提醒一次及中途失败不报完成。回复流、桌面桥和浏览器通知使用替身。桌面实机另验系统权限、最小化、收至托盘、主窗口和悬浮窗切换。确认锁屏通知不包含用户正文。
 
 [交互测试](../apps/web-console/tests/interaction-smoke.py)生成合成记录，启动独立 Node 服务，按中英文和明暗主题组合执行。每组都重启一次服务并重新打开页面。验收时同时检查界面和接口读回的结果。
 
@@ -39,6 +42,7 @@ python apps/web-console/tests/settings-language.py
 |---|---|
 | 设置与桌面快捷入口 | 编辑、切页、取消离开、保存失败重试、重置确认，检查桌面跳转能否保护未保存内容 |
 | 本机记录 | 七天默认值回滚与重启读回、补读取消和确认、Codex 大日志、OpenCode 数据库、重复发言和重复整理 |
+| 设置 → 跨端接入 → 本机记录 | 各客户端的记录授权即时保存，与新消息事件相互独立。可以分开开启 Antigravity 和 CLI。失败时维持上次授权并可重试。切换默认模型、简单问答模型及智能路由后，核对归纳目标的名称、来源、主机和实际接收方。变更接收方后暂停发送，取消重新授权不得发送。仅本机模式应明确提示未发送。 |
 | 画像 | 跳转至待审，重启前后均无自动生效项，采纳一条后仅该条生效 |
 | 发现 | 编辑主题、Esc 取消、重复名称校验、保存后重启读回 |
 

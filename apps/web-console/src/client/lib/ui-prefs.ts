@@ -13,7 +13,7 @@ export interface UiPreferences {
   auto_expand_trace: boolean;
   /** 打开页面时是否默认开启「证据引用辅助线」。 */
   default_citation_guides: boolean;
-  /** 页面切到后台且长回复完成时是否触发浏览器完成提醒。 */
+  /** 回复完成时，若窗口在后台则发送无正文的系统提醒。 */
   notify_on_complete: boolean;
   /** 代码块与等宽文本密度。 */
   code_font_scale: CodeFontScale;
@@ -73,11 +73,12 @@ export function readUiPreferences(): UiPreferences {
   }
 }
 
-export function writeUiPreferences(prefs: UiPreferences): void {
+export function writeUiPreferences(prefs: UiPreferences): boolean {
   try {
     localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    return true;
   } catch {
-    /* localStorage 不可用时保持内存生效。 */
+    return false;
   }
 }
 

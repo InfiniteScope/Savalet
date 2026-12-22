@@ -272,6 +272,20 @@ async fn window_action(
     Path(action): Path<String>,
 ) -> WindowResponse {
     let win = authorized_window(&state, &headers)?;
+    if matches!(
+        action.as_str(),
+        "attention" | "test-attention" | "companion-attention"
+    ) {
+        // Notification services can block. Never hold the window action lock while waiting.
+        let win = win.clone();
+        let delivery =
+            tokio::task::spawn_blocking(move || crate::shell::alerts::deliver(&win, &action))
+                .await
+                .unwrap_or("unavailable");
+        return Ok(Json(json!({
+            "ok": matches!(delivery, "sent" | "foreground"), "delivery": delivery
+        })));
+    }
     let _guard = actions.lock().await;
     match action.as_str() {
         "minimize" => win.minimize().map_err(window_error)?,
@@ -285,9 +299,6 @@ async fn window_action(
             return Ok(Json(json!({ "ok": true, "maximized": maximized })));
         }
         "close" => win.close().map_err(window_error)?,
-        "attention" => win
-            .request_user_attention(Some(tauri::UserAttentionType::Informational))
-            .map_err(window_error)?,
         _ => return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "NOT_FOUND" })))),
     }
     Ok(Json(json!({ "ok": true })))
@@ -444,6 +455,8 @@ mod tests {
             ("POST", "/desktop/window/toggle-maximize"),
             ("POST", "/desktop/window/close"),
             ("POST", "/desktop/window/attention"),
+            ("POST", "/desktop/window/test-attention"),
+            ("POST", "/desktop/window/companion-attention"),
             ("POST", "/desktop/update/install"),
             ("POST", "/desktop/shell"),
         ] {

@@ -69,8 +69,8 @@ function ModePicker({ client, item, en, status, operation, apply }: {
     {!item.since && <small className="agent-learning-alert">{tr("无法核对授权起点。请重新打开设置，或关闭后重新开启此来源。",
       "Unable to verify the authorized period. Reopen settings or disable and re-enable this source.")}</small>}
     {item.model_changed && model ? <small className="agent-learning-alert">{tr(
-      "快速模型已更换，发送已暂停。重新选择模式以确认，或切回仅本机。",
-      "Fast model changed. Sending paused. Select a mode to confirm or switch to Local.")}</small>
+      "归纳模型已更换，发送已暂停。重新选择模式以确认，或切回仅本机。",
+      "Review model changed. Sending paused. Select a mode to confirm or switch to Local.")}</small>
       : mode !== "local" && model && <>
         {error === "rejected" && <small>{tr("证据不足的偏好已跳过，未生成相应建议。",
           "Skipped preferences with insufficient evidence. No drafts were created for them.")}</small>}
@@ -85,7 +85,7 @@ function ModePicker({ client, item, en, status, operation, apply }: {
     {grant && confirm && model && available && grant.model_id === model.id && grant.since === item.since && <ConfirmAction destructive={false}
       title={tr(`允许 ${name} 使用${labels[confirm]}模式？`, `Enable ${labels[confirm]} for ${name}?`)}
       explanation={tr(
-        `${selection}范围包括${scope}。Savalet 会自动将脱敏后的用户发言和必要的相邻上下文发送给快速模型 ${model.label}（${model.host}）。片段仍可能含私人信息。服务可能在远程运行并按用量计费。切回仅本机或关闭此来源可停止后续发送。`,
+        `${selection}范围包括${scope}。Savalet 会自动将脱敏后的用户发言和必要的相邻上下文发送给归纳模型 ${model.label}（${model.host}）。片段仍可能含私人信息。服务可能在远程运行并按用量计费。切回仅本机或关闭此来源可停止后续发送。`,
         `${selection} For ${scope}, Savalet will automatically send sanitized user messages and necessary adjacent context to ${model.label} at ${model.host}. Excerpts may still contain private information. The provider may be remote and charge for usage. Choose Local or disable this source to stop sending.`)}
       cancel={tr("取消", "Cancel")} confirm={tr("允许并开启", "Allow and enable")}
       onCancel={() => setGrant(undefined)} onConfirm={() => void save(grant)} />}
@@ -249,7 +249,12 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
         : "只对之后手动开启的客户端生效。未勾选时只整理开启后的新消息，已开启的客户端不受影响。"}</p>
     </div>}
     {!hooks && historyEnabled && status?.available && <p className="agent-learning-model">{status.model
-      ? <>{en ? "Fast model" : "快速模型"} · <strong>{status.model.label}</strong> · {status.model.host}</>
+      ? <>{en ? "Review model" : "归纳模型"} · <strong>{status.model.label}</strong> · {status.model.host}
+        <small>{status.model.route === "simple"
+          ? (en ? "Smart routing is on. Uses the model for simple questions." : "智能路由已开启，跟随「简单问答」模型。")
+          : status.model.route === "default" ? (en ? "Follows your default chat model." : "跟随对话中的默认模型。")
+          : (en ? "Uses the configured fallback model." : "使用服务配置中的备用模型。")}
+          {!modelEnabled && (en ? " All sources are local. No messages are sent." : "当前均为仅本机，未向模型发送消息。")}</small></>
       : (en ? "Local only. Check the default or simple questions model under Models & RAG to use Smart or Deep."
         : "当前仅本机分析。请在「模型与 RAG」中检查默认模型或「简单问答」模型，再选择智能或深度模式。")}</p>}
     {!hooks && status?.usage && (!!status.usage.requests || modelEnabled) && <ModelUsage usage={status.usage} en={en} />}
@@ -266,6 +271,12 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
           : `当前模式可能将新增的脱敏片段发送给 ${sends.label}（${sends.host}），可能产生费用。`}</small>;
         return <div className="agent-learning-client" key={client}>
           <div>{names[client]}
+            {item.directories?.map(folder => <small className="agent-history-folder" key={folder} dir="auto">{folder}</small>)}
+            {item.invalid_location && <small className="agent-learning-alert">{en
+              ? "Check the local folder in " + item.invalid_location : "请检查本机目录设置 " + item.invalid_location}</small>}
+            {item.location_changed && <small className="agent-learning-alert">{en
+              ? "Folder changed. Reading paused. Turn off and enable again to approve the new folder."
+              : "记录目录已变更，读取已暂停。请核对后关闭再开启，授权新的目录。"}</small>}
             {!item.enabled ? <small>{en ? "Off" : "未开启"}</small>
               : hooks && <small>{en ? "Permission granted" : "已授权，需配置客户端"}</small>}
           </div>
@@ -273,12 +284,13 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
             {en ? "Setup" : "配置"}</button>}
           <button type="button" className={item.enabled ? "v2-switch on" : "v2-switch"} role="switch"
             aria-label={(en ? "Learn from " : "学习对话偏好 · ") + names[client]} aria-checked={item.enabled}
-            disabled={pending || (!item.enabled && !status?.available)}
+            disabled={pending || (!item.enabled && (!status?.available || !!item.invalid_location))}
             onClick={() => void apply({ action: "configure", client, enabled: !item.enabled,
+              ...(!item.enabled && item.location_id && { location_id: item.location_id }),
               recent: isHistorySource(client) && !item.enabled && status?.recent_default === true })}>
             <span className="v2-switch-thumb" />
           </button>
-          {item.enabled && status && isHistorySource(client) && <>
+          {item.enabled && !item.location_changed && status && isHistorySource(client) && <>
             <ModePicker client={client} item={item} en={en} operation={operation} apply={apply} status={status} />
             <div className="agent-learning-read">
               <ReadStatus item={item} en={en} />

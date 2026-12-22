@@ -1704,13 +1704,18 @@ export async function createSavaletServer(
     (!isNodeTest || options.agent_home_dir) && services.profile_user
     ? createAgentLearning({
         hostWatch: options.history_host,
+        locationEnv: options.agent_home_dir ? (options.env ?? {}) : process.env,
         model() {
           if (options.llm && options.agent_home_dir) return {
             id: createHash("sha256").update("test-model").digest("hex"),
             label: "test-model", host: "test.local", gateway: options.llm,
           };
-          const target = modelRegistry.resolveLlmTarget("fast", "fast");
-          const fallback = !target && !modelRegistry.getRoutingSummary().configured ? configuredLlm(config, env) : null;
+          // Follow the same choice as the composer. Forcing the "fast" override
+          // bypasses the user's default even when smart routing is disabled.
+          const target = modelRegistry.resolveLlmTarget("fast");
+          const routing = modelRegistry.getRoutingSummary();
+          const fallback = !target && !routing.configured ? configuredLlm(config, env) : null;
+          const route = !target ? "config" : routing.smart_routing_enabled ? "simple" : "default";
           const base = target?.baseUrl ?? fallback?.baseUrl;
           const label = target?.model ?? fallback?.fastModel;
           if (!base || !label) return;
@@ -1718,7 +1723,7 @@ export async function createSavaletServer(
           if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) return;
           const id = createHash("sha256").update(JSON.stringify([target?.protocol ?? "openai", base, label])).digest("hex");
           const gateway = target ? createSingleTargetGateway(target) : createLlmGateway(config, env);
-          if (gateway) return { id, label, host: url.host, gateway };
+          if (gateway) return { id, label, host: url.host, gateway, route };
         },
         dataDir: resolvedDataDir, home: options.agent_home_dir ?? homedir(), now,
         enabled: isAutoProfileSyncEnabled, context: () => ownerContext({}, ""),
@@ -3012,7 +3017,7 @@ export async function createSavaletServer(
         !isSameOriginDesktopRequest(req)) {
       return sendFailure(res, 403, "ACTION_FORBIDDEN");
     }
-    const action = /^\/api\/admin\/desktop\/window\/(state|minimize|toggle-maximize|close|attention)$/.exec(path)?.[1];
+    const action = /^\/api\/admin\/desktop\/window\/(state|minimize|toggle-maximize|close|attention|test-attention|companion-attention)$/.exec(path)?.[1];
     if (!action) return sendFailure(res, 404, "NOT_FOUND");
     const method = action === "state" ? "GET" : "POST";
     if (req.method !== method) return sendMethodNotAllowed(res, method);
@@ -3917,7 +3922,8 @@ export async function createSavaletServer(
           !(action === "set_mode" && typeof client === "string" &&
             ((mode === "local" && Object.keys(body.value).length === 3) ||
              (reviewFields && Number.isSafeInteger(since) && Object.keys(body.value).length === 5))) &&
-          !(action === "configure" && Object.keys(body.value).length === 4)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+          !(action === "configure" && Object.keys(body.value).length ===
+            (enabled === true && typeof body.value.location_id === "string" ? 5 : 4))) return sendFailure(res, 400, "INVALID_ARGUMENTS");
       const ctx = ownerContext({}, "");
       const target = { scope: "global", action: "local_learning_" + action };
       const decision = evaluatePolicy(ctx, "profile.user.write", target);
@@ -3942,7 +3948,7 @@ export async function createSavaletServer(
       } else if (action === "set_recent_default") {
         if (typeof recent !== "boolean") return sendFailure(res, 400, "INVALID_ARGUMENTS");
         if (!agentLearning.setRecentDefault(recent)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
-      } else if (!agentLearning.configure(client, enabled, recent)) {
+      } else if (!agentLearning.configure(client, enabled, recent, body.value.location_id)) {
         return sendFailure(res, 400, "INVALID_ARGUMENTS");
       }
       return sendJson(res, 200, agentLearning.status());

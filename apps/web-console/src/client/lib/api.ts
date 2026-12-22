@@ -553,8 +553,11 @@ export async function closeDesktopWindow(): Promise<void> {
   await requestJson<{ ok?: boolean }>("/api/admin/desktop/window/close", { method: "POST" });
 }
 
-export async function requestDesktopAttention(): Promise<void> {
-  await requestJson<{ ok?: boolean }>("/api/admin/desktop/window/attention", { method: "POST" });
+export type AlertDelivery = "sent" | "foreground" | "disabled" | "blocked" | "restricted" | "unavailable";
+export async function requestDesktopAttention(target: "main" | "companion" | "test"): Promise<AlertDelivery> {
+  const action = target === "main" ? "attention" : target === "test" ? "test-attention" : "companion-attention";
+  const result = await requestJson<{ delivery?: AlertDelivery }>("/api/admin/desktop/window/" + action, { method: "POST" });
+  return result.delivery ?? "unavailable";
 }
 
 /** 一步快速挂载任意安全本机文件夹并绑定为对话工作区（仅本地主人模式）。 */
@@ -2288,7 +2291,7 @@ export type LearningMode = "local" | "hybrid" | "deep";
 type ModelReview = { mode: "hybrid" | "deep"; model_id: string };
 type ReadScope = ModelReview | { mode?: never; model_id?: never };
 export type LearningAction =
-  | { action: "configure"; client: LearningClient; enabled: boolean; recent: boolean }
+  | { action: "configure"; client: LearningClient; location_id?: string; enabled: boolean; recent: boolean }
   | ({ action: "backfill"; client: HistorySource } & ReadScope)
   | { action: "set_mode"; client: HistorySource; mode: "local" }
   | ({ action: "set_mode"; client: HistorySource; since: number } & ModelReview)
@@ -2299,13 +2302,17 @@ export interface AgentLearningStatus {
   available: boolean;
   running: boolean;
   recent_default: boolean;
-  model?: { id: string; label: string; host: string };
+  model?: { id: string; label: string; host: string; route?: "simple" | "default" | "config" };
   usage?: {
     month: string; requests: number; input_tokens: number; output_tokens: number; analyzed: number; suggestions: number;
   };
   clients: Array<{
     client: LearningClient;
     enabled: boolean;
+    location_id?: string;
+    directories?: string[];
+    invalid_location?: string;
+    location_changed?: boolean;
     since?: number;
     can_backfill?: boolean;
     mode?: LearningMode;

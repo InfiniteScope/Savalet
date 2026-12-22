@@ -1,6 +1,6 @@
 import { behaviorSuggestions, observeStyle } from "./behavior.ts";
 import { activityChoices, correctedChoice, supportedChoices } from "./activity-choices.ts";
-import { externalOptOut, externalPreference, externalTurnStatement } from "./external-feedback.ts";
+import { externalOptOut, externalPreference, externalTurnStatement, productRequirement } from "./external-feedback.ts";
 import type { ConversationProfileSource } from "./index.ts";
 import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 import { workflowFeedback } from "./workflow-feedback.ts";
@@ -90,6 +90,7 @@ export function externalHistorySuggestions(sessions: readonly ConversationProfil
   const methods = recurringMethods(eligible).filter(item => !byKey.has(item.scope + ":" + item.key.replace(/_method$/, "")));
   return [...scoped, ...habits, ...methods, ...byKey.values()].filter(item => {
     if (item.scope !== "global" && !/^domain:[a-z0-9_-]{2,40}$/.test(item.scope)) return false;
+    if (productRequirement(item.value)) return false;
     if (!withdrawn.length) return true;
     const last = observations.findLast(o => o.item === item)?.time ?? 0;
     const words = terms(item.key.startsWith("routine_choice_") ? item.value.split("时，").at(-1)! : item.value);

@@ -5,6 +5,8 @@ export type DesktopTarget = "main" | "new_chat" | "search" | "discovery" | "sett
 
 export interface DesktopShellState {
   close_mode: DesktopCloseMode;
+  /** Missing on legacy shells. Null until the first explicit device choice. */
+  notify_on_complete?: boolean | null;
   tray_available: boolean;
   hotkey: CompanionHotkey;
   hotkey_active: boolean;
@@ -20,7 +22,7 @@ export interface DesktopShellState {
 export type DesktopShellRequest =
   | { action: "connect"; dark: boolean; english: boolean }
   | { action: "status" | "reveal" | "hide" | "reset" | "expand" | "collapse" | "drag" }
-  | { action: "preferences"; close_mode?: DesktopCloseMode; hotkey?: CompanionHotkey }
+  | { action: "preferences"; close_mode?: DesktopCloseMode; hotkey?: CompanionHotkey; notify_on_complete?: boolean }
   | { action: "decide"; decision: DesktopCloseMode; remember: boolean }
   | { action: "show"; target: DesktopTarget; session_id?: string };
 

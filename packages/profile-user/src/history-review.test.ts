@@ -123,6 +123,110 @@ test("English evidence keeps its language and a task cannot borrow a durable cue
   assert.equal(unrelated.drafts.length,0);
 });
 
+test("deep and smart verify duration even if the model rewrites an instruction as an explicit preference", async () => {
+  for (const mode of ["deep", "hybrid"] as const) {
+    for (const [text, method] of [
+      ["这份手册排版最好精致一点，首页留白。", "首页留白"],
+      ["请再加个字幕栏，默认显示双语，最好大一点。", "默认显示双语"],
+      ["我希望活动页默认选灰色。", "默认选灰色"],
+      ["我希望出一版说明书，能不能用比较大的字体？", "用比较大的字体"],
+      ["I want this poster to always show the launch date.", "show the launch date"],
+      ["I want the app to use metric units by default.", "use metric units"],
+    ] as const) {
+      const r = await reviewHistory([session("s", text)], {
+        mode, model: gateway([{ ...entry, topic: "视觉风格", choice: method, quote: method }]),
+      });
+      assert.equal(r.usage.requests, 1, text);
+      assert.equal(r.drafts.length, 0, text);
+    }
+  }
+});
+
+test("product behaviour is not a recurring personal habit in the rules path either", async () => {
+  for (const text of ["每次启动这个应用时，默认用深色主题。", "以后给应用新增一个切换字体的按钮。", "每次启动时，都要提示用户。"]) {
+    const r = await reviewHistory([session("s", text)], { mode: "local" });
+    assert.equal(r.drafts.length, 0, text);
+  }
+  const r = await reviewHistory([session("s", "我写接口时，日志习惯用结构化输出。")], { mode: "local" });
+  assert.equal(r.drafts.length, 1);
+});
+
+test("keep a genuine aside in a mixed request without importing the feature or the task", async () => {
+  const text = "帮我给乐谱商店增加一个检索框，我平时喜欢爵士乐，顺便加个试听按钮。";
+  const real = { ...entry, topic: "听音乐", axis: "曲风", choice: "喜欢爵士乐", quote: "我平时喜欢爵士乐" };
+  for (const mode of ["deep", "hybrid"] as const) {
+    const result = await reviewHistory([session("s", text)], { mode, model: gateway([real]) });
+    assert.equal(result.drafts[0]?.value, "听音乐时，喜欢爵士乐。");
+    const partial = "爵士乐，尤其是小编制演奏";
+    const aside = await reviewHistory([session("s", "我平时喜欢" + partial + "。请帮我做张海报。")], {
+      mode, model: gateway([{ ...real, choice: "喜欢" + partial, quote: partial }]),
+    });
+    assert.equal(aside.drafts[0]?.value, "听音乐时，喜欢" + partial + "。");
+    for (const claim of [
+      { choice: "喜欢爵士乐，增加一个检索框" },
+      { topic: "乐谱商店检索" },
+      { choice: "加个试听按钮", quote: "加个试听按钮" },
+    ]) {
+      const r = await reviewHistory([session("s", text)], { mode, model: gateway([{ ...real, ...claim }]) });
+      assert.equal(r.drafts.length, 0, JSON.stringify(claim));
+      assert.equal(r.memory.observations.length, 0);
+    }
+  }
+});
+
+test("a pattern must have support in each cited conversation", async () => {
+  const item = { ...entry, ids: ["m1", "m2"], kind: "pattern" };
+  for (const mode of ["deep", "hybrid"] as const) {
+    const first = session("a", "我想按拍摄时间分组。");
+    const unrelated = await reviewHistory([first, session("b", "我通常会先练习打光。")], { mode, model: gateway([item]) });
+    assert.equal(unrelated.drafts.length, 0);
+    const repeated = await reviewHistory([first, session("b", "照片还是按拍摄时间分组吧。")], { mode, model: gateway([item]) });
+    assert.equal(repeated.drafts[0]?.observation_count, 2);
+  }
+});
+
+test("a personal practice may be explained just after the quotation, not in an unrelated task", async () => {
+  const choice = "曲谱背面标小节号";
+  const item = { ...entry, topic: "排练", choice, quote: choice };
+  for (const mode of ["hybrid", "deep"] as const) {
+    const run = (s: string) => reviewHistory([session("a", s)], { mode, model: gateway([item]) });
+    const linked = await run(choice + "，翻页时好找。这是我从学琴第一天就有的习惯。");
+    assert.equal(linked.drafts.length, 1);
+    assert.equal((await run(choice + "。我坚持每天跑步好几年了。")).drafts.length, 0);
+    assert.equal((await run("请帮我在" + choice + "。我打小就这样练琴。")).drafts.length, 0);
+    assert.equal((await run(choice + "。这是我客户要求沿用的做法。")).drafts.length, 0);
+    const en = "Keep the spare strings in a separate pocket";
+    const r = await reviewHistory([session("en", en + ". I've done that for years.")], {
+      mode, model: gateway([{ ...item, topic: "packing the instrument for a long concert tour", choice: en, quote: en }]),
+    });
+    assert.equal(r.drafts.length, 1);
+  }
+});
+
+test("selection criteria survive one-off requests without making the temporary choice a habit", async () => {
+  const user = "挑帐篷我更在意防风能力，这回租个橙色的吧。";
+  for (const mode of ["hybrid", "deep"] as const) {
+    const choice = "更在意防风能力";
+    const item = { ...entry, topic: "挑帐篷", axis: "选购", choice, quote: choice };
+    const r = await reviewHistory([session("a", user)], { mode, model: gateway([item,
+      { ...item, choice: "租个橙色的", quote: "租个橙色的" },
+      { ...item, choice: choice + "，租个橙色的" }]) });
+    assert.deepEqual(r.drafts.map(d => d.value), ["挑帐篷时，更在意防风能力。"]);
+    const one = await reviewHistory([session("a", "今天我更在意防风能力。")], { mode, model: gateway([item]) });
+    assert.equal(one.drafts.length, 0);
+  }
+});
+
+test("shared activity labels survive repeated choices from different chats", async () => {
+  const choice = "译者放在作者前面";
+  const item = { ...entry, topic: "编写书目索引", kind: "pattern", choice, quote: choice, ids: ["m1", "m2"] };
+  const r = await reviewHistory([
+    session("a", "帮我排下书目索引，译者放在作者前面。"),
+    session("b", "请你重做书目索引，还是把译者放在作者前面。"),
+  ], { mode: "hybrid", model: gateway([item]) });
+  assert.equal(r.drafts[0]?.observation_count, 2);
+});
+
 test("bad JSON is retryable, abort discards all drafts, batches resume at the unprocessed boundary", async () => {
   const one = [session("s",habit)];
   const failed = await reviewHistory(one,{mode:"deep",model:gateway("not JSON")});

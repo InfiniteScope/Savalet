@@ -3,9 +3,11 @@
 import { closeSync, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from "node:fs";
 import { externalOptOut } from "@savalet/profile-user/external-opt-out";
 import { companionName, historyLayout, matchesHistoryPath } from "./agent-history-registry.mjs";
-import { join, basename, dirname, extname, relative, isAbsolute, resolve, sep } from "node:path";
+import { defaultRoots } from "./agent-history-locations.mjs";
+import { join, basename, dirname, extname, relative, isAbsolute, resolve, sep, parse as parsePath } from "node:path";
 import { createHash } from "node:crypto";
 import { parentPort, workerData } from "node:worker_threads";
+import { pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 
 const { home, sources } = workerData;
@@ -18,10 +20,21 @@ const deepBudget = 2048 * MiB;
 const zstdMagic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const parse = line => { try { return JSON.parse(line); } catch { return null; } };
 
+// The parent assigns roots from the host environment only after checking
+// the location bound to the grant. Jobs run serially on this worker.
+let bases = [];
+function inside(base, path) {
+  const diff = relative(base, path);
+  return !isAbsolute(diff) && diff.split(sep)[0] !== "..";
+}
 function checked(path, directory = false) {
-  const rel = relative(root, resolve(path));
+  const base = bases.find(dir => inside(dir, path) ||
+    (dirname(path) === dirname(dir) && /^workbuddy\.db(?:-shm|-wal|-journal)?$/.test(basename(path))));
+  if (!base) throw Error();
+  const start = inside(root, base) ? root : parsePath(base).root;
+  const rel = relative(start, resolve(path));
   if (!rel || isAbsolute(rel) || rel.split(sep).includes("..")) throw Error();
-  let current = root;
+  let current = start;
   let st;
   for (const part of rel.split(sep)) {
     current = join(current, part);
@@ -50,16 +63,15 @@ function names(path, directory, match) {
   return names;
 }
 
-function recentFiles(client, since) {
+function recentFiles(client, since, base) {
   const files = [];
   function add(path) {
     try {
       const st = checked(path);
-      if (st.size && st.mtimeMs >= since) files.push({ path, st });
+      if (st.size && st.mtimeMs >= since) files.push({ path, st, base });
     } catch (e) { if (e.code !== "ENOENT") throw e; }
   }
   if (client === "codex") {
-    const base = join(root, ".codex", "sessions");
     checked(base, true);
     // A project thread can still be active long after its creation day.
     // The seven-day cutoff is checked on both mtime and each turn itself.
@@ -71,14 +83,14 @@ function recentFiles(client, since) {
     }
   } else {
     const spec = historyLayout(client);
-    const base = join(root, ...spec.root);
     checked(base, true);
     let count = 0;
     function visit(dir, i) {
       if (++count > 4096 || files.length > 8192) throw Error();
-      if (i === spec.dirs.length) {
+      if (i === spec.dirs.length || i === spec.inlineDepth) {
         for (const file of names(dir, false, spec.file)) add(join(dir, file));
-      } else {
+      }
+      if (i < spec.dirs.length) {
         for (const child of names(dir, true, spec.dirs[i])) visit(join(dir, child), i + 1);
       }
     }
@@ -224,7 +236,7 @@ function checkDeadline(deadline) {
 
 // Keep at most a single bounded record across chunks. Never concatenate
 // or JSON-parse an image or giant tool row.
-function streamCodex(read, from, size, deadline, inspect) {
+function streamTranscript(read, from, size, deadline, inspect) {
   let cursor = from;
   let prefix = Buffer.alloc(0);
   let oversized = false;
@@ -257,7 +269,7 @@ function streamCodex(read, from, size, deadline, inspect) {
   return cursor;
 }
 
-function fileTurns(client, { path, st, companion }, since, budget, cached) {
+function fileTurns(client, { path, st, companion, base }, since, budget, cached) {
   const spec = historyLayout(client);
   const fd = openSync(path, "r");
   let turns = [];
@@ -284,8 +296,9 @@ function fileTurns(client, { path, st, companion }, since, budget, cached) {
     const extension = extname(path);
     const json = spec.type === "json" || extension === ".json";
     const custom = typeof spec.decode === "function";
-    const context = { size: st.size, name: basename(path), dirNames: relative(join(root, ...spec.root), dirname(path)).split(sep), header: null };
-    if (custom && !spec.incremental && st.size > Math.min(4 * MiB, budget.input - 384 * 1024)) return { limited: true };
+    const context = { base, size: st.size, name: basename(path), dirNames: relative(base, dirname(path)).split(sep), header: null };
+    const transcript = client === "antigravity" || client === "antigravity-cli";
+    if (custom && !transcript && !spec.incremental && st.size > Math.min(4 * MiB, budget.input - 384 * 1024)) return { limited: true };
     if (spec.companion) {
       if (!companion || !companion.st.size) return {};
       if (companion.st.size > 65536) return { limited: true };
@@ -309,9 +322,10 @@ function fileTurns(client, { path, st, companion }, since, budget, cached) {
       }
       if (custom) {
         const output = spec.decode(row, context);
+        if (context.invalid) invalid = true;
         if (output === null) { refused = true; turns = []; return; }
         for (const event of output) {
-          if (event.role === "user" || event.role === "assistant") append(turns, event.role, event.text, event.time, since);
+          if (event.role === "user" || event.role === "assistant") append(turns, event.role, event.text, event.time, since, event.blocked);
         }
       } else decodeEvent(client, row, turns, since, context.header?.payload?.id);
     };
@@ -367,6 +381,13 @@ function fileTurns(client, { path, st, companion }, since, budget, cached) {
       if (before?.text) append(turns, "user", "", Date.parse(before.created_at), since);
     };
     const inspect = (line, oversized, pending) => {
+      if (oversized && transcript) {
+        // Never cross an unreadable user turn or an opt-out. The short
+        // transcript normally contains only bounded records.
+        refused = true;
+        limited = true;
+        return false;
+      }
       if (oversized && (!custom || spec.incremental)) {
         if (client !== "codex") separate();
         else if (!safeLargeCodexRow(line.slice(0, 4096))) {
@@ -396,12 +417,15 @@ function fileTurns(client, { path, st, companion }, since, budget, cached) {
       for (const [i, line] of rows.entries()) inspect(line, Buffer.byteLength(line) >= 65536, pending && i === rows.length - 1);
     };
     const stream = client === "codex" && (budget.deep || (resume && cached.deep));
-    if (client === "codex") {
+    if (transcript) {
+      if (st.size > budget.input - 1024) return { limited: true };
+      streamTranscript(read, 0, st.size, budget.deadline, inspect);
+    } else if (client === "codex") {
       // A gap, even between two images, can contain a refusal. Don't send
       // part of a thread for analysis while the middle is still unverified.
       if (st.size - from > budget.input - 1024) return { limited: true, deferred: true };
       if (stream) expanded.add(turns);
-      cursor = streamCodex(read, from, st.size, budget.deadline, inspect);
+      cursor = streamTranscript(read, from, st.size, budget.deadline, inspect);
     } else if (client === "dsh") {
       const head = read(0, Math.min(65536, st.size));
       const frame = head.indexOf(zstdMagic, 4);
@@ -572,7 +596,7 @@ function openCodeSessions(db, since) {
 }
 
 async function openCode(since, prior) {
-  const path = join(root, ".local", "share", "opencode", "opencode.db");
+  const path = join(bases[0], "opencode.db");
   const stamps = [];
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     try {
@@ -593,12 +617,53 @@ async function openCode(since, prior) {
   } finally { db.close(); }
 }
 
+// WorkBuddy can retain JSONL after the owner deletes a session or switches
+// accounts. If its local metadata catalog exists, only read transcripts
+// listed for one unambiguous account. Never use a title, cwd, config,
+// message body or path from this catalog. Standalone transcripts have no DB.
+async function workBuddyFiles(base, files) {
+  if (!files.length) return files;
+  const path = join(dirname(base), "workbuddy.db");
+  const optional = suffix => {
+    try { return checked(path + suffix); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  };
+  const main = optional(""), wal = optional("-wal"), shm = optional("-shm"), journal = optional("-journal");
+  if (!main && !wal && !shm && !journal) return files;
+  if (!main || !main.size || journal?.size || (wal?.size && !shm?.size)) throw Error();
+  const { DatabaseSync } = await import("node:sqlite");
+  // Without an active WAL, immutable prevents SQLite creating journal files.
+  // An active WAL may contain the latest deletion, so do not ignore it.
+  const db = new DatabaseSync(pathToFileURL(path).href + (wal?.size ? "?mode=ro" : "?mode=ro&immutable=1"),
+    { readOnly: true, allowExtension: false });
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=100; BEGIN");
+    const table = db.prepare("SELECT name FROM sqlite_schema WHERE name='sessions' AND type='table' AND rootpage>0").get();
+    if (!table) throw Error();
+    const cols = db.prepare("PRAGMA table_xinfo(sessions)").all();
+    if (cols.some(col => col.hidden)) throw Error();
+    const names = new Set(cols.map(col => col.name.toLowerCase()));
+    if (!["user_id", "id", "deleted_at"].every(col => names.has(col))) throw Error();
+    const account = db.prepare("SELECT COUNT(*) n, COUNT(DISTINCT user_id) owners, COUNT(NULLIF(user_id,'')) owned FROM (SELECT user_id FROM sessions LIMIT 8193)").get();
+    if (account.n > 8192 || account.owners > 1 || account.owned !== account.n) throw Error();
+    const conditions = ["(deleted_at IS NULL OR deleted_at=-1)"];
+    if (names.has("transport")) conditions.push("COALESCE(transport,'') <> 'cloud'");
+    if (names.has("is_playground")) conditions.push("COALESCE(is_playground,0)=0");
+    for (const col of ["automation_id", "automation_run_id", "parent_session_id", "parent_id"]) {
+      if (names.has(col)) conditions.push("NULLIF(" + col + ",'') IS NULL");
+    }
+    const eligibility = db.prepare("SELECT 1 FROM sessions WHERE id=? AND " + conditions.join(" AND "));
+    return files.filter(f => eligibility.get(basename(f.path, ".jsonl")));
+  } finally { db.close(); }
+}
+
 // Only the short-lived worker holds the hot set. It is never serialized to
 // storage and is destroyed on revocation, failed authorization or idle timeout.
 const caches = new Map();
 async function collect({ client, since, prior, paths, deep: requested }) {
   const spec = historyLayout(client);
   if (!Number.isSafeInteger(since) || since < 1) throw Error();
+  bases = workerData.locations?.[client] ?? defaultRoots(root, client);
   const cutoff = Math.max(since, Date.now() - 7 * 86400000);
   if (client === "opencode") return openCode(cutoff, prior);
   const deep = client === "codex" && requested === true;
@@ -611,13 +676,13 @@ async function collect({ client, since, prior, paths, deep: requested }) {
   let limited = false;
   let invalid = false;
   let files;
-  if (!deep && warm && paths?.length && paths.length <= 16 && paths.every(parts => matchesHistoryPath(spec, parts))) {
-    const updated = new Map([...warm].map(([path, row]) => [path, { path, st: row.st }]));
+  if (!deep && bases.length === 1 && client !== "workbuddy-history" && warm && paths?.length && paths.length <= 16 && paths.every(parts => matchesHistoryPath(spec, parts))) {
+    const updated = new Map([...warm].map(([path, row]) => [path, { path, st: row.st, base: bases[0] }]));
     for (const parts of paths) {
-      const path = join(root, ...spec.root, ...parts);
+      const path = join(bases[0], ...parts);
       try {
         const st = checked(path);
-        if (st.size && st.mtimeMs >= cutoff) updated.set(path, { path, st });
+        if (st.size && st.mtimeMs >= cutoff) updated.set(path, { path, st, base: bases[0] });
         else updated.delete(path);
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
@@ -626,7 +691,33 @@ async function collect({ client, since, prior, paths, deep: requested }) {
     }
     files = [...updated.values()].filter(f => f.st.mtimeMs >= cutoff).sort(latest);
     limited = cache.limited;
-  } else files = recentFiles(client, cutoff);
+  } else {
+    files = [];
+    let found = false;
+    for (const base of bases) {
+      try {
+        const recent = recentFiles(client, cutoff, base);
+        if (client === "workbuddy-history") {
+          if (recent.length > maxFiles) { recent.length = maxFiles; limited = true; }
+          files.push(...await workBuddyFiles(base, recent));
+        } else files.push(...recent);
+        found = true;
+      } catch (e) { if (e.code !== "ENOENT") throw e; }
+    }
+    if (!found) throw Object.assign(Error(), { code: "ENOENT" });
+    files.sort(latest);
+  }
+  if (client === "qoder-history" || client === "workbuddy-history") {
+    // A project move or an IDE mirror can leave multiple copies. Do not
+    // count the same conversation twice as independent evidence.
+    const unique = new Set();
+    files = files.filter(file => {
+      const name = basename(file.path).toLowerCase();
+      if (unique.has(name)) return false;
+      unique.add(name);
+      return true;
+    });
+  }
   if (files.length > maxFiles) { files.length = maxFiles; limited = true; }
   const stamp = st => [st.ino, st.size, st.mtimeMs, st.ctimeMs];
   if (spec.companion) for (const file of files) {

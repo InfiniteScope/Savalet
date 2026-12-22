@@ -156,7 +156,7 @@ const targets: readonly DesktopTarget[] = ["main", "new_chat", "search", "discov
 // Never forward renderer-supplied activation flags, arbitrary key combinations or URLs.
 export function parseDesktopShellRequest(body: Record<string, unknown>): DesktopShellRequest | undefined {
   const only = (...keys: string[]) => Object.keys(body).every((k) => k === "action" || keys.includes(k));
-  const { action, dark, english, close_mode, hotkey, decision, remember, target, session_id } = body;
+  const { action, dark, english, close_mode, hotkey, notify_on_complete, decision, remember, target, session_id } = body;
   switch (action) {
     case "connect":
       if (only("dark", "english") && typeof dark === "boolean" && typeof english === "boolean") {
@@ -169,10 +169,13 @@ export function parseDesktopShellRequest(body: Record<string, unknown>): Desktop
       }
       break;
     case "preferences":
-      if (only("close_mode", "hotkey") && (close_mode !== undefined || hotkey !== undefined) &&
+      if (only("close_mode", "hotkey", "notify_on_complete") &&
+          (close_mode !== undefined || hotkey !== undefined || notify_on_complete !== undefined) &&
+          (notify_on_complete === undefined || typeof notify_on_complete === "boolean") &&
           (close_mode === undefined || closeMode(close_mode)) &&
           (hotkey === undefined || hotkey === "space" || hotkey === "j" || hotkey === "off")) {
-        return { action, ...(close_mode && { close_mode }), ...(hotkey && { hotkey }) };
+        return { action, ...(close_mode && { close_mode }), ...(hotkey && { hotkey }),
+          ...(notify_on_complete !== undefined && { notify_on_complete }) };
       }
       break;
     case "show": {

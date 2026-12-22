@@ -40,6 +40,14 @@ function prose(text: string) {
   if (lines.length > 5 || lines.some(s => /^\s*(?:[>|#]|[-*] |(?:diff|import|export|const|function)\s)/i.test(s))) return "";
   return lines.join(" ").trim();
 }
+// A person may introduce their routine retrospectively, after explaining
+// the method. Temporal cues are candidate signals, never proof on their own.
+export function practiceHistory(text: string) {
+  return /(?:自从|从.{0,10}(?:开始|第一天|起就|以来)|沿用|延续|坚持|照做|打小|至今|没变过|[几多半好来\d一二两三四五六七八九十百]{1,6}年(?:来|了|啦|都|一直|没|前就|多)|有年头)|\b(?:for (?:[\w-]+ )?(?:years|decades)|since (?:I|we|my|our|day one|childhood)|as long as I can remember)\b/i.test(text);
+}
+// Stated selection criteria are useful even without a frequency adverb.
+// Do not infer a criterion from a feature request or an audience description.
+export const personalPriority = /我(?:个人|平时|一向|向来|一直)?(?:最|更|尤其|特别|比较|首先|优先)?(?:看重|在意|重视|注重|讲究|在乎)|对我来说.{0,16}(?:最重要|最关键)|\b(?:I (?:especially |really )?(?:value|prioriti[sz]e|care most about)|what matters (?:most )?to me|my (?:top|first) priority)\b/i;
 const reference = /这样|那个|这个|刚才|前面|一版|上面|第一|第二|前者|后者|改成|别再|太.{1,6}了|\b(?:that|this|either|former|latter|second|first|instead|too|keep|same)\b/i;
 export function historyWindow(sessions: readonly ConversationProfileSource[], mode: Exclude<HistoryMode, "local">) {
   const vetoed = new Set(sessions.filter(s => s.turns.some(t => t.role === "user" && externalOptOut(t.text))).map(s => s.session_id));
@@ -59,7 +67,7 @@ export function historyWindow(sessions: readonly ConversationProfileSource[], mo
       const reply = s.turns[index - 1];
       const prior = s.turns[index - 2];
       const follow = reply?.role === "assistant" && !!reply.text.trim() && prior?.role === "user";
-      const signal = revoke.test(user) || hasPotentialPreferenceCue(user, follow) || choice.test(user) ||
+      const signal = revoke.test(user) || practiceHistory(user) || personalPriority.test(user) || hasPotentialPreferenceCue(user, follow) || choice.test(user) ||
         /[0-9一两三四五六七八九十]+[ ]*(?:字|条|步|点|页|分钟|行|段|次|words?|steps?|lines?|bullets?|sentences?)|按照|照着|参照|按.{1,14}(?:写|出|来|做|算|看|处理|解释|拟)|\b(?:based on|in the style of|use the same|follow the)\b/i.test(user) ||
         /习惯|大多|宁愿|惯例|不爱|向来|总会|多半|次次|能不能别|最好|不要再|每逢|依然|照常|以前|从来|偏爱|改为|再也|平日|照例|一般都|宁肯|从不|惯用|(?:先|要).{1,40}(?:再|然后)|\b(?:whenever|consistently|regularly|tend|generally|habit|in future|each|keep|stop|usually|normally|rarely|never)\b|[\p{Script=Arabic}\p{Script=Cyrillic}\p{Script=Hangul}\p{Script=Hiragana}]/iu.test(user) ||
         (follow && user.length < 200 && !fact.test(user) && !/^(?:ok|好|继续|谢谢|thanks?|好的)[。.!！]*$/i.test(user));
@@ -107,7 +115,7 @@ export function historyWindow(sessions: readonly ConversationProfileSource[], mo
 function terms(s: string) {
   return new Set(s.normalize("NFKC").toLowerCase().match(/[a-z]{4,}/g) ?? []);
 }
-function anchors(s: string) {
+export function anchors(s: string) {
   const words = terms(s);
   for (const m of s.matchAll(/(?=(\p{Script=Han}{2}))/gu)) words.add(m[1]!);
   return words;

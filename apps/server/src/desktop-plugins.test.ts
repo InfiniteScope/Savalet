@@ -20,6 +20,8 @@ const WINDOW_ROUTES = [
   ["POST", "toggle-maximize", { ok: true, maximized: true }],
   ["POST", "close", { ok: true }],
   ["POST", "attention", { ok: true }],
+  ["POST", "test-attention", { ok: true, delivery: "sent" }],
+  ["POST", "companion-attention", { ok: true, delivery: "sent" }],
 ] as const;
 const PICK_FOLDER = "/api/admin/workspaces/pick-folder";
 const PLUGINS = "/api/admin/plugins";
@@ -538,6 +540,7 @@ test("only the host can activate the companion, and only local owner actions rea
   for (const payload of [
     { action: "plugin", enabled: true }, { ...connect, enabled: true },
     { action: "preferences", hotkey: "Ctrl+Q" }, { action: "decide", decision: "exit" },
+    { action: "preferences", notify_on_complete: "true" }, { action: "preferences", notify_on_complete: null },
     { action: "show", target: "session", session_id: "../bad" },
     { action: "expand", url: "file:///etc/passwd" }, { action: "show", target: "new_chat", session_id: "extra" },
   ]) assert.equal((await post(payload)).status, 400);
@@ -547,6 +550,11 @@ test("only the host can activate the companion, and only local owner actions rea
   assert.equal((await post(connect)).status, 200);
   assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", { ...connect, enabled: false }]);
   assert.equal((await post({ action: "preferences", close_mode: "tray" })).status, 200);
+  for (const notify_on_complete of [true, false]) {
+    const command = { action: "preferences", notify_on_complete };
+    assert.equal((await post(command)).status, 200);
+    assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", command]);
+  }
   assert.equal((await post({ action: "decide", decision: "ask", remember: false })).status, 200);
   assert.equal((await toggle(COMPANION)).status, 200);
   assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", { action: "plugin", enabled: true }]);

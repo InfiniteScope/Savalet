@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
+import { historyLocation } from "./agent-history-locations.mjs";
 import { historySources } from "@savalet/contracts/agent-clients";
 import { historyLayout, historyLayouts, matchesHistoryPath } from "./agent-history-registry.mjs";
 import { dirname, join, relative, sep } from "node:path";
@@ -24,7 +25,7 @@ const headers = { Authorization: "Bearer " + token, "Content-Type": "application
 async function fixture(t: TestContext, history_host?: (ids: readonly string[]) => void, llm?: LlmGateway) {
   const home = mkdtempSync(join(tmpdir(), "savalet-learning-"));
   const data = join(home, "data");
-  const env = { SAVALET_OWNER_TOKEN: token, SAVALET_HOME: home };
+  const env: Record<string, string> = { SAVALET_OWNER_TOKEN: token, SAVALET_HOME: home };
   const config = normalizeAppConfig({
     server: { host: "127.0.0.1", port: 0 }, ipc: { endpoint: "http://127.0.0.1:8788" },
     workspaces: [], storage: { data_dir: data, sqlite_path: join(home, "db.sqlite") },
@@ -65,7 +66,7 @@ async function fixture(t: TestContext, history_host?: (ids: readonly string[]) =
     assert.equal(response.status, 200);
     return ((await response.json()) as any).entries;
   };
-  return { home, data, get base() { return server.url!; }, post, set, entries, state, idle, restart,
+  return { home, data, env, get base() { return server.url!; }, post, set, entries, state, idle, restart,
     get canSleep() { return server.canSleep; }, get historyChanged() { return server.historyChanged; } };
 }
 
@@ -104,6 +105,76 @@ async function modelFixture(t: TestContext, beforeReply?: (signal?: AbortSignal)
   });
   return Object.assign(f, { calls });
 }
+
+test("custom locations require dedicated consent, including after restarts and changes", async t => {
+  const secondary = mkdtempSync(join(tmpdir(), "sv relocation-"));
+  t.after(() => rmSync(secondary, { force: true, recursive: true }));
+  const f = await fixture(t);
+  const first = join(secondary, "带 空格", "one");
+  const second = join(secondary, "two");
+  const id = "492fa0ce-8990-44c3-b044-3bc47a936985";
+  for (const dir of [first, second]) jsonl(join(dir, id, ".system_generated", "logs", "transcript.jsonl"), [{
+    step_index: 0, type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT",
+    content: "<USER_REQUEST>平时我喜欢先看一个简短的例子。</USER_REQUEST>", created_at: new Date().toISOString(),
+  }]);
+  const client = "antigravity";
+  const grant = { action: "configure", client, enabled: true, recent: true };
+  const source = async () => (await f.idle()).clients.find((item: { client: string }) => item.client === client);
+  await f.set(client, true, true);
+  assert.equal((await source()).error, "missing");
+  f.env.SAVALET_HISTORY_ANTIGRAVITY_DIR = first;
+  await f.restart();
+  assert.equal((await source()).location_changed, true);
+  assert.equal((await source()).stats, undefined);
+  await f.set(client, false);
+  const value = await source();
+  assert.deepEqual(value.directories, [first]);
+  assert.match(value.location_id, /^[0-9a-f]{64}$/);
+  assert.equal((await f.post(grant)).status, 400);
+  assert.equal((await f.post({ ...grant, path: first })).status, 400);
+  assert.equal((await f.post({ ...grant, location_id: value.location_id })).status, 200);
+  assert.equal((await source()).stats.messages, 1);
+  assert.ok(!readFileSync(join(f.data, "agent-learning.json"), "utf8").includes("relocation"));
+  await f.restart();
+  assert.equal((await source()).stats.messages, 1);
+  f.env.SAVALET_HISTORY_ANTIGRAVITY_DIR = second;
+  await f.restart();
+  assert.equal((await source()).location_changed, true);
+  assert.equal((await source()).stats, undefined);
+  await f.set(client, false);
+  assert.equal((await f.post({ ...grant, location_id: value.location_id })).status, 400);
+  f.env.SAVALET_HISTORY_ANTIGRAVITY_DIR = f.home;
+  await f.restart();
+  assert.ok((await source()).invalid_location);
+  assert.equal((await f.post(grant)).status, 400);
+});
+
+test("each machine resolves local history from its own directories, never a project or a shared drive", () => {
+  const home = join(tmpdir(), "test people", "用户甲");
+  const data = join(tmpdir(), "test people", "目录 乙");
+  const locations = {
+    CODEX_HOME: data, CLAUDE_CONFIG_DIR: data, XDG_DATA_HOME: data,
+    WORKBUDDY_CONFIG_DIR: data, QODER_CONFIG_DIR: data, QODERCN_CONFIG_DIR: "~/qoder-cn",
+  };
+  for (const [name, suffix] of [["codex", "sessions"], ["claude", "projects"],
+    ["opencode", "opencode"], ["workbuddy-history", "projects"]] as const) {
+    assert.deepEqual(historyLocation(home, name, locations).roots, [join(data, suffix)]);
+  }
+  assert.deepEqual(historyLocation(home, "qoder-history", locations).roots,
+    [join(data, "projects"), join(home, "qoder-cn", "projects")]);
+  assert.deepEqual(historyLocation(home, "qoder-history", { QODER_CONFIG_DIR: data }).roots,
+    [join(data, "projects"), join(home, ".qoder-cn", "projects")]);
+  assert.deepEqual(historyLocation(home, "qoder-history", { QODERCN_CONFIG_DIR: data }).roots,
+    [join(home, ".qoder", "projects"), join(data, "projects")]);
+  assert.deepEqual(historyLocation(home, "qoder-history", { SAVALET_HISTORY_QODER_DIR: data }).roots, [data]);
+  assert.deepEqual(historyLocation(home, "antigravity-cli", locations).roots, [join(home, ".gemini", "antigravity-cli", "brain")]);
+  const key = "SAVALET_HISTORY_CODEX_DIR";
+  assert.deepEqual(historyLocation(home, "codex", { ...locations, [key]: data }).roots, [data]);
+  for (const value of ["relative", "\\\\host\\shared", "//host/shared", "a/../file",
+    dirname(home), home, sep === "/" ? "Z:\\records" : "/var/log/agent"]) {
+    assert.equal(historyLocation(home, "codex", { [key]: value }).invalid, true, value);
+  }
+});
 
 test("model review needs local owner confirmation for this reader, model and history range", async t => {
   const f = await modelFixture(t);

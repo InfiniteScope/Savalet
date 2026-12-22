@@ -55,6 +55,10 @@ export function useDesktopShell(
   const send = async (command: DesktopShellRequest) => {
     const request = ++revision.current;
     const next = await desktopShell(command);
+    if (command.action === "preferences" && command.notify_on_complete !== undefined &&
+        next.notify_on_complete !== command.notify_on_complete) {
+      throw new Error("DESKTOP_PREFERENCES_FAILED");
+    }
     if (request !== revision.current) return;
     setFailed(false);
     setState(next);

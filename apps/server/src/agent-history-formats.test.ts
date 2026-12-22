@@ -240,6 +240,41 @@ test("manual Codex scans reconcile the middle of long threads and retain their c
   assert.deepEqual((await scan()).sessions, []);
 });
 
+for (const client of ["antigravity", "antigravity-cli"]) {
+  test(client + " isolates the original explicit request, boundaries and authorization time", async t => {
+    const f = fixture(t, client);
+    const folder = ".gemini/" + client + "/brain/" + id + "/.system_generated/logs/";
+    const row = (text: string) => ({ type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", created_at: stamp,
+      content: "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>" + noise +
+        "</ADDITIONAL_METADATA><USER_SETTINGS_CHANGE>" + noise + "</USER_SETTINGS_CHANGE>" });
+    const asLog = (items: object[]) => items.map((item, step_index) => ({ step_index, ...item }));
+    f.put(folder + "transcript_full.jsonl", asLog([row(noise)]));
+    f.put(folder.replace("logs/", "tools/") + "transcript.jsonl", asLog([row(noise)]));
+    f.put(folder + "transcript.jsonl", asLog([
+      { ...row(noise), type: "SYSTEM_MESSAGE", source: "SYSTEM" },
+      { ...row(noise), created_at: past },
+      { ...row(noise), source: "SYSTEM" },
+      { ...row(noise), type: "PLANNER_RESPONSE", source: "MODEL", thinking: noise },
+      { ...row(noise), media: ["image"] },
+      { ...row(noise), status: "CANCELED" },
+      { ...row(noise), truncated_fields: ["content"] },
+      { ...row(noise), content: row(noise).content + row(noise).content },
+      row(user),
+    ]));
+    const sessions = await f.read();
+    assert.equal(sessions.length, 1);
+    assert.deepEqual(sessions[0]!.turns.filter(r => r.text).map(r => r.text), [user]);
+    f.put(folder + "transcript.jsonl", asLog([row(user), row("这次聊天里不要学习我的偏好。"), row(user)]));
+    assert.deepEqual(await f.read(), []);
+    f.put(folder + "transcript.jsonl", asLog([row(user), { ...row("这次聊天里不要学习我的偏好。"), media: ["image"] }]));
+    assert.deepEqual(await f.read(), []);
+    f.put(folder + "transcript.jsonl", asLog([row(user), row("这段聊天不要记住。顺便解释一下 x < 3。")]));
+    assert.deepEqual(await f.read(), []);
+    f.put(folder + "transcript.jsonl", asLog([row(user), { ...row(user), parentSessionId: "parent" }]));
+    assert.deepEqual(await f.read(), []);
+  });
+}
+
 test("Gemini CLI accepts main-session JSON and JSONL and skips transformed prompts, tool calls and nested recordings", async t => {
   const { put, read, accepts } = fixture(t, "gemini-cli");
   const dir = ".gemini/tmp/sample/chats/";

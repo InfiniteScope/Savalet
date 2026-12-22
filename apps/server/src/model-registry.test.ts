@@ -440,6 +440,7 @@ test("model registry enforces mandatory connectivity tests, masks local secrets,
     ipc: fakeIpc(),
     env: { SAVALET_OWNER_TOKEN: "owner-secret-token" },
     models_path: modelsPath,
+    cwd: dir, agent_home_dir: dir,
     model_fetch_impl: fakeFetch,
   });
   await server.listen(0, "127.0.0.1");
@@ -567,6 +568,27 @@ test("model registry enforces mandatory connectivity tests, masks local secrets,
       }),
     });
     assert.equal(routeRes.status, 200);
+    const historyTarget = async () => {
+      const response = await fetch(server.url + "/api/admin/agent-learning", { headers: authHeaders });
+      assert.equal(response.status, 200);
+      return (await response.json()).model;
+    };
+    const route = async (value: object) => {
+      const response = await fetch(server.url + "/api/admin/models/routing", {
+        method: "PATCH", headers: authHeaders, body: JSON.stringify(value),
+      });
+      assert.equal(response.status, 200);
+      return historyTarget();
+    };
+    const first = await historyTarget();
+    assert.equal(first.label, "deepseek-flash");
+    assert.equal(first.route, "simple");
+    const next = await route({ smart_routing_enabled: false, default_model_id: mainClaude.id });
+    assert.equal(next.label, "claude-sonnet-4-5");
+    assert.equal(next.host, "api.anthropic.com");
+    assert.equal(next.route, "default");
+    assert.notEqual(first.id, next.id);
+    assert.equal((await route({ smart_routing_enabled: true })).id, first.id);
 
     const favRes = await fetch(`${server.url}/api/admin/models/llm/${geminiModel.id}`, {
       method: "PATCH",

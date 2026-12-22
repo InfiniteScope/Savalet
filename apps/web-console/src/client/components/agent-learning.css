@@ -41,6 +41,9 @@
 .agent-learning-modes button[aria-pressed="true"] { color: var(--ink-primary); background: var(--bg-surface); font-weight: 600; }
 .agent-learning-modes span { margin-inline-start: 6px; font-variant-numeric: tabular-nums; color: var(--accent-teal); }
 .agent-learning-client > div { margin-inline-end: auto; }
+.agent-history-folder { overflow-wrap: anywhere; white-space: normal; }
+.agent-learning-model { overflow-wrap: anywhere; }
+.agent-learning-model small { display: block; margin-top: 3px; }
 .agent-learning-model strong { color: var(--ink-secondary); font-weight: 550; }
 .agent-learning .agent-learning-usage { margin: 0 0 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .agent-learning-usage summary { padding: 4px 0; }

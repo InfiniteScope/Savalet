@@ -1854,7 +1854,8 @@ test("frameless desktop window controls, real zh/en i18n, and placeholder settin
   assert.match(app, /minimizeDesktopWindow/);
   assert.match(app, /toggleMaximizeDesktopWindow/);
   assert.match(app, /closeDesktopWindow/);
-  assert.match(app, /requestDesktopAttention/);
+  assert.match(app, /completionAlert\(nativeAlerts, en\)/);
+  assert.match(clientSource("lib/completion-alert.ts"), /requestDesktopAttention\(target\)/);
 
   const atlas = clientSource("components/AtlasView.tsx");
   assert.match(atlas, /document\.documentElement\.dataset\.motion/);
@@ -1924,7 +1925,7 @@ test("settings search locates individual controls, routes models and respects gu
   for (const term of ["画像", "联网", "只读", "rerank", "embedding", "notify", "LLM"]) {
     assert.deepEqual(settingsDestinations(term, "zh", false), []);
   }
-  const modal = clientSource("components/SettingsModal.tsx");
+  const modal = clientSource("components/SettingsModal.tsx") + clientSource("components/CompletionAlertSetting.tsx");
   for (const term of ["代码", "语言", "写入", "动效", "发送", "轨迹", "通知", "辅助线", "批注", "联网", "画像", "知识库"]) {
     const hit = settingsDestinations(term, "zh", true, false, true)[0];
     assert.ok(hit && modal.includes(`data-setting="${hit.id}"`), term);

@@ -59,7 +59,7 @@ pub struct SidecarSupervisor {
 
 /// 仅诊断当前进程的完整性级别，不改变宿主或子进程权限。
 #[cfg(windows)]
-fn low_integrity() -> bool {
+pub(crate) fn low_integrity() -> bool {
     use windows_sys::Win32::{
         Foundation::CloseHandle,
         Security::{

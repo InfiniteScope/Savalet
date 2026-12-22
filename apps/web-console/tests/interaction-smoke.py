@@ -187,6 +187,56 @@ def check_settings_drafts(page, origin, t):
     assert not page.request.get(rag).json()["document_parser"]["has_mineru_api_key"]
 
 
+def check_notifications(page, origin, t, desktop):
+    area = page.locator('[data-setting="notify"]')
+    switch = area.get_by_role("switch")
+    button = area.get_by_role("button", name=t("发送测试提醒", "Send test alert"))
+    feedback = area.get_by_role("status")
+    deliveries = ["blocked", "unavailable", "sent"]
+    url = origin + "/api/admin/desktop/window/test-attention"
+
+    def respond(route):
+        assert route.request.method == "POST"
+        assert not route.request.post_data
+        route.fulfill(json=dict(ok=True, delivery=deliveries.pop(0)))
+
+    if desktop:
+        page.route(url, respond)
+    else:
+        page.evaluate("""() => {
+            window.testAlerts = [];
+            window.Notification = class {
+                static permission = "default";
+                static requestPermission() { return Promise.resolve(this.permission = "granted") }
+                constructor(title, options) { window.testAlerts.push([title, options.body]) }
+            }
+        }""")
+    expect(switch).not_to_be_checked()
+    expect(button).to_have_count(0)
+    switch.focus()
+    switch.press("Space")
+    expect(switch).to_be_checked()
+    expect(feedback).to_contain_text(t("已开启", "Alerts on"))
+    page.locator(".v2-modal-tab").filter(has_text=t("跨端接入", "Interop")).first.click()
+    page.locator(".v2-modal-tab-label").filter(has_text=t("常规", "General")).first.click()
+    expect(switch).to_be_checked()
+    if desktop:
+        button.click()
+        expect(feedback).to_contain_text(t("系统已拦截", "Notifications are blocked"))
+        button.click()
+        expect(feedback).to_contain_text(t("提醒发送失败", "Could not send"))
+    button.click()
+    expect(feedback).to_contain_text(t("测试已发送", "Test sent"))
+    if desktop:
+        assert not deliveries
+        page.unroute(url, respond)
+    else:
+        assert page.evaluate("window.testAlerts") == [["Savalet", t("这是一条测试提醒。", "This is a test notification.")]]
+    switch.click()
+    expect(switch).not_to_be_checked()
+    expect(button).to_have_count(0)
+
+
 def check_desktop_navigation(page, origin, t):
     """Send the same events as the tray while the real settings forms are open."""
     def send(target):
@@ -401,12 +451,14 @@ def check_learning_modes(page, origin, t, restarted):
 
     page.route(url, simulate)
     source(fixture).update(model_changed=True)
-    fixture["model"] = dict(id="other-model", label="other", host="changed.local")
+    fixture["model"] = dict(id="other-model", label="other", host="changed.local", route="default")
     refresh()
+    expect(panel.locator(".agent-learning-model")).to_contain_text(t("跟随对话中的默认模型", "default chat model"))
     expect(card).to_contain_text(t("发送已暂停", "Sending paused"))
     deep.click()
     expect(dialog).to_contain_text("changed.local")
-    fixture["model"].update(id="replacement", label="replacement-model")
+    fixture["model"].update(id="replacement", label="replacement-model", route="simple")
+    expect(panel.locator(".agent-learning-model")).to_contain_text(t("简单问答", "simple questions"), timeout=6500)
     expect(dialog).to_have_count(0, timeout=6500)
     expect(state).to_contain_text(t("确认已取消", "Confirmation canceled"))
     state.get_by_role("button", name=t("重试", "Retry")).click()
@@ -512,6 +564,7 @@ def check(browser, lang, theme, home, restarted):
         if not restarted:
             check_desktop_navigation(page, origin, t)
         page.locator("button.v2-footer-settings-btn").click()
+        check_notifications(page, origin, t, not restarted)
         if not restarted:
             check_settings_drafts(page, origin, t)
         page.locator(".v2-modal-tab").filter(has_text=t("跨端接入", "Interop")).first.click()
@@ -555,6 +608,20 @@ def check(browser, lang, theme, home, restarted):
             expect(other).to_contain_text(t("3 条发言", "3 user messages"), timeout=10000)
             expect(other).to_contain_text(t("去重后 2 条发言", "2 distinct messages"))
             expect(other).to_contain_text(t("1 条待审建议", "1 new suggestion"))
+        if not restarted:
+            for label in ("Antigravity", "Antigravity CLI", "Qoder", "WorkBuddy"):
+                toggle = panel.get_by_role("switch", name=t("学习对话偏好 · ", "Learn from ") + label, exact=True)
+                expect(toggle).not_to_be_checked()
+                toggle.click()
+                expect(toggle).to_be_checked()
+                expect(toggle.locator("..")).to_contain_text(
+                    t("未找到本机记录", "No local records found"))
+                if label in ("Qoder", "WorkBuddy"):
+                    panel.locator(".agent-learning-modes button").last.click()
+                    expect(toggle).not_to_be_checked()
+                    panel.locator(".agent-learning-modes button").first.click()
+                toggle.click()
+                expect(toggle).not_to_be_checked()
         check_learning_modes(page, origin, t, restarted)
         panel.get_by_role("button", name=t("查看待审建议", "Review suggestions")).click()
         expect(page.locator("#prof-tab-draft")).to_have_attribute("aria-selected", "true")

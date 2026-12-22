@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DesktopShellEvent, DesktopShellRequest, DesktopShellState, DesktopTarget } from "@savalet/contracts/desktop-shell";
 import { ApiError, bootstrapAuth, desktopShell, fetchHealth, streamChat } from "../lib/api.ts";
+import { completionAlert } from "../lib/completion-alert.ts";
 import type { CaptureItem } from "../lib/companion.ts";
 import { CAPTURE_LIMIT, companionRestoreHint, replyNote, signalWorkbench } from "../lib/companion.ts";
 import { applyTheme } from "../lib/theme.ts";
@@ -21,6 +22,7 @@ const sessionKey = () => "quick_" + crypto.randomUUID();
 
 interface ChatProps {
   active: boolean;
+  notifyOnComplete?: boolean | null;
   en: boolean;
   open: Open;
   pick: () => void;
@@ -31,7 +33,7 @@ interface ChatProps {
   setUnread: (unread: boolean) => void;
 }
 
-function QuickChat({ active, en, open, pick, queueFull, review, setUnread, sendKey, mod }: ChatProps) {
+function QuickChat({ active, notifyOnComplete, en, open, pick, queueFull, review, setUnread, sendKey, mod }: ChatProps) {
   const [messages, setMessages] = useState<Turn[]>([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -42,6 +44,8 @@ function QuickChat({ active, en, open, pick, queueFull, review, setUnread, sendK
   const list = useRef<HTMLDivElement>(null);
   const stream = useRef<AbortController | null>(null);
   const viewing = useRef(active);
+  const alertPreference = useRef(notifyOnComplete);
+  alertPreference.current = notifyOnComplete;
   useLayoutEffect(() => {
     viewing.current = active;
     if (active) setUnread(false);
@@ -107,7 +111,10 @@ function QuickChat({ active, en, open, pick, queueFull, review, setUnread, sendK
       stream.current = null;
       render();
       setBusy(false);
-      if (answer && !error && !viewing.current) setUnread(true);
+      if (answer && !error) {
+        if (!viewing.current) setUnread(true);
+        if (alertPreference.current ?? readUiPreferences().notify_on_complete) void completionAlert(true, en, "companion");
+      }
       signalWorkbench("sessions");
     }
   }
@@ -361,7 +368,8 @@ export function Companion() {
           {en ? "Connection interrupted · Retry" : "桌面服务连接中断 · 重试"}</button>}
         {overflow && <button type="button" className="sv-mini-error" onClick={() => setOverflow(false)}>
           {en ? "Only the first 12 documents were queued." : "仅加入前 12 份，请稍后补充其余文件。"}</button>}
-        <QuickChat en={en} sendKey={ui.send_key} mod={mod} active={expanded && !note} open={open} pick={pick} setUnread={setUnread}
+        <QuickChat en={en} notifyOnComplete={shell?.notify_on_complete} sendKey={ui.send_key} mod={mod}
+          active={expanded && !note} open={open} pick={pick} setUnread={setUnread}
           queueFull={files.length >= CAPTURE_LIMIT} review={item => enqueue([item])}/>
         <CompanionNotes en={en} active={expanded && note} files={files} next={() => setFiles(old => old.slice(1))}
           pick={pick} mod={mod} plugins={() => open("plugins")}/>

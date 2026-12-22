@@ -9,6 +9,7 @@
 import { lazy, Suspense, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { ReactNode, Ref } from "react";
 import { ConfirmAction } from "./ActionMenu.tsx";
+import { CompletionAlertSetting } from "./CompletionAlertSetting.tsx";
 import { DesktopUpdates, type UpdateController } from "./DesktopUpdates.tsx";
 import { revealSetting } from "../lib/settings-focus.ts";
 import { settingsDestinations, settingsMatch } from "../lib/settings-search.ts";
@@ -103,7 +104,7 @@ export interface SettingsModalProps {
   language: UiLanguage;
   onLanguageChange: (lang: UiLanguage) => void;
   uiPrefs: UiPreferences;
-  onUiPrefsChange: (patch: Partial<UiPreferences>) => void;
+  onUiPrefsChange: (patch: Partial<UiPreferences>) => boolean;
   harnessSettings: HarnessSettingsSnapshot | null;
   onHarnessSettingsUpdated: (next: HarnessSettingsSnapshot) => void;
   autoCompactTokens: number;
@@ -542,59 +543,6 @@ export function SettingsModal({
     }
   }
 
-  const notifyStatusBadge = (() => {
-    if (health?.desktop_host) return t(language, "settings.general.notifyDesktop");
-    if (typeof window === "undefined" || !("Notification" in window)) return "";
-    if (Notification.permission === "granted") return t(language, "settings.general.notifyGranted");
-    if (Notification.permission === "denied") return t(language, "settings.general.notifyDenied");
-    return "";
-  })();
-
-  async function handleToggleDesktopNotify() {
-    if (uiPrefs.notify_on_complete) {
-      onUiPrefsChange({ notify_on_complete: false });
-      onNotify?.(language === "en" ? "Background completion alerts disabled" : "已关闭后台完成提醒");
-      return;
-    }
-    // 桌面端原生窗口支持任务栏闪烁提醒，无需依赖浏览器 Notification 弹窗授权。
-    if (health?.desktop_host) {
-      onUiPrefsChange({ notify_on_complete: true });
-      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
-        Notification.requestPermission().catch(() => {});
-      }
-      onNotify?.(language === "en" ? "Desktop completion alerts enabled" : "已开启桌面完成提醒");
-      return;
-    }
-    if (typeof window === "undefined" || !("Notification" in window)) {
-      onNotify?.(language === "en" ? "Notifications are unavailable in this browser" : "当前环境不支持桌面通知");
-      return;
-    }
-    if (Notification.permission === "granted") {
-      onUiPrefsChange({ notify_on_complete: true });
-      onNotify?.(language === "en" ? "Background completion alerts enabled" : "已开启后台完成提醒");
-      return;
-    }
-    if (Notification.permission === "denied") {
-      onNotify?.(
-        language === "en"
-          ? "Notifications are blocked in browser site settings"
-          : "浏览器已禁止通知权限，请在地址栏权限中开启",
-      );
-      return;
-    }
-    try {
-      const perm = await Notification.requestPermission();
-      if (perm === "granted") {
-        onUiPrefsChange({ notify_on_complete: true });
-        onNotify?.(language === "en" ? "Background completion alerts enabled" : "已授权并开启后台完成提醒");
-      } else {
-        onNotify?.(language === "en" ? "Notification permission declined" : "未授予通知权限，保持关闭");
-      }
-    } catch {
-      onNotify?.(language === "en" ? "Unable to request notification permission" : "无法请求通知权限");
-    }
-  }
-
   const resolvedTab = activeMeta.id;
   const needsHarness = ["general", "security", "shortcuts", "instructions", "orchestration"].includes(resolvedTab);
   const retry = !canManage ? null
@@ -961,26 +909,8 @@ export function SettingsModal({
                     </button>
                   </div>
 
-                  <div className="v2-setting-row" data-setting="notify">
-                    <div className="v2-setting-info">
-                      <span className="v2-setting-label">
-                        {t(language, "settings.general.notify")}
-                        {notifyStatusBadge ? (
-                          <span className="v2-setting-badge">{notifyStatusBadge}</span>
-                        ) : null}
-                      </span>
-                      <span className="v2-setting-desc">{t(language, "settings.general.notifyHint")}</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch" aria-label={t(language, "settings.general.notify")}
-                      aria-checked={uiPrefs.notify_on_complete}
-                      className={uiPrefs.notify_on_complete ? "v2-switch on" : "v2-switch"}
-                      onClick={() => void handleToggleDesktopNotify()}
-                    >
-                      <span className="v2-switch-thumb" />
-                    </button>
-                  </div>
+                  <CompletionAlertSetting language={language} enabled={uiPrefs.notify_on_complete}
+                    shell={shell} save={onUiPrefsChange} />
                 </section>
 
                 <DesktopPreferences shell={shell} openPlugins={() => navigate("plugins")} />

@@ -58,6 +58,31 @@ fn history_watches_accept_source_ids_and_only_transcript_layouts() {
         ),
         (Source::Opencode, "opencode.db-wal", "opencode.db-shm"),
         (
+            Source::Antigravity,
+            "247c145c-5885-462f-a5c5-8b77892d0a56/.system_generated/logs/transcript.jsonl",
+            "247c145c-5885-462f-a5c5-8b77892d0a56/.system_generated/logs/transcript_full.jsonl",
+        ),
+        (
+            Source::AntigravityCli,
+            "247c145c-5885-462f-a5c5-8b77892d0a56/.system_generated/logs/transcript.jsonl",
+            "unknown/.system_generated/logs/transcript.jsonl",
+        ),
+        (
+            Source::WorkbuddyHistory,
+            "项目/247c145c-5885-462f-a5c5-8b77892d0a56.jsonl",
+            "project/subagent/247c145c-5885-462f-a5c5-8b77892d0a56.jsonl",
+        ),
+        (
+            Source::QoderHistory,
+            "test/247c145c-5885-462f-a5c5-8b77892d0a56.jsonl",
+            "test/other/247c145c-5885-462f-a5c5-8b77892d0a56.jsonl",
+        ),
+        (
+            Source::QoderHistory,
+            "test/transcript/247c145c-5885-462f-a5c5-8b77892d0a56.jsonl",
+            "test/transcript/index.jsonl",
+        ),
+        (
             Source::GeminiCli,
             "project/chats/session-2026-04-01T13-20-a01f.json",
             "project/chats/session-other.json",
@@ -101,7 +126,7 @@ fn read_only_sqlite_side_effects_do_not_wake_the_workbench() {
     let wal = dir.0.join("opencode.db-wal");
     let changed = |path| {
         let event = notify::Event::new(notify::EventKind::Any).add_path(path);
-        relevant(Source::Opencode, &dir.0, Ok(event))
+        relevant(Source::Opencode, &dir.0, &Ok(event))
     };
     fs::write(&wal, []).unwrap();
     assert!(!changed(wal.clone()));
@@ -147,7 +172,7 @@ fn never_follows_a_linked_ancestor() {
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
-    assert!(layout(Source::Codex).root(&dir.0).is_none());
+    assert!(layout(Source::Codex).roots(&dir.0).is_empty());
 }
 
 #[test]

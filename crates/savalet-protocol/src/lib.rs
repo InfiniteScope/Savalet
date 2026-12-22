@@ -307,6 +307,10 @@ pub enum AgentHistorySource {
     CopilotCli,
     Cline,
     RooCode,
+    Antigravity,
+    AntigravityCli,
+    WorkbuddyHistory,
+    QoderHistory,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -705,7 +709,7 @@ mod tests {
 
     #[test]
     fn history_control_pipe_accepts_only_known_source_ids() {
-        let json = r#"["codex","opencode","dsh","claude","gemini-cli","qwen-code","kimi-code","copilot-cli","cline","roo-code"]"#;
+        let json = r#"["codex","opencode","dsh","claude","gemini-cli","qwen-code","kimi-code","copilot-cli","cline","roo-code","antigravity","antigravity-cli","workbuddy-history","qoder-history"]"#;
         let sources: Vec<AgentHistorySource> = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_string(&sources).unwrap(), json);
         for value in [r#""../logs""#, r#""other""#, r#"{"path":"/"}"#] {

@@ -374,6 +374,9 @@ pub fn run() {
         })
         .on_window_event(move |window, event| {
             let app = window.app_handle();
+            if window.label() == "main" && matches!(event, WindowEvent::Focused(true)) {
+                shell::alerts::clear_unread(app);
+            }
             match (window.label(), event) {
                 #[cfg(windows)]
                 ("main", WindowEvent::Resized(_) | WindowEvent::Focused(_)) => {

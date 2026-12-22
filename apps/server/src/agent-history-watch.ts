@@ -1,12 +1,12 @@
 import { lstatSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { opendir } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { join, relative, sep, parse } from "node:path";
 import type { HistorySource } from "@savalet/contracts/agent-clients";
 import { historyLayout, matchesHistoryPath } from "./agent-history-registry.mjs";
 
 // Standalone workbenches do not have a Rust supervisor. Watch only reviewed
 // roots. Never walk up to ~ when a client has not created its records yet.
-export function watchHistory(home: string, source: HistorySource,
+export function watchHistory(home: string, source: HistorySource, bases: readonly string[],
   change: (path?: string[]) => void, retry: (rescan: boolean) => void) {
   const spec = historyLayout(source);
   const watchers: FSWatcher[] = [];
@@ -52,13 +52,24 @@ export function watchHistory(home: string, source: HistorySource,
     }
   };
   try {
-    let path = realpathSync(home);
-    for (const name of spec.root) {
-      path = join(path, name);
-      if (!directory(path)) return;
+    let found = false;
+    for (const base of bases) {
+      try {
+        const root = realpathSync(home);
+        let path = relative(root, base).split(sep)[0] === ".." || parse(root).root !== parse(base).root
+          ? parse(base).root : root;
+        for (const name of relative(path, base).split(sep)) {
+          path = join(path, name);
+          if (!directory(path)) throw Error("Invalid history location");
+        }
+        found = true;
+        // Exhausted watch limits fall back to scheduled checks. Never spin on ENOSPC.
+        void install(path, []).catch(() => lost());
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
     }
-    // Exhausted watch limits fall back to scheduled checks. Never spin on ENOSPC.
-    void install(path, []).catch(() => lost());
+    if (!found) { close(); return; }
     return close;
   } catch { close(); return; }
 }

@@ -4,6 +4,20 @@ Tauri 2 lightweight desktop shell for Savalet (`D027`, `D030`).
 
 Choose **Settings → General** to keep the app and current terminal sessions running in the tray when you close the main window. Enable the optional desktop companion in **Plugins** for quick questions and reviewed note capture. To keep retrieval available after quitting the app, [connect the desktop to an independent Rust core](../../docs/core.md). The desktop still owns the Node sidecar and terminal bridge.
 
+### Completion alerts
+
+Turn on **Settings → General → Completion alert** and choose **Send test alert**. This device setting takes effect immediately, including on replies already in progress. The test sends one fixed message even if Savalet has focus. If the system accepts it but no banner appears, check notification settings and Do Not Disturb.
+
+When a reply finishes, the desktop checks whether the originating window has focus, is minimized or is hidden in the tray. Alerts omit conversation names and contents. The main window also marks the tray icon until you return. The companion retains its own unread indicator. Browser tabs use the site's notification permission.
+
+To verify the desktop bridge, run `python apps/web-console/tests/completion-stream.py --channel msedge` from the repository root after building the console. The script uses an isolated service and simulates chat events and the native bridge. On Windows, the following opt-in checks each send one real test alert. The second uses the installed Start menu shortcut. Run from a regular user shell with the normal desktop build directory.
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'Savalet/build/desktop'
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib windows_test_notification -- --ignored
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib windows_installed_notification -- --ignored
+```
+
 ## Architecture
 
 1. **Authenticated Loopback Desktop Bridge (`src-tauri/src/bridge.rs`)**: binds exclusively to `127.0.0.1:0` with a per-launch random 32-byte Bearer token (never persisted to disk). Provides:

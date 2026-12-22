@@ -181,7 +181,37 @@ function roo(doc, { dirNames, companion: task }) {
   });
 }
 
+// Only the request envelope is a user's statement. The metadata following
+// it can contain workspace paths, open editors and unrelated selections.
+// Do not parse transcript_full, planner thoughts, injected tasks or tools.
+function antigravity(row, { header }) {
+  if (!Number.isSafeInteger(row.step_index) || row.step_index < 0 ||
+      !["SYSTEM_MESSAGE", "USER_INPUT", "CHECKPOINT"].includes(header?.type) ||
+      row.parentSessionId || row.subagentId || row.forkedFrom) return null;
+  if (row.type !== "USER_INPUT" || row.source !== "USER_EXPLICIT") return [];
+  if (typeof row.content !== "string") return null;
+  const request = /^\s*<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(row.content);
+  const time = iso(row.created_at);
+  if (!request || !Number.isSafeInteger(time)) return null;
+  const tail = row.content.slice(request[0].length);
+  const unique = !/<\/?USER_REQUEST>/.test(request[1] + tail);
+  const clean = unique && !/<\/?[a-z_]/i.test(request[1]) && row.status === "DONE" &&
+    !hidden(row) && empty(row.media) && empty(row.truncated_fields) &&
+    /^\s*(?:<ADDITIONAL_METADATA>[\s\S]*<\/ADDITIONAL_METADATA>\s*)?(?:<USER_SETTINGS_CHANGE>[\s\S]*<\/USER_SETTINGS_CHANGE>\s*)?$/.test(tail);
+  // Even a turn excluded from learning can carry a request to opt out.
+  // A blocked event is only checked for refusal, never retained as evidence.
+  if (!clean) return [{ role: "user", text: unique ? request[1] : row.content, time, blocked: true }];
+  return turn("user", request[1].trim(), time);
+}
+
+function antigravityLayout(folder) {
+  return { root: [".gemini", folder, "brain"], dirs: [uuid, /^\.system_generated$/, /^logs$/],
+    file: /^transcript\.jsonl$/, type: "jsonl", decode: antigravity };
+}
+
 export const historyFormats = {
+  antigravity: antigravityLayout("antigravity"),
+  "antigravity-cli": antigravityLayout("antigravity-cli"),
   "gemini-cli": {
     root: [".gemini", "tmp"], dirs: [project, /^chats$/],
     file: /^session-\d{4}-\d\d-\d\dT\d\d-\d\d-(?:\d+-)?[a-zA-Z0-9_-]{1,8}\.jsonl?$/,

@@ -114,8 +114,8 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
           "Choose Read-only preferences, Library & tools or Preference suggestions. Preview the changes and confirm."),
         t("展开「从本机 Agent 对话学习偏好」，逐个开启客户端。默认只整理新消息。「近 7 天」会自动保存，只影响之后开启的客户端。已开启的可单独选「补读近 7 天」。若 Codex 只读到部分记录，可展开「检查长对话」。点「查看待审建议」核对结果。",
           "Enable learning for each client. By default, only new messages are processed. The 7-day default autosaves and applies to future grants. For an existing client, choose Read the last 7 days. For partial Codex results, open Check longer conversations. Select Review suggestions to check drafts."),
-        t("本机记录默认用「仅本机」，不调用模型。「智能」先在本机筛选，「深度」会分析更多片段。两者都需要为该客户端确认后才会把脱敏片段发给快速模型，可能产生费用。切回「仅本机」或关闭来源可停止后续发送。",
-          "Local history defaults to Local, which makes no model calls. Smart selects likely preferences on your device. Deep reviews more excerpts. Both require approval per client before sending sanitized excerpts to the fast model, which may incur charges. Choose Local or disable the source to stop future sends."),
+        t("本机记录默认用「仅本机」，不调用模型。「智能」先在本机筛选，「深度」会分析更多片段。关闭智能路由时使用默认模型，开启时使用「简单问答」模型。两种模式都要逐个客户端授权，模型或地址变动后暂停发送，可能产生费用。切回「仅本机」或关闭来源可停止后续发送。",
+          "Local history defaults to Local, which makes no model calls. Smart selects likely preferences on your device. Deep reviews more excerpts. Review follows your default model, or the simple questions model when smart routing is on. Both modes require approval per client. Model or endpoint changes pause sending. Charges may apply. Choose Local or disable the source to stop future sends."),
         t("重启客户端并新建对话，问「按我的习惯总结上次评审」。检查工具调用是否有 Savalet。远程模型可能收到查询结果。",
           "Restart the client and ask in a new chat, “Summarize the last review in my usual style.” Check for a Savalet tool call. Remote models may receive the results."),
       ] : [

@@ -1,5 +1,6 @@
 //! Native-only preferences and window lifecycle. The web UI is never given a
 //! bridge token, a native command channel, or a path to the settings file.
+pub(crate) mod alerts;
 mod companion;
 pub(crate) use companion::moved;
 mod tray;
@@ -36,6 +37,8 @@ pub enum Hotkey {
 struct Preferences {
     close_mode: CloseMode,
     hotkey: Hotkey,
+    // None retains an existing webview choice until the first native save.
+    notify_on_complete: Option<bool>,
     hidden: bool,
     // Physical pixels so that a removed display or a scale change can be detected.
     anchor: Option<(i32, i32)>,
@@ -99,6 +102,7 @@ pub enum Request {
     Preferences {
         close_mode: Option<CloseMode>,
         hotkey: Option<Hotkey>,
+        notify_on_complete: Option<bool>,
     },
     Decide {
         decision: CloseMode,
@@ -122,6 +126,7 @@ pub struct Shell {
     preferences: Mutex<Preferences>,
     pub(super) origin: Mutex<Option<tauri::Url>>,
     menu: OnceLock<tray::Tray>,
+    unread: AtomicBool,
     ready: AtomicBool,
     #[cfg(windows)]
     background: AtomicBool,
@@ -156,6 +161,7 @@ pub fn install(app: &tauri::App, data_dir: Option<PathBuf>) -> tauri::Result<()>
         data_dir,
         origin: Mutex::new(None),
         menu: OnceLock::new(),
+        unread: AtomicBool::new(false),
         ready: AtomicBool::new(false),
         #[cfg(windows)]
         background: AtomicBool::new(false),
@@ -341,6 +347,7 @@ impl Shell {
         json!({
             "close_mode": preferences.close_mode, "tray_available": self.menu.get().is_some(),
             "hotkey": preferences.hotkey,
+            "notify_on_complete": preferences.notify_on_complete,
             "hotkey_active": self.registered.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             "companion_enabled": self.enabled.load(Relaxed),
             "companion_visible": visible, "expanded": self.expanded.load(Relaxed),
@@ -385,7 +392,7 @@ impl Shell {
             }
             Request::Plugin { enabled } => self.set_enabled(app, enabled, true)?,
             Request::Status => return Ok(self.snapshot(app)),
-            Request::Preferences { close_mode, hotkey } => {
+            Request::Preferences { close_mode, hotkey, notify_on_complete } => {
                 if close_mode == Some(CloseMode::Tray) && self.menu.get().is_none() {
                     return Err("TRAY_UNAVAILABLE");
                 }
@@ -395,6 +402,9 @@ impl Shell {
                     }
                     if let Some(key) = hotkey {
                         prefs.hotkey = key;
+                    }
+                    if let Some(enabled) = notify_on_complete {
+                        prefs.notify_on_complete = Some(enabled);
                     }
                 })?;
                 if hotkey.is_some() {
@@ -450,6 +460,12 @@ mod tests {
         };
         prefs.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).close_mode, CloseMode::Tray);
+        assert_eq!(Preferences::load(&path).notify_on_complete, None);
+        for value in [true, false] {
+            prefs.notify_on_complete = Some(value);
+            prefs.save(&path).unwrap();
+            assert_eq!(Preferences::load(&path).notify_on_complete, Some(value));
+        }
         prefs.close_mode = CloseMode::Exit;
         prefs.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).close_mode, CloseMode::Exit);

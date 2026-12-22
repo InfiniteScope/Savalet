@@ -48,7 +48,6 @@ import {
   quickAttachWorkspace,
   removePartitionRoot,
   reportClientLog,
-  requestDesktopAttention,
   restoreProfileEntry,
   reviewProfile,
   reviewProfileBatch,
@@ -80,10 +79,12 @@ import {
 } from "./lib/theme.ts";
 import type { FontScale, Theme, ThemeMode, UiLanguage } from "./lib/theme.ts";
 import { t } from "./lib/i18n.ts";
+import { alertFeedback, completionAlert } from "./lib/completion-alert.ts";
 import {
   applyUiPreferencesToDom,
   isSendKey,
   readUiPreferences,
+  UI_PREFS_STORAGE_KEY,
   writeUiPreferences,
   type UiPreferences,
 } from "./lib/ui-prefs.ts";
@@ -736,17 +737,26 @@ export function App() {
     applyUiPreferencesToDom(uiPrefs);
   }, [uiPrefs]);
 
+  useEffect(() => {
+    const refresh = (event: StorageEvent) => {
+      if (event.key === null || event.key === UI_PREFS_STORAGE_KEY) setUiPrefs(readUiPreferences());
+    };
+    window.addEventListener("storage", refresh);
+    return () => window.removeEventListener("storage", refresh);
+  }, []);
+
   const handleUiPrefsChange = useCallback((patch: Partial<UiPreferences>) => {
-    setUiPrefs((prev) => {
-      const next: UiPreferences = { ...prev, ...patch };
-      writeUiPreferences(next);
-      applyUiPreferencesToDom(next);
-      return next;
-    });
+    const next = { ...readUiPreferences(), ...patch };
+    if (!writeUiPreferences(next)) {
+      showToast(language === "en" ? "Could not save. Allow local storage and retry." : "保存失败，请允许本地存储后重试。", "error");
+      return false;
+    }
+    setUiPrefs(next);
     if (typeof patch.default_citation_guides === "boolean") {
       setGuideLinesEnabled(patch.default_citation_guides);
     }
-  }, []);
+    return true;
+  }, [language, showToast]);
 
   const handleThemeModeChange = useCallback((mode: ThemeMode) => {
     setThemeMode(mode);
@@ -930,9 +940,11 @@ export function App() {
     drafts, savedSessions, knowledgePartitions, defaultWrite, readOnly: permissionMode === "read_only",
     blocked: busy || !!approval || uploadingAttachment || compacting || savingPartition || attachingWorkspace,
     hasMessages: messages.length > 0, en: language === "en",
+    nativeAlerts: ownerView && health?.desktop_host === true && inDesktopWindow(),
     defaultStrict: harnessSettings?.safety.default_strict_grounding ?? false,
   };
   const currentComposer = useRef(composerState);
+  const nativeAlertPreference = useRef<boolean | null | undefined>(undefined);
   currentComposer.current = composerState;
 
   const canLeaveChat = useCallback(() => {
@@ -1964,6 +1976,7 @@ export function App() {
       };
 
       let started = false;
+      let terminalReceived = false;
       // A proposal is also included in the final event. Wait for the message ID before allowing confirmation.
       const pendingApprovals: PendingApproval[] = [];
       try {
@@ -2029,7 +2042,8 @@ export function App() {
               );
             },
             onDone: (done) => {
-              if (controller.signal.aborted || sessionIdRef.current !== sessionId) return;
+              if (terminalReceived || controller.signal.aborted || sessionIdRef.current !== sessionId) return;
+              terminalReceived = true;
               const answer = done.answer ?? {};
               patchMessage(assistantId, (message) => {
                 const reasoning =
@@ -2106,33 +2120,18 @@ export function App() {
                 void loadSessions();
                 refreshSidebar(true);
               }
-              if (uiPrefs.notify_on_complete && typeof document !== "undefined" && document.hidden) {
-                if (health?.desktop_host) {
-                  void requestDesktopAttention().catch(() => {});
-                }
-                if (
-                  typeof window !== "undefined" &&
-                  "Notification" in window &&
-                  Notification.permission === "granted"
-                ) {
-                  try {
-                    const snippet =
-                      typeof answer.text === "string"
-                        ? answer.text.trim().slice(0, 72)
-                        : language === "en"
-                          ? "Response ready"
-                          : "回答已完成";
-                    new Notification(
-                      language === "en" ? "Savalet response ready" : "Savalet 回答已完成",
-                      { body: snippet },
-                    );
-                  } catch {
-                    // ignore notification failure
-                  }
-                }
+              // Respect changes made while this request was streaming.
+              if (nativeAlertPreference.current ?? readUiPreferences().notify_on_complete) {
+                const { en, nativeAlerts } = currentComposer.current;
+                void completionAlert(nativeAlerts, en).then(status => {
+                  const message = alertFeedback(status, nativeAlerts, en);
+                  if (message) showToast(message, "error");
+                });
               }
             },
             onError: (reasonCode) => {
+              if (terminalReceived) return;
+              terminalReceived = true;
               patchMessage(assistantId, (message) => ({
                 streaming: false,
                 error: (current.en ? "Request failed · " : "处理失败：") + reasonCode,
@@ -2207,7 +2206,6 @@ export function App() {
       sessionId,
       showToast,
       strictGrounding,
-      uiPrefs.notify_on_complete,
     ],
   );
 
@@ -3157,6 +3155,10 @@ export function App() {
       else proceed();
     },
   );
+
+  // Installed builds pick a new loopback port on launch, so the desktop
+  // preference takes precedence over this origin's browser storage.
+  nativeAlertPreference.current = shell.active ? shell.state?.notify_on_complete : undefined;
 
   useEffect(() => {
     if (!shell.active || !shell.state?.companion_enabled || typeof BroadcastChannel === "undefined") return;

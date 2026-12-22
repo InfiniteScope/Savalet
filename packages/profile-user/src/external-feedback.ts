@@ -9,6 +9,14 @@ import { projectStatement } from "./lessons.ts";
 
 export { externalOptOut };
 
+// Frequency can describe the required behaviour of an artifact or its
+// audience rather than the person speaking. Check before treating a
+// product default as a personal default, including in the rules fallback.
+export function productRequirement(text: string): boolean {
+  if (/(?:我(?:每次|通常|一般|习惯|平时|总是|偏好|更?喜欢)|\bI (?:always|typically|usually|prefer|like)\b)/i.test(text)) return false;
+  return /(?:给|为|向|方便|提示|提醒|允许|让|引导)(?:所有|其他|普通|新|首次|每个)?(?:用户|访客|客户|读者)|(?:产品|软件|页面|应用|系统|界面|网站|工具|客户端|程序|功能|表单|弹窗).{0,14}(?:默认|每次|应当|必须|始终|支持|新增|增加|加入|添加)|(?:新增|增加|加入|添加|实现|修复|改进|优化).{0,18}(?:功能|按钮|选项|入口|支持|组件|菜单|提示|快捷键)|\b(?:allow|let|prompt|remind|notify|tell|show|give|ask|for) (?:the |all |each |every |new )?(?:users?|customers?|visitors?)\b|\b(?:app|product|system|button|page|website|form|tool|interface|feature)\b.{0,28}\b(?:defaults?|must|should|always|supports?|needs? to)\b/i.test(text);
+}
+
 // Shared by local transcript learning and the opt-in MCP feedback channel.
 // Reject the whole input. Truncating it could lose an opt-out or a qualifier.
 export function safeExternalStatement(text: string): boolean {

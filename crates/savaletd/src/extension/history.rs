@@ -74,6 +74,22 @@ fn layout(source: Source) -> &'static Layout {
         ),
         Dsh => spec!(".dsh/sessions", [".+", ".+"], r"session\.v4\.jsonl\.zstd"),
         Claude => spec!(".claude/projects", [".+"], r".*\.jsonl"),
+        Antigravity => spec!(
+            ".gemini/antigravity/brain",
+            [UUID, r"\.system_generated", "logs"],
+            r"transcript\.jsonl"
+        ),
+        AntigravityCli => spec!(
+            ".gemini/antigravity-cli/brain",
+            [UUID, r"\.system_generated", "logs"],
+            r"transcript\.jsonl"
+        ),
+        WorkbuddyHistory => spec!(".workbuddy/projects", [PROJECT], &format!(r"{UUID}\.jsonl")),
+        QoderHistory => spec!(
+            ".qoder/projects",
+            [PROJECT, "transcript"],
+            &format!(r"{UUID}\.jsonl")
+        ),
         GeminiCli => spec!(
             ".gemini/tmp",
             [PROJECT, "chats"],
@@ -110,16 +126,33 @@ impl Layout {
             Component::Normal(name) => name.to_str(),
             _ => None,
         };
-        self.dirs
-            .iter()
-            .all(|p| next().is_some_and(|n| p.is_match(n)))
+        let dirs = if self.accepts_inline() && relative.components().count() == 2 {
+            &self.dirs[..1]
+        } else {
+            self.dirs.as_slice()
+        };
+        dirs.iter().all(|p| next().is_some_and(|n| p.is_match(n)))
             && next().is_some_and(|n| self.file.is_match(n))
             && parts.next().is_none()
     }
 
-    fn root(&self, home: &Path) -> Option<PathBuf> {
+    fn accepts_inline(&self) -> bool {
+        self.folder == ".qoder/projects"
+    }
+    fn roots(&self, home: &Path) -> Vec<PathBuf> {
+        let other = match self.folder {
+            ".workbuddy/projects" => Some(".workbuddy-ai/projects"),
+            ".qoder/projects" => Some(".qoder-cn/projects"),
+            _ => None,
+        };
+        std::iter::once(self.folder)
+            .chain(other)
+            .filter_map(|folder| Self::directory(home, folder))
+            .collect()
+    }
+    fn directory(home: &Path, folder: &str) -> Option<PathBuf> {
         let mut path = home.to_owned();
-        for name in self.folder.split('/') {
+        for name in folder.split('/') {
             path.push(name);
             if !real_directory(&path) {
                 return None;
@@ -134,7 +167,7 @@ fn real_directory(path: &Path) -> bool {
         && path_is_still_canonical(path)
 }
 
-fn relevant(source: Source, root: &Path, event: notify::Result<notify::Event>) -> bool {
+fn relevant(source: Source, root: &Path, event: &notify::Result<notify::Event>) -> bool {
     let Ok(event) = event else { return true };
     if event.need_rescan() {
         return true;
@@ -181,7 +214,9 @@ fn stamp(root: &Path, layout: &Layout) -> (u64, Option<SystemTime>) {
                 if pattern.is_match(name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
                     todo.push((entry.path(), depth + 1));
                 }
-            } else if layout.file.is_match(name)
+            }
+            if (depth == layout.dirs.len() || (depth == 1 && layout.accepts_inline()))
+                && layout.file.is_match(name)
                 && let Ok(meta) = entry.metadata()
                 && meta.is_file()
                 && meta.len() > 0
@@ -204,7 +239,7 @@ struct SourceWatch {
     previous: Option<u64>,
     due: Option<Instant>,
     delivered: Option<(Instant, SystemTime)>,
-    root_created: Option<SystemTime>,
+    roots: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
 impl SourceWatch {
@@ -215,18 +250,26 @@ impl SourceWatch {
 
     fn reconcile(&mut self, home: &Path, client: Source, tx: &Sender<Signal>, initial: bool) {
         let layout = layout(client);
-        let Some(root) = layout.root(home) else {
+        let roots = layout.roots(home);
+        let current_roots = roots
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    fs::symlink_metadata(path).and_then(|m| m.created()).ok(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if current_roots != self.roots {
             self.watcher = None;
+            self.roots = current_roots;
+        }
+        if roots.is_empty() {
             self.previous = None;
             return;
-        };
-        let created = fs::symlink_metadata(&root).and_then(|m| m.created()).ok();
-        if self.root_created != created {
-            self.watcher = None;
-            self.root_created = created;
         }
         if self.watcher.is_none() {
-            let path = root.clone();
+            let paths = roots.clone();
             let queued = self.queued.clone();
             let tx = tx.clone();
             let mode = if layout.dirs.is_empty() {
@@ -235,7 +278,9 @@ impl SourceWatch {
                 RecursiveMode::Recursive
             };
             let callback = move |result| {
-                if queued.load(Ordering::Acquire) || !relevant(client, &path, result) {
+                if queued.load(Ordering::Acquire)
+                    || !paths.iter().any(|path| relevant(client, path, &result))
+                {
                     return;
                 }
                 if !queued.swap(true, Ordering::AcqRel) {
@@ -244,12 +289,17 @@ impl SourceWatch {
             };
             let config = Config::default().with_follow_symlinks(false);
             if let Ok(mut watcher) = RecommendedWatcher::new(callback, config)
-                && watcher.watch(&root, mode).is_ok()
+                && roots.iter().all(|root| watcher.watch(root, mode).is_ok())
             {
                 self.watcher = Some(watcher);
             }
         }
-        let (current, newest) = stamp(&root, layout);
+        let (current, newest) = roots
+            .iter()
+            .map(|root| stamp(root, layout))
+            .fold((0u64, None), |(stamp, time), (hash, updated)| {
+                (stamp ^ hash, time.max(updated))
+            });
         // Do not wake a sleeping workbench twice for a single write.
         let delivered = self.delivered.filter(|(at, _)| at.elapsed() < RECONCILE);
         if !initial
@@ -328,7 +378,7 @@ pub(super) fn monitor(home: PathBuf, runner: Weak<Runner>, events: Receiver<Sign
             if watch.due.is_some_and(|at| at <= Instant::now()) {
                 watch.due = None;
                 watch.queued.store(false, Ordering::Release);
-                if layout(client).root(&home).is_none() {
+                if layout(client).roots(&home).is_empty() {
                     watch.watcher = None;
                     continue;
                 }
