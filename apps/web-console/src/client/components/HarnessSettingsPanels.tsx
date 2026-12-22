@@ -7,6 +7,7 @@
 import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet/contracts/agent-clients";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useScenarios } from "./ProfileScenarios.tsx";
+import { settingsMessage } from "../lib/settings-feedback.ts";
 import { AgentLearning } from "./AgentLearning.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
@@ -89,11 +90,11 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function formatDateTime(iso: string): string {
+function formatDateTime(iso: string, en: boolean): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return iso;
   try {
-    return new Intl.DateTimeFormat("zh-CN", {
+    return new Intl.DateTimeFormat(en ? "en-US" : "zh-CN", {
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -150,83 +151,83 @@ function downloadAgentFile(filename: string, blob: Blob) {
 // 1. 指令与性格（InstructionsSettingsPanel）
 // ============================================================================
 
-const TONE_OPTIONS: ReadonlyArray<{
+const toneOptions = (en: boolean): ReadonlyArray<{
   value: ResponseTone;
   title: string;
   desc: string;
-}> = [
+}> => [
   {
     value: "partner",
-    title: "自然交流",
-    desc: "根据问题和你确认过的偏好调整详略与语气（默认）",
+    title: en ? "Conversational" : "自然交流",
+    desc: en ? "Adapt the tone and detail to your question and confirmed preferences (default)." : "根据问题和你确认过的偏好调整详略与语气（默认）",
   },
   {
     value: "concise",
-    title: "极致简洁",
-    desc: "压缩铺垫与寒暄，多用条目与关键结论，适合高频查资料",
+    title: en ? "Concise" : "极致简洁",
+    desc: en ? "Get to the point quickly with short lists and key findings." : "压缩铺垫与寒暄，多用条目与关键结论，适合高频查资料",
   },
   {
     value: "deep",
-    title: "深度剖析",
-    desc: "展开推演链路、边界条件、多方案取舍与潜在风险",
+    title: en ? "In depth" : "深度剖析",
+    desc: en ? "Explain the reasoning, trade-offs, limitations and risks." : "展开推演链路、边界条件、多方案取舍与潜在风险",
   },
   {
     value: "academic",
-    title: "学术严谨",
-    desc: "克制客观，严格区分已验证事实与合理推断，适合综述与论文",
+    title: en ? "Academic" : "学术严谨",
+    desc: en ? "Use precise terms and distinguish verified facts from inferences." : "克制客观，严格区分已验证事实与合理推断，适合综述与论文",
   },
 ];
 
-const PROMPT_SNIPPETS: ReadonlyArray<{ label: string; text: string }> = [
+const promptSnippets = (en: boolean): ReadonlyArray<{ label: string; text: string }> => [
   {
-    label: "+ 对比结论用表格",
-    text: "当涉及多个方案、工具或概念对比时，优先用简洁 Markdown 表格呈现核心差异。",
+    label: en ? "+ Compare in a table" : "+ 对比结论用表格",
+    text: en ? "When comparing options, tools or ideas, highlight their key differences in a short Markdown table." : "当涉及多个方案、工具或概念对比时，优先用简洁 Markdown 表格呈现核心差异。",
   },
   {
-    label: "+ 中文解释配英文术语",
-    text: "专业名词首次出现时，在中文后附上英文原词。",
+    label: en ? "+ Add English terms in Chinese answers" : "+ 中文解释配英文术语",
+    text: en ? "In Chinese answers, include the English term the first time a technical term appears." : "专业名词首次出现时，在中文后附上英文原词。",
   },
   {
-    label: "+ 先给结论再给步骤",
-    text: "每个回答首段直接给出 1-2 句可执行结论，再分节补充证据与推导细节。",
+    label: en ? "+ Lead with the conclusion" : "+ 先给结论再给步骤",
+    text: en ? "Start with one or two actionable sentences. Then give the evidence and reasoning in separate sections." : "每个回答首段直接给出 1-2 句可执行结论，再分节补充证据与推导细节。",
   },
   {
-    label: "+ 代码示例附文件路径",
-    text: "引用项目代码或提出修改建议时，标明精确相对路径与关键函数名。",
+    label: en ? "+ Include file paths" : "+ 代码示例附文件路径",
+    text: en ? "When quoting or suggesting changes to project code, include the exact relative paths and relevant function names." : "引用项目代码或提出修改建议时，标明精确相对路径与关键函数名。",
   },
 ];
 
-function previewCompiledInstructionBlock(draft: HarnessInstructionsSettings): string {
+function previewCompiledInstructionBlock(draft: HarnessInstructionsSettings, en: boolean): string {
   const lines: string[] = [];
   if (draft.tone === "concise") {
-    lines.push("- 表达风格：极致简洁，直奔主题，压缩铺垫，优先用短段落与列表。");
+    lines.push(en ? "- Keep answers concise. Use short paragraphs and lists." : "- 表达风格：极致简洁，直奔主题，压缩铺垫，优先用短段落与列表。");
   } else if (draft.tone === "deep") {
-    lines.push("- 表达风格：深度剖析，展开原理解析、取舍对比与边界条件。");
+    lines.push(en ? "- Explain the reasoning, trade-offs and limitations in depth." : "- 表达风格：深度剖析，展开原理解析、取舍对比与边界条件。");
   } else if (draft.tone === "academic") {
-    lines.push("- 表达风格：学术严谨，术语准确，明确区分已证实事实与推断。");
+    lines.push(en ? "- Use precise terminology and distinguish verified facts from inferences." : "- 表达风格：学术严谨，术语准确，明确区分已证实事实与推断。");
   } else {
-    lines.push("- 表达风格：跟随当前问题和已确认的偏好（默认）。");
+    lines.push(en ? "- Adapt to the question and confirmed preferences (default)." : "- 表达风格：跟随当前问题和已确认的偏好（默认）。");
   }
 
   if (draft.output_language === "zh") {
-    lines.push("- 输出语言：优先使用简洁自然的简体中文回答。");
+    lines.push(en ? "- Answer in clear, concise Simplified Chinese." : "- 输出语言：优先使用简洁自然的简体中文回答。");
   } else if (draft.output_language === "en") {
     lines.push("- Output language: respond in clear, concise English unless requested otherwise.");
   } else {
-    lines.push("- 输出语言：自动跟随当前提问语言。");
+    lines.push(en ? "- Answer in the language of the question." : "- 输出语言：自动跟随当前提问语言。");
   }
 
   if (draft.citation_density === "strict") {
-    lines.push("- 引用密度：严格核验，每条关键事实尽量附上精确 [n] 证据编号。");
+    lines.push(en ? "- Verify each key fact and cite the exact source [n] whenever possible." : "- 引用密度：严格核验，每条关键事实尽量附上精确 [n] 证据编号。");
   } else if (draft.citation_density === "minimal") {
-    lines.push("- 引用密度：精简内联，仅在关键论点与原文结论处标注 [n]。");
+    lines.push(en ? "- Use inline citations [n] only for key arguments and source conclusions." : "- 引用密度：精简内联，仅在关键论点与原文结论处标注 [n]。");
   } else {
-    lines.push("- 引用密度：标准模式，在关键事实与引用处自然标注 [n]。");
+    lines.push(en ? "- Cite key facts and quotations with [n] (standard)." : "- 引用密度：标准模式，在关键事实与引用处自然标注 [n]。");
   }
 
   const trimmed = draft.custom_prompt.trim();
   if (trimmed.length > 0) {
-    lines.push("", "【主人自定义补充指令】", trimmed);
+    lines.push("", en ? "[Custom instructions]" : "【主人自定义补充指令】", trimmed);
   }
   return lines.join("\n");
 }
@@ -273,7 +274,7 @@ export function InstructionsSettingsPanel({
     draft.citation_density !== settings.instructions.citation_density ||
     draft.custom_prompt.trim() !== settings.instructions.custom_prompt.trim();
 
-  const compiledPreview = useMemo(() => previewCompiledInstructionBlock(draft), [draft]);
+  const compiledPreview = useMemo(() => previewCompiledInstructionBlock(draft, en), [draft, en]);
 
   async function handleSave() {
     setSaving(true);
@@ -326,19 +327,19 @@ export function InstructionsSettingsPanel({
         onCancel={() => setConfirmReset(false)} onConfirm={() => void handleReset()}
       />}
       <div className="v2-harness-banner">
-        <strong>主人独占隔离 · 不可覆写安全红线</strong>
+        <strong>{en ? "Owner only" : "主人独占隔离 · 不可覆写安全红线"}</strong>
         <span>
-          这些指令用于你的对话，不能更改工具的权限。
+          {en ? "These instructions apply to your chats. They cannot change tool permissions." : "这些指令用于你的对话，不能更改工具的权限。"}
         </span>
       </div>
 
       <section className="v2-st-section" data-setting="persona" tabIndex={-1}>
         <div className="v2-st-section-head">
-          <h4>对话性格与回答风格</h4>
-          <span className="v2-muted-hint">影响所有对话路由的默认表达节奏</span>
+          <h4>{en ? "Response style" : "对话性格与回答风格"}</h4>
+          <span className="v2-muted-hint">{en ? "Sets the default tone across models." : "影响所有对话路由的默认表达节奏"}</span>
         </div>
         <div className="v2-tone-grid">
-          {TONE_OPTIONS.map((opt) => (
+          {toneOptions(en).map((opt) => (
             <button
               key={opt.value}
               type="button"
@@ -354,14 +355,14 @@ export function InstructionsSettingsPanel({
 
       <div className="v2-setting-row">
         <div className="v2-setting-info">
-          <span className="v2-setting-label">默认输出语言</span>
-          <span className="v2-setting-desc">约束模型回答语言（不改变知识库原文引用语言）</span>
+          <span className="v2-setting-label">{en ? "Response language" : "默认输出语言"}</span>
+          <span className="v2-setting-desc">{en ? "Quoted passages keep their original language." : "约束模型回答语言（不改变知识库原文引用语言）"}</span>
         </div>
         <div className="v2-seg-pills">
           {(
             [
-              ["auto", "跟随提问"],
-              ["zh", "简体中文"],
+              ["auto", en ? "Match question" : "跟随提问"],
+              ["zh", en ? "Simplified Chinese" : "简体中文"],
               ["en", "English"],
             ] as ReadonlyArray<[OutputLanguagePref, string]>
           ).map(([val, label]) => (
@@ -379,15 +380,15 @@ export function InstructionsSettingsPanel({
 
       <div className="v2-setting-row">
         <div className="v2-setting-info">
-          <span className="v2-setting-label">证据引用密度</span>
-          <span className="v2-setting-desc">调节正文中 [n] 证据角标与逐句核验的严谨程度</span>
+          <span className="v2-setting-label">{en ? "Citation density" : "证据引用密度"}</span>
+          <span className="v2-setting-desc">{en ? "Set how often to verify claims and include source numbers [n]." : "调节正文中 [n] 证据角标与逐句核验的严谨程度"}</span>
         </div>
         <div className="v2-seg-pills">
           {(
             [
-              ["standard", "标准"],
-              ["strict", "严格核验"],
-              ["minimal", "精简内联"],
+              ["standard", en ? "Standard" : "标准"],
+              ["strict", en ? "Strict" : "严格核验"],
+              ["minimal", en ? "Minimal" : "精简内联"],
             ] as ReadonlyArray<[CitationDensity, string]>
           ).map(([val, label]) => (
             <button
@@ -404,11 +405,11 @@ export function InstructionsSettingsPanel({
 
       <section className="v2-st-section" data-setting="prompt" tabIndex={-1}>
         <div className="v2-st-section-head">
-          <h4>全局自定义指令（类似 CLAUDE.md / AGENTS.md）</h4>
+          <h4>{en ? "Custom instructions for all chats (like CLAUDE.md or AGENTS.md)" : "全局自定义指令（类似 CLAUDE.md / AGENTS.md）"}</h4>
           <span className="v2-muted-mono">{draft.custom_prompt.length} / 4000</span>
         </div>
         <div className="v2-snippet-chips">
-          {PROMPT_SNIPPETS.map((item) => (
+          {promptSnippets(en).map((item) => (
             <button
               key={item.label}
               type="button"
@@ -425,8 +426,8 @@ export function InstructionsSettingsPanel({
           maxLength={4000}
           value={draft.custom_prompt}
           onChange={(e) => setDraft((prev) => ({ ...prev, custom_prompt: e.target.value }))}
-          placeholder="写下希望 Savalet 在每次回答时默认遵循的规则，例如输出格式、称呼、常用术语、需要避开的内容等…"
-          aria-label="全局自定义指令"
+          placeholder={en ? "Describe your preferred format, how to address you, terms to use or topics to avoid…" : "写下希望 Savalet 在每次回答时默认遵循的规则，例如输出格式、称呼、常用术语、需要避开的内容等…"}
+          aria-label={en ? "Global custom instructions" : "全局自定义指令"}
         />
 
         <div className="v2-harness-preview-toggle">
@@ -435,7 +436,7 @@ export function InstructionsSettingsPanel({
             className="v2-link-btn"
             onClick={() => setShowPreview((v) => !v)}
           >
-            {showPreview ? "收起生效提示词片段预览" : "预览将注入的系统提示词片段"}
+            {showPreview ? en ? "Hide instruction preview" : "收起生效提示词片段预览" : en ? "Preview instructions" : "预览将注入的系统提示词片段"}
           </button>
         </div>
         {showPreview ? <pre className="v2-code-block">{compiledPreview}</pre> : null}
@@ -619,7 +620,7 @@ export function OrchestrationSettingsPanel({
           <h4>{en ? "Context window & checkpoint compaction" : "上下文窗口与检查点压缩"}</h4>
           <span className="v2-muted-hint">
             {en
-              ? "Full local history is always preserved; compaction only trims the model prompt window."
+              ? "Compaction shortens the context sent to the model. Local history stays intact."
               : "本地完整原文始终保留，压缩仅作用于发往模型的上下文窗口"}
           </span>
         </div>
@@ -631,7 +632,7 @@ export function OrchestrationSettingsPanel({
             </span>
             <span className="v2-setting-desc">
               {en
-                ? `Set 0 to disable auto-compact, or pick any value up to ${modelMaxLabel} (${formatContextTokensShort(maxContextTokens, "en")}).`
+                ? `Choose up to ${formatContextTokensShort(maxContextTokens, "en")} tokens for ${modelMaxLabel}. Set 0 to turn off automatic compaction.`
                 : `0 表示关闭自动压缩；支持预设或按当前模型（${modelMaxLabel} · 上限 ${formatContextTokensShort(maxContextTokens, "zh")}）连续调节与直接输入。`}
             </span>
           </div>
@@ -706,9 +707,9 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">保留最近对话</span>
+            <span className="v2-setting-label">{en ? "Recent turns to keep" : "保留最近对话"}</span>
             <span className="v2-setting-desc">
-              最近 {draft.compaction_tail_turns} 轮对话保留原文。
+              {en ? "Keep the latest turns in full when compacting context." : `最近 ${draft.compaction_tail_turns} 轮对话保留原文。`}
             </span>
           </div>
           <div className="v2-slider-ctrl">
@@ -724,24 +725,24 @@ export function OrchestrationSettingsPanel({
                   compaction_tail_turns: Number(e.target.value),
                 }))
               }
-              aria-label="保留最近对话"
+              aria-label={en ? "Recent turns to keep" : "保留最近对话"}
             />
-            <span className="v2-slider-val">{draft.compaction_tail_turns} 轮</span>
+            <span className="v2-slider-val">{draft.compaction_tail_turns}{en ? " turns" : " 轮"}</span>
           </div>
         </div>
       </section>
 
       <section className="v2-st-section" data-setting="budget" tabIndex={-1}>
         <div className="v2-st-section-head">
-          <h4>任务执行与推理预算</h4>
-          <span className="v2-muted-hint">设置单次任务的执行步数、温度与推理强度。</span>
+          <h4>{en ? "Task limits and reasoning" : "任务执行与推理预算"}</h4>
+          <span className="v2-muted-hint">{en ? "Adjust steps, temperature and reasoning effort for each task." : "设置单次任务的执行步数、温度与推理强度。"}</span>
         </div>
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">Agent 执行步数</span>
+            <span className="v2-setting-label">{en ? "Agent steps" : "Agent 执行步数"}</span>
             <span className="v2-setting-desc">
-              最左侧为自动，按任务分配 5–20 步。也可指定 2–32 步上限，完成后提前结束。
+              {en ? "Slide left for Auto (5–20 steps by task) or set a limit of 2–32. The agent stops early when done." : "最左侧为自动，按任务分配 5–20 步。也可指定 2–32 步上限，完成后提前结束。"}
             </span>
           </div>
           <div className="v2-slider-ctrl">
@@ -757,18 +758,18 @@ export function OrchestrationSettingsPanel({
                   max_agent_steps: Number(e.target.value) === 1 ? 0 : Number(e.target.value),
                 }))
               }
-              aria-label="Agent 执行步数"
-              aria-valuetext={draft.max_agent_steps ? draft.max_agent_steps + " 步" : "自动"}
+              aria-label={en ? "Agent steps" : "Agent 执行步数"}
+              aria-valuetext={draft.max_agent_steps ? draft.max_agent_steps + (en ? " steps" : " 步") : en ? "Auto" : "自动"}
             />
-            <span className="v2-slider-val">{draft.max_agent_steps ? draft.max_agent_steps + " 步" : "自动"}</span>
+            <span className="v2-slider-val">{draft.max_agent_steps ? draft.max_agent_steps + (en ? " steps" : " 步") : en ? "Auto" : "自动"}</span>
           </div>
         </div>
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">采样温度（Temperature）</span>
+            <span className="v2-setting-label">{en ? "Temperature" : "采样温度（Temperature）"}</span>
             <span className="v2-setting-desc">
-              0.0–0.2 适合严格引证与代码分析；0.5–0.9 适合头脑风暴与写作润色
+              {en ? "Use 0.0–0.2 for precise citations and code analysis or 0.5–0.9 for brainstorming and editing." : "0.0–0.2 适合严格引证与代码分析；0.5–0.9 适合头脑风暴与写作润色"}
             </span>
           </div>
           <div className="v2-slider-ctrl">
@@ -784,7 +785,7 @@ export function OrchestrationSettingsPanel({
                   temperature: Number(Number(e.target.value).toFixed(2)),
                 }))
               }
-              aria-label="采样温度"
+              aria-label={en ? "Temperature" : "采样温度"}
             />
             <span className="v2-slider-val">{draft.temperature.toFixed(2)}</span>
           </div>
@@ -792,18 +793,18 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">推理深度偏好（Reasoning Effort）</span>
+            <span className="v2-setting-label">{en ? "Reasoning effort" : "推理深度偏好（Reasoning Effort）"}</span>
             <span className="v2-setting-desc">
-              调节模型在复杂问答与多文档比对时的思考展开深度
+              {en ? "Set how deeply the model analyzes complex questions and compares documents." : "调节模型在复杂问答与多文档比对时的思考展开深度"}
             </span>
           </div>
           <div className="v2-seg-pills">
             {(
               [
-                ["auto", "自动"],
-                ["low", "轻度"],
-                ["medium", "均衡"],
-                ["high", "深度"],
+                ["auto", en ? "Auto" : "自动"],
+                ["low", en ? "Low" : "轻度"],
+                ["medium", en ? "Medium" : "均衡"],
+                ["high", en ? "High" : "深度"],
               ] as ReadonlyArray<[ReasoningEffort, string]>
             ).map(([val, label]) => (
               <button
@@ -820,14 +821,14 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">单次输出 Token 上限</span>
+            <span className="v2-setting-label">{en ? "Output token limit" : "单次输出 Token 上限"}</span>
             <span className="v2-setting-desc">
-              默认按任务分配，实际长度还受模型限制。
+              {en ? "The default depends on the task. Model limits still apply." : "默认按任务分配，实际长度还受模型限制。"}
             </span>
           </div>
           <select
             className="select-input"
-            aria-label="单次输出 Token 上限"
+            aria-label={en ? "Output token limit" : "单次输出 Token 上限"}
             value={draft.max_output_tokens}
             onChange={(e) => {
               const value = Number(e.currentTarget.value);
@@ -838,16 +839,16 @@ export function OrchestrationSettingsPanel({
               <option value={draft.max_output_tokens}>{draft.max_output_tokens}</option>
             )}
             {MAX_OUTPUT_OPTIONS.map(opt => (
-              <option key={opt.value} value={opt.value}>{opt.label}</option>
+              <option key={opt.value} value={opt.value}>{en && opt.value === 0 ? "Routing default" : opt.label}</option>
             ))}
           </select>
         </div>
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">单步等待上限</span>
+            <span className="v2-setting-label">{en ? "Timeout per step" : "单步等待上限"}</span>
             <span className="v2-setting-desc">
-              每步等待模型响应的时间，持续输出时会续期。
+              {en ? "The timer resets while the model continues to respond." : "每步等待模型响应的时间，持续输出时会续期。"}
             </span>
           </div>
           <div className="v2-seg-pills">
@@ -866,9 +867,9 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">允许 Fast 模型兜底意图路由</span>
+            <span className="v2-setting-label">{en ? "Use the fast model for fallback routing" : "允许 Fast 模型兜底意图路由"}</span>
             <span className="v2-setting-desc">
-              关闭后仅按零 Token 确定性规则分发路由，进一步节省首字节延迟与 API 费用
+              {en ? "Turn off to route by rules alone, reducing latency and API costs." : "关闭后仅按零 Token 确定性规则分发路由，进一步节省首字节延迟与 API 费用"}
             </span>
           </div>
           <button
@@ -890,13 +891,13 @@ export function OrchestrationSettingsPanel({
 
       <section className="v2-st-section">
         <div className="v2-st-section-head">
-          <h4>当前引擎与路由运行态</h4>
+          <h4>{en ? "Models and service status" : "当前引擎与路由运行态"}</h4>
         </div>
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">当前双档模型路由</span>
+            <span className="v2-setting-label">{en ? "Model routing" : "当前双档模型路由"}</span>
             <span className="v2-setting-desc">
-              Fast 档负责快速检索与摘要，Main 档负责多文档深度综合；可在输入框左下角单轮切换
+              {en ? "Fast handles lookups and summaries. Main combines sources. Switch for one turn in the composer." : "Fast 档负责快速检索与摘要，Main 档负责多文档深度综合；可在输入框左下角单轮切换"}
             </span>
           </div>
           <span className="v2-pill-tag mono">
@@ -905,15 +906,16 @@ export function OrchestrationSettingsPanel({
         </div>
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">本地数据面与索引状态</span>
+            <span className="v2-setting-label">{en ? "Local data service and index" : "本地数据面与索引状态"}</span>
             <span className="v2-setting-desc">
               {health?.ipc?.ok
-                ? `savaletd v${health.ipc.version ?? "0.1"} · 已就绪工作区 ${health.ipc.workspaces_ready ?? health.workspaces_count ?? 0} 个 · 待索引队列 ${health.ipc.index_queue_depth ?? 0}`
-                : "savaletd 数据面当前未连接或正在启动，请切换至「诊断日志」排查。"}
+                ? en ? `savaletd v${health.ipc.version ?? "0.1"} · Ready workspaces ${health.ipc.workspaces_ready ?? health.workspaces_count ?? 0} · Index queue ${health.ipc.index_queue_depth ?? 0}`
+                : `savaletd v${health.ipc.version ?? "0.1"} · 已就绪工作区 ${health.ipc.workspaces_ready ?? health.workspaces_count ?? 0} 个 · 待索引队列 ${health.ipc.index_queue_depth ?? 0}`
+                : en ? "The data service is starting or disconnected. Check Diagnostics for details." : "savaletd 数据面当前未连接或正在启动，请切换至「诊断日志」排查。"}
             </span>
           </div>
           <span className={health?.ipc?.ok ? "v2-pill-tag confirmed" : "v2-pill-tag danger"}>
-            {health?.ipc?.ok ? "运行正常" : "连接异常"}
+            {health?.ipc?.ok ? en ? "Running" : "运行正常" : en ? "Disconnected" : "连接异常"}
           </span>
         </div>
       </section>
@@ -944,7 +946,7 @@ export function OrchestrationSettingsPanel({
 // 3. 跨端接入与镜像（InteropSettingsPanel）
 // ============================================================================
 
-const INSTALL_PROMPT = "请从 https://github.com/InfiniteScope/Savalet 安装或复用本机 Savalet，保留已有配置，接入你当前的客户端并验证连接。涉及私人资料或密钥时先征求我的同意。";
+const setupPrompt = (en: boolean) => en ? "Install Savalet from https://github.com/InfiniteScope/Savalet or use my existing installation. Keep existing settings, connect your current client and verify the connection. Ask before accessing private files or credentials." : "请从 https://github.com/InfiniteScope/Savalet 安装或复用本机 Savalet，保留已有配置，接入你当前的客户端并验证连接。涉及私人资料或密钥时先征求我的同意。";
 
 type ClientKey =
   | JsonAgentId
@@ -959,29 +961,29 @@ type ClientKey =
 type InteropModeKey = "cli-skill" | "stdio" | "http";
 export type InteropView = "local" | "manual" | "pack";
 
-const INTEROP_VIEWS = [
-  { id: "local", title: "本机接入", desc: "选择客户端，一键接入或预览变更" },
-  { id: "pack", title: "导出简报", desc: "自选偏好与资料，复制或下载" },
-  { id: "manual", title: "手动配置", desc: "查看命令与 MCP 配置示例" },
+const interopViews = (en: boolean) => [
+  { id: "local", title: en ? "Local clients" : "本机接入", desc: en ? "Connect or preview changes" : "选择客户端，一键接入或预览变更" },
+  { id: "pack", title: en ? "Export brief" : "导出简报", desc: en ? "Choose what to copy or download" : "自选偏好与资料，复制或下载" },
+  { id: "manual", title: en ? "Manual setup" : "手动配置", desc: en ? "Commands and MCP examples" : "查看命令与 MCP 配置示例" },
 ] as const;
 
-const INTEROP_MODES = [
-  { id: "cli-skill", title: "CLI + Skill", desc: "CLI + Skill 无服务模式，适合可以执行命令的本机 Agent。" },
-  { id: "stdio", title: "MCP stdio", desc: "MCP stdio（离线直读兜底）由客户端启动，未运行后台服务时只读访问本机索引。" },
-  { id: "http", title: "MCP HTTP", desc: "通过 Streamable HTTP 连接已运行的 Savalet 服务。" },
+const interopModes = (en: boolean) => [
+  { id: "cli-skill", title: "CLI + Skill", desc: en ? "For local agents that can run commands. No background service required." : "CLI + Skill 无服务模式，适合可以执行命令的本机 Agent。" },
+  { id: "stdio", title: "MCP stdio", desc: en ? "The client starts MCP over stdio. If the service is offline, it can still read the local index." : "MCP stdio（离线直读兜底）由客户端启动，未运行后台服务时只读访问本机索引。" },
+  { id: "http", title: "MCP HTTP", desc: en ? "Connect to a running Savalet service using Streamable HTTP." : "通过 Streamable HTTP 连接已运行的 Savalet 服务。" },
 ] as const;
 
-const INTEROP_CLIENTS: ReadonlyArray<{
+const interopClients = (en: boolean): ReadonlyArray<{
   id: ClientKey;
   label: string;
   configPath: string;
   skillPath: string;
-}> = [
+}> => [
   {
     id: "generic",
-    label: "其他客户端",
-    configPath: "客户端的 MCP 设置",
-    skillPath: "<客户端技能目录>/savalet-context/SKILL.md",
+    label: en ? "Other clients" : "其他客户端",
+    configPath: en ? "Your client’s MCP settings" : "客户端的 MCP 设置",
+    skillPath: en ? "<client skills folder>/savalet-context/SKILL.md" : "<客户端技能目录>/savalet-context/SKILL.md",
   },
   {
     id: "antigravity",
@@ -1021,22 +1023,22 @@ const INTEROP_CLIENTS: ReadonlyArray<{
     id: "deepseek-harness",
     label: "DeepSeek Harness",
     configPath: "~/.dsh/profiles/desktop/cordis.patch.yml",
-    skillPath: "<Savalet仓库>/skills（通过 cordis.patch.yml 挂载）",
+    skillPath: en ? "<Savalet repository>/skills (via cordis.patch.yml)" : "<Savalet仓库>/skills（通过 cordis.patch.yml 挂载）",
   },
 ];
 
 type StdioLaunch = { command: string; args: string[] };
 
-function dshSettings(mode: InteropModeKey, mcpEndpoint: string, stdio: StdioLaunch) {
+function dshSettings(mode: InteropModeKey, mcpEndpoint: string, stdio: StdioLaunch, en: boolean) {
   if (mode === "cli-skill") return [
-    "# 将 skills 的绝对路径追加到 customSkillDirs，保留原有的目录",
+    en ? "# Append the absolute path to skills in customSkillDirs. Keep the existing folders." : "# 将 skills 的绝对路径追加到 customSkillDirs，保留原有的目录",
     "- id: skill-filesystem",
     "  config:",
     "    customSkillDirs:",
     '      - "<Savalet>/skills"',
   ].join("\n");
   return [
-    "# 在 desktop 或 headless 的 cordis.patch.yml 顶层列表中追加，空列表 [] 则替换",
+    en ? "# Append to the top-level list in the desktop or headless cordis.patch.yml. Replace [] if empty." : "# 在 desktop 或 headless 的 cordis.patch.yml 顶层列表中追加，空列表 [] 则替换",
     "- insert:",
     "    - id: mcp-savalet",
     "      name: '@deepseek-ai/dsh-mcp-client'",
@@ -1059,25 +1061,27 @@ function buildClientSnippet(
   client: ClientKey,
   mode: InteropModeKey,
   mcpEndpoint: string,
+  en: boolean,
   stdio: StdioLaunch = {command: "savalet-mcp", args: []},
 ): string {
-  if (client === "deepseek-harness") return dshSettings(mode, mcpEndpoint, stdio);
+  if (client === "deepseek-harness") return dshSettings(mode, mcpEndpoint, stdio, en);
   const tokenPlaceholder = "${SAVALET_OWNER_TOKEN}";
   const authHeader = { Authorization: `Bearer ${tokenPlaceholder}` };
 
   if (mode === "cli-skill") {
-    const meta = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
+    const clients = interopClients(en);
+    const meta = clients.find((c) => c.id === client) ?? clients[0]!;
     return [
-      `# 1) 将通用技能文件安装到 ${meta.label}：`,
-      `#    复制 skills/savalet-context/SKILL.md -> ${meta.skillPath}`,
+      en ? `# 1) Install the shared skill for ${meta.label}` : `# 1) 将通用技能文件安装到 ${meta.label}：`,
+      en ? `#    Copy skills/savalet-context/SKILL.md -> ${meta.skillPath}` : `#    复制 skills/savalet-context/SKILL.md -> ${meta.skillPath}`,
       "",
-      "# 2) 无需启动任何后台服务，直接检索本地知识库与分域画像（自动离线直读 SQLite）：",
-      'savalet brief "你的检索关键词" --top-k 5',
-      'savalet brief "上次会议的待办事项" --partition "<分区名>"',
+      en ? "# 2) Search the local library and preferences directly via SQLite. No server required." : "# 2) 无需启动任何后台服务，直接检索本地知识库与分域画像（自动离线直读 SQLite）：",
+      en ? 'savalet brief "search terms" --top-k 5' : 'savalet brief "你的检索关键词" --top-k 5',
+      en ? 'savalet brief "action items from our last meeting" --partition "<collection>"' : 'savalet brief "上次会议的待办事项" --partition "<分区名>"',
       "savalet slice doc_xxx --start 1 --end 80",
       "",
-      "# Windows 未将 bin/ 加入 PATH 时，可直接调用仓库内启动器：",
-      '# <Savalet仓库>\\bin\\savalet.cmd brief "你的检索关键词"',
+      en ? "# On Windows, if bin/ is missing from PATH, use the launcher in your checkout." : "# Windows 未将 bin/ 加入 PATH 时，可直接调用仓库内启动器：",
+      en ? '# <Savalet repository>\\bin\\savalet.cmd brief "search terms"' : '# <Savalet仓库>\\bin\\savalet.cmd brief "你的检索关键词"',
     ].join("\n");
   }
 
@@ -1122,6 +1126,7 @@ function buildClientSnippet(
     ? { mcpServers: { savalet: spec } } : jsonAgentSnippet(client, spec), null, 2);
 }
 export interface InteropSettingsPanelProps {
+  en: boolean;
   view: InteropView;
   onReviewSuggestions?: () => void;
   onViewChange: (view: InteropView) => void;
@@ -1132,24 +1137,25 @@ export interface InteropSettingsPanelProps {
   onNotify?: (message: string) => void;
 }
 
-const AGENT_STATUS_LABEL: Record<AgentInstallComponentState, string> = {
-  installed: "已配置",
-  outdated: "可更新",
-  missing: "未配置",
-  invalid_config: "需检查",
-  manual: "手动配置",
-};
+const agentStatusLabels = (en: boolean): Record<AgentInstallComponentState, string> => ({
+  installed: en ? "Configured" : "已配置",
+  outdated: en ? "Update available" : "可更新",
+  missing: en ? "Not configured" : "未配置",
+  invalid_config: en ? "Needs review" : "需检查",
+  manual: en ? "Manual setup" : "手动配置",
+});
 
-const ACTION_LABEL: Record<string, string> = {
-  create: "新建文件",
-  merge: "合并",
-  update: "更新内容",
-  remove: "断开并备份",
-  unchanged: "已是最新",
-  error: "跳过（异常）",
-};
+const agentActionLabels = (en: boolean): Record<string, string> => ({
+  create: en ? "Create file" : "新建文件",
+  merge: en ? "Merge" : "合并",
+  update: en ? "Update" : "更新内容",
+  remove: en ? "Disconnect and back up" : "断开并备份",
+  unchanged: en ? "Up to date" : "已是最新",
+  error: en ? "Skipped due to an error" : "跳过（异常）",
+});
 
 export function InteropSettingsPanel({
+  en,
   view,
   onReviewSuggestions,
   onViewChange,
@@ -1255,7 +1261,8 @@ export function InteropSettingsPanel({
       const res = await previewLocalAgentInstallApi(install);
       setWizardPreview(res);
     } catch (err) {
-      setWizardError(err instanceof ApiError && err.detail || "预览配置变更失败，请重试。");
+      setWizardError(err instanceof ApiError && err.detail ? settingsMessage(err.detail, en)
+        : en ? "Could not preview changes. Try again." : "预览配置变更失败，请重试。");
     } finally {
       setWizardPreviewing(false);
     }
@@ -1277,10 +1284,11 @@ export function InteropSettingsPanel({
       setDetectedAgents(res.agents);
       setSelectedAgents([]);
       setWizardPreview(null);
-      onNotify?.(`已更新 ${res.summary.succeeded} 个配置文件${res.summary.failed ? "，未写入 " + res.summary.failed + " 个" : "，请重启对应客户端"}`);
+      onNotify?.(en ? `Updated ${res.summary.succeeded} files. ${res.summary.failed ? `Failed to write ${res.summary.failed}.` : "Restart the affected clients."}` : `已更新 ${res.summary.succeeded} 个配置文件${res.summary.failed ? "，未写入 " + res.summary.failed + " 个" : "，请重启对应客户端"}`);
     } catch (err) {
       setWizardPreview(null);
-      setWizardError(err instanceof ApiError && err.detail || "未能写入配置，请重新预览。");
+      setWizardError(err instanceof ApiError && err.detail ? settingsMessage(err.detail, en)
+        : en ? "Could not save changes. Preview again." : "未能写入配置，请重新预览。");
     } finally {
       setWizardApplying(false);
     }
@@ -1289,21 +1297,29 @@ export function InteropSettingsPanel({
   const connectButton = (
     <button type="button" className="v2-btn-pill primary" disabled={!canPreview || (!!wizardPreview && !changedFiles)}
       onClick={() => void handleApplyWizard()}>
-      {wizardApplying ? "正在更新…" : removing ? "断开所选服务" : feature === "feedback" ? "确认开启偏好建议" :
-        wizardPreview?.summary.error_count && changedFiles ? `一键接入 · 跳过 ${wizardPreview.summary.error_count} 项` : "一键接入"}
+      {wizardApplying ? en ? "Updating…" : "正在更新…" : removing ? en ? "Disconnect selected services" : "断开所选服务" : feature === "feedback" ? en ? "Enable suggestions" : "确认开启偏好建议" :
+        wizardPreview?.summary.error_count && changedFiles ? en ? `Connect · Skip ${wizardPreview.summary.error_count}` : `一键接入 · 跳过 ${wizardPreview.summary.error_count} 项` : en ? "Connect" : "一键接入"}
     </button>
   );
 
-  const activeClient = INTEROP_CLIENTS.find((c) => c.id === client) ?? INTEROP_CLIENTS[0]!;
-  const snippet = useMemo(() => buildClientSnippet(client, mode, mcpEndpoint, clients?.stdio),
-    [client, mode, mcpEndpoint, clients?.stdio]);
+  const instructions = setupPrompt(en);
+  const modes = interopModes(en);
+  const clientOptions = interopClients(en);
+  const agentStatus = agentStatusLabels(en);
+  const actionLabels = agentActionLabels(en);
+  const componentLabels = en ? { skill: "Skill", patch: "DSH patch", mcp: "MCP", prefs: "Preferences" }
+    : { skill: "技能", patch: "DSH 补丁", mcp: "MCP", prefs: "偏好服务" };
+  const clientName = (name: string) => settingsMessage(name, en);
+  const activeClient = clientOptions.find((c) => c.id === client) ?? clientOptions[0]!;
+  const snippet = useMemo(() => buildClientSnippet(client, mode, mcpEndpoint, en, clients?.stdio),
+    [client, mode, mcpEndpoint, en, clients?.stdio]);
   async function downloadSkill() {
     setSkillBusy(true);
     try {
       downloadAgentFile("savalet-context.zip", await exportLocalAgentSkill());
-      onNotify?.("请在目标客户端导入技能包。文件含本机路径，请勿公开分享。");
+      onNotify?.(en ? "Import the skill package in your client. Keep it private because it includes local paths." : "请在目标客户端导入技能包。文件含本机路径，请勿公开分享。");
     } catch {
-      onNotify?.("无法下载技能包，请重新扫描后重试。");
+      onNotify?.(en ? "Could not download the skill package. Scan again and retry." : "无法下载技能包，请重新扫描后重试。");
     } finally {
       setSkillBusy(false);
     }
@@ -1313,19 +1329,19 @@ export function InteropSettingsPanel({
     const ok = await copyPlainText(value);
     if (ok) {
       setCopiedId(id);
-      onNotify?.(`已复制${label}`);
+      onNotify?.(en ? `Copied ${label.trim()}` : `已复制${label}`);
       setTimeout(() => {
         setCopiedId((cur) => (cur === id ? null : cur));
       }, 1800);
     } else {
-      onNotify?.("复制失败，请手动选中复制");
+      onNotify?.(en ? "Copy failed. Select and copy the text manually." : "复制失败，请手动选中复制");
     }
   }
 
   return (
     <div className="v2-settings-pane v2-interop">
-      <div className="v2-interop-mode-grid" role="group" aria-label="外部接入模式" data-setting={view}>
-        {INTEROP_VIEWS.map(item => item.id === "local" && !local ? null : (
+      <div className="v2-interop-mode-grid" role="group" aria-label={en ? "External connections" : "外部接入模式"} data-setting={view}>
+        {interopViews(en).map(item => item.id === "local" && !local ? null : (
           <button
             key={item.id}
             type="button"
@@ -1342,24 +1358,24 @@ export function InteropSettingsPanel({
       {view !== "pack" && local && (
         <div className="v2-agent-prompt">
           <details>
-            <summary>让常用的 Agent 帮你接入</summary>
-            <p className="v2-setting-desc">{INSTALL_PROMPT}</p>
+            <summary>{en ? "Ask an agent to set up the connection" : "让常用的 Agent 帮你接入"}</summary>
+            <p className="v2-setting-desc">{instructions}</p>
           </details>
-          <button type="button" className="v2-btn-pill" onClick={() => void handleCopy("agent-setup", INSTALL_PROMPT, "接入提示词")}>
-            <CopyIcon width={14} height={14}/>{copiedId === "agent-setup" ? "已复制" : "复制接入提示词"}
+          <button type="button" className="v2-btn-pill" onClick={() => void handleCopy("agent-setup", instructions, en ? "setup prompt" : "接入提示词")}>
+            <CopyIcon width={14} height={14}/>{copiedId === "agent-setup" ? en ? "Copied" : "已复制" : en ? "Copy setup prompt" : "复制接入提示词"}
           </button>
         </div>
       )}
       {view === "pack" ? (
-        <ContextPackPanel local={local} partitions={partitions} {...(onNotify ? { onNotify } : {})} />
+        <ContextPackPanel en={en} local={local} partitions={partitions} {...(onNotify ? { onNotify } : {})} />
       ) : null}
-      {view === "local" && local && <AgentLearning en={document.documentElement.lang === "en"} launch={clients?.stdio}
+      {view === "local" && local && <AgentLearning en={en} launch={clients?.stdio}
         onReviewSuggestions={onReviewSuggestions} />}
       {view === "local" && local ? (
         <section className="v2-st-section v2-wizard-card">
           <div className="v2-st-section-head">
-            <div className="v2-interop-tabs" role="group" aria-label="接入内容">
-              {([["tools", "知识库与工具"], ["read", "只读偏好"], ["feedback", "偏好建议"], ["disconnect", "断开工具与技能"], ["remove", "断开偏好"]] as const).map(([key, label]) => (
+            <div className="v2-interop-tabs" role="group" aria-label={en ? "Connection type" : "接入内容"}>
+              {([["tools", en ? "Library & tools" : "知识库与工具"], ["read", en ? "Read-only preferences" : "只读偏好"], ["feedback", en ? "Preference suggestions" : "偏好建议"], ["disconnect", en ? "Disconnect tools & skills" : "断开工具与技能"], ["remove", en ? "Disconnect preferences" : "断开偏好"]] as const).map(([key, label]) => (
                 <button type="button" disabled={wizardBusy} aria-pressed={feature === key} key={key}
                   className={feature === key ? "v2-interop-tab active" : "v2-interop-tab"}
                   onClick={() => {
@@ -1380,26 +1396,26 @@ export function InteropSettingsPanel({
               onClick={() => void scanLocalAgents()}
             >
               <RefreshIcon width={13} height={13} />
-              <span>{detectingAgents ? "扫描中…" : "重新扫描"}</span>
+              <span>{detectingAgents ? en ? "Scanning…" : "扫描中…" : en ? "Scan again" : "重新扫描"}</span>
             </button>
           </div>
 
-          {detectionError && <div role="alert" className="answer-error">无法读取本机客户端，请重新扫描或使用手动配置。</div>}
+          {detectionError && <div role="alert" className="answer-error">{en ? "Could not read local clients. Scan again or use manual setup." : "无法读取本机客户端，请重新扫描或使用手动配置。"}</div>}
           <div className="v2-setting-desc">
-            {feature === "disconnect" ? "仅断开由当前 Savalet 配置的工具和技能。原文件会备份，独立的偏好服务不受影响。"
-              : showTools ? "允许可信客户端查询本机资料和偏好、提交批注与偏好草稿。客户端使用远程模型时，结果可能发送给模型服务。"
-              : feature === "feedback" ? "允许所选客户端读取生效偏好，遇到你的长期习惯或纠正时，主动摘录一句原话供你审核。无需开放知识库或读取历史对话。客户端使用远程模型时，偏好可能发送给模型服务。"
+            {feature === "disconnect" ? en ? "Only disconnect tools and skills configured by this Savalet installation. Original files are backed up and separate preference services stay connected." : "仅断开由当前 Savalet 配置的工具和技能。原文件会备份，独立的偏好服务不受影响。"
+              : showTools ? en ? "Allow trusted clients to search local files and preferences, annotate sources and submit draft preferences. Clients using remote models may send results to the provider." : "允许可信客户端查询本机资料和偏好、提交批注与偏好草稿。客户端使用远程模型时，结果可能发送给模型服务。"
+              : feature === "feedback" ? en ? "Selected clients can read active preferences and quote your corrections or habits for review. This requires no access to your library or chat history. Clients using remote models may send preferences to the provider." : "允许所选客户端读取生效偏好，遇到你的长期习惯或纠正时，主动摘录一句原话供你审核。无需开放知识库或读取历史对话。客户端使用远程模型时，偏好可能发送给模型服务。"
               : feature === "read"
-                ? "只分享与任务相关的生效偏好，可能发送给远程模型。已有的 prefs 服务会切回只读，已提交的建议会保留。"
-                : "只移除 Savalet 添加的 prefs 接入项。保留本地画像、知识库和其他工具。"}
+                ? en ? "Share only active preferences relevant to the task. Clients may send them to remote models. Existing preference services switch to read-only. Submitted suggestions are kept." : "只分享与任务相关的生效偏好，可能发送给远程模型。已有的 prefs 服务会切回只读，已提交的建议会保留。"
+                : en ? "Remove only preference connections added by Savalet. Your local profile, library and other tools are kept." : "只移除 Savalet 添加的 prefs 接入项。保留本地画像、知识库和其他工具。"}
           </div>
           {!availableAgents.length && !detectingAgents && !detectionError && <p className="v2-setting-desc">
-            {removing ? "没有可断开的已接入服务。" : "未找到程序。可以从已支持的客户端中选择，或使用下方的导入方式。"}
+            {removing ? en ? "No connected services to disconnect." : "没有可断开的已接入服务。" : en ? "No programs found. Choose from supported clients or use the import options below." : "未找到程序。可以从已支持的客户端中选择，或使用下方的导入方式。"}
           </p>}
           {!removing && extraAgents.length > 0 && (
             <button type="button" className="v2-agent-expand" aria-expanded={showMore} disabled={wizardBusy || detectingAgents}
               onClick={() => setShowMore(open => !open)}>
-              {showMore ? "收起未检测到的客户端" : "找不到客户端？查看其他 " + extraAgents.length + " 个支持的客户端"}
+              {showMore ? en ? "Hide undetected clients" : "收起未检测到的客户端" : en ? `See ${extraAgents.length} other supported clients` : `找不到客户端？查看其他 ${extraAgents.length} 个支持的客户端`}
             </button>
           )}
           <div className="v2-wizard-agent-grid">
@@ -1417,7 +1433,7 @@ export function InteropSettingsPanel({
                         ? "v2-wizard-agent-card detected"
                         : "v2-wizard-agent-card"
                   }
-                  title={agent.executable ?? agent.description}
+                  title={agent.executable ?? (en ? clientName(agent.name) : agent.description)}
                   disabled={wizardBusy || detectingAgents || needInit}
                   aria-pressed={checked}
                   onClick={() => toggleAgentSelection(agent.id)}
@@ -1427,10 +1443,10 @@ export function InteropSettingsPanel({
                       <span className={checked ? "v2-wizard-check on" : "v2-wizard-check"}>
                         {checked && <CheckIcon width={14} height={14}/>}
                       </span>
-                      <strong>{agent.name}</strong>
+                      <strong>{clientName(agent.name)}</strong>
                     </span>
                     <span className={agent.detected ? "v2-pill-tag confirmed" : "v2-pill-tag"}>
-                      {agent.detected ? "已找到程序" : agent.config_only ? "仅发现配置" : "未检测到"}
+                      {agent.detected ? en ? "Detected" : "已找到程序" : agent.config_only ? en ? "Config only" : "仅发现配置" : en ? "Not detected" : "未检测到"}
                     </span>
                   </span>
                   {showTools ? <span className="v2-wizard-agent-pills">
@@ -1439,7 +1455,7 @@ export function InteropSettingsPanel({
                         agent.skill_status === "installed" ? "v2-wizard-mini ok" : "v2-wizard-mini"
                       }
                     >
-                      技能 · {AGENT_STATUS_LABEL[agent.skill_status]}
+                      {en ? "Skill" : "技能"} · {agentStatus[agent.skill_status]}
                     </span>
                     <span
                       className={
@@ -1450,28 +1466,28 @@ export function InteropSettingsPanel({
                             : "v2-wizard-mini"
                       }
                     >
-                      MCP · {AGENT_STATUS_LABEL[agent.mcp_status]}
+                      MCP · {agentStatus[agent.mcp_status]}
                     </span>
                   </span> : <span className="v2-setting-desc">
-                    偏好服务 · {agent.preferences_mode === "feedback" ? "已开启偏好建议" :
-                      agent.preferences_mode === "read" ? "只读" : AGENT_STATUS_LABEL[agent.preferences_status ?? "missing"]}
+                    {en ? "Preferences" : "偏好服务"} · {agent.preferences_mode === "feedback" ? en ? "Suggestions enabled" : "已开启偏好建议" :
+                      agent.preferences_mode === "read" ? en ? "Read only" : "只读" : agentStatus[agent.preferences_status ?? "missing"]}
                   </span>}
-                  {agent.issue && <span className="v2-setting-desc">{agent.issue}</span>}
+                  {agent.issue && <span className="v2-setting-desc">{settingsMessage(agent.issue, en)}</span>}
                 </button>
               );
             })}
           </div>
 
           {manuallySelected && !removing && <p className="v2-setting-desc">
-            未检测到所选程序，请确认已安装，并在预览中核对配置路径。
+            {en ? "The selected program was not detected. Check that it is installed and review the configuration path in the preview." : "未检测到所选程序，请确认已安装，并在预览中核对配置路径。"}
           </p>}
           {showTools && installSkill && selectedAgents.includes("codex") && <p className="v2-setting-desc">
-            Codex 桌面端与 CLI 共用配置。新技能写入 ~/.agents/skills，其他兼容客户端也可能读取。
+            {en ? "Codex desktop and CLI share a configuration. Other compatible clients may read new skills in ~/.agents/skills." : "Codex 桌面端与 CLI 共用配置。新技能写入 ~/.agents/skills，其他兼容客户端也可能读取。"}
           </p>}
           {selectedAgents.some(id => id === "codebuddy" || id === "codebuddy-ide") &&
-            <p className="v2-setting-desc">CodeBuddy IDE 与 CLI 共用技能目录。部分版本也共用 MCP 文件，建议预览确认路径。</p>}
+            <p className="v2-setting-desc">{en ? "CodeBuddy IDE and CLI share a skills folder. Some versions also share an MCP file. Check the paths in the preview." : "CodeBuddy IDE 与 CLI 共用技能目录。部分版本也共用 MCP 文件，建议预览确认路径。"}</p>}
           {!showTools && selectedAgents.some(id => detectedAgents.some(a => a.id === id && a.mcp_status === "installed")) &&
-            <p className="v2-setting-desc">已有的知识库工具仍可查询资料与提交草稿。仅需偏好服务时，请另行断开工具与技能。</p>}
+            <p className="v2-setting-desc">{en ? "Existing library tools can still search files and submit drafts. For preferences alone, disconnect tools and skills separately." : "已有的知识库工具仍可查询资料与提交草稿。仅需偏好服务时，请另行断开工具与技能。"}</p>}
           <div className="v2-wizard-controls">
             {showTools ? <div className="v2-wizard-checks">
               <label className="v2-wizard-opt">
@@ -1486,7 +1502,7 @@ export function InteropSettingsPanel({
                     setWizardApplied(null);
                   }}
                 />
-                <span>{removing ? "断开 Savalet 技能" : "安装 Savalet 技能（CLI）"}</span>
+                <span>{removing ? en ? "Disconnect Savalet skill" : "断开 Savalet 技能" : en ? "Install Savalet skill (CLI)" : "安装 Savalet 技能（CLI）"}</span>
               </label>
               <label className="v2-wizard-opt">
                 <input
@@ -1500,9 +1516,9 @@ export function InteropSettingsPanel({
                     setWizardApplied(null);
                   }}
                 />
-                <span>{removing ? "断开 MCP stdio" : "合并 MCP stdio 配置"}</span>
+                <span>{removing ? en ? "Disconnect MCP stdio" : "断开 MCP stdio" : en ? "Merge MCP stdio settings" : "合并 MCP stdio 配置"}</span>
               </label>
-            </div> : <span className="v2-setting-desc">已选 {selectedAgents.length} 个客户端</span>}
+            </div> : <span className="v2-setting-desc">{en ? `Selected clients · ${selectedAgents.length}` : `已选 ${selectedAgents.length} 个客户端`}</span>}
 
             <div className="v2-btn-row">
               <button
@@ -1511,18 +1527,18 @@ export function InteropSettingsPanel({
                 disabled={!canPreview}
                 onClick={() => void handlePreviewWizard()}
               >
-                {wizardPreviewing ? "生成预览…" : "预览变更"}
+                {wizardPreviewing ? en ? "Preparing preview…" : "生成预览…" : en ? "Preview changes" : "预览变更"}
               </button>
                 {(!needsPreview || (wizardPreview && changedFiles > 0)) && connectButton}
               </div>
             </div>
-            <p className="v2-setting-desc">{feature === "feedback" && !wizardPreview && !wizardApplied && "请先预览，再确认开启。"}自动检查并备份将修改的文件。冲突项保留原样，其他配置可单独生效。</p>
+            <p className="v2-setting-desc">{feature === "feedback" && !wizardPreview && !wizardApplied && (en ? "Preview the changes before enabling suggestions. " : "请先预览，再确认开启。")}{en ? "Files are checked and backed up before editing. Conflicts are skipped so other changes can proceed." : "自动检查并备份将修改的文件。冲突项保留原样，其他配置可单独生效。"}</p>
             {wizardError && <div role="alert" className="answer-error">{wizardError}</div>}
             {wizardPreview ? (
               <div className="v2-wizard-preview">
                 <div className="v2-wizard-preview-head" role="status">
-                  <strong>{changedFiles ? `将更新 ${changedFiles} 个文件` : "没有需要写入的文件"}
-                    {wizardPreview.summary.error_count ? `，${wizardPreview.summary.error_count} 项需手动核对` : ""}
+                  <strong>{changedFiles ? en ? `Files to update · ${changedFiles}` : `将更新 ${changedFiles} 个文件` : en ? "No files to update" : "没有需要写入的文件"}
+                    {wizardPreview.summary.error_count ? en ? ` · Needs review · ${wizardPreview.summary.error_count}` : `，${wizardPreview.summary.error_count} 项需手动核对` : ""}
                   </strong>
                 </div>
               <div className="v2-wizard-plan-list">
@@ -1533,20 +1549,20 @@ export function InteropSettingsPanel({
                   >
                     <div className="v2-wizard-plan-top">
                       <span>
-                        <strong>{plan.agent_name}</strong> · {{ skill: "技能", patch: "DSH 补丁", mcp: "MCP", prefs: "偏好服务" }[plan.component]}
+                        <strong>{clientName(plan.agent_name)}</strong> · {componentLabels[plan.component]}
                       </span>
                       <span className="v2-wizard-plan-badges">
-                        <span className="v2-pill-tag">{ACTION_LABEL[plan.action] ?? plan.action}</span>
+                        <span className="v2-pill-tag">{actionLabels[plan.action] ?? plan.action}</span>
                         {plan.will_backup ? (
-                          <span className="v2-pill-tag confirmed">保留备份</span>
+                          <span className="v2-pill-tag confirmed">{en ? "Keep backup" : "保留备份"}</span>
                         ) : null}
                       </span>
                     </div>
                     <code className="v2-wizard-path">{plan.target_path}</code>
-                    {plan.notice && <p className="v2-setting-desc">{plan.notice}</p>}
-                    {plan.error ? <p className="answer-error">{plan.error}</p> : null}
+                    {plan.notice && <p className="v2-setting-desc">{settingsMessage(plan.notice, en)}</p>}
+                    {plan.error ? <p className="answer-error">{settingsMessage(plan.error, en)}</p> : null}
                     {plan.action !== "unchanged" && plan.action !== "error" ? (
-                      <pre className="v2-wizard-diff">{plan.after_preview}</pre>
+                      <pre className="v2-wizard-diff">{settingsMessage(plan.after_preview, en)}</pre>
                     ) : null}
                   </div>
                 ))}
@@ -1558,23 +1574,23 @@ export function InteropSettingsPanel({
           {wizardApplied ? (
             <div className="v2-wizard-result" role="status">
               <strong>
-                已更新 {wizardApplied.summary.succeeded} 个文件，已备份 {wizardApplied.summary.backups_created} 份
-                {wizardApplied.summary.failed > 0 ? `，未写入 ${wizardApplied.summary.failed} 项` : "。请重启客户端检查连接。"}
+                {en ? `Updated ${wizardApplied.summary.succeeded} files and created ${wizardApplied.summary.backups_created} backups` : `已更新 ${wizardApplied.summary.succeeded} 个文件，已备份 ${wizardApplied.summary.backups_created} 份`}
+                {wizardApplied.summary.failed > 0 ? en ? ` · Failed to write ${wizardApplied.summary.failed}.` : `，未写入 ${wizardApplied.summary.failed} 项` : en ? ". Restart the client to check the connection." : "。请重启客户端检查连接。"}
               </strong>
               {feature === "feedback" && wizardApplied.summary.succeeded > 0 && <p className="v2-setting-desc">
-                在「用户画像 → 待审建议」核对原话并采纳。想停止接收建议，可将对应客户端切回「只读偏好」。
+                {en ? "Review the original quotes in Profile → Suggestions. To stop new suggestions, switch that client to read-only preferences." : "在「用户画像 → 待审建议」核对原话并采纳。想停止接收建议，可将对应客户端切回「只读偏好」。"}
               </p>}
               <ul className="v2-wizard-result-list">
                 {wizardApplied.applied.map((item) => (
                   <li key={`${item.agent_id}:${item.component}`}>
                     <span>
-                      {item.agent_name} · {{ skill: "技能", patch: "DSH 补丁", mcp: "MCP", prefs: "偏好服务" }[item.component]} · {ACTION_LABEL[item.action] ?? item.action}
+                      {clientName(item.agent_name)} · {componentLabels[item.component]} · {actionLabels[item.action] ?? item.action}
                     </span>
                     {item.backup_path ? (
-                      <span className="v2-muted-hint"> · 已备份至 {item.backup_path}</span>
+                      <span className="v2-muted-hint"> · {en ? "Backed up to" : "已备份至"} {item.backup_path}</span>
                     ) : null}
-                    {item.notice && <span className="v2-muted-hint"> · {item.notice}</span>}
-                    {item.error ? <span className="answer-error"> · {item.error}</span> : null}
+                    {item.notice && <span className="v2-muted-hint"> · {settingsMessage(item.notice, en)}</span>}
+                    {item.error ? <span className="answer-error"> · {settingsMessage(item.error, en)}</span> : null}
                   </li>
                 ))}
               </ul>
@@ -1582,29 +1598,29 @@ export function InteropSettingsPanel({
           ) : null}
           {feature === "tools" && clients?.stdio && <div className="v2-agent-discovery">
             <div className="v2-st-section-head">
-              <strong>Marvis 与其他客户端</strong>
+              <strong>{en ? "Marvis and other clients" : "Marvis 与其他客户端"}</strong>
               <div className="v2-btn-row">
                 <button type="button" className="v2-btn-pill" disabled={skillBusy}
                   onClick={() => void downloadSkill()}>
-                  <DownloadIcon width={14} height={14}/>{skillBusy ? "正在生成…" : "下载技能包"}
+                  <DownloadIcon width={14} height={14}/>{skillBusy ? en ? "Preparing…" : "正在生成…" : en ? "Download skill package" : "下载技能包"}
                 </button>
                 <button type="button" className="v2-btn-pill"
-                  onClick={() => void handleCopy("client-stdio", JSON.stringify({ mcpServers: { savalet: clients.stdio } }, null, 2), "本机 MCP 配置")}>
-                  <CopyIcon width={14} height={14}/>{copiedId === "client-stdio" ? "已复制" : "复制本机 MCP 配置"}
+                  onClick={() => void handleCopy("client-stdio", JSON.stringify({ mcpServers: { savalet: clients.stdio } }, null, 2), en ? "local MCP configuration" : "本机 MCP 配置")}>
+                  <CopyIcon width={14} height={14}/>{copiedId === "client-stdio" ? en ? "Copied" : "已复制" : en ? "Copy local MCP settings" : "复制本机 MCP 配置"}
                 </button>
               </div>
             </div>
-            <span className="v2-setting-desc">在 Marvis 中导入自定义技能，或把配置粘贴到客户端的 MCP 设置。两者都含本机路径，请勿公开分享。</span>
+            <span className="v2-setting-desc">{en ? "Import a custom skill into Marvis or paste the configuration into your client’s MCP settings. Both include local paths. Keep them private." : "在 Marvis 中导入自定义技能，或把配置粘贴到客户端的 MCP 设置。两者都含本机路径，请勿公开分享。"}</span>
             <details>
-              <summary>按启动命令查找程序{clients.candidates.length ? " · " + clients.candidates.length + " 个其他程序" : ""}</summary>
+              <summary>{en ? "Find a program by command" : "按启动命令查找程序"}{clients.candidates.length ? " · " + clients.candidates.length + (en ? " other programs" : " 个其他程序") : ""}</summary>
               <form className="v2-agent-search" onSubmit={event => { event.preventDefault(); void scanLocalAgents(lookup.trim()); }}>
-                <input className="text-input" aria-label="查找客户端命令" placeholder="输入命令名，如 aider" maxLength={64}
+                <input className="text-input" aria-label={en ? "Find client command" : "查找客户端命令"} placeholder={en ? "Command name, e.g. aider" : "输入命令名，如 aider"} maxLength={64}
                   value={lookup} onChange={e => setLookup(e.target.value)} />
-                <button type="submit" className="v2-btn-pill" disabled={wizardBusy || detectingAgents || !/^[a-z0-9][a-z0-9._+-]{0,63}$/i.test(lookup.trim())}>查找</button>
+                <button type="submit" className="v2-btn-pill" disabled={wizardBusy || detectingAgents || !/^[a-z0-9][a-z0-9._+-]{0,63}$/i.test(lookup.trim())}>{en ? "Find" : "查找"}</button>
               </form>
               {lastLookup && <span role="status" className="v2-setting-desc">{lastLookup} · {
                 [...clients.agents, ...clients.candidates].some(c => c.executable?.split(/[\\/]/).pop()?.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase() === lastLookup.toLowerCase())
-                  ? "已找到程序" : "未在搜索路径中找到"}</span>}
+                  ? en ? "Detected" : "已找到程序" : en ? "Not found on PATH" : "未在搜索路径中找到"}</span>}
               {clients.candidates.map(c => <div key={c.name} className="v2-agent-found"><strong>{c.name}</strong><code title={c.executable}>{c.executable}</code></div>)}
             </details>
           </div>}
@@ -1613,8 +1629,8 @@ export function InteropSettingsPanel({
 
       {view === "manual" ? (
         <>
-          <div className="v2-interop-tabs" role="group" aria-label="配置方式">
-            {INTEROP_MODES.map(item => (
+          <div className="v2-interop-tabs" role="group" aria-label={en ? "Setup method" : "配置方式"}>
+            {modes.map(item => (
               <button type="button" key={item.id} aria-pressed={mode === item.id}
                 className={mode === item.id ? "v2-interop-tab active" : "v2-interop-tab"}
                 onClick={() => { setMode(item.id); setCopiedId(null); }}>
@@ -1622,7 +1638,7 @@ export function InteropSettingsPanel({
               </button>
             ))}
           </div>
-          <div className="v2-setting-desc">{INTEROP_MODES.find(item => item.id === mode)?.desc}</div>
+          <div className="v2-setting-desc">{modes.find(item => item.id === mode)?.desc}</div>
         </>
       ) : null}
 
@@ -1630,9 +1646,9 @@ export function InteropSettingsPanel({
         <>
           <div className="v2-setting-row">
             <div className="v2-setting-info">
-              <span className="v2-setting-label">MCP Streamable HTTP 端点</span>
+              <span className="v2-setting-label">{en ? "MCP Streamable HTTP endpoint" : "MCP Streamable HTTP 端点"}</span>
               <span className="v2-setting-desc">
-                用于支持 MCP 的客户端，可按需检索资料。
+                {en ? "Clients with MCP support can search your library on demand." : "用于支持 MCP 的客户端，可按需检索资料。"}
               </span>
             </div>
             <div className="v2-copy-inline">
@@ -1640,23 +1656,23 @@ export function InteropSettingsPanel({
               <button
                 type="button"
                 className="v2-btn-pill compact"
-                onClick={() => void handleCopy("mcp", mcpEndpoint, " MCP 端点")}
+                onClick={() => void handleCopy("mcp", mcpEndpoint, en ? "MCP endpoint" : " MCP 端点")}
               >
                 {copiedId === "mcp" ? (
                   <CheckIcon width={13} height={13} />
                 ) : (
                   <CopyIcon width={13} height={13} />
                 )}
-                <span>{copiedId === "mcp" ? "已复制" : "复制"}</span>
+                <span>{copiedId === "mcp" ? en ? "Copied" : "已复制" : en ? "Copy" : "复制"}</span>
               </button>
             </div>
           </div>
 
           <div className="v2-setting-row">
             <div className="v2-setting-info">
-              <span className="v2-setting-label">单跳上下文简报端点（HTTP）</span>
+              <span className="v2-setting-label">{en ? "Context brief endpoint (HTTP)" : "单跳上下文简报端点（HTTP）"}</span>
               <span className="v2-setting-desc">
-                单次请求同时返回精选知识片段与分域用户画像，显著压缩外部 Agent Token 消耗
+                {en ? "Get relevant excerpts and preferences in one request to reduce token use." : "单次请求同时返回精选知识片段与分域用户画像，显著压缩外部 Agent Token 消耗"}
               </span>
             </div>
             <div className="v2-copy-inline">
@@ -1664,14 +1680,14 @@ export function InteropSettingsPanel({
               <button
                 type="button"
                 className="v2-btn-pill compact"
-                onClick={() => void handleCopy("brief", briefEndpoint, "简报端点")}
+                onClick={() => void handleCopy("brief", briefEndpoint, en ? "brief endpoint" : "简报端点")}
               >
                 {copiedId === "brief" ? (
                   <CheckIcon width={13} height={13} />
                 ) : (
                   <CopyIcon width={13} height={13} />
                 )}
-                <span>{copiedId === "brief" ? "已复制" : "复制"}</span>
+                <span>{copiedId === "brief" ? en ? "Copied" : "已复制" : en ? "Copy" : "复制"}</span>
               </button>
             </div>
           </div>
@@ -1683,18 +1699,18 @@ export function InteropSettingsPanel({
           <div className="v2-st-section-head">
             <h4>
               {mode === "cli-skill"
-                ? "安装技能"
+                ? en ? "Install skill" : "安装技能"
                 : mode === "stdio"
-                  ? "MCP stdio 配置"
-                  : "MCP HTTP 配置"}
+                  ? en ? "MCP stdio settings" : "MCP stdio 配置"
+                  : en ? "MCP HTTP settings" : "MCP HTTP 配置"}
             </h4>
             <span className="v2-muted-mono">
               {mode === "cli-skill" && client !== "deepseek-harness" ? "skills/savalet-context/SKILL.md" : activeClient.configPath}
             </span>
           </div>
 
-          <div className="v2-interop-tabs" role="group" aria-label="目标 Agent 客户端">
-            {INTEROP_CLIENTS.map((item) => (
+          <div className="v2-interop-tabs" role="group" aria-label={en ? "Target client" : "目标 Agent 客户端"}>
+            {clientOptions.map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -1710,9 +1726,9 @@ export function InteropSettingsPanel({
           <div className="v2-code-card">
             <div className="v2-code-card-head">
               <span className="v2-muted-mono">
-                {client === "deepseek-harness" ? "选择 desktop 或 headless 对应的 cordis.patch.yml" : mode === "cli-skill"
-                  ? `技能路径：${activeClient.skillPath}`
-                  : `建议文件：${activeClient.configPath}`}
+                {client === "deepseek-harness" ? en ? "Select the desktop or headless cordis.patch.yml" : "选择 desktop 或 headless 对应的 cordis.patch.yml" : mode === "cli-skill"
+                  ? en ? `Skill path · ${activeClient.skillPath}` : `技能路径：${activeClient.skillPath}`
+                  : en ? `Suggested file · ${activeClient.configPath}` : `建议文件：${activeClient.configPath}`}
               </span>
               <button
                 type="button"
@@ -1721,7 +1737,7 @@ export function InteropSettingsPanel({
                   void handleCopy(
                     "snippet",
                     snippet,
-                    ` ${activeClient.label} ${mode === "cli-skill" ? "CLI+Skill 指引" : "配置片段"}`,
+                    en ? `${activeClient.label} ${mode === "cli-skill" ? "CLI and skill instructions" : "configuration"}` : ` ${activeClient.label} ${mode === "cli-skill" ? "CLI+Skill 指引" : "配置片段"}`,
                   )
                 }
               >
@@ -1730,7 +1746,7 @@ export function InteropSettingsPanel({
                 ) : (
                   <CopyIcon width={13} height={13} />
                 )}
-                <span>{copiedId === "snippet" ? "已复制" : "复制"}</span>
+                <span>{copiedId === "snippet" ? en ? "Copied" : "已复制" : en ? "Copy" : "复制"}</span>
               </button>
             </div>
             <pre className="v2-code-block">{snippet}</pre>
@@ -1740,17 +1756,17 @@ export function InteropSettingsPanel({
 
       {view === "manual" && mode === "http" && (
         <div className="v2-harness-banner">
-          <strong>访问凭据</strong>
-          <span>示例只包含占位符。请通过客户端的凭据设置提供令牌，不要把真实令牌提交到仓库。</span>
+          <strong>{en ? "Credentials" : "访问凭据"}</strong>
+          <span>{en ? "These examples use placeholders. Set your token in the client’s credential settings. Keep real tokens out of the repository." : "示例只包含占位符。请通过客户端的凭据设置提供令牌，不要把真实令牌提交到仓库。"}</span>
         </div>
       )}
     </div>
   );
 }
 
-type PackSelectionProps = Pick<InteropSettingsPanelProps, "partitions" | "onNotify" | "local">;
+type PackSelectionProps = Pick<InteropSettingsPanelProps, "en" | "partitions" | "onNotify" | "local">;
 
-function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
+function ContextPackPanel({ en, partitions, local, onNotify }: PackSelectionProps) {
   const [knowledge, setKnowledge] = useState("profile");
   const [domain, setDomain] = useState("all");
   const scenes = useScenarios();
@@ -1794,11 +1810,13 @@ function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
       if (!signal.aborted) setSnapshot({ request, preview: result });
     }, err => {
       if (!signal.aborted) {
-        setSnapshot({ request, error: err instanceof ApiError && err.detail || "暂时无法预览，请重试。" });
+        const error = err instanceof ApiError && err.detail ? settingsMessage(err.detail, en)
+          : en ? "Could not preview the brief. Try again." : "暂时无法预览，请重试。";
+        setSnapshot({ request, error });
       }
     });
     return () => controller.abort();
-  }, [request]);
+  }, [request, en]);
 
   function changeDir(value: string) {
     setDir(value);
@@ -1812,10 +1830,10 @@ function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
       const picked = await pickWorkspaceFolder();
       if (!picked.cancelled) {
         if (picked.path && !picked.unavailable) changeDir(picked.path);
-        else setError(picked.message || "请手动输入目标目录。");
+        else setError(en ? "Enter the destination folder manually." : picked.message || "请手动输入目标目录。");
       }
     } catch {
-      setError("无法打开文件夹选择器，请手动输入目标目录。");
+      setError(en ? "Could not open the folder picker. Enter the destination path manually." : "无法打开文件夹选择器，请手动输入目标目录。");
     } finally {
       setBusy(null);
     }
@@ -1831,9 +1849,10 @@ function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
         ...request.selection, target_dir: dir.trim(), preview_hash: preview.preview_hash,
       });
       setExported(result);
-      onNotify?.(`已写入 ${result.written_files.length} 个文件`);
+      onNotify?.(en ? `Wrote ${result.written_files.length} files.` : `已写入 ${result.written_files.length} 个文件`);
     } catch (err) {
-      const reason = err instanceof ApiError && err.detail || "导出失败。请检查目标目录，再试一次。";
+      const reason = err instanceof ApiError && err.detail ? settingsMessage(err.detail, en)
+        : en ? "Export failed. Check the destination and try again." : "导出失败。请检查目标目录，再试一次。";
       if (err instanceof ApiError && err.code === "CONTEXT_PACK_CHANGED") {
         setSnapshot({ request, error: reason });
       } else setError(reason);
@@ -1846,73 +1865,73 @@ function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
     if (!preview) return;
     if (await copyPlainText(preview.combined_markdown)) {
       setCopied(preview.preview_hash);
-      onNotify?.("已复制简报");
-    } else onNotify?.("复制失败，请展开简报并手动复制。");
+      onNotify?.(en ? "Brief copied." : "已复制简报");
+    } else onNotify?.(en ? "Copy failed. Expand the brief and copy the text manually." : "复制失败，请展开简报并手动复制。");
   }
 
   return (
-    <section className="v2-ctxpack" aria-label="静态上下文镜像">
+    <section className="v2-ctxpack" aria-label={en ? "Context pack" : "静态上下文镜像"}>
       <div className="v2-ctxpack-filters">
         <label>
-          <span className="v2-setting-label">画像场景</span>
-          <select aria-label="画像场景" className="select-input" value={domain} disabled={!!busy} onChange={e => setDomain(e.target.value)}>
-            <option value="all">全部场景</option>
-            <option value="global">仅全局</option>
-            {scenes.items.map(item => <option key={item.scope} value={item.scope.slice(7)}>{item.label}</option>)}
+          <span className="v2-setting-label">{en ? "Profile scenario" : "画像场景"}</span>
+          <select aria-label={en ? "Profile scenario" : "画像场景"} className="select-input" value={domain} disabled={!!busy} onChange={e => setDomain(e.target.value)}>
+            <option value="all">{en ? "All scenarios" : "全部场景"}</option>
+            <option value="global">{en ? "Global only" : "仅全局"}</option>
+            {scenes.items.map(item => <option key={item.scope} value={item.scope.slice(7)}>{en && !item.custom ? item.scope.slice(7).replaceAll("_", " ") : item.label}</option>)}
           </select>
         </label>
         <label>
-          <span className="v2-setting-label">知识范围</span>
-          <select aria-label="知识范围" className="select-input" value={knowledge} disabled={!!busy} onChange={e => setKnowledge(e.target.value)}>
-            <option value="profile">仅协作偏好</option>
-            {missing && <option disabled value={knowledge}>所选分区不可用</option>}
+          <span className="v2-setting-label">{en ? "Library scope" : "知识范围"}</span>
+          <select aria-label={en ? "Library scope" : "知识范围"} className="select-input" value={knowledge} disabled={!!busy} onChange={e => setKnowledge(e.target.value)}>
+            <option value="profile">{en ? "Preferences only" : "仅协作偏好"}</option>
+            {missing && <option disabled value={knowledge}>{en ? "Selected collection unavailable" : "所选分区不可用"}</option>}
             {partitions.length > 0 && (
-              <optgroup label="附带一个分区">
+              <optgroup label={en ? "Include one collection" : "附带一个分区"}>
                 {partitions.map(p => (
-                  <option key={p.id} value={`partition:${p.id}`}>{p.name} · {p.file_count} 个文件</option>
+                  <option key={p.id} value={`partition:${p.id}`}>{p.name} · {p.file_count}{en ? " files" : " 个文件"}</option>
                 ))}
               </optgroup>
             )}
-            <option value="all">附带全部可见分区</option>
+            <option value="all">{en ? "Include all visible collections" : "附带全部可见分区"}</option>
           </select>
         </label>
       </div>
       <div className="v2-setting-desc">
-        {scenes.failed && "场景未能加载，请重新打开设置重试。"}
-        {domain !== "all" && domain !== "global" && "此场景同时保留全局偏好。"}
+        {scenes.failed && (en ? "Could not load scenarios. Reopen settings to retry. " : "场景未能加载，请重新打开设置重试。")}
+        {domain !== "all" && domain !== "global" && (en ? "Includes global preferences. " : "此场景同时保留全局偏好。")}
         {profileOnly
-          ? "不含工作区偏好、目录和文件名。"
-          : `将包含所选范围的分区说明、文件名和已有摘要${domain === "all" ? "及工作区偏好" : ""}。分享前请核对内容。`}
+          ? en ? "Excludes workspace preferences, folders and file names." : "不含工作区偏好、目录和文件名。"
+          : en ? `Includes collection descriptions, file names, existing summaries${domain === "all" ? " and workspace preferences" : ""}. Review before sharing.` : `将包含所选范围的分区说明、文件名和已有摘要${domain === "all" ? "及工作区偏好" : ""}。分享前请核对内容。`}
       </div>
       <div className="v2-setting-row">
         <div className="v2-setting-info">
-          <span className="v2-setting-label">包含待审偏好</span>
-          <span className="v2-setting-desc">{drafts ? "草稿会出现在简报里，标为待确认。" : "只带入已生效的偏好。"}</span>
+          <span className="v2-setting-label">{en ? "Include pending preferences" : "包含待审偏好"}</span>
+          <span className="v2-setting-desc">{drafts ? en ? "Drafts will be marked as pending in the brief." : "草稿会出现在简报里，标为待确认。" : en ? "Only active preferences are included." : "只带入已生效的偏好。"}</span>
         </div>
-        <button type="button" role="switch" aria-label="包含待审偏好" aria-checked={drafts} disabled={!!busy}
+        <button type="button" role="switch" aria-label={en ? "Include pending preferences" : "包含待审偏好"} aria-checked={drafts} disabled={!!busy}
           className={drafts ? "v2-switch on" : "v2-switch"} onClick={() => setDrafts(v => !v)}>
           <span className="v2-switch-thumb" />
         </button>
       </div>
       <div className="v2-ctxpack-head">
-        <h4>简报预览</h4>
+        <h4>{en ? "Brief preview" : "简报预览"}</h4>
         <button type="button" className="v2-btn-pill compact" disabled={loading || missing || !!busy}
           onClick={() => setRevision(v => v + 1)}>
           <RefreshIcon width={13} height={13} />
-          {loading ? "正在生成…" : "刷新预览"}
+          {loading ? en ? "Generating…" : "正在生成…" : en ? "Refresh preview" : "刷新预览"}
         </button>
       </div>
       {missing || current?.error ? (
-        <div role="alert" className="answer-error">{missing ? "分区已移除，请重新选择知识范围。" : current?.error}</div>
+        <div role="alert" className="answer-error">{missing ? en ? "The collection was removed. Choose another scope." : "分区已移除，请重新选择知识范围。" : current?.error}</div>
       ) : null}
       {preview && (
         <>
           <div className="v2-ctxpack-kpis" aria-live="polite">
             {[
-              ["协作偏好", preview.stats.profile_entries_count],
-              ["知识分区", preview.stats.partitions_count],
-              ["编目文件", preview.stats.documents_count],
-              ["预计 Token", preview.stats.estimated_combined_tokens],
+              [en ? "Preferences" : "协作偏好", preview.stats.profile_entries_count],
+              [en ? "Collections" : "知识分区", preview.stats.partitions_count],
+              [en ? "Files" : "编目文件", preview.stats.documents_count],
+              [en ? "Est. tokens" : "预计 Token", preview.stats.estimated_combined_tokens],
             ].map(([label, value]) => (
               <div key={label} className="v2-ctxpack-kpi">
                 <span className="v2-ctxpack-kpi-label">{label}</span>
@@ -1921,29 +1940,29 @@ function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
             ))}
           </div>
           <details className="v2-ctxpack-detail">
-            <summary>查看简报正文</summary>
+            <summary>{en ? "View full brief" : "查看简报正文"}</summary>
             <pre className="v2-code-block">{preview.combined_markdown}</pre>
           </details>
           <div className="v2-ctxpack-actions">
             <button type="button" className="v2-btn-pill primary" onClick={() => void copyPreview()}>
               {copied === preview.preview_hash ? <CheckIcon width={13} height={13} /> : <CopyIcon width={13} height={13} />}
-              {copied === preview.preview_hash ? "已复制" : "复制简报"}
+              {copied === preview.preview_hash ? en ? "Copied" : "已复制" : en ? "Copy brief" : "复制简报"}
             </button>
             <button type="button" className="v2-btn-pill" onClick={() =>
               triggerMarkdownDownload(`savalet-brief-${domain}.md`, preview.combined_markdown)
             }>
               <DownloadIcon width={13} height={13} />
-              下载 Markdown
+              {en ? "Download Markdown" : "下载 Markdown"}
             </button>
           </div>
         </>
       )}
       {(preview?.can_export ?? local) && <>
-      <div className="v2-ctxpack-head"><h4>导出到文件夹</h4></div>
-      <div className="v2-setting-desc">仅本机直连可用。建议选择空目录，只更新上次导出后未被改动的文件。</div>
+      <div className="v2-ctxpack-head"><h4>{en ? "Export to folder" : "导出到文件夹"}</h4></div>
+      <div className="v2-setting-desc">{en ? "Direct local connections only. Choose an empty folder. Savalet only updates files unchanged since the last export." : "仅本机直连可用。建议选择空目录，只更新上次导出后未被改动的文件。"}</div>
       {preview && (
         <details className="v2-ctxpack-detail">
-          <summary>文件清单 · {preview.files.length} 个文件 · {formatBytes(preview.stats.total_bytes)}</summary>
+          <summary>{en ? `Files · ${preview.files.length}` : `文件清单 · ${preview.files.length} 个文件`} · {formatBytes(preview.stats.total_bytes)}</summary>
           <div className="v2-ctxpack-files">
             {preview.files.map(file => (
               <span key={file.rel_path} className="v2-ctxpack-file-chip">
@@ -1955,20 +1974,20 @@ function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
         </details>
       )}
       <div className="v2-ctxpack-dir-row">
-        <input type="text" className="v2-ctxpack-dir-input" aria-label="简报导出目录" value={dir} disabled={!!busy}
-          onChange={e => changeDir(e.target.value)} placeholder={local ? "输入或选择目标目录" : "输入目标目录"} />
+        <input type="text" className="v2-ctxpack-dir-input" aria-label={en ? "Brief export folder" : "简报导出目录"} value={dir} disabled={!!busy}
+          onChange={e => changeDir(e.target.value)} placeholder={local ? en ? "Enter or choose a folder" : "输入或选择目标目录" : en ? "Enter destination folder" : "输入目标目录"} />
         {local && <button type="button" className="v2-btn-pill compact" disabled={!!busy} onClick={() => void pickDir()}>
-          选择目录
+          {en ? "Choose folder" : "选择目录"}
         </button>}
         <button type="button" className="v2-btn-pill compact" disabled={!!busy || !preview || !dir.trim()}
           onClick={() => void exportDir()}>
-          {busy === "export" ? "正在导出…" : "写入目录"}
+          {busy === "export" ? en ? "Exporting…" : "正在导出…" : en ? "Write files" : "写入目录"}
         </button>
       </div>
       </>}
       {error && <div role="alert" className="answer-error">{error}</div>}
       {exported && <div role="status" className="v2-muted-hint">
-        已写入 {exported.written_files.length} 个文件 · {exported.target_dir} · {formatDateTime(exported.generated_at)}
+        {en ? `Wrote ${exported.written_files.length} files` : `已写入 ${exported.written_files.length} 个文件`} · {exported.target_dir} · {formatDateTime(exported.generated_at, en)}
       </div>}
     </section>
   );
@@ -1977,6 +1996,15 @@ function ContextPackPanel({ partitions, local, onNotify }: PackSelectionProps) {
 // ============================================================================
 // 4. 存储与数据（StorageSettingsPanel）
 // ============================================================================
+
+const storageLabels: Record<StorageCategoryStat["id"], [string, string]> = {
+  index_db: ["SQLite index and vectors", "Full-text chunks, local vectors and the versioned catalog including the write-ahead log."],
+  sessions: ["Chats and checkpoints", "Saved chat transcripts, compaction checkpoints and archived chats."],
+  atlas: ["Knowledge graph cache", "Graph layouts, custom node labels and public snapshots."],
+  logs: ["Diagnostic logs", "Daily redacted logs for the server, data service and search."],
+  profiles: ["User and folder profiles", "Preferences by scenario and folder summaries for each workspace."],
+  config_telemetry: ["Settings and usage", "Models, retrieval, instructions, library organization and external agent usage."],
+};
 
 const CATEGORY_SEG_CLASS: Record<string, string> = {
   index_db: "seg-0",
@@ -2047,7 +2075,10 @@ export function StorageSettingsPanel({
   const [notesError, setNotesError] = useState("");
   const [archivedSessions, setArchivedSessions] = useState<SessionSummaryItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [unavailable, setUnavailable] = useState<string[]>([]);
+  const sectionNames = en
+    ? { storage: "storage details", archive: "archived chats", notes: "notes folder" }
+    : { storage: "存储详情", archive: "归档对话", notes: "默认笔记目录" };
+  const [unavailable, setUnavailable] = useState<Array<keyof typeof sectionNames>>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
@@ -2064,11 +2095,8 @@ export function StorageSettingsPanel({
     setOverview(storage.status === "fulfilled" ? storage.value : null);
     setArchivedSessions(archive.status === "fulfilled" ? archive.value.sessions : []);
     setDefaultNotes(notes.status === "fulfilled" ? notes.value : null);
-    setUnavailable([
-      storage.status === "rejected" ? "存储详情" : "",
-      archive.status === "rejected" ? "归档对话" : "",
-      notes.status === "rejected" ? "默认笔记目录" : "",
-    ].filter(Boolean));
+    const results = { storage, archive, notes };
+    setUnavailable((["storage", "archive", "notes"] as const).filter(key => results[key].status === "rejected"));
     setLoading(false);
   }, []);
 
@@ -2078,8 +2106,16 @@ export function StorageSettingsPanel({
 
   const sortedCategories = useMemo(() => {
     if (!overview) return [];
-    return [...overview.categories].sort((a, b) => b.bytes - a.bytes);
-  }, [overview]);
+    const categories = [...overview.categories].sort((a, b) => b.bytes - a.bytes);
+    if (!en) return categories;
+    return categories.map(category => {
+      const [label, description] = storageLabels[category.id] ?? [category.label, category.description];
+      const hint = category.id === "sessions"
+        ? `${overview.sessions.total} chats · ${overview.sessions.messages_total} messages`
+        : `${category.file_count} ${category.file_count === 1 ? "file" : "files"}`;
+      return { ...category, label, description, record_hint: hint };
+    });
+  }, [overview, en]);
 
   const segments = useMemo(() => {
     if (!overview) return [];
@@ -2094,18 +2130,18 @@ export function StorageSettingsPanel({
       if (action === "clear_attachments") {
         onNotify?.(
           res.removed > 0
-            ? `已清理 ${res.removed} 个临时附件（释放 ${formatBytes(res.freed_bytes)}）`
-            : "当前无内存临时附件需要清理",
+            ? en ? `Cleared ${res.removed} temporary attachments. Freed ${formatBytes(res.freed_bytes)}.` : `已清理 ${res.removed} 个临时附件（释放 ${formatBytes(res.freed_bytes)}）`
+            : en ? "No temporary attachments to clear." : "当前无内存临时附件需要清理",
         );
       } else {
         onNotify?.(
           res.removed > 0
-            ? `已清理 ${res.removed} 个过期日志文件（释放 ${formatBytes(res.freed_bytes)}）`
-            : "当前没有可清理的历史过期日志（当日活跃日志始终保留）",
+            ? en ? `Cleared ${res.removed} expired log files. Freed ${formatBytes(res.freed_bytes)}.` : `已清理 ${res.removed} 个过期日志文件（释放 ${formatBytes(res.freed_bytes)}）`
+            : en ? "No expired logs to clear. Today’s logs are kept." : "当前没有可清理的历史过期日志（当日活跃日志始终保留）",
         );
       }
     } catch (err) {
-      onNotify?.(err instanceof Error ? `维护操作失败：${err.message}` : "维护操作失败");
+      onNotify?.(en ? "Maintenance failed. Try again." : err instanceof Error ? `维护操作失败：${err.message}` : "维护操作失败");
     } finally {
       setBusyAction(null);
     }
@@ -2115,10 +2151,10 @@ export function StorageSettingsPanel({
     setBusyAction(`restore:${session.session_id}`);
     try {
       await updatePersistedSession(session.session_id, { archived: false });
-      onNotify?.(`已将「${session.title}」恢复至左侧对话列表`);
+      onNotify?.(en ? `Restored “${session.title}” to the sidebar.` : `已将「${session.title}」恢复至左侧对话列表`);
       await Promise.all([loadAll(), Promise.resolve(onSessionsChanged?.())]);
     } catch (err) {
-      onNotify?.(err instanceof Error ? `恢复失败：${err.message}` : "恢复对话失败");
+      onNotify?.(en ? "Could not restore this chat. Try again." : err instanceof Error ? `恢复失败：${err.message}` : "恢复对话失败");
     } finally {
       setBusyAction(null);
     }
@@ -2129,9 +2165,9 @@ export function StorageSettingsPanel({
     try {
       const exported = await exportPersistedSession(session.session_id);
       triggerMarkdownDownload(exported.filename, exported.markdown);
-      onNotify?.(`已导出「${session.title}」为 Markdown`);
+      onNotify?.(en ? `Exported “${session.title}” as Markdown.` : `已导出「${session.title}」为 Markdown`);
     } catch (err) {
-      onNotify?.(err instanceof Error ? `导出失败：${err.message}` : "导出对话失败");
+      onNotify?.(en ? "Could not export this chat. Try again." : err instanceof Error ? `导出失败：${err.message}` : "导出对话失败");
     } finally {
       setBusyAction(null);
     }
@@ -2142,10 +2178,10 @@ export function StorageSettingsPanel({
     try {
       await deletePersistedSession(session.session_id);
       setConfirmDeleteId(null);
-      onNotify?.(`已永久删除已归档对话「${session.title}」`);
+      onNotify?.(en ? `Permanently deleted the archived chat “${session.title}”.` : `已永久删除已归档对话「${session.title}」`);
       await Promise.all([loadAll(), Promise.resolve(onSessionsChanged?.())]);
     } catch (err) {
-      onNotify?.(err instanceof Error ? `删除失败：${err.message}` : "删除失败");
+      onNotify?.(en ? "Could not delete this chat. Try again." : err instanceof Error ? `删除失败：${err.message}` : "删除失败");
     } finally {
       setBusyAction(null);
     }
@@ -2155,7 +2191,7 @@ export function StorageSettingsPanel({
     const ok = await copyPlainText(pathText);
     if (ok) {
       setCopiedPath(key);
-      onNotify?.("已复制路径到剪贴板");
+      onNotify?.(en ? "Path copied." : "已复制路径到剪贴板");
       setTimeout(() => setCopiedPath((cur) => (cur === key ? null : cur)), 1600);
     }
   }
@@ -2171,13 +2207,13 @@ export function StorageSettingsPanel({
       onNotifyRef.current?.(
         updated.persisted
           ? successMessage
-          : `${successMessage}（注意：未能写入本地配置文件，重启后可能还原）`,
+          : en ? `${successMessage} Could not update local settings. This may revert on restart.` : `${successMessage}（注意：未能写入本地配置文件，重启后可能还原）`,
       );
       await Promise.resolve(onWorkspacesChanged?.());
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "更新默认笔记目录失败";
+      const msg = en ? "Could not change the notes folder. Check the path and permissions, then try again." : err instanceof Error ? err.message : "更新默认笔记目录失败";
       setNotesError(msg);
-      onNotify?.(`更新失败：${msg}`);
+      onNotify?.(en ? `Update failed. ${msg}` : `更新失败：${msg}`);
     } finally {
       setBusyAction(null);
     }
@@ -2191,13 +2227,13 @@ export function StorageSettingsPanel({
       if (!picked.path) {
         if (!picked.cancelled) {
           setShowManualNotesPath(true);
-          setNotesError(picked.message || "系统文件夹选择器不可用，请直接在下方输入文件夹路径。");
+          setNotesError(en ? "Folder picker unavailable. Enter the folder path below." : picked.message || "系统文件夹选择器不可用，请直接在下方输入文件夹路径。");
         }
         return;
       }
-      await saveDefaultNotes({ path: picked.path }, `已将默认笔记目录设为「${picked.path}」`);
+      await saveDefaultNotes({ path: picked.path }, en ? `Default notes folder set to ${picked.path}` : `已将默认笔记目录设为「${picked.path}」`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "无法打开文件夹选择器";
+      const msg = en ? "Could not open the folder picker. Enter the path manually." : err instanceof Error ? err.message : "无法打开文件夹选择器";
       setNotesError(msg);
     } finally {
       setBusyAction(null);
@@ -2207,25 +2243,25 @@ export function StorageSettingsPanel({
   return (
     <div className="v2-settings-pane" data-loading={loading}>
       {unavailable.length > 0 && <div className="v2-mc-banner err" role="alert">
-        未能读取{unavailable.join("、")}。
+        {en ? "Could not load " : "未能读取"}{unavailable.map(key => sectionNames[key]).join(en ? ", " : "、")}{en ? "." : "。"}
         <button type="button" className="v2-btn-pill compact" disabled={loading || !!busyAction}
-          onClick={() => void loadAll()}>重新读取</button>
+          onClick={() => void loadAll()}>{en ? "Retry" : "重新读取"}</button>
       </div>}
-      {local && <DataTransferPanel onCopy={copyPlainText} />}
+      {local && <DataTransferPanel en={en} onCopy={copyPlainText} />}
       {/* 数据位置 */}
       {overview ? (
         <section className="v2-st-section" data-setting="locations" tabIndex={-1}>
           <div className="v2-st-section-head">
-            <h4>当前数据位置</h4>
+            <h4>{en ? "Data locations" : "当前数据位置"}</h4>
           </div>
-          <p className="v2-setting-desc">对话、偏好与索引保存在当前数据目录。安装版和源码开发版默认使用不同目录，切换版本不会自动迁移数据。</p>
+          <p className="v2-setting-desc">{en ? "Chats, preferences and indexes are stored here. Installed and development versions use separate folders by default. Switching versions does not move your data." : "对话、偏好与索引保存在当前数据目录。安装版和源码开发版默认使用不同目录，切换版本不会自动迁移数据。"}</p>
           <div className="v2-st-list-card">
             {(
               [
-                { key: "data_dir", label: "对话与设置", path: overview.data_dir },
-                { key: "sqlite_path", label: "SQLite 索引与向量库", path: overview.sqlite_path },
+                { key: "data_dir", label: en ? "Chats and settings" : "对话与设置", path: overview.data_dir },
+                { key: "sqlite_path", label: en ? "SQLite index and vectors" : "SQLite 索引与向量库", path: overview.sqlite_path },
                 ...(overview.config_path
-                  ? [{ key: "config_path", label: "本地运行配置文件", path: overview.config_path }]
+                  ? [{ key: "config_path", label: en ? "Local configuration file" : "本地运行配置文件", path: overview.config_path }]
                   : []),
               ] as const
             ).map((loc) => (
@@ -2239,7 +2275,7 @@ export function StorageSettingsPanel({
                   className="v2-btn-pill compact"
                   onClick={() => void handleCopyLocation(loc.key, loc.path)}
                 >
-                  {copiedPath === loc.key ? "已复制" : "复制路径"}
+                  {copiedPath === loc.key ? en ? "Copied" : "已复制" : en ? "Copy path" : "复制路径"}
                 </button>
               </div>
             ))}
@@ -2253,13 +2289,13 @@ export function StorageSettingsPanel({
             : notesDirty ? "notes" : undefined}>
           <div className="v2-st-card-top">
             <div>
-              <div className="v2-st-title">默认笔记目录</div>
+              <div className="v2-st-title">{en ? "Default notes folder" : "默认笔记目录"}</div>
               <div className="v2-st-sub">
-                Savalet 帮你新建的笔记、综述和草稿会默认保存在这里，不改动你原有的资料文件夹。
+                {en ? "New notes, reviews and drafts go here. Existing library folders stay unchanged." : "Savalet 帮你新建的笔记、综述和草稿会默认保存在这里，不改动你原有的资料文件夹。"}
               </div>
             </div>
             <span className={defaultNotes.is_custom ? "v2-pill-tag confirmed" : "v2-pill-tag"}>
-              {defaultNotes.is_custom ? "自定义目录" : "默认位置"}
+              {defaultNotes.is_custom ? en ? "Custom folder" : "自定义目录" : en ? "Default location" : "默认位置"}
             </span>
           </div>
 
@@ -2272,7 +2308,7 @@ export function StorageSettingsPanel({
               className="v2-btn-pill compact"
               onClick={() => void handleCopyLocation("default-notes", defaultNotes.resolved_path)}
             >
-              {copiedPath === "default-notes" ? "已复制" : "复制"}
+              {copiedPath === "default-notes" ? en ? "Copied" : "已复制" : en ? "Copy" : "复制"}
             </button>
           </div>
 
@@ -2292,7 +2328,7 @@ export function StorageSettingsPanel({
                 onCancel={() => setConfirmNotes(null)}
                 onConfirm={() => {
                   setConfirmNotes(null);
-                  if (confirmNotes === "reset") void saveDefaultNotes({ reset: true }, "已恢复为 Savalet 内置默认笔记目录");
+                  if (confirmNotes === "reset") void saveDefaultNotes({ reset: true }, en ? "Restored the default notes folder." : "已恢复为 Savalet 内置默认笔记目录");
                   else void handlePickDefaultNotesFolder();
                 }}
               />}
@@ -2303,7 +2339,7 @@ export function StorageSettingsPanel({
                   disabled={busyAction !== null}
                   onClick={() => notesDirty ? setConfirmNotes("pick") : void handlePickDefaultNotesFolder()}
                 >
-                  {busyAction === "notes-pick" ? "选择中…" : "选择文件夹"}
+                  {busyAction === "notes-pick" ? en ? "Choosing…" : "选择中…" : en ? "Choose folder" : "选择文件夹"}
                 </button>
                 <button
                   type="button"
@@ -2314,7 +2350,7 @@ export function StorageSettingsPanel({
                     setNotesError("");
                   }}
                 >
-                  {showManualNotesPath ? "收起输入框" : notesDirty ? "继续编辑路径" : "手动输入路径"}
+                  {showManualNotesPath ? en ? "Hide input" : "收起输入框" : notesDirty ? en ? "Resume editing" : "继续编辑路径" : en ? "Enter path" : "手动输入路径"}
                 </button>
                 {defaultNotes.is_custom ? (
                   <button
@@ -2323,7 +2359,7 @@ export function StorageSettingsPanel({
                     disabled={busyAction !== null}
                     onClick={() => setConfirmNotes("reset")}
                   >
-                    {busyAction === "notes-reset" ? "恢复中…" : "恢复默认"}
+                    {busyAction === "notes-reset" ? en ? "Restoring…" : "恢复中…" : en ? "Restore default" : "恢复默认"}
                   </button>
                 ) : null}
               </div>
@@ -2335,7 +2371,7 @@ export function StorageSettingsPanel({
                     event.preventDefault();
                     const trimmed = manualNotesPath.trim();
                     if (!trimmed || !notesDirty || busyAction !== null) return;
-                    void saveDefaultNotes({ path: trimmed }, `已将默认笔记目录设为「${trimmed}」`);
+                    void saveDefaultNotes({ path: trimmed }, en ? `Default notes folder set to ${trimmed}` : `已将默认笔记目录设为「${trimmed}」`);
                   }}
                 >
                   <input
@@ -2343,8 +2379,8 @@ export function StorageSettingsPanel({
                     type="text"
                     value={manualNotesPath}
                     disabled={busyAction !== null}
-                    placeholder="例如：D:\Savalet（若文件夹不存在将自动创建）"
-                    aria-label="默认笔记目录路径"
+                    placeholder={en ? "e.g. D:\\Savalet (created if missing)" : "例如：D:\\Savalet（若文件夹不存在将自动创建）"}
+                    aria-label={en ? "Default notes folder path" : "默认笔记目录路径"}
                     onChange={(event) => setManualNotesEdit(event.target.value)}
                   />
                   <button
@@ -2352,13 +2388,13 @@ export function StorageSettingsPanel({
                     className="v2-btn-pill primary compact"
                     disabled={busyAction !== null || !manualNotesPath.trim() || !notesDirty}
                   >
-                    {busyAction === "notes-save" ? "保存中…" : "保存路径"}
+                    {busyAction === "notes-save" ? en ? "Saving…" : "保存中…" : en ? "Save path" : "保存路径"}
                   </button>
                 </form>
               ) : null}
 
               <div className="v2-st-row-desc">
-                已有项目目录默认保持只读；如需允许 Savalet 对某个项目内的笔记发起新建或修订，可在右侧「知识库」对应目录中单独开启。
+                {en ? "Project folders are read-only by default. To allow new notes or edits, enable writing for that folder in the library." : "已有项目目录默认保持只读；如需允许 Savalet 对某个项目内的笔记发起新建或修订，可在右侧「知识库」对应目录中单独开启。"}
               </div>
               {notesError ? (
                 <p className="v2-fb-error" role="alert">
@@ -2368,7 +2404,7 @@ export function StorageSettingsPanel({
             </>
           ) : (
             <div className="v2-st-row-desc">
-              服务器部署模式下不可远程修改宿主机本地笔记路径。
+              {en ? "The host’s notes folder cannot be changed remotely in server mode." : "服务器部署模式下不可远程修改宿主机本地笔记路径。"}
             </div>
           )}
         </section>
@@ -2378,11 +2414,11 @@ export function StorageSettingsPanel({
       <section className="v2-st-card">
         <div className="v2-st-card-top">
           <div>
-            <div className="v2-st-title">数据目录总占用</div>
+            <div className="v2-st-title">{en ? "Total storage" : "数据目录总占用"}</div>
             <div className="v2-st-sub">
               {overview
-                ? `${overview.sessions.total} 段对话（${overview.sessions.active} 活跃 · ${overview.sessions.archived} 已归档）· ${overview.sessions.messages_total} 条消息`
-                : "正在统计本机 Savalet 数据目录…"}
+                ? en ? `${overview.sessions.total} chats (${overview.sessions.active} active · ${overview.sessions.archived} archived) · ${overview.sessions.messages_total} messages` : `${overview.sessions.total} 段对话（${overview.sessions.active} 活跃 · ${overview.sessions.archived} 已归档）· ${overview.sessions.messages_total} 条消息`
+                : en ? "Checking local storage…" : "正在统计本机 Savalet 数据目录…"}
             </div>
           </div>
           <div className="v2-st-total-num">
@@ -2390,13 +2426,13 @@ export function StorageSettingsPanel({
           </div>
         </div>
 
-        <div className="v2-st-bar-wrap" aria-label="各存储模块空间占比">
+        <div className="v2-st-bar-wrap" aria-label={en ? "Storage by category" : "各存储模块空间占比"}>
           <svg
             className="v2-st-bar"
             viewBox="0 0 1000 10"
             preserveAspectRatio="none"
             role="img"
-            aria-label="存储空间分布条"
+            aria-label={en ? "Storage usage chart" : "存储空间分布条"}
           >
             <rect x="0" y="0" width="1000" height="10" rx="5" className="v2-st-bar-track" />
             {segments.map((seg) => (
@@ -2419,7 +2455,7 @@ export function StorageSettingsPanel({
               <span className={`v2-st-dot ${CATEGORY_SEG_CLASS[cat.id] ?? "seg-5"}`} />
               <span className="v2-st-legend-name">{cat.label}</span>
               <span className="v2-st-legend-val">
-                {formatBytes(cat.bytes)} · {cat.file_count} 文件
+                {formatBytes(cat.bytes)} · {cat.file_count}{en ? cat.file_count === 1 ? " file" : " files" : " 文件"}
               </span>
             </div>
           ))}
@@ -2429,13 +2465,13 @@ export function StorageSettingsPanel({
 
         <div className="v2-st-inline-row">
           <div>
-            <div className="v2-st-row-title">内存临时附件</div>
-            <div className="v2-st-row-desc">仅驻留当前会话内存，不写入工作区目录，重启自动清空</div>
+            <div className="v2-st-row-title">{en ? "Temporary attachments" : "内存临时附件"}</div>
+            <div className="v2-st-row-desc">{en ? "Held in memory until restart. No files are written to your workspace." : "仅驻留当前会话内存，不写入工作区目录，重启自动清空"}</div>
           </div>
           <div className="v2-st-row-right">
             <span className="v2-muted-mono">
               {overview
-                ? `${formatBytes(overview.attachments.memory_bytes)} · ${overview.attachments.active_count} 个`
+                ? en ? `${formatBytes(overview.attachments.memory_bytes)} · ${overview.attachments.active_count} attachments` : `${formatBytes(overview.attachments.memory_bytes)} · ${overview.attachments.active_count} 个`
                 : "—"}
             </span>
           </div>
@@ -2445,9 +2481,9 @@ export function StorageSettingsPanel({
 
         <div className="v2-st-inline-row">
           <div>
-            <div className="v2-st-row-title">重新统计</div>
+            <div className="v2-st-row-title">{en ? "Storage check" : "重新统计"}</div>
             <div className="v2-st-row-desc">
-              {overview ? `上次统计：${formatDateTime(overview.computed_at)}` : "等待统计完成"}
+              {overview ? en ? `Last checked ${formatDateTime(overview.computed_at, en)}` : `上次统计：${formatDateTime(overview.computed_at, en)}` : en ? "Waiting for storage details" : "等待统计完成"}
             </div>
           </div>
           <button
@@ -2457,7 +2493,7 @@ export function StorageSettingsPanel({
             onClick={() => void loadAll()}
           >
             <RefreshIcon width={13} height={13} />
-            <span>{loading ? "统计中…" : "重新统计"}</span>
+            <span>{loading ? en ? "Checking…" : "统计中…" : en ? "Refresh" : "重新统计"}</span>
           </button>
         </div>
       </section>
@@ -2465,8 +2501,8 @@ export function StorageSettingsPanel({
       {/* 占比最大的存储模块 */}
       <section className="v2-st-section">
         <div className="v2-st-section-head">
-          <h4>存储构成明细</h4>
-          <span className="v2-muted-hint">仅统计 Savalet 自有运行数据，不含用户工作区原文件</span>
+          <h4>{en ? "Storage details" : "存储构成明细"}</h4>
+          <span className="v2-muted-hint">{en ? "Only Savalet data is counted. Original workspace files are excluded." : "仅统计 Savalet 自有运行数据，不含用户工作区原文件"}</span>
         </div>
         <div className="v2-st-list-card">
           {sortedCategories.map((cat) => (
@@ -2489,16 +2525,16 @@ export function StorageSettingsPanel({
       <section className="v2-st-section" data-setting="archive" tabIndex={-1}>
         <div className="v2-st-section-head">
           <h4>
-            已归档的对话{archivedSessions.length > 0 ? `（${archivedSessions.length}）` : ""}
+            {en ? "Archived chats" : "已归档的对话"}{archivedSessions.length > 0 ? en ? ` (${archivedSessions.length})` : `（${archivedSessions.length}）` : ""}
           </h4>
-          <span className="v2-muted-hint">归档会话会从侧栏隐藏，可随时恢复或导出 Markdown</span>
+          <span className="v2-muted-hint">{en ? "Archived chats are hidden from the sidebar. Restore or export them as Markdown anytime." : "归档会话会从侧栏隐藏，可随时恢复或导出 Markdown"}</span>
         </div>
-        {loading || unavailable.includes("归档对话") ? (
-          <div className="v2-st-empty">{loading ? "读取中…" : "暂时无法读取归档对话。"}</div>
+        {loading || unavailable.includes("archive") ? (
+          <div className="v2-st-empty">{loading ? en ? "Loading…" : "读取中…" : en ? "Could not load archived chats." : "暂时无法读取归档对话。"}</div>
         ) : archivedSessions.length === 0 ? (
           <div className="v2-st-empty">
             <ArchiveIcon width={16} height={16} />
-            <span>暂无已归档对话。悬停左侧对话列表任意条目即可点击「归档」收纳历史记录。</span>
+            <span>{en ? "No archived chats. Hover over a chat in the sidebar and choose Archive to move it here." : "暂无已归档对话。悬停左侧对话列表任意条目即可点击「归档」收纳历史记录。"}</span>
           </div>
         ) : (
           <div className="v2-st-list-card">
@@ -2509,8 +2545,8 @@ export function StorageSettingsPanel({
                   <div className="v2-st-archive-meta">
                     <div className="v2-st-archive-title">{item.title}</div>
                     <div className="v2-st-archive-sub">
-                      {item.turn_count} 轮 · {item.message_count} 条消息 · 更新于{" "}
-                      {formatDateTime(item.updated_at)}
+                      {en ? `${item.turn_count} turns · ${item.message_count} messages · Updated ` : `${item.turn_count} 轮 · ${item.message_count} 条消息 · 更新于 `}
+                      {formatDateTime(item.updated_at, en)}
                     </div>
                   </div>
                   <div className="v2-st-archive-actions">
@@ -2520,13 +2556,13 @@ export function StorageSettingsPanel({
                       disabled={busyAction !== null}
                       onClick={() => void handleRestoreSession(item)}
                     >
-                      恢复
+                      {en ? "Restore" : "恢复"}
                     </button>
                     <button
                       type="button"
                       className="v2-icon-btn"
-                      title="导出为 Markdown"
-                      aria-label={`导出 ${item.title}`}
+                      title={en ? "Export as Markdown" : "导出为 Markdown"}
+                      aria-label={en ? `Export ${item.title}` : `导出 ${item.title}`}
                       disabled={busyAction !== null}
                       onClick={() => void handleExportSession(item)}
                     >
@@ -2539,14 +2575,14 @@ export function StorageSettingsPanel({
                         disabled={busyAction !== null}
                         onClick={() => void handleDeleteArchived(item)}
                       >
-                        确认删除
+                        {en ? "Confirm deletion" : "确认删除"}
                       </button>
                     ) : (
                       <button
                         type="button"
                         className="v2-icon-btn danger"
-                        title="永久删除"
-                        aria-label={`删除 ${item.title}`}
+                        title={en ? "Delete permanently" : "永久删除"}
+                        aria-label={en ? `Delete ${item.title}` : `删除 ${item.title}`}
                         disabled={busyAction !== null}
                         onClick={() => setConfirmDeleteId(item.session_id)}
                       >
@@ -2566,7 +2602,7 @@ export function StorageSettingsPanel({
       {/* 安全维护操作 */}
       <section className="v2-st-section">
         <div className="v2-st-section-head">
-          <h4>维护（保留原文件）</h4>
+          <h4>{en ? "Maintenance (original files kept)" : "维护（保留原文件）"}</h4>
         </div>
         <div className="v2-st-maint-row">
           <button
@@ -2575,7 +2611,7 @@ export function StorageSettingsPanel({
             disabled={busyAction !== null}
             onClick={() => void handleMaintenance("clear_attachments")}
           >
-            {busyAction === "clear_attachments" ? "清理中…" : "清理内存临时附件"}
+            {busyAction === "clear_attachments" ? en ? "Clearing…" : "清理中…" : en ? "Clear temporary attachments" : "清理内存临时附件"}
           </button>
           <button
             type="button"
@@ -2583,7 +2619,7 @@ export function StorageSettingsPanel({
             disabled={busyAction !== null}
             onClick={() => void handleMaintenance("prune_old_logs")}
           >
-            {busyAction === "prune_old_logs" ? "清理中…" : "清理过期历史日志（保留今日）"}
+            {busyAction === "prune_old_logs" ? en ? "Clearing…" : "清理中…" : en ? "Clear expired logs (keep today’s)" : "清理过期历史日志（保留今日）"}
           </button>
         </div>
       </section>

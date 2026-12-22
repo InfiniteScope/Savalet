@@ -19,6 +19,15 @@ const config = normalizeAppConfig({
 }, env);
 const server = await createSavaletServer({
   cwd: root, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: root,
+  // Exercise the real grant and usage paths without an external provider.
+  llm: {
+    async generate() {
+      return {
+        text: JSON.stringify({ items: [] }),
+        usage: { model_calls: 1, model_tier: "fast", input_tokens: 120, output_tokens: 8, cached_tokens: 0, latency_ms: 1 },
+      };
+    },
+  },
   services: { profile_user: createUserProfileService({ storage_path: profile }) },
 });
 await server.listen(0, "127.0.0.1");

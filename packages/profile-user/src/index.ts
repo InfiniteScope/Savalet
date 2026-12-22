@@ -316,3 +316,5 @@ export {
 } from "./lifecycle.ts";
 
 export { isLesson, matchesLesson, parseLesson, projectStatement } from "./lessons.ts";
+export { reviewHistory, type ReviewMemory, type ReviewStats } from "./history-review.ts";
+export { historyWindow, type HistoryMode, historyDigest } from "./history-window.ts";

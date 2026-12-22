@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
@@ -11,6 +12,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { createMockSavaletdClient } from "@savalet/contracts";
+import type { LlmGateway, PromptEnvelope } from "@savalet/llm-gateway";
 import { createSavaletServer, normalizeAppConfig } from "./index.ts";
 import { localSuggestions } from "./agent-learning.ts";
 import { profileQueue } from "./profile-scheduler.ts";
@@ -19,7 +21,7 @@ const path = "/api/admin/agent-learning";
 const token = "local-test-learning-only";
 const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
 
-async function fixture(t: TestContext, history_host?: (ids: readonly string[]) => void) {
+async function fixture(t: TestContext, history_host?: (ids: readonly string[]) => void, llm?: LlmGateway) {
   const home = mkdtempSync(join(tmpdir(), "savalet-learning-"));
   const data = join(home, "data");
   const env = { SAVALET_OWNER_TOKEN: token, SAVALET_HOME: home };
@@ -29,7 +31,7 @@ async function fixture(t: TestContext, history_host?: (ids: readonly string[]) =
     local_admin: { enabled: true, allow_loopback_without_token: false },
   }, env);
   const start = async () => {
-    const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home, history_host });
+    const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home, history_host, llm });
     await server.listen(0, "127.0.0.1");
     return server;
   };
@@ -79,6 +81,191 @@ function codexFile(home: string, d = new Date()) {
 const header = { type: "session_meta", payload: { source: "cli" } };
 const event = (message: string, time = Date.now()) => ({
   timestamp: new Date(time).toISOString(), type: "event_msg", payload: { type: "user_message", message },
+});
+
+const habit = "我通常先按花期分组再整理花圃。";
+const codexGrant = (state: any) => state.clients.find(c => c.client === "codex");
+function modeRequest(state: any, mode = "deep") {
+  return { action: "set_mode", client: "codex", mode, model_id: state.model.id, since: codexGrant(state).since };
+}
+
+async function modelFixture(t: TestContext, beforeReply?: (signal?: AbortSignal) => Promise<void>) {
+  const calls: PromptEnvelope[] = [];
+  const f = await fixture(t, () => {}, {
+    async generate(prompt, budget, options) {
+      calls.push(prompt);
+      await beforeReply?.(options?.signal);
+      return {
+        text: JSON.stringify({ items: [{ kind: "explicit", topic: "整理花圃", axis: "分组方式",
+          choice: "先按花期分组", ids: ["m1"], quote: "先按花期分组" }] }),
+        usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 123, output_tokens: 34, cached_tokens: 0, latency_ms: 1 },
+      };
+    },
+  });
+  return Object.assign(f, { calls });
+}
+
+test("model review needs local owner confirmation for this reader, model and history range", async t => {
+  const f = await modelFixture(t);
+  const time = Date.now() - 60000;
+  const log = codexFile(f.home);
+  jsonl(log, [header, event(habit, time), event("我通常用 test@example.org 订阅简报。", time + 1)]);
+  jsonl(join(dirname(log), "rollout-refused.jsonl"), [
+    header, event("我通常把地图按比例尺归类。", time), event("不要记录这段对话。", time + 1),
+  ]);
+  jsonl(join(f.home, ".claude", "projects", "project", "x.jsonl"), [
+    { timestamp: new Date(time).toISOString(), type: "user", message: { role: "user", content: "我通常先筛选唱片再整理书架。" } },
+  ]);
+  await f.set("claude", true, true);
+  await f.set("workbuddy", true);
+  const initial = await f.set("codex", true);
+  const grant = modeRequest(initial, "hybrid");
+  assert.match(grant.model_id, /^[a-f0-9]{64}$/);
+  assert.equal(codexGrant(initial).mode, "local");
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  const request = { method: "POST", body: JSON.stringify(grant) };
+  assert.equal((await fetch(f.base + path, request)).status, 403);
+  assert.equal((await fetch(f.base + path, { ...request, headers: { ...headers, "X-Forwarded-Host": "remote" } })).status, 403);
+  for (const body of [{ ...grant, since: undefined }, { ...grant, model_id: undefined }, { ...grant, mode: "other" }]) {
+    assert.equal((await f.post(body)).status, 400);
+  }
+  for (const body of [{ ...grant, model_id: "f".repeat(64) }, { ...grant, since: grant.since - 1 },
+    { ...grant, client: "dsh" }, { ...grant, client: "workbuddy", since: initial.clients.find(c => c.client === "workbuddy").since }]) {
+    assert.equal((await f.post(body)).status, 409);
+  }
+  assert.equal(codexGrant(await f.state()).mode, "local");
+  assert.equal((await f.post(grant)).status, 200);
+  const confirmed = await f.idle();
+  assert.equal(codexGrant(confirmed).mode, "hybrid");
+  assert.equal(confirmed.clients.find(c => c.client === "claude").mode, "local");
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  await f.idle();
+  assert.deepEqual(f.calls, []);
+
+  const scope = { mode: grant.mode, model_id: grant.model_id };
+  for (const stale of [{}, { ...scope, mode: "deep" }, { ...scope, model_id: "f".repeat(64) }]) {
+    assert.equal((await f.post({ action: "backfill", client: "codex", ...stale })).status, 400);
+    assert.equal((await f.post({ action: "deep_read_codex", ...stale })).status, 403);
+  }
+  assert.equal((await f.post({ action: "backfill", client: "codex", ...scope })).status, 200);
+  const extended = await f.idle();
+  assert.ok(codexGrant(extended).since < grant.since);
+  assert.equal(codexGrant(extended).pending_messages, 1);
+  assert.equal((await f.post(grant)).status, 409);
+  assert.deepEqual(f.calls, []);
+  assert.equal((await f.post({ action: "deep_read_codex", ...scope })).status, 200);
+  const reviewed = await f.idle();
+  assert.equal(f.calls.length, 1);
+  assert.match(JSON.stringify(f.calls), /先按花期分组/);
+  assert.doesNotMatch(JSON.stringify(f.calls), /唱片|比例尺|订阅简报|example\.org|rollout|\.jsonl/);
+  assert.deepEqual(reviewed.usage, { month: new Date().toISOString().slice(0, 7), requests: 1,
+    input_tokens: 123, output_tokens: 34, analyzed: 1, suggestions: 1 });
+  const drafts = await f.entries();
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].status, "draft");
+  assert.equal(drafts[0].evidence.source_session_id, "agent:codex");
+  assert.equal(drafts[0].value, "整理花圃时，先按花期分组。");
+  const cursor = join(f.data, "agent-review-codex.json");
+  assert.doesNotMatch(JSON.stringify(reviewed) + readFileSync(cursor, "utf8"), /花期|花圃|唱片|rollout/);
+  await f.restart();
+  await f.idle();
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  const restarted = await f.idle();
+  assert.equal(codexGrant(restarted).mode, "hybrid");
+  assert.deepEqual(restarted.usage, reviewed.usage);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(await f.entries(), drafts);
+  assert.equal((await f.post({ action: "set_mode", client: "codex", mode: "local" })).status, 200);
+  assert.equal(codexGrant(await f.idle()).mode, "local");
+  assert.equal(existsSync(cursor), false);
+});
+
+test("a changed model pauses review until confirmed and failed requests can retry the same messages", async t => {
+  let offline = true;
+  const f = await modelFixture(t, async () => { if (offline) throw Error("offline"); });
+  jsonl(codexFile(f.home), [header, event(habit)]);
+  const grant = modeRequest(await f.set("codex", true, true));
+  assert.equal((await f.post(grant)).status, 200);
+  await f.idle();
+  const file = join(f.data, "agent-learning.json");
+  const grants = JSON.parse(readFileSync(file, "utf8"));
+  grants.codex.review.model_id = "a".repeat(64);
+  writeFileSync(file, JSON.stringify(grants));
+  await f.restart();
+  assert.equal(codexGrant(await f.idle()).model_changed, true);
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  assert.equal(codexGrant(await f.idle()).model_error, "unavailable");
+  assert.deepEqual(f.calls, []);
+  assert.equal((await f.post(grant)).status, 200);
+  assert.equal(codexGrant(await f.idle()).model_changed, false);
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  const failed = await f.idle();
+  assert.equal(codexGrant(failed).model_error, "unavailable");
+  assert.equal(failed.usage.requests, 1);
+  assert.equal(failed.usage.analyzed, 0);
+  offline = false;
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  const retried = await f.idle();
+  assert.equal(codexGrant(retried).model_error, undefined);
+  assert.equal(retried.usage.requests, 2);
+  assert.equal(retried.usage.analyzed, 1);
+  assert.equal(retried.usage.suggestions, 1);
+  assert.equal(f.calls.length, 2);
+});
+
+test("manual model scans return while busy and revoking a reader discards even a late reply", { timeout: 10000 }, async t => {
+  const started = Promise.withResolvers<AbortSignal | undefined>();
+  const release = Promise.withResolvers<void>();
+  t.signal.addEventListener("abort", () => release.resolve(), { once: true });
+  const f = await modelFixture(t, async signal => { started.resolve(signal); await release.promise; });
+  jsonl(codexFile(f.home), [header, event(habit)]);
+  const grant = modeRequest(await f.set("codex", true, true));
+  assert.equal((await f.post(grant)).status, 200);
+  await f.idle();
+  try {
+    const response = await f.post({ action: "scan" });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as any).running, true);
+    const signal = await started.promise;
+    assert.equal(signal?.aborted, false);
+    assert.equal((await f.post({ action: "scan" })).status, 409);
+    assert.equal((await f.post({ action: "configure", client: "codex", enabled: false, recent: false })).status, 200);
+    assert.equal(signal?.aborted, true);
+  } finally { release.resolve(); }
+  const status = await f.idle();
+  assert.equal(codexGrant(status).enabled, false);
+  assert.equal(f.calls.length, 1);
+  assert.equal(status.usage.suggestions, 0);
+  assert.deepEqual(await f.entries(), []);
+  assert.equal(existsSync(join(f.data, "agent-review-codex.json")), false);
+  assert.equal(codexGrant(await f.set("codex", true, true)).mode, "local");
+});
+
+test("failed mode persistence leaves the local grant in place and allows retry", async t => {
+  const f = await modelFixture(t);
+  jsonl(codexFile(f.home), [header, event(habit)]);
+  const grant = modeRequest(await f.set("codex", true, true));
+  const file = join(f.data, "agent-learning.json");
+  const original = readFileSync(file, "utf8");
+  // Keep the grant readable while simulating failure of the final atomic replacement.
+  const rename = fs.renameSync;
+  const blocked = t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === file) throw Error("locked");
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await f.post(grant)).status, 500);
+  } finally {
+    blocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(file, "utf8"), original);
+  assert.equal(codexGrant(await f.idle()).mode, "local");
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  assert.deepEqual(f.calls, []);
+  assert.equal((await f.post(grant)).status, 200);
+  assert.equal(codexGrant(await f.idle()).mode, "deep");
 });
 
 test("the seven-day default survives restarts and applies only at explicit history opt-in", async t => {

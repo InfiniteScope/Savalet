@@ -263,6 +263,208 @@ def check_desktop_navigation(page, origin, t):
     expect(page.locator(".v2-composer-input")).to_be_focused()
 
 
+def check_learning_modes(page, origin, t, restarted):
+    url = origin + LEARNING
+    panel = page.locator(".agent-learning")
+    card = panel.locator(".agent-learning-client").filter(has_text="OpenCode")
+    picker = card.locator(".agent-learning-picker")
+    local, smart, deep = [picker.locator("button").nth(i) for i in range(3)]
+    dialog = page.locator("dialog.sv-removal[open]")
+    submit = dialog.locator("button").last
+    state = card.locator(".agent-learning-policy [role=status]")
+
+    def read():
+        return page.request.get(url).json()
+
+    def source(status, client="opencode"):
+        return next(item for item in status["clients"] if item["client"] == client)
+
+    def selected(button, mode):
+        expect(button).to_have_attribute("aria-pressed", "true")
+        status = read()
+        assert source(status).get("mode", "local") == mode
+        assert source(status, "codex").get("mode", "local") == "local"
+
+    expect(panel.locator(".agent-learning-picker")).to_have_count(2)
+    expect(panel.locator(".agent-learning-model")).to_contain_text("test.local")
+    if restarted:
+        selected(deep, "deep")
+
+        def fail_reset(route):
+            if route.request.method != "POST":
+                return route.fallback()
+            assert route.request.post_data_json == dict(action="set_mode", client="opencode", mode="local")
+            route.fulfill(status=500, json={"error": "TEST_LOCAL_SAVE_FAILURE"})
+
+        page.route(url, fail_reset)
+        local.click()
+        retry = state.get_by_role("button", name=t("重试", "Retry"))
+        expect(retry).to_be_visible()
+        selected(deep, "deep")
+        page.unroute(url, fail_reset)
+        retry.click()
+        expect(state).to_have_text(t("已保存", "Saved"))
+        selected(local, "local")
+        expect(dialog).to_have_count(0)
+        # Disabling a client must forget its grant even if recent history is enabled.
+        smart.click()
+        submit.click()
+        selected(smart, "hybrid")
+        toggle = card.get_by_role("switch")
+        toggle.click()
+        expect(picker).to_have_count(0)
+        assert not source(read())["enabled"]
+        toggle.click()
+        selected(local, "local")
+        return
+
+    selected(local, "local")
+    assert not (read().get("usage") or {}).get("requests")
+    page.set_viewport_size({"width": 730, "height": 740})
+    assert picker.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+    smart.press("Enter")
+    for detail in ("OpenCode", "test-model", "test.local", t("脱敏", "sanitized"), t("计费", "charge")):
+        expect(dialog).to_contain_text(detail)
+    page.keyboard.press("Escape")
+    expect(smart).to_be_focused()
+    selected(local, "local")
+
+    # Delay a failed write. No second change can slip past the prompt or the pending save.
+    pending = []
+
+    def hold_mode(route):
+        if route.request.method == "POST" and route.request.post_data_json["action"] == "set_mode":
+            pending.append(route)
+        else:
+            route.fallback()
+
+    page.route(url, hold_mode)
+    smart.click()
+    submit.click()
+    expect(state).to_have_text(t("保存中…", "Saving…"))
+    expect(deep).to_be_disabled()
+    expect(local).to_be_disabled()
+    failed = pending.pop()
+    before = read()
+    assert failed.request.post_data_json == dict(action="set_mode", client="opencode", mode="hybrid",
+                                                 model_id=before["model"]["id"], since=source(before)["since"])
+    failed.fulfill(status=500, json={"error": "TEST_MODE_SAVE_FAILURE"})
+    selected(local, "local")
+    state.get_by_role("button", name=t("重试", "Retry")).click()
+    expect(dialog).to_contain_text("test.local")
+    submit.click()
+    expect(state).to_have_text(t("保存中…", "Saving…"))
+    assert len(pending) == 1
+    pending.pop().continue_()
+    expect(state).to_have_text(t("已保存", "Saved"))
+    selected(smart, "hybrid")
+
+    deep.click()
+    expect(dialog).to_contain_text(t("更多", "more eligible"))
+    dialog.locator("button").first.click()
+    selected(smart, "hybrid")
+    page.set_viewport_size({"width": 1390, "height": 948})
+    deep.click()
+    submit.click()
+    expect(state).to_have_text(t("保存中…", "Saving…"))
+    # Remount before the grant is committed. Its initial read must wait for the write.
+    page.locator(".v2-modal-tab").filter(has_text=t("安全与权限", "Security")).first.click()
+    page.locator(".v2-modal-tab").filter(has_text=t("跨端接入", "Interop")).first.click()
+    panel.locator("summary").first.click()
+    expect(picker).to_have_count(0)
+    pending.pop().continue_()
+    page.unroute(url, hold_mode)
+    selected(deep, "deep")
+    panel.get_by_role("button", name=t("立即整理", "Check now")).click()
+    usage = panel.locator(".agent-learning-usage")
+    usage.locator("summary").click()
+    expect(usage).to_contain_text(t("已分析", "Messages analyzed"))
+    expect(panel.locator(".agent-learning-footer button").last).to_be_enabled(timeout=10000)
+    total = read()["usage"]
+    assert total["requests"] > 0 and total["analyzed"] > 0
+    expect(usage.locator("summary")).to_contain_text(f'{total["input_tokens"] + total["output_tokens"]:,} tokens')
+
+    # Simulate provider changes and outages. Capture expansion requests without writing grants.
+    fixture = read()
+    source(fixture, "cursor").update(enabled=True)
+    expansions = []
+
+    def simulate(route):
+        if route.request.method == "POST":
+            expansions.append(route.request.post_data_json)
+        route.fulfill(json=fixture)
+
+    def refresh():
+        panel.locator(".agent-learning-modes button").last.click()
+        expect(panel.locator(".agent-learning-picker")).to_have_count(0)
+        panel.locator(".agent-learning-modes button").first.click()
+
+    page.route(url, simulate)
+    source(fixture).update(model_changed=True)
+    fixture["model"] = dict(id="other-model", label="other", host="changed.local")
+    refresh()
+    expect(card).to_contain_text(t("发送已暂停", "Sending paused"))
+    deep.click()
+    expect(dialog).to_contain_text("changed.local")
+    fixture["model"].update(id="replacement", label="replacement-model")
+    expect(dialog).to_have_count(0, timeout=6500)
+    expect(state).to_contain_text(t("确认已取消", "Confirmation canceled"))
+    state.get_by_role("button", name=t("重试", "Retry")).click()
+    expect(dialog).to_contain_text("replacement-model")
+    page.keyboard.press("Escape")
+    fixture["running"] = True
+    source(fixture).update(model_changed=False, pending_messages=7, model_error="unavailable")
+    source(fixture, "codex").update(mode="hybrid", can_backfill=True, stats=dict(sessions=1, messages=1, limited=True))
+    refresh()
+    expect(card).to_contain_text(t("模型暂不可用", "Model unavailable"))
+    expect(card).to_contain_text(t("7 条发言等待", "Queued for model review · 7"))
+    expect(local).to_be_enabled()
+    expect(card.get_by_role("switch")).to_be_enabled()
+    expect(panel.locator(".agent-learning-footer button").last).to_be_disabled()
+    codex = panel.locator(".agent-learning-client").filter(has_text="Codex")
+    extra = codex.get_by_role("button", name=t("补读近 7 天", "Read the last 7 days"))
+    longer = codex.locator(".agent-history-deep button")
+    fixture["running"] = False
+    refresh()
+    expect(panel.locator(".agent-learning-footer button").last).to_be_enabled()
+    codex.locator(".agent-history-deep summary").click()
+    expect(codex.locator(".agent-history-deep")).to_contain_text("changed.local")
+    longer.click()
+    extra.click()
+    expect(codex.locator(".agent-history-confirm")).to_contain_text("changed.local")
+    codex.locator(".agent-history-confirm button").last.click()
+    expect(extra).to_be_enabled()
+    assert expansions == [
+        dict(action="deep_read_codex", mode="hybrid", model_id="replacement"),
+        dict(action="backfill", client="codex", mode="hybrid", model_id="replacement"),
+    ]
+    extra.click()
+    source(fixture, "codex").update(model_changed=True)
+    expect(extra).to_be_disabled(timeout=6500)
+    expect(codex.locator(".agent-history-confirm")).to_have_count(0)
+    expect(longer).to_be_disabled()
+    expect(codex).to_contain_text(t("如需补读", "To read more"))
+    source(fixture).update(model_error="rejected", pending_messages=0)
+    refresh()
+    expect(card).to_contain_text(t("证据不足", "insufficient evidence"))
+    expect(card.locator(".agent-learning-policy .agent-learning-alert")).to_have_count(0)
+    fixture.pop("model")
+    source(fixture, "codex").update(model_changed=False)
+    refresh()
+    expect(smart).to_be_disabled()
+    expect(deep).to_be_disabled()
+    expect(local).to_be_enabled()
+    expect(extra).to_be_disabled()
+    expect(longer).to_be_disabled()
+    panel.locator(".agent-learning-modes button").last.click()
+    expect(panel.locator(".agent-learning-client").filter(has_text="Cursor").get_by_role("switch")).to_be_checked()
+    expect(panel.locator(".agent-learning-picker")).to_have_count(0)
+    page.unroute(url, simulate)
+    panel.locator(".agent-learning-modes button").first.click()
+    expect(smart).to_be_enabled()
+    selected(deep, "deep")
+
+
 def check(browser, lang, theme, home, restarted):
     t = lambda zh, en: zh if lang == "zh" else en
     errors, events = [], []
@@ -288,6 +490,8 @@ def check(browser, lang, theme, home, restarted):
                                                next=None, installable=False, issue=None, received=0, total=None))
             if req.url == origin + LEARNING and req.method == "POST":
                 events.append(req.post_data_json["action"])
+                if events[-1] in ("backfill", "deep_read_codex"):
+                    assert "mode" not in req.post_data_json and "model_id" not in req.post_data_json
                 if len(events) == 1 and events[0] == "set_recent_default":
                     return route.fulfill(status=500, json={"error": "TEST_SAVE_FAILURE"})
             route.continue_()
@@ -351,6 +555,7 @@ def check(browser, lang, theme, home, restarted):
             expect(other).to_contain_text(t("3 条发言", "3 user messages"), timeout=10000)
             expect(other).to_contain_text(t("去重后 2 条发言", "2 distinct messages"))
             expect(other).to_contain_text(t("1 条待审建议", "1 new suggestion"))
+        check_learning_modes(page, origin, t, restarted)
         panel.get_by_role("button", name=t("查看待审建议", "Review suggestions")).click()
         expect(page.locator("#prof-tab-draft")).to_have_attribute("aria-selected", "true")
         expect(page.locator("#prof-tab-draft .prof-tab-count")).to_have_text("4")

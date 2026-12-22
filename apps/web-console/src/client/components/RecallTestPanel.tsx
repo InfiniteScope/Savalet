@@ -11,7 +11,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
-  ApiError,
   runRecallTest,
   saveRagSettings,
   updateKnowledgePartition,
@@ -25,6 +24,7 @@ import type {
   RecallTestResponse,
   SearchMode,
 } from "../lib/types.ts";
+import { modelDiagnostic, modelError } from "../lib/model-services.ts";
 import { SearchIcon } from "./icons.tsx";
 import { RecallMissNotebook } from "./RecallMissNotebook.tsx";
 
@@ -38,6 +38,7 @@ interface RecallHistoryItem {
 }
 
 export interface RecallTestPanelProps {
+  en: boolean;
   partitions: KnowledgePartitionInfo[];
   ragSettings: RagSettingsSnapshot | null;
   modelRegistry: ModelRegistrySnapshot | null;
@@ -48,27 +49,30 @@ export interface RecallTestPanelProps {
   onNotify?: (message: string) => void;
 }
 
-const MODE_LABELS: Record<SearchMode, string> = {
-  hybrid: "混合检索",
-  lexical: "纯词法",
-  vector: "纯向量",
-};
+function scopeLabel(value: string, en: boolean): string {
+  if (!en) return value;
+  if (value === "全部默认检索范围") return "Default search scope";
+  return value.replace(/^分区 · /, "Partition · ").replace(/^目录 · /, "Folder · ");
+}
 
 function formatScoreValue(value: number | null | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "-";
   return value.toFixed(3);
 }
 
-function buildCitationMarkdown(hit: RecallTestHit): string {
+function buildCitationMarkdown(hit: RecallTestHit, en: boolean): string {
   const path = hit.locator.path || hit.source_id || hit.doc_id;
   const start = hit.locator.start_line;
   const end = hit.locator.end_line;
   const lineRange = typeof start === "number" ? ` L${start}${typeof end === "number" ? `-${end}` : ""}` : "";
   const heading = hit.heading ? ` · ${hit.heading}` : "";
-  return `> ${hit.text.replace(/\n/g, "\n> ")}\n\n来源：${hit.title}${heading}（\`${path}${lineRange}\` · \`${hit.evidence_id}\`）`;
+  const reference = `\`${path}${lineRange}\` · \`${hit.evidence_id}\``;
+  const source = en ? `Source · ${hit.title}${heading} (${reference})` : `来源：${hit.title}${heading}（${reference}）`;
+  return `> ${hit.text.replace(/\n/g, "\n> ")}\n\n${source}`;
 }
 
-function RecallHitCard({ hit, rank }: { hit: RecallTestHit; rank: number }) {
+function RecallHitCard({ en, hit, rank }: { en: boolean; hit: RecallTestHit; rank: number }) {
+  const tr = (zh: string, english: string) => en ? english : zh;
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -85,14 +89,14 @@ function RecallHitCard({ hit, rank }: { hit: RecallTestHit; rank: number }) {
     hasAdjacent &&
     typeof hit.context_start_line === "number" &&
     typeof hit.context_end_line === "number"
-      ? `扩展 L${hit.context_start_line}-${hit.context_end_line}`
+      ? `${tr("扩展", "Context")} L${hit.context_start_line}-${hit.context_end_line}`
       : "";
 
   const bd = hit.score_breakdown;
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(buildCitationMarkdown(hit));
+      await navigator.clipboard.writeText(buildCitationMarkdown(hit, en));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -126,7 +130,7 @@ function RecallHitCard({ hit, rank }: { hit: RecallTestHit; rank: number }) {
         </div>
         <div className="v2-rt-hit-actions">
           <button type="button" className="v2-btn-quiet" onClick={() => void handleCopy()}>
-            {copied ? "已复制" : "复制引用"}
+            {copied ? tr("已复制", "Copied") : tr("复制引用", "Copy citation")}
           </button>
           <button
             type="button"
@@ -134,7 +138,7 @@ function RecallHitCard({ hit, rank }: { hit: RecallTestHit; rank: number }) {
             onClick={() => setExpanded((v) => !v)}
             aria-expanded={expanded}
           >
-            {expanded ? "收起" : hasAdjacent ? "展开含相邻块" : "展开全文"}
+            {expanded ? tr("收起", "Collapse") : hasAdjacent ? tr("展开含相邻块", "Show context") : tr("展开全文", "Show full text")}
           </button>
         </div>
       </div>
@@ -142,20 +146,20 @@ function RecallHitCard({ hit, rank }: { hit: RecallTestHit; rank: number }) {
       <div className="v2-rt-score-row">
         {bd?.rerank_score !== undefined ? (
           <span className="v2-rt-score-chip rerank">
-            重排 {Math.round(bd.rerank_score * 100)}% ({bd.rerank_score.toFixed(3)})
+            {tr("重排", "Rerank")} {Math.round(bd.rerank_score * 100)}% ({bd.rerank_score.toFixed(3)})
           </span>
         ) : null}
         <span className={bd?.rerank_score === undefined ? "v2-rt-score-chip primary" : "v2-rt-score-chip"}>
-          融合 {formatScoreValue(bd?.fused_score ?? hit.score)}
+          {tr("融合", "Fused")} {formatScoreValue(bd?.fused_score ?? hit.score)}
         </span>
         {bd?.lexical_rank !== undefined ? (
-          <span className="v2-rt-score-chip">词法 #{bd.lexical_rank}</span>
+          <span className="v2-rt-score-chip">{tr("词法", "Lexical")} #{bd.lexical_rank}</span>
         ) : null}
         {bd?.vector_score !== undefined ? (
-          <span className="v2-rt-score-chip">向量 {bd.vector_score.toFixed(3)}</span>
+          <span className="v2-rt-score-chip">{tr("向量", "Vector")} {bd.vector_score.toFixed(3)}</span>
         ) : null}
         {bd?.quality_weight !== undefined && bd.quality_weight < 0.99 ? (
-          <span className="v2-rt-score-chip warn">降权 ×{bd.quality_weight.toFixed(2)}</span>
+          <span className="v2-rt-score-chip warn">{tr("降权", "Weight")} ×{bd.quality_weight.toFixed(2)}</span>
         ) : null}
       </div>
 
@@ -164,19 +168,19 @@ function RecallHitCard({ hit, rank }: { hit: RecallTestHit; rank: number }) {
           <div className="v2-rt-context-stack">
             {hit.context_before ? (
               <div className="v2-rt-ctx-block adjacent">
-                <div className="v2-rt-ctx-label">相邻前文</div>
+                <div className="v2-rt-ctx-label">{tr("相邻前文", "Preceding text")}</div>
                 <pre className="v2-rt-pre">{hit.context_before}</pre>
               </div>
             ) : null}
             <div className="v2-rt-ctx-block anchor">
               <div className="v2-rt-ctx-label">
-                命中主块 {lineSpan ? `(${lineSpan})` : ""}
+                {tr("命中主块", "Matched chunk")} {lineSpan ? `(${lineSpan})` : ""}
               </div>
               <pre className="v2-rt-pre">{hit.text}</pre>
             </div>
             {hit.context_after ? (
               <div className="v2-rt-ctx-block adjacent">
-                <div className="v2-rt-ctx-label">相邻后文</div>
+                <div className="v2-rt-ctx-label">{tr("相邻后文", "Following text")}</div>
                 <pre className="v2-rt-pre">{hit.context_after}</pre>
               </div>
             ) : null}
@@ -190,6 +194,7 @@ function RecallHitCard({ hit, rank }: { hit: RecallTestHit; rank: number }) {
 }
 
 export function RecallTestPanel({
+  en,
   partitions,
   ragSettings,
   modelRegistry,
@@ -199,6 +204,12 @@ export function RecallTestPanel({
   onPartitionUpdated,
   onNotify,
 }: RecallTestPanelProps) {
+  const tr = (zh: string, english: string) => en ? english : zh;
+  const modeLabels: Record<SearchMode, string> = {
+    hybrid: tr("混合检索", "Hybrid"),
+    lexical: tr("纯词法", "Lexical"),
+    vector: tr("纯向量", "Vector"),
+  };
   const [scopeKey, setScopeKey] = useState<string>(initialPartitionId ? `pt:${initialPartitionId}` : "all");
   const [query, setQuery] = useState("");
   const [history, setHistory] = useState<RecallHistoryItem[]>([]);
@@ -291,13 +302,7 @@ export function RecallTestPanel({
       ].slice(0, MAX_HISTORY);
       setHistory(nextHistory);
     } catch (err) {
-      const msg =
-        err instanceof ApiError
-          ? err.detail || `召回测试失败（HTTP ${err.status}）`
-          : err instanceof Error
-            ? err.message
-            : "召回测试失败";
-      setError(msg);
+      setError(modelError(en, err, tr("召回测试失败", "Recall test failed. Try again.")));
     } finally {
       setRunning(false);
     }
@@ -328,15 +333,15 @@ export function RecallTestPanel({
         });
         await onPartitionUpdated?.();
         setParamsDirty(false);
-        onNotify?.(`已将本次检索参数应用到分区「${selectedPartition.name}」`);
+        onNotify?.(tr(`已将本次检索参数应用到分区「${selectedPartition.name}」`, `Applied retrieval settings to “${selectedPartition.name}”`));
       } else {
         const res = await saveRagSettings({ retrieval: testParams });
         onRagSettingsUpdated?.(res.settings);
         setParamsDirty(false);
-        onNotify?.(res.index_synced ? "已将本次检索参数保存为全局默认设置" : "已保存为全局默认设置，索引服务尚未确认同步。");
+        onNotify?.(res.index_synced ? tr("已将本次检索参数保存为全局默认设置", "Retrieval settings saved as global defaults.") : tr("已保存为全局默认设置，索引服务尚未确认同步。", "Global defaults saved. The index service has yet to confirm the change."));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "应用参数失败");
+      setError(modelError(en, err, tr("应用参数失败", "Could not apply these settings. Try again.")));
     } finally {
       setApplying(false);
     }
@@ -354,15 +359,15 @@ export function RecallTestPanel({
       <form className="v2-rt-bar" onSubmit={handleSubmit}>
         <select
           className="v2-mc-select v2-rt-scope-select"
-          aria-label="选择召回测试范围"
+          aria-label={tr("选择召回测试范围", "Recall test scope")}
           value={scopeKey}
           onChange={(event) => setScopeKey(event.target.value)}
         >
-          {missingPartition && <option disabled value={scopeKey}>分区不可用，请重新选择</option>}
-          <option value="all">全部默认检索范围</option>
+          {missingPartition && <option disabled value={scopeKey}>{tr("分区不可用，请重新选择", "Partition unavailable. Choose another.")}</option>}
+          <option value="all">{tr("全部默认检索范围", "Default search scope")}</option>
           {partitions.map((pt) => (
             <option key={pt.id} value={`pt:${pt.id}`}>
-              分区：{pt.name} ({pt.indexed_count}/{pt.file_count})
+              {tr("分区：", "Partition · ")}{pt.name} ({pt.indexed_count}/{pt.file_count})
             </option>
           ))}
         </select>
@@ -378,25 +383,25 @@ export function RecallTestPanel({
             onFocus={() => {
               if (history.length > 0) setShowHistory(true);
             }}
-            placeholder="输入测试问题或关键词，验证召回排序与相邻上下文拼接…"
-            aria-label="召回测试查询词"
+            placeholder={tr("输入测试问题或关键词，验证召回排序与相邻上下文拼接…", "Enter a question or keywords…")}
+            aria-label={tr("召回测试查询词", "Recall test query")}
           />
           {history.length > 0 ? (
             <button
               type="button"
               className="v2-rt-hist-btn"
               onClick={() => setShowHistory((v) => !v)}
-              title="最近测试记录"
-              aria-label="展开最近测试记录"
+              title={tr("最近测试记录", "Recent tests")}
+              aria-label={tr("展开最近测试记录", "Show recent tests")}
             >
-              历史
+              {tr("历史", "History")}
             </button>
           ) : null}
 
           {showHistory && history.length > 0 ? (
-            <div className="v2-rt-hist-pop" role="listbox" aria-label="历史召回查询">
+            <div className="v2-rt-hist-pop" role="listbox" aria-label={tr("历史召回查询", "Recent recall queries")}>
               <div className="v2-rt-hist-head">
-                <span>最近测试（{history.length}）</span>
+                <span>{tr(`最近测试（${history.length}）`, `Recent tests (${history.length})`)}</span>
                 <button
                   type="button"
                   className="v2-rt-hist-clear"
@@ -405,7 +410,7 @@ export function RecallTestPanel({
                     setShowHistory(false);
                   }}
                 >
-                  清空
+                  {tr("清空", "Clear")}
                 </button>
               </div>
               {history.map((item) => (
@@ -423,7 +428,7 @@ export function RecallTestPanel({
                   <button
                     type="button"
                     className="v2-rt-hist-del"
-                    aria-label="删除该历史"
+                    aria-label={tr("删除该历史", "Remove from history")}
                     onClick={() => {
                       const next = history.filter((h) => h.id !== item.id);
                       setHistory(next);
@@ -442,11 +447,11 @@ export function RecallTestPanel({
           className="v2-mc-primary"
           disabled={running || missingPartition || query.trim().length === 0}
         >
-          {running ? "检索中…" : "执行测试"}
+          {running ? tr("检索中…", "Searching…") : tr("执行测试", "Run test")}
         </button>
       </form>
 
-      <RecallMissNotebook onUseQuery={(missedQuery) => {
+      <RecallMissNotebook en={en} onUseQuery={(missedQuery) => {
         setQuery(missedQuery);
         queryInputRef.current?.focus();
         setShowHistory(false);
@@ -454,20 +459,20 @@ export function RecallTestPanel({
 
       <div className="v2-rt-toolbar">
         <div className="v2-rt-summary-chips">
-          <span className="v2-rt-tag">{MODE_LABELS[testParams.search_mode]}</span>
+          <span className="v2-rt-tag">{modeLabels[testParams.search_mode]}</span>
           <span className="v2-rt-tag">Top-K {testParams.top_k}</span>
           <span className="v2-rt-tag">
-            相邻块 {testParams.adjacent_chunks === 0 ? "关" : `±${testParams.adjacent_chunks}`}
+            {tr("相邻块", "Adjacent chunks")} {testParams.adjacent_chunks === 0 ? tr("关", "off") : `±${testParams.adjacent_chunks}`}
           </span>
-          <span className="v2-rt-tag">向量权重 {testParams.rrf_vector_weight.toFixed(1)}</span>
+          <span className="v2-rt-tag">{tr("向量权重", "Vector weight")} {testParams.rrf_vector_weight.toFixed(1)}</span>
           <span className="v2-rt-tag">
-            重排 {rerankConfigured && testParams.rerank_enabled ? "开" : "关"}
+            {tr("重排", "Reranking")} {rerankConfigured && testParams.rerank_enabled ? tr("开", "on") : tr("关", "off")}
           </span>
         </div>
         <div className="v2-rt-toolbar-actions">
           {onOpenRagParams ? (
             <button type="button" className="v2-btn-quiet" onClick={onOpenRagParams}>
-              修改全局 RAG 参数
+              {tr("修改全局 RAG 参数", "Edit global RAG settings")}
             </button>
           ) : null}
           <button
@@ -475,7 +480,7 @@ export function RecallTestPanel({
             className={showParams ? "v2-btn-quiet active" : "v2-btn-quiet"}
             onClick={() => setShowParams((v) => !v)}
           >
-            {showParams ? "收起临时试调" : "本次临时试调"}
+            {showParams ? tr("收起临时试调", "Hide test settings") : tr("本次临时试调", "Test settings")}
           </button>
           {paramsDirty && !missingPartition ? (
             <button
@@ -485,10 +490,10 @@ export function RecallTestPanel({
               onClick={() => void handleApplyParams()}
             >
               {applying
-                ? "保存中…"
+                ? tr("保存中…", "Saving…")
                 : selectedPartition
-                  ? `应用到「${selectedPartition.name}」`
-                  : "应用为全局默认"}
+                  ? tr(`应用到「${selectedPartition.name}」`, `Apply to “${selectedPartition.name}”`)
+                  : tr("应用为全局默认", "Apply as global defaults")}
             </button>
           ) : null}
         </div>
@@ -497,24 +502,24 @@ export function RecallTestPanel({
       {showParams ? (
         <div className="v2-rt-params-card">
           <div className="v2-rt-params-note">
-            此处仅用于本次召回测试的临时对比，不会改动日常问答设置；调优满意后可点击上方「应用」写入，或在「RAG 参数」子签统一配置。
+            {tr("此处仅用于本次召回测试的临时对比，不会改动日常问答设置；调优满意后可点击上方「应用」写入，或在「RAG 参数」子签统一配置。", "Changes apply only to this test. Use Apply to save them for the selected partition or as global defaults. You can also edit global defaults under RAG settings.")}
           </div>
           <div className="v2-rt-params-grid">
             <label className="v2-mc-field">
-              <span className="v2-mc-label">检索模式</span>
+              <span className="v2-mc-label">{tr("检索模式", "Search mode")}</span>
               <select
                 className="v2-mc-select"
                 value={testParams.search_mode}
                 onChange={(e) => patchParam("search_mode", e.target.value as SearchMode)}
               >
-                <option value="hybrid">混合检索（词法 + 向量）</option>
-                <option value="lexical">纯词法（FTS5）</option>
-                <option value="vector">纯语义向量</option>
+                <option value="hybrid">{tr("混合检索（词法 + 向量）", "Hybrid (lexical + vector)")}</option>
+                <option value="lexical">{tr("纯词法（FTS5）", "Lexical only (FTS5)")}</option>
+                <option value="vector">{tr("纯语义向量", "Vector only")}</option>
               </select>
             </label>
 
             <label className="v2-mc-field">
-              <span className="v2-mc-label">Top-K（{testParams.top_k}）</span>
+              <span className="v2-mc-label">{tr(`Top-K（${testParams.top_k}）`, `Top-K (${testParams.top_k})`)}</span>
               <input
                 type="range"
                 className="v2-rag-range"
@@ -528,7 +533,8 @@ export function RecallTestPanel({
 
             <label className="v2-mc-field">
               <span className="v2-mc-label">
-                相邻分块拼接（{testParams.adjacent_chunks === 0 ? "关闭" : `±${testParams.adjacent_chunks}`}）
+                {tr(`相邻分块拼接（${testParams.adjacent_chunks === 0 ? "关闭" : `±${testParams.adjacent_chunks}`}）`,
+                  `Adjacent chunks (${testParams.adjacent_chunks === 0 ? "off" : `±${testParams.adjacent_chunks}`})`)}
               </span>
               <input
                 type="range"
@@ -542,7 +548,7 @@ export function RecallTestPanel({
             </label>
 
             <label className="v2-mc-field">
-              <span className="v2-mc-label">向量权重（{testParams.rrf_vector_weight.toFixed(1)}）</span>
+              <span className="v2-mc-label">{tr(`向量权重（${testParams.rrf_vector_weight.toFixed(1)}）`, `Vector weight (${testParams.rrf_vector_weight.toFixed(1)})`)}</span>
               <input
                 type="range"
                 className="v2-rag-range"
@@ -555,7 +561,7 @@ export function RecallTestPanel({
             </label>
 
             <label className="v2-mc-field">
-              <span className="v2-mc-label">向量最低相似度（{testParams.vector_min_score.toFixed(2)}）</span>
+              <span className="v2-mc-label">{tr(`向量最低相似度（${testParams.vector_min_score.toFixed(2)}）`, `Minimum vector similarity (${testParams.vector_min_score.toFixed(2)})`)}</span>
               <input
                 type="range"
                 className="v2-rag-range"
@@ -569,7 +575,8 @@ export function RecallTestPanel({
 
             <label className="v2-mc-field">
               <span className="v2-mc-label">
-                单文档最多命中块（{testParams.max_chunks_per_doc === 0 ? "不限" : testParams.max_chunks_per_doc}）
+                {tr(`单文档最多命中块（${testParams.max_chunks_per_doc === 0 ? "不限" : testParams.max_chunks_per_doc}）`,
+                  `Chunks per document (${testParams.max_chunks_per_doc || "unlimited"})`)}
               </span>
               <input
                 type="range"
@@ -593,8 +600,8 @@ export function RecallTestPanel({
               />
               <span>
                 {rerankConfigured
-                  ? `启用重排模型（${modelRegistry?.rerank?.model_id}）`
-                  : modelRegistry?.rerank?.verified ? "重排模型已暂停" : "重排模型未配置（可切到「重排模型」子标签配置）"}
+                  ? tr(`启用重排模型（${modelRegistry?.rerank?.model_id}）`, `Enable reranker (${modelRegistry?.rerank?.model_id})`)
+                  : modelRegistry?.rerank?.verified ? tr("重排模型已暂停", "Reranker paused") : tr("重排模型未配置（可切到「重排模型」子标签配置）", "Set up a reranker in the Reranker tab.")}
               </span>
             </label>
             <button
@@ -605,7 +612,7 @@ export function RecallTestPanel({
                 setParamsDirty(false);
               }}
             >
-              还原当前生效值
+              {tr("还原当前生效值", "Restore saved values")}
             </button>
           </div>
         </div>
@@ -621,52 +628,53 @@ export function RecallTestPanel({
         <div className="v2-rt-results-wrap">
           {result.rerank.status === "degraded" ? (
             <div className="v2-mc-banner warn" role="status">
-              重排模型降级：{result.rerank.error_message || "服务暂不可用，本次已自动回退原始混合排序"}
+              {en ? `Reranking failed. Using the original ranking. ${modelDiagnostic(en, result.rerank)}`
+                : `重排模型降级：${result.rerank.error_message || "服务暂不可用，本次已自动回退原始混合排序"}`}
             </div>
           ) : null}
 
           <div className="v2-rt-diag-bar">
-            <span>范围：{result.scope_label}</span>
+            <span>{tr("范围：", "Scope · ")}{scopeLabel(result.scope_label, en)}</span>
             <span>·</span>
-            <span>命中 {result.hits.length} 条</span>
+            <span>{tr(`命中 ${result.hits.length} 条`, `Matches (${result.hits.length})`)}</span>
             <span>·</span>
-            <span>总耗时 {result.elapsed_ms}ms</span>
+            <span>{tr("总耗时", "Total")} {result.elapsed_ms}ms</span>
             <span>·</span>
             <span>
-              通道：{MODE_LABELS[result.diagnostics.effective_mode]}（词法 {result.diagnostics.lexical_hits} / 向量{" "}
-              {result.diagnostics.vector_hits}）
+              {modeLabels[result.diagnostics.effective_mode]} {tr(`（词法 ${result.diagnostics.lexical_hits} / 向量 ${result.diagnostics.vector_hits}）`,
+                `(lexical ${result.diagnostics.lexical_hits} / vector ${result.diagnostics.vector_hits})`)}
             </span>
             {result.rerank.status === "applied" ? (
               <>
                 <span>·</span>
                 <span className="v2-rt-diag-ok">
-                  已重排（{result.rerank.model} · {result.rerank.elapsed_ms ?? 0}ms）
+                  {tr("已重排", "Reranked")} ({result.rerank.model} · {result.rerank.elapsed_ms ?? 0}ms)
                 </span>
               </>
             ) : null}
             {result.hits.length > 0 ? (
               <>
                 <span>·</span>
-                <span>最高分 {formatScoreValue(topScore)}</span>
+                <span>{tr("最高分", "Top score")} {formatScoreValue(topScore)}</span>
               </>
             ) : null}
           </div>
 
           {result.hits.length === 0 ? (
             <div className="v2-mc-empty-box">
-              未检索到匹配片段。可以尝试调低「向量最低相似度」、切换检索模式或更换关键词重试。
+              {tr("未检索到匹配片段。可以尝试调低「向量最低相似度」、切换检索模式或更换关键词重试。", "No matching chunks. Try a lower minimum vector similarity, a different search mode or other keywords.")}
             </div>
           ) : (
             <div className="v2-rt-hit-list">
               {result.hits.map((hit, idx) => (
-                <RecallHitCard key={`${hit.evidence_id}-${idx}`} hit={hit} rank={idx + 1} />
+                <RecallHitCard en={en} key={`${hit.evidence_id}-${idx}`} hit={hit} rank={idx + 1} />
               ))}
             </div>
           )}
         </div>
       ) : (
         <div className="v2-mc-empty-box">
-          输入任意问题即可直接测试当前 Embedding、Rerank 与检索参数的真实召回质量（0 次大语言模型调用），并可逐条展开检查相邻分块拼接效果。
+          {tr("输入任意问题即可直接测试当前 Embedding、Rerank 与检索参数的真实召回质量（0 次大语言模型调用），并可逐条展开检查相邻分块拼接效果。", "Enter a question to test current embedding, reranking and retrieval settings without calling a chat model. Expand any result to inspect the surrounding text.")}
         </div>
       )}
     </div>

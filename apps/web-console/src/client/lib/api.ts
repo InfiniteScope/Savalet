@@ -2283,21 +2283,35 @@ export async function deleteAnnotation(
 // ---------- 一键本机 Agent 无损接入向导（D025 · 仅本地版） ----------
 
 export type LearningClient = import("@savalet/contracts/agent-clients").LearningClient;
+type HistorySource = import("@savalet/contracts/agent-clients").HistorySource;
+export type LearningMode = "local" | "hybrid" | "deep";
+type ModelReview = { mode: "hybrid" | "deep"; model_id: string };
+type ReadScope = ModelReview | { mode?: never; model_id?: never };
 export type LearningAction =
   | { action: "configure"; client: LearningClient; enabled: boolean; recent: boolean }
-  | { action: "backfill"; client: LearningClient }
-  | { action: "deep_read_codex" }
+  | ({ action: "backfill"; client: HistorySource } & ReadScope)
+  | { action: "set_mode"; client: HistorySource; mode: "local" }
+  | ({ action: "set_mode"; client: HistorySource; since: number } & ModelReview)
+  | ({ action: "deep_read_codex" } & ReadScope)
   | { action: "set_recent_default"; recent: boolean }
   | { action: "scan" };
 export interface AgentLearningStatus {
   available: boolean;
   running: boolean;
   recent_default: boolean;
+  model?: { id: string; label: string; host: string };
+  usage?: {
+    month: string; requests: number; input_tokens: number; output_tokens: number; analyzed: number; suggestions: number;
+  };
   clients: Array<{
     client: LearningClient;
     enabled: boolean;
     since?: number;
     can_backfill?: boolean;
+    mode?: LearningMode;
+    model_changed?: boolean;
+    model_error?: "unavailable" | "invalid" | "limited" | "rejected";
+    pending_messages?: number;
     stats?: { sessions: number; messages: number; limited: boolean; invalid?: true; deferred?: number; distinct_messages?: number };
     candidates?: number;
     unchanged?: boolean;
@@ -2310,16 +2324,16 @@ export interface AgentLearningStatus {
 
 // Settings can be closed and reopened before the save returns. A fresh view
 // must read the committed value even when no client is enabled (no polling).
-let historyDefaultSave: Promise<AgentLearningStatus> | undefined;
+let learningSave: Promise<AgentLearningStatus> | undefined;
 export async function agentLearningApi(action?: LearningAction) {
-  if (historyDefaultSave) await historyDefaultSave.catch(() => undefined);
-  const savingDefault = action?.action === "set_recent_default";
+  while (learningSave) await learningSave.catch(() => undefined);
+  const saving = action?.action === "set_recent_default" || action?.action === "set_mode";
   const response = requestJson<AgentLearningStatus>("/api/admin/agent-learning",
-    action ? { method: "POST", body: JSON.stringify(action), keepalive: savingDefault } : {});
-  if (!savingDefault) return response;
-  historyDefaultSave = response;
+    action ? { method: "POST", body: JSON.stringify(action), keepalive: saving } : {});
+  if (!saving) return response;
+  learningSave = response;
   try { return await response; }
-  finally { historyDefaultSave = undefined; }
+  finally { learningSave = undefined; }
 }
 
 export async function detectLocalAgentsApi(command = ""): Promise<{

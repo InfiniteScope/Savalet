@@ -19,24 +19,24 @@ const fields = [
 ] as const;
 
 const models = [
-  ["llm", "大语言模型", "Language models", "llm api key apikey 密钥 模型目录 添加模型 模型连接 接口 服务商 路由 提供商 Ollama DeepSeek Claude Gemini Anthropic OpenAI"],
-  ["embedding", "向量模型", "Embedding", "embedding 嵌入 索引 重建 关键词 本地哈希 维度"],
-  ["rerank", "重排模型", "Rerank", "rerank 排序"],
-  ["rag", "RAG 参数", "RAG settings", "rag 分块 检索 top-k 父子块 语义匹配偏好 偏好向量 embedding parent child"],
+  ["llm", "大语言模型", "Chat models", "language models llm api key apikey provider connection routing 密钥 模型目录 添加模型 模型连接 接口 服务商 路由 提供商 Ollama DeepSeek Claude Gemini Anthropic OpenAI"],
+  ["embedding", "向量模型", "Embeddings", "embedding vector index keyword search local hashing dimensions 嵌入 索引 重建 关键词 本地哈希 维度"],
+  ["rerank", "重排模型", "Reranker", "rerank 排序"],
+  ["rag", "RAG 参数", "RAG settings", "rag 分块 检索 top-k 父子块 语义匹配偏好 偏好向量 embedding parent child retrieval chunking parser mineru semantic preferences"],
   ["recall", "召回测试", "Recall test", "recall test"],
 ] as const;
 
 const interop = [
-  ["local", "本机接入", "Local agents", "MCP CLI 本机接入 本机 Agent 一键接入 自动接入 扫描 检测 重扫 重新扫描 复制接入提示词 OpenCode Codex DSH Claude Code Kimi Code WorkBuddy Qoder ZCode CodeBuddy Marvis 马维斯 Copilot Kiro preferences scan connect"],
+  ["local", "本机接入", "Local clients", "MCP CLI 本机接入 本机 Agent 一键接入 自动接入 扫描 检测 重扫 重新扫描 复制接入提示词 本机记录 智能 深度 补读 近 7 天 新消息事件 OpenCode Codex DSH Claude Code Kimi Code WorkBuddy Qoder ZCode CodeBuddy Marvis 马维斯 Copilot Kiro agents preferences scan connect local history learning smart deep new prompts"],
   ["pack", "导出简报", "Export brief", "静态 上下文 镜像 画像 场景 偏好 分区 context pack markdown"],
   ["manual", "手动配置", "Manual setup", "cli skill mcp stdio http 配置 示例 命令"],
 ] as const;
 
 const panels = [
-  ["instructions", "persona", "对话风格", "Reply style", "性格 回答风格 语气 语言 persona style tone"],
+  ["instructions", "persona", "对话风格", "Response style", "性格 回答风格 语气 语言 引用密度 persona reply style tone response language citation density"],
   ["instructions", "prompt", "全局自定义指令", "Custom instructions", "提示词 system prompt AGENTS.md Claude.md"],
   ["orchestration", "compaction", "上下文压缩", "Context compaction", "上下文窗口 自动压缩 阈值 Token 长对话 checkpoint context length"],
-  ["orchestration", "budget", "任务执行与推理预算", "Task limits", "步骤 工具步数 超时 推理强度 温度 token timeout temperature budget steps"],
+  ["orchestration", "budget", "任务执行与推理预算", "Task limits and reasoning", "步骤 工具步数 超时 推理强度 温度 token timeout temperature budget steps reasoning effort"],
   ["storage", "archive", "已归档的对话", "Archived chats", "历史对话 聊天记录 归档 找回 恢复 会话 还原 导出 history restore archive"],
   ["storage", "locations", "当前数据位置", "Data locations", "数据目录 路径 数据在哪 本地存储 空间 用量 location directory path disk"],
   ["storage", "notes", "默认笔记目录", "Notes folder", "本地笔记 目录 笔记库 文件夹 写入 保存位置 notes folder"],

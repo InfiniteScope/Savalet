@@ -1,4 +1,5 @@
 import type { DiscoverModelsResult, LlmProtocol } from "./types.ts";
+import { ApiError } from "./api.ts";
 
 export type Kind = "llm" | "embedding" | "rerank";
 export interface Provider {
@@ -53,4 +54,67 @@ export function serviceSelection(kind: Kind, baseUrl: string | null, protocol: P
 
 export function singleModel(result: DiscoverModelsResult): string | undefined {
   return result.models.length === 1 && !result.others?.length ? result.models[0] : undefined;
+}
+
+// Keep provider IDs and saved names stable across language changes. Only label known presets.
+const providerLabels = new Map([
+  ["通义千问 · 百炼", "Qwen · Model Studio"],
+  ["智谱 GLM", "Zhipu GLM"],
+  ["Ollama 本地", "Ollama (local)"],
+  ["本地重排服务", "Local reranker"],
+  ["本地哈希", "Local hashing"],
+  ["本地哈希向量", "Local hashing"],
+  ["仅关键词检索", "Keyword search only"],
+  ["自定义提供商", "Custom provider"],
+  ["自定义向量模型", "Custom embedding model"],
+  ["OpenAI 兼容", "OpenAI-compatible"],
+  ["Anthropic 兼容", "Anthropic-compatible"],
+  ["Gemini 兼容", "Gemini-compatible"],
+]);
+
+export function providerLabel(name: string, en: boolean): string {
+  return en ? providerLabels.get(name) ?? name : name;
+}
+
+// The directory API currently returns warning text without a machine-readable reason.
+export function directoryWarning(message: string, en: boolean): string {
+  if (!en || !/\p{Script=Han}/u.test(message)) return message;
+  if (message.includes("访问权限")) return "Check the API key and model access permissions.";
+  if (message.includes("超时")) return "The model list timed out. Retry or enter a model ID.";
+  if (message.includes("部分目录")) return "Showing a partial list. You can also enter a model ID.";
+  const status = message.match(/HTTP \d{3}/)?.[0];
+  if (status) return `No model list returned (${status}). Enter a model ID manually.`;
+  return "Could not load the full list. Check the service URL and API key or enter a model ID.";
+}
+
+const errorLabels = new Map([
+  ["API_KEY_REQUIRED", "Enter an API key for this service."],
+  ["API_KEY_REQUIRED_ON_ORIGIN_CHANGE", "The service address or protocol changed. Enter the API key for the new service."],
+  ["INVALID_DIMENSIONS", "Enter a whole number from 1 to 8192 for the vector dimensions."],
+  ["INVALID_URL", "Enter an HTTP or HTTPS service URL without a username or password."],
+  ["INVALID_MODEL_ID", "Enter a model ID."],
+  ["MODEL_NOT_FOUND", "Model not found. Reopen settings and select another model."],
+  ["MODEL_NOT_VERIFIED", "Test the connection before enabling this model."],
+  ["RERANK_NOT_VERIFIED", "Test the reranker before enabling it."],
+  ["EMBEDDING_TEST_STALE", "The vector dimensions changed. Test the connection again."],
+  ["TIMEOUT", "The request timed out. Try again."],
+  ["INVALID_RESPONSE", "The service returned an invalid response. Check the model and protocol."],
+  ["NETWORK_ERROR", "Could not connect. Check the service URL and try again."],
+  ["UPSTREAM_ERROR", "The model request failed. Check the service URL, model ID and API key."],
+]);
+
+export function modelDiagnostic(en: boolean, result: { error_code?: string; error_message?: string }): string {
+  const { error_code: code, error_message: message } = result;
+  if (!en) return message || code || "请求失败";
+  if (message && !/\p{Script=Han}/u.test(message)) return message;
+  return code ? errorLabels.get(code) ?? `Request failed (${code}).` : "Request failed. Try again.";
+}
+
+export function modelError(en: boolean, error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    if (!en) return error.detail || `${fallback}（HTTP ${error.status} · ${error.code}）`;
+    if (error.detail && !/\p{Script=Han}/u.test(error.detail)) return error.detail;
+    return errorLabels.get(error.code) ?? `${fallback} (HTTP ${error.status} · ${error.code})`;
+  }
+  return error instanceof Error && (!en || !/\p{Script=Han}/u.test(error.message)) ? error.message : fallback;
 }

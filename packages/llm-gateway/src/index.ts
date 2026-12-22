@@ -88,6 +88,8 @@ export interface GatewayRequestOptions {
   tool_choice?: "auto" | "none";
   temperature?: number;
   reasoning_effort?: ReasoningEffort;
+  /** Only for bounded extraction requests on the official DeepSeek API. */
+  disable_thinking?: boolean;
   signal?: AbortSignal;
   /** 传入后启用真实 SSE 流式输出，逐块回调思考过程与正文。 */
   onDelta?: (chunk: GatewayStreamDelta) => void;
@@ -1025,7 +1027,9 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       requestBody.stream_options = { include_usage: true };
     }
     const effort = options.reasoning_effort;
-    if (effort && effort !== "auto" && this.config.model_capabilities?.[model]?.reasoning === true) {
+    if (options.disable_thinking && new URL(this.endpoint).origin === "https://api.deepseek.com") {
+      requestBody.thinking = { type: "disabled" };
+    } else if (effort && effort !== "auto" && this.config.model_capabilities?.[model]?.reasoning === true) {
       requestBody.reasoning_effort = effort;
     }
     const temperature = options.temperature ?? this.config.temperature;

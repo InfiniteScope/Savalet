@@ -19,6 +19,12 @@
 .agent-learning-clients { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(232px, 41%)), 1fr)); gap: 6px; }
 .agent-learning-client, .agent-learning-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .agent-learning-client { padding: 9px 12px; border-radius: 8px; background: var(--bg-panel); font-weight: 550; }
+.agent-learning-client:has(.agent-learning-policy) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-content: start;
+  row-gap: 6px;
+}
 .agent-learning-client small { display: block; margin-top: 3px; font-size: 12px; font-weight: 400; color: var(--ink-muted); }
 .agent-learning-client > div { min-width: 0; overflow-wrap: anywhere; }
 .agent-learning-client .agent-learning-alert { color: var(--accent-amber); }
@@ -35,6 +41,32 @@
 .agent-learning-modes button[aria-pressed="true"] { color: var(--ink-primary); background: var(--bg-surface); font-weight: 600; }
 .agent-learning-modes span { margin-inline-start: 6px; font-variant-numeric: tabular-nums; color: var(--accent-teal); }
 .agent-learning-client > div { margin-inline-end: auto; }
+.agent-learning-model strong { color: var(--ink-secondary); font-weight: 550; }
+.agent-learning .agent-learning-usage { margin: 0 0 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.agent-learning-usage summary { padding: 4px 0; }
+.agent-learning-client > :is(.agent-learning-policy, .agent-learning-read) { margin: 0; grid-column: 1 / -1; font-size: 12px; font-weight: 450; }
+.agent-learning-read > small:first-child { margin-top: 0; }
+.agent-learning-picker { display: flex; padding: 3px; gap: 2px; border-radius: 8px; background: var(--bg-surface-soft); }
+.agent-learning-picker button {
+  flex: 1;
+  padding: 5px 2px;
+  cursor: pointer;
+  font: inherit;
+  color: var(--ink-secondary);
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+.agent-learning-picker button:hover:enabled { background: var(--bg-hover); }
+.agent-learning-picker button[aria-pressed=true] {
+  color: var(--accent-teal);
+  background: var(--bg-surface);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+.agent-learning-picker button:disabled { cursor: not-allowed; opacity: .55; }
+.agent-learning-policy [role=status]:not(:empty) { margin-top: 4px; color: var(--accent-teal); }
+.agent-learning-policy .agent-history-extend { padding-top: 0; }
 .agent-hook-config { color: var(--accent-teal); font-size: 12px; }
 .agent-hook-config:hover { text-decoration: underline; }
 .agent-hook-preview { padding: 10px; margin-top: 8px; border: 1px solid var(--line-strong); border-radius: 9px; min-width: 0; }

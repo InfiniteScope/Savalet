@@ -1153,7 +1153,7 @@ export function SettingsModal({
                       className={language === "zh" ? "v2-seg-pill active" : "v2-seg-pill"}
                       onClick={() => onLanguageChange("zh")}
                     >
-                      简体中文
+                      {en ? "Simplified Chinese" : "简体中文"}
                     </button>
                     <button
                       type="button"
@@ -1258,6 +1258,7 @@ export function SettingsModal({
             {/* ---------- 7. 跨端接入 ---------- */}
             {resolvedTab === "interop" && canManage ? (
               <InteropSettingsPanel
+                en={en}
                 {...(onReviewSuggestions ? { onReviewSuggestions: () => leavePanel(() => {
                   closeSettings();
                   onReviewSuggestions();
@@ -1423,7 +1424,7 @@ export function SettingsModal({
             {/* ---------- 10. 诊断日志 ---------- */}
             {resolvedTab === "logs" && canManage ? (
               <div className="v2-settings-pane">
-                <LogsPanel canManage={canManage} />
+                <LogsPanel en={en} canManage={canManage} />
               </div>
             ) : null}
 
@@ -1458,7 +1459,7 @@ export function SettingsModal({
                     <SavaletMark framed width={54} height={54} />
                   </div>
                   <div className="v2-about-head">
-                    <h4>Savalet · 知侍</h4>
+                    <h4>{en ? "Savalet" : "Savalet · 知侍"}</h4>
                     <p>
                       {language === "en" ? "Your local library, conversations and preferences." : "在本机管理知识库、对话和偏好，按需分享给外部 Agent。"}
                     </p>

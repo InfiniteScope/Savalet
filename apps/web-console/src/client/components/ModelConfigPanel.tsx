@@ -11,10 +11,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import { ModelDirectory, ServicePicker } from "./ModelDirectory.tsx";
 import type { UiLanguage } from "../lib/theme.ts";
-import { findService, sameService } from "../lib/model-services.ts";
+import { findService, modelDiagnostic, modelError, providerLabel, sameService } from "../lib/model-services.ts";
 import { composerModel } from "../lib/composer-choices.ts";
 import {
-  ApiError,
   clearRerankModel,
   deleteLlmModel,
 
@@ -60,20 +59,6 @@ export interface ModelConfigPanelProps {
   onNotify?: (message: string) => void;
 }
 
-
-const PROTOCOL_LABEL: Record<LlmProtocol, string> = {
-  openai: "OpenAI 兼容",
-  anthropic: "Anthropic",
-  gemini: "Google Gemini",
-};
-
-function formatApiError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.detail || `${fallback}（HTTP ${err.status} · ${err.code}）`;
-  }
-  return err instanceof Error ? err.message : fallback;
-}
-
 export function ModelConfigPanel({
   registry,
   language,
@@ -89,6 +74,14 @@ export function ModelConfigPanel({
   initialRecallPartitionId = null,
   onNotify,
 }: ModelConfigPanelProps) {
+  const en = language === "en";
+  const tr = (zh: string, english: string) => en ? english : zh;
+  const protocolLabels: Record<LlmProtocol, string> = {
+    openai: tr("OpenAI 兼容", "OpenAI-compatible"),
+    anthropic: "Anthropic",
+    gemini: "Google Gemini",
+  };
+
   // ---------- LLM 表单状态 ----------
   const [formOpen, setShowLlmForm] = useState<boolean | null>(null);
   const llmForm = useRef<HTMLDivElement>(null);
@@ -253,7 +246,7 @@ export function ModelConfigPanel({
       if (revision !== revisions.current.llm) return;
       setLlmTestResult(res);
     } catch (err) {
-      if (revision === revisions.current.llm) setLlmFormError(formatApiError(err, "模型连接测试异常"));
+      if (revision === revisions.current.llm) setLlmFormError(modelError(en, err, tr("模型连接测试异常", "Could not test the connection.")));
     } finally {
       if (revision === revisions.current.llm) setTestingLlm(false);
     }
@@ -261,7 +254,7 @@ export function ModelConfigPanel({
 
   const handleSaveLlm = async () => {
     if (!llmTestResult?.ok || !llmTestResult.test_token) {
-      setLlmFormError("请先点击「测试连接」并确保测试通过后再保存。");
+      setLlmFormError(tr("请先点击「测试连接」并确保测试通过后再保存。", "Test the connection successfully before saving."));
       return;
     }
     setSavingLlm(true);
@@ -284,12 +277,12 @@ export function ModelConfigPanel({
         test_token: llmTestResult.test_token,
       });
       onRegistryUpdated(res.registry);
-      onNotify?.(`已验证并保存模型「${res.model.display_name}」`);
+      onNotify?.(tr(`已验证并保存模型「${res.model.display_name}」`, `Verified and saved “${res.model.display_name}”`));
       setShowLlmForm(false);
       resetLlmForm();
     } catch (err) {
       invalidateLlmTest();
-      setLlmFormError(formatApiError(err, "保存模型失败"));
+      setLlmFormError(modelError(en, err, tr("保存模型失败", "Could not save the model. Test again and retry.")));
     } finally {
       setSavingLlm(false);
     }
@@ -305,9 +298,9 @@ export function ModelConfigPanel({
         setShowLlmForm(false);
         resetLlmForm();
       }
-      onNotify?.(`已移除模型「${model.display_name}」`);
+      onNotify?.(tr(`已移除模型「${model.display_name}」`, `Removed “${model.display_name}”`));
     } catch (err) {
-      setRegistryError(formatApiError(err, "删除模型失败"));
+      setRegistryError(modelError(en, err, tr("删除模型失败", "Could not remove the model.")));
     } finally {
       setRoutingBusy(false);
     }
@@ -324,9 +317,9 @@ export function ModelConfigPanel({
     try {
       const res = await updateModelRouting(patch);
       onRegistryUpdated(res.registry);
-      onNotify?.("智能路由配置已生效");
+      onNotify?.(tr("智能路由配置已生效", "Model routing updated"));
     } catch (err) {
-      setRegistryError(formatApiError(err, "更新智能路由失败"));
+      setRegistryError(modelError(en, err, tr("更新智能路由失败", "Could not update model routing.")));
     } finally {
       setRoutingBusy(false);
     }
@@ -357,7 +350,7 @@ export function ModelConfigPanel({
         setEmbedDimensions(String(res.dimensions));
       }
     } catch (err) {
-      if (revision === revisions.current.embed) setEmbedFormError(formatApiError(err, "Embedding 测试异常"));
+      if (revision === revisions.current.embed) setEmbedFormError(modelError(en, err, tr("Embedding 测试异常", "Could not test the embedding model.")));
     } finally {
       if (revision === revisions.current.embed) setTestingEmbed(false);
     }
@@ -365,7 +358,7 @@ export function ModelConfigPanel({
 
   const handleSaveEmbedding = async () => {
     if (!validDimension || (!localIndex && (!embedTestResult?.ok || !embedTestResult.test_token))) {
-      setEmbedFormError("请检查维度并先测试向量连接。");
+      setEmbedFormError(tr("请检查维度并先测试向量连接。", "Check the dimensions and test the embedding model before saving."));
       return;
     }
     setSavingEmbed(true);
@@ -379,12 +372,12 @@ export function ModelConfigPanel({
       onRegistryUpdated(res.registry);
       setEmbedApiKey("");
       setEmbedTestResult(null);
-      onNotify?.(!res.applied ? "配置已保存，数据服务尚未确认。请重启 Savalet 后核对。"
-        : res.embedding.protocol === "disabled" ? "已切换为仅关键词检索"
-        : res.changed ? "向量配置已应用。旧索引保留，未自动重建。" : "向量配置已应用");
+      onNotify?.(!res.applied ? tr("配置已保存，数据服务尚未确认。请重启 Savalet 后核对。", "Settings saved. Restart Savalet to check whether the data service applied them.")
+        : res.embedding.protocol === "disabled" ? tr("已切换为仅关键词检索", "Switched to keyword search only")
+        : res.changed ? tr("向量配置已应用。旧索引保留，未自动重建。", "Embedding settings applied. The existing index is unchanged. Rebuild it manually if needed.") : tr("向量配置已应用", "Embedding settings applied"));
     } catch (err) {
       invalidateEmbedTest();
-      setEmbedFormError(formatApiError(err, "保存 Embedding 失败"));
+      setEmbedFormError(modelError(en, err, tr("保存 Embedding 失败", "Could not save the embedding settings.")));
     } finally {
       setSavingEmbed(false);
     }
@@ -405,7 +398,7 @@ export function ModelConfigPanel({
       if (revision !== revisions.current.rerank) return;
       setRerankTestResult(res);
     } catch (err) {
-      if (revision === revisions.current.rerank) setRerankFormError(formatApiError(err, "重排接口测试异常"));
+      if (revision === revisions.current.rerank) setRerankFormError(modelError(en, err, tr("重排接口测试异常", "Could not test the reranker.")));
     } finally {
       if (revision === revisions.current.rerank) setTestingRerank(false);
     }
@@ -413,7 +406,7 @@ export function ModelConfigPanel({
 
   const handleSaveRerank = async () => {
     if (!rerankTestResult?.ok || !rerankTestResult.test_token) {
-      setRerankFormError("请先点击「1. 测试重排接口」并确保测试通过后再保存。");
+      setRerankFormError(tr("请先点击「1. 测试重排接口」并确保测试通过后再保存。", "Test the reranker successfully before saving."));
       return;
     }
     setSavingRerank(true);
@@ -430,10 +423,10 @@ export function ModelConfigPanel({
       onRegistryUpdated(res.registry);
       setRerankApiKey("");
       setRerankTestResult(null);
-      onNotify?.(`已验证并启用重排模型「${res.rerank.model_id}」`);
+      onNotify?.(tr(`已验证并启用重排模型「${res.rerank.model_id}」`, `Verified and enabled reranker “${res.rerank.model_id}”`));
     } catch (err) {
       invalidateRerankTest();
-      setRerankFormError(formatApiError(err, "保存重排模型失败"));
+      setRerankFormError(modelError(en, err, tr("保存重排模型失败", "Could not save the reranker. Test again and retry.")));
     } finally {
       setSavingRerank(false);
     }
@@ -445,9 +438,9 @@ export function ModelConfigPanel({
     try {
       const res = await saveRerankModel({ enabled: nextEnabled });
       onRegistryUpdated(res.registry);
-      onNotify?.(nextEnabled ? "已启用重排模型" : "已暂停重排模型");
+      onNotify?.(nextEnabled ? tr("已启用重排模型", "Reranker enabled") : tr("已暂停重排模型", "Reranker paused"));
     } catch (err) {
-      setRerankFormError(formatApiError(err, "切换重排状态失败"));
+      setRerankFormError(modelError(en, err, tr("切换重排状态失败", "Could not change the reranker status.")));
     } finally {
       setSavingRerank(false);
     }
@@ -461,17 +454,17 @@ export function ModelConfigPanel({
       onRegistryUpdated(res.registry);
       setRerankApiKey("");
       invalidateRerankTest();
-      onNotify?.("已清空重排模型配置");
+      onNotify?.(tr("已清空重排模型配置", "Reranker settings removed"));
     } catch (err) {
-      setRerankFormError(formatApiError(err, "清空重排配置失败"));
+      setRerankFormError(modelError(en, err, tr("清空重排配置失败", "Could not remove the reranker settings.")));
     } finally {
       setSavingRerank(false);
     }
   };
 
   const routes = registry?.routing.smart_routing_enabled
-    ? [["fast_model_id", "简单问答", registry.routing.fast_model_id], ["main_model_id", "复杂任务", registry.routing.main_model_id]] as const
-    : [["default_model_id", "默认模型", composerModel(registry?.routing)]] as const;
+    ? [["fast_model_id", tr("简单问答", "Simple questions"), registry.routing.fast_model_id], ["main_model_id", tr("复杂任务", "Complex tasks"), registry.routing.main_model_id]] as const
+    : [["default_model_id", tr("默认模型", "Default model"), composerModel(registry?.routing)]] as const;
   const editingProvider = registry?.providers.find(provider => provider.id === editingProviderId);
   const embeddingChanged = embedTestResult?.ok && (embedTestResult.changes_index ??
     (registry && (registry.embedding.model_id !== embedTestResult.model_id ||
@@ -492,7 +485,6 @@ export function ModelConfigPanel({
   const rerankDirty = rerankApiKey !== "" || rerankProviderName !== (rerank?.provider_name ?? "") ||
     rerankBaseUrl !== (rerank?.base_url ?? "") || rerankModelId !== (rerank?.model_id ?? "");
   const busy = routingBusy || savingLlm || savingEmbed || savingRerank;
-  const en = language === "en";
   const canSaveLlm = Boolean(llmTestResult?.ok && llmTestResult.test_token) && !savingLlm && !testingLlm;
   const canSaveEmbed =
     validDimension && (localIndex || Boolean(embedTestResult?.ok && embedTestResult.test_token)) &&
@@ -521,7 +513,7 @@ export function ModelConfigPanel({
           else void handleDeleteLlm(removing);
         }}
       />}
-      <div className="v2-mc-subtabs" role="tablist" aria-label="模型配置与召回验证分类"
+      <div className="v2-mc-subtabs" role="tablist" aria-label={tr("模型配置与召回验证分类", "Model and retrieval settings")}
         onKeyDown={event => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
           event.preventDefault();
@@ -533,12 +525,12 @@ export function ModelConfigPanel({
           tabs[next]?.click();
         }}>
         {([
-          ["llm", "大语言模型 (LLM)", "对话", verifiedModels.length],
-          ["embedding", "向量模型", "向量", registry?.embedding.protocol === "disabled" ? "关闭" :
-            registry?.embedding.dimensions ? `${registry.embedding.dimensions}d` : "未测"],
-          ["rerank", "重排模型", "重排", registry?.rerank?.verified ? registry.rerank.enabled ? "已启" : "暂停" : "未配"],
-          ["rag", "RAG 参数", "检索", `K=${ragSettings?.retrieval.top_k ?? "—"}`],
-          ["recall", "召回测试", "测试", null],
+          ["llm", tr("大语言模型 (LLM)", "Chat models"), tr("对话", "Chat"), verifiedModels.length],
+          ["embedding", tr("向量模型", "Embeddings"), tr("向量", "Embed"), registry?.embedding.protocol === "disabled" ? tr("关闭", "Off") :
+            registry?.embedding.dimensions ? `${registry.embedding.dimensions}d` : tr("未测", "Untested")],
+          ["rerank", tr("重排模型", "Reranker"), tr("重排", "Rerank"), registry?.rerank?.verified ? registry.rerank.enabled ? tr("已启", "On") : tr("暂停", "Paused") : tr("未配", "Unset")],
+          ["rag", tr("RAG 参数", "RAG settings"), tr("检索", "RAG"), `K=${ragSettings?.retrieval.top_k ?? "—"}`],
+          ["recall", tr("召回测试", "Recall test"), tr("测试", "Test"), null],
         ] as const).map(([key, title, short, count]) => (
           <button key={key} type="button" role="tab" aria-label={title} title={title}
             tabIndex={subTab === key ? 0 : -1} aria-selected={subTab === key}
@@ -556,18 +548,18 @@ export function ModelConfigPanel({
           {verifiedModels.length > 0 && <div className="v2-mc-card">
             <div className="v2-mc-card-head">
               <div>
-                <div className="v2-mc-card-title">按任务选择模型</div>
+                <div className="v2-mc-card-title">{tr("按任务选择模型", "Select models by task")}</div>
                 <div className="v2-mc-card-desc">
                   {registry?.routing.smart_routing_enabled
-                    ? "按问题复杂度自动选择模型。手动选定模型后，将关闭自动选择。"
-                    : "所有任务都使用默认模型。开启后可按任务复杂度自动选择。"}
+                    ? tr("按问题复杂度自动选择模型。手动选定模型后，将关闭自动选择。", "Savalet chooses a model based on task complexity. Picking a model manually turns off automatic selection.")
+                    : tr("所有任务都使用默认模型。开启后可按任务复杂度自动选择。", "All tasks use the default model. Turn this on to select models by task complexity.")}
                 </div>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={Boolean(registry?.routing.smart_routing_enabled)}
-                aria-label="开启按任务选择模型"
+                aria-label={tr("开启按任务选择模型", "Select models by task")}
                 className={registry?.routing.smart_routing_enabled ? "v2-switch on" : "v2-switch"}
                 disabled={routingBusy}
                 onClick={() =>
@@ -591,7 +583,7 @@ export function ModelConfigPanel({
                     onChange={event => void handleUpdateRouting({ [field]: event.target.value })}
                   >
                     {verifiedModels.map(model => (
-                      <option key={model.id} value={model.id}>{model.provider_name} · {model.display_name}</option>
+                      <option key={model.id} value={model.id}>{providerLabel(model.provider_name, en)} · {model.display_name}</option>
                     ))}
                   </select>
                 </label>
@@ -601,11 +593,11 @@ export function ModelConfigPanel({
 
           {!showLlmForm && <div className="v2-mc-section-bar">
             <span className="v2-mc-section-title">
-              {verifiedModels.length ? "已接入的模型（" + verifiedModels.length + "）" : "接入对话模型"}
+              {verifiedModels.length ? tr(`已接入的模型（${verifiedModels.length}）`, `Connected models (${verifiedModels.length})`) : tr("接入对话模型", "Connect a chat model")}
             </span>
             <button type="button" className="v2-mc-primary-sm" onClick={openAddLlmForm}>
               <PlusIcon width={14} height={14} />
-              <span>新增模型</span>
+              <span>{tr("新增模型", "Add model")}</span>
             </button>
           </div>}
 
@@ -613,7 +605,7 @@ export function ModelConfigPanel({
             <div className="v2-mc-form-card" ref={llmForm}>
               <div className="v2-mc-form-head">
                 <span className="v2-mc-card-title">
-                  {editingModelId ? "编辑模型配置" : verifiedModels.length ? "添加模型" : "接入第一个对话模型"}
+                  {editingModelId ? tr("编辑模型配置", "Edit model") : verifiedModels.length ? tr("添加模型", "Add model") : tr("接入第一个对话模型", "Connect your first chat model")}
                 </span>
                 <button
                   type="button"
@@ -624,15 +616,15 @@ export function ModelConfigPanel({
                     else close();
                   }}
                 >
-                  收起
+                  {tr("收起", "Collapse")}
                 </button>
               </div>
 
               {!verifiedModels.length && <p className="v2-mc-card-desc">
-                先选服务商。使用云端模型时填入 API Key，使用本地模型时先启动服务。选好模型后测试连接并保存。
+                {tr("先选服务商。使用云端模型时填入 API Key，使用本地模型时先启动服务。选好模型后测试连接并保存。", "Choose a provider. Enter an API key for a cloud model or start the local service. Select a model, test the connection and save.")}
               </p>}
               <div className="v2-mc-grid-2">
-                <ServicePicker kind="llm" protocol={protocol} baseUrl={selectedUrl} onSelect={p => {
+                <ServicePicker en={en} kind="llm" protocol={protocol} baseUrl={selectedUrl} onSelect={p => {
                   if (p.protocol === "disabled" || p.protocol === "local_hash") return;
                   setApiKey("");
                   const stored = registry?.providers.find(v => v.protocol === p.protocol && v.base_url === p.base_url);
@@ -659,19 +651,19 @@ export function ModelConfigPanel({
                     invalidateLlmTest();
                   }}
                   placeholder={
-                    !baseUrl.trim() ? "请先选择服务商或填写服务地址" :
+                    !baseUrl.trim() ? tr("请先选择服务商或填写服务地址", "Choose a provider or enter a URL first") :
                     editingProvider?.has_api_key && editingProvider.protocol === protocol && sameService(editingProvider.base_url, baseUrl)
-                      ? "留空沿用当前服务的密钥"
-                      : "输入 API Key（本地服务可留空）"
+                      ? tr("留空沿用当前服务的密钥", "Leave blank to keep the saved key")
+                      : tr("输入 API Key（本地服务可留空）", "API key (optional for local services)")
                   }
                 />
               </label>
               </div>
               {selectedUrl !== null && <>
               <details className="v2-provider-options" open={!findService("llm", baseUrl, protocol) || undefined}>
-                <summary>连接设置 · {PROTOCOL_LABEL[protocol]}</summary>
+                <summary>{tr("连接设置", "Connection settings")} · {protocolLabels[protocol]}</summary>
               <div className="v2-mc-proto-row">
-                <span className="v2-mc-label">接口协议格式</span>
+                <span className="v2-mc-label">{tr("接口协议格式", "Protocol")}</span>
                 <div className="v2-seg-pills">
                   {(["openai", "anthropic", "gemini"] as LlmProtocol[]).map((p) => (
                     <button
@@ -685,7 +677,7 @@ export function ModelConfigPanel({
                         invalidateLlmTest();
                       }}
                     >
-                      {PROTOCOL_LABEL[p]}
+                      {protocolLabels[p]}
                     </button>
                   ))}
                 </div>
@@ -693,18 +685,18 @@ export function ModelConfigPanel({
 
               <div className="v2-mc-grid-2">
                 <label className="v2-mc-field">
-                  <span className="v2-mc-label">提供商名称</span>
+                  <span className="v2-mc-label">{tr("提供商名称", "Provider name")}</span>
                   <input
                     type="text"
                     className="v2-mc-input"
-                    value={providerName}
+                    value={providerLabel(providerName, en)}
                     onChange={(event) => setProviderName(event.target.value)}
-                    placeholder="用于区分不同服务"
+                    placeholder={tr("用于区分不同服务", "Name this service")}
                   />
                 </label>
 
                 <label className="v2-mc-field">
-                  <span className="v2-mc-label">接口 Base URL</span>
+                  <span className="v2-mc-label">{tr("接口 Base URL", "Base URL")}</span>
                   <input
                     type="url"
                     className="v2-mc-input"
@@ -714,38 +706,38 @@ export function ModelConfigPanel({
                       setBaseUrl(event.target.value);
                       invalidateLlmTest();
                     }}
-                    placeholder="填写服务商提供的接口地址"
+                    placeholder={tr("填写服务商提供的接口地址", "Enter the provider’s API URL")}
                   />
                 </label>
               </div>
               </details>
-              <ModelDirectory kind="llm" baseUrl={baseUrl} protocol={protocol} apiKey={apiKey} providerId={editingProviderId}
+              <ModelDirectory en={en} kind="llm" baseUrl={baseUrl} protocol={protocol} apiKey={apiKey} providerId={editingProviderId}
                 hasKey={Boolean(editingProvider?.has_api_key && editingProvider.protocol === protocol && sameService(editingProvider.base_url, baseUrl))}
                 value={modelId} onChange={id => {
                   if (displayName === modelId) setDisplayName("");
                   setModelId(id); invalidateLlmTest();
                 }}/>
               <details className="v2-provider-options">
-                <summary>显示名称与模型能力</summary>
+                <summary>{tr("显示名称与模型能力", "Display name and capabilities")}</summary>
                 <label className="v2-mc-field">
-                  <span className="v2-mc-label">展示名称</span>
+                  <span className="v2-mc-label">{tr("展示名称", "Display name")}</span>
                   <input
                     type="text"
                     className="v2-mc-input"
                     value={displayName}
                     onChange={(event) => setDisplayName(event.target.value)}
-                    placeholder="默认使用模型 ID"
+                    placeholder={tr("默认使用模型 ID", "Defaults to the model ID")}
                   />
                 </label>
               <div className="v2-mc-caps-row">
-                <span className="v2-mc-label">模型能力标签</span>
+                <span className="v2-mc-label">{tr("模型能力标签", "Capabilities")}</span>
                 <label className="v2-mc-check">
                   <input
                     type="checkbox"
                     checked={capReasoning}
                     onChange={(event) => setCapReasoning(event.target.checked)}
                   />
-                  <span>推理</span>
+                  <span>{tr("推理", "Reasoning")}</span>
                 </label>
                 <label className="v2-mc-check">
                   <input
@@ -753,7 +745,7 @@ export function ModelConfigPanel({
                     checked={capVision}
                     onChange={(event) => setCapVision(event.target.checked)}
                   />
-                  <span>视觉</span>
+                  <span>{tr("视觉", "Vision")}</span>
                 </label>
                 <label className="v2-mc-check">
                   <input
@@ -761,7 +753,7 @@ export function ModelConfigPanel({
                     checked={capTools}
                     onChange={(event) => setCapTools(event.target.checked)}
                   />
-                  <span>工具调用</span>
+                  <span>{tr("工具调用", "Tool calls")}</span>
                 </label>
               </div>
               </details>
@@ -776,14 +768,14 @@ export function ModelConfigPanel({
                 >
                   {llmTestResult.ok ? (
                     <>
-                      <strong>连接测试通过</strong> · {llmTestResult.model}（{PROTOCOL_LABEL[llmTestResult.protocol]}）· 耗时{" "}
+                      <strong>{tr("连接测试通过", "Connected")}</strong> · {llmTestResult.model} ({protocolLabels[llmTestResult.protocol]}) · {tr("耗时 ", "")}
                       {llmTestResult.latency_ms}ms
-                      {llmTestResult.preview ? ` · 响应：${llmTestResult.preview}` : ""}
+                      {llmTestResult.preview ? tr(` · 响应：${llmTestResult.preview}`, ` · Response “${llmTestResult.preview}”`) : ""}
                     </>
                   ) : (
                     <>
-                      <strong>连接测试未通过，无法保存</strong>：
-                      {llmTestResult.error_message || llmTestResult.error_code || "请求失败"}
+                      <strong>{tr("连接测试未通过，无法保存：", "Connection failed. Test again before saving. ")}</strong>
+                      {modelDiagnostic(en, llmTestResult)}
                     </>
                   )}
                 </div>
@@ -802,16 +794,16 @@ export function ModelConfigPanel({
                   disabled={testingLlm || !baseUrl.trim() || !modelId.trim()}
                   onClick={() => void handleTestLlm()}
                 >
-                  {testingLlm ? "正在测试连通性…" : "1. 测试连接"}
+                  {testingLlm ? tr("正在测试连通性…", "Testing…") : tr("1. 测试连接", "1. Test connection")}
                 </button>
                 <button
                   type="button"
                   className="v2-mc-primary"
                   disabled={!canSaveLlm}
-                  title={canSaveLlm ? "保存并启用该模型" : "必须先通过连接测试才可保存"}
+                  title={canSaveLlm ? tr("保存并启用该模型", "Save and enable this model") : tr("必须先通过连接测试才可保存", "Test the connection successfully before saving")}
                   onClick={() => void handleSaveLlm()}
                 >
-                  {savingLlm ? "保存中…" : "2. 保存并启用模型"}
+                  {savingLlm ? tr("保存中…", "Saving…") : tr("2. 保存并启用模型", "2. Save and enable model")}
                 </button>
               </div>
             </div>
@@ -820,7 +812,7 @@ export function ModelConfigPanel({
           <div className="v2-mc-list">
             {!registry?.llm_models.length ? (
               !showLlmForm && <div className="v2-mc-empty-box">
-                添加并验证一个对话模型后，就可以在对话中提问。向量和重排模型可以稍后设置。
+                {tr("添加并验证一个对话模型后，就可以在对话中提问。向量和重排模型可以稍后设置。", "Add and verify a chat model to start chatting. You can set up embeddings and reranking later.")}
               </div>
             ) : (
               registry.llm_models.map((model) => {
@@ -833,17 +825,17 @@ export function ModelConfigPanel({
                       <div className="v2-mc-model-top">
                         <span className="v2-mc-model-name">{model.display_name}</span>
                         <span className={`v2-mp-proto proto-${model.protocol}`}>
-                          {PROTOCOL_LABEL[model.protocol]}
+                          {protocolLabels[model.protocol]}
                         </span>
-                        {!model.verified && <span className="v2-mc-status warn">需重新测试</span>}
-                        {composerModel(registry.routing) === model.id && <span className="v2-mp-role-tag">默认</span>}
+                        {!model.verified && <span className="v2-mc-status warn">{tr("需重新测试", "Retest required")}</span>}
+                        {composerModel(registry.routing) === model.id && <span className="v2-mp-role-tag">{tr("默认", "Default")}</span>}
                         {registry.routing.smart_routing_enabled && (isFast || isMain) && (
-                          <span className="v2-mp-role-tag">{isFast && isMain ? "双档" : isFast ? "简单" : "复杂"}</span>
+                          <span className="v2-mp-role-tag">{isFast && isMain ? tr("双档", "Both") : isFast ? tr("简单", "Simple") : tr("复杂", "Complex")}</span>
                         )}
                       </div>
                       <div className="v2-mc-model-meta">
-                        <span>{model.provider_name}</span>
-                        {model.source === "env_default" && !model.last_tested_at && <span>来自配置</span>}
+                        <span>{providerLabel(model.provider_name, en)}</span>
+                        {model.source === "env_default" && !model.last_tested_at && <span>{tr("来自配置", "From configuration")}</span>}
                         <span>·</span>
                         <code>{model.model_id}</code>
                         {provider?.api_key_masked ? (
@@ -855,7 +847,7 @@ export function ModelConfigPanel({
                         {model.last_latency_ms ? (
                           <>
                             <span>·</span>
-                            <span>实测 {model.last_latency_ms}ms</span>
+                            <span>{tr("实测 ", "Latency ")}{model.last_latency_ms}ms</span>
                           </>
                         ) : null}
                       </div>
@@ -866,13 +858,13 @@ export function ModelConfigPanel({
                         className="v2-btn-quiet"
                         onClick={() => llmDirty ? onDiscardChanges(() => openEditLlmForm(model)) : openEditLlmForm(model)}
                       >
-                        编辑 / 重测
+                        {tr("编辑 / 重测", "Edit / retest")}
                       </button>
                       <button
                         type="button"
                         className="v2-icon-btn danger"
-                        title="移除模型"
-                        aria-label={`移除模型 ${model.display_name}`}
+                        title={tr("移除模型", "Remove model")}
+                        aria-label={tr(`移除模型 ${model.display_name}`, `Remove model ${model.display_name}`)}
                         onClick={() => setRemoving(model)}
                       >
                         <TrashIcon width={14} height={14} />
@@ -886,11 +878,11 @@ export function ModelConfigPanel({
         </div>
       ) : subTab === "embedding" ? (
         <div className="v2-mc-pane">
-          {registry && <EmbeddingStatusCard key={registry.embedding.updated_at}
+          {registry && <EmbeddingStatusCard en={en} key={registry.embedding.updated_at}
             saved={registry.embedding} partitions={partitions} onOpenPartition={onOpenPartition} />}
-          <fieldset className="v2-mc-form-card mc-embed-form" disabled={savingEmbed} aria-label="选择检索方式">
+          <fieldset className="v2-mc-form-card mc-embed-form" disabled={savingEmbed} aria-label={tr("选择检索方式", "Choose a search method")}>
             <div className="v2-mc-grid-2">
-              <ServicePicker kind="embedding" protocol={embedProtocol} baseUrl={selectedEmbedUrl} onSelect={p => {
+              <ServicePicker en={en} kind="embedding" protocol={embedProtocol} baseUrl={selectedEmbedUrl} onSelect={p => {
                 if (p.protocol === "anthropic") return;
                 setEmbedApiKey(""); setEmbedProviderName(p.provider_name);
                 setEmbedProtocol(p.protocol); setEmbedBaseUrl(p.base_url);
@@ -912,11 +904,11 @@ export function ModelConfigPanel({
                       invalidateEmbedTest();
                     }}
                     placeholder={
-                      !embedBaseUrl.trim() ? "请先选择服务商或填写服务地址" :
+                      !embedBaseUrl.trim() ? tr("请先选择服务商或填写服务地址", "Choose a provider or enter a URL first") :
                       registry?.embedding.has_api_key && embedProtocol === registry.embedding.protocol &&
                         sameService(registry.embedding.base_url, embedBaseUrl)
-                        ? `留空沿用 ${registry.embedding.api_key_masked}`
-                        : "输入 API Key（本地服务可留空）"
+                        ? tr(`留空沿用 ${registry.embedding.api_key_masked}`, `Leave blank to keep ${registry.embedding.api_key_masked}`)
+                        : tr("输入 API Key（本地服务可留空）", "API key (optional for local services)")
                     }
                   />
                 </label>
@@ -925,31 +917,31 @@ export function ModelConfigPanel({
             {selectedEmbedUrl === null ? null : !localIndex ? (
               <>
                 <details className="v2-provider-options" open={!findService("embedding", embedBaseUrl, embedProtocol) || undefined}>
-                  <summary>连接设置与向量维度</summary>
+                  <summary>{tr("连接设置与向量维度", "Connection and dimensions")}</summary>
                   <label className="v2-mc-field">
-                    <span className="v2-mc-label">接口格式</span>
+                    <span className="v2-mc-label">{tr("接口格式", "Protocol")}</span>
                     <select className="v2-mc-select" value={embedProtocol} onChange={e => {
                       setEmbedApiKey(""); setEmbedModelId(""); setEmbedDimensions("");
                       setEmbedProtocol(e.target.value === "gemini" ? "gemini" : "openai"); invalidateEmbedTest();
                     }}>
-                      <option value="openai">OpenAI 兼容</option>
+                      <option value="openai">{protocolLabels.openai}</option>
                       <option value="gemini">Google Gemini</option>
                     </select>
                   </label>
                 <div className="v2-mc-grid-2">
                   <label className="v2-mc-field">
-                    <span className="v2-mc-label">提供商名称</span>
+                    <span className="v2-mc-label">{tr("提供商名称", "Provider name")}</span>
                     <input
                       type="text"
                       className="v2-mc-input"
-                      value={embedProviderName}
+                      value={providerLabel(embedProviderName, en)}
                       onChange={(event) => setEmbedProviderName(event.target.value)}
-                      placeholder="用于区分不同服务"
+                      placeholder={tr("用于区分不同服务", "Name this service")}
                     />
                   </label>
 
                   <label className="v2-mc-field">
-                    <span className="v2-mc-label">接口 Base URL</span>
+                    <span className="v2-mc-label">{tr("接口 Base URL", "Base URL")}</span>
                     <input
                       type="url"
                       className="v2-mc-input"
@@ -959,12 +951,12 @@ export function ModelConfigPanel({
                         setEmbedBaseUrl(event.target.value);
                         invalidateEmbedTest();
                       }}
-                      placeholder="填写服务商提供的接口地址"
+                      placeholder={tr("填写服务商提供的接口地址", "Enter the provider’s API URL")}
                     />
                   </label>
                 </div>
                   <label className="v2-mc-field">
-                    <span className="v2-mc-label">向量维度（留空由测试自动探测）</span>
+                    <span className="v2-mc-label">{tr("向量维度（留空由测试自动探测）", "Dimensions (leave blank to detect during testing)")}</span>
                     <input
                       type="number"
                       className="v2-mc-input"
@@ -974,11 +966,11 @@ export function ModelConfigPanel({
                         setEmbedDimensions(event.target.value);
                         invalidateEmbedTest();
                       }}
-                      placeholder="自动探测"
+                      placeholder={tr("自动探测", "Detect automatically")}
                     />
                   </label>
                 </details>
-                <ModelDirectory kind="embedding" baseUrl={embedBaseUrl} protocol={embedProtocol === "gemini" ? "gemini" : "openai"}
+                <ModelDirectory en={en} kind="embedding" baseUrl={embedBaseUrl} protocol={embedProtocol === "gemini" ? "gemini" : "openai"}
                   apiKey={embedApiKey} hasKey={Boolean(registry?.embedding.has_api_key &&
                     registry.embedding.protocol === embedProtocol && sameService(registry.embedding.base_url, embedBaseUrl))}
                   value={embedModelId} onChange={id => {
@@ -988,11 +980,12 @@ export function ModelConfigPanel({
             ) : (
               <div className="v2-mc-hint">
                 {embedProtocol === "disabled"
-                  ? "只按关键词检索，停止向量计算。保留现有索引，不调用向量服务。"
-                  : `本机计算 ${requestedDimension ?? 256} 维哈希向量，适合词语相近的资料。无需下载模型，也不访问外部服务。`}
+                  ? tr("只按关键词检索，停止向量计算。保留现有索引，不调用向量服务。", "Use keyword search only. Savalet keeps the index and stops calling the embedding service.")
+                  : tr(`本机计算 ${requestedDimension ?? 256} 维哈希向量，适合词语相近的资料。无需下载模型，也不访问外部服务。`,
+                    `Use ${requestedDimension ?? 256}-dimensional hash vectors for similar wording. This runs locally, without downloads or external services.`)}
               </div>
             )}
-            {!validDimension && <div className="v2-mc-banner err" role="alert">维度请输入 1 至 8192 的整数，或留空自动探测。</div>}
+            {!validDimension && <div className="v2-mc-banner err" role="alert">{tr("维度请输入 1 至 8192 的整数，或留空自动探测。", "Enter a whole number from 1 to 8192 or leave blank for automatic detection.")}</div>}
             {embedTestResult ? (
               <div
                 className={embedTestResult.ok ? "v2-mc-banner ok" : "v2-mc-banner err"}
@@ -1000,13 +993,13 @@ export function ModelConfigPanel({
               >
                 {embedTestResult.ok ? (
                   <>
-                    <strong>向量测试通过</strong> · {embedTestResult.model_id} · 实测维度{" "}
-                    <strong>{embedTestResult.dimensions} 维</strong> · 耗时 {embedTestResult.latency_ms}ms
+                    <strong>{tr("向量测试通过", "Embedding test passed")}</strong> · {embedTestResult.model_id} · {tr("实测维度 ", "")}
+                    <strong>{embedTestResult.dimensions}{tr(" 维", " dimensions")}</strong> · {tr("耗时 ", "")}{embedTestResult.latency_ms}ms
                   </>
                 ) : (
                   <>
-                    <strong>向量测试未通过，无法保存</strong>：
-                    {embedTestResult.error_message || embedTestResult.error_code || "请求失败"}
+                    <strong>{tr("向量测试未通过，无法保存：", "Embedding test failed. Test again before saving. ")}</strong>
+                    {modelDiagnostic(en, embedTestResult)}
                   </>
                 )}
               </div>
@@ -1014,7 +1007,7 @@ export function ModelConfigPanel({
 
             {embeddingChanged && (
               <div className="v2-mc-banner warn" role="note">
-                新旧模型的向量不能混用。切换后，未匹配的资料仍可按关键词查找，可按分区手动重建索引。
+                {tr("新旧模型的向量不能混用。切换后，未匹配的资料仍可按关键词查找，可按分区手动重建索引。", "Vectors from different models cannot be combined. Keyword search still works for unmatched documents. Rebuild each affected partition as needed.")}
               </div>
             )}
             {embedFormError ? (
@@ -1028,13 +1021,13 @@ export function ModelConfigPanel({
                 <button type="button" className="v2-btn-quiet"
                   disabled={!validDimension || testingEmbed || !embedBaseUrl.trim() || !embedModelId.trim()}
                   onClick={() => void handleTestEmbedding()}>
-                  {testingEmbed ? "正在测试…" : "1. 测试向量连接"}
+                  {testingEmbed ? tr("正在测试…", "Testing…") : tr("1. 测试向量连接", "1. Test embeddings")}
                 </button>
               )}
               <button type="button" className="v2-mc-primary" disabled={!canSaveEmbed}
                 onClick={() => void handleSaveEmbedding()}>
-                {savingEmbed ? "保存中…" : embedProtocol === "disabled" ? "应用仅关键词检索"
-                  : embedProtocol === "local_hash" ? "应用本地哈希" : "2. 保存并应用"}
+                {savingEmbed ? tr("保存中…", "Saving…") : embedProtocol === "disabled" ? tr("应用仅关键词检索", "Apply keyword search only")
+                  : embedProtocol === "local_hash" ? tr("应用本地哈希", "Apply local hashing") : tr("2. 保存并应用", "2. Save and apply")}
               </button>
             </div>
           </fieldset>
@@ -1044,9 +1037,9 @@ export function ModelConfigPanel({
           <div className="v2-mc-card">
             <div className="v2-mc-card-head">
               <div>
-                <div className="v2-mc-card-title">当前重排模型（Rerank）</div>
+                <div className="v2-mc-card-title">{tr("当前重排模型（Rerank）", "Current reranker")}</div>
                 <div className="v2-mc-card-desc">
-                  让模型按问题与资料的相关性重新排序。服务超时或出错时，保留原始顺序。
+                  {tr("让模型按问题与资料的相关性重新排序。服务超时或出错时，保留原始顺序。", "Rank results by relevance to your question. If the service times out or fails, Savalet keeps the original order.")}
                 </div>
               </div>
               <div className="v2-btn-row">
@@ -1056,7 +1049,7 @@ export function ModelConfigPanel({
                       type="button"
                       role="switch"
                       aria-checked={Boolean(registry.rerank.enabled)}
-                      aria-label="启用或暂停重排模型"
+                      aria-label={tr("启用或暂停重排模型", "Enable or pause the reranker")}
                       className={registry.rerank.enabled ? "v2-switch on" : "v2-switch"}
                       disabled={savingRerank}
                       onClick={() => {
@@ -1073,21 +1066,21 @@ export function ModelConfigPanel({
                       disabled={savingRerank}
                       onClick={() => setRemoving("rerank")}
                     >
-                      移除
+                      {tr("移除", "Remove")}
                     </button>
                   </>
                 ) : (
-                  <span className="v2-mc-status warn">未配置</span>
+                  <span className="v2-mc-status warn">{tr("未配置", "Not configured")}</span>
                 )}
               </div>
             </div>
             {registry?.rerank?.verified ? (
               <div className="v2-mc-embed-summary">
-                <span>提供商：{registry.rerank.provider_name || "自定义"}</span>
+                <span>{tr("提供商：", "Provider ")}{providerLabel(registry.rerank.provider_name, en) || tr("自定义", "Custom")}</span>
                 <span>·</span>
-                <span>模型：{registry.rerank.model_id}</span>
+                <span>{tr("模型：", "Model ")}{registry.rerank.model_id}</span>
                 <span>·</span>
-                <span>状态：{registry.rerank.enabled ? "已启用" : "已暂停"}</span>
+                <span>{tr("状态：", "")}{registry.rerank.enabled ? tr("已启用", "Enabled") : tr("已暂停", "Paused")}</span>
                 {registry.rerank.api_key_masked ? (
                   <>
                     <span>·</span>
@@ -1097,7 +1090,7 @@ export function ModelConfigPanel({
                 {registry.rerank.last_latency_ms ? (
                   <>
                     <span>·</span>
-                    <span>实测 {registry.rerank.last_latency_ms}ms</span>
+                    <span>{tr("实测 ", "Latency ")}{registry.rerank.last_latency_ms}ms</span>
                   </>
                 ) : null}
               </div>
@@ -1106,7 +1099,7 @@ export function ModelConfigPanel({
 
           <div className="v2-mc-form-card">
             <div className="v2-mc-grid-2">
-              <ServicePicker kind="rerank" baseUrl={selectedRerankUrl} protocol="openai" onSelect={p => {
+              <ServicePicker en={en} kind="rerank" baseUrl={selectedRerankUrl} protocol="openai" onSelect={p => {
                 setRerankApiKey(""); setRerankProviderName(p.provider_name);
                 setRerankBaseUrl(p.base_url); setRerankModelId(""); invalidateRerankTest();
               }}/>
@@ -1123,31 +1116,31 @@ export function ModelConfigPanel({
                     invalidateRerankTest();
                   }}
                   placeholder={
-                    !rerankBaseUrl.trim() ? "请先选择服务商或填写服务地址" :
+                    !rerankBaseUrl.trim() ? tr("请先选择服务商或填写服务地址", "Choose a provider or enter a URL first") :
                     registry?.rerank?.has_api_key && sameService(registry.rerank.base_url, rerankBaseUrl)
-                      ? `留空沿用 ${registry.rerank.api_key_masked}`
-                      : "输入重排服务 API Key"
+                      ? tr(`留空沿用 ${registry.rerank.api_key_masked}`, `Leave blank to keep ${registry.rerank.api_key_masked}`)
+                      : tr("输入重排服务 API Key", "Enter the reranker API key")
                   }
                 />
               </label>
             </div>
             {selectedRerankUrl !== null && <>
             <details className="v2-provider-options" open={!findService("rerank", rerankBaseUrl, "openai") || undefined}>
-              <summary>重排服务设置</summary>
+              <summary>{tr("重排服务设置", "Reranker settings")}</summary>
             <div className="v2-mc-grid-2">
               <label className="v2-mc-field">
-                <span className="v2-mc-label">提供商名称</span>
+                <span className="v2-mc-label">{tr("提供商名称", "Provider name")}</span>
                 <input
                   type="text"
                   className="v2-mc-input"
-                  value={rerankProviderName}
+                  value={providerLabel(rerankProviderName, en)}
                   onChange={(e) => setRerankProviderName(e.target.value)}
-                  placeholder="用于区分不同服务"
+                  placeholder={tr("用于区分不同服务", "Name this service")}
                 />
               </label>
 
               <label className="v2-mc-field">
-                <span className="v2-mc-label">重排接口 Base URL（自动拼接 /rerank）</span>
+                <span className="v2-mc-label">{tr("重排接口 Base URL（自动拼接 /rerank）", "Base URL (/rerank is added automatically)")}</span>
                 <input
                   type="url"
                   className="v2-mc-input"
@@ -1157,12 +1150,12 @@ export function ModelConfigPanel({
                     setRerankBaseUrl(e.target.value);
                     invalidateRerankTest();
                   }}
-                  placeholder="填写服务商提供的接口地址"
+                  placeholder={tr("填写服务商提供的接口地址", "Enter the provider’s API URL")}
                 />
               </label>
             </div>
             </details>
-            <ModelDirectory kind="rerank" baseUrl={rerankBaseUrl} protocol="openai" apiKey={rerankApiKey}
+            <ModelDirectory en={en} kind="rerank" baseUrl={rerankBaseUrl} protocol="openai" apiKey={rerankApiKey}
               hasKey={Boolean(registry?.rerank?.has_api_key && sameService(registry.rerank.base_url, rerankBaseUrl))}
               value={rerankModelId} onChange={id => { setRerankModelId(id); invalidateRerankTest(); }}/>
             </>}
@@ -1174,16 +1167,16 @@ export function ModelConfigPanel({
               >
                 {rerankTestResult.ok ? (
                   <>
-                    <strong>重排测试通过</strong> · {rerankTestResult.model_id} · 耗时{" "}
+                    <strong>{tr("重排测试通过", "Reranker test passed")}</strong> · {rerankTestResult.model_id} · {tr("耗时 ", "")}
                     {rerankTestResult.latency_ms}ms
                     {typeof rerankTestResult.top_score === "number"
-                      ? ` · 最高相关度 ${rerankTestResult.top_score.toFixed(3)}`
+                      ? tr(` · 最高相关度 ${rerankTestResult.top_score.toFixed(3)}`, ` · Top score ${rerankTestResult.top_score.toFixed(3)}`)
                       : ""}
                   </>
                 ) : (
                   <>
-                    <strong>重排测试未通过，无法保存</strong>：
-                    {rerankTestResult.error_message || rerankTestResult.error_code || "请求失败"}
+                    <strong>{tr("重排测试未通过，无法保存：", "Reranker test failed. Test again before saving. ")}</strong>
+                    {modelDiagnostic(en, rerankTestResult)}
                   </>
                 )}
               </div>
@@ -1202,16 +1195,16 @@ export function ModelConfigPanel({
                 disabled={testingRerank || !rerankBaseUrl.trim() || !rerankModelId.trim()}
                 onClick={() => void handleTestRerank()}
               >
-                {testingRerank ? "正在测试重排接口…" : "1. 测试重排接口"}
+                {testingRerank ? tr("正在测试重排接口…", "Testing…") : tr("1. 测试重排接口", "1. Test reranker")}
               </button>
               <button
                 type="button"
                 className="v2-mc-primary"
                 disabled={!canSaveRerank}
-                title={canSaveRerank ? "保存并启用该重排模型" : "必须先通过重排连通测试才可保存"}
+                title={canSaveRerank ? tr("保存并启用该重排模型", "Save and enable this reranker") : tr("必须先通过重排连通测试才可保存", "Test the reranker successfully before saving")}
                 onClick={() => void handleSaveRerank()}
               >
-                {savingRerank ? "保存中…" : "2. 保存并启用重排"}
+                {savingRerank ? tr("保存中…", "Saving…") : tr("2. 保存并启用重排", "2. Save and enable reranker")}
               </button>
             </div>
           </div>
@@ -1231,6 +1224,7 @@ export function ModelConfigPanel({
       ) : (
         <div className="v2-mc-pane">
           <RecallTestPanel
+            en={en}
             partitions={partitions}
             ragSettings={ragSettings}
             modelRegistry={registry}

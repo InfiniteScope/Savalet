@@ -172,6 +172,22 @@ test("openai-compatible adapter selects fast/main model and maps usage", async (
   assert.equal(mainBody.model, "main-model");
 });
 
+test("only an explicit, official DeepSeek extraction turns off thinking", async () => {
+  const requests: Array<{ thinking?: unknown }> = [];
+  for (const baseUrl of ["https://api.deepseek.com", "https://api.deepseek.com.example.invalid/v1"]) {
+    const gateway = createOpenAiCompatibleGateway({
+      baseUrl, apiKey: "fake", fastModel: "fast", mainModel: "main",
+      fetch_impl: async (_, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        return Response.json({ choices: [{ message: { role: "assistant", content:"ok" }, finish_reason:"stop" }] });
+      },
+    });
+    await gateway.generate(ENVELOPE, budget());
+    await gateway.generate(ENVELOPE, budget(), {disable_thinking:true});
+  }
+  assert.deepEqual(requests.map(r=>r.thinking),[undefined,{type:"disabled"},undefined,undefined]);
+});
+
 test("openai-compatible adapter parses tool calls", async () => {
   const fakeFetch: typeof fetch = async () =>
     new Response(

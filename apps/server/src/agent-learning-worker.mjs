@@ -268,8 +268,10 @@ function fileTurns(client, { path, st, companion }, since, budget, cached) {
   let anchor;
   try {
     const actual = fstatSync(fd);
-    if (actual.dev !== st.dev || actual.ino !== st.ino || actual.nlink !== 1 ||
-        actual.size !== st.size || actual.mtimeMs !== st.mtimeMs) throw Error();
+    if (actual.dev !== st.dev || actual.ino !== st.ino || actual.nlink !== 1) throw Error();
+    // While another large transcript was being scanned an active log may
+    // have grown. Never pair the stale size with a newly opened descriptor.
+    if (actual.size !== st.size || actual.mtimeMs !== st.mtimeMs) return { unstable: true };
     function read(start, size) {
       if (size < 0 || size > budget.input) throw Error();
       const buf = Buffer.alloc(size);
@@ -656,8 +658,16 @@ async function collect({ client, since, prior, paths, deep: requested }) {
         if (client === "codex") deferred++;
         continue;
       }
-      const result = fileTurns(client, file, cutoff, budget, previous);
-      row = { path, st, metadata, ...result, size: st.size, birth: st.birthtimeMs, ino: st.ino };
+      let result = fileTurns(client, file, cutoff, budget, previous);
+      if (result.unstable) {
+        const fresh = checked(path);
+        if (fresh.ino !== st.ino || fresh.dev !== st.dev || fresh.nlink !== 1) throw Error();
+        if (!fresh.size || fresh.mtimeMs < cutoff) continue;
+        file.st = fresh;
+        result = fileTurns(client, file, cutoff, budget);
+        if (result.unstable) { limited = true; continue; }
+      }
+      row = { path, st: file.st, metadata, ...result, size: file.st.size, birth: file.st.birthtimeMs, ino: file.st.ino };
       if (JSON.stringify(row.turns ?? []) !== JSON.stringify(previous?.turns ?? [])) changed = true;
     }
     next.set(path, row);

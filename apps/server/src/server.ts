@@ -115,6 +115,7 @@ import {
 import { getWebConsoleAsset } from "@savalet/app-web-console";
 import {
   DEFAULT_NOTES_WORKSPACE_ID,
+  configuredLlm,
   noteScopeForWorkspace,
   ownerVisibleScopes,
   readOwnerToken,
@@ -1462,7 +1463,7 @@ export async function createSavaletServer(
     if (!service || typeof service.synthesizeFromKnowledge !== "function") {
       return {
         created: [],
-        entries: service ? await service.listEntries(ctx) : [],
+        entries: trigger === "manual" && service ? await service.listEntries(ctx) : [],
         scanned_workspaces: 0,
         scanned_files: 0,
         scanned_sessions: 0,
@@ -1569,7 +1570,7 @@ export async function createSavaletServer(
         if (!hasSources) lastAutoProfileSyncAt = Date.now();
         return {
           created: [],
-          entries: await service.listEntries(ctx),
+          entries: trigger === "manual" ? await service.listEntries(ctx) : [],
           scanned_workspaces: 0,
           scanned_files: 0,
           scanned_sessions: 0,
@@ -1599,7 +1600,9 @@ export async function createSavaletServer(
         canLearn: () => trigger !== "auto" || (epoch === learningEpoch && isAutoProfileSyncEnabled()),
       });
       lastAutoProfileSyncAt = Date.now();
-      const entries = await service.listEntries(ctx);
+      // Only the explicit profile refresh returns entries to the owner.
+      // Background queues consume no snapshot, even after creating drafts.
+      const entries = trigger === "manual" ? await service.listEntries(ctx) : [];
       if (trigger === "manual" || created.length > 0) {
         emitLog(
           "info",
@@ -1701,6 +1704,22 @@ export async function createSavaletServer(
     (!isNodeTest || options.agent_home_dir) && services.profile_user
     ? createAgentLearning({
         hostWatch: options.history_host,
+        model() {
+          if (options.llm && options.agent_home_dir) return {
+            id: createHash("sha256").update("test-model").digest("hex"),
+            label: "test-model", host: "test.local", gateway: options.llm,
+          };
+          const target = modelRegistry.resolveLlmTarget("fast", "fast");
+          const fallback = !target && !modelRegistry.getRoutingSummary().configured ? configuredLlm(config, env) : null;
+          const base = target?.baseUrl ?? fallback?.baseUrl;
+          const label = target?.model ?? fallback?.fastModel;
+          if (!base || !label) return;
+          const url = new URL(base);
+          if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) return;
+          const id = createHash("sha256").update(JSON.stringify([target?.protocol ?? "openai", base, label])).digest("hex");
+          const gateway = target ? createSingleTargetGateway(target) : createLlmGateway(config, env);
+          if (gateway) return { id, label, host: url.host, gateway };
+        },
         dataDir: resolvedDataDir, home: options.agent_home_dir ?? homedir(), now,
         enabled: isAutoProfileSyncEnabled, context: () => ownerContext({}, ""),
         service: services.profile_user, audit: activeAudit, track: trackProfileJob,
@@ -3889,11 +3908,15 @@ export async function createSavaletServer(
       if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
       const body = await readJsonBody(req, 1024);
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
-      const { action, client, enabled, recent } = body.value;
+      const { action, client, enabled, recent, mode, model_id, since } = body.value;
+      const reviewFields = (mode === "hybrid" || mode === "deep") && typeof model_id === "string" ? 2 : 0;
       if (!(action === "scan" && Object.keys(body.value).length === 1) &&
-          !(action === "deep_read_codex" && Object.keys(body.value).length === 1) &&
-          !(action === "backfill" && Object.keys(body.value).length === 2) &&
+          !(action === "deep_read_codex" && Object.keys(body.value).length === 1 + reviewFields) &&
+          !(action === "backfill" && Object.keys(body.value).length === 2 + reviewFields) &&
           !(action === "set_recent_default" && Object.keys(body.value).length === 2) &&
+          !(action === "set_mode" && typeof client === "string" &&
+            ((mode === "local" && Object.keys(body.value).length === 3) ||
+             (reviewFields && Number.isSafeInteger(since) && Object.keys(body.value).length === 5))) &&
           !(action === "configure" && Object.keys(body.value).length === 4)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
       const ctx = ownerContext({}, "");
       const target = { scope: "global", action: "local_learning_" + action };
@@ -3905,11 +3928,17 @@ export async function createSavaletServer(
         if (!rateLimiter.check("agent-learning:scan", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
         if (action === "deep_read_codex") {
           if (agentLearning.pending) return sendFailure(res, 409, "ACTION_BUSY");
-          if (!agentLearning.deepReadCodex()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+          if (!agentLearning.deepReadCodex(mode, model_id)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        } else if (agentLearning.usesModel) {
+          if (agentLearning.pending) return sendFailure(res, 409, "ACTION_BUSY");
+          void agentLearning.scan(true);
         } else await agentLearning.scan(true);
+      } else if (action === "set_mode") {
+        if (!isAutoProfileSyncEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        if (!agentLearning.setMode(client, mode, model_id, since)) return sendFailure(res, 409, "ACTION_FORBIDDEN");
       } else if (action === "backfill") {
         if (!isAutoProfileSyncEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
-        if (!agentLearning.backfill(client)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        if (!agentLearning.backfill(client, mode, model_id)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
       } else if (action === "set_recent_default") {
         if (typeof recent !== "boolean") return sendFailure(res, 400, "INVALID_ARGUMENTS");
         if (!agentLearning.setRecentDefault(recent)) return sendFailure(res, 403, "ACTION_FORBIDDEN");

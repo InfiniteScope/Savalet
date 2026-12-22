@@ -109,18 +109,20 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
       action: t("打开跨端接入", "Connect an agent"), destination: "interop",
       steps: local ? [
         t("打开「跨端接入 → 本机接入」，选择信任的客户端。未检测到时可展开其他客户端，或复制接入提示词交给 Agent。Marvis 支持导入技能或手动配置 MCP。",
-          "Open Connections and pick a trusted client. Expand the list if it is missing, or copy the setup prompt to your agent. For Marvis, import the skill or configure MCP manually."),
+          "Open Interop → Local clients and pick a trusted client. Expand the list if it is missing, or copy the setup prompt to your agent. For Marvis, import the skill or configure MCP manually."),
         t("选择「只读偏好」或「知识库与工具」。想让 Agent 提交待审建议，选「偏好建议」。先预览配置，再确认接入。",
-          "Choose read-only preferences, library access, or preference feedback for review. Preview the changes and confirm."),
+          "Choose Read-only preferences, Library & tools or Preference suggestions. Preview the changes and confirm."),
         t("展开「从本机 Agent 对话学习偏好」，逐个开启客户端。默认只整理新消息。「近 7 天」会自动保存，只影响之后开启的客户端。已开启的可单独选「补读近 7 天」。若 Codex 只读到部分记录，可展开「检查长对话」。点「查看待审建议」核对结果。",
-          "Enable local learning per client. The 7-day default autosaves and applies to future grants. To add older messages for an existing client, choose Read the last 7 days. For partial Codex results, open Check longer conversations. Select Review suggestions to check drafts."),
+          "Enable learning for each client. By default, only new messages are processed. The 7-day default autosaves and applies to future grants. For an existing client, choose Read the last 7 days. For partial Codex results, open Check longer conversations. Select Review suggestions to check drafts."),
+        t("本机记录默认用「仅本机」，不调用模型。「智能」先在本机筛选，「深度」会分析更多片段。两者都需要为该客户端确认后才会把脱敏片段发给快速模型，可能产生费用。切回「仅本机」或关闭来源可停止后续发送。",
+          "Local history defaults to Local, which makes no model calls. Smart selects likely preferences on your device. Deep reviews more excerpts. Both require approval per client before sending sanitized excerpts to the fast model, which may incur charges. Choose Local or disable the source to stop future sends."),
         t("重启客户端并新建对话，问「按我的习惯总结上次评审」。检查工具调用是否有 Savalet。远程模型可能收到查询结果。",
           "Restart the client and ask in a new chat, “Summarize the last review in my usual style.” Check for a Savalet tool call. Remote models may receive the results."),
       ] : [
         t("选择「导出简报」，限定范围和任务。", "Open Export brief and choose the scope and task."),
         t("预览内容，去掉无需分享的资料。", "Review the contents and exclude unnecessary material."),
         t("复制或下载简报，交给受信任的客户端。资料变化时重新导出。", "Copy or download it for a trusted client. Export again after changes."),
-      ], tags: "Agent MCP CLI skill OpenCode Codex Claude Code DSH WorkBuddy CodeBuddy Qoder ZCode Marvis Kiro Copilot 简报 扫描 跨端 一键接入 外部",
+      ], tags: "Agent MCP CLI skill OpenCode Codex Claude Code DSH WorkBuddy CodeBuddy Qoder ZCode Marvis Kiro Copilot 简报 扫描 跨端 一键接入 外部 本机记录 智能 深度 history smart deep",
     },
   ];
 

@@ -4,6 +4,7 @@ import type { EmbeddingIndexStatus, KnowledgePartitionInfo, PublicEmbeddingConfi
 import { RefreshIcon } from "./icons.tsx";
 
 interface Props {
+  en: boolean;
   saved: PublicEmbeddingConfig;
   partitions: KnowledgePartitionInfo[];
   onOpenPartition?: ((id: string) => void) | undefined;
@@ -29,66 +30,71 @@ function groupCounts(counts: EmbeddingIndexStatus["workspaces"], partitions: Kno
   return [...groups.entries()].sort(([, a], [, b]) => (b.different + b.unmarked) - (a.different + a.unmarked));
 }
 
-export function EmbeddingStatusCard({ saved, partitions, onOpenPartition }: Props) {
+export function EmbeddingStatusCard({ en, saved, partitions, onOpenPartition }: Props) {
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<EmbeddingIndexStatus | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<"changed" | "unavailable" | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    setError("");
+    setError(null);
     setLoading(true);
     void getEmbeddingStatus(controller.signal).then(next => {
       if (controller.signal.aborted) return;
       if (next.updated_at !== saved.updated_at) {
         setStatus(null);
-        setError("其他窗口已更改模型，请重新打开设置。");
+        setError("changed");
         return;
       }
       setStatus(next);
     }).catch(() => {
       if (controller.signal.aborted) return;
       setStatus(null);
-      setError("无法核对索引。请检查本地数据服务是否已启动并更新。");
+      setError("unavailable");
     }).finally(() => {
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
   }, [saved.updated_at, refresh]);
 
+  const tr = (zh: string, english: string) => en ? english : zh;
+  const format = (n: number) => n.toLocaleString(en ? "en" : "zh-CN");
   const disabled = saved.protocol === "disabled";
-  const label = disabled ? "仅关键词检索" : saved.protocol === "local_hash" ? "本地哈希" : saved.model_id;
+  const label = disabled ? tr("仅关键词检索", "Keyword search only") : saved.protocol === "local_hash" ? tr("本地哈希", "Local hashing") : saved.model_id;
   const groups = groupCounts(status?.workspaces ?? [], partitions);
   const compatible = groups.reduce((n, [, g]) => n + g.compatible, 0);
   const stale = groups.reduce((n, [, g]) => n + g.different + g.unmarked, 0);
   const applied = status?.applied === true;
   return (
-    <section className="v2-mc-card mc-index" aria-label="向量索引状态">
+    <section className="v2-mc-card mc-index" aria-label={tr("向量索引状态", "Vector index status")}>
       <div className="v2-mc-card-head">
         <div>
-          <div className="v2-mc-card-title">{label}{disabled ? "" : ` · ${saved.dimensions} 维`}</div>
+          <div className="v2-mc-card-title">{label}{disabled ? "" : tr(` · ${saved.dimensions} 维`, ` · ${saved.dimensions} dimensions`)}</div>
           <div className="v2-mc-card-desc" aria-live="polite">
-            {loading ? "核对运行状态…" : error || (status?.applied === false
-              ? "已保存，数据服务仍在使用原配置。请重启 Savalet 后再重建索引。"
-              : !applied ? "数据服务尚未确认模型，请重启后再核对。"
-              : disabled ? "不生成向量。已有向量暂停使用，关键词检索可用。"
-              : !groups.length ? "还没有已存向量。已有资料可在知识库的分区详情中重建索引。"
-              : `已存 ${(compatible + stale).toLocaleString()} 条向量，${compatible.toLocaleString()} 条与当前模型匹配。`)}
+            {loading ? tr("核对运行状态…", "Checking the index…") : error === "changed" ? tr("其他窗口已更改模型，请重新打开设置。", "The model changed in another window. Reopen settings.")
+              : error === "unavailable" ? tr("无法核对索引。请检查本地数据服务是否已启动并更新。", "Could not check the index. Check that the local data service is running and up to date.")
+              : (status?.applied === false
+              ? tr("已保存，数据服务仍在使用原配置。请重启 Savalet 后再重建索引。", "Settings saved. The data service still uses the previous settings. Restart Savalet before rebuilding the index.")
+              : !applied ? tr("数据服务尚未确认模型，请重启后再核对。", "The data service has yet to confirm the model. Restart Savalet and check again.")
+              : disabled ? tr("不生成向量。已有向量暂停使用，关键词检索可用。", "Keyword search is available. Savalet has stopped generating and using vectors.")
+              : !groups.length ? tr("还没有已存向量。已有资料可在知识库的分区详情中重建索引。", "No stored vectors yet. Rebuild the index for existing documents in the library partition details.")
+              : tr(`已存 ${format(compatible + stale)} 条向量，${format(compatible)} 条与当前模型匹配。`,
+                  `${format(compatible)} of ${format(compatible + stale)} stored vectors match the current model.`))}
           </div>
         </div>
         <div className="mc-index-actions">
           <span className={applied && !loading ? "v2-mc-status ok" : "v2-mc-status"}>
-            {loading ? "核对中" : applied ? "已应用" : status?.applied === false ? "待重启" : "未确认"}
+            {loading ? tr("核对中", "Checking") : applied ? tr("已应用", "Applied") : status?.applied === false ? tr("待重启", "Restart needed") : tr("未确认", "Unconfirmed")}
           </span>
-          <button type="button" className="ghost-btn" title="刷新索引状态" aria-label="刷新索引状态"
+          <button type="button" className="ghost-btn" title={tr("刷新索引状态", "Refresh index status")} aria-label={tr("刷新索引状态", "Refresh index status")}
             disabled={loading} onClick={() => setRefresh(n => n + 1)}><RefreshIcon width={15} height={15} /></button>
         </div>
       </div>
       {applied && !disabled && groups.length > 0 && (
         <details className="mc-index-details">
-          <summary>{stale ? `${stale.toLocaleString()} 条向量已跳过 · 查看受影响分区` : "按分区查看"}</summary>
+          <summary>{stale ? tr(`${format(stale)} 条向量已跳过 · 查看受影响分区`, `Skipped vectors (${format(stale)}) · View affected partitions`) : tr("按分区查看", "View by partition")}</summary>
           {stale > 0 && <p className="v2-mc-hint">
-            其他模型或旧版未标记的片段仍支持关键词检索。要更新向量，请进入分区，检查向量开关后选择“全量重建索引”。远程模型可能产生费用。
+            {tr("其他模型或旧版未标记的片段仍支持关键词检索。要更新向量，请进入分区，检查向量开关后选择“全量重建索引”。远程模型可能产生费用。", "Keyword search still works for older or incompatible vectors. To update them, open the partition, check that vector indexing is enabled and rebuild the entire index. Remote models may incur charges.")}
           </p>}
           <ul>
             {groups.map(([key, group]) => (
@@ -96,17 +102,17 @@ export function EmbeddingStatusCard({ saved, partitions, onOpenPartition }: Prop
                 <div>
                   <strong>{group.name}</strong>
                   <div className="v2-mc-hint">
-                    匹配 {group.compatible.toLocaleString()}
-                    {group.different ? ` · 其他模型或维度 ${group.different.toLocaleString()}` : ""}
-                    {group.unmarked ? ` · 未标记 ${group.unmarked.toLocaleString()}` : ""}
-                    {group.partition?.effective_embed_enabled === false ? " · 已关闭向量索引" :
+                    {tr("匹配 ", "Matching ")}{format(group.compatible)}
+                    {group.different ? tr(` · 其他模型或维度 ${format(group.different)}`, ` · Different model or dimensions ${format(group.different)}`) : ""}
+                    {group.unmarked ? tr(` · 未标记 ${format(group.unmarked)}`, ` · Unmarked ${format(group.unmarked)}`) : ""}
+                    {group.partition?.effective_embed_enabled === false ? tr(" · 已关闭向量索引", " · Vector indexing off") :
                       group.partition?.rag_overrides?.embed_enabled === undefined &&
-                      group.partition?.roots.some(root => root.embed_enabled === false) ? " · 部分目录仅词法" : ""}
+                      group.partition?.roots.some(root => root.embed_enabled === false) ? tr(" · 部分目录仅词法", " · Some folders use keyword search only") : ""}
                   </div>
                 </div>
                 {group.partition && onOpenPartition && (
-                  <button className="ghost-btn" type="button" disabled={loading} aria-label={`查看分区 ${group.name}`}
-                    onClick={() => onOpenPartition(group.partition!.id)}>查看分区</button>
+                  <button className="ghost-btn" type="button" disabled={loading} aria-label={tr(`查看分区 ${group.name}`, `View partition ${group.name}`)}
+                    onClick={() => onOpenPartition(group.partition!.id)}>{tr("查看分区", "View partition")}</button>
                 )}
               </li>
             ))}
