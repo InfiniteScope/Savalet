@@ -21,8 +21,8 @@
 打开[官网 Windows 下载区](https://savalet.infinitescope.site/#windows)，点击「下载 Windows x64」。也可进入 [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases)，展开目标版本下的 **Assets**，选择以 `_x64-setup.exe` 结尾的安装包。旁边的 `.sig` 是签名文件，`latest.json` 是更新清单。
 
 1. 在「设置 → 存储与数据」创建备份，另行保留知识库原文件。保存工作，从托盘退出 Savalet。
-2. 若旧版提示下载或签名校验失败，请丢弃那次下载的文件，重新从上面的入口下载。以 0.2.2 为例，下载 [Windows x64 安装包](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.2/Savalet_0.2.2_x64-setup.exe)和同版本的 [SHA256SUMS](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.2/SHA256SUMS)。
-3. 在下载目录打开 PowerShell，运行 `Get-FileHash .\Savalet_0.2.2_x64-setup.exe -Algorithm SHA256`。核对同名文件的哈希，忽略大小写。如有不符，请停止安装。
+2. 若旧版提示下载或签名校验失败，请丢弃那次下载的文件，重新从上面的入口下载。以 0.2.3 为例，下载 [Windows x64 安装包](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.3/Savalet_0.2.3_x64-setup.exe)和同版本的 [SHA256SUMS](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.3/SHA256SUMS)。
+3. 在下载目录打开 PowerShell，运行 `Get-FileHash .\Savalet_0.2.3_x64-setup.exe -Algorithm SHA256`。核对同名文件的哈希，忽略大小写。如有不符，请停止安装。
 4. 校验一致后，运行 EXE 覆盖安装，保留原有数据。重新打开后核对版本、历史对话和偏好。
 
 0.2.0 Beta 只检查正式版。0.2.1 和 0.2.2 Beta 优先读取[测试版清单](../updates/windows-beta.json)，读取失败时只能回退到正式版入口。旧版把网络中断、下载失败和验签失败合并提示。刚发布时，如果还读到缓存的清单，可以稍后手动检查或直接使用官网下载区。
