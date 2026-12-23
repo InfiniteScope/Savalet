@@ -1,11 +1,11 @@
 {
-    "version":  "0.2.2",
-    "notes":  "Savalet 0.2.2 Beta 会根据近期对话和私有资料建议个人场景，采纳后仍可逐条审核偏好。可按客户端开启外部 Agent 对话学习，默认关闭。内置对话与 MCP 可用本机向量模型匹配场景和偏好。新增可选的父子块检索、Work 技能导入和只读 MCP 工具接入。修复部分安装版的配置解析问题。升级前建议在设置的存储与数据中创建备份。",
-    "pub_date":  "2026-12-21T10:56:26Z",
+    "version":  "0.2.3",
+    "notes":  "Savalet 0.2.3 Beta 支持在发现中切换本机与 LLM 翻译，新增术语表和界面字号，改进偏好学习、Windows 提醒和更新。升级前建议在设置中备份。",
+    "pub_date":  "2026-12-23T09:47:20Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhck5HN0FPSkl4QnZiK2FkMm9iRGR0TXF3TUIremtqZG83cDh2YUdibVBQWEE0OHB6U1lyYkpYZFlYOWR6RkxuU0wzRzdiM2ZpNEUxcElva0h3TUI2a0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODUwNTg2CWZpbGU6U2F2YWxldF8wLjIuMl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjIKV1YwRS8rdWFjRldEN1lNRlRDeHRjejY5UHg3dnRpNTRCS2ZHWjROTzJWNGtaeWxKZnF1TFdNYjVaOVBMWkRPWHlqd25DR1M1VEdHdlQ5WmI1eXdJQ2c9PQo=",
-                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.2/Savalet_0.2.2_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhckd0b3crc3cxdUVtRno4QzNDTmRiUkVkVDg1djVHZGJNV1h1Ty9tb29uOWI4b1Q2Z05wYWVNTE1iOE9RdnFGTjRGR3B5M0pSZnNtdmhQb2YvQUhVTVFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDE5MjQwCWZpbGU6U2F2YWxldF8wLjIuM194NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjMKTUlnakF0T1hLWTJIMG8wUHV1YTgvazUvT2owMnlnQWduZXpjZk1yRFM0STV4OEVJUGkyTUhnTHFVb2w5b3dEYlNRVXljVURseFRhZ2p3ZDZFdExrQ1E9PQo=",
+                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.3/Savalet_0.2.3_x64-setup.exe"
                                          }
                   }
 }
