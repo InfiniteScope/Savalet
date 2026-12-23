@@ -38,6 +38,18 @@ test("local reading filters separate interests, search across the cache and neve
   assert.deepEqual(search({ tab: "all", source: "blogs" }), ["post"]);
 });
 
+test("search uses only the selected translation, including when both caches contain the entry", () => {
+  const papers = [{ ...entry, translation: { title: "模型译文", summary: "" } }];
+  const device = new Map([[entry.id, { title: "本机译文", summary: "" }]]);
+  const matches = (query: string, translation_mode?: DiscoveryState["translation_mode"]) =>
+    readingList({ ...state, papers, translation_mode }, { ...initialFilters, query }, device).items.length;
+  assert.equal(matches("本机译文"), 1);
+  assert.equal(matches("模型译文", "local"), 0);
+  assert.equal(matches("本机译文", "llm"), 0);
+  assert.equal(matches("模型译文", "llm"), 1);
+  assert.equal(matches("SQL", "llm"), 1);
+});
+
 test("device translation preserves Hacker News labels and releases the device translator", async () => {
   const calls: string[] = [];
   const previous = Object.getOwnPropertyDescriptor(globalThis, "Translator");

@@ -10,5 +10,5 @@
     "@savalet/plugin-host": "workspace:*",
     "@savalet/policy-core": "workspace:*"
   },
-  "scripts": { "test": "node --test \"src/**/*.test.ts\"" }
+  "scripts": { "test": "node ../../scripts/run-check.mjs node --test \"src/**/*.test.ts\"" }
 }

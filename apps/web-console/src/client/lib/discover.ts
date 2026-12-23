@@ -33,7 +33,7 @@ export function readingList(state: DiscoveryState, filters: ReadingFilters, tran
     if (topic && !item.matches.includes(topic)) continue;
     let score = 0;
     if (words.length) {
-      const translated = translations.get(item.id) ?? item.translation;
+      const translated = state.translation_mode === "llm" ? item.translation : translations.get(item.id);
       const title = normalize([item.title, translated?.title].join(" "));
       const fields = normalize([item.id, item.blog?.name ?? "arXiv", item.blog?.url, ...item.authors,
         ...item.matches, item.summary, translated?.summary].join(" "));

@@ -754,12 +754,16 @@ export interface DiscoveryPaper {
   published: string;
 }
 export type DiscoveryMark = "saved" | "hidden" | "none";
+/** Owner-only console preference. Choosing an engine never requests a translation. */
+export type DiscoveryTranslationMode = "local" | "llm";
 export type DiscoveryAction =
+  | { action: "translation_mode"; mode: DiscoveryTranslationMode }
   | { action: "settings"; topics: string[]; daily: boolean; blogs?: boolean; sources?: DiscoverySource[]; show_suggestions?: boolean }
   | { action: "refresh" }
   | { action: "mark"; id: string; mark: DiscoveryMark };
 export type DiscoveryEntry = DiscoveryPaper & { matches: string[]; mark: DiscoveryMark };
 export interface DiscoveryState {
+  translation_mode?: DiscoveryTranslationMode;
   sources: DiscoverySource[];
   source_options: { id: DiscoverySource; name: string }[];
   show_suggestions: boolean;

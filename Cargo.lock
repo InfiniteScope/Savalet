@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "savalet-catalog"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "chrono",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "savalet-index"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "rusqlite",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "savalet-protocol"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "savalet-security"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "savalet-protocol",
  "thiserror",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "savalet-watcher"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "notify",
  "savalet-catalog",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "savaletd"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "axum",
  "blake3",

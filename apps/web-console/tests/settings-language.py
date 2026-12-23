@@ -101,8 +101,9 @@ def check(page, lang):
                     topic.press("Enter")
                 verify("Help")
         verify(title)
-        page.set_viewport_size({"width": 700, "height": 790})
-        verify(title)
+        for width in (700, 420):
+            page.set_viewport_size({"width": width, "height": 790})
+            verify((title, width))
         page.set_viewport_size({"width": 1360, "height": 900})
     search = page.locator(".v2-modal-search-input")
     search.fill("Local history" if en else "本机记录")
@@ -144,6 +145,9 @@ def exercise(browser, theme):
             page.locator("button.v2-footer-settings-btn").click()
             for language in ("en", "zh"):
                 page.locator(".v2-modal-tab-label").nth(1).click()
+                large = (theme == "dark") == (language == "en")
+                page.locator('[data-setting="font"]').get_by_role("button", name="125%" if large else "100%").click()
+                expect(page.locator("html")).to_have_attribute("data-font", "xl" if large else "md")
                 page.locator('[data-setting="language"] button').nth(int(language == "en")).click()
                 expect(page.locator("html")).to_have_attribute("lang", "en" if language == "en" else "zh-CN")
                 check(page, language)

@@ -77,7 +77,7 @@ import {
  */
 
 export const APP_CLI_NAME = "@savalet/app-cli";
-export const CLI_VERSION = "0.2.2";
+export const CLI_VERSION = "0.2.3";
 
 export interface CliIo {
   out(line: string): void;

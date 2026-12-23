@@ -13,11 +13,12 @@ isolated_server = runpy.run_path(str(Path(__file__).with_name("interaction-smoke
 def exercise(browser, desktop, lang, theme):
     errors, deliveries, streams = [], [], []
     native_value, fail_native_write = None, False
+    native_style, tests = "system", []
     with tempfile.TemporaryDirectory(prefix="savalet-ui-") as home, isolated_server(home) as origin, browser.new_context(
         color_scheme=theme, viewport={"width": 1260 if desktop else 820, "height": 798}, service_workers="block"
     ) as ctx:
         def route(r):
-            nonlocal native_value
+            nonlocal native_value, native_style
             req = r.request
             if not req.url.startswith(origin + "/"):
                 errors.append("Unexpected external request")
@@ -28,6 +29,10 @@ def exercise(browser, desktop, lang, theme):
                 data = res.json()
                 data.update(desktop_host=desktop, llm={**data.get("llm", {}), "configured": True})
                 return r.fulfill(response=res, json=data)
+            if path == "/api/admin/desktop/window/test-attention":
+                assert desktop and req.method == "POST" and not req.post_data
+                tests.append(native_style)
+                return r.fulfill(json=dict(ok=True, delivery="popup" if native_style == "popup" else "sent"))
             if path == "/api/admin/desktop/window/attention":
                 assert desktop and req.method == "POST" and not req.post_data
                 deliveries.append(path)
@@ -40,11 +45,17 @@ def exercise(browser, desktop, lang, theme):
             if path == "/api/admin/desktop/shell":
                 command = req.post_data_json
                 if command.get("action") == "preferences":
-                    assert set(command) == {"action", "notify_on_complete"}
-                    assert isinstance(command["notify_on_complete"], bool)
-                    if not fail_native_write:
-                        native_value = command["notify_on_complete"]
-                return r.fulfill(json=dict(notify_on_complete=native_value, close_mode="ask",
+                    if "notification_style" in command:
+                        assert set(command) == {"action", "notification_style"}
+                        assert command["notification_style"] in ("system", "popup")
+                        if not fail_native_write:
+                            native_style = command["notification_style"]
+                    else:
+                        assert set(command) == {"action", "notify_on_complete"}
+                        assert isinstance(command["notify_on_complete"], bool)
+                        if not fail_native_write:
+                            native_value = command["notify_on_complete"]
+                return r.fulfill(json=dict(notify_on_complete=native_value, notification_style=native_style, close_mode="ask",
                                            tray_available=True, hotkey="space", hotkey_active=True,
                                            companion_enabled=False, companion_visible=False, expanded=False,
                                            english=lang == "en", dark=theme == "dark", mac=False, asking=False))
@@ -139,6 +150,35 @@ def exercise(browser, desktop, lang, theme):
         change(False, fail=True)
         change(False)
         visit()
+        if desktop:
+            page.set_viewport_size({"width": 760, "height": 690})
+            page.keyboard.press("Control+,")
+            row = page.locator('[data-setting="notify"]')
+            popup = row.get_by_role("button", name="Savalet 浮窗" if lang == "zh" else "Savalet popup")
+            test = row.get_by_role("button", name="发送测试提醒" if lang == "zh" else "Send test alert")
+            status = row.get_by_role("status")
+            expect(popup).to_have_attribute("aria-pressed", "false")
+            test.click()
+            expect(status).to_contain_text("Windows")
+            fail_native_write = True
+            popup.click()
+            expect(status).to_contain_text("保存失败" if lang == "zh" else "Could not save")
+            expect(popup).to_have_attribute("aria-pressed", "false")
+            fail_native_write = False
+            popup.press("Space")
+            expect(popup).to_have_attribute("aria-pressed", "true")
+            expect(status).to_contain_text("已保存" if lang == "zh" else "saved")
+            assert native_value is True and native_style == "popup"
+            test.click()
+            expect(status).to_contain_text("右下角" if lang == "zh" else "bottom right")
+            assert tests == ["system", "popup"]
+            assert row.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            page.keyboard.press("Escape")
+            page.set_viewport_size({"width": 1260, "height": 798})
+            visit()
+            page.keyboard.press("Control+,")
+            expect(popup).to_have_attribute("aria-pressed", "true")
+            page.keyboard.press("Escape")
         pending = start(1)
         change(True)
         finish(pending, "private-one", 0)
@@ -156,6 +196,11 @@ def exercise(browser, desktop, lang, theme):
                 assert previous != origin
                 visit()
                 assert not page.evaluate('localStorage.getItem("savalet.ui_prefs.v1")')
+                page.keyboard.press("Control+,")
+                expect(popup).to_have_attribute("aria-pressed", "true")
+                row.get_by_role("button", name="系统通知" if lang == "zh" else "System notification").click()
+                expect(popup).to_have_attribute("aria-pressed", "false")
+                page.keyboard.press("Escape")
                 finish(start(5), "private-after-relaunch", 2)
                 change(True)
                 assert native_value is False

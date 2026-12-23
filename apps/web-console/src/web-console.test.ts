@@ -1912,6 +1912,11 @@ test("settings search locates individual controls, routes models and respects gu
   assert.deepEqual(settingsDestinations("  ", "zh", true), []);
   assert.equal(settingsDestinations("只读", "zh", true)[0]?.id, "defaultWrite");
   assert.equal(settingsDestinations("代码 字号", "zh", true)[0]?.id, "codeFont");
+  assert.equal(settingsDestinations("字体大小", "zh", false)[0]?.id, "font");
+  assert.equal(settingsDestinations("Mozilla", "en", true, false, true)[0]?.id, "translation");
+  assert.equal(settingsDestinations("术语表", "zh", true, true)[0]?.tab, "appearance");
+  assert.deepEqual(settingsDestinations("glossary", "en", false, true), []);
+  assert.deepEqual(settingsDestinations("语言包", "zh", true, false, false), []);
   assert.equal(settingsDestinations("重排", "zh", true)[0]?.id, "rerank");
   assert.equal(settingsDestinations("RECALL test", "en", true)[0]?.id, "recall");
   assert.equal(settingsDestinations("导出 画像", "zh", true)[0]?.id, "pack");

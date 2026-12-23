@@ -64,6 +64,8 @@ pnpm package:windows -Notes "本次版本的更新说明"
 
 测试版改用 `pnpm package:windows -Beta -Notes "本次测试版的更新说明"`。打包参数决定客户端使用的通道，GitHub 的预发布标记不会改变已经安装的程序。
 
+打包时桌面端与数据服务的编译缓存分别保存在仓库内的 `artifacts/build/native/desktop/` 和 `artifacts/build/native/desktop-engine/`。每次组装使用独立的 `artifacts/build/windows-stage/` 子目录，临时文件写到 `artifacts/tmp/`。这些路径与安装目录和签名私钥分开。
+
 [打包脚本](../scripts/windows/package.ps1)从 [Tauri 配置](../apps/desktop/src-tauri/tauri.conf.json)读取三段式版本号，构建前端与 Rust 服务，再按[文件清单](../scripts/desktop/stage.mjs)组装运行时。初次构建需要联网获取打包工具、Node 授权文本和固定校验值的 Liberation 字体源码。安装目录的 `runtime/` 含 Apache-2.0 正文、NOTICE 与第三方说明，`runtime/licenses/` 含本机依赖表、许可文本与相关源码。开发命令生成的单个桌面程序仍依赖工作区。
 
 成品直接写入仓库根目录下的 `release\`，该目录由 Git 忽略。安装包、签名和 ZIP 按版本命名，`latest.json` 和 `SHA256SUMS` 对应最近一次构建。若工作区带有低完整性标签，直接运行安装包可能无法写入安装目录。请将同名 ZIP 解压到用户的“下载”目录，再运行其中的安装包。ZIP 仅供本地使用，应用内更新仍使用已签名的 EXE。

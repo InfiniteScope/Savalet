@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { completionAlert, alertFeedback } from "./client/lib/completion-alert.ts";
+import { completionAlert, alertFeedback, testAlertFeedback } from "./client/lib/completion-alert.ts";
+
+test("test results distinguish a system request, visible popup, quiet state and failed delivery", () => {
+  assert.match(testAlertFeedback("sent", true, false, true), /已提交给 Windows.*Savalet 浮窗/);
+  assert.match(testAlertFeedback("popup", true, true, true), /popup opened/);
+  assert.match(testAlertFeedback("quiet", true, false, true), /不接受打扰/);
+  assert.match(testAlertFeedback("blocked", true, false, true), /已拦截/);
+  assert.match(testAlertFeedback("disabled", true, true, true), /off/);
+  assert.match(testAlertFeedback("foreground", true, true, true), /Could not confirm/);
+  assert.doesNotMatch(testAlertFeedback("sent", true, true, false), /Windows|popup/);
+  assert.match(testAlertFeedback("sent", false, true, false), /browser/);
+  assert.equal(alertFeedback("quiet", true, true), "");
+});
 
 test("browser alerts include blurred windows, never send chat text and do not need native access", async t => {
   const sent: Array<{ title: string; body: string }> = [];

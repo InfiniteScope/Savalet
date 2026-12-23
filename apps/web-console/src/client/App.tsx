@@ -69,6 +69,7 @@ import {
 import type { ChatRequestBody } from "./lib/api.ts";
 import {
   applyFontScale,
+  FONT_KEY,
   applyLanguage,
   applyThemeMode,
   effectiveTheme,
@@ -726,10 +727,6 @@ export function App() {
   }, [themeMode]);
 
   useEffect(() => {
-    applyFontScale(fontScale, false);
-  }, [fontScale]);
-
-  useEffect(() => {
     applyLanguage(language, false);
   }, [language]);
 
@@ -740,6 +737,7 @@ export function App() {
   useEffect(() => {
     const refresh = (event: StorageEvent) => {
       if (event.key === null || event.key === UI_PREFS_STORAGE_KEY) setUiPrefs(readUiPreferences());
+      if (event.key === null || event.key === FONT_KEY) setFontScale(resolveInitialFontScale());
     };
     window.addEventListener("storage", refresh);
     return () => window.removeEventListener("storage", refresh);
@@ -770,8 +768,9 @@ export function App() {
   }, [resolvedTheme]);
 
   const handleFontScaleChange = useCallback((scale: FontScale) => {
+    if (!applyFontScale(scale, true)) return false;
     setFontScale(scale);
-    applyFontScale(scale, true);
+    return true;
   }, []);
 
   const handleLanguageChange = useCallback((lang: UiLanguage) => {
@@ -3159,6 +3158,10 @@ export function App() {
   // Installed builds pick a new loopback port on launch, so the desktop
   // preference takes precedence over this origin's browser storage.
   nativeAlertPreference.current = shell.active ? shell.state?.notify_on_complete : undefined;
+  const effectiveFontScale = shell.active ? shell.state?.font_scale ?? fontScale : fontScale;
+  useEffect(() => {
+    applyFontScale(effectiveFontScale, false);
+  }, [effectiveFontScale]);
 
   useEffect(() => {
     if (!shell.active || !shell.state?.companion_enabled || typeof BroadcastChannel === "undefined") return;
@@ -4492,7 +4495,7 @@ export function App() {
         }}
         themeMode={themeMode}
         onThemeModeChange={handleThemeModeChange}
-        fontScale={fontScale}
+        fontScale={effectiveFontScale}
         onFontScaleChange={handleFontScaleChange}
         language={language}
         onLanguageChange={handleLanguageChange}

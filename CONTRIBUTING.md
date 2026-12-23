@@ -44,10 +44,14 @@ Rust 负责存储、索引、路径检查，TypeScript 负责请求编排。通�
 
 在仓库根目录选择相关命令。跨模块改动同时验证上下游。
 
+临时脚本放在 `artifacts/scripts/`，日志放在 `artifacts/logs/`。整个 `artifacts/` 目录已由 Git 忽略。可复用的回归测试依然随源码提交。
+
+`pnpm test`、各包的 `test` 和 `pnpm test:rust` 为每次运行分配独立的 `artifacts/tests/` 子目录，结束时清理。临时脚本可用 `node scripts/run-check.mjs node artifacts/scripts/example.mjs` 运行，单个 Rust 包可用 `node scripts/run-check.mjs cargo test -p savalet-security`。其他工具可为当前进程设置 `TEMP`、`TMP`、`TMPDIR` 指向仓库内已创建的 `artifacts/tmp/`，无需修改系统环境变量。桌面编译缓存放在 `artifacts/build/native/`，正式安装包仍在 `release/`。
+
 | 改动 | 检查 |
 |---|---|
 | 文档 | 核对命令和链接，执行 `git diff --check` |
-| Rust 数据面 | `cargo build -p savaletd`、`cargo test --workspace` |
+| Rust 数据面 | `cargo build -p savaletd`、`pnpm test:rust` |
 | TypeScript | `pnpm typecheck`、`pnpm test`，单包可用 `pnpm --filter @savalet/app-server test` |
 | 工作台 | `pnpm build:web`、`pnpm --filter @savalet/app-web-console typecheck`、`pnpm --filter @savalet/app-web-console test` |
 | 桌面宿主 | `pnpm --filter @savalet/app-desktop test:rust`，按[平台指南](docs/desktop-platforms.md)验证启动与退出 |

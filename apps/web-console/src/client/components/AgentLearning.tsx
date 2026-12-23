@@ -2,6 +2,7 @@ import { HISTORY_SOURCES, PROMPT_HOOKS, isHistorySource, isPromptHook, type Hist
 import { hookConfigLocation, hookSnippet, type LocalLaunch } from "../lib/prompt-hooks.ts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { agentLearningApi, type AgentLearningStatus, type LearningAction, type LearningMode } from "../lib/api.ts";
+import { SettingHelp } from "./SettingHelp.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import "./agent-learning.css";
 
@@ -224,40 +225,45 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
         <span>{status?.clients.filter(item => isPromptHook(item.client) === isHook && item.enabled).length ?? 0}</span>
       </button>)}
     </div>
-    <p>{hooks ? (en ? "Enable a source, then add its snippet to the client's hooks. Only new prompts are processed. Turn it off here and remove the hook to stop launching it."
-      : "先开启来源，再把配置片段合并到客户端的 Hooks 设置。只分析新提交的发言。关闭开关即可停止学习，移除配置可避免客户端继续启动程序。")
-      : (en ? "Watch selected log folders for changes. Replies help verify choices. Gaps are possible in long or unsupported histories."
-      : "授权后关注对话记录的变化，用上一条回复核对你采纳了什么。过长或格式不支持的记录可能跳过。")}</p>
-    <p>{hooks ? (en ? "New prompts stay local. No model calls." : "新消息事件仅在本机分析，不调用模型。")
-      : (en ? "Local uses no model. Smart sends locally selected excerpts. Deep sends a broader selection. Both need your approval per client."
-      : "默认仅在本机分析，不调用模型。智能模式先在本机筛选，深度模式发送更多符合条件的片段，均需逐个客户端确认。")}
-      {en ? " Review drafts under Profile before they take effect." : "建议在「用户画像 → 待审建议」中确认后生效。"}</p>
+    <p className="learning-scope">
+      {hooks ? (en ? "Add the hook to your client after enabling it. New prompts stay local." : "开启后需在客户端配置 Hook。只在本机处理新消息。")
+        : (en ? "Local by default. Smart and Deep send excerpts to a model with per-client approval."
+          : "默认仅本机。智能、深度模式须逐个授权，才会将片段发送给模型。")}
+      <SettingHelp label={en ? "About learning permissions" : "学习权限说明"}>{hooks
+        ? (en ? "Turn off learning here and remove the hook in your client to stop the program from launching."
+          : "在这里关闭开关可停止学习。移除客户端的 Hook 可避免继续启动程序。")
+        : (en ? "Only approved logs are watched. Replies help confirm your choices. Long or unsupported logs may be skipped. Smart filters on device. Deep sends more excerpts."
+          : "只跟踪已授权的记录，用上一条回复核对你的选择。过长或不支持的记录可能跳过。智能模式先在本机筛选，深度模式发送更多片段。")}</SettingHelp>
+    </p>
     {status && !status.available && <p className="agent-learning-alert">{en ? "Enable automatic profile suggestions under Security first." : "请先在「安全与权限」中开启「自动归纳用户画像建议」。"}</p>}
     {!hooks && status?.available && <div className="agent-learning-history">
       <label>
         <input type="checkbox" checked={includeRecent} disabled={pending} aria-describedby="history-default-help"
           onChange={e => void apply({ action: "set_recent_default", recent: e.currentTarget.checked })} />
-        {en ? "Include the last 7 days of history when I enable a client" : "开启客户端时，也整理它近 7 天的对话"}
+        {en ? "Include the past 7 days for newly enabled clients" : "新开启的客户端补读近 7 天"}
       </label>
+      <SettingHelp label={en ? "About the 7-day default" : "补读范围说明"}>{en
+        ? "Leave unchecked for new messages only. This setting never changes existing permissions."
+        : "不勾选时只读开启后的新消息。已开启的客户端不受影响。"}</SettingHelp>
       <span role="status" className={!savingDefault && saveResult === "failed" ? "agent-learning-alert" : undefined}>
         {savingDefault ? (en ? "Saving…" : "保存中…")
           : saveResult === "failed" ? (en ? "Couldn’t save. Try again." : "保存失败，请重试")
           : saveResult === "saved" ? (en ? "Saved" : "已保存") : (en ? "Autosaves" : "自动保存")}
       </span>
-      <p id="history-default-help">{en
-        ? "Applies only to clients you enable from now on. Leave unchecked to start with new messages. Existing permissions stay unchanged."
-        : "只对之后手动开启的客户端生效。未勾选时只整理开启后的新消息，已开启的客户端不受影响。"}</p>
+      <span className="sr-only" id="history-default-help">{en ? "Existing permissions stay unchanged." : "已开启的客户端不受影响。"}</span>
     </div>}
-    {!hooks && historyEnabled && status?.available && <p className="agent-learning-model">{status.model
-      ? <>{en ? "Review model" : "归纳模型"} · <strong>{status.model.label}</strong> · {status.model.host}
-        <small>{status.model.route === "simple"
-          ? (en ? "Smart routing is on. Uses the model for simple questions." : "智能路由已开启，跟随「简单问答」模型。")
-          : status.model.route === "default" ? (en ? "Follows your default chat model." : "跟随对话中的默认模型。")
-          : (en ? "Uses the configured fallback model." : "使用服务配置中的备用模型。")}
-          {!modelEnabled && (en ? " All sources are local. No messages are sent." : "当前均为仅本机，未向模型发送消息。")}</small></>
-      : (en ? "Local only. Check the default or simple questions model under Models & RAG to use Smart or Deep."
-        : "当前仅本机分析。请在「模型与 RAG」中检查默认模型或「简单问答」模型，再选择智能或深度模式。")}</p>}
-    {!hooks && status?.usage && (!!status.usage.requests || modelEnabled) && <ModelUsage usage={status.usage} en={en} />}
+    {!hooks && <div className="learning-meta">
+      {historyEnabled && status?.available && <p className="agent-learning-model">{status.model
+        ? <>{en ? "Review model" : "归纳模型"} · <strong>{status.model.label}</strong> · {status.model.host}
+          <small>{status.model.route === "simple"
+            ? (en ? "Smart routing is on. Uses the model for simple questions." : "智能路由已开启，跟随「简单问答」模型。")
+            : status.model.route === "default" ? (en ? "Follows your default chat model." : "跟随对话中的默认模型。")
+            : (en ? "Uses the configured fallback model." : "使用服务配置中的备用模型。")}
+            {!modelEnabled && (en ? " All sources are local. No messages are sent." : "当前均为仅本机，未向模型发送消息。")}</small></>
+        : (en ? "Local only. Check the default or simple questions model under Models & RAG to use Smart or Deep."
+          : "当前仅本机分析。请在「模型与 RAG」中检查默认模型或「简单问答」模型，再选择智能或深度模式。")}</p>}
+      {status?.usage && (!!status.usage.requests || modelEnabled) && <ModelUsage usage={status.usage} en={en} />}
+    </div>}
     <div className="agent-learning-clients">
       {sources.map(item => {
         const { client } = item;
@@ -341,7 +347,7 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
     <div className="agent-learning-footer">
       <span role="status">{failed || loadFailed ? (en ? "Could not update. Try again." : "操作失败，请重试。") :
         hooks ? (en ? "A grant alone does not confirm installation." : "授权状态不代表客户端已经安装。") :
-          (en ? "Only enabled sources are checked." : "只整理已授权的本机记录。")}</span>
+          (en ? "Review suggestions in Profile → Pending before they take effect." : "在「用户画像 → 待审建议」确认后生效。")}</span>
       {onReviewSuggestions && count > 0 && <button type="button" className="v2-btn-pill" disabled={pending}
         onClick={onReviewSuggestions}>{en ? "Review suggestions" : "查看待审建议"}</button>}
       {loadFailed ? <button type="button" className="v2-btn-pill" disabled={pending}

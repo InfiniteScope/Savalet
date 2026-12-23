@@ -482,6 +482,10 @@ test("translation sends only a stored title and excerpt, reuses results and inva
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "discovery.json");
   const d = new Discovery(config, file, async () => feed);
+  assert.equal(d.view().translation_mode, "local");
+  assert.equal(d.update({ action: "translation_mode", mode: "unknown" }), false);
+  assert.ok(d.update({ action: "translation_mode", mode: "llm" }));
+  assert.equal(d.view().configured, false);
   d.update({ ...settings, topics: ["PRIVATE_INTEREST"] });
   await d.refresh();
   const id = "2612.12341";
@@ -501,6 +505,10 @@ test("translation sends only a stored title and excerpt, reuses results and inva
   const stored = JSON.parse(readFileSync(file, "utf8"));
   writeFileSync(file, JSON.stringify({ ...stored, checked_at: null }));
   const restored = new Discovery(config, file, async () => feed.replace("for Agents", "for Robots"));
+  assert.equal(restored.view().translation_mode, "llm");
+  assert.ok(restored.update({ action: "translation_mode", mode: "local" }));
+  assert.deepEqual(restored.view().topics, ["PRIVATE_INTEREST"]);
+  assert.equal(new Discovery(config, file).translationMode, "local");
   assert.equal(restored.view().papers[0]?.mark, "saved");
   assert.deepEqual(await restored.translate(id, gateway), result);
   assert.equal(gateway.callCount, 1);

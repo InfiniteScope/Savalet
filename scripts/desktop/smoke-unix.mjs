@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { artifactDirectory, withTemp } from "../artifacts.mjs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { distribution, extractInstaller } from "./package-unix.mjs";
@@ -16,7 +16,7 @@ const desktop = "apps/desktop/src-tauri";
 const { identifier, productName } = JSON.parse(readFileSync(desktop + "/tauri.conf.json", "utf8"));
 // macOS aliases /var to /private/var. Tauri intentionally rejects symlinks
 // in the executable's path on this platform. Use the real directory at launch.
-const root = realpathSync(mkdtempSync(join(tmpdir(), "Savalet 体验 ")));
+const root = realpathSync(mkdtempSync(join(artifactDirectory("tests"), "Savalet 体验 ")));
 const home = join(root, "home");
 const contents = join(root, "Savalet.app", "Contents");
 const binary = mac ? join(contents, "MacOS") : join(root, "usr/bin");
@@ -24,7 +24,7 @@ const command = join(binary, mac ? productName : "savalet-desktop");
 const resources = mac ? join(contents, "Resources") : join(root, "usr/lib", productName);
 const runtime = join(resources, "runtime");
 const bundledNode = join(runtime, "node");
-const env = { ...process.env, HOME: home, XDG_DATA_HOME: join(home, "local data") };
+const env = withTemp({ ...process.env, HOME: home, XDG_DATA_HOME: join(home, "local data") }, root);
 for (const key of Object.keys(env)) {
   if (/^(SAVALET_|NODE_OPTIONS|NODE_PATH|GITHUB_|ACTIONS_|TAURI_SIGNING_|APPLE_)/i.test(key)) delete env[key];
 }

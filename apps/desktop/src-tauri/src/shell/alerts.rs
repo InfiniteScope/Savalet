@@ -3,6 +3,11 @@ use super::Shell;
 use std::sync::atomic::Ordering::Relaxed;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+#[cfg(windows)]
+mod popup;
+#[cfg(windows)]
+pub(super) use popup::dismiss as dismiss_popup;
+
 fn needs_alert(test: bool, visible: bool, minimized: bool, focused: bool) -> bool {
     test || !visible || minimized || !focused
 }
@@ -112,12 +117,7 @@ fn badged(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
 #[cfg(windows)]
 fn send(app: &AppHandle, body: &'static str, quick: bool) -> &'static str {
     let handle = app.clone();
-    // Only installed builds have a registered AppUserModelID. A development
-    // build uses its own tray, never a different app's toast identity.
-    if !cfg!(feature = "packaged") {
-        return windows_tray(app, body);
-    }
-    let delivery = windows_toast(app.config().identifier.as_str(), body, move || {
+    let open = move || {
         let app = handle.clone();
         let _ = handle.run_on_main_thread(move || {
             if quick
@@ -133,11 +133,51 @@ fn send(app: &AppHandle, body: &'static str, quick: bool) -> &'static str {
             }
             super::activate(&app, super::Target::Main, None);
         });
-    });
+    };
+    if app.state::<Shell>().prefs().notification_style == super::NotificationStyle::Popup {
+        return popup::show(app, body, open);
+    }
+    // Tray balloons get an OS-generated identity per executable path. Prefer
+    // our registered Start menu identity even when running from a checkout.
+    let id = notification_id(&app.config().identifier);
+    if !cfg!(feature = "packaged") && !registered(id) {
+        return windows_tray(app, body);
+    }
+    let delivery = windows_toast(id, body, open);
     if delivery == "unavailable" {
         windows_tray(app, body)
     } else {
         delivery
+    }
+}
+
+// The dev runtime appends ".dev" for single-instance isolation. Only the
+// notification sender maps back to the registered Start menu shortcut.
+#[cfg(windows)]
+fn notification_id(runtime_id: &str) -> &str {
+    runtime_id.strip_suffix(".dev").unwrap_or(runtime_id)
+}
+
+#[cfg(windows)]
+fn registered(id: &str) -> bool {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        UI::Shell::SHParseDisplayName,
+    };
+    let name: Vec<u16> = format!("shell:AppsFolder\\{id}\0").encode_utf16().collect();
+    let mut item = null_mut();
+    // SAFETY: this is a fixed app ID from tauri.conf.json. Balance every
+    // successful COM init on this worker, including S_FALSE, and free the PIDL.
+    unsafe {
+        let init = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
+        let result = SHParseDisplayName(name.as_ptr(), null_mut(), &mut item, 0, null_mut());
+        let exists = result >= 0 && !item.is_null();
+        CoTaskMemFree(item.cast());
+        if init >= 0 {
+            CoUninitialize();
+        }
+        exists
     }
 }
 
@@ -262,6 +302,68 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn development_and_installed_builds_resolve_the_same_notification_sender() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+        let id = config["identifier"].as_str().unwrap();
+        assert_eq!(notification_id(id), id);
+        assert_eq!(notification_id(&format!("{id}.dev")), id);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Uses an isolated hidden WebView2 and shows a real completion popup"]
+    fn windows_background_completion() {
+        use crate::shell::{NotificationStyle, Preferences, shell_at};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("desktop.json");
+        let webview = tmp.path().join("webview");
+        Preferences {
+            notification_style: NotificationStyle::Popup,
+            notify_on_complete: Some(true),
+            ..Preferences::default()
+        }
+        .save(&path)
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut context = tauri::generate_context!();
+        context
+            .config_mut()
+            .identifier
+            .push_str(".notification-test");
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(shell_at(path, Some(webview.clone())))
+            .setup(move |app| {
+                let window =
+                    tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+                        .data_directory(webview)
+                        .visible(false)
+                        .focused(false)
+                        .build()?;
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let result = deliver(&window, "attention");
+                    let _ = tx.send((result, window.is_visible().ok()));
+                    std::thread::sleep(Duration::from_millis(6800));
+                    handle.exit(0);
+                });
+                Ok(())
+            })
+            .build(context)
+            .unwrap();
+        assert_eq!(app.run_return(|_, _| {}), 0);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            ("popup", Some(false))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore = "Sends one real Windows test alert with a temporary tray icon"]
     fn windows_test_notification() {
         let app = tauri::test::mock_app();
@@ -285,7 +387,15 @@ mod tests {
     fn windows_installed_notification() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
-        let id = config["identifier"].as_str().unwrap();
+        let runtime = format!("{}.dev", config["identifier"].as_str().unwrap());
+        let id = notification_id(&runtime);
+        assert!(
+            registered(id),
+            "Windows has no Savalet Start menu registration"
+        );
+        assert!(!registered(
+            "io.infinitescope.savalet.missing-test-identity"
+        ));
         let status = windows_toast(id, message(true, false, false), || {});
         assert_eq!(status, "sent");
         std::thread::sleep(std::time::Duration::from_secs(3));

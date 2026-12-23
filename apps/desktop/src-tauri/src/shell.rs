@@ -32,6 +32,23 @@ pub enum Hotkey {
     Off,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationStyle {
+    #[default]
+    System,
+    Popup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontScale {
+    Sm,
+    Md,
+    Lg,
+    Xl,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Preferences {
@@ -39,6 +56,8 @@ struct Preferences {
     hotkey: Hotkey,
     // None retains an existing webview choice until the first native save.
     notify_on_complete: Option<bool>,
+    font_scale: Option<FontScale>,
+    notification_style: NotificationStyle,
     hidden: bool,
     // Physical pixels so that a removed display or a scale change can be detected.
     anchor: Option<(i32, i32)>,
@@ -103,6 +122,8 @@ pub enum Request {
         close_mode: Option<CloseMode>,
         hotkey: Option<Hotkey>,
         notify_on_complete: Option<bool>,
+        font_scale: Option<FontScale>,
+        notification_style: Option<NotificationStyle>,
     },
     Decide {
         decision: CloseMode,
@@ -155,7 +176,18 @@ pub fn install(app: &tauri::App, data_dir: Option<PathBuf>) -> tauri::Result<()>
         }
     }
     let path = root.join("desktop.json");
-    let shell = Shell {
+    app.manage(shell_at(path, data_dir));
+    match tray::Tray::create(app.handle()) {
+        Ok(menu) => {
+            let _ = app.state::<Shell>().menu.set(menu);
+        }
+        Err(err) => eprintln!("[savalet-desktop] Tray unavailable: {err}"),
+    }
+    Ok(())
+}
+
+fn shell_at(path: PathBuf, data_dir: Option<PathBuf>) -> Shell {
+    Shell {
         preferences: Mutex::new(Preferences::load(&path)),
         path,
         data_dir,
@@ -172,15 +204,7 @@ pub fn install(app: &tauri::App, data_dir: Option<PathBuf>) -> tauri::Result<()>
         expanded: AtomicBool::new(false),
         moves: std::sync::atomic::AtomicU64::new(0),
         registered: Mutex::default(),
-    };
-    app.manage(shell);
-    match tray::Tray::create(app.handle()) {
-        Ok(menu) => {
-            let _ = app.state::<Shell>().menu.set(menu);
-        }
-        Err(err) => eprintln!("[savalet-desktop] Tray unavailable: {err}"),
     }
-    Ok(())
 }
 
 fn notify(window: &WebviewWindow, data: Value) -> tauri::Result<()> {
@@ -348,6 +372,8 @@ impl Shell {
             "close_mode": preferences.close_mode, "tray_available": self.menu.get().is_some(),
             "hotkey": preferences.hotkey,
             "notify_on_complete": preferences.notify_on_complete,
+            "font_scale": preferences.font_scale,
+            "notification_style": cfg!(windows).then_some(preferences.notification_style),
             "hotkey_active": self.registered.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             "companion_enabled": self.enabled.load(Relaxed),
             "companion_visible": visible, "expanded": self.expanded.load(Relaxed),
@@ -392,7 +418,16 @@ impl Shell {
             }
             Request::Plugin { enabled } => self.set_enabled(app, enabled, true)?,
             Request::Status => return Ok(self.snapshot(app)),
-            Request::Preferences { close_mode, hotkey, notify_on_complete } => {
+            Request::Preferences {
+                close_mode,
+                hotkey,
+                notify_on_complete,
+                font_scale,
+                notification_style,
+            } => {
+                if notification_style.is_some() && !cfg!(windows) {
+                    return Err("NOTIFICATION_STYLE_UNAVAILABLE");
+                }
                 if close_mode == Some(CloseMode::Tray) && self.menu.get().is_none() {
                     return Err("TRAY_UNAVAILABLE");
                 }
@@ -406,7 +441,19 @@ impl Shell {
                     if let Some(enabled) = notify_on_complete {
                         prefs.notify_on_complete = Some(enabled);
                     }
+                    if let Some(scale) = font_scale {
+                        prefs.font_scale = Some(scale);
+                    }
+                    if let Some(style) = notification_style {
+                        prefs.notification_style = style;
+                    }
                 })?;
+                #[cfg(windows)]
+                if notify_on_complete == Some(false)
+                    || notification_style == Some(NotificationStyle::System)
+                {
+                    alerts::dismiss_popup();
+                }
                 if hotkey.is_some() {
                     self.configure_hotkey(app);
                 }
@@ -461,10 +508,25 @@ mod tests {
         prefs.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).close_mode, CloseMode::Tray);
         assert_eq!(Preferences::load(&path).notify_on_complete, None);
+        assert_eq!(Preferences::load(&path).font_scale, None);
+        for scale in [FontScale::Sm, FontScale::Md, FontScale::Lg, FontScale::Xl] {
+            prefs.font_scale = Some(scale);
+            prefs.save(&path).unwrap();
+            assert_eq!(Preferences::load(&path).font_scale, Some(scale));
+        }
+        assert_eq!(
+            Preferences::load(&path).notification_style,
+            NotificationStyle::System
+        );
+        prefs.notification_style = NotificationStyle::Popup;
         for value in [true, false] {
             prefs.notify_on_complete = Some(value);
             prefs.save(&path).unwrap();
             assert_eq!(Preferences::load(&path).notify_on_complete, Some(value));
+            assert_eq!(
+                Preferences::load(&path).notification_style,
+                NotificationStyle::Popup
+            );
         }
         prefs.close_mode = CloseMode::Exit;
         prefs.save(&path).unwrap();
@@ -479,6 +541,8 @@ mod tests {
         for bad in [
             json!({"action":"show","target":"file:///secret"}),
             json!({"action":"preferences","hotkey":"Alt+F4"}),
+            json!({"action":"preferences","notification_style":"both"}),
+            json!({"action":"preferences","font_scale":"large"}),
             json!({"action":"decide","decision":"delete","remember":true}),
         ] {
             assert!(serde_json::from_value::<Request>(bad).is_err());

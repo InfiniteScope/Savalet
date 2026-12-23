@@ -181,6 +181,7 @@ export async function searchRecentPosts(config: WebToolsConfig, topics: readonly
 }
 
 interface Store {
+  translation_mode?: DiscoveryState["translation_mode"];
   sources?: DiscoverySource[];
   show_suggestions?: boolean;
   blogs?: boolean;
@@ -248,6 +249,10 @@ export class Discovery {
     return this.state.show_suggestions !== false;
   }
 
+  get translationMode() {
+    return this.state.translation_mode === "llm" ? "llm" : "local";
+  }
+
   view(interests = new Map<string, number>()): DiscoveryState {
     const show_suggestions = this.shouldUseInterests();
     const suggestions = show_suggestions ? orderedTopics(interests) : [];
@@ -282,7 +287,7 @@ export class Discovery {
       .sort((a, b) => b.score - a.score || b.published.localeCompare(a.published) || b.id.localeCompare(a.id));
     const recommended = ranked.filter(p => !topics.length || p.matches.length || p.mark !== "none");
     const other = ranked.filter(p => topics.length && !p.matches.length && p.mark === "none").map(({ score, ...p }) => p);
-    return { topics, daily, checked_at, suggestions, issue: this.config.enabled ? issue : "disabled",
+    return { topics, daily, checked_at, suggestions, translation_mode: this.translationMode, issue: this.config.enabled ? issue : "disabled",
       configured: !!this.state.sources || topics.length > 0, sources, source_options: sourceOptions, show_suggestions, other,
       blogs: sources.some(s => s !== "arxiv"), unavailable_sources: this.state.unavailable_sources ?? [],
       papers: recommended.map(({ score, ...paper }) => paper) };
@@ -299,6 +304,11 @@ export class Discovery {
   }
 
   update(input: Record<string, unknown>) {
+    if (input.action === "translation_mode") {
+      if (input.mode !== "local" && input.mode !== "llm") return false;
+      if (this.translationMode !== input.mode) this.commit({ ...this.state, translation_mode: input.mode });
+      return true;
+    }
     if (input.action === "settings") {
       if (typeof input.daily !== "boolean" || !Array.isArray(input.topics) || input.topics.length > 12 ||
           input.topics.some(t => typeof t !== "string" || !t.trim() || t.length > 64 || /[\x00-\x1f]/.test(t))) return false;

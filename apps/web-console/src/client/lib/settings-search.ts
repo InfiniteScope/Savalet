@@ -9,7 +9,7 @@ const fields = [
   ["general", "defaultWrite", "写入 只读 受控 权限 read only write"],
   ["general", "defaultKbOnly", "知识库 证据 grounding kb only"],
   ["appearance", "theme", "主题 深色 浅色 系统 dark light system theme"],
-  ["appearance", "font", "字体 字号 正文 font size"],
+  ["appearance", "font", "字体大小 字号 正文 放大 缩小 font text size scale"],
   ["appearance", "codeFont", "代码 字号 等宽 code font"],
   ["appearance", "language", "语言 英文 中文 english chinese"],
   ["appearance", "motion", "动画 动效 精简 reduce motion"],
@@ -33,6 +33,7 @@ const interop = [
 ] as const;
 
 const panels = [
+  ["appearance", "translation", "离线翻译", "Offline translation", "翻译工具 本地翻译 术语表 英译中 语言包 下载 引擎 Mozilla Firefox Bergamot translate translator language pack glossary"],
   ["instructions", "persona", "对话风格", "Response style", "性格 回答风格 语气 语言 引用密度 persona reply style tone response language citation density"],
   ["instructions", "prompt", "全局自定义指令", "Custom instructions", "提示词 system prompt AGENTS.md Claude.md"],
   ["orchestration", "compaction", "上下文压缩", "Context compaction", "上下文窗口 自动压缩 阈值 Token 长对话 checkpoint context length"],
@@ -81,7 +82,7 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
   ].flatMap(([id, zh, en, aliases]) => matches([zh, en, aliases].join(" "))
     ? [{ tab: "general" as const, id, label: language === "en" ? en : zh }] : []) : [];
   const sections = canManage ? panels.flatMap(([tab, id, zh, en, aliases]) => {
-    if (id === "transfer" && !local) return [];
+    if ((id === "transfer" || id === "translation") && !local) return [];
     if (tab === "plugins" && !local && id === "extensions") return [];
     if (tab === "plugins" && !desktop && (id === "harness-dock" || id.startsWith("desktop-"))) return [];
     return matches([zh, en, aliases].join(" ")) ? [{ tab, id, label: language === "en" ? en : zh }] : [];

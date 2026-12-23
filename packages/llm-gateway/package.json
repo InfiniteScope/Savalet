@@ -11,6 +11,6 @@
     "@savalet/contracts": "workspace:*"
   },
   "scripts": {
-    "test": "node --test \"src/**/*.test.ts\""
+    "test": "node ../../scripts/run-check.mjs node --test \"src/**/*.test.ts\""
   }
 }

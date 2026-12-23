@@ -3,6 +3,7 @@ import { createCoreSessions, type WorkbenchSessions } from "./core-sessions.ts";
 import { listenHttp } from "@savalet/contracts/listen";
 import { spawn } from "node:child_process";
 import { OfflineTranslation, isTranslationInput } from "./offline-translation.ts";
+import { parseGlossary } from "@savalet/contracts/discovery";
 import { Discovery, interestWeights } from "./discovery.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
@@ -269,7 +270,7 @@ import { rerankEvidences } from "./rerank.ts";
  */
 
 export const APP_SERVER_NAME = "@savalet/app-server";
-export const APP_SERVER_VERSION = "0.2.2";
+export const APP_SERVER_VERSION = "0.2.3";
 
 const CHAT_BODY_LIMIT = 64 * 1024;
 const ADMIN_BODY_LIMIT = 512 * 1024;
@@ -3991,6 +3992,20 @@ export async function createSavaletServer(
       const body = await readJsonBody(req, 16_384);
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       const { action, texts } = body.value;
+      if (action === "glossary" || action === "save_glossary") {
+        try {
+          if (action === "glossary") return sendJson(res, 200, offline.glossary());
+          const { text, revision } = body.value;
+          if (typeof text !== "string" || typeof revision !== "string" || !parseGlossary(text)) {
+            return sendFailure(res, 400, "INVALID_ARGUMENTS");
+          }
+          const result = offline.saveGlossary({ text, revision });
+          if (!result) return sendFailure(res, 409, "GLOSSARY_CHANGED");
+          return sendJson(res, 200, result);
+        } catch {
+          return sendFailure(res, 503, "GLOSSARY_UNAVAILABLE");
+        }
+      }
       if (action === "translate") {
         if (!isTranslationInput(texts)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
         if (!rateLimiter.check("offline:translate", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
@@ -4080,6 +4095,9 @@ export async function createSavaletServer(
         }
         if (body.value.action === "refresh") await discovery.refresh();
         else if (!discovery.update(body.value)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        if (body.value.action === "translation_mode" && url.searchParams.get("view") === "translation_mode") {
+          return sendJson(res, 200, { translation_mode: discovery.translationMode });
+        }
         if (body.value.action === "mark" && url.searchParams.get("view") === "mark") {
           return sendJson(res, 200, { id: body.value.id, mark: body.value.mark });
         }

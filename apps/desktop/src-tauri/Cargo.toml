@@ -2,7 +2,7 @@
 name = "savalet-desktop"
 authors = ["InfiniteScope <Kzxia001@gmail.com>"]
 homepage = "https://savalet.infinitescope.site/"
-version = "0.2.2"
+version = "0.2.3"
 description = "Savalet Tauri 2 lightweight desktop shell with managed local sidecars and portable-pty terminal bridge"
 edition = "2024"
 license = "Apache-2.0"
@@ -54,7 +54,11 @@ tauri-winrt-notification = "0.8"
 windows = { version = "0.62", features = ["UI_Notifications"] }
 webview2-com = "0.39"
 windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Security", "Win32_System_Threading", "Win32_System_SystemServices",
+    "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

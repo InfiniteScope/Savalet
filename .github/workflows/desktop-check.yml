@@ -6,6 +6,10 @@ on:
         description: Build native test installers and keep them as CI artifacts for one day
         type: boolean
         default: false
+      mac_beta:
+        description: When packaging, build and verify ad hoc macOS beta DMGs (not notarized)
+        type: boolean
+        default: false
       runners:
         description: JSON list of native macOS and Linux runners
         required: true
@@ -70,14 +74,16 @@ jobs:
       - name: Assemble the installer and verify the packaged runtime
         if: inputs.package
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
+          if [ "$RUNNER_OS" = "macOS" ] && [ "${{ inputs.mac_beta }}" = "true" ]; then
+            pnpm package:mac:beta
+          elif [ "$RUNNER_OS" = "macOS" ]; then
             pnpm package:mac:local
           else
             pnpm package:unix
           fi
       - name: Launch in an isolated profile and exit from the native WebView
         env:
-          SAVALET_SMOKE_PACKAGE: ${{ inputs.package }}
+          SAVALET_SMOKE_PACKAGE: ${{ inputs.package && inputs.mac_beta && runner.os == 'macOS' && 'adhoc-beta' || inputs.package }}
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             dbus-run-session -- xvfb-run -a env SAVALET_SMOKE_X11=1 node scripts/desktop/smoke-unix.mjs
@@ -89,7 +95,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Savalet-${{ matrix.os }}
-          path: ${{ runner.os == 'macOS' && 'target/desktop-test/' || 'release/' }}
+          path: ${{ runner.os == 'macOS' && (inputs.mac_beta && 'target/macos-beta/' || 'target/desktop-test/') || 'release/' }}
           if-no-files-found: error
           retention-days: 1
           compression-level: 0

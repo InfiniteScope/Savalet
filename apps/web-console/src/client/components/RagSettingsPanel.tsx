@@ -8,6 +8,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
+import { SettingLabel } from "./SettingHelp.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import type { UiLanguage } from "../lib/theme.ts";
 import { resetRagSettings, saveRagSettings } from "../lib/api.ts";
@@ -252,8 +253,8 @@ export function RagSettingsPanel({
         <div className="v2-rag-control-list">
           <div className="v2-rag-row">
             <div className="v2-rag-row-info">
-              <span className="v2-setting-label">{tr("默认检索模式", "Default search mode")}</span>
-              <span className="v2-setting-desc">{tr("混合检索同时融合 SQLite FTS5 词法与语义向量（RRF）。", "Hybrid search combines SQLite FTS5 keyword and vector results using reciprocal rank fusion (RRF).")}</span>
+              <SettingLabel en={en} label={tr("默认检索模式", "Default search mode")}
+                hint={tr("混合检索同时融合 SQLite FTS5 词法与语义向量（RRF）。", "Hybrid search combines SQLite FTS5 keyword and vector results using reciprocal rank fusion (RRF).")} />
             </div>
             <div className="v2-seg-pills">
               {(
@@ -283,8 +284,8 @@ export function RagSettingsPanel({
             return (
               <div className="v2-rag-row" key={key}>
                 <div className="v2-rag-row-info">
-                  <span className="v2-setting-label">{label}</span>
-                  <span className="v2-setting-desc">{description}</span>
+                  <SettingLabel en={en} label={label}
+                    hint={description} />
                 </div>
                 <button
                   type="button"
@@ -303,10 +304,8 @@ export function RagSettingsPanel({
           <div className="v2-rag-slider-row">
             <div className="v2-rag-slider-head">
               <div>
-                <span className="v2-setting-label">{tr("Top-K（最大召回片段数）", "Top-K (maximum results)")}</span>
-                <span className="v2-setting-desc">
-                  {tr("越大覆盖越广，但会占用更多提示词上下文（1–30，默认 6）。", "Higher values include more results and use more context. Choose 1–30. The default is 6.")}
-                </span>
+                <SettingLabel en={en} label={tr("最大召回数（Top-K）", "Top-K (maximum results)")}
+                  hint={tr("越大覆盖越广，但会占用更多提示词上下文（1–30，默认 6）。", "Higher values include more results and use more context. Choose 1–30. The default is 6.")} />
               </div>
               <NumericSetting min={1} max={30} label={tr("Top-K 数值", "Top-K value")} value={retrieval.top_k}
                 onChange={value => setRetrieval(prev => ({ ...prev, top_k: value }))} />
@@ -325,10 +324,8 @@ export function RagSettingsPanel({
 
           <div className="v2-rag-row">
             <div className="v2-rag-row-info">
-              <span className="v2-setting-label">{tr("上下文拼接（携带相邻分块数）", "Adjacent chunks")}</span>
-              <span className="v2-setting-desc">
-                {tr("每个命中结果前后各附带 N 个同文档相邻分块，自动去重重叠行并保留精确行号。", "Include this many chunks before and after each match. Overlapping lines appear once and keep their original line numbers.")}
-              </span>
+              <SettingLabel en={en} label={tr("附带相邻分块", "Adjacent chunks")}
+                hint={tr("每个命中结果前后各附带 N 个同文档相邻分块，自动去重重叠行并保留精确行号。", "Include this many chunks before and after each match. Overlapping lines appear once and keep their original line numbers.")} />
             </div>
             <div className="v2-seg-pills">
               {[0, 1, 2, 3].map((n) => (
@@ -347,10 +344,8 @@ export function RagSettingsPanel({
           <div className="v2-rag-slider-row">
             <div className="v2-rag-slider-head">
               <div>
-                <span className="v2-setting-label">{tr("向量融合权重（RRF）", "Vector weight (RRF)")}</span>
-                <span className="v2-setting-desc">
-                  {tr("1.0 = 词法与向量均衡；调大偏向语义理解，调小偏向精确代码/关键词匹配（0.1–5.0）。", "A weight of 1.0 balances both methods. Raise it for meaning or lower it for exact code and keyword matches (0.1–5.0).")}
-                </span>
+                <SettingLabel en={en} label={tr("向量融合权重（RRF）", "Vector weight (RRF)")}
+                  hint={tr("1.0 时两种方式均衡。调高侧重语义，调低侧重精确匹配代码和关键词。", "A weight of 1.0 balances both methods. Raise it for meaning or lower it for exact code and keyword matches (0.1–5.0).")} />
               </div>
               <NumericSetting min={0.1} max={5} step={0.1} label={tr("向量融合权重", "Vector weight")} value={retrieval.rrf_vector_weight}
                 onChange={value => setRetrieval(prev => ({ ...prev, rrf_vector_weight: value }))} />

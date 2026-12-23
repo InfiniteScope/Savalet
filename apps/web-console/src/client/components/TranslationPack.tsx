@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { TranslationPackAction, TranslationPackStatus } from "@savalet/contracts/discovery";
-import { translationPack } from "../lib/api.ts";
+import { maxGlossaryCharacters, parseGlossary, type TranslationGlossary } from "@savalet/contracts/discovery";
+import { ApiError, offlineTranslate, translationGlossary, translationPack } from "../lib/api.ts";
+import { SettingHelp } from "./SettingHelp.tsx";
 
 const changed = "savalet-translation-pack";
+export const glossaryChanged = "savalet-translation-glossary";
 
 export function useTranslationPack() {
   const [pack, setPack] = useState<TranslationPackStatus>();
@@ -55,14 +58,165 @@ export function useTranslationPack() {
   return { pack, pending, error, refresh };
 }
 
-export function TranslationPack({ en, controller }: {
-  en: boolean; controller: ReturnType<typeof useTranslationPack>;
+/** The overview only reads Savalet's status. Scan Firefox on explicit expansion. */
+export function TranslationSettings({ en }: { en: boolean }) {
+  const controller = useTranslationPack();
+  const { pack, error } = controller;
+  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const glossaryButton = useRef<HTMLButtonElement>(null);
+  const wasEditing = useRef(false);
+  useLayoutEffect(() => {
+    if (wasEditing.current && !editing) glossaryButton.current?.focus();
+    wasEditing.current = editing;
+  }, [editing]);
+  const state = error ? (en ? "Check failed" : "检查失败") : !pack ? (en ? "Checking…" : "检查中…") : {
+    ready: en ? "Installed" : "已安装",
+    absent: en ? "Not installed" : "未安装",
+    downloading: (en ? "Installing " : "安装中 ") + Math.floor(100 * pack.received / pack.total) + "%",
+    paused: en ? "Paused" : "已暂停",
+    invalid: en ? "Needs repair" : "需要修复",
+    failed: en ? "Installation failed" : "安装失败",
+  }[pack.state];
+  return <section className="translation-settings" data-setting="translation" tabIndex={-1}>
+    <div className="v2-setting-row">
+      <div className="v2-setting-info">
+        <span className="v2-setting-label">{en ? "Offline translation" : "离线翻译"}
+          <SettingHelp label={en ? "About offline translation" : "离线翻译说明"}>{en
+            ? "Press T on a Discover item, or right-click selected English text in the desktop app. Translation runs on this device without API charges."
+            : "在「发现」按 T 翻译，桌面版还可选中英文后右键翻译。译文在本机生成，不消耗 API 额度。"}</SettingHelp>
+        </span>
+        <span className="v2-setting-desc">Mozilla Bergamot · {en ? "English → Simplified Chinese" : "英语 → 简体中文"}</span>
+      </div>
+      <span role="status" className="v2-setting-desc">{state}</span>
+      <button type="button" className="v2-btn-pill" aria-expanded={open}
+        onClick={() => setOpen(!open)}>{open ? (en ? "Close" : "收起") : (en ? "Manage pack" : "管理语言包")}</button>
+      {!editing && <button type="button" ref={glossaryButton} className="v2-btn-pill" onClick={() => setEditing(true)}>
+        {en ? "Glossary" : "术语表"}
+      </button>}
+    </div>
+    {editing && <GlossaryEditor en={en} close={() => setEditing(false)}/>}
+    {open && <TranslationPack en={en} controller={controller} settings/>}
+  </section>;
+}
+
+function GlossaryEditor({ en, close }: { en: boolean; close: () => void }) {
+  const [base, setBase] = useState<TranslationGlossary>();
+  const [draft, setDraft] = useState("");
+  const [status, setStatus] = useState<"loading" | "idle" | "saving" | "failed" | "saved" | "conflict">("loading");
+  const [reload, setReload] = useState(0);
+  const saving = status === "saving";
+  const dirty = !!base && draft !== base.text;
+  const terms = parseGlossary(draft);
+  const input = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    if (base && !saving && document.activeElement === document.body) input.current?.focus();
+  }, [base, saving]);
+  useEffect(() => {
+    let live = true;
+    void translationGlossary().then(current => {
+      if (!live) return;
+      setBase(current);
+      setDraft(current.text);
+      setStatus("idle");
+      requestAnimationFrame(() => input.current?.focus());
+    }).catch(() => { if (live) setStatus("failed"); });
+    return () => { live = false; };
+  }, [reload]);
+  async function save() {
+    if (saving || !base || !terms || !dirty) return;
+    setStatus("saving");
+    try {
+      const saved = await translationGlossary({ text: draft, revision: base.revision });
+      setBase(saved);
+      setDraft(saved.text);
+      setStatus("saved");
+      window.dispatchEvent(new Event(glossaryChanged));
+    } catch (err) {
+      setStatus(err instanceof ApiError && err.status === 409 ? "conflict" : "failed");
+    }
+  }
+  return <section className="translation-pack glossary-editor" data-settings-draft={saving ? "saving" : dirty ? "glossary" : undefined}>
+    <strong>{en ? "Local glossary" : "本机术语表"}</strong>
+    <p>{en ? "One English name per line to keep it unchanged, or use name = translation. Case sensitive. Applies to future offline translations only."
+      : "每行一个英文名称，单写保留原名，用「原词 = 译名」指定译法。区分大小写，保存后仅用于本机离线翻译。"}</p>
+    {base && <textarea ref={input} rows={4} maxLength={maxGlossaryCharacters} readOnly={saving}
+      placeholder={en ? "Polar Studio\nfield notes = preferred translation" : "Polar Studio\nfield notes = 田野笔记"}
+      aria-label={en ? "Glossary entries" : "术语条目"} value={draft} spellCheck={false} aria-invalid={!terms}
+      onChange={event => { setDraft(event.currentTarget.value); if (status !== "conflict") setStatus("idle"); }}/>}
+    {!terms && <p role="alert">{en ? "Use up to 64 unique English terms (80 characters each), with translations up to 100 characters."
+      : "请检查格式和重复项。最多 64 个英文词条，原词不超过 80 字符，译名不超过 100 字符。"}</p>}
+    {status === "failed" && <p role="alert">{en ? "Couldn’t access the glossary. Try again." : "读写术语表失败，请重试。"}</p>}
+    {status === "conflict" && <p role="alert">{en ? "The glossary changed elsewhere. Copy your edits, then cancel and reopen it." : "术语表已在别处更新。请复制草稿，取消后重新打开。"}</p>}
+    <div className="discover-bar">
+      <small role="status">{saving ? (en ? "Saving…" : "保存中…") : status === "loading" ? (en ? "Loading…" : "读取中…")
+        : status === "saved" ? (en ? "Saved" : "已保存") : base && terms ? terms.length + " / 64" : ""}</small>
+      <button type="button" className="v2-ghost-pill" disabled={saving} onClick={close}>
+        {dirty ? (en ? "Cancel" : "取消") : (en ? "Close" : "关闭")}
+      </button>
+      {(base || status === "failed") && <button className="v2-btn-pill primary" type="button"
+        disabled={!!base && (!dirty || saving || !terms || status === "conflict")}
+        onClick={() => { if (base) void save(); else { setStatus("loading"); setReload(n => n + 1); } }}>
+        {status === "failed" ? (en ? "Retry" : "重试") : (en ? "Save glossary" : "保存术语表")}
+      </button>}
+    </div>
+  </section>;
+}
+
+function TranslationTrial({ en, refresh }: { en: boolean; refresh: () => Promise<void> }) {
+  const [input, setInput] = useState("");
+  const [result, setResult] = useState("");
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => {
+    function clear() { active.current?.abort(); setResult(""); }
+    window.addEventListener(glossaryChanged, clear);
+    return () => { window.removeEventListener(glossaryChanged, clear); active.current?.abort(); };
+  }, []);
+  async function translate() {
+    if (!input.trim() || active.current) return;
+    const request = active.current = new AbortController();
+    setBusy(true);
+    setFailed(false);
+    try {
+      const [text] = await offlineTranslate([input.trim()], request.signal);
+      if (!request.signal.aborted) setResult(text);
+    } catch {
+      if (!request.signal.aborted) {
+        setFailed(true);
+        void refresh();
+      }
+    } finally {
+      active.current = null;
+      setBusy(false);
+    }
+  }
+  return <div className="translation-trial">
+    <div className="discover-bar">
+      <input aria-label={en ? "English text" : "英文原文"} maxLength={500} readOnly={busy} value={input}
+        placeholder={en ? "Try an English sentence" : "输入一句英文试译"}
+        onChange={e => { setInput(e.target.value); setFailed(false); setResult(""); }}
+        onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); void translate(); } }} />
+      <button type="button" className="v2-btn-pill" disabled={!busy && !input.trim()}
+        onClick={() => busy ? active.current?.abort() : void translate()}>
+        {busy ? (en ? "Cancel" : "取消") : failed ? (en ? "Retry" : "重试") : (en ? "Try offline" : "离线试译")}
+      </button>
+    </div>
+    {failed && <p role="alert">{en ? "Couldn’t translate on this device. Try again." : "本机翻译失败，请重试。"}</p>}
+    {result && <p role="status" lang="zh-CN">{result}</p>}
+  </div>;
+}
+
+export function TranslationPack({ en, controller, settings = false }: {
+  en: boolean; controller: ReturnType<typeof useTranslationPack>; settings?: boolean;
 }) {
   const { pack, pending, error, refresh } = controller;
   const [confirm, setConfirm] = useState(false);
   const t = (zh: string, english: string) => en ? english : zh;
   const ready = pack?.state === "ready";
   const downloading = pack?.state === "downloading";
+  useEffect(() => setConfirm(false), [pack?.state, error]);
   // Only check the browser cache when the user opens translation controls.
   useEffect(() => { void refresh("check"); }, [refresh]);
   const size = (bytes: number) => bytes < 1000 ? bytes + " B"
@@ -94,11 +248,12 @@ export function TranslationPack({ en, controller }: {
       {downloading && <small role="status">{phase} · {progress}</small>}
       {!downloading && resume && <small>{t("已保留 ", "Saved ")}{size(pack.received)} · {progress}</small>}
     </div>
-    <p>{ready ? t("按 T 翻译当前条目或查看原文。离线译文仅供速读，术语请核对原文。", "Press T to translate or show the original. Check technical terms against the source.")
+    {pack && !error && <p>{ready ? t("在「发现」按 T 切换译文和原文。", "Press T in Discover to toggle the translation.")
       : downloading ? t("可暂停后继续，下载进度保存在本机。", "You can pause and resume. Progress is saved locally.")
       : pack?.reusable ? t("可复用 Firefox 翻译文件 ", "Compatible Firefox files found · ") + size(pack.reusable) +
           (remaining ? t("，只下载缺失部分。", ". Only missing files will be downloaded.") : t("，无需联网。", ". No network required."))
-      : t("优先复用 Firefox 翻译文件，缺少的部分从 Mozilla 下载。翻译不消耗 API 额度。", "Reuse Firefox files and download only missing data from Mozilla. No API charges.")}</p>
+      : t("优先复用 Firefox 翻译文件，缺少的部分从 Mozilla 下载。翻译不消耗 API 额度。", "Reuse Firefox files and download only missing data from Mozilla. No API charges.")}</p>}
+    {settings && ready && !error && !confirm && <TranslationTrial en={en} refresh={refresh}/>}
     {error && <p role="alert">{t("操作未完成，请稍后重试。", "Could not complete the action. Retry shortly.")}</p>}
     {failure && <p role="alert">{failure}</p>}
     {pack?.state === "invalid" && <p role="alert">{t("语言包已损坏，请重新安装。", "Damaged language pack. Reinstall to repair.")}</p>}
@@ -108,7 +263,7 @@ export function TranslationPack({ en, controller }: {
         : downloading ? <button disabled={pending} className="v2-btn-pill" onClick={() => void refresh("cancel")}>{t("暂停", "Pause")}</button>
         : !pack || (pending && !ready) ? <span role="status">{t("正在检查…", "Checking…")}</span>
         : !ready && <button disabled={!canInstall} className="v2-btn-pill primary" onClick={() => void refresh(remaining ? "install" : "import")}>{action}</button>}
-      {!downloading && (clear || resume) && (confirm ? <>
+      {!error && !downloading && (clear || resume) && (confirm ? <>
         <button disabled={pending} className="v2-btn-pill" onClick={() => { setConfirm(false); void refresh("remove"); }}>
           {clear ? t("确认移除语言包", "Confirm removal") : t("确认清除进度", "Discard saved progress")}</button>
         <button className="v2-ghost-pill" onClick={() => setConfirm(false)}>{t("取消", "Cancel")}</button>

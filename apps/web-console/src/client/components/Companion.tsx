@@ -4,7 +4,7 @@ import { ApiError, bootstrapAuth, desktopShell, fetchHealth, streamChat } from "
 import { completionAlert } from "../lib/completion-alert.ts";
 import type { CaptureItem } from "../lib/companion.ts";
 import { CAPTURE_LIMIT, companionRestoreHint, replyNote, signalWorkbench } from "../lib/companion.ts";
-import { applyTheme } from "../lib/theme.ts";
+import { applyFontScale, applyTheme, resolveInitialFontScale } from "../lib/theme.ts";
 import type { SendKeyMode } from "../lib/ui-prefs.ts";
 import { applyUiPreferencesToDom, isSendKey, readUiPreferences, UI_PREFS_STORAGE_KEY } from "../lib/ui-prefs.ts";
 import {
@@ -225,6 +225,7 @@ export function Companion() {
   const update = useCallback((s: DesktopShellState) => {
     shellRevision.current++;
     applyTheme(s.dark ? "dark" : "light", false);
+    applyFontScale(s.font_scale ?? resolveInitialFontScale(), false);
     document.documentElement.lang = s.english ? "en" : "zh-CN";
     if (!s.expanded) setShowHideHint(false);
     setShell(s);

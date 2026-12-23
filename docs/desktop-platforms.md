@@ -56,8 +56,8 @@ pnpm --filter @savalet/app-desktop dev
 
 在目标系统和 CPU 架构上准备官方 Node.js 24 和 Rust native target，在仓库根目录运行 `pnpm install --frozen-lockfile`。脚本随包带上本机 Node 和原生模块，依赖系统 WebView。构建工具使用单独的 npm 锁文件，首次构建自动安装。首次组装会按版本获取 Node 许可、按固定 SHA-256 获取随附字体源码，缓存在 `target/`。脚本不覆盖 `release/` 下的同名产物，不改版本、不创建 GitHub Release。
 
-- **macOS 本机开发和 CI** 执行 `pnpm package:mac:local`，无需开发者账户。直接打开 `target/desktop-build/release/bundle/macos/Savalet.app`。每次验证通过后会更新 `target/desktop-test/` 中同名的 `*-local.dmg` 和校验和。它们仅供测试，分享后仍可能被 Gatekeeper 拦截。该应用与已安装版本共用默认数据目录，测试时请使用独立账户或隔离配置。
-- **macOS 临时签名公测版** 显式执行 `pnpm package:mac:beta`，再运行 `SAVALET_SMOKE_PACKAGE=adhoc-beta node scripts/desktop/smoke-unix.mjs`。产物写入 `target/macos-beta/`，不覆盖同名文件。此模式忽略个人开发证书和分发凭据。只在预发布页提供，并注明未经公证、首次打开方式和完整校验清单。不要重命名本机测试包用于分发。
+- **macOS 本机开发和 CI** 执行 `pnpm package:mac:local`，无需开发者账户。直接打开 `artifacts/build/native/desktop/release/bundle/macos/Savalet.app`。每次验证通过后会更新 `target/desktop-test/` 中同名的 `*-local.dmg` 和校验和。它们仅供测试，分享后仍可能被 Gatekeeper 拦截。该应用与已安装版本共用默认数据目录，测试时请使用独立账户或隔离配置。
+- **macOS 临时签名公测版** 显式执行 `pnpm package:mac:beta`，再运行 `SAVALET_SMOKE_PACKAGE=adhoc-beta node scripts/desktop/smoke-unix.mjs`。在原生检查中同时勾选 `package` 和 `mac_beta` 可执行相同流程。产物写入 `target/macos-beta/`，不覆盖同名文件。此模式忽略个人开发证书和分发凭据。只在预发布页提供，并注明未经公证、首次打开方式和完整校验清单。不要重命名本机测试包用于分发。
 - **macOS 公证版** 配置好分发证书和公证凭据后执行 `pnpm package:unix`。分架构生成 DMG，用户打开后拖入「应用程序」。最低版本按 [Node 24 构建要求](https://github.com/nodejs/node/blob/v24.15.0/BUILDING.md) 设为 13.5。资源在 `Savalet.app/Contents/Resources/runtime/`。
 - **Linux** 执行 `pnpm package:unix`。首批面向 Ubuntu 24.04 的 deb。用系统软件安装器或 `sudo apt install ./实际下载的文件名.deb` 解析系统依赖。资源在 `/usr/lib/Savalet/runtime/`。[Debian 打包说明](https://v2.tauri.app/distribute/debian/) 中的构建机版本会影响可运行系统范围。暂不承诺其他发行版。
 - 两端首批按手动安装替换升级验收。在[主仓库 Releases](https://github.com/InfiniteScope/Savalet/releases) 使用与打包版本相符的 `v<版本>` 标签，上传实际验收通过的 `Savalet-<版本>-macOS-<arch>.dmg`、`Savalet-<版本>-Linux-<arch>.deb` 和各自的 `.sha256` 文件。架构为 `arm64` 或 `x64`。[官网下载区](../apps/site/README.md#release-index)按附件逐项开放。Windows 的签名清单只用于 Windows 安装版。

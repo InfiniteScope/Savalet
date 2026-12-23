@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { artifactDirectory } from "../artifacts.mjs";
 import { join } from "node:path";
 import { scanCommands } from "../../apps/server/src/agent-discovery.ts";
 import { distribution, bundleOptions } from "./package-unix.mjs";
@@ -56,7 +56,7 @@ test("macOS distribution never silently falls back to local signing", () => {
 });
 
 function macFixture(t, status = "Accepted") {
-  const scratch = mkdtempSync(join(tmpdir(), "Savalet 签名 "));
+  const scratch = mkdtempSync(join(artifactDirectory("tests"), "Savalet 签名 "));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const app = join(scratch, "Savalet.app");
   const runtime = join(app, "Contents/Resources/runtime");
@@ -136,7 +136,7 @@ test("a rejected disk image or Gatekeeper assessment fails the distribution", t 
 });
 
 test("scan Agent CLIs installed for a user outside the inherited GUI PATH", t => {
-  const home = mkdtempSync(join(tmpdir(), "savalet-cli-"));
+  const home = mkdtempSync(join(artifactDirectory("tests"), "savalet-cli-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   for (const [platform, folder] of [["darwin", "Library/pnpm"], ["linux", ".local/share/pnpm"]]) {
     const dir = join(home, folder);

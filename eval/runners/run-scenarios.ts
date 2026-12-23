@@ -1,6 +1,5 @@
 /** Local-only, synthetic scenario discovery and retrieval. No personal data or chat model. */
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createMockSavaletdClient, type RequestContext } from "@savalet/contracts";
 import { loadOwnerProfileContext } from "@savalet/orchestrator";
@@ -25,7 +24,9 @@ const cases = check ? [
   ["求职面试", "HR 问离职原因时该怎么说？", "明天要和招聘经理聊薪资，我该准备什么？", "怎么跟房东商量房租？"],
   ["古典吉他", "练大横按时食指总按不实怎么办？", "尼龙弦断了该怎么换？", "钢琴左手伴奏怎么练？"],
 ] as const;
-const root = await mkdtemp(join(tmpdir(), "savalet-scenes-"));
+const testRoot = join(import.meta.dirname, "../../artifacts/tests");
+await mkdir(testRoot, { recursive: true });
+const root = await mkdtemp(join(testRoot, "savalet-scenes-"));
 try {
   const ctx: RequestContext = {
     viewer: { user_id: "example", role: "owner", visible_scopes: ["global", "ws:notes"] },

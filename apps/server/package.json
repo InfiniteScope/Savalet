@@ -1,6 +1,6 @@
 {
   "name": "@savalet/app-server",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -42,7 +42,7 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "test": "node --test \"src/**/*.test.ts\"",
+    "test": "node ../../scripts/run-check.mjs node --test \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   }
 }

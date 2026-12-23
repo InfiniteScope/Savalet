@@ -18,6 +18,21 @@ const terminalLicense = ["xterm", "addon-fit", "addon-webgl", "addon-unicode-gra
  */
 export default defineConfig({
   base: "/",
+  // Normalize the workbench's existing type sizes at build time. Only text
+  // follows the root scale. Keep geometry, media queries and xterm cells intact.
+  css: {
+    postcss: {
+      plugins: [{
+        postcssPlugin: "savalet-text-scale",
+        Declaration(decl) {
+          if (decl.prop !== "font-size" && decl.prop !== "font") return;
+          const path = decl.source?.input.file?.replaceAll("\\", "/");
+          if (!path?.includes("/src/client/") || path.includes("/node_modules/")) return;
+          decl.value = decl.value.replace(/^(\d+(?:\.\d+)?)px\b/, (_, px) => Number(px) / 16 + "rem");
+        },
+      }],
+    },
+  },
   optimizeDeps: { exclude: ["@xterm/xterm"] },
   plugins: [react(), tailwindcss(), {
     name: "xterm-csp",

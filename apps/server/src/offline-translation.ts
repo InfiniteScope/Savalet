@@ -1,11 +1,12 @@
-import { lstatSync, unlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { downloadEnglishChinesePart, englishChinesePack, WebToolsError, type WebToolsConfig, type WebToolsOptions } from "@savalet/web-tools";
 import { findFirefoxParts, matchesPart, readFirefoxPart, type FirefoxCache, type Part } from "./firefox-translation.ts";
-import { maxOfflineCharacters, type TranslationPackStatus } from "@savalet/contracts/discovery";
+import { maxOfflineCharacters, maxGlossaryCharacters, parseGlossary, type TranslationGlossary, type TranslationPackStatus } from "@savalet/contracts/discovery";
 
 type Options = { profileRoots?: string[]; web?: WebToolsOptions; retryDelayMs?: number };
 
@@ -44,6 +45,7 @@ export function isTranslationInput(texts: unknown): texts is string[] {
 /** A single, disposable CPU worker. No model, text cache, or periodic work on startup. */
 export class OfflineTranslation {
   private readonly path: string;
+  private readonly glossaryPath: string;
   private readonly config: WebToolsConfig;
   private download?: AbortController;
   private downloading?: Promise<void>;
@@ -65,7 +67,29 @@ export class OfflineTranslation {
     this.config = config;
     this.options = options;
     this.path = join(dataDir, "mozilla-en-zh-hans-v3.pack");
+    this.glossaryPath = join(dataDir, "translation-glossary.txt");
     this.partial = this.path + ".part";
+  }
+
+  // Tiny, bounded, local-only file. Keep it independent of the removable pack.
+  glossary(): TranslationGlossary {
+    const stat = lstatSync(this.glossaryPath, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > maxGlossaryCharacters * 4)) {
+      throw new PackError("storage");
+    }
+    const text = stat ? readFileSync(this.glossaryPath, "utf8") : "";
+    return { text, revision: createHash("sha256").update(text).digest("hex") };
+  }
+
+  saveGlossary({ text, revision }: TranslationGlossary) {
+    if (!parseGlossary(text)) throw Error("INVALID_ARGUMENTS");
+    if (this.glossary().revision !== revision) return null;
+    mkdirSync(dirname(this.glossaryPath), { recursive: true });
+    const tmp = this.glossaryPath + "." + randomUUID();
+    writeFileSync(tmp, text, { flag: "wx", mode: 0o600 });
+    try { renameSync(tmp, this.glossaryPath); }
+    catch (err) { unlinkSync(tmp); throw err; }
+    return this.glossary();
   }
 
   status(): TranslationPackStatus {
@@ -241,6 +265,8 @@ export class OfflineTranslation {
     this.active = true;
     clearTimeout(this.idle);
     try {
+      const terms = parseGlossary(this.glossary().text);
+      if (!terms) throw new PackError("storage");
       const worker = this.worker ??= new Worker(new URL("./translation-worker.mjs", import.meta.url), {
         workerData: { path: this.path, parts: englishChinesePack }, env: {}, execArgv: [],
       });
@@ -258,7 +284,7 @@ export class OfflineTranslation {
         }
         worker.once("message", done).once("error", fail).once("exit", fail);
         signal.addEventListener("abort", fail, { once: true });
-        worker.postMessage(texts);
+        worker.postMessage({ texts, terms });
       });
       this.idle = setTimeout(() => this.stop(), 12_000).unref();
       return output;

@@ -2,7 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { openSync, readSync, closeSync, fstatSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { zstdDecompressSync } from "node:zlib";
-import { protectNames } from "./translation-terms.mjs";
+import { polish, protectNames } from "./translation-terms.mjs";
 import { loadBergamot } from "./vendor/bergamot-translator.cjs";
 
 // Check each frame again on cold start, before WASM instantiation or decompression.
@@ -86,13 +86,15 @@ function translate(texts) {
   }
 }
 
-parentPort.on("message", texts => {
-  const names = texts.map(protectNames);
+parentPort.on("message", ({ texts, terms }) => {
+  const names = texts.map(text => protectNames(text, terms));
   const translated = translate(texts.map((text, i) => names[i]?.masked ?? text));
   const result = translated.map((text, i) => {
     const entry = names[i];
-    if (!entry) return text;
-    return entry.restore(text) ?? translate([texts[i]])[0];
+    const source = texts[i];
+    const polished = polish(source, text);
+    if (!entry) return polished;
+    return entry.restore(polished) ?? entry.recover(translate);
   });
   parentPort.postMessage(result);
 });

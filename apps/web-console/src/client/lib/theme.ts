@@ -1,16 +1,18 @@
 /**
  * 外观、字号与语言偏好管理（G5）。
  *
- * 只持久化非敏感的界面显示偏好（深色 / 浅色 / 跟随系统、正文字号、界面语言）；
+ * 只持久化非敏感的界面显示偏好（深色 / 浅色 / 跟随系统、界面字号、界面语言）；
  * 通过 `<html data-theme data-font>` 与 CSS 变量切换，不写内联样式（严格 CSP）。
  */
+import type { FontScale } from "@savalet/contracts/desktop-shell";
+
 export type Theme = "light" | "dark";
 export type ThemeMode = "system" | "light" | "dark";
-export type FontScale = "sm" | "md" | "lg";
+export type { FontScale };
 export type UiLanguage = "zh" | "en";
 
 const THEME_KEY = "savalet.theme";
-const FONT_KEY = "savalet.font";
+export const FONT_KEY = "savalet.font";
 const LANG_KEY = "savalet.lang";
 
 export function systemTheme(): Theme {
@@ -94,21 +96,24 @@ export function subscribeSystemTheme(onChange: (theme: Theme) => void): () => vo
 export function resolveInitialFontScale(): FontScale {
   try {
     const stored = localStorage.getItem(FONT_KEY);
-    if (stored === "sm" || stored === "md" || stored === "lg") return stored;
+    if (stored === "sm" || stored === "md" || stored === "lg" || stored === "xl") return stored;
   } catch {
     /* ignore */
   }
   return "md";
 }
 
-export function applyFontScale(scale: FontScale, persist: boolean): void {
-  document.documentElement.dataset.font = scale;
-  if (!persist) return;
-  try {
-    localStorage.setItem(FONT_KEY, scale);
-  } catch {
-    /* ignore */
+export function applyFontScale(scale: FontScale, persist: boolean): boolean {
+  if (persist) {
+    try {
+      localStorage.setItem(FONT_KEY, scale);
+      if (localStorage.getItem(FONT_KEY) !== scale) return false;
+    } catch {
+      return false;
+    }
   }
+  document.documentElement.dataset.font = scale;
+  return true;
 }
 
 export function resolveInitialLanguage(): UiLanguage {

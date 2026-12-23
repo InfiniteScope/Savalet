@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nativeTarget } from "../../scripts/artifacts.mjs";
 
 const desktop = fileURLToPath(new URL(".", import.meta.url));
 const root = resolve(desktop, "../..");
@@ -14,9 +15,7 @@ export function desktopEnvironment(action, env = process.env, run = spawnSync) {
 // fingerprints even when a previous binary has the same version or a newer mtime.
 function buildDevEngine(env, run) {
   const target = env.CARGO_TARGET_DIR ? resolve(desktop, env.CARGO_TARGET_DIR, "desktop-engine")
-    : process.platform === "win32" && env.LOCALAPPDATA
-    ? join(env.LOCALAPPDATA, "Savalet", "build", "desktop-engine")
-    : join(root, "target", "desktop-engine");
+    : nativeTarget("desktop-engine");
   const args = ["build", "--locked", "-p", "savaletd", "--bin", "savaletd",
     "--target-dir", target, "--message-format=json-render-diagnostics"];
   if (env.SAVALET_DAEMON_PROFILE === "release") args.push("--release");

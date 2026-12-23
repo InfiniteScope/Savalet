@@ -541,6 +541,9 @@ test("only the host can activate the companion, and only local owner actions rea
     { action: "plugin", enabled: true }, { ...connect, enabled: true },
     { action: "preferences", hotkey: "Ctrl+Q" }, { action: "decide", decision: "exit" },
     { action: "preferences", notify_on_complete: "true" }, { action: "preferences", notify_on_complete: null },
+    { action: "preferences", notification_style: "both" }, { action: "preferences", notification_style: null },
+    { action: "preferences", font_scale: 150 }, { action: "preferences", font_scale: "huge" },
+    { action: "preferences", notification_style: "popup", body: "untrusted" },
     { action: "show", target: "session", session_id: "../bad" },
     { action: "expand", url: "file:///etc/passwd" }, { action: "show", target: "new_chat", session_id: "extra" },
   ]) assert.equal((await post(payload)).status, 400);
@@ -552,6 +555,16 @@ test("only the host can activate the companion, and only local owner actions rea
   assert.equal((await post({ action: "preferences", close_mode: "tray" })).status, 200);
   for (const notify_on_complete of [true, false]) {
     const command = { action: "preferences", notify_on_complete };
+    assert.equal((await post(command)).status, 200);
+    assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", command]);
+  }
+  for (const font_scale of ["sm", "md", "lg", "xl"]) {
+    const command = { action: "preferences", font_scale };
+    assert.equal((await post(command)).status, 200);
+    assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", command]);
+  }
+  for (const notification_style of ["popup", "system"]) {
+    const command = { action: "preferences", notification_style };
     assert.equal((await post(command)).status, 200);
     assert.deepEqual(calls.at(-1), ["POST", "/desktop/shell", command]);
   }

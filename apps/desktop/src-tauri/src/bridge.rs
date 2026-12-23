@@ -283,7 +283,7 @@ async fn window_action(
                 .await
                 .unwrap_or("unavailable");
         return Ok(Json(json!({
-            "ok": matches!(delivery, "sent" | "foreground"), "delivery": delivery
+            "ok": matches!(delivery, "sent" | "popup" | "foreground" | "quiet"), "delivery": delivery
         })));
     }
     let _guard = actions.lock().await;

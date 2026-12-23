@@ -14,7 +14,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test \"runners/**/*.test.ts\"",
-    "baseline": "node runners/run-baseline-compare.ts"
+    "test": "node ../scripts/run-check.mjs node --test \"runners/**/*.test.ts\"",
+    "baseline": "node ../scripts/run-check.mjs node runners/run-baseline-compare.ts"
   }
 }

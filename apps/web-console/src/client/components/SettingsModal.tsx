@@ -6,8 +6,10 @@
  * - 严格零内联样式，完全兼容严格 CSP（`style-src 'self'`）。
  */
 
-import { lazy, Suspense, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, Ref } from "react";
+import { SettingLabel } from "./SettingHelp.tsx";
+import { TranslationSettings } from "./TranslationPack.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import { CompletionAlertSetting } from "./CompletionAlertSetting.tsx";
 import { DesktopUpdates, type UpdateController } from "./DesktopUpdates.tsx";
@@ -100,7 +102,7 @@ export interface SettingsModalProps {
   themeMode: ThemeMode;
   onThemeModeChange: (mode: ThemeMode) => void;
   fontScale: FontScale;
-  onFontScaleChange: (scale: FontScale) => void;
+  onFontScaleChange: (scale: FontScale) => boolean;
   language: UiLanguage;
   onLanguageChange: (lang: UiLanguage) => void;
   uiPrefs: UiPreferences;
@@ -395,6 +397,18 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [modelSubTab, setModelSubTab] = useState<ModelConfigSubTab>(initialModelSubTab);
   const local = canManage && canManageLocal && authMode === "local";
+  const [fontSave, setFontSave] = useState<{ state: "saving" | "saved" | "failed"; scale: FontScale }>();
+  async function saveFont(scale: FontScale) {
+    if (fontSave?.state === "saving") return;
+    setFontSave({ state: "saving", scale });
+    try {
+      if (shell.active) await shell.send({ action: "preferences", font_scale: scale });
+      else if (!onFontScaleChange(scale)) throw Error("FONT_SAVE_FAILED");
+      setFontSave({ state: "saved", scale });
+    } catch {
+      setFontSave({ state: "failed", scale });
+    }
+  }
   const [interopView, setInteropView] = useState<InteropView>("local");
   const [searchQuery, setSearchQuery] = useState("");
   const [showCategories, setShowCategories] = useState(false);
@@ -406,6 +420,13 @@ export function SettingsModal({
   const dialogRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    // Removing a focused Retry button can skip the browser's blur event.
+    // Never move focus if the user already switched controls while saving.
+    if (!fontSave || fontSave.state === "saving" || document.activeElement !== document.body) return;
+    const target = fontSave.state === "failed" ? "[role=alert] button" : "button[aria-pressed=true]";
+    bodyRef.current?.querySelector<HTMLButtonElement>('[data-setting="font"] ' + target)?.focus({ preventScroll: true });
+  }, [fontSave]);
   const destinations = useMemo(
     () => settingsDestinations(searchQuery, language, canManage, shell.active, local),
     [searchQuery, language, canManage, shell.active, local],
@@ -873,8 +894,7 @@ export function SettingsModal({
 
                   <div className="v2-setting-row" data-setting="autoTrace">
                     <div className="v2-setting-info">
-                      <span className="v2-setting-label">{t(language, "settings.general.autoTrace")}</span>
-                      <span className="v2-setting-desc">{t(language, "settings.general.autoTraceHint")}</span>
+                      <SettingLabel en={en} label={t(language, "settings.general.autoTrace")} hint={t(language, "settings.general.autoTraceHint")} />
                     </div>
                     <button
                       type="button"
@@ -952,8 +972,7 @@ export function SettingsModal({
 
                   <div className="v2-setting-row" data-setting="defaultKbOnly">
                     <div className="v2-setting-info">
-                      <span className="v2-setting-label">{t(language, "settings.general.defaultKbOnly")}</span>
-                      <span className="v2-setting-desc">{t(language, "settings.general.defaultKbOnlyHint")}</span>
+                      <SettingLabel en={en} label={t(language, "settings.general.defaultKbOnly")} hint={t(language, "settings.general.defaultKbOnlyHint")} />
                     </div>
                     <button
                       type="button"
@@ -990,7 +1009,6 @@ export function SettingsModal({
                 <div className="v2-setting-row" data-setting="theme">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.appearance.theme")}</span>
-                    <span className="v2-setting-desc">{t(language, "settings.appearance.themeHint")}</span>
                   </div>
                   <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.theme")}>
                     {(
@@ -1019,27 +1037,28 @@ export function SettingsModal({
                   </div>
                 </div>
 
-                <div className="v2-setting-row" data-setting="font">
+                <div className="v2-setting-row" data-setting="font"
+                  data-settings-draft={fontSave?.state === "saving" ? "saving" : undefined}>
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.appearance.font")}</span>
-                    <span className="v2-setting-desc">{t(language, "settings.appearance.fontHint")}</span>
+                    {fontSave?.state === "failed" ? <span className="v2-setting-desc" role="alert">
+                      {en ? "Couldn’t save text size. " : "字号未保存。"}
+                      <button type="button" className="v2-ghost-pill" onClick={() => void saveFont(fontSave.scale)}>
+                        {en ? "Retry" : "重试"}
+                      </button>
+                    </span> : <span className="v2-setting-desc" role="status">
+                      {fontSave?.state === "saving" ? (en ? "Saving…" : "保存中…")
+                        : fontSave?.state === "saved" && fontSave.scale === fontScale ? (en ? "Saved" : "已保存")
+                        : t(language, "settings.appearance.fontHint")}
+                    </span>}
                   </div>
                   <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.font")}>
-                    {(
-                      [
-                        ["sm", t(language, "settings.appearance.compact")],
-                        ["md", t(language, "settings.appearance.normal")],
-                        ["lg", t(language, "settings.appearance.relaxed")],
-                      ] as const
-                    ).map(([val, label]) => (
-                      <button
-                        key={val}
-                        type="button"
+                    {([["sm", 90], ["md", 100], ["lg", 110], ["xl", 125]] as const).map(([val, size]) => (
+                      <button type="button" key={val} disabled={fontSave?.state === "saving"}
                         aria-pressed={fontScale === val}
                         className={fontScale === val ? "v2-seg-pill active" : "v2-seg-pill"}
-                        onClick={() => onFontScaleChange(val)}
-                      >
-                        {label}
+                        onClick={() => void saveFont(val)}>
+                        {size}%
                       </button>
                     ))}
                   </div>
@@ -1047,8 +1066,7 @@ export function SettingsModal({
 
                 <div className="v2-setting-row" data-setting="codeFont">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">{t(language, "settings.appearance.codeFont")}</span>
-                    <span className="v2-setting-desc">{t(language, "settings.appearance.codeFontHint")}</span>
+                    <SettingLabel en={en} label={t(language, "settings.appearance.codeFont")} hint={t(language, "settings.appearance.codeFontHint")} />
                   </div>
                   <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.codeFont")}>
                     {(
@@ -1074,7 +1092,6 @@ export function SettingsModal({
                 <div className="v2-setting-row" data-setting="language">
                   <div className="v2-setting-info">
                     <span className="v2-setting-label">{t(language, "settings.appearance.language")}</span>
-                    <span className="v2-setting-desc">{t(language, "settings.appearance.languageHint")}</span>
                   </div>
                   <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.language")}>
                     <button
@@ -1098,8 +1115,7 @@ export function SettingsModal({
 
                 <div className="v2-setting-row" data-setting="motion">
                   <div className="v2-setting-info">
-                    <span className="v2-setting-label">{t(language, "settings.appearance.motion")}</span>
-                    <span className="v2-setting-desc">{t(language, "settings.appearance.motionHint")}</span>
+                    <SettingLabel en={en} label={t(language, "settings.appearance.motion")} hint={t(language, "settings.appearance.motionHint")} />
                   </div>
                   <div className="v2-seg-pills" role="group" aria-label={t(language, "settings.appearance.motion")}>
                     <button
@@ -1120,6 +1136,7 @@ export function SettingsModal({
                     </button>
                   </div>
                 </div>
+                {local && <TranslationSettings en={en} />}
               </div>
             ) : null}
 

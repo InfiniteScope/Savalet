@@ -8,7 +8,7 @@ import type { DesktopCapture, DesktopShellRequest, DesktopShellState } from "@sa
  * - 统一错误结构与 SSE 解析，避免各组件自行拼接请求。
  */
 
-import type { TranslationPackAction, TranslationPackStatus } from "@savalet/contracts/discovery";
+import type { TranslationGlossary, TranslationPackAction, TranslationPackStatus } from "@savalet/contracts/discovery";
 import type { DiscoveryAction, DiscoveryState, DiscoveryTranslation, ProfileScenario, ScenarioChange } from "@savalet/contracts";
 import { readLegacyToken } from "./storage.ts";
 import type {
@@ -130,6 +130,12 @@ export function discoveryRequest(action?: DiscoveryAction): Promise<DiscoverySta
     ? { method: "POST", body: JSON.stringify(action) } : {});
 }
 
+export function saveTranslationMode(mode: Extract<DiscoveryAction, { action: "translation_mode" }>["mode"]) {
+  return requestJson<Pick<DiscoveryState, "translation_mode">>("/api/admin/discovery?view=translation_mode", {
+    method: "POST", body: JSON.stringify({ action: "translation_mode", mode }),
+  });
+}
+
 export function markEntry(action: Extract<DiscoveryAction, { action: "mark" }>) {
   return requestJson<Pick<typeof action, "id" | "mark">>("/api/admin/discovery?view=mark", {
     method: "POST", body: JSON.stringify(action),
@@ -148,6 +154,12 @@ export function loadPaperAbstract(id: string): Promise<{ summary: string }> {
 
 export function translationPack(action?: TranslationPackAction): Promise<TranslationPackStatus> {
   return requestJson("/api/admin/translation", action ? { method: "POST", body: JSON.stringify({ action }) } : {});
+}
+
+export function translationGlossary(edit?: TranslationGlossary): Promise<TranslationGlossary> {
+  return requestJson("/api/admin/translation", {
+    method: "POST", body: JSON.stringify(edit ? { action: "save_glossary", ...edit } : { action: "glossary" }),
+  });
 }
 
 export async function offlineTranslate(texts: string[], signal: AbortSignal): Promise<string[]> {
@@ -553,7 +565,7 @@ export async function closeDesktopWindow(): Promise<void> {
   await requestJson<{ ok?: boolean }>("/api/admin/desktop/window/close", { method: "POST" });
 }
 
-export type AlertDelivery = "sent" | "foreground" | "disabled" | "blocked" | "restricted" | "unavailable";
+export type AlertDelivery = "sent" | "popup" | "quiet" | "foreground" | "disabled" | "blocked" | "restricted" | "unavailable";
 export async function requestDesktopAttention(target: "main" | "companion" | "test"): Promise<AlertDelivery> {
   const action = target === "main" ? "attention" : target === "test" ? "test-attention" : "companion-attention";
   const result = await requestJson<{ delivery?: AlertDelivery }>("/api/admin/desktop/window/" + action, { method: "POST" });

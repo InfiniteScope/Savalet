@@ -21,7 +21,7 @@
 
 ## 可重复的浏览器验收
 
-装好仓库依赖、Python Playwright 和相应浏览器后，在仓库根目录执行下列命令。使用 Edge 时在两条 Python 命令后加 `--channel msedge`，使用已安装的 Chrome 时加 `--channel chrome`。
+装好仓库依赖、Python Playwright 和相应浏览器后，在仓库根目录执行下列命令。使用 Edge 时在 Python 命令后加 `--channel msedge`，使用已安装的 Chrome 时加 `--channel chrome`。
 
 ```sh
 pnpm --filter @savalet/app-web-console build
@@ -30,11 +30,20 @@ pnpm --filter @savalet/app-web-console test
 python apps/web-console/tests/interaction-smoke.py
 python apps/web-console/tests/completion-stream.py
 python apps/web-console/tests/settings-language.py
+python apps/web-console/tests/appearance-translation.py
 ```
+
+[外观与离线翻译测试](../apps/web-console/tests/appearance-translation.py)核对各档字号实际生效、保存失败回滚与重试、重开与刷新。125% 下在 420 和 1350 像素宽度检查压缩阈值前无异常空白，问号说明支持悬停、点击、键盘和 Esc，切换时最多显示一个说明。确认授权、费用、错误信息无需悬停即可阅读。桌面宿主另验换端口重启和悬浮窗同步。
+
+无语言包时验证离线状态和术语表保存、取消、未保存拦截、重试与重启读回。有语言包时可加 `--pack <语言包路径>`，用副本试译并测试移除。以模拟的「发现」条目配合真实离线引擎，核对更改术语后旧的本机译文失效，另存的译文不受影响。撤回移除不影响试译，移除包后保留术语。
+
+在「发现」顶部切换翻译方式，模拟保存失败后重试，重开检查选中项。切换、搜索和刷新不应请求模型。使用 `T` 和文章按钮翻译，核对费用提示、原文切换、取消、失败重试及两种译文独立复用。自动化用模拟的模型响应，另验真实本机服务的请求范围。
 
 [设置语言测试](../apps/web-console/tests/settings-language.py)在隔离服务中切换中英文，检查浅色和深色主题下各设置栏目、模型子页、接入预览、帮助答案及窄窗口。英文检查覆盖控件名称、占位符、悬停提示和常见诊断消息。日志原始字段和实际导出的简报保留原文。向量索引状态使用模拟响应。
 
 [后台提醒测试](../apps/web-console/tests/completion-stream.py)使用隔离服务，在生成中切换提醒、切走窗口，验证保存失败回滚、重试、只提醒一次及中途失败不报完成。回复流、桌面桥和浏览器通知使用替身。桌面实机另验系统权限、最小化、收至托盘、主窗口和悬浮窗切换。确认锁屏通知不包含用户正文。
+
+Windows 需分别测试系统通知与 Savalet 浮窗。系统请求成功仅证明已提交，单独核对实际横幅。用[桌面实机测试](../apps/desktop/README.md#completion-alerts)检查开发版的发送标识、浮窗可见范围和绘制结果、键盘焦点、自动关闭及隐藏主窗口后的真实提醒。界面验证还需覆盖切换失败重试、跨端口重开、主开关不被联动开启、旧版宿主不显示不可用选项。
 
 [交互测试](../apps/web-console/tests/interaction-smoke.py)生成合成记录，启动独立 Node 服务，按中英文和明暗主题组合执行。每组都重启一次服务并重新打开页面。验收时同时检查界面和接口读回的结果。
 

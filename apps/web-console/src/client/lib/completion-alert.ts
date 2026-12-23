@@ -38,3 +38,22 @@ export function alertFeedback(status: AlertDelivery, desktop: boolean, en: boole
     : en ? "Notifications are unavailable. Check site permissions and try again." : "无法发送通知，请检查网站权限后重试。";
   return "";
 }
+
+export function testAlertFeedback(status: AlertDelivery, desktop: boolean, en: boolean, windows: boolean) {
+  if (status === "popup") return en
+    ? "The Savalet popup opened in the bottom right. It closes automatically."
+    : "已在屏幕右下角显示 Savalet 浮窗，几秒后自动关闭。";
+  if (status === "quiet") return en
+    ? "Windows is pausing interruptions. Leave full screen or presentation mode and try again."
+    : "Windows 当前不接受打扰。请退出全屏或演示模式后重试。";
+  if (status === "disabled") return en
+    ? "Alerts are off. Turn them on and try again." : "提醒已关闭，请开启后重试。";
+  if (status === "sent") {
+    if (windows) return en
+      ? "Sent to Windows. No banner? Select Savalet popup and test again."
+      : "已提交给 Windows。没看到横幅？切换到「Savalet 浮窗」再试一次。";
+    if (desktop) return en ? "Notification requested from the system." : "已向系统请求显示通知。";
+    return en ? "Notification requested from the browser." : "已向浏览器请求显示通知。";
+  }
+  return alertFeedback(status, desktop, en) || (en ? "Could not confirm delivery. Try again." : "未能确认提醒状态，请重试。");
+}

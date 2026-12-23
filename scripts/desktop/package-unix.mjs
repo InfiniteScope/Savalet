@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { nativeTarget, withTemp } from "../artifacts.mjs";
 import { assessDistribution, createDmg, signingOptions } from "./macos-signing.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -78,8 +79,7 @@ async function build() {
   if (mode === "adhoc-beta") console.warn("Ad hoc macOS beta. No Developer ID or Apple notarization. Disclose this in the release notes.");
   const output = join(root, directory, filename);
   if (!local && (existsSync(output) || existsSync(output + ".sha256"))) throw Error("Already exists: " + output);
-  const target = join(root, "target/desktop-build");
-  mkdirSync(target, { recursive: true });
+  const target = nativeTarget("desktop");
   // Isolate staging. An earlier package must never be picked as the current output.
   const scratch = mkdtempSync(join(target, "assemble-"));
   const runtime = join(scratch, "runtime");
@@ -87,7 +87,7 @@ async function build() {
   const overlay = join(scratch, "bundle.json");
   const cli = join(tools, "node_modules/@tauri-apps/cli/tauri.js");
   const bundle = join(target, "release/bundle");
-  const env = { ...process.env, CARGO_TARGET_DIR: target };
+  const env = withTemp({ ...process.env, CARGO_TARGET_DIR: target });
   // Signing is handled after bundling. Don't pass Apple credentials into build tools or the app.
   for (const key of Object.keys(env)) if (key.startsWith("APPLE_")) delete env[key];
   const run = (program, args, cwd = root) => execFileSync(program, args, {

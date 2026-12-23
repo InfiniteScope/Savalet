@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { DiscoveryAction, DiscoveryPaper, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
+import type { DiscoveryAction, DiscoveryPaper, DiscoveryState, DiscoveryTranslation, DiscoveryTranslationMode } from "@savalet/contracts";
 import type { WorkspaceInfo } from "../lib/types.ts";
-import { discoveryRequest, markEntry } from "../lib/api.ts";
+import { discoveryRequest, markEntry, saveTranslationMode } from "../lib/api.ts";
 import { deviceTranslationStatus, initialFilters, readingList, type ReadingFilters, type ReadingTab } from "../lib/discover.ts";
-import { TranslationPack, useTranslationPack } from "./TranslationPack.tsx";
+import { glossaryChanged, TranslationPack, useTranslationPack } from "./TranslationPack.tsx";
 import { DiscoveryCard } from "./DiscoveryCard.tsx";
 import { DiscoveryNote } from "./DiscoveryNote.tsx";
 import { DiscoverySettings } from "./DiscoverySettings.tsx";
@@ -28,7 +28,38 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
   const pack = useTranslationPack();
   const [showPack, setShowPack] = useState(false);
   const [device, setDevice] = useState("unavailable");
+  const mode = state?.translation_mode ?? "local";
+  const [savingMode, setSavingMode] = useState(false);
+  const [failedMode, setFailedMode] = useState<DiscoveryTranslationMode>();
+  async function changeMode(next: DiscoveryTranslationMode) {
+    if (busy || savingMode || next === mode) return;
+    setFailedMode(undefined);
+    setSavingMode(true);
+    try {
+      const saved = await saveTranslationMode(next);
+      if (saved.translation_mode !== next) throw Error("MODE_NOT_SAVED");
+      setState(prev => prev && { ...prev, translation_mode: next });
+      onSaved(t("翻译方式已保存", "Translation mode saved"));
+    } catch {
+      setFailedMode(next);
+    } finally { setSavingMode(false); }
+  }
+  // Only device results live here. The server stores model translations
+  // alongside their original article and invalidates them on content changes.
   const [translations, setTranslations] = useState(new Map<string, DiscoveryTranslation>());
+  const offlineIds = useRef(new Set<string>());
+  const glossaryVersion = useRef(0);
+  useEffect(() => {
+    function invalidateOffline() {
+      glossaryVersion.current++;
+      const stale = offlineIds.current;
+      offlineIds.current = new Set();
+      setTranslations(prev => new Map([...prev].filter(([id]) => !stale.has(id))));
+    }
+    window.addEventListener(glossaryChanged, invalidateOffline);
+    return () => window.removeEventListener(glossaryChanged, invalidateOffline);
+  }, []);
+  const version = glossaryVersion.current;
   const search = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
 
@@ -60,7 +91,7 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
           if (mark === "none" && !state.sources.includes(p.blog?.source ?? "arxiv")) return [];
           return [{ ...p, mark }];
         });
-        setState({ ...state, papers: update(state.papers), other: update(state.other) });
+        setState(prev => prev && { ...prev, papers: update(prev.papers), other: update(prev.other) });
         // Continue reading at the same position when the current card leaves the list.
         const index = rows.findIndex(row => row.id === id);
         if (index >= 0 && filters.tab !== "all" && rows.length > 1) {
@@ -127,8 +158,8 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
       if (e.repeat && key !== "j" && key !== "k") return;
       if (key === "/") search.current?.select();
       else if (key === "?") setHelp(!help);
-      else if (key === "escape" && root.current?.querySelector(".discover-translation")) {
-        root.current.querySelector<HTMLButtonElement>(".discover-translation .v2-ghost-pill")?.click();
+      else if (key === "escape" && root.current?.querySelector("[data-action=cancel-translation]")) {
+        root.current.querySelector<HTMLButtonElement>("[data-action=cancel-translation]")?.click();
       }
       else if (key === "escape" && help) setHelp(false);
       else if (key === "escape") filter(initialFilters);
@@ -170,7 +201,7 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
         <button className="v2-ghost-pill" aria-expanded={showPack} onClick={() => {
           setShowPack(!showPack);
           if (!showPack) root.current?.querySelector(".v2-page-scroll")?.scrollTo(0, 0);
-        }}>{t("离线翻译", "Offline translation")}
+        }}>{t("离线语言包", "Offline pack")}
           {pack.pack?.state === "downloading" && " · " + Math.floor(100 * pack.pack.received / pack.pack.total) + "%"}
           {pack.pack?.state === "paused" && t(" · 已暂停", " · Paused")}
           {pack.pack?.state === "failed" && t(" · 重试", " · Retry")}
@@ -183,21 +214,34 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
         {showPack && <TranslationPack en={en} controller={pack}/>}
         <div className="discover-bar">
           <h2>{edit ? t("兴趣与来源", "Interests & sources") : t("知识简报", "Reading digest")}</h2>
+          {state && <div className="v2-seg-pills discover-engine" role="group" aria-label={t("翻译方式", "Translation mode")}>
+            {(["local", "llm"] as const).map(engine => <button type="button" key={engine} data-engine={engine}
+              className={"v2-seg-pill" + (mode === engine ? " active" : "")} aria-pressed={mode === engine}
+              aria-disabled={busy || savingMode} onClick={() => void changeMode(engine)}>
+              {engine === "local" ? t("本机翻译", "On device") : t("LLM 翻译", "LLM translation")}
+            </button>)}
+          </div>}
           {state && !edit && <>
             <button className="v2-ghost-pill" aria-expanded={help} title={t("快捷键 · ?", "Shortcuts · ?")}
               aria-label={t("快捷键", "Shortcuts")} onClick={() => setHelp(!help)}><KeyboardIcon width={17} height={17}/></button>
-            <button className="v2-btn-pill" disabled={busy} onClick={() => setEdit(true)}>
+            <button className="v2-btn-pill" disabled={busy || savingMode} onClick={() => setEdit(true)}>
               <SettingsIcon width={15} height={15}/>{t("兴趣与来源", "Interests & sources")}</button>
-            <button className="v2-btn-pill primary" disabled={busy || !state.sources.length || state.issue === "disabled"}
+            <button className="v2-btn-pill primary" disabled={busy || savingMode || !state.sources.length || state.issue === "disabled"}
               onClick={() => void run({ action: "refresh" })}><RefreshIcon width={15} height={15}/>{t("刷新", "Refresh")}</button>
           </>}
         </div>
+        {savingMode && <p role="status">{t("正在保存翻译方式…", "Saving translation mode…")}</p>}
+        {failedMode && <p role="alert">{t("翻译方式未保存，仍使用原选项。", "Could not save. Your previous mode is still selected.")}
+          <button className="v2-btn-pill" disabled={busy} onClick={() => void changeMode(failedMode)}>{t("重试", "Retry")}</button></p>}
+        {mode === "llm" && <p className="discover-meta discover-cost">{t(
+          "点击文章下方的「LLM 翻译」或按 T，将标题和摘要发给已配置的模型，可能产生费用。",
+          "Click LLM translate under an article or press T to send its title and excerpt to your configured model. Charges may apply.")}</p>}
         {savedBeforeFailure && <p role="alert">{t("设置已保存，简报刷新失败。可点击「刷新」重试。", "Settings saved. Could not refresh the digest. Select Refresh to retry.")}</p>}
         {failed && <p role="alert">{edit ? t("未能保存，修改仍在。请重试。", "Could not save. Your edits are still here. Try again.") : t("简报读取或保存失败。", "Could not save or load the digest.")}
           {!state && <button className="v2-btn-pill" onClick={() => void run()}>{t("重试", "Retry")}</button>}</p>}
         {busy && <p role="status">{t("正在更新简报…", "Updating…")}</p>}
         {state?.issue && !busy && <p className="discover-notice" role="status">{problem[state.issue]}</p>}
-        {edit && state && <DiscoverySettings state={state} busy={busy} en={en} onCancel={() => setEdit(false)} onSave={run}/>}
+        {edit && state && <DiscoverySettings state={state} busy={busy || savingMode} en={en} onCancel={() => setEdit(false)} onSave={run}/>}
         {!edit && state && results && <>
           <p className="discover-meta">{[state.sources.length + t(" 个来源", " sources"), state.topics.length + t(" 个主题", " topics"),
             state.checked_at && t("更新于 ", "Updated ") + new Date(state.checked_at).toLocaleString(en ? "en" : "zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })]
@@ -254,8 +298,9 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
             </> : <p>{t("这里还没有内容。", "Nothing here yet.")}</p>}
           </div>}
           {rows.slice(0, limit).map(p => {
-            const translation = translations.get(p.id) ?? p.translation;
-            return <DiscoveryCard key={p.id} item={p} translation={translation} en={en} busy={busy} device={device} pack={pack}
+            const translation = mode === "llm" ? p.translation : translations.get(p.id);
+            return <DiscoveryCard key={JSON.stringify([mode, p.id, p.title, p.summary])} item={p} translation={translation} en={en}
+              mode={mode} busy={busy || savingMode} device={device} pack={pack}
               offline={state.issue === "disabled"} selected={selected === p.id} onSelect={() => setSelected(p.id)}
               onAbstract={summary => {
                 setTranslations(prev => {
@@ -267,8 +312,19 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
                   entry.id === p.id && entry.title === p.title ? { ...entry, summary, translation: undefined } : entry);
                 setState(prev => prev && { ...prev, papers: update(prev.papers), other: update(prev.other) });
               }}
-              onTranslated={(result, local) => {
-                if (local && pack.pack?.state !== "ready") setDevice("available");
+              onTranslated={result => {
+                if (mode === "llm") {
+                  const update = (list: DiscoveryState["papers"]) => list.map(entry =>
+                    entry.id === p.id && entry.title === p.title && entry.summary === p.summary
+                      ? { ...entry, translation: result } : entry);
+                  setState(prev => prev && { ...prev, papers: update(prev.papers), other: update(prev.other) });
+                  return;
+                }
+                if (pack.pack?.state === "ready") {
+                  if (version !== glossaryVersion.current) return;
+                  offlineIds.current.add(p.id);
+                } else offlineIds.current.delete(p.id);
+                if (pack.pack?.state !== "ready") setDevice("available");
                 setTranslations(prev => new Map(prev).set(p.id, result));
               }}
               onMark={mark => void run({ action: "mark", id: p.id, mark })}

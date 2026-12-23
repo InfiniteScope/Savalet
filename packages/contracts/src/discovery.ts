@@ -68,3 +68,21 @@ export type TranslationPackStatus = {
 };
 export type TranslationPackAction = "check" | "import" | "install" | "cancel" | "remove";
 export const maxOfflineCharacters = 3200;
+
+/** User terms belong to the local translator, never to the profile or a model prompt. */
+export interface TranslationGlossary { text: string; revision: string }
+export const maxGlossaryCharacters = 3000;
+
+/** One English name or name = preferred rendering per line. Match case exactly. */
+export function parseGlossary(text: string): [string, string][] | null {
+  if (text.length > maxGlossaryCharacters) return null;
+  const terms = new Map<string, string>();
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [name = "", value = name, ...extra] = line.split("=").map(field => field.trim());
+    if (extra.length || !/^[A-Za-z0-9][A-Za-z0-9 +#._'/-]{0,79}$/.test(name) || !/[a-z]/i.test(name) ||
+        !value || value.length > 100 || /[\p{Cc}\p{Cf}]/u.test(value) || terms.has(name) || terms.size >= 64) return null;
+    terms.set(name, value);
+  }
+  return [...terms].sort(([a], [b]) => b.length - a.length);
+}

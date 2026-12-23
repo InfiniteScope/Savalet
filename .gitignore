@@ -3,6 +3,7 @@ node_modules/
 .pnpm-store/
 dist/
 target/
+/artifacts/
 /release/
 /apps/desktop/src-tauri/gen/
 *.tsbuildinfo

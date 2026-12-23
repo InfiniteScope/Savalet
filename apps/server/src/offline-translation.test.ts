@@ -6,11 +6,11 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createMockSavaletdClient } from "@savalet/contracts";
-import { maxOfflineCharacters } from "@savalet/contracts/discovery";
+import { maxOfflineCharacters, parseGlossary } from "@savalet/contracts/discovery";
 import { setTimeout as delay } from "node:timers/promises";
 import { englishChinesePack } from "@savalet/web-tools";
 import { MockLlmGateway } from "@savalet/llm-gateway";
-import { protectNames } from "./translation-terms.mjs";
+import { polish, protectNames } from "./translation-terms.mjs";
 import { OfflineTranslation } from "./offline-translation.ts";
 import { createSavaletServer, normalizeAppConfig } from "./index.ts";
 
@@ -53,6 +53,19 @@ test("offline translation requires a direct owner, accepts bounded text only and
   assert.equal((await (await api(request)).json()).error, "PACK_INVALID");
   assert.equal((await (await api()).json()).state, "invalid");
   assert.equal((await (await api({ action: "remove" })).json()).state, "absent");
+  const glossary = await (await api({ action: "glossary" })).json();
+  assert.equal(glossary.text, "");
+  const edit = { ...glossary, action: "save_glossary", text: "Lightworks\ntrail camera = 红外相机" };
+  assert.equal((await api(edit, { origin: "https://example.com" })).status, 403);
+  assert.equal((await api(edit, { "x-forwarded-for": "127.0.0.1" })).status, 403);
+  assert.equal((await api({ ...edit, text: "bad = " })).status, 400);
+  const saved = await (await api(edit)).json();
+  assert.equal(saved.text, edit.text);
+  assert.notEqual(saved.revision, glossary.revision);
+  assert.equal((await api({ ...edit, text: "stale" })).status, 409);
+  assert.equal((await api({ action: "remove" })).status, 200);
+  assert.deepEqual((new OfflineTranslation(cwd, config)).glossary(), saved);
+  assert.equal((await api({ ...edit, revision: saved.revision, text: "" })).status, 200);
   assert.equal(llm.callCount, 0);
 });
 
@@ -72,11 +85,41 @@ test("pausing before any bytes arrive leaves no empty file and releases the down
 
 test("technical names survive reordering, incomplete or altered substitutions use the original input", () => {
   const protectedText = protectNames("From ReelBranch to Hugging Face");
-  assert.equal(protectedText.masked, "From XZ121 to XZ122");
-  assert.equal(protectedText.restore("XZ122 上的 XZ121"), "Hugging Face 上的 ReelBranch");
-  for (const output of ["XZ121", "XZ123 XZ121", "XZ121 XZ121 XZ122"]) assert.equal(protectedText.restore(output), null);
+  assert.equal(protectedText.masked, "From XZ-1 to XZ-2");
+  assert.equal(protectedText.restore("XZ-2 上的 XZ-1"), "Hugging Face 上的 ReelBranch");
+  for (const output of ["XZ-1", "XZ-3 XZ-1", "XZ-1 XZ-1 XZ-2", "XZ-1 XZ-2 XZ"]) assert.equal(protectedText.restore(output), null);
   assert.equal(protectNames("Hardware XZ121 on Hacker News"), undefined);
   assert.equal(protectNames("A database on your computer"), undefined);
+});
+
+test("offline names use context, not a blanket title-case or agent substitution", () => {
+  const text = protectNames("Robotics: Control of Skyfin in Atlas Lab and Nimbus Studio");
+  assert.equal(text.masked, "Robotics: Control of XZ-1 in XZ-2 and XZ-3");
+  assert.equal(text.restore("XZ-2 和 XZ-3 上的 XZ-1"), "Atlas Lab 和 Nimbus Studio 上的 Skyfin");
+  assert.equal(protectNames("From Theory to Practice: Training Neural Networks on a Budget"), undefined);
+  assert.equal(protectNames("AI and Climate Change"), undefined);
+  assert.equal(polish("Travel agent", "旅行代理"), "旅行代理");
+  assert.equal(polish("An autonomous agent?", "自主代理?"), "自主智能体？");
+  assert.equal(polish("Set a proxy server", "代理服务器"), "代理服务器");
+});
+
+test("glossary entries are literal, case sensitive, bounded, and survive dropped markers", () => {
+  const terms = parseGlossary("Sound\nSound Lab = 声音实验室\nC++\nfield notes = 田野笔记");
+  assert.ok(terms);
+  const text = protectNames("Sound Lab uses C++ for field notes", terms);
+  assert.equal(text.masked, "XZ-1 uses XZ-2 for XZ-3");
+  assert.equal(text.restore("XZ-1 用 XZ-2 整理 XZ-3"), "声音实验室 用 C++ 整理 田野笔记");
+  assert.equal(text.recover(() => ["用", "整理"]), "声音实验室用 C++ 整理田野笔记");
+  const mixed = protectNames("Test XZ-1 with C++ and XZ-1", [...terms, ["XZ-1", "XZ-1"]]);
+  assert.equal(mixed.masked, "Test QZ-1 with QZ-2 and QZ-3");
+  assert.equal(mixed.restore("用QZ-2测试QZ-1和QZ-3"), "用 C++ 测试 XZ-1 和 XZ-1");
+  assert.equal(mixed.restore("QZ-1 QZ-1 QZ-2"), null);
+  const many = protectNames("Sound Lab\n".repeat(40), terms);
+  assert.equal(many.restore(many.masked), "声音实验室\n".repeat(40));
+  assert.equal(protectNames("Our sound lab has Soundproof walls", terms), undefined);
+  for (const bad of ["A = B = C", "a = ", "a\na", "x.*", "a = a\0", "a".repeat(3001),
+    Array.from({ length: 65 }, (_, i) => "name" + i).join("\n")]) assert.equal(parseGlossary(bad), null);
+  assert.deepEqual(parseGlossary(""), []);
 });
 
 const filename = "mozilla-en-zh-hans-v3.pack";

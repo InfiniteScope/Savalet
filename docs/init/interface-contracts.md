@@ -564,10 +564,14 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 
 | 请求 | 输入与返回 |
 |---|---|
+| `GET /api/admin/translation` | 本地模式直连主人。读取本机语言包状态，不扫描 Firefox、不下载 |
+| `POST /api/admin/translation` | 同上。`check` 检查可复用附件，`import` 仅本机导入，`install` 按联网授权补齐，`cancel` 保留进度，`remove` 只清理 Savalet 的语言包及进度。`translate` 传 `texts`（1–2 段共最多 3200 字符），在本机返回 `{texts}` |
+| `POST /api/admin/translation` 术语表 | 同上。`{action:"glossary"}` 返回 `{text,revision}`。`{action:"save_glossary",text,revision}` 以读到的版本保存，返回新内容和版本。最多 3000 字符、64 个区分大小写的英文词条，原词 1–80 字符，译名 1–100 字符。格式无效返回 400，版本冲突返回 409 `GLOSSARY_CHANGED`，存储不可用返回 503 `GLOSSARY_UNAVAILABLE` |
 | `GET /api/admin/discovery` | 返回订阅状态、可选来源 `source_options` 和兴趣建议。匹配与已标记条目在 `papers`，其余已订阅条目在 `other`。有译文时附 `translation`，Hacker News 条目带 `blog.discussion_url`。`unavailable_sources` 记录未能更新的博客源 |
 | `GET /api/admin/discovery?view=summary` | 返回 `{ daily, count }`，供侧栏显示，不触发网络同步 |
 | `POST /api/admin/discovery` | `settings` 保存 `topics`、`daily`、`sources` 和 `show_suggestions`。来源只接受已知 ID。省略 `sources` 时兼容旧 `blogs` 开关。`refresh` 按来源限频。`mark` 提交条目 `id` 与 `mark`（saved、hidden、none）。成功返回更新后状态，标记时可用 `?view=mark` 仅返回 `{id,mark}` |
 | `POST /api/admin/discovery` 摘要 | `{action:"abstract",id}` 只为已收录的 arXiv 编号补取摘要。通过联网策略后核对页面编号并缓存，返回 `{summary}`，不下载 PDF，不调用模型 |
+| `POST /api/admin/discovery?view=translation_mode` 翻译方式 | `{action:"translation_mode",mode:"local"\|"llm"}` 单独保存，返回 `{translation_mode}`。旧配置默认 `local`，未知值返回 400。与兴趣、来源、同步和翻译请求独立 |
 | `POST /api/admin/discovery` 翻译 | `{action:"translate",id}` 只翻译本机缓存中可见的标题和摘要。返回 `{title,summary}`，原文无摘要则译文摘要为空。相同内容复用已保存译文，条目不存在或已更新返回 404，并发翻译返回 409 |
 | `POST /api/admin/discovery` 总结 | `{action:"summarize",id,en?:boolean}` 仅按缓存中的博客 ID 获取同站正文，拒绝 Hacker News 外链。成功返回 `{body:string,partial:boolean}`，不改订阅或写文件 |
 
@@ -648,6 +652,8 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 [桌面窗口消息](../../packages/contracts/src/desktop-shell.ts) 只经过桌面桥，不进入检索 IPC 或模型工具。以下端点要求同源且有 Origin、本机直连主人、桌面宿主在线。桌面桥凭据由服务端持有。
 
 - `POST /api/admin/desktop/shell` 接收明确的操作与枚举。主窗口用 `connect` 同步主题与语言，服务端联查插件状态。关闭策略为 `ask / tray / exit`，快捷键为 `off / space / j`。`preferences.notify_on_complete` 只接受布尔值，随桌面偏好持久化。状态返回 `null` 或旧版缺少字段时，沿用当前网页地址下保存的选择。未启用插件时仍支持连接、查询、关闭决定、关闭偏好和完成提醒。插件开关动作保留给服务端。宿主向受信窗口发送 `savalet:shell` 事件，`closing` 询问、`changed` 同步状态、`open` 定位工作台、`quick` 令浮窗回到快问。
-- `POST /api/admin/desktop/window/{attention|companion-attention|test-attention}` 不接收通知文案或操作目标。自动提醒由宿主核实发起窗口状态，测试提醒可在前台发送。返回的 `delivery` 区分系统已接收（`sent`）、前台免打扰（`foreground`）、已关闭（`disabled`）、系统拦截（`blocked`）、程序运行受限（`restricted`）和发送失败（`unavailable`）。
+- `preferences.font_scale` 仅接受 `sm / md / lg / xl`，依次为 90%、100%、110%、125%。桌面宿主保存后同步给主窗口与悬浮窗，缺少偏好时沿用当前网页地址的 `savalet.font`，默认 `md`。网页使用浏览器本地存储。代码字号独立设置。
+- Windows 宿主返回 `notification_style`。通过 `preferences.notification_style` 在系统通知（`system`，默认）与原生浮窗（`popup`）中二选一，即时保存，切换不改变 `notify_on_complete`。其他平台与旧宿主返回空值或省略此字段，界面保留原有开关与测试入口。
+- `POST /api/admin/desktop/window/{attention|companion-attention|test-attention}` 不接收通知文案或操作目标。自动提醒由宿主核实发起窗口状态，测试提醒可在前台发送。返回的 `delivery` 区分请求已提交给系统（`sent`，无法确认横幅是否出现）、原生浮窗已打开（`popup`）、系统暂不接受打扰（`quiet`）、前台免打扰（`foreground`）、已关闭（`disabled`）、系统拦截（`blocked`）、程序运行受限（`restricted`）和发送失败（`unavailable`）。
 - `POST /api/admin/desktop/capture` 需要悬浮窗和本地文件写入插件。传 `file_name`、`content_base64` 和可选 `mime`。返回 `file_name`、`text`、`warnings`。仅在本机预览，单文件 16 MiB，提取正文 256 KiB。不存为附件、不接收本机绝对路径作为读取指令。不可识别格式返回 415 `CAPTURE_UNSUPPORTED`，正文超限返回 413 `CAPTURE_TEXT_TOO_LARGE`。
 - 用户核对正文和位置后，`POST /api/admin/notes/confirm` 的 `source: "companion"` 只允许 `mode: "create"`。指定 `workspace_id`、无路径分隔符的 Markdown 文件名 `rel_path` 和 `content`。沿用工作区授权与写入校验，同名冲突不替换。写入成功后单独触发索引，索引失败只重试索引。

@@ -8,6 +8,7 @@ import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useScenarios } from "./ProfileScenarios.tsx";
 import { settingsMessage } from "../lib/settings-feedback.ts";
+import { SettingLabel } from "./SettingHelp.tsx";
 import { AgentLearning } from "./AgentLearning.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
@@ -355,8 +356,8 @@ export function InstructionsSettingsPanel({
 
       <div className="v2-setting-row">
         <div className="v2-setting-info">
-          <span className="v2-setting-label">{en ? "Response language" : "默认输出语言"}</span>
-          <span className="v2-setting-desc">{en ? "Quoted passages keep their original language." : "约束模型回答语言（不改变知识库原文引用语言）"}</span>
+          <SettingLabel en={en} label={en ? "Response language" : "默认输出语言"}
+            hint={en ? "Quoted passages keep their original language." : "约束模型回答语言（不改变知识库原文引用语言）"} />
         </div>
         <div className="v2-seg-pills">
           {(
@@ -380,8 +381,8 @@ export function InstructionsSettingsPanel({
 
       <div className="v2-setting-row">
         <div className="v2-setting-info">
-          <span className="v2-setting-label">{en ? "Citation density" : "证据引用密度"}</span>
-          <span className="v2-setting-desc">{en ? "Set how often to verify claims and include source numbers [n]." : "调节正文中 [n] 证据角标与逐句核验的严谨程度"}</span>
+          <SettingLabel en={en} label={en ? "Citation density" : "证据引用密度"}
+            hint={en ? "Set how often to verify claims and include source numbers [n]." : "调节正文中 [n] 证据角标与逐句核验的严谨程度"} />
         </div>
         <div className="v2-seg-pills">
           {(
@@ -617,24 +618,17 @@ export function OrchestrationSettingsPanel({
       />}
       <section className="v2-st-section" data-setting="compaction" tabIndex={-1}>
         <div className="v2-st-section-head">
-          <h4>{en ? "Context window & checkpoint compaction" : "上下文窗口与检查点压缩"}</h4>
+          <h4>{en ? "Context compaction" : "上下文压缩"}</h4>
           <span className="v2-muted-hint">
-            {en
-              ? "Compaction shortens the context sent to the model. Local history stays intact."
-              : "本地完整原文始终保留，压缩仅作用于发往模型的上下文窗口"}
+            {modelMaxLabel} · {en ? "Limit " : "上限 "}{formatContextTokensShort(maxContextTokens, language)}
           </span>
         </div>
 
         <div className="v2-setting-row v2-ctx-threshold-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">
-              {en ? "Auto-compaction threshold" : "自动上下文压缩阈值"}
-            </span>
-            <span className="v2-setting-desc">
-              {en
-                ? `Choose up to ${formatContextTokensShort(maxContextTokens, "en")} tokens for ${modelMaxLabel}. Set 0 to turn off automatic compaction.`
-                : `0 表示关闭自动压缩；支持预设或按当前模型（${modelMaxLabel} · 上限 ${formatContextTokensShort(maxContextTokens, "zh")}）连续调节与直接输入。`}
-            </span>
+            <SettingLabel en={en} label={en ? "Auto-compaction threshold" : "自动压缩阈值"}
+              hint={en ? "Shorten the context sent to the model at this threshold. Local history stays intact. Choose a preset or enter a token count. Set 0 to turn off."
+                : "达到阈值后，缩短发给模型的上下文，保留本地原文。可选预设或输入 Token 数，设为 0 关闭。"} />
           </div>
           <div className="v2-ctx-threshold-ctrl">
             <div
@@ -707,10 +701,8 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">{en ? "Recent turns to keep" : "保留最近对话"}</span>
-            <span className="v2-setting-desc">
-              {en ? "Keep the latest turns in full when compacting context." : `最近 ${draft.compaction_tail_turns} 轮对话保留原文。`}
-            </span>
+            <SettingLabel en={en} label={en ? "Recent turns to keep" : "保留最近对话"}
+              hint={en ? "Keep the latest turns in full when compacting context." : `最近 ${draft.compaction_tail_turns} 轮对话保留原文。`} />
           </div>
           <div className="v2-slider-ctrl">
             <input
@@ -735,15 +727,12 @@ export function OrchestrationSettingsPanel({
       <section className="v2-st-section" data-setting="budget" tabIndex={-1}>
         <div className="v2-st-section-head">
           <h4>{en ? "Task limits and reasoning" : "任务执行与推理预算"}</h4>
-          <span className="v2-muted-hint">{en ? "Adjust steps, temperature and reasoning effort for each task." : "设置单次任务的执行步数、温度与推理强度。"}</span>
         </div>
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">{en ? "Agent steps" : "Agent 执行步数"}</span>
-            <span className="v2-setting-desc">
-              {en ? "Slide left for Auto (5–20 steps by task) or set a limit of 2–32. The agent stops early when done." : "最左侧为自动，按任务分配 5–20 步。也可指定 2–32 步上限，完成后提前结束。"}
-            </span>
+            <SettingLabel en={en} label={en ? "Agent steps" : "Agent 执行步数"}
+              hint={en ? "Slide left for Auto (5–20 steps by task) or set a limit of 2–32. The agent stops early when done." : "拖到最左侧自动分配 5–20 步，也可设为 2–32 步。任务完成会提前结束。"} />
           </div>
           <div className="v2-slider-ctrl">
             <input
@@ -767,10 +756,8 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">{en ? "Temperature" : "采样温度（Temperature）"}</span>
-            <span className="v2-setting-desc">
-              {en ? "Use 0.0–0.2 for precise citations and code analysis or 0.5–0.9 for brainstorming and editing." : "0.0–0.2 适合严格引证与代码分析；0.5–0.9 适合头脑风暴与写作润色"}
-            </span>
+            <SettingLabel en={en} label={en ? "Temperature" : "采样温度"}
+              hint={en ? "Use 0.0–0.2 for precise citations and code analysis or 0.5–0.9 for brainstorming and editing." : "0.0–0.2 适合引证与代码分析，0.5–0.9 适合创意写作。"} />
           </div>
           <div className="v2-slider-ctrl">
             <input
@@ -793,10 +780,8 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">{en ? "Reasoning effort" : "推理深度偏好（Reasoning Effort）"}</span>
-            <span className="v2-setting-desc">
-              {en ? "Set how deeply the model analyzes complex questions and compares documents." : "调节模型在复杂问答与多文档比对时的思考展开深度"}
-            </span>
+            <SettingLabel en={en} label={en ? "Reasoning effort" : "推理深度"}
+              hint={en ? "Set how deeply the model analyzes complex questions and compares documents." : "调节模型在复杂问答与多文档比对时的思考展开深度"} />
           </div>
           <div className="v2-seg-pills">
             {(
@@ -821,10 +806,8 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">{en ? "Output token limit" : "单次输出 Token 上限"}</span>
-            <span className="v2-setting-desc">
-              {en ? "The default depends on the task. Model limits still apply." : "默认按任务分配，实际长度还受模型限制。"}
-            </span>
+            <SettingLabel en={en} label={en ? "Output token limit" : "单次输出 Token 上限"}
+              hint={en ? "The default depends on the task. Model limits still apply." : "默认按任务分配，实际长度还受模型限制。"} />
           </div>
           <select
             className="select-input"
@@ -846,10 +829,8 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">{en ? "Timeout per step" : "单步等待上限"}</span>
-            <span className="v2-setting-desc">
-              {en ? "The timer resets while the model continues to respond." : "每步等待模型响应的时间，持续输出时会续期。"}
-            </span>
+            <SettingLabel en={en} label={en ? "Timeout per step" : "单步等待上限"}
+              hint={en ? "The timer resets while the model continues to respond." : "每步等待模型响应的时间，持续输出时会续期。"} />
           </div>
           <div className="v2-seg-pills">
             {TIMEOUT_OPTIONS.map((sec) => (
@@ -867,10 +848,8 @@ export function OrchestrationSettingsPanel({
 
         <div className="v2-setting-row">
           <div className="v2-setting-info">
-            <span className="v2-setting-label">{en ? "Use the fast model for fallback routing" : "允许 Fast 模型兜底意图路由"}</span>
-            <span className="v2-setting-desc">
-              {en ? "Turn off to route by rules alone, reducing latency and API costs." : "关闭后仅按零 Token 确定性规则分发路由，进一步节省首字节延迟与 API 费用"}
-            </span>
+            <span className="v2-setting-label">{en ? "Use the fast model for fallback routing" : "用快速模型辅助路由"}</span>
+            <span className="v2-setting-desc">{en ? "If rules are inconclusive, a model call may incur charges." : "规则无法判断时会调用模型，可能产生费用。"}</span>
           </div>
           <button
             type="button"

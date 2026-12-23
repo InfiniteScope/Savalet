@@ -1,7 +1,7 @@
 /**
  * Real launcher + Rust IPC + two synthetic documents. No user configuration, API key or internet access.
  * cargo build --release --offline -p savaletd
- * node eval/runners/run-embedding-switch.ts
+ * node scripts/run-check.mjs node eval/runners/run-embedding-switch.ts
  */
 import assert from "node:assert/strict";
 import { evaluationBinary } from "./evaluation-index.ts";
@@ -11,7 +11,6 @@ import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -20,7 +19,9 @@ import { createHttpSavaletdClient, createSqliteReadonlySavaletdClient, type Sava
 
 const root = resolve(import.meta.dirname, "../..");
 const exe = process.platform === "win32" ? "savaletd.exe" : "savaletd";
-const home = mkdtempSync(join(tmpdir(), "savalet-embedding-switch-"));
+const testRoot = join(root, "artifacts", "tests");
+mkdirSync(testRoot, { recursive: true });
+const home = mkdtempSync(join(testRoot, "savalet-embedding-switch-"));
 const config = join(home, "config/savalet.local.yaml");
 const scope = { workspace_id: "demo", visible_scopes: ["ws:demo"] };
 const auth = randomUUID();

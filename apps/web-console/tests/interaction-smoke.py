@@ -15,6 +15,13 @@ from playwright.sync_api import expect, sync_playwright
 HOST = Path(__file__).with_name("interaction-host.mjs").resolve()
 LEARNING = "/api/admin/agent-learning"
 
+# The other browser checks load this module before starting Playwright, too.
+TEST_ROOT = HOST.parents[3] / "artifacts" / "tests"
+TEST_ROOT.mkdir(parents=True, exist_ok=True)
+BROWSER_TEMP = tempfile.TemporaryDirectory(prefix="browser-", dir=TEST_ROOT)
+tempfile.tempdir = BROWSER_TEMP.name
+os.environ.update({key: BROWSER_TEMP.name for key in ("TEMP", "TMP", "TMPDIR")})
+
 
 @contextmanager
 def isolated_server(home):
@@ -22,7 +29,7 @@ def isolated_server(home):
     if not node:
         raise RuntimeError("Node not found")
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE") if k in os.environ}
-    env.update({k: home for k in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATH", "SAVALET_HOME")})
+    env.update({k: home for k in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "PATH", "SAVALET_HOME")})
     with subprocess.Popen([node, HOST], cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
             origin = proc.stdout.readline().strip().rstrip("/")
@@ -226,7 +233,8 @@ def check_notifications(page, origin, t, desktop):
         button.click()
         expect(feedback).to_contain_text(t("提醒发送失败", "Could not send"))
     button.click()
-    expect(feedback).to_contain_text(t("测试已发送", "Test sent"))
+    expect(feedback).to_contain_text(t("已向系统请求", "requested from the system") if desktop
+                                     else t("已向浏览器请求", "requested from the browser"))
     if desktop:
         assert not deliveries
         page.unroute(url, respond)

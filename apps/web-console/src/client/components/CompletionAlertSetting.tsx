@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n.ts";
-import { alertFeedback, completionAlert } from "../lib/completion-alert.ts";
+import { alertFeedback, completionAlert, testAlertFeedback } from "../lib/completion-alert.ts";
+import type { NotificationStyle } from "@savalet/contracts/desktop-shell";
 import type { UiLanguage } from "../lib/theme.ts";
 import type { UiPreferences } from "../lib/ui-prefs.ts";
 import type { DesktopController } from "./DesktopShell.tsx";
@@ -16,6 +17,7 @@ export function CompletionAlertSetting({ language, shell, enabled: localEnabled,
   const desktop = shell.active;
   const nativeValue = desktop ? shell.state?.notify_on_complete : undefined;
   const enabled = nativeValue ?? localEnabled;
+  const style = desktop ? shell.state?.notification_style : null;
   const waiting = desktop && (!shell.state || shell.failed);
   const en = language === "en";
   const [status, setStatus] = useState("");
@@ -35,19 +37,27 @@ export function CompletionAlertSetting({ language, shell, enabled: localEnabled,
     };
   }, []);
 
-  async function apply(test: boolean) {
+  async function apply(action: "test" | "toggle" | NotificationStyle) {
     if (pending.current) return;
     pending.current = true;
     const id = ++revision.current;
     setBusy(true);
     setStatus("");
     try {
-      if (test) {
+      if (action === "test") {
         const result = await completionAlert(desktop, en, "test");
         if (revision.current !== id) return;
-        setStatus(alertFeedback(result, desktop, en) || (en
-          ? "Test sent. If it didn’t appear, check notification settings and Do Not Disturb."
-          : "测试已发送。若未看到，请检查系统通知和勿扰模式。"));
+        setStatus(testAlertFeedback(result, desktop, en, !!style));
+        return;
+      }
+      if (action !== "toggle") {
+        try {
+          await shell.send({ action: "preferences", notification_style: action });
+          if (revision.current === id) setStatus(en ? "Alert style saved." : "提醒方式已保存。");
+        } catch {
+          if (revision.current === id) setStatus(en
+            ? "Could not save. Select the style again to retry." : "保存失败，请重新选择提醒方式。");
+        }
         return;
       }
       if (!enabled && !desktop) {
@@ -102,15 +112,30 @@ export function CompletionAlertSetting({ language, shell, enabled: localEnabled,
         {waiting && <span className="v2-setting-desc" role="status">{shell.failed
           ? en ? "Reconnect desktop controls and try again." : "请重新连接桌面服务后重试。"
           : en ? "Reading desktop settings…" : "正在读取桌面设置…"}</span>}
-        {enabled && !waiting && <div><button className="v2-btn-pill compact" type="button" disabled={busy}
-          onClick={() => void apply(true)}>{en ? "Send test alert" : "发送测试提醒"}</button></div>}
+        {enabled && !waiting && <div className="completion-alert-actions">
+          {style && <div className="v2-seg-pills" role="group" aria-label={en ? "Alert style" : "提醒方式"}>
+            {(["system", "popup"] as const).map(value => (
+              <button key={value} type="button" aria-pressed={style === value} disabled={busy}
+                className={style === value ? "v2-seg-pill active" : "v2-seg-pill"}
+                onClick={() => { if (style !== value) void apply(value); }}>
+                {value === "system" ? en ? "System notification" : "系统通知" : en ? "Savalet popup" : "Savalet 浮窗"}
+              </button>
+            ))}
+          </div>}
+          <button className="v2-btn-pill compact" type="button" disabled={busy}
+            onClick={() => void apply("test")}>{en ? "Send test alert" : "发送测试提醒"}</button>
+        </div>}
+        {enabled && style === "popup" && !waiting && <span className="v2-setting-desc">
+          {en ? "A brief popup appears in the bottom right. Click it to return to Savalet."
+            : "屏幕右下角会短暂显示提醒，点击即可回到 Savalet。"}
+        </span>}
         {(status || busy) && <span className="v2-setting-desc" role="status">
           {busy ? (en ? "Please wait…" : "处理中…") : status}
         </span>}
       </div>
       <button type="button" role="switch" aria-label={t(language, "settings.general.notify")}
         aria-checked={enabled} className={enabled ? "v2-switch on" : "v2-switch"}
-        disabled={busy || waiting} onClick={() => void apply(false)}>
+        disabled={busy || waiting} onClick={() => void apply("toggle")}>
         <span className="v2-switch-thumb" />
       </button>
     </div>

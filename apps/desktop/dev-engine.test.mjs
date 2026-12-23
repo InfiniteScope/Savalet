@@ -1,7 +1,42 @@
 import assert from "node:assert/strict";
-import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { desktopEnvironment } from "./dev-engine.mjs";
+
+const repo = fileURLToPath(new URL("../../", import.meta.url));
+
+test("the default dev daemon target stays in this checkout even with LOCALAPPDATA set", () => {
+  const target = join(repo, "artifacts", "build", "native", "desktop-engine");
+  const executable = join(target, "debug", "savaletd");
+  const env = desktopEnvironment("dev", { LOCALAPPDATA: resolve("user data") }, (_, args) => {
+    assert.equal(args[args.indexOf("--target-dir") + 1], target);
+    const binary = { reason: "compiler-artifact", target: { name: "savaletd", kind: ["bin"] }, executable };
+    return { status: 0, stdout: JSON.stringify(binary) };
+  });
+  assert.equal(env.SAVALET_DESKTOP_DEV_DAEMON, executable);
+});
+
+test("test runs get distinct temp directories and clean up on failure as well as success", () => {
+  const paths = new Set();
+  for (const code of [0, 17]) {
+    const child = spawnSync(process.execPath, [join(repo, "scripts/run-check.mjs"), "node", "-e", `
+      const dir = require("node:os").tmpdir();
+      require("node:fs").writeFileSync(require("node:path").join(dir, "sample"), "test");
+      console.log(JSON.stringify([dir, process.env.TEMP, process.env.TMP, process.env.TMPDIR]));
+      process.exitCode = ${code};
+    `], { encoding: "utf8" });
+    assert.equal(child.status, code, child.stderr);
+    const [dir, ...vars] = JSON.parse(child.stdout);
+    assert.equal(dirname(dir), join(repo, "artifacts", "tests"));
+    assert.deepEqual(vars, [dir, dir, dir]);
+    assert.equal(existsSync(dir), false);
+    paths.add(dir);
+  }
+  assert.equal(paths.size, 2);
+});
 
 test("dev launches Cargo's exact savaletd artifact, even on a cached build with a custom target", () => {
   const dir = resolve("isolated dev");

@@ -14,7 +14,7 @@
 
 - [Windows 工作台实测](runners/reports/workbench-2026-12-18.md)记录桌面端口回退与原窗口重试、首屏加载、分区列表、文件搜索、目录画像和插件交互。
 - [日常对话和外部客户端实测](runners/reports/conversation-2026-12-18.md)包含 13 道日常追问与 OpenCode、DSH 的偏好读取对照。`node eval/runners/run-chat.ts --live` 使用真实模型和合成上文，按配置计费。
-- 构建 `cargo build --offline --release -p savaletd` 后，运行 [`node eval/runners/run-embedding-switch.ts`](runners/run-embedding-switch.ts) 检查切换、重启、并发与旧库升级。使用隔离的临时目录、两个合成文档和回环测试服务。
+- 构建 `cargo build --offline --release -p savaletd` 后，运行 [`node scripts/run-check.mjs node eval/runners/run-embedding-switch.ts`](runners/run-embedding-switch.ts) 检查切换、重启、并发与旧库升级。使用隔离的临时目录、两个合成文档和回环测试服务。
 
 在仓库根目录运行 `cargo build --release -p savaletd`。下列脚本会启动单独的回环服务，临时数据库与运行结果保存在 `target/`，不挂载个人工作区。
 
@@ -26,7 +26,7 @@
 <a id="personalization"></a>
 ## 个性化对照
 
-在仓库根目录运行 `node eval/runners/run-scenarios.ts`，再运行 `node eval/runners/run-scenarios.ts --holdout` 检查另一组主题。需要本机 Ollama 的 `qwen3-embedding:0.6b`，不会自动下载。每组在独立临时画像中用合成对话和文件目录归纳 6 个场景，逐个采纳并写入不同的示例偏好，再对比关闭和开启本机向量的结果。每条都同时核对内置对话上下文与 MCP 简报。
+在仓库根目录运行 `node scripts/run-check.mjs node eval/runners/run-scenarios.ts`，再运行 `node scripts/run-check.mjs node eval/runners/run-scenarios.ts --holdout` 检查另一组主题。需要本机 Ollama 的 `qwen3-embedding:0.6b`，不会自动下载。每组在独立临时画像中用合成对话和文件目录归纳 6 个场景，逐个采纳并写入不同的示例偏好，再对比关闭和开启本机向量的结果。每条都同时核对内置对话上下文与 MCP 简报。
 
 每组 30 题包括 6 次直接点名、12 次换说法、6 个相邻主题和 6 次明确排除。`bothCorrect` 表示两个入口都符合预期，`disagree` 表示两个入口选用的偏好不同。耗时为模型预热后组内中位数，内置对话先运行，随后生成的简报可复用进程内缓存。这里不调用回答模型或外部 Agent 客户端，分数只反映这组样例中哪些偏好进入了上下文。
 

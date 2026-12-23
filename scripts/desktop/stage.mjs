@@ -17,8 +17,8 @@ const supported = { win32: ["x64"], darwin: ["arm64", "x64"], linux: ["arm64", "
 if (!supported[process.platform]?.includes(process.arch) || !process.version.startsWith("v24.")) {
   throw Error("Use Node.js 24 on Windows x64, macOS or Linux x64/arm64");
 }
-const engine = process.argv[4] ?? "target/windows-engine/release/savaletd.exe";
-if (!existsSync(engine)) throw Error("Missing savaletd executable: " + engine);
+const engine = process.argv[4];
+if (!engine || !existsSync(engine)) throw Error("Missing savaletd executable: " + engine);
 const node = windows ? "node.exe" : "node";
 const daemon = windows ? "savaletd.exe" : "savaletd";
 mkdirSync(destination, { recursive: true });

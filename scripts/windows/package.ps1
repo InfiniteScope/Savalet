@@ -21,10 +21,13 @@ $feeds = @("$channel/latest/download/latest.json")
 if ($Beta) {
     $feeds = @("https://raw.githubusercontent.com/InfiniteScope/Savalet/main/updates/windows-beta.json") + $feeds
 }
-$env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "Savalet/build/desktop"
+$env:CARGO_TARGET_DIR = Join-Path $root "artifacts/build/native/desktop"
+$engineTarget = Join-Path $root "artifacts/build/native/desktop-engine"
+$env:TEMP = $env:TMP = $env:TMPDIR = Join-Path $root "artifacts/tmp"
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
 $public = Join-Path $desktop "src-tauri/updater.pub"
 $secret = Join-Path $env:LOCALAPPDATA "InfiniteScope/SavaletSigning/updater.dpapi"
-$work = Join-Path $root ("target/windows-stage/" + [Guid]::NewGuid().ToString("N"))
+$work = Join-Path $root ("artifacts/build/windows-stage/" + [Guid]::NewGuid().ToString("N"))
 $runtime = Join-Path $work "runtime"
 $release = Join-Path $root "release"
 if (!(Test-Path -LiteralPath $cli)) {
@@ -50,9 +53,9 @@ if (!(Test-Path -LiteralPath $public) -or !(Test-Path -LiteralPath $secret)) {
 $pubkey = [IO.File]::ReadAllText($public).Trim()
 pnpm.cmd build:web
 if ($LASTEXITCODE) { throw "Web build failed" }
-cargo build --locked --release -p savaletd --target-dir target/windows-engine
+cargo build --locked --release -p savaletd --target-dir $engineTarget
 if ($LASTEXITCODE) { throw "Core build failed" }
-node "$tools/stage.mjs" $runtime $config.identifier
+node "$tools/stage.mjs" $runtime $config.identifier (Join-Path $engineTarget "release/savaletd.exe")
 if ($LASTEXITCODE) { throw "Runtime staging failed" }
 $resources = @{}
 $resources[$runtime.Replace('\', '/') + '/'] = "runtime/"

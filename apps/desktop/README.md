@@ -6,16 +6,21 @@ Choose **Settings → General** to keep the app and current terminal sessions ru
 
 ### Completion alerts
 
-Turn on **Settings → General → Completion alert** and choose **Send test alert**. This device setting takes effect immediately, including on replies already in progress. The test sends one fixed message even if Savalet has focus. If the system accepts it but no banner appears, check notification settings and Do Not Disturb.
+Turn on **Settings → General → Completion alert** and choose **Send test alert**. This device setting takes effect immediately, including on replies already in progress. The test sends one fixed message even if Savalet has focus.
+
+Windows defaults to **System notification**. When the Savalet shortcut is registered, development builds use the same notification sender as the installed copy. The apps still keep separate settings and data. Without that shortcut a development build uses the tray. Windows accepting a request does not guarantee a visible banner.
+
+If you don't see a banner, choose **Savalet popup** and test again. This option displays one silent reminder at the bottom right of your primary display for about six seconds. It leaves keyboard focus alone. Click the message to return to Savalet or the × to dismiss it. The popup checks whether Windows is accepting interruptions, and does not also send a system notification.
 
 When a reply finishes, the desktop checks whether the originating window has focus, is minimized or is hidden in the tray. Alerts omit conversation names and contents. The main window also marks the tray icon until you return. The companion retains its own unread indicator. Browser tabs use the site's notification permission.
 
-To verify the desktop bridge, run `python apps/web-console/tests/completion-stream.py --channel msedge` from the repository root after building the console. The script uses an isolated service and simulates chat events and the native bridge. On Windows, the following opt-in checks each send one real test alert. The second uses the installed Start menu shortcut. Run from a regular user shell with the normal desktop build directory.
+To verify the desktop bridge, run `python apps/web-console/tests/completion-stream.py --channel msedge` from the repository root after building the console. The script uses an isolated service and simulates chat events and the native bridge. The following opt-in Windows tests each show or request one real reminder. Run them in an interactive desktop session. The second requires the installed Start menu shortcut. The last one runs the completion handler with a hidden, isolated WebView2 window.
 
 ```powershell
-$env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'Savalet/build/desktop'
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib windows_test_notification -- --ignored
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib windows_installed_notification -- --ignored
+pnpm --filter @savalet/app-desktop test:rust --lib windows_test_notification -- --ignored
+pnpm --filter @savalet/app-desktop test:rust --lib windows_installed_notification -- --ignored
+pnpm --filter @savalet/app-desktop test:rust --lib windows_visible_popup -- --ignored
+pnpm --filter @savalet/app-desktop test:rust --lib windows_background_completion -- --ignored
 ```
 
 ## Architecture
@@ -53,4 +58,6 @@ pnpm build:web
 pnpm --filter @savalet/app-desktop build
 ```
 
-On Windows the desktop scripts build under `%LOCALAPPDATA%\Savalet\build\desktop` unless you set `CARGO_TARGET_DIR`. An executable built inside a low-integrity checkout can inherit that label. Windows can then deny writes to ordinary folders even after workspace approval. Launch from a regular user terminal with the dev command above. Existing shortcuts to the old executable still run that binary. Administrator privileges are unnecessary.
+The desktop scripts default to `artifacts/build/native/desktop` for Tauri and `artifacts/build/native/desktop-engine` for the development daemon. Both paths are relative to the repository. Development commands respect an explicit `CARGO_TARGET_DIR`. Test scratch directories under `artifacts/tests/` are removed after each run.
+
+On Windows an executable can inherit a low integrity label from its build folder. This can interfere with workspace writes and notifications. Use a normal user terminal and a regular integrity directory for native builds. When clearing cached builds, keep the `native` directory itself if it has been prepared for this purpose. Update shortcuts pointing at older executables.
