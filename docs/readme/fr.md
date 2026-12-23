@@ -16,7 +16,7 @@
   </picture>
 </p>
 <h1 align="center">Savalet 知侍</h1>
-<p align="center"><strong>Savalet organise vos documents et vos préférences sur votre ordinateur. Même si vous changez d’agent IA, vous pouvez reprendre le travail là où vous en étiez.</strong><br>
+<p align="center"><strong>Une base de connaissances personnelle qui privilégie le stockage local et permet de partager documents et préférences avec plusieurs agents IA.</strong><br>
 Le nom Savalet réunit les mots <em>savoir</em> et <em>valet</em>. Son nom chinois, 知侍, se prononce comme 知识, qui signifie « connaissance ».</p>
 <p align="center">
   <a href="../../LICENSE"><img alt="Licence Apache-2.0" src="../../assets/brand/badges/license.svg"></a>
@@ -32,62 +32,60 @@ Le nom Savalet réunit les mots <em>savoir</em> et <em>valet</em>. Son nom chino
   <a href="../README.md">Documentation technique</a>
 </p>
 
-## Le mois prochain, je donne une conférence
+## Principales fonctionnalités
 
-On m’a proposé de prendre la parole pendant quinze minutes lors d’une rencontre sur les grands modèles de langage. Depuis quelques semaines, je m’intéresse à la mémoire des agents IA. L’occasion était toute trouvée. Avec Codex, j’ai choisi ce titre.
-
-**Un agent qui se souvient de plus de choses me comprend-il mieux ?**
-
-Une fois relié à Savalet, Codex pouvait consulter les articles scientifiques et les notes de recherche que j’avais conservés. Il connaissait aussi ma façon de préparer un exposé. J’aime partir d’un problème concret et consacrer du temps aux expériences et à mon interprétation des résultats.
-
-J’ai poursuivi mes recherches dans Discover. Grâce à la traduction hors ligne, j’ai parcouru les résumés en anglais, puis j’ai gardé les publications et les billets de blog à lire à tête reposée. [Une expérience de LongMemEval](https://arxiv.org/html/2410.10813v2#S3.F3) m’a surpris. En ne lisant que les conversations pertinentes, le modèle obtenait un meilleur score qu’avec l’historique complet.
-
-Avec Codex, j’ai rédigé mon texte et vérifié les chiffres en remontant aux sources. Pour les diapositives, j’ai repris l’agent que j’utilise d’habitude. Lui aussi était relié à Savalet. Il pouvait lire la version finale et les notes que j’avais choisi de partager. Il savait que j’aime les grands graphiques, peu de texte et une idée par diapositive.
-
-Pendant la répétition, un collègue m’a dit « Maintenant que je vois ce graphique, je comprends pourquoi tu as posé cette question au début. » J’ai donc déplacé le graphique au début de l’exposé. Après la conférence, j’ai validé une nouvelle préférence dans Savalet.
-
-> Pour un exposé technique, montrer d’abord les résultats de l’expérience, puis expliquer ce qui les a produits.
-
-La prochaine fois, je pourrai garder cette façon de faire, quel que soit l’agent qui m’aidera.
-
-[![Vérification des chiffres de l’exposé à partir des notes de recherche dans Savalet sous Windows](../../apps/site/public/media/workbench.webp)](https://savalet.infinitescope.site/#ask)
-
-*Capture de l’application sous Windows avec des documents et une conversation de démonstration. [Suivre la préparation de l’exposé](https://savalet.infinitescope.site/#scenes).*
-
-## Une bibliothèque, plusieurs usages
-
-- **Lancez uniquement ce dont vous avez besoin.** Un seul processus Rust suffit pour rechercher des notes, consulter vos préférences et préparer une synthèse. En mode à la demande, l’espace de travail s’ouvre quand vous en avez besoin et se ferme après une période d’inactivité.
-- **Gardez vos dossiers.** Indexez vos fichiers Markdown, PDF et Office à leur emplacement actuel. Limitez les recherches à un espace de travail. Retirer un dossier de la bibliothèque laisse les originaux sur le disque.
-- **Choisissez ce que Savalet retient.** Vos conversations et vos corrections récurrentes lui permettent de suggérer des préférences. Vous pouvez les examiner, les modifier ou les supprimer selon le contexte. Les suggestions des agents externes restent à l’état de brouillon jusqu’à validation.
-- **Décidez de ce que vous partagez.** Connectez OpenCode, Codex CLI ou un autre client dans **Settings → Interop**. Partagez uniquement vos préférences ou autorisez aussi la recherche dans la bibliothèque. Pour un besoin ponctuel, relisez puis exportez une synthèse en Markdown.
-- **Trouvez de nouvelles sources.** Suivez arXiv, Hacker News et des blogs techniques dans [Discover](../discovery.md). Le module local traduit les titres et les résumés de l’anglais vers le chinois simplifié. Transformez les articles sélectionnés en notes avec un lien vers la source.
-- **Choisissez vos outils.** Posez vos questions dans Chat et examinez les modifications proposées dans Work avant leur écriture sur le disque. Les extensions officielles, dont la fenêtre flottante et le terminal, peuvent être installées, désactivées ou désinstallées séparément.
-
-| [Vérifier son profil et ses préférences](https://savalet.infinitescope.site/#memory) | [Prévisualiser la synthèse destinée à l’agent](https://savalet.infinitescope.site/#agents) |
-| --- | --- |
-| ![Profil en mode sombre](../../apps/site/public/media/profile-dark.webp) | ![Synthèse des seules préférences actives](../../apps/site/public/media/agent.webp) |
+- **Recherche documentaire.** Savalet indexe les fichiers Markdown, PDF et Office dans leurs dossiers d’origine. Vous pouvez limiter la recherche à un espace de travail et ouvrir les références d’une réponse pour lire les passages cités.
+- **Préférences.** Enregistrez vos habitudes de travail ou examinez les suggestions tirées de vos conversations. La lecture de l’historique local des agents externes nécessite une autorisation par client. Les suggestions prennent effet après votre validation.
+- **[Intégration des agents](../agent-connections.md).** Connectez Codex ou OpenCode via MCP ou en ligne de commande. Autorisez la consultation des préférences ou la recherche dans la bibliothèque. Pour un partage ponctuel, exportez une synthèse en Markdown.
+- **[Veille et traduction](../discovery.md).** Parcourez arXiv, Hacker News et des blogs techniques. Traduisez les titres et résumés en chinois simplifié à l’aide d’un module local ou du modèle configuré. Enregistrez les articles sous forme de notes avec un lien vers la source.
+- **Application de bureau.** Posez vos questions dans Chat et vérifiez les modifications de fichiers dans Work avant de les appliquer. Les extensions de fenêtre flottante et de terminal peuvent être installées, désactivées ou supprimées séparément.
+- **[Cœur autonome](../core.md).** Le service `savaletd`, écrit en Rust, suffit pour rechercher des documents, consulter les préférences et préparer des synthèses. L’espace de travail peut s’ouvrir à la demande et se fermer après une période d’inactivité.
 
 **Où vont vos données ?** L’index, le profil et l’historique des conversations sont conservés sur votre ordinateur. Si vous utilisez un modèle en ligne ou un service distant d’analyse de documents, le prestataire reçoit le contenu nécessaire au traitement. Chaque agent externe traite les résultats selon ses propres réglages. L’écriture de fichiers nécessite une autorisation sur le dossier cible et, par défaut, votre confirmation à chaque fois.
 
+[![Savalet sous Windows avec un exemple de réponse à côté du passage cité](../../apps/site/public/media/workbench.webp)](https://savalet.infinitescope.site/#ask)
+
 ## Installation et premiers pas
 
-Si votre agent peut installer des logiciels sur cet appareil, copiez ce message dans la conversation.
+Téléchargez le programme d’installation adapté à votre ordinateur sur [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases). Vérifiez le fichier à l’aide de `SHA256SUMS` de la même version. L’interface existe en anglais et en chinois simplifié. Pour suivre les étapes ci-dessous en anglais, choisissez **设置 → 外观与语言 → English**. Le site et la plupart des guides sont en chinois.
+
+| Plateforme | Architecture | Installation |
+| --- | --- | --- |
+| [Windows](https://savalet.infinitescope.site/#windows) | x64 | Lancez le fichier EXE. Les [mises à jour intégrées](../windows-release.md) sont disponibles. |
+| [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon, Intel | Ouvrez le DMG et faites glisser Savalet dans Applications. [Signature de la version bêta](../desktop-platforms.md#构建与分发) |
+| [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64, ARM64 | Ouvrez le DEB avec le gestionnaire de logiciels du système. |
+
+<details>
+<summary>Confier l’installation et la connexion de Savalet à votre agent habituel (déplier pour copier la demande)</summary>
 
 ```text
 Installe Savalet depuis https://github.com/InfiniteScope/Savalet ou utilise la version déjà installée. Conserve mes réglages, connecte Savalet au client que tu utilises et vérifie la connexion. Demande mon accord avant d’accéder à mes fichiers privés ou à mes identifiants.
 ```
 
-Téléchargez le programme d’installation adapté à votre ordinateur sur [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases). L’interface existe en anglais et en chinois simplifié. Pour suivre les étapes ci-dessous en anglais, choisissez **设置 → 外观与语言 → English**. Le site et la plupart des guides sont en chinois.
+Sauvegardez la configuration du client et ajoutez uniquement les entrées de Savalet. Après le redémarrage du client, consultez la liste des outils MCP pour vérifier la connexion sans ouvrir de documents privés. Pour une configuration manuelle, ouvrez **Settings → Interop**.
 
-| Plateforme | Architecture | Installation |
-| --- | --- | --- |
-| [Windows](https://savalet.infinitescope.site/#windows) | x64 | Lancez le fichier EXE. Les versions stables proposent les [mises à jour intégrées](../windows-release.md). |
-| [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon, Intel | Ouvrez le DMG et faites glisser Savalet dans Applications. [Signature de la version bêta](../desktop-platforms.md#构建与分发) |
-| [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64, ARM64 | Ouvrez le DEB avec le gestionnaire de logiciels du système. |
+</details>
 
 1. Dans **Settings → Models & RAG**, choisissez un modèle de conversation local ou distant, testez la connexion et activez-le. Vous pourrez configurer la vectorisation et le reclassement des résultats plus tard.
-2. Dans le panneau de droite, choisissez **Knowledge → Add Folder** et attendez la fin de l’indexation. Pour faire un essai, copiez [ces notes de lecture](https://savalet.infinitescope.site/#library) dans un fichier Markdown et ajoutez le dossier qui le contient.
-3. Cliquez sur **Use** à côté du dossier. Avec les notes d’exemple, demandez « Dans l’expérience LongMemEval, dans quelles conditions GPT-4o a-t-il donné le plus de bonnes réponses ? Cite ta source. » Ouvrez la référence pour lire le passage original ou [connectez votre agent habituel](../../skills/savalet-context/SKILL.md).
+2. Dans le panneau de droite, choisissez **Knowledge → Add Folder** et attendez la fin de l’indexation. Retirer le dossier de la bibliothèque laisse les fichiers sur le disque.
+3. Cliquez sur **Use** à côté du dossier, posez une question sur son contenu et ouvrez une référence pour vérifier la source. Vous pouvez aussi [connecter votre agent habituel](../../skills/savalet-context/SKILL.md).
+
+## Exemple d’utilisation · Préparer une présentation technique
+
+Vous disposez de quinze minutes pour traiter la question suivante lors d’une rencontre technique. **Un agent nous comprend-il mieux s’il se souvient de davantage de choses ?**
+
+1. **Réunir les sources.** Dans Discover, cherchez des articles sur la mémoire des agents et enregistrez les passages utiles dans la bibliothèque. Vous pouvez aussi copier ces [notes de lecture](https://savalet.infinitescope.site/#library) dans un fichier Markdown placé dans un dossier indexé.
+2. **Vérifier les chiffres.** Demandez à Savalet « Dans LongMemEval, quel taux de réussite GPT-4o a-t-il obtenu avec l’historique complet et avec les seules conversations pertinentes ? » Ouvrez la note citée et comparez les chiffres à ceux de la [figure 3(b) de l’article](https://arxiv.org/html/2410.10813v2#S3.F3).
+3. **Rédiger le texte.** Connectez Codex dans **Settings → Interop** et autorisez-le à consulter vos notes et les préférences validées. Si vous aimez partir d’un problème concret, demandez-lui de suivre cette approche pour présenter les deux résultats.
+4. **Créer les diapositives.** Enregistrez le texte définitif dans la bibliothèque. Un agent de présentation ayant accès aux mêmes documents peut en tirer un diaporama en respectant votre préférence pour une seule idée par diapositive.
+
+Si, lors de la répétition, le propos est plus clair avec le graphique en ouverture, enregistrez dans **Profile** la préférence « Pour les présentations techniques, montrer les résultats avant de les expliquer ». Les autres agents autorisés pourront en tenir compte à l’avenir.
+
+[Voir l’exemple complet, de la recherche documentaire à la répétition](https://savalet.infinitescope.site/#scenes)
+
+| [Vérifier son profil et ses préférences](https://savalet.infinitescope.site/#memory) | [Prévisualiser la synthèse destinée à l’agent](https://savalet.infinitescope.site/#agents) |
+| --- | --- |
+| ![Profil en mode sombre](../../apps/site/public/media/profile-dark.webp) | ![Synthèse des seules préférences actives](../../apps/site/public/media/agent.webp) |
 
 ## Exécuter Savalet à partir du code source
 

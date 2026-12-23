@@ -16,8 +16,8 @@
   </picture>
 </p>
 <h1 align="center">Savalet 知侍</h1>
-<p align="center"><strong>Savoir（知識）與 Valet（貼身管家），合起來就是 Savalet。</strong><br>
-「知侍」與「知識」諧音。它在你的電腦上整理資料和偏好，就算換了 AI 助理，也能接著做下去。</p>
+<p align="center"><strong>以本機儲存為主的個人知識庫，讓多個 AI 助理共用你授權的資料與工作偏好。</strong><br>
+Savalet 取自法語 <em>savoir</em>（知識）與 <em>valet</em>（貼身管家），中文名稱「知侍」與「知識」諧音。</p>
 <p align="center">
   <a href="../../LICENSE"><img alt="Apache-2.0 授權條款" src="../../assets/brand/badges/license.svg"></a>
   <a href="../core.md"><img alt="Rust 核心" src="../../assets/brand/badges/core.svg"></a>
@@ -26,68 +26,66 @@
 </p>
 <p align="center">
   <a href="https://savalet.infinitescope.site/">官網</a> ·
-  <a href="https://savalet.infinitescope.site/#beta">下載桌面版</a> ·
+  <a href="https://savalet.infinitescope.site/#beta">下載</a> ·
   <a href="https://savalet.infinitescope.site/#guide">使用教學</a> ·
   <a href="https://savalet.infinitescope.site/#faq">常見問題</a> ·
   <a href="../README.md">開發文件</a>
 </p>
 
-## 下個月，我要做一場技術分享
+## 主要功能
 
-下個月有場大型語言模型的技術交流會，我受邀上台講十五分鐘。最近我一直在研究 AI 助理如何記住事情，正好可以聊聊這段時間的發現。
+- **文件搜尋與問答**　為指定資料夾中的 Markdown、PDF 和 Office 文件建立索引。可限定搜尋範圍，點選引用查看原文。
+- **偏好管理**　手動記錄工作習慣，或審核從對話中整理出的偏好建議。讀取外部助理的本機對話紀錄須逐一授權。
+- **[連接外部助理](../agent-connections.md)**　透過 MCP 或 CLI 讓 Codex、OpenCode 等工具查詢偏好或搜尋資料，也可匯出 Markdown 摘要。
+- **[探索與翻譯](../discovery.md)**　瀏覽 arXiv、Hacker News 和技術部落格，以本機語言包或語言模型將標題與摘要譯成簡體中文，並儲存附有出處的筆記。
+- **桌面工具**　在 Chat 提問，在 Work 預覽檔案變更。浮動視窗、終端機等官方外掛可以個別安裝、停用或解除安裝。
+- **[獨立執行](../core.md)**　查找資料、查詢偏好和整理摘要只需執行 Rust 核心服務 `savaletd`。工作台可在需要時啟動，閒置時自動關閉。
 
-**AI 助理記得越多，就越懂我嗎？**
+**資料與權限**　索引、個人檔案和對話紀錄都儲存在本機。偏好建議經確認後才生效。雲端模型和遠端文件解析服務會收到處理所需的內容，外部助理會依自己的設定處理查詢結果。寫入檔案須取得目標資料夾的授權，預設每次都會請你確認。
 
-這是我和 Codex 一起想的題目。連上知侍後，Codex 可以查閱我存過的論文和研究筆記，也知道我習慣從實際問題切入，花多一點時間講實驗和自己的看法。
-
-我在「發現」裡找資料，用離線翻譯讀英文摘要，把值得細讀的論文和技術文章存進知識庫。[LongMemEval 的一項實驗](https://arxiv.org/html/2410.10813v2#S3.F3)讓我有點意外。只看與問題有關的幾段對話，模型的答對率竟然比讀完整份聊天紀錄還高。
-
-我和 Codex 寫好講稿，點開引用核對數字，再換到平常做簡報用的 AI 助理。它也連上了知侍，能讀到我授權分享的定稿和筆記，還知道我喜歡用大圖、少放文字，每張投影片只講一個重點。
-
-試講時，同事說：「看到這張圖，我才懂你一開始為什麼那樣問。」我就把圖往前挪了幾頁。分享結束後，我在知侍裡確認了一項新偏好。
-
-> 做技術分享時，先讓大家看到實驗結果，再解釋背後的原理。
-
-下次準備分享時，就算換了個 AI 助理，也能沿用這個習慣。
-
-[![在 Windows 工作台對照閱讀筆記，核對講稿中的實驗數據](../../apps/site/public/media/workbench.webp)](https://savalet.infinitescope.site/#ask)
-
-*Windows 實機畫面，採用範例資料與對話。[到官網看看我如何準備這場分享](https://savalet.infinitescope.site/#scenes)。*
-
-## 同一份資料，多種用法
-
-- **只執行需要的部分。** 查筆記、讀取偏好、整理摘要，只需一個 Rust 程序。啟用隨需啟動後，要對話時才開啟工作台，閒置後會自動關閉。
-- **沿用原本的資料夾。** 就地為 Markdown、PDF、Office 文件等建立索引，依工作區限定搜尋範圍。從知識庫移除資料夾，磁碟上的原始檔案仍會保留。
-- **自己決定要記住什麼。** 知侍從日常對話和反覆修正中整理出偏好建議，你可以依情境檢視、修改或刪除。外部助理提出的建議先存為草稿。
-- **決定助理能查哪些資料。** 在「设置 → 跨端接入」連接 OpenCode、Codex CLI 等工具。可以只分享偏好，也可以開放知識庫查詢。偶爾合作時，預覽並匯出一份 Markdown 摘要就夠了。
-- **補充新資料。** 在[發現](../discovery.md)追蹤 arXiv、Hacker News 和技術部落格，用離線語言包將英文標題和摘要譯成簡體中文，並將選讀的文章整理成附有出處的筆記。
-- **選用合適的工具。** 在 Chat 提問，在 Work 檢視即將寫入的變更。桌面浮動視窗、終端機等官方外掛都能個別安裝、停用或解除安裝。
-
-| [檢視個人檔案與偏好](https://savalet.infinitescope.site/#memory) | [預覽要交給助理的摘要](https://savalet.infinitescope.site/#agents) |
-| --- | --- |
-| ![深色模式下的個人檔案](../../apps/site/public/media/profile-dark.webp) | ![只匯出已生效的合作偏好](../../apps/site/public/media/agent.webp) |
-
-**資料會送到哪裡？** 索引、個人檔案和對話紀錄都儲存在本機。選用雲端模型或遠端文件解析服務時，相關內容會送交服務供應商。外部助理會依自己的設定處理查詢結果。寫入檔案前需要取得目標資料夾的授權，預設每次都會請你確認。
+[![Windows 版 Savalet 實際畫面，右側顯示範例回答所引用的原文](../../apps/site/public/media/workbench.webp)](https://savalet.infinitescope.site/#ask)
 
 ## 安裝與入門
 
-如果你的 Agent 可以操作這台電腦，請複製以下內容給它。
+從 [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases) 下載適合你電腦的安裝檔，並用同一版本的 `SHA256SUMS` 核對檔案。介面支援簡體中文和英文，可以在「设置 → 外观与语言」切換。下方步驟沿用簡體中文介面的按鈕名稱。
+
+| 平台 | 處理器架構 | 安裝方式 |
+| --- | --- | --- |
+| [Windows](https://savalet.infinitescope.site/#windows) | x64 | 執行 EXE，支援[在應用程式內更新](../windows-release.md)。 |
+| [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon、Intel | 開啟 DMG，將 Savalet 拖到「應用程式」。[公測版簽署說明](../desktop-platforms.md#构建与分发) |
+| [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64、ARM64 | 用系統的軟體安裝程式開啟 DEB。 |
+
+<details>
+<summary>也可以請現有的 AI 助理安裝並連接 Savalet（展開複製提示詞）</summary>
 
 ```text
 請從 https://github.com/InfiniteScope/Savalet 安裝 Savalet，若已安裝就沿用。保留現有設定，將 Savalet 接到你目前的用戶端並確認連線。存取私人資料或金鑰前，請先徵得我的同意。
 ```
 
-從 [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases) 下載適合你電腦的安裝檔。介面支援簡體中文和英文，可以在「设置 → 外观与语言」切換。下方步驟沿用簡體中文介面的按鈕名稱。
+請先備份用戶端設定，只合併 Savalet 的項目。重新啟動用戶端後，可查看 MCP 工具清單來確認連線，無須讀取私人筆記。手動設定方式請見「设置 → 跨端接入」。
 
-| 平台 | 處理器架構 | 安裝方式 |
-| --- | --- | --- |
-| [Windows](https://savalet.infinitescope.site/#windows) | x64 | 執行 EXE。正式版支援[在應用程式內更新](../windows-release.md)。 |
-| [macOS](https://savalet.infinitescope.site/#macos) | Apple Silicon、Intel | 開啟 DMG，將 Savalet 拖到「應用程式」。[公測版簽署說明](../desktop-platforms.md#构建与分发) |
-| [Ubuntu 24.04](https://savalet.infinitescope.site/#linux) | x64、ARM64 | 用系統的軟體安裝程式開啟 DEB。 |
+</details>
 
 1. 在「设置 → 模型与 RAG」選擇本機或雲端對話模型，測試連線並啟用。向量與重排模型可以稍後再設定。
-2. 在右側「知识库」選「添加目录」，等候索引完成。手邊沒有資料時，可以複製[範例閱讀筆記](https://savalet.infinitescope.site/#library)，存成 Markdown 檔，再加入所在的資料夾。
-3. 在資料夾旁選「用于对话」。如果用了範例筆記，可以問「在 LongMemEval 實驗裡，GPT-4o 讀完整份聊天紀錄和只看相關對話時，哪種情況下答對率更高？請附上出處。」點選引用核對原文，或[連接常用的 AI 助理](../../skills/savalet-context/SKILL.md)。
+2. 在右側「知识库」選擇「添加目录」，等候索引完成。從知識庫移除資料夾時，磁碟上的原始檔案仍會保留。
+3. 在資料夾旁選「用于对话」，針對文件內容提問，點選引用核對原文。也可以[連接常用的 AI 助理](../../skills/savalet-context/SKILL.md)。
+
+## 使用範例 · 準備一場技術分享
+
+假設你要在技術交流會上做一場 15 分鐘的分享，題目是「AI 助理記得越多，就越懂我們嗎？」
+
+1. **查找資料**　在「发现」搜尋 AI 助理記憶機制的相關論文，將有用的內容存入知識庫。也可以複製[範例閱讀筆記](https://savalet.infinitescope.site/#library)，存成 Markdown 檔放進已建立索引的資料夾。
+2. **核對數據**　問 Savalet「在 LongMemEval 實驗中，GPT-4o 讀取完整紀錄和只看相關對話時，答對率各是多少？」點選引用找到筆記，再與[論文圖 3(b)](https://arxiv.org/html/2410.10813v2#S3.F3) 核對。
+3. **撰寫講稿**　在「设置 → 跨端接入」連接 Codex，授權它查閱筆記和已確認的偏好。請它沿用你從實際問題切入的習慣，圍繞這兩組數據撰寫講稿。
+4. **製作投影片**　將定稿存入知識庫，改用連接同一知識庫的簡報助理，依照講稿和「每頁只講一個重點」的偏好製作投影片。
+
+試講時，如果把比較圖移到開頭更容易講清楚，可以在「用户画像」記下新偏好「做技術分享時，先展示實驗結果，再解釋原理」。下次準備分享時，已授權的助理就能參考這項偏好。
+
+[在官網查看從查找資料到試講的完整範例](https://savalet.infinitescope.site/#scenes)
+
+| [檢視個人檔案與偏好](https://savalet.infinitescope.site/#memory) | [預覽要交給助理的摘要](https://savalet.infinitescope.site/#agents) |
+| --- | --- |
+| ![深色模式下的個人檔案](../../apps/site/public/media/profile-dark.webp) | ![只匯出已生效的合作偏好](../../apps/site/public/media/agent.webp) |
 
 ## 從原始碼執行
 
