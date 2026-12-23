@@ -83,8 +83,8 @@ export function TranslationSettings({ en }: { en: boolean }) {
       <div className="v2-setting-info">
         <span className="v2-setting-label">{en ? "Offline translation" : "离线翻译"}
           <SettingHelp label={en ? "About offline translation" : "离线翻译说明"}>{en
-            ? "Press T on a Discover item, or right-click selected English text in the desktop app. Translation runs on this device without API charges."
-            : "在「发现」按 T 翻译，桌面版还可选中英文后右键翻译。译文在本机生成，不消耗 API 额度。"}</SettingHelp>
+            ? "In Discover, choose On device before pressing T for offline translation. LLM translation may incur charges. Right-click translation in the desktop app always runs locally."
+            : "在「发现」选「本机翻译」后按 T 即可离线翻译。选用 LLM 可能产生费用。桌面版右键翻译始终在本机完成。"}</SettingHelp>
         </span>
         <span className="v2-setting-desc">Mozilla Bergamot · {en ? "English → Simplified Chinese" : "英语 → 简体中文"}</span>
       </div>
@@ -248,7 +248,7 @@ export function TranslationPack({ en, controller, settings = false }: {
       {downloading && <small role="status">{phase} · {progress}</small>}
       {!downloading && resume && <small>{t("已保留 ", "Saved ")}{size(pack.received)} · {progress}</small>}
     </div>
-    {pack && !error && <p>{ready ? t("在「发现」按 T 切换译文和原文。", "Press T in Discover to toggle the translation.")
+    {pack && !error && <p>{ready ? t("在「发现」选「本机翻译」后按 T 使用此语言包。", "Choose On device in Discover and press T to use this pack.")
       : downloading ? t("可暂停后继续，下载进度保存在本机。", "You can pause and resume. Progress is saved locally.")
       : pack?.reusable ? t("可复用 Firefox 翻译文件 ", "Compatible Firefox files found · ") + size(pack.reusable) +
           (remaining ? t("，只下载缺失部分。", ". Only missing files will be downloaded.") : t("，无需联网。", ". No network required."))

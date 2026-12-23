@@ -181,7 +181,7 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
   const availableSources = state?.source_options.filter(source => state.sources.includes(source.id) ||
     state.papers.some(item => (item.blog?.source ?? "arxiv") === source.id)) ?? [];
   const problem = {
-    disabled: t("联网已关闭，仍可查看本机收录的内容。", "Web access is off. Cached items are available."),
+    disabled: t("订阅源联网刷新已关闭，仍可查看本机收录的内容。", "Online feed updates are off. Cached items are available."),
     empty: t("arXiv 暂无更新。", "No updates from arXiv."),
     unavailable: t("暂时无法更新 arXiv，保留上次内容。", "Could not update arXiv. Previous results retained."),
     limited: t("arXiv 暂时限流，请稍后重试。", "arXiv rate limit reached. Try later."),
