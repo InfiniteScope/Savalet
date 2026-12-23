@@ -1,5 +1,6 @@
 // Stage an allowlist into a new directory. Never copy the repository or a user's data.
 import { fontSource, rustLicenses } from "./licenses.mjs";
+import { artifactDirectory } from "../artifacts.mjs";
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -40,7 +41,7 @@ copy("apps/server/src/vendor/bergamot-translator.cjs", "scripts/vendor/bergamot-
 copy("docs/translation-notices.md", "licenses/Bergamot.md");
 copy("config/policy.default.yaml");
 copy("skills/savalet-context/SKILL.md");
-const nodeLicense = join("target", "node-" + process.version + ".LICENSE");
+const nodeLicense = join(artifactDirectory("build", "licenses"), "node-" + process.version + ".LICENSE");
 if (!existsSync(nodeLicense)) {
   const data = execFileSync(windows ? "curl.exe" : "curl", ["--fail", "--silent", "--show-error", "--max-time", "60",
     "https://raw.githubusercontent.com/nodejs/node/" + process.version + "/LICENSE"]);

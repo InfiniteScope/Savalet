@@ -2,8 +2,9 @@
 // and proc macros do not belong in the distributed Rust runtime inventory.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { artifactDirectory } from "../artifacts.mjs";
 
 const text = file => readFileSync(file, "utf8").trim();
 
@@ -61,7 +62,7 @@ export function rustLicenses(out) {
 export function fontSource(out) {
   // The version shipped by PDF.js uses the older GPLv2 + font exception.
   const name = "fonts-liberation_1.07.4.orig.tar.gz";
-  const file = join("target", name);
+  const file = join(artifactDirectory("build", "licenses"), name);
   const sha = "ad98b7498dc2992f7f0868f79b65ce4a720a3acdb63ab3f1f1cb6881117a5406";
   const valid = data => createHash("sha256").update(data).digest("hex") === sha;
   let source = existsSync(file) && readFileSync(file);
@@ -70,7 +71,6 @@ export function fontSource(out) {
       ["-fsSL", "--retry", "2", "--max-time", "90",
         "https://archive.debian.org/debian/pool/main/f/fonts-liberation/" + name], { maxBuffer: 4 * 1024 * 1024 });
     if (!valid(source)) throw Error("Liberation source checksum mismatch");
-    mkdirSync("target", { recursive: true });
     writeFileSync(file, source);
   }
   writeFileSync(join(out, name), source);
