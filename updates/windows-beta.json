@@ -1,11 +1,11 @@
 {
-    "version":  "0.2.3",
-    "notes":  "Savalet 0.2.3 Beta 支持在发现中切换本机与 LLM 翻译，新增术语表和界面字号，改进偏好学习、Windows 提醒和更新。升级前建议在设置中备份。",
-    "pub_date":  "2026-12-23T09:47:20Z",
+    "version":  "0.2.4",
+    "notes":  "Savalet 0.2.4 Beta 新增知识图谱层级树、分布视图与文档大纲，改进知识检索、跨 Agent 偏好学习和多文件修改后的核验。升级前建议在设置中备份。",
+    "pub_date":  "2026-12-25T07:39:06Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhckd0b3crc3cxdUVtRno4QzNDTmRiUkVkVDg1djVHZGJNV1h1Ty9tb29uOWI4b1Q2Z05wYWVNTE1iOE9RdnFGTjRGR3B5M0pSZnNtdmhQb2YvQUhVTVFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDE5MjQwCWZpbGU6U2F2YWxldF8wLjIuM194NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjMKTUlnakF0T1hLWTJIMG8wUHV1YTgvazUvT2owMnlnQWduZXpjZk1yRFM0STV4OEVJUGkyTUhnTHFVb2w5b3dEYlNRVXljVURseFRhZ2p3ZDZFdExrQ1E9PQo=",
-                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.3/Savalet_0.2.3_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhckZiQys0NVpzSUtHSVBjclZ0cHVKclF6RHVLY1F6QnN6M3h3dVZzV2hjdHRtcHNZTzU3MzUwMkJveVRKa2l1QVJSVGhVbGNsZ0FYb000Q0xMOXQveXdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTg0MzQ2CWZpbGU6U2F2YWxldF8wLjIuNF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjQKMVNFRHJpeE12UGUyZFE1TEFJQ3B3ZHNCOStRTkdGbHN1UEw2MGtMQmZPdVlRSHRUZFluQTRvSi9VN2hCaGxQNnB5elQ5N3NRYjQzQ3I3UTRhMytCRGc9PQo=",
+                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.4/Savalet_0.2.4_x64-setup.exe"
                                          }
                   }
 }
