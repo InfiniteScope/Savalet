@@ -47,6 +47,7 @@ export function createAgentLearning(options: Options) {
   const file = join(options.dataDir, "agent-learning.json");
   const store = createReviewStore(options.dataDir, options.now);
   const flush = new Map<Client, Timer>();
+  const deadlines = new WeakMap<Timer, number>();
   const ready = new Set<Client>();
   let controller: AbortController | undefined;
   function target() {
@@ -179,15 +180,21 @@ export function createAgentLearning(options: Options) {
   function authorized() {
     return !stopped && options.enabled() && refreshGrants() === "current" && !!consent.size;
   }
-  function scheduleReview(client: Client) {
-    if (flush.has(client)) return;
+  function scheduleReview(client: Client, delay = 45000) {
+    const at = Date.now() + delay;
+    const existing = flush.get(client);
+    if (existing) {
+      if ((deadlines.get(existing) ?? 0) <= at) return;
+      clearTimeout(existing);
+    }
     const handle = setTimeout(() => {
       flush.delete(client);
       ready.add(client);
       fingerprints.delete(client);
       notify(client);
-    }, 45000);
+    }, delay);
     handle.unref();
+    deadlines.set(handle, at);
     flush.set(client, handle);
   }
 
@@ -298,10 +305,14 @@ export function createAgentLearning(options: Options) {
             flush.delete(client);
           } else {
             const seen = new Set(store.load(client, review.epoch).seen);
-            const count = historyWindow(data.sessions, review.mode).rows.filter(r => !seen.has(r.fingerprint)).length;
+            const fresh = historyWindow(data.sessions, review.mode).rows.filter(r => !seen.has(r.fingerprint));
+            const count = fresh.length;
             if (count > 0 && count < 15 && canSend()) {
               check.pending_messages = count;
-              scheduleReview(client);
+              // Let isolated, explicit corrections settle without waiting for a
+              // full batch. Keep the longer coalescing window for weak signals.
+              const correction = fresh.some(row => /撤回|从今|今后|以后|不再|\b(?:from now on|no longer|scratch that)\b/i.test(row.sample.user));
+              scheduleReview(client, correction ? 6000 : 45000);
             }
           }
           const model = target();

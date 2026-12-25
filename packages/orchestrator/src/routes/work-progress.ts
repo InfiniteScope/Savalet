@@ -103,9 +103,10 @@ export class WorkProgress {
     if (!this.ranges.size) return "定位需求与调用方。先读用户点名的规则文件，再按需检查实现与测试。";
     const files = [...this.ranges.values()].slice(-24);
     const pending = files.filter(path => !this.files.has(path));
+    if (this.verified) return "回读已匹配。以下是其他已读的参考文件（可能包含只读规范），仅供核对 " + JSON.stringify(pending) + "。";
     const stages = !this.attempted
       ? "定位后分批实现。已有足够信息就先提交一组相关的精确修改，每组最多 4 个文件。"
-      : this.verified ? "核对剩余调用方和测试，仍有缺口就继续修改。" : "检查最近的修改回执，处理失败或未核实的部分。";
+      : "检查最近的修改回执，处理失败或未核实的部分。";
     return stages + " 已读、尚未修改的候选文件（仅供定位，按需求取舍） " + JSON.stringify(pending) +
       "。先改业务实现，再补必要的测试。避免重复列目录或重读已有全文。";
   }

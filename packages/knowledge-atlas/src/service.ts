@@ -9,6 +9,7 @@ import type {
   AtlasPartitionOption,
   AtlasSyncStatus,
   AtlasViewMode,
+  CatalogCount,
   ChangeRecord,
   FileRecord,
   KnowledgePartition,
@@ -171,26 +172,33 @@ async function writeJsonFile(filePath: string, data: unknown): Promise<void> {
   }
 }
 
-async function listAllActiveFiles(
+const MAX_ATLAS_FILES = 4000;
+
+async function listAtlasFiles(
   ipc: SavaletdClient,
   visibleScopes: readonly string[],
+  workspaceId?: string,
+  maxFiles = MAX_ATLAS_FILES,
 ): Promise<FileRecord[]> {
   if (visibleScopes.length === 0) return [];
   const pageSize = 200;
   const files: FileRecord[] = [];
-  for (let offset = 0; offset < 4000; offset += pageSize) {
+  for (let offset = 0; offset < maxFiles; offset += pageSize) {
+    const limit = Math.min(pageSize, maxFiles - offset);
     const page = await ipc.listCatalog({
       visible_scopes: [...visibleScopes],
-      limit: pageSize,
+      ...(workspaceId ? { workspace_id: workspaceId } : {}),
+      limit,
       offset,
     });
     const batch = Array.isArray(page.files) ? page.files : [];
     for (const file of batch) {
-      if (file.index_state !== "deleted" && visibleScopes.includes(file.visibility)) {
+      if (file.index_state !== "deleted" && visibleScopes.includes(file.visibility)
+        && (!workspaceId || file.workspace_id === workspaceId)) {
         files.push(file);
       }
     }
-    if (batch.length < pageSize) break;
+    if (batch.length < limit || offset + batch.length >= page.total) break;
   }
   return files;
 }
@@ -308,17 +316,17 @@ export function createKnowledgeAtlasService(
       for (const wsId of p.workspace_ids) byWs.set(wsId, p);
     }
     return {
-      partitionIdFor(file: FileRecord): string {
+      partitionIdFor(file): string {
         return byWs.get(file.workspace_id)?.id ?? byScope.get(file.visibility)?.id ?? `ws:${file.workspace_id}`;
       },
-      partitionNameFor(file: FileRecord): string {
+      partitionNameFor(file): string {
         return byWs.get(file.workspace_id)?.name ?? byScope.get(file.visibility)?.name ?? file.workspace_id;
       },
     };
   }
 
   function buildPartitionOptions(
-    allFiles: readonly FileRecord[],
+    allFiles: readonly (FileRecord | CatalogCount)[],
     partitions: readonly AtlasPartitionContext[],
     resolver: PartitionResolver,
     audience: AtlasAudience,
@@ -326,7 +334,7 @@ export function createKnowledgeAtlasService(
     const counts = new Map<string, number>();
     for (const f of allFiles) {
       const pid = resolver.partitionIdFor(f);
-      counts.set(pid, (counts.get(pid) ?? 0) + 1);
+      counts.set(pid, (counts.get(pid) ?? 0) + ("file_count" in f ? f.file_count : 1));
     }
 
     const list: AtlasPartitionOption[] = [];
@@ -357,13 +365,47 @@ export function createKnowledgeAtlasService(
     return list;
   }
 
-  function filterFilesForPartition(
-    allFiles: readonly FileRecord[],
+  async function readAtlasCatalog(
+    visibleScopes: readonly string[],
     partitionId: string | null,
-    resolver: PartitionResolver,
-  ): FileRecord[] {
-    if (!partitionId) return [...allFiles];
-    return allFiles.filter((f) => resolver.partitionIdFor(f) === partitionId);
+    audience: AtlasAudience,
+  ) {
+    const partitions = deps.getPartitions();
+    const resolver = buildResolver(partitions);
+    // Count from the authorized catalog, independently of the bounded graph.
+    // Older IPC clients may only support listing, in which case keep the
+    // previous bounded behavior without requesting any new scopes.
+    const summary = visibleScopes.length
+      ? await deps.ipc.catalogSummary?.({ visible_scopes: [...visibleScopes] }).catch(() => undefined)
+      : undefined;
+    const counts = summary?.workspaces.filter(row => visibleScopes.includes(row.visibility));
+    const fallback = counts ? [] : await listAtlasFiles(deps.ipc, visibleScopes);
+    const partitionOptions = buildPartitionOptions(counts ?? fallback, partitions, resolver, audience);
+    const activePartition = partitionOptions.find(p => p.id === partitionId) ?? null;
+    if (partitionId && !activePartition) throw new Error("Atlas partition unavailable");
+    let files: FileRecord[];
+    if (counts && activePartition) {
+      const selected = counts.filter(row => resolver.partitionIdFor(row) === activePartition.id);
+      const scopes = [...new Set(selected.map(row => row.visibility))];
+      const sameScopes = counts.filter(row => scopes.includes(row.visibility));
+      if (sameScopes.length > selected.length && sameScopes.reduce((sum, row) => sum + row.file_count, 0) > MAX_ATLAS_FILES) {
+        // Several workspaces can share the same visibility. A large sibling
+        // must not exhaust this partition's entire page budget.
+        files = [];
+        for (const workspace of new Set(selected.map(row => row.workspace_id))) {
+          if (files.length >= MAX_ATLAS_FILES) break;
+          files.push(...await listAtlasFiles(deps.ipc, scopes, workspace, MAX_ATLAS_FILES - files.length));
+        }
+      } else {
+        files = await listAtlasFiles(deps.ipc, scopes);
+      }
+    } else if (counts) {
+      files = await listAtlasFiles(deps.ipc, visibleScopes);
+    } else {
+      files = fallback;
+    }
+    const scopedFiles = activePartition ? files.filter(f => resolver.partitionIdFor(f) === activePartition.id) : files;
+    return { resolver, partitionOptions, activePartition, scopedFiles };
   }
 
   function computeDeltaDocIds(
@@ -552,14 +594,8 @@ export function createKnowledgeAtlasService(
     partitionId: string | null;
     allowBackgroundLlm: boolean;
   }): Promise<AtlasGraph> {
-    const partitions = deps.getPartitions();
-    const resolver = buildResolver(partitions);
-    const allFiles = await listAllActiveFiles(deps.ipc, params.visibleScopes);
-    const partitionOptions = buildPartitionOptions(allFiles, partitions, resolver, params.audience);
-
-    const activePartition = params.partitionId
-      ? partitionOptions.find((p) => p.id === params.partitionId) ?? null
-      : null;
+    const { resolver, partitionOptions, activePartition, scopedFiles } =
+      await readAtlasCatalog(params.visibleScopes, params.partitionId, params.audience);
     const effectivePartitionId = activePartition ? activePartition.id : null;
     const partitionName =
       params.audience === "public"
@@ -568,7 +604,6 @@ export function createKnowledgeAtlasService(
           ? activePartition.name
           : "全部知识库";
 
-    const scopedFiles = filterFilesForPartition(allFiles, effectivePartitionId, resolver);
     const cachedFeatures = await loadFeatureCache(params.audience);
     const { features, updatedCache } = await extractDocFeatures({
       ipc: deps.ipc,
@@ -719,16 +754,10 @@ export function createKnowledgeAtlasService(
   }
 
   async function refreshOwnerAtlas(options: RefreshOwnerAtlasOptions): Promise<AtlasGraph> {
-    const partitions = deps.getPartitions();
-    const resolver = buildResolver(partitions);
-    const allFiles = await listAllActiveFiles(deps.ipc, options.visible_scopes);
-    const partitionOptions = buildPartitionOptions(allFiles, partitions, resolver, "owner");
-    const activePartition = options.partition_id
-      ? partitionOptions.find((p) => p.id === options.partition_id) ?? null
-      : null;
+    const { resolver, activePartition, scopedFiles } =
+      await readAtlasCatalog(options.visible_scopes, options.partition_id ?? null, "owner");
     const effectivePartitionId = activePartition ? activePartition.id : null;
     const partitionName = activePartition ? activePartition.name : "全部知识库";
-    const scopedFiles = filterFilesForPartition(allFiles, effectivePartitionId, resolver);
 
     const cachedFeatures = await loadFeatureCache("owner");
     const { features, updatedCache } = await extractDocFeatures({
@@ -758,7 +787,9 @@ export function createKnowledgeAtlasService(
       options.visible_scopes.includes(PUBLIC_SCOPE) &&
       (!activePartition || activePartition.is_public);
     if (includesPublic) {
-      const publicFiles = allFiles.filter((f) => f.visibility === PUBLIC_SCOPE);
+      const publicFiles = activePartition || scopedFiles.length >= MAX_ATLAS_FILES
+        ? await listAtlasFiles(deps.ipc, [PUBLIC_SCOPE])
+        : scopedFiles.filter((f) => f.visibility === PUBLIC_SCOPE);
       if (publicFiles.length > 0) {
         const pubCached = await loadFeatureCache("public");
         const pubExtracted = await extractDocFeatures({

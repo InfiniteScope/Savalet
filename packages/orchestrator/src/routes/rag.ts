@@ -1,4 +1,4 @@
-import { searchWithReference, containsReference, exactReference, orderEvidence } from "@savalet/contracts";
+import { searchForCoverage, selectCoverage, needsCoverage, containsReference, exactReference, orderEvidence } from "@savalet/contracts";
 import { webAvailable } from "../web-intent.ts";
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
@@ -433,7 +433,7 @@ export async function handleLocalRag(
   const wantsRerank = Boolean(deps.rerank) && (ragCfg?.rerank_enabled ?? true);
   const fetchTopK = wantsRerank
     ? Math.min(50, Math.max(effectiveTopK * 3, 18))
-    : effectiveTopK;
+    : needsCoverage(baseSearchQuery) ? Math.min(50, effectiveTopK * 2) : effectiveTopK;
 
   // 仅对主人加载个人画像（单次调用同时提供检索词简称扩展 + 会话核心前缀 + 场景增量；访客绝不触碰）
   const ownerProfile = isOwner
@@ -482,7 +482,11 @@ export async function handleLocalRag(
             ? { max_chunks_per_doc: effectivePerDocCap }
             : {}),
         };
-        const result = await searchWithReference(deps.ipc, params, reference, effectiveTopK);
+        // A field lookup already has a precise fallback. Do not strip an
+        // alias or search unrelated words in a conversational follow-up.
+        const result = await searchForCoverage(deps.ipc, params, reference, effectiveTopK, () =>
+          !factQuestion && searchQuery === baseSearchQuery &&
+          !isConversationalFollowUp({ ...ctx, strict_grounding: false }));
         if (!factQuestion || result.hits?.length || reference || effectiveMode === "vector") return result;
         const key = baseFieldLabel(baseSearchQuery);
         if (!key) return result;
@@ -536,17 +540,15 @@ export async function handleLocalRag(
         ranked.push({ ...original, score: scored.score, score_breakdown: scored.score_breakdown });
         byId.delete(original.evidence_id);
       }
-      hits = orderEvidence(ctx.message, [...ranked, ...byId.values()]).slice(0, effectiveTopK);
+      hits = orderEvidence(ctx.message, [...ranked, ...byId.values()]);
       if (rerankRes.status.status === "degraded") {
         warnings.push("RERANK_DEGRADED");
       }
     } catch {
       warnings.push("RERANK_DEGRADED");
-      hits = hits.slice(0, effectiveTopK);
     }
-  } else if (hits.length > effectiveTopK) {
-    hits = hits.slice(0, effectiveTopK);
   }
+  hits = selectCoverage(reference ?? ctx.message, hits, effectiveTopK);
 
   const pageMatch = hits.find((evidence) =>
     urlsMatch(evidence.locator?.url, ctx.location?.page_url),
@@ -601,8 +603,16 @@ export async function handleLocalRag(
           }),
       );
       const read = slice.evidence;
+      // A re-index can take place between the search and slice calls. A range
+      // selected against one version has no defined meaning in another.
+      if (isEvidenceLike(read) && read.doc_id === primary.doc_id &&
+          read.content_version !== primary.content_version) {
+        warnings.push(`SLICE_UNAVAILABLE:${safeLabel(primary.doc_id)}`);
+      }
       if (isEvidenceLike(read) && read.source_type !== "web" &&
           read.doc_id === primary.doc_id && read.visibility === primary.visibility &&
+          read.locator?.workspace_id === primary.locator?.workspace_id &&
+          read.content_version === primary.content_version &&
           (!workspaceId || read.locator.workspace_id === workspaceId) && scopes.includes(read.visibility) &&
           !ordered.some(hit => repeatsHit(read, hit))) {
         collected.set(read.evidence_id, read);

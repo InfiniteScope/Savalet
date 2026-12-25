@@ -3,6 +3,7 @@ export { documentFailure, hasDocumentText, readDocumentPage } from "./document-r
 export { textPage, tailPage } from "@savalet/contracts";
 import {
   formatOutlineMarkdown,
+  needsCoverage, orderEvidence, searchForCoverage, selectCoverage,
   resolveDocumentOutline,
   type Evidence,
   type FileRecord,
@@ -814,14 +815,14 @@ export function createCoreToolAdapters(
             : "hybrid";
         const topK = integerOrDefault(args.top_k, 5);
         const retrieval = options.retrieval?.();
-        const result = await ipc.searchIndex({
+        const result = await searchForCoverage(ipc, {
           visible_scopes: scopes,
           ...(retrieval?.parent_child_enabled ? { parent_child_enabled: true } : {}),
           ...(retrieval?.adjacent_chunks ? { adjacent_chunks: retrieval.adjacent_chunks } : {}),
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
           query,
           mode,
-          top_k: topK,
+          top_k: needsCoverage(query) ? Math.max(topK, Math.min(30, topK * 2)) : topK,
         });
         const rawHits = Array.isArray(result.hits) ? result.hits : [];
         const usable = rawHits
@@ -829,7 +830,8 @@ export function createCoreToolAdapters(
           .filter((evidence) => evidence.source_type !== "web")
           .filter((evidence) => scopes.includes(evidence.visibility) && (!workspaceId || evidence.locator?.workspace_id === workspaceId));
         const chars = Math.min(maxEvidenceChars, limits?.max_content_chars ?? Infinity);
-        const compacted = distinctEvidenceWindows(usable).map((evidence) => compactEvidence(evidence, chars, query));
+        const selected = selectCoverage(query, orderEvidence(query, usable), topK);
+        const compacted = distinctEvidenceWindows(selected).map((evidence) => compactEvidence(evidence, chars, query));
         let nextCursor: string | undefined;
         const firstTruncated = compacted.find((item) => item.text_truncated);
         if (firstTruncated) {

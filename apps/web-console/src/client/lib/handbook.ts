@@ -190,12 +190,14 @@ export function helpTopics(env: GuideEnvironment): HelpTopic[] {
     {
       id: "atlas", label: t("图谱", "Graph"), title: t("哪些资料在谈同一件事？", "Which documents are related?"),
       summary: t("从文档关系返回原文", "Explore links back to sources"),
-      destination: "atlas", action: t("打开图谱", "Open graph"), tags: "关系 连接 图谱 节点 graph atlas",
+      destination: "atlas", action: t("打开图谱", "Open atlas"), tags: "关系 连接 图谱 节点 层级树 分布 graph atlas tree distribution",
       steps: [
-        t("打开「图谱」，先选一个有资料的范围。点文档节点，查看它的内容和相邻资料。",
-          "Open Graph and select a scope with indexed material. Pick a document to inspect its contents and neighbors."),
-        t("发现相关内容后，打开原文核对。图上的关系提示哪些资料值得一起读，不代表观点相同。",
-          "Open the source to compare the actual passages. A link suggests related reading, not agreement."),
+        t("打开「图谱」并选择分区。用「星图」看关联，用「层级树」逐层找资料。想按目录看，先切到「分区结构」。",
+          "Open Atlas and pick a partition. Use Map for connections or Tree to browse topics. Choose Structure for folders."),
+        t("切到「分布」，按文件格式或更新月份查看。输入名称、路径或 #标签缩小范围，展开条形图即可选文档。占比按筛选后的图谱文档计算。",
+          "In Distribution, group by file format or month updated. Filter by name, path or #tag and expand a bar to pick a document. Percentages refer to the filtered atlas."),
+        t("点文档读原文。打开「文档大纲」，选一个章节跳到对应行。图上的连线只提示相关性，观点要看原文。",
+          "Open a document and use Document outline to jump to a section. Check the text to see whether linked sources agree."),
       ],
     },
     {

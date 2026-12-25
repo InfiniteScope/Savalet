@@ -270,8 +270,8 @@ export function buildFeatureFromSlice(
 }
 
 export interface PartitionResolver {
-  partitionIdFor(file: FileRecord): string;
-  partitionNameFor(file: FileRecord): string;
+  partitionIdFor(file: Pick<FileRecord, "workspace_id" | "visibility">): string;
+  partitionNameFor(file: Pick<FileRecord, "workspace_id" | "visibility">): string;
 }
 
 /**

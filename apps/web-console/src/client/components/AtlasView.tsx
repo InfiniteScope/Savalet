@@ -1,5 +1,5 @@
 /**
- * Savalet「图谱（Knowledge Atlas）」新瑞士极简径向知识地图视图（D022）。
+ * Savalet 图谱（D022）。语义、结构、混合决定分组，三种布局复用同一份授权数据。
  *
  * 信息架构与克制美学：
  * - 首屏极简纯净：顶栏仅保留视图定位（分区 + 模式）与「图谱选项」二级菜单入口，
@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
+  fetchDocumentOutline,
   fetchDocumentSlice,
   fetchOwnerAtlas,
   fetchPublicAtlas,
@@ -35,12 +36,16 @@ import type {
   AtlasGraph,
   AtlasNode,
   AtlasViewMode,
+  DocumentOutlineNode,
   DocumentSlice,
 } from "../lib/types.ts";
+import { AtlasExplorer } from "./AtlasExplorer.tsx";
 import {
+  AtlasIcon,
   ChevronLeftIcon,
   CloseIcon,
   EditIcon,
+  OutlineTreeIcon,
   PinIcon,
   RefreshIcon,
   SearchIcon,
@@ -60,9 +65,11 @@ export interface AtlasViewProps {
 }
 
 type QuickFilter = "all" | "pinned" | "recent";
+type Presentation = "radial" | "tree" | "distribution";
 
 interface DocReaderState {
   node: AtlasNode;
+  startLine: number;
   slice: DocumentSlice | null;
   loading: boolean;
   loadingMore: boolean;
@@ -129,6 +136,64 @@ function nextStartLine(slice: DocumentSlice): number {
   return slice.end_line + 1;
 }
 
+function AtlasChapters({ docId, en, onJump }: {
+  docId: string;
+  en: boolean;
+  onJump: (line: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [nodes, setNodes] = useState<DocumentOutlineNode[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const toggle = useRef<HTMLButtonElement>(null);
+  async function load() {
+    if (loading) return;
+    setLoading(true);
+    setError("");
+    try {
+      const { outline } = await fetchDocumentOutline(docId, { use_llm: false });
+      setNodes(outline.nodes);
+    } catch (err) {
+      setError(describeAtlasError(en, err, en ? "Could not load the outline" : "读取大纲失败"));
+    } finally {
+      setLoading(false);
+    }
+  }
+  return (
+    <div className="atlas-chapters">
+      <button ref={toggle} type="button" className="atlas-inline-link" aria-expanded={open}
+        onClick={() => {
+          setOpen(!open);
+          if (!open && !nodes) void load();
+        }}>
+        <OutlineTreeIcon width={14} height={14} />
+        {open ? (en ? "Hide outline" : "收起大纲") : (en ? "Document outline" : "文档大纲")}
+      </button>
+      {open && (loading ? <p role="status" className="atlas-muted-hint">{en ? "Loading…" : "读取中…"}</p>
+        : error ? <p role="alert" className="atlas-error-text">{error}{" "}
+            <button type="button" className="atlas-inline-link" onClick={() => void load()}>{en ? "Retry" : "重试"}</button>
+          </p>
+        : !nodes?.length ? <p className="atlas-muted-hint">{en ? "No sections found." : "未识别到章节。"}</p>
+        : <ul className="v2-outline-tree">
+            {nodes.map(node => (
+              <li key={node.node_id} className={`v2-outline-depth-${Math.min(4, node.level)}`}>
+                <button type="button" className="v2-outline-node-btn" title={node.heading_path} onClick={() => {
+                  setOpen(false);
+                  toggle.current?.focus({ preventScroll: true });
+                  onJump(node.start_line);
+                }}>
+                  <span className="v2-outline-node-head">
+                    <span className="v2-outline-node-title">{node.title}</span>
+                    <span className="v2-outline-node-lines">L{node.start_line}–{node.end_line}</span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>)}
+    </div>
+  );
+}
+
 /** 轻量无障碍瑞士风药丸开关（取代原生浏览器粗陋复选框）。 */
 function AtlasSwitchRow({
   label,
@@ -179,6 +244,8 @@ export function AtlasView({
 
   // ---------- 视图模式与图谱数据 ----------
   const [mode, setMode] = useState<AtlasViewMode>("semantic");
+  const [presentation, setPresentation] = useState<Presentation>("radial");
+  const radial = presentation === "radial";
   const [partitionId, setPartitionId] = useState<string>("");
   const [graph, setGraph] = useState<AtlasGraph | null>(null);
   const [partitions, setPartitions] = useState<AtlasGraph["partitions"]>([]);
@@ -216,7 +283,31 @@ export function AtlasView({
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [patchingNode, setPatchingNode] = useState(false);
-  const [reader, setReader] = useState<DocReaderState | null>(null);
+  const [readerState, setReader] = useState<DocReaderState | null>(null);
+  const detailCloseRef = useRef<HTMLButtonElement | null>(null);
+  const excerptRef = useRef<HTMLDivElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+
+  function clearSelection() {
+    setSelectedId(null);
+    setReader(null);
+    setRenaming(false);
+  }
+
+  function closeDetails() {
+    clearSelection();
+    const trigger = returnFocusRef.current;
+    if (!radial && trigger) requestAnimationFrame(() => trigger.focus());
+  }
+
+  function changeLayout(next: Presentation) {
+    if (next === presentation) return;
+    clearSelection();
+    setDrillNodeId(null);
+    setMenuOpen(false);
+    setSearchOpen(false);
+    setPresentation(next);
+  }
 
   // 点击菜单外或按 Esc 自动收起二级菜单
   useEffect(() => {
@@ -303,9 +394,9 @@ export function AtlasView({
 
   // ---------- 派生布局与聚焦集合 ----------
   const layout = useMemo(() => {
-    if (!graph) return null;
+    if (!graph || !radial) return null;
     return computeRadialAtlasLayout(graph, { drillNodeId });
-  }, [graph, drillNodeId]);
+  }, [graph, drillNodeId, radial]);
 
   const nodeById = useMemo(() => {
     const map = new Map<string, AtlasNode>();
@@ -330,6 +421,18 @@ export function AtlasView({
   }, [graph]);
 
   const selectedNode = selectedId ? nodeById.get(selectedId) ?? null : null;
+  const readerNode = readerState && nodeById.get(readerState.node.id);
+  const reader = readerState && readerNode ? { ...readerState, node: readerNode } : null;
+  useEffect(() => {
+    if (!radial && selectedId) detailCloseRef.current?.focus({ preventScroll: true });
+  }, [radial, selectedId]);
+  // Disabling the pin button or replacing Retry with the excerpt can drop
+  // focus on the body. Keep Escape and Tab inside the reader in that case.
+  useEffect(() => {
+    if (selectedId && document.activeElement === document.body) {
+      detailCloseRef.current?.focus({ preventScroll: true });
+    }
+  }, [selectedId, patchingNode, reader?.loading, reader?.loadingMore]);
 
   const focusedIds = useMemo(() => {
     if (!graph || !focusMode || !selectedId) return null;
@@ -345,22 +448,13 @@ export function AtlasView({
   );
 
   const openDocumentReader = useCallback(
-    async (docNode: AtlasNode): Promise<void> => {
+    async (docNode: AtlasNode, startLine = 1): Promise<void> => {
       if (!docNode.doc_id) return;
-      const request = { node: docNode, slice: null, loading: true, loadingMore: false, error: "" };
+      const request = { node: docNode, startLine, slice: null, loading: true, loadingMore: false, error: "" };
       setReader(request);
       try {
-        const slice = isOwner
-          ? await fetchDocumentSlice({
-              doc_id: docNode.doc_id,
-              start_line: 1,
-              end_line: DOC_PAGE_LINES,
-            })
-          : await fetchPublicAtlasDocument({
-              doc_id: docNode.doc_id,
-              start_line: 1,
-              end_line: DOC_PAGE_LINES,
-            });
+        const query = { doc_id: docNode.doc_id, start_line: startLine, end_line: startLine + DOC_PAGE_LINES - 1 };
+        const slice = await (isOwner ? fetchDocumentSlice(query) : fetchPublicAtlasDocument(query));
         setReader(cur => cur === request ? { ...cur, slice, loading: false } : cur);
       } catch (caught) {
         setReader(cur => cur === request ? {
@@ -376,7 +470,7 @@ export function AtlasView({
   callbacksRef.current.openDoc = openDocumentReader;
 
   // ---------- 挂载 Canvas 2D 控制器 ----------
-  const hasCanvasData = Boolean(graph && graph.stats.total_docs > 0);
+  const hasCanvasData = Boolean(radial && graph && graph.stats.total_docs > 0);
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !hasCanvasData) {
@@ -435,6 +529,7 @@ export function AtlasView({
 
     return () => {
       controller.destroy();
+      lastLayoutKeyRef.current = "";
       if (controllerRef.current === controller) {
         controllerRef.current = null;
       }
@@ -589,11 +684,12 @@ export function AtlasView({
   // ---------- 操作方法 ----------
   const focusNodeOnCanvas = useCallback((node: AtlasNode) => {
     setSelectedId(node.id);
+    setReader(null);
     setRenaming(false);
     setSearchOpen(false);
     setMenuOpen(false);
     const flown = controllerRef.current?.flyToNode(node.id) ?? false;
-    if (!flown && node.kind === "document" && node.parent_id) {
+    if (controllerRef.current && !flown && node.kind === "document" && node.parent_id) {
       setDrillNodeId(node.parent_id);
     }
   }, []);
@@ -751,6 +847,8 @@ export function AtlasView({
     }
   }, [en, onNotify]);
 
+  const catalogCount = graph?.partitions.reduce((sum, part) =>
+    !graph.partition_id || graph.partition_id === part.id ? sum + part.doc_count : sum, 0) ?? 0;
   const syncLabel = !graph
     ? text("加载中…", "Loading…")
     : graph.sync.compiling
@@ -771,7 +869,12 @@ export function AtlasView({
         : "ready";
 
   return (
-    <div className={isOwner ? "v2-subview atlas-subview" : "atlas-subview atlas-public-stage"}>
+    <div className={isOwner ? "v2-subview atlas-subview" : "atlas-subview atlas-public-stage"}
+      onKeyDown={event => {
+        if (event.key !== "Escape" || event.nativeEvent.isComposing || menuOpen || renaming || !selectedNode) return;
+        event.preventDefault();
+        closeDetails();
+      }}>
       {/* ==================== ULTRA-CLEAN TOP HEADER BAR ==================== */}
       <div className="v2-stage-header atlas-header">
         <div className="v2-stage-header-left atlas-header-left">
@@ -855,14 +958,30 @@ export function AtlasView({
         <div className="v2-stage-header-actions atlas-header-actions">
           {!isOwner ? <span className="v2-scope-pill">{en ? "Read only · Public posts" : "严格只读 · 公开文章"}</span> : null}
 
+          <div className="atlas-layout-choices" role="group" aria-label={text("图谱布局", "Atlas layout")}
+            title={text("切换当前图谱的显示方式，重新打开时恢复星图", "Change this view. Reopening the atlas restores the map.")}>
+            <button type="button" aria-pressed={radial} onClick={() => changeLayout("radial")}>
+              <AtlasIcon width={15} height={15} />{text("星图", "Map")}
+            </button>
+            <button type="button" aria-pressed={presentation === "tree"} onClick={() => changeLayout("tree")}>
+              <OutlineTreeIcon width={15} height={15} />{text("层级树", "Tree")}
+            </button>
+            <button type="button" aria-pressed={presentation === "distribution"} onClick={() => changeLayout("distribution")}>
+              <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" stroke="currentColor" strokeWidth="2">
+                <path d="M2 3h12M2 8h7M2 13h10" />
+              </svg>{text("分布", "Distribution")}
+            </button>
+          </div>
+
           {/* 二级菜单锚点：「图谱选项」收口全部图例、图层、动效与维护功能 */}
-          <div className="atlas-menu-anchor" ref={menuAnchorRef}>
+          <div className="atlas-menu-anchor" ref={menuAnchorRef} hidden={!isOwner && !radial}>
             <button
               type="button"
               className={menuOpen ? "v2-ghost-pill atlas-menu-trigger active" : "v2-ghost-pill atlas-menu-trigger"}
               aria-expanded={menuOpen}
               aria-haspopup="dialog"
               onClick={() => {
+                if (!radial) setMenuTab("manage");
                 setMenuOpen((prev) => !prev);
                 setConfirmFullOpen(false);
               }}
@@ -899,7 +1018,7 @@ export function AtlasView({
                   </button>
                 </div>
 
-                {isOwner ? (
+                {isOwner && radial ? (
                   <div className="atlas-menu-tabs" role="tablist" aria-label={en ? "Atlas settings" : "图谱选项分类"}>
                     <button
                       type="button"
@@ -926,7 +1045,7 @@ export function AtlasView({
                 ) : null}
 
                 <div className="atlas-menu-scroll">
-                  {!isOwner || menuTab === "display" ? (
+                  {!isOwner || (radial && menuTab === "display") ? (
                     <>
                       {/* 分组一：图层与聚焦 */}
                       <section className="atlas-menu-section">
@@ -1145,13 +1264,20 @@ export function AtlasView({
         <button className="v2-ghost-pill" disabled={loading || refreshing || patchingNode}
           onClick={() => void loadAtlas({ autoSync: false })}>{en ? "Retry" : "重新加载"}</button>
       </div> : null}
+      {graph && catalogCount > graph.stats.visible_docs && (
+        <div className="atlas-inline-strip info" role="status">
+          {text(`目录共 ${catalogCount} 个文件，当前图谱收录 ${graph.stats.visible_docs} 篇。筛选与统计仅覆盖图谱内的文档。`,
+            `The atlas contains ${graph.stats.visible_docs} of ${catalogCount} files. Filters and counts cover these documents only.`)}
+          {isOwner && !partitionId && partitions.length > 1 && text("可切换分区查看。", " Choose a partition to narrow the scope.")}
+        </div>
+      )}
 
       {/* ==================== HIGH-FPS HIDPI CANVAS STAGE ==================== */}
-      <div className="atlas-canvas-wrap">
+      <div className={radial ? "atlas-canvas-wrap" : "atlas-canvas-wrap atlas-browse-wrap"}>
         {loading && !graph ? (
           <div className="atlas-empty-state">
             <div className="atlas-spinner" aria-hidden="true" />
-            <p className="atlas-empty-title">{en ? "Drawing the atlas…" : "正在绘制径向知识地图…"}</p>
+            <p className="atlas-empty-title">{en ? "Loading the atlas…" : "正在加载图谱…"}</p>
             <p className="atlas-empty-sub">{en ? "Loading indexed folders and topics" : "正在读取已索引目录结构与主题脉络"}</p>
           </div>
         ) : graph && graph.stats.total_docs === 0 ? (
@@ -1163,6 +1289,14 @@ export function AtlasView({
                 : text("当前公开博客尚未发布可展示的公开文章。", "No public posts are available yet.")}
             </p>
           </div>
+        ) : !graph ? null : !radial ? (
+          <AtlasExplorer graph={graph} layout={presentation} en={en} selectedId={selectedId}
+            onClearSelection={clearSelection}
+            onSelect={node => {
+              returnFocusRef.current = document.activeElement as HTMLElement | null;
+              focusNodeOnCanvas(node);
+              if (node.kind === "document") void openDocumentReader(node);
+            }} />
         ) : (
           <canvas
             ref={canvasRef}
@@ -1218,23 +1352,20 @@ export function AtlasView({
                 className="v2-mini-icon-btn"
                 title={en ? "Close node details" : "关闭聚焦详情"}
                 aria-label={en ? "Close node details" : "关闭聚焦详情"}
-                onClick={() => {
-                  setSelectedId(null);
-                  setReader(null);
-                  setRenaming(false);
-                }}
+                ref={detailCloseRef}
+                onClick={closeDetails}
               >
                 <CloseIcon width={14} height={14} />
               </button>
             </div>
 
             {reader ? (
-              <div className="atlas-reader-pane">
+              <div className="atlas-reader-pane" key={reader.node.id}>
                 <div className="atlas-reader-bar">
                   <button
                     type="button"
                     className="atlas-inline-link"
-                    onClick={() => setReader(null)}
+                    onClick={() => !radial && reader.node.id === selectedId ? closeDetails() : setReader(null)}
                   >
                     <ChevronLeftIcon /> {en ? "Back to nodes" : "返回节点列表"}
                   </button>
@@ -1287,10 +1418,26 @@ export function AtlasView({
                   </div>
                 ) : null}
 
+                {isOwner && reader.node.doc_id && <AtlasChapters docId={reader.node.doc_id} en={en}
+                  onJump={line => {
+                    const offset = reader.slice ? line - reader.slice.start_line : -1;
+                    const loaded = excerptRef.current?.children[offset];
+                    if (loaded instanceof HTMLElement) {
+                      loaded.focus({ preventScroll: true });
+                      loaded.scrollIntoView({ block: "nearest" });
+                    } else {
+                      void openDocumentReader(reader.node, line);
+                    }
+                  }} />}
+
                 {reader.loading ? (
                   <p className="atlas-muted-hint">{en ? "Loading excerpt…" : "正在读取文档切片…"}</p>
-                ) : reader.error ? (
-                  <p className="atlas-error-text">{reader.error}</p>
+                ) : reader.error && !reader.slice ? (
+                  <div role="alert" className="atlas-error-text">{reader.error}{" "}
+                    <button type="button" className="atlas-inline-link" onClick={() => void openDocumentReader(reader.node, reader.startLine)}>
+                      {text("重试", "Retry")}
+                    </button>
+                  </div>
                 ) : reader.slice ? (
                   <>
                     <div className="atlas-slice-meta">
@@ -1304,9 +1451,9 @@ export function AtlasView({
                         <span>{formatBytes(reader.node.size_bytes)}</span>
                       ) : null}
                     </div>
-                    <div className="atlas-slice-box" role="region" aria-label={en ? "Document excerpt" : "文档原文切片"}>
+                    <div className="atlas-slice-box" role="region" ref={excerptRef} aria-label={en ? "Document excerpt" : "文档原文切片"}>
                       {reader.slice.text.split("\n").map((line, index) => (
-                        <div className="slice-line" key={`atlas-ln-${reader.slice!.start_line}-${index}`}>
+                        <div className="slice-line" tabIndex={-1} key={`atlas-ln-${reader.slice!.start_line}-${index}`}>
                           <span className="slice-line-no" aria-hidden="true">
                             {reader.slice!.start_line + index}
                           </span>
@@ -1314,6 +1461,7 @@ export function AtlasView({
                         </div>
                       ))}
                     </div>
+                    {reader.error && <p role="alert" className="atlas-error-text">{reader.error}</p>}
                     {reader.slice.next_cursor || reader.slice.truncated ? (
                       <button
                         type="button"
@@ -1321,7 +1469,8 @@ export function AtlasView({
                         onClick={() => void loadMoreDocLines()}
                         disabled={reader.loadingMore}
                       >
-                        {reader.loadingMore ? text("正在加载…", "Loading…") : text("加载更多行", "Load more lines")}
+                        {reader.loadingMore ? text("正在加载…", "Loading…")
+                          : reader.error ? text("重试", "Retry") : text("加载更多行", "Load more lines")}
                       </button>
                     ) : null}
                   </>
@@ -1419,10 +1568,13 @@ export function AtlasView({
                     <button
                       type="button"
                       className="atlas-act-btn"
-                      onClick={() => setDrillNodeId(selectedNode.id)}
+                      onClick={() => {
+                        setPresentation("radial");
+                        setDrillNodeId(selectedNode.id);
+                      }}
                     >
                       <TargetIcon width={13} height={13} />
-                      <span>{en ? "Focus here" : "下钻为中心"}</span>
+                      <span>{radial ? text("下钻为中心", "Focus here") : text("在星图中聚焦", "Focus on map")}</span>
                     </button>
                   ) : null}
 
@@ -1517,7 +1669,7 @@ export function AtlasView({
                   </ul>
                   {focusDetails.docs.length > 80 ? (
                     <p className="atlas-muted-hint">
-                      {en ? "Showing the first 80 documents. Search below for others." : "仅显示前 80 篇，可通过底部搜索框精确定位更多文档。"}
+                      {en ? "Showing the first 80 documents. Use the atlas search for more." : "仅显示前 80 篇，可用图谱搜索查找更多文档。"}
                     </p>
                   ) : null}
                 </div>

@@ -270,7 +270,7 @@ import { rerankEvidences } from "./rerank.ts";
  */
 
 export const APP_SERVER_NAME = "@savalet/app-server";
-export const APP_SERVER_VERSION = "0.2.3";
+export const APP_SERVER_VERSION = "0.2.4";
 
 const CHAT_BODY_LIMIT = 64 * 1024;
 const ADMIN_BODY_LIMIT = 512 * 1024;

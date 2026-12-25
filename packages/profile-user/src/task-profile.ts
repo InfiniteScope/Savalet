@@ -94,6 +94,9 @@ function conflictsWithRequest(entry: UserProfileEntry, query: string): boolean {
       if (/只(?:要|给|输出|写)(?:正文|结果|结论|代码)|\b(?:code|answer) only\b/.test(query)) return true;
       const action = text.replace(/^.{2,40}?时，/, "");
       if (entry.key.endsWith("_method") && /(?:不用|不要|别|不必|无需|跳过|省略|不需要|免去).{0,12}(?:测|运行|验证|验收|出处|来源|链接|保留|口吻|语气|对比|比较|页码)|\b(?:skip|don't|avoid|no|not|never|without|stop|shouldn't)\b.{0,32}\btests?\b/i.test(query)) return true;
+      // A length specified for this turn wins, including a request to expand.
+      if (/(?:\d+|[一二三四五六七八九十百千]+)\s*(?:字|句|段|words?\b|sentences?\b)/i.test(action) &&
+          /详细|深入|展开|长文|全面|不限字|[0-9一二三四五六七八九十百千]+\s*(?:字|句|段|words?\b|sentences?\b)|\bin detail\b/i.test(query)) return true;
       if (/精简篇幅|只保留要点/.test(action) && /详细|深入|充分展开|长文|全面/.test(query)) return true;
       if (/自然的口吻|减少客套/.test(action) && /正式|公文|书面语|严肃/.test(query)) return true;
       if (/先给结论/.test(action) && /最后.{0,5}结论|先(?:讲|说|看|分析|推导|解释)(?:原因|理由|思路|过程|依据)/.test(query)) return true;
@@ -170,7 +173,8 @@ function teachingTopic(entry: UserProfileEntry): string | null | undefined {
     // An approved "讲概念时，…" routine describes a type of task. The
     // actual question need not contain the literal trigger "讲概念".
     const subject = routineTrigger(entry.value)?.match(/^(?:给我|向我|跟我)?(?:讲解?|解释|介绍|解读)(.+)$/u)?.[1];
-    if (subject && GENERIC_CONCEPT.test(subject)) return subject;
+    if (subject && (GENERIC_CONCEPT.test(subject) || entry.key.startsWith("routine_history_") &&
+        /(?:概念|原理|知识点|术语|方法)$/.test(subject))) return subject;
   }
   if (entry.category === "communication") {
     return entry.value.match(/^(?:讲解?|解释|讨论)([^，。]{2,30}?)时[，, ]*(?:我)?(?:习惯|喜欢|偏好)?用.+(?:举例|例子|类比)/u)?.[1];
@@ -244,13 +248,27 @@ function rankEntries(entries: readonly UserProfileEntry[], options: TaskProfileO
       (entry.key === "answer_structure" && !!routineTrigger(entry.value)) ||
       (entry.category === "communication" && /(?:分享|演讲|汇报|讲座|交流会|讨论会)$/.test(routineTrigger(entry.value) ?? ""));
     const topic = teachingTopic(entry);
+    // Describing a procedure is distinct from asking the agent to perform
+    // it. An exact title match must respect this boundary as well.
+    if (routine && !topic && entry.key.startsWith("routine_history_") &&
+        /^(?:请问|我想知道|能否解释)?(?:为什么|为何|什么是|是否有必要|有没有必要|如何理解|怎么理解)|^(?:what is|explain|why|when should)\b/iu.test(query.trim())) continue;
     if (routine && !topic && !routineApplies(entry.value, query, entry.label) &&
-        !coversScenario(entry, query, options)) continue;
+        !coversScenario(entry, query, options)) {
+      // A paraphrased activity can match without sharing a word with its title.
+      // Do not let topical similarity turn "explain X" into "perform X".
+      if (!match || !matches || !entry.key.startsWith("routine_history_") ||
+          !routineTrigger(entry.value) || match.similarity < 0.72 || match.margin < 0.18 ||
+          /不要|不用|别再|不需要|不按|无需|解释|为什么|是什么|查找|搜索|翻译|\b(?:without|avoid|don't|explain|why|find|translate)\b/i.test(query) ||
+          [...matches].some(([other, score]) => other !== entry && other.category === entry.category &&
+            routineTrigger(other.value) !== routineTrigger(entry.value) &&
+            score.similarity > match.similarity - 0.07)) continue;
+    }
     if (topic) {
       if (!explains(query)) continue;
       // An explicit teaching context can be paraphrased. For less similar
       // matches require a clear lead over both neutral anchors and other cues.
-      if (!GENERIC_CONCEPT.test(topic) && !matchesTerm(query, topic) && !relevant) {
+      const subject = topic.replace(/(?:的)?(?:概念|原理|知识点|术语|方法)$/u, "");
+      if (!GENERIC_CONCEPT.test(topic) && !matchesTerm(query, subject) && !relevant) {
         if (!match || match.similarity < 0.50 || match.margin < 0.20 ||
             [...matches!.values()].some(m => m.vector !== match.vector &&
               m.similarity > match.similarity - 0.10)) continue;

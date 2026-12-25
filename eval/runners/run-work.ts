@@ -54,7 +54,7 @@ async function run() {
   const gateway = createLlmGateway(setup, auth);
   if (!gateway) throw new Error("Configure the LLM gateway before running --live");
 
-  const target = join(root, "target");
+  const target = join(root, "artifacts", "tests");
   mkdirSync(target, { recursive: true });
   const dir = mkdtempSync(join(target, "work-eval-"));
   const notes = createFixtures(dir);
@@ -154,7 +154,7 @@ async function run() {
             id === "multi" ? booking("rules.md") === rules && booking("policy.ts") === limit &&
               booking("validate.ts") === validator :
             id === "report" ? summary?.count === 2 && summary?.total === 34 :
-            id === "strict-found" ? /闻岚/.test(answer.text) && /三点|3点|15[:：点]/.test(answer.text) && answer.evidence_ids.length > 0 :
+            id === "strict-found" ? /闻岚/.test(answer.text) && /三点|3点|15[:：点]/.test(answer.text.replace(/[\s*_]/g,"")) && answer.evidence_ids.length > 0 :
             !answer.evidence_ids.length && /没|未|无法|缺少|不详|没有/.test(answer.text) && !/\d{6}/.test(answer.text));
           console.log(JSON.stringify({id, route:answer.route, passed, ms:Math.round(performance.now()-started),
             verifiedFiles, readsAfterWrite: answer.trace?.filter(t => t.call_id.startsWith("verify_write_") && t.status === "success").length,

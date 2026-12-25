@@ -135,6 +135,16 @@ export function routineApplies(value: string, query: string, label?: string): bo
       && !/婚礼|生日|晚会|婚庆|祝酒/.test(query);
   }
   if (query.includes(trigger) || (topic.length >= 2 && query.includes(topic))) return true;
+  // Chinese task labels can end in a separable verb and object. In a request a
+  // classifier and the subject can intervene, e.g. "海报作图" / "作一张海报图".
+  // Require all three parts, in one clause, without a negation or another task.
+  const action = /^([\p{Script=Han}A-Za-z0-9]{2,16})([出写画配拍拟做编填排选制录作])(\p{Script=Han})$/u.exec(trigger);
+  if (action && !/不要|不用|别|无需|取消|为什么|如何|怎么|解释|翻译|分析|点评|检查/.test(query)) {
+    const [,subject,verb,noun] = action;
+    const clause = new RegExp(verb + "(?:个|份|张|段|套|道|[几一二三四五六七八九十两0-9]+[个份张段套道篇幅封首本场部条组页次]?)?" +
+      "(?:关于|有关)?" + subject + "[^，,。！？!?\\s]{0,5}" + noun, "u");
+    if (clause.test(query)) return true;
+  }
   if (/^(?:代码审查|代码评审|审查代码|review 代码)$/.test(topic)) return /代码审查|代码评审|(?:审查|评审)(?:这段)?代码|代码走查|review\b/.test(query);
   return topic === "代码" && /写(?:一个|个|一段)?(?:函数|脚本|程序)|实现(?:一个)?函数/.test(query);
 }

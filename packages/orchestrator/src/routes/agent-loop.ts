@@ -1,3 +1,4 @@
+import { listingReceipt, renderObservations, repeatedRead, type Observation } from "./observation-memory.ts";
 import { ReadCoverage } from "./read-coverage.ts";
 import { createHash } from "node:crypto";
 import { checkReadBack, readBackRequest, WorkProgress } from "./work-progress.ts";
@@ -389,13 +390,15 @@ export async function handleAgentLoop(
     ? singleDeliveryTarget(ctx.message, office, tabular) : undefined;
   let inspectedTables = false;
   let retriedAggregate = false;
-  const observations: { text: string; passage?: boolean; key?: string; file?: string; verified?: boolean }[] = [];
+  const observations: Observation[] = [];
   const observe = (call: ToolCall, result: ToolResult, verified = false) => {
     const key = readKey(call);
     const file = call.tool_name === "workspace.read_file" && result.status === "success"
       ? JSON.stringify([result.content.workspace_id, result.content.rel_path]) : undefined;
+    const text = (verified ? "写入后由系统重新读取，以下为磁盘当前内容。\n" : "") + formatToolObservation(call, result, !!localDelivery);
+    const receipt = listingReceipt(call, result, text);
     observations.push({
-      text: (verified ? "写入后由系统重新读取，以下为磁盘当前内容。\n" : "") + formatToolObservation(call, result, !!localDelivery),
+      text, ...(receipt ? { receipt } : {}),
       ...(key && (result.status === "success" || formatLimit(call, result)) ? { key } : {}),
       ...(result.evidence_ids.length ? { passage: true } : {}),
       ...(file ? { file, verified } : {}),
@@ -520,7 +523,7 @@ export async function handleAgentLoop(
     const implementing = projectEdit && progress.sourceCount >= 4 && !progress.attempted &&
       !triedImplementation && !retryEdit && !focusedTool;
     if (implementing) triedImplementation = true;
-    const offered = retryEdit ? editTools : focusedTool ? [focusedTool]
+    const offered = retryEdit && !progress.verified ? editTools : focusedTool ? [focusedTool]
       : implementing ? toolSpecs.filter(tool => !discoveryTools.has(tool.name)) : toolSpecs;
     const envelope: PromptEnvelope = {
       stable_prefix: [
@@ -573,13 +576,13 @@ export async function handleAgentLoop(
         ...(projectEdit && !answerOnly ? [progress.milestones(),
           "独立的读取请合并到同一轮。按需求检查调用方，不必逐个修改所有文件。已有完整回执且无剩余改动时直接交付。"] : []),
         ...(plan.change && progress.verified && !answerOnly ? [
-          "系统已从磁盘回读并核对回执中的文件。对照原始要求检查剩余改动、调用方和验证。需要时继续使用工具，完成后再交付，未运行的测试须如实说明。",
+          "下方是已写入并回读核对的结果。请直接对照原始要求，逐项确认是否完成。全部满足就交付，并说明未执行的测试。只有具体要求尚未完成或仍需验证时才继续操作，勿对已生效的修改再打补丁。",
         ] : []),
         ...(office && progress.verified && !answerOnly
           ? ["已校验的 Office 文件无需再用文本读取工具打开。"] : []),
         ...(requestedDelivery && !progress.attempted && !answerOnly
           ? ["上一轮没有提交文件操作。若目标清晰且工具允许，请通过工具调用接口提交，勿手写调用标签。信息不够或只需回答时说明原因。"] : []),
-        ...(retryEdit && !answerOnly
+        ...(retryEdit && !progress.verified && !answerOnly
           ? ["刚才请求的原文已经读过，见已有工具观察。只改用户点名的内容，局部替换前务必匹配原文。只用可用的工具，缺少必要信息就说明。"]
           : []),
         ...(focusedTool && !answerOnly ? [fileTaskGuidance(focusedTool.name, readCompleted)] : []),
@@ -591,7 +594,7 @@ export async function handleAgentLoop(
         `用户问题：${ctx.message}`,
         `当前位置：${redactText(locationLabel(ctx))}`,
         observations.length > 0
-          ? `已有工具观察：\n${observations.filter(item => !item.verified).map(({ text }) => text).join("\n\n")}`
+          ? `已有工具观察：\n${renderObservations(observations, answerOnly)}`
           : "尚未调用工具。",
         ...observations.filter(item => item.verified).map(({ text }) => text),
         ...(pending.length && !plan.change && hasTool("knowledge.slice") ? [
@@ -723,7 +726,7 @@ export async function handleAgentLoop(
         continue;
       }
       const key = readKey(call);
-      if (key && observations.some((entry) => entry.key === key)) { toolCallCount--; continue; }
+      if (key && repeatedRead(observations, key)) { toolCallCount--; continue; }
       onlyRepeatedReads = false;
       if (!key) {
         // A patch invalidates catalog/search snapshots. A verified read of a
@@ -731,6 +734,7 @@ export async function handleAgentLoop(
         const target = signature && JSON.stringify([call.arguments.workspace_id, call.arguments.rel_path]);
         for (const entry of observations) {
           if (!target || entry.file === target || (!entry.verified && !(projectEdit && entry.file))) delete entry.key;
+          if (entry.receipt) entry.text = "先前清单可能已变化，需要时请重新查询。";
         }
       }
       const result = await traceStep<ToolResult | undefined>(
@@ -814,9 +818,11 @@ export async function handleAgentLoop(
           check = "matched";
         }
         progress.files.set(receipt, check);
-        // Exact, fully matched receipts already appear in the progress list.
-        // A later explicit read must still be able to retrieve the new source.
-        if ((!localDelivery || check !== "matched") && request && read?.status === "success" &&
+        // A path and a green status do not tell the model what changed.
+        // Replace stale patch inputs with the actual authorized disk read,
+        // including on checkpointed desktop turns. Never infer it from arguments.
+        if ((!localDelivery || isPatchTool(call.tool_name) || check !== "matched") &&
+            request && read?.status === "success" &&
             read.content.workspace_id === request.arguments.workspace_id && read.content.rel_path === request.arguments.rel_path) {
           observe(request, read, true);
         }

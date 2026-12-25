@@ -2041,10 +2041,11 @@ test("strict grounding and guests ignore unsolicited switch calls, and Chat bloc
   assert.equal(noToolsLlm.calls[0]?.options.tools, undefined);
 });
 
-test("LOCAL_RAG skips identical follow-up slices, keeps new passages and rejects a different document", async () => {
+test("LOCAL_RAG only joins new passages of the same version, document and workspace", async () => {
   const hit = { ...PUBLIC_EVIDENCE, text: PUBLIC_EVIDENCE.text.repeat(120) };
   for (const [patch, keep] of [
-    [{}, false], [{ text: hit.text + "补充" }, true], [{ content_version: "v2" }, true],
+    [{}, false], [{ text: hit.text + "补充" }, true], [{ content_version: "v2" }, false],
+    [{ locator: { ...hit.locator, workspace_id: "elsewhere" } }, false],
     [{ locator: { ...hit.locator, end_line: 69 } }, true],
     [{ doc_id: "d_other", text: "其他内容" }, false],
   ] as const) {
@@ -3397,40 +3398,44 @@ test("ungrounded write success never leaks through streaming or final answer", a
   assert.ok(!events.some(ev => ev.type === "text_delta" && ev.text.includes("已经修复")));
 });
 
-test("successful verified writes replace stale source observations without a redundant read", async () => {
-  const paths = { workspace_id: "ws_notes", rel_path: "lib.ts" };
-  const seen: string[] = [];
-  const read = { tool_name: "workspace.read_file", arguments: paths };
-  class VerifyRuntime extends ToolRuntime {
-    override async invoke(_ctx: RequestContext, call: Parameters<ToolRuntime["invoke"]>[1]): Promise<ToolResult> {
-      seen.push(call.call_id);
-      const write = call.tool_name === "research.patch_note";
-      return { call_id: call.call_id, status: "success", truncated: false, evidence_ids: [],
-        content: write ? { ...paths, auto_approved: true, bytes_written: 5 } : {
-          ...paths, start_line: 1, end_line: 1, total_lines: 1, content: seen.length === 1 ? "STALE" : "FRESH",
-        } };
+for (const checkpointed of [false, true]) {
+  test(`successful verified writes replace stale observations without a redundant read (checkpoint ${checkpointed})`, async () => {
+    const paths = { workspace_id: "ws_notes", rel_path: "lib.ts" };
+    const seen: string[] = [];
+    const read = { tool_name: "workspace.read_file", arguments: paths };
+    class VerifyRuntime extends ToolRuntime {
+      override async invoke(_ctx: RequestContext, call: Parameters<ToolRuntime["invoke"]>[1]): Promise<ToolResult> {
+        seen.push(call.call_id);
+        const write = call.tool_name === "research.patch_note";
+        return { call_id: call.call_id, status: "success", truncated: false, evidence_ids: [],
+          content: write ? { ...paths, auto_approved: true, bytes_written: 5 } : {
+            ...paths, start_line: 1, end_line: 1, total_lines: 1, content: seen.length === 1 ? "STALE" : "FRESH",
+          } };
+      }
     }
-  }
-  const tools = new VerifyRuntime();
-  for (const name of ["workspace.read_file", "research.patch_note"]) {
-    tools.register({ name, action:"note.write", description:name,
-      resolveTarget: () => ({ scope:"ws:notes" }), execute: async () => { throw new Error("unexpected"); } });
-  }
-  const llm = new MockLlmGateway({ replies: [
-    { tool_calls: [{ ...read, call_id: "before" }] },
-    { tool_calls: [{ call_id: "edit", tool_name: "research.patch_note",
-      arguments: { ...paths, target_text: "STALE", replacement_text: "FRESH" } }] },
-    { tool_calls: [{ ...read, call_id: "redundant" }] },
-    { text: "已更新。" },
-  ] });
-  const result = await handleRequest({ ...ownerCtx("修复工作区里的逻辑错误"), interaction_mode: "work" },
-    { ipc: makeDataset(), llm, tools });
-  assert.deepEqual(seen, ["before", "edit", "verify_write_1"]);
-  assert.ok(!result.warnings.includes("WRITE_READBACK_MISMATCH"));
-  const after = llm.calls[2]!.envelope.dynamic_suffix.join("\n");
-  assert.match(after, /FRESH/);
-  assert.doesNotMatch(after, /STALE/);
-});
+    const tools = new VerifyRuntime();
+    for (const name of ["workspace.read_file", "research.patch_note"]) {
+      tools.register({ name, action:"note.write", description:name,
+        resolveTarget: () => ({ scope:"ws:notes" }), execute: async () => { throw new Error("unexpected"); } });
+    }
+    const llm = new MockLlmGateway({ replies: [
+      { tool_calls: [{ ...read, call_id: "before" }] },
+      { tool_calls: [{ call_id: "edit", tool_name: "research.patch_note",
+        arguments: { ...paths, target_text: "STALE", replacement_text: "FRESH" } }] },
+      { tool_calls: [{ ...read, call_id: "redundant" }] },
+      { text: "已更新。" },
+    ] });
+    const result = await handleRequest({ ...ownerCtx("修复工作区里的逻辑错误"), interaction_mode: "work" },
+      { ipc: makeDataset(), llm, tools, ...(checkpointed ? { workCheckpoint: {
+        done: [], seen: [], onRead() {}, verified() { return false; },
+      } } : {}) });
+    assert.deepEqual(seen, ["before", "edit", "verify_write_1"]);
+    assert.ok(!result.warnings.includes("WRITE_READBACK_MISMATCH"));
+    const after = llm.calls[2]!.envelope.dynamic_suffix.join("\n");
+    assert.match(after, /FRESH/);
+    assert.doesNotMatch(after, /STALE/);
+  });
+}
 
 test("repeated empty length stops end after one retry with both calls billed", async () => {
   const { tryGenerate } = await import("./shared.ts");

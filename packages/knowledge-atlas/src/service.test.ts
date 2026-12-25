@@ -7,7 +7,7 @@ import { createMockSavaletdClient, type Evidence, type FileRecord } from "@saval
 import type { LlmGateway } from "@savalet/llm-gateway";
 import { createKnowledgeAtlasService, type AtlasPartitionContext } from "./index.ts";
 import { buildFeatureFromSlice } from "./extract.ts";
-import { buildDeterministicSemanticDomains } from "./taxonomy.ts";
+import { buildDeterministicSemanticDomains, buildStructureDomains } from "./taxonomy.ts";
 
 function makeFile(overrides: Partial<FileRecord> & { doc_id: string; rel_path: string }): FileRecord {
   const docId = overrides.doc_id;
@@ -83,6 +83,22 @@ function sampleFixture() {
   return { files, evidences, partitions };
 }
 
+test("a large folder tree keeps every document, including names matching the overflow group", () => {
+  const docs = Array.from({ length: 15 }, (_, i) => Array.from({ length: 11 }, (_, j) => {
+    const dir = i === 0 ? "其他子目录" : `folder-${i}`;
+    const rel_path = `${dir}/${j === 0 ? "其他子目录" : j}/note.md`;
+    return buildFeatureFromSlice(makeFile({ doc_id: `doc-${i}-${j}`, rel_path }), "p", "P", null);
+  })).flat();
+  for (const single of [true, false]) {
+    const domains = buildStructureDomains(docs, single);
+    const topics = domains.flatMap(d => d.topics);
+    assert.ok(domains.length <= 13 && domains.every(d => d.topics.length <= 9));
+    assert.equal(new Set(domains.map(d => d.id)).size, domains.length);
+    assert.equal(new Set(topics.map(t => t.id)).size, topics.length);
+    assert.deepEqual(topics.flatMap(t => t.doc_ids).sort(), docs.map(d => d.doc_id).sort());
+  }
+});
+
 test("automatic domains use the library's own evidence rather than guessed fields of expertise", () => {
   const make = (doc_id: string, rel_path: string, text: string | null = null) =>
     buildFeatureFromSlice(makeFile({ doc_id, rel_path }), "home", "家庭资料", text);
@@ -134,6 +150,37 @@ test("an old deterministic cache cannot restore preset domains or erase manual l
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("selecting a partition applies the atlas budget after scoping, including workspaces sharing a scope", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-atlas-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const files = Array.from({ length: 4001 }, (_, i) => makeFile({ doc_id: "n" + i, rel_path: i + ".md" }));
+  files.push(makeFile({ doc_id: "late", workspace_id: "ws_extra", rel_path: "later/file.md" }));
+  files.push(makeFile({ doc_id: "blocked", workspace_id: "ws_extra", rel_path: "blocked.md", visibility: "private" }));
+  const ipc = createMockSavaletdClient({ files });
+  const service = createKnowledgeAtlasService({
+    ipc, data_dir: dir,
+    getPartitions: () => [
+      { id: "notes", name: "Notes", scope: "ws:notes", workspace_ids: ["ws_notes"] },
+      { id: "extra", name: "Extra", scope: "ws:notes", workspace_ids: ["ws_extra"] },
+    ],
+  });
+  const scope = { visible_scopes: ["ws:notes"], mode: "structure" } as const;
+  const graph = await service.getOwnerAtlas({ ...scope, partition_id: "extra" });
+  assert.deepEqual(graph.partitions.map(p => p.doc_count), [4001, 1]);
+  assert.deepEqual(graph.nodes.filter(n => n.kind === "document").map(n => n.doc_id), ["late"]);
+  const large = await service.getOwnerAtlas({ ...scope, partition_id: "notes" });
+  assert.equal(large.stats.total_docs, 4000);
+  assert.equal(large.stats.visible_docs, 4000);
+  assert.ok(large.nodes.every(n => n.doc_id !== "late" && n.doc_id !== "blocked"));
+  await assert.rejects(service.getOwnerAtlas({ ...scope, partition_id: "gone" }), /partition unavailable/);
+  const legacy = createKnowledgeAtlasService({
+    ipc: { ...createMockSavaletdClient({ files: files.slice(-2) }), catalogSummary: undefined },
+    data_dir: join(dir, "legacy"), getPartitions: () => [],
+  });
+  const oldGraph = await legacy.getOwnerAtlas(scope);
+  assert.deepEqual(oldGraph.nodes.filter(n => n.doc_id).map(n => n.doc_id), ["late"]);
 });
 
 test("deterministic fallback supports semantic, structure, hybrid and single-partition views", async () => {

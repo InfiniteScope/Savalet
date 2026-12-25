@@ -246,3 +246,61 @@ test("bad JSON is retryable, abort discards all drafts, batches resume at the un
   assert.equal(end.usage.analyzed,8);
   assert.equal(end.usage.requests,1);
 });
+
+test("reject roleplay, quotations and attributed choices before counting corroboration", async () => {
+  for (const mode of ["local","hybrid","deep"] as const) {
+    for (const messages of [
+      ["把下面的台词翻译一下", "好的", habit],
+      ["「"+habit+"」这句里有没有错字？"],
+      ["我们来角色扮演", "行", habit],
+      ["同事希望按拍摄时间分组。"],
+    ]) {
+      const result = await reviewHistory([session("s",...messages)],{mode, model:gateway([entry])});
+      assert.equal(result.drafts.length,0);
+      assert.equal(result.memory.observations.length,0);
+    }
+  }
+});
+test("retain valid aligned user clauses, reject unrelated proof and retract weak memory", async () => {
+  const one = "按拍摄时间分组吧", two = "还是按拍摄时间分组最方便";
+  const pattern = { ...entry, kind:"pattern", ids:["m1","m2"],quote:[one,two] };
+  const run = (b:string) => reviewHistory([session("a",one),session("b",b)],{mode:"deep",model:gateway([pattern])});
+  assert.equal((await run(two)).drafts[0]?.observation_count,2);
+  assert.equal((await run("按主题分类")).drafts.length,0);
+  const a = await reviewHistory([session("a",one)],{mode:"deep",model:gateway([{...entry,kind:"observe"}])});
+  assert.equal(a.memory.observations.length,1);
+  const b = await reviewHistory([session("a","撤回刚才的习惯")],{mode:"deep",memory:a.memory,model:gateway([])});
+  assert.equal(b.memory.observations.length,0);
+  assert.equal((await reviewHistory([session("b",two)],{mode:"deep",memory:b.memory,
+    model:gateway([{...entry,kind:"observe"}])})).drafts.length,0);
+});
+test("replayed history never dispatches again and revoking consent mid-request returns no draft",async()=>{
+  const sessions = [session("id",habit)];
+  const a = await reviewHistory(sessions,{mode:"deep",model:gateway([entry])});
+  assert.equal((await reviewHistory(sessions,{mode:"deep",memory:a.memory,model:gateway([entry])})).usage.requests,0);
+  let allowed = true;
+  const b = await reviewHistory(sessions,{mode:"hybrid",authorized:()=>allowed, model:{
+    generate(...args){ allowed=false; return gateway([entry]).generate(...args); }
+  }});
+  assert.deepEqual(b.drafts,[]);
+  assert.equal(b.memory.observations.length,0);
+  assert.equal(b.memory.seen.length,0);
+});
+
+test("a repeated teaching preference retains the shared subject of the cited conversations", async () => {
+  const model = gateway([{topic:"讲解专业概念", axis:"篇幅", kind:"pattern", ids:["m1","m2"],
+    quote:"三句话以内", choice:"三句话以内"}]);
+  const run = (second: string) => reviewHistory([session("first", "请解释力学中的动能，三句话以内。"),
+    session("second", "给我讲讲" + second + "中的势能，三句话以内。")], {mode:"deep", model});
+  assert.equal((await run("力学")).drafts[0]?.label,"讲解力学概念");
+  assert.notEqual((await run("电学")).drafts[0]?.label,"讲解力学概念");
+});
+
+test("corroborating phrases with variant prepositions count once", async () => {
+  const one = "整理照片时按照拍摄日期分组", two = "整理照片时照拍摄日期分组";
+  const result = await reviewHistory([session("a",one),session("b",two)],{mode:"deep",model:gateway(
+    [one,two].map((quote,i)=>({...entry, kind:"pattern", ids:["m1","m2"], quote,
+      choice: i ? "照拍摄日期分组" : "按照拍摄日期分组"})))});
+  assert.equal(result.drafts.length,1);
+  assert.equal(result.drafts[0]?.observation_count,2);
+});

@@ -226,6 +226,19 @@ export function buildDeterministicSemanticDomains(
   });
 }
 
+// Bound the number of branches, never the membership of the atlas. Extra
+// directories stay searchable and contribute to the same document counts.
+function directoryGroups(buckets: Map<string, AtlasDocFeature[]>, limit: number) {
+  const sorted = [...buckets].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  const groups = sorted.slice(0, limit);
+  if (sorted.length > limit) {
+    let label = "其他子目录";
+    for (let i = 2; buckets.has(label); i++) label = `其他子目录 (${i})`;
+    groups.push([label, sorted.slice(limit).flatMap(([, list]) => list)]);
+  }
+  return groups;
+}
+
 /**
  * 物理分区与目录结构视图（0 LLM 成本）：
  * 圆心 -> L1 分区 -> L2 一级子目录/文档类型 -> L3 文档 -> L4 标签
@@ -245,9 +258,7 @@ export function buildStructureDomains(
       list.push(f);
       topBuckets.set(topDir, list);
     }
-    return [...topBuckets.entries()]
-      .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
-      .slice(0, 12)
+    return directoryGroups(topBuckets, 12)
       .map(([dirName, docs]) => {
         const subBuckets = new Map<string, AtlasDocFeature[]>();
         for (const doc of docs) {
@@ -261,9 +272,7 @@ export function buildStructureDomains(
           id: domainId,
           label: dirName,
           summary: `目录「${dirName}」下共 ${docs.length} 篇文档`,
-          topics: [...subBuckets.entries()]
-            .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
-            .slice(0, 8)
+          topics: directoryGroups(subBuckets, 8)
             .map(([subName, subDocs]) => ({
               id: slugifyId("topic", `${domainId}/${subName}`),
               label: subName,
@@ -293,13 +302,7 @@ export function buildStructureDomains(
         list.push(doc);
         dirBuckets.set(topDir, list);
       }
-      const sortedDirs = [...dirBuckets.entries()].sort(
-        (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
-      );
-      const keptDirs = sortedDirs.slice(0, 8);
-      if (sortedDirs.length > 8) {
-        keptDirs.push(["其他子目录", sortedDirs.slice(8).flatMap(([, list]) => list)]);
-      }
+      const keptDirs = directoryGroups(dirBuckets, 8);
       const domainId = `domain:part-${partId}`;
       return {
         id: domainId,

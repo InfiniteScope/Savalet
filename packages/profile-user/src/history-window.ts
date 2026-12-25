@@ -49,6 +49,22 @@ export function practiceHistory(text: string) {
 // Do not infer a criterion from a feature request or an audience description.
 export const personalPriority = /我(?:个人|平时|一向|向来|一直)?(?:最|更|尤其|特别|比较|首先|优先)?(?:看重|在意|重视|注重|讲究|在乎)|对我来说.{0,16}(?:最重要|最关键)|\b(?:I (?:especially |really )?(?:value|prioriti[sz]e|care most about)|what matters (?:most )?to me|my (?:top|first) priority)\b/i;
 const reference = /这样|那个|这个|刚才|前面|一版|上面|第一|第二|前者|后者|改成|别再|太.{1,6}了|\b(?:that|this|either|former|latter|second|first|instead|too|keep|same)\b/i;
+// Determine ownership *before* choosing which turns to send. The framing turn
+// may itself have no preference cue, so filtering it out first loses the speaker.
+const borrowedVoice = /角色扮演|扮演|我演|模拟对话|当作台词|对话练习|(?:原文|台词|对白|句子|引文).{0,12}(?:翻译|润色|改写)|(?:翻译|润色|改写).{0,16}(?:原文|台词|对白|句子|引文)|\b(?:role[- ]?play|let['’]s rehearse|I['’]ll play|translate (?:this|a|the) (?:line|text|quote)|pretend (?:I|we))\b/i;
+export function stagedVoice(user: string, prior?: string) {
+  return borrowedVoice.test(user) || !!prior && borrowedVoice.test(prior);
+}
+export function quotedVoice(user: string, quote: string) {
+  if (borrowedVoice.test(user) || /假如我|假使我|如果我是|\b(?:if I (?:ever |were |had |could )|suppose I)\b/i.test(user)) return true;
+  for (const match of user.matchAll(/“([^”]+)”|「([^」]+)」|『([^』]+)』|‘([^’]+)’|"([^"]+)"/gu)) {
+    const content = match.slice(1).find(Boolean)!;
+    if ((quote.includes(content) || content.includes(quote)) && /我|\b(?:I|my)\b/i.test(content)) return true;
+  }
+  return false;
+}
+export const retractsChoice = (text: string) => revoke.test(text);
+
 export function historyWindow(sessions: readonly ConversationProfileSource[], mode: Exclude<HistoryMode, "local">) {
   const vetoed = new Set(sessions.filter(s => s.turns.some(t => t.role === "user" && externalOptOut(t.text))).map(s => s.session_id));
   const rows: Observation[] = [];
@@ -66,13 +82,17 @@ export function historyWindow(sessions: readonly ConversationProfileSource[], mo
       if (!safeHistoryText(user)) { skipped++; continue; }
       const reply = s.turns[index - 1];
       const prior = s.turns[index - 2];
+      if (stagedVoice(user, prior?.role === "user" ? prior.text : undefined)) { skipped++; continue; }
       const follow = reply?.role === "assistant" && !!reply.text.trim() && prior?.role === "user";
-      const signal = revoke.test(user) || practiceHistory(user) || personalPriority.test(user) || hasPotentialPreferenceCue(user, follow) || choice.test(user) ||
+      // Evidence selection should tolerate indirect self-descriptions and exceptions.
+      // Keep this high-recall: the second pass validates duration and attribution.
+      const habit = /(?:我|我们).{0,28}(?:必|爱|就|才|往|少|多|从|坚持|讲究|惯|习|从不|不太|每|会|总|宁|先|选)|偏好|每(?:当|逢|隔|周|天|月|年|晚)|照常|一向|逢.{1,10}就|一旦.{1,16}就|除非|通常|平日|凡是|向来|\b(?:habitual|routine|tends?|usually|often|rarely|always|every|i'm|i've|i’d|mine|except|unless|regularly|generally)\b/iu.test(user);
+      const signal = habit || revoke.test(user) || practiceHistory(user) || personalPriority.test(user) || hasPotentialPreferenceCue(user, follow) || choice.test(user) ||
         /[0-9一两三四五六七八九十]+[ ]*(?:字|条|步|点|页|分钟|行|段|次|words?|steps?|lines?|bullets?|sentences?)|按照|照着|参照|按.{1,14}(?:写|出|来|做|算|看|处理|解释|拟)|\b(?:based on|in the style of|use the same|follow the)\b/i.test(user) ||
         /习惯|大多|宁愿|惯例|不爱|向来|总会|多半|次次|能不能别|最好|不要再|每逢|依然|照常|以前|从来|偏爱|改为|再也|平日|照例|一般都|宁肯|从不|惯用|(?:先|要).{1,40}(?:再|然后)|\b(?:whenever|consistently|regularly|tend|generally|habit|in future|each|keep|stop|usually|normally|rarely|never)\b|[\p{Script=Arabic}\p{Script=Cyrillic}\p{Script=Hangul}\p{Script=Hiragana}]/iu.test(user) ||
         (follow && user.length < 200 && !fact.test(user) && !/^(?:ok|好|继续|谢谢|thanks?|好的)[。.!！]*$/i.test(user));
       const sample: HistorySnippet = { id: "", chat, user };
-      if (follow && (mode === "deep" || signal && !fact.test(user)) && safeHistoryText(prose(prior.text), 240)) {
+      if (follow && (mode === "deep" || signal && !fact.test(user) && (reference.test(user) || !habit && user.length < 48 || /我|\b(?:i|my|same)\b/i.test(user) && prior.text.length <= 120)) && safeHistoryText(prose(prior.text), 240)) {
         sample.prior = prose(prior.text);
         // Do not forward long generated answers or source documents.
         if ((mode === "deep" || reference.test(user)) && safeHistoryText(prose(reply.text), 240)) sample.reply = prose(reply.text);
@@ -130,7 +150,7 @@ export function matchesEvidence(method: string, evidence: Observation[], all: Ob
   if (words.size && !shared(source) && !(reference.test(source) && shared(context))) return false;
   const negation = /不要|不再|不用|不想|不喜欢|不使用|避免|拒绝|禁止|别用|\b(?:not|never|avoid|without|instead of|don't|no longer)\b/i;
   if (negation.test(method) && !negation.test(source + " " + context) &&
-      !/不要|别|不|只|尽量|除|排除|\b(?:no|only|rather|stop|skip|prefer)\b/i.test(source)) return false;
+      !/不要|别|不|没|只|尽量|除|排除|\b(?:no|only|rather|stop|skip|prefer|instead|avoid)\b/i.test(source)) return false;
   const last = evidence.at(-1)!;
   // An omitted retraction is a veto even when the model cites a valid old
   // excerpt. Never let a short "scratch that" suppress another chat.
@@ -148,6 +168,7 @@ export function reviewBatches(rows: Observation[], seen: ReadonlySet<string>, li
   const batches: Observation[][] = [];
   const tokenCounts = new Map<Observation, number>();
   const labels = new Map<Observation, Set<string>>();
+  const revisited = new Set<string>();
   for (const row of rows) {
     tokenCounts.set(row, estimateTokens(JSON.stringify(row.sample)) + 10);
     labels.set(row, anchors(row.sample.user + " " + (row.sample.prior ?? "")));
@@ -165,14 +186,29 @@ export function reviewBatches(rows: Observation[], seen: ReadonlySet<string>, li
     };
     add(seed);
     const keys = labels.get(seed)!;
+    // Prefer independent corroboration to repeated context from the same chat.
+    // An already reviewed message may provide missing context once per pass.
     const nearby = rows.slice(-256).map(row => {
       const words = labels.get(row)!;
       let common = 0;
       for (const w of keys) if (words.has(w)) common++;
-      return { row, score: common / Math.max(1, Math.min(words.size, keys.size)) + (revoke.test(row.sample.user) && common ? 1 : 0) };
+      const overlap = common / Math.max(1, Math.min(words.size, keys.size));
+      const correction = revoke.test(row.sample.user) && (common > 0 || row.session === seed.session);
+      const historical = seen.has(row.fingerprint);
+      const related = correction || (common >= 2 && overlap >= 0.45);
+      const score = overlap + Number(correction) + (row.session !== seed.session && common >= 2 ? 0.12 : 0);
+      return { row, score: historical && (!related || revisited.has(row.fingerprint)) ? 0 : score };
     }).filter(r => r.score >= 0.22 && (remaining.has(r.row) || seen.has(r.row.fingerprint)))
       .sort((a,b) => b.score - a.score);
-    for (const hit of nearby.slice(0, 5)) add(hit.row);
+    let prior = 0;
+    for (const hit of nearby.slice(0, 5)) {
+      if (seen.has(hit.row.fingerprint)) {
+        if (prior >= 2) continue;
+        prior++;
+        revisited.add(hit.row.fingerprint);
+      }
+      add(hit.row);
+    }
     for (const row of remaining) {
       if (picked.length >= 20) break;
       add(row);

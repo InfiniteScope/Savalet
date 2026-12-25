@@ -9,6 +9,12 @@
 <a id="检索与-work-实测"></a>
 ## 检索、对话与 Work 实测
 
+- [检索、偏好与三款外部客户端的配对实验](runners/reports/p0-2026-12-24.md)分别统计答案通过率、正确调用渠道、有效偏好、每次成功的总 Token 和延迟。匿名行格式见 [Measurement](runners/p0-metrics.ts)。同一客户端、题组、题号、重复序号必须前后各有一行。不要将真实对话、文件名、回答、密钥写入测量文件。
+- Windows 在两个待测版本各运行一次 `pnpm eval:external 1 dsh,opencode,codex`。设置进程环境变量 `SAVALET_EVAL_VARIANT` 分别为 `before` 和 `after` 后，两边都接入 MCP，脚本逐行输出测量 JSON。`SAVALET_EVAL_MCP_ONLY=1` 不向工作目录投放合成原文。合并两次的 JSON 行后，以 UTF-8 保存到 `artifacts/tests/paired.jsonl`，运行 `node scripts/run-check.mjs node eval/runners/run-p0-report.ts artifacts/tests/paired.jsonl`。统计时需要两边都支持测量格式。工作目录、样本和客户端设置必须一致。
+- 不设 `SAVALET_EVAL_VARIANT` 时，仍运行接入与未接入对照。可给这一组设置 `SAVALET_EVAL_GIVEN=1`，让未接入侧直接拿到相同的两条合成偏好，用于区分资料价值和调用成本。以上实测均会调用真实模型，默认跑 OpenCode 和 DSH，指定 Codex 时临时复制其登录文件到隔离目录并在运行后清理。只在可信的本机环境执行，按需限定题号，如 `pnpm eval:external 1 codex skip`。
+
+- [章节树与父子块的首轮检索对照](runners/reports/structure-2026-12-23.md)用 39 篇仓库文档和 30 道定位题，对比词法、混合、父子块和章节候选的表现。区分找对文档、命中原文和相邻块提供依据。附[运行器](runners/run-structure.ts)和固定语料版本。
+
 - [Agent 交付与外部接入对照](runners/reports/agent-work-2026-12-19.md)记录文件实测、严格取证、OpenCode 和 DSH 的成对测试，以及耗时和 Token 开销。用 `pnpm eval:delivery` 验证本机交付，用 `pnpm eval:external` 运行 Windows 外部对照。两者都会调用真实模型，使用合成资料，详见报告的复现步骤。
 - 默认加载 `target/release/savaletd.exe`（Windows）。若运行中的桌面程序占用该文件，可在 PowerShell 用 `cargo build --release -p savaletd --target-dir target/eval-build`，再设置 `$env:SAVALET_EVAL_BIN=(Resolve-Path target/eval-build/release/savaletd.exe).Path`。本次的交付、外部对照、核心、向量切换和取证评测均支持该变量。
 

@@ -45,6 +45,8 @@ python apps/web-console/tests/appearance-translation.py
 
 Windows 需分别测试系统通知与 Savalet 浮窗。系统请求成功仅证明已提交，单独核对实际横幅。用[桌面实机测试](../apps/desktop/README.md#completion-alerts)检查开发版的发送标识、浮窗可见范围和绘制结果、键盘焦点、自动关闭及隐藏主窗口后的真实提醒。界面验证还需覆盖切换失败重试、跨端口重开、主开关不被联动开启、旧版宿主不显示不可用选项。
 
+[图谱测试](../apps/web-console/tests/atlas-views.py)在构建后运行 `python -B apps/web-console/tests/atlas-views.py --channel msedge`。独立服务使用合成目录及模拟 IPC，实际经过 HTTP、分区选择、图谱生成、权限校验和钉选写回。验证星图、层级树和分布互切，筛选比例、展开分页、原文与章节跳转、空结果恢复、加载失败重试、键盘焦点、窄屏和公开页面隔离。切换布局不重新请求图谱，离开再打开恢复星图。可加 `--screenshots` 保存截图至 `artifacts/tests/`。
+
 [交互测试](../apps/web-console/tests/interaction-smoke.py)生成合成记录，启动独立 Node 服务，按中英文和明暗主题组合执行。每组都重启一次服务并重新打开页面。验收时同时检查界面和接口读回的结果。
 
 | 流程 | 检查内容 |

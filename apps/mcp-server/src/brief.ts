@@ -1,4 +1,4 @@
-import { orderEvidence, searchWithReference } from "@savalet/contracts";
+import { needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
 import { findDocumentSeries, wantsSeriesOutline } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
@@ -282,7 +282,7 @@ function selectEvidence(query: string, hits: Evidence[], limit: number): Evidenc
       hit.locator?.workspace_id === first.locator?.workspace_id && hit.locator?.start_line === 1);
     if (intro > 0) ranked.unshift(...ranked.splice(intro, 1));
   }
-  const page = ranked.slice(0, limit);
+  const page = selectCoverage(query, ranked, limit);
   if (limit > 1 && page.length === limit && page.every(h => h.doc_id === page[0]!.doc_id)) {
     const other = ranked.slice(limit).find(h => h.doc_id !== page[0]!.doc_id);
     if (other) page[limit - 1] = other;
@@ -310,7 +310,7 @@ export async function searchContextEvidence(
   const usable = (hit: Evidence) => isUsableEvidence(hit, visible_scopes) &&
     (!workspace_id || hit.locator?.workspace_id === workspace_id);
   const search = async (text: string) => {
-    const result = await searchWithReference(ipc, {
+    const result = await searchForCoverage(ipc, {
       ...params, query: text, top_k: Math.max(6, limit * 2), max_chunks_per_doc: limit,
     });
     return (Array.isArray(result.hits) ? result.hits : []).filter(usable);
@@ -439,9 +439,12 @@ export async function buildContextBrief(
     CONTEXT_BRIEF_MAX_EVIDENCE,
     "max_evidence",
   );
+  const shortLookup = request.max_chars === undefined && request.max_evidence === undefined &&
+    query.length <= 96 && !needsCoverage(query) && !wantsSeriesOutline(query) &&
+    !/全文|详细|逐(?:一|条|段)|完整|梳理|总结|分析|汇报|研究|方案|全部|full|detail|summari[sz]e|analy[sz]e/iu.test(query);
   const maxChars = clampInteger(
     request.max_chars,
-    CONTEXT_BRIEF_DEFAULT_MAX_CHARS,
+    shortLookup ? 2600 : CONTEXT_BRIEF_DEFAULT_MAX_CHARS,
     CONTEXT_BRIEF_MIN_CHARS,
     CONTEXT_BRIEF_MAX_CHARS,
     "max_chars",
@@ -461,13 +464,19 @@ export async function buildContextBrief(
     throw new ContextBriefError("POLICY_DENIED", `检索被策略拒绝（${searchDecision.reason_code}）`);
   }
 
+  const requestedDomain = typeof request.domain === "string" ? request.domain : undefined;
+  const profileBudget = Math.min(MAX_PROFILE_CHARS, Math.floor(maxChars * 0.3));
+  let profileClip: Awaited<ReturnType<typeof loadProfileMarkdown>>;
   let hits: Evidence[] = [];
   try {
-    hits = await searchContextEvidence(options.ipc, {
+    [hits, profileClip] = await Promise.all([searchContextEvidence(options.ipc, {
       ...evidenceRetrievalParams(options.retrieval),
       visible_scopes: scopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
     }, maxEvidence, () => policyFor(options, ctx, "catalog.read").allowed,
-    scope => policyFor(options, ctx, "knowledge.slice", { scope }).allowed);
+    scope => policyFor(options, ctx, "knowledge.slice", { scope }).allowed),
+    includeProfile
+      ? loadProfileMarkdown(options, ctx, scopes, query, profileBudget, { workspaceId, requestedDomain, allowImplicitWorkspace: true })
+      : undefined]);
   } catch {
     throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用");
   }
@@ -475,16 +484,10 @@ export async function buildContextBrief(
   let truncated = false;
 
   // 1) 画像摘要：严格 active-only，且最多占预算 30%；支持外部 Agent 按场景领域精准拉取。
-  const requestedDomain =
-    typeof request.domain === "string" ? request.domain : undefined;
-  const profileBudget = Math.min(MAX_PROFILE_CHARS, Math.floor(maxChars * 0.3));
-  const profileClip = includeProfile
-    ? await loadProfileMarkdown(options, ctx, scopes, query, profileBudget, { workspaceId, requestedDomain, allowImplicitWorkspace: true })
-    : undefined;
   if (profileClip?.truncated) truncated = true;
   const userProfileMarkdown = profileClip?.text || undefined;
 
-  // 2) 先固定头部与章节标题，再把剩余预算平均分给证据。
+  // 2) 优先保留来源与续读定位，再按内容分配篇幅。
   const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopes.length > 4 ? scopes.length + " 个可见范围" : scopes.join(", ")}\n`;
   let rendered = header;
   if (userProfileMarkdown) {
@@ -530,26 +533,28 @@ export async function buildContextBrief(
       ? undefined : redactText(evidence.text).replace(/\r\n/g, "\n").trim();
     return { evidence, locator, evidenceId, title, score, heading, plain };
   });
-  const budgets = sections.map(s => Math.max(0, Math.min(MAX_EVIDENCE_EXCERPT_CHARS,
-    Math.floor(remaining / sections.length)) - s.heading.length - 1));
-  if (wantsSeriesOutline(query)) {
-    // A continuation may contain just one label. Redistribute unused space
-    // among the other outlines before cutting through a heading or figure.
-    let available = Math.max(0, remaining - sections.reduce((sum, s) => sum + s.heading.length + 1, 0));
-    const demands = sections.map((s, index) => ({
-      index, length: Math.min(MAX_EVIDENCE_EXCERPT_CHARS, s.plain?.length ?? MAX_EVIDENCE_EXCERPT_CHARS),
-    })).sort((a, b) => a.length - b.length);
-    for (const [i, demand] of demands.entries()) {
-      const allocation = Math.min(demand.length, Math.floor(available / (demands.length - i)));
-      budgets[demand.index] = allocation;
-      available -= allocation;
-    }
+  // Allocate only as much as each passage can use. Redistribute unused shares
+  // before clipping anything. Prefer the lead hit for a single fact, but give
+  // multi-source answers and series outlines an even split.
+  const budgets = sections.map(() => 0);
+  let available = Math.max(0, remaining - sections.reduce((sum, s) => sum + s.heading.length + 1, 0));
+  const demands = sections.map((s, index) => ({
+    index, weight: shortLookup && index === 0 ? 2 : 1,
+    length: Math.min(MAX_EVIDENCE_EXCERPT_CHARS, s.plain?.length ?? MAX_EVIDENCE_EXCERPT_CHARS),
+  })).sort((a, b) => a.length / a.weight - b.length / b.weight);
+  let weight = demands.reduce((sum, s) => sum + s.weight, 0);
+  for (const demand of demands) {
+    const allocation = Math.min(demand.length, Math.floor(available * demand.weight / weight));
+    budgets[demand.index] = allocation;
+    available -= allocation;
+    weight -= demand.weight;
   }
   const summaries: EvidenceSummary[] = [];
   for (const [index, section] of sections.entries()) {
     const { evidence, locator, evidenceId, title, score, heading, plain } = section;
     const bodyBudget = budgets[index]!;
-    const body = plain === undefined ? evidenceWindow(evidence, query, bodyBudget) : clip(plain, bodyBudget);
+    const body = plain === undefined || (shortLookup && plain.length > bodyBudget)
+      ? evidenceWindow(evidence, query, bodyBudget) : clip(plain, bodyBudget);
     if (body.truncated) truncated = true;
     rendered += `${heading}${body.text}\n`;
 

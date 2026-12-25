@@ -1,3 +1,4 @@
+import { stagedVoice, quotedVoice } from "./history-window.ts";
 import { behaviorSuggestions, observeStyle } from "./behavior.ts";
 import { activityChoices, correctedChoice, supportedChoices } from "./activity-choices.ts";
 import { externalOptOut, externalPreference, externalTurnStatement, productRequirement } from "./external-feedback.ts";
@@ -32,8 +33,10 @@ export function externalHistorySuggestions(sessions: readonly ConversationProfil
   const withdrawn: { words: Set<string>; time: number }[] = [];
   for (const s of sessions) {
     if (!s.session_id || s.partition_id || veto.has(s.session_id)) continue;
-    const usable = s.turns.map(turn => {
+    const usable = s.turns.map((turn, index) => {
       if (turn.role === "assistant") return turn;
+      const prior = s.turns[index - 2];
+      if (stagedVoice(turn.text, prior?.role === "user" ? prior.text : undefined) || quotedVoice(turn.text, turn.text)) return { ...turn, text: "" };
       if (turn.role === "user" && turn.text.length <= 600 && retract.test(turn.text) && !/[“”「」"？?]|(?:转述|原话|翻译|别人|同事)/.test(turn.text)) {
         withdrawn.push({ words: terms(turn.text), time: Date.parse(turn.created_at ?? s.updated_at ?? "") || 0 });
         return { ...turn, text: "" };

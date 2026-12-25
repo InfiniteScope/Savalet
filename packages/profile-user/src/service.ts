@@ -841,7 +841,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       if (automatic && existing && (existing.pinned || existing.origin === "explicit")) return { ...existing };
       if (existing && (external || isLesson(key)) &&
           (existing.origin === "explicit" || existing.pinned || existing.status === "draft")) return { ...existing };
-      const isPractice = key.startsWith("behavior_") || isLesson(key) || key.startsWith("routine_") || key.startsWith("example_for_") ||
+      const isPractice = key.startsWith("response_history_") || key.startsWith("behavior_") || isLesson(key) || key.startsWith("routine_") || key.startsWith("example_for_") ||
         key === "answer_structure" || key === "explanation_focus" || key === "domain_communication_style";
       const reversal = existing && existing.origin === "inferred" && !existing.pinned &&
         existing.evidence.source_session_id === "conversation_synthesis" && behaviorChange(key, existing.value, value);
@@ -1277,7 +1277,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       e.user_id === updated.user_id && e.scope === updated.scope &&
       e.category === updated.category && e.status === "active");
     if (!previous) {
-      if (isLesson(updated.key)) throw new UserProfileError("INVALID_STATE", "原记录已变更，请重新核对");
+      if (isLesson(updated.key) || updated.evidence.source_session_id.startsWith("agent:")) {
+        throw new UserProfileError("INVALID_STATE", "原记录已变更，请重新核对");
+      }
       return;
     }
     if ((updated.evidence.source_session_id.startsWith("agent:") || isLesson(previous.key)) && (previous.pinned || previous.origin === "explicit")) {
@@ -1366,6 +1368,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         } else {
           delete updated.rejected_at;
           const replaced = prepareReplacement(updated);
+          if (replaced && supersededIds.has(replaced)) {
+            throw new UserProfileError("INVALID_STATE", "同一偏好有多条更新建议，请分别审核");
+          }
           if (replaced) supersededIds.add(replaced);
         }
         updatedList.push({ ...updated });

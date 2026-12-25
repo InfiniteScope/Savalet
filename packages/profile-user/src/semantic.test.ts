@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import type { UserProfileEntry, RequestContext } from "@savalet/contracts";
 import type { ConversationProfileSource } from "./index.ts";
 import { resolveScenario, type ProfileScenario } from "./scenarios.ts";
-import { forProfileTask } from "./semantic.ts";
+import { forProfileTask, scoreProfileTargets } from "./semantic.ts";
 import { selectTaskContext, selectTaskPreferences } from "./task-profile.ts";
 import { behaviorSuggestions } from "./behavior.ts";
 import { createUserProfileService } from "./service.ts";
@@ -292,4 +292,70 @@ test("reprocessing the same library does not refresh a pending suggestion even a
   const second = open();
   assert.deepEqual(await second.synthesizeFromKnowledge!(ctx, sources), []);
   assert.deepEqual(await second.listEntries(ctx), previous);
+});
+
+test("warm more than 32 descriptors without ranking an incomplete catalog", async () => {
+  const labels = Array.from({length:48},(_,i)=>"independent label "+i);
+  const seen: number[] = [];
+  const encode: typeof fetch = async (_, options) => {
+    const input: string[] = JSON.parse(String(options!.body)).input;
+    seen.push(input.length);
+    return Response.json({embeddings:input.map(word=>word===labels[47]||word==="query"?[1,0]:[0,1])});
+  };
+  const ep=forProfileTask({...endpoint,model:"incremental-test"})!;
+  assert.deepEqual(await scoreProfileTargets(labels,"query","alice",ep,encode),[]);
+  const result=await scoreProfileTargets(labels,"query","alice",ep,encode);
+  assert.equal(result.length,48);
+  assert.equal(result[47]?.similarity,1);
+  assert.deepEqual(seen,[35,16]);
+  assert.deepEqual(await scoreProfileTargets(Array.from({length:513},(_,i)=>String(i)),"query","alice",ep,encode),[]);
+  assert.deepEqual(seen,[35,16]);
+});
+
+test("external corrections wait for review and cannot resurrect a deleted original",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"history-approval-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const service=createUserProfileService({storage_path:join(dir,"profile.json")});
+  const ctx:RequestContext={request_id:"review",session_id:"mcp:local-history",message:"",received_at:at,
+    location:{kind:"local"},viewer:{user_id:"u",role:"owner",visible_scopes:["global","user_profile"]}};
+  const submit=(value:string)=>service.proposeFromLocalHistory!(ctx,[{user_id:"u",scope:"global",category:"communication",
+    key:"response_history_abc",origin:"inferred",value,source_session_id:"agent:cli",excerpt:"沟通习惯"}],()=>true);
+  const owner={...ctx,session_id:"owner"};
+  const [first]=await submit("先给结论，然后简要解释。");
+  assert.equal(first?.status,"draft");
+  await service.reviewDraft(owner,first!.entry_id,"active");
+  const [second]=await submit("先列推导，最后给结论。");
+  assert.equal(second?.status,"draft");
+  assert.equal(second?.supersedes_entry_id,first?.entry_id);
+  assert.deepEqual((await service.listEntries(owner)).filter(e=>e.status==="active").map(e=>e.entry_id),[first?.entry_id]);
+  await service.deleteEntry!(owner,first!.entry_id);
+  await assert.rejects(service.reviewDraft(owner,second!.entry_id,"active"),/已变更|不存在/);
+  assert.equal((await service.listEntries(owner)).some(e=>e.status==="active"),false);
+});
+
+test("a workflow title in a question about the process is not permission to apply it",async()=>{
+  const workflow:UserProfileEntry={...example,key:"routine_history_test",value:"整理收据时，按季度分成四组。"};
+  const options={...task,query:"为什么要整理收据？"};
+  assert.deepEqual(selectTaskPreferences([workflow],options),[]);
+  assert.deepEqual(selectTaskPreferences([workflow],{...options,query:"帮我整理收据"}),[workflow]);
+  const fake:typeof fetch=async (_,init)=>{
+    const input=JSON.parse(String(init!.body)).input as string[];
+    return Response.json({embeddings:input.map(x=>/发票|收据/.test(x)?[1,0]:[0,1])});
+  };
+  const ep={...endpoint,model:"receipt"};
+  assert.deepEqual((await selectTaskContext([workflow],options,ep,fake)).entries,[]);
+  assert.deepEqual((await selectTaskContext([workflow],{...options,query:"帮我归档发票"},ep,fake)).entries,[workflow]);
+});
+
+test("reviewed lesson and action labels apply to related requests and respect the user's exception", () => {
+  const lesson = {...example, key:"routine_history_lesson", value:"讲解力学概念时，200字以内。"};
+  const writing = {...example, key:"routine_history_writing", value:"科普写稿时，先问听众的年龄。"};
+  const choose = (query:string) => selectTaskPreferences([lesson,writing],{...task,query});
+  assert.deepEqual(choose("请给我讲讲力学中的惯性。"),[lesson]);
+  assert.deepEqual(choose("详细解释力学中的惯性。"),[]);
+  assert.deepEqual(choose("用500字解释力学中的惯性。"),[]);
+  assert.deepEqual(choose("请解释化学中的酸碱平衡。"),[]);
+  assert.deepEqual(choose("帮我写一篇科普讲稿。"),[writing]);
+  assert.deepEqual(choose("为什么要写一篇科普讲稿？"),[]);
+  assert.deepEqual(choose("帮我写一篇旅游讲稿。"),[]);
 });

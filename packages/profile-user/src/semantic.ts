@@ -104,6 +104,9 @@ export async function scoreProfileTargets(
   const task = tasks.get(endpoint);
   if (!labels.length || !prompt.trim() || endpoint.api_key || task?.failed) return [];
   const texts = [...new Set([background, unrelated, ...labels])];
+  // A catalog larger than the entire cache could never finish warming.
+  // Retain deterministic lexical routing instead of re-encoding in a loop.
+  if (texts.length > MAX_CACHE || (!userId && texts.length > MAX_ROWS + 2)) return [];
   const key = (text: string) => createHash("sha256").update(JSON.stringify([
     userId, endpoint.url, endpoint.model, endpoint.dimensions, text,
   ])).digest("hex");
@@ -150,7 +153,9 @@ export async function matchConditions(
   candidates: readonly UserProfileEntry[], query: string, endpoint: SqliteEmbeddingEndpoint,
   fetchImpl = fetch,
 ): Promise<Map<UserProfileEntry, SemanticMatch>> {
-  const selected = candidates.slice(0, MAX_ROWS);
+  // scoreProfileTargets batches missing descriptors, not the first 32 entries.
+  // A partial catalog cannot establish a lead over competing conditions.
+  const selected = candidates;
   const result = new Map<UserProfileEntry, SemanticMatch>();
   if (!selected.length || !query.trim()) return result;
   const prompt = prepareEmbeddingInput(query.slice(0, 1200), "query", endpoint.model);
