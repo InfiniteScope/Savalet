@@ -48,7 +48,7 @@ pnpm --filter @savalet/app-desktop dev
 
 ### 构建与分发
 
-**macOS 0.2.3 Beta** 使用临时签名，未经 Apple 公证。浏览器下载后可能被系统拦截。请先核对[发布页](https://github.com/InfiniteScope/Savalet/releases)来源和同版本的 `SHA256SUMS`。校验和只能确认文件与发布版本一致。如果校验不符，或系统提示文件损坏、含有恶意软件或将损坏电脑，请勿运行。
+**macOS 0.2.4 Beta** 使用临时签名，未经 Apple 公证。浏览器下载后可能被系统拦截。请先核对[发布页](https://github.com/InfiniteScope/Savalet/releases)来源和同版本的 `SHA256SUMS`。校验和只能确认文件与发布版本一致。如果校验不符，或系统提示文件损坏、含有恶意软件或将损坏电脑，请勿运行。
 
 1. 选择 Apple Silicon（arm64）或 Intel（x64）的 DMG。打开终端，输入 `shasum -a 256 `，注意末尾有一个空格。把下载的 DMG 拖进终端，按回车。将结果与清单中同名文件的 64 位校验值逐位核对。
 2. 退出旧版，备份数据，打开 DMG，将 Savalet 拖入「应用程序」。复制完成后推出磁盘映像，从「应用程序」双击 Savalet。

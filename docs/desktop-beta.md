@@ -1,5 +1,21 @@
 # 0.2 桌面体验与公测记录
 
+## 0.2.4 Beta
+
+[Savalet 0.2.4 Beta 与完整更新日志](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.4)提供 Windows x64、macOS Apple Silicon 和 Intel、Ubuntu 24.04 x64 和 ARM64 安装包。升级前建议到「设置 → 存储与数据」创建备份，另行保留原文件。Windows 0.2.1 至 0.2.3 Beta 可在「设置 → 关于」检查更新，遇到连接或校验问题请按[手动升级说明](windows-release.md#手动下载或升级)核对安装包。macOS 仍使用[临时签名](desktop-platforms.md#构建与分发)。
+
+- [图谱](usage-and-deploy.md#从图谱浏览知识库)增加层级树、分布视图和文档大纲。首次整理目录和归类可能使用配置的模型，切换布局、筛选和从大纲跳到章节无需另行调用模型。
+- 问答改进跨来源检索和缺失资料补查。Work 写入后回读文件，区分待修改目标与只读参考，保留原有步数与时间上限。
+- [外部 Agent 偏好学习](agent-connections.md#从本机对话学习偏好)加强对一次性要求和引用内容的过滤。建议仍需本人审核。三款客户端的实测结果有升有降，详见[配对实验](../eval/runners/reports/p0-2026-12-24.md)与[首轮检索对照](../eval/runners/reports/structure-2026-12-23.md)。
+
+### 发布验收
+
+- 本版五个安装包均由 `7515272` 构建。[Apple Silicon](https://github.com/InfiniteScope/Savalet/actions/runs/51750329753) 使用 macOS 15，[Intel](https://github.com/InfiniteScope/Savalet/actions/runs/51750954446) 使用 macOS 26。Intel 首次创建 DMG 时系统报告资源忙，同一提交重跑成功。两份 DMG 均通过签名、挂载和原生窗口启动与退出检查。[两个 Ubuntu 安装包](https://github.com/InfiniteScope/Savalet/actions/runs/51748889898)均已解包并在各自架构上启动和退出。
+- Windows 使用打包时的 Node、Rust 和 WebUI，在独立数据目录导入两篇 Markdown，核对筛选、章节跳转与切换视图。目录画像和图谱归类使用模拟模型，未访问个人资料。另用测试目录在 Edge 验证中文亮色、英文暗色与访客范围，覆盖大目录、错误重试及键盘操作。
+- 类型检查通过。Node 测试 1,169 项、Rust 工作区 119 项、打包模式桌面宿主 35 项通过。Windows 文件符号链接测试因权限跳过，未触发四项真实桌面通知测试。公网更新另行验证。
+- 核对 [GitHub 发布页](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.4)全部 12 个附件的大小与 SHA-256。匿名获取五个安装包开头 4 KiB，与本地文件逐一比对，另七个附件核对全文。Edge 在 1440 和 402 像素宽度下检查[官网下载区](https://savalet.infinitescope.site/#beta)的五个安装包链接、版本号和校验指引。
+- 用 `v0.2.3` 的更新器、依赖和公钥在隔离测试宿主中访问真实 Beta 通道。发布前提示已是最新版，发布后完整下载 43,333,520 字节的 0.2.4 安装包并验签，拒绝截断文件及版本不匹配。主地址与 GitHub Contents 备用地址都与发布附件 `latest.json` 一致。0.2.4 自检显示已是最新版。未运行覆盖安装或重启用户应用。
+
 ## 0.2.3 Beta
 
 [Savalet 0.2.3 Beta 与完整更新日志](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.3)提供 Windows x64、macOS Apple Silicon 和 Intel、Ubuntu 24.04 x64 和 ARM64 安装包。macOS 使用临时签名，首次启动请参阅[说明](desktop-platforms.md#构建与分发)。
