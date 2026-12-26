@@ -108,6 +108,19 @@ async function start(t: TestContext, options: {
   };
 }
 
+test("only the macOS desktop workbench can connect to the native window protocol", async (t) => {
+  for (const options of [{}, { browser: true }, { serverMode: true }]) {
+    const { base } = await start(t, options);
+    for (const path of ["/", "/app.js"]) {
+      const page = await fetch(base + path, { method: "HEAD" });
+      assert.equal(page.status, 200);
+      const policy = page.headers.get("content-security-policy") ?? "";
+      const mac = process.platform === "darwin" && !options.browser && !options.serverMode && path === "/";
+      assert.equal(policy.match(/connect-src [^;]+/)?.[0], mac ? "connect-src 'self' ipc://localhost" : "connect-src 'self'");
+    }
+  }
+});
+
 test("desktop verifier proposal survives auto_write and runs only on local owner confirmation", async (t) => {
   const results: ToolResult[] = [];
   const loopNotes: string[][] = [];

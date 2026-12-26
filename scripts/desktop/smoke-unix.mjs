@@ -52,7 +52,7 @@ console.log("Staged native canvas and both executables.");
 // This probe lives only in the disposable copy. The production app is unchanged.
 // Only a successful document load, React render, health check and authenticated
 // round trip to the native host can leave the expected preferences on disk.
-async function probe(directory, checkX11) {
+async function probe(directory, checkX11, mac) {
   const path = "/api/admin/desktop/";
   const waitFor = async (test) => {
     for (let i = 0; i < 150; i++) {
@@ -119,6 +119,26 @@ async function probe(directory, checkX11) {
   if (blocked.status !== 403) throw Error("Companion is disabled");
   const start = await shell("status");
   if (start.close_mode !== "ask" || start.companion_enabled || start.hotkey !== "space") throw Error("Dirty fixture");
+  const bar = document.querySelector(".v2-topbar");
+  if (mac) {
+    if (bar.dataset.tauriDragRegion !== "deep" || bar.querySelector(".v2-win-controls") ||
+        bar.querySelector(".v2-brand").getBoundingClientRect().left < 80) throw Error("Invalid macOS title bar");
+    // Exercise Tauri's real event delegation and command permissions in WKWebView.
+    // Only the mouse events are synthetic. Read the native window state back from the bridge.
+    const mouse = (element, type, detail) =>
+      element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail, clientX: 400, clientY: 22 }));
+    if (!mouse(bar.querySelector("button svg"), "mousedown", 1)) throw Error("Toolbar click captured as drag");
+    const maximized = async () => (await (await fetch(path + "window/state")).json()).maximized;
+    const initial = await maximized();
+    const title = bar.querySelector(".v2-brand-name");
+    for (const expected of [!initial, initial]) {
+      mouse(title, "mousedown", 2);
+      mouse(title, "mouseup", 2);
+      await waitFor(async () => await maximized() === expected);
+    }
+  } else if (bar.hasAttribute("data-tauri-drag-region") || !bar.querySelector(".v2-win-controls")) {
+    throw Error("Missing custom window controls");
+  }
   await mark("workbench");
 
   await plugin("harness-dock", true);
@@ -174,7 +194,7 @@ mkdirSync(directory);
 // Only send a synthetic system key on the private Xvfb display created by the workflow.
 const checkX11 = !mac && process.env.SAVALET_SMOKE_X11 === "1" && process.env.GITHUB_ACTIONS === "true";
 appendFileSync(join(runtime, "dist/app.js"),
-  "\n;(" + probe.toString() + ")(" + JSON.stringify(directory) + ", " + checkX11 + ");\n");
+  "\n;(" + probe.toString() + ")(" + JSON.stringify(directory) + ", " + checkX11 + ", " + mac + ");\n");
 // Print only paths from the fixed probe allowlist, never headers or user data.
 const trace = join(root, "probe.log");
 appendFileSync(join(runtime, "scripts/start-local.mjs"), `

@@ -8,6 +8,8 @@
 
 pub mod bridge;
 mod external;
+#[cfg(target_os = "macos")]
+mod macos_titlebar;
 mod shell;
 pub mod pty;
 pub mod sidecar;
@@ -156,6 +158,11 @@ async fn launch_workbench(window: &WebviewWindow, state: &DesktopRuntimeState) -
     }
     let target = Url::parse(&format!("http://127.0.0.1:{port}/"))
         .map_err(|err| format!("本地工作台地址无效: {err}"))?;
+    // The HTTP workbench doesn't inherit the splash page's local capabilities.
+    #[cfg(target_os = "macos")]
+    window
+        .add_capability(macos_titlebar::workbench_capability(&target))
+        .map_err(|err| format!("无法启用窗口拖动: {err}"))?;
     *window.state::<shell::Shell>().origin.lock().unwrap() = Some(target.clone());
     open_workbench(window, target).await
 }
@@ -277,6 +284,9 @@ pub fn run() {
         .manage(Arc::clone(&runtime_state));
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.invoke_handler(tauri::generate_handler![macos_titlebar::finish_titlebar_drag]);
     builder
         .setup(move |app| {
             #[cfg(windows)]
@@ -291,6 +301,17 @@ pub fn run() {
                     fit_axis(&mut win_cfg.height, &mut win_cfg.min_height, area.height, scale);
                 }
                 let mut builder = WebviewWindowBuilder::from_config(app.handle(), &win_cfg)?;
+                #[cfg(target_os = "macos")]
+                {
+                    // Keep the NSWindow frame, continuous corners and native buttons.
+                    // The workbench and splash share one 48 pt title bar.
+                    builder = builder
+                        .decorations(true)
+                        .title_bar_style(tauri::TitleBarStyle::Overlay)
+                        .hidden_title(true)
+                        .traffic_light_position(tauri::LogicalPosition::new(16.0, 26.0))
+                        .initialization_script(include_str!("macos_titlebar.js"));
+                }
                 let data = resolve_writable_webview_dir(app);
                 shell::install(app, data.clone())?;
                 if let Some(data_dir) = data {

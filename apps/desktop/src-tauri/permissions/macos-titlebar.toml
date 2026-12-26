@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-finish-titlebar-drag"
+description = "Complete a short drag of the main macOS window if AppKit missed the press."
+commands.allow = ["finish_titlebar_drag"]

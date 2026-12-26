@@ -8280,6 +8280,8 @@ export async function createSavaletServer(
         return;
       }
       const body = Buffer.from(asset.body, "utf8");
+      // Tauri uses this local scheme for native title bar gestures in the Mac webview.
+      const windowIpc = isDesktopHost && platform() === "darwin" && path === "/" ? " ipc://localhost" : "";
       res.writeHead(
         200,
         securityHeaders({
@@ -8290,7 +8292,7 @@ export async function createSavaletServer(
               ? "no-store"
               : "public, max-age=300",
           "Content-Security-Policy":
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'${windowIpc}; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
         }),
       );
       res.end(req.method === "HEAD" ? undefined : body);

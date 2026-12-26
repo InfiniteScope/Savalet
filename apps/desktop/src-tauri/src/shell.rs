@@ -1,5 +1,6 @@
-//! Native-only preferences and window lifecycle. The web UI is never given a
-//! bridge token, a native command channel, or a path to the settings file.
+//! Native-only preferences and window lifecycle. The web UI never receives a
+//! bridge token or a path to the settings file. macOS title bar gestures are
+//! handled separately and have no access to shell preferences.
 pub(crate) mod alerts;
 mod companion;
 pub(crate) use companion::moved;

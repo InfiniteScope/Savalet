@@ -13386,6 +13386,12 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   gap: 8px;
 }
 
+/* Reserve space for the native close, minimize and zoom buttons, including at narrow widths. */
+[data-macos-titlebar] .v2-topbar {
+  padding-left: 92px;
+  -webkit-user-select: none;
+}
+
 .v2-topbar-desktop {
   padding-right: 0;
   -webkit-app-region: drag;

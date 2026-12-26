@@ -102,6 +102,10 @@ html,
   display: none;
 }
 
+/* The main NSWindow already provides the border and close button. */
+[data-macos-titlebar] .splash-shell { border: 0; }
+[data-macos-titlebar] .splash-close { display: none; }
+
 /* 顶部无边框拖拽条与精致关闭入口 */
 .splash-topbar {
   flex: 0 0 auto;

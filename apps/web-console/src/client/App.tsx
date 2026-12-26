@@ -1236,10 +1236,12 @@ export function App() {
     settingsOpen,
   ]);
 
-  // 仅在 Tauri 桌面端同步自定义无边框窗口的最大化状态，确保双击标题栏/快捷键贴边后图标一致。
+  // The macOS host marks both documents before the first render, even while /health is pending.
+  const macTitlebar = document.documentElement.hasAttribute("data-macos-titlebar");
+  const customWindowControls = health?.desktop_host === true && !macTitlebar;
   useEffect(() => {
     // /health is public and may resolve before the local session cookie exists.
-    if (!health?.desktop_host || !authReady || !isOwner) return;
+    if (!customWindowControls || !authReady || !isOwner) return;
     let cancelled = false;
     let timer: number | null = null;
     const syncState = () => {
@@ -1260,7 +1262,7 @@ export function App() {
       window.removeEventListener("resize", onResize);
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [health?.desktop_host, authReady, isOwner]);
+  }, [customWindowControls, authReady, isOwner]);
 
   const windowActionFailed = useCallback(() => {
     showToast(language === "en" ? "Could not control the desktop window. Try again." : "窗口操作失败，请重试。", "error");
@@ -3468,7 +3470,10 @@ export function App() {
         }}
         onError={message => showToast(message, "error")}/>}
       {/* ==================== INTEGRATED ANTIGRAVITY-STYLE TOP BAR ==================== */}
-      <header className={health?.desktop_host ? "v2-topbar v2-topbar-desktop" : "v2-topbar"}>
+      <header
+        className={customWindowControls ? "v2-topbar v2-topbar-desktop" : "v2-topbar"}
+        data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+      >
         <div className="v2-topbar-left">
           <div className="v2-brand">
             <span className="v2-brand-mark" aria-hidden="true">
@@ -3566,7 +3571,7 @@ export function App() {
             <PanelIcon width={15} height={15} />
           </button>
 
-          {health?.desktop_host ? (
+          {customWindowControls ? (
             <div className="v2-win-controls" role="group" aria-label="Window controls">
               <button
                 type="button"
