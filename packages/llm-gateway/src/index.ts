@@ -13,6 +13,13 @@ export interface PromptEnvelope {
   stable_prefix: string[];
   history?: PromptHistoryMessage[];
   dynamic_suffix: string[];
+  /** Transient projection of the current step's already rendered read receipts.
+   * Never stored in conversation history. No arguments, provider IDs or reasoning. */
+  read_receipts?: {
+    summary: string;
+    block: string;
+    entries: readonly { name: string; wire: string; step: number; text: string }[];
+  };
 }
 
 export type LlmToolCall = ToolCall;
@@ -313,6 +320,61 @@ export function assembleOpenAiMessages(
   }
   result.push({ role: "user", content: user.length > 0 ? user : "（空输入）" });
   return result;
+}
+
+/** Use the tool role for a contiguous, visible set of completed reads. Keep
+ * the ordinary text transcript intact for other transports and whenever
+ * the current menu, history or available context has changed. This only
+ * changes the request encoding; none of these messages can be dispatched. */
+function projectReadReceipts(
+  envelope: PromptEnvelope,
+  turns: ReturnType<typeof assembleOpenAiMessages>,
+  tools: readonly GatewayToolSpec[],
+  codec: ToolNameCodec,
+  headroom: number,
+) {
+  const projection = envelope.read_receipts;
+  const rows = projection?.entries;
+  const question = turns.at(-3);
+  const summary = turns.at(-2);
+  if (!projection || !rows?.length || headroom <= 0 || question?.role !== "user" ||
+      summary?.role !== "assistant" || summary.content !== projection.summary) return;
+  const {block} = projection;
+  if (!block.endsWith(rows.map(row => row.text).join("\n\n"))) return;
+  const segments = envelope.dynamic_suffix.filter(part => part !== block);
+  if (segments.length !== envelope.dynamic_suffix.length - 1) return;
+  const names = new Set(tools.map(tool => tool.name));
+  const pairs = [];
+  let overhead = 0;
+  for (let i = 0; i < rows.length;) {
+    const first = i === 0;
+    const step = rows[i]!.step;
+    if (!Number.isSafeInteger(step) || step < 0 || (i && rows[i - 1]!.step >= step)) return;
+    const calls = [];
+    const replies = [];
+    do {
+      const { name, wire, text } = rows[i]!;
+      if (!text || !names.has(name) || codec.toWire(name) !== wire) return;
+      // Fresh request-scoped IDs also cover providers that repeat IDs across batches.
+      const id = "svr" + String(++i).padStart(6, "0");
+      calls.push({ id, type: "function", function: { name: wire, arguments: "{}" } });
+      replies.push({ role: "tool", tool_call_id: id, content: text });
+    } while (rows[i]?.step === step);
+    const assistant = { role: "assistant", content: first ? summary.content : null, tool_calls: calls };
+    // The content is already accounted for in the ordinary envelope. Reserve
+    // only the extra protocol scaffolding, never shrink a menu or a step budget.
+    overhead += estimateTokens(JSON.stringify(calls)) + 32 * (1 + replies.length);
+    pairs.push(assistant, ...replies);
+  }
+  const note = "以下已执行的工具调用仅保留名称和结果，参数已省略。";
+  overhead += estimateTokens(note);
+  if (overhead > headroom) return;
+  return {
+    overhead,
+    messages: [...turns.slice(0, -3),
+      { role: "user", content: [question.content, ...segments, note].filter(Boolean).join("\n\n") },
+      ...pairs],
+  };
 }
 
 /** 粗略但保守的 Token 估算：英文约 4 字符 / Token，CJK 约 1.5 字符 / Token。 */
@@ -1044,6 +1106,18 @@ export class OpenAiCompatibleGateway implements LlmGateway {
     }
     const toolCodec = createToolNameCodec(options.tools);
     if (Array.isArray(options.tools) && options.tools.length > 0) {
+      // Reasoning and signed thought protocols may require the original
+      // provider state. Do not reconstruct or return it.
+      if (envelope.read_receipts && !options.images?.length &&
+          !this.config.model_capabilities?.[model]?.reasoning &&
+          !/deepseek|gemini|claude|anthropic|generativelanguage\.googleapis/i.test(model + " " + this.endpoint)) {
+        const projection = projectReadReceipts(envelope, turns, options.tools, toolCodec,
+          budget.max_input_tokens - estimate.input_tokens);
+        if (projection) {
+          requestBody.messages = projection.messages;
+          estimate.input_tokens += projection.overhead;
+        }
+      }
       requestBody.tools = options.tools.map((tool) => ({
         type: "function",
         function: {

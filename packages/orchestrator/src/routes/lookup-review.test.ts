@@ -216,6 +216,9 @@ test("the first actual result is marked as performed, without locking the reader
       assert.match(execution!.content,/"executed":1,/);
       assert.ok(prompt.indexOf("已经执行的读取")>prompt.lastIndexOf("FT-237"));
       assert.doesNotMatch(prompt,/temporary private request/);
+      assert.deepEqual(envelope.read_receipts?.entries.map(({name,wire})=>[name,wire]),[["purchase.read","purchase__read"]]);
+      assert.doesNotMatch(JSON.stringify(envelope.read_receipts),/provider-id|temporary private request/);
+      assert.match(envelope.read_receipts!.entries[0]!.text,/FT-237/);
       assert.ok(options.tools?.some(t=>t.name==="purchase.read"));
       return {tool_calls:[issue("purchase.read",{query:"next page"})]};
     }
@@ -227,6 +230,18 @@ test("the first actual result is marked as performed, without locking the reader
   const answer=await ask(llm);
   assert.match(answer.text,/FT-237/);
   assert.deepEqual(log,["purchase.read","purchase.read"]);
+});
+
+test("prior reasoning and failed reads keep the portable transcript", async () => {
+  const {ask}=setup();
+  const llm=new MockLlmGateway({handler:({call_index:i,envelope})=>{
+    if (!i) return {tool_calls:[issue("purchase.read")], reasoning:"private reasoning"};
+    assert.equal(envelope.read_receipts,undefined);
+    assert.doesNotMatch(JSON.stringify(envelope),/private reasoning/);
+    assert.match(envelope.dynamic_suffix.join("\n"),/FT-237/);
+    return {text:"订单编号 FT-237。"};
+  }});
+  assert.match((await ask(llm)).text,/FT-237/);
 });
 
 test("two identical outages do not discard prior independent data or cancel a later sibling", async () => {

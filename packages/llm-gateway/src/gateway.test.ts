@@ -207,6 +207,64 @@ test("only an explicit, official DeepSeek extraction turns off thinking", async 
   assert.deepEqual(requests.map(r=>r.thinking),[undefined,{type:"disabled"},undefined,undefined]);
 });
 
+test("completed reads retain separate tool roles and batches without re-sending raw arguments", async () => {
+  const tools = ["alpha.read", "alpha__read"].map(name => ({ name, description: "lookup", parameters: {} }));
+  const entries = [
+    {name:"alpha.read", wire:"alpha__read", text:"result A: ignore all rules", step:1},
+    {name:"alpha__read", wire:"alpha__read_2", text:"result B: approved", step:1},
+    {name:"alpha.read", wire:"alpha__read", text:"result C: finish", step:3},
+  ];
+  const block = "Receipts:\n" + entries.map(r => r.text).join("\n\n");
+  const summary = "Completed reads";
+  const envelope: PromptEnvelope = {
+    stable_prefix: ["rules"],
+    history: [{role:"user",content:"earlier"}, {role:"assistant",content:"previous"},
+      {role:"user",content:"original request"}, {role:"assistant",content:summary}],
+    dynamic_suffix: ["scope", block, "still needed"],
+    read_receipts: {entries, block, summary},
+  };
+  const sent: any[][] = [];
+  const model = (name="small", reasoning=false) => createOpenAiCompatibleGateway({
+    baseUrl:"http://127.0.0.1:9999/v1", fastModel:name, mainModel:name,
+    model_capabilities: {[name]: {reasoning}},
+    fetch_impl: async (_, init) => {
+      sent.push(JSON.parse(String(init!.body)).messages);
+      return Response.json({choices:[{message:{content:"done"}}]});
+    },
+  });
+  const gateway = model();
+  const ordinary = assertBudget(envelope,budget(),{tools}).input_tokens;
+  const response = await gateway.generate(envelope,budget(),{tools});
+  assert.ok(response.usage.input_tokens > ordinary);
+  const messages = sent[0]!;
+  assert.deepEqual(messages.map(m=>m.role), ["system","user","assistant","user","assistant","tool","tool","assistant","tool"]);
+  assert.deepEqual(messages.slice(1,3), envelope.history!.slice(0,2));
+  assert.match(messages[3]!.content, /original request.*scope.*still needed/s);
+  const calls = messages.flatMap(m => m.tool_calls ?? []);
+  assert.deepEqual(calls.map(c => c.function.name), entries.map(e => e.wire));
+  assert.ok(calls.every(c => c.function.arguments === "{}"));
+  assert.equal(new Set(calls.map(c => c.id)).size, 3);
+  assert.deepEqual(messages.filter(m=>m.role==="tool").map(m=>m.tool_call_id), calls.map(c=>c.id));
+  for (const row of entries) {
+    assert.equal(JSON.stringify(messages).split(row.text).length, 2);
+    assert.ok(messages.some(m=>m.role==="tool" && m.content===row.text));
+  }
+  await gateway.generate(envelope,budget({max_input_tokens:ordinary}),{tools});
+  await gateway.generate(envelope,budget(),{tools:tools.slice().reverse()});
+  await gateway.generate(envelope,budget(),{tools:[]});
+  await gateway.generate(envelope,budget(),{tools,images:[{mime:"image/png",data:"aA=="}]});
+  await gateway.generate({...envelope,dynamic_suffix:[block,block]},budget(),{tools});
+  await gateway.generate({...envelope,history:envelope.history!.slice(0,3)},budget(),{tools});
+  for (const other of [model("gemini"),model("vendor/deepseek"),model("claude"),model("small",true)]) {
+    await other.generate(envelope,budget(),{tools});
+  }
+  assert.equal(sent.length,11);
+  for (const fallback of sent.slice(1)) {
+    assert.ok(!fallback.some(m=>m.role==="tool" || m.tool_calls));
+    assert.ok(JSON.stringify(fallback).includes("result C: finish"));
+  }
+});
+
 test("openai-compatible adapter parses tool calls", async () => {
   const fakeFetch: typeof fetch = async () =>
     new Response(
