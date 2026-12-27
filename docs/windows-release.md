@@ -21,8 +21,8 @@
 打开[官网 Windows 下载区](https://savalet.infinitescope.site/#windows)，点击「下载 Windows x64」。也可进入 [GitHub Releases](https://github.com/InfiniteScope/Savalet/releases)，展开目标版本下的 **Assets**，选择以 `_x64-setup.exe` 结尾的安装包。旁边的 `.sig` 是签名文件，`latest.json` 是更新清单。
 
 1. 在「设置 → 存储与数据」创建备份，另行保留知识库原文件。保存工作，从托盘退出 Savalet。
-2. 若旧版提示下载或签名校验失败，请丢弃那次下载的文件，重新从上面的入口下载。以 0.2.4 为例，下载 [Windows x64 安装包](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.4/Savalet_0.2.4_x64-setup.exe)和同版本的 [SHA256SUMS](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.4/SHA256SUMS)。
-3. 在下载目录打开 PowerShell，运行 `Get-FileHash .\Savalet_0.2.4_x64-setup.exe -Algorithm SHA256`。核对同名文件的哈希，忽略大小写。如有不符，请停止安装。
+2. 若旧版提示下载或签名校验失败，请丢弃那次下载的文件，重新从上面的入口下载。以 0.2.5 为例，下载 [Windows x64 安装包](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.5/Savalet_0.2.5_x64-setup.exe)和同版本的 [SHA256SUMS](https://github.com/InfiniteScope/Savalet/releases/download/v0.2.5/SHA256SUMS)。
+3. 在下载目录打开 PowerShell，运行 `Get-FileHash .\Savalet_0.2.5_x64-setup.exe -Algorithm SHA256`。核对同名文件的哈希，忽略大小写。如有不符，请停止安装。
 4. 校验一致后，运行 EXE 覆盖安装，保留原有数据。重新打开后核对版本、历史对话和偏好。
 
 0.2.0 Beta 只检查正式版。0.2.1 和 0.2.2 Beta 优先读取[测试版清单](../updates/windows-beta.json)，读取失败时只能回退到正式版入口。旧版把网络中断、下载失败和验签失败合并提示。刚发布时，如果还读到缓存的清单，可以稍后手动检查或直接使用官网下载区。
@@ -84,10 +84,11 @@ pnpm package:windows -Notes "本次版本的更新说明"
 4. 先确认发布页附件可匿名访问，核对上传的文件摘要和本地签名。随即将同批次的 `release/latest.json` 原样复制到 `updates/windows-beta.json` 并提交到主分支。正式版高于当前测试版时也要同步该文件。检查[测试版清单](https://raw.githubusercontent.com/InfiniteScope/Savalet/main/updates/windows-beta.json)和适用的[正式版清单](https://github.com/InfiniteScope/Savalet/releases/latest/download/latest.json)。使用上一版检查、下载、确认重启，并核对配置与索引。
 5. 如需修正已发布内容，递增版本并重新签名。客户端限制下载地址，验证签名和版本，拒绝降级。不要重复使用已发布版本号。
 
-下载与验签可以独立复测。下面的 Windows 测试使用当前源码和模拟的起始版本，访问线上清单并下载一次安装包到内存，还会检查截断文件和错误版本是否被拒绝。它不会启动安装程序。请在本地清单与主分支同步后执行。
+下载与验签可以独立复测。下面的 Windows 测试使用当前源码和模拟的起始版本，访问线上清单并下载一次安装包到内存，还会检查截断文件和错误版本是否被拒绝。它不会启动安装程序。请在本地清单与主分支同步后执行。测试程序编译时会嵌入清单，复制文件可能保留打包时的旧时间戳。先刷新清单的修改时间，避免 Cargo 复用嵌入上一版清单的测试程序。
 
 ```powershell
-$env:SAVALET_TEST_FROM = "0.2.1"
+(Get-Item -LiteralPath updates/windows-beta.json).LastWriteTimeUtc = [DateTime]::UtcNow
+$env:SAVALET_TEST_FROM = "0.2.4"
 cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features packaged --lib verify_live_beta_without_installing -- --ignored --nocapture
 ```
 

@@ -9,7 +9,7 @@
 | 项目决定、经验与跨会话复用 | [使用示例与边界](discovery.md#experience) · [筛选与实测](../eval/runners/reports/transfer-2026-12-14.md) | [经验提炼](../packages/profile-user/src/lessons.ts) · [任务意图](../packages/profile-user/src/practice.ts) |
 | 画像来源、任务偏好、接入效果 | [日常学习](discovery.md#对话里怎样学到偏好) · [画像与作用域](init/architecture.md) · [个性化评测](../eval/README.md#personalization) | [共享筛选规则](../packages/profile-user/src/task-profile.ts) · [对照结果](../eval/runners/reports/personalization-2026-12-13.md) |
 | 从对话中学习、拒用与本轮偏好 | [草稿与证据](preference-learning.md) · [偏好匹配与冲突](preference-selection.md) | [学习回归](../packages/profile-user/src/preference-learning.test.ts) · [选择回归](../packages/profile-user/src/preference-selection.test.ts) |
-| Work 长任务、逐项确认与断点 | [使用与恢复](usage-and-deploy.md#任务中断后怎样继续) · [执行预算与交付核验](work-reliability.md) | [任务日志](../apps/server/src/work-journal.ts) · [任务栏](../apps/web-console/src/client/components/WorkTaskBar.tsx) · [0.3 候选验收记录](../eval/runners/reports/candidate-2026-12-26.md) |
+| Work 长任务、逐项确认与断点 | [使用与恢复](usage-and-deploy.md#任务中断后怎样继续) · [执行预算与交付核验](work-reliability.md) | [任务日志](../apps/server/src/work-journal.ts) · [任务栏](../apps/web-console/src/client/components/WorkTaskBar.tsx) · [发布前验收记录](../eval/runners/reports/candidate-2026-12-26.md) |
 | 安装、端口、配置、公开部署 | [运行指南](usage-and-deploy.md) | [启动器](../scripts/start-local.mjs) · [配置解析](../apps/server/src/config.ts) |
 | 轻量常驻、终端查询、工作台唤醒 | [独立核心](core.md) · [接口](init/interface-contracts.md#core-v1) | [Rust Core](../crates/savaletd/src/core.rs) · [Windows 实测](../eval/runners/reports/core-2026-12-18.md) |
 | 0.2 桌面体验与公测 | [发布与验收记录](desktop-beta.md) · [桌面平台指南](desktop-platforms.md) · [官网与下载](../apps/site/README.md) | 托盘、浮窗、引导、主题页、macOS、Linux 与移动端计划 |

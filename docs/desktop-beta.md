@@ -1,5 +1,22 @@
 # 0.2 桌面体验与公测记录
 
+## 0.2.5 Beta
+
+[下载 Savalet 0.2.5 Beta 并查看完整更新日志](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.5)。升级前请在「设置 → 存储与数据」创建备份，另行保留资料原件。Windows 0.2.1 至 0.2.4 Beta 可在「设置 → 关于」检查更新，也可[手动下载](windows-release.md#手动下载或升级)。macOS 使用[临时签名](desktop-platforms.md#构建与分发)，尚未公证。
+
+- [终端版 Work](cli.md)支持交互式 TUI、发起任务和断点续做。可选的[外部 Agent 咨询](agent-bridge.md)需单独配置和逐次确认。
+- [长任务](work-reliability.md)区分参考资料、待修改项与新文件，保留逐项核验结果。自动模式可在连续取得进展时追加步骤，可能增加模型费用。
+- [偏好学习](preference-learning.md)改进对多次选择、间接表达和改口的识别。用户审核后，[偏好匹配](preference-selection.md)可用本机向量模型辅助处理同义表达和简短追问。
+- 在「设置 → 跨端接入」或终端运行 [MCP 自检](agent-connections.md#检查本机-mcp)。修复部分简报请求失败、Windows 模型设置保存遇到短暂占用及 macOS 窗口拖动问题。
+
+### 0.2.5 发布验收
+
+- 发行标签指向 `5fc6110`。[Apple Silicon](https://github.com/InfiniteScope/Savalet/actions/runs/52060616133)、[Intel Mac](https://github.com/InfiniteScope/Savalet/actions/runs/52060610196) 和 [Ubuntu 两种架构](https://github.com/InfiniteScope/Savalet/actions/runs/52060620343)均在原生环境中完成构建、提取、启动与退出。另查验两个 DEB 的版本、架构和可执行权限。
+- Windows x64 安装包通过更新签名验证。用打包运行时在隔离目录及含中文、空格的独立路径下运行 CLI、TUI 和 MCP。工作台运行中和退出后均能查到临时笔记，8 次自检通过。未覆盖安装或重启用户程序。
+- 类型检查通过，TypeScript 测试通过 1,760 项，Windows 文件符号链接权限不足跳过 1 项。Rust 工作区通过 127 项，桌面宿主通过 35 项，未触发 4 项真实桌面通知。Edge 中英文、明暗主题的重启、操作确认、断点续做和 MCP 自检界面通过。界面故障场景使用模拟响应。
+- 核对 GitHub 12 个附件的长度与 SHA-256。匿名请求五个安装包开头 4 KiB，与本地逐一比对，另七个附件比对全文。官网 1440 和 402 像素宽度下的五个下载入口、发布页链接及校验指引通过检查。
+- Windows 更新器源码、依赖版本及公钥与 0.2.4 一致。测试宿主模拟 0.2.4，从真实 Beta 通道完整下载 42,869,283 字节并验签，拒绝截断文件和版本不符的更新。模拟 0.2.5 时正确报告已是最新版。主地址和备用地址与发布附件的 JSON 字段完全相同，仓库把 10 处 CRLF 换行转换为 LF。
+
 ## 0.2.4 Beta
 
 [Savalet 0.2.4 Beta 与完整更新日志](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.4)提供 Windows x64、macOS Apple Silicon 和 Intel、Ubuntu 24.04 x64 和 ARM64 安装包。升级前建议到「设置 → 存储与数据」创建备份，另行保留原文件。Windows 0.2.1 至 0.2.3 Beta 可在「设置 → 关于」检查更新，遇到连接或校验问题请按[手动升级说明](windows-release.md#手动下载或升级)核对安装包。macOS 仍使用[临时签名](desktop-platforms.md#构建与分发)。
