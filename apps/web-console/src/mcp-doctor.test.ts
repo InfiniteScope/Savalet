@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { checkLocalMcp } from "./client/lib/api.ts";
-import { mcpCheckText, mcpCheckUnavailable, readMcpCheck } from "./client/lib/mcp-doctor.ts";
+import { changedMcp, connectionNextStep, mcpCheckText, mcpCheckUnavailable, readMcpCheck } from "./client/lib/mcp-doctor.ts";
+import type { AgentInstallApplyResponse, AppliedFileChange } from "./client/lib/types.ts";
 import { settingsDestinations } from "./client/lib/settings-search.ts";
 
 test("MCP checks send no client settings and distinguish denied, failed, and successful runs", async t => {
@@ -63,6 +64,25 @@ test("MCP check distinguishes reconnected sessions from an ordinary search failu
   assert.match(mcpCheckText(reading("SQLITE_BUSY"), false), /索引正忙/);
   assert.match(mcpCheckText(mcpCheckUnavailable(429), true), /Too many requests/);
   assert.doesNotMatch(mcpCheckText(reading("TOOL_EXECUTION_FAILED"), false), /重启|重新连接/);
+  assert.match(mcpCheckText(reading("AUTH_REQUIRED"), true), /new process/);
+  assert.doesNotMatch(mcpCheckText(mcpCheckUnavailable(403), false), /检查新进程/);
+});
+
+test("reconnection guidance follows changes actually saved, including partial DSH and preference updates", () => {
+  const item = (component: AppliedFileChange["component"], action: AppliedFileChange["action"]): AppliedFileChange =>
+    ({ agent_id:"codex", agent_name:"Codex", component, action, target_path:"synthetic" });
+  const result = (...applied: AppliedFileChange[]): AgentInstallApplyResponse =>
+    ({ applied, agents:[], summary:{ succeeded:1, failed:1, unchanged:0, backups_created:1 } });
+  assert.equal(changedMcp(result(item("skill","create"), item("mcp","error")), true), false);
+  assert.equal(changedMcp(result(item("skill","error"), item("mcp","remove")), true), true);
+  assert.equal(changedMcp(result(item("prefs","update"), item("mcp","unchanged")), true), true);
+  assert.equal(changedMcp(result(item("patch","update")), false), false);
+  assert.equal(changedMcp(result(item("patch","merge")), true), true);
+  assert.equal(changedMcp(result(item("prefs","unchanged")), true), false);
+  assert.match(connectionNextStep(false, false), /重新连接.*退出/);
+  assert.match(connectionNextStep(false, true), /Reconnect.*quit/);
+  assert.match(connectionNextStep(true, false), /断开旧.*移除/);
+  assert.doesNotMatch(connectionNextStep(true, true), /reconnect/i);
 });
 
 test("settings search offers MCP diagnosis only to the local manager", () => {

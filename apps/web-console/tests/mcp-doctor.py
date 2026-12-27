@@ -17,6 +17,10 @@ def check(browser, lang, theme, width):
             browser.new_context(color_scheme=theme, viewport={"width": width, "height": 880}, service_workers="block") as ctx:
         doctor = origin + "/api/admin/agents/doctor"
         detect = origin + "/api/admin/agents/detect"
+        apply = origin + "/api/admin/agents/apply"
+        config = Path(home, ".codex", "config.toml")
+        config.parent.mkdir(exist_ok=True)
+        config.write_text("# synthetic\n", encoding="utf8")
 
         def intercept(route):
             req = route.request
@@ -38,7 +42,8 @@ def check(browser, lang, theme, width):
         page = ctx.new_page()
         page.set_default_timeout(6500)
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" and "403" not in msg.text else None)
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" and "403" not in msg.text
+                and not ("409" in msg.text and msg.location.get("url") == apply) else None)
         page.add_init_script(f"localStorage.setItem('savalet.theme','{theme}');localStorage.setItem('savalet.lang','{lang}');"
                              "window.violations=[];document.addEventListener('securitypolicyviolation',e=>violations.push(e.violatedDirective));")
 
@@ -102,6 +107,8 @@ def check(browser, lang, theme, width):
         requests[-1].fulfill(json=dict(ok=True, stage="ready", code="OK", duration_ms=154))
         expect(status).to_contain_text(t("自检通过", "check passed"))
         expect(status).to_contain_text("154 ms")
+        expect(status).to_contain_text(t("仅检查新进程", "Only a new process"))
+        expect(status).to_contain_text(t("重新连接", "reconnect"))
         start(4)
         page.keyboard.press("Escape")
         expect(button).to_have_count(0)
@@ -109,12 +116,73 @@ def check(browser, lang, theme, width):
         expect(status).to_contain_text(idle)
         requests[-1].fulfill(json=dict(ok=True, stage="ready", code="OK", duration_ms=45))
         expect(status).to_contain_text(idle)
+
+        # Exercise the installation API in this isolated home. Keep the
+        # external client stopped and delay only the independent doctor.
+        wizard = page.locator(".v2-wizard-card")
+        pick = lambda zh, en: wizard.get_by_role("button", name=t(zh, en), exact=True)
+        read = pick("只读偏好", "Read-only preferences")
+        remove = pick("断开偏好", "Disconnect preferences")
+        preview = pick("预览变更", "Preview changes")
+        client = wizard.locator(".v2-wizard-agent-card").filter(has_text="Codex")
+        result = wizard.locator(".v2-wizard-result")
+        warning = wizard.get_by_text(t("旧连接可能沿用原授权", "Existing connections may keep"))
+
+        def choose(tab, reducing=False):
+            tab.click()
+            expect(scan).to_be_enabled()
+            if not client.count():
+                wizard.locator(".v2-agent-expand").click()
+            client.click()
+            if reducing:
+                expect(warning).to_be_visible()
+            else:
+                expect(warning).to_have_count(0)
+            preview.click()
+            expect(wizard.locator(".v2-wizard-preview")).to_be_visible()
+
+        choose(read)
+        remove.press("Enter")
+        assert config.read_text(encoding="utf8") == "# synthetic\n"
+        choose(pick("偏好建议", "Preference suggestions"))
+        connect = pick("确认开启偏好建议", "Enable suggestions")
+        config.write_text("# changed\n", encoding="utf8")
+        with page.expect_response(apply) as attempt:
+            connect.click()
+        assert attempt.value.status == 409
+        expect(wizard.locator('[role="alert"]')).to_be_visible()
+        assert config.read_text(encoding="utf8") == "# changed\n"
+        preview.click()
+        expect(connect).to_be_enabled()
+        start(5)
+        connect.click()
+        expect(result).to_contain_text(t("重新连接 Savalet MCP", "Reconnect Savalet MCP"))
+        assert "--feedback-client=" in config.read_text(encoding="utf8")
+        expect(status).to_contain_text(idle)
+        requests[-1].fulfill(json=dict(ok=True, stage="ready", code="OK", duration_ms=59))
+        expect(status).to_contain_text(idle)
+        choose(read, reducing=True)
+        pick("一键接入", "Connect").press("Enter")
+        expect(result).to_contain_text(t("重新连接 Savalet MCP", "Reconnect Savalet MCP"))
+        assert "--preferences-only" in config.read_text(encoding="utf8")
+        assert "--feedback-client=" not in config.read_text(encoding="utf8")
+        page.keyboard.press("Escape")
+        show()
+        remove.click()
+        client.click()
+        expect(warning).to_be_visible()
+        preview.click()
+        pick("断开所选服务", "Disconnect selected services").press("Enter")
+        expect(result).to_contain_text(t("确认已移除", "verify the removed services"))
+        assert config.read_text(encoding="utf8").strip() == "# changed"
+        for node in [result, status]:
+            assert node.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
         assert not page.evaluate("violations")
         local = False
         load()
         expect(button).to_have_count(0)
         expect(scan).to_have_count(0)
-        assert len(requests) == 4
+        assert len(requests) == 5
         assert not page.evaluate("violations") and not errors, errors
         print("PASS", lang, theme, width, flush=True)
 

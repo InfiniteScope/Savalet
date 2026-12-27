@@ -1,9 +1,31 @@
 import { parseArgs } from "node:util";
 import manifest from "../package.json" with { type: "json" };
+import type { McpCheck } from "@savalet/app-server/mcp-doctor";
 import { optionValue, terminal, type Output } from "./output.ts";
 
 export const APP_CLI_NAME = manifest.name;
 export const CLI_VERSION = manifest.version;
+
+export function formatMcpCheck(result: McpCheck, en: boolean) {
+  const scope = en ? "Only a new MCP process is checked. Existing connections are unchanged."
+    : "自检仅检查新进程，不会更新已有连接。";
+  if (result.ok) return en
+    ? `Local MCP check passed · ${result.duration_ms} ms. ${scope} After an upgrade or permission change, reconnect Savalet MCP in each affected client. If needed, save your work and fully quit and reopen the client.`
+    : `本机 MCP 自检通过 · ${result.duration_ms} ms。${scope}升级或更改授权后，请在各相关客户端重新连接 Savalet MCP。没有重连入口时，请保存工作，完全退出并重开客户端。`;
+  const hint = result.code === "MCP_RESTART_REQUIRED"
+    ? (en ? "Check the new configuration and retry. Reconnect Savalet MCP in each affected client."
+      : "请核对变更后的配置并重试，在各相关客户端重新连接 Savalet MCP。")
+    : result.code === "SQLITE_BUSY" || result.code === "RATE_LIMITED"
+    ? (en ? "Wait a moment and retry." : "请稍后重试。")
+    : result.code.startsWith("SQLITE_")
+    ? (en ? "Check the data directory and index a workspace." : "请核对数据目录，并确认知识库已建立索引。")
+    : result.code.startsWith("IPC_") || result.code === "INVALID_BASE_URL" || result.code === "AUTH_REQUIRED"
+    ? (en ? "Check the local endpoint and its authorization." : "请核对本机服务地址及对应授权。")
+    : ["ACTION_FORBIDDEN", "SCOPE_FORBIDDEN", "PATH_FORBIDDEN"].includes(result.code)
+    ? (en ? "Verify that local access is allowed for this configuration." : "请核对此配置是否允许本机访问。")
+    : (en ? "Check the installation and configuration, then retry." : "请核对本机安装及配置后重试。");
+  return `MCP · ${result.stage} · ${result.code} · ${hint} ${scope}`;
+}
 
 export class CliError extends Error {
   readonly code: string;
@@ -187,15 +209,8 @@ export async function dispatch(
     const { checkMcp } = await import("@savalet/app-server/mcp-doctor");
     const result = await checkMcp(parsed.config_path ? { ...process.env, SAVALET_CONFIG: parsed.config_path } : process.env);
     if (format === "json") io.out(JSON.stringify(result));
-    else if (result.ok) io.out((en ? "Local MCP and brief check passed" : "本机 MCP 与简报自检通过") + " · " + result.duration_ms + " ms");
-    else {
-      const hint = result.code.startsWith("SQLITE_")
-        ? (en ? "Check the data directory and index a workspace." : "请核对数据目录，并确认知识库已建立索引。")
-        : result.code.startsWith("IPC_") || result.code === "AUTH_REQUIRED"
-        ? (en ? "Check the local endpoint and its authorization." : "请核对本机服务地址及对应授权。")
-        : (en ? "Check the installation and configuration, then retry." : "请核对本机安装及配置后重试。");
-      io.err("MCP · " + result.stage + " · " + result.code + " · " + hint);
-    }
+    else if (result.ok) io.out(formatMcpCheck(result, en));
+    else io.err(formatMcpCheck(result, en));
     return result.ok ? 0 : 1;
   }
   if (lang !== undefined) {

@@ -5,7 +5,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { checkMcp } from "@savalet/app-server/mcp-doctor";
-import { dispatch } from "./dispatch.ts";
+import { dispatch, formatMcpCheck } from "./dispatch.ts";
+
+test("doctor distinguishes a new process from existing clients and advises reconnect only when appropriate", () => {
+  const ready = { ok: true, stage: "ready", code: "OK", duration_ms: 150 } as const;
+  const advice = (code: string, en = false) =>
+    formatMcpCheck({ ...ready, ok: false, stage: "search", code }, en);
+  assert.match(formatMcpCheck(ready, false), /150 ms.*仅检查新进程.*已有连接.*重新连接.*完全退出/);
+  assert.match(formatMcpCheck(ready, true), /150 ms.*new MCP process.*Existing connections.*reconnect.*fully quit/);
+  assert.match(advice("MCP_RESTART_REQUIRED"), /重新连接 Savalet MCP/);
+  assert.match(advice("MCP_RESTART_REQUIRED", true), /Reconnect Savalet MCP/);
+  assert.match(advice("SQLITE_BUSY"), /稍后重试/);
+  assert.match(advice("ACTION_FORBIDDEN", true), /local access/);
+  assert.doesNotMatch(advice("TOOL_EXECUTION_FAILED"), /重新连接|重启/);
+  assert.doesNotMatch(advice("IPC_NETWORK_ERROR", true), /reconnect|restart/i);
+});
 
 test("doctor checks real stdio and empty FTS without writing a profile, or hiding restricted access", async t => {
   const root = mkdtempSync(join(tmpdir(), "savalet 自检 #"));

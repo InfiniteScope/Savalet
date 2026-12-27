@@ -23,6 +23,20 @@
 
 自检不会改动或重启其他客户端的进程，也无法验证那些进程当前加载的代码、环境变量、权限、检索质量或所有工作区。CLI 可继承显式本机 IPC 绑定，工作台自检使用独立 stdio 配置。只收到心跳表示进程能够应答，首次读取仍需加载工具并访问索引。
 
+## 升级和权限收窄
+
+在隔离环境中，Windows 0.2.5 的常驻 stdio 进程在入口文件被替换、工作区访问范围收窄后，仍能按启动时的授权读取合成笔记。新版重新连接后会加载新的授权。新版进程若发现启动入口或相关配置变化，会在工具调用时要求重连，这时心跳仍可能正常。外部客户端单独持有的连接配置发生变化时，Savalet 进程未必能检测到。
+
+1. 收窄或撤销权限前，在每个外部客户端断开相应连接，或保存工作后完全退出客户端。升级 Savalet 前也建议这样做。
+2. 预览变更并确认写入。若有失败项，请核对相应文件并重新预览。需继续使用的服务在客户端中重新连接，已撤销的服务应保持断开。
+3. 在对应客户端确认工具列表。以一条合成笔记验证预期授权，避免把真实资料发给外部模型。独立的 `prefs` 服务和知识库工具需要分别核对。
+
+**Upgrades and reduced access**
+
+An isolated Windows test showed that a running 0.2.5 stdio process kept its original access after the launch file and workspace permissions changed. A fresh connection picked up the new permissions. Updated processes may return `MCP_RESTART_REQUIRED` on a tool call even when ping succeeds. Changes in an external client's own configuration may go undetected.
+
+Disconnect each affected service before reducing access. If needed, save your work and fully quit the external client. Apply the configuration, resolve any failed writes and reconnect only the services you still need. After an upgrade, repeat this for each client. Verify the available tools with synthetic data, checking the separate `prefs` and library connections individually. `savalet doctor --lang en` checks a new process and leaves existing connections untouched.
+
 ## 按结果处理
 
 | 观察结果 | 下一步 |

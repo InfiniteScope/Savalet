@@ -8,7 +8,7 @@ import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useScenarios } from "./ProfileScenarios.tsx";
 import { settingsMessage } from "../lib/settings-feedback.ts";
-import { mcpCheckText, type McpCheck } from "../lib/mcp-doctor.ts";
+import { changedMcp, connectionNextStep, mcpCheckText, type McpCheck } from "../lib/mcp-doctor.ts";
 import { SettingLabel } from "./SettingHelp.tsx";
 import { AgentLearning } from "./AgentLearning.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
@@ -1168,15 +1168,16 @@ function LocalMcpCheck({ en }: { en: boolean }) {
   return <>
     <button type="button" className="v2-btn-pill" disabled={running} onClick={() => void check()}
       aria-describedby="local-mcp-status"
-      title={en ? "Check local MCP startup and brief retrieval once" : "检查一次本机 MCP 启动和简报检索"}>
+      title={en ? "Test startup and retrieval in a new process. Existing clients stay connected."
+        : "用新进程检查启动和检索，不影响已有客户端连接。"}>
       <ActivityIcon width={14} height={14} />
       {running ? (en ? "Checking MCP…" : "自检中…") : failed ? (en ? "Retry MCP check" : "重试 MCP 自检")
         : (en ? "Check MCP" : "MCP 自检")}
     </button>
     <span id="local-mcp-status" className="v2-setting-desc" role="status" aria-live="polite"
       data-state={failed ? "failed" : result && !running ? "passed" : undefined}>
-      {running ? (en ? "Checking startup and brief retrieval…" : "正在检查启动和简报检索…")
-        : result ? mcpCheckText(result, en) : (en ? "Local MCP not checked" : "本机 MCP 尚未检查")}
+      {running ? (en ? "Checking startup and retrieval in a new process…" : "正在检查新进程的启动和检索…")
+        : result ? mcpCheckText(result, en) : (en ? "Local MCP not checked · New process only" : "本机 MCP 尚未检查 · 仅检查新进程")}
     </span>
   </>;
 }
@@ -1215,6 +1216,7 @@ export function InteropSettingsPanel({
   const [wizardPreviewing, setWizardPreviewing] = useState<boolean>(false);
   const [wizardApplying, setWizardApplying] = useState<boolean>(false);
   const [wizardApplied, setWizardApplied] = useState<AgentInstallApplyResponse | null>(null);
+  const [checkRevision, setCheckRevision] = useState(0);
   const showTools = feature === "tools" || feature === "disconnect";
   const removing = feature === "remove" || feature === "disconnect";
   const visible = (agent: DetectedLocalAgent) => {
@@ -1233,6 +1235,11 @@ export function InteropSettingsPanel({
     ...(feature === "disconnect" ? { disconnect: true } : {}),
   };
   const wizardBusy = wizardApplying || wizardPreviewing;
+  const reducingMcp = install.install_mcp && detectedAgents.some(agent => selectedAgents.includes(agent.id) && (
+    (feature === "disconnect" && ["installed", "outdated"].includes(agent.mcp_status)) ||
+    (feature === "remove" && agent.preferences_status === "installed") ||
+    (feature === "read" && agent.preferences_mode === "feedback")
+  ));
   const needsPreview = removing || manuallySelected || feature === "feedback";
   const canPreview = !wizardBusy && !detectingAgents && !detectionError &&
     selectedAgents.length > 0 && (install.install_skill || install.install_mcp);
@@ -1307,11 +1314,12 @@ export function InteropSettingsPanel({
         return;
       }
       const res = await applyLocalAgentInstallApi({ ...install, preview_hash: checked.preview_hash });
+      if (changedMcp(res, install.install_mcp)) setCheckRevision(value => value + 1);
       setWizardApplied(res);
       setDetectedAgents(res.agents);
       setSelectedAgents([]);
       setWizardPreview(null);
-      onNotify?.(en ? `Updated ${res.summary.succeeded} files. ${res.summary.failed ? `Failed to write ${res.summary.failed}.` : "Restart the affected clients."}` : `已更新 ${res.summary.succeeded} 个配置文件${res.summary.failed ? "，未写入 " + res.summary.failed + " 个" : "，请重启对应客户端"}`);
+      onNotify?.(en ? `Updated ${res.summary.succeeded} files.${res.summary.failed ? ` Failed to write ${res.summary.failed}.` : ""}` : `已更新 ${res.summary.succeeded} 个配置文件${res.summary.failed ? "，未写入 " + res.summary.failed + " 个" : ""}`);
     } catch (err) {
       setWizardPreview(null);
       setWizardError(err instanceof ApiError && err.detail ? settingsMessage(err.detail, en)
@@ -1426,7 +1434,7 @@ export function InteropSettingsPanel({
                 <RefreshIcon width={13} height={13} />
                 <span>{detectingAgents ? en ? "Scanning…" : "扫描中…" : en ? "Scan again" : "重新扫描"}</span>
               </button>
-              <LocalMcpCheck en={en} />
+              <LocalMcpCheck key={checkRevision} en={en} />
             </div>
           </div>
 
@@ -1518,6 +1526,10 @@ export function InteropSettingsPanel({
             <p className="v2-setting-desc">{en ? "CodeBuddy IDE and CLI share a skills folder. Some versions also share an MCP file. Check the paths in the preview." : "CodeBuddy IDE 与 CLI 共用技能目录。部分版本也共用 MCP 文件，建议预览确认路径。"}</p>}
           {!showTools && selectedAgents.some(id => detectedAgents.some(a => a.id === id && a.mcp_status === "installed")) &&
             <p className="v2-setting-desc">{en ? "Existing library tools can still search files and submit drafts. For preferences alone, disconnect tools and skills separately." : "已有的知识库工具仍可查询资料与提交草稿。仅需偏好服务时，请另行断开工具与技能。"}</p>}
+          {reducingMcp &&
+            <p className="v2-setting-desc">{en
+              ? "Existing connections may keep their previous permissions. Before reducing access, disconnect Savalet MCP in the selected clients or fully quit those clients."
+              : "旧连接可能沿用原授权。收窄权限前，请先在所选客户端中断开 Savalet MCP，或完全退出这些客户端。"}</p>}
           <div className="v2-wizard-controls">
             {showTools ? <div className="v2-wizard-checks">
               <label className="v2-wizard-opt">
@@ -1605,8 +1617,12 @@ export function InteropSettingsPanel({
             <div className="v2-wizard-result" role="status">
               <strong>
                 {en ? `Updated ${wizardApplied.summary.succeeded} files and created ${wizardApplied.summary.backups_created} backups` : `已更新 ${wizardApplied.summary.succeeded} 个文件，已备份 ${wizardApplied.summary.backups_created} 份`}
-                {wizardApplied.summary.failed > 0 ? en ? ` · Failed to write ${wizardApplied.summary.failed}.` : `，未写入 ${wizardApplied.summary.failed} 项` : en ? ". Restart the client to check the connection." : "。请重启客户端检查连接。"}
+                {wizardApplied.summary.failed > 0 && (en ? ` · Failed to write ${wizardApplied.summary.failed}.` : `，未写入 ${wizardApplied.summary.failed} 项`)}
               </strong>
+              {wizardApplied.summary.succeeded > 0 && <p className="v2-setting-desc">
+                {changedMcp(wizardApplied, install.install_mcp) ? connectionNextStep(removing, en)
+                  : en ? "Reload skills in the updated clients or restart them." : "请在配置已更新的客户端重新加载技能，或重启客户端。"}
+              </p>}
               {feature === "feedback" && wizardApplied.summary.succeeded > 0 && <p className="v2-setting-desc">
                 {en ? "Review the original quotes in Profile → Suggestions. To stop new suggestions, switch that client to read-only preferences." : "在「用户画像 → 待审建议」核对原话并采纳。想停止接收建议，可将对应客户端切回「只读偏好」。"}
               </p>}

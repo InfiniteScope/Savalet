@@ -1,3 +1,5 @@
+import type { AgentInstallApplyResponse } from "./types.ts";
+
 const stages = {
   startup: ["启动", "Startup"],
   initialize: ["初始化", "Initialization"],
@@ -16,8 +18,8 @@ const advice = {
   access: ["请核对本机知识库的访问授权。", "Check access to the local library."],
   owner: ["请使用本机主人账户重新登录。", "Sign in as the local owner."],
   service: ["请检查本机服务和连接设置。", "Check the local service and connection settings."],
-  reconnect: ["请核对更新或配置变更，然后在外部客户端重新连接 Savalet MCP。",
-    "Check for an update or configuration change, then reconnect Savalet MCP in the external client."],
+  reconnect: ["请核对变更后的配置并重试，在相关客户端重新连接 Savalet MCP。",
+    "Check the new configuration and retry, then reconnect Savalet MCP in the affected clients."],
   busy: ["索引正忙，请稍后重试。", "The index is busy. Try again shortly."],
   rate: ["请求过于频繁，请稍后重试。", "Too many requests. Try again shortly."],
   size: ["返回内容过大，请缩小查询范围。", "The result is too large. Narrow your query."],
@@ -68,9 +70,26 @@ export function mcpCheckUnavailable(status: number): Failure {
 
 export function mcpCheckText(result: McpCheck, en: boolean) {
   if (result.ok) return en
-    ? `Local MCP check passed · ${result.duration} ms. This tests a new process. If your agent still fails, reconnect Savalet MCP there.`
-    : `本机 MCP 自检通过 · ${result.duration} ms。仅检查新进程。若外部 Agent 仍报错，请在该客户端重新连接 Savalet MCP。`;
+    ? `Local MCP check passed · ${result.duration} ms. Only a new process was tested. After updates, permission changes or persistent errors, reconnect Savalet MCP in the affected clients.`
+    : `本机 MCP 自检通过 · ${result.duration} ms。仅检查新进程。升级、更改授权后或仍有报错时，请在相关客户端重新连接 Savalet MCP。`;
   const stage = stages[result.stage];
   const hint = advice[result.hint];
-  return en ? `${stage[1]} failed (${result.code}). ${hint[1]}` : `${stage[0]}失败（${result.code}）。${hint[0]}`;
+  const scope = result.stage === "request" ? "" : en ? " This check only tests a new process." : "仅检查新进程。";
+  return (en ? `${stage[1]} failed (${result.code}). ${hint[1]}` : `${stage[0]}失败（${result.code}）。${hint[0]}`) + scope;
+}
+
+// A DSH patch can carry only a skill. Check the requested components as
+// well as the files actually changed, including partial success.
+export function changedMcp(result: AgentInstallApplyResponse, requested: boolean) {
+  return result.applied.some(item => item.action !== "unchanged" && item.action !== "error" &&
+    (item.component === "mcp" || item.component === "prefs" || (item.component === "patch" && requested)));
+}
+
+export function connectionNextStep(removing: boolean, en: boolean) {
+  if (removing) return en
+    ? "Close any old Savalet MCP connections in the updated clients. Fully quit and reopen those clients if needed, then verify the removed services are gone."
+    : "请在配置已更新的客户端断开旧的 Savalet MCP 连接。必要时完全退出并重开客户端，确认已移除的服务不再可用。";
+  return en
+    ? "Reconnect Savalet MCP in each updated client to load the new permissions. If needed, save your work and fully quit and reopen the client."
+    : "请在配置已更新的客户端重新连接 Savalet MCP，让新授权生效。没有重连入口时，请保存工作，完全退出并重开客户端。";
 }

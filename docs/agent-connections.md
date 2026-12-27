@@ -9,6 +9,18 @@
 - **知识库与工具**默认同时安装技能并配置本机 MCP。技能告诉 Agent 何时参考过去的资料和偏好，MCP 提供实际工具。只希望使用其中一项时可取消另一个勾选。
 - 只对信任的客户端开启。使用远程模型时，客户端可能把查询结果发给模型服务。偶尔分享时可以改用「导出简报」，先看内容再决定是否发送。
 
+## 更改授权或升级后
+
+**收窄或撤销权限前，先断开旧连接。** 旧版客户端进程可能继续沿用原授权。请在每个受影响的外部客户端断开对应的 Savalet MCP 服务。没有断开入口时，先保存工作，再完全退出客户端。只关闭聊天窗口可能保留后台连接。
+
+预览并应用配置后，重新连接仍需使用的服务。若移除了服务，请确认它已从客户端消失。部分配置写入失败时，先修复失败项，再重新预览。升级 Savalet 后也要重新连接各客户端，特别是 DSH 桌面端和 Headless 等独立运行的实例。
+
+**After updates or permission changes**
+
+Before reducing or revoking access, disconnect the affected Savalet MCP services in each external client. Older processes may keep their original permissions. If there is no disconnect option, save your work and fully quit the client. Closing a chat may leave the process running.
+
+Preview and apply the change. Reconnect only the services you still need and verify that removed services are gone. If a file could not be updated, resolve the conflict and preview again. Reconnect after upgrading Savalet, including separate instances such as DSH Desktop and Headless.
+
 ## 本机知识库查询
 
 已授权本机知识库接入时，CLI 的 `brief`、`outline`、`slice` 和 stdio MCP 的简报、检索、大纲、切片默认只读本机已建索引。工作台开着或关闭时都可以查询。新文件或刚修改的内容要等索引更新后才能查到。CLI 添加 `--format json` 可查看 `backend_mode`，本机索引显示 `sqlite_readonly`。
@@ -21,7 +33,9 @@
 
 打开「设置 → 跨端接入 → 本机接入」，点「重新扫描」旁的「MCP 自检」。也可以在终端运行 `savalet doctor`，从源码运行时用 `node apps/cli/src/main.ts doctor --format json`。每次点击只检查一次，不常驻、不调用模型、不读取画像。自检新建独立的 stdio 服务，验证初始化、心跳、工具发现、关键词简报、证据检索和正常退出。两次读取使用同一随机词，空结果也能通过。12 秒内未完成会中止探测。
 
-如果自检通过但外部 Agent 仍报错，客户端可能复用了升级前的连接。先在客户端断开并重新连接 Savalet MCP，再分别测试简报和证据检索。更详细的步骤见[诊断外部 Agent 的 MCP 连接](mcp-reliability.md)。
+自检只验证新进程，不检查、重启或更新已有连接。如果自检通过但外部 Agent 仍报错，先在客户端断开并重新连接 Savalet MCP，再分别测试简报和证据检索。更详细的步骤见[诊断外部 Agent 的 MCP 连接](mcp-reliability.md)。
+
+Run `savalet doctor --lang en` to check a new local MCP process. The check leaves existing connections untouched. If the client still reports errors, reconnect Savalet MCP there and try both `savalet_brief` and `savalet_search_evidence` on that connection.
 
 命令退出码 0 表示通过，1 表示检查失败，2 表示参数错误。JSON 只含 `ok`、`stage`、`code`、`duration_ms`。界面检查工作台对应的本机索引。终端可用 `--config PATH` 指定配置，显式绑定 IPC 时沿用该绑定。
 
