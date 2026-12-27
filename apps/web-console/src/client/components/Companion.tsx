@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import type { DesktopShellEvent, DesktopShellRequest, DesktopShellState, DesktopTarget } from "@savalet/contracts/desktop-shell";
 import { ApiError, bootstrapAuth, desktopShell, fetchHealth, streamChat } from "../lib/api.ts";
 import { completionAlert } from "../lib/completion-alert.ts";
-import { replyCompleted } from "../lib/work-status.ts";
+import { replyCompleted, sessionBusy, sessionBusyMessage } from "../lib/work-status.ts";
 import type { CaptureItem } from "../lib/companion.ts";
 import { CAPTURE_LIMIT, companionRestoreHint, replyNote, signalWorkbench } from "../lib/companion.ts";
 import { applyFontScale, applyTheme, resolveInitialFontScale } from "../lib/theme.ts";
@@ -107,7 +107,7 @@ function QuickChat({ active, notifyOnComplete, en, open, pick, queueFull, review
       }, controller.signal);
       if (result.interrupted) error = "INTERRUPTED";
     } catch (err) {
-      error = err instanceof ApiError ? err.code : "INTERRUPTED";
+      error = sessionBusy(err) ? "CHAT_DELETE_PENDING" : err instanceof ApiError ? err.code : "INTERRUPTED";
     } finally {
       cancelAnimationFrame(frame);
       if (controller.signal.aborted) error = "STOPPED";
@@ -124,6 +124,7 @@ function QuickChat({ active, notifyOnComplete, en, open, pick, queueFull, review
   }
 
   function errorLabel(code: string) {
+    if (code === "CHAT_DELETE_PENDING") return sessionBusyMessage("send", en);
     if (code === "STOPPED") return en ? "Stopped" : "已停止";
     if (code === "APPROVAL_REQUIRED") return en ? "Continue in the main window for file operations." : "文件操作请在主窗口中继续。";
     if (code === "INTERRUPTED") return en ? "Reply interrupted" : "回复中断了";

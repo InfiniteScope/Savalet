@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { chatWarnings } from "./client/lib/chatWarnings.ts";
 import { ApiError } from "./client/lib/api.ts";
-import { canReviewInWorkbench, replyCompleted, workCheckUnavailable, workCompleted, workReceiptText } from "./client/lib/work-status.ts";
+import { canReviewInWorkbench, replyCompleted, sessionBusy, sessionBusyMessage, workCheckUnavailable, workCompleted, workReceiptText } from "./client/lib/work-status.ts";
 import type { ChatMessage, TraceStep, WorkTask } from "./client/lib/types.ts";
 
 const task: WorkTask = {
@@ -15,6 +15,16 @@ const answer = { text: "All done" };
 const pending: TraceStep = {
   tool_name: "agent.delegate", call_id: "1", label: "", status: "pending_approval", summary: "",
 };
+
+test("deletion and send have distinct busy messages only for explicit 409 responses", () => {
+  const busy = new ApiError(409, "WORK_TASK_BUSY", "private detail");
+  assert.ok(sessionBusy(busy));
+  assert.match(sessionBusyMessage("delete", true), /review the chat before deleting/);
+  assert.match(sessionBusyMessage("send", false), /消息未发送/);
+  for (const invalid of [new Error("409 WORK_TASK_BUSY"), new ApiError(503, "WORK_TASK_BUSY"), new ApiError(409, "WORK_TASK_CONFLICT")]) {
+    assert.equal(sessionBusy(invalid), false);
+  }
+});
 
 test("checkpoint preflight is distinct from generic IPC loss and user messages", () => {
   assert.ok(workCheckUnavailable(new ApiError(503, "WORK_CHECK_UNAVAILABLE")));

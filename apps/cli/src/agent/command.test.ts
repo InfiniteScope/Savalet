@@ -622,6 +622,13 @@ test("screen preserves CJK and grapheme boundaries, strips control codes and rep
   assert.doesNotMatch(userMessage(remoteFailure("AUTH_REQUIRED", 403), "en"), /\p{Script=Han}/u);
 });
 
+test("chat deletion races are different from stale file or permission errors", () => {
+  assert.match(userMessage(remoteFailure("WORK_TASK_BUSY", 409), "en"), /chat is busy/);
+  assert.match(userMessage(remoteFailure("WORK_TASK_BUSY", 409), "zh"), /核对历史记录/);
+  assert.doesNotMatch(userMessage(remoteFailure("WORK_TASK_CONFLICT", 409), "en"), /chat is busy/);
+  assert.doesNotMatch(userMessage(remoteFailure("WORK_TASK_BUSY", 503), "en"), /chat is busy/);
+});
+
 test("TUI wraps CJK punctuation, Latin identifiers and references without changing text or editor positions", () => {
   const reply = "「河畔设计营」的公示写明：登记号是 DD923，地点在樱桃厅 [ev_1ae2009d0146adae]。";
   // 43 columns leave 40 cells for a quoted message.

@@ -13,11 +13,11 @@ import { SettingLabel } from "./SettingHelp.tsx";
 import { AgentLearning } from "./AgentLearning.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
+import { sessionBusy, sessionBusyMessage } from "../lib/work-status.ts";
 import {
   ApiError,
   applyLocalAgentInstallApi,
   checkLocalMcp,
-  deletePersistedSession,
   detectLocalAgentsApi,
   exportLocalAgentSkill,
   exportContextPackToDirectory,
@@ -2100,6 +2100,7 @@ export interface StorageSettingsPanelProps {
   language?: UiLanguage;
   onNotify?: (message: string) => void;
   onSessionsChanged?: () => Promise<void> | void;
+  onDeleteArchived: (id: string) => Promise<boolean>;
   onWorkspacesChanged?: () => Promise<void> | void;
 }
 
@@ -2108,6 +2109,7 @@ export function StorageSettingsPanel({
   language = "zh",
   onNotify,
   onSessionsChanged,
+  onDeleteArchived,
   onWorkspacesChanged,
 }: StorageSettingsPanelProps) {
   const en = language === "en";
@@ -2127,6 +2129,7 @@ export function StorageSettingsPanel({
   const [unavailable, setUnavailable] = useState<Array<keyof typeof sectionNames>>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [archiveError, setArchiveError] = useState<{ id: string; message: string } | null>(null);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
@@ -2139,6 +2142,8 @@ export function StorageSettingsPanel({
       fetchDefaultNotesWorkspace(),
     ]);
     setOverview(storage.status === "fulfilled" ? storage.value : null);
+    setArchiveError(null);
+    setConfirmDeleteId(null);
     setArchivedSessions(archive.status === "fulfilled" ? archive.value.sessions : []);
     setDefaultNotes(notes.status === "fulfilled" ? notes.value : null);
     const results = { storage, archive, notes };
@@ -2221,13 +2226,24 @@ export function StorageSettingsPanel({
 
   async function handleDeleteArchived(session: SessionSummaryItem) {
     setBusyAction(`delete:${session.session_id}`);
+    setArchiveError(null);
     try {
-      await deletePersistedSession(session.session_id);
+      if (!await onDeleteArchived(session.session_id)) {
+        setConfirmDeleteId(null);
+        return;
+      }
       setConfirmDeleteId(null);
+      setArchivedSessions(previous => previous.filter(item => item.session_id !== session.session_id));
       onNotify?.(en ? `Permanently deleted the archived chat “${session.title}”.` : `已永久删除已归档对话「${session.title}」`);
-      await Promise.all([loadAll(), Promise.resolve(onSessionsChanged?.())]);
+      await loadAll();
     } catch (err) {
-      onNotify?.(en ? "Could not delete this chat. Try again." : err instanceof Error ? `删除失败：${err.message}` : "删除失败");
+      setConfirmDeleteId(null);
+      setArchiveError({
+        id: session.session_id,
+        message: sessionBusy(err) ? sessionBusyMessage("delete", en) : (en
+          ? "Could not confirm deletion. Refresh archived chats before retrying."
+          : "无法确认删除结果，请刷新归档列表后再重试。"),
+      });
     } finally {
       setBusyAction(null);
     }
@@ -2591,9 +2607,14 @@ export function StorageSettingsPanel({
                   <div className="v2-st-archive-meta">
                     <div className="v2-st-archive-title">{item.title}</div>
                     <div className="v2-st-archive-sub">
-                      {en ? `${item.turn_count} turns · ${item.message_count} messages · Updated ` : `${item.turn_count} 轮 · ${item.message_count} 条消息 · 更新于 `}
+                      {en ? `${item.turn_count} ${item.turn_count === 1 ? "turn" : "turns"} · ${item.message_count} ${item.message_count === 1 ? "message" : "messages"} · Updated ` : `${item.turn_count} 轮 · ${item.message_count} 条消息 · 更新于 `}
                       {formatDateTime(item.updated_at, en)}
                     </div>
+                    {archiveError?.id === item.session_id && <>
+                      <p role="alert" className="v2-fb-error">{archiveError.message}</p>
+                      <button type="button" className="v2-btn-pill compact" disabled={busyAction !== null || loading}
+                        onClick={() => void loadAll()}>{en ? "Refresh list" : "刷新列表"}</button>
+                    </>}
                   </div>
                   <div className="v2-st-archive-actions">
                     <button
@@ -2630,7 +2651,7 @@ export function StorageSettingsPanel({
                         title={en ? "Delete permanently" : "永久删除"}
                         aria-label={en ? `Delete ${item.title}` : `删除 ${item.title}`}
                         disabled={busyAction !== null}
-                        onClick={() => setConfirmDeleteId(item.session_id)}
+                        onClick={() => { setArchiveError(null); setConfirmDeleteId(item.session_id); }}
                       >
                         <TrashIcon width={14} height={14} />
                       </button>

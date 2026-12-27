@@ -90,6 +90,10 @@ export function remoteFailure(value: unknown, status = 0): Failure {
   const remote = (zh: string, en: string) => new Failure(reason, zh, en, status ? 1 : 4);
   if (reason === "APPROVAL_IN_PROGRESS") return remote("操作执行中，请先核对回执。", "Action in progress. Check the receipt before retrying.");
   if (status === 410 || reason === "APPROVAL_EXPIRED") return remote("确认已过期，请重新提出操作。", "Review expired. Start another request.");
+  if (status === 409 && reason === "WORK_TASK_BUSY") {
+    return remote("对话正在处理其他请求，请等操作结束后核对历史记录再试。",
+      "This chat is busy. Wait for the operation to finish and check your history before retrying.");
+  }
   if (status === 409 || reason === "WORK_TASK_CONFLICT" || reason === "APPROVAL_MISMATCH") {
     return remote("任务、文件或授权已变化，请查看任务状态并重新核对。", "The task, file or permissions changed. Check task status before retrying.");
   }

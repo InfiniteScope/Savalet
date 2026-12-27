@@ -169,7 +169,7 @@ import { WorkTaskBar } from "./components/WorkTaskBar.tsx";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import { TerminalDock } from "./components/TerminalDock.tsx";
 import { chatWarnings } from "./lib/chatWarnings.ts";
-import { canReviewInWorkbench, replyCompleted, workCheckUnavailable, workReceiptText } from "./lib/work-status.ts";
+import { canReviewInWorkbench, replyCompleted, sessionBusy, sessionBusyMessage, workCheckUnavailable, workReceiptText } from "./lib/work-status.ts";
 import type { WorkCheckFailure } from "./lib/work-status.ts";
 import { ChatFeedback } from "./components/ChatFeedback.tsx";
 import {
@@ -179,7 +179,7 @@ import {
   type DirectoryImportConfirmInput,
   type DirectoryImportMode,
 } from "./components/Dialogs.tsx";
-import { historyWithDrafts, type Draft } from "./lib/session-drafts.ts";
+import { historyWithDrafts, removeSessionDraft, type Draft } from "./lib/session-drafts.ts";
 import { chatEvidence } from "./lib/chat-turns.ts";
 import { ChatWelcome } from "./components/ChatWelcome.tsx";
 import { SessionHistory, searchHistoryKey } from "./components/SessionHistory.tsx";
@@ -576,6 +576,8 @@ export function App() {
     [savedSessions, drafts, language]);
   const sessionRequest = useRef(0);
   const pendingRemoval = useRef(new Set<string>());
+  const [removingChat, setRemovingChat] = useState<{ id: string; archive: boolean; locked: boolean }>();
+  const [historyReview, setHistoryReview] = useState<{ id: string; request?: number }>();
   const previewReturn = useRef<string | null>(null);
   const [sessionQuery, setSessionQuery] = useState("");
   const clearSessionQuery = useCallback(() => setSessionQuery(""), []);
@@ -687,6 +689,7 @@ export function App() {
     Boolean(session?.authenticated && session.role === "owner") ||
     (authMode === "legacy" && legacyOwner);
   const ownerView = view === "owner" && isOwner;
+  const savingChat = removingChat?.id === sessionId && ownerView ? removingChat : undefined;
   const writeScope = useMemo(
     () => autoWriteScope(sessionId, activePartitionId, knowledgePartitions, canManageLocal && ownerView),
     [sessionId, activePartitionId, knowledgePartitions, canManageLocal, ownerView],
@@ -947,7 +950,7 @@ export function App() {
   // latest draft only once the destination is available and still requested.
   const composerState = {
     ownerView, sessionId, input, attachments, interactionMode, strictGrounding, activePartitionId,
-    drafts, savedSessions, knowledgePartitions, defaultWrite, readOnly: permissionMode === "read_only",
+    drafts, savedSessions, knowledgePartitions, defaultWrite, historyReview, readOnly: permissionMode === "read_only",
     blocked: busy || !!approval || uploadingAttachment || compacting || savingPartition || attachingWorkspace,
     hasMessages: messages.length > 0, en: language === "en",
     nativeAlerts: ownerView && health?.desktop_host === true && inDesktopWindow(),
@@ -989,10 +992,12 @@ export function App() {
   }, []);
 
   const openSavedSession = useCallback(
-    async (targetSessionId: string): Promise<void> => {
+    async (targetSessionId: string, review = false): Promise<void> => {
       const current = currentComposer.current;
       if (!isOwner || !current.ownerView || pendingRemoval.current.has(targetSessionId)) return;
-      if (targetSessionId === current.sessionId && current.hasMessages) {
+      if (review && (targetSessionId !== current.sessionId || current.historyReview?.id !== targetSessionId ||
+          current.historyReview.request !== undefined)) return;
+      if (!review && targetSessionId === current.sessionId && current.hasMessages) {
         sessionRequest.current++;
         setTerminalDockOpen(false);
         setCenterView("chat");
@@ -1001,6 +1006,7 @@ export function App() {
       if (!canLeaveChat()) return;
       sessionsBootstrappedRef.current = true;
       const seq = ++sessionRequest.current;
+      if (review) setHistoryReview({ id: targetSessionId, request: seq });
       const unsent = current.drafts.get(targetSessionId)?.unsent &&
         !current.savedSessions.some(row => row.session_id === targetSessionId);
       try {
@@ -1009,9 +1015,13 @@ export function App() {
         if (pendingRemoval.current.has(targetSessionId)) return;
         const draft = currentComposer.current.drafts.get(targetSessionId);
         const id = detail?.session.session_id ?? targetSessionId;
+        if (review && (!detail || id !== targetSessionId)) throw new Error("SESSION_MISMATCH");
         const scope = draft?.partitionId ?? detail?.session.partition_id ?? "";
         const missing = draft && scope && !currentComposer.current.knowledgePartitions.some(row => row.id === scope);
-        changeDraft(id);
+        // A second window may have finished a turn. Read the latest transcript
+        // without resetting the local draft, uploads, scope, or permission mode.
+        if (!review) changeDraft(id);
+        setHistoryReview(undefined);
         setTerminalDockOpen(false);
         followLatestRef.current = true;
         setSessionId(id);
@@ -1020,7 +1030,7 @@ export function App() {
         setActiveSessionStats(detail?.stats ?? null);
         setActiveCheckpoints(detail?.session.checkpoints ?? []);
         setExpandedCheckpointId(null);
-        setActivePartitionId(scope);
+        if (!review) setActivePartitionId(scope);
         if (missing) {
           setWriteChoice("read_only");
           showToast(current.en ? "Draft restored. Choose a new folder before sending." : "草稿已恢复，原目录不可用。发送前请重新选择范围。");
@@ -1030,15 +1040,21 @@ export function App() {
         setApprovalStatus("");
         setSelectedEvidenceId(null);
         setCenterView("chat");
-        if (detail?.settings) {
+        if (review) {
+          showToast(current.en ? "Reloaded saved messages." : "已重新读取保存的消息。");
+        } else if (detail?.settings) {
           setAutoCompactTokens(detail.settings.auto_compact_tokens);
           if (detail.settings.default_partition_id !== undefined) {
             setDefaultPartitionId(detail.settings.default_partition_id ?? null);
           }
         }
       } catch (error) {
-        if (seq === sessionRequest.current) showToast(current.en ? "Could not open this chat. Try again from the sidebar."
-          : describeError(error, "加载历史对话失败，请从侧栏重试。"), "error");
+        if (seq === sessionRequest.current && currentComposer.current.ownerView) {
+          showToast(current.en ? "Could not open this chat. Try again from the sidebar."
+            : review ? "无法重新读取对话，请从侧栏重试。" : describeError(error, "加载历史对话失败，请从侧栏重试。"), "error");
+        }
+      } finally {
+        if (review) setHistoryReview(now => now?.request === seq ? { id: targetSessionId } : now);
       }
     },
     [isOwner, showToast, canLeaveChat, changeDraft],
@@ -1171,6 +1187,7 @@ export function App() {
     setSessionsLoaded(false);
     sessionRequest.current++;
     setDrafts(new Map());
+    setHistoryReview(undefined);
     sessionsBootstrappedRef.current = false;
     previewReturn.current = null;
     setSavedSessions([]);
@@ -1347,6 +1364,7 @@ export function App() {
       changeDraft(freshId, options?.discardId);
     }
     clearSessionQuery();
+    setHistoryReview(undefined);
     setMessages([]);
     setSessionId(freshId);
     if (currentComposer.current.ownerView && !options?.switchView && !options?.logout) rememberSessionId(freshId);
@@ -1715,17 +1733,12 @@ export function App() {
   );
 
   const removeSession = useCallback(
-    async (targetId: string, action: "delete" | "archive" | "discard") => {
+    async (targetId: string, action: "delete" | "deleteArchived" | "archive" | "discard") => {
       const current = currentComposer.current;
       if (!current.ownerView || pendingRemoval.current.has(targetId)) return;
       const active = current.sessionId === targetId;
       if (active && !canLeaveChat()) return;
-      const forget = () => setDrafts(prev => {
-        if (!prev.has(targetId)) return prev;
-        const next = new Map(prev);
-        next.delete(targetId);
-        return next;
-      });
+      const forget = (freshId?: string) => setDrafts(prev => removeSessionDraft(prev, targetId, freshId));
       const { en } = current;
       if (action === "discard") {
         if (!active && current.drafts.get(targetId)?.unsent) {
@@ -1735,26 +1748,35 @@ export function App() {
         return;
       }
       const archive = action === "archive";
+      // Archive settings authorize removal of the saved record only. Another
+      // window may have archived a chat that still has a local draft here.
+      const fromStorage = action === "deleteArchived";
       if (archive && (current.drafts.has(targetId) || (active && (current.input.trim() || current.attachments.length)))) {
         showToast(en ? "Send or clear the draft before archiving." : "这段对话有草稿，发送或清空后再归档。");
         return;
       }
       const epoch = ownerLoadEpochRef.current;
+      // Keep a confirmed draft intact until deletion is acknowledged. Never
+      // guess which words in a partially edited draft were meant to survive.
+      const locked = !fromStorage && !!(current.input.trim() || current.attachments.length);
+      if (active) setRemovingChat({ id: targetId, archive, locked });
       pendingRemoval.current.add(targetId);
       sessionRequest.current++;
       try {
         if (archive) await updatePersistedSession(targetId, { archived: true });
         else await deletePersistedSession(targetId);
         if (epoch !== ownerLoadEpochRef.current) return;
-        forget();
+        const keepDraft = fromStorage || (active && !locked);
+        forget(keepDraft && targetId !== sessionIdRef.current ? newSessionId() : undefined);
         if (targetId === sessionIdRef.current) {
           // Keep any text the user typed while the server was saving the change.
           const latest = currentComposer.current;
-          const edited = current.input !== latest.input || current.attachments !== latest.attachments;
+          const edited = !locked && (latest.input.trim() || latest.attachments.length);
           resetConversation({ discardId: targetId });
           if (edited) {
             setInput(latest.input);
             setAttachments(latest.attachments);
+            setInteractionMode(latest.interactionMode);
             setActivePartitionId(latest.activePartitionId);
             setStrictGrounding(latest.strictGrounding);
             if (latest.readOnly) setWriteChoice("read_only");
@@ -1762,12 +1784,23 @@ export function App() {
         }
         setSavedSessions(old => old.filter(chat => chat.session_id !== targetId));
         void loadSessions();
+        if (fromStorage) return true;
         showToast(archive ? (en ? "Archived. Restore in Storage & data." : "已归档，可在「存储与数据」中恢复")
           : en ? "Conversation deleted" : "对话已删除");
       } catch (error) {
-        showToast(describeError(error, archive ? "归档对话失败" : "删除对话失败"), "error");
+        if (epoch !== ownerLoadEpochRef.current) return;
+        if (fromStorage) throw error;
+        const fallback = archive ? en ? "Could not archive the chat." : "归档对话失败"
+          : en ? "Could not delete the chat." : "删除对话失败";
+        if (!archive && sessionBusy(error)) {
+          if (targetId === sessionIdRef.current) setHistoryReview({ id: targetId });
+          showToast(sessionBusyMessage("delete", en), "error");
+        } else {
+          showToast(describeError(error, fallback, en), "error");
+        }
       } finally {
         pendingRemoval.current.delete(targetId);
+        if (active) setRemovingChat(now => now?.id === targetId ? undefined : now);
       }
     }, [canLeaveChat, loadSessions, resetConversation, showToast],
   );
@@ -2010,6 +2043,7 @@ export function App() {
           {
             onStart: (payload) => {
               started = true;
+              setHistoryReview(previous => previous?.id === sessionId ? undefined : previous);
               if (payload.role) setServerRole(payload.role);
             },
             onDelta: (delta) => {
@@ -2216,7 +2250,8 @@ export function App() {
           }
           patchMessage(assistantId, {
             streaming: false,
-            error: describeError(error, current.en ? "Could not send the message." : "未能发送消息", current.en),
+            error: !started && sessionBusy(error) ? sessionBusyMessage("send", current.en)
+              : describeError(error, current.en ? "Could not send the message." : "未能发送消息", current.en),
           });
         }
       } finally {
@@ -3487,6 +3522,10 @@ export function App() {
     <div className={health?.desktop_host ? "v2-shell v2-desktop-shell" : "v2-shell"}>
       {inDesktopWindow() && ownerView && <DesktopContextMenu en={language === "en"}
         onQuote={text => {
+          if (savingChat?.locked) {
+            showToast(language === "en" ? "Wait for deletion or start a new chat." : "请等待删除完成，或先新建对话。");
+            return;
+          }
           setCenterView("chat");
           setTerminalDockOpen(false);
           setInput(prev => (prev ? prev + "\n\n" : "") + text.replace(/^/gm, "> ") + "\n\n");
@@ -3802,6 +3841,7 @@ export function App() {
             visible={showLeftSidebar}
             retry={historyError ? loadSessions : undefined}
             sessions={historyChats}
+            review={historyReview}
             partitions={knowledgePartitions}
             inputRef={sessionSearchInputRef}
             activeId={centerView === "chat" && !terminalDockOpen ? sessionId : null}
@@ -4211,7 +4251,7 @@ export function App() {
                     workspace={activePartition?.roots.length === 1 ? activePartition.roots[0]?.workspace_id : undefined}
                     latest={messages.at(-1)?.workTaskId}
                     checkFailure={workCheckFailure}
-                    busy={busy || approvalBusy || !!approval || savingPartition || uploadingAttachment || savingModel || compacting || attachingWorkspace}
+                    busy={busy || !!savingChat || approvalBusy || !!approval || savingPartition || uploadingAttachment || savingModel || compacting || attachingWorkspace}
                     streamingWork={busy && interactionMode === "work"}
                     permission={permissionMode}
                     strict={strictGrounding}
@@ -4223,6 +4263,7 @@ export function App() {
                 {/* Floating Rounded v2.3 Composer Dock */}
                 <ComposerBar
                   language={language}
+                  savingChat={savingChat}
                   input={input}
                   textareaRef={composerInputRef}
                   onInputChange={handleComposerInputChange}
@@ -4579,6 +4620,7 @@ export function App() {
         onSessionsChanged={async () => {
           await loadSessions();
         }}
+        onDeleteArchived={async id => (await removeSession(id, "deleteArchived")) === true}
         onPluginExample={ownerView && !busy && !input && !attachments.length && !approval ? (text) => {
           setSettingsOpen(false);
           setDrawer(null);

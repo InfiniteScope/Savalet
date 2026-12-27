@@ -87,7 +87,8 @@ interface SessionHistoryProps {
   inputRef: RefObject<HTMLInputElement | null>;
   en: boolean;
   clear: () => void;
-  onOpen: (id: string) => void;
+  review: { id: string; request?: number } | undefined;
+  onOpen: (id: string, review: boolean) => void;
   onRename: (id: string, title: string) => void;
   onArchive: (id: string) => void;
   onExport: (id: string) => void;
@@ -97,7 +98,7 @@ interface SessionHistoryProps {
 }
 
 export const SessionHistory = memo(function SessionHistory({
-  sessions, partitions, activeId, visible, query, inputRef, en, clear, onOpen,
+  sessions, partitions, activeId, visible, query, inputRef, en, clear, review, onOpen,
   onRename, onArchive, onExport, onDelete, onShowArchive, retry,
 }: SessionHistoryProps) {
   const [mode, setMode] = useState<SessionGroupMode>(readSessionGroupMode);
@@ -165,7 +166,7 @@ export const SessionHistory = memo(function SessionHistory({
         title={en ? "Group chats by" : "选择对话分组方式"}>
         <ModeIcon width={14} height={14}/>{modeLabel(mode)}<ChevronDownIcon width={12} height={12}/>
       </button>
-      {search ? <span className="sv-hit-count" role="status">{count}{en ? " matches" : " 条结果"}</span> :
+      {search ? <span className="sv-hit-count" role="status">{count}{en ? count === 1 ? " match" : " matches" : " 条结果"}</span> :
         <button className="v2-icon-btn sv-history-archive" type="button" onClick={onShowArchive}
           title={en ? "Archived chats" : "已归档的对话"} aria-label={en ? "Archived chats" : "已归档的对话"}>
           <ArchiveIcon width={15} height={15}/>
@@ -199,6 +200,8 @@ export const SessionHistory = memo(function SessionHistory({
             {group.items.map(item => {
               const id = item.session_id;
               const active = activeId === id;
+              const recheck = review?.id === id;
+              const loading = recheck && review.request !== undefined;
               const date = mode === "created" ? item.created_at : item.updated_at;
               const more = en ? "Chat actions" : "对话操作";
               const secondary = search && !terms.every(term => item.title.toLowerCase().includes(term))
@@ -211,14 +214,17 @@ export const SessionHistory = memo(function SessionHistory({
                   if (title && title !== item.title) onRename(id, title);
                 }}/> : <>
                   <button type="button" className="v2-session-item-btn" data-session={id} data-unsent={item.unsent || undefined}
-                    aria-current={active ? "page" : undefined} onClick={() => onOpen(id)}
+                    aria-current={active ? "page" : undefined} aria-busy={loading || undefined}
+                    aria-disabled={loading || undefined} onClick={() => { if (!loading) onOpen(id, recheck); }}
                     title={item.hasDraft ? item.title + (en ? " · Draft in this window only" : " · 草稿仅在此窗口暂存") : item.title}>
                     <span className="sv-history-copy">
                       <span className="v2-session-title">
                         {item.hasDraft && <span className="sv-history-draft">{en ? "Draft" : "草稿"}</span>}
                         {highlighted(item.title, terms)}
                       </span>
-                      {secondary && <span className="sv-history-excerpt">{highlighted(secondary, terms, true)}</span>}
+                      {recheck ? <span className="sv-history-excerpt sv-history-recheck">
+                        {loading ? en ? "Reloading…" : "正在读取…" : en ? "Reload chat" : "点击重新读取"}
+                      </span> : secondary && <span className="sv-history-excerpt">{highlighted(secondary, terms, true)}</span>}
                     </span>
                     <span className="v2-session-time">{relativeTime(date, en)}</span>
                   </button>

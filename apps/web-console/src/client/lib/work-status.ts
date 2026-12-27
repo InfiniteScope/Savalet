@@ -15,6 +15,21 @@ export function workCheckUnavailable(error: unknown) {
   return error instanceof ApiError && error.status === 503 && error.code === "WORK_CHECK_UNAVAILABLE";
 }
 
+// A live reply holds off deletion. Conversely, a deletion holds off new turns.
+// Only the matching HTTP response establishes which operation was declined.
+export function sessionBusy(error: unknown) {
+  return error instanceof ApiError && error.status === 409 && error.code === "WORK_TASK_BUSY";
+}
+
+export function sessionBusyMessage(action: "delete" | "send", english: boolean): string {
+  if (action === "send") return english
+    ? "Message not sent. This chat is being deleted. Check your history before retrying."
+    : "对话正在删除，消息未发送。请先核对历史记录再重试。";
+  return english
+    ? "A reply, task or deletion is in progress. Wait for it to finish and review the chat before deleting."
+    : "这段对话正在回复、执行任务或处理删除请求。请等操作结束后核对记录，再决定是否删除。";
+}
+
 const expired = "未能核对断点，原提案已失效。请在本地数据服务恢复后重新续做。";
 const legacyExpired = "未能核对断点。本次提案未执行且已失效，请在本地数据服务恢复后重新续做。";
 

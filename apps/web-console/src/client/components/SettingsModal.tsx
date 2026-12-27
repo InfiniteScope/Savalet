@@ -127,6 +127,7 @@ export interface SettingsModalProps {
   onPartitionUpdated?: () => Promise<void> | void;
   onOpenPartition?: (id: string) => void;
   onSessionsChanged?: () => Promise<void> | void;
+  onDeleteArchived: (id: string) => Promise<boolean>;
   onPluginsChanged?: () => Promise<void> | void;
   onPluginExample?: ((text: string) => void) | undefined;
   onOpenTerminal?: (() => void) | undefined;
@@ -379,6 +380,7 @@ export function SettingsModal({
   onPartitionUpdated,
   onOpenPartition,
   onSessionsChanged,
+  onDeleteArchived,
   onPluginsChanged,
   onPluginExample,
   onOpenTerminal,
@@ -1371,6 +1373,7 @@ export function SettingsModal({
               <StorageSettingsPanel
                 language={language}
                 local={local}
+                onDeleteArchived={onDeleteArchived}
                 {...(onNotify ? { onNotify } : {})}
                 {...(onSessionsChanged ? { onSessionsChanged } : {})}
                 {...(onPartitionUpdated ? { onWorkspacesChanged: onPartitionUpdated } : {})}

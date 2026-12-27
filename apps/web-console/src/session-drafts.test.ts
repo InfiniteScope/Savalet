@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { historyWithDrafts, type Draft } from "./client/lib/session-drafts.ts";
+import { historyWithDrafts, removeSessionDraft, type Draft } from "./client/lib/session-drafts.ts";
 import { groupSessions } from "./client/lib/session-grouping.ts";
 import { chatEvidence } from "./client/lib/chat-turns.ts";
 import type { SessionSummaryItem } from "./client/lib/types.ts";
@@ -30,6 +30,19 @@ const chat: SessionSummaryItem = {
   preview: "读哪几本", message_count: 2, turn_count: 1, active_tokens: 123,
   threshold_tokens: 10000, compaction_count: 0,
 };
+
+test("only post-confirmation edits get a new local draft after a chat is removed", () => {
+  const original = new Map([["reading", draft], ["other", { ...draft, input: "Other" }]]);
+  const deleted = removeSessionDraft(original, "reading");
+  assert.equal(deleted.has("reading"), false);
+  assert.equal(deleted.size, 1);
+  const recovered = removeSessionDraft(original, "reading", "local");
+  assert.equal(recovered.has("reading"), false);
+  assert.deepEqual(recovered.get("local"), { ...draft, unsent: true });
+  assert.equal(recovered.get("other"), original.get("other"));
+  assert.deepEqual(historyWithDrafts([], recovered, true).map(row => row.session_id), ["local"]);
+  assert.equal(original.get("reading")?.unsent, false);
+});
 
 test("search sees a draft and the original chat without modifying the saved record", () => {
   const original = [chat];

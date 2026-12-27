@@ -63,6 +63,10 @@ const server = await createSavaletServer({
   // Exercise the real grant and usage paths without an external provider.
   llm: work ? new MockLlmGateway({
     async handler() {
+      const held = join(root, "hold-reply");
+      for (let n = 0; n < 400 && existsSync(held); n++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
       if (process.env.SAVALET_UI_SLOW_REPLY === "1") {
         await new Promise(resolve => setTimeout(resolve, 3600));
         return { text: "Local synthetic response" };

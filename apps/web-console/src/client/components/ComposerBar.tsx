@@ -29,6 +29,7 @@ import type { NewFolderOptions } from "../lib/composer-choices.ts";
 
 export interface ComposerBarProps {
   language?: UiLanguage;
+  savingChat?: { locked: boolean; archive: boolean } | undefined;
   input: string;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   onInputChange: (value: string) => void;
@@ -86,6 +87,7 @@ const GAUGE_ARC_LEN = 44.77; // 270 deg of r=9.5 circle
 
 export function ComposerBar({
   language = "zh",
+  savingChat,
   input,
   textareaRef,
   onInputChange,
@@ -224,6 +226,13 @@ export function ComposerBar({
     <div className="v2-composer-dock">
       <div className="v2-composer-layout">
         <form className="v2-composer-shell" onSubmit={onSubmit}>
+          {savingChat && <div role="status" className="sv-composer-saving">
+            {savingChat.locked
+              ? en ? "Deleting… Draft locked. Start a new chat to keep writing." : "正在删除，草稿暂时只读。可新建对话继续写。"
+              : savingChat.archive
+                ? en ? "Archiving… New text stays as a draft." : "正在归档，新输入会保留为草稿。"
+                : en ? "Deleting… New text stays as a draft." : "正在删除，新输入会保留为草稿。"}
+          </div>}
           {attachments.length > 0 || uploadingAttachment ? (
             <div className="v2-attach-strip">
               {attachments.map((att) => (
@@ -233,7 +242,8 @@ export function ComposerBar({
                   <button
                     type="button"
                     className="v2-attach-remove"
-                    aria-label={`移除附件 ${att.file_name}`}
+                    disabled={!!savingChat}
+                    aria-label={en ? `Remove attachment ${att.file_name}` : `移除附件 ${att.file_name}`}
                     onClick={() => onRemoveAttachment(att.attachment_id)}
                   >
                     ×
@@ -251,11 +261,12 @@ export function ComposerBar({
             className="v2-composer-input"
             rows={1}
             value={input}
+            readOnly={savingChat?.locked}
             onChange={(event) => onInputChange(event.target.value)}
-            onKeyDown={onKeyDown}
+            onKeyDown={savingChat?.locked ? undefined : onKeyDown}
             placeholder={placeholder}
             title={sendShortcut}
-            aria-label="提问输入框"
+            aria-label={en ? "Message" : "提问输入框"}
           />
 
           <div className="v2-composer-bar">
@@ -304,12 +315,12 @@ export function ComposerBar({
                     type="file"
                     className="v2-sr-file"
                     onChange={handleFileChange}
-                    aria-label="选择本机附件文件"
+                  aria-label={en ? "Choose an attachment" : "选择本机附件文件"}
                   />
                   <button
                     type="button"
                     className="v2-composer-btn"
-                    disabled={uploadingAttachment || streaming}
+                    disabled={!!savingChat || uploadingAttachment || streaming}
                     title={language === "en"
                       ? "Attach a document or image (5 MiB per image). Text models use local OCR for PNG/JPEG. WebP requires vision."
                       : "上传文档或图片（每张最多 5 MiB）。文字模型会尝试在本机识别 PNG、JPEG 中的文字，WebP 需要视觉模型。"}
@@ -491,7 +502,7 @@ export function ComposerBar({
                       <button
                         type="button"
                         className="v2-ctx-compact-btn"
-                        disabled={compacting || streaming}
+                        disabled={!!savingChat || compacting || streaming}
                         onClick={() => onManualCompact()}
                       >
                         {compacting ? "正在压缩上下文…" : "立即手动压缩"}
@@ -511,7 +522,7 @@ export function ComposerBar({
                   type="submit"
                   className="v2-send-btn"
                   title={sendShortcut}
-                  disabled={!input.trim() || uploadingAttachment || savingModel || attachingWorkspace || compacting}
+                  disabled={!!savingChat || !input.trim() || uploadingAttachment || savingModel || attachingWorkspace || compacting}
                 >
                   <span>{t(language, "composer.send")}</span>
                   <ArrowUpIcon width={14} height={14} />

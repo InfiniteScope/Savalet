@@ -3868,6 +3868,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   text-overflow: ellipsis;
 }
 .sv-history-excerpt { font-weight: 400; color: var(--ink-muted); font-size: 12px; }
+.sv-history-recheck { color: var(--accent-teal); }
 .sv-history-copy mark { background: var(--accent-teal-soft); color: var(--accent-teal); font-weight: 620; }
 .v2-session-row.active .v2-session-title { font-weight: 600; }
 .v2-session-time {
@@ -5470,6 +5471,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   line-height: 1;
 }
 
+.sv-composer-saving { padding: 8px 16px 0; font-size: 12px; color: var(--ink-secondary); }
 .v2-composer-input {
   display: block;
   width: 100%;
@@ -7606,7 +7608,6 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 
 .v2-toast.error {
   background: var(--accent-red);
-  color: #ffffff;
 }
 
 /* ---------- Refined v2.3 Overrides for Reused Inner Components ---------- */
@@ -12529,6 +12530,8 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   flex: 1;
 }
 
+.v2-st-detail-row { flex-wrap: wrap; row-gap: 6px; }
+.v2-st-detail-main { flex: 1 1 250px; overflow-wrap: anywhere; }
 .v2-st-detail-title {
   display: flex;
   align-items: center;
@@ -12538,6 +12541,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 }
 
 .v2-st-detail-size {
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 12.4px;
   font-weight: 560;
@@ -12555,7 +12559,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--ink-muted);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .v2-st-empty {
@@ -12585,8 +12589,12 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   color: var(--ink-muted);
 }
 
+.v2-st-archive-row { flex-wrap: wrap; }
+.v2-st-archive-meta { flex: 1 1 190px; }
 .v2-st-archive-actions {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
