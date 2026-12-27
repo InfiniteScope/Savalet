@@ -5,7 +5,7 @@ import { listenHttp } from "@savalet/contracts/listen";
 import type { DocumentParserConfig, SavaletAppConfig } from "./config.ts";
 import { isDirectLoopback } from "./context.ts";
 import { parseDocumentBuffer, parserFingerprint } from "./doc-parser.ts";
-import { EmbeddingHttpError, embedWithFallback } from "./embedding-upstream.ts";
+import { EmbeddingHttpError, PartialEmbeddingError, embedWithFallback } from "./embedding-upstream.ts";
 import type { SavaletLogger } from "./logger.ts";
 import { isLoopbackUrl } from "./rerank.ts";
 import { configuredEmbeddingTarget, type ActiveEmbeddingTarget } from "./model-registry.ts";
@@ -36,6 +36,8 @@ export interface EmbedBridgeOptions {
   resolve_embedding?: () => ActiveEmbeddingTarget;
   /** Reject legacy or stale daemons before any document reaches the selected provider. */
   require_binding?: boolean;
+  /** One-launch capability, shared only with the managed indexing child. */
+  partial_batch_token?: string;
   /** 可选实时文档解析配置解析器（接入 RagSettingsStore 后无需重启即可热切换内置 / MinerU 解析器）。 */
   resolve_document_parser?: () => {
     config: DocumentParserConfig;
@@ -269,11 +271,13 @@ export function createEmbeddingBridgeServer(
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const cancel = () => controller.abort();
       res.once("close", cancel);
+      const preservePartial = Boolean(batchInputs && purpose === "document" && options.require_binding &&
+        options.partial_batch_token && req.headers["x-savalet-partial-v1"] === options.partial_batch_token);
       try {
         const input = isSingle
           ? prepareEmbeddingInput(body.input as string, purpose, active.model_id)
           : batchInputs!.map(text => prepareEmbeddingInput(text, purpose, active.model_id));
-        const vectors = await embedWithFallback(active, input, fetchImpl, controller.signal);
+        const vectors = await embedWithFallback(active, input, fetchImpl, controller.signal, preservePartial);
         const first = vectors[0]!;
         if (first.length !== active.dimensions) {
           throw new Error(`向量维度不匹配，当前配置 ${active.dimensions}，服务返回 ${first.length}。请重新测试并保存模型。`);
@@ -286,8 +290,10 @@ export function createEmbeddingBridgeServer(
           ...(isSingle ? { embedding: first } : {}),
           data: vectors.map((embedding, index) => ({ index, embedding })),
         });
-      } catch (error) {
+      } catch (caught) {
         if (res.destroyed) return;
+        const partial = preservePartial && caught instanceof PartialEmbeddingError ? caught : null;
+        const error = partial ? partial.cause : caught;
         const detail = controller.signal.aborted ? "向量服务请求超时" :
           error instanceof Error ? sanitizeSecretMessage(error.message) : "NETWORK_ERROR";
         if (error instanceof EmbeddingHttpError && error.quota) {
@@ -299,7 +305,16 @@ export function createEmbeddingBridgeServer(
             `Embedding API 余额不足或触发限流（${detail}），已自动熔断 5 分钟并降级为本地 FTS5 词法检索`,
             { model: active.model_id, protocol: active.protocol },
           );
-          sendJson(res, 402, { error: "EMBED_QUOTA_EXHAUSTED", detail });
+          if (!partial) {
+            sendJson(res, 402, { error: "EMBED_QUOTA_EXHAUSTED", detail });
+            return;
+          }
+        }
+        if (partial) {
+          sendJson(res, 200, {
+            object: "list", space_id: space, dimensions: active.dimensions,
+            partial_v1: true, data: partial.rows, missing: partial.missing,
+          });
           return;
         }
         const errCode = detail === "INVALID_EMBED_RESPONSE" ? "INVALID_EMBED_RESPONSE" : "UPSTREAM_EMBED_FAILED";

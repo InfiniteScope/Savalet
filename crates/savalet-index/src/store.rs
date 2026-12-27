@@ -4,7 +4,7 @@ use crate::chunk::{
     build_fts_query, build_fts_relaxed_query, chunk_text_with_config, extract_title,
     source_type_for, tokenize_for_fts, RelaxedFtsQuery,
 };
-use crate::embedding::{vector_to_blob, EmbeddingProvider};
+use crate::embedding::{blob_to_vector, vector_to_blob, EmbeddingProvider};
 use crate::parser::DocumentParser;
 use crate::{IndexError, SearchEngine, DEFAULT_MAX_SLICE_LINES, RRF_K};
 use rusqlite::types::{Value, ValueRef};
@@ -257,7 +257,8 @@ struct PreparedFile<'a> {
     title: String,
     chunks: Vec<crate::TextChunk>,
     parsed: Option<(String, String, String)>,
-    embed_limit: usize,
+    // Only budgeted chunks have a slot. Missing slots retain their original index.
+    vectors: Vec<Option<Vec<f32>>>,
 }
 
 /// SQLite 混合索引。
@@ -575,6 +576,45 @@ impl SqliteIndex {
         }
     }
 
+    /// A full scan still re-reads and verifies the file and re-chunks the text.
+    /// Only an identical document input in the active model space can avoid an
+    /// upstream call. Consult SQLite, not a queued FileRecord's old indexed_at.
+    fn restore_vectors(
+        &self,
+        doc: &mut PreparedFile<'_>,
+        provider: &dyn EmbeddingProvider,
+    ) -> Result<(), IndexError> {
+        let Some(space) = provider.space_id().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let file = doc.file;
+        let conn = self.catalog.read_conn()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT c.chunk_index, c.text, v.vector
+             FROM chunks c INDEXED BY idx_chunks_file_seq
+             JOIN files f ON f.file_id = c.file_id
+             CROSS JOIN chunk_vectors v ON v.chunk_id = c.id
+             WHERE c.file_id = ?1 AND c.chunk_index >= 0 AND c.chunk_index < ?2
+               AND typeof(c.chunk_index) = 'integer'
+               AND {CURRENT_CHUNK} AND f.workspace_id = ?3 AND f.doc_id = ?4
+               AND f.rel_path = ?5 AND f.content_hash = ?6 AND f.visibility = ?7
+               AND v.space_id = ?8 AND v.dim = ?9 AND length(v.vector) = 4 * ?9"
+        ))?;
+        let mut rows = stmt.query(params![
+            file.file_id, doc.vectors.len() as i64, file.workspace_id, file.doc_id,
+            file.rel_path, file.content_hash, file.visibility, space, provider.dimensions() as i64
+        ])?;
+        while let Some(row) = rows.next()? {
+            let i = row.get::<_, i64>(0)? as usize;
+            if let (ValueRef::Text(text), ValueRef::Blob(bytes)) = (row.get_ref(1)?, row.get_ref(2)?)
+                && text == doc.chunks[i].text.as_bytes()
+            {
+                doc.vectors[i] = blob_to_vector(bytes);
+            }
+        }
+        Ok(())
+    }
+
     /// 限定在同一工作区内合并短文本的向量请求。长文件与富文档独立处理，
     /// 避免批量持有解析结果。每个文件独立提交、报错，保持输入顺序。
     pub fn index_files<'a>(
@@ -605,32 +645,34 @@ impl SqliteIndex {
             .chunks(batch_size)
             .flat_map(move |window| window.chunk_by(move |a, b| short_text(a) && short_text(b)))
             .flat_map(move |batch| {
-                let prepared: Vec<_> = batch
+                let mut prepared: Vec<_> = batch
                     .iter()
                     .map(|f| self.prepare_file(workspace, f, &embedding))
                     .collect();
                 let inputs: Vec<_> = prepared
                     .iter()
                     .flatten()
-                    .flat_map(|p| p.chunks.iter().take(p.embed_limit).map(|c| c.text.as_str()))
+                    .flat_map(|p| p.chunks.iter().zip(&p.vectors))
+                    .filter_map(|(chunk, slot)| slot.is_none().then_some(chunk.text.as_str()))
                     .collect();
                 let provider = embedding.provider.as_deref();
-                let vectors = Self::embed_with_progress(
+                let mut fresh = Self::embed_with_progress(
                     provider,
                     &inputs,
                     || self.binding_current(&embedding, Some(&workspace.workspace_id)),
                     &mut embedding_progress,
-                );
-                let space = provider
-                    .and_then(EmbeddingProvider::space_id)
-                    .map(str::to_owned);
-                let mut offset = 0;
+                ).into_iter();
+                // Scatter before writing any file. A stale file or failed commit
+                // must never shift another document's vectors.
+                for doc in prepared.iter_mut().flatten() {
+                    for slot in doc.vectors.iter_mut().filter(|slot| slot.is_none()) {
+                        *slot = fresh.next().flatten();
+                    }
+                }
+                debug_assert!(fresh.next().is_none());
+                let binding = embedding.clone();
                 batch.iter().zip(prepared.into_iter().map(move |result| {
-                    let doc = result?;
-                    let start = offset;
-                    // 提交失败或文件过期也必须消费自己的向量，不能串到下一篇。
-                    offset += doc.embed_limit;
-                    self.commit_file(doc, &vectors[start..offset], space.as_deref())
+                    self.commit_file(result?, &binding)
                 }))
             })
     }
@@ -728,13 +770,17 @@ impl SqliteIndex {
         } else {
             max_embed_chunks_for_depth(file.processing_depth, file.size_bytes, embedding.local)
         };
-        Ok(PreparedFile {
+        let mut doc = PreparedFile {
             file,
             title,
-            embed_limit: chunks.len().min(embed_budget),
+            vectors: vec![None; chunks.len().min(embed_budget)],
             chunks,
             parsed: parsed_to_store.map(|(parser, fingerprint)| (parser, fingerprint, text)),
-        })
+        };
+        if !doc.vectors.is_empty() && let Some(provider) = embedding.provider.as_deref() {
+            self.restore_vectors(&mut doc, provider)?;
+        }
+        Ok(doc)
     }
 
     #[cfg(test)]
@@ -771,10 +817,15 @@ impl SqliteIndex {
                 break;
             }
             on_progress(done, texts.len(), false);
-            match embedder.embed_batch(group) {
+            match embedder.embed_batch_slots(group) {
                 Ok(batch) if batch.len() == group.len() => {
-                    for (slot, vector) in slots.iter_mut().zip(batch) {
-                        *slot = Some(vector);
+                    for (slot, item) in slots.iter_mut().zip(batch) {
+                        *slot = item;
+                    }
+                    if slots.iter().any(Option::is_none) {
+                        // The bridge already attempted fallback. Do not fan out
+                        // or start another group after a partial outage/quota.
+                        break;
                     }
                     last_failed = false;
                 }
@@ -810,28 +861,39 @@ impl SqliteIndex {
     fn commit_file(
         &self,
         doc: PreparedFile<'_>,
-        chunk_vectors: &[Option<Vec<f32>>],
-        space_id: Option<&str>,
+        binding: &EmbeddingSnapshot,
     ) -> Result<(), IndexError> {
         let PreparedFile {
             file,
             title,
             chunks,
             parsed,
-            ..
+            vectors: chunk_vectors,
         } = doc;
         {
+            // Same lock order as replace_embedding. No network call is made
+            // while holding the settings lock or the SQLite transaction.
+            let settings = self.runtime_settings.read()
+                .map_err(|_| IndexError::Embedding("无法读取向量配置".into()))?;
+            let space_id = match (&settings.embedding.provider, &binding.provider) {
+                (Some(current), Some(old)) if Arc::ptr_eq(current, old)
+                    && !settings.disabled_embed_workspaces.contains(&file.workspace_id) =>
+                    old.space_id().filter(|s| !s.is_empty()),
+                _ => None,
+            };
             let mut conn = self.catalog.conn()?;
             let tx = conn.transaction()?;
             // A newer scan may supersede this file while embedding is in flight.
             let updated = tx.execute(
                 "UPDATE files SET index_state = 'indexed', indexed_at = ?2, error_message = NULL
                  WHERE file_id = ?1 AND content_hash = ?3 AND rel_path = ?4 AND visibility = ?5
+                   AND workspace_id = ?6 AND doc_id = ?7
                    AND index_state <> 'deleted' AND EXISTS (
                      SELECT 1 FROM workspaces w
                      WHERE w.workspace_id = files.workspace_id AND w.default_depth <> 'catalog-only'
                    )",
-                params![file.file_id, now_iso(), file.content_hash, file.rel_path, file.visibility],
+                params![file.file_id, now_iso(), file.content_hash, file.rel_path, file.visibility,
+                    file.workspace_id, file.doc_id],
             )?;
             if updated == 0 {
                 return Ok(());
@@ -2185,6 +2247,8 @@ fn file_stem(rel_path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    mod rebuild;
+
     use super::*;
     use crate::HashingEmbedding;
     use savalet_catalog::SqliteCatalog;

@@ -31,6 +31,22 @@ export class EmbeddingHttpError extends Error {
   }
 }
 
+/** Only for a negotiated document batch. No upstream error or input goes on the wire. */
+export class PartialEmbeddingError extends Error {
+  readonly rows: { index: number; embedding: number[] }[];
+  readonly missing: number[];
+
+  constructor(rows: (number[] | undefined)[], cause: unknown) {
+    super("PARTIAL_EMBEDDING", { cause });
+    this.rows = [];
+    this.missing = [];
+    for (const [index, embedding] of rows.entries()) {
+      if (embedding) this.rows.push({ index, embedding });
+      else this.missing.push(index);
+    }
+  }
+}
+
 function invalid(): never {
   throw new Error("INVALID_EMBED_RESPONSE");
 }
@@ -41,11 +57,13 @@ export async function requestEmbeddings(
   input: string | string[],
   fetchImpl: typeof fetch,
   signal: AbortSignal,
+  maySend: () => boolean = () => true,
 ): Promise<number[][]> {
   if (target.protocol === "disabled" || target.protocol === "local_hash") throw new Error("EMBED_LOCAL_ONLY");
   const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json" };
   const post = async (url: string, payload: unknown) => {
     signal.throwIfAborted();
+    if (!maySend()) throw new Error("EMBED_BATCH_STOPPED");
     const response = await fetchImpl(url, {
       method: "POST", redirect: "error", headers, body: JSON.stringify(payload), signal,
     });
@@ -117,8 +135,12 @@ export async function embedWithFallback(
   input: string | string[],
   fetchImpl: typeof fetch,
   signal: AbortSignal,
+  preservePartial = false,
 ): Promise<number[][]> {
-  const run = (texts: string | string[]) => requestEmbeddings(target, texts, fetchImpl, signal);
+  let stopped = false;
+  let failure: unknown;
+  const run = (texts: string | string[]) =>
+    requestEmbeddings(target, texts, fetchImpl, signal, () => !stopped);
   try {
     return await run(input);
   } catch (error) {
@@ -128,15 +150,28 @@ export async function embedWithFallback(
   }
   // First verify the endpoint actually accepts one item. Keep remaining work bounded and ordered.
   const first = (await run(input[0]!))[0]!;
-  const vectors = [first];
+  if (target.dimensions && first.length !== target.dimensions) invalid();
+  const vectors = new Array<number[]>(input.length);
+  vectors[0] = first;
   let cursor = 1;
   await Promise.all(Array.from({ length: Math.min(4, input.length - 1) }, async () => {
-    while (cursor < input.length) {
+    // Stop dispatch immediately, but drain the other in-flight requests under
+    // the original deadline. A late quota error still needs to trip the breaker.
+    while (!stopped && cursor < input.length) {
       const index = cursor++;
-      const [vector] = await run(input[index]!);
-      if (!vector || vector.length !== first.length) invalid();
-      vectors[index] = vector;
+      try {
+        const [vector] = await run(input[index]!);
+        if (!vector || vector.length !== first.length) invalid();
+        vectors[index] = vector;
+      } catch (error) {
+        if (!stopped || (error instanceof EmbeddingHttpError && error.quota)) failure = error;
+        stopped = true;
+      }
     }
   }));
+  if (stopped) {
+    if (preservePartial) throw new PartialEmbeddingError(vectors, failure);
+    throw failure;
+  }
   return vectors;
 }

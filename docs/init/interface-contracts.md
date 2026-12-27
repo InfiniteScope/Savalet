@@ -426,7 +426,11 @@ Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[]
 
 `chunk_vectors` 按 `space_id` 与 `dim` 同时匹配。本地哈希使用 `hashing-v1`，桥接模型按协议、规范化服务地址和模型名计算 128 位摘要，不包含密钥字段。检索先检查作用域内是否有匹配向量，取回查询向量后再次核对。旧行保留空标记，使用词法检索。状态统计仅计已索引文件的已存向量，依次统计匹配、其他模型或维度、未标记。主人专用的 `GET /api/admin/models/embedding/status` 返回保存时间、模式、应用状态和工作区计数。无法确认运行配置时 `applied` 为 `null`，旧服务缺少统计时返回 503 `EMBEDDING_STATUS_UNAVAILABLE`。
 
-工作区的 `embed_enabled: false` 同时禁止新向量生成和使用已有向量。分区覆盖生效时，本机配置以 `embed_default` 记录原目录设置，`embed_enabled` 用于启动时的首次扫描。SQLite 只读适配器按 `vector_exclusions` 排除停用工作区，并在存在 `vector_binding` 记录时核对模型与维度。兼容性计数描述存量，停用分区不会删除已存向量。
+一体启动器为内置桥与本次启动的 Rust 子进程单独生成随机凭据。仅已绑定的索引批次通过 `X-Savalet-Partial-V1` 请求头协商部分结果。该请求头不转发给上游，也不用于单条和查询。上游拒绝批量格式时，桥先验证一条，再以最多四条并发拆单。失败时停止派发，已发请求共用原截止时间。若部分成功，桥返回 HTTP 200，载荷含 `partial_v1: true`、`space_id`、`dimensions`、带原始 `index` 的成功行 `data` 和缺失序号 `missing`。两组序号必须互斥、无重复并覆盖全部输入。限流和额度不足仍触发熔断。未协商部分响应的客户端继续收到完整批次或错误。
+
+全量重建仍核验源文件、重算分块并刷新词法索引。只有在当前预算内，且文件、工作区、可见性、内容哈希、分块序号与正文、非空模型标记及维度均匹配时，才复用已存的有效向量。只请求缺失项，按原位置写回。失败时保留匹配项与本轮校验通过的结果，并标记 `incomplete_vectors`。分块进度只统计当前批次需要生成的向量。没有变化的文件不因缺少向量触发自动重试，可在服务恢复后手动全量重建。
+
+工作区的 `embed_enabled: false` 同时禁止新向量生成和使用已有向量。分区覆盖生效时，本机配置以 `embed_default` 记录原目录设置，`embed_enabled` 用于启动时的首次扫描。SQLite 只读适配器按 `vector_exclusions` 排除停用工作区，并在存在 `vector_binding` 记录时核对模型与维度。兼容性计数描述存量，停用分区本身不会删除已存向量。停用时重建的文件只生成词法索引。
 
 一体启动器在有非默认分块或向量停用规则时使用 `savaletd --index-stdin`，经子进程标准输入发送单个 `IndexConfigureParams` JSON 后关闭写端。上限 4 MiB。首次扫描前应用全局与分区分块规则，并合并 YAML 和分区中的停用目录。此通道拒绝 `embedding` 和 `embed_enabled: true`。数据面不直接读取控制面的分区存储。此后使用常规 `index.configure` 热更新。
 

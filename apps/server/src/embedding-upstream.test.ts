@@ -96,6 +96,80 @@ test("a Gemini single-only endpoint is probed once before splitting, with one de
   assert.deepEqual(items, [[0, 1], [1, 1], [2, 1]]);
 });
 
+test("partial document results require a managed bridge capability and never forward it", async t => {
+  const token = "a".repeat(64);
+  const space_id = embeddingSpaceId(local.protocol, local.base_url, local.model_id);
+  const calls: string[] = [];
+  let failure = 503;
+  const bridge = createEmbeddingBridgeServer({
+    config: normalizeAppConfig({}, {}), resolve_embedding: () => local,
+    require_binding: true, partial_batch_token: token,
+    fetch_impl: async (_, init) => {
+      assert.equal(new Headers(init?.headers).has("x-savalet-partial-v1"), false);
+      assert(!String(init?.body).includes(token));
+      const { input } = JSON.parse(String(init?.body));
+      calls.push(Array.isArray(input) ? "batch" : input);
+      if (Array.isArray(input)) return Response.json({}, { status: 415 });
+      if (input === "1") return Response.json({}, { status: failure });
+      if (input !== "0") await new Promise(resolve => setTimeout(resolve, 15));
+      return Response.json({ data: [{ embedding: [Number(input), 1] }] });
+    },
+  });
+  await bridge.listen(0, "127.0.0.1");
+  t.after(() => bridge.close());
+  const send = (capability: string, purpose = "document") => fetch(bridge.endpoint!, {
+    method: "POST", headers: { "x-savalet-partial-v1": capability },
+    body: JSON.stringify({ input: ["0", "1", "2", "3", "4", "5", "6"], purpose, space_id, dimensions: 2, local: true }),
+  });
+  assert.equal((await send("invalid")).status, 502);
+  assert.equal((await send(token, "query")).status, 502);
+  calls.length = 0;
+  failure = 429;
+  const response = await send(token);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.partial_v1, true);
+  assert.equal(body.space_id, space_id);
+  assert.deepEqual(body.data, [0, 2, 3, 4].map(index => ({ index, embedding: [index, 1] })));
+  assert.deepEqual(body.missing, [1, 5, 6]);
+  // The first four workers had already been dispatched. No further call or retry.
+  assert.deepEqual(calls, ["batch", "0", "1", "2", "3", "4"]);
+  assert.equal((await send(token)).status, 402);
+  assert.equal(calls.length, 6);
+});
+
+test("one batch deadline preserves earlier single successes and schedules no work after abort", async t => {
+  const token = "b".repeat(64);
+  const calls: string[] = [];
+  const bridge = createEmbeddingBridgeServer({
+    config: normalizeAppConfig({}, {}), resolve_embedding: () => local, timeout_ms: 500,
+    require_binding: true, partial_batch_token: token,
+    fetch_impl: async (_, init) => {
+      const { input } = JSON.parse(String(init?.body));
+      calls.push(Array.isArray(input) ? "batch" : input);
+      if (Array.isArray(input)) return Response.json({}, { status: 415 });
+      if (input === "a") return Response.json({ data: [{ embedding: [1, 0] }] });
+      const signal = init!.signal!;
+      return new Promise<Response>((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  await bridge.listen(0, "127.0.0.1");
+  t.after(() => bridge.close());
+  const response = await fetch(bridge.endpoint!, {
+    method: "POST", headers: { "x-savalet-partial-v1": token },
+    body: JSON.stringify({
+      input: ["a", "b", "c", "d", "e", "f"], purpose: "document", dimensions: 2, local: true,
+      space_id: embeddingSpaceId(local.protocol, local.base_url, local.model_id),
+    }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.data, [{ index: 0, embedding: [1, 0] }]);
+  assert.deepEqual(body.missing, [1, 2, 3, 4, 5]);
+  assert.deepEqual(calls, ["batch", "a", "b", "c", "d", "e"]);
+});
+
 test("embedding bridge uses the configured dimensions and rejects upstream changes", async t => {
   let vector = [1, 0];
   const bridge = createEmbeddingBridgeServer({

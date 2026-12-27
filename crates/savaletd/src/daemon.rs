@@ -187,8 +187,14 @@ pub fn managed_provider(
         if endpoint.is_empty() {
             return Err(DaemonError::InvalidParams("启动时未开启向量桥".into()));
         }
-        let bridge =
+        let mut bridge =
             LoopbackHttpEmbedding::new(endpoint, dimensions)?.with_space(space_id, *local)?;
+        // Never negotiate partial results with a standalone/configured upstream.
+        if std::env::var("SAVALET_EMBED_BRIDGE_ENDPOINT").as_deref() == Ok(endpoint) {
+            if let Ok(token) = std::env::var("SAVALET_EMBED_PARTIAL_V1") {
+                bridge = bridge.with_partial_batch_token(token)?;
+            }
+        }
         Ok(Some(Arc::new(bridge)))
     } else {
         Ok(Some(Arc::new(HashingEmbedding::new(dimensions)?)))

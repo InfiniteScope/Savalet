@@ -180,7 +180,10 @@ function startSavaletd(config, configPath, savaletLogger, embedding, initialInde
       return !privateNames.has(key) && (!key.startsWith("SAVALET_") || allowed.has(key));
     }));
     daemonEnv.SAVALET_EMBED_RUNTIME = JSON.stringify(embedding);
-    if (bridge?.endpoint) daemonEnv.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint;
+    if (bridge?.endpoint) {
+      daemonEnv.SAVALET_EMBED_BRIDGE_ENDPOINT = bridge.endpoint;
+      daemonEnv.SAVALET_EMBED_PARTIAL_V1 = partialBatchToken;
+    }
     if (config.deployment.mode === "local") {
       daemonEnv.SAVALET_LOCAL_IPC_PORT_FALLBACK = "1";
     }
@@ -264,6 +267,8 @@ let daemonChild = null;
 let daemonClosed = null;
 let appServer = null;
 let bridge = null;
+// Only this launcher's own embedding bridge and its child share the capability.
+const partialBatchToken = randomBytes(32).toString("hex");
 let savaletLogger;
 let startupStage = "读取本地配置";
 let shutdownPromise = null;
@@ -431,6 +436,7 @@ async function startLocal() {
       savalet_logger: savaletLogger,
       resolve_embedding: () => modelRegistry.getActiveEmbeddingTarget(),
       require_binding: true,
+      partial_batch_token: partialBatchToken,
       resolve_document_parser: () => ragSettings.getEffectiveDocumentParserConfig(),
     });
     const endpoint = new URL(config.embedding.bridge_endpoint);

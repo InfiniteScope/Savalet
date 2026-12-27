@@ -30,6 +30,12 @@ pub trait EmbeddingProvider: Send + Sync {
         texts.iter().map(|text| self.embed(text)).collect()
     }
 
+    /// Indexing can retain validated successes from a partially failed batch.
+    /// Callers of embed_batch still require a complete, ordered result.
+    fn embed_batch_slots(&self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>, IndexError> {
+        Ok(self.embed_batch(texts)?.into_iter().map(Some).collect())
+    }
+
     /// A bridge that already handles unsupported batch formats owns the retry.
     fn handles_batch_fallback(&self) -> bool {
         false
@@ -157,14 +163,17 @@ pub(crate) fn vector_to_blob(vector: &[f32]) -> Vec<u8> {
     blob
 }
 
-#[cfg(test)]
-fn blob_to_vector(blob: &[u8]) -> Option<Vec<f32>> {
+pub(crate) fn blob_to_vector(blob: &[u8]) -> Option<Vec<f32>> {
     if blob.len() % 4 != 0 {
         return None;
     }
     let mut vector = Vec::with_capacity(blob.len() / 4);
     for chunk in blob.chunks_exact(4) {
-        vector.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !value.is_finite() {
+            return None;
+        }
+        vector.push(value);
     }
     Some(vector)
 }
@@ -185,6 +194,7 @@ pub struct LoopbackHttpEmbedding {
     timeout: Duration,
     space_id: OnceLock<Option<String>>,
     local_limits: Option<bool>,
+    partial_batch_token: Option<String>,
 }
 
 impl LoopbackHttpEmbedding {
@@ -201,12 +211,21 @@ impl LoopbackHttpEmbedding {
             timeout: Duration::from_millis(DEFAULT_EMBEDDING_TIMEOUT_MS),
             space_id: OnceLock::new(),
             local_limits: None,
+            partial_batch_token: None,
         })
     }
 
     pub fn with_space(mut self, id: &str, local: bool) -> Result<Self, IndexError> {
         self.check_space(Some(id))?;
         self.local_limits = Some(local);
+        Ok(self)
+    }
+
+    pub fn with_partial_batch_token(mut self, token: String) -> Result<Self, IndexError> {
+        if self.local_limits.is_none() || token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(IndexError::Embedding("无效的批量向量桥绑定".into()));
+        }
+        self.partial_batch_token = Some(token);
         Ok(self)
     }
 
@@ -232,7 +251,7 @@ impl LoopbackHttpEmbedding {
         self
     }
 
-    fn post_json(&self, mut body: Value) -> Result<Value, IndexError> {
+    fn post_json(&self, mut body: Value, partial_token: Option<&str>) -> Result<Value, IndexError> {
         if let Some(id) = self.space_id() {
             body["space_id"] = Value::String(id.into());
         }
@@ -240,8 +259,11 @@ impl LoopbackHttpEmbedding {
             body["local"] = Value::Bool(local);
         }
         let payload = body.to_string();
+        let capability = partial_token
+            .map(|token| format!("X-Savalet-Partial-V1: {token}\r\n"))
+            .unwrap_or_default();
         let request = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            "POST {} HTTP/1.1\r\nHost: {}\r\n{capability}Content-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
             self.path,
             self.host_header,
             payload.len(),
@@ -340,7 +362,7 @@ impl LoopbackHttpEmbedding {
             "purpose": purpose,
             "dimensions": self.dimensions,
         });
-        let parsed = self.post_json(payload)?;
+        let parsed = self.post_json(payload, None)?;
         let vector_value = parsed
             .get("embedding")
             .or_else(|| parsed.get("data")?.get(0)?.get("embedding"))
@@ -371,11 +393,28 @@ impl EmbeddingProvider for LoopbackHttpEmbedding {
     }
 
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, IndexError> {
+        self.batch_slots(texts, None)?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| IndexError::Embedding("批量向量响应不完整".into()))
+    }
+
+    fn embed_batch_slots(&self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>, IndexError> {
+        self.batch_slots(texts, self.partial_batch_token.as_deref())
+    }
+}
+
+impl LoopbackHttpEmbedding {
+    fn batch_slots(
+        &self,
+        texts: &[&str],
+        partial_token: Option<&str>,
+    ) -> Result<Vec<Option<Vec<f32>>>, IndexError> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
         if texts.len() == 1 {
-            return Ok(vec![self.embed(texts[0])?]);
+            return Ok(vec![Some(self.embed(texts[0])?)]);
         }
 
         let payload = serde_json::json!({
@@ -383,38 +422,67 @@ impl EmbeddingProvider for LoopbackHttpEmbedding {
             "purpose": EmbeddingPurpose::Document,
             "dimensions": self.dimensions,
         });
-        let parsed = self.post_json(payload)?;
+        let parsed = self.post_json(payload, partial_token)?;
+        self.parse_batch(&parsed, texts.len(), partial_token.is_some())
+    }
+
+    fn parse_batch(
+        &self,
+        parsed: &Value,
+        size: usize,
+        negotiated: bool,
+    ) -> Result<Vec<Option<Vec<f32>>>, IndexError> {
+        let invalid = || IndexError::Embedding("批量向量序号缺失、越界或重复".into());
         let data = parsed
             .get("data")
             .and_then(Value::as_array)
             .ok_or_else(|| IndexError::Embedding("回环批量 Embedding 响应缺少 data 数组".to_string()))?;
-        if data.len() != texts.len() {
-            return Err(IndexError::Embedding(format!(
-                "回环批量 Embedding 返回条数不匹配：期望 {}，实际 {}",
-                texts.len(),
-                data.len()
-            )));
+        let partial = parsed.get("partial_v1").is_some();
+        let missing: &[Value] = if partial {
+            if !negotiated || parsed["partial_v1"] != true
+                || parsed["dimensions"].as_u64() != Some(self.dimensions as u64)
+                || self.space_id().is_none() || parsed["space_id"].as_str() != self.space_id()
+            {
+                return Err(IndexError::Embedding("批量向量响应与协定不符".into()));
+            }
+            let rows = parsed["missing"].as_array().ok_or_else(invalid)?;
+            if rows.is_empty() || data.is_empty() {
+                return Err(invalid());
+            }
+            rows
+        } else {
+            if parsed.get("missing").is_some() {
+                return Err(invalid());
+            }
+            &[]
+        };
+        if data.len() + missing.len() != size {
+            return Err(invalid());
         }
-
-        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+        let mut seen = vec![false; size];
+        let mut result = vec![None; size];
+        let index_of = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok())
+            .filter(|&i| i < size).ok_or_else(invalid);
+        for pos in missing {
+            if std::mem::replace(&mut seen[index_of(pos)?], true) {
+                return Err(invalid());
+            }
+        }
         for (fallback_idx, item) in data.iter().enumerate() {
             let idx = match item.get("index") {
-                None => fallback_idx,
-                Some(index) => index
-                    .as_u64()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| IndexError::Embedding("批量向量序号无效".into()))?,
+                None if !partial => fallback_idx,
+                None => return Err(invalid()),
+                Some(index) => index_of(index)?,
             };
+            if std::mem::replace(&mut seen[idx], true) {
+                return Err(invalid());
+            }
             let vec_val = item
                 .get("embedding")
                 .ok_or_else(|| IndexError::Embedding("回环批量 Embedding 项缺少 embedding".to_string()))?;
-            indexed.push((idx, self.parse_vector_value(vec_val)?));
+            result[idx] = Some(self.parse_vector_value(vec_val)?);
         }
-        indexed.sort_by_key(|(idx, _)| *idx);
-        if indexed.iter().enumerate().any(|(i, (idx, _))| i != *idx) {
-            return Err(IndexError::Embedding("批量向量序号缺失、越界或重复".into()));
-        }
-        Ok(indexed.into_iter().map(|(_, vec)| vec).collect())
+        Ok(result)
     }
 }
 
@@ -617,6 +685,33 @@ mod tests {
         let v2 = embedder.embed_query("world").unwrap();
         assert_eq!(v2, vec![0.1f32, 0.2, 0.3]);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn partial_results_are_bound_and_cover_every_input_exactly_once() {
+        let id = "3".repeat(32);
+        let bridge = LoopbackHttpEmbedding::new("http://127.0.0.1:8899/embed", 1).unwrap()
+            .with_space(&id, true).unwrap();
+        let valid = serde_json::json!({
+            "space_id": id, "dimensions": 1, "partial_v1": true, "missing": [1],
+            "data": [{"index": 2, "embedding": [2]}, {"index": 0, "embedding": [0]}]
+        });
+        assert!(bridge.parse_batch(&valid, 3, false).is_err());
+        assert_eq!(bridge.parse_batch(&valid, 3, true).unwrap(), vec![Some(vec![0.]), None, Some(vec![2.])]);
+        for (path, value) in [
+            ("/missing", serde_json::json!([])),
+            ("/missing/0", serde_json::json!(2)),
+            ("/missing/0", serde_json::json!(3)),
+            ("/data/0/index", serde_json::json!(null)),
+            ("/data/0/index", serde_json::json!(0)),
+            ("/data/0/embedding", serde_json::json!([1, 2])),
+            ("/dimensions", serde_json::json!(2)),
+            ("/space_id", serde_json::json!("4".repeat(32))),
+        ] {
+            let mut malformed = valid.clone();
+            *malformed.pointer_mut(path).unwrap() = value;
+            assert!(bridge.parse_batch(&malformed, 3, true).is_err(), "{path}");
+        }
     }
 
     #[test]
