@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { desktopEnvironment } from "./dev-engine.mjs";
+import { boundIpcAddress, watchManagedDaemon } from "../../scripts/managed-daemon.mjs";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -69,4 +71,54 @@ test("standalone builds and attached cores do not build a second daemon", () => 
   }
   const env = {};
   assert.equal(desktopEnvironment("build", env, unexpected), env);
+});
+
+test("the managed daemon must announce an actual plain loopback IPC address", () => {
+  for (const host of ["127.0.0.1", "[::1]", "localhost"]) {
+    const address = "http://" + host + ":39729/ipc/v1";
+    assert.equal(boundIpcAddress(address), address);
+  }
+  for (const address of [
+    "invalid", "http://127.0.0.1:0/ipc/v1", "https://127.0.0.1:8777/ipc/v1",
+    "http://192.0.2.1:8777/ipc/v1", "http://127.0.0.1:8777/other",
+    "http://user:private@127.0.0.1:8777/ipc/v1", "http://127.0.0.1:8777/ipc/v1?private",
+    "http://127.0.0.1:8777/ipc/v1#private",
+  ]) {
+    assert.throws(() => boundIpcAddress(address), { message: "savaletd 返回了无效的回环 IPC 地址" });
+  }
+});
+
+test("a listening line alone never certifies startup when the child exits or IPC fails", async () => {
+  const child = new EventEmitter();
+  const watch = watchManagedDaemon(child, () => assert.fail("no live workbench yet"));
+  await assert.rejects(watch.verify(async () => { throw new Error("private"); }), e =>
+    e.message.includes("启动自检") && !e.message.includes("private"));
+  await assert.rejects(watch.verify(async () => ({})), /启动自检/);
+  const pending = watch.verify(() => new Promise(() => {}));
+  child.emit("exit");
+  await assert.rejects(pending, /启动期间已退出/);
+  assert.throws(() => watch.ready(), /启动期间已退出/);
+  child.emit("close");
+});
+
+test("a daemon exit after a healthy check but before announcing the workbench fails startup", async () => {
+  const child = new EventEmitter();
+  const watch = watchManagedDaemon(child, () => assert.fail("not ready yet"));
+  await watch.verify(async () => ({ version: "fixture" }));
+  child.exitCode = 0;
+  assert.throws(() => watch.ready(), /启动期间已退出/);
+});
+
+test("only an unexpected exit of a ready managed daemon emits one disconnect diagnostic", async () => {
+  for (const intentional of [true, false]) {
+    const child = new EventEmitter();
+    let notices = 0;
+    const watch = watchManagedDaemon(child, () => { notices++; });
+    await watch.verify(async () => ({ version: "fixture" }));
+    watch.ready();
+    if (intentional) watch.stop();
+    child.emit("exit");
+    child.emit("close");
+    assert.equal(notices, intentional ? 0 : 1);
+  }
 });

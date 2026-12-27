@@ -10,7 +10,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
-import { isIP } from "node:net";
+import { boundIpcAddress, isLoopbackHost, watchManagedDaemon } from "./managed-daemon.mjs";
 import { join, resolve } from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline";
@@ -21,6 +21,7 @@ import { enableCompileCache } from "node:module";
 if (!process.env.NODE_COMPILE_CACHE) enableCompileCache();
 const {
   createEmbeddingBridgeServer,
+  createIpcClient,
   createKnowledgeOrgStore,
   createModelRegistryStore,
   embeddingRuntime,
@@ -88,11 +89,6 @@ function manageExtension(server, port) {
   console.log(`SAVALET_EXTENSION_READY ${port}`);
 }
 
-function isLoopbackHost(host) {
-  return host === "localhost" || host === "::1" || host === "[::1]" ||
-    (isIP(host) === 4 && host.startsWith("127."));
-}
-
 async function listenLocal(listen, { host, port, defaultPort, local, label }) {
   try {
     return await listen(port, host);
@@ -124,9 +120,8 @@ function resolveSavaletdBinary(savaletLogger) {
   }
   if (selected) {
     const mtime = selected.stat.mtime.toISOString();
-    console.log(`[savaletd] 使用二进制文件 ${selected.candidate} (mtime ${mtime})`);
+    console.log(`[savaletd] 使用本地二进制文件 (mtime ${mtime})`);
     savaletLogger.info("launcher", "daemon_binary", "已选择 savaletd 二进制文件", {
-      path: selected.candidate,
       mtime,
     });
     return { command: selected.candidate, prefixArgs: [] };
@@ -197,6 +192,11 @@ function startSavaletd(config, configPath, savaletLogger, embedding, initialInde
     });
     daemonChild = child;
     daemonClosed = new Promise((resolveClosed) => child.once("close", resolveClosed));
+    daemonWatch = watchManagedDaemon(child, () => {
+      const message = "本机数据服务意外退出，工作台仍保持打开。请先保存工作，再重启 Savalet 恢复知识库服务。";
+      console.error(message);
+      savaletLogger.error("launcher", "daemon_disconnected", message);
+    });
 
     let settled = false;
     const timer = setTimeout(() => {
@@ -215,19 +215,20 @@ function startSavaletd(config, configPath, savaletLogger, embedding, initialInde
     }
     const readyPrefix = "savaletd listening on ";
     createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
-      if (line.trim().length > 0) {
-        console.log(`[savaletd] ${line}`);
-        savaletLogger.info("savaletd", "stdout", line.trim());
-      }
-      if (!settled && line.startsWith(readyPrefix)) {
+      if (line.startsWith(readyPrefix)) {
+        if (settled) return;
         settled = true;
         clearTimeout(timer);
         resolveReady(line.slice(readyPrefix.length));
+      } else if (line.trim().length > 0) {
+        const text = redactText(line.trim());
+        console.log(`[savaletd] ${text}`);
+        savaletLogger.info("savaletd", "stdout", text);
       }
     });
 
     createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", (line) => {
-      const trimmed = line.trim();
+      const trimmed = redactText(line.trim());
       if (trimmed.length === 0) return;
       lastStderr = trimmed;
       const isError = /(^savaletd: |失败|异常|error|panic)/i.test(trimmed);
@@ -265,6 +266,7 @@ function startSavaletd(config, configPath, savaletLogger, embedding, initialInde
 
 let daemonChild = null;
 let daemonClosed = null;
+let daemonWatch = null;
 let appServer = null;
 let bridge = null;
 // Only this launcher's own embedding bridge and its child share the capability.
@@ -275,6 +277,7 @@ let shutdownPromise = null;
 let shutdownCode = 0;
 
 async function stopDaemon() {
+  daemonWatch?.stop();
   const child = daemonChild;
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) {
     await daemonClosed;
@@ -395,7 +398,7 @@ async function startLocal() {
     mirror_console: false,
   });
   savaletLogger.info("launcher", "startup", "正在启动 Savalet 本机一体化服务", {
-    config_path: configPath ?? "(default)",
+    config_source: configPath ? "file" : "default",
     deployment_mode: config.deployment.mode,
   });
 
@@ -470,17 +473,17 @@ async function startLocal() {
   }
 
   startupStage = "启动 Rust 数据面";
-  const ipc = new URL(attached ? new URL("/ipc/v1", attachedEndpoint) : await startSavaletd(
+  const ipc = boundIpcAddress(attached ? new URL("/ipc/v1", attachedEndpoint).href : await startSavaletd(
     config, configPath, savaletLogger, embedding, startupIndexSettings(config, dataDir, ragSettings),
   ));
-  if (ipc.protocol !== "http:" || !isLoopbackHost(ipc.hostname) || !ipc.port ||
-      ipc.username || ipc.password || ipc.pathname !== "/ipc/v1" || ipc.search || ipc.hash) {
-    throw new Error("savaletd 返回了无效的回环 IPC 地址");
+  if (!attached) {
+    // Only this launcher owns the child. Reused cores use their explicit
+    // configuration and attach handshake, never the managed-child probe.
+    process.env.SAVALET_IPC_ENDPOINT = ipc;
+    const client = createIpcClient({ ...config, ipc: { ...config.ipc, endpoint: ipc } }, process.env);
+    await daemonWatch.verify(() => client.health());
   }
-  if (ipc.port !== (new URL(config.ipc.endpoint).port || "8788")) {
-    process.env.SAVALET_IPC_ENDPOINT = ipc.href;
-  }
-  console.log(`[2/3] Rust 数据面 savaletd 已就绪：${ipc.href}`);
+  console.log(`[2/3] Rust 数据面 savaletd 已就绪：${ipc}`);
 
   startupStage = "启动工作台 HTTP 服务";
   const started = await createServerFromConfig({
@@ -500,7 +503,8 @@ async function startLocal() {
     local,
     label: "工作台",
   });
-  if (process.env.SAVALET_DESKTOP_HOST === "1") {
+  const desktop = process.env.SAVALET_DESKTOP_HOST === "1";
+  if (desktop) {
     if (desktopParent && packaged && local && cwd === process.env.SAVALET_HOME) {
       try {
         const { publishDesktop } = await import("../apps/cli/src/agent/desktop.ts");
@@ -513,6 +517,9 @@ async function startLocal() {
       const { rememberDataLocation } = await import("../apps/server/src/data-transfer.ts");
       rememberDataLocation(dataDir);
     }
+  }
+  daemonWatch?.ready();
+  if (desktop) {
     // 桌面壳随后仍通过 /health 校验本次启动的实例 ID。
     console.error(`SAVALET_READY_PORT ${address.port}`);
   }
@@ -521,8 +528,8 @@ async function startLocal() {
   const routingSummary = modelRegistry.getRoutingSummary();
   const ownerConfigured = Boolean(readOwnerToken(config, process.env));
   console.log(`[3/3] Web 控制台与 API 网关已启动：${appServer.url}`);
-  console.log(`      配置文件：${started.source_path ?? "(默认)"}`);
-  console.log(`      日志文件：${started.log_file ?? "(内存模式)"}`);
+  console.log(`      配置来源：${started.source_path ? "本机配置文件" : "默认设置"}`);
+  console.log(`      日志：${started.log_file ? "已写入本机日志文件" : "内存模式"}`);
   console.log(`      运行模式：${config.deployment.mode === "local" ? "个人工作台" : "服务器"}`);
   if (appServer.runtime.plugin_host.isEnabled("blog-public")) console.log("      公开问答：已启用");
   console.log(
