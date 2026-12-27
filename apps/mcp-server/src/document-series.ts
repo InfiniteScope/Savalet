@@ -1,6 +1,7 @@
 import type { Evidence, FileRecord, IndexSearchParams, SavaletdClient } from "@savalet/contracts";
 import { ipcDenialCode } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
+import { textPrefix } from "./text.ts";
 
 // Limit the extra catalogue read to open-ended requests for past examples.
 // Literal references, specific years and comparisons need the original ranking.
@@ -118,7 +119,7 @@ function sectionExcerpt(evidence: Evidence, includeIntro: boolean): Evidence | u
     const heading = marker?.[1] ?? marker?.[0];
     if (heading) {
       const title = heading.split(/[。；;]/u, 1)[0]!;
-      labels.push(address + (title.length > 96 ? title.slice(0, 95) + "…" : title));
+      labels.push(address + (title.length > 96 ? textPrefix(title, 95) + "…" : title));
     } else if (/^\d{1,2}(?:\.\d+){0,3}[.．、\s]\s*\p{L}.{1,64}$/u.test(text)) {
       numbered.push(address + text);
     } else if (includeIntro && index < 6 && (YEAR.test(text) || intro.length === 0) && text.length <= 96) {

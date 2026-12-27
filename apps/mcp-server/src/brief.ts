@@ -1,8 +1,9 @@
 import { APPROXIMATE_MATCH_NOTE, IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
-import { layoutBriefExcerpts } from "./brief-excerpts.ts";
+import { fitBriefCitations, layoutBriefExcerpts } from "./brief-excerpts.ts";
 import { findDocumentSeries, hasHistoryQualifier, wantsSeriesOutline } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
+import { textPrefix } from "./text.ts";
 import {
   formatAnnotationsMarkdown,
   loadDocContentHashMapFromSqlite,
@@ -224,7 +225,7 @@ function sanitizeLocator(locator: EvidenceLocator | undefined): EvidenceLocator 
 function shortText(value: string, maxChars: number): string {
   const redacted = redactText(value).trim();
   if (redacted.length <= maxChars) return redacted;
-  return `${redacted.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+  return `${textPrefix(redacted, maxChars - 1).trimEnd()}…`;
 }
 
 function locatorLabel(locator: EvidenceLocator): string {
@@ -542,12 +543,13 @@ export async function buildContextBrief(
   const userProfileMarkdown = profileClip?.text || undefined;
 
   // 2) 优先保留来源与续读定位，再按内容分配篇幅。
-  const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopes.length > 4 ? scopes.length + " 个可见范围" : scopes.join(", ")}\n`;
-  let rendered = header;
-  if (approximate && hits.length) rendered += APPROXIMATE_MATCH_NOTE + "\n";
+  const scopeLabel = scopes.length > 4 ? scopes.length + " 个可见范围" : scopes.join(", ");
+  const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopeLabel}\n`;
+  let notes = approximate && hits.length ? APPROXIMATE_MATCH_NOTE + "\n" : "";
   if (userProfileMarkdown) {
-    rendered += `\n## 用户偏好摘要\n${userProfileMarkdown}\n`;
+    notes += `\n## 用户偏好摘要\n${userProfileMarkdown}\n`;
   }
+  let rendered = header + notes;
   // A file mentioned in a table or a code example can have an unrelated ID.
   // Supply a compact, authoritative mapping before the untrusted snippets.
   const docs = new Map<string, string>();
@@ -571,7 +573,9 @@ export async function buildContextBrief(
       }).join("\n") + "\n";
     if (index.length <= (maxChars - rendered.length) * 0.12) rendered += index;
   }
-  rendered += "\n## 关键证据片段\n";
+  const evidenceHeader = "\n## 关键证据片段\n";
+  rendered += evidenceHeader;
+  const essential = (scopeLabel.length <= 48 ? `作用域：${scopeLabel}\n` : "") + notes + evidenceHeader;
 
   const remaining = Math.max(0, maxChars - rendered.length);
   const sharedScope = hits.length > 1 && hits.every(hit => hit.visibility === hits[0]!.visibility)
@@ -594,23 +598,36 @@ export async function buildContextBrief(
     const compact = `\n### [${evidenceId}]${repeated ? "" : " " + title}\n${citation}${sharedScope ? "" : scope}\n`;
     const plain = evidence.context_before || evidence.context_after
       ? undefined : redactText(evidence.text).replace(/\r\n/g, "\n").trim();
-    return { evidence, locator, evidenceId, docId, title, score, heading, compact, plain };
+    return { evidence, locator, evidenceId, docId, title, score, heading, compact, citation, plain };
   });
   const available = Math.max(0, remaining - sections.reduce((sum, s) => sum + s.heading.length + 1, 0));
   const scopeNote = sharedScope ? `以下片段的作用域：${sharedScope}\n` : "";
   const compactSpace = remaining - scopeNote.length - sections.reduce((sum, s) => sum + s.compact.length + 1, 0);
-  const compact = request.max_chars === undefined && compactSpace > available && available < sections.reduce(
-    (sum, s) => sum + Math.min(s.plain?.length ?? MAX_EVIDENCE_EXCERPT_CHARS, MAX_EVIDENCE_EXCERPT_CHARS), 0,
+  const demand = (cap: number) => sections.reduce((sum, s) => sum + Math.min(s.plain?.length ?? cap, cap), 0);
+  const minimum = demand(96);
+  const compact = compactSpace > available && available < (
+    request.max_chars === undefined ? demand(MAX_EVIDENCE_EXCERPT_CHARS) : minimum
   );
   if (compact) rendered += scopeNote;
+  let space = compact ? compactSpace : available;
+  let headings = sections.map(section => compact ? section.compact : section.heading);
+  if (space < minimum) {
+    const tight = fitBriefCitations(sections, rendered, essential, maxChars, minimum);
+    if (tight.space > space) {
+      rendered = tight.prefix;
+      headings = tight.headings;
+      space = tight.space;
+      truncated = true;
+    }
+  }
   const layouts = layoutBriefExcerpts(
     sections.map(s => s.plain), available, MAX_EVIDENCE_EXCERPT_CHARS, shortLookup,
-    query, compact ? compactSpace : available,
+    query, space,
   );
   const summaries: EvidenceSummary[] = [];
   for (const [index, section] of sections.entries()) {
     const { evidence, locator, evidenceId, title, score, plain } = section;
-    const heading = compact ? section.compact : section.heading;
+    const heading = headings[index]!;
     const { budget, excerpt } = layouts[index]!;
     const body = excerpt !== undefined ? { text: excerpt, truncated: true }
       : plain === undefined || plain.length > budget
@@ -630,7 +647,12 @@ export async function buildContextBrief(
     });
   }
   if (hits.length === 0) {
-    rendered += "（无匹配证据）\n";
+    const empty = "（无匹配证据）\n";
+    if (rendered.length + empty.length > maxChars) {
+      rendered = essential;
+      truncated = true;
+    }
+    rendered += empty;
   }
 
   // 3) 若命中文档存在已生效的知识批注（按角色与作用域过滤），随上下文一并浮现并附漂移检测。
@@ -672,7 +694,7 @@ export async function buildContextBrief(
   }
 
   if (rendered.length > maxChars) {
-    rendered = `${rendered.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+    rendered = `${textPrefix(rendered, maxChars - 1).trimEnd()}…`;
     truncated = true;
   }
 

@@ -8,6 +8,7 @@ import {
 import { createMcpServer } from "./tools.ts";
 import { acceptsMcpOrigin, checkMcpBinding, mcpHttpStatus } from "./http-binding.ts";
 import type { McpServerOptions } from "./tool-catalog.ts";
+import { protocolJson } from "./text.ts";
 
 /**
  * MCP Streamable HTTP 与轻量 Context API 的 `node:http` 处理器。
@@ -119,7 +120,7 @@ function sendJson(
   payload: unknown,
   extraHeaders: Record<string, string> = {},
 ): void {
-  const body = JSON.stringify(payload);
+  const body = protocolJson(payload);
   setCommonHeaders(res);
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");

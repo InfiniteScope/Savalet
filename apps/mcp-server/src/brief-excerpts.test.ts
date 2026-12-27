@@ -52,6 +52,53 @@ test("rare literal references count once and win over prefixes, repetitions and 
   }
 });
 
+test("long paths or small explicit budgets keep quotations and all structured read locators", async () => {
+  for (const [levels, max] of [[2, 500], [65, undefined], [65, 400]] as const) {
+    const hits = Array.from({ length: 5 }, (_, i) => {
+      const item = source(i, "春季活动申报截至五月十日。活动编号 Q-" + i);
+      item.doc_id = "d_" + String(i).padStart(24, "0");
+      item.locator.path = "资料归档🧭分组/".repeat(levels) + "活动登记表.md";
+      return item;
+    });
+    const result = await brief("春季活动", hits, max);
+    assert.equal(result.evidences.length, hits.length);
+    assert.ok(result.truncated);
+    assert.ok(result.rendered_markdown.length <= (max ?? 2600));
+    for (const item of result.evidences) {
+      const original = hits.find(hit => hit.doc_id === item.doc_id)!;
+      assert.deepEqual(item.locator, original.locator);
+      assert.equal(item.visibility, original.visibility);
+      assert.equal(item.title, original.title);
+      assert.ok(item.excerpt.includes("五月十日"));
+      assert.ok(result.rendered_markdown.includes(item.excerpt));
+      assert.ok(result.rendered_markdown.includes("doc_id=" + original.doc_id));
+    }
+  }
+});
+
+test("the minimum budget preserves quotes or an explicit miss ahead of the echoed query", async () => {
+  const query = "照片🧭".repeat(124);
+  const empty = await brief(query, [], 400);
+  assert.ok(empty.rendered_markdown.length <= 400);
+  assert.match(empty.rendered_markdown, /无匹配证据/);
+  assert.equal(empty.query, query);
+  const hits = Array.from({ length: 5 }, (_, i) => {
+    const item = source(i, "照片🧭".repeat(120));
+    item.doc_id = "d_" + String(i).padStart(96, "0");
+    return item;
+  });
+  const result = await brief(query, hits, 400);
+  assert.ok(result.truncated);
+  assert.equal(result.evidences.length, hits.length);
+  assert.ok(result.rendered_markdown.length <= 400);
+  assert.ok(result.rendered_markdown.isWellFormed());
+  for (const item of result.evidences) {
+    assert.ok(item.excerpt && item.excerpt.isWellFormed());
+    assert.ok(result.rendered_markdown.includes(item.excerpt));
+    assert.ok(hits.some(hit => hit.doc_id === item.doc_id));
+  }
+});
+
 test("finish a short relevant passage without reducing the other sources to empty quotes", () => {
   const passages = ["风向 南风".repeat(400), "风向".repeat(115), "雨量".repeat(500)];
   const plans = layoutBriefExcerpts(passages, 600, 1600, false, "风向 南风", 645);

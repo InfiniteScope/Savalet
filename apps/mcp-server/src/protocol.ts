@@ -3,6 +3,7 @@ import type { Readable, Writable } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { PolicyReasonCode } from "@savalet/contracts";
 import { MCP_READ_ONLY_TOOL_NAMES, MCP_TOOL_NAMES, type McpToolCatalog, type McpToolDefinition } from "./tool-catalog.ts";
+import { protocolJson } from "./text.ts";
 
 export const APP_MCP_SERVER_NAME = "@savalet/app-mcp-server";
 export const MCP_SERVER_VERSION = "0.2.5";
@@ -75,7 +76,7 @@ function resultResponse(id: string | number | null, result: unknown): JsonRpcRes
 
 export function textResult(payload: unknown, isError = false): McpToolCallResult {
   return {
-    content: [{ type: "text", text: JSON.stringify(payload) }],
+    content: [{ type: "text", text: protocolJson(payload) }],
     ...(isError ? { isError: true } : {}),
   };
 }
@@ -204,7 +205,7 @@ export function createMcpEndpoint(
       const parsed = parseStdioMessage(line);
       if (!parsed) return null;
       const response = "error" in parsed ? parsed.error : await handleMessage(parsed.message);
-      return response ? JSON.stringify(response) : null;
+      return response ? protocolJson(response) : null;
     },
   };
 }
@@ -263,7 +264,7 @@ export async function serveStdio(
           : duplicate ? errorResponse(null, -32600, "Duplicate request ID")
           : await server.handleMessage(parsed.message, controller?.signal);
         if (response && !controller?.signal.aborted) {
-          io.output.write(JSON.stringify(response) + "\n");
+          io.output.write(protocolJson(response) + "\n");
         }
       } finally {
         if (controller && isRequestId(id)) pending.delete(id);

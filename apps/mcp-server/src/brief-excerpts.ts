@@ -1,4 +1,47 @@
 import { focusExcerpt, topicTokens } from "@savalet/policy-core";
+import type { EvidenceLocator } from "@savalet/contracts";
+
+/**
+ * A deep directory can consume a whole brief before a single passage fits.
+ * Reserve space for quotations first. Spend the remaining space on complete
+ * document IDs, then filenames, then full paths, in retrieval order.
+ * Ordinals correspond to the unabridged structured evidence array.
+ */
+export function fitBriefCitations(
+  sections: readonly { docId: string; locator: EvidenceLocator; citation: string }[],
+  preamble: string, essential: string, limit: number, desiredText: number,
+) {
+  const refs = sections.map(({ docId, locator, citation }) => {
+    const name = locator.path?.split(/[\\/]/u).at(-1);
+    const start = locator.start_line;
+    const line = start !== undefined ? `L${start}-L${locator.end_line ?? start}` : "";
+    const id = `doc_id=${docId}`;
+    return {
+      id: `\n${id}${line ? " " + line : ""}\n`,
+      name: name ? `\n${id} · ${name}${line ? ":" + line : ""}\n` : undefined,
+      full: locator.path || !line ? `\n${citation}\n` : undefined,
+    };
+  });
+  // At least half of a tight budget goes to actual evidence, unless all
+  // short quotations fit with less. Allow a newline after each passage.
+  const target = Math.min(desiredText, Math.floor((limit - essential.length) / 2));
+  const minimum = refs.reduce((sum, ref) => sum + ref.id.length + 1, target);
+  const prefix = preamble.length + minimum <= limit ? preamble : essential;
+  const headings = refs.map((_, i) => `\n[${i + 1}] `);
+  let space = limit - prefix.length - headings.reduce((sum, s) => sum + s.length + 1, 0);
+  for (const field of ["id", "name", "full"] as const) {
+    for (const [index, ref] of refs.entries()) {
+      const next = ref[field];
+      if (!next) continue;
+      const cost = next.length - headings[index]!.length;
+      if (space - cost >= target) {
+        headings[index] = next;
+        space -= cost;
+      }
+    }
+  }
+  return { prefix, headings, space };
+}
 
 function distribute(available: number, lengths: number[], weights: number[]) {
   const demands = lengths.map((length, i) => ({ index: i, length, weight: weights[i]! }))

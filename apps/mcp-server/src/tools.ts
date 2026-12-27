@@ -46,6 +46,7 @@ import {
   type McpServerOptions, type McpToolCatalog,
 } from "./tool-catalog.ts";
 import type { McpEnvOptions } from "./config.ts";
+import { textPrefix } from "./text.ts";
 
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const DOC_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -69,7 +70,7 @@ function isAbsoluteLikePath(value: string): boolean {
 function safeText(value: unknown, maxChars = MAX_EVIDENCE_CHARS): string {
   if (typeof value !== "string") return "";
   const clean = redactText(value);
-  return clean.length > maxChars ? clean.slice(0, maxChars) + "\n…[truncated]" : clean;
+  return clean.length > maxChars ? textPrefix(clean, maxChars) + "\n…[truncated]" : clean;
 }
 
 function safeLocator(locator: EvidenceLocator | undefined): Record<string, unknown> {
@@ -646,11 +647,11 @@ function createExecutor(
         scope,
         category,
         key,
-        value: redactText(value).trim().slice(0, 800),
+        value: textPrefix(redactText(value).trim(), 800),
         // 服务端强制 inferred：调用方无法伪造 explicit/active。
         origin: "inferred",
         source_session_id: sourceSessionId,
-        excerpt: redactText(excerpt).trim().slice(0, 500),
+        excerpt: textPrefix(redactText(excerpt).trim(), 500),
         confidence,
       });
       return textResult({

@@ -292,6 +292,43 @@ test("a failing retrieval returns a safe classification, never a successful empt
   assert.deepEqual(errorPayload(await server.handleMessage(call(1))), { error: "IPC_PROTOCOL_ERROR" });
 });
 
+test("stdio preserves split UTF-8, request ID types and whole code points at metadata limits", async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  const replies = new Map<number | string, JsonRpcResponse>();
+  output.on("data", chunk => {
+    const reply = JSON.parse(chunk.toString());
+    replies.set(reply.id, reply);
+  });
+  const ipc = createMockSavaletdClient();
+  const path = "archive/".repeat(32).slice(0, 255) + "🧭.md";
+  const title = "名".repeat(298) + "🧭专题";
+  ipc.searchIndex = async ({ query }) => ({ hits: [{
+    doc_id: "doc_a", evidence_id: "ref_a", visibility: "blog-public", source_type: "note",
+    title, text: query + " 截止于五月", source_id: path, content_version: "v1",
+    locator: { path, start_line: 2, end_line: 4 },
+  }] });
+  const running = runStdioServer({ ipc, allowed_scopes: ["blog-public"] }, { input, output });
+  for (const message of [call(1, "🧭东区"), { ...call(2), id: "1", params: {
+    name: "savalet_search_evidence", arguments: { query: "🧭西区", mode: "lexical" },
+  } }]) {
+    const line = Buffer.from(JSON.stringify(message) + "\n");
+    const split = line.indexOf("🧭") + 2;
+    input.write(line.subarray(0, split));
+    input.write(line.subarray(split));
+  }
+  input.end();
+  await running;
+  assert.equal(replies.size, 2);
+  const result = (id: number | string) => replies.get(id)!.result as McpToolCallResult;
+  const east = result(1).content[0]!.text;
+  assert.match(east, /🧭东区 截止于五月/);
+  assert.ok(east.isWellFormed() && !east.includes("�"));
+  const west = JSON.parse(result("1").content[0]!.text).hits[0];
+  assert.match(west.text, /🧭西区 截止于五月/);
+  assert.equal(west.locator.path, path);
+  assert.ok(west.source_id.isWellFormed() && !west.source_id.includes("�"));
+});
+
 test("cancelled parallel reads stop before lexical repair and leave both slots available", { timeout: 5000 }, async () => {
   const input = new PassThrough(), output = new PassThrough();
   const ipc = createMockSavaletdClient();
