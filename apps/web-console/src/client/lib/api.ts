@@ -1,4 +1,5 @@
 import type { DesktopCapture, DesktopShellRequest, DesktopShellState } from "@savalet/contracts/desktop-shell";
+import { readBackgroundSnapshot } from "./background-tasks.ts";
 /**
  * 统一后端请求层。
  *
@@ -183,6 +184,9 @@ export function summarizeArticle(id: string, en: boolean, signal: AbortSignal): 
   });
 }
 
+export const TASK_WAKE = "savalet:check-tasks";
+const startsWork = /^\/api\/(?:chat\/stream|admin\/(?:agent-learning|attachments|desktop\/capture|discovery|translation|profile\/synthesize|storage\/transfer|notes\/confirm|verifier\/confirm|sessions\/[^/]+\/compact|scan|workspaces(?:\/quick-attach)?|partitions\/[^/]+\/scan))$/;
+
 async function rawRequest(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers ?? undefined);
   if (init.body !== undefined && !headers.has("Content-Type")) {
@@ -192,6 +196,11 @@ async function rawRequest(path: string, init: RequestInit = {}): Promise<Respons
   const token = readLegacyToken();
   if (token.length > 0 && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
+  }
+  // Wake a visible idle indicator without exposing the request or assuming
+  // that a POST succeeded. Only the owner-only snapshot establishes activity.
+  if (init.method === "POST" && startsWork.test(path) && typeof window !== "undefined") {
+    window.dispatchEvent(new Event(TASK_WAKE));
   }
   return fetch(path, { ...init, headers, credentials: "same-origin" });
 }
@@ -299,6 +308,11 @@ export async function logoutSession(): Promise<AuthSessionState> {
 
 export async function fetchHealth(): Promise<HealthPayload> {
   return requestJson<HealthPayload>("/health");
+}
+
+export async function fetchBackgroundTasks(signal: AbortSignal) {
+  const value = await requestJson<unknown>("/api/admin/background-tasks", { signal, cache: "no-store" });
+  return readBackgroundSnapshot(value);
 }
 
 export async function fetchWorkspaces(includePaths = false): Promise<WorkspaceInfo[]> {

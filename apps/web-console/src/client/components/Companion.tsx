@@ -14,6 +14,8 @@ import {
 } from "./icons.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import { CompanionNotes } from "./CompanionNotes.tsx";
+import { TaskControl } from "./BackgroundTasks.tsx";
+import { useBackgroundTasks } from "../lib/use-background-tasks.ts";
 import "./Companion.css";
 
 const Markdown = lazy(() => import("./Markdown.tsx").then(m => ({ default: m.Markdown })));
@@ -201,6 +203,8 @@ function QuickChat({ active, notifyOnComplete, en, open, pick, queueFull, review
 
 export function Companion() {
   const [shell, setShell] = useState<DesktopShellState | null>(null);
+  const [localOwner, setLocalOwner] = useState(false);
+  const [tasksOpen, setTasksOpen] = useState(false);
   const [note, setNote] = useState(false);
   const [ui, setUi] = useState(readUiPreferences);
   useLayoutEffect(() => applyUiPreferencesToDom(ui), [ui]);
@@ -223,6 +227,8 @@ export function Companion() {
   const entered = useRef(0);
   const en = shell?.english ?? false;
   const expanded = !!shell?.expanded;
+  const showTasks = localOwner && !!shell?.companion_enabled && shell.companion_visible;
+  const tasks = useBackgroundTasks(showTasks, expanded && tasksOpen, "companion");
   const shellRevision = useRef(0);
   const update = useCallback((s: DesktopShellState) => {
     shellRevision.current++;
@@ -230,6 +236,7 @@ export function Companion() {
     applyFontScale(s.font_scale ?? resolveInitialFontScale(), false);
     document.documentElement.lang = s.english ? "en" : "zh-CN";
     if (!s.expanded) setShowHideHint(false);
+    if (!s.expanded || !s.companion_enabled || !s.companion_visible) setTasksOpen(false);
     setShell(s);
     setOffline(false);
   }, []);
@@ -237,15 +244,27 @@ export function Companion() {
     const revision = ++shellRevision.current;
     void desktopShell(command)
       .then(state => { if (revision === shellRevision.current) update(state); })
-      .catch(() => { if (revision === shellRevision.current) setOffline(true); });
+      .catch(() => {
+        if (revision !== shellRevision.current) return;
+        setOffline(true);
+        if (command.action === "expand") setTasksOpen(false);
+      });
   }, []);
+  const bootstrap = useCallback((command: DesktopShellRequest) => {
+    void bootstrapAuth().then(({ session }) => {
+      const owner = !!session?.authenticated && session.role === "owner" && session.deployment_mode === "local";
+      setLocalOwner(owner);
+      if (!owner) setTasksOpen(false);
+      send(command);
+    }).catch(() => setOffline(true));
+  }, [send]);
   useEffect(() => {
     const listener = (event: Event) => {
       const detail = (event as CustomEvent<DesktopShellEvent>).detail;
       if (detail?.action === "changed") update(detail.state);
-      if (detail?.action === "quick") setNote(false);
+      if (detail?.action === "quick") { setTasksOpen(false); setNote(false); }
     };
-    const retry = () => void bootstrapAuth().then(() => send({ action: "status" })).catch(() => setOffline(true));
+    const retry = () => bootstrap({ action: "status" });
     const timer = window.setTimeout(retry, 0);
     const key = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
@@ -257,6 +276,7 @@ export function Companion() {
       if (e.key === "1" || e.key === "2") setNote(e.key === "2");
       else if (e.key.toLowerCase() === "o") picker.current.click();
       else return;
+      setTasksOpen(false);
       e.preventDefault();
     };
     const reset = () => { entered.current = 0; setDrop(false); };
@@ -269,11 +289,12 @@ export function Companion() {
       window.removeEventListener("blur", reset);
       window.clearTimeout(timer);
     };
-  }, [send, update]);
+  }, [bootstrap, send, update]);
 
   const open: Open = (target, id) => send({ action: "show", target, ...(id && { session_id: id }) });
   const enqueue = (added: CaptureItem[]) => {
     if (!added.length) return;
+    setTasksOpen(false);
     setOverflow(files.length + added.length > CAPTURE_LIMIT);
     setFiles(old => [...old, ...added].slice(0, CAPTURE_LIMIT));
     setNote(true);
@@ -294,6 +315,11 @@ export function Companion() {
   };
   const collapse = en ? "Collapse (Esc)" : "收起 (Esc)";
   const main = en ? "Show Savalet" : "打开主窗口";
+  const indicator = showTasks && <TaskControl status={tasks} en={en} placement={expanded ? "mini" : "pill"} shellOffline={!expanded && offline}
+    open={tasksOpen} onDismiss={() => setTasksOpen(false)} onOpen={() => {
+      setTasksOpen(true);
+      if (!expanded) send({ action: "expand" });
+    }}/>;
   return (
     <main className={"sv-mini" + (drop ? " is-dropping" : "")}
       onPaste={e => {
@@ -313,7 +339,8 @@ export function Companion() {
         setDrop(false);
         addFiles(e.dataTransfer.files);
       }}>
-      {!expanded && <button className="sv-pill" type="button" aria-label={unread ? readyText + " · " + toggleLabel : toggleLabel}
+      {!expanded && <button className={"sv-pill" + (showTasks && !drop ? " has-tasks" : "")}
+        type="button" aria-label={unread ? readyText + " · " + toggleLabel : toggleLabel}
         title={[unread && readyText, toggleLabel, shortcut].filter(Boolean).join(" · ")}
         onPointerDown={event => {
           if (event.button !== 0) return;
@@ -330,17 +357,18 @@ export function Companion() {
         onClick={event => {
           if (!event.detail || !pointer.current?.moved) {
             if (offline && !shell) {
-              void bootstrapAuth().then(() => send({ action: "expand" })).catch(() => setOffline(true));
+              bootstrap({ action: "expand" });
             } else send({ action: "expand" });
           }
           pointer.current = null;
         }}>
         {unread && !drop && <span className="sv-mini-ready" aria-hidden="true"/>}
         {drop ? <PlusIcon width={22} height={22}/> : <SavaletMark width={23} height={23}/>}
-        <svg width="9" height="16" viewBox="0 0 9 16" fill="currentColor" aria-hidden="true">
+        {!showTasks && <svg width="9" height="16" viewBox="0 0 9 16" fill="currentColor" aria-hidden="true">
           {[3, 8, 13].map(y => <circle key={y} cx="4.5" cy={y} r={1.2}/>)}
-        </svg>
+        </svg>}
       </button>}
+      {!expanded && !drop && indicator}
       <input hidden ref={picker} type="file" multiple
         accept=".md,.markdown,.txt,.png,.jpg,.jpeg,.pdf,.doc,.docx,.ppt,.pptx,.xlsx,.epub,.ipynb,.htm,.html,.csv,.tsv,.log,.rst,.org,.tex"
         onChange={e => { addFiles(e.target.files); e.target.value = ""; }}/>
@@ -350,14 +378,15 @@ export function Companion() {
             <SavaletMark width={22} height={22}/>
           </button>
           <div className="sv-mini-tabs" role="group" aria-label={en ? "Quick actions" : "快捷操作"}>
-            <button type="button" aria-pressed={!note} title={mod + "1"} aria-keyshortcuts="Control+1 Meta+1"
+            <button type="button" aria-pressed={!tasksOpen && !note} title={mod + "1"} aria-keyshortcuts="Control+1 Meta+1"
               onClick={() => setNote(false)}>{en ? "Chat" : "快问"}
               {unread && <span className="sv-mini-ready" role="status" aria-label={readyText}/>}
             </button>
-            <button type="button" aria-pressed={note} aria-keyshortcuts="Control+2 Meta+2" title={mod + "2"} onClick={() => setNote(true)}>{en ? "Notes" : "随手记"}
+            <button type="button" aria-pressed={!tasksOpen && note} aria-keyshortcuts="Control+2 Meta+2" title={mod + "2"} onClick={() => setNote(true)}>{en ? "Notes" : "随手记"}
               {!!files.length && <span> · {files.length}</span>}
             </button>
           </div>
+          {expanded && indicator}
           <button type="button" className="sv-mini-tool" aria-label={en ? "Hide" : "隐藏悬浮窗"} title={(en ? "Hide · " : "隐藏悬浮窗 · ") + restoreHint}
             onClick={() => hideExplained.current ? hide() : setShowHideHint(true)}><WindowMinimizeIcon width={15} height={15}/></button>
           <button type="button" className="sv-mini-tool" aria-label={collapse} title={collapse}
@@ -372,9 +401,9 @@ export function Companion() {
         {overflow && <button type="button" className="sv-mini-error" onClick={() => setOverflow(false)}>
           {en ? "Only the first 12 documents were queued." : "仅加入前 12 份，请稍后补充其余文件。"}</button>}
         <QuickChat en={en} notifyOnComplete={shell?.notify_on_complete} sendKey={ui.send_key} mod={mod}
-          active={expanded && !note} open={open} pick={pick} setUnread={setUnread}
+          active={expanded && !tasksOpen && !note} open={open} pick={pick} setUnread={setUnread}
           queueFull={files.length >= CAPTURE_LIMIT} review={item => enqueue([item])}/>
-        <CompanionNotes en={en} active={expanded && note} files={files} next={() => setFiles(old => old.slice(1))}
+        <CompanionNotes en={en} active={expanded && !tasksOpen && note} files={files} next={() => setFiles(old => old.slice(1))}
           pick={pick} mod={mod} plugins={() => open("plugins")}/>
         {drop && <div className="sv-mini-drop"><FolderIcon width={28} height={28}/>{en ? "Drop to preview" : "松开预览正文"}</div>}
       </section>

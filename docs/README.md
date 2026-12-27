@@ -12,7 +12,7 @@
 | Work 长任务、逐项确认与断点 | [使用与恢复](usage-and-deploy.md#任务中断后怎样继续) · [执行预算与交付核验](work-reliability.md) | [任务日志](../apps/server/src/work-journal.ts) · [任务栏](../apps/web-console/src/client/components/WorkTaskBar.tsx) · [发布前验收记录](../eval/runners/reports/candidate-2026-12-26.md) |
 | 安装、端口、配置、公开部署 | [运行指南](usage-and-deploy.md) | [启动器](../scripts/start-local.mjs) · [配置解析](../apps/server/src/config.ts) |
 | 轻量常驻、终端查询、工作台唤醒 | [独立核心](core.md) · [接口](init/interface-contracts.md#core-v1) | [Rust Core](../crates/savaletd/src/core.rs) · [Windows 实测](../eval/runners/reports/core-2026-12-18.md) |
-| 0.2 桌面体验与公测 | [发布与验收记录](desktop-beta.md) · [桌面平台指南](desktop-platforms.md) · [官网与下载](../apps/site/README.md) | 托盘、浮窗、引导、主题页、macOS、Linux 与移动端计划 |
+| 0.2 桌面体验与公测 | [发布与验收记录](desktop-beta.md) · [后台任务](background-progress.md) · [桌面平台指南](desktop-platforms.md) · [官网与下载](../apps/site/README.md) | 托盘、浮窗、引导、主题页、macOS、Linux 与移动端计划 |
 | 桌面壳、终端、验证器 | [桌面端](../apps/desktop/README.md) · D027、D030 | [宿主桥](../apps/desktop/src-tauri/src/bridge.rs) · [服务端](../apps/server/src/server.ts) |
 | Windows 安装包与更新 | [安装、签名与发布](windows-release.md) | [打包脚本](../scripts/windows/package.ps1) · [更新校验](../apps/desktop/src-tauri/src/updates.rs) |
 | 页面、交互、CSP | [WebUI 约定](../CONTRIBUTING.md#webui) · [交互验收表](ui-acceptance.md) | [前端](../apps/web-console/src/client/) · [构建检查](../apps/web-console/src/web-console.test.ts) |

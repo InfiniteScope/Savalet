@@ -1,0 +1,93 @@
+/* Geometry and status use SVG attributes. The single activity indicator is
+   the only ongoing animation, even with many tasks in view. */
+.sv-task-toggle, .sv-task-popover {
+  --task-green: #127950;
+  --task-track: color-mix(in srgb, var(--task-green) 21%, transparent);
+}
+[data-theme="dark"] :is(.sv-task-toggle, .sv-task-popover) { --task-green: #67d9a4; }
+.sv-task-toggle { flex: none; display: inline-flex; justify-content: center; align-items: center; }
+.sv-task-ring { display: block; color: var(--task-green); flex: none; pointer-events: none; }
+.sv-task-track { color: var(--task-track); }
+.sv-task-ring.is-idle .sv-task-track { color: color-mix(in srgb, var(--task-green) 58%, transparent); }
+.sv-task-ring.is-moving .sv-task-arc { transform-origin: center; animation: sv-task-turn 2.6s linear infinite; }
+.sv-task-ring.is-active .sv-task-arc { transition: stroke-dasharray .32s ease-out; }
+.sv-task-ring text { font: 600 9.5px/1 system-ui, sans-serif; }
+.sv-task-alert, .sv-task-issue, .sv-task-popover .is-partial { color: var(--accent-amber); }
+.sv-task-popover {
+  position: fixed; z-index: 130;
+  top: var(--topbar-h); right: 12px; width: min(368px, calc(100vw - 24px));
+  max-height: min(510px, calc(100vh - var(--topbar-h) - 12px));
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--bg-stage); color: var(--ink-primary); border: 1px solid var(--line-strong);
+  border-radius: 16px; box-shadow: var(--shadow-popover); user-select: none;
+  font-size: .875rem; line-height: 1.5; overflow-wrap: anywhere;
+  animation: sv-task-appear .13s ease-out;
+}
+.sv-task-popover.is-mini {
+  inset: 58px 10px 10px; width: auto; max-height: none;
+  border: none; border-radius: 12px; box-shadow: none;
+}
+.sv-task-popover header, .sv-task-popover footer {
+  display: flex; align-items: center; gap: 6px; padding: 10px 12px 9px 16px; flex: none;
+}
+.sv-task-popover header { border-bottom: 1px solid var(--line-subtle); }
+.sv-task-popover h2 { margin: 0; font-size: .9375rem; font-weight: 610; }
+.sv-task-total {
+  background: color-mix(in srgb, var(--task-green) 9%, transparent); color: var(--task-green);
+  padding: 1px 6px; font-size: .75rem; font-weight: 600; min-width: 20px; text-align: center; border-radius: 6px;
+}
+.sv-task-popover button {
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  min-width: 28px; min-height: 28px; border-radius: 7px; color: var(--ink-secondary);
+}
+.sv-task-popover button[aria-disabled="true"] { opacity: .5; cursor: wait; }
+.sv-task-popover button:not([aria-disabled="true"]):hover { color: var(--ink-primary); background: var(--bg-hover); }
+.sv-task-popover :focus-visible { outline: 2px solid var(--accent-teal); outline-offset: -2px; }
+.sv-task-refresh { margin-inline-start: auto; }
+.sv-task-scroll { min-height: 0; flex: 1 1 auto; padding: 0 16px; overflow-y: auto; overscroll-behavior: contain; }
+.sv-task-list { list-style: none; margin: 0; padding: 0; }
+.sv-task-list li {
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+.sv-task-list li:last-child { border: none; }
+.sv-task-icon {
+  display: flex; align-items: center; justify-content: center; width: 18px; height: 1.25rem;
+  color: var(--task-green); flex: none; font-weight: 650;
+}
+.sv-task-icon .sv-task-ring { width: 17px; height: 17px; }
+.sv-task-body { flex: 1; min-width: 0; color: var(--ink-muted); font-size: .8125rem; }
+.sv-task-title, .sv-task-amount {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; font-variant-numeric: tabular-nums;
+}
+.sv-task-title strong { color: var(--ink-primary); font-size: .875rem; font-weight: 560; }
+.sv-task-title span, .sv-task-amount span + time { margin-inline-start: auto; font-size: .75rem; }
+.sv-task-amount { margin-top: 3px; color: var(--ink-secondary); }
+.sv-task-amount time { color: var(--ink-muted); }
+.sv-task-popover .is-failed { color: var(--accent-red); }
+.sv-task-popover h3 {
+  border-top: 1px solid var(--line-subtle); margin: 0; padding-top: 10px;
+  font-size: .75rem; font-weight: 520; color: var(--ink-muted);
+}
+.sv-task-idle { text-align: center; padding: 22px 0; margin: 0; color: var(--ink-secondary); }
+.sv-task-notice {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  color: var(--ink-secondary); background: var(--accent-amber-soft); border-radius: 10px;
+  padding: 8px 10px; margin: 10px 0; font-size: .8125rem;
+}
+.sv-task-notice button { flex: none; color: var(--accent-teal); padding: 0 5px; }
+.sv-task-popover footer { font-size: .75rem; color: var(--ink-muted); padding-block: 9px; background: var(--bg-panel); }
+.sv-mini .sv-task-toggle.is-mini { width: 30px; }
+.sv-mini .sv-task-toggle.is-mini.active { background: var(--bg-hover); }
+.sv-mini .sv-task-toggle.is-pill { position: absolute; inset: 8px 8px 8px auto; width: 25px; border-radius: 50%; }
+.sv-mini .sv-task-toggle.is-pill .sv-task-ring { width: 19px; height: 19px; }
+.sv-mini .sv-task-toggle.is-pill:hover { background: var(--bg-hover); }
+.sv-mini .sv-pill.has-tasks { padding-inline: 5px 27px; }
+.sv-mini .sv-pill.has-tasks .sv-mini-ready { right: auto; left: 5px; }
+.sv-mini.is-dropping .sv-task-toggle.is-pill { pointer-events: none; }
+@keyframes sv-task-turn { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
+@keyframes sv-task-appear { from { opacity: .3; transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) {
+  .sv-task-popover, .sv-task-ring.is-moving .sv-task-arc { animation: none; }
+  .sv-task-ring.is-active .sv-task-arc { transition: none; }
+}

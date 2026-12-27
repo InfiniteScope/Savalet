@@ -148,6 +148,7 @@ import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { useSidebarCounts } from "./lib/use-sidebar-counts.ts";
 import { CloseChoice, useDesktopShell } from "./components/DesktopShell.tsx";
 import { useDesktopUpdates } from "./components/DesktopUpdates.tsx";
+import { TopbarTasks } from "./components/BackgroundTasks.tsx";
 import { deferredPanel } from "./components/DeferredPanel.tsx";
 import { discoverySummary } from "./lib/api.ts";
 import type { GuideTarget } from "./lib/handbook.ts";
@@ -3550,6 +3551,9 @@ export function App() {
               className: "v2-guide-toggle", select: toggleGuideLines,
             },
           ]}/>
+
+          {ownerView && canManageLocal && <TopbarTasks en={language === "en"} desktop={shell.active}
+            update={updates.error ? undefined : updates.state}/>}
 
           <button
             type="button"

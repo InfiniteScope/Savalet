@@ -53,7 +53,11 @@ const server = await createSavaletServer({
   ...(work ? { sessions_dir: join(root, "sessions"), harness_settings_path: join(root, "harness-settings.json") } : {}),
   // Exercise the real grant and usage paths without an external provider.
   llm: work ? new MockLlmGateway({
-    handler() {
+    async handler() {
+      if (process.env.SAVALET_UI_SLOW_REPLY === "1") {
+        await new Promise(resolve => setTimeout(resolve, 3600));
+        return { text: "Local synthetic response" };
+      }
       if (verifier) return { tool_calls: [{
         call_id: "review-script", tool_name: "verifier.run_script",
         arguments: { workspace_id: "ws_review", ...(existsSync(join(root, "work-fixture", "Cargo.toml"))
