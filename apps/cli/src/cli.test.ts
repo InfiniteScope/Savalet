@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import type {
   Answer,
@@ -33,6 +34,9 @@ import {
 import {
   INTEGRATE_SKILL_PATH,
   INTEGRATE_TARGETS,
+  checkIntegrationFiles,
+  cliInvocation,
+  integrationPaths,
   normalizeMcpHttpEndpoint,
 } from "./integrate.ts";
 
@@ -217,6 +221,7 @@ test("CLI integrate emits valid MCP snippets for every supported harness", async
   const notesRoot = mkdtempSync(join(tmpdir(), "savalet-cli-"));
   t.after(() => rmSync(notesRoot, { recursive: true, force: true }));
   const runtime = await makeRuntime({ notesRoot });
+  const entry = fileURLToPath(new URL("../../mcp-server/src/main.ts", import.meta.url));
 
   for (const target of INTEGRATE_TARGETS) {
     runtime.outLines.length = 0;
@@ -228,18 +233,26 @@ test("CLI integrate emits valid MCP snippets for every supported harness", async
       transport: string;
       snippets: Array<{ target: string; config: string; config_format: string }>;
     };
-    assert.equal(output.skill_path, INTEGRATE_SKILL_PATH);
+    assert.equal(output.skill_path, integrationPaths(import.meta.url).skill);
     assert.equal(output.transport, "stdio");
     assert.equal(output.snippets.length, 1);
     const snippet = output.snippets[0]!;
     assert.equal(snippet.target, target);
-    assert.ok(snippet.config.includes("savalet-mcp"));
+    assert.ok(snippet.config.includes(JSON.stringify(process.execPath)));
+    assert.ok(snippet.config.includes(JSON.stringify(entry)));
     if (snippet.config_format === "json") {
-      assert.doesNotThrow(() => JSON.parse(snippet.config));
+      const config = JSON.parse(snippet.config);
+      const service = config.mcpServers?.savalet ?? config.mcp.servers.savalet;
+      if (target !== "opencode") {
+        assert.equal(service.command, process.execPath);
+        assert.deepEqual(service.args, [entry]);
+      }
+    } else {
+      assert.ok(snippet.config.includes(JSON.stringify([entry])));
     }
     if (target === "zcode") {
       const zcode = JSON.parse(snippet.config);
-      assert.equal(zcode.mcp.servers.savalet.command, "savalet-mcp");
+      assert.equal(zcode.mcp.servers.savalet.command, process.execPath);
       assert.equal(zcode.mcpServers, undefined);
     }
     if (target === "copilot-cli") {
@@ -247,12 +260,9 @@ test("CLI integrate emits valid MCP snippets for every supported harness", async
       assert.equal(service.type, "local");
       assert.deepEqual(service.tools, ["*"]);
     }
-    if (["workbuddy", "qoder", "marvis", "codebuddy", "codebuddy-ide", "kiro"].includes(target)) {
-      assert.equal(JSON.parse(snippet.config).mcpServers.savalet.command, "savalet-mcp");
-    }
     if (target === "opencode") {
       const mcp = JSON.parse(snippet.config).mcp;
-      assert.deepEqual(mcp.servers.savalet.command, ["savalet-mcp"]);
+      assert.deepEqual(mcp.servers.savalet.command, [process.execPath, entry]);
       assert.equal(mcp.savalet, undefined);
     }
     if (target === "deepseek-harness") {
@@ -275,8 +285,27 @@ test("CLI integrate emits valid MCP snippets for every supported harness", async
   const text = runtime.outLines.join("\n");
   assert.match(text, /OpenCode -> opencode\.json/);
   assert.match(text, /Codex -> ~\/\.codex\/config\.toml/);
-  assert.ok(text.includes(INTEGRATE_SKILL_PATH));
-  assert.match(text, /\$\{SAVALET_OWNER_TOKEN\}/);
+  assert.ok(text.includes(join(INTEGRATE_SKILL_PATH)));
+  assert.match(text, /授权失败时不会改读本地索引/);
+  assert.doesNotMatch(text, /自动复用|savalet-mcp\.cmd|SAVALET_OWNER_TOKEN/);
+});
+
+test("CLI integrate resolves paths relative to the module and reports missing resources independently", t => {
+  const root = mkdtempSync(join(tmpdir(), "Savalet 展览 O'Brien "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = integrationPaths(pathToFileURL(join(root, "apps/cli/src/integrate.ts")).href);
+  const packed = integrationPaths(pathToFileURL(join(root, "scripts/chunk-xyz.mjs")).href);
+  assert.equal(source.mcp, join(root, "apps/mcp-server/src/main.ts"));
+  assert.equal(packed.mcp, join(root, "apps/mcp-server/src/main.mjs"));
+  assert.equal(packed.cli, join(root, "apps/cli/src/main.mjs"));
+  assert.equal(packed.skill, join(root, "skills/savalet-context/SKILL.md"));
+  assert.deepEqual(integrationPaths(pathToFileURL(packed.cli).href), packed);
+  assert.throws(() => checkIntegrationFiles("stdio", packed), /MCP 文件不可用/);
+  assert.throws(() => checkIntegrationFiles("cli-skill", packed), /技能文件不可用/);
+  assert.doesNotThrow(() => checkIntegrationFiles("http", packed));
+  assert.doesNotThrow(() => checkIntegrationFiles("stdio", { ...packed, mcp: fileURLToPath(import.meta.url) }));
+  assert.equal(cliInvocation("Node 文件", "O'Brien", "win32"), "& 'Node 文件' 'O''Brien'");
+  assert.equal(cliInvocation("Node 文件", "O'Brien", "linux"), "'Node 文件' 'O'\"'\"'Brien'");
 });
 
 test("CLI integrate HTTP mode uses the /mcp endpoint and token placeholder only", async (t) => {
@@ -725,7 +754,7 @@ test("savalet brief, slice, export-pack and integrate cli-skill work offline wit
   };
   assert.equal(intJson.transport, "cli-skill");
   assert.equal(intJson.snippets[0]?.target, "antigravity");
-  assert.match(intJson.snippets[0]?.config ?? "", /savalet brief/);
+  assert.match(intJson.snippets[0]?.config ?? "", /main\.ts' brief/);
 
   // 分层大纲与离线知识批注闭环
   const outlineIo = makeIo();

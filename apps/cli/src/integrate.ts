@@ -7,6 +7,9 @@
  * - 输出可直接粘贴到对应 Harness 的配置文件。
  */
 
+import { statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet/contracts/agent-clients";
 
 export const INTEGRATE_TARGETS = [
@@ -29,7 +32,7 @@ export type IntegrateFormat = "json" | "text";
 export const INTEGRATE_SKILL_PATH = "skills/savalet-context/SKILL.md";
 export const INTEGRATE_DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
 export const INTEGRATE_TOKEN_PLACEHOLDER = "${SAVALET_OWNER_TOKEN}";
-export const INTEGRATE_STDIO_COMMAND = "savalet-mcp";
+export const INTEGRATE_STDIO_COMMAND = process.execPath;
 export const INTEGRATE_CLI_COMMAND = "savalet";
 
 const TARGET_LABELS: Record<IntegrateTarget, string> = {
@@ -56,7 +59,7 @@ export interface IntegrateSnippet {
   transport: IntegrateTransport;
   /** 建议写入的配置文件或技能路径。 */
   config_path: string;
-  config_format: "json" | "toml" | "yaml" | "bash";
+  config_format: "json" | "toml" | "yaml" | "bash" | "powershell";
   config: string;
   notes: string[];
 }
@@ -74,6 +77,45 @@ export class IntegrateError extends Error {
     super(message);
     this.name = "IntegrateError";
   }
+}
+
+// Same layout as the MCP doctor. esbuild puts shared desktop modules in
+// runtime/scripts. Source modules and standalone entries live in apps/cli/src.
+// Never resolve executable code from an agent's cwd or its data directory.
+export function integrationPaths(moduleUrl: string) {
+  const file = fileURLToPath(moduleUrl);
+  const folder = dirname(file);
+  const root = resolve(folder, basename(folder) === "scripts" ? ".." : "../../..");
+  const entry = file.endsWith(".ts") ? "main.ts" : "main.mjs";
+  return {
+    mcp: join(root, "apps", "mcp-server", "src", entry),
+    cli: join(root, "apps", "cli", "src", entry),
+    skill: join(root, INTEGRATE_SKILL_PATH),
+    skillsDir: join(root, "skills"),
+  };
+}
+
+const paths = integrationPaths(import.meta.url);
+const stdio = { command: INTEGRATE_STDIO_COMMAND, args: [paths.mcp] };
+
+function available(file: string) {
+  try { return !/[\x00-\x1f\x7f]/.test(file) && statSync(file).isFile(); }
+  catch { return false; }
+}
+
+export function checkIntegrationFiles(transport: IntegrateTransport, local = paths) {
+  if (transport === "http") return;
+  const required = transport === "stdio" ? [local.mcp] : [local.cli, local.skill];
+  if (![INTEGRATE_STDIO_COMMAND, ...required].every(available)) {
+    const label = transport === "stdio" ? "MCP 文件" : "CLI 或技能文件";
+    throw new IntegrateError(`当前安装的 ${label}不可用。请检查安装是否完整，修复后重新运行 savalet integrate。`);
+  }
+}
+
+export function cliInvocation(command: string, entry: string, platform = process.platform) {
+  const windows = platform === "win32";
+  const quote = (value: string) => "'" + value.replaceAll("'", windows ? "''" : "'\"'\"'") + "'";
+  return (windows ? "& " : "") + quote(command) + " " + quote(entry);
 }
 
 /** 校验并规范化目标 Harness；缺省为 `all`。 */
@@ -111,7 +153,7 @@ export function normalizeMcpHttpEndpoint(raw: string | undefined): string {
   try {
     url = new URL(candidate);
   } catch {
-    throw new IntegrateError(`--url 不是合法地址：${candidate}`);
+    throw new IntegrateError("--url 不是合法地址");
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new IntegrateError("--url 只允许 http/https");
@@ -134,35 +176,34 @@ function remoteHeaders(): Record<string, string> {
   return { Authorization: `Bearer ${INTEGRATE_TOKEN_PLACEHOLDER}` };
 }
 
+const knowledgeNote = "本机独立模式直接只读查询已授权的本地索引。显式绑定 IPC 后只使用该服务，连接或授权失败时不会改读本地索引。";
+
 function cliSkillNotes(skillDir: string): string[] {
   return [
-    "零后台服务、最低 Token 开销：无需提前启动 pnpm start 或购买在线服务器。",
-    `将 ${INTEGRATE_SKILL_PATH} 复制到 ${skillDir}，Agent 按需调用 ${INTEGRATE_CLI_COMMAND} brief / slice 即可。`,
-    "当 savaletd 未运行时，CLI 自动以只读模式直连本地 savalet.sqlite（毫秒级返回），守护进程运行时自动复用实时 IPC。",
+    `将 ${paths.skill} 复制到 ${skillDir}，Agent 可按需调用 ${INTEGRATE_CLI_COMMAND} brief / slice。`,
+    knowledgeNote,
   ];
 }
 
 function cliSkillConfig(skillDir: string): string {
+  const cli = cliInvocation(process.execPath, paths.cli);
   return [
     `# 1) 将通用技能复制到 ${skillDir}`,
-    `#    源文件：${INTEGRATE_SKILL_PATH}`,
+    `#    源文件：${paths.skill}`,
     "",
     "# 2) 先搜索你的资料。可选填分区名称，再用结果里的文档 ID 读取原文。",
-    `${INTEGRATE_CLI_COMMAND} brief "你的查询关键词" --top-k 5`,
-    `${INTEGRATE_CLI_COMMAND} brief "你的查询关键词" --partition "你的分区名称"`,
-    `${INTEGRATE_CLI_COMMAND} slice doc_xxx --start 1 --end 80`,
-    "",
-    "# Windows 如果尚未设置 PATH，可通过仓库中的 bin 目录运行。",
-    `# <Savalet仓库>\\bin\\savalet.cmd brief "你的查询关键词"`,
+    `${cli} brief "你的查询关键词" --top-k 5`,
+    `${cli} brief "你的查询关键词" --partition "你的分区名称"`,
+    `${cli} slice doc_xxx --start 1 --end 80`,
     "",
   ].join("\n");
 }
 
 function stdioNotes(): string[] {
   return [
-    "确保 savalet-mcp（或 bin/savalet-mcp.cmd）在 PATH 中；也可把 command 改为 node 并指向 apps/mcp-server/src/main.ts。",
-    "stdio 模式内置离线直读 SQLite 兜底：savaletd 开启时复用实时 IPC，未启动时自动只读直连 savalet.sqlite（无需手动常驻服务）。",
-    `同时安装通用技能：${INTEGRATE_SKILL_PATH}，让 Agent 优先单次调用 savalet_brief。`,
+    "使用本机 Node 和 MCP 入口的绝对路径。移动安装目录后，请重新生成配置并在客户端重新连接。",
+    knowledgeNote,
+    "可用 savalet integrate all --transport cli-skill 查看技能位置和示例命令。",
   ];
 }
 
@@ -177,7 +218,7 @@ function httpNotes(endpoint: string): string[] {
 function opencodeConfig(transport: IntegrateTransport, endpoint: string): string {
   const savalet = transport === "http"
     ? { type: "remote", url: endpoint, oauth: false, headers: { Authorization: "Bearer {env:SAVALET_OWNER_TOKEN}" } }
-    : { type: "local", command: [INTEGRATE_STDIO_COMMAND] };
+    : { type: "local", command: [stdio.command, ...stdio.args] };
   return pretty({ $schema: "https://opencode.ai/config.json", mcp: { servers: { savalet } } });
 }
 function claudeCodeConfig(transport: IntegrateTransport, endpoint: string): string {
@@ -190,7 +231,7 @@ function claudeCodeConfig(transport: IntegrateTransport, endpoint: string): stri
   }
   return pretty({
     mcpServers: {
-      savalet: { command: INTEGRATE_STDIO_COMMAND, args: [] },
+      savalet: stdio,
     },
   });
 }
@@ -206,8 +247,8 @@ function codexConfig(transport: IntegrateTransport, endpoint: string): string {
   }
   return [
     "[mcp_servers.savalet]",
-    `command = "${INTEGRATE_STDIO_COMMAND}"`,
-    "args = []",
+    `command = ${JSON.stringify(stdio.command)}`,
+    `args = ${JSON.stringify(stdio.args)}`,
     "",
   ].join("\n");
 }
@@ -222,7 +263,7 @@ function antigravityConfig(transport: IntegrateTransport, endpoint: string): str
   }
   return pretty({
     mcpServers: {
-      savalet: { command: INTEGRATE_STDIO_COMMAND, args: [] },
+      savalet: stdio,
     },
   });
 }
@@ -241,8 +282,8 @@ function hermesConfig(transport: IntegrateTransport, endpoint: string): string {
   return [
     "mcp_servers:",
     "  savalet:",
-    `    command: ${INTEGRATE_STDIO_COMMAND}`,
-    "    args: []",
+    `    command: ${JSON.stringify(stdio.command)}`,
+    `    args: ${JSON.stringify(stdio.args)}`,
     "",
   ].join("\n");
 }
@@ -257,7 +298,7 @@ function standardJsonConfig(transport: IntegrateTransport, endpoint: string): st
   }
   return pretty({
     mcpServers: {
-      savalet: { command: INTEGRATE_STDIO_COMMAND, args: [] },
+      savalet: stdio,
     },
   });
 }
@@ -268,7 +309,7 @@ function deepseekHarnessConfig(transport: IntegrateTransport, endpoint: string):
     "- id: skill-filesystem",
     "  config:",
     "    customSkillDirs:",
-    '      - "<Savalet>/skills"',
+    "      - " + JSON.stringify(paths.skillsDir),
   ].join("\n");
   return [
     "# 在 desktop 或 headless 的 cordis.patch.yml 顶层列表中追加，空列表 [] 则替换",
@@ -284,8 +325,8 @@ function deepseekHarnessConfig(transport: IntegrateTransport, endpoint: string):
       "          Authorization: !!js '\"Bearer \" + process.env.SAVALET_OWNER_TOKEN'",
     ] : [
       "        transport: stdio",
-      "        command: savalet-mcp",
-      "        args: []",
+      "        command: " + JSON.stringify(stdio.command),
+      "        args: " + JSON.stringify(stdio.args),
     ]),
   ].join("\n");
 }
@@ -320,7 +361,7 @@ export function buildIntegration(
       label: TARGET_LABELS[target],
       transport,
       config_path: skillDir,
-      config_format: "bash",
+      config_format: process.platform === "win32" ? "powershell" : "bash",
       config: cliSkillConfig(skillDir),
       notes: cliSkillNotes(skillDir),
     };
@@ -372,7 +413,7 @@ export function buildIntegration(
         config: deepseekHarnessConfig(transport, endpoint),
         notes: [
           "选择对应的 DSH profile。命令行版使用 ~/.dsh/profiles/headless/cordis.patch.yml。",
-          ...(transport === "cli-skill" ? ["将 <Savalet> 替换为仓库的绝对路径。"] : notes),
+          ...(transport === "cli-skill" ? ["请保留已挂载的技能目录，变更后重启 DSH。", knowledgeNote] : notes),
         ],
       };
     case "codex":
@@ -416,7 +457,7 @@ export function buildIntegration(
       const [, label, dir, file] = JSON_AGENT_CLIENTS.find(([id]) => id === target)!;
       const spec = transport === "http"
         ? { url: endpoint, headers: remoteHeaders() }
-        : { command: INTEGRATE_STDIO_COMMAND, args: [] };
+        : stdio;
       return {
         target, label, transport, config_path: "~/" + dir + "/" + file,
         config_format: "json", config: pretty(jsonAgentSnippet(target, spec)), notes,
@@ -446,6 +487,8 @@ export function runIntegrate(
     if (transport === "http" && (!request.url || request.url.trim().length === 0)) {
       throw new IntegrateError("HTTP 模式需要 --url <serverUrl>（例如 http://127.0.0.1:8787）");
     }
+    checkIntegrationFiles(transport);
+    const skillPath = transport === "http" ? INTEGRATE_SKILL_PATH : available(paths.skill) ? paths.skill : null;
     const snippets =
       target === "all"
         ? buildAllIntegrations({ transport, ...(request.url ? { server_url: request.url } : {}) })
@@ -454,7 +497,7 @@ export function runIntegrate(
     if (format === "json") {
       io.out(
         pretty({
-          skill_path: INTEGRATE_SKILL_PATH,
+          skill_path: skillPath,
           transport,
           snippets,
         }),
@@ -464,7 +507,7 @@ export function runIntegrate(
 
     const lines: string[] = [
       `Savalet（知侍）接入片段（${transport} 传输）`,
-      `通用技能：${INTEGRATE_SKILL_PATH}（复制到对应 Harness 的 skills 目录）。`,
+      skillPath ? `通用技能：${skillPath}（复制到对应 Harness 的 skills 目录）。` : "未找到可选技能文件。仍可使用 MCP。",
       "",
     ];
     for (const snippet of snippets) {
@@ -475,7 +518,8 @@ export function runIntegrate(
       for (const note of snippet.notes) lines.push(`- ${note}`);
       lines.push("");
     }
-    lines.push("安全提示：以上片段只含 ${SAVALET_OWNER_TOKEN} 占位符，不会读取或打印真实密钥。");
+    lines.push(transport === "http" ? "安全提示：令牌仅用占位符或变量名表示，不会读取或打印真实密钥。"
+      : "以上片段含本机安装路径，请只提供给可信客户端。");
     io.out(lines.join("\n"));
     return 0;
   } catch (error) {

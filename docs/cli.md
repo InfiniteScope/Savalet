@@ -27,6 +27,14 @@ macOS 默认应用目录和 Linux deb 包对应以下路径，按系统选一条
 
 帮助和 Work 命令支持 `--lang zh|en`，默认中文。例如 `savalet help tui --lang en` 和 `savalet tui --help --lang en` 都会展示英文用法。语言仅在当前进程生效。它控制界面、参数错误和审批提示，保留用户输入和模型回复的原文。用 `savalet integrate --help` 查看支持接入的客户端。
 
+### 生成外部客户端配置
+
+运行 `savalet integrate codex` 预览本机 MCP 配置，或运行 `savalet integrate deepseek-harness --format json` 获取 DSH 补丁内容。命令只输出片段，不改客户端设置。合并到对应客户端的配置后重新连接。片段含本机路径，只提供给可信客户端。
+
+默认的 stdio 片段直接启动当前 Node，源码版使用同一仓库的 `apps/mcp-server/src/main.ts`，安装版使用运行时内的 `apps/mcp-server/src/main.mjs`。保留命令与参数的分隔和引号。移动安装目录后重新生成。若缺少入口文件，请检查安装是否完整。
+
+只需要技能时，可用 `savalet integrate codex --transport cli-skill` 查看文件位置和本机命令。独立模式按已授权范围只读查询本机索引。显式指定 `SAVALET_IPC_ENDPOINT` 后只使用对应服务，掉线或认证失败时请核对原服务并重新连接。要连接正在运行的工作台，使用 `savalet integrate codex --transport http --url http://127.0.0.1:8787`，端口按实际情况填写。
+
 `ask`、`brief`、`slice`、`integrate` 等原命令保留。只查资料或偏好时，可用[已有接入方式](agent-connections.md)和[独立 Rust Core](core.md)。`savaletd --tui` 是 Core 的查询与唤醒入口。本文的 `savalet tui` 和 `run` 使用本机工作台的 AgentLoop，没有工作台时不会自行启动另一份数据库服务。
 
 ## 手动试一次中途退出和续做

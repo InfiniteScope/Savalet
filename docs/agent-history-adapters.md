@@ -54,4 +54,4 @@ JSONL 逐行调用解码器，`context.header` 为首行，`context.dirNames` �
 - 覆盖助手自述、引用、临时任务、敏感内容、拒绝学习、分支与撤销。用不同内容检查同一行为，并用同样措辞替换说话人或任务，检查误收。
 - 文件类增加[真实 Worker 用例](../apps/server/src/agent-history-formats.test.ts)，覆盖部分写入、轮转、超限、伴随文件延迟与链接拒绝。消息类增加[事件测试](../apps/mcp-server/src/prompt-hook.test.ts)和[配置测试](../apps/web-console/src/prompt-hooks.test.ts)。
 - 验证重复导入不重复提议，待审偏好不对外生效。确认后，同类任务应命中，其他任务或当次有相反要求时应避让。参见[跨任务回归](../packages/profile-user/src/external-history.test.ts)。
-- 按[仓库清单](init/multi-agent-development.md)跑测试。桌面构建将 Worker 单独打包，需验证构建后的入口能在隔离目录独立运行。分开记录模拟数据、真实客户端和未验证平台。
+- 在仓库根目录运行 `pnpm typecheck` 和 `pnpm test`。如改动 Rust 服务，再运行 `pnpm test:rust`。桌面构建将 Worker 单独打包，需验证构建后的入口能在隔离目录独立运行。分开记录模拟数据、真实客户端和未验证平台。
