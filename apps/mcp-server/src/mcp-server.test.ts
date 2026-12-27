@@ -399,6 +399,36 @@ test("brief and search use the named document's body, never citations from other
   assert.deepEqual(reads, []);
 });
 
+test("structured source selection is scoped on both MCP tools and filters legacy vector hits", async () => {
+  const ipc = createMockSavaletdClient();
+  const calls: unknown[] = [];
+  ipc.searchIndex = async p => {
+    calls.push([p.mode,p.source_path,p.query]);
+    return { hits: ["a","b"].map(dir=>({ ...PUBLIC_EVIDENCE, doc_id: "id_"+dir, text: "section-"+dir,
+      locator: { ...PUBLIC_EVIDENCE.locator, path: dir+"/survey notes.md" } })) };
+  };
+  const server = createMcpServer({ipc,allowed_scopes:["blog-public"]});
+  for (const name of ["savalet_brief", "savalet_search_evidence"]) {
+    const ask = async (path: unknown, mode = "hybrid") => {
+      const reply = await rpc(server, "tools/call", { name, arguments:{query:"plans",source_path:path,mode} });
+      return reply.result as { isError?:boolean;content:Array<{text:string}> };
+    };
+    for (const mode of ["hybrid","vector"]) {
+      const result = await ask("b\\survey notes.md",mode);
+      assert.ok(!result.isError);
+      assert.match(result.content[0]!.text, /section-b/);
+      assert.doesNotMatch(result.content[0]!.text, /section-a/);
+    }
+    const missing = await ask("c/survey notes.md");
+    assert.doesNotMatch(missing.content[0]!.text, /section-/);
+    for (const bad of ["../a","/a","D:\\a","","\\\\share",true,{},null]) {
+      assert.ok((await ask(bad)).isError, name);
+    }
+  }
+  const expected = [["lexical","b/survey notes.md","plans"],["vector",undefined,"plans"],["lexical","c/survey notes.md","plans"]];
+  assert.deepEqual(calls, [...expected,...expected]);
+});
+
 test("savalet_brief merges active profile for owner and stays inside server scopes", async () => {
   const { server, profile } = makeServer();
   const response = await rpc(server, "tools/call", {

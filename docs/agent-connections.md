@@ -29,6 +29,14 @@ Preview and apply the change. Reconnect only the services you still need and ver
 
 在进程中显式设置 `SAVALET_IPC_ENDPOINT` 后，索引查询仅走指定的本机回环 IPC，成功时显示 `daemon`。服务不可达或拒绝访问时会报错，请核对当前接入及授权。不要把启动器的 IPC 凭据或主人凭据复制给外部 Agent。服务器部署或[独立核心](core.md)的受限客户端请使用已授权的 MCP 或 Context API。
 
+如果要查特定文件，请只给文件名或库内相对路径。例如在终端中执行
+
+```sh
+savalet brief "签到时间" --source-path "活动/会务手册.pdf" --no-profile
+```
+
+外部 Agent 可以在 `savalet_brief` 或 `savalet_search_evidence` 里分别传入 `query` 和 `source_path`。内置 Work 的 `knowledge.search` 也接受这两个字段。若只能传查询文字，可以写 `"会务手册.pdf" 签到时间`。有多份同名文件时，加上相对目录或指定工作区。查不到指定文件时不会拿其他文件的引用代替。不要把电脑上的绝对路径发给模型。
+
 ## 检查本机 MCP
 
 打开「设置 → 跨端接入 → 本机接入」，点「重新扫描」旁的「MCP 自检」。也可以在终端运行 `savalet doctor`，从源码运行时用 `node apps/cli/src/main.ts doctor --format json`。每次点击只检查一次，不常驻、不调用模型、不读取画像。自检新建独立的 stdio 服务，验证初始化、心跳、工具发现、关键词简报、证据检索和正常退出。两次读取使用同一随机词，空结果也能通过。12 秒内未完成会中止探测。

@@ -747,7 +747,7 @@ async function commandBrief(
 ): Promise<number> {
   const query = parsed.positionals.slice(1).join(" ").trim();
   if (query.length === 0) {
-    io.err('用法：savalet brief "<查询>" [--domain <场景>] [--partition <分区>] [--top-k <n>] [--format md|json]');
+    io.err('用法：savalet brief "<查询>" [--source-path <库内相对路径>] [--domain <场景>] [--partition <分区>] [--top-k <n>] [--format md|json]');
     return 2;
   }
   const formatRaw = typeof parsed.values.format === "string" ? parsed.values.format.trim().toLowerCase() : "md";
@@ -825,6 +825,7 @@ async function commandBrief(
       {
         query,
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        ...(parsed.values["source-path"] !== undefined ? { source_path: parsed.values["source-path"] } : {}),
         ...(domain ? { domain } : {}),
         include_profile: includeProfile,
         max_evidence: topK,

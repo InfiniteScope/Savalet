@@ -58,6 +58,7 @@ const CLI_OPTIONS = {
   mode: { type: "string" as const },
   "top-k": { type: "string" as const },
   "max-chars": { type: "string" as const },
+  "source-path": { type: "string" as const },
   "max-depth": { type: "string" as const },
   "no-profile": { type: "boolean" as const },
   start: { type: "string" as const },
@@ -100,6 +101,11 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   }
   const positionals = parsed.positionals.map((value) => String(value));
   const command = positionals[0] ?? "";
+  if (parsed.values["source-path"] !== undefined && command !== "brief") {
+    throw new CliError("INVALID_ARGUMENTS", parsed.values.lang === "en"
+      ? "--source-path is only available with savalet brief."
+      : "--source-path 仅适用于 savalet brief。", 2);
+  }
   return {
     command,
     positionals,
@@ -124,7 +130,7 @@ function usage(en: boolean) {
     t("资料、批注与外部接入", "Knowledge, annotations and integrations"),
     "  savalet doctor [--config PATH] [--format text|json]  " + t("自检本地 MCP 与简报", "Check local MCP and brief retrieval"),
     '  savalet brief "' + t("查询", "query") + '" [--domain NAME] [--partition ID] [--workspace ID]',
-    "      [--mode hybrid|lexical|vector] [--top-k N] [--max-chars N] [--no-profile] [--format md|json]",
+    "      [--source-path RELATIVE_FILE] [--mode hybrid|lexical|vector] [--top-k N] [--max-chars N] [--no-profile] [--format md|json]",
     "  savalet outline DOC_ID [--max-depth 1-6] [--format md|json]",
     "  savalet slice DOC_ID [--start N] [--end N] [--format md|json]",
     "  savalet annotate DOC_ID --title TITLE --body TEXT [--kind insight|pitfall|summary|correction|todo]",

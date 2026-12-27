@@ -700,6 +700,24 @@ test("savalet brief, slice, export-pack and integrate cli-skill work offline wit
   assert.equal(briefJson.evidences[0]?.doc_id, "doc_offline_1");
   assert.match(briefJson.rendered_markdown, /Agent Harness 设计要点/);
 
+  const misplaced = makeIo();
+  assert.equal(await runCli(["ask", "topic", "--source-path", "guide.md", "--lang", "en"],
+    { ...runtime, io: misplaced }), 2);
+  assert.match(misplaced.errLines.join(" "), /only available with savalet brief/);
+
+  for (const path of ["research/agent-harness.md", "other/agent-harness.md", "../agent-harness.md"]) {
+    const io = makeIo();
+    const code = await runCli(["brief", "离线直读", "--source-path", path, "--no-profile", "--format", "json"],
+      { ...runtime, io });
+    if (path.startsWith("..")) {
+      assert.equal(code, 2);
+      assert.match(io.errLines.join(" "), /source_path/);
+    } else {
+      assert.equal(code, 0);
+      assert.equal(JSON.parse(io.outLines.join("\n")).evidences.length, path.startsWith("research/") ? 1 : 0);
+    }
+  }
+
   const sliceIo = makeIo();
   const sliceCode = await runCli(
     ["slice", "doc_offline_1", "--start", "1", "--end", "3"],

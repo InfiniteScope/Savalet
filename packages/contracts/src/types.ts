@@ -750,6 +750,8 @@ export interface AuthSessionState {
 export interface ContextBriefRequest {
   query: string;
   workspace_id?: string;
+  /** Optional exact file name or workspace-relative index key, never a filesystem grant. */
+  source_path?: string;
   domain?: string;
   include_profile?: boolean;
   max_evidence?: number;

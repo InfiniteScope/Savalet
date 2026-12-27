@@ -78,6 +78,11 @@ const FEEDBACK_CUE = "用户说出平时的习惯、反复纠正你的回答方�
 const FEEDBACK_GUIDE = FEEDBACK_CUE + "近期或长期兴趣、本人验证有效的通用办法也适用。只传一句完整的本人原话，保留条件。遇到提问与偏好并存时，查询和提建议各一次。单纯赞同、临时要求、引文、助手建议、敏感或项目私有内容、拒绝工具或记录时跳过。不要补写、重试或声称已生效。";
 const TASK_QUERY = { type: "string", minLength: 1, maxLength: 500, description: "简短任务主题与本轮要求，不含密钥、私密原文或路径。" };
 
+const SOURCE_PATH = {
+  type: "string", minLength: 1, maxLength: 512,
+  description: "仅当用户指定单个来源时，填已知文件名或库内相对路径。绝对路径无效。",
+};
+
 const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
   Object.freeze({
     name: "savalet_brief",
@@ -88,6 +93,7 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
       properties: {
         query: { type: "string", minLength: 1, maxLength: 500 },
         workspace_id: { type: "string", maxLength: 128 },
+        source_path: SOURCE_PATH,
         domain: {
           type: "string",
           maxLength: 64,
@@ -170,6 +176,7 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
       properties: {
         query: { type: "string", minLength: 1, maxLength: 500 },
         workspace_id: { type: "string", maxLength: 128 },
+        source_path: SOURCE_PATH,
         mode: { type: "string", enum: ["hybrid", "lexical", "vector"] },
         top_k: { type: "integer", minimum: 1, maximum: 20 },
       },

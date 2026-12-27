@@ -71,9 +71,12 @@ export async function searchWithReference(
     if (!path || !params.visible_scopes.length) return { hits: [] };
     // A vector-only request is still vector-only. For a document lookup,
     // search the current authorized chunks, even if none names its file.
-    const page = await ipc.searchIndex(params.mode === "vector" ? params : {
-      ...params, query: topic || path, source_path: path, mode: "lexical",
-    });
+    const lookup: IndexSearchParams = { ...params };
+    // At the index layer source_path selects a lexical lookup. An explicit
+    // vector-only call must keep using the caller's vector query instead.
+    if (params.mode === "vector") delete lookup.source_path;
+    else Object.assign(lookup, { query: topic || path, source_path: path, mode: "lexical" });
+    const page = await ipc.searchIndex(lookup);
     // Old daemons and custom adapters may ignore the optional path. In
     // particular, a cross-reference in a different file is not its body.
     return { ...page, hits: page.hits.filter(hit => sourceMatches(hit, path) &&

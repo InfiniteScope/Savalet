@@ -6,6 +6,7 @@ export { textPage, tailPage } from "@savalet/contracts";
 import {
   formatOutlineMarkdown,
   APPROXIMATE_MATCH_NOTE, searchCandidateCount, orderEvidence, searchForCoverage, selectCoverage,
+  sourcePath,
   resolveDocumentOutline,
   type Evidence,
   type FileRecord,
@@ -791,6 +792,7 @@ export function createCoreToolAdapters(
         properties: {
           query: { type: "string", minLength: 1, maxLength: 500, description: "精炼检索关键词（如函数名、专有名词、核心概念）" },
           workspace_id: { type: "string", maxLength: 128, description: "可选：限定检索单个工作区 ID" },
+          source_path: { type: "string", minLength: 1, maxLength: 512, description: "用户指定的单个文件名或库内相对路径" },
           mode: { type: "string", enum: ["hybrid", "lexical", "vector"], description: "检索模式：默认 hybrid；精确查函数/报错用 lexical；查语义概念用 vector" },
           top_k: { type: "integer", minimum: 1, maximum: 20, description: "返回条数，默认 5，最大 20" },
         },
@@ -807,6 +809,9 @@ export function createCoreToolAdapters(
           ...validateEnumArgument(args, "mode", ["hybrid", "lexical", "vector"]),
           ...validateIntegerArgument(args, "top_k", { min: 1, max: 20 }),
         ];
+        if (args.source_path !== undefined && !sourcePath(args.source_path)) {
+          issues.push({ field: "source_path", message: "仅支持文件名或库内相对路径" });
+        }
         if (issues.length === 0 && typeof args.query === "string" && hasControlCharacters(args.query)) {
           issues.push({ field: "query", message: "query 不能包含控制字符" });
         }
@@ -825,6 +830,7 @@ export function createCoreToolAdapters(
             ? args.mode
             : "hybrid";
         const topK = integerOrDefault(args.top_k, 5);
+        const source = sourcePath(args.source_path);
         const retrieval = options.retrieval?.();
         let approximate = false;
         const result = await searchForCoverage(ipc, {
@@ -832,6 +838,7 @@ export function createCoreToolAdapters(
           ...(retrieval?.parent_child_enabled ? { parent_child_enabled: true } : {}),
           ...(retrieval?.adjacent_chunks ? { adjacent_chunks: retrieval.adjacent_chunks } : {}),
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          ...(source ? { source_path: source } : {}),
           query,
           mode,
           top_k: searchCandidateCount(query, topK, mode),

@@ -11,6 +11,7 @@ import {
 import {
   USER_PROFILE_CATEGORIES,
   APPROXIMATE_MATCH_NOTE,
+  sourcePath,
   createLocalKnowledgeClient,
   ipcDenialCode,
   formatOutlineMarkdown,
@@ -246,6 +247,10 @@ function createExecutor(
       pattern: WORKSPACE_ID_PATTERN,
     });
     if (workspaceId === null) return toolError("INVALID_ARGUMENTS");
+    const source = sourcePath(args.source_path);
+    if (args.source_path !== undefined && !source) {
+      return toolError("INVALID_ARGUMENTS", "source_path 只接受已入库的文件名或工作区相对路径。");
+    }
     const topKValue = integerArg(args, "top_k", 1, 20);
     if (topKValue === null) return toolError("INVALID_ARGUMENTS");
     const topK = topKValue ?? 5;
@@ -265,6 +270,7 @@ function createExecutor(
       let approximate = false;
       const hits = await searchContextEvidence(options.ipc, {
         ...evidenceRetrievalParams(options.retrieval),
+        ...(source ? { source_path: source } : {}),
         visible_scopes: allowedScopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
       }, topK, () => policy(ctx, "catalog.read").allowed,
       scope => policy(ctx, "knowledge.slice", { scope }).allowed, () => { approximate = true; }, signal);

@@ -555,6 +555,7 @@ can_logout: true
 # ContextBriefRequest
 query: Tarjan 算法缩点实现与我的编码偏好
 workspace_id: ws_local_notes     # 可选，受服务端 allowed_scopes 约束
+source_path: 算法/图论.md          # 可选，仅限库内相对路径或文件名
 domain: global                   # 可选，指定 global 或已知场景 ID。省略时按问题匹配
 include_profile: true            # 默认 true（仅返回 active 条目，且 guest 永远为空）
 max_evidence: 5                  # 上限 10，默认 5
@@ -585,7 +586,7 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `savalet_get_user_profile` | 只读 | 仅传 `query`（1–500 字符）时，返回任务相关的生效全局与场景偏好，纯文本最多 500 字符，不返回来源、原始记录或工作区偏好。普通模式省略 `query` 时沿用按作用域导出画像的行为。独立 `--preferences-only` 模式仅允许此工具的 `query` 调用。 |
 | `savalet_propose_profile_draft` | 受控写草稿 | 普通模式提交一条用户偏好草稿（服务端强制 `origin: "inferred"` → `status: "draft"`，必须附 `source_session_id` 与 `excerpt`，**绝不直接生效，绝不写磁盘笔记**）。 |
 | `savalet_propose_annotation` | 受控批注 | 写入独立批注层，默认草稿。仅本地主人显式开通信任免审时可直接生效，不改原文。 |
-| `savalet_search_evidence` | 只读（向后兼容） | 保留第二波次细粒度检索工具签名，避免既有调用方断裂。 |
+| `savalet_search_evidence` | 只读（向后兼容） | 查询匹配片段，支持与简报相同的可选 `source_path` 文件限定。 |
 
 **按任务读取的边界**
 

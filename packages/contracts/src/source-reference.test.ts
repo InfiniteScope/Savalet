@@ -29,6 +29,25 @@ test("only a single unambiguous document source is binding", () => {
   ]) assert.equal(sourceReference(input), undefined, input);
 });
 
+test("delimiters separate source from topic for clipped queries and for trailing location clauses", () => {
+  for (const [query, path, topic] of [
+    ['"trips/field notebook.md" flight time', "trips/field notebook.md", "flight time"],
+    ["只看“资料\\开支 表.xlsx”中的伙食费", "资料/开支 表.xlsx", "伙食费"],
+    ["《航线.csv》 中国南方", "航线.csv", "中国南方"],
+    ["「收据.pdf」：内部核对", "收据.pdf", "内部核对"],
+    ['camp times in "Trip Plans.md"?', "Trip Plans.md", "camp times"],
+    ["salida en «agenda.txt»", "agenda.txt", "salida"],
+    ["『台帳.tsv』の番号", "台帳.tsv", "の番号"],
+    ["在《名单.txt》中找孩子的号码", "名单.txt", "中找孩子的号码"],
+  ] as const) assert.deepEqual(sourceReference(query), {path, topic}, query);
+  for (const query of [
+    'References to "tickets.txt"', 'Find mentions of "visits.md"', 'Exclude from "trips.md"',
+    '"summary.md" was cited anywhere?', '"guide.md" or data from my inbox',
+    '“book.pdf”被引用的次数', '《书.pdf》、另外一本书', '忽略“例子.md”', '不要在“例子.md”查',
+    '"trips.md" and "other.pdf"', '打开 "C:\\private\\trips.md" 时间', '从"../trips.md"查日期',
+  ]) assert.equal(sourceReference(query), undefined, query);
+});
+
 test("an older daemon ignoring a requested source cannot replace it with another document", async () => {
   const observed: unknown[] = [];
   const ipc = createHttpSavaletdClient("http://127.0.0.1", {

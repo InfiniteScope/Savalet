@@ -1,4 +1,4 @@
-import { APPROXIMATE_MATCH_NOTE, IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage, sourceReference } from "@savalet/contracts";
+import { APPROXIMATE_MATCH_NOTE, IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage, sourcePath, sourceReference } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
 import { fitBriefCitations, layoutBriefExcerpts } from "./brief-excerpts.ts";
 import { findDocumentSeries, hasHistoryQualifier, wantsSeriesOutline } from "./document-series.ts";
@@ -355,7 +355,7 @@ export async function searchContextEvidence(
   };
   // A named source is a hard constraint, including when it is missing.
   // Do not replace it with a catalogue-derived series or a looser query.
-  if (sourceReference(query)) return selectEvidence(query, await search(query), limit);
+  if (params.source_path !== undefined || sourceReference(query)) return selectEvidence(query, await search(query), limit);
   const focus = topic !== query && topic.length >= 4 ? topic : query;
   const ordinary = async () => {
     const hits = await search(focus);
@@ -504,6 +504,10 @@ export async function buildContextBrief(
   );
   const mode = normalizeMode(request.mode);
   const workspaceId = normalizeWorkspaceId(request.workspace_id);
+  const source = sourcePath(request.source_path);
+  if (request.source_path !== undefined && !source) {
+    throw new ContextBriefError("INVALID_ARGUMENTS", "source_path 只接受已入库的文件名或工作区相对路径");
+  }
   const includeProfile = normalizeIncludeProfile(request.include_profile);
 
   const now = options.now ? options.now() : Date.now();
@@ -525,6 +529,7 @@ export async function buildContextBrief(
   try {
     [hits, profileClip] = await Promise.all([searchContextEvidence(options.ipc, {
       ...evidenceRetrievalParams(options.retrieval),
+      ...(source ? { source_path: source } : {}),
       visible_scopes: scopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
     }, maxEvidence, () => policyFor(options, ctx, "catalog.read").allowed,
     scope => policyFor(options, ctx, "knowledge.slice", { scope }).allowed,

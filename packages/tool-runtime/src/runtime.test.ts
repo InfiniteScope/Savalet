@@ -398,6 +398,29 @@ test("a vanished source fails a slice without returning cached text or reporting
   assert.deepEqual(result.evidence_ids, []);
 });
 
+test("a file selector restricts approved evidence and can never widen a workspace",async()=>{
+  const ipc = makeIpc();
+  const runtime = new ToolRuntime();
+  registerCoreToolAdapters(runtime, ipc);
+  const names: unknown[] = [];
+  const accessible = { ...PRIVATE_EVIDENCE, visibility: "ws:notes" };
+  ipc.searchIndex = async p => {
+    names.push(p.source_path);
+    return { hits: [PRIVATE_EVIDENCE, PUBLIC_EVIDENCE, accessible] };
+  };
+  const run = (path: unknown, ctx = ownerCtx()) => runtime.invoke(ctx, {
+    call_id: "by-file", tool_name: "knowledge.search", arguments: { query:"日记", source_path: path },
+  });
+  const owned = await run("private\\diary.md");
+  assert.equal(owned.status,"success");
+  assert.equal((owned.content.hits as Evidence[]).length,1);
+  assert.equal((owned.content.hits as Evidence[])[0]!.visibility,"ws:notes");
+  assert.deepEqual((await run("diary.md",guestCtx())).content.hits, []);
+  assert.deepEqual((await run("other/diary.md")).content.hits, []);
+  for (const invalid of ["../diary.md","/etc/a",null,false]) assert.notEqual((await run(invalid)).status,"success");
+  assert.deepEqual(names, ["private/diary.md","diary.md","other/diary.md"]);
+});
+
 test("an alternate search spelling is not substituted into the actual evidence or query",async()=>{
   const ipc=makeIpc();
   const runtime=new ToolRuntime();
