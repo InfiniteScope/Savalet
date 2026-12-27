@@ -605,7 +605,9 @@ export async function handleAgentLoop(
       ...(reference ? { reference } : {}),
       ...(evidenceSet ? {evidenceSet} : {}),
       ...(lookup ? {lookup} : {}),
-      ...(lookup && offer && !offer.portableOnly && !result.truncated && !result.content.truncated &&
+      // A successful empty search is also a completed call. Keep that
+      // receipt alongside its siblings, without granting it a lookup digest.
+      ...(offer && !offer.portableOnly && !lookups?.directory(call, result) && !result.truncated && !result.content.truncated &&
         result.status === "success" ? {performed: {name: call.tool_name, wire: offer.wire, step: offer.step}} : {}),
       ...(call.tool_name === "workspace.aggregate" && result.status === "success" &&
         result.content.complete === true && !result.truncated
@@ -1085,7 +1087,7 @@ export async function handleAgentLoop(
       { role: "assistant", content: executed },
     ] : history;
     const envelope: PromptEnvelope = {
-      ...(executed && !answerOnly && checkLookups() && observations.length &&
+      ...(executed && !answerOnly && checkLookups() && observations.some(row => row.lookup) &&
         observations.every(row => row.performed && !row.folded && !row.verified)
         ? {read_receipts: {summary: executed, block: observationBlock,
           entries: observations.map(row => ({ ...row.performed!, text: row.text }))}} : {}),

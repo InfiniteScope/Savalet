@@ -152,15 +152,19 @@ export class LookupReview {
     this.repeats = advanced ? 0 : this.repeats + 1;
   }
 
+  directory(call: ToolCall, result: ToolResult) {
+    const {tool_name: name, arguments: args} = call;
+    return (name === "skill.read" || name === "mcp.read") && (args.discover === true || args.summary === true ||
+      (name === "mcp.read" && !args.tool) || Array.isArray(result.content.candidates) || Array.isArray(result.content.tools));
+  }
+
   /** Return a stable digest only when substantive content was received.
    * The caller may use it for progress and observation retention, never ACL. */
   note(call: ToolCall, result: ToolResult, wire?: string) {
     const name = call.tool_name;
     if (!this.extensions.has(name)) return;
     const args = call.arguments;
-    const directory = (name === "skill.read" || name === "mcp.read") && (args.discover === true || args.summary === true ||
-      (name === "mcp.read" && !args.tool) || Array.isArray(result.content.candidates) || Array.isArray(result.content.tools));
-    if (directory) {
+    if (this.directory(call, result)) {
       const before = this.candidates;
       const rows = result.content.candidates ?? result.content.tools;
       if (result.status === "success" && Array.isArray(rows)) for (const row of rows) {

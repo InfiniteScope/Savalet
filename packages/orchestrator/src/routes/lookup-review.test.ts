@@ -232,7 +232,23 @@ test("the first actual result is marked as performed, without locking the reader
   assert.deepEqual(log,["purchase.read","purchase.read"]);
 });
 
-test("prior reasoning and failed reads keep the portable transcript", async () => {
+test("empty sibling queries are performed calls but cannot satisfy an evidence requirement", async () => {
+  const {ask,log}=setup();
+  const answer=await ask(new MockLlmGateway({handler:({call_index:i,envelope})=>{
+    if (!i) return {tool_calls:[issue("dsh.search",{query:"nothing"}),issue("purchase.read")]};
+    assert.deepEqual(envelope.read_receipts?.entries.map(r=>r.name),["dsh.search","purchase.read"]);
+    assert.match(envelope.read_receipts!.summary,/no_verified_data/);
+    assert.match(envelope.read_receipts!.summary,/returned_data/);
+    assert.doesNotMatch(envelope.read_receipts!.summary,/nothing|FT-237/);
+    assert.doesNotMatch(envelope.read_receipts!.entries[0]!.text,/FT-237/);
+    assert.match(envelope.read_receipts!.entries[1]!.text,/FT-237/);
+    return {text:"订单编号 FT-237。"};
+  }}));
+  assert.match(answer.text,/FT-237/);
+  assert.deepEqual(log,["dsh.search","purchase.read"]);
+});
+
+test("prior reasoning keeps the portable transcript", async () => {
   const {ask}=setup();
   const llm=new MockLlmGateway({handler:({call_index:i,envelope})=>{
     if (!i) return {tool_calls:[issue("purchase.read")], reasoning:"private reasoning"};
