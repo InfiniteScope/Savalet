@@ -246,6 +246,22 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
         page.keyboard.press("Escape")
         expect(panel).to_be_hidden()
         expect(trigger).to_be_focused()
+        # Settings dismisses the task popover. Escape should return to the
+        # surviving trigger, or to the original field if it is still mounted.
+        modal = page.locator(".v2-modal-backdrop")
+        # The first open goes through the loading dialog. Repeat with the
+        # settings module cached, then check a control that stays connected.
+        for origin_control in (trigger, trigger, page.locator(".v2-composer-input")):
+            origin_control.focus()
+            if origin_control is trigger:
+                page.keyboard.press("Enter")
+                expect(close).to_be_focused()
+            page.keyboard.press("Control+,")
+            expect(modal).to_be_focused()
+            expect(panel).to_be_hidden()
+            page.keyboard.press("Escape")
+            expect(modal).to_be_hidden()
+            expect(origin_control).to_be_focused()
         current = snapshot(sample())
         trigger.click()
         expect(panel.locator("li")).to_have_count(6)
@@ -339,6 +355,22 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
         scroll.focus()
         page.keyboard.press("End")
         expect(panel.locator("li").last).to_be_in_viewport()
+        # Long lists must label stale results even if the top notice is off
+        # screen. Losing a row cannot displace the scroll region's focus.
+        mode = "invalid"
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+        stale_footer = panel.locator("footer.has-warning")
+        expect(stale_footer).to_be_in_viewport()
+        expect(stale_footer).to_contain_text("Stale snapshot" if en else "服务状态已过期")
+        expect(scroll).to_be_focused()
+        page.keyboard.press("Home")
+        page.keyboard.press("Tab")
+        expect(panel.locator(".sv-task-notice button")).to_be_focused()
+        mode = "data"
+        current = snapshot([row("one", "work")])
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+        expect(panel.locator(".sv-task-notice")).to_have_count(0)
+        expect(refresh).to_be_focused()
         page.keyboard.press("Escape")
         expect(trigger).to_be_focused()
 
@@ -405,12 +437,41 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
             expect(mini_panel).to_be_visible()
             check_layout(mini)
             save(mini, "mini")
+            current = snapshot(sample(), unavailable=["profile"])
+            mini_refresh = mini_panel.locator(".sv-task-refresh")
+            mini_refresh.click()
+            retry = mini_panel.locator(".sv-task-notice button")
+            expect(retry).to_be_visible()
+            expect(mini_panel.locator("footer")).to_contain_text("Partial status" if en else "状态不完整")
+            retry.focus()
+            current = snapshot(sample())
+            mini.evaluate("window.dispatchEvent(new Event('online'))")
+            expect(retry).to_have_count(0)
+            expect(mini_refresh).to_be_focused()
+            mini.keyboard.press("Escape")
+            expect(mini_panel).to_be_hidden()
+            expect(button).to_be_focused()
+            assert shell["expanded"]
+            # Clicking a heading must not send Escape to the shell instead.
+            button.click()
+            mini_panel.locator("h2").click()
             mini.keyboard.press("Escape")
             expect(mini_panel).to_be_hidden()
             expect(button).to_be_focused()
             assert shell["expanded"]
             text = mini.locator(".sv-quick textarea")
             text.fill("synthetic draft")
+            button.click()
+            mini.get_by_role("button", name="Hide" if en else "隐藏悬浮窗", exact=True).click()
+            confirm = mini.locator("dialog.sv-removal")
+            expect(mini_panel).to_be_hidden()
+            expect(confirm.locator("button").first).to_be_focused()
+            mini.keyboard.press("Tab")
+            expect(confirm.locator("button").last).to_be_focused()
+            mini.keyboard.press("Escape")
+            expect(confirm).to_be_hidden()
+            expect(text).to_have_value("synthetic draft")
+            assert shell["expanded"]
             button.click()
             mini_panel.locator("header button").last.click()
             expect(text).to_have_value("synthetic draft")

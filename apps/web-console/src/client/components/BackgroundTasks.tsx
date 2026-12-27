@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { UpdateState } from "../lib/api.ts";
 import { active, displayState, progressLabel, ringFraction, stateLabel, taskLabel, taskTitle, taskTitles, type Task } from "../lib/background-tasks.ts";
@@ -86,6 +86,14 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const refresh = useRef<HTMLButtonElement>(null);
+  // Polling can remove Retry while someone tabs through the dialog. Restore
+  // its keyboard position before removal, only if focus is still there.
+  const retryRef = useCallback((node: HTMLButtonElement | null) => {
+    if (!node) return;
+    return () => {
+      if (document.activeElement === node) refresh.current?.focus({ preventScroll: true });
+    };
+  }, []);
   const dismiss = useRef(onDismiss);
   dismiss.current = onDismiss;
   const title = en ? "Background tasks" : "后台任务";
@@ -104,6 +112,8 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
     single.progress && progressLabel(single.progress, en),
   ].filter(Boolean).join(" · ") : en ? count + " in progress" : count + " 项进行中";
   const partial = en ? "Partial status" : "状态不完整";
+  const stamp = stale ? en ? "Stale snapshot" : "服务状态已过期"
+    : warning ? partial : en ? "Last checked" : "上次读取";
   const tip = title + " · " + (shellOffline ? en ? "Connection interrupted · Retry" : "桌面服务连接中断 · 重试"
     : count ? activity + (warning ? " · " + partial : "")
     : stale ? en ? "Status unavailable" : "状态不可用"
@@ -150,7 +160,7 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
       aria-busy={open && !visible} onClick={visible ? back : open ? undefined : onOpen}>
       <Ring running={!!count} fraction={ringFraction(pending)} count={count} alert={alert}/>
     </button>
-    {visible && createPortal(<div className={"sv-task-popover is-" + placement} role="dialog" aria-label={title}
+    {visible && createPortal(<div className={"sv-task-popover is-" + placement} role="dialog" aria-label={title} tabIndex={-1}
       ref={panel} id={id} onKeyDown={event => {
         if (event.key === "Escape" && !event.nativeEvent.isComposing) {
           event.preventDefault();
@@ -170,7 +180,7 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
         {stale && !!pending.length && <TaskList tasks={pending} en={en}/>}
         {warning && <div className="sv-task-notice">
           <span role="status">{warning}</span>
-          <button type="button" aria-disabled={!!refreshing} onClick={refreshing ? undefined : () => {
+          <button type="button" ref={retryRef} aria-disabled={!!refreshing} onClick={refreshing ? undefined : () => {
             // This notice disappears on success. Keep keyboard focus in the dialog.
             refresh.current?.focus({ preventScroll: true });
             retry();
@@ -186,8 +196,9 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
           <TaskList tasks={recent} en={en} titles={titles} stale={stale}/>
         </>}
       </div>
-      {!!snapshot && <footer>{refreshing ? en ? "Refreshing…" : "正在刷新…" :
-        (en ? "Last checked " : "上次读取 ") + timeLabel(snapshot.observed_at, en)}</footer>}
+      {!!snapshot && <footer className={warning ? "has-warning" : undefined}>
+        {refreshing && !warning ? en ? "Refreshing…" : "正在刷新…" : stamp + " " + timeLabel(snapshot.observed_at, en)}
+      </footer>}
     </div>, document.body)}
   </>;
 }

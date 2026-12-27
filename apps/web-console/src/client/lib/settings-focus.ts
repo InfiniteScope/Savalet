@@ -1,3 +1,19 @@
+// Ctrl+, can dismiss the popover that owns focus. Capture the original control
+// and its trigger before either the loading dialog or Settings takes focus.
+export function captureSettingsFocus(dialog: HTMLElement): () => void {
+  const previous = document.activeElement;
+  const popover = previous?.closest('[role="dialog"][id]');
+  const trigger = popover?.id
+    ? document.querySelector<HTMLButtonElement>(`button[aria-controls~="${CSS.escape(popover.id)}"]`)
+    : null;
+  return () => {
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && !dialog.contains(focused)) return;
+    const target = previous?.isConnected ? previous : trigger;
+    if (target instanceof HTMLElement && target.isConnected) target.focus({ preventScroll: true });
+  };
+}
+
 // Some settings appear after an async read (installed plugins, storage or desktop state).
 // Observe only the current panel, and never take focus back after the user moves on.
 export function revealSetting(body: HTMLElement, id: string): () => void {

@@ -78,6 +78,10 @@
 }
 .sv-task-notice button { flex: none; color: var(--accent-teal); padding: 0 5px; }
 .sv-task-popover footer { font-size: .75rem; color: var(--ink-muted); padding-block: 9px; background: var(--bg-panel); }
+.sv-task-popover footer.has-warning { color: var(--ink-secondary); background: var(--accent-amber-soft); }
+.sv-task-popover footer.has-warning::before {
+  content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-amber);
+}
 .sv-mini .sv-task-toggle.is-mini { width: 30px; }
 .sv-mini .sv-task-toggle.is-mini.active { background: var(--bg-hover); }
 .sv-mini .sv-task-toggle.is-pill { position: absolute; inset: 8px 8px 8px auto; width: 25px; border-radius: 50%; }

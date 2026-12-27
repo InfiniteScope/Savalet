@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ComponentType } from "react";
+import { captureSettingsFocus } from "../lib/settings-focus.ts";
 
 interface PanelStatusProps {
   failed: boolean;
@@ -16,8 +17,9 @@ function PanelStatus({ failed, retry, close }: PanelStatusProps) {
   useLayoutEffect(() => {
     const node = dialog.current;
     if (!node) return;
+    const restore = captureSettingsFocus(node);
     node.showModal();
-    return () => node.close();
+    return () => { node.close(); restore(); };
   }, []);
 
   const content = (

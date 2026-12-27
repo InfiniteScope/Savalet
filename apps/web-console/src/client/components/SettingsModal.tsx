@@ -13,7 +13,7 @@ import { TranslationSettings } from "./TranslationPack.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import { CompletionAlertSetting } from "./CompletionAlertSetting.tsx";
 import { DesktopUpdates, type UpdateController } from "./DesktopUpdates.tsx";
-import { revealSetting } from "../lib/settings-focus.ts";
+import { captureSettingsFocus, revealSetting } from "../lib/settings-focus.ts";
 import { settingsDestinations, settingsMatch } from "../lib/settings-search.ts";
 import { resetHarnessSettings, saveHarnessSettings } from "../lib/api.ts";
 import type { ActiveModelContextLimit } from "../lib/context-limits.ts";
@@ -445,11 +445,11 @@ export function SettingsModal({
       setPluginPage("official");
       return;
     }
-    const previous = document.activeElement;
-    dialogRef.current?.focus({ preventScroll: true });
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
-    };
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const restore = captureSettingsFocus(dialog);
+    dialog.focus({ preventScroll: true });
+    return restore;
   }, [open]);
 
   useEffect(() => {
