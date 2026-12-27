@@ -1,11 +1,11 @@
 {
-    "version":  "0.2.4",
-    "notes":  "Savalet 0.2.4 Beta 新增知识图谱层级树、分布视图与文档大纲，改进知识检索、跨 Agent 偏好学习和多文件修改后的核验。升级前建议在设置中备份。",
-    "pub_date":  "2026-12-25T07:39:06Z",
+    "version":  "0.2.5",
+    "notes":  "Savalet 0.2.5 Beta 改进偏好学习、本机向量召回和长任务续做，新增终端交互与 MCP 自检，修复 macOS 窗口拖动。升级前请备份数据。",
+    "pub_date":  "2026-12-27T05:07:29Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhckZiQys0NVpzSUtHSVBjclZ0cHVKclF6RHVLY1F6QnN6M3h3dVZzV2hjdHRtcHNZTzU3MzUwMkJveVRKa2l1QVJSVGhVbGNsZ0FYb000Q0xMOXQveXdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTg0MzQ2CWZpbGU6U2F2YWxldF8wLjIuNF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjQKMVNFRHJpeE12UGUyZFE1TEFJQ3B3ZHNCOStRTkdGbHN1UEw2MGtMQmZPdVlRSHRUZFluQTRvSi9VN2hCaGxQNnB5elQ5N3NRYjQzQ3I3UTRhMytCRGc9PQo=",
-                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.4/Savalet_0.2.4_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhckVHRktFeW5EejhnZFphamJ1dkJDdEliVUF5bkFNNEdUN0x5VDZRMDhQNkxUbFlRT1hpaHBraDhMYVhXb3dLa1ErakROc1JSS3FuTHFKZTVSZDRoT1E0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQ4MDQ5CWZpbGU6U2F2YWxldF8wLjIuNV94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjUKRTU0ZGJFb25IdzZzaGV3d2tEekhiRUVkZmxRMG1rUXZ4MlpiVFFCZ1FEVlg2NjVVSmlPVDZkMEROZEh3VzZUVk1vbzNjR0Uya0F2emFJcmYvMHI0Q2c9PQo=",
+                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.5/Savalet_0.2.5_x64-setup.exe"
                                          }
                   }
 }
