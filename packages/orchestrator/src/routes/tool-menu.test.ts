@@ -222,6 +222,50 @@ test("a late rank benefits the next offer but cannot reshuffle a previously open
   assert.ok(!changed.select(snapshot).tools.includes(last));
 });
 
+test("a near semantic lead is available only after browsing, cannot expand the same page twice or survive revocation", async () => {
+  const target = tool("aquarium.water", "dissolved oxygen readings");
+  const tools = [...extras, target];
+  const menu = new ToolMenu("看一下水族箱里的指标", tools);
+  const sent: string[] = [];
+  const discovery = new ToolDiscovery({owner:"owner",endpoint:{url:"http://localhost/api/embed",model:"test"},
+    fetchImpl:async(_url,opt)=>{
+      const input = JSON.parse(String(opt?.body)).input as string[];
+      sent.push(...input);
+      return Response.json({embeddings:input.map(s=>s.includes("水族箱") ? [1,0,0] :
+        s.startsWith("dissolved") ? [0.56,0,0.83] : s.startsWith("General") ? [0.51,0,0.86] : [0,1,0])});
+    }});
+  await menu.prepare(discovery,()=>tools);
+  assert.ok(!menu.select(tools).tools.includes(target));
+  const query = "a model paraphrase";
+  await menu.lookup({query},tools);
+  const offered = menu.select(tools);
+  assert.ok(offered.tools.includes(target));
+  assert.match(offered.hint,/备选/);
+  assert.doesNotMatch(JSON.stringify(menu.select(extras)),/aquarium|dissolved/);
+  assert.ok(!sent.includes(query));
+  assert.equal((await menu.lookup({query},tools)).advanced,false);
+  assert.equal(menu.expand({query,offset:8},tools).count,8);
+  assert.ok(menu.select(tools).tools.includes(extras[8]!));
+});
+
+test("crowded lexical matches can expose a different family on a stalled search, never on an exact ID", () => {
+  const alternate = tool("archive.lookup","archived local movie reviews");
+  const entries = Array.from({length:64},(_,i)=>tool("unrelated.item_"+i,"sunrise and tide forecasts"));
+  const items = [...extras, alternate, ...entries];
+  const menu = new ToolMenu("research past releases",items);
+  const query = "archived local movie reviews";
+  menu.expand({query}, items);
+  menu.select(items);
+  assert.equal(menu.expand({query}, items).advanced,true);
+  assert.ok(menu.select(items).tools.includes(alternate));
+  assert.equal(menu.expand({query}, items).advanced,false);
+  assert.equal(menu.expand({query:extras[0]!.name},items).count,8);
+  assert.doesNotMatch(menu.select(items).hint,/备选/);
+  const generic = new ToolMenu("past releases",[...extras,alternate]);
+  generic.expand({query},[...extras,alternate]);
+  assert.equal(generic.expand({query},[...extras,alternate]).advanced,false);
+});
+
 test("actual AgentLoop can request an unseen schema and use it next round; a guessed parallel call never executes", async () => {
   const { runtime, log } = setup();
   const target = extras[121]!.name;

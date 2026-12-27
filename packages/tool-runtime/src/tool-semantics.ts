@@ -165,6 +165,14 @@ function probes(text: string, model: string) {
   if (!/[\p{L}\p{N}]/u.test(clean)) return [];
   const parts = clean.split(/(?:[。；;？！!?]|\b(?:then|and also|as well as|afterwards)\b|(?:同时|随后|然后|另外|接着|并且))/iu)
     .map(s => s.trim()).filter(s => s.length >= 5 || (s.length >= 3 && /\p{Script=Han}/u.test(s)));
+  // A single sentence can also describe independent jobs. Keep the
+  // original as the primary view. Do not split numbers or short noun lists.
+  if (parts.length === 1) {
+    const clauses = parts[0]!.split(/(?:，|、|,(?!\d)|\band\b|以及|并(?=[\p{Script=Han}]))/iu)
+      .map(s => s.trim()).filter(s => (s.match(/\p{Script=Han}/gu)?.length ?? 0) >= 4 ||
+        (s.match(/\p{L}{2,}/gu)?.length ?? 0) >= 3);
+    if (clauses.length >= 2) parts.splice(0, 1, ...clauses);
+  }
   const selected = [clean];
   // Preserve the middle of a workflow too. Group consecutive steps into
   // views for a single local batch instead of dropping intermediate steps.
@@ -182,9 +190,11 @@ function probes(text: string, model: string) {
 // Raw cosine alone often picks the nearest tool for a greeting. Compare with
 // neutral labels in the same space and require contrast within large catalogs.
 // Do not threshold away the lexical path, even for a high confidence match.
-function affinity(queries: Float32Array[], docs: Float32Array[], names: string[]) {
+function affinity(queries: Float32Array[], docs: Float32Array[], names: string[],
+    alternatives?: (names: string[]) => void) {
   const best = new Map<string, number>();
   const count = names.length;
+  const nearby: string[][] = [];
   for (const query of queries) {
     const scores = docs.map(v => unitDot(query, v));
     const neutral = Math.max(...scores.splice(count));
@@ -192,6 +202,17 @@ function affinity(queries: Float32Array[], docs: Float32Array[], names: string[]
     const dev = Math.sqrt(scores.reduce((acc, s) => acc + (s - mean) ** 2, 0) / count);
     const floor = Math.max(neutral + 0.08, count >= 6 ? mean + Math.max(0.065, dev) : -1);
     const top = scores.reduce((peak, value) => Math.max(peak, value), -1);
+    // For a user-initiated tool search, keep a separate set of leads that
+    // stand out in a single subgoal. They are not evidence of a match and
+    // never change the first-page scores. No additional embedding request.
+    if (alternatives && count >= 16) {
+      const threshold = Math.max(neutral + 0.025, mean + Math.max(0.035, 1.5 * dev));
+      if (top >= threshold) {
+        const order = scores.flatMap((s, i) => s >= threshold ? [i] : [])
+          .sort((a,b) => scores[b]! - scores[a]!);
+        nearby.push(order.slice(0, 8).map(i => names[i]!));
+      }
+    }
     if (top < floor) continue;
     for (let i = 0; i < count; i++) {
       if (scores[i]! < floor) continue;
@@ -204,6 +225,11 @@ function affinity(queries: Float32Array[], docs: Float32Array[], names: string[]
       const weight = (relative + 1 - 0.8 * Math.exp(-strength)) / 2;
       best.set(names[i]!, Math.max(best.get(names[i]!) ?? 0, weight));
     }
+  }
+  if (alternatives) {
+    const leads = new Set<string>();
+    for (let i = 0; i < 8; i++) for (const group of nearby) if (group[i]) leads.add(group[i]!);
+    alternatives([...leads]);
   }
   return best;
 }
@@ -229,7 +255,8 @@ export class ToolDiscovery {
   }
 
   async score(text: string, entries: readonly ToolLabel[], active: () => boolean = () => true,
-      options?: { descriptionOnly?: boolean; defer?: (read: () => ReadonlyMap<string, number> | undefined) => void }) {
+      options?: { descriptionOnly?: boolean; defer?: (read: () => ReadonlyMap<string, number> | undefined) => void;
+        alternatives?: (names: string[]) => void }) {
     const { owner, endpoint, isCurrent, fetchImpl = fetch, startIndex } = this.options;
     const signal = this.options.signal ? AbortSignal.any([this.options.signal, this.cache.signal]) : this.cache.signal;
     const allowed = () => !signal?.aborted && (!isCurrent || isCurrent()) && active();
@@ -333,7 +360,7 @@ export class ToolDiscovery {
                     if (!row) return;
                     warm.set(id, row);
                   }
-                  return affinity(queries, ids.map(id => warm.get(id)!), entries.map(row => row.name));
+                  return affinity(queries, ids.map(id => warm.get(id)!), entries.map(row => row.name), options.alternatives);
                 } catch { return; }
               });
             }
@@ -347,7 +374,7 @@ export class ToolDiscovery {
       // Rank either the whole authorized catalog or none of it. A partial
       // fill would systematically prefer tools near the start of the list.
       if (!allowed() || Date.now() > task.deadline) return;
-      return affinity(queries, ids.map(id => vectors.get(id)!), entries.map(row => row.name));
+      return affinity(queries, ids.map(id => vectors.get(id)!), entries.map(row => row.name), options?.alternatives);
     } catch {
       return;
     }

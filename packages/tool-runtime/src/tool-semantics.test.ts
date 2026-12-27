@@ -75,6 +75,21 @@ test("short intermediate subgoals remain represented in one local query batch", 
   for (let i=0;i<20;i++) assert.ok(log.at(-1)!.slice(1).some(s => s.includes("子任务"+i)));
 });
 
+test("compound requests separated by commas retain the complete request and its independent clauses",async () => {
+  const calls: string[][]=[];
+  const d = new ToolDiscovery({ owner:"a",endpoint,fetchImpl:mock(calls) });
+  const text = "帮我找一个开会的地方，把录音整理成文字";
+  const result = await d.score(text, labels);
+  assert.deepEqual(calls[0], [text,"帮我找一个开会的地方","把录音整理成文字"]);
+  assert.ok(result?.has("room.usage") && result.has("media.cc"));
+  const english = "find an empty suite and transcribe the audio";
+  await d.score(english,labels);
+  assert.deepEqual(calls.at(-1),[english,"find an empty suite","transcribe the audio"]);
+  const literal = "report a total of 24,500 today";
+  await d.score(literal,labels);
+  assert.deepEqual(calls.at(-1),[literal]);
+});
+
 test("growing beyond the label cache reuses old vectors, with identical cold and hot rankings", async () => {
   const cache = new ToolVectorCache();
   const candidates = Array.from({length: 270}, (_, i) => ({ name: "slot." + i, description: i === 37 ? "Audio" : "Other" }));
