@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { SqliteEmbeddingEndpoint } from "@savalet/contracts";
-import { encodeLocalBatch, localEmbeddingUrl, unitDot } from "@savalet/contracts/embedding";
+import { encodeLocalBatch, localEmbeddingUrl, MAX_EMBEDDING_DIMENSIONS, unitDot } from "@savalet/contracts/embedding";
 import { redactText } from "@savalet/policy-core";
 import type { ToolLabel } from "./tool-ranking.ts";
 
@@ -11,9 +11,32 @@ const anchors = [
 ];
 const digest = (text: string) => createHash("sha256").update(text).digest("base64url");
 const batch = 24;
+const labelBudget = 8 * 1024 * 1024;
 
 type Vectors = Map<string, Float32Array>;
-interface SavedVector { vector: Float32Array; expires: number }
+type Encoded = Float32Array | Int8Array;
+interface SavedVector { vector: Encoded; expires: number }
+
+// Keep the normal path lossless. For catalogs too large for the cache,
+// quantize each label relative to its own peak, then restore unit length.
+// Cold and hot scores use the same restored values. Queries stay Float32.
+function compact(vector: Float32Array): Int8Array {
+  let peak = 0;
+  for (let i = 0; i < vector.length; i++) peak = Math.max(peak, Math.abs(vector[i]!));
+  const packed = new Int8Array(vector.length);
+  for (let i = 0; i < vector.length; i++) packed[i] = Math.round(127 * vector[i]! / peak);
+  return packed;
+}
+
+function restore(vector: Encoded) {
+  if (vector instanceof Float32Array) return vector;
+  let sum = 0;
+  for (let i = 0; i < vector.length; i++) sum += vector[i]! ** 2;
+  const unit = 1 / Math.sqrt(sum);
+  const restored = new Float32Array(vector.length);
+  for (let i = 0; i < vector.length; i++) restored[i] = unit * vector[i]!;
+  return restored;
+}
 
 /** Process-local LRU of label vectors. Never store a message, a query vector,
  * a descriptor, a capability, or a reversible key here. */
@@ -43,7 +66,7 @@ export class ToolVectorCache {
 
   get size() { return this.items.size; }
 
-  get(key: string) {
+  get(key: string, pack = false) {
     const item = this.items.get(key);
     if (!item) return;
     this.items.delete(key);
@@ -51,17 +74,24 @@ export class ToolVectorCache {
       this.bytes -= item.vector.byteLength;
       return;
     }
+    // The catalog may have grown since a smaller menu warmed these labels.
+    if (pack && item.vector instanceof Float32Array) {
+      const vector = compact(item.vector);
+      this.bytes -= item.vector.byteLength - vector.byteLength;
+      item.vector = vector;
+    }
     this.items.set(key, item);
-    return item.vector;
+    return restore(item.vector);
   }
 
-  put(key: string, vector: Float32Array) {
+  put(key: string, vector: Encoded) {
     const old = this.items.get(key);
     if (old) this.bytes -= old.vector.byteLength;
     this.items.delete(key);
     this.items.set(key, { vector, expires: Date.now() + 30 * 60_000 });
     this.bytes += vector.byteLength;
-    while (this.items.size > 4096 || this.bytes > 8 * 1024 * 1024) {
+    // Allow for the two reference vectors at the maximum supported width.
+    while (this.items.size > 4096 + anchors.length || this.bytes > labelBudget + anchors.length * MAX_EMBEDDING_DIMENSIONS) {
       const first = this.items.keys().next().value!;
       this.bytes -= this.items.get(first)!.vector.byteLength;
       this.items.delete(first);
@@ -99,8 +129,14 @@ function probes(text: string, model: string) {
   const clean = requestText(text);
   if (!/[\p{L}\p{N}]/u.test(clean)) return [];
   const parts = clean.split(/(?:[。；;？！!?]|\b(?:then|and also|as well as|afterwards)\b|(?:同时|随后|然后|另外|接着|并且))/iu)
-    .map(s => s.trim()).filter(s => s.length >= 5);
-  const selected = parts.length >= 2 ? [clean, parts[0]!, parts.at(-1)!] : [clean];
+    .map(s => s.trim()).filter(s => s.length >= 5 || (s.length >= 3 && /\p{Script=Han}/u.test(s)));
+  const selected = [clean];
+  // Preserve the middle of a workflow too. Group consecutive steps into
+  // views for a single local batch instead of dropping intermediate steps.
+  if (parts.length > 1) {
+    const width = Math.ceil(parts.length / 8);
+    for (let i = 0; i < parts.length; i += width) selected.push(parts.slice(i, i + width).join(" "));
+  }
   const prefix = /(?:^|\/)qwen3-embedding(?:$|[:-])/i.test(model.trim())
     ? "Instruct: Given a user request, retrieve the tool or skill most useful for completing it.\nQuery: " : "";
   // A task instruction helps describe an action but can swamp the topic
@@ -158,7 +194,7 @@ export class ToolDiscovery {
   }
 
   async score(text: string, entries: readonly ToolLabel[], active: () => boolean = () => true,
-      options?: { descriptionOnly?: boolean }) {
+      options?: { descriptionOnly?: boolean; defer?: (read: () => ReadonlyMap<string, number> | undefined) => void }) {
     const { owner, endpoint, isCurrent, fetchImpl = fetch, startIndex } = this.options;
     const signal = this.options.signal ? AbortSignal.any([this.options.signal, this.cache.signal]) : this.cache.signal;
     const allowed = () => !signal?.aborted && (!isCurrent || isCurrent()) && active();
@@ -180,14 +216,6 @@ export class ToolDiscovery {
         return options?.descriptionOnly ? purpose : purpose + " (" + plain(row.name) + ")";
       });
       const docs = [...labels, ...anchors];
-      const ids = docs.map(s => digest(this.space + s));
-      const vectors = new Map<string, Float32Array>();
-      const missing = new Map<string, string>();
-      ids.forEach((id, i) => {
-        const saved = this.cache.get(id);
-        if (saved) vectors.set(id, saved);
-        else missing.set(id, docs[i]!);
-      });
       // Multiple catalogs generally share one request embedding. Keep a small
       // turn-local memo, independent of the label cache.
       const key = digest(JSON.stringify(requests));
@@ -199,6 +227,21 @@ export class ToolDiscovery {
         void embedding.catch(() => this.queries.delete(key));
       }
       const queries = await embedding;
+      if (!allowed()) return;
+      // A compatible endpoint can fall back to its native dimension. A
+      // changed native width must not reuse incompatible warm labels.
+      const dimension = queries[0]!.length;
+      const space = this.space + ":" + dimension + ":";
+      const ids = docs.map(s => digest(space + s));
+      const pack = new Set(ids).size * dimension * Float32Array.BYTES_PER_ELEMENT > labelBudget;
+      const vectors = new Map<string, Float32Array>();
+      const missing = new Map<string, string>();
+      ids.forEach((id, i) => {
+        if (vectors.has(id) || missing.has(id)) return;
+        const saved = this.cache.get(id, pack);
+        if (saved) vectors.set(id, saved);
+        else missing.set(id, docs[i]!);
+      });
       if (missing.size && allowed()) {
         // One fill per authorized catalog, even with concurrent windows.
         // Only the descriptions may keep warming after this foreground wait.
@@ -219,8 +262,9 @@ export class ToolDiscovery {
               });
               if (!allowed() || values.some(v => v.length !== queries[0]!.length)) throw new Error("catalog invalidated");
               group.forEach(([key], j) => {
-                this.cache.put(key, values[j]!);
-                vectors.set(key, values[j]!);
+                const value = pack ? compact(values[j]!) : values[j]!;
+                this.cache.put(key, value);
+                vectors.set(key, restore(value));
               });
               activity?.progress(offset + group.length, pending.length, "items");
             }
@@ -236,7 +280,30 @@ export class ToolDiscovery {
           const ready = await Promise.race([fill, delay(Math.max(0, wait), undefined, {
             signal: AbortSignal.any([timer.signal, signal]),
           })]);
-          if (!ready) return;
+          if (!ready) {
+            // A slow initial fill can finish during model generation. Let
+            // the turn check the complete cache on its next action. Never
+            // block, start another job, or mutate a menu from a callback.
+            if (background && options?.defer) {
+              let complete = false;
+              void fill.then(() => { complete = true; }, () => {});
+              options.defer(() => {
+                if (!complete) return;
+                try {
+                  if (!allowed()) return;
+                  const warm = new Map<string, Float32Array>();
+                  for (const id of ids) {
+                    if (warm.has(id)) continue;
+                    const row = this.cache.get(id);
+                    if (!row) return;
+                    warm.set(id, row);
+                  }
+                  return affinity(queries, ids.map(id => warm.get(id)!), entries.map(row => row.name));
+                } catch { return; }
+              });
+            }
+            return;
+          }
           for (const key of missing.keys()) vectors.set(key, ready.get(key)!);
         } finally {
           timer.abort();

@@ -77,6 +77,7 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
     index: ToolIndex; byName: Map<string, T>; initial?: Row<T>[]; query?: string; filtered?: Row<T>[];
   } | undefined;
   let semantic: { snapshot: T[]; scores: ReadonlyMap<string, number> } | undefined;
+  let warm: (() => ReadonlyMap<string, number> | undefined) | undefined;
   let local: ToolDiscovery | undefined;
   async function prepare(discovery: ToolDiscovery) {
     local = discovery;
@@ -89,7 +90,7 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
     if (query && labels.filter(row =>
       (row.name + " " + row.description).normalize("NFKC").toLowerCase().includes(query)).length > 1) return;
     const scores = await discovery.score(message, labels, () => live() === snapshot,
-      { descriptionOnly: "reader" in snapshot[0]! });
+      { descriptionOnly: "reader" in snapshot[0]!, defer: read => { warm = read; } });
     if (scores?.size && live() === snapshot) {
       semantic = { snapshot, scores };
       cache = undefined;
@@ -97,6 +98,16 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
   }
   function rank(query = message, refined?: ReadonlyMap<string, number>) {
     const active = live();
+    if (query === message && warm) {
+      const scores = warm();
+      if (scores && live() === active) {
+        warm = undefined;
+        if (scores.size) {
+          semantic = { snapshot: active, scores };
+          cache = undefined;
+        }
+      }
+    }
     if (!cache || cache.byName.size !== active.length) {
       const labels = active.map(label);
       cache = { index: new ToolIndex(labels), byName: new Map(labels.map(({ name }, i) => [name, active[i]!])) };
@@ -147,6 +158,7 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
       if (live() !== snapshot) refined = undefined;
     }
     const rows = rank(query, refined);
+    if (query === message) warm = undefined; // Freeze the order behind next_offset.
     const offset = Number(args.offset ?? 0);
     const candidates = rows.slice(offset, offset + batch).map(candidate);
     const next = offset + candidates.length;

@@ -63,6 +63,61 @@ test("only label vectors are reused, keyed by owner, endpoint, model and content
   assert.doesNotMatch(JSON.stringify(cache), /Subtitles|开会|media\.cc/);
 });
 
+test("short intermediate subgoals remain represented in one local query batch", async () => {
+  const log: string[][] = [];
+  const d = new ToolDiscovery({ owner: "a", endpoint, fetchImpl: mock(log) });
+  const scores = await d.score("帮我安排开会。转录音。接着列出所有参加人员", labels);
+  assert.ok(log[0]!.includes("转录音"));
+  assert.ok(scores?.has("media.cc"));
+  await d.score(Array.from({length:20}, (_, i) => "子任务" + i).join("；"), labels);
+  assert.equal(log.length, 5);
+  assert.ok(log.at(-1)!.length <= 9);
+  for (let i=0;i<20;i++) assert.ok(log.at(-1)!.slice(1).some(s => s.includes("子任务"+i)));
+});
+
+test("growing beyond the label cache reuses old vectors, with identical cold and hot rankings", async () => {
+  const cache = new ToolVectorCache();
+  const candidates = Array.from({length: 270}, (_, i) => ({ name: "slot." + i, description: i === 37 ? "Audio" : "Other" }));
+  const vector = (active: number) => Array.from({length:8192}, (_, i) => i === active ? 1 : i % 17 === 0 ? -0.01 : 0);
+  const a = vector(1), b = vector(2);
+  let calls = 0, added = 0;
+  const fetchImpl: typeof fetch = async (_, init) => {
+    const input: string[] = JSON.parse(String(init!.body)).input;
+    calls++;
+    added += input.filter(s => s.startsWith("Other") || s.startsWith("Audio")).length;
+    return Response.json({embeddings:input.map(s => s.includes("Audio") || s === "podcast" ? a : b)});
+  };
+  const turn = () => new ToolDiscovery({owner:"a", cache, endpoint:{...endpoint, dimensions:8192, timeout_ms:1500}, fetchImpl});
+  await turn().score("podcast", candidates.slice(0,240));
+  while (cache.pending) await new Promise(resolve => setTimeout(resolve, 20));
+  const expanded = await turn().score("podcast", candidates);
+  assert.equal(cache.size, 272);
+  assert.equal(added,270);
+  assert.deepEqual([...expanded!.keys()],["slot.37"]);
+  const count = calls;
+  assert.deepEqual(await turn().score("podcast", candidates),expanded);
+  assert.equal(calls,count+1);
+  await cache.close();
+});
+
+test("a local provider changing its native width can rebuild without mixing label spaces", async () => {
+  const cache = new ToolVectorCache();
+  let width = 2, calls = 0;
+  const make = () => new ToolDiscovery({ owner:"a", cache, endpoint:{url:endpoint.url, model:"auto"},
+    fetchImpl: async (_url, options) => {
+      calls++;
+      const input: string[] = JSON.parse(String(options!.body)).input;
+      return Response.json({embeddings:input.map(s => /Room|开会/.test(s) ?
+        [1,0,0].slice(0,width) : [0,1,0].slice(0,width))});
+    }});
+  assert.ok((await make().score("开会",labels.slice(-2)))?.has("room.usage"));
+  width = 3;
+  assert.ok((await make().score("开会",labels.slice(-2)))?.has("room.usage"));
+  assert.ok((await make().score("开会",labels.slice(-2)))?.has("room.usage"));
+  assert.equal(calls,5);
+  await cache.close();
+});
+
 test("one strong subgoal is not drowned by high absolute scores in a different query space", async () => {
   const d = new ToolDiscovery({ owner: "a", endpoint, fetchImpl: async (_url, cfg) => {
     const input: string[] = JSON.parse(String(cfg!.body)).input;
@@ -153,19 +208,29 @@ test("large cold catalogs warm once across windows, never return the early fragm
       return result;
     } });
   const a = make(), b = make();
-  const scores = await Promise.all([a.score(message, labels), b.score(message, labels)]);
+  const reads: Array<() => ReadonlyMap<string,number> | undefined> = [];
+  let live = true;
+  const options = { defer: (read: typeof reads[number]) => { reads.push(read); } };
+  const scores = await Promise.all([a.score(message, labels, () => true, options), b.score(message, labels, () => live, options)]);
   assert.deepEqual(scores, [undefined, undefined]);
+  assert.equal(reads.length, 2);
+  assert.deepEqual(reads.map(read => read()), [undefined, undefined]);
   assert.equal(cache.pending, 1);
   assert.deepEqual(history, [0, 24]);
   gate.resolve();
   await ready.promise;
   const warm = await make().score(message, labels);
   assert.equal(warm?.size, 2);
+  live = false;
+  // Either caller may have started the shared fill. Each late read
+  // independently checks its own current authorization.
+  assert.deepEqual(reads.map(read => read()?.size ?? 0).sort(), [0, 2]);
   assert.deepEqual(history, [0, 24, 48, 56, "completed"]);
   assert.equal(log.flat().filter(s => s.includes("misc.25")).length, 1);
   await cache.close();
   assert.equal(cache.size, 0);
   assert.equal(cache.pending, 0);
+  assert.deepEqual(reads.map(read => read()), [undefined, undefined]);
   assert.equal(await a.score(message, labels), undefined);
 });
 

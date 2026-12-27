@@ -142,6 +142,64 @@ test("a changing tool catalog invalidates an in-flight rank; a repeated search p
   assert.match(menu.select(live).hint, /已展示所有可用工具/);
 });
 
+test("unmatched or repeated pages have one clear cursor, without closing later branches", () => {
+  const menu = new ToolMenu("Please consult only my registered source, then check the other task.", extras);
+  assert.match(menu.select(extras).hint, /限定的来源/);
+  menu.expand({query:"helicopter"}, extras);
+  const first = menu.select(extras);
+  assert.match(first.hint, /无直接匹配/);
+  assert.equal(menu.expand({query:"airplane"}, extras).advanced, false);
+  const repeated = menu.select(extras);
+  assert.match(repeated.hint, /没有新工具/);
+  assert.deepEqual(repeated.hint.match(/offset=\d+/g), ["offset=8"]);
+  assert.equal(menu.expand({query:"airplane", offset:8}, extras).advanced, true);
+  assert.equal(menu.expand({query:"library.item_99"}, extras).advanced, true);
+  assert.ok(menu.select(extras).tools.includes(extras[99]!));
+  assert.doesNotMatch(new ToolMenu("查找多个来源", extras).select(extras).hint, /限定的来源/);
+});
+
+test("semantic neighbors with little support still open by name, page or a later result", async () => {
+  const extra = [...extras, tool("science.star", "meaningful astronomy")];
+  const menu = new ToolMenu("signal astronomy", extra);
+  const target = extra[100]!, side = extra[88]!;
+  const discovery = new ToolDiscovery({endpoint: {url:"http://localhost/api/embed", model:"fake"}, owner:"owner"});
+  discovery.score = async () => new Map([
+    [target.name, 0.85], [side.name, 0.22], ["science.star", 0.22],
+  ]);
+  await menu.prepare(discovery, () => extra);
+  const first = menu.select(extra);
+  assert.ok(first.tools.includes(target) && names(first.tools).has("science.star"));
+  assert.ok(!first.tools.includes(side));
+  assert.equal(first.deferred.get(side.name), side.name);
+  menu.expand({query:side.name}, extra);
+  assert.ok(menu.select(extra).tools.includes(side));
+  menu.remember(side.name);
+  menu.expand({offset:32}, extra);
+  assert.ok(menu.select(extra).tools.includes(side));
+});
+
+test("a late rank benefits the next offer but cannot reshuffle a previously opened default cursor", async () => {
+  let ready = false;
+  const discovery = new ToolDiscovery({endpoint:{url:"http://localhost/api/embed",model:"test"}, owner:"owner"});
+  const last = extras.at(-1)!;
+  discovery.score = async (_q, _c, active, options) => {
+    options?.defer?.(() => ready && active?.() ? new Map([[last.name, 0.9]]) : undefined);
+    return undefined;
+  };
+  const [live, paging, changed] = [0,1,2].map(() => new ToolMenu("no overlap", extras)) as [ToolMenu,ToolMenu,ToolMenu];
+  let snapshot = extras;
+  await Promise.all([live,paging,changed].map(m => m.prepare(discovery, () => snapshot)));
+  assert.ok(!live.select(extras).tools.includes(last));
+  paging.expand({}, extras);
+  ready = true;
+  assert.ok(live.select(extras).tools.includes(last));
+  paging.expand({offset:8}, extras);
+  assert.ok(paging.select(extras).tools.includes(extras[8]!));
+  assert.ok(!paging.select(extras).tools.includes(last));
+  snapshot = extras.slice(1);
+  assert.ok(!changed.select(snapshot).tools.includes(last));
+});
+
 test("actual AgentLoop can request an unseen schema and use it next round; a guessed parallel call never executes", async () => {
   const { runtime, log } = setup();
   const target = extras[121]!.name;

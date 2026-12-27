@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { RequestContext } from "@savalet/contracts";
 import { AuditTrail } from "@savalet/policy-core";
-import { ToolRuntime } from "@savalet/tool-runtime";
+import { ToolDiscovery, ToolRuntime } from "@savalet/tool-runtime";
 import { describeToolResult, formatToolObservation } from "../../../../packages/orchestrator/src/routes/tool-observation.ts";
 import { ExtensionStore, type Connection, type Skill } from "./store.ts";
 import { withExtensions } from "./tools.ts";
@@ -34,6 +34,26 @@ function loaded(t: TestContext, data: (Skill | Connection)[], message: string) {
     runtime.invoke({ ...ctx, ...extra }, { tool_name, call_id: "c", arguments: args });
   return { runtime, ctx, invoke, store, audit, controller, tool_name };
 }
+
+test("skills can use a warmed ranking without invalidating an outstanding next_offset", async t => {
+  const data = Array.from({length: 20}, (_,i) => skill("source-" + i, "unrelated topic"));
+  const current = loaded(t, data, "随手录下的话转成文字");
+  const paging = loaded(t, data, "随手录下的话转成文字");
+  const discovery = new ToolDiscovery({endpoint:{url:"http://localhost/api/embed",model:"test"},owner:"owner"});
+  let ready = false;
+  discovery.score = async (_q, _labels, active, options) => {
+    options?.defer?.(() => ready && active?.() ? new Map([["source-18", 0.9]]) : undefined);
+    return undefined;
+  };
+  for (const view of [current,paging]) await view.runtime.prepareDiscovery!(discovery);
+  const first = await paging.invoke({discover:true});
+  assert.equal(first.content.next_offset,6);
+  ready = true;
+  const next = await paging.invoke({discover:true,offset:first.content.next_offset});
+  const start = await current.invoke({discover:true});
+  assert.equal((next.content.candidates as {label:string}[])[0]!.label,"source-6");
+  assert.equal((start.content.candidates as {label:string}[])[0]!.label,"source-18");
+});
 
 test("bounded private catalog, multilingual ranking, ties, and continuation outside the shortlist", async t => {
   const data = [
