@@ -48,17 +48,21 @@ function secretBuffer(secret: string | Buffer): Buffer {
  * 2. 否则由主人 Token 做一次 SHA-256 派生（Token 本身不直接当作密钥）；
  * 3. 未配置 Token 时使用进程级随机密钥，重启即失效。
  */
-export function deriveSessionSecret(
+export function sessionSigningKey(
   ownerToken: string | null,
   explicitSecret?: string | null,
-): Buffer {
+): { key: Buffer; persistent: boolean } {
   if (typeof explicitSecret === "string" && explicitSecret.trim().length >= 16) {
-    return Buffer.from(explicitSecret.trim(), "utf8");
+    return { key: Buffer.from(explicitSecret.trim(), "utf8"), persistent: true };
   }
   if (typeof ownerToken === "string" && ownerToken.length > 0) {
-    return createHash("sha256").update(`savalet-session:${ownerToken}`).digest();
+    return { key: createHash("sha256").update(`savalet-session:${ownerToken}`).digest(), persistent: true };
   }
-  return randomBytes(32);
+  return { key: randomBytes(32), persistent: false };
+}
+
+export function deriveSessionSecret(ownerToken: string | null, explicitSecret?: string | null): Buffer {
+  return sessionSigningKey(ownerToken, explicitSecret).key;
 }
 
 function base64url(buffer: Buffer): string {

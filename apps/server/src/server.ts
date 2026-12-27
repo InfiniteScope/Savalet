@@ -148,16 +148,16 @@ import {
 import {
   buildSessionCookie,
   clearSessionCookie,
-  deriveSessionSecret,
+  sessionSigningKey,
   isHttpsRequest,
   isSameOriginStateChange,
   isSameOriginRequest,
-  isSessionRevoked,
   issueSessionCookie,
   readSessionToken,
-  revokeSession,
   verifySessionCookie,
+  type OwnerSessionPayload,
 } from "./auth.ts";
+import { createSessionRevocations } from "./session-revocations.ts";
 import {
   ApprovalCapturingRuntime,
   AutoWriteToolRuntime,
@@ -1992,9 +1992,18 @@ export async function createSavaletServer(
     return result("success", content);
   }
 
-  const sessionSecret = deriveSessionSecret(ownerToken, env.SAVALET_SESSION_SECRET);
-  const revokedSessions = new Set<string>();
-  const localAutoSessions = new Set<string>();
+  const { key: sessionSecret, persistent } = sessionSigningKey(ownerToken, env.SAVALET_SESSION_SECRET);
+  const revokedSessions = createSessionRevocations(
+    persistent && !isIsolatedTestDataDir ? resolvedDataDir : undefined, now,
+  );
+  class SessionStateUnavailable extends Error {}
+  function sessionActive(payload: OwnerSessionPayload) {
+    const state = revokedSessions.status(payload);
+    if (state === "unavailable") throw new SessionStateUnavailable();
+    return state === "active";
+  }
+  const localAutoSessions = new Map<string, number>();
+  let nextBootstrapSweep = 0;
   const rateLimiter = new SlidingWindowRateLimiter({
     window_ms: 60_000,
     max_requests: config.server.guest_rate_limit.requests_per_minute,
@@ -2074,7 +2083,7 @@ export async function createSavaletServer(
     const sessionToken = readSessionToken(req);
     if (sessionToken) {
       const payload = verifySessionCookie(sessionToken, sessionSecret, deployment.mode, now());
-      if (payload && !isSessionRevoked(revokedSessions, payload.sid)) {
+      if (payload && sessionActive(payload)) {
         if (deployment.mode === "local") {
           if (!isDirectLoopback(req)) return { authenticated: false, method: "none" };
         } else if (
@@ -3861,7 +3870,13 @@ export async function createSavaletServer(
         ttl_hours: deployment.session_ttl_hours,
         now_ms: now(),
       });
-      localAutoSessions.add(issued.sid);
+      if (!sessionActive(issued.payload)) throw new SessionStateUnavailable();
+      const seconds = Math.floor(now() / 1000);
+      if (seconds >= nextBootstrapSweep) {
+        for (const [sid, exp] of localAutoSessions) if (exp <= seconds) localAutoSessions.delete(sid);
+        nextBootstrapSweep = seconds + 3600;
+      }
+      localAutoSessions.set(issued.sid, issued.payload.exp);
       logEvent(options.logger, { event: "local_session_bootstrapped" });
       sendJson(res, 200, sessionState({ authenticated: true, method: "local_auto" }), {
         "Set-Cookie": buildSessionCookie(issued.token, {
@@ -3899,6 +3914,7 @@ export async function createSavaletServer(
         ttl_hours: deployment.session_ttl_hours,
         now_ms: now(),
       });
+      if (!sessionActive(issued.payload)) throw new SessionStateUnavailable();
       logEvent(options.logger, { event: "owner_login_succeeded" });
       sendJson(res, 200, sessionState({ authenticated: true, method: "session_cookie" }), {
         "Set-Cookie": buildSessionCookie(issued.token, {
@@ -3929,7 +3945,8 @@ export async function createSavaletServer(
           now(),
         );
         if (payload) {
-          revokeSession(revokedSessions, payload.sid);
+          // Keep the cookie retryable if durable revocation failed.
+          if (!revokedSessions.revoke(payload)) throw new SessionStateUnavailable();
           localAutoSessions.delete(payload.sid);
         }
       }
@@ -8608,6 +8625,12 @@ export async function createSavaletServer(
   const server = createServer((req, res) => {
     inFlightRoutes++;
     route(req, res).catch((error) => {
+      if (error instanceof SessionStateUnavailable) {
+        emitLog("error", "session_state_unavailable", "无法核对或保存会话状态");
+        if (!res.headersSent) sendFailure(res, 500, "INTERNAL_ERROR", { detail: "无法核对或保存会话状态，请检查本机数据目录后重试。" });
+        else if (!res.writableEnded) res.end();
+        return;
+      }
       emitLog(
         "error",
         "unhandled_route_error",
@@ -8624,9 +8647,12 @@ export async function createSavaletServer(
   server.requestTimeout = 180_000;
   server.headersTimeout = 20_000;
   const closeTerminalStreams = isDesktopHost && desktopBridge
-    ? attachTerminalStreams(server, desktopBridge, req => !serverClosed && isDirectLoopback(req) &&
-        !hasProxyHeaders(req) && config.local_admin.enabled && authenticateOwner(req).authenticated &&
-        runtime.plugin_host.isEnabled(HARNESS_DOCK_PLUGIN_ID))
+    ? attachTerminalStreams(server, desktopBridge, req => {
+        try {
+          return !serverClosed && isDirectLoopback(req) && !hasProxyHeaders(req) && config.local_admin.enabled &&
+            authenticateOwner(req).authenticated && runtime.plugin_host.isEnabled(HARNESS_DOCK_PLUGIN_ID);
+        } catch { return false; }
+      })
     : undefined;
 
   let closing: Promise<void> | undefined;

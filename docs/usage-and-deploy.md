@@ -8,6 +8,8 @@
 2. 桌面用户可直接在设置中接入模型。使用环境变量部署时，参照 [.env.example](../.env.example) 在 `.env.local` 中填写所需服务。不要把密钥写进前端或提交私人配置。
 3. [启动器](../scripts/start-local.mjs)读取环境和[应用配置](../apps/server/src/config.ts)。`local` 模式未配置主人令牌时会生成临时令牌。本机直连可通过 `/api/auth/local-bootstrap` 建立主人会话。转发请求不享受本机自动登录，身份和写入权限由服务端核验，见[接口 §13](init/interface-contracts.md)。
 
+注销只影响当前登录。重启后沿用相同签名密钥和数据目录时，其他有效登录仍可使用。请保留数据目录下的 `.session-revocations/`，它随注销自动建立，不会随资料导出。迁移到全新的数据目录时，请更换会话签名密钥并重新登录。若注销失败，请检查数据目录是否可用、可写，恢复后重试。
+
 在「设置 → 模型与 RAG」选择服务商并粘贴密钥，读取目录后可按名称筛选模型。向量和重排使用各自的配置。目录按服务商声明的用途或模型名分类，找不到时可查看完整目录。自建服务可展开连接设置填写最终地址，手动刷新目录或输入模型 ID。通过连接测试后再保存。切换协议、主机或端口时，设置页会清空尚未提交的密钥。原服务保存的密钥不会转交给新地址。模型请求遇到 HTTP 重定向会停止。
 
 通过环境变量接入 OpenAI 兼容接口时，填写 `SAVALET_LLM_BASE_URL`、`SAVALET_LLM_MODEL` 和 `SAVALET_LLM_API_KEY`。需要分开路由时，用 `SAVALET_LLM_FAST_MODEL`、`SAVALET_LLM_MAIN_MODEL` 分别指定两个模型。已有 YAML 的 `llm.base_url`、`fast_model`、`main_model` 仍可使用。只填写一个模型 ID 时，两种任务共用它。仅设置密钥不会自动选择服务商或模型。

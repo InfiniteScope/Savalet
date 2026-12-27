@@ -529,6 +529,10 @@ can_logout: true
 
 会话 Cookie 写请求的同源检查见[鉴权实现](../../apps/server/src/auth.ts)。优先校验 `Origin`，其次为 `Referer`。两者都缺失时检查 `Sec-Fetch-Site`，POST 还须使用 JSON。各端点的鉴权条件由[服务端](../../apps/server/src/server.ts)执行。
 
+注销只吊销当前有效的主人会话。使用稳定的 `SAVALET_SESSION_SECRET` 或主人令牌派生签名密钥时，共用同一数据目录的进程在重启后仍核对注销状态。未注销的会话按原有效期校验。仅用进程随机密钥时，重启后原会话整体失效，注销状态只需保存在内存中。本机直连能否重新建立主人会话仍由 `local-bootstrap` 决定。
+
+服务端在数据目录的 `.session-revocations/` 中用过期时间和会话 ID 的 SHA-256 摘要命名空文件。多个进程以独占创建方式记录各自的注销，读时逐个核对。服务活动期间按需清理过期文件，单进程至多每小时启动一次清理。资料备份、迁移和恢复均不处理此目录。无法核对或写入注销状态时，相关认证请求返回 `500 INTERNAL_ERROR`，注销失败时保留客户端 Cookie 以供恢复后重试。
+
 ---
 
 <a id="agent-interop"></a>
