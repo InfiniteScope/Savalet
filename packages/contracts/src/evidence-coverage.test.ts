@@ -124,6 +124,64 @@ test("asking for another year keeps the product revision and respects segment bo
   assert.deepEqual(result.hits,[before,current]);
 });
 
+test("a displaced first letter needs two nearby clues and an unambiguous visible word", () => {
+  const clue = hit("m", "Harbour tides and sunrise tomorrow.");
+  assert.equal(planSearch("ahrbour tides sunrise", [clue]).probe, "harbour tides sunrise");
+  assert.ok(!planSearch("ahrbour tides", [clue]).corrected);
+  assert.ok(!planSearch("barbour tides sunrise", [clue]).corrected);
+  assert.ok(!planSearch("exact ahrbour tides sunrise", [clue]).corrected);
+  assert.ok(!planSearch("ahrbour tides sunrise", [{ ...clue, heading: "Ahrbour" }]).corrected);
+  assert.ok(!planSearch("ahrbour tide sunrise", [clue]).corrected);
+  assert.ok(!planSearch("ahrbour tides sunrise", [hit("p","tides sunrise at https://harbour.example")]).corrected);
+  assert.ok(!planSearch("harobur tides", [hit("p","tides" + ".".repeat(360) + " harbour")]).corrected);
+  assert.ok(!planSearch("harobur tides", [hit("p","high-tides harbour") , hit("z","harobur")]).corrected);
+  assert.ok(!planSearch("serial harobur tides", [clue]).corrected);
+});
+
+test("one context probe can recover from zero results without guessing a new subject", async () => {
+  const query = "lens focus disatnce";
+  const real = hit("target", "Lens focus distance is measured in metres.");
+  const other = hit("mentions", "Lens and focus. No requested measurement.");
+  const alt = hit("second", "Lens, focus and disatnces.");
+  const exact = hit("literal", "Lens focus disatnce");
+  async function run(page: Evidence[], mode: "hybrid" | "lexical" = "hybrid", repair = true) {
+    const calls: IndexSearchParams[] = [];
+    let approx = 0;
+    const r = await searchForCoverage({ async searchIndex(p) {
+      calls.push(p);
+      return {hits: calls.length === 1 ? [] : page};
+    } }, { ...params, query, mode }, undefined, undefined, () => repair, () => approx++);
+    return { hits: r.hits, calls, approx };
+  }
+  const r = await run([other, { ...alt, visibility: "ws:other" }, real]);
+  assert.deepEqual(r.hits, [real]);
+  assert.equal(r.approx, 1);
+  assert.equal(r.calls.length, 2);
+  assert.deepEqual(r.calls[1], { ...params, query:"lens focus", mode:"lexical", top_k:8 });
+  assert.deepEqual((await run([other])).hits, []);
+  assert.deepEqual((await run([real, alt])).hits, []);
+  const literal = await run([real, exact]);
+  assert.deepEqual(literal.hits, [exact]);
+  assert.equal(literal.approx, 0);
+  assert.equal((await run([real], "lexical")).calls.length, 1);
+  assert.equal((await run([real], "hybrid", false)).calls.length, 1);
+});
+
+test("a longer weak query can recover a late passage without exposing a wider page", async () => {
+  const query = "请找一下远洋航行中的燃料消耗与补给方式";
+  const best = hit("ocean", "远洋航行中的燃料消耗与补给方式");
+  const noise = Array.from({length: 24}, (_,i) => hit("other"+i, "远洋航行"));
+  const calls: IndexSearchParams[] = [];
+  const r = await searchForCoverage({ async searchIndex(p) {
+    calls.push(p);
+    return {hits: (calls.length === 1 ? noise : [...noise, best]).slice(0, p.top_k)};
+  } }, { ...params, query });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]!.mode, "lexical");
+  assert.equal(r.hits.length, 3);
+  assert.equal(r.hits[0], best);
+});
+
 test("strong and vector-only hits, rejected pages and cancelled requests trigger no secondary work", async () => {
   const query = "请问海水淡化处理步骤有哪些？";
   for (const condition of ["good","vector","foreign","cancelled"]) {

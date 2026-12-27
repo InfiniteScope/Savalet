@@ -96,6 +96,25 @@ test("a requested guide supports a format check but cannot prescribe an action o
   assert.match(answer.text,/Subject: Early closing/);
 });
 
+test("an omitted heading prefix is a drafting gap and the correction has no tools", async () => {
+  const { ask, log, stream } = setup("标题以日期开头，正文另起一行。");
+  const llm = new MockLlmGateway({ handler: ({ call_index, options, envelope }) => {
+    if (call_index === 0) return { tool_calls: [issue("skill.read", { name: "@2" })] };
+    if (call_index === 1) {
+      options.onDelta?.({kind:"text",delta:"未校对版\n日出时见到三只鸟。"});
+      return {text:"未校对版\n日出时见到三只鸟。"};
+    }
+    assert.equal(options.tools, undefined);
+    assert.match(JSON.stringify(envelope), /标题以日期开头/);
+    return {text:"6月16日 观鸟\n日出时见到三只鸟。"};
+  }});
+  const answer = await ask(llm,"按观察日志的格式整理，6 月 16 日日出时见到三只鸟。");
+  assert.equal(llm.callCount,3);
+  assert.deepEqual(log,["skill.read"]);
+  assert.doesNotMatch(stream.join("") + answer.text, /未校对版/);
+  assert.match(answer.text,/6月16日/);
+});
+
 test("only the requested output shape is retained, not skill literals or conflicting rules", () => {
   const { runtime }=setup();
   const guide=issue("skill.read",{name:"@2"});

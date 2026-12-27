@@ -1,5 +1,5 @@
 import type { Evidence } from "./types.ts";
-import { uniqueSpelling } from "./spelling.ts";
+import { oneEdit } from "./spelling.ts";
 
 /** Local-only query planning. Keep literal offsets for extensions separate
  * from normalized search terms. No plugin output is a source of new intent. */
@@ -67,6 +67,35 @@ export interface SearchPlan {
   corrected?: boolean;
 }
 
+function independent(terms: string[]) {
+  return terms.some(t => terms.some(k => !k.includes(t) && !t.includes(k)));
+}
+
+// An intact prefix plus a single other concept is usually enough to
+// recognize a typing error. At the start of a word require two independent
+// concepts *and* a transposition, not a substitution or an inferred name.
+function localSpelling(term: string, context: string[], snippets: string[]) {
+  let found: string | undefined;
+  for (const text of snippets) {
+    for (const m of text.matchAll(/(?<![\w.@/\\-])[a-z]{5,33}(?![\w@/\\-]|\.\w)/g)) {
+      const word = m[0];
+      if (word === found || !oneEdit(term, word) || context.includes(word)) continue;
+      const near = text.slice(Math.max(0, m.index - 160), m.index + word.length + 160);
+      const anchors = context.filter(k => !word.includes(k) && !k.includes(word) && containsTerm(near, k));
+      if (!anchors.length) continue;
+      if (word.slice(0, 3) !== term.slice(0, 3) && (!independent(anchors) ||
+          term.length !== word.length || [...term].sort().join("") !== [...word].sort().join(""))) continue;
+      if (found) return;
+      found = word;
+    }
+  }
+  return found;
+}
+
+function header(hit: Evidence) {
+  return normalize([hit.title, hit.heading, hit.locator?.path].join("\n"));
+}
+
 export function planSearch(query: string, authorized: readonly Evidence[]): SearchPlan {
   const input = query.normalize("NFKC").slice(0, 1000);
   const { pinned, other } = parts(input);
@@ -77,14 +106,16 @@ export function planSearch(query: string, authorized: readonly Evidence[]): Sear
   if (pins.length <= 6 && !/[\\/@]|https?:/iu.test(input)) {
     // Only recover a misspelt word that co-occurs with another literal.
     // Never infer an identifier, version, name in quotes or a new subject.
-    if (authorized.length && pins.length + ordinary.length >= 2 && ordinary.some(t => /^[a-z]{6,32}$/.test(t))) {
-      const snippets = authorized.slice(0, 24).map(h => normalize(h.text.slice(0, 4096)));
+    if (authorized.length && !identifierIntent.test(input) && pins.length + ordinary.length >= 2 &&
+        ordinary.some(t => /^[a-z]{6,32}$/.test(t))) {
+      const literals = authorized.map(h => normalize(h.text.slice(0, 8192)) + "\n" + header(h));
+      let snippets: string[] | undefined;
       for (const term of ordinary) {
-        if (!/^[a-z]{6,32}$/.test(term) || snippets.some(t => t.includes(term))) continue;
+        if (!/^[a-z]{6,32}$/.test(term) || literals.some(text => containsTerm(text, term))) continue;
+        snippets ??= authorized.map(h => readingText(h.text.slice(0, 8192)));
+        if (snippets.some(text => containsTerm(text, term))) continue;
         const context = [...pins, ...ordinary].filter(t => t !== term);
-        const vocabulary = new Set(snippets.filter(t => context.some(k => t.includes(k)))
-          .flatMap(t => t.split(/[^a-z0-9_]+/)));
-        const fix = uniqueSpelling(term, vocabulary);
+        const fix = localSpelling(term, context, snippets);
         if (!fix || context.includes(fix)) continue;
         ordinary = ordinary.map(t => t === term ? fix : t);
         corrected = true;
@@ -122,7 +153,7 @@ export function querySupport(plan: SearchPlan, hit: Evidence) {
   const raw = hit.text.slice(0, 8192);
   const literal = normalize(raw);
   const body = readingText(raw);
-  const heading = normalize([hit.heading, hit.title, hit.locator?.path].join("\n"));
+  const heading = header(hit);
   const inBody = plan.terms.filter(key => containsTerm(plan.pins.includes(key) ? literal : body, key));
   const matched = new Set(plan.terms.filter(k => inBody.includes(k) || containsTerm(heading, k)));
   const pins = plan.pins.filter(k => matched.has(k)).length;
@@ -141,6 +172,21 @@ export function querySupport(plan: SearchPlan, hit: Evidence) {
 
 type Support = ReturnType<typeof querySupport>;
 
+/** If an ordinary word has no literal support, try its two or more
+ * independent neighbours. Nothing from the corpus enters this probe.
+ * The caller still has to verify the spelling on the returned page. */
+export function contextProbe(query: string, plan: SearchPlan, rows: readonly Support[]) {
+  if (plan.corrected || plan.terms.length < 3 || plan.pins.length > 4 ||
+      /[\\/@]|https?:/iu.test(query) || identifierIntent.test(query)) return;
+  const absent = plan.terms.filter(t => /^[a-z]{6,32}$/.test(t) && !plan.pins.includes(t) &&
+    !rows.some(r => r.inBody.includes(t) || containsTerm(header(r.hit), t)));
+  if (absent.length !== 1) return;
+  const word = absent[0]!;
+  const rest = plan.terms.filter(t => t !== word);
+  if (!independent(rest.filter(k => han.test(k) || k.length >= 3))) return;
+  return { probe: rest.join(" "), word };
+}
+
 /** A second, purely lexical reading for one OCR-like word inside a longer
  * question. Preserve exact identifiers, quotations, model/version syntax,
  * and any spelling the first authorized page actually supports. */
@@ -152,7 +198,7 @@ export function scanAlternative(query: string, plan: SearchPlan, rows: readonly 
   if (doubtful.length !== 1) return;
   const token = doubtful[0]!;
   if (quoted.includes(token) || rows.some(({hit,inBody}) => inBody.includes(token) ||
-      containsTerm(normalize([hit.title, hit.heading, hit.locator?.path].join("\n")), token))) return;
+      containsTerm(header(hit), token))) return;
   const digit = token.match(/[0158]/)![0]!;
   const choices = digit === "1" ? ["l","i"] : [digit === "0" ? "o" : digit === "5" ? "s" : "b"];
   const alternatives = choices.map(c => token.replace(digit,c)).filter(t => !plan.terms.includes(t));
@@ -203,7 +249,7 @@ export function acronymProbe(query: string, plan: SearchPlan, rows: readonly Sup
         const nearby = readingText(text.slice(Math.max(0,m.index - 160),m.index + 160));
         const found = anchors.filter(t => containsTerm(nearby,t));
         // Substrings of one compound cannot corroborate one another.
-        if (!found.some(t => found.some(k => !k.includes(t) && !t.includes(k)))) continue;
+        if (!independent(found)) continue;
         alternatives.add(term);
         supported.add(hit);
         if (alternatives.size > 1) return;
@@ -229,7 +275,7 @@ export function weakCoverage(plan: SearchPlan, rows: Support[]) {
   // Keep short topical searches cheap. The vector search may correctly
   // recover paraphrases even when the heading and body use different words.
   if (plan.pins.length && !rows.some(r => r.pins === plan.pins.length)) return true;
-  return plan.terms.length >= 4 && !rows.some(r => r.body >= 2 || (r.pins && r.matched >= 2));
+  return plan.terms.length >= 4 && !rows.some(r => corroborated(plan, r));
 }
 
 /** Work on fully scope-filtered candidates only. Preserve order unless a

@@ -1,7 +1,7 @@
 import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } from "./types.ts";
 import { exactReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
 import { ipcDenialCode } from "./http-client.ts";
-import { acronymProbe, planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm, scanAlternative } from "./query-plan.ts";
+import { acronymProbe, contextProbe, planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm, scanAlternative } from "./query-plan.ts";
 
 export const APPROXIMATE_MATCH_NOTE = "部分结果来自近似拼写。请核对原文中的实际写法，说明差异，不能据此认定对象相同。";
 
@@ -126,17 +126,35 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
   const scan = scanAlternative(params.query, plan, rows);
   const acronym = !scan && !missing && params.mode === "hybrid" && onApproximate
     ? acronymProbe(params.query,plan,rows) : undefined;
-  const probe = scan?.probe ?? acronym?.probe ?? (missing ? required.join(" ") : plan.probe);
+  const context = !scan && !acronym && !missing && params.mode === "hybrid" && onApproximate
+    ? contextProbe(params.query, plan, rows) : undefined;
+  const probe = scan?.probe ?? acronym?.probe ?? context?.probe ?? (missing ? required.join(" ") : plan.probe);
   if (probe.length > 500) return baseline;
-  if (!probe || (!scan && !acronym && !missing && !weakCoverage(plan, rows)) || !allowRepair()) return baseline;
+  if (!probe || (!scan && !acronym && !context && !missing && !weakCoverage(plan, rows)) || !allowRepair()) return baseline;
 
   try {
+    // Retrieve a wider *local* candidate window for multi-concept queries.
+    // No extra embedding, and only the original requested limit may leave.
+    const room = plan.terms.length >= 4 ? 36 : 8;
     const repair = await ipc.searchIndex({ ...params, mode: "lexical", query: probe,
-      top_k: missing && !scan ? Math.min(params.top_k ?? 3, 3) : Math.min(24, Math.max(params.top_k, 8)) });
+      top_k: missing && !scan ? Math.min(params.top_k, 3) : Math.max(Math.min(params.top_k, 36), room) });
     const extra = repair.hits.filter(visible);
     let ranking = plan;
     let supported: ReadonlySet<Evidence> | undefined;
-    if (acronym) {
+    if (context) {
+      const corrected = planSearch(params.query, [...pool, ...extra]);
+      // Only the absent word may change. Never promote results based on
+      // the other words alone when that word still has no support.
+      const replacement = corrected.terms.find(t => !plan.terms.includes(t));
+      if (corrected.corrected && (!replacement || corrected.terms.includes(context.word))) return baseline;
+      const term = replacement ?? context.word;
+      supported = new Set(extra.filter(hit => {
+        const row = querySupport(corrected, hit);
+        return row.inBody.includes(term) && row.together >= 3 && corroborated(corrected, row);
+      }));
+      if (!supported.size) return baseline;
+      if (corrected.corrected) ranking = { ...corrected, terms: [term, ...corrected.terms.filter(t => t !== term)] };
+    } else if (acronym) {
       // Prefer a literal found on the second page. Do not substitute when
       // there is an exact result, or when alternatives disagree.
       if (!extra.some(hit => querySupport(plan,hit).pins)) {

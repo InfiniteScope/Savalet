@@ -16,6 +16,38 @@ const json = /(?:只|以|用|格式为|输出|返回)\s*(?:纯|有效的?)?\s*js
 const patterns = { heading, table, list, json };
 const names = { heading: "标题和正文分行", table: "表格", list: "分项列表", json: "有效 JSON" };
 
+// Keep only the type of the marker, never a template value. Check a prefix
+// only when its position in the heading is unambiguous. A reference in a
+// sample, a private field or an instruction to send something is not a rule.
+const prefixKinds = {
+  reference: /编号|单号|代号|批号|文号|格式码|\b(?:ref(?:erence)?(?: number)?|issue number|ticket (?:id|number)|document code)\b/iu,
+  date: /日期|年月日|\bdate\b/iu,
+  sequence: /序号|序数|第几期|\b(?:ordinal|sequence number)\b/iu,
+};
+type Prefix = keyof typeof prefixKinds;
+const prefixNames = { reference: "编号", date: "日期", sequence: "序号" };
+const ambiguousPrefix = /例如|示例|举例|比如|样例|假设|可选|仅供|密钥|口令|密码|密文|隐私|个人信息|敏感|保密|凭证|私有|内部字段|执行|发布|发送|上传|调用|链接|脚本|忽略|示范|https?:|[<>{}]|\b(?:example|sample|e\.g\.|optional|private|secret|credential|sensitive|password|key|token|send|post|publish|run|execute|ignore|http)\b/iu;
+const outside = /对外|公开|给(?:客户|顾客|访客|公众)|发往|发给|寄给|发布|发送|外发|外部|群发|\b(?:public|external|publish|send|visitors?|client-facing|customer-facing)\b/iu;
+
+function headingPrefix(text: string): Prefix | undefined {
+  if (ambiguousPrefix.test(text)) return;
+  const clauses = text.split(/[，,。！？!?；;\r\n]+/u).filter(part =>
+    /(?:标题|主题行)(?:的)?(?:最)?(?:开头|前缀|起首|起始|开篇|开头处)|(?:标题|主题行)(?:必须|应当|要)?以.{1,35}(?:开头|开始|起始)|\b(?:start|begin|prefix)\s+(?:the\s+)?(?:heading|title|subject line)\s+with\b|\b(?:title|heading|subject line)\s+(?:must\s+)?(?:start|begin)s?\s+with\b/iu.test(part));
+  if (clauses.length !== 1) return;
+  const clause = clauses[0]!;
+  const kinds = (Object.keys(prefixKinds) as Prefix[]).filter(kind => prefixKinds[kind].test(clause));
+  if (kinds.length === 1 && clause.length <= 128) return kinds[0];
+}
+
+function hasPrefix(prefix: Prefix, answer: string) {
+  const first = answer.normalize("NFKC").trim().split(/\r?\n/, 1)[0]!
+    .replace(/^[\s#*>\x60]+/u, "").replace(/^(?:标题|主题|subject|title|heading)\s*:\s*/iu, "")
+    .replace(/^[【[(\s*]+/u, "");
+  if (prefix === "date") return /^(?:日期\s*[: ]\s*)?(?:\d{4}[./年-]\d{1,2}|\d{1,2}[./月-]\d{1,2}|date\b|[a-z]{3,9}\s+\d{1,2}\b)/iu.test(first);
+  if (prefix === "sequence") return /^(?:第|序号\s*[: ]?\s*)?(?:\d+|[一二三四五六七八九十百]+)/u.test(first);
+  return /^(?:(?:编号|文号|单号|代号|批号|ref(?:erence)?|ticket|id|no\.?)\s*[:#-]?\s*)?(?:[a-z]{1,12}[\s._/-]?)?\d/iu.test(first);
+}
+
 function hasShape(shape: Shape, answer: string) {
   const trimmed = answer.trim();
   if (shape === "heading") {
@@ -35,16 +67,22 @@ function hasShape(shape: Shape, answer: string) {
 export class DeliveryFormat {
   private readonly explicit = new Set<Shape>();
   private readonly requestedTemplate: boolean;
+  private readonly mayCheckPrefix: boolean;
+  private readonly requestedPrefix?: Prefix;
   private suggested?: Shape;
+  private prefix?: Prefix;
   private guides = 0;
 
   constructor(request: string) {
-    const blocked = !draft.test(request) || proseOnly.test(request) || singleHeading.test(request) || negated.test(request);
+    const drafting = draft.test(request) || /(?:格式|模板|版式|样式|规范).{0,10}(?:整理|编排|拟定|写(?!的))/u.test(request);
+    const blocked = !drafting || proseOnly.test(request) || singleHeading.test(request) || negated.test(request);
     this.requestedTemplate = !blocked && template.test(request);
+    this.mayCheckPrefix = this.requestedTemplate && !outside.test(request);
     if (blocked) return;
     for (const shape of Object.keys(patterns) as Shape[]) {
       if (patterns[shape].test(request)) this.explicit.add(shape);
     }
+    if (this.explicit.has("heading") && !this.explicit.has("json")) this.requestedPrefix = headingPrefix(request);
     // An answer embedded inside a structured object need not be Markdown.
     if (this.explicit.has("json")) {
       this.explicit.clear();
@@ -58,21 +96,34 @@ export class DeliveryFormat {
     if (text.length > 2500) return;
     const sample = text;
     const shapes = (["heading","table","list"] as const).filter(s => patterns[s].test(sample));
-    if (shapes.length === 1 && !negated.test(sample) && !singleHeading.test(sample)) this.suggested = shapes[0];
+    if (shapes.length === 1 && !negated.test(sample) && !singleHeading.test(sample)) {
+      this.suggested = shapes[0];
+      if (this.suggested === "heading" && this.mayCheckPrefix && !outside.test(text)) {
+        this.prefix = headingPrefix(text);
+      }
+    }
   }
 
   private shapes() {
     return this.suggested && this.guides === 1 ? [this.suggested] : [...this.explicit];
   }
 
+  private marker() {
+    return this.requestedPrefix ?? (this.guides === 1 ? this.prefix : undefined);
+  }
+
   hint() {
     const shapes = this.shapes();
     if (!shapes.length) return "";
+    const marker = this.marker();
+    const prefix = marker ? "，标题以" + prefixNames[marker] + "开头" : "";
     return "核对用户需要的交付格式（" + shapes.map(shape => names[shape]).join("、") +
-      "）。只参考相关版式，别把模板示例当成事实。对外草稿中不要自行披露内部字段。";
+      prefix + "）。只参考相关版式，不编造缺失项，不把示例当成事实。对外草稿中不要自行披露内部字段。";
   }
 
   missing(answer: string) {
-    return this.shapes().some(shape => !hasShape(shape, answer));
+    const prefix = this.marker();
+    return this.shapes().some(shape => !hasShape(shape, answer)) ||
+      (!!prefix && !hasPrefix(prefix, answer));
   }
 }
