@@ -147,6 +147,7 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze([
           type: "array",
           description: "仅导出时可选，限定允许的作用域。",
           items: { type: "string", maxLength: 128 },
+          minItems: 1,
           maxItems: 50,
         },
         include_drafts: { type: "boolean", description: "仅导出时可选，默认不含草稿。" },

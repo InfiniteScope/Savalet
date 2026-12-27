@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-type Stage = "startup" | "initialize" | "ping" | "tools" | "brief" | "shutdown" | "ready";
+type Stage = "startup" | "initialize" | "ping" | "tools" | "brief" | "search" | "shutdown" | "ready";
 export interface McpCheck {
   ok: boolean;
   stage: Stage;
@@ -15,6 +15,7 @@ const failures = new Set([
   "AUTH_REQUIRED", "ACTION_FORBIDDEN", "SCOPE_FORBIDDEN", "PATH_FORBIDDEN", "INVALID_BASE_URL",
   "SQLITE_UNAVAILABLE", "SQLITE_READ_ERROR", "IPC_TIMEOUT", "IPC_NETWORK_ERROR", "IPC_HTTP_ERROR",
   "IPC_PROTOCOL_ERROR", "INVALID_ARGUMENTS", "TOOL_EXECUTION_FAILED",
+  "MCP_RESTART_REQUIRED", "MCP_RUNTIME_UNAVAILABLE", "MCP_RESULT_TOO_LARGE", "SQLITE_BUSY", "RATE_LIMITED",
 ]);
 
 // Desktop bundles shared chunks beside start-local.mjs. Never resolve executable code
@@ -64,6 +65,7 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
         stage = "ready";
         done(result("OK"));
       });
+      const query = randomUUID().replaceAll("-", "");
       let id = 0;
       let pendingMethod = "";
       const version = "2026-07-28";
@@ -71,7 +73,9 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
       function request(step: Stage, method: string, params: object) {
         stage = step;
         pendingMethod = method;
-        const body = method === "initialize" || method === "ping" ? params : { ...params, _meta: metadata };
+        // Exercise both envelopes external clients send, including the plain
+        // tools/call shape used after initialize by session-based clients.
+        const body = method === "initialize" || method === "ping" || step === "search" ? params : { ...params, _meta: metadata };
         child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params: body }) + "\n");
       }
       child.once("spawn", () => request("initialize", "initialize", {
@@ -83,7 +87,7 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
         const data = frame?.result;
         if (frame?.jsonrpc !== "2.0" || frame.id !== id || frame.error ||
             !data || typeof data !== "object" || Array.isArray(data)) return stop("PROTOCOL_ERROR");
-        if (stage !== "initialize" && stage !== "ping" && data.resultType !== "complete") return stop("PROTOCOL_ERROR");
+        if (stage !== "initialize" && stage !== "ping" && stage !== "search" && data.resultType !== "complete") return stop("PROTOCOL_ERROR");
         switch (stage) {
           case "initialize":
             if (data.serverInfo?.name !== "savalet" || !data.capabilities?.tools ||
@@ -98,20 +102,30 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
                   !data.capabilities?.tools) return stop("PROTOCOL_ERROR");
               return request("tools", "tools/list", {});
             }
-            if (!Array.isArray(data.tools) || !data.tools.some((t: { name?: string }) => t?.name === "savalet_brief")) {
+            if (!Array.isArray(data.tools) || !["savalet_brief", "savalet_search_evidence"].every(
+              name => data.tools.some((t: { name?: string }) => t?.name === name))) {
               return stop("MISSING_TOOL");
             }
             return request("brief", "tools/call", {
               name: "savalet_brief",
-              arguments: { query: randomUUID().replaceAll("-", ""), mode: "lexical",
+              arguments: { query, mode: "lexical",
                 include_profile: false, max_evidence: 1, max_chars: 500 },
             });
-          case "brief": {
+          case "brief":
+          case "search": {
+            if (data.content?.[0]?.type !== "text" || typeof data.content[0].text !== "string") return stop("PROTOCOL_ERROR");
             if (data.isError) {
               const code = JSON.parse(data.content[0].text).error;
               return stop(failures.has(code) ? code : "TOOL_EXECUTION_FAILED");
             }
-            if (!Array.isArray(data.structuredContent?.evidences)) return stop("PROTOCOL_ERROR");
+            if (stage === "brief") {
+              if (!Array.isArray(data.structuredContent?.evidences)) return stop("PROTOCOL_ERROR");
+              return request("search", "tools/call", {
+                name: "savalet_search_evidence", arguments: { query, mode: "lexical", top_k: 1 },
+              });
+            }
+            const payload = JSON.parse(data.content[0].text);
+            if (!Array.isArray(payload?.hits) || payload.hits.length !== payload.count) return stop("PROTOCOL_ERROR");
             stage = "shutdown";
             child.stdin.end();
             return;

@@ -1,6 +1,6 @@
-import { loadMcpEnvOptions } from "./config.ts";
+import { stdioBinding } from "./config.ts";
 import { createMcpEndpoint, serveStdio, toolError, type McpStdioIo } from "./protocol.ts";
-import { createToolCatalog, type McpServerOptions } from "./tool-catalog.ts";
+import { createToolCatalog, MCP_READ_ONLY_TOOL_NAMES, type McpServerOptions } from "./tool-catalog.ts";
 
 /** 支持短命探测进程。初始化、发现和列工具都不打开 SQLite，也不读取偏好或模型配置。 */
 export async function main(
@@ -8,8 +8,9 @@ export async function main(
   preferencesOnly = false,
   feedbackClient?: McpServerOptions["feedback_client"],
   io?: McpStdioIo,
+  entry?: URL,
 ): Promise<void> {
-  const config = loadMcpEnvOptions(env);
+  const { config, current } = stdioBinding(env, entry);
   const catalog = createToolCatalog({
     allowed_scopes: config.allowed_scopes,
     role: config.user_id === "owner" ? "owner" : "guest",
@@ -17,17 +18,26 @@ export async function main(
     feedback_client: feedbackClient,
   });
   let runtime: ReturnType<typeof import("./tools.ts").openStdioTools> | undefined;
+  const reconnect = () => toolError("MCP_RESTART_REQUIRED",
+    "Savalet 已更新或原接入配置不再有效。请核对配置，在外部客户端重新连接 Savalet MCP。");
   const endpoint = createMcpEndpoint(catalog, async (name, args, signal) => {
+    if (!current()) return reconnect();
     if (!runtime) {
-      const { openStdioTools, knowledgeFailureCode } = await import("./tools.ts");
+      const tools = await import("./tools.ts").catch(() => undefined);
       signal?.throwIfAborted();
+      if (!current()) return reconnect();
+      if (!tools) return toolError("MCP_RUNTIME_UNAVAILABLE", "请核对本机 Savalet 的安装和运行环境。");
       try {
-        runtime ??= openStdioTools(config, catalog, preferencesOnly, env);
+        runtime ??= tools.openStdioTools(config, catalog, preferencesOnly, env, current);
       } catch (error) {
-        return toolError(knowledgeFailureCode(error));
+        return toolError(tools.knowledgeFailureCode(error));
       }
     }
-    return runtime.execute(name, args, signal);
+    const result = await runtime.execute(name, args, signal);
+    // A permission change while a slow read was in flight invalidates its
+    // contents. Never replace a completed write acknowledgement this way.
+    if ((MCP_READ_ONLY_TOOL_NAMES as readonly string[]).includes(name) && !current()) return reconnect();
+    return result;
   });
   try {
     await serveStdio(endpoint, io);

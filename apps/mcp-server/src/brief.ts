@@ -68,10 +68,13 @@ export function knowledgeFailureCode(error: unknown): string {
   const denial = ipcDenialCode(error);
   if (denial) return denial;
   if (error instanceof IpcClientError) {
+    if (error.http_status === 429 || error.reason_code === "RATE_LIMITED") return "RATE_LIMITED";
     switch (error.code) {
       case "INVALID_BASE_URL":
       case "SQLITE_UNAVAILABLE":
       case "SQLITE_READ_ERROR":
+      case "SQLITE_BUSY":
+      case "RATE_LIMITED":
       case "IPC_TIMEOUT":
       case "IPC_NETWORK_ERROR":
       case "IPC_HTTP_ERROR":
@@ -332,11 +335,23 @@ export async function searchContextEvidence(
   const topic = query.trim().replace(/(?:\s+(?:原文|行号|文件名|出处|来源|页码)){2,}$/u, "");
   const usable = (hit: Evidence) => isUsableEvidence(hit, visible_scopes) &&
     (!workspace_id || hit.locator?.workspace_id === workspace_id);
+  // Validate before ranking or an optional lexical repair. A malformed page
+  // is not proof of an empty library. Discarding unauthorized hits is separate.
+  const checked: Pick<SavaletdClient, "searchIndex"> = {
+    async searchIndex(request) {
+      const page = await ipc.searchIndex(request);
+      if (!Array.isArray(page?.hits) || page.hits.some(hit => !isRecord(hit) ||
+          typeof hit.visibility !== "string" || (visible_scopes.includes(hit.visibility) &&
+          hit.source_type !== "web" && (!isUsableEvidence(hit, visible_scopes) || !isRecord(hit.locator))))) {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "检索结果格式无效");
+      }
+      return page;
+    },
+  };
   const search = async (text: string) => {
-    const result = await searchForCoverage(ipc, {
+    const result = await searchForCoverage(checked, {
       ...params, query: text, top_k: Math.max(6, limit * 2), max_chunks_per_doc: limit,
     });
-    if (!Array.isArray(result?.hits)) throw new IpcClientError("IPC_PROTOCOL_ERROR", "检索结果格式无效");
     return result.hits.filter(usable);
   };
   const focus = topic !== query && topic.length >= 4 ? topic : query;

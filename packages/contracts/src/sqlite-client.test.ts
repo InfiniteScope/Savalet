@@ -17,6 +17,57 @@ import {
 } from "./sqlite-client.ts";
 import type { SavaletdClient } from "./types.ts";
 
+test("an absent FTS schema, a damaged query and a successful miss are distinct", async t => {
+  const root = mkdtempSync(join(tmpdir(), "offline-status-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(root);
+  const client = createSqliteReadonlySavaletdClient({ sqlite_path });
+  const query = { visible_scopes: ["blog-public"], query: "notfoundxyz", mode: "lexical" as const, top_k: 4 };
+  assert.deepEqual((await client.searchIndex(query)).hits, []);
+  const locked = new DatabaseSync(sqlite_path);
+  try {
+    locked.exec("BEGIN EXCLUSIVE");
+    await assert.rejects(client.searchIndex(query), { code: "SQLITE_BUSY" });
+  } finally { locked.close(); }
+  assert.deepEqual((await client.searchIndex(query)).hits, []);
+  function alter(sql: string) {
+    const db = new DatabaseSync(sqlite_path);
+    try { db.exec(sql); } finally { db.close(); }
+  }
+  alter("ALTER TABLE files RENAME COLUMN visibility TO old_visibility");
+  await assert.rejects(client.searchIndex(query), { code: "SQLITE_READ_ERROR" });
+  alter("DROP TABLE chunk_fts");
+  await assert.rejects(client.searchIndex(query), { code: "SQLITE_UNAVAILABLE" });
+});
+
+test("indexes predating section metadata retain scoped search and ordered reading without a migration", async t => {
+  const root = mkdtempSync(join(tmpdir(), "offline-old-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(root);
+  const db = new DatabaseSync(sqlite_path);
+  try {
+    db.exec("ALTER TABLE chunks DROP COLUMN heading; ALTER TABLE chunks DROP COLUMN chunk_index;");
+  } finally { db.close(); }
+  const client = createSqliteReadonlySavaletdClient({ sqlite_path });
+  const visible_scopes = ["blog-public"];
+  const results = await client.searchIndex({ visible_scopes, query: "强连通分量", mode: "lexical", top_k: 5, adjacent_chunks: 1 });
+  assert.equal(results.hits[0]?.doc_id, "doc_tarjan");
+  assert.equal(results.hits[0]?.context_after, undefined);
+  const slice = await client.sliceDocument({ visible_scopes, doc_id: "doc_tarjan", start_line: 2, end_line: 4 });
+  assert.equal(slice.evidence.text.split("\n").length, 3);
+  await assert.rejects(client.sliceDocument({ visible_scopes, doc_id: "doc_secret", start_line: 1, end_line: 2 }),
+    { code: "SCOPE_FORBIDDEN" });
+});
+
+test("index activity is daemon-only and never falls back to the offline index", async () => {
+  const http_client = {
+    async indexActivity() { throw new IpcClientError("IPC_TIMEOUT", "timeout"); },
+  } as unknown as SavaletdClient;
+  const client = createResilientSavaletdClient({ sqlite_path: "", http_client });
+  await assert.rejects(client.indexActivity!(), { code:"IPC_TIMEOUT" });
+  assert.equal(client.lastMode(), "none");
+});
+
 function tokenizeForFts(text: string): string {
   let out = "";
   let word = "";

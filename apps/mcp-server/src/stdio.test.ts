@@ -5,9 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { pathToFileURL } from "node:url";
 import test, { type TestContext } from "node:test";
 import { createMockSavaletdClient, IpcClientError } from "@savalet/contracts";
-import { createMcpServer, runStdioServer, type JsonRpcResponse, type McpToolCallResult } from "./index.ts";
+import { createMcpServer, main, runStdioServer, type JsonRpcResponse, type McpToolCallResult } from "./index.ts";
 
 const args = { query: "alpine", mode: "lexical", include_profile: false };
 const call = (id: number, query = args.query) => ({ jsonrpc: "2.0", id, method: "tools/call",
@@ -49,8 +52,157 @@ function fixture(t: TestContext) {
     assert.equal(replies.length, messages.length);
     return new Map(replies.map(r => [r.id, r]));
   };
-  return { send, path: join(home, "索引 file.sqlite") };
+  return { send, path: join(home, "索引 file.sqlite"), config, home };
 }
+
+test("an existing stdio connection notices a replaced launcher or changed access and requires reconnection", async t => {
+  const { config, home } = fixture(t);
+  const launcher = join(home, "main.mjs");
+  writeFileSync(launcher, "v1");
+  const yaml = 'storage:\n  sqlite_path: "missing.sqlite"\nmcp:\n  allowed_scopes: ["blog-public"]\n';
+  writeFileSync(config, yaml);
+  const input = new PassThrough(), output = new PassThrough();
+  const running = main({ SAVALET_CONFIG: config }, false, undefined, {input, output}, pathToFileURL(launcher));
+  const ask = async (request: object) => {
+    const response = once(output, "data");
+    input.write(JSON.stringify(request) + "\n");
+    return JSON.parse((await response)[0].toString());
+  };
+  try {
+    assert.equal(errorPayload(await ask(call(1))).error, "SQLITE_UNAVAILABLE");
+    writeFileSync(config, yaml + "# unrelated comment\n");
+    assert.equal(errorPayload(await ask(call(2))).error, "SQLITE_UNAVAILABLE");
+    writeFileSync(config, yaml.replace("blog-public", "global"));
+    assert.equal(errorPayload(await ask(call(3))).error, "MCP_RESTART_REQUIRED");
+    writeFileSync(config, yaml);
+    writeFileSync(launcher, "updated release");
+    const stale = errorPayload(await ask({ ...call(4), params: { name: "savalet_search_evidence", arguments: { query: "a" }}}));
+    assert.equal(stale.error, "MCP_RESTART_REQUIRED");
+    assert.doesNotMatch(stale.message, /missing.sqlite|settings.yaml|main.mjs/);
+    assert.deepEqual((await ask(ping)).result, {});
+  } finally {
+    input.end();
+    await running;
+  }
+});
+
+test("flat read arguments preserve filters, mixed envelopes and malformed filters never broaden the request", async () => {
+  const ipc = createMockSavaletdClient();
+  const seen: string[] = [];
+  ipc.searchIndex = async params => { seen.push(params.workspace_id!); return { hits: [] }; };
+  const server = createMcpServer({ ipc, allowed_scopes: ["ws:station", "global"],
+    get profile_user(): never { assert.fail("must not attempt an unfiltered profile export"); } });
+  const request = (name: string, fields: object) => server.handleMessage({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, ...fields },
+  });
+  const name = "savalet_search_evidence";
+  const ok = await request(name, { query: "alpine", workspace_id: "station" });
+  assert.equal((ok?.result as McpToolCallResult).isError, undefined);
+  for (const fields of [
+    { workspace_id: "station", arguments: { query: "alpine" } }, { query: " " },
+    { arguments: { query: "alpine", workspace_id: null } }, { arguments: { query: "alpine", workspaceId: "station" } },
+  ]) assert.equal(errorPayload(await request(name, fields)).error, "INVALID_ARGUMENTS");
+  for (const fields of [{ query: null }, { query: "x", arguments: {} }, { arguments: { scopeFilter: ["a"] } }]) {
+    assert.equal(errorPayload(await request("savalet_get_user_profile", fields)).error, "INVALID_ARGUMENTS");
+  }
+  assert.deepEqual(seen, ["station"]);
+});
+
+test("malformed evidence cannot produce an empty success or poison subsequent stdio requests", async () => {
+  const ipc = createMockSavaletdClient();
+  const server = createMcpServer({ ipc, allowed_scopes: ["blog-public"] });
+  const search = { ...call(2), params: { name: "savalet_search_evidence", arguments: { query: "alpine" } } };
+  for (const page of [null, {hits:null}, {hits:[null]}, {hits:[{visibility:"blog-public",doc_id:"d"}]}]) {
+    ipc.searchIndex = async () => page as never;
+    for (const msg of [call(1), search]) assert.equal(errorPayload(await server.handleMessage(msg)).error, "IPC_PROTOCOL_ERROR");
+  }
+  const line = await server.handleLine(JSON.stringify(call(3, "大".repeat(90_000))));
+  assert.equal(JSON.parse(line!).error.code, -32600);
+  assert.deepEqual(JSON.parse((await server.handleLine(JSON.stringify(ping)))!).result, {});
+});
+
+test("a failed supplemental lookup preserves primary evidence unless the grant is denied", async () => {
+  const ipc = createMockSavaletdClient();
+  const server = createMcpServer({ ipc, allowed_scopes: ["blog-public"] });
+  const query = "比较《北峰》与《南峰》";
+  const primary = { evidence_id: "e1", doc_id: "d1", source_type: "note" as const, source_id: "n1",
+    visibility: "blog-public", locator: { path: "guide.md" }, content_version: "v1", title: "北峰", text: "北峰位于湖边。" };
+  for (const problem of ["malformed", "IPC_TIMEOUT", "ACTION_FORBIDDEN"]) {
+    const seen: string[] = [];
+    ipc.searchIndex = async params => {
+      seen.push(params.query);
+      if (params.query === query) return { hits: [primary] };
+      if (problem === "malformed") return { hits: [null] } as never;
+      throw new IpcClientError(problem, "private backend details");
+    };
+    const reply = await server.handleMessage({ ...call(1), params: {
+      name: "savalet_search_evidence", arguments: { query, mode: "lexical" },
+    } });
+    assert.deepEqual(seen, [query, "南峰"]);
+    assert.doesNotMatch(JSON.stringify(reply), /private backend details/);
+    if (problem === "ACTION_FORBIDDEN") assert.deepEqual(errorPayload(reply), { error: problem });
+    else {
+      const data = JSON.parse((reply?.result as McpToolCallResult).content[0]!.text);
+      assert.equal(data.count, 1);
+      assert.equal(data.hits[0].evidence_id, "e1");
+    }
+  }
+});
+
+test("an oversized structured profile gives the caller a bounded, retryable error, never a partial record", async () => {
+  const server = createMcpServer({ ipc: createMockSavaletdClient(), allowed_scopes: ["global"],
+    profile_user: { exportProfile: async () => ({markdown_snippet:"sensitive".repeat(100_000)}) } as never });
+  const args = { name: "savalet_get_user_profile", arguments: {} };
+  const response = await server.handleMessage({ ...call(1), params: args });
+  assert.equal(errorPayload(response).error, "MCP_RESULT_TOO_LARGE");
+  assert.doesNotMatch(JSON.stringify(response), /sensitive/);
+});
+
+test("a revoked binding blocks the result of an in-flight search while ping stays available", async t => {
+  const { config } = fixture(t);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const server = createServer(async (req,res) => {
+    let data = "";
+    for await (const chunk of req) data += String(chunk);
+    const { request_id, protocol_version } = JSON.parse(data);
+    entered.resolve();
+    await release.promise;
+    res.end(JSON.stringify({ request_id, protocol_version, ok:true, result:{hits:[]} }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const input = new PassThrough(), output = new PassThrough();
+  const running = main({ SAVALET_CONFIG:config, SAVALET_IPC_ENDPOINT:"http://127.0.0.1:" + addr.port }, false, undefined, {input, output});
+  input.write(JSON.stringify(call(1)) + "\n");
+  await entered.promise;
+  writeFileSync(config, "mcp:\n  allowed_scopes: [\"blog-public\"]\n");
+  const heartbeat = once(output, "data");
+  input.write(JSON.stringify(ping) + "\n");
+  assert.equal(JSON.parse((await heartbeat)[0].toString()).id, "ping");
+  const reply = once(output, "data");
+  release.resolve();
+  input.end();
+  assert.equal(errorPayload(JSON.parse((await reply)[0].toString())).error, "MCP_RESTART_REQUIRED");
+  await running;
+});
+
+test("annotation checks preserve the error class and reject another document before opening storage", async () => {
+  const ipc = createMockSavaletdClient();
+  const server = createMcpServer({ ipc, allowed_scopes:["global","ws:test"],
+    get annotations(): never { assert.fail("storage must remain unopened"); } });
+  const request = { ...call(1), params:{ name:"savalet_propose_annotation", arguments:{ doc_id:"d", title:"Note", body:"Test body" } } };
+  for (const code of ["IPC_TIMEOUT","AUTH_REQUIRED","SQLITE_READ_ERROR","PATH_NOT_FOUND"]) {
+    ipc.sliceDocument = async () => { throw new IpcClientError(code, "private backend detail"); };
+    const payload = errorPayload(await server.handleMessage(request));
+    assert.equal(payload.error, code);
+    assert.doesNotMatch(JSON.stringify(payload), /private/);
+  }
+  ipc.sliceDocument = async () => ({evidence:{evidence_id:"e",doc_id:"other",visibility:"ws:test",source_type:"note"}} as never);
+  assert.equal(errorPayload(await server.handleMessage(request)).error, "SCOPE_FORBIDDEN");
+});
 
 test("linked stdio launch negotiates protocol and reads only configured evidence from a foreign cwd", t => {
   const { send, path } = fixture(t);

@@ -50,11 +50,6 @@ const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const DOC_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MAX_EVIDENCE_CHARS = 4000;
 const MAX_SLICE_LINES = 400;
-const BRIEF_FIELDS = new Set([
-  "query", "workspace_id", "domain", "include_profile", "mode", "max_chars", "max_evidence",
-  // Some older callers supply this. It is ignored, never used as authorization.
-  "visible_scopes",
-]);
 
 const PROFILE_CATEGORIES: ReadonlySet<UserProfileCategory> = new Set<UserProfileCategory>(
   USER_PROFILE_CATEGORIES,
@@ -201,6 +196,7 @@ export async function runStdioServer(options: McpServerOptions, io?: McpStdioIo)
 function createExecutor(
   options: McpServerOptions, catalog: McpToolCatalog, transport: "stdio" | "http",
   openForProposal?: () => AnnotationStore | undefined,
+  current?: () => boolean,
 ): ToolExecutor {
   const { allowedScopes, role, feedback } = catalog;
   const clock = options.now ?? Date.now;
@@ -241,7 +237,7 @@ function createExecutor(
     args: Record<string, unknown>,
   ): Promise<McpToolCallResult> {
     const query = stringArg(args, "query", { required: true, min: 1, max: 500 });
-    if (typeof query !== "string") return toolError("INVALID_ARGUMENTS");
+    if (typeof query !== "string" || !query.trim()) return toolError("INVALID_ARGUMENTS");
     const workspaceId = stringArg(args, "workspace_id", {
       max: 128,
       pattern: WORKSPACE_ID_PATTERN,
@@ -271,7 +267,7 @@ function createExecutor(
       const sanitized = distinctEvidenceWindows(hits).map(hit => sanitizeEvidence(
         hit.context_before || hit.context_after ? { ...hit, text: evidenceWindow(hit, query, MAX_EVIDENCE_CHARS).text } : hit,
       ));
-      return textResult({ hits: sanitized, count: hits.length, visible_scopes: allowedScopes });
+      return textResult({ hits: sanitized, count: sanitized.length, visible_scopes: allowedScopes });
     } catch (error) {
       return toolError(knowledgeFailureCode(error));
     }
@@ -309,6 +305,7 @@ function createExecutor(
         start_line: startLine,
         end_line: endLine,
       });
+      if (!isRecord(result?.evidence) || typeof result.evidence.text !== "string") return toolError("IPC_PROTOCOL_ERROR");
       if (!isUsableEvidence(result?.evidence, allowedScopes) || result.evidence.doc_id !== docId) {
         return toolError("SCOPE_FORBIDDEN");
       }
@@ -382,6 +379,7 @@ function createExecutor(
       const outline = options.outline_resolver
         ? await options.outline_resolver(outlineParams)
         : (await resolveDocumentOutline(options.ipc, outlineParams)).outline;
+      if (!isRecord(outline) || typeof outline.doc_id !== "string") return toolError("IPC_PROTOCOL_ERROR");
       if (outline.doc_id !== docId || !allowedScopes.includes(outline.visibility)) {
         return toolError("SCOPE_FORBIDDEN");
       }
@@ -447,6 +445,7 @@ function createExecutor(
     const isOwnerLogicalScope = (scope: string): boolean =>
       role === "owner" && (scope === "global" || /^domain:[a-z0-9_-]{2,40}$/.test(scope));
 
+    if (args.include_drafts !== undefined && typeof args.include_drafts !== "boolean") return toolError("INVALID_ARGUMENTS");
     let requested: string[] = [];
     if (args.domain !== undefined && args.domain !== null) {
       if (typeof args.domain !== "string") return toolError("INVALID_ARGUMENTS");
@@ -463,7 +462,7 @@ function createExecutor(
       }
     }
     if (args.scope_filter !== undefined) {
-      if (!Array.isArray(args.scope_filter) || args.scope_filter.length > 50) {
+      if (!Array.isArray(args.scope_filter) || args.scope_filter.length === 0 || args.scope_filter.length > 50) {
         return toolError("INVALID_ARGUMENTS");
       }
       for (const scope of args.scope_filter) {
@@ -507,9 +506,6 @@ function createExecutor(
   }
 
   async function brief(args: Record<string, unknown>): Promise<McpToolCallResult> {
-    if (Object.keys(args).some(key => !BRIEF_FIELDS.has(key))) {
-      return toolError("INVALID_ARGUMENTS", "简报仅支持 query、workspace_id、domain、include_profile、mode、max_evidence 和 max_chars。");
-    }
     if (args.domain !== undefined && (typeof args.domain !== "string" || !args.domain.trim() || args.domain.length > 64)) {
       return toolError("INVALID_ARGUMENTS", "domain 应为场景 ID 或 global。无需指定时请省略。");
     }
@@ -732,7 +728,7 @@ function createExecutor(
         start_line: 1,
         end_line: 1,
       });
-      if (!isUsableEvidence(sliced?.evidence, allowedScopes)) {
+      if (!isUsableEvidence(sliced?.evidence, allowedScopes) || sliced.evidence.doc_id !== docId) {
         return toolError("SCOPE_FORBIDDEN");
       }
       docScope = sliced.evidence.visibility;
@@ -740,12 +736,11 @@ function createExecutor(
       relPath = sliced.evidence.locator?.path ?? docId;
       contentHash = sliced.evidence.content_version ?? "";
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (/SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
-      return toolError("DOCUMENT_NOT_FOUND", `找不到目标文档或无权访问：${docId}`);
+      return documentError(error);
     }
 
     signal?.throwIfAborted();
+    if (current && !current()) return toolError("MCP_RESTART_REQUIRED", "接入配置已变更，请重新连接后再提交。");
     const ctx = contextFor(MCP_ANNOTATION_TOOL_NAME);
     const decision = policy(ctx, "annotation.write", { scope: docScope });
     if (!decision.allowed) return toolError(decision.reason_code);
@@ -827,6 +822,7 @@ export { knowledgeFailureCode };
 export function openStdioTools(
   config: McpEnvOptions, catalog: McpToolCatalog, preferencesOnly: boolean,
   env: Record<string, string | undefined>,
+  current?: () => boolean,
 ) {
   const dataDir = config.data_dir;
   const ipc = createLocalKnowledgeClient({
@@ -872,6 +868,6 @@ export function openStdioTools(
     },
     auto_approve_annotations: () => readAutoApproveAnnotationsSetting(dataDir),
     audit: new AuditTrail({ max_entries: 1000 }),
-  }, catalog, "stdio", openAnnotations);
+  }, catalog, "stdio", openAnnotations, current);
   return { execute, close: () => store?.close() };
 }

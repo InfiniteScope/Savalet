@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { ConfigError, parseConfigYaml } from "@savalet/contracts/config-yaml";
 import {
   discoverLoopbackEmbeddingEndpoint, embeddingDefaults, embeddingSettingsPaths,
@@ -89,14 +89,14 @@ function restrictScopes(scopes: Set<string>, requested: unknown): Set<string> {
   return subset;
 }
 
-export function loadMcpEnvOptions(
-  env: Record<string, string | undefined> = process.env,
-): McpEnvOptions {
-  const root = resolveSavaletRootDir(env);
+function configSource(env: Record<string, string | undefined>, root: string) {
   const explicit = env.SAVALET_CONFIG?.trim();
-  const configPath = explicit ? resolve(explicit) : [
+  return explicit ? resolve(explicit) : [
     "config/savalet.local.yaml", "config/savalet.local.yml", "config/savalet.example.yaml",
   ].map(path => resolve(root, path)).find(path => existsSync(path));
+}
+
+function readConfig(configPath: string | undefined) {
   let raw: Record<string, unknown> = {};
   if (configPath) {
     try {
@@ -106,6 +106,17 @@ export function loadMcpEnvOptions(
     }
   }
 
+  return raw;
+}
+
+export function loadMcpEnvOptions(
+  env: Record<string, string | undefined> = process.env,
+): McpEnvOptions {
+  const root = resolveSavaletRootDir(env);
+  return parseOptions(root, readConfig(configSource(env, root)), env);
+}
+
+function parseOptions(root: string, raw: Record<string, unknown>, env: Record<string, string | undefined>): McpEnvOptions {
   const deployment = setting(env.SAVALET_DEPLOYMENT_MODE ?? section(raw.deployment, "deployment").mode,
     "local", "deployment.mode").toLowerCase();
   if (deployment !== "local" && deployment !== "server") throw new ConfigError("deployment.mode 配置无效");
@@ -142,4 +153,41 @@ export function loadMcpEnvOptions(
     user_id: env.SAVALET_MCP_USER_ID ?? "owner",
     profile_storage_path: env.SAVALET_PROFILE_USER_PATH ?? resolve(dataDir, "user-profile.json"),
   };
+}
+
+/** Long-lived external clients do not reload the stdio child when the application
+ * changes. Keep one grant for its lifetime. Never reload code or widen it in place. */
+export function stdioBinding(env: Record<string, string | undefined>, entry?: URL) {
+  const root = resolveSavaletRootDir(env);
+  const stamp = (file: string | URL) => {
+    const s = statSync(file, { bigint: true });
+    return [s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
+  };
+  const files = entry ? [entry] : [];
+  // In a packaged install the launcher imports versioned chunks. In development
+  // the protocol version and the lazy executor live in separate source files.
+  if (entry?.pathname.endsWith(".ts")) files.push(new URL("./protocol.ts", import.meta.url), new URL("./tools.ts", import.meta.url));
+  const versions = files.map(stamp);
+  const source = configSource(env, root);
+  let revision = source && stamp(source);
+  const raw = readConfig(source);
+  const config = parseOptions(root, raw, env);
+  const binding = (input: Record<string, unknown>) => JSON.stringify([
+    input.deployment, input.storage, input.ipc, input.mcp, input.workspaces,
+  ]);
+  const initial = binding(raw);
+  function current() {
+    try {
+      if (files.some((file, i) => stamp(file) !== versions[i]) || source !== configSource(env, root)) return false;
+      if (!source) return true;
+      const latest = stamp(source);
+      if (latest === revision) return true;
+      if (binding(readConfig(source)) !== initial) return false;
+      revision = latest;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return { config, current };
 }

@@ -1,0 +1,53 @@
+# 诊断外部 Agent 的 MCP 连接
+
+## 先检查本机，再检查正在使用的连接
+
+1. 在「设置 → 跨端接入 → 本机接入」点「MCP 自检」，或运行 `savalet doctor`。从源码运行可用 `node apps/cli/src/main.ts doctor --format json`。
+2. 若自检通过，回到报错的客户端，在同一条连接上分别调用 `savalet_brief` 和 `savalet_search_evidence`。用一条已获授权、已完成索引的测试笔记中的独特短语。若只想测试读取，可以分别使用下面两个参数对象。将「北峰路线图」换成自己的测试短语。
+3. 若更新后只有旧会话失败，先在客户端断开并重新连接 Savalet MCP。如果客户端没有单独重连入口，保存进行中的工作，再完整退出并重开该客户端。DSH 桌面端和 Headless 可持有不同连接，要分别确认。新建聊天可能继续复用原进程。
+4. 若重连后仍失败，检查外部客户端实际启动的 Savalet 入口、运行时和授权范围。开发版与安装版可能有不同的数据目录。可从「跨端接入」重新预览接入配置，确认目标后再应用。无需删除索引或画像。
+
+```json
+{ "query": "北峰路线图", "mode": "lexical", "include_profile": false, "max_evidence": 1 }
+```
+
+```json
+{ "query": "北峰路线图", "mode": "lexical", "top_k": 1 }
+```
+
+这些参数用于 MCP 工具调用的 `arguments`。若要避免把资料发送给外部模型，请仅使用合成测试笔记和客户端本地工具调试器。
+
+## 自检能说明什么
+
+每次自检启动一个新的 stdio 子进程，验证初始化、心跳、协议发现、工具列表、简报检索、证据检索和退出。两次读取使用同一个随机词，限定关键词模式，关闭画像读取，不调用模型。空命中可通过。总时限为 12 秒，结果仅报告耗时、阶段和安全错误码。
+
+自检不会改动或重启其他客户端的进程，也无法验证那些进程当前加载的代码、环境变量、权限、检索质量或所有工作区。CLI 可继承显式本机 IPC 绑定，工作台自检使用独立 stdio 配置。只收到心跳表示进程能够应答，首次读取仍需加载工具并访问索引。
+
+## 按结果处理
+
+| 观察结果 | 下一步 |
+| --- | --- |
+| `evidences: []` 或 `count: 0` 且工具未报错 | 检索成功，当前授权范围内没有返回命中。检查短语、工作区和文件索引状态。 |
+| `MCP_RESTART_REQUIRED` | 启动入口、接入配置有变化或已不可读取。确认授权后重新连接。已运行的更早版本可能只能返回通用错误。 |
+| `START_FAILED`、`EARLY_EXIT`、`MCP_RUNTIME_UNAVAILABLE` | 检查客户端的可执行文件和启动参数。源码方式还要确认使用项目要求的 Node.js 版本，并已安装依赖。 |
+| `INVALID_ARGUMENTS` | 按工具列表的字段名传参。省略不用的字段，避免空字符串、空范围或 `null`，不要把参数拆到两层。 |
+| `AUTH_REQUIRED`、`ACTION_FORBIDDEN`、`SCOPE_FORBIDDEN`、`PATH_FORBIDDEN` | 核对身份、目标工作区及明确授予的权限。显式绑定的 IPC 服务拒绝请求时不会切换到本地数据库。 |
+| `SQLITE_UNAVAILABLE`、`SQLITE_READ_ERROR` | 检查当前版本的数据位置、索引是否建好、文件可读性。保留原始数据，再使用应用提供的索引维护功能。 |
+| `SQLITE_BUSY`、`RATE_LIMITED`、`IPC_TIMEOUT`、`TIMEOUT` | 稍后重试。若持续发生，记录失败阶段、耗时及是否同时在更新索引。 |
+| `IPC_NETWORK_ERROR`、`IPC_HTTP_ERROR`、`INVALID_BASE_URL` | 检查本机服务是否在运行，以及显式绑定的连接地址是否正确。 |
+| `PROTOCOL_ERROR`、`IPC_PROTOCOL_ERROR`、`MISSING_TOOL` | 核对双方版本与工具清单。检索响应缺字段、损坏或无法解析时不能按未命中处理。 |
+| `MCP_RESULT_TOO_LARGE` | 缩小授权范围内的查询或分段读取。只读工具结果的 JSON 大小上限为 1 MiB。stdio 单行请求上限为 256 KiB。 |
+| `TOOL_EXECUTION_FAILED` | 这是非特定错误。先单独重试一次，记录第一个失败的工具和错误码。并发请求中后续的取消可能由客户端触发。 |
+
+## 回归与边界
+
+- 检索主请求格式错误会返回错误码。补查失败时仍保留有效的主结果，明确的访问拒绝始终生效。
+- 旧索引缺少标题层级或块序号时仍可按文本查找。没有块序号时停用相邻块扩展。权限与版本字段不能省略。
+- 复现旧连接时，使用隔离的客户端、合成笔记和返回 401 的测试服务。分别验证默认只读配置能命中，显式绑定返回 `AUTH_REQUIRED`。该对照可以重现旧客户端的通用失败，无法从历史通用错误推断某次请求的实际 HTTP 状态。
+- 问题报告可附操作系统、应用和外部客户端版本、工具名、阶段、错误码、耗时及重连结果。请勿上传密钥、完整配置、聊天正文或私有笔记。
+
+相关说明见[外部 Agent 接入](agent-connections.md)。本机回归可在仓库根目录运行下面的命令。
+
+```sh
+node scripts/run-check.mjs node --test "apps/mcp-server/src/*.test.ts" "packages/contracts/src/*.test.ts" apps/cli/src/doctor.test.ts apps/server/src/mcp-doctor.test.ts apps/web-console/src/mcp-doctor.test.ts
+```

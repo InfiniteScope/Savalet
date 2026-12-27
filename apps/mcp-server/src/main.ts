@@ -36,10 +36,10 @@ if (isMain && process.argv[2]?.startsWith("--prompt-hook=")) {
   if (flags.length && (!feedback || flags.length !== 1 || process.argv.includes("--preferences-only"))) {
     process.stderr.write("[savalet-mcp] 请选择一种有效的偏好接入模式\n");
     process.exitCode = 2;
-  } else main(process.env, process.argv.includes("--preferences-only") || !!feedback, feedback).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    // stdout 保留给 JSON-RPC；启动诊断只能写 stderr。
-    process.stderr.write(`[savalet-mcp] 启动失败：${message.slice(0, 300)}\n`);
+  } else main(process.env, process.argv.includes("--preferences-only") || !!feedback,
+      feedback, undefined, new URL(import.meta.url)).catch(() => {
+    // 启动异常可能含配置路径或私密值，不能直接转给外部客户端。
+    process.stderr.write("[savalet-mcp] 启动失败，请核对安装、配置和当前访问授权。\n");
     process.exitCode = 1;
   });
 }

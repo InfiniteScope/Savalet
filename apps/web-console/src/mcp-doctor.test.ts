@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { checkLocalMcp } from "./client/lib/api.ts";
-import { mcpCheckText, readMcpCheck } from "./client/lib/mcp-doctor.ts";
+import { mcpCheckText, mcpCheckUnavailable, readMcpCheck } from "./client/lib/mcp-doctor.ts";
 import { settingsDestinations } from "./client/lib/settings-search.ts";
 
 test("MCP checks send no client settings and distinguish denied, failed, and successful runs", async t => {
@@ -29,6 +29,8 @@ test("MCP checks send no client settings and distinguish denied, failed, and suc
   assert.match(mcpCheckText(missing, false), /简报检索失败.*SQLITE_UNAVAILABLE.*索引/);
   assert.match(mcpCheckText(missing, true), /Brief retrieval failed.*SQLITE_UNAVAILABLE.*indexed/);
   assert.match(mcpCheckText(ready, true), /passed.*231 ms/);
+  assert.match(mcpCheckText(ready, true), /new process.*reconnect/);
+  assert.match(mcpCheckText(ready, false), /仅检查新进程.*重新连接/);
   assert.match(mcpCheckText(offline, true), /NETWORK_ERROR/);
   assert.doesNotMatch(JSON.stringify([denied, missing, ready, offline]), /private/);
   assert.equal(mock.mock.callCount(), 4);
@@ -46,11 +48,21 @@ test("unknown MCP replies cannot inject diagnostics or claim success", () => {
     assert.match(mcpCheckText(result, true), /INVALID_RESPONSE/);
     assert.doesNotMatch(mcpCheckText(result, false), /private|__proto__|constructor/);
   }
-  for (const stage of ["startup","initialize","ping","tools","brief","shutdown"]) {
+  for (const stage of ["startup","initialize","ping","tools","brief","search","shutdown"]) {
     const failure = readMcpCheck({ ok: false, stage, code: "TIMEOUT", duration_ms: 42 });
     assert.match(mcpCheckText(failure, true), /failed.*TIMEOUT/);
     assert.match(mcpCheckText(failure, false), /失败.*TIMEOUT/);
   }
+});
+
+test("MCP check distinguishes reconnected sessions from an ordinary search failure", () => {
+  const reading = (code: string) => readMcpCheck({ok:false,stage:"search",code,duration_ms:30});
+  assert.match(mcpCheckText(reading("MCP_RESTART_REQUIRED"), false), /证据检索失败.*重新连接/);
+  assert.match(mcpCheckText(reading("MCP_RESTART_REQUIRED"), true), /Evidence search failed.*reconnect/);
+  assert.match(mcpCheckText(reading("MCP_RUNTIME_UNAVAILABLE"), true), /installation/);
+  assert.match(mcpCheckText(reading("SQLITE_BUSY"), false), /索引正忙/);
+  assert.match(mcpCheckText(mcpCheckUnavailable(429), true), /Too many requests/);
+  assert.doesNotMatch(mcpCheckText(reading("TOOL_EXECUTION_FAILED"), false), /重启|重新连接/);
 });
 
 test("settings search offers MCP diagnosis only to the local manager", () => {

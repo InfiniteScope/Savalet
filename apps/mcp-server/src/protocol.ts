@@ -11,6 +11,8 @@ export const MCP_CURRENT_PROTOCOL_VERSION = "2026-07-28";
 export const PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+const STDIO_MAX_LINE_BYTES = 256 * 1024;
+const MAX_READ_REPLY_BYTES = 1024 * 1024;
 
 /** 仍通过 initialize 协商的旧版协议，两个传输均可用。 */
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
@@ -106,6 +108,10 @@ export function createMcpEndpoint(
   catalog: McpToolCatalog, callTool: ToolExecutor,
 ): McpServer {
   const { instructions, listTools } = catalog;
+  // Match the advertised fields. An unrecognized filter must never be
+  // discarded, especially on the profile tool where {} means a full export.
+  const readFields = new Map(listTools().filter(tool => tool.annotations.readOnlyHint)
+    .map(tool => [tool.name as string, new Set(Object.keys(tool.inputSchema.properties as object))] as const));
   async function dispatch(message: unknown, signal?: AbortSignal): Promise<JsonRpcResponse | null> {
     if (!isRecord(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
       return errorResponse(null, -32600, "Invalid Request");
@@ -157,16 +163,25 @@ export function createMcpEndpoint(
         return errorResponse(id, -32602, "Invalid tool arguments");
       }
       if (!catalog.canCall(name)) return complete(toolError("ACTION_FORBIDDEN"));
-      if (name === "savalet_brief") {
-        // Some clients put the fields directly in params. Never merge the
-        // two shapes or silently discard an outer workspace/profile limit.
-        const { name: _name, _meta, arguments: nested, ...flat } = params;
-        if (nested !== undefined && Object.keys(flat).length) {
-          return complete(toolError("INVALID_ARGUMENTS", "请把所有简报参数放在同一个 arguments 对象中。"));
-        }
-        return complete(await callTool(name, params.arguments ?? flat, signal));
+      const { name: _name, _meta, arguments: nested, ...flat } = params;
+      const fields = readFields.get(name);
+      if (Object.keys(flat).length && (!fields || nested !== undefined)) {
+        return complete(toolError("INVALID_ARGUMENTS", "请把工具参数放在同一个 arguments 对象中。"));
       }
-      return complete(await callTool(name, params.arguments ?? {}, signal));
+      if (!fields) return complete(await callTool(name, params.arguments ?? {}, signal));
+      const args = params.arguments ?? flat;
+      for (const [key, value] of Object.entries(args)) {
+        // Legacy clients sent visible_scopes. It is ignored, never an authorization source.
+        if (key === "visible_scopes" && (name === "savalet_brief" || name === "savalet_search_evidence")) continue;
+        if (!fields.has(key) || value === null) {
+          return complete(toolError("INVALID_ARGUMENTS", "请核对工具参数名称，省略不需要的字段。"));
+        }
+      }
+      const result = await callTool(name, args, signal);
+      if (Buffer.byteLength(JSON.stringify(result)) > MAX_READ_REPLY_BYTES) {
+        return complete(toolError("MCP_RESULT_TOO_LARGE", "返回内容过大，请缩小查询范围或分段读取。"));
+      }
+      return complete(result);
     }
     return errorResponse(id, -32601, "Method not found");
   }
@@ -195,6 +210,9 @@ export function createMcpEndpoint(
 }
 
 function parseStdioMessage(line: string): { message: unknown } | { error: JsonRpcResponse } | null {
+  if (typeof line === "string" && Buffer.byteLength(line) > STDIO_MAX_LINE_BYTES) {
+    return { error: errorResponse(null, -32600, "Request too large") };
+  }
   if (typeof line !== "string" || !line.trim()) return null;
   try {
     return { message: JSON.parse(line.charCodeAt(0) === 0xfeff ? line.slice(1) : line) };

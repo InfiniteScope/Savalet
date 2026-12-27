@@ -742,6 +742,19 @@ function tableExists(db: DatabaseSync, name: string): boolean {
   return row?.ok === 1;
 }
 
+// Pre-heading indexes can still be queried by text. Never synthesize a missing
+// authorization, identity, visibility or version column.
+function chunkSchema(db: DatabaseSync) {
+  const fields = new Set(db.prepare("PRAGMA table_info(chunks)").all().map(row => row.name));
+  const ordered = fields.has("chunk_index");
+  return {
+    ordered,
+    projection: (fields.has("heading") ? "COALESCE(c.heading, '')" : "''") + " AS heading, " +
+      (ordered ? "c.chunk_index" : "c.id AS chunk_index"),
+    order: ordered ? "chunk_index, id" : "id",
+  };
+}
+
 /**
  * 创建直接读取本地 `savalet.sqlite` 的严格只读客户端。
  * 每次查询独立打开并关闭只读连接，绝不长期持有 Windows 文件锁。
@@ -763,15 +776,21 @@ export function createSqliteReadonlySavaletdClient(
         `本地索引数据库不存在：${sqlitePath || "(未配置)"}`,
       );
     }
-    const db = new DatabaseSync(sqlitePath, { readOnly: true, timeout: 1500 });
+    let db: DatabaseSync | undefined;
     try {
+      db = new DatabaseSync(sqlitePath, { readOnly: true, timeout: 1500 });
       db.exec("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;");
       return fn(db);
     } catch (cause) {
       if (cause instanceof IpcClientError) throw cause;
+      if (cause instanceof Error && "errcode" in cause && typeof cause.errcode === "number" &&
+          [5, 6].includes(cause.errcode & 255)) {
+        // SQLite's extended error codes retain BUSY / LOCKED in the low byte.
+        throw new IpcClientError("SQLITE_BUSY", "本地索引正在被占用，请稍后重试。", { cause });
+      }
       throw new IpcClientError("SQLITE_READ_ERROR", "离线只读 SQLite 查询失败", { cause });
     } finally {
-      db.close();
+      db?.close();
     }
   }
 
@@ -786,7 +805,7 @@ export function createSqliteReadonlySavaletdClient(
     if (scopes.length === 0 || limit <= 0) return [];
     let sql = `SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                       c.rel_path, c.workspace_id, c.content_hash, f.visibility,
-                      c.file_id, COALESCE(c.heading, '') AS heading, c.chunk_index
+                      c.file_id, ${chunkSchema(db).projection}
                FROM chunk_fts
                JOIN chunks c ON c.id = chunk_fts.rowid
                JOIN files f ON f.file_id = c.file_id
@@ -803,18 +822,15 @@ export function createSqliteReadonlySavaletdClient(
         .all(...args, limit) as Array<Record<string, unknown>>;
       return rows.map(asChunkRow);
     };
-    try {
-      const hits = page(sql, params);
-      if (docCap > 0 && hits.length === limit) {
-        const seen = new Set(hits.map(h => h.doc_id));
-        if (seen.size * docCap < limit) {
-          hits.push(...page(sql + " AND c.doc_id NOT IN (" + placeholders(seen.size) + ")", [...params, ...seen]));
-        }
+    // A locked or damaged FTS index must not be reported as "no matches".
+    const hits = page(sql, params);
+    if (docCap > 0 && hits.length === limit) {
+      const seen = new Set(hits.map(h => h.doc_id));
+      if (seen.size * docCap < limit) {
+        hits.push(...page(sql + " AND c.doc_id NOT IN (" + placeholders(seen.size) + ")", [...params, ...seen]));
       }
-      return hits;
-    } catch {
-      return [];
     }
+    return hits;
   }
 
   function runLexicalRelaxed(
@@ -967,7 +983,7 @@ export function createSqliteReadonlySavaletdClient(
     if (!winners.length) return available ? [] : null;
     const rows = db.prepare(`SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                       c.rel_path, c.workspace_id, c.content_hash, f.visibility,
-                      c.file_id, COALESCE(c.heading, '') AS heading, c.chunk_index
+                      c.file_id, ${chunkSchema(db).projection}
                       FROM chunks c CROSS JOIN files f ON f.file_id = c.file_id
                       CROSS JOIN chunk_vectors v ON v.chunk_id = c.id
                       ${filter.where} AND c.id IN (${placeholders(winners.length)})`)
@@ -1220,7 +1236,7 @@ export function createSqliteReadonlySavaletdClient(
         // Closed by withDb after the synchronous lookup, including on errors.
         db.exec("BEGIN");
         if (!tableExists(db, "chunks") || !tableExists(db, "chunk_fts") || !tableExists(db, "files")) {
-          return { hits: [] };
+          throw new IpcClientError("SQLITE_UNAVAILABLE", "本地索引尚未就绪，请在应用中完成索引。");
         }
         const cap = params.max_chunks_per_doc ?? 0;
         const hierarchical = params.parent_child_enabled === true;
@@ -1326,7 +1342,7 @@ export function createSqliteReadonlySavaletdClient(
             ? Math.floor(params.max_chunks_per_doc)
             : 0;
         const selected: typeof ranked = [];
-        const radius = typeof params.adjacent_chunks === "number" && params.adjacent_chunks > 0
+        const radius = typeof params.adjacent_chunks === "number" && params.adjacent_chunks > 0 && chunkSchema(db).ordered
           ? Math.min(3, Math.floor(params.adjacent_chunks))
           : 0;
         const counts = new Map<string, number>();
@@ -1472,7 +1488,7 @@ export function createSqliteReadonlySavaletdClient(
               `SELECT start_line, end_line, title, text
                FROM chunks
                WHERE file_id = ? AND content_hash = ? AND workspace_id = ? AND rel_path = ?
-               ORDER BY chunk_index ASC, id ASC`,
+               ORDER BY ${chunkSchema(db).order}`,
             )
             .all(file.file_id, file.content_hash, file.workspace_id, file.rel_path) as Array<Record<string, unknown>>;
 
@@ -1594,7 +1610,7 @@ export function createSqliteReadonlySavaletdClient(
               `SELECT start_line, end_line, title, text
                FROM chunks
                WHERE file_id = ? AND content_hash = ? AND workspace_id = ? AND rel_path = ?
-               ORDER BY chunk_index ASC, id ASC`,
+               ORDER BY ${chunkSchema(db).order}`,
             )
             .all(file.file_id, file.content_hash, file.workspace_id, file.rel_path) as Array<Record<string, unknown>>;
 
@@ -1805,6 +1821,9 @@ export function createResilientSavaletdClient(
       : {}),
     ...(httpClient.embeddingStatus
       ? { embeddingStatus: (params) => httpClient.embeddingStatus!(params) }
+      : {}),
+    ...(httpClient.indexActivity
+      ? { indexActivity: () => httpClient.indexActivity!() }
       : {}),
   };
 }
