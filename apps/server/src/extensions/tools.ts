@@ -220,7 +220,7 @@ function dshTool(store: ExtensionStore, item: DshBridge, source: string, signal:
       if (ctx.interaction_mode !== "work") return failure("ACTION_FORBIDDEN");
       try {
         const hits = await store.search(item, query, signal);
-        return { call_id: "", status: "success", evidence_ids: [], truncated: false,
+        return { call_id: "", status: "success", evidence_ids: [], truncated: hits.some(hit => hit.truncated),
           content: { source: "DSH", untrusted: true, hits } };
       } catch (error) {
         return failure(error instanceof ExtensionError ? error.message : "DSH_FAILED", "failed");

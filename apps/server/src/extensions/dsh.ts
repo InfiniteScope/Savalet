@@ -1,6 +1,7 @@
 import { request } from "node:http";
 import { redactText } from "@savalet/policy-core";
-import { openResponse, sealRequest, type Search } from "../../../../examples/dsh-bridge/protocol.mjs";
+import * as wire from "../../../../examples/dsh-bridge/protocol.mjs";
+import type { Search } from "../../../../examples/dsh-bridge/protocol.mjs";
 import { ExtensionError, object } from "./mcp.ts";
 
 // This is not an arbitrary RPC client. No caller controls the host, path,
@@ -41,7 +42,10 @@ export function validDsh(entry: Record<string, unknown>) {
 }
 
 async function call({ port, key }: Peer, params: Search, signal: AbortSignal) {
-  const { id, body } = sealRequest(params, key);
+  // A partially upgraded local runtime must not start an unmasked request.
+  // Old remote bridges continue to speak the same authenticated wire format.
+  if (typeof wire.maskBridgeText !== "function") return fail("DSH_UNAVAILABLE");
+  const { id, body } = wire.sealRequest(params, key);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(params.action === "info" ? 2500 : 5000)]);
   try {
     const res = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
@@ -66,7 +70,7 @@ async function call({ port, key }: Peer, params: Search, signal: AbortSignal) {
         chunks.push(chunk);
       }
       let result: unknown;
-      try { result = openResponse(Buffer.concat(chunks).toString("utf8"), key, id); }
+      try { result = wire.openResponse(Buffer.concat(chunks).toString("utf8"), key, id); }
       catch { return fail("DSH_AUTH_FAILED"); }
       if (!object(result)) return fail("DSH_FAILED");
       if (result.ok === true) return result;
@@ -103,6 +107,12 @@ export function dshQuery(value: unknown): value is string {
     !/[\p{Cc}\p{Cf}\\/@]|SVD1\.|\.\./u.test(value) && redactText(value) === value;
 }
 
+function boundedText(value: string, limit: number) {
+  const clean = redactText(wire.maskBridgeText(value.toWellFormed()));
+  const end = /[\uD800-\uDBFF]/.test(clean[limit - 1] ?? "") ? limit - 1 : limit;
+  return { value: clean.slice(0, end), truncated: clean.length > end || !value.isWellFormed() };
+}
+
 export async function searchDsh(peer: DshBridge, query: unknown, signal: AbortSignal) {
   if (!dshQuery(query)) return fail("INVALID_ARGUMENTS");
   const result = await call(peer, { action: "search", query, fingerprint: peer.fingerprint }, signal);
@@ -110,7 +120,13 @@ export async function searchDsh(peer: DshBridge, query: unknown, signal: AbortSi
   return result.hits.map((hit: unknown) => {
     if (!object(hit) || typeof hit.title !== "string" || typeof hit.excerpt !== "string" ||
         !hit.excerpt.trim()) return fail("DSH_FAILED");
+    // Older bridges omit the clipping flag and may cut an emoji in half.
+    // Treat a full-size unmarked field conservatively as a partial result.
+    const title = boundedText(hit.title, 120);
+    const excerpt = boundedText(hit.excerpt, 600);
+    const truncated = title.truncated || excerpt.truncated || hit.truncated === true ||
+      (hit.truncated !== false && (hit.title.length >= 120 || hit.excerpt.length >= 600));
     // No locators, source URLs, metadata, IDs or raw IPC structures.
-    return { title: redactText(hit.title).slice(0, 120), excerpt: redactText(hit.excerpt).slice(0, 600) };
+    return { title: title.value, excerpt: excerpt.value, ...(truncated ? { truncated: true } : {}) };
   });
 }

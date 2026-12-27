@@ -50,3 +50,22 @@ export function sealResponse(value, key, id) {
 export function openResponse(body, key, id) {
   return open(body, key, "reply/" + id, 65536);
 }
+
+// This standalone vendor plugin cannot import Savalet packages. Suppress
+// credential and path spans *before* clipping can separate them from their
+// prefixes. Keep UTF-16 offsets for the exact host display check in the plugin.
+export function maskBridgeText(value) {
+  const cover = match => "*".repeat(match.length);
+  return value
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, cover)
+    .replace(/SVD1\.\d{4,5}\.[\w-]{43}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bAIza[\w-]{35}\b/g, cover)
+    .replace(/\b(?:sk-|(?:sk|rk)_(?:live|test)_|github_pat_|gh[pousr]_|glpat-|xox[baprs]-|hf_|npm_)[\w-]{8,}/gi, cover)
+    .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, cover)
+    .replace(/\b(?:Bearer|Basic)\s+[\w.~+\/=-]{8,}/gi, cover)
+    // Match quoted JSON keys and keep escaped delimiters inside the value.
+    .replace(/\b(?:api[_-]?key|access[_-]?key|private[_-]?key|(?:client[_-]?)?secret|password|passwd|authorization|(?:(?:auth|id|access|refresh)[_-]?)?token)\b["'\x60]?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|\x60(?:\\.|[^\x60\\])*(?:\x60|\\?$)|[^\s,;"'\x60<>]+)/gi, cover)
+    .replace(/(["'\x60])(?:file:\/\/|[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root|var|etc|tmp|opt|mnt|srv|usr|private|Volumes|System|Library)\/)[^"'\x60]*\1/gi, cover)
+    // Unquoted paths can contain spaces. Keep the whole path masked even
+    // when the drive or home prefix falls outside the returned window.
+    .replace(/(?:file:\/\/|\b[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root|var|etc|tmp|opt|mnt|srv|usr|private|Volumes|System|Library)\/)[^"'\x60<>，。；;]*?(?:\.[a-z0-9]{1,12}(?=\s|$)|(?=["'\x60<>，。；;]|$))/gi, cover);
+}

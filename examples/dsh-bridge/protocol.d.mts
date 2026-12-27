@@ -3,3 +3,4 @@ export function sealRequest(params: Search, key: string): { id: string; body: st
 export function openRequest(body: string, key: string): Search & { id: string; time: number };
 export function sealResponse(value: unknown, key: string, id: string): string;
 export function openResponse(body: string, key: string, id: string): unknown;
+export function maskBridgeText(value: string): string;

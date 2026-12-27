@@ -56,7 +56,7 @@ async function fixture(t) {
             query: params.query, mode: "lexical", reranked: false,
             retrieval: { vector: { attempted: false }, lexical: { succeeded: true } },
             hits: [
-              { baseId: state.base ?? "a", documentTitle: "Plan", text: "Approved", score: 1, location: "private" },
+              { baseId: state.base ?? "a", documentTitle: state.title ?? "Plan", text: state.body ?? "Approved", score: 1, location: "private" },
               { baseId: "a", documentTitle: "Other", text: "irrelevant", score: 0 },
             ],
           },
@@ -151,6 +151,99 @@ test("a full replay window reports busy only for fresh authenticated requests an
   assert.deepEqual(await post(first.body), reject);
   assert.equal((await search()).ok, true);
   assert.equal(state.calls.length, 1);
+});
+
+test("late literal matches stay in a single host-visible span; masking and UTF-16 limits precede delivery", async t => {
+  const { state, search } = await fixture(t);
+  const query = "A.5[mm]";
+  const answer = "a.5[mm] opens on Friday";
+  const read = async () => {
+    state.display = (state.title ?? "Plan") + " " + state.body;
+    const result = await search({ query });
+    assert.equal(result.ok, true);
+    assert.equal(result.hits.length, 1);
+    const [item] = result.hits;
+    assert.ok(item.excerpt.length <= 600 && item.excerpt.isWellFormed());
+    assert.ok(item.title.length <= 120 && item.title.isWellFormed());
+    return item;
+  };
+  state.body = "Aq5m ".repeat(145) + answer + "!";
+  const focus = await read();
+  assert.ok(focus.excerpt.includes(answer));
+  assert.ok(state.body.includes(focus.excerpt));
+  assert.equal(focus.truncated, true);
+  // A host can hide a chunk or only display the beginning. A structured
+  // result alone is never enough to return its answer.
+  state.display = "Plan [redacted]";
+  assert.deepEqual((await search({ query })).hits, []);
+  state.display = "Plan " + state.body.slice(0, 600);
+  assert.deepEqual((await search({ query })).hits, [{ title: "Plan", excerpt: state.body.slice(0, 600).trim(), truncated: true }]);
+
+  state.body = "x".repeat(599) + "🌅" + "x".repeat(199) + answer + "x".repeat(500);
+  state.title = "y".repeat(119) + "🌅";
+  const emoji = await read();
+  assert.ok(emoji.excerpt.includes(answer) && state.body.includes(emoji.excerpt));
+  assert.ok(emoji.title.length === 119 && emoji.truncated);
+  state.body = "x".repeat(599) + "🌅";
+  assert.equal((await read()).excerpt.length, 599);
+  state.title = "x".repeat(120);
+  state.body = "x".repeat(600);
+  assert.equal((await read()).truncated, false);
+
+  // Keep neither a credential tail at the left edge nor a partial credential
+  // at the right edge when the display window is centered on the query.
+  const secret = "syntheticValue".repeat(4);
+  state.title = "x".repeat(103) + " token=" + secret;
+  state.body = "x".repeat(600) + " key: Bearer " + secret + " " + "x".repeat(180) +
+    answer + "y".repeat(330) + " api_key=" + secret + " Tail.";
+  const masked = await read();
+  assert.ok(masked.excerpt.includes(answer));
+  assert.doesNotMatch(JSON.stringify(masked), /synthe|Value/);
+  state.body = "x".repeat(600) + " D:\\private folder\\notes.md " + "y".repeat(190) +
+    answer + ' "/home/a/private folder/draft.txt"';
+  const paths = await read();
+  assert.ok(paths.excerpt.includes(answer));
+  assert.doesNotMatch(paths.excerpt, /folder|notes|private|draft/);
+});
+
+test("mask quoted assignments and prefixed credentials crossing either window boundary", async t => {
+  const { state, search } = await fixture(t);
+  for (const prefix of ["ghp_", "github_pat_", "sk-proj-", "hf_", "glpat-", "xoxb-", "npm_", "Bearer "]) {
+    const credential = prefix + "fictional".repeat(7);
+    state.body = "x".repeat(600) + " " + credential + " " + "x".repeat(163) + " Plan " + "y".repeat(355) + " " + credential;
+    state.display = "Plan " + state.body;
+    const { hits } = await search();
+    assert.ok(hits[0]?.excerpt.includes(" Plan "));
+    assert.doesNotMatch(hits[0].excerpt, /fictional/);
+  }
+  const body = [
+    'password="several words here"',
+    '{"token":"example with \\"escaped\\" delimiters"}',
+    "'refresh_token': 'new value with spaces'",
+    'API_KEY: "two words"',
+    'password="unterminated placeholder\\',
+  ];
+  state.body = "Approved. " + body.join(", ");
+  state.display = "Plan " + state.body;
+  const { hits } = await search();
+  assert.ok(hits[0]?.excerpt.includes("Approved."));
+  assert.doesNotMatch(hits[0].excerpt, /several|words|here|example|escaped|delimiters|new|spaces|unterminated|placeholder/);
+});
+
+test("separated lexical terms select one compact window, never a stitched answer", async t => {
+  const { state, search } = await fixture(t);
+  const quote = "潮汐 · 贴纸 颜色为蓝色";
+  state.body = "潮汐 " + "x".repeat(480) + " 贴纸 " + "y".repeat(700) + quote + "z".repeat(510);
+  state.display = "Plan " + state.body;
+  const query = "潮汐 贴纸";
+  const { hits } = await search({ query });
+  assert.equal(hits.length, 1);
+  assert.ok(hits[0].excerpt.includes(quote) && state.body.includes(hits[0].excerpt));
+  assert.ok(hits[0].truncated && hits[0].excerpt.length <= 600);
+  state.display = "Plan " + state.body.replace(quote, "[redacted]");
+  const hidden = await search({ query });
+  assert.equal(hidden.hits[0].excerpt, state.body.slice(0, 600));
+  assert.doesNotMatch(JSON.stringify(hidden), /颜色为蓝色/);
 });
 
 test("visibility, rerank, approval-time changes, post-call changes and content filters fail closed", async t => {

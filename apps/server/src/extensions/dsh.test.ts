@@ -44,6 +44,13 @@ async function setup(t: TestContext) {
       case "stale": return reply({ ok: false, error: "DSH_CHANGED" });
       case "wrong": return reply({ ok: true, hits: [] }, "0".repeat(32));
       case "oversize": return reply({ ok: true, hits: [{ ...hit, excerpt: "x".repeat(66000) }] });
+      case "partial": return reply({ ok: true, hits: [{ ...hit, truncated: true }] });
+      case "old": return reply({ ok: true, hits: [{ ...hit, excerpt: "x".repeat(599) + "\ud83d" }] });
+      case "legacy-secrets": return reply({ ok: true, hits: [{ title: 'password="hidden title text"',
+        excerpt: 'Schedule. {"token":"hidden body text"} ghp_syntheticToken' }] });
+      case "complete": return reply({ ok: true, hits: [{ ...hit, excerpt: "x".repeat(600), truncated: false }] });
+      case "overshoot": return reply({ ok: true, hits: [{ ...hit, title: "x".repeat(119) + "🌅",
+        excerpt: "x".repeat(599) + "🌅", truncated: false }] });
       case "unexpected": return reply({ ok: false, error: "untrusted error details" });
       default: return reply({ ok: true, hits: [{ ...hit, path: "/private/path" }] });
     }
@@ -80,6 +87,17 @@ test("DSH credentials stay private; preview, restricted grant, reload, authentic
   const query = (query: string) => fresh.manage({ action: "test_dsh", id, query });
   assert.ok(!JSON.stringify(await fresh.manage({ action: "show", id })).includes(key));
   assert.deepEqual((await query("海洋摄影展")).test, { hits: [hit] });
+  const legacy = await query("legacy-secrets");
+  assert.match(JSON.stringify(legacy.test), /Schedule/);
+  assert.doesNotMatch(JSON.stringify(legacy.test), /hidden|text|ghp_|syntheticToken/);
+  for (const name of ["old", "complete", "overshoot"]) {
+    const { test: result } = await query(name);
+    assert.ok(result && "hits" in result);
+    const [row] = result.hits;
+    assert.ok(row && row.title.isWellFormed() && row.excerpt.isWellFormed());
+    assert.ok(row.title.length <= 120 && row.excerpt.length <= 600);
+    assert.equal(!!row.truncated, name !== "complete");
+  }
   await assert.rejects(query("stale"), /DSH_CHANGED/);
   await assert.rejects(query("wrong"), /DSH_AUTH_FAILED/);
   await assert.rejects(query("oversize"), /DSH_FAILED/);
@@ -141,7 +159,12 @@ test("DSH reads are scoped to a local owner Work turn, literal query and live gr
   const ok = await invoke("海洋摄影展");
   assert.equal(ok.status, "success");
   assert.deepEqual(ok.content, { source: "DSH", untrusted: true, hits: [hit] });
+  assert.equal(ok.truncated, false);
   assert.deepEqual(log, ["海洋摄影展"]);
+  const partial = { ...owner, message: "partial" };
+  const clipped = await tools(partial).invoke(partial, { tool_name: "dsh.search", call_id: "partial", arguments: { query: "partial" } });
+  assert.equal(clipped.truncated, true);
+  assert.deepEqual(clipped.content.hits, [{ ...hit, truncated: true }]);
   assert.equal((await invoke(hit.excerpt, {}, owner, "web.search")).status, "denied");
   assert.ok(audit.snapshot().some(a => a.target.action === "extension_outbound"));
   assert.doesNotMatch(JSON.stringify([audit.snapshot(), runtime.listTools()]), /摄影展|筹备组|SVD1/);

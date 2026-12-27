@@ -5,7 +5,9 @@ import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, rea
 import { createServer } from "node:http";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openRequest, sealResponse } from "./protocol.mjs";
+import * as wire from "./protocol.mjs";
+
+const { openRequest, sealResponse, maskBridgeText } = wire;
 
 export const name = "savalet-dsh-bridge";
 export const inject = ["knowledge", "tools"];
@@ -98,8 +100,54 @@ function inspect(ctx, identity) {
   return { ok: true, ids, fingerprint, scope: scope === undefined ? "all" : "selected" };
 }
 
-const text = (value, max) => typeof value === "string"
-  ? value.replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, max) : "";
+const text = value => typeof value === "string"
+  ? value.toWellFormed().replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/gu, " ").trim() : "";
+
+function focusStart(safe, query, limit) {
+  if (!query || safe.length <= limit) return 0;
+  // Match literal phrases first. Keep offsets in the original UTF-16 text.
+  const literal = query.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&");
+  const exact = safe.search(new RegExp(literal, "iu"));
+  if (exact >= 0) return Math.max(0, exact - Math.floor(limit / 3));
+  // Lexical search can return several separated query words. Choose one
+  // contiguous span covering the most distinct words, then the smallest gap.
+  const terms = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu))].slice(0, 12);
+  if (terms.length < 2) return 0;
+  const pattern = new RegExp(terms.sort((a, b) => b.length - a.length).join("|"), "giu");
+  const latest = new Map();
+  let start = 0, best = 1, span = Infinity;
+  for (const match of safe.matchAll(pattern)) {
+    const end = match.index + match[0].length;
+    latest.set(match[0].toLowerCase(), match.index);
+    let count = 0, left = end;
+    for (const index of latest.values()) {
+      if (end - index <= limit) { count++; left = Math.min(left, index); }
+    }
+    const width = end - left;
+    if (count > 1 && (count > best || (count === best && width < span))) {
+      best = count;
+      span = width;
+      start = Math.max(0, left - Math.floor((limit - width) / 3));
+    }
+  }
+  return start;
+}
+
+function visibleWindow(raw, display, limit, query = "") {
+  if (!raw || raw.length > 128 * 1024) return;
+  const safe = maskBridgeText(raw);
+  const start = Math.min(Math.max(0, safe.length - limit), focusStart(safe, query, limit));
+  for (let at of start ? [start, 0] : [0]) {
+    if (/[\uDC00-\uDFFF]/.test(safe[at])) at++;
+    let end = Math.min(at + limit, safe.length);
+    if (/[\uD800-\uDBFF]/.test(safe[end - 1])) end--;
+    if (raw[at] === " ") at++;
+    if (raw[end - 1] === " ") end--;
+    // The host may omit evidence even when it leaves the structured hit
+    // intact. Only publish a single contiguous span also visible in DSH.
+    if (display.includes(raw.slice(at, end))) return { value: safe.slice(at, end), truncated: at > 0 || end < raw.length };
+  }
+}
 
 function project(result, scope, query) {
   if (result?.isError !== false) return denied();
@@ -111,14 +159,17 @@ function project(result, scope, query) {
   // value intact. Do not recover a suppressed excerpt from the raw result.
   if (!Array.isArray(result.content)) return denied();
   const display = text(result.content.filter(item => item?.type === "text")
-    .map(item => item.text).join(" "), 128 * 1024);
+    .map(item => item.text).join(" ")).slice(0, 128 * 1024);
   const hits = [];
   for (const hit of data.hits) {
     if (!scope.includes(hit?.baseId)) return denied();
     if (!Number.isFinite(hit.score) || hit.score <= 0) continue;
-    const title = text(hit.documentTitle, 120).replace(/\[/g, "(").replace(/\]/g, ")");
-    const excerpt = text(hit.text, 600);
-    if (title && excerpt && display.includes(title) && display.includes(excerpt)) hits.push({ title, excerpt });
+    const title = visibleWindow(text(hit.documentTitle).replace(/\[/g, "(").replace(/\]/g, ")"), display, 120);
+    const excerpt = visibleWindow(text(hit.text), display, 600, query);
+    if (!title || !excerpt) continue;
+    const truncated = title.truncated || excerpt.truncated;
+    hits.push({ title: title.value, excerpt: excerpt.value,
+      ...(truncated || title.value.length === 120 || excerpt.value.length === 600 ? { truncated } : {}) });
   }
   return { ok: true, hits };
 }
@@ -206,6 +257,7 @@ function listener(port, key, dispatch, shutdown) {
 }
 
 export async function apply(ctx, config = {}) {
+  if (typeof maskBridgeText !== "function") throw Error("Update both savalet-dsh-bridge index.mjs and protocol.mjs");
   const port = config.port ?? 39871;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error("Invalid port");
   const profile = profileLocation(config);
