@@ -107,19 +107,21 @@ export class ToolMenu {
    * terms, results and prior messages must never reach the local encoder. */
   async lookup(args: Record<string, unknown>, eligible: readonly GatewayToolSpec[], append = false) {
     const { query, offset = 0 } = args;
-    let scores: ReadonlyMap<string, number> | undefined;
     if (this.semantics && typeof query === "string" && query.trim() && query.length <= 180 &&
         typeof offset === "number" && Number.isSafeInteger(offset) && offset >= 0 &&
         !Object.keys(args).some(k => k !== "query" && k !== "offset") &&
-        query !== this.message && this.semantics.discovery.includesPhrase(this.message, query) && !this.wire.has(query)) {
+        query !== this.message && !this.wire.has(query)) {
       const { discovery, current } = this.semantics;
+      const focus = discovery.focus(this.message, query);
+      if (!focus) return this.expand(args, eligible, undefined, append);
       const extra = eligible.filter(t => this.isOptional(t.name));
-      scores = await discovery.score(query, extra, () => {
+      const scores = await discovery.score(focus, extra, () => {
         const visible = new Map(current().map(t => [t.name, t.description]));
         return extra.every(t => visible.get(t.name) === t.description);
       });
+      return this.expand(args, eligible, scores, append, focus !== query);
     }
-    return this.expand(args, eligible, scores, append);
+    return this.expand(args, eligible, undefined, append);
   }
 
   isOptional(name: string) {
@@ -198,7 +200,7 @@ export class ToolMenu {
 
   /** Resolve only against this step's subset. The next step intersects again
    * so expiry, revoked entries and focused edit phases cannot gain tools. */
-  expand(args: Record<string, unknown>, eligible: readonly GatewayToolSpec[], scores?: ReadonlyMap<string, number>, append = false) {
+  expand(args: Record<string, unknown>, eligible: readonly GatewayToolSpec[], scores?: ReadonlyMap<string, number>, append = false, projected = false) {
     if (!append) this.pages = [];
     const { query = "", offset = 0 } = args;
     if (!this.index || Object.keys(args).some(k => k !== "query" && k !== "offset") ||
@@ -214,7 +216,7 @@ export class ToolMenu {
       this.rerank(this.warm?.());
       this.warm = undefined;
     }
-    const ranked = query.trim() && query !== this.message ? this.index.rank(query, "request", scores) : this.ranked;
+    const ranked = query.trim() && query !== this.message ? this.index.rank(query, "request", scores, projected) : this.ranked;
     const rows = ranked.filter(row => allowed.has(row.name));
     const page = rows.slice(offset, offset + pageSize).map(r => r.name);
     const advanced = page.some(name => !this.seen.has(name));

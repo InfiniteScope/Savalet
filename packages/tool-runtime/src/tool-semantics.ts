@@ -125,6 +125,41 @@ function requestText(text: string) {
   return plain(text.replace(/```[\s\S]*?(?:```|$)/g, " ")).slice(0, 1800);
 }
 
+const wordBreaks = new Intl.Segmenter("und", { granularity: "word" });
+const ideographic = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+// Rephrasing a subgoal often adds a verb or swaps two words. Use those
+// matches as pointers into the *sanitized user request*. The extra words,
+// previous messages and tool results must never be sent to an encoder.
+function focusPhrase(request: string, hint: string) {
+  if (!hint.trim() || hint.length > 180) return;
+  const clean = requestText(request);
+  if (clean.includes(hint) && request.includes(hint)) return hint;
+  const lower = hint.toLowerCase();
+  const words = new Set(Array.from(wordBreaks.segment(lower), s => s.segment));
+  let best = "", weight = 0;
+  for (const clause of clean.split(/[。；;？！!?，,、]/u)) {
+    let start = -1, end = -1, score = 0;
+    for (const part of wordBreaks.segment(clause)) {
+      if (!part.isWordLike || !/\p{L}/u.test(part.segment)) continue;
+      const word = part.segment.toLowerCase();
+      const east = ideographic.test(word);
+      if (east ? word.length < 2 || !lower.includes(word) : word.length < 3 || !words.has(word)) continue;
+      if (start < 0 || part.index - end > 8 || part.index + part.segment.length - start > 180) {
+        start = part.index;
+        score = 0;
+      }
+      end = part.index + part.segment.length;
+      score += word.length * (east ? 1.5 : 1);
+      if (score >= 4 && score > weight) {
+        const span = clause.slice(start, end);
+        if (request.includes(span)) { best = span; weight = score; }
+      }
+    }
+  }
+  return best || undefined;
+}
+
 function probes(text: string, model: string) {
   const clean = requestText(text);
   if (!/[\p{L}\p{N}]/u.test(clean)) return [];
@@ -189,8 +224,8 @@ export class ToolDiscovery {
   }
 
   /** A substring of a URL, key or code block isn't a separate user request. */
-  includesPhrase(request: string, phrase: string) {
-    return !!phrase.trim() && request.includes(phrase) && requestText(request).includes(phrase);
+  focus(request: string, hint: string) {
+    return focusPhrase(request, hint);
   }
 
   async score(text: string, entries: readonly ToolLabel[], active: () => boolean = () => true,

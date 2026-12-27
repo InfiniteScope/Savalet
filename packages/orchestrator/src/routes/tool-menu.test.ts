@@ -122,6 +122,28 @@ test("semantic menu supplies an authorized implicit match on step one without a 
   assert.equal(answer.trace?.some(t => t.tool_name === DISCOVER), false);
 });
 
+test("a reformulated discovery can find a subgoal without embedding any generated or observed text", async () => {
+  const target = extras.at(-1)!;
+  const prompts: string[] = [];
+  const menu = new ToolMenu("Find the invoice, then check the kayak reservation.", extras);
+  const discovery = new ToolDiscovery({ endpoint: { url: "http://localhost/api/embed", model: "fake" },
+    owner: "owner", fetchImpl: async (_url, options) => {
+      const input = JSON.parse(String(options?.body)).input as string[];
+      prompts.push(...input);
+      return Response.json({ embeddings: input.map(s => s.includes(target.name) || s === "kayak reservation"
+        ? [1,0] : [0,1]) });
+    } });
+  await menu.prepare(discovery, () => extras);
+  assert.equal(names(menu.select(extras).tools).has(target.name),false);
+  const args = { query:"checklist for reservation and kayak SENTINEL" };
+  assert.equal((await menu.lookup(args, extras)).advanced,true);
+  assert.ok(names(menu.select(extras).tools).has(target.name));
+  assert.ok(prompts.includes("kayak reservation"));
+  assert.ok(!prompts.some(s=>s.includes("SENTINEL") || s.includes("checklist")));
+  assert.equal((await menu.lookup(args,extras)).advanced,false);
+  assert.equal(prompts.filter(s=>s==="kayak reservation").length,1);
+});
+
 test("a changing tool catalog invalidates an in-flight rank; a repeated search points to unseen pages", async () => {
   const menu = new ToolMenu("different meaning", extras);
   let live = extras;

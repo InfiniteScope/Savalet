@@ -96,7 +96,7 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
       cache = undefined;
     }
   }
-  function rank(query = message, refined?: ReadonlyMap<string, number>) {
+  function rank(query = message, refined?: ReadonlyMap<string, number>, projected = false) {
     const active = live();
     if (query === message && warm) {
       const scores = warm();
@@ -126,7 +126,7 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
       return /^[a-z0-9._-]+$/.test(key) ? ids.has(key) : normalized.includes(key);
     };
     const scores = semantic?.snapshot === active && query === message ? semantic.scores : refined;
-    const rows = state.index.rank(text, "request", scores).map(({ name, score, exact: idMatch }) => {
+    const rows = state.index.rank(text, "request", scores, projected).map(({ name, score, exact: idMatch }) => {
       const item = state.byName.get(name)!;
       const exact = "reader" in item
         ? Number(named(item.grant.name)) * 2 + Number(named(item.reader.name))
@@ -152,12 +152,14 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
     const query = typeof args.query === "string" ? args.query : message;
     let refined: ReadonlyMap<string, number> | undefined;
     const snapshot = live();
-    if (local && snapshot.length && local.includesPhrase(message, query) && query !== message && cache?.query !== query) {
-      refined = await local.score(query, snapshot.map(label), () => live() === snapshot,
+    const focus = local && snapshot.length && query !== message && cache?.query !== query
+      ? local.focus(message, query) : undefined;
+    if (local && focus) {
+      refined = await local.score(focus, snapshot.map(label), () => live() === snapshot,
         { descriptionOnly: "reader" in snapshot[0]! });
       if (live() !== snapshot) refined = undefined;
     }
-    const rows = rank(query, refined);
+    const rows = rank(query, refined, !!focus && focus !== query);
     if (query === message) warm = undefined; // Freeze the order behind next_offset.
     const offset = Number(args.offset ?? 0);
     const candidates = rows.slice(offset, offset + batch).map(candidate);

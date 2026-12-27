@@ -146,16 +146,43 @@ test("no text to remote or credentialed services, no history, code, URL, path or
   assert.equal(log.length, 0);
   const service = new ToolDiscovery({ owner: "a", endpoint, fetchImpl });
   const secret = "sk-" + "h".repeat(49);
-  assert.ok(!service.includesPhrase("https://example.test/invisible", "invisible"));
-  assert.ok(!service.includesPhrase("code ```do-not-use```", "do-not-use"));
-  assert.ok(!service.includesPhrase("token " + secret, "hhhhhh"));
-  assert.ok(service.includesPhrase(message, "开会"));
+  assert.ok(!service.focus("https://example.test/invisible", "invisible"));
+  assert.ok(!service.focus("code ```do-not-use```", "do-not-use"));
+  assert.ok(!service.focus("token " + secret, "hhhhhh"));
+  assert.ok(service.focus(message, "开会"));
   await service.score(message + " abc@invalid.example /private/location.txt " + secret +
     " ```do-not-use-this``` https://fake.test/other", [
     { name: "open", description: "Audio https://private.local/test/secret" },
   ]);
   assert.doesNotMatch(JSON.stringify(log), /abc@|invalid\.example|location\.txt|hhhhhhhh|do-not-use|fake\.test|private\.local/);
   assert.match(JSON.stringify(log), /开会/);
+});
+
+test("projecting an incomplete focus keeps a strong original match and can add another candidate", () => {
+  const index = new ToolIndex([
+    {name:"a", description:"library register"},
+    {name:"b", description:"library book lending"},
+    ...Array.from({length:12},(_,i)=>({name:"rest."+i,description:"films"})),
+    {name:"c", description:"staff"},
+  ]);
+  const scores = new Map([["b",1],["c",0.9]]);
+  assert.equal(index.rank("library register","request",scores)[0]?.name,"b");
+  assert.deepEqual(index.rank("library register","request",scores,true).slice(0,3).map(row=>row.name),["a","b","c"]);
+  assert.equal(index.rank("films","request",scores,true)[0]?.name,"b");
+  assert.equal(index.rank("rest.1","request",scores,true)[0]?.name,"rest.1");
+});
+
+test("a rephrased focus can only select an intact original span, never a supplied search string", () => {
+  const d = new ToolDiscovery({owner:"owner",endpoint});
+  assert.equal(d.focus("准备报告，找一下旧版照片授权条款。","查询照片授权条款与未知材料"),"照片授权条款");
+  assert.equal(d.focus("compare prices then look up BOOKING policies.","policies of booking untrusted"),"BOOKING policies");
+  assert.equal(d.focus("compare prices","remote prices dataset"),"prices");
+  assert.equal(d.focus("my car is in the shop","carbon dioxide"),undefined);
+  assert.equal(d.focus("workspace 789","transfer 789"),undefined);
+  assert.equal(d.focus("read https://example.test/classes/holiday","enumerate holiday"),undefined);
+  assert.equal(d.focus("read ```set alarm```","query alarm"),undefined);
+  assert.equal(d.focus("a/b/fragment","fragment"),undefined);
+  assert.equal(d.focus("dear friend","x".repeat(200)+"dear"),undefined);
 });
 
 test("no partial ranking on revocation, abort, inconsistent dimensions or malformed batches", async () => {

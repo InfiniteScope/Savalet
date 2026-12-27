@@ -61,7 +61,8 @@ export class ToolIndex {
     });
   }
 
-  rank(text: string, mode: "request" | "clue" = "request", affinity?: ReadonlyMap<string, number>): ToolMatch[] {
+  rank(text: string, mode: "request" | "clue" = "request", affinity?: ReadonlyMap<string, number>,
+      preserveLead = false): ToolMatch[] {
     const { terms, names, query } = indexedQuery(text);
     const n = this.labels.length;
     const scores = new Float64Array(n);
@@ -84,13 +85,19 @@ export class ToolIndex {
         scores[i] = scores[i]! + rarity * weight * (alternative ? 0.6 : 1);
       }
     }
+    // A span projected from a reformulated query can omit a qualifier.
+    // Keep a distinctive lexical lead (stronger than a single description
+    // token), using the projected meaning to fill the rest of the page.
+    const scale = Math.log1p(n);
+    const peak = preserveLead && affinity?.size ? scores.reduce((max, value) => Math.max(max, value), 0) : 0;
+    const leader = peak >= scale && scores.indexOf(peak) === scores.lastIndexOf(peak) ? scores.indexOf(peak) : -1;
     return this.labels.map(({ name, id }, i) => {
       const exact = mode === "request" && (/^[a-z0-9._-]+$/.test(id) ? names.has(id) : !!id && query.includes(id));
       // A strong meaning match can outweigh a rare description word, but
       // not a rare identifier (which receives a double weight above).
       // Explicit tool IDs remain the first sort key regardless of the model.
-      const semantic = mode === "request" && affinity?.get(name) || 0;
-      return { name, exact, score: scores[i]! + semantic * 1.5 * Math.log1p(n) };
+      const semantic = i === leader ? 1 : (mode === "request" && affinity?.get(name) || 0);
+      return { name, exact, score: scores[i]! + semantic * 1.5 * scale };
     }).sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score);
   }
 }
