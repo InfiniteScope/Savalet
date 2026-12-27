@@ -748,7 +748,7 @@ export async function resolveDocumentOutline(
         ...(params.workspace_id ? { workspace_id: params.workspace_id } : {}),
         limit,
         offset,
-      });
+      }, signal);
       const files = Array.isArray(listed.files) ? listed.files : [];
       const found = files.find((item) => item.doc_id === params.doc_id && scopes.includes(item.visibility) &&
         (!params.workspace_id || item.workspace_id === params.workspace_id));
@@ -787,7 +787,7 @@ export async function resolveDocumentOutline(
       doc_id: params.doc_id,
       start_line: startLine,
       end_line: startLine + SLICE_STEP - 1,
-    });
+    }, signal);
     signal?.throwIfAborted();
     const ev = res.evidence;
     if (ev.doc_id !== params.doc_id || !scopes.includes(ev.visibility) ||

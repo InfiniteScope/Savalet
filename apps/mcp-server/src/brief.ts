@@ -336,7 +336,7 @@ export async function searchContextEvidence(
   const checked: Pick<SavaletdClient, "searchIndex"> = {
     async searchIndex(request) {
       signal?.throwIfAborted();
-      const page = await ipc.searchIndex(request);
+      const page = await ipc.searchIndex(request, signal);
       signal?.throwIfAborted();
       if (!Array.isArray(page?.hits) || page.hits.some(hit => !isRecord(hit) ||
           typeof hit.visibility !== "string" || (visible_scopes.includes(hit.visibility) &&

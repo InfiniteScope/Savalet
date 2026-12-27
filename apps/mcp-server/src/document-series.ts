@@ -148,7 +148,7 @@ export async function findDocumentSeries(
     const catalog = await ipc.listCatalog({
       visible_scopes, ...(workspace_id ? { workspace_id } : {}),
       filters: { name_contains: label, index_state: "indexed" }, limit: 400, offset: 0,
-    });
+    }, signal);
     return catalog.files.filter(f => visible_scopes.includes(f.visibility) &&
       (!workspace_id || f.workspace_id === workspace_id) && f.index_state === "indexed" && f.rel_path.includes(label));
   };
@@ -202,7 +202,7 @@ export async function findDocumentSeries(
             const { evidence, total_lines } = await ipc.sliceDocument({
               visible_scopes: [file.visibility], workspace_id: file.workspace_id,
               doc_id: file.doc_id, start_line: start, end_line: start + 199,
-            });
+            }, signal);
             if (!usable(evidence) || evidence.doc_id !== file.doc_id ||
               evidence.content_version !== file.content_hash || evidence.visibility !== file.visibility ||
               evidence.locator.workspace_id !== file.workspace_id || evidence.locator.path !== file.rel_path ||
@@ -226,7 +226,7 @@ export async function findDocumentSeries(
   signal?.throwIfAborted();
   const result = await ipc.searchIndex({
     ...params, query: [subject, kind].filter(Boolean).join(" "), mode: "lexical", top_k: 40, max_chunks_per_doc: 1,
-  });
+  }, signal);
   const years = new Map<string, Evidence>();
   const extra: Evidence[] = [];
   const seen = new Set<string>();

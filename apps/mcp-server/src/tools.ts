@@ -310,7 +310,7 @@ function createExecutor(
         doc_id: docId,
         start_line: startLine,
         end_line: endLine,
-      });
+      }, signal);
       signal?.throwIfAborted();
       if (!isRecord(result?.evidence) || typeof result.evidence.text !== "string") return toolError("IPC_PROTOCOL_ERROR");
       if (!isUsableEvidence(result?.evidence, allowedScopes) || result.evidence.doc_id !== docId) {

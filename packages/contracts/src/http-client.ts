@@ -251,18 +251,25 @@ export function createHttpSavaletdClient(
     method: string,
     params: unknown,
     effectiveTimeoutMs: number = timeoutMs,
+    signal?: AbortSignal,
   ): Promise<T> {
+    signal?.throwIfAborted();
     const requestId = `req_${randomUUID()}`;
     const controller = new AbortController();
     let timedOut = false;
-    let rejectTimeout: ((reason?: unknown) => void) | undefined;
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      rejectTimeout = reject;
-    });
+    let interrupt!: (reason?: unknown) => void;
+    const interrupted = new Promise<never>((_, reject) => { interrupt = reject; });
+    // Only read methods accept a caller signal. Keep it out of the IPC
+    // envelope and preserve cancellation even when fetch ignores abort.
+    const onAbort = () => {
+      controller.abort();
+      interrupt(signal?.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
-      rejectTimeout?.(
+      interrupt(
         new IpcClientError(
           "IPC_TIMEOUT",
           `savaletd IPC 请求超时（>${effectiveTimeoutMs}ms）：${method}`,
@@ -288,10 +295,24 @@ export function createHttpSavaletdClient(
           }),
           signal: controller.signal,
         }),
-        timeoutPromise,
+        interrupted,
       ]);
 
-      const rawText = await response.text();
+      let rawText: string;
+      try {
+        rawText = await Promise.race([response.text(), interrupted]);
+      } catch (cause) {
+        // A broken error body does not turn a received denial into an
+        // unreachable daemon. Keep the status for the fallback decision.
+        if (!response.ok) {
+          throw new IpcClientError("IPC_HTTP_ERROR", `savaletd IPC 请求失败（HTTP ${response.status}）`, {
+            http_status: response.status,
+            reason_code: reasonCodeForHttpStatus(response.status),
+            cause,
+          });
+        }
+        throw cause;
+      }
       let payload: unknown = null;
       if (rawText.length > 0) {
         try {
@@ -385,6 +406,7 @@ export function createHttpSavaletdClient(
       }
       return envelope.result as T;
     } catch (cause) {
+      signal?.throwIfAborted();
       if (cause instanceof IpcClientError) throw cause;
       if (timedOut) {
         throw new IpcClientError(
@@ -396,6 +418,7 @@ export function createHttpSavaletdClient(
       throw new IpcClientError("IPC_NETWORK_ERROR", `无法连接 savaletd IPC：${method}`, { cause });
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -451,8 +474,8 @@ export function createHttpSavaletdClient(
       return request<CatalogSetExcludedResult>("catalog.set_excluded", params, scanTimeoutMs);
     },
 
-    async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {
-      const result = await request<CatalogListResult>("catalog.list", params);
+    async listCatalog(params: CatalogListParams, signal?: AbortSignal): Promise<CatalogListResult> {
+      const result = await request<CatalogListResult>("catalog.list", params, timeoutMs, signal);
       if (!Array.isArray(result?.files) || !result.files.every(file => isRecord(file) &&
         typeof file.visibility === "string" && typeof file.workspace_id === "string")) {
         throw new IpcClientError("IPC_PROTOCOL_ERROR", "catalog.list 响应中的 files 无效");
@@ -487,8 +510,8 @@ export function createHttpSavaletdClient(
       };
     },
 
-    async searchIndex(params: IndexSearchParams): Promise<IndexSearchResult> {
-      const result = await request<IndexSearchResult>("index.search", params);
+    async searchIndex(params: IndexSearchParams, signal?: AbortSignal): Promise<IndexSearchResult> {
+      const result = await request<IndexSearchResult>("index.search", params, timeoutMs, signal);
       if (!Array.isArray(result?.hits) || !result.hits.every(hit => isRecord(hit) &&
         typeof hit.visibility === "string" && typeof hit.doc_id === "string" && typeof hit.evidence_id === "string"
         && typeof hit.text === "string" && isRecord(hit.locator))) {
@@ -501,8 +524,8 @@ export function createHttpSavaletdClient(
       };
     },
 
-    async sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult> {
-      const result = await request<IndexSliceResult>("index.slice", params);
+    async sliceDocument(params: IndexSliceParams, signal?: AbortSignal): Promise<IndexSliceResult> {
+      const result = await request<IndexSliceResult>("index.slice", params, timeoutMs, signal);
       if (!isRecord(result) || !isRecord(result.evidence)) {
         throw new IpcClientError("IPC_PROTOCOL_ERROR", "index.slice 响应缺少 evidence");
       }

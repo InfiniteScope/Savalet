@@ -719,12 +719,12 @@ export interface SavaletdClient {
   configureIndex?(params: IndexConfigureParams): Promise<IndexConfigureResult>;
   embeddingStatus?(params: EmbeddingStatusParams): Promise<EmbeddingStatus>;
   setCatalogExcluded?(params: CatalogSetExcludedParams): Promise<CatalogSetExcludedResult>;
-  listCatalog(params: CatalogListParams): Promise<CatalogListResult>;
+  listCatalog(params: CatalogListParams, signal?: AbortSignal): Promise<CatalogListResult>;
   catalogSummary?(params: CatalogSummaryParams): Promise<CatalogSummary>;
   listDir?(params: WorkspaceListDirParams): Promise<WorkspaceListDirResult>;
   recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;
-  searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;
-  sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult>;
+  searchIndex(params: IndexSearchParams, signal?: AbortSignal): Promise<IndexSearchResult>;
+  sliceDocument(params: IndexSliceParams, signal?: AbortSignal): Promise<IndexSliceResult>;
   /** Local cancellation only. Never include the signal in an IPC payload. */
   getOutline?(params: IndexOutlineParams, signal?: AbortSignal): Promise<IndexOutlineResult>;
   checkPath(params: SecurityCheckPathParams): Promise<SecurityCheckPathResult>;

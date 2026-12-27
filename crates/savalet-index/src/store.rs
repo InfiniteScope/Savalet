@@ -85,6 +85,43 @@ pub const HARD_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
 const CURRENT_CHUNK: &str = "f.content_hash = c.content_hash AND f.workspace_id = c.workspace_id
     AND f.rel_path = c.rel_path AND f.doc_id = c.doc_id
     AND (f.index_state = 'indexed' OR (f.index_state = 'pending' AND f.indexed_at IS NOT NULL))";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LexicalPlan {
+    Small,
+    Scoped,
+    Wide,
+    Mixed,
+}
+
+// In a single workspace or visibility, the default plan can issue MATCH
+// once per chunk. Measure keys in the same snapshot, never document text.
+// Match the thresholds and ordering used by the offline sqlite-client.
+fn lexical_plan(
+    db: &Connection,
+    filter: &str,
+    grants: &[Value],
+) -> Result<LexicalPlan, IndexError> {
+    let many = format!("SELECT 1 FROM files f WHERE {filter} LIMIT 1 OFFSET 1024");
+    if db
+        .query_row(&many, params_from_iter(grants), |_| Ok(()))
+        .optional()?
+        .is_some()
+    {
+        return Ok(LexicalPlan::Wide);
+    }
+    let sample = format!(
+        "SELECT count(*) FROM (SELECT c.id FROM files f
+         JOIN chunks c ON c.file_id = f.file_id WHERE {filter} LIMIT 32769)"
+    );
+    let n: u32 = db.query_row(&sample, params_from_iter(grants), |row| row.get(0))?;
+    Ok(match n {
+        0..=64 => LexicalPlan::Small,
+        65..=32768 => LexicalPlan::Scoped,
+        _ => LexicalPlan::Wide,
+    })
+}
+
 /// 稠密语义向量（维度 >= 384，如 qwen3-embedding:0.6b 1024d）的最低余弦阈值，抑制库外无关问句假阳性。
 const DENSE_VECTOR_MIN_COSINE: f32 = 0.38;
 
@@ -1040,35 +1077,44 @@ impl SqliteIndex {
         limit: u32,
         doc_cap: u32,
     ) -> Result<Vec<ChunkRow>, IndexError> {
+        let mut filter = format!("f.visibility IN ({})", placeholders(visible_scopes.len()));
+        let mut grants: Vec<_> = visible_scopes.iter().cloned().map(Value::Text).collect();
+        if let Some(workspace_id) = workspace_id {
+            filter.push_str(" AND f.workspace_id = ?");
+            grants.push(Value::Text(workspace_id.to_string()));
+        }
+        let conn = self.catalog.read_conn()?;
+        let snapshot = conn.unchecked_transaction()?;
+        let plan = if workspace_id.is_some() || visible_scopes.len() == 1 {
+            lexical_plan(&snapshot, &filter, &grants)?
+        } else {
+            LexicalPlan::Mixed
+        };
+        let join = if plan == LexicalPlan::Small { "JOIN" } else { "CROSS JOIN" };
         let mut sql = format!(
             "SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                     c.rel_path, c.workspace_id, c.content_hash, f.visibility,
                     c.file_id, c.heading, c.chunk_index
              FROM chunk_fts
-             JOIN chunks c ON c.id = chunk_fts.rowid
-             JOIN files f ON f.file_id = c.file_id
-             WHERE chunk_fts MATCH ?1
-               AND {CURRENT_CHUNK}
-               AND f.visibility IN ({})",
-            placeholders(visible_scopes.len())
+             {join} chunks c ON c.id = chunk_fts.rowid
+             {join} files f ON f.file_id = c.file_id
+             WHERE chunk_fts MATCH ?1 AND {CURRENT_CHUNK} AND {filter}"
         );
-        let mut values: Vec<Value> = Vec::new();
-        values.push(Value::Text(fts_query.to_string()));
-        values.extend(
-            visible_scopes
-                .iter()
-                .map(|scope| Value::Text(scope.clone())),
-        );
-
-        if let Some(workspace_id) = workspace_id {
-            sql.push_str(" AND f.workspace_id = ?");
-            values.push(Value::Text(workspace_id.to_string()));
+        let mut values = vec![Value::Text(fts_query.to_owned())];
+        values.extend_from_slice(&grants);
+        if plan == LexicalPlan::Scoped {
+            // Membership before seeking unrelated chunks. CAST prevents IN
+            // from turning into one FTS probe per rowid. Keep the full ACL
+            // and current-chunk checks above, before any LIMIT.
+            sql.push_str(&format!(
+                " AND CAST(chunk_fts.rowid AS INTEGER) IN (SELECT c.id FROM files f
+                 JOIN chunks c ON c.file_id = f.file_id WHERE {filter})"
+            ));
+            values.extend(grants);
         }
-        let conn = self.catalog.read_conn()?;
-        let snapshot = conn.unchecked_transaction()?;
-        // Match sqlite-client.ts. Let FTS5 supply BM25 order for broad
-        // disjunctions. Never pre-limit before grants and freshness checks.
-        let order = if workspace_id.is_none() && visible_scopes.len() > 1 && fts_query.contains(" OR ") {
+        let order = if plan == LexicalPlan::Wide
+            || (plan == LexicalPlan::Mixed && fts_query.contains(" OR "))
+        {
             " AND chunk_fts.rank MATCH 'bm25()' ORDER BY chunk_fts.rank LIMIT ?"
         } else {
             " ORDER BY bm25(chunk_fts), c.id LIMIT ?"
@@ -2549,6 +2595,56 @@ mod tests {
             SearchMode::Lexical, 4, &SearchOptions { max_chunks_per_doc: 1, ..Default::default() }).unwrap();
         assert_eq!(all.hits.len(), 2);
         assert!(all.hits.iter().any(|h| h.locator.path.as_deref() == Some("revision.md")));
+    }
+
+    #[test]
+    fn scoped_and_wide_plans_match_only_current_permitted_chunks() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let grants = [Value::Text("blog-public".to_owned()), Value::Text("ws_public".to_owned())];
+        let filter = "f.visibility IN (?) AND f.workspace_id = ?";
+        let plan = || {
+            lexical_plan(&fixture.catalog.conn().unwrap(), filter, &grants).unwrap()
+        };
+        let query = r#""tarjan" OR "秘 密""#;
+        let lookup = |workspace| {
+            fixture.index.search_lexical(&["blog-public".to_owned()], workspace, query, 1, 1).unwrap()
+        };
+        assert_eq!(plan(), LexicalPlan::Small);
+        let expected = lookup(None)[0].chunk_id;
+        // Pad only the candidate set, never the text matching the query.
+        fixture.catalog.conn().unwrap().execute_batch(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 66)
+             INSERT INTO chunks(file_id, doc_id, workspace_id, rel_path, start_line, end_line,
+                                title, text, content_hash, heading, chunk_index)
+             SELECT file_id, doc_id, workspace_id, rel_path, x+20, x+20,
+                    title, 'filler', content_hash, heading, x+20
+             FROM chunks, n WHERE workspace_id = 'ws_public';"
+        ).unwrap();
+        assert_eq!(plan(), LexicalPlan::Scoped);
+        for wide in [false, true] {
+            if wide {
+                fixture.catalog.conn().unwrap().execute_batch(
+                    "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 1024)
+                     INSERT INTO files(file_id, doc_id, workspace_id, rel_path, mime, size_bytes,
+                                       content_hash, processing_depth, visibility, index_state)
+                     SELECT 'f'||x, 'd'||x, 'ws_public', x||'.md', 'text/markdown', 0,
+                            'h', 'deep-index', 'blog-public', 'pending' FROM n;"
+                ).unwrap();
+                assert_eq!(plan(), LexicalPlan::Wide);
+            }
+            assert_eq!(lookup(None)[0].chunk_id, expected);
+            assert_eq!(lookup(Some("ws_public"))[0].chunk_id, expected);
+            assert!(lookup(Some("ws_private")).is_empty());
+            let update = |hash: &str| {
+                fixture.catalog.conn().unwrap().execute(
+                    "UPDATE files SET content_hash = ? WHERE file_id = ?",
+                    [hash, &fixture.public_file.file_id],
+                ).unwrap();
+            };
+            update("changed");
+            assert!(lookup(None).is_empty());
+            update(&fixture.public_file.content_hash);
+        }
     }
 
     #[test]

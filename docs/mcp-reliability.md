@@ -49,7 +49,9 @@ Disconnect each affected service before reducing access. If needed, save your wo
 
 ## 取消读取
 
-stdio 客户端发送 `notifications/cancelled`，或 HTTP 客户端断开当前读取连接后，Savalet 会停止后续补查和大纲翻页，丢弃已取消请求的迟到结果。已经交给数据服务的一次读取仍可能等到返回或超时。取消读取不会撤销已经提交的写入，提交批注或画像草稿后若连接中断，请先核实保存状态再决定是否重试。
+stdio 客户端发送 `notifications/cancelled`，或 HTTP 客户端断开读取连接后，Savalet 会取消尚在等待的本机 HTTP 读取，停止后续补查和大纲翻页，丢弃迟到结果。数据服务已开始的计算可能仍会完成。取消不会触发离线回退或影响下个请求，也不会撤销已提交的写入。提交批注或画像草稿后若连接中断，请先核实保存状态再决定是否重试。
+
+若数据服务已返回 HTTP 401、403 或 429，随后错误正文传输中断或超时，仍按原状态处理。调用方不应把这些响应解释成服务未运行。
 
 ## 按结果处理
 

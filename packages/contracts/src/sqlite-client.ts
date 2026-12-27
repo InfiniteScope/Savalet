@@ -805,6 +805,17 @@ export function createSqliteReadonlySavaletdClient(
     }
   }
 
+  // Match savalet-index. With a single workspace/scope SQLite can choose
+  // files as its outer loop and repeat MATCH once per chunk. Sample keys
+  // only, in this read transaction. The result affects cost, never access.
+  function lexicalPlan(db: DatabaseSync, filter: string, args: Array<string | number>) {
+    if (db.prepare(`SELECT 1 FROM files f WHERE ${filter} LIMIT 1 OFFSET 1024`).get(...args)) return "wide";
+    const { n } = db.prepare(`SELECT count(*) n FROM (SELECT c.id FROM files f
+      JOIN chunks c ON c.file_id = f.file_id WHERE ${filter} LIMIT 32769)`).get(...args) as { n: number };
+    if (n <= 64) return "small";
+    return n <= 32768 ? "scoped" : "wide";
+  }
+
   function runLexical(
     db: DatabaseSync,
     scopes: readonly string[],
@@ -814,24 +825,31 @@ export function createSqliteReadonlySavaletdClient(
     docCap = 0,
   ): ChunkRow[] {
     if (scopes.length === 0 || limit <= 0) return [];
+    const filter = `f.visibility IN (${placeholders(scopes.length)})` + (workspaceId ? " AND f.workspace_id = ?" : "");
+    const grants = workspaceId ? [...scopes, workspaceId] : [...scopes];
+    const plan = workspaceId || scopes.length === 1 ? lexicalPlan(db, filter, grants) : "mixed";
+    const join = plan === "small" ? "JOIN" : "CROSS JOIN";
     let sql = `SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
                       c.rel_path, c.workspace_id, c.content_hash, f.visibility,
                       c.file_id, ${chunkSchema(db).projection}
                FROM chunk_fts
-               JOIN chunks c ON c.id = chunk_fts.rowid
-               JOIN files f ON f.file_id = c.file_id
+               ${join} chunks c ON c.id = chunk_fts.rowid
+               ${join} files f ON f.file_id = c.file_id
                WHERE chunk_fts MATCH ?
                  AND ${CURRENT_CHUNK}
-                 AND f.visibility IN (${placeholders(scopes.length)})`;
-    const params: Array<string | number> = [ftsQuery, ...scopes];
-    if (workspaceId) {
-      sql += " AND f.workspace_id = ?";
-      params.push(workspaceId);
+                 AND ${filter}`;
+    const params: Array<string | number> = [ftsQuery, ...grants];
+    if (plan === "scoped") {
+      // Test membership before seeking unrelated passages. CAST keeps IN
+      // from turning into thousands of individual FTS rowid probes.
+      sql += ` AND CAST(chunk_fts.rowid AS INTEGER) IN (SELECT c.id FROM files f
+        JOIN chunks c ON c.file_id = f.file_id WHERE ${filter})`;
+      params.push(...grants);
     }
     // FTS5 can return scored matches in order without reading the content
     // of every row. On narrow grants, filtering first is usually faster.
     // Leave LIMIT after the joins, freshness and permission predicates.
-    const order = !workspaceId && scopes.length > 1 && ftsQuery.includes(" OR ")
+    const order = plan === "wide" || (plan === "mixed" && ftsQuery.includes(" OR "))
       ? " AND chunk_fts.rank MATCH 'bm25()' ORDER BY chunk_fts.rank LIMIT ?"
       : " ORDER BY bm25(chunk_fts), c.id LIMIT ?";
     const page = (where: string, args: Array<string | number>) => {
@@ -1766,20 +1784,27 @@ export function createResilientSavaletdClient(
   async function readWithFallback<T>(
     runHttp: () => Promise<T>,
     runSqlite: () => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
+    signal?.throwIfAborted();
     const canTryDaemon = now() >= daemonUnreachableUntil;
     if (canTryDaemon) {
       try {
         const result = await runHttp();
+        signal?.throwIfAborted();
         mode = "daemon";
         daemonUnreachableUntil = 0;
         return result;
       } catch (error) {
+        // A cancelled read says nothing about daemon availability. Do not
+        // open the offline index or divert the next caller into the cooldown.
+        signal?.throwIfAborted();
         if (!isDaemonUnreachableError(error)) throw error;
         daemonUnreachableUntil = now() + retryMs;
       }
     }
     const result = await runSqlite();
+    signal?.throwIfAborted();
     mode = "sqlite_readonly";
     return result;
   }
@@ -1803,10 +1828,11 @@ export function createResilientSavaletdClient(
       ),
     } : {}),
 
-    listCatalog(params) {
+    listCatalog(params, signal) {
       return readWithFallback(
-        () => httpClient.listCatalog(params),
+        () => httpClient.listCatalog(params, signal),
         () => sqliteClient.listCatalog(params),
+        signal,
       );
     },
 
@@ -1817,27 +1843,27 @@ export function createResilientSavaletdClient(
       );
     },
 
-    searchIndex(params) {
+    searchIndex(params, signal) {
       return readWithFallback(
-        () => httpClient.searchIndex(params),
+        () => httpClient.searchIndex(params, signal),
         () => sqliteClient.searchIndex(params),
+        signal,
       );
     },
 
-    sliceDocument(params) {
+    sliceDocument(params, signal) {
       return readWithFallback(
-        () => httpClient.sliceDocument(params),
+        () => httpClient.sliceDocument(params, signal),
         () => sqliteClient.sliceDocument(params),
+        signal,
       );
     },
 
     getOutline(params, signal) {
       return readWithFallback(
         () => resolveDocumentOutline(httpClient, params, signal),
-        () => {
-          signal?.throwIfAborted();
-          return sqliteClient.getOutline!(params);
-        },
+        () => sqliteClient.getOutline!(params),
+        signal,
       );
     },
 

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { embeddingSpaceId } from "./embedding.ts";
-import { IpcClientError } from "./http-client.ts";
+import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
 import { createLocalKnowledgeClient } from "./knowledge-client.ts";
 import { resolveDocumentOutline } from "./outline.ts";
 import { searchWithReference } from "./evidence-order.ts";
@@ -880,6 +880,78 @@ test("createResilientSavaletdClient falls back on network failure but never bypa
   }
 });
 
+test("cancelling an active read never triggers SQLite or puts subsequent callers into cooldown", async t => {
+  const root = mkdtempSync(join(tmpdir(), "savalet-cancel-read-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(root);
+  const scope = { visible_scopes: ["blog-public"] };
+  const doc = { ...scope, doc_id: "doc_tarjan" };
+  const query = { ...scope, query: "Tarjan", mode: "lexical" as const, top_k: 1 };
+  const calls: string[] = [];
+  const signals: AbortSignal[] = [];
+  const http_client = createHttpSavaletdClient("http://127.0.0.1", {
+    fetch_impl: async (_url, init) => {
+      const request = JSON.parse(String(init?.body));
+      assert.ok(!("signal" in request.params));
+      assert.ok(init?.signal);
+      calls.push(request.method);
+      signals.push(init.signal);
+      if (request.params.query === "next") {
+        return Response.json({ protocol_version: "v1", request_id: request.request_id, ok: true, result: { hits: [] } });
+      }
+      return new Promise<Response>(() => {});
+    },
+  });
+  const client = createResilientSavaletdClient({ http_client, sqlite_path });
+  const cancelled = AbortSignal.abort();
+  await assert.rejects(client.searchIndex(query, cancelled), { name: "AbortError" });
+  assert.deepEqual(calls, []);
+  for (const read of [
+    (s: AbortSignal) => client.listCatalog({ ...scope, limit: 1, offset: 0 }, s),
+    (s: AbortSignal) => client.searchIndex(query, s),
+    (s: AbortSignal) => client.sliceDocument({ ...doc, start_line: 1, end_line: 1 }, s),
+    (s: AbortSignal) => client.getOutline!(doc, s),
+  ]) {
+    const ctl = new AbortController();
+    const job = read(ctl.signal);
+    // Even an application timeout used as the caller's cancellation
+    // reason must not be classified as an IPC daemon timeout.
+    const reason = new IpcClientError("IPC_TIMEOUT", "local request cancelled");
+    ctl.abort(reason);
+    await assert.rejects(job, err => err === reason);
+    assert.equal(client.lastMode(), "none");
+  }
+  assert.ok(signals.every(s => s.aborted));
+  assert.deepEqual(calls, ["catalog.list", "index.search", "index.slice", "catalog.list"]);
+  assert.deepEqual(await client.searchIndex({ ...query, query: "next" }), { hits: [] });
+  assert.equal(client.lastMode(), "daemon");
+});
+
+test("HTTP denial survives incomplete legacy error bodies without triggering an offline read", async t => {
+  const root = mkdtempSync(join(tmpdir(), "savalet-partial-denial-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(root);
+  for (const [status, reason_code] of [[401, "AUTH_REQUIRED"], [403, "ACTION_FORBIDDEN"], [429, "RATE_LIMITED"]] as const) {
+    const http_client = createHttpSavaletdClient("http://127.0.0.1", {
+      timeout_ms: 50,
+      fetch_impl: async () => new Response(new ReadableStream({
+        start(controller) {
+          if (status !== 403) controller.error(new Error("response closed"));
+          // A 403 response with no body bytes must keep its HTTP status
+          // when the IPC timeout fires after the headers.
+        },
+      }), { status }),
+    });
+    const client = createResilientSavaletdClient({ http_client, sqlite_path });
+    for (const signal of [undefined, new AbortController().signal]) {
+      await assert.rejects(client.searchIndex({
+        visible_scopes: ["blog-public"], query: "Tarjan", mode: "lexical", top_k: 1,
+      }, signal), { code: "IPC_HTTP_ERROR", http_status: status, reason_code });
+    }
+    assert.equal(client.lastMode(), "none");
+  }
+});
+
 test("an explicit IPC binding never switches to a readable index, even for outline or a lexical probe", async t => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-pinned-ipc-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -974,8 +1046,27 @@ test("offline search keeps a valid pending snapshot and refills a crowded lexica
       db.prepare("INSERT INTO chunk_fts(rowid, text) VALUES (?, 'Tarjan')").run(Number(row.lastInsertRowid));
     }
     assert.deepEqual((await lookup(["blog-public", "ws:notes"])).hits.map(h => h.doc_id), ["doc_tarjan", "doc_secret"]);
+    const scoped = () => ipc.searchIndex({
+      visible_scopes: ["blog-public", "ws:notes"], workspace_id: "ws_blog",
+      query: "Tarjan", top_k: 1, mode: "lexical",
+    });
+    const scopedHit = (await scoped()).hits[0];
+    assert.equal(scopedHit.doc_id, "doc_tarjan");
     assert.equal((await lookup(["blog-public"])).hits.length, 1);
     db.exec("UPDATE files SET content_hash = 'changed' WHERE file_id = 'f_pub'");
     assert.equal((await lookup(["blog-public"])).hits.length, 0);
+    assert.equal((await scoped()).hits.length, 0);
+    // Trigger the wide plan with catalog-only entries. It must not leak
+    // the matching private document, even when there is no live public hit.
+    db.exec(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 1024)
+      INSERT INTO files(file_id, doc_id, workspace_id, rel_path, mime, size_bytes,
+                        content_hash, processing_depth, visibility, index_state)
+      SELECT 'f'||x, 'd'||x, 'ws_blog', x||'.md', 'text/markdown', 0,
+             'h', 'deep-index', 'blog-public', 'pending' FROM n`);
+    assert.equal((await lookup(["blog-public"])).hits.length, 0);
+    assert.equal((await scoped()).hits.length, 0);
+    db.exec("UPDATE files SET content_hash = 'blake3:pub11111111' WHERE file_id = 'f_pub'");
+    assert.equal((await scoped()).hits[0].evidence_id, scopedHit.evidence_id);
+    assert.deepEqual((await lookup(["blog-public"])).hits.map(h => h.doc_id), ["doc_tarjan"]);
   } finally { db.close(); }
 });

@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 import test, { type TestContext } from "node:test";
-import { createMockSavaletdClient, IpcClientError } from "@savalet/contracts";
+import { createHttpSavaletdClient, createMockSavaletdClient, IpcClientError, IPC_PROTOCOL_VERSION } from "@savalet/contracts";
 import { createMcpServer, main, runStdioServer, type JsonRpcResponse, type McpToolCallResult } from "./index.ts";
 
 const args = { query: "alpine", mode: "lexical", include_profile: false };
@@ -355,6 +355,52 @@ test("cancelled parallel reads stop before lexical repair and leave both slots a
   await running;
   assert.deepEqual(ids, [3]);
   assert.deepEqual(queries, ["摄影作品集", "摄影作品集", "fresh"]);
+});
+
+test("cancelling two active MCP reads releases both HTTP slots before the daemon replies", { timeout: 5000 }, async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  const started = Promise.withResolvers<void>();
+  const ids: number[] = [];
+  const signals: AbortSignal[] = [];
+  const failures: unknown[] = [];
+  output.on("data", chunk => {
+    const reply = JSON.parse(chunk.toString());
+    ids.push(reply.id);
+    if (reply.error || reply.result?.isError) failures.push(reply);
+  });
+  const ipc = createHttpSavaletdClient("http://127.0.0.1", {
+    timeout_ms: 2000,
+    fetch_impl: async (_url, init) => {
+      const { method, params, request_id } = JSON.parse(String(init?.body));
+      assert.equal(method, "index.search");
+      assert.ok(!("signal" in params));
+      assert.ok(init?.signal);
+      if (params.query === "fresh") {
+        assert.ok(signals.every(s => s.aborted));
+        return Response.json({ protocol_version: IPC_PROTOCOL_VERSION, request_id, ok: true, result: { hits: [] } });
+      }
+      signals.push(init.signal);
+      if (signals.length === 2) started.resolve();
+      // Neither a stalled fetch nor a body that never ends should keep the
+      // next request queued until the IPC timeout.
+      if (signals.length === 1) return new Response(new ReadableStream());
+      return new Promise<Response>(() => {});
+    },
+  });
+  const send = (request: object) => input.write(JSON.stringify(request) + "\n");
+  const running = runStdioServer({ ipc, allowed_scopes: ["blog-public"] }, { input, output });
+  send(call(1, "first"));
+  send({ ...call(2), params: { name: "savalet_search_evidence", arguments: { query: "second", mode: "lexical" } } });
+  await started.promise;
+  for (const requestId of [1, 2]) send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } });
+  send(call(3, "fresh"));
+  input.end();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every(s => s.aborted));
+  await running;
+  assert.deepEqual(ids, [3]);
+  assert.deepEqual(failures, []);
 });
 
 test("a stalled brief does not block ping or another read, and pending writes stay ordered", { timeout: 5000 }, async () => {
