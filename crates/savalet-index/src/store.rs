@@ -21,6 +21,55 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+// Like contracts/spelling.ts, work only on ASCII words from the scoped
+// result page. An edit is an insertion, deletion, substitution or swap.
+fn spelling_edit(a: &[u8], b: &[u8]) -> bool {
+    if a == b || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let i = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => a[i..] == b[i + 1..],
+        std::cmp::Ordering::Greater => a[i + 1..] == b[i..],
+        std::cmp::Ordering::Equal => {
+            a[i + 1..] == b[i + 1..]
+                || (i + 1 < a.len()
+                    && a[i] == b[i + 1]
+                    && a[i + 1] == b[i]
+                    && a[i + 2..] == b[i + 2..])
+        }
+    }
+}
+
+fn spelling_hits(term: &str, page: Vec<ChunkRow>, limit: u32) -> Vec<ChunkRow> {
+    let mut correction = None;
+    let mut hits = Vec::new();
+    for row in page {
+        let mut found = false;
+        for word in row.text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if !(5..=33).contains(&word.len()) || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+                continue;
+            }
+            let word = word.to_ascii_lowercase();
+            if word == term {
+                return Vec::new();
+            }
+            if !word.starts_with(&term[..3]) || !spelling_edit(term.as_bytes(), word.as_bytes()) {
+                continue;
+            }
+            if correction.as_ref().is_some_and(|old| *old != word) {
+                return Vec::new();
+            }
+            correction = Some(word);
+            found = true;
+        }
+        if found && hits.len() < limit as usize {
+            hits.push(row);
+        }
+    }
+    hits
+}
+
 /// 单个文件默认远程向量化体积上限（2 MiB）；超过此阈值在默认 `deep-index` 下自动仅做 FTS5 词法索引，
 /// 防止超大文档或报表瞬间消耗完用户的 Embedding API 额度（可通过 `SAVALET_MAX_EMBED_FILE_BYTES` 调整）。
 pub const DEFAULT_MAX_EMBED_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -1860,6 +1909,23 @@ impl SearchEngine for SqliteIndex {
                     lexical.extend(extra);
                 }
             }
+            // Never consult a global spelling dictionary. FTS must join
+            // current chunks to the same scopes and workspace on every probe.
+            let term = query.trim();
+            if lexical.is_empty()
+                && (6..=32).contains(&term.len())
+                && term.as_bytes()[0].is_ascii_alphabetic()
+                && term.bytes().skip(1).all(|b| b.is_ascii_lowercase())
+            {
+                let word = term.to_ascii_lowercase();
+                let prefix = &word[..(word.len() / 2).min(6)];
+                let page = self.search_lexical(
+                    visible_scopes, workspace_id, &format!("\"{prefix}\"*"), 49, 0,
+                )?;
+                if !page.is_empty() && page.len() < 49 {
+                    lexical = spelling_hits(&word, page, limit);
+                }
+            }
             Ok(lexical)
         };
 
@@ -2937,6 +3003,16 @@ mod tests {
         assert_eq!(search("owner-private", "pineapples").len(), 1);
         assert!(search("blog-public", "pineapples").is_empty());
         assert!(search("owner-private", "polar market geology").is_empty());
+        assert_eq!(search("owner-private", "pineappel").len(), 1);
+        assert_eq!(search("owner-private", "pineaapple").len(), 1);
+        assert_eq!(search("owner-private", "pineaple").len(), 1);
+        assert_eq!(search("owner-private", "pineapplu").len(), 1);
+        assert!(search("blog-public", "pineappel").is_empty());
+        assert!(search("owner-private", "PINEAPPEL").is_empty());
+        assert!(search("owner-private", "\"pineappel\"").is_empty());
+        write(&ws.root_path.join("second.md"), "pineappal");
+        scan_and_index(&catalog, &index, &ws);
+        assert!(search("owner-private", "pineappel").is_empty());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import type { RequestContext, ToolCall, ToolResult } from "@savalet/contracts";
+import { querySuggestions } from "@savalet/contracts";
 import { evaluatePolicy, redactText, type AuditTrail } from "@savalet/policy-core";
 import { ToolRuntime, type RegisteredTool } from "@savalet/tool-runtime";
 import { ExtensionError, object, withMcp } from "./mcp.ts";
@@ -212,6 +213,8 @@ class ExtensionRuntime extends ToolRuntime {
   private readonly urls = new Set<string>();
   private readonly seen = new Map<string, Set<string>>();
   private used = false;
+  private readonly source: string;
+  private readonly attempted = new Map<string, Set<string>>();
   constructor(delegate: ToolRuntime, owner: RequestContext, audit: AuditTrail, visible: (seen: SeenReaders) => RegisteredTool[],
       allowsQuery: (value: unknown) => boolean, message: string, limit = pageChars) {
     super({ audit, max_content_chars: limit });
@@ -220,6 +223,7 @@ class ExtensionRuntime extends ToolRuntime {
     this.visible = () => visible(this.seen);
     this.auditTrail = audit;
     this.allowsQuery = allowsQuery;
+    this.source = querySource(message.replace(skillPrefix, ""));
     for (const url of message.match(/https?:\/\/[^\s<>"'，。；！？）】]+/gi) ?? []) this.urls.add(url);
     for (const tool of this.visible()) this.register(tool);
   }
@@ -282,6 +286,20 @@ class ExtensionRuntime extends ToolRuntime {
       }
     }
     if (result.status === "success") this.used = true;
+    const dsh = call.tool_name === dshName;
+    const reader = call.tool_name === mcpName && call.arguments.discover !== true && typeof call.arguments.tool === "string";
+    if ((reader || dsh) && this.has(call.tool_name)) {
+      const key = dsh ? dshName : JSON.stringify([call.arguments.service, call.arguments.tool]);
+      const tried = this.attempted.get(key) ?? new Set<string>();
+      if (typeof call.arguments.query === "string") tried.add(call.arguments.query.trim());
+      this.attempted.set(key, tried);
+      const empty = dsh && result.status === "success" && Array.isArray(result.content.hits) && !result.content.hits.length;
+      if (empty || (result.status === "failed" && result.content.reason_code === "INVALID_ARGUMENTS")) {
+        // Advice is not a grant. Never automatically forward another request.
+        const literals = querySuggestions(this.source, q => !tried.has(q) && this.allowsQuery(q) && (!dsh || dshQuery(q)));
+        if (literals.length) return { ...result, content: { ...result.content, request_terms: literals } };
+      }
+    }
     return result;
   }
 }

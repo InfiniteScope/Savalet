@@ -40,6 +40,7 @@ async function setup(t: TestContext) {
     assert.equal(request.fingerprint, info.fingerprint);
     switch (request.query) {
       case "pause": return pending.resolve();
+      case "空结果": return reply({ ok: true, hits: [] });
       case "stale": return reply({ ok: false, error: "DSH_CHANGED" });
       case "wrong": return reply({ ok: true, hits: [] }, "0".repeat(32));
       case "oversize": return reply({ ok: true, hits: [{ ...hit, excerpt: "x".repeat(66000) }] });
@@ -124,6 +125,14 @@ test("DSH reads are scoped to a local owner Work turn, literal query and live gr
   assert.notEqual((await invoke("摄影展", { topK: 55 })).status, "success");
   assert.notEqual((await invoke("摄影展", {}, { ...owner, request_id: "other" })).status, "success");
   assert.deepEqual(log, []);
+  const empty = tools({ ...owner, message: owner.message + " 空结果 《海洋摄影展》" });
+  for (const query of ["earlier", "空结果"]) {
+    const response = await empty.invoke(owner, { tool_name: "dsh.search", call_id: "lookup", arguments: { query } });
+    assert.equal(response.status, query === "earlier" ? "failed" : "success");
+    assert.equal((response.content.request_terms as string[])[0], "海洋摄影展");
+    assert.doesNotMatch(JSON.stringify(response.content), /SVD1|secretpath|earlier|example\.org/);
+  }
+  assert.deepEqual(log.splice(0), ["空结果"]);
   const ok = await invoke("海洋摄影展");
   assert.equal(ok.status, "success");
   assert.deepEqual(ok.content, { source: "DSH", untrusted: true, hits: [hit] });

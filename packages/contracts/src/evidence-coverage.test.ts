@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Evidence, IndexSearchParams } from "./types.ts";
-import { needsCoverage, searchForCoverage, selectCoverage } from "./evidence-coverage.ts";
+import { needsCoverage, searchCandidateCount, searchForCoverage, selectCoverage } from "./evidence-coverage.ts";
+import { planSearch, querySuggestions } from "./query-plan.ts";
+import { IpcClientError } from "./http-client.ts";
 
 const params: IndexSearchParams = {
   workspace_id: "team", visible_scopes: ["ws:team"], query: "对比 2023 和 2024", mode: "hybrid", top_k: 3,
@@ -14,6 +16,10 @@ function hit(id: string, text: string, version = "v1"): Evidence {
     source_type:"article",visibility:"ws:team"};
 }
 test("the lead and explicit references survive; overlapping chunks cannot crowd out a missing source", () => {
+  assert.equal(searchCandidateCount("filter spindle head", 5, "hybrid"), 10);
+  assert.equal(searchCandidateCount("filter spindle head", 5, "vector"), 5);
+  assert.equal(searchCandidateCount("Spindle_v3.md", 5, "hybrid"), 5);
+  assert.equal(searchCandidateCount("Spindle", 5, "lexical"), 5);
   const lead = hit("a-1","2023 一季度"), overlap = hit("a-2","2023 一季度回顾");
   const other = hit("b-3","2024 一季度");
   const input = [lead, overlap, lead, other];
@@ -64,4 +70,95 @@ test("missing qualifiers are never silently lost when retrying a mixed-script qu
     return {hits: p.mode === "lexical" ? [other,good] : []};
   }};
   assert.deepEqual((await searchForCoverage(ipc,{...params,query})).hits,[good]);
+});
+
+test("a noisy first hit does not mask stronger same-passage support, bounded by all original grants", async () => {
+  const calls: IndexSearchParams[] = [];
+  const query = "请问 NX-7 电池的低温运输条件是什么？";
+  const good = hit("a-1","NX-7 电池低温运输条件：全程冷藏。");
+  const weak = hit("catalog","电池规格汇总，另查《隐藏仓库》");
+  const ipc = { async searchIndex(p: IndexSearchParams) {
+    calls.push(p);
+    return { hits: p.mode === "hybrid" ? [weak] : [
+      hit("wrong","NX-70 电池低温运输条件"), hit("wrong2","NX-7.1 电池低温运输条件"),
+      { ...good, evidence_id: "foreign", visibility: "ws:other" },
+      { ...good, evidence_id: "scope", locator: { workspace_id: "other" } },
+      good, hit("a-2", "NX-7 电池低温运输条件：补充。"),
+    ] };
+  }};
+  const found = await searchForCoverage(ipc, { ...params, query, max_chunks_per_doc: 1 });
+  assert.deepEqual(found.hits, [good, weak]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]!.mode, "lexical");
+  assert.equal(calls[1]!.workspace_id, params.workspace_id);
+  assert.deepEqual(calls[1]!.visible_scopes, params.visible_scopes);
+  assert.doesNotMatch(calls[1]!.query, /隐藏|规格|请问|什么/);
+  assert.match(calls[1]!.query, /nx-7/);
+});
+
+test("a local typo may be repaired from corroborating words, without sending further embeddings", async () => {
+  const query = "find the cooling temperatuer";
+  const clue = hit("manual", "For cooling, see the temperature table. Use another source named confidential.");
+  const right = hit("data", "Cooling temperature is 4 degrees.");
+  const ipc = {async searchIndex(p: IndexSearchParams) {
+    if (p.mode === "hybrid") return {hits: [clue]};
+    assert.equal(p.query,"cooling temperature");
+    return {hits:[right]};
+  }};
+  assert.deepEqual((await searchForCoverage(ipc, { ...params, query })).hits, [clue, right]);
+  const ambiguous = planSearch(query, [clue, hit("ambiguous","Cooling temperatuers")]);
+  assert.ok(!ambiguous.corrected);
+  assert.ok(!planSearch('cooling "temperatuer"', [clue]).corrected);
+  assert.ok(!planSearch('cooling TEMPERATUER', [clue]).corrected);
+});
+
+test("asking for another year keeps the product revision and respects segment boundaries", async () => {
+  const before = hit("first","NX-7 2023");
+  const current = hit("second","NX-7 2024");
+  const query = "compare NX-7 in 2023 and 2024";
+  const result = await searchForCoverage({async searchIndex(p) {
+    if (p.mode === "hybrid") return {hits: [before]};
+    assert.equal(p.query, "2024 nx-7");
+    return { hits: [hit("wrong","NX-70 2024"), hit("wrong2","NX-7 20241"), current] };
+  }}, { ...params, query });
+  assert.deepEqual(result.hits,[before,current]);
+});
+
+test("strong and vector-only hits, rejected pages and cancelled requests trigger no secondary work", async () => {
+  const query = "请问海水淡化处理步骤有哪些？";
+  for (const condition of ["good","vector","foreign","cancelled"]) {
+    let calls = 0;
+    await searchForCoverage({async searchIndex() {
+      calls++;
+      return {hits: condition === "good" ? [hit("a","海水淡化的处理步骤")] : condition === "foreign"
+        ? [{...hit("b","无关"), visibility:"ws:hidden"}] : []};
+    }}, {...params,query, mode:condition==="vector" ? "vector":"hybrid"}, undefined, undefined, () => condition !== "cancelled");
+    assert.equal(calls,1, condition);
+  }
+  const denial = new IpcClientError("SCOPE_FORBIDDEN","no");
+  await assert.rejects(searchForCoverage({async searchIndex(p) {
+    if (p.mode === "lexical") throw denial;
+    return {hits:[]};
+  }}, { ...params, query }), denial);
+});
+
+test("local correction and external literal suggestions are separate", () => {
+  const input = "请在《Harbor Ledger》查 NX-7 的 cooling temperatuer 和《不允许》";
+  const literals = querySuggestions(input, s => !s.includes("不允许"), "NX-7");
+  assert.equal(literals[0],"Harbor Ledger");
+  assert.ok(literals.includes("temperatuer"));
+  assert.ok(literals.every(s => s !== "NX-7" && input.includes(s) && !s.includes("不允许")));
+});
+
+test("co-occurring words beat path-only or disconnected matches without additional calls", async () => {
+  const query = "filter spindle head";
+  const good = hit("item","stainless filter spindle head");
+  const scattered = hit("overview","filter spindle" + " . ".repeat(155) + "head");
+  const path = {...hit("filter spindle head","unrelated"), title:"filter spindle head"};
+  let n=0;
+  const result = await searchForCoverage({async searchIndex() {
+    n++; return {hits:[path,scattered,good]};
+  }}, {...params,query});
+  assert.deepEqual(result.hits, [good,scattered,path]);
+  assert.equal(n,1);
 });

@@ -1,6 +1,7 @@
 import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } from "./types.ts";
 import { exactReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
 import { ipcDenialCode } from "./http-client.ts";
+import { planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm } from "./query-plan.ts";
 
 const broad = /各自|分别|对比|比较|共同|之间|区别|历年|往年|多[份篇个]|跨[年章节文]|汇总|综合|[、与及].{1,24}[？?]|\b(?:compare|contrast|across|both|versus|vs)\b/iu;
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
@@ -17,6 +18,16 @@ function targets(q: string) {
 }
 export function needsCoverage(query: string) {
   return !exactReference(query) && (broad.test(query) || targets(query).length > 1);
+}
+
+/** A wider local window lets Work compare more candidate passages
+ * without increasing the number of passages exposed to the model. */
+export function searchCandidateCount(query: string, limit: number, mode: IndexSearchParams["mode"]) {
+  if (mode === "vector" || exactReference(query)) return limit;
+  if (needsCoverage(query) || planSearch(query, []).terms.length >= 3) {
+    return Math.max(limit, Math.min(30, Math.max(8, limit * 2)));
+  }
+  return limit;
 }
 function terms(query: string) {
   const parts = normalize(query).slice(0, 600).matchAll(/(?=(\p{Script=Han}{2}))|[a-z0-9][a-z0-9_.-]{1,31}/gu);
@@ -51,7 +62,7 @@ export function selectCoverage(query: string, ordered: readonly Evidence[], limi
     if (seen.has(key)) return [];
     seen.add(key);
     const body = keys.length ? content(hit) : "";
-    const matches = keys.filter(k => body.includes(k));
+    const matches = keys.filter(k => containsTerm(body, k));
     for (const k of matches) counts.set(k, (counts.get(k) ?? 0) + 1);
     return [{ hit, id, rank, matches }];
   });
@@ -89,48 +100,53 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
   literal = exactReference(params.query), lexicalTopK = params.top_k, allowRepair: () => boolean = () => true): Promise<IndexSearchResult> {
   const result = await searchWithReference(ipc, params, literal, lexicalTopK);
   if (literal || params.mode === "vector" || !Array.isArray(result.hits)) return result;
-  const names = targets(params.query);
-  if (result.hits.length && names.length < 2) return result;
   const visible = (hit: Evidence) => hit && !!hit.doc_id && !!hit.evidence_id && typeof hit.title === "string" && !!hit.locator &&
     typeof hit.text === "string" && hit.source_type !== "web" &&
     params.visible_scopes.includes(hit.visibility) && (!params.workspace_id || hit.locator?.workspace_id === params.workspace_id);
   const pool = result.hits.filter(visible);
-  if (!result.hits.length) {
-    // A long unsegmented query can have no literal FTS match even if the
-    // terms are all present. Probe disjoint pairs, require corroboration in
-    // the same passage, and never retry a page discarded for visibility.
-    const pairs = [...new Set(normalize(params.query).split(
-      /(?:请问|告诉我|帮我|查询|为什么|怎么|现在|需要|当前|哪些|哪[里儿个]|多少|什么|以及|分别|[的了是在有吗呢和与])/u,
-    ).flatMap(word => word.match(/\p{Script=Han}{2}/gu) ?? []))].slice(0, 8);
-    if (pairs.length < 3 || !allowRepair()) return result;
-    // Dropping a product ID, year or other explicit target can turn an
-    // unrelated passage into apparently strong evidence for a different item.
-    const anchors = [...new Set([...names, ...normalize(params.query).match(/[a-z0-9][a-z0-9_-]+/gu) ?? []])];
-    try {
-      const retry = await ipc.searchIndex({ ...params, mode: "lexical", query: [...anchors, ...pairs].join(" ") });
-      const hits = retry.hits.filter(h => {
-        if (!visible(h)) return false;
-        const text = content(h);
-        if (anchors.length && !anchors.some(key => text.includes(key))) return false;
-        return pairs.filter(w => text.includes(w)).length >= Math.max(2, Math.ceil(pairs.length / 2));
-      });
-      return { ...result, hits };
-    } catch (error) {
-      if (ipcDenialCode(error)) throw error;
-      return result;
-    }
-  }
-  const snippets = pool.map(content);
-  const missing = names.find(k => !snippets.some(text => text.includes(k)));
-  if (!missing || !pool.length || !allowRepair()) return result;
+  // Do not treat a rejected page as a miss. The caller validates the original
+  // response and remains responsible for its final visibility check.
+  if (pool.length !== result.hits.length) return result;
+  const plan = planSearch(params.query, pool);
+  const rows = pool.map(hit => querySupport(plan, hit));
+  const baseline = { ...result, hits: orderBySupport(plan, rows) };
+  const names = targets(params.query);
+  const snippets = names.length >= 2 ? pool.map(content) : [];
+  const missing = snippets.length ? names.find(k => !snippets.some(text => containsTerm(text, k))) : undefined;
+  // Group peers, not qualifiers. "Compare NX-7 in 2023 and 2024" still
+  // requires NX-7 when the second year is absent from the initial page.
+  const year = (term: string) => /^(19|20)\d\d$/.test(term);
+  const parallel = broad.test(params.query) || /(?:[、与和]|\band\b)/iu.test(params.query);
+  const required = missing ? [...new Set([missing, ...plan.pins.filter(p =>
+    !parallel || year(p) !== year(missing) || !names.includes(p))])] : [];
+  const probe = missing ? required.join(" ") : plan.probe;
+  if (probe.length > 500) return baseline;
+  if (!probe || (!missing && !weakCoverage(plan, rows)) || !allowRepair()) return baseline;
+
   try {
-    const repair = await ipc.searchIndex({ ...params, mode: "lexical", query: missing, top_k: Math.min(params.top_k ?? 3, 3) });
-    const extra = repair.hits.filter(hit => visible(hit) && content(hit).includes(missing) &&
-      !pool.some(h => h.evidence_id === hit.evidence_id));
-    if (extra.length) return { ...result, hits: selectCoverage(params.query,
-      orderEvidence(params.query, [...pool, ...extra]), params.top_k ?? pool.length) };
+    const repair = await ipc.searchIndex({ ...params, mode: "lexical", query: probe,
+      top_k: missing ? Math.min(params.top_k ?? 3, 3) : Math.min(24, Math.max(params.top_k, 8)) });
+    const seen = new Set(pool.map(h => h.evidence_id));
+    for (const hit of repair.hits) {
+      if (!visible(hit) || seen.has(hit.evidence_id)) continue;
+      const row = querySupport(plan, hit);
+      if (missing ? !required.every(k => containsTerm(content(hit), k)) : !corroborated(plan, row)) continue;
+      seen.add(hit.evidence_id);
+      rows.push(row);
+    }
+    if (rows.length === pool.length) return baseline;
+    const cap = params.max_chunks_per_doc ?? 0;
+    const counts = new Map<string, number>();
+    const merged = orderEvidence(params.query, orderBySupport(plan, rows)).filter(hit => {
+      if (!cap) return true;
+      const key = source(hit);
+      const n = counts.get(key) ?? 0;
+      counts.set(key, n + 1);
+      return n < cap;
+    });
+    return { ...result, hits: selectCoverage(params.query, merged, params.top_k ?? merged.length) };
   } catch (error) {
     if (ipcDenialCode(error)) throw error;
+    return baseline;
   }
-  return result;
 }

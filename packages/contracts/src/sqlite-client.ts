@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { orderedCatalogSnapshot } from "./catalog-snapshot.ts";
+import { numberVariant, uniqueSpelling } from "./spelling.ts";
 import { embeddingQuotaError, embeddingSpaceId, prepareEmbeddingInput, validDimensions, validEmbedding } from "./embedding.ts";
 import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
 import {
@@ -304,6 +305,14 @@ export function buildSqliteRelaxedFtsQuery(query: string): RelaxedSqliteFtsQuery
     pushUnique(ftsTerms, fallback);
   }
 
+  if (matchTerms.length <= 2 && /^[A-Za-z\s]+$/.test(query)) {
+    for (const term of matchTerms) {
+      const other = numberVariant(term);
+      if (!other) continue;
+      pushUnique(strongFtsTerms, '"' + other + '"');
+      pushUnique(ftsTerms, '"' + other + '"');
+    }
+  }
   strongFtsTerms.sort((a, b) => b.length - a.length);
   const limitedStrong = strongFtsTerms.slice(0, 8);
   const limitedFts = ftsTerms.slice(0, 14);
@@ -855,6 +864,10 @@ export function createSqliteReadonlySavaletdClient(
     if (rawHits.length === 0) return [];
 
     const totalTerms = relaxed.match_terms.length;
+    const ascii = relaxed.match_terms.every(word => /^[\x00-\x7f]+$/.test(word));
+    if (!hierarchical && ascii && totalTerms >= 1 && totalTerms <= 2) {
+      return rawHits.filter(hit => !excludeIds.has(hit.chunk_id)).slice(0, limit);
+    }
     const totalStrong = relaxed.strong_terms.length;
     const minMatches =
       totalTerms <= 2 ? 1 : totalTerms <= 6 ? 2 : Math.max(3, Math.ceil(totalTerms * 0.35));
@@ -886,7 +899,7 @@ export function createSqliteReadonlySavaletdClient(
       }
     });
 
-    scored.sort(
+    if (!ascii || hierarchical) scored.sort(
       (a, b) => b.support - a.support || b.strong - a.strong || b.distinct - a.distinct || a.rank - b.rank,
     );
     return scored.slice(0, limit).map((item) => item.chunk);
@@ -1262,6 +1275,18 @@ export function createSqliteReadonlySavaletdClient(
                 hierarchical,
               );
               lexical = [...lexical, ...extra];
+            }
+          }
+          // Never query fts5vocab: even a spelling suggestion has to be
+          // authorized. Discard an ambiguous or incomplete prefix page.
+          if (!lexical.length && /^[A-Za-z][a-z]{5,31}$/.test(query)) {
+            const word = query.toLowerCase();
+            const prefix = word.slice(0, Math.min(6, Math.floor(word.length / 2)));
+            const rows = runLexical(db, scopes, params.workspace_id, '"' + prefix + '"*', 49);
+            if (rows.length && rows.length < 49) {
+              const vocabulary = rows.map(row => row.text.toLowerCase().split(/[^a-z0-9_]+/));
+              const match = uniqueSpelling(word, vocabulary.flat());
+              if (match) return rows.filter((_row, i) => vocabulary[i]!.includes(match)).slice(0, candidateLimit);
             }
           }
           return lexical;

@@ -1,0 +1,161 @@
+import type { Evidence } from "./types.ts";
+import { uniqueSpelling } from "./spelling.ts";
+
+/** Local-only query planning. Keep literal offsets for extensions separate
+ * from normalized search terms. No plugin output is a source of new intent. */
+const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+const han = /\p{Script=Han}/u;
+const skip = new Set([
+  ..."我的 请从 之前 给我 其中 有关 请帮 查查 请 请帮忙".split(" "),
+  ..."我 我们 帮我 帮忙 请问 一下 帮 忙 能否 如何 什么 为什么 哪些 多少 哪个 怎么 能不能 可以 告诉 告诉我 能够 这个 那个 一些 一个 哪儿 现在 具体 这里 里面 根据 分别 一起 关于 以及 是否 或者 进行 通过 需要 搜索 查询 检索 找到 看看 查找 查一下 列出 提供 总结 整理 说说 介绍 回答 比较 对比 解释 简要 资料 笔记 文档 文件 知识库".split(" "),
+  ..."a an the is are was were am will shall can would could should there these those this that in on of what how why who where when which whose from to into through between among about with by for and or my me we i you our your please tell give help find show list check search look up explain compare summarize using according provide notes files documents".split(" "),
+]);
+const quotes = /[《“"「\x60]([^》”"」\x60\r\n]{2,70})[》”"」\x60]/gu;
+const word = /[\p{Script=Han}]+|[a-zA-Z0-9]+(?:[._+-][a-zA-Z0-9]+)*/gu;
+const isPinned = (s: string) => /\d|[._+-]/.test(s) || /^[A-Z]{2,}$/.test(s);
+let segmenter: Intl.Segmenter | undefined;
+
+function split(run: string) {
+  if (run.length <= 2) return [run];
+  segmenter ??= new Intl.Segmenter("zh", { granularity: "word" });
+  const words = Array.from(segmenter.segment(run), seg => seg.segment);
+  const terms: string[] = [];
+  let singles = "";
+  // ICU can return the characters of a rare compound separately. Join
+  // contiguous fragments without ever bridging a real word or a stop word.
+  for (const part of [...words, ""]) {
+    if (part.length === 1 && !/[的了吗呢吧和及与在是有从再将]/u.test(part) && !skip.has(part)) {
+      singles += part;
+      continue;
+    }
+    if (singles.length > 5) terms.push(...(singles.match(/.{2}/gu) ?? []));
+    else if (singles.length >= 2) terms.push(singles);
+    singles = "";
+    if (part.length >= 2 && !skip.has(part)) terms.push(part);
+  }
+  return terms;
+}
+
+function parts(source: string) {
+  const quoted = [...source.matchAll(quotes)].map(m => m[1]!.trim()).filter(s => s.length > 1);
+  const tokens = [...source.replace(quotes, " ").matchAll(word)].map(m => m[0]);
+  const pinned = [...quoted], other: string[] = [];
+  for (const token of tokens) {
+    if (token.length < 2 || skip.has(token.toLowerCase())) continue;
+    if (han.test(token)) other.push(...split(token));
+    else if (isPinned(token)) pinned.push(token);
+    else other.push(token);
+  }
+  return { pinned: [...new Set(pinned)], other: [...new Set(other)] };
+}
+
+/** Advisory only, never dispatch. The original validator must still approve
+ * each literal. No transliteration, joins across gaps or generated spellings. */
+export function querySuggestions(redacted: string, allows: (q: string) => boolean, previous?: string) {
+  const { pinned, other } = parts(redacted.slice(0, 4096));
+  const choices = [...pinned, ...other.sort((a, b) => b.length - a.length)];
+  return [...new Set(choices)].filter(q => q !== previous?.trim() && q.length <= 64 &&
+    !/^(?:dsh|mcp|savalet|skill|plugin)$/i.test(q) &&
+    !/^\d+$/.test(q) && redacted.includes(q) && allows(q)).slice(0, 4);
+}
+
+export interface SearchPlan {
+  pins: string[];
+  terms: string[];
+  probe: string;
+  corrected?: boolean;
+}
+
+export function planSearch(query: string, authorized: readonly Evidence[]): SearchPlan {
+  const input = query.normalize("NFKC").slice(0, 1000);
+  const { pinned, other } = parts(input);
+  const pins = [...new Set(pinned.map(normalize))];
+  let ordinary = [...new Set(other.map(normalize))].filter(s => !pins.includes(s)).slice(0, 20);
+  let probe = "";
+  let corrected = false;
+  if (pins.length <= 6 && !/[\\/@]|https?:/iu.test(input)) {
+    // Only recover a misspelt word that co-occurs with another literal.
+    // Never infer an identifier, version, name in quotes or a new subject.
+    if (authorized.length && pins.length + ordinary.length >= 2 && ordinary.some(t => /^[a-z]{6,32}$/.test(t))) {
+      const snippets = authorized.slice(0, 24).map(h => normalize(h.text.slice(0, 4096)));
+      for (const term of ordinary) {
+        if (!/^[a-z]{6,32}$/.test(term) || snippets.some(t => t.includes(term))) continue;
+        const context = [...pins, ...ordinary].filter(t => t !== term);
+        const vocabulary = new Set(snippets.filter(t => context.some(k => t.includes(k)))
+          .flatMap(t => t.split(/[^a-z0-9_]+/)));
+        const fix = uniqueSpelling(term, vocabulary);
+        if (!fix || context.includes(fix)) continue;
+        ordinary = ordinary.map(t => t === term ? fix : t);
+        corrected = true;
+        break;
+      }
+    }
+    const compact = [...pins, ...ordinary].join(" ");
+    if (compact.length >= 4 && compact.length <= 500 && compact !== normalize(query)) probe = compact;
+  }
+  return { pins, terms: [...pins, ...ordinary], probe, corrected };
+}
+
+export function containsTerm(text: string, token: string) {
+  if (!/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/.test(token)) return text.includes(token);
+  // In particular, NX-7 is not NX-70. A full stop still ends a sentence.
+  for (let pos = text.indexOf(token); pos !== -1; pos = text.indexOf(token, pos + 1)) {
+    const before = text[pos - 1] ?? "";
+    const after = text[pos + token.length] ?? "";
+    if (/[a-z0-9_]/.test(before + after)) continue;
+    if (/\d/.test(token) && (after === "." && /\d/.test(text[pos + token.length + 1] ?? "") ||
+        before === "." && /\d/.test(text[pos - 2] ?? ""))) continue;
+    return true;
+  }
+  return false;
+}
+
+export function querySupport(plan: SearchPlan, hit: Evidence) {
+  const body = normalize(hit.text.slice(0, 8192));
+  const heading = normalize([hit.heading, hit.title, hit.locator?.path].join("\n"));
+  const inBody = plan.terms.filter(key => containsTerm(body, key));
+  const matched = new Set(plan.terms.filter(k => inBody.includes(k) || containsTerm(heading, k)));
+  const pins = plan.pins.filter(k => matched.has(k)).length;
+  let together = 0;
+  if (inBody.length > 1) {
+    // Favour a passage where related facts can be checked together. Title
+    // and path matches remain useful, but cannot establish this bonus.
+    for (let i = 0; i < body.length; i += 160) {
+      const fragment = body.slice(i, i + 320);
+      together = Math.max(together, inBody.filter(k => containsTerm(fragment, k)).length);
+      if (together === inBody.length) break;
+    }
+  }
+  return { hit, pins, matched: matched.size, body: inBody.length, together };
+}
+
+type Support = ReturnType<typeof querySupport>;
+export function corroborated(plan: SearchPlan, row: Support) {
+  // A second probe is a precision fallback. Include weak matches only from
+  // the original search, never from a short reformulation.
+  return row.pins === plan.pins.length && row.body > 0 &&
+    row.matched >= Math.max(2, Math.ceil(plan.terms.length * 0.5));
+}
+
+export function weakCoverage(plan: SearchPlan, rows: Support[]) {
+  if (!plan.probe || plan.terms.length < 2) return false;
+  if (!rows.length || plan.corrected) return true;
+  // Keep short topical searches cheap. The vector search may correctly
+  // recover paraphrases even when the heading and body use different words.
+  if (plan.pins.length && !rows.some(r => r.pins === plan.pins.length)) return true;
+  return plan.terms.length >= 4 && !rows.some(r => r.body >= 2 || (r.pins && r.matched >= 2));
+}
+
+/** Work on fully scope-filtered candidates only. Preserve order unless a
+ * clear improvement can make a difference. No score-scale assumptions. */
+export function orderBySupport(plan: SearchPlan, rows: Support[]) {
+  if (plan.terms.length < 2) return rows.map(r => r.hit);
+  if (!rows.some(r => corroborated(plan, r))) return rows.map(r => r.hit);
+  const n = plan.terms.length;
+  const score = (row: Support) => 4 * row.pins + 6 * row.matched / n + 3 * row.body / n +
+    (row.together >= 2 ? 4 * row.together / n : 0);
+  const ranked = rows.map((row, rank) => ({
+    hit: row.hit, weight: score(row) + Number(corroborated(plan, row)) - rank,
+  }));
+  return ranked.sort((a, b) => b.weight - a.weight).map(r => r.hit);
+}

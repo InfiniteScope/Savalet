@@ -353,6 +353,36 @@ test("FTS query builders tokenize CJK and progressive relaxed queries safely", (
   assert.ok(relaxed.fts_expr.includes("OR"));
 });
 
+test("spelling and singular forms use only complete, unambiguous, caller-visible vocabulary", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-spelling-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(dir);
+  const client = createSqliteReadonlySavaletdClient({ sqlite_path });
+  const db = new DatabaseSync(sqlite_path);
+  const set = (id: number, term: string) => {
+    db.prepare("UPDATE chunk_fts SET text=? WHERE rowid=?").run(term, id);
+    db.prepare("UPDATE chunks SET text=? WHERE id=?").run(term, id);
+  };
+  try {
+    set(1, "pineapple");
+    set(3, "pineappal");
+    const search = async (query: string, visible_scopes = ["blog-public"], workspace_id?: string) =>
+      (await client.searchIndex({ query, visible_scopes, workspace_id, mode: "lexical", top_k: 3 })).hits.map(h => h.doc_id);
+    const both = ["blog-public", "ws:notes"];
+    for (const query of ["pineapples", "pineappel", "pineaapple", "pineaple", "pineapplu"]) {
+      assert.deepEqual(await search(query), ["doc_tarjan"], query);
+    }
+    for (const query of ["PINEAPPEL", '"pineappel"', "pineappleq2", "pineappylx"]) {
+      assert.deepEqual(await search(query), [], query);
+    }
+    assert.deepEqual(await search("pineappel", both), []);
+    assert.deepEqual(await search("pineappel", both, "ws_notes"), ["doc_secret"]);
+    assert.deepEqual(await search("pineappel", ["blog-public"], "ws_notes"), []);
+    db.exec("UPDATE files SET content_hash = 'replaced' WHERE file_id='f_pub'");
+    assert.deepEqual(await search("pineappel", both), ["doc_secret"]);
+  } finally { db.close(); }
+});
+
 test("createSqliteReadonlySavaletdClient enforces visible_scopes and supports CJK search + adjacent context + slice", async () => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-client-"));
   try {

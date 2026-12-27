@@ -13,6 +13,10 @@ const OUTPUT = /(?:年份|日期|时间|标题|来源|要点|出处|依据|结�
 // explicit unit is required, so a standalone year still pins the search.
 const LENGTH_LIMIT = /(?:字数(?:限制)?[为在]?\s*)?(?:(?:不超过|控制在|至多|最多|限于?|约|少于|<=|≤)\s*)?\d{1,6}\s*(?:个字|字符|字|words?)(?:\s*(?:以内|之内|内|左右|上下|以下))?(?=$|[^\p{L}\p{N}])/giu;
 
+// Series already has its own scope-checked expansion. Never bypass its
+// disambiguation or catalogue permission by retrying split topic words.
+export function hasHistoryQualifier(query: string) { return HISTORY.test(query); }
+
 function shortName(short: string, full: string): boolean {
   if (!/^\p{Script=Han}{2,3}$/u.test(short) || !full.startsWith(short[0]!)) return false;
   let index = 0;

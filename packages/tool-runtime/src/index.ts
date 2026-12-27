@@ -5,7 +5,7 @@ export { ToolDiscovery, ToolVectorCache, type ToolDiscoveryOptions } from "./too
 export { textPage, tailPage } from "@savalet/contracts";
 import {
   formatOutlineMarkdown,
-  needsCoverage, orderEvidence, searchForCoverage, selectCoverage,
+  searchCandidateCount, orderEvidence, searchForCoverage, selectCoverage,
   resolveDocumentOutline,
   type Evidence,
   type FileRecord,
@@ -826,7 +826,7 @@ export function createCoreToolAdapters(
           ...(workspaceId ? { workspace_id: workspaceId } : {}),
           query,
           mode,
-          top_k: needsCoverage(query) ? Math.max(topK, Math.min(30, topK * 2)) : topK,
+          top_k: searchCandidateCount(query, topK, mode),
         });
         const rawHits = Array.isArray(result.hits) ? result.hits : [];
         const usable = rawHits

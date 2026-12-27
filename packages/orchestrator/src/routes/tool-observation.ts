@@ -88,6 +88,9 @@ export function formatToolObservation(call: ToolCall, rawResult: ToolResult, com
     next_cursor: result.next_cursor,
   };
   const content = compactObservationContent(call.tool_name, result.content);
+  if ((call.tool_name === "dsh.search" || call.tool_name === "mcp.read") && Array.isArray(content.request_terms)) {
+    content.hint = "request_terms 是本轮用户原词。若要继续，请选相关实体或短语单独查询，不要将这些词拼接或当作证据。";
+  }
   if ((call.tool_name === "skill.read" || call.tool_name === "mcp.read") &&
       result.status === "success" && Array.isArray(content.candidates)) {
     // Fixed advice only. Labels and snippets stay inside the untrusted result.

@@ -1,6 +1,6 @@
 import { IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
-import { findDocumentSeries, wantsSeriesOutline } from "./document-series.ts";
+import { findDocumentSeries, hasHistoryQualifier, wantsSeriesOutline } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
 import {
   formatAnnotationsMarkdown,
@@ -351,7 +351,7 @@ export async function searchContextEvidence(
   const search = async (text: string) => {
     const result = await searchForCoverage(checked, {
       ...params, query: text, top_k: Math.max(6, limit * 2), max_chunks_per_doc: limit,
-    });
+    }, undefined, undefined, () => !hasHistoryQualifier(text));
     return result.hits.filter(usable);
   };
   const focus = topic !== query && topic.length >= 4 ? topic : query;

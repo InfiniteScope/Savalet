@@ -1,3 +1,5 @@
+import { uniqueSpelling } from "@savalet/contracts";
+
 /** Local ranking only. This neither grants access nor returns plugin text to a model. */
 export interface ToolLabel { name: string; description: string }
 export interface ToolMatch { name: string; score: number; exact: boolean }
@@ -35,6 +37,7 @@ function indexedQuery(text: string) {
 export class ToolIndex {
   private readonly labels: { name: string; id: string }[];
   private readonly postings = new Map<string, { i: number; weight: number }[]>();
+  private readonly prefixes = new Map<string, string[]>();
 
   constructor(entries: readonly ToolLabel[]) {
     this.labels = entries.map(({ name, description }, i) => {
@@ -43,7 +46,15 @@ export class ToolIndex {
       for (const key of keys) terms.add(key);
       for (const term of terms) {
         let list = this.postings.get(term);
-        if (!list) this.postings.set(term, list = []);
+        if (!list) {
+          this.postings.set(term, list = []);
+          if (/^[a-z]{5,33}$/.test(term)) {
+            const prefix = term.slice(0, 3);
+            let bucket = this.prefixes.get(prefix);
+            if (!bucket) this.prefixes.set(prefix, bucket = []);
+            bucket.push(term);
+          }
+        }
         list.push({ i, weight: keys.has(term) ? 2 : 1 });
       }
       return { name, id: normalize(name) };
@@ -54,8 +65,15 @@ export class ToolIndex {
     const { terms, names, query } = indexedQuery(text);
     const n = this.labels.length;
     const scores = new Float64Array(n);
+    // Fuzzy terms only affect the shortlist. Never turn an observation or a
+    // guessed ID into an explicit selection, or displace a literal spelling.
+    const credited = new Set(terms);
     for (const term of terms) {
-      const list = this.postings.get(term);
+      const alternative = mode === "request" && names.has(term) && !this.postings.has(term)
+        ? uniqueSpelling(term, this.prefixes.get(term.slice(0, 3)) ?? []) : undefined;
+      if (alternative && credited.has(alternative)) continue;
+      if (alternative) credited.add(alternative);
+      const list = this.postings.get(alternative ?? term);
       if (!list) continue;
       const rarity = Math.log1p((n - list.length + 0.5) / (list.length + 0.5));
       // Observations may suggest subjects, never a tool identifier. Use
@@ -63,7 +81,7 @@ export class ToolIndex {
       if (mode === "clue" && list.length > Math.max(1, n / 6)) continue;
       for (const { i, weight } of list) {
         if (mode === "clue" && weight !== 1) continue;
-        scores[i] = scores[i]! + rarity * weight;
+        scores[i] = scores[i]! + rarity * weight * (alternative ? 0.6 : 1);
       }
     }
     return this.labels.map(({ name, id }, i) => {
