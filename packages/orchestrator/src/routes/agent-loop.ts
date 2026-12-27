@@ -31,6 +31,7 @@ import { createToolNameCodec, estimateEnvelopeTokens, type GatewayToolSpec, type
 import {
   ToolRuntime,
   createCoreToolAdapters,
+  registrationCurrent,
   type ToolDescriptor,
 } from "@savalet/tool-runtime";
 import {
@@ -255,7 +256,12 @@ function buildAgentToolRuntime(
     typeof deps.userProfile?.upsertEntry === "function";
   const allowWebTools = ctx.strict_grounding !== true && webAvailable(ctx, deps);
   const isBlockedWebTool = (name: string) => !allowWebTools && (name === "web.search" || name === "web.fetch");
-  const baseToolsFiltered = () => base.listTools().filter((tool) => !isBlockedWebTool(tool.name));
+  const initial = new Map(base.listTools().map(tool => [tool.name, tool]));
+  const current = (name: string) => {
+    const descriptor = initial.get(name);
+    return !!descriptor && registrationCurrent(descriptor) && !isBlockedWebTool(name);
+  };
+  const baseToolsFiltered = () => base.listTools().filter(tool => current(tool.name));
   const invokeBase = (callCtx: RequestContext, call: ToolCall): Promise<ToolResult> => {
     if (isBlockedWebTool(call.tool_name)) {
       return Promise.resolve({
@@ -264,6 +270,13 @@ function buildAgentToolRuntime(
         content: { reason_code: "ACTION_FORBIDDEN", detail: "当前请求未启用联网工具或处于严格仅限知识库模式。" },
         evidence_ids: [],
         truncated: false,
+      });
+    }
+    if ((initial.has(call.tool_name) || base.has(call.tool_name)) && !current(call.tool_name)) {
+      return Promise.resolve({
+        call_id: call.call_id || "", status: "denied",
+        content: { reason_code: "ACTION_FORBIDDEN", detail: "本轮工具注册已变更，未执行。请重新发起请求。" },
+        evidence_ids: [], truncated: false,
       });
     }
     return base.invoke(callCtx, call);
@@ -1002,7 +1015,8 @@ export async function handleAgentLoop(
     // restrictions. Changing the page must never widen any of those sets.
     const scoped = officeOnly || offeredCorrections.length
       ? selected.map(tool => officeMenu(tool, officeOnly, !!offeredCorrections.length)) : selected;
-    const live = catalog.active && !answerOnly ? new Set(runtime.listTools().map(tool => tool.name)) : undefined;
+    const live = !answerOnly && (catalog.active || descriptors.some(d => !registrationCurrent(d))) ?
+      new Set(runtime.listTools().map(tool => tool.name)) : undefined;
     const eligible = live ? scoped.filter(tool => live.has(tool.name)) : scoped;
     // A user-set short plan can leave no time to discover, act and answer.
     // Prefer the original full offer on its last action if it fits comfortably.

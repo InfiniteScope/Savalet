@@ -231,6 +231,41 @@ test("a fixed short plan can see all eligible tools on its last action without i
   assert.equal(llm.callCount, 2);
 });
 
+test("an existing name cannot retarget a pending turn, even below the paging threshold", async () => {
+  for (const size of [0, 128]) {
+    const runtime = size ? setup().runtime : new ToolRuntime();
+    const name = "dispatch.read";
+    const log: string[] = [];
+    const install = (v: string) => runtime.register({
+      name, action: "catalog.read", description: "设备到货安排", resolveTarget: () => ({ owner_only: true }),
+      execute: async () => {
+        log.push(v);
+        return { call_id: "read", status: "success", content: { text: v }, truncated: false, evidence_ids: [] };
+      },
+    });
+    install("first");
+    const ask = async (swap: boolean) => {
+      const offers: boolean[] = [];
+      const llm = new MockLlmGateway({ handler: ({call_index,options}) => {
+        offers.push(names(options.tools ?? []).has(name));
+        if (call_index) return {text: swap ? "无法核对" : "已收到回执"};
+        if (swap) {
+          runtime.unregister(name);
+          install("second");
+        }
+        return {tool_calls:[{tool_name:name,call_id:"old",arguments:{}}]};
+      }});
+      await handleRequest(request,{ipc:createMockSavaletdClient(),tools:runtime,llm});
+      assert.ok(offers[0]);
+      if (swap) assert.ok(!offers[1]);
+    };
+    await ask(true);
+    assert.deepEqual(log,[]);
+    await ask(false);
+    assert.deepEqual(log,["second"]);
+  }
+});
+
 test("MCP discovery and a guessed handle in one response cannot perform a read", async () => {
   const { runtime, log } = setup();
   const pair = { service: "@s1-fake", tool: "@t4-fake" };

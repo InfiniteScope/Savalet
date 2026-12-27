@@ -61,6 +61,15 @@ export interface ToolDescriptor {
   parameters: ToolArgumentSchema;
 }
 
+// Local identity only. No handles, policy state or executable callbacks
+// travel through the model schema. Filtered views keep the original object.
+const registered = new WeakMap<ToolDescriptor, () => boolean>();
+export function registrationCurrent(descriptor: ToolDescriptor): boolean {
+  // Virtual descriptors (e.g. request-scoped skill catalogs) have their
+  // own live grant checks on every call.
+  return registered.get(descriptor)?.() ?? true;
+}
+
 const EMPTY_SCHEMA: ToolArgumentSchema = {
   type: "object",
   properties: {},
@@ -304,6 +313,7 @@ export class ToolRuntime {
   /** Optional, per-turn ranking of private child catalogs. This cannot add a grant. */
   prepareDiscovery?: (discovery: import("./tool-semantics.ts").ToolDiscovery) => Promise<void>;
   private readonly tools = new Map<string, RegisteredTool>();
+  private readonly lifetimes = new Map<string, () => boolean>();
   private readonly options: ToolRuntimeOptions;
 
   constructor(options: ToolRuntimeOptions = {}) {
@@ -320,11 +330,15 @@ export class ToolRuntime {
     if (typeof tool.resolveTarget !== "function" || typeof tool.execute !== "function") {
       throw new Error(`工具 ${tool.name} 缺少 resolveTarget 或 execute`);
     }
-    this.tools.set(tool.name, tool);
+    const name = tool.name;
+    const current = (): boolean => this.lifetimes.get(name) === current;
+    this.lifetimes.set(name, current);
+    this.tools.set(name, tool);
     return this;
   }
 
   unregister(toolName: string): void {
+    this.lifetimes.delete(toolName);
     this.tools.delete(toolName);
   }
 
@@ -333,12 +347,12 @@ export class ToolRuntime {
   }
 
   listTools(): ToolDescriptor[] {
-    return [...this.tools.values()].map((tool) => ({
-      name: tool.name,
-      action: tool.action,
-      description: tool.description ?? "",
-      parameters: structuredClone(tool.parameters ?? EMPTY_SCHEMA),
-    }));
+    return Array.from(this.tools, ([name, tool]) => {
+      const descriptor = { name, action: tool.action, description: tool.description ?? "",
+        parameters: structuredClone(tool.parameters ?? EMPTY_SCHEMA) };
+      registered.set(descriptor, this.lifetimes.get(name)!);
+      return descriptor;
+    });
   }
 
   /**
