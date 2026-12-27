@@ -58,6 +58,11 @@ export class LookupReview {
   private readonly factual: boolean;
   private readonly handles = new Set<string>();
   private readonly unavailable = new Set<string>();
+  // All state is local to this turn. Only a wire name from an actual offer
+  // and a controller-assigned status may cross into the assistant summary.
+  private readonly executions: Array<{ tool: string; outcome: string }> = [];
+  private readonly failedReads = new Set<string>();
+  private skipped = 0;
   private catalog = 0;
   private repeats = 0;
   private checked = 0;
@@ -97,6 +102,48 @@ export class LookupReview {
   get verifying() { return this.retriedRead || this.retriedAnswer; }
   get summaryOnly() { return this.retriedAnswer; }
   canRead(name: string) { return this.readers.has(name); }
+  extension(name: string) { return this.extensions.has(name); }
+
+  /** Some gateways cannot replay native tool messages without a provider
+   * signature or private reasoning. Use the same minimal state for all three
+   * protocols. Never turn arguments, return text or external IDs into an
+   * assistant message. Full observations stay in the untrusted data block. */
+  transcript() {
+    if (!this.executions.length) return "";
+    return "本轮我已实际执行以下读取（按顺序，工具名只作标识）。" +
+      JSON.stringify({ executed: this.executions.length, calls: this.executions.slice(-16),
+        ...(this.skipped ? { skipped_retries: this.skipped } : {}) }) +
+      " 下方是这些调用的返回值。核对已有结果，能回答的直接交付，只查尚缺的内容。";
+  }
+
+  private fingerprint(call: ToolCall) {
+    return key(call.tool_name, Object.keys(call.arguments).sort().map(k => [k, call.arguments[k]]));
+  }
+
+  failureKey(call: ToolCall, result: ToolResult) {
+    return key(this.fingerprint(call), result.content.reason_code);
+  }
+
+  hasSibling(call: ToolCall, batch: readonly ToolCall[]) {
+    const failed = this.fingerprint(call);
+    return batch.slice(batch.indexOf(call) + 1).some(c => !c.arguments_parse_error &&
+      this.readers.has(c.tool_name) && this.fingerprint(c) !== failed);
+  }
+
+  // A failing page cannot prevent a sibling lookup or its answer. Only
+  // suppress the exact arguments that failed twice, until new progress.
+  stopRetry(call: ToolCall) {
+    if (this.extensions.has(call.tool_name)) this.failedReads.add(this.fingerprint(call));
+  }
+
+  skipRetry(call: ToolCall) {
+    if (!this.failedReads.size || !this.extensions.has(call.tool_name) ||
+        !this.failedReads.has(this.fingerprint(call))) return false;
+    this.skipped++;
+    return true;
+  }
+
+  invalidate() { this.failedReads.clear(); }
 
   browse(advanced: boolean) {
     if (this.extensions.size === 0) return;
@@ -107,7 +154,7 @@ export class LookupReview {
 
   /** Return a stable digest only when substantive content was received.
    * The caller may use it for progress and observation retention, never ACL. */
-  note(call: ToolCall, result: ToolResult) {
+  note(call: ToolCall, result: ToolResult, wire?: string) {
     const name = call.tool_name;
     if (!this.extensions.has(name)) return;
     const args = call.arguments;
@@ -127,21 +174,31 @@ export class LookupReview {
     this.lastWasPage = false;
     this.checked++;
     this.answerHint = "";
+    const record = (outcome: string) => {
+      if (wire && /^[A-Za-z0-9_-]{1,64}$/.test(wire)) this.executions.push({ tool: wire, outcome });
+    };
     if (result.status !== "success") {
+      record(result.status === "failed" ? "failed" : "not_completed");
       if (result.status !== "failed" || result.content.reason_code !== "INVALID_ARGUMENTS") this.unavailable.add(name);
       return;
     }
     this.unavailable.delete(name);
     const passages = receiptParts(result.content);
-    if (!passages.length) return;
+    if (!passages.length) {
+      record("no_verified_data");
+      return;
+    }
     this.read.add(name);
     const target = name === "mcp.read" ? [args.service,args.tool] :
       name === "skill.read" ? result.content.alias ?? args.name : undefined;
     const digest = key(name, target, passages);
     if (this.responses.has(digest)) {
+      record("same_result");
       this.repeats++;
       return digest;
     }
+    record(result.truncated || result.content.truncated ? "partial" : name === "skill.read" ? "guide" : "returned_data");
+    this.invalidate();
     this.repeats = 0;
     this.responses.add(digest);
     if (name === "skill.read") {
@@ -171,6 +228,7 @@ export class LookupReview {
    * arguments or untrusted return strings in the controller message. */
   hint() {
     if (this.answerHint) return this.answerHint;
+    if (this.failedReads.size) return "已暂停连续失败的相同读取。保留已有成果，优先交付能核实的部分。仅补查其他目标或使用不同依据，仍有缺项请说明。";
     if (this.repeats) return "刚才的查询没有带来新内容。对照已有回执逐项答复，只补未核实的部分，不重复同一页或同一结果。";
     if (this.lastWasPage && !this.responses.size) return "上一步是工具目录。取事实需实际调用相符的读取工具。若目录无合适项或用户仅问清单，直接说明。";
     if (this.read.has("skill.read") && !this.data && this.factual && (this.requestedCodes || this.required.size > 1)) return "已读的是技能说明。需要核实的事实仍应从获准的实际资料取得，不要把范例当作个人记录。";
@@ -179,10 +237,9 @@ export class LookupReview {
     if (format) return format;
     if (!this.data) return "";
     return [
-      "上方是本轮已经执行的读取。对照原问题逐项核对结果，齐全就直接交付，不要换词重查或整批重做。",
+      "已列出本轮已经执行的读取。若结果齐全，请直接回答。",
       this.lastWasPage && "新展开的目录只用来找尚缺的能力，注意结合先前的回执。",
       this.unavailable.size && "有来源不可用。若获准的替代来源已足够，不重试故障来源。",
-      "还有缺项才继续查，例如新对象、下一页、修订线索或用户要求的复核。",
     ].filter(Boolean).join("");
   }
 

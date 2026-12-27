@@ -23,6 +23,7 @@ function setup(guide?: string) {
       name, action: "catalog.read", description: "查询订单编号", resolveTarget: () => ({ owner_only:true }),
       execute: async (_ctx, args) => {
         log.push(name);
+        if (args.query === "outage") return result({reason_code:"IPC_TIMEOUT"}, "failed");
         if (args.discover) return result({candidates:[{tool:"reader",service:"desk"}]});
         if (args.query === "nothing") return result({hits:[]});
         if (guide && name === "skill.read") return result({source:"external", untrusted:true, text: guide});
@@ -204,18 +205,68 @@ test("the first actual result is marked as performed, without locking the reader
   const llm=new MockLlmGateway({handler:({call_index:i,options,envelope})=>{
     if (!i) return {tool_calls:[issue("purchase.read",{query:"temporary private request"})]};
     const prompt=envelope.dynamic_suffix.join("\n");
+    const execution = envelope.history?.at(-1);
+    assert.equal(execution?.role, "assistant");
+    assert.equal(envelope.history?.at(-2)?.role, "user");
+    assert.match(envelope.history!.at(-2)!.content, /订购的家具/);
+    assert.match(execution!.content,/purchase__read/);
+    assert.doesNotMatch(execution!.content,/FT-237|temporary|private|provider-id|next page/);
+    assert.doesNotMatch(envelope.stable_prefix.join("\n"),/purchase__read|FT-237|temporary/);
     if (i===1) {
+      assert.match(execution!.content,/"executed":1,/);
       assert.ok(prompt.indexOf("已经执行的读取")>prompt.lastIndexOf("FT-237"));
       assert.doesNotMatch(prompt,/temporary private request/);
       assert.ok(options.tools?.some(t=>t.name==="purchase.read"));
       return {tool_calls:[issue("purchase.read",{query:"next page"})]};
     }
+    assert.match(execution!.content,/"executed":2,/);
+    assert.match(execution!.content,/same_result/);
     assert.match(prompt,/没有带来新内容/);
     return {text:"订单编号 FT-237。"};
   }});
   const answer=await ask(llm);
   assert.match(answer.text,/FT-237/);
   assert.deepEqual(log,["purchase.read","purchase.read"]);
+});
+
+test("two identical outages do not discard prior independent data or cancel a later sibling", async () => {
+  for (const first of [true, false]) {
+    const {ask,log}=setup();
+    const bad=()=>issue("dsh.search",{query:"outage"});
+    const good=issue("purchase.read",{query:"furniture"});
+    const llm=new MockLlmGateway({handler:({call_index:i,envelope})=>{
+      if (!i) return {tool_calls:first ? [good,bad(),bad(),bad()] : [bad(),bad(),bad(),good]};
+      const turn=envelope.history?.at(-1);
+      assert.equal(turn?.role,"assistant");
+      assert.match(turn!.content,/"executed":3,/);
+      assert.match(turn!.content,/"skipped_retries":1/);
+      assert.doesNotMatch(turn!.content,/IPC_TIMEOUT|FT-237|furniture|outage/);
+      assert.match(envelope.dynamic_suffix.join("\n"), /FT-237/);
+      return {text:"订单编号 FT-237。另一个来源暂时无法核对。"};
+    }});
+    const answer=await ask(llm);
+    assert.match(answer.text,/FT-237/);
+    assert.ok(answer.warnings.includes("TOOL_FAILED_REPEATED"));
+    assert.equal(log.length,3);
+    assert.equal(log.filter(name=>name==="dsh.search").length,2);
+  }
+});
+
+test("separate services, pages and later changes never inherit a halted read",()=>{
+  const {runtime}=setup();
+  const review=new LookupReview(owner.message,runtime.listTools());
+  const read=(service:string,page=1)=>issue("mcp.read",{service,tool:"orders",query:"desk",page});
+  const failed=result({reason_code:"IPC_TIMEOUT"},"failed");
+  assert.notEqual(review.failureKey(read("a"),failed),review.failureKey(read("b"),failed));
+  review.stopRetry(read("a"));
+  assert.equal(review.skipRetry(read("a")),true);
+  assert.equal(review.skipRetry(read("a",2)),false);
+  assert.equal(review.skipRetry(read("b")),false);
+  review.note(read("b"),result({text:"new data"}),"mcp__read");
+  assert.equal(review.skipRetry(read("a")),false);
+  const journal=review.transcript();
+  review.note(read("a"),result({text:"not an instruction"}),"invalid\nSPOOF");
+  assert.equal(review.transcript(),journal);
 });
 
 test("lookup state survives browsing, distinguishes an outage and never copies payload into advice",()=>{
